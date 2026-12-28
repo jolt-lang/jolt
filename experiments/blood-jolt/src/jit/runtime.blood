@@ -10132,7 +10132,7 @@ priv fn fast_sparkplug_leaf_helper(
             let idx_v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c] }
             if sp_obj_is_cons_or_special_slow(vm.heap, coll) { return 0u8 }
             let .Some(idx_i) = jolt.vm.ops.as_i64_exact(vm.heap, idx_v) else { return 0u8 }
-            if idx_i < 0 || idx_i > 0xFFFF_FFFFi64 { return 0u8 }
+            if idx_i < 0 || idx_i > std.i32.MAX.to_i64() { return 0u8 }
             if jolt.vm.ops.coll_nth_alloc(mut vm.heap, coll, idx_i.to_u32()) is .Ok(rv) {
                 engine.burst_regs[cur_local_base + op_a] = rv.word
                 if coll.is_obj() {
@@ -10155,7 +10155,8 @@ priv fn fast_sparkplug_leaf_helper(
             let nf = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c + 1u64] }
             if sp_obj_is_cons_or_special_slow(vm.heap, coll) { return 0u8 }
             let .Some(idx_i) = jolt.vm.ops.as_i64_exact(vm.heap, idx_v) else { return 0u8 }
-            if idx_i < 0 || idx_i > 0xFFFF_FFFFi64 {
+            if idx_i < std.i32.MIN.to_i64() || idx_i > std.i32.MAX.to_i64() { return 0u8 }
+            if idx_i < 0 {
                 engine.burst_regs[cur_local_base + op_a] = nf.word
                 return 1u8
             }
@@ -12363,7 +12364,7 @@ priv fn dispatch_sparkplug_helper(
             let .Some(idx_i) = jolt.vm.ops.as_i64_exact(vm.heap, idx_v) else {
                 return (.UnsupportedBeforeEffect, frame_count)
             }
-            if idx_i < 0 || idx_i > 0xFFFF_FFFFi64 {
+            if idx_i < 0 || idx_i > std.i32.MAX.to_i64() {
                 return (.UnsupportedBeforeEffect, frame_count)
             }
             match jolt.vm.ops.coll_nth_alloc(mut vm.heap, coll, idx_i.to_u32()) {
@@ -12384,7 +12385,8 @@ priv fn dispatch_sparkplug_helper(
             let .Some(idx_i) = jolt.vm.ops.as_i64_exact(vm.heap, idx_v) else {
                 return (.UnsupportedBeforeEffect, frame_count)
             }
-            if idx_i < 0 || idx_i > 0xFFFF_FFFFi64 {
+            if idx_i < std.i32.MIN.to_i64() || idx_i > std.i32.MAX.to_i64() { return (.UnsupportedBeforeEffect, frame_count) }
+            if idx_i < 0 {
                 engine.burst_regs[cur_local_base + op_a.to_u64()] = nf.word
                 return (.Completed, frame_count)
             }

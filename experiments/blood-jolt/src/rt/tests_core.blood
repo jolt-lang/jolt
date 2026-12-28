@@ -417,6 +417,19 @@ test "jolt_rt_core_collections_and_transients" {
 // 3. Sequences, combinators & transducers
 // ============================================================================
 
+test "jolt_rt_core_nth_index_overflow" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (mapv (fn [i]
+            [(try (nth (range 5000000000) i :nf) (catch ArithmeticException e :overflow))
+             (try (nth [:ok] i) (catch ArithmeticException e :overflow) (catch IndexOutOfBoundsException e :oob))])
+          [0 -1 2147483648 4294967296 -3000000000])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[0 :ok] [:nf :oob] [:overflow :overflow] [:overflow :overflow] [:overflow :overflow]]")
+}
+
 test "jolt_rt_core_counted_integer_ranges" {
     let (vm, rt) = boot_vm()
     let src = """

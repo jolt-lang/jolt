@@ -9634,6 +9634,9 @@ priv fn exec_inner_op(
                 return .Continue
             }
             let idx = jolt.vm.ops.as_i64_exact(vm.heap, vm.fibers[su].regs[cu]) ?? -1
+            if idx < std.i32.MIN.to_i64() || idx > std.i32.MAX.to_i64() {
+                return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, "integer overflow", nil_v))
+            }
             if idx < 0 {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "negative index", nil_v))
             }
@@ -9660,6 +9663,9 @@ priv fn exec_inner_op(
                 return .Continue
             }
             let idx = jolt.vm.ops.as_i64_exact(vm.heap, vm.fibers[su].regs[cu]) ?? -1
+            if idx < std.i32.MIN.to_i64() || idx > std.i32.MAX.to_i64() {
+                return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITHMETIC, "integer overflow", nil_v))
+            }
             let v = if idx < 0 {
                 def_v
             } else {
