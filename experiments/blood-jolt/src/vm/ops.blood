@@ -3552,7 +3552,13 @@ pub fn seq_first(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.
                 }
                 return jolt.vm.value.JVal.nil()
             }
-            .ArrayMap { .. } | .HashMap { .. } => {
+            .ArrayMap { off, len, .. } => {
+                if len == 0 { return jolt.vm.value.JVal.nil() }
+                let key = jolt.vm.value.JVal { word: heap.pair_slab.get(off.to_u64()) }
+                let val = jolt.vm.value.JVal { word: heap.pair_slab.get(off.to_u64() + 1) }
+                return jolt.vm.heap.alloc_obj(mut heap, .MapEntry { key, val })
+            }
+            .HashMap { .. } => {
                 let entries = map_entries_raw(heap, cur)
                 if entries.is_empty() {
                     return jolt.vm.value.JVal.nil()
