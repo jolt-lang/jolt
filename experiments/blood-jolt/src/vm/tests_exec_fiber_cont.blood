@@ -1834,6 +1834,42 @@ test "jolt_vm_gc_cached_persistent_paths_keep_a_live_boundary_and_retire_removed
     assert !vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
 }
 
+test "jolt_vm_gc_registered_multimethod_rereads_replaced_tables" {
+    let vm = jolt.vm.eval.Vm.new()
+    vm.proto_roots.enabled = true
+    let nil = jolt.vm.value.JVal.nil()
+    let key = jolt.vm.value.JVal.fixnum(42)
+    let old = jolt.vm.heap.alloc_string(mut vm.heap, "old method")
+    let table = jolt.vm.ops.map_assoc(mut vm.heap, vm.heap.empty_map_val, key, old).ok() ?? nil
+    let oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+        name: "test/method"
+        dispatch_fn: nil
+        default_val: nil
+        hierarchy_var: nil
+        method_table: table
+        prefer_table: vm.heap.empty_map_val
+        cache_map: nil
+        cache_hier: nil
+        version: 1
+    })))
+    vm.env.multimethods.push(oid)
+    for _ in 0..3 { let _ = jolt.vm.eval.collect_vm_gc(mut vm) }
+    assert vm.heap.intern.strings.entries[old.as_string_id().to_u64()].alive
+    let fresh = jolt.vm.heap.alloc_string(mut vm.heap, "new method")
+    let next = jolt.vm.ops.map_assoc(mut vm.heap, table, key, fresh).ok() ?? nil
+    let slot = std.mem.replace(mut vm.heap.objs[oid.to_u64()].obj, .Free)
+    let .Multimethod(boxed) = move slot else { assert false; return }
+    let m = boxed.take()
+    m.method_table = next
+    m.version += 1
+    vm.heap.objs[oid.to_u64()].obj = .Multimethod(std.Box.new(move m))
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert !vm.heap.objs[table.as_obj_id().to_u64()].alive
+    assert !vm.heap.intern.strings.entries[old.as_string_id().to_u64()].alive
+    assert vm.heap.intern.strings.entries[fresh.as_string_id().to_u64()].alive
+    assert jolt.vm.ops.map_get_opt(vm.heap, next, key) == .Some(fresh)
+}
+
 test "jolt_vm_gc_registered_methods_refresh_and_trace_mutable_captures" {
     let vm = jolt.vm.eval.Vm.new()
     vm.proto_roots.enabled = true

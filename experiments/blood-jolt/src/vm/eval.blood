@@ -11782,6 +11782,14 @@ pub fn collect_vm_gc_with_hooks_and_dead(
     }
     for mid in vm.env.multimethods {
         jolt.vm.gc.mark_root(mut gc, vm.heap, jolt.vm.value.JVal.obj_id(mid))
+        // Re-read each registry entry before considering its persistent
+        // method and preference maps for tracing with the stable graph.
+        let i = mid.to_u64()
+        if vm.proto_roots.enabled && i < vm.heap.objs.len() && vm.heap.objs[i].alive
+            && vm.heap.objs[i].obj is .Multimethod(mb) {
+            jolt.vm.gc.mark_root(mut gc, vm.heap, mb.view().method_table)
+            jolt.vm.gc.mark_root(mut gc, vm.heap, mb.view().prefer_table)
+        }
     }
 
     // 4. Mark FnProto constants, switch keys and handler classes.
