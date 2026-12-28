@@ -4628,7 +4628,11 @@ priv fn fast_push_eager_items(mut vm: Vm, from: jolt.vm.value.JVal, mut out: Vec
                 }
                 return true
             }
-            .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .VecSeq { .. } | .BTreeSeq { .. } => {
+            .HashSet { map_val, .. } | .SortedSet { smap_val: map_val, .. } => {
+                jolt.vm.ops.append_map_keys(vm.heap, map_val, mut out)
+                return true
+            }
+            .Queue { .. } | .VecSeq { .. } | .BTreeSeq { .. } => {
                 let items = jolt.vm.ops.seq_to_vec_alloc(mut vm.heap, cur)
                 for item in items { out.push(item) }
                 return true

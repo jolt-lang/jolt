@@ -2902,6 +2902,7 @@ pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqEl
 }
 
 priv fn seq_to_vec(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
+    if is_set_val(heap, v) { return set_items_raw(heap, v) }
     let elems = seq_to_elems(heap, v)
     let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(elems.len())
     for e in elems {
@@ -2919,6 +2920,7 @@ priv fn seq_to_vec(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.v
 }
 
 pub fn seq_to_vec_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
+    if is_set_val(heap, v) { return set_items_raw(heap, v) }
     let elems = seq_to_elems(heap, v)
     let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(elems.len())
     for e in elems {
@@ -6581,6 +6583,48 @@ priv fn hamt_collect_entries(heap: jolt.vm.heap.Heap, node_id: u32, mut out: Vec
     }
 }
 
+// A set exposes the stored key, even when its map contains a distinct
+// but equivalent value. Walk the same slots as hamt_collect_entries.
+priv fn hamt_append_keys(heap: jolt.vm.heap.Heap, node_id: u32, mut out: Vec<jolt.vm.value.JVal>) {
+    if node_id == jolt.vm.value.NO_ID { return }
+    let (off, len) = match heap.hamt_nodes[node_id.to_u64()].kind {
+        .Bitmap { off, len, .. } | .Collision { off, len, .. } => (off.to_u64(), len.to_u64())
+        .Free => return
+    }
+    for i in 0..len {
+        let slot = off + i * 2
+        let word = heap.hamt_entry_slab.get(slot)
+        if word == jolt.vm.heap.HAMT_SUBNODE_SENTINEL {
+            hamt_append_keys(heap, heap.hamt_entry_slab.get(slot + 1).to_u32(), mut out)
+        } else {
+            out.push(jolt.vm.value.JVal { word })
+        }
+    }
+}
+
+pub fn append_map_keys(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, mut out: Vec<jolt.vm.value.JVal>) {
+    if !m.is_obj() { return }
+    let u = m.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return }
+    match heap.objs[u].obj {
+        .ArrayMap { off, len, .. } => {
+            out.reserve(len.to_u64())
+            for i in 0..len.to_u64() {
+                out.push(jolt.vm.value.JVal { word: heap.pair_slab.get(off.to_u64() + i * 2) })
+            }
+        }
+        .HashMap { root, count, has_null, .. } => {
+            out.reserve(count.to_u64())
+            if has_null { out.push(jolt.vm.value.JVal.nil()) }
+            hamt_append_keys(heap, root, mut out)
+        }
+        .SortedMap { root, .. } => {
+            for p in btree_collect_entries(heap, root) { out.push(p.0) }
+        }
+        _ => ()
+    }
+}
+
 pub fn map_empty(heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
     heap.empty_map_val
 }
@@ -8724,10 +8768,7 @@ pub fn set_items_raw(heap: jolt.vm.heap.Heap, s: jolt.vm.value.JVal) -> Vec<jolt
         .SortedSet { smap_val, .. } => smap_val
         _ => return move out
     }
-    let entries = map_entries_raw(heap, mv)
-    for pair in entries {
-        out.push(pair.0)
-    }
+    append_map_keys(heap, mv, mut out)
     move out
 }
 

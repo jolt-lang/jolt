@@ -552,17 +552,11 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
                 break
             }
             .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
-                let pairs = jolt.vm.ops.map_entries_raw(heap, cur)
-                for p in pairs {
-                    out.push(p.0)
-                }
+                jolt.vm.ops.append_map_keys(heap, cur, mut out)
                 break
             }
             .HashSet { map_val, .. } | .SortedSet { smap_val: map_val, .. } => {
-                let pairs = jolt.vm.ops.map_entries_raw(heap, map_val)
-                for p in pairs {
-                    out.push(p.0)
-                }
+                jolt.vm.ops.append_map_keys(heap, map_val, mut out)
                 break
             }
             _ => break
@@ -844,10 +838,9 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
             .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
         }
         .HashSet { map_val, .. } => {
-            let raw = jolt.vm.ops.map_entries_raw(vm.heap, map_val)
-            if raw.is_empty() { return .Ok(nil_v) }
-            let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(raw.len())
-            for p in raw { items.push(p.0) }
+            let items: Vec<jolt.vm.value.JVal> = []
+            jolt.vm.ops.append_map_keys(vm.heap, map_val, mut items)
+            if items.is_empty() { return .Ok(nil_v) }
             let lst = jolt.vm.ops.list_from_slice(mut vm.heap, items)
             let f = items[0]
             let r = match vm.heap.objs[lst.as_obj_id().to_u64()].obj {

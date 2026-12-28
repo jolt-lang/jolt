@@ -583,6 +583,18 @@ test "jolt_vm_persistent_and_transient_map_stress" {
     for i in 0..expected_order.len() {
         assert ents12[i].0 == jolt.vm.value.JVal.fixnum(expected_order[i])
     }
+
+    let prefix = jolt.vm.value.JVal.fixnum(-1)
+    let nil_v = jolt.vm.value.JVal.nil()
+    let with_null = jolt.vm.ops.map_assoc(mut heap, pm, nil_v, prefix).ok() ?? pm
+    let tiny = jolt.vm.ops.map_from_pairs(mut heap, [(nil_v, prefix), (prefix, nil_v)])
+    for m in [tiny, hm12, with_null] {
+        let keys: Vec<jolt.vm.value.JVal> = [prefix]
+        jolt.vm.ops.append_map_keys(heap, m, mut keys)
+        let pairs = jolt.vm.ops.map_entries_raw(heap, m)
+        assert keys.len() == pairs.len() + 1 && keys[0] == prefix
+        for i in 0..pairs.len() { assert keys[i + 1] == pairs[i].0 }
+    }
 }
 
 test "jolt_vm_sets_lists_queues_sorted_and_compare" {
