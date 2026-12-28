@@ -11829,13 +11829,13 @@ pub fn collect_vm_gc_with_hooks_and_dead(
         || !chan_wl.is_empty()
         || !snap_wl.is_empty()
     {
-        // Intercept FiberHandle / ChannelHandle / MultiShotCont / Promise / Future / JvmObj / Throwable before draining heap objects.
+        // Only objects with VM-managed edges need a second dispatch.
         while !gc.obj_worklist.is_empty() {
             let last = gc.obj_worklist.len() - 1
             let oid = gc.obj_worklist[last]
             gc.obj_worklist.truncate(last)
             let ou = oid.to_u64()
-            if ou < vm.heap.objs.len() && vm.heap.objs[ou].alive {
+            if jolt.vm.gc.trace_heap_edges(mut gc, vm.heap, oid) {
                 match vm.heap.objs[ou].obj {
                     .FiberHandle { fiber_id, slot_idx } => {
                         let su = slot_idx.to_u64()
@@ -11862,12 +11862,9 @@ pub fn collect_vm_gc_with_hooks_and_dead(
                         if had_waiters {
                             vm.heap.objs[ou].obj = .Promise { val, realized, waiters: move kept_w }
                         }
-                        jolt.vm.gc.mark_value(mut gc, vm.heap, val)
                     }
                     .Future(fb) => {
                         let fv = fb.view()
-                        let fval = fv.val
-                        let ferr = fv.err
                         let had_waiters = !fv.waiters.is_empty()
                         if had_waiters {
                             let old_obj = std.mem.replace(mut vm.heap.objs[ou].obj, .Free)
@@ -11888,22 +11885,8 @@ pub fn collect_vm_gc_with_hooks_and_dead(
                                 other => move other
                             }
                         }
-                        jolt.vm.gc.mark_value(mut gc, vm.heap, fval)
-                        jolt.vm.gc.mark_value(mut gc, vm.heap, ferr)
                     }
-                    .JvmObj { .. } => {
-                        hook(vm.heap, vm.fibers, false, oid, mut extra_vals, mut extra_fibers)
-                        for ev in extra_vals {
-                            jolt.vm.gc.mark_value(mut gc, vm.heap, ev)
-                        }
-                        for ef in extra_fibers {
-                            mark_fiber_slot(mut fiber_wl, mut vm.fibers, ef)
-                        }
-                        extra_vals.clear()
-                        extra_fibers.clear()
-                    }
-                    .Throwable { .. } => {
-                        jolt.vm.gc.trace_heap_obj(mut gc, vm.heap, oid)
+                    .JvmObj { .. } | .Throwable { .. } => {
                         hook(vm.heap, vm.fibers, false, oid, mut extra_vals, mut extra_fibers)
                         for ev in extra_vals {
                             jolt.vm.gc.mark_value(mut gc, vm.heap, ev)
@@ -11915,7 +11898,6 @@ pub fn collect_vm_gc_with_hooks_and_dead(
                         extra_fibers.clear()
                     }
                     .LazySeq { .. } => {
-                        jolt.vm.gc.trace_heap_obj(mut gc, vm.heap, oid)
                         if !vm.lazy_in_flight.is_empty() {
                             if vm.lazy_in_flight.get_view(oid) is .Some(entry) {
                                 for wi in 0..entry.1.len() {
@@ -11927,7 +11909,7 @@ pub fn collect_vm_gc_with_hooks_and_dead(
                             }
                         }
                     }
-                    _ => jolt.vm.gc.trace_heap_obj(mut gc, vm.heap, oid)
+                    _ => ()
                 }
             }
         }

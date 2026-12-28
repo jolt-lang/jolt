@@ -203,8 +203,18 @@ pub fn enqueue_roots(mut gc: GcState) {
     }
 }
 
-@overflow(wrap)
+// Most payload words and nil metadata have no GC edges. Keep that
+// test at the call site and leave worklist growth out of line.
+@inline(always)
 pub fn mark_value(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
+    if v.is_obj() || v.is_string() {
+        mark_reference(mut gc, heap, v)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn mark_reference(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
     if v.is_obj() {
         let id = v.as_obj_id()
         let u = id.to_u64()
@@ -216,9 +226,7 @@ pub fn mark_value(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVa
                 gc.obj_worklist.push(id)
             }
         }
-        return
-    }
-    if v.is_string() {
+    } else {
         mark_live(mut gc.str_marked_bits, heap.intern.strings.alive_bits, v.as_string_id())
     }
 }
@@ -272,14 +280,23 @@ pub fn mark_btree_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) {
 }
 
 pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
+    let _ = trace_heap_edges(mut gc, heap, obj_id)
+}
+
+// Trace the ordinary heap edges once. A true result tells the VM to follow
+// additional scheduler, continuation or host edges for this same object.
+@inline(always)
+pub fn trace_heap_edges(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) -> bool {
     let u = obj_id.to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive {
-        return
+        return false
     }
     match heap.objs[u].obj {
         .Free | .Long64(_) | .RawDouble { .. } | .BigInt(_) | .EscapeToken { .. }
-        | .MultiShotCont { .. } | .FiberHandle { .. } | .ChannelHandle { .. }
-        | .RegexObj { .. } | .JvmObj { .. } | .SchemeProc { .. } => ()
+        | .RegexObj { .. } | .SchemeProc { .. } => ()
+
+        .MultiShotCont { .. } | .FiberHandle { .. } | .ChannelHandle { .. }
+        | .JvmObj { .. } => return true
 
         .Ratio { num, den } => {
             mark_value(mut gc, heap, num)
@@ -385,6 +402,7 @@ pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
             mark_value(mut gc, heap, thunk)
             mark_value(mut gc, heap, seq_val)
             mark_value(mut gc, heap, meta)
+            return true
         }
         .LongRange { meta, .. } => {
             mark_value(mut gc, heap, meta)
@@ -447,11 +465,13 @@ pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
         }
         .Promise { val, .. } => {
             mark_value(mut gc, heap, val)
+            return true
         }
         .Future(fb) => {
             let f = fb.view()
             mark_value(mut gc, heap, f.val)
             mark_value(mut gc, heap, f.err)
+            return true
         }
         .Protocol(pb) => {
             for method_vec in pb.view().impls.values_view() {
@@ -487,6 +507,7 @@ pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
             mark_value(mut gc, heap, data)
             mark_value(mut gc, heap, cause)
             mark_value(mut gc, heap, stack_trace)
+            return true
         }
         .SchemePair { car, cdr } => {
             mark_value(mut gc, heap, car)
@@ -498,6 +519,7 @@ pub fn trace_heap_obj(mut gc: GcState, heap: jolt.vm.heap.Heap, obj_id: u32) {
             }
         }
     }
+    false
 }
 
 priv fn trace_vec_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) {
