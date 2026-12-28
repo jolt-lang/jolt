@@ -10502,6 +10502,44 @@ priv fn fast_sparkplug_leaf_helper(
         return 1u8
     }
 
+        jolt.jit.compiler_arm64.HLP_SET_FIELD_IC => {
+            let obj = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a] }
+            let val = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b] }
+            let fidx_val = aux32.to_u64()
+            if !obj.is_obj() {
+                return 0u8
+            }
+            let ou = obj.as_obj_id().to_u64()
+            if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive {
+                return 0u8
+            }
+            let can_set = match vm.heap.objs[ou].obj {
+                .DeftypeInstance { type_id, fields } => {
+                    let tu = type_id.to_u64()
+                    fidx_val < fields.len()
+                        && tu < vm.env.types.len()
+                        && fidx_val < vm.env.types[tu].mutable_fields.len()
+                        && vm.env.types[tu].mutable_fields[fidx_val]
+                }
+                _ => false
+            }
+            if !can_set {
+                return 0u8
+            }
+            if vm.heap.arena_depth > 0 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(obj.as_obj_id()), val)
+            }
+            let old = std.mem.replace(mut vm.heap.objs[ou].obj, .Free)
+            vm.heap.objs[ou].obj = match move old {
+                .DeftypeInstance { type_id, fields } => {
+                    fields[fidx_val] = val
+                    .DeftypeInstance { type_id, fields: move fields }
+                }
+                other => move other
+            }
+            update_obj_field_mirror(mut engine, ou, fidx_val, val)
+            1u8
+        }
         jolt.jit.compiler_arm64.HLP_GET_FIELD_IC => {
         let icu = aux32.to_u64()
         if icu >= vm.ics.get_field.len() {
@@ -12581,44 +12619,6 @@ priv fn dispatch_sparkplug_helper(
                     (.Completed, frame_count)
                 }
             }
-        }
-        jolt.jit.compiler_arm64.HLP_SET_FIELD_IC => {
-            let obj = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a.to_u64()] }
-            let val = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b.to_u64()] }
-            let fidx_val = aux32.to_u64()
-            if !obj.is_obj() {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let ou = obj.as_obj_id().to_u64()
-            if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let can_set = match vm.heap.objs[ou].obj {
-                .DeftypeInstance { type_id, fields } => {
-                    let tu = type_id.to_u64()
-                    fidx_val < fields.len()
-                        && tu < vm.env.types.len()
-                        && fidx_val < vm.env.types[tu].mutable_fields.len()
-                        && vm.env.types[tu].mutable_fields[fidx_val]
-                }
-                _ => false
-            }
-            if !can_set {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            if vm.heap.arena_depth > 0 {
-                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(obj.as_obj_id()), val)
-            }
-            let old = std.mem.replace(mut vm.heap.objs[ou].obj, .Free)
-            vm.heap.objs[ou].obj = match move old {
-                .DeftypeInstance { type_id, fields } => {
-                    fields[fidx_val] = val
-                    .DeftypeInstance { type_id, fields: move fields }
-                }
-                other => move other
-            }
-            update_obj_field_mirror(mut engine, ou, fidx_val, val)
-            (.Completed, frame_count)
         }
         jolt.jit.compiler_arm64.HLP_EQ_TEST => {
             let a = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b.to_u64()] }
