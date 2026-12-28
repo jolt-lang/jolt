@@ -1,0 +1,1748 @@
+namespace jolt.comp.edit_chains
+
+// Straight-line map edit-chain fusion pass for Blood Jolt.
+//
+// Fuses three patterns on expanded S-expression forms right before bytecode emission:
+//   1. Nested straight-line chains of unshadowed `assoc`, `dissoc`, `update`
+//      over stable keys (keyword, fixnum, char — or a single repeated local key
+//      for `update`), e.g. `(-> {:a i :b 2} (assoc :e 1) (assoc :f 2) (dissoc :b))`.
+//   2. `let*`-threaded single-use chains and `cond->` chains:
+//      `(let* [g0 m, g1 (if t1 (update g0 :a inc) g0), g2 (if t2 (assoc g1 :d 10) g1)] g2)`.
+//   3. Sibling `assoc-in` chains (2..8 nested calls with equal-length literal paths <= 6).
+//
+// Preserves exact Clojure evaluation order (every operand evaluated once in source
+// order, skipped `cond->` clauses evaluate zero operands/updaters), `with-redefs`
+// safety (runtime var-root checks), receiver/promotion safety (`edit-chain-safe?`,
+// `edit-slot-safe?`, `edit-key-safe?`), and object-identity semantics (`edit-fresh`).
+
+const MAX_GROUP: u64 = 4
+const MAX_ASSOC_IN_STEPS: u64 = 8
+const MAX_ASSOC_IN_PATH: u64 = 6
+
+@derive(Copy, Eq, Show)
+priv enum EditOp {
+    Assoc
+    Dissoc
+    Update
+}
+
+@derive(Eq, Show)
+priv enum KeyId {
+    Const(jolt.vm.value.JVal)
+    Local(str)
+}
+
+priv struct EditStep {
+    op: EditOp
+    orig_head: jolt.vm.value.JVal
+    var_id: u32
+    var_root: jolt.vm.value.JVal
+    keys: Vec<jolt.vm.value.JVal>
+    key_ids: Vec<KeyId>
+    operands: Vec<jolt.vm.value.JVal>
+    update_fn_inline: Option<jolt.vm.value.JVal>
+    clause_test: Option<jolt.vm.value.JVal>
+    clause_id: i64
+}
+
+priv struct LetSlotInfo {
+    slot: u64
+    expr: jolt.vm.value.JVal
+    base: jolt.vm.value.JVal
+    steps: Vec<EditStep>
+    is_cond: bool
+    prev: Option<u64>
+}
+
+priv struct LoweredParts {
+    entry_binds: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>
+    step_binds: Vec<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>>
+    result_expr: jolt.vm.value.JVal
+}
+
+priv struct AssocInStep {
+    orig_head: jolt.vm.value.JVal
+    path_form: jolt.vm.value.JVal
+    keys: Vec<jolt.vm.value.JVal>
+    val_expr: jolt.vm.value.JVal
+}
+
+priv struct TrieNode {
+    is_leaf: bool
+    entries: Vec<(jolt.vm.value.JVal, u64)>
+    edges: Vec<(jolt.vm.value.JVal, TrieNode)>
+}
+
+priv struct GuardedTrie {
+    level_sym: jolt.vm.value.JVal
+    is_leaf: bool
+    entries: Vec<(jolt.vm.value.JVal, u64)>
+    edges: Vec<(jolt.vm.value.JVal, GuardedTrie)>
+}
+
+// ============================================================================
+// Form construction & symbol resolution helpers
+// ============================================================================
+
+priv fn mk_sym(mut heap: jolt.vm.heap.Heap, ns: Option<str>, name: str) -> jolt.vm.value.JVal {
+    jolt.comp.form.make_symbol(mut heap, ns, name)
+}
+
+priv fn mk_fresh_sym(mut heap: jolt.vm.heap.Heap, mut gensym_counter: u64, prefix: str) -> jolt.vm.value.JVal {
+    let id = gensym_counter
+    gensym_counter += 1u64
+    mk_sym(mut heap, .None, "__ec_${prefix}_${id}")
+}
+
+priv fn mk_list(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    jolt.vm.ops.list_from_slice(mut heap, items)
+}
+
+priv fn mk_vec(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    jolt.vm.ops.vec_from_slice(mut heap, items)
+}
+
+priv fn mk_if(mut heap: jolt.vm.heap.Heap, test_e: jolt.vm.value.JVal, then_e: jolt.vm.value.JVal, else_e: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    mk_list(mut heap, [mk_sym(mut heap, .None, "if"), test_e, then_e, else_e])
+}
+
+priv fn mk_comp_call(mut heap: jolt.vm.heap.Heap, name: str, args: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() + 1)
+    items.push(mk_sym(mut heap, .Some("jolt.comp"), name))
+    for a in args {
+        items.push(a)
+    }
+    mk_list(mut heap, items)
+}
+
+priv fn mk_get_call(mut heap: jolt.vm.heap.Heap, m_sym: jolt.vm.value.JVal, k: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if k.is_keyword() {
+        mk_list(mut heap, [k, m_sym])
+    } else {
+        mk_comp_call(mut heap, "edit-get", [m_sym, k])
+    }
+}
+
+priv fn is_const_literal_fast(v: jolt.vm.value.JVal) -> bool {
+    v.is_nil() || v.is_bool() || v.is_fixnum() || v.is_keyword() || v.is_char() || v.is_string()
+        || v.is_inline_double() || v.is_float32()
+}
+
+priv fn is_stable_literal_key(v: jolt.vm.value.JVal) -> bool {
+    jolt.vm.ops.is_stable_edit_key(v)
+}
+
+priv fn is_unshadowed_core_var(env: jolt.vm.var_ns.VmEnv, cnid: u32, name: str) -> bool {
+    if cnid == env.core_ns_id {
+        return true
+    }
+    let cu = cnid.to_u64()
+    if cu < env.namespaces.len() {
+        let ns_obj = env.namespaces[cu]
+        if ns_obj.mappings.contains(name) || ns_obj.exclusions.contains(name) {
+            return false
+        }
+        if ns_obj.refers.get_view(name) is .Some(vid) {
+            let vi = vid.to_owned().to_u64()
+            if vi < env.vars.len() && env.vars[vi].ns_name != "clojure.core" {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_extra_local(extra_locals: [str], name: str) -> bool {
+    for l in extra_locals {
+        if l == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_core_fn(
+    heap: jolt.vm.heap.Heap,
+    env: jolt.vm.var_ns.VmEnv,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    extra_locals: [str],
+    head: jolt.vm.value.JVal,
+    target_name: str
+) -> Option<(u32, jolt.vm.value.JVal)> {
+    let .Some(sp_id) = jolt.comp.form.symbol_spelling_id(heap, head) else {
+        return .None
+    }
+    let entry = heap.intern.sym_spellings.entries[sp_id.to_u64()]
+    if entry.name != target_name {
+        return .None
+    }
+    match entry.ns {
+        .None => {
+            if jolt.comp.expander.is_local(exp, entry.name) || is_extra_local(extra_locals, entry.name) {
+                return .None
+            }
+            if !is_unshadowed_core_var(env, cur_ns_id, target_name) {
+                return .None
+            }
+        }
+        .Some(ns_s) => {
+            if ns_s != "clojure.core" {
+                return .None
+            }
+        }
+    }
+    let .Some(vid) = jolt.vm.var_ns.find_var(env, "clojure.core", target_name) else {
+        return .None
+    }
+    let vu = vid.to_u64()
+    if vu >= env.vars.len() || env.vars[vu].is_dynamic {
+        return .None
+    }
+    let root = env.vars[vu].root
+    if root.is_sentinel() || root.is_nil() {
+        return .None
+    }
+    .Some((vid, root))
+}
+
+priv fn is_inline_var_sym(
+    heap: jolt.vm.heap.Heap,
+    env: jolt.vm.var_ns.VmEnv,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    extra_locals: [str],
+    v: jolt.vm.value.JVal
+) -> bool {
+    let .Some(sp_id) = jolt.comp.form.symbol_spelling_id(heap, v) else {
+        return false
+    }
+    let entry = heap.intern.sym_spellings.entries[sp_id.to_u64()]
+    match entry.ns {
+        .None => {
+            if jolt.comp.expander.is_local(exp, entry.name) || is_extra_local(extra_locals, entry.name) {
+                return false
+            }
+            if env.core_ns_id != jolt.vm.value.NO_ID && is_unshadowed_core_var(env, cur_ns_id, entry.name) {
+                if jolt.vm.var_ns.find_var(env, "clojure.core", entry.name).is_some() {
+                    return true
+                }
+            }
+            false
+        }
+        .Some(ns_s) => ns_s == "clojure.core" && jolt.vm.var_ns.find_var(env, "clojure.core", entry.name).is_some()
+    }
+}
+
+priv fn is_bare_local_sym(
+    heap: jolt.vm.heap.Heap,
+    exp: jolt.comp.expander.ExpandCtx,
+    extra_locals: [str],
+    v: jolt.vm.value.JVal
+) -> Option<str> {
+    let .Some(sp_id) = jolt.comp.form.symbol_spelling_id(heap, v) else {
+        return .None
+    }
+    let entry = heap.intern.sym_spellings.entries[sp_id.to_u64()]
+    if entry.ns.is_some() {
+        return .None
+    }
+    if jolt.comp.expander.is_local(exp, entry.name) || is_extra_local(extra_locals, entry.name) {
+        return .Some(entry.name.clone())
+    }
+    .None
+}
+
+// ============================================================================
+// Edit step recognition & chain validation
+// ============================================================================
+
+priv fn match_edit_step(
+    heap: jolt.vm.heap.Heap,
+    env: jolt.vm.var_ns.VmEnv,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    extra_locals: [str],
+    form: jolt.vm.value.JVal
+) -> Option<(jolt.vm.value.JVal, EditStep)> {
+    if !jolt.comp.form.is_list(heap, form) {
+        return .None
+    }
+    let items = jolt.comp.form.seq_items(heap, form)
+    if items.len() < 3 {
+        return .None
+    }
+    let head = items[0]
+    let recv = items[1]
+    let args = items[2..items.len()]
+
+    if resolve_core_fn(heap, env, exp, cur_ns_id, extra_locals, head, "assoc") is .Some((vid, root)) {
+        if args.len() < 2 || (args.len() & 1u64) != 0u64 {
+            return .None
+        }
+        let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() / 2)
+        let key_ids: Vec<KeyId> = Vec.with_capacity(args.len() / 2)
+        let operands: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() / 2)
+        let i: u64 = 0
+        while i + 1 < args.len() {
+            let k = args[i]
+            if !is_stable_literal_key(k) {
+                return .None
+            }
+            keys.push(k)
+            key_ids.push(.Const(k))
+            operands.push(args[i + 1])
+            i += 2
+        }
+        return .Some((recv, EditStep {
+            op: .Assoc
+            orig_head: head
+            var_id: vid
+            var_root: root
+            keys: move keys
+            key_ids: move key_ids
+            operands: move operands
+            update_fn_inline: .None
+            clause_test: .None
+            clause_id: -1
+        }))
+    }
+
+    if resolve_core_fn(heap, env, exp, cur_ns_id, extra_locals, head, "dissoc") is .Some((vid, root)) {
+        if args.is_empty() {
+            return .None
+        }
+        let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
+        let key_ids: Vec<KeyId> = Vec.with_capacity(args.len())
+        for k in args {
+            if !is_stable_literal_key(k) {
+                return .None
+            }
+            keys.push(k)
+            key_ids.push(.Const(k))
+        }
+        return .Some((recv, EditStep {
+            op: .Dissoc
+            orig_head: head
+            var_id: vid
+            var_root: root
+            keys: move keys
+            key_ids: move key_ids
+            operands: []
+            update_fn_inline: .None
+            clause_test: .None
+            clause_id: -1
+        }))
+    }
+
+    if resolve_core_fn(heap, env, exp, cur_ns_id, extra_locals, head, "update") is .Some((vid, root)) {
+        if args.len() < 2 {
+            return .None
+        }
+        let k = args[0]
+        let kid: KeyId = if is_stable_literal_key(k) {
+            .Const(k)
+        } else if is_bare_local_sym(heap, exp, extra_locals, k) is .Some(lnm) {
+            .Local(move lnm)
+        } else {
+            return .None
+        }
+        let f_expr = args[1]
+        let inline_fn: Option<jolt.vm.value.JVal> = if is_inline_var_sym(heap, env, exp, cur_ns_id, extra_locals, f_expr) {
+            .Some(f_expr)
+        } else {
+            .None
+        }
+        let operands: Vec<jolt.vm.value.JVal> = []
+        let start_arg: u64 = if inline_fn.is_some() { 2 } else { 1 }
+        for i in start_arg..args.len() {
+            operands.push(args[i])
+        }
+        return .Some((recv, EditStep {
+            op: .Update
+            orig_head: head
+            var_id: vid
+            var_root: root
+            keys: [k]
+            key_ids: [move kid]
+            operands: move operands
+            update_fn_inline: inline_fn
+            clause_test: .None
+            clause_id: -1
+        }))
+    }
+
+    .None
+}
+
+priv fn clone_key_id(id: KeyId) -> KeyId {
+    match id {
+        .Const(v) => .Const(v)
+        .Local(s) => .Local(s.clone())
+    }
+}
+
+priv fn clone_step(s: EditStep) -> EditStep {
+    let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(s.keys.len())
+    for k in s.keys { keys.push(k) }
+    let key_ids: Vec<KeyId> = Vec.with_capacity(s.key_ids.len())
+    for id in s.key_ids { key_ids.push(clone_key_id(id)) }
+    let operands: Vec<jolt.vm.value.JVal> = Vec.with_capacity(s.operands.len())
+    for op in s.operands { operands.push(op) }
+    EditStep {
+        op: s.op
+        orig_head: s.orig_head
+        var_id: s.var_id
+        var_root: s.var_root
+        keys: move keys
+        key_ids: move key_ids
+        operands: move operands
+        update_fn_inline: s.update_fn_inline
+        clause_test: s.clause_test
+        clause_id: s.clause_id
+    }
+}
+
+priv fn unwind_edit_steps(
+    heap: jolt.vm.heap.Heap,
+    env: jolt.vm.var_ns.VmEnv,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    extra_locals: [str],
+    form: jolt.vm.value.JVal
+) -> (jolt.vm.value.JVal, Vec<EditStep>) {
+    let cur = form
+    let rev_steps: Vec<EditStep> = []
+    while match_edit_step(heap, env, exp, cur_ns_id, extra_locals, cur) is .Some((recv, step)) {
+        rev_steps.push(move step)
+        cur = recv
+    }
+    let steps: Vec<EditStep> = Vec.with_capacity(rev_steps.len())
+    let i = rev_steps.len()
+    while i > 0 {
+        i -= 1
+        steps.push(clone_step(rev_steps[i]))
+    }
+    (cur, move steps)
+}
+
+priv fn key_id_is_local(id: KeyId) -> bool {
+    id is .Local(_)
+}
+
+priv fn find_key_id(ids: [KeyId], target: KeyId) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn added_distinct_ids(steps: [EditStep]) -> Vec<KeyId> {
+    let out: Vec<KeyId> = []
+    for s in steps {
+        if s.op != .Dissoc {
+            for id in s.key_ids {
+                if find_key_id(out, id).is_none() {
+                    out.push(clone_key_id(id))
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn count_dissoc_keys(steps: [EditStep]) -> u64 {
+    let n: u64 = 0
+    for s in steps {
+        if s.op == .Dissoc {
+            n += s.key_ids.len()
+        }
+    }
+    n
+}
+
+priv fn ceil_groups(k: u64) -> u64 {
+    if k == 0u64 { 0u64 } else { (k + (MAX_GROUP - 1u64)) / MAX_GROUP }
+}
+
+priv fn keys_fuse(steps: [EditStep]) -> bool {
+    let all_ids: Vec<KeyId> = []
+    let all_ops: Vec<EditOp> = []
+    let has_local = false
+    for s in steps {
+        for id in s.key_ids {
+            if key_id_is_local(id) {
+                has_local = true
+            }
+            all_ids.push(clone_key_id(id))
+            all_ops.push(s.op)
+        }
+    }
+    if all_ids.is_empty() {
+        return false
+    }
+    if has_local {
+        for i in 1..all_ids.len() {
+            if all_ids[i] != all_ids[0] {
+                return false
+            }
+        }
+    }
+    for i in 0..all_ids.len() {
+        let dup = for j in 0..all_ids.len() {
+            if i != j && all_ids[i] == all_ids[j] {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup && all_ops[i] != .Update {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_edit_chain(steps: [EditStep]) -> bool {
+    if steps.len() < 2 {
+        return false
+    }
+    if !keys_fuse(steps) {
+        return false
+    }
+    let added = added_distinct_ids(steps)
+    let gone = count_dissoc_keys(steps)
+    let fused_copies = ceil_groups(added.len()) + ceil_groups(gone)
+    fused_copies < steps.len()
+}
+
+priv fn literal_stable_map_count(heap: jolt.vm.heap.Heap, expr: jolt.vm.value.JVal) -> Option<u64> {
+    if !expr.is_obj() {
+        return .None
+    }
+    let u = expr.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return .None
+    }
+    if !(heap.objs[u].obj is .ArrayMap { .. }) {
+        return .None
+    }
+    let entries = jolt.vm.ops.map_entries_raw(heap, expr)
+    if entries.len() > jolt.vm.heap.ARRAY_MAP_THRESHOLD {
+        return .None
+    }
+    for p in entries {
+        if !is_stable_literal_key(p.0) {
+            return .None
+        }
+    }
+    .Some(entries.len())
+}
+
+// ============================================================================
+// Lowering a validated edit chain into bindings + result expression
+// ============================================================================
+
+priv fn mk_any_of(mut heap: jolt.vm.heap.Heap, tests: [jolt.vm.value.JVal]) -> jolt.vm.value.JVal {
+    let acc = tests[tests.len() - 1]
+    let i = tests.len() - 1
+    while i > 0 {
+        i -= 1
+        acc = mk_if(mut heap, tests[i], jolt.vm.value.JVal.true_val(), acc)
+    }
+    acc
+}
+
+priv fn mk_orig_step_call(
+    mut heap: jolt.vm.heap.Heap,
+    step: EditStep,
+    prev_sym: jolt.vm.value.JVal,
+    op_syms: [jolt.vm.value.JVal]
+) -> jolt.vm.value.JVal {
+    let items: Vec<jolt.vm.value.JVal> = []
+    items.push(step.orig_head)
+    items.push(prev_sym)
+    match step.op {
+        .Assoc => {
+            for j in 0..step.keys.len() {
+                items.push(step.keys[j])
+                items.push(op_syms[j])
+            }
+        }
+        .Dissoc => {
+            for k in step.keys {
+                items.push(k)
+            }
+        }
+        .Update => {
+            items.push(step.keys[0])
+            if step.update_fn_inline is .Some(fn_sym) {
+                items.push(fn_sym)
+            }
+            for os in op_syms {
+                items.push(os)
+            }
+        }
+    }
+    mk_list(mut heap, items)
+}
+
+priv fn lower_edit_chain(
+    mut heap: jolt.vm.heap.Heap,
+    mut gensym_counter: u64,
+    base_expr: jolt.vm.value.JVal,
+    base_lit_count: Option<u64>,
+    steps: [EditStep]
+) -> LoweredParts {
+    let nil_v = jolt.vm.value.JVal.nil()
+    let b_t = jolt.vm.value.JVal.true_val()
+    let b_f = jolt.vm.value.JVal.false_val()
+
+    let m_sym = mk_fresh_sym(mut heap, mut gensym_counter, "m")
+    let ok_sym = mk_fresh_sym(mut heap, mut gensym_counter, "ok")
+
+    // Collect distinct var guards (vid, root).
+    let guard_args: Vec<jolt.vm.value.JVal> = []
+    let seen_vids: Vec<u32> = []
+    for s in steps {
+        let already = for sv in seen_vids {
+            if sv == s.var_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if !already {
+            seen_vids.push(s.var_id)
+            guard_args.push(jolt.vm.value.JVal.fixnum(s.var_id.to_i64()))
+            guard_args.push(s.var_root)
+        }
+    }
+
+    // Count occurrences of each KeyId across steps (to detect repeated updates).
+    let added = added_distinct_ids(steps)
+    let is_local_chain = !added.is_empty() && key_id_is_local(added[0])
+    let all_updates_single_key = added.len() == 1 && count_dissoc_keys(steps) == 0u64 && (
+        for s in steps {
+            if s.op != .Update { break false }
+        } else {
+            true
+        }
+    )
+
+    let repeated_ids: Vec<KeyId> = []
+    for id in added {
+        let cnt: u64 = 0
+        for s in steps {
+            for sid in s.key_ids {
+                if sid == id { cnt += 1u64 }
+            }
+        }
+        if cnt > 1u64 {
+            repeated_ids.push(clone_key_id(id))
+        }
+    }
+
+    // Pre-assign flag symbols for each distinct dynamic cond-> clause_id.
+    // Flag value encoding:
+    //   flag_kind: 0 = unconditional / literal true, 1 = literal false, 2 = dynamic symbol
+    let clause_ids: Vec<i64> = []
+    let clause_flag_kind: Vec<u8> = []
+    let clause_flag_sym: Vec<jolt.vm.value.JVal> = []
+    let clause_test_expr: Vec<jolt.vm.value.JVal> = []
+    for s in steps {
+        if s.clause_id >= 0 {
+            let found = for cid in clause_ids {
+                if cid == s.clause_id { break true }
+            } else {
+                false
+            }
+            if !found {
+                clause_ids.push(s.clause_id)
+                let te = s.clause_test ?? b_t
+                clause_test_expr.push(te)
+                if te.is_true() {
+                    clause_flag_kind.push(0u8)
+                    clause_flag_sym.push(b_t)
+                } else if te.is_false() || te.is_nil() {
+                    clause_flag_kind.push(1u8)
+                    clause_flag_sym.push(b_f)
+                } else {
+                    clause_flag_kind.push(2u8)
+                    clause_flag_sym.push(mk_fresh_sym(mut heap, mut gensym_counter, "f"))
+                }
+            }
+        }
+    }
+
+    // Entry bindings: [m base_expr], optional first clause test, [ok guard].
+    let entry_binds: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    entry_binds.push((m_sym, base_expr))
+
+    if steps[0].clause_id >= 0 {
+        for ci in 0..clause_ids.len() {
+            if clause_ids[ci] == steps[0].clause_id && clause_flag_kind[ci] == 2u8 {
+                let test_b = mk_if(mut heap, clause_test_expr[ci], b_t, b_f)
+                entry_binds.push((clause_flag_sym[ci], test_b))
+                break
+            }
+        }
+    }
+
+    let var_check = mk_comp_call(mut heap, "core-var-root-eq?", guard_args)
+    let base_proven_safe = match base_lit_count {
+        .Some(bc) => !is_local_chain && (bc + added.len() <= jolt.vm.heap.ARRAY_MAP_THRESHOLD)
+        .None => false
+    }
+    let guard_expr = if base_proven_safe {
+        var_check
+    } else if is_local_chain || all_updates_single_key {
+        let slot_chk = mk_comp_call(mut heap, "edit-slot-safe?", [m_sym, steps[0].keys[0]])
+        mk_if(mut heap, var_check, slot_chk, b_f)
+    } else {
+        let chain_chk = mk_comp_call(mut heap, "edit-chain-safe?", [m_sym, jolt.vm.value.JVal.fixnum(added.len().to_i64())])
+        mk_if(mut heap, var_check, chain_chk, b_f)
+    }
+    entry_binds.push((ok_sym, guard_expr))
+
+    // Track current value sym for repeated/updated keys and change tests for edit-fresh.
+    let cur_key_ids: Vec<KeyId> = []
+    let cur_key_syms: Vec<jolt.vm.value.JVal> = []
+    let fresh_change_tests: Vec<jolt.vm.value.JVal> = []
+
+    // Per-step recorded values for building final fused call.
+    let step_op_syms: Vec<Vec<jolt.vm.value.JVal>> = []
+    let step_fast_syms: Vec<Option<jolt.vm.value.JVal>> = []
+    let step_flag_kinds: Vec<u8> = []
+    let step_flag_syms: Vec<jolt.vm.value.JVal> = []
+
+    let step_binds: Vec<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>> = []
+    let prev_miss = m_sym
+
+    for i in 0..steps.len() {
+        let s = steps[i]
+        let sbinds: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+
+        // Find this step's clause flag.
+        let fk: u8 = 0u8
+        let fs = b_t
+        if s.clause_id >= 0 {
+            for ci in 0..clause_ids.len() {
+                if clause_ids[ci] == s.clause_id {
+                    fk = clause_flag_kind[ci]
+                    fs = clause_flag_sym[ci]
+                    if i > 0 && steps[i - 1].clause_id != s.clause_id && fk == 2u8 {
+                        let test_b = mk_if(mut heap, clause_test_expr[ci], b_t, b_f)
+                        sbinds.push((fs, test_b))
+                    }
+                    break
+                }
+            }
+        }
+        step_flag_kinds.push(fk)
+        step_flag_syms.push(fs)
+
+        // Evaluate operands in exact source order.
+        let op_syms: Vec<jolt.vm.value.JVal> = Vec.with_capacity(s.operands.len())
+        for op_e in s.operands {
+            if fk == 1u8 {
+                let vs = mk_fresh_sym(mut heap, mut gensym_counter, "v")
+                sbinds.push((vs, nil_v))
+                op_syms.push(vs)
+            } else if is_const_literal_fast(op_e) {
+                op_syms.push(op_e)
+            } else {
+                let vs = mk_fresh_sym(mut heap, mut gensym_counter, "v")
+                let rhs = if fk == 2u8 { mk_if(mut heap, fs, op_e, nil_v) } else { op_e }
+                sbinds.push((vs, rhs))
+                op_syms.push(vs)
+            }
+        }
+
+        // If Update, run updater at this step's exact position.
+        let fast_sym_opt: Option<jolt.vm.value.JVal> = .None
+        if s.op == .Update {
+            let kid = s.key_ids[0]
+            let is_rep = find_key_id(repeated_ids, kid).is_some()
+            let cur_idx = find_key_id(cur_key_ids, kid)
+            let old_node = match cur_idx {
+                .Some(ci) => cur_key_syms[ci]
+                .None => {
+                    let read_e = mk_get_call(mut heap, m_sym, s.keys[0])
+                    if is_rep {
+                        let osym = mk_fresh_sym(mut heap, mut gensym_counter, "old")
+                        sbinds.push((osym, mk_if(mut heap, ok_sym, read_e, nil_v)))
+                        osym
+                    } else {
+                        read_e
+                    }
+                }
+            }
+            let call_items: Vec<jolt.vm.value.JVal> = []
+            if s.update_fn_inline is .Some(fn_sym) {
+                call_items.push(fn_sym)
+                call_items.push(old_node)
+                for os in op_syms { call_items.push(os) }
+            } else {
+                call_items.push(op_syms[0])
+                call_items.push(old_node)
+                for j in 1..op_syms.len() { call_items.push(op_syms[j]) }
+            }
+            let upd_call = mk_list(mut heap, call_items)
+            let usym = mk_fresh_sym(mut heap, mut gensym_counter, "u")
+            let alt = if is_rep { old_node } else { nil_v }
+            let u_rhs = if fk == 1u8 {
+                alt
+            } else if fk == 2u8 {
+                mk_if(mut heap, ok_sym, mk_if(mut heap, fs, upd_call, alt), nil_v)
+            } else {
+                mk_if(mut heap, ok_sym, upd_call, nil_v)
+            }
+            sbinds.push((usym, u_rhs))
+            fast_sym_opt = .Some(usym)
+            if cur_idx is .Some(ci) {
+                cur_key_syms[ci] = usym
+            } else {
+                cur_key_ids.push(clone_key_id(kid))
+                cur_key_syms.push(usym)
+            }
+            if is_rep {
+                let id_call = mk_list(mut heap, [mk_sym(mut heap, .Some("clojure.core"), "identical?"), usym, old_node])
+                fresh_change_tests.push(mk_if(mut heap, id_call, b_f, b_t))
+            }
+        }
+
+        // Miss-lane call for all steps before the last.
+        if i + 1 < steps.len() {
+            let miss_sym = mk_fresh_sym(mut heap, mut gensym_counter, "miss")
+            let miss_val = if fk == 1u8 {
+                prev_miss
+            } else {
+                let orig_call = mk_orig_step_call(mut heap, s, prev_miss, op_syms)
+                let wrapped = if fk == 2u8 { mk_if(mut heap, fs, orig_call, prev_miss) } else { orig_call }
+                mk_if(mut heap, ok_sym, m_sym, wrapped)
+            }
+            sbinds.push((miss_sym, miss_val))
+            prev_miss = miss_sym
+        }
+
+        step_op_syms.push(move op_syms)
+        step_fast_syms.push(fast_sym_opt)
+        step_binds.push(move sbinds)
+    }
+
+    // Build final fused expression over m_sym.
+    // Collect distinct key entries in first-edit order.
+    let entry_ids: Vec<KeyId> = []
+    let entry_ops: Vec<EditOp> = []
+    let entry_keys: Vec<jolt.vm.value.JVal> = []
+    let entry_vals: Vec<jolt.vm.value.JVal> = []
+    let entry_always_true: Vec<bool> = []
+    let entry_dyn_flags: Vec<Vec<jolt.vm.value.JVal>> = []
+    let any_dynamic_flag = false
+
+    for i in 0..steps.len() {
+        let s = steps[i]
+        let fk = step_flag_kinds[i]
+        let fs = step_flag_syms[i]
+        if fk == 1u8 {
+            continue
+        }
+        if fk == 2u8 {
+            any_dynamic_flag = true
+        }
+        for j in 0..s.key_ids.len() {
+            let kid = s.key_ids[j]
+            let kv = s.keys[j]
+            let vv = match s.op {
+                .Assoc => step_op_syms[i][j]
+                .Update => step_fast_syms[i] ?? nil_v
+                .Dissoc => nil_v
+            }
+            match find_key_id(entry_ids, kid) {
+                .Some(ei) => {
+                    entry_vals[ei] = vv
+                    if fk == 0u8 {
+                        entry_always_true[ei] = true
+                    } else if fk == 2u8 {
+                        entry_dyn_flags[ei].push(fs)
+                    }
+                }
+                .None => {
+                    entry_ids.push(clone_key_id(kid))
+                    entry_ops.push(s.op)
+                    entry_keys.push(kv)
+                    entry_vals.push(vv)
+                    entry_always_true.push(fk == 0u8)
+                    let df: Vec<jolt.vm.value.JVal> = []
+                    if fk == 2u8 { df.push(fs) }
+                    entry_dyn_flags.push(move df)
+                }
+            }
+        }
+    }
+
+    // Separate added (Assoc/Update) and removed (Dissoc) entries.
+    let add_flags: Vec<jolt.vm.value.JVal> = []
+    let add_keys: Vec<jolt.vm.value.JVal> = []
+    let add_vals: Vec<jolt.vm.value.JVal> = []
+    let rm_flags: Vec<jolt.vm.value.JVal> = []
+    let rm_keys: Vec<jolt.vm.value.JVal> = []
+
+    for ei in 0..entry_ids.len() {
+        let flg = if entry_always_true[ei] {
+            b_t
+        } else if !entry_dyn_flags[ei].is_empty() {
+            mk_any_of(mut heap, entry_dyn_flags[ei])
+        } else {
+            continue
+        }
+        if entry_ops[ei] == .Dissoc {
+            rm_flags.push(flg)
+            rm_keys.push(entry_keys[ei])
+        } else {
+            add_flags.push(flg)
+            add_keys.push(entry_keys[ei])
+            add_vals.push(entry_vals[ei])
+        }
+    }
+
+    let acc = m_sym
+    if any_dynamic_flag {
+        let ai: u64 = 0
+        while ai < add_keys.len() {
+            let end = if ai + MAX_GROUP < add_keys.len() { ai + MAX_GROUP } else { add_keys.len() }
+            let cargs: Vec<jolt.vm.value.JVal> = [acc]
+            for k in ai..end {
+                cargs.push(add_flags[k])
+                cargs.push(add_keys[k])
+                cargs.push(add_vals[k])
+            }
+            acc = mk_comp_call(mut heap, "assoc-when", cargs)
+            ai = end
+        }
+        let ri: u64 = 0
+        while ri < rm_keys.len() {
+            let end = if ri + MAX_GROUP < rm_keys.len() { ri + MAX_GROUP } else { rm_keys.len() }
+            let cargs: Vec<jolt.vm.value.JVal> = [acc]
+            for k in ri..end {
+                cargs.push(rm_flags[k])
+                cargs.push(rm_keys[k])
+            }
+            acc = mk_comp_call(mut heap, "dissoc-when", cargs)
+            ri = end
+        }
+    } else {
+        let ai: u64 = 0
+        while ai < add_keys.len() {
+            let end = if ai + MAX_GROUP < add_keys.len() { ai + MAX_GROUP } else { add_keys.len() }
+            let cargs: Vec<jolt.vm.value.JVal> = [acc]
+            for k in ai..end {
+                cargs.push(add_keys[k])
+                cargs.push(add_vals[k])
+            }
+            acc = mk_comp_call(mut heap, "assoc-multi", cargs)
+            ai = end
+        }
+        let ri: u64 = 0
+        while ri < rm_keys.len() {
+            let end = if ri + MAX_GROUP < rm_keys.len() { ri + MAX_GROUP } else { rm_keys.len() }
+            let cargs: Vec<jolt.vm.value.JVal> = [acc]
+            for k in ri..end {
+                cargs.push(rm_keys[k])
+            }
+            acc = mk_comp_call(mut heap, "dissoc-multi", cargs)
+            ri = end
+        }
+    }
+
+    let fast_built = if !fresh_change_tests.is_empty() {
+        let ch = mk_any_of(mut heap, fresh_change_tests)
+        mk_comp_call(mut heap, "edit-fresh", [acc, m_sym, ch])
+    } else {
+        acc
+    }
+
+    // Last step miss-lane call.
+    let last_i = steps.len() - 1
+    let last_s = steps[last_i]
+    let last_fk = step_flag_kinds[last_i]
+    let last_fs = step_flag_syms[last_i]
+    let last_miss = if last_fk == 1u8 {
+        prev_miss
+    } else {
+        let oc = mk_orig_step_call(mut heap, last_s, prev_miss, step_op_syms[last_i])
+        if last_fk == 2u8 { mk_if(mut heap, last_fs, oc, prev_miss) } else { oc }
+    }
+
+    let result_expr = mk_if(mut heap, ok_sym, fast_built, last_miss)
+    LoweredParts {
+        entry_binds: move entry_binds
+        step_binds: move step_binds
+        result_expr
+    }
+}
+
+priv fn parts_to_let_star(mut heap: jolt.vm.heap.Heap, parts: LoweredParts) -> jolt.vm.value.JVal {
+    let flat_binds: Vec<jolt.vm.value.JVal> = []
+    for p in parts.entry_binds {
+        flat_binds.push(p.0)
+        flat_binds.push(p.1)
+    }
+    for sb in parts.step_binds {
+        for p in sb {
+            flat_binds.push(p.0)
+            flat_binds.push(p.1)
+        }
+    }
+    mk_list(mut heap, [mk_sym(mut heap, .None, "let*"), mk_vec(mut heap, flat_binds), parts.result_expr])
+}
+
+// ============================================================================
+// Case 2: let*-threaded single-use chains & cond-> chains
+// ============================================================================
+
+priv fn count_sym_uses(heap: jolt.vm.heap.Heap, expr: jolt.vm.value.JVal, target: str) -> u64 {
+    if jolt.comp.form.is_symbol(heap, expr) {
+        if jolt.comp.form.symbol_spelling_id(heap, expr) is .Some(sp_id) {
+            let e = heap.intern.sym_spellings.entries[sp_id.to_u64()]
+            if e.ns.is_none() && e.name == target {
+                return 1u64
+            }
+        }
+        return 0u64
+    }
+    if jolt.comp.form.is_list(heap, expr) {
+        let items = jolt.comp.form.seq_items(heap, expr)
+        if items.is_empty() {
+            return 0u64
+        }
+        let head = items[0]
+        if jolt.comp.form.is_bare_sym_eq(heap, head, "quote") || jolt.comp.form.is_bare_sym_eq(heap, head, "var") {
+            return 0u64
+        }
+        if (jolt.comp.form.is_bare_sym_eq(heap, head, "let*") || jolt.comp.form.is_bare_sym_eq(heap, head, "loop*"))
+            && items.len() >= 2 && jolt.comp.form.is_vector(heap, items[1])
+        {
+            let binds = jolt.comp.form.seq_items(heap, items[1])
+            let total: u64 = 0
+            let shadowed = false
+            let i: u64 = 0
+            while i + 1 < binds.len() {
+                total += count_sym_uses(heap, binds[i + 1], target)
+                if jolt.comp.form.is_bare_sym_eq(heap, binds[i], target) {
+                    shadowed = true
+                    break
+                }
+                i += 2
+            }
+            if !shadowed {
+                for j in 2..items.len() {
+                    total += count_sym_uses(heap, items[j], target)
+                }
+            }
+            return total
+        }
+        let total: u64 = 0
+        for it in items {
+            total += count_sym_uses(heap, it, target)
+        }
+        return total
+    }
+    if jolt.comp.form.is_vector(heap, expr) {
+        let items = jolt.comp.form.seq_items(heap, expr)
+        let total: u64 = 0
+        for it in items {
+            total += count_sym_uses(heap, it, target)
+        }
+        return total
+    }
+    if jolt.comp.form.is_map(heap, expr) {
+        let entries = jolt.vm.ops.map_entries_raw(heap, expr)
+        let total: u64 = 0
+        for p in entries {
+            total += count_sym_uses(heap, p.0, target) + count_sym_uses(heap, p.1, target)
+        }
+        return total
+    }
+    if jolt.comp.form.is_set(heap, expr) {
+        let items = jolt.comp.form.seq_items(heap, expr)
+        let total: u64 = 0
+        for it in items {
+            total += count_sym_uses(heap, it, target)
+        }
+        return total
+    }
+    0u64
+}
+
+priv fn unwind_let_slot(
+    heap: jolt.vm.heap.Heap,
+    env: jolt.vm.var_ns.VmEnv,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    extra_locals: [str],
+    slot_idx: u64,
+    expr: jolt.vm.value.JVal
+) -> LetSlotInfo {
+    // Check cond-> clause shape: (if test (edit g ...) g)
+    if jolt.comp.form.is_list(heap, expr) {
+        let items = jolt.comp.form.seq_items(heap, expr)
+        if items.len() == 4 && jolt.comp.form.is_bare_sym_eq(heap, items[0], "if") {
+            let test_e = items[1]
+            let then_e = items[2]
+            let else_e = items[3]
+            if is_bare_local_sym(heap, exp, extra_locals, else_e) is .Some(else_nm) {
+                let (base, steps) = unwind_edit_steps(heap, env, exp, cur_ns_id, extra_locals, then_e)
+                if !steps.is_empty() && jolt.comp.form.is_bare_sym_eq(heap, base, else_nm) {
+                    let cid = slot_idx.to_i64()
+                    let tagged: Vec<EditStep> = Vec.with_capacity(steps.len())
+                    for s in steps {
+                        let ns = clone_step(s)
+                        ns.clause_test = .Some(test_e)
+                        ns.clause_id = cid
+                        tagged.push(move ns)
+                    }
+                    return LetSlotInfo {
+                        slot: slot_idx
+                        expr
+                        base
+                        steps: move tagged
+                        is_cond: true
+                        prev: .None
+                    }
+                }
+            }
+        }
+    }
+    let (base, steps) = unwind_edit_steps(heap, env, exp, cur_ns_id, extra_locals, expr)
+    LetSlotInfo {
+        slot: slot_idx
+        expr
+        base
+        steps: move steps
+        is_cond: false
+        prev: .None
+    }
+}
+
+priv fn collect_run_steps(slots: [LetSlotInfo], run: [u64]) -> Vec<EditStep> {
+    let out: Vec<EditStep> = []
+    for si in run {
+        for s in slots[si].steps {
+            out.push(clone_step(s))
+        }
+    }
+    move out
+}
+
+priv fn try_fuse_let_star(
+    mut heap: jolt.vm.heap.Heap,
+    env: jolt.vm.var_ns.VmEnv,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    mut gensym_counter: u64,
+    items: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.value.JVal> {
+    if items.len() < 3 || !jolt.comp.form.is_vector(heap, items[1]) {
+        return .None
+    }
+    let binds = jolt.comp.form.seq_items(heap, items[1])
+    if binds.len() < 2 || (binds.len() & 1u64) != 0u64 {
+        return .None
+    }
+    let nb = binds.len() / 2u64
+    let body = items[2..items.len()]
+
+    let bind_syms: Vec<jolt.vm.value.JVal> = Vec.with_capacity(nb)
+    let bind_names: Vec<str> = Vec.with_capacity(nb)
+    let bind_rhss: Vec<jolt.vm.value.JVal> = Vec.with_capacity(nb)
+    for i in 0..nb {
+        let sym = binds[i * 2]
+        let .Some(nm) = jolt.comp.form.symbol_name(heap, sym) else { return .None }
+        bind_syms.push(sym)
+        bind_names.push(move nm)
+        bind_rhss.push(binds[i * 2 + 1])
+    }
+
+    // Unwind each binding slot (plus final body slot if body has 1 expression).
+    let include_body = body.len() == 1
+    let total_slots = if include_body { nb + 1u64 } else { nb }
+    let slots: Vec<LetSlotInfo> = Vec.with_capacity(total_slots)
+    let seen_locals: Vec<str> = []
+
+    for s in 0..total_slots {
+        let expr = if s < nb { bind_rhss[s] } else { body[0] }
+        let info = unwind_let_slot(heap, env, exp, cur_ns_id, seen_locals, s, expr)
+        // Check if this slot links to an earlier binding slot.
+        if !info.steps.is_empty() && jolt.comp.form.is_symbol(heap, info.base) {
+            if jolt.comp.form.symbol_spelling_id(heap, info.base) is .Some(sp_id) {
+                let be = heap.intern.sym_spellings.entries[sp_id.to_u64()]
+                if be.ns.is_none() {
+                    let bname = be.name.clone()
+                    // Find most recent binding j < s with name == bname.
+                    let found_j: Option<u64> = .None
+                    let k = if s < nb { s } else { nb }
+                    while k > 0 {
+                        k -= 1
+                        if bind_names[k] == bname {
+                            found_j = .Some(k)
+                            break
+                        }
+                    }
+                    if found_j is .Some(j) {
+                        if !slots[j].steps.is_empty() {
+                            // Verify single-use of bind_names[j] across slots (j+1)..nb and body (until shadowed).
+                            let expected_uses: u64 = if info.is_cond { 2u64 } else { 1u64 }
+                            let total_uses: u64 = 0u64
+                            let shadowed = for t in (j + 1u64)..nb {
+                                total_uses += count_sym_uses(heap, bind_rhss[t], bname)
+                                if bind_names[t] == bname {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !shadowed {
+                                for bexpr in body {
+                                    total_uses += count_sym_uses(heap, bexpr, bname)
+                                }
+                            }
+                            // Also verify this slot itself uses bname exactly expected_uses times
+                            // (so test/operands don't also reference it) and no earlier slot already claimed j.
+                            let slot_uses = count_sym_uses(heap, expr, bname)
+                            if total_uses == expected_uses && slot_uses == expected_uses {
+                                info.prev = .Some(j)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        slots.push(move info)
+        if s < nb {
+            seen_locals.push(bind_names[s].clone())
+        }
+    }
+
+    // Build maximal linked runs.
+    let next_of: Vec<i64> = Vec.with_capacity(total_slots)
+    for _ in 0..total_slots { next_of.push(-1) }
+    for s in 0..total_slots {
+        if slots[s].prev is .Some(p) {
+            next_of[p] = s.to_i64()
+        }
+    }
+
+    let raw_runs: Vec<Vec<u64>> = []
+    for s in 0..total_slots {
+        if slots[s].prev.is_none() && next_of[s] >= 0 {
+            let run: Vec<u64> = []
+            let cur: i64 = s.to_i64()
+            while cur >= 0 {
+                run.push(cur.to_u64())
+                cur = next_of[cur.to_u64()]
+            }
+            if run.len() >= 2 {
+                raw_runs.push(move run)
+            }
+        }
+    }
+
+    if raw_runs.is_empty() {
+        return .None
+    }
+
+    // Segment each run into longest valid fusable chains.
+    let fusable_runs: Vec<Vec<u64>> = []
+    for run in raw_runs {
+        let pos: u64 = 0
+        while pos + 2 <= run.len() {
+            let found_end: Option<u64> = .None
+            let end = run.len()
+            while end >= pos + 2 {
+                let seg = run[pos..end]
+                let seg_steps = collect_run_steps(slots, seg)
+                if valid_edit_chain(seg_steps) {
+                    // Also reject if any local key used in seg is shadowed between seg slots.
+                    let local_shadowed = false
+                    for st in seg_steps {
+                        for kid in st.key_ids {
+                            if kid is .Local(knm) {
+                                for si_idx in 0..(seg.len() - 1) {
+                                    let s0 = seg[si_idx]
+                                    let s1 = seg[si_idx + 1]
+                                    for b in s0..s1 {
+                                        if b < nb && bind_names[b] == knm {
+                                            local_shadowed = true
+                                            break
+                                        }
+                                    }
+                                    if local_shadowed { break }
+                                }
+                            }
+                            if local_shadowed { break }
+                        }
+                        if local_shadowed { break }
+                    }
+                    if !local_shadowed {
+                        found_end = .Some(end)
+                        break
+                    }
+                }
+                end -= 1
+            }
+            if found_end is .Some(e) {
+                let out_seg: Vec<u64> = Vec.with_capacity(e - pos)
+                for k in pos..e { out_seg.push(run[k]) }
+                fusable_runs.push(move out_seg)
+                pos = e
+            } else {
+                pos += 1
+            }
+        }
+    }
+
+    if fusable_runs.is_empty() {
+        return .None
+    }
+
+    // Map each slot to its placed bindings and optional final result expr.
+    let slot_has_placed: Vec<bool> = Vec.with_capacity(total_slots)
+    let slot_placed_binds: Vec<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>> = Vec.with_capacity(total_slots)
+    let slot_end_result: Vec<Option<jolt.vm.value.JVal>> = Vec.with_capacity(total_slots)
+    for _ in 0..total_slots {
+        slot_has_placed.push(false)
+        slot_placed_binds.push([])
+        slot_end_result.push(.None)
+    }
+
+    for run in fusable_runs {
+        let first_slot = run[0]
+        let base_expr = slots[first_slot].base
+        // Check if base_expr is a literal map directly OR a local bound to a literal map in this let*.
+        let base_lit_count = literal_stable_map_count(heap, base_expr)
+        if base_lit_count.is_none() && jolt.comp.form.is_symbol(heap, base_expr) {
+            if jolt.comp.form.symbol_spelling_id(heap, base_expr) is .Some(sp_id) {
+                let be = heap.intern.sym_spellings.entries[sp_id.to_u64()]
+                if be.ns.is_none() {
+                    let k = if first_slot < nb { first_slot } else { nb }
+                    while k > 0 {
+                        k -= 1
+                        if bind_names[k] == be.name {
+                            base_lit_count = literal_stable_map_count(heap, bind_rhss[k])
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let steps = collect_run_steps(slots, run)
+        let parts = lower_edit_chain(mut heap, mut gensym_counter, base_expr, base_lit_count, steps)
+
+        let step_offset: u64 = 0
+        for ri in 0..run.len() {
+            let si = run[ri]
+            let nsteps = slots[si].steps.len()
+            let placed: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+            if ri == 0 {
+                for p in parts.entry_binds { placed.push(p) }
+            }
+            for k in step_offset..(step_offset + nsteps) {
+                for p in parts.step_binds[k] { placed.push(p) }
+            }
+            step_offset += nsteps
+            slot_has_placed[si] = true
+            slot_placed_binds[si] = move placed
+        }
+        let last_slot = run[run.len() - 1]
+        slot_end_result[last_slot] = .Some(parts.result_expr)
+    }
+
+    // Reconstruct the let* bindings and body preserving exact order of all unrelated bindings.
+    let out_binds: Vec<jolt.vm.value.JVal> = []
+    for i in 0..nb {
+        if slot_has_placed[i] {
+            for p in slot_placed_binds[i] {
+                out_binds.push(p.0)
+                out_binds.push(p.1)
+            }
+            if slot_end_result[i] is .Some(res_e) {
+                out_binds.push(bind_syms[i])
+                out_binds.push(res_e)
+            }
+        } else {
+            out_binds.push(bind_syms[i])
+            out_binds.push(bind_rhss[i])
+        }
+    }
+
+    let out_list: Vec<jolt.vm.value.JVal> = []
+    out_list.push(mk_sym(mut heap, .None, "let*"))
+    if include_body && slot_has_placed[nb] {
+        for p in slot_placed_binds[nb] {
+            out_binds.push(p.0)
+            out_binds.push(p.1)
+        }
+        out_list.push(mk_vec(mut heap, out_binds))
+        out_list.push(slot_end_result[nb] ?? body[0])
+    } else {
+        out_list.push(mk_vec(mut heap, out_binds))
+        for b in body {
+            out_list.push(b)
+        }
+    }
+    .Some(mk_list(mut heap, out_list))
+}
+
+// ============================================================================
+// Case 3: Sibling assoc-in chains
+// ============================================================================
+
+priv fn same_path_key(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+    if is_stable_literal_key(a) && is_stable_literal_key(b) {
+        return a.word == b.word
+    }
+    if jolt.comp.form.symbol_spelling_id(heap, a) is .Some(sa) {
+        if jolt.comp.form.symbol_spelling_id(heap, b) is .Some(sb) {
+            return sa == sb
+        }
+    }
+    false
+}
+
+priv fn extract_assoc_in_path(
+    heap: jolt.vm.heap.Heap,
+    exp: jolt.comp.expander.ExpandCtx,
+    path_form: jolt.vm.value.JVal
+) -> Option<Vec<jolt.vm.value.JVal>> {
+    if !jolt.comp.form.is_vector(heap, path_form) {
+        return .None
+    }
+    let ks = jolt.comp.form.seq_items(heap, path_form)
+    if ks.is_empty() || ks.len() > MAX_ASSOC_IN_PATH {
+        return .None
+    }
+    for k in ks {
+        if !is_stable_literal_key(k) && is_bare_local_sym(heap, exp, [], k).is_none() {
+            return .None
+        }
+    }
+    .Some(move ks)
+}
+
+priv fn build_path_trie(
+    heap: jolt.vm.heap.Heap,
+    steps: [AssocInStep],
+    indices: [u64],
+    depth: u64,
+    path_len: u64
+) -> Option<TrieNode> {
+    if depth + 1u64 == path_len {
+        let entries: Vec<(jolt.vm.value.JVal, u64)> = Vec.with_capacity(indices.len())
+        for si in indices {
+            entries.push((steps[si].keys[depth], si))
+        }
+        return .Some(TrieNode { is_leaf: true, entries: move entries, edges: [] })
+    }
+    let group_keys: Vec<jolt.vm.value.JVal> = []
+    let group_indices: Vec<Vec<u64>> = []
+    for si in indices {
+        let k = steps[si].keys[depth]
+        let found: Option<u64> = .None
+        for gi in 0..group_keys.len() {
+            if same_path_key(heap, group_keys[gi], k) {
+                found = .Some(gi)
+                break
+            }
+        }
+        if found is .Some(gi) {
+            group_indices[gi].push(si)
+        } else {
+            group_keys.push(k)
+            group_indices.push([si])
+        }
+    }
+    if group_keys.len() > 1 {
+        for gk in group_keys {
+            if !is_stable_literal_key(gk) {
+                return .None
+            }
+        }
+    }
+    let edges: Vec<(jolt.vm.value.JVal, TrieNode)> = Vec.with_capacity(group_keys.len())
+    for gi in 0..group_keys.len() {
+        let .Some(child) = build_path_trie(heap, steps, group_indices[gi], depth + 1u64, path_len) else {
+            return .None
+        }
+        edges.push((group_keys[gi], move child))
+    }
+    .Some(TrieNode { is_leaf: false, entries: [], edges: move edges })
+}
+
+priv fn mk_level_room_check(
+    mut heap: jolt.vm.heap.Heap,
+    level_sym: jolt.vm.value.JVal,
+    ks: [jolt.vm.value.JVal],
+    n: u64
+) -> jolt.vm.value.JVal {
+    let distinct_ks: Vec<jolt.vm.value.JVal> = []
+    for k in ks {
+        let seen = for dk in distinct_ks {
+            if same_path_key(heap, dk, k) { break true }
+        } else {
+            false
+        }
+        if !seen { distinct_ks.push(k) }
+    }
+    let n_val = jolt.vm.value.JVal.fixnum(n.to_i64())
+    let acc = mk_comp_call(mut heap, "edit-key-safe?", [level_sym, distinct_ks[distinct_ks.len() - 1], n_val])
+    let i = distinct_ks.len() - 1
+    while i > 0 {
+        i -= 1
+        let t = mk_comp_call(mut heap, "edit-key-safe?", [level_sym, distinct_ks[i], n_val])
+        acc = mk_if(mut heap, t, acc, jolt.vm.value.JVal.false_val())
+    }
+    acc
+}
+
+priv fn guard_trie_level(
+    mut heap: jolt.vm.heap.Heap,
+    mut gensym_counter: u64,
+    mut binds: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>,
+    ok_sym: jolt.vm.value.JVal,
+    level_sym: jolt.vm.value.JVal,
+    trie: TrieNode
+) -> (jolt.vm.value.JVal, GuardedTrie) {
+    let b_f = jolt.vm.value.JVal.false_val()
+    let nil_v = jolt.vm.value.JVal.nil()
+    if trie.is_leaf {
+        let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(trie.entries.len())
+        let out_entries: Vec<(jolt.vm.value.JVal, u64)> = Vec.with_capacity(trie.entries.len())
+        for e in trie.entries {
+            ks.push(e.0)
+            out_entries.push(e)
+        }
+        let room = mk_level_room_check(mut heap, level_sym, ks, trie.entries.len())
+        let ok2 = mk_fresh_sym(mut heap, mut gensym_counter, "ok")
+        binds.push((ok2, mk_if(mut heap, ok_sym, room, b_f)))
+        return (ok2, GuardedTrie { level_sym, is_leaf: true, entries: move out_entries, edges: [] })
+    }
+    let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(trie.edges.len())
+    for edge in trie.edges { ks.push(edge.0) }
+    let room = mk_level_room_check(mut heap, level_sym, ks, trie.edges.len())
+    let cur_ok = mk_fresh_sym(mut heap, mut gensym_counter, "ok")
+    binds.push((cur_ok, mk_if(mut heap, ok_sym, room, b_f)))
+    let out_edges: Vec<(jolt.vm.value.JVal, GuardedTrie)> = Vec.with_capacity(trie.edges.len())
+    for edge in trie.edges {
+        let child_sym = mk_fresh_sym(mut heap, mut gensym_counter, "c")
+        let read_e = mk_get_call(mut heap, level_sym, edge.0)
+        binds.push((child_sym, mk_if(mut heap, cur_ok, read_e, nil_v)))
+        let (next_ok, child_gt) = guard_trie_level(mut heap, mut gensym_counter, mut binds, cur_ok, child_sym, edge.1)
+        cur_ok = next_ok
+        out_edges.push((edge.0, move child_gt))
+    }
+    (cur_ok, GuardedTrie { level_sym, is_leaf: false, entries: [], edges: move out_edges })
+}
+
+priv fn build_assoc_in_fast(
+    mut heap: jolt.vm.heap.Heap,
+    gt: GuardedTrie,
+    val_syms: [jolt.vm.value.JVal]
+) -> jolt.vm.value.JVal {
+    let pair_ks: Vec<jolt.vm.value.JVal> = []
+    let pair_vs: Vec<jolt.vm.value.JVal> = []
+    if gt.is_leaf {
+        for e in gt.entries {
+            pair_ks.push(e.0)
+            pair_vs.push(val_syms[e.1])
+        }
+    } else {
+        for edge in gt.edges {
+            pair_ks.push(edge.0)
+            pair_vs.push(build_assoc_in_fast(mut heap, edge.1, val_syms))
+        }
+    }
+    let acc = gt.level_sym
+    let i: u64 = 0
+    while i < pair_ks.len() {
+        let end = if i + MAX_GROUP < pair_ks.len() { i + MAX_GROUP } else { pair_ks.len() }
+        let cargs: Vec<jolt.vm.value.JVal> = [acc]
+        for j in i..end {
+            cargs.push(pair_ks[j])
+            cargs.push(pair_vs[j])
+        }
+        acc = mk_comp_call(mut heap, "assoc-multi", cargs)
+        i = end
+    }
+    acc
+}
+
+priv fn try_fuse_assoc_in(
+    mut heap: jolt.vm.heap.Heap,
+    env: jolt.vm.var_ns.VmEnv,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    mut gensym_counter: u64,
+    form: jolt.vm.value.JVal
+) -> Option<jolt.vm.value.JVal> {
+    let cur = form
+    let rev_steps: Vec<AssocInStep> = []
+    let ai_vid: u32 = jolt.vm.value.NO_ID
+    let ai_root = jolt.vm.value.JVal.nil()
+
+    while rev_steps.len() < MAX_ASSOC_IN_STEPS && jolt.comp.form.is_list(heap, cur) {
+        let items = jolt.comp.form.seq_items(heap, cur)
+        if items.len() != 4 {
+            break
+        }
+        let .Some((vid, root)) = resolve_core_fn(heap, env, exp, cur_ns_id, [], items[0], "assoc-in") else {
+            break
+        }
+        let .Some(ks) = extract_assoc_in_path(heap, exp, items[2]) else {
+            break
+        }
+        ai_vid = vid
+        ai_root = root
+        rev_steps.push(AssocInStep {
+            orig_head: items[0]
+            path_form: items[2]
+            keys: move ks
+            val_expr: items[3]
+        })
+        cur = items[1]
+    }
+    if rev_steps.len() < 2 || ai_vid == jolt.vm.value.NO_ID {
+        return .None
+    }
+    let path_len = rev_steps[0].keys.len()
+    for s in rev_steps {
+        if s.keys.len() != path_len {
+            return .None
+        }
+    }
+    // Reverse to innermost-first order.
+    let steps: Vec<AssocInStep> = Vec.with_capacity(rev_steps.len())
+    let idxs: Vec<u64> = Vec.with_capacity(rev_steps.len())
+    let ri = rev_steps.len()
+    let si: u64 = 0
+    while ri > 0 {
+        ri -= 1
+        let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(rev_steps[ri].keys.len())
+        for k in rev_steps[ri].keys { ks.push(k) }
+        steps.push(AssocInStep {
+            orig_head: rev_steps[ri].orig_head
+            path_form: rev_steps[ri].path_form
+            keys: move ks
+            val_expr: rev_steps[ri].val_expr
+        })
+        idxs.push(si)
+        si += 1
+    }
+
+    let .Some(trie) = build_path_trie(heap, steps, idxs, 0u64, path_len) else {
+        return .None
+    }
+
+    let m_sym = mk_fresh_sym(mut heap, mut gensym_counter, "m")
+    let ok0 = mk_fresh_sym(mut heap, mut gensym_counter, "ok")
+    let binds: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    binds.push((m_sym, cur))
+    let root_chk = mk_comp_call(mut heap, "core-var-root-eq?", [jolt.vm.value.JVal.fixnum(ai_vid.to_i64()), ai_root])
+    binds.push((ok0, root_chk))
+    let (ok_sym, guarded_trie) = guard_trie_level(mut heap, mut gensym_counter, mut binds, ok0, m_sym, trie)
+
+    let val_syms: Vec<jolt.vm.value.JVal> = Vec.with_capacity(steps.len())
+    let prev_miss = m_sym
+    for i in 0..steps.len() {
+        let ve = steps[i].val_expr
+        let vs = if is_const_literal_fast(ve) {
+            ve
+        } else {
+            let s = mk_fresh_sym(mut heap, mut gensym_counter, "v")
+            binds.push((s, ve))
+            s
+        }
+        val_syms.push(vs)
+        if i + 1 < steps.len() {
+            let ms = mk_fresh_sym(mut heap, mut gensym_counter, "miss")
+            let orig_call = mk_list(mut heap, [steps[i].orig_head, prev_miss, steps[i].path_form, vs])
+            binds.push((ms, mk_if(mut heap, ok_sym, m_sym, orig_call)))
+            prev_miss = ms
+        }
+    }
+
+    let fast_built = build_assoc_in_fast(mut heap, guarded_trie, val_syms)
+    let last_i = steps.len() - 1
+    let last_miss = mk_list(mut heap, [steps[last_i].orig_head, prev_miss, steps[last_i].path_form, val_syms[last_i]])
+    let result_expr = mk_if(mut heap, ok_sym, fast_built, last_miss)
+
+    let flat_binds: Vec<jolt.vm.value.JVal> = Vec.with_capacity(binds.len() * 2)
+    for p in binds {
+        flat_binds.push(p.0)
+        flat_binds.push(p.1)
+    }
+    .Some(mk_list(mut heap, [mk_sym(mut heap, .None, "let*"), mk_vec(mut heap, flat_binds), result_expr]))
+}
+
+// ============================================================================
+// Public pass entry point
+// ============================================================================
+
+pub fn fuse_edit_chains_form(
+    mut heap: jolt.vm.heap.Heap,
+    env: jolt.vm.var_ns.VmEnv,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    mut gensym_counter: u64,
+    form: jolt.vm.value.JVal
+) -> Option<jolt.vm.value.JVal> {
+    if !jolt.comp.form.is_list(heap, form) {
+        return .None
+    }
+    let .Some(head) = jolt.comp.form.list_first_head(heap, form) else {
+        return .None
+    }
+    let .Some(sp_id) = jolt.comp.form.symbol_spelling_id(heap, head) else {
+        return .None
+    }
+    let head_kind: u8 = {
+        let e = heap.intern.sym_spellings.entries[sp_id.to_u64()]
+        match e.ns {
+            .None => {
+                if e.name == "let*" { 1u8 }
+                else if e.name == "assoc" || e.name == "dissoc" || e.name == "update" { 2u8 }
+                else if e.name == "assoc-in" { 3u8 }
+                else { 0u8 }
+            }
+            .Some(ns_s) => {
+                if ns_s == "clojure.core" {
+                    if e.name == "assoc" || e.name == "dissoc" || e.name == "update" { 2u8 }
+                    else if e.name == "assoc-in" { 3u8 }
+                    else { 0u8 }
+                } else {
+                    0u8
+                }
+            }
+        }
+    }
+    if head_kind == 0u8 {
+        return .None
+    }
+    if head_kind == 1u8 {
+        let items = jolt.comp.form.seq_items(heap, form)
+        return try_fuse_let_star(mut heap, env, exp, cur_ns_id, mut gensym_counter, items)
+    }
+    if head_kind == 2u8 {
+        let (base, steps) = unwind_edit_steps(heap, env, exp, cur_ns_id, [], form)
+        if !valid_edit_chain(steps) {
+            return .None
+        }
+        let base_lit = literal_stable_map_count(heap, base)
+        let parts = lower_edit_chain(mut heap, mut gensym_counter, base, base_lit, steps)
+        return .Some(parts_to_let_star(mut heap, parts))
+    }
+    try_fuse_assoc_in(mut heap, env, exp, cur_ns_id, mut gensym_counter, form)
+}

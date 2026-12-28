@@ -1647,3 +1647,124 @@ test "jolt_comp_qw1_corpus_and_expander_regressions" {
         .Err(d) => { dbg(d.message); assert false }
     }
 }
+
+priv fn eval_rt_pr(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, src: str) -> str {
+    let sv = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [sv]) {
+        .Ok(v) => jolt.rt.print_read.pr_str(vm.heap, v)
+        .Err(e) => {
+            let msg = jolt.vm.eval.throwable_message(vm.heap, e)
+            "ERR:$msg"
+        }
+    }
+}
+
+test "jolt_comp_edit_chain_fusion_and_fallbacks" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+    // 0. Directly verify fuse_edit_chains_form rewrites nested -> and cond-> chains.
+    let rctx = jolt.comp.form.ReadContext.with_ns("user")
+    let f1 = match jolt.comp.form.read_one_form(mut vm.heap, mut rctx, "(-> {:a 1 :b 2} (assoc :c 3) (assoc :d 4) (dissoc :b))") {
+        .Ok(.Some(f)) => f
+        _ => { assert false; jolt.vm.value.JVal.nil() }
+    }
+    let ectx = jolt.comp.expander.ExpandCtx.new("user")
+    let exp1 = jolt.comp.expander.macroexpand(mut vm, mut ectx, f1).ok() ?? jolt.vm.value.JVal.nil()
+    let gc1: u64 = 1
+    let fused1 = jolt.comp.edit_chains.fuse_edit_chains_form(mut vm.heap, vm.env, ectx, vm.env.user_ns_id, mut gc1, exp1)
+    assert fused1 is .Some(ff1) && jolt.rt.print_read.pr_str(vm.heap, ff1).contains("jolt.comp/assoc-multi")
+
+    let f2 = match jolt.comp.form.read_one_form(mut vm.heap, mut rctx, "(cond-> {:a 1 :b 2} true (update :a inc) (even? 2) (assoc :c 3))") {
+        .Ok(.Some(f)) => f
+        _ => { assert false; jolt.vm.value.JVal.nil() }
+    }
+    let exp2 = jolt.comp.expander.macroexpand(mut vm, mut ectx, f2).ok() ?? jolt.vm.value.JVal.nil()
+    let fused2 = jolt.comp.edit_chains.fuse_edit_chains_form(mut vm.heap, vm.env, ectx, vm.env.user_ns_id, mut gc1, exp2)
+    assert fused2 is .Some(ff2) && jolt.rt.print_read.pr_str(vm.heap, ff2).contains("jolt.comp/assoc-when")
+
+    // 1. Nested -> assoc/dissoc on literal and dynamic maps
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [i 10 r (-> {:a i :b 2 :c 3 :d 4} (assoc :e (+ i 1)) (assoc :f (+ i 2)) (dissoc :b) (assoc :g (+ i 3)))] [(:a r) (:b r) (:c r) (:d r) (:e r) (:f r) (:g r) (count r)])")
+        == "[10 nil 3 4 11 12 13 6]"
+
+    // 2. cond-> with update/assoc/dissoc & skipped clause zero-evaluation check
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [log (atom []) f (fn [i] (cond-> {:a i :b 1 :c 2} true (update :a inc) (even? i) (assoc :d (do (swap! log conj [:d i]) 10)) (odd? i) (update :b (fn [x y] (swap! log conj [:b i]) (+ x y)) 3) true (assoc :e 5)))] (let [r0 (f 4) r1 (f 5)] [(= r0 {:a 5 :b 1 :c 2 :d 10 :e 5}) (= r1 {:a 6 :b 4 :c 2 :e 5}) @log]))")
+        == "[true true [[:d 4] [:b 5]]]"
+
+    // 3. Repeated-key update & edit-fresh identity semantics
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [m {:a 5 :b 1} r1 (-> m (update :a inc) (update :a dec)) r2 (-> m (update :a identity) (update :a identity))] [(= m r1) (identical? m r1) (= m r2) (identical? m r2)])")
+        == "[true false true true]"
+
+    // 4. Side-effect evaluation order (nested + interleaved let bindings)
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [log (atom []) r (let [m1 (assoc {:x 0} :a (do (swap! log conj :a) 1)) _ (swap! log conj :mid) m2 (assoc m1 :b (do (swap! log conj :b) 2))] m2)] [(= r {:x 0 :a 1 :b 2}) @log])")
+        == "[true [:a :mid :b]]"
+
+    // 5. with-redefs miss fallbacks for assoc, dissoc, update, assoc-in
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [calls (atom 0) orig-assoc assoc] (with-redefs [assoc (fn [m & kvs] (swap! calls inc) (apply orig-assoc m kvs))] (let [r (-> {:a 1} (assoc :b 2) (assoc :c 3))] [(= r {:a 1 :b 2 :c 3}) @calls])))")
+        == "[true 2]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [calls (atom 0) orig-upd update] (with-redefs [update (fn [m k f & xs] (swap! calls inc) (apply orig-upd m k f xs))] (let [r (cond-> {:a 1 :b 2} true (update :a inc) true (update :b inc))] [(= r {:a 2 :b 3}) @calls])))")
+        == "[true 2]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [calls (atom 0) orig-ai assoc-in] (with-redefs [assoc-in (fn [m ks v] (swap! calls inc) (orig-ai m ks v))] (let [r (-> {:a {:b 1}} (assoc-in [:a :b] 2) (assoc-in [:a :c] 3))] [(= r {:a {:b 2 :c 3}}) @calls])))")
+        == "[true 2]"
+
+    // 6. Non-map / defrecord / vector / >8-key promoting ArrayMap fallbacks
+    assert eval_rt_pr(mut vm, mut rt,
+        "(defrecord EcRec [a b]) (let [r (-> (->EcRec 1 2) (assoc :a 10) (assoc :c 30))] [(:a r) (:b r) (:c r) (instance? EcRec r)])")
+        == "[10 2 30 true]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [v (-> [10 20 30] (update 1 inc) (update 1 * 2))] v)")
+        == "[10 42 30]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [m {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5 :k6 6} r (-> m (assoc :k7 7) (assoc :k8 8) (assoc :k9 9) (assoc :k10 10))] [(count r) (:k1 r) (:k9 r) (:k10 r)])")
+        == "[10 1 9 10]"
+
+    // 7. Sibling assoc-in chains & shadowed local assoc
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [r (-> {:a {:b 1 :x 9}} (assoc-in [:a :b] 2) (assoc-in [:a :c] 3) (assoc-in [:a :d] 4))] [(= r {:a {:b 2 :x 9 :c 3 :d 4}})])")
+        == "[true]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [assoc (fn [m k v] (conj m [k v])) m1 (assoc [] :a 1) m2 (assoc m1 :b 2)] m2)")
+        == "[[:a 1] [:b 2]]"
+}
+
+test "jolt_comp_2arg_keyword_call_and_fixed_arity_multimethods" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+    // 1. 2-arg literal keyword call (:kw m default) across ArrayMap, HashMap, RecordInstance, nil
+    assert eval_rt_pr(mut vm, mut rt,
+        "(defrecord KwRec [a b]) (let [am {:a 1 :n nil} hm {:a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :h 8 :i 9} rec (assoc (->KwRec 10 nil) :ext 99)] [(:a am 0) (:z am 42) (:n am 42) (:i hm 0) (:z hm 77) (:a rec 0) (:b rec 55) (:ext rec 0) (:z rec 88) (:z nil 99)])")
+        == "[1 42 nil 9 77 10 nil 99 88 99]"
+
+    // 2. Fixed-arity multimethods: 0, 1, 2, 3, 4 args (keyword dispatch & fn dispatch)
+    assert eval_rt_pr(mut vm, mut rt,
+        "(defmulti mm-kw :kind) (defmethod mm-kw :add [m] (+ (:x m) (:y m))) (defmethod mm-kw :mul [m] (* (:x m) (:y m))) (defmethod mm-kw :default [_] -1) [(mm-kw {:kind :add :x 3 :y 4}) (mm-kw {:kind :mul :x 3 :y 4}) (mm-kw {:kind :other})]")
+        == "[7 12 -1]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "(defmulti mm-ar (fn [& xs] (count xs))) (defmethod mm-ar 0 [] :zero) (defmethod mm-ar 1 [a] [:one a]) (defmethod mm-ar 2 [a b] [:two a b]) (defmethod mm-ar 3 [a b c] [:three a b c]) (defmethod mm-ar 4 [a b c d] [:four a b c d]) [(mm-ar) (mm-ar 1) (mm-ar 1 2) (mm-ar 1 2 3) (mm-ar 1 2 3 4)]")
+        == "[:zero [:one 1] [:two 1 2] [:three 1 2 3] [:four 1 2 3 4]]"
+
+    // 3. Hierarchy derive / prefer-method / underive / remove-method cache invalidation
+    assert eval_rt_pr(mut vm, mut rt,
+        "(defmulti mm-h identity) (defmethod mm-h ::parent [_] :parent) (defmethod mm-h ::alt [_] :alt) (defmethod mm-h :default [_] :default) (derive ::child ::parent) (let [r1 (mm-h ::child) r2 (mm-h ::child) _ (derive ::child ::alt) _ (prefer-method mm-h ::alt ::parent) r3 (mm-h ::child) _ (underive ::child ::alt) r4 (mm-h ::child) _ (remove-method mm-h ::parent) r5 (mm-h ::child)] [r1 r2 r3 r4 r5])")
+        == "[:parent :parent :alt :parent :default]"
+
+    // 4. Custom :hierarchy var (and atom-backed hierarchy) invalidation
+    assert eval_rt_pr(mut vm, mut rt,
+        "(def my-h (atom (make-hierarchy))) (defmulti mm-ch identity :hierarchy #'my-h) (defmethod mm-ch ::base [_] :base) (defmethod mm-ch :default [_] :def) (let [r0 (mm-ch ::sub) _ (swap! my-h derive ::sub ::base) r1 (mm-ch ::sub) _ (swap! my-h underive ::sub ::base) r2 (mm-ch ::sub)] [r0 r1 r2])")
+        == "[:def :base :def]"
+
+    // 5. Multi-arg assoc, dissoc, conj runtime paths
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(assoc {:a 1} :b 2 :c 3 :d 4) (dissoc {:a 1 :b 2 :c 3 :d 4} :b :d) (conj [1 2] 3 4 5)]")
+        == "[{:a 1, :b 2, :c 3, :d 4} {:a 1, :c 3} [1 2 3 4 5]]"
+}

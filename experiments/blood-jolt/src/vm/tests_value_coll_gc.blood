@@ -1209,6 +1209,8 @@ test "jolt_vm_heap_slot_64b_and_new_variant_layouts" {
         hierarchy_var: nil_v
         method_table: m2
         prefer_table: heap.empty_map_val
+        cache_map: nil_v
+        cache_hier: nil_v
         version: 1u64
     })))
     let cell_id = jolt.vm.heap.alloc_obj_id(mut heap, .BindingCell { val: m1, owner_id: 7u64 })
@@ -1286,4 +1288,124 @@ test "jolt_vm_gc_bitmap_boundaries_and_reuse_fuzz" {
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
     assert heap.live_objs == 4u64
     assert heap.intern.strings.live_count == 0u64
+}
+
+test "jolt_vm_val_multi_edit_and_gc_buffer_recycling" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let b_t = jolt.vm.value.JVal.true_val()
+    let b_f = jolt.vm.value.JVal.false_val()
+    let ka = jolt.vm.heap.intern_keyword(mut heap, .None, "a")
+    let kb = jolt.vm.heap.intern_keyword(mut heap, .None, "b")
+    let kc = jolt.vm.heap.intern_keyword(mut heap, .None, "c")
+    let kd = jolt.vm.heap.intern_keyword(mut heap, .None, "d")
+    let ke = jolt.vm.heap.intern_keyword(mut heap, .None, "e")
+    let kf = jolt.vm.heap.intern_keyword(mut heap, .None, "f")
+    let kg = jolt.vm.heap.intern_keyword(mut heap, .None, "g")
+    let kh = jolt.vm.heap.intern_keyword(mut heap, .None, "h")
+    let ki = jolt.vm.heap.intern_keyword(mut heap, .None, "i")
+    let v1 = jolt.vm.value.JVal.fixnum(1)
+    let v2 = jolt.vm.value.JVal.fixnum(2)
+    let v3 = jolt.vm.value.JVal.fixnum(3)
+    let v4 = jolt.vm.value.JVal.fixnum(4)
+    let v9 = jolt.vm.value.JVal.fixnum(9)
+
+    // 1. map_assoc_multi: nil base, duplicate keys (later wins, first-appearance order)
+    let m_nil = jolt.vm.ops.map_assoc_multi(mut heap, nil_v, [ka, v1, kb, v2, ka, v9]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, m_nil) == 2u32
+    assert jolt.vm.ops.map_get(heap, m_nil, ka, nil_v) == v9
+    assert jolt.vm.ops.map_get(heap, m_nil, kb, nil_v) == v2
+    let nil_raw = jolt.vm.ops.map_entries_raw(heap, m_nil)
+    assert nil_raw.len() == 2 && nil_raw[0].0 == ka && nil_raw[1].0 == kb
+
+    // 2. map_assoc_multi: ArrayMap single-copy update, identical fast-return, and promotion > 8
+    let m_same = jolt.vm.ops.map_assoc_multi(mut heap, m_nil, [ka, v9, kb, v2]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.identical(m_same, m_nil)
+    let m6 = jolt.vm.ops.map_assoc_multi(mut heap, m_nil, [kc, v3, kd, v4, ke, v1, kf, v2]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, m6) == 6u32
+    assert heap.objs[m6.as_obj_id().to_u64()].obj is .ArrayMap { .. }
+    let m9 = jolt.vm.ops.map_assoc_multi(mut heap, m6, [kg, v1, kh, v2, ki, v3]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, m9) == 9u32
+    assert heap.objs[m9.as_obj_id().to_u64()].obj is .HashMap { .. }
+    assert jolt.vm.ops.map_get(heap, m9, ki, nil_v) == v3
+    assert jolt.vm.ops.map_assoc_multi(mut heap, m6, [ka]).is_err()
+
+    // 3. map_dissoc_multi: ArrayMap order-preserving, miss returns identical, empty keeps meta
+    let meta_m = jolt.vm.ops.map_from_pairs(mut heap, [(ka, b_t)])
+    let m4 = jolt.vm.ops.map_from_pairs_with_meta(mut heap, [(ka, v1), (kb, v2), (kc, v3), (kd, v4)], meta_m)
+    let m4_miss = jolt.vm.ops.map_dissoc_multi(mut heap, m4, [ke, kf]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.identical(m4_miss, m4)
+    let m2 = jolt.vm.ops.map_dissoc_multi(mut heap, m4, [kb, kd, ke]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, m2) == 2u32
+    let m2_raw = jolt.vm.ops.map_entries_raw(heap, m2)
+    assert m2_raw[0].0 == ka && m2_raw[1].0 == kc
+    assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, m2), meta_m)
+    let m0 = jolt.vm.ops.map_dissoc_multi(mut heap, m2, [ka, kc]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, m0) == 0u32
+    assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, m0), meta_m)
+
+    // 4. map_assoc_when & map_dissoc_when
+    let mw0 = jolt.vm.ops.map_assoc_when(mut heap, m2, [b_f, ke, v1, nil_v, kf, v2]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.identical(mw0, m2)
+    let mw2 = jolt.vm.ops.map_assoc_when(mut heap, m2, [b_t, ke, v1, b_f, kf, v2, b_t, kg, v3]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, mw2) == 4u32
+    assert jolt.vm.ops.map_get(heap, mw2, ke, nil_v) == v1
+    assert jolt.vm.ops.map_get(heap, mw2, kf, nil_v) == nil_v
+    assert jolt.vm.ops.map_get(heap, mw2, kg, nil_v) == v3
+    let md1 = jolt.vm.ops.map_dissoc_when(mut heap, mw2, [b_f, ka, b_t, ke, b_t, kg]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, md1) == 2u32
+    assert jolt.vm.ops.map_contains(heap, md1, ka) && !jolt.vm.ops.map_contains(heap, md1, ke)
+
+    // 5. Safety & freshness helpers
+    assert jolt.vm.ops.map_edit_chain_safe(heap, nil_v, 4u64)
+    assert jolt.vm.ops.map_edit_chain_safe(heap, m6, 2u64)
+    assert !jolt.vm.ops.map_edit_chain_safe(heap, m6, 3u64)
+    assert !jolt.vm.ops.map_edit_chain_safe(heap, m9, 1u64)
+    assert jolt.vm.ops.map_edit_key_safe(heap, m9, ka, 1u64)
+    let s_key = jolt.vm.heap.alloc_string(mut heap, "non-stable")
+    assert !jolt.vm.ops.map_edit_key_safe(heap, m9, s_key, 1u64)
+    let v_base = jolt.vm.ops.vec_from_slice(mut heap, [v1, v2])
+    assert jolt.vm.ops.map_edit_slot_safe(heap, v_base, jolt.vm.value.JVal.fixnum(0))
+    assert jolt.vm.ops.map_edit_slot_safe(heap, v_base, jolt.vm.value.JVal.fixnum(2))
+    assert !jolt.vm.ops.map_edit_slot_safe(heap, v_base, jolt.vm.value.JVal.fixnum(3))
+    assert !jolt.vm.ops.map_edit_slot_safe(heap, v_base, jolt.vm.value.JVal.fixnum(-1))
+    assert jolt.vm.ops.identical(jolt.vm.ops.map_edit_fresh(mut heap, m2, m2, false), m2)
+    let fresh_m2 = jolt.vm.ops.map_edit_fresh(mut heap, m2, m2, true)
+    assert !jolt.vm.ops.identical(fresh_m2, m2)
+    assert jolt.vm.ops.equiv(heap, fresh_m2, m2)
+
+    // 6. vec_conj_multi + transient vector zero-copy tail flush
+    let vm_res = jolt.vm.ops.vec_conj_multi(mut heap, v_base, [v3, v4, v9]).ok() ?? heap.empty_vec_val
+    assert jolt.vm.ops.vec_count(heap, vm_res) == 5u32
+    assert jolt.vm.ops.vec_nth(heap, vm_res, 4u32) == .Ok(v9)
+    let tv = jolt.vm.ops.vec_transient(mut heap, heap.empty_vec_val)
+    for i in 0..100 {
+        let _ = jolt.vm.ops.tvec_conj(mut heap, tv, jolt.vm.value.JVal.fixnum(i.to_i64()))
+    }
+    let pv = jolt.vm.ops.tvec_persistent(mut heap, tv).ok() ?? heap.empty_vec_val
+    assert jolt.vm.ops.vec_count(heap, pv) == 100u32
+    assert jolt.vm.ops.vec_nth(heap, pv, 0u32) == .Ok(jolt.vm.value.JVal.fixnum(0))
+    assert jolt.vm.ops.vec_nth(heap, pv, 63u32) == .Ok(jolt.vm.value.JVal.fixnum(63))
+    assert jolt.vm.ops.vec_nth(heap, pv, 99u32) == .Ok(jolt.vm.value.JVal.fixnum(99))
+
+    // 7. GC buffer recycling: dead Vectors, Closures, ArrayMaps, VecNode Leafs, HamtNode Bitmaps
+    let dead_str = jolt.vm.heap.alloc_string(mut heap, "must-be-reclaimed")
+    let _dead_cl = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: 0u32, upvalues: [dead_str, v1], meta: nil_v })
+    let _dead_am = jolt.vm.ops.map_from_pairs(mut heap, [(ka, dead_str), (kb, v2)])
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert !heap.free_jval_vecs.is_empty()
+    assert !heap.free_pair_vecs.is_empty()
+    assert !heap.free_hamt_entry_vecs.is_empty()
+    assert heap.free_jval_vecs.len() <= jolt.vm.heap.MAX_RECYCLED_VECS
+    assert heap.free_pair_vecs.len() <= jolt.vm.heap.MAX_RECYCLED_VECS
+    assert heap.free_hamt_entry_vecs.len() <= jolt.vm.heap.MAX_RECYCLED_VECS
+    // Recycled buffers must be cleared and retain no dead JVals.
+    for bv in heap.free_jval_vecs { assert bv.is_empty() }
+    for pv_b in heap.free_pair_vecs { assert pv_b.is_empty() }
+    for hv in heap.free_hamt_entry_vecs { assert hv.is_empty() }
+    assert heap.intern.strings.live_count == 0u64
+    let rj = jolt.vm.heap.take_jval_vec(mut heap, 8)
+    let rp = jolt.vm.heap.take_pair_vec(mut heap, 8)
+    let rh = jolt.vm.heap.take_hamt_entry_vec(mut heap, 8)
+    assert rj.is_empty() && rp.is_empty() && rh.is_empty()
 }
