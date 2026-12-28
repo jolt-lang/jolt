@@ -1834,6 +1834,35 @@ test "jolt_vm_gc_cached_persistent_paths_keep_a_live_boundary_and_retire_removed
     assert !vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
 }
 
+test "jolt_vm_gc_literal_atom_rechecks_the_table_and_all_mutable_edges" {
+    let vm = jolt.vm.eval.Vm.new()
+    vm.proto_roots.enabled = true
+    let nil_v = jolt.vm.value.JVal.nil()
+    let key = jolt.vm.value.JVal.fixnum(1)
+    let old = jolt.vm.heap.alloc_string(mut vm.heap, "old method")
+    let table = jolt.vm.ops.map_from_pairs(mut vm.heap, [(key, old)])
+    let atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: table, meta: nil_v, validator: nil_v, watches: nil_v })
+    let ret = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+    assert jolt.vm.eval.register_proto(mut vm, mk_proto("read", 1, 0, [ret], [atom, atom])).is_ok()
+    for _ in 0..3 { let _ = jolt.vm.eval.collect_vm_gc(mut vm) }
+    let ti = table.as_obj_id().to_u64()
+    assert (vm.heap.objs[ti].flags & jolt.vm.heap.SLOT_FLAG_SHARED) != 0
+    let watch = jolt.vm.heap.alloc_string(mut vm.heap, "watch")
+    let ai = atom.as_obj_id().to_u64()
+    vm.heap.objs[ai].obj = .Atom { val: table, meta: nil_v, validator: nil_v, watches: watch }
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert vm.heap.intern.strings.entries[watch.as_string_id().to_u64()].alive
+    let fresh = jolt.vm.heap.alloc_string(mut vm.heap, "new method")
+    let replacement = jolt.vm.ops.map_from_pairs(mut vm.heap, [(key, fresh)])
+    vm.heap.objs[ai].obj = .Atom { val: replacement, meta: nil_v, validator: nil_v, watches: nil_v }
+    for _ in 0..2 { let _ = jolt.vm.eval.collect_vm_gc(mut vm) }
+    assert !vm.heap.objs[ti].alive
+    assert !vm.heap.intern.strings.entries[old.as_string_id().to_u64()].alive
+    assert !vm.heap.intern.strings.entries[watch.as_string_id().to_u64()].alive
+    assert vm.heap.intern.strings.entries[fresh.as_string_id().to_u64()].alive
+    assert jolt.vm.ops.map_get_opt(vm.heap, replacement, key) == .Some(fresh)
+}
+
 test "jolt_vm_gc_cached_proto_roots_trace_changes_and_reused_indices" {
     let vm = jolt.vm.eval.Vm.new()
     vm.proto_roots.enabled = true

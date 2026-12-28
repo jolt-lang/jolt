@@ -189,6 +189,7 @@ pub fn mark_root(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal
 pub struct ProtoRoots {
     pub enabled: bool
     prefix: u64
+    atoms: Vec<u32>
     objects: Vec<u64>
     strings: Vec<u64>
     anchors: Vec<u64>
@@ -197,7 +198,7 @@ pub struct ProtoRoots {
 }
 
 pub fn ProtoRoots.new() -> ProtoRoots {
-    ProtoRoots { enabled: false, prefix: 0, objects: [], strings: [], anchors: [], graph: .None, storage: StableStorage.new() }
+    ProtoRoots { enabled: false, prefix: 0, atoms: [], objects: [], strings: [], anchors: [], graph: .None, storage: StableStorage.new() }
 }
 
 // Keep the tails and array-map pairs of stable objects at the front of
@@ -242,6 +243,7 @@ priv fn reset_graph(mut roots: ProtoRoots) {
 
 pub fn ProtoRoots.invalidate(mut roots: ProtoRoots) {
     roots.prefix = 0
+    roots.atoms.clear()
     roots.objects.clear()
     roots.strings.clear()
     roots.anchors.clear()
@@ -290,9 +292,31 @@ pub fn mark_protos(
         jolt.vm.intern.bits_ensure_words(mut roots.strings, heap.intern.strings.entries.len())
         scan_protos(mut roots.objects, mut roots.strings, heap, protos[roots.prefix..protos.len()])
         roots.prefix = protos.len()
+        roots.atoms.clear()
+        for wi in 0..roots.objects.len() {
+            let bits = roots.objects[wi]
+            while bits != 0 {
+                let i = wi * 64 + std.u64.trailing_zeros(bits)
+                if i < heap.objs.len() && heap.objs[i].alive && heap.objs[i].obj is .Atom { .. } {
+                    roots.atoms.push(i.to_u32())
+                }
+                bits &= bits - 1
+            }
+        }
     }
     merge_roots(mut gc.obj_marked_bits, roots.objects, heap.obj_alive_bits)
     merge_roots(mut gc.str_marked_bits, roots.strings, heap.intern.strings.alive_bits)
+
+    // A literal atom is itself a root. Also present its current value
+    // to anchor discovery, so an unchanged persistent table behind it
+    // can participate in the graph cache. Never cache the atom's edges.
+    // The ordinary tracer still follows watches, validators and metadata.
+    for id in roots.atoms {
+        let i = id.to_u64()
+        if i < heap.objs.len() && heap.objs[i].alive && heap.objs[i].obj is .Atom { val, .. } {
+            mark_root(mut gc, heap, val)
+        }
+    }
 }
 
 priv fn merge_roots(mut marked: Vec<u64>, roots: [u64], alive: [u64]) {
