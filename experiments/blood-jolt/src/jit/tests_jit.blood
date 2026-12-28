@@ -9207,3 +9207,131 @@ test "jolt_jit_loop_liveness_accounts_for_both_successors_and_closure_captures" 
     assert jolt.jit.live.at(plan, protos, 4) == 4u64
     assert jolt.jit.live.at(plan, [], 0) == ~0u64
 }
+
+priv fn compile_local_loop(mut vm: jolt.vm.eval.Vm, source: str) -> u32 {
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "user", "capture",
+        jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_CALL_CC_MULTISHOT))
+    let read = jolt.comp.form.ReadContext.with_ns("user")
+    let .Ok(.Some(form)) = jolt.comp.form.read_one_form(mut vm.heap, mut read, source) else {
+        assert false
+        return 0
+    }
+    let .Ok(pid) = jolt.comp.compiler.compile_form_to_proto(mut vm, "user", form, "private_loop") else {
+        assert false
+        return 0
+    }
+    vm.protos[pid.to_u64()].call_count = 5
+    pid
+}
+
+test "jolt_jit_private_state_two_resumptions_restore_registers_but_keep_writes" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let expected_steps: u64 = 0
+            for q in [17u64, 100_000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let pid = compile_local_loop(mut vm, """
+                  (loop [i 0 sum 0]
+                    (if (< i 16)
+                      (let [state (atom 0)
+                            box (atom nil)
+                            result (capture (fn [k] (reset! box k) 4))]
+                        (swap! state + result)
+                        (if (= 4 @state) (@box 5) (if (= 9 @state) (@box 6) nil))
+                        (recur (inc i) (+ sum @state)))
+                      sum))
+                """)
+                let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+                let (res, steps, _, yields) = run_sparkplug_test_vm(mut vm, pid, [], q, 1)
+                assert res == .Ok(jolt.vm.value.JVal.fixnum(240))
+                if q == 17 {
+                    assert !vm.conts.is_empty()
+                    expected_steps = steps
+                } else {
+                    assert vm.conts.is_empty()
+                    assert yields <= 16
+                    assert steps == expected_steps
+                }
+            }
+        }
+    }
+}
+
+test "jolt_jit_private_state_guards_before_publishing_any_registers" {
+    let vm = jolt.vm.eval.Vm.new()
+    let pid = compile_local_loop(mut vm, """
+      (loop [i 0 sum 0]
+        (if (< i 12)
+          (let [a (atom nil) r (capture (fn [k] (reset! a k) 1))]
+            (if (= r 1) (@a 3) nil)
+            (recur (inc i) (+ sum r)))
+          sum))
+    """)
+    let slot = setup_manual_frame(mut vm, pid, [])
+    let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(vm.protos[pid.to_u64()]) else { assert false; return }
+    let pc = jolt.jit.local_state.candidate(plan)
+    assert pc != jolt.vm.value.NO_ID
+    let .Call { fn_reg, .. } = plan.insns[plan.pc_to_insn[pc.to_u64()].to_u64()].op else { assert false; return }
+    let atom = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "atom") ?? jolt.vm.value.NO_ID
+    let start: Vec<u64> = []
+    for _ in 0..plan.max_regs.to_u64() { start.push(jolt.vm.value.VAL_NIL) }
+    start[1] = jolt.vm.value.JVal.fixnum(4).word
+    start[2] = jolt.vm.value.JVal.fixnum(11).word
+    start[fn_reg.to_u64()] = vm.env.vars[atom.to_u64()].root.word
+    let .Ok(t) = jolt.jit.local_state.build(vm, pid, pc, start, 0) else { assert false; return }
+    assert t.captured
+    let regs = start.clone()
+    assert jolt.jit.local_state.run(t, vm, slot, mut regs, 0)
+    assert regs[1] == jolt.vm.value.JVal.fixnum(5).word
+    assert regs[2] == jolt.vm.value.JVal.fixnum(14).word
+
+    // The increment succeeds but the accumulator would leave fixnum range.
+    regs = start.clone()
+    regs[2] = jolt.vm.value.JVal.fixnum(jolt.vm.value.FIXNUM_MAX).word
+    assert !jolt.jit.local_state.run(t, vm, slot, mut regs, 0)
+    assert regs[1] == start[1]
+    regs = start.clone()
+    let su = slot.to_u64()
+    vm.fibers[su].frames[0].flags = jolt.vm.stack.FRAME_HOST_NON_MULTISHOT
+    assert !jolt.jit.local_state.run(t, vm, slot, mut regs, 0)
+    vm.fibers[su].frames[0].flags = jolt.vm.stack.FRAME_NONE
+    // A one-shot escape may already be spent while its finally executes.
+    vm.fibers[su].extents.push(.EscapeMarker {
+        extent_id: 1, frame_idx: 0, target_reg: 0, token_obj: jolt.vm.value.NO_ID, is_tail: false
+    })
+    assert !jolt.jit.local_state.run(t, vm, slot, mut regs, 0)
+    vm.fibers[su].extents.clear()
+    assert jolt.jit.local_state.run(t, vm, slot, mut regs, 0)
+    regs = start.clone()
+    let capture = jolt.vm.var_ns.find_var(vm.env, "user", "capture") ?? jolt.vm.value.NO_ID
+    vm.env.vars[capture.to_u64()].ever_bound = true
+    assert !jolt.jit.local_state.run(t, vm, slot, mut regs, 0)
+    jolt.vm.var_ns.set_var_root(mut vm.env, atom, jolt.vm.value.JVal.nil())
+    regs[fn_reg.to_u64()] = jolt.vm.value.VAL_NIL
+    assert !jolt.jit.local_state.run(t, vm, slot, mut regs, 0)
+    assert regs[1] == start[1] && regs[2] == start[2]
+}
+
+test "jolt_jit_private_state_refuses_escaping_atoms_continuations_and_effects" {
+    for source in [
+        "(loop [i 0 v nil] (if (< i 3) (let [a (atom nil)] (recur (inc i) a)) v))",
+        "(loop [i 0 v nil] (if (< i 3) (let [a (atom nil) c (capture (fn [k] (reset! a k)))] (recur (inc i) c)) v))",
+        "(loop [i 0] (if (< i 3) (let [a (atom nil)] (println @a) (recur (inc i))) i))",
+        "(loop [i 0 v nil] (if (< i 3) (let [a (atom nil) f (fn [] @a)] (recur (inc i) f)) v))"
+    ] {
+        let vm = jolt.vm.eval.Vm.new()
+        let pid = compile_local_loop(mut vm, source)
+        let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(vm.protos[pid.to_u64()]) else { assert false; return }
+        let pc = jolt.jit.local_state.candidate(plan)
+        assert pc != jolt.vm.value.NO_ID
+        let .Call { fn_reg, .. } = plan.insns[plan.pc_to_insn[pc.to_u64()].to_u64()].op else { assert false; return }
+        let atom = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "atom") ?? jolt.vm.value.NO_ID
+        let regs: Vec<u64> = []
+        for _ in 0..plan.max_regs.to_u64() { regs.push(jolt.vm.value.VAL_NIL) }
+        regs[fn_reg.to_u64()] = vm.env.vars[atom.to_u64()].root.word
+        assert jolt.jit.local_state.build(vm, pid, pc, regs, 0).is_err()
+    }
+}

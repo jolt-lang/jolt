@@ -1,0 +1,392 @@
+namespace jolt.jit.local_state
+
+// Partial evaluation of a single, bounded path around a loop. We interpret
+// only pure operations and operations on newly allocated private state.
+// Scalar arithmetic on loop inputs is residual code, evaluated on every
+// visit. Variable reads and the entry callee are guarded at the helper exit.
+// No heap address, virtual object or checkpoint is a trace output.
+@derive(Copy, Eq, Show)
+priv enum Value {
+    Input(u16)
+    Word(u64)
+    Temp(u16)
+    Cell(u64)
+    Closure { pid: u32, env: u64 }
+    Resume
+    Unknown
+}
+
+@derive(Copy)
+priv struct Math {
+    lhs: Value
+    rhs: Value
+    sub: bool
+}
+
+@derive(Copy)
+priv struct Guard {
+    var_id: u32
+    version: u64
+    expected: Value
+}
+
+pub struct Trace {
+    pub cost: u64
+    pub exit_pc: u32
+    pub captured: bool
+    vars: Vec<Guard>
+    inputs: Vec<(u16, Value)>
+    math: Vec<Math>
+    writes: Vec<(u16, Value)>
+}
+
+priv struct Builder {
+    trace: Trace
+    cells: Vec<Value>
+    captures: Vec<Value>
+}
+
+priv fn scalar(v: Value) -> bool {
+    match v {
+        .Input(_) | .Temp(_) | .Word(_) => true
+        _ => false
+    }
+}
+
+// Specialize immutable function *code*, never an unrooted heap ID.
+// Closures obtained from outside the trace must be closed.
+priv fn constant(vm: jolt.vm.eval.Vm, v: jolt.vm.value.JVal) -> Result<Value, ()> {
+    if v.is_fixnum() || v.is_nil() || v.is_bool() || v.is_host_fn() { return .Ok(.Word(v.word)) }
+    if !v.is_obj() { return .Err(()) }
+    let oid = v.as_obj_id().to_u64()
+    if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive { return .Err(()) }
+    let .Closure { proto_id, upvalues, .. } = vm.heap.objs[oid].obj else { return .Err(()) }
+    if !upvalues.is_empty() || proto_id.to_u64() >= vm.protos.len()
+        || !vm.protos[proto_id.to_u64()].upvalues.is_empty() { return .Err(()) }
+    .Ok(.Closure { pid: proto_id, env: 0 })
+}
+
+priv fn read_var(mut b: Builder, vm: jolt.vm.eval.Vm, id: u32) -> Result<Value, ()> {
+    let vid = id.to_u64()
+    if vid >= vm.env.vars.len() { return .Err(()) }
+    let cell = vm.env.vars[vid]
+    if cell.ever_bound || !cell.is_bound { return .Err(()) }
+    for g in b.trace.vars {
+        if g.var_id == id { return .Ok(g.expected) }
+    }
+    let v = constant(vm, cell.root)?
+    b.trace.vars.push(Guard { var_id: id, version: cell.root_version, expected: v })
+    .Ok(v)
+}
+
+priv fn math(mut b: Builder, x: Value, y: Value, sub: bool) -> Result<Value, ()> {
+    if !scalar(x) || !scalar(y) { return .Err(()) }
+    if x is .Word(wx) && y is .Word(wy) {
+        let a = jolt.vm.value.JVal { word: wx }
+        let c = jolt.vm.value.JVal { word: wy }
+        if !a.is_fixnum() || !c.is_fixnum() { return .Err(()) }
+        let n = if sub { a.as_fixnum() - c.as_fixnum() } else { a.as_fixnum() + c.as_fixnum() }
+        if !jolt.vm.value.fits_fixnum(n) { return .Err(()) }
+        return .Ok(.Word(jolt.vm.value.JVal.fixnum(n).word))
+    }
+    let i = b.trace.math.len()
+    if i >= 16 { return .Err(()) }
+    b.trace.math.push(Math { lhs: x, rhs: y, sub })
+    .Ok(.Temp(i.to_u16()))
+}
+
+priv fn intrinsic(mut b: Builder, id: u32, args: [Value]) -> Result<Value, ()> {
+    match id {
+        jolt.vm.eval.HFN_RT_ATOM_ALLOC if args.len() == 1 => {
+            let i = b.cells.len()
+            b.cells.push(args[0])
+            .Ok(.Cell(i))
+        }
+        jolt.vm.eval.HFN_RT_ATOM_RESET_FAST if args.len() == 2 => {
+            let .Cell(i) = args[0] else { return .Err(()) }
+            b.cells[i] = args[1]
+            .Ok(.Word(jolt.vm.value.VAL_TRUE))
+        }
+        jolt.vm.eval.HFN_RT_ATOM_CAS_FAST if args.len() == 3 => {
+            let .Cell(i) = args[0] else { return .Err(()) }
+            // The ordinary wrapper must have retained exactly the value
+            // it read, with no intervening write of an unrelated value.
+            if b.cells[i] != args[1] || args[1] is .Closure { .. } || args[1] is .Unknown {
+                return .Err(())
+            }
+            b.cells[i] = args[2]
+            .Ok(.Word(jolt.vm.value.JVal.fixnum(1).word))
+        }
+        jolt.vm.eval.HFN_CORE_ADD | jolt.vm.eval.HFN_CORE_SUB if args.len() == 2 =>
+            math(mut b, args[0], args[1], id == jolt.vm.eval.HFN_CORE_SUB)
+        jolt.vm.eval.HFN_CORE_INC | jolt.vm.eval.HFN_CORE_DEC if args.len() == 1 =>
+            math(mut b, args[0], .Word(jolt.vm.value.JVal.fixnum(1).word), id == jolt.vm.eval.HFN_CORE_DEC)
+        _ => .Err(())
+    }
+}
+
+priv fn apply(
+    mut b: Builder, vm: jolt.vm.eval.Vm, f: Value, args: [Value], depth: u64
+) -> Result<Value, ()> {
+    if f is .Word(w) {
+        let host = jolt.vm.value.JVal { word: w }
+        if !host.is_host_fn() { return .Err(()) }
+        return intrinsic(mut b, host.as_host_fn_id(), args)
+    }
+    let .Closure { pid, env } = f else { return .Err(()) }
+    let p = vm.protos[pid.to_u64()]
+    if depth > 6 || p.max_regs > 64 || p.code.len() > 512 || !p.handlers.is_empty() { return .Err(()) }
+    let pc = jolt.vm.value.NO_ID
+    for ar in p.arities {
+        if !ar.is_variadic && ar.param_count.to_u64() == args.len() { pc = ar.entry_pc }
+    }
+    if pc == jolt.vm.value.NO_ID || args.len() > p.max_regs.to_u64() { return .Err(()) }
+    let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(p) else { return .Err(()) }
+    let regs: Vec<Value> = []
+    for arg in args { regs.push(arg) }
+    while regs.len() < p.max_regs.to_u64() { regs.push(.Unknown) }
+    interpret(mut b, vm, plan, pc, env, depth, mut regs)
+}
+
+// Calls follow their actual bytecode, including atom wrappers and any
+// private callback. Capturing and applying continuations are confined to
+// this frame. Resume restores the lexical registers but never the store.
+priv fn interpret(
+    mut b: Builder, vm: jolt.vm.eval.Vm, plan: jolt.jit.plan.JitPlan, entry: u32, env: u64, depth: u64,
+    mut regs: Vec<Value>
+) -> Result<Value, ()> {
+    let pc = entry
+    let resume_pc = jolt.vm.value.NO_ID
+    let resume_dst = 0u64
+    let saved: Vec<Value> = []
+    let one: Value = .Word(jolt.vm.value.JVal.fixnum(1).word)
+    while b.trace.cost < 256 {
+        if pc.to_u64() >= plan.pc_to_insn.len() || plan.pc_to_insn[pc.to_u64()] < 0 { return .Err(()) }
+        let ins = plan.insns[plan.pc_to_insn[pc.to_u64()].to_u64()]
+        pc += ins.word_len
+        b.trace.cost += 1
+        match ins.op {
+            .Nop => ()
+            .LoadNil { dst } => regs[dst.to_u64()] = .Word(jolt.vm.value.VAL_NIL)
+            .LoadTrue { dst } => regs[dst.to_u64()] = .Word(jolt.vm.value.VAL_TRUE)
+            .LoadFalse { dst } => regs[dst.to_u64()] = .Word(jolt.vm.value.VAL_FALSE)
+            .LoadFixnum { dst, boxed_word } => regs[dst.to_u64()] = .Word(boxed_word)
+            .LoadConst { dst, const_word } =>
+                regs[dst.to_u64()] = constant(vm, jolt.vm.value.JVal { word: const_word })?
+            .Move { dst, src } => regs[dst.to_u64()] = regs[src.to_u64()]
+            .GetVarRaw { dst, var_id } => regs[dst.to_u64()] = read_var(mut b, vm, var_id)?
+            .GetVarIcRaw { dst, ic_idx } => {
+                if ic_idx.to_u64() >= vm.ics.get_var.len() { return .Err(()) }
+                regs[dst.to_u64()] = read_var(mut b, vm, vm.ics.get_var[ic_idx.to_u64()].var_id)?
+            }
+            .GetUpval { dst, idx } => {
+                if depth == 0 || env + idx.to_u64() >= b.captures.len() { return .Err(()) }
+                regs[dst.to_u64()] = b.captures[env + idx.to_u64()]
+            }
+            .MakeClosure { dst, child_proto_id } => {
+                if child_proto_id.to_u64() >= vm.protos.len() { return .Err(()) }
+                let start = b.captures.len()
+                for up in vm.protos[child_proto_id.to_u64()].upvalues {
+                    if !up.is_local || up.index.to_u64() >= regs.len() { return .Err(()) }
+                    b.captures.push(regs[up.index.to_u64()])
+                }
+                regs[dst.to_u64()] = .Closure { pid: child_proto_id, env: start }
+            }
+            .Deref { dst, src } => {
+                let .Cell(i) = regs[src.to_u64()] else { return .Err(()) }
+                regs[dst.to_u64()] = b.cells[i]
+            }
+            .Add { dst, lhs, rhs } | .Sub { dst, lhs, rhs } =>
+                regs[dst.to_u64()] = math(mut b, regs[lhs.to_u64()], regs[rhs.to_u64()], ins.op is .Sub { .. })?
+            .Inc { dst, src } | .Dec { dst, src } =>
+                regs[dst.to_u64()] = math(mut b, regs[src.to_u64()], one, ins.op is .Dec { .. })?
+            .Eq { dst, lhs, rhs } | .Identical { dst, lhs, rhs } => {
+                let .Word(x) = regs[lhs.to_u64()] else { return .Err(()) }
+                let .Word(y) = regs[rhs.to_u64()] else { return .Err(()) }
+                regs[dst.to_u64()] = .Word(jolt.vm.value.JVal.bool_val(x == y).word)
+            }
+            .JumpIfFalsy { cond, target_pc, .. } | .JumpIfTruthy { cond, target_pc, .. } => {
+                let .Word(x) = regs[cond.to_u64()] else { return .Err(()) }
+                let falsy = x == jolt.vm.value.VAL_NIL || x == jolt.vm.value.VAL_FALSE
+                if falsy == (ins.op is .JumpIfFalsy { .. }) { pc = target_pc }
+            }
+            .Jump { target_pc, is_backedge } => {
+                if is_backedge {
+                    if depth != 0 || target_pc > entry { return .Err(()) }
+                    b.trace.exit_pc = target_pc
+                    return .Ok(.Unknown)
+                }
+                pc = target_pc
+            }
+            .CallHost { base_reg, host_fn_id, argc } => {
+                let r = base_reg.to_u64()
+                if r + argc.to_u64() >= regs.len() { return .Err(()) }
+                let x = intrinsic(mut b, host_fn_id, regs[r + 1..r + 1 + argc.to_u64()])?
+                regs[r] = x
+            }
+            .Call { fn_reg, argc, .. } | .TailCall { fn_reg, argc } => {
+                let ret = match ins.op {
+                    .Call { ret_reg, .. } => ret_reg.to_u64()
+                    _ => regs.len()
+                }
+                let r = fn_reg.to_u64()
+                if r + argc.to_u64() >= regs.len() { return .Err(()) }
+                let f = regs[r]
+                if f is .Resume {
+                    if depth != 0 || argc != 1 || saved.is_empty() { return .Err(()) }
+                    let result = regs[r + 1]
+                    for i in 0..saved.len() { regs[i] = saved[i] }
+                    regs[resume_dst] = result
+                    pc = resume_pc
+                    continue
+                }
+                let x = if f == Value.Word(jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_CALL_CC_MULTISHOT).word) {
+                    if depth != 0 || argc != 1 || ret >= regs.len() || b.trace.captured { return .Err(()) }
+                    b.trace.captured = true
+                    resume_pc = pc
+                    resume_dst = ret
+                    saved = regs.clone()
+                    apply(mut b, vm, regs[r + 1], [.Resume], depth + 1)?
+                } else {
+                    apply(mut b, vm, f, regs[r + 1..r + 1 + argc.to_u64()], depth + 1)?
+                }
+                if ret == regs.len() { return .Ok(x) }
+                regs[ret] = x
+            }
+            .Return { src } => return .Ok(regs[src.to_u64()])
+            _ => return .Err(())
+        }
+    }
+    .Err(())
+}
+
+// Consider the first unary call (or its immediately constructed argument)
+// in a small loop. A miss costs at most one analysis per compiled proto.
+pub fn candidate(plan: jolt.jit.plan.JitPlan) -> u32 {
+    let none = jolt.vm.value.NO_ID
+    if !plan.may_call || plan.loop_header_count == 0 || !plan.handler_pcs.is_empty()
+        || plan.max_regs > 64 || plan.insns.len() > 256 { return none }
+    for i in 0..plan.insns.len() {
+        let .Jump { target_pc, is_backedge: true } = plan.insns[i].op else { continue }
+        let first = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+        for j in first..i {
+            let .Call { fn_reg, argc: 1, .. } = plan.insns[j].op else { continue }
+            if j > first && plan.insns[j - 1].op is .MakeClosure { dst, .. } && dst == fn_reg + 1 {
+                return plan.insns[j - 1].pc
+            }
+            return plan.insns[j].pc
+        }
+    }
+    none
+}
+
+pub fn build(
+    vm: jolt.vm.eval.Vm, pid: u32, pc: u32, words: [u64], base: u64
+) -> Result<Trace, ()> {
+    if pid.to_u64() >= vm.protos.len() { return .Err(()) }
+    let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(vm.protos[pid.to_u64()]) else { return .Err(()) }
+    if pc == jolt.vm.value.NO_ID || candidate(plan) != pc || base + plan.max_regs.to_u64() > words.len() { return .Err(()) }
+    let b = Builder {
+        trace: Trace {
+            cost: 0, exit_pc: jolt.vm.value.NO_ID, captured: false,
+            vars: [], inputs: [], math: [], writes: []
+        }
+        cells: []
+        captures: []
+    }
+    let regs: Vec<Value> = []
+    for i in 0..plan.max_regs.to_u64() { regs.push(.Input(i.to_u16())) }
+    let start = plan.pc_to_insn[pc.to_u64()].to_u64()
+    let call = if plan.insns[start].op is .MakeClosure { .. } { start + 1 } else { start }
+    let .Call { fn_reg, argc: 1, .. } = plan.insns[call].op else { return .Err(()) }
+    let callee = constant(vm, jolt.vm.value.JVal { word: words[base + fn_reg.to_u64()] })?
+    regs[fn_reg.to_u64()] = callee
+    b.trace.inputs.push((fn_reg, callee))
+    if start == call && start > 0 {
+        // Only specialize a literal initializer. An incoming loop value
+        // remains an input even if the first observed value is small.
+        let arg = fn_reg + 1
+        let literal: Value = match plan.insns[start - 1].op {
+            .LoadFixnum { dst, boxed_word } if dst == arg => .Word(boxed_word)
+            .LoadNil { dst } if dst == arg => .Word(jolt.vm.value.VAL_NIL)
+            .LoadFalse { dst } if dst == arg => .Word(jolt.vm.value.VAL_FALSE)
+            .LoadTrue { dst } if dst == arg => .Word(jolt.vm.value.VAL_TRUE)
+            _ => Value.Unknown
+        }
+        if literal is .Word(_) {
+            regs[arg.to_u64()] = literal
+            b.trace.inputs.push((arg, literal))
+        }
+    }
+    let _ = interpret(mut b, vm, plan, pc, 0, 0, mut regs)?
+    if b.trace.exit_pc == jolt.vm.value.NO_ID || (!b.trace.captured && b.cells.is_empty()) { return .Err(()) }
+    let live = jolt.jit.live.at(plan, vm.protos, b.trace.exit_pc)
+    for i in 0..regs.len() {
+        if (live & (1u64 << i)) == 0 || regs[i] == Value.Input(i.to_u16()) { continue }
+        if !scalar(regs[i]) || b.trace.writes.len() >= 16 { return .Err(()) }
+        b.trace.writes.push((i.to_u16(), regs[i]))
+    }
+    .Ok(move b.trace)
+}
+
+priv fn matches(vm: jolt.vm.eval.Vm, expected: Value, word: u64) -> bool {
+    if expected is .Word(w) { return word == w }
+    if expected is .Closure { pid, .. } {
+        let v = jolt.vm.value.JVal { word }
+        if !v.is_obj() { return false }
+        let oid = v.as_obj_id().to_u64()
+        if oid >= vm.heap.objs.len() || !vm.heap.objs[oid].alive { return false }
+        if vm.heap.objs[oid].obj is .Closure { proto_id, upvalues, .. } {
+            return pid == proto_id && upvalues.is_empty()
+        }
+    }
+    false
+}
+
+priv fn read(x: Value, regs: [u64], base: u64, tmp: [u64]) -> u64 {
+    match x {
+        .Word(w) => w
+        .Input(r) => regs[base + r.to_u64()]
+        .Temp(r) => tmp[r.to_u64()]
+        _ => jolt.vm.value.VAL_NIL
+    }
+}
+
+// Evaluate before publishing any writes. Every guard failure can run the
+// original helper with its untouched arguments, even after an overflow.
+pub fn run(t: Trace, vm: jolt.vm.eval.Vm, slot: u32, mut regs: Vec<u64>, base: u64) -> bool {
+    if t.captured {
+        if jolt.vm.cont.check_multishot_capture(vm, slot) is .Err(_) { return false }
+        // Invoking a continuation during unwind, or re-entering a spent
+        // one-shot escape extent, requires the VM's full extent checks.
+        let fiber = vm.fibers[slot.to_u64()]
+        if !fiber.unwind_stack.is_empty() || fiber.kill_unwinding { return false }
+        for extent in fiber.extents {
+            if extent is .EscapeMarker { .. } { return false }
+        }
+    }
+    for g in t.inputs {
+        if !matches(vm, g.1, regs[base + g.0.to_u64()]) { return false }
+    }
+    for g in t.vars {
+        let i = g.var_id.to_u64()
+        if i >= vm.env.vars.len() || vm.env.vars[i].ever_bound || !vm.env.vars[i].is_bound
+            || vm.env.vars[i].root_version != g.version || !matches(vm, g.expected, vm.env.vars[i].root.word) {
+            return false
+        }
+    }
+    let tmp: [u64; 16] = [0u64; 16]
+    for i in 0..t.math.len() {
+        let m = t.math[i]
+        let x = jolt.vm.value.JVal { word: read(m.lhs, regs, base, tmp) }
+        let y = jolt.vm.value.JVal { word: read(m.rhs, regs, base, tmp) }
+        if !x.is_fixnum() || !y.is_fixnum() { return false }
+        let n = if m.sub { x.as_fixnum() - y.as_fixnum() } else { x.as_fixnum() + y.as_fixnum() }
+        if !jolt.vm.value.fits_fixnum(n) { return false }
+        tmp[i] = jolt.vm.value.JVal.fixnum(n).word
+    }
+    let out: [u64; 16] = [0u64; 16]
+    for i in 0..t.writes.len() { out[i] = read(t.writes[i].1, regs, base, tmp) }
+    for i in 0..t.writes.len() { regs[base + t.writes[i].0.to_u64()] = out[i] }
+    true
+}

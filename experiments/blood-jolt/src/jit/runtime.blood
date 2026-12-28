@@ -83,6 +83,9 @@ pub struct SparkplugProto {
     pub resume_entries: Vec<(u32, u64)>
     pub integer_chains: Vec<jolt.jit.wide_int.Chain>
     pub projections: Vec<jolt.jit.projection.Projection>
+    local_pc: u32
+    local_trace: Option<jolt.jit.local_state.Trace>
+    local_resume: u64
     pub proto_wrapper: jolt.jit.plan.ProtoWrapperInfo
 }
 
@@ -6776,6 +6779,9 @@ pub fn jit_compile_sparkplug_proto_with_ics(
         fresh_arity_entries: move fresh_abs
         integer_chains: jolt.jit.wide_int.collect(plan, resume_abs)
         projections: jolt.jit.projection.collect(plan, resume_abs)
+        local_pc: jolt.jit.local_state.candidate(plan)
+        local_trace: .None
+        local_resume: 0
         resume_entries: move resume_abs
         proto_wrapper: plan_proto_wrapper
     }
@@ -12585,6 +12591,36 @@ priv fn try_sp_single_fiber_continue(
     2u8
 }
 
+// Analyze only on the first matching helper. An unsupported call, an
+// escaping reference, or a missing resume label leaves the original loop
+// intact. As with a native block, never cross a pending GC or preemption.
+priv fn try_local_state(
+    mut engine: JitEngine, vm: jolt.vm.eval.Vm, slot: u32, fp: u64, base: u64, pc: u32, remaining: u64
+) -> bool {
+    let pid = engine.burst_frames[fp + NF_PROTO_FLAGS].to_u32()
+    if !engine.immutable_protos || pid.to_u64() >= engine.sparkplug_proto_idx.len() { return false }
+    let idx = engine.sparkplug_proto_idx[pid.to_u64()].to_u64()
+    if idx >= engine.sparkplug_protos.len() || engine.sparkplug_protos[idx].local_pc != pc
+        || engine.sparkplug_protos[idx].invalidated || !engine.pool.is_chunk_active(engine.sparkplug_protos[idx].chunk_id)
+        || vm.heap.tx_recording || vm.active_fiber_count > 1
+        || (vm.gc_inhibit == 0 && (vm.gc_requested || jolt.vm.heap.should_gc(vm.heap))) { return false }
+    if engine.sparkplug_protos[idx].local_resume == 0 {
+        engine.sparkplug_protos[idx].local_pc = jolt.vm.value.NO_ID
+        let .Ok(t) = jolt.jit.local_state.build(vm, pid, pc, engine.burst_regs, base) else { return false }
+        let addr = lookup_sparkplug_resume_addr(engine, vm, pid, t.exit_pc)
+        if addr == 0 { return false }
+        engine.sparkplug_protos[idx].local_pc = pc
+        engine.sparkplug_protos[idx].local_resume = addr
+        engine.sparkplug_protos[idx].local_trace = .Some(move t)
+    }
+    let .Some(t) = engine.sparkplug_protos[idx].local_trace else { return false }
+    if remaining <= t.cost || !jolt.jit.local_state.run(t, vm, slot, mut engine.burst_regs, base) { return false }
+    engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = remaining - t.cost
+    engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] += 1
+    engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = engine.sparkplug_protos[idx].local_resume
+    true
+}
+
 // The native helper exit has charged the prefix. Only advance the PC
 // after checking live inputs, operation guards and the full step budget.
 priv fn try_project(
@@ -12752,6 +12788,9 @@ priv fn sparkplug_run_seeded_burst(
             let cur_regs_ptr = engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR]
             let cur_local_base = (cur_regs_ptr - engine.burst_regs_addr) >> 3u64
             let cur_fp_idx = (cur_fp - frame_base_ptr) >> 3u64
+            if ((h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && h_op >> 48 == 1)
+                || h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_CLOSURE)
+                && try_local_state(mut engine, vm, slot, cur_fp_idx, cur_local_base, yield_pc, rem_steps) { continue }
             let may_project = h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_MAP
             if h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && ((h_op >> 48) == 2 || (h_op >> 48) == 3) {
                 let f = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + (h_op >> 32).to_u16().to_u64()] }
