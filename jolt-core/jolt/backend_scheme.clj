@@ -930,9 +930,11 @@
 
 ;; The vector read in front of an indexed call (jolt.passes.numeric
 ;; indexed-invoke): the in-range test pvec-ref-or makes, inline, so a loop over
-;; a vector reads it with no call at all.
+;; a vector reads it with no call at all. nth's own open-coded form makes the same
+;; test and read, so what is left for the other branch is jolt-nth-rest/i (rt.ss).
 (defn- emit-vec-idx-read [callee tail? tl ich order-args]
-  (let [v (fresh-label "_c$") k (fresh-label "_k$")]
+  (let [v (fresh-label "_c$") k (fresh-label "_k$")
+        callee (if (= "jolt-nth/i" callee) "jolt-nth-rest/i" callee)]
     (order-args
      (fn [as]
        (str "(let ((" v " " (first as) ") (" k " " (second as) "))"

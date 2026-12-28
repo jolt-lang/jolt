@@ -4583,18 +4583,26 @@
 ;; so its side effect or throw is never skipped by an in-range index (#1767).
 (define-syntax jolt-nth/i
   (syntax-rules ()
-    ((_ c0 k0 d0)
-     (let* ((c c0) (k k0) (d d0))
-       (jolt-nth/i-body c k (jolt-nth c k d))))
-    ((_ c0 k0)
-     (let* ((c c0) (k k0))
-       (jolt-nth/i-body c k (jolt-nth c k))))))
+    ((_ c0 k0 d0) (let* ((c c0) (k k0) (d d0)) (jolt-nth/i-body c k d)))
+    ((_ c0 k0) (let* ((c c0) (k k0)) (jolt-nth/i-body c k)))))
 (define-syntax jolt-nth/i-body
   (syntax-rules ()
-    ((_ c k fallback)
-     (cond ((and (pvec? c) (fixnum? k) (fx>=? k 0) (fx<? k (pvec-cnt c))) (pvec-nth-in-range c k))
-           ((and (string? c) (fixnum? k) (fx>=? k 0) (fx<? k (string-length c))) (string-ref c k))
-           (else fallback)))))
+    ((_ c k d ...)
+     (if (and (pvec? c) (fixnum? k) (fx>=? k 0) (fx<? k (pvec-cnt c)))
+         (pvec-nth-in-range c k)
+         (jolt-nth-rest/i c k d ...)))))
+;; jolt-nth/i past its vector read. The back end's own inline vector read
+;; (backend_scheme.clj emit-vec-idx-read) falls back to this rather than to
+;; jolt-nth/i, which would open-code the vector read a second time in a branch
+;; that has already refused it: a fn of 136 such reads took twice as long to
+;; compile (malli.impl.util/-every-pred, 432 ms against 217). Its operands are
+;; names, already evaluated.
+(define-syntax jolt-nth-rest/i
+  (syntax-rules ()
+    ((_ c k d ...)
+     (if (and (string? c) (fixnum? k) (fx>=? k 0) (fx<? k (string-length c)))
+         (string-ref c k)
+         (jolt-nth c k d ...)))))
 ;; (:k rec) on Chez (backend_scheme.clj emit-keyword-call): the hit of
 ;; collections.ss's record cache, open-coded. Slot 1 of the site (jolt-kw-site)
 ;; holds (desc . field-index) once jolt-kw-rec-get has found K as a defrecord's

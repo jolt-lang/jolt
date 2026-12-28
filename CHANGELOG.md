@@ -65,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An indexed `nth` in a loop, or on a vector destructured by position, compiled its
+  inline vector read twice, the second time where it could never succeed. Code with
+  many such reads compiles faster (`malli.impl.util/-every-pred`: about half the time).
 - A deftype that declares `toString`, `hashCode` or `equals` only with other
   arguments than `java.lang.Object`'s keeps Object's own. `str`, `hash` and `=` threw
   ArityException.
