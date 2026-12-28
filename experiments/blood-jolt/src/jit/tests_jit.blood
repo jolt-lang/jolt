@@ -6576,8 +6576,9 @@ priv fn run_sparkplug_test_vm_with_host(
 }
 
 test "jolt_jit_wave2b_ctx_layout_and_flags" {
-    assert jolt.jit.host.CTX_SLOT_COUNT == 196u64
+    assert jolt.jit.host.CTX_SLOT_COUNT == 197u64
     assert jolt.jit.host.CTX_PENDING_ATOM == 195u64
+    assert jolt.jit.host.CTX_CONS_NEXT == 196u64
     assert jolt.jit.host.CTX_MAP_POOL_PTR == 43u64
     assert jolt.jit.host.CTX_MAP_POOL_LEN == 44u64
     assert jolt.jit.host.CTX_FIELD_IC_PTR == 45u64
@@ -8694,6 +8695,52 @@ test "jolt_jit_sparkplug_metadata_projection_guards_calls_and_escaping_values" {
                 }
                 assert steps == 3
                 if mode == 0 { assert yields == 1 }
+            }
+        }
+    }
+}
+
+test "jolt_jit_cons_cells_publish_shared_values_across_steps" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for quantum in [2u64, 5u64, 10000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let nil_v = jolt.vm.value.JVal.nil()
+                let atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: nil_v, meta: nil_v, validator: nil_v, watches: nil_v })
+                let builder = jolt.vm.ops.vec_transient(mut vm.heap, vm.heap.empty_vec_val)
+                // Prime transient staging, then publish the same cell via an
+                // atom, vector, and both edges of a second cons.
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("share-cells", "test", 10)
+                pb.add_arity(2, false)
+                pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 3, 0, 0)
+                pb.emit_load_fixnum(4, 0)
+                pb.emit_call_host(2, jolt.vm.eval.HFN_ST_CONJ_B, 2)
+                pb.emit_load_fixnum(7, 37)
+                pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 8, 0, 0)
+                pb.emit_call_host(6, jolt.vm.eval.HFN_ST_CONS, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 3, 1, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 6, 0)
+                pb.emit_call_host(2, jolt.vm.eval.HFN_RT_ATOM_RESET_FAST, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 3, 0, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 6, 0)
+                pb.emit_call_host(2, jolt.vm.eval.HFN_ST_CONJ_B, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 6, 0)
+                pb.emit_call_host(5, jolt.vm.eval.HFN_ST_MAKE_CONS, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 5, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [builder, atom], quantum, 1)
+                let .Ok(value) = res else { assert false; return }
+                if quantum == 10000 { assert yields == 1 }
+                let .Cons { first, more, .. } = vm.heap.objs[value.as_obj_id().to_u64()].obj else { assert false; return }
+                assert first == more
+                let .Cons { first: x, more: tail, .. } = vm.heap.objs[first.as_obj_id().to_u64()].obj else { assert false; return }
+                assert x == jolt.vm.value.JVal.fixnum(37) && tail.is_nil()
+                let .Atom { val, .. } = vm.heap.objs[atom.as_obj_id().to_u64()].obj else { assert false; return }
+                assert val == first
+                let .Ok(v) = jolt.vm.ops.tvec_persistent(mut vm.heap, builder) else { assert false; return }
+                assert jolt.vm.ops.vec_nth(vm.heap, v, 1).ok() == .Some(first)
             }
         }
     }

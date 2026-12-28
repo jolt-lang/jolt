@@ -1,0 +1,100 @@
+namespace jolt.jit.cells
+
+// The native object mirror already has spare capacity. Its last slots
+// can hold immutable cells while the VM is suspended. Keep enough free
+// slots below them to publish every cell without overlapping the source.
+// A full window takes the ordinary host path and starts a fresh window.
+const WINDOW: u64 = 16384
+
+pub fn begin(limit: u64, used: u64, recording: bool) -> u64 {
+    if recording || used + 2 * WINDOW > limit || limit > jolt.vm.value.NO_ID.to_u64() { return 0 }
+    limit - WINDOW
+}
+
+priv fn mark(mut table: Vec<u64>, base: u64, end: u64, word: u64) {
+    let v = jolt.vm.value.JVal { word }
+    if !v.is_obj() { return }
+    let id = v.as_obj_id().to_u64()
+    if id >= base && id < end {
+        table[id * jolt.jit.runtime.OF_WORDS + jolt.jit.runtime.OF_WORD3] = 1
+    }
+}
+
+priv fn resolve(table: [u64], base: u64, end: u64, word: u64) -> u64 {
+    let v = jolt.vm.value.JVal { word }
+    if !v.is_obj() { return word }
+    let id = v.as_obj_id().to_u64()
+    if id < base || id >= end { return word }
+    table[id * jolt.jit.runtime.OF_WORDS + jolt.jit.runtime.OF_WORD3]
+}
+
+priv fn active_regs(engine: jolt.jit.runtime.JitEngine, rc: u64) -> u64 {
+    if rc == jolt.jit.host.BAIL_NONE { return 0 }
+    let fp = engine.sp_ctx[jolt.jit.host.CTX_FRAME_PTR]
+    let n = (fp - engine.burst_frames_addr) / jolt.jit.runtime.NF_BYTES + 1
+    let size = 0u64
+    for i in 0..n {
+        let info = engine.burst_frames[i * jolt.jit.runtime.NF_WORDS + jolt.jit.runtime.NF_REGS_META]
+        size = std.num.max(size, (info & 0xFFFF_FFFF) + ((info >> 32) & 0xFFFF))
+    }
+    size
+}
+
+// Before *any* VM operation, materialize cells reachable from registers,
+// the result and pending stores. Cells only reference older cells. Two
+// linear passes preserve sharing without recursion or a forwarding map.
+pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, base: u64, rc: u64) {
+    let end = engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT]
+    engine.sp_ctx[jolt.jit.host.CTX_CONS_NEXT] = 0
+    let regs = active_regs(engine, rc)
+    let out = engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD]
+    let atom = engine.sp_ctx[jolt.jit.host.CTX_PENDING_ATOM]
+    let val_idx = atom.to_u32().to_u64() * jolt.jit.runtime.OF_WORDS + jolt.jit.runtime.OF_WORD1
+    let staged = engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN]
+    for i in 0..regs { mark(mut engine.obj_fast, base, end, engine.burst_regs[i]) }
+    mark(mut engine.obj_fast, base, end, out)
+    if atom != 0 {
+        let v = engine.obj_fast[val_idx]
+        mark(mut engine.obj_fast, base, end, v)
+    }
+    for i in 0..staged { mark(mut engine.obj_fast, base, end, engine.tvec_stage_buf[i]) }
+
+    let cursor = end
+    while cursor > base {
+        cursor -= 1
+        let offset = cursor * jolt.jit.runtime.OF_WORDS
+        if engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3] == 0 { continue }
+        let x = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1]
+        let y = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2]
+        mark(mut engine.obj_fast, base, end, x)
+        mark(mut engine.obj_fast, base, end, y)
+    }
+    for id in base..end {
+        let offset = id * jolt.jit.runtime.OF_WORDS
+        let meta = engine.obj_fast[offset]
+        engine.obj_fast[offset] = 0
+        if engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3] == 0 { continue }
+        let x = resolve(engine.obj_fast, base, end, engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1])
+        let y = resolve(engine.obj_fast, base, end, engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2])
+        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Cons {
+            first: jolt.vm.value.JVal { word: x }
+            more: jolt.vm.value.JVal { word: y }
+            meta: jolt.vm.value.JVal.nil()
+        })
+        let real = oid.to_u64() * jolt.jit.runtime.OF_WORDS
+        engine.obj_fast[real] = meta
+        engine.obj_fast[real + jolt.jit.runtime.OF_WORD1] = x
+        engine.obj_fast[real + jolt.jit.runtime.OF_WORD2] = y
+        engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3] = jolt.vm.value.JVal.obj_id(oid).word
+    }
+    for i in 0..regs {
+        engine.burst_regs[i] = resolve(engine.obj_fast, base, end, engine.burst_regs[i])
+    }
+    engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD] = resolve(engine.obj_fast, base, end, out)
+    if atom != 0 {
+        engine.obj_fast[val_idx] = resolve(engine.obj_fast, base, end, engine.obj_fast[val_idx])
+    }
+    for i in 0..staged {
+        engine.tvec_stage_buf[i] = resolve(engine.obj_fast, base, end, engine.tvec_stage_buf[i])
+    }
+}

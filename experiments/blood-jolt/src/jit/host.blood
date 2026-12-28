@@ -253,7 +253,10 @@ pub const CTX_AGET_WORDS: u64 = 67
 pub const AGET_WINDOW: u64 = 128
 // Tagged atom word whose mirror has a newer value than the heap, or 0.
 pub const CTX_PENDING_ATOM: u64 = CTX_AGET_WORDS + AGET_WINDOW
-pub const CTX_SLOT_COUNT: u64 = CTX_PENDING_ATOM + 1
+// Next unused slot for immutable cells in the object mirror. Zero
+// disables staging, including stand-alone native calls outside a burst.
+pub const CTX_CONS_NEXT: u64 = CTX_PENDING_ATOM + 1
+pub const CTX_SLOT_COUNT: u64 = CTX_CONS_NEXT + 1
 
 // Bail phases (`CTX_BAIL_PHASE`)
 pub const BAIL_PHASE_BEFORE_INSN: u64 = 0

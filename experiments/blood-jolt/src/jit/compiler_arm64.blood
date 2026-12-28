@@ -1531,7 +1531,8 @@ priv fn is_sp_host1_inlined(hid: u32) -> bool {
 }
 
 priv fn is_sp_host2_inlined(hid: u32) -> bool {
-    hid == 95u32
+    hid == jolt.vm.eval.HFN_ST_CONS || hid == jolt.vm.eval.HFN_ST_MAKE_CONS
+        || hid == 95u32
         || hid == 136u32
         || hid == 141u32 || hid == 142u32 || hid == 143u32
         || hid == 146u32 || hid == 147u32 || hid == 148u32
@@ -2872,6 +2873,11 @@ pub fn emit_sparkplug_host2_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_st_conj_bang)
 
+    let l_cons = a.new_label()
+    a.cmp_imm(jolt.jit.arm64_asm.X9, jolt.vm.eval.HFN_ST_CONS.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_cons)
+    a.cmp_imm(jolt.jit.arm64_asm.X9, jolt.vm.eval.HFN_ST_MAKE_CONS.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_cons)
     let l_aget = a.new_label()
     a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_AGET_HID))
     a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10)
@@ -3102,6 +3108,24 @@ pub fn emit_sparkplug_host2_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, miss_lbl)
     a.add_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_AGET_WORDS).to_u16())
     a.ldr_x_reg_scaled(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13)
+    let _ = a.b_label(hit_lbl)
+
+    // Cons cells use the ordinary mirror layout. The fourth word is
+    // reserved for the mark and forwarding address at the next VM exit.
+    a.bind_label(l_cons)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CONS_NEXT))
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X10, miss_lbl)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_OBJ_FAST_LEN))
+    a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X13)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, miss_lbl)
+    a.add_reg_lsl(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.REG_OBJ_FAST, jolt.jit.arm64_asm.X10, 5)
+    a.movz(jolt.jit.arm64_asm.X13, (SP_OBJ_CONS | (SP_OF_FLAG_VALID << 8u64)).to_u16(), 0)
+    a.stp_x_off(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 0)
+    a.stp_x_off(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.XZR, jolt.jit.arm64_asm.X14, 16)
+    a.add_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X10, 1)
+    a.str_x_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CONS_NEXT))
+    a.movk(jolt.jit.arm64_asm.X10, jolt.jit.host.JVAL_TAG16_OBJ.to_u16(), 48)
+    a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X10)
     let _ = a.b_label(hit_lbl)
 
     // Inline TransientVector conj! staging path: preserves X1, X2, X11, X12, X19..X26, SP.
