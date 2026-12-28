@@ -3360,7 +3360,9 @@ priv fn compile_list(
                     return .Err(mk_diag_from_form(vm.heap, form, cs.file, "lazy-seq* requires 1 thunk"))
                 }
                 compile_expr(mut vm, mut cs, host_dispatch, args[0], dst, false, false)?
-                emit_host_call(mut vm, mut cs, "jolt.comp/lazy-seq-make", dst, [dst])
+                // Share the builtin used by lazy stdlib functions so the
+                // VM and native tiers can allocate the same cell directly.
+                emit_host_call(mut vm, mut cs, "__st/make-lazy", dst, [dst])
                 return .Ok(())
             }
             31u8 => return compile_proxy(mut vm, mut cs, host_dispatch, form, args, dst)
