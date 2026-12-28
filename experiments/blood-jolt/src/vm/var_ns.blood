@@ -605,6 +605,7 @@ pub fn extend_protocol(
     if pu >= env.protocols.len() {
         return .Err("unknown protocol id $proto_id")
     }
+    if heap.arena_depth > 0u32 { jolt.vm.arena.arena_commit_all(mut heap) }
     let obj_id = env.protocols[pu]
     let ou = obj_id.to_u64()
     let copied: Vec<jolt.vm.value.JVal> = Vec.with_capacity(method_fns.len())

@@ -674,6 +674,9 @@ pub fn dispatch_rt_static(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_ni
         return jolt.rt.jvm_nio_util.array_get(mut heap, store, args[0], idx)
     }
     if member == "aset" && args.len() == 3 {
+        if heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_commit_all(mut heap)
+        }
         let idx = arg_i64(heap, args[1])?
         return jolt.rt.jvm_nio_util.array_set(heap, mut store, args[0], idx, args[2])
     }

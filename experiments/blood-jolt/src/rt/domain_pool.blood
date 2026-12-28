@@ -1,0 +1,3002 @@
+namespace jolt.rt.domain_pool
+
+// Layer 1 Multi-Core Domain-Local + Shared-Immutable Worker Pool (`DomainPool`).
+//
+// Architecture (reconciled with Astra Review C1-C8, H1-H7, M1-M3, L1-L2):
+//   - Linear OS concurrency handles (`SharedWorld`, `Channel<DomainTask>`, `Sink<DomainTask>`,
+//     `Task<(), NoError>`) live strictly in outer runner functions here; `Vm` and `RuntimeHost`
+//     remain non-linear.
+//   - The CLI starts one supervisor task. Worker domains allocate their VM and
+//     JIT state only after the first parallel operation.
+//   - Persistent OS worker domains (`W = clamp(Tasks.width(), 2, 8)` under `std.tasks.PoolTasks`):
+//     each worker owns a private `Vm` + `RuntimeHost` + right-sized `JitEngine.new_worker()`
+//     (4096 initial `obj_fast` slots, ~128 KB instead of 16 MiB) with full Sparkplug Tier 1 JIT.
+//   - Workers export results before exiting their task's scratch arena by ID.
+//   - During untimed waits workers waiting on a child `SharedFuture` or
+//     `SharedPromise` cooperatively help-run queued tasks from `task_ch.try_recv()` before
+//     waiting on `world.wait_notify`.
+//   - Publish barriers strictly at Clojure's cross-thread boundaries (`future`, `Thread`,
+//     `Executors`, shared `Atom`/`Volatile`/`Promise`/`Ref`/`Monitor`); unshared local
+//     collections, regex caches, metadata, and unshared local `Atom`s remain 100% domain-local
+//     and lock-free.
+
+pub enum DomainTaskKind {
+    FutureTask { cell_id: u64 }
+    ThreadTask { done_cell_id: u64, thread_name: str }
+    ExecSubmitTask { cell_id: u64, has_fixed_res: bool, fixed_res: jolt.vm.shared_world.SharedVal, exec_id: u64, max_conc: u32 }
+    ExecRunTask { done_cell_id: u64, exec_id: u64, max_conc: u32 }
+}
+
+pub struct DomainTask {
+    pub kind: DomainTaskKind
+    pub thunk: jolt.vm.shared_world.SharedVal
+    pub conveyed_bindings: Vec<(u32, jolt.vm.shared_world.SharedVal)>
+    pub ns_id: u32
+    pub code_epoch: u64
+}
+
+pub linear struct DomainPoolHandle {
+    pub world: jolt.vm.shared_world.SharedWorld
+    pub task_sink: std.sync.Sink<DomainTask>
+    pub start_sink: std.sync.Sink<bool>
+    pub workers_booted: std.sync.Shared<std.sync.Atomic<bool>>
+    pub domain_id: u32
+    pub is_worker: bool
+    pub ref_type_id: u32
+    pub agent_type_id: u32
+    pub future_type_id: u32
+    pub tasks_submitted: std.sync.Shared<std.sync.Atomic<u64>>
+    pub tasks_completed: std.sync.Shared<std.sync.Atomic<u64>>
+    pub arena_discards: std.sync.Shared<std.sync.Atomic<u64>>
+    pub local_gc_epoch: u64
+    pub base_mono_ns: u64
+}
+
+pub fn DomainPoolHandle.ensure_workers_started(h: DomainPoolHandle) {
+    if h.is_worker { return }
+    let (_, swapped) = h.workers_booted.with { a => a.compare_exchange(false, true, .AcqRel, .Acquire) }
+    if swapped {
+        let _ = h.start_sink.try_send(true)
+    }
+}
+
+pub fn DomainPoolHandle.share_for_worker(h: DomainPoolHandle, worker_domain_id: u32) -> DomainPoolHandle {
+    DomainPoolHandle {
+        world: jolt.vm.shared_world.SharedWorld.share(h.world)
+        task_sink: std.sync.Sink.share(h.task_sink)
+        start_sink: std.sync.Sink.share(h.start_sink)
+        workers_booted: h.workers_booted.share()
+        domain_id: worker_domain_id
+        is_worker: true
+        ref_type_id: h.ref_type_id
+        agent_type_id: h.agent_type_id
+        future_type_id: h.future_type_id
+        tasks_submitted: h.tasks_submitted.share()
+        tasks_completed: h.tasks_completed.share()
+        arena_discards: h.arena_discards.share()
+        local_gc_epoch: h.local_gc_epoch
+        base_mono_ns: h.base_mono_ns
+    }
+}
+
+pub fn DomainPoolHandle.release(move h: DomainPoolHandle) {
+    let DomainPoolHandle { world, task_sink, start_sink, workers_booted, tasks_submitted, tasks_completed, arena_discards, .. } = move h
+    jolt.vm.shared_world.SharedWorld.release(move world)
+    std.sync.Sink.release(move task_sink)
+    std.sync.Sink.release(move start_sink)
+    std.sync.Shared.release_atomic(move workers_booted)
+    std.sync.Shared.release_atomic(move tasks_submitted)
+    std.sync.Shared.release_atomic(move tasks_completed)
+    std.sync.Shared.release_atomic(move arena_discards)
+}
+
+pub fn DomainPoolHandle.new_from_parts(
+    move world: jolt.vm.shared_world.SharedWorld,
+    move task_sink: std.sync.Sink<DomainTask>,
+    move start_sink: std.sync.Sink<bool>,
+    move workers_booted: std.sync.Shared<std.sync.Atomic<bool>>,
+    domain_id: u32,
+    is_worker: bool,
+    ref_type_id: u32,
+    agent_type_id: u32,
+    future_type_id: u32,
+    move tasks_submitted: std.sync.Shared<std.sync.Atomic<u64>>,
+    move tasks_completed: std.sync.Shared<std.sync.Atomic<u64>>,
+    move arena_discards: std.sync.Shared<std.sync.Atomic<u64>>,
+    base_mono_ns: u64
+) -> DomainPoolHandle {
+    DomainPoolHandle {
+        world: move world
+        task_sink: move task_sink
+        start_sink: move start_sink
+        workers_booted: move workers_booted
+        domain_id
+        is_worker
+        ref_type_id
+        agent_type_id
+        future_type_id
+        tasks_submitted: move tasks_submitted
+        tasks_completed: move tasks_completed
+        arena_discards: move arena_discards
+        local_gc_epoch: 0u64
+        base_mono_ns
+    }
+}
+
+pub fn clamp_worker_count(hw: u64) -> u64 {
+    if hw < 2u64 { 2u64 } else if hw > 8u64 { 8u64 } else { hw }
+}
+
+// External submission has stopped, but accepted jobs may still submit children.
+// Read completions first so a finishing parent cannot hide a newly submitted task.
+pub fn drain_domain_pool_for_shutdown(h: DomainPoolHandle, poll_ms: u64) {
+    if !(h.workers_booted.with { a => a.load(.Acquire) }) { return }
+    loop {
+        let completed = h.tasks_completed.with { a => a.load(.Acquire) }
+        if completed == (h.tasks_submitted.with { a => a.load(.Acquire) }) { return }
+        let _ = h.world.wait_notify.with { wf => wf.wait_timeout(std.num.min(poll_ms, 2u64) * 1_000_000u64) }
+    }
+}
+
+priv const MAX_HELP_DEPTH: u32 = 64u32
+
+pub struct ExecutorQueue {
+    pub active: u32
+    pub head: u64
+    pub tail: u64
+    pub pending: Map<u64, DomainTask>
+}
+
+// Only runnable jobs enter the global channel. Never occupy a worker waiting
+// for a permit, including when a waiting worker helps a nested task.
+priv fn dispatch_executor(h: DomainPoolHandle, exec_id: u64, limit: u32, move task: DomainTask) -> bool {
+    if limit == 0u32 { return h.task_sink.try_send(move task).is_ok() }
+    h.world.imm.with_mutex { mut st =>
+        let q = st.executors.remove(exec_id) ?? ExecutorQueue { active: 0u32, head: 0u64, tail: 0u64, pending: Map.new() }
+        let ok = true
+        if q.active < limit {
+            ok = h.task_sink.try_send(move task).is_ok()
+            if ok { q.active += 1u32 }
+        } else {
+            q.pending.insert(q.tail, move task)
+            q.tail += 1u64
+        }
+        if q.active > 0u32 { st.executors.insert(exec_id, move q) }
+        ok
+    }
+}
+
+priv fn finish_executor(h: DomainPoolHandle, exec_id: u64, limit: u32) {
+    if limit == 0u32 { return }
+    h.world.imm.with_mutex { mut st =>
+        if st.executors.remove(exec_id) is .Some(q) {
+            q.active -= 1u32
+            if q.pending.remove(q.head) is .Some(next) {
+                q.head += 1u64
+                // The channel is unbounded and remains open until all jobs drain.
+                if h.task_sink.try_send(move next).is_ok() { q.active += 1u32 }
+            }
+            if q.active > 0u32 { st.executors.insert(exec_id, move q) }
+        }
+    }
+}
+
+priv fn remove_held_u64_key(mut held: Vec<u64>, key: u64) {
+    let idx: u64 = 0u64
+    while idx < held.len() {
+        if held[idx] == key {
+            let last = held.len() - 1u64
+            held[idx] = held[last]
+            held.truncate(last)
+            return
+        }
+        idx += 1u64
+    }
+}
+
+// C16: Release any SharedWorld monitors still held by terminated/killed fibers on this domain.
+pub fn reap_dead_fiber_shared_monitors(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
+    let i: u64 = 0u64
+    while i < vm.fibers.len() {
+        let is_dead = !vm.fibers[i].alive || jolt.vm.fiber.is_terminal_state(vm.fibers[i].state)
+        if is_dead && !vm.fibers[i].held_shared_monitors.is_empty() {
+            let fid = vm.fibers[i].id
+            let ltid = ((h.domain_id.to_u64() + 1u64) << 32u64) | (fid & 0xffff_ffffu64)
+            let sids = std.mem.take(mut vm.fibers[i].held_shared_monitors)
+            for sid in sids {
+                let _ = jolt.vm.shared_world.shared_monitor_exit(h.world, sid, ltid)
+            }
+        }
+        i += 1u64
+    }
+}
+
+// Retry the interrupted guest instruction. A wide instruction's payload can
+// itself look like an opcode, so resolve ambiguous boundaries from the start.
+priv fn rewind_wait_pc(mut vm: jolt.vm.eval.Vm, slot: u32) {
+    let su = slot.to_u64()
+    if su >= vm.fibers.len() || !vm.fibers[su].alive || vm.fibers[su].frames.is_empty() { return }
+    let idx = vm.fibers[su].frames.len() - 1u64
+    let frame = vm.fibers[su].frames[idx]
+    let pu = frame.proto_id.to_u64()
+    let pc = frame.pc.to_u64()
+    if jolt.vm.stack.is_host_cont_frame(frame) || pu >= vm.protos.len() || pc == 0u64 || pc > vm.protos[pu].code.len() { return }
+    let prev = pc - 1u64
+    if (pc >= 3u64 && jolt.vm.bytecode.instr_word_len(vm.protos[pu].code[pc - 3u64]) == 3u32)
+        || (pc >= 2u64 && jolt.vm.bytecode.instr_word_len(vm.protos[pu].code[pc - 2u64]) == 2u32) {
+        let pos = 0u64
+        while pos < pc {
+            prev = pos
+            pos += jolt.vm.bytecode.instr_word_len(vm.protos[pu].code[pos]).to_u64()
+        }
+    }
+    vm.fibers[su].frames[idx].pc = prev.to_u32()
+}
+
+priv fn mono_ms(base_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now <= base_ns { 0u64 } else { (now - base_ns) / 1_000_000u64 }
+}
+
+priv fn current_logical_tid(vm: jolt.vm.eval.Vm, domain_id: u32) -> u64 {
+    let fid = if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
+        vm.fibers[vm.cur_fiber_slot.to_u64()].id
+    } else {
+        1u64
+    }
+    ((domain_id.to_u64() + 1u64) << 32u64) | (fid & 0xffff_ffffu64)
+}
+
+priv fn mk_err(mut vm: jolt.vm.eval.Vm, class_id: u32, msg: str) -> jolt.vm.value.JVal {
+    jolt.vm.eval.make_throwable(mut vm, class_id, msg, jolt.vm.value.JVal.nil())
+}
+
+priv fn wrap_execution_exception(mut vm: jolt.vm.eval.Vm, cause: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if cause.is_obj() {
+        let cu = cause.as_obj_id().to_u64()
+        if cu < vm.heap.objs.len() && vm.heap.objs[cu].alive {
+            if vm.heap.objs[cu].obj is .Throwable { class_id, .. } {
+                if class_id == jolt.vm.var_ns.CLASS_EXECUTION {
+                    return cause
+                }
+            }
+        }
+    }
+    let msg_s = jolt.vm.eval.throwable_message(vm.heap, cause)
+    let msg_v = jolt.vm.heap.alloc_string(mut vm.heap, msg_s)
+    jolt.vm.heap.alloc_obj(mut vm.heap, .Throwable {
+        class_id: jolt.vm.var_ns.CLASS_EXECUTION
+        message: msg_v
+        data: jolt.vm.value.JVal.nil()
+        cause
+        stack_trace: jolt.vm.value.JVal.nil()
+    })
+}
+
+// Collect active dynamic bindings from the current fiber, stripping `*txn*` (Astra H2).
+priv fn export_conveyed_bindings(
+    mut vm: jolt.vm.eval.Vm,
+    w: jolt.vm.shared_world.SharedWorld,
+    ref_type_id: u32
+) -> Vec<(u32, jolt.vm.shared_world.SharedVal)> {
+    let out: Vec<(u32, jolt.vm.shared_world.SharedVal)> = []
+    let slot = vm.cur_fiber_slot
+    if slot == jolt.vm.value.NO_ID || slot.to_u64() >= vm.fibers.len() {
+        return move out
+    }
+    let cur_bf = vm.fibers[slot.to_u64()].binding_frame_obj
+    if cur_bf == jolt.vm.value.NO_ID {
+        return move out
+    }
+    let seen: Set<u32> = Set.new()
+    if vm.env.txn_var_id != jolt.vm.value.NO_ID {
+        seen.insert(vm.env.txn_var_id)
+    }
+    let pairs_local: Vec<(u32, jolt.vm.value.JVal)> = []
+    let walk = cur_bf
+    let guard: u64 = 0u64
+    while walk != jolt.vm.value.NO_ID && guard < 1024u64 {
+        guard += 1u64
+        let wu = walk.to_u64()
+        if wu >= vm.heap.objs.len() || !vm.heap.objs[wu].alive { break }
+        let (parent_v, entries_copy) = match vm.heap.objs[wu].obj {
+            .BindingFrame { parent, entries, .. } => {
+                let cp: Vec<(u32, u32)> = Vec.with_capacity(entries.len())
+                Vec.append_copy(mut cp, entries)
+                (parent, move cp)
+            }
+            _ => break
+        }
+        for p in entries_copy {
+            let vid = p.0
+            if !seen.contains(vid) {
+                seen.insert(vid)
+                let cu = p.1.to_u64()
+                let actual_v = if cu < vm.heap.objs.len() && vm.heap.objs[cu].alive {
+                    match vm.heap.objs[cu].obj {
+                        .BindingCell { val, .. } => val
+                        _ => jolt.vm.value.JVal.nil()
+                    }
+                } else { jolt.vm.value.JVal.nil() }
+                pairs_local.push((vid, actual_v))
+            }
+        }
+        walk = if parent_v.is_obj() { parent_v.as_obj_id() } else { jolt.vm.value.NO_ID }
+    }
+    for p in pairs_local {
+        let sv = jolt.vm.shared_world.export_jval(mut vm.heap, w, p.1, ref_type_id)
+        out.push((p.0, sv))
+    }
+    move out
+}
+
+// ============================================================================
+// Submit Tasks to DomainPool (Future / Thread / Executor)
+// ============================================================================
+
+priv fn reject_unsupported_task(
+    mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, cell_id: u64, sv: jolt.vm.shared_world.SharedVal
+) -> bool {
+    if jolt.vm.shared_world.shared_val_unsupported_reason(h.world, sv) is .Some(reason) {
+        let err = mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, "Cannot share $reason across domains")
+        let payload = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err, h.ref_type_id)
+        jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, payload)
+        return true
+    }
+    false
+}
+
+pub fn submit_shared_future(
+    mut vm: jolt.vm.eval.Vm,
+    h: DomainPoolHandle,
+    thunk: jolt.vm.value.JVal,
+    convey_bindings: bool
+) -> jolt.vm.value.JVal {
+    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+    let cell_id = jolt.vm.shared_world.shared_future_alloc(h.world)
+    let nil_v = jolt.vm.value.JVal.nil()
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, thunk)
+    let fval = jolt.vm.heap.alloc_obj(mut vm.heap, .Future(std.Box.new(jolt.vm.heap.FutureData {
+        val: nil_v
+        err: nil_v
+        realized: false
+        cancelled: false
+        fiber_slot: jolt.vm.value.NO_ID
+        fiber_id: 0u64
+        waiters: []
+    })))
+    jolt.vm.heap.push_root(mut vm.heap, fval)
+    let _ = jolt.vm.shared_world.register_local_shared_future(mut vm.heap, h.world, fval.as_obj_id(), cell_id)
+
+    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, thunk, h.ref_type_id)
+    if reject_unsupported_task(mut vm, h, cell_id, thunk_sv) {
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        return fval
+    }
+    let bindings = if convey_bindings {
+        export_conveyed_bindings(mut vm, h.world, h.ref_type_id)
+    } else {
+        []
+    }
+    for b in bindings {
+        if reject_unsupported_task(mut vm, h, cell_id, b.1) {
+            jolt.vm.heap.pop_roots(mut vm.heap, saved)
+            return fval
+        }
+    }
+    let ns_id = if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
+        vm.fibers[vm.cur_fiber_slot.to_u64()].current_ns_id
+    } else {
+        vm.env.user_ns_id
+    }
+    let task = DomainTask {
+        kind: .FutureTask { cell_id }
+        thunk: thunk_sv
+        conveyed_bindings: move bindings
+        ns_id
+        code_epoch: ep
+    }
+    let _ = h.tasks_submitted.with { a => a.fetch_add(1u64, .AcqRel) }
+    if h.task_sink.try_send(move task) is .Err(_) {
+        let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "DomainPool is shutting down")
+        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err_v, h.ref_type_id)
+        jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
+        let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
+        h.world.wait_notify.with { wf => wf.notify_all() }
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    fval
+}
+
+pub fn submit_shared_exec_task(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    h: DomainPoolHandle,
+    callable: jolt.vm.value.JVal,
+    has_fixed_res: bool,
+    fixed_res_local: jolt.vm.value.JVal,
+    exec_id: u64,
+    max_conc: u32
+) -> jolt.vm.value.JVal {
+    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+    let cell_id = jolt.vm.shared_world.shared_future_alloc(h.world)
+    let nil_v = jolt.vm.value.JVal.nil()
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, callable)
+    jolt.vm.heap.push_root(mut vm.heap, fixed_res_local)
+    let fp = jolt.rt.jvm_nio_util.alloc_future_task_slot(mut rt.jvm, jolt.rt.jvm_nio_util.FutureTaskData {
+        callable
+        result: fixed_res_local
+        exc: nil_v
+        done: false
+        cancelled: false
+        has_exc: false
+        waiters: []
+    })
+    let ftv = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm.heap, jolt.rt.jvm_classes.CLS_FUTURE_TASK, jolt.rt.jvm_nio_util.JVM_KIND_FUTURE_TASK, fp)
+    jolt.vm.heap.push_root(mut vm.heap, ftv)
+    let _ = jolt.vm.shared_world.register_local_shared_future(mut vm.heap, h.world, ftv.as_obj_id(), cell_id)
+
+    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, callable, h.ref_type_id)
+    let fixed_sv = if has_fixed_res {
+        jolt.vm.shared_world.export_jval(mut vm.heap, h.world, fixed_res_local, h.ref_type_id)
+    } else {
+        jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)
+    }
+    if reject_unsupported_task(mut vm, h, cell_id, thunk_sv) || reject_unsupported_task(mut vm, h, cell_id, fixed_sv) {
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        return ftv
+    }
+    let ns_id = if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
+        vm.fibers[vm.cur_fiber_slot.to_u64()].current_ns_id
+    } else {
+        vm.env.user_ns_id
+    }
+    // Executor jobs do NOT inherit creator's *txn* or dynamic bindings (JVM parity, stm-test.clj!).
+    let task = DomainTask {
+        kind: .ExecSubmitTask { cell_id, has_fixed_res, fixed_res: fixed_sv, exec_id, max_conc }
+        thunk: thunk_sv
+        conveyed_bindings: []
+        ns_id
+        code_epoch: ep
+    }
+    let _ = h.tasks_submitted.with { a => a.fetch_add(1u64, .AcqRel) }
+    if !dispatch_executor(h, exec_id, max_conc, move task) {
+        let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "DomainPool is shutting down")
+        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err_v, h.ref_type_id)
+        jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
+        let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
+        h.world.wait_notify.with { wf => wf.notify_all() }
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    ftv
+}
+
+pub fn submit_shared_exec_run(
+    mut vm: jolt.vm.eval.Vm,
+    h: DomainPoolHandle,
+    runnable: jolt.vm.value.JVal,
+    exec_id: u64,
+    max_conc: u32
+) {
+    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+    let cell_id = jolt.vm.shared_world.shared_future_alloc(h.world)
+    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, runnable, h.ref_type_id)
+    if reject_unsupported_task(mut vm, h, cell_id, thunk_sv) { return }
+    let ns_id = if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
+        vm.fibers[vm.cur_fiber_slot.to_u64()].current_ns_id
+    } else {
+        vm.env.user_ns_id
+    }
+    let task = DomainTask {
+        kind: .ExecRunTask { done_cell_id: cell_id, exec_id, max_conc }
+        thunk: thunk_sv
+        conveyed_bindings: []
+        ns_id
+        code_epoch: ep
+    }
+    let _ = h.tasks_submitted.with { a => a.fetch_add(1u64, .AcqRel) }
+    if !dispatch_executor(h, exec_id, max_conc, move task) {
+        let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "DomainPool is shutting down")
+        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err_v, h.ref_type_id)
+        jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
+        let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
+        h.world.wait_notify.with { wf => wf.notify_all() }
+    }
+}
+
+pub fn submit_shared_thread(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    h: DomainPoolHandle,
+    thread_val: jolt.vm.value.JVal,
+    pidx: u32
+) {
+    let tu = pidx.to_u64()
+    if tu >= rt.jvm.threads.len() { return }
+    rt.jvm.threads[tu].started = true
+    rt.jvm.threads[tu].alive = true
+    rt.jvm.threads[tu].state = 1u8
+    let target = rt.jvm.threads[tu].target
+    let tname = rt.jvm.threads[tu].name.clone()
+    let ep = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+    let cell_id = jolt.vm.shared_world.shared_future_alloc(h.world)
+    let _ = jolt.vm.shared_world.register_local_shared_future(mut vm.heap, h.world, thread_val.as_obj_id(), cell_id)
+    let thunk_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, target, h.ref_type_id)
+    if reject_unsupported_task(mut vm, h, cell_id, thunk_sv) {
+        rt.jvm.threads[tu].alive = false
+        rt.jvm.threads[tu].state = 5u8
+        return
+    }
+    let ns_id = if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
+        vm.fibers[vm.cur_fiber_slot.to_u64()].current_ns_id
+    } else {
+        vm.env.user_ns_id
+    }
+    // Java Thread.start / startVirtualThread does NOT inherit dynamic bindings or *txn*.
+    let task = DomainTask {
+        kind: .ThreadTask { done_cell_id: cell_id, thread_name: move tname }
+        thunk: thunk_sv
+        conveyed_bindings: []
+        ns_id
+        code_epoch: ep
+    }
+    let _ = h.tasks_submitted.with { a => a.fetch_add(1u64, .AcqRel) }
+    if h.task_sink.try_send(move task) is .Err(_) {
+        let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "DomainPool is shutting down")
+        let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err_v, h.ref_type_id)
+        jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
+        rt.jvm.threads[tu].alive = false
+        rt.jvm.threads[tu].state = 5u8
+        let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
+        h.world.wait_notify.with { wf => wf.notify_all() }
+    }
+}
+
+// ============================================================================
+// Wait Helpers (Cooperative with Local Fibers + Work-Stealing on Workers!)
+// ============================================================================
+
+priv fn dispatch_mc_or_io(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    can_help: bool,
+    help_depth: u32,
+    mut synced_epoch: u64,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let intercepted = try_intercept_multicore_host_inner(
+        mut vm, mut rt, mut h, task_ch, can_help, help_depth, true, mut synced_epoch, host_fn_id, args
+    )
+    match move intercepted {
+        .Some(hs) => move hs
+        .None => jolt.rt.core_natives.dispatch_host_io_resumable(mut vm, mut rt, host_fn_id, args)
+    }
+}
+
+// C15: Cooperatively step one runnable local sibling fiber for one time slice while the
+// current fiber waits on a SharedFuture / SharedPromise / SharedMonitor.
+priv fn step_one_ready_sibling_fiber(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    can_help: bool,
+    help_depth: u32,
+    mut synced_epoch: u64
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if help_depth >= MAX_HELP_DEPTH || vm.ready_head >= vm.ready_queue.len() {
+        return false
+    }
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    let .Some(sib_slot) = jolt.vm.fiber.pop_ready(mut vm) else {
+        return false
+    }
+    let saved_cur = vm.cur_fiber_slot
+    let saved_ret_reg = vm.cur_host_ret_reg
+    let saved_is_tail = vm.cur_host_is_tail
+    let saved_ext = vm.external_gc_driver
+    vm.external_gc_driver = true
+    let pushed_saved_q = if saved_cur != jolt.vm.value.NO_ID {
+        vm.saved_ready_queues.push([saved_cur])
+        true
+    } else {
+        false
+    }
+
+    jolt.vm.eval.restore_fiber_slot(mut vm, sib_slot)
+    let su = sib_slot.to_u64()
+    vm.fibers[su].state = .Running
+    vm.fibers[su].mutator_state = .Running
+    let slice_budget: u64 = if vm.preempt_quantum > 0u64 { vm.preempt_quantum } else { jolt.vm.fiber.DEFAULT_PREEMPT_TICKS }
+    let pending_res = jolt.vm.eval.check_fiber_dispatch_preconditions(mut vm, sib_slot)
+    loop {
+        let handled_terminal = false
+        let need_step = false
+        loop {
+            let cur_res = std.mem.replace(mut pending_res, .Continue)
+            match move cur_res {
+                .Continue => {
+                    need_step = true
+                    break
+                }
+                .JitRequest { .. } => {
+                    need_step = true
+                    break
+                }
+                .GcSafepoint => {
+                    reap_dead_fiber_shared_monitors(mut vm, h)
+                    let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+                    if !jolt.vm.fiber.can_resume_fiber(vm, sib_slot) {
+                        handled_terminal = true
+                        break
+                    }
+                    vm.fibers[su].mutator_state = .Running
+                    if slice_budget == 0u64 {
+                        jolt.vm.fiber.enqueue_ready(mut vm, sib_slot)
+                        handled_terminal = true
+                        break
+                    }
+                    need_step = true
+                    break
+                }
+                .ExternalHost { host_fn_id, argc, a0, a1, a2, a3, extra, ret_reg, is_tail } => {
+                    let arg_mark = jolt.vm.heap.root_mark(vm.heap)
+                    if argc <= 4u16 {
+                        if argc >= 1u16 { jolt.vm.heap.push_root(mut vm.heap, a0) }
+                        if argc >= 2u16 { jolt.vm.heap.push_root(mut vm.heap, a1) }
+                        if argc >= 3u16 { jolt.vm.heap.push_root(mut vm.heap, a2) }
+                        if argc >= 4u16 { jolt.vm.heap.push_root(mut vm.heap, a3) }
+                    } else {
+                        for a in extra { jolt.vm.heap.push_root(mut vm.heap, a) }
+                    }
+                    vm.cur_host_ret_reg = ret_reg
+                    vm.cur_host_is_tail = is_tail
+                    let hstep = match argc {
+                        0u16 => dispatch_mc_or_io(mut vm, mut rt, mut h, task_ch, can_help, help_depth + 1u32, mut synced_epoch, host_fn_id, [])
+                        1u16 => dispatch_mc_or_io(mut vm, mut rt, mut h, task_ch, can_help, help_depth + 1u32, mut synced_epoch, host_fn_id, [a0])
+                        2u16 => dispatch_mc_or_io(mut vm, mut rt, mut h, task_ch, can_help, help_depth + 1u32, mut synced_epoch, host_fn_id, [a0, a1])
+                        3u16 => dispatch_mc_or_io(mut vm, mut rt, mut h, task_ch, can_help, help_depth + 1u32, mut synced_epoch, host_fn_id, [a0, a1, a2])
+                        4u16 => dispatch_mc_or_io(mut vm, mut rt, mut h, task_ch, can_help, help_depth + 1u32, mut synced_epoch, host_fn_id, [a0, a1, a2, a3])
+                        _ => dispatch_mc_or_io(mut vm, mut rt, mut h, task_ch, can_help, help_depth + 1u32, mut synced_epoch, host_fn_id, extra)
+                    }
+                    jolt.vm.heap.pop_roots(mut vm.heap, arg_mark)
+                    pending_res = jolt.vm.eval.apply_host_step_result(mut vm, sib_slot, false, ret_reg, is_tail, .None, move hstep, 0u64)
+                }
+                .ResumeHostCont => {
+                    if slice_budget == 0u64 {
+                        jolt.vm.fiber.enqueue_ready(mut vm, sib_slot)
+                        handled_terminal = true
+                        break
+                    }
+                    let .Some((ri, state_vec)) = jolt.vm.eval.prepare_host_resume_args(vm, sib_slot) else {
+                        let exc = mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "invalid host continuation resume")
+                        jolt.vm.fiber.finish_fiber(mut vm, sib_slot, true, exc)
+                        handled_terminal = true
+                        break
+                    }
+                    let rm = jolt.vm.heap.root_mark(vm.heap)
+                    jolt.vm.heap.push_root(mut vm.heap, ri.val)
+                    for sv in state_vec { jolt.vm.heap.push_root(mut vm.heap, sv) }
+                    vm.cur_host_ret_reg = 0u16
+                    vm.cur_host_is_tail = false
+                    let hstep = if ri.cont_kind >= jolt.vm.eval.VM_CONT_MIN {
+                        jolt.vm.eval.resume_vm_internal_cont(mut vm, sib_slot, ri, state_vec)
+                    } else {
+                        jolt.rt.core_natives.resume_host_cont_io(mut vm, mut rt, ri, state_vec)
+                    }
+                    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+                    vm.step_count += 1u64
+                    if slice_budget > 0u64 { slice_budget -= 1u64 }
+                    pending_res = jolt.vm.eval.apply_host_step_result(mut vm, sib_slot, true, 0u16, false, ri.mode, move hstep, 0u64)
+                }
+                .Yield | .Park => {
+                    handled_terminal = true
+                    break
+                }
+                .FinishDone(v) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, sib_slot, false, v)
+                    handled_terminal = true
+                    break
+                }
+                .FinishDead(e) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, sib_slot, true, e)
+                    handled_terminal = true
+                    break
+                }
+            }
+        }
+        if handled_terminal || !need_step { break }
+        if su >= vm.fibers.len() || !vm.fibers[su].alive || !jolt.vm.fiber.can_resume_fiber(vm, sib_slot) { break }
+        if slice_budget == 0u64 {
+            jolt.vm.fiber.enqueue_ready(mut vm, sib_slot)
+            break
+        }
+        let (step_res, ticks) = jolt.vm.eval.run_current_fiber_jit_slice(mut vm, 0u64, slice_budget)
+        slice_budget = if ticks >= slice_budget { 0u64 } else { slice_budget - ticks }
+        pending_res = move step_res
+    }
+
+    reap_dead_fiber_shared_monitors(mut vm, h)
+    if pushed_saved_q {
+        let sq_len = vm.saved_ready_queues.len()
+        if sq_len > 0u64 {
+            vm.saved_ready_queues.truncate(sq_len - 1u64)
+        }
+    }
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
+    vm.cur_host_ret_reg = saved_ret_reg
+    vm.cur_host_is_tail = saved_is_tail
+    vm.external_gc_driver = saved_ext
+    true
+}
+
+priv fn publish_pending(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
+    if vm.protos.len() > vm.heap.code_ids.protos.local_to_shared.len()
+        || vm.env.vars.len() > vm.heap.published_vars
+        || vm.env.multimethod_version != vm.heap.published_mm_ver
+        || vm.env.protocol_version != vm.heap.published_proto_ver {
+        let _ = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+    }
+}
+
+priv fn sync_worker_if_needed(
+    mut vm: jolt.vm.eval.Vm,
+    h: DomainPoolHandle,
+    mut synced_epoch: u64
+) {
+    let target_ep = h.world.code_epoch.with { a => a.load(.Acquire) }
+    synced_epoch = vm.heap.code_ids.installed_epoch
+    if synced_epoch != target_ep {
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_commit_all(mut vm.heap)
+        }
+        synced_epoch = jolt.vm.shared_world.sync_worker_vm_code(mut vm, h.world, mut synced_epoch)
+    }
+}
+
+// Read the epoch after acquiring the value. Another domain may have
+// published a new closure, var, protocol, or multimethod update before returning.
+priv fn import_published(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, sv: jolt.vm.shared_world.SharedVal) -> jolt.vm.value.JVal {
+    let epoch = vm.heap.code_ids.installed_epoch
+    sync_worker_if_needed(mut vm, h, mut epoch)
+    jolt.vm.shared_world.import_shared_val(mut vm.heap, h.world, sv, h.ref_type_id)
+}
+
+priv fn wait_shared_future(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    can_help: bool,
+    help_depth: u32,
+    mut synced_epoch: u64,
+    stepping_sibling: bool,
+    cell_id: u64,
+    has_timeout: bool,
+    timeout_ms: i64,
+    timeout_fallback: jolt.vm.value.JVal,
+    wrap_exec_exc: bool
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let start_ns = std.sys.Clock.now()
+    let last_tick_ns = start_ns
+    let deadline_ns: u64 = if has_timeout && timeout_ms > 0i64 {
+        start_ns + timeout_ms.to_u64() * 1_000_000u64
+    } else {
+        start_ns
+    }
+    let slot = vm.cur_fiber_slot.to_u64()
+    if has_timeout && slot < vm.fibers.len() && vm.fibers[slot].shared_wait_deadline != 0u64 {
+        deadline_ns = vm.fibers[slot].shared_wait_deadline
+        vm.fibers[slot].shared_wait_deadline = 0u64
+    }
+    loop {
+        reap_dead_fiber_shared_monitors(mut vm, h)
+        poll_promises(mut vm, h, mut synced_epoch)
+        if jolt.vm.shared_world.shared_future_poll(h.world, cell_id) is .Some((cancelled, is_err, val_sv, err_sv)) {
+            if cancelled {
+                return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "future was cancelled"))
+            }
+            if is_err {
+                let err_v = import_published(mut vm, h, err_sv)
+                if wrap_exec_exc {
+                    return .Throw(wrap_execution_exception(mut vm, err_v))
+                }
+                return .Throw(err_v)
+            }
+            sync_worker_if_needed(mut vm, h, mut synced_epoch)
+            let v = import_published(mut vm, h, val_sv)
+            return .Return(v)
+        }
+        let now0 = std.sys.Clock.now()
+        if has_timeout && (timeout_ms <= 0i64 || now0 >= deadline_ns) {
+            return .Return(timeout_fallback)
+        }
+        if stepping_sibling {
+            if has_timeout { vm.fibers[slot].shared_wait_deadline = deadline_ns }
+            rewind_wait_pc(mut vm, vm.cur_fiber_slot)
+            jolt.vm.fiber.enqueue_ready(mut vm, vm.cur_fiber_slot)
+            return .Yielded
+        }
+        // Advance due local fiber timers by real elapsed milliseconds.
+        if vm.auto_advance_manual_clock && now0 > last_tick_ns {
+            let dt_ms = (now0 - last_tick_ns) / 1_000_000u64
+            if dt_ms > 0u64 {
+                last_tick_ns += dt_ms * 1_000_000u64
+                let _ = jolt.vm.fiber.fire_due_timers(mut vm, vm.clock_ms + dt_ms)
+            }
+        }
+        // C15: Cooperatively step runnable sibling fibers on this domain instead of deadlocking them!
+        if vm.ready_head < vm.ready_queue.len() {
+            let round = vm.ready_queue.len() - vm.ready_head
+            let r_cap = if round > 16u64 { 16u64 } else { round }
+            for _ in 0..r_cap {
+                if !step_one_ready_sibling_fiber(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch) {
+                    break
+                }
+                if jolt.vm.shared_world.shared_future_poll(h.world, cell_id) is .Some((cancelled, is_err, val_sv, err_sv)) {
+                    if cancelled {
+                        return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "future was cancelled"))
+                    }
+                    if is_err {
+                        let err_v = import_published(mut vm, h, err_sv)
+                        if wrap_exec_exc {
+                            return .Throw(wrap_execution_exception(mut vm, err_v))
+                        }
+                        return .Throw(err_v)
+                    }
+                    sync_worker_if_needed(mut vm, h, mut synced_epoch)
+                    let v = import_published(mut vm, h, val_sv)
+                    return .Return(v)
+                }
+                if has_timeout && std.sys.Clock.now() >= deadline_ns {
+                    return .Return(timeout_fallback)
+                }
+            }
+        }
+        // Help-steal a queued task if we are on a worker (prevents nested-future deadlock, Astra H3/C15!).
+        let allow_steal = !has_timeout && can_help && help_depth < MAX_HELP_DEPTH
+        if allow_steal {
+            if task_ch.try_recv() is .Ok(sub_task) {
+                execute_helped_domain_task(mut vm, mut rt, mut h, task_ch, mut synced_epoch, help_depth + 1u32, sub_task)
+            }
+        }
+        // Re-check immediately after helping.
+        if jolt.vm.shared_world.shared_future_poll(h.world, cell_id) is .Some((cancelled, is_err, val_sv, err_sv)) {
+            if cancelled {
+                return .Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_CANCELLATION, "future was cancelled"))
+            }
+            if is_err {
+                let err_v = import_published(mut vm, h, err_sv)
+                if wrap_exec_exc {
+                    return .Throw(wrap_execution_exception(mut vm, err_v))
+                }
+                return .Throw(err_v)
+            }
+            sync_worker_if_needed(mut vm, h, mut synced_epoch)
+            let v = import_published(mut vm, h, val_sv)
+            return .Return(v)
+        }
+        let max_slice_ns: u64 = if vm.ready_head < vm.ready_queue.len() { 1_000_000u64 } else { 2_000_000u64 }
+        let wait_ns: u64 = if has_timeout {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns { return .Return(timeout_fallback) }
+            let rem = deadline_ns - now
+            if rem < max_slice_ns { rem } else { max_slice_ns }
+        } else {
+            max_slice_ns
+        }
+        let _ = h.world.wait_notify.with { wf => wf.wait_timeout(wait_ns) }
+    }
+}
+
+priv fn wait_shared_promise(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    can_help: bool,
+    help_depth: u32,
+    mut synced_epoch: u64,
+    stepping_sibling: bool,
+    cell_id: u64,
+    has_timeout: bool,
+    timeout_ms: i64,
+    timeout_fallback: jolt.vm.value.JVal
+) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let start_ns = std.sys.Clock.now()
+    let last_tick_ns = start_ns
+    let deadline_ns: u64 = if has_timeout && timeout_ms > 0i64 {
+        start_ns + timeout_ms.to_u64() * 1_000_000u64
+    } else {
+        start_ns
+    }
+    let slot = vm.cur_fiber_slot.to_u64()
+    if has_timeout && slot < vm.fibers.len() && vm.fibers[slot].shared_wait_deadline != 0u64 {
+        deadline_ns = vm.fibers[slot].shared_wait_deadline
+        vm.fibers[slot].shared_wait_deadline = 0u64
+    }
+    loop {
+        reap_dead_fiber_shared_monitors(mut vm, h)
+        poll_promises(mut vm, h, mut synced_epoch)
+        if jolt.vm.shared_world.shared_promise_poll(h.world, cell_id) is .Some(val_sv) {
+            sync_worker_if_needed(mut vm, h, mut synced_epoch)
+            let v = import_published(mut vm, h, val_sv)
+            return .Return(v)
+        }
+        let now0 = std.sys.Clock.now()
+        if has_timeout && (timeout_ms <= 0i64 || now0 >= deadline_ns) {
+            return .Return(timeout_fallback)
+        }
+        if stepping_sibling {
+            if has_timeout { vm.fibers[slot].shared_wait_deadline = deadline_ns }
+            rewind_wait_pc(mut vm, vm.cur_fiber_slot)
+            jolt.vm.fiber.enqueue_ready(mut vm, vm.cur_fiber_slot)
+            return .Yielded
+        }
+        if vm.auto_advance_manual_clock && now0 > last_tick_ns {
+            let dt_ms = (now0 - last_tick_ns) / 1_000_000u64
+            if dt_ms > 0u64 {
+                last_tick_ns += dt_ms * 1_000_000u64
+                let _ = jolt.vm.fiber.fire_due_timers(mut vm, vm.clock_ms + dt_ms)
+            }
+        }
+        // C15: Cooperatively step runnable sibling fibers on this domain!
+        if vm.ready_head < vm.ready_queue.len() {
+            let round = vm.ready_queue.len() - vm.ready_head
+            let r_cap = if round > 16u64 { 16u64 } else { round }
+            for _ in 0..r_cap {
+                if !step_one_ready_sibling_fiber(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch) {
+                    break
+                }
+                if jolt.vm.shared_world.shared_promise_poll(h.world, cell_id) is .Some(val_sv) {
+                    sync_worker_if_needed(mut vm, h, mut synced_epoch)
+                    let v = import_published(mut vm, h, val_sv)
+                    return .Return(v)
+                }
+                if has_timeout && std.sys.Clock.now() >= deadline_ns {
+                    return .Return(timeout_fallback)
+                }
+            }
+        }
+        let allow_steal = !has_timeout && can_help && help_depth < MAX_HELP_DEPTH
+        if allow_steal {
+            if task_ch.try_recv() is .Ok(sub_task) {
+                execute_helped_domain_task(mut vm, mut rt, mut h, task_ch, mut synced_epoch, help_depth + 1u32, sub_task)
+            }
+        }
+        if jolt.vm.shared_world.shared_promise_poll(h.world, cell_id) is .Some(val_sv) {
+            sync_worker_if_needed(mut vm, h, mut synced_epoch)
+            let v = import_published(mut vm, h, val_sv)
+            return .Return(v)
+        }
+        let max_slice_ns: u64 = if vm.ready_head < vm.ready_queue.len() { 1_000_000u64 } else { 2_000_000u64 }
+        let wait_ns: u64 = if has_timeout {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns { return .Return(timeout_fallback) }
+            let rem = deadline_ns - now
+            if rem < max_slice_ns { rem } else { max_slice_ns }
+        } else {
+            max_slice_ns
+        }
+        let _ = h.world.wait_notify.with { wf => wf.wait_timeout(wait_ns) }
+    }
+}
+
+// ============================================================================
+// Unified Cross-Domain Host Call Interceptor (Main & Worker Domains)
+// ============================================================================
+
+priv fn store_mirror(mut vm: jolt.vm.eval.Vm, oid: u32, value: jolt.vm.value.JVal, move obj: jolt.vm.heap.HeapObj) {
+    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(oid), value)
+    vm.heap.objs[oid.to_u64()].obj = move obj
+    jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+}
+
+priv fn update_metadata_mirror(mut vm: jolt.vm.eval.Vm, oid: u32, idx: u64, v: jolt.vm.value.JVal) {
+    match vm.heap.objs[oid.to_u64()].obj {
+        .Atom { val, meta, validator, watches } => {
+            store_mirror(mut vm, oid, v, .Atom {
+                val, meta
+                validator: if idx == 2u64 { v } else { validator }
+                watches: if idx == 3u64 { v } else { watches }
+            })
+        }
+        .DeftypeInstance { type_id, fields } => {
+            let cf: Vec<jolt.vm.value.JVal> = []
+            Vec.append_copy(mut cf, fields)
+            if idx < cf.len() { cf[idx] = v }
+            store_mirror(mut vm, oid, v, .DeftypeInstance { type_id, fields: move cf })
+        }
+        _ => ()
+    }
+}
+
+priv fn deliver_local(mut vm: jolt.vm.eval.Vm, oid: u32, value: jolt.vm.value.JVal) {
+    if vm.heap.objs[oid.to_u64()].obj is .Promise { waiters, .. } {
+        let ws: Vec<jolt.vm.stack.FiberWaiter> = []
+        Vec.append_copy(mut ws, waiters)
+        store_mirror(mut vm, oid, value, .Promise { val: value, realized: true, waiters: [] })
+        for w in ws {
+            let _ = jolt.vm.fiber.wake_fiber(mut vm, w.fiber_slot, w.fiber_id, w.wait_gen, value, w.result_reg)
+        }
+    }
+}
+
+// Only the submitting domain can initiate a collection, and only when
+// there are no queued or running jobs. The final completion is a release
+// fence for every worker's local pin updates.
+pub fn collect_shared_if_idle(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
+    if h.is_worker { return }
+    let completed = h.tasks_completed.with { a => a.load(.Acquire) }
+    if completed == (h.tasks_submitted.with { a => a.load(.Acquire) }) {
+        jolt.vm.shared_world.flush_releases(mut vm.heap, h.world)
+        jolt.vm.shared_world.collect_quiescent(h.world)
+    }
+}
+
+pub fn poll_promises(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_epoch: u64) {
+    if vm.heap.parked_promises.is_empty() { return }
+    let parked = std.mem.take(mut vm.heap.parked_promises)
+    for p in parked {
+        let oid = (p.0 >> 32u64).to_u32()
+        if !vm.heap.local_to_shared.contains(p.0) { continue }
+        if jolt.vm.shared_world.shared_promise_poll(h.world, p.1) is .Some(sv) {
+            sync_worker_if_needed(mut vm, h, mut synced_epoch)
+            let v = import_published(mut vm, h, sv)
+            deliver_local(mut vm, oid, v)
+        } else {
+            vm.heap.parked_promises.push(p)
+        }
+    }
+}
+
+pub fn wait_events(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, mut synced_epoch: u64) -> jolt.vm.eval.HostStepResult {
+    reap_dead_fiber_shared_monitors(mut vm, h)
+    poll_promises(mut vm, h, mut synced_epoch)
+    if vm.ready_head < vm.ready_queue.len() { return .Yielded }
+    let result = jolt.rt.core_natives.handle_manual_wait_events(mut vm)
+    if !vm.heap.parked_promises.is_empty() && (h.tasks_completed.with { a => a.load(.Acquire) }) < (h.tasks_submitted.with { a => a.load(.Acquire) }) {
+        let _ = h.world.wait_notify.with { wf => wf.wait_timeout(1_000_000u64) }
+        poll_promises(mut vm, h, mut synced_epoch)
+        return .Yielded
+    }
+    // The last worker may have delivered between the first poll and the acquire.
+    poll_promises(mut vm, h, mut synced_epoch)
+    if vm.ready_head < vm.ready_queue.len() { return .Yielded }
+    move result
+}
+
+priv fn stm_read_ref_shared(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    h: DomainPoolHandle,
+    tid: u64,
+    ref_val: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    if !ref_val.is_obj() { return jolt.vm.value.JVal.nil() }
+    let oid = ref_val.as_obj_id()
+    let existing: Option<(jolt.vm.value.JVal, u64)> = if rt.active_txns.get_view(tid) is .Some(tx) {
+        if tx.writes.get_view(oid) is .Some(wv) {
+            .Some((wv.to_owned(), tx.read_point))
+        } else if tx.commute_vals.get_view(oid) is .Some(cv) {
+            .Some((cv.to_owned(), tx.read_point))
+        } else if tx.reads.get_view(oid) is .Some(rv) {
+            .Some((rv.to_owned(), tx.read_point))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if existing is .Some((v, _)) { return v }
+    let rp = if rt.active_txns.get_view(tid) is .Some(tx) { tx.read_point } else { 0u64 }
+    if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
+        if ck == jolt.vm.shared_world.CELL_KIND_REF {
+            let cur = match jolt.vm.shared_world.stm_ref_read_snapshot(h.world, cell_id, rp) {
+                .Value(sv) => import_published(mut vm, h, sv)
+                .Evicted => {
+                    if rt.active_txns.remove(tid) is .Some(tx) {
+                        tx.aborted = true
+                        rt.active_txns.insert(tid, move tx)
+                    }
+                    return jolt.vm.value.JVal.stm_retry()
+                }
+                .NotFound => return jolt.rt.core_natives.stm_txn_read_ref_local(mut vm, mut rt, tid, ref_val)
+            }
+            if rt.active_txns.remove(tid) is .Some(tx) {
+                tx.reads.insert(oid, cur)
+                tx.ref_vals.insert(oid, ref_val)
+                rt.active_txns.insert(tid, move tx)
+            }
+            return cur
+        }
+    }
+    jolt.rt.core_natives.stm_txn_read_ref_local(mut vm, mut rt, tid, ref_val)
+}
+
+priv fn stm_read_for_commute_shared(
+    mut vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost,
+    h: DomainPoolHandle,
+    tid: u64,
+    ref_val: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    if !ref_val.is_obj() { return jolt.vm.value.JVal.nil() }
+    let oid = ref_val.as_obj_id()
+    if rt.active_txns.get_view(tid) is .Some(tx) {
+        if tx.writes.get_view(oid) is .Some(wv) { return wv.to_owned() }
+        if tx.commute_vals.get_view(oid) is .Some(cv) { return cv.to_owned() }
+    }
+    if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
+        if ck == jolt.vm.shared_world.CELL_KIND_REF {
+            if jolt.vm.shared_world.stm_ref_read_latest(h.world, cell_id) is .Some(sv) {
+                return import_published(mut vm, h, sv)
+            }
+        }
+    }
+    jolt.rt.core_natives.stm_txn_read_for_commute_local(mut vm, rt, tid, ref_val)
+}
+
+priv fn stm_prepare_shared(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    h: DomainPoolHandle,
+    tid: u64
+) {
+    let .Some(tx) = rt.active_txns.remove(tid) else { return }
+    // Sync shared validators for written refs so cross-domain `set-validator!` is respected.
+    for wid in tx.write_order {
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, wid) is .Some((_, ck, cell_id)) {
+            if ck == jolt.vm.shared_world.CELL_KIND_REF {
+                if jolt.vm.shared_world.shared_ref_get_parts(h.world, cell_id) is .Some((_, _, val_sv, _)) {
+                    let lval = import_published(mut vm, h, val_sv)
+                    let u = wid.to_u64()
+                    if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                        if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                            let cf: Vec<jolt.vm.value.JVal> = []
+                            for f in fields { cf.push(f) }
+                            if cf.len() >= 3 { cf[2] = lval }
+                            store_mirror(mut vm, u.to_u32(), lval, .DeftypeInstance { type_id, fields: move cf })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Snapshot latest committed value & version (and validator) for every commuted ref.
+    for cid in tx.commute_order {
+        let mut_found = false
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, cid) is .Some((_, ck, cell_id)) {
+            if ck == jolt.vm.shared_world.CELL_KIND_REF {
+                if jolt.vm.shared_world.shared_ref_get_parts(h.world, cell_id) is .Some((cp, latest_sv, val_sv, _)) {
+                    let cur = import_published(mut vm, h, latest_sv)
+                    let lval = import_published(mut vm, h, val_sv)
+                    let u = cid.to_u64()
+                    if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                        if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                            let cf: Vec<jolt.vm.value.JVal> = []
+                            for f in fields { cf.push(f) }
+                            if cf.len() >= 3 { cf[2] = lval }
+                            store_mirror(mut vm, u.to_u32(), lval, .DeftypeInstance { type_id, fields: move cf })
+                        }
+                    }
+                    tx.commute_vals.insert(cid, cur)
+                    tx.commute_base_cps.insert(cid, cp)
+                    tx.old_vals.insert(cid, cur)
+                    mut_found = true
+                }
+            }
+        }
+        if !mut_found {
+            let u = cid.to_u64()
+            let cur = if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                match vm.heap.objs[u].obj {
+                    .DeftypeInstance { fields, .. } => if !fields.is_empty() { fields[0] } else { jolt.vm.value.JVal.nil() }
+                    _ => jolt.vm.value.JVal.nil()
+                }
+            } else { jolt.vm.value.JVal.nil() }
+            let ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(v) { v.to_owned() } else { 0u64 }
+            tx.commute_vals.insert(cid, cur)
+            tx.commute_base_cps.insert(cid, ver)
+            tx.old_vals.insert(cid, cur)
+        }
+    }
+    rt.active_txns.insert(tid, move tx)
+}
+
+priv fn stm_commit_shared(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    h: DomainPoolHandle,
+    tid: u64
+) -> jolt.vm.value.JVal {
+    let .Some(tx) = rt.active_txns.remove(tid) else { return jolt.vm.value.JVal.false_val() }
+    jolt.rt.core_natives.restore_dosync_binding(mut vm, tx)
+    if vm.active_txn_count > 0u32 { vm.active_txn_count -= 1u32 }
+    // C13: Aborted transactions (history eviction or stale local read) MUST retry even if read-only!
+    if tx.aborted {
+        return jolt.vm.value.JVal.false_val()
+    }
+    if tx.write_order.is_empty() && tx.ensure_ids.is_empty() && tx.commute_order.is_empty() {
+        return jolt.vm.value.JVal.true_val()
+    }
+    // Validate domain-local ensure_ids, write_order, and unshared commute_order
+    // against `vm.heap.local_ref_versions` (prevents mixed shared+local transactions from skipping local checks!).
+    for eid in tx.ensure_ids {
+        if vm.heap.local_ref_versions.get_view(eid) is .Some(ver) {
+            if ver.to_owned() > tx.read_point { return jolt.vm.value.JVal.false_val() }
+        }
+    }
+    for wid in tx.write_order {
+        if vm.heap.local_ref_versions.get_view(wid) is .Some(ver) {
+            if ver.to_owned() > tx.read_point { return jolt.vm.value.JVal.false_val() }
+        }
+    }
+    for cid in tx.commute_order {
+        if !vm.heap.local_to_shared.contains(jolt.vm.heap.obj_gen_key(vm.heap, cid)) {
+            let cur_ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(ver) { ver.to_owned() } else { 0u64 }
+            let exp_ver = if tx.commute_base_cps.get_view(cid) is .Some(ev) { ev.to_owned() } else { 0u64 }
+            if cur_ver != exp_ver { return jolt.vm.value.JVal.false_val() }
+        }
+    }
+    // Check if any ensured, written, or commuted ref is already shared in SharedWorld.
+    let any_shared = false
+    for eid in tx.ensure_ids {
+        if vm.heap.local_to_shared.contains(jolt.vm.heap.obj_gen_key(vm.heap, eid)) { any_shared = true; break }
+    }
+    if !any_shared {
+        for wid in tx.write_order {
+            if vm.heap.local_to_shared.contains(jolt.vm.heap.obj_gen_key(vm.heap, wid)) { any_shared = true; break }
+        }
+    }
+    if !any_shared {
+        for cid in tx.commute_order {
+            if vm.heap.local_to_shared.contains(jolt.vm.heap.obj_gen_key(vm.heap, cid)) { any_shared = true; break }
+        }
+    }
+    let watch_quads: Vec<jolt.vm.value.JVal> = []
+    if !any_shared {
+        // Pure domain-local transaction: commit locally using shared monotonic clock!
+        if !tx.write_order.is_empty() || !tx.commute_order.is_empty() {
+            let cp = jolt.vm.shared_world.stm_advance_clock(h.world)
+            for wid in tx.write_order {
+                if tx.writes.get_view(wid) is .Some(nv) {
+                    let new_v = nv.to_owned()
+                    let u = wid.to_u64()
+                    if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                        if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                            let old_v = if !fields.is_empty() { fields[0] } else { jolt.vm.value.JVal.nil() }
+                            let watches = if fields.len() >= 4 { fields[3] } else { jolt.vm.value.JVal.nil() }
+                            let cf: Vec<jolt.vm.value.JVal> = []
+                            for f in fields { cf.push(f) }
+                            if !cf.is_empty() { cf[0] = new_v }
+                            store_mirror(mut vm, u.to_u32(), new_v, .DeftypeInstance { type_id, fields: move cf })
+                            jolt.vm.heap.mark_obj_dirty(mut vm.heap, wid)
+                            if !watches.is_nil() && !jolt.vm.ops.map_entries_raw(vm.heap, watches).is_empty() {
+                                let ref_v = if tx.ref_vals.get_view(wid) is .Some(rv) { rv.to_owned() } else { jolt.vm.value.JVal.obj_id(wid) }
+                                watch_quads.push(ref_v)
+                                watch_quads.push(watches)
+                                watch_quads.push(old_v)
+                                watch_quads.push(new_v)
+                            }
+                        }
+                    }
+                    vm.heap.local_ref_versions.insert(wid, cp)
+                }
+            }
+            for cid in tx.commute_order {
+                if tx.commute_vals.get_view(cid) is .Some(nv) {
+                    let new_v = nv.to_owned()
+                    let u = cid.to_u64()
+                    if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                        if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                            let old_v = if !fields.is_empty() { fields[0] } else { jolt.vm.value.JVal.nil() }
+                            let watches = if fields.len() >= 4 { fields[3] } else { jolt.vm.value.JVal.nil() }
+                            let cf: Vec<jolt.vm.value.JVal> = []
+                            for f in fields { cf.push(f) }
+                            if !cf.is_empty() { cf[0] = new_v }
+                            store_mirror(mut vm, u.to_u32(), new_v, .DeftypeInstance { type_id, fields: move cf })
+                            jolt.vm.heap.mark_obj_dirty(mut vm.heap, cid)
+                            if !watches.is_nil() && !jolt.vm.ops.map_entries_raw(vm.heap, watches).is_empty() {
+                                let ref_v = if tx.ref_vals.get_view(cid) is .Some(rv) { rv.to_owned() } else { jolt.vm.value.JVal.obj_id(cid) }
+                                watch_quads.push(ref_v)
+                                watch_quads.push(watches)
+                                watch_quads.push(old_v)
+                                watch_quads.push(new_v)
+                            }
+                        }
+                    }
+                    vm.heap.local_ref_versions.insert(cid, cp)
+                }
+            }
+        }
+        return if watch_quads.is_empty() {
+            jolt.vm.value.JVal.true_val()
+        } else {
+            jolt.vm.ops.vec_from_slice(mut vm.heap, watch_quads)
+        }
+    }
+
+    // Cross-domain atomic MVCC commit in SharedWorld!
+    let ensure_cells: Vec<u64> = []
+    for eid in tx.ensure_ids {
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, eid) is .Some((_, ck, cid)) {
+            if ck == jolt.vm.shared_world.CELL_KIND_REF { ensure_cells.push(cid) }
+        }
+    }
+    let write_pairs: Vec<(u64, jolt.vm.shared_world.SharedVal)> = []
+    let commute_pairs: Vec<(u64, u64, jolt.vm.shared_world.SharedVal)> = []
+    let local_updates: Vec<(u32, jolt.vm.value.JVal, jolt.vm.value.JVal)> = []
+    for wid in tx.write_order {
+        if tx.writes.get_view(wid) is .Some(nv) {
+            let new_v = nv.to_owned()
+            let ref_v = if tx.ref_vals.get_view(wid) is .Some(rv) { rv.to_owned() } else { jolt.vm.value.JVal.obj_id(wid) }
+            // Ensure ref is exported to SharedWorld if it participated in a shared txn.
+            let _ = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, ref_v, h.ref_type_id)
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, wid) is .Some((_, ck, cid)) {
+                if ck == jolt.vm.shared_world.CELL_KIND_REF {
+                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, new_v, h.ref_type_id) {
+                        .Ok(exported) => exported
+                        .Err(reason) => return mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)
+                    }
+                    write_pairs.push((cid, sv))
+                    local_updates.push((wid, ref_v, new_v))
+                }
+            }
+        }
+    }
+    for cid in tx.commute_order {
+        if tx.commute_vals.get_view(cid) is .Some(nv) {
+            let new_v = nv.to_owned()
+            let ref_v = if tx.ref_vals.get_view(cid) is .Some(rv) { rv.to_owned() } else { jolt.vm.value.JVal.obj_id(cid) }
+            let _ = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, ref_v, h.ref_type_id)
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, cid) is .Some((_, ck, cell_id)) {
+                if ck == jolt.vm.shared_world.CELL_KIND_REF {
+                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, new_v, h.ref_type_id) {
+                        .Ok(exported) => exported
+                        .Err(reason) => return mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)
+                    }
+                    let exp_cp = tx.commute_base_cps.lookup(cid) ?? 0u64
+                    commute_pairs.push((cell_id, exp_cp, sv))
+                    local_updates.push((cid, ref_v, new_v))
+                }
+            }
+        }
+    }
+    match jolt.vm.shared_world.stm_try_commit_ex(
+        h.world,
+        tx.read_point,
+        ensure_cells.view_of(),
+        write_pairs.view_of(),
+        commute_pairs.view_of()
+    ) {
+        .Some((cp, info)) => {
+            for idx in 0..local_updates.len() {
+                let upd = local_updates[idx]
+                let wid = upd.0
+                let ref_v = upd.1
+                let new_v = upd.2
+                let u = wid.to_u64()
+                if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                    if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                        let cf: Vec<jolt.vm.value.JVal> = []
+                        for f in fields { cf.push(f) }
+                        if !cf.is_empty() { cf[0] = new_v }
+                        store_mirror(mut vm, u.to_u32(), new_v, .DeftypeInstance { type_id, fields: move cf })
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, wid)
+                    }
+                }
+                vm.heap.local_ref_versions.insert(wid, cp)
+                if idx < info.len() {
+                    let old_sv = info[idx].1
+                    let w_sv = info[idx].2
+                    if w_sv != jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL) {
+                        let watches_lv = import_published(mut vm, h, w_sv)
+                        if !watches_lv.is_nil() && !jolt.vm.ops.map_entries_raw(vm.heap, watches_lv).is_empty() {
+                            let old_lv = import_published(mut vm, h, old_sv)
+                            watch_quads.push(ref_v)
+                            watch_quads.push(watches_lv)
+                            watch_quads.push(old_lv)
+                            watch_quads.push(new_v)
+                        }
+                    }
+                }
+            }
+            if watch_quads.is_empty() {
+                jolt.vm.value.JVal.true_val()
+            } else {
+                jolt.vm.ops.vec_from_slice(mut vm.heap, watch_quads)
+            }
+        }
+        .None => jolt.vm.value.JVal.false_val()
+    }
+}
+
+// Migrates single-domain STM clock & transaction ID floor into SharedWorld when transitioning
+// lazily from single-threaded mode (`multicore_active == false`) to multi-core mode (C14).
+pub fn migrate_stm_clock_to_shared(rt: jolt.rt.core_natives.RuntimeHost, w: jolt.vm.shared_world.SharedWorld) {
+    jolt.vm.shared_world.stm_sync_clock_floor(w, rt.local_txn_clock, rt.next_local_txn_id)
+}
+
+// Migrates any currently-held single-domain object monitors into SharedWorld when transitioning
+// lazily from single-threaded mode (`multicore_active == false`) to multi-core mode (C16).
+// Transfers held ownership for all non-nil keys into `held_shared_monitors`
+// and re-enqueues live waiters to re-execute `monitor-enter` through `HFN_MC_MONITOR_ENTER`.
+priv fn monitor_key(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle, key: jolt.vm.value.JVal) -> u64 {
+    // Preserve JVal tag separation. Canonical IDs replace only the local payload.
+    match jolt.vm.shared_world.export_jval(mut vm.heap, h.world, key, h.ref_type_id) {
+        .Imm(word) => word
+        .Obj(id) => jolt.vm.value.JVal.obj_id(id.to_u32()).word
+        .Keyword(id) => jolt.vm.value.JVal.keyword_id(id.to_u32()).word
+        .SymSpelling(id) => jolt.vm.value.JVal.sym_spelling_id(id.to_u32()).word
+        .Str(id) => jolt.vm.value.JVal.string_id(id.to_u32()).word
+        .LargeStrSlab(id) => jolt.vm.value.JVal.string_id(id.to_u32() | 0x8000_0000u32).word
+    }
+}
+
+pub fn transfer_active_local_monitors(mut vm: jolt.vm.eval.Vm, h: DomainPoolHandle) {
+    if vm.monitors.is_empty() { return }
+    let obj_keys: Vec<u64> = []
+    for m in vm.monitors.values_view() {
+        if !m.key_val.is_nil() {
+            obj_keys.push(m.key_val.word)
+        }
+    }
+    if obj_keys.is_empty() { return }
+    for key in obj_keys {
+        let .Some(m) = vm.monitors.remove(key) else { continue }
+        if m.hold_count > 0u32 {
+            let kv = m.key_val
+            let fid = m.owner_fiber_id
+            let owner_slot = m.owner_slot
+            let hcnt = m.hold_count
+            if hcnt > 0u32 {
+                let sid = monitor_key(mut vm, h, kv)
+                let ltid = ((h.domain_id.to_u64() + 1u64) << 32u64) | (fid & 0xffff_ffffu64)
+                let osu = owner_slot.to_u64()
+                let owner_valid = osu < vm.fibers.len() && vm.fibers[osu].alive && vm.fibers[osu].id == fid
+                if owner_valid {
+                    remove_held_u64_key(mut vm.fibers[osu].held_monitors, key)
+                }
+                for _ in 0..hcnt {
+                    let _ = jolt.vm.shared_world.shared_monitor_try_enter(h.world, sid, ltid)
+                    if owner_valid {
+                        vm.fibers[osu].held_shared_monitors.push(sid)
+                    }
+                }
+            }
+        }
+        // Re-enqueue any local waiters so they re-execute `monitor-enter` via `HFN_MC_MONITOR_ENTER`!
+        for w in m.waiters {
+            if jolt.vm.fiber.try_claim_fiber_wait(mut vm.fibers, w.fiber_slot, w.fiber_id, w.wait_gen) {
+                let wsu = w.fiber_slot.to_u64()
+                if wsu < vm.fibers.len() && vm.fibers[wsu].alive && !jolt.vm.fiber.is_terminal_state(vm.fibers[wsu].state) {
+                    vm.fibers[wsu].park_resume_throw = false
+                    vm.fibers[wsu].park_resume_tail_return = false
+                    vm.fibers[wsu].uninterruptible_park = false
+                    rewind_wait_pc(mut vm, w.fiber_slot)
+                    jolt.vm.fiber.enqueue_ready(mut vm, w.fiber_slot)
+                }
+            }
+        }
+    }
+}
+
+// Returns true iff this host call initiates multi-core parallelism and should boot the DomainPool.
+pub fn is_parallel_trigger_host(
+    vm: jolt.vm.eval.Vm,
+    rt: jolt.rt.core_natives.RuntimeHost,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> bool {
+    let hu = host_fn_id.to_u64()
+    if hu >= vm.host_fns.len() { return false }
+    let fname: view str = vm.host_fns[hu].name
+    if fname == "clojure.core/future-call" {
+        return true
+    }
+    if (fname == "jolt.interop/invoke-static" || fname == "clojure.core/invoke-static" || fname == "clojure.core/__jvm_static") && args.len() >= 2 {
+        let cname = jolt.rt.print_read.str_val(vm.heap, args[0])
+        let member = jolt.rt.print_read.str_val(vm.heap, args[1])
+        if (cname == "Thread" || cname == "java.lang.Thread") && member == "startVirtualThread" {
+            return true
+        }
+    }
+    if (fname == "jolt.interop/invoke-method" || fname == "clojure.core/invoke-method" || fname == "clojure.core/__jvm_method") && args.len() >= 2 && args[0].is_obj() {
+        let mname = jolt.rt.print_read.str_val(vm.heap, args[1])
+        if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, args[0]) is .Some((_, kind, _)) {
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_EXECUTOR && (mname == "submit" || mname == "execute") { return true }
+            if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD && mname == "start" { return true }
+        }
+    }
+    let _ = rt
+    false
+}
+
+// Intercepts cross-domain operations; returns `.Some(HostStepResult)` when handled by DomainPool,
+// or `.None` to fall through to standard local `core_natives` / CLI dispatch.
+pub fn try_intercept_multicore_host(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    can_help: bool,
+    help_depth: u32,
+    mut synced_epoch: u64,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    try_intercept_multicore_host_inner(
+        mut vm, mut rt, mut h, task_ch, can_help, help_depth, false, mut synced_epoch, host_fn_id, args
+    )
+}
+
+priv fn try_intercept_multicore_host_inner(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    can_help: bool,
+    help_depth: u32,
+    stepping_sibling: bool,
+    mut synced_epoch: u64,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Option<jolt.vm.eval.HostStepResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let nil_v = jolt.vm.value.JVal.nil()
+    reap_dead_fiber_shared_monitors(mut vm, h)
+
+    // Avoid publishing a partially initialized namespace while its top-level
+    // definitions are still being evaluated before the first submission.
+    if !vm.heap.code_ids.protos.local_to_shared.is_empty() || host_fn_id == jolt.vm.eval.HFN_MC_MONITOR_ENTER {
+        publish_pending(mut vm, h)
+        sync_worker_if_needed(mut vm, h, mut synced_epoch)
+    }
+    if host_fn_id == jolt.vm.eval.HFN_MC_FORCE_DONE && args.len() == 3 {
+        let .Some((_, _, cid)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) else { return .None }
+        let failed = jolt.vm.value.is_truthy(args[2])
+        let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+            .Ok(exported) => exported
+            .Err(reason) => {
+                let err = mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)
+                let payload = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err, h.ref_type_id)
+                let _ = jolt.vm.shared_world.shared_delay_complete(h.world, cid, true, payload)
+                return .Some(.Throw(err))
+            }
+        }
+        let _ = jolt.vm.shared_world.shared_delay_complete(h.world, cid, failed, sv)
+        return .Some(if failed { .Throw(args[1]) } else { .Return(args[1]) })
+    }
+
+    if vm.heap.released_objs.len() + vm.heap.released_strs.len() >= 256u64 {
+        collect_shared_if_idle(mut vm, h)
+    }
+
+    // 1. Direct VM multicore fast-trap IDs (only emitted when target is shared or Ref-in-txn!)
+    if host_fn_id == jolt.vm.eval.HFN_MC_DEREF || host_fn_id == jolt.vm.eval.HFN_MC_DEREF_TIMEOUT || host_fn_id == jolt.vm.eval.HFN_MC_FORCE {
+        if args.is_empty() || !args[0].is_obj() { return .None }
+        let target = args[0]
+        let oid = target.as_obj_id()
+        let is_to = host_fn_id == jolt.vm.eval.HFN_MC_DEREF_TIMEOUT
+        let to_ms = if is_to && args.len() >= 2 { jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0i64 } else { 0i64 }
+        let to_fb = if is_to && args.len() >= 3 { args[2] } else { nil_v }
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
+            if ck == jolt.vm.shared_world.CELL_KIND_DELAY {
+                let tid = current_logical_tid(vm, h.domain_id)
+                loop {
+                    match jolt.vm.shared_world.claim_force(h.world, cell_id, tid) {
+                        .Ready(failed, sv) => {
+                            sync_worker_if_needed(mut vm, h, mut synced_epoch)
+                            let v = import_published(mut vm, h, sv)
+                            return .Some(if failed { .Throw(v) } else { .Return(v) })
+                        }
+                        .Run(thunk) => {
+                            let f = import_published(mut vm, h, thunk)
+                            return .Some(.CallAndResume {
+                                cont_kind: jolt.rt.core_natives.RT_CONT_SHARED_FORCE
+                                step: 0u32, meta0: 0u64, meta1: 0u64
+                                state_regs: [target], catch_throw: true, has_cleanup: false, replay_safe: false
+                                callee: f, args: []
+                            })
+                        }
+                        .Recursive => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "recursive realization")))
+                        .Wait => {
+                            if stepping_sibling {
+                                rewind_wait_pc(mut vm, vm.cur_fiber_slot)
+                                jolt.vm.fiber.enqueue_ready(mut vm, vm.cur_fiber_slot)
+                                return .Some(.Yielded)
+                            }
+                            if !step_one_ready_sibling_fiber(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch) {
+                                let _ = h.world.wait_notify.with { wf => wf.wait_timeout(1_000_000u64) }
+                            }
+                        }
+                    }
+                }
+            }
+            if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
+                if jolt.vm.shared_world.shared_atom_deref(h.world, cell_id) is .Some(sv) {
+                    let v = import_published(mut vm, h, sv)
+                    return .Some(.Return(v))
+                }
+            } else if ck == jolt.vm.shared_world.CELL_KIND_VOLATILE || ck == jolt.vm.shared_world.CELL_KIND_MUT_CELL {
+                if jolt.vm.shared_world.shared_cell_box_deref(h.world, cell_id) is .Some(sv) {
+                    let v = import_published(mut vm, h, sv)
+                    return .Some(.Return(v))
+                }
+            } else if ck == jolt.vm.shared_world.CELL_KIND_PROMISE {
+                return .Some(wait_shared_promise(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, is_to, to_ms, to_fb))
+            } else if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                return .Some(wait_shared_future(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, is_to, to_ms, to_fb, true))
+            } else if ck == jolt.vm.shared_world.CELL_KIND_REF {
+                if jolt.rt.core_natives.current_stm_txn_id(vm, rt) is .Some(tid) {
+                    return .Some(jolt.rt.core_natives.stm_read_result(stm_read_ref_shared(mut vm, mut rt, h, tid, target)))
+                }
+                if jolt.vm.shared_world.stm_ref_read_latest(h.world, cell_id) is .Some(sv) {
+                    let v = import_published(mut vm, h, sv)
+                    return .Some(.Return(v))
+                }
+            }
+        }
+        // Local Ref inside dosync
+        if jolt.rt.core_natives.is_deftype_of(vm.heap, target, rt.ref_type_id) {
+            return .Some(jolt.rt.core_natives.stm_read_result(jolt.rt.core_natives.stm_deref_ref_local(mut vm, mut rt, target)))
+        }
+        return .None
+    }
+
+    if host_fn_id == jolt.vm.eval.HFN_MC_DELIVER {
+        if args.len() < 2 || !args[0].is_obj() { return .None }
+        let oid = args[0].as_obj_id()
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
+            if ck == jolt.vm.shared_world.CELL_KIND_PROMISE {
+                if args[1].is_obj() {
+                    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut vm, h.ref_type_id, h.agent_type_id, h.future_type_id, h.world)
+                }
+                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                    .Ok(exported) => exported
+                    .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
+                }
+                let ok = jolt.vm.shared_world.shared_promise_deliver(h.world, cell_id, sv)
+                if ok {
+                    deliver_local(mut vm, oid, args[1])
+                    return .Some(.Return(args[0]))
+                }
+                return .Some(.Return(nil_v))
+            }
+        }
+        return .None
+    }
+
+    if host_fn_id == jolt.vm.eval.HFN_MC_IS_REALIZED {
+        if args.is_empty() || !args[0].is_obj() { return .None }
+        let oid = args[0].as_obj_id()
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
+            if ck == jolt.vm.shared_world.CELL_KIND_DELAY {
+                let done = jolt.vm.shared_world.shared_delay_read(h.world, cell_id) is .Some((true, _, _, _, _))
+                return .Some(.Return(jolt.vm.value.JVal.bool_val(done)))
+            }
+            if ck == jolt.vm.shared_world.CELL_KIND_PROMISE {
+                return .Some(.Return(jolt.vm.value.JVal.bool_val(jolt.vm.shared_world.shared_promise_poll(h.world, cell_id).is_some())))
+            }
+            if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                return .Some(.Return(jolt.vm.value.JVal.bool_val(jolt.vm.shared_world.shared_future_poll(h.world, cell_id).is_some())))
+            }
+        }
+        return .None
+    }
+
+    if host_fn_id == jolt.vm.eval.HFN_MC_ATOM_RESET {
+        if args.len() < 2 || !args[0].is_obj() { return .None }
+        let oid = args[0].as_obj_id()
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
+            if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
+                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                    .Ok(exported) => exported
+                    .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
+                }
+                let _ = jolt.vm.shared_world.shared_atom_reset(h.world, cell_id, sv)
+                return .Some(.Return(args[1]))
+            }
+        }
+        return .None
+    }
+
+    if host_fn_id == jolt.vm.eval.HFN_MC_VOLATILE_RESET {
+        if args.len() < 2 || !args[0].is_obj() { return .None }
+        let oid = args[0].as_obj_id()
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
+            if ck == jolt.vm.shared_world.CELL_KIND_VOLATILE {
+                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                    .Ok(exported) => exported
+                    .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
+                }
+                jolt.vm.shared_world.shared_cell_box_set(h.world, cell_id, sv)
+                return .Some(.Return(args[1]))
+            }
+        }
+        return .None
+    }
+
+    if host_fn_id == jolt.vm.eval.HFN_MC_MUT_CELL_SET {
+        if args.len() < 2 || !args[0].is_obj() { return .None }
+        let oid = args[0].as_obj_id()
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
+            if ck == jolt.vm.shared_world.CELL_KIND_MUT_CELL {
+                let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                    .Ok(exported) => exported
+                    .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
+                }
+                jolt.vm.shared_world.shared_cell_box_set(h.world, cell_id, sv)
+                return .Some(.Return(args[1]))
+            }
+        }
+        return .None
+    }
+
+    if host_fn_id == jolt.vm.eval.HFN_MC_MONITOR_ENTER {
+        if args.is_empty() { return .None }
+        if args[0].is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException: monitor-enter on nil")))
+        }
+        let sid = monitor_key(mut vm, h, args[0])
+        let ltid = current_logical_tid(vm, h.domain_id)
+        let last_tick_ns = std.sys.Clock.now()
+        loop {
+            reap_dead_fiber_shared_monitors(mut vm, h)
+            if jolt.vm.shared_world.shared_monitor_try_enter(h.world, sid, ltid) {
+                if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
+                    vm.fibers[vm.cur_fiber_slot.to_u64()].held_shared_monitors.push(sid)
+                }
+                return .Some(.Return(nil_v))
+            }
+            // If we are running inside a cooperative sibling step and the monitor is contended
+            // (potentially held by the outer waiting fiber!), rewind & yield back immediately!
+            if stepping_sibling && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+                rewind_wait_pc(mut vm, vm.cur_fiber_slot)
+                jolt.vm.fiber.enqueue_ready(mut vm, vm.cur_fiber_slot)
+                return .Some(.Yielded)
+            }
+            let now_t = std.sys.Clock.now()
+            if vm.auto_advance_manual_clock && now_t > last_tick_ns {
+                let dt_ms = (now_t - last_tick_ns) / 1_000_000u64
+                if dt_ms > 0u64 {
+                    last_tick_ns += dt_ms * 1_000_000u64
+                    let _ = jolt.vm.fiber.fire_due_timers(mut vm, vm.clock_ms + dt_ms)
+                }
+            }
+            // C15: Cooperatively step runnable sibling fibers so a sibling holding this monitor can release it!
+            if vm.ready_head < vm.ready_queue.len() {
+                let round = vm.ready_queue.len() - vm.ready_head
+                let r_cap = if round > 16u64 { 16u64 } else { round }
+                for _ in 0..r_cap {
+                    if !step_one_ready_sibling_fiber(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch) {
+                        break
+                    }
+                    reap_dead_fiber_shared_monitors(mut vm, h)
+                    if jolt.vm.shared_world.shared_monitor_try_enter(h.world, sid, ltid) {
+                        if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
+                            vm.fibers[vm.cur_fiber_slot.to_u64()].held_shared_monitors.push(sid)
+                        }
+                        return .Some(.Return(nil_v))
+                    }
+                }
+            }
+            let _ = h.world.monitor_notify.with { wf => wf.wait_timeout(1_000_000u64) }
+        }
+    }
+
+    if host_fn_id == jolt.vm.eval.HFN_MC_MONITOR_EXIT {
+        if args.is_empty() { return .None }
+        if args[0].is_nil() {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER, "NullPointerException: monitor-exit on nil")))
+        }
+        let sid = monitor_key(mut vm, h, args[0])
+        let ltid = current_logical_tid(vm, h.domain_id)
+        if jolt.vm.shared_world.shared_monitor_exit(h.world, sid, ltid) {
+            if vm.cur_fiber_slot != jolt.vm.value.NO_ID && vm.cur_fiber_slot.to_u64() < vm.fibers.len() {
+                remove_held_u64_key(mut vm.fibers[vm.cur_fiber_slot.to_u64()].held_shared_monitors, sid)
+            }
+            return .Some(.Return(nil_v))
+        }
+        return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_MONITOR_STATE, "current thread is not owner")))
+    }
+
+    // 2. Named host functions routed through ExternalHost
+    let hu = host_fn_id.to_u64()
+    if hu >= vm.host_fns.len() { return .None }
+    let fname: view str = vm.host_fns[hu].name
+
+    // Shared Atom helpers (called only when fast path saw SLOT_FLAG_SHARED!)
+    if fname == "__rt/atom-parts" {
+        if !args.is_empty() && args[0].is_obj() {
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) is .Some((_, ck, cell_id)) {
+                if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
+                    if jolt.vm.shared_world.shared_atom_parts(h.world, cell_id) is .Some((val_sv, v_sv, w_sv, m_sv)) {
+                        let lv = import_published(mut vm, h, val_sv)
+                        let lval = import_published(mut vm, h, v_sv)
+                        let lw0 = import_published(mut vm, h, w_sv)
+                        let lw = if lw0.is_nil() { vm.heap.empty_map_val } else { lw0 }
+                        let lm = import_published(mut vm, h, m_sv)
+                        return .Some(.Return(jolt.vm.ops.vec_from_slice(mut vm.heap, [lv, lval, lw, lm])))
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    if fname == "__rt/atom-set-val" {
+        if args.len() == 2 && args[0].is_obj() {
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) is .Some((_, ck, cell_id)) {
+                if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
+                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                        .Ok(exported) => exported
+                        .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
+                    }
+                    let _ = jolt.vm.shared_world.shared_atom_reset(h.world, cell_id, sv)
+                    return .Some(.Return(args[1]))
+                }
+            }
+        }
+        return .None
+    }
+    if fname == "__rt/atom-swap-old" {
+        if args.len() == 2 && args[0].is_obj() {
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) is .Some((_, ck, cell_id)) {
+                if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
+                    let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                        .Ok(exported) => exported
+                        .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
+                    }
+                    if jolt.vm.shared_world.shared_atom_reset(h.world, cell_id, sv) is .Some(old_sv) {
+                        let old_lv = import_published(mut vm, h, old_sv)
+                        let u = args[0].as_obj_id().to_u64()
+                        if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                            if vm.heap.objs[u].obj is .Atom { meta, validator, watches, .. } {
+                                store_mirror(mut vm, u.to_u32(), args[1], .Atom { val: args[1], meta, validator, watches })
+                            }
+                        }
+                        return .Some(.Return(old_lv))
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    if (fname == "clojure.core/add-watch" && args.len() == 3) || (fname == "clojure.core/remove-watch" && args.len() == 2) {
+        if !args[0].is_obj() { return .None }
+        let oid = args[0].as_obj_id()
+        let .Some((_, ck, cid)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) else { return .None }
+        let atom = ck == jolt.vm.shared_world.CELL_KIND_ATOM
+        if !atom && ck != jolt.vm.shared_world.CELL_KIND_REF { return .None }
+        // Persistent maps preserve guest key equality. Compare and install under
+        // one lock, rebuilding from the winning map if another writer won.
+        loop {
+            let old = if atom {
+                let .Some((_, _, w, _)) = jolt.vm.shared_world.shared_atom_parts(h.world, cid) else { return .None }
+                w
+            } else {
+                let .Some((_, _, _, w)) = jolt.vm.shared_world.shared_ref_get_parts(h.world, cid) else { return .None }
+                w
+            }
+            let local = import_published(mut vm, h, old)
+            let wm = if local.is_nil() { vm.heap.empty_map_val } else { local }
+            let next = if args.len() == 3 {
+                jolt.vm.ops.map_assoc(mut vm.heap, wm, args[1], args[2]).ok() ?? wm
+            } else {
+                jolt.vm.ops.map_dissoc(mut vm.heap, wm, args[1]).ok() ?? wm
+            }
+            let sv = if jolt.vm.ops.map_count(vm.heap, next) == 0u32 {
+                jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL)
+            } else { match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, next, h.ref_type_id) {
+                .Ok(exported) => exported
+                .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
+            } }
+            if !jolt.vm.shared_world.update_watches(h.world, cid, old, sv) { continue }
+            update_metadata_mirror(mut vm, oid, 3u64, next)
+            return .Some(.Return(args[0]))
+        }
+    }
+    if fname == "clojure.core/get-validator" {
+        if !args.is_empty() && args[0].is_obj() {
+            let oid = args[0].as_obj_id()
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) is .Some((_, ck, cell_id)) {
+                if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
+                    if jolt.vm.shared_world.shared_atom_parts(h.world, cell_id) is .Some((_, v_sv, _, _)) {
+                        return .Some(.Return(import_published(mut vm, h, v_sv)))
+                    }
+                } else if ck == jolt.vm.shared_world.CELL_KIND_REF {
+                    if jolt.vm.shared_world.shared_ref_get_parts(h.world, cell_id) is .Some((_, _, v_sv, _)) {
+                        return .Some(.Return(import_published(mut vm, h, v_sv)))
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    if (fname == "clojure.core/set-validator!" || fname == "__rt/sync-validator") && args.len() >= 2 && args[0].is_obj() {
+        let oid = args[0].as_obj_id()
+        let .Some((_, ck, cid)) = jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, oid) else { return .None }
+        let atom = ck == jolt.vm.shared_world.CELL_KIND_ATOM
+        if !atom && ck != jolt.vm.shared_world.CELL_KIND_REF { return .None }
+        let (version, val_sv) = if atom {
+            let .Some((v, ver)) = jolt.vm.shared_world.shared_atom_read(h.world, cid) else { return .None }
+            (ver, v)
+        } else {
+            let .Some(pair) = jolt.vm.shared_world.stm_ref_read_latest_with_cp(h.world, cid) else { return .None }
+            pair
+        }
+        if args[1].is_nil() || args.len() == 3 {
+            let checked = if args[1].is_nil() { std.u64.MAX } else { (jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64).to_u64() }
+            let sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                .Ok(exported) => exported
+                .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
+            }
+            if jolt.vm.shared_world.install_validator(h.world, cid, checked, sv) {
+                update_metadata_mirror(mut vm, oid, 2u64, args[1])
+                return .Some(.Return(nil_v))
+            }
+        }
+        let cur_v = import_published(mut vm, h, val_sv)
+        return .Some(.CallAndResume {
+            cont_kind: jolt.rt.core_natives.RT_CONT_SET_VALIDATOR
+            step: if atom { 0u32 } else { 1u32 }
+            meta0: version
+            meta1: 1u64
+            state_regs: [args[0], args[1]]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: false
+            callee: args[1]
+            args: [cur_v]
+        })
+    }
+    if fname == "__rt/atom-cas-val" {
+        if args.len() == 3 && args[0].is_obj() {
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) is .Some((_, ck, cell_id)) {
+                if ck == jolt.vm.shared_world.CELL_KIND_ATOM {
+                    let old_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[1], h.ref_type_id) {
+                        .Ok(exported) => exported
+                        .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
+                    }
+                    let new_sv = match jolt.vm.shared_world.export_jval_checked(mut vm.heap, h.world, args[2], h.ref_type_id) {
+                        .Ok(exported) => exported
+                        .Err(reason) => return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION, reason)))
+                    }
+                    let ok = jolt.vm.shared_world.shared_atom_cas(h.world, cell_id, old_sv, new_sv)
+                    return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+                }
+            }
+        }
+        return .None
+    }
+
+    // Parallel future-call
+    if fname == "clojure.core/future-call" {
+        if args.len() != 1 {
+            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ARITY, "future-call expects thunk")))
+        }
+        DomainPoolHandle.ensure_workers_started(h)
+        let fval = submit_shared_future(mut vm, h, args[0], true)
+        return .Some(.Return(fval))
+    }
+    if fname == "clojure.core/future-done?" {
+        if !args.is_empty() && args[0].is_obj() {
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) is .Some((_, ck, cell_id)) {
+                if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                    return .Some(.Return(jolt.vm.value.JVal.bool_val(jolt.vm.shared_world.shared_future_poll(h.world, cell_id).is_some())))
+                }
+            }
+        }
+        return .None
+    }
+    if fname == "clojure.core/future-cancel" {
+        if !args.is_empty() && args[0].is_obj() {
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) is .Some((_, ck, cell_id)) {
+                if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                    return .Some(.Return(jolt.vm.value.JVal.bool_val(jolt.vm.shared_world.shared_future_cancel(h.world, cell_id))))
+                }
+            }
+        }
+        return .None
+    }
+    if fname == "clojure.core/future-cancelled?" {
+        if !args.is_empty() && args[0].is_obj() {
+            if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, args[0].as_obj_id()) is .Some((_, ck, cell_id)) {
+                if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                    let canc = match jolt.vm.shared_world.shared_future_poll(h.world, cell_id) {
+                        .Some((c, _, _, _)) => c
+                        .None => false
+                    }
+                    return .Some(.Return(jolt.vm.value.JVal.bool_val(canc)))
+                }
+            }
+        }
+        return .None
+    }
+
+    // MVCC STM cross-domain begin / commit / alter / commute / ensure
+    if fname == "__rt/stm-begin" {
+        let (tid, rp) = jolt.vm.shared_world.stm_begin_txn(h.world)
+        let _ = jolt.rt.core_natives.stm_begin_with_shared(mut vm, mut rt, tid, rp)
+        return .Some(.Return(jolt.vm.value.JVal.fixnum(tid.to_i64())))
+    }
+    if fname == "__rt/stm-prepare" {
+        if !args.is_empty() {
+            let tid = (jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0i64).to_u64()
+            stm_prepare_shared(mut vm, mut rt, h, tid)
+        }
+        return .Some(.Return(nil_v))
+    }
+    if fname == "__rt/stm-commit" {
+        if args.is_empty() { return .Some(.Return(jolt.vm.value.JVal.false_val())) }
+        let tid = (jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0i64).to_u64()
+        let result = stm_commit_shared(mut vm, mut rt, h, tid)
+        if result.is_obj() && vm.heap.objs[result.as_obj_id().to_u64()].obj is .Throwable { .. } {
+            return .Some(.Throw(result))
+        }
+        return .Some(.Return(result))
+    }
+    if fname == "clojure.core/alter" || fname == "clojure.core/commute" {
+        if args.len() >= 2 && jolt.rt.core_natives.is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
+            if jolt.rt.core_natives.current_stm_txn_id(vm, rt) is .Some(tid) {
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_commit_all(mut vm.heap)
+                }
+                let is_commute = fname == "clojure.core/commute"
+                let already_written = if rt.active_txns.get_view(tid) is .Some(tx) {
+                    tx.writes.contains(args[0].as_obj_id())
+                } else { false }
+                let old_v = if is_commute && !already_written {
+                    stm_read_for_commute_shared(mut vm, rt, h, tid, args[0])
+                } else {
+                    stm_read_ref_shared(mut vm, mut rt, h, tid, args[0])
+                }
+                if old_v.word == jolt.vm.value.JVal.stm_retry().word { return .Some(.Throw(old_v)) }
+                let call_args: Vec<jolt.vm.value.JVal> = [old_v]
+                for i in 2..args.len() { call_args.push(args[i]) }
+                if is_commute && !already_written {
+                    let st_regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
+                    for a in args { st_regs.push(a) }
+                    return .Some(.CallAndResume {
+                        cont_kind: jolt.rt.core_natives.RT_CONT_REF_SET
+                        step: 0u32
+                        meta0: tid
+                        meta1: 1u64
+                        state_regs: move st_regs
+                        catch_throw: false
+                        has_cleanup: false
+                        replay_safe: false
+                        callee: args[1]
+                        args: move call_args
+                    })
+                }
+                return .Some(.CallAndResume {
+                    cont_kind: jolt.rt.core_natives.RT_CONT_REF_SET
+                    step: 0u32
+                    meta0: tid
+                    meta1: 0u64
+                    state_regs: [args[0]]
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: false
+                    callee: args[1]
+                    args: move call_args
+                })
+            }
+        }
+        return .None
+    }
+    if fname == "clojure.core/ensure" {
+        if args.len() == 1 && jolt.rt.core_natives.is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
+            if jolt.rt.core_natives.current_stm_txn_id(vm, rt) is .Some(tid) {
+                let cur = stm_read_ref_shared(mut vm, mut rt, h, tid, args[0])
+                if cur.word == jolt.vm.value.JVal.stm_retry().word { return .Some(.Throw(cur)) }
+                let oid = args[0].as_obj_id()
+                if rt.active_txns.remove(tid) is .Some(tx) {
+                    if !tx.ensure_ids.contains(oid) { tx.ensure_ids.push(oid) }
+                    tx.ref_vals.insert(oid, args[0])
+                    rt.active_txns.insert(tid, move tx)
+                }
+                return .Some(.Return(cur))
+            }
+        }
+        return .None
+    }
+
+    // JVM Static: System/gc, Thread/sleep (wall-clock when OS threads are active!), Thread/startVirtualThread
+    if fname == "jolt.interop/invoke-static" || fname == "clojure.core/invoke-static" || fname == "clojure.core/__jvm_static" {
+        if args.len() >= 2 {
+            let cname = jolt.rt.print_read.str_val(vm.heap, args[0])
+            let member = jolt.rt.print_read.str_val(vm.heap, args[1])
+            if (cname == "System" || cname == "java.lang.System") && member == "gc" && args.len() == 2 {
+                // Local full GC runs immediately (clears local WeakReferences for gc-under-threads.clj!),
+                // and bumps SharedWorld.gc_epoch so active workers collect at their next safepoint!
+                let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+                collect_shared_if_idle(mut vm, h)
+                let _ = h.world.gc_epoch.with { a => a.fetch_add(1u64, .AcqRel) }
+                return .Some(.Return(nil_v))
+            }
+            if (cname == "Thread" || cname == "java.lang.Thread") && member == "startVirtualThread" && args.len() == 3 {
+                DomainPoolHandle.ensure_workers_started(h)
+                let tv = jolt.rt.jvm_util_conc.alloc_thread(mut vm.heap, mut rt.jvm, "", args[2], true)
+                if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, tv) is .Some((_, _, tp)) {
+                    submit_shared_thread(mut vm, mut rt, h, tv, tp)
+                }
+                return .Some(.Return(tv))
+            }
+            if (cname == "Thread" || cname == "java.lang.Thread") && member == "sleep" && args.len() >= 3 {
+                let workers_active = h.is_worker || h.tasks_submitted.with { a => a.load(.Acquire) } > 0u64
+                if workers_active && vm.live_fiber_slots.len() <= 1u64 {
+                    if jolt.vm.ops.as_i64_exact(vm.heap, args[2]) is .Some(ms) {
+                        if ms > 0i64 {
+                            std.sys.Clock.sleep(std.time.millis(ms))
+                            return .Some(.Return(nil_v))
+                        }
+                    }
+                }
+            }
+        }
+        return .None
+    }
+
+    // JVM Method: ExecutorService.submit/.execute, FutureTask.get/.isDone/.isCancelled/.cancel, Thread.start/.join/.isAlive/.getState
+    if fname == "jolt.interop/invoke-method" || fname == "clojure.core/invoke-method" || fname == "clojure.core/__jvm_method" {
+        if args.len() >= 2 && args[0].is_obj() {
+            let recv = args[0]
+            let mname = jolt.rt.print_read.str_val(vm.heap, args[1])
+            if mname == "deref" && args.len() == 2 && (jolt.vm.eval.is_shared_deref(vm, recv) || jolt.rt.core_natives.is_deftype_of(vm.heap, recv, rt.ref_type_id)) {
+                return try_intercept_multicore_host_inner(mut vm, mut rt, mut h, task_ch, can_help, help_depth, stepping_sibling, mut synced_epoch, jolt.vm.eval.HFN_MC_DEREF, [recv])
+            }
+            if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, recv) is .Some((_, kind, pidx)) {
+                if kind == jolt.rt.jvm_nio_util.JVM_KIND_EXECUTOR && mname == "submit" && (args.len() == 3 || args.len() == 4) {
+                    let u = pidx.to_u64()
+                    if u < rt.jvm.executors.len() {
+                        if rt.jvm.executors[u].shutdown {
+                            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "RejectedExecutionException")))
+                        }
+                        DomainPoolHandle.ensure_workers_started(h)
+                        let has_fixed = args.len() == 4
+                        let fixed_v = if has_fixed { args[3] } else { nil_v }
+                        let exec_id = ((h.domain_id.to_u64() + 1u64) << 24u64) | (pidx.to_u64() & 0xff_ffffu64)
+                        let ps = rt.jvm.executors[u].pool_size
+                        let max_conc = if ps > 0i32 { ps.to_u32() } else { 0u32 }
+                        let ftv = submit_shared_exec_task(mut vm, mut rt, h, args[2], has_fixed, fixed_v, exec_id, max_conc)
+                        return .Some(.Return(ftv))
+                    }
+                }
+                if kind == jolt.rt.jvm_nio_util.JVM_KIND_EXECUTOR && mname == "execute" && args.len() == 3 {
+                    let u = pidx.to_u64()
+                    if u < rt.jvm.executors.len() {
+                        if rt.jvm.executors[u].shutdown {
+                            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "RejectedExecutionException")))
+                        }
+                        DomainPoolHandle.ensure_workers_started(h)
+                        let exec_id = ((h.domain_id.to_u64() + 1u64) << 24u64) | (pidx.to_u64() & 0xff_ffffu64)
+                        let ps = rt.jvm.executors[u].pool_size
+                        let max_conc = if ps > 0i32 { ps.to_u32() } else { 0u32 }
+                        submit_shared_exec_run(mut vm, h, args[2], exec_id, max_conc)
+                        return .Some(.Return(nil_v))
+                    }
+                }
+                if kind == jolt.rt.jvm_nio_util.JVM_KIND_FUTURE_TASK && (mname == "isDone" || mname == "isCancelled" || mname == "cancel" || mname == "get") {
+                    if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) is .Some((_, ck, cell_id)) {
+                        if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                            let u = pidx.to_u64()
+                            if mname == "isDone" && args.len() == 2 {
+                                let done = jolt.vm.shared_world.shared_future_poll(h.world, cell_id).is_some()
+                                if done && u < rt.jvm.future_tasks.len() { rt.jvm.future_tasks[u].done = true }
+                                return .Some(.Return(jolt.vm.value.JVal.bool_val(done)))
+                            }
+                            if mname == "isCancelled" && args.len() == 2 {
+                                let canc = match jolt.vm.shared_world.shared_future_poll(h.world, cell_id) {
+                                    .Some((c, _, _, _)) => c
+                                    .None => false
+                                }
+                                if canc && u < rt.jvm.future_tasks.len() {
+                                    rt.jvm.future_tasks[u].done = true
+                                    rt.jvm.future_tasks[u].cancelled = true
+                                }
+                                return .Some(.Return(jolt.vm.value.JVal.bool_val(canc)))
+                            }
+                            if mname == "cancel" && args.len() == 3 {
+                                let ok = jolt.vm.shared_world.shared_future_cancel(h.world, cell_id)
+                                if ok && u < rt.jvm.future_tasks.len() {
+                                    rt.jvm.future_tasks[u].done = true
+                                    rt.jvm.future_tasks[u].cancelled = true
+                                }
+                                return .Some(.Return(jolt.vm.value.JVal.bool_val(ok)))
+                            }
+                            if mname == "get" && (args.len() == 2 || args.len() == 4) {
+                                if args.len() == 2 {
+                                    return .Some(wait_shared_future(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, false, 0i64, nil_v, true))
+                                }
+                                let n = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64
+                                let ms = jolt.rt.juc_blocking.unit_to_ms(vm.heap, args[3], n)
+                                let sentinel = jolt.vm.value.JVal.not_found()
+                                let r = wait_shared_future(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, true, ms, sentinel, true)
+                                if r is .Return(v) && v.word == sentinel.word {
+                                    return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "TimeoutException")))
+                                }
+                                return .Some(move r)
+                            }
+                        }
+                    }
+                }
+                if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD && mname == "start" && args.len() == 2 {
+                    let u = pidx.to_u64()
+                    if u < rt.jvm.threads.len() && !rt.jvm.threads[u].started {
+                        DomainPoolHandle.ensure_workers_started(h)
+                        submit_shared_thread(mut vm, mut rt, h, recv, pidx)
+                        return .Some(.Return(nil_v))
+                    }
+                }
+                if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD && (mname == "isAlive" || mname == "getState") && args.len() == 2 {
+                    if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) is .Some((_, ck, cell_id)) {
+                        if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                            let done = jolt.vm.shared_world.shared_future_poll(h.world, cell_id).is_some()
+                            let u = pidx.to_u64()
+                            if done && u < rt.jvm.threads.len() {
+                                rt.jvm.threads[u].alive = false
+                                rt.jvm.threads[u].state = 5u8
+                            }
+                            if mname == "isAlive" {
+                                let alive = if u < rt.jvm.threads.len() { rt.jvm.threads[u].alive } else { !done }
+                                return .Some(.Return(jolt.vm.value.JVal.bool_val(alive)))
+                            }
+                            let st_name = if done { "TERMINATED" } else { "RUNNABLE" }
+                            return .Some(.Return(jolt.vm.heap.alloc_string(mut vm.heap, st_name)))
+                        }
+                    }
+                }
+                if kind == jolt.rt.jvm_nio_util.JVM_KIND_THREAD && mname == "join" && (args.len() == 2 || args.len() == 3 || args.len() == 4) {
+                    if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) is .Some((_, ck, cell_id)) {
+                        if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                            let ms: i64 = if args.len() >= 3 { jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64 } else { 0i64 }
+                            if ms < 0i64 {
+                                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "timeout value is negative")))
+                            }
+                            let nanos: i64 = if args.len() == 4 { jolt.vm.ops.as_i64_exact(vm.heap, args[3]) ?? 0i64 } else { 0i64 }
+                            if nanos < 0i64 || nanos > 999999i64 {
+                                return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "nanosecond timeout value out of range")))
+                            }
+                            // H9: In Java, Thread.join(0) / Thread.join(0, 0) waits indefinitely!
+                            let has_to = ms > 0i64 || nanos > 0i64
+                            let to_ms = if ms == 0i64 && nanos > 0i64 { 1i64 } else { ms }
+                            let wait_result = wait_shared_future(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, has_to, to_ms, nil_v, false)
+                            if wait_result is .Yielded { return .Some(.Yielded) }
+                            // H9: Only mark thread terminated if the underlying task actually completed!
+                            if jolt.vm.shared_world.shared_future_poll(h.world, cell_id).is_some() {
+                                let u = pidx.to_u64()
+                                if u < rt.jvm.threads.len() {
+                                    rt.jvm.threads[u].alive = false
+                                    rt.jvm.threads[u].state = 5u8
+                                }
+                            }
+                            return .Some(.Return(nil_v))
+                        }
+                    }
+                }
+            }
+            // Also support `.get`, `.isDone`, `.isCancelled`, `.cancel` directly on a Clojure `Future` object (JVM Future parity!)
+            if mname == "isDone" && args.len() == 2 {
+                if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) is .Some((_, ck, cell_id)) {
+                    if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                        return .Some(.Return(jolt.vm.value.JVal.bool_val(jolt.vm.shared_world.shared_future_poll(h.world, cell_id).is_some())))
+                    }
+                }
+            }
+            if mname == "isCancelled" && args.len() == 2 {
+                if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) is .Some((_, ck, cell_id)) {
+                    if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                        let canc = match jolt.vm.shared_world.shared_future_poll(h.world, cell_id) {
+                            .Some((c, _, _, _)) => c
+                            .None => false
+                        }
+                        return .Some(.Return(jolt.vm.value.JVal.bool_val(canc)))
+                    }
+                }
+            }
+            if mname == "cancel" && args.len() == 3 {
+                if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) is .Some((_, ck, cell_id)) {
+                    if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                        return .Some(.Return(jolt.vm.value.JVal.bool_val(jolt.vm.shared_world.shared_future_cancel(h.world, cell_id))))
+                    }
+                }
+            }
+            if mname == "get" && (args.len() == 2 || args.len() == 4) {
+                if jolt.vm.shared_world.lookup_shared_cell(vm.heap, h.world, recv.as_obj_id()) is .Some((_, ck, cell_id)) {
+                    if ck == jolt.vm.shared_world.CELL_KIND_FUTURE {
+                        if args.len() == 2 {
+                            return .Some(wait_shared_future(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, false, 0i64, nil_v, true))
+                        }
+                        let n = jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0i64
+                        let ms = jolt.rt.juc_blocking.unit_to_ms(vm.heap, args[3], n)
+                        let sentinel = jolt.vm.value.JVal.not_found()
+                        let r = wait_shared_future(mut vm, mut rt, mut h, task_ch, can_help, help_depth, mut synced_epoch, stepping_sibling, cell_id, true, ms, sentinel, true)
+                        if r is .Return(v) && v.word == sentinel.word {
+                            return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "TimeoutException")))
+                        }
+                        return .Some(move r)
+                    }
+                }
+            }
+        }
+        return .None
+    }
+
+    .None
+}
+
+// ============================================================================
+// Persistent Worker Domain Loop (Private Vm + Right-Sized Sparkplug + Layer-1 Arena)
+// ============================================================================
+
+priv fn unpack_task_meta(kind: DomainTaskKind) -> (u64, bool, jolt.vm.shared_world.SharedVal, u64, u32) {
+    match kind {
+        .FutureTask { cell_id } => (cell_id, false, jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL), 0u64, 0u32)
+        .ThreadTask { done_cell_id, .. } => (done_cell_id, true, jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL), 0u64, 0u32)
+        .ExecSubmitTask { cell_id, has_fixed_res, fixed_res, exec_id, max_conc } => (cell_id, has_fixed_res, fixed_res, exec_id, max_conc)
+        .ExecRunTask { done_cell_id, exec_id, max_conc } => (done_cell_id, true, jolt.vm.shared_world.SharedVal.Imm(jolt.vm.value.VAL_NIL), exec_id, max_conc)
+    }
+}
+
+priv fn finalize_domain_task_slot(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    slot: u32,
+    cell_id: u64,
+    has_fixed_res: bool,
+    fixed_sv: jolt.vm.shared_world.SharedVal,
+    saved_roots: u64,
+    scratch_id: u64,
+    saved_cur: u32,
+    move saved_ready: Vec<u32>,
+    saved_head: u64
+) {
+    let su = slot.to_u64()
+    publish_pending(mut vm, h)
+    // Export return value / error to SharedWorld BEFORE discarding scratch arena!
+    match vm.fibers[su].state {
+        .Done => {
+            let out_sv = if has_fixed_res {
+                fixed_sv
+            } else {
+                jolt.vm.shared_world.export_jval(mut vm.heap, h.world, vm.fibers[su].result, h.ref_type_id)
+            }
+            if !reject_unsupported_task(mut vm, h, cell_id, out_sv) {
+                jolt.vm.shared_world.shared_future_complete(h.world, cell_id, false, out_sv)
+            }
+        }
+        .Dead => {
+            let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, vm.fibers[su].error, h.ref_type_id)
+            if !reject_unsupported_task(mut vm, h, cell_id, err_sv) {
+                jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
+            }
+        }
+        _ => {
+            let err_v = mk_err(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "worker fiber terminated without completing")
+            jolt.vm.fiber.finish_fiber(mut vm, slot, true, err_v)
+            let err_sv = jolt.vm.shared_world.export_jval(mut vm.heap, h.world, err_v, h.ref_type_id)
+            jolt.vm.shared_world.shared_future_complete(h.world, cell_id, true, err_sv)
+        }
+    }
+
+    // C16: Release any SharedWorld monitors held by this worker fiber or dead local children before reclaiming slot!
+    reap_dead_fiber_shared_monitors(mut vm, h)
+
+    // Reclaim fiber slot & pop roots before O(1) scratch arena bulk-discard.
+    vm.fibers[su].regs.clear()
+    vm.fibers[su].frames.clear()
+    vm.fibers[su].result = jolt.vm.value.JVal.nil()
+    vm.fibers[su].error = jolt.vm.value.JVal.nil()
+    vm.fibers[su].alive = false
+    vm.free_fiber_slots.push(slot)
+    if !vm.live_fiber_slots.is_empty() {
+        let kept_lf: Vec<(u32, u64)> = []
+        for lf in vm.live_fiber_slots {
+            if lf.0 != slot { kept_lf.push(lf) }
+        }
+        vm.live_fiber_slots = move kept_lf
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
+
+    if scratch_id != 0u64 {
+        let (_, stats) = jolt.vm.arena.arena_exit_promote_id(mut vm.heap, scratch_id, jolt.vm.value.JVal.nil())
+        if !stats.committed && stats.discarded_objs > 0u64 {
+            let _ = h.arena_discards.with { a => a.fetch_add(1u64, .Relaxed) }
+        }
+    }
+    if jolt.vm.heap.should_gc(vm.heap) {
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    }
+
+    // H1: Pop suspended parent/sibling fiber roots from vm.saved_ready_queues!
+    let sq_len = vm.saved_ready_queues.len()
+    if sq_len > 0u64 && (saved_cur != jolt.vm.value.NO_ID || saved_head < saved_ready.len()) {
+        vm.saved_ready_queues.truncate(sq_len - 1u64)
+    }
+    vm.ready_queue = move saved_ready
+    vm.ready_head = saved_head
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
+    jolt.vm.shared_world.flush_releases(mut vm.heap, h.world)
+    let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
+    h.world.wait_notify.with { wf => wf.notify_all() }
+}
+
+priv fn execute_helped_domain_task(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    mut synced_epoch: u64,
+    help_depth: u32,
+    task: DomainTask
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    // C8: Commit any open parent scratch arena before nested helping or syncing VM code/var roots!
+    let target_ep = h.world.code_epoch.with { a => a.load(.Acquire) }
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    if synced_epoch != target_ep || synced_epoch < task.code_epoch {
+        synced_epoch = jolt.vm.shared_world.sync_worker_vm_code(mut vm, h.world, mut synced_epoch)
+    }
+    let cur_gc_ep = h.world.gc_epoch.with { a => a.load(.Acquire) }
+    if cur_gc_ep != h.local_gc_epoch {
+        h.local_gc_epoch = cur_gc_ep
+        reap_dead_fiber_shared_monitors(mut vm, h)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    }
+
+    let (cell_id, has_fixed_res, fixed_sv, exec_id, max_conc) = unpack_task_meta(task.kind)
+
+    // H8: Balance tasks_completed even when skipping an already-cancelled task!
+    if jolt.vm.shared_world.shared_future_poll(h.world, cell_id).is_some() {
+        finish_executor(h, exec_id, max_conc)
+        let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
+        h.world.wait_notify.with { wf => wf.notify_all() }
+        return
+    }
+
+    let saved_cur = vm.cur_fiber_slot
+    let saved_ready = std.mem.take(mut vm.ready_queue)
+    let saved_head = vm.ready_head
+    vm.ready_head = 0u64
+
+    // H1: Root suspended parent fiber + saved ready queue during nested worker helping!
+    let suspended_slots: Vec<u32> = []
+    if saved_cur != jolt.vm.value.NO_ID {
+        suspended_slots.push(saved_cur)
+    }
+    for i in saved_head..saved_ready.len() {
+        suspended_slots.push(saved_ready[i])
+    }
+    if !suspended_slots.is_empty() { vm.saved_ready_queues.push(move suspended_slots) }
+
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    let thunk_v = import_published(mut vm, h, task.thunk)
+    jolt.vm.heap.push_root(mut vm.heap, thunk_v)
+
+    let ns_id = if task.ns_id.to_u64() < vm.env.namespaces.len() { task.ns_id } else { vm.env.user_ns_id }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+
+    if !task.conveyed_bindings.is_empty() {
+        let bpairs: Vec<(u32, jolt.vm.value.JVal)> = Vec.with_capacity(task.conveyed_bindings.len())
+        for p in task.conveyed_bindings {
+            let lv = import_published(mut vm, h, p.1)
+            jolt.vm.heap.push_root(mut vm.heap, lv)
+            bpairs.push((p.0, lv))
+        }
+        let bf_oid = jolt.vm.eval.push_simple_binding_frame(mut vm, slot, bpairs.view_of())
+        jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(bf_oid))
+    }
+
+    vm.fibers[su].regs = [thunk_v, jolt.vm.value.JVal.nil()]
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id: vm.boot_proto_id
+        closure_val: jolt.vm.value.JVal.nil()
+        pc: 0u32
+        base: 0u32
+        ret_reg: 0u16
+        argc: 1u16
+        extent_base: 0u32
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    jolt.vm.eval.run_scheduler_resumable(mut vm) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            reap_dead_fiber_shared_monitors(mut vm2, h)
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            let intercepted = try_intercept_multicore_host(
+                mut vm2, mut rt, mut h, task_ch, true, help_depth, mut synced_epoch, hid, hargs
+            )
+            match move intercepted {
+                .Some(hs) => move hs
+                .None => jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
+            }
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont_io(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            wait_events(mut vm2, h, mut synced_epoch)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+
+    finish_executor(h, exec_id, max_conc)
+    finalize_domain_task_slot(mut vm, mut rt, mut h, slot, cell_id, has_fixed_res, fixed_sv, saved_roots, 0u64, saved_cur, move saved_ready, saved_head)
+    let _ = task_ch
+}
+
+priv fn execute_one_domain_task(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    mut synced_epoch: u64,
+    help_depth: u32,
+    task: DomainTask
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    // 1. Sync code/var deltas in O(delta) (atomic load fast path when unchanged!).
+    // C8: Commit any open scratch arena before syncing VM code/var roots or nested helping!
+    let target_ep = h.world.code_epoch.with { a => a.load(.Acquire) }
+    if (help_depth > 0u32 || synced_epoch != target_ep || synced_epoch < task.code_epoch) && vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    if synced_epoch != target_ep || synced_epoch < task.code_epoch {
+        synced_epoch = jolt.vm.shared_world.sync_worker_vm_code(mut vm, h.world, mut synced_epoch)
+    }
+    // 2. Coordinated GC safepoint check (from System/gc on another domain).
+    let cur_gc_ep = h.world.gc_epoch.with { a => a.load(.Acquire) }
+    if cur_gc_ep != h.local_gc_epoch {
+        h.local_gc_epoch = cur_gc_ep
+        reap_dead_fiber_shared_monitors(mut vm, h)
+        let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    }
+
+    let (cell_id, has_fixed_res, fixed_sv, exec_id, max_conc) = unpack_task_meta(task.kind)
+
+    // H8: If future was already cancelled before worker picked it up, balance tasks_completed and skip!
+    if jolt.vm.shared_world.shared_future_poll(h.world, cell_id).is_some() {
+        finish_executor(h, exec_id, max_conc)
+        let _ = h.tasks_completed.with { a => a.fetch_add(1u64, .AcqRel) }
+        h.world.wait_notify.with { wf => wf.notify_all() }
+        return
+    }
+
+    let saved_cur = vm.cur_fiber_slot
+    let saved_ready = std.mem.take(mut vm.ready_queue)
+    let saved_head = vm.ready_head
+    vm.ready_head = 0u64
+
+    // H1: Root suspended parent fiber + saved ready queue during nested worker helping!
+    let suspended_slots: Vec<u32> = []
+    if saved_cur != jolt.vm.value.NO_ID {
+        suspended_slots.push(saved_cur)
+    }
+    for i in saved_head..saved_ready.len() {
+        suspended_slots.push(saved_ready[i])
+    }
+    if !suspended_slots.is_empty() { vm.saved_ready_queues.push(move suspended_slots) }
+
+    let saved_roots = jolt.vm.heap.root_mark(vm.heap)
+    let thunk_v = import_published(mut vm, h, task.thunk)
+    jolt.vm.heap.push_root(mut vm.heap, thunk_v)
+
+    let ns_id = if task.ns_id.to_u64() < vm.env.namespaces.len() { task.ns_id } else { vm.env.user_ns_id }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+
+    // Install conveyed dynamic bindings (already stripped of *txn*).
+    if !task.conveyed_bindings.is_empty() {
+        let bpairs: Vec<(u32, jolt.vm.value.JVal)> = Vec.with_capacity(task.conveyed_bindings.len())
+        for p in task.conveyed_bindings {
+            let lv = import_published(mut vm, h, p.1)
+            jolt.vm.heap.push_root(mut vm.heap, lv)
+            bpairs.push((p.0, lv))
+        }
+        let bf_oid = jolt.vm.eval.push_simple_binding_frame(mut vm, slot, bpairs.view_of())
+        jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(bf_oid))
+    }
+
+    vm.fibers[su].regs = [thunk_v, jolt.vm.value.JVal.nil()]
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id: vm.boot_proto_id
+        closure_val: jolt.vm.value.JVal.nil()
+        pc: 0u32
+        base: 0u32
+        ret_reg: 0u16
+        argc: 1u16
+        extent_base: 0u32
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    // Layer-1 Task-Local Scratch Arena (M1: use active_fiber_count <= 1u64 instead of vm.fibers.len() <= 2u64!).
+    let scratch_id = if help_depth == 0u32 && vm.heap.arena_depth == 0u32 && vm.active_fiber_count <= 1u64 {
+        jolt.vm.arena.arena_enter_id(mut vm.heap, vm.fibers[su].id)
+    } else {
+        0u64
+    }
+
+    jolt.jit.runtime.jit_run_scheduler_resumable(mut jit_engine, mut vm) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            reap_dead_fiber_shared_monitors(mut vm2, h)
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            let intercepted = try_intercept_multicore_host(
+                mut vm2, mut rt, mut h, task_ch, true, help_depth, mut synced_epoch, hid, hargs
+            )
+            match move intercepted {
+                .Some(hs) => move hs
+                .None => jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
+            }
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont_io(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            wait_events(mut vm2, h, mut synced_epoch)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+
+    finish_executor(h, exec_id, max_conc)
+    finalize_domain_task_slot(mut vm, mut rt, mut h, slot, cell_id, has_fixed_res, fixed_sv, saved_roots, scratch_id, saved_cur, move saved_ready, saved_head)
+    let _ = task_ch
+}
+
+pub fn worker_domain_loop(
+    move h: DomainPoolHandle,
+    task_ch: std.sync.Channel<DomainTask>,
+    use_jit: bool
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    jolt.vm.shared_world.bind_worker_runtime(mut vm)
+    vm.heap.domain_id = h.domain_id
+    vm.multicore_active = true
+    vm.auto_advance_manual_clock = true
+    let jit_engine = if use_jit {
+        let eng = jolt.jit.runtime.JitEngine.new_worker()
+        eng.sparkplug_enabled = true
+        move eng
+    } else {
+        jolt.jit.runtime.JitEngine.disabled()
+    }
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let synced_epoch: u64 = 0u64
+
+    loop {
+        match try task_ch.recv() {
+            .Ok(task) => {
+                execute_one_domain_task(mut vm, mut rt, mut jit_engine, mut h, task_ch, mut synced_epoch, 0u32, task)
+            }
+            .Err(_) => break
+        }
+    }
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    jit_engine.destroy()
+    DomainPoolHandle.release(move h)
+}
+
+// ============================================================================
+// High-Level Multi-Core Evaluation Helper (for Tests & Embedded Runners)
+// ============================================================================
+
+pub struct MulticoreRunResult {
+    pub value_str: str
+    pub tasks_submitted: u64
+    pub tasks_completed: u64
+    pub arena_discards: u64
+    pub exported_objs: u64
+    pub large_slabs_shared: u64
+}
+
+pub fn eval_multicore_source(
+    src: str,
+    use_jit: bool
+) -> Result<MulticoreRunResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    vm.heap.domain_id = 0u32
+    vm.multicore_active = true
+    vm.auto_advance_manual_clock = true
+    let jit_engine = if use_jit {
+        let eng = jolt.jit.runtime.JitEngine.new_worker()
+        eng.sparkplug_enabled = true
+        move eng
+    } else {
+        jolt.jit.runtime.JitEngine.disabled()
+    }
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    let world = jolt.vm.shared_world.SharedWorld.new()
+    let task_ch: std.sync.Channel<DomainTask> = std.sync.Channel.unbounded()
+    let task_sink = task_ch.sink()
+    let start_ch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+    let start_sink = start_ch.sink()
+    let workers_booted = std.sync.Shared.new_atomic(true)
+    let main_h = DomainPoolHandle {
+        world: jolt.vm.shared_world.SharedWorld.share(world)
+        task_sink: std.sync.Sink.share(task_sink)
+        start_sink: std.sync.Sink.share(start_sink)
+        workers_booted: workers_booted.share()
+        domain_id: 0u32
+        is_worker: false
+        ref_type_id: rt.ref_type_id
+        agent_type_id: rt.agent_type_id
+        future_type_id: rt.future_type_id
+        tasks_submitted: std.sync.Shared.new_atomic(0u64)
+        tasks_completed: std.sync.Shared.new_atomic(0u64)
+        arena_discards: std.sync.Shared.new_atomic(0u64)
+        local_gc_epoch: 0u64
+        base_mono_ns: std.sys.Clock.now()
+    }
+
+    let load_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "load-string") ?? 0u32
+    let load_fn = vm.env.vars[load_vid.to_u64()].root
+    let src_v = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    let args_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [src_v])
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+    vm.fibers[su].regs = [load_fn, args_v, jolt.vm.value.JVal.nil()]
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id: rt.tramp_proto_id
+        closure_val: jolt.vm.value.JVal.nil()
+        pc: 0u32
+        base: 0u32
+        ret_reg: 0u16
+        argc: 2u16
+        extent_base: 0u32
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    let w_imm = world.imm.share()
+    let w_code = world.code.share()
+    let w_code_ep = world.code_epoch.share()
+    let w_txn_clk = world.txn_clock.share()
+    let w_next_txn = world.next_txn_id.share()
+    let w_gc_ep = world.gc_epoch.share()
+    let w_wn = world.wait_notify.share()
+    let w_mn = world.monitor_notify.share()
+    let w_sink = std.sync.Sink.share(task_sink)
+    let w_start_sink = std.sync.Sink.share(start_sink)
+    let w_booted = workers_booted.share()
+    let w_sub = main_h.tasks_submitted.share()
+    let w_comp = main_h.tasks_completed.share()
+    let w_disc = main_h.arena_discards.share()
+    let ref_tid = rt.ref_type_id
+    let agent_tid = rt.agent_type_id
+    let fut_tid = rt.future_type_id
+    let base_ns = main_h.base_mono_ns
+    let main_synced_ep: u64 = 0u64
+    let n_workers = clamp_worker_count(std.tasks.Tasks.width())
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for wi in 0..n_workers {
+            let wid = (wi + 1u64).to_u32()
+            let wt = fork {
+                let w_local = jolt.vm.shared_world.SharedWorld.from_parts(
+                    w_imm.share(),
+                    w_code.share(),
+                    w_code_ep.share(),
+                    w_txn_clk.share(),
+                    w_next_txn.share(),
+                    w_gc_ep.share(),
+                    w_wn.share(),
+                    w_mn.share()
+                )
+                let wh = DomainPoolHandle {
+                    world: move w_local
+                    task_sink: std.sync.Sink.share(w_sink)
+                    start_sink: std.sync.Sink.share(w_start_sink)
+                    workers_booted: w_booted.share()
+                    domain_id: wid
+                    is_worker: true
+                    ref_type_id: ref_tid
+                    agent_type_id: agent_tid
+                    future_type_id: fut_tid
+                    tasks_submitted: w_sub.share()
+                    tasks_completed: w_comp.share()
+                    arena_discards: w_disc.share()
+                    local_gc_epoch: 0u64
+                    base_mono_ns: base_ns
+                }
+                worker_domain_loop(move wh, task_ch, use_jit)
+            }
+            workers.push_linear(move wt)
+        }
+
+        jolt.jit.runtime.jit_run_scheduler_resumable(mut jit_engine, mut vm) { mut vm2, ev, hid, hargs, ri =>
+            if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+                reap_dead_fiber_shared_monitors(mut vm2, main_h)
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                collect_shared_if_idle(mut vm2, main_h)
+                .Return(jolt.vm.value.JVal.nil())
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+                let intercepted = try_intercept_multicore_host(
+                    mut vm2, mut rt, mut main_h, task_ch, false, 0u32, mut main_synced_ep, hid, hargs
+                )
+                match move intercepted {
+                    .Some(hs) => move hs
+                    .None => jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
+                }
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+                jolt.rt.core_natives.resume_host_cont_io(mut vm2, mut rt, ri, hargs)
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+                wait_events(mut vm2, main_h, mut main_synced_ep)
+            } else {
+                .Return(jolt.vm.value.JVal.nil())
+            }
+        }
+
+        reap_dead_fiber_shared_monitors(mut vm, main_h)
+        drain_domain_pool_for_shutdown(main_h, 2u64)
+        std.sync.Sink.close(task_sink)
+        std.sync.Channel.close(task_ch)
+        workers.drain_with { move wt => std.tasks.Task.join_ok(move wt) }
+    }
+
+    let sub = main_h.tasks_submitted.with { a => a.load(.Acquire) }
+    let comp = main_h.tasks_completed.with { a => a.load(.Acquire) }
+    let disc = main_h.arena_discards.with { a => a.load(.Acquire) }
+    let (exp, slabs, _) = jolt.vm.shared_world.shared_world_stats(world)
+
+    let out: Result<MulticoreRunResult, str> = match vm.fibers[su].state {
+        .Done => {
+            let s = jolt.rt.print_read.pr_str(vm.heap, vm.fibers[su].result)
+            .Ok(MulticoreRunResult {
+                value_str: move s
+                tasks_submitted: sub
+                tasks_completed: comp
+                arena_discards: disc
+                exported_objs: exp
+                large_slabs_shared: slabs
+            })
+        }
+        .Dead => {
+            let msg = jolt.rt.print_read.str_val(vm.heap, vm.fibers[su].error)
+            .Err(move msg)
+        }
+        _ => .Err("fiber did not complete")
+    }
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    jit_engine.destroy()
+    DomainPoolHandle.release(move main_h)
+    std.sync.Shared.release_mutex(move w_imm)
+    std.sync.Shared.release_mutex(move w_code)
+    std.sync.Shared.release_atomic(move w_code_ep)
+    std.sync.Shared.release_atomic(move w_txn_clk)
+    std.sync.Shared.release_atomic(move w_next_txn)
+    std.sync.Shared.release_atomic(move w_gc_ep)
+    std.sync.Shared.release_with(move w_wn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Shared.release_with(move w_mn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Sink.release(move w_sink)
+    std.sync.Sink.release(move w_start_sink)
+    std.sync.Shared.release_atomic(move w_booted)
+    std.sync.Shared.release_atomic(move w_sub)
+    std.sync.Shared.release_atomic(move w_comp)
+    std.sync.Shared.release_atomic(move w_disc)
+    std.sync.Sink.release(move task_sink)
+    std.sync.Channel.release(move task_ch)
+    std.sync.Sink.release(move start_sink)
+    std.sync.Channel.release(move start_ch)
+    std.sync.Shared.release_atomic(move workers_booted)
+    jolt.vm.shared_world.SharedWorld.release(move world)
+    move out
+}
+
+// Lazy-boot supervisor for CLI sessions: spawns ZERO worker VMs / JITs on single-threaded runs!
+// On the first parallel op (`ensure_workers_started()`), wakes and forks `W = clamp(Tasks.width(), 2, 8)`
+// persistent OS worker domains for the rest of the session.
+pub fn run_lazy_worker_supervisor(
+    start_ch: std.sync.Channel<bool>,
+    task_ch: std.sync.Channel<DomainTask>,
+    move w_imm: std.sync.Shared<std.sync.Mutex<jolt.vm.shared_world.SharedImmState>>,
+    move w_code: std.sync.Shared<std.sync.Mutex<jolt.vm.shared_world.SharedCodeState>>,
+    move w_code_ep: std.sync.Shared<std.sync.Atomic<u64>>,
+    move w_txn_clk: std.sync.Shared<std.sync.Atomic<u64>>,
+    move w_next_txn: std.sync.Shared<std.sync.Atomic<u64>>,
+    move w_gc_ep: std.sync.Shared<std.sync.Atomic<u64>>,
+    move w_wn: std.sync.Shared<std.sync.WaitFlag>,
+    move w_mn: std.sync.Shared<std.sync.WaitFlag>,
+    move w_sink: std.sync.Sink<DomainTask>,
+    move w_start_sink: std.sync.Sink<bool>,
+    move w_booted: std.sync.Shared<std.sync.Atomic<bool>>,
+    move w_sub: std.sync.Shared<std.sync.Atomic<u64>>,
+    move w_comp: std.sync.Shared<std.sync.Atomic<u64>>,
+    move w_disc: std.sync.Shared<std.sync.Atomic<u64>>,
+    ref_tid: u32,
+    agent_tid: u32,
+    fut_tid: u32,
+    base_ns: u64,
+    use_jit: bool
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let should_start = match try start_ch.recv() {
+        .Ok(b) => b
+        .Err(_) => false
+    }
+    if should_start {
+        let n_workers = clamp_worker_count(std.tasks.Tasks.width())
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for wi in 0..n_workers {
+                let wid = (wi + 1u64).to_u32()
+                let wt = fork {
+                    let w_local = jolt.vm.shared_world.SharedWorld.from_parts(
+                        w_imm.share(),
+                        w_code.share(),
+                        w_code_ep.share(),
+                        w_txn_clk.share(),
+                        w_next_txn.share(),
+                        w_gc_ep.share(),
+                        w_wn.share(),
+                        w_mn.share()
+                    )
+                    let wh = DomainPoolHandle {
+                        world: move w_local
+                        task_sink: std.sync.Sink.share(w_sink)
+                        start_sink: std.sync.Sink.share(w_start_sink)
+                        workers_booted: w_booted.share()
+                        domain_id: wid
+                        is_worker: true
+                        ref_type_id: ref_tid
+                        agent_type_id: agent_tid
+                        future_type_id: fut_tid
+                        tasks_submitted: w_sub.share()
+                        tasks_completed: w_comp.share()
+                        arena_discards: w_disc.share()
+                        local_gc_epoch: 0u64
+                        base_mono_ns: base_ns
+                    }
+                    worker_domain_loop(move wh, task_ch, use_jit)
+                }
+                workers.push_linear(move wt)
+            }
+            workers.drain_with { move wt => std.tasks.Task.join_ok(move wt) }
+        }
+    }
+    std.sync.Shared.release_mutex(move w_imm)
+    std.sync.Shared.release_mutex(move w_code)
+    std.sync.Shared.release_atomic(move w_code_ep)
+    std.sync.Shared.release_atomic(move w_txn_clk)
+    std.sync.Shared.release_atomic(move w_next_txn)
+    std.sync.Shared.release_atomic(move w_gc_ep)
+    std.sync.Shared.release_with(move w_wn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Shared.release_with(move w_mn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Sink.release(move w_sink)
+    std.sync.Sink.release(move w_start_sink)
+    std.sync.Shared.release_atomic(move w_booted)
+    std.sync.Shared.release_atomic(move w_sub)
+    std.sync.Shared.release_atomic(move w_comp)
+    std.sync.Shared.release_atomic(move w_disc)
+}

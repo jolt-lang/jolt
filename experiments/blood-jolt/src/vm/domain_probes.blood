@@ -1,0 +1,101 @@
+namespace jolt.vm.domain_probes
+
+// Wave 0 Blood 0.0.22 Concurrency & Borrowed-Context Feasibility Probes (Astra C1 / Wave 0).
+// Verifies:
+//   1. `Portable + Shareable` inference on concrete immutable slab structs holding JVal/Vec/str/HamtEntry.
+//   2. `Shared.new` + `Shared.with` lock-free concurrent reads across multiple OS worker threads (`PoolTasks`).
+//   3. Borrowed `view std.sync.Shared<T>` struct holder (`SharedReadProbe`) passed into helper functions.
+//   4. `Shared<Mutex<...>>` directory growth + `WaitFlag` cross-thread synchronization + clean linear release.
+
+pub struct FrozenProbeSlab {
+    pub id: u32
+    pub words: Vec<jolt.vm.value.JVal>
+    pub hamt_entries: Vec<jolt.vm.heap.HamtEntry>
+    pub label: str
+}
+
+pub struct SharedReadProbe {
+    pub slab: view std.sync.Shared<FrozenProbeSlab>
+}
+
+priv fn read_word_from_probe(ctx: SharedReadProbe, idx: u64) -> jolt.vm.value.JVal {
+    ctx.slab.with { s =>
+        if idx < s.words.len() { s.words[idx] } else { jolt.vm.value.JVal.nil() }
+    }
+}
+
+priv fn sum_words_from_probe(ctx: SharedReadProbe) -> i64 {
+    ctx.slab.with { s =>
+        let acc: i64 = 0
+        for w in s.words {
+            if w.is_fixnum() {
+                acc += w.as_fixnum()
+            }
+        }
+        acc
+    }
+}
+
+pub struct ProbeDir {
+    pub version: u64
+    pub slab_count: u64
+}
+
+test "jolt_wave0_blood_shared_slab_borrowed_ctx_and_pooltasks_probe" {
+    provide { std.tasks.PoolTasks } {
+        let words: Vec<jolt.vm.value.JVal> = Vec.with_capacity(1024)
+        for i in 0..1024 {
+            words.push(jolt.vm.value.JVal.fixnum(i.to_i64()))
+        }
+        let slab = std.sync.Shared.new(FrozenProbeSlab {
+            id: 1u32
+            words: move words
+            hamt_entries: [.Kv { key: jolt.vm.value.JVal.fixnum(1), val: jolt.vm.value.JVal.fixnum(42) }]
+            label: "shared-immutable-slab-0"
+        })
+        let dir = std.sync.Shared.new_mutex(ProbeDir { version: 1u64, slab_count: 1u64 })
+        let total = std.sync.Atomic.new(0i64)
+        let ready = std.sync.WaitFlag.new()
+
+        // Verify borrowed view-struct holder on main thread first.
+        let main_ctx = SharedReadProbe { slab: slab }
+        assert read_word_from_probe(main_ctx, 42u64).as_fixnum() == 42
+        let expected_sum = sum_words_from_probe(main_ctx)
+        assert expected_sum == 523_776
+
+        // Verify concurrent lock-free reads across 4 real OS worker tasks under PoolTasks.
+        scope {
+            let tasks: Vec<std.tasks.Task<i64, std.tasks.NoError>> = Vec.new_linear()
+            for _w in 0..4 {
+                let t = fork {
+                    let s_handle = slab.share()
+                    let d_handle = dir.share()
+                    let ctx = SharedReadProbe { slab: s_handle }
+                    let s = sum_words_from_probe(ctx)
+                    let _ = total.fetch_add(s, .AcqRel)
+                    d_handle.with_mutex { mut d =>
+                        d.version += 1u64
+                    }
+                    std.sync.Shared.release_mutex(move d_handle)
+                    std.sync.Shared.release(move s_handle)
+                    s
+                }
+                tasks.push_linear(move t)
+            }
+            ready.notify_all()
+            let joined_sum: i64 = 0
+            tasks.drain_with { move t =>
+                joined_sum += std.tasks.Task.join_ok(move t)
+            }
+            assert joined_sum == expected_sum * 4
+        }
+
+        assert total.load(.Acquire) == expected_sum * 4
+        let final_ver = dir.with_mutex { d => d.version }
+        assert final_ver == 5u64
+
+        std.sync.WaitFlag.close(move ready)
+        std.sync.Shared.release_mutex(move dir)
+        std.sync.Shared.release(move slab)
+    }
+}

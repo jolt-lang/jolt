@@ -1,0 +1,560 @@
+namespace jolt.vm.tests_arena
+
+// Wave 3 Layer-2 Opt-In Request Arena Tests.
+// Covers:
+//   1. Selective escape promotion + bulk disposal (1 MB churn -> 100B map, zero region retention!)
+//   2. Nested arenas (`with-arena` inside `with-arena`)
+//   3. Write-barrier safety when storing arena objects into outer Atom / Var / Promise
+//   4. Exception thrown inside `with-arena` promotes ex-info data cleanly while discarding scratch
+//   5. Fiber interleaving & multi-shot `call/cc` inside `with-arena` auto-commits safely (Astra C6, H4)
+//   6. `(jolt.fibers/spawn {:arena true} f)`
+//   7. WeakReference ABA safety across repeated arena discards (Astra M3)
+//   8. 2,000-request endurance test with flat live_objs and ZERO global GC collections!
+
+priv fn eval_str(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, src: str) -> str {
+    let s = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    let res = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [s])
+    match res {
+        .Ok(v) => jolt.rt.print_read.pr_str(vm.heap, v)
+        .Err(ev) => "ERR:${jolt.rt.print_read.str_val(vm.heap, ev)}"
+    }
+}
+
+test "jolt_wave3_arena_selective_promote_nested_exceptions_and_telemetry" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    // 1. Selective promotion + bulk discard + telemetry
+    let r1 = eval_str(mut vm, mut rt, """
+      (let [[res st] (jolt.arena/with-arena-stats
+                       (let [garbage (loop [i 0 acc []]
+                                       (if (< i 500)
+                                         (recur (inc i) (conj acc {:i i :s (str "req-churn-" i)}))
+                                         acc))]
+                         {:ok true :n (count garbage) :last (:i (nth garbage 499))}))]
+        [(:ok res) (:n res) (:last res)
+         (> (:discarded-objs st) 400)
+         (< (:promoted-objs st) 10)
+         (:committed? st)])
+    """)
+    assert r1 == "[true 500 499 true true false]"
+
+    // 2. Nested arenas: inner promotes to outer, outer discards inner's garbage + promotes final value
+    let r2 = eval_str(mut vm, mut rt, """
+      (jolt.arena/with-arena
+        (let [inner (jolt.arena/with-arena
+                      (let [tmp (mapv str (range 100))]
+                        {:first (first tmp) :cnt (count tmp)}))]
+          (assoc inner :outer :yes)))
+    """)
+    assert r2 == "{:first \"0\", :cnt 100, :outer :yes}"
+
+    // 3. Exception thrown inside arena promotes ex-info data cleanly while discarding scratch!
+    let r3 = eval_str(mut vm, mut rt, """
+      (try
+        (jolt.arena/with-arena
+          (let [tmp (vec (range 200))]
+            (throw (ex-info "arena-boom" {:len (count tmp) :tag :escaped}))))
+        (catch Exception e
+          [(ex-message e) (:len (ex-data e)) (:tag (ex-data e))]))
+    """)
+    assert r3 == "[\"arena-boom\" 200 :escaped]"
+
+    // 4. Outer Atom write-barrier safety: storing arena-allocated map into outer atom survives arena exit!
+    let r4 = eval_str(mut vm, mut rt, """
+      (let [sink (atom nil)]
+        (jolt.arena/with-arena
+          (let [m {:k (str "escaped-" 42) :v [1 2 3]}]
+            (reset! sink m)
+            :done))
+        [(:k @sink) (:v @sink)])
+    """)
+    assert r4 == "[\"escaped-42\" [1 2 3]]"
+
+    // 5. Outer Atom storing an immediate fixnum inside arena does NOT commit the arena!
+    let r5 = eval_str(mut vm, mut rt, """
+      (let [counter (atom 0)
+            [v st] (jolt.arena/with-arena-stats
+                     (let [tmp (mapv (fn [i] {:n i}) (range 100))]
+                       (reset! counter (count tmp))
+                       :ok))]
+        [v @counter (:committed? st) (> (:discarded-objs st) 90)])
+    """)
+    assert r5 == "[:ok 100 false true]"
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_wave3_arena_fiber_interleaving_callcc_weakref_aba_and_endurance" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    // 1. Fiber interleaving inside arena auto-commits safely (Astra C6: zero dangling refs in Fiber B!)
+    let r1 = eval_str(mut vm, mut rt, """
+      (let [b-val (atom nil)
+            fa (jolt.fibers/spawn
+                 (fn []
+                   (jolt.arena/with-arena
+                     (let [a1 {:from :a}]
+                       (jolt.fibers/yield)
+                       (assoc a1 :after :yield)))))
+            fb (jolt.fibers/spawn
+                 (fn []
+                   (let [b1 {:from :b :s (str "alive-" 99)}]
+                     (reset! b-val b1)
+                     (jolt.fibers/yield)
+                     b1)))]
+        [(jolt.fibers/join fa) (jolt.fibers/join fb) @b-val])
+    """)
+    assert r1 == "[{:from :a, :after :yield} {:from :b, :s \"alive-99\"} {:from :b, :s \"alive-99\"}]"
+
+    // 2. `(jolt.fibers/spawn {:arena true} f)` opt-in arena fiber!
+    let r2 = eval_str(mut vm, mut rt, """
+      (let [f (jolt.fibers/spawn {:arena true}
+                (fn []
+                  (let [tmp (mapv (fn [i] {:i i}) (range 120))]
+                    {:total (count tmp)})))]
+        (jolt.fibers/join f))
+    """)
+    assert r2 == "{:total 120}"
+
+    // 3. Multi-shot `call/cc` inside `with-arena` auto-commits safely (Astra H4)
+    let r3 = eval_str(mut vm, mut rt, """
+      (let [visits (atom [])
+            k-box (atom nil)
+            cc (jolt.scheme/proc "call/cc")]
+        (jolt.arena/with-arena
+          (let [base {:k (str "keep")}
+                x (cc (fn [k] (reset! k-box k) 1))]
+            (swap! visits conj [(:k base) x])
+            (if (< (count @visits) 3)
+              (@k-box (inc x))
+              @visits))))
+    """)
+    assert r3 == "[[\"keep\" 1] [\"keep\" 2] [\"keep\" 3]]"
+
+    // 4. WeakReference ABA safety across repeated arena discards (Astra M3):
+    //    `arena_gen_floor` increments on every arena discard so reused indices never match old WeakRef gen!
+    let gen_before = vm.heap.arena_gen_floor
+    let r4 = eval_str(mut vm, mut rt, """
+      (let [w (jolt.arena/with-arena
+                (let [a (vec (range 50))]
+                  {:n (count a)}))
+            w2 (jolt.arena/with-arena
+                 (let [b (vec (range 50))]
+                   {:n (count b)}))]
+        [(:n w) (:n w2)])
+    """)
+    assert r4 == "[50 50]"
+    assert vm.heap.arena_gen_floor >= gen_before + 2u32
+
+    // 5. Endurance test: 1,500 sequential request arenas using hoisted handler fn -> flat live_objs and ZERO global GC!
+    let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    let gc_before = vm.heap.gc_collections
+    let live_before = vm.heap.live_objs
+    let r5 = eval_str(mut vm, mut rt, """
+      (let [handle-req (fn [i]
+                         (let [m1 {:a i :b (+ i 1) :s (str "req-" i)}
+                               v1 [i (+ i 1) (+ i 2) m1]]
+                           (+ (:a m1) (count v1))))]
+        (loop [i 0 acc 0]
+          (if (< i 1500)
+            (recur (inc i) (+ acc (jolt.arena/call-with-arena handle-req i)))
+            acc)))
+    """)
+    // sum(i=0..1499) (i + 4) = 1499*1500/2 + 6000 = 1124250 + 6000 = 1130250
+    assert r5 == "1130250"
+    let gc_delta = vm.heap.gc_collections - gc_before
+    let live_delta = if vm.heap.live_objs >= live_before { vm.heap.live_objs - live_before } else { 0u64 }
+    assert gc_delta == 0u64
+    assert live_delta < 200u64
+    assert vm.heap.arena_stats.total_discarded_objs >= 4500u64
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_wave3_arena_astra_c3_c4_c5_c6_h2_soundness" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    // C3-a: reset-meta! on outer atom with arena-allocated metadata map
+    let r_c3a = eval_str(mut vm, mut rt, """
+      (let [a (atom 0)]
+        (jolt.arena/with-arena (reset-meta! a (hash-map :k 7)) nil)
+        (meta a))
+    """)
+    assert r_c3a == "{:k 7}"
+
+    // C3-b: realizing outer delay inside arena (value & cached exception)
+    let r_c3b = eval_str(mut vm, mut rt, """
+      (let [d (delay (vector 42))]
+        (jolt.arena/with-arena @d nil)
+        @d)
+    """)
+    assert r_c3b == "[42]"
+
+    let r_c3b_err = eval_str(mut vm, mut rt, """
+      (let [d (delay (throw (ex-info "d-boom" {:code 99})))]
+        (try (jolt.arena/with-arena @d nil) (catch Exception _ nil))
+        (try @d (catch Exception e [(ex-message e) (:code (ex-data e))])))
+    """)
+    assert r_c3b_err == "[\"d-boom\" 99]"
+
+    // C3-c: realizing outer lazy-seq inside arena
+    let r_c3c = eval_str(mut vm, mut rt, """
+      (let [s (lazy-seq (cons (vector 99 100) nil))]
+        (jolt.arena/with-arena (first s) nil)
+        (first s))
+    """)
+    assert r_c3c == "[99 100]"
+
+    // C3-d: defonce, alter-var-root, add-watch, set-validator!, and mutable deftype field
+    let r_c3d = eval_str(mut vm, mut rt, """
+      (do
+        (def c3-var 0)
+        (def c3-watch-log (atom []))
+        (def c3-atom (atom 1))
+        (deftype C3Box [^:unsynchronized-mutable v])
+        (def c3-box (C3Box. :init))
+        (jolt.arena/with-arena
+          (defonce c3-once-val (vector 11 22))
+          (alter-var-root #'c3-var (fn [_] {:from :arena}))
+          (let [tag (str "w-" 7)]
+            (add-watch c3-atom :k (fn [_ _ _ n] (swap! c3-watch-log conj [tag n]))))
+          (let [lo 10]
+            (set-validator! c3-atom (fn [x] (or (= x 1) (>= x lo)))))
+          (set! (.-v c3-box) {:box [1 2 3]})
+          nil)
+        (reset! c3-atom 15)
+        [c3-once-val c3-var @c3-watch-log (.-v c3-box)])
+    """)
+    assert r_c3d == "[[11 22] {:from :arena} [[\"w-7\" 15]] {:box [1 2 3]}]"
+
+    // C4: outer transient vector/map/set mutated inside arena even with immediate values!
+    let r_c4_vec = eval_str(mut vm, mut rt, """
+      (let [t (transient (vec (range 32)))]
+        (jolt.arena/with-arena (conj! t 32) nil)
+        (let [v (persistent! t)]
+          [(count v) (nth v 0) (nth v 31) (nth v 32)]))
+    """)
+    assert r_c4_vec == "[33 0 31 32]"
+
+    let r_c4_map_set = eval_str(mut vm, mut rt, """
+      (let [tm (transient (zipmap (range 16) (range 16)))
+            ts (transient (set (range 16)))]
+        (jolt.arena/with-arena
+          (assoc! tm 100 200)
+          (dissoc! tm 3)
+          (conj! ts 99)
+          (disj! ts 4)
+          nil)
+        (let [pm (persistent! tm)
+              ps (persistent! ts)]
+          [(get pm 0) (get pm 3) (get pm 100) (contains? ps 0) (contains? ps 4) (contains? ps 99)]))
+    """)
+    assert r_c4_map_set == "[0 nil 200 true false true]"
+
+    // C5: object-array / JvmStore objects allocated or mutated inside arena survive safely!
+    let r_c5a = eval_str(mut vm, mut rt, """
+      (let [a (jolt.arena/with-arena (let [a (object-array 1)] (aset a 0 (vector 42)) a))]
+        (aget a 0))
+    """)
+    assert r_c5a == "[42]"
+
+    let r_c5b = eval_str(mut vm, mut rt, """
+      (let [a (object-array 2)
+            al (java.util.ArrayList.)]
+        (jolt.arena/with-arena
+          (aset a 0 {:x 1})
+          (.add al (vector 7 8 9))
+          nil)
+        [(aget a 0) (.get al 0)])
+    """)
+    assert r_c5b == "[{:x 1} [7 8 9]]"
+
+    // C6: relocating an identity-hashed key preserves (hash k), HAMT routing, and System/identityHashCode!
+    let r_c6 = eval_str(mut vm, mut rt, """
+      (let [[k m h ih v vih]
+            (jolt.arena/with-arena
+              (let [scratch (vec (range 100))
+                    k (atom 0)
+                    v [1 2 3]]
+                [k
+                 (assoc (zipmap (range 32) (range 32)) k :found)
+                 (hash k)
+                 (System/identityHashCode k)
+                 v
+                 (System/identityHashCode v)]))]
+        [(= h (hash k))
+         (get m k)
+         (= ih (System/identityHashCode k))
+         (= vih (System/identityHashCode v))])
+    """)
+    assert r_c6 == "[true :found true true]"
+
+    // H2: nested arena exception must NOT double-pop or falsely commit the outer arena!
+    let r_h2 = eval_str(mut vm, mut rt, """
+      (let [[res st] (jolt.arena/with-arena-stats
+                       (let [outer-tmp (mapv (fn [i] {:o i}) (range 80))
+                             caught (try
+                                      (jolt.arena/with-arena
+                                        (let [inner-tmp (vec (range 60))]
+                                          (throw (ex-info "inner-err" {:cnt (count inner-tmp)}))))
+                                      (catch Exception e
+                                        [(ex-message e) (:cnt (ex-data e))]))]
+                         [(count outer-tmp) caught]))]
+        [res (:committed? st) (> (:discarded-objs st) 60)])
+    """)
+    assert r_h2 == "[[80 [\"inner-err\" 60]] false true]"
+    assert vm.heap.arena_depth == 0u32
+    assert vm.heap.arena_frames.is_empty()
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_wave3_arena_astra_c7_preemption_h7_str_aba_m2_bytes" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    // C7: two runnable fibers with low preempt_quantum (no explicit yields!)
+    // Fiber A enters arena and preempts to Fiber B; Fiber B's allocations must survive Fiber A's arena exit!
+    let prev_pq = vm.preempt_quantum
+    vm.preempt_quantum = 8u64
+    let r_c7 = eval_str(mut vm, mut rt, """
+      (let [b-sink (atom [])
+            fa (jolt.fibers/spawn
+                 (fn []
+                   (jolt.arena/with-arena
+                     (loop [i 0 acc 0]
+                       (if (< i 80)
+                         (let [tmp {:a i :v [i (+ i 1)]}]
+                           (recur (inc i) (+ acc (:a tmp))))
+                         acc)))))
+            fb (jolt.fibers/spawn
+                 (fn []
+                   (loop [i 0 acc []]
+                     (if (< i 40)
+                       (let [item {:b i :s (str "fb-" i)}]
+                         (swap! b-sink conj item)
+                         (recur (inc i) (conj acc item)))
+                       acc))))]
+        (let [ra (jolt.fibers/join fa)
+              rb (jolt.fibers/join fb)]
+          [ra (count rb) (:s (nth rb 0)) (:s (nth rb 39)) (count @b-sink) (:s (nth @b-sink 39))]))
+    """)
+    vm.preempt_quantum = prev_pq
+    assert r_c7 == "[3160 40 \"fb-0\" \"fb-39\" 40 \"fb-39\"]"
+
+    // H7: real WeakReference to a discarded first-arena string followed by ordinary non-arena alloc_string
+    // must NOT resurrect the newly allocated string at the same StringId!
+    let vm2 = jolt.vm.eval.Vm.new()
+    let rt2 = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    assert vm2.heap.arena_gen_floor == 0u32
+    jolt.vm.arena.arena_enter(mut vm2.heap, 1u64)
+    let s1 = jolt.vm.heap.alloc_string(mut vm2.heap, "discarded-first-arena-str")
+    let s1_id = s1.as_string_id()
+    let s1_gen = jolt.rt.jvm_nio_util.val_gc_gen(vm2.heap, s1)
+    assert s1_gen == 0u32
+    let (_, sum_h7) = jolt.vm.arena.arena_exit_promote(mut vm2.heap, jolt.vm.value.JVal.nil())
+    assert !sum_h7.committed
+    assert vm2.heap.arena_gen_floor == 1u32
+    // Construct a real WeakReference recording (s1, s1_gen) as if captured while s1 was live in the first arena.
+    let wr_pidx = jolt.rt.jvm_nio_util.peek_weak_ref_slot(rt2.jvm)
+    let wr = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut vm2.heap, jolt.rt.jvm_classes.CLS_WEAK_REFERENCE, jolt.rt.jvm_nio_util.JVM_KIND_WEAK_REF, wr_pidx)
+    let wr_self_gen = jolt.rt.jvm_nio_util.val_gc_gen(vm2.heap, wr)
+    let _ = jolt.rt.jvm_nio_util.alloc_weak_ref_slot(mut rt2.jvm, jolt.rt.jvm_nio_util.WeakRefData {
+        self_val: wr, self_gen: wr_self_gen, referent: s1, referent_gen: s1_gen,
+        queue_idx: .None, queue_gen: 0u32, queue_val: jolt.vm.value.JVal.nil(), enqueued: false, cleared: false
+    })
+    // Now allocate an ordinary non-arena string: it reuses `s1_id`, MUST get `gen >= arena_gen_floor` (1),
+    // and WeakReference.get() MUST return nil (no ABA resurrection!).
+    let s2 = jolt.vm.heap.alloc_string(mut vm2.heap, "fresh-non-arena-str")
+    assert s2.as_string_id() == s1_id
+    assert vm2.heap.intern.strings.entries[s1_id.to_u64()].gen >= 1u32
+    let got = jolt.rt.jvm_util_conc.dispatch_weak_ref_method(vm2.heap, mut rt2.jvm, wr_pidx, "get", []).ok() ?? s2
+    assert got.is_nil()
+    let refers = jolt.rt.jvm_util_conc.dispatch_weak_ref_method(vm2.heap, mut rt2.jvm, wr_pidx, "refersTo", [s2]).ok() ?? jolt.vm.value.JVal.true_val()
+    assert refers == jolt.vm.value.JVal.false_val()
+
+    // M2: separate object/string byte accounting + 32 MB arena byte soft cap in `should_gc`!
+    let obj_b0 = vm2.heap.alloc_bytes_since_gc
+    let str_b0 = vm2.heap.intern.strings.alloc_bytes_since_gc
+    jolt.vm.arena.arena_enter(mut vm2.heap, 1u64)
+    for _ in 0..20 {
+        let _ = jolt.vm.heap.alloc_string(mut vm2.heap, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    }
+    assert vm2.heap.intern.strings.alloc_bytes_since_gc > str_b0 + 1000u64
+    let (_, sum_m2) = jolt.vm.arena.arena_exit_promote(mut vm2.heap, jolt.vm.value.JVal.nil())
+    assert !sum_m2.committed
+    assert vm2.heap.alloc_bytes_since_gc == obj_b0
+    assert vm2.heap.intern.strings.alloc_bytes_since_gc == str_b0
+
+    // Verify ARENA_GC_SOFT_CAP_BYTES (32 MB) lifts GC suppression even with few objects!
+    jolt.vm.arena.arena_enter(mut vm2.heap, 1u64)
+    vm2.heap.next_gc_threshold = 1u64
+    assert !jolt.vm.heap.should_gc(vm2.heap)
+    vm2.heap.intern.strings.alloc_bytes_since_gc += jolt.vm.heap.ARENA_GC_SOFT_CAP_BYTES
+    assert jolt.vm.heap.should_gc(vm2.heap)
+    let _ = jolt.vm.arena.arena_exit_promote(mut vm2.heap, jolt.vm.value.JVal.nil())
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_jit_arena_astra_h6_sparkplug_trunc_hi_and_c7" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let probe = jolt.jit.host.detect_target()
+            if !(probe.arch is .Arm64) { return }
+
+            let vm = jolt.vm.eval.Vm.new()
+            let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+            jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+            jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+            let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+            // Define a hot Clojure fn that allocates many vectors via HLP_MAKE_VEC inside with-arena
+            let _ = eval_str(mut vm, mut rt, """
+              (defn h6-arena-work [n]
+                (jolt.arena/with-arena
+                  (loop [i 0 acc 0]
+                    (if (< i n)
+                      (let [v [i (+ i 1) (+ i 2)]]
+                        (recur (inc i) (+ acc (nth v 2))))
+                      acc))))
+              (defn h6-driver []
+                (let [a (h6-arena-work 200)
+                      b (h6-arena-work 200)
+                      c [10 20 30]]
+                  [a b c]))
+            """)
+            let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "user", "h6-driver") else {
+                assert false
+                return
+            }
+            let driver_fn = vm.env.vars[vid.to_u64()].root
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.immutable_protos = true
+            engine.sparkplug_enabled = true
+            engine.hot_threshold = 1u64
+
+            let nil_v = jolt.vm.value.JVal.nil()
+            let args_vec = jolt.vm.ops.vec_from_slice(mut vm.heap, [])
+            let (slot, _fid, _hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+            let su = slot.to_u64()
+            vm.fibers[su].regs = [driver_fn, args_vec, nil_v]
+            vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+                proto_id: rt.tramp_proto_id
+                closure_val: nil_v
+                pc: 0
+                base: 0
+                ret_reg: 0
+                argc: 2
+                extent_base: 0
+                flags: jolt.vm.stack.FRAME_NONE
+            }]
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            vm.fibers[su].state = .Ready
+            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+            jolt.jit.runtime.jit_run_scheduler_resumable(mut engine, mut vm) { mut vm2, ev, hid, args, ri =>
+                if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+                    let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                    .Return(jolt.vm.value.JVal.nil())
+                } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+                    jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, args)
+                } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+                    jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, args)
+                } else {
+                    .Return(jolt.vm.value.JVal.nil())
+                }
+            }
+            assert vm.fibers[su].state is .Done
+            let res_s = jolt.rt.print_read.pr_str(vm.heap, vm.fibers[su].result)
+            // sum(i=0..199) (i + 2) = 199*200/2 + 400 = 20300
+            assert res_s == "[20300 20300 [10 20 30]]"
+
+            // Verify NO stale valid obj_fast entries remain beyond vm.heap.objs.len() after Sparkplug arena truncation!
+            let cur_len = vm.heap.objs.len()
+            let check_end = if engine.obj_fast_len < cur_len + 512u64 { engine.obj_fast_len } else { cur_len + 512u64 }
+            let cid = cur_len
+            while cid < check_end {
+                assert engine.obj_fast[cid * 4u64] == 0u64
+                cid += 1u64
+            }
+
+            jolt.vm.heap.pop_roots(mut vm.heap, rm)
+        }
+    }
+}
+
+test "jolt_review_arena_slot_accounting_and_nested_journals" {
+    let h = jolt.vm.heap.Heap.new()
+    h.mirror_tracking = true
+    let nil = jolt.vm.value.JVal.nil()
+    let old = jolt.vm.heap.alloc_obj_id(mut h, .EmptyList { meta: nil })
+    let mark = h.dirty_objs.len()
+    let outer = jolt.vm.arena.arena_enter_id(mut h, 1u64)
+    let parent = jolt.vm.heap.alloc_obj_id(mut h, .EmptyList { meta: nil })
+    let inner = jolt.vm.arena.arena_enter_id(mut h, 1u64)
+    let start = h.alloc_bytes_since_gc
+    let _ = jolt.vm.heap.alloc_vec_node(mut h, 0u64, .Leaf { items: [] })
+    assert h.alloc_bytes_since_gc == start + 72u64
+    let _ = jolt.vm.heap.alloc_hamt_node(mut h, 0u64, .Bitmap { bitmap: 0u32, entries: [] })
+    assert h.alloc_bytes_since_gc == start + 152u64
+    let _ = jolt.vm.heap.alloc_btree_node(mut h, .Leaf { keys: [], vals: [] })
+    assert h.alloc_bytes_since_gc == start + 216u64
+    for _ in 0..512 { let _ = jolt.vm.heap.alloc_obj_id(mut h, .EmptyList { meta: nil }) }
+    assert h.arena_touched_objs.is_empty()
+    jolt.vm.heap.mark_obj_dirty(mut h, parent)
+    jolt.vm.heap.mark_obj_dirty(mut h, old)
+    let _ = jolt.vm.arena.arena_exit_promote_id(mut h, inner, nil)
+    let _ = jolt.vm.arena.arena_exit_promote_id(mut h, outer, nil)
+    assert h.dirty_objs.len() == mark + 1u64
+    assert h.dirty_objs[mark] == old
+    assert h.arena_dirty_outer.is_empty()
+    let a = jolt.vm.arena.arena_enter_id(mut h, 1u64)
+    h.gc_byte_threshold = 64u64 * 1024u64 * 1024u64
+    h.alloc_bytes_since_gc += jolt.vm.heap.ARENA_GC_SOFT_CAP_BYTES
+    assert jolt.vm.heap.should_gc(h)
+    let b = jolt.vm.arena.arena_enter_id(mut h, 2u64)
+    jolt.vm.arena.arena_commit_all(mut h)
+    let _ = jolt.vm.arena.arena_exit_promote_id(mut h, a, nil)
+    jolt.vm.arena.arena_cleanup_id(mut h, b)
+    assert h.arena_frames.is_empty() && h.arena_depth == 0u32
+}
+
+test "jolt_review_promoted_string_hash_and_reverse_representative" {
+    let h = jolt.vm.heap.Heap.new()
+    let w = jolt.vm.shared_world.SharedWorld.new()
+    let outside = jolt.vm.heap.alloc_string(mut h, "outside")
+    let a = jolt.vm.arena.arena_enter_id(mut h, 1u64)
+    let dropped = jolt.vm.heap.alloc_string(mut h, "gone")
+    let _ = jolt.vm.shared_world.export_jval(mut h, w, dropped, jolt.vm.value.NO_ID)
+    let sid = dropped.as_string_id()
+    let key = jolt.vm.heap.heap_str_gen_key(sid, h.intern.strings.entries[sid.to_u64()].gen)
+    let tag = h.local_str_to_shared.lookup(key) ?? std.u64.MAX
+    h.shared_str_to_local.insert(tag, outside.as_string_id())
+    let escaped = jolt.vm.heap.alloc_string(mut h, "escape")
+    let before = jolt.rt.jvm_lang_math.identity_hash_code_in_heap(mut h, escaped)
+    let (v, _) = jolt.vm.arena.arena_exit_promote_id(mut h, a, escaped)
+    assert v.word != escaped.word
+    assert jolt.rt.jvm_lang_math.identity_hash_code_in_heap(mut h, v) == before
+    assert h.shared_str_to_local.lookup(tag) == .Some(outside.as_string_id())
+    assert !h.local_str_to_shared.contains(key)
+    assert h.released_strs.len() == 1u64
+    jolt.vm.shared_world.SharedWorld.release(move w)
+}

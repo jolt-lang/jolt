@@ -61,6 +61,33 @@ pub enum ForeignReply {
     Err(str)
 }
 
+pub struct StmCommuteEntry {
+    pub ref_oid: u32
+    pub ref_val: jolt.vm.value.JVal
+    pub fn_val: jolt.vm.value.JVal
+    pub extra_args: Vec<jolt.vm.value.JVal>
+}
+
+pub struct StmTxnState {
+    pub owner_fiber_id: u64
+    pub replay_idx: u64
+    pub saved_binding: u32
+    pub txn_id: u64
+    pub read_point: u64
+    pub is_shared: bool
+    pub aborted: bool
+    pub reads: Map<u32, jolt.vm.value.JVal>
+    pub writes: Map<u32, jolt.vm.value.JVal>
+    pub ensure_ids: Vec<u32>
+    pub write_order: Vec<u32>
+    pub commutes: Vec<StmCommuteEntry>
+    pub commute_vals: Map<u32, jolt.vm.value.JVal>
+    pub commute_base_cps: Map<u32, u64>
+    pub commute_order: Vec<u32>
+    pub ref_vals: Map<u32, jolt.vm.value.JVal>
+    pub old_vals: Map<u32, jolt.vm.value.JVal>
+}
+
 pub struct RuntimeHost {
     pub classes: jolt.rt.jvm_classes.ClassRegistry
     pub jvm: jolt.rt.jvm_nio_util.JvmStore
@@ -127,6 +154,15 @@ pub struct RuntimeHost {
     pub completed_foreign_replies: Vec<(u64, ForeignReply)>
     pub chm_next_res_id: u64
     pub chm_reservations: Vec<(u64, u64, i32, jolt.vm.value.JVal)>
+    // Layer 1 MVCC STM state (per-domain active transactions, GC-rooted in gc_collect)
+    pub active_txns: Map<u64, StmTxnState>
+    pub next_local_txn_id: u64
+    pub local_txn_clock: u64
+    pub stm_begin_hid: u32
+    pub stm_commit_hid: u32
+    pub stm_abort_hid: u32
+    pub stm_prepare_hid: u32
+    pub sync_validator_hid: u32
 }
 
 pub fn RuntimeHost.new() -> RuntimeHost {
@@ -191,6 +227,14 @@ pub fn RuntimeHost.new() -> RuntimeHost {
         completed_foreign_replies: []
         chm_next_res_id: 1u64
         chm_reservations: []
+        active_txns: Map.new()
+        next_local_txn_id: 1u64
+        local_txn_clock: 1u64
+        stm_begin_hid: jolt.vm.value.NO_ID
+        stm_commit_hid: jolt.vm.value.NO_ID
+        stm_abort_hid: jolt.vm.value.NO_ID
+        stm_prepare_hid: jolt.vm.value.NO_ID
+        sync_validator_hid: jolt.vm.value.NO_ID
     }
 }
 
@@ -983,6 +1027,9 @@ pub fn write_to_writer(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, out_v: jolt
                 let new_fields: Vec<jolt.vm.value.JVal> = []
                 for f in fields { new_fields.push(f) }
                 new_fields[2] = ns_val
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(out_v.as_obj_id()), ns_val)
+                }
                 vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move new_fields }
                 return true
             }
@@ -1049,6 +1096,22 @@ priv fn read_line_from_reader(mut vm: jolt.vm.eval.Vm, rdr: jolt.vm.value.JVal) 
 }
 
 priv fn get_proto_map_field_rt(heap: jolt.vm.heap.Heap, proto_map: jolt.vm.value.JVal, ns_name: str, name: str) -> jolt.vm.value.JVal {
+    // Protocol descriptors are usually small array maps. Inspect the interned
+    // names directly without copying every pair and both keyword strings.
+    if proto_map.is_obj() {
+        let oid = proto_map.as_obj_id().to_u64()
+        if oid < heap.objs.len() && heap.objs[oid].alive && heap.objs[oid].obj is .ArrayMap { entries, .. } {
+            for p in entries {
+                if !p.0.is_keyword() { continue }
+                let id = p.0.as_keyword_id().to_u64()
+                if id < heap.intern.keywords.entries.len() {
+                    let kw = heap.intern.keywords.entries[id]
+                    if kw.name == name && kw.ns is .Some(ns) && ns == ns_name { return p.1 }
+                }
+            }
+            return jolt.vm.value.JVal.nil()
+        }
+    }
     let entries = jolt.vm.ops.map_entries_raw(heap, proto_map)
     for pair in entries {
         if jolt.comp.form.keyword_parts(heap, pair.0) is .Some((ns_o, nm)) {
@@ -1316,6 +1379,9 @@ priv fn extend_proto_rt(
         }
         let _ = norm_map
         let new_bmap = jolt.vm.ops.map_assoc(mut vm.heap, old_bmap, tag_v, merged).ok() ?? old_bmap
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(au.to_u32()), new_bmap)
+        }
         if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
             vm.heap.objs[au].obj = .Atom { val: new_bmap, meta, validator, watches }
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
@@ -1325,6 +1391,8 @@ priv fn extend_proto_rt(
 }
 
 priv fn proto_lookup_meta_ext(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal, mname_str: str, target: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
+    let tm = jolt.vm.ops.coll_meta(vm.heap, target)
+    if tm.is_nil() { return .None }
     let bi_atom_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "builtin-impls")
     if !bi_atom_v.is_obj() { return .None }
     let bmap = match vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj { .Atom { val, .. } => val, _ => return .None }
@@ -1336,8 +1404,6 @@ priv fn proto_lookup_meta_ext(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal
         }
     }
     if meta_flag.is_nil() { return .None }
-    let tm = jolt.vm.ops.coll_meta(vm.heap, target)
-    if tm.is_nil() { return .None }
     let ns_s = ""
     for p in jolt.vm.ops.map_entries_raw(vm.heap, meta_flag) {
         if jolt.comp.form.keyword_parts(vm.heap, p.0) is .Some((.None, kn)) {
@@ -1364,6 +1430,23 @@ priv fn proto_lookup_meta_ext(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal
     .None
 }
 
+priv fn protocol_method_id(heap: jolt.vm.heap.Heap, methods: jolt.vm.value.JVal, name: str) -> Option<u32> {
+    if methods.is_obj() && methods.as_obj_id().to_u64() < heap.objs.len()
+        && heap.objs[methods.as_obj_id().to_u64()].obj is .ArrayMap { entries, .. } {
+        return protocol_method_in_pairs(heap, entries, name)
+    }
+    protocol_method_in_pairs(heap, jolt.vm.ops.map_entries_raw(heap, methods), name)
+}
+
+priv fn protocol_method_in_pairs(heap: jolt.vm.heap.Heap, entries: [(jolt.vm.value.JVal, jolt.vm.value.JVal)], name: str) -> Option<u32> {
+    for p in entries {
+        if p.0.is_string() && jolt.vm.intern.get_str_view(heap.intern.strings, p.0.as_string_id()) == name {
+            if jolt.vm.ops.as_i64_exact(heap, p.1) is .Some(sub_pid) { return .Some(sub_pid.to_u32()) }
+        }
+    }
+    .None
+}
+
 priv fn proto_lookup_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm.value.JVal, mname_str: str, target: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
     if proto_lookup_meta_ext(vm, proto_map, mname_str, target) is .Some(mf) {
         return .Some(mf)
@@ -1371,13 +1454,10 @@ priv fn proto_lookup_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm
     let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
     let mprotos_v = get_proto_map_field_rt(vm.heap, proto_map, "jolt", "method-protos")
     if tid != jolt.vm.value.NO_ID && !mprotos_v.is_nil() {
-        for p in jolt.vm.ops.map_entries_raw(vm.heap, mprotos_v) {
-            if p.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id()) == mname_str {
-                if jolt.vm.ops.as_i64_exact(vm.heap, p.1) is .Some(sub_pid) {
-                    if jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, sub_pid.to_u32(), tid, 0u16) is .Some(f) {
-                        return .Some(f)
-                    }
-                }
+        let pid = protocol_method_id(vm.heap, mprotos_v, mname_str)
+        if pid is .Some(sub_pid) {
+            if jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, sub_pid, tid, 0u16) is .Some(f) {
+                return .Some(f)
             }
         }
     }
@@ -1473,6 +1553,9 @@ pub fn force_lazy_step_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, lz: jo
     let res = call_with_host(mut vm, mut rt, thunk, [])?
     if vm.heap.objs[lu].obj is .LazySeq { realized: r2, seq_val: sv2, meta: m2, .. } {
         if r2 { return .Ok(sv2) }
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(lz.as_obj_id()), res)
+        }
         vm.heap.objs[lu].obj = .LazySeq {
             thunk: jolt.vm.value.JVal.nil()
             seq_val: res
@@ -1480,7 +1563,7 @@ pub fn force_lazy_step_host(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, lz: jo
             meta: m2
         }
         if vm.heap.mirror_tracking {
-            vm.heap.dirty_objs.push(lu.to_u32())
+            jolt.vm.heap.mark_obj_dirty(mut vm.heap, lu.to_u32())
         }
     }
     let _ = meta
@@ -4224,6 +4307,8 @@ pub const RT_CONT_TAP_RUNNER: u32 = 30u32
 pub const RT_CONT_CLEANER_RUNNER: u32 = 31u32
 pub const RT_CONT_FUTURE_GET_TIMED: u32 = 32u32
 pub const RT_CONT_FOREIGN_CALLBACK: u32 = 33u32
+pub const RT_CONT_DOSYNC: u32 = 34u32
+pub const RT_CONT_SHARED_FORCE: u32 = 35u32
 pub const RT_CONT_STDLIB_EXTRA_BASE: u32 = 100u32
 pub const RT_CONT_MAP_BASE: u32 = 200u32
 pub const RT_CONT_MAP_HM: u32 = 200u32
@@ -4339,7 +4424,7 @@ pub fn exec_proto_with_host(
         jolt.vm.heap.pop_roots(mut vm.heap, saved)
         vm.ready_queue = move saved_ready
         vm.ready_head = saved_head
-        vm.cur_fiber_slot = saved_cur
+        jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args (${args.len()})"))
     }
     let ar = vm.protos[pu].arities[arity_idx]
@@ -4384,7 +4469,7 @@ pub fn exec_proto_with_host(
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
-    vm.cur_fiber_slot = saved_cur
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
     if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
@@ -4432,7 +4517,7 @@ pub fn exec_proto_with_host_io(
         jolt.vm.heap.pop_roots(mut vm.heap, saved)
         vm.ready_queue = move saved_ready
         vm.ready_head = saved_head
-        vm.cur_fiber_slot = saved_cur
+        jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args (${args.len()})"))
     }
     let ar = vm.protos[pu].arities[arity_idx]
@@ -4477,7 +4562,7 @@ pub fn exec_proto_with_host_io(
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
-    vm.cur_fiber_slot = saved_cur
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
     if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
@@ -4643,7 +4728,7 @@ pub fn call_with_host(
     jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
-    vm.cur_fiber_slot = saved_cur
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
     if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
@@ -4758,6 +4843,19 @@ pub fn gc_collect(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> jolt.vm.gc.Gc
             if hoid != jolt.vm.value.NO_ID {
                 jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(hoid))
             }
+        }
+    }
+    // Root active MVCC STM transaction logs (reads, writes, commutes, ref handles, old vals).
+    for tx in rt.active_txns.values_view() {
+        for v in tx.reads.values_view() { jolt.vm.heap.push_root(mut vm.heap, v) }
+        for v in tx.writes.values_view() { jolt.vm.heap.push_root(mut vm.heap, v) }
+        for v in tx.commute_vals.values_view() { jolt.vm.heap.push_root(mut vm.heap, v) }
+        for v in tx.ref_vals.values_view() { jolt.vm.heap.push_root(mut vm.heap, v) }
+        for v in tx.old_vals.values_view() { jolt.vm.heap.push_root(mut vm.heap, v) }
+        for c in tx.commutes {
+            jolt.vm.heap.push_root(mut vm.heap, c.ref_val)
+            jolt.vm.heap.push_root(mut vm.heap, c.fn_val)
+            for a in c.extra_args { jolt.vm.heap.push_root(mut vm.heap, a) }
         }
     }
     if !rt.cleaner_waiters.is_empty() {
@@ -4956,28 +5054,12 @@ priv fn get_mm_obj_id(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<
                     return .Some(upvalues[0].as_obj_id())
                 }
             }
-            if upvalues.len() >= 2 {
-                if jolt.vm.ops.as_i64_exact(heap, upvalues[1]) is .Some(id) {
-                    if id >= 0 && id.to_u64() < heap.objs.len() && heap.objs[id.to_u64()].alive && (heap.objs[id.to_u64()].obj is .Multimethod(_)) {
-                        if !meta.is_nil() {
-                            for pair in jolt.vm.ops.map_entries_raw(heap, meta) {
-                                if pair.0.is_keyword() {
-                                    let ki = pair.0.as_keyword_id().to_u64()
-                                    if ki < heap.intern.keywords.entries.len() {
-                                        let ke = heap.intern.keywords.entries[ki]
-                                        if ke.ns is .Some(kns) {
-                                            if kns == "jolt" && ke.name == "multimethod" {
-                                                if jolt.vm.ops.as_i64_exact(heap, pair.1) is .Some(mid) {
-                                                    if mid == id {
-                                                        return .Some(id.to_u32())
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            if upvalues.len() >= 2 && upvalues[1].is_obj() && !meta.is_nil() {
+                let id = upvalues[1].as_obj_id()
+                let u1 = id.to_u64()
+                if u1 < heap.objs.len() && heap.objs[u1].alive && heap.objs[u1].obj is .Multimethod(_) {
+                    if get_proto_map_field_rt(heap, meta, "jolt", "multimethod").word == upvalues[1].word {
+                        return .Some(id)
                     }
                 }
             }
@@ -6073,7 +6155,7 @@ pub fn dispatch_host(
         else if fv.starts_with("__rt/") { 8u8 }
         else if fv.starts_with("jolt.comp/") || fv.starts_with("jolt.interop/") { 9u8 }
         else if fv.starts_with("System/") { 10u8 }
-        else if fv.starts_with("clojure.math/") || fv.starts_with("clojure.test/") || fv.starts_with("clojure.pprint/") || fv.starts_with("clojure.java.io/") || fv.starts_with("clojure.core.protocols/") || fv.starts_with("clojure.data.json/") || fv.starts_with("clojure.data/") || fv.starts_with("clojure.java.shell/") || fv.starts_with("clojure.stacktrace/") || fv.starts_with("clojure.zip/") || fv.starts_with("clojure.template/") || fv.starts_with("clojure.repl/") || fv.starts_with("__se/") { 11u8 }
+        else if fv.starts_with("clojure.math/") || fv.starts_with("clojure.test/") || fv.starts_with("clojure.pprint/") || fv.starts_with("clojure.java.io/") || fv.starts_with("clojure.core.protocols/") || fv.starts_with("clojure.data.json/") || fv.starts_with("clojure.data/") || fv.starts_with("clojure.java.shell/") || fv.starts_with("clojure.stacktrace/") || fv.starts_with("clojure.zip/") || fv.starts_with("clojure.template/") || fv.starts_with("clojure.repl/") || fv.starts_with("__se/") || fv.starts_with("jolt.arena/") { 11u8 }
         else if fv.starts_with("jolt.host/") { 12u8 }
         else { 255u8 }
         rt.host_tag_cache[hu] = tag
@@ -6271,8 +6353,15 @@ pub fn dispatch_host(
                 "jolt.comp/mm-resolve" => 11u8
                 "jolt.comp/derive" => 12u8
                 "jolt.comp/isa?" => 13u8
+                "jolt.comp/deftype-set-field" => 14u8
                 _ => 0u8
             }
+        }
+        if sub_tag == 14u8 {
+            if vm.heap.arena_depth > 0u32 && args.len() >= 3 && args[0].is_obj() {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[2])
+            }
+            return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
         }
         if sub_tag == 0u8 {
             return jolt.comp.compiler.dispatch_compiler_host(mut vm, host_fn_id, args)
@@ -6340,6 +6429,9 @@ pub fn dispatch_host(
                             if !e2.is_nil() { return .Err(e2) }
                             return .Ok(v2)
                         }
+                        if vm.heap.arena_depth > 0u32 {
+                            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), res)
+                        }
                         vm.heap.objs[du].obj = .Delay { fn_val: jolt.vm.value.JVal.nil(), val: res, err: jolt.vm.value.JVal.nil(), realized: true }
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, du.to_u32())
                     }
@@ -6350,6 +6442,9 @@ pub fn dispatch_host(
                         if r2 {
                             if !e2.is_nil() { return .Err(e2) }
                             return .Ok(v2)
+                        }
+                        if vm.heap.arena_depth > 0u32 {
+                            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), exc)
                         }
                         vm.heap.objs[du].obj = .Delay { fn_val: jolt.vm.value.JVal.nil(), val: jolt.vm.value.JVal.nil(), err: exc, realized: true }
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, du.to_u32())
@@ -6419,7 +6514,7 @@ pub fn dispatch_host(
             if args.len() < 2 {
                 return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "mm-resolve requires mm_oid and dispatch_val"))
             }
-            let mm_oid = (jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0).to_u32()
+            let mm_oid = if args[0].is_obj() { args[0].as_obj_id() } else { jolt.vm.value.NO_ID }
             return mm_resolve_method(mut vm, rt, mm_oid, args[1])
         }
         if sub_tag == 12u8 {
@@ -6427,6 +6522,9 @@ pub fn dispatch_host(
                 return .Ok(jolt.vm.value.JVal.nil())
             }
             let nh = hier_derive(mut vm, rt.hierarchy, args[0], args[1])?
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nh)
+            }
             rt.hierarchy = nh
             jolt.vm.var_ns.set_var_root(mut vm.env, rt.hierarchy_var_id, nh)
             return .Ok(jolt.vm.value.JVal.nil())
@@ -6561,7 +6659,11 @@ pub fn dispatch_host_io(
                 cur.push(content)
                 let cf: Vec<jolt.vm.value.JVal> = []
                 for f in fields { cf.push(f) }
-                cf[2] = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                let ns_v = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), ns_v)
+                }
+                cf[2] = ns_v
                 vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
             }
             return .Ok(jolt.vm.value.JVal.nil())
@@ -6986,6 +7088,9 @@ priv fn dispatch_rt_internal(
                     if !err.is_nil() { return .Err(err) }
                     return .Ok(val)
                 }
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
+                }
                 vm.heap.objs[u].obj = .Delay { fn_val: nil_v, val: args[1], err: nil_v, realized: true }
                 jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
             }
@@ -7011,9 +7116,27 @@ priv fn dispatch_rt_internal(
         }
         let u = args[0].as_obj_id().to_u64()
         if vm.heap.objs[u].obj is .Atom { meta, validator, watches, .. } {
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
+            }
             vm.heap.objs[u].obj = .Atom { val: args[1], meta, validator, watches }
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
             return .Ok(args[1])
+        }
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Atom"))
+    }
+    if name == "atom-swap-old" {
+        if args.len() != 2 || !args[0].is_obj() {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Atom and val"))
+        }
+        let u = args[0].as_obj_id().to_u64()
+        if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
+            }
+            vm.heap.objs[u].obj = .Atom { val: args[1], meta, validator, watches }
+            jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
+            return .Ok(val)
         }
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Atom"))
     }
@@ -7024,6 +7147,9 @@ priv fn dispatch_rt_internal(
         let u = args[0].as_obj_id().to_u64()
         if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
             if jolt.vm.ops.identical(val, args[1]) {
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[2])
+                }
                 vm.heap.objs[u].obj = .Atom { val: args[2], meta, validator, watches }
                 jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
                 return .Ok(jolt.vm.value.JVal.true_val())
@@ -7037,6 +7163,33 @@ priv fn dispatch_rt_internal(
         let meta = if args.len() >= 2 { args[1] } else { nil_v }
         let validator = if args.len() >= 3 { args[2] } else { nil_v }
         return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: init_v, meta, validator, watches: nil_v }))
+    }
+    if name == "stm-begin" {
+        let tid = stm_begin_local(mut vm, mut rt)
+        return .Ok(jolt.vm.value.JVal.fixnum(tid.to_i64()))
+    }
+    if name == "stm-abort" {
+        if !args.is_empty() {
+            if jolt.vm.ops.as_i64_exact(vm.heap, args[0]) is .Some(tid) {
+                if tid > 0i64 { stm_abort_local(mut vm, mut rt, tid.to_u64()) }
+            }
+        }
+        return .Ok(nil_v)
+    }
+    if name == "stm-commit" {
+        if args.is_empty() { return .Ok(jolt.vm.value.JVal.false_val()) }
+        let tid = (jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0i64).to_u64()
+        return .Ok(stm_commit_local(mut vm, mut rt, tid))
+    }
+    if name == "stm-prepare" {
+        if !args.is_empty() {
+            let tid = (jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0i64).to_u64()
+            stm_prepare_local(vm, mut rt, tid)
+        }
+        return .Ok(nil_v)
+    }
+    if name == "sync-validator" {
+        return .Ok(nil_v)
     }
     if name == "mm-parts" {
         let .Some(mm_oid) = get_mm_obj_id(vm.heap, args[0]) else {
@@ -7060,6 +7213,9 @@ priv fn dispatch_rt_internal(
     if name == "set-var-root" {
         if args.len() != 2 || !args[0].is_var() {
             return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "alter-var-root requires var and value"))
+        }
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_guard_store(mut vm.heap, .None, args[1])
         }
         jolt.vm.var_ns.set_var_root(mut vm.env, args[0].as_var_id(), args[1])
         return .Ok(args[1])
@@ -7096,6 +7252,9 @@ priv fn dispatch_rt_internal(
                     ])
                     let key_v = jolt.vm.heap.alloc_string(mut vm.heap, "__jolt_meta")
                     let nb = jolt.vm.ops.map_assoc(mut vm.heap, old_bmap, key_v, meta_map).ok() ?? old_bmap
+                    if vm.heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(au.to_u32()), nb)
+                    }
                     vm.heap.objs[au].obj = .Atom { val: nb, meta, validator, watches }
                     jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
                 }
@@ -7528,6 +7687,9 @@ priv fn invoke_method_rt(
                 }
             }
             let nv = call_with_host(mut vm, mut rt, rest[0], fargs)?
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nv)
+            }
             jolt.vm.var_ns.set_var_root(mut vm.env, vid, nv)
             return .Ok(nv)
         }
@@ -8265,7 +8427,11 @@ priv fn invoke_method_rt(
                 cur.push(txt)
                 let cf: Vec<jolt.vm.value.JVal> = []
                 for f in fields { cf.push(f) }
-                cf[2] = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                let ns_v = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(recv.as_obj_id()), ns_v)
+                }
+                cf[2] = ns_v
                 vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
             }
             return .Ok(if mname == "append" { recv } else { jolt.vm.value.JVal.nil() })
@@ -8298,7 +8464,12 @@ priv fn invoke_method_rt(
             }
         }
     }
-    if is_deftype_of(vm.heap, recv, rt.ref_type_id) || is_deftype_of(vm.heap, recv, rt.agent_type_id) {
+    if mname == "deref" && is_deftype_of(vm.heap, recv, rt.ref_type_id) {
+        let v = stm_deref_ref_local(mut vm, mut rt, recv)
+        if v.word == jolt.vm.value.JVal.stm_retry().word { return .Err(v) }
+        return .Ok(v)
+    }
+    if is_deftype_of(vm.heap, recv, rt.agent_type_id) {
         if mname == "deref" {
             if vm.heap.objs[recv.as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[0]) }
         }
@@ -8413,11 +8584,17 @@ priv fn invoke_method_rt(
                     jolt.vm.heap.pop_roots(mut vm.heap, rm)
                     return match dr {
                         .Ok(rv) => {
+                            if vm.heap.arena_depth > 0u32 {
+                                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(recv.as_obj_id()), rv)
+                            }
                             vm.heap.objs[du].obj = .Delay { fn_val: jolt.vm.value.JVal.nil(), val: rv, err: jolt.vm.value.JVal.nil(), realized: true }
                             jolt.vm.heap.mark_obj_dirty(mut vm.heap, du.to_u32())
                             .Ok(rv)
                         }
                         .Err(ev) => {
+                            if vm.heap.arena_depth > 0u32 {
+                                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(recv.as_obj_id()), ev)
+                            }
                             vm.heap.objs[du].obj = .Delay { fn_val: jolt.vm.value.JVal.nil(), val: jolt.vm.value.JVal.nil(), err: ev, realized: true }
                             jolt.vm.heap.mark_obj_dirty(mut vm.heap, du.to_u32())
                             .Err(ev)
@@ -8816,8 +8993,9 @@ priv fn dispatch_fibers_and_async(
         }
         return .Ok(ch)
     }
-    if full == "clojure.core.async/go" || full == "clojure.core.async/go-loop" {
+    if full == "clojure.core.async/go" || full == "clojure.core.async/go-loop" || full == "clojure.core.async/thread" || full == "clojure.core.async/io-thread" {
         let is_loop = full == "clojure.core.async/go-loop"
+        let is_thread = full == "clojure.core.async/thread" || full == "clojure.core.async/io-thread"
         let body_forms: Vec<jolt.vm.value.JVal> = if is_loop {
             let lforms: Vec<jolt.vm.value.JVal> = [jolt.vm.heap.alloc_symbol(mut vm.heap, .None, "loop")]
             for i in 2..args.len() { lforms.push(args[i]) }
@@ -8833,8 +9011,9 @@ priv fn dispatch_fibers_and_async(
         ]
         for b in body_forms { fn_items.push(b) }
         let thunk = jolt.vm.ops.list_from_slice(mut vm.heap, fn_items)
+        let target_fn = if is_thread { "thread-call" } else { "go-thunk" }
         return .Ok(jolt.vm.ops.list_from_slice(mut vm.heap, [
-            jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("clojure.core.async"), "go-thunk"),
+            jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("clojure.core.async"), target_fn),
             thunk
         ]))
     }
@@ -9528,6 +9707,9 @@ priv fn dispatch_clojure_core(
                 }
                 jolt.vm.ops.vec_from_slice(mut vm.heap, gs)
             }
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(match_c.as_obj_id()), res)
+            }
             vm.heap.objs[match_c.as_obj_id().to_u64()].obj = .MutCell { val: res }
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, match_c.as_obj_id())
             return .Ok(res)
@@ -9619,11 +9801,17 @@ priv fn dispatch_clojure_core(
     if name == "reset-meta!" {
         if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "reset-meta! expects reference and map")) }
         if args[0].is_var() {
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, args[1])
+            }
             let vi = args[0].as_var_id().to_u64()
             if vi < vm.env.vars.len() { vm.env.vars[vi].meta = args[1] }
             return .Ok(args[1])
         }
         if get_ns_obj_id(vm.heap, rt, args[0]) is .Some(nid) {
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, args[1])
+            }
             let nu = nid.to_u64()
             if nu < vm.env.namespaces.len() { vm.env.namespaces[nu].meta = args[1] }
             return .Ok(args[1])
@@ -9631,6 +9819,9 @@ priv fn dispatch_clojure_core(
         if !args[0].is_obj() { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "reset-meta! expects reference")) }
         let u = args[0].as_obj_id().to_u64()
         if vm.heap.objs[u].obj is .Atom { val, validator, watches, .. } {
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
+            }
             vm.heap.objs[u].obj = .Atom { val, meta: args[1], validator, watches }
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
             return .Ok(args[1])
@@ -9640,6 +9831,9 @@ priv fn dispatch_clojure_core(
                 let cf: Vec<jolt.vm.value.JVal> = []
                 for f in fields { cf.push(f) }
                 cf[1] = args[1]
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
+                }
                 vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
                 return .Ok(args[1])
             }
@@ -9658,7 +9852,11 @@ priv fn dispatch_clojure_core(
             let vi = args[0].as_var_id().to_u64()
             if vi < vm.env.vars.len() {
                 let wm = if vm.env.vars[vi].watches.is_nil() { vm.heap.empty_map_val } else { vm.env.vars[vi].watches }
-                vm.env.vars[vi].watches = jolt.vm.ops.map_assoc(mut vm.heap, wm, args[1], args[2]).ok() ?? wm
+                let nwm = jolt.vm.ops.map_assoc(mut vm.heap, wm, args[1], args[2]).ok() ?? wm
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nwm)
+                }
+                vm.env.vars[vi].watches = nwm
             }
             return .Ok(args[0])
         }
@@ -9667,6 +9865,9 @@ priv fn dispatch_clojure_core(
         if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
             let wm = if watches.is_nil() { vm.heap.empty_map_val } else { watches }
             let nwm = jolt.vm.ops.map_assoc(mut vm.heap, wm, args[1], args[2]).ok() ?? wm
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), nwm)
+            }
             vm.heap.objs[u].obj = .Atom { val, meta, validator, watches: nwm }
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
             return .Ok(args[0])
@@ -9676,7 +9877,11 @@ priv fn dispatch_clojure_core(
                 let wm = if fields[3].is_nil() { vm.heap.empty_map_val } else { fields[3] }
                 let cf: Vec<jolt.vm.value.JVal> = []
                 for f in fields { cf.push(f) }
-                cf[3] = jolt.vm.ops.map_assoc(mut vm.heap, wm, args[1], args[2]).ok() ?? wm
+                let nwm = jolt.vm.ops.map_assoc(mut vm.heap, wm, args[1], args[2]).ok() ?? wm
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), nwm)
+                }
+                cf[3] = nwm
                 vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
                 return .Ok(args[0])
             }
@@ -9689,7 +9894,11 @@ priv fn dispatch_clojure_core(
             let vi = args[0].as_var_id().to_u64()
             if vi < vm.env.vars.len() {
                 let wm = if vm.env.vars[vi].watches.is_nil() { vm.heap.empty_map_val } else { vm.env.vars[vi].watches }
-                vm.env.vars[vi].watches = jolt.vm.ops.map_dissoc(mut vm.heap, wm, args[1]).ok() ?? wm
+                let nwm = jolt.vm.ops.map_dissoc(mut vm.heap, wm, args[1]).ok() ?? wm
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nwm)
+                }
+                vm.env.vars[vi].watches = nwm
             }
             return .Ok(args[0])
         }
@@ -9698,6 +9907,9 @@ priv fn dispatch_clojure_core(
         if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
             let wm = if watches.is_nil() { vm.heap.empty_map_val } else { watches }
             let nwm = jolt.vm.ops.map_dissoc(mut vm.heap, wm, args[1]).ok() ?? wm
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), nwm)
+            }
             vm.heap.objs[u].obj = .Atom { val, meta, validator, watches: nwm }
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
             return .Ok(args[0])
@@ -9707,7 +9919,11 @@ priv fn dispatch_clojure_core(
                 let wm = if fields[3].is_nil() { vm.heap.empty_map_val } else { fields[3] }
                 let cf: Vec<jolt.vm.value.JVal> = []
                 for f in fields { cf.push(f) }
-                cf[3] = jolt.vm.ops.map_dissoc(mut vm.heap, wm, args[1]).ok() ?? wm
+                let nwm = jolt.vm.ops.map_dissoc(mut vm.heap, wm, args[1]).ok() ?? wm
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), nwm)
+                }
+                cf[3] = nwm
                 vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
                 return .Ok(args[0])
             }
@@ -9730,6 +9946,9 @@ priv fn dispatch_clojure_core(
     if name == "set-validator!" {
         if args.len() != 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "set-validator! expects ref and fn")) }
         if args[0].is_var() {
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, args[1])
+            }
             jolt.vm.var_ns.set_var_validator(mut vm.env, args[0].as_var_id(), args[1])
             return .Ok(nil_v)
         }
@@ -9741,6 +9960,9 @@ priv fn dispatch_clojure_core(
                     if jolt.vm.value.is_falsy(ok) {
                         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
                     }
+                }
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
                 }
                 vm.heap.objs[u].obj = .Atom { val, meta, validator: args[1], watches }
                 jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
@@ -9762,6 +9984,9 @@ priv fn dispatch_clojure_core(
                         if jolt.vm.value.is_falsy(ok) {
                             return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
                         }
+                    }
+                    if vm.heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
                     }
                     cf[2] = args[1]
                     vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
@@ -9965,6 +10190,9 @@ priv fn dispatch_clojure_core(
     if name == "derive" {
         if args.len() == 2 {
             let nh = hier_derive(mut vm, rt.hierarchy, args[0], args[1])?
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nh)
+            }
             rt.hierarchy = nh
             jolt.vm.var_ns.set_var_root(mut vm.env, rt.hierarchy_var_id, nh)
             return .Ok(nil_v)
@@ -9975,6 +10203,9 @@ priv fn dispatch_clojure_core(
     if name == "underive" {
         if args.len() == 2 {
             let nh = hier_underive(mut vm, rt.hierarchy, args[0], args[1])
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nh)
+            }
             rt.hierarchy = nh
             jolt.vm.var_ns.set_var_root(mut vm.env, rt.hierarchy_var_id, nh)
             return .Ok(nil_v)
@@ -10195,6 +10426,7 @@ priv fn dispatch_clojure_core(
             return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected multimethod"))
         }
         let u = mm_oid.to_u64()
+        if vm.heap.arena_depth > 0u32 { jolt.vm.arena.arena_commit_all(mut vm.heap) }
         let old = std.mem.replace(mut vm.heap.objs[u].obj, .Free)
         vm.heap.objs[u].obj = match move old {
             .Multimethod(mb) => {
@@ -10206,6 +10438,8 @@ priv fn dispatch_clojure_core(
             }
             other => move other
         }
+        if !vm.env.multimethods.contains(mm_oid) { vm.env.multimethods.push(mm_oid) }
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, mm_oid)
         vm.env.multimethod_version += 1
         return .Ok(args[0])
     }
@@ -10232,6 +10466,7 @@ priv fn dispatch_clojure_core(
     if name == "remove-method" {
         let .Some(mm_oid) = get_mm_obj_id(vm.heap, args[0]) else { return .Ok(args[0]) }
         let u = mm_oid.to_u64()
+        if vm.heap.arena_depth > 0u32 { jolt.vm.arena.arena_commit_all(mut vm.heap) }
         let old = std.mem.replace(mut vm.heap.objs[u].obj, .Free)
         vm.heap.objs[u].obj = match move old {
             .Multimethod(mb) => {
@@ -10243,12 +10478,16 @@ priv fn dispatch_clojure_core(
             }
             other => move other
         }
+        if !vm.env.multimethods.contains(mm_oid) { vm.env.multimethods.push(mm_oid) }
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, mm_oid)
+        vm.env.multimethod_version += 1
         return .Ok(args[0])
     }
     if name == "prefer-method" {
         if args.len() != 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "prefer-method expects mm, x, y")) }
         let .Some(mm_oid) = get_mm_obj_id(vm.heap, args[0]) else { return .Ok(args[0]) }
         let u = mm_oid.to_u64()
+        if vm.heap.arena_depth > 0u32 { jolt.vm.arena.arena_commit_all(mut vm.heap) }
         let old = std.mem.replace(mut vm.heap.objs[u].obj, .Free)
         vm.heap.objs[u].obj = match move old {
             .Multimethod(mb) => {
@@ -10260,6 +10499,9 @@ priv fn dispatch_clojure_core(
             }
             other => move other
         }
+        if !vm.env.multimethods.contains(mm_oid) { vm.env.multimethods.push(mm_oid) }
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, mm_oid)
+        vm.env.multimethod_version += 1
         return .Ok(args[0])
     }
     if name == "prefers" {
@@ -10363,6 +10605,9 @@ priv fn dispatch_clojure_core(
     }
     if name == "aset" || name == "aset-byte" || name == "aset-int" || name == "aset-long" || name == "aset-short" || name == "aset-double" || name == "aset-float" || name == "aset-char" || name == "aset-boolean" {
         if args.len() < 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects array, idx, val")) }
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_commit_all(mut vm.heap)
+        }
         let idx = jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? -1
         return map_str_err(mut vm, jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, args[0], idx, args[2]))
     }
@@ -11056,65 +11301,71 @@ priv fn dispatch_clojure_core(
         }
         return .Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
             type_id: rt.ref_type_id
-            fields: [args[0], meta, validator, vm.heap.empty_map_val]
+            fields: [args[0], meta, validator, nil_v]
         }))
     }
     if name == "ref-set" {
         if args.len() != 2 || !is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
             return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ref-set expects Ref and value"))
         }
-        let u = args[0].as_obj_id().to_u64()
-        let (tid, old_v, validator, watches, cf) = match vm.heap.objs[u].obj {
-            .DeftypeInstance { type_id, fields } => {
-                let copy_f: Vec<jolt.vm.value.JVal> = []
-                for f in fields { copy_f.push(f) }
-                (type_id, fields[0], fields[2], fields[3], move copy_f)
-            }
-            _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Ref"))
+        let .Some(tid) = current_stm_txn_id(vm, rt) else {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "No transaction running"))
         }
-        if !validator.is_nil() {
-            let ok = call_with_host(mut vm, mut rt, validator, [args[1]])?
-            if jolt.vm.value.is_falsy(ok) {
-                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
-            }
+        if !stm_txn_record_write(mut vm, mut rt, tid, args[0], args[1]) {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Can't set after commute"))
         }
-        cf[0] = args[1]
-        vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
-        notify_deftype_watches(mut vm, mut rt, args[0], watches, old_v, args[1])?
         return .Ok(args[1])
     }
     if name == "alter" || name == "commute" {
         if args.len() < 2 || !is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
             return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "$name expects Ref and fn"))
         }
-        let u = args[0].as_obj_id().to_u64()
-        let (tid, old_v, validator, watches, cf) = match vm.heap.objs[u].obj {
-            .DeftypeInstance { type_id, fields } => {
-                let copy_f: Vec<jolt.vm.value.JVal> = []
-                for f in fields { copy_f.push(f) }
-                (type_id, fields[0], fields[2], fields[3], move copy_f)
-            }
-            _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Ref"))
+        let .Some(tid) = current_stm_txn_id(vm, rt) else {
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "No transaction running"))
         }
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_commit_all(mut vm.heap)
+        }
+        let old_v = if name == "commute" {
+            stm_txn_read_for_commute_local(mut vm, rt, tid, args[0])
+        } else {
+            stm_txn_read_ref_local(mut vm, mut rt, tid, args[0])
+        }
+        if old_v.word == jolt.vm.value.JVal.stm_retry().word { return .Err(old_v) }
         let call_args: Vec<jolt.vm.value.JVal> = [old_v]
         for i in 2..args.len() { call_args.push(args[i]) }
         let new_v = call_with_host(mut vm, mut rt, args[1], call_args)?
-        if !validator.is_nil() {
-            let ok = call_with_host(mut vm, mut rt, validator, [new_v])?
-            if jolt.vm.value.is_falsy(ok) {
-                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
+        if name == "commute" {
+            let extra: Vec<jolt.vm.value.JVal> = []
+            for i in 2..args.len() { extra.push(args[i]) }
+            stm_txn_record_commute(mut vm, mut rt, tid, args[0], args[1], move extra, new_v)
+        } else {
+            if !stm_txn_record_write(mut vm, mut rt, tid, args[0], new_v) {
+                return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Can't set after commute"))
             }
         }
-        cf[0] = new_v
-        vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
-        notify_deftype_watches(mut vm, mut rt, args[0], watches, old_v, new_v)?
         return .Ok(new_v)
     }
     if name == "ensure" {
         if args.len() != 1 || !is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
             return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ensure expects Ref"))
         }
-        if vm.heap.objs[args[0].as_obj_id().to_u64()].obj is .DeftypeInstance { fields, .. } { return .Ok(fields[0]) }
+        if current_stm_txn_id(vm, rt) is .Some(tid) {
+            let v = stm_txn_record_ensure(mut vm, mut rt, tid, args[0])
+            if v.word == jolt.vm.value.JVal.stm_retry().word { return .Err(v) }
+            return .Ok(v)
+        }
+        return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "No transaction running"))
+    }
+    if name == "__stm-check-io" {
+        if current_stm_txn_id(vm, rt).is_some() {
+            let msg = if !args.is_empty() && args[0].is_string() {
+                jolt.vm.intern.get_str(vm.heap.intern.strings, args[0].as_string_id())
+            } else {
+                "I/O in transaction"
+            }
+            return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, msg))
+        }
         return .Ok(nil_v)
     }
     if name == "agent" {
@@ -11274,6 +11525,9 @@ priv fn dispatch_clojure_core(
         if jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*tap-set*") is .Some(tv) {
             let cur = vm.env.vars[tv.to_u64()].root
             let nxt = jolt.vm.ops.set_conj(mut vm.heap, cur, args[0]).ok() ?? cur
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nxt)
+            }
             jolt.vm.var_ns.set_var_root(mut vm.env, tv, nxt)
         }
         return .Ok(nil_v)
@@ -11283,6 +11537,9 @@ priv fn dispatch_clojure_core(
         if jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*tap-set*") is .Some(tv) {
             let cur = vm.env.vars[tv.to_u64()].root
             let nxt = jolt.vm.ops.set_disj(mut vm.heap, cur, args[0]).ok() ?? cur
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nxt)
+            }
             jolt.vm.var_ns.set_var_root(mut vm.env, tv, nxt)
         }
         return .Ok(nil_v)
@@ -11471,9 +11728,15 @@ priv fn dispatch_clojure_core(
                 }
                 acc
             } else { sym_meta }
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, merged)
+            }
             vm.env.vars[vid.to_u64()].meta = merged
         }
         if args.len() == 3 {
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, args[2])
+            }
             jolt.vm.var_ns.set_var_root(mut vm.env, vid, args[2])
         }
         return .Ok(jolt.vm.value.JVal.var_id(vid))
@@ -11519,6 +11782,7 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     let _ = jolt.vm.eval.register_host_fn(mut vm, "__rt/delay-commit")
     let h_atom_parts = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-parts")
     let h_atom_set = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-set-val")
+    let h_atom_swap_old = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-swap-old")
     let h_atom_cas = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-cas-val")
     let h_atom_alloc = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-alloc")
     let h_rk_entries = jolt.vm.eval.register_host_fn(mut vm, "__st/reduce-kv-entries")
@@ -11663,7 +11927,8 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     pb_rv2.patch_jump(jr2_nv, pb_rv2.pc())
     pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 0u8, 0u8)
     pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 1u8, 0u8)
-    pb_rv2.emit_call_host(7u16, h_atom_set, 2u8)
+    pb_rv2.emit_call_host(7u16, h_atom_swap_old, 2u8)
+    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 7u8, 0u8)
     pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 6u8, 0u8)
     pb_rv2.emit_call_host(7u16, h_rk_entries, 1u8)
     pb_rv2.emit_abc(jolt.vm.bytecode.OP_COUNT, 8u8, 7u8, 0u8) // cnt
@@ -12013,6 +12278,9 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
 // ============================================================================
 
 pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
+    // JIMG rebinds host calls by name against this table. Install the same IDs
+    // on cold domains so code sent by a thawed domain invokes the same hosts.
+    register_core_host_fns(mut vm)
     // 1. Internal Deftype descriptors (GC-traced automatically)
     rt.eduction_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "Eduction", false, ["xform", "coll"], [false, false])
     rt.async_buf_type_id = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "__jolt.rt", "AsyncBuffer", false, ["kind", "size"], [false, false])
@@ -12142,7 +12410,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         "macroexpand-1", "macroexpand",
         "tagged-literal", "tagged-literal?", "reader-conditional", "reader-conditional?",
         "future-call", "future?", "future-done?", "future-cancel", "future-cancelled?",
-        "ref", "ref-set", "alter", "commute", "ensure",
+        "ref", "ref-set", "alter", "commute", "ensure", "dosync*", "__stm-check-io",
         "agent", "send", "send-off", "await", "await-for", "agent-error", "restart-agent", "set-error-handler!", "error-handler", "set-error-mode!", "error-mode",
         "add-tap", "remove-tap", "tap>",
         "NaN?", "infinite?", "uuid?", "random-uuid", "bean",
@@ -12165,6 +12433,11 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "get-thread-bindings", jolt.vm.value.JVal.host_fn_id(h_get_tb))
     let h_pmm = jolt.vm.eval.register_host_fn(mut vm, "__rt/proto-mark-meta!")
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "__rt", "proto-mark-meta!", jolt.vm.value.JVal.host_fn_id(h_pmm))
+    rt.stm_begin_hid = jolt.vm.eval.register_host_fn(mut vm, "__rt/stm-begin")
+    rt.stm_commit_hid = jolt.vm.eval.register_host_fn(mut vm, "__rt/stm-commit")
+    rt.stm_abort_hid = jolt.vm.eval.register_host_fn(mut vm, "__rt/stm-abort")
+    rt.stm_prepare_hid = jolt.vm.eval.register_host_fn(mut vm, "__rt/stm-prepare")
+    rt.sync_validator_hid = jolt.vm.eval.register_host_fn(mut vm, "__rt/sync-validator")
 
     // print-method multimethod (dispatches on (fn [x _w] (type x)))
     if jolt.vm.var_ns.find_var(vm.env, "clojure.core", "type") is .Some(type_vid) {
@@ -12186,7 +12459,7 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         vm.env.multimethods.push(pm_oid)
         vm.env.multimethod_version += 1
         let k_jmm = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "multimethod")
-        let pm_meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k_jmm, jolt.vm.value.JVal.fixnum(pm_oid.to_i64()))])
+        let pm_meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k_jmm, jolt.vm.value.JVal.obj_id(pm_oid))])
         let pm_cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
             proto_id: rt.mm_call_proto_id
             upvalues: [jolt.vm.value.JVal.obj_id(pm_oid)]
@@ -12258,6 +12531,11 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "jolt.continuations", "call-cc", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_CALL_CC_ONESHOT))
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "jolt.continuations", "escape-fn?", jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_ESCAPE_FN_Q))
 
+    // 12b. `jolt.arena` (Layer 2 opt-in request-scoped arenas)
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "jolt.arena", "call-with-arena", jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_ARENA_CALL))
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "jolt.arena", "call-with-arena-stats", jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_ARENA_CALL_STATS))
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "jolt.arena", "stats", jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_ARENA_STATS))
+
     // 13. `clojure.core.async`
     let _ = reg_ns_fn(mut vm, "clojure.core.async", "chan")
     let _ = reg_ns_fn(mut vm, "clojure.core.async", "buffer")
@@ -12319,6 +12597,77 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
         ])
     }
     let _ = reg_ns_fn(mut vm, "clojure.core.async", "to-chan!")
+    let _ = reg_ns_fn(mut vm, "clojure.core.async", "thread")
+    if jolt.vm.var_ns.find_var(vm.env, "clojure.core.async", "thread") is .Some(th_vid) {
+        vm.env.vars[th_vid.to_u64()].is_macro = true
+        vm.env.dirty_vars.push(th_vid)
+        vm.env.vars[th_vid.to_u64()].meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+            (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "macro"), jolt.vm.value.JVal.true_val())
+        ])
+    }
+    let _ = reg_ns_fn(mut vm, "clojure.core.async", "io-thread")
+    if jolt.vm.var_ns.find_var(vm.env, "clojure.core.async", "io-thread") is .Some(ith_vid) {
+        vm.env.vars[ith_vid.to_u64()].is_macro = true
+        vm.env.dirty_vars.push(ith_vid)
+        vm.env.vars[ith_vid.to_u64()].meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [
+            (jolt.vm.heap.intern_keyword(mut vm.heap, .None, "macro"), jolt.vm.value.JVal.true_val())
+        ])
+    }
+    // `clojure.core.async/thread-call`: runs `f` via `future-call` on a real OS worker domain
+    // and delivers non-nil result to a 1-buffered channel before closing it.
+    let chan_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core.async", "chan")
+    let fcall_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "future-call")
+    let pb_tc_bridge = jolt.rt.seq_transduce.ProtoBuilder.new("thread-call-bridge", "clojure.core.async", 6u16)
+    pb_tc_bridge.add_upval(true, 1u16) // r1 = ch
+    pb_tc_bridge.add_upval(true, 2u16) // r2 = fut
+    pb_tc_bridge.add_arity(0u16, false)
+    pb_tc_bridge.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16) // r0 = ch
+    pb_tc_bridge.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16) // r1 = fut
+    pb_tc_bridge.emit_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16)
+    pb_tc_bridge.emit_abc(jolt.vm.bytecode.OP_DEREF, 2u8, 1u8, 0u8) // r2 = @fut
+    let j_tc_nil = pb_tc_bridge.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2u8)
+    pb_tc_bridge.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_tc_bridge.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_tc_bridge.emit_call_host(3u16, jolt.vm.fiber.HFN_CHAN_PUT, 2u8)
+    pb_tc_bridge.patch_jump(j_tc_nil, pb_tc_bridge.pc())
+    let tc_catch_pc = pb_tc_bridge.pc()
+    pb_tc_bridge.emit_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8)
+    pb_tc_bridge.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 3u8, 0u8, 0u8)
+    pb_tc_bridge.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    let tc_finally_pc = pb_tc_bridge.pc()
+    pb_tc_bridge.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_tc_bridge.emit_call_host(3u16, jolt.vm.fiber.HFN_CHAN_CLOSE, 1u8)
+    pb_tc_bridge.emit_abc(jolt.vm.bytecode.OP_END_FINALLY, 0u8, 0u8, 0u8)
+    pb_tc_bridge.handlers.push(jolt.vm.bytecode.HandlerSpec {
+        catch_class: jolt.vm.value.JVal.class_id(jolt.vm.var_ns.CLASS_THROWABLE)
+        catch_pc: tc_catch_pc
+        finally_pc: tc_finally_pc
+        exc_reg: 2u16
+        has_catch: true
+        has_finally: true
+    })
+    let tc_bridge_pid = pb_tc_bridge.finish(mut vm)
+    let pb_tc = jolt.rt.seq_transduce.ProtoBuilder.new("thread-call", "clojure.core.async", 8u16)
+    pb_tc.add_arity(1u16, false) // r0 = f
+    pb_tc.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, chan_vid.to_u16())
+    pb_tc.emit_load_fixnum(2u8, 1i16)
+    pb_tc.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 1u8) // r1 = (chan 1)
+    pb_tc.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, fcall_vid.to_u16())
+    pb_tc.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_tc.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 1u8) // r2 = (future-call f)
+    pb_tc.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, tc_bridge_pid.to_u16())
+    pb_tc.emit_call_host(3u16, jolt.vm.fiber.HFN_FIBER_SPAWN, 1u8)
+    pb_tc.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    let tc_cl = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_tc.finish(mut vm))
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core.async", "thread-call", tc_cl)
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core.async", "io-thread-call", tc_cl)
+    let fcc_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core.async", "*fiber-carrier-count*")
+    vm.env.vars[fcc_vid.to_u64()].is_dynamic = true
+    jolt.vm.var_ns.set_var_root(mut vm.env, fcc_vid, jolt.vm.value.JVal.fixnum(8))
+    let gb_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core.async", "*go-backend*")
+    vm.env.vars[gb_vid.to_u64()].is_dynamic = true
+    let kw_fiber = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "fiber")
+    jolt.vm.var_ns.set_var_root(mut vm.env, gb_vid, kw_fiber)
 
     // 14. `babashka.fs`
     let fs_names: Vec<str> = [
@@ -12359,7 +12708,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "map-vec-swap", "vec-concat", "sort-default",
         "proto-coll-reduce-fn", "proto-kv-reduce-fn",
         "sorted-map-make-cmp", "sorted-set-make-cmp", "sorted-comparator",
-        "sorted-entries", "is-sorted-map", "sorted-seek", "drop-fast", "throw-iae"
+        "sorted-entries", "is-sorted-map", "sorted-seek", "drop-fast", "throw-iae", "pmap-ready"
     ]
     for nm in st_internal {
         let _ = jolt.vm.eval.register_host_fn(mut vm, "__st/$nm")
@@ -12394,7 +12743,8 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
     let rt_internal: [str] = [
         "delay-make", "delay-check", "delay-commit",
         "is-deref-ready", "drain-cleaners!",
-        "atom-parts", "atom-set-val", "atom-cas-val", "atom-alloc",
+        "atom-parts", "atom-set-val", "atom-swap-old", "atom-cas-val", "atom-alloc",
+        "stm-begin", "stm-commit", "stm-abort", "stm-prepare", "sync-validator",
         "try-alter-meta",
         "set-var-root", "mm-parts", "mm-resolve",
         "ex-info", "push-thread-bindings", "get-thread-bindings",
@@ -12433,7 +12783,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "macroexpand-1", "macroexpand",
         "tagged-literal", "tagged-literal?", "reader-conditional", "reader-conditional?",
         "future-call", "future?", "future-done?", "future-cancel", "future-cancelled?",
-        "ref", "ref-set", "alter", "commute", "ensure",
+        "ref", "ref-set", "alter", "commute", "ensure", "dosync*", "__stm-check-io",
         "agent", "send", "send-off", "await", "await-for", "agent-error", "restart-agent", "set-error-handler!", "error-handler", "set-error-mode!", "error-mode",
         "add-tap", "remove-tap", "tap>",
         "NaN?", "infinite?", "uuid?", "random-uuid", "bean",
@@ -12466,7 +12816,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
     let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.fibers/fiber?")
     let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.fibers/carrier-count")
     let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.fibers/set-carrier-count!")
-    let async_names: [str] = ["chan", "buffer", "dropping-buffer", "sliding-buffer", "timeout", "go-thunk", "go", "go-loop", "to-chan!"]
+    let async_names: [str] = ["chan", "buffer", "dropping-buffer", "sliding-buffer", "timeout", "go-thunk", "go", "go-loop", "to-chan!", "thread", "io-thread"]
     for nm in async_names { let _ = jolt.vm.eval.register_host_fn(mut vm, "clojure.core.async/$nm") }
     let fs_names: [str] = [
         "file-name", "parent", "extension", "strip-ext", "split-ext",
@@ -13088,6 +13438,7 @@ pub fn is_resumable_host_name(full: view str) -> bool {
         || full == "clojure.core/ref-set"
         || full == "clojure.core/alter"
         || full == "clojure.core/commute"
+        || full == "clojure.core/dosync*"
         || full == "clojure.core/macroexpand-1"
         || full == "clojure.core/macroexpand"
         || full == "clojure.core/eval"
@@ -13150,6 +13501,12 @@ pub fn dispatch_host_resumable(
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
 ) -> jolt.vm.eval.HostStepResult {
+    if host_fn_id == jolt.vm.eval.HFN_MC_DEREF {
+        if !args.is_empty() && is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
+            return stm_read_result(stm_deref_ref_local(mut vm, mut rt, args[0]))
+        }
+        return .Return(jolt.vm.value.JVal.nil())
+    }
     let hu = host_fn_id.to_u64()
     if hu >= vm.host_fns.len() {
         return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
@@ -13344,6 +13701,9 @@ pub fn dispatch_host_resumable(
     if full == "clojure.core/set-validator!" {
         if args.len() != 2 { return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "set-validator! expects ref and fn")) }
         if args[0].is_var() {
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, args[1])
+            }
             jolt.vm.var_ns.set_var_validator(mut vm.env, args[0].as_var_id(), args[1])
             return .Return(nil_v)
         }
@@ -13363,6 +13723,9 @@ pub fn dispatch_host_resumable(
                         callee: args[1]
                         args: [val]
                     }
+                }
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
                 }
                 vm.heap.objs[u].obj = .Atom { val, meta, validator: args[1], watches }
                 jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
@@ -13388,6 +13751,9 @@ pub fn dispatch_host_resumable(
                     let cf: Vec<jolt.vm.value.JVal> = []
                     for f in fields { cf.push(f) }
                     cf[2] = args[1]
+                    if vm.heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
+                    }
                     vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
                     return .Return(nil_v)
                 }
@@ -13447,7 +13813,7 @@ pub fn dispatch_host_resumable(
         }
         return .Return(jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
             type_id: rt.ref_type_id
-            fields: [args[0], meta, validator, vm.heap.empty_map_val]
+            fields: [args[0], meta, validator, nil_v]
         }))
     }
     if full == "clojure.core/agent" {
@@ -13490,52 +13856,96 @@ pub fn dispatch_host_resumable(
             fields: [args[0], meta, validator, vm.heap.empty_map_val, nil_v, ehandler, emode]
         }))
     }
+    if full == "clojure.core/dosync*" {
+        if args.len() != 1 {
+            return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "dosync* expects thunk"))
+        }
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_commit_all(mut vm.heap)
+        }
+        if current_stm_txn_id(vm, rt).is_some() {
+            // Nested dosync joins the outer transaction on the same fiber/thread (never deadlocks!).
+            return .CallAndResume {
+                cont_kind: RT_CONT_DOSYNC
+                step: 99u32
+                meta0: 0u64
+                meta1: 0u64
+                state_regs: []
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: false
+                callee: args[0]
+                args: []
+            }
+        }
+        let h_begin = ensure_stm_hid(mut vm, mut rt, "__rt/stm-begin")
+        return .CallAndResume {
+            cont_kind: RT_CONT_DOSYNC
+            step: 0u32
+            meta0: 0u64
+            meta1: 0u64
+            state_regs: [args[0]]
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: false
+            callee: jolt.vm.value.JVal.host_fn_id(h_begin)
+            args: []
+        }
+    }
     if full == "clojure.core/ref-set" {
         if args.len() != 2 || !is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
             return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "ref-set expects Ref and value"))
         }
-        let u = args[0].as_obj_id().to_u64()
-        let (tid, old_v, validator, watches, cf) = match vm.heap.objs[u].obj {
-            .DeftypeInstance { type_id, fields } => {
-                let copy_f: Vec<jolt.vm.value.JVal> = []
-                for f in fields { copy_f.push(f) }
-                (type_id, fields[0], fields[2], fields[3], move copy_f)
+        if current_stm_txn_id(vm, rt) is .Some(tid) {
+            if !stm_txn_record_write(mut vm, mut rt, tid, args[0], args[1]) {
+                return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Can't set after commute"))
             }
-            _ => return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Ref"))
+            return .Return(args[1])
         }
-        if !validator.is_nil() {
-            return .CallAndResume {
-                cont_kind: RT_CONT_REF_SET
-                step: 1u32
-                meta0: 0u64
-                meta1: 0u64
-                state_regs: [args[0], args[1]]
-                catch_throw: false
-                has_cleanup: false
-                replay_safe: false
-                callee: validator
-                args: [args[1]]
-            }
-        }
-        cf[0] = args[1]
-        vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
-        return start_notify_watches_step(mut vm, args[0], watches, old_v, args[1], args[1])
+        return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "No transaction running"))
     }
     if full == "clojure.core/alter" || full == "clojure.core/commute" {
         if args.len() < 2 || !is_deftype_of(vm.heap, args[0], rt.ref_type_id) {
             return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "$full expects Ref and fn"))
         }
-        let u = args[0].as_obj_id().to_u64()
-        let old_v = match vm.heap.objs[u].obj {
-            .DeftypeInstance { fields, .. } => fields[0]
-            _ => return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Ref"))
+        let .Some(tid) = current_stm_txn_id(vm, rt) else {
+            return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "No transaction running"))
         }
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_commit_all(mut vm.heap)
+        }
+        let is_commute = full == "clojure.core/commute"
+        let already_written = if rt.active_txns.get_view(tid) is .Some(tx) {
+            tx.writes.contains(args[0].as_obj_id())
+        } else { false }
+        let old_v = if is_commute && !already_written {
+            stm_txn_read_for_commute_local(mut vm, rt, tid, args[0])
+        } else {
+            stm_txn_read_ref_local(mut vm, mut rt, tid, args[0])
+        }
+        if old_v.word == jolt.vm.value.JVal.stm_retry().word { return .Throw(old_v) }
         let call_args: Vec<jolt.vm.value.JVal> = [old_v]
         for i in 2..args.len() { call_args.push(args[i]) }
+        if is_commute && !already_written {
+            let st_regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len())
+            for a in args { st_regs.push(a) }
+            return .CallAndResume {
+                cont_kind: RT_CONT_REF_SET
+                step: 0u32
+                meta0: tid
+                meta1: 1u64
+                state_regs: move st_regs
+                catch_throw: false
+                has_cleanup: false
+                replay_safe: false
+                callee: args[1]
+                args: move call_args
+            }
+        }
         return .CallAndResume {
             cont_kind: RT_CONT_REF_SET
             step: 0u32
-            meta0: 0u64
+            meta0: tid
             meta1: 0u64
             state_regs: [args[0]]
             catch_throw: false
@@ -13778,6 +14188,9 @@ pub fn dispatch_host_io_resumable(
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
 ) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
+    if host_fn_id == jolt.vm.eval.HFN_MC_DEREF {
+        return dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
+    }
     let hu = host_fn_id.to_u64()
     if hu >= vm.host_fns.len() {
         return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
@@ -13846,6 +14259,7 @@ pub fn dispatch_host_io_resumable(
         || full == "clojure.core/ref-set"
         || full == "clojure.core/alter"
         || full == "clojure.core/commute"
+        || full == "clojure.core/dosync*"
         || full == "clojure.core/macroexpand-1"
         || full == "clojure.core/macroexpand"
         || full == "clojure.core/eval"
@@ -13890,6 +14304,10 @@ pub fn resume_host_cont(
 ) -> jolt.vm.eval.HostStepResult {
     let nil_v = jolt.vm.value.JVal.nil()
     match ri.cont_kind {
+        RT_CONT_SHARED_FORCE => .TailCall {
+            callee: jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_MC_FORCE_DONE)
+            args: [state[0], ri.val, jolt.vm.value.JVal.bool_val(ri.mode is .CatchThrow)]
+        }
         RT_CONT_DISCARD_RET_NIL => .Return(nil_v)
         RT_CONT_MM_DISPATCH => {
             let mm_oid = ri.meta0.to_u32()
@@ -13903,6 +14321,9 @@ pub fn resume_host_cont(
         }
         RT_CONT_VAR_ALTER_ROOT => {
             let vid = ri.meta0.to_u32()
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, ri.val)
+            }
             jolt.vm.var_ns.set_var_root(mut vm.env, vid, ri.val)
             .Return(ri.val)
         }
@@ -13912,7 +14333,15 @@ pub fn resume_host_cont(
             }
             let target = state[0]
             let vfn = state[1]
+            if ri.meta1 == 1u64 {
+                let h_sync = ensure_stm_hid(mut vm, mut rt, "__rt/sync-validator")
+                let version = jolt.vm.ops.make_long(mut vm.heap, ri.meta0.to_i64())
+                return .TailCall { callee: jolt.vm.value.JVal.host_fn_id(h_sync), args: [target, vfn, version] }
+            }
             let u = target.as_obj_id().to_u64()
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(target.as_obj_id()), vfn)
+            }
             if ri.step == 0u32 {
                 if vm.heap.objs[u].obj is .Atom { val, meta, watches, .. } {
                     vm.heap.objs[u].obj = .Atom { val, meta, validator: vfn, watches }
@@ -13926,6 +14355,10 @@ pub fn resume_host_cont(
                     vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
                 }
             }
+            if vm.multicore_active {
+                let h_sync = ensure_stm_hid(mut vm, mut rt, "__rt/sync-validator")
+                return .TailCall { callee: jolt.vm.value.JVal.host_fn_id(h_sync), args: [target, vfn] }
+            }
             .Return(nil_v)
         }
         RT_CONT_DELAY_FORCE => {
@@ -13936,6 +14369,9 @@ pub fn resume_host_cont(
                     if r2 {
                         return if !e2.is_nil() { .Throw(e2) } else { .Return(v2) }
                     }
+                    if vm.heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(recv.as_obj_id()), ri.val)
+                    }
                     vm.heap.objs[du].obj = .Delay { fn_val: nil_v, val: nil_v, err: ri.val, realized: true }
                     jolt.vm.heap.mark_obj_dirty(mut vm.heap, du.to_u32())
                 }
@@ -13944,6 +14380,9 @@ pub fn resume_host_cont(
             if vm.heap.objs[du].obj is .Delay { realized: r2, val: v2, err: e2, .. } {
                 if r2 {
                     return if !e2.is_nil() { .Throw(e2) } else { .Return(v2) }
+                }
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(recv.as_obj_id()), ri.val)
                 }
                 vm.heap.objs[du].obj = .Delay { fn_val: nil_v, val: ri.val, err: nil_v, realized: true }
                 jolt.vm.heap.mark_obj_dirty(mut vm.heap, du.to_u32())
@@ -13960,7 +14399,7 @@ pub fn resume_host_cont(
             if ri.step == 0u32 {
                 .Return(jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
                     type_id: rt.ref_type_id
-                    fields: [state[0], state[1], state[2], vm.heap.empty_map_val]
+                    fields: [state[0], state[1], state[2], nil_v]
                 }))
             } else {
                 .Return(jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
@@ -13971,51 +14410,24 @@ pub fn resume_host_cont(
         }
         RT_CONT_REF_SET => {
             let ref_v = state[0]
-            let u = ref_v.as_obj_id().to_u64()
-            if ri.step == 0u32 {
+            if ri.meta0 != 0u64 {
                 let new_v = ri.val
-                let (tid, old_v, validator, watches, cf) = match vm.heap.objs[u].obj {
-                    .DeftypeInstance { type_id, fields } => {
-                        let copy_f: Vec<jolt.vm.value.JVal> = []
-                        for f in fields { copy_f.push(f) }
-                        (type_id, fields[0], fields[2], fields[3], move copy_f)
-                    }
-                    _ => return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Ref"))
+                if ri.meta1 == 1u64 {
+                    let fn_v = state[1]
+                    let extra: Vec<jolt.vm.value.JVal> = []
+                    for i in 2..state.len() { extra.push(state[i]) }
+                    stm_txn_record_commute(mut vm, mut rt, ri.meta0, ref_v, fn_v, move extra, new_v)
+                    return .Return(new_v)
                 }
-                if !validator.is_nil() {
-                    return .CallAndResume {
-                        cont_kind: RT_CONT_REF_SET
-                        step: 1u32
-                        meta0: 0u64
-                        meta1: 0u64
-                        state_regs: [ref_v, new_v]
-                        catch_throw: false
-                        has_cleanup: false
-                        replay_safe: false
-                        callee: validator
-                        args: [new_v]
-                    }
+                if !stm_txn_record_write(mut vm, mut rt, ri.meta0, ref_v, new_v) {
+                    return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Can't set after commute"))
                 }
-                cf[0] = new_v
-                vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
-                return start_notify_watches_step(mut vm, ref_v, watches, old_v, new_v, new_v)
-            } else {
-                if jolt.vm.value.is_falsy(ri.val) {
-                    return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
-                }
-                let new_v = state[1]
-                let (tid, old_v, watches, cf) = match vm.heap.objs[u].obj {
-                    .DeftypeInstance { type_id, fields } => {
-                        let copy_f: Vec<jolt.vm.value.JVal> = []
-                        for f in fields { copy_f.push(f) }
-                        (type_id, fields[0], fields[3], move copy_f)
-                    }
-                    _ => return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Ref"))
-                }
-                cf[0] = new_v
-                vm.heap.objs[u].obj = .DeftypeInstance { type_id: tid, fields: move cf }
-                return start_notify_watches_step(mut vm, ref_v, watches, old_v, new_v, new_v)
+                return .Return(new_v)
             }
+            .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "No transaction running"))
+        }
+        RT_CONT_DOSYNC => {
+            resume_dosync_cont(mut vm, mut rt, ri, state)
         }
         RT_CONT_NOTIFY_WATCHES => {
             let next_i = ri.meta0 + 1u64
@@ -14303,6 +14715,9 @@ priv fn commit_lazy_val(mut vm: jolt.vm.eval.Vm, lz: jolt.vm.value.JVal, res: jo
     if lu < vm.heap.objs.len() && vm.heap.objs[lu].alive {
         if vm.heap.objs[lu].obj is .LazySeq { realized, meta, .. } {
             if !realized {
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(lz.as_obj_id()), res)
+                }
                 vm.heap.objs[lu].obj = .LazySeq {
                     thunk: jolt.vm.value.JVal.nil()
                     seq_val: res
@@ -16950,4 +17365,785 @@ priv fn resume_foreign_callback_cont(
         }
         .None => .Return(nil_v)
     }
+}
+
+// ============================================================================
+// Layer 1 Real MVCC STM (`dosync`, `ref-set`, `alter`, `commute`, `ensure`, `io!`)
+// ============================================================================
+
+priv fn stm_owner(vm: jolt.vm.eval.Vm) -> u64 {
+    let su = vm.cur_fiber_slot.to_u64()
+    if su < vm.fibers.len() { vm.fibers[su].id } else { 0u64 }
+}
+
+pub fn current_stm_txn_id(vm: jolt.vm.eval.Vm, rt: RuntimeHost) -> Option<u64> {
+    if vm.env.txn_var_id == jolt.vm.value.NO_ID { return .None }
+    let v = jolt.vm.eval.resolve_var_value(vm, vm.cur_fiber_slot, vm.env.txn_var_id)
+    if v.is_fixnum() {
+        let n = v.as_fixnum()
+        if n > 0i64 && vm.cur_fiber_slot != jolt.vm.value.NO_ID {
+            if rt.active_txns.get_view(n.to_u64()) is .Some(tx) && tx.owner_fiber_id == stm_owner(vm) {
+                return .Some(n.to_u64())
+            }
+        }
+    }
+    .None
+}
+
+priv fn ensure_stm_hid(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, full: str) -> u32 {
+    if full == "__rt/stm-begin" {
+        if rt.stm_begin_hid == jolt.vm.value.NO_ID {
+            rt.stm_begin_hid = jolt.vm.eval.register_host_fn(mut vm, "__rt/stm-begin")
+        }
+        return rt.stm_begin_hid
+    }
+    if full == "__rt/stm-commit" {
+        if rt.stm_commit_hid == jolt.vm.value.NO_ID {
+            rt.stm_commit_hid = jolt.vm.eval.register_host_fn(mut vm, "__rt/stm-commit")
+        }
+        return rt.stm_commit_hid
+    }
+    if full == "__rt/stm-prepare" {
+        if rt.stm_prepare_hid == jolt.vm.value.NO_ID {
+            rt.stm_prepare_hid = jolt.vm.eval.register_host_fn(mut vm, "__rt/stm-prepare")
+        }
+        return rt.stm_prepare_hid
+    }
+    if full == "__rt/sync-validator" {
+        if rt.sync_validator_hid == jolt.vm.value.NO_ID {
+            rt.sync_validator_hid = jolt.vm.eval.register_host_fn(mut vm, "__rt/sync-validator")
+        }
+        return rt.sync_validator_hid
+    }
+    if rt.stm_abort_hid == jolt.vm.value.NO_ID {
+        rt.stm_abort_hid = jolt.vm.eval.register_host_fn(mut vm, "__rt/stm-abort")
+    }
+    rt.stm_abort_hid
+}
+
+pub fn stm_begin_local(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) -> u64 {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    let tid = rt.next_local_txn_id
+    rt.next_local_txn_id += 1u64
+    let rp = rt.local_txn_clock
+    rt.active_txns.insert(tid, StmTxnState {
+        owner_fiber_id: stm_owner(vm)
+        replay_idx: 0u64
+        saved_binding: if vm.cur_fiber_slot.to_u64() < vm.fibers.len() { vm.fibers[vm.cur_fiber_slot.to_u64()].binding_frame_obj } else { jolt.vm.value.NO_ID }
+        txn_id: tid
+        read_point: rp
+        is_shared: false
+        aborted: false
+        reads: Map.new()
+        writes: Map.new()
+        ensure_ids: []
+        write_order: []
+        commutes: []
+        commute_vals: Map.new()
+        commute_base_cps: Map.new()
+        commute_order: []
+        ref_vals: Map.new()
+        old_vals: Map.new()
+    })
+    vm.active_txn_count += 1u32
+    tid
+}
+
+pub fn stm_begin_with_shared(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, tid: u64, read_point: u64) -> u64 {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    rt.active_txns.insert(tid, StmTxnState {
+        owner_fiber_id: stm_owner(vm)
+        replay_idx: 0u64
+        saved_binding: if vm.cur_fiber_slot.to_u64() < vm.fibers.len() { vm.fibers[vm.cur_fiber_slot.to_u64()].binding_frame_obj } else { jolt.vm.value.NO_ID }
+        txn_id: tid
+        read_point
+        is_shared: true
+        aborted: false
+        reads: Map.new()
+        writes: Map.new()
+        ensure_ids: []
+        write_order: []
+        commutes: []
+        commute_vals: Map.new()
+        commute_base_cps: Map.new()
+        commute_order: []
+        ref_vals: Map.new()
+        old_vals: Map.new()
+    })
+    vm.active_txn_count += 1u32
+    tid
+}
+
+pub fn stm_abort_local(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, tid: u64) {
+    if rt.active_txns.remove(tid) is .Some(tx) {
+        restore_dosync_binding(mut vm, tx)
+        if vm.active_txn_count > 0u32 {
+            vm.active_txn_count -= 1u32
+        }
+    }
+}
+
+pub fn stm_txn_read_for_commute_local(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, tid: u64, ref_val: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    if !ref_val.is_obj() { return jolt.vm.value.JVal.nil() }
+    let oid = ref_val.as_obj_id()
+    if rt.active_txns.get_view(tid) is .Some(tx) {
+        if tx.writes.get_view(oid) is .Some(wv) { return wv.to_owned() }
+        if tx.commute_vals.get_view(oid) is .Some(cv) { return cv.to_owned() }
+    }
+    let u = oid.to_u64()
+    if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+        if vm.heap.objs[u].obj is .DeftypeInstance { fields, .. } {
+            if !fields.is_empty() { return fields[0] }
+        }
+    }
+    jolt.vm.value.JVal.nil()
+}
+
+pub fn stm_txn_read_ref_local(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, tid: u64, ref_val: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    if !ref_val.is_obj() { return jolt.vm.value.JVal.nil() }
+    let oid = ref_val.as_obj_id()
+    let found: Option<jolt.vm.value.JVal> = if rt.active_txns.get_view(tid) is .Some(tx) {
+        if tx.writes.get_view(oid) is .Some(wv) {
+            .Some(wv.to_owned())
+        } else if tx.commute_vals.get_view(oid) is .Some(cv) {
+            .Some(cv.to_owned())
+        } else if tx.reads.get_view(oid) is .Some(rv) {
+            .Some(rv.to_owned())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    if found is .Some(v) { return v }
+    let u = oid.to_u64()
+    let cur = if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+        match vm.heap.objs[u].obj {
+            .DeftypeInstance { fields, .. } => if !fields.is_empty() { fields[0] } else { jolt.vm.value.JVal.nil() }
+            _ => jolt.vm.value.JVal.nil()
+        }
+    } else { jolt.vm.value.JVal.nil() }
+    let local_ver = if vm.heap.local_ref_versions.get_view(oid) is .Some(ver) { ver.to_owned() } else { 0u64 }
+    if rt.active_txns.remove(tid) is .Some(tx) {
+        if local_ver > tx.read_point {
+            tx.aborted = true
+            rt.active_txns.insert(tid, move tx)
+            return jolt.vm.value.JVal.stm_retry()
+        }
+        tx.reads.insert(oid, cur)
+        tx.ref_vals.insert(oid, ref_val)
+        rt.active_txns.insert(tid, move tx)
+    }
+    cur
+}
+
+pub fn stm_read_result(v: jolt.vm.value.JVal) -> jolt.vm.eval.HostStepResult {
+    if v.word == jolt.vm.value.JVal.stm_retry().word { .Throw(v) } else { .Return(v) }
+}
+
+pub fn stm_deref_ref_local(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, ref_val: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if current_stm_txn_id(vm, rt) is .Some(tid) {
+        return stm_txn_read_ref_local(mut vm, mut rt, tid, ref_val)
+    }
+    if ref_val.is_obj() {
+        let u = ref_val.as_obj_id().to_u64()
+        if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+            if vm.heap.objs[u].obj is .DeftypeInstance { fields, .. } {
+                if !fields.is_empty() { return fields[0] }
+            }
+        }
+    }
+    jolt.vm.value.JVal.nil()
+}
+
+pub fn stm_txn_record_write(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, tid: u64, ref_val: jolt.vm.value.JVal, new_val: jolt.vm.value.JVal) -> bool {
+    if !ref_val.is_obj() { return true }
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    let oid = ref_val.as_obj_id()
+    let u = oid.to_u64()
+    let committed_old = if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+        match vm.heap.objs[u].obj {
+            .DeftypeInstance { fields, .. } => if !fields.is_empty() { fields[0] } else { jolt.vm.value.JVal.nil() }
+            _ => jolt.vm.value.JVal.nil()
+        }
+    } else { jolt.vm.value.JVal.nil() }
+    if rt.active_txns.remove(tid) is .Some(tx) {
+        if tx.commute_vals.contains(oid) {
+            rt.active_txns.insert(tid, move tx)
+            return false
+        }
+        if !tx.writes.contains(oid) {
+            tx.write_order.push(oid)
+            tx.old_vals.insert(oid, committed_old)
+        }
+        tx.writes.insert(oid, new_val)
+        tx.ref_vals.insert(oid, ref_val)
+        rt.active_txns.insert(tid, move tx)
+    }
+    true
+}
+
+pub fn stm_txn_record_commute(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    tid: u64,
+    ref_val: jolt.vm.value.JVal,
+    fn_val: jolt.vm.value.JVal,
+    move extra_args: Vec<jolt.vm.value.JVal>,
+    new_val: jolt.vm.value.JVal
+) {
+    if !ref_val.is_obj() { return }
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    let oid = ref_val.as_obj_id()
+    if rt.active_txns.remove(tid) is .Some(tx) {
+        if tx.writes.contains(oid) {
+            tx.writes.insert(oid, new_val)
+        } else {
+            if !tx.commute_vals.contains(oid) {
+                tx.commute_order.push(oid)
+            }
+            tx.commute_vals.insert(oid, new_val)
+            tx.commutes.push(StmCommuteEntry {
+                ref_oid: oid
+                ref_val
+                fn_val
+                extra_args: move extra_args
+            })
+        }
+        tx.ref_vals.insert(oid, ref_val)
+        rt.active_txns.insert(tid, move tx)
+    }
+}
+
+pub fn stm_txn_record_ensure(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, tid: u64, ref_val: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    let cur = stm_txn_read_ref_local(mut vm, mut rt, tid, ref_val)
+    if ref_val.is_obj() {
+        let oid = ref_val.as_obj_id()
+        if rt.active_txns.remove(tid) is .Some(tx) {
+            if !tx.ensure_ids.contains(oid) { tx.ensure_ids.push(oid) }
+            tx.ref_vals.insert(oid, ref_val)
+            rt.active_txns.insert(tid, move tx)
+        }
+    }
+    cur
+}
+
+pub fn stm_prepare_local(vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, tid: u64) {
+    let .Some(tx) = rt.active_txns.remove(tid) else { return }
+    for cid in tx.commute_order {
+        let u = cid.to_u64()
+        let cur = if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+            match vm.heap.objs[u].obj {
+                .DeftypeInstance { fields, .. } => if !fields.is_empty() { fields[0] } else { jolt.vm.value.JVal.nil() }
+                _ => jolt.vm.value.JVal.nil()
+            }
+        } else { jolt.vm.value.JVal.nil() }
+        let ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(v) { v.to_owned() } else { 0u64 }
+        tx.commute_vals.insert(cid, cur)
+        tx.commute_base_cps.insert(cid, ver)
+        tx.old_vals.insert(cid, cur)
+    }
+    rt.active_txns.insert(tid, move tx)
+}
+
+pub fn stm_commit_local(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, tid: u64) -> jolt.vm.value.JVal {
+    let .Some(tx) = rt.active_txns.remove(tid) else { return jolt.vm.value.JVal.false_val() }
+    restore_dosync_binding(mut vm, tx)
+    if vm.active_txn_count > 0u32 { vm.active_txn_count -= 1u32 }
+    // C13: Aborted transactions (snapshot eviction or stale local read) MUST retry even if read-only!
+    if tx.aborted { return jolt.vm.value.JVal.false_val() }
+    // Validate no ensured or written ref was modified since read_point.
+    for eid in tx.ensure_ids {
+        if vm.heap.local_ref_versions.get_view(eid) is .Some(ver) {
+            if ver.to_owned() > tx.read_point { return jolt.vm.value.JVal.false_val() }
+        }
+    }
+    for wid in tx.write_order {
+        if vm.heap.local_ref_versions.get_view(wid) is .Some(ver) {
+            if ver.to_owned() > tx.read_point { return jolt.vm.value.JVal.false_val() }
+        }
+    }
+    for cid in tx.commute_order {
+        let cur_ver = if vm.heap.local_ref_versions.get_view(cid) is .Some(ver) { ver.to_owned() } else { 0u64 }
+        let exp_ver = if tx.commute_base_cps.get_view(cid) is .Some(ev) { ev.to_owned() } else { 0u64 }
+        if cur_ver != exp_ver { return jolt.vm.value.JVal.false_val() }
+    }
+    let watch_quads: Vec<jolt.vm.value.JVal> = []
+    if !tx.write_order.is_empty() || !tx.commute_order.is_empty() {
+        rt.local_txn_clock += 1u64
+        let cp = rt.local_txn_clock
+        for wid in tx.write_order {
+            if tx.writes.get_view(wid) is .Some(nv) {
+                let new_v = nv.to_owned()
+                let u = wid.to_u64()
+                if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                    if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                        let old_v = if !fields.is_empty() { fields[0] } else { jolt.vm.value.JVal.nil() }
+                        let watches = if fields.len() >= 4 { fields[3] } else { jolt.vm.value.JVal.nil() }
+                        let cf: Vec<jolt.vm.value.JVal> = []
+                        for f in fields { cf.push(f) }
+                        if !cf.is_empty() { cf[0] = new_v }
+                        vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, wid)
+                        if !watches.is_nil() && !jolt.vm.ops.map_entries_raw(vm.heap, watches).is_empty() {
+                            let ref_v = if tx.ref_vals.get_view(wid) is .Some(rv) { rv.to_owned() } else { jolt.vm.value.JVal.obj_id(wid) }
+                            watch_quads.push(ref_v)
+                            watch_quads.push(watches)
+                            watch_quads.push(old_v)
+                            watch_quads.push(new_v)
+                        }
+                    }
+                }
+                vm.heap.local_ref_versions.insert(wid, cp)
+            }
+        }
+        for cid in tx.commute_order {
+            if tx.commute_vals.get_view(cid) is .Some(nv) {
+                let new_v = nv.to_owned()
+                let u = cid.to_u64()
+                if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                    if vm.heap.objs[u].obj is .DeftypeInstance { type_id, fields } {
+                        let old_v = if !fields.is_empty() { fields[0] } else { jolt.vm.value.JVal.nil() }
+                        let watches = if fields.len() >= 4 { fields[3] } else { jolt.vm.value.JVal.nil() }
+                        let cf: Vec<jolt.vm.value.JVal> = []
+                        for f in fields { cf.push(f) }
+                        if !cf.is_empty() { cf[0] = new_v }
+                        vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, cid)
+                        if !watches.is_nil() && !jolt.vm.ops.map_entries_raw(vm.heap, watches).is_empty() {
+                            let ref_v = if tx.ref_vals.get_view(cid) is .Some(rv) { rv.to_owned() } else { jolt.vm.value.JVal.obj_id(cid) }
+                            watch_quads.push(ref_v)
+                            watch_quads.push(watches)
+                            watch_quads.push(old_v)
+                            watch_quads.push(new_v)
+                        }
+                    }
+                }
+                vm.heap.local_ref_versions.insert(cid, cp)
+            }
+        }
+    }
+    if watch_quads.is_empty() {
+        jolt.vm.value.JVal.true_val()
+    } else {
+        jolt.vm.ops.vec_from_slice(mut vm.heap, watch_quads)
+    }
+}
+
+pub fn restore_dosync_binding(mut vm: jolt.vm.eval.Vm, tx: StmTxnState) {
+    let su = vm.cur_fiber_slot.to_u64()
+    if su < vm.fibers.len() && vm.fibers[su].id == tx.owner_fiber_id {
+        vm.fibers[su].binding_frame_obj = tx.saved_binding
+    }
+}
+
+priv fn start_dosync_validators_or_commit(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    tid: u64,
+    attempt: u64,
+    thunk: jolt.vm.value.JVal,
+    body_res: jolt.vm.value.JVal
+) -> jolt.vm.eval.HostStepResult {
+    // Collect validators for all written & commuted refs to run outside any lock BEFORE commit.
+    let val_pairs: Vec<jolt.vm.value.JVal> = [thunk, body_res]
+    if rt.active_txns.get_view(tid) is .Some(tx) {
+        for wid in tx.write_order {
+            let u = wid.to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                if vm.heap.objs[u].obj is .DeftypeInstance { fields, .. } {
+                    if fields.len() >= 3 && !fields[2].is_nil() {
+                        if tx.writes.get_view(wid) is .Some(nv) {
+                            val_pairs.push(fields[2])
+                            val_pairs.push(nv.to_owned())
+                        }
+                    }
+                }
+            }
+        }
+        for cid in tx.commute_order {
+            let u = cid.to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                if vm.heap.objs[u].obj is .DeftypeInstance { fields, .. } {
+                    if fields.len() >= 3 && !fields[2].is_nil() {
+                        if tx.commute_vals.get_view(cid) is .Some(nv) {
+                            val_pairs.push(fields[2])
+                            val_pairs.push(nv.to_owned())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if val_pairs.len() > 2 {
+        let vfn = val_pairs[2]
+        let varg = val_pairs[3]
+        return .CallAndResume {
+            cont_kind: RT_CONT_DOSYNC
+            step: 2u32
+            meta0: tid
+            meta1: (attempt << 16u64) | 1u64
+            state_regs: move val_pairs
+            catch_throw: true
+            has_cleanup: true
+            replay_safe: false
+            callee: vfn
+            args: [varg]
+        }
+    }
+    // No validators -> attempt atomic commit!
+    let h_commit = ensure_stm_hid(mut vm, mut rt, "__rt/stm-commit")
+    .CallAndResume {
+        cont_kind: RT_CONT_DOSYNC
+        step: 3u32
+        meta0: tid
+        meta1: attempt
+        state_regs: [thunk, body_res]
+        catch_throw: false
+        has_cleanup: true
+        replay_safe: false
+        callee: jolt.vm.value.JVal.host_fn_id(h_commit)
+        args: [jolt.vm.value.JVal.fixnum(tid.to_i64())]
+    }
+}
+
+priv fn dispatch_dosync_commute_at(
+    rt: RuntimeHost,
+    tid: u64,
+    attempt: u64,
+    idx: u64,
+    thunk: jolt.vm.value.JVal,
+    body_res: jolt.vm.value.JVal
+) -> Option<jolt.vm.eval.HostStepResult> {
+    if rt.active_txns.get_view(tid) is .Some(tx) {
+        if idx < tx.commutes.len() {
+            let c = tx.commutes[idx]
+            let cur_v = if tx.commute_vals.get_view(c.ref_oid) is .Some(cv) {
+                cv.to_owned()
+            } else {
+                jolt.vm.value.JVal.nil()
+            }
+            let call_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(1 + c.extra_args.len())
+            call_args.push(cur_v)
+            for a in c.extra_args { call_args.push(a) }
+            return .Some(.CallAndResume {
+                cont_kind: RT_CONT_DOSYNC
+                step: 5u32
+                meta0: tid
+                meta1: attempt
+                state_regs: [thunk, body_res]
+                catch_throw: true
+                has_cleanup: true
+                replay_safe: false
+                callee: c.fn_val
+                args: move call_args
+            })
+        }
+    }
+    .None
+}
+
+priv fn retry_dosync(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    attempt: u64,
+    thunk: jolt.vm.value.JVal
+) -> jolt.vm.eval.HostStepResult {
+    if attempt >= 10_000u64 {
+        return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_RUNTIME_EXCEPTION, "Transaction failed after reaching retry limit"))
+    }
+    let h_begin = ensure_stm_hid(mut vm, mut rt, "__rt/stm-begin")
+    .CallAndResume {
+        cont_kind: RT_CONT_DOSYNC
+        step: 0u32
+        meta0: 0u64
+        meta1: attempt + 1u64
+        state_regs: [thunk]
+        catch_throw: false
+        has_cleanup: false
+        replay_safe: false
+        callee: jolt.vm.value.JVal.host_fn_id(h_begin)
+        args: []
+    }
+}
+
+priv fn resume_dosync_cont(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: RuntimeHost,
+    ri: jolt.vm.eval.HostResumeInfo,
+    state: [jolt.vm.value.JVal]
+) -> jolt.vm.eval.HostStepResult {
+    // Nested dosync join passthrough
+    if ri.step == 99u32 {
+        return .Return(ri.val)
+    }
+    // step 0: received tid from __rt/stm-begin; push *txn* binding and run thunk!
+    if ri.step == 0u32 {
+        let thunk = state[0]
+        let tid = (jolt.vm.ops.as_i64_exact(vm.heap, ri.val) ?? 0i64).to_u64()
+        let attempt = ri.meta1
+        let slot = vm.cur_fiber_slot
+        if slot != jolt.vm.value.NO_ID && vm.env.txn_var_id != jolt.vm.value.NO_ID {
+            let _ = jolt.vm.eval.push_simple_binding_frame(mut vm, slot, [(vm.env.txn_var_id, ri.val)])
+        }
+        return .CallAndResume {
+            cont_kind: RT_CONT_DOSYNC
+            step: 1u32
+            meta0: tid
+            meta1: attempt
+            state_regs: [thunk]
+            catch_throw: true
+            has_cleanup: true
+            replay_safe: false
+            callee: thunk
+            args: []
+        }
+    }
+    // step 1: thunk finished (Normal, CatchThrow, or UnwindCleanup on fiber kill!)
+    if ri.step == 1u32 {
+        let thunk = state[0]
+        let tid = ri.meta0
+        let attempt = ri.meta1
+        match ri.mode {
+            .UnwindCleanup => {
+                stm_abort_local(mut vm, mut rt, tid)
+                return .CleanupDone
+            }
+            .CatchThrow => {
+                let was_aborted = if rt.active_txns.get_view(tid) is .Some(tx) { tx.aborted } else { false }
+                stm_abort_local(mut vm, mut rt, tid)
+                if was_aborted {
+                    return retry_dosync(mut vm, mut rt, attempt, thunk)
+                }
+                return .Throw(ri.val)
+            }
+            _ => ()
+        }
+        let body_res = ri.val
+        let (is_aborted, needs_prepare) = if rt.active_txns.get_view(tid) is .Some(tx) {
+            (tx.aborted, !tx.commutes.is_empty() || (vm.multicore_active && !tx.write_order.is_empty()))
+        } else {
+            (false, false)
+        }
+        if is_aborted {
+            stm_abort_local(mut vm, mut rt, tid)
+            return retry_dosync(mut vm, mut rt, attempt, thunk)
+        }
+        if needs_prepare {
+            let h_prep = ensure_stm_hid(mut vm, mut rt, "__rt/stm-prepare")
+            return .CallAndResume {
+                cont_kind: RT_CONT_DOSYNC
+                step: 4u32
+                meta0: tid
+                meta1: attempt
+                state_regs: [thunk, body_res]
+                catch_throw: false
+                has_cleanup: true
+                replay_safe: false
+                callee: jolt.vm.value.JVal.host_fn_id(h_prep)
+                args: [jolt.vm.value.JVal.fixnum(tid.to_i64())]
+            }
+        }
+        return start_dosync_validators_or_commit(mut vm, mut rt, tid, attempt, thunk, body_res)
+    }
+    // step 4: __rt/stm-prepare finished -> start commute replay (if any), else validators/commit!
+    if ri.step == 4u32 {
+        let tid = ri.meta0
+        let attempt = ri.meta1
+        if ri.mode is .UnwindCleanup {
+            stm_abort_local(mut vm, mut rt, tid)
+            return .CleanupDone
+        }
+        if dispatch_dosync_commute_at(rt, tid, attempt, 0u64, state[0], state[1]) is .Some(hs) {
+            return move hs
+        }
+        return start_dosync_validators_or_commit(mut vm, mut rt, tid, attempt, state[0], state[1])
+    }
+    // step 5: commute replay step completed -> update commute_vals and advance!
+    if ri.step == 5u32 {
+        let tid = ri.meta0
+        let attempt = ri.meta1
+        let idx = if rt.active_txns.get_view(tid) is .Some(tx) { tx.replay_idx } else { 0u64 }
+        match ri.mode {
+            .UnwindCleanup => {
+                stm_abort_local(mut vm, mut rt, tid)
+                return .CleanupDone
+            }
+            .CatchThrow => {
+                stm_abort_local(mut vm, mut rt, tid)
+                if ri.val.word == jolt.vm.value.JVal.stm_retry().word {
+                    return retry_dosync(mut vm, mut rt, attempt, state[0])
+                }
+                return .Throw(ri.val)
+            }
+            _ => ()
+        }
+        if rt.active_txns.remove(tid) is .Some(tx) {
+            if idx < tx.commutes.len() {
+                let ref_oid = tx.commutes[idx].ref_oid
+                tx.commute_vals.insert(ref_oid, ri.val)
+                tx.replay_idx = idx + 1u64
+            }
+            rt.active_txns.insert(tid, move tx)
+        }
+        if dispatch_dosync_commute_at(rt, tid, attempt, idx + 1u64, state[0], state[1]) is .Some(hs) {
+            return move hs
+        }
+        return start_dosync_validators_or_commit(mut vm, mut rt, tid, attempt, state[0], state[1])
+    }
+    // step 2: validator result check
+    if ri.step == 2u32 {
+        let tid = ri.meta0
+        let attempt = ri.meta1 >> 16u64
+        let next_idx = ri.meta1 & 0xffffu64
+        match ri.mode {
+            .UnwindCleanup => {
+                stm_abort_local(mut vm, mut rt, tid)
+                return .CleanupDone
+            }
+            .CatchThrow => {
+                stm_abort_local(mut vm, mut rt, tid)
+                if ri.val.word == jolt.vm.value.JVal.stm_retry().word {
+                    return retry_dosync(mut vm, mut rt, attempt, state[0])
+                }
+                return .Throw(ri.val)
+            }
+            _ => ()
+        }
+        if jolt.vm.value.is_falsy(ri.val) {
+            stm_abort_local(mut vm, mut rt, tid)
+            return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state"))
+        }
+        let off = 2u64 + next_idx * 2u64
+        if off + 1u64 < state.len() {
+            let vfn = state[off]
+            let varg = state[off + 1u64]
+            let st_copy: Vec<jolt.vm.value.JVal> = []
+            for x in state { st_copy.push(x) }
+            return .CallAndResume {
+                cont_kind: RT_CONT_DOSYNC
+                step: 2u32
+                meta0: tid
+                meta1: (attempt << 16u64) | (next_idx + 1u64)
+                state_regs: move st_copy
+                catch_throw: true
+                has_cleanup: true
+                replay_safe: false
+                callee: vfn
+                args: [varg]
+            }
+        }
+        let h_commit = ensure_stm_hid(mut vm, mut rt, "__rt/stm-commit")
+        return .CallAndResume {
+            cont_kind: RT_CONT_DOSYNC
+            step: 3u32
+            meta0: tid
+            meta1: attempt
+            state_regs: [state[0], state[1]]
+            catch_throw: false
+            has_cleanup: true
+            replay_safe: false
+            callee: jolt.vm.value.JVal.host_fn_id(h_commit)
+            args: [jolt.vm.value.JVal.fixnum(tid.to_i64())]
+        }
+    }
+    // step 6: post-commit Ref watch notification loop
+    if ri.step == 6u32 {
+        let idx = ri.meta0
+        let total = ri.meta1
+        if idx >= total {
+            return .Return(state[0])
+        }
+        let off = 1u64 + idx * 5u64
+        let wf = state[off]
+        let wk = state[off + 1u64]
+        let ref_v = state[off + 2u64]
+        let old_v = state[off + 3u64]
+        let new_v = state[off + 4u64]
+        let st_copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(state.len())
+        for x in state { st_copy.push(x) }
+        return .CallAndResume {
+            cont_kind: RT_CONT_DOSYNC
+            step: 6u32
+            meta0: idx + 1u64
+            meta1: total
+            state_regs: move st_copy
+            catch_throw: false
+            has_cleanup: false
+            replay_safe: false
+            callee: wf
+            args: [wk, ref_v, old_v, new_v]
+        }
+    }
+    // step 3: commit result (truthy => fire Ref watches if any & return body_res, false => conflict retry!)
+    let tid = ri.meta0
+    let attempt = ri.meta1
+    if ri.mode is .UnwindCleanup {
+        stm_abort_local(mut vm, mut rt, tid)
+        return .CleanupDone
+    }
+    if jolt.vm.value.is_truthy(ri.val) {
+        let body_res = state[1]
+        if ri.val.is_obj() {
+            let qlen = jolt.vm.ops.vec_count(vm.heap, ri.val).to_u64()
+            let watch_calls: Vec<jolt.vm.value.JVal> = [body_res]
+            let qi: u64 = 0u64
+            while qi + 3u64 < qlen {
+                let ref_v = jolt.vm.ops.vec_nth(vm.heap, ri.val, qi.to_u32()).ok() ?? jolt.vm.value.JVal.nil()
+                let watches = jolt.vm.ops.vec_nth(vm.heap, ri.val, (qi + 1u64).to_u32()).ok() ?? jolt.vm.value.JVal.nil()
+                let old_v = jolt.vm.ops.vec_nth(vm.heap, ri.val, (qi + 2u64).to_u32()).ok() ?? jolt.vm.value.JVal.nil()
+                let new_v = jolt.vm.ops.vec_nth(vm.heap, ri.val, (qi + 3u64).to_u32()).ok() ?? jolt.vm.value.JVal.nil()
+                if !watches.is_nil() {
+                    let pairs = jolt.vm.ops.map_entries_raw(vm.heap, watches)
+                    for p in pairs {
+                        watch_calls.push(p.1) // wf
+                        watch_calls.push(p.0) // wk
+                        watch_calls.push(ref_v)
+                        watch_calls.push(old_v)
+                        watch_calls.push(new_v)
+                    }
+                }
+                qi += 4u64
+            }
+            if watch_calls.len() > 1u64 {
+                let total = (watch_calls.len() - 1u64) / 5u64
+                let wf = watch_calls[1]
+                let wk = watch_calls[2]
+                let ref_v = watch_calls[3]
+                let old_v = watch_calls[4]
+                let new_v = watch_calls[5]
+                return .CallAndResume {
+                    cont_kind: RT_CONT_DOSYNC
+                    step: 6u32
+                    meta0: 1u64
+                    meta1: total
+                    state_regs: move watch_calls
+                    catch_throw: false
+                    has_cleanup: false
+                    replay_safe: false
+                    callee: wf
+                    args: [wk, ref_v, old_v, new_v]
+                }
+            }
+        }
+        return .Return(body_res)
+    }
+    retry_dosync(mut vm, mut rt, attempt, state[0])
 }

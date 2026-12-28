@@ -1,0 +1,378 @@
+namespace jolt.rt.tests_mutcell_pmap
+
+// Regression tests for Astra 6.3 xhigh findings H4 and M4:
+//   - H4: Shared `.MutCell` routing across OS domains in interpreter, baseline JIT,
+//         and Sparkplug, plus `arena_guard_store` barriers on `.MutCell` stores in
+//         baseline JIT and Sparkplug.
+//   - M4: `pmap` bounded lazy lookahead on infinite sequences and exception cleanup
+//         cancelling remaining in-flight futures in the active window.
+
+priv fn make_test_proto(
+    name: str,
+    param_count: u16,
+    max_regs: u16,
+    move code: Vec<u32>,
+    move consts: Vec<jolt.vm.value.JVal>
+) -> jolt.vm.bytecode.FnProto {
+    jolt.vm.bytecode.FnProto {
+        id: 0
+        name: name.clone()
+        ns_name: "jolt.rt.test"
+        arities: [jolt.vm.bytecode.FnArity {
+            param_count
+            is_variadic: false
+            entry_pc: 0
+            max_regs
+        }]
+        max_regs
+        code: move code
+        consts: move consts
+        upvalues: []
+        switches: []
+        handlers: []
+        line_table: []
+        call_count: 0
+        backedge_count: 0
+        jit_entry: 0
+        jit_disabled: false
+    }
+}
+
+priv fn setup_manual_frame(
+    mut vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> u32 {
+    let (slot, _fid, _h) = jolt.vm.fiber.alloc_fiber_slot(
+        mut vm,
+        vm.env.user_ns_id,
+        jolt.vm.value.NO_ID,
+        0u32,
+        1u64,
+        true
+    )
+    let su = slot.to_u64()
+    let max_r = vm.protos[proto_id.to_u64()].max_regs.to_u64()
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r)
+    for i in 0..max_r {
+        if i < args.len() {
+            regs.push(args[i])
+        } else {
+            regs.push(jolt.vm.value.JVal.nil())
+        }
+    }
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: jolt.vm.value.JVal.nil()
+        pc: vm.protos[proto_id.to_u64()].arities[0].entry_pc
+        base: 0
+        ret_reg: 0
+        argc: args.len().to_u16()
+        extent_base: 0
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Running
+    vm.cur_fiber_slot = slot
+    slot
+}
+
+priv fn run_jit_proto_once(
+    mut vm: jolt.vm.eval.Vm,
+    mut engine: jolt.jit.runtime.JitEngine,
+    root_pid: u32,
+    args: [jolt.vm.value.JVal],
+    enter_arena: bool
+) -> (Result<jolt.vm.value.JVal, jolt.vm.value.JVal>, Option<jolt.vm.arena.ArenaExitSummary>) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let slot = setup_manual_frame(mut vm, root_pid, args)
+    let su = slot.to_u64()
+    let fid = vm.fibers[su].id
+    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+    vm.fibers[su].state = .Ready
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+    if enter_arena {
+        jolt.vm.arena.arena_enter(mut vm.heap, fid)
+    }
+    jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut _vmg, _is_gc, _hid, _hargs =>
+        .Ok(jolt.vm.value.JVal.nil())
+    }
+    let arena_stats: Option<jolt.vm.arena.ArenaExitSummary> = if enter_arena {
+        let (_, st) = jolt.vm.arena.arena_exit_promote(mut vm.heap, jolt.vm.value.JVal.nil())
+        .Some(st)
+    } else {
+        .None
+    }
+    let res: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => .Err(vm.fibers[su].error)
+        _ => .Err(jolt.vm.value.JVal.nil())
+    }
+    (res, arena_stats)
+}
+
+test "jolt_h4_shared_mutcell_cross_domain_interpreter_and_jit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; Stateful transducers capture internal `.MutCell` state (OP_MAKE/LOAD/STORE_MUT_CELL).
+              rf ((map-indexed vector) conj)
+              ;; Warm up on main domain so Baseline JIT & Sparkplug compile `map-indexed-xf-step`
+              ;; and populate `obj_fast` with `SP_OBJ_MUT_CELL` BEFORE the cell becomes shared!
+              _ (dotimes [_ 80] (rf [] :warm))
+              ;; Share `rf` into worker domain 1: worker advances shared MutCell 80 -> 120.
+              w1 @(future
+                    (let [last-v (loop [i 0 acc nil]
+                                   (if (< i 40)
+                                     (recur (inc i) (rf [] :worker1))
+                                     acc))]
+                      last-v))
+              ;; Back on main domain (still JIT/Sparkplug-compiled): MUST read 120 from SharedWorld
+              ;; and write 121 back to SharedWorld!
+              m1 (rf [] :main)
+              ;; Second worker domain MUST observe main's write (121 -> 122)!
+              w2 @(future (rf [] :worker2))
+              ;; Also verify heap-object values stored into a shared `.MutCell` (`dedupe` transducer):
+              df ((dedupe) conj)
+              _ (dotimes [i 40] (df [] [:warm i]))
+              dw1 @(future (df [] [:shared 99]))
+              dm1 (df [] [:shared 99])
+              dm2 (df [] [:shared 100])]
+          [w1 m1 w2 dw1 dm1 dm2])
+        """
+        let expected = "[[[119 :worker1]] [[120 :main]] [[121 :worker2]] [[:shared 99]] [] [[:shared 100]]]"
+
+        // 1. Interpreter tier (use_jit = false)
+        let r_interp = jolt.rt.domain_pool.eval_multicore_source(src, false)
+        match move r_interp {
+            .Ok(r) => {
+                assert r.value_str == expected
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+
+        // 2. Baseline JIT + Sparkplug tier (use_jit = true)
+        let r_jit = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move r_jit {
+            .Ok(r) => {
+                assert r.value_str == expected
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jolt_h4_mutcell_arena_barrier_baseline_and_sparkplug" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        // Test BOTH Baseline JIT (`sparkplug_enabled = false`) and Sparkplug (`sparkplug_enabled = true`)
+        // storing an arena-allocated Vector into an outer `.MutCell` via `OP_STORE_MUT_CELL`.
+        for mode in 0..2 {
+            let use_sp = mode == 1
+            let vm = jolt.vm.eval.Vm.new()
+            vm.preempt_quantum = 10_000u64
+
+            // Proto(cell): builds [10 20 30] in r1 via OP_MAKE_VEC, stores into cell (r0) via OP_STORE_MUT_CELL, returns nil.
+            let code: Vec<u32> = [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2u8, 10i16),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3u8, 20i16),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 4u8, 30i16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 1u8, 2u8, 3u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 0u8, 1u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 5u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)
+            ]
+            let p = make_test_proto("h4_arena_store_mutcell", 1u16, 6u16, code, [])
+            p.call_count = 10u64
+            let pid = jolt.vm.eval.register_proto(mut vm, move p).ok() ?? 0u32
+
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.immutable_protos = true
+            engine.sparkplug_enabled = use_sp
+            engine.hot_threshold = 1u64
+
+            // Outer MutCell allocated BEFORE arena_enter!
+            let outer_cell = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.nil() })
+            let outer_oid = outer_cell.as_obj_id().to_u64()
+
+            // Warm up once outside arena so code is compiled before entering arena.
+            let (warm_res, _) = run_jit_proto_once(mut vm, mut engine, pid, [outer_cell], false)
+            assert warm_res.is_ok()
+
+            // Now enter arena, run JIT/Sparkplug proto storing fresh arena Vector into outer MutCell,
+            // then exit arena: arena_guard_store MUST have committed the arena so the Vector survives!
+            let (run_res, stats_opt) = run_jit_proto_once(mut vm, mut engine, pid, [outer_cell], true)
+            assert run_res.is_ok()
+            let .Some(stats) = stats_opt else { assert false; return }
+            assert stats.committed
+
+            // Verify outer MutCell still points to a live Vector [10 20 30].
+            assert outer_oid < vm.heap.objs.len() && vm.heap.objs[outer_oid].alive
+            match vm.heap.objs[outer_oid].obj {
+                .MutCell { val } => {
+                    assert val.is_obj()
+                    let vu = val.as_obj_id().to_u64()
+                    assert vu < vm.heap.objs.len() && vm.heap.objs[vu].alive
+                    let n = jolt.vm.ops.coll_count(vm.heap, val)
+                    assert n == 3u64
+                    assert (jolt.vm.ops.vec_nth(vm.heap, val, 0u32).ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 10i64
+                    assert (jolt.vm.ops.vec_nth(vm.heap, val, 1u32).ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 20i64
+                    assert (jolt.vm.ops.vec_nth(vm.heap, val, 2u32).ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 30i64
+                }
+                _ => assert false
+            }
+        }
+
+        // End-to-end Clojure check: outer `dedupe` transducer `.MutCell` updated inside `jolt.arena/with-arena`.
+        let clj_src = """
+        (let [rf ((dedupe) conj)]
+          (dotimes [i 50] (rf [] [i]))
+          (jolt.arena/with-arena
+            (rf [] (vec (range 16))))
+          ;; After arena exit, the stored vector inside rf's MutCell MUST still be intact & equal!
+          [(rf [] (vec (range 16)))
+           (rf [] [999])])
+        """
+        let r = jolt.rt.domain_pool.eval_multicore_source(clj_src, true)
+        match move r {
+            .Ok(res) => assert res.value_str == "[[] [[999]]]"
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jolt_m4_pmap_infinite_seq_and_bounded_lookahead" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; 1. Unrealized pmap on infinite (range) spawns 0 futures
+              unrealized-count (atom 0)
+              _p (pmap (fn [x] (swap! unrealized-count inc) x) (range))
+              c0 @unrealized-count
+              ;; 2. (take 5 (pmap #(* % %) (range))) on infinite (range)
+              t5 (vec (take 5 (pmap #(* % %) (range))))
+              ;; 3. (take 2 (pmap f (range))) stays bounded (does not hang or over-spawn)
+              t2-spawned (atom 0)
+              t2 (vec (take 2 (pmap (fn [x] (swap! t2-spawned inc) (* x 10)) (range))))
+              c2 @t2-spawned
+              ;; 4. (first (pmap f (range))) works cleanly
+              f1 (first (pmap #(+ % 100) (range)))
+              ;; 5. Multi-collection infinite pmap
+              mc (vec (take 4 (pmap + (range) (range 100 200))))
+              ;; 6. Empty (nil) and short (< 8) collections
+              em (vec (pmap inc nil))
+              sh (vec (pmap inc [1 2 3]))]
+          [c0 t5 t2 (<= c2 12) f1 mc em sh])
+        """
+        let res = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move res {
+            .Ok(r) => {
+                assert r.value_str == "[0 [0 1 4 9 16] [0 10] true 100 [100 102 104 106] [] [2 3 4]]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+
+        // Also test empty vector input `[]` directly.
+        let res_empty = jolt.rt.domain_pool.eval_multicore_source("(vec (pmap inc []))", true)
+        match move res_empty {
+            .Ok(r) => assert r.value_str == "[]"
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jolt_m4_pmap_exception_cancels_lookahead_futures" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; Case 1: Exception mid-stream on (range 20) (active sliding window s != nil)
+              orig-fc clojure.core/future-call
+              spawned1 (atom [])
+              gate1 (promise)
+              err1 (with-redefs [clojure.core/future-call
+                                 (fn [thunk]
+                                   (let [fut (orig-fc thunk)]
+                                     (swap! spawned1 conj fut)
+                                     fut))]
+                     (try
+                       (doall
+                         (pmap (fn [x]
+                                 (cond
+                                   (= x 2) (throw (ex-info "boom" {:at x}))
+                                   (> x 2) (do @gate1 x)
+                                   :else x))
+                               (range 20)))
+                       :no-throw
+                       (catch Exception e
+                         [(instance? java.util.concurrent.ExecutionException e)
+                          (ex-message e)
+                          (:at (ex-data (ex-cause e)))])))
+              futs1 @spawned1
+              cancelled1 (every? true? (mapv future-cancelled? (subvec futs1 3)))
+              _ (deliver gate1 :release)
+
+              ;; Case 2: Exception on short collection (range 6) (draining tail s == nil)
+              spawned2 (atom [])
+              gate2 (promise)
+              err2 (with-redefs [clojure.core/future-call
+                                 (fn [thunk]
+                                   (let [fut (orig-fc thunk)]
+                                     (swap! spawned2 conj fut)
+                                     fut))]
+                     (try
+                       (doall
+                         (pmap (fn [x]
+                                 (cond
+                                   (= x 2) (throw (ex-info "boom-short" {:at x}))
+                                   (> x 2) (do @gate2 x)
+                                   :else x))
+                               (range 6)))
+                       :no-throw
+                       (catch Exception e
+                         [(instance? java.util.concurrent.ExecutionException e)
+                          (ex-message e)
+                          (:at (ex-data (ex-cause e)))])))
+              futs2 @spawned2
+              cancelled2 (every? true? (mapv future-cancelled? (subvec futs2 3)))
+              _ (deliver gate2 :release)]
+          [err1 (count futs1) cancelled1 err2 (count futs2) cancelled2])
+        """
+        let res = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move res {
+            .Ok(r) => {
+                assert r.value_str == "[[true \"boom\" 2] 11 true [true \"boom-short\" 2] 6 true]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}

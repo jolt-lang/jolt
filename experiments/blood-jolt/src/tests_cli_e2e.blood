@@ -767,3 +767,81 @@ test "jolt_cli_qw1_embed_compiler_and_corpus_e2e" {
     }
     } }
 }
+
+// Reuse the domain tests' source and oracle through a real namespace load.
+// A warm boot alone does not guarantee that the JBC1 artifact was installed.
+pub fn check_cached_domain_source(src: str, expected: str) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process,
+    std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe
+} {
+    let td = try std.r#test.TempDir.with_prefix("jolt_domain_cache")
+    let .Ok(tmp) = move td else { assert false; return }
+    let root = std.path.join(tmp.path(), "src")
+    let made = try std.sys.Fs.make_dir_all(root)
+    assert made is .Ok(_)
+    write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}")
+    write_text_checked(std.path.join(root, "review.clj"), "(ns review)\n(defn -main [] (prn $src))\n")
+    for no_jit in [true, false] {
+        let cfg = mk_env_cfg(std.path.join(tmp.path(), if no_jit { "interp" } else { "jit" }), true, true, true)
+        cfg.no_jit = no_jit
+        for warm in [false, true] {
+            let (code, out, err) = run_captured(["-m", "review"], tmp.path(), cfg, "")
+            assert_msg(code == 0 && out == "$expected\n", "out=$out err=$err")
+            if warm {
+                assert_msg(err.contains("cache_hits=1") && err.contains("core_img=hit"), err)
+            } else {
+                assert_msg(err.contains("cache_misses=1"), err)
+            }
+        }
+    }
+    let closed = try tmp.close()
+    assert closed is .Ok(_)
+}
+
+test "jolt_review_cli_cold_warm_domains_and_literal_ownership" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_domains")?
+        let src = std.path.join(tmp.path(), "src")
+        let _ = try std.sys.Fs.make_dir_all(src)
+        write_text_checked(std.path.join(tmp.path(), "deps.edn"), "{:paths [\"src\"]}")
+        write_text_checked(std.path.join(src, "review.clj"), """
+          (ns review)
+          (defn build [] (loop [v [1] i 0] (if (< i 1) (recur (conj v 2) (inc i)) v)))
+          (defn -main []
+            (let [a (atom 0) d (delay (swap! a inc)) p (promise)
+                  saved (atom nil) x (vector 1)
+                  _ (loop [v [1] count (fn [x] (reset! saved x)) i 0]
+                      (if (< i 1) (do (count v) (recur (conj v 2) count (inc i))) v))
+                  _ (with-redefs [clojure.core/vector (fn [] x)]
+                      (loop [v (clojure.core/vector) i 0]
+                        (if (< i 1) (recur (conj v 2) (inc i)) v)))
+                  s (jolt.fibers/spawn (fn [] @p))
+                  _ (jolt.fibers/yield)
+                  f (future (deliver p :ok) @d)]
+              (prn [(build) (build) @saved x @f @d @a (jolt.fibers/join s) (.isDone f)])))
+        """)
+        for no_jit in [true, false] {
+            let dir = std.path.join(tmp.path(), if no_jit { "interp" } else { "jit" })
+            let cfg = mk_env_cfg(dir, true, true, true)
+            cfg.no_jit = no_jit
+            for warm in [false, true] {
+                let (code, out, err) = run_captured(["-m", "review"], tmp.path(), cfg, "")
+                assert_msg(code == 0 && out == "[[1 2] [1 2] [1] [1] 1 1 1 :ok true]\n", "out=$out err=$err")
+                assert_msg(err.contains("supervisor_fork_ns="), err)
+                let (mc, result, detail) = run_captured(["-e", """
+                    (do (defmulti m identity) (defmethod m :x [_] 42)
+                        [(m :x) @(future (m :x))])
+                """], tmp.path(), cfg, "")
+                assert_msg(mc == 0 && result == "[42 42]\n", "multimethod=$result err=$detail")
+                if warm {
+                    assert_msg(err.contains("cache_hits=1") && err.contains("core_img=hit"), err)
+                } else {
+                    assert_msg(err.contains("cache_misses=1"), err)
+                }
+            }
+        }
+        tmp.close()?
+    }
+    } }
+}

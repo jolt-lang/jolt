@@ -1501,6 +1501,19 @@ pub fn dispatch_seq_host(
             }
         }
     }
+    if fn_name == "pmap-ready" && !args.is_empty() {
+        // Never force the failed input a second time while cancelling its prefix.
+        let cur = args[0]
+        while cur.is_obj() {
+            let u = cur.as_obj_id().to_u64()
+            if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .Some(.Ok(nil_v)) }
+            if vm.heap.objs[u].obj is .LazySeq { realized, seq_val, .. } {
+                if !realized || seq_val.word == cur.word { return .Some(.Ok(nil_v)) }
+                cur = seq_val
+            } else { break }
+        }
+        return .Some(.Ok(cur))
+    }
     if fn_name == "lazy-extract" {
         if args.is_empty() || !args[0].is_obj() { return .Some(.Ok(nil_v)) }
         let u = args[0].as_obj_id().to_u64()
@@ -1524,6 +1537,7 @@ pub fn dispatch_seq_host(
                     if realized {
                         return .Some(.Ok(seq_val))
                     }
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(u.to_u32()), args[1])
                     vm.heap.objs[u].obj = .LazySeq {
                         thunk: nil_v
                         seq_val: args[1]
@@ -1531,7 +1545,7 @@ pub fn dispatch_seq_host(
                         meta
                     }
                     if vm.heap.mirror_tracking {
-                        vm.heap.dirty_objs.push(u.to_u32())
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
                     }
                 }
             }
@@ -1877,7 +1891,7 @@ pub fn dispatch_seq_host(
         }
         return .Some(.Ok(nil_v))
     }
-    if fn_name == "conj" {
+    if fn_name == "conj" || fn_name == "conj-owned" {
         if args.is_empty() { return .Some(.Ok(vm.heap.empty_vec_val)) }
         if args.len() == 1 { return .Some(.Ok(args[0])) }
         let acc = args[0]
@@ -2290,7 +2304,7 @@ pub fn dispatch_seq_host(
         }
         return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "pop not supported on value")))
     }
-    if fn_name == "assoc" {
+    if fn_name == "assoc" || fn_name == "assoc-owned" {
         if args.len() < 3 || (args.len() - 1) % 2 != 0 {
             return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "assoc expects coll and key/val pairs")))
         }
@@ -2369,7 +2383,7 @@ pub fn dispatch_seq_host(
         if ks.is_empty() { return .Some(.Ok(args[0])) }
         return .Some(assoc_in_rec(mut vm, args[0], ks, 0, args[2]))
     }
-    if fn_name == "dissoc" {
+    if fn_name == "dissoc" || fn_name == "dissoc-owned" {
         if args.is_empty() { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "dissoc expects at least 1 arg"))) }
         let acc = args[0]
         for i in 1..args.len() {
@@ -8431,22 +8445,191 @@ priv fn build_extra_staples(
     pb_uk.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 3u8)
     let _ = bind_var(mut vm, "clojure.core", "update-keys", make_proto_closure(mut vm, pb_uk.finish(mut vm)))
 
-    // pmap(f, coll) / pmap(f, c1, c2, & more) -> lazy map (single-threaded VM)
-    let pb_pmap = ProtoBuilder.new("pmap", "clojure.core", 8u16)
-    pb_pmap.add_arity(2u16, false)
+    // pmap(f, coll) / pmap(f, c1, c2, & more) -> bounded lazy parallel map via future-call + deref!
+    // Spawns a sliding window of up to 8 concurrent futures ahead of the realized head,
+    // preserving exact JVM Clojure laziness, ordering, and multi-collection semantics.
+    // On exception during deref, cancels all remaining in-flight futures in the active window
+    // before rethrowing the original exception (Astra M4).
+    let future_call_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "future-call")
+    let future_cancel_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "future-cancel")
+    let drop_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "drop")
+
+    // Thunk helper for 1-coll pmap: upvals [f, x] -> (f x)
+    let pb_pm_th1 = ProtoBuilder.new("pmap-thunk1", "__jolt.rt", 4u16)
+    pb_pm_th1.add_upval(true, 0u16) // f (from mapper upval 0? no, pass via reg)
+    pb_pm_th1.add_upval(true, 1u16) // x
+    pb_pm_th1.add_arity(0u16, false)
+    pb_pm_th1.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
+    pb_pm_th1.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16)
+    pb_pm_th1.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 1u8)
+    let pm_th1_pid = pb_pm_th1.finish(mut vm)
+
+    // Mapper for 1-coll pmap: upval[0] = f; (fn [x] (future-call (fn [] (f x))))
+    let pb_pm_m1 = ProtoBuilder.new("pmap-spawn1", "__jolt.rt", 6u16)
+    pb_pm_m1.add_upval(true, 0u16) // f from pmap r0
+    pb_pm_m1.add_arity(1u16, false) // r0 = x
+    pb_pm_m1.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 0u8, 0u8) // r1 = x
+    pb_pm_m1.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16) // r0 = f
+    pb_pm_m1.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, pm_th1_pid.to_u16()) // captures r0=f, r1=x
+    pb_pm_m1.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, future_call_vid.to_u16())
+    pb_pm_m1.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 1u8)
+    let pm_m1_pid = pb_pm_m1.finish(mut vm)
+
+    // Thunk helper for multi-coll pmap: upvals [f, xs] -> (apply f xs)
+    let pb_pm_thm = ProtoBuilder.new("pmap-thunkm", "__jolt.rt", 5u16)
+    pb_pm_thm.add_upval(true, 0u16) // f
+    pb_pm_thm.add_upval(true, 1u16) // xs
+    pb_pm_thm.add_arity(0u16, false)
+    pb_pm_thm.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 0u8, apply_vid.to_u16())
+    pb_pm_thm.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 0u16)
+    pb_pm_thm.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16)
+    pb_pm_thm.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 0u8, 2u8)
+    let pm_thm_pid = pb_pm_thm.finish(mut vm)
+
+    // Mapper for multi-coll pmap: upval[0] = f; (fn [& xs] (future-call (fn [] (apply f xs))))
+    let pb_pm_mm = ProtoBuilder.new("pmap-spawnm", "__jolt.rt", 6u16)
+    pb_pm_mm.add_upval(true, 0u16) // f from pmap r0
+    pb_pm_mm.add_arity(0u16, true) // r0 = xs
+    pb_pm_mm.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 0u8, 0u8) // r1 = xs
+    pb_pm_mm.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16) // r0 = f
+    pb_pm_mm.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, pm_thm_pid.to_u16()) // captures r0=f, r1=xs
+    pb_pm_mm.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, future_call_vid.to_u16())
+    pb_pm_mm.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 1u8)
+    let pm_mm_pid = pb_pm_mm.finish(mut vm)
+
+    // Lazy sliding-window step(vs, fs):
+    //   (lazy-seq
+    //     (let [s (seq fs)
+    //           vseq (seq vs)]
+    //       (when vseq
+    //         (let [fut (first vseq)
+    //               vrest (rest vseq)]
+    //           (try
+    //             (cons (deref fut) (pmap-step vrest (when s (rest s))))
+    //             (catch Object e
+    //               ;; Cancel remaining in-flight futures in active window [vrest .. s] (bounded by 8)
+    //               (cancel-window! vrest s)
+    //               (throw e)))))))
+    let pm_step_vid = jolt.vm.var_ns.intern_var(mut vm.env, "__jolt.rt", "pmap-step")
+    let pm_ready = reg_st(mut vm, "pmap-ready")
+    let pb_pm_sth = ProtoBuilder.new("pmap-step-thunk", "__jolt.rt", 12u16)
+    pb_pm_sth.add_upval(true, 0u16) // vs
+    pb_pm_sth.add_upval(true, 1u16) // fs
+    pb_pm_sth.add_arity(0u16, false)
+    pb_pm_sth.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16) // r0 = vs
+    pb_pm_sth.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16) // r1 = fs
+    // Before lookahead, r4 points at the entire submitted prefix. Once it
+    // succeeds the normal deref failure path starts at the second future.
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 2u8, 0u8, 0u8)
+    pb_pm_sth.emit_abx(jolt.vm.bytecode.OP_PUSH_HANDLER, 0u8, 0u16)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_SEQ, 2u8, 1u8, 0u8) // r2 = s = (seq fs)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_SEQ, 0u8, 0u8, 0u8) // r0 = vseq = (seq vs)
+    let jpm_nil_ret = pb_pm_sth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_FIRST, 3u8, 0u8, 0u8) // r3 = fut = (first vseq)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_REST, 4u8, 0u8, 0u8) // r4 = vrest = (rest vseq)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_DEREF, 3u8, 3u8, 0u8) // r3 = (deref fut)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8)
+    // next_fs = if s != nil { (rest s) } else { nil }
+    let jpm_s_nil = pb_pm_sth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_REST, 5u8, 2u8, 0u8)
+    let jpm_rec = pb_pm_sth.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
+    pb_pm_sth.patch_jump(jpm_s_nil, pb_pm_sth.pc())
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 5u8, 0u8, 0u8)
+    pb_pm_sth.patch_jump(jpm_rec, pb_pm_sth.pc())
+    // r7 = (pmap-step vrest next_fs)
+    pb_pm_sth.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 7u8, pm_step_vid.to_u16())
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 4u8, 0u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 5u8, 0u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_CALL, 7u8, 7u8, 2u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 3u8, 0u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 7u8, 0u8)
+    pb_pm_sth.emit_call_host(7u16, h_make_cons, 2u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_RETURN, 7u8, 0u8, 0u8)
+    // Empty vs -> return nil
+    pb_pm_sth.patch_jump(jpm_nil_ret, pb_pm_sth.pc())
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 0u8, 0u8, 0u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    // Catch handler (r6 = caught exception, r2 = s, r4 = vrest):
+    // Cancel remaining already-spawned futures in [vrest .. s] (up to 8) without forcing past s.
+    let jpm_catch = pb_pm_sth.pc()
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_POP_HANDLER, 0u8, 0u8, 0u8)
+    pb_pm_sth.emit_load_fixnum(7u8, 8i16) // r7 = rem (bounded by lookahead window)
+    let jpm_cancel_lp = pb_pm_sth.pc()
+    pb_pm_sth.emit_load_fixnum(8u8, 0i16)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_LT, 8u8, 8u8, 7u8) // 0 < rem
+    let jpm_rethrow_cap = pb_pm_sth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 8u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 4u8, 0u8)
+    pb_pm_sth.emit_call_host(8u16, pm_ready, 1u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_SEQ, 8u8, 8u8, 0u8) // r8 = c = (seq cur)
+    let jpm_rethrow_nil = pb_pm_sth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 8u8)
+    pb_pm_sth.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 9u8, future_cancel_vid.to_u16())
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_FIRST, 10u8, 8u8, 0u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_CALL, 9u8, 9u8, 1u8) // (future-cancel (first c))
+    let jpm_cancel_next = pb_pm_sth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2u8)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 9u8, 8u8, 2u8) // identical?(c, s)
+    let jpm_rethrow_end = pb_pm_sth.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 9u8)
+    pb_pm_sth.patch_jump(jpm_cancel_next, pb_pm_sth.pc())
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_REST, 4u8, 8u8, 0u8) // cur = (rest c)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_DEC, 7u8, 7u8, 0u8) // rem = rem - 1
+    pb_pm_sth.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jpm_cancel_lp)
+    let jpm_rethrow = pb_pm_sth.pc()
+    pb_pm_sth.patch_jump(jpm_rethrow_cap, jpm_rethrow)
+    pb_pm_sth.patch_jump(jpm_rethrow_nil, jpm_rethrow)
+    pb_pm_sth.patch_jump(jpm_rethrow_end, jpm_rethrow)
+    pb_pm_sth.emit_abc(jolt.vm.bytecode.OP_THROW, 6u8, 0u8, 0u8)
+    pb_pm_sth.handlers.push(jolt.vm.bytecode.HandlerSpec {
+        catch_class: jolt.vm.value.JVal.nil()
+        catch_pc: jpm_catch
+        finally_pc: 0u32
+        exc_reg: 6u16
+        has_catch: true
+        has_finally: false
+    })
+    let pm_sth_pid = pb_pm_sth.finish(mut vm)
+
+    let h_pm_make_lazy = reg_st(mut vm, "make-lazy")
+    let pb_pm_step = ProtoBuilder.new("pmap-step", "__jolt.rt", 5u16)
+    pb_pm_step.add_arity(2u16, false) // r0=vs, r1=fs
+    pb_pm_step.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, pm_sth_pid.to_u16())
+    pb_pm_step.emit_call_host(2u16, h_pm_make_lazy, 1u8)
+    pb_pm_step.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    jolt.vm.var_ns.set_var_root(mut vm.env, pm_step_vid, make_proto_closure(mut vm, pb_pm_step.finish(mut vm)))
+
+    let pb_pmap = ProtoBuilder.new("pmap", "clojure.core", 10u16)
+    // 2-arg: (pmap f coll)
+    pb_pmap.add_arity(2u16, false) // r0=f, r1=coll
+    pb_pmap.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, pm_m1_pid.to_u16()) // spawn1(f)
     pb_pmap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, map_vid.to_u16())
-    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
     pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
-    pb_pmap.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 2u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 2u8) // r2 = rets = (map spawn1 coll)
+    pb_pmap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, drop_vid.to_u16())
+    pb_pmap.emit_load_fixnum(4u8, 8i16)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 2u8) // r3 = (drop 8 rets)
+    pb_pmap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, pm_step_vid.to_u16())
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 3u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 2u8)
+    // variadic: (pmap f c1 & more)
     pb_pmap.add_arity(2u16, true) // r0=f, r1=c1, r2=more
     pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
     pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
-    pb_pmap.emit_call_host(3u16, h_make_cons, 2u8) // (c1 . more)
+    pb_pmap.emit_call_host(3u16, h_make_cons, 2u8) // r3 = (c1 . more)
+    pb_pmap.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 6u8, pm_mm_pid.to_u16()) // r6 = spawnm(f)
     pb_pmap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, apply_vid.to_u16())
     pb_pmap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5u8, map_vid.to_u16())
-    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
     pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 3u8, 0u8)
-    pb_pmap.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 3u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 4u8, 3u8) // r2 = rets = (apply map spawnm c1 more)
+    pb_pmap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, drop_vid.to_u16())
+    pb_pmap.emit_load_fixnum(4u8, 8i16)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 2u8) // r3 = (drop 8 rets)
+    pb_pmap.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, pm_step_vid.to_u16())
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 2u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 3u8, 0u8)
+    pb_pmap.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 2u8)
     let _ = bind_var(mut vm, "clojure.core", "pmap", make_proto_closure(mut vm, pb_pmap.finish(mut vm)))
 
     // Helper: cmp_res_to_int (handles int <0/0/>0 or bool true->-1/false->1)
@@ -9139,14 +9322,14 @@ pub fn dispatch_seq_resumable(
     fn_name: str,
     args: [jolt.vm.value.JVal]
 ) -> Option<jolt.vm.eval.HostStepResult> {
-    if fn_name == "conj" {
+    if fn_name == "conj" || fn_name == "conj-owned" {
         if args.is_empty() { return .Some(.Return(vm.heap.empty_vec_val)) }
         if args.len() == 1 { return .Some(.Return(args[0])) }
         let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() - 1)
         for i in 1..args.len() { items.push(args[i]) }
         return .Some(step_conj_resumable(mut vm, mut rt, args[0], items, 0u64))
     }
-    if fn_name == "assoc" {
+    if fn_name == "assoc" || fn_name == "assoc-owned" {
         if args.len() < 3 || ((args.len() - 1) % 2) != 0 {
             return .Some(.Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "assoc expects coll and key/val pairs")))
         }

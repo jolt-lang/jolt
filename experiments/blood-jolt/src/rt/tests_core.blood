@@ -1875,9 +1875,24 @@ test "jolt_rt_phase6b2a_staples_and_stdlibs" {
 
     // ref, agent, tap>
     let rf = core(mut vm, mut rt, "ref", [fx(10)])
-    let _ = core(mut vm, mut rt, "ref-set", [rf, fx(20)])
-    assert core(mut vm, mut rt, "deref", [rf]) == fx(20)
-    let _ = core(mut vm, mut rt, "alter", [rf, inc_fn])
+    let _ = call_err(mut vm, mut rt, "clojure.core", "ref-set", [rf, fx(20)])
+    let _ = call_err(mut vm, mut rt, "clojure.core", "alter", [rf, inc_fn])
+    let _ = call_err(mut vm, mut rt, "clojure.core", "commute", [rf, inc_fn])
+    let _ = call_err(mut vm, mut rt, "clojure.core", "ensure", [rf])
+    let pb_ref_tx = jolt.rt.seq_transduce.ProtoBuilder.new("ref-tx", "test", 5u16)
+    pb_ref_tx.add_arity(0u16, false)
+    let rset_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "ref-set") ?? 0u32
+    let alt_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "alter") ?? 0u32
+    pb_ref_tx.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, rset_vid.to_u16())
+    pb_ref_tx.emit_load_const(2u8, rf)
+    pb_ref_tx.emit_load_fixnum(3u8, 20i16)
+    pb_ref_tx.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 1u8, 2u8)
+    pb_ref_tx.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, alt_vid.to_u16())
+    pb_ref_tx.emit_load_const(2u8, rf)
+    pb_ref_tx.emit_load_const(3u8, inc_fn)
+    pb_ref_tx.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 1u8, 2u8)
+    let ref_tx_fn = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_ref_tx.finish(mut vm))
+    assert core(mut vm, mut rt, "dosync*", [ref_tx_fn]) == fx(21)
     assert core(mut vm, mut rt, "deref", [rf]) == fx(21)
     let ag = core(mut vm, mut rt, "agent", [fx(5)])
     let _ = core(mut vm, mut rt, "send", [ag, inc_fn])

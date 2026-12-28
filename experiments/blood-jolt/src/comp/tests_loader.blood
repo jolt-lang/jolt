@@ -911,6 +911,19 @@ test "jolt_comp_loader_directives_as_refer_rename_exclude_reload_and_builtins" {
 // Test 6: Persistent JBC1 cache (cold, warm, macro thaw, invalidate, corrupt)
 // ============================================================================
 
+priv fn check_literal_flags(vm: jolt.vm.eval.Vm) -> Result<(), str> {
+    let .Some(v) = get_var_root(vm, "c.main", "literal") else { return .Err("missing literal") }
+    let a = jolt.vm.ops.vec_nth(vm.heap, v, 0u32).ok() ?? jolt.vm.value.JVal.nil()
+    let b = jolt.vm.ops.vec_nth(vm.heap, v, 1u32).ok() ?? jolt.vm.value.JVal.nil()
+    // The outer vector is constructed at run time. Its two children are constants.
+    for val in [a, b] {
+        if !val.is_obj() || (vm.heap.objs[val.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_IMMUTABLE) == 0u8 {
+            return .Err("mutable constant after c.main load")
+        }
+    }
+    .Ok(())
+}
+
 priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let src = pjoin(base, "src")
     let app = pjoin(src, "c")
@@ -945,6 +958,7 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
         """
         (ns c.main (:require [c.mid :as m]))
         (def result (+ m/val 1))
+        (def literal [[1] {:k 2}])
         """
     )
 
@@ -977,6 +991,9 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
     if l2.stats.cache_hits != 4 || l2.stats.cache_misses != 0 {
         return .Err("expected warm hits=4 misses=0, got hits=${l2.stats.cache_hits} misses=${l2.stats.cache_misses}")
     }
+    // Both fresh and restored prototypes preserve nested constant flags.
+    check_literal_flags(vm1)?
+    check_literal_flags(vm2)?
     let check_names: [str] = ["c.boot", "c.mac", "c.mid", "c.main"]
     for nm in check_names {
         match l2.parsed.get_view(nm) {

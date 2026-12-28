@@ -570,7 +570,26 @@ pub fn StringPool.new() -> StringPool {
     }
 }
 
-pub fn alloc_string(mut pool: StringPool, s: str) -> jolt.vm.value.JVal {
+pub fn alloc_string_bump(mut pool: StringPool, s: str, gen_floor: u32) -> jolt.vm.value.JVal {
+    let (java_hash, cp_len) = hash_and_cp_len(s)
+    let heq = hash_int(java_hash)
+    let next_id = pool.entries.len().to_u32()
+    assert next_id != jolt.vm.value.NO_ID
+    pool.entries.push(StringEntry {
+        alive: true
+        gen: gen_floor
+        text: s.clone()
+        cp_len
+        java_hash
+        hasheq: heq
+    })
+    bit_set(mut pool.alive_bits, next_id.to_u64())
+    pool.live_count += 1
+    pool.alloc_bytes_since_gc += 48u64 + s.len()
+    jolt.vm.value.JVal.string_id(next_id)
+}
+
+pub fn alloc_string_with_floor(mut pool: StringPool, s: str, min_gen: u32) -> jolt.vm.value.JVal {
     let (java_hash, cp_len) = hash_and_cp_len(s)
     let heq = hash_int(java_hash)
     let entry_id = if !pool.free_ids.is_empty() {
@@ -581,9 +600,10 @@ pub fn alloc_string(mut pool: StringPool, s: str) -> jolt.vm.value.JVal {
             pool.tx_reused_ids.push(reused)
         }
         let prev_gen = pool.entries[reused.to_u64()].gen
+        let next_gen = if prev_gen < min_gen { min_gen } else { prev_gen }
         pool.entries[reused.to_u64()] = StringEntry {
             alive: true
-            gen: prev_gen
+            gen: next_gen
             text: s.clone()
             cp_len
             java_hash
@@ -595,7 +615,7 @@ pub fn alloc_string(mut pool: StringPool, s: str) -> jolt.vm.value.JVal {
         assert next_id != jolt.vm.value.NO_ID
         pool.entries.push(StringEntry {
             alive: true
-            gen: 0
+            gen: min_gen
             text: s.clone()
             cp_len
             java_hash
@@ -607,6 +627,10 @@ pub fn alloc_string(mut pool: StringPool, s: str) -> jolt.vm.value.JVal {
     pool.live_count += 1
     pool.alloc_bytes_since_gc += 48u64 + s.len()
     jolt.vm.value.JVal.string_id(entry_id)
+}
+
+pub fn alloc_string(mut pool: StringPool, s: str) -> jolt.vm.value.JVal {
+    alloc_string_with_floor(mut pool, s, 0u32)
 }
 
 pub fn get_str_view(pool: StringPool, id: u32) -> view str {

@@ -1,0 +1,1165 @@
+namespace jolt.vm.arena
+
+// Layer 2: Thin Opt-In Request Arena (`jolt.arena/with-arena`, `with-arena-stats`,
+// `jolt.fibers/spawn {:arena true} f`) + Layer 1 Task-Local Scratch Arena Engine.
+//
+// Invariants (reconciled with Astra Review C6, C7, H4, H6, M3):
+//   - Per-fiber LIFO `ArenaFrame` stack; interleaved fibers, parks, yields, GC, or
+//     continuation captures (`call/cc` one-shot or multi-shot) automatically commit
+//     enclosing arenas (clearing `SLOT_FLAG_ARENA` with zero copying) so NO fiber can
+//     ever observe a dangling `JVal` (C6, H4).
+//   - Outer-store write barrier (`arena_guard_store`) guarantees no arena-allocated
+//     object can escape into an outer mutable container without surviving disposal.
+//   - Two-phase selective escape promotion detaches ONLY the reachable escaped subgraph
+//     via `std.mem.replace(..., .Free)` (O(1) Blood `Vec`/`str` buffer ownership move —
+//     zero byte copies for large Strings/Vectors/HAMTs!), bulk-truncates the dead suffix
+//     across all 5 pools, bumps `arena_gen_floor += 1` (eliminating WeakReference /
+//     `jvm_val_ids` ABA hazards, M3!), bumps `mirror_gen += 1` (clearing stale Sparkplug
+//     `obj_fast` entries beyond `heap.objs.len()`, H6!), and packs the small promoted
+//     delta cleanly at `[mark..mark+K)` (preserving nested arenas, cycles, DAG sharing,
+//     `canonical_hashes`, and `jvm_val_ids`!).
+
+@derive(Copy, Eq, Show)
+pub struct ArenaExitSummary {
+    pub alloc_objs: u64
+    pub alloc_bytes: u64
+    pub promoted_objs: u64
+    pub promoted_bytes: u64
+    pub discarded_objs: u64
+    pub discarded_bytes: u64
+    pub discard_ns: u64
+    pub committed: bool
+}
+
+pub fn arena_enter_id(mut heap: jolt.vm.heap.Heap, owner_fiber_id: u64) -> u64 {
+    if heap.arena_depth > 0u32 && heap.arena_owner_fiber != owner_fiber_id {
+        arena_commit_all(mut heap)
+    }
+    let arena_id = heap.next_arena_id
+    heap.next_arena_id += 1u64
+    let frame = jolt.vm.heap.ArenaFrame {
+        touched_objs_mark: heap.arena_touched_objs.len()
+        touched_strs_mark: heap.arena_touched_strs.len()
+        dirty_objs_mark: heap.dirty_objs.len()
+        dirty_outer_mark: heap.arena_dirty_outer.len()
+        arena_id
+        obj_mark: heap.objs.len()
+        str_mark: heap.intern.strings.entries.len()
+        vec_mark: heap.vec_nodes.len()
+        hamt_mark: heap.hamt_nodes.len()
+        btree_mark: heap.btree_nodes.len()
+        alloc_bytes_mark: heap.alloc_bytes_since_gc
+        str_alloc_bytes_mark: heap.intern.strings.alloc_bytes_since_gc
+        owner_fiber_id
+        committed: false
+        has_external_alloc: false
+        start_ns: std.perf.now_ns()
+    }
+    heap.arena_frames.push(frame)
+    heap.arena_depth += 1u32
+    heap.arena_owner_fiber = owner_fiber_id
+    heap.arena_stats.arenas_entered += 1u64
+    arena_id
+}
+
+pub fn arena_enter(mut heap: jolt.vm.heap.Heap, owner_fiber_id: u64) {
+    let _ = arena_enter_id(mut heap, owner_fiber_id)
+}
+
+pub fn arena_commit_all(mut heap: jolt.vm.heap.Heap) {
+    if heap.arena_depth == 0u32 {
+        return
+    }
+    let min_obj = heap.objs.len()
+    let min_vec = heap.vec_nodes.len()
+    let min_hamt = heap.hamt_nodes.len()
+    let min_btree = heap.btree_nodes.len()
+    for i in 0..heap.arena_frames.len() {
+        let f = heap.arena_frames[i]
+        if !f.committed {
+            if f.obj_mark < min_obj { min_obj = f.obj_mark }
+            if f.vec_mark < min_vec { min_vec = f.vec_mark }
+            if f.hamt_mark < min_hamt { min_hamt = f.hamt_mark }
+            if f.btree_mark < min_btree { min_btree = f.btree_mark }
+            heap.arena_frames[i].committed = true
+        }
+    }
+    let clear_mask = jolt.vm.heap.SLOT_FLAG_ARENA ^ 0xffu8
+    let oi = min_obj
+    while oi < heap.objs.len() {
+        heap.objs[oi].flags = heap.objs[oi].flags & clear_mask
+        oi += 1u64
+    }
+    let vi = min_vec
+    while vi < heap.vec_nodes.len() {
+        heap.vec_nodes[vi].flags = heap.vec_nodes[vi].flags & clear_mask
+        vi += 1u64
+    }
+    let hi = min_hamt
+    while hi < heap.hamt_nodes.len() {
+        heap.hamt_nodes[hi].flags = heap.hamt_nodes[hi].flags & clear_mask
+        hi += 1u64
+    }
+    let bi = min_btree
+    while bi < heap.btree_nodes.len() {
+        heap.btree_nodes[bi].flags = heap.btree_nodes[bi].flags & clear_mask
+        bi += 1u64
+    }
+    heap.arena_touched_objs.clear()
+    heap.arena_touched_strs.clear()
+    heap.arena_dirty_outer.clear()
+    heap.arena_depth = 0u32
+    heap.arena_stats.arenas_committed += 1u64
+}
+
+// Write barrier while `arena_depth > 0`: if storing an arena-allocated value into an
+// outer (non-arena) mutable container, commit enclosing arenas covering `val` so
+// `val` survives arena exit with zero dangling references.
+// Checks all uncommitted frames so nested arenas cannot leak into outer containers.
+// Immediate values and outer values incur near-zero overhead and never commit!
+pub fn arena_guard_store(mut heap: jolt.vm.heap.Heap, target_oid: Option<u32>, val: jolt.vm.value.JVal) {
+    if heap.arena_depth == 0u32 || heap.arena_frames.is_empty() {
+        return
+    }
+    if !val.is_obj() && !val.is_string() {
+        return
+    }
+    let is_obj = val.is_obj()
+    let val_u = if is_obj { val.as_obj_id().to_u64() } else { val.as_string_id().to_u64() }
+    for f in heap.arena_frames {
+        if f.committed {
+            continue
+        }
+        let val_in_frame = if is_obj { val_u >= f.obj_mark } else { val_u >= f.str_mark }
+        if !val_in_frame {
+            continue
+        }
+        let target_is_outer = match target_oid {
+            .None => true
+            .Some(toid) => toid.to_u64() < f.obj_mark
+        }
+        if target_is_outer {
+            arena_commit_all(mut heap)
+            return
+        }
+    }
+}
+
+// Guard mutating an outer transient while inside an active arena (Astra C4):
+// transient updates may allocate trie nodes in the arena even when inserting immediate values.
+pub fn arena_guard_outer_transient(mut heap: jolt.vm.heap.Heap, target_oid: u32) {
+    if heap.arena_depth == 0u32 || heap.arena_frames.is_empty() {
+        return
+    }
+    let tu = target_oid.to_u64()
+    for f in heap.arena_frames {
+        if !f.committed && tu < f.obj_mark {
+            arena_commit_all(mut heap)
+            return
+        }
+    }
+}
+
+// Commit active arena if a different fiber is about to run (Astra C7).
+pub fn arena_commit_if_fiber_mismatch(mut heap: jolt.vm.heap.Heap, fiber_id: u64) {
+    if heap.arena_depth > 0u32 && !heap.arena_frames.is_empty() {
+        let top = heap.arena_frames.len() - 1
+        if heap.arena_frames[top].owner_fiber_id != fiber_id {
+            arena_commit_all(mut heap)
+        }
+    }
+}
+
+priv struct DetachedObj {
+    pub old_id: u32
+    pub old_gen: u32
+    pub flags: u8
+    pub obj: jolt.vm.heap.HeapObj
+    pub canon_hash: Option<i32>
+    pub jvm_id: Option<jolt.vm.heap.JvmValIdentity>
+    pub shared_id: Option<u64>
+}
+
+priv struct DetachedStr {
+    pub old_id: u32
+    pub entry: jolt.vm.intern.StringEntry
+    pub canon_hash: Option<i32>
+    pub shared_str_id: Option<u64>
+}
+
+priv struct DetachedVecNode {
+    pub old_id: u32
+    pub flags: u8
+    pub edit_id: u64
+    pub kind: jolt.vm.heap.VecNodeKind
+}
+
+priv struct DetachedHamtNode {
+    pub old_id: u32
+    pub flags: u8
+    pub edit_id: u64
+    pub kind: jolt.vm.heap.HamtNodeKind
+}
+
+priv struct DetachedBTreeNode {
+    pub old_id: u32
+    pub flags: u8
+    pub kind: jolt.vm.heap.BTreeNodeKind
+}
+
+priv struct PromoteState {
+    pub obj_mark: u64
+    pub str_mark: u64
+    pub vec_mark: u64
+    pub hamt_mark: u64
+    pub btree_mark: u64
+    pub obj_map: Map<u32, u32>
+    pub str_map: Map<u32, u32>
+    pub vec_map: Map<u32, u32>
+    pub hamt_map: Map<u32, u32>
+    pub btree_map: Map<u32, u32>
+    pub objs: Vec<DetachedObj>
+    pub strs: Vec<DetachedStr>
+    pub vecs: Vec<DetachedVecNode>
+    pub hamts: Vec<DetachedHamtNode>
+    pub btrees: Vec<DetachedBTreeNode>
+    pub obj_wl: Vec<u64>
+    pub vec_wl: Vec<u64>
+    pub hamt_wl: Vec<u64>
+    pub btree_wl: Vec<u64>
+    pub promoted_obj_bytes: u64
+    pub promoted_str_bytes: u64
+}
+
+priv fn obj_is_identity_hashed(obj: jolt.vm.heap.HeapObj) -> bool {
+    match obj {
+        .Free
+        | .Long64(_)
+        | .RawDouble { .. }
+        | .BigInt(_)
+        | .Ratio { .. }
+        | .BigDecimal { .. }
+        | .Symbol { .. }
+        | .EmptyList { .. }
+        | .List { .. }
+        | .Cons { .. }
+        | .Vector { .. }
+        | .SubVec { .. }
+        | .ArrayMap { .. }
+        | .HashMap { .. }
+        | .MapEntry { .. }
+        | .SortedMap { .. }
+        | .HashSet { .. }
+        | .SortedSet { .. }
+        | .BTreeSeq { .. }
+        | .VecSeq { .. }
+        | .Queue { .. }
+        | .LazySeq { .. }
+        | .LongRange { .. }
+        | .Range { .. }
+        | .ChunkedSeq { .. }
+        | .StringSeq { .. }
+        | .RecordInstance { .. } => false
+        _ => true
+    }
+}
+
+priv fn promote_visit_val(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if v.is_obj() {
+        let oid = v.as_obj_id()
+        let ou = oid.to_u64()
+        if ou < st.obj_mark || ou >= heap.objs.len() {
+            return v
+        }
+        if st.obj_map.get_view(oid) is .Some(mapped) {
+            return jolt.vm.value.JVal.obj_id(mapped.to_owned())
+        }
+        let idx = st.objs.len()
+        let new_id = (st.obj_mark + idx).to_u32()
+        st.obj_map.insert(oid, new_id)
+        let old_gen = heap.objs[ou].gen
+        let old_flags = heap.objs[ou].flags
+        let gk = jolt.vm.heap.heap_obj_gen_key(oid, old_gen)
+        let canon_hash: Option<i32> = if !heap.canonical_hashes.is_empty() { heap.canonical_hashes.remove(gk) } else { .None }
+        if canon_hash.is_none() && new_id != oid && obj_is_identity_hashed(heap.objs[ou].obj) {
+            canon_hash = .Some(jolt.vm.ops.identity_hash_for_oid(oid))
+        }
+        let jvm_id: Option<jolt.vm.heap.JvmValIdentity> = if !heap.jvm_val_ids.is_empty() { heap.jvm_val_ids.remove(gk) } else { .None }
+        let shared_id: Option<u64> = if !heap.local_to_shared.is_empty() { heap.local_to_shared.remove(gk) } else { .None }
+        // O(1) ownership move of `HeapObj` (moves Blood Vec/Box/str buffers without copying bytes!).
+        let moved_obj = std.mem.replace(mut heap.objs[ou].obj, .Free)
+        st.objs.push(DetachedObj {
+            old_id: oid
+            old_gen
+            flags: old_flags
+            obj: move moved_obj
+            canon_hash
+            jvm_id: move jvm_id
+            shared_id
+        })
+        st.obj_wl.push(idx)
+        st.promoted_obj_bytes += 64u64
+        return jolt.vm.value.JVal.obj_id(new_id)
+    }
+    if v.is_string() {
+        let sid = v.as_string_id()
+        let su = sid.to_u64()
+        if su < st.str_mark || su >= heap.intern.strings.entries.len() {
+            return v
+        }
+        if st.str_map.get_view(sid) is .Some(mapped) {
+            return jolt.vm.value.JVal.string_id(mapped.to_owned())
+        }
+        let idx = st.strs.len()
+        let new_id = (st.str_mark + idx).to_u32()
+        st.str_map.insert(sid, new_id)
+        let old_sgen = heap.intern.strings.entries[su].gen
+        let shared_str_id: Option<u64> = if !heap.local_str_to_shared.is_empty() {
+            heap.local_str_to_shared.remove(jolt.vm.heap.heap_str_gen_key(sid, old_sgen))
+        } else {
+            .None
+        }
+        // O(1) move of StringEntry text buffer without byte copy!
+        let moved_text = std.mem.take(mut heap.intern.strings.entries[su].text)
+        let slen = moved_text.len()
+        let e = jolt.vm.intern.StringEntry {
+            alive: true
+            gen: old_sgen
+            text: move moved_text
+            cp_len: heap.intern.strings.entries[su].cp_len
+            java_hash: heap.intern.strings.entries[su].java_hash
+            hasheq: heap.intern.strings.entries[su].hasheq
+        }
+        let canon_hash = heap.canonical_str_hashes.remove(jolt.vm.heap.heap_str_gen_key(sid, old_sgen))
+        st.strs.push(DetachedStr { old_id: sid, entry: move e, shared_str_id, canon_hash })
+        st.promoted_str_bytes += 48u64 + slen
+        return jolt.vm.value.JVal.string_id(new_id)
+    }
+    v
+}
+
+priv fn promote_visit_vec_node(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, nid: u32) -> u32 {
+    if nid == jolt.vm.value.NO_ID { return nid }
+    let nu = nid.to_u64()
+    if nu < st.vec_mark || nu >= heap.vec_nodes.len() { return nid }
+    if st.vec_map.get_view(nid) is .Some(mapped) { return mapped.to_owned() }
+    let idx = st.vecs.len()
+    let new_id = (st.vec_mark + idx).to_u32()
+    st.vec_map.insert(nid, new_id)
+    let moved_kind = std.mem.replace(mut heap.vec_nodes[nu].kind, .Free)
+    st.vecs.push(DetachedVecNode {
+        old_id: nid
+        flags: heap.vec_nodes[nu].flags
+        edit_id: heap.vec_nodes[nu].edit_id
+        kind: move moved_kind
+    })
+    st.vec_wl.push(idx)
+    st.promoted_obj_bytes += 72u64
+    new_id
+}
+
+priv fn promote_visit_hamt_node(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, nid: u32) -> u32 {
+    if nid == jolt.vm.value.NO_ID { return nid }
+    let nu = nid.to_u64()
+    if nu < st.hamt_mark || nu >= heap.hamt_nodes.len() { return nid }
+    if st.hamt_map.get_view(nid) is .Some(mapped) { return mapped.to_owned() }
+    let idx = st.hamts.len()
+    let new_id = (st.hamt_mark + idx).to_u32()
+    st.hamt_map.insert(nid, new_id)
+    let moved_kind = std.mem.replace(mut heap.hamt_nodes[nu].kind, .Free)
+    st.hamts.push(DetachedHamtNode {
+        old_id: nid
+        flags: heap.hamt_nodes[nu].flags
+        edit_id: heap.hamt_nodes[nu].edit_id
+        kind: move moved_kind
+    })
+    st.hamt_wl.push(idx)
+    st.promoted_obj_bytes += 80u64
+    new_id
+}
+
+priv fn promote_visit_btree_node(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, nid: u32) -> u32 {
+    if nid == jolt.vm.value.NO_ID { return nid }
+    let nu = nid.to_u64()
+    if nu < st.btree_mark || nu >= heap.btree_nodes.len() { return nid }
+    if st.btree_map.get_view(nid) is .Some(mapped) { return mapped.to_owned() }
+    let idx = st.btrees.len()
+    let new_id = (st.btree_mark + idx).to_u32()
+    st.btree_map.insert(nid, new_id)
+    let moved_kind = std.mem.replace(mut heap.btree_nodes[nu].kind, .Free)
+    st.btrees.push(DetachedBTreeNode {
+        old_id: nid
+        flags: heap.btree_nodes[nu].flags
+        kind: move moved_kind
+    })
+    st.btree_wl.push(idx)
+    st.promoted_obj_bytes += 64u64
+    new_id
+}
+
+priv fn rewrite_val_vec(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, move vs: Vec<jolt.vm.value.JVal>) -> Vec<jolt.vm.value.JVal> {
+    for i in 0..vs.len() {
+        vs[i] = promote_visit_val(mut st, mut heap, vs[i])
+    }
+    move vs
+}
+
+priv fn rewrite_detached_obj(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, idx: u64) {
+    let cur = std.mem.replace(mut st.objs[idx].obj, .Free)
+    let next_obj: jolt.vm.heap.HeapObj = match move cur {
+        .Ratio { num, den } => .Ratio {
+            num: promote_visit_val(mut st, mut heap, num)
+            den: promote_visit_val(mut st, mut heap, den)
+        }
+        .BigDecimal { unscaled, scale } => .BigDecimal {
+            unscaled: promote_visit_val(mut st, mut heap, unscaled)
+            scale
+        }
+        .Symbol { spelling_id, meta } => .Symbol {
+            spelling_id
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .EmptyList { meta } => .EmptyList { meta: promote_visit_val(mut st, mut heap, meta) }
+        .List { first, rest, count, meta, hash_cache, has_hash } => .List {
+            first: promote_visit_val(mut st, mut heap, first)
+            rest: promote_visit_val(mut st, mut heap, rest)
+            count
+            meta: promote_visit_val(mut st, mut heap, meta)
+            hash_cache
+            has_hash
+        }
+        .Cons { first, more, meta } => .Cons {
+            first: promote_visit_val(mut st, mut heap, first)
+            more: promote_visit_val(mut st, mut heap, more)
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .Vector { tail, meta, count, root, hash_cache, shift, has_hash } => .Vector {
+            tail: rewrite_val_vec(mut st, mut heap, move tail)
+            meta: promote_visit_val(mut st, mut heap, meta)
+            count
+            root: promote_visit_vec_node(mut st, mut heap, root)
+            hash_cache
+            shift
+            has_hash
+        }
+        .SubVec { vec_val, start, end, meta } => .SubVec {
+            vec_val: promote_visit_val(mut st, mut heap, vec_val)
+            start
+            end
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .TransientVector { tail, edit_id, count, root, shift, persisted } => .TransientVector {
+            tail: rewrite_val_vec(mut st, mut heap, move tail)
+            edit_id
+            count
+            root: promote_visit_vec_node(mut st, mut heap, root)
+            shift
+            persisted
+        }
+        .ArrayMap { entries, meta, hash_cache, has_hash } => {
+            for i in 0..entries.len() {
+                let k = promote_visit_val(mut st, mut heap, entries[i].0)
+                let v = promote_visit_val(mut st, mut heap, entries[i].1)
+                entries[i] = (k, v)
+            }
+            .ArrayMap {
+                entries: move entries
+                meta: promote_visit_val(mut st, mut heap, meta)
+                hash_cache
+                has_hash
+            }
+        }
+        .HashMap { count, root, has_null, null_val, meta, hash_cache, has_hash } => .HashMap {
+            count
+            root: promote_visit_hamt_node(mut st, mut heap, root)
+            has_null
+            null_val: if has_null { promote_visit_val(mut st, mut heap, null_val) } else { null_val }
+            meta: promote_visit_val(mut st, mut heap, meta)
+            hash_cache
+            has_hash
+        }
+        .TransientMap { edit_id, persisted, count, root, has_null, null_val } => .TransientMap {
+            edit_id
+            persisted
+            count
+            root: promote_visit_hamt_node(mut st, mut heap, root)
+            has_null
+            null_val: if has_null { promote_visit_val(mut st, mut heap, null_val) } else { null_val }
+        }
+        .MapEntry { key, val } => .MapEntry {
+            key: promote_visit_val(mut st, mut heap, key)
+            val: promote_visit_val(mut st, mut heap, val)
+        }
+        .SortedMap { comparator, root, count, meta, hash_cache, has_hash } => .SortedMap {
+            comparator: promote_visit_val(mut st, mut heap, comparator)
+            root: promote_visit_btree_node(mut st, mut heap, root)
+            count
+            meta: promote_visit_val(mut st, mut heap, meta)
+            hash_cache
+            has_hash
+        }
+        .HashSet { map_val, meta } => .HashSet {
+            map_val: promote_visit_val(mut st, mut heap, map_val)
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .TransientSet { tmap_val, persisted } => .TransientSet {
+            tmap_val: promote_visit_val(mut st, mut heap, tmap_val)
+            persisted
+        }
+        .SortedSet { smap_val, meta, hash_cache, has_hash } => .SortedSet {
+            smap_val: promote_visit_val(mut st, mut heap, smap_val)
+            meta: promote_visit_val(mut st, mut heap, meta)
+            hash_cache
+            has_hash
+        }
+        .BTreeSeq { stack, ascending, mode, meta } => {
+            for i in 0..stack.len() {
+                let nb = promote_visit_btree_node(mut st, mut heap, stack[i].0)
+                stack[i] = (nb, stack[i].1)
+            }
+            .BTreeSeq {
+                stack: move stack
+                ascending
+                mode
+                meta: promote_visit_val(mut st, mut heap, meta)
+            }
+        }
+        .VecSeq { vec_val, idx: vidx, end, rev, meta } => .VecSeq {
+            vec_val: promote_visit_val(mut st, mut heap, vec_val)
+            idx: vidx
+            end
+            rev
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .Queue { front, rear, count, meta, hash_cache, has_hash } => .Queue {
+            front: promote_visit_val(mut st, mut heap, front)
+            rear: promote_visit_val(mut st, mut heap, rear)
+            count
+            meta: promote_visit_val(mut st, mut heap, meta)
+            hash_cache
+            has_hash
+        }
+        .LazySeq { thunk, seq_val, realized, meta } => .LazySeq {
+            thunk: promote_visit_val(mut st, mut heap, thunk)
+            seq_val: promote_visit_val(mut st, mut heap, seq_val)
+            realized
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .LongRange { cur: rcur, end, step, meta } => .LongRange {
+            cur: rcur
+            end
+            step
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .Range { start, end, step, meta } => .Range {
+            start: promote_visit_val(mut st, mut heap, start)
+            end: promote_visit_val(mut st, mut heap, end)
+            step: promote_visit_val(mut st, mut heap, step)
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .ChunkedSeq { chunk, offset, more, meta } => .ChunkedSeq {
+            chunk: rewrite_val_vec(mut st, mut heap, move chunk)
+            offset
+            more: promote_visit_val(mut st, mut heap, more)
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .ArrayChunk { items, off, end } => .ArrayChunk {
+            items: rewrite_val_vec(mut st, mut heap, move items)
+            off
+            end
+        }
+        .StringSeq { str_val, idx: sidx } => .StringSeq {
+            str_val: promote_visit_val(mut st, mut heap, str_val)
+            idx: sidx
+        }
+        .Reduced(v) => .Reduced(promote_visit_val(mut st, mut heap, v))
+        .Closure { proto_id, upvalues, meta } => .Closure {
+            proto_id
+            upvalues: rewrite_val_vec(mut st, mut heap, move upvalues)
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .MutCell { val } => .MutCell { val: promote_visit_val(mut st, mut heap, val) }
+        .BindingCell { val, owner_id } => .BindingCell {
+            val: promote_visit_val(mut st, mut heap, val)
+            owner_id
+        }
+        .BindingFrame { owner_id, parent, entries } => {
+            let np = promote_visit_val(mut st, mut heap, parent)
+            for i in 0..entries.len() {
+                if entries[i].1 != jolt.vm.value.NO_ID {
+                    let nv = promote_visit_val(mut st, mut heap, jolt.vm.value.JVal.obj_id(entries[i].1))
+                    entries[i] = (entries[i].0, nv.as_obj_id())
+                }
+            }
+            .BindingFrame { owner_id, parent: np, entries: move entries }
+        }
+        .Atom { val, meta, validator, watches } => .Atom {
+            val: promote_visit_val(mut st, mut heap, val)
+            meta: promote_visit_val(mut st, mut heap, meta)
+            validator: promote_visit_val(mut st, mut heap, validator)
+            watches: promote_visit_val(mut st, mut heap, watches)
+        }
+        .Volatile { val } => .Volatile { val: promote_visit_val(mut st, mut heap, val) }
+        .Delay { fn_val, val, err, realized } => .Delay {
+            fn_val: promote_visit_val(mut st, mut heap, fn_val)
+            val: promote_visit_val(mut st, mut heap, val)
+            err: promote_visit_val(mut st, mut heap, err)
+            realized
+        }
+        .Promise { val, realized, waiters } => .Promise {
+            val: promote_visit_val(mut st, mut heap, val)
+            realized
+            waiters: move waiters
+        }
+        .Future(fb) => {
+            let fd = fb.take()
+            fd.val = promote_visit_val(mut st, mut heap, fd.val)
+            fd.err = promote_visit_val(mut st, mut heap, fd.err)
+            .Future(std.Box.new(move fd))
+        }
+        .Protocol(pb) => {
+            let pd = pb.take()
+            let new_impls: Map<u32, Vec<jolt.vm.value.JVal>> = Map.new()
+            let keys: Vec<u32> = []
+            for k in pd.impls.keys_view() { keys.push(k) }
+            for k in keys {
+                if pd.impls.remove(k) is .Some(vs) {
+                    new_impls.insert(k, rewrite_val_vec(mut st, mut heap, move vs))
+                }
+            }
+            pd.impls = move new_impls
+            .Protocol(std.Box.new(move pd))
+        }
+        .Multimethod(mb) => {
+            let md = mb.take()
+            md.dispatch_fn = promote_visit_val(mut st, mut heap, md.dispatch_fn)
+            md.default_val = promote_visit_val(mut st, mut heap, md.default_val)
+            md.hierarchy_var = promote_visit_val(mut st, mut heap, md.hierarchy_var)
+            md.method_table = promote_visit_val(mut st, mut heap, md.method_table)
+            md.prefer_table = promote_visit_val(mut st, mut heap, md.prefer_table)
+            .Multimethod(std.Box.new(move md))
+        }
+        .RecordInstance { type_id, fields, ext_map, meta } => .RecordInstance {
+            type_id
+            fields: rewrite_val_vec(mut st, mut heap, move fields)
+            ext_map: promote_visit_val(mut st, mut heap, ext_map)
+            meta: promote_visit_val(mut st, mut heap, meta)
+        }
+        .DeftypeInstance { type_id, fields } => .DeftypeInstance {
+            type_id
+            fields: rewrite_val_vec(mut st, mut heap, move fields)
+        }
+        .Throwable { class_id, message, data, cause, stack_trace } => .Throwable {
+            class_id
+            message: promote_visit_val(mut st, mut heap, message)
+            data: promote_visit_val(mut st, mut heap, data)
+            cause: promote_visit_val(mut st, mut heap, cause)
+            stack_trace: promote_visit_val(mut st, mut heap, stack_trace)
+        }
+        .SchemePair { car, cdr } => .SchemePair {
+            car: promote_visit_val(mut st, mut heap, car)
+            cdr: promote_visit_val(mut st, mut heap, cdr)
+        }
+        .SchemeVec { items } => .SchemeVec { items: rewrite_val_vec(mut st, mut heap, move items) }
+        other => move other
+    }
+    st.objs[idx].obj = move next_obj
+}
+
+priv fn rewrite_detached_vec_node(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, idx: u64) {
+    let cur = std.mem.replace(mut st.vecs[idx].kind, .Free)
+    st.vecs[idx].kind = match move cur {
+        .Free => .Free
+        .Internal { children } => {
+            for i in 0..children.len() {
+                children[i] = promote_visit_vec_node(mut st, mut heap, children[i])
+            }
+            .Internal { children: move children }
+        }
+        .RrbBranch { sizes, children } => {
+            for i in 0..children.len() {
+                children[i] = promote_visit_vec_node(mut st, mut heap, children[i])
+            }
+            .RrbBranch { sizes: move sizes, children: move children }
+        }
+        .Leaf { items } => .Leaf { items: rewrite_val_vec(mut st, mut heap, move items) }
+    }
+}
+
+priv fn rewrite_detached_hamt_node(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, idx: u64) {
+    let cur = std.mem.replace(mut st.hamts[idx].kind, .Free)
+    st.hamts[idx].kind = match move cur {
+        .Free => .Free
+        .Bitmap { bitmap, entries } => {
+            for i in 0..entries.len() {
+                entries[i] = match entries[i] {
+                    .Kv { key, val } => .Kv {
+                        key: promote_visit_val(mut st, mut heap, key)
+                        val: promote_visit_val(mut st, mut heap, val)
+                    }
+                    .SubNode { node_id } => .SubNode {
+                        node_id: promote_visit_hamt_node(mut st, mut heap, node_id)
+                    }
+                }
+            }
+            .Bitmap { bitmap, entries: move entries }
+        }
+        .Collision { hash, keys, vals } => .Collision {
+            hash
+            keys: rewrite_val_vec(mut st, mut heap, move keys)
+            vals: rewrite_val_vec(mut st, mut heap, move vals)
+        }
+    }
+}
+
+priv fn rewrite_detached_btree_node(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, idx: u64) {
+    let cur = std.mem.replace(mut st.btrees[idx].kind, .Free)
+    st.btrees[idx].kind = match move cur {
+        .Free => .Free
+        .Leaf { keys, vals } => .Leaf {
+            keys: rewrite_val_vec(mut st, mut heap, move keys)
+            vals: rewrite_val_vec(mut st, mut heap, move vals)
+        }
+        .Inner { max_keys, children } => {
+            let mk = rewrite_val_vec(mut st, mut heap, move max_keys)
+            for i in 0..children.len() {
+                children[i] = promote_visit_btree_node(mut st, mut heap, children[i])
+            }
+            .Inner { max_keys: move mk, children: move children }
+        }
+    }
+}
+
+priv fn retire_committed(mut heap: jolt.vm.heap.Heap, expected_id: u64) {
+    for i in 0..heap.arena_frames.len() {
+        if heap.arena_frames[i].arena_id == expected_id && heap.arena_frames[i].committed {
+            for j in (i + 1)..heap.arena_frames.len() {
+                heap.arena_frames[j - 1] = heap.arena_frames[j]
+            }
+            heap.arena_frames.truncate(heap.arena_frames.len() - 1)
+            // Committing already removed the frame from the active depth.
+            return
+        }
+    }
+}
+
+pub fn arena_exit_promote_id(
+    mut heap: jolt.vm.heap.Heap,
+    expected_id: u64,
+    ret_val: jolt.vm.value.JVal
+) -> (jolt.vm.value.JVal, ArenaExitSummary) {
+    if heap.arena_frames.is_empty() || heap.arena_frames[heap.arena_frames.len() - 1].arena_id != expected_id {
+        retire_committed(mut heap, expected_id)
+        let z = ArenaExitSummary {
+            alloc_objs: 0u64, alloc_bytes: 0u64, promoted_objs: 0u64, promoted_bytes: 0u64
+            discarded_objs: 0u64, discarded_bytes: 0u64, discard_ns: 0u64, committed: true
+        }
+        return (ret_val, z)
+    }
+    arena_exit_promote(mut heap, ret_val)
+}
+
+pub fn arena_cleanup_id(mut heap: jolt.vm.heap.Heap, expected_id: u64) {
+    if heap.arena_frames.is_empty() || heap.arena_frames[heap.arena_frames.len() - 1].arena_id != expected_id {
+        retire_committed(mut heap, expected_id)
+        return
+    }
+    arena_commit_all(mut heap)
+    let _ = arena_exit_promote(mut heap, jolt.vm.value.JVal.nil())
+}
+
+pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JVal) -> (jolt.vm.value.JVal, ArenaExitSummary) {
+    if heap.arena_frames.is_empty() {
+        let z = ArenaExitSummary {
+            alloc_objs: 0u64, alloc_bytes: 0u64, promoted_objs: 0u64, promoted_bytes: 0u64
+            discarded_objs: 0u64, discarded_bytes: 0u64, discard_ns: 0u64, committed: true
+        }
+        return (ret_val, z)
+    }
+    let last = heap.arena_frames.len() - 1
+    // Conservatively commit if any external-store object (JvmObj, Channel, Protocol, Multimethod, Future)
+    // was allocated inside this arena so external references stay valid and GC dead-object hooks run (Astra C5).
+    if heap.arena_frames[last].has_external_alloc && !heap.arena_frames[last].committed {
+        arena_commit_all(mut heap)
+    }
+    let frame = heap.arena_frames[last]
+    heap.arena_frames.truncate(last)
+    if heap.arena_depth > 0u32 && !frame.committed {
+        heap.arena_depth -= 1u32
+    }
+
+    let now_obj_bytes = heap.alloc_bytes_since_gc
+    let now_str_bytes = heap.intern.strings.alloc_bytes_since_gc
+    let alloc_obj_bytes = if now_obj_bytes >= frame.alloc_bytes_mark { now_obj_bytes - frame.alloc_bytes_mark } else { 0u64 }
+    let alloc_str_bytes = if now_str_bytes >= frame.str_alloc_bytes_mark { now_str_bytes - frame.str_alloc_bytes_mark } else { 0u64 }
+    let alloc_bytes = alloc_obj_bytes + alloc_str_bytes
+
+    if frame.committed {
+        let sum = ArenaExitSummary {
+            alloc_objs: 0u64
+            alloc_bytes
+            promoted_objs: 0u64
+            promoted_bytes: 0u64
+            discarded_objs: 0u64
+            discarded_bytes: 0u64
+            discard_ns: 0u64
+            committed: true
+        }
+        heap.arena_stats.last_alloc_objs = 0u64
+        heap.arena_stats.last_alloc_bytes = alloc_bytes
+        heap.arena_stats.last_promoted_objs = 0u64
+        heap.arena_stats.last_promoted_bytes = 0u64
+        heap.arena_stats.last_discarded_objs = 0u64
+        heap.arena_stats.last_discarded_bytes = 0u64
+        heap.arena_stats.last_discard_ns = 0u64
+        heap.arena_stats.last_committed = true
+        return (ret_val, sum)
+    }
+
+    let t0 = std.perf.now_ns()
+    let old_objs = heap.objs.len()
+    let old_strs = heap.intern.strings.entries.len()
+    let old_vecs = heap.vec_nodes.len()
+    let old_hamts = heap.hamt_nodes.len()
+    let old_btrees = heap.btree_nodes.len()
+
+    let alloc_objs_cnt = (old_objs - frame.obj_mark)
+        + (old_strs - frame.str_mark)
+        + (old_vecs - frame.vec_mark)
+        + (old_hamts - frame.hamt_mark)
+        + (old_btrees - frame.btree_mark)
+
+    // Phase 1: Selectively detach ONLY reachable escaped objects/strings/nodes from `[mark..len)`.
+    let st = PromoteState {
+        obj_mark: frame.obj_mark
+        str_mark: frame.str_mark
+        vec_mark: frame.vec_mark
+        hamt_mark: frame.hamt_mark
+        btree_mark: frame.btree_mark
+        obj_map: Map.new()
+        str_map: Map.new()
+        vec_map: Map.new()
+        hamt_map: Map.new()
+        btree_map: Map.new()
+        objs: []
+        strs: []
+        vecs: []
+        hamts: []
+        btrees: []
+        obj_wl: []
+        vec_wl: []
+        hamt_wl: []
+        btree_wl: []
+        promoted_obj_bytes: 0u64
+        promoted_str_bytes: 0u64
+    }
+
+    let promoted_ret = promote_visit_val(mut st, mut heap, ret_val)
+    while !st.obj_wl.is_empty() || !st.vec_wl.is_empty() || !st.hamt_wl.is_empty() || !st.btree_wl.is_empty() {
+        while !st.obj_wl.is_empty() {
+            let l = st.obj_wl.len() - 1
+            let idx = st.obj_wl[l]
+            st.obj_wl.truncate(l)
+            rewrite_detached_obj(mut st, mut heap, idx)
+        }
+        while !st.vec_wl.is_empty() {
+            let l = st.vec_wl.len() - 1
+            let idx = st.vec_wl[l]
+            st.vec_wl.truncate(l)
+            rewrite_detached_vec_node(mut st, mut heap, idx)
+        }
+        while !st.hamt_wl.is_empty() {
+            let l = st.hamt_wl.len() - 1
+            let idx = st.hamt_wl[l]
+            st.hamt_wl.truncate(l)
+            rewrite_detached_hamt_node(mut st, mut heap, idx)
+        }
+        while !st.btree_wl.is_empty() {
+            let l = st.btree_wl.len() - 1
+            let idx = st.btree_wl[l]
+            st.btree_wl.truncate(l)
+            rewrite_detached_btree_node(mut st, mut heap, idx)
+        }
+    }
+
+    // Discard only recorded changes. A write to an older arena belongs to
+    // the parent journal and must survive this exit.
+    let keep = frame.touched_objs_mark
+    for i in frame.touched_objs_mark..heap.arena_touched_objs.len() {
+        let oid = heap.arena_touched_objs[i]
+        if oid.to_u64() < frame.obj_mark {
+            if heap.arena_depth > 0u32 {
+                heap.arena_touched_objs[keep] = oid
+                keep += 1
+            }
+            continue
+        }
+        let gk = jolt.vm.heap.obj_gen_key(heap, oid)
+        let _ = heap.local_ref_versions.remove(oid)
+        let _ = heap.active_edit_tokens.remove(oid)
+        let _ = heap.canonical_hashes.remove(gk)
+        let _ = heap.jvm_val_ids.remove(gk)
+        if heap.local_to_shared.remove(gk) is .Some(sid) {
+            heap.released_objs.push(sid)
+            if heap.shared_to_local.lookup(sid) == .Some(oid) { let _ = heap.shared_to_local.remove(sid) }
+        }
+    }
+    heap.arena_touched_objs.truncate(keep)
+    keep = frame.touched_strs_mark
+    for i in frame.touched_strs_mark..heap.arena_touched_strs.len() {
+        let sid = heap.arena_touched_strs[i]
+        if sid.to_u64() < frame.str_mark {
+            if heap.arena_depth > 0u32 {
+                heap.arena_touched_strs[keep] = sid
+                keep += 1
+            }
+            continue
+        }
+        let sk = jolt.vm.heap.heap_str_gen_key(sid, heap.intern.strings.entries[sid.to_u64()].gen)
+        let _ = heap.canonical_str_hashes.remove(sk)
+        if heap.local_str_to_shared.remove(sk) is .Some(tag) {
+            heap.released_strs.push(tag)
+            if heap.shared_str_to_local.lookup(tag) == .Some(sid) { let _ = heap.shared_str_to_local.remove(tag) }
+        }
+    }
+    heap.arena_touched_strs.truncate(keep)
+    heap.dirty_objs.truncate(frame.dirty_objs_mark)
+    let dirty_end = heap.arena_dirty_outer.len()
+    keep = frame.dirty_outer_mark
+    let outer_mark = if heap.arena_depth > 0u32 { heap.arena_frames[last - 1u64].obj_mark } else { 0u64 }
+    for i in frame.dirty_outer_mark..dirty_end {
+        let oid = heap.arena_dirty_outer[i]
+        heap.dirty_objs.push(oid)
+        if oid.to_u64() < outer_mark {
+            heap.arena_dirty_outer[keep] = oid
+            keep += 1u64
+        }
+    }
+    heap.arena_dirty_outer.truncate(keep)
+
+    // Phase 2: Bulk-discard dead arena suffix across all 5 pools & bump ABA-prevention generation floor (Astra M3)!
+    let dropped_objs = old_objs - frame.obj_mark
+    let dropped_strs = old_strs - frame.str_mark
+    let dropped_vecs = old_vecs - frame.vec_mark
+    let dropped_hamts = old_hamts - frame.hamt_mark
+    let dropped_btrees = old_btrees - frame.btree_mark
+
+    heap.objs.truncate(frame.obj_mark)
+    jolt.vm.intern.bits_truncate(mut heap.obj_alive_bits, frame.obj_mark)
+    jolt.vm.intern.bits_truncate(mut heap.obj_marked_bits, frame.obj_mark)
+    heap.live_objs -= dropped_objs
+
+    heap.intern.strings.entries.truncate(frame.str_mark)
+    jolt.vm.intern.bits_truncate(mut heap.intern.strings.alive_bits, frame.str_mark)
+    jolt.vm.intern.bits_truncate(mut heap.intern.strings.marked_bits, frame.str_mark)
+    heap.intern.strings.live_count -= dropped_strs
+
+    heap.vec_nodes.truncate(frame.vec_mark)
+    jolt.vm.intern.bits_truncate(mut heap.vec_alive_bits, frame.vec_mark)
+    jolt.vm.intern.bits_truncate(mut heap.vec_marked_bits, frame.vec_mark)
+    heap.live_vec_nodes -= dropped_vecs
+
+    heap.hamt_nodes.truncate(frame.hamt_mark)
+    jolt.vm.intern.bits_truncate(mut heap.hamt_alive_bits, frame.hamt_mark)
+    jolt.vm.intern.bits_truncate(mut heap.hamt_marked_bits, frame.hamt_mark)
+    heap.live_hamt_nodes -= dropped_hamts
+
+    heap.btree_nodes.truncate(frame.btree_mark)
+    jolt.vm.intern.bits_truncate(mut heap.btree_alive_bits, frame.btree_mark)
+    jolt.vm.intern.bits_truncate(mut heap.btree_marked_bits, frame.btree_mark)
+    heap.live_btree_nodes -= dropped_btrees
+
+    // Bump monotonic generation floor so reused indices never recreate prior `(id, gen)` WeakRef keys (Astra M3)!
+    heap.arena_gen_floor = heap.arena_gen_floor.wrapping_add(1u32)
+    let next_gen = heap.arena_gen_floor
+    let parent_arena_flag = if heap.arena_depth > 0u32 { jolt.vm.heap.SLOT_FLAG_ARENA } else { jolt.vm.heap.SLOT_FLAG_NONE }
+    let clear_owned_and_arena = (jolt.vm.heap.SLOT_FLAG_ARENA | jolt.vm.heap.SLOT_FLAG_OWNED_EDIT) ^ 0xffu8
+
+    // Phase 3: Re-install ONLY the small promoted delta cleanly at `[mark .. mark + K)`.
+    let promoted_objs_cnt = st.objs.len() + st.strs.len() + st.vecs.len() + st.hamts.len() + st.btrees.len()
+
+    for d in move st.objs {
+        let new_id = heap.objs.len().to_u32()
+        let keep_flags = (d.flags & clear_owned_and_arena) | parent_arena_flag
+        heap.objs.push(jolt.vm.heap.HeapSlot {
+            alive: true
+            flags: keep_flags
+            local_rc: jolt.vm.heap.RC_UNPROVED
+            gen: next_gen
+            obj: move d.obj
+        })
+        jolt.vm.intern.bit_set(mut heap.obj_alive_bits, new_id.to_u64())
+        heap.live_objs += 1u64
+        let new_gk = jolt.vm.heap.heap_obj_gen_key(new_id, next_gen)
+        if d.canon_hash.is_some() || d.jvm_id.is_some() || d.shared_id.is_some() {
+            jolt.vm.heap.touch_arena_obj(mut heap, new_id)
+        }
+        if d.canon_hash is .Some(ch) {
+            heap.canonical_hashes.insert(new_gk, ch)
+        }
+        if d.jvm_id is .Some(ji) {
+            heap.jvm_val_ids.insert(new_gk, move ji)
+        }
+        if d.shared_id is .Some(sid) {
+            heap.local_to_shared.insert(new_gk, sid)
+            heap.shared_to_local.insert(sid, new_id)
+        }
+    }
+    for ds in move st.strs {
+        let new_id = heap.intern.strings.entries.len().to_u32()
+        let e = move ds.entry
+        heap.intern.strings.entries.push(jolt.vm.intern.StringEntry {
+            alive: true
+            gen: next_gen
+            text: move e.text
+            cp_len: e.cp_len
+            java_hash: e.java_hash
+            hasheq: e.hasheq
+        })
+        jolt.vm.intern.bit_set(mut heap.intern.strings.alive_bits, new_id.to_u64())
+        heap.intern.strings.live_count += 1u64
+        if ds.canon_hash.is_some() || ds.shared_str_id.is_some() {
+            jolt.vm.heap.touch_arena_str(mut heap, new_id)
+        }
+        if ds.canon_hash is .Some(ch) {
+            heap.canonical_str_hashes.insert(jolt.vm.heap.heap_str_gen_key(new_id, next_gen), ch)
+        }
+        if ds.shared_str_id is .Some(sh_sid) {
+            let new_sgk = jolt.vm.heap.heap_str_gen_key(new_id, next_gen)
+            heap.local_str_to_shared.insert(new_sgk, sh_sid)
+            heap.shared_str_to_local.insert(sh_sid, new_id)
+        }
+    }
+    for dv in move st.vecs {
+        let new_id = heap.vec_nodes.len().to_u32()
+        let keep_flags = (dv.flags & clear_owned_and_arena) | parent_arena_flag
+        heap.vec_nodes.push(jolt.vm.heap.VecNodeSlot {
+            alive: true
+            flags: keep_flags
+            local_rc: jolt.vm.heap.RC_UNPROVED
+            gen: next_gen
+            edit_id: dv.edit_id
+            kind: move dv.kind
+        })
+        jolt.vm.intern.bit_set(mut heap.vec_alive_bits, new_id.to_u64())
+        heap.live_vec_nodes += 1u64
+    }
+    for dh in move st.hamts {
+        let new_id = heap.hamt_nodes.len().to_u32()
+        let keep_flags = (dh.flags & clear_owned_and_arena) | parent_arena_flag
+        heap.hamt_nodes.push(jolt.vm.heap.HamtNodeSlot {
+            alive: true
+            flags: keep_flags
+            local_rc: jolt.vm.heap.RC_UNPROVED
+            gen: next_gen
+            edit_id: dh.edit_id
+            kind: move dh.kind
+        })
+        jolt.vm.intern.bit_set(mut heap.hamt_alive_bits, new_id.to_u64())
+        heap.live_hamt_nodes += 1u64
+    }
+    for db in move st.btrees {
+        let new_id = heap.btree_nodes.len().to_u32()
+        let keep_flags = (db.flags & clear_owned_and_arena) | parent_arena_flag
+        heap.btree_nodes.push(jolt.vm.heap.BTreeNodeSlot {
+            alive: true
+            flags: keep_flags
+            local_rc: jolt.vm.heap.RC_UNPROVED
+            gen: next_gen
+            kind: move db.kind
+        })
+        jolt.vm.intern.bit_set(mut heap.btree_alive_bits, new_id.to_u64())
+        heap.live_btree_nodes += 1u64
+    }
+
+    // Reclaim byte-accounting credit for discarded arena garbage separately across object and string pools (Astra M2)!
+    let total_promoted_bytes = st.promoted_obj_bytes + st.promoted_str_bytes
+    let discarded_objs = if alloc_objs_cnt >= promoted_objs_cnt { alloc_objs_cnt - promoted_objs_cnt } else { 0u64 }
+    let discarded_obj_bytes = if alloc_obj_bytes >= st.promoted_obj_bytes { alloc_obj_bytes - st.promoted_obj_bytes } else { 0u64 }
+    let discarded_str_bytes = if alloc_str_bytes >= st.promoted_str_bytes { alloc_str_bytes - st.promoted_str_bytes } else { 0u64 }
+    let discarded_bytes = discarded_obj_bytes + discarded_str_bytes
+    if heap.alloc_bytes_since_gc >= discarded_obj_bytes {
+        heap.alloc_bytes_since_gc -= discarded_obj_bytes
+    } else {
+        heap.alloc_bytes_since_gc = 0u64
+    }
+    if heap.intern.strings.alloc_bytes_since_gc >= discarded_str_bytes {
+        heap.intern.strings.alloc_bytes_since_gc -= discarded_str_bytes
+    } else {
+        heap.intern.strings.alloc_bytes_since_gc = 0u64
+    }
+
+    // Incremental O(discarded + promoted) Sparkplug mirror invalidation (Astra H6).
+    // Records both low (`arena_trunc_mark`) and high (`arena_trunc_hi`) watermarks so Sparkplug
+    // clears all truncated slots even if direct mirror writers advanced beyond `obj_fast_live_end`.
+    if dropped_objs > 0u64 {
+        let om = frame.obj_mark
+        if om < heap.arena_trunc_mark {
+            heap.arena_trunc_mark = om
+        }
+        if old_objs > heap.arena_trunc_hi {
+            heap.arena_trunc_hi = old_objs
+        }
+        let pi = om
+        while pi < heap.objs.len() {
+            jolt.vm.heap.mark_obj_dirty(mut heap, pi.to_u32())
+            pi += 1u64
+        }
+    }
+
+    let discard_ns = std.perf.now_ns() - t0
+    heap.arena_stats.arenas_discarded += 1u64
+    heap.arena_stats.last_alloc_objs = alloc_objs_cnt
+    heap.arena_stats.last_alloc_bytes = alloc_bytes
+    heap.arena_stats.last_promoted_objs = promoted_objs_cnt
+    heap.arena_stats.last_promoted_bytes = total_promoted_bytes
+    heap.arena_stats.last_discarded_objs = discarded_objs
+    heap.arena_stats.last_discarded_bytes = discarded_bytes
+    heap.arena_stats.last_discard_ns = discard_ns
+    heap.arena_stats.last_committed = false
+    heap.arena_stats.total_discarded_objs += discarded_objs
+    heap.arena_stats.total_promoted_objs += promoted_objs_cnt
+
+    let summary = ArenaExitSummary {
+        alloc_objs: alloc_objs_cnt
+        alloc_bytes
+        promoted_objs: promoted_objs_cnt
+        promoted_bytes: total_promoted_bytes
+        discarded_objs
+        discarded_bytes
+        discard_ns
+        committed: false
+    }
+    (promoted_ret, summary)
+}
+
+pub fn summary_to_jval_map(mut heap: jolt.vm.heap.Heap, s: ArenaExitSummary) -> jolt.vm.value.JVal {
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "alloc-objs"), jolt.vm.ops.make_long(mut heap, s.alloc_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "alloc-bytes"), jolt.vm.ops.make_long(mut heap, s.alloc_bytes.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "promoted-objs"), jolt.vm.ops.make_long(mut heap, s.promoted_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "promoted-bytes"), jolt.vm.ops.make_long(mut heap, s.promoted_bytes.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "discarded-objs"), jolt.vm.ops.make_long(mut heap, s.discarded_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "discarded-bytes"), jolt.vm.ops.make_long(mut heap, s.discarded_bytes.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "discard-ns"), jolt.vm.ops.make_long(mut heap, s.discard_ns.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "committed?"), jolt.vm.value.JVal.bool_val(s.committed))
+    ]
+    jolt.vm.ops.map_from_pairs(mut heap, pairs)
+}
+
+pub fn telemetry_to_jval_map(mut heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
+    let t = heap.arena_stats
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "arenas-entered"), jolt.vm.ops.make_long(mut heap, t.arenas_entered.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "arenas-discarded"), jolt.vm.ops.make_long(mut heap, t.arenas_discarded.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "arenas-committed"), jolt.vm.ops.make_long(mut heap, t.arenas_committed.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "total-discarded-objs"), jolt.vm.ops.make_long(mut heap, t.total_discarded_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "total-promoted-objs"), jolt.vm.ops.make_long(mut heap, t.total_promoted_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-alloc-objs"), jolt.vm.ops.make_long(mut heap, t.last_alloc_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-promoted-objs"), jolt.vm.ops.make_long(mut heap, t.last_promoted_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-discarded-objs"), jolt.vm.ops.make_long(mut heap, t.last_discarded_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-discard-ns"), jolt.vm.ops.make_long(mut heap, t.last_discard_ns.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-committed?"), jolt.vm.value.JVal.bool_val(t.last_committed))
+    ]
+    jolt.vm.ops.map_from_pairs(mut heap, pairs)
+}

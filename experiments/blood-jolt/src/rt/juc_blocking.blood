@@ -49,7 +49,7 @@ priv fn check_and_clear_cur_interrupted(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt
     false
 }
 
-priv fn unit_to_ms(heap: jolt.vm.heap.Heap, unit_v: jolt.vm.value.JVal, amount: i64) -> i64 {
+pub fn unit_to_ms(heap: jolt.vm.heap.Heap, unit_v: jolt.vm.value.JVal, amount: i64) -> i64 {
     if amount <= 0i64 { return 0i64 }
     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, unit_v) is .Some((_, k, p)) {
         if k == jolt.rt.jvm_nio_util.JVM_KIND_TIME_UNIT {

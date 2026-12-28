@@ -1,0 +1,1049 @@
+namespace jolt.rt.tests_multicore
+
+// Wave 5 Multi-Core Domain-Local + Shared-Immutable Heap & MVCC STM Test Suite.
+//
+// Proves:
+//   1. True OS-thread multi-core parallelism for `future`, `pmap`, `Thread.start`, `Executors`
+//      with Layer-1 per-task scratch arena O(1) bulk-discard (`arena_discards > 0`).
+//   2. Canonical `identical?` & HAMT key hash routing across OS domains (Astra C2/C3).
+//   3. Zero-copy large immutable vector & string slabs shared across domains (`large_slabs_shared > 0`).
+//   4. Cross-domain shared `Atom` CAS, `Promise` handoff, reentrant `Monitor` contention &
+//      non-owner `IllegalMonitorStateException`, nested futures, and dynamic binding conveyance.
+//   5. Real MVCC STM (`dosync` isolation, rollback, conflict retry, nested join, `io!`,
+//      txn-leak prevention across `future` & `Executors`) + `System/gc` with active worker thread.
+
+test "jolt_multicore_parallel_futures_pmap_and_arena_discard" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (do
+          (defn cpu-work [n]
+            (loop [i 0 acc 0]
+              (if (< i n)
+                (recur (inc i) (+ acc (bit-and (* i 7) 15)))
+                acc)))
+          (let [;; 1. Parallel futures with CPU work + scratch churn (reclaimed in O(1) by worker arena!)
+                fs (mapv (fn [k]
+                           (future
+                             (let [scratch (vec (range 200))]
+                               (+ k (count scratch) (cpu-work 5000)))))
+                         (range 8))
+                f-res (mapv deref fs)
+                ;; 2. Bounded lazy parallel pmap (1-coll and multi-coll)
+                p1 (vec (pmap (fn [x] (* x x)) (range 12)))
+                p2 (vec (pmap + [1 2 3 4] [10 20 30 40]))
+                ;; 3. True wall-clock overlap check: 4 x 60ms sleeps in parallel finish well under 220ms
+                t0 (System/nanoTime)
+                sfs (mapv (fn [_] (future (Thread/sleep 60) :ok)) (range 4))
+                sres (mapv deref sfs)
+                el-ms (/ (- (System/nanoTime) t0) 1000000)]
+            [(= (count f-res) 8)
+             (= (first f-res) (+ 0 200 (cpu-work 5000)))
+             (= p1 [0 1 4 9 16 25 36 49 64 81 100 121])
+             (= p2 [11 22 33 44])
+             (= sres [:ok :ok :ok :ok])
+             (< el-ms 210)]))
+        """
+        let res = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move res {
+            .Ok(r) => {
+                assert r.value_str == "[true true true true true true]"
+                assert r.tasks_completed >= 20u64
+                assert r.arena_discards > 0u64
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jolt_multicore_canonical_identity_hamt_and_large_slabs" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; Astra C3 exact counterexample: Atom as key in >8-entry HAMT across domains!
+              a (atom 123)
+              h-main (hash a)
+              m (assoc (zipmap (range 32) (range 32)) a :present)
+              c3-res @(future
+                        [(get m a)
+                         (= (hash a) h-main)
+                         (identical? a (key (find m a)))
+                         @a])
+              ;; Large immutable vector (>= 128 items) & large string (>= 2048 bytes) shared across 4 domains
+              big-v (vec (range 256))
+              big-s (apply str (repeat 400 "abcdef"))
+              sfs (mapv (fn [k]
+                          (future [(count big-v) (nth big-v 255) (count big-s) k]))
+                        (range 4))
+              s-res (mapv deref sfs)]
+          [c3-res s-res])
+        """
+        let res = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move res {
+            .Ok(r) => {
+                assert r.value_str == "[[:present true true 123] [[256 255 2400 0] [256 255 2400 1] [256 255 2400 2] [256 255 2400 3]]]"
+                assert r.large_slabs_shared >= 2u64
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jolt_multicore_atoms_promises_monitors_nested_futures_threads_executors" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (do
+          (def ^:dynamic *mc-dyn* :root)
+          (let [;; 1. Shared Atom CAS across 4 OS threads (zero lost updates!)
+                counter (atom 0)
+                afs (mapv (fn [_]
+                            (future
+                              (dotimes [_ 50]
+                                (swap! counter inc))))
+                          (range 4))
+                _ (run! deref afs)
+
+                ;; 2. Cross-domain Promise handoff + timed deref
+                p (promise)
+                _ (future (Thread/sleep 20) (deliver p [:from-worker 99]))
+                p-val (deref p 2000 :timeout)
+
+                ;; 3. Reentrant Monitor contention across 2 OS threads + non-owner IMS
+                lock-obj (atom 0)
+                m-ims (promise)
+                _ (monitor-enter lock-obj)
+                _ (future
+                    (try
+                      (monitor-exit lock-obj)
+                      (deliver m-ims false)
+                      (catch Exception e
+                        (deliver m-ims (= "java.lang.IllegalMonitorStateException" (.getName (class e)))))))
+                ims-ok (deref m-ims 2000 :timeout)
+                _ (monitor-exit lock-obj)
+                m1 (future (dotimes [_ 80] (locking lock-obj (locking lock-obj (swap! lock-obj inc)))))
+                m2 (future (dotimes [_ 80] (locking lock-obj (locking lock-obj (swap! lock-obj inc)))))
+                _ @m1
+                _ @m2
+
+                ;; 4. Nested future + dynamic binding conveyance
+                nested (binding [*mc-dyn* :conveyed]
+                         @(future @(future [*mc-dyn* (+ 20 22)])))
+
+                ;; 5. Thread.start / .join & Executors/newFixedThreadPool
+                t-out (atom nil)
+                t (Thread. (fn [] (reset! t-out :thread-ran)))
+                _ (.start t)
+                _ (.join t)
+
+                ex (java.util.concurrent.Executors/newFixedThreadPool 2)
+                ef1 (.submit ex (fn [] (+ 10 20)))
+                ef2 (.submit ex (fn [] (+ 30 40)))
+                e-sum (+ (.get ef1) (.get ef2))
+                _ (.shutdown ex)]
+            [@counter p-val ims-ok @lock-obj nested @t-out e-sum]))
+        """
+        let res = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move res {
+            .Ok(r) => {
+                assert r.value_str == "[200 [:from-worker 99] true 160 [:conveyed 42] :thread-ran 100]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jolt_multicore_mvcc_stm_and_gc_under_threads" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; 1. Isolation & rollback across OS threads
+              r (ref 0)
+              seen-mid (promise)
+              f-rb (future
+                     (try
+                       (dosync
+                         (ref-set r 5)
+                         (Thread/sleep 120)
+                         (throw (ex-info "rollback" {})))
+                       (catch Exception _ :rolled-back)))
+              _ (Thread/sleep 30)
+              _ (deliver seen-mid @r)
+              rb-res @f-rb
+              after-rb @r
+
+              ;; 2. Txn-leak prevention: future inside dosync does NOT inherit *txn*
+              leak-ok (try
+                        (dosync @(future (ref-set r 99)))
+                        false
+                        (catch Exception e
+                          (and (instance? java.util.concurrent.ExecutionException e)
+                               (instance? IllegalStateException (ex-cause e)))))
+
+              ;; 3. io! inside dosync throws, io! inside future inside dosync succeeds
+              io-in-txn (try (dosync (io! :bad)) false (catch IllegalStateException _ true))
+              io-in-fut (dosync @(future (io! :ok)))
+
+              ;; 4. Nested dosync joins outer txn
+              rn (ref 0)
+              _ (dosync (ref-set rn 1) (dosync (alter rn inc)))
+
+              ;; 5. Concurrent multi-ref MVCC transfers with conflict retry across 4 OS threads!
+              a1 (ref 500)
+              a2 (ref 500)
+              tfs (mapv (fn [idx]
+                          (future
+                            (dotimes [_ 25]
+                              (dosync
+                                (if (even? idx)
+                                  (do (alter a1 dec) (alter a2 inc))
+                                  (do (alter a2 dec) (alter a1 inc)))))))
+                        (range 4))
+              _ (run! deref tfs)
+              sum-preserved (= 1000 (+ @a1 @a2))
+
+              ;; 6. System/gc with active worker thread clears local WeakReference!
+              stop (atom false)
+              w (future (loop [i 0] (if @stop i (recur (inc i)))))
+              wr (java.lang.ref.WeakReference. (vec (range 500)))
+              _ (Thread/sleep 20)
+              _ (System/gc)
+              cleared (nil? (.get wr))
+              _ (reset! stop true)
+              _ @w]
+          [@seen-mid rb-res after-rb leak-ok io-in-txn io-in-fut @rn sum-preserved cleared])
+        """
+        let res = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move res {
+            .Ok(r) => {
+                assert r.value_str == "[0 :rolled-back 0 true true :ok 2 true true]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jolt_multicore_c15_sibling_fibers_deep_nesting_and_timed_deref" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (do
+          (defn nest-fut [n]
+            (if (zero? n)
+              :deep-ok
+              @(future (nest-fut (dec n)))))
+          (let [;; 1. Exact Astra C15 repro: main awaits future waiting on promise delivered by local sibling fiber!
+                p1 (promise)
+                f1 (future @p1)
+                _ (jolt.fibers/spawn #(deliver p1 7))
+                r1 @f1
+
+                ;; 2. Direct wait_shared_promise with local sibling fiber delivering it
+                p2 (promise)
+                _ @(future (realized? p2)) ;; ensure p2 is shared in SharedWorld
+                _ (jolt.fibers/spawn #(deliver p2 9))
+                r2 @p2
+
+                ;; 3. Sibling fiber holds shared monitor and yields before releasing; main enters same monitor!
+                mlock (atom 0)
+                entered (promise)
+                _ @(future (realized? entered))
+                sib (jolt.fibers/spawn
+                      (fn []
+                        (locking mlock
+                          (deliver entered true)
+                          (jolt.fibers/yield)
+                          (swap! mlock + 10))))
+                _ @entered
+                r3 (locking mlock @mlock)
+                _ (jolt.fibers/join sib)
+
+                ;; 4. Deep nested futures (> old help_depth cap of 8!)
+                r4 (nest-fut 14)
+
+                ;; 5. Timed deref with short remaining deadline must NOT steal a slow queued task!
+                slow-gate (promise)
+                slow-futs (mapv (fn [_] (future (deref slow-gate 400 :done))) (range 10))
+                never-p (promise)
+                t0 (System/nanoTime)
+                r5 (deref (future @never-p) 15 :timed-out)
+                el-ms (/ (- (System/nanoTime) t0) 1000000)
+                _ (deliver slow-gate :go)
+                _ (deliver never-p :done)
+                _ (run! deref slow-futs)]
+            [r1 r2 r3 r4 r5 (< el-ms 180)]))
+        """
+        let res = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move res {
+            .Ok(r) => {
+                assert r.value_str == "[7 9 10 :deep-ok :timed-out true]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+priv fn eval_lazy_multicore_source(
+    src: str
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    vm.heap.domain_id = 0u32
+    vm.multicore_active = false
+    vm.auto_advance_manual_clock = true
+    let jit_engine = jolt.jit.runtime.JitEngine.disabled()
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    let world = jolt.vm.shared_world.SharedWorld.new()
+    let task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask> = std.sync.Channel.unbounded()
+    let task_sink = task_ch.sink()
+    let start_ch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+    let start_sink = start_ch.sink()
+    let workers_booted = std.sync.Shared.new_atomic(true)
+    let main_h = jolt.rt.domain_pool.DomainPoolHandle.new_from_parts(
+        jolt.vm.shared_world.SharedWorld.share(world),
+        std.sync.Sink.share(task_sink),
+        std.sync.Sink.share(start_sink),
+        workers_booted.share(),
+        0u32,
+        false,
+        rt.ref_type_id,
+        rt.agent_type_id,
+        rt.future_type_id,
+        std.sync.Shared.new_atomic(0u64),
+        std.sync.Shared.new_atomic(0u64),
+        std.sync.Shared.new_atomic(0u64),
+        std.sys.Clock.now()
+    )
+
+    let load_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "load-string") ?? 0u32
+    let load_fn = vm.env.vars[load_vid.to_u64()].root
+    let src_v = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    let args_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [src_v])
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+    vm.fibers[su].regs = [load_fn, args_v, jolt.vm.value.JVal.nil()]
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id: rt.tramp_proto_id
+        closure_val: jolt.vm.value.JVal.nil()
+        pc: 0u32
+        base: 0u32
+        ret_reg: 0u16
+        argc: 2u16
+        extent_base: 0u32
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    let w_imm = world.imm.share()
+    let w_code = world.code.share()
+    let w_code_ep = world.code_epoch.share()
+    let w_txn_clk = world.txn_clock.share()
+    let w_next_txn = world.next_txn_id.share()
+    let w_gc_ep = world.gc_epoch.share()
+    let w_wn = world.wait_notify.share()
+    let w_mn = world.monitor_notify.share()
+    let w_sink = std.sync.Sink.share(task_sink)
+    let w_start_sink = std.sync.Sink.share(start_sink)
+    let w_booted = workers_booted.share()
+    let w_sub = main_h.tasks_submitted.share()
+    let w_comp = main_h.tasks_completed.share()
+    let w_disc = main_h.arena_discards.share()
+    let ref_tid = rt.ref_type_id
+    let agent_tid = rt.agent_type_id
+    let fut_tid = rt.future_type_id
+    let base_ns = main_h.base_mono_ns
+    let main_synced_ep: u64 = 0u64
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for wi in 0..2u64 {
+            let wid = (wi + 1u64).to_u32()
+            let wt = fork {
+                let w_local = jolt.vm.shared_world.SharedWorld.from_parts(
+                    w_imm.share(),
+                    w_code.share(),
+                    w_code_ep.share(),
+                    w_txn_clk.share(),
+                    w_next_txn.share(),
+                    w_gc_ep.share(),
+                    w_wn.share(),
+                    w_mn.share()
+                )
+                let wh = jolt.rt.domain_pool.DomainPoolHandle.new_from_parts(
+                    move w_local,
+                    std.sync.Sink.share(w_sink),
+                    std.sync.Sink.share(w_start_sink),
+                    w_booted.share(),
+                    wid,
+                    true,
+                    ref_tid,
+                    agent_tid,
+                    fut_tid,
+                    w_sub.share(),
+                    w_comp.share(),
+                    w_disc.share(),
+                    base_ns
+                )
+                jolt.rt.domain_pool.worker_domain_loop(move wh, task_ch, false)
+            }
+            workers.push_linear(move wt)
+        }
+
+        jolt.jit.runtime.jit_run_scheduler_resumable(mut jit_engine, mut vm) { mut vm2, ev, hid, hargs, ri =>
+            if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+                jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm2, main_h)
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                .Return(jolt.vm.value.JVal.nil())
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+                if !vm2.multicore_active && jolt.rt.domain_pool.is_parallel_trigger_host(vm2, rt, hid, hargs) {
+                    vm2.multicore_active = true
+                    jolt.rt.domain_pool.transfer_active_local_monitors(mut vm2, main_h)
+                }
+                if vm2.multicore_active {
+                    let intercepted = jolt.rt.domain_pool.try_intercept_multicore_host(
+                        mut vm2, mut rt, mut main_h, task_ch, false, 0u32, mut main_synced_ep, hid, hargs
+                    )
+                    match move intercepted {
+                        .Some(hs) => move hs
+                        .None => jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
+                    }
+                } else {
+                    jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
+                }
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+                jolt.rt.core_natives.resume_host_cont_io(mut vm2, mut rt, ri, hargs)
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+                jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm2, main_h)
+                jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+            } else {
+                .Return(jolt.vm.value.JVal.nil())
+            }
+        }
+
+        jolt.rt.domain_pool.drain_domain_pool_for_shutdown(main_h, 250u64)
+        std.sync.Sink.close(task_sink)
+        std.sync.Channel.close(task_ch)
+        workers.drain_with { move wt => std.tasks.Task.join_ok(move wt) }
+    }
+
+    let out: Result<str, str> = match vm.fibers[su].state {
+        .Done => .Ok(jolt.rt.print_read.pr_str(vm.heap, vm.fibers[su].result))
+        .Dead => .Err(jolt.rt.print_read.str_val(vm.heap, vm.fibers[su].error))
+        _ => .Err("fiber did not complete")
+    }
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    jit_engine.destroy()
+    jolt.rt.domain_pool.DomainPoolHandle.release(move main_h)
+    std.sync.Shared.release_mutex(move w_imm)
+    std.sync.Shared.release_mutex(move w_code)
+    std.sync.Shared.release_atomic(move w_code_ep)
+    std.sync.Shared.release_atomic(move w_txn_clk)
+    std.sync.Shared.release_atomic(move w_next_txn)
+    std.sync.Shared.release_atomic(move w_gc_ep)
+    std.sync.Shared.release_with(move w_wn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Shared.release_with(move w_mn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Sink.release(move w_sink)
+    std.sync.Sink.release(move w_start_sink)
+    std.sync.Shared.release_atomic(move w_booted)
+    std.sync.Shared.release_atomic(move w_sub)
+    std.sync.Shared.release_atomic(move w_comp)
+    std.sync.Shared.release_atomic(move w_disc)
+    std.sync.Sink.release(move task_sink)
+    std.sync.Channel.release(move task_ch)
+    std.sync.Sink.release(move start_sink)
+    std.sync.Channel.release(move start_ch)
+    std.sync.Shared.release_atomic(move workers_booted)
+    jolt.vm.shared_world.SharedWorld.release(move world)
+    move out
+}
+
+test "jolt_multicore_c16_monitor_migration_and_killed_fiber_cleanup" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        // 1. Lazy monitor migration preserves non-object monitor (:kw-lock) AND local waiter queue on obj-lock!
+        let src_mig = """
+        (let [obj-lock (atom 0)
+              waiter-done (promise)
+              sib (atom nil)
+              fut-res (locking :kw-lock
+                        (locking obj-lock
+                          ;; Spawn local waiter BEFORE multicore_active flips true!
+                          (reset! sib (jolt.fibers/spawn
+                                        (fn []
+                                          (locking obj-lock
+                                            (swap! obj-lock + 5)
+                                            (deliver waiter-done :waiter-acquired)))))
+                          ;; Yield so sib parks on local obj-lock monitor!
+                          (jolt.fibers/yield)
+                          (jolt.fibers/yield)
+                          ;; Now trigger lazy transition to multicore while holding BOTH :kw-lock and obj-lock!
+                          @(future (+ 20 22))))]
+          ;; After releasing obj-lock and :kw-lock cleanly, migrated waiter MUST run and acquire obj-lock!
+          (let [w (deref waiter-done 2000 :timeout)]
+            (jolt.fibers/join @sib)
+            [fut-res w @obj-lock]))
+        """
+        match eval_lazy_multicore_source(src_mig) {
+            .Ok(v) => assert v == "[42 :waiter-acquired 5]"
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+
+        // 2. Killed local fiber and throwing worker fiber both release shared monitors cleanly!
+        let src_kill = """
+        (let [lk1 (atom 0)
+              got1 (promise)
+              _ @(future (realized? got1))
+              victim (jolt.fibers/spawn
+                       (fn []
+                         (monitor-enter lk1)
+                         (deliver got1 true)
+                         @(promise)))
+              _ @got1
+              _ (jolt.fibers/kill! victim (Exception. "killed"))
+              ;; Worker must be able to acquire lk1 after victim is killed!
+              w1 @(future (locking lk1 (swap! lk1 inc)))
+
+              ;; Worker throws while holding lk2 (raw monitor-enter without finally) -> must release lk2!
+              lk2 (atom 0)
+              f-bad (future
+                      (monitor-enter lk2)
+                      (throw (Exception. "die-with-lock")))
+              threw (try @f-bad false (catch Exception _ true))
+              w2 (locking lk2 (swap! lk2 + 10))]
+          [w1 threw w2])
+        """
+        match jolt.rt.domain_pool.eval_multicore_source(src_kill, true) {
+            .Ok(r) => assert r.value_str == "[1 true 10]"
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jolt_multicore_c8_and_h1_nested_helping_sync_and_gc_roots" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; Trigger nested helping inside worker scratch arena AND trigger GC + fresh code sync during nested helping!
+              ;; Outer worker task allocates local data, spawns a local sibling fiber, then awaits
+              ;; a nested future whose code/constants are freshly synced (C8) AND triggers System/gc (H1)!
+              gate (promise)
+              futs (mapv (fn [k]
+                           (future
+                             (let [outer-local {:tag :survive :k k :data (vec (range 32))}
+                                   sib-res (promise)
+                                   _ (jolt.fibers/spawn #(deliver sib-res (+ k 100)))
+                                   f-inner @gate
+                                   inner @(future
+                                            (let [churn (mapv (fn [_] (vec (range 40))) (range 40))]
+                                              (System/gc)
+                                              (+ (count churn) (f-inner k))))]
+                               [(:tag outer-local)
+                                (count (:data outer-local))
+                                inner
+                                @sib-res])))
+                         (range 8))
+              ;; Define & publish fresh fn AFTER workers have already entered their scratch arenas!
+              _ (Thread/sleep 15)
+              _ (deliver gate (eval '(fn [x] (+ x 1000))))
+              res (mapv deref futs)]
+          [(count res) (first res) (last res)])
+        """
+        match jolt.rt.domain_pool.eval_multicore_source(src, true) {
+            .Ok(r) => {
+                assert r.value_str == "[8 [:survive 32 1040 100] [:survive 32 1047 107]]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jolt_multicore_h8_cancelled_accounting_and_shutdown_rejection" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        // 1. Cancelled queued tasks must still balance tasks_submitted == tasks_completed!
+        let src = """
+        (let [gate (promise)
+              blockers (mapv (fn [_] (future @gate)) (range 8))
+              victims (mapv (fn [_] (future (Thread/sleep 10) :ran)) (range 6))
+              cancelled (mapv future-cancel victims)
+              _ (deliver gate :go)
+              _ (run! deref blockers)]
+          [(count blockers) (some true? cancelled)])
+        """
+        match jolt.rt.domain_pool.eval_multicore_source(src, true) {
+            .Ok(r) => {
+                assert r.value_str == "[8 true]"
+                assert r.tasks_submitted == r.tasks_completed
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+
+        // 2. Submitting a future after task_sink is closed completes with RejectedExecutionException instead of hanging!
+        let vm = jolt.vm.eval.Vm.new()
+        let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+        jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+        let world = jolt.vm.shared_world.SharedWorld.new()
+        let task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask> = std.sync.Channel.unbounded()
+        let task_sink = task_ch.sink()
+        let start_ch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+        let start_sink = start_ch.sink()
+        let workers_booted = std.sync.Shared.new_atomic(true)
+        let h = jolt.rt.domain_pool.DomainPoolHandle.new_from_parts(
+            jolt.vm.shared_world.SharedWorld.share(world),
+            std.sync.Sink.share(task_sink),
+            std.sync.Sink.share(start_sink),
+            workers_booted.share(),
+            0u32,
+            false,
+            rt.ref_type_id,
+            rt.agent_type_id,
+            rt.future_type_id,
+            std.sync.Shared.new_atomic(0u64),
+            std.sync.Shared.new_atomic(0u64),
+            std.sync.Shared.new_atomic(0u64),
+            std.sys.Clock.now()
+        )
+        // Close channel BEFORE submitting!
+        std.sync.Sink.close(task_sink)
+        std.sync.Channel.close(task_ch)
+        let fval = jolt.rt.domain_pool.submit_shared_future(mut vm, h, jolt.vm.value.JVal.nil(), false)
+        let sub = h.tasks_submitted.with { a => a.load(.Acquire) }
+        let comp = h.tasks_completed.with { a => a.load(.Acquire) }
+        assert sub == 1u64
+        assert comp == 1u64
+        if jolt.vm.shared_world.lookup_shared_cell(vm.heap, world, fval.as_obj_id()) is .Some((_, _, cid)) {
+            if jolt.vm.shared_world.shared_future_poll(world, cid) is .Some((cancelled, is_err, _, _)) {
+                assert !cancelled
+                assert is_err
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+        jolt.rt.domain_pool.DomainPoolHandle.release(move h)
+        std.sync.Sink.release(move task_sink)
+        std.sync.Channel.release(move task_ch)
+        std.sync.Sink.release(move start_sink)
+        std.sync.Channel.release(move start_ch)
+        std.sync.Shared.release_atomic(move workers_booted)
+        jolt.vm.shared_world.SharedWorld.release(move world)
+    }
+    }
+    }
+}
+
+test "jolt_multicore_h9_async_thread_exc_thread_join_futuretask_and_exec_limit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; 1. core.async/thread throwing exception MUST close channel so <!! returns nil (no hang!)
+              c-err (clojure.core.async/thread (throw (Exception. "boom")))
+              v-err (clojure.core.async/<!! c-err)
+              c-ok (clojure.core.async/thread (+ 19 23))
+              v-ok (clojure.core.async/<!! c-ok)
+
+                ;; 2. Thread.join(5) timeout must NOT mark running thread terminated; join(0) waits indefinitely!
+                tp (promise)
+                t (Thread. (fn [] @tp))
+                _ (.start t)
+                _ (.join t 5)
+                alive-mid (.isAlive t)
+                state-mid (.getState t)
+                _ (future (Thread/sleep 20) (deliver tp :done))
+                _ (.join t 0)
+                alive-end (.isAlive t)
+                state-end (.getState t)
+
+                ;; 3. FutureTask .isDone / .isCancelled / .cancel consistent with .get
+                ex (java.util.concurrent.Executors/newFixedThreadPool 2)
+                ft-gate (promise)
+                ft1 (.submit ex (fn [] @ft-gate :ft-ok))
+                d1-before (.isDone ft1)
+                _ (deliver ft-gate :go)
+                ft1-val (.get ft1)
+                d1-after (.isDone ft1)
+                c1-after (.cancel ft1 true)
+
+                ;; Block both pool slots, submit 3rd task, cancel it before it runs!
+                b-gate (promise)
+                b1 (.submit ex (fn [] @b-gate))
+                b2 (.submit ex (fn [] @b-gate))
+                ft-cancel (.submit ex (fn [] :should-not-run))
+                canc-ok (.cancel ft-cancel true)
+                canc-is-c (.isCancelled ft-cancel)
+                canc-is-d (.isDone ft-cancel)
+                canc-get-ex (try (.get ft-cancel) false (catch java.util.concurrent.CancellationException _ true))
+                _ (deliver b-gate :release)
+                _ (.get b1)
+                _ (.get b2)
+                _ (.shutdown ex)
+
+                ;; 4. Single-thread executor concurrency limit: max concurrent active jobs MUST be 1!
+                ex1 (java.util.concurrent.Executors/newSingleThreadExecutor)
+                cur-active (atom 0)
+                max-active (atom 0)
+                jobs (mapv (fn [_]
+                             (.submit ex1
+                               (fn []
+                                 (let [n (swap! cur-active inc)]
+                                   (swap! max-active max n)
+                                   (Thread/sleep 25)
+                                   (swap! cur-active dec)
+                                   n))))
+                           (range 4))
+                _ (run! #(.get %) jobs)
+                _ (.shutdown ex1)]
+            [v-err v-ok
+             alive-mid state-mid alive-end state-end
+             d1-before ft1-val d1-after c1-after
+             canc-ok canc-is-c canc-is-d canc-get-ex
+             @max-active])
+        """
+        match jolt.rt.domain_pool.eval_multicore_source(src, true) {
+            .Ok(r) => {
+                assert r.value_str == "[nil 42 true \"RUNNABLE\" false \"TERMINATED\" false :ft-ok true false true true true true 1]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "jolt_multicore_m1_worker_scratch_arena_eligibility_after_many_tasks" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; First grow worker vm.fibers.len() > 2 by spawning 4 local fibers inside worker tasks!
+              _ (run! deref
+                  (mapv (fn [_]
+                          (future
+                            (let [fs (mapv (fn [k] (jolt.fibers/spawn #(+ k 1))) (range 4))]
+                              (mapv jolt.fibers/join fs))))
+                        (range 4)))
+              ;; Now run 16 sequential scratch-allocating tasks: every worker must STILL enter & discard its scratch arena!
+              out (loop [i 0 acc 0]
+                    (if (< i 16)
+                      (let [v @(future (count (vec (range 200))))]
+                        (recur (inc i) (+ acc v)))
+                      acc))]
+          out)
+        """
+        match jolt.rt.domain_pool.eval_multicore_source(src, true) {
+            .Ok(r) => {
+                assert r.value_str == "3200"
+                assert r.arena_discards >= 14u64
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+priv fn check_domains(src: str, expected: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    for jit in [false, true] {
+        match jolt.rt.domain_pool.eval_multicore_source(src, jit) {
+            .Ok(r) => {
+                if r.value_str != expected { dbg(r.value_str.clone()) }
+                assert r.value_str == expected
+                assert r.tasks_completed == r.tasks_submitted
+            }
+            .Err(msg) => { dbg(msg); assert false }
+        }
+    }
+    // Type and protocol definition opcodes are deliberately ineligible
+    // for JBC1 v1. Exercise them at runtime from a cacheable caller.
+    let source = if src.contains("(defprotocol ") { "(eval '$src)" } else { src.clone() }
+    jolt.tests_cli_e2e.check_cached_domain_source(source, expected)
+}
+
+test "jolt_review_shared_delay_lazy_force_and_error" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [a (atom 0) b (atom 0) c (atom 0)
+              d (delay (swap! a inc))
+              l (lazy-seq (list (swap! b inc)))
+              e (delay (swap! c inc) (throw (Exception. "boom")))
+              read-e (fn [] (try @e (catch Throwable t :failed)))
+              fs (mapv (fn [_] (future [@d (first l) (read-e)])) (range 6))]
+          [(every? #(= [1 1 :failed] %) (mapv deref fs))
+           (.deref d) (first l) (read-e) @a @b @c (realized? d)])
+    """, "[true 1 1 :failed 1 1 1 true]") } } }
+}
+
+test "jolt_review_deref_and_stm_binding" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [a (ref 0) b (ref 0) r (reduced 42) p (promise) x (atom 0)
+              f (future (reset! x 10) (deliver p 9) [@r @a @b])]
+          [(.deref f) (.deref p) (.deref x)
+           (dosync (ref-set a 1) (commute b (fn [_] @a)) (.deref a))
+           @a @b
+           (try (binding [clojure.core/*txn* 77] (ref-set a 9))
+                (catch IllegalStateException e :rejected))])
+    """, "[[42 0 0] 9 10 1 1 1 :rejected]") } } }
+}
+
+test "jolt_review_multimethod_and_worker_closure" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (do (defmulti m identity) (defmethod m :x [_] 42)
+            (let [a (atom nil) f (future (reset! a (fn [] (m :x))) (m :x))]
+              [@f (@a)]))
+    """, "[42 42]") } } }
+}
+
+test "jolt_review_migrated_promise_and_sibling_dependency" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [p (promise) s (jolt.fibers/spawn (fn [] @p))
+              _ (jolt.fibers/yield) f (future (deliver p :ok))
+              _ @f q (promise) g (future (Thread/sleep 20) :done)
+              t (jolt.fibers/spawn (fn [] (jolt.arena/with-arena
+                                           (jolt.fibers/yield) @q)))
+              v @g data (vector v 42)]
+          (deliver q data)
+          [(jolt.fibers/join s) (jolt.fibers/join t) data])
+    """, "[:ok [:done 42] [:done 42]]") } } }
+}
+
+test "jolt_review_future_lifetime_and_nested_unsupported" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [f (future 42) first-read @f
+              _ (dotimes [_ 4097] @(future 0))
+              unsupported (try @(future [(transient [])]) :bad
+                            (catch java.util.concurrent.ExecutionException e
+                              (instance? UnsupportedOperationException (ex-cause e))))]
+          [first-read (deref f 50 :timeout) (.isDone f) @f unsupported])
+    """, "[42 42 true 42 true]") } } }
+}
+
+test "jolt_review_executor_dispatch_and_timed_wait" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [ex (java.util.concurrent.Executors/newSingleThreadExecutor)
+              p (promise) first-job (.submit ex (fn [] @p))
+              pending (mapv (fn [i] (.submit ex (fn [] i))) (range 16))
+              _ (.cancel (first pending) true)
+              signal (future (deliver p :ok))
+              result (.get first-job)
+              values (mapv #(.get %) (rest pending))
+              _ (.shutdown ex)
+              gate (promise)
+              slow (mapv (fn [_] (future (deref gate 500 nil))) (range 12))
+              t0 (System/nanoTime) v (deref (last slow) 75 :timeout)
+              elapsed (- (System/nanoTime) t0)
+              _ (deliver gate :done)]
+          [result (.isCancelled (first pending)) (= values (vec (range 1 16)))
+           v (< elapsed 300000000)])
+    """, "[:ok true true :timeout true]") } } }
+}
+
+test "jolt_review_monitor_keys_and_arenas" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [check-key (fn [k]
+                          (let [f (locking k
+                                    (let [job (future (locking k 42))]
+                                      (if (= :blocked (deref job 20 :blocked)) job nil)))]
+                            (when f @f)))
+              keys [:sync true 77 (str "lock-" 42)]
+              a (atom nil) p (promise) r (ref nil)
+              _ @(future [@a (realized? p) @r])
+              _ (jolt.arena/with-arena
+                  (reset! a (vector 1))
+                  (add-watch a :check (fn [& _] nil))
+                  (deliver p (vector 2))
+                  (dosync (ref-set r (vector 3)))
+                  nil)]
+          [(mapv check-key keys) @a @p @r])
+    """, "[[42 42 42 42] [1] [2] [3]]") } } }
+}
+
+test "jolt_review_snapshot_eviction_skips_user_catch" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [r (ref 0) n (atom 0) log (atom [])
+              _ @(future @r)
+              v (dosync
+                  (when (= 1 (swap! n inc))
+                    @(future (dotimes [_ 64] (dosync (alter r inc)))))
+                  (try (let [x @r] (swap! log conj x) x)
+                       (catch Throwable e (swap! log conj :caught))))]
+          [v @n @log])
+    """, "[64 2 [64]]") } } }
+}
+
+test "jolt_review_shutdown_drains_child_after_quarter_second" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+        let source = "(do (future (Thread/sleep 300) @(future 101)) :accepted)"
+        jolt.tests_cli_e2e.check_cached_domain_source(source, ":accepted")
+        for jit in [false, true] {
+            match jolt.rt.domain_pool.eval_multicore_source(source, jit) {
+                .Ok(r) => {
+                    assert r.value_str == ":accepted"
+                    assert r.tasks_submitted == 2u64 && r.tasks_completed == 2u64
+                }
+                .Err(msg) => { dbg(msg); assert false }
+            }
+        }
+    } } }
+}
+
+test "jolt_review_pmap_cancel_on_input_error" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [submitted (atom 0) cancelled (atom 0)]
+          (with-redefs [clojure.core/future-call (fn [_] (swap! submitted inc) (promise))
+                        clojure.core/future-cancel (fn [_] (swap! cancelled inc))]
+            (try (first (pmap identity (map (fn [x] (if (= x 5) (throw (Exception. "input")) x)) (range 9))))
+                 (catch Throwable e nil)))
+          [@submitted @cancelled])
+    """, "[5 5]") } } }
+}
+
+test "jolt_review_eval_code_delta_through_atoms_and_promises" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [a (atom nil) b (promise)
+              f (future (reset! a (eval '(fn [] 11))) nil)
+              g (future (deliver b (eval '(fn [] 22))) nil)]
+          @f @g [(@a) (@b) @(future [(@b) (@a)])])
+    """, "[11 22 [22 11]]") } } }
+}
+
+test "jolt_review_arena_channel_throwable_and_method_tables" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (do (defmulti dispatch identity)
+            (defprotocol P (read-it [x]))
+            (deftype T [])
+            (let [ch (clojure.core.async/chan 1)
+                  _ (jolt.arena/with-arena
+                      (clojure.core.async/alts!! [[ch (vector 42)]]) nil)
+                  e (jolt.arena/with-arena
+                      (let [x (Exception. "outer")]
+                        (.addSuppressed x (Exception. "suppressed")) x))
+                  _ (jolt.arena/with-arena (defmethod dispatch :x [_] 11) nil)
+                  _ (jolt.arena/with-arena (extend-type T P (read-it [_] 22)) nil)]
+              [(clojure.core.async/<!! ch) (alength (.getSuppressed e))
+               (dispatch :x) (read-it (T.))]))
+    """, "[[42] 1 11 22]") } } }
+}
+
+test "jolt_review_concurrent_validator_and_watch_installation" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [a (atom 0) n (atom 0) go (promise) resume (promise)
+              install (future
+                        (try (set-validator! a (fn [v]
+                               (when (= 1 (swap! n inc)) (deliver go true) @resume)
+                               (zero? v))) :bad
+                             (catch IllegalStateException e :ok)))
+              _ @go _ (reset! a 1) _ (deliver resume true)
+              status @install
+              calls (atom 0)
+              jobs (mapv (fn [k] (future (add-watch a k (fn [& _] (swap! calls inc))) nil)) (range 12))]
+          (run! deref jobs)
+          (reset! a 2)
+          [status @n (nil? (get-validator a)) @calls])
+    """, "[:ok 2 true 12]") } } }
+}
+
+test "jolt_review_commute_replay_above_16_bits" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (let [r (ref 0)]
+          (dosync (dotimes [_ 65537] (commute r inc)))
+          @r)
+    """, "65537") } } }
+}
+
+test "jolt_review_multimethod_cross_domain_mutations" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } { check_domains("""
+        (do
+          ;; 1. defmulti + defmethod AFTER multicore is already active
+          (let [_ @(future 1)]
+            (defmulti mm-after-mc identity)
+            (defmethod mm-after-mc :x [_] 42)
+            (let [r1 @(future (mm-after-mc :x))
+                  ;; 2. Post-hoc defmethod & remove-method after workers already imported mm-after-mc
+                  _ (defmethod mm-after-mc :y [_] 84)
+                  r2 @(future (mm-after-mc :y))
+                  ;; 3. defmethod performed INSIDE a worker, then called on main & another worker
+                  _ @(future (do (defmethod mm-after-mc :w [_] 99) :ok))
+                  r3 (mm-after-mc :w)
+                  r4 @(future (mm-after-mc :w))
+                  ;; 4. remove-method propagated to workers
+                  _ (remove-method mm-after-mc :x)
+                  r5 @(future (contains? (methods mm-after-mc) :x))]
+              [r1 r2 r3 r4 r5])))
+    """, "[42 84 99 99 false]") } } }
+}
