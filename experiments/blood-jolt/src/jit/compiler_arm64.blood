@@ -1294,6 +1294,7 @@ pub const SP_OBJ_DELAY_REALIZED: u64 = 22u64
 pub const SP_OBJ_PROMISE_REALIZED: u64 = 23u64
 pub const SP_OBJ_SYM: u64 = 24u64
 pub const SP_OBJ_VECSEQ: u64 = 25u64
+pub const SP_OBJ_QUEUE: u64 = 26u64
 
 pub const SP_OF_FLAG_HAS_META: u64 = 4u64
 pub const SP_OF_FLAG_FIELDS_INLINE: u64 = 8u64
@@ -1523,7 +1524,7 @@ priv fn emit_sp_jump_target(
 priv fn is_sp_host1_inlined(hid: u32) -> bool {
     hid == 80u32 || hid == 81u32 || hid == 85u32 || hid == 86u32 || hid == 87u32 || hid == 88u32
         || hid == 89u32 || hid == 90u32 || hid == 98u32 || hid == 100u32
-        || hid == 109u32 || hid == 110u32 || hid == 113u32
+        || (hid >= 109u32 && hid <= 113u32)
         || (hid >= 122u32 && hid <= 131u32) || hid == 133u32
         || hid == 144u32 || hid == 145u32 || hid == 151u32
         || (hid >= 160u32 && hid <= 176u32) || hid == 180u32
@@ -1555,6 +1556,15 @@ priv fn emit_sp_box_hit(mut a: jolt.jit.arm64_asm.AsmBuf, val_x: u8, miss_lbl: u
     a.ret()
 }
 
+// Each speculative successor is consumed once. Repeated rest/next/pop
+// on the same persistent view takes the ordinary allocation path.
+priv fn emit_sp_take_successor(mut a: jolt.jit.arm64_asm.AsmBuf, hit_lbl: u64, miss_lbl: u64) {
+    a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 16)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X4, miss_lbl)
+    a.str_x_imm(jolt.jit.arm64_asm.XZR, jolt.jit.arm64_asm.X14, 16)
+    let _ = a.b_label(hit_lbl)
+}
+
 /// Pinned leaf stub: `X9 = skind (0=seq, 1=first, 2=rest, 3=next)`, `X3 = src`.
 /// Returns `X0 = 1, X4 = result` on hit; `X0 = 0` on miss.
 /// Preserves `X1, X2, X11, X12, X19..X26, X18, SP`.
@@ -1569,7 +1579,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let is_first = a.new_label()
     let is_rest = a.new_label()
     let is_next = a.new_label()
-    let vecseq_advance = a.new_label()
+    let seq_advance = a.new_label()
 
     // Handle nil directly.
     a.mov_imm64(jolt.jit.arm64_asm.X15, jolt.jit.host.JVAL_NIL)
@@ -1625,6 +1635,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_ret_self)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_cnt)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_cnt)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECTOR.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_cnt)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_SUBVEC.to_u16())
@@ -1671,6 +1683,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, first_load)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, first_chk_list)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, first_chk_list)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECTOR.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, first_chk_list)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_SUBVEC.to_u16())
@@ -1706,8 +1720,10 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, rest_chk_vec)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_SUBVEC.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, rest_chk_vec)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_advance)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, vecseq_advance)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_advance)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_RANGE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, rest_chk_range)
     let _ = a.b_label(miss_lbl)
@@ -1746,8 +1762,10 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_chk_vec)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_SUBVEC.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_chk_vec)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_advance)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, vecseq_advance)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_advance)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_RANGE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_chk_range)
     let _ = a.b_label(miss_lbl)
@@ -1794,6 +1812,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_lbl)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_tail_cnt)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_tail_cnt)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECTOR.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_tail_cnt)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_SUBVEC.to_u16())
@@ -1812,9 +1832,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_nil)
     let _ = a.b_label(hit_lbl)
 
-    // Each speculative successor is consumed once. Repeated rest/next
-    // on the same persistent view takes the ordinary allocation path.
-    a.bind_label(vecseq_advance)
+    a.bind_label(seq_advance)
     a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
     a.cmp_imm(jolt.jit.arm64_asm.X15, 1u16)
     let have_more = a.new_label()
@@ -1823,10 +1841,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_empty_list)
     let _ = a.b_label(hit_nil)
     a.bind_label(have_more)
-    a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 16)
-    let _ = a.cbz_label(jolt.jit.arm64_asm.X4, miss_lbl)
-    a.str_x_imm(jolt.jit.arm64_asm.XZR, jolt.jit.arm64_asm.X14, 16)
-    let _ = a.b_label(hit_lbl)
+    emit_sp_take_successor(mut a, hit_lbl, miss_lbl)
 
     a.bind_label(hit_empty_list)
     a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_EMPTY_LIST_WORD))
@@ -1910,6 +1925,7 @@ priv fn emit_sp_h1_seq_and_range(
     let sc_map = a.new_label()
     let sc_rec = a.new_label()
     let sc_me = a.new_label()
+    let sc_queue = a.new_label()
     let sc_unrl = a.new_label()
     a.bind_label(sc_loop)
     a.mov_imm64(jolt.jit.arm64_asm.X15, jolt.jit.host.JVAL_NIL)
@@ -1950,6 +1966,8 @@ priv fn emit_sp_h1_seq_and_range(
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, sc_me)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, sc_me)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, sc_queue)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LAZY_UNREALIZED.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, sc_unrl)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LAZY_REALIZED.to_u16())
@@ -1986,6 +2004,9 @@ priv fn emit_sp_h1_seq_and_range(
     a.bind_label(sc_rec)
     a.mov_imm64(jolt.jit.arm64_asm.X4, jolt.jit.host.JVAL_FIXNUM_PREFIX | 4u64)
     let _ = a.b_label(hit_lbl)
+    a.bind_label(sc_queue)
+    a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X15, sc_empty)
     a.bind_label(sc_me)
     a.mov_imm64(jolt.jit.arm64_asm.X4, jolt.jit.host.JVAL_FIXNUM_PREFIX | 5u64)
     let _ = a.b_label(hit_lbl)
@@ -2059,6 +2080,8 @@ priv fn emit_sp_h1_seq_and_range(
     a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 0, 8)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_DEFTYPE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_OTHER_NON_LAZY.to_u16())
@@ -2250,6 +2273,8 @@ priv fn emit_sp_h1_coll_preds(
     a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 0, 8)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_DEFTYPE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_OTHER_NON_LAZY.to_u16())
@@ -2272,6 +2297,8 @@ priv fn emit_sp_h1_coll_preds(
     a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 0, 8)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_DEFTYPE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_OTHER_NON_LAZY.to_u16())
@@ -2531,6 +2558,8 @@ pub fn emit_sparkplug_host1_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let l_key = a.new_label()
     let l_val = a.new_label()
     let l_empty = a.new_label()
+    let l_peek = a.new_label()
+    let l_pop = a.new_label()
     let l_vec_q = a.new_label()
     let l_map_q = a.new_label()
     let l_set_q = a.new_label()
@@ -2601,6 +2630,10 @@ pub fn emit_sparkplug_host1_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_key)
     a.cmp_imm(jolt.jit.arm64_asm.X9, 110u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_val)
+    a.cmp_imm(jolt.jit.arm64_asm.X9, jolt.vm.eval.HFN_ST_PEEK.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_peek)
+    a.cmp_imm(jolt.jit.arm64_asm.X9, jolt.vm.eval.HFN_ST_POP.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_pop)
     a.cmp_imm(jolt.jit.arm64_asm.X9, 113u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_empty)
     let _ = a.b_label(miss_lbl)
@@ -2692,6 +2725,31 @@ pub fn emit_sparkplug_host1_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.cmp_imm(jolt.jit.arm64_asm.X9, 188u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_int)
     let _ = a.b_label(miss_lbl)
+
+    a.bind_label(l_peek)
+    emit_sp_load_obj_meta(mut a, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, miss_lbl)
+    a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 0, 8)
+    let peek_head = a.new_label()
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, peek_head)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss_lbl)
+    a.bind_label(peek_head)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 8)
+    let _ = a.b_label(hit_lbl)
+
+    a.bind_label(l_pop)
+    emit_sp_load_obj_meta(mut a, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, miss_lbl)
+    a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 0, 8)
+    let pop_list = a.new_label()
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, pop_list)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss_lbl)
+    emit_sp_take_successor(mut a, hit_lbl, miss_lbl)
+    a.bind_label(pop_list)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 16)
+    let _ = a.b_label(hit_lbl)
 
     emit_sp_h1_seq_and_range(
         mut a, miss_lbl, hit_lbl, hit_true, hit_false, hit_nil, hit_self,
@@ -2811,6 +2869,8 @@ priv fn emit_sp_h2_can_eager_into(
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, from_follow_lazy)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LAZY_SLOW.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_OTHER_NON_LAZY.to_u16())
@@ -5635,6 +5695,8 @@ pub fn compile_sparkplug_arm64_full(
                 a.cmp_imm(jolt.jit.arm64_asm.X9, SP_OBJ_VECTOR.to_u16())
                 let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, load_hi32)
                 a.cmp_imm(jolt.jit.arm64_asm.X9, SP_OBJ_VECSEQ.to_u16())
+                let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, load_hi32)
+                a.cmp_imm(jolt.jit.arm64_asm.X9, SP_OBJ_QUEUE.to_u16())
                 let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, load_hi32)
                 a.cmp_imm(jolt.jit.arm64_asm.X9, SP_OBJ_SUBVEC.to_u16())
                 let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, load_hi32)

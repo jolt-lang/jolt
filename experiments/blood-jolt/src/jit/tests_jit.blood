@@ -6181,6 +6181,60 @@ priv fn make_mock_seq_proto(name: str, miss_val: jolt.vm.value.JVal) -> jolt.vm.
     }
 }
 
+test "jolt_jit_persistent_queue_shared_and_advanced_tails" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !(jolt.jit.host.detect_target().arch is .Arm64) { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let q = jolt.vm.ops.queue_empty(mut vm.heap)
+            for i in 0..140u64 {
+                if i == 66 {
+                    for _ in 0..9 { q = jolt.vm.ops.queue_pop(mut vm.heap, q).ok() ?? q }
+                }
+                q = jolt.vm.ops.queue_conj(mut vm.heap, q, jolt.vm.value.JVal.fixnum(i.to_i64())).ok() ?? q
+            }
+            let meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(jolt.vm.value.JVal.fixnum(1), q)])
+            q = jolt.vm.ops.coll_with_meta(mut vm.heap, q, meta).ok() ?? q
+            let pb = jolt.rt.seq_transduce.ProtoBuilder.new("queue-walk", "test", 8)
+            pb.add_arity(1, false)
+            pb.emit_load_fixnum(1, 9)
+            let lp = pb.pc()
+            pb.emit_abc(jolt.vm.bytecode.OP_SEQ, 2, 0, 0)
+            let done = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2)
+            pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 3, 0, 0)
+            pb.emit_call_host(2, jolt.vm.eval.HFN_ST_PEEK, 1)
+            pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 2, 2, 1)
+            let bad_value = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2)
+            // The old queue is still live after pop. Advancing the same
+            // view twice must yield independent persistent snapshots.
+            pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 0, 0)
+            pb.emit_call_host(3, jolt.vm.eval.HFN_ST_POP, 1)
+            pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 0, 0)
+            pb.emit_call_host(5, jolt.vm.eval.HFN_ST_POP, 1)
+            pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 2, 3, 5)
+            let aliased = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 2)
+            pb.emit_abc(jolt.vm.bytecode.OP_INC, 1, 1, 0)
+            pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 0, 3, 0)
+            pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0, lp)
+            pb.patch_jump(done, pb.pc())
+            pb.emit_load_fixnum(2, 140)
+            pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 2, 1, 2)
+            let early = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2)
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+            for j in [bad_value, aliased, early] { pb.patch_jump(j, pb.pc()) }
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+            let pid = pb.finish(mut vm)
+            vm.protos[pid.to_u64()].call_count = 5
+            let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [q], 10000, 1)
+            let .Ok(empty) = res else { assert false; return }
+            assert jolt.vm.ops.coll_meta(vm.heap, empty) == meta
+            assert jolt.vm.ops.queue_peek(vm.heap, empty).is_nil()
+            assert jolt.vm.ops.queue_peek(vm.heap, q) == jolt.vm.value.JVal.fixnum(9)
+            assert yields > 0 && yields < 160
+        }
+    }
+}
+
 test "jolt_jit_vecseq_forward_reverse_and_forks" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {
