@@ -3,6 +3,7 @@ namespace jolt.vm.chunk
 // These operations are pure on fixnums. Returning nil for any unsupported
 // input restarts the chunk in the regular callback loop, including promotion,
 // type errors and effects. Neither this helper nor its caller forces the tail.
+@inline(always)
 priv fn unary(hid: u32, x: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     if !x.is_fixnum() { return jolt.vm.value.JVal.nil() }
     let v = x.as_fixnum()
@@ -25,6 +26,7 @@ priv struct Output {
     len: u64
 }
 
+@inline(always)
 priv fn append(
     mut out: Output, hid: u32, mut plan: jolt.vm.chunk_math.Program, filter: bool, x: jolt.vm.value.JVal
 ) -> bool {

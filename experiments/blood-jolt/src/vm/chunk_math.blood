@@ -14,6 +14,7 @@ pub struct Program {
 // Outside the fixnum range, hence unusable as a successful intermediate.
 pub const MISS: i64 = std.i64.MAX
 
+@inline(always)
 @overflow(wrap)
 priv fn arithmetic(op: u8, x: i64, y: i64) -> i64 {
     let v = match op {
@@ -43,6 +44,7 @@ priv fn arithmetic(op: u8, x: i64, y: i64) -> i64 {
     if jolt.vm.value.fits_fixnum(v) { v } else { MISS }
 }
 
+@inline(always)
 pub fn run(mut p: Program, x: i64, y: i64) -> i64 {
     p.regs[0] = x
     p.regs[1] = y
