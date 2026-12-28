@@ -7678,12 +7678,22 @@ test "jolt_jit_protocol_extension_rechecks_both_registries_and_interop" {
             pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
             let pid = pb.finish(mut vm)
             vm.protos[pid.to_u64()].call_count = 5
+            let cache: Vec<jolt.vm.protocol.Registration> = []
             for change in 0..4u64 {
                 let first = if change == 1 { other } else { m }
                 let second = if change == 2 { other } else { m }
                 assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, main, tid, [first, nil_v]).is_ok()
                 assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, sub, tid, [second]).is_ok()
-                jolt.vm.var_ns.set_var_root(mut vm.env, iface_id, if change == 3 { vm.heap.empty_map_val } else { root })
+                jolt.vm.var_ns.set_var_root(mut vm.env, iface_id, root)
+                if change == 0 || change == 3 {
+                    assert jolt.vm.protocol.extension_is_current(mut cache, vm, tid, descriptor, pairs)
+                    assert jolt.vm.protocol.extension_is_current(mut cache, vm, tid, descriptor, pairs)
+                }
+                if change == 3 {
+                    // An interop-only update leaves the protocol version intact.
+                    jolt.vm.var_ns.set_var_root(mut vm.env, iface_id, vm.heap.empty_map_val)
+                }
+                assert jolt.vm.protocol.extension_is_current(mut cache, vm, tid, descriptor, pairs) == (change == 0)
                 let (result, _, _, _) = run_sparkplug_test_vm_with_host(mut vm, pid, [], 1000, 1) { mut _vm2, id, args =>
                     assert id == hid && args.len() == 4
                     .Ok(other)

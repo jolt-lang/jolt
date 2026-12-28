@@ -194,6 +194,7 @@ pub struct JitEngine {
     pub proto_ic: Vec<u64>
     pub proto_ic_addr: u64
     pub proto_ic_len: u64
+    pub proto_extensions: Vec<jolt.vm.protocol.Registration>
     pub proto_ver: Vec<u64>
     pub proto_ver_addr: u64
     pub proto_ver_len: u64
@@ -522,6 +523,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         proto_ic: []
         proto_ic_addr: 0u64
         proto_ic_len: 0u64
+        proto_extensions: []
         proto_ver: []
         proto_ver_addr: 0u64
         proto_ver_len: 0u64
@@ -666,6 +668,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         proto_ic: []
         proto_ic_addr: 0u64
         proto_ic_len: 0u64
+        proto_extensions: []
         proto_ver: []
         proto_ver_addr: 0u64
         proto_ver_len: 0u64
@@ -777,6 +780,7 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.proto_ic.clear()
     engine.proto_ic_addr = 0u64
     engine.proto_ic_len = 0u64
+    engine.proto_extensions.clear()
     engine.proto_ver.clear()
     engine.proto_ver_addr = 0u64
     engine.proto_ver_len = 0u64
@@ -8262,7 +8266,7 @@ priv fn fast_sp_user_host_leaf(
             || jolt.vm.intern.get_str_view(vm.heap.intern.strings, tag.as_string_id()) == "Object" { return 0u8 }
         let descriptor = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 2] }
         let pairs = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 3] }
-        if !jolt.vm.protocol.extension_is_current(vm, tid.as_fixnum().to_u32(), descriptor, pairs) { return 0u8 }
+        if !jolt.vm.protocol.extension_is_current(mut engine.proto_extensions, vm, tid.as_fixnum().to_u32(), descriptor, pairs) { return 0u8 }
         engine.burst_regs[dst_idx] = jolt.vm.value.JVal.nil().word
         return 1u8
     }

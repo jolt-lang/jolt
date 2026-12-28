@@ -41,14 +41,36 @@ priv fn has_method(
     jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, pid, tid, index.to_u16()) == .Some(expected)
 }
 
+// Each entry records immutable identities after a full registration check.
+// A collection that can recycle their object IDs changes heap.mirror_gen.
+// Registrations in arenas deliberately stay on the general path.
+@derive(Copy, Eq)
+pub struct Registration {
+    descriptor: u64
+    pairs: u64
+    iface_root: u64
+    protocol_version: u64
+    heap_gen: u64
+}
+
 // A repeated reify registers the same static trampolines, while its captures
 // live in a fresh per-instance vector. A partial extension clears the missing
 // methods on the main protocol but leaves their individual registries alone.
 // A redefinition, changed method or JVM interface takes the normal host path.
 pub fn extension_is_current(
-    vm: jolt.vm.eval.Vm, tid: u32, descriptor: jolt.vm.value.JVal, pairs: jolt.vm.value.JVal
+    mut cache: Vec<Registration>, vm: jolt.vm.eval.Vm,
+    tid: u32, descriptor: jolt.vm.value.JVal, pairs: jolt.vm.value.JVal
 ) -> bool {
-    if vm.heap.arena_depth != 0 || tid.to_u64() >= vm.env.types.len() || !descriptor.is_obj() || !pairs.is_obj() { return false }
+    if vm.heap.tx_recording || vm.heap.arena_depth != 0 || tid.to_u64() >= vm.env.types.len() || !descriptor.is_obj() || !pairs.is_obj() { return false }
+    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*type-iface-methods*") else { return false }
+    let root = vm.env.vars[vid.to_u64()].root
+    let registration = Registration {
+        descriptor: descriptor.word, pairs: pairs.word, iface_root: root.word,
+        protocol_version: vm.env.protocol_version, heap_gen: vm.heap.mirror_gen
+    }
+    let tu = tid.to_u64()
+    if tu < cache.len() && cache[tu] == registration { return true }
+
     let ou = pairs.as_obj_id().to_u64()
     if ou >= vm.heap.objs.len() || !vm.heap.objs[ou].alive { return false }
     let .ArrayMap { off, len, .. } = vm.heap.objs[ou].obj else { return false }
@@ -66,9 +88,8 @@ pub fn extension_is_current(
         let method = jolt.vm.ops.map_get(vm.heap, pairs, name, jolt.vm.value.JVal.nil())
         if !has_method(vm, tid, main.as_fixnum().to_u32(), count, i, method) { return false }
     }
-    let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, "__jolt.rt", "*type-iface-methods*") else { return false }
-    let root = vm.env.vars[vid.to_u64()].root
     let .Some(iface) = jolt.vm.ops.map_get_opt(vm.heap, root, jolt.vm.value.JVal.fixnum(tid.to_i64())) else { return false }
+    if !jolt.vm.ops.is_map_val(vm.heap, root) || !jolt.vm.ops.is_map_val(vm.heap, iface) { return false }
     for i in 0..len.to_u64() {
         let slot = off.to_u64() + i * 2
         let key = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(slot) }
@@ -79,5 +100,11 @@ pub fn extension_is_current(
         if !has_method(vm, tid, sub.as_fixnum().to_u32(), 1, 0, method) { return false }
         if jolt.vm.ops.map_get_opt(vm.heap, iface, key) != .Some(method) { return false }
     }
+    while cache.len() <= tu {
+        cache.push(Registration {
+            descriptor: 0, pairs: 0, iface_root: 0, protocol_version: 0, heap_gen: 0
+        })
+    }
+    cache[tu] = registration
     true
 }
