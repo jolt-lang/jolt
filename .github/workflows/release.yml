@@ -575,6 +575,11 @@ jobs:
         if: ${{ !matrix.termux }}
         run: |
           set -eo pipefail
+          # The Linux build ran as root in its container, so target/ is root's.
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo mkdir -p target/api
+            sudo chown "$(id -u)" target/api
+          fi
           mkdir -p target/api
           jolt="$(pwd)/target/release/jolt"
           if [ "${{ runner.os }}" = "Windows" ]; then jolt="${jolt}.exe"; fi
