@@ -7874,6 +7874,42 @@ test "jolt_jit_wave2b_protocol_ic_tail_fusion_and_invalidation" {
     }
 }
 
+test "jolt_jit_nth_default_checks_bounds_and_preserves_false_values" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let cpu = jolt.jit.host.detect_target()
+            if !cpu.is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let nil_v = jolt.vm.value.JVal.nil()
+            let no = jolt.vm.value.JVal.false_val()
+            let nf = vm.heap.empty_vec_val
+            let pair = jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: no, val: nil_v })
+            let v = jolt.vm.ops.vec_from_slice(mut vm.heap, [no, nil_v])
+            let pb = jolt.rt.seq_transduce.ProtoBuilder.new("index-default", "test", 3)
+            pb.add_arity(3, false)
+            // Deliberately alias the default register with the result.
+            pb.emit_abc(jolt.vm.bytecode.OP_NTH_DEFAULT, 2, 0, 1)
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+            let pid = pb.finish(mut vm)
+            vm.protos[pid.to_u64()].call_count = 5
+            for src in [pair, v] {
+                for idx in [-1i64, 0, 1, 2, 2147483647, 2147483648, 4294967296] {
+                    let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid,
+                        [src, jolt.vm.value.JVal.fixnum(idx), nf], 10000, 1)
+                    if idx > std.i32.MAX.to_i64() {
+                        assert res.is_err()
+                        if cpu.arch is .Arm64 { assert yields > 0 }
+                    } else {
+                        let .Ok(out) = res else { assert false; return }
+                        assert out == (if idx == 0 { no } else if idx == 1 { nil_v } else { nf })
+                        if cpu.arch is .Arm64 { assert yields == 0 }
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "jolt_jit_wave2b_nth_std_trie_and_fallbacks" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {
