@@ -1,0 +1,144 @@
+#!/usr/bin/env bb
+;; Self-test suite for bench/generated-project:
+;;   - Hunt-code parsing, presets, overrides, and error handling
+;;   - Byte-for-byte generation determinism
+;;   - Every preset generates valid readable Clojure + runnable oracle.bb
+;;   - Optional --chez BIN and/or --blood BIN end-to-end oracle parity across
+;;     representative presets, AOT cache reuse, and watch-stream semantic edits.
+(ns generated-project.test
+  (:require [babashka.fs :as fs]
+            [babashka.process :as process]
+            [clojure.edn :as edn]
+            [clojure.string :as str]
+            [edamame.core :as edamame]))
+
+(def kit (fs/parent (fs/absolutize *file*)))
+(load-file (str (fs/path kit "profiles.bb")))
+(alias 'prof 'generated-project.profiles)
+
+(defn parse-args [args]
+  (loop [[a & more] args opts {:chez nil :blood nil}]
+    (case a
+      nil opts
+      "--chez" (recur (rest more) (assoc opts :chez (let [v (first more)]
+                                                      (or (some-> (fs/which v) str) (str (fs/absolutize v))))))
+      "--blood" (recur (rest more) (assoc opts :blood (str (fs/absolutize (first more)))))
+      (throw (ex-info (str "Unknown arg: " a) {:arg a})))))
+
+(defn assert! [cond msg]
+  (when-not cond
+    (throw (ex-info (str "ASSERTION FAILED: " msg) {}))))
+
+(defn sh-ok [& args]
+  (:out (process/check (apply process/sh args))))
+
+(defn tree-hashes [dir]
+  (into (sorted-map)
+        (for [p (fs/glob dir "**")
+              :when (fs/regular-file? p)
+              :let [rel (str (fs/relativize dir p))]]
+          [rel (String. (fs/read-all-bytes p) "UTF-8")])))
+
+(defn check-readable-clj [dir]
+  (doseq [f (fs/glob (fs/path dir "src") "**.clj")]
+    (edamame/parse-string-all (slurp (str f)) {:all true :auto-resolve name})))
+
+(defn delete-tree-safe! [p]
+  (loop [tries 8]
+    (let [ok? (try (fs/delete-tree p) true
+                   (catch Exception _ false))]
+      (when (and (not ok?) (pos? tries) (fs/exists? p))
+        (Thread/sleep 50)
+        (recur (dec tries))))))
+
+(defn run-binary-check [dir bin expected-42-1 expected-7-3 expected-work expected-pipe]
+  (let [cdir (fs/create-temp-dir {:prefix "jolt-test-cache-"})]
+    (try
+      (let [run-once (fn [stdin-str]
+                       (let [r (process/sh {:dir (str dir)
+                                            :in stdin-str
+                                            :extra-env {"JOLT_CACHE_DIR" (str cdir)
+                                                        "JOLT_AOT_CACHE" "1"}}
+                                           bin "run" "measure.clj" "42" "1")]
+                         (when-not (zero? (:exit r))
+                           (throw (ex-info (str "Binary failed: " bin " in " dir)
+                                           {:exit (:exit r) :err (:err r) :out (:out r)})))
+                         (str/split-lines (str/trim (:out r)))))
+            lines1 (run-once "run 42 1\nrun 7 3\nworkers 42 2\npipelines 42 2\n")
+            lines2 (run-once "run 42 1\n")]
+        (assert! (= "workload-ready" (first lines1)) (str "missing ready marker: " lines1))
+        (assert! (= expected-42-1 (first (edn/read-string (nth lines1 1))))
+                 (str "42,1 mismatch: expected " expected-42-1 " got " (nth lines1 1)))
+        (assert! (= expected-7-3 (first (edn/read-string (nth lines1 2))))
+                 (str "7,3 mismatch: expected " expected-7-3 " got " (nth lines1 2)))
+        (assert! (= expected-work (first (edn/read-string (nth lines1 3))))
+                 (str "workers mismatch: expected " expected-work " got " (nth lines1 3)))
+        (assert! (= expected-pipe (first (edn/read-string (nth lines1 4))))
+                 (str "pipelines mismatch: expected " expected-pipe " got " (nth lines1 4)))
+        (assert! (= "workload-ready" (first lines2)) "cached run missing ready marker")
+        (assert! (= expected-42-1 (first (edn/read-string (nth lines2 1))))
+                 (str "cached 42,1 mismatch: expected " expected-42-1 " got " (nth lines2 1))))
+      (finally
+        (delete-tree-safe! cdir)))))
+
+(defn -main [args]
+  (let [{:keys [chez blood]} (parse-args args)]
+    (println "1. Testing hunt-code parser & presets...")
+    (assert! (= "M1D1B1P1U1G1R1" (:code (prof/resolve-profile {}))) "default baseline")
+    (assert! (= "M2D2B2P2U3G2R3" (:code (prof/resolve-profile {:preset "spa-penpot"}))) "preset")
+    (assert! (= "M0D2B2P2U0G2R3J2" (:code (prof/resolve-profile {:preset "spa-penpot" :code "M0U0J2"}))) "override")
+    (assert! (= "M1D1B1P1U1G1R1J2" (:code (prof/resolve-profile {:preset "jolt-fibers"}))) "jolt preset")
+    (assert! (try (prof/parse-code "Z1") false (catch Exception _ true)) "reject invalid axis")
+    (assert! (try (prof/parse-code "M4") false (catch Exception _ true)) "reject invalid level")
+
+    (fs/with-temp-dir [tmp {:prefix "jolt-gen-test-"}]
+      (println "2. Testing byte-for-byte determinism...")
+      (let [d1 (fs/path tmp "det-a")
+            d2 (fs/path tmp "det-b")]
+        (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d1) "--seed" "42" "--lines" "3k" "--preset" "dsl-malli")
+        (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d2) "--seed" "42" "--lines" "3k" "--preset" "dsl-malli")
+        (assert! (= (tree-hashes d1) (tree-hashes d2)) "determinism mismatch"))
+
+      (println "3. Testing generation, syntax & oracle across all 18 presets...")
+      (doseq [preset (sort (keys prof/presets))]
+        (let [d (fs/path tmp (str "preset-" preset))]
+          (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d) "--seed" "42" "--lines" "2k" "--preset" preset)
+          (check-readable-clj d)
+          (let [o1 (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "42" "1")))
+                o2 (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "7" "3")))
+                op (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "--pipelines" "42" "2")))]
+            (assert! (and (<= 0 o1 1000002) (<= 0 o2 1000002) (<= 0 op 1000002))
+                     (str "oracle bounds on " preset)))))
+
+      (when (or chez blood)
+        (let [test-presets ["calibrated" "macro-hater" "macro-maxxer" "data-maxxer"
+                            "compute-maxxer" "biz-maxxer" "proto-maxxer" "defmethod-maxxer"
+                            "spa-penpot" "dsl-malli" "engine-datascript"
+                            "jolt-fibers" "jolt-runtime-maxxer"]]
+          (println (format "4. End-to-end oracle + AOT-cache parity across %d presets..." (count test-presets)))
+          (doseq [preset test-presets]
+            (let [d (fs/path tmp (str "preset-" preset))
+                  o1 (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "42" "1")))
+                  o2 (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "7" "3")))
+                  ow (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "--workers" "42" "2")))
+                  op (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "--pipelines" "42" "2")))]
+              (when chez
+                (run-binary-check d chez o1 o2 ow op))
+              (when blood
+                (run-binary-check d blood o1 o2 ow op))
+              (println (format "   OK %-20s (42,1=%d  7,3=%d  work=%d  pipe=%d)" preset o1 o2 ow op)))))
+
+        (println "5. Testing watch-stream semantic mutations & AOT cache invalidation...")
+        (let [d (fs/path tmp "wstream-check")]
+          (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d) "--seed" "42" "--lines" "3k"
+                 "--preset" "watch-chaos" "--watch-steps" "8")
+          (let [cmd (cond-> ["bb" (str (fs/path kit "reload-bench.bb")) (str d) "--watch-stream"]
+                      blood (into ["--blood" blood])
+                      chez (into ["--chez" chez]))]
+            (print (apply sh-ok cmd)))))
+
+      (println "ALL TESTS PASSED."))))
+
+(when (= (fs/absolutize *file*)
+         (some-> (System/getProperty "babashka.file") fs/absolutize))
+  (-main *command-line-args*))
