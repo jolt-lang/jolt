@@ -4923,6 +4923,114 @@ test "jolt_jit_sparkplug_capacity_exhaustion_handoff" {
     }
 }
 
+priv fn wide_integer_proto(op: u8, result: u8) -> jolt.vm.bytecode.FnProto {
+    // (cast (op (+ n offset) divisor)), with the cast itself supplied at runtime.
+    make_proto("wide_arithmetic", 4, 8, [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 5, 0, 1)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 6, 2, 0)
+        jolt.vm.bytecode.enc_abc(op, 4, 5, 6)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 7, 3, 1)
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, result, 0, 0)
+    ], [])
+}
+
+test "jolt_jit_wide_integer_single_use_and_handlers" {
+    let proto = wide_integer_proto(jolt.vm.bytecode.OP_REM, 7)
+    let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(proto) else { assert false; return }
+    assert jolt.jit.wide_int.collect(plan, []).is_empty()
+    let chains = jolt.jit.wide_int.collect(plan, [(4, 123)])
+    assert chains.len() == 1 && chains[0].pc == 0 && chains[0].cost == 4
+    assert chains[0].resume_addr == 123 && chains[0].dst == 7
+
+    // A second read must observe the original BigInt, even if the cast succeeds.
+    let .Ok(live) = jolt.jit.plan.build_sparkplug_plan(wide_integer_proto(jolt.vm.bytecode.OP_REM, 4)) else { assert false; return }
+    assert jolt.jit.wide_int.collect(live, [(4, 123)]).is_empty()
+    let .Ok(prefix) = jolt.jit.plan.build_sparkplug_plan(wide_integer_proto(jolt.vm.bytecode.OP_REM, 5)) else { assert false; return }
+    let rest = jolt.jit.wide_int.collect(prefix, [(4, 123)])
+    assert rest.len() == 1 && rest[0].pc == 2 && rest[0].cost == 2
+    proto.handlers.push(jolt.vm.bytecode.HandlerSpec {
+        catch_class: jolt.vm.value.JVal.nil()
+        catch_pc: 4
+        finally_pc: 4
+        exc_reg: 0
+        has_catch: true
+        has_finally: true
+    })
+    let .Ok(handler) = jolt.jit.plan.build_sparkplug_plan(proto) else { assert false; return }
+    assert jolt.jit.wide_int.collect(handler, [(4, 123)]).is_empty()
+}
+
+test "jolt_jit_wide_integer_matches_numeric_tower" {
+    let heap = jolt.vm.heap.Heap.new()
+    let max = jolt.vm.value.FIXNUM_MAX
+    let min = jolt.vm.value.FIXNUM_MIN
+    let divisors: Vec<i64> = [-7, 0, 1, -65536, 4294967296, 4294967297, max, min]
+    let offsets: Vec<i64> = [-1, 0, 1, min, max]
+    for op in [jolt.vm.bytecode.OP_REM, jolt.vm.bytecode.OP_MOD, jolt.vm.bytecode.OP_QUOT] {
+        let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(wide_integer_proto(op, 7)) else { assert false; return }
+        let chains = jolt.jit.wide_int.collect(plan, [(4, 123)])
+        for negative in [false, true] {
+            for limbs in [0u64, 2, 4, 7, 8] {
+                let n = bbp.vm.integer.BigInt.zero()
+                for _ in 0..limbs { n.d.push(65535) }
+                n.negative = negative && limbs != 0
+                let a = jolt.vm.ops.alloc_bigint(mut heap, move n)
+                for offset in offsets {
+                    let b = jolt.vm.value.JVal.fixnum(offset)
+                    let .Ok(sum) = jolt.vm.ops.add_checked(mut heap, a, b) else { assert false; return }
+                    for d in divisors {
+                        let div = jolt.vm.value.JVal.fixnum(d)
+                        let answer = match op {
+                            jolt.vm.bytecode.OP_REM => jolt.vm.ops.rem_op(mut heap, sum, div)
+                            jolt.vm.bytecode.OP_MOD => jolt.vm.ops.mod_op(mut heap, sum, div)
+                            _ => jolt.vm.ops.quot_op(mut heap, sum, div)
+                        }
+                        for id in [jolt.vm.eval.HFN_CORE_LONG, jolt.vm.eval.HFN_CORE_INT, jolt.vm.eval.HFN_CORE_INC] {
+                            let f = jolt.vm.value.JVal.host_fn_id(id)
+                            let actual = jolt.jit.wide_int.evaluate(chains[0], heap, [a.word, b.word, div.word, f.word], 0)
+                            let expected: Option<u64> = .None
+                            if limbs <= 7 && id != jolt.vm.eval.HFN_CORE_INC && answer is .Ok(value) {
+                                let cast = if id == jolt.vm.eval.HFN_CORE_LONG {
+                                    jolt.vm.ops.cast_long(mut heap, value)
+                                } else {
+                                    jolt.vm.ops.cast_int(mut heap, value)
+                                }
+                                if cast is .Ok(v) && v.is_fixnum() { expected = .Some(v.word) }
+                            }
+                            assert actual == expected
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "jolt_jit_wide_integer_burst_steps_and_fallback" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for q in [1u64, 3, 4, 5, 17] {
+                let vm = jolt.vm.eval.Vm.new()
+                let .Ok(pid) = jolt.vm.eval.register_proto(mut vm, wide_integer_proto(jolt.vm.bytecode.OP_REM, 7)) else { assert false; return }
+                let n = jolt.vm.ops.alloc_bigint(mut vm.heap, jolt.vm.ops.bigint_from_u64(std.u64.MAX))
+                vm.protos[pid.to_u64()].call_count = 5
+                let before = vm.heap.total_allocs
+                let (res, steps, _, _) = run_sparkplug_test_vm(mut vm, pid, [
+                    n
+                    jolt.vm.value.JVal.fixnum(1)
+                    jolt.vm.value.JVal.fixnum(3)
+                    jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_LONG)
+                ], q, 1)
+                assert res == .Ok(jolt.vm.value.JVal.fixnum(1))
+                // With enough budget only the test fiber handle is allocated.
+                if q >= 4 { assert vm.heap.total_allocs == before + 1 }
+                assert steps == 5
+            }
+        }
+    }
+}
+
 test "jolt_jit_sparkplug_step_budget_exact_parity" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

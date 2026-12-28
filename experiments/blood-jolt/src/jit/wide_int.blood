@@ -1,0 +1,249 @@
+namespace jolt.jit.wide_int
+
+// A failed fixnum guard need not materialize a whole frame. If an exact
+// arithmetic expression ends in a primitive conversion, keep its temporary
+// BigInts in two machine words and resume at the next basic block. Either the
+// entire expression succeeds or the initial guard takes its usual bailout.
+
+@derive(Copy)
+priv enum Operation {
+    Add
+    Sub
+    Neg
+    Rem
+    Mod
+    Quot
+}
+
+@derive(Copy)
+priv enum Input {
+    Reg(u16)
+    Literal(i64)
+}
+
+@derive(Copy)
+priv struct Step {
+    op: Operation
+    rhs: Input
+}
+
+pub struct Chain {
+    pub pc: u32
+    pub resume_addr: u64
+    pub cost: u64
+    pub dst: u16
+    callee: u16
+    lhs: u16
+    steps: Vec<Step>
+}
+
+// Only elide writes when the destination has exactly one read in the
+// entire function. Restrict the pass to small frames and reject implicit
+// register uses (e.g. closure capture) we cannot account for. Handlers
+// and continuation capture can also expose a frame outside the normal CFG.
+priv fn single_reads(plan: jolt.jit.plan.JitPlan) -> u64 {
+    if plan.max_regs > 64 || !plan.handler_pcs.is_empty() { return 0 }
+    let seen: u64 = 0
+    let repeated: u64 = 0
+    for insn in plan.insns {
+        let used = match insn.op {
+            .Nop | .LoadNil { .. } | .LoadTrue { .. } | .LoadFalse { .. }
+            | .LoadFixnum { .. } | .LoadConst { .. } | .GetVarRaw { .. }
+            | .GetVarIcRaw { .. } | .GetUpval { .. } | .Jump { .. } => 0u64
+            .Move { src, .. } | .Inc { src, .. } | .Dec { src, .. } | .Neg { src, .. }
+            | .BitNot { src, .. } | .Return { src } => 1u64 << src.to_u64()
+            .JumpIfTruthy { cond, .. } | .JumpIfFalsy { cond, .. }
+            | .JumpIfNil { cond, .. } | .JumpIfNotNil { cond, .. } => 1u64 << cond.to_u64()
+            .Add { lhs, rhs, .. } | .Sub { lhs, rhs, .. } | .Mul { lhs, rhs, .. }
+            | .Quot { lhs, rhs, .. } | .Rem { lhs, rhs, .. } | .Mod { lhs, rhs, .. }
+            | .Lt { lhs, rhs, .. } | .Le { lhs, rhs, .. } | .Gt { lhs, rhs, .. }
+            | .Ge { lhs, rhs, .. } | .Eq { lhs, rhs, .. } | .NumEq { lhs, rhs, .. }
+            | .Identical { lhs, rhs, .. } | .JumpIfLt { lhs, rhs, .. } | .JumpIfEq { lhs, rhs, .. } => {
+                if lhs == rhs { repeated |= 1u64 << lhs.to_u64() }
+                (1u64 << lhs.to_u64()) | (1u64 << rhs.to_u64())
+            }
+            .Call { fn_reg, argc, .. } | .TailCall { fn_reg, argc } => {
+                if argc >= 63 { return 0 }
+                ((1u64 << (argc.to_u64() + 1)) - 1) << fn_reg.to_u64()
+            }
+            _ => return 0
+        }
+        repeated |= seen & used
+        seen |= used
+    }
+    seen & ~repeated
+}
+
+priv fn arithmetic(op: jolt.jit.plan.PlanOp) -> Option<(u16, u16, Step)> {
+    match op {
+        .Add { dst, lhs, rhs } => .Some((dst, lhs, Step { op: .Add, rhs: .Reg(rhs) }))
+        .Sub { dst, lhs, rhs } => .Some((dst, lhs, Step { op: .Sub, rhs: .Reg(rhs) }))
+        .Rem { dst, lhs, rhs } => .Some((dst, lhs, Step { op: .Rem, rhs: .Reg(rhs) }))
+        .Mod { dst, lhs, rhs } => .Some((dst, lhs, Step { op: .Mod, rhs: .Reg(rhs) }))
+        .Quot { dst, lhs, rhs } => .Some((dst, lhs, Step { op: .Quot, rhs: .Reg(rhs) }))
+        .Inc { dst, src } => .Some((dst, src, Step { op: .Add, rhs: .Literal(1) }))
+        .Dec { dst, src } => .Some((dst, src, Step { op: .Sub, rhs: .Literal(1) }))
+        .Neg { dst, src } => .Some((dst, src, Step { op: .Neg, rhs: .Literal(0) }))
+        _ => .None
+    }
+}
+
+pub fn collect(plan: jolt.jit.plan.JitPlan, resumes: [(u32, u64)]) -> Vec<Chain> {
+    let chains: Vec<Chain> = []
+    if !plan.may_call { return move chains }
+    let single = single_reads(plan)
+    if single == 0 { return move chains }
+    for end in 1..plan.insns.len() {
+        let .Call { ret_reg, fn_reg, argc: 1 } = plan.insns[end].op else { continue }
+        // Walk one block backwards. No external entry may reach an elided read.
+        let lower = end - plan.block_offset[end].to_u64()
+        let i = end
+        let reg = fn_reg + 1
+        let steps: Vec<Step> = []
+        let start = end
+        while i > lower && (single & (1u64 << reg.to_u64())) != 0 {
+            i -= 1
+            let .Some((dst, lhs, step)) = arithmetic(plan.insns[i].op) else { break }
+            if dst != reg { break }
+            start = i
+            reg = lhs
+            if i > lower && step.rhs is .Reg(r) && (single & (1u64 << r.to_u64())) != 0 {
+                match plan.insns[i - 1].op {
+                    .LoadFixnum { dst: d, boxed_word } | .LoadConst { dst: d, const_word: boxed_word } if d == r => {
+                        let v = jolt.vm.value.JVal { word: boxed_word }
+                        if v.is_fixnum() {
+                            step.rhs = .Literal(v.as_fixnum())
+                            i -= 1
+                        }
+                    }
+                    .Move { dst: d, src } if d == r => {
+                        step.rhs = .Reg(src)
+                        i -= 1
+                    }
+                    _ => ()
+                }
+            }
+            steps.push(step)
+        }
+        if steps.is_empty() { continue }
+        let next_pc = plan.insns[end].pc + plan.insns[end].word_len
+        for entry in resumes {
+            if entry.0 == next_pc {
+                chains.push(Chain {
+                    pc: plan.insns[start].pc
+                    resume_addr: entry.1
+                    cost: end + 1 - start
+                    dst: ret_reg
+                    callee: fn_reg
+                    lhs: reg
+                    steps: move steps
+                })
+                break
+            }
+        }
+    }
+    move chains
+}
+
+@derive(Copy)
+priv struct Wide {
+    hi: i64
+    lo: u64
+}
+
+@overflow(wrap)
+priv fn negate(a: Wide) -> Wide {
+    Wide { hi: ~a.hi + (if a.lo == 0 { 1 } else { 0 }), lo: 0u64 - a.lo }
+}
+
+@overflow(wrap)
+priv fn add(a: Wide, b: i64) -> Wide {
+    let lo = a.lo + b.to_u64()
+    let carry: i64 = if lo < a.lo { 1 } else { 0 }
+    Wide { hi: a.hi + (b >> 63) + carry, lo }
+}
+
+// Limit inputs to seven 16-bit limbs. A basic block is bounded by the
+// 2,000-word compilation limit, so even adding a fixnum at every step
+// leaves room for all carries and negations in the signed 128-bit value.
+priv fn widen(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<Wide> {
+    if !v.is_obj() { return .None }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    let .BigInt(n) = heap.objs[u].obj else { return .None }
+    let i = n.d.len()
+    if i > 7 { return .None }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    while i > 4 {
+        i -= 1
+        hi = (hi << 16) | n.d[i].to_u64()
+    }
+    while i > 0 {
+        i -= 1
+        lo = (lo << 16) | n.d[i].to_u64()
+    }
+    let a = Wide { hi: hi.to_i64(), lo }
+    .Some(if n.negative { negate(a) } else { a })
+}
+
+@overflow(wrap)
+priv fn divide(a: Wide, b: i64, op: Operation) -> Wide {
+    let mag = if a.hi < 0 { negate(a) } else { a }
+    let d = b.unsigned_abs()
+    let h = mag.hi.to_u64()
+    let rem = h % d
+    let q = Wide { hi: (h / d).to_i64(), lo: 0 }
+    // Append as many bits as fit alongside the remainder.
+    let width: u64 = if d <= 0x1_0000_0000 { 32 } else { 16 }
+    let mask = (1u64 << width) - 1
+    let shift: u64 = 64
+    while shift > 0 {
+        shift -= width
+        let x = (rem << width) | ((mag.lo >> shift) & mask)
+        q.lo = (q.lo << width) | (x / d)
+        rem = x % d
+    }
+    if op is .Quot {
+        return if (a.hi < 0) != (b < 0) { negate(q) } else { q }
+    }
+    let r = if a.hi < 0 { -rem.to_i64() } else { rem.to_i64() }
+    if op is .Mod && r != 0 && (r < 0) != (b < 0) { r += b }
+    Wide { hi: r >> 63, lo: r.to_u64() }
+}
+
+pub fn evaluate(chain: Chain, heap: jolt.vm.heap.Heap, regs: [u64], base: u64) -> Option<u64> {
+    // Check the actual callee, including shadowing or a redefined var.
+    let f = jolt.vm.value.JVal { word: regs[base + chain.callee.to_u64()] }
+    if !f.is_host_fn() { return .None }
+    let id = f.as_host_fn_id()
+    if id != jolt.vm.eval.HFN_CORE_LONG && id != jolt.vm.eval.HFN_CORE_INT { return .None }
+    let v = jolt.vm.value.JVal { word: regs[base + chain.lhs.to_u64()] }
+    let .Some(acc) = widen(heap, v) else { return .None }
+    let i = chain.steps.len()
+    while i > 0 {
+        i -= 1
+        let step = chain.steps[i]
+        let b = match step.rhs {
+            .Literal(k) => k
+            .Reg(r) => {
+                let x = jolt.vm.value.JVal { word: regs[base + r.to_u64()] }
+                if !x.is_fixnum() { return .None }
+                x.as_fixnum()
+            }
+        }
+        acc = match step.op {
+            .Add => add(acc, b)
+            .Sub => add(acc, -b)
+            .Neg => negate(acc)
+            .Quot | .Rem | .Mod => {
+                if b == 0 { return .None }
+                divide(acc, b, step.op)
+            }
+        }
+    }
+    let n = acc.lo.to_i64()
+    if acc.hi != (n >> 63) || !jolt.vm.value.fits_fixnum(n) { return .None }
+    if id == jolt.vm.eval.HFN_CORE_INT && (n < -2147483648 || n > 2147483647) { return .None }
+    .Some(jolt.vm.value.JVal.fixnum(n).word)
+}

@@ -81,6 +81,7 @@ pub struct SparkplugProto {
     pub fresh_arity_entries: Vec<(u16, bool, u32, u64)>
     // (pc, resume_addr)
     pub resume_entries: Vec<(u32, u64)>
+    pub integer_chains: Vec<jolt.jit.wide_int.Chain>
     pub proto_wrapper: jolt.jit.plan.ProtoWrapperInfo
 }
 
@@ -6633,6 +6634,7 @@ pub fn jit_compile_sparkplug_proto_with_ics(
         max_regs: plan_max_regs
         code_bytes
         fresh_arity_entries: move fresh_abs
+        integer_chains: jolt.jit.wide_int.collect(plan, resume_abs)
         resume_entries: move resume_abs
         proto_wrapper: plan_proto_wrapper
     }
@@ -12196,6 +12198,33 @@ priv fn try_sp_single_fiber_continue(
     2u8
 }
 
+// Both native backends save the original PC and charge the block prefix
+// on a type guard. Publish the result and charge the suffix only after all
+// its guards succeed. The resume address is a leader with a budget check.
+priv fn try_wide_integer_chain(
+    mut engine: JitEngine,
+    heap: jolt.vm.heap.Heap,
+    pid: u32,
+    pc: u32,
+    remaining: u64
+) -> bool {
+    if !engine.immutable_protos || pid.to_u64() >= engine.sparkplug_proto_idx.len() { return false }
+    let idx = engine.sparkplug_proto_idx[pid.to_u64()]
+    if idx == jolt.vm.value.NO_ID { return false }
+    let sp = engine.sparkplug_protos[idx.to_u64()]
+    if sp.invalidated || !engine.pool.is_chunk_active(sp.chunk_id) { return false }
+    for chain in sp.integer_chains {
+        if chain.pc != pc || remaining < chain.cost { continue }
+        let base = (engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR] - engine.burst_regs_addr) >> 3
+        let .Some(word) = jolt.jit.wide_int.evaluate(chain, heap, engine.burst_regs, base) else { return false }
+        engine.burst_regs[base + chain.dst.to_u64()] = word
+        engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = remaining - chain.cost
+        engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = chain.resume_addr
+        return true
+    }
+    false
+}
+
 @overflow(wrap)
 priv fn sparkplug_run_seeded_burst(
     mut engine: JitEngine,
@@ -12573,6 +12602,11 @@ priv fn sparkplug_run_seeded_burst(
         let top_off = (frame_count - 1u64) * NF_WORDS
         let top_pid = (engine.burst_frames[top_off + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32()
         let bail_pc = engine.sp_ctx[jolt.jit.host.CTX_BAIL_PC].to_u32()
+        if rcu == jolt.jit.host.BAIL_TYPE_GUARD
+            && try_wide_integer_chain(mut engine, vm.heap, top_pid, bail_pc, rem_steps)
+        {
+            continue
+        }
         if add_steps_to_vm {
             materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, frame_count, base_reg_offset, true)
             vm.step_count += steps_used
