@@ -494,9 +494,11 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
         if vm.heap.hamt_nodes[i].alive {
             match vm.heap.hamt_nodes[i].kind {
                 .Free => ()
-                .Bitmap { entries, .. } => {
-                    for e in entries {
-                        if e is .Kv { key, val } {
+                .Bitmap { off, len, .. } => {
+                    let base = off.to_u64()
+                    let n = len.to_u64()
+                    for j in 0..n {
+                        if vm.heap.hamt_entry_slab[base + j] is .Kv { key, val } {
                             scan_jval_for_freeze(key, id_to_name, mut used)?
                             scan_jval_for_freeze(val, id_to_name, mut used)?
                         }
@@ -875,7 +877,7 @@ priv fn encode_vec_nodes(nodes: [jolt.vm.heap.VecNodeSlot]) -> std.bytes.Bytes {
     move out
 }
 
-priv fn encode_hamt_nodes(nodes: [jolt.vm.heap.HamtNodeSlot]) -> std.bytes.Bytes {
+priv fn encode_hamt_nodes(nodes: [jolt.vm.heap.HamtNodeSlot], slab: [jolt.vm.heap.HamtEntry]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(nodes.len() * 64 + 4)
     out.push_u32_le(nodes.len().to_u32())
     for i in 0..nodes.len() {
@@ -890,14 +892,16 @@ priv fn encode_hamt_nodes(nodes: [jolt.vm.heap.HamtNodeSlot]) -> std.bytes.Bytes
                 out.push_byte(HAMT_NODE_FREE)
                 out.push_u32_le(slot.gen)
             }
-            .Bitmap { bitmap, entries } => {
+            .Bitmap { bitmap, off, len } => {
                 out.push_byte(HAMT_NODE_BITMAP)
                 out.push_u32_le(slot.gen)
                 out.push_u64_le(slot.edit_id)
                 out.push_u32_le(bitmap)
-                out.push_u32_le(entries.len().to_u32())
-                for e in entries {
-                    match e {
+                let n = len.to_u64()
+                out.push_u32_le(len.to_u32())
+                let base = off.to_u64()
+                for j in 0..n {
+                    match slab[base + j] {
                         .Kv { key, val } => {
                             out.push_byte(HAMT_ENTRY_KV)
                             push_jval(mut out, key)
@@ -1728,7 +1732,7 @@ priv fn decode_vec_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.VecNodeSlot>, Ve
     .Ok((move slots, move free_ids, live_count))
 }
 
-priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, Vec<u32>, u64), str> {
+priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, Vec<u32>, u64, Vec<jolt.vm.heap.HamtEntry>), str> {
     let at: u64 = 0
     let n = read_u32(sec, mut at, "hamt_nodes")?.to_u64()
     if n > (sec.len() - at) / 5 {
@@ -1736,6 +1740,7 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
     }
     let slots: Vec<jolt.vm.heap.HamtNodeSlot> = Vec.with_capacity(n)
     let free_ids: Vec<u32> = []
+    let slab: Vec<jolt.vm.heap.HamtEntry> = []
     let live_count: u64 = 0
     for i in 0..n {
         if sec.len() - at < 5 {
@@ -1762,10 +1767,20 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
                 let bitmap = le_u32(sec, at + 8)
                 let ecnt = le_u32(sec, at + 12).to_u64()
                 at += 16
+                if ecnt > 32u64 {
+                    return .Err("hamt bitmap entry count $ecnt exceeds 32 at slot $i")
+                }
+                if ecnt != std.u32.popcount(bitmap).to_u64() {
+                    return .Err("hamt bitmap popcount mismatch ($ecnt) at slot $i")
+                }
                 if ecnt > (sec.len() - at) / 5 {
                     return .Err("truncated hamt bitmap entries ($ecnt) at slot $i")
                 }
-                let entries: Vec<jolt.vm.heap.HamtEntry> = Vec.with_capacity(ecnt)
+                if slab.len() > std.u32.MAX_U64 - ecnt {
+                    return .Err("hamt entry slab overflow at slot $i")
+                }
+                let off = slab.len().to_u32()
+                slab.reserve(ecnt)
                 for _ in 0..ecnt {
                     let ekind = read_u8(sec, mut at, "hamt_nodes.entry.kind")?
                     if ekind == HAMT_ENTRY_KV {
@@ -1775,10 +1790,10 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
                         let key = jolt.vm.value.JVal { word: le_u64(sec, at) }
                         let val = jolt.vm.value.JVal { word: le_u64(sec, at + 8) }
                         at += 16
-                        entries.push(.Kv { key, val })
+                        slab.push(.Kv { key, val })
                     } else if ekind == HAMT_ENTRY_SUBNODE {
                         let node_id = read_u32(sec, mut at, "hamt_nodes.subnode")?
-                        entries.push(.SubNode { node_id })
+                        slab.push(.SubNode { node_id })
                     } else {
                         return .Err("unknown hamt entry kind $ekind at slot $i")
                     }
@@ -1787,7 +1802,7 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
                     alive: true
                     gen
                     edit_id
-                    kind: .Bitmap { bitmap, entries: move entries }
+                    kind: .Bitmap { bitmap, off, len: ecnt.to_u8() }
                 })
                 live_count += 1
             }
@@ -1832,7 +1847,7 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
     if at != sec.len() {
         return .Err("trailing bytes in hamt_nodes section")
     }
-    .Ok((move slots, move free_ids, live_count))
+    .Ok((move slots, move free_ids, live_count, move slab))
 }
 
 priv struct PendingSortedMap {
@@ -3089,27 +3104,37 @@ priv fn validate_and_remap_heap_objs(
         if !heap.hamt_nodes[i].alive {
             continue
         }
-        let old = std.mem.replace(mut heap.hamt_nodes[i].kind, .Free)
-        match move old {
-            .Free => ()
-            .Bitmap { bitmap, entries } => {
-                for j in 0..entries.len() {
-                    match entries[j] {
-                        .Kv { key, val } => {
-                            let rk = validate_and_remap_val_fast(key, heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Kv.key")?
-                            let rv = validate_and_remap_val_fast(val, heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Kv.val")?
-                            entries[j] = .Kv { key: rk, val: rv }
-                        }
-                        .SubNode { node_id } => {
-                            let nu = node_id.to_u64()
-                            if nu >= hn_alive.len() || !hn_alive[nu] {
-                                return .Err("HamtNode[$i].SubNode $node_id out of bounds or dead")
-                            }
+        let bm_info: Option<(u32, u8)> = match heap.hamt_nodes[i].kind {
+            .Bitmap { off, len, .. } => .Some((off, len))
+            _ => .None
+        }
+        if bm_info is .Some((off, len)) {
+            let base = off.to_u64()
+            let n = len.to_u64()
+            if base + n > heap.hamt_entry_slab.len() {
+                return .Err("HamtNode[$i].Bitmap slice out of slab bounds")
+            }
+            for j in 0..n {
+                let entry = heap.hamt_entry_slab[base + j]
+                match entry {
+                    .Kv { key, val } => {
+                        let rk = validate_and_remap_val_fast(key, heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Kv.key")?
+                        let rv = validate_and_remap_val_fast(val, heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Kv.val")?
+                        heap.hamt_entry_slab[base + j] = .Kv { key: rk, val: rv }
+                    }
+                    .SubNode { node_id } => {
+                        let nu = node_id.to_u64()
+                        if nu >= hn_alive.len() || !hn_alive[nu] {
+                            return .Err("HamtNode[$i].SubNode $node_id out of bounds or dead")
                         }
                     }
                 }
-                heap.hamt_nodes[i].kind = .Bitmap { bitmap, entries: move entries }
             }
+            continue
+        }
+        let old = std.mem.replace(mut heap.hamt_nodes[i].kind, .Free)
+        match move old {
+            .Free => ()
             .Collision { hash, keys, vals } => {
                 for j in 0..keys.len() {
                     keys[j] = validate_and_remap_val_fast(keys[j], heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Collision.key")?
@@ -3117,6 +3142,7 @@ priv fn validate_and_remap_heap_objs(
                 }
                 heap.hamt_nodes[i].kind = .Collision { hash, keys: move keys, vals: move vals }
             }
+            other => heap.hamt_nodes[i].kind = move other
         }
     }
 
@@ -3560,7 +3586,7 @@ pub fn freeze_vm(vm: jolt.vm.eval.Vm, build_fingerprint: u64) -> Result<Vec<u8>,
     let sec_str = encode_strings(vm.heap.intern.strings)
     let sec_hfn = encode_host_fns(host_links)
     let sec_vn = encode_vec_nodes(vm.heap.vec_nodes)
-    let sec_hn = encode_hamt_nodes(vm.heap.hamt_nodes)
+    let sec_hn = encode_hamt_nodes(vm.heap.hamt_nodes, vm.heap.hamt_entry_slab)
     let sec_objs = encode_heap_objs(vm.heap)
     let sec_protos = encode_protos(vm)
     let sec_ics = encode_ics(vm.ics)
@@ -3672,7 +3698,7 @@ priv fn thaw_vm_inner(
     let strings = decode_strings(payload[str_s..str_e])?
     let host_remap = decode_host_fn_remap(payload[hfn_s..hfn_e], host_lookup)?
     let (vec_nodes, free_vec_nodes, live_vec_nodes) = decode_vec_nodes(payload[vn_s..vn_e])?
-    let (hamt_nodes, free_hamt_nodes, live_hamt_nodes) = decode_hamt_nodes(payload[hn_s..hn_e])?
+    let (hamt_nodes, free_hamt_nodes, live_hamt_nodes, hamt_entry_slab) = decode_hamt_nodes(payload[hn_s..hn_e])?
     let hm = decode_heap_objs(payload[obj_s..obj_e])?
     let dp = decode_protos(payload[pr_s..pr_e])?
     let ics = decode_ics(payload[ic_s..ic_e])?
@@ -3707,6 +3733,7 @@ priv fn thaw_vm_inner(
         live_hamt_nodes
         hamt_alive_bits: move hamt_alive_bits
         hamt_marked_bits: []
+        hamt_entry_slab: move hamt_entry_slab
         btree_nodes: []
         free_btree_nodes: []
         live_btree_nodes: 0
@@ -3742,7 +3769,6 @@ priv fn thaw_vm_inner(
         dirty_objs: []
         free_jval_vecs: []
         free_pair_vecs: []
-        free_hamt_entry_vecs: []
     }
 
     let bounds = TableBounds {

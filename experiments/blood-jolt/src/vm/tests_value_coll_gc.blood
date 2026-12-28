@@ -1388,24 +1388,255 @@ test "jolt_vm_val_multi_edit_and_gc_buffer_recycling" {
     assert jolt.vm.ops.vec_nth(heap, pv, 63u32) == .Ok(jolt.vm.value.JVal.fixnum(63))
     assert jolt.vm.ops.vec_nth(heap, pv, 99u32) == .Ok(jolt.vm.value.JVal.fixnum(99))
 
-    // 7. GC buffer recycling: dead Vectors, Closures, ArrayMaps, VecNode Leafs, HamtNode Bitmaps
+    // 7. GC buffer recycling: dead Vectors, Closures, ArrayMaps, VecNode Leafs + HAMT slab compaction
     let dead_str = jolt.vm.heap.alloc_string(mut heap, "must-be-reclaimed")
     let _dead_cl = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: 0u32, upvalues: [dead_str, v1], meta: nil_v })
     let _dead_am = jolt.vm.ops.map_from_pairs(mut heap, [(ka, dead_str), (kb, v2)])
+    assert !heap.hamt_entry_slab.is_empty()
     let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
     assert !heap.free_jval_vecs.is_empty()
     assert !heap.free_pair_vecs.is_empty()
-    assert !heap.free_hamt_entry_vecs.is_empty()
+    assert heap.hamt_entry_slab.is_empty()
     assert heap.free_jval_vecs.len() <= jolt.vm.heap.MAX_RECYCLED_VECS
     assert heap.free_pair_vecs.len() <= jolt.vm.heap.MAX_RECYCLED_VECS
-    assert heap.free_hamt_entry_vecs.len() <= jolt.vm.heap.MAX_RECYCLED_VECS
     // Recycled buffers must be cleared and retain no dead JVals.
     for bv in heap.free_jval_vecs { assert bv.is_empty() }
     for pv_b in heap.free_pair_vecs { assert pv_b.is_empty() }
-    for hv in heap.free_hamt_entry_vecs { assert hv.is_empty() }
     assert heap.intern.strings.live_count == 0u64
     let rj = jolt.vm.heap.take_jval_vec(mut heap, 8)
     let rp = jolt.vm.heap.take_pair_vec(mut heap, 8)
-    let rh = jolt.vm.heap.take_hamt_entry_vec(mut heap, 8)
-    assert rj.is_empty() && rp.is_empty() && rh.is_empty()
+    assert rj.is_empty() && rp.is_empty()
+}
+
+priv fn assert_hamt_slab_invariants(heap: jolt.vm.heap.Heap, expect_compact: bool) {
+    let total_live_entries: u64 = 0u64
+    for i in 0..heap.hamt_nodes.len() {
+        if heap.hamt_nodes[i].alive {
+            if heap.hamt_nodes[i].kind is .Bitmap { bitmap, off, len } {
+                assert len >= 1u8 && len <= 32u8
+                assert len.to_u64() == std.u32.popcount(bitmap).to_u64()
+                assert off.to_u64() + len.to_u64() <= heap.hamt_entry_slab.len()
+                total_live_entries += len.to_u64()
+            }
+        }
+    }
+    if expect_compact {
+        assert heap.hamt_entry_slab.len() == total_live_entries
+    } else {
+        assert heap.hamt_entry_slab.len() >= total_live_entries
+    }
+}
+
+test "jolt_vm_hamt_slab_compaction_and_invariants" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let nf = jolt.vm.value.JVal.not_found()
+
+    // Persistent HAMT with 64 entries + updates + dissoc.
+    let live_m = heap.empty_map_val
+    for i in 0..64 {
+        let k = jolt.vm.heap.intern_keyword(mut heap, .Some("slab"), "pk-$i")
+        let v = jolt.vm.value.JVal.fixnum(i.to_i64() * 10i64)
+        live_m = jolt.vm.ops.map_assoc(mut heap, live_m, k, v).ok() ?? heap.empty_map_val
+    }
+    // Overwrite and dissoc a subset persistently.
+    let pk5 = jolt.vm.heap.intern_keyword(mut heap, .Some("slab"), "pk-5")
+    let pk6 = jolt.vm.heap.intern_keyword(mut heap, .Some("slab"), "pk-6")
+    live_m = jolt.vm.ops.map_assoc(mut heap, live_m, pk5, jolt.vm.value.JVal.fixnum(555)).ok() ?? heap.empty_map_val
+    live_m = jolt.vm.ops.map_dissoc(mut heap, live_m, pk6).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, live_m) == 63u32
+
+    // Transient HAMT: insert 48 keys, update in place, dissoc 8 keys, persist.
+    let tm = jolt.vm.ops.map_transient(mut heap, heap.empty_map_val)
+    for i in 0..48 {
+        let k = jolt.vm.value.JVal.fixnum(i.to_i64() + 1000i64)
+        let _ = jolt.vm.ops.tmap_assoc(mut heap, tm, k, jolt.vm.value.JVal.fixnum(i.to_i64()))
+    }
+    for i in 0..16 {
+        let k = jolt.vm.value.JVal.fixnum(i.to_i64() + 1000i64)
+        let _ = jolt.vm.ops.tmap_assoc(mut heap, tm, k, jolt.vm.value.JVal.fixnum(i.to_i64() * 7i64))
+    }
+    for i in 40..48 {
+        let k = jolt.vm.value.JVal.fixnum(i.to_i64() + 1000i64)
+        let _ = jolt.vm.ops.tmap_dissoc(mut heap, tm, k)
+    }
+    let trans_m = jolt.vm.ops.tmap_persistent(mut heap, tm).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, trans_m) == 40u32
+
+    // Churn dead HAMT maps so slab grows significantly.
+    for round in 0..10 {
+        let dead_m = heap.empty_map_val
+        for j in 0..40 {
+            let k = jolt.vm.value.JVal.fixnum((round * 100 + j).to_i64())
+            dead_m = jolt.vm.ops.map_assoc(mut heap, dead_m, k, jolt.vm.value.JVal.fixnum(j.to_i64())).ok() ?? heap.empty_map_val
+        }
+        assert jolt.vm.ops.map_count(heap, dead_m) == 40u32
+    }
+    let slab_before_gc1 = heap.hamt_entry_slab.len()
+    assert slab_before_gc1 > 200u64
+    assert_hamt_slab_invariants(heap, false)
+
+    // GC 1: live_m and trans_m survive while slab compacts tightly.
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [live_m, trans_m])
+    let slab_after_gc1 = heap.hamt_entry_slab.len()
+    assert slab_after_gc1 > 0u64
+    assert slab_after_gc1 < slab_before_gc1
+    assert_hamt_slab_invariants(heap, true)
+
+    // Verify all entries after GC 1.
+    for i in 0..64 {
+        let k = jolt.vm.heap.intern_keyword(mut heap, .Some("slab"), "pk-$i")
+        let got = jolt.vm.ops.map_get(heap, live_m, k, nf)
+        if i == 5 {
+            assert got == jolt.vm.value.JVal.fixnum(555)
+        } else if i == 6 {
+            assert got == nf
+        } else {
+            assert got == jolt.vm.value.JVal.fixnum(i.to_i64() * 10i64)
+        }
+    }
+    for i in 0..48 {
+        let k = jolt.vm.value.JVal.fixnum(i.to_i64() + 1000i64)
+        let got = jolt.vm.ops.map_get(heap, trans_m, k, nf)
+        if i < 16 {
+            assert got == jolt.vm.value.JVal.fixnum(i.to_i64() * 7i64)
+        } else if i < 40 {
+            assert got == jolt.vm.value.JVal.fixnum(i.to_i64())
+        } else {
+            assert got == nf
+        }
+    }
+
+    // GC 2 (no new garbage): slab length stays exact and maps stay intact.
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [live_m, trans_m])
+    assert heap.hamt_entry_slab.len() == slab_after_gc1
+    assert_hamt_slab_invariants(heap, true)
+
+    // Create more persistent updates + dead churn, then GC 3.
+    let live_m2 = jolt.vm.ops.map_assoc(mut heap, live_m, pk6, jolt.vm.value.JVal.fixnum(666)).ok() ?? heap.empty_map_val
+    for j in 0..32 {
+        let _ = jolt.vm.ops.map_assoc(mut heap, live_m2, jolt.vm.value.JVal.fixnum(9000i64 + j.to_i64()), nil_v)
+    }
+    let slab_before_gc3 = heap.hamt_entry_slab.len()
+    assert slab_before_gc3 > slab_after_gc1
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [live_m2])
+    assert heap.hamt_entry_slab.len() < slab_before_gc3
+    assert_hamt_slab_invariants(heap, true)
+    assert jolt.vm.ops.map_count(heap, live_m2) == 64u32
+    assert jolt.vm.ops.map_get(heap, live_m2, pk6, nf) == jolt.vm.value.JVal.fixnum(666)
+    assert jolt.vm.ops.map_get(heap, live_m2, pk5, nf) == jolt.vm.value.JVal.fixnum(555)
+
+    // GC 4: drop all maps -> slab fully reclaimed.
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert heap.live_hamt_nodes == 0u64
+    assert heap.hamt_entry_slab.is_empty()
+}
+
+test "jolt_vm_map_assoc_when_empty_and_multi" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let b_t = jolt.vm.value.JVal.true_val()
+    let b_f = jolt.vm.value.JVal.false_val()
+    let nf = jolt.vm.value.JVal.not_found()
+    let k0 = jolt.vm.heap.intern_keyword(mut heap, .None, "k0")
+    let k1 = jolt.vm.heap.intern_keyword(mut heap, .None, "k1")
+    let k2 = jolt.vm.heap.intern_keyword(mut heap, .None, "k2")
+    let k3 = jolt.vm.heap.intern_keyword(mut heap, .None, "k3")
+    let k4 = jolt.vm.heap.intern_keyword(mut heap, .None, "k4")
+    let k5 = jolt.vm.heap.intern_keyword(mut heap, .None, "k5")
+    let k6 = jolt.vm.heap.intern_keyword(mut heap, .None, "k6")
+    let k7 = jolt.vm.heap.intern_keyword(mut heap, .None, "k7")
+    let k8 = jolt.vm.heap.intern_keyword(mut heap, .None, "k8")
+    let v0 = jolt.vm.value.JVal.fixnum(10)
+    let v1 = jolt.vm.value.JVal.fixnum(11)
+    let v2 = jolt.vm.value.JVal.fixnum(12)
+    let v3 = jolt.vm.value.JVal.fixnum(13)
+    let v4 = jolt.vm.value.JVal.fixnum(14)
+    let v5 = jolt.vm.value.JVal.fixnum(15)
+    let v6 = jolt.vm.value.JVal.fixnum(16)
+    let v7 = jolt.vm.value.JVal.fixnum(17)
+    let v8 = jolt.vm.value.JVal.fixnum(18)
+
+    // 1. Empty map with all-falsy flags -> returns identical empty map.
+    let meta_m = jolt.vm.ops.map_from_pairs(mut heap, [(k0, b_t)])
+    let empty_with_meta = jolt.vm.ops.coll_with_meta(mut heap, heap.empty_map_val, meta_m).ok() ?? heap.empty_map_val
+    let r_none = jolt.vm.ops.map_assoc_when(mut heap, empty_with_meta, [b_f, k0, v0, nil_v, k1, v1]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.identical(r_none, empty_with_meta)
+
+    // 2. Empty map with 1..8 triples (including nil/false values with truthy flags).
+    let r1 = jolt.vm.ops.map_assoc_when(mut heap, empty_with_meta, [b_t, k0, nil_v]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, r1) == 1u32
+    assert jolt.vm.ops.map_contains(heap, r1, k0)
+    assert jolt.vm.ops.map_get(heap, r1, k0, nf) == nil_v
+    assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, r1), meta_m)
+
+    let r8 = jolt.vm.ops.map_assoc_when(mut heap, empty_with_meta, [
+        b_t, k0, nil_v,
+        b_t, k1, b_f,
+        b_t, k2, v2,
+        b_t, k3, v3,
+        b_t, k4, v4,
+        b_t, k5, v5,
+        b_t, k6, v6,
+        b_t, k7, v7
+    ]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, r8) == 8u32
+    assert heap.objs[r8.as_obj_id().to_u64()].obj is .ArrayMap { .. }
+    assert jolt.vm.ops.map_get(heap, r8, k0, nf) == nil_v
+    assert jolt.vm.ops.map_get(heap, r8, k1, nf) == b_f
+    assert jolt.vm.ops.map_get(heap, r8, k7, nf) == v7
+    assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, r8), meta_m)
+
+    // 3. Duplicate keys (later wins) & mixed falsy flags on empty map.
+    let r_dup = jolt.vm.ops.map_assoc_when(mut heap, heap.empty_map_val, [
+        b_t, k0, v0,
+        b_f, k0, v8,
+        b_t, k1, v1,
+        b_t, k0, v2,
+        nil_v, k2, v3,
+        b_t, k1, b_f
+    ]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, r_dup) == 2u32
+    assert jolt.vm.ops.map_get(heap, r_dup, k0, nf) == v2
+    assert jolt.vm.ops.map_get(heap, r_dup, k1, nf) == b_f
+    assert jolt.vm.ops.map_get(heap, r_dup, k2, nf) == nf
+
+    // 4. Promotion to HashMap when > 8 distinct truthy keys on empty map & nil.
+    let r9 = jolt.vm.ops.map_assoc_when(mut heap, empty_with_meta, [
+        b_t, k0, v0,
+        b_t, k1, v1,
+        b_t, k2, v2,
+        b_t, k3, v3,
+        b_t, k4, v4,
+        b_t, k5, v5,
+        b_t, k6, v6,
+        b_t, k7, v7,
+        b_t, k8, v8
+    ]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, r9) == 9u32
+    assert heap.objs[r9.as_obj_id().to_u64()].obj is .HashMap { .. }
+    assert jolt.vm.ops.map_get(heap, r9, k0, nf) == v0
+    assert jolt.vm.ops.map_get(heap, r9, k8, nf) == v8
+    assert jolt.vm.ops.equiv(heap, jolt.vm.ops.coll_meta(heap, r9), meta_m)
+
+    // 5. Non-empty ArrayMap with 6 truthy triples in one copy + no-op identical return.
+    let base2 = jolt.vm.ops.map_from_pairs(mut heap, [(k0, v0), (k1, v1)])
+    let noop = jolt.vm.ops.map_assoc_when(mut heap, base2, [b_t, k0, v0, b_f, k2, v2, b_t, k1, v1]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.identical(noop, base2)
+    let grown = jolt.vm.ops.map_assoc_when(mut heap, base2, [
+        b_t, k2, v2,
+        b_t, k3, v3,
+        b_t, k4, v4,
+        b_t, k5, v5,
+        b_t, k6, v6,
+        b_t, k7, v7
+    ]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, grown) == 8u32
+    assert heap.objs[grown.as_obj_id().to_u64()].obj is .ArrayMap { .. }
+    assert jolt.vm.ops.map_get(heap, grown, k7, nf) == v7
+    let promoted = jolt.vm.ops.map_assoc_when(mut heap, grown, [b_t, k8, v8, b_t, k0, v8]).ok() ?? heap.empty_map_val
+    assert jolt.vm.ops.map_count(heap, promoted) == 9u32
+    assert heap.objs[promoted.as_obj_id().to_u64()].obj is .HashMap { .. }
+    assert jolt.vm.ops.map_get(heap, promoted, k0, nf) == v8
+    assert jolt.vm.ops.map_get(heap, promoted, k8, nf) == v8
 }
