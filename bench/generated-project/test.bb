@@ -13,7 +13,11 @@
             [edamame.core :as edamame]))
 
 (def kit (fs/parent (fs/absolutize *file*)))
-(load-file (str (fs/path kit "profiles.bb")))
+(load-file (str (fs/path kit "generate.bb")))
+(load-file (str (fs/path kit "oracle.bb")))
+(alias 'gen 'generated-project.generate)
+(alias 'features 'generated-project.features)
+(alias 'oracle 'generated-project.oracle)
 (alias 'prof 'generated-project.profiles)
 (load-file (str (fs/path kit "profile-sweep.bb")))
 (alias 'sweep 'generated-project.profile-sweep)
@@ -55,33 +59,39 @@
         (Thread/sleep 50)
         (recur (dec tries))))))
 
+(defn check-kernels [tmp bins]
+  ;; Include empty filters, a partial partition, early termination, odd/even
+  ;; validation, repeated memoized inputs and both branches of the catch.
+  (let [ids (sort (keys features/axis-calls))
+        cases (for [id ids [x salt] [[0 1] [1 2] [42 3] [18 5] [500005 5] [1000002 997]]]
+                [id x salt])
+        file (fs/file tmp "kernels.clj")
+        source (str (:source (gen/api-file ids {})) "\n"
+                    (str/join "\n" (for [[id x salt] cases]
+                                     (pr-str (list 'println (list (features/call-name id) x salt))))))]
+    (spit file source)
+    (doseq [bin bins]
+      (let [proc (process/process {:cmd [bin (str file)] :dir (str tmp)
+                                   :out :string :err :string :shutdown process/destroy-tree})
+            result (deref proc 60000 nil)]
+        (when-not result (process/destroy-tree proc))
+        (assert! (= 0 (:exit result)) (str bin " kernel run failed: " (or (:err result) "timeout")))
+        (let [answers (str/split-lines (:out result))]
+          (assert! (= (count cases) (count answers)) (str bin " incomplete kernel results"))
+          (doseq [[[id x salt] answer] (map vector cases answers)]
+            (assert! (= (oracle/api-result id x salt) (parse-long answer))
+                     (str bin " " id " " x " " salt " got " answer))))))))
+
 (defn run-binary-check [dir bin expected-42-1 expected-7-3 expected-work expected-pipe]
-  (let [cdir (fs/create-temp-dir {:prefix "jolt-test-cache-"})]
+  (let [cdir (fs/create-temp-dir {:prefix "jolt-test-cache-"})
+        cold [{:send "run 42 1" :expect expected-42-1}
+              {:send "run 7 3" :expect expected-7-3}
+              {:send "workers 42 2" :expect expected-work}
+              {:send "pipelines 42 2" :expect expected-pipe}]]
     (try
-      (let [run-once (fn [stdin-str]
-                       (let [r (process/sh {:dir (str dir)
-                                            :in stdin-str
-                                            :extra-env {"JOLT_CACHE_DIR" (str cdir)
-                                                        "JOLT_AOT_CACHE" "1"}}
-                                           bin "run" "measure.clj" "42" "1")]
-                         (when-not (zero? (:exit r))
-                           (throw (ex-info (str "Binary failed: " bin " in " dir)
-                                           {:exit (:exit r) :err (:err r) :out (:out r)})))
-                         (str/split-lines (str/trim (:out r)))))
-            lines1 (run-once "run 42 1\nrun 7 3\nworkers 42 2\npipelines 42 2\n")
-            lines2 (run-once "run 42 1\n")]
-        (assert! (= "workload-ready" (first lines1)) (str "missing ready marker: " lines1))
-        (assert! (= expected-42-1 (first (edn/read-string (nth lines1 1))))
-                 (str "42,1 mismatch: expected " expected-42-1 " got " (nth lines1 1)))
-        (assert! (= expected-7-3 (first (edn/read-string (nth lines1 2))))
-                 (str "7,3 mismatch: expected " expected-7-3 " got " (nth lines1 2)))
-        (assert! (= expected-work (first (edn/read-string (nth lines1 3))))
-                 (str "workers mismatch: expected " expected-work " got " (nth lines1 3)))
-        (assert! (= expected-pipe (first (edn/read-string (nth lines1 4))))
-                 (str "pipelines mismatch: expected " expected-pipe " got " (nth lines1 4)))
-        (assert! (= "workload-ready" (first lines2)) "cached run missing ready marker")
-        (assert! (= expected-42-1 (first (edn/read-string (nth lines2 1))))
-                 (str "cached 42,1 mismatch: expected " expected-42-1 " got " (nth lines2 1))))
+      (doseq [commands [cold [(first cold)]]]
+        (let [res (sweep/run-session (str dir) bin cdir commands 60)]
+          (assert! (:ok res) (str bin " failed in " dir " with " (:error res)))))
       (finally
         (delete-tree-safe! cdir)))))
 
@@ -145,10 +155,11 @@
     (fs/with-temp-dir [tmp {:prefix "jolt-gen-test-"}]
       (check-reload-result tmp)
       (println "2. Testing byte-for-byte determinism...")
-      (let [d1 (fs/path tmp "det-a")
-            d2 (fs/path tmp "det-b")]
-        (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d1) "--seed" "42" "--lines" "3k" "--preset" "dsl-malli")
-        (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d2) "--seed" "42" "--lines" "3k" "--preset" "dsl-malli")
+      (doseq [preset ["dsl-malli" "the-unspeakable"]
+              :let [d1 (fs/path tmp (str preset "-a"))
+                    d2 (fs/path tmp (str preset "-b"))]]
+        (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d1) "--seed" "42" "--lines" "3k" "--preset" preset)
+        (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d2) "--seed" "42" "--lines" "3k" "--preset" preset)
         (assert! (= (tree-hashes d1) (tree-hashes d2)) "determinism mismatch"))
 
       (println (format "3. Testing generation, syntax & oracle across all %d presets..." (count prof/presets)))
@@ -156,6 +167,11 @@
         (let [d (fs/path tmp (str "preset-" preset))]
           (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d) "--seed" "42" "--lines" "2k" "--preset" preset)
           (check-readable-clj d)
+          (let [m (edn/read-string (slurp (fs/file d "manifest.edn")))
+                methods (features/axis-methods (get-in m [:profile :segments]))]
+            (doseq [method methods]
+              (assert! (pos? (get-in m [:api-call-sites method] 0))
+                       (str preset " has no live call to " method))))
           (let [o1 (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "42" "1")))
                 o2 (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "7" "3")))
                 op (parse-long (str/trim (sh-ok {:dir (str d)} "bb" "oracle.bb" "--pipelines" "42" "2")))]
@@ -163,10 +179,11 @@
                      (str "oracle bounds on " preset)))))
 
       (when (or chez blood)
-        (let [test-presets ["calibrated" "macro-hater" "macro-maxxer" "data-maxxer"
+        (check-kernels tmp (remove nil? [chez blood]))
+        (let [test-presets (into ["calibrated" "macro-hater" "macro-maxxer" "data-maxxer"
                             "compute-maxxer" "biz-maxxer" "proto-maxxer" "defmethod-maxxer"
                             "spa-penpot" "dsl-malli" "engine-datascript"
-                            "jolt-fibers" "jolt-runtime-maxxer"]]
+                            "jolt-fibers" "jolt-runtime-maxxer"] prof/expanded-presets)]
           (println (format "4. End-to-end oracle + AOT-cache parity across %d presets..." (count test-presets)))
           (doseq [preset test-presets]
             (let [d (fs/path tmp (str "preset-" preset))

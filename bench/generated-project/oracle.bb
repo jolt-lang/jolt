@@ -117,10 +117,52 @@
                             (dec bits)))))]
     (bit-xor 0xffffffff (reduce step 0xffffffff bytes))))
 
+;; The generated programs traverse lazy streams, spawn fibers or build
+;; schemas. The reference works only with their ordered numeric inputs.
+(defn chunk-sum [x salt]
+  (loop [i 0 n 0 prefix 0 total salt]
+    (if (= i 96) total
+        (let [v (+ x (* i salt))]
+          (if (zero? (mod v 5))
+            (recur (inc i) n prefix total)
+            (let [a (+ prefix (mod v 4093))
+                  b (+ a (mod v 4093) salt)]
+              (recur (inc i) (+ 2 n) b (+ total a b (* 2 (+ n salt)) 3))))))))
+
+(defn batch-sum [x salt]
+  ;; The generated pairs contain exactly two of each distinct value. After
+  ;; deduplication, stop at the first full batch over budget or at 11 batches.
+  (loop [i 0 n 0 total 0]
+    (if (or (= i 96) (= n 55) (and (zero? (mod n 5)) (> total 20000000)))
+      total
+      (let [v (+ x (* i salt))]
+        (if (zero? (mod v 5))
+          (recur (inc i) n total)
+          (recur (inc i) (inc n) (+ total v)))))))
+
 (defn api-result [method x salt]
   (let [digits (str x) suffix (str salt) digit (str (mod salt 10))
         text-code (fn [s] (reduce (fn [h c] (norm (+ (* 31 h) (int c)))) 0 s))]
     (case method
+      ("seq/eager" "seq/indexed" "seq/lazy")
+      (reduce + 0 (for [i (range 12) :let [v (+ x (* salt i))] :when (odd? v)] v))
+      "seq/chunks" (chunk-sum x salt)
+      "seq/transducers" (batch-sum x salt)
+      "state/local" (inc (* 3 (+ x salt)))
+      ("state/buffers" "state/swarm") (+ (* 12 x) (* 44 salt))
+      "text/slice" (+ x (count digits) 1 (count suffix))
+      "text/regex" (+ x x salt 17)
+      "text/edn" (+ (* 4 (+ x salt)) 18)
+      ("call/lambda" "call/record" "schema/contracts" "schema/walk") (+ x salt)
+      "call/compose" (+ (* 6 x) (* 4 salt) 2)
+      ;; 12 curried calls and two cache hits. Seven indices are in #{0 2 4} mod 5.
+      "call/factory" (+ (* 3 x) (* 49 salt))
+      "scope/boundary" (if (zero? (mod x 19)) (+ x salt) x)
+      "scope/check" (if (even? x) (+ x salt salt) x)
+      ("scope/unwind" "scope/fiber" "scope/escape")
+      (+ (* 6 x) 21 (* (if (= method "scope/escape") 13 12) salt))
+      ;; id, two quantities, two issues, a three-part path and both error tags.
+      "schema/coerce" (+ x salt (inc salt) 2 3 37 13)
       ("jolt/fibers/join" "jolt/continuations/multi-shot") (* 2 (+ x salt))
       ("jolt/fibers/binding" "jolt/fibers/channel" "jolt/continuations/park-escape") (+ x salt)
       "jolt/fibers/throw" (- x salt)

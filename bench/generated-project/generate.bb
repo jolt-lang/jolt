@@ -1435,7 +1435,11 @@ object number string run main tag api api-value" #"\s+"))))
   (let [rng (:rng S) api-rng (:api-rng S) W (:W S) p (:profile S)
         nsname (str "workload." (fresh! rng (:global S) :ns))
         dep-infos (mapv #(nth @(:infos S) %) dep-ids)
-        methods (worker-api-methods S)
+        jolt-methods (worker-api-methods S)
+        methods (into jolt-methods (features/axis-methods (:segments p)))
+        ;; Guarantee each selected operation a live call even in a tiny
+        ;; worker. Keep ordinary generated kernels in the mix on large ones.
+        period (if (seq (:extensions p)) (max 6 (count methods)) (count methods))
         tmp (atom #{})
         macro-nss (vec (distinct (keep :ns [macro-ns macro-hub])))
         alias-of (cond-> (into (into {common-ns (fresh! rng tmp :var)}
@@ -1567,8 +1571,8 @@ object number string run main tag api api-value" #"\s+"))))
                       (let [nm (fresh! rng (:names b) :var) x (fresh! rng (:names b) :var) ref [nsname nm]
                             macro (when (and (:macs b) (chance rng defcalc-p)) (get-in b [:macs :defcalc]))
                             expr (int-body S b :kernel (between rng 3 5) :scope {:int [x]} :calls calls :budget (between rng 18 45))
-                            body (if (seq methods)
-                                   {:op :api-call :method (nth methods (mod (count ks) (count methods)))
+                            body (if-let [method (when (seq methods) (get methods (mod (count ks) period)))]
+                                   {:op :api-call :method method
                                     :input x :x expr :salt (between api-rng 1 997)}
                                    expr)]
                         (swap! W assoc-in [:fns ref] (cond-> {:arities [{:params [x] :body body}]} macro (assoc :macro macro)))
@@ -1758,12 +1762,12 @@ object number string run main tag api api-value" #"\s+"))))
   {:path "src/workload/boot.clj" :role :support :ns "workload.boot"
    :source "(ns workload.boot)\n\n(defonce boot-count (atom 0))\n(swap! boot-count inc)\n"})
 
-(defn api-file [methods]
-  (let [[header & body] (features/api-forms methods)]
+(defn api-file [methods segments]
+  (let [[header & body] (features/api-forms methods segments)]
     {:path "src/workload/api.clj" :role :support :ns "workload.api"
      :source (str (str/join "\n\n"
                             (concat [(text header)]
-                                    (when (some #{"jolt/fibers/binding"} methods)
+                                    (when (features/dynamic-weight? methods)
                                       ["(def ^:dynamic *weight* 0)"])
                                     (map text body)))
                   "\n")}))
@@ -2054,7 +2058,7 @@ object number string run main tag api api-value" #"\s+"))))
                                                ids)))
                 api-ids (into (sorted-set) (mapcat :api-methods) (:workers @(:W S)))
                 files (cond-> (-> files (into extra) (conj (main-file S (count ids) (boolean pipes))))
-                        (seq api-ids) (conj (api-file api-ids)))
+                        (seq api-ids) (conj (api-file api-ids (:segments profile))))
                 reload-plan (build-reload-plan S files profile)
                 W @(:W S)
                 model (-> W (dissoc :mm-tags) (assoc :format 5 :seed seed :modulus modulus))
