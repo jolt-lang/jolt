@@ -211,7 +211,6 @@ pub enum HeapObj {
     // --- Boxed numbers ---
     Long64(i64)
     RawDouble { bits: u64, boxed: bool }
-    BigInt(bbp.vm.integer.BigInt)
     Ratio { num: jolt.vm.value.JVal, den: jolt.vm.value.JVal }
     BigDecimal { unscaled: jolt.vm.value.JVal, scale: i32 }
 
@@ -248,14 +247,6 @@ pub enum HeapObj {
         start: u32
         end: u32
         meta: jolt.vm.value.JVal
-    }
-    TransientVector {
-        tail: Vec<jolt.vm.value.JVal>
-        edit_id: u64
-        count: u32
-        root: u32
-        shift: u8
-        persisted: bool
     }
     ArrayMap {
         meta: jolt.vm.value.JVal
@@ -298,12 +289,6 @@ pub enum HeapObj {
         hash_cache: i32
         has_hash: bool
     }
-    BTreeSeq {
-        stack: Vec<(u32, u32)>
-        ascending: bool
-        mode: u8
-        meta: jolt.vm.value.JVal
-    }
     VecSeq {
         vec_val: jolt.vm.value.JVal
         idx: u32
@@ -344,23 +329,12 @@ pub enum HeapObj {
         more: jolt.vm.value.JVal
         meta: jolt.vm.value.JVal
     }
-    ArrayChunk {
-        items: Vec<jolt.vm.value.JVal>
-        off: u32
-        end: u32
-    }
     StringSeq { str_val: jolt.vm.value.JVal, idx: u32 }
     Reduced(jolt.vm.value.JVal)
 
-    // --- Functions, dynamic bindings, state, protocols, exceptions ---
-    Closure { proto_id: u32, upvalues: Captures, meta: jolt.vm.value.JVal }
+    // --- Dynamic bindings and state ---
     MutCell { val: jolt.vm.value.JVal }
     BindingCell { val: jolt.vm.value.JVal, owner_id: u64 }
-    BindingFrame {
-        owner_id: u64
-        parent: jolt.vm.value.JVal
-        entries: Vec<(u32, u32)>
-    }
     Atom {
         val: jolt.vm.value.JVal
         meta: jolt.vm.value.JVal
@@ -373,24 +347,6 @@ pub enum HeapObj {
         val: jolt.vm.value.JVal
         err: jolt.vm.value.JVal
         realized: bool
-    }
-    Promise { val: jolt.vm.value.JVal, realized: bool, waiters: Vec<jolt.vm.stack.FiberWaiter> }
-    Future(std.Box<FutureData>)
-    Protocol(std.Box<ProtocolData>)
-    Multimethod(std.Box<MultimethodData>)
-    RecordInstance {
-        type_id: u32
-        fields: Vec<jolt.vm.value.JVal>
-        ext_map: jolt.vm.value.JVal
-        meta: jolt.vm.value.JVal
-    }
-    DeftypeInstance { type_id: u32, fields: Vec<jolt.vm.value.JVal> }
-    Throwable {
-        class_id: u32
-        message: jolt.vm.value.JVal
-        data: jolt.vm.value.JVal
-        cause: jolt.vm.value.JVal
-        stack_trace: jolt.vm.value.JVal
     }
 
     // --- Wave 1B runtime hooks ---
@@ -405,9 +361,59 @@ pub enum HeapObj {
     MultiShotCont { snap_id: u32 }
     FiberHandle { fiber_id: u64, slot_idx: u32 }
     ChannelHandle { chan_id: u32 }
-    RegexObj { pattern: str, compiled_id: u32 }
-    JvmObj { class_id: u32, kind: u32, payload_idx: u32 }
     SchemePair { car: jolt.vm.value.JVal, cdr: jolt.vm.value.JVal }
+
+    // Finalization notifications also form a single range.
+    Throwable {
+        class_id: u32
+        message: jolt.vm.value.JVal
+        data: jolt.vm.value.JVal
+        cause: jolt.vm.value.JVal
+        stack_trace: jolt.vm.value.JVal
+    }
+    JvmObj { class_id: u32, kind: u32, payload_idx: u32 }
+
+    // Keep payloads with a native destructor together. Generated drop
+    // code then skips dispatch for scalar and slab-backed objects. Image
+    // and cache tags are explicit, independent of this layout.
+    DeftypeInstance { type_id: u32, fields: Vec<jolt.vm.value.JVal> }
+    Closure { proto_id: u32, upvalues: Captures, meta: jolt.vm.value.JVal }
+    BigInt(bbp.vm.integer.BigInt)
+    TransientVector {
+        tail: Vec<jolt.vm.value.JVal>
+        edit_id: u64
+        count: u32
+        root: u32
+        shift: u8
+        persisted: bool
+    }
+    BTreeSeq {
+        stack: Vec<(u32, u32)>
+        ascending: bool
+        mode: u8
+        meta: jolt.vm.value.JVal
+    }
+    ArrayChunk {
+        items: Vec<jolt.vm.value.JVal>
+        off: u32
+        end: u32
+    }
+    BindingFrame {
+        owner_id: u64
+        parent: jolt.vm.value.JVal
+        entries: Vec<(u32, u32)>
+    }
+    Promise { val: jolt.vm.value.JVal, realized: bool, waiters: Vec<jolt.vm.stack.FiberWaiter> }
+    Future(std.Box<FutureData>)
+    Protocol(std.Box<ProtocolData>)
+    Multimethod(std.Box<MultimethodData>)
+    RecordInstance {
+        type_id: u32
+        fields: Vec<jolt.vm.value.JVal>
+        ext_map: jolt.vm.value.JVal
+        meta: jolt.vm.value.JVal
+    }
+    RegexObj { pattern: str, compiled_id: u32 }
     SchemeVec { items: Vec<jolt.vm.value.JVal> }
     SchemeProc { name: str, proc_id: u32 }
 }

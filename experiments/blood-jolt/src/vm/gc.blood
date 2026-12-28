@@ -588,6 +588,44 @@ priv fn recycle_environment(mut obj: jolt.vm.heap.HeapObj, mut pool: Vec<Vec<jol
     }
 }
 
+@inline(never)
+priv fn release_special(
+    mut obj: jolt.vm.heap.HeapObj, mut pool: Vec<Vec<jolt.vm.value.JVal>>,
+    mut jvm_ids: Map<u64, jolt.vm.heap.JvmValIdentity>,
+    mut dead_out: SweepDeadList, i: u64,
+    old_gen: u32, has_jvm_ids: bool, collect_dead: bool
+) {
+    match obj {
+        .JvmObj { kind, payload_idx, .. } => {
+            if has_jvm_ids {
+                let _ = jvm_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen))
+            }
+            if collect_dead {
+                dead_out.dead_jvm_objs.push((kind, payload_idx))
+            }
+        }
+        .Throwable { .. } => {
+            if collect_dead {
+                dead_out.dead_throwables.push((i.to_u32(), old_gen))
+            }
+        }
+        .DeftypeInstance { .. } => {
+            if collect_dead {
+                dead_out.dead_deftypes.push((i.to_u32(), old_gen))
+            }
+        }
+        .Closure { upvalues: .Many(values), .. } => {
+            if !values.is_empty() && values.len() <= 16
+                && pool.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+                recycle_environment(mut obj, mut pool)
+                return
+            }
+        }
+        _ => ()
+    }
+    obj = .Free
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn clear_slot(
@@ -597,42 +635,19 @@ priv fn clear_slot(
     mut dead_out: SweepDeadList, i: u64,
     old_gen: u32, has_jvm_ids: bool, collect_dead: bool
 ) {
-    if has_jvm_ids || collect_dead {
-        match slot.obj {
-            .JvmObj { kind, payload_idx, .. } => {
-                if has_jvm_ids {
-                    let _ = jvm_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen))
-                }
-                if collect_dead {
-                    dead_out.dead_jvm_objs.push((kind, payload_idx))
-                }
-            }
-            .Throwable { .. } => {
-                if collect_dead {
-                    dead_out.dead_throwables.push((i.to_u32(), old_gen))
-                }
-            }
-            .DeftypeInstance { .. } => {
-                if collect_dead {
-                    dead_out.dead_deftypes.push((i.to_u32(), old_gen))
-                }
-            }
-            _ => ()
-        }
-    }
     slot.alive = false
     slot.flags = jolt.vm.heap.SLOT_FLAG_NONE
     slot.local_rc = jolt.vm.heap.RC_UNPROVED
     slot.gen = old_gen + 1u32
 
-    // Only spilled environments own buffers. Recycle them at the point
-    // of release so the state of the pool never forces a per-bit sweep.
-    if slot.obj is .Closure { upvalues: .Many(values), .. }
-        && !values.is_empty() && values.len() <= 16
-        && pool.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
-        recycle_environment(mut slot.obj, mut pool)
-    } else {
-        slot.obj = .Free
+    // Keep notifications and closure-buffer recycling out of the
+    // ordinary sweep loop. Each arm drops the previous object once.
+    match slot.obj {
+        .JvmObj { .. } | .Throwable { .. } | .DeftypeInstance { .. } | .Closure { .. } => {
+            release_special(mut slot.obj, mut pool, mut jvm_ids, mut dead_out,
+                i, old_gen, has_jvm_ids, collect_dead)
+        }
+        _ => slot.obj = .Free
     }
 }
 
