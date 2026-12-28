@@ -126,6 +126,14 @@ priv fn try_transform(
             if offset >= len || len - offset > 32 { return false }
             transform_leaf(vm.heap, chunk_vec, offset, (len - offset).to_u64(), mut out, mut plan, filter)
         }
+        .Vector { count, .. } if count > 0 => {
+            transform_leaf(vm.heap, input, 0, std.num.min(count.to_u64(), 32u64), mut out, mut plan, filter)
+        }
+        .SubVec { start, end, .. } if start < end => {
+            // A view can start partway through a leaf. transform_leaf
+            // declines if the logical chunk spans two physical leaves.
+            transform_leaf(vm.heap, input, 0, std.num.min((end - start).to_u64(), 32u64), mut out, mut plan, filter)
+        }
         .VecSeq { vec_val, idx, end, rev: false, .. } if idx < end => {
             let n = std.num.min((end - idx).to_u64(), 32u64)
             transform_leaf(vm.heap, vec_val, idx, n, mut out, mut plan, filter)
@@ -214,7 +222,16 @@ pub fn try_chunk(
         || vm.protos[pid].name != (if filter { "filter-lazy" } else { "map-lazy" }) { return nil_v }
     let chunk = Output { items: [nil_v; 128], len: 0, width: 0 }
     if !try_transform(vm, mut chunk, f, input, filter) { return nil_v }
-    if chunk.len == 0 { return jolt.vm.value.JVal.false_val() }
+    if chunk.len == 0 {
+        // The empty-filter continuation advances with chunk-rest. A raw
+        // vector is not a chunked seq, so leave its nonempty suffix to
+        // the regular vector loop, which advances with drop instead.
+        match vm.heap.objs[input.as_obj_id().to_u64()].obj {
+            .Vector { count, .. } if count > 32 => return nil_v
+            .SubVec { start, end, .. } if end - start > 32 => return nil_v
+            _ => return jolt.vm.value.JVal.false_val()
+        }
+    }
     let rest = match vm.heap.objs[input.as_obj_id().to_u64()].obj {
         .ChunkedSeq { more, .. } => {
             let .Some(tail) = normalize_tail(vm.heap, more) else { return nil_v }
