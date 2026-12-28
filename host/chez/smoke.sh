@@ -1134,6 +1134,18 @@ else
   fails=$((fails + 1))
 fi
 
+# A fiber that parks, or whose time slice ends, inside a host operation resumes with
+# that operation's file and buffers intact. Unfixed the copies fail on a closed port
+# and the iconv decode aborts the process.
+fc_out="$($jolt run test/chez/fiber-cleanup.clj 2>&1)"
+if printf '%s' "$fc_out" | grep -q 'FIBER-CLEANUP OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: a park ran the cleanup of a host operation still in progress"
+  printf '%s\n' "$fc_out" | tail -5 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # The same shape one lock over: a namespace whose load PARKS, required at once by
 # fibers spread across eight carriers and by a thread (jolt-04ee). Here for the same
 # reason as the case above — a regression used to wedge the process, so the cap is
@@ -1237,15 +1249,20 @@ rm -rf "$stray_dir"
 # both ran the target's top level, and the mark-before-load that terminates a
 # require cycle told the second thread "loaded" while the file was still running.
 # The loader follows JLS 12.4.2 per namespace now; unfixed this reports 7 of 8
-# threads returning early.
-cr_out="$($jolt run test/chez/concurrent-require.clj 2>&1)"
-if printf '%s' "$cr_out" | grep -q 'CONCURRENT-REQUIRE OK'; then
-  pass=$((pass + 1))
-else
-  echo "  FAIL: concurrent require of one namespace"
-  echo "    $(printf '%s' "$cr_out" | tail -1)"
-  fails=$((fails + 1))
-fi
+# threads returning early. Two passes over one AOT cache: a load that parks has to
+# resume from the cached artifact as it does from source.
+cr_cache="$(mktemp -d)"
+for cr_pass in cold warm; do
+  cr_out="$(JOLT_CACHE_DIR="$cr_cache" $jolt run test/chez/concurrent-require.clj 2>&1)"
+  if printf '%s' "$cr_out" | grep -q 'CONCURRENT-REQUIRE OK'; then
+    pass=$((pass + 1))
+  else
+    echo "  FAIL: concurrent require of one namespace, $cr_pass cache"
+    echo "    $(printf '%s' "$cr_out" | tail -1)"
+    fails=$((fails + 1))
+  fi
+done
+rm -rf "$cr_cache"
 
 # One require of several unloaded namespaces loads them in the order written, on
 # the requiring thread, each to its end before the next starts: a failing target

@@ -3722,7 +3722,7 @@
                             ;; stream never has to fit in memory
                             (let ((port (open-file-output-port d (file-options no-fail) (buffer-mode block))))
                               (->num (dynamic-wind
-                                       (lambda () #f)
+                                       jolt-finally-in
                                        (lambda () (copy-bytes-into! src (lambda (bv) (put-bytevector port bv))))
                                        (lambda () (close-port port)))))))
                          ;; copy(Path, OutputStream): the file's bytes into the
@@ -3733,7 +3733,7 @@
                             (io-note-file-read! s)
                             (let ((port (nio-open-input-port s (nio-shown src))))
                               (->num (dynamic-wind
-                                       (lambda () #f)
+                                       jolt-finally-in
                                        (lambda ()
                                          (copy-port-chunks! port
                                            (lambda (bv)
@@ -4299,7 +4299,7 @@
       fd)))
 (define (nio-with-attr-fd fp shown follow? proc)
   (let ((fd (nio-attr-open fp shown follow?)))
-    (dynamic-wind (lambda () #f) (lambda () (proc fd)) (lambda () (fc-posix-close! fd)))))
+    (dynamic-wind jolt-finally-in (lambda () (proc fd)) (lambda () (fc-posix-close! fd)))))
 
 ;; f{get,set,list,remove}xattr over a descriptor as #(get set list remove), each
 ;; answering (values result errno); #f where there are none. macOS's take a
@@ -4525,7 +4525,7 @@
                                                                 disposition flags 0)))))
           (if (= h win32-INVALID-HANDLE-VALUE) (fc-win32-throw shown err) h))))))
 (define (win32-with-handle h proc)
-  (dynamic-wind (lambda () #f) (lambda () (proc h)) (lambda () ((win32-close-handle) h))))
+  (dynamic-wind jolt-finally-in (lambda () (proc h)) (lambda () ((win32-close-handle) h))))
 (define (win32-stream-flags follow?)
   (if follow? win32-FILE-ATTRIBUTE-NORMAL (bitwise-ior win32-FILE-ATTRIBUTE-NORMAL win32-FILE-FLAG-OPEN-REPARSE-POINT)))
 (define (win32-handle-size h shown)
@@ -4617,7 +4617,7 @@
         ((= err win32-ERROR-HANDLE-EOF) '())
         (else (fc-win32-throw shown err))))))
 (define (win32-with-handle* h close proc)
-  (dynamic-wind (lambda () #f) proc (lambda () (close h))))
+  (dynamic-wind jolt-finally-in proc (lambda () (close h))))
 
 ;; ---- Windows principals and ACLs (WindowsUserPrincipals, WindowsSecurityDescriptor)
 ;; A principal is #(sid-string sid-type account-name): the account is
@@ -4683,7 +4683,7 @@
           (let ((sid (sa-foreign-alloc (max 1 (win32-u32 cb))))
                 (dom (sa-foreign-alloc (* 2 (max 1 (win32-u32 cch))))))
             (dynamic-wind
-              (lambda () #f)
+              jolt-finally-in
               (lambda ()
                 (let-values (((r err) (fc-win32-call win32-ok? (lambda () (look 0 w sid cb dom cch use)))))
                   (unless (win32-ok? r)
@@ -4714,7 +4714,7 @@
           (when (and (not (win32-ok? r)) (not (= err 122))) (fc-win32-throw shown err))
           (let* ((n (max 1 (win32-u32 needed))) (sd (sa-foreign-alloc n)))
             (dynamic-wind
-              (lambda () #f)
+              jolt-finally-in
               (lambda ()
                 (let-values (((r err) (fc-win32-call win32-ok? (lambda () (get w info sd n needed)))))
                   (unless (win32-ok? r) (fc-win32-throw shown err))
@@ -4769,7 +4769,7 @@
 (define (win32-set-security! fp shown follow? info fill!)
   (let ((sd (sa-foreign-alloc 64)))
     (dynamic-wind
-      (lambda () #f)
+      jolt-finally-in
       (lambda ()
         ((win32-initialize-sd) sd 1)
         (fill! sd)
@@ -4787,12 +4787,12 @@
                        (seq->list (jolt-seq entries))))
          (sids (map (lambda (e) (win32-principal-sid-ptr (acl-entry-who e))) entries)))
     (dynamic-wind
-      (lambda () #f)
+      jolt-finally-in
       (lambda ()
         (let* ((size (fold-left (lambda (n sid) (+ n 12 ((win32-get-length-sid) sid))) 8 sids))
                (acl (sa-foreign-alloc size)))
           (dynamic-wind
-            (lambda () #f)
+            jolt-finally-in
             (lambda ()
               ((win32-initialize-acl) acl size 2)
               (for-each
@@ -4838,16 +4838,23 @@
         ((win32-adjust-token-privileges) h 0 tp 16 0 0)
         ((win32-close-handle) h)))))
 (define (win32-with-privilege name thunk)
-  (let ((impersonating? (and (win32-impersonate-self) (win32-ok? ((win32-impersonate-self) 2)))))
+  ;; the OS thread's state, not the fiber's: a counted lock keeps the fiber on its
+  ;; carrier, so nothing else there runs with the privilege
+  (let ((impersonating? #f))
     (dynamic-wind
-      (lambda () #f)
-      (lambda () (when impersonating? (win32-enable-thread-privilege! name)) (thunk))
-      (lambda () (when impersonating? ((win32-revert-to-self)))))))
+      (lambda ()
+        (jolt-locks-enter!)
+        (set! impersonating? (and (win32-impersonate-self) (win32-ok? ((win32-impersonate-self) 2))))
+        (when impersonating? (win32-enable-thread-privilege! name)))
+      thunk
+      (lambda ()
+        (when impersonating? ((win32-revert-to-self)))
+        (jolt-locks-exit!)))))
 (define (win32-set-owner! fp shown follow? owner)
   (when (jolt-nil? owner) (throw-jvm 'NullPointerException "'owner' is null"))
   (let ((sid (win32-principal-sid-ptr owner)))
     (dynamic-wind
-      (lambda () #f)
+      jolt-finally-in
       (lambda ()
         ;; may need SeRestorePrivilege to set the owner
         (win32-with-privilege "SeRestorePrivilege"

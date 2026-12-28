@@ -671,7 +671,7 @@
 (define (tzp-call-with-input-file path proc)
   (let ((p (open-file-input-port path)))
     (dynamic-wind
-      (lambda () #f)
+      jolt-finally-in
       (lambda () (proc p))
       (lambda () (close-port p)))))
 
@@ -1283,7 +1283,7 @@
              (tm (sa-foreign-alloc 56)))
          ;; tm is freed on the way out however the body leaves, throw included.
          (dynamic-wind
-           (lambda () #f)
+           jolt-finally-in
            (lambda ()
              (sa-foreign-set! 'integer-32 tm 0 0) (sa-foreign-set! 'integer-32 tm 4 0)
              (sa-foreign-set! 'integer-32 tm 8 0) (sa-foreign-set! 'integer-32 tm 12 1)

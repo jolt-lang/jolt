@@ -1316,7 +1316,7 @@
 ;; Run BODY with the wide copy of S, freeing it however BODY leaves.
 (define (win32-with-wstr s proc)
   (let ((w (win32-wstr s)))
-    (dynamic-wind (lambda () #f) (lambda () (proc w)) (lambda () (sa-foreign-free w)))))
+    (dynamic-wind jolt-finally-in (lambda () (proc w)) (lambda () (sa-foreign-free w)))))
 
 ;; Win32 refuses a path as long as MAX_PATH unless it comes in the \\?\ form,
 ;; which tells Win32 to take the path as given: no "/" for "\", no "." or "..",
@@ -1371,7 +1371,7 @@
            (and (> (- n 1) win32-long-path-limit) (< tries 3)
                 (let* ((buf (sa-foreign-alloc (* 2 n)))
                        (r (dynamic-wind
-                            (lambda () #f)
+                            jolt-finally-in
                             (lambda ()
                               (let ((m (full-path w n buf 0)))
                                 (cond
@@ -1478,7 +1478,7 @@
                       (create w access win32-FILE-SHARE-ALL 0
                               win32-OPEN-EXISTING (win32-attr-open-flags follow?) 0)))))
            (and (not (= h win32-INVALID-HANDLE-VALUE))
-                (dynamic-wind (lambda () #f) (lambda () (proc h)) (lambda () (close h))))))))
+                (dynamic-wind jolt-finally-in (lambda () (proc h)) (lambda () (close h))))))))
 
 ;; Files.setLastModifiedTime / setAttribute on Windows, as WindowsFileAttributeViews
 ;; does it: open the path for FILE_WRITE_ATTRIBUTES — with
@@ -1813,7 +1813,7 @@
     (and ff fc
          (let ((data (sa-foreign-alloc win32-find-data-size)))
            (dynamic-wind
-             (lambda () #f)
+             jolt-finally-in
              (lambda ()
                (let ((h (win32-with-path-wstr path (lambda (w) (ff w data)))))
                  (and (not (= h win32-INVALID-HANDLE-VALUE))

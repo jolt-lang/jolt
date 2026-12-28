@@ -51,7 +51,7 @@
   (let ((fds (sa-foreign-alloc 8)))
     (let-values (((input output)
                   (dynamic-wind
-                    void
+                    jolt-finally-in
                     (lambda ()
                       (let* ((cloexec? (and (eq? (sa-os-family) 'linux)
                                            gc-wakeup-pipe2
