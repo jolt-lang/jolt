@@ -498,16 +498,18 @@
 (define lz-partition-any
   (register-lazy-src! 'partition-any
     (lambda (shape coll)
-      (let ((n (car shape)) (step (cadr shape)) (has-pad (caddr shape)) (pad (cadddr shape)) (s (jolt-seq coll)))
-        (if (jolt-nil? s) jolt-empty-list
-            (let* ((part (seq->list (jolt-seq (jolt-take n s)))) (p (if (null? part) jolt-empty-list (list->cseq part))))
-              (cond
-                ((jolt=2 n (length part))
-                 (cseq-lazy p (make-lazy-src lz-partition-any shape (jolt-nthrest s step))))
-                (has-pad
-                 (cseq-lazy (jolt-take n (list->cseq (append part (seq->list (jolt-seq pad)))))
-                            (make-lazy-src lz-empty #f #f)))
-                (else jolt-empty-list))))))))
+      (jolt-seq (partition-any-walk (car shape) (cadr shape) (caddr shape) (cadddr shape)
+                                    shape (jolt-seq coll))))))
+(define (partition-any-walk n step has-pad pad shape s)
+  (if (jolt-nil? s) jolt-empty-list
+      (let* ((part (seq->list (jolt-seq (jolt-take n s)))) (p (if (null? part) jolt-empty-list (list->cseq part))))
+        (cond
+          ((jolt=2 n (length part))
+           (cseq-lazy p (make-lazy-src lz-partition-any shape (jolt-nthrest s step))))
+          (has-pad
+           (cseq-lazy (jolt-take n (list->cseq (append part (seq->list (jolt-seq pad)))))
+                      (make-lazy-src lz-empty #f #f)))
+          (else jolt-empty-list)))))
 ;; The first n elements of S and what follows them, stepping past the n-th only
 ;; when PAST? asks for that rest: a step realizes the next element.
 (define (take-n n s past?)         ; -> (values list-of-first-n remaining-seq taken-count)
