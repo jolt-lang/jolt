@@ -8302,25 +8302,40 @@ priv fn fast_sp_user_host_leaf(
     if hid == engine.core_satisfies_hid && hid != no_id && argc == 2 {
         let descriptor = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
         let target = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1] }
-        if descriptor.is_obj() && vm.heap.objs[descriptor.as_obj_id().to_u64()].obj is .ArrayMap { .. }
-            && jolt.vm.protocol.implements_type(vm, descriptor, target) {
-            engine.burst_regs[dst_idx] = jolt.vm.value.JVal.true_val().word
-            return 1u8
+        if !descriptor.is_obj() || descriptor.as_obj_id().to_u64() >= vm.heap.objs.len()
+            || !(vm.heap.objs[descriptor.as_obj_id().to_u64()].obj is .ArrayMap { .. }) { return 0u8 }
+        let yes = jolt.vm.protocol.implements_type(vm, descriptor, target)
+        if !yes {
+            if !jolt.vm.ops.coll_meta(vm.heap, target).is_nil() { return 0u8 }
+            let table = jolt.vm.protocol.builtin_table(vm.heap, descriptor)
+            let .Ok(hit) = jolt.vm.protocol.lookup_builtin(vm, target, table, "", true) else { return 0u8 }
+            yes = hit.is_some()
         }
-        return 0u8
+        engine.burst_regs[dst_idx] = jolt.vm.value.JVal.bool_val(yes).word
+        return 1u8
     }
 
     if hid == engine.comp_proto_lookup_hid && hid != no_id {
         if argc != 3 { return 0u8 }
         let target = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 2] }
-        let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
         // The runtime can resolve metadata before an explicit extension.
-        if tid == no_id || !jolt.vm.ops.coll_meta(vm.heap, target).is_nil() { return 0u8 }
+        if !jolt.vm.ops.coll_meta(vm.heap, target).is_nil() { return 0u8 }
         let method = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1] }
         if !method.is_string() { return 0u8 }
         let descriptor = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
         let name = jolt.vm.intern.get_str_view(vm.heap.intern.strings, method.as_string_id())
-        let .Some(f) = jolt.vm.protocol.lookup_type(vm, descriptor, name, tid) else { return 0u8 }
+        let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
+        let f = match jolt.vm.protocol.lookup_type(vm, descriptor, name, tid) {
+            .Some(explicit) => explicit
+            .None => {
+                // Only the full runtime supplies the core type hierarchy.
+                if engine.core_satisfies_hid == no_id { return 0u8 }
+                let table = jolt.vm.protocol.builtin_table(vm.heap, descriptor)
+                let .Ok(.Some(found)) = jolt.vm.protocol.lookup_builtin(vm, target, table, name, false)
+                    else { return 0u8 }
+                found
+            }
+        }
         engine.burst_regs[dst_idx] = f.word
         return 1u8
     }

@@ -1126,67 +1126,13 @@ priv fn normalize_proto_tag(raw: str) -> str {
     }
 }
 
+// Dynamic protocol tags that require host class information.
 priv fn target_proto_tags(vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.value.JVal) -> Vec<str> {
     let out: Vec<str> = []
     if target.is_obj() {
         let u = target.as_obj_id().to_u64()
         if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
             match vm.heap.objs[u].obj {
-                .Long64(_) => { out.push("Long"); out.push("Integer"); out.push("Number"); out.push("Comparable") }
-                .RawDouble { .. } => { out.push("Double"); out.push("Number"); out.push("Comparable") }
-                .BigInt(_) => { out.push("BigInt"); out.push("Number"); out.push("Comparable") }
-                .Ratio { .. } => { out.push("Ratio"); out.push("Number"); out.push("Comparable") }
-                .BigDecimal { .. } => { out.push("BigDecimal"); out.push("Number"); out.push("Comparable") }
-                .Symbol { .. } => { out.push("Symbol"); out.push("Named"); out.push("IFn"); out.push("IMeta"); out.push("IObj"); out.push("Comparable") }
-                .Vector { .. } | .SubVec { .. } => {
-                    out.push("Vector"); out.push("IPersistentVector"); out.push("Associative"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IPersistentStack"); out.push("Indexed"); out.push("Counted"); out.push("Reversible"); out.push("IKVReduce"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
-                }
-                .ArrayMap { .. } => {
-                    out.push("ArrayMap"); out.push("Map"); out.push("Associative"); out.push("IPersistentMap"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IKVReduce"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
-                }
-                .HashMap { .. } => {
-                    out.push("HashMap"); out.push("Map"); out.push("Associative"); out.push("IPersistentMap"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IKVReduce"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
-                }
-                .SortedMap { .. } => {
-                    out.push("SortedMap"); out.push("Map"); out.push("Associative"); out.push("IPersistentMap"); out.push("Sorted"); out.push("Reversible"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IKVReduce"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
-                }
-                .HashSet { .. } => {
-                    out.push("HashSet"); out.push("Set"); out.push("IPersistentSet"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
-                }
-                .SortedSet { .. } => {
-                    out.push("SortedSet"); out.push("Set"); out.push("IPersistentSet"); out.push("Sorted"); out.push("Reversible"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
-                }
-                .EmptyList { .. } | .List { .. } => {
-                    out.push("List"); out.push("IPersistentList"); out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IPersistentStack"); out.push("Counted"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
-                }
-                .Cons { .. } => {
-                    out.push("Cons"); out.push("List"); out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
-                }
-                .LazySeq { .. } => {
-                    out.push("LazySeq"); out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
-                }
-                .LongRange { .. } | .Range { .. } => {
-                    out.push("Range"); out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
-                }
-                .ChunkedSeq { .. } | .StringSeq { .. } => {
-                    out.push("ISeq"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce")
-                }
-                .MapEntry { .. } => {
-                    out.push("MapEntry"); out.push("Vector"); out.push("IPersistentVector"); out.push("Associative"); out.push("Sequential"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("Indexed")
-                }
-                .Closure { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod(_) => {
-                    out.push("Fn"); out.push("IFn"); out.push("IMeta"); out.push("IObj")
-                }
-                .Atom { .. } => { out.push("Atom"); out.push("IDeref"); out.push("IMeta") }
-                .Delay { .. } => { out.push("Delay"); out.push("IDeref") }
-                .Promise { .. } => { out.push("IDeref") }
-                .Future(_) => { out.push("Future"); out.push("IDeref") }
-                .Volatile(_) => { out.push("Volatile"); out.push("IDeref") }
-                .RecordInstance { type_id, .. } => {
-                    let tu = type_id.to_u64()
-                    if tu < vm.env.types.len() { out.push(vm.env.types[tu].name.clone()) }
-                    out.push("IRecord"); out.push("Map"); out.push("Associative"); out.push("IPersistentMap"); out.push("Seqable"); out.push("IPersistentCollection"); out.push("Counted"); out.push("IKVReduce"); out.push("IReduceInit"); out.push("IReduce"); out.push("CollReduce"); out.push("IMeta"); out.push("IObj")
-                }
                 .DeftypeInstance { type_id, .. } => {
                     let tu = type_id.to_u64()
                     if tu < vm.env.types.len() { out.push(vm.env.types[tu].name.clone()) }
@@ -1362,46 +1308,10 @@ priv fn lookup_builtin(
     vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.value.JVal,
     table: jolt.vm.value.JVal, name: str, presence_only: bool
 ) -> Option<jolt.vm.value.JVal> {
-    if jolt.vm.ops.map_count(vm.heap, table) == 0 { return .None }
-    // Scalar tag chains are fixed. Keep them on the stack and preserve
-    // most-specific-first resolution, including a missing method on a child.
-    if target.is_nil() { return lookup_tags(vm.heap, table, name, presence_only, ["nil"]) }
-    if target.is_bool() { return lookup_tags(vm.heap, table, name, presence_only, ["Boolean", "Comparable", "Object"]) }
-    if target.is_fixnum() { return lookup_tags(vm.heap, table, name, presence_only, ["Long", "Integer", "Number", "Comparable", "Object"]) }
-    if target.is_inline_double() { return lookup_tags(vm.heap, table, name, presence_only, ["Double", "Number", "Comparable", "Object"]) }
-    if target.is_float32() { return lookup_tags(vm.heap, table, name, presence_only, ["Float", "Number", "Comparable", "Object"]) }
-    if target.is_string() { return lookup_tags(vm.heap, table, name, presence_only, ["String", "CharSequence", "Comparable", "Seqable", "Object"]) }
-    if target.is_char() { return lookup_tags(vm.heap, table, name, presence_only, ["Character", "Comparable", "Object"]) }
-    if target.is_keyword() { return lookup_tags(vm.heap, table, name, presence_only, ["Keyword", "Named", "IFn", "Comparable", "Object"]) }
-    if target.is_sym_spelling() { return lookup_tags(vm.heap, table, name, presence_only, ["Symbol", "Named", "IFn", "Comparable", "Object"]) }
-    if target.is_var() { return lookup_tags(vm.heap, table, name, presence_only, ["Var", "IDeref", "IMeta", "IFn", "Object"]) }
-    lookup_tags(vm.heap, table, name, presence_only, target_proto_tags(vm, rt, target))
-}
-
-priv fn lookup_tags(
-    heap: jolt.vm.heap.Heap, table: jolt.vm.value.JVal, name: str, presence_only: bool, tags: [str]
-) -> Option<jolt.vm.value.JVal> {
-    if table.is_obj() && heap.objs[table.as_obj_id().to_u64()].obj is .ArrayMap { .. } {
-        for tag in tags {
-            if tag == "__jolt_meta" { continue }
-            if jolt.vm.protocol.named(heap, table, tag) is .Some(methods) {
-                if presence_only { return .Some(methods) }
-                if jolt.vm.protocol.named(heap, methods, name) is .Some(f) { return .Some(f) }
-            }
-        }
-        return .None
+    match jolt.vm.protocol.lookup_builtin(vm, target, table, name, presence_only) {
+        .Ok(result) => result
+        .Err(_) => jolt.vm.protocol.lookup_tags(vm.heap, table, name, presence_only, target_proto_tags(vm, rt, target))
     }
-    let entries = jolt.vm.ops.map_entries_raw(heap, table)
-    for tag in tags {
-        if tag == "__jolt_meta" { continue }
-        for pair in entries {
-            if pair.0.is_string() && jolt.vm.intern.get_str_view(heap.intern.strings, pair.0.as_string_id()) == tag {
-                if presence_only { return .Some(pair.1) }
-                if jolt.vm.protocol.named(heap, pair.1, name) is .Some(f) { return .Some(f) }
-            }
-        }
-    }
-    .None
 }
 
 priv fn proto_lookup_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm.value.JVal, mname_str: str, target: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
@@ -1410,13 +1320,8 @@ priv fn proto_lookup_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm
     }
     let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
     if jolt.vm.protocol.lookup_type(vm, proto_map, mname_str, tid) is .Some(f) { return .Some(f) }
-    let bi_atom_v = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
-    if bi_atom_v.is_obj() {
-        if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
-            return lookup_builtin(vm, rt, target, bmap, mname_str, false)
-        }
-    }
-    .None
+    let table = jolt.vm.protocol.builtin_table(vm.heap, proto_map)
+    lookup_builtin(vm, rt, target, table, mname_str, false)
 }
 
 priv fn satisfies_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm.value.JVal, target: jolt.vm.value.JVal) -> bool {
@@ -1434,13 +1339,8 @@ priv fn satisfies_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm.va
         }
     }
     if jolt.vm.protocol.implements_type(vm, proto_map, target) { return true }
-    let bi_atom_v = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
-    if bi_atom_v.is_obj() {
-        if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
-            return lookup_builtin(vm, rt, target, bmap, "", true).is_some()
-        }
-    }
-    false
+    let table = jolt.vm.protocol.builtin_table(vm.heap, proto_map)
+    lookup_builtin(vm, rt, target, table, "", true).is_some()
 }
 
 pub fn lookup_proto_method_for_rt(

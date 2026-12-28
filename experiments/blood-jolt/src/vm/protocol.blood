@@ -45,6 +45,179 @@ pub fn named(heap: jolt.vm.heap.Heap, table: jolt.vm.value.JVal, name: str) -> O
     get_named(heap, table, name, false)
 }
 
+// Core descriptor atoms can change on any extension. Always read the
+// current table, even when the descriptor itself has not changed.
+pub fn builtin_table(heap: jolt.vm.heap.Heap, descriptor: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let a = field(heap, descriptor, "builtin-impls")
+    if a.is_obj() {
+        let u = a.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive && heap.objs[u].obj is .Atom { val, .. } {
+            return val
+        }
+    }
+    jolt.vm.value.JVal.nil()
+}
+
+// The host and the native tier use the same ordered protocol hierarchy.
+// Err defers receivers that need the runtime's class or interface tables.
+pub fn lookup_builtin(
+    vm: jolt.vm.eval.Vm, target: jolt.vm.value.JVal, table: jolt.vm.value.JVal,
+    name: str, presence_only: bool
+) -> Result<Option<jolt.vm.value.JVal>, ()> {
+    if jolt.vm.ops.map_count(vm.heap, table) == 0 { return .Ok(.None) }
+    if presence_only && !target.is_nil() && named(vm.heap, table, "Object") is .Some(f) {
+        return .Ok(.Some(f))
+    }
+    // Scalar tag chains are fixed. Keep them on the stack and preserve
+    // most-specific-first resolution, including a missing method on a child.
+    if target.is_nil() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["nil"])) }
+    if target.is_bool() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Boolean", "Comparable", "Object"])) }
+    if target.is_fixnum() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Long", "Integer", "Number", "Comparable", "Object"])) }
+    if target.is_inline_double() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Double", "Number", "Comparable", "Object"])) }
+    if target.is_float32() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Float", "Number", "Comparable", "Object"])) }
+    if target.is_string() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["String", "CharSequence", "Comparable", "Seqable", "Object"])) }
+    if target.is_char() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Character", "Comparable", "Object"])) }
+    if target.is_keyword() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Keyword", "Named", "IFn", "Comparable", "Object"])) }
+    if target.is_sym_spelling() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Symbol", "Named", "IFn", "Comparable", "Object"])) }
+    if target.is_var() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Var", "IDeref", "IMeta", "IFn", "Object"])) }
+    if !target.is_obj() { return .Ok(lookup_tags(vm.heap, table, name, presence_only, ["Object"])) }
+    let u = target.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .Err(()) }
+    let result = match vm.heap.objs[u].obj {
+        .Long64(_) =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Long", "Integer", "Number", "Comparable", "Object"])
+        .RawDouble { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Double", "Number", "Comparable", "Object"])
+        .BigInt(_) =>
+            lookup_tags(vm.heap, table, name, presence_only, ["BigInt", "Number", "Comparable", "Object"])
+        .Ratio { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Ratio", "Number", "Comparable", "Object"])
+        .BigDecimal { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["BigDecimal", "Number", "Comparable", "Object"])
+        .Symbol { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Symbol", "Named", "IFn", "IMeta", "IObj", "Comparable", "Object"])
+        .Vector { .. } | .SubVec { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "Vector", "IPersistentVector", "Associative", "Sequential", "Seqable",
+                "IPersistentCollection", "IPersistentStack", "Indexed", "Counted", "Reversible",
+                "IKVReduce", "IReduceInit", "IReduce", "CollReduce", "IFn", "IMeta", "IObj", "Object"
+            ])
+        .ArrayMap { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "ArrayMap", "Map", "Associative", "IPersistentMap", "Seqable", "IPersistentCollection",
+                "Counted", "IKVReduce", "IReduceInit", "IReduce", "CollReduce", "IFn", "IMeta", "IObj",
+                "Object"
+            ])
+        .HashMap { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "HashMap", "Map", "Associative", "IPersistentMap", "Seqable", "IPersistentCollection",
+                "Counted", "IKVReduce", "IReduceInit", "IReduce", "CollReduce", "IFn", "IMeta", "IObj",
+                "Object"
+            ])
+        .SortedMap { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "SortedMap", "Map", "Associative", "IPersistentMap", "Sorted", "Reversible", "Seqable",
+                "IPersistentCollection", "Counted", "IKVReduce", "IReduceInit", "IReduce", "CollReduce",
+                "IFn", "IMeta", "IObj", "Object"
+            ])
+        .HashSet { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "HashSet", "Set", "IPersistentSet", "Seqable", "IPersistentCollection", "Counted",
+                "IReduceInit", "IReduce", "CollReduce", "IFn", "IMeta", "IObj", "Object"
+            ])
+        .SortedSet { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "SortedSet", "Set", "IPersistentSet", "Sorted", "Reversible", "Seqable",
+                "IPersistentCollection", "Counted", "IReduceInit", "IReduce", "CollReduce", "IFn", "IMeta",
+                "IObj", "Object"
+            ])
+        .EmptyList { .. } | .List { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "List", "IPersistentList", "ISeq", "Sequential", "Seqable", "IPersistentCollection",
+                "IPersistentStack", "Counted", "IReduceInit", "IReduce", "CollReduce", "IMeta", "IObj",
+                "Object"
+            ])
+        .Cons { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "Cons", "List", "ISeq", "Sequential", "Seqable", "IPersistentCollection", "IReduceInit",
+                "IReduce", "CollReduce", "IMeta", "IObj", "Object"
+            ])
+        .LazySeq { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "LazySeq", "ISeq", "Sequential", "Seqable", "IPersistentCollection", "IReduceInit",
+                "IReduce", "CollReduce", "IMeta", "IObj", "Object"
+            ])
+        .LongRange { .. } | .Range { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "Range", "ISeq", "Sequential", "Seqable", "IPersistentCollection", "IReduceInit", "IReduce",
+                "CollReduce", "IMeta", "IObj", "Object"
+            ])
+        .ChunkedSeq { .. } | .StringSeq { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "ISeq", "Sequential", "Seqable", "IPersistentCollection", "IReduceInit", "IReduce",
+                "CollReduce", "Object"
+            ])
+        .MapEntry { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "MapEntry", "Vector", "IPersistentVector", "Associative", "Sequential", "Seqable",
+                "IPersistentCollection", "Counted", "Indexed", "Object"
+            ])
+        .Closure { .. } | .EscapeToken { .. } | .MultiShotCont { .. } | .Multimethod(_) =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Fn", "IFn", "IMeta", "IObj", "Object"])
+        .Atom { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Atom", "IDeref", "IMeta", "Object"])
+        .Delay { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Delay", "IDeref", "Object"])
+        .Promise { .. } =>
+            lookup_tags(vm.heap, table, name, presence_only, ["IDeref", "Object"])
+        .Future(_) =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Future", "IDeref", "Object"])
+        .Volatile(_) =>
+            lookup_tags(vm.heap, table, name, presence_only, ["Volatile", "IDeref", "Object"])
+        .RecordInstance { type_id, .. } => {
+            let tu = type_id.to_u64()
+            if tu < vm.env.types.len() && vm.env.types[tu].name != "__jolt_meta"
+                && named(vm.heap, table, vm.env.types[tu].name) is .Some(methods) {
+                if presence_only { return .Ok(.Some(methods)) }
+                if named(vm.heap, methods, name) is .Some(f) { return .Ok(.Some(f)) }
+            }
+            lookup_tags(vm.heap, table, name, presence_only, [
+                "IRecord", "Map", "Associative", "IPersistentMap", "Seqable", "IPersistentCollection",
+                "Counted", "IKVReduce", "IReduceInit", "IReduce", "CollReduce", "IMeta", "IObj", "Object"
+            ])
+        }
+        .DeftypeInstance { .. } | .Throwable { .. } | .JvmObj { .. } => return .Err(())
+        _ => lookup_tags(vm.heap, table, name, presence_only, ["Object"])
+    }
+    .Ok(result)
+}
+
+pub fn lookup_tags(
+    heap: jolt.vm.heap.Heap, table: jolt.vm.value.JVal, name: str, presence_only: bool, tags: [str]
+) -> Option<jolt.vm.value.JVal> {
+    if table.is_obj() && heap.objs[table.as_obj_id().to_u64()].obj is .ArrayMap { .. } {
+        for tag in tags {
+            if tag == "__jolt_meta" { continue }
+            if named(heap, table, tag) is .Some(methods) {
+                if presence_only { return .Some(methods) }
+                if named(heap, methods, name) is .Some(f) { return .Some(f) }
+            }
+        }
+        return .None
+    }
+    let entries = jolt.vm.ops.map_entries_raw(heap, table)
+    for tag in tags {
+        if tag == "__jolt_meta" { continue }
+        for pair in entries {
+            if pair.0.is_string() && jolt.vm.intern.get_str_view(heap.intern.strings, pair.0.as_string_id()) == tag {
+                if presence_only { return .Some(pair.1) }
+                if named(heap, pair.1, name) is .Some(f) { return .Some(f) }
+            }
+        }
+    }
+    .None
+}
+
 // An explicit extension is sufficient for satisfies?, even when an
 // instance supplies metadata overrides. A miss still needs host dispatch.
 pub fn implements_type(

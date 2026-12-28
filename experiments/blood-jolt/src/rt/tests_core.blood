@@ -1506,6 +1506,36 @@ test "jolt_rt_core_vars_ns_print_read_regex" {
 // 10. Exceptions, hierarchies, protocols & multimethods
 // ============================================================================
 
+test "jolt_rt_core_protocol_fallbacks_observe_live_extensions" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (defprotocol Route :extend-via-metadata true (route [x]) (other [x]))
+    (defrecord RouteBox [x])
+    (deftype RouteVal [x])
+    (def marked (with-meta (->RouteBox 3) {'user/route (fn [_] :meta)}))
+    (defn answer [x] [(satisfies? Route x) (try (route x) (catch Exception _ :missing))])
+    (defn sample [] (mapv answer [nil "s" 3 1.25 (->RouteBox 1) marked [1] {:k 0} (RouteVal. 0)]))
+    (extend-protocol Route
+      Number (route [_] :number)
+      String (route [_] :string)
+      clojure.lang.IPersistentVector (route [_] :vec)
+      clojure.lang.IPersistentMap (route [_] :map))
+    (dotimes [_ 50] (sample))
+    (def a (sample))
+    (extend-protocol Route
+      Object (route [_] :object) (other [_] :base)
+      nil (route [_] :nil)
+      Long (route [_] :long)
+      RouteBox (route [_] :record))
+    (dotimes [_ 50] (sample))
+    (def b (sample))
+    [a b (other "s") (other 3) (other [1]) (other (->RouteBox 1))]
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[[false :missing] [true :string] [true :number] [true :number] [true :map] [true :meta] [true :vec] [true :map] [false :missing]] [[true :nil] [true :string] [true :long] [true :number] [true :record] [true :meta] [true :vec] [true :map] [true :object]] :base :base :base :base]")
+}
+
 test "jolt_rt_core_protocol_numeric_extensions_keep_parent_methods" {
     let (vm, rt) = boot_vm()
     let src = """
