@@ -23,6 +23,8 @@ pub const VALUE_LAYOUT_VERSION: u32 = 1
 pub const OPCODE_VERSION: u32 = 1
 // Version 6 allows a queue to share the front VecSeq across pops. Earlier
 // readers assume its index always names the first unread queue element.
+// Version 7 stores a ChunkedSeq's backing vector by reference. Loading an
+// older inline chunk as a vector reference would misread the payload.
 pub const HEAP_SCHEMA_VERSION: u32 = 7
 pub const HOST_ABI_VERSION: u32 = 1
 pub const HEADER_SIZE: u64 = 48

@@ -17,6 +17,33 @@ blood --db ../../target/blood-jolt/store build jolt.cli.main --opt 3 --lto thin 
 
 Note: `blood pkg` does not accept `--db`.
 
+## Checking runtime optimizations against Chez
+
+After building the release executable above, run these commands from the
+repository root with Babashka and Chez Jolt (`jolt`) on `PATH`.
+
+```sh
+bb bench/chez-gaps.bb all
+JOLT_NO_JIT=1 bb bench/chez-gaps.bb all
+```
+
+Use the first run for timing and the second for an independent check of
+outputs and checksums. The runner checks agreement with Chez in both modes.
+For the 1.25× performance target, divide Blood milliseconds by Chez
+milliseconds **for each row**. The column order changes in the final group,
+which includes garbage collection. Repeat complete runs serially on a quiet
+machine when a row is close to the limit.
+
+When extending an optimization, exercise both its fast path and its fallback.
+
+- For private collection edits, retain an earlier value, change the editing
+  Var, and check the resulting values and metadata.
+- For chunked operations, observe when callbacks run, including unforced
+  tails, and check a chunk that overflows or throws partway through.
+- For native code that elides objects, check live registers across branches,
+  closure captures, yields and garbage collection. For continuations, check
+  that resuming restores registers and preserves writes to captured atoms.
+
 ## Exhaustive Bounded Model Checks
 
 Each spec explores every reachable state of its finite model, checks safety
