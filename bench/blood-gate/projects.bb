@@ -78,11 +78,13 @@
                            (>= (get-in probe [:warm :cache_hits]) hits)
                            (or (nil? floor) (and (= n (second floor)) (>= hits (first floor)))))
                       "AOT cache coverage changed" {:project id :floor floor :baseline base :actual probe}))
-    (doseq [phase [:cold :warm] :let [b (base phase) c (cand phase)]]
-      (policy/ensure! (and (<= (:total_allocs c) (* 1.10 (:total_allocs b)))
-                           (>= (:jit_compiled c) (* 0.90 (:jit_compiled b))))
-                      "Allocation growth or lost JIT coverage"
-                      {:project id :phase phase :baseline b :candidate c}))))
+    (doseq [phase [:cold :warm]
+            :let [b (base phase) c (cand phase)
+                  context {:project id :phase phase :baseline b :candidate c}]]
+      (policy/ensure! (<= (:total_allocs c) (* 1.10 (:total_allocs b)))
+                      "VM allocations grew by more than 10%" context)
+      (policy/ensure! (>= (:jit_compiled c) (* 0.90 (:jit_compiled b)))
+                      "JIT compilation count fell by more than 10%" context))))
 
 (defn probe! [{:keys [id cache] :as ctx}]
   ;; Profiling stays out of all timed launches.

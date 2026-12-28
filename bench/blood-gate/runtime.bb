@@ -37,7 +37,12 @@
 (defn verify-pin! [{:keys [baseline tree]}]
   (policy/ensure! (every? #(and (string? %) (re-matches #"[0-9a-f]{40}" %)) [baseline tree])
                   "Pin the full baseline commit and tree IDs" {:baseline baseline :tree tree})
-  (let [git (fn [spec] (output root "git" "rev-parse" "--verify" spec))]
+  (let [git (fn [spec]
+              (try
+                (output root "git" "rev-parse" "--verify" spec)
+                (catch Exception e
+                  (throw (ex-info "Cannot read the pinned Blood commit. Check the checkout history."
+                                  {:baseline baseline :cause (ex-data e)} e)))))]
     (policy/ensure! (and (= baseline (git (str baseline "^{commit}")))
                          (= tree (git (str baseline "^{tree}"))))
                     "Baseline tree does not match the pinned commit" {:baseline baseline :tree tree})))

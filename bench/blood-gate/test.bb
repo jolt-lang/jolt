@@ -17,6 +17,15 @@
 (defn planned [& args] (gate/plan (gate/options args) config))
 (defn quiet [f] (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)] (f)))
 
+(deftest pinned-tree
+  (with-redefs [runtime/output (fn [& args] (if (.endsWith (last args) "^{tree}")
+                                              (:tree config) (:baseline config)))]
+    (is (nil? (runtime/verify-pin! config)))
+    (is (thrown? Exception (runtime/verify-pin! (assoc config :baseline "HEAD"))))
+    (is (thrown? Exception (runtime/verify-pin! (assoc config :tree (:baseline config))))))
+  (with-redefs [runtime/output (fn [& _] (throw (ex-info "missing" {})))]
+    (is (thrown-with-msg? Exception #"checkout history" (runtime/verify-pin! config)))))
+
 (deftest selections
   (let [quick (planned "quick") full (planned "full") stress (planned "stress")]
     (is (= {:cli 6 :warm 21 :gaps 17} (update-vals (:micro quick) count) (update-vals (:micro full) count)))
@@ -99,10 +108,14 @@
                                                    "total_allocs=200 jit_compiled=98 jit_entries=5"))}
         check #(projects/check-counters! "macro-hater" [48 50] probe %)]
     (is (nil? (check probe)))
+    (is (nil? (check (-> probe (assoc-in [:warm :total_allocs] 220)
+                               (assoc-in [:cold :jit_compiled] 90)))))
     (is (thrown? Exception (projects/boot-counters "")))
     (is (thrown? Exception (projects/boot-counters (str cold " cache_hits=0"))))
+    (is (thrown-with-msg? Exception #"JIT compilation" (check (assoc-in probe [:cold :jit_compiled] 89))))
+    (is (thrown-with-msg? Exception #"allocations" (check (assoc-in probe [:warm :total_allocs] 221))))
     (doseq [[path value] [[[:warm :cache_hits] 12] [[:warm :ns_count] 49] [[:cold :cache_hits] 1]
-                          [[:warm :total_allocs] 221] [[:cold :jit_compiled] 89]]]
+                          [[:warm :jit_compiled] 80]]]
       (is (thrown? Exception (check (assoc-in probe path value)))))))
 
 (def fake-answers {"42,1" 17 "0,1" 3})
