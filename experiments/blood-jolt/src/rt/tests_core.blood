@@ -651,6 +651,22 @@ test "jolt_rt_core_projected_assoc_in_preserves_rebind_and_replay" {
     assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
 }
 
+test "jolt_rt_core_get_in_contiguous_and_sequence_paths" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [m {:outer [{nil false :z nil} (sorted-map-by > 1 :ok)]}
+          path [:outer 0 nil]]
+      (and (identical? m (get-in m [] :missing))
+           (false? (get-in m path :missing))
+           (nil? (get-in m [:outer 0 :z] :missing))
+           (= :missing (get-in m [:outer 0 :z :x] :missing))
+           (= :ok (get-in m [:outer 1 1]))
+           (= :ok (get-in m (list :outer 1 1)))
+           (false? (get-in m (subvec [:unused :outer 0 nil] 1) :missing))))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
 test "jolt_rt_core_assoc_in_persistent_map_paths" {
     let (vm, rt) = boot_vm()
     let src = """

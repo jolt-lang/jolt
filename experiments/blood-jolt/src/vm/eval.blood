@@ -4998,6 +4998,22 @@ priv fn needs_host_jvm_eq(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jol
     false
 }
 
+// Short vector paths already live in a contiguous slab slice.
+priv fn key_path_slice(heap: jolt.vm.heap.Heap, path: jolt.vm.value.JVal) -> Option<(u64, u64)> {
+    if !path.is_obj() { return .None }
+    let u = path.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    let .Vector { root, tail_off, tail_len, .. } = heap.objs[u].obj else { return .None }
+    if root != jolt.vm.value.NO_ID { return .None }
+    .Some((tail_off.to_u64(), tail_off.to_u64() + tail_len.to_u64()))
+}
+
+priv fn is_plain_map(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> bool {
+    if !m.is_obj() { return false }
+    let u = m.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .ArrayMap { .. } | .HashMap { .. })
+}
+
 // Walk either projected key registers or a rootless vector's slab slice.
 // Check the path before allocating on the way out. Unsupported receivers
 // fall through to the ordinary assoc-in dispatch.
@@ -5010,12 +5026,7 @@ priv fn assoc_in_map_slice(
     val: jolt.vm.value.JVal
 ) -> Option<jolt.vm.value.JVal> {
     let m = if coll.is_nil() { heap.empty_map_val } else { coll }
-    if !m.is_obj() { return .None }
-    let u = m.as_obj_id().to_u64()
-    if u >= heap.objs.len() || !heap.objs[u].alive
-        || !(heap.objs[u].obj is .ArrayMap { .. } | .HashMap { .. }) {
-        return .None
-    }
+    if !is_plain_map(heap, m) { return .None }
     let key = if keys.is_empty() { jolt.vm.value.JVal { word: heap.jval_slab.get(off) } } else { keys[off] }
     let updated = if off + 1 == end { val } else {
         let child = jolt.vm.ops.map_get(heap, m, key, jolt.vm.value.JVal.nil())
@@ -6061,25 +6072,32 @@ priv fn fast_eval_small(
             .Some(fast_map_err(mut vm, jolt.vm.ops.coll_with_meta(mut vm.heap, a0, a1)))
         }
         HFN_ST_ASSOC_IN => {
-            if argc != 3 || !a1.is_obj() { return .None }
-            let u = a1.as_obj_id().to_u64()
-            if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
-            let .Vector { root, tail_off, tail_len, .. } = vm.heap.objs[u].obj else { return .None }
-            if root != jolt.vm.value.NO_ID || tail_len == 0 { return .None }
-            let off = tail_off.to_u64()
-            let .Some(rv) = assoc_in_map_slice(mut vm.heap, a0, [], off, off + tail_len.to_u64(), a2) else { return .None }
+            if argc != 3 { return .None }
+            let .Some((off, end)) = key_path_slice(vm.heap, a1) else { return .None }
+            if off == end { return .None }
+            let .Some(rv) = assoc_in_map_slice(mut vm.heap, a0, [], off, end, a2) else { return .None }
             .Some(.Ok(rv))
         }
         HFN_ST_GET_IN => {
             if argc != 2u64 && argc != 3u64 { return .None }
             let nf = if argc == 3u64 { a2 } else { nil_v }
             let ks: Vec<jolt.vm.value.JVal> = []
-            if !fast_push_eager_items(mut vm, a1, mut ks) { return .None }
+            let (off, end) = if key_path_slice(vm.heap, a1) is .Some(bounds) {
+                bounds
+            } else {
+                if !fast_push_eager_items(mut vm, a1, mut ks) { return .None }
+                (0u64, ks.len())
+            }
             let sentinel = jolt.vm.value.JVal.not_found()
             let cur = a0
-            for k in ks {
-                if fast_is_deftype(vm.heap, cur) || jolt.vm.ops.is_custom_sorted(vm.heap, cur) { return .None }
-                let nxt = if vm_record_get(vm, cur, k, sentinel) is .Some(rv) { rv } else { jolt.vm.ops.coll_get(vm.heap, cur, k, sentinel) }
+            for i in off..end {
+                let k = if ks.is_empty() { jolt.vm.value.JVal { word: vm.heap.jval_slab.get(i) } } else { ks[i] }
+                let nxt = if is_plain_map(vm.heap, cur) {
+                    jolt.vm.ops.map_get(vm.heap, cur, k, sentinel)
+                } else {
+                    if fast_is_deftype(vm.heap, cur) || jolt.vm.ops.is_custom_sorted(vm.heap, cur) { return .None }
+                    if vm_record_get(vm, cur, k, sentinel) is .Some(rv) { rv } else { jolt.vm.ops.coll_get(vm.heap, cur, k, sentinel) }
+                }
                 if nxt.word == sentinel.word { return .Some(.Ok(nf)) }
                 cur = nxt
             }
