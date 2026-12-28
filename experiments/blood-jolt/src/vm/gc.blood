@@ -579,6 +579,41 @@ priv fn drain_worklists(mut gc: GcState, heap: jolt.vm.heap.Heap) {
     }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn clear_slot(
+    mut heap: jolt.vm.heap.Heap, mut dead_out: SweepDeadList, i: u64,
+    old_gen: u32, has_jvm_ids: bool, collect_dead: bool
+) {
+    if has_jvm_ids || collect_dead {
+        match heap.objs[i].obj {
+            .JvmObj { kind, payload_idx, .. } => {
+                if has_jvm_ids {
+                    let _ = heap.jvm_val_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen))
+                }
+                if collect_dead {
+                    dead_out.dead_jvm_objs.push((kind, payload_idx))
+                }
+            }
+            .Throwable { .. } => {
+                if collect_dead {
+                    dead_out.dead_throwables.push((i.to_u32(), old_gen))
+                }
+            }
+            .DeftypeInstance { .. } => {
+                if collect_dead {
+                    dead_out.dead_deftypes.push((i.to_u32(), old_gen))
+                }
+            }
+            _ => ()
+        }
+    }
+    heap.objs[i].alive = false
+    heap.objs[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
+    heap.objs[i].local_rc = jolt.vm.heap.RC_UNPROVED
+    heap.objs[i].gen = old_gen + 1u32
+}
+
 @overflow(wrap)
 pub fn sweep_heap_with_dead(
     mut heap: jolt.vm.heap.Heap,
@@ -607,6 +642,7 @@ pub fn sweep_heap_with_dead(
         heap.free_objs.reserve(dead_obj_est)
     }
     let jval_pool_open = heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS
+    let untracked = !has_ref_versions && !has_edit_toks && !has_canon_hashes && !has_shared_maps && !has_jvm_ids
     let w = obj_words
     while w > 0u64 {
         w -= 1u64
@@ -618,6 +654,22 @@ pub fn sweep_heap_with_dead(
         let dead = alive_w & (marked_w ^ std.u64.MAX)
         if dead != 0u64 {
             let base = w * 64u64
+            // Fully dead blocks need neither a bit scan nor per-object
+            // bookkeeping for absent side tables. Keep the usual descending
+            // free-list order, generation changes and external finalizers.
+            if dead == std.u64.MAX && untracked && !jval_pool_open {
+                for offset in 0..64u64 {
+                    let i = base + (63 - offset)
+                    let old_gen = heap.objs[i].gen
+                    clear_slot(mut heap, mut dead_out, i, old_gen, false, collect_dead)
+                    heap.objs[i].obj = .Free
+                    heap.free_objs.push(i.to_u32())
+                }
+                heap.live_objs -= 64
+                freed_objs += 64
+                heap.obj_alive_bits[w] = 0
+                continue
+            }
             let cur = dead
             while cur != 0u64 {
                 let bit = 63u64 - std.u64.leading_zeros(cur)
@@ -627,33 +679,7 @@ pub fn sweep_heap_with_dead(
                 alive_w ^= mask
                 if i < heap.objs.len() && heap.objs[i].alive {
                     let old_gen = heap.objs[i].gen
-                    if has_jvm_ids || collect_dead {
-                        match heap.objs[i].obj {
-                            .JvmObj { kind, payload_idx, .. } => {
-                                if has_jvm_ids {
-                                    let _ = heap.jvm_val_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen))
-                                }
-                                if collect_dead {
-                                    dead_out.dead_jvm_objs.push((kind, payload_idx))
-                                }
-                            }
-                            .Throwable { .. } => {
-                                if collect_dead {
-                                    dead_out.dead_throwables.push((i.to_u32(), old_gen))
-                                }
-                            }
-                            .DeftypeInstance { .. } => {
-                                if collect_dead {
-                                    dead_out.dead_deftypes.push((i.to_u32(), old_gen))
-                                }
-                            }
-                            _ => ()
-                        }
-                    }
-                    heap.objs[i].alive = false
-                    heap.objs[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
-                    heap.objs[i].local_rc = jolt.vm.heap.RC_UNPROVED
-                    heap.objs[i].gen = old_gen + 1u32
+                    clear_slot(mut heap, mut dead_out, i, old_gen, has_jvm_ids, collect_dead)
                     let can_recycle = if jval_pool_open {
                         match heap.objs[i].obj {
                             .Closure { upvalues, .. } => !upvalues.is_empty() && upvalues.len() <= 16u64

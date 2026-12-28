@@ -2337,3 +2337,32 @@ test "jolt_vm_fixnum_key_matches_and_slab_cap_ptr_gen" {
     assert jolt.vm.ops.map_get(heap, live_am, kw_k, nf) == f2
     assert jolt.vm.ops.map_get(heap, hm, jolt.vm.value.JVal.fixnum(123), nf) == jolt.vm.value.JVal.fixnum(369)
 }
+
+test "jolt_vm_gc_full_blocks_preserve_generations_and_dead_notifications" {
+    let heap = jolt.vm.heap.Heap.new()
+    // The first word also holds the permanent empty collections.
+    while heap.objs.len() < 64 {
+        let v = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: jolt.vm.value.JVal.nil() })
+        heap.host_roots.push(v)
+    }
+    for _ in 0..jolt.vm.heap.MAX_RECYCLED_VECS { heap.free_jval_vecs.push([]) }
+    for _ in 0..128u64 {
+        let _ = jolt.vm.heap.alloc_obj(mut heap, .DeftypeInstance { type_id: 0, fields: [] })
+    }
+    let gen = heap.objs[64].gen
+    let gc = jolt.vm.gc.GcState.new()
+    jolt.vm.gc.begin_mark(mut gc, mut heap)
+    for i in 0..64u64 { jolt.vm.gc.mark_value(mut gc, heap, jolt.vm.value.JVal.obj_id(i.to_u32())) }
+    jolt.vm.gc.finish_mark(mut gc, mut heap)
+    let dead = jolt.vm.gc.SweepDeadList.new()
+    let _ = jolt.vm.gc.sweep_heap_with_dead(mut heap, mut dead, true)
+    assert heap.live_objs == 64 && dead.dead_deftypes.len() == 128
+    assert heap.free_objs.len() == 128 && heap.obj_alive_bits[1] == 0 && heap.obj_alive_bits[2] == 0
+    for i in 0..128u64 {
+        let id = 191 - i
+        assert heap.free_objs[i] == id.to_u32() && dead.dead_deftypes[i] == (id.to_u32(), gen)
+        assert !heap.objs[id].alive && heap.objs[id].obj is .Free && heap.objs[id].gen == gen + 1
+    }
+    let reused = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: jolt.vm.value.JVal.nil() })
+    assert reused.as_obj_id() == 64
+}
