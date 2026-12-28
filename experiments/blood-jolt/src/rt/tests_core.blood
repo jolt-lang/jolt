@@ -615,6 +615,31 @@ test "jolt_rt_core_seq_and_transducers" {
     expect_i64(vm, jolt.rt.core_natives.call_with_host(mut vm, mut rt, cf, [fx(1), fx(2)]).ok() ?? fx(-1), 99)
 }
 
+test "jolt_rt_core_fnil_update_fixed_and_variadic" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [f (fnil vector :a)
+          g (fnil vector :a :b)
+          h (fnil vector :a :b :c)
+          u (fn [m args] (get (apply update m :k h args) :k))]
+      (and (= (f nil) [:a])
+           (= (f false nil nil) [false nil nil])
+           (= (g nil nil) [:a :b])
+           (= (g nil nil nil false) [:a :b nil false])
+           (= (h nil false nil) [:a false :c])
+           (= (apply h [nil nil nil nil :d]) [:a :b :c nil :d])
+           (= (update {} :k (fnil inc 0)) {:k 1})
+           (= (update {:k 1} :k (fnil + 0) 2) {:k 3})
+           (= (update [1 2] 1 vector 3 4) [1 [2 3 4]])
+           (= (u {} [nil nil :d]) [:a :b :c :d])
+           (= (u {:k false} [nil 3 nil 5 6]) [false :b 3 nil 5 6])
+           (= (try (update {} :k (fn [_ _] (throw (ex-info "boom" {}))) :x)
+                   (catch Exception e (ex-message e)))
+              "boom")))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
 // ============================================================================
 // 4. Codex C3 multi-shot call/cc safety inside mapv and (into [] (map f) ...)
 // ============================================================================

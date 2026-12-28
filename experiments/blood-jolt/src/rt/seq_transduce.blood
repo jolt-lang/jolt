@@ -4641,7 +4641,16 @@ priv fn build_reduce_and_transduce(
     (reduce_vid, transduce_vid, vec_vid, into_vid, apply_vid)
 }
 
-priv fn build_combinators(mut vm: jolt.vm.eval.Vm, apply_vid: u32, vec_vid: u32, seq_vid: u32, first_vid: u32, next_vid: u32, h_vec_concat: u32) {
+// Leave a register for a callee or leading argument without building an arglist.
+priv fn shift_args_right(mut pb: ProtoBuilder, base: u8, count: u8) {
+    let end = base + count
+    while end > base {
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, end, end - 1u8, 0u8)
+        end -= 1u8
+    }
+}
+
+priv fn build_combinators(mut vm: jolt.vm.eval.Vm, apply_vid: u32, vec_vid: u32, seq_vid: u32, h_vec_concat: u32) {
     // constantly(x) -> (fn [& _] x)
     let pb_const_i = ProtoBuilder.new("constantly-fn", "clojure.core", 2u16)
     pb_const_i.add_upval(true, 0u16)
@@ -4792,81 +4801,33 @@ priv fn build_combinators(mut vm: jolt.vm.eval.Vm, apply_vid: u32, vec_vid: u32,
     pb_juxt.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     let _ = bind_var(mut vm, "clojure.core", "juxt", make_proto_closure(mut vm, pb_juxt.finish(mut vm)))
 
-    // fnil(f, x) / fnil(f, x, y) / fnil(f, x, y, z)
-    let pb_fnil_i = ProtoBuilder.new("fnil-fn", "clojure.core", 10u16)
-    pb_fnil_i.add_upval(true, 0u16) // f
-    pb_fnil_i.add_upval(true, 1u16) // d0
-    pb_fnil_i.add_upval(true, 2u16) // d1
-    pb_fnil_i.add_upval(true, 3u16) // d2
-    pb_fnil_i.add_upval(true, 4u16) // n_defaults
-    pb_fnil_i.add_arity(1u16, true) // r0=a, r1=more
-    let jfn_notnil0 = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 0u8)
-    pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 1u16)
-    pb_fnil_i.patch_jump(jfn_notnil0, pb_fnil_i.pc())
-    pb_fnil_i.emit_load_const(2u8, vm.heap.empty_vec_val)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 2u8, 0u8)
-    pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, seq_vid.to_u16())
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 3u8, 1u8)
-    pb_fnil_i.emit_load_fixnum(3u8, 1i16) // idx = 1
-    let jfn_lp = pb_fnil_i.pc()
-    let jfn_done_pos = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
-    pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, first_vid.to_u16())
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 1u8)
-    let jfn_val_ok = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 4u8)
-    pb_fnil_i.emit_load_fixnum(5u8, 1i16)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_EQ, 6u8, 3u8, 5u8)
-    let jfn_c2 = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
-    pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 5u8, 4u16)
-    pb_fnil_i.emit_load_fixnum(6u8, 2i16)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_LT, 7u8, 5u8, 6u8)
-    let jfn_skip1 = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 7u8)
-    pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 4u8, 2u16)
-    pb_fnil_i.patch_jump(jfn_skip1, pb_fnil_i.pc())
-    let jfn_after_d = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
-    pb_fnil_i.patch_jump(jfn_c2, pb_fnil_i.pc())
-    pb_fnil_i.emit_load_fixnum(5u8, 2i16)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_EQ, 6u8, 3u8, 5u8)
-    let jfn_after_d2 = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
-    pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 5u8, 4u16)
-    pb_fnil_i.emit_load_fixnum(6u8, 3i16)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_LT, 7u8, 5u8, 6u8)
-    let jfn_skip2 = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 7u8)
-    pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 4u8, 3u16)
-    pb_fnil_i.patch_jump(jfn_skip2, pb_fnil_i.pc())
-    pb_fnil_i.patch_jump(jfn_after_d, pb_fnil_i.pc())
-    pb_fnil_i.patch_jump(jfn_after_d2, pb_fnil_i.pc())
-    pb_fnil_i.patch_jump(jfn_val_ok, pb_fnil_i.pc())
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_CONJ, 2u8, 2u8, 4u8)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_INC, 3u8, 3u8, 0u8)
-    pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, next_vid.to_u16())
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 4u8, 1u8)
-    pb_fnil_i.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jfn_lp)
-    pb_fnil_i.patch_jump(jfn_done_pos, pb_fnil_i.pc())
-    pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, apply_vid.to_u16())
-    pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 5u8, 0u16)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
-    pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 2u8)
+    // fnil captures f and three defaults. An omitted default is nil, so
+    // substituting it for nil preserves the argument without an arity check.
+    let pb_fnil_i = ProtoBuilder.new("fnil-fn", "clojure.core", 5u16)
+    for i in 0..4u64 { pb_fnil_i.add_upval(true, i.to_u16()) }
+    for n in 1..5u64 {
+        let variadic = n == 4
+        let fixed = if variadic { 3u64 } else { n }
+        pb_fnil_i.add_arity(fixed.to_u16(), variadic)
+        for i in 0..fixed {
+            let skip = pb_fnil_i.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, i.to_u8())
+            pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, i.to_u8(), (i + 1).to_u16())
+            pb_fnil_i.patch_jump(skip, pb_fnil_i.pc())
+        }
+        shift_args_right(mut pb_fnil_i, 0u8, n.to_u8())
+        pb_fnil_i.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
+        let op = if variadic { jolt.vm.bytecode.OP_APPLY } else { jolt.vm.bytecode.OP_CALL }
+        pb_fnil_i.emit_abc(op, 0u8, 0u8, n.to_u8())
+        pb_fnil_i.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    }
     let fnil_i_pid = pb_fnil_i.finish(mut vm)
-
-    let pb_fnil = ProtoBuilder.new("fnil", "clojure.core", 7u16)
-    pb_fnil.add_arity(2u16, false)
-    pb_fnil.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 2u8, 0u8, 0u8)
-    pb_fnil.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 3u8, 0u8, 0u8)
-    pb_fnil.emit_load_fixnum(4u8, 1i16)
-    pb_fnil.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 5u8, fnil_i_pid.to_u16())
-    pb_fnil.emit_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)
-    pb_fnil.add_arity(3u16, false)
-    pb_fnil.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 3u8, 0u8, 0u8)
-    pb_fnil.emit_load_fixnum(4u8, 2i16)
-    pb_fnil.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 5u8, fnil_i_pid.to_u16())
-    pb_fnil.emit_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)
-    pb_fnil.add_arity(4u16, false)
-    pb_fnil.emit_load_fixnum(4u8, 3i16)
-    pb_fnil.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 5u8, fnil_i_pid.to_u16())
-    pb_fnil.emit_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8)
+    let pb_fnil = ProtoBuilder.new("fnil", "clojure.core", 5u16)
+    for n in 2..5u64 {
+        pb_fnil.add_arity(n.to_u16(), false)
+        for i in n..4u64 { pb_fnil.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, i.to_u8(), 0u8, 0u8) }
+        pb_fnil.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, fnil_i_pid.to_u16())
+        pb_fnil.emit_abc(jolt.vm.bytecode.OP_RETURN, 4u8, 0u8, 0u8)
+    }
     let _ = bind_var(mut vm, "clojure.core", "fnil", make_proto_closure(mut vm, pb_fnil.finish(mut vm)))
 }
 
@@ -5409,38 +5370,21 @@ priv fn build_folds_and_preds(
     pb_nev.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     let _ = bind_var(mut vm, "clojure.core", "not-every?", make_proto_closure(mut vm, pb_nev.finish(mut vm)))
 
-    // update(m, k, f, & more)
-    let pb_upd = ProtoBuilder.new("update", "clojure.core", 10u16)
-    pb_upd.add_arity(3u16, false)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_GET, 4u8, 0u8, 1u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 2u8, 0u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 3u8, 1u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_ASSOC, 0u8, 0u8, 1u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    pb_upd.add_arity(3u16, true) // r0=m, r1=k, r2=f, r3=more
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_GET, 4u8, 0u8, 1u8) // cur val
-    pb_upd.emit_load_const(5u8, vm.heap.empty_vec_val)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 4u8)
-    pb_upd.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, seq_vid.to_u16())
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 3u8, 0u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 6u8, 1u8)
-    let ju_lp = pb_upd.pc()
-    let ju_done = pb_upd.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 3u8)
-    pb_upd.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, first_vid.to_u16())
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 3u8, 0u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 1u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_CONJ, 5u8, 5u8, 6u8)
-    pb_upd.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, next_vid.to_u16())
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 3u8, 0u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 6u8, 1u8)
-    pb_upd.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, ju_lp)
-    pb_upd.patch_jump(ju_done, pb_upd.pc())
-    pb_upd.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, apply_vid.to_u16())
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 2u8, 0u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 5u8, 0u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 6u8, 2u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_ASSOC, 0u8, 0u8, 1u8)
-    pb_upd.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    // update(m, k, f, & more). Keep the map and key in r0/r1 over the
+    // callback. Insert the current value before the extra arguments and
+    // forward the variadic tail directly, just as apply does.
+    let pb_upd = ProtoBuilder.new("update", "clojure.core", 8u16)
+    for n in 0..5u64 {
+        let variadic = n == 4
+        let arity = if variadic { 6u16 } else { (3 + n).to_u16() }
+        pb_upd.add_arity(arity, variadic)
+        shift_args_right(mut pb_upd, 3u8, n.to_u8())
+        pb_upd.emit_abc(jolt.vm.bytecode.OP_GET, 3u8, 0u8, 1u8)
+        let op = if variadic { jolt.vm.bytecode.OP_APPLY } else { jolt.vm.bytecode.OP_CALL }
+        pb_upd.emit_abc(op, 2u8, 2u8, (1 + n).to_u8())
+        pb_upd.emit_abc(jolt.vm.bytecode.OP_ASSOC, 0u8, 0u8, 1u8)
+        pb_upd.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    }
     let update_vid = bind_var(mut vm, "clojure.core", "update", make_proto_closure(mut vm, pb_upd.finish(mut vm)))
 
     // update-in(m, ks, f, & args)
@@ -10345,7 +10289,7 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
         h_is_eduction, h_eduction_parts, h_is_vector, h_vec_conj, h_list_from_vec,
         h_set_from_vec, h_rk_entries, h_proto_coll_reduce, h_proto_kv_reduce
     )
-    build_combinators(mut vm, apply_vid, vec_vid, seq_vid, first_vid, next_vid, h_vec_concat)
+    build_combinators(mut vm, apply_vid, vec_vid, seq_vid, h_vec_concat)
     build_folds_and_preds(
         mut vm, seq_vid, first_vid, next_vid, apply_vid, transduce_vid, into_vid,
         reduce_vid, h_vec_drop_last, h_vec_take_last, h_sort_default, h_vec_swap, h_red_q
