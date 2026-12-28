@@ -234,6 +234,8 @@ pub const HFN_RT_ATOM_RESET_FAST: u32 = 214
 pub const HFN_RT_ATOM_CAS_FAST: u32 = 215
 pub const HFN_ST_TRY_FOLD: u32 = 216
 pub const HFN_ST_TRY_CHUNK: u32 = 219
+pub const HFN_ST_DISTINCT_INDICES: u32 = 222
+pub const HFN_ST_DISTINCT_RESUME: u32 = 223
 
 pub const LAZY_FORCE_PROTO_ID: u32 = 4u32
 pub const DELAY_FORCE_PROTO_ID: u32 = 5u32
@@ -847,6 +849,8 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_RT_ATOM_CAS_FAST, "__rt/atom-cas-fast")
     reg_builtin_host(mut vm, HFN_ST_TRY_FOLD, "__st/try-fold")
     reg_builtin_host(mut vm, HFN_ST_TRY_CHUNK, "__st/try-chunk")
+    reg_builtin_host(mut vm, HFN_ST_DISTINCT_INDICES, "__st/distinct-indices")
+    reg_builtin_host(mut vm, HFN_ST_DISTINCT_RESUME, "__st/distinct-resume")
     move vm
 }
 
@@ -4428,6 +4432,78 @@ priv fn fast_push_eager_items(mut vm: Vm, from: jolt.vm.value.JVal, mut out: Vec
     }
 }
 
+// A distinct batch is [end, previous-seen, accepted-source-indices...]. Do
+// not build an intermediate HAMT for every result. Commit the consumed
+// prefix only when a subsequent batch (or generic fallback) needs it.
+priv fn distinct_seen(
+    mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal,
+    batch: jolt.vm.value.JVal, cursor: u32
+) -> Result<jolt.vm.value.JVal, str> {
+    let seen = jolt.vm.ops.vec_nth(heap, batch, 1u32)?
+    if cursor <= 2u32 { return .Ok(seen) }
+    // Keep array-map iteration order observable to a redefined contains?.
+    let size = jolt.vm.ops.set_count(heap, seen).to_u64() + cursor.to_u64() - 2u64
+    let large = size > jolt.vm.heap.ARRAY_MAP_THRESHOLD
+    let acc = if large { jolt.vm.ops.set_transient_checked(mut heap, seen)? } else { seen }
+    for i in 2u32..cursor {
+        let idx = jolt.vm.ops.vec_nth(heap, batch, i)?.as_fixnum().to_u32()
+        let x = jolt.vm.ops.vec_nth(heap, coll, idx)?
+        acc = if large { jolt.vm.ops.tset_conj(mut heap, acc, x)? } else { jolt.vm.ops.set_conj(mut heap, acc, x)? }
+    }
+    if large { jolt.vm.ops.tset_persistent(mut heap, acc) } else { .Ok(acc) }
+}
+
+priv fn distinct_indices(
+    mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal, batch: jolt.vm.value.JVal
+) -> Result<jolt.vm.value.JVal, str> {
+    let n = jolt.vm.ops.vec_count(heap, coll)
+    let start = if batch.is_nil() { 0u32 } else { jolt.vm.ops.vec_nth(heap, batch, 0u32)?.as_fixnum().to_u32() }
+    if start >= n { return .Ok(jolt.vm.value.JVal.nil()) }
+    let seen = if batch.is_nil() {
+        heap.empty_set_val
+    } else {
+        distinct_seen(mut heap, coll, batch, jolt.vm.ops.vec_count(heap, batch))?
+    }
+    // Bound speculative reads to a single level of vector leaves. Only
+    // immutable immediates with word equality are eligible. No callbacks,
+    // recursive equality, or realization of nested sequences in this pass.
+    let width = jolt.vm.heap.VEC_BRANCH_FACTOR * jolt.vm.heap.VEC_BRANCH_FACTOR
+    let end = start + std.num.min((n - start).to_u64(), width).to_u32()
+    let local: Set<u64> = Set.with_capacity((end - start).to_u64())
+    let indices: Vec<jolt.vm.value.JVal> = [jolt.vm.value.JVal.fixnum(end.to_i64()), seen]
+    let pos = start
+    while pos < end {
+        let .Some(chunk) = jolt.vm.ops.vec_chunk(heap, coll, pos) else { return .Err("missing vector leaf") }
+        for x in chunk {
+            if pos == end { break }
+            if !(x.is_fixnum() || x.is_keyword() || x.is_nil() || x.is_bool() || x.is_char()) {
+                return .Ok(jolt.vm.value.JVal.not_found())
+            }
+            if local.insert(x.word) && (start == 0u32 || !jolt.vm.ops.set_contains(heap, seen, x)) {
+                indices.push(jolt.vm.value.JVal.fixnum(pos.to_i64()))
+            }
+            pos += 1u32
+        }
+    }
+    .Ok(jolt.vm.ops.vec_from_slice(mut heap, indices))
+}
+
+// A redefinition can happen between any two lazy steps. Resume from the
+// item after the last emitted value, including any duplicates still ahead.
+priv fn distinct_resume(
+    mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal, batch: jolt.vm.value.JVal, cursor: u32
+) -> Result<jolt.vm.value.JVal, str> {
+    let seen = distinct_seen(mut heap, coll, batch, cursor)?
+    let start = if cursor > 2u32 {
+        jolt.vm.ops.vec_nth(heap, batch, cursor - 1u32)?.as_fixnum() + 1i64
+    } else {
+        jolt.vm.ops.vec_nth(heap, batch, 0u32)?.as_fixnum()
+    }
+    let rest = jolt.vm.ops.coll_drop_fast(mut heap, coll, start) ?? jolt.vm.value.JVal.nil()
+    let tail = if rest.is_nil() { heap.empty_list_val } else { rest }
+    .Ok(jolt.vm.ops.vec_from_slice(mut heap, [tail, seen]))
+}
+
 priv fn fast_coll_to_vec(mut vm: Vm, coll: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let items: Vec<jolt.vm.value.JVal> = []
     if !fast_push_eager_items(mut vm, coll, mut items) {
@@ -5818,6 +5894,14 @@ priv fn fast_eval_small(
                 }
             }
             .None
+        }
+        HFN_ST_DISTINCT_INDICES => {
+            if argc != 2u64 { return .Some(.Ok(jolt.vm.value.JVal.not_found())) }
+            .Some(fast_map_err(mut vm, distinct_indices(mut vm.heap, a0, a1)))
+        }
+        HFN_ST_DISTINCT_RESUME => {
+            if argc != 3u64 || !a2.is_fixnum() { return .Some(.Ok(nil_v)) }
+            .Some(fast_map_err(mut vm, distinct_resume(mut vm.heap, a0, a1, a2.as_fixnum().to_u32())))
         }
         HFN_ST_DROP_FAST => {
             if argc != 2u64 { return .Some(.Ok(jolt.vm.value.JVal.not_found())) }

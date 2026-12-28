@@ -7812,6 +7812,78 @@ priv fn build_lazy_and_xforms(
     )
 }
 
+// A vector-backed distinct reads a bounded batch of candidate indices but
+// still emits exactly one cons and one unforced lazy tail per realization.
+// All captured state is persistent. The generic thunk owns other inputs,
+// structural keys, and calls through redefined Vars.
+priv fn build_distinct_vector(
+    mut vm: jolt.vm.eval.Vm, generic_pid: u32, watched: [u32],
+    h_make_lazy: u32, h_make_cons: u32
+) -> (u32, jolt.vm.value.JVal) {
+    let pid = vm.protos.len().to_u32()
+    // The public distinct proto is registered immediately after this thunk.
+    // Its recursive call, like the other calls below, is through a Var.
+    let distinct_root = make_proto_closure(mut vm, pid + 1u32)
+    let pb = ProtoBuilder.new("distinct-vector", "clojure.core", 7u16)
+    pb.add_arity(0u16, false)
+    for r in 0u16..3u16 { // coll, batch, cursor
+        pb.add_upval(true, r)
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, r.to_u8(), r)
+    }
+    let fallback: Vec<u32> = []
+    for vid in watched {
+        let original = if vid == watched[0] { distinct_root } else { vm.env.vars[vid.to_u64()].root }
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, vid.to_u16())
+        pb.emit_load_const(4u8, original)
+        pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3u8, 3u8, 4u8)
+        fallback.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8))
+    }
+    let initial = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    let ready = pb.pc()
+    pb.emit_abc(jolt.vm.bytecode.OP_COUNT, 3u8, 1u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 3u8, 2u8, 3u8)
+    let emit = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 3u8)
+    pb.patch_jump(initial, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb.emit_call_host(3u16, jolt.vm.eval.HFN_ST_DISTINCT_INDICES, 2u8)
+    let done = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 3u8)
+    pb.emit_load_const(4u8, jolt.vm.value.JVal.not_found())
+    pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 4u8, 3u8, 4u8)
+    fallback.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 4u8))
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 3u8, 0u8)
+    pb.emit_load_fixnum(2u8, 2i16)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, ready)
+
+    pb.patch_jump(emit, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 3u8, 1u8, 2u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 4u8, 0u8, 3u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_INC, 2u8, 2u8, 0u8)
+    pb.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 6u8, pid.to_u16())
+    pb.emit_call_host(5u16, h_make_lazy, 1u8)
+    pb.emit_call_host(3u16, h_make_cons, 2u8)
+    pb.patch_jump(done, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+
+    for j in fallback { pb.patch_jump(j, pb.pc()) }
+    let fresh = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 1u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 1u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
+    pb.emit_call_host(3u16, jolt.vm.eval.HFN_ST_DISTINCT_RESUME, 3u8)
+    pb.emit_load_fixnum(2u8, 0i16)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 0u8, 3u8, 2u8)
+    pb.emit_load_fixnum(2u8, 1i16)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 1u8, 3u8, 2u8)
+    let resume = pb.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
+    pb.patch_jump(fresh, pb.pc())
+    pb.emit_load_const(1u8, vm.heap.empty_set_val)
+    pb.patch_jump(resume, pb.pc())
+    pb.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, generic_pid.to_u16())
+    pb.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 0u8)
+    (pb.finish(mut vm), distinct_root)
+}
+
 priv fn build_more_seq_xforms(
     mut vm: jolt.vm.eval.Vm,
     seq_vid: u32,
@@ -7898,8 +7970,6 @@ priv fn build_more_seq_xforms(
     pb_di_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 2u8)
     let jdil_dup = pb_di_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 2u8)
     pb_di_lz.emit_abc(jolt.vm.bytecode.OP_CONJ, 1u8, 1u8, 6u8)
-    // Build next lazy via step helper proto? Wait: reuse make_closure!
-    // Simpler: store helper var __st_distinct_step(coll, seen)!
     pb_di_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, distinct_vid.to_u16())
     pb_di_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
     pb_di_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
@@ -7915,20 +7985,31 @@ priv fn build_more_seq_xforms(
     pb_di_lz.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     let di_lz_pid = pb_di_lz.finish(mut vm)
 
+    let (di_vec_pid, distinct_root) = build_distinct_vector(
+        mut vm, di_lz_pid, [distinct_vid, seq_vid, first_vid, rest_vid, contains_vid], h_make_lazy, h_make_cons
+    )
     let pb_di = ProtoBuilder.new("distinct", "clojure.core", 5u16)
     pb_di.add_arity(0u16, false)
     pb_di.emit_load_const(0u8, di_xf_cl)
     pb_di.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     pb_di.add_arity(1u16, false)
+    pb_di.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
+    pb_di.emit_call_host(1u16, jolt.vm.eval.HFN_ST_IS_VECTOR, 1u8)
+    let ordinary = pb_di.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 1u8)
+    pb_di.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 1u8, 0u8, 0u8)
+    pb_di.emit_load_fixnum(2u8, 2i16)
+    pb_di.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 4u8, di_vec_pid.to_u16())
+    pb_di.emit_call_host(3u16, h_make_lazy, 1u8)
+    pb_di.emit_abc(jolt.vm.bytecode.OP_RETURN, 3u8, 0u8, 0u8)
+    pb_di.patch_jump(ordinary, pb_di.pc())
     pb_di.emit_load_const(1u8, vm.heap.empty_set_val)
-    pb_di.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, di_lz_pid.to_u16())
-    pb_di.emit_call_host(2u16, h_make_lazy, 1u8)
-    pb_di.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     pb_di.add_arity(2u16, false) // internal (coll, seen)
     pb_di.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, di_lz_pid.to_u16())
     pb_di.emit_call_host(2u16, h_make_lazy, 1u8)
     pb_di.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
-    jolt.vm.var_ns.set_var_root(mut vm.env, distinct_vid, make_proto_closure(mut vm, pb_di.finish(mut vm)))
+    let di_pid = pb_di.finish(mut vm)
+    assert di_pid == di_vec_pid + 1u32
+    jolt.vm.var_ns.set_var_root(mut vm.env, distinct_vid, distinct_root)
 
     // 2. dedupe() [xform] / dedupe(coll)
     let dedupe_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "dedupe")
