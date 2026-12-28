@@ -1733,13 +1733,13 @@ priv fn hamt_lookup_jvm(heap: jolt.vm.heap.Heap, node_id: u32, shift: u32, hash:
     }
     match heap.hamt_nodes[node_id.to_u64()].kind {
         .Free => .None
-        .Bitmap { bitmap, entries } => {
+        .Bitmap { bitmap, off, .. } => {
             let bit = hamt_bitpos(hash, shift)
             if (bitmap & bit) == 0u32 {
                 return .None
             }
             let idx = hamt_index(bitmap, bit)
-            match entries[idx] {
+            match heap.hamt_entry_slab[off.to_u64() + idx] {
                 .Kv { key: ek, val: ev } => {
                     if jvm_equals(heap, ek, key) { .Some(ev) } else { .None }
                 }
@@ -5697,17 +5697,6 @@ pub fn vec_transient(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt
     }
 }
 
-priv fn tvec_push_tail_inplace(mut heap: jolt.vm.heap.Heap, u: u64, item: jolt.vm.value.JVal, next_count: u32) {
-    let old = std.mem.replace(mut heap.objs[u].obj, .Free)
-    heap.objs[u].obj = match move old {
-        .TransientVector { edit_id, shift, root, tail, persisted, .. } => {
-            tail.push(item)
-            .TransientVector { edit_id, count: next_count, shift, root, tail: move tail, persisted }
-        }
-        other => move other
-    }
-}
-
 priv fn tvec_set_tail_item(mut heap: jolt.vm.heap.Heap, u: u64, slot: u64, val: jolt.vm.value.JVal) {
     let old = std.mem.replace(mut heap.objs[u].obj, .Free)
     heap.objs[u].obj = match move old {
@@ -5749,20 +5738,20 @@ pub fn tvec_conj(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, item: jolt
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("not a transient vector")
     }
-    let (edit_id, count, shift, root, persisted, tail_len) = match heap.objs[u].obj {
-        .TransientVector { edit_id, count, shift, root, tail, persisted, .. } => (edit_id, count, shift, root, persisted, tail.len())
-        _ => return .Err("not a transient vector")
-    }
-    if persisted {
-        return .Err("Transient used after persistent! call")
-    }
-    if tail_len < 32u64 {
-        tvec_push_tail_inplace(mut heap, u, item, count + 1u32)
-        return .Ok(tv)
-    }
     let old_obj = std.mem.replace(mut heap.objs[u].obj, .Free)
-    let old_tail: Vec<jolt.vm.value.JVal> = match move old_obj {
-        .TransientVector { tail, .. } => move tail
+    let (edit_id, count, shift, root, old_tail) = match move old_obj {
+        .TransientVector { edit_id, count, shift, root, tail, persisted } => {
+            if persisted {
+                heap.objs[u].obj = .TransientVector { edit_id, count, shift, root, tail: move tail, persisted: true }
+                return .Err("Transient used after persistent! call")
+            }
+            if tail.len() < 32u64 {
+                tail.push(item)
+                heap.objs[u].obj = .TransientVector { edit_id, count: count + 1u32, shift, root, tail: move tail, persisted: false }
+                return .Ok(tv)
+            }
+            (edit_id, count, shift, root, move tail)
+        }
         other => {
             heap.objs[u].obj = move other
             return .Err("not a transient vector")
@@ -6002,13 +5991,13 @@ priv fn hamt_index(bitmap: u32, bit: u32) -> u64 {
 
 priv fn clone_hamt_node(mut heap: jolt.vm.heap.Heap, edit_id: u64, node_id: u32) -> u32 {
     let u = node_id.to_u64()
-    if heap.hamt_nodes[u].kind is .Bitmap { bitmap, entries } {
-        let copied = jolt.vm.heap.take_hamt_entry_vec(mut heap, entries.len())
-        match heap.hamt_nodes[u].kind {
-            .Bitmap { entries: e2, .. } => Vec.append_copy(mut copied, e2)
-            _ => ()
-        }
-        return jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap, entries: move copied })
+    let bm_info: Option<(u32, u32, u8)> = match heap.hamt_nodes[u].kind {
+        .Bitmap { bitmap, off, len } => .Some((bitmap, off, len))
+        _ => .None
+    }
+    if bm_info is .Some((bitmap, off, len)) {
+        let new_off = jolt.vm.heap.alloc_hamt_entries_copy(mut heap, off, len)
+        return jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap, off: new_off, len })
     }
     match heap.hamt_nodes[u].kind {
         .Collision { hash, keys, vals } => {
@@ -6029,22 +6018,17 @@ priv fn clone_hamt_bitmap_with_set(
     idx: u64,
     entry: jolt.vm.heap.HamtEntry
 ) -> u32 {
-    if edit_id != 0 && heap.hamt_nodes[node_id.to_u64()].edit_id == edit_id {
-        hamt_bitmap_set_entry(mut heap, node_id, idx, entry)
-        return node_id
-    }
     let u = node_id.to_u64()
-    let (bitmap, elen) = match heap.hamt_nodes[u].kind {
-        .Bitmap { bitmap, entries } => (bitmap, entries.len())
+    let (bitmap, off, len) = match heap.hamt_nodes[u].kind {
+        .Bitmap { bitmap, off, len } => (bitmap, off, len)
         _ => return node_id
     }
-    let copied = jolt.vm.heap.take_hamt_entry_vec(mut heap, elen)
-    match heap.hamt_nodes[u].kind {
-        .Bitmap { entries, .. } => Vec.append_copy(mut copied, entries)
-        _ => ()
+    if edit_id != 0 && heap.hamt_nodes[u].edit_id == edit_id {
+        heap.hamt_entry_slab[off.to_u64() + idx] = entry
+        return node_id
     }
-    copied[idx] = entry
-    jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap, entries: move copied })
+    let new_off = jolt.vm.heap.alloc_hamt_entries_copy_set(mut heap, off, len, idx, entry)
+    jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap, off: new_off, len })
 }
 
 priv fn ensure_editable_hamt_node(mut heap: jolt.vm.heap.Heap, edit_id: u64, node_id: u32) -> u32 {
@@ -6061,13 +6045,13 @@ priv fn hamt_lookup(heap: jolt.vm.heap.Heap, node_id: u32, shift: u32, hash: i32
     }
     match heap.hamt_nodes[node_id.to_u64()].kind {
         .Free => .None
-        .Bitmap { bitmap, entries } => {
+        .Bitmap { bitmap, off, .. } => {
             let bit = hamt_bitpos(hash, shift)
             if (bitmap & bit) == 0u32 {
                 return .None
             }
             let idx = hamt_index(bitmap, bit)
-            match entries[idx] {
+            match heap.hamt_entry_slab[off.to_u64() + idx] {
                 .Kv { key: ek, val: ev } => {
                     if key_matches(heap, ek, key) { .Some(ev) } else { .None }
                 }
@@ -6108,30 +6092,15 @@ priv fn hamt_make_two(
     let b2 = hamt_bitpos(h2, shift)
     if b1 == b2 {
         let child = hamt_make_two(mut heap, edit_id, shift + 5u32, h1, k1, v1, h2, k2, v2)
-        let entries = jolt.vm.heap.take_hamt_entry_vec(mut heap, 1)
-        entries.push(.SubNode { node_id: child })
-        return jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: b1, entries: move entries })
+        let off = jolt.vm.heap.alloc_hamt_entries_1(mut heap, .SubNode { node_id: child })
+        return jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: b1, off, len: 1u8 })
     }
-    let entries = jolt.vm.heap.take_hamt_entry_vec(mut heap, 2)
-    if b1 < b2 {
-        entries.push(.Kv { key: k1, val: v1 })
-        entries.push(.Kv { key: k2, val: v2 })
+    let off = if b1 < b2 {
+        jolt.vm.heap.alloc_hamt_entries_2(mut heap, .Kv { key: k1, val: v1 }, .Kv { key: k2, val: v2 })
     } else {
-        entries.push(.Kv { key: k2, val: v2 })
-        entries.push(.Kv { key: k1, val: v1 })
+        jolt.vm.heap.alloc_hamt_entries_2(mut heap, .Kv { key: k2, val: v2 }, .Kv { key: k1, val: v1 })
     }
-    jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: b1 | b2, entries: move entries })
-}
-
-priv fn hamt_bitmap_set_entry(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, entry: jolt.vm.heap.HamtEntry) {
-    let old = std.mem.replace(mut heap.hamt_nodes[nid.to_u64()].kind, .Free)
-    heap.hamt_nodes[nid.to_u64()].kind = match move old {
-        .Bitmap { bitmap, entries } => {
-            entries[idx] = entry
-            .Bitmap { bitmap, entries: move entries }
-        }
-        other => move other
-    }
+    jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: b1 | b2, off, len: 2u8 })
 }
 
 priv fn hamt_collision_set_val(mut heap: jolt.vm.heap.Heap, nid: u32, idx: u64, val: jolt.vm.value.JVal) {
@@ -6169,44 +6138,28 @@ priv fn hamt_assoc(
 ) -> (u32, bool, bool) {
     if node_id == jolt.vm.value.NO_ID {
         let bit = hamt_bitpos(hash, shift)
-        let entries = jolt.vm.heap.take_hamt_entry_vec(mut heap, 1)
-        entries.push(.Kv { key, val })
-        let nid = jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: bit, entries: move entries })
+        let off = jolt.vm.heap.alloc_hamt_entries_1(mut heap, .Kv { key, val })
+        let nid = jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: bit, off, len: 1u8 })
         return (nid, true, true)
     }
-    let is_bitmap = heap.hamt_nodes[node_id.to_u64()].kind is .Bitmap { .. }
-    if is_bitmap {
-        let (bitmap, has_bit, entry_len) = match heap.hamt_nodes[node_id.to_u64()].kind {
-            .Bitmap { bitmap, entries } => {
-                let bit = hamt_bitpos(hash, shift)
-                (bitmap, (bitmap & bit) != 0u32, entries.len())
-            }
-            _ => (0u32, false, 0u64)
-        }
+    let bm_info: Option<(u32, u32, u8)> = match heap.hamt_nodes[node_id.to_u64()].kind {
+        .Bitmap { bitmap, off, len } => .Some((bitmap, off, len))
+        _ => .None
+    }
+    if bm_info is .Some((bitmap, off, len)) {
         let bit = hamt_bitpos(hash, shift)
         let idx = hamt_index(bitmap, bit)
-        if !has_bit {
-            let new_entries = jolt.vm.heap.take_hamt_entry_vec(mut heap, entry_len + 1)
-            match heap.hamt_nodes[node_id.to_u64()].kind {
-                .Bitmap { entries, .. } => Vec.append_copy(mut new_entries, entries)
-                _ => ()
-            }
-            if idx == new_entries.len() {
-                new_entries.push(.Kv { key, val })
-            } else {
-                new_entries.insert_copy(idx, .Kv { key, val }) catch { NotFound => new_entries.push(.Kv { key, val }) }
-            }
+        if (bitmap & bit) == 0u32 {
+            let new_off = jolt.vm.heap.alloc_hamt_entries_copy_insert(mut heap, off, len, idx, .Kv { key, val })
+            let new_len = len + 1u8
             if edit_id != 0 && heap.hamt_nodes[node_id.to_u64()].edit_id == edit_id {
-                heap.hamt_nodes[node_id.to_u64()].kind = .Bitmap { bitmap: bitmap | bit, entries: move new_entries }
+                heap.hamt_nodes[node_id.to_u64()].kind = .Bitmap { bitmap: bitmap | bit, off: new_off, len: new_len }
                 return (node_id, true, true)
             }
-            let nid = jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: bitmap | bit, entries: move new_entries })
+            let nid = jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: bitmap | bit, off: new_off, len: new_len })
             return (nid, true, true)
         }
-        let existing = match heap.hamt_nodes[node_id.to_u64()].kind {
-            .Bitmap { entries, .. } => entries[idx]
-            _ => return (node_id, false, false)
-        }
+        let existing = heap.hamt_entry_slab[off.to_u64() + idx]
         match existing {
             .Kv { key: ek, val: ev } => {
                 if key_matches(heap, ek, key) {
@@ -6265,8 +6218,8 @@ priv fn hamt_assoc(
     }
     // Non-matching hash hitting a Collision node: wrap collision node into a Bitmap node at this shift.
     let cbit = hamt_bitpos(ch, shift)
-    let entries: Vec<jolt.vm.heap.HamtEntry> = [.SubNode { node_id }]
-    let wrapped = jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: cbit, entries: move entries })
+    let off = jolt.vm.heap.alloc_hamt_entries_1(mut heap, .SubNode { node_id })
+    let wrapped = jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: cbit, off, len: 1u8 })
     hamt_assoc(mut heap, edit_id, wrapped, shift, hash, key, val)
 }
 
@@ -6282,43 +6235,32 @@ priv fn hamt_dissoc(
     if node_id == jolt.vm.value.NO_ID {
         return (jolt.vm.value.NO_ID, false)
     }
-    let is_bitmap = heap.hamt_nodes[node_id.to_u64()].kind is .Bitmap { .. }
-    if is_bitmap {
-        let (bitmap, has_bit, entry_len) = match heap.hamt_nodes[node_id.to_u64()].kind {
-            .Bitmap { bitmap, entries } => {
-                let bit = hamt_bitpos(hash, shift)
-                (bitmap, (bitmap & bit) != 0u32, entries.len())
-            }
-            _ => (0u32, false, 0u64)
-        }
-        if !has_bit {
+    let bm_info: Option<(u32, u32, u8)> = match heap.hamt_nodes[node_id.to_u64()].kind {
+        .Bitmap { bitmap, off, len } => .Some((bitmap, off, len))
+        _ => .None
+    }
+    if bm_info is .Some((bitmap, off, len)) {
+        let bit = hamt_bitpos(hash, shift)
+        if (bitmap & bit) == 0u32 {
             return (node_id, false)
         }
-        let bit = hamt_bitpos(hash, shift)
         let idx = hamt_index(bitmap, bit)
-        let existing = match heap.hamt_nodes[node_id.to_u64()].kind {
-            .Bitmap { entries, .. } => entries[idx]
-            _ => return (node_id, false)
-        }
+        let existing = heap.hamt_entry_slab[off.to_u64() + idx]
         match existing {
             .Kv { key: ek, .. } => {
                 if !key_matches(heap, ek, key) {
                     return (node_id, false)
                 }
-                if entry_len == 1 {
+                if len == 1u8 {
                     return (jolt.vm.value.NO_ID, true)
                 }
-                let new_entries = jolt.vm.heap.take_hamt_entry_vec(mut heap, entry_len)
-                match heap.hamt_nodes[node_id.to_u64()].kind {
-                    .Bitmap { entries, .. } => Vec.append_copy(mut new_entries, entries)
-                    _ => ()
-                }
-                new_entries.remove_copy(idx) catch { NotFound => .SubNode { node_id: jolt.vm.value.NO_ID } }
+                let new_off = jolt.vm.heap.alloc_hamt_entries_copy_remove(mut heap, off, len, idx)
+                let new_len = len - 1u8
                 if edit_id != 0 && heap.hamt_nodes[node_id.to_u64()].edit_id == edit_id {
-                    heap.hamt_nodes[node_id.to_u64()].kind = .Bitmap { bitmap: bitmap ^ bit, entries: move new_entries }
+                    heap.hamt_nodes[node_id.to_u64()].kind = .Bitmap { bitmap: bitmap ^ bit, off: new_off, len: new_len }
                     return (node_id, true)
                 }
-                let nid = jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: bitmap ^ bit, entries: move new_entries })
+                let nid = jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: bitmap ^ bit, off: new_off, len: new_len })
                 return (nid, true)
             }
             .SubNode { node_id: cid } => {
@@ -6327,27 +6269,23 @@ priv fn hamt_dissoc(
                     return (node_id, false)
                 }
                 if new_cid == jolt.vm.value.NO_ID {
-                    if entry_len == 1 {
+                    if len == 1u8 {
                         return (jolt.vm.value.NO_ID, true)
                     }
-                    let new_entries = jolt.vm.heap.take_hamt_entry_vec(mut heap, entry_len)
-                    match heap.hamt_nodes[node_id.to_u64()].kind {
-                        .Bitmap { entries, .. } => Vec.append_copy(mut new_entries, entries)
-                        _ => ()
-                    }
-                    new_entries.remove_copy(idx) catch { NotFound => .SubNode { node_id: jolt.vm.value.NO_ID } }
+                    let new_off = jolt.vm.heap.alloc_hamt_entries_copy_remove(mut heap, off, len, idx)
+                    let new_len = len - 1u8
                     if edit_id != 0 && heap.hamt_nodes[node_id.to_u64()].edit_id == edit_id {
-                        heap.hamt_nodes[node_id.to_u64()].kind = .Bitmap { bitmap: bitmap ^ bit, entries: move new_entries }
+                        heap.hamt_nodes[node_id.to_u64()].kind = .Bitmap { bitmap: bitmap ^ bit, off: new_off, len: new_len }
                         return (node_id, true)
                     }
-                    let nid = jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: bitmap ^ bit, entries: move new_entries })
+                    let nid = jolt.vm.heap.alloc_hamt_node(mut heap, edit_id, .Bitmap { bitmap: bitmap ^ bit, off: new_off, len: new_len })
                     return (nid, true)
                 }
                 // Collapse single-Kv child subnode back into parent slot.
                 let collapsed: Option<jolt.vm.heap.HamtEntry> = match heap.hamt_nodes[new_cid.to_u64()].kind {
-                    .Bitmap { entries, .. } => {
-                        if entries.len() == 1 {
-                            if entries[0] is .Kv { key: ck, val: cv } {
+                    .Bitmap { off: coff, len: clen, .. } => {
+                        if clen == 1u8 {
+                            if heap.hamt_entry_slab[coff.to_u64()] is .Kv { key: ck, val: cv } {
                                 .Some(.Kv { key: ck, val: cv })
                             } else {
                                 .None
@@ -6420,9 +6358,11 @@ priv fn hamt_collect_entries(heap: jolt.vm.heap.Heap, node_id: u32, mut out: Vec
     }
     match heap.hamt_nodes[node_id.to_u64()].kind {
         .Free => ()
-        .Bitmap { entries, .. } => {
-            for entry in entries {
-                match entry {
+        .Bitmap { off, len, .. } => {
+            let base = off.to_u64()
+            let n = len.to_u64()
+            for i in 0..n {
+                match heap.hamt_entry_slab[base + i] {
                     .Kv { key, val } => out.push((key, val))
                     .SubNode { node_id: cid } => hamt_collect_entries(heap, cid, mut out)
                 }
@@ -7194,6 +7134,67 @@ pub fn map_dissoc_multi(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, ks: 
     .Ok(acc)
 }
 
+priv fn apply_pair_vec_upsert(
+    heap: jolt.vm.heap.Heap,
+    mut ne: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>,
+    k: jolt.vm.value.JVal,
+    v: jolt.vm.value.JVal
+) {
+    if is_word_eq_key(k) {
+        for j in 0..ne.len() {
+            if ne[j].0.word == k.word {
+                ne[j] = (ne[j].0, v)
+                return
+            }
+        }
+    } else {
+        for j in 0..ne.len() {
+            if key_matches(heap, ne[j].0, k) {
+                ne[j] = (ne[j].0, v)
+                return
+            }
+        }
+    }
+    ne.push((k, v))
+}
+
+priv fn build_hashmap_from_pairs(
+    mut heap: jolt.vm.heap.Heap,
+    pairs: [(jolt.vm.value.JVal, jolt.vm.value.JVal)],
+    meta: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let root: u32 = jolt.vm.value.NO_ID
+    let count: u32 = 0
+    let has_null = false
+    let null_val = jolt.vm.value.JVal.nil()
+    let edit_id = jolt.vm.heap.next_edit(mut heap)
+    for pair in pairs {
+        if pair.0.is_nil() {
+            if !has_null {
+                count += 1u32
+            }
+            has_null = true
+            null_val = pair.1
+        } else {
+            let h = hamt_key_hash(heap, pair.0)
+            let (nr, added, _) = hamt_assoc(mut heap, edit_id, root, 0u32, h, pair.0, pair.1)
+            root = nr
+            if added {
+                count += 1u32
+            }
+        }
+    }
+    jolt.vm.heap.alloc_obj(mut heap, .HashMap {
+        count
+        root
+        has_null
+        null_val
+        meta
+        hash_cache: 0
+        has_hash: false
+    })
+}
+
 pub fn map_assoc_when(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, triples: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if triples.is_empty() {
         return .Ok(m)
@@ -7201,22 +7202,148 @@ pub fn map_assoc_when(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, triple
     if (triples.len() % 3u64) != 0u64 {
         return .Err("assoc-when expects (flag, key, val) triples")
     }
-    let active: Vec<jolt.vm.value.JVal> = Vec.with_capacity(8)
-    let i: u64 = 0
+    let nil_v = jolt.vm.value.JVal.nil()
+    let truthy_cnt: u64 = 0u64
+    let single_k = nil_v
+    let single_v = nil_v
+    let i: u64 = 0u64
     while i + 2u64 < triples.len() {
         if jolt.vm.value.is_truthy(triples[i]) {
-            active.push(triples[i + 1u64])
-            active.push(triples[i + 2u64])
+            truthy_cnt += 1u64
+            single_k = triples[i + 1u64]
+            single_v = triples[i + 2u64]
         }
         i += 3u64
     }
-    if active.is_empty() {
+    if truthy_cnt == 0u64 {
         return .Ok(m)
     }
-    if active.len() == 2u64 {
-        return coll_assoc(mut heap, m, active[0], active[1])
+    if m.is_nil() {
+        if truthy_cnt == 1u64 {
+            let ne = jolt.vm.heap.take_pair_vec(mut heap, 1u64)
+            ne.push((single_k, single_v))
+            return .Ok(jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
+                entries: move ne
+                meta: nil_v
+                hash_cache: 0
+                has_hash: false
+            }))
+        }
+        let ne = jolt.vm.heap.take_pair_vec(mut heap, truthy_cnt)
+        let ti: u64 = 0u64
+        while ti + 2u64 < triples.len() {
+            if jolt.vm.value.is_truthy(triples[ti]) {
+                apply_pair_vec_upsert(heap, mut ne, triples[ti + 1u64], triples[ti + 2u64])
+            }
+            ti += 3u64
+        }
+        if ne.len() <= jolt.vm.heap.ARRAY_MAP_THRESHOLD {
+            return .Ok(jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
+                entries: move ne
+                meta: nil_v
+                hash_cache: 0
+                has_hash: false
+            }))
+        }
+        return .Ok(build_hashmap_from_pairs(mut heap, ne, nil_v))
     }
-    map_assoc_multi(mut heap, m, active)
+    if m.is_obj() {
+        let u = m.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            let amap_info: Option<(u64, jolt.vm.value.JVal)> = match heap.objs[u].obj {
+                .ArrayMap { entries, meta, .. } => .Some((entries.len(), meta))
+                _ => .None
+            }
+            if amap_info is .Some((orig_len, meta)) {
+                if orig_len == 0u64 {
+                    if truthy_cnt == 1u64 {
+                        let ne = jolt.vm.heap.take_pair_vec(mut heap, 1u64)
+                        ne.push((single_k, single_v))
+                        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
+                            entries: move ne
+                            meta
+                            hash_cache: 0
+                            has_hash: false
+                        }))
+                    }
+                    let ne = jolt.vm.heap.take_pair_vec(mut heap, truthy_cnt)
+                    let ti: u64 = 0u64
+                    while ti + 2u64 < triples.len() {
+                        if jolt.vm.value.is_truthy(triples[ti]) {
+                            apply_pair_vec_upsert(heap, mut ne, triples[ti + 1u64], triples[ti + 2u64])
+                        }
+                        ti += 3u64
+                    }
+                    if ne.len() <= jolt.vm.heap.ARRAY_MAP_THRESHOLD {
+                        return .Ok(jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
+                            entries: move ne
+                            meta
+                            hash_cache: 0
+                            has_hash: false
+                        }))
+                    }
+                    return .Ok(build_hashmap_from_pairs(mut heap, ne, meta))
+                }
+                if truthy_cnt == 1u64 {
+                    return map_assoc(mut heap, m, single_k, single_v)
+                }
+                let ne = jolt.vm.heap.take_pair_vec(mut heap, orig_len + truthy_cnt)
+                match heap.objs[u].obj {
+                    .ArrayMap { entries, .. } => Vec.append_copy(mut ne, entries)
+                    _ => ()
+                }
+                let ti: u64 = 0u64
+                while ti + 2u64 < triples.len() {
+                    if jolt.vm.value.is_truthy(triples[ti]) {
+                        apply_pair_vec_upsert(heap, mut ne, triples[ti + 1u64], triples[ti + 2u64])
+                    }
+                    ti += 3u64
+                }
+                if ne.len() == orig_len {
+                    let all_same = match heap.objs[u].obj {
+                        .ArrayMap { entries, .. } => {
+                            for j in 0..orig_len {
+                                if !identical(entries[j].1, ne[j].1) {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                        }
+                        _ => false
+                    }
+                    if all_same {
+                        if heap.free_pair_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+                            ne.clear()
+                            heap.free_pair_vecs.push(move ne)
+                        }
+                        return .Ok(m)
+                    }
+                }
+                if ne.len() <= jolt.vm.heap.ARRAY_MAP_THRESHOLD {
+                    return .Ok(jolt.vm.heap.alloc_obj(mut heap, .ArrayMap {
+                        entries: move ne
+                        meta
+                        hash_cache: 0
+                        has_hash: false
+                    }))
+                }
+                return .Ok(build_hashmap_from_pairs(mut heap, ne, meta))
+            }
+        }
+    }
+    if truthy_cnt == 1u64 {
+        return coll_assoc(mut heap, m, single_k, single_v)
+    }
+    let acc = m
+    let ti: u64 = 0u64
+    while ti + 2u64 < triples.len() {
+        if jolt.vm.value.is_truthy(triples[ti]) {
+            acc = coll_assoc(mut heap, acc, triples[ti + 1u64], triples[ti + 2u64])?
+        }
+        ti += 3u64
+    }
+    .Ok(acc)
 }
 
 pub fn map_dissoc_when(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, pairs: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
@@ -7270,13 +7397,13 @@ priv fn hamt_node_edit_safe(heap: jolt.vm.heap.Heap, node_id: u32, shift: u32, h
     }
     match heap.hamt_nodes[u].kind {
         .Free => true
-        .Bitmap { bitmap, entries } => {
+        .Bitmap { bitmap, off, .. } => {
             let bit = hamt_bitpos(hash, shift)
             if (bitmap & bit) == 0u32 {
                 return true
             }
             let idx = hamt_index(bitmap, bit)
-            match entries[idx] {
+            match heap.hamt_entry_slab[off.to_u64() + idx] {
                 .Kv { key, .. } => is_stable_edit_key(key)
                 .SubNode { node_id: cid } => hamt_node_edit_safe(heap, cid, shift + 5u32, hash)
             }

@@ -54,7 +54,7 @@ pub enum HamtEntry {
 
 pub enum HamtNodeKind {
     Free
-    Bitmap { bitmap: u32, entries: Vec<HamtEntry> }
+    Bitmap { bitmap: u32, off: u32, len: u8 }
     Collision { hash: i32, keys: Vec<jolt.vm.value.JVal>, vals: Vec<jolt.vm.value.JVal> }
 }
 
@@ -350,6 +350,7 @@ pub struct Heap {
     pub live_hamt_nodes: u64
     pub hamt_alive_bits: Vec<u64>
     pub hamt_marked_bits: Vec<u64>
+    pub hamt_entry_slab: Vec<HamtEntry>
 
     pub btree_nodes: Vec<BTreeNodeSlot>
     pub free_btree_nodes: Vec<u32>
@@ -390,7 +391,6 @@ pub struct Heap {
     // Bounded GC buffer recycling pools.
     pub free_jval_vecs: Vec<Vec<jolt.vm.value.JVal>>
     pub free_pair_vecs: Vec<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>>
-    pub free_hamt_entry_vecs: Vec<Vec<HamtEntry>>
 }
 
 pub fn Heap.new() -> Heap {
@@ -410,6 +410,7 @@ pub fn Heap.new() -> Heap {
         live_hamt_nodes: 0
         hamt_alive_bits: []
         hamt_marked_bits: []
+        hamt_entry_slab: []
         btree_nodes: []
         free_btree_nodes: []
         live_btree_nodes: 0
@@ -441,7 +442,6 @@ pub fn Heap.new() -> Heap {
         dirty_objs: []
         free_jval_vecs: []
         free_pair_vecs: []
-        free_hamt_entry_vecs: []
     }
     let nil_v = jolt.vm.value.JVal.nil()
     let empty_vec = alloc_obj(mut h, .Vector {
@@ -693,13 +693,122 @@ pub fn take_pair_vec(mut heap: Heap, cap: u64) -> Vec<(jolt.vm.value.JVal, jolt.
     Vec.with_capacity(cap)
 }
 
-pub fn take_hamt_entry_vec(mut heap: Heap, cap: u64) -> Vec<HamtEntry> {
-    if !heap.free_hamt_entry_vecs.is_empty() {
-        let v = heap.free_hamt_entry_vecs.pop() catch { NotFound => Vec.with_capacity(cap) }
-        v.clear()
-        return move v
+// ============================================================================
+// Flat compacting HAMT entry slab helpers
+// ============================================================================
+
+pub fn alloc_hamt_entries_1(mut heap: Heap, e0: HamtEntry) -> u32 {
+    let base = heap.hamt_entry_slab.len()
+    assert base <= std.u32.MAX_U64 - 1u64
+    heap.hamt_entry_slab.push(e0)
+    heap.alloc_bytes_since_gc += 24u64
+    base.to_u32()
+}
+
+pub fn alloc_hamt_entries_2(mut heap: Heap, e0: HamtEntry, e1: HamtEntry) -> u32 {
+    let base = heap.hamt_entry_slab.len()
+    assert base <= std.u32.MAX_U64 - 2u64
+    heap.hamt_entry_slab.reserve(2u64)
+    heap.hamt_entry_slab.push(e0)
+    heap.hamt_entry_slab.push(e1)
+    heap.alloc_bytes_since_gc += 48u64
+    base.to_u32()
+}
+
+pub fn alloc_hamt_entries_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
+    let n = src_len.to_u64()
+    let src = src_off.to_u64()
+    let base = heap.hamt_entry_slab.len()
+    assert src + n <= base
+    assert base <= std.u32.MAX_U64 - n
+    heap.hamt_entry_slab.reserve(n)
+    for i in 0..n {
+        let e = heap.hamt_entry_slab[src + i]
+        heap.hamt_entry_slab.push(e)
     }
-    Vec.with_capacity(cap)
+    heap.alloc_bytes_since_gc += n * 24u64
+    base.to_u32()
+}
+
+pub fn alloc_hamt_entries_copy_set(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u8,
+    idx: u64,
+    new_e: HamtEntry
+) -> u32 {
+    let n = src_len.to_u64()
+    let src = src_off.to_u64()
+    let base = heap.hamt_entry_slab.len()
+    assert idx < n
+    assert src + n <= base
+    assert base <= std.u32.MAX_U64 - n
+    heap.hamt_entry_slab.reserve(n)
+    for i in 0..idx {
+        let e = heap.hamt_entry_slab[src + i]
+        heap.hamt_entry_slab.push(e)
+    }
+    heap.hamt_entry_slab.push(new_e)
+    for i in (idx + 1u64)..n {
+        let e = heap.hamt_entry_slab[src + i]
+        heap.hamt_entry_slab.push(e)
+    }
+    heap.alloc_bytes_since_gc += n * 24u64
+    base.to_u32()
+}
+
+pub fn alloc_hamt_entries_copy_insert(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u8,
+    idx: u64,
+    new_e: HamtEntry
+) -> u32 {
+    let n = src_len.to_u64()
+    let new_len = n + 1u64
+    let src = src_off.to_u64()
+    let base = heap.hamt_entry_slab.len()
+    assert idx <= n && new_len <= 32u64
+    assert src + n <= base
+    assert base <= std.u32.MAX_U64 - new_len
+    heap.hamt_entry_slab.reserve(new_len)
+    for i in 0..idx {
+        let e = heap.hamt_entry_slab[src + i]
+        heap.hamt_entry_slab.push(e)
+    }
+    heap.hamt_entry_slab.push(new_e)
+    for i in idx..n {
+        let e = heap.hamt_entry_slab[src + i]
+        heap.hamt_entry_slab.push(e)
+    }
+    heap.alloc_bytes_since_gc += new_len * 24u64
+    base.to_u32()
+}
+
+pub fn alloc_hamt_entries_copy_remove(
+    mut heap: Heap,
+    src_off: u32,
+    src_len: u8,
+    idx: u64
+) -> u32 {
+    let n = src_len.to_u64()
+    assert idx < n && n > 1u64
+    let new_len = n - 1u64
+    let src = src_off.to_u64()
+    let base = heap.hamt_entry_slab.len()
+    assert src + n <= base
+    assert base <= std.u32.MAX_U64 - new_len
+    heap.hamt_entry_slab.reserve(new_len)
+    for i in 0..idx {
+        let e = heap.hamt_entry_slab[src + i]
+        heap.hamt_entry_slab.push(e)
+    }
+    for i in (idx + 1u64)..n {
+        let e = heap.hamt_entry_slab[src + i]
+        heap.hamt_entry_slab.push(e)
+    }
+    heap.alloc_bytes_since_gc += new_len * 24u64
+    base.to_u32()
 }
 
 // ============================================================================

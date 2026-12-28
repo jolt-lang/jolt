@@ -492,9 +492,11 @@ priv fn trace_hamt_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) 
     }
     match heap.hamt_nodes[u].kind {
         .Free => ()
-        .Bitmap { entries, .. } => {
-            for entry in entries {
-                match entry {
+        .Bitmap { off, len, .. } => {
+            let base = off.to_u64()
+            let n = len.to_u64()
+            for i in 0..n {
+                match heap.hamt_entry_slab[base + i] {
                     .Kv { key, val } => {
                         mark_value(mut gc, heap, key)
                         mark_value(mut gc, heap, val)
@@ -802,26 +804,7 @@ pub fn sweep_heap_with_dead(
                     heap.hamt_nodes[i].alive = false
                     heap.hamt_nodes[i].gen += 1u32
                     heap.hamt_nodes[i].edit_id = 0
-                    let can_recycle_hamt = if heap.free_hamt_entry_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
-                        match heap.hamt_nodes[i].kind {
-                            .Bitmap { entries, .. } => !entries.is_empty() && entries.len() <= 32u64
-                            _ => false
-                        }
-                    } else {
-                        false
-                    }
-                    if can_recycle_hamt {
-                        let dead_kind = std.mem.replace(mut heap.hamt_nodes[i].kind, .Free)
-                        match move dead_kind {
-                            .Bitmap { entries, .. } => {
-                                entries.clear()
-                                heap.free_hamt_entry_vecs.push(move entries)
-                            }
-                            _ => ()
-                        }
-                    } else {
-                        heap.hamt_nodes[i].kind = .Free
-                    }
+                    heap.hamt_nodes[i].kind = .Free
                     heap.free_hamt_nodes.push(i.to_u32())
                     heap.live_hamt_nodes -= 1
                     freed_hamt_nodes += 1
@@ -830,6 +813,7 @@ pub fn sweep_heap_with_dead(
             heap.hamt_alive_bits[hw] = alive_w
         }
     }
+    compact_hamt_entry_slab(mut heap)
 
     let freed_btree_nodes: u64 = 0
     let bw = heap.btree_alive_bits.len()
@@ -902,6 +886,70 @@ pub fn sweep_heap_with_dead(
         freed_btree_nodes
         next_threshold: heap.next_gc_threshold
     }
+}
+
+@overflow(wrap)
+priv fn compact_hamt_entry_slab(mut heap: jolt.vm.heap.Heap) {
+    if heap.hamt_entry_slab.is_empty() {
+        return
+    }
+    if heap.live_hamt_nodes == 0u64 {
+        heap.hamt_entry_slab = []
+        return
+    }
+    let hlen = heap.hamt_nodes.len()
+    let live_entries: u64 = 0u64
+    for aw_i in 0..heap.hamt_alive_bits.len() {
+        let cur = heap.hamt_alive_bits[aw_i]
+        if cur != 0u64 {
+            let base = aw_i * 64u64
+            while cur != 0u64 {
+                let bit = std.u64.trailing_zeros(cur)
+                cur &= cur - 1u64
+                let idx = base + bit
+                if idx < hlen && heap.hamt_nodes[idx].alive {
+                    if heap.hamt_nodes[idx].kind is .Bitmap { len, .. } {
+                        live_entries += len.to_u64()
+                    }
+                }
+            }
+        }
+    }
+    if live_entries == 0u64 {
+        heap.hamt_entry_slab = []
+        return
+    }
+    if live_entries >= heap.hamt_entry_slab.len() {
+        return
+    }
+    let new_slab: Vec<jolt.vm.heap.HamtEntry> = Vec.with_capacity(live_entries)
+    for aw_i in 0..heap.hamt_alive_bits.len() {
+        let cur = heap.hamt_alive_bits[aw_i]
+        if cur != 0u64 {
+            let base = aw_i * 64u64
+            while cur != 0u64 {
+                let bit = std.u64.trailing_zeros(cur)
+                cur &= cur - 1u64
+                let idx = base + bit
+                if idx < hlen && heap.hamt_nodes[idx].alive {
+                    let bm_info: Option<(u32, u32, u8)> = match heap.hamt_nodes[idx].kind {
+                        .Bitmap { bitmap, off, len } => .Some((bitmap, off, len))
+                        _ => .None
+                    }
+                    if bm_info is .Some((bitmap, off, len)) {
+                        let new_off = new_slab.len().to_u32()
+                        let src = off.to_u64()
+                        let n = len.to_u64()
+                        for j in 0..n {
+                            new_slab.push(heap.hamt_entry_slab[src + j])
+                        }
+                        heap.hamt_nodes[idx].kind = .Bitmap { bitmap, off: new_off, len }
+                    }
+                }
+            }
+        }
+    }
+    heap.hamt_entry_slab = move new_slab
 }
 
 pub fn sweep_heap(mut heap: jolt.vm.heap.Heap) -> GcStats {

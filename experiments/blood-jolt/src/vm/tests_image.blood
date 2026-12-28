@@ -1276,3 +1276,87 @@ test "jolt_vm_image_holes_reused_gens_and_64b_variants" {
     let tnr = jolt.vm.ops.map_get(thawed.heap, tam, jolt.vm.value.JVal.fixnum(1), nil_v)
     assert thawed.heap.objs[tnr.as_obj_id().to_u64()].obj is .Range { .. }
 }
+
+test "jolt_vm_image_hamt_slab_roundtrip_after_gc" {
+    let vm = jolt.vm.eval.Vm.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let nf = jolt.vm.value.JVal.not_found()
+
+    // Build two large HAMT maps (one persistent, one transient) plus dead HAMT churn.
+    let pm = vm.heap.empty_map_val
+    for i in 0..80 {
+        let k = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("img"), "pk-$i")
+        let s = jolt.vm.heap.alloc_string(mut vm.heap, "pv-$i")
+        let .Ok(nm) = jolt.vm.ops.map_assoc(mut vm.heap, pm, k, s) else { assert false; return }
+        pm = nm
+    }
+    let .Ok(pm) = jolt.vm.ops.map_assoc(mut vm.heap, pm, nil_v, jolt.vm.value.JVal.fixnum(4242)) else { assert false; return }
+
+    let tm = jolt.vm.ops.map_transient(mut vm.heap, vm.heap.empty_map_val)
+    for i in 0..64 {
+        let _ = jolt.vm.ops.tmap_assoc(mut vm.heap, tm, jolt.vm.value.JVal.fixnum(i.to_i64()), jolt.vm.value.JVal.fixnum(i.to_i64() * 5i64))
+    }
+    let .Ok(tm_persisted) = jolt.vm.ops.tmap_persistent(mut vm.heap, tm) else { assert false; return }
+
+    // Create dead HAMT maps so GC creates holes and compacts the slab before freezing.
+    for r in 0..5 {
+        let dead = vm.heap.empty_map_val
+        for j in 0..32 {
+            let .Ok(nd) = jolt.vm.ops.map_assoc(mut vm.heap, dead, jolt.vm.value.JVal.fixnum((r * 100 + j).to_i64()), nil_v) else { assert false; return }
+            dead = nd
+        }
+        assert jolt.vm.ops.map_count(vm.heap, dead) == 32u32
+    }
+
+    let v_pm = jolt.vm.var_ns.intern_var(mut vm.env, "user", "slab-pm")
+    let v_tm = jolt.vm.var_ns.intern_var(mut vm.env, "user", "slab-tm")
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_pm, pm)
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_tm, tm_persisted)
+
+    let slab_before_gc = vm.heap.hamt_entry_slab.len()
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    let slab_after_gc = vm.heap.hamt_entry_slab.len()
+    assert slab_after_gc > 0u64 && slab_after_gc < slab_before_gc
+
+    let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else { assert false; return }
+    let .Ok(tv) = jolt.vm.image.thaw_vm_default(bytes, TEST_FP) else { assert false; return }
+
+    // Thawed slab must match live Bitmap entry total exactly and stay in bounds.
+    let live_entries: u64 = 0u64
+    for i in 0..tv.heap.hamt_nodes.len() {
+        if tv.heap.hamt_nodes[i].alive {
+            if tv.heap.hamt_nodes[i].kind is .Bitmap { bitmap, off, len } {
+                assert len >= 1u8 && len <= 32u8
+                assert len.to_u64() == std.u32.popcount(bitmap).to_u64()
+                assert off.to_u64() + len.to_u64() <= tv.heap.hamt_entry_slab.len()
+                live_entries += len.to_u64()
+            }
+        }
+    }
+    assert tv.heap.hamt_entry_slab.len() == live_entries
+    assert tv.heap.hamt_entry_slab.len() == slab_after_gc
+
+    // Verify every entry in both thawed maps.
+    let t_pm = tv.env.vars[v_pm.to_u64()].root
+    let t_tm = tv.env.vars[v_tm.to_u64()].root
+    assert jolt.vm.ops.map_count(tv.heap, t_pm) == 81u32
+    assert jolt.vm.ops.map_get(tv.heap, t_pm, nil_v, nf) == jolt.vm.value.JVal.fixnum(4242)
+    for i in 0..80 {
+        let k = jolt.vm.heap.intern_keyword(mut tv.heap, .Some("img"), "pk-$i")
+        let got = jolt.vm.ops.map_get(tv.heap, t_pm, k, nf)
+        assert got.is_string()
+        assert jolt.vm.intern.get_str(tv.heap.intern.strings, got.as_string_id()) == "pv-$i"
+    }
+    assert jolt.vm.ops.map_count(tv.heap, t_tm) == 64u32
+    for i in 0..64 {
+        let got = jolt.vm.ops.map_get(tv.heap, t_tm, jolt.vm.value.JVal.fixnum(i.to_i64()), nf)
+        assert got == jolt.vm.value.JVal.fixnum(i.to_i64() * 5i64)
+    }
+
+    // Mutate thawed map and run GC to verify slab growth & compaction post-thaw.
+    let extra_k = jolt.vm.heap.intern_keyword(mut tv.heap, .Some("img"), "extra")
+    let .Ok(t_pm2) = jolt.vm.ops.map_assoc(mut tv.heap, t_pm, extra_k, jolt.vm.value.JVal.fixnum(99)) else { assert false; return }
+    jolt.vm.var_ns.set_var_root(mut tv.env, v_pm, t_pm2)
+    let _ = jolt.vm.eval.collect_vm_gc(mut tv)
+    assert jolt.vm.ops.map_get(tv.heap, tv.env.vars[v_pm.to_u64()].root, extra_k, nf) == jolt.vm.value.JVal.fixnum(99)
+}
