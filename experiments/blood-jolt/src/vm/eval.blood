@@ -11770,23 +11770,13 @@ pub fn collect_vm_gc_with_hooks_and_dead(
         jolt.vm.gc.mark_root(mut gc, vm.heap, ns.meta)
         jolt.vm.gc.mark_root(mut gc, vm.heap, ns.name_val)
     }
-    for ty in vm.env.types {
-        for mv in ty.proto_impls.values_view() {
-            for method in mv {
-                jolt.vm.gc.mark_root(mut gc, vm.heap, method)
-            }
-        }
-    }
-    for pid in vm.env.protocols {
-        jolt.vm.gc.mark_root(mut gc, vm.heap, jolt.vm.value.JVal.obj_id(pid))
-    }
     for mid in vm.env.multimethods {
         jolt.vm.gc.mark_root(mut gc, vm.heap, jolt.vm.value.JVal.obj_id(mid))
     }
 
     // 4. Mark FnProto constants, switch keys and handler classes.
     jolt.vm.gc.mark_protos(mut gc, vm.heap, vm.protos, mut vm.proto_roots)
-    jolt.vm.gc.enqueue_vm_roots(mut gc, mut vm.heap, mut vm.proto_roots)
+    jolt.vm.gc.enqueue_vm_roots(mut gc, mut vm.heap, vm.env, mut vm.proto_roots)
 
     // 5. Mark active scheduler roots: running fiber, ready queue, deadline-parked fibers.
     // Note: live_fiber_slots is WEAK and deliberately NOT marked!

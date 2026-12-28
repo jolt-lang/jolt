@@ -1834,6 +1834,43 @@ test "jolt_vm_gc_cached_persistent_paths_keep_a_live_boundary_and_retire_removed
     assert !vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
 }
 
+test "jolt_vm_gc_registered_methods_refresh_and_trace_mutable_captures" {
+    let vm = jolt.vm.eval.Vm.new()
+    vm.proto_roots.enabled = true
+    let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "A", true, [], [])
+    let pid = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "P", ["p"])
+    let ret = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+    let fid = jolt.vm.eval.register_proto(mut vm, mk_proto("p", 1, 1, [ret], [])).ok() ?? jolt.vm.value.NO_ID
+    let old = jolt.vm.heap.alloc_string(mut vm.heap, "old")
+    let cell = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: old })
+    let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: fid, upvalues: .One(cell), meta: jolt.vm.value.JVal.nil()
+    })
+    assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, pid, tid, [f]).is_ok()
+    // This entry is reachable only via the protocol, not a local TypeDef.
+    let external = jolt.vm.heap.alloc_string(mut vm.heap, "external")
+    assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, pid, 1000000, [external]).is_ok()
+    for _ in 0..3 { let _ = jolt.vm.eval.collect_vm_gc(mut vm) }
+    assert vm.heap.objs[vm.env.protocols[pid.to_u64()].to_u64()].alive
+    assert vm.heap.intern.strings.entries[old.as_string_id().to_u64()].alive
+    let fresh = jolt.vm.heap.alloc_string(mut vm.heap, "fresh")
+    vm.heap.objs[cell.as_obj_id().to_u64()].obj = .Volatile { val: fresh }
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert !vm.heap.intern.strings.entries[old.as_string_id().to_u64()].alive
+    assert vm.heap.intern.strings.entries[fresh.as_string_id().to_u64()].alive
+    let g = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+        proto_id: fid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
+    })
+    assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, pid, tid, [g]).is_ok()
+    for _ in 0..2 { let _ = jolt.vm.eval.collect_vm_gc(mut vm) }
+    assert !vm.heap.objs[f.as_obj_id().to_u64()].alive
+    assert !vm.heap.objs[cell.as_obj_id().to_u64()].alive
+    assert !vm.heap.intern.strings.entries[fresh.as_string_id().to_u64()].alive
+    assert vm.heap.intern.strings.entries[external.as_string_id().to_u64()].alive
+    assert vm.heap.objs[g.as_obj_id().to_u64()].alive
+    assert jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, pid, tid, 0) == .Some(g)
+}
+
 test "jolt_vm_gc_literal_atom_rechecks_the_table_and_all_mutable_edges" {
     let vm = jolt.vm.eval.Vm.new()
     vm.proto_roots.enabled = true

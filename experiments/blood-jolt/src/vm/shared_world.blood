@@ -3644,6 +3644,10 @@ pub fn sync_worker_vm_code(mut vm: jolt.vm.eval.Vm, w: SharedWorld, mut synced_e
         for p in move ns.imports { vm.env.namespaces[nu].imports.insert(move p.0, p.1) }
         for p in move ns.refers { vm.env.namespaces[nu].refers.insert(move p.0, p.1) }
     }
+    // An import can replace existing slots at the same registry version.
+    if !types_delta.is_empty() || !existing_type_pimpls.is_empty() || !protocols_delta.is_empty() {
+        vm.proto_roots.invalidate_methods()
+    }
     for td in move types_delta {
         while vm.env.types.len() <= td.id.to_u64() {
             let pad = vm.env.types.len().to_u32()

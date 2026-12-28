@@ -190,6 +190,7 @@ pub struct ProtoRoots {
     pub enabled: bool
     prefix: u64
     atoms: Vec<u32>
+    methods: Option<MethodRoots>
     objects: Vec<u64>
     strings: Vec<u64>
     anchors: Vec<u64>
@@ -198,7 +199,10 @@ pub struct ProtoRoots {
 }
 
 pub fn ProtoRoots.new() -> ProtoRoots {
-    ProtoRoots { enabled: false, prefix: 0, atoms: [], objects: [], strings: [], anchors: [], graph: .None, storage: StableStorage.new() }
+    ProtoRoots {
+        enabled: false, prefix: 0, atoms: [], methods: .None,
+        objects: [], strings: [], anchors: [], graph: .None, storage: StableStorage.new()
+    }
 }
 
 // Keep the tails and array-map pairs of stable objects at the front of
@@ -243,6 +247,7 @@ priv fn reset_graph(mut roots: ProtoRoots) {
 
 pub fn ProtoRoots.invalidate(mut roots: ProtoRoots) {
     roots.prefix = 0
+    roots.methods = .None
     roots.atoms.clear()
     roots.objects.clear()
     roots.strings.clear()
@@ -415,11 +420,82 @@ priv fn trace_stable(
     move saved
 }
 
+// Type and protocol registries share many method values. The CLI updates
+// both via extend_protocol, which advances the registry version. Snapshot
+// the direct references, never the methods' captured or mutable children.
+priv struct MethodRoots {
+    version: u64
+    types: u64
+    protocols: u64
+    objects: Vec<u64>
+    strings: Vec<u64>
+}
+
+pub fn ProtoRoots.invalidate_methods(mut roots: ProtoRoots) {
+    roots.methods = .None
+}
+
+priv fn mark_type_methods(
+    mut objects: Vec<u64>, mut strings: Vec<u64>, heap: jolt.vm.heap.Heap, env: jolt.vm.var_ns.VmEnv
+) {
+    for ty in env.types {
+        for mv in ty.proto_impls.values_view() {
+            for f in mv { mark_root_bits(mut objects, mut strings, heap, f) }
+        }
+    }
+}
+
+priv fn index_methods(heap: jolt.vm.heap.Heap, env: jolt.vm.var_ns.VmEnv) -> MethodRoots {
+    let objects: Vec<u64> = Vec.filled(heap.obj_alive_bits.len(), 0)
+    let strings: Vec<u64> = Vec.filled(heap.intern.strings.alive_bits.len(), 0)
+    mark_type_methods(mut objects, mut strings, heap, env)
+    // Include implementations without a corresponding local TypeDef.
+    for oid in env.protocols {
+        let i = oid.to_u64()
+        if i >= heap.objs.len() || !heap.objs[i].alive { continue }
+        if heap.objs[i].obj is .Protocol(pb) {
+            for mv in pb.view().impls.values_view() {
+                for f in mv { mark_root_bits(mut objects, mut strings, heap, f) }
+            }
+        }
+    }
+    MethodRoots {
+        version: env.protocol_version, types: env.types.len(), protocols: env.protocols.len(),
+        objects: move objects, strings: move strings
+    }
+}
+
+pub fn enqueue_vm_roots(
+    mut gc: GcState, mut heap: jolt.vm.heap.Heap, env: jolt.vm.var_ns.VmEnv, mut roots: ProtoRoots
+) {
+    if !roots.enabled || heap.tx_recording || heap.arena_depth != 0 {
+        roots.invalidate_methods()
+        mark_type_methods(mut gc.obj_marked_bits, mut gc.str_marked_bits, heap, env)
+        for oid in env.protocols { mark_live(mut gc.obj_marked_bits, heap.obj_alive_bits, oid) }
+        enqueue_graph(mut gc, mut heap, mut roots)
+        return
+    }
+    let current = match roots.methods {
+        .Some(m) => m.version == env.protocol_version && m.types == env.types.len() && m.protocols == env.protocols.len()
+        .None => false
+    }
+    if !current { roots.methods = .Some(index_methods(heap, env)) }
+    if roots.methods is .Some(m) {
+        merge_roots(mut gc.obj_marked_bits, m.objects, heap.obj_alive_bits)
+        merge_roots(mut gc.str_marked_bits, m.strings, heap.intern.strings.alive_bits)
+    }
+    enqueue_graph(mut gc, mut heap, mut roots)
+    // The registry objects' only outgoing edges are the methods enqueued
+    // above. Mark the objects after building the worklist to avoid visiting
+    // every implementation table again. Independent aliases are harmless.
+    for oid in env.protocols { mark_live(mut gc.obj_marked_bits, heap.obj_alive_bits, oid) }
+}
+
 // Only roots seen on two consecutive collections become anchors. A
 // disappearing root invalidates the whole graph before it can retain
 // anything. New roots take the normal path, even if prototypes are idle.
 @overflow(wrap)
-pub fn enqueue_vm_roots(mut gc: GcState, mut heap: jolt.vm.heap.Heap, mut roots: ProtoRoots) {
+priv fn enqueue_graph(mut gc: GcState, mut heap: jolt.vm.heap.Heap, mut roots: ProtoRoots) {
     if !roots.enabled || heap.tx_recording {
         roots.invalidate()
         enqueue_roots(mut gc)
