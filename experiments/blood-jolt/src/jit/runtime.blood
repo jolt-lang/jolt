@@ -70,6 +70,7 @@ pub struct CompiledProto {
 }
 
 pub struct SparkplugProto {
+    numeric_leaf_addr: u64
     pub proto_id: u32
     pub base_addr: u64
     pub chunk_id: u64
@@ -6911,6 +6912,10 @@ priv fn write_proto_tbl_entry(
         flags = flags | jolt.jit.compiler_arm64.SP_PT_FLAG_PROTO_WRAPPER
         e2 = sp.proto_wrapper.ic_idx.to_u64() | (sp.proto_wrapper.expected_argc.to_u64() << 32u64)
         a2 = sp.proto_wrapper.builtin_atom_oid.to_u64()
+    } else if fixed_seen == 1 && sp.numeric_leaf_addr != 0 {
+        // No third arity or protocol wrapper occupies this word.
+        flags = flags | (1u64 << jolt.jit.compiler_arm64.SP_PT_NUMERIC_LEAF_BIT.to_u64())
+        e2 = sp.numeric_leaf_addr
     }
     let off = pu * PT_WORDS
     engine.proto_tbl[off + PT_ENTRY0] = e0
@@ -7009,6 +7014,7 @@ priv fn compile_sparkplug(
     let plan_proto_wrapper = plan.proto_wrapper
     plan.comp_mm_resolve_hid = engine.comp_mm_resolve_hid
     plan.rt_mm_resolve_hid = engine.rt_mm_resolve_hid
+    let numeric_leaf_offset = 0u32
     let (code, fresh_rel, resume_rel, next_fic_seq): (Vec<u8>, Vec<(u16, bool, u32, u32)>, Vec<(u32, u32)>, u32) = if engine.target.arch is .Arm64 {
         match jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(
             plan,
@@ -7017,7 +7023,10 @@ priv fn compile_sparkplug(
             engine.comp_deftype_get_field_hid,
             engine.next_sp_field_ic_seq
         ) {
-            .Ok(c) => (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
+            .Ok(c) => {
+                numeric_leaf_offset = c.numeric_leaf_offset
+                (move c.code, move c.fresh_arity_entries, move c.resume_entries, c.next_sp_field_ic_seq)
+            }
             .Err(_) => {
                 engine.stats.skipped += 1
                 engine.stats.jit_ns += (std.perf.now_ns() - t0)
@@ -7086,6 +7095,7 @@ priv fn compile_sparkplug(
         }
     }
     let sp = SparkplugProto {
+        numeric_leaf_addr: if numeric_leaf_offset == 0 { 0 } else { base_addr + numeric_leaf_offset.to_u64() }
         proto_id: pid
         base_addr
         chunk_id

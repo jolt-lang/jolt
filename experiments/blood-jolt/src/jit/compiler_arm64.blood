@@ -373,6 +373,67 @@ priv fn emit_jump_target(
 // Arithmetic emission helpers
 // ---------------------------------------------------------------------------
 
+// Both ordinary bodies and frame-free calls use the same signed-48-bit
+// arithmetic. Inputs are unboxed. The boxed result replaces lhs_x. Scratch
+// registers X9, X10 and X11 may be overwritten, including on a guard miss.
+priv fn emit_fixnum_arith(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    op_kind: u8,
+    lhs_x: u8,
+    rhs_x: u8,
+    bail_ovf: u64
+) {
+    if op_kind == 0 {
+        a.add_reg(lhs_x, lhs_x, rhs_x)
+    } else if op_kind == 1 {
+        a.sub_reg(lhs_x, lhs_x, rhs_x)
+    } else {
+        // Checked 64-bit signed multiply via `smulh != lo >> 63`.
+        a.mul_reg(jolt.jit.arm64_asm.X10, lhs_x, rhs_x)
+        a.smulh_reg(jolt.jit.arm64_asm.X11, lhs_x, rhs_x)
+        a.asr_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10, 63)
+        a.cmp_reg(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X9)
+        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, bail_ovf)
+        a.mov_reg(lhs_x, jolt.jit.arm64_asm.X10)
+    }
+    a.emit_box_fixnum_checked(lhs_x, lhs_x, jolt.jit.arm64_asm.X9, bail_ovf)
+}
+
+priv fn emit_fixnum_div(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    op_kind: u8,
+    lhs_x: u8,
+    rhs_x: u8,
+    bail_div_zero: u64,
+    bail_ovf: u64
+) {
+    let _ = a.cbz_label(rhs_x, bail_div_zero)
+
+    if op_kind == 0 {
+        // FIXNUM_MIN / -1 == +2^47 overflows 48-bit Fixnum -> caught by emit_box_fixnum_checked.
+        a.sdiv_reg(lhs_x, lhs_x, rhs_x)
+        a.emit_box_fixnum_checked(lhs_x, lhs_x, jolt.jit.arm64_asm.X9, bail_ovf)
+    } else if op_kind == 1 {
+        // rem = lhs - quot * rhs; |rem| < |rhs| <= 2^47 so result always fits 48-bit Fixnum.
+        // Note: FIXNUM_MIN (-2^47) / -1 = +2^47 fits cleanly in i64, yielding rem == 0.
+        a.sdiv_reg(jolt.jit.arm64_asm.X10, lhs_x, rhs_x)
+        a.msub_reg(lhs_x, jolt.jit.arm64_asm.X10, rhs_x, lhs_x)
+        a.movk(lhs_x, 0xFFF8, 48)
+    } else {
+        // Clojure floor mod: if rem != 0 && (rem ^ rhs) < 0 then rem + rhs else rem.
+        // Result always lies strictly in [FIXNUM_MIN + 1, FIXNUM_MAX - 1].
+        a.sdiv_reg(jolt.jit.arm64_asm.X10, lhs_x, rhs_x)
+        a.msub_reg(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X10, rhs_x, lhs_x)
+        a.add_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, rhs_x)
+        a.eor_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X11, rhs_x)
+        a.cmp_imm(jolt.jit.arm64_asm.X10, 0)
+        a.csel_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.COND_LT)
+        a.cmp_imm(jolt.jit.arm64_asm.X11, 0)
+        a.csel_reg(lhs_x, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.COND_EQ)
+        a.movk(lhs_x, 0xFFF8, 48)
+    }
+}
+
 // op_kind: 0 = Add, 1 = Sub, 2 = Mul
 priv fn emit_checked_arith(
     mut a: jolt.jit.arm64_asm.AsmBuf,
@@ -398,20 +459,7 @@ priv fn emit_checked_arith(
     a.emit_check_fixnum(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X9, fp_path)
     a.emit_unbox_fixnum(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X1)
     a.emit_unbox_fixnum(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X2)
-    if op_kind == 0 {
-        a.add_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
-    } else if op_kind == 1 {
-        a.sub_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
-    } else {
-        // Checked 64-bit signed multiply via `smulh != lo >> 63`.
-        a.mul_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
-        a.smulh_reg(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
-        a.asr_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10, 63)
-        a.cmp_reg(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X9)
-        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, bail_ovf)
-        a.mov_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X10)
-    }
-    a.emit_box_fixnum_checked(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X9, bail_ovf)
+    emit_fixnum_arith(mut a, op_kind, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4, bail_ovf)
     let _ = a.b_label(store_lbl)
 
     // Fast path 2: inline f64 (with optional Fixnum widening) + C1 colliding-NaN guard.
@@ -452,32 +500,10 @@ priv fn emit_div_op(
     a.emit_check_fixnum(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X9, bail_type)
     a.emit_unbox_fixnum(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X1)
     a.emit_unbox_fixnum(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X2)
-    let _ = a.cbz_label(jolt.jit.arm64_asm.X4, bail_div_zero)
-
-    if op_kind == 0 {
-        // FIXNUM_MIN / -1 == +2^47 overflows 48-bit Fixnum -> caught by emit_box_fixnum_checked.
-        let bail_ovf = get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
-        a.sdiv_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
-        a.emit_box_fixnum_checked(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X9, bail_ovf)
-    } else if op_kind == 1 {
-        // rem = lhs - quot * rhs; |rem| < |rhs| <= 2^47 so result always fits 48-bit Fixnum.
-        // Note: FIXNUM_MIN (-2^47) / -1 = +2^47 fits cleanly in i64, yielding rem == 0.
-        a.sdiv_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
-        a.msub_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
-        a.movk(jolt.jit.arm64_asm.X3, 0xFFF8, 48)
-    } else {
-        // Clojure floor mod: if rem != 0 && (rem ^ rhs) < 0 then rem + rhs else rem.
-        // Result always lies strictly in [FIXNUM_MIN + 1, FIXNUM_MAX - 1].
-        a.sdiv_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4)
-        a.msub_reg(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
-        a.add_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X4)
-        a.eor_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X4)
-        a.cmp_imm(jolt.jit.arm64_asm.X10, 0)
-        a.csel_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.COND_LT)
-        a.cmp_imm(jolt.jit.arm64_asm.X11, 0)
-        a.csel_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.COND_EQ)
-        a.movk(jolt.jit.arm64_asm.X3, 0xFFF8, 48)
-    }
+    let bail_ovf = if op_kind == 0 {
+        get_bail_label(mut a, mut stubs, pc, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN, steps_delta)
+    } else { bail_type }
+    emit_fixnum_div(mut a, op_kind, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X4, bail_div_zero, bail_ovf)
     emit_store_reg(mut a, jolt.jit.arm64_asm.X3, dst, jolt.jit.arm64_asm.X15)
 }
 
@@ -1326,6 +1352,7 @@ pub const SP_PT_FLAG_HAS_ARITY1: u64 = 4u64
 pub const SP_PT_FLAG_HAS_MORE: u64 = 8u64
 pub const SP_PT_FLAG_HAS_ARITY2: u64 = 256u64
 pub const SP_PT_FLAG_PROTO_WRAPPER: u64 = 512u64
+pub const SP_PT_NUMERIC_LEAF_BIT: u8 = 10
 pub const SP_PT_FLAG_INTRINSIC_SHIFT: u8 = 4u8
 pub const SP_INTR_SEQ: u64 = 1u64
 pub const SP_INTR_FIRST: u64 = 2u64
@@ -1384,6 +1411,7 @@ pub const HLP_CALL_CC_ONESHOT: u16 = 44u16
 pub const HLP_CALL_CC_MULTISHOT: u16 = 45u16
 
 pub struct CompiledSparkplugArm64 {
+    pub numeric_leaf_offset: u32
     pub code: Vec<u8>
     // (param_count, is_variadic, entry_pc, fresh_code_offset)
     pub fresh_arity_entries: Vec<(u16, bool, u32, u32)>
@@ -3398,16 +3426,12 @@ pub fn emit_sparkplug_host2_stub(mut a: jolt.jit.arm64_asm.AsmBuf) -> u64 {
     cell_off
 }
 
-/// Compile a `JitPlan` produced by `build_sparkplug_plan` into prologue-free
-/// ARM64 machine code threaded through the shared `resume_stub` / `exit_stub`.
-/// When `get_var_ics` is provided, `OP_GET_VAR_IC` resolves its static `var_id`
-/// and emits the inline `REG_GLOBAL_VARS` fast path (falling back to `HLP_GET_VAR_IC`).
-priv fn emit_sp_get_var_fast(
+// Read a valid, unshadowed Var root. Clobbers X9..X11.
+priv fn emit_sp_var_root(
     mut a: jolt.jit.arm64_asm.AsmBuf,
     var_id: u32,
-    dst: u16,
+    dst_x: u8,
     slow_lbl: u64,
-    exit_len: u64,
     known_vars_len: u64
 ) {
     if var_id.to_u64() >= known_vars_len {
@@ -3424,7 +3448,7 @@ priv fn emit_sp_get_var_fast(
     if voff + 8u64 <= 32_760u64 {
         a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_GLOBAL_VARS, voff + 8u64)
         let _ = a.cbz_label(jolt.jit.arm64_asm.X10, slow_lbl)
-        a.ldr_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.REG_GLOBAL_VARS, voff)
+        a.ldr_x_imm(dst_x, jolt.jit.arm64_asm.REG_GLOBAL_VARS, voff)
     } else {
         if var_id.to_u64() < known_vars_len {
             a.mov_imm64(jolt.jit.arm64_asm.X9, var_id.to_u64())
@@ -3432,8 +3456,19 @@ priv fn emit_sp_get_var_fast(
         a.add_reg_lsl(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_GLOBAL_VARS, jolt.jit.arm64_asm.X9, 4)
         a.ldr_x_imm(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X10, 8)
         let _ = a.cbz_label(jolt.jit.arm64_asm.X11, slow_lbl)
-        a.ldr_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X10, 0)
+        a.ldr_x_imm(dst_x, jolt.jit.arm64_asm.X10, 0)
     }
+}
+
+priv fn emit_sp_get_var_fast(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    var_id: u32,
+    dst: u16,
+    slow_lbl: u64,
+    exit_len: u64,
+    known_vars_len: u64
+) {
+    emit_sp_var_root(mut a, var_id, jolt.jit.arm64_asm.X1, slow_lbl, known_vars_len)
     emit_store_reg(mut a, jolt.jit.arm64_asm.X1, dst, jolt.jit.arm64_asm.X15)
     emit_sub_steps(mut a, exit_len)
 }
@@ -3450,6 +3485,25 @@ priv fn t2_arm64_ldp_x_off(mut a: jolt.jit.arm64_asm.AsmBuf, rt1: u8, rt2: u8, b
         | (base.to_u32() << 5)
         | rt1.to_u32()
     a.emit_u32(word)
+}
+
+// Called only after an exact slot-0 arity match. A leaf may clobber
+// X0 and X9..X17 except X12. On a miss it returns zero with X1..X8
+// undisturbed so normal frame setup can still run. A fixnum is never zero
+// as a tagged word. The leaf adds its instruction count to X6 on success.
+priv fn try_numeric_leaf(mut a: jolt.jit.arm64_asm.AsmBuf, hit: u64) {
+    let normal = a.new_label()
+    a.ubfx(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, SP_PT_NUMERIC_LEAF_BIT, 1)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X9, normal)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.X12, 48)
+    a.blr_reg(jolt.jit.arm64_asm.X16)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X0, normal)
+    a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X0)
+    a.ldr_w_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X12, 40)
+    a.add_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9, 1)
+    a.str_w_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X12, 40)
+    let _ = a.b_label(hit)
+    a.bind_label(normal)
 }
 
 @overflow(wrap)
@@ -3629,6 +3683,7 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.ldrh_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X12, 8)
     a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X2)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a1)
+    try_numeric_leaf(mut a, host_hit_lbl)
     a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.X12, 0)
     a.ldrh_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X12, 10)
     a.ldr_w_imm(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X12, 12)
@@ -3833,6 +3888,7 @@ pub fn emit_sparkplug_tail_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.ldrh_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X12, 8)
     a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X2)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a1)
+    try_numeric_leaf(mut a, tail_ret_x4)
     a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.X12, 0)
     a.ldrh_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X12, 10)
     a.ldr_w_imm(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X12, 12)
@@ -4949,6 +5005,93 @@ priv fn emit_tier2_self_rec_arm64(
     tier2_entry_off
 }
 
+// A single binary operation with either two parameters or one parameter
+// and a constant / live global. There is no allocation, call or safepoint
+// inside the body. Leave the ordinary entry and all resume PCs intact for
+// non-fixnums, overflow, dynamic bindings and preemption.
+@overflow(wrap)
+priv fn emit_numeric_leaf(
+    mut a: jolt.jit.arm64_asm.AsmBuf,
+    plan: jolt.jit.plan.JitPlan,
+    get_var_ics: [jolt.vm.bytecode.GetVarIC],
+    known_vars_len: u64
+) -> u32 {
+    let n = plan.insns.len()
+    if (n != 2 && n != 3) || plan.arities.len() != 1 || !plan.handler_pcs.is_empty() { return 0 }
+    let ar = plan.arities[0]
+    if ar.is_variadic || ar.entry_pc != 0 { return 0 }
+    if (n == 2 && ar.param_count != 2) || (n == 3 && ar.param_count != 1) { return 0 }
+    let .Return { src } = plan.insns[n - 1].op else { return 0 }
+    let (kind, out, lhs, rhs): (u8, u16, u16, u16) = match plan.insns[n - 2].op {
+        .Add { dst, lhs, rhs } => (0, dst, lhs, rhs)
+        .Sub { dst, lhs, rhs } => (1, dst, lhs, rhs)
+        .Mul { dst, lhs, rhs } => (2, dst, lhs, rhs)
+        .Quot { dst, lhs, rhs } => (3, dst, lhs, rhs)
+        .Rem { dst, lhs, rhs } => (4, dst, lhs, rhs)
+        .Mod { dst, lhs, rhs } => (5, dst, lhs, rhs)
+        _ => return 0
+    }
+    if out != src { return 0 }
+    let vid = jolt.vm.value.NO_ID
+    let literal = 0u64
+    let other = if n == 2 {
+        1u16
+    } else {
+        match plan.insns[0].op {
+            .GetVarRaw { dst, var_id } => { vid = var_id; dst }
+            .GetVarIcRaw { dst, ic_idx } => {
+                if ic_idx.to_u64() >= get_var_ics.len() { return 0 }
+                vid = get_var_ics[ic_idx.to_u64()].var_id
+                dst
+            }
+            .LoadFixnum { dst, boxed_word } => { literal = boxed_word; dst }
+            .LoadConst { dst, const_word } => { literal = const_word; dst }
+            _ => return 0
+        }
+    }
+    if other == 0 || !((lhs == 0 && rhs == other) || (lhs == other && rhs == 0)) { return 0 }
+    let from_var = vid != jolt.vm.value.NO_ID
+    if n == 3 && !from_var && literal >> 48 != 0xFFF8 { return 0 }
+
+    let start = a.len().to_u32()
+    let miss = a.new_label()
+    let arg_x = if lhs == 0 { jolt.jit.arm64_asm.X0 } else { jolt.jit.arm64_asm.X13 }
+    let other_x = if lhs == 0 { jolt.jit.arm64_asm.X13 } else { jolt.jit.arm64_asm.X0 }
+    a.add_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.X6, n.to_u16())
+    a.cmp_reg(jolt.jit.arm64_asm.REG_STEPS, jolt.jit.arm64_asm.X16)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LT, miss)
+    if n == 2 {
+        a.add_reg_lsl(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X3, 3)
+        t2_arm64_ldp_x_off(mut a, arg_x, other_x, jolt.jit.arm64_asm.X9, 0)
+    } else {
+        a.ldr_x_reg_scaled(arg_x, jolt.jit.arm64_asm.REG_REGS, jolt.jit.arm64_asm.X3)
+        if from_var {
+            emit_sp_var_root(mut a, vid, other_x, miss, known_vars_len)
+        } else {
+            a.mov_imm64(other_x, literal)
+        }
+    }
+    a.emit_check_fixnum(arg_x, jolt.jit.arm64_asm.X9, miss)
+    if n == 2 || from_var { a.emit_check_fixnum(other_x, jolt.jit.arm64_asm.X9, miss) }
+    a.emit_unbox_fixnum(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0)
+    a.emit_unbox_fixnum(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X13)
+    if kind < 3 {
+        emit_fixnum_arith(mut a, kind, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X13, miss)
+    } else {
+        emit_fixnum_div(mut a, kind - 3, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X13, miss, miss)
+    }
+    a.mov_reg(jolt.jit.arm64_asm.X6, jolt.jit.arm64_asm.X16)
+    a.ret()
+    a.bind_label(miss)
+    a.mov_imm64(jolt.jit.arm64_asm.X0, 0)
+    a.ret()
+    start
+}
+
+/// Compile a `JitPlan` produced by `build_sparkplug_plan` into prologue-free
+/// ARM64 machine code threaded through the shared `resume_stub` / `exit_stub`.
+/// When `get_var_ics` is provided, `OP_GET_VAR_IC` resolves its static `var_id`
+/// and emits the inline `REG_GLOBAL_VARS` fast path (falling back to `HLP_GET_VAR_IC`).
 @overflow(wrap)
 pub fn compile_sparkplug_arm64_full(
     plan: jolt.jit.plan.JitPlan,
@@ -6660,11 +6803,13 @@ pub fn compile_sparkplug_arm64_full(
     a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_EXIT_STUB_ADDR))
     a.br_reg(jolt.jit.arm64_asm.X16)
 
+    let numeric_leaf_offset = emit_numeric_leaf(mut a, plan, get_var_ics, known_vars_len)
     if a.range_overflow {
         return .Err("sparkplug arm64: branch or ADR displacement out of range")
     }
     match a.try_finish() {
         .Ok(code) => .Ok(CompiledSparkplugArm64 {
+            numeric_leaf_offset
             code: move code
             fresh_arity_entries: move fresh_arity_entries
             resume_entries: move resume_entries

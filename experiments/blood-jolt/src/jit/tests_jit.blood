@@ -9637,6 +9637,92 @@ test "jolt_jit_wave4a_atom_fast_leaves_and_slab_conj" {
     }
 }
 
+test "jolt_jit_sparkplug_numeric_leaf_observes_redefinition_and_binding" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            for quantum in [1u64, 3u64, 4u64, 5u64, 1000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let vid = jolt.vm.var_ns.intern_var(mut vm.env, "user", "operand")
+                jolt.vm.var_ns.set_var_dynamic(mut vm.env, vid, true)
+                jolt.vm.var_ns.set_var_root(mut vm.env, vid, jolt.vm.value.JVal.fixnum(7))
+                let ic = jolt.vm.bytecode.add_get_var_ic(mut vm.ics, vid)
+                let proto = make_proto("unary", 1, 3, [
+                    jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_VAR_IC, 1, ic.to_u16()),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOD, 2, 0, 1),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+                ], [])
+                let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(proto) else { assert false; return }
+                let .Ok(ca) = jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(
+                    plan, vm.ics.get_var, vm.env.vars.len(), jolt.vm.value.NO_ID, 0
+                ) else { assert false; return }
+                assert ca.numeric_leaf_offset > 0
+                if !(jolt.jit.host.detect_target().arch is .Arm64) { return }
+                proto.call_count = 5
+                let fid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+                let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+                // (-9 mod 7) * (-9 mod 4) + (-9 mod -5) = 11. The tail
+                // call sees the redefined root again after popping the binding.
+                let caller = make_proto("call", 5, 8, [
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 5, 0, 1),
+                    jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_DEF_VAR, 2, vid.to_u16()),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 6, 0, 1),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_PUSH_BINDING, 3, 1, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 7, 0, 1),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_POP_BINDINGS, 0, 0, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MUL, 1, 5, 6),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1, 1, 7),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0, 0, 1)
+                ], [])
+                caller.call_count = 5
+                let pid = jolt.vm.eval.register_proto(mut vm, caller).ok() ?? 0u32
+                let (res, steps, _, _) = run_sparkplug_test_vm(mut vm, pid, [
+                    f, jolt.vm.value.JVal.fixnum(-9), jolt.vm.value.JVal.fixnum(4),
+                    jolt.vm.value.JVal.var_id(vid), jolt.vm.value.JVal.fixnum(-5)
+                ], quantum, 1)
+                assert res.ok() == .Some(jolt.vm.value.JVal.fixnum(3))
+                assert steps == 21
+            }
+        }
+    }
+}
+
+test "jolt_jit_sparkplug_numeric_leaf_reverse_args_and_slow_paths" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !(jolt.jit.host.detect_target().arch is .Arm64) { return }
+            for op in [jolt.vm.bytecode.OP_SUB, jolt.vm.bytecode.OP_QUOT, jolt.vm.bytecode.OP_REM] {
+                for x in [-1i64, 0i64, 3i64] {
+                    let vm = jolt.vm.eval.Vm.new()
+                    let proto = make_proto("binary", 2, 3, [
+                        jolt.vm.bytecode.enc_abc(op, 2, 1, 0),
+                        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+                    ], [])
+                    proto.call_count = 5
+                    let fid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+                    let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
+                    let caller = make_proto("tail", 3, 3, [
+                        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0, 0, 2)
+                    ], [])
+                    caller.call_count = 5
+                    let pid = jolt.vm.eval.register_proto(mut vm, caller).ok() ?? 0u32
+                    let y = jolt.jit.host.FIXNUM_MIN
+                    let (res, steps, _, _) = run_sparkplug_test_vm(mut vm, pid, [
+                        f, jolt.vm.value.JVal.fixnum(x), jolt.vm.value.JVal.fixnum(y)
+                    ], 1000, 1)
+                    if x == 0 && op != jolt.vm.bytecode.OP_SUB {
+                        assert res.is_err()
+                    } else {
+                        let .Ok(v) = res else { assert false; return }
+                        let expected = if op == jolt.vm.bytecode.OP_SUB { y - x } else if op == jolt.vm.bytecode.OP_QUOT { y / x } else { y % x }
+                        assert jolt.vm.ops.as_i64_exact(vm.heap, v) == .Some(expected)
+                        assert steps == 3
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "jolt_jit_sparkplug_deref_forwarder_uses_live_callee_and_exact_arity" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {
