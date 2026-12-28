@@ -932,7 +932,9 @@
 ;; indexed-invoke): the in-range test pvec-ref-or makes, inline, so a loop over
 ;; a vector reads it with no call at all. nth's own open-coded form makes the same
 ;; test and read, so what is left for the other branch is jolt-nth-rest/i (rt.ss).
-(defn- emit-vec-idx-read [callee tail? tl ich order-args]
+;; A CONST-IDX? read, which is destructuring rather than a loop, keeps only the
+;; tail's read inline (collections.ss pvec-nth-const/i).
+(defn- emit-vec-idx-read [callee const-idx? tail? tl ich order-args]
   (let [v (fresh-label "_c$") k (fresh-label "_k$")
         callee (if (= "jolt-nth/i" callee) "jolt-nth-rest/i" callee)]
     (order-args
@@ -942,7 +944,8 @@
               (str " (if (and (pvec? " v ") (fixnum? " k ") (fx>=? " k " 0) (fx<? " k " (pvec-cnt " v ")))")
               ;; the record test and the count open-coded (rt.ss)
               (str " (if (pvec-in-range/i " v " " k ")"))
-            " (pvec-nth-in-range " v " " k ") "
+            (if const-idx? " (pvec-nth-const/i " " (pvec-nth-in-range ")
+            v " " k ") "
             (emit-call tail? callee [v k] tl ich) "))")))))
 
 ;; The calls that get a per-site cache of their own (instance?, a deftype's own
@@ -1077,7 +1080,7 @@
        ;; would have made. Chez only: the read is the runtime's
        ;; pvec-nth-in-range macro, which code Gambit evaluates cannot see.
        (and (:vec-idx node) (:nop c) (not= :gambit (session/target)))
-       (emit-vec-idx-read (:nop c) tail? tl ich order-args)
+       (emit-vec-idx-read (:nop c) (= :const (:op (second arg-nodes))) tail? tl ich order-args)
        ;; a call lowered to a Chez primitive or jolt macro applied to its
        ;; operands (direct-op-name)
        (direct-op-name node)
