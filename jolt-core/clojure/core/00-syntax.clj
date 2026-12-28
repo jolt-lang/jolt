@@ -27,7 +27,7 @@
 ;; is kernel tier, above the fn/when/cond defmacros.)
 (def every?
   (fn* every? [pred coll]
-    (reduce (fn* [_ x] (if (pred x) true (reduced false))) true coll)))
+    (reduce (fn* [_ x] (if (pred x) true (reduced false))) true (jolt.host/seq-walk-source coll))))
 
 ;; empty?/keys/vals live HERE (not 20-coll) because the expanders below call
 ;; them at expansion time, which first happens during the kernel-tier compile.

@@ -328,7 +328,7 @@
 
 ;; Returns a seq (JVM does), nil when n<=0 or coll is empty.
 (defn take-last [n coll]
-  (let [c (vec coll) len (count c)]
+  (let [c (vec (jolt.host/seq-walk-source coll)) len (count c)]
     (when (and (pos? len) (pos? n)) (seq (subvec c (max 0 (- len n)))))))
 
 ;; The JVM definition: a lazy seq (() when empty), not a vector.

@@ -262,7 +262,7 @@
   '(class-statics-tbl class-ctors-tbl
     host-new host-new* host-new-ctor host-static-call host-static-ref host-static-ref*
     host-static-resolve host-static-proc-site host-static-ref-site
-    host-static-proc-site/i host-static-ref-site/i host-new-site/i
+    host-static-proc-site/i host-static-ref-site/i host-new-site/i host-new-site-ctor/i
     nio-files-call nio-files-provider-call nio-provider-op))
 (define (hdce-interop-sym? s) (and (memq s hdce-interop-syms) #t))
 

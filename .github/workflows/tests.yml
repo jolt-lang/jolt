@@ -404,6 +404,9 @@ jobs:
         env:
           JOLT_REQUIRE_LOCKFREE_CHEZ: "1"
         run: make faultcontext
+      # The exit asks Mach whether each thread sleeps (stub/jolt_exe.h).
+      - name: How a process ends (exitteardown)
+        run: make exitteardown
 
   # No AI-assistant attribution in what a push or PR adds: tools/attributioncheck.sh
   # over the pushed range (push) or the PR's commits and its description (PR).

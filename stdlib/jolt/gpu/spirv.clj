@@ -3,7 +3,9 @@
 
   Buffers are plain addresses (PhysicalStorageBuffer pointers) in the parameter
   block, whose own address is the one push constant, so a kernel has no
-  descriptor sets. It needs the features shaderInt64 and bufferDeviceAddress.
+  descriptor sets. It needs the features shaderInt64 and bufferDeviceAddress, and
+  one with a byte buffer storageBuffer8BitAccess, which lets a kernel load, store
+  and convert bytes and nothing else, so they are longs once read.
 
   A module is built in one pass over the code: types and constants are interned
   as they are met, and the sections are joined in the order the specification
@@ -64,6 +66,7 @@
                  :int32 (ty 21 32 0)
                  (:i64 :ptr) (type! :int64)
                  :int64 (ty 21 64 0)
+                 :int8 (ty 21 8 0)
                  :f32 (ty 22 32)
                  :uvec3 (let [u (type! :u32)] (ty 23 u 3))
                  :main (let [v (type! :void)] (ty 33 v)))))))
@@ -105,7 +108,9 @@
   (binding [*m* (atom {:next 1 :types [] :interned {} :decorations [] :fn []})]
     (let [glsl-set (id!) main (id!) entry-label (id!)
           elems (into {} arrays)
-          elem-type {:float :f32 :int :i32 :int64 :i64}
+          elem-type {:float :f32 :int8 :int8 :int :i32 :int64 :i64}
+          elem-bytes {:float 4 :int8 1 :int 4 :int64 8}
+          bytes? (boolean (some #{:int8} (vals elems)))
           decorate! (fn [& ws] (apply add! :decorations 71 ws))
           ;; each element type's buffer: a pointer to a block holding one
           ;; run-time array
@@ -113,15 +118,21 @@
           (into {} (for [e (sort (distinct (vals elems)))]
                      (let [t (type! (elem-type e)) arr (id!) st (id!)]
                        (add! :types 29 arr t)
-                       (decorate! arr 6 (if (= e :int64) 8 4))
+                       (decorate! arr 6 (elem-bytes e))
                        (add! :types 30 st arr)
                        (decorate! st 2)
                        (add! :decorations 72 st 0 35 0)
                        [e (pointer! Physical st)])))
           fields (:fields layout)
           member (into {} (map-indexed (fn [i f] [(:key f) (assoc f :member i)])) fields)
+          ;; a byte array's address is a number in the block. A pointer there would
+          ;; have the push constants, which point to the block, lead to a byte, and
+          ;; the validator then asks for the feature storagePushConstant8
+          as-number? (fn [k] (= :int8 (elems k)))
           block-type (let [ts (mapv (fn [{:keys [key type]}]
-                                      (if (= :ptr type) (array-types (elems (second key))) (type! type)))
+                                      (if (and (= :ptr type) (not (as-number? (second key))))
+                                        (array-types (elems (second key)))
+                                        (type! type)))
                                     fields)
                            id (id!)]
                        (apply add! :types 30 id ts)
@@ -165,11 +176,12 @@
           store-field! (fn [key v] (emit! 62 (field-ptr key) v 2 (bytes-of (:type (member key)))))
           ;; the arrays' addresses, read once at the top, where every block sees them
           bases (into {} (for [[k e] arrays]
-                           (let [pt (array-types e)
-                                 pp (pointer! Physical pt) a (id!) v (id!)]
+                           (let [pt (array-types e) held (if (as-number? k) (type! :ptr) pt)
+                                 pp (pointer! Physical held) a (id!) v (id!)]
                              (emit! 65 pp a block (const! :u32 (:member (member [:ptr k]))))
-                             (emit! 61 pt v a 2 8)
-                             [k v])))
+                             (emit! 61 held v a 2 8)
+                             ;; OpConvertUToPtr
+                             [k (if (as-number? k) (let [p (id!)] (emit! 120 pt p v) p) v)])))
           elem-ptr (fn [k i]
                      (let [pt (pointer! Physical (elem-type (elems k))) id (id!)]
                        (emit! 65 pt id (bases k) (const! :u32 0) i)
@@ -209,8 +221,8 @@
                 :stride (load-field (into [:stride] args))
                 (:uadd :umul) (op! ({:uadd 128 :umul 132} op) :u32 (r 0) (r 1))
                 :aload (let [k (first args) e (elems k)
-                             v (op! 61 (elem-type e) (elem-ptr k (r 1)) 2 (if (= e :int64) 8 4))
-                             v (if (= e :int) (op! 114 :i64 v) v)]
+                             v (op! 61 (elem-type e) (elem-ptr k (r 1)) 2 (elem-bytes e))
+                             v (if (#{:int8 :int} e) (op! 114 :i64 v) v)]
                          (if (contains? writes k)
                            (let [held (read-vars t)] (emit! 62 held v) (op! 61 t held))
                            v))
@@ -268,8 +280,8 @@
                                 (emit! 248 merge) (emit! 253)
                                 true)
                         :store (let [v (ref c) e (elems a)]
-                                 (emit! 62 (elem-ptr a (ref b)) (if (= e :int) (op! 113 :i32 v) v)
-                                        2 (if (= e :int64) 8 4))
+                                 (emit! 62 (elem-ptr a (ref b)) (if (#{:int8 :int} e) (op! 113 (elem-type e) v) v)
+                                        2 (elem-bytes e))
                                  (recur more)))))))]
         (stmts body nil))
       (emit! 253)
@@ -277,8 +289,8 @@
       (let [{:keys [next types decorations fn]} @*m*]
         (vec (concat [0x07230203 0x00010500 0 next 0]
                      ;; Shader, Int64, PhysicalStorageBufferAddresses,
-                     ;; SignedZeroInfNanPreserve
-                     (mapcat #(ins 17 [%]) [1 11 5347 4466])
+                     ;; SignedZeroInfNanPreserve, StorageBuffer8BitAccess
+                     (mapcat #(ins 17 [%]) (cond-> [1 11 5347 4466] bytes? (conj 4448)))
                      (ins 11 (into [glsl-set] (string-words "GLSL.std.450")))
                      (ins 14 [5348 1])
                      (ins 15 (concat [5 main] (string-words "kern") [push gid]))

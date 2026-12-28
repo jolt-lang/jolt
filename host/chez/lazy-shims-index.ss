@@ -12,6 +12,14 @@
      (tags)
      (vars "jolt.host/call-cc" "jolt.host/escape-fn?")
      (supers))
+    ("host/chez/java/api-manifest.ss"
+     (deps "host/chez/java/class-enum.ss")
+     (classes)
+     (statics)
+     (methods)
+     (tags)
+     (vars "jolt.host/java-api-inventory")
+     (supers))
     ("host/chez/java/array-deque.ss"
      (deps)
      (classes "ArrayDeque" "java.util.ArrayDeque")

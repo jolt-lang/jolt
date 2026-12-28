@@ -74,6 +74,7 @@ glimmer-datastar app.core       test
 hiccup-app       app.core       -
 malli-app        app.core       -
 markdown-app     app.core       -
+markdown-gui     markdown-gui.server test
 http-client-app  app.core       -
 reactive-dashboard app.core     -
 ray-tracer       ray-baseline   -

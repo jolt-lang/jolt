@@ -11,29 +11,38 @@
 ;; to 64 ns/char and the benchmarks 10-15%.
 ;;
 ;; Two arms run the same token-read mix -- peek-char, read-char, and every
-;; eighth char unread and read again -- over an indexing push-back reader. One
-;; is tools.reader's own reader-types (vendor/tools.reader, pinned), run with
-;; sampling on, so the specializer recompiles it. The other is a verbatim copy
-;; of the same file loaded under another name, run with sampling off, so it
-;; keeps every call. Samples alternate, best of N. Without the specializer
-;; the arms read ~1.0. A QUIET-GATE: a neighbour's burst on one arm moves a
-;; ratio.
+;; eighth char unread and read again -- over an indexing push-back reader. Each
+;; is a verbatim copy of tools.reader's own reader-types (vendor/tools.reader,
+;; pinned) loaded under a name of its own. One runs with sampling on, so the
+;; specializer recompiles it; the other with sampling off, so it keeps every
+;; call. Samples alternate, and the ratio is the median of the pairs', so one
+;; lucky or interrupted sample decides nothing. Without the specializer the arms
+;; read ~1.0.
+;;
+;; In about one process in fifty the unspecialized arm runs a third faster than
+;; it does in the rest, as fast as the specialized one: which code is recompiled
+;; is the same every time, so it is where that arm's code landed. So a ratio over
+;; the ceiling is measured again on two fresh copies, twice at most: a specializer
+;; that stopped paying fails all three. A QUIET-GATE: a neighbour's burst on one
+;; arm moves a ratio.
 (ns specialize-ratio-test
   (:require [clojure.string :as str]
-            [clojure.tools.reader.reader-types :as rt]
             [jolt.scheme :as scheme]))
 
-(def ^:private ceiling 0.9)
+(def ^:private ceiling 0.85)
 (def ^:private samples 7)
+(def ^:private attempts 3)
 
 (defn- sampling! [on?] (scheme/eval-string (if on? "(set-specialize-flag! #t)" "(set-specialize-flag! #f)")))
 
-;; reader-types again as copy.reader-types, from the same source text
-(def ^:private src-path "vendor/tools.reader/src/main/clojure/clojure/tools/reader/reader_types.clj")
-(load-string (-> (slurp src-path)
-                 (str/replace "clojure.tools.reader.reader-types" "copy.reader-types")
-                 (str/replace "clojure.tools.reader.reader_types" "copy.reader_types")))
-(in-ns 'specialize-ratio-test)
+;; reader-types again as NM, from the same source text
+(def ^:private src (slurp "vendor/tools.reader/src/main/clojure/clojure/tools/reader/reader_types.clj"))
+(defn- load-copy! [nm]
+  (binding [*ns* *ns*]
+    (load-string (-> src
+                     (str/replace "clojure.tools.reader.reader-types" (str nm ".reader-types"))
+                     (str/replace "clojure.tools.reader.reader_types" (str nm ".reader_types")))))
+  (symbol (str nm ".reader-types")))
 
 (def ^:private text (apply str (repeat 4000 "(defn f [x] (inc x))\n")))
 
@@ -55,28 +64,34 @@
   (let [t0 (System/nanoTime) n (drain-ns a)]
     (/ (double (- (System/nanoTime) t0)) n)))
 
-(def ^:private real (arm 'clojure.tools.reader.reader-types))
-(def ^:private copy (arm 'copy.reader-types))
+(defn- run-on [a] (sampling! true) (ns-per-char a))
+(defn- run-off [a] (sampling! false) (ns-per-char a))
+(defn- median [xs] (nth (sort xs) (quot (count xs) 2)))
+(defn- recompiled [] (scheme/eval-string "(hashtable-size spec-proc-owner)"))
 
-(defn- run-real [] (sampling! true) (ns-per-char real))
-(defn- run-copy [] (sampling! false) (ns-per-char copy))
+;; one measurement, on two copies of its own
+(defn- measure [k]
+  (let [on (arm (load-copy! (str "spec" k)))
+        off (arm (load-copy! (str "plain" k)))
+        before (recompiled)]
+    ;; warm both; the first gets hot enough to sample, agree and recompile
+    (dotimes [_ 3] (run-on on) (run-off off))
+    (let [n (- (recompiled) before)
+          pairs (vec (repeatedly samples (fn [] [(run-on on) (run-off off)])))
+          ratio (median (map (fn [[a b]] (/ a b)) pairs))]
+      (println (format "specialize-ratio: tools.reader indexing reader, specialized %.1f ns/char, unspecialized %.1f, ratio %.2f (ceiling %.2f, %d recompiled)"
+                       (median (map first pairs)) (median (map second pairs)) ratio ceiling n))
+      {:ratio ratio :recompiled n})))
 
-;; warm both; the real arm gets hot enough to sample, agree and recompile
-(dotimes [_ 3] (run-real) (run-copy))
-
-(def ^:private recompiled (scheme/eval-string "(hashtable-size spec-proc-owner)"))
-
-(let [pairs (vec (repeatedly samples (fn [] [(run-real) (run-copy)])))
-      on (apply min (map first pairs))
-      off (apply min (map second pairs))
-      ratio (/ on off)]
-  (println (format "specialize-ratio: tools.reader indexing reader, specialized %.1f ns/char, unspecialized %.1f, ratio %.2f (ceiling %.2f, %d recompiled)"
-                   on off ratio ceiling recompiled))
-  (sampling! true)
-  (cond
-    (zero? recompiled)
-    (do (println "FAIL specialize-ratio: nothing was specialized") (System/exit 1))
-    (> ratio ceiling)
-    (do (println "FAIL specialize-ratio: the specialized reader chain is not faster than the unspecialized one")
-        (System/exit 1))
-    :else (println "specialize-ratio: passed")))
+(loop [k 1]
+  (let [{:keys [ratio recompiled]} (measure k)]
+    (cond
+      (zero? recompiled)
+      (do (println "FAIL specialize-ratio: nothing was specialized") (System/exit 1))
+      (<= ratio ceiling)
+      (println "specialize-ratio: passed")
+      (< k attempts)
+      (recur (inc k))
+      :else
+      (do (println "FAIL specialize-ratio: the specialized reader chain is not faster than the unspecialized one")
+          (System/exit 1)))))

@@ -34,7 +34,7 @@
 
 (def ^:private hint-types
   {'long :long 'float :double 'double :double 'boolean :bool
-   'floats [:ref :float] 'ints [:ref :int] 'longs [:ref :int64]})
+   'floats [:ref :float] 'bytes [:ref :int8] 'ints [:ref :int] 'longs [:ref :int64]})
 
 (defn- param-type [sym]
   (let [tag (:tag (meta sym))
@@ -43,7 +43,7 @@
         (ast/fail sym (if (= 'doubles tag)
                         (str "parameter " sym ": a GPU kernel has 32-bit floats; use a ^floats buffer")
                         (str "parameter " sym " needs a type hint: one of ^long ^float ^boolean"
-                             " ^floats ^ints ^longs"))))))
+                             " ^floats ^bytes ^ints ^longs"))))))
 
 (defn- fresh [] (swap! ast/*ids* inc))
 
@@ -324,7 +324,7 @@
                                         (and (integer? %) (<= 1 % ranges/imax)))
                                    shape))
         (ast/fail p (str "the shape of " nm " is a name or a positive constant for each dimension")))
-      (when-not (vector? @t) (ast/fail p (str nm " has a shape, so it is ^floats, ^ints or ^longs"))))
+      (when-not (vector? @t) (ast/fail p (str nm " has a shape, so it is ^floats, ^bytes, ^ints or ^longs"))))
     {:name (with-meta nm nil) :id (fresh) :type (if (vector? p) (conj @t (count shape)) @t)
      :shape (when (vector? p) (mapv #(cond (= '_ %) (gensym "_") (symbol? %) (with-meta % nil) :else %) shape))
      ;; bounds the caller expects of a long: the guard checks them
