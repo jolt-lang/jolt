@@ -7939,6 +7939,43 @@ test "jolt_jit_hash_map_flat_mirror_follows_edits_without_changing_history" {
     }
 }
 
+test "jolt_jit_assoc_in_indexes_the_replacement_child_not_the_leaf" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let m = vm.heap.empty_map_val
+            for i in 0..16i64 {
+                let v = jolt.vm.value.JVal.fixnum(i)
+                m = jolt.vm.ops.map_assoc(mut vm.heap, m, v, v).ok() ?? m
+            }
+            // Read, replace a field with {}, read again, then assoc-in
+            // through that field. Both versions must remain readable.
+            let pb = jolt.rt.seq_transduce.ProtoBuilder.new("edit-child", "test", 10)
+            pb.add_arity(3, false)
+            pb.emit_abc(jolt.vm.bytecode.OP_GET, 5, 0, 1)
+            pb.emit_abc(jolt.vm.bytecode.OP_ASSOC, 4, 0, 1)
+            pb.emit_abc(jolt.vm.bytecode.OP_GET, 5, 4, 1)
+            pb.emit_load_fixnum(5, 42)
+            pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 1, 0)
+            pb.emit_load_fixnum(7, 19)
+            pb.emit_call_host(3, jolt.vm.eval.HFN_ST_ASSOC_IN_KEYS, 4)
+            pb.emit_abc(jolt.vm.bytecode.OP_GET, 8, 3, 1)
+            pb.emit_abc(jolt.vm.bytecode.OP_GET, 9, 4, 1)
+            pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 0, 8, 2)
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+            let pid = pb.finish(mut vm)
+            vm.protos[pid.to_u64()].call_count = 5
+            let empty = vm.heap.empty_map_val
+            let (res, _, _, _) = run_sparkplug_test_vm(mut vm, pid, [m, jolt.vm.value.JVal.fixnum(3), empty], 1000, 1)
+            let .Ok(out) = res else { assert false; return }
+            let .Ok(child) = jolt.vm.ops.vec_nth(vm.heap, out, 0) else { assert false; return }
+            assert jolt.vm.ops.vec_nth(vm.heap, out, 1).ok() == .Some(empty)
+            assert jolt.vm.ops.map_get(vm.heap, child, jolt.vm.value.JVal.fixnum(19), empty) == jolt.vm.value.JVal.fixnum(42)
+        }
+    }
+}
+
 test "jolt_jit_first_class_map_probes_distinguish_absence_from_falsy_values" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

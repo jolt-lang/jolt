@@ -5071,7 +5071,9 @@ priv fn is_plain_map(heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal) -> bool {
 
 // Walk either projected key registers or a rootless vector's slab slice.
 // Check the path before allocating on the way out. Unsupported receivers
-// fall through to the ordinary assoc-in dispatch.
+// fall through to the ordinary assoc-in dispatch. Return the child
+// installed at this level too, so the JIT can maintain an existing
+// lookup table without traversing the updated path a second time.
 priv fn assoc_in_map_slice(
     mut heap: jolt.vm.heap.Heap,
     coll: jolt.vm.value.JVal,
@@ -5079,22 +5081,23 @@ priv fn assoc_in_map_slice(
     off: u64,
     end: u64,
     val: jolt.vm.value.JVal
-) -> Option<jolt.vm.value.JVal> {
+) -> Option<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
     let m = if coll.is_nil() { heap.empty_map_val } else { coll }
     if !is_plain_map(heap, m) { return .None }
     let key = if keys.is_empty() { jolt.vm.value.JVal { word: heap.jval_slab.get(off) } } else { keys[off] }
     let updated = if off + 1 == end { val } else {
         let child = jolt.vm.ops.map_get(heap, m, key, jolt.vm.value.JVal.nil())
-        let .Some(next) = assoc_in_map_slice(mut heap, child, keys, off + 1, end, val) else { return .None }
+        let .Some((next, _)) = assoc_in_map_slice(mut heap, child, keys, off + 1, end, val) else { return .None }
         next
     }
-    jolt.vm.ops.map_assoc(mut heap, m, key, updated).ok()
+    let .Ok(result) = jolt.vm.ops.map_assoc(mut heap, m, key, updated) else { return .None }
+    .Some((result, updated))
 }
 
 pub fn assoc_in_map_keys(
     mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal,
     keys: [jolt.vm.value.JVal], val: jolt.vm.value.JVal
-) -> Option<jolt.vm.value.JVal> {
+) -> Option<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
     if keys.is_empty() || keys.len() > 8 { return .None }
     assoc_in_map_slice(mut heap, coll, keys, 0, keys.len(), val)
 }
@@ -6139,7 +6142,7 @@ priv fn fast_eval_small(
             if argc != 3 { return .None }
             let .Some((off, end)) = key_path_slice(vm.heap, a1) else { return .None }
             if off == end { return .None }
-            let .Some(rv) = assoc_in_map_slice(mut vm.heap, a0, [], off, end, a2) else { return .None }
+            let .Some((rv, _)) = assoc_in_map_slice(mut vm.heap, a0, [], off, end, a2) else { return .None }
             .Some(.Ok(rv))
         }
         HFN_ST_GET_IN => {
@@ -6703,7 +6706,7 @@ priv fn invoke_fast_builtin_regs(
         let coll = vm.fibers[su].regs[arg_base]
         let val = vm.fibers[su].regs[arg_base + 1]
         let keys = vm.fibers[su].regs[(arg_base + 2)..(arg_base + argc)]
-        if assoc_in_map_keys(mut vm.heap, coll, keys, val) is .Some(rv) {
+        if assoc_in_map_keys(mut vm.heap, coll, keys, val) is .Some((rv, _)) {
             return complete_call_with_value(mut vm, slot, ret_reg, rv, is_tail)
         }
     }

@@ -8282,6 +8282,20 @@ priv fn fast_sp_write_map_meta(
     if heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
 }
 
+// Only used after successful plain-map edits starting with a clean
+// mirror. All new wrappers are maps, including intermediate path nodes.
+@inline
+priv fn sync_plain_map_edits(mut engine: JitEngine, mut heap: jolt.vm.heap.Heap) -> bool {
+    let n = heap.dirty_objs.len()
+    for i in 0..n {
+        let id = heap.dirty_objs[i]
+        if id.to_u64() >= engine.obj_fast_len { return false }
+        let _ = fast_sp_write_map_meta(mut engine, mut heap, jolt.vm.value.JVal.obj_id(id))
+    }
+    heap.dirty_objs.truncate(0)
+    true
+}
+
 @overflow(wrap)
 priv fn fast_sp_alloc_rootless_vec_chunk(
     mut engine: JitEngine,
@@ -8645,21 +8659,9 @@ priv fn fast_sp_user_host_leaf(
                     acc = m2
                 }
                 engine.burst_regs[dst_idx] = acc.word
-                if prev_dirty == 0u64 && acc.is_obj() {
-                    let all_in_range = for di in 0..vm.heap.dirty_objs.len() {
-                        if vm.heap.dirty_objs[di].to_u64() >= of_len {
-                            break false
-                        }
-                    } else { true }
-                    if all_in_range {
-                        for di in 0..vm.heap.dirty_objs.len() {
-                            let doid = vm.heap.dirty_objs[di]
-                            let _ = fast_sp_write_map_meta(mut engine, mut vm.heap, jolt.vm.value.JVal.obj_id(doid))
-                        }
-                        if argc == 3 { follow_map_replacement(mut engine, m0, acc, k1, v1) }
-                        vm.heap.dirty_objs.truncate(0u64)
-                        return 1u8
-                    }
+                if prev_dirty == 0 && sync_plain_map_edits(mut engine, mut vm.heap) {
+                    if argc == 3 { follow_map_replacement(mut engine, m0, acc, k1, v1) }
+                    return 1u8
                 }
                 return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
             }
@@ -9740,8 +9742,13 @@ priv fn fast_sp_call_host_leaf(
             for i in 0..(op_c - 2) {
                 keys[i] = jolt.vm.value.JVal { word: engine.burst_regs[base + i + 3] }
             }
-            let .Some(rv) = jolt.vm.eval.assoc_in_map_keys(mut vm.heap, coll, keys[0..(op_c - 2)], val) else { return 0u8 }
+            let clean = vm.heap.dirty_objs.is_empty()
+            let .Some((rv, child)) = jolt.vm.eval.assoc_in_map_keys(mut vm.heap, coll, keys[0..(op_c - 2)], val) else { return 0u8 }
             engine.burst_regs[base] = rv.word
+            if clean && sync_plain_map_edits(mut engine, mut vm.heap) {
+                follow_map_replacement(mut engine, coll, rv, keys[0], child)
+                return 1u8
+            }
             return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
         }
         jolt.vm.eval.HFN_ST_ASSOC_OWNED => {
