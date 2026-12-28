@@ -677,20 +677,29 @@ pub fn sweep_heap_with_dead(
         let dead = alive_w & (marked_w ^ std.u64.MAX)
         if dead != 0u64 {
             let base = w * 64u64
-            // Fully dead blocks need neither a bit scan nor per-object
-            // bookkeeping for absent side tables. Keep the usual descending
-            // free-list order, generation changes and external finalizers.
-            if dead == std.u64.MAX && untracked {
-                for offset in 0..64u64 {
-                    let i = base + (63 - offset)
-                    let old_gen = heap.objs[i].gen
-                    clear_slot(mut heap.objs[i], mut heap.free_jval_vecs, mut heap.jvm_val_ids,
-                        mut dead_out, i, old_gen, false, collect_dead)
+            // Untracked slots have no side tables to prune. Visit each
+            // descending run of dead bits once, including whole words,
+            // retaining the usual LIFO order for reuse and notifications.
+            if untracked {
+                let rest = dead
+                while rest != 0 {
+                    let skip = std.u64.leading_zeros(rest)
+                    let count = std.u64.leading_zeros((rest << skip) ^ std.u64.MAX)
+                    let first = 64 - skip - count
+                    let end = base + first + count
+                    let i = end
+                    while i > base + first {
+                        i -= 1
+                        let old_gen = heap.objs[i].gen
+                        clear_slot(mut heap.objs[i], mut heap.free_jval_vecs, mut heap.jvm_val_ids,
+                            mut dead_out, i, old_gen, false, collect_dead)
+                    }
+                    heap.free_objs.push_run((base + first).to_u32(), end.to_u32())
+                    heap.live_objs -= count
+                    freed_objs += count
+                    rest &= (1u64 << first) - 1
                 }
-                heap.free_objs.push_run(base.to_u32(), (base + 64).to_u32())
-                heap.live_objs -= 64
-                freed_objs += 64
-                heap.obj_alive_bits[w] = 0
+                heap.obj_alive_bits[w] = alive_w & marked_w
                 continue
             }
             let cur = dead

@@ -2442,6 +2442,39 @@ test "jolt_vm_gc_full_blocks_recycle_only_spilled_captures" {
     assert start == 64 && end == 192
 }
 
+test "jolt_vm_gc_fragmented_words_keep_dead_order_and_merge_adjacent_spans" {
+    let heap = jolt.vm.heap.Heap.new()
+    let live: Vec<jolt.vm.value.JVal> = []
+    let expected: Vec<u32> = []
+    for i in 0..heap.objs.len() { live.push(jolt.vm.value.JVal.obj_id(i.to_u32())) }
+    // Include singletons, high and low bits, a cross-word run, an entire
+    // word of ones and an incomplete final word.
+    for i in heap.objs.len()..261u64 {
+        let v = jolt.vm.heap.alloc_obj(mut heap, .DeftypeInstance { type_id: 0, fields: [] })
+        if i == 61 || i == 63 || i == 65 || i == 194 || i == 256 || i == 259 {
+            live.push(v)
+        } else {
+            expected.push(i.to_u32())
+        }
+    }
+    let gc = jolt.vm.gc.GcState.new()
+    jolt.vm.gc.begin_mark(mut gc, mut heap)
+    for v in live { jolt.vm.gc.mark_value(mut gc, heap, v) }
+    jolt.vm.gc.finish_mark(mut gc, mut heap)
+    let dead = jolt.vm.gc.SweepDeadList.new()
+    let st = jolt.vm.gc.sweep_heap_with_dead(mut heap, mut dead, true)
+    assert st.freed_objs == expected.len() && dead.dead_deftypes.len() == expected.len()
+    assert heap.live_objs == live.len() && heap.free_objs.len() == expected.len()
+    for i in 0..expected.len() {
+        let id = expected[i]
+        assert dead.dead_deftypes[expected.len() - i - 1].0 == id
+        if id == 66 { assert jolt.vm.heap.next_obj_span(heap, 512) == (66u64, 194u64) }
+        let v = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: jolt.vm.value.JVal.nil() })
+        assert v.as_obj_id() == id && heap.objs[id.to_u64()].gen == 1
+    }
+    assert heap.free_objs.len() == 0 && heap.live_objs == heap.objs.len()
+}
+
 test "jolt_vm_gc_full_blocks_preserve_generations_and_dead_notifications" {
     let heap = jolt.vm.heap.Heap.new()
     // The first word also holds the permanent empty collections.
