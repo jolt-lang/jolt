@@ -4827,6 +4827,51 @@ test "jolt_jit_sparkplug_multi_arity_proto_table" {
     }
 }
 
+test "jolt_jit_sparkplug_frequently_used_fourth_arity" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !(jolt.jit.host.detect_target().arch is .Arm64 | .X86_64) { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let wide = make_proto("wide", 0, 4, [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0, 11),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+            ], [])
+            for i in 1..4 {
+                wide.arities.push(jolt.vm.bytecode.FnArity {
+                    param_count: i.to_u16(), is_variadic: false, entry_pc: i.to_u32() + 1, max_regs: 4
+                })
+            }
+            wide.call_count = 5
+            let pid = jolt.vm.eval.register_proto(mut vm, move wide).ok() ?? 0u32
+            let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+                proto_id: pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil()
+            })
+            let code: Vec<u32> = [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 0, 0),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1, 1),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2, 2),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3, 3),
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 4, 0)
+            ]
+            // Exercise replacement, then call the displaced entry and promote again.
+            for argc in [3u8, 3, 3, 3, 3, 3, 2, 0, 1, 3, 3, 3, 3, 3, 3] {
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 5, 0, argc))
+                code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 4, 4, 5))
+            }
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 4, 0, 0))
+            let driver = make_proto("drive_wide", 0, 6, move code, [f])
+            driver.call_count = 5
+            let root = jolt.vm.eval.register_proto(mut vm, move driver).ok() ?? 0u32
+            let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, root, [], 10000, 1)
+            assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 50
+            assert yields <= 4
+        }
+    }
+}
+
 test "jolt_jit_sparkplug_tail_call_alternating_max_regs" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

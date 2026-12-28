@@ -7292,6 +7292,33 @@ priv fn lookup_sparkplug_fresh_addr(
     (0u64, 0u16)
 }
 
+// Keep frequently used fixed arities of wide functions in the native
+// table even when declared after the first three. A miss replaces one
+// deterministic slot, leaving the other two usable on alternating calls.
+// Only a validated fixed entry can be installed. The full-table guard
+// excludes numeric leaf and protocol rows with an overloaded third slot.
+priv fn cache_fixed_arity(
+    mut engine: JitEngine, pu: u64, argc: u16, epc: u32, regs: u16, addr: u64
+) {
+    if pu >= engine.proto_tbl_len { return }
+    let base = pu * PT_WORDS
+    let flags = engine.proto_tbl[base + PT_FLAGS]
+    let needed = jolt.jit.compiler_arm64.SP_PT_FLAG_VALID | jolt.jit.compiler_arm64.SP_PT_FLAG_HAS_MORE
+        | jolt.jit.compiler_arm64.SP_PT_FLAG_HAS_ARITY2
+    if (flags & needed) != needed { return }
+    let n = argc.to_u64()
+    if (engine.proto_tbl[base + PT_ARITY0] & 65535) == n
+        || (engine.proto_tbl[base + PT_ARITY1] & 65535) == n
+        || (engine.proto_tbl[base + PT_ARITY2] & 65535) == n { return }
+    let slot = match n % 3 {
+        0 => PT_ENTRY0
+        1 => PT_ENTRY1
+        _ => PT_ENTRY2
+    }
+    engine.proto_tbl[base + slot] = addr
+    engine.proto_tbl[base + slot + 1] = n | (regs.to_u64() << 16) | (epc.to_u64() << 32)
+}
+
 @overflow(wrap)
 priv fn refresh_sparkplug_ctx_mirrors(mut engine: JitEngine, vm: jolt.vm.eval.Vm, su: u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     sync_sparkplug_ctx_static(mut engine, vm)
@@ -8078,6 +8105,9 @@ priv fn prepare_sparkplug_closure_call_from_regs(
     )
     if entry_addr == 0u64 {
         return (.UnsupportedBeforeEffect, frame_count)
+    }
+    if !ar.is_variadic && vm.protos[callee_pu].arities.len() > 3 {
+        cache_fixed_arity(mut engine, callee_pu, ar.param_count, ar.entry_pc, callee_max_r16, entry_addr)
     }
     let callee_max_r = callee_max_r16.to_u64()
     let new_local_base = if is_tail { cur_local_base } else { cur_local_base + cur_max_regs }
@@ -11211,6 +11241,9 @@ priv fn prepare_sparkplug_closure_call(
     )
     if entry_addr == 0u64 {
         return (.UnsupportedBeforeEffect, frame_count)
+    }
+    if !ar.is_variadic && vm.protos[callee_pu].arities.len() > 3 {
+        cache_fixed_arity(mut engine, callee_pu, ar.param_count, ar.entry_pc, callee_max_r16, entry_addr)
     }
     let callee_max_r = callee_max_r16.to_u64()
     let new_local_base = if is_tail { cur_local_base } else { cur_local_base + cur_max_regs }
