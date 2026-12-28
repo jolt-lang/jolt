@@ -159,6 +159,12 @@ test "jolt_vm_numeric_tower_and_arithmetic" {
     let neg_one = jolt.vm.value.JVal.fixnum(-1)
     let zero = jolt.vm.value.JVal.fixnum(0)
 
+    assert jolt.vm.ops.compare_vals(heap, min_long, max_long) == .Ok(-1)
+    assert jolt.vm.ops.compare_vals(heap, max_long, neg_one) == .Ok(1)
+    assert jolt.vm.ops.compare_vals(heap, min_long, min_long) == .Ok(0)
+    assert jolt.vm.ops.num_lt(heap, zero, max_long) == .Ok(true)
+    assert jolt.vm.ops.num_le(heap, max_long, min_long) == .Ok(false)
+
     assert jolt.vm.ops.add_checked(mut heap, max_long, one) == .Err("long overflow")
     assert jolt.vm.ops.inc_checked(mut heap, max_long) == .Err("long overflow")
     assert jolt.vm.ops.sub_checked(mut heap, min_long, one) == .Err("long overflow")
@@ -618,6 +624,13 @@ test "jolt_vm_sets_lists_queues_sorted_and_compare" {
     assert sents[2].0 == jolt.vm.value.JVal.fixnum(3)
 
     // Compare rules.
+    let lo_fix = jolt.vm.value.JVal.fixnum(jolt.vm.value.FIXNUM_MIN)
+    let hi_fix = jolt.vm.value.JVal.fixnum(jolt.vm.value.FIXNUM_MAX)
+    assert jolt.vm.ops.compare_vals(heap, lo_fix, hi_fix) == .Ok(-1)
+    assert jolt.vm.ops.compare_vals(heap, hi_fix, lo_fix) == .Ok(1)
+    assert jolt.vm.ops.compare_vals(heap, lo_fix, lo_fix) == .Ok(0)
+    assert jolt.vm.ops.num_lt(heap, lo_fix, hi_fix) == .Ok(true)
+    assert jolt.vm.ops.num_le(heap, hi_fix, lo_fix) == .Ok(false)
     assert jolt.vm.ops.compare_vals(heap, jolt.vm.value.JVal.nil(), jolt.vm.value.JVal.fixnum(0)) == .Ok(-1)
     assert jolt.vm.ops.compare_vals(heap, jolt.vm.value.JVal.false_val(), jolt.vm.value.JVal.true_val()) == .Ok(-1)
     let va = jolt.vm.ops.vec_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)])

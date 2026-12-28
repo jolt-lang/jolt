@@ -1653,6 +1653,13 @@ pub fn is_symbol_obj(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<u
 }
 
 priv fn exact_num_cmp(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<i32, str> {
+    // Compare signed integers directly, including boxed Long64 values.
+    // Subtraction would overflow for opposite endpoints of the domain.
+    if as_i64_exact(heap, a) is .Some(x) {
+        if as_i64_exact(heap, b) is .Some(y) {
+            return .Ok(if x < y { -1 } else if x > y { 1 } else { 0 })
+        }
+    }
     if get_bigdec_parts(heap, a).is_some() || get_bigdec_parts(heap, b).is_some() {
         let (ua, sa) = exact_as_bigdec(heap, a)?
         let (ub, sb) = exact_as_bigdec(heap, b)?
