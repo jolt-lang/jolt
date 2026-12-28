@@ -2404,6 +2404,8 @@ priv fn decode_one_heap_obj(tag: u8, sec: [u8], mut at: u64, slot_idx: u64) -> R
                 hierarchy_var
                 method_table
                 prefer_table
+                cache_map: jolt.vm.value.JVal.nil()
+                cache_hier: jolt.vm.value.JVal.nil()
                 version
             })))
         }
@@ -3425,6 +3427,8 @@ priv fn remap_one_heap_obj(
                 hierarchy_var: rh
                 method_table: rmt
                 prefer_table: rpt
+                cache_map: jolt.vm.value.JVal.nil()
+                cache_hier: jolt.vm.value.JVal.nil()
                 version: m.version
             })))
         }
@@ -3736,6 +3740,9 @@ priv fn thaw_vm_inner(
         mirror_gen: 2u64
         mirror_tracking: false
         dirty_objs: []
+        free_jval_vecs: []
+        free_pair_vecs: []
+        free_hamt_entry_vecs: []
     }
 
     let bounds = TableBounds {

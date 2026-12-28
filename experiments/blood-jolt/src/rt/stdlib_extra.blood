@@ -2763,6 +2763,8 @@ priv fn make_mm_closure(
         hierarchy_var: jolt.vm.value.JVal.var_id(rt.hierarchy_var_id)
         method_table: vm.heap.empty_map_val
         prefer_table: vm.heap.empty_map_val
+        cache_map: jolt.vm.value.JVal.nil()
+        cache_hier: jolt.vm.value.JVal.nil()
         version: 1
     })))
     vm.env.multimethods.push(mm_oid)
@@ -2789,7 +2791,7 @@ priv fn mm_add_direct(mut vm: jolt.vm.eval.Vm, mm_oid: u32, dval: jolt.vm.value.
     if info_opt is .Some((name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version)) {
         let mt = jolt.vm.ops.map_assoc(mut vm.heap, method_table, dval, fval).ok() ?? method_table
         vm.heap.objs[mu].obj = .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
-            name: move name, dispatch_fn, default_val, hierarchy_var, method_table: mt, prefer_table, version: version + 1
+            name: move name, dispatch_fn, default_val, hierarchy_var, method_table: mt, prefer_table, cache_map: jolt.vm.value.JVal.nil(), cache_hier: jolt.vm.value.JVal.nil(), version: version + 1
         }))
         vm.env.multimethod_version += 1
     }

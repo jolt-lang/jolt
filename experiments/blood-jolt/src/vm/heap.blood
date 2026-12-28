@@ -22,6 +22,7 @@ pub const ESCAPE_SPENT: u8 = 1
 pub const ESCAPE_EXPIRED: u8 = 2
 
 pub const GC_MIN_THRESHOLD: u64 = 256
+pub const MAX_RECYCLED_VECS: u64 = 4096
 
 // ============================================================================
 // Persistent 32-way Vector Trie Node Pool
@@ -110,6 +111,8 @@ pub struct MultimethodData {
     pub hierarchy_var: jolt.vm.value.JVal
     pub method_table: jolt.vm.value.JVal
     pub prefer_table: jolt.vm.value.JVal
+    pub cache_map: jolt.vm.value.JVal
+    pub cache_hier: jolt.vm.value.JVal
     pub version: u64
 }
 
@@ -383,6 +386,11 @@ pub struct Heap {
     pub mirror_gen: u64
     pub mirror_tracking: bool
     pub dirty_objs: Vec<u32>
+
+    // Bounded GC buffer recycling pools.
+    pub free_jval_vecs: Vec<Vec<jolt.vm.value.JVal>>
+    pub free_pair_vecs: Vec<Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)>>
+    pub free_hamt_entry_vecs: Vec<Vec<HamtEntry>>
 }
 
 pub fn Heap.new() -> Heap {
@@ -431,6 +439,9 @@ pub fn Heap.new() -> Heap {
         mirror_gen: 1u64
         mirror_tracking: false
         dirty_objs: []
+        free_jval_vecs: []
+        free_pair_vecs: []
+        free_hamt_entry_vecs: []
     }
     let nil_v = jolt.vm.value.JVal.nil()
     let empty_vec = alloc_obj(mut h, .Vector {
@@ -658,6 +669,37 @@ pub fn next_edit(mut heap: Heap) -> u64 {
     let id = heap.next_edit_id
     heap.next_edit_id += 1
     id
+}
+
+// ============================================================================
+// Bounded GC buffer recycling pool helpers
+// ============================================================================
+
+pub fn take_jval_vec(mut heap: Heap, cap: u64) -> Vec<jolt.vm.value.JVal> {
+    if !heap.free_jval_vecs.is_empty() {
+        let v = heap.free_jval_vecs.pop() catch { NotFound => Vec.with_capacity(cap) }
+        v.clear()
+        return move v
+    }
+    Vec.with_capacity(cap)
+}
+
+pub fn take_pair_vec(mut heap: Heap, cap: u64) -> Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> {
+    if !heap.free_pair_vecs.is_empty() {
+        let v = heap.free_pair_vecs.pop() catch { NotFound => Vec.with_capacity(cap) }
+        v.clear()
+        return move v
+    }
+    Vec.with_capacity(cap)
+}
+
+pub fn take_hamt_entry_vec(mut heap: Heap, cap: u64) -> Vec<HamtEntry> {
+    if !heap.free_hamt_entry_vecs.is_empty() {
+        let v = heap.free_hamt_entry_vecs.pop() catch { NotFound => Vec.with_capacity(cap) }
+        v.clear()
+        return move v
+    }
+    Vec.with_capacity(cap)
 }
 
 // ============================================================================

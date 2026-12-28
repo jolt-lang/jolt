@@ -5001,24 +5001,79 @@ priv fn mm_prefers(mut vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal, prefer_table:
     false
 }
 
+priv fn mm_cache_store(mut vm: jolt.vm.eval.Vm, mu: u64, dval: jolt.vm.value.JVal, resolved: jolt.vm.value.JVal, h: jolt.vm.value.JVal) {
+    let (cur_cm, cur_ch) = match vm.heap.objs[mu].obj {
+        .Multimethod(mb) => {
+            let m = mb.view()
+            (m.cache_map, m.cache_hier)
+        }
+        _ => return
+    }
+    let base_cm = if !cur_cm.is_nil() && cur_ch.word == h.word && jolt.vm.ops.map_count(vm.heap, cur_cm) < 1024u32 {
+        cur_cm
+    } else {
+        vm.heap.empty_map_val
+    }
+    let next_cm = jolt.vm.ops.map_assoc(mut vm.heap, base_cm, dval, resolved).ok() ?? base_cm
+    let old = std.mem.replace(mut vm.heap.objs[mu].obj, .Free)
+    vm.heap.objs[mu].obj = match move old {
+        .Multimethod(mb) => {
+            let m = mb.take()
+            .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+                name: move m.name
+                dispatch_fn: m.dispatch_fn
+                default_val: m.default_val
+                hierarchy_var: m.hierarchy_var
+                method_table: m.method_table
+                prefer_table: m.prefer_table
+                cache_map: next_cm
+                cache_hier: h
+                version: m.version
+            }))
+        }
+        other => move other
+    }
+}
+
 priv fn mm_resolve_method(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, mm_oid: u32, dval: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let mu = mm_oid.to_u64()
     if mu >= vm.heap.objs.len() || !vm.heap.objs[mu].alive {
         return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid multimethod"))
     }
-    let (name, default_val, hvar, method_table, prefer_table) = match vm.heap.objs[mu].obj {
+    let (default_val, hvar, method_table, prefer_table, cache_map, cache_hier) = match vm.heap.objs[mu].obj {
         .Multimethod(mb) => {
             let m = mb.view()
-            (m.name.clone(), m.default_val, m.hierarchy_var, m.method_table, m.prefer_table)
+            (m.default_val, m.hierarchy_var, m.method_table, m.prefer_table, m.cache_map, m.cache_hier)
         }
         _ => return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "not a multimethod"))
     }
-    let sentinel = jolt.vm.value.JVal.not_found()
-    let exact = jolt.vm.ops.map_get(vm.heap, method_table, dval, sentinel)
-    if exact.word != sentinel.word {
+    // Fast path 1: exact match in method_table (no name clone, no hierarchy lookup).
+    if jolt.vm.ops.map_get_opt(vm.heap, method_table, dval) is .Some(exact) {
         return .Ok(exact)
     }
-    let h = if hvar.is_var() { vm.env.vars[hvar.as_var_id().to_u64()].root } else { rt.hierarchy }
+    let h_raw = if hvar.is_var() {
+        vm.env.vars[hvar.as_var_id().to_u64()].root
+    } else if !hvar.is_nil() {
+        hvar
+    } else {
+        rt.hierarchy
+    }
+    let h = if h_raw.is_obj() {
+        let hu = h_raw.as_obj_id().to_u64()
+        if hu < vm.heap.objs.len() && vm.heap.objs[hu].alive {
+            match vm.heap.objs[hu].obj {
+                .Atom { val, .. } => val
+                _ => h_raw
+            }
+        } else { h_raw }
+    } else { h_raw }
+    // Fast path 2: hierarchy-keyed dispatch cache hit.
+    if !cache_map.is_nil() && cache_hier.word == h.word {
+        if jolt.vm.ops.map_get_opt(vm.heap, cache_map, dval) is .Some(cached) {
+            return .Ok(cached)
+        }
+    }
+    let sentinel = jolt.vm.value.JVal.not_found()
     let best_k = sentinel
     let best_v = sentinel
     let entries = jolt.vm.ops.map_entries_raw(vm.heap, method_table)
@@ -5039,18 +5094,21 @@ priv fn mm_resolve_method(mut vm: jolt.vm.eval.Vm, rt: RuntimeHost, mm_oid: u32,
                     best_k = p.0
                     best_v = p.1
                 } else if !mm_prefers(mut vm, h, prefer_table, best_k, p.0) && !b_isa_p {
+                    let name = match vm.heap.objs[mu].obj { .Multimethod(mb) => mb.view().name.clone(), _ => "" }
                     return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "Multiple methods in multimethod '$name' match dispatch value"))
                 }
             }
         }
     }
     if best_v.word != sentinel.word {
+        mm_cache_store(mut vm, mu, dval, best_v, h)
         return .Ok(best_v)
     }
-    let def_m = jolt.vm.ops.map_get(vm.heap, method_table, default_val, sentinel)
-    if def_m.word != sentinel.word {
+    if jolt.vm.ops.map_get_opt(vm.heap, method_table, default_val) is .Some(def_m) {
+        mm_cache_store(mut vm, mu, dval, def_m, h)
         return .Ok(def_m)
     }
+    let name = match vm.heap.objs[mu].obj { .Multimethod(mb) => mb.view().name.clone(), _ => "" }
     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "No method in multimethod '$name' for dispatch value"))
 }
 
@@ -6181,6 +6239,38 @@ pub fn dispatch_host(
         return dispatch_clojure_core(mut vm, mut rt, sub, args)
     }
     if tag == 1u8 {
+        let st_fast: u8 = {
+            let fv: view str = vm.host_fns[hu].name
+            if fv == "__st/assoc" { 1u8 }
+            else if fv == "__st/dissoc" { 2u8 }
+            else if fv == "__st/conj" { 3u8 }
+            else { 0u8 }
+        }
+        if st_fast == 1u8 && args.len() >= 3 && ((args.len() - 1) & 1) == 0 {
+            let is_native_map = args[0].is_nil() || (args[0].is_obj() && {
+                let u = args[0].as_obj_id().to_u64()
+                u < vm.heap.objs.len() && vm.heap.objs[u].alive && (vm.heap.objs[u].obj is .ArrayMap { .. } | .HashMap { .. })
+            })
+            if is_native_map {
+                return map_str_err(mut vm, jolt.vm.ops.map_assoc_multi(mut vm.heap, args[0], args[1..args.len()]))
+            }
+        }
+        if st_fast == 2u8 && args.len() >= 2 {
+            if args[0].is_nil() { return .Ok(args[0]) }
+            let is_native_map = args[0].is_obj() && {
+                let u = args[0].as_obj_id().to_u64()
+                u < vm.heap.objs.len() && vm.heap.objs[u].alive && (vm.heap.objs[u].obj is .ArrayMap { .. } | .HashMap { .. })
+            }
+            if is_native_map {
+                return map_str_err(mut vm, jolt.vm.ops.map_dissoc_multi(mut vm.heap, args[0], args[1..args.len()]))
+            }
+        }
+        if st_fast == 3u8 && args.len() >= 2 && args[0].is_obj() {
+            let u = args[0].as_obj_id().to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive && (vm.heap.objs[u].obj is .Vector { .. }) {
+                return map_str_err(mut vm, jolt.vm.ops.vec_conj_multi(mut vm.heap, args[0], args[1..args.len()]))
+            }
+        }
         let sub = {
             let fv: view str = vm.host_fns[hu].name
             let s: view str = fv[5..fv.len()]
@@ -10178,6 +10268,8 @@ priv fn dispatch_clojure_core(
             hierarchy_var: jolt.vm.value.JVal.var_id(rt.hierarchy_var_id)
             method_table: vm.heap.empty_map_val
             prefer_table: vm.heap.empty_map_val
+            cache_map: nil_v
+            cache_hier: nil_v
             version: 1
         })))
         vm.env.multimethods.push(mm_oid)
@@ -10201,7 +10293,7 @@ priv fn dispatch_clojure_core(
                 let m = mb.take()
                 let nmt = jolt.vm.ops.map_assoc(mut vm.heap, m.method_table, args[1], args[2]).ok() ?? m.method_table
                 .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
-                    name: move m.name, dispatch_fn: m.dispatch_fn, default_val: m.default_val, hierarchy_var: m.hierarchy_var, method_table: nmt, prefer_table: m.prefer_table, version: m.version + 1
+                    name: move m.name, dispatch_fn: m.dispatch_fn, default_val: m.default_val, hierarchy_var: m.hierarchy_var, method_table: nmt, prefer_table: m.prefer_table, cache_map: nil_v, cache_hier: nil_v, version: m.version + 1
                 }))
             }
             other => move other
@@ -10238,7 +10330,7 @@ priv fn dispatch_clojure_core(
                 let m = mb.take()
                 let nmt = jolt.vm.ops.map_dissoc(mut vm.heap, m.method_table, args[1]).ok() ?? m.method_table
                 .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
-                    name: move m.name, dispatch_fn: m.dispatch_fn, default_val: m.default_val, hierarchy_var: m.hierarchy_var, method_table: nmt, prefer_table: m.prefer_table, version: m.version + 1
+                    name: move m.name, dispatch_fn: m.dispatch_fn, default_val: m.default_val, hierarchy_var: m.hierarchy_var, method_table: nmt, prefer_table: m.prefer_table, cache_map: nil_v, cache_hier: nil_v, version: m.version + 1
                 }))
             }
             other => move other
@@ -10255,7 +10347,7 @@ priv fn dispatch_clojure_core(
                 let m = mb.take()
                 let npt = hier_set_add(mut vm, m.prefer_table, args[1], args[2])
                 .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
-                    name: move m.name, dispatch_fn: m.dispatch_fn, default_val: m.default_val, hierarchy_var: m.hierarchy_var, method_table: m.method_table, prefer_table: npt, version: m.version + 1
+                    name: move m.name, dispatch_fn: m.dispatch_fn, default_val: m.default_val, hierarchy_var: m.hierarchy_var, method_table: m.method_table, prefer_table: npt, cache_map: nil_v, cache_hier: nil_v, version: m.version + 1
                 }))
             }
             other => move other
@@ -12181,6 +12273,8 @@ pub fn install_core_runtime(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
             hierarchy_var: jolt.vm.value.JVal.var_id(rt.hierarchy_var_id)
             method_table: vm.heap.empty_map_val
             prefer_table: vm.heap.empty_map_val
+            cache_map: jolt.vm.value.JVal.nil()
+            cache_hier: jolt.vm.value.JVal.nil()
             version: 1
         })))
         vm.env.multimethods.push(pm_oid)
@@ -12498,6 +12592,11 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "jolt.comp/make-error", "jolt.comp/meta", "jolt.comp/with-meta",
         "jolt.comp/def-meta!", "jolt.comp/var-macro-set!",
         "jolt.comp/var-dyn-set!", "jolt.comp/var-priv-set!",
+        "jolt.comp/assoc-multi", "jolt.comp/dissoc-multi",
+        "jolt.comp/assoc-when", "jolt.comp/dissoc-when",
+        "jolt.comp/edit-chain-safe?", "jolt.comp/edit-slot-safe?",
+        "jolt.comp/edit-key-safe?", "jolt.comp/edit-fresh", "jolt.comp/edit-get",
+        "jolt.comp/core-var-root-eq?",
         "jolt.interop/new-instance", "jolt.interop/invoke-static",
         "jolt.interop/invoke-method", "jolt.interop/is-builtin-type",
         "jolt.interop/resolve-class"

@@ -287,6 +287,8 @@ test "jolt_vm_image_full_round_trip_populated_vm" {
         hierarchy_var: nil_v
         method_table: jolt.vm.ops.map_empty(vm.heap)
         prefer_table: jolt.vm.ops.map_empty(vm.heap)
+        cache_map: nil_v
+        cache_hier: nil_v
         version: 3
     })))
     vm.env.multimethods.push(mm_obj_id)
@@ -1250,6 +1252,8 @@ test "jolt_vm_image_holes_reused_gens_and_64b_variants" {
         hierarchy_var: nil_v
         method_table: vm.heap.empty_map_val
         prefer_table: vm.heap.empty_map_val
+        cache_map: nil_v
+        cache_hier: nil_v
         version: 7u64
     })))
     vm.env.multimethods.push(mm_id)
