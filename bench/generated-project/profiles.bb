@@ -2,11 +2,10 @@
 (ns generated-project.profiles
   "Colorado-hunt-code-style composable workload profiles for Jolt (Blood vs. Chez).
 
-  Adapted from light-cljs's 7-axis hunt codes with an optional 8th Jolt-runtime axis:
-    M<0-3> D<0-3> B<0-3> P<0-3> U<0-3> G<0-3> R<0-3> [J<0-3>]
-  Example: M2D2B2P2U3G2R3 (J defaults to 0 = pure Clojure) or M1D1B1P1U1G1R1J2.
-  Partial codes like M0D3P0U3 or J3 override those segments over the calibrated
-  baseline M1D1B1P1U1G1R1J0 (or over --preset NAME when both are supplied).
+  Hunt codes contain level 0..3 pairs in the order M D B P U G R J T C S F E V.
+  Partial codes override the preset or the calibrated baseline. Omitted
+  T/C/S/F/E/V axes retain the original generator's mix. An explicit zero
+  selects the restrictive level, so it must survive a format/parse round trip.
 
   Axes M..R are calibrated from AST scans of 6 real Clojure/CLJS codebases
   (Penpot 194k LOC, ClojureScript 41.6k LOC, SCI 13.9k LOC, Malli+Reitit 9.7k LOC,
@@ -14,82 +13,137 @@
   ~/.m2 + ~/.gitlibs census (226.7k SLOC, 1,152 files)."
   (:require [clojure.string :as str]))
 
-(def axis-order [:M :D :B :P :U :G :R :J])
+(def axis-order [:M :D :B :P :U :G :R :J :T :C :S :F :E :V])
+(def extension-axes (subvec axis-order 8))
 (def core-axes [:M :D :B :P :U :G :R])
 
 (def axis-meta
   {:M {:name "Macros"
-       :levels {0 {:label "Macro Hater"
+       :levels {0 {:label "Macro Luddite"
                    :desc "0 custom defmacros, 0 macro namespaces (reitit-core, bb-cli, honeysql)"}
-                1 {:label "Macro Light"
+                1 {:label "Macro Enjoyer"
                    :desc "1 macro ns / 16 workers, ~8 custom calls/1k LOC (ecosystem median)"}
-                2 {:label "Macro Respecter"
+                2 {:label "Macro Apologist"
                    :desc "1 macro ns / 6 workers, ~45 custom calls/1k + cond+/unroll macros (Penpot, DataScript)"}
-                3 {:label "Macro Maxxer"
+                3 {:label "Homoiconicity Fundamentalist"
                    :desc "Shared macro hub + local macro ns / 4 workers, ~120 calls/1k + recursive/arity-unrolling macros (SCI, persistent-sorted-set, encore)"}}}
    :D {:name "Data Literals"
-       :levels {0 {:label "Data Literal Vegan"
+       :levels {0 {:label "Data Vegan"
                    :desc "Minimal map/vec/set literals; scalars, locals & record fields (cljs-bean, persistent-sorted-set, promesa)"}
-                1 {:label "Balanced Literals"
+                1 {:label "EDN Microdoser"
                    :desc "~40 maps/1k (97% <=8 keys array-maps), shallow depth 1-2 (ecosystem median)"}
-                2 {:label "Data Respecter"
+                2 {:label "Hiccup Sommelier"
                    :desc "~90 maps/1k + ~125 vecs/1k incl. depth 3-5 Hiccup/schema trees & 20-key const tables (Penpot, Malli)"}
-                3 {:label "Data Literal Maxxer"
+                3 {:label "EDN Prepper"
                    :desc "~130 maps/1k, depth 4-6 nested trees, dynamic >8-key hash-maps & giant 160-key nested ^:const tables (Portal, SCI, zprint)"}}}
-   :B {:name "Behavior (Compute vs. Business Logic)"
+   :B {:name "Behavior"
        :levels {0 {:label "Compute Maxxer"
                    :desc "Dense loop/recur, bitops, arithmetic, transients & mutable deftype accumulators (core.rrb-vector, cljs.core)"}
-                1 {:label "Balanced Mix"
+                1 {:label "Balanced Enjoyer"
                    :desc "Calibrated blend of collection transforms, map ops, arithmetic & branching (DataScript, overall median)"}
-                2 {:label "Business Logic"
+                2 {:label "Map Connoisseur"
                    :desc "Heavy assoc/update/cond-> map pipelines, keyword-as-fn (:k m), :keys destructuring & closures (Penpot, Malli)"}
-                3 {:label "Business Logic Maxxer"
+                3 {:label "Biz-Logic Sicko"
                    :desc "Extreme map-edit chains, sibling assoc-in prefix tries, (:k m) & :keys destructuring, near-zero compute (orchard, maestro, meander)"}}}
-   :P {:name "Protocols & Types (defprotocol / defrecord / deftype / reify)"
-       :levels {0 {:label "Protocol Hater"
+   :P {:name "Protocols & Types"
+       :levels {0 {:label "Protocol Teetotaler"
                    :desc "0 protocols, 0 records, 0 deftypes, 0 reify, 0 extend-*; plain defns & anonymous closures (re-frame app, honeysql, zprint)"}
-                1 {:label "Protocols Light"
+                1 {:label "Record Dabbler"
                    :desc "1-2 protocols & records per worker, occasional mutable deftype & extend-protocol (ecosystem median)"}
-                2 {:label "Protocol Respecter"
+                2 {:label "Protocol Evangelist"
                    :desc "Dense protocols, multi-protocol records, mutable deftypes, reify/delay & ~20% multi-arity defns (Malli, Reitit, Penpot)"}
-                3 {:label "Protocol & Type Maxxer"
+                3 {:label "Protocol Zealot"
                    :desc "Mega-protocol records (3-5 protos each), 2 mutable deftypes/worker, heavy reify, extend-protocol, satisfies? & multi-arity/variadic (core.logic, DataScript)"}}}
-   :U {:name "Multimethods (defmulti / defmethod / derive)"
+   :U {:name "Multimethods"
        :levels {0 {:label "Defmethod Hater"
                    :desc "0 defmulti, 0 defmethod, 0 derive/isa? (DataScript, cljs.core, Reagent, re-frame app)"}
-                1 {:label "Multimethods Light"
+                1 {:label "Dispatch Microdoser"
                    :desc "Occasional per-worker defmulti (~55% of workers, 2-4 defmethod arms + light derive)"}
-                2 {:label "Defmethod Respecter"
+                2 {:label "Defmethod Truther"
                    :desc "Every worker defines & extends defmultis with cross-ns defmethods and derive hierarchies (cljs.compiler)"}
-                3 {:label "Defmethod Maxxer"
+                3 {:label "Multimethod Absolutist"
                    :desc "Mega-fanout shared hub defmulti visitors accumulating 30-150+ defmethod arms across workers + deep derive trees (Malli accept visitors, Penpot)"}}}
-   :G {:name "Graph & File-Size Topology"
-       :levels {0 {:label "Flat Leaf Grid"
+   :G {:name "Graph Topology"
+       :levels {0 {:label "Extract-File Sicko"
                    :desc "Shallow depth <=2, 0-1 deps/worker, uniform file sizes"}
-                1 {:label "Layered DAG"
+                1 {:label "F2 Enjoyer"
                    :desc "Depth ~6-10, 2-4 deps/worker, mild 0.6x-1.6x file-size spread (Malli, Reitit, DataScript)"}
-                2 {:label "Heavy-Tail Hub-and-Spoke"
+                2 {:label "utils Hoarder"
                    :desc "Power-law file sizes (p50 small, p90 4x), central hubs (fan-in 50-60%), deep spine 15-25+ (Penpot, SCI)"}
-                3 {:label "Monolith + Wide Facade"
+                3 {:label "Ctrl-F Maximalist"
                    :desc "Giant 3x-6x core monolith namespaces (fan-in 60-80%) + wide barrel facades (cljs.core, malli.core)"}}}
-   :R {:name "Reload, AOT Cache & State Stress"
-       :levels {0 {:label "Static Pure Batch"
+   :R {:name "Reload & Cache"
+       :levels {0 {:label "State Sober"
                    :desc "Minimal state, pure batch load/run, no reload-plan.edn"}
-                1 {:label "Standard Interactive"
+                1 {:label "Reload Dabbler"
                    :desc "Light defonce/atom state + 5-step reload-plan.edn (leaf, mid, hub)"}
-                2 {:label "Stateful Reactive"
+                2 {:label "Reload Spiraler"
                    :desc "defonce registries, atom/watch/volatile + 10-step reload-plan.edn"}
-                3 {:label "Extensive Reload Maxxer"
+                3 {:label "Reload Doomer"
                    :desc "Full AOT-cache & :reload torture: defonce + boot guard + 20-step multi-tier reload-plan.edn"}}}
-   :J {:name "Jolt Runtime & Host Shims (fibers / continuations / JVM / bb.fs)"
-       :levels {0 {:label "Pure Portable Clojure"
+   :J {:name "Jolt Runtime & Shims"
+       :levels {0 {:label "Jolt Luddite"
                    :desc "0 Jolt-only fiber/continuation/JVM/bb.fs host calls (portable Clojure core only)"}
-                1 {:label "Jolt + JVM Light"
+                1 {:label "Shim Microdoser"
                    :desc "Light mix of Jolt fibers, continuations, JVM shims & babashka.fs (2-3 calls/worker)"}
-                2 {:label "Fiber & Continuation Focus"
+                2 {:label "Fiber-pilled"
                    :desc "Heavy jolt.fibers, channels, binding conveyance, one-shot escape & multi-shot call/cc"}
-                3 {:label "Jolt Runtime Maxxer"
-                   :desc "Dense mix of all 6 Jolt fiber/continuation ops + all JVM shims (ByteBuffer/CRC32/ArrayDeque/Time) & bb.fs"}}}})
+                3 {:label "Runtime Maximalist"
+                   :desc "Dense mix of all 6 Jolt fiber/continuation ops + all JVM shims (ByteBuffer/CRC32/ArrayDeque/Time) & bb.fs"}}}
+   :T {:name "Transducers & Laziness"
+       :levels {0 {:label "Eager Purist"
+                   :desc "Eager loops and vector operations, no lazy sequences or transducers"}
+                1 {:label "Lazy Dabbler"
+                   :desc "Short lazy map/filter chains"}
+                2 {:label "Chunked-Seq Apologist"
+                   :desc "Chunked traversal, for, mapcat, unfold and running reductions"}
+                3 {:label "Transducer Evangelist"
+                   :desc "Composed eduction, into and transduce with stateful steps and early termination"}}}
+   :C {:name "Concurrency & core.async"
+       :levels {0 {:label "Single-Thread Sober"
+                   :desc "No atoms, channels or fibers, including in reload state and Jolt helpers"}
+                1 {:label "Atom Microdoser"
+                   :desc "Local atoms, volatiles and delays"}
+                2 {:label "core.async Enjoyer"
+                   :desc "Buffered channel fan-out and fan-in with blocking operations"}
+                3 {:label "CSP Sicko"
+                   :desc "Fiber swarms, go, alts! and order-independent reductions"}}}
+   :S {:name "Strings, Regex & Parsing"
+       :levels {0 {:label "Regex Teetotaler"
+                   :desc "Numbers and static keywords in place of generated string operations"}
+                1 {:label "str/join Enjoyer"
+                   :desc "Basic string assembly, join and slicing"}
+                2 {:label "Regex Connoisseur"
+                   :desc "Regex search, matching, splitting and keyword construction"}
+                3 {:label "Parser Prepper"
+                   :desc "Round-trip EDN, build strings and scan dynamic patterns"}}}
+   :F {:name "Higher-Order & Call-Shape"
+       :levels {0 {:label "Direct-Call Luddite"
+                   :desc "Fixed-arity direct calls"}
+                1 {:label "Lambda Enjoyer"
+                   :desc "Occasional lambdas and keyword lookup"}
+                2 {:label "Point-Free Apologist"
+                   :desc "Composition, partial application, juxt, apply and variadic calls"}
+                3 {:label "Closure-Factory Sicko"
+                   :desc "Curried factories, memoization, local recursion and callable collections"}}}
+   :E {:name "Exceptions & Dynamic Scope"
+       :levels {0 {:label "Happy-Path Purist"
+                   :desc "No try/catch or dynamic binding"}
+                1 {:label "Boundary Catcher"
+                   :desc "Occasional boundary catches"}
+                2 {:label "ex-info Connoisseur"
+                   :desc "Exception data, dynamic bindings and finally cleanup"}
+                3 {:label "Stack-Unwind Doomer"
+                   :desc "Nested unwinding, including inside fibers when enabled"}}}
+   :V {:name "Validation & Spec/Schema"
+       :levels {0 {:label "Trust-Me-Bro Purist"
+                   :desc "No validation of worker inputs"}
+                1 {:label ":pre/:post Microdoser"
+                   :desc "Function preconditions and postconditions"}
+                2 {:label "Schema Respecter"
+                   :desc "Recursive validation of nested maps and vectors"}
+                3 {:label "Spec Zealot"
+                   :desc "Schema-driven coercion and structured error trees with paths"}}}})
 
 (def baseline-code {:M 1 :D 1 :B 1 :P 1 :U 1 :G 1 :R 1 :J 0})
 
@@ -112,12 +166,22 @@
                           :desc "Semantic mutation stream: balanced macros/data/protocols/defmethods + 20 semantic, burst, revert & error-recovery edits"}
    "jolt-fibers"         {:code "M1D1B1P1U1G1R1J2" :desc "Calibrated baseline + heavy Jolt fibers, channels, binding conveyance, one-shot escape & multi-shot call/cc"}
    "jolt-runtime-maxxer" {:code "M1D1B0P2U1G2R1J3" :desc "Compute + protocols + dense Jolt fibers, continuations, JVM shims (ByteBuffer/CRC32/ArrayDeque/Time) & bb.fs"}
-   "jolt-full"           {:code "M2D2B2P2U2G2R2J1" :desc "Full-spectrum Jolt application mixing macros, data trees, business logic, protocols, multimethods, fibers & JVM shims"}})
+   "jolt-full"           {:code "M2D2B2P2U2G2R2J1" :desc "Full-spectrum Jolt application mixing macros, data trees, business logic, protocols, multimethods, fibers & JVM shims"}
+   "transducer-evangelist"  {:code "T3F2B1" :desc "Stateful transducers and higher-order calls"}
+   "chunked-seq-apologist"  {:code "T2D2F1" :desc "Deep lazy pipelines over nested data"}
+   "csp-sicko"              {:code "C3J2E2" :desc "Channel fan-in with fibers and exception boundaries"}
+   "parser-prepper"         {:code "S3D3T2" :desc "EDN round trips, regex parsing and lazy sequences"}
+   "point-free-apologist"   {:code "F3T3P0U0" :desc "Curried factories and transducers without protocols or multimethods"}
+   "spec-zealot"            {:code "V3D3E2B2" :desc "Recursive input coercion, explanations and dynamic scope"}
+   "happy-path-bare-metal"  {:code "M0D0B0P0U0G0R0J0T0C0S0F0E0V0" :desc "All axes at zero, eager numeric loops and direct calls"}
+   "the-unspeakable"        {:code "M3D3B3P3U3G3R3J3T3C3S3F3E3V3" :desc "All fourteen axes at maximum intensity"}})
 
 (defn format-code [segments]
-  (let [j (get segments :J 0)
-        ks (if (pos? j) axis-order core-axes)]
-    (apply str (for [k ks] (str (name k) (get segments k (if (= k :J) 0 1)))))))
+  (let [extensions (filterv #(contains? segments %) extension-axes)
+        axes (cond-> core-axes
+               (or (seq extensions) (pos? (:J segments 0))) (conj :J)
+               (seq extensions) (into extensions))]
+    (apply str (for [k axes] (str (name k) (get segments k (baseline-code k)))))))
 
 (defn parse-code
   "Parse a Colorado-style hunt code string (e.g. \"M2D3B2P2U3G2R3\",
@@ -130,7 +194,7 @@
    (let [cleaned (-> s str/trim str/upper-case (str/replace #"[-_\s]+" ""))]
      (when (or (odd? (count cleaned)) (empty? cleaned))
        (throw (ex-info (str "Invalid hunt code " (pr-str s)
-                            ": expected pairs of [MDBPUGRJ][0-3], e.g. M2D3B2P2U3G2R3 or M0D3J2")
+                            ": expected pairs of [MDBPUGRJTCSFEV][0-3], e.g. M2D3B2P2U3G2R3 or M0D3J2")
                        {:code s})))
      (loop [pairs (partition 2 cleaned) seen #{} acc (merge baseline-code base)]
        (if-let [[ch dg] (first pairs)]
@@ -138,7 +202,7 @@
                lvl (- (int dg) (int \0))]
            (when-not (contains? axis-meta axis)
              (throw (ex-info (str "Unknown axis " ch " in hunt code " (pr-str s)
-                                  "; valid axes are M, D, B, P, U, G, R, J")
+                                  "; valid axes are " (str/join ", " (map name axis-order)))
                              {:code s :axis ch})))
            (when-not (<= 0 lvl 3)
              (throw (ex-info (str "Invalid level " dg " for axis " (name axis) " in " (pr-str s)
@@ -164,6 +228,7 @@
     (cond-> {:code (format-code segs)
              :preset (when preset (str/lower-case preset))
              :segments segs
+             :extensions (select-keys segs extension-axes)
              :macro {:level (:M segs)
                      :enabled? (pos? (:M segs))
                      :hub? (= 3 (:M segs))
@@ -229,6 +294,9 @@
       (:watch-steps preset-spec) (assoc :default-watch-steps (:watch-steps preset-spec))
       (:watch-errors preset-spec) (assoc :default-watch-errors (:watch-errors preset-spec)))))
 
+(def expanded-presets
+  (filterv #(seq (:extensions (resolve-profile {:preset %}))) (sort (keys presets))))
+
 (defn describe-profile [profile]
   (let [segs (:segments profile)]
     (str (:code profile)
@@ -236,7 +304,8 @@
          " — "
          (str/join ", "
                    (for [k axis-order
-                         :when (or (not= k :J) (pos? (segs :J 0)))]
+                         :when (and (contains? segs k)
+                                    (or (not= k :J) (pos? (:J segs)) (seq (:extensions profile))))]
                      (str (name k) (segs k) "=" (get-in axis-meta [k :levels (segs k) :label])))))))
 
 (defn codes-help []
@@ -245,8 +314,9 @@
    (concat
     ["Colorado-style Workload Hunt Codes (--code / --preset)"
      "======================================================"
-     "Format: M<0-3>D<0-3>B<0-3>P<0-3>U<0-3>G<0-3>R<0-3>[J<0-3>] (hyphens optional)."
-     "Partial codes (e.g. --code M0D3P0U3 or --code J2) override those segments over"
+     "Each letter M D B P U G R J T C S F E V takes a level from 0 to 3. Hyphens are optional."
+     "Omitting T, C, S, F, E or V keeps the legacy mix. Use an explicit 0 to restrict it."
+     "Partial codes (e.g. --code M0D3P0U3 or --code T3C3) override those segments over"
      "baseline M1D1B1P1U1G1R1J0 (or over --preset NAME when both are supplied)."
      ""
      "Axes:"]
@@ -258,9 +328,10 @@
             axis-order)
     ["" "Named Presets (--preset NAME):"]
     (for [[nm {:keys [code desc]}] (sort-by key presets)]
-      (format "  %-20s %-18s %s" nm code desc))
+      (format "  %-23s %-28s %s" nm code desc))
     ["" "Examples:"
      "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --preset spa-penpot"
      "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --code M0D3B3P0U0G1R2"
-     "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --preset jolt-fibers"
+     "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --code T3-C3"
+     "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --preset the-unspeakable"
      "  bb bench/generated-project/generate.bb /tmp/w --lines 20k --preset spa-penpot --code M0U0J2"])))

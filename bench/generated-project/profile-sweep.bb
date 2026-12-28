@@ -53,7 +53,7 @@
   --warmup N           Warmup runs inside each cold process before timing (default 2)
   --iters N            Iterations per timed warm execution batch (default 10)
   --pipe-iters N       Iterations per standalone pipelines timing batch (default 5)
-  --presets A,B,...    Comma-separated presets (default: 16 core + Jolt presets)
+  --presets A,B,...    Comma-separated names or expanded for all 8 new presets (default: original 16)
   --codes C1,C2,...    Comma-separated custom hunt codes (e.g. M3D3,P3U3J2)
   --reload             Also benchmark incremental JOLT_AOT_CACHE reload tiers
   --timeout SEC        Per-process timeout in seconds (default 180)
@@ -92,7 +92,11 @@
         "--warmup" (recur (rest more) (assoc opts :warmup (parse-long (first more))))
         "--iters" (recur (rest more) (assoc opts :iters (parse-long (first more))))
         "--pipe-iters" (recur (rest more) (assoc opts :pipe-iters (parse-long (first more))))
-        "--presets" (recur (rest more) (assoc opts :presets (vec (remove str/blank? (str/split (first more) #",")))))
+        "--presets" (let [selection (first more)]
+                      (recur (rest more) (assoc opts :presets
+                                                (if (= selection "expanded")
+                                                  prof/expanded-presets
+                                                  (vec (remove str/blank? (str/split selection #",")))))))
         "--codes" (recur (rest more) (update opts :codes into (remove str/blank? (str/split (first more) #","))))
         "--reload" (recur more (assoc opts :reload true))
         "--timeout" (recur (rest more) (assoc opts :timeout (parse-long (first more))))

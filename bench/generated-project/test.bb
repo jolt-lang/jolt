@@ -118,6 +118,27 @@
     (assert! (= "M2D2B2P2U3G2R3" (:code (prof/resolve-profile {:preset "spa-penpot"}))) "preset")
     (assert! (= "M0D2B2P2U0G2R3J2" (:code (prof/resolve-profile {:preset "spa-penpot" :code "M0U0J2"}))) "override")
     (assert! (= "M1D1B1P1U1G1R1J2" (:code (prof/resolve-profile {:preset "jolt-fibers"}))) "jolt preset")
+    (assert! (= [:M :D :B :P :U :G :R :J :T :C :S :F :E :V] prof/axis-order)
+             "canonical segment order")
+    (assert! (= (set prof/axis-order) (set (keys prof/axis-meta))) "axis inventory")
+    (assert! (= 26 (count prof/presets)) "preset inventory")
+    (assert! (= 8 (count prof/expanded-presets)) "expanded sweep")
+    (assert! (empty? (:extensions (prof/resolve-profile {:preset "calibrated"}))) "implicit mix")
+    (assert! (= {:T 3 :C 3} (:extensions (prof/resolve-profile {:code "c3-t3"}))) "partial override")
+    (assert! (= {:T 0 :F 2 :E 1}
+                (:extensions (prof/resolve-profile {:preset "transducer-evangelist" :code "E1-T0"})))
+             "explicit zero overrides preset")
+    (doseq [level (range 4)]
+      (let [pairs (map #(str (name %) level) prof/axis-order)
+            segs (prof/parse-code (str/join "-" (reverse pairs)))]
+        (assert! (= (apply str pairs) (prof/format-code segs)) "canonical 14-axis code")
+        (assert! (every? #(seq (get-in prof/axis-meta [% :levels level :label])) prof/axis-order)
+                 "missing level label")))
+    (doseq [[preset {:keys [code]}] prof/presets]
+      (assert! (= (prof/parse-code code) (prof/parse-code (:code (prof/resolve-profile {:preset preset}))))
+               (str "preset round trip " preset)))
+    (doseq [bad ["T1-T2" "C9" "F3E" "V-" "X3" "S0S1"]]
+      (assert! (try (prof/parse-code bad) false (catch Exception _ true)) (str "reject invalid code " bad)))
     (assert! (try (prof/parse-code "Z1") false (catch Exception _ true)) "reject invalid axis")
     (assert! (try (prof/parse-code "M4") false (catch Exception _ true)) "reject invalid level")
 
@@ -130,7 +151,7 @@
         (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d2) "--seed" "42" "--lines" "3k" "--preset" "dsl-malli")
         (assert! (= (tree-hashes d1) (tree-hashes d2)) "determinism mismatch"))
 
-      (println "3. Testing generation, syntax & oracle across all 18 presets...")
+      (println (format "3. Testing generation, syntax & oracle across all %d presets..." (count prof/presets)))
       (doseq [preset (sort (keys prof/presets))]
         (let [d (fs/path tmp (str "preset-" preset))]
           (sh-ok "bb" (str (fs/path kit "generate.bb")) (str d) "--seed" "42" "--lines" "2k" "--preset" preset)

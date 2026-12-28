@@ -26,12 +26,12 @@
   --lines N              Approximate nonblank code lines, e.g. 5k, 20k, 50k, 200k (default 20k)
   --namespace-lines N    Target nonblank lines per worker namespace (default 400, min 200)
   --preset NAME          Calibrated workload preset (see --list-codes; default calibrated)
-  --code CODE            Colorado-style hunt code, e.g. M2D3B2P2U3G2R3 or partial M0D3J2
+  --code CODE            Colorado-style hunt code, e.g. M2D3B2P2U3G2R3 or partial T3C3
   --watch-steps N        Generate watch-stream.edn with N semantic mutation steps + oracle checksums
   --watch-seed N         Seed for watch-stream.edn (defaults to --seed)
   --watch-errors         Inject syntax errors + recovery into watch-stream.edn
   --no-pipelines         Omit workload.pipelines (large collection/transducer kernels)
-  --list-codes           Print the full 8-axis hunt-code matrix and all named presets
+  --list-codes           Print the full 14-axis hunt-code matrix and all named presets
   --help                 Show this help")
 
 (defn size-number [s]
