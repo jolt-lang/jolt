@@ -1677,6 +1677,95 @@ test "jolt_rt_core_distinct_vector_lazy_batches" {
         "[false 1 false false [1 2 3 3] [1 1 2 3 3] 1 false [nil false :x 1 1.0 [1]] [1 2 3 4] [1 2 [1]] true]")
 }
 
+test "jolt_rt_core_lazy_partition_windows" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [calls (atom 0)
+          xs (partition-all 8 (take 66 (drop 0 (mapcat (fn [x] (swap! calls inc) [x]) (range 100)))))
+          shared (mapcat identity (repeat 6 [1 2]))
+          from-local (let [mapcat (fn [_ _] shared)]
+                       (fn [] (partition-all 3 (take 4 (mapcat inc [])))))
+          final-source (mapcat identity (repeat 4 [:end]))
+          parts (partition-all 5 (mapcat identity [[nil] [] [1] [2] final-source]))]
+      [(realized? xs) @calls (nth xs 2) @calls (nth xs 3) @calls
+       (last xs) @calls (list? (first xs)) (chunked-seq? (seq xs))
+       (realized? shared) (vec (from-local)) (realized? shared)
+       (realized? (nthrest shared 3)) (realized? (nthrest shared 4))
+       (first parts) (realized? (rest final-source)) (realized? (nthrest final-source 2))
+       (vec (partition-all 3 2 (range 6))) (vec (partition-all 2 (rseq [1 2 3])))
+       (vec (partition-all 3 (take 5 (mapcat vector (iterate inc 0)))))
+       (vec (partition-all 2 (concat [1] [2] [3] [4] [] [5])))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[false 32 (16 17 18 19 20 21 22 23) 32 (24 25 26 27 28 29 30 31) 64 (64 65) 96 true false false [(1 2 1) (2)] true true false (nil 1 2 :end :end) true false [(0 1 2) (2 3 4) (4 5)] [(3 2) (1)] [(0 1 2) (3 4)] [(1 2) (3 4) (5)]]")
+}
+
+test "jolt_rt_core_lazy_partition_resume_and_retry" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [cc (jolt.scheme/proc "call/cc")
+          saved (atom nil)
+          passes (atom 0)
+          xs (partition-all 7 (take 20 (mapcat (fn [x] [(if (= 6 x) (cc (fn [k] (reset! saved k) x)) x)])
+                                              (iterate inc 0))))
+          part (first xs)
+          _ (when (< @passes 2) (swap! passes inc) (@saved (+ 100 @passes)))
+          attempts (atom 0)
+          tail (lazy-seq (if (= 1 (swap! attempts inc)) (throw (ex-info "retry" {})) [4 5]))
+          ys (partition-all 4 (take 9 (cons 1 (cons 2 (cons 3 tail)))))]
+      [part (first xs) (second xs) @passes
+       (try (first ys) (catch Exception e :threw))
+       (with-redefs [take (fn [_ _] [:new])] (first ys)) @attempts (vec ys)])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[(0 1 2 3 4 5 6) (0 1 2 3 4 5 6) (7 8 9 10 11 12 13) 2 :threw (1 2 3 4) 2 [(1 2 3 4) (:new)]]")
+}
+
+test "jolt_rt_core_lazy_partition_replayed_suffix" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [k (atom nil) calls (atom 0) passes (atom 0) cc (jolt.scheme/proc "call/cc") orig take
+          src (cons 0 (cons 1 (lazy-seq (cc (fn [c] (reset! k c) nil)) [2 3 4 5 6])))
+          ys (partition-all 6 (take 6 src))
+          part (first ys)
+          _ (when (zero? @passes)
+              (swap! passes inc)
+              (alter-var-root #'take (fn [_] (fn [n x] (swap! calls inc) (orig n x))))
+              (@k nil))]
+      (alter-var-root #'take (fn [_] orig))
+      [part @calls @passes])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[(0 1 2 3 4 5) 1 1]")
+}
+
+test "jolt_rt_core_lazy_partition_aliases" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [source (nthrest (mapcat (fn [x] [x (- x)]) (range 80)) 4)
+          bounded (take 27 source)
+          batches (partition-all 8 bounded)
+          calls (atom 0)
+          orig take]
+      [(realized? source) (realized? bounded)
+       (first batches) (realized? source) (realized? bounded)
+       (let [alias (with-meta bounded {:tag 1})]
+         (System/gc)
+         [(realized? alias) (identical? (seq alias) (seq bounded))
+          (identical? (seq source) (seq bounded)) (identical? (rest source) (rest bounded))])
+       (realized? (nthrest source 7)) (realized? (nthrest source 8))
+       (with-redefs [take (fn [n coll] (swap! calls inc) (orig n coll))]
+         [(nth bounded 7) @calls (nth bounded 8) @calls])
+       (last batches)])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[false false (2 -2 3 -3 4 -4 5 -5) true true [true true false false] true false [-5 0 6 1] (14 -14 15)]")
+}
+
 test "jolt_rt_core_default_sort_stable" {
     let (vm, rt) = boot_vm()
     let neg = jolt.vm.ops.make_double(mut vm.heap, -2.0)

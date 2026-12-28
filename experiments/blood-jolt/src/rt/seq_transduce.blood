@@ -8022,7 +8022,9 @@ priv fn build_lazy_and_xforms(
     //   repeatedly, cycle, take-nth, map-indexed, keep-indexed
     // ------------------------------------------------------------------------
     build_more_seq_xforms(
-        mut vm, seq_vid, first_vid, next_vid, rest_vid, apply_vid, into_vid, vec_vid,
+        mut vm, [tk_lz_pid, cccat_lz_pid],
+        [take_vid, cccat_vid],
+        seq_vid, first_vid, next_vid, rest_vid, apply_vid, into_vid, vec_vid,
         h_make_lazy, h_make_cons, h_is_reduced, h_reduced, h_unreduced, nil_v
     )
     map_lz_pid
@@ -8100,8 +8102,79 @@ priv fn build_distinct_vector(
     (pb.finish(mut vm), distinct_root)
 }
 
+// A full window is returned directly. A partial one keeps the original
+// head (r0), size (r1), immutable prefix (r2), remaining input (r3) and
+// consumer ID (r4) live across every user call. This is the ordinary
+// take-vec loop with an additional attempt to finish after each force.
+// On a guard failure the regular nthrest still sees the original head.
+priv fn emit_window(
+    mut pb: ProtoBuilder, vm: jolt.vm.eval.Vm, pid: u64,
+    seq: u32, first: u32, rest: u32, take_vec: u32
+) -> (u32, u32) {
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1, 0)
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2, 1)
+    pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 0, 1, 2)
+    let stepped = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 0)
+    pb.emit_load_const(2, vm.heap.empty_vec_val)
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3, 2)
+    pb.emit_load_const(4, jolt.vm.value.JVal.fixnum(pid.to_i64()))
+    pb.emit_call_host(0, jolt.vm.eval.HFN_ST_TRY_WINDOW, 4)
+    let miss = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 0, 0)
+    pb.emit_call_host(5, jolt.vm.eval.HFN_ST_VECTOR_Q, 1)
+    let partial = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 5)
+    let done = pb.pc()
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+    pb.patch_jump(partial, pb.pc())
+    pb.emit_load_fixnum(5, 2)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 3, 0, 5)
+    pb.emit_load_fixnum(5, 1)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 2, 0, 5)
+    pb.emit_load_fixnum(5, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 0, 0, 5)
+    let ready = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 0)
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5, seq.to_u16())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 3, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 0, 5, 1)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0, done)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 3, 0, 0)
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5, take_vec.to_u16())
+    pb.emit_load_const(6, vm.env.vars[take_vec.to_u64()].root)
+    pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 5, 5, 6)
+    let loaded = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 5)
+    pb.patch_jump(ready, pb.pc())
+    let next_item = pb.pc()
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5, seq.to_u16())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 3, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 3, 5, 1)
+    let exhausted = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 3)
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5, first.to_u16())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 3, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 5, 5, 1)
+    pb.emit_abc(jolt.vm.bytecode.OP_CONJ, 2, 2, 5)
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5, rest.to_u16())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 3, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 3, 5, 1)
+    for i in 1u8..5u8 { pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 5 + i, i, 0) }
+    pb.emit_call_host(5, jolt.vm.eval.HFN_ST_TRY_WINDOW, 4)
+    let again = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 5)
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 5, 0, 0)
+    pb.patch_jump(again, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_COUNT, 5, 2, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 5, 5, 1)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 5, next_item)
+    pb.patch_jump(exhausted, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 2, 0)
+    let complete = pb.emit_jump(jolt.vm.bytecode.OP_JUMP, 0)
+    pb.patch_jump(miss, pb.pc())
+    pb.patch_jump(stepped, pb.pc())
+    (loaded, complete)
+}
+
 priv fn build_more_seq_xforms(
     mut vm: jolt.vm.eval.Vm,
+    producer_pids: [u32],
+    producer_vars: [u32],
     seq_vid: u32,
     first_vid: u32,
     next_vid: u32,
@@ -8560,14 +8633,30 @@ priv fn build_more_seq_xforms(
     pb_pa_lz.add_upval(true, 1u16) // step
     pb_pa_lz.add_upval(true, 2u16) // coll
     pb_pa_lz.add_arity(0u16, false)
+    // vm.window reads this prefix of the constant table. Keep exact
+    // producer prototype IDs, then the Vars in the full dependent chain.
+    let window_pid = vm.protos.len()
+    for id in producer_pids {
+        let _ = pb_pa_lz.add_const(jolt.vm.value.JVal.fixnum(id.to_i64()))
+    }
+    for id in [pa_vid, nthrest_vid, take_vec_vid, seq_vid, first_vid, rest_vid, next_vid] {
+        let _ = pb_pa_lz.add_const(jolt.vm.value.JVal.var_id(id))
+    }
+    for id in producer_vars {
+        let _ = pb_pa_lz.add_const(jolt.vm.value.JVal.var_id(id))
+    }
+    let (loaded, complete) = emit_window(mut pb_pa_lz, vm, window_pid,
+        seq_vid, first_vid, rest_vid, take_vec_vid)
     pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
     pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 2u16)
     pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8) // r0 = s
     let jpal_e = pb_pa_lz.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 0u8)
+    pb_pa_lz.patch_jump(loaded, pb_pa_lz.pc())
     pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, take_vec_vid.to_u16())
     pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
     pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
     pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 1u8, 2u8) // r4 = seg vec
+    pb_pa_lz.patch_jump(complete, pb_pa_lz.pc())
     pb_pa_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 4u8, 0u8)
     pb_pa_lz.emit_call_host(5u16, lfv, 1u8) // r5 = seg list
     pb_pa_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, nthrest_vid.to_u16())

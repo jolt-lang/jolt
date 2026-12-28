@@ -1,0 +1,259 @@
+namespace jolt.vm.window
+
+// A partition consumes a complete window before publishing its head.
+// Traverse only values which are already materialized. Rebuild and memoize
+// the exact take/concat spine before any callback or return to the VM.
+// A miss does no observable work. Unknown or lazy elements, including
+// concat's last-collection passthrough, stay in the usual bytecode loop.
+priv const TAKE: u64 = 0
+priv const CAT: u64 = 1
+priv const PRODUCERS: u64 = 2
+priv const LIMIT: u64 = 32
+
+// The first two constants identify the actual core producer thunks.
+// The following Var constants name every live dependency of the operations
+// we bypass. Version 1 is unbound and 2 is the initial installation.
+priv fn guarded(vm: jolt.vm.eval.Vm, marker: jolt.vm.value.JVal) -> bool {
+    if vm.active_fiber_count > 1 || vm.multicore_active || !vm.lazy_in_flight.is_empty()
+        || !marker.is_fixnum() || marker.as_fixnum() < 0 { return false }
+    let pid = marker.as_fixnum().to_u64()
+    if pid >= vm.protos.len() { return false }
+    let p = vm.protos[pid]
+    if p.ns_name != "clojure.core" || p.name != "partition-all-lazy" || p.upvalues.len() != 3
+        || p.consts.len() <= PRODUCERS || !p.consts[PRODUCERS].is_var() { return false }
+    for i in PRODUCERS..p.consts.len() {
+        let v = p.consts[i]
+        if !v.is_var() { break }
+        if v.as_var_id().to_u64() >= vm.env.vars.len() { return false }
+        let cell = vm.env.vars[v.as_var_id().to_u64()]
+        if !cell.is_bound || cell.root_version != 2 || cell.is_dynamic || cell.ever_bound { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Thunk {
+    pid: u32
+    a: jolt.vm.value.JVal
+    b: jolt.vm.value.JVal
+}
+
+priv fn pending(
+    heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal, expected: jolt.vm.value.JVal
+) -> Option<Thunk> {
+    if !x.is_obj() { return .None }
+    let u = x.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    let .LazySeq { thunk, realized: false, meta, .. } = heap.objs[u].obj else { return .None }
+    if !meta.is_nil() || !thunk.is_obj() { return .None }
+    let i = thunk.as_obj_id().to_u64()
+    if i >= heap.objs.len() || !heap.objs[i].alive { return .None }
+    let .Closure { proto_id, upvalues, .. } = heap.objs[i].obj else { return .None }
+    if upvalues.len() != 2 || expected != jolt.vm.value.JVal.fixnum(proto_id.to_i64()) { return .None }
+    .Some(Thunk { pid: proto_id, a: upvalues[0], b: upvalues[1] })
+}
+
+priv fn delay(
+    mut heap: jolt.vm.heap.Heap, pid: u32, move args: Vec<jolt.vm.value.JVal>
+) -> jolt.vm.value.JVal {
+    let nil = jolt.vm.value.JVal.nil()
+    let thunk = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: pid, upvalues: move args, meta: nil })
+    jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk, seq_val: nil, realized: false, meta: nil })
+}
+
+// A cursor over a strict prefix. Positions in indexed sequences are
+// offsets rather than heap objects. Reconstruct just the surviving rest.
+@derive(Copy)
+priv struct Cursor {
+    x: jolt.vm.value.JVal
+    i: u32
+}
+
+priv fn cursor(x: jolt.vm.value.JVal) -> Cursor {
+    Cursor { x, i: 0 }
+}
+
+priv fn pull(heap: jolt.vm.heap.Heap, mut c: Cursor) -> Result<Option<jolt.vm.value.JVal>, ()> {
+    for _ in 0..8u64 {
+        if c.x.is_nil() { return .Ok(.None) }
+        if !c.x.is_obj() { return .Err(()) }
+        let u = c.x.as_obj_id().to_u64()
+        if u >= heap.objs.len() || !heap.objs[u].alive { return .Err(()) }
+        match heap.objs[u].obj {
+            .EmptyList { .. } => return .Ok(.None)
+            .LazySeq { realized: true, seq_val, .. } => c = cursor(seq_val)
+            .List { first, rest, .. } => {
+                c = cursor(rest)
+                return .Ok(.Some(first))
+            }
+            .Cons { first, more, .. } => {
+                c = cursor(if more.is_nil() { heap.empty_list_val } else { more })
+                return .Ok(.Some(first))
+            }
+            .Vector { .. } | .SubVec { .. } => {
+                if c.i >= jolt.vm.ops.vec_count(heap, c.x) { return .Ok(.None) }
+                let v = jolt.vm.ops.chunked_seq_nth(heap, c.x, c.i)
+                c.i += 1
+                return .Ok(.Some(v))
+            }
+            .VecSeq { vec_val, idx, end, rev, .. } => {
+                if idx >= end || c.i >= end - idx { return .Ok(.None) }
+                let pos = if rev { end - c.i - 1 } else { idx + c.i }
+                let v = jolt.vm.ops.chunked_seq_nth(heap, vec_val, pos)
+                c.i += 1
+                return .Ok(.Some(v))
+            }
+            .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+                if offset < len && c.i < len - offset {
+                    let v = jolt.vm.ops.chunked_seq_nth(heap, chunk_vec, offset + c.i)
+                    c.i += 1
+                    return .Ok(.Some(v))
+                }
+                c = cursor(more)
+            }
+            .LongRange { cur, end, step, .. } => {
+                if c.i.to_u64() >= jolt.vm.ops.range_long_count(cur, end, step) { return .Ok(.None) }
+                let v = cur.wrapping_add(c.i.to_i64().wrapping_mul(step))
+                if !jolt.vm.value.fits_fixnum(v) { return .Err(()) }
+                c.i += 1
+                return .Ok(.Some(jolt.vm.value.JVal.fixnum(v)))
+            }
+            _ => return .Err(())
+        }
+    }
+    .Err(())
+}
+
+priv fn residual(mut heap: jolt.vm.heap.Heap, c: Cursor) -> jolt.vm.value.JVal {
+    if c.i == 0 { return c.x }
+    if heap.objs[c.x.as_obj_id().to_u64()].obj is .ChunkedSeq { chunk_vec, offset, len, more, .. } {
+        if c.i >= len - offset { return if more.is_nil() { heap.empty_list_val } else { more } }
+        return jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
+            chunk_vec, offset: offset + c.i, len, more, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    let rest = jolt.vm.ops.coll_drop_fast(mut heap, c.x, c.i.to_i64()) ?? jolt.vm.value.JVal.nil()
+    if rest.is_nil() { heap.empty_list_val } else { rest }
+}
+
+// read_item can cross empty inner collections. Give them a separate finite
+// budget, so both work and temporary storage are bounded.
+@derive(Copy)
+priv struct Source {
+    xs: Cursor
+    more: Cursor
+    cat: u32
+    left: u32
+}
+
+priv fn read_item(heap: jolt.vm.heap.Heap, mut s: Source) -> Option<jolt.vm.value.JVal> {
+    loop {
+        match pull(heap, mut s.xs) {
+            .Ok(.Some(item)) => return .Some(item)
+            .Ok(.None) if s.cat != jolt.vm.value.NO_ID && s.left > 0 => {
+                // Starting a new inner collection calls next on the
+                // outer. Never skip its force or copy the final coll.
+                let .Ok(.Some(inner)) = pull(heap, mut s.more) else { return .None }
+                let probe = s.more
+                let .Ok(.Some(_)) = pull(heap, mut probe) else { return .None }
+                s.xs = cursor(inner)
+                s.left -= 1
+            }
+            _ => return .None
+        }
+    }
+}
+
+// Rebuild the exact Cons/LazySeq spine of the consumed items. Leave the
+// final tail unforced, including when handed to a redefined nthrest.
+priv fn commit(
+    mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal, items: [jolt.vm.value.JVal], rest: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let nil = jolt.vm.value.JVal.nil()
+    let head = nil
+    let cur = rest
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        head = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: items[i], more: cur, meta: nil })
+        if i > 0 {
+            cur = jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk: nil, seq_val: head, realized: true, meta: nil })
+        }
+    }
+    jolt.vm.eval.fast_lazy_commit(mut heap, coll, head)
+}
+
+pub fn try_window(
+    mut vm: jolt.vm.eval.Vm, n: jolt.vm.value.JVal, acc: jolt.vm.value.JVal,
+    coll: jolt.vm.value.JVal, marker: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !n.is_fixnum() || n.as_fixnum() <= 0 || n.as_fixnum() > LIMIT.to_i64()
+        || !guarded(vm, marker) { return miss }
+    let filled = jolt.vm.ops.vec_count(vm.heap, acc).to_u64()
+    let width = n.as_fixnum().to_u64()
+    if filled > width { return miss }
+    let producers = vm.protos[marker.as_fixnum().to_u64()].consts
+    let tk = jolt.vm.value.NO_ID
+    let remain = 0i64
+    let cat_source = miss
+    let src = Source { xs: cursor(coll), more: cursor(miss), cat: jolt.vm.value.NO_ID, left: LIMIT.to_u32() }
+    if pending(vm.heap, src.xs.x, producers[TAKE]) is .Some(t) {
+        if !t.a.is_fixnum() || t.a.as_fixnum() < (width - filled).to_i64() { return miss }
+        tk = t.pid
+        remain = t.a.as_fixnum()
+        src.xs = cursor(t.b)
+    }
+    if pending(vm.heap, src.xs.x, producers[CAT]) is .Some(t) {
+        src.cat = t.pid
+        cat_source = src.xs.x
+        src.xs = cursor(t.a)
+        src.more = cursor(t.b)
+    }
+    let wrapped = tk != jolt.vm.value.NO_ID || src.cat != jolt.vm.value.NO_ID
+    if filled != 0 && !wrapped { return miss }
+    let items = [miss; 32]
+    assert items.len() == LIMIT
+    let count = filled
+    while count < width {
+        let prev = src
+        let .Some(item) = read_item(vm.heap, mut src) else {
+            if !wrapped || filled != 0 { return miss }
+            if count == 0 { return jolt.vm.ops.vec_from_slice(mut vm.heap, [miss, acc, coll]) }
+            src = prev
+            break
+        }
+        items[count] = item
+        count += 1
+    }
+    for i in 0..filled {
+        let .Ok(v) = jolt.vm.ops.vec_nth(vm.heap, acc, i.to_u32()) else { return miss }
+        items[i] = v
+    }
+    // The producer heads may also be observed through aliases, by a
+    // retry after an exception, or on replay of a captured continuation.
+    // Commit the prefix exactly once and never force the surviving tail.
+    let rest = coll
+    let head = miss
+    if count > filled {
+        rest = residual(mut vm.heap, src.xs)
+        if src.cat != jolt.vm.value.NO_ID {
+            let tail = residual(mut vm.heap, src.more)
+            if src.left != LIMIT.to_u32() { tail = jolt.vm.ops.seq_of(mut vm.heap, tail) }
+            rest = delay(mut vm.heap, src.cat, [rest, tail])
+            head = commit(mut vm.heap, cat_source, items[filled..count], rest)
+        }
+        if tk != jolt.vm.value.NO_ID {
+            remain -= (count - filled).to_i64()
+            rest = delay(mut vm.heap, tk, [jolt.vm.value.JVal.fixnum(remain), rest])
+            head = commit(mut vm.heap, coll, items[filled..count], rest)
+        }
+    }
+    if count < width {
+        let prefix = jolt.vm.ops.vec_from_slice(mut vm.heap, items[0..count])
+        return jolt.vm.ops.vec_from_slice(mut vm.heap, [head, prefix, rest])
+    }
+    let tail = delay(mut vm.heap, marker.as_fixnum().to_u32(), [n, n, rest])
+    let segment = jolt.vm.ops.list_from_slice(mut vm.heap, items[0..count])
+    jolt.vm.heap.alloc_obj(mut vm.heap, .Cons { first: segment, more: tail, meta: miss })
+}
