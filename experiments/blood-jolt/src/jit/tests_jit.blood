@@ -9137,6 +9137,10 @@ test "jolt_jit_multicore_worker_reuses_arena_vector_node_ids" {
             engine.hot_threshold = 1
             let code: Vec<u32> = [
                 jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1, 17),
+                // The first lookup records the vector, the second mirrors its
+                // path and the third checks the reused nodes in native code.
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 2, 0, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 2, 0, 1),
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 2, 0, 1),
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
             ]
