@@ -9675,6 +9675,11 @@ pub fn coll_conj(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.
     let u = v.as_obj_id().to_u64()
     match heap.objs[u].obj {
         .EmptyList { .. } | .List { .. } | .Cons { .. } => .Ok(list_cons(mut heap, item, v))
+        // A vector sequence prepends like a seq and retains the original
+        // view as its tail, including direction and metadata.
+        .VecSeq { .. } => .Ok(jolt.vm.heap.alloc_obj(mut heap, .Cons {
+            first: item, more: v, meta: jolt.vm.value.JVal.nil()
+        }))
         .Vector { .. } | .SubVec { .. } => vec_conj(mut heap, v, item)
         .HashSet { .. } | .SortedSet { .. } => set_conj(mut heap, v, item)
         .Queue { .. } => queue_conj(mut heap, v, item)

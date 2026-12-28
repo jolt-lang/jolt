@@ -1849,6 +1849,27 @@ test "jolt_vm_map_assoc_when_empty_and_multi" {
     assert jolt.vm.ops.map_get(heap, promoted, k8, nf) == v8
 }
 
+test "jolt_vm_conj_prepends_to_vector_sequences_and_keeps_the_view" {
+    let heap = jolt.vm.heap.Heap.new()
+    let a = jolt.vm.value.JVal.fixnum(1)
+    let b = jolt.vm.value.JVal.fixnum(2)
+    let x = jolt.vm.value.JVal.fixnum(3)
+    let v = jolt.vm.ops.vec_from_slice(mut heap, [a, b])
+    let meta = jolt.vm.ops.map_from_pairs(mut heap, [(a, b)])
+    for rev in [false, true] {
+        let seq = jolt.vm.ops.vec_seq_new(mut heap, v, 0, 2, rev)
+        let .Ok(tail) = jolt.vm.ops.coll_with_meta(mut heap, seq, meta) else { assert false; return }
+        let .Ok(r) = jolt.vm.ops.coll_conj(mut heap, tail, x) else { assert false; return }
+        assert heap.objs[r.as_obj_id().to_u64()].obj is .Cons { .. }
+        assert jolt.vm.ops.coll_meta(heap, r).is_nil()
+        assert jolt.vm.ops.seq_first(mut heap, r) == x
+        assert jolt.vm.ops.seq_rest(mut heap, r) == tail
+        assert jolt.vm.ops.coll_meta(heap, tail) == meta
+        assert jolt.vm.ops.seq_first(mut heap, tail) == (if rev { b } else { a })
+        assert jolt.vm.ops.coll_count(heap, r) == 3u32
+    }
+}
+
 test "jolt_vm_vec_pop_shares_tail_prefix_without_changing_aliases" {
     let heap = jolt.vm.heap.Heap.new()
     let v = heap.empty_vec_val
