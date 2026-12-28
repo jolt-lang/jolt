@@ -92,7 +92,7 @@
       (if h (call-declared-hash h x) (jolt-identity-hasheq x)))))
 ;; print-method writes a Number as its str; an atomic's arm is by its box
 ;; (host-static-classes.ss)
-(register-pr-arm! number-proxy? jolt-str-render-one)
+(register-pr-arm! number-proxy? java-string-of)
 
 ;; ---- Number's own methods -------------------------------------------------------------
 (define (int-low-bits n mask bits) (unsigned->signed (bitwise-and n mask) bits))
