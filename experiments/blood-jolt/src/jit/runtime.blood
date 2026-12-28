@@ -6494,9 +6494,10 @@ priv fn arena_mirrors_stale(heap: jolt.vm.heap.Heap) -> bool {
 priv fn clear_object_mirrors(mut engine: JitEngine, begin: u64, old_end: u64) {
     let end = std.num.min(engine.obj_fast_len, std.num.max(old_end, engine.obj_fast_live_end))
     if begin >= end { return }
-    for oid in begin..end {
-        engine.obj_fast[oid * OF_WORDS + OF_META] = 0
-    }
+    // Each invalid entry owns all four words. Zero a contiguous slice
+    // so the compiler can use a bulk clear, including the last old slot.
+    let slots = engine.obj_fast.slice_mut(begin * OF_WORDS, end * OF_WORDS)
+    for i in 0..slots.len() { slots[i] = 0 }
 }
 
 priv fn sync_sparkplug_mirrors(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
