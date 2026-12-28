@@ -11288,3 +11288,47 @@ test "jolt_jit_wide_integer_liveness_distinguishes_temporaries_from_later_uses" 
     let split = jolt.jit.wide_int.collect(alias, [(4, 123)])
     assert split.len() == 1 && split[0].pc == 2
 }
+
+test "jolt_jit_hash_map_flat_mirror_tracks_owned_replacements_and_growth" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let m = vm.heap.empty_map_val
+            for i in 0..16i64 {
+                let v = jolt.vm.value.JVal.fixnum(i)
+                m = jolt.vm.ops.map_assoc(mut vm.heap, m, v, v).ok() ?? m
+            }
+            let _ = jolt.vm.ops.mark_collection_owned(mut vm.heap, m)
+            let assoc = jolt.vm.eval.HFN_ST_ASSOC_OWNED.to_u8()
+            let proto = make_proto("owned-lookup", 6, 10, [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 6, 1, 2),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 6, 1, 2),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0, assoc, 3),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 7, 0, 2),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 3, 4, 0),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0, assoc, 3),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 8, 0, 2),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2, 5, 0),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0, assoc, 3),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 9, 0, 5),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 7, 7, 8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 7, 7, 9),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 7, 0, 0)
+            ], [])
+            proto.call_count = 5
+            let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.immutable_protos = true
+            engine.sparkplug_enabled = true
+            engine.hot_threshold = 1
+            let result = run_sp3_cl(mut vm, mut engine, pid, jolt.vm.value.JVal.nil(), [
+                jolt.vm.value.JVal.nil(), m, jolt.vm.value.JVal.fixnum(3),
+                jolt.vm.value.JVal.fixnum(99), jolt.vm.value.JVal.fixnum(111), jolt.vm.value.JVal.fixnum(16)
+            ])
+            assert result.as_fixnum() == 321
+            assert vm.heap.owned_edit_count == 3 && engine.map_pool_len == 64
+        }
+    }
+}

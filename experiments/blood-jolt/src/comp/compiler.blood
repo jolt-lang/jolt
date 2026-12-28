@@ -4200,15 +4200,28 @@ priv fn lower_loop_edit(mut vm: jolt.vm.eval.Vm, mut cs: CompState, start: u32, 
     cs.frames[t].next_reg = cs.frames[t].max_regs
     emit_host_call(mut vm, mut cs, "__st/revoke-owned", param, [param])
     let header = cur_pc(cs)
-    for pc in 0..plan.edit { cs.frames[t].code.push(body[pc]) }
+    for pc in 0..plan.edit {
+        if pc == plan.lookup {
+            // A rebound get may save or return the map. Revoke ownership
+            // before calling it, using the callee captured before its args.
+            let base = jolt.vm.bytecode.dec_b(body[pc]).to_u16()
+            let flag = alloc_reg(mut cs)
+            emit_load_const(mut cs, flag, jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_ST_GET))
+            emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_IDENTICAL, flag, base, flag)
+            let direct = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_TRUTHY, flag)
+            emit_host_call(mut vm, mut cs, "__st/revoke-owned", base + 1, [base + 1])
+            patch_jump(mut cs, direct, cur_pc(cs))
+        }
+        cs.frames[t].code.push(body[pc])
+    }
     let a = jolt.vm.bytecode.dec_a(body[plan.edit]).to_u16()
     let b = jolt.vm.bytecode.dec_b(body[plan.edit]).to_u16()
     let helper = if plan.callee == jolt.vm.eval.HFN_ST_CONJ { "__st/conj-owned" } else { "__st/assoc-owned" }
     emit_guarded_owned_call(mut vm, mut cs, a, b, 3, plan.callee, helper)
     let extra = cur_pc(cs) - header - plan.edit.to_u32() - 1
     for pc in plan.edit + 1..body.len() { cs.frames[t].code.push(body[pc]) }
-    // Every accepted instruction is a single word. Only relative jumps
-    // across the expanded call need to change, including the back edge.
+    // No jump can enter the edit operands, so the lookup guard and
+    // expanded edit shift all crossing jumps by the same amount.
     for pc in 0..body.len() {
         let op = jolt.vm.bytecode.dec_op(body[pc])
         if op == jolt.vm.bytecode.OP_JUMP || op == jolt.vm.bytecode.OP_JUMP_IF_FALSY {

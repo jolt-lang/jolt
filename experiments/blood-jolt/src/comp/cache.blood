@@ -29,7 +29,7 @@ namespace jolt.comp.cache
 // Version 8 relocates compiler guard closures via their original core Vars.
 // Version 9 invalidates namespace code expanded with the old unchunked for macro.
 // Version 10 recompiles indexed update loops with guarded ownership checks.
-pub const CACHE_FORMAT_VERSION: u32 = 11
+pub const CACHE_FORMAT_VERSION: u32 = 12
 pub const HEADER_SIZE: u64 = 56
 
 // Framed section tags

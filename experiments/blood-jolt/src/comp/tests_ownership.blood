@@ -562,3 +562,46 @@ test "jolt_owned_conditional_appends_preserve_aliases_and_rebound_conj" {
     """) == "[[0 0 1 2 2 4] [[] [0 0] [0 0 1 2]]]"
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_owned_map_lookup_edits_guard_get_and_preserve_old_values" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let before = vm.heap.owned_edit_count
+    let r = eval_str_with_vm(mut vm, mut rt, """
+      (defn histogram [seed n]
+        (loop [i 0 m seed]
+          (if (= i n) m
+            (let [k (mod i 16)]
+              (recur (inc i)
+                     (if (zero? (mod i 17)) m (assoc m k (inc (get m k 0)))))))))
+      (let [seed {:tag true} m (histogram seed 160)]
+        [seed (count m) (get m 0) (get m 9) (get m 10) (get m 15)])
+    """)
+    assert r == "[{:tag true} 17 9 9 10 10]"
+    assert vm.heap.owned_edit_count - before >= 149
+    let second = vm.heap.owned_edit_count
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [m (loop [i 0 m {}]
+                (if (= i 64) m
+                  (let [k (mod i 16)]
+                    (recur (inc i) (assoc m k (conj (get m k []) i))))))]
+        [(get m 3) (get m 14)])
+    """) == "[[3 19 35 51] [14 30 46 62]]"
+    assert vm.heap.owned_edit_count - second >= 63
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [seen (atom []) old get
+            result (with-redefs [get (fn [m k nf] (swap! seen conj m) (old m k (+ nf 10)))]
+                     (histogram {} 5))]
+        [(get result 1) (get result 4) (mapv count @seen) (get (second @seen) 1)])
+    """) == "[11 11 [0 1 2 3] 11]"
+    // The default may refer to the map itself. It can outlive the lookup.
+    assert eval_str_with_vm(mut vm, mut rt, """
+      (let [m (loop [i 0 m {}]
+                (if (= i 4) m (recur (inc i) (assoc m i (get m -1 m)))))]
+        (mapv (fn [i] (count (get m i))) [0 1 2 3]))
+    """) == "[0 1 2 3]"
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

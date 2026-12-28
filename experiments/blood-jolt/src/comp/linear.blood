@@ -116,17 +116,18 @@ pub fn analyze(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, gu
 // recur moves to the same parameter. No other argument can see an alias.
 @derive(Copy)
 pub struct LoopEdit {
+    pub lookup: u64
     pub edit: u64
     pub callee: u32
 }
 
-priv fn transfers(code: [u32], param: u64, first_temp: u64, result: u64, receiver: u64) -> bool {
+priv fn transfers(code: [u32], param: u64, first_temp: u64, result: u64, receiver: u64, getter: u64) -> bool {
     let returned = false
     for word in code {
         let a = jolt.vm.bytecode.dec_a(word).to_u64()
         let b = jolt.vm.bytecode.dec_b(word).to_u64()
         if jolt.vm.bytecode.dec_op(word) != jolt.vm.bytecode.OP_MOVE
-            || a >= first_temp || b < first_temp || b == receiver || ((a == param) != (b == result)) {
+            || a >= first_temp || b < first_temp || b == receiver || b == getter || ((a == param) != (b == result)) {
             return false
         }
         if a == param { returned = true }
@@ -148,6 +149,8 @@ pub fn loop_edit(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, 
     if jolt.vm.bytecode.dec_op(code[back]) != jolt.vm.bytecode.OP_JUMP || target(back, code[back]) != 0 { return .None }
     let branch = n
     let receiver = 256u64
+    let getter = 256u64
+    let lookup = n
     let callee = 0u32
     let read = false
     let forward = 0u64
@@ -178,10 +181,10 @@ pub fn loop_edit(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, 
             if branch == n || receiver != 256 || (op != jolt.vm.bytecode.OP_JUMP && a == p)
                 || dest <= pc.to_i64() || dest >= back.to_i64() { return .None }
             forward = std.num.max(forward, dest.to_u64())
-        } else if a < temp || a == receiver {
+        } else if a < temp || a == receiver || a == getter {
             return .None
         } else if op == jolt.vm.bytecode.OP_MOVE && b == p {
-            if branch == n || receiver != 256 { return .None }
+            if branch == n { return .None }
             let prev = code[pc - 1]
             if jolt.vm.bytecode.dec_op(prev) == jolt.vm.bytecode.OP_GET_VAR_IC
                 && jolt.vm.bytecode.dec_a(prev).to_u64() + 1 == a {
@@ -190,9 +193,19 @@ pub fn loop_edit(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, 
                 let vid = vm.ics.get_var[ic].var_id.to_u64()
                 let f = vm.env.vars[vid].root
                 if !f.is_host_fn() { return .None }
-                callee = f.as_host_fn_id()
-                if callee != jolt.vm.eval.HFN_ST_ASSOC && callee != jolt.vm.eval.HFN_ST_CONJ { return .None }
-                receiver = a
+                if receiver != 256 {
+                    // The lookup borrows the accumulator inside an assoc
+                    // operand. Keep its argument above the whole edit block.
+                    if getter != 256 || a < receiver + 4 || callee != jolt.vm.eval.HFN_ST_ASSOC
+                        || f.as_host_fn_id() != jolt.vm.eval.HFN_ST_GET { return .None }
+                    getter = a
+                } else {
+                    callee = f.as_host_fn_id()
+                    if callee != jolt.vm.eval.HFN_ST_ASSOC && callee != jolt.vm.eval.HFN_ST_CONJ { return .None }
+                    receiver = a
+                }
+            } else if receiver != 256 {
+                return .None
             } else if jolt.vm.bytecode.dec_op(code[pc + 1]) == jolt.vm.bytecode.OP_JUMP {
                 // (recur ... (if skip? acc (conj acc ...)))
                 if skip_result != 256 || target(pc + 1, code[pc + 1]) <= pc.to_i64() + 1 { return .None }
@@ -204,7 +217,7 @@ pub fn loop_edit(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, 
                 let first = pc + 1
                 while pc + 1 < back && jolt.vm.bytecode.dec_op(code[pc + 1]) == jolt.vm.bytecode.OP_MOVE { pc += 1 }
                 let jump = pc + 1
-                if jump + 1 >= back || !transfers(code[first..jump], p, temp, a, 256)
+                if jump + 1 >= back || !transfers(code[first..jump], p, temp, a, 256, 256)
                     || jolt.vm.bytecode.dec_op(code[jump]) != jolt.vm.bytecode.OP_JUMP || target(jump, code[jump]) != 0
                     || jolt.vm.bytecode.dec_op(code[jump + 1]) != jolt.vm.bytecode.OP_JUMP
                     || target(jump + 1, code[jump + 1]) != n.to_i64() { return .None }
@@ -213,20 +226,27 @@ pub fn loop_edit(vm: jolt.vm.eval.Vm, code: [u32], param: u16, first_temp: u16, 
         } else if op == jolt.vm.bytecode.OP_CALL {
             if b + c > 255 || b < temp || a >= b { return .None }
             if receiver < 256 && b + 1 == receiver && c == 3 {
+                if getter != 256 && lookup == n { return .None }
                 if callee == jolt.vm.eval.HFN_ST_ASSOC && !read { return .None }
                 if skip_result != 256 && (skip_target != pc + 1 || skip_result != a) { return .None }
-                if !transfers(code[pc + 1..back], p, temp, a, receiver) { return .None }
-                return .Some(LoopEdit { edit: pc, callee })
+                if !transfers(code[pc + 1..back], p, temp, a, receiver, getter) { return .None }
+                return .Some(LoopEdit { lookup, edit: pc, callee })
             }
             if b <= receiver && b + c >= receiver { return .None }
-        } else if op == jolt.vm.bytecode.OP_NTH || (op >= jolt.vm.bytecode.OP_ADD && op <= jolt.vm.bytecode.OP_GE) {
-            if b == receiver || c == receiver || c == p { return .None }
+            if b <= getter && b + c >= getter {
+                if lookup != n || b + 1 != getter || (c != 2 && c != 3) { return .None }
+                lookup = pc
+                read = true
+            }
+        } else if op == jolt.vm.bytecode.OP_NTH || op == jolt.vm.bytecode.OP_CONJ
+            || (op >= jolt.vm.bytecode.OP_ADD && op <= jolt.vm.bytecode.OP_GE) {
+            if b == receiver || c == receiver || b == getter || c == getter || c == p { return .None }
             if b == p {
                 if op != jolt.vm.bytecode.OP_NTH { return .None }
                 read = true
             }
         } else if op == jolt.vm.bytecode.OP_MOVE {
-            if b == receiver { return .None }
+            if b == receiver || b == getter { return .None }
         } else if op != jolt.vm.bytecode.OP_GET_VAR_IC && op != jolt.vm.bytecode.OP_GET_UPVAL
             && !(op >= jolt.vm.bytecode.OP_LOAD_NIL && op <= jolt.vm.bytecode.OP_LOAD_CONST) {
             return .None

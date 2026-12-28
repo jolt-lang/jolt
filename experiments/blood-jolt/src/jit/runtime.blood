@@ -5270,26 +5270,51 @@ priv fn follow_map_replacement(
         return
     }
     if (old & (flat | MAP_EDIT_BIT)) != (flat | MAP_EDIT_BIT) { return }
-    let offset = engine.obj_fast[a + OF_WORD1]
-    let mask = engine.obj_fast[a + OF_WORD2]
+    if replace_flat_value(mut engine, a, key, value) {
+        // The index belongs to one mirror. Drop the old probe before
+        // publishing it on the replacement. The original HAMT is intact.
+        engine.obj_fast[a + OF_META] = old & ~(flat | MAP_EDIT_BIT | MAP_TRIED_BIT | MAP_SEEN_BIT)
+        engine.obj_fast[b + OF_WORD1] = engine.obj_fast[a + OF_WORD1]
+        engine.obj_fast[b + OF_WORD2] = engine.obj_fast[a + OF_WORD2]
+        engine.obj_fast[b + OF_META] = new_meta | flat | MAP_EDIT_BIT | MAP_TRIED_BIT | MAP_SEEN_BIT
+    }
+}
+
+priv fn replace_flat_value(
+    mut engine: JitEngine, base: u64, key: jolt.vm.value.JVal, value: jolt.vm.value.JVal
+) -> bool {
+    let offset = engine.obj_fast[base + OF_WORD1]
+    let mask = engine.obj_fast[base + OF_WORD2]
     let idx = sp_flat_map_hash(key.word, mask)
     loop {
         let slot = offset + idx * 2
         let k = engine.map_pool[slot]
-        if k == 0 { return }
+        if k == 0 { return false }
         if k == key.word {
-            // This auxiliary index is private to one mirror. Invalidate
-            // the old probe before moving it. The persistent HAMT and any
-            // older references to it are never modified.
-            engine.obj_fast[a + OF_META] = old & ~(flat | MAP_EDIT_BIT | MAP_TRIED_BIT | MAP_SEEN_BIT)
             engine.map_pool[slot + 1] = value.word
-            engine.obj_fast[b + OF_WORD1] = offset
-            engine.obj_fast[b + OF_WORD2] = mask
-            engine.obj_fast[b + OF_META] = new_meta | flat | MAP_EDIT_BIT | MAP_TRIED_BIT | MAP_SEEN_BIT
-            return
+            return true
         }
         idx = (idx + 1) & mask
     }
+}
+
+// A same-size assoc on an owned HAMT keeps its key set. A new key,
+// promotion, or an unrecognized lookup falls back to rebuilding metadata.
+priv fn sync_owned_map_value(
+    mut engine: JitEngine, mut heap: jolt.vm.heap.Heap, map: jolt.vm.value.JVal,
+    key: jolt.vm.value.JVal, value: jolt.vm.value.JVal
+) -> bool {
+    if !map.is_obj() || heap.dirty_objs.len() != 1 || heap.dirty_objs[0] != map.as_obj_id() { return false }
+    let u = map.as_obj_id().to_u64()
+    if u >= engine.obj_fast_len { return false }
+    let .HashMap { count, .. } = heap.objs[u].obj else { return false }
+    let base = u * OF_WORDS
+    let old = engine.obj_fast[base + OF_META]
+    if (old & 0xFF) != jolt.jit.compiler_arm64.SP_OBJ_HASH_MAP || (old >> 32) != count.to_u64() { return false }
+    if (old & (jolt.jit.compiler_arm64.SP_OF_FLAG_MAP_FLAT << 8)) != 0
+        && (!sp_is_flat_map_key(key) || !replace_flat_value(mut engine, base, key, value)) { return false }
+    heap.dirty_objs.truncate(0)
+    true
 }
 
 @overflow(wrap)
@@ -9778,8 +9803,10 @@ priv fn fast_sp_call_host_leaf(
             {
                 return 0u8
             }
+            let clean = vm.heap.dirty_objs.is_empty()
             if jolt.vm.ops.coll_assoc_owned(mut vm.heap, coll, k, v) is .Ok(rv) {
                 engine.burst_regs[cur_local_base + op_a] = rv.word
+                if clean && coll == rv && sync_owned_map_value(mut engine, mut vm.heap, rv, k, v) { return 1u8 }
                 return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
             }
             return 0u8
