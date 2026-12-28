@@ -232,6 +232,7 @@ pub const HFN_CORE_SUB_PROMOTE: u32 = 212
 pub const HFN_CORE_MUL_PROMOTE: u32 = 213
 pub const HFN_RT_ATOM_RESET_FAST: u32 = 214
 pub const HFN_RT_ATOM_CAS_FAST: u32 = 215
+pub const HFN_ST_TRY_FOLD: u32 = 216
 
 pub const LAZY_FORCE_PROTO_ID: u32 = 4u32
 pub const DELAY_FORCE_PROTO_ID: u32 = 5u32
@@ -843,6 +844,7 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_CORE_MUL_PROMOTE, "clojure.core/*'")
     reg_builtin_host(mut vm, HFN_RT_ATOM_RESET_FAST, "__rt/atom-reset-fast")
     reg_builtin_host(mut vm, HFN_RT_ATOM_CAS_FAST, "__rt/atom-cas-fast")
+    reg_builtin_host(mut vm, HFN_ST_TRY_FOLD, "__st/try-fold")
     move vm
 }
 
@@ -5892,6 +5894,10 @@ priv fn fast_eval_small(
                 }
             }
             .Some(.Ok(jolt.vm.value.JVal.fixnum(-1)))
+        }
+        HFN_ST_TRY_FOLD => {
+            if argc != 4 { return .Some(.Ok(nil_v)) }
+            .Some(.Ok(jolt.vm.fold.try_fold(vm, a0, a1, a2, a3)))
         }
         HFN_ST_REDUCE_KV_ENTRIES => {
             if argc == 0u64 || a0.is_nil() {

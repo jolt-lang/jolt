@@ -1,0 +1,160 @@
+namespace jolt.vm.fold
+
+// An optional, side-effect-free reduction of a bounded batch. Only reducers
+// proven to be a primitive left fold can bypass the normal OP_CALL loop.
+// A miss returns nil before any observable work, so arbitrary callbacks,
+// early termination, promotion and continuation capture stay in the VM.
+pub const BATCH: u32 = 4096
+
+@derive(Copy, Eq)
+priv enum Op { Add, Sub, And, Or, Xor }
+
+priv fn closure_op(p: jolt.vm.bytecode.FnProto, arity: u16) -> Option<Op> {
+    if p.arities.len() != 1 || p.arities[0].param_count != arity || p.arities[0].is_variadic
+        || !p.handlers.is_empty() { return .None }
+
+    // Track the set of arguments accumulated in each register. Require
+    // exactly (arg0 op arg1) [op arg2], in that order, with no unused
+    // arithmetic, calls, var reads, control flow or other effects.
+    let values: [u8; 256] = [0; 256]
+    values[0] = 1
+    values[1] = 2
+    if arity == 3 { values[2] = 4 }
+    let prefix = 1u8
+    let op: Option<Op> = .None
+    for pc in p.arities[0].entry_pc.to_u64()..p.code.len() {
+        let word = p.code[pc]
+        let kind = jolt.vm.bytecode.dec_op(word)
+        let dst = jolt.vm.bytecode.dec_a(word).to_u64()
+        let lhs = jolt.vm.bytecode.dec_b(word).to_u64()
+        let rhs = jolt.vm.bytecode.dec_c(word).to_u64()
+        if kind == jolt.vm.bytecode.OP_RETURN {
+            let expected = if arity == 3 { 7u8 } else { 3u8 }
+            return if values[dst] == expected { op } else { .None }
+        }
+        if kind == jolt.vm.bytecode.OP_MOVE {
+            values[dst] = values[lhs]
+            continue
+        }
+        let step: Op = match kind {
+            jolt.vm.bytecode.OP_ADD | jolt.vm.bytecode.OP_ADD_PROMOTE | jolt.vm.bytecode.OP_UNCHECKED_ADD => .Add
+            jolt.vm.bytecode.OP_SUB | jolt.vm.bytecode.OP_SUB_PROMOTE | jolt.vm.bytecode.OP_UNCHECKED_SUB => .Sub
+            jolt.vm.bytecode.OP_BIT_AND => .And
+            jolt.vm.bytecode.OP_BIT_OR => .Or
+            jolt.vm.bytecode.OP_BIT_XOR => .Xor
+            _ => return .None
+        }
+        if values[lhs] != prefix || values[rhs] != prefix + 1 { return .None }
+        if op.is_some() && op != .Some(step) { return .None }
+        op = .Some(step)
+        prefix |= values[rhs]
+        values[dst] = prefix
+    }
+    .None
+}
+
+priv fn reducer(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16) -> Option<Op> {
+    if f.is_host_fn() {
+        return match f.as_host_fn_id() {
+            jolt.vm.eval.HFN_CORE_ADD | jolt.vm.eval.HFN_CORE_ADD_PROMOTE => .Some(.Add)
+            jolt.vm.eval.HFN_CORE_SUB | jolt.vm.eval.HFN_CORE_SUB_PROMOTE => .Some(.Sub)
+            jolt.vm.eval.HFN_CORE_BIT_AND => .Some(.And)
+            jolt.vm.eval.HFN_CORE_BIT_OR => .Some(.Or)
+            jolt.vm.eval.HFN_CORE_BIT_XOR => .Some(.Xor)
+            _ => .None
+        }
+    }
+    if !f.is_obj() { return .None }
+    let u = f.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+    let .Closure { proto_id, .. } = vm.heap.objs[u].obj else { return .None }
+    if proto_id.to_u64() >= vm.protos.len() { return .None }
+    closure_op(vm.protos[proto_id.to_u64()], arity)
+}
+
+// At most 2*BATCH + 1 signed 48-bit operands, so all intermediate
+// sums/differences fit in i64. Bitwise folds preserve sign extension.
+@overflow(wrap)
+priv fn combine(op: Op, a: i64, b: i64) -> i64 {
+    match op {
+        .Add => a + b
+        .Sub => a - b
+        .And => a & b
+        .Or => a | b
+        .Xor => a ^ b
+    }
+}
+
+priv fn step_pair(op: Op, mut acc: i64, k: jolt.vm.value.JVal, v: jolt.vm.value.JVal) -> bool {
+    if !k.is_fixnum() || !v.is_fixnum() { return false }
+    acc = combine(op, combine(op, acc, k.as_fixnum()), v.as_fixnum())
+    true
+}
+
+priv fn fold_hamt(heap: jolt.vm.heap.Heap, node_id: u32, op: Op, mut acc: i64) -> bool {
+    if node_id == jolt.vm.value.NO_ID { return true }
+    match heap.hamt_nodes[node_id.to_u64()].kind {
+        .Bitmap { off, len, .. } => {
+            for i in off.to_u64()..off.to_u64() + len.to_u64() {
+                match heap.hamt_entry_slab[i] {
+                    .Kv { key, val } => if !step_pair(op, mut acc, key, val) { return false }
+                    .SubNode { node_id: child } => if !fold_hamt(heap, child, op, mut acc) { return false }
+                }
+            }
+        }
+        .Collision { keys, vals, .. } => {
+            for i in 0..keys.len() {
+                if !step_pair(op, mut acc, keys[i], vals[i]) { return false }
+            }
+        }
+        .Free => return false
+    }
+    true
+}
+
+pub fn try_fold(
+    vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal,
+    coll: jolt.vm.value.JVal, start: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !init.is_fixnum() || !coll.is_obj() { return miss }
+    let u = coll.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return miss }
+    let kv = start.is_nil()
+    let .Some(op) = reducer(vm, f, if kv { 3 } else { 2 }) else { return miss }
+    let acc = init.as_fixnum()
+    match vm.heap.objs[u].obj {
+        .Vector { .. } | .SubVec { .. } => {
+            let n = jolt.vm.ops.vec_count(vm.heap, coll)
+            if kv && n > BATCH { return miss }
+            let pos = 0u32
+            if !kv {
+                if !start.is_fixnum() || start.as_fixnum() < 0 || start.as_fixnum() > n.to_i64() { return miss }
+                pos = start.as_fixnum().to_u32()
+            }
+            let end = pos + std.num.min(n - pos, BATCH)
+            while pos < end {
+                let .Some(chunk) = jolt.vm.ops.vec_chunk(vm.heap, coll, pos) else { return miss }
+                let size = std.num.min(chunk.len(), (end - pos).to_u64())
+                for i in 0..size {
+                    let item = chunk[i]
+                    if !item.is_fixnum() { return miss }
+                    if kv { acc = combine(op, acc, pos.to_i64() + i.to_i64()) }
+                    acc = combine(op, acc, item.as_fixnum())
+                }
+                pos += size.to_u32()
+            }
+        }
+        .ArrayMap { entries, .. } => {
+            if !kv || entries.len() > BATCH.to_u64() { return miss }
+            for pair in entries {
+                if !step_pair(op, mut acc, pair.0, pair.1) { return miss }
+            }
+        }
+        .HashMap { root, count, has_null, .. } => {
+            if !kv || has_null || count > BATCH || !fold_hamt(vm.heap, root, op, mut acc) { return miss }
+        }
+        _ => return miss
+    }
+    if jolt.vm.value.fits_fixnum(acc) { jolt.vm.value.JVal.fixnum(acc) } else { miss }
+}

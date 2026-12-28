@@ -3130,6 +3130,44 @@ test "jolt_rt_wave5_monitors_reentrant_locks_2phase_condition_and_juc" {
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
 
+test "jolt_rt_core_primitive_reductions_and_fallbacks" {
+    let (vm, rt) = boot_vm()
+    // Exercise multiple batches and a partial subvector, a map trie, a
+    // promoted accumulator, and a miss after a successful first batch.
+    let src = """
+    (let [v (vec (range 9001))
+          w (subvec v 31 8205)
+          m (zipmap (range 379) (range 20 399))
+          calls (atom 0)
+          f (fn [a b] (+ a b))
+          g (fn [a k x] (- a k x))]
+      [(reduce + v)
+       (reduce f 19 w)
+       (reduce - w)
+       (reduce (fn [a b] (- b a)) 12 [4 7 9])
+       (reduce (fn [a b] (+ a a)) 1 [4 5 6])
+       (reduce bit-xor 0 [1 2 4 8 16])
+       (reduce-kv g 10 m)
+       (reduce-kv (fn [a k x] (+ a k x)) 10 w)
+       (reduce-kv + 5 {1 10 2 20})
+       (reduce-kv (fn [a k x] (+ a (or k 11) x)) 7 {nil 1 2 4})
+       (reduce (fn [a b] (swap! calls inc) (if (= b 32) (reduced a) (+ a b))) 0 v)
+       @calls
+       (= (reduce + 0 (assoc v 7801 1.5)) 40496700.5)
+       (= (reduce + 0 (assoc v 7101 22N)) 40497421N)
+       (reduce + 140737488355327 [1 -1 1])
+       (reduce + 140737488355327 [1 -1])
+       (reduce + [])
+       (reduce + 123 [])
+       (reduce + [7])])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm, core(mut vm, mut rt, "pr-str", [res]),
+        "[40504500 33656464 -33656383 -6 8 31 -150832 67059506 38 25 496 33 true true 140737488355328 140737488355327 0 123 7]"
+    )
+}
+
 test "jolt_rt_core_chunked_seqs_and_lazy_pipeline" {
     let (vm, rt) = boot_vm()
     let rm = jolt.vm.heap.root_mark(vm.heap)
