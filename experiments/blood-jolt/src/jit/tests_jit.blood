@@ -7217,6 +7217,83 @@ test "jolt_jit_wave2b_rooted_conj_and_fast_assoc" {
     }
 }
 
+test "jolt_jit_mutable_fields_alias_and_publish_staged_values" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for quantum in [3u64, 1000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let nil_v = jolt.vm.value.JVal.nil()
+                let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "State", false,
+                    ["x", "tag", "z"], [true, false, true])
+                let obj = jolt.vm.heap.alloc_obj(mut vm.heap, .DeftypeInstance {
+                    type_id: tid, fields: [nil_v, jolt.vm.value.JVal.fixnum(9), nil_v]
+                })
+                let sx = jolt.vm.intern.intern_sym_spelling(mut vm.heap.intern.sym_spellings, .None, "x")
+                let read_x = jolt.vm.bytecode.add_get_field_ic_named(mut vm.ics, sx)
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("set-fields", "test", 6)
+                pb.add_arity(2, false)
+                pb.emit_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, 2, 0, read_x)
+                pb.emit_load_fixnum(5, 17)
+                // The third vector goes into the staging window. Its only
+                // remaining reference at return is through the last field.
+                for _ in 0..3u64 { pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 4, 5, 1) }
+                pb.emit_abc(jolt.vm.bytecode.OP_SET_FIELD_IC, 0, 4, 2)
+                pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 4, 0, 0)
+                pb.emit_load_fixnum(5, 31)
+                pb.emit_abc(jolt.vm.bytecode.OP_SET_FIELD_IC, 1, 5, 0)
+                pb.emit_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, 2, 0, read_x)
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let arena = jolt.vm.arena.arena_enter_id(mut vm.heap, vm.next_fiber_id)
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [obj, obj], quantum, 1)
+                assert res.ok() == .Some(jolt.vm.value.JVal.fixnum(31))
+                if quantum == 1000 { assert yields == 1 }
+                let (_, summary) = jolt.vm.arena.arena_exit_promote_id(mut vm.heap, arena, nil_v)
+                assert summary.committed
+                let .DeftypeInstance { fields, .. } = vm.heap.objs[obj.as_obj_id().to_u64()].obj else { assert false; return }
+                assert fields[0] == jolt.vm.value.JVal.fixnum(31)
+                assert fields[1] == jolt.vm.value.JVal.fixnum(9)
+                assert jolt.vm.ops.vec_nth(vm.heap, fields[2], 0).ok() == .Some(jolt.vm.value.JVal.fixnum(17))
+            }
+        }
+    }
+}
+
+test "jolt_jit_mutable_fields_require_write_permission_per_index" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for index in [0u8, 1u8, 2u8] {
+                let vm = jolt.vm.eval.Vm.new()
+                let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "Counter", false,
+                    ["key", "value"], [false, true])
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("new-fields", "test", 4)
+                pb.add_arity(0, false)
+                pb.emit_load_fixnum(1, 11)
+                pb.emit_load_fixnum(2, 12)
+                pb.emit_abc(jolt.vm.bytecode.OP_NEW_DEFTYPE, 0, tid.to_u8(), 2)
+                pb.emit_load_fixnum(3, 42)
+                pb.emit_abc(jolt.vm.bytecode.OP_SET_FIELD_IC, 0, 3, index)
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [], 1000, 1)
+                if index == 1 {
+                    let .Ok(out) = res else { assert false; return }
+                    assert yields == 1
+                    let .DeftypeInstance { fields, .. } = vm.heap.objs[out.as_obj_id().to_u64()].obj else { assert false; return }
+                    assert fields[0] == jolt.vm.value.JVal.fixnum(11)
+                    assert fields[1] == jolt.vm.value.JVal.fixnum(42)
+                } else {
+                    assert res.is_err()
+                }
+            }
+        }
+    }
+}
+
 test "jolt_jit_wave2b_field_ic_inline_pooled_and_invalidation" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

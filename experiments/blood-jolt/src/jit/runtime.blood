@@ -5335,7 +5335,8 @@ priv fn type_has_mutable_fields(env: jolt.vm.var_ns.VmEnv, type_id: u32) -> bool
 @overflow(wrap)
 priv fn invalidate_mutable_deftype_mirrors(mut engine: JitEngine) {
     let clear_mask = 0xFFFF_FFFF_FFFF_FFFFu64
-        ^ ((jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_INLINE | jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_POOLED) << 8u64)
+        ^ ((jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_INLINE | jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_POOLED
+            | jolt.jit.compiler_arm64.SP_OF_FLAGS_MUTABLE_FIELDS) << 8)
     for i in 0..engine.mutable_deftype_oids.len() {
         let ou = engine.mutable_deftype_oids[i].to_u64()
         if ou < engine.obj_fast_len {
@@ -5344,6 +5345,62 @@ priv fn invalidate_mutable_deftype_mirrors(mut engine: JitEngine) {
         }
     }
     engine.mutable_deftype_oids.clear()
+}
+
+// Mirror write permissions only for private inline fields. Larger layouts
+// and shared objects keep the ordinary checked store in the VM.
+priv fn track_mutable_deftype(
+    mut engine: JitEngine, heap: jolt.vm.heap.Heap, env: jolt.vm.var_ns.VmEnv, oid: u64, tid: u32, count: u64
+) -> u64 {
+    if !type_has_mutable_fields(env, tid) { return 0 }
+    if engine.mutable_deftype_oids.len() >= 4096 { invalidate_mutable_deftype_mirrors(mut engine) }
+    engine.mutable_deftype_oids.push(oid.to_u32())
+    if count > 3 || sp_is_shared(heap, oid) { return 0 }
+    let flags = 0u64
+    for i in 0..std.num.min(count, env.types[tid.to_u64()].mutable_fields.len()) {
+        if env.types[tid.to_u64()].mutable_fields[i] {
+            flags |= jolt.jit.compiler_arm64.SP_OF_FLAG_MUTABLE_FIRST << i
+        }
+    }
+    flags
+}
+
+priv fn publish_pending_store(engine: JitEngine, mut heap: jolt.vm.heap.Heap, oid: u32) {
+    let u = oid.to_u64()
+    let off = u * OF_WORDS
+    let header = engine.obj_fast[off + OF_META]
+    if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_DEFTYPE {
+        let count = (header >> 16) & 0xFFFF
+        let writable = header >> 8
+        if heap.arena_depth > 0 {
+            for i in 0..count {
+                if (writable & (jolt.jit.compiler_arm64.SP_OF_FLAG_MUTABLE_FIRST << i)) != 0 {
+                    let val = jolt.vm.value.JVal { word: engine.obj_fast[off + OF_WORD1 + i] }
+                    jolt.vm.arena.arena_guard_store(mut heap, .Some(oid), val)
+                }
+            }
+        }
+        let old = std.mem.replace(mut heap.objs[u].obj, .Free)
+        heap.objs[u].obj = match move old {
+            .DeftypeInstance { type_id, fields } => {
+                for i in 0..count {
+                    if (writable & (jolt.jit.compiler_arm64.SP_OF_FLAG_MUTABLE_FIRST << i)) != 0 {
+                        fields[i] = jolt.vm.value.JVal { word: engine.obj_fast[off + OF_WORD1 + i] }
+                    }
+                }
+                .DeftypeInstance { type_id, fields: move fields }
+            }
+            other => move other
+        }
+        return
+    }
+    let val = jolt.vm.value.JVal { word: engine.obj_fast[off + OF_WORD1] }
+    if heap.arena_depth > 0 { jolt.vm.arena.arena_guard_store(mut heap, .Some(oid), val) }
+    if heap.objs[u].obj is .MutCell { .. } {
+        heap.objs[u].obj = .MutCell { val }
+    } else if heap.objs[u].obj is .Atom { meta, validator, watches, .. } {
+        heap.objs[u].obj = .Atom { val, meta, validator, watches }
+    }
 }
 
 @overflow(wrap)
@@ -5375,10 +5432,6 @@ priv fn populate_obj_fields_mirror(
     if flen > 256u64 {
         return false
     }
-    let track_mut = is_dt && type_has_mutable_fields(env, tid)
-    if track_mut && engine.mutable_deftype_oids.len() >= 4096u64 {
-        invalidate_mutable_deftype_mirrors(mut engine)
-    }
     if flen <= 3u64 {
         match heap.objs[oid].obj {
             .RecordInstance { fields, .. } | .DeftypeInstance { fields, .. } => {
@@ -5389,10 +5442,8 @@ priv fn populate_obj_fields_mirror(
             _ => return false
         }
         let kind = if is_dt { jolt.jit.compiler_arm64.SP_OBJ_DEFTYPE } else { jolt.jit.compiler_arm64.SP_OBJ_RECORD }
-        engine.obj_fast[moff + OF_META] = kind | valid_bit | inline_bit | (flen << 16u64) | (tid.to_u64() << 32u64)
-        if track_mut {
-            engine.mutable_deftype_oids.push(oid.to_u32())
-        }
+        let writable = if is_dt { track_mutable_deftype(mut engine, heap, env, oid, tid, flen) } else { 0u64 }
+        engine.obj_fast[moff + OF_META] = kind | valid_bit | inline_bit | (writable << 8) | (flen << 16) | (tid.to_u64() << 32)
         return true
     }
     let coff = engine.vec_tail_cache_len
@@ -5421,10 +5472,8 @@ priv fn populate_obj_fields_mirror(
     }
     engine.obj_fast[moff + OF_WORD3] = (coff << 32u64) | flen
     let kind = if is_dt { jolt.jit.compiler_arm64.SP_OBJ_DEFTYPE } else { jolt.jit.compiler_arm64.SP_OBJ_RECORD }
+    if is_dt { let _ = track_mutable_deftype(mut engine, heap, env, oid, tid, flen) }
     engine.obj_fast[moff + OF_META] = kind | valid_bit | pooled_bit | (flen << 16u64) | (tid.to_u64() << 32u64)
-    if track_mut {
-        engine.mutable_deftype_oids.push(oid.to_u32())
-    }
     true
 }
 
@@ -9943,9 +9992,11 @@ priv fn fast_sparkplug_leaf_helper(
             if ou < of_len {
                 let moff = ou * OF_WORDS
                 let f16 = if op_c > 65535u64 { 65535u64 } else { op_c }
-                let inline_ok = op_c <= 3u64 && !type_has_mutable_fields(vm.env, aux32)
-                let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
-                    | (if inline_ok { jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_INLINE } else { 0u64 })
+                let inline_ok = op_c <= 3u64
+                let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | (if inline_ok {
+                    jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_INLINE
+                        | track_mutable_deftype(mut engine, vm.heap, vm.env, ou, aux32, op_c)
+                } else { 0u64 })
                 engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_DEFTYPE
                     | (flags << 8u64)
                     | (f16 << 16u64)
@@ -10549,6 +10600,12 @@ priv fn fast_sparkplug_leaf_helper(
                     .DeftypeInstance { type_id, fields: move fields }
                 }
                 other => move other
+            }
+            if ou < of_len && fidx_val < 3 {
+                let header = engine.obj_fast[ou * OF_WORDS + OF_META]
+                if (header & (jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_INLINE << 8)) == 0 && ((header >> 16) & 0xFFFF) <= 3 {
+                    let _ = populate_obj_fields_mirror(mut engine, vm.heap, vm.env, ou)
+                }
             }
             update_obj_field_mirror(mut engine, ou, fidx_val, val)
             1u8
@@ -13075,20 +13132,11 @@ priv fn sparkplug_run_seeded_burst(
             }
         }
         // Only this fiber runs inside call_native. All native readers see
-        // OF_WORD1. Publish before any helper, poll, GC, deopt or return.
+        // the mirror. Publish before any helper, poll, GC, deopt or return.
         let pending = engine.sp_ctx[jolt.jit.host.CTX_PENDING_STORE]
         if pending != 0 {
             engine.sp_ctx[jolt.jit.host.CTX_PENDING_STORE] = 0
-            let oid = pending.to_u32()
-            let val = jolt.vm.value.JVal { word: engine.obj_fast[oid.to_u64() * OF_WORDS + OF_WORD1] }
-            if vm.heap.arena_depth > 0u32 {
-                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(oid), val)
-            }
-            if vm.heap.objs[oid.to_u64()].obj is .MutCell { .. } {
-                vm.heap.objs[oid.to_u64()].obj = .MutCell { val }
-            } else if vm.heap.objs[oid.to_u64()].obj is .Atom { meta, validator, watches, .. } {
-                vm.heap.objs[oid.to_u64()].obj = .Atom { val, meta, validator, watches }
-            }
+            publish_pending_store(engine, mut vm.heap, pending.to_u32())
         }
         if engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] != jolt.vm.value.NO_ID.to_u64() || engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] != 0u64 {
             flush_sp_tvec_stage(mut engine, mut vm)

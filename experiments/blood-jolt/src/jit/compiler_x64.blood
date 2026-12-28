@@ -1742,6 +1742,10 @@ priv fn emit_sp_x64_guard_pending_store(mut a: jolt.jit.x64_asm.AsmBuf, target: 
     a.load_r_mem(jolt.jit.x64_asm.RDI, SP_X64_REGS, reg_disp(target))
     emit_sp_x64_load_obj_header(mut a, jolt.jit.x64_asm.RDI, jolt.jit.x64_asm.RSI, jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.R10,
         jolt.jit.host.JVAL_TAG16_OBJ, slow_lbl)
+    if (expected_meta & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_DEFTYPE {
+        a.mov_ri64(jolt.jit.x64_asm.R10, expected_meta | 0xFF)
+        a.and_rr(jolt.jit.x64_asm.RSI, jolt.jit.x64_asm.R10)
+    }
     a.cmp_ri32(jolt.jit.x64_asm.RSI, expected_meta.to_i32())
     let _ = a.jcc(jolt.jit.x64_asm.CC_NE, slow_lbl)
     a.load_r_mem(jolt.jit.x64_asm.R10, SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_PENDING_STORE))
@@ -1753,9 +1757,9 @@ priv fn emit_sp_x64_guard_pending_store(mut a: jolt.jit.x64_asm.AsmBuf, target: 
     a.bind_label(ready)
 }
 
-priv fn emit_sp_x64_stage_store(mut a: jolt.jit.x64_asm.AsmBuf, value: u16) {
+priv fn emit_sp_x64_stage_store(mut a: jolt.jit.x64_asm.AsmBuf, value: u16, field: u32) {
     a.load_r_mem(jolt.jit.x64_asm.RAX, SP_X64_REGS, reg_disp(value))
-    a.store_mem_r(jolt.jit.x64_asm.RDX, 8, jolt.jit.x64_asm.RAX)
+    a.store_mem_r(jolt.jit.x64_asm.RDX, 8 + field.to_i32() * 8, jolt.jit.x64_asm.RAX)
     a.store_mem_r(SP_X64_CTX, ctx_disp(jolt.jit.host.CTX_PENDING_STORE), jolt.jit.x64_asm.RDI)
 }
 
@@ -3709,7 +3713,7 @@ pub fn compile_sparkplug_x64_full(
                         let _ = a.jcc(jolt.jit.x64_asm.CC_NE, slow_lbl)
                     }
                     emit_sp_x64_check_steps_before_helper(mut a, mut stubs, pc, off)
-                    emit_sp_x64_stage_store(mut a, base_reg + argc)
+                    emit_sp_x64_stage_store(mut a, base_reg + argc, 0)
                     a.mov_ri64(jolt.jit.x64_asm.RAX, if cas { jolt.vm.value.JVal.fixnum(1).word } else { jolt.jit.host.JVAL_TRUE })
                     a.store_mem_r(SP_X64_REGS, reg_disp(base_reg), jolt.jit.x64_asm.RAX)
                     emit_sub_steps(mut a, 1)
@@ -4204,6 +4208,14 @@ pub fn compile_sparkplug_x64_full(
             .SetFieldIc { obj, val, ic_idx } => {
                 let resume_lbl = a.new_label()
                 emit_sp_x64_check_steps_before_helper(mut a, mut stubs, pc, off)
+                if ic_idx < 3 {
+                    let slow_lbl = a.new_label()
+                    emit_sp_x64_guard_pending_store(mut a, obj, jolt.jit.compiler_arm64.writable_field_meta(ic_idx), slow_lbl)
+                    emit_sp_x64_stage_store(mut a, val, ic_idx)
+                    emit_sub_steps(mut a, 1)
+                    let _ = a.jmp(resume_lbl)
+                    a.bind_label(slow_lbl)
+                }
                 emit_sp_x64_yield_site(mut a, yield_stub_lbl, resume_lbl, jolt.jit.compiler_arm64.HLP_SET_FIELD_IC, obj, val, 0u16, pc, ic_idx)
                 a.bind_label(resume_lbl)
             }
@@ -4510,7 +4522,7 @@ pub fn compile_sparkplug_x64_full(
                 let resume_lbl = a.new_label()
                 emit_sp_x64_check_steps_before_helper(mut a, mut stubs, pc, off)
                 emit_sp_x64_guard_pending_store(mut a, cell, jolt.jit.compiler_arm64.SP_PRIVATE_MUT_CELL_META, slow_lbl)
-                emit_sp_x64_stage_store(mut a, val)
+                emit_sp_x64_stage_store(mut a, val, 0)
                 emit_sub_steps(mut a, 1)
                 let _ = a.jmp(resume_lbl)
                 a.bind_label(slow_lbl)

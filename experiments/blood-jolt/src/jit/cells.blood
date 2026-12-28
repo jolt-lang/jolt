@@ -135,7 +135,12 @@ pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.He
     let regs = active_regs(engine, frames)
     let out = engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD]
     let pending = engine.sp_ctx[jolt.jit.host.CTX_PENDING_STORE]
-    let val_idx = pending.to_u32().to_u64() * jolt.jit.runtime.OF_WORDS + jolt.jit.runtime.OF_WORD1
+    let entry = pending.to_u32().to_u64() * jolt.jit.runtime.OF_WORDS
+    let values = entry + jolt.jit.runtime.OF_WORD1
+    let count = if pending == 0 { 0u64 }
+        else if (engine.obj_fast[entry] & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_DEFTYPE {
+            (engine.obj_fast[entry] >> 16) & 0xFFFF
+        } else { 1u64 }
     let staged = engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN]
     for i in 0..regs { mark(mut engine.obj_fast, base, end, engine.burst_regs[i]) }
     // A tail call can overwrite the register that held its own closure.
@@ -143,8 +148,8 @@ pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.He
         mark(mut engine.obj_fast, base, end, engine.burst_frames[i * jolt.jit.runtime.NF_WORDS + jolt.jit.runtime.NF_CLOSURE])
     }
     mark(mut engine.obj_fast, base, end, out)
-    if pending != 0 {
-        let v = engine.obj_fast[val_idx]
+    for i in values..values + count {
+        let v = engine.obj_fast[i]
         mark(mut engine.obj_fast, base, end, v)
     }
     for i in 0..staged { mark(mut engine.obj_fast, base, end, engine.tvec_stage_buf[i]) }
@@ -182,8 +187,8 @@ pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.He
         engine.burst_frames[f] = resolve(engine.obj_fast, base, end, engine.burst_frames[f])
     }
     engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD] = resolve(engine.obj_fast, base, end, out)
-    if pending != 0 {
-        engine.obj_fast[val_idx] = resolve(engine.obj_fast, base, end, engine.obj_fast[val_idx])
+    for i in values..values + count {
+        engine.obj_fast[i] = resolve(engine.obj_fast, base, end, engine.obj_fast[i])
     }
     for i in 0..staged {
         engine.tvec_stage_buf[i] = resolve(engine.obj_fast, base, end, engine.tvec_stage_buf[i])
