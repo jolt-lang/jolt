@@ -2102,12 +2102,14 @@
                 (col (and (pmap? pos) (jolt-get pos hc-kw-column #f)))
                 (forms (list (list 'aot-enter-unit! base (or col 1) site) form)))
            (let-values (((p get) (open-bytevector-output-port)))
-             (compile-to-port
-               (if name
-                   (cons (list 'jolt-restore-eval-markers! name base
-                               (list 'quote (jolt-marker-table scm base))) forms)
-                   forms)
-               p)
+             (sa-call-with-compile-settings ce-load-compile-settings
+               (lambda ()
+                 (compile-to-port
+                   (if name
+                       (cons (list 'jolt-restore-eval-markers! name base
+                                   (list 'quote (jolt-marker-table scm base))) forms)
+                       forms)
+                   p)))
              (let ((chunk (get)))
                (put-bytevector out chunk)
                (put-bytevector out leave)

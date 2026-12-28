@@ -314,6 +314,19 @@
              (cond ((fx=? level 0) (vector-ref node (fxand i 31)))
                    ((vector? node) (descend (vector-ref node (fxand (fxsra i level) 31)) (fx- level 5)))
                    (else (pv-trie-ref-from node level i)))))))))
+;; pvec-nth-in-range for an index the source spells as a constant, which is nearly
+;; always destructuring: the tail read is still inline, and it is the whole of a
+;; vector of 32 or fewer, but the trie descent is a call. A fn that takes a
+;; vector apart has one of these per name, and the descent, never taken, was most
+;; of what Chez compiled for it (malli.impl.util/-every-pred). P and I are each
+;; evaluated once.
+(define-syntax pvec-nth-const/i
+  (syntax-rules ()
+    ((_ p0 i0)
+     (let* ((p p0) (i i0) (tail (pvec-tail p)) (tailoff (fx- (pvec-cnt p) (vector-length tail))))
+       (if (fx>=? i tailoff)
+           (vector-ref tail (fx- i tailoff))
+           (pv-trie-ref-from (pvec-root p) (pvec-shift p) i))))))
 ;; (pvec-ref-or p i miss): the element at I when I is a fixnum inside P's range,
 ;; else MISS, evaluated only then. The in-range read every hot vector path opens
 ;; with, so the fast case is one inline test and the slow case keeps each
