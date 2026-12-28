@@ -3190,3 +3190,118 @@ test "jolt_rt_core_chunked_seqs_and_lazy_pipeline" {
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_rt_core_atom_fast_paths_arities_validators_watches_and_cas_retry" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    // 1. Zero-alloc check across 100 iterations of fast reset! and 2/3/4-arg swap! (no validator/watches)
+    let bench_src = "(do (def __atom_zero_alloc_bench (fn [n] (let [a (atom 0)] (loop [i 0] (if (< i n) (do (reset! a i) (swap! a inc) (swap! a + 10) (swap! a + 1 2) (recur (inc i))) @a))))) true)"
+    let _ = core(mut vm, mut rt, "load-string", [sv(mut vm, bench_src)])
+    expect_i64(vm, call_ok(mut vm, mut rt, "user", "__atom_zero_alloc_bench", [fx(1)]), 14)
+    let b1 = vm.heap.objs.len()
+    expect_i64(vm, call_ok(mut vm, mut rt, "user", "__atom_zero_alloc_bench", [fx(1)]), 14)
+    let d1 = vm.heap.objs.len() - b1
+    let b2 = vm.heap.objs.len()
+    expect_i64(vm, call_ok(mut vm, mut rt, "user", "__atom_zero_alloc_bench", [fx(100)]), 113)
+    let d100 = vm.heap.objs.len() - b2
+    assert d100 == d1
+
+    // 2. Full end-to-end Clojure coverage: fast/slow reset!, 2/3/4/5-arg swap! & swap-vals!,
+    //    validator acceptance/rejection, watch order & args, and CAS retries (fast & slow).
+    let src = """
+    (let [;; A. Fast path 2/3/4/5-arg swap! and swap-vals! + reset!
+          a (atom 0)
+          r-rst (reset! a 10)
+          r-s2 (swap! a inc)
+          r-s3 (swap! a + 5)
+          r-s4 (swap! a + 2 3)
+          r-s5 (swap! a + 1 2 4)
+          r-sv2 (swap-vals! a inc)
+          r-sv3 (swap-vals! a + 10)
+          r-sv4 (swap-vals! a + 3 7)
+          r-sv5 (swap-vals! a + 1 2 3)
+
+          ;; B. Validator acceptance & rejection (state unchanged on error) across reset!/swap!/swap-vals!
+          va (atom 5 :validator #(and (integer? %) (pos? %)))
+          v-ok-rst (reset! va 10)
+          v-err-rst (try (reset! va 0) :bad (catch Exception _ [:err @va]))
+          v-err-s2 (try (swap! va (fn [_] -1)) :bad (catch Exception _ [:err @va]))
+          v-err-s3 (try (swap! va - 20) :bad (catch Exception _ [:err @va]))
+          v-err-s4 (try (swap! va - 5 10) :bad (catch Exception _ [:err @va]))
+          v-err-s5 (try (swap! va - 2 3 10) :bad (catch Exception _ [:err @va]))
+          v-err-sv3 (try (swap-vals! va - 100) :bad (catch Exception _ [:err @va]))
+          v-ok-sv4 (swap-vals! va + 2 3)
+
+          ;; C. Multiple watches: exact order, exact 4 args [k r old new], and committed @r visible
+          wlog (atom [])
+          wa (atom 1)
+          _ (add-watch wa :w1 (fn [k r o n] (swap! wlog conj [k (= r wa) o n @r])))
+          _ (add-watch wa :w2 (fn [k r o n] (swap! wlog conj [k (= r wa) o n @r])))
+          _ (reset! wa 2)
+          _ (swap! wa inc)
+          _ (swap! wa + 10)
+          _ (swap! wa + 1 2)
+          _ (swap-vals! wa + 3 4)
+          _ (remove-watch wa :w1)
+          _ (remove-watch wa :w2)
+          ;; Now watches map is empty -> returns to fast path cleanly
+          w-after (reset! wa 99)
+          w-after-swap (swap! wa + 1)
+
+          ;; D. CAS retry on fast path (f mutates atom on first attempt -> HFN_RT_ATOM_CAS_FAST returns 0 -> retries!)
+          ca (atom 10)
+          c-tries (atom 0)
+          c-res (swap! ca (fn [old x]
+                            (let [n (swap! c-tries inc)]
+                              (when (= n 1)
+                                (reset! ca 50))
+                              (+ old x)))
+                       7)
+          ;; Same for swap-vals! -> must return [retried-old new], i.e. [50 58]
+          ca2 (atom 10)
+          c2-tries (atom 0)
+          c2-res (swap-vals! ca2 (fn [old x y]
+                                   (let [n (swap! c2-tries inc)]
+                                     (when (= n 1)
+                                       (reset! ca2 50))
+                                     (+ old x y)))
+                             3 5)
+
+          ;; E. Dynamic watch/validator installed during swap! f -> fast CAS returns -1 -> falls back to compare-and-set!
+          da (atom 1)
+          d-wlog (atom [])
+          d-res (swap! da (fn [old]
+                            (add-watch da :late (fn [k _ o n] (swap! d-wlog conj [k o n])))
+                            (+ old 9)))
+
+          ;; F. Validator mutates atom during validation -> slow compare-and-set! returns false -> retries cleanly!
+          ma (atom 1)
+          m-vcalls (atom 0)
+          _ (set-validator! ma (fn [nv]
+                                 (let [n (swap! m-vcalls inc)]
+                                   (when (= n 2)
+                                     (reset! ma 20))
+                                   (pos? nv))))
+          m-res (swap! ma + 5)
+
+          ;; G. Non-atom error preservation for reset! and swap!
+          non-atom-rst (try (reset! 42 1) :bad (catch Exception _ :err))
+          non-atom-sw (try (swap! (volatile! 1) inc) :bad (catch Exception _ :err))]
+      [[r-rst r-s2 r-s3 r-s4 r-s5 r-sv2 r-sv3 r-sv4 r-sv5 @a]
+       [v-ok-rst v-err-rst v-err-s2 v-err-s3 v-err-s4 v-err-s5 v-err-sv3 v-ok-sv4 @va]
+       [(count @wlog) (first @wlog) (last @wlog) w-after w-after-swap @wa]
+       [c-res @c-tries @ca c2-res @c2-tries @ca2]
+       [d-res @d-wlog @da]
+       [m-res @m-vcalls @ma]
+       [non-atom-rst non-atom-sw]])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[[10 11 16 21 28 [28 29] [29 39] [39 49] [49 55] 55] [10 [:err 10] [:err 10] [:err 10] [:err 10] [:err 10] [:err 10] [10 15] 15] [10 [:w1 true 1 2 2] [:w2 true 16 23 23] 99 100 100] [57 2 57 [50 58] 2 58] [10 [[:late 1 10]] 10] [25 4 25] [:err :err]]"
+    )
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

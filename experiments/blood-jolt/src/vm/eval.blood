@@ -230,6 +230,8 @@ pub const HFN_ST_DROP_FAST: u32 = 210
 pub const HFN_CORE_ADD_PROMOTE: u32 = 211
 pub const HFN_CORE_SUB_PROMOTE: u32 = 212
 pub const HFN_CORE_MUL_PROMOTE: u32 = 213
+pub const HFN_RT_ATOM_RESET_FAST: u32 = 214
+pub const HFN_RT_ATOM_CAS_FAST: u32 = 215
 
 pub const LAZY_FORCE_PROTO_ID: u32 = 4u32
 pub const DELAY_FORCE_PROTO_ID: u32 = 5u32
@@ -833,6 +835,8 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_CORE_ADD_PROMOTE, "clojure.core/+'")
     reg_builtin_host(mut vm, HFN_CORE_SUB_PROMOTE, "clojure.core/-'")
     reg_builtin_host(mut vm, HFN_CORE_MUL_PROMOTE, "clojure.core/*'")
+    reg_builtin_host(mut vm, HFN_RT_ATOM_RESET_FAST, "__rt/atom-reset-fast")
+    reg_builtin_host(mut vm, HFN_RT_ATOM_CAS_FAST, "__rt/atom-cas-fast")
     move vm
 }
 
@@ -5854,6 +5858,41 @@ priv fn fast_eval_small(
             let validator = if argc >= 3u64 { a2 } else { nil_v }
             .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: init_v, meta, validator, watches: nil_v })))
         }
+        HFN_RT_ATOM_RESET_FAST => {
+            if argc != 2u64 || !a0.is_obj() {
+                return .Some(.Ok(jolt.vm.value.JVal.false_val()))
+            }
+            let u = a0.as_obj_id().to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                if vm.heap.objs[u].obj is .Atom { meta, validator, watches, .. } {
+                    if validator.is_nil() && atom_watches_empty(vm.heap, watches) {
+                        vm.heap.objs[u].obj = .Atom { val: a1, meta, validator, watches }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
+                        return .Some(.Ok(jolt.vm.value.JVal.true_val()))
+                    }
+                }
+            }
+            .Some(.Ok(jolt.vm.value.JVal.false_val()))
+        }
+        HFN_RT_ATOM_CAS_FAST => {
+            if argc != 3u64 || !a0.is_obj() {
+                return .Some(.Ok(jolt.vm.value.JVal.fixnum(-1)))
+            }
+            let u = a0.as_obj_id().to_u64()
+            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
+                    if validator.is_nil() && atom_watches_empty(vm.heap, watches) {
+                        if val.word == a1.word {
+                            vm.heap.objs[u].obj = .Atom { val: a2, meta, validator, watches }
+                            jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
+                            return .Some(.Ok(jolt.vm.value.JVal.fixnum(1)))
+                        }
+                        return .Some(.Ok(jolt.vm.value.JVal.fixnum(0)))
+                    }
+                }
+            }
+            .Some(.Ok(jolt.vm.value.JVal.fixnum(-1)))
+        }
         HFN_ST_REDUCE_KV_ENTRIES => {
             if argc == 0u64 || a0.is_nil() {
                 return .Some(.Ok(vm.heap.empty_vec_val))
@@ -5918,6 +5957,25 @@ priv fn fast_eval_small(
             .Some(.Ok(sm))
         }
         _ => .None
+    }
+}
+
+priv fn atom_watches_empty(heap: jolt.vm.heap.Heap, watches: jolt.vm.value.JVal) -> bool {
+    if watches.is_nil() {
+        return true
+    }
+    if !watches.is_obj() {
+        return false
+    }
+    let wu = watches.as_obj_id().to_u64()
+    if wu >= heap.objs.len() || !heap.objs[wu].alive {
+        return false
+    }
+    match heap.objs[wu].obj {
+        .ArrayMap { entries, .. } => entries.is_empty()
+        .HashMap { count, .. } => count == 0u32
+        .SortedMap { count, .. } => count == 0u32
+        _ => false
     }
 }
 

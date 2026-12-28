@@ -11605,6 +11605,57 @@ priv fn dispatch_clojure_core(
 // VM bytecode wrappers for stateful ops (atom/swap!/reset!/deref/force/vswap!/alter-meta!/vary-meta)
 // ============================================================================
 
+priv fn emit_atom_swap_fixed_arity(
+    mut pb: jolt.rt.seq_transduce.ProtoBuilder,
+    extra_args: u8,
+    return_vals: bool,
+    h_atom_cas_fast: u32,
+    cas_vid: u32
+) {
+    let param_cnt = 2u16 + extra_args.to_u16()
+    pb.add_arity(param_cnt, false)
+    // r0=atom, r1=f, (r2=x), (r3=y)
+    // r4=old, r5=new, r6..r9=call frame/args, r10=const, r11=cmp
+    let j_retry = pb.pc()
+    pb.emit_abc(jolt.vm.bytecode.OP_DEREF, 4u8, 0u8, 0u8) // r4 = old = @atom
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 1u8, 0u8) // r6 = f
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 4u8, 0u8) // r7 = old
+    if extra_args >= 1u8 {
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 2u8, 0u8) // r8 = x
+    }
+    if extra_args >= 2u8 {
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 3u8, 0u8) // r9 = y
+    }
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 6u8, 1u8 + extra_args) // r5 = new = f(old, ...)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 0u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 4u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 5u8, 0u8)
+    pb.emit_call_host(6u16, h_atom_cas_fast, 3u8) // r6 = 1 (ok), 0 (retry), -1 (slow)
+    pb.emit_load_fixnum(10u8, 1i16)
+    pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 11u8, 6u8, 10u8)
+    let j_done_fast = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 11u8)
+    pb.emit_load_fixnum(10u8, 0i16)
+    pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 11u8, 6u8, 10u8)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 11u8, j_retry)
+    // Slow path (st == -1): validator, watches, or non-atom error via compare-and-set!
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 6u8, cas_vid.to_u16())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 0u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 4u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 5u8, 0u8)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 3u8)
+    let j_done_slow = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 6u8)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, j_retry)
+    let done_pc = pb.pc()
+    pb.patch_jump(j_done_fast, done_pc)
+    pb.patch_jump(j_done_slow, done_pc)
+    if return_vals {
+        pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 0u8, 4u8, 2u8) // [r4, r5] = [old, new]
+        pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    } else {
+        pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 5u8, 0u8, 0u8) // new
+    }
+}
+
 priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     let h_delay_make = jolt.vm.eval.register_host_fn(mut vm, "__rt/delay-make")
     let h_delay_check = jolt.vm.eval.register_host_fn(mut vm, "__rt/delay-check")
@@ -11613,6 +11664,8 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     let h_atom_set = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-set-val")
     let h_atom_cas = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-cas-val")
     let h_atom_alloc = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-alloc")
+    let h_atom_reset_fast = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-reset-fast")
+    let h_atom_cas_fast = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-cas-fast")
     let h_rk_entries = jolt.vm.eval.register_host_fn(mut vm, "__st/reduce-kv-entries")
     let h_iae = jolt.vm.eval.register_host_fn(mut vm, "__st/throw-iae")
     let apply_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "apply") ?? 0u32
@@ -11781,9 +11834,15 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     pb_rv2.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     let rv_vid = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "reset-vals!", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_rv2.finish(mut vm)))
 
-    // reset!(atom, new_val) = (second (reset-vals! atom new_val))
+    // reset!(atom, new_val): zero-alloc fast path when no validator/watches, else (second (reset-vals! atom new_val))
     let pb_rst = jolt.rt.seq_transduce.ProtoBuilder.new("reset!", "clojure.core", 6u16)
     pb_rst.add_arity(2u16, false)
+    pb_rst.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_rst.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    pb_rst.emit_call_host(2u16, h_atom_reset_fast, 2u8)
+    let jrst_slow = pb_rst.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 2u8)
+    pb_rst.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
+    pb_rst.patch_jump(jrst_slow, pb_rst.pc())
     pb_rst.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, rv_vid.to_u16())
     pb_rst.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
     pb_rst.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
@@ -11849,24 +11908,11 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     pb_cas.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     let cas_vid = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "compare-and-set!", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_cas.finish(mut vm)))
 
-    // swap-vals!(atom, f, & args) — true CAS retry loop across fiber interleavings!
+    // swap-vals!(atom, f, & args) — fixed arities [a f], [a f x], [a f x y] with zero-alloc CAS fast path + variadic
     let pb_sv = jolt.rt.seq_transduce.ProtoBuilder.new("swap-vals!", "clojure.core", 12u16)
-    pb_sv.add_arity(2u16, false) // r0=atom, r1=f
-    let jsv2_retry = pb_sv.pc()
-    pb_sv.emit_abc(jolt.vm.bytecode.OP_DEREF, 2u8, 0u8, 0u8) // r2 = old
-    pb_sv.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_sv.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
-    pb_sv.emit_abc(jolt.vm.bytecode.OP_CALL, 3u8, 3u8, 1u8) // r3 = new = f(old)
-    pb_sv.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, cas_vid.to_u16())
-    pb_sv.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 0u8, 0u8)
-    pb_sv.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
-    pb_sv.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 3u8, 0u8)
-    pb_sv.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 4u8, 3u8) // cas(atom, old, new)
-    let jsv2_ok = pb_sv.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 4u8)
-    pb_sv.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jsv2_retry)
-    pb_sv.patch_jump(jsv2_ok, pb_sv.pc())
-    pb_sv.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 0u8, 2u8, 2u8) // [r2, r3] = [old, new]
-    pb_sv.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    emit_atom_swap_fixed_arity(mut pb_sv, 0u8, true, h_atom_cas_fast, cas_vid)
+    emit_atom_swap_fixed_arity(mut pb_sv, 1u8, true, h_atom_cas_fast, cas_vid)
+    emit_atom_swap_fixed_arity(mut pb_sv, 2u8, true, h_atom_cas_fast, cas_vid)
     pb_sv.add_arity(2u16, true) // r0=atom, r1=f, r2=more
     // Realize `more` into a persistent vec in r3 once so retries reuse the same extra args.
     pb_sv.emit_load_const(3u8, vm.heap.empty_vec_val)
@@ -11908,16 +11954,11 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     pb_sv.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     let sv_vid = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "swap-vals!", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_sv.finish(mut vm)))
 
-    // swap!(atom, f, & args)
-    let pb_sw = jolt.rt.seq_transduce.ProtoBuilder.new("swap!", "clojure.core", 8u16)
-    pb_sw.add_arity(2u16, false)
-    pb_sw.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, sv_vid.to_u16())
-    pb_sw.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_sw.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
-    pb_sw.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 2u8, 2u8)
-    pb_sw.emit_load_fixnum(3u8, 1i16)
-    pb_sw.emit_abc(jolt.vm.bytecode.OP_NTH, 0u8, 2u8, 3u8)
-    pb_sw.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    // swap!(atom, f, & args) — zero-alloc fixed arities [a f], [a f x], [a f x y] + variadic [a f & more]
+    let pb_sw = jolt.rt.seq_transduce.ProtoBuilder.new("swap!", "clojure.core", 12u16)
+    emit_atom_swap_fixed_arity(mut pb_sw, 0u8, false, h_atom_cas_fast, cas_vid)
+    emit_atom_swap_fixed_arity(mut pb_sw, 1u8, false, h_atom_cas_fast, cas_vid)
+    emit_atom_swap_fixed_arity(mut pb_sw, 2u8, false, h_atom_cas_fast, cas_vid)
     pb_sw.add_arity(2u16, true) // r0=atom, r1=f, r2=more
     pb_sw.emit_load_const(3u8, vm.heap.empty_vec_val)
     pb_sw.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 0u8)

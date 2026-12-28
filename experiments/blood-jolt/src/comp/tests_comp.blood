@@ -1865,3 +1865,129 @@ test "jolt_comp_multi_arg_arith_and_bitwise_intrinsics" {
     assert add_ops == 4u64
     assert call_ops == 0u64
 }
+
+test "jolt_comp_literal_base_edit_chains_and_max_group_8" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+
+    // 1. Literal-base unconditional chains: assoc/dissoc/update, 2-step assoc+dissoc, empty base, all dissoc'd
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [i 7 r (-> {:a i :b 2 :c 3 :d 4} (assoc :e (+ i 1)) (assoc :f (+ i 2)) (dissoc :b) (assoc :g (+ i 3)))] [(keys r) (= r {:a 7 :c 3 :d 4 :e 8 :f 9 :g 10})])")
+        == "[(:a :c :d :e :f :g) true]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [i 5 r (-> {:a i :b 2} (assoc :c (+ i 1)) (dissoc :b))] [(= r {:a 5 :c 6}) (keys r)])")
+        == "[true (:a :c)]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "[(-> {} (assoc :a 1) (assoc :b 2) (assoc :c 3)) (-> {:a 1 :b 2} (dissoc :a) (dissoc :b)) (-> {:a 1 :b 2} (update :a inc) (update :a * 10) (update :c (fn [x] (if (nil? x) 99 x))))]")
+        == "[{:a 1, :b 2, :c 3} {} {:a 20, :b 2, :c 99}]"
+
+    // 2. Exact source evaluation order & side effects on literal-base unconditional & cond-> chains
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [log (atom []) r (-> {:a (do (swap! log conj :base-a) 1) :b (do (swap! log conj :base-b) 2)} (assoc :c (do (swap! log conj :c) 3)) (update :a (fn [x] (swap! log conj [:upd-a x]) (+ x 10))) (dissoc :b) (assoc :d (do (swap! log conj :d) 4)))] [(= r {:a 11 :c 3 :d 4}) @log])")
+        == "[true [:base-a :base-b :c [:upd-a 1] :d]]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [log (atom []) f (fn [flag1 flag2] (cond-> {:a (do (swap! log conj :base) 1) :b 2} (do (swap! log conj :t1) flag1) (assoc :c (do (swap! log conj :c) 3)) (do (swap! log conj :t2) flag2) (update :a (fn [x] (swap! log conj [:ua x]) (+ x 5))) false (assoc :never (do (swap! log conj :bad) 99)))) r1 (f true false) l1 @log _ (reset! log []) r2 (f false true) l2 @log] [(= r1 {:a 1 :b 2 :c 3}) l1 (= r2 {:a 6 :b 2}) l2])")
+        == "[true [:base :t1 :c :t2] true [:base :t1 :t2 [:ua 1]]]"
+
+    // 3. Conditional dissoc, conditional assoc, and repeated conditional update on base & non-base keys
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [f (fn [rm-a chg-b] (cond-> {:a 1 :b 2 :c 3} rm-a (dissoc :a) chg-b (assoc :b 20) true (assoc :d 4) rm-a (dissoc :missing)))] [(= (f true true) {:b 20 :c 3 :d 4}) (= (f true false) {:b 2 :c 3 :d 4}) (= (f false true) {:a 1 :b 20 :c 3 :d 4}) (= (f false false) {:a 1 :b 2 :c 3 :d 4})])")
+        == "[true true true true]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [f (fn [p q] (cond-> {:a 10 :b 1} p (update :a + 5) q (update :a * 2) p (update :z (fn [x] (if (nil? x) 100 (inc x)))) q (update :z (fn [x] (if (nil? x) 200 (inc x))))))] [(= (f false false) {:a 10 :b 1}) (= (f true false) {:a 15 :b 1 :z 100}) (= (f false true) {:a 20 :b 1 :z 200}) (= (f true true) {:a 30 :b 1 :z 101})])")
+        == "[true true true true]"
+
+    // 4. nil and false values preserved in base literal, assoc, and update
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [f (fn [flag] (cond-> {:a false :b nil :c 1} flag (assoc :a nil) (not flag) (assoc :b false) true (assoc :d false) flag (assoc :e nil)))] (let [r1 (f true) r2 (f false)] [(contains? r1 :a) (:a r1) (contains? r1 :b) (:b r1) (:d r1) (contains? r1 :e) (:e r1) (contains? r2 :a) (:a r2) (contains? r2 :b) (:b r2) (contains? r2 :e)]))")
+        == "[true nil true nil false true nil true false true false false]"
+
+    // 5. with-redefs on update, assoc, dissoc on literal-base chains (base side effects still run ONCE)
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [log (atom []) orig-upd update] (with-redefs [update (fn [m k f & xs] (swap! log conj [:u k]) (apply orig-upd m k f xs))] (let [r (cond-> {:a (do (swap! log conj :base) 1) :b 2} true (update :a inc) true (update :b + 10))] [(= r {:a 2 :b 12}) @log])))")
+        == "[true [:base [:u :a] [:u :b]]]"
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [log (atom []) orig-assoc assoc orig-dissoc dissoc] (with-redefs [assoc (fn [m & kvs] (swap! log conj :assoc) (apply orig-assoc m kvs)) dissoc (fn [m & ks] (swap! log conj :dissoc) (apply orig-dissoc m ks))] (let [r (-> {:a (do (swap! log conj :base) 1) :b 2} (assoc :c 3) (dissoc :b) (assoc :d 4))] [(= r {:a 1 :c 3 :d 4}) @log])))")
+        == "[true [:base :assoc :dissoc :assoc]]"
+
+    // 6. >8 total distinct keys fallback (unconditional & cond->), user-meta preservation, and MAX_GROUP=8 dynamic chains
+    assert eval_rt_pr(mut vm, mut rt,
+        "(let [r1 (-> {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5} (assoc :k6 6) (assoc :k7 7) (assoc :k8 8) (assoc :k9 9)) r2 (cond-> {:k1 1 :k2 2 :k3 3 :k4 4 :k5 5} true (assoc :k6 6) true (assoc :k7 7) true (assoc :k8 8) (even? 2) (assoc :k9 9)) r3 (-> (with-meta {:a 1 :b 2} {:tag :keep}) (assoc :c 3) (assoc :d 4)) r4 (-> ^{:tag :lit-meta} {:a 1 :b 2} (assoc :c 3) (assoc :d 4)) m {} r5 (-> m (assoc :a 1) (assoc :b 2) (assoc :c 3) (assoc :d 4) (assoc :e 5) (assoc :f 6) (assoc :g 7) (assoc :h 8)) r6 (-> r5 (dissoc :a) (dissoc :b) (dissoc :c) (dissoc :d) (dissoc :e) (dissoc :f) (dissoc :g))] [(count r1) (:k9 r1) (count r2) (:k9 r2) (:tag (meta r3)) (:tag (meta r4)) (count r5) (:h r5) r6])")
+        == "[9 9 9 9 :keep :lit-meta 8 8 {:h 8}]"
+
+    // 7. Bytecode verification: NO intermediate OP_MAKE_MAP, NO edit-chain-safe?, NO edit-get
+    let rctx = jolt.comp.form.ReadContext.with_ns("user")
+    let h_ecs = vm.host_fn_by_name.lookup("jolt.comp/edit-chain-safe?") ?? jolt.vm.value.NO_ID
+    let h_ess = vm.host_fn_by_name.lookup("jolt.comp/edit-slot-safe?") ?? jolt.vm.value.NO_ID
+    let h_eg = vm.host_fn_by_name.lookup("jolt.comp/edit-get") ?? jolt.vm.value.NO_ID
+    let h_aw = vm.host_fn_by_name.lookup("jolt.comp/assoc-when") ?? jolt.vm.value.NO_ID
+
+    // 7a. Pure literal-base unconditional chain: exactly 1 OP_MAKE_MAP, 0 edit-chain-safe?/edit-slot-safe?/edit-get
+    let fn1_src = "(fn [i] (-> {:a i :b 2 :c 3 :d 4} (assoc :e (+ i 1)) (assoc :f (+ i 2)) (dissoc :b) (assoc :g (+ i 3))))"
+    let fn1_form = match jolt.comp.form.read_one_form(mut vm.heap, mut rctx, fn1_src) {
+        .Ok(.Some(f)) => f
+        _ => { assert false; jolt.vm.value.JVal.nil() }
+    }
+    let p1_before = vm.protos.len()
+    let p1_outer = jolt.comp.compiler.compile_form_to_proto(mut vm, "user", fn1_form, "lit_uncond_outer").ok() ?? 0u32
+    assert p1_before < p1_outer.to_u64()
+    let make_map_1: u64 = 0u64
+    let bad_host_1: u64 = 0u64
+    let code1 = vm.protos[p1_before].code
+    let pc1: u64 = 0u64
+    while pc1 < code1.len() {
+        let w = code1[pc1]
+        let op = jolt.vm.bytecode.dec_op(w)
+        if op == jolt.vm.bytecode.OP_MAKE_MAP {
+            make_map_1 += 1u64
+        } else if op == jolt.vm.bytecode.OP_WIDE_ARG && jolt.vm.bytecode.dec_a(w) == jolt.vm.bytecode.WIDE_ARG_MAKE_MAP {
+            make_map_1 += 1u64
+        } else if op == jolt.vm.bytecode.OP_CALL_HOST {
+            let hid = jolt.vm.bytecode.dec_b(w).to_u32()
+            if hid == h_ecs || hid == h_ess || hid == h_eg { bad_host_1 += 1u64 }
+        } else if op == jolt.vm.bytecode.OP_WIDE_REG && jolt.vm.bytecode.dec_a(w) == jolt.vm.bytecode.OP_CALL_HOST {
+            let hid = jolt.vm.bytecode.dec_u16_lo(code1[pc1 + 1u64]).to_u32()
+            if hid == h_ecs || hid == h_ess || hid == h_eg { bad_host_1 += 1u64 }
+        }
+        pc1 += jolt.vm.bytecode.instr_word_len(w).to_u64()
+    }
+    assert make_map_1 == 1u64
+    assert bad_host_1 == 0u64
+
+    // 7b. Literal-base cond-> chain: 0 OP_MAKE_MAP, 1 assoc-when, 0 edit-chain-safe?/edit-slot-safe?/edit-get
+    let fn2_src = "(fn [i] (cond-> {:a i :b 1 :c 2} true (update :a inc) (even? i) (assoc :d 10) (odd? i) (dissoc :b)))"
+    let fn2_form = match jolt.comp.form.read_one_form(mut vm.heap, mut rctx, fn2_src) {
+        .Ok(.Some(f)) => f
+        _ => { assert false; jolt.vm.value.JVal.nil() }
+    }
+    let p2_before = vm.protos.len()
+    let p2_outer = jolt.comp.compiler.compile_form_to_proto(mut vm, "user", fn2_form, "lit_cond_outer").ok() ?? 0u32
+    assert p2_before < p2_outer.to_u64()
+    let make_map_2: u64 = 0u64
+    let assoc_when_2: u64 = 0u64
+    let bad_host_2: u64 = 0u64
+    let code2 = vm.protos[p2_before].code
+    let pc2: u64 = 0u64
+    while pc2 < code2.len() {
+        let w = code2[pc2]
+        let op = jolt.vm.bytecode.dec_op(w)
+        if op == jolt.vm.bytecode.OP_MAKE_MAP {
+            make_map_2 += 1u64
+        } else if op == jolt.vm.bytecode.OP_WIDE_ARG && jolt.vm.bytecode.dec_a(w) == jolt.vm.bytecode.WIDE_ARG_MAKE_MAP {
+            make_map_2 += 1u64
+        } else if op == jolt.vm.bytecode.OP_CALL_HOST {
+            let hid = jolt.vm.bytecode.dec_b(w).to_u32()
+            if hid == h_aw { assoc_when_2 += 1u64 }
+            if hid == h_ecs || hid == h_ess || hid == h_eg { bad_host_2 += 1u64 }
+        } else if op == jolt.vm.bytecode.OP_WIDE_REG && jolt.vm.bytecode.dec_a(w) == jolt.vm.bytecode.OP_CALL_HOST {
+            let hid = jolt.vm.bytecode.dec_u16_lo(code2[pc2 + 1u64]).to_u32()
+            if hid == h_aw { assoc_when_2 += 1u64 }
+            if hid == h_ecs || hid == h_ess || hid == h_eg { bad_host_2 += 1u64 }
+        }
+        pc2 += jolt.vm.bytecode.instr_word_len(w).to_u64()
+    }
+    assert make_map_2 == 0u64
+    assert assoc_when_2 == 1u64
+    assert bad_host_2 == 0u64
+}
