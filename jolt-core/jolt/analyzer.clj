@@ -1114,13 +1114,17 @@
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
 ;; token and the analyzed args. The Chez back end lowers it to a runtime
 ;; constructor dispatch.
-(defn- analyze-ctor [ctx class args env]
+(defn- analyze-ctor [ctx class form args env]
   ;; Qualify a bare (Name. …) to its deftype's FQN when THIS ns defined the deftype,
   ;; so a deftype named like a built-in host class (tools.reader's PushbackReader)
   ;; resolves to the deftype here while an unrelated ns's bare (PushbackReader. …)
   ;; still reaches java.io.PushbackReader.
-  (host-new (or (deftype-ctor-class ctx class) class)
-            (mapv #(analyze ctx % env) args)))
+  ;; A throwable is captured where it is constructed, so the node takes the
+  ;; form's position as a call's does.
+  (let [node (host-new (or (deftype-ctor-class ctx class) class)
+                       (mapv #(analyze ctx % env) args))
+        p (or (form-position form) (current-form-position))]
+    (if p (assoc node :pos p) node)))
 
 ;; jolt.ffi/__ccallable: the foreign-CALLBACK form (via the jolt.ffi/foreign-callable
 ;; macro) — the inverse of __cfn. It wraps a jolt fn as a C-callable function
@@ -1523,10 +1527,10 @@
       (stamp-pos (analyze-host-call ctx hname items env) form)
     ;; (Class. args*) — trailing-dot constructor sugar.
     (ctor-head? hname)
-      (analyze-ctor ctx (subs hname 0 (dec (count hname))) (rest items) env)
+      (analyze-ctor ctx (subs hname 0 (dec (count hname))) form (rest items) env)
     ;; (new Class args*) — explicit constructor.
     (and (= hname "new") (>= (count items) 2) (form-sym? (nth items 1)))
-      (analyze-ctor ctx (form-sym-name (nth items 1)) (drop 2 items) env)
+      (analyze-ctor ctx (form-sym-name (nth items 1)) form (drop 2 items) env)
     ;; (. target member arg*) — the `.` special form.
     (= hname ".")
       (stamp-pos (analyze-dot ctx items env) form)
@@ -1549,7 +1553,7 @@
       ;; namespaced head, so the bare ctor-head? arm never sees it;
       ;; reconstruct the "ns/Name" class and let analyze-ctor resolve it.
       (and (> (count n) 1) (= "." (subs n (dec (count n)))))
-        (analyze-ctor ctx (str cns "/" (subs n 0 (dec (count n)))) (rest items) env)
+        (analyze-ctor ctx (str cns "/" (subs n 0 (dec (count n)))) form (rest items) env)
       ;; (Class/new arg*) — the qualified constructor (Clojure 1.12), the same
       ;; call as (Class. arg*). A namespace with a var named `new` keeps its call.
       (and (= "new" n) (not= :var (:kind (resolve-global ctx head))))
@@ -1559,7 +1563,7 @@
         ;; alias (other.ns/Point. spelled other.ns.Point/new) is a class.
         (do (when-not (deftype-ctor-class ctx cns)
               (static-class-ns ctx cns "new"))
-            (analyze-ctor ctx cns (rest items) env))
+            (analyze-ctor ctx cns form (rest items) env))
       ;; (Class/.method target arg*) — qualified instance method call (Clojure 1.12).
       ;; The class part is a type hint; dispatch on the first arg's runtime type.
       (and (> (count n) 1) (= "." (subs n 0 1)))

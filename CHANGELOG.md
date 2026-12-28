@@ -77,6 +77,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `jolt.gpu` kernel that stores an element of one `^ints` buffer in another no
   longer raises "Value out of range for int" on Mesa's software Vulkan driver with
   LLVM 15, which got the check wrong.
+- A stack trace has a frame for a fn made outside any def, and the line of a
+  constructor call. A top-level `(fn [] (throw (Exception. "x")))` had no frame, and
+  one inside a `defn` had line -1.
 - A deftype that declares `toString`, `hashCode` or `equals` only with other
   arguments than `java.lang.Object`'s keeps Object's own. `str`, `hash` and `=` threw
   ArityException.

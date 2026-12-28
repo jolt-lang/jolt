@@ -4575,7 +4575,7 @@
   {:suite "clojure.main" :expr "(do (require 'clojure.main) (clojure.main/err->msg (ClassCastException. \"class java.lang.String cannot be cast to class java.lang.Number\")))" :expected "\"Execution error (ClassCastException) at (REPL:1).\\nclass java.lang.String cannot be cast to class java.lang.Number\\n\""}
   {:suite "clojure.main" :expr "(do (require 'clojure.main) (clojure.main/err->msg (clojure.lang.ArityException. 0 \"clojure.core//\")))" :expected "\"Execution error (ArityException) at (REPL:1).\\nWrong number of args (0) passed to: clojure.core//\\n\""}
   ;; the default :caught hook prints that to *err*
-  {:suite "clojure.main" :expr "(do (require 'clojure.main) (with-out-str (binding [*err* *out*] (clojure.main/repl-caught (IllegalStateException. \"something went wrong\")))))" :expected "\"Execution error (IllegalStateException) at (REPL:1).\\nsomething went wrong\\n\""}
+  {:suite "clojure.main" :expr "(do (require 'clojure.main) (clojure.string/replace (with-out-str (binding [*err* *out*] (clojure.main/repl-caught (IllegalStateException. \"something went wrong\")))) #\"eval\\d+\" \"evalN\"))" :expected "\"Execution error (IllegalStateException) at user/evalN$fn (REPL:1).\\nsomething went wrong\\n\""}
   ;; the report's diagnostic keys stay hidden by NAMESPACE — both of them
   {:suite "clojure.main" :expr "(do (require 'clojure.main) (let [s (with-out-str (binding [*err* *out*] (clojure.main/report-error (try (load-string \"(zzz)\") (catch Throwable e e)) :target \"stderr\")))] [(boolean (re-find #\"Syntax error \\(ExceptionInfo\\) compiling at \\(REPL:1:1\\)\" s)) (boolean (re-find #\":clojure.main/triage\" s))]))" :expected "[true true]"}
   ;; clojure.core/pr-on, the private print entry nREPL's print middleware binds
