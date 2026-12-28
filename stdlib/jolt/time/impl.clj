@@ -74,6 +74,21 @@
       (System/currentTimeMillis))
     (System/currentTimeMillis)))
 
+(defn local-millis
+  "clock-millis as a wall clock shows it: moved by the offset in force at that
+  instant, so splitting it into days and time of day gives the local date and time.
+  The zone is the Clock's own, or the ZoneId passed instead of one, or the
+  default. The library makes the first two, and their rules come with them."
+  [c]
+  (let [ms   (clock-millis c)
+        zone (case (type-of c)
+               :jolt.time/clock (field c :zone)
+               (:jolt.time/zone-id :jolt.time/zone-offset) c
+               nil)]
+    (+ ms (if zone
+            (* 1000 (.getTotalSeconds (.getOffset (.getRules zone) (java.time.Instant/ofEpochMilli ms))))
+            (.getOffset (java.util.TimeZone/getDefault) ms)))))
+
 ;; java.time's compareTo answers the first field difference, a magnitude, not
 ;; its sign: LocalDate's is the year difference, then the month's, then the
 ;; day's. The :cmp fns build that from the per-field differences in order.
