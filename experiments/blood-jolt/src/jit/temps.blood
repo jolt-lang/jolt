@@ -50,35 +50,3 @@ pub fn single_reads(plan: jolt.jit.plan.JitPlan) -> u64 {
     }
     seen & ~repeated
 }
-
-// The register allocator frequently reuses a call's argument slots for the
-// next expression. Allow another read *after* an unconditional overwrite,
-// but never follow a branch or cross an unrecognized register use.
-pub fn dead_after(plan: jolt.jit.plan.JitPlan, index: u64, reg: u16) -> bool {
-    if !plan.handler_pcs.is_empty() { return false }
-    for i in index + 1..plan.insns.len() {
-        let written = match plan.insns[i].op {
-            .Nop => continue
-            .LoadNil { dst } | .LoadTrue { dst } | .LoadFalse { dst }
-            | .LoadFixnum { dst, .. } | .LoadConst { dst, .. } | .GetVarRaw { dst, .. }
-            | .GetVarIcRaw { dst, .. } | .GetUpval { dst, .. } => dst
-            .Move { dst, src } | .Inc { dst, src } | .Dec { dst, src } | .Neg { dst, src }
-            | .Count { dst, src } | .BitNot { dst, src } => {
-                if src == reg { return false }
-                dst
-            }
-            .Add { dst, lhs, rhs } | .Sub { dst, lhs, rhs } | .Mul { dst, lhs, rhs } => {
-                if lhs == reg || rhs == reg { return false }
-                dst
-            }
-            .Call { ret_reg, fn_reg, argc } => {
-                if reg >= fn_reg && reg - fn_reg <= argc { return false }
-                ret_reg
-            }
-            .Return { src } => return src != reg
-            _ => return false
-        }
-        if written == reg { return true }
-    }
-    false
-}

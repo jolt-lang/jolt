@@ -8976,6 +8976,40 @@ test "jolt_jit_sparkplug_atom_allocator_forwards_with_exact_step_budget" {
     }
 }
 
+test "jolt_jit_sparkplug_regex_projection_proves_dead_across_both_branch_arms" {
+    // The two calls pass their intermediate in r1. Reusing r1 for a
+    // different value is safe only if every path kills its old value.
+    for mode in 0..5u64 {
+        let nop = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NOP, 0, 0, 0)
+        let kill = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_NIL, 1, 0, 0)
+        let code: Vec<u32> = [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 1, 2, 2),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 5, 0, 1),
+            jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6, 2),
+            kill,
+            jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0, 2),
+            kill, nop, nop,
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+        ]
+        if mode == 1 { code[5] = nop } // false arm returns the old r1
+        if mode == 2 {
+            // Copy the old value before overwriting r1 from its alias.
+            code[5] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 7, 1, 0)
+            code[6] = jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 1, 7, 0)
+        }
+        if mode == 3 { code[7] = jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6, -7) }
+        let proto = make_proto("branch", 7, 8, code, [])
+        let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(proto) else { assert false; return }
+        if mode == 4 { plan.arity_entry_pcs.push(1) }
+        // A branch or second arity entering between the calls still
+        // precludes fusion, even if r1 is dead past the second call.
+        assert (jolt.jit.temps.single_reads(plan) & 2u64) == 0
+        assert ((jolt.jit.live.at(plan, [], 2) & 2u64) == 0) == (mode != 1 && mode != 2)
+        let projections = jolt.jit.projection.collect(plan, [(2u32, 1u64)])
+        assert projections.len() == (if mode == 0 { 1u64 } else { 0u64 })
+    }
+}
+
 test "jolt_jit_sparkplug_regex_projection_guards_calls_liveness_and_steps" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

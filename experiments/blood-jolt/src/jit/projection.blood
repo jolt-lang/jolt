@@ -66,18 +66,21 @@ priv fn collect_count(
     // Two calls plus the five-instruction counted? path. For a tail
     // call use the caller's adjacent return as the callee's final step.
     let (dst, consumer, cost): (u16, u16, u64) = match last.op {
-        .Call { ret_reg, fn_reg, argc: 1 } => {
-            if (single & (1u64 << tmp.to_u64())) == 0 && ret_reg != tmp
-                && !jolt.jit.temps.dead_after(plan, start + 1, tmp) { return }
+        .Call { ret_reg, fn_reg, argc: 1 } if fn_reg + 1 == tmp => {
+            // Reuse of the argument register is safe if all paths kill its
+            // old value before another read. single_reads excludes captures.
+            let bit = 1u64 << tmp.to_u64()
+            if ret_reg != tmp && (single & bit) == 0
+                && (jolt.jit.live.at(plan, [], last.pc + last.word_len) & bit) != 0 { return }
             (ret_reg, fn_reg, 7)
         }
-        .TailCall { fn_reg, argc: 1 } if start + 2 < plan.insns.len() => {
+        .TailCall { fn_reg, argc: 1 } if fn_reg + 1 == tmp && start + 2 < plan.insns.len() => {
             let .Return { src } = plan.insns[start + 2].op else { return }
             (src, fn_reg, 6)
         }
         _ => return
     }
-    if consumer + 1 != tmp || has_entry(plan, first.pc, last.pc) { return }
+    if has_entry(plan, first.pc, last.pc) { return }
     for entry in resumes {
         if entry.0 == last.pc + last.word_len {
             out.push(Projection {
