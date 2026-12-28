@@ -236,6 +236,27 @@
         (Thread/sleep 50)
         (recur (dec tries))))))
 
+(defn reload-result [path steps {:keys [exit err]}]
+  ;; The child writes partial results before exiting on a failed edit. A
+  ;; crash during setup may leave no file. Keep either failure in the row.
+  (let [summary (when (fs/exists? path) (edn/read-string (slurp path)))
+        expected (frequencies (map :tier steps))
+        problem (some (fn [runtime]
+                        (let [{:keys [errors tiers]} (get-in summary [:runtimes runtime])]
+                          (cond
+                            (seq errors) (str runtime " " (pr-str (first errors)))
+                            (not= expected (update-vals tiers :count))
+                            (str runtime " returned incomplete reload tiers"))))
+                      ["blood" "chez"])]
+    (cond
+      (nil? summary) {:error (str "No reload summary (exit " exit ") " (str/trim (or err "")))}
+      problem (assoc summary :error problem)
+      (not (zero? exit)) (assoc summary :error (str "Reload exit " exit " " (str/trim (or err ""))))
+      :else summary)))
+
+(defn passed? [{:keys [blood chez reload]}]
+  (and (:ok blood) (:ok chez) (nil? (:error reload))))
+
 (defn measure-profile [opts root {:keys [label preset code]}]
   (let [dir (fs/path root label)
         gen-args (cond-> ["bb" (str (fs/path kit "generate.bb")) (str dir)
@@ -272,8 +293,7 @@
                                            "--blood" (:blood opts) "--chez" (:chez opts)
                                            "--rounds" "1" "--timeout" (str (:timeout opts))
                                            "--out" out-edn)]
-                         (when (fs/exists? out-edn)
-                           (edn/read-string (slurp out-edn)))))]
+                         (reload-result out-edn (:steps (edn/read-string (slurp (fs/file dir "reload-plan.edn")))) r)))]
       (when-not (:keep-dir opts)
         (delete-tree-safe! dir))
       {:label label
@@ -299,8 +319,8 @@
 (defn render-markdown [opts rows]
   (let [sb (StringBuilder.)
         thr (:target-ratio opts)
-        ok-rows (filter #(and (:ok (:blood %)) (:ok (:chez %))) rows)
-        bad-rows (remove #(and (:ok (:blood %)) (:ok (:chez %))) rows)]
+        ok-rows (filter passed? rows)
+        bad-rows (remove passed? rows)]
     (.append sb (format "# Jolt Blood vs. Chez Profile Sweep (%s LOC, seed %s, %d runs, %d iters)\n\n"
                         (:lines opts) (:seed opts) (:runs opts) (:iters opts)))
     (.append sb (format "- **Blood:** `%s`\n- **Chez:** `%s`\n- **Target ratio:** `<= %.2fx` (Blood / Chez; lower is better for Blood)\n\n"
@@ -344,7 +364,9 @@
           (.append sb (format "- **%.2fx** `%s` (`%s`) — %s\n" ratio label code metric)))))
     (when (seq bad-rows)
       (.append sb "\n## Failures & Checksum Mismatches\n\n")
-      (doseq [{:keys [label code blood chez]} bad-rows]
+      (doseq [{:keys [label code blood chez reload]} bad-rows]
+        (when-let [error (:error reload)]
+          (.append sb (format "- **RELOAD** `%s` (`%s`) %s\n" label code error)))
         (when-not (:ok blood)
           (.append sb (format "- **BLOOD** `%s` (`%s`) [%s]: %s\n" label code (name (:stage blood)) (:error blood))))
         (when-not (:ok chez)
@@ -353,7 +375,7 @@
       (.append sb "\n## Incremental AOT-Cache Reload Tiers (Blood / Chez median ms)\n\n")
       (.append sb "| Profile | Cold | Warm-0 | Leaf body | Mid body | Hub body | Macro edit |\n")
       (.append sb "|---|---:|---:|---:|---:|---:|---:|\n")
-      (doseq [{:keys [label reload]} rows :when reload]
+      (doseq [{:keys [label reload]} ok-rows :when reload]
         (let [br (get-in reload [:runtimes "blood"])
               cr (get-in reload [:runtimes "chez"])
               cell (fn [t]
@@ -398,6 +420,8 @@
                              label code
                              (if-not (:ok blood) (str "blood[" (name (:stage blood)) "]=" (:error blood) " ") "")
                              (if-not (:ok chez) (str "chez[" (name (:stage chez)) "]=" (:error chez)) "")))
+                   (when-let [error (get-in r [:reload :error])]
+                     (println label "reload failed" error))
                    (flush)
                    r)))
               md (render-markdown opts rows)]
@@ -411,7 +435,7 @@
             (fs/create-dirs (fs/parent (fs/absolutize edn-out)))
             (spit edn-out (pr-str {:opts (dissoc opts :presets :codes) :rows rows}))
             (println "Wrote EDN:" edn-out))
-          (when (and (:strict opts) (some #(or (not (:ok (:blood %))) (not (:ok (:chez %)))) rows))
+          (when (and (:strict opts) (not-every? passed? rows))
             (System/exit 1)))
         (finally
           (when-not (:keep-dir opts)

@@ -15,6 +15,8 @@
 (def kit (fs/parent (fs/absolutize *file*)))
 (load-file (str (fs/path kit "profiles.bb")))
 (alias 'prof 'generated-project.profiles)
+(load-file (str (fs/path kit "profile-sweep.bb")))
+(alias 'sweep 'generated-project.profile-sweep)
 
 (defn parse-args [args]
   (loop [[a & more] args opts {:chez nil :blood nil}]
@@ -81,6 +83,22 @@
       (finally
         (delete-tree-safe! cdir)))))
 
+(defn check-reload-result [dir]
+  (let [path (str (fs/path dir "summary.edn"))
+        runtime {:tiers {:leaf-body {:count 1}} :errors []}
+        summary {:runtimes {"blood" runtime "chez" runtime}}
+        passed? (fn [exit]
+                  (sweep/passed? {:blood {:ok true} :chez {:ok true}
+                                  :reload (sweep/reload-result path [{:tier :leaf-body}] {:exit exit})}))]
+    (assert! (not (passed? 1)) "missing reload report")
+    (spit path (pr-str summary))
+    (assert! (passed? 0) "complete reload report")
+    (assert! (not (passed? 1)) "reload subprocess failed")
+    (spit path (pr-str (assoc-in summary [:runtimes "blood" :errors] [{:step 0 :error "mismatch"}])))
+    (assert! (not (passed? 0)) "failed reload edit")
+    (spit path (pr-str (assoc-in summary [:runtimes "chez" :tiers] {})))
+    (assert! (not (passed? 0)) "missing reload tier")))
+
 (defn -main [args]
   (let [{:keys [chez blood]} (parse-args args)]
     (println "1. Testing hunt-code parser & presets...")
@@ -92,6 +110,7 @@
     (assert! (try (prof/parse-code "M4") false (catch Exception _ true)) "reject invalid level")
 
     (fs/with-temp-dir [tmp {:prefix "jolt-gen-test-"}]
+      (check-reload-result tmp)
       (println "2. Testing byte-for-byte determinism...")
       (let [d1 (fs/path tmp "det-a")
             d2 (fs/path tmp "det-b")]
