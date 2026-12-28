@@ -1,9 +1,12 @@
 namespace jolt.vm.protocol
 
-// Protocol descriptors and multimethod metadata share the :jolt namespace.
-// Array maps are the common case. Inspect the interned spellings directly.
+// Protocol descriptors use :jolt keywords. The method tables they contain
+// use string keys. Compare the interned spellings without allocating copies.
 @inline(always)
-priv fn matches_field(heap: jolt.vm.heap.Heap, key: jolt.vm.value.JVal, name: str) -> bool {
+priv fn matches_field(heap: jolt.vm.heap.Heap, key: jolt.vm.value.JVal, name: str, keyword: bool) -> bool {
+    if !keyword {
+        return key.is_string() && jolt.vm.intern.get_str_view(heap.intern.strings, key.as_string_id()) == name
+    }
     if !key.is_keyword() { return false }
     let id = key.as_keyword_id().to_u64()
     if id >= heap.intern.keywords.entries.len() { return false }
@@ -11,24 +14,46 @@ priv fn matches_field(heap: jolt.vm.heap.Heap, key: jolt.vm.value.JVal, name: st
     kw.name == name && kw.ns is .Some(ns) && ns == "jolt"
 }
 
-pub fn field(heap: jolt.vm.heap.Heap, descriptor: jolt.vm.value.JVal, name: str) -> jolt.vm.value.JVal {
-    if !descriptor.is_obj() { return jolt.vm.value.JVal.nil() }
-    let oid = descriptor.as_obj_id().to_u64()
-    if oid >= heap.objs.len() || !heap.objs[oid].alive { return jolt.vm.value.JVal.nil() }
+@inline(always)
+priv fn get_named(
+    heap: jolt.vm.heap.Heap, table: jolt.vm.value.JVal, name: str, keyword: bool
+) -> Option<jolt.vm.value.JVal> {
+    if !table.is_obj() { return .None }
+    let oid = table.as_obj_id().to_u64()
+    if oid >= heap.objs.len() || !heap.objs[oid].alive { return .None }
     if heap.objs[oid].obj is .ArrayMap { off, len, .. } {
         for i in 0..len.to_u64() {
             let slot = off.to_u64() + i * 2
             let key = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
-            if matches_field(heap, key, name) {
-                return jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1) }
+            if matches_field(heap, key, name, keyword) {
+                return .Some(jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1) })
             }
         }
     } else {
-        for pair in jolt.vm.ops.map_entries_raw(heap, descriptor) {
-            if matches_field(heap, pair.0, name) { return pair.1 }
+        for pair in jolt.vm.ops.map_entries_raw(heap, table) {
+            if matches_field(heap, pair.0, name, keyword) { return .Some(pair.1) }
         }
     }
-    jolt.vm.value.JVal.nil()
+    .None
+}
+
+pub fn field(heap: jolt.vm.heap.Heap, descriptor: jolt.vm.value.JVal, name: str) -> jolt.vm.value.JVal {
+    get_named(heap, descriptor, name, true) ?? jolt.vm.value.JVal.nil()
+}
+
+pub fn named(heap: jolt.vm.heap.Heap, table: jolt.vm.value.JVal, name: str) -> Option<jolt.vm.value.JVal> {
+    get_named(heap, table, name, false)
+}
+
+// Callers check metadata overrides before looking up an explicit type.
+pub fn lookup_type(
+    vm: jolt.vm.eval.Vm, descriptor: jolt.vm.value.JVal, name: str, tid: u32
+) -> Option<jolt.vm.value.JVal> {
+    if tid == jolt.vm.value.NO_ID { return .None }
+    let methods = field(vm.heap, descriptor, "method-protos")
+    let .Some(id) = named(vm.heap, methods, name) else { return .None }
+    let .Some(pid) = jolt.vm.ops.as_i64_exact(vm.heap, id) else { return .None }
+    jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, pid.to_u32(), tid, 0)
 }
 
 // The registry and the per-type implementation table are both observable.

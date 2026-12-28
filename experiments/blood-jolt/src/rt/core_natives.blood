@@ -1368,13 +1368,7 @@ priv fn proto_lookup_meta_ext(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal
     let bi_atom_v = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
     if !bi_atom_v.is_obj() { return .None }
     let bmap = match vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj { .Atom { val, .. } => val, _ => return .None }
-    let meta_flag = jolt.vm.value.JVal.nil()
-    for p in jolt.vm.ops.map_entries_raw(vm.heap, bmap) {
-        if p.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id()) == "__jolt_meta" {
-            meta_flag = p.1
-            break
-        }
-    }
+    let .Some(meta_flag) = jolt.vm.protocol.named(vm.heap, bmap, "__jolt_meta") else { return .None }
     if meta_flag.is_nil() { return .None }
     let ns_s = ""
     for p in jolt.vm.ops.map_entries_raw(vm.heap, meta_flag) {
@@ -1402,28 +1396,22 @@ priv fn proto_lookup_meta_ext(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal
     .None
 }
 
-priv fn protocol_method_id(heap: jolt.vm.heap.Heap, methods: jolt.vm.value.JVal, name: str) -> Option<u32> {
-    if methods.is_obj() {
-        let oid = methods.as_obj_id().to_u64()
-        if oid < heap.objs.len() && heap.objs[oid].alive && heap.objs[oid].obj is .ArrayMap { off, len, .. } {
-            for i in 0..len.to_u64() {
-                let slot = off.to_u64() + i * 2u64
-                let key = jolt.vm.value.JVal { word: heap.pair_slab.get(slot) }
-                let val = jolt.vm.value.JVal { word: heap.pair_slab.get(slot + 1u64) }
-                if protocol_method_in_pair(heap, key, val, name) is .Some(id) { return .Some(id) }
+// Search the ordered type hierarchy once, allowing a more specific
+// extension to omit methods supplied by a parent.
+priv fn lookup_builtin(
+    vm: jolt.vm.eval.Vm, rt: RuntimeHost, target: jolt.vm.value.JVal,
+    table: jolt.vm.value.JVal, name: str, presence_only: bool
+) -> Option<jolt.vm.value.JVal> {
+    if jolt.vm.ops.map_count(vm.heap, table) == 0 { return .None }
+    let entries = jolt.vm.ops.map_entries_raw(vm.heap, table)
+    for tag in target_proto_tags(vm, rt, target) {
+        if tag == "__jolt_meta" { continue }
+        for pair in entries {
+            if pair.0.is_string() && jolt.vm.intern.get_str_view(vm.heap.intern.strings, pair.0.as_string_id()) == tag {
+                if presence_only { return .Some(pair.1) }
+                if jolt.vm.protocol.named(vm.heap, pair.1, name) is .Some(f) { return .Some(f) }
             }
-            return .None
         }
-    }
-    for p in jolt.vm.ops.map_entries_raw(heap, methods) {
-        if protocol_method_in_pair(heap, p.0, p.1, name) is .Some(id) { return .Some(id) }
-    }
-    .None
-}
-
-priv fn protocol_method_in_pair(heap: jolt.vm.heap.Heap, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal, name: str) -> Option<u32> {
-    if key.is_string() && jolt.vm.intern.get_str_view(heap.intern.strings, key.as_string_id()) == name {
-        if jolt.vm.ops.as_i64_exact(heap, val) is .Some(sub_pid) { return .Some(sub_pid.to_u32()) }
     }
     .None
 }
@@ -1433,48 +1421,26 @@ priv fn proto_lookup_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm
         return .Some(mf)
     }
     let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
-    let mprotos_v = jolt.vm.protocol.field(vm.heap, proto_map, "method-protos")
-    if tid != jolt.vm.value.NO_ID && !mprotos_v.is_nil() {
-        let pid = protocol_method_id(vm.heap, mprotos_v, mname_str)
-        if pid is .Some(sub_pid) {
-            if jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, sub_pid, tid, 0u16) is .Some(f) {
-                return .Some(f)
-            }
-        }
-    }
+    if jolt.vm.protocol.lookup_type(vm, proto_map, mname_str, tid) is .Some(f) { return .Some(f) }
     let bi_atom_v = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
     if bi_atom_v.is_obj() {
         if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
-            let bentries = jolt.vm.ops.map_entries_raw(vm.heap, bmap)
-            let tags = target_proto_tags(vm, rt, target)
-            for tag in tags {
-                for pair in bentries {
-                    if pair.0.is_string() {
-                        let ks = jolt.vm.intern.get_str(vm.heap.intern.strings, pair.0.as_string_id())
-                        if ks == "__jolt_meta" { continue }
-                        if ks == tag {
-                            for fp in jolt.vm.ops.map_entries_raw(vm.heap, pair.1) {
-                                if fp.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, fp.0.as_string_id()) == mname_str {
-                                    return .Some(fp.1)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            return lookup_builtin(vm, rt, target, bmap, mname_str, false)
         }
     }
     .None
 }
 
 priv fn satisfies_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm.value.JVal, target: jolt.vm.value.JVal) -> bool {
-    let mnames_v = jolt.vm.protocol.field(vm.heap, proto_map, "method-names")
-    if !mnames_v.is_nil() {
-        for mn_v in jolt.comp.form.seq_items(vm.heap, mnames_v) {
-            if mn_v.is_string() {
-                let mn = jolt.vm.intern.get_str(vm.heap.intern.strings, mn_v.as_string_id())
-                if proto_lookup_meta_ext(vm, proto_map, mn, target).is_some() {
-                    return true
+    if !jolt.vm.ops.coll_meta(vm.heap, target).is_nil() {
+        let mnames_v = jolt.vm.protocol.field(vm.heap, proto_map, "method-names")
+        if !mnames_v.is_nil() {
+            for mn_v in jolt.comp.form.seq_items(vm.heap, mnames_v) {
+                if mn_v.is_string() {
+                    let mn = jolt.vm.intern.get_str(vm.heap.intern.strings, mn_v.as_string_id())
+                    if proto_lookup_meta_ext(vm, proto_map, mn, target).is_some() {
+                        return true
+                    }
                 }
             }
         }
@@ -1491,17 +1457,7 @@ priv fn satisfies_rt(vm: jolt.vm.eval.Vm, rt: RuntimeHost, proto_map: jolt.vm.va
     let bi_atom_v = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
     if bi_atom_v.is_obj() {
         if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
-            let bentries = jolt.vm.ops.map_entries_raw(vm.heap, bmap)
-            let tags = target_proto_tags(vm, rt, target)
-            for tag in tags {
-                for pair in bentries {
-                    if pair.0.is_string() {
-                        let ks = jolt.vm.intern.get_str(vm.heap.intern.strings, pair.0.as_string_id())
-                        if ks == "__jolt_meta" { continue }
-                        if ks == tag { return true }
-                    }
-                }
-            }
+            return lookup_builtin(vm, rt, target, bmap, "", true).is_some()
         }
     }
     false

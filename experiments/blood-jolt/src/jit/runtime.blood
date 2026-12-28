@@ -216,6 +216,7 @@ pub struct JitEngine {
     pub seq_prim_next: u32
     pub comp_hids_synced_len: u64
     pub lazy_seq_make_hid: u32
+    pub comp_proto_lookup_hid: u32
     pub comp_extend_proto_hid: u32
     pub comp_deftype_get_field_hid: u32
     pub comp_deftype_set_field_hid: u32
@@ -545,6 +546,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         seq_prim_next: jolt.vm.value.NO_ID
         comp_hids_synced_len: 0u64
         lazy_seq_make_hid: jolt.vm.value.NO_ID
+        comp_proto_lookup_hid: jolt.vm.value.NO_ID
         comp_extend_proto_hid: jolt.vm.value.NO_ID
         comp_deftype_get_field_hid: jolt.vm.value.NO_ID
         comp_deftype_set_field_hid: jolt.vm.value.NO_ID
@@ -690,6 +692,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         seq_prim_next: jolt.vm.value.NO_ID
         comp_hids_synced_len: 0u64
         lazy_seq_make_hid: jolt.vm.value.NO_ID
+        comp_proto_lookup_hid: jolt.vm.value.NO_ID
         comp_extend_proto_hid: jolt.vm.value.NO_ID
         comp_deftype_get_field_hid: jolt.vm.value.NO_ID
         comp_deftype_set_field_hid: jolt.vm.value.NO_ID
@@ -6310,6 +6313,9 @@ priv fn ensure_sparkplug_comp_hids(mut engine: JitEngine, vm: jolt.vm.eval.Vm) {
     if engine.lazy_seq_make_hid == jolt.vm.value.NO_ID {
         engine.lazy_seq_make_hid = lookup_hid_opt(vm, "jolt.comp/lazy-seq-make")
     }
+    if engine.comp_proto_lookup_hid == jolt.vm.value.NO_ID {
+        engine.comp_proto_lookup_hid = lookup_hid_opt(vm, "jolt.comp/proto-lookup")
+    }
     if engine.comp_extend_proto_hid == jolt.vm.value.NO_ID {
         engine.comp_extend_proto_hid = lookup_hid_opt(vm, "jolt.comp/extend-proto")
     }
@@ -8255,6 +8261,21 @@ priv fn fast_sp_user_host_leaf(
             }
         }
         return 0u8
+    }
+
+    if hid == engine.comp_proto_lookup_hid && hid != no_id {
+        if argc != 3 { return 0u8 }
+        let target = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 2] }
+        let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
+        // The runtime can resolve metadata before an explicit extension.
+        if tid == no_id || !jolt.vm.ops.coll_meta(vm.heap, target).is_nil() { return 0u8 }
+        let method = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1] }
+        if !method.is_string() { return 0u8 }
+        let descriptor = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+        let name = jolt.vm.intern.get_str_view(vm.heap.intern.strings, method.as_string_id())
+        let .Some(f) = jolt.vm.protocol.lookup_type(vm, descriptor, name, tid) else { return 0u8 }
+        engine.burst_regs[dst_idx] = f.word
+        return 1u8
     }
 
     if hid == engine.comp_extend_proto_hid && hid != no_id {

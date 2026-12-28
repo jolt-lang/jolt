@@ -513,47 +513,16 @@ priv fn extend_proto_impl(
 
 priv fn proto_lookup_v2(vm: jolt.vm.eval.Vm, proto_map: jolt.vm.value.JVal, mname_str: str, target: jolt.vm.value.JVal) -> Option<jolt.vm.value.JVal> {
     let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, target)
-    let mprotos_v = jolt.vm.protocol.field(vm.heap, proto_map, "method-protos")
-    if tid != jolt.vm.value.NO_ID && !mprotos_v.is_nil() {
-        let mpe = jolt.vm.ops.map_entries_raw(vm.heap, mprotos_v)
-        for p in mpe {
-            if p.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id()) == mname_str {
-                if jolt.vm.ops.as_i64_exact(vm.heap, p.1) is .Some(sub_pid) {
-                    if jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, sub_pid.to_u32(), tid, 0u16) is .Some(f) {
-                        return .Some(f)
-                    }
-                }
-            }
-        }
-    }
+    if jolt.vm.protocol.lookup_type(vm, proto_map, mname_str, tid) is .Some(f) { return .Some(f) }
     let bi_atom_v = jolt.vm.protocol.field(vm.heap, proto_map, "builtin-impls")
-    if bi_atom_v.is_obj() {
-        if vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj is .Atom { val: bmap, .. } {
-            let tag = builtin_type_tag(vm, target)
-            let bentries = jolt.vm.ops.map_entries_raw(vm.heap, bmap)
-            let obj_fb: Option<jolt.vm.value.JVal> = .None
-            for pair in bentries {
-                if pair.0.is_string() {
-                    let ks = jolt.vm.intern.get_str(vm.heap.intern.strings, pair.0.as_string_id())
-                    if ks == tag {
-                        let fe = jolt.vm.ops.map_entries_raw(vm.heap, pair.1)
-                        for fp in fe {
-                            if fp.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, fp.0.as_string_id()) == mname_str {
-                                return .Some(fp.1)
-                            }
-                        }
-                    } else if ks == "Object" {
-                        let fe = jolt.vm.ops.map_entries_raw(vm.heap, pair.1)
-                        for fp in fe {
-                            if fp.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, fp.0.as_string_id()) == mname_str {
-                                obj_fb = .Some(fp.1)
-                            }
-                        }
-                    }
-                }
-            }
-            if obj_fb.is_some() { return obj_fb }
-        }
+    if !bi_atom_v.is_obj() { return .None }
+    let .Atom { val: bmap, .. } = vm.heap.objs[bi_atom_v.as_obj_id().to_u64()].obj else { return .None }
+    let tag = builtin_type_tag(vm, target)
+    if jolt.vm.protocol.named(vm.heap, bmap, tag) is .Some(methods) {
+        if jolt.vm.protocol.named(vm.heap, methods, mname_str) is .Some(f) { return .Some(f) }
+    }
+    if tag != "Object" && jolt.vm.protocol.named(vm.heap, bmap, "Object") is .Some(methods) {
+        return jolt.vm.protocol.named(vm.heap, methods, mname_str)
     }
     .None
 }

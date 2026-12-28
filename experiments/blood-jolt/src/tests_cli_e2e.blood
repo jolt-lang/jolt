@@ -617,6 +617,25 @@ test "jolt_phase6b2a_protocols_stdlibs_and_io" {
         assert_msg(c1 == 0, "proto stderr=$e1")
         assert_msg(o1 == "[:from-meta :nil-val 42]\n", "proto got='$o1' stderr='$e1'")
 
+        // A warm dispatcher must still honor metadata and live extensions.
+        let dispatch = """
+        (do
+          (defprotocol Score :extend-via-metadata true (score [r x]))
+          (defrecord Box [k] Score (score [_ x] (+ k x)))
+          (extend-type Number Score (score [x k] (+ x k)))
+          (extend-type Object Score (score [_ k] (- k 2)))
+          (def direct (->Box 30))
+          (def marked (with-meta direct {'user/score (fn [_ x] (+ x 100))}))
+          (defn sample [] [(score direct 10) (score marked 10) (score 5 10) (score [0] 10)])
+          (dotimes [_ 64] (sample))
+          (def before (sample))
+          (extend-type Box Score (score [x k] (+ (:k x) k 1)))
+          (extend-type Number Score (score [x k] (- x k)))
+          [before (sample)])
+        """
+        let (cd, od, ed) = run_captured(["-e", dispatch], tmp.path(), env_cfg, "")
+        assert_msg(cd == 0 && od == "[[40 110 15 8] [41 110 -5 8]]\n", "dispatch got='$od' stderr='$ed'")
+
         // slurp / spit round-trip
         let fpath = std.path.join(tmp.path(), "sample.txt")
         let expr2 = "(do (spit \"$fpath\" \"hello\") (spit \"$fpath\" \" world\" :append true) (slurp \"$fpath\"))"

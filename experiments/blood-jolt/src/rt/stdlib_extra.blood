@@ -5595,35 +5595,8 @@ priv fn lookup_user_type_proto_only(vm: jolt.vm.eval.Vm, rt: jolt.rt.core_native
     if tid == jolt.vm.value.NO_ID { return .None }
     let .Some(pvid) = jolt.vm.var_ns.find_var(vm.env, ns_name, proto_name) else { return .None }
     let pmap = vm.env.vars[pvid.to_u64()].root
-    let mps_opt: Option<jolt.vm.value.JVal> = {
-        let found: Option<jolt.vm.value.JVal> = .None
-        for pair in jolt.vm.ops.map_entries_raw(vm.heap, pmap) {
-            if pair.0.is_keyword() {
-                let ki = pair.0.as_keyword_id().to_u64()
-                if ki < vm.heap.intern.keywords.entries.len() {
-                    let ke = vm.heap.intern.keywords.entries[ki]
-                    if ke.ns is .Some(kns) {
-                        if kns == "jolt" && ke.name == "method-protos" {
-                            found = .Some(pair.1)
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        found
-    }
     let _ = rt
-    if mps_opt is .Some(mps) {
-        for p in jolt.vm.ops.map_entries_raw(vm.heap, mps) {
-            if p.0.is_string() && jolt.vm.intern.get_str(vm.heap.intern.strings, p.0.as_string_id()) == method_name {
-                if jolt.vm.ops.as_i64_exact(vm.heap, p.1) is .Some(spid) {
-                    return jolt.vm.var_ns.lookup_protocol_method(vm.env, vm.heap, spid.to_u32(), tid, 0u16)
-                }
-            }
-        }
-    }
-    .None
+    jolt.vm.protocol.lookup_type(vm, pmap, method_name, tid)
 }
 
 priv fn dispatch_core_protocols(
