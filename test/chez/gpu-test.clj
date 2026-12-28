@@ -92,6 +92,15 @@
 (rejects "mm of shapes that do not fit" #"mm cannot take 1x2 and 1x2" '[^long n] '[i n] '(first (jolt.gpu.matrix/mm [[1 2]] [[1 2]])))
 (rejects "mm of a buffer" #"not a buffer" '[^floats [a n k]] '[i n] '(first (jolt.gpu.matrix/mm a a)))
 (rejects "mm of three" #"mm cannot take" '[^long n] '[i n] '(first (jolt.gpu.matrix/mm [[1]] [[1]] [[1]])))
+;; where a write goes has to follow from the index, not from data, whatever is
+;; known of that data
+(rejects "a scatter" #"would race" '[^longs at ^longs a] '[i (alength at)] '(aset a (aget at i) i))
+(rejects "a scatter into a shape" #"does not do that for i" '[^ints [at n] ^ints [a m]] '[i n] '(aset a (aget at i) i))
+(rejects "a scatter from a running count" #"would race" '[^longs starts ^longs a] '[c (alength starts)]
+         '(loop [k (aget starts c)] (when (< k 10) (aset a k c) (recur (inc k)))))
+(rejects "a scatter with a promise" #"would race" '[^{:tag longs :jolt.gpu/range [0 9]} at ^longs a] '[i (alength at)] '(aset a (aget at i) i))
+(rejects "a scatter of bytes" #"would race" '[^bytes at ^bytes a] '[i (alength at)] '(aset a (aget at i) 1))
+(rejects "store a float in bytes" #"aset stores" '[^bytes a] '[i (alength a)] '(aset a i 1.5))
 (rejects "same name twice" #"different names" '[^long n ^long n] '[i n] 'n)
 
 ;; --- running kernels held as data ------------------------------------------------------
@@ -286,6 +295,26 @@
 (runs "int store too big" to-int [[:long [2147483648]] [:int 1]]
       [['IllegalArgumentException "Value out of range for int: 2147483648"] [[2147483648] [0]]])
 
+;; bytes: signed, longs once read, and each a cell of its own
+(def bytes+1 (compile! "bytes" '[^bytes a ^bytes b ^longs o] '[i (alength a)]
+                       '(let [x (aget a i)] (aset b i (+ x 1)) (aset o i (+ (* 1000 x) (bit-and x 255))))))
+(runs "bytes" bytes+1 [[:byte [0 1 -1 126 -128 65]] [:byte 6] [:long 6]]
+      [nil [[0 1 -1 126 -128 65] [1 2 0 127 -127 66] [0 1001 -745 126126 -127872 65065]]])
+(runs "a byte store too big" bytes+1 [[:byte [127]] [:byte 1] [:long 1]]
+      [['IllegalArgumentException "Value out of range for byte: 128"] [[127] [0] [0]]])
+(runs "a byte store too small" (compile! "bytes-1" '[^longs a ^bytes b] '[i (alength a)] '(aset b i (aget a i)))
+      [[:long [-129]] [:byte 1]] [['IllegalArgumentException "Value out of range for byte: -129"] [[-129] [0]]])
+(runs "bytes next to each other" (compile! "bytes 2" '[^bytes a] '[i (alength a)] '(aset a i (- (mod (* 7 i) 256) 128)))
+      [[:byte 1003]] [nil [(mapv #(- (mod (* 7 %) 256) 128) (range 1003))]])
+(runs "bytes exchanged" (compile! "bytes 3" '[^bytes a] '[i 2] '(let [x (aget a (* 2 i))] (aset a (* 2 i) (aget a (inc (* 2 i)))) (aset a (inc (* 2 i)) x)))
+      [[:byte [1 -2 3 -4]]] [nil [[-2 1 -4 3]]])
+(runs "ints and bytes copied" (compile! "copied" '[^ints a ^ints b ^bytes c ^bytes d] '[i (alength a)] '(do (aset b i (aget a i)) (aset d i (aget c i))))
+      [[:int [0 Integer/MAX_VALUE Integer/MIN_VALUE]] [:int 3] [:byte [0 127 -128]] [:byte 3]]
+      [nil [[0 Integer/MAX_VALUE Integer/MIN_VALUE] [0 Integer/MAX_VALUE Integer/MIN_VALUE] [0 127 -128] [0 127 -128]]])
+;; only a kernel with bytes asks the device for them (OpCapability StorageBuffer8BitAccess)
+(check= "the capability for bytes" [true false]
+        (mapv #(boolean (some #{[0x00020011 4448]} (partition 2 1 (spirv/hex->words (:spirv (:fast %)))))) [bytes+1 to-int]))
+
 ;; casts and float rules
 (def to-long (compile! "to-long" '[^floats a ^longs b] '[i (alength a)] '(aset b i (long (aget a i)))))
 (runs "long of float" to-long [[:float [1.9 -1.9 ##NaN 1e18 -0.0 9.223372036854775807e18 -9.223372036854775808e18]] [:long 7]]
@@ -459,20 +488,34 @@
     (check= "closed read" 'IllegalStateException (first (thrown #(gpu/read c)))))
   (doseq [n [0 1 2 3 1000 1001 65537 200001]]
     (with-open [b (gpu/buffer :int n)] (check= (str "zeroed " n) true (every? zero? (gpu/read b)))))
+  (doseq [n [0 1 7 8 9 65541]]
+    (with-open [b (gpu/buffer :byte n)] (check= (str "zeroed bytes " n) [n true] [(count (gpu/read b)) (every? zero? (gpu/read b))])))
+  (with-open [b (gpu/buffer :byte (.getBytes "hello, world")) o (gpu/buffer :byte 4)]
+    (check= "a string's bytes" "hello, world" (String. (gpu/read b)))
+    (check= "a view of bytes starts anywhere" [[108 108 111 44] [101 108 108 111] 1160]
+            [(vec (gpu/read (gpu/rows b 2 6)))
+             (let [v (gpu/rows b 1 5)] (gpu/kernel [^bytes v ^bytes o] [i 4] (aset o i (aget v i))) (vec (gpu/read o)))
+             (gpu/fold + [^bytes b] [i (alength b)] (aget b i))])
+    (check= "written as byte-array makes them" -56 (do (gpu/write! b [200]) (first (gpu/read b))))
+    (let [k (gpu/compile-kernel '[^bytes b ^bytes o] '[i 4] '[(aset o i (aget b i))]) d (gpu/device)]
+      (with-redefs [gpu/the-device (delay (assoc d :lacks-bytes "storageBuffer8BitAccess"))]
+        (check= "a device without bytes says so" '[UnsupportedOperationException "lacks storageBuffer8BitAccess"]
+                (update (thrown #(gpu/__run k [b o])) 1 #(re-find #"lacks .*" %))))))
   ;; memory the CPU reads slowly is read through a copy, in pieces of 4 MB. Any
   ;; Vulkan driver's memory is taken for slow here, so a fast one runs it too
   (when (= :vulkan (:backend (gpu/device)))
     (with-redefs [vulkan/slow-to-read? (constantly true)]
-      (doseq [[kind n] [[:int 4095] [:int 4096] [:long 524288] [:long 524289] [:int 2500001] [:float 1048577]]]
+      (doseq [[kind n] [[:int 4095] [:int 4096] [:long 524288] [:long 524289] [:int 2500001] [:float 1048577] [:byte 4194307]]]
         (with-open [b (gpu/buffer kind n)]
           (check= "taken for slow" true (:slow? (.-alloc b)))
           (case kind
             :int (gpu/kernel [^ints b] [i (alength b)] (aset b i (- i 7)))
             :long (gpu/kernel [^longs b] [i (alength b)] (aset b i (* i 4294967297)))
-            :float (gpu/kernel [^floats b] [i (alength b)] (aset b i (* 0.5 i))))
-          (let [want (case kind :int #(- % 7) :long #(* % 4294967297) :float #(* 0.5 %))
+            :float (gpu/kernel [^floats b] [i (alength b)] (aset b i (* 0.5 i)))
+            :byte (gpu/kernel [^bytes b] [i (alength b)] (aset b i (- (bit-and i 255) 128))))
+          (let [want (case kind :int #(- % 7) :long #(* % 4294967297) :float #(* 0.5 %) :byte #(- (bit-and % 255) 128))
                 same? (fn [r] (loop [i 0] (or (= i n) (and (== (want i) (aget r i)) (recur (inc i))))))
-                longer (case kind :int (int-array (+ n 2) -1) :long (long-array (+ n 2) -1) :float (float-array (+ n 2) -1))]
+                longer (case kind :int (int-array (+ n 2) -1) :long (long-array (+ n 2) -1) :float (float-array (+ n 2) -1) :byte (byte-array (+ n 2) (byte -1)))]
             (check= (str "slow memory: read " kind " " n) true (same? (gpu/read b)))
             (check= (str "slow memory: read-into! " kind " " n) [true -1 -1]
                     (do (gpu/read-into! b longer) [(same? longer) (long (aget longer n)) (long (aget longer (inc n)))])))))
@@ -530,6 +573,149 @@
     (check= "max of nothing" 'IllegalArgumentException (first (thrown #(gpu/fold max [^longs none] [i (alength none)] (aget none i)))))
     (check= "fold overflow" 'ArithmeticException (first (thrown #(gpu/fold * [^longs ls] [i (alength ls)] (* 100 (aget ls i))))))
     (check= "fold in a batch" 230 (gpu/batch (add-one! 0 ls) (gpu/fold + [^longs ls] [i (alength ls)] (aget ls i))))))
+
+;; --- scans and packing ----------------------------------------------------------------------------
+
+(defn refuses [what re form]
+  (swap! checks inc)
+  (let [m (try (binding [*ns* (the-ns 'gpu-test)] (macroexpand-1 form)) nil (catch Throwable t (str (ex-message t))))]
+    (cond (nil? m) (fail! what "compiled") (not (re-find re m)) (fail! what "raised" (pr-str m)))))
+(refuses "scan! of a boolean" #"must be a number" '(gpu/scan! + 0 [^longs a] [i 3] (pos? (aget a i)) o))
+(refuses "scan! that writes" #"only read" '(gpu/scan! + 0 [^longs a] [i 3] (aset a i 1) o))
+(refuses "scan! of two ranges" #"one index range" '(gpu/scan! + 0 [^long n] [i n j n] i o))
+(refuses "scan! with a literal fn" #"name of a function" '(gpu/scan! (fn [a b] a) 0 [^long n] [i n] i o))
+(refuses "scan! with a comparison" #"makes a long of two longs" '(gpu/scan! < 0 [^long n] [i n] i o))
+(refuses "scan! with an ordinary fn" #"not allowed in a native region" '(gpu/scan! gpu-test/rnd 0 [^long n] [i n] i o))
+(refuses "scan! of longs to floats" #"cannot store longs" '(gpu/scan! + 0 [^long n] [i n] i ^floats o))
+(refuses "scan! with another option" #":inclusive true" '(gpu/scan! + 0 [^long n] [i n] i o :exclusive true))
+(refuses "keep-indices! of a number" #"true or false" '(gpu/keep-indices! [^long n] [i n] i o))
+(refuses "keep-indices! that writes" #"only read" '(gpu/keep-indices! [^longs a] [i 3] (pos? (aset a i 1)) o))
+
+;; a state machine's step as a table of the state after each state, 2 bits each:
+;; outside a JSON string, in one, and after a backslash in one
+(defnative after [t s] (bit-and 3 (bit-shift-right t (* 2 s))))
+(defnative then [a b]
+  (bit-or (after b (after a 0)) (bit-shift-left (after b (after a 1)) 2) (bit-shift-left (after b (after a 2)) 4)))
+(defnative char-step [b] (cond (= b 34) 17 (= b 92) 24 :else 20))
+(def same-state 36)
+(check= "associates?" [true true false] [(gpu/associates? then [17 24 20 36]) (gpu/associates? max [1 2 3]) (gpu/associates? - [1 2 3])])
+(check= "then does not commute" false (= (then 17 24) (then 24 17)))
+
+(defn scan-kernels
+  "The kernels in a scan! or keep-indices! form, each one's SPIR-V checked."
+  [form]
+  (let [parts (keep #(when (and (seq? %) (= 'quote (first %))) (second %)) (binding [*ns* (the-ns 'gpu-test)] (macroexpand-1 form)))
+        ks (if (:scan-parts (first parts)) (dissoc (first parts) :sig) {:find-kept (second parts)})]
+    (doseq [[k {:keys [fast checked]}] ks] (validate! [k form] fast) (when checked (validate! [k form "checked"] checked)))
+    ks))
+;; the bounds checks left in the copy a call normally runs: one, on where in its
+;; row a chunk puts an index it keeps
+(doseq [form '[(gpu/scan! + 0 [^bytes xs] [i (alength xs)] (aget xs i) ^bytes o) (gpu/scan! max 0.0 [^floats xs] [i (alength xs)] (aget xs i) o :inclusive true)
+               (gpu/scan! gpu-test/then 36 [^bytes xs] [i (alength xs)] (gpu-test/char-step (aget xs i)) ^ints o)
+               (gpu/keep-indices! [^bytes xs] [i (alength xs)] (pos? (aget xs i)) o)]]
+  (doseq [[k v] (scan-kernels form)]
+    (check= (str "bounds checks in " k " of " form) (if (= k :find-kept) 1 0) (count (re-seq #"FAIL\(1," (:msl (:fast v)))))))
+
+(defn same?
+  "Whether array r begins with the numbers xs."
+  [xs r]
+  (loop [i 0 xs (seq xs)] (cond (nil? xs) true (== (first xs) (aget r i)) (recur (inc i) (next xs)) :else false)))
+
+(when device?
+  (let [sizes [0 1 2 63 64 65 127 128 129 8191 8192 8193 131071 131072 131073 1000000]
+        top (apply max sizes)
+        data (long-array (map #(- (mod (* 7919 (inc %)) 1009) 504) (range top)))]
+    (with-open [xs (gpu/buffer :long data) o (gpu/buffer :long top) p (gpu/buffer :int top)]
+      (doseq [n sizes :let [vs (take n data)]]
+        (check= (str "scans of " n) (repeat 6 true)
+                (letfn [(ran [xs answer] (and (nil? answer) (same? xs (gpu/read o))))]
+                  [(ran (take n (reductions + 7 vs)) (gpu/scan! + 7 [^longs xs ^long n] [i n] (aget xs i) o))
+                   (ran (rest (reductions + 7 vs)) (gpu/scan! + 7 [^longs xs ^long n] [i n] (aget xs i) o :inclusive true))
+                   (ran (take n (reductions max -510 vs)) (gpu/scan! max -510 [^longs xs ^long n] [i n] (aget xs i) o))
+                   (ran (rest (reductions min 510 vs)) (gpu/scan! min 510 [^longs xs ^long n] [i n] (aget xs i) o :inclusive true))
+                   ;; 1 and -1, and 50 twos in a million
+                   (let [f #(cond (zero? (mod % 20011)) 2 (even? (quot % 3)) 1 :else -1)]
+                     (ran (take n (reductions * 1 (map f (range n)))) (gpu/scan! * 1 [^long n] [i n] (cond (zero? (mod i 20011)) 2 (zero? (mod (quot i 3) 2)) 1 :else -1) o)))
+                   ;; not commutative
+                   (let [step #([17 24 20] (mod % 3))]
+                     (ran (take n (reductions then same-state (map step vs)))
+                          (gpu/scan! then same-state [^longs xs ^long n] [i n] (nth [17 24 20] (mod (aget xs i) 3)) o)))]))
+        (check= (str "indexes kept of " n) (repeat 4 true)
+                (let [kept? (fn [f k] (let [want (keep-indexed (fn [i x] (when (f x) i)) vs)]
+                                        (and (= (count want) k) (same? want (gpu/read p)))))]
+                  [(kept? #(> % 400) (gpu/keep-indices! [^longs xs ^long n] [i n] (> (aget xs i) 400) p))
+                   (kept? #{504} (gpu/keep-indices! [^longs xs ^long n] [i n] (= (aget xs i) 504) p))
+                   (kept? #(> % 504) (gpu/keep-indices! [^longs xs ^long n] [i n] (> (aget xs i) 504) p))
+                   (kept? any? (gpu/keep-indices! [^longs xs ^long n] [i n] (< (aget xs i) 505) p))])))
+      ;; the copies with every check in them
+      (let [n 8193 vs (take n data)
+            scan '(gpu/scan! gpu-test/then 36 [^longs xs ^long n] [i n] (nth [17 24 20] (mod (aget xs i) 3)) o)
+            keeps '(gpu/keep-indices! [^longs xs ^long n] [i n] (> (aget xs i) 400) p)
+            whole (fn [form] (second (second (binding [*ns* (the-ns 'gpu-test)] (macroexpand-1 form)))))
+            checked (fn [form] (update-vals (scan-kernels form) all-checked))]
+        (check= "a scan with every check" true
+                (do (gpu/__scan! (merge (whole scan) (checked scan)) 36 [xs n] o)
+                    (same? (take n (reductions then same-state (map #([17 24 20] (mod % 3)) vs))) (gpu/read o))))
+        (check= "indexes kept with every check" true
+                (let [k (gpu/__keep-indices! (whole keeps) (:find-kept (checked keeps)) [xs n] p)]
+                  (same? (keep-indexed (fn [i x] (when (> x 400) i)) (take n data)) (vec (take k (gpu/read p)))))))))
+  ;; which bytes of a JSON text are in a string, whatever a chunk of 64 cuts
+  (let [mask (fn [^String s] (reductions (fn [state c] (after (char-step (int c)) state)) 0 s))
+        ask (fn [s] (with-open [b (gpu/buffer :byte (.getBytes ^String s)) o (gpu/buffer :int (count s))]
+                      (gpu/scan! then same-state [^bytes b] [i (alength b)] (char-step (aget b i)) ^ints o)
+                      (mapv #(bit-and 3 %) (gpu/read o))))]
+    (doseq [[what s] (concat [["quotes and escapes" "{\"a\\\"b\": \"\\\\\", \"c\": [1, \"\\\\\\\"]\"]}"]]
+                             ;; runs of 1 to 6 backslashes that end before, on and after a chunk's end
+                             (for [run (range 1 7) at (range 58 67)]
+                               [(str run " backslashes at " at) (str "\"" (apply str (repeat (dec at) "x")) (apply str (repeat run "\\")) "\", \"" (apply str (repeat 70 "y")) "\" ")])
+                             [["random" (apply str (repeatedly 3000 #(pick ["\"" "\\" "\\" "a" "{"])))]])]
+      (check= (str "string mask: " what) (take (count s) (mask s)) (ask s))))
+  (with-open [ls (gpu/buffer :long (range 1 201)) m (gpu/buffer :long 200 3) o (gpu/buffer :long 200) short (gpu/buffer :long (repeat 199 9))
+              fs (gpu/buffer :float (map #(* 0.5 %) (range 200))) fo (gpu/buffer :float 200) none (gpu/buffer :long 0) b (gpu/buffer :byte 200)]
+    (let [sums (vec (take 200 (reductions + 0 (range 1 201)))) scan (fn [o] (gpu/scan! + 0 [^longs ls] [i (alength ls)] (aget ls i) o))]
+      (check= "scan into a column" [sums (repeat 400 0)]
+              [(do (scan (gpu/col m 1)) (vec (gpu/read (gpu/col m 1)))) (concat (gpu/read (gpu/col m 0)) (gpu/read (gpu/col m 2)))])
+      (check= "scan into a matrix, and no further than its elements" (into sums (repeat 400 5))
+              (do (gpu/write! m (repeat 200 [5 5 5])) (scan m) (vec (gpu/read m))))
+      (check= "scan of floats" true (near? (take 200 (reductions + 1.0 (map #(* 0.5 %) (range 200))))
+                                           (do (gpu/scan! + 1.0 [^floats fs] [i (alength fs)] (aget fs i) fo) (gpu/read fo)) 1e-6))
+      (check= "scan of a vector" [0 3 7 12] (do (let [v [3 4 5 6]] (gpu/scan! + 0 [^longs v] [i (alength v)] (aget v i) o)) (vec (take 4 (gpu/read o)))))
+      (check= "one index past the input is the total" [19900 20100]
+              (with-open [t (gpu/buffer :long 201)]
+                (gpu/scan! + 0 [^longs ls] [i (inc (alength ls))] (aget ls i) t) (vec (drop 199 (gpu/read t)))))
+      (check= "scan of a shape" [0 4 9] (with-open [a (gpu/buffer :long [[1 2 3] [4 5 6]]) t (gpu/buffer :long 3)]
+                                         (gpu/scan! + 0 [^longs [a h w]] [j w] (aget a (dec h) j) t) (vec (gpu/read t))))
+      (check= "scan in a batch, after what was before it" [sums 19901]
+              (with-open [c (gpu/buffer :long (range 200))]
+                [(gpu/batch (add-one! 0 c) (gpu/scan! + 0 [^longs c] [i (alength c)] (aget c i) o) (vec (gpu/read o)))
+                 (gpu/batch (gpu/scan! + 0 [^longs c] [i (alength c)] (aget c i) o) (add-one! 0 o) (peek (vec (gpu/read o))))]))
+      (check= "scan into what it reads" '[IllegalArgumentException "jolt.gpu: this kernel writes out, so it cannot share memory with ls"] (thrown #(scan ls)))
+      (check= "and it wrote nothing" (range 1 201) (vec (gpu/read ls)))
+      (check= "scan with too little room" ['[IllegalArgumentException "jolt.gpu: scan! has 200 elements to write, and out holds 199"] (repeat 199 9)]
+              [(thrown #(scan short)) (vec (gpu/read short))])
+      (check= "scan into another kind, an array, nil" (repeat 3 'IllegalArgumentException) (mapv (comp first thrown) [#(scan fo) #(scan (long-array 200)) #(scan nil)]))
+      (check= "scan from a fraction" 'IllegalArgumentException (first (thrown #(gpu/scan! + 0.5 [^longs ls] [i (alength ls)] (aget ls i) o))))
+      (check= "scan into bytes that are too small" '[IllegalArgumentException "Value out of range for byte: 136"]
+              (thrown #(gpu/scan! + 0 [] [i 18] i ^bytes b)))
+      (check= "scan past its input" 'ArrayIndexOutOfBoundsException (first (thrown #(gpu/scan! + 0 [^longs ls] [i 200] (aget ls (+ i 100)) o))))
+      (check= "scan that overflows" 'ArithmeticException (first (thrown #(gpu/scan! + Long/MAX_VALUE [^longs ls] [i 200] (aget ls i) o))))
+      (check= "scan of a closed buffer" 'IllegalStateException (first (thrown #(let [c (gpu/buffer :long 200)] (.close c) (scan c)))))
+      (check= "scan of nothing" [nil 0] [(gpu/scan! + 0 [^longs none] [i (alength none)] (aget none i) none) (gpu/keep-indices! [^longs none] [i (alength none)] (pos? (aget none i)) none)])
+      (check= "indexes kept in a :long column" [100 (range 0 200 2) 5]
+              (do (gpu/write! m (repeat 200 [5 5 5]))
+                  (let [k (gpu/keep-indices! [^longs ls] [i (alength ls)] (= 1 (mod (aget ls i) 2)) (gpu/col m 2)) r (vec (gpu/read (gpu/col m 2)))]
+                    [k (take k r) (r k)])))
+      (check= "too little room to keep them all" ['[IllegalArgumentException "jolt.gpu: keep-indices! has 200 elements to write, and out holds 199"] (repeat 199 9)]
+              [(thrown #(gpu/keep-indices! [^longs ls] [i (alength ls)] (pos? (aget ls i)) short)) (vec (gpu/read short))])
+      (check= "just enough" 199 (gpu/keep-indices! [^longs ls] [i (alength ls)] (> (aget ls i) 1) short))
+      (check= "indexes kept in a batch" [[199 0] 199]
+              (with-open [c (gpu/buffer :long (repeat 200 -1)) p (gpu/buffer :int 200)]
+                (gpu/write! c (concat [-2] (repeat 199 -1)))
+                (gpu/batch (add-one! 0 c)
+                           (let [k (gpu/keep-indices! [^longs c] [i (alength c)] (zero? (aget c i)) p)]
+                             (add-one! 0 c)
+                             [[k (first (gpu/read c))] (nth (gpu/read p) 198)]))))
+      (check= "a test that fails" 'ArrayIndexOutOfBoundsException (first (thrown #(gpu/keep-indices! [^longs ls] [i 200] (pos? (aget ls (* 2 i))) short)))))))
 
 ;; --- shapes and jolt.gpu.matrix -----------------------------------------------------------------
 

@@ -69,11 +69,12 @@
 (defn byte-array-type? [t] (and (vector? t) (= :byte (second t))))
 (defn value-type
   "The type an element of array type t reads as: a byte is a long, and so are
-  the 32- and 64-bit integers of a GPU buffer (jolt.gpu), whose floats read as
-  the kernel's floating type, :double here."
+  the 8-, 32- and 64-bit integers of a GPU buffer (jolt.gpu), whose floats read
+  as the kernel's floating type, :double here. A buffer's :int8 is not a region's
+  :byte, which may only be read."
   [t]
   (case (elem-type t)
-    (:byte :int :int64) :long
+    (:byte :int8 :int :int64) :long
     :float :double
     (elem-type t)))
 
