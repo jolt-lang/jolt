@@ -474,8 +474,12 @@ test "jolt_rt_core_seq_and_transducers" {
     pb_stop.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 1u8)
     pb_stop.patch_jump(j_no, pb_stop.pc())
     pb_stop.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
-    let stop_fn = jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_stop.finish(mut vm))
+    let stop_fn = keep(mut vm, jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_stop.finish(mut vm)))
     expect_i64(vm, core(mut vm, mut rt, "reduce", [stop_fn, fx(0), xs]), 6)
+    let short = keep(mut vm, core(mut vm, mut rt, "subvec", [xs, fx(0), fx(4)]))
+    expect_i64(vm, core(mut vm, mut rt, "reduce", [plus_fn, short]), 10)
+    expect_i64(vm, core(mut vm, mut rt, "reduce", [stop_fn, short]), 6)
+    expect_i64(vm, core(mut vm, mut rt, "reduce", [stop_fn, fx(3), short]), 6)
 
     // reduce-kv
     let pb_rkv = jolt.rt.seq_transduce.ProtoBuilder.new("sum-kv", "test", 5u16)

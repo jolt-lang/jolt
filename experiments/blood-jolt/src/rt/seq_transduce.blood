@@ -3930,6 +3930,11 @@ priv fn build_seq_helpers(mut vm: jolt.vm.eval.Vm, seq_vid: u32, first_vid: u32,
 // hold the count and current index. Leave both intact on a miss so the
 // ordinary callback loop can continue from the first unprocessed item.
 priv fn emit_vector_fold(mut pb: ProtoBuilder) {
+    // A host round trip and reducer inspection cost more than a handful
+    // of iterations in the indexed loop, especially for nested reductions.
+    pb.emit_load_fixnum(10, 4)
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 10, 10, 7)
+    let small = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10)
     let loop_pc = pb.pc()
     pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 10, 0, 0)
     pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 11, 1, 0)
@@ -3944,6 +3949,7 @@ priv fn emit_vector_fold(mut pb: ProtoBuilder) {
     pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 10, loop_pc)
     pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
     pb.patch_jump(miss, pb.pc())
+    pb.patch_jump(small, pb.pc())
 }
 
 priv fn emit_kv_fold(mut pb: ProtoBuilder) {
