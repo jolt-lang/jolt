@@ -978,9 +978,11 @@
   (reading sig args
     (fn [n args temp!]
       (let [kind (first (:kinds scan-parts))
-            out (output! "scan!" [(nth (:kinds write-chunks) 3)] out)]
-        (when-not (if (= :long kind) (integer? init) (number? init))
-          (throw (IllegalArgumentException. (str "jolt.gpu: scan! over " (name kind) "s cannot start from " (pr-str init)))))
+            out (output! "scan!" [(nth (:kinds write-chunks) 3)] out)
+            _ (when-not (if (= :long kind) (integer? init) (number? init))
+                (throw (IllegalArgumentException. (str "jolt.gpu: scan! over " (name kind) "s cannot start from " (pr-str init)))))
+            ;; filling a :long buffer would keep a bigint's low 64 bits
+            init (if (= :long kind) (long init) init)]
         (room! "scan!" n out)
         (when (pos? n)
           (let [w (chunk-width n) chunks (chunk-count n w) full (quot n w)
