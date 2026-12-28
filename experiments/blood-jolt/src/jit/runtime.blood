@@ -256,7 +256,7 @@ pub struct JitEngine {
     pub synced_var_gen: u64
     pub sparkplug_protos: Vec<SparkplugProto>
     pub sparkplug_proto_idx: Vec<u32>
-    pub sparkplug_compiled_pids: Vec<u32>
+    pub sparkplug_compiled_bits: Vec<u64>
     pub pure_host_flags: Vec<u8>
     pub sparkplug_helper_yields: u64
     pub sparkplug_native_calls: u64
@@ -589,7 +589,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         synced_var_gen: 0u64
         sparkplug_protos: []
         sparkplug_proto_idx: []
-        sparkplug_compiled_pids: []
+        sparkplug_compiled_bits: []
         pure_host_flags: []
         sparkplug_helper_yields: 0u64
         sparkplug_native_calls: 0u64
@@ -738,7 +738,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         synced_var_gen: 0u64
         sparkplug_protos: []
         sparkplug_proto_idx: []
-        sparkplug_compiled_pids: []
+        sparkplug_compiled_bits: []
         pure_host_flags: []
         sparkplug_helper_yields: 0u64
         sparkplug_native_calls: 0u64
@@ -749,7 +749,7 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.compiled.clear()
     engine.sparkplug_protos.clear()
     engine.sparkplug_proto_idx.clear()
-    engine.sparkplug_compiled_pids.clear()
+    engine.sparkplug_compiled_bits.clear()
     engine.pure_host_flags.clear()
     engine.pc_backoff.clear()
     engine.disabled_pcs.clear()
@@ -7118,18 +7118,6 @@ priv fn compile_sparkplug(
         resume_abs[j] = key
     }
     let pid = proto.id
-    if !sp_has_proto(engine, pid) {
-        let found = false
-        for i in 0..engine.sparkplug_compiled_pids.len() {
-            if engine.sparkplug_compiled_pids[i] == pid {
-                found = true
-                break
-            }
-        }
-        if !found {
-            engine.sparkplug_compiled_pids.push(pid)
-        }
-    }
     let sp = SparkplugProto {
         numeric_leaf_addr: if numeric_leaf_offset == 0 { 0 } else { base_addr + numeric_leaf_offset.to_u64() }
         proto_id: pid
@@ -7157,6 +7145,9 @@ priv fn compile_sparkplug(
     let new_idx = engine.sparkplug_protos.len().to_u32()
     engine.sparkplug_protos.push(move sp)
     set_sp_proto_idx(mut engine, pid, new_idx)
+    // Keep invalidated rows until pending call and backedge counts
+    // have been flushed. Recompiling the same id is idempotent.
+    jolt.vm.intern.bit_set(mut engine.sparkplug_compiled_bits, pid.to_u64())
     engine.stats.compiled += 1
     engine.stats.jit_ns += (std.perf.now_ns() - t0)
     .Compiled(base_addr)
@@ -7173,25 +7164,28 @@ priv fn flush_sparkplug_proto_deltas(mut engine: JitEngine, mut vm: jolt.vm.eval
     if engine.proto_tbl_len == 0u64 {
         return
     }
-    for i in 0..engine.sparkplug_compiled_pids.len() {
-        let pid = engine.sparkplug_compiled_pids[i]
-        let pu = pid.to_u64()
-        if pu >= engine.proto_tbl_len || pu >= vm.protos.len() {
-            continue
-        }
-        let off = pu * PT_WORDS
-        let deltas = engine.proto_tbl[off + PT_DELTAS]
-        if deltas != 0u64 {
-            let cd = deltas & 0xFFFF_FFFFu64
-            let bd = deltas >> 32u64
-            if cd != 0u64 {
-                vm.protos[pu].call_count += cd
-                engine.sparkplug_native_calls += cd
+    for wi in 0..engine.sparkplug_compiled_bits.len() {
+        let bits = engine.sparkplug_compiled_bits[wi]
+        while bits != 0 {
+            let pu = wi * 64 + std.u64.trailing_zeros(bits)
+            bits &= bits - 1
+            if pu >= engine.proto_tbl_len || pu >= vm.protos.len() {
+                continue
             }
-            if bd != 0u64 {
-                vm.protos[pu].backedge_count += bd
+            let off = pu * PT_WORDS
+            let deltas = engine.proto_tbl[off + PT_DELTAS]
+            if deltas != 0u64 {
+                let cd = deltas & 0xFFFF_FFFFu64
+                let bd = deltas >> 32u64
+                if cd != 0u64 {
+                    vm.protos[pu].call_count += cd
+                    engine.sparkplug_native_calls += cd
+                }
+                if bd != 0u64 {
+                    vm.protos[pu].backedge_count += bd
+                }
+                engine.proto_tbl[off + PT_DELTAS] = 0u64
             }
-            engine.proto_tbl[off + PT_DELTAS] = 0u64
         }
     }
 }

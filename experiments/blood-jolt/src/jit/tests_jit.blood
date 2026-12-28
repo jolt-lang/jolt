@@ -4832,6 +4832,14 @@ test "jolt_jit_sparkplug_frequently_used_fourth_arity" {
         provide { bbp.host.sys.BbpHostSys } {
             if !(jolt.jit.host.detect_target().arch is .Arm64 | .X86_64) { return }
             let vm = jolt.vm.eval.Vm.new()
+            // Leave a blank word in the compiled-id bitmap. The callee
+            // occupies the top bit of a word, the caller the next word.
+            while vm.protos.len() < 127 {
+                let unused = make_proto("unused", 0, 1, [
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                ], [])
+                assert jolt.vm.eval.register_proto(mut vm, move unused).is_ok()
+            }
             let wide = make_proto("wide", 0, 4, [
                 jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 0, 11),
                 jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0),
@@ -4865,8 +4873,9 @@ test "jolt_jit_sparkplug_frequently_used_fourth_arity" {
             let driver = make_proto("drive_wide", 0, 6, move code, [f])
             driver.call_count = 5
             let root = jolt.vm.eval.register_proto(mut vm, move driver).ok() ?? 0u32
-            let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, root, [], 10000, 1)
+            let (res, _, calls, yields) = run_sparkplug_test_vm(mut vm, root, [], 10000, 1)
             assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 50
+            assert calls >= 11 && calls <= 15
             assert yields <= 4
         }
     }
