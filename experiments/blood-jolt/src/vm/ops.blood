@@ -5615,30 +5615,33 @@ pub fn vec_conj_multi(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, items:
     if items.len() == 1 {
         return vec_conj(mut heap, v, items[0])
     }
-    if v.is_obj() {
-        let u = v.as_obj_id().to_u64()
-        if u < heap.objs.len() && heap.objs[u].alive {
-            if heap.objs[u].obj is .Vector { count, shift, root, tail_off, tail_len, meta, .. } {
-                let new_tlen = tail_len.to_u64() + items.len()
-                if new_tlen <= 32u64 {
-                    let new_tail_off = jolt.vm.heap.alloc_jval_slice_copy_append_slice(mut heap, tail_off, tail_len, items)
-                    return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Vector {
-                        count: count + items.len().to_u32()
-                        shift
-                        root
-                        tail_off: new_tail_off
-                        tail_len: new_tlen.to_u8()
-                        meta
-                        hash_cache: 0
-                        has_hash: false
-                    }))
-                }
+    // Fill each persistent tail once. Let vec_conj promote a full tail
+    // into either kind of tree, then batch the rest of the next leaf.
+    let acc = v
+    let i = 0u64
+    while i < items.len() {
+        if acc.is_obj() {
+            let u = acc.as_obj_id().to_u64()
+            if u < heap.objs.len() && heap.objs[u].alive
+                && heap.objs[u].obj is .Vector { count, shift, root, tail_off, tail_len, meta, .. } && tail_len < 32 {
+                let n = std.num.min(32 - tail_len.to_u64(), items.len() - i)
+                let next = jolt.vm.heap.alloc_jval_slice_copy_append_slice(mut heap, tail_off, tail_len, items[i..i + n])
+                acc = jolt.vm.heap.alloc_obj(mut heap, .Vector {
+                    count: count + n.to_u32()
+                    shift
+                    root
+                    tail_off: next
+                    tail_len: tail_len + n.to_u8()
+                    meta
+                    hash_cache: 0
+                    has_hash: false
+                })
+                i += n
+                continue
             }
         }
-    }
-    let acc = v
-    for item in items {
-        acc = vec_conj(mut heap, acc, item)?
+        acc = vec_conj(mut heap, acc, items[i])?
+        i += 1
     }
     .Ok(acc)
 }

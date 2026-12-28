@@ -1887,6 +1887,24 @@ test "jolt_vm_map_assoc_when_empty_and_multi" {
     assert jolt.vm.ops.map_get(heap, promoted, k8, nf) == v8
 }
 
+test "jolt_vm_conj_multi_spans_persistent_tails" {
+    let heap = jolt.vm.heap.Heap.new()
+    let values: Vec<jolt.vm.value.JVal> = []
+    for i in 0..1100u64 { values.push(jolt.vm.value.JVal.fixnum(i.to_i64())) }
+    let meta = jolt.vm.ops.map_from_pairs(mut heap, [(values[0], values[1])])
+    for start in [0u64, 1, 31, 32, 33, 64, 1056] {
+        let src = jolt.vm.ops.vec_from_slice_with_meta(mut heap, values[0..start], meta)
+        let .Ok(out) = jolt.vm.ops.vec_conj_multi(mut heap, src, values[start..values.len()]) else { assert false; return }
+        assert jolt.vm.ops.vec_count(heap, src).to_u64() == start
+        assert jolt.vm.ops.vec_count(heap, out).to_u64() == values.len()
+        assert jolt.vm.ops.coll_meta(heap, out) == meta
+        for i in 0..values.len() {
+            let .Ok(x) = jolt.vm.ops.vec_nth(heap, out, i.to_u32()) else { assert false; return }
+            assert x == values[i]
+        }
+    }
+}
+
 test "jolt_vm_conj_prepends_to_vector_sequences_and_keeps_the_view" {
     let heap = jolt.vm.heap.Heap.new()
     let a = jolt.vm.value.JVal.fixnum(1)
