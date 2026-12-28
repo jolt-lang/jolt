@@ -138,6 +138,23 @@ pub struct PlanInsn {
     pub op: PlanOp
 }
 
+@derive(Copy, Eq, Show)
+pub struct ProtoWrapperInfo {
+    pub is_wrapper: bool
+    pub ic_idx: u32
+    pub builtin_atom_oid: u32
+    pub expected_argc: u16
+}
+
+pub fn ProtoWrapperInfo.none() -> ProtoWrapperInfo {
+    ProtoWrapperInfo {
+        is_wrapper: false
+        ic_idx: 0u32
+        builtin_atom_oid: jolt.vm.value.NO_ID
+        expected_argc: 0u16
+    }
+}
+
 pub struct JitPlan {
     pub proto_id: u32
     pub max_regs: u16
@@ -169,6 +186,7 @@ pub struct JitPlan {
     pub may_mutate: bool
     pub may_suspend: bool
     pub restartable: bool
+    pub proto_wrapper: ProtoWrapperInfo
 }
 
 priv fn intern_u32_slot(mut items: Vec<u32>, mut index: Map<u32, u32>, val: u32) -> u32 {
@@ -679,6 +697,111 @@ priv fn accumulate_effects(
     }
 }
 
+priv fn detect_proto_wrapper(
+    proto: jolt.vm.bytecode.FnProto,
+    insns: [PlanInsn],
+    pc_to_insn: [i32]
+) -> ProtoWrapperInfo {
+    if !proto.handlers.is_empty() || proto.arities.is_empty() {
+        return ProtoWrapperInfo.none()
+    }
+    let ar = proto.arities[0]
+    if ar.is_variadic || ar.param_count == 0u16 {
+        return ProtoWrapperInfo.none()
+    }
+    let ac = ar.param_count
+    let ac_u = ac.to_u64()
+    let epc = ar.entry_pc.to_u64()
+    if epc >= pc_to_insn.len() {
+        return ProtoWrapperInfo.none()
+    }
+    let i0_i = pc_to_insn[epc]
+    if i0_i < 0 {
+        return ProtoWrapperInfo.none()
+    }
+    let i0 = i0_i.to_u64()
+    if i0 + 8u64 + ac_u > insns.len() {
+        return ProtoWrapperInfo.none()
+    }
+    // 0: LoadConst(base, bi_atom)
+    let (base, atom_word) = match insns[i0].op {
+        .LoadConst { dst, const_word } => (dst, const_word)
+        _ => return ProtoWrapperInfo.none()
+    }
+    if (atom_word >> 32u64) != (jolt.jit.host.JVAL_TAG16_OBJ << 16u64) {
+        return ProtoWrapperInfo.none()
+    }
+    // 1: Deref(base, base)
+    match insns[i0 + 1u64].op {
+        .Deref { dst, src } => {
+            if dst != base || src != base { return ProtoWrapperInfo.none() }
+        }
+        _ => return ProtoWrapperInfo.none()
+    }
+    // 2: Count(base, base)
+    match insns[i0 + 2u64].op {
+        .Count { dst, src } => {
+            if dst != base || src != base { return ProtoWrapperInfo.none() }
+        }
+        _ => return ProtoWrapperInfo.none()
+    }
+    // 3: LoadConst(base + 1, fixnum 0) or LoadFixnum(base + 1, fixnum 0)
+    let base1 = (base.to_u64() + 1u64).to_u16()
+    let zero_ok = match insns[i0 + 3u64].op {
+        .LoadConst { dst, const_word } => dst == base1 && const_word == jolt.jit.host.JVAL_FIXNUM_PREFIX
+        .LoadFixnum { dst, boxed_word } => dst == base1 && boxed_word == jolt.jit.host.JVAL_FIXNUM_PREFIX
+        _ => false
+    }
+    if !zero_ok {
+        return ProtoWrapperInfo.none()
+    }
+    // 4: Eq(base, base, base + 1)
+    match insns[i0 + 4u64].op {
+        .Eq { dst, lhs, rhs } => {
+            if dst != base || lhs != base || rhs != base1 { return ProtoWrapperInfo.none() }
+        }
+        _ => return ProtoWrapperInfo.none()
+    }
+    // 5: JumpIfFalsy(base, slow_pc)
+    match insns[i0 + 5u64].op {
+        .JumpIfFalsy { cond, .. } => {
+            if cond != base { return ProtoWrapperInfo.none() }
+        }
+        _ => return ProtoWrapperInfo.none()
+    }
+    // 6..6+ac: Move(base + 1 + k, k)
+    for k in 0..ac_u {
+        let want_dst = (base.to_u64() + 1u64 + k).to_u16()
+        match insns[i0 + 6u64 + k].op {
+            .Move { dst, src } => {
+                if dst != want_dst || src != k.to_u16() { return ProtoWrapperInfo.none() }
+            }
+            _ => return ProtoWrapperInfo.none()
+        }
+    }
+    // 6+ac: ProtocolCallIc(base, ic_idx, ac)
+    let ic_idx: u32 = match insns[i0 + 6u64 + ac_u].op {
+        .ProtocolCallIc { base_reg, ic_idx, argc } => {
+            if base_reg != base || argc != ac { return ProtoWrapperInfo.none() }
+            ic_idx
+        }
+        _ => return ProtoWrapperInfo.none()
+    }
+    // 7+ac: Return(base)
+    match insns[i0 + 7u64 + ac_u].op {
+        .Return { src } => {
+            if src != base { return ProtoWrapperInfo.none() }
+        }
+        _ => return ProtoWrapperInfo.none()
+    }
+    ProtoWrapperInfo {
+        is_wrapper: true
+        ic_idx
+        builtin_atom_oid: (atom_word & 0xFFFF_FFFFu64).to_u32()
+        expected_argc: ac
+    }
+}
+
 priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool) -> Result<JitPlan, str> {
     jolt.vm.bytecode.verify_proto(proto)?
 
@@ -988,6 +1111,11 @@ priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool) -
         arities_copy.push(proto.arities[i])
     }
     let restartable = !may_call && !may_allocate && !may_mutate && !may_suspend && bail_boundary_count == 0u32
+    let proto_wrapper = if sparkplug_mode {
+        detect_proto_wrapper(proto, insns, pc_to_insn)
+    } else {
+        ProtoWrapperInfo.none()
+    }
 
     .Ok(JitPlan {
         proto_id: proto.id
@@ -1019,7 +1147,438 @@ priv fn build_plan_impl(proto: jolt.vm.bytecode.FnProto, sparkplug_mode: bool) -
         may_mutate
         may_suspend
         restartable
+        proto_wrapper
     })
+}
+
+pub struct SelfRecInfo {
+    pub is_self_rec: bool
+    pub param_count: u16
+    pub max_regs: u16
+    pub self_var_id: u32
+    pub first_return_pc: u32
+    pub call_count: u32
+    pub live_after_call: Vec<u16>
+    pub move_is_self_fn: Vec<bool>
+}
+
+pub fn SelfRecInfo.none() -> SelfRecInfo {
+    SelfRecInfo {
+        is_self_rec: false
+        param_count: 0u16
+        max_regs: 0u16
+        self_var_id: jolt.vm.value.NO_ID
+        first_return_pc: 0u32
+        call_count: 0u32
+        live_after_call: []
+        move_is_self_fn: []
+    }
+}
+
+priv fn self_rec_join_state(
+    mut states: Vec<u8>,
+    mut reachable: Vec<bool>,
+    target: u64,
+    src_cur: [u8],
+    max_r: u64
+) -> bool {
+    let changed = false
+    if !reachable[target] {
+        reachable[target] = true
+        changed = true
+    }
+    let off = target * 16u64
+    for r in 0..max_r {
+        let old = states[off + r]
+        let nv = src_cur[r]
+        let merged = if old == 0u8 {
+            nv
+        } else if nv == 0u8 || old == nv {
+            old
+        } else {
+            4u8
+        }
+        if merged != old {
+            states[off + r] = merged
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Analyze whether a Sparkplug `JitPlan` is a pure single-arity fixed-param (`1..4`)
+/// self-recursive fixnum kernel suitable for the Tier 2 hardware-call fast path.
+pub fn analyze_self_rec_fixnum(
+    plan: JitPlan,
+    get_var_ics: [jolt.vm.bytecode.GetVarIC]
+) -> SelfRecInfo {
+    if !plan.sparkplug_mode
+        || plan.arities.len() != 1u64
+        || !plan.handler_pcs.is_empty()
+        || plan.uses_upvals
+        || plan.insns.is_empty()
+        || plan.insns.len() > 256u64
+    {
+        return SelfRecInfo.none()
+    }
+    let ar = plan.arities[0]
+    if ar.is_variadic || ar.param_count < 1u16 || ar.param_count > 4u16 {
+        return SelfRecInfo.none()
+    }
+    let max_r = plan.max_regs.to_u64()
+    let param_u = ar.param_count.to_u64()
+    if max_r > 16u64 || max_r < param_u {
+        return SelfRecInfo.none()
+    }
+    let epc_u = ar.entry_pc.to_u64()
+    if epc_u >= plan.pc_to_insn.len() {
+        return SelfRecInfo.none()
+    }
+    let eidx_i = plan.pc_to_insn[epc_u]
+    if eidx_i < 0 {
+        return SelfRecInfo.none()
+    }
+    let eidx = eidx_i.to_u64()
+    let n = plan.insns.len()
+
+    // Forward type dataflow: 0=UNINIT, 1=INT, 2=BOOL, 3=SELF_FN, 4=CONFLICT.
+    let states: Vec<u8> = Vec.with_capacity(n * 16u64)
+    for _ in 0..(n * 16u64) {
+        states.push(0u8)
+    }
+    let reachable: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        reachable.push(false)
+    }
+    reachable[eidx] = true
+    for r in 0..param_u {
+        states[eidx * 16u64 + r] = 1u8
+    }
+
+    let self_var_id: u32 = jolt.vm.value.NO_ID
+    let cur: Vec<u8> = Vec.with_capacity(16u64)
+    for _ in 0..16u64 {
+        cur.push(0u8)
+    }
+
+    let iter: u64 = 0u64
+    let changed = true
+    while changed && iter < 64u64 {
+        changed = false
+        iter += 1u64
+        for i in 0..n {
+            if !reachable[i] {
+                continue
+            }
+            let off = i * 16u64
+            for r in 0..max_r {
+                cur[r] = states[off + r]
+            }
+            let fallthrough = true
+            let jump_tgt: i64 = -1i64
+            match plan.insns[i].op {
+                .Nop => ()
+                .LoadFixnum { dst, .. } => {
+                    if dst.to_u64() >= max_r { return SelfRecInfo.none() }
+                    cur[dst.to_u64()] = 1u8
+                }
+                .LoadConst { dst, const_word } => {
+                    if dst.to_u64() >= max_r || !jolt.jit.host.jval_is_fixnum(const_word) {
+                        return SelfRecInfo.none()
+                    }
+                    cur[dst.to_u64()] = 1u8
+                }
+                .LoadTrue { dst } | .LoadFalse { dst } => {
+                    if dst.to_u64() >= max_r { return SelfRecInfo.none() }
+                    cur[dst.to_u64()] = 2u8
+                }
+                .Move { dst, src } => {
+                    if dst.to_u64() >= max_r || src.to_u64() >= max_r { return SelfRecInfo.none() }
+                    let st = cur[src.to_u64()]
+                    if st == 0u8 || st == 4u8 { return SelfRecInfo.none() }
+                    cur[dst.to_u64()] = st
+                }
+                .GetVarIcRaw { dst, ic_idx } => {
+                    let icu = ic_idx.to_u64()
+                    if dst.to_u64() >= max_r || icu >= get_var_ics.len() { return SelfRecInfo.none() }
+                    let vid = get_var_ics[icu].var_id
+                    if vid == jolt.vm.value.NO_ID { return SelfRecInfo.none() }
+                    if self_var_id == jolt.vm.value.NO_ID {
+                        self_var_id = vid
+                    } else if self_var_id != vid {
+                        return SelfRecInfo.none()
+                    }
+                    cur[dst.to_u64()] = 3u8
+                }
+                .Add { dst, lhs, rhs } | .Sub { dst, lhs, rhs } | .Mul { dst, lhs, rhs }
+                | .UncheckedAdd { dst, lhs, rhs } | .UncheckedSub { dst, lhs, rhs } | .UncheckedMul { dst, lhs, rhs } => {
+                    if dst.to_u64() >= max_r || lhs.to_u64() >= max_r || rhs.to_u64() >= max_r { return SelfRecInfo.none() }
+                    if cur[lhs.to_u64()] != 1u8 || cur[rhs.to_u64()] != 1u8 { return SelfRecInfo.none() }
+                    cur[dst.to_u64()] = 1u8
+                }
+                .Inc { dst, src } | .Dec { dst, src } | .Neg { dst, src } => {
+                    if dst.to_u64() >= max_r || src.to_u64() >= max_r { return SelfRecInfo.none() }
+                    if cur[src.to_u64()] != 1u8 { return SelfRecInfo.none() }
+                    cur[dst.to_u64()] = 1u8
+                }
+                .Lt { dst, lhs, rhs } | .Le { dst, lhs, rhs } | .Gt { dst, lhs, rhs } | .Ge { dst, lhs, rhs }
+                | .Eq { dst, lhs, rhs } | .NumEq { dst, lhs, rhs } | .Identical { dst, lhs, rhs } => {
+                    if dst.to_u64() >= max_r || lhs.to_u64() >= max_r || rhs.to_u64() >= max_r { return SelfRecInfo.none() }
+                    if cur[lhs.to_u64()] != 1u8 || cur[rhs.to_u64()] != 1u8 { return SelfRecInfo.none() }
+                    cur[dst.to_u64()] = 2u8
+                }
+                .Jump { target_pc, .. } => {
+                    let tpc = target_pc.to_u64()
+                    if tpc >= plan.pc_to_insn.len() || plan.pc_to_insn[tpc] < 0 { return SelfRecInfo.none() }
+                    jump_tgt = plan.pc_to_insn[tpc].to_i64()
+                    fallthrough = false
+                }
+                .JumpIfFalsy { cond, target_pc, .. } | .JumpIfTruthy { cond, target_pc, .. } => {
+                    if cond.to_u64() >= max_r || cur[cond.to_u64()] != 2u8 { return SelfRecInfo.none() }
+                    let tpc = target_pc.to_u64()
+                    if tpc >= plan.pc_to_insn.len() || plan.pc_to_insn[tpc] < 0 { return SelfRecInfo.none() }
+                    jump_tgt = plan.pc_to_insn[tpc].to_i64()
+                }
+                .JumpIfLt { lhs, rhs, target_pc, .. } | .JumpIfEq { lhs, rhs, target_pc, .. } => {
+                    if lhs.to_u64() >= max_r || rhs.to_u64() >= max_r { return SelfRecInfo.none() }
+                    if cur[lhs.to_u64()] != 1u8 || cur[rhs.to_u64()] != 1u8 { return SelfRecInfo.none() }
+                    let tpc = target_pc.to_u64()
+                    if tpc >= plan.pc_to_insn.len() || plan.pc_to_insn[tpc] < 0 { return SelfRecInfo.none() }
+                    jump_tgt = plan.pc_to_insn[tpc].to_i64()
+                }
+                .Call { ret_reg, fn_reg, argc } => {
+                    if argc != ar.param_count || ret_reg.to_u64() >= max_r || fn_reg.to_u64() + 1u64 + param_u > max_r {
+                        return SelfRecInfo.none()
+                    }
+                    if cur[fn_reg.to_u64()] != 3u8 { return SelfRecInfo.none() }
+                    for k in 0..param_u {
+                        if cur[fn_reg.to_u64() + 1u64 + k] != 1u8 { return SelfRecInfo.none() }
+                    }
+                    cur[ret_reg.to_u64()] = 1u8
+                }
+                .TailCall { fn_reg, argc } => {
+                    if argc != ar.param_count || fn_reg.to_u64() + 1u64 + param_u > max_r {
+                        return SelfRecInfo.none()
+                    }
+                    if cur[fn_reg.to_u64()] != 3u8 { return SelfRecInfo.none() }
+                    for k in 0..param_u {
+                        if cur[fn_reg.to_u64() + 1u64 + k] != 1u8 { return SelfRecInfo.none() }
+                    }
+                    fallthrough = false
+                }
+                .Recur { src_base, argc, target_pc } => {
+                    if argc != ar.param_count || target_pc != ar.entry_pc || src_base.to_u64() + param_u > max_r {
+                        return SelfRecInfo.none()
+                    }
+                    for k in 0..param_u {
+                        if cur[src_base.to_u64() + k] != 1u8 { return SelfRecInfo.none() }
+                    }
+                    fallthrough = false
+                }
+                .Return { src } => {
+                    if src.to_u64() >= max_r || cur[src.to_u64()] != 1u8 { return SelfRecInfo.none() }
+                    fallthrough = false
+                }
+                _ => return SelfRecInfo.none()
+            }
+            if jump_tgt >= 0i64 {
+                if self_rec_join_state(mut states, mut reachable, jump_tgt.to_u64(), cur, max_r) {
+                    changed = true
+                }
+            }
+            if fallthrough {
+                if i + 1u64 >= n { return SelfRecInfo.none() }
+                if self_rec_join_state(mut states, mut reachable, i + 1u64, cur, max_r) {
+                    changed = true
+                }
+            }
+        }
+    }
+    if changed || self_var_id == jolt.vm.value.NO_ID {
+        return SelfRecInfo.none()
+    }
+
+    // Final verification pass on stabilized states + record call_count, first_return_pc, move_is_self_fn.
+    let call_count: u32 = 0u32
+    let has_return = false
+    let first_return_pc: u32 = 0u32
+    let move_is_self_fn: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        move_is_self_fn.push(false)
+    }
+    for i in 0..n {
+        if !reachable[i] {
+            continue
+        }
+        let off = i * 16u64
+        match plan.insns[i].op {
+            .Move { src, .. } => {
+                let st = states[off + src.to_u64()]
+                if st == 0u8 || st == 4u8 { return SelfRecInfo.none() }
+                move_is_self_fn[i] = st == 3u8
+            }
+            .Add { lhs, rhs, .. } | .Sub { lhs, rhs, .. } | .Mul { lhs, rhs, .. }
+            | .UncheckedAdd { lhs, rhs, .. } | .UncheckedSub { lhs, rhs, .. } | .UncheckedMul { lhs, rhs, .. }
+            | .Lt { lhs, rhs, .. } | .Le { lhs, rhs, .. } | .Gt { lhs, rhs, .. } | .Ge { lhs, rhs, .. }
+            | .Eq { lhs, rhs, .. } | .NumEq { lhs, rhs, .. } | .Identical { lhs, rhs, .. }
+            | .JumpIfLt { lhs, rhs, .. } | .JumpIfEq { lhs, rhs, .. } => {
+                if states[off + lhs.to_u64()] != 1u8 || states[off + rhs.to_u64()] != 1u8 {
+                    return SelfRecInfo.none()
+                }
+            }
+            .Inc { src, .. } | .Dec { src, .. } | .Neg { src, .. } => {
+                if states[off + src.to_u64()] != 1u8 { return SelfRecInfo.none() }
+            }
+            .JumpIfFalsy { cond, .. } | .JumpIfTruthy { cond, .. } => {
+                if states[off + cond.to_u64()] != 2u8 { return SelfRecInfo.none() }
+            }
+            .Call { fn_reg, .. } => {
+                if states[off + fn_reg.to_u64()] != 3u8 { return SelfRecInfo.none() }
+                for k in 0..param_u {
+                    if states[off + fn_reg.to_u64() + 1u64 + k] != 1u8 { return SelfRecInfo.none() }
+                }
+                call_count += 1u32
+            }
+            .TailCall { fn_reg, .. } => {
+                if states[off + fn_reg.to_u64()] != 3u8 { return SelfRecInfo.none() }
+                for k in 0..param_u {
+                    if states[off + fn_reg.to_u64() + 1u64 + k] != 1u8 { return SelfRecInfo.none() }
+                }
+            }
+            .Recur { src_base, .. } => {
+                for k in 0..param_u {
+                    if states[off + src_base.to_u64() + k] != 1u8 { return SelfRecInfo.none() }
+                }
+            }
+            .Return { src } => {
+                if states[off + src.to_u64()] != 1u8 { return SelfRecInfo.none() }
+                if !has_return {
+                    has_return = true
+                    first_return_pc = plan.insns[i].pc
+                }
+            }
+            _ => ()
+        }
+    }
+    if call_count == 0u32 || !has_return {
+        return SelfRecInfo.none()
+    }
+
+    // Backward liveness over INT/BOOL registers (for minimal live-register saves across hardware BL).
+    let live_in: Vec<u16> = Vec.with_capacity(n)
+    let live_out: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0..n {
+        live_in.push(0u16)
+        live_out.push(0u16)
+    }
+    let lchanged = true
+    let liter: u64 = 0u64
+    while lchanged && liter < 64u64 {
+        lchanged = false
+        liter += 1u64
+        let bi = n
+        while bi > 0u64 {
+            bi -= 1u64
+            if !reachable[bi] {
+                continue
+            }
+            let out_m: u16 = 0u16
+            let use_m: u16 = 0u16
+            let def_m: u16 = 0u16
+            match plan.insns[bi].op {
+                .Nop => {
+                    if bi + 1u64 < n { out_m = live_in[bi + 1u64] }
+                }
+                .LoadFixnum { dst, .. } | .LoadConst { dst, .. }
+                | .LoadTrue { dst } | .LoadFalse { dst }
+                | .GetVarRaw { dst, .. } | .GetVarIcRaw { dst, .. } => {
+                    if bi + 1u64 < n { out_m = live_in[bi + 1u64] }
+                    def_m = 1u16 << dst
+                }
+                .Move { dst, src } => {
+                    if bi + 1u64 < n { out_m = live_in[bi + 1u64] }
+                    def_m = 1u16 << dst
+                    if !move_is_self_fn[bi] {
+                        use_m = 1u16 << src
+                    }
+                }
+                .Add { dst, lhs, rhs } | .Sub { dst, lhs, rhs } | .Mul { dst, lhs, rhs }
+                | .UncheckedAdd { dst, lhs, rhs } | .UncheckedSub { dst, lhs, rhs } | .UncheckedMul { dst, lhs, rhs }
+                | .Lt { dst, lhs, rhs } | .Le { dst, lhs, rhs } | .Gt { dst, lhs, rhs } | .Ge { dst, lhs, rhs }
+                | .Eq { dst, lhs, rhs } | .NumEq { dst, lhs, rhs } | .Identical { dst, lhs, rhs } => {
+                    if bi + 1u64 < n { out_m = live_in[bi + 1u64] }
+                    def_m = 1u16 << dst
+                    use_m = (1u16 << lhs) | (1u16 << rhs)
+                }
+                .Inc { dst, src } | .Dec { dst, src } | .Neg { dst, src } => {
+                    if bi + 1u64 < n { out_m = live_in[bi + 1u64] }
+                    def_m = 1u16 << dst
+                    use_m = 1u16 << src
+                }
+                .Jump { target_pc, .. } => {
+                    let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                    out_m = live_in[tidx]
+                }
+                .JumpIfFalsy { cond, target_pc, .. } | .JumpIfTruthy { cond, target_pc, .. } => {
+                    let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                    out_m = live_in[tidx] | (if bi + 1u64 < n { live_in[bi + 1u64] } else { 0u16 })
+                    use_m = 1u16 << cond
+                }
+                .JumpIfLt { lhs, rhs, target_pc, .. } | .JumpIfEq { lhs, rhs, target_pc, .. } => {
+                    let tidx = plan.pc_to_insn[target_pc.to_u64()].to_u64()
+                    out_m = live_in[tidx] | (if bi + 1u64 < n { live_in[bi + 1u64] } else { 0u16 })
+                    use_m = (1u16 << lhs) | (1u16 << rhs)
+                }
+                .Call { ret_reg, fn_reg, .. } => {
+                    if bi + 1u64 < n { out_m = live_in[bi + 1u64] }
+                    def_m = 1u16 << ret_reg
+                    for k in 0..param_u {
+                        use_m = use_m | (1u16 << (fn_reg.to_u64() + 1u64 + k).to_u16())
+                    }
+                }
+                .TailCall { fn_reg, .. } => {
+                    for k in 0..param_u {
+                        use_m = use_m | (1u16 << (fn_reg.to_u64() + 1u64 + k).to_u16())
+                    }
+                }
+                .Recur { src_base, .. } => {
+                    for k in 0..param_u {
+                        use_m = use_m | (1u16 << (src_base.to_u64() + k).to_u16())
+                    }
+                }
+                .Return { src } => {
+                    use_m = 1u16 << src
+                }
+                _ => ()
+            }
+            let in_m = (out_m & (0xFFFFu16 ^ def_m)) | use_m
+            if out_m != live_out[bi] || in_m != live_in[bi] {
+                live_out[bi] = out_m
+                live_in[bi] = in_m
+                lchanged = true
+            }
+        }
+    }
+
+    let live_after_call: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n {
+        let mask: u16 = match plan.insns[i].op {
+            .Call { ret_reg, .. } => live_out[i] & (0xFFFFu16 ^ (1u16 << ret_reg))
+            _ => 0u16
+        }
+        live_after_call.push(mask)
+    }
+
+    SelfRecInfo {
+        is_self_rec: true
+        param_count: ar.param_count
+        max_regs: plan.max_regs
+        self_var_id
+        first_return_pc
+        call_count
+        live_after_call: move live_after_call
+        move_is_self_fn: move move_is_self_fn
+    }
 }
 
 pub fn build_plan(proto: jolt.vm.bytecode.FnProto) -> Result<JitPlan, str> {

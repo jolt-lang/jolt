@@ -81,6 +81,7 @@ pub struct SparkplugProto {
     pub fresh_arity_entries: Vec<(u16, bool, u32, u64)>
     // (pc, resume_addr)
     pub resume_entries: Vec<(u32, u64)>
+    pub proto_wrapper: jolt.jit.plan.ProtoWrapperInfo
 }
 
 @derive(Copy, Eq)
@@ -187,6 +188,8 @@ pub struct JitEngine {
     pub vec_node_off: Vec<u64>
     pub vec_node_off_addr: u64
     pub vec_node_off_len: u64
+    pub tvec_stage_buf: Vec<u64>
+    pub tvec_stage_buf_addr: u64
     pub mutable_deftype_oids: Vec<u32>
     pub last_burst_end_step: u64
     pub seq_prim_seq: u32
@@ -496,6 +499,8 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         vec_node_off: []
         vec_node_off_addr: 0u64
         vec_node_off_len: 0u64
+        tvec_stage_buf: []
+        tvec_stage_buf_addr: 0u64
         mutable_deftype_oids: []
         last_burst_end_step: 0u64
         seq_prim_seq: jolt.vm.value.NO_ID
@@ -615,6 +620,8 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         vec_node_off: []
         vec_node_off_addr: 0u64
         vec_node_off_len: 0u64
+        tvec_stage_buf: []
+        tvec_stage_buf_addr: 0u64
         mutable_deftype_oids: []
         last_burst_end_step: 0u64
         seq_prim_seq: jolt.vm.value.NO_ID
@@ -710,6 +717,8 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.vec_node_off.clear()
     engine.vec_node_off_addr = 0u64
     engine.vec_node_off_len = 0u64
+    engine.tvec_stage_buf.clear()
+    engine.tvec_stage_buf_addr = 0u64
     engine.mutable_deftype_oids.clear()
     engine.last_burst_end_step = 0u64
     engine.comp_hids_synced_len = 0u64
@@ -816,9 +825,9 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
             && engine.call_stub_addr != 0u64 && engine.tail_call_stub_addr != 0u64 && engine.return_stub_addr != 0u64
             && engine.map_get_stub_addr != 0u64
     } else {
-        engine.resume_stub_addr != 0u64 && engine.exit_stub_addr != 0u64 && engine.map_get_stub_addr != 0u64
+        engine.resume_stub_addr != 0u64 && engine.exit_stub_addr != 0u64 && engine.host2_stub_addr != 0u64 && engine.map_get_stub_addr != 0u64
     }
-    if stubs_ready && engine.sp_ctx_addr != 0u64 && engine.burst_regs_addr != 0u64 && engine.burst_frames_addr != 0u64 {
+    if stubs_ready && engine.sp_ctx_addr != 0u64 && engine.burst_regs_addr != 0u64 && engine.burst_frames_addr != 0u64 && engine.tvec_stage_buf_addr != 0u64 {
         return true
     }
     if !stubs_ready {
@@ -864,6 +873,8 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
             jolt.jit.compiler_x64.emit_sparkplug_resume_stub_x64(mut ax)
             let exit_off = ax.len()
             jolt.jit.compiler_x64.emit_sparkplug_exit_stub_x64(mut ax)
+            let host2_off = ax.len()
+            jolt.jit.compiler_x64.emit_sparkplug_host2_stub_x64(mut ax)
             let map_get_off = ax.len()
             jolt.jit.compiler_x64.emit_sparkplug_map_get_stub_x64(mut ax)
             let .Ok(code) = ax.try_finish() else {
@@ -877,7 +888,7 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
             engine.exit_stub_addr = base + exit_off
             engine.seq_intr_stub_addr = 0u64
             engine.host1_stub_addr = 0u64
-            engine.host2_stub_addr = 0u64
+            engine.host2_stub_addr = base + host2_off
             engine.call_stub_addr = 0u64
             engine.tail_call_stub_addr = 0u64
             engine.return_stub_addr = 0u64
@@ -898,7 +909,11 @@ pub fn ensure_sparkplug_stubs(mut engine: JitEngine) -> bool needs { bbp.host.sy
         let _ = grow_u64_vec(mut engine.burst_frames, mut engine.burst_frames_addr, stub, want_frames, want_frames)
         engine.ctx_sparkplug_static_ready = false
     }
-    engine.sp_ctx_addr != 0u64 && engine.burst_regs_addr != 0u64 && engine.burst_frames_addr != 0u64
+    if engine.tvec_stage_buf.len() < 32u64 || engine.tvec_stage_buf_addr == 0u64 {
+        let _ = grow_u64_vec(mut engine.tvec_stage_buf, mut engine.tvec_stage_buf_addr, stub, 32u64, 32u64)
+        engine.ctx_sparkplug_static_ready = false
+    }
+    engine.sp_ctx_addr != 0u64 && engine.burst_regs_addr != 0u64 && engine.burst_frames_addr != 0u64 && engine.tvec_stage_buf_addr != 0u64
 }
 
 /// Materialize all live native burst frames and full verified `max_regs` register windows
@@ -993,6 +1008,13 @@ priv fn clear_proto_tbl_entry(mut engine: JitEngine, pid: u32) {
         engine.proto_tbl[off + PT_ENTRY2] = 0u64
         engine.proto_tbl[off + PT_ARITY2] = 0u64
         engine.proto_tbl[off + PT_FLAGS] = 0u64
+    }
+    let stride = jolt.jit.compiler_arm64.SP_PROTO_IC_WORDS
+    for s in 0..engine.proto_ic_len {
+        let soff = s * stride
+        if (engine.proto_ic[soff + 4u64] & 0xFFFF_FFFFu64) == pu {
+            engine.proto_ic[soff + 3u64] = 0u64
+        }
     }
 }
 
@@ -5606,11 +5628,13 @@ priv fn sync_proto_ver_table(mut engine: JitEngine, vm: jolt.vm.eval.Vm) needs {
 @overflow(wrap)
 priv fn write_proto_ic_slot(
     mut engine: JitEngine,
+    vm: jolt.vm.eval.Vm,
     ic_idx: u64,
     proto_id: u32,
     type_id: u32,
     version: u64,
-    method_fn: jolt.vm.value.JVal
+    method_fn: jolt.vm.value.JVal,
+    argc: u16
 ) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if type_id == jolt.vm.value.NO_ID || version == 0u64 {
         return
@@ -5631,11 +5655,50 @@ priv fn write_proto_ic_slot(
         }
     }
     if ic_idx < engine.proto_ic_len {
+        let callee_entry_addr: u64 = 0u64
+        let callee_pid: u32 = 0u32
+        let callee_max_r: u16 = 0u16
+        let callee_epc: u32 = 0u32
+        if method_fn.is_obj() {
+            let cou = method_fn.as_obj_id().to_u64()
+            if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
+                if vm.heap.objs[cou].obj is .Closure { proto_id: cpid, .. } {
+                    let cpu = cpid.to_u64()
+                    if cpu < vm.protos.len() {
+                        if select_arity(vm.protos[cpu], argc) is .Some(ai) {
+                            let ar = vm.protos[cpu].arities[ai]
+                            if !ar.is_variadic {
+                                let (eaddr, mr) = lookup_sparkplug_fresh_addr(
+                                    engine,
+                                    vm,
+                                    cpid,
+                                    ar.param_count,
+                                    false,
+                                    ar.entry_pc
+                                )
+                                if eaddr != 0u64 {
+                                    callee_entry_addr = eaddr
+                                    callee_pid = cpid
+                                    callee_max_r = mr
+                                    callee_epc = ar.entry_pc
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let off = ic_idx * stride
         engine.proto_ic[off] = proto_id.to_u64() | (type_id.to_u64() << 32u64)
         engine.proto_ic[off + 1u64] = version
         engine.proto_ic[off + 2u64] = method_fn.word
-        engine.proto_ic[off + 3u64] = 0u64
+        engine.proto_ic[off + 3u64] = callee_entry_addr
+        engine.proto_ic[off + 4u64] = callee_pid.to_u64()
+            | (callee_max_r.to_u64() << 32u64)
+            | (argc.to_u64() << 48u64)
+        engine.proto_ic[off + 5u64] = callee_epc.to_u64()
+        engine.proto_ic[off + 6u64] = 0u64
+        engine.proto_ic[off + 7u64] = 0u64
     }
 }
 
@@ -6247,7 +6310,74 @@ priv fn sync_sparkplug_ctx_static(mut engine: JitEngine, vm: jolt.vm.eval.Vm) {
     engine.sp_ctx[jolt.jit.host.CTX_VEC_TRIE_LEN] = engine.vec_trie_len
     engine.sp_ctx[jolt.jit.host.CTX_VEC_NODE_OFF_PTR] = engine.vec_node_off_addr
     engine.sp_ctx[jolt.jit.host.CTX_VEC_NODE_OFF_LEN] = engine.vec_node_off_len
+    engine.sp_ctx[jolt.jit.host.CTX_ST_CONJ_BANG_HID] = if engine.st_conj_bang_hid == jolt.vm.value.NO_ID {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        engine.st_conj_bang_hid.to_u64()
+    }
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] = jolt.vm.value.NO_ID.to_u64()
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_BUF_PTR] = engine.tvec_stage_buf_addr
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] = 0u64
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_MAX] = 0u64
     engine.ctx_sparkplug_static_ready = true
+}
+
+@overflow(wrap)
+priv fn flush_sp_tvec_stage(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) {
+    if engine.sp_ctx.len() < jolt.jit.host.CTX_SLOT_COUNT {
+        return
+    }
+    let staged = engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN]
+    let oid_u = engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID]
+    if staged != 0u64 {
+        engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] = 0u64
+        engine.sp_ctx[jolt.jit.host.CTX_TVEC_MAX] = 0u64
+        engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] = jolt.vm.value.NO_ID.to_u64()
+        if oid_u < vm.heap.objs.len() && vm.heap.objs[oid_u].alive {
+            let n = if staged > engine.tvec_stage_buf.len() { engine.tvec_stage_buf.len() } else { staged }
+            let old = std.mem.replace(mut vm.heap.objs[oid_u].obj, .Free)
+            vm.heap.objs[oid_u].obj = match move old {
+                .TransientVector { edit_id, count, shift, root, tail, persisted } => {
+                    for k in 0..n {
+                        tail.push(jolt.vm.value.JVal { word: engine.tvec_stage_buf[k] })
+                    }
+                    .TransientVector {
+                        edit_id
+                        count: count + n.to_u32()
+                        shift
+                        root
+                        tail: move tail
+                        persisted
+                    }
+                }
+                other => move other
+            }
+            vm.heap.alloc_bytes_since_gc += n * 8u64
+        }
+        return
+    }
+    if oid_u != jolt.vm.value.NO_ID.to_u64() {
+        engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] = jolt.vm.value.NO_ID.to_u64()
+        engine.sp_ctx[jolt.jit.host.CTX_TVEC_MAX] = 0u64
+    }
+}
+
+priv fn arm_sp_tvec_stage(mut engine: JitEngine, heap: jolt.vm.heap.Heap, cu: u64) {
+    if engine.tvec_stage_buf_addr == 0u64 || engine.sp_ctx.len() < jolt.jit.host.CTX_SLOT_COUNT {
+        return
+    }
+    if cu < heap.objs.len() && heap.objs[cu].alive {
+        if heap.objs[cu].obj is .TransientVector { tail, persisted, .. } {
+            if !persisted && tail.len() < 32u64 {
+                let cap = 32u64 - tail.len()
+                let max_cap = if cap > engine.tvec_stage_buf.len() { engine.tvec_stage_buf.len() } else { cap }
+                engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] = cu
+                engine.sp_ctx[jolt.jit.host.CTX_TVEC_BUF_PTR] = engine.tvec_stage_buf_addr
+                engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] = 0u64
+                engine.sp_ctx[jolt.jit.host.CTX_TVEC_MAX] = max_cap
+            }
+        }
+    }
 }
 
 priv fn drain_dirty_mirrors_in_burst(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
@@ -6345,6 +6475,11 @@ priv fn write_proto_tbl_entry(
             flags = flags | jolt.jit.compiler_arm64.SP_PT_FLAG_HAS_MORE
         }
     }
+    if sp.proto_wrapper.is_wrapper && fixed_seen <= 2u64 {
+        flags = flags | jolt.jit.compiler_arm64.SP_PT_FLAG_PROTO_WRAPPER
+        e2 = sp.proto_wrapper.ic_idx.to_u64() | (sp.proto_wrapper.expected_argc.to_u64() << 32u64)
+        a2 = sp.proto_wrapper.builtin_atom_oid.to_u64()
+    }
     let off = pu * PT_WORDS
     engine.proto_tbl[off + PT_ENTRY0] = e0
     engine.proto_tbl[off + PT_ARITY0] = a0
@@ -6402,6 +6537,7 @@ pub fn jit_compile_sparkplug_proto_with_ics(
         return false
     }
     let plan_max_regs = plan.max_regs
+    let plan_proto_wrapper = plan.proto_wrapper
     let (code, fresh_rel, resume_rel, next_fic_seq): (Vec<u8>, Vec<(u16, bool, u32, u32)>, Vec<(u32, u32)>, u32) = if engine.target.arch is .Arm64 {
         match jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(
             plan,
@@ -6492,6 +6628,7 @@ pub fn jit_compile_sparkplug_proto_with_ics(
         code_bytes
         fresh_arity_entries: move fresh_abs
         resume_entries: move resume_abs
+        proto_wrapper: plan_proto_wrapper
     }
     let ok = write_proto_tbl_entry(mut engine, proto, sp)
     if !ok {
@@ -7467,11 +7604,59 @@ priv fn sp_long_range_chunk_fits_fixnum(cur: i64, end: i64, step: i64) -> bool {
 }
 
 @overflow(wrap)
+priv fn fast_sp_populate_small_array_map_flat(
+    mut engine: JitEngine,
+    entries: [(jolt.vm.value.JVal, jolt.vm.value.JVal)],
+    moff: u64
+) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let n = entries.len()
+    if n > 8u64 {
+        return 0u64
+    }
+    if n == 0u64 {
+        engine.obj_fast[moff + OF_WORD1] = 0u64
+        return jolt.jit.compiler_arm64.SP_OF_FLAG_MAP_FLAT
+    }
+    for i in 0..n {
+        if !sp_is_flat_map_key(entries[i].0) {
+            return 0u64
+        }
+    }
+    let need = n * 2u64
+    let poff = engine.map_pool_len
+    if poff + need > MAP_POOL_MAX_U64S {
+        return 0u64
+    }
+    if poff + need > engine.map_pool.len() {
+        let stub = engine.pool.ensure_ptr_stub()
+        if stub == 0u64 {
+            return 0u64
+        }
+        if grow_u64_vec(mut engine.map_pool, mut engine.map_pool_addr, stub, poff + need, MAP_POOL_INIT_U64S) {
+            engine.ctx_sparkplug_static_ready = false
+        }
+        if engine.sp_ctx.len() >= jolt.jit.host.CTX_SLOT_COUNT {
+            engine.sp_ctx[jolt.jit.host.CTX_MAP_POOL_PTR] = engine.map_pool_addr
+        }
+    }
+    for i in 0..n {
+        engine.map_pool[poff + i * 2u64] = entries[i].0.word
+        engine.map_pool[poff + i * 2u64 + 1u64] = entries[i].1.word
+    }
+    engine.map_pool_len = poff + need
+    if engine.sp_ctx.len() >= jolt.jit.host.CTX_SLOT_COUNT {
+        engine.sp_ctx[jolt.jit.host.CTX_MAP_POOL_LEN] = engine.map_pool_len
+    }
+    engine.obj_fast[moff + OF_WORD1] = poff
+    jolt.jit.compiler_arm64.SP_OF_FLAG_MAP_FLAT
+}
+
+@overflow(wrap)
 priv fn fast_sp_write_map_meta(
     mut engine: JitEngine,
     mut heap: jolt.vm.heap.Heap,
     rv: jolt.vm.value.JVal
-) -> u8 {
+) -> u8 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if !rv.is_obj() {
         return if heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
     }
@@ -7481,7 +7666,9 @@ priv fn fast_sp_write_map_meta(
         let moff = ou * OF_WORDS
         let ok = match heap.objs[ou].obj {
             .ArrayMap { entries, meta, .. } => {
+                let flat_flag = fast_sp_populate_small_array_map_flat(mut engine, entries, moff)
                 let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
+                    | flat_flag
                     | (if !meta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
                 engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_ARRAY_MAP
                     | (flags << 8u64)
@@ -7720,6 +7907,7 @@ priv fn fast_sp_user_host_leaf(
             if kind_tag == 1u8 {
                 if jolt.vm.ops.tvec_conj(mut vm.heap, c, item) is .Ok(rv) {
                     engine.burst_regs[dst_idx] = rv.word
+                    arm_sp_tvec_stage(mut engine, vm.heap, cu)
                     return 1u8
                 }
                 return 0u8
@@ -8900,10 +9088,14 @@ priv fn fast_sparkplug_leaf_helper(
                 return 1u8
             }
             if op_c > 8u64 { return 0u8 }
+            let all_flat_keys = true
             for i in 0..op_c {
                 let k = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b + i * 2u64] }
                 if !k.is_keyword() && !k.is_fixnum() && !k.is_nil() && !k.is_bool() && !k.is_char() {
                     return 0u8
+                }
+                if !sp_is_flat_map_key(k) {
+                    all_flat_keys = false
                 }
                 for j in 0..i {
                     if engine.burst_regs[cur_local_base + op_b + j * 2u64] == k.word {
@@ -8911,7 +9103,7 @@ priv fn fast_sparkplug_leaf_helper(
                     }
                 }
             }
-            let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(op_c)
+            let entries = jolt.vm.heap.take_pair_vec(mut vm.heap, op_c)
             for i in 0..op_c {
                 entries.push((
                     jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b + i * 2u64] },
@@ -8927,7 +9119,17 @@ priv fn fast_sparkplug_leaf_helper(
             engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
             let ou = oid.to_u64()
             if ou < of_len {
-                engine.obj_fast[ou * OF_WORDS + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_ARRAY_MAP | v_flag | (op_c << 32u64)
+                let moff = ou * OF_WORDS
+                let flat_flag: u64 = if all_flat_keys {
+                    match vm.heap.objs[ou].obj {
+                        .ArrayMap { entries: ref_e, .. } => fast_sp_populate_small_array_map_flat(mut engine, ref_e, moff)
+                        _ => 0u64
+                    }
+                } else {
+                    0u64
+                }
+                let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | flat_flag
+                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_ARRAY_MAP | (flags << 8u64) | (op_c << 32u64)
                 return 1u8
             }
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
@@ -10032,6 +10234,244 @@ priv fn capture_sparkplug_multishot_snapshot(
 /// Dispatch a Sparkplug Tier B yield inside the active burst.
 /// C-04 invariant: MUST NEVER mutate VM/heap/frame state before returning `.UnsupportedBeforeEffect`.
 @overflow(wrap)
+priv fn sp_enter_call_cc_oneshot(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    su: u64,
+    base_frame_idx: u64,
+    frame_count: u64,
+    top_off: u64,
+    cur_local_base: u64,
+    cur_max_regs: u64,
+    cur_pc_argc: u64,
+    next_pc: u32,
+    resume_addr: u64,
+    ret_reg: u16,
+    fn_reg_idx: u64
+) -> (HelperOutcome, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if resume_addr == 0u64 || frame_count >= BURST_DEFAULT_FRAMES {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let callee = jolt.vm.value.JVal { word: engine.burst_regs[fn_reg_idx] }
+    if !callee.is_obj() {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let cou = callee.as_obj_id().to_u64()
+    if cou >= vm.heap.objs.len() || !vm.heap.objs[cou].alive {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let callee_pid: u32 = match vm.heap.objs[cou].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let callee_pu = callee_pid.to_u64()
+    if callee_pu >= vm.protos.len() {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let .Some(ai) = select_arity(vm.protos[callee_pu], 1u16) else {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let ar = vm.protos[callee_pu].arities[ai]
+    if !sp_has_proto(engine, callee_pid)
+        && !vm.protos[callee_pu].jit_disabled
+        && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
+    {
+        let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[callee_pu], vm.ics.get_var, vm.env.vars.len())
+    }
+    let (entry_addr, callee_max_r16) = lookup_sparkplug_fresh_addr(
+        engine,
+        vm,
+        callee_pid,
+        ar.param_count,
+        ar.is_variadic,
+        ar.entry_pc
+    )
+    if entry_addr == 0u64 {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let callee_max_r = callee_max_r16.to_u64()
+    let new_local_base = cur_local_base + cur_max_regs
+    if new_local_base + callee_max_r < new_local_base
+        || new_local_base + callee_max_r > engine.burst_regs.len()
+    {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    // All preconditions verified — commit one-shot capture in-burst.
+    let target_frame_idx = (base_frame_idx + frame_count - 1u64).to_u32()
+    let callee_frame_idx = (base_frame_idx + frame_count).to_u32()
+    let eid = vm.next_extent_id
+    vm.next_extent_id += 1u64
+    let token_obj = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .EscapeToken {
+        extent_id: eid
+        target_frame_idx
+        target_reg: ret_reg
+        owner_thread_id: vm.fibers[su].carrier_thread_id
+        owner_fiber_id: vm.fibers[su].id
+        state: jolt.vm.heap.ESCAPE_LIVE
+    })
+    let tok_ou = token_obj.to_u64()
+    if tok_ou < engine.obj_fast_len {
+        engine.obj_fast[tok_ou * OF_WORDS + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_OTHER_NON_LAZY
+            | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+    } else {
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, token_obj)
+    }
+    let token_val = jolt.vm.value.JVal.obj_id(token_obj)
+    let marker_extent_base = vm.fibers[su].extents.len().to_u32()
+    vm.fibers[su].extents.push(.EscapeMarker {
+        extent_id: eid
+        frame_idx: callee_frame_idx
+        target_reg: ret_reg
+        token_obj
+        is_tail: false
+    })
+    let caller_argc_hi = cur_pc_argc & 0xFFFF_FFFF_0000_0000u64
+    engine.burst_frames[top_off + NF_PC_ARGC] = caller_argc_hi | next_pc.to_u64()
+    engine.burst_frames[top_off + NF_RET_ADDR] = resume_addr
+    let fixed = ar.param_count.to_u64()
+    if fixed == 1u64 {
+        engine.burst_regs[new_local_base] = token_val.word
+        if ar.is_variadic {
+            engine.burst_regs[new_local_base + 1u64] = jolt.jit.host.JVAL_NIL
+        }
+    } else if ar.is_variadic {
+        engine.burst_regs[new_local_base] = pack_variadic_rest_no_dirty_slice(mut engine, mut vm.heap, [token_val], 0u64)
+    }
+    let init_cnt = if ar.is_variadic { fixed + 1u64 } else { fixed }
+    for k in init_cnt..callee_max_r {
+        engine.burst_regs[new_local_base + k] = jolt.jit.host.JVAL_NIL
+    }
+    let nf_off = frame_count * NF_WORDS
+    let new_meta = new_local_base | (callee_max_r << 32u64) | (ret_reg.to_u64() << 48u64)
+    engine.burst_frames[nf_off + NF_PROTO_FLAGS] = callee_pid.to_u64() | (jolt.vm.stack.FRAME_ESCAPE_MARKER.to_u64() << 32u64)
+    engine.burst_frames[nf_off + NF_CLOSURE] = callee.word
+    engine.burst_frames[nf_off + NF_REGS_META] = new_meta
+    engine.burst_frames[nf_off + NF_PC_ARGC] = ar.entry_pc.to_u64() | (1u64 << 32u64)
+    engine.burst_frames[nf_off + NF_EXTENT_BASE] = marker_extent_base.to_u64()
+    engine.burst_frames[nf_off + NF_RET_ADDR] = 0u64
+    engine.burst_frames[nf_off + NF_RESERVED6] = 0u64
+    engine.burst_frames[nf_off + NF_RESERVED7] = 0u64
+    vm.protos[callee_pu].call_count += 1u64
+    engine.sparkplug_native_calls += 1u64
+    engine.sp_ctx[jolt.jit.host.CTX_FRAME_PTR] = engine.burst_frames_addr + frame_count * NF_BYTES
+    engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR] = engine.burst_regs_addr + new_local_base * 8u64
+    (.CallPrepared { entry_addr }, frame_count + 1u64)
+}
+
+@overflow(wrap)
+priv fn sp_enter_call_cc_multishot(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    slot: u32,
+    su: u64,
+    base_frame_idx: u64,
+    base_reg_offset: u64,
+    frame_count: u64,
+    top_off: u64,
+    cur_local_base: u64,
+    cur_max_regs: u64,
+    cur_ret_reg: u64,
+    cur_pc_argc: u64,
+    next_pc: u32,
+    resume_addr: u64,
+    ret_reg: u16,
+    fn_reg_idx: u64
+) -> (HelperOutcome, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if resume_addr == 0u64
+        || frame_count >= BURST_DEFAULT_FRAMES
+        || base_frame_idx >= vm.fibers[su].frames.len()
+    {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    if jolt.vm.cont.check_multishot_capture(vm, slot) is .Err(_) {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let callee = jolt.vm.value.JVal { word: engine.burst_regs[fn_reg_idx] }
+    if !callee.is_obj() {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let cou = callee.as_obj_id().to_u64()
+    if cou >= vm.heap.objs.len() || !vm.heap.objs[cou].alive {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let callee_pid: u32 = match vm.heap.objs[cou].obj {
+        .Closure { proto_id, .. } => proto_id
+        _ => return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let callee_pu = callee_pid.to_u64()
+    if callee_pu >= vm.protos.len() {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let .Some(ai) = select_arity(vm.protos[callee_pu], 1u16) else {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let ar = vm.protos[callee_pu].arities[ai]
+    if !sp_has_proto(engine, callee_pid)
+        && !vm.protos[callee_pu].jit_disabled
+        && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
+    {
+        let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[callee_pu], vm.ics.get_var, vm.env.vars.len())
+    }
+    let (entry_addr, callee_max_r16) = lookup_sparkplug_fresh_addr(
+        engine,
+        vm,
+        callee_pid,
+        ar.param_count,
+        ar.is_variadic,
+        ar.entry_pc
+    )
+    if entry_addr == 0u64 {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    let callee_max_r = callee_max_r16.to_u64()
+    let new_local_base = cur_local_base + cur_max_regs
+    if new_local_base + callee_max_r < new_local_base
+        || new_local_base + callee_max_r > engine.burst_regs.len()
+    {
+        return (.UnsupportedBeforeEffect, frame_count)
+    }
+    // All guards verified — capture trimmed burst snapshot without mutating fiber frames, then call callee in-burst.
+    let caller_argc_hi = cur_pc_argc & 0xFFFF_FFFF_0000_0000u64
+    engine.burst_frames[top_off + NF_PC_ARGC] = caller_argc_hi | next_pc.to_u64()
+    engine.burst_frames[top_off + NF_RET_ADDR] = resume_addr
+    let snap = capture_sparkplug_multishot_snapshot(
+        engine,
+        vm.fibers[su],
+        base_frame_idx,
+        frame_count,
+        base_reg_offset,
+        ret_reg,
+        next_pc
+    )
+    let snap_id = jolt.vm.cont.alloc_snapshot(mut vm, move snap)
+    let cont_oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .MultiShotCont { snap_id })
+    let cont_ou = cont_oid.to_u64()
+    if cont_ou < engine.obj_fast_len {
+        engine.obj_fast[cont_ou * OF_WORDS + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_OTHER_NON_LAZY
+            | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+    } else {
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, cont_oid)
+    }
+    let cont_val = jolt.vm.value.JVal.obj_id(cont_oid)
+    prepare_sparkplug_closure_call(
+        mut engine,
+        mut vm,
+        su,
+        frame_count,
+        cur_local_base,
+        cur_max_regs,
+        cur_ret_reg,
+        cur_pc_argc,
+        next_pc,
+        resume_addr,
+        false,
+        ret_reg,
+        callee,
+        [cont_val]
+    )
+}
+
+@overflow(wrap)
 priv fn dispatch_sparkplug_helper(
     mut engine: JitEngine,
     mut vm: jolt.vm.eval.Vm,
@@ -10487,6 +10927,22 @@ priv fn dispatch_sparkplug_helper(
             }
             if callee.is_host_fn() {
                 let hid = callee.as_host_fn_id()
+                if argc_u == 1u64 && !is_tail {
+                    if hid == jolt.vm.fiber.HFN_CALL_CC_ONESHOT {
+                        return sp_enter_call_cc_oneshot(
+                            mut engine, mut vm, su, base_frame_idx, frame_count, top_off,
+                            cur_local_base, cur_max_regs, cur_pc_argc, next_pc, resume_addr,
+                            op_a, arg_base
+                        )
+                    }
+                    if hid == jolt.vm.fiber.HFN_CALL_CC_MULTISHOT {
+                        return sp_enter_call_cc_multishot(
+                            mut engine, mut vm, slot, su, base_frame_idx, base_reg_offset, frame_count, top_off,
+                            cur_local_base, cur_max_regs, cur_ret_reg, cur_pc_argc, next_pc, resume_addr,
+                            op_a, arg_base
+                        )
+                    }
+                }
                 let nil_v = jolt.vm.value.JVal.nil()
                 let hres_opt: Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> = if hid < jolt.vm.fiber.HFN_USER_BASE {
                     if argc_u <= 4u64 {
@@ -10718,11 +11174,13 @@ priv fn dispatch_sparkplug_helper(
                 return (.UnsupportedBeforeEffect, frame_count)
             }
             if icu < vm.ics.protocol_call.len() {
-                let uic = vm.ics.protocol_call[icu]
                 sync_proto_ver_table(mut engine, vm)
-                write_proto_ic_slot(mut engine, icu, uic.proto_id, uic.type_id, uic.version, uic.method_fn)
             }
             if method_fn.is_host_fn() {
+                if icu < vm.ics.protocol_call.len() {
+                    let uic = vm.ics.protocol_call[icu]
+                    write_proto_ic_slot(mut engine, vm, icu, uic.proto_id, uic.type_id, uic.version, uic.method_fn, op_c)
+                }
                 let hid = method_fn.as_host_fn_id()
                 let nil_v = jolt.vm.value.JVal.nil()
                 let hres_opt: Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> = if hid < jolt.vm.fiber.HFN_USER_BASE {
@@ -10765,7 +11223,7 @@ priv fn dispatch_sparkplug_helper(
                 }
                 return (.UnsupportedBeforeEffect, frame_count)
             }
-            prepare_sparkplug_closure_call_from_regs(
+            let (pout, new_fc) = prepare_sparkplug_closure_call_from_regs(
                 mut engine,
                 mut vm,
                 su,
@@ -10782,10 +11240,31 @@ priv fn dispatch_sparkplug_helper(
                 arg_base,
                 argc_u
             )
+            if icu < vm.ics.protocol_call.len() {
+                let uic = vm.ics.protocol_call[icu]
+                write_proto_ic_slot(mut engine, vm, icu, uic.proto_id, uic.type_id, uic.version, uic.method_fn, op_c)
+            }
+            (pout, new_fc)
         }
         jolt.jit.compiler_arm64.HLP_CALL_HOST => {
             let argc_u = op_c.to_u64()
             let arg_base = cur_local_base + op_a.to_u64() + 1u64
+            if argc_u == 1u64 {
+                if aux32 == jolt.vm.fiber.HFN_CALL_CC_ONESHOT {
+                    return sp_enter_call_cc_oneshot(
+                        mut engine, mut vm, su, base_frame_idx, frame_count, top_off,
+                        cur_local_base, cur_max_regs, cur_pc_argc, next_pc, resume_addr,
+                        op_a, arg_base
+                    )
+                }
+                if aux32 == jolt.vm.fiber.HFN_CALL_CC_MULTISHOT {
+                    return sp_enter_call_cc_multishot(
+                        mut engine, mut vm, slot, su, base_frame_idx, base_reg_offset, frame_count, top_off,
+                        cur_local_base, cur_max_regs, cur_ret_reg, cur_pc_argc, next_pc, resume_addr,
+                        op_a, arg_base
+                    )
+                }
+            }
             let nil_v = jolt.vm.value.JVal.nil()
             let hres_opt: Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> = if aux32 < jolt.vm.fiber.HFN_USER_BASE {
                 if argc_u <= 4u64 {
@@ -11600,196 +12079,91 @@ priv fn dispatch_sparkplug_helper(
             (.UnsupportedBeforeEffect, frame_count)
         }
         jolt.jit.compiler_arm64.HLP_CALL_CC_ONESHOT => {
-            if resume_addr == 0u64 || frame_count >= BURST_DEFAULT_FRAMES {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let callee = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b.to_u64()] }
-            if !callee.is_obj() {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let cou = callee.as_obj_id().to_u64()
-            if cou >= vm.heap.objs.len() || !vm.heap.objs[cou].alive {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let callee_pid: u32 = match vm.heap.objs[cou].obj {
-                .Closure { proto_id, .. } => proto_id
-                _ => return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let callee_pu = callee_pid.to_u64()
-            if callee_pu >= vm.protos.len() {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let .Some(ai) = select_arity(vm.protos[callee_pu], 1u16) else {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let ar = vm.protos[callee_pu].arities[ai]
-            if !sp_has_proto(engine, callee_pid)
-                && !vm.protos[callee_pu].jit_disabled
-                && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
-            {
-                let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[callee_pu], vm.ics.get_var, vm.env.vars.len())
-            }
-            let (entry_addr, callee_max_r16) = lookup_sparkplug_fresh_addr(
-                engine,
-                vm,
-                callee_pid,
-                ar.param_count,
-                ar.is_variadic,
-                ar.entry_pc
+            sp_enter_call_cc_oneshot(
+                mut engine, mut vm, su, base_frame_idx, frame_count, top_off,
+                cur_local_base, cur_max_regs, cur_pc_argc, next_pc, resume_addr,
+                op_a, cur_local_base + op_b.to_u64()
             )
-            if entry_addr == 0u64 {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let callee_max_r = callee_max_r16.to_u64()
-            let new_local_base = cur_local_base + cur_max_regs
-            if new_local_base + callee_max_r < new_local_base
-                || new_local_base + callee_max_r > engine.burst_regs.len()
-            {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            // All preconditions verified — commit one-shot capture in-burst.
-            let target_frame_idx = (base_frame_idx + frame_count - 1u64).to_u32()
-            let callee_frame_idx = (base_frame_idx + frame_count).to_u32()
-            let eid = vm.next_extent_id
-            vm.next_extent_id += 1u64
-            let token_obj = jolt.vm.heap.alloc_obj_id(mut vm.heap, .EscapeToken {
-                extent_id: eid
-                target_frame_idx
-                target_reg: op_a
-                owner_thread_id: vm.fibers[su].carrier_thread_id
-                owner_fiber_id: vm.fibers[su].id
-                state: jolt.vm.heap.ESCAPE_LIVE
-            })
-            let token_val = jolt.vm.value.JVal.obj_id(token_obj)
-            let marker_extent_base = vm.fibers[su].extents.len().to_u32()
-            vm.fibers[su].extents.push(.EscapeMarker {
-                extent_id: eid
-                frame_idx: callee_frame_idx
-                target_reg: op_a
-                token_obj
-                is_tail: false
-            })
-            let caller_argc_hi = cur_pc_argc & 0xFFFF_FFFF_0000_0000u64
-            engine.burst_frames[top_off + NF_PC_ARGC] = caller_argc_hi | next_pc.to_u64()
-            engine.burst_frames[top_off + NF_RET_ADDR] = resume_addr
-            let fixed = ar.param_count.to_u64()
-            if fixed == 1u64 {
-                engine.burst_regs[new_local_base] = token_val.word
-                if ar.is_variadic {
-                    engine.burst_regs[new_local_base + 1u64] = jolt.jit.host.JVAL_NIL
-                }
-            } else if ar.is_variadic {
-                engine.burst_regs[new_local_base] = pack_variadic_rest_no_dirty_slice(mut engine, mut vm.heap, [token_val], 0u64)
-            }
-            let init_cnt = if ar.is_variadic { fixed + 1u64 } else { fixed }
-            for k in init_cnt..callee_max_r {
-                engine.burst_regs[new_local_base + k] = jolt.jit.host.JVAL_NIL
-            }
-            let nf_off = frame_count * NF_WORDS
-            let new_meta = new_local_base | (callee_max_r << 32u64) | (op_a.to_u64() << 48u64)
-            engine.burst_frames[nf_off + NF_PROTO_FLAGS] = callee_pid.to_u64() | (jolt.vm.stack.FRAME_ESCAPE_MARKER.to_u64() << 32u64)
-            engine.burst_frames[nf_off + NF_CLOSURE] = callee.word
-            engine.burst_frames[nf_off + NF_REGS_META] = new_meta
-            engine.burst_frames[nf_off + NF_PC_ARGC] = ar.entry_pc.to_u64() | (1u64 << 32u64)
-            engine.burst_frames[nf_off + NF_EXTENT_BASE] = marker_extent_base.to_u64()
-            engine.burst_frames[nf_off + NF_RET_ADDR] = 0u64
-            engine.burst_frames[nf_off + NF_RESERVED6] = 0u64
-            engine.burst_frames[nf_off + NF_RESERVED7] = 0u64
-            vm.protos[callee_pu].call_count += 1u64
-            engine.sparkplug_native_calls += 1u64
-            engine.sp_ctx[jolt.jit.host.CTX_FRAME_PTR] = engine.burst_frames_addr + frame_count * NF_BYTES
-            engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR] = engine.burst_regs_addr + new_local_base * 8u64
-            (.CallPrepared { entry_addr }, frame_count + 1u64)
         }
         jolt.jit.compiler_arm64.HLP_CALL_CC_MULTISHOT => {
-            if resume_addr == 0u64
-                || frame_count >= BURST_DEFAULT_FRAMES
-                || base_frame_idx >= vm.fibers[su].frames.len()
-            {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            if jolt.vm.cont.check_multishot_capture(vm, slot) is .Err(_) {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let callee = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b.to_u64()] }
-            if !callee.is_obj() {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let cou = callee.as_obj_id().to_u64()
-            if cou >= vm.heap.objs.len() || !vm.heap.objs[cou].alive {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let callee_pid: u32 = match vm.heap.objs[cou].obj {
-                .Closure { proto_id, .. } => proto_id
-                _ => return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let callee_pu = callee_pid.to_u64()
-            if callee_pu >= vm.protos.len() {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let .Some(ai) = select_arity(vm.protos[callee_pu], 1u16) else {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let ar = vm.protos[callee_pu].arities[ai]
-            if !sp_has_proto(engine, callee_pid)
-                && !vm.protos[callee_pu].jit_disabled
-                && vm.protos[callee_pu].call_count + 1u64 >= engine.hot_threshold
-            {
-                let _ = jit_compile_sparkplug_proto_with_ics(mut engine, mut vm.protos[callee_pu], vm.ics.get_var, vm.env.vars.len())
-            }
-            let (entry_addr, callee_max_r16) = lookup_sparkplug_fresh_addr(
-                engine,
-                vm,
-                callee_pid,
-                ar.param_count,
-                ar.is_variadic,
-                ar.entry_pc
-            )
-            if entry_addr == 0u64 {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            let callee_max_r = callee_max_r16.to_u64()
-            let new_local_base = cur_local_base + cur_max_regs
-            if new_local_base + callee_max_r < new_local_base
-                || new_local_base + callee_max_r > engine.burst_regs.len()
-            {
-                return (.UnsupportedBeforeEffect, frame_count)
-            }
-            // All guards verified — capture trimmed burst snapshot without mutating fiber frames, then call callee in-burst.
-            let caller_argc_hi = cur_pc_argc & 0xFFFF_FFFF_0000_0000u64
-            engine.burst_frames[top_off + NF_PC_ARGC] = caller_argc_hi | next_pc.to_u64()
-            engine.burst_frames[top_off + NF_RET_ADDR] = resume_addr
-            let snap = capture_sparkplug_multishot_snapshot(
-                engine,
-                vm.fibers[su],
-                base_frame_idx,
-                frame_count,
-                base_reg_offset,
-                op_a,
-                next_pc
-            )
-            let snap_id = jolt.vm.cont.alloc_snapshot(mut vm, move snap)
-            let cont_val = jolt.vm.heap.alloc_obj(mut vm.heap, .MultiShotCont { snap_id })
-            prepare_sparkplug_closure_call(
-                mut engine,
-                mut vm,
-                su,
-                frame_count,
-                cur_local_base,
-                cur_max_regs,
-                cur_ret_reg,
-                cur_pc_argc,
-                next_pc,
-                resume_addr,
-                false,
-                op_a,
-                callee,
-                [cont_val]
+            sp_enter_call_cc_multishot(
+                mut engine, mut vm, slot, su, base_frame_idx, base_reg_offset, frame_count, top_off,
+                cur_local_base, cur_max_regs, cur_ret_reg, cur_pc_argc, next_pc, resume_addr,
+                op_a, cur_local_base + op_b.to_u64()
             )
         }
         jolt.jit.compiler_arm64.HLP_DIV => (.UnsupportedBeforeEffect, frame_count)
         _ => (.UnsupportedBeforeEffect, frame_count)
     }
+}
+
+/// Try to continue a single-fiber burst in-place when step budget expires.
+/// Returns:
+/// - `0u8`: not eligible (nothing charged; caller uses normal exit path)
+/// - `1u8`: polled driver & re-armed `CTX_STEPS_REMAINING = 100_000` + `CTX_RESUME_ADDR` (caller `continue`s)
+/// - `2u8`: steps/backedges charged, driver poll invalidated continuation (caller materializes & exits without re-charging)
+@overflow(wrap)
+priv fn try_sp_single_fiber_continue(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    slot: u32,
+    su: u64,
+    add_steps_to_vm: bool,
+    step_delta: u64,
+    next_resume_addr: u64,
+    mut cur_budget: u64,
+    mut charged_steps: u64,
+    driver: (mut jolt.vm.eval.Vm, u8, u32, [jolt.vm.value.JVal], jolt.vm.eval.HostResumeInfo) -> jolt.vm.eval.HostStepResult
+) -> u8 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !add_steps_to_vm
+        || step_delta == 0u64
+        || next_resume_addr == 0u64
+        || vm.active_fiber_count > 1u64
+        || vm.ready_head < vm.ready_queue.len()
+        || vm.preempt_quantum != jolt.vm.fiber.DEFAULT_PREEMPT_TICKS
+        || jolt.vm.heap.should_gc(vm.heap)
+        || vm.gc_requested
+    {
+        return 0u8
+    }
+    let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
+    vm.step_count += step_delta
+    engine.stats.native_steps += step_delta
+    engine.stats.native_backedges += backedges
+    engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] = 0u64
+    charged_steps += step_delta
+
+    let _ = driver(mut vm, jolt.vm.eval.DRIVER_EVENT_POLL_NOW, 0u32, [], jolt.vm.eval.empty_host_resume_info())
+
+    if vm.active_fiber_count <= 1u64
+        && vm.ready_head >= vm.ready_queue.len()
+        && su < vm.fibers.len()
+        && vm.fibers[su].alive
+        && jolt.vm.fiber.can_resume_fiber(vm, slot)
+        && vm.preempt_quantum == jolt.vm.fiber.DEFAULT_PREEMPT_TICKS
+        && !jolt.vm.heap.should_gc(vm.heap)
+        && !vm.gc_requested
+    {
+        if !vm.heap.dirty_objs.is_empty()
+            || !vm.env.dirty_vars.is_empty()
+            || vm.env.var_mirror_gen != engine.synced_var_gen
+            || vm.heap.mirror_gen != engine.synced_heap_gen
+        {
+            drain_dirty_mirrors_in_burst(mut engine, mut vm)
+        }
+        engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[su].extents.len()
+        engine.sp_ctx[jolt.jit.host.CTX_MULTI_FIBER_LAZY] = if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() { 1u64 } else { 0u64 }
+        if !engine.ctx_sparkplug_static_ready {
+            sync_sparkplug_ctx_static(mut engine, vm)
+        }
+        cur_budget = 100_000u64
+        engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = 100_000u64
+        engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = next_resume_addr
+        return 1u8
+    }
+    cur_budget = 0u64
+    engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = 0u64
+    2u8
 }
 
 @overflow(wrap)
@@ -11806,8 +12180,10 @@ priv fn sparkplug_run_seeded_burst(
     let su = slot.to_u64()
     let base_reg_offset = if add_steps_to_vm { vm.fibers[su].frames[base_frame_idx].base.to_u64() } else { 0u64 }
     let frame_base_ptr = engine.burst_frames_addr
+    let cur_budget: u64 = clamped_budget
+    let charged_steps: u64 = 0u64
     engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR] = engine.burst_regs_addr
-    engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = clamped_budget
+    engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = cur_budget
     engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] = 0u64
     engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD] = jolt.jit.host.JVAL_NIL
     engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = entry_addr
@@ -11817,6 +12193,15 @@ priv fn sparkplug_run_seeded_burst(
     if !engine.ctx_sparkplug_static_ready {
         sync_sparkplug_ctx_static(mut engine, vm)
     }
+    engine.sp_ctx[jolt.jit.host.CTX_ST_CONJ_BANG_HID] = if engine.st_conj_bang_hid == jolt.vm.value.NO_ID {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        engine.st_conj_bang_hid.to_u64()
+    }
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] = jolt.vm.value.NO_ID.to_u64()
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_BUF_PTR] = engine.tvec_stage_buf_addr
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] = 0u64
+    engine.sp_ctx[jolt.jit.host.CTX_TVEC_MAX] = 0u64
     engine.stats.entries += 1
 
     engine.in_native_burst = true
@@ -11824,10 +12209,13 @@ priv fn sparkplug_run_seeded_burst(
     let last_fc: u64 = 1u64
     loop {
         let rc = jolt.jit.host.call_native(engine.resume_stub_addr, engine.sp_ctx_addr)
+        if engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] != jolt.vm.value.NO_ID.to_u64() || engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] != 0u64 {
+            flush_sp_tvec_stage(mut engine, mut vm)
+        }
         let cur_fp = engine.sp_ctx[jolt.jit.host.CTX_FRAME_PTR]
         let rem_i64 = engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING].to_i64()
         let rem_steps: u64 = if rem_i64 <= 0 { 0u64 } else { rem_i64.to_u64() }
-        let used_i64 = clamped_budget.to_i64() - rem_i64
+        let used_i64 = cur_budget.to_i64() - rem_i64
         let steps_used: u64 = if used_i64 <= 0 { 0u64 } else { used_i64.to_u64() }
         let rcu = rc.to_u64()
 
@@ -11837,7 +12225,7 @@ priv fn sparkplug_run_seeded_burst(
             if add_steps_to_vm { vm.step_count += steps_used }
             engine.stats.native_steps += steps_used
             engine.stats.native_backedges += backedges
-            out = .Returned { val: jolt.vm.value.JVal { word: res_word }, steps_used }
+            out = .Returned { val: jolt.vm.value.JVal { word: res_word }, steps_used: charged_steps + steps_used }
             break
         }
 
@@ -11859,7 +12247,7 @@ priv fn sparkplug_run_seeded_burst(
             let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
             engine.stats.native_steps += steps_used
             engine.stats.native_backedges += backedges
-            out = .ReturnedToInterp { steps_used }
+            out = .ReturnedToInterp { steps_used: charged_steps + steps_used }
             break
         }
 
@@ -11884,6 +12272,28 @@ priv fn sparkplug_run_seeded_burst(
                 let used_now = steps_used + 1u64
                 let need_gc = vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
                 if need_gc || next_rem == 0u64 {
+                    if !need_gc && next_rem == 0u64 {
+                        let cont_rc = try_sp_single_fiber_continue(
+                            mut engine, mut vm, slot, su, add_steps_to_vm, used_now, resume_addr,
+                            mut cur_budget, mut charged_steps, driver
+                        )
+                        if cont_rc == 1u8 {
+                            continue
+                        }
+                        if cont_rc == 2u8 {
+                            let frame_count = ((cur_fp - frame_base_ptr) / NF_BYTES) + 1u64
+                            last_fc = frame_count
+                            let top_off = (frame_count - 1u64) * NF_WORDS
+                            let cur_pid = (engine.burst_frames[top_off + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32()
+                            let next_pc = yield_pc + jolt.vm.bytecode.instr_word_len(vm.protos[cur_pid.to_u64()].code[yield_pc.to_u64()])
+                            let argc_hi = engine.burst_frames[top_off + NF_PC_ARGC] & 0xFFFF_FFFF_0000_0000u64
+                            engine.burst_frames[top_off + NF_PC_ARGC] = argc_hi | next_pc.to_u64()
+                            materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, frame_count, base_reg_offset, true)
+                            let gc_now = vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
+                            out = if gc_now { .GcSafepoint { steps_used: charged_steps } } else { .Preempt { steps_used: charged_steps } }
+                            break
+                        }
+                    }
                     let frame_count = ((cur_fp - frame_base_ptr) / NF_BYTES) + 1u64
                     last_fc = frame_count
                     let top_off = (frame_count - 1u64) * NF_WORDS
@@ -11899,7 +12309,7 @@ priv fn sparkplug_run_seeded_burst(
                     let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
                     engine.stats.native_steps += used_now
                     engine.stats.native_backedges += backedges
-                    out = if need_gc { .GcSafepoint { steps_used: used_now } } else { .Preempt { steps_used: used_now } }
+                    out = if need_gc { .GcSafepoint { steps_used: charged_steps + used_now } } else { .Preempt { steps_used: charged_steps + used_now } }
                     break
                 }
                 engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = next_rem
@@ -11921,9 +12331,15 @@ priv fn sparkplug_run_seeded_burst(
                 driver
             )
             last_fc = new_fc
-            drain_dirty_mirrors_in_burst(mut engine, mut vm)
+            if !vm.heap.dirty_objs.is_empty()
+                || !vm.env.dirty_vars.is_empty()
+                || vm.env.var_mirror_gen != engine.synced_var_gen
+                || vm.heap.mirror_gen != engine.synced_heap_gen
+            {
+                drain_dirty_mirrors_in_burst(mut engine, mut vm)
+            }
             engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[su].extents.len()
-    engine.sp_ctx[jolt.jit.host.CTX_MULTI_FIBER_LAZY] = if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() { 1u64 } else { 0u64 }
+            engine.sp_ctx[jolt.jit.host.CTX_MULTI_FIBER_LAZY] = if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() { 1u64 } else { 0u64 }
             if !engine.ctx_sparkplug_static_ready {
                 sync_sparkplug_ctx_static(mut engine, vm)
             }
@@ -11933,6 +12349,26 @@ priv fn sparkplug_run_seeded_burst(
                     let used_now = steps_used + 1u64
                     let need_gc = vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
                     if need_gc || next_rem == 0u64 {
+                        if !need_gc && next_rem == 0u64 {
+                            let cont_rc = try_sp_single_fiber_continue(
+                                mut engine, mut vm, slot, su, add_steps_to_vm, used_now, resume_addr,
+                                mut cur_budget, mut charged_steps, driver
+                            )
+                            if cont_rc == 1u8 {
+                                continue
+                            }
+                            if cont_rc == 2u8 {
+                                let top_off = (new_fc - 1u64) * NF_WORDS
+                                let cur_pid = (engine.burst_frames[top_off + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32()
+                                let next_pc = yield_pc + jolt.vm.bytecode.instr_word_len(vm.protos[cur_pid.to_u64()].code[yield_pc.to_u64()])
+                                let argc_hi = engine.burst_frames[top_off + NF_PC_ARGC] & 0xFFFF_FFFF_0000_0000u64
+                                engine.burst_frames[top_off + NF_PC_ARGC] = argc_hi | next_pc.to_u64()
+                                materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, new_fc, base_reg_offset, true)
+                                let gc_now = vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
+                                out = if gc_now { .GcSafepoint { steps_used: charged_steps } } else { .Preempt { steps_used: charged_steps } }
+                                break
+                            }
+                        }
                         let top_off = (new_fc - 1u64) * NF_WORDS
                         let cur_pid = (engine.burst_frames[top_off + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32()
                         let next_pc = yield_pc + jolt.vm.bytecode.instr_word_len(vm.protos[cur_pid.to_u64()].code[yield_pc.to_u64()])
@@ -11946,7 +12382,7 @@ priv fn sparkplug_run_seeded_burst(
                         let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
                         engine.stats.native_steps += used_now
                         engine.stats.native_backedges += backedges
-                        out = if need_gc { .GcSafepoint { steps_used: used_now } } else { .Preempt { steps_used: used_now } }
+                        out = if need_gc { .GcSafepoint { steps_used: charged_steps + used_now } } else { .Preempt { steps_used: charged_steps + used_now } }
                         break
                     }
                     engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = next_rem
@@ -11965,10 +12401,23 @@ priv fn sparkplug_run_seeded_burst(
                         let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
                         engine.stats.native_steps += used_now
                         engine.stats.native_backedges += backedges
-                        out = .GcSafepoint { steps_used: used_now }
+                        out = .GcSafepoint { steps_used: charged_steps + used_now }
                         break
                     }
                     if next_rem == 0u64 {
+                        let cont_rc = try_sp_single_fiber_continue(
+                            mut engine, mut vm, slot, su, add_steps_to_vm, used_now, entry_addr,
+                            mut cur_budget, mut charged_steps, driver
+                        )
+                        if cont_rc == 1u8 {
+                            continue
+                        }
+                        if cont_rc == 2u8 {
+                            materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, new_fc, base_reg_offset, true)
+                            let gc_now = vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
+                            out = if gc_now { .GcSafepoint { steps_used: charged_steps } } else { .Preempt { steps_used: charged_steps } }
+                            break
+                        }
                         if add_steps_to_vm {
                             materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, new_fc, base_reg_offset, true)
                             vm.step_count += used_now
@@ -11976,7 +12425,7 @@ priv fn sparkplug_run_seeded_burst(
                         let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
                         engine.stats.native_steps += used_now
                         engine.stats.native_backedges += backedges
-                        out = .Preempt { steps_used: used_now }
+                        out = .Preempt { steps_used: charged_steps + used_now }
                         break
                     }
                     engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = entry_addr
@@ -11991,7 +12440,7 @@ priv fn sparkplug_run_seeded_burst(
                     let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
                     engine.stats.native_steps += steps_used
                     engine.stats.native_backedges += backedges
-                    out = .HandoffOne { steps_used }
+                    out = .HandoffOne { steps_used: charged_steps + steps_used }
                     break
                 }
                 .ThrowAfterEffect(exc) => {
@@ -12008,7 +12457,7 @@ priv fn sparkplug_run_seeded_burst(
                     let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
                     engine.stats.native_steps += used_now
                     engine.stats.native_backedges += backedges
-                    out = .UnwindThrow { exc, steps_used: used_now }
+                    out = .UnwindThrow { exc, steps_used: charged_steps + used_now }
                     break
                 }
                 .NeedsSafepoint => {
@@ -12019,7 +12468,7 @@ priv fn sparkplug_run_seeded_burst(
                     let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
                     engine.stats.native_steps += steps_used
                     engine.stats.native_backedges += backedges
-                    out = .GcSafepoint { steps_used }
+                    out = .GcSafepoint { steps_used: charged_steps + steps_used }
                     break
                 }
                 .TailReturned(rv) => {
@@ -12028,7 +12477,7 @@ priv fn sparkplug_run_seeded_burst(
                     if add_steps_to_vm { vm.step_count += used_now }
                     engine.stats.native_steps += used_now
                     engine.stats.native_backedges += backedges
-                    out = .Returned { val: rv, steps_used: used_now }
+                    out = .Returned { val: rv, steps_used: charged_steps + used_now }
                     break
                 }
                 .PopReturnedToInterp => {
@@ -12040,7 +12489,7 @@ priv fn sparkplug_run_seeded_burst(
                     let backedges = engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT]
                     engine.stats.native_steps += used_now
                     engine.stats.native_backedges += backedges
-                    out = .ReturnedToInterp { steps_used: used_now }
+                    out = .ReturnedToInterp { steps_used: charged_steps + used_now }
                     break
                 }
             }
@@ -12049,6 +12498,23 @@ priv fn sparkplug_run_seeded_burst(
         if rcu == jolt.jit.host.BAIL_STEPS {
             let frame_count = ((cur_fp - frame_base_ptr) / NF_BYTES) + 1u64
             last_fc = frame_count
+            let top_off = (frame_count - 1u64) * NF_WORDS
+            let top_pid = (engine.burst_frames[top_off + NF_PROTO_FLAGS] & 0xFFFF_FFFFu64).to_u32()
+            let bail_pc = engine.sp_ctx[jolt.jit.host.CTX_BAIL_PC].to_u32()
+            let bail_resume = lookup_sparkplug_resume_addr(engine, vm, top_pid, bail_pc)
+            let cont_rc = try_sp_single_fiber_continue(
+                mut engine, mut vm, slot, su, add_steps_to_vm, steps_used, bail_resume,
+                mut cur_budget, mut charged_steps, driver
+            )
+            if cont_rc == 1u8 {
+                continue
+            }
+            if cont_rc == 2u8 {
+                materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, frame_count, base_reg_offset, true)
+                let gc_now = vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
+                out = if gc_now { .GcSafepoint { steps_used: charged_steps } } else { .Preempt { steps_used: charged_steps } }
+                break
+            }
             if add_steps_to_vm {
                 materialize_burst_to_fiber(engine, mut vm, su, base_frame_idx, frame_count, base_reg_offset, true)
                 vm.step_count += steps_used
@@ -12057,10 +12523,10 @@ priv fn sparkplug_run_seeded_burst(
             engine.stats.native_steps += steps_used
             engine.stats.native_backedges += backedges
             if rem_steps == 0u64 {
-                out = .Preempt { steps_used }
+                out = .Preempt { steps_used: charged_steps + steps_used }
             } else {
                 // 0 < rem_steps < block_len: hand off 1 op to Tier 0 so we never livelock (H-02).
-                out = .HandoffOne { steps_used }
+                out = .HandoffOne { steps_used: charged_steps + steps_used }
             }
             break
         }
@@ -12079,8 +12545,13 @@ priv fn sparkplug_run_seeded_burst(
         engine.stats.native_steps += steps_used
         engine.stats.native_backedges += backedges
         engine.stats.bailouts += 1
-        out = .GuardBailed { steps_used, proto_id: top_pid, pc: bail_pc }
+        out = .GuardBailed { steps_used: charged_steps + steps_used, proto_id: top_pid, pc: bail_pc }
         break
+    }
+    if engine.sp_ctx.len() >= jolt.jit.host.CTX_SLOT_COUNT {
+        engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] = jolt.vm.value.NO_ID.to_u64()
+        engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] = 0u64
+        engine.sp_ctx[jolt.jit.host.CTX_TVEC_MAX] = 0u64
     }
     engine.in_native_burst = false
     engine.last_burst_end_step = vm.step_count

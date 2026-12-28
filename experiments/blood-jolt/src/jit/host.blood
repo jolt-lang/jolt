@@ -238,7 +238,12 @@ pub const CTX_VEC_TRIE_PTR: u64 = 54
 pub const CTX_VEC_TRIE_LEN: u64 = 55
 pub const CTX_VEC_NODE_OFF_PTR: u64 = 56
 pub const CTX_VEC_NODE_OFF_LEN: u64 = 57
-pub const CTX_SLOT_COUNT: u64 = 58
+pub const CTX_ST_CONJ_BANG_HID: u64 = 58
+pub const CTX_TVEC_OID: u64 = 59
+pub const CTX_TVEC_BUF_PTR: u64 = 60
+pub const CTX_TVEC_LEN: u64 = 61
+pub const CTX_TVEC_MAX: u64 = 62
+pub const CTX_SLOT_COUNT: u64 = 63
 
 // Bail phases (`CTX_BAIL_PHASE`)
 pub const BAIL_PHASE_BEFORE_INSN: u64 = 0
