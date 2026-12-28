@@ -310,6 +310,31 @@ test "c12_cross_domain_keyword_and_symbol_translation" {
     jolt.vm.shared_world.SharedWorld.release(move w)
 }
 
+test "jolt_vm_shared_field_writes_keep_the_declared_field_index" {
+    let w = jolt.vm.shared_world.SharedWorld.new()
+    let other = jolt.vm.eval.Vm.new()
+    let vm = jolt.vm.eval.Vm.new()
+    let none = jolt.vm.value.NO_ID
+    // Two independent producers both start at local field cache slot zero.
+    let _ = jolt.vm.bytecode.add_get_field_ic(mut other.ics)
+    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut other, none, none, none, w)
+    let slot = jolt.vm.bytecode.add_get_field_ic(mut vm.ics)
+    let pb = jolt.rt.seq_transduce.ProtoBuilder.new("write-and-read", "test", 3)
+    pb.add_arity(2, false)
+    pb.emit_abc(jolt.vm.bytecode.OP_SET_FIELD_IC, 0, 1, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_GET_FIELD_IC, 2, 0, slot)
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+    let pid = pb.finish(mut vm)
+    let _ = jolt.vm.shared_world.publish_vm_code_delta(mut vm, none, none, none, w)
+    let shared_id = vm.heap.code_ids.protos.local_to_shared[pid.to_u64()]
+    let (field, cache) = w.code.with_mutex { c =>
+        let code = c.protos[shared_id.to_u64()].code
+        (jolt.vm.bytecode.dec_c(code[0]), jolt.vm.bytecode.dec_c(code[1]))
+    }
+    jolt.vm.shared_world.SharedWorld.release(move w)
+    assert cache == 1 && field == 0
+}
+
 test "c17_atomic_code_protocol_sync_and_monotonic_epoch" {
     provide { std.tasks.PoolTasks } {
         scope {
