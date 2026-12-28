@@ -56,6 +56,12 @@
     (let ((l (read-line)))
       (if (eof-object? l) jolt-nil l))))
 
+;; ...with its terminator.
+(def-var! "clojure.core" "__stdin-read-raw-line"
+  (lambda args
+    (let ((l (read-line (current-input-port) #\newline #t)))
+      (if (eof-object? l) jolt-nil l))))
+
 ;; One character, or nil at end of input: what has arrived, as a .read of *in*
 ;; wants it (the Chez seam takes every character already there).
 (def-var! "clojure.core" "__stdin-read-chunk"

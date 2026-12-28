@@ -275,7 +275,7 @@
 ;; member table (register-class-statics! mirrors the FQN to the short name), so a
 ;; fresh closure per spelling re-registers the member with a different value and
 ;; JOLT_DEBUG reports the runtime's own boot as registry drift.
-(define (rt-iter coll) (make-jiterator (jolt-seq coll)))
+(define (rt-iter coll) (or (iterable-iterator coll) (make-jiterator (jolt-seq coll))))
 (register-class-statics! "RT" (list (cons "iter" rt-iter)))
 (register-class-statics! "clojure.lang.RT" (list (cons "iter" rt-iter)))
 
@@ -1713,7 +1713,7 @@
                        (when (jolt-nil? delim) (throw-jvm (quote NullPointerException) jolt-nil))
                        (let ((items (if (and (fx=? (length parts) 1)
                                              (not (string? (car parts))))
-                                        (seq->list (jolt-seq (car parts)))
+                                        (or (iterable->list (car parts)) (seq->list (jolt-seq (car parts))))
                                         parts)))
                          (str-join-strs (map java-string-of items)
                                         (jolt-str-piece delim)))))

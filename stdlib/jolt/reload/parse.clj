@@ -20,7 +20,7 @@
 ;; OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 ;; SOFTWARE.
 
-(ns jolt.reload.parse
+(ns ^{:jolt.api/internal true} jolt.reload.parse
   (:require
     [jolt.reload.util :as util]
     [clojure.string :as str]

@@ -2,7 +2,7 @@
 ;;   (https://github.com/carp-lang/Carp), Copyright (c) Erik Svedäng and
 ;;   contributors, Apache License 2.0 (licenses/Apache-2.0.txt).
 
-(ns jolt.native.emit
+(ns ^{:jolt.api/internal true} jolt.native.emit
   "C for a checked native region (jolt.native.memory output).
 
   Every value lands in a C variable named x<id> (the id the ownership pass used

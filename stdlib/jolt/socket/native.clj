@@ -14,7 +14,7 @@
 ;; slot altogether: Winsock never sets errno. Classify the error with eagain?,
 ;; eintr? and connect-pending?, which know each platform's numbers.
 
-(ns jolt.socket.native
+(ns ^{:jolt.api/internal true} jolt.socket.native
   "fd-level sockets for macOS, Linux and Windows.
 
   Raw calls: c-socket c-bind c-listen c-accept c-connect c-recv c-send

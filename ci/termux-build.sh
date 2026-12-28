@@ -12,7 +12,8 @@
 # that cannot write the host mount, and its filesystem refuses hard links. The
 # Makefile's bionic path provisions the pinned Chez itself
 # (host/chez/provision-chez.sh), so nothing Chez-shaped is installed here.
-# Results (the binary, the report) are copied back to /src/target/release.
+# Results (the binary, the report, and a requested runtime API fragment) are
+# copied back to /src/target.
 #
 # GATES are extra make targets to run after the build (tests.yml passes one
 # shard of the CI gate, `ci-shard SHARD-SET=ci SHARD=i SHARDS=n`; the release
@@ -141,6 +142,11 @@ out="$("$app/app")"
 [ "$out" = "built: 45" ] || { echo "termux-build: built app ran '$out', want 'built: 45'"; exit 1; }
 echo "termux-build: smoke passed"
 
+if [ "${JOLT_API_FRAGMENT:-}" = 1 ]; then
+  mkdir -p target/api
+  "$b" run tools/gen-runtime-api.clj aarch64-android target/api/runtime.edn
+fi
+
 if [ "$#" -gt 0 ]; then
   make -j"$(nproc)" "$@"
 fi
@@ -148,3 +154,7 @@ fi
 mkdir -p /src/target/release
 cp "$b" /src/target/release/jolt
 cp "$TMPDIR/bionic-report.txt" /src/target/release/bionic-report.txt
+if [ "${JOLT_API_FRAGMENT:-}" = 1 ]; then
+  mkdir -p /src/target/api
+  cp target/api/runtime.edn /src/target/api/runtime.edn
+fi

@@ -469,11 +469,11 @@
 ;; The boot thread keeps the normal path, exit handlers and all, including the
 ;; stdout/stderr flush cli-core installs as one. Any other thread flushes those
 ;; same two ports by hand and calls jolt-c-exit. In a built binary that is the
-;; jolt_exe_end every main ends in too (stub/jolt_exe.h): C stdio is flushed and
-;; the C exit handlers are not run. Where a binary has none (script mode,
-;; Windows, a library in a host's process) it is libc's _exit, which flushes
-;; nothing: jolt's own output is Chez's, not stdio's. Skipping the unwind is right
-;; on its own terms too — the JVM does not run finally blocks on System.exit either.
+;; jolt_exe_end every main ends in too (stub/jolt_exe.h): it stops jolt's threads
+;; and calls C's exit(), so a native library's exit handlers run whichever thread
+;; ends the process, as on the JVM. Where a binary has none (script mode, Windows,
+;; a library in a host's process) it is libc's _exit. Skipping the Scheme unwind is
+;; right on its own terms: the JVM does not run finally blocks on System.exit either.
 ;;
 ;; The shutdown hooks and deleteOnExit paths run first on that path too, as the
 ;; JVM runs them for System.exit from any thread: the boot thread's exit reaches
@@ -2670,9 +2670,19 @@
 ;; Code that loads on demand has no vars until it does: a namespace unit (ns.ss
 ;; register-lazy-ns-unit!) or a lazy host file that defines vars (lazy-shims.ss,
 ;; jolt.host/json-parse-string), so a var looked up or interned with no cell asks
-;; first. #f until one registers, so a runtime with none tests one variable per
-;; miss. Called with no lock held.
+;; first. Lazy host vars with only a declaration use the unbound hook below. #f
+;; until one registers, so a runtime with none tests one variable per miss.
+;; Called with no lock held.
 (define var-table-miss-hook #f)
+;; Lazy host shims also ask when a declaration left an unbound cell. Namespace
+;; units use only the missing-cell hook above: their declarations need the unit's
+;; real definitions, and ordinary unbound vars must not trigger a namespace load.
+(define var-table-unbound-miss-hook #f)
+(define (add-var-table-unbound-miss-hook! f)
+  (set! var-table-unbound-miss-hook f))
+;; Metadata-only declarations load a lazy namespace unit, whose definitions they
+;; describe, but must not load a lazy host shim just to attach its var's metadata.
+(define var-table-lazy-shim-autoload? (make-thread-parameter #t))
 ;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
 ;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
 ;; Hooks chain, newest first: a miss stops at the first that loads, a listing
@@ -2687,10 +2697,17 @@
   (and var-table-miss-hook
        (var-table-miss-hook ns k)
        (hashtable-ref var-table k #f)))
+(define (var-table-live-or-miss! ns k)
+  (let ((c (hashtable-ref var-table k #f)))
+    (cond ((not c) (var-table-miss! ns k))
+          ((and (jolt-var-unbound? (var-cell-root c)) var-table-unbound-miss-hook)
+           (or (and (var-table-unbound-miss-hook ns k)
+                    (hashtable-ref var-table k #f))
+               c))
+          (else c))))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
-    (or (hashtable-ref var-table k #f)
-        (var-table-miss! ns k)
+    (or (var-table-live-or-miss! ns k)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
@@ -2717,8 +2734,7 @@
 ;; probe never interns an empty cell.
 (define (var-cell-lookup ns name)
   (let ((k (string-append ns "/" name)))
-    (or (hashtable-ref var-table k #f)
-        (var-table-miss! ns k))))
+    (var-table-live-or-miss! ns k)))
 
 ;; Where the source a position NAMES can be opened. A namespace loaded off a
 ;; root is named by its classpath name ("mylib/where.clj", reader.ss
@@ -3440,7 +3456,8 @@
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
 (define (set-var-meta! ns name m0)
   (define m (jolt-meta-shared-file (jolt-meta-unit-line m0)))
-  (let ((c (jolt-var ns name)))
+  (let ((c (parameterize ((var-table-lazy-shim-autoload? #f))
+             (jolt-var ns name))))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))))
 ;; runtime-macro registry: a var whose root holds a macro
@@ -4583,18 +4600,26 @@
 ;; so its side effect or throw is never skipped by an in-range index (#1767).
 (define-syntax jolt-nth/i
   (syntax-rules ()
-    ((_ c0 k0 d0)
-     (let* ((c c0) (k k0) (d d0))
-       (jolt-nth/i-body c k (jolt-nth c k d))))
-    ((_ c0 k0)
-     (let* ((c c0) (k k0))
-       (jolt-nth/i-body c k (jolt-nth c k))))))
+    ((_ c0 k0 d0) (let* ((c c0) (k k0) (d d0)) (jolt-nth/i-body c k d)))
+    ((_ c0 k0) (let* ((c c0) (k k0)) (jolt-nth/i-body c k)))))
 (define-syntax jolt-nth/i-body
   (syntax-rules ()
-    ((_ c k fallback)
-     (cond ((and (pvec? c) (fixnum? k) (fx>=? k 0) (fx<? k (pvec-cnt c))) (pvec-nth-in-range c k))
-           ((and (string? c) (fixnum? k) (fx>=? k 0) (fx<? k (string-length c))) (string-ref c k))
-           (else fallback)))))
+    ((_ c k d ...)
+     (if (and (pvec? c) (fixnum? k) (fx>=? k 0) (fx<? k (pvec-cnt c)))
+         (pvec-nth-in-range c k)
+         (jolt-nth-rest/i c k d ...)))))
+;; jolt-nth/i past its vector read. The back end's own inline vector read
+;; (backend_scheme.clj emit-vec-idx-read) falls back to this rather than to
+;; jolt-nth/i, which would open-code the vector read a second time in a branch
+;; that has already refused it: a fn of 136 such reads took twice as long to
+;; compile (malli.impl.util/-every-pred, 432 ms against 217). Its operands are
+;; names, already evaluated.
+(define-syntax jolt-nth-rest/i
+  (syntax-rules ()
+    ((_ c k d ...)
+     (if (and (string? c) (fixnum? k) (fx>=? k 0) (fx<? k (string-length c)))
+         (string-ref c k)
+         (jolt-nth c k d ...)))))
 ;; (:k rec) on Chez (backend_scheme.clj emit-keyword-call): the hit of
 ;; collections.ss's record cache, open-coded. Slot 1 of the site (jolt-kw-site)
 ;; holds (desc . field-index) once jolt-kw-rec-get has found K as a defrecord's
@@ -5054,6 +5079,7 @@
 ;; After every java shim and after bigdec.ss's class-arm wraps, so the class name
 ;; a lookup resolves against is the final one.
 (lazy-load "host/chez/java/class-extensions.ss")
+(lazy-load "host/chez/java/api-manifest.ss")
 
 ;; Native stack traces: jv$ns/name -> source registry + continuation frame walk +
 ;; uncaught-throwable renderer. After the printers/equality it relies on.

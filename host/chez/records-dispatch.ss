@@ -1422,6 +1422,10 @@
     ((or (string=? name "indexOf") (string=? name "lastIndexOf"))
      (and (dot-coll-builtin! obj name args dck-list)
           (list (or (dot-coll-index-of obj (car args) (string=? name "lastIndexOf")) -1))))
+    ;; List.subList: a vector's is RT.subvec, a seq's a window onto a copy
+    ((string=? name "subList")
+     (and (dot-coll-builtin! obj name args dck-list)
+          (list (dot-coll-core "subvec" (if (pvec? obj) obj (dot-coll-core "vec" obj)) (car args) (cadr args)))))
     ((string=? name "toArray")
      (and (dot-coll-builtin! obj name args dck-coll)
           (list (if (or (null? args) (not rd-to-array-into-hook))
@@ -2136,8 +2140,78 @@
                    (lambda (x) (jolt-seq (iterator-cursor->seq x))))
 (register-seq-arm! (lambda (x) (and (iface-iterator-obj x) (not (iface-iterator-cursor x))))
                    (lambda (x) (jolt-seq (record-method-dispatch x "iterator" jolt-nil))))
+;; RT.seqFrom's last arm: a java.util.Map that is neither is the seq of its entries
+(define (declared-type-isa? x c) (if (jrec? x) (jrec-type-isa? x c) (reify-isa? x c)))
+(define (iface-map-entries? v)
+  (and (or (jrec? v) (jreify? v))
+       (not (iface-prefers-seq? v)) (not (iface-method v "iterator" #f))
+       (iface-method v "entrySet" #f)
+       (declared-type-isa? v "java.util.Map")))
+(register-seq-arm! iface-map-entries?
+                   (lambda (x) (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))))
 
-;; ...and the PREDICATE half of the same question, which has to answer for
+;; An Iterable is WALKED by its iterator, even where it is Seqable too and seq
+;; asks its seq method: CollReduce's Iterable arm (reduce, and all that folds
+;; with it), RT.iter (sequence with a transducer) and RT.toArray (vec, sort,
+;; to-array). Is X a deftype, reify or proxy that is an Iterable? A record's
+;; iterator is its entries', which it cannot replace.
+(define iterable-class-name "java.lang.Iterable")
+(define (iterable-type? x)
+  (cond ((jrec? x) (and (not (jrec-record? x)) (iface-method x "iterator" 1)
+                        (jrec-type-isa? x iterable-class-name)))
+        ((jreify? x) (and (iface-method x "iterator" 1) (reify-isa? x iterable-class-name)))
+        (else #f)))
+;; ...and its iterator, or #f for any other value.
+(define (iterable-iterator x)
+  (and (iterable-type? x) (record-method-dispatch x "iterator" jolt-nil)))
+;; RT.iter's walk of COLL, as a seq, pulling an element at a time.
+(define (iter-seq coll)
+  (let ((it (iterable-iterator coll)))
+    (cond ((not it) (jolt-seq coll))
+          ((jiterator? it) (jiterator-as-seq it))
+          (else (jolt-seq (iterator-cursor->seq it))))))
+(def-var! "jolt.host" "iter-seq" iter-seq)
+;; Its elements a step at a time, as seq.ss jolt-reduce-iter-hook asks: hasNext
+;; then next per element, or reduce-iter-done.
+(define (iterable-stepper x)
+  (let ((it (iterable-iterator x)))
+    (cond ((not it) #f)
+          ((jiterator? it)
+           (lambda () (if (rd-iterator-has-next? it) (rd-iterator-next it) reduce-iter-done)))
+          (else
+           (let ((has? (iterator-seq-method it "hasNext")) (next (iterator-seq-method it "next")))
+             (lambda () (if (jolt-truthy? (has? it)) (next it) reduce-iter-done)))))))
+(set! jolt-reduce-iter-hook iterable-stepper)
+;; ...and all of them: a list, or #f for a value that is no such Iterable.
+(define (iterable->list x)
+  (let ((step (iterable-stepper x)))
+    (and step
+         (let loop ((acc '()))
+           (let ((v (step)))
+             (if (eq? v reduce-iter-done) (reverse acc) (loop (cons v acc))))))))
+;; RT.toArray of a deftype, reify or proxy: a Collection's own toArray, an Iterable's
+;; iterator, a Map's entrySet, and any other is refused, seq or no seq. A list, or #f
+;; for any other value and for a record, whose entries are its elements.
+(define (type->array-list x)
+  (and (or (and (jrec? x) (not (jrec-record? x))) (jreify? x))
+       (cond ((declared-type-isa? x "java.util.Collection")
+              (seq->list (jolt-seq (record-method-dispatch x "toArray" jolt-nil))))
+             ((iterable->list x))
+             ((declared-type-isa? x "java.util.Map")
+              (seq->list (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))))
+             (else (to-array-refuse x)))))
+;; What reads a collection by its seq on the JVM, and folds here, folds this: the
+;; seq of a type that reduces some other way (its own reduce, a CollReduce impl,
+;; its iterator), and any other COLL as it is.
+(define (seq-walk-source coll)
+  (if (or (jrec? coll) (jreify? coll) (user-coll-reduce coll)) (jolt-seq coll) coll))
+(def-var! "jolt.host" "seq-walk-source" seq-walk-source)
+;; set's: the reference's set runs an IReduceInit's own reduce, and else walks
+;; the seq (reduce1).
+(def-var! "jolt.host" "set-source"
+  (lambda (coll) (if (iface-method coll "reduce" 3) coll (seq-walk-source coll))))
+
+;; ...and the PREDICATE half of seq's question, which has to answer for
 ;; exactly the values the arms above accept. seqable? on the JVM is an instance?
 ;; test over Seqable / ISeq / Iterable (plus arrays, CharSequence and Map, which
 ;; jhost-seqable-shim? covers), so a bare deftype or reify declaring one is
@@ -2159,7 +2233,8 @@
 (define (iface-seqable? v)
   (and (or (jrec? v) (jreify? v))
        (or (and (iface-method v "seq" #f) #t)
-           (and (iface-method v "iterator" #f) #t))))
+           (and (iface-method v "iterator" #f) #t)
+           (iface-map-entries? v))))
 
 
 ;; satisfies?: does obj's type implement the protocol? proto is a defprotocol

@@ -44,6 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a kernel. A Vulkan device needs `storageBuffer8BitAccess` for kernels with one, and
   runs the others without it. `bench/gpu_json.clj` uses all three to find the
   structural characters of a JSON text and how deep each is.
+- **A release carries `jolt-api.edn`**, a manifest of its public Clojure vars and the
+  Java classes and members it answers, merged over every release target and compared
+  with JDK 21. A Java method is listed by signature or by arity, as missing, or as
+  unknown where a class answers methods the inventory cannot list.
+  The methods of 42 common classes, such as `File`, the boxed numbers, `Date`, `UUID`,
+  `Pattern` and the `java.io` streams, are listed in full.
 
 ### Changed
 
@@ -51,9 +57,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
   memory the CPU caches. Kernels run at the same speed.
-- C exit handlers, a native library's `atexit` functions, no longer run when a jolt
-  process ends. They free state that a thread still running may be using. C stdio is
-  still flushed, and shutdown hooks run as before.
 
 - Throwing an exception and catching it in a caller takes about half the time it
   did. So do `clojure.string/replace` and `split` on a run of a character class, by a
@@ -77,9 +80,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An indexed `nth` in a loop, or on a vector destructured by position, compiled its
+  inline vector read twice, the second time where it could never succeed. Code with
+  many such reads compiles faster (`malli.impl.util/-every-pred`: about half the time).
+- `nth`, and so a destructure, reads a `subList` of an `ArrayList` and a `reify` or
+  `proxy` that is a `RandomAccess` `List`; it refused them. A `List` that is not
+  `RandomAccess` is refused through an unmodifiable or synchronized view too. An index
+  past the int range is ArithmeticException for every `java.util.List` and a `Matcher`,
+  and `(nth array-list i)` no longer copies the list to read one element.
+- `count` of a `subList` whose list has since changed is a
+  ConcurrentModificationException, as `.size` is.
+- `get` and `contains?` on a string or an array take a ratio, a `BigDecimal` or a
+  `Float` as the key, and the array constructors take a `BigDecimal` or a `Float` as
+  the size.
+- Vectors, lists and lazy seqs have `.subList`.
 - A `jolt.gpu` kernel that stores an element of one `^ints` buffer in another no
   longer raises "Value out of range for int" on Mesa's software Vulkan driver with
   LLVM 15, which got the check wrong.
+- A stack trace has a frame for a fn made outside any def, and the line of a
+  constructor call. A top-level `(fn [] (throw (Exception. "x")))` had no frame, and
+  one inside a `defn` had line -1.
 - A deftype that declares `toString`, `hashCode` or `equals` only with other
   arguments than `java.lang.Object`'s keeps Object's own. `str`, `hash` and `=` threw
   ArityException.
@@ -91,6 +111,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `(read r)` over `#_x )` answered end of input and threw away the rest of the
   stream. A closing delimiter where a form is required is "Unmatched delimiter" and
   the next read goes on past it, after `#_`, `^`, `'`, `@` and `#'` too.
+- `(read)` from standard input takes a form of several lines. One that a line of
+  input ended inside of failed with `EOF while reading`.
+- `slurp` and `.read` into a char array hand over a `LineNumberingPushbackReader`'s or
+  `*in*`'s text as it is. They turned each `\r\n` into `\n`. A `.read` of one character
+  from `*in*` answers `\n` for either line end.
+- A `LineNumberingPushbackReader` over a `StringReader` buffers it, as on the JVM: once
+  one has read, the `StringReader` is at its end.
+- After a read that failed over the program's own `java.io.Reader`, the next one could
+  throw `Pushback buffer overflow`, and `getLineNumber` was ahead.
+- A list `clojure.edn/read` takes off a `LineNumberingPushbackReader` has no `:line` and
+  `:column` metadata, as on the JVM.
+- `shuffle` takes any `java.util.Collection`, an `ArrayList` say, and `seq` a type that
+  implements `java.util.Map`. `to-array`, `vec` and `sort` of a type ask for its
+  `toArray`, its iterator or its entries, and refuse one that is only `Seqable`.
+- A read that fails leaves its stream where the JVM's does, past what it had read:
+  the whole map in `({:a} b)`, where the next read used to answer `:a`. One that
+  failed in `#inst`, `#=`, a regex or `1/0` had moved nothing on, so a loop that read
+  past errors met the same one forever. The line and column of the
+  `LispReader$ReaderException` are that place too.
+- `getLineNumber` and `getColumnNumber` of a `LineNumberingPushbackReader` after a
+  symbol, number, keyword or character count the character that ended it, which the
+  reader read and pushed back: a newline there is a line more.
+- A string or regex literal that spans lines in a source file with CRLF line endings
+  has `\n` between them, as on the JVM, and so does one read off a
+  `LineNumberingPushbackReader` or `with-in-str`. It had `\r\n`.
+- `read+string` at the end of input answers the text it read past, a trailing comment
+  say, and not `""`.
+- `^:a 1` is an IllegalArgumentException, "Metadata can only be applied to IMetas".
+- `reduce`, and `into`, `vec`, `mapv`, `sort` and the rest that fold with it, walk the
+  iterator of a type that is both `Iterable` and `Seqable`, and `every?`, `get-in` and
+  `select-keys` its seq even if it is an `IReduce`, as on the JVM.
+- `.getSimpleName` and `.getCanonicalName` of a nested class whose enclosing class jolt
+  does not have left the `$` in: `LispReader$ReaderException`, and not `ReaderException`.
+- `extend` takes any function-like value for a method: a keyword, a map, a set, a var
+  or a multimethod. Calling the method threw ClassCastException.
 - `:line` and `:column` metadata counts a lone carriage return as a line end, as
   `LineNumberingPushbackReader` does.
 - `proxy-super` works in a proxy of `APersistentVector`, `APersistentSet` or an
@@ -111,9 +166,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `riscv64` or `loongarch64` say. It was Chez's machine tag, and LoongArch was taken
   for x86-64, in `os.arch` and everywhere else the runtime asks.
 - A program that ended while another thread was inside OpenSSL could die with SIGSEGV
-  instead of its own status.
-- `System/exit` off the main thread, `Runtime.halt` and a signal's exit flush C stdio.
-  What a native library had written with `printf` was lost there.
+  instead of its own status. jolt's threads are stopped before the C exit handlers run,
+  as the JVM's are. A thread that is busy in a native call has 0.3 s to finish it, so an
+  exit can take that much longer.
+- `System/exit` off the main thread, `Runtime.halt` and a signal's exit run the C exit
+  handlers, a native library's `atexit` functions, and flush C stdio, as the JVM does.
+  The library's cleanup was skipped there, and what it had written with `printf` lost.
+- A garbage collection, which every thread has to stop for, waited for a thread to make
+  up to 1000 more native calls first. With a thread that made 1 ms calls the longest
+  pause was 339 ms, and is 2 ms.
 - `defmulti` puts its docstring and attr-map on the var, so `(:doc (meta #'m))` and
   `doc` answer them. Both were dropped. An unknown option, or a single stray one, is
   refused as on the JVM instead of being ignored.
@@ -157,6 +218,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `set!` of a field a type does not have names the field and the class, as on the JVM.
 - `java.lang.reflect.Field.get` on an instance of a `deftype` answered nil, and a
   field `a-b` is named `a_b`, as in the JVM's class file.
+- **`ArrayList.clone()` and `toArray(IntFunction)` work.** The clone has storage of
+  its own, and every `java.util` collection takes a function that makes the array,
+  `(.toArray (java.util.HashSet. xs) #(make-array String %))`.
 
 ## [0.8.37] - 2026-12-25
 

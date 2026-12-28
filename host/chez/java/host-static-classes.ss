@@ -116,7 +116,8 @@
 ;; spare slot.
 (define (al-check-index! self i)
   (unless (and (fixnum? i) (fx>=? i 0) (fx<? i (al-cnt self)))
-    (throw-jvm 'IndexOutOfBoundsException
+    ;; Arrays.asList reads its array, whose refusal is the narrower class
+    (throw-jvm (if (string=? (jhost-tag self) "arrays-aslist") 'ArrayIndexOutOfBoundsException 'IndexOutOfBoundsException)
                (string-append "Index " (number->string i) " out of bounds for length "
                               (number->string (al-cnt self))))))
 (define (al-set! self i x) (vector-set! (al-vec self) (fx+ (al-head self) i) x))
@@ -189,10 +190,17 @@
 ;; over its live elements in iteration order. Written against a LIST rather than
 ;; against ArrayList's backing vector because toArray is a Collection method, not
 ;; a List one: HashSet inherits exactly this contract and shares the code below,
-;; and whatever is modeled next needs only its own element list.
+;; and whatever is modeled next needs only its own element list. An argument that
+;; is a function is Collection.toArray(IntFunction): toArray of the array it makes
+;; for a length of 0.
 (define (jcoll-to-array elems args)
   (let ((n (length elems)))
     (cond
+      ((and (pair? args) (null? (cdr args))
+            (or (rd-ifn? (car args))
+                (rd-instance-of? "java.util.function.IntFunction" (car args))))
+       (jcoll-to-array elems
+         (list (jolt-checkcast "[Ljava.lang.Object;" (jolt-fi-call (car args) "apply" (->num 0))))))
       ;; Collection.toArray() returns a new Object[], never a Clojure vector.
       ((null? args)
        (make-jolt-array (list->vector elems) 'object))
@@ -269,12 +277,13 @@
       (unless (> f 0.0)
         (throw-jvm 'IllegalArgumentException (string-append "Illegal load factor: " (jolt-str-piece f)))))))
 (define arraylist-ctor
-  (case-lambda
-    (() (make-arraylist '()))
-    ((x) (if (ctor-int-arg? x)
-             (begin (ctor-capacity x "Capacity") (make-arraylist '()))
-             (make-arraylist (ctor-collection-elems "java.util.ArrayList" x "toArray"))))
-    (_ (throw-no-ctor "java.util.ArrayList"))))
+  (host-arity-of '(0 1) #f
+    (case-lambda
+      (() (make-arraylist '()))
+      ((x) (if (ctor-int-arg? x)
+               (begin (ctor-capacity x "Capacity") (make-arraylist '()))
+               (make-arraylist (ctor-collection-elems "java.util.ArrayList" x "toArray"))))
+      (_ (throw-no-ctor "java.util.ArrayList")))))
 (register-class-ctor! "ArrayList" arraylist-ctor)
 (register-class-ctor! "java.util.ArrayList" arraylist-ctor)
 ;; toString / equals / hashCode of the collection shims come from the shared
@@ -633,7 +642,9 @@
     (cons "removeFirst" (lambda (self) (let ((o (al-first self))) (al-remove-at! self 0) o)))
     (cons "removeLast" (lambda (self) (let ((o (al-last self))) (al-remove-at! self (fx- (al-cnt self) 1)) o)))
     (cons "getFirst" al-first) (cons "getLast" al-last)))
-(register-host-methods! "arraylist" (append arraylist-methods arraylist-capacity-methods sequenced-list-methods))
+(register-host-methods! "arraylist"
+  (append arraylist-methods arraylist-capacity-methods sequenced-list-methods
+          (list (cons "clone" (lambda (self) (make-arraylist (al->list self)))))))
 (register-modcount! "arraylist" al-mc)
 (register-modcount! "linkedlist" al-mc)
 
@@ -2430,24 +2441,25 @@
                 e)))))
 (set! jolt-reduce-iter-hook
   (lambda (x)
-    (and (jutil-modcount-reader x)
-         (if (al-family? x)
-             ;; ArrayList$Itr / LinkedList$ListItr, stepped directly
-             (let ((it (al-iterator x)))
-               (lambda () (if (ali-has-next? it) (ali-next it) reduce-iter-done)))
-             (let ((e (or (reduce-iter-entry (jhost-tag x)) (reduce-iter-learn! x))))
-               (and e
-                    (let* ((it ((vector-ref e 2) x))
-                           (c (let ((c (vector-ref e 3)))
-                                (if (and (jhost? it) (eq? (jhost-tag it) (vector-ref c 0)))
-                                    c
-                                    (let ((c (vector (and (jhost? it) (jhost-tag it))
-                                                     (iterator-seq-method it "hasNext")
-                                                     (iterator-seq-method it "next"))))
-                                      (vector-set! e 3 c)
-                                      c))))
-                           (has? (vector-ref c 1)) (next (vector-ref c 2)))
-                      (lambda () (if (jolt-truthy? (has? it)) (next it) reduce-iter-done)))))))))
+    (cond ((not (jutil-modcount-reader x)) (iterable-stepper x)) ; records-dispatch.ss
+          ((al-family? x)
+           ;; ArrayList$Itr / LinkedList$ListItr, stepped directly
+           (let ((it (al-iterator x)))
+             (lambda () (if (ali-has-next? it) (ali-next it) reduce-iter-done))))
+          (else
+           (let ((e (or (reduce-iter-entry (jhost-tag x)) (reduce-iter-learn! x))))
+             (and e
+                  (let* ((it ((vector-ref e 2) x))
+                         (c (let ((c (vector-ref e 3)))
+                              (if (and (jhost? it) (eq? (jhost-tag it) (vector-ref c 0)))
+                                  c
+                                  (let ((c (vector (and (jhost? it) (jhost-tag it))
+                                                   (iterator-seq-method it "hasNext")
+                                                   (iterator-seq-method it "next"))))
+                                    (vector-set! e 3 c)
+                                    c))))
+                         (has? (vector-ref c 1)) (next (vector-ref c 2)))
+                    (lambda () (if (jolt-truthy? (has? it)) (next it) reduce-iter-done)))))))))
 (register-modcount! "hashset" hm-mc)
 (register-modcount! "hashmap" hm-mc)
 (register-modcount! "jx-weak-hashmap" hm-mc)
@@ -2682,11 +2694,24 @@
 ;; what close closes (jolt-lang/jolt#1117) -- closing slot 0 after a read closed
 ;; the in-memory tail and left the file open until a GC.
 ;; Slot 10 is the pushback buffer's size, 1 unless the constructor names one, and
-;; slot 11 is set by close; an image from before has neither.
+;; slot 11 is set by close; slot 12 is pbr-unbuffered?, or put-back for a reader that
+;; is there to hold what a read gave back (pbr-put-under). An image from before may have
+;; none of them.
 (define (make-pbr-state rdr line-numbering? size)
   (let ((size (if (pair? size) (jnum->exact (car size)) 1)))
     (unless (> size 0) (throw-jvm 'IllegalArgumentException "size <= 0"))
-    (vector rdr '() line-numbering? 0 1 #f #t #t rdr #f size #f)))
+    (vector rdr '() line-numbering? 0 1 #f #t #t rdr #f size #f
+            (and line-numbering? (string-reader-jhost? rdr)))))
+;; A line-numbering reader is buffered: the first read of one over a StringReader
+;; takes the text (all of it, where the JVM's takes 8192 characters at a time) into
+;; a StringReader of its own in slot 0, and leaves the program's at the end.
+(define (pbr-unbuffered? st) (and (fx>? (vector-length st) 12) (eq? (vector-ref st 12) #t)))
+(define (pbr-buffer! st)
+  (let* ((sr (vector-ref st 0)) (s (sr-s sr)) (own (host-new "StringReader" s)))
+    (sr-pos! own (sr-pos sr))
+    (sr-pos! sr (string-length s))
+    (vector-set! st 0 own)
+    (vector-set! st 12 #f)))
 (define (pbr-open! st)
   (when (and (fx>? (vector-length st) 11) (vector-ref st 11))
     (throw-jvm 'java.io.IOException "Stream closed")))
@@ -2753,28 +2778,33 @@
         (memory-order-release)
         (set! read-unit-cache next)))
     u))
-;; One character from the wrapped reader, terminators folded to \n: the
-;; LineNumberReader half, which owns the line count. Pushback sits ABOVE this (as
-;; it does on the JVM), so an unread \n is handed straight back and does not
-;; count a second line.
-(define (pbr-read-translated st)
+;; The end of the input ends the line it is in, once.
+(define (pbr-end-line! st)
+  (when (vector-ref st 9)
+    (vector-set! st 3 (+ 1 (vector-ref st 3)))
+    (vector-set! st 9 #f)))
+;; One character from the wrapped reader: the LineNumberReader half, which owns the
+;; line count. read() folds each terminator to a \n; a bulk read is RAW?, the
+;; character as it stands. Pushback sits ABOVE this (as it does on the JVM), so an
+;; unread \n is handed straight back and does not count a second line.
+(define (pbr-next st raw?)
+  (when (pbr-unbuffered? st) (pbr-buffer! st))
   (let* ((c (read-unit (vector-ref st 0)))
          (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
     (cond
       ((and (vector-ref st 5) (eqv? n 10))     ; the \n of a \r\n pair, already counted
        (vector-set! st 5 #f)
-       (pbr-read-translated st))
+       (if raw? c (pbr-next st #f)))
       (else
        (vector-set! st 5 (eqv? n 13))
        (cond
          ((or (eqv? n 13) (eqv? n 10))
           (vector-set! st 3 (+ 1 (vector-ref st 3)))
           (vector-set! st 9 #f)
-          (->num 10))
+          (if raw? c (->num 10)))
          ((or (jolt-nil? c) (and n (< n 0)))
-          (when (vector-ref st 9)
-            (vector-set! st 3 (+ 1 (vector-ref st 3)))
-            (vector-set! st 9 #f))
+          ;; a bulk read ends the line only when it has nothing else to answer
+          (unless raw? (pbr-end-line! st))
           c)
          (else (vector-set! st 9 #t) c))))))
 ;; Every java.io.Reader has close(), so the JVM's PushbackReader.close can call
@@ -2800,7 +2830,7 @@
               (let* ((st (jhost-state self)) (pushed (vector-ref st 1))
                      (c (cond
                           ((pair? pushed) (vector-set! st 1 (cdr pushed)) (car pushed))
-                          ((vector-ref st 2) (pbr-read-translated st))
+                          ((vector-ref st 2) (pbr-next st #f))
                           (else (read-unit (vector-ref st 0)))))
                      (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
                 (vector-set! st 7 (vector-ref st 6))
@@ -2811,6 +2841,13 @@
                        (vector-set! st 6 #f)
                        (vector-set! st 4 (+ 1 (vector-ref st 4)))))
                 c))
+            ;; a bulk read's: LineNumberingPushbackReader overrides read() alone,
+            ;; so it moves no column
+            (define (read1-raw)
+              (let* ((st (jhost-state self)) (pushed (vector-ref st 1)))
+                (cond ((pair? pushed) (vector-set! st 1 (cdr pushed)) (car pushed))
+                      ((vector-ref st 2) (pbr-next st #t))
+                      (else (read-unit (vector-ref st 0))))))
             (pbr-open! (jhost-state self))
             (if (null? rest)
                 (read1)
@@ -2818,13 +2855,15 @@
                 ;; first blocking and the rest only while the pushback or the
                 ;; wrapped reader has them; count, or -1 at immediate EOF.
                 (let-values (((cbuf off len) (reader-read-buf-args rest)))
-                  (reader-fill-available! cbuf off len
-                    (lambda ()
-                      (let ((u (read1)))
-                        (if (or (jolt-nil? u) (< (jnum->exact u) 0))
-                            (eof-object)
-                            (integer->char (jnum->exact u)))))
-                    (lambda () (pbr-ready? self))))))))
+                  (let ((n (reader-fill-available! cbuf off len
+                             (lambda ()
+                               (let ((u (read1-raw)))
+                                 (if (or (jolt-nil? u) (< (jnum->exact u) 0))
+                                     (eof-object)
+                                     (integer->char (jnum->exact u)))))
+                             (lambda () (pbr-ready? self)))))
+                    (when (eqv? n -1) (pbr-end-line! (jhost-state self)))
+                    n))))))
         ;; PushbackReader.ready: something pushed back, or the wrapped reader ready
         (cons "ready" pbr-ready?)
         (cons "unread"
@@ -5869,46 +5908,43 @@
       (if (member tn '("Class" "java.lang.Class"))
           (if (jclass? val) #t #f)
           'pass))))
-;; nth over the java.util List shims, like RT.nth on a java.util.List.
+;; nth over the java.util List shims and a StringBuilder, as RT.nthFrom reads
+;; them once the index is cast to an int: a CharSequence by charAt, a RandomAccess
+;; List by its own get, which refuses an index past its end in its own words.
+;; Anything else, a List that is not RandomAccess (a LinkedList, a view of one)
+;; included, is the base nth's to refuse. Whether a shim is a RandomAccess List is
+;; the kind it registered with (jutil-colls.ss), so a List shim loaded later needs
+;; nothing here.
 ;; This stays a set!-wrap of jolt-nth rather than a registered arm: unlike
 ;; jolt-count (which has a register-count-arm! registry), jolt-nth is an inline
-;; case-lambda with no nth-arm registry, so there is no arm mechanism to move
-;; this into. Converting an al-family List to a cseq here and delegating to the
-;; base jolt-nth is the only way nth reaches these shims. See the note by
-;; register-count-arm! in collections.ss — jolt-nth's migration to an arm
-;; registry is deferred until it gets its own bench guard.
-;; A StringBuilder rides the same wrap: RT.nth reads a CharSequence by charAt, and
-;; delegating its content string reuses the base nth's own bounds reporting.
+;; case-lambda with no nth-arm registry. See the note by register-count-arm! in
+;; collections.ss — jolt-nth's migration to an arm registry is deferred until it
+;; gets its own bench guard.
 (define %shim-nth jolt-nth)
-(define (shim-nth-target coll)
-  (cond ((al-family? coll) (list->cseq (al->list coll)))
-        ((sb-jhost? coll) (sb-str* coll))
-        (else coll)))
 ;; jolt's own kinds go straight to the base nth: every nth the runtime makes --
 ;; a vector called as a fn, PersistentList/create, a destructure's fallback --
-;; comes through here, and the shims' type tests (and jutil-views' on top of
-;; them) were most of its cost for a vector.
+;; comes through here, and the shims' type tests were most of its cost for a
+;; vector.
 (define-syntax shim-nth-native?
   (syntax-rules () ((_ c) (or (pvec? c) (string? c) (cseq? c) (jolt-nil? c)))))
-;; An index outside a List is List.get's refusal, which names the index and
-;; length; the seq walk's own refusal is RT.nthFrom's bare one.
-(define (al-nth coll i)
-  (let* ((ls (al->list coll)) (n (length ls)))
-    (if (and (fixnum? i) (or (fx<? i 0) (fx>=? i n)))
-        (throw-jvm 'IndexOutOfBoundsException
-                   (string-append "Index " (number->string i) " out of bounds for length " (number->string n)))
-        (%shim-nth (list->cseq ls) i))))
-;; RT.nthFrom reads a List by index only when it is RandomAccess, so a
-;; LinkedList is refused with either arity, as an ArrayDeque or a set is.
+(define (ralist? coll) (eq? (jutil-coll-kind coll) 'ralist))
+(define (ralist-idx i0) (let ((i (->idx i0))) (index-int-check! i) i))
+(define (ralist-ref coll i)
+  (if (al-family? coll)
+      (begin (al-check-index! coll i) (al-ref coll i))
+      (jolt-invoke (host-method-ref (jhost-tag coll) "get") coll (->num i))))
 (set! jolt-nth
   (case-lambda
     ((coll i) (cond ((shim-nth-native? coll) (%shim-nth coll i))
-                    ((al-family? coll)
-                     (if (al-linked? coll) (unsupported-on-type "nth" coll) (al-nth coll i)))
-                    (else (%shim-nth (shim-nth-target coll) i))))
+                    ((ralist? coll) (ralist-ref coll (ralist-idx i)))
+                    ((sb-jhost? coll) (%shim-nth (sb-str* coll) i))
+                    (else (%shim-nth coll i))))
     ((coll i d) (cond ((shim-nth-native? coll) (%shim-nth coll i d))
-                      ((and (al-family? coll) (al-linked? coll)) (unsupported-on-type "nth" coll))
-                      (else (%shim-nth (shim-nth-target coll) i d))))))
+                      ((ralist? coll)
+                       (let ((i (ralist-idx i)))
+                         (if (and (fx>=? i 0) (fx<? i (jolt-count coll))) (ralist-ref coll i) d)))
+                      ((sb-jhost? coll) (%shim-nth (sb-str* coll) i d))
+                      (else (%shim-nth coll i d))))))
 (def-var! "clojure.core" "nth" jolt-nth)
 
 ;; --- java.nio.charset ---------------------------------------------------------

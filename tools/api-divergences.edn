@@ -1,0 +1,4 @@
+{["java.lang.String" :method "format"] "java-varargs-loose-calls"
+ ["java.lang.String" :method "join"] "java-varargs-loose-calls"
+ ["java.util.Arrays" :method "asList"] "java-varargs-loose-calls"
+ ["java.nio.file.Paths" :method "get"] "java-varargs-loose-calls"}

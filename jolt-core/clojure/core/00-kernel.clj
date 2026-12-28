@@ -96,6 +96,6 @@
   (cond
     (nil? coll) #{}
     (set? coll) (with-meta coll nil)
-    ;; the reference's reduce1, which asks an IReduceInit but no protocol: a
-    ;; type extended to CollReduce alone is walked as its seq
-    :else (into #{} (jolt.host/reduce1-source coll))))
+    ;; an IReduceInit reduces itself, but no protocol is asked: a type extended
+    ;; to CollReduce alone, or an Iterable, is walked as its seq
+    :else (into #{} (jolt.host/set-source coll))))

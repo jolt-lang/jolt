@@ -930,9 +930,11 @@
 
 ;; The vector read in front of an indexed call (jolt.passes.numeric
 ;; indexed-invoke): the in-range test pvec-ref-or makes, inline, so a loop over
-;; a vector reads it with no call at all.
+;; a vector reads it with no call at all. nth's own open-coded form makes the same
+;; test and read, so what is left for the other branch is jolt-nth-rest/i (rt.ss).
 (defn- emit-vec-idx-read [callee tail? tl ich order-args]
-  (let [v (fresh-label "_c$") k (fresh-label "_k$")]
+  (let [v (fresh-label "_c$") k (fresh-label "_k$")
+        callee (if (= "jolt-nth/i" callee) "jolt-nth-rest/i" callee)]
     (order-args
      (fn [as]
        (str "(let ((" v " " (first as) ") (" k " " (second as) "))"
@@ -1455,11 +1457,13 @@
                   (emit-record-ctor s arg-nodes args)
                   (let [tail (if (empty? args) "" (str " " (str/join " " args)))]
                     ;; a per-site cache of the resolved ctor on Chez, in a pool
-                    ;; (host-static.ss host-new-site/i)
-                    (if (and (not= :gambit (session/target)) *const-pool* (var-cache?))
-                      (str "(host-new-site/i " (hoist-const-per-site "(host-new-site-make)") " "
-                           (chez-str-lit (:class node)) tail ")")
-                      (str "(host-new " (chez-str-lit (:class node)) tail ")")))))))))
+                    ;; (host-static.ss host-new-site-ctor/i). The marker sits
+                    ;; at the call: the args' own come before it.
+                    (with-site node
+                     (if (and (not= :gambit (session/target)) *const-pool* (var-cache?))
+                      (str "((host-new-site-ctor/i " (hoist-const-per-site "(host-new-site-make)") " "
+                           (chez-str-lit (:class node)) ")" tail ")")
+                      (str "(host-new " (chez-str-lit (:class node)) tail ")"))))))))))
 
 ;; if: the test is non-tail; then/else inherit the if's tail position.
 ;; do: non-last statements are non-tail; the ret inherits the do's tail position.

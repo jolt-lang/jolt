@@ -1,4 +1,4 @@
-(ns jolt.mvn-http
+(ns ^{:jolt.api/internal true} jolt.mvn-http
   "Minimal cert-verifying HTTPS GET-to-file for dependency download. A plain
   TCP socket (getaddrinfo/socket/connect) carries ciphertext; TLS runs against
   in-memory BIOs over the system OpenSSL via jolt.ffi, so no raw fd reaches

@@ -22,9 +22,9 @@
 ;;   - an instance method it adds to a tag some other file owns: dispatch-miss
 ;;     (records-dispatch.ss), the end of every method dispatch;
 ;;   - a var it defines (jolt.host/json-parse-string): rt.ss var-table-miss!,
-;;     which every lookup or intern of a var with no cell takes, and which
-;;     ns-cells-list asks for every listing of the var's namespace (refer,
-;;     ns-publics).
+;;     which every lookup or intern of a var with no cell or only an unbound
+;;     declaration takes, and which ns-cells-list asks for every listing of the
+;;     var's namespace (refer, ns-publics).
 ;;
 ;; Its class-hierarchy rows (jch-register-supers!) are registered where the
 ;; (lazy-load …) form stands, so instance?, isa?, ancestors and Class/forName see
@@ -123,7 +123,12 @@
   (when (and (fx> (hashtable-size lazy-shim-var-tbl) 0) (not lazy-shims-var-hooked?))
     (set! lazy-shims-var-hooked? #t)
     (add-var-table-miss-hook!
-      (lambda (ns k) (if k (lazy-shims-var! k) (begin (lazy-shims-ns! ns) #f))))))
+      (lambda (ns k)
+        (and (var-table-lazy-shim-autoload?)
+             (if k (lazy-shims-var! k) (begin (lazy-shims-ns! ns) #f)))))
+    (add-var-table-unbound-miss-hook!
+      (lambda (ns k)
+        (and (var-table-lazy-shim-autoload?) k (lazy-shims-var! k))))))
 ;; "ns/name" -> "ns": a namespace name has no slash, a var name may ("clojure.core//")
 (define (lazy-shim-var-ns k)
   (let loop ((i 0))

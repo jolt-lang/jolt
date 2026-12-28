@@ -401,6 +401,53 @@
      ["stack_trace_test$here" "stack_trace_test$reads_in_finally"]
      "a finally callback keeps the enclosing fn's frame")
 
+;; --- lines of a constructor call, and fns made outside a def ---------------------
+;; A throwable is captured where it is constructed, so (Exception. "x") carries its
+;; line as a call does.
+(defn- top-line [f]
+  (let [e (try (f) (catch Throwable x x))
+        s (first (filter #(str/starts-with? (.getClassName %) "stack_trace_test$") (.getStackTrace e)))]
+    (when s [(str/replace (nN (.getClassName s)) #"\$eval\d+" "\\$evalN") (.getFileName s) (.getLineNumber s)])))
+(defn- line-of [v] (:line (meta v)))
+(defn- ctor-dot []
+  (count "")
+  (throw (Exception. "x")))
+(defn- ctor-new []
+  (count "")
+  (throw (new IllegalStateException "x")))
+(defn- ctor-multi-line-args []
+  (throw (Exception.
+           (str "a"
+                (count "b")))))
+(defn- ctor-in-fn []
+  (top-line (fn []
+              (throw (Exception. "x")))))
+(ok= (top-line ctor-dot) ["stack_trace_test$ctor_dot" "stack-trace-test.clj" (+ 2 (line-of #'ctor-dot))]
+     "(Class. x) has its own line")
+(ok= (top-line ctor-new) ["stack_trace_test$ctor_new" "stack-trace-test.clj" (+ 2 (line-of #'ctor-new))]
+     "(new Class x) has its own line")
+(ok= (top-line ctor-multi-line-args)
+     ["stack_trace_test$ctor_multi_line_args" "stack-trace-test.clj" (inc (line-of #'ctor-multi-line-args))]
+     "...and not that of its last argument")
+(ok= (ctor-in-fn)
+     ["stack_trace_test$ctor_in_fn$fn__N" "stack-trace-test.clj" (+ 2 (line-of #'ctor-in-fn))]
+     "a constructor in an anonymous fn has a line")
+
+(def ^:private before-top nil)
+(let [here-line (line-of #'before-top)]
+  (ok= (top-line (fn [] (throw (Exception. "x"))))
+       ["stack_trace_test$evalN$fn__N" "stack-trace-test.clj" (+ 2 here-line)]
+       "a fn made at top level has a frame")
+  (ok= (top-line (fn [] (inc (Integer/parseInt "zz"))))
+       ["stack_trace_test$evalN$fn__N" "stack-trace-test.clj" (+ 5 here-line)]
+       "...when a host call in it throws")
+  (ok= (top-line (fn named [] (throw (ex-info "x" {}))))
+       ["stack_trace_test$evalN$named__N" "stack-trace-test.clj" (+ 8 here-line)]
+       "...and when it has a name"))
+(defmulti ^:private mm identity)
+(defmethod mm :a [_] (throw (Exception. "x")))
+(ok= (nth (top-line #(mm :a)) 2) (inc (line-of #'mm)) "a defmethod's body has its line")
+
 (let [n @passes f @fails]
   (doseq [m f] (println "stack-trace FAIL " m))
   (println "STACK-TRACE-RESULT pass" n "fail" (count f))

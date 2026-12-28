@@ -733,7 +733,7 @@
   (cond ((na-ref-kind? kind) #t)
         ((eq? kind 'char) (char? v))
         ((eq? kind 'boolean) (boolean? v))
-        (else (number? v))))
+        (else (na-number? v))))
 
 ;; The seq form. Filled by na-fill, as the (T-array coll) constructor is, so byte
 ;; narrowing, the choice of backing and the boxing fallback are decided in one place.
@@ -748,7 +748,7 @@
 
 ;; (T-array size) | (T-array size init) | (T-array seq)
 (define (na-num-array a rest init kind)
-  (if (number? a)
+  (if (na-number? a)
       (if (and (pair? rest) (not (na-scalar-init? kind (car rest))))
           (make-jolt-array (na-init-prefix-backing (na-size a) kind (car rest) init) kind)
           (make-jolt-array (na-make-backing (na-size a) kind (if (pair? rest) (car rest) init)) kind))
@@ -902,7 +902,7 @@
     ;; The 1-arg case is unchanged and still bottoms out in (make-string n #\nul)
     ;; — na-make-backing's char arm — so the flat, untraced backing described
     ;; above is what it still allocates.
-    ((number? a) (na-num-array a rest #\nul 'char))
+    ((na-number? a) (na-num-array a rest #\nul 'char))
     ;; (char-array coll) casts each element to Character. A surrogate unit (a
     ;; jsurr) is a char[] element on the JVM but no Chez char, so an array
     ;; holding one takes the boxed backing, as ja-set! promotes to for the same
@@ -926,7 +926,7 @@
     ;; jolt-6g1 (byte-array 3 [1 2]) died in na-byte-of trying to narrow the vector
     ;; itself to a byte, where the JVM answers [1 2 0]. An out-of-range scalar
     ;; still narrows exactly as before (na-make-backing's byte arm).
-    ((number? a) (na-num-array a rest 0 'byte))
+    ((na-number? a) (na-num-array a rest 0 'byte))
     ((bytevector? a) (na-bv->bytearray a))
     ((string? a) (na-bv->bytearray (string->utf8 a)))
     (else (na-from-seq a 'byte))))
@@ -941,8 +941,8 @@
 ;; outer kind is the inner array's class, so (make-array String 2 3) is a
 ;; String[][] of two String[3]s.
 (define (na-make-array a . rest)
-  (when (and (number? a) (pair? rest)) (jolt-cast-throw a "java.lang.Class"))
-  (let* ((typed? (not (number? a)))
+  (when (and (na-number? a) (pair? rest)) (jolt-cast-throw a "java.lang.Class"))
+  (let* ((typed? (not (na-number? a)))
          (kind (if typed? (na-type-kind a) 'object))
          (dims (if typed? rest (list a))))
     (let build ((kind kind) (dims dims))
@@ -1012,9 +1012,9 @@
 ;; An Object[] (any reference array) is its own to-array, as RT.toArray hands
 ;; one back uncopied; anything else is copied into a fresh Object[].
 (define (na-to-array coll)
-  (if (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll)))
-      coll
-      (begin (check-to-array coll) (na-from-seq coll 'object))))
+  (cond ((and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll))) coll)
+        ((type->array-list coll) => (lambda (xs) (make-jolt-array (list->vector xs) 'object)))
+        (else (check-to-array coll) (na-from-seq coll 'object))))
 ;; vec copies from this backing, sort and sort-by write back to it.
 (set! ref-array-backing
   (lambda (coll)
@@ -1205,11 +1205,12 @@
 ;; contains? on an array, as on a string: a Number key by intValue (RT.contains).
 (register-contains-arm! jolt-array?
   (lambda (c k)
-    (if (number? k)
-        (let ((j (num-key-index k))) (and (fx>=? j 0) (fx<? j (ja-len c))))
-        (throw-jvm 'IllegalArgumentException
-                   (string-append "contains? not supported on type: "
-                                  (guard (e (#t "?")) (jolt-class-label c)))))))
+    (let ((j (num-key-index k)))
+      (if j
+          (and (fx>=? j 0) (fx<? j (ja-len c)))
+          (throw-jvm 'IllegalArgumentException
+                     (string-append "contains? not supported on type: "
+                                    (guard (e (#t "?")) (jolt-class-label c))))))))
 ;; aset (overlay) writes through jolt.host/ref-put! — mutate the slot, return arr.
 ;; count/nth/seq/get above are NATIVE-OPS (inlined at call sites), so aget/alength/
 ;; array-seq/vec already use the set!-extended globals; ref-put! is a host var
