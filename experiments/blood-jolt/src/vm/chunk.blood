@@ -1,0 +1,82 @@
+namespace jolt.vm.chunk
+
+// These operations are pure on fixnums. Returning nil for any unsupported
+// input restarts the chunk in the regular callback loop, including promotion,
+// type errors and effects. Neither this helper nor its caller forces the tail.
+priv fn unary(hid: u32, x: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if !x.is_fixnum() { return jolt.vm.value.JVal.nil() }
+    let v = x.as_fixnum()
+    match hid {
+        jolt.vm.eval.HFN_CORE_INC => if v != jolt.vm.value.FIXNUM_MAX { jolt.vm.value.JVal.fixnum(v + 1) } else { jolt.vm.value.JVal.nil() }
+        jolt.vm.eval.HFN_CORE_DEC => if v != jolt.vm.value.FIXNUM_MIN { jolt.vm.value.JVal.fixnum(v - 1) } else { jolt.vm.value.JVal.nil() }
+        jolt.vm.eval.HFN_CORE_POS_Q => jolt.vm.value.JVal.bool_val(v > 0)
+        jolt.vm.eval.HFN_CORE_NEG_Q => jolt.vm.value.JVal.bool_val(v < 0)
+        jolt.vm.eval.HFN_CORE_ZERO_Q => jolt.vm.value.JVal.bool_val(v == 0)
+        jolt.vm.eval.HFN_CORE_EVEN_Q => jolt.vm.value.JVal.bool_val((v & 1) == 0)
+        jolt.vm.eval.HFN_CORE_ODD_Q => jolt.vm.value.JVal.bool_val((v & 1) != 0)
+        _ => jolt.vm.value.JVal.nil()
+    }
+}
+
+priv fn append(mut out: Vec<jolt.vm.value.JVal>, hid: u32, filter: bool, x: jolt.vm.value.JVal) -> bool {
+    let y = unary(hid, x)
+    if y.is_nil() { return false }
+    if !filter { out.push(y) }
+    else if jolt.vm.value.is_truthy(y) { out.push(x) }
+    true
+}
+
+pub fn try_transform(
+    mut heap: jolt.vm.heap.Heap,
+    f: jolt.vm.value.JVal, input: jolt.vm.value.JVal, filter: bool
+) -> Option<Vec<jolt.vm.value.JVal>> {
+    if !f.is_host_fn() || !input.is_obj() { return .None }
+    let hid = f.as_host_fn_id()
+    match hid {
+        jolt.vm.eval.HFN_CORE_INC | jolt.vm.eval.HFN_CORE_DEC
+        | jolt.vm.eval.HFN_CORE_POS_Q | jolt.vm.eval.HFN_CORE_NEG_Q | jolt.vm.eval.HFN_CORE_ZERO_Q
+        | jolt.vm.eval.HFN_CORE_EVEN_Q | jolt.vm.eval.HFN_CORE_ODD_Q => ()
+        _ => return .None
+    }
+    let u = input.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    match heap.objs[u].obj {
+        .LongRange { cur, end, step, .. } => {
+            // Match the regular LongRange loop's signed count and leave
+            // any out-of-fixnum arithmetic to its normal numeric slow path.
+            let count = jolt.vm.ops.range_long_count(cur, end, step)
+            if count.to_i64() <= 0 { return .None }
+            let n = std.num.min(count, 32u64)
+            if !jolt.vm.value.fits_fixnum(step) || !jolt.vm.value.fits_fixnum(cur)
+                || !jolt.vm.value.fits_fixnum(cur + (n - 1).to_i64() * step) { return .None }
+            let out = jolt.vm.heap.take_jval_vec(mut heap, n)
+            let v = cur
+            for _ in 0..n {
+                if !append(mut out, hid, filter, jolt.vm.value.JVal.fixnum(v)) { return .None }
+                v += step
+            }
+            .Some(move out)
+        }
+        .ChunkedSeq { chunk, offset, .. } => {
+            let start = offset.to_u64()
+            if start >= chunk.len() || chunk.len() - start > 32 { return .None }
+            let out = jolt.vm.heap.take_jval_vec(mut heap, chunk.len() - start)
+            for i in start..chunk.len() {
+                if !append(mut out, hid, filter, chunk[i]) { return .None }
+            }
+            .Some(move out)
+        }
+        .VecSeq { vec_val, idx, end, rev, .. } => {
+            if rev || idx >= end { return .None }
+            let n = std.num.min((end - idx).to_u64(), 32u64)
+            let out = jolt.vm.heap.take_jval_vec(mut heap, n)
+            let .Some(xs) = jolt.vm.ops.vec_chunk(heap, vec_val, idx) else { return .None }
+            if xs.len() < n { return .None }
+            for i in 0..n {
+                if !append(mut out, hid, filter, xs[i]) { return .None }
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}

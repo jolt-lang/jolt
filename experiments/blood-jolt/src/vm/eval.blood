@@ -233,6 +233,7 @@ pub const HFN_CORE_MUL_PROMOTE: u32 = 213
 pub const HFN_RT_ATOM_RESET_FAST: u32 = 214
 pub const HFN_RT_ATOM_CAS_FAST: u32 = 215
 pub const HFN_ST_TRY_FOLD: u32 = 216
+pub const HFN_ST_TRY_CHUNK: u32 = 219
 
 pub const LAZY_FORCE_PROTO_ID: u32 = 4u32
 pub const DELAY_FORCE_PROTO_ID: u32 = 5u32
@@ -845,6 +846,7 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_RT_ATOM_RESET_FAST, "__rt/atom-reset-fast")
     reg_builtin_host(mut vm, HFN_RT_ATOM_CAS_FAST, "__rt/atom-cas-fast")
     reg_builtin_host(mut vm, HFN_ST_TRY_FOLD, "__st/try-fold")
+    reg_builtin_host(mut vm, HFN_ST_TRY_CHUNK, "__st/try-chunk")
     move vm
 }
 
@@ -5894,6 +5896,11 @@ priv fn fast_eval_small(
                 }
             }
             .Some(.Ok(jolt.vm.value.JVal.fixnum(-1)))
+        }
+        HFN_ST_TRY_CHUNK => {
+            if argc != 3 { return .Some(.Ok(nil_v)) }
+            let .Some(items) = jolt.vm.chunk.try_transform(mut vm.heap, a0, a1, a2.is_true()) else { return .Some(.Ok(nil_v)) }
+            .Some(.Ok(jolt.vm.ops.vec_from_owned(mut vm.heap, move items)))
         }
         HFN_ST_TRY_FOLD => {
             if argc != 4 { return .Some(.Ok(nil_v)) }

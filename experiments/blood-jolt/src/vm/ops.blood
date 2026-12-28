@@ -5396,6 +5396,26 @@ pub fn vec_from_slice(mut heap: jolt.vm.heap.Heap, items: [jolt.vm.value.JVal]) 
     vec_from_slice_with_meta(mut heap, items, jolt.vm.value.JVal.nil())
 }
 
+pub fn vec_from_owned(mut heap: jolt.vm.heap.Heap, move items: Vec<jolt.vm.value.JVal>) -> jolt.vm.value.JVal {
+    if items.is_empty() {
+        return heap.empty_vec_val
+    }
+    if items.len() <= 32u64 {
+        let cnt = items.len().to_u32()
+        return jolt.vm.heap.alloc_obj(mut heap, .Vector {
+            count: cnt
+            shift: 5u8
+            root: jolt.vm.value.NO_ID
+            tail: move items
+            meta: jolt.vm.value.JVal.nil()
+            hash_cache: 0
+            has_hash: false
+        })
+    }
+    vec_from_slice(mut heap, items)
+}
+
+@overflow(wrap)
 pub fn vec_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
     if !v.is_obj() {
         return 0

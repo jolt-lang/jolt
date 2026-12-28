@@ -3274,6 +3274,44 @@ test "jolt_rt_core_chunked_seqs_and_lazy_pipeline" {
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
 
+test "jolt_rt_core_lazy_chunk_primitive_boundaries_and_fallback" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+    let src = """
+    (let [seen (atom [])
+          source (map (fn [x] (swap! seen conj x) x) (range 70))
+          mapped (map inc source)
+          picked (filter even? mapped)
+          before (count @seen)
+          head (first picked)
+          after (count @seen)
+          same-head (first mapped)
+          early (reduce (fn [_ x] (reduced x)) nil picked)
+          still (count @seen)
+          next-head (first (chunk-rest (seq picked)))
+          after-next (count @seen)
+          all (vec picked)]
+      [before head after same-head early still next-head after-next (count all) (count @seen)
+       (vec (filter zero? (range -70 30)))
+       (vec (filter neg? (range 70)))
+       (vec (filter pos? (range 5 -70 -2)))
+       (vec (map dec (rest (seq (map inc (range 6))))))
+       (vec (map odd? (range 5)))
+       (vec (map inc (seq [1 2.5 3])))
+       (vec (map inc (range 140737488355326 140737488355328)))
+       (vec (map dec (range -140737488355328 -140737488355326)))
+       (vec (with-redefs [inc dec] (map inc (range 3))))
+       (vec (with-redefs [odd? even?] (filter odd? (range 6))))])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[0 2 32 1 2 32 34 64 35 70 [0] [] [5 3 1] [1 2 3 4 5] [false true false true false] [2 3.5 4] [140737488355327 140737488355328] [-140737488355329 -140737488355328] [-1 0 1] [0 2 4]]"
+    )
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
 test "jolt_rt_core_atom_fast_paths_arities_validators_watches_and_cas_retry" {
     let (vm, rt) = boot_vm()
     let rm = jolt.vm.heap.root_mark(vm.heap)
