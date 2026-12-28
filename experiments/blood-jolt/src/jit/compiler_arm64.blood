@@ -1500,19 +1500,19 @@ priv fn emit_sp_load_obj_meta(
     let _ = a.cbz_label(scratch_x, miss_lbl)
 }
 
-// X3/X4 carry the first two values. The cell stub preserves X5 for the third.
+// X3/X4 carry the first two values. Pass any third word in X0.
 priv fn emit_sp_stage_cell(
     mut a: jolt.jit.arm64_asm.AsmBuf, header: u64, dst: u16, slow_lbl: u64, resume_lbl: u64
 ) {
+    if jolt.jit.cells.uses_third_word(header) {
+        a.mov_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X5)
+    } else {
+        a.mov_imm64(jolt.jit.arm64_asm.X0, 0)
+    }
     a.mov_imm64(jolt.jit.arm64_asm.X9, header)
     a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_STUB_ADDR))
     a.blr_reg(jolt.jit.arm64_asm.X16)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X0, slow_lbl)
-    if jolt.jit.cells.uses_third_word(header) {
-        a.mov_w_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X4)
-        a.add_reg_lsl(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_OBJ_FAST, jolt.jit.arm64_asm.X10, 5)
-        a.str_x_imm(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.X10, 24)
-    }
     emit_store_reg(mut a, jolt.jit.arm64_asm.X4, dst, jolt.jit.arm64_asm.X15)
     emit_sub_steps(mut a, 1)
     let _ = a.b_label(resume_lbl)
@@ -1640,7 +1640,7 @@ priv fn is_sp_host1_inlined(hid: u32) -> bool {
     hid == 80u32 || hid == 81u32 || hid == 85u32 || hid == 86u32 || hid == 87u32 || hid == 88u32
         || hid == 89u32 || hid == 90u32 || hid == 98u32 || hid == 100u32
         || (hid >= 109u32 && hid <= 113u32)
-        || (hid >= 122u32 && hid <= 131u32) || hid == 133u32
+        || hid == jolt.vm.eval.HFN_ST_RANGE || (hid >= 122u32 && hid <= 131u32) || hid == 133u32
         || hid == 144u32 || hid == 145u32 || hid == 151u32
         || (hid >= 160u32 && hid <= 176u32) || hid == 180u32
         || hid == 186u32 || hid == 187u32 || hid == 188u32
@@ -1762,6 +1762,7 @@ priv fn emit_sp_views_and_advance(
     a.ldr_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 16)
     a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.cells.ENTRY_TAIL_META)
     a.bind_label(stage_view)
+    a.mov_imm64(jolt.jit.arm64_asm.X0, 0)
     a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_STUB_ADDR))
     a.br_reg(jolt.jit.arm64_asm.X16)
 
@@ -1805,6 +1806,14 @@ priv fn emit_sp_views_and_advance(
 
 const SP_SEQ_PRESENCE: u16 = 4
 
+// A positive fixnum count and step 1 give a lossless three-word
+// LongRange. The tail call returns directly to the invoking stub.
+priv fn emit_sp_stage_range(mut a: jolt.jit.arm64_asm.AsmBuf) {
+    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.cells.RANGE_META)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_STUB_ADDR))
+    a.br_reg(jolt.jit.arm64_asm.X16)
+}
+
 /// Pinned leaf stub: `X9 = skind (0=seq, 1=first, 2=rest, 3=next, 4=presence)`, `X3 = src`.
 /// Returns `X0 = 1, X4 = result` on hit; `X0 = 0` on miss.
 /// Preserves `X1, X2, X11, X12, X19..X26, X18, SP`.
@@ -1824,6 +1833,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let seq_advance = a.new_label()
     let vec_view = a.new_label()
     let vec_tail = a.new_label()
+    let range_tail = a.new_label()
 
     // Handle nil directly.
     a.mov_imm64(jolt.jit.arm64_asm.X15, jolt.jit.host.JVAL_NIL)
@@ -1985,7 +1995,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.sbfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 0, 48)
     a.cmp_imm(jolt.jit.arm64_asm.X15, 1u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, hit_empty_list)
-    let _ = a.b_label(miss_lbl)
+    let _ = a.b_label(range_tail)
     a.bind_label(rest_load)
     a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 16)
     a.mov_imm64(jolt.jit.arm64_asm.X15, jolt.jit.host.JVAL_NIL)
@@ -2027,7 +2037,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.sbfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 0, 48)
     a.cmp_imm(jolt.jit.arm64_asm.X15, 1u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LE, hit_nil)
-    let _ = a.b_label(miss_lbl)
+    let _ = a.b_label(range_tail)
     a.bind_label(next_chk_list)
     a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
     a.cmp_imm(jolt.jit.arm64_asm.X15, 1u16)
@@ -2074,6 +2084,19 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.cmp_reg(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_nil)
     let _ = a.b_label(hit_lbl)
+
+    a.bind_label(range_tail)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X14, 16)
+    a.mov_imm64(jolt.jit.arm64_asm.X15, jolt.jit.host.JVAL_FIXNUM_PREFIX | 1)
+    a.cmp_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X15)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss_lbl)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 8)
+    a.emit_unbox_fixnum(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3)
+    a.add_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, 1)
+    a.emit_box_fixnum_checked(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X15, miss_lbl)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X14, 24)
+    a.sub_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0, 1)
+    emit_sp_stage_range(mut a)
 
     emit_sp_views_and_advance(mut a, entry_view, entry_tail, seq_ret_self, seq_advance, vec_view, vec_tail,
         hit_nil, hit_empty_list, hit_lbl, miss_lbl)
@@ -2801,6 +2824,7 @@ pub fn emit_sparkplug_host1_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let l_lazy_unwrap = a.new_label()
     let l_lazy_thunk = a.new_label()
     let l_seq_cls = a.new_label()
+    let l_range = a.new_label()
     let l_rng_start = a.new_label()
     let l_rng_step = a.new_label()
     let l_rng_cnt = a.new_label()
@@ -2889,6 +2913,8 @@ pub fn emit_sparkplug_host1_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_pop)
     a.cmp_imm(jolt.jit.arm64_asm.X9, 113u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_empty)
+    a.cmp_imm(jolt.jit.arm64_asm.X9, jolt.vm.eval.HFN_ST_RANGE.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_range)
     let _ = a.b_label(miss_lbl)
     a.bind_label(ge_122)
     a.cmp_imm(jolt.jit.arm64_asm.X9, 128u16)
@@ -2978,6 +3004,20 @@ pub fn emit_sparkplug_host1_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.cmp_imm(jolt.jit.arm64_asm.X9, 188u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, l_int)
     let _ = a.b_label(miss_lbl)
+
+    a.bind_label(l_range)
+    a.emit_check_fixnum(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X15, miss_lbl)
+    a.emit_unbox_fixnum(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X3)
+    let nonempty_range = a.new_label()
+    a.cmp_imm(jolt.jit.arm64_asm.X15, 0)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_GT, nonempty_range)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_EMPTY_LIST_WORD))
+    let _ = a.b_label(hit_lbl)
+    a.bind_label(nonempty_range)
+    a.mov_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X3)
+    a.mov_imm64(jolt.jit.arm64_asm.X3, jolt.jit.host.JVAL_FIXNUM_PREFIX)
+    a.mov_imm64(jolt.jit.arm64_asm.X4, jolt.jit.host.JVAL_FIXNUM_PREFIX | 1)
+    emit_sp_stage_range(mut a)
 
     a.bind_label(l_peek)
     emit_sp_load_obj_meta(mut a, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, miss_lbl)
@@ -3432,8 +3472,8 @@ pub fn emit_sparkplug_host2_stub(mut a: jolt.jit.arm64_asm.AsmBuf) -> u64 {
 
     a.bind_label(l_cons)
     a.movz(jolt.jit.arm64_asm.X9, (SP_OBJ_CONS | (SP_OF_FLAG_VALID << 8u64)).to_u16(), 0)
-    // Shared entry for immutable cells. X9 is the mirror header and
-    // X3/X4 carry the two payload words.
+    a.mov_imm64(jolt.jit.arm64_asm.X0, 0)
+    // X9 is the mirror header. X3, X4 and X0 are the payload words.
     let cell_off = a.len()
     a.ldr_w_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_NEXT))
     a.ldr_w_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_NEXT) + 4)
@@ -3443,7 +3483,7 @@ pub fn emit_sparkplug_host2_stub(mut a: jolt.jit.arm64_asm.AsmBuf) -> u64 {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, miss_lbl)
     a.add_reg_lsl(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.REG_OBJ_FAST, jolt.jit.arm64_asm.X10, 5)
     a.stp_x_off(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 0)
-    a.stp_x_off(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.XZR, jolt.jit.arm64_asm.X14, 16)
+    a.stp_x_off(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X14, 16)
     // At the end of the reserved span, switch to the escape window.
     a.sub_imm_lsl12(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X13, (jolt.jit.cells.WINDOW >> 12).to_u16())
     a.add_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X10, 1)

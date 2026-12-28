@@ -6481,6 +6481,44 @@ test "jolt_jit_persistent_queue_shared_and_advanced_tails" {
     }
 }
 
+test "jolt_jit_range_creation_and_advance_preserve_the_exclusive_end" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !(jolt.jit.host.detect_target().arch is .Arm64) { return }
+            for n in [-1i64, 0, 1, 12, 13, 30, jolt.vm.value.FIXNUM_MAX] {
+                let vm = jolt.vm.eval.Vm.new()
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("range-walk", "test", 3)
+                pb.add_arity(1, false)
+                pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0)
+                pb.emit_call_host(1, jolt.vm.eval.HFN_ST_RANGE, 1)
+                // Both the range and a suffix can reach the overflow area.
+                if n > 1 {
+                    for _ in 0..6 {
+                        pb.emit_abc(jolt.vm.bytecode.OP_REST, 1, 1, 0)
+                        pb.emit_abc(jolt.vm.bytecode.OP_NEXT, 1, 1, 0)
+                    }
+                }
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [jolt.vm.value.JVal.fixnum(n)], 10000, 1)
+                let .Ok(out) = res else { assert false; return }
+                assert yields == 0
+                if n < 1 {
+                    assert out == vm.heap.empty_list_val
+                } else if n == 12 {
+                    assert out.is_nil()
+                } else {
+                    let .LongRange { cur, end, step, meta } = vm.heap.objs[out.as_obj_id().to_u64()].obj else {
+                        assert false; return
+                    }
+                    assert cur == (if n == 1 { 0 } else { 12 }) && end == n && step == 1 && meta.is_nil()
+                }
+            }
+        }
+    }
+}
+
 test "jolt_jit_vecseq_small_vector_staged_forks_survive_collection" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

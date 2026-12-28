@@ -63,6 +63,9 @@ pub const ENTRY_VIEW_META: u64 = BACKED_VIEW_TAG | (2u64 << 32)
 pub const ENTRY_TAIL_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
     | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8) | (1u64 << 32)
 
+pub const RANGE_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_RANGE
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
+
 pub const LAZY_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED
     | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
 
@@ -79,7 +82,8 @@ pub fn closure_meta(pid: u32, count: u16) -> u64 {
 }
 
 pub fn uses_third_word(header: u64) -> bool {
-    (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE && (header >> 16).to_u16() == 3
+    (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_RANGE
+        || ((header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE && (header >> 16).to_u16() == 3)
 }
 
 // Capture descriptors are stable only for immutable prototypes. Keep
@@ -117,6 +121,16 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64, z: u6
         let end = idx + (header >> 32).to_u32()
         return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .VecSeq {
             vec_val: b, idx, end, rev: false, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if header == RANGE_META {
+        // Only a unit step lets us reconstruct the exact exclusive end
+        // from the mirrored count. The sum of two fixnums fits in i64.
+        let count = jolt.vm.value.JVal { word: z }.as_fixnum()
+        assert b == jolt.vm.value.JVal.fixnum(1) && count > 0
+        let cur = a.as_fixnum()
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .LongRange {
+            cur, end: cur + count, step: 1, meta: jolt.vm.value.JVal.nil()
         })
     }
     if header == LAZY_META {
