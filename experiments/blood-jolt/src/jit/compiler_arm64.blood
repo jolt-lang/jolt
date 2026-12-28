@@ -1299,6 +1299,8 @@ pub const SP_OF_FLAG_FIELDS_INLINE: u64 = 8u64
 pub const SP_OF_FLAG_FIELDS_POOLED: u64 = 16u64
 pub const SP_OF_FLAG_MAP_FLAT: u64 = 8u64
 pub const SP_OF_FLAG_VEC_STD_TRIE: u64 = 8u64
+pub const SP_OF_FLAG_PLAIN_ATOM: u64 = 2u64
+pub const SP_PLAIN_ATOM_META: u64 = SP_OBJ_ATOM | ((SP_OF_FLAG_VALID | SP_OF_FLAG_PLAIN_ATOM) << 8u64)
 pub const SP_FIELD_IC_WORDS: u64 = 2u64
 pub const SP_KW_IC_WORDS: u64 = 4u64
 pub const SP_PROTO_IC_WORDS: u64 = 8u64
@@ -4962,7 +4964,36 @@ pub fn compile_sparkplug_arm64_full(
                 let slow_lbl = a.new_label()
                 let resume_lbl = a.new_label()
                 let sp_ic_op_b: u16 = 0u16
-                if argc == 1u16 && is_sp_host1_inlined(host_fn_id) {
+                let cas = argc == 3 && host_fn_id == jolt.vm.eval.HFN_RT_ATOM_CAS_FAST
+                if cas || (argc == 2 && host_fn_id == jolt.vm.eval.HFN_RT_ATOM_RESET_FAST) {
+                    // One pending atom per uninterrupted native run. A second
+                    // target, failed CAS or callback must go through the VM.
+                    emit_load_reg(mut a, jolt.jit.arm64_asm.X1, base_reg + 1, jolt.jit.arm64_asm.X15)
+                    emit_sp_load_obj_meta(mut a, jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, slow_lbl)
+                    a.cmp_imm(jolt.jit.arm64_asm.X13, SP_PLAIN_ATOM_META.to_u16())
+                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, slow_lbl)
+                    a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PENDING_ATOM))
+                    let ready = a.new_label()
+                    let _ = a.cbz_label(jolt.jit.arm64_asm.X9, ready)
+                    a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X1)
+                    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, slow_lbl)
+                    a.bind_label(ready)
+                    if cas {
+                        a.ldr_x_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X14, 8)
+                        emit_load_reg(mut a, jolt.jit.arm64_asm.X2, base_reg + 2, jolt.jit.arm64_asm.X15)
+                        a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X2)
+                        let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, slow_lbl)
+                    }
+                    emit_sp_check_steps_before_helper(mut a, mut stubs, pc, off)
+                    emit_load_reg(mut a, jolt.jit.arm64_asm.X2, base_reg + argc, jolt.jit.arm64_asm.X15)
+                    a.str_x_imm(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X14, 8)
+                    a.str_x_imm(jolt.jit.arm64_asm.X1, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_PENDING_ATOM))
+                    a.mov_imm64(jolt.jit.arm64_asm.X4, if cas { jolt.vm.value.JVal.fixnum(1).word } else { jolt.jit.host.JVAL_TRUE })
+                    emit_store_reg(mut a, jolt.jit.arm64_asm.X4, base_reg, jolt.jit.arm64_asm.X15)
+                    emit_sub_steps(mut a, 1)
+                    let _ = a.b_label(resume_lbl)
+                    a.bind_label(slow_lbl)
+                } else if argc == 1u16 && is_sp_host1_inlined(host_fn_id) {
                     emit_load_reg(mut a, jolt.jit.arm64_asm.X3, (base_reg.to_u64() + 1u64).to_u16(), jolt.jit.arm64_asm.X15)
                     a.mov_imm64(jolt.jit.arm64_asm.X9, host_fn_id.to_u64())
                     a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_HOST1_STUB_ADDR))

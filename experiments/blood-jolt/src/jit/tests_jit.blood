@@ -6492,7 +6492,8 @@ priv fn run_sparkplug_test_vm_with_host(
 }
 
 test "jolt_jit_wave2b_ctx_layout_and_flags" {
-    assert jolt.jit.host.CTX_SLOT_COUNT == 195u64
+    assert jolt.jit.host.CTX_SLOT_COUNT == 196u64
+    assert jolt.jit.host.CTX_PENDING_ATOM == 195u64
     assert jolt.jit.host.CTX_MAP_POOL_PTR == 43u64
     assert jolt.jit.host.CTX_MAP_POOL_LEN == 44u64
     assert jolt.jit.host.CTX_FIELD_IC_PTR == 45u64
@@ -8366,6 +8367,45 @@ test "jolt_jit_sparkplug_atom_stores_check_expected_and_preserve_options" {
                 let .Atom { val, meta: m, validator: v, watches: w } = vm.heap.objs[a.as_obj_id().to_u64()].obj else { assert false; return }
                 assert val.word == (if mode == 0 { jolt.vm.value.JVal.fixnum(9).word } else { one.word })
                 assert m.word == meta.word && v.word == validator.word && w.word == watches.word
+            }
+        }
+    }
+}
+
+test "jolt_jit_sparkplug_atom_stores_visible_to_aliases_and_across_exits" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let arch = jolt.jit.host.detect_target().arch
+            if !(arch is .Arm64 || arch is .X86_64) { return }
+            for quantum in [3u64, 1000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let nil_v = jolt.vm.value.JVal.nil()
+                let a = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: nil_v, meta: nil_v, validator: nil_v, watches: nil_v })
+                let b = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: nil_v, meta: nil_v, validator: nil_v, watches: nil_v })
+                // r1 and r4 alias. Reset and CAS the same atom, then switch
+                // targets to force publication before resuming the caller.
+                let code: Vec<u32> = [
+                    jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 2, 7),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0, jolt.vm.eval.HFN_RT_ATOM_RESET_FAST.to_u8(), 2),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 2, 4, 0),
+                    jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 3, 9),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0, jolt.vm.eval.HFN_RT_ATOM_CAS_FAST.to_u8(), 3),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 6, 4, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 4, jolt.vm.eval.HFN_RT_ATOM_RESET_FAST.to_u8(), 2),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 0, 5, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                ]
+                let proto = make_proto("reset-and-cas", 6, 7, code, [])
+                proto.call_count = 5
+                let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [nil_v, a, nil_v, nil_v, a, b], quantum, 1)
+                let .Ok(value) = res else { assert false; return }
+                assert value.word == jolt.vm.value.JVal.fixnum(9).word
+                for atm in [a, b] {
+                    let .Atom { val, .. } = vm.heap.objs[atm.as_obj_id().to_u64()].obj else { assert false; return }
+                    assert val.word == value.word
+                }
+                if quantum == 1000 { assert yields == 1 }
             }
         }
     }

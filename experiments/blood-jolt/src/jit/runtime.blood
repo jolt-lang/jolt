@@ -5706,6 +5706,11 @@ priv fn write_proto_ic_slot(
     }
 }
 
+priv fn sp_atom_meta(validator: jolt.vm.value.JVal, watches: jolt.vm.value.JVal) -> u64 {
+    if validator.is_nil() && watches.is_nil() { return jolt.jit.compiler_arm64.SP_PLAIN_ATOM_META }
+    jolt.jit.compiler_arm64.SP_OBJ_ATOM | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+}
+
 @overflow(wrap)
 priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid: u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if oid >= engine.obj_fast_len || oid >= heap.objs.len() {
@@ -5869,9 +5874,8 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
             w1 = val.word
             write_w = 1u8
         }
-        .Atom { val, .. } => {
-            meta = jolt.jit.compiler_arm64.SP_OBJ_ATOM
-                | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64)
+        .Atom { val, validator, watches, .. } => {
+            meta = sp_atom_meta(validator, watches)
             w1 = val.word
             write_w = 1u8
         }
@@ -8586,7 +8590,7 @@ priv fn fast_sparkplug_leaf_helper(
                     }
                     if au < of_len {
                         let moff = au * OF_WORDS
-                        engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_ATOM | v_flag
+                        engine.obj_fast[moff + OF_META] = sp_atom_meta(validator, watches)
                         engine.obj_fast[moff + OF_WORD1] = nv.word
                         return 1u8
                     }
@@ -8653,7 +8657,7 @@ priv fn fast_sparkplug_leaf_helper(
             let ou = oid.to_u64()
             if ou < of_len {
                 let moff = ou * OF_WORDS
-                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_ATOM | v_flag
+                engine.obj_fast[moff + OF_META] = sp_atom_meta(validator, nil_v)
                 engine.obj_fast[moff + OF_WORD1] = init_v.word
                 return 1u8
             }
@@ -12275,6 +12279,7 @@ priv fn sparkplug_run_seeded_burst(
     engine.sp_ctx[jolt.jit.host.CTX_AGET_HID] = engine.core_aget_hid.to_u64()
     engine.sp_ctx[jolt.jit.host.CTX_AGET_ARRAY] = jolt.jit.host.JVAL_NIL
     engine.sp_ctx[jolt.jit.host.CTX_AGET_LEN] = 0
+    engine.sp_ctx[jolt.jit.host.CTX_PENDING_ATOM] = 0
     engine.stats.entries += 1
 
     engine.in_native_burst = true
@@ -12282,6 +12287,17 @@ priv fn sparkplug_run_seeded_burst(
     let last_fc: u64 = 1u64
     loop {
         let rc = jolt.jit.host.call_native(engine.resume_stub_addr, engine.sp_ctx_addr)
+        // Only this fiber runs inside call_native. All native readers see
+        // OF_WORD1. Publish before any helper, poll, GC, deopt or return.
+        let pending = engine.sp_ctx[jolt.jit.host.CTX_PENDING_ATOM]
+        if pending != 0 {
+            engine.sp_ctx[jolt.jit.host.CTX_PENDING_ATOM] = 0
+            let au = pending.to_u32().to_u64()
+            let nv = jolt.vm.value.JVal { word: engine.obj_fast[au * OF_WORDS + OF_WORD1] }
+            if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
+                vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
+            }
+        }
         if engine.sp_ctx[jolt.jit.host.CTX_TVEC_OID] != jolt.vm.value.NO_ID.to_u64() || engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] != 0u64 {
             flush_sp_tvec_stage(mut engine, mut vm)
         }
