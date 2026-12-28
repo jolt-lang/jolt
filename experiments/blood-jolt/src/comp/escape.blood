@@ -1,0 +1,55 @@
+namespace jolt.comp.escape
+
+// A local one-shot escape is a return when the token is never inspected,
+// retained, or passed across an effect. Work on resolved bytecode so that
+// shadowing and captures have exactly the same meaning as in a real call.
+pub struct InlineReturn {
+    pub body: Vec<u32>
+    pub result: u16
+}
+
+pub fn analyze(p: jolt.vm.bytecode.FnProto) -> Option<InlineReturn> {
+    if p.arities.len() != 1 || p.arities[0].param_count != 1 || p.arities[0].is_variadic
+        || !p.handlers.is_empty() || p.max_regs > 64 { return .None }
+    let token: [bool; 256] = [false; 256]
+    token[0] = true
+    let body: Vec<u32> = []
+    for pc in p.arities[0].entry_pc.to_u64()..p.code.len() {
+        let word = p.code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        let a = jolt.vm.bytecode.dec_a(word).to_u64()
+        let b = jolt.vm.bytecode.dec_b(word).to_u64()
+        let c = jolt.vm.bytecode.dec_c(word).to_u64()
+        if op == jolt.vm.bytecode.OP_CALL || op == jolt.vm.bytecode.OP_TAIL_CALL {
+            // The escape skips the rest of the body, including when it
+            // is used in a non-tail expression.
+            if !token[b] || c != 1 || b >= 255 || token[b + 1] { return .None }
+            return .Some(InlineReturn { body: move body, result: b.to_u16() + 1 })
+        }
+        if op == jolt.vm.bytecode.OP_RETURN {
+            if token[a] { return .None }
+            return .Some(InlineReturn { body: move body, result: a.to_u16() })
+        }
+        if op == jolt.vm.bytecode.OP_MOVE {
+            token[a] = token[b]
+            if token[a] { continue }
+        } else {
+            if (op >= jolt.vm.bytecode.OP_ADD && op <= jolt.vm.bytecode.OP_GE)
+                && op != jolt.vm.bytecode.OP_EQ {
+                if token[b] || (!is_unary(op) && token[c]) { return .None }
+            } else if op != jolt.vm.bytecode.OP_GET_UPVAL && op != jolt.vm.bytecode.OP_GET_VAR_IC
+                && !(op >= jolt.vm.bytecode.OP_LOAD_NIL && op <= jolt.vm.bytecode.OP_LOAD_CONST) {
+                return .None
+            }
+            token[a] = false
+        }
+        if body.len() >= 32 { return .None }
+        body.push(word)
+    }
+    .None
+}
+
+pub fn is_unary(op: u8) -> bool {
+    op == jolt.vm.bytecode.OP_INC || op == jolt.vm.bytecode.OP_DEC
+        || op == jolt.vm.bytecode.OP_NEG || op == jolt.vm.bytecode.OP_BIT_NOT
+}

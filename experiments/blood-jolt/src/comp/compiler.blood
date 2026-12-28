@@ -3655,6 +3655,59 @@ priv fn try_compile_core_intrinsic(
     .Ok(false)
 }
 
+// Inline a nonescaping one-shot callback. The slow path below the
+// guard still builds the original closure for a rebound call-cc Var.
+priv fn try_inline_escape(
+    vm: jolt.vm.eval.Vm, mut cs: CompState, head_pc: u32, base: u16, dst: u16, tail: bool
+) -> bool {
+    let t = cur_top(cs)
+    if cur_pc(cs) != head_pc + 2 || base > 253 { return false }
+    let head = cs.frames[t].code[head_pc.to_u64()]
+    let make = cs.frames[t].code[head_pc.to_u64() + 1]
+    if jolt.vm.bytecode.dec_op(head) != jolt.vm.bytecode.OP_GET_VAR_IC
+        || jolt.vm.bytecode.dec_op(make) != jolt.vm.bytecode.OP_MAKE_CLOSURE { return false }
+    let vid = vm.ics.get_var[jolt.vm.bytecode.dec_bx(head).to_u64()].var_id
+    let expected = jolt.vm.value.JVal.host_fn_id(jolt.vm.fiber.HFN_CALL_CC_ONESHOT)
+    if vm.env.vars[vid.to_u64()].root != expected { return false }
+    let pid = jolt.vm.bytecode.dec_bx(make).to_u64()
+    let .Some(plan) = jolt.comp.escape.analyze(vm.protos[pid]) else { return false }
+    let offset = base + 1
+    if vm.protos[pid].max_regs > 255 - offset { return false }
+    cs.frames[t].code.truncate(head_pc.to_u64() + 1)
+    let _ = alloc_reg_block(mut cs, vm.protos[pid].max_regs - 1)
+    emit_load_const(mut cs, offset, expected)
+    emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_IDENTICAL, offset, base, offset)
+    let miss = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, offset)
+    for word in plan.body {
+        let op = jolt.vm.bytecode.dec_op(word)
+        let a = jolt.vm.bytecode.dec_a(word).to_u16() + offset
+        let bx = jolt.vm.bytecode.dec_bx(word)
+        match op {
+            jolt.vm.bytecode.OP_LOAD_CONST => emit_load_const(mut cs, a, vm.protos[pid].consts[bx.to_u64()])
+            jolt.vm.bytecode.OP_GET_UPVAL => {
+                let up = vm.protos[pid].upvalues[bx.to_u64()]
+                if up.is_local { emit_move(mut cs, a, up.index) }
+                else { emit_abx_or_wide(mut cs, op, a, up.index.to_u32()) }
+            }
+            jolt.vm.bytecode.OP_LOAD_NIL | jolt.vm.bytecode.OP_LOAD_FALSE | jolt.vm.bytecode.OP_LOAD_TRUE
+                | jolt.vm.bytecode.OP_LOAD_FIXNUM | jolt.vm.bytecode.OP_GET_VAR_IC => emit_abx_or_wide(mut cs, op, a, bx.to_u32())
+            _ => {
+                let b = jolt.vm.bytecode.dec_b(word).to_u16() + offset
+                let c = if op == jolt.vm.bytecode.OP_MOVE || jolt.comp.escape.is_unary(op) { 0u16 }
+                    else { jolt.vm.bytecode.dec_c(word).to_u16() + offset }
+                emit_abc_or_wide(mut cs, op, a, b, c)
+            }
+        }
+    }
+    emit_move(mut cs, dst, offset + plan.result)
+    let done = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0)
+    patch_jump(mut cs, miss, cur_pc(cs))
+    cs.frames[t].code.push(make)
+    emit_call(mut cs, dst, base, 1, tail)
+    patch_jump(mut cs, done, cur_pc(cs))
+    true
+}
+
 priv fn compile_call(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
@@ -3668,11 +3721,14 @@ priv fn compile_call(
     let do_tail = in_tail && cs.frames[t].extent_depth == 0u32
     let saved = saved_regs(cs)
     let base = alloc_reg_block(mut cs, (args.len() + 1).to_u16())
+    let head_pc = cur_pc(cs)
     compile_expr(mut vm, mut cs, host_dispatch, head, base, false, false)?
     for i in 0..args.len() {
         compile_expr(mut vm, mut cs, host_dispatch, args[i], base + 1u16 + i.to_u16(), false, false)?
     }
-    emit_call(mut cs, dst, base, args.len().to_u16(), do_tail)
+    if args.len() != 1 || !try_inline_escape(vm, mut cs, head_pc, base, dst, do_tail) {
+        emit_call(mut cs, dst, base, args.len().to_u16(), do_tail)
+    }
     reset_regs_to(mut cs, saved)
     .Ok(())
 }

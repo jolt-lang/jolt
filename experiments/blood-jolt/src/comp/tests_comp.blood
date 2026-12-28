@@ -2075,3 +2075,30 @@ test "jolt_comp_private_removal_loop" {
         """
     assert eval_rt_pr(mut vm, mut rt, guards) == "[true {:id 8} true 100 [3 4] 110]"
 }
+
+test "jolt_comp_inline_private_escape_and_rebinding" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    let src = """
+      (let [f (fn [x] (jolt.continuations/call-cc (fn [exit] (exit (* 2 (inc x))))))
+            g (fn [x] (fn [y] (jolt.continuations/call-cc (fn [exit] (let [k exit] (k (+ x y)))))))
+            saved (jolt.continuations/call-cc (fn [exit] exit))
+            seen (atom 0)]
+        [(f 5) ((g 5) 6)
+         (jolt.continuations/call-cc (fn [exit] (+ (exit 9) (swap! seen inc)))) @seen
+         (jolt.continuations/call-cc (fn [exit] (try (exit 7) (finally (swap! seen inc))))) @seen
+         (jolt.continuations/escape-fn? saved)
+         (try (saved 12) (catch Throwable _ :closed))
+         (with-redefs [jolt.continuations/call-cc (fn [f] (f inc))] [(f 3) ((g 5) 3)])])
+    """
+    assert eval_rt_pr(mut vm, mut rt, src) == "[12 11 9 0 7 1 true :closed [9 9]]"
+    let rctx = jolt.comp.form.ReadContext.with_ns("user")
+    for candidate in ["(fn [k] (k (+ 1 2)))", "(fn [k] k)", "(fn [k] (k k))", "(fn [k] (identity k))", "(fn [k] (fn [] k))"] {
+        let .Ok(.Some(f)) = jolt.comp.form.read_one_form(mut vm.heap, mut rctx, candidate) else { assert false; return }
+        let before = vm.protos.len()
+        let .Ok(outer) = jolt.comp.compiler.compile_form_to_proto(mut vm, "user", f, "escape_test") else { assert false; return }
+        assert before < outer.to_u64()
+        assert jolt.comp.escape.analyze(vm.protos[outer.to_u64() - 1]).is_some() == (candidate == "(fn [k] (k (+ 1 2)))")
+    }
+}
