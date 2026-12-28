@@ -1547,14 +1547,23 @@
 ;; (sa-compile-settings) -> alist
 ;; The settings the compiler is running under now, with sa-compile-file's
 ;; TARGET-NEUTRAL keys: (optimize . 0..3) (debug . 0..3) (inspector-info . bool)
-;; (source-info . bool). Code compiled under different settings is different
-;; code, so the per-form compile cache (loader.ss) keeps them in each entry.
+;; (source-info . bool) (inline-passes . 1|2). Code compiled under different
+;; settings is different code, so the per-form compile cache (loader.ss) keeps
+;; them in each entry.
 ;; Degradation: '() on a target that does not compile natively.
+;;
+;; inline-passes is how many times Chez's source optimizer (cp0) goes over a
+;; form: twice by default. The second pass is 6-8% of the time Chez takes to
+;; compile malli or instaparse, and the 22 compute benchmarks of bench/ tried
+;; without it ran as fast.
+(define sa-run-cp0-default (run-cp0))
+(define (sa-run-cp0-once cp0 x) (cp0 x))
 (define (sa-compile-settings)
   (list (cons 'optimize (optimize-level))
         (cons 'debug (debug-level))
         (cons 'inspector-info (and (generate-inspector-information) #t))
-        (cons 'source-info (and (generate-procedure-source-information) #t))))
+        (cons 'source-info (and (generate-procedure-source-information) #t))
+        (cons 'inline-passes (if (eq? (run-cp0) sa-run-cp0-once) 1 2))))
 
 ;; (sa-call-with-compile-settings settings thunk) -> thunk's values
 ;; Run THUNK with the compiler's settings set from SETTINGS, an alist of
@@ -1567,7 +1576,11 @@
                  (generate-inspector-information
                   (get 'inspector-info (generate-inspector-information)))
                  (generate-procedure-source-information
-                  (get 'source-info (generate-procedure-source-information))))
+                  (get 'source-info (generate-procedure-source-information)))
+                 (run-cp0 (case (get 'inline-passes #f)
+                            ((1) sa-run-cp0-once)
+                            ((2) sa-run-cp0-default)
+                            (else (run-cp0)))))
     (thunk)))
 
 ;; (sa-compile-file src so profile) -> void
@@ -1586,6 +1599,11 @@
 ;; to raise: programs run correctly from source); `jolt build` surfaces it as a
 ;; jolt-level error whose message is the condition's.
 (define (sa-compile-file src so profile)
+  ;; a file is compiled to be kept, so it always gets the default passes, even
+  ;; from inside a form that is being loaded with one (compile-eval.ss)
+  (parameterize ((run-cp0 sa-run-cp0-default))
+    (sa-compile-file* src so profile)))
+(define (sa-compile-file* src so profile)
   (if profile
       (let ((pv (lambda (k) (cdr (assq k profile)))))
         (parameterize ((optimize-level (pv 'optimize))

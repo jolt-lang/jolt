@@ -487,7 +487,10 @@
                            ;; compiled in memory, so its literals last as long as
                            ;; its code, like an eval's (fn-form-registry.ss)
                            (jolt-with-fn-forms-transient #t
-                             (lambda () (jolt-ce-run-datum scm #f #f)))))))))
+                             ;; hot code: worth both inline passes
+                             (lambda ()
+                               (sa-call-with-compile-settings '((inline-passes . 2))
+                                 (lambda () (jolt-eval-top-form (jolt-ce-scm-datum scm #f #f))))))))))))
                 (and (procedure? p)
                      (let ((cn (sa-procedure-code-name p)))
                        (when cn (spec-frame-name! owner cn))

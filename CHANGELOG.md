@@ -77,6 +77,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PersistentArrayMap/createWithCheck` 7 on a 40-key map.
 - `jolt script` reads a deftype's fields and calls protocol methods through the same
   site caches as `jolt run`. Parsers run 18 to 30% faster there.
+- Loading a namespace that is not in the AOT cache is faster: malli by 8%,
+  instaparse by 2%. Code compiled as it loads takes one inlining pass rather than
+  two, which made no difference to how fast it runs
+  (`jolt build` still takes both), and a vector read at a constant index, as in
+  destructuring, no longer expands the walk that only a vector past 32 elements
+  needs. That walk is now a call, about 3 ns more on such a read of a larger vector.
 
 ### Fixed
 

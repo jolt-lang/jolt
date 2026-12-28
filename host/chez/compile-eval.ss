@@ -354,8 +354,13 @@
          (lambda () (get-datum/annotations (open-string-input-port scm) sfd 0))
          (lambda (a p) a)))
       (read (open-input-string scm))))
+;; Compiled with one inline pass, as every form is that is compiled where it
+;; loads (loader.ss aot-compile-namespace does the same).
+(define ce-load-compile-settings '((inline-passes . 1)))
 (define (jolt-ce-run-datum scm traced? name)
-  (jolt-eval-top-form (jolt-ce-scm-datum scm traced? name)))
+  (let ((form (jolt-ce-scm-datum scm traced? name)))
+    (sa-call-with-compile-settings ce-load-compile-settings
+      (lambda () (jolt-eval-top-form form)))))
 
 ;; Eval one emitted Scheme form WITH Chez source annotations, so a frame from
 ;; this code carries a source object whose name is a registry key and whose

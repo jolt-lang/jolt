@@ -172,6 +172,32 @@
   (ok "(f) build-jolt.ss fingerprint no longer uses equal-hash"
       (not (contains? s "(number->string (equal-hash src) 16)"))))
 
+;; --- inline passes (scheme-adapter-runtime.ss sa-compile-settings) -------------
+;; Code compiled where it loads gets one inline pass; a file compiled to be kept
+;; gets both, even when a form being loaded is what compiles it. PASSES expands to
+;; the setting in force while it is compiled.
+(define passes
+  "(let-syntax ((m (lambda (x) (datum->syntax #'x (cdr (assq 'inline-passes (sa-compile-settings))))))) (m))")
+(ok "inline passes: a loaded form gets one" (eqv? (jolt-ce-run-datum passes #f #f) 1))
+(ok "inline passes: the setting ends with the form"
+    (eqv? (cdr (assq 'inline-passes (sa-compile-settings))) 2))
+(let* ((d (tmpdir)) (src (string-append d "/p.ss")) (so (string-append d "/p.so")))
+  (spit src (string-append "(define kept-passes " passes ")\n"))
+  (parameterize ((current-output-port (open-output-string)))
+    (sa-call-with-compile-settings ce-load-compile-settings
+      (lambda () (sa-compile-file src so #f))))
+  (load so)
+  (ok "inline passes: a file compiled from a loading form gets two"
+      (eqv? (eval 'kept-passes) 2)))
+(let* ((d (tmpdir)) (file (string-append d "/one_pass.clj")) (seen '()) (expand (current-expand)))
+  (parameterize ((current-expand
+                  (lambda args
+                    (set! seen (cons (cdr (assq 'inline-passes (sa-compile-settings))) seen))
+                    (apply expand args))))
+    (aot-compile-namespace file "(ns one-pass) (def answer (inc 41))"))
+  (ok "inline passes: a namespace compiled for the AOT cache gets one"
+      (and (memv 1 seen) (eqv? (var-deref "one-pass" "answer") 42))))
+
 (cleanup!)
 (printf "\naot fingerprint: ~a passed, ~a failed\n" (- total fails) fails)
 (when (> fails 0) (exit 1))

@@ -4598,15 +4598,23 @@
 ;; A not-found operand is evaluated with the other two, in order, whichever
 ;; branch answers: nth is a call, and Clojure evaluates every argument of one,
 ;; so its side effect or throw is never skipped by an in-range index (#1767).
+;; A literal index reads through pvec-nth-const/i (collections.ss), any other
+;; through pvec-nth-in-range.
 (define-syntax jolt-nth/i
-  (syntax-rules ()
-    ((_ c0 k0 d0) (let* ((c c0) (k k0) (d d0)) (jolt-nth/i-body c k d)))
-    ((_ c0 k0) (let* ((c c0) (k k0)) (jolt-nth/i-body c k)))))
+  (lambda (x)
+    (syntax-case x ()
+      ((_ c0 k0 d0 ...)
+       (with-syntax ((read (if (fixnum? (syntax->datum #'k0)) #'pvec-nth-const/i #'pvec-nth-in-range)))
+         #'(jolt-nth/i-body read c0 k0 d0 ...))))))
 (define-syntax jolt-nth/i-body
   (syntax-rules ()
-    ((_ c k d ...)
+    ((_ read c0 k0 d0) (let* ((c c0) (k k0) (d d0)) (jolt-nth/i-read read c k d)))
+    ((_ read c0 k0) (let* ((c c0) (k k0)) (jolt-nth/i-read read c k)))))
+(define-syntax jolt-nth/i-read
+  (syntax-rules ()
+    ((_ read c k d ...)
      (if (and (pvec? c) (fixnum? k) (fx>=? k 0) (fx<? k (pvec-cnt c)))
-         (pvec-nth-in-range c k)
+         (read c k)
          (jolt-nth-rest/i c k d ...)))))
 ;; jolt-nth/i past its vector read. The back end's own inline vector read
 ;; (backend_scheme.clj emit-vec-idx-read) falls back to this rather than to
