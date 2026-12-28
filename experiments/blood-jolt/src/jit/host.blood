@@ -301,7 +301,10 @@ pub fn call_native(entry_addr: u64, ctx_ptr: u64) -> i64 needs { bbp.host.sys.Bb
 // Executable Code Pool (H10 + LOW)
 // ---------------------------------------------------------------------------
 
-pub const DEFAULT_CODE_BUDGET: u64 = 32 * 1024 * 1024
+// Large module graphs can keep tens of thousands of entry points live.
+// This caps the chunks mapped on demand, including page rounding on hosts
+// that publish each function separately. It is not a startup allocation.
+pub const DEFAULT_CODE_BUDGET: u64 = 128 * 1024 * 1024
 pub const DEFAULT_ARENA_CHUNK_SIZE: u64 = 65_536
 pub const CODE_SLICE_ALIGN: u64 = 16
 
