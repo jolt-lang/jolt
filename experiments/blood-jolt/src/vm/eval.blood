@@ -12151,7 +12151,7 @@ pub fn collect_vm_gc_with_hooks_and_dead(
     }
     let t_sweep: u64 = if prof { std.perf.now_ns() } else { 0u64 }
 
-    let stats = jolt.vm.gc.sweep_heap_with_dead(mut vm.heap, mut dead_out, collect_dead)
+    let stats = jolt.vm.gc.sweep_vm(mut vm.heap, mut dead_out, collect_dead, mut vm.proto_roots)
     if !vm.lazy_in_flight.is_empty() {
         let dead_lazy: Vec<u32> = []
         for loid in vm.lazy_in_flight.keys_view() {

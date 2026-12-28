@@ -193,10 +193,38 @@ pub struct ProtoRoots {
     strings: Vec<u64>
     anchors: Vec<u64>
     graph: Option<GcState>
+    storage: StableStorage
 }
 
 pub fn ProtoRoots.new() -> ProtoRoots {
-    ProtoRoots { enabled: false, prefix: 0, objects: [], strings: [], anchors: [], graph: .None }
+    ProtoRoots { enabled: false, prefix: 0, objects: [], strings: [], anchors: [], graph: .None, storage: StableStorage.new() }
+}
+
+// Keep the tails and array-map pairs of stable objects at the front of
+// their slabs after the first compaction. They can then be copied as a
+// single block. A new graph or an intervening standalone sweep must pack
+// them again before any offsets can be reused.
+priv struct StableStorage {
+    ids: Vec<u64>
+    tails: u64
+    pairs: u64
+    tails_packed: bool
+    pairs_packed: bool
+    generation: u64
+}
+
+priv fn StableStorage.new() -> StableStorage {
+    StableStorage { ids: [], tails: 0, pairs: 0, tails_packed: false, pairs_packed: false, generation: 0 }
+}
+
+@inline(always)
+priv fn stable_word(storage: StableStorage, wi: u64) -> u64 {
+    if wi < storage.ids.len() { storage.ids[wi] } else { 0u64 }
+}
+
+priv fn reset_graph(mut roots: ProtoRoots) {
+    roots.graph = .None
+    roots.storage = StableStorage.new()
 }
 
 pub fn ProtoRoots.invalidate(mut roots: ProtoRoots) {
@@ -204,7 +232,7 @@ pub fn ProtoRoots.invalidate(mut roots: ProtoRoots) {
     roots.objects.clear()
     roots.strings.clear()
     roots.anchors.clear()
-    roots.graph = .None
+    reset_graph(mut roots)
 }
 
 @inline(always)
@@ -244,7 +272,7 @@ pub fn mark_protos(
     if roots.prefix > protos.len() { roots.invalidate() }
     if roots.prefix < protos.len() {
         roots.anchors.clear()
-        roots.graph = .None
+        reset_graph(mut roots)
         jolt.vm.intern.bits_ensure_words(mut roots.objects, heap.objs.len())
         jolt.vm.intern.bits_ensure_words(mut roots.strings, heap.intern.strings.entries.len())
         scan_protos(mut roots.objects, mut roots.strings, heap, protos[roots.prefix..protos.len()])
@@ -292,7 +320,10 @@ priv fn stable_edges(heap: jolt.vm.heap.Heap, i: u64) -> bool {
 // at the boundary so hooks, fibers and mutable children still participate
 // in the usual fixpoint. Only ids are cached, never offsets into slabs.
 @overflow(wrap)
-priv fn trace_stable(mut heap: jolt.vm.heap.Heap, mut anchors: Vec<u64>, direct: [u64]) -> GcState {
+priv fn trace_stable(
+    mut heap: jolt.vm.heap.Heap, mut anchors: Vec<u64>, direct: [u64], mut storage: StableStorage
+) -> GcState {
+    storage = StableStorage.new()
     let saved = GcState.new()
     jolt.vm.intern.bits_ensure_words(mut saved.obj_marked_bits, heap.objs.len())
     jolt.vm.intern.bits_ensure_words(mut saved.str_marked_bits, heap.intern.strings.entries.len())
@@ -321,6 +352,12 @@ priv fn trace_stable(mut heap: jolt.vm.heap.Heap, mut anchors: Vec<u64>, direct:
                 boundary.push(oid)
                 continue
             }
+            match heap.objs[i].obj {
+                .Vector { tail_len, .. } => storage.tails += tail_len.to_u64()
+                .ArrayMap { len, .. } => storage.pairs += len.to_u64()
+                _ => ()
+            }
+            jolt.vm.intern.bit_set(mut storage.ids, i)
             // Prevent subsequent ownership claims on persistent storage.
             match heap.objs[i].obj {
                 .Vector { .. } | .ArrayMap { .. } | .HashMap { .. } =>
@@ -347,18 +384,18 @@ pub fn enqueue_vm_roots(mut gc: GcState, mut heap: jolt.vm.heap.Heap, mut roots:
     }
     if roots.anchors.is_empty() || roots.anchors.len() > gc.obj_marked_bits.len() {
         roots.anchors = gc.obj_marked_bits.clone()
-        roots.graph = .None
+        reset_graph(mut roots)
         enqueue_roots(mut gc)
         return
     }
     for i in 0..roots.anchors.len() {
         if (roots.anchors[i] & gc.obj_marked_bits[i]) != roots.anchors[i] {
-            roots.graph = .None
+            reset_graph(mut roots)
             break
         }
     }
     if roots.graph is .None {
-        roots.graph = .Some(trace_stable(mut heap, mut roots.anchors, gc.obj_marked_bits))
+        roots.graph = .Some(trace_stable(mut heap, mut roots.anchors, gc.obj_marked_bits, mut roots.storage))
     }
     if roots.graph is .Some(saved) {
         for oid in saved.obj_worklist { gc.obj_worklist.push(oid) }
@@ -882,6 +919,20 @@ pub fn sweep_heap_with_dead(
     mut dead_out: SweepDeadList,
     collect_dead: bool
 ) -> GcStats {
+    let empty = StableStorage.new()
+    sweep(mut heap, mut dead_out, collect_dead, mut empty)
+}
+
+pub fn sweep_vm(
+    mut heap: jolt.vm.heap.Heap, mut dead_out: SweepDeadList, collect_dead: bool, mut roots: ProtoRoots
+) -> GcStats {
+    sweep(mut heap, mut dead_out, collect_dead, mut roots.storage)
+}
+
+@overflow(wrap)
+priv fn sweep(
+    mut heap: jolt.vm.heap.Heap, mut dead_out: SweepDeadList, collect_dead: bool, mut storage: StableStorage
+) -> GcStats {
     let has_jvm_ids = !heap.jvm_val_ids.is_empty()
     let has_edit_toks = !heap.active_edit_tokens.is_empty()
     let has_canon_hashes = !heap.canonical_hashes.is_empty()
@@ -1046,9 +1097,13 @@ pub fn sweep_heap_with_dead(
             heap.vec_alive_bits[vw] = alive_w
         }
     }
-    let (tails, pairs, packed) = object_slab_usage(heap)
-    let jval_compacted = compact_jval_slab(mut heap, tails)
-    let pair_compacted = compact_pair_slab(mut heap, pairs, packed)
+    if storage.generation != heap.mirror_gen {
+        storage.tails_packed = false
+        storage.pairs_packed = false
+    }
+    let (tails, pairs, packed) = object_slab_usage(heap, storage)
+    let jval_compacted = compact_jval_slab(mut heap, tails, mut storage)
+    let pair_compacted = compact_pair_slab(mut heap, pairs, packed, mut storage)
 
     let freed_hamt_nodes: u64 = 0
     let hw = heap.hamt_alive_bits.len()
@@ -1129,6 +1184,7 @@ pub fn sweep_heap_with_dead(
         jolt.vm.heap.clear_dirty(mut heap)
     }
 
+    storage.generation = heap.mirror_gen
     let total_live = jolt.vm.heap.total_live_count(heap)
     heap.next_gc_threshold = if heap.gc_adaptive {
         let headroom = if heap.gc_headroom_min > total_live {
@@ -1207,13 +1263,13 @@ priv fn compact_btree_entries(mut heap: jolt.vm.heap.Heap) {
 // them in a single pass and notice when the map data still forms one
 // contiguous prefix in slot order after an earlier collection.
 @overflow(wrap)
-priv fn object_slab_usage(heap: jolt.vm.heap.Heap) -> (u64, u64, bool) {
+priv fn object_slab_usage(heap: jolt.vm.heap.Heap, storage: StableStorage) -> (u64, u64, bool) {
     if heap.jval_slab.len() == 0 && heap.pair_slab.len() == 0 { return (0, 0, true) }
-    let tails = 0u64
-    let pairs = 0u64
-    let packed = true
+    let tails = storage.tails
+    let pairs = storage.pairs
+    let packed = storage.ids.is_empty() || storage.pairs_packed
     for wi in 0..heap.obj_alive_bits.len() {
-        let bits = heap.obj_alive_bits[wi]
+        let bits = heap.obj_alive_bits[wi] & (stable_word(storage, wi) ^ std.u64.MAX)
         while bits != 0 {
             let i = wi * 64 + std.u64.trailing_zeros(bits)
             bits &= bits - 1
@@ -1337,7 +1393,7 @@ priv fn compact_hamt_entry_slab(mut heap: jolt.vm.heap.Heap) -> bool {
 }
 
 @overflow(wrap)
-priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap, tails: u64) -> bool {
+priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap, tails: u64, mut storage: StableStorage) -> bool {
     if heap.jval_slab.len() == 0u64 {
         return false
     }
@@ -1369,6 +1425,11 @@ priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap, tails: u64) -> bool {
     if heap.jval_slab.len() <= 4096u64 || live_jvals * 4u64 >= heap.jval_slab.len() * 3u64 {
         return false
     }
+    if storage.tails_packed && storage.tails == live_jvals && retain_slab(heap.jval_slab_cap, heap.jval_slab.len(), heap.gc_byte_threshold) {
+        heap.jval_slab.truncate(live_jvals)
+        heap.jval_slab_ptr_gen += 1
+        return true
+    }
     let quarter = live_jvals / 4u64
     let headroom = if quarter < 16_384u64 { quarter } else { 16_384u64 }
     let cap = live_jvals + headroom
@@ -1376,27 +1437,31 @@ priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap, tails: u64) -> bool {
     new_slab.reserve(cap)
     let old_slab = std.mem.replace(mut heap.jval_slab, std.buf.new<u64>())
     let old_view = old_slab.view_of()
-    for aw_i in 0..heap.obj_alive_bits.len() {
-        let cur = heap.obj_alive_bits[aw_i]
-        if cur != 0u64 {
-            let base = aw_i * 64u64
-            while cur != 0u64 {
-                let bit = std.u64.trailing_zeros(cur)
-                cur &= cur - 1u64
-                let idx = base + bit
-                if idx < olen && heap.objs[idx].alive {
-                    if heap.objs[idx].obj is .Vector { meta, count, root, tail_off, hash_cache, shift, tail_len, has_hash } {
-                        let dst = pack_slice(mut new_slab, old_view, tail_off, tail_len.to_u64())
-                        if dst != tail_off {
-                            heap.objs[idx].obj = .Vector {
-                                meta, count, root, tail_off: dst, hash_cache, shift, tail_len, has_hash
-                            }
+    let ready = storage.tails_packed
+    if ready && storage.tails != 0 {
+        new_slab.copy_from_slice(0, old_view, 0, storage.tails)
+    }
+    let start = if ready || storage.ids.is_empty() { 1u64 } else { 0u64 }
+    for pass in start..2u64 {
+        for wi in 0..heap.obj_alive_bits.len() {
+            let stable = stable_word(storage, wi)
+            let cur = if pass == 0 { stable } else { heap.obj_alive_bits[wi] & (stable ^ std.u64.MAX) }
+            while cur != 0 {
+                let idx = wi * 64 + std.u64.trailing_zeros(cur)
+                cur &= cur - 1
+                if idx >= olen || !heap.objs[idx].alive { continue }
+                if heap.objs[idx].obj is .Vector { meta, count, root, tail_off, hash_cache, shift, tail_len, has_hash } {
+                    let dst = pack_slice(mut new_slab, old_view, tail_off, tail_len.to_u64())
+                    if dst != tail_off {
+                        heap.objs[idx].obj = .Vector {
+                            meta, count, root, tail_off: dst, hash_cache, shift, tail_len, has_hash
                         }
                     }
                 }
             }
         }
     }
+    storage.tails_packed = !storage.ids.is_empty()
     for aw_i in 0..heap.vec_alive_bits.len() {
         let cur = heap.vec_alive_bits[aw_i]
         if cur != 0u64 {
@@ -1420,7 +1485,7 @@ priv fn compact_jval_slab(mut heap: jolt.vm.heap.Heap, tails: u64) -> bool {
 }
 
 @overflow(wrap)
-priv fn compact_pair_slab(mut heap: jolt.vm.heap.Heap, live_pairs: u64, packed: bool) -> bool {
+priv fn compact_pair_slab(mut heap: jolt.vm.heap.Heap, live_pairs: u64, packed: bool, mut storage: StableStorage) -> bool {
     if heap.pair_slab.len() == 0u64 {
         return false
     }
@@ -1454,25 +1519,29 @@ priv fn compact_pair_slab(mut heap: jolt.vm.heap.Heap, live_pairs: u64, packed: 
         heap.pair_slab_ptr_gen += 1
         return true
     }
-    for aw_i in 0..heap.obj_alive_bits.len() {
-        let cur = heap.obj_alive_bits[aw_i]
-        if cur != 0u64 {
-            let base = aw_i * 64u64
-            while cur != 0u64 {
-                let bit = std.u64.trailing_zeros(cur)
-                cur &= cur - 1u64
-                let idx = base + bit
-                if idx < olen && heap.objs[idx].alive {
-                    if heap.objs[idx].obj is .ArrayMap { meta, off, hash_cache, len, has_hash } {
-                        let dst = pack_slice(mut new_slab, old_view, off, len.to_u64() * 2)
-                        if dst != off {
-                            heap.objs[idx].obj = .ArrayMap { meta, off: dst, hash_cache, len, has_hash }
-                        }
+    let ready = storage.pairs_packed
+    if ready && storage.pairs != 0 {
+        new_slab.copy_from_slice(0, old_view, 0, storage.pairs * 2)
+    }
+    let start = if ready || storage.ids.is_empty() { 1u64 } else { 0u64 }
+    for pass in start..2u64 {
+        for wi in 0..heap.obj_alive_bits.len() {
+            let stable = stable_word(storage, wi)
+            let cur = if pass == 0 { stable } else { heap.obj_alive_bits[wi] & (stable ^ std.u64.MAX) }
+            while cur != 0 {
+                let idx = wi * 64 + std.u64.trailing_zeros(cur)
+                cur &= cur - 1
+                if idx >= olen || !heap.objs[idx].alive { continue }
+                if heap.objs[idx].obj is .ArrayMap { meta, off, hash_cache, len, has_hash } {
+                    let dst = pack_slice(mut new_slab, old_view, off, len.to_u64() * 2)
+                    if dst != off {
+                        heap.objs[idx].obj = .ArrayMap { meta, off: dst, hash_cache, len, has_hash }
                     }
                 }
             }
         }
     }
+    storage.pairs_packed = !storage.ids.is_empty()
     finish_slab_compaction(mut heap.pair_slab, mut heap.pair_slab_cap, move old_slab, move new_slab, cap, heap.gc_byte_threshold)
     heap.pair_slab_ptr_gen += 1u64
     true

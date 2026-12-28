@@ -1754,6 +1754,47 @@ test "jolt_vm_gc_duplicate_roots_hook_edges_and_replaced_constants" {
     assert !vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
 }
 
+test "jolt_vm_gc_cached_slab_prefix_starts_after_the_first_stable_pack" {
+    let vm = jolt.vm.eval.Vm.new()
+    vm.proto_roots.enabled = true
+    let x = jolt.vm.value.JVal.fixnum(42)
+    let y = jolt.vm.value.JVal.fixnum(99)
+    let mark = jolt.vm.heap.root_mark(vm.heap)
+    let early = jolt.vm.ops.vec_from_slice(mut vm.heap, [y, y])
+    jolt.vm.heap.push_root(mut vm.heap, jolt.vm.ops.map_from_pairs(mut vm.heap, [(y, early)]))
+    let v = jolt.vm.ops.vec_from_slice(mut vm.heap, [x, x, x])
+    let m = jolt.vm.ops.map_from_pairs(mut vm.heap, [(x, v)])
+    jolt.vm.heap.push_root(mut vm.heap, m)
+    for pass in 0..5 {
+        // The first sweep packs in id order. Only the second one learns
+        // that m and v should precede other survivors, including recycled ids.
+        if pass > 0 {
+            jolt.vm.heap.pop_roots(mut vm.heap, mark)
+            jolt.vm.heap.push_root(mut vm.heap, m)
+        }
+        let other = jolt.vm.value.JVal.nil()
+        if pass == 2 || pass == 3 {
+            let fresh = jolt.vm.ops.vec_from_slice(mut vm.heap, [y, x])
+            other = jolt.vm.ops.map_from_pairs(mut vm.heap, [(y, fresh)])
+            jolt.vm.heap.push_root(mut vm.heap, other)
+        }
+        vm.heap.gc_byte_threshold = if pass == 3 { 0u64 } else { 1_048_576u64 }
+        for _ in 0..5000 {
+            let _ = jolt.vm.heap.alloc_jval_slice_1(mut vm.heap, y)
+            let _ = jolt.vm.heap.alloc_pair_slice_1(mut vm.heap, y, y)
+        }
+        let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+        assert jolt.vm.ops.map_get_opt(vm.heap, m, x) == .Some(v)
+        assert jolt.vm.ops.vec_nth(vm.heap, v, 2) == .Ok(x)
+        if !other.is_nil() {
+            let fresh = jolt.vm.ops.map_get_opt(vm.heap, other, y) ?? x
+            assert jolt.vm.ops.vec_nth(vm.heap, fresh, 0) == .Ok(y)
+        }
+    }
+    assert vm.heap.jval_slab.len() == 3
+    assert vm.heap.pair_slab.len() == 2
+}
+
 test "jolt_vm_gc_cached_persistent_paths_keep_a_live_boundary_and_retire_removed_roots" {
     let vm = jolt.vm.eval.Vm.new()
     vm.proto_roots.enabled = true
