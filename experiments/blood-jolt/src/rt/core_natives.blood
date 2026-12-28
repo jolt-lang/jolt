@@ -2663,16 +2663,10 @@ priv fn coll_count_host(
                 }
                 cur = more
             }
-            .LongRange { .. } | .Range { .. } => {
-                match jolt.vm.ops.coll_count_checked(vm.heap, cur) {
-                    .Ok(n) => { res = .Ok(acc + n.to_u64()) }
-                    .Err(m) => { res = .Err(err_from_str_rt(mut vm, mut rt, m)) }
-                }
-                break
-            }
             _ => {
                 match jolt.vm.ops.coll_count_checked(vm.heap, cur) {
-                    .Ok(n) => { res = .Ok(acc + n.to_u64()) }
+                    .Ok(n) if n > std.u64.MAX - acc => { res = .Err(err_from_str_rt(mut vm, mut rt, "ArithmeticException: count overflow")) }
+                    .Ok(n) => { res = .Ok(acc + n) }
                     .Err(m) => { res = .Err(err_from_str_rt(mut vm, mut rt, m)) }
                 }
                 break
@@ -8622,7 +8616,7 @@ priv fn invoke_method_rt(
             return .Ok(jolt.vm.value.JVal.bool_val(equiv_with_host(mut vm, mut rt, recv, rest[0])?))
         }
         if mname == "count" && rest.is_empty() {
-            return .Ok(jolt.vm.ops.make_long(mut vm.heap, coll_count_host(mut vm, mut rt, recv)?.to_i64()))
+            return .Ok(jolt.vm.ops.make_count(mut vm.heap, coll_count_host(mut vm, mut rt, recv)?))
         }
         if mname == "deref" && rest.is_empty() && recv.is_obj() {
             let du = recv.as_obj_id().to_u64()

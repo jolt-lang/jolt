@@ -417,6 +417,20 @@ test "jolt_rt_core_collections_and_transients" {
 // 3. Sequences, combinators & transducers
 // ============================================================================
 
+test "jolt_rt_core_counted_integer_ranges" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (mapv (fn [r] [(counted? r) (count r)])
+          [(range 5) (range 0) (range 9 1 -2) (range 0.0 3.0 0.5)
+           (rest (range 3)) (range 5000000000)
+           (range 9223372036854775807)
+           (range -9223372036854775808 9223372036854775807)])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[true 5] [true 0] [true 4] [false 6] [true 2] [true 5000000000] [true 9223372036854775807] [true 18446744073709551615N]]")
+}
+
 test "jolt_rt_core_seq_and_transducers" {
     let (vm, rt) = boot_vm()
     let inc_fn = var_val(vm, "clojure.core", "inc")

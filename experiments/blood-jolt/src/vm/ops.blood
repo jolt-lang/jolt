@@ -62,6 +62,12 @@ priv fn i64_checked_neg_opt(a: i64) -> Option<i64> {
 // Number boxing & unboxing
 // ============================================================================
 
+// The distance between signed 64-bit range endpoints can exceed i64::MAX.
+pub fn make_count(mut heap: jolt.vm.heap.Heap, n: u64) -> jolt.vm.value.JVal {
+    if n <= std.i64.MAX.to_u64() { return make_long(mut heap, n.to_i64()) }
+    alloc_bigint(mut heap, bigint_from_u64(n))
+}
+
 pub fn make_long(mut heap: jolt.vm.heap.Heap, n: i64) -> jolt.vm.value.JVal {
     if jolt.vm.value.fits_fixnum(n) {
         jolt.vm.value.JVal.fixnum(n)
@@ -3370,26 +3376,26 @@ priv fn range_count_u32(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
     }
 }
 
-priv fn range_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u32, str> {
+priv fn range_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u64, str> {
     let u = v.as_obj_id().to_u64()
     match heap.objs[u].obj {
         .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
-            .Ok(range_long_count(cur_i64, end_i64, step_i64).to_u32())
+            .Ok(range_long_count(cur_i64, end_i64, step_i64))
         }
         .Range { start, end, step, .. } => {
             if end.is_nil() || range_is_empty(heap, v) {
-                return .Ok(0u32)
+                return .Ok(0u64)
             }
-            let .Some(cur) = exact_num_from_jval(heap, start) else { return .Ok(0u32) }
-            let .Some(end_n) = exact_num_from_jval(heap, end) else { return .Ok(0u32) }
-            let .Some(step_n) = exact_num_from_jval(heap, step) else { return .Ok(0u32) }
+            let .Some(cur) = exact_num_from_jval(heap, start) else { return .Ok(0u64) }
+            let .Some(end_n) = exact_num_from_jval(heap, end) else { return .Ok(0u64) }
+            let .Some(step_n) = exact_num_from_jval(heap, step) else { return .Ok(0u64) }
             let sdir = exact_num_step_dir(step_n)
             if sdir == 0 {
-                return .Ok(0u32)
+                return .Ok(0u64)
             }
-            let cnt: u32 = 0u32
+            let cnt: u64 = 0u64
             while exact_num_in_bounds(cur, .Some(exact_num_clone(end_n)), sdir) {
-                cnt += 1u32
+                cnt += 1u64
                 match exact_num_add(cur, exact_num_clone(step_n)) {
                     .Ok(nxt) => { cur = move nxt }
                     .Err(e) => return .Err(move e)
@@ -3397,7 +3403,7 @@ priv fn range_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> R
             }
             .Ok(cnt)
         }
-        _ => .Ok(0u32)
+        _ => .Ok(0u64)
     }
 }
 
@@ -9130,9 +9136,17 @@ pub fn queue_pop(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> Result<j
 // Generic collection & metadata ops
 // ============================================================================
 
-pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u32, str> {
+pub fn is_counted(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if v.is_nil() || v.is_string() { return true }
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return false }
+    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Vector { .. } | .SubVec { .. } | .VecSeq { .. } | .LongRange { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .MapEntry { .. } | .RecordInstance { .. }
+}
+
+pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Result<u64, str> {
     if v.is_nil() || v.is_string() {
-        return .Ok(coll_count(heap, v))
+        return .Ok(coll_count(heap, v).to_u64())
     }
     if v.is_obj() {
         let u = v.as_obj_id().to_u64()
@@ -9140,33 +9154,33 @@ pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Res
             match heap.objs[u].obj {
                 .TransientVector { persisted, .. } => {
                     if persisted { return .Err("Transient used after persistent! call") }
-                    return .Ok(coll_count(heap, v))
+                    return .Ok(coll_count(heap, v).to_u64())
                 }
                 .TransientMap { persisted, .. } => {
                     if persisted { return .Err("Transient used after persistent! call") }
-                    return .Ok(coll_count(heap, v))
+                    return .Ok(coll_count(heap, v).to_u64())
                 }
                 .TransientSet { persisted, .. } => {
                     if persisted { return .Err("Transient used after persistent! call") }
-                    return .Ok(coll_count(heap, v))
+                    return .Ok(coll_count(heap, v).to_u64())
                 }
                 .EmptyList { .. } | .List { .. } | .Vector { .. } | .SubVec { .. } | .VecSeq { .. }
                 | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .MapEntry { .. }
                 | .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .RecordInstance { .. }
                 | .StringSeq { .. } | .BTreeSeq { .. } => {
-                    return .Ok(coll_count(heap, v))
+                    return .Ok(coll_count(heap, v).to_u64())
                 }
                 .Cons { .. } | .ChunkedSeq { .. } | .LazySeq { .. } | .LongRange { .. } | .Range { .. } => {
                     let cur = v
                     let tortoise = v
                     let advance_t = false
-                    let acc: u32 = 0u32
+                    let acc = 0u64
                     loop {
                         if cur.is_nil() {
                             return .Ok(acc)
                         }
                         if cur.is_string() {
-                            return .Ok(acc + jolt.vm.intern.codepoint_len(heap.intern.strings, cur.as_string_id()))
+                            return .Ok(acc + jolt.vm.intern.codepoint_len(heap.intern.strings, cur.as_string_id()).to_u64())
                         }
                         if !cur.is_obj() {
                             return .Ok(acc)
@@ -9177,13 +9191,13 @@ pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Res
                         }
                         match heap.objs[cu].obj {
                             .Cons { more, .. } => {
-                                acc += 1u32
+                                acc += 1u64
                                 if more.word == cur.word { return .Ok(acc) }
                                 cur = more
                             }
                             .ChunkedSeq { offset, len, more, .. } => {
                                 if offset < len {
-                                    acc += len - offset
+                                    acc += (len - offset).to_u64()
                                 }
                                 if more.word == cur.word { return .Ok(acc) }
                                 cur = more
@@ -9195,9 +9209,11 @@ pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Res
                                 cur = seq_val
                             }
                             .LongRange { .. } | .Range { .. } => {
-                                return .Ok(acc + range_count_checked(heap, cur)?)
+                                let n = range_count_checked(heap, cur)?
+                                if n > std.u64.MAX - acc { return .Err("ArithmeticException: count overflow") }
+                                return .Ok(acc + n)
                             }
-                            _ => return .Ok(acc + coll_count(heap, cur))
+                            _ => return .Ok(acc + coll_count(heap, cur).to_u64())
                         }
                         if advance_t {
                             if spine_step_ro(heap, tortoise) is .Some(tv) {

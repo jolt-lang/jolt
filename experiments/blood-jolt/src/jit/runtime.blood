@@ -10122,7 +10122,7 @@ priv fn fast_sparkplug_leaf_helper(
             let src = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b] }
             if sp_obj_is_cons_or_special_slow(vm.heap, src) { return 0u8 }
             if jolt.vm.ops.coll_count_checked(vm.heap, src) is .Ok(cnt) {
-                engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.fixnum(cnt.to_i64()).word
+                engine.burst_regs[cur_local_base + op_a] = jolt.vm.ops.make_count(mut vm.heap, cnt).word
                 return 1u8
             }
             return 0u8
@@ -12312,7 +12312,7 @@ priv fn dispatch_sparkplug_helper(
             }
             match jolt.vm.ops.coll_count_checked(vm.heap, src) {
                 .Ok(cnt) => {
-                    engine.burst_regs[cur_local_base + op_a.to_u64()] = jolt.vm.value.JVal.fixnum(cnt.to_i64()).word
+                    engine.burst_regs[cur_local_base + op_a.to_u64()] = jolt.vm.ops.make_count(mut vm.heap, cnt).word
                     (.Completed, frame_count)
                 }
                 .Err(_) => (.UnsupportedBeforeEffect, frame_count)

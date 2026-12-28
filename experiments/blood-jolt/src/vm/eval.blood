@@ -4400,14 +4400,6 @@ priv fn fast_is_record(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .RecordInstance { .. })
 }
 
-priv fn fast_is_counted(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
-    if v.is_nil() || v.is_string() { return true }
-    if !v.is_obj() { return false }
-    let u = v.as_obj_id().to_u64()
-    if u >= heap.objs.len() || !heap.objs[u].alive { return false }
-    heap.objs[u].obj is .EmptyList { .. } | .List { .. } | .Vector { .. } | .SubVec { .. } | .VecSeq { .. } | .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .Queue { .. } | .MapEntry { .. } | .RecordInstance { .. }
-}
-
 priv fn fast_is_sequential(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
     if !v.is_obj() { return false }
     let u = v.as_obj_id().to_u64()
@@ -5095,7 +5087,7 @@ priv fn fast_eval_small(
             if argc >= 1u64 && a0.is_obj() {
                 if vm.heap.objs[a0.as_obj_id().to_u64()].obj is .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } {
                     let cnt = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
-                    return .Some(.Ok(jolt.vm.ops.make_long(mut vm.heap, cnt.to_i64())))
+                    return .Some(.Ok(jolt.vm.ops.make_count(mut vm.heap, cnt)))
                 }
             }
             .Some(.Ok(jolt.vm.value.JVal.fixnum(0)))
@@ -5107,7 +5099,7 @@ priv fn fast_eval_small(
         }
         HFN_ST_IS_COUNTED | HFN_ST_COUNTED_Q => {
             let ok = if argc >= 1u64 {
-                if fast_is_counted(vm.heap, a0) {
+                if jolt.vm.ops.is_counted(vm.heap, a0) {
                     true
                 } else if a0.is_obj() {
                     let au = a0.as_obj_id().to_u64()
@@ -9620,7 +9612,7 @@ priv fn exec_inner_op(
             }
             match jolt.vm.ops.coll_count_checked(vm.heap, target) {
                 .Ok(cnt) => {
-                    vm.fibers[su].regs[au] = jolt.vm.value.JVal.fixnum(cnt.to_i64())
+                    vm.fibers[su].regs[au] = jolt.vm.ops.make_count(mut vm.heap, cnt)
                     .Continue
                 }
                 .Err(msg) => {

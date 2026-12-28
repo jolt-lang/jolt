@@ -32,7 +32,7 @@ priv fn finite_spine(mut t: std.Tape) -> bool {
         }
     }
     t.show("shape", "prefix=$prefix start=$start end=$end step=$step")
-    if jolt.vm.ops.coll_count_checked(heap, root) != .Ok(expected.len().to_u32()) {
+    if jolt.vm.ops.coll_count_checked(heap, root) != .Ok(expected.len()) {
         t.show("failure", "count")
         return false
     }
@@ -73,7 +73,7 @@ test "jolt_vm empty realized lazy cycles terminate with no phantom items" {
                 }
             }
             let head = nodes[0]
-            assert jolt.vm.ops.coll_count_checked(heap, head) == .Ok(0u32)
+            assert jolt.vm.ops.coll_count_checked(heap, head) == .Ok(0u64)
             assert jolt.vm.ops.seq_first(mut heap, head).is_nil()
             assert jolt.vm.ops.coll_nth_alloc(mut heap, head, 0u32) == .Err("IndexOutOfBoundsException")
             assert jolt.rt.print_read.str_val(heap, head) == "()"
