@@ -15,12 +15,17 @@ pub fn begin(limit: u64, heap: jolt.vm.heap.Heap) -> u64 {
     first | (end << 32)
 }
 
+// Staged cells have no native readers after the burst. Temporarily use
+// a spare mirror flag to mark escaping values so all three data words
+// remain available until the cell has been copied to the heap.
+const ESCAPES: u64 = 1u64 << 14
+
 priv fn mark(mut table: Vec<u64>, base: u64, end: u64, word: u64) {
     let v = jolt.vm.value.JVal { word }
     if !v.is_obj() { return }
     let id = v.as_obj_id().to_u64()
     if id >= base && id < end {
-        table[id * jolt.jit.runtime.OF_WORDS + jolt.jit.runtime.OF_WORD3] = 1
+        table[id * jolt.jit.runtime.OF_WORDS] |= ESCAPES
     }
 }
 
@@ -59,8 +64,7 @@ pub const ENTRY_TAIL_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
 pub const LAZY_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED
     | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
 
-// The first three words hold the mirror header and up to two references.
-// Leave the fourth word for marking and forwarding.
+// Rootless vectors use the first two mirror words for their elements.
 @inline
 pub fn rootless_vector_meta(count: u64) -> u64 {
     let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_ROOTLESS
@@ -70,6 +74,10 @@ pub fn rootless_vector_meta(count: u64) -> u64 {
 pub fn closure_meta(pid: u32, count: u16) -> u64 {
     jolt.jit.compiler_arm64.SP_OBJ_CLOSURE | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
         | (count.to_u64() << 16) | (pid.to_u64() << 32)
+}
+
+pub fn uses_third_word(header: u64) -> bool {
+    (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE && (header >> 16).to_u16() == 3
 }
 
 // Capture descriptors are stable only for immutable prototypes. Keep
@@ -84,15 +92,17 @@ pub fn plan_closures(
         if pid >= protos.len() || plan.insns[i].pc == local_pc { continue }
         let captures = protos[pid].upvalues
         let n = captures.len()
-        if n > 2 || (n >= 1 && (!captures[0].is_local || captures[0].index >= plan.max_regs))
-            || (n >= 2 && (!captures[1].is_local || captures[1].index >= plan.max_regs)) { continue }
+        if n > 3 || (n >= 1 && (!captures[0].is_local || captures[0].index >= plan.max_regs))
+            || (n >= 2 && (!captures[1].is_local || captures[1].index >= plan.max_regs))
+            || (n >= 3 && (!captures[2].is_local || captures[2].index >= plan.max_regs)) { continue }
         let first = if n >= 1 { captures[0].index } else { 0u16 }
         let second = if n >= 2 { captures[1].index } else { 0u16 }
-        plan.insns[i].op = .MakeClosure { dst, child_proto_id, locals: .Some((n.to_u16(), first, second)) }
+        let third = if n >= 3 { captures[2].index } else { 0u16 }
+        plan.insns[i].op = .MakeClosure { dst, child_proto_id, locals: .Some((n.to_u16(), first, second, third)) }
     }
 }
 
-priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64) -> u32 {
+priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64, z: u64) -> u32 {
     let a = jolt.vm.value.JVal { word: x }
     let b = jolt.vm.value.JVal { word: y }
     if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CONS {
@@ -113,8 +123,13 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64) -> u3
     }
     if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE {
         let n = (header >> 16).to_u16()
-        assert n <= 2
-        let upvalues: jolt.vm.heap.Captures = if n == 0 { .Empty } else if n == 1 { .One(a) } else { .Two(a, b) }
+        assert n <= 3
+        let upvalues: jolt.vm.heap.Captures = match n {
+            0 => .Empty
+            1 => .One(a)
+            2 => .Two(a, b)
+            _ => .Three(a, b, jolt.vm.value.JVal { word: z })
+        }
         return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Closure {
             proto_id: (header >> 32).to_u32(), upvalues: move upvalues, meta: jolt.vm.value.JVal.nil()
         })
@@ -138,7 +153,7 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64) -> u3
 priv fn commit(engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, id: u64) {
     let offset = id * jolt.jit.runtime.OF_WORDS
     let oid = allocate(mut heap, engine.obj_fast[offset], engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1],
-        engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2])
+        engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2], engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3])
     assert oid.to_u64() == id
 }
 
@@ -180,25 +195,33 @@ pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.He
     while cursor > base {
         cursor -= 1
         let offset = cursor * jolt.jit.runtime.OF_WORDS
-        if engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3] == 0 { continue }
+        if (engine.obj_fast[offset] & ESCAPES) == 0 { continue }
         let x = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1]
         let y = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2]
         mark(mut engine.obj_fast, base, end, x)
         mark(mut engine.obj_fast, base, end, y)
+        if uses_third_word(engine.obj_fast[offset]) {
+            let z = engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3]
+            mark(mut engine.obj_fast, base, end, z)
+        }
     }
     for id in base..end {
         let offset = id * jolt.jit.runtime.OF_WORDS
-        let meta = engine.obj_fast[offset]
+        let flags = engine.obj_fast[offset]
         engine.obj_fast[offset] = 0
-        if engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3] == 0 { continue }
+        if (flags & ESCAPES) == 0 { continue }
+        let meta = flags ^ ESCAPES
         let x = resolve(engine.obj_fast, base, end, engine.obj_fast[offset + jolt.jit.runtime.OF_WORD1])
         let y = resolve(engine.obj_fast, base, end, engine.obj_fast[offset + jolt.jit.runtime.OF_WORD2])
-        let oid = allocate(mut heap, meta, x, y)
+        let z = if uses_third_word(meta) {
+            resolve(engine.obj_fast, base, end, engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3])
+        } else { 0u64 }
+        let oid = allocate(mut heap, meta, x, y, z)
         let real = oid.to_u64() * jolt.jit.runtime.OF_WORDS
         engine.obj_fast[real] = meta
         engine.obj_fast[real + jolt.jit.runtime.OF_WORD1] = x
         engine.obj_fast[real + jolt.jit.runtime.OF_WORD2] = y
-        engine.obj_fast[real + jolt.jit.runtime.OF_WORD3] = 0
+        engine.obj_fast[real + jolt.jit.runtime.OF_WORD3] = z
         engine.obj_fast[offset + jolt.jit.runtime.OF_WORD3] = jolt.vm.value.JVal.obj_id(oid).word
     }
     for i in 0..regs {

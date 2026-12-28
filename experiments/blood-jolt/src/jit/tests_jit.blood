@@ -9922,6 +9922,46 @@ test "jolt_jit_closure_cells_preserve_escaping_captures_and_identity" {
     }
 }
 
+test "jolt_jit_closure_cells_trace_and_forward_the_third_capture" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            for padding in [0u64, jolt.jit.cells.RESERVED] {
+                let vm = jolt.vm.eval.Vm.new()
+                let inner = jolt.rt.seq_transduce.ProtoBuilder.new("third", "test", 1)
+                inner.add_arity(0, false)
+                for reg in [1u16, 0u16, 2u16] { let _ = inner.add_upval(true, reg) }
+                inner.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0, 2)
+                inner.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                let child = inner.finish(mut vm)
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("capture", "test", 4)
+                pb.add_arity(0, false)
+                pb.emit_load_fixnum(0, 17)
+                pb.emit_load_fixnum(1, 43)
+                for _ in 0..padding {
+                    pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 3, 1, 1)
+                }
+                // The only reference to the vector is the third capture.
+                // Overwrite its register when creating the closure.
+                pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 2, 0, 2)
+                pb.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 2, child.to_u16())
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [], 10000, 1)
+                let .Ok(f) = res else { assert false; return }
+                assert yields == 0
+                vm.heap.host_roots.push(f)
+                let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+                let .Closure { upvalues: .Three(a, b, c), .. } = vm.heap.objs[f.as_obj_id().to_u64()].obj else { assert false; return }
+                assert a == jolt.vm.value.JVal.fixnum(43) && b == jolt.vm.value.JVal.fixnum(17)
+                assert jolt.vm.ops.vec_nth(vm.heap, c, 0).ok() == .Some(b)
+                assert jolt.vm.ops.vec_nth(vm.heap, c, 1).ok() == .Some(a)
+            }
+        }
+    }
+}
+
 test "jolt_jit_lazy_cell_publishes_thunk_and_shared_identity" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

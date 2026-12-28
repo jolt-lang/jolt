@@ -1468,7 +1468,7 @@ priv fn emit_sp_load_obj_meta(
     let _ = a.cbz_label(scratch_x, miss_lbl)
 }
 
-// The two payload words are in X3/X4, with unused fields cleared.
+// X3/X4 carry the first two values. The cell stub preserves X5 for the third.
 priv fn emit_sp_stage_cell(
     mut a: jolt.jit.arm64_asm.AsmBuf, header: u64, dst: u16, slow_lbl: u64, resume_lbl: u64
 ) {
@@ -1476,6 +1476,11 @@ priv fn emit_sp_stage_cell(
     a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_STUB_ADDR))
     a.blr_reg(jolt.jit.arm64_asm.X16)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X0, slow_lbl)
+    if jolt.jit.cells.uses_third_word(header) {
+        a.mov_w_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X4)
+        a.add_reg_lsl(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.REG_OBJ_FAST, jolt.jit.arm64_asm.X10, 5)
+        a.str_x_imm(jolt.jit.arm64_asm.X5, jolt.jit.arm64_asm.X10, 24)
+    }
     emit_store_reg(mut a, jolt.jit.arm64_asm.X4, dst, jolt.jit.arm64_asm.X15)
     emit_sub_steps(mut a, 1)
     let _ = a.b_label(resume_lbl)
@@ -5861,12 +5866,13 @@ pub fn compile_sparkplug_arm64_full(
             .MakeClosure { dst, child_proto_id, locals } => {
                 let resume_lbl = a.new_label()
                 emit_sp_check_steps_before_helper(mut a, mut stubs, pc, off)
-                if locals is .Some((n, first, second)) {
+                if locals is .Some((n, first, second, third)) {
                     let slow_lbl = a.new_label()
                     if n >= 1 { emit_load_reg(mut a, jolt.jit.arm64_asm.X3, first, jolt.jit.arm64_asm.X15) }
                     else { a.mov_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.XZR) }
                     if n >= 2 { emit_load_reg(mut a, jolt.jit.arm64_asm.X4, second, jolt.jit.arm64_asm.X15) }
                     else { a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.XZR) }
+                    if n == 3 { emit_load_reg(mut a, jolt.jit.arm64_asm.X5, third, jolt.jit.arm64_asm.X15) }
                     emit_sp_stage_cell(mut a, jolt.jit.cells.closure_meta(child_proto_id, n), dst, slow_lbl, resume_lbl)
                     a.bind_label(slow_lbl)
                 }

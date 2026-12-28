@@ -91,7 +91,7 @@ pub enum PlanOp {
     Call { ret_reg: u16, fn_reg: u16, argc: u16 }
     TailCall { fn_reg: u16, argc: u16 }
     CallHost { base_reg: u16, host_fn_id: u32, argc: u16 }
-    MakeClosure { dst: u16, child_proto_id: u32, locals: Option<(u16, u16, u16)> }
+    MakeClosure { dst: u16, child_proto_id: u32, locals: Option<(u16, u16, u16, u16)> }
     Count { dst: u16, src: u16 }
     SeqOp { dst: u16, src: u16, skind: u8 }
     Nth { dst: u16, coll: u16, idx: u16 }
