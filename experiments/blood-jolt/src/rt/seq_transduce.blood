@@ -6645,6 +6645,48 @@ priv fn build_keep_lazy_proto(
     kp_lz_pid
 }
 
+// Two and three input map can pass heads and tails in registers. The
+// variadic path would build three vectors and apply twice for every output.
+// Keep seq, first and rest on the VM stack in source order: they can run
+// user code, suspend and capture continuations. Stop at the first empty input.
+priv fn emit_fixed_map(
+    mut vm: jolt.vm.eval.Vm, mut ctor: ProtoBuilder, n: u8,
+    seq_vid: u32, first_vid: u32, rest_vid: u32, map_vid: u32
+) {
+    let pb = ProtoBuilder.new("map${n}-lazy", "clojure.core", 12u16)
+    for i in 0..=n { pb.add_upval(true, i.to_u16()) }
+    pb.add_arity(0, false)
+    let empty: Vec<u32> = []
+    // r0..2 hold tails, r5 the mapper and r6..8 its arguments.
+    for i in 0..n {
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 9, seq_vid.to_u16())
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 10, i.to_u16() + 1)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 11, 9, 1)
+        empty.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 11))
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 9, first_vid.to_u16())
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 10, 11, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 6 + i, 9, 1)
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 9, rest_vid.to_u16())
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 10, 11, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, i, 9, 1)
+    }
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 5, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 4, 5, n)
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 5, map_vid.to_u16())
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 6, 0)
+    for i in 0..n { pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7 + i, i, 0) }
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 5, 5, n + 1)
+    pb.emit_call_host(3, jolt.vm.eval.HFN_ST_MAKE_CONS, 2)
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 3, 0, 0)
+    for j in empty { pb.patch_jump(j, pb.pc()) }
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 11, 0, 0)
+    let pid = pb.finish(mut vm)
+    ctor.add_arity(n.to_u16() + 1, false)
+    ctor.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 5, pid.to_u16())
+    ctor.emit_call_host(4, jolt.vm.eval.HFN_ST_MAKE_LAZY, 1)
+    ctor.emit_abc(jolt.vm.bytecode.OP_RETURN, 4, 0, 0)
+}
+
 // Helper: build a standard stateless transducer factory `(fn [f] (fn [rf] (fn ([] (rf)) ([res] (rf res)) ([res x] ...))))`
 priv fn build_lazy_and_xforms(
     mut vm: jolt.vm.eval.Vm,
@@ -6859,6 +6901,8 @@ priv fn build_lazy_and_xforms(
     pb_map.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, map_lz_pid.to_u16())
     pb_map.emit_call_host(2u16, h_make_lazy, 1u8)
     pb_map.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
+    emit_fixed_map(mut vm, mut pb_map, 2, seq_vid, first_vid, rest_vid, map_vid)
+    emit_fixed_map(mut vm, mut pb_map, 3, seq_vid, first_vid, rest_vid, map_vid)
     pb_map.add_arity(2u16, true) // r0=f, r1=c1, r2=more
     pb_map.emit_load_const(3u8, vm.heap.empty_vec_val)
     pb_map.emit_abc(jolt.vm.bytecode.OP_CONJ, 3u8, 3u8, 1u8)

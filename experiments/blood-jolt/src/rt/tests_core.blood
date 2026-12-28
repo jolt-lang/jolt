@@ -2010,6 +2010,24 @@ test "jolt_rt_core_fixed_destructuring" {
         "[1 :k 3 nil true 1 2 nil 1 2 (3 4) 0 1 [0 1] 1 2 [nil nil] [2 nil] [:k 3] [3 2]]")
 }
 
+test "jolt_rt_core_multi_map_lazy_order_and_shortest_input" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [calls (atom [])
+          f (fn [x y] (swap! calls conj x) [x y])
+          tail (lazy-seq (throw (ex-info "overrealized" {})))
+          pairs (map f [nil false] (cons 7 (cons 8 tail)))
+          triples (map + (range) [10 11 12] '(20 21))]
+      [@calls (first pairs) @calls (first pairs) (vec pairs) @calls
+       (vec (map f [] tail)) (vec (map vector [1] [] tail))
+       (vec triples) (vec (apply map + [[1] [2] [3] [4]]))
+       (vec (map (fn [x y] (when x y)) [true false] [false nil]))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[] [nil 7] [nil] [nil 7] [[nil 7] [false 8]] [nil false] [] [] [30 33] [10] [false nil]]")
+}
+
 test "jolt_rt_core_memoize_arguments_results_and_retries" {
     let (vm, rt) = boot_vm()
     let src = """
