@@ -1262,8 +1262,7 @@ priv fn alloc_and_link_binding_frame(
     for i in 0..pairs.len() {
         jolt.vm.heap.push_root(mut vm.heap, pairs[i].1)
     }
-    let var_ids: Vec<u32> = Vec.with_capacity(pairs.len())
-    let cell_objs: Vec<u32> = Vec.with_capacity(pairs.len())
+    let entries: Vec<(u32, u32)> = Vec.with_capacity(pairs.len())
     for i in 0..pairs.len() {
         let vid = pairs[i].0
         let val = pairs[i].1
@@ -1274,17 +1273,12 @@ priv fn alloc_and_link_binding_frame(
             owner_id
         })
         jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(cid))
-        var_ids.push(vid)
-        cell_objs.push(cid)
+        entries.push((vid, cid))
     }
     let parent_val = if prev_bf != jolt.vm.value.NO_ID {
         jolt.vm.value.JVal.obj_id(prev_bf)
     } else {
         jolt.vm.value.JVal.nil()
-    }
-    let entries: Vec<(u32, u32)> = Vec.with_capacity(var_ids.len())
-    for i in 0..var_ids.len() {
-        entries.push((var_ids[i], cell_objs[i]))
     }
     let new_bf = jolt.vm.heap.alloc_obj_id(mut vm.heap, .BindingFrame {
         owner_id
