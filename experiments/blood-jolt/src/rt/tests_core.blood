@@ -2028,6 +2028,40 @@ test "jolt_rt_core_multi_map_lazy_order_and_shortest_input" {
         "[[] [nil 7] [nil] [nil 7] [[nil 7] [false 8]] [nil false] [] [] [30 33] [10] [false nil]]")
 }
 
+test "jolt_rt_core_lazy_inputs_keep_array_and_seqable_dispatch" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (deftype StreamSource [xs] clojure.lang.Seqable (seq [_] (seq xs)))
+    (let [xs (int-array [3 5 7])
+          ys (StreamSource. [nil false 9])
+          end (lazy-seq (throw (ex-info "forced past reduced" {})))]
+      [(vec (map vector xs ys (range)))
+       (vec (map + (int-array 0) end))
+       (vec (reductions + 0 xs))
+       (vec (reductions conj [] ys))
+       (vec (concat [0] [] xs ys))
+       (vec (reductions (fn [_ x] (reduced x)) 4 (cons 5 end)))])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[[3 nil 0] [5 false 1] [7 9 2]] [] [0 3 8 15] [[] [nil] [nil false] [nil false 9]] [0 3 5 7 nil false 9] [4 5]]")
+}
+
+test "jolt_rt_core_lazy_sequences_keep_their_private_cursors" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [xs (concat [0] [1] [2] [3])
+          ys (concat [0 1] [2])
+          zs (map + [1 2] [3 4])
+          sums (reductions + 0 [1 2 3])]
+      (with-redefs [first (constantly 17) rest (constantly nil)]
+        [(vec xs) (vec ys) (vec zs) (vec sums)]))
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[0 1 2 3] [0 1 2] [4 6] [0 1 3 6]]")
+}
+
 test "jolt_rt_core_memoize_arguments_results_and_retries" {
     let (vm, rt) = boot_vm()
     let src = """
