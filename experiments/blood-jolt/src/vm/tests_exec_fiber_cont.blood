@@ -3906,6 +3906,22 @@ priv fn w2_fx(n: i64) -> jolt.vm.value.JVal {
     jolt.vm.value.JVal.fixnum(n)
 }
 
+test "jolt_vm_conj_small_vector_batch_publishes_only_the_final_tail" {
+    let vm = jolt.vm.eval.Vm.new()
+    let meta = vm.heap.empty_map_val
+    let base = jolt.vm.ops.vec_from_slice_with_meta(mut vm.heap, [w2_fx(1)], meta)
+    let args = [base, w2_fx(2), jolt.vm.value.JVal.nil(), w2_fx(4)]
+    for n in [3u64, 4] {
+        let before = vm.heap.total_allocs
+        let result = jolt.vm.eval.try_call_pure_builtin(mut vm, jolt.vm.eval.HFN_ST_CONJ, args[0..n])
+        let .Some(.Ok(out)) = result else { assert false; return }
+        assert vm.heap.total_allocs == before + 1
+        assert jolt.vm.ops.vec_count(vm.heap, base) == 1 && jolt.vm.ops.vec_count(vm.heap, out).to_u64() == n
+        assert jolt.vm.ops.coll_meta(vm.heap, out) == meta
+        for i in 1..n { assert jolt.vm.ops.vec_nth(vm.heap, out, i.to_u32()).ok() == .Some(args[i]) }
+    }
+}
+
 test "jolt_vm_variadic_pure_builtins_and_gc_sweep_pool" {
     let vm = jolt.vm.eval.Vm.new()
 

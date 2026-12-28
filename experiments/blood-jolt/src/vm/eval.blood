@@ -5228,6 +5228,15 @@ priv fn fast_eval_small(
         HFN_ST_CONJ => {
             if argc == 0u64 { return .Some(.Ok(vm.heap.empty_vec_val)) }
             if argc == 1u64 { return .Some(.Ok(a0)) }
+            // All operands are already evaluated. Append a short vector
+            // batch without allocating a persistent wrapper per item.
+            if (argc == 3 || argc == 4) && a0.is_obj() {
+                let oid = a0.as_obj_id().to_u64()
+                if oid < vm.heap.objs.len() && vm.heap.objs[oid].alive && vm.heap.objs[oid].obj is .Vector { .. } {
+                    let items = [a1, a2, a3]
+                    return .Some(fast_map_err(mut vm, jolt.vm.ops.vec_conj_multi(mut vm.heap, a0, items[0..argc - 1])))
+                }
+            }
             if fast_is_deftype(vm.heap, a0)
                 || jolt.vm.ops.is_custom_sorted(vm.heap, a0)
                 || (fast_is_map(vm.heap, a0)
