@@ -2373,6 +2373,24 @@ test "jolt_vm_fixnum_key_matches_and_slab_cap_ptr_gen" {
     assert jolt.vm.ops.map_get(heap, hm, jolt.vm.value.JVal.fixnum(123), nf) == jolt.vm.value.JVal.fixnum(369)
 }
 
+test "jolt_vm_gc_full_blocks_recycle_only_spilled_captures" {
+    let heap = jolt.vm.heap.Heap.new()
+    let nil = jolt.vm.value.JVal.nil()
+    while heap.objs.len() < 64 {
+        let v = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: nil })
+        heap.host_roots.push(v)
+    }
+    for _ in 0..64u64 {
+        let _ = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: 0, upvalues: .Two(nil, nil), meta: nil })
+        let _ = jolt.vm.heap.alloc_obj(mut heap, .Closure { proto_id: 1, upvalues: .Many([nil, nil, nil, nil]), meta: nil })
+    }
+    let stats = jolt.vm.gc.collect_with_roots(mut heap, [])
+    assert stats.freed_objs == 128 && heap.free_jval_vecs.len() == 64
+    for buf in heap.free_jval_vecs { assert buf.is_empty() }
+    let (start, end) = jolt.vm.heap.next_obj_span(heap, 128)
+    assert start == 64 && end == 192
+}
+
 test "jolt_vm_gc_full_blocks_preserve_generations_and_dead_notifications" {
     let heap = jolt.vm.heap.Heap.new()
     // The first word also holds the permanent empty collections.

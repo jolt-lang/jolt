@@ -579,17 +579,29 @@ priv fn drain_worklists(mut gc: GcState, heap: jolt.vm.heap.Heap) {
     }
 }
 
+@inline(never)
+priv fn recycle_environment(mut obj: jolt.vm.heap.HeapObj, mut pool: Vec<Vec<jolt.vm.value.JVal>>) {
+    let old = std.mem.replace(mut obj, .Free)
+    if move old is .Closure { upvalues: .Many(buf), .. } {
+        buf.clear()
+        pool.push(move buf)
+    }
+}
+
 @inline(always)
 @overflow(wrap)
 priv fn clear_slot(
-    mut heap: jolt.vm.heap.Heap, mut dead_out: SweepDeadList, i: u64,
+    mut slot: jolt.vm.heap.HeapSlot,
+    mut pool: Vec<Vec<jolt.vm.value.JVal>>,
+    mut jvm_ids: Map<u64, jolt.vm.heap.JvmValIdentity>,
+    mut dead_out: SweepDeadList, i: u64,
     old_gen: u32, has_jvm_ids: bool, collect_dead: bool
 ) {
     if has_jvm_ids || collect_dead {
-        match heap.objs[i].obj {
+        match slot.obj {
             .JvmObj { kind, payload_idx, .. } => {
                 if has_jvm_ids {
-                    let _ = heap.jvm_val_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen))
+                    let _ = jvm_ids.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen))
                 }
                 if collect_dead {
                     dead_out.dead_jvm_objs.push((kind, payload_idx))
@@ -608,10 +620,20 @@ priv fn clear_slot(
             _ => ()
         }
     }
-    heap.objs[i].alive = false
-    heap.objs[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
-    heap.objs[i].local_rc = jolt.vm.heap.RC_UNPROVED
-    heap.objs[i].gen = old_gen + 1u32
+    slot.alive = false
+    slot.flags = jolt.vm.heap.SLOT_FLAG_NONE
+    slot.local_rc = jolt.vm.heap.RC_UNPROVED
+    slot.gen = old_gen + 1u32
+
+    // Only spilled environments own buffers. Recycle them at the point
+    // of release so the state of the pool never forces a per-bit sweep.
+    if slot.obj is .Closure { upvalues: .Many(values), .. }
+        && !values.is_empty() && values.len() <= 16
+        && pool.len() < jolt.vm.heap.MAX_RECYCLED_VECS {
+        recycle_environment(mut slot.obj, mut pool)
+    } else {
+        slot.obj = .Free
+    }
 }
 
 @overflow(wrap)
@@ -628,7 +650,6 @@ pub fn sweep_heap_with_dead(
     let has_str_hashes = !heap.canonical_str_hashes.is_empty()
     let freed_objs: u64 = 0
     let obj_words = heap.obj_alive_bits.len()
-    let jval_pool_open = heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS
     let untracked = !has_ref_versions && !has_edit_toks && !has_canon_hashes && !has_shared_maps && !has_jvm_ids
     let w = obj_words
     while w > 0u64 {
@@ -644,12 +665,12 @@ pub fn sweep_heap_with_dead(
             // Fully dead blocks need neither a bit scan nor per-object
             // bookkeeping for absent side tables. Keep the usual descending
             // free-list order, generation changes and external finalizers.
-            if dead == std.u64.MAX && untracked && !jval_pool_open {
+            if dead == std.u64.MAX && untracked {
                 for offset in 0..64u64 {
                     let i = base + (63 - offset)
                     let old_gen = heap.objs[i].gen
-                    clear_slot(mut heap, mut dead_out, i, old_gen, false, collect_dead)
-                    heap.objs[i].obj = .Free
+                    clear_slot(mut heap.objs[i], mut heap.free_jval_vecs, mut heap.jvm_val_ids,
+                        mut dead_out, i, old_gen, false, collect_dead)
                 }
                 heap.free_objs.push_run(base.to_u32(), (base + 64).to_u32())
                 heap.live_objs -= 64
@@ -666,28 +687,8 @@ pub fn sweep_heap_with_dead(
                 alive_w ^= mask
                 if i < heap.objs.len() && heap.objs[i].alive {
                     let old_gen = heap.objs[i].gen
-                    clear_slot(mut heap, mut dead_out, i, old_gen, has_jvm_ids, collect_dead)
-                    let can_recycle = if jval_pool_open {
-                        match heap.objs[i].obj {
-                            .Closure { upvalues: .Many(upvalues), .. } => !upvalues.is_empty() && upvalues.len() <= 16u64
-                            _ => false
-                        }
-                    } else {
-                        false
-                    }
-                    if can_recycle {
-                        let dead_obj = std.mem.replace(mut heap.objs[i].obj, .Free)
-                        match move dead_obj {
-                            .Closure { upvalues: .Many(upvalues), .. } => {
-                                upvalues.clear()
-                                heap.free_jval_vecs.push(move upvalues)
-                                jval_pool_open = heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS
-                            }
-                            _ => ()
-                        }
-                    } else {
-                        heap.objs[i].obj = .Free
-                    }
+                    clear_slot(mut heap.objs[i], mut heap.free_jval_vecs, mut heap.jvm_val_ids,
+                        mut dead_out, i, old_gen, has_jvm_ids, collect_dead)
                     if has_ref_versions { let _ = heap.local_ref_versions.remove(i.to_u32()) }
                     if has_edit_toks {
                         let _ = heap.active_edit_tokens.remove(i.to_u32())
