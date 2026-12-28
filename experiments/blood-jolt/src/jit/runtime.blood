@@ -6027,6 +6027,18 @@ priv fn write_obj_fast_entry(mut engine: JitEngine, heap: jolt.vm.heap.Heap, oid
             w1 = jolt.vm.ops.queue_peek(heap, jolt.vm.value.JVal.obj_id(oid.to_u32())).word
             write_w = 3u8
         }
+        .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+            // Only whole, flat vectors can use the indexed view stub.
+            if offset < len && len <= 32 && chunk_vec.is_obj()
+                && heap.objs[chunk_vec.as_obj_id().to_u64()].obj is .Vector { count, root, tail_off, tail_len, .. }
+                && count == len && root == jolt.vm.value.NO_ID && tail_len.to_u32() == count {
+                meta = jolt.jit.cells.CHUNK_TAG | (offset.to_u64() << 16) | ((len - offset).to_u64() << 32)
+                w1 = heap.jval_slab.get(tail_off.to_u64() + offset.to_u64())
+                w2 = chunk_vec.word
+                w3 = more.word
+                write_w = 3u8
+            }
+        }
         .VecSeq { vec_val, idx, end, rev, .. } => {
             if idx < end {
                 let pos = if rev { end - 1u32 } else { idx }
@@ -8845,7 +8857,7 @@ priv fn fast_sp_user_host_leaf(
         engine.burst_regs[dst_idx] = jolt.vm.value.JVal.obj_id(oid).word
         let ou = oid.to_u64()
         if ou < of_len {
-            engine.obj_fast[ou * OF_WORDS + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_OTHER_NON_LAZY | v_flag
+            write_obj_fast_entry(mut engine, vm.heap, ou)
             return if vmeta.is_nil() { 1u8 } else { 2u8 }
         }
         jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)

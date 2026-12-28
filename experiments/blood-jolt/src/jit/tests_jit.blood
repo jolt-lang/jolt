@@ -6569,6 +6569,61 @@ test "jolt_jit_vecseq_small_vector_staged_forks_survive_collection" {
     }
 }
 
+test "jolt_jit_chunked_seq_advances_keep_backing_and_unforced_tail" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !(jolt.jit.host.detect_target().arch is .Arm64) { return }
+            for quantum in [1u64, 10000] {
+                for size in [2u32, 3, 12, 32] {
+                    let vm = jolt.vm.eval.Vm.new()
+                    let xs: Vec<jolt.vm.value.JVal> = []
+                    for i in 0..size { xs.push(jolt.vm.value.JVal.fixnum(100 + i.to_i64())) }
+                    let v = jolt.vm.ops.vec_from_slice(mut vm.heap, xs)
+                    let nil = jolt.vm.value.JVal.nil()
+                    let more = jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {
+                        thunk: nil, seq_val: nil, realized: false, meta: nil
+                    })
+                    let chunk = jolt.vm.heap.alloc_obj(mut vm.heap, .ChunkedSeq {
+                        chunk_vec: v, offset: 0, len: size, more, meta: nil
+                    })
+                    let pb = jolt.rt.seq_transduce.ProtoBuilder.new("chunk-walk", "test", 5)
+                    pb.add_arity(1, false)
+                    pb.emit_abc(jolt.vm.bytecode.OP_SEQ, 1, 0, 0)
+                    for _ in 2..size { pb.emit_abc(jolt.vm.bytecode.OP_NEXT, 1, 1, 0) }
+                    pb.emit_abc(jolt.vm.bytecode.OP_NEXT, 2, 1, 0)
+                    pb.emit_abc(jolt.vm.bytecode.OP_REST, 3, 1, 0)
+                    pb.emit_abc(jolt.vm.bytecode.OP_FIRST, 1, 2, 0)
+                    pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 4, 2, 2)
+                    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 4, 0)
+                    pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 4, 1, 2)
+                    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 4, 0, 0)
+                    let pid = pb.finish(mut vm)
+                    vm.protos[pid.to_u64()].call_count = 5
+                    let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [chunk], quantum, 1)
+                    let .Ok(out) = res else { assert false; return }
+                    if quantum == 10000 { assert yields == 0 }
+                    jolt.vm.heap.push_root(mut vm.heap, out)
+                    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+                    assert jolt.vm.ops.vec_nth(vm.heap, out, 0).ok() == .Some(xs[size.to_u64() - 1])
+                    let .Ok(pair) = jolt.vm.ops.vec_nth(vm.heap, out, 1) else { assert false; return }
+                    let .Ok(left) = jolt.vm.ops.vec_nth(vm.heap, pair, 0) else { assert false; return }
+                    let .Ok(right) = jolt.vm.ops.vec_nth(vm.heap, pair, 1) else { assert false; return }
+                    assert left != right
+                    for tail in [left, right] {
+                        let .ChunkedSeq { chunk_vec, offset, len, more: rest, meta } =
+                            vm.heap.objs[tail.as_obj_id().to_u64()].obj else { assert false; return }
+                        assert chunk_vec == v && offset == size - 1 && len == size && meta.is_nil()
+                        assert rest == more && vm.heap.objs[rest.as_obj_id().to_u64()].alive
+                        assert jolt.vm.ops.seq_first(mut vm.heap, tail) == xs[size.to_u64() - 1]
+                        let .Ok(end) = jolt.vm.ops.seq_rest_checked(mut vm.heap, tail) else { assert false; return }
+                        assert end == more
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "jolt_jit_vecseq_forward_reverse_and_forks" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

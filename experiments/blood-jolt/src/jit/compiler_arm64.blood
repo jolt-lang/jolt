@@ -1322,6 +1322,7 @@ pub const SP_OBJ_SYM: u64 = 24u64
 pub const SP_OBJ_VECSEQ: u64 = 25u64
 pub const SP_OBJ_QUEUE: u64 = 26u64
 pub const SP_OBJ_MULTIMETHOD: u64 = 27u64
+pub const SP_OBJ_CHUNKED: u64 = 28u64
 
 pub const SP_OF_FLAG_HAS_META: u64 = 4u64
 pub const SP_OF_FLAG_FIELDS_INLINE: u64 = 8u64
@@ -1706,7 +1707,7 @@ priv fn sp_seq_presence_only(plan: jolt.jit.plan.JitPlan, i: u64, dst: u16) -> b
     (live & (1u64 << dst.to_u64())) == 0u64
 }
 
-// Stage a forward VecSeq at X10 over X3. Only a rootless vector has
+// Stage a view at X10 over X3 with tag X9 and tail X0. Only a rootless vector has
 // both inline elements and, above two items, a flat tail descriptor.
 // Stack, subvector and trie views continue through the helper.
 priv fn emit_sp_vector_view(mut a: jolt.jit.arm64_asm.AsmBuf, stage: u64, miss: u64) {
@@ -1719,9 +1720,8 @@ priv fn emit_sp_vector_view(mut a: jolt.jit.arm64_asm.AsmBuf, stage: u64, miss: 
     a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, miss)
     a.sub_reg(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X10)
-    a.lsl_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X15, 32)
+    a.add_reg_lsl(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X15, 32)
     a.add_reg_lsl(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10, 16)
-    a.movk(jolt.jit.arm64_asm.X9, jolt.jit.cells.BACKED_VIEW_TAG.to_u16(), 0)
     a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
     let slab = a.new_label()
     a.cmp_imm(jolt.jit.arm64_asm.X10, 2)
@@ -1747,9 +1747,10 @@ priv fn emit_sp_vector_view(mut a: jolt.jit.arm64_asm.AsmBuf, stage: u64, miss: 
 
 priv fn emit_sp_views_and_advance(
     mut a: jolt.jit.arm64_asm.AsmBuf, entry_view: u64, entry_tail: u64, seq_ret_self: u64, seq_advance: u64,
-    vec_view: u64, vec_tail: u64, hit_nil: u64, hit_empty_list: u64, hit_lbl: u64, miss_lbl: u64
+    vec_view: u64, vec_tail: u64, chunk_tail: u64, hit_nil: u64, hit_empty_list: u64, hit_lbl: u64, miss_lbl: u64
 ) {
     let stage_view = a.new_label()
+    let stage_cell = a.new_label()
     a.bind_label(entry_view)
     let _ = a.cbnz_label(jolt.jit.arm64_asm.X9, seq_ret_self)
     a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
@@ -1763,6 +1764,7 @@ priv fn emit_sp_views_and_advance(
     a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.cells.ENTRY_TAIL_META)
     a.bind_label(stage_view)
     a.mov_imm64(jolt.jit.arm64_asm.X0, 0)
+    a.bind_label(stage_cell)
     a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_CELL_STUB_ADDR))
     a.br_reg(jolt.jit.arm64_asm.X16)
 
@@ -1801,7 +1803,25 @@ priv fn emit_sp_views_and_advance(
     a.bind_label(vec_tail)
     a.mov_imm64(jolt.jit.arm64_asm.X10, 1)
     a.bind_label(indexed)
-    emit_sp_vector_view(mut a, stage_view, miss_lbl)
+    a.mov_imm64(jolt.jit.arm64_asm.X0, 0)
+    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.cells.BACKED_VIEW_TAG)
+    let load_element = a.new_label()
+    let _ = a.b_label(load_element)
+
+    // Stay within the chunk. At its end, next may have to realize
+    // the tail, whereas rest may return it untouched.
+    a.bind_label(chunk_tail)
+    a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, 1)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LS, miss_lbl)
+    a.ubfx(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X13, 16, 16)
+    a.add_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X10, 1)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X14, 24)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 16)
+    emit_sp_load_obj_meta(mut a, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, miss_lbl)
+    a.mov_imm64(jolt.jit.arm64_asm.X9, jolt.jit.cells.CHUNK_TAG)
+    a.bind_label(load_element)
+    emit_sp_vector_view(mut a, stage_cell, miss_lbl)
 }
 
 const SP_SEQ_PRESENCE: u16 = 4
@@ -1833,6 +1853,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let seq_advance = a.new_label()
     let vec_view = a.new_label()
     let vec_tail = a.new_label()
+    let chunk_tail = a.new_label()
     let range_tail = a.new_label()
 
     // Handle nil directly.
@@ -1885,6 +1906,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_ret_self)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_ret_self)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_ret_self)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_MAP_ENTRY.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, entry_view)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
@@ -1935,6 +1958,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, first_load)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, first_load)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, first_load)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_MAP_ENTRY.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, first_load)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
@@ -1982,6 +2007,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_advance)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_advance)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, chunk_tail)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_RANGE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, rest_chk_range)
     let _ = a.b_label(miss_lbl)
@@ -2024,6 +2051,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_advance)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_advance)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, chunk_tail)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_RANGE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_chk_range)
     let _ = a.b_label(miss_lbl)
@@ -2066,6 +2095,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_lbl)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_lbl)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_lbl)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, next_tail_cnt)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
@@ -2098,7 +2129,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.sub_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0, 1)
     emit_sp_stage_range(mut a)
 
-    emit_sp_views_and_advance(mut a, entry_view, entry_tail, seq_ret_self, seq_advance, vec_view, vec_tail,
+    emit_sp_views_and_advance(mut a, entry_view, entry_tail, seq_ret_self, seq_advance, vec_view, vec_tail, chunk_tail,
         hit_nil, hit_empty_list, hit_lbl, miss_lbl)
 
     a.bind_label(hit_empty_list)
@@ -2224,6 +2255,8 @@ priv fn emit_sp_h1_seq_and_range(
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, sc_me)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, sc_me)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, sc_me)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, sc_queue)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LAZY_UNREALIZED.to_u16())
@@ -2346,6 +2379,8 @@ priv fn emit_sp_h1_seq_and_range(
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_OTHER_NON_LAZY.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECTOR.to_u16())
@@ -2512,6 +2547,8 @@ priv fn emit_sp_h1_coll_preds(
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_OTHER_NON_LAZY.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_LIST.to_u16())
@@ -2539,6 +2576,8 @@ priv fn emit_sp_h1_coll_preds(
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_OTHER_NON_LAZY.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
     a.sub_imm(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, 2u16)
@@ -2562,6 +2601,8 @@ priv fn emit_sp_h1_coll_preds(
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_OTHER_NON_LAZY.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
@@ -3172,6 +3213,8 @@ priv fn emit_sp_h2_can_eager_into(
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECSEQ.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_CHUNKED.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_OTHER_NON_LAZY.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
     let _ = a.b_label(hit_false)

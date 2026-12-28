@@ -58,6 +58,10 @@ priv fn active_regs(engine: jolt.jit.runtime.JitEngine, n: u64) -> u64 {
 pub const BACKED_VIEW_BIT: u8 = 15
 pub const BACKED_VIEW_TAG: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
     | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8) | (1u64 << BACKED_VIEW_BIT.to_u64())
+// A chunk also needs its tail. Its remaining count is local to the
+// backing vector and must never satisfy a count of the whole sequence.
+pub const CHUNK_TAG: u64 = jolt.jit.compiler_arm64.SP_OBJ_CHUNKED
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
 pub const ENTRY_VIEW_META: u64 = BACKED_VIEW_TAG | (2u64 << 32)
 
 pub const ENTRY_TAIL_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
@@ -83,6 +87,7 @@ pub fn closure_meta(pid: u32, count: u16) -> u64 {
 
 pub fn uses_third_word(header: u64) -> bool {
     (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_RANGE
+        || (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CHUNKED
         || ((header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CLOSURE && (header >> 16).to_u16() == 3)
 }
 
@@ -121,6 +126,13 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64, z: u6
         let end = idx + (header >> 32).to_u32()
         return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .VecSeq {
             vec_val: b, idx, end, rev: false, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if (header & 0xFFFF) == CHUNK_TAG {
+        let offset = (header >> 16).to_u16().to_u32()
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .ChunkedSeq {
+            chunk_vec: b, offset, len: offset + (header >> 32).to_u32(),
+            more: jolt.vm.value.JVal { word: z }, meta: jolt.vm.value.JVal.nil()
         })
     }
     if header == RANGE_META {
