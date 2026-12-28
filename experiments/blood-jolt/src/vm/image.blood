@@ -1946,7 +1946,7 @@ priv struct DecodedHeapMeta {
     pub next_gc_threshold: u64
     pub host_roots: Vec<jolt.vm.value.JVal>
     pub objs: Vec<jolt.vm.heap.HeapSlot>
-    pub free_objs: Vec<u32>
+    pub free_objs: jolt.vm.heap.FreeSlots
     pub live_objs: u64
     pub pending_sorted_maps: Vec<PendingSortedMap>
     pub pending_btree_seqs: Vec<PendingBTreeSeq>
@@ -1975,7 +1975,7 @@ priv fn decode_heap_objs(
     }
 
     let objs: Vec<jolt.vm.heap.HeapSlot> = Vec.with_capacity(n)
-    let free_objs: Vec<u32> = []
+    let free_objs = jolt.vm.heap.FreeSlots.new()
     let live_objs: u64 = 0
     let pending_sorted_maps: Vec<PendingSortedMap> = []
     let pending_btree_seqs: Vec<PendingBTreeSeq> = []

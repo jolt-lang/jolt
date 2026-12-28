@@ -627,20 +627,7 @@ pub fn sweep_heap_with_dead(
     let has_ref_versions = !heap.local_ref_versions.is_empty()
     let has_str_hashes = !heap.canonical_str_hashes.is_empty()
     let freed_objs: u64 = 0
-    let dead_obj_est: u64 = 0u64
     let obj_words = heap.obj_alive_bits.len()
-    let obj_marked_words = heap.obj_marked_bits.len()
-    for ew in 0..obj_words {
-        let aw = heap.obj_alive_bits[ew]
-        let mw = if ew < obj_marked_words { heap.obj_marked_bits[ew] } else { 0u64 }
-        let d = aw & (mw ^ std.u64.MAX)
-        if d != 0u64 {
-            dead_obj_est += std.u64.popcount(d)
-        }
-    }
-    if dead_obj_est > 0u64 {
-        heap.free_objs.reserve(dead_obj_est)
-    }
     let jval_pool_open = heap.free_jval_vecs.len() < jolt.vm.heap.MAX_RECYCLED_VECS
     let untracked = !has_ref_versions && !has_edit_toks && !has_canon_hashes && !has_shared_maps && !has_jvm_ids
     let w = obj_words
@@ -663,8 +650,8 @@ pub fn sweep_heap_with_dead(
                     let old_gen = heap.objs[i].gen
                     clear_slot(mut heap, mut dead_out, i, old_gen, false, collect_dead)
                     heap.objs[i].obj = .Free
-                    heap.free_objs.push(i.to_u32())
                 }
+                heap.free_objs.push_run(base.to_u32(), (base + 64).to_u32())
                 heap.live_objs -= 64
                 freed_objs += 64
                 heap.obj_alive_bits[w] = 0

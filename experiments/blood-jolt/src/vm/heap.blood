@@ -428,9 +428,52 @@ pub struct JvmValIdentity {
     pub hash_code: i32
 }
 
+// Sweep returns ids in descending order. Keep each contiguous interval
+// as a bump cursor, with a stack of older intervals for fragmented heaps.
+// This preserves LIFO order across GC, image load and transaction rollback.
+pub struct FreeSlots {
+    first: u32
+    limit: u32
+    older: Vec<(u32, u32)>
+}
+
+pub fn FreeSlots.new() -> FreeSlots {
+    FreeSlots { first: 0, limit: 0, older: [] }
+}
+
+pub fn FreeSlots.len(slots: FreeSlots) -> u64 {
+    let n = (slots.limit - slots.first).to_u64()
+    for span in slots.older { n += (span.1 - span.0).to_u64() }
+    n
+}
+
+pub fn FreeSlots.push_run(mut slots: FreeSlots, first: u32, limit: u32) {
+    if limit != slots.first {
+        if slots.first != slots.limit { slots.older.push((slots.first, slots.limit)) }
+        slots.limit = limit
+    }
+    slots.first = first
+}
+
+pub fn FreeSlots.push(mut slots: FreeSlots, id: u32) {
+    slots.push_run(id, id + 1)
+}
+
+@inline(always)
+priv fn FreeSlots.take(mut slots: FreeSlots) -> u32 {
+    let id = slots.first
+    slots.first += 1
+    if slots.first == slots.limit {
+        let (first, limit) = slots.older.pop() ?? (0u32, 0u32)
+        slots.first = first
+        slots.limit = limit
+    }
+    id
+}
+
 pub struct Heap {
     pub objs: Vec<HeapSlot>
-    pub free_objs: Vec<u32>
+    pub free_objs: FreeSlots
     pub live_objs: u64
     pub obj_alive_bits: Vec<u64>
     pub obj_marked_bits: Vec<u64>
@@ -531,7 +574,7 @@ pub struct Heap {
 pub fn Heap.new() -> Heap {
     let h = Heap {
         objs: []
-        free_objs: []
+        free_objs: FreeSlots.new()
         live_objs: 0
         obj_alive_bits: []
         obj_marked_bits: []
@@ -768,11 +811,12 @@ pub fn set_jvm_val_identity(mut heap: Heap, v: jolt.vm.value.JVal, kind: u32, eq
 // A free-list pop may be followed by a nonadjacent slot or an append.
 @inline(always)
 pub fn next_obj_ids(heap: Heap) -> (u64, u64) {
-    let n = heap.free_objs.len()
-    if heap.arena_depth == 0u32 && n > 0 {
-        let first = heap.free_objs[n - 1].to_u64()
-        let second = if n > 1 { heap.free_objs[n - 2].to_u64() } else { heap.objs.len() }
-        (first, second)
+    if heap.arena_depth == 0 && heap.free_objs.first < heap.free_objs.limit {
+        let first = heap.free_objs.first
+        if first + 1 < heap.free_objs.limit { return (first.to_u64(), first.to_u64() + 1) }
+        let n = heap.free_objs.older.len()
+        let second = if n > 0 { heap.free_objs.older[n - 1].0.to_u64() } else { heap.objs.len() }
+        (first.to_u64(), second)
     } else {
         (heap.objs.len(), heap.objs.len() + 1)
     }
@@ -793,10 +837,8 @@ pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
     } else {
         SLOT_FLAG_NONE
     }
-    let id = if heap.arena_depth == 0u32 && !heap.free_objs.is_empty() {
-        let last = heap.free_objs.len() - 1
-        let reused = heap.free_objs[last]
-        heap.free_objs.truncate(last)
+    let id = if heap.arena_depth == 0u32 && heap.free_objs.first < heap.free_objs.limit {
+        let reused = heap.free_objs.take()
         if heap.tx_recording {
             heap.tx_reused_objs.push(reused)
         }
