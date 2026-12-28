@@ -1121,10 +1121,8 @@
   ;; still reaches java.io.PushbackReader.
   ;; A throwable is captured where it is constructed, so the node takes the
   ;; form's position as a call's does.
-  (let [node (host-new (or (deftype-ctor-class ctx class) class)
-                       (mapv #(analyze ctx % env) args))
-        p (or (form-position form) (current-form-position))]
-    (if p (assoc node :pos p) node)))
+  (assoc (host-new (or (deftype-ctor-class ctx class) class) (mapv #(analyze ctx % env) args))
+         :pos (or (form-position form) (current-form-position))))
 
 ;; jolt.ffi/__ccallable: the foreign-CALLBACK form (via the jolt.ffi/foreign-callable
 ;; macro) — the inverse of __cfn. It wraps a jolt fn as a C-callable function
