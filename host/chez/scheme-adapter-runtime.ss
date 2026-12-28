@@ -649,6 +649,8 @@
 ;; sa-arch probes past it.
 (define (sa-arch-for-tag m)
   (cond ((sa-tag-contains? m "arm64") 'arm64)
+        ;; LoongArch's la64le contains "a6", and was taken for x86-64
+        ((sa-tag-contains? m "la64") 'other)
         ((sa-tag-contains? m "a6") 'x86-64)
         ((sa-tag-contains? m "i3") 'i386)
         (else 'other)))
@@ -677,6 +679,8 @@
         ((or (string=? s "x86_64") (string=? s "amd64") (string=? s "AMD64")) 'x86-64)
         ((or (string=? s "aarch64") (string=? s "arm64") (string=? s "ARM64")) 'arm64)
         ((or (string=? s "i386") (string=? s "i686") (string=? s "x86")) 'i386)
+        ;; an iOS device answers its model, and every 64-bit one is arm64
+        ((sa-apple-model-name? s) 'arm64)
         (else #f)))
 
 (define (sa-probe-arch-name)
@@ -720,6 +724,30 @@
                             (loop (fx+ i 1) (cons (integer->char b) acc)))))))
              (lambda () (foreign-free buf)))))))
 (define (sa-uname-machine) (sa-uname-field 4))
+
+;; (sa-machine-name) -> string | #f
+;; The machine as the OS spells it, what `uname -m` prints: for a host sa-arch
+;; calls 'other, whose name is still worth reporting. Contract: that string, for
+;; naming only (no logic branches on it). Degradation: #f.
+(define (sa-machine-name)
+  (and (not (eq? (sa-os-family) 'windows)) (sa-uname-machine)))
+
+;; (sa-ios-device?) -> boolean
+;; Whether this Darwin process runs on an iOS device rather than a Mac, which
+;; sa-os-family deliberately does not say. The tag cannot answer: a pb build
+;; names no OS. uname's machine field can: a device answers its model there
+;; ("iPhone18,1") and a Mac its architecture. Contract: #t only on a device; the
+;; simulator answers its Mac's architecture, so #f. Degradation: #f.
+(define sa-ios-device-cache 'unset)
+(define (sa-ios-device?)
+  (when (eq? sa-ios-device-cache 'unset)
+    (set! sa-ios-device-cache
+      (and (eq? (sa-os-family) 'macos) (sa-apple-model-name? (sa-uname-machine)))))
+  sa-ios-device-cache)
+;; Every Apple model identifier is a name and two numbers around a comma, and no
+;; architecture name has one. Split out for the gate, which has no device.
+(define (sa-apple-model-name? machine)
+  (and machine (sa-tag-contains? machine ",")))
 
 ;; (sa-os-release) -> string | #f
 ;; The operating system's own version string, what its version tool prints:

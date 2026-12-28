@@ -148,6 +148,9 @@
       (= op :local) (note-free! refs bound (:name n))
       (= op :fn) (walk-free-fn refs n bound)
       (or (= op :let) (= op :loop)) (walk-free-let refs n bound)
+      (= op :let-values)
+      (do (walk-free-names refs (:init n) bound)
+          (walk-free-names refs (:body n) (into bound (:names n))))
       (= op :try) (walk-free-try refs n bound)
       :else
       (reduce-ir-children (fn [acc c] (walk-free-names refs c bound) acc) nil n))))

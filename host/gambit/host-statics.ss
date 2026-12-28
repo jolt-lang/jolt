@@ -321,7 +321,10 @@
           ((string=? k "file.separator") "/")
           ((string=? k "path.separator") ":")
           ((string=? k "user.dir") (current-directory))
-          ((string=? k "user.home") (or (getenv "HOME" #f) ""))
+          ((string=? k "user.home")
+           ;; "?" is the JVM's answer when it knows no home directory: "" would
+           ;; turn ~/x into the relative path x.
+           (let ((h (getenv "HOME" #f))) (if (and h (not (string=? h ""))) h "?")))
           ((string=? k "java.io.tmpdir") (or (getenv "TMPDIR" #f) "/tmp"))
           ((pair? dflt) (car dflt))
           (else jolt-nil))))

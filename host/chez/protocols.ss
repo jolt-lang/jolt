@@ -269,9 +269,22 @@
 ;; procedure name to the protocol method it implements, so a tail call to the
 ;; protocol fn lands below the impl's live frame. A host without one keeps none.
 (define protocol-impl-hook (lambda (proto method fn) #f))
-(define (register-protocol-method type-tag proto method fn)
-  (protocol-impl-hook proto method fn)
-  (note-reduce-impl! type-tag proto fn)
+;; An impl as every dispatch path applies it, a procedure: extend takes any IFn (a
+;; keyword, a map, a var, a multimethod), invoked as one. A nil one is no impl, and
+;; the type's all the same: the call is refused, not sent on to a superclass's.
+(define (protocol-impl-procedure proto method f)
+  (cond ((procedure? f) f)
+        ((jolt-nil? f) (lambda (obj . args) (protocol-miss-throw proto method obj)))
+        (else (case-lambda
+                ((a) (jolt-invoke1 f a))
+                ((a b) (jolt-invoke2 f a b))
+                ((a . more) (apply jolt-invoke f a more))))))
+(define (register-protocol-method type-tag proto method impl)
+  (protocol-impl-hook proto method impl)
+  (let ((fn (protocol-impl-procedure proto method impl)))
+    (note-reduce-impl! type-tag proto fn)
+    (register-protocol-procedure type-tag proto method fn)))
+(define (register-protocol-procedure type-tag proto method fn)
   ;; the epoch bump, the two check-then-creates and the impl write are ONE step:
   ;; split, two threads extending the same type each build their own inner table
   ;; and the second overwrite drops the first's impl entirely.
@@ -354,13 +367,13 @@
 ;; the call's arg count (this + args); fall back to any same-named impl.
 (define (proc-accepts? f n)
   (and (procedure? f) (bitwise-bit-set? (procedure-arity-mask f) n)))
+;; #f when TYPE-TAG declares METHOD only at other arities: that is another method,
+;; and the class the type extends answers this one, as on the JVM.
 (define (find-method-any-protocol-arity type-tag method nargs)
-  (let ((entries (tmi-entries type-tag method)))
-    (and (pair? entries)
-         (let loop ((es entries))
-           (cond ((null? es) (cdar entries))          ; no arity match — any impl
-                 ((proc-accepts? (cdar es) nargs) (cdar es))
-                 (else (loop (cdr es))))))))
+  (let loop ((es (tmi-entries type-tag method)))
+    (cond ((not (pair? es)) #f)
+          ((proc-accepts? (cdar es) nargs) (cdar es))
+          (else (loop (cdr es))))))
 (define (type-satisfies? type-tag proto)
   (let ((ti (hashtable-ref type-registry type-tag #f)))
     (and ti (hashtable-ref ti proto #f) #t)))
@@ -1362,14 +1375,101 @@
     (jch-register-supers! (string-append (chez-current-ns) "." type-name) (list iface)))
   jolt-nil)
 
+;; ---- a method declared and not defined ---------------------------------------
+;; A type that names a protocol or interface in its body has every method of it,
+;; and calling one it does not define is an AbstractMethodError. jolt files only
+;; the methods a type defines, so a call that found none asks here, on its way to
+;; the "No matching method" of a class that has no such member.
+(define (abstract-method-throw obj method-name)
+  (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
+    (string-append "Method " (jolt-class-label obj) "/" (class-munge-name method-name) "() is abstract"))))
+;; Every class has Object's methods, whatever an interface declares.
+(define (object-member? name argc)
+  (or (and (fx=? argc 0) (member name '("hashCode" "toString" "getClass" "notify" "notifyAll" "wait")) #t)
+      (and (fx=? argc 1) (string=? name "equals"))))
+(define (string-contains? s sub)
+  (let ((n (string-length s)) (m (string-length sub)))
+    (let loop ((i 0))
+      (and (fx<=? (fx+ i m) n)
+           (or (string=? (substring s i (fx+ i m)) sub) (loop (fx+ i 1)))))))
+;; Does the interface IFACE leave NAME abstract at ARGC arguments (java/iface-methods.ss)?
+(define (iface-abstract-method? iface name argc)
+  (let ((row (hashtable-ref iface-abstract-methods iface #f)))
+    (and row (string-contains? row (string-append " " name "/" (number->string argc) " ")))))
+;; The same of a jolt protocol, whose every method is abstract, by its var's :sigs.
+(define (protocol-abstract-method? key name argc)
+  (let* ((i (proto-str-index key #\/))
+         (cell (var-cell-lookup (substring key 0 i) (substring key (fx+ i 1) (string-length key))))
+         (v (and cell (var-cell-root cell))))
+    (and v (jolt-protocol-value? v)
+         (let ((m (class-munge-name name)))
+           (let loop ((es (seq->list (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))))
+             (and (pair? es)
+                  (or (and (string=? m (class-munge-name (keyword-t-name (jolt-nth (car es) 0))))
+                           (exists (lambda (args) (fx=? (jolt-count args) (fx+ argc 1)))
+                                   (seq->list (jolt-seq (jolt-get (jolt-nth (car es) 1) (keyword #f "arglists") jolt-nil)))))
+                      (loop (cdr es)))))))))
+(define (abstract-in-any? keys name argc)
+  (and (not (object-member? name argc))
+       (exists (lambda (k)
+                 (if (proto-key-qualified? k)
+                     (protocol-abstract-method? k name argc)
+                     (iface-abstract-method? (if (dotted-name? k) k (jch-fqn-of-simple k)) name argc)))
+               keys)))
+;; What a defrecord's own class defines beside the interfaces it is written with.
+(define record-ifaces
+  '("clojure.lang.IHashEq" "clojure.lang.IKeywordLookup" "clojure.lang.IObj"
+    "clojure.lang.IPersistentMap" "java.util.Map"))
+;; The protocols and interfaces the type TAG was defined with, as their keys.
+(define (tag-declared-ifaces tag)
+  (let ((ti (hashtable-ref type-registry tag #f)))
+    (if ti
+        (filter (lambda (k) (let ((pi (hashtable-ref ti k #f))) (and pi (hashtable-ref pi inline-mark #f))))
+                (vector->list (jolt-with-mutex rec-tbl-mu (hashtable-keys ti))))
+        '())))
+(define (tag-abstract-method? tag name argc)
+  (and (abstract-in-any? (tag-declared-ifaces tag) name argc)
+       (not (and (hashtable-ref chez-record-type-tbl tag #f)
+                 (abstract-in-any? record-ifaces name argc)))))
+;; Has OBJ's type a method NAME of ARGC arguments that it declares and does not
+;; define? Asked once no definition was found. A proxy is not such a type: what
+;; it leaves out raises UnsupportedOperationException.
+(define (abstract-method? obj name argc)
+  (cond ((jrec? obj) (tag-abstract-method? (jrec-rtag obj) name argc))
+        ((jreify? obj)
+         (and (not (jreify-proxy? obj))
+              (abstract-in-any? (filter (lambda (p) (not (reify-proto-retired? obj p))) (jreify-protos obj))
+                                name argc)))
+        (else #f)))
+;; The same question for a core fn that calls one method of one interface (get
+;; and ILookup.valAt): only that interface makes the type one it calls, whatever a
+;; protocol of the program's names its methods. An instance of a type since
+;; redefined goes by its own body: the class graph's row is the new definition's.
+(define (declares-iface? obj iface)
+  (cond ((jrec? obj)
+         (and (not (jrec-record? obj))
+              (if (jrec-retired? obj)
+                  (jrec-declares-class? (jrec-rtag obj) iface)
+                  (jrec-type-isa? obj iface))))
+        ((jreify? obj) (and (reify-isa? obj iface) (not (jreify-proxy? obj))))
+        (else #f)))
+(define (declares-protocol? obj key)
+  (cond ((jrec? obj) (and (member key (tag-declared-ifaces (jrec-rtag obj))) #t))
+        ((jreify? obj) (and (not (jreify-proxy? obj))
+                            (member key (jreify-protos obj))
+                            (not (reify-proto-retired? obj key))))
+        (else #f)))
+
 ;; A dispatch miss is worded as the reference's emit-method-builder words it —
 ;; the method as a keyword, the protocol as its var, the receiver's class by
 ;; name, "nil" for nil — so a caller matching on the reference's message (a
 ;; library's own miss handling, seq.ss's hand-written IKVReduce miss) reads the
 ;; same string here. proto-name is defprotocol's "<ns>/<Name>" key, which is the
 ;; var's print form. jolt-class-name is the java host layer's (host-class.ss,
-;; loaded after this file); a receiver it cannot name reports "?".
+;; loaded after this file); a receiver it cannot name reports "?". A type that
+;; names the protocol in its body has the method, abstract.
 (define (protocol-miss-throw proto-name method-name obj)
+  (when (declares-protocol? obj proto-name) (abstract-method-throw obj method-name))
   (throw-jvm (quote IllegalArgumentException)
              (string-append "No implementation of method: :" method-name
                             " of protocol: #'" proto-name
@@ -1515,7 +1615,11 @@
             (or f (find-protocol-method (jrdesc-rtag desc) proto-name method-name)))))
     ((jreify? obj)
      => (lambda (_)
-          (or (and (not (reify-proto-retired? obj proto-name)) (reify-method-ref obj method-name))
+          (or (and (not (reify-proto-retired? obj proto-name))
+                   (let ((f (reify-method-ref obj method-name)))
+                     (when (and f (jreify-layout obj) (member proto-name (jreify-protos obj)))
+                       (reify-vtable-set! (jreify-layout obj) (intern-pm-key proto-name method-name) f))
+                     f))
               ;; not implemented on the reify — fall back to the protocol's
               ;; extended impls over the reify's host tags (e.g. an Object/default
               ;; extension). malli reifies some protocols and leans on the default.
@@ -1648,7 +1752,7 @@
     ((coll f init) (if reduce-internal-ext? (seq-reduce-internal coll f init) (jolt-reduce1 f init coll)))))
 ;; Does reduce hand COLL to an impl of its own type, rather than walk it?
 (def-var! "clojure.core" "__reduces-itself?"
-  (lambda (coll) (and (or (iface-method coll "reduce" 3) (user-coll-reduce coll)) #t)))
+  (lambda (coll) (and (or (iface-method coll "reduce" 3) (user-coll-reduce coll) (iterable-type? coll)) #t)))
 ;; Fixed-arity entry points the protocol-method shims call: no rest-list, no seq
 ;; round-trip — apply the resolved impl directly. defprotocol emits one clause per
 ;; declared arity that calls the matching dispatchN.
@@ -1658,7 +1762,11 @@
   ((protocol-resolve proto-name method-name obj) obj a))
 (define (protocol-dispatch3 proto-name method-name obj a b)
   ((protocol-resolve proto-name method-name obj) obj a b))
-;; the variadic fallback (a declared arity of 4+ args) takes a seqable rest.
+(define (protocol-dispatch4 proto-name method-name obj a b c)
+  ((protocol-resolve proto-name method-name obj) obj a b c))
+(define (protocol-dispatch5 proto-name method-name obj a b c d)
+  ((protocol-resolve proto-name method-name obj) obj a b c d))
+;; the variadic fallback (a declared arity of 6+ args) takes a seqable rest.
 (define (protocol-dispatch proto-name method-name obj rest-args)
   (let ((rest (if (jolt-nil? rest-args) '() (seq->list rest-args))))
     (apply (protocol-resolve proto-name method-name obj) obj rest)))

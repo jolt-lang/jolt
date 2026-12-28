@@ -2,7 +2,8 @@
   "The Vulkan 1.2 device behind jolt.gpu on Linux (and elsewhere, asked for with
   JOLT_GPU=vulkan). See jolt.gpu/device for what a backend answers.
 
-  Needs the features shaderInt64 and bufferDeviceAddress. Buffers live in
+  Needs the features shaderInt64 and bufferDeviceAddress, and for kernels with
+  byte buffers storageBuffer8BitAccess. Buffers live in
   coherent memory the CPU has mapped, on the device's own heap where it offers
   such memory (integrated GPUs, and discrete ones with resizable BAR)."
   (:require [clojure.string :as str]
@@ -44,6 +45,7 @@
 (defvk vk-end "vkEndCommandBuffer" [:pointer])
 (defvk-void vk-cmd-pipeline "vkCmdBindPipeline" [:pointer :uint32 :uint64])
 (defvk-void vk-cmd-push "vkCmdPushConstants" [:pointer :uint64 :uint32 :uint32 :uint32 :pointer])
+(defvk-void vk-cmd-copy "vkCmdCopyBuffer" [:pointer :uint64 :uint64 :uint32 :pointer])
 (defvk-void vk-cmd-dispatch "vkCmdDispatch" [:pointer :uint32 :uint32 :uint32])
 (defvk-void vk-cmd-barrier "vkCmdPipelineBarrier"
   [:pointer :uint32 :uint32 :uint32 :uint32 :pointer :uint32 :pointer :uint32 :pointer])
@@ -102,12 +104,16 @@
                        :u32 (count exts) :ptr (strings! a exts))
               0 %)))))
 
+;; VkPhysicalDevice8BitStorageFeatures: on? is storageBuffer8BitAccess
+(defn- byte-features! [a on?] (struct! a :u32 1000177000 :ptr 0 :u32 (if on? 1 0) :u32 0 :u32 0))
+
 (defn- describe
   "A physical device as data, with why it cannot be used when it cannot."
   [pd]
   (ffi/with-arena [a]
     (let [props (ffi/alloc a 824)
-          bda (struct! a :u32 1000257000 :ptr 0 :u32 0 :u32 0 :u32 0)
+          eight (byte-features! a false)
+          bda (struct! a :u32 1000257000 :ptr eight :u32 0 :u32 0 :u32 0)
           features (ffi/alloc a 240)
           ;; VkPhysicalDeviceFloatControlsProperties, 17 fields of 4 bytes after
           ;; the header, and the properties it is asked for through
@@ -136,6 +142,7 @@
            :type (ffi/read props :uint32 16)
            :max-groups (mapv #(ffi/read props :uint32 (+ 516 (* 4 %))) (range 3))
            :family family
+           :bytes? (pos? (ffi/read eight :uint32 16))
            :lacks (cond (not new?) "Vulkan 1.2"
                         (zero? (ffi/read features :uint32 (+ 16 160))) "shaderInt64"
                         (zero? (ffi/read bda :uint32 16)) "bufferDeviceAddress"
@@ -176,10 +183,10 @@
 ;; what a driver that is Vulkan over another API lists: MoltenVK
 (def ^:private portability "VK_KHR_portability_subset")
 
-(defn- logical-device [{:keys [pd family]}]
+(defn- logical-device [{:keys [pd family bytes?]}]
   (ffi/with-arena [a]
     (let [queue (struct! a :u32 2 :ptr 0 :u32 0 :u32 family :u32 1 :ptr (struct! a :f32 1.0))
-          bda (struct! a :u32 1000257000 :ptr 0 :u32 1 :u32 0 :u32 0)
+          bda (struct! a :u32 1000257000 :ptr (byte-features! a bytes?) :u32 1 :u32 0 :u32 0)
           features (ffi/alloc a 220)
           exts (filterv #(extension? pd %) [portability])]
       (ffi/write features :uint32 1 160)
@@ -191,16 +198,22 @@
 ;; --- memory --------------------------------------------------------------------------
 
 (defn- memory-types
-  "Indexes of the memory types to try, best first: all of them mapped and
-  coherent, those on the device's heap first, then those the CPU caches."
+  "The memory types to try, best first, as {:index :cached?}: all of them mapped
+  and coherent, those on the device's heap first, then those the CPU caches."
   [pd]
   (ffi/with-alloc [p 520]
     (vk-memory-properties pd p)
     (let [flags (mapv #(ffi/read p :uint32 (+ 4 (* 8 %))) (range (ffi/read p :uint32)))
           has (fn [i bits] (= bits (bit-and bits (flags i))))]
       ;; DEVICE_LOCAL 1, HOST_VISIBLE 2, HOST_COHERENT 4, HOST_CACHED 8
-      (vec (sort-by (fn [i] [(if (has i 1) 0 1) (if (has i 8) 0 1) i])
-                    (filter #(has % 6) (range (count flags))))))))
+      (mapv (fn [i] {:index i :cached? (has i 8)})
+            (sort-by (fn [i] [(if (has i 1) 0 1) (if (has i 8) 0 1) i])
+                     (filter #(has % 6) (range (count flags))))))))
+
+(defn- slow-to-read?
+  "Whether the CPU reads memory of this type uncached, at a few hundred MB/s."
+  [memory-type]
+  (not (:cached? memory-type)))
 
 (defn- free [dev {:keys [handle memory]}]
   (vk-destroy-buffer dev handle 0)
@@ -243,24 +256,24 @@
 (defn- alloc [dev types size]
   (ffi/with-arena [a]
     (let [buf (out! "vkCreateBuffer" :uint64
-                    ;; STORAGE_BUFFER | SHADER_DEVICE_ADDRESS
-                    #(vk-create-buffer dev (struct! a :u32 12 :ptr 0 :u32 0 :u64 size :u32 0x20020 :u32 0 :u32 0 :ptr 0) 0 %))
+                    ;; STORAGE_BUFFER | SHADER_DEVICE_ADDRESS | TRANSFER_SRC | TRANSFER_DST
+                    #(vk-create-buffer dev (struct! a :u32 12 :ptr 0 :u32 0 :u64 size :u32 0x20023 :u32 0 :u32 0 :ptr 0) 0 %))
           req (ffi/alloc a 24)
           _ (vk-buffer-requirements dev buf req)
           need (ffi/read req :uint64) allowed (ffi/read req :uint32 16)
           flags (struct! a :u32 1000060000 :ptr 0 :u32 2 :u32 0)
           out (ffi/alloc a 8)
-          mem (some (fn [t]
-                      (when (and (bit-test allowed t)
-                                 (zero? (vk-allocate dev (struct! a :u32 5 :ptr flags :u64 need :u32 t) 0 out)))
-                        (ffi/read out :uint64)))
-                    types)]
+          [mem mem-type] (some (fn [{t :index :as mem-type}]
+                                 (when (and (bit-test allowed t)
+                                            (zero? (vk-allocate dev (struct! a :u32 5 :ptr flags :u64 need :u32 t) 0 out)))
+                                   [(ffi/read out :uint64) mem-type]))
+                               types)]
       (if (nil? mem)
         (do (vk-destroy-buffer dev buf 0) nil)
         (try
           (check! "vkBindBufferMemory" (vk-bind dev buf mem 0))
           (check! "vkMapMemory" (vk-map dev mem 0 0xffffffffffffffff 0 out))
-          {:handle buf :memory mem :ptr (ffi/read out :pointer)
+          {:handle buf :memory mem :ptr (ffi/read out :pointer) :slow? (slow-to-read? mem-type)
            :address (vk-buffer-address dev (struct! a :u32 1000244001 :ptr 0 :u64 buf))}
           (catch Throwable t (free dev {:handle buf :memory mem}) (throw t)))))))
 
@@ -291,40 +304,34 @@
        :cb (out! "vkAllocateCommandBuffers" :pointer #(vk-allocate-commands dev (struct! a :u32 40 :ptr 0 :u64 pool :u32 0 :u32 1) %))
        :fence (out! "vkCreateFence" :uint64 #(vk-create-fence dev (struct! a :u32 8 :ptr 0 :u32 0) 0 %))})))
 
-(defn- groups [[x y z] ndims max-groups]
+(defn- groups
+  "The workgroups along each axis that cover a grid."
+  [[x y z] ndims]
   (let [up (fn [n s] (quot (+ n s -1) s))
-        [lx ly lz] (spirv/local-size ndims)
-        gs (if (= 1 ndims)
-             (let [g (up x lx)]
-               (if (<= g spirv/row-groups) [g 1 1] [spirv/row-groups (up g spirv/row-groups) 1]))
-             [(up x lx) (up y ly) (up z lz)])]
-    (when (some true? (map > gs max-groups))
-      (throw (ex-info (str "jolt.gpu: the index range is too large for this device: " [x y z]) {:max-groups max-groups})))
-    gs))
+        [lx ly lz] (spirv/local-size ndims)]
+    (if (= 1 ndims)
+      (let [g (up x lx)]
+        (if (<= g spirv/row-groups) [g 1 1] [spirv/row-groups (up g spirv/row-groups) 1]))
+      [(up x lx) (up y ly) (up z lz)])))
 
-(defn- submit [{:keys [dev queue lock idle family layout max-groups] :as state} block items]
-  (let [;; before anything is recorded: a range the device refuses raises here
-        sized (mapv #(assoc % :groups (groups (:grid %) (:ndims %) max-groups)) items)
-        {:keys [pool cb fence] :as r} (or (locking lock (let [r (peek @idle)] (when r (swap! idle pop)) r))
+(defn- pieces
+  "A grid's workgroups as dispatches a device takes that allows max-groups along
+  each axis: [[first-group groups]], each three numbers. One, for most grids."
+  [grid ndims max-groups]
+  (reduce (fn [ps [n most]] (for [[from gs] ps at (range 0 n most)] [(conj from at) (conj gs (min most (- n at)))]))
+          [[[] []]]
+          (map vector (groups grid ndims) max-groups)))
+
+(defn- run-commands
+  "Submit what (record! arena command-buffer) records, and wait for it."
+  [{:keys [dev queue lock idle family] :as state} record!]
+  (let [{:keys [pool cb fence] :as r} (or (locking lock (let [r (peek @idle)] (when r (swap! idle pop)) r))
                                           (recorder dev family))]
     (ffi/with-arena [a]
       (check! "vkResetCommandPool" (vk-reset-command-pool dev pool 0))
       ;; ONE_TIME_SUBMIT
       (check! "vkBeginCommandBuffer" (vk-begin cb (struct! a :u32 42 :ptr 0 :u32 1 :ptr 0)))
-      (let [;; SHADER_WRITE to SHADER_READ | SHADER_WRITE, then to HOST_READ
-            between (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x60)
-            after (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x2000)
-            push (ffi/alloc a 8)]
-        (dorun
-         (map-indexed
-          (fn [i {:keys [pipeline offset groups]}]
-            (when (pos? i) (vk-cmd-barrier cb 0x800 0x800 0 1 between 0 0 0 0))
-            (vk-cmd-pipeline cb 1 (:state pipeline))
-            (ffi/write push :uint64 (+ (:address block) offset))
-            (vk-cmd-push cb layout 0x20 0 8 push)
-            (vk-cmd-dispatch cb (groups 0) (groups 1) (groups 2)))
-          sized))
-        (vk-cmd-barrier cb 0x800 0x4000 0 1 after 0 0 0 0))
+      (record! a cb)
       (check! "vkEndCommandBuffer" (vk-end cb))
       (let [fences (struct! a :u64 fence)
             info (struct! a :u32 4 :ptr 0 :u32 0 :ptr 0 :ptr 0 :u32 1 :ptr (struct! a :ptr cb) :u32 0 :ptr 0)]
@@ -336,6 +343,58 @@
           (finally (finished! state)))))
     (locking lock (swap! idle conj r))
     nil))
+
+(defn- submit [{:keys [layout max-groups] :as state} block items]
+  (run-commands state
+    (fn [a cb]
+      (let [;; SHADER_WRITE to SHADER_READ | SHADER_WRITE, then to HOST_READ
+            between (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x60)
+            after (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x2000)
+            push (ffi/alloc a spirv/push-size)]
+        (dorun
+         (map-indexed
+          (fn [i {:keys [pipeline offset grid ndims]}]
+            (when (pos? i) (vk-cmd-barrier cb 0x800 0x800 0 1 between 0 0 0 0))
+            (vk-cmd-pipeline cb 1 (:state pipeline))
+            (ffi/write push :uint64 (+ (:address block) offset))
+            ;; the pieces of one kernel share no cell, so need no barrier
+            (doseq [[from gs] (pieces grid ndims max-groups)]
+              (dorun (map (fn [k at size] (ffi/write push :uint32 (* at size) (+ spirv/first-offset (* 4 k))))
+                          (range 3) from (spirv/local-size ndims)))
+              (vk-cmd-push cb layout 0x20 0 spirv/push-size push)
+              (vk-cmd-dispatch cb (gs 0) (gs 1) (gs 2))))
+          items))
+        (vk-cmd-barrier cb 0x800 0x4000 0 1 after 0 0 0 0)))))
+
+;; --- reading back ------------------------------------------------------------------------
+;; Kernels run fastest over the device's own memory, which a driver may map
+;; uncached: the CPU then reads it at a few hundred MB/s. So the device copies
+;; what is read into memory the CPU caches, a piece at a time.
+
+(def ^:private staging-size (* 4 1024 1024))
+
+(defn- fetch
+  "Call (f address offset n) with the address of a cached copy of each piece in turn
+  of m's size bytes starting from byte from: n bytes, offset after the first.
+  Answers false, having called nothing, where there is no cached memory to be had.
+  staging: an atom, nil until the first call."
+  [{:keys [dev types staging] :as state} m from size f]
+  ;; one staging buffer, so one read at a time
+  (locking staging
+    (if-let [s (or @staging (reset! staging (alloc dev (filter :cached? types) staging-size)))]
+      (loop [offset 0]
+        (if (< offset size)
+          (let [n (min staging-size (- size offset))]
+            (run-commands state
+              (fn [a cb]
+                ;; SHADER_WRITE to TRANSFER_READ, the copy, TRANSFER_WRITE to HOST_READ
+                (vk-cmd-barrier cb 0x800 0x1000 0 1 (struct! a :u32 46 :ptr 0 :u32 0x40 :u32 0x800) 0 0 0 0)
+                (vk-cmd-copy cb (:handle m) (:handle s) 1 (struct! a :u64 (+ (:offset m 0) from offset) :u64 0 :u64 n))
+                (vk-cmd-barrier cb 0x1000 0x4000 0 1 (struct! a :u32 46 :ptr 0 :u32 0x1000 :u32 0x2000) 0 0 0 0)))
+            (f (:ptr s) offset n)
+            (recur (+ offset n)))
+          true))
+      false)))
 
 (defn open
   "The Vulkan device to use, or nil where the machine has no Vulkan loader.
@@ -350,16 +409,18 @@
           layout (ffi/with-arena [a]
                    (out! "vkCreatePipelineLayout" :uint64
                          #(vk-create-layout dev (struct! a :u32 30 :ptr 0 :u32 0 :u32 0 :ptr 0 :u32 1
-                                                         :ptr (struct! a :u32 0x20 :u32 0 :u32 8))
+                                                         :ptr (struct! a :u32 0x20 :u32 0 :u32 spirv/push-size))
                                             0 %)))
-          state {:dev dev :family family :layout layout :max-groups (:max-groups chosen)
+          types (memory-types pd)
+          state {:dev dev :types types :staging (atom nil) :family family :layout layout :max-groups (:max-groups chosen)
                  :lock (Object.) :idle (atom []) :running (atom 0) :waiting (atom [])
                  :portability? (extension? pd portability)
-                 :queue (ffi/with-out [q :pointer] (vk-get-queue dev family 0 q) (ffi/read q :pointer))}
-          types (memory-types pd)]
+                 :queue (ffi/with-out [q :pointer] (vk-get-queue dev family 0 q) (ffi/read q :pointer))}]
       {:name (:name chosen)
        :backend :vulkan
+       :lacks-bytes (when-not (:bytes? chosen) "storageBuffer8BitAccess")
        :alloc (fn [size] (alloc dev types size))
        :free (fn [m] (release! state m))
        :pipeline (fn [code] (pipeline dev layout code))
-       :submit (fn [block items] (submit state block items))})))
+       :submit (fn [block items] (submit state block items))
+       :fetch (fn [m from size f] (fetch state m from size f))})))

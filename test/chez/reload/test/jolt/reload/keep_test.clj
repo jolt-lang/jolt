@@ -23,6 +23,13 @@
 
 (use-fixtures :each wrap-test)
 
+(deftest patch-file-line-breaks-test
+  (doseq [nl ["\n" "\r\n" "\r"]
+          :let [text (fn [form] (str "a" nl ":k" nl nl form nl "(b)" nl "42 c"))]
+          end ["" nl]]
+    (is (= (text "(def x 2)")
+          (keep/patch-file (str (text "(def x 1)") end) {'(def x) "(def x 2)"})))))
+
 (deftest patch-file-test
   (is (=  "before (def *atom 888)     after"
         (keep/patch-file

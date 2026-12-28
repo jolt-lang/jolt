@@ -3,9 +3,10 @@
 #
 # The JDK's default detector asks ~/.mime.types, then (on Linux) /etc/mime.types,
 # then content-types.properties. Each expectation below was measured against
-# OpenJDK 21 with -Duser.home pointing at the same file. HOME is read once per
-# process, so this drives bin/jolt with a scratch HOME rather than being a unit
-# row. Windows types files from the registry instead, which jolt does not model,
+# OpenJDK 21 with -Duser.home pointing at the same file. A file is read once per
+# process, so this drives bin/jolt with a scratch user.home rather than being a
+# unit row. HOME points at a second scratch directory whose file must be ignored,
+# as the JDK ignores it. Windows types files from the registry instead, which jolt does not model,
 # so the ~/.mime.types rows do not apply there.
 
 set -e
@@ -20,7 +21,9 @@ case "$(uname -s 2>/dev/null)" in
 esac
 
 home="$(mktemp -d "${TMPDIR:-/tmp}/jolt-mime-types-XXXXXX")"
-trap 'rm -rf "$home"' EXIT
+elsewhere="$(mktemp -d "${TMPDIR:-/tmp}/jolt-mime-home-XXXXXX")"
+trap 'rm -rf "$home" "$elsewhere"' EXIT
+echo 'text/x-wrong clj png elsewhere' > "$elsewhere/.mime.types"
 
 cat > "$home/.mime.types" <<'EOF'
 # a comment line
@@ -51,11 +54,14 @@ check() {
 probe() {
   names=""
   for n in "$@"; do names="$names \"$n\""; done
-  HOME="$home" JOLT_QUIET=1 "$jolt" -e "(mapv (fn [s] (java.nio.file.Files/probeContentType (java.nio.file.Path/of s (into-array String [])))) [$names])" </dev/null 2>/dev/null | tail -1
+  HOME="$elsewhere" JOLT_QUIET=1 "$jolt" -e "(System/setProperty \"user.home\" \"$home\") (mapv (fn [s] (java.nio.file.Files/probeContentType (java.nio.file.Path/of s (into-array String [])))) [$names])" </dev/null 2>/dev/null | tail -1
 }
 
 check "an entry types its extensions" \
   "$(probe x.clj dir/y.cljc)" '["text/x-clojure" "text/x-clojure"]'
+
+check "HOME's own .mime.types is not read" \
+  "$(probe x.elsewhere)" '[nil]'
 
 check "the type is lower-cased; the extension matches in its own case only" \
   "$(probe x.UPX x.upx x.CLJ)" '["text/x-upper" nil nil]'

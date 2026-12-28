@@ -367,10 +367,11 @@
 ;;     object, so the site re-normalizes.
 ;;   - ts/tname: t normalized exactly as instance-check normalizes it.
 ;;   - kind/answer: the first receiver kind and its answer.
-;;   - epoch/others: the current generation and an alist of up to seven other
+;;   - epoch/others: the current generation and an alist of up to fifteen other
 ;;     kinds at this site. Edamame tests numbers, symbols, keywords, vectors and
 ;;     seqs at the same sites in parse-next. A single entry made each kind evict
-;;     the previous one, so mixed forms repeatedly rebuilt the cache.
+;;     the previous one, so mixed forms repeatedly rebuilt the cache. Malli
+;;     also checks a dozen distinct reify sites against the same protocol.
 ;; A monomorphic hit still takes two eq?s and a fixnum compare. Once full, the
 ;; site keeps its entries and answers other kinds via the existing memo without
 ;; allocating another state. An answer is cached only when the LIBRARY arm cannot
@@ -438,7 +439,7 @@
         (begin
           (if (and same-t (fx=? epoch (vector-ref st 5)))
               (let ((others (vector-ref st 6)))
-                (when (fx<? (length others) 7)
+                (when (fx<? (length others) 15)
                   (let ((next (vector t ts tname (vector-ref st 3) (vector-ref st 4)
                                       epoch (cons (cons k ans) others))))
                     (memory-order-release)
@@ -1080,16 +1081,25 @@
   (map car (filter (lambda (row) (memv 0 (cdr row))) object-method-arities)))
 (define (class-nullary-method? cls nm)
   (or (and (member nm object-nullary-methods) #t)
-      (method-sig-registered? cls nm #f 0)))
-;; The primitive a (.f x) or (.-f x) read of a deftype's or defrecord's own field
-;; is typed as, or nil. A no-arg method the class has wins over the field in (.f x),
-;; one it inherits (java.util.Map.size) included.
-(define (field-read-prim cls member)
+      (method-sig-registered? cls nm #f 0)
+      (tag-abstract-method? cls nm 0)))
+;; The field of a deftype or defrecord that (.f x) or (.-f x) reads, as its
+;; chez-type-fields-tbl entry, or #f. A no-arg method the class has wins over the
+;; field in (.f x): one it inherits (Object.toString), and one it declares and does
+;; not define, which is an AbstractMethodError to call.
+(define (class-field-read cls member)
   (let* ((cls (or (hc-deftype-dotted-tag cls) cls)) ; my_ns.T, as the JVM spells it
-         (p (chez-field-read-prim cls member)))
-    (if (and p (or (char=? (string-ref member 0) #\-)
-                   (not (class-nullary-method? cls member))))
-        p jolt-nil)))
+         (e (chez-field-read cls member)))
+    (and e
+         (or (char=? (string-ref member 0) #\-)
+             (not (class-nullary-method? cls member)))
+         e)))
+(define (field-read? cls member) (and (class-field-read cls member) #t))
+(def-var! "jolt.host" "field-read?" field-read?)
+;; The primitive such a read is typed as, or nil.
+(define (field-read-prim cls member)
+  (let ((e (class-field-read cls member)))
+    (or (and e (cadr e)) jolt-nil)))
 (def-var! "jolt.host" "field-read-prim" field-read-prim)
 ;; Is MEMBER a field of CLS that set! refuses?
 (define (final-field? cls member)

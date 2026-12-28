@@ -62,6 +62,10 @@
 ;; against the initial value (an invalid init never constructs), :meta must be a
 ;; map (anything else is the JVM's IPersistentMap cast failure).
 (define (jolt-atom-new v . opts)
+  (if (null? opts)
+      (make-jolt-atom v '() jolt-nil #f)
+      (jolt-atom-with-opts v opts)))
+(define (jolt-atom-with-opts v opts)
   (let loop ((o opts) (validator jolt-nil) (m #f))
     (cond
       ((or (null? o) (null? (cdr o)))
@@ -99,10 +103,7 @@
 (define (jolt-ref-iface-method a iface method nargs)
   (if (jolt-ref-iface? a iface)
       (or (iface-method a method nargs)
-          (if (jrec? a)
-              (jrec-abstract-method-error a method)
-              (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
-                            (string-append "Method " (jolt-class-label a) "/" method "() is abstract")))))
+          (abstract-method-throw a method))
       (jolt-cast-throw a iface (ref-iface-npe iface method nargs))))
 ;; What a null reference was asked for, as the reference's helpful message spells it.
 (define (ref-iface-npe iface method nargs)
@@ -141,6 +142,7 @@
   (cond
     ((jolt-atom? x) (jolt-atom-val x))
     ((jolt-reduced? x) (jolt-reduced-val x))
+    ((jolt-ref-iface? x "clojure.lang.IDeref") (abstract-method-throw x "deref"))
     ;; the reference's last resort is a Future cast: nil is a NullPointerException
     (else (jolt-cast-throw x "java.util.concurrent.Future"
                            (jolt-null-invoke "java.util.concurrent.Future.get()" "fut")))))

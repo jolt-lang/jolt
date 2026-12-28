@@ -1264,8 +1264,13 @@
 ;; Constructors: () | (capacity) | (capacity load-factor) [sizing args ignored] |
 ;; (Map m) [copy]. Enough of the Map surface for libraries that build a fast lookup
 ;; (malli's fast-registry: (doto (HashMap. 1024 0.25) (.putAll m)) then .get).
-(define (hm-hash k) (let ((h (jolt-hash k)))
-                      (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF)))
+(define (hm-hash k)
+  ;; A keyword already holds its signed 32-bit hasheq. Keep the same
+  ;; nonnegative hash as the general path (also used for iteration order).
+  (if (keyword-t? k)
+      (fxand (fxabs (keyword-t-khash k)) #x3FFFFFFF)
+      (let ((h (jolt-hash k)))
+        (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF))))
 ;; The family's key equality. Chez calls a table's equivalence with the STORED
 ;; key first; the JDK's HashMap, LinkedHashMap, HashSet, WeakHashMap,
 ;; ConcurrentHashMap and Map.of/Set.of all test `k == key || key.equals(k)`,
@@ -1275,7 +1280,9 @@
 ;; (replikativ/spindel#489). java.util.Hashtable asks the stored key
 ;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss).
 (define (hm-key=? stored probe)
-  (or (eq? stored probe) (objects-equals? probe stored)))
+  (or (eq? stored probe)
+      (and (not (and (keyword-t? probe) (keyword-t? stored)))
+           (objects-equals? probe stored))))
 (define (hm-tbl self) (vector-ref (jhost-state self) 0))
 ;; insertion order for iteration (seq/keySet/values/entrySet render
 ;; deterministically; the JVM's hash order is arbitrary, insertion order is the
@@ -2426,24 +2433,25 @@
                 e)))))
 (set! jolt-reduce-iter-hook
   (lambda (x)
-    (and (jutil-modcount-reader x)
-         (if (al-family? x)
-             ;; ArrayList$Itr / LinkedList$ListItr, stepped directly
-             (let ((it (al-iterator x)))
-               (lambda () (if (ali-has-next? it) (ali-next it) reduce-iter-done)))
-             (let ((e (or (reduce-iter-entry (jhost-tag x)) (reduce-iter-learn! x))))
-               (and e
-                    (let* ((it ((vector-ref e 2) x))
-                           (c (let ((c (vector-ref e 3)))
-                                (if (and (jhost? it) (eq? (jhost-tag it) (vector-ref c 0)))
-                                    c
-                                    (let ((c (vector (and (jhost? it) (jhost-tag it))
-                                                     (iterator-seq-method it "hasNext")
-                                                     (iterator-seq-method it "next"))))
-                                      (vector-set! e 3 c)
-                                      c))))
-                           (has? (vector-ref c 1)) (next (vector-ref c 2)))
-                      (lambda () (if (jolt-truthy? (has? it)) (next it) reduce-iter-done)))))))))
+    (cond ((not (jutil-modcount-reader x)) (iterable-stepper x)) ; records-dispatch.ss
+          ((al-family? x)
+           ;; ArrayList$Itr / LinkedList$ListItr, stepped directly
+           (let ((it (al-iterator x)))
+             (lambda () (if (ali-has-next? it) (ali-next it) reduce-iter-done))))
+          (else
+           (let ((e (or (reduce-iter-entry (jhost-tag x)) (reduce-iter-learn! x))))
+             (and e
+                  (let* ((it ((vector-ref e 2) x))
+                         (c (let ((c (vector-ref e 3)))
+                              (if (and (jhost? it) (eq? (jhost-tag it) (vector-ref c 0)))
+                                  c
+                                  (let ((c (vector (and (jhost? it) (jhost-tag it))
+                                                   (iterator-seq-method it "hasNext")
+                                                   (iterator-seq-method it "next"))))
+                                    (vector-set! e 3 c)
+                                    c))))
+                         (has? (vector-ref c 1)) (next (vector-ref c 2)))
+                    (lambda () (if (jolt-truthy? (has? it)) (next it) reduce-iter-done)))))))))
 (register-modcount! "hashset" hm-mc)
 (register-modcount! "hashmap" hm-mc)
 (register-modcount! "jx-weak-hashmap" hm-mc)
@@ -2678,11 +2686,24 @@
 ;; what close closes (jolt-lang/jolt#1117) -- closing slot 0 after a read closed
 ;; the in-memory tail and left the file open until a GC.
 ;; Slot 10 is the pushback buffer's size, 1 unless the constructor names one, and
-;; slot 11 is set by close; an image from before has neither.
+;; slot 11 is set by close; slot 12 is pbr-unbuffered?, or put-back for a reader that
+;; is there to hold what a read gave back (pbr-put-under). An image from before may have
+;; none of them.
 (define (make-pbr-state rdr line-numbering? size)
   (let ((size (if (pair? size) (jnum->exact (car size)) 1)))
     (unless (> size 0) (throw-jvm 'IllegalArgumentException "size <= 0"))
-    (vector rdr '() line-numbering? 0 1 #f #t #t rdr #f size #f)))
+    (vector rdr '() line-numbering? 0 1 #f #t #t rdr #f size #f
+            (and line-numbering? (string-reader-jhost? rdr)))))
+;; A line-numbering reader is buffered: the first read of one over a StringReader
+;; takes the text (all of it, where the JVM's takes 8192 characters at a time) into
+;; a StringReader of its own in slot 0, and leaves the program's at the end.
+(define (pbr-unbuffered? st) (and (fx>? (vector-length st) 12) (eq? (vector-ref st 12) #t)))
+(define (pbr-buffer! st)
+  (let* ((sr (vector-ref st 0)) (s (sr-s sr)) (own (host-new "StringReader" s)))
+    (sr-pos! own (sr-pos sr))
+    (sr-pos! sr (string-length s))
+    (vector-set! st 0 own)
+    (vector-set! st 12 #f)))
 (define (pbr-open! st)
   (when (and (fx>? (vector-length st) 11) (vector-ref st 11))
     (throw-jvm 'java.io.IOException "Stream closed")))
@@ -2749,29 +2770,33 @@
         (memory-order-release)
         (set! read-unit-cache next)))
     u))
-;; One character from the wrapped reader, terminators folded to \n: the
-;; LineNumberReader half, which owns the line count. Pushback sits ABOVE this (as
-;; it does on the JVM), so an unread \n is handed straight back and does not
-;; count a second line.
-(define (pbr-read-translated self)
-  (let* ((st (jhost-state self))
-         (c (read-unit (vector-ref st 0)))
-         (n (and (number? c) (jnum->exact c))))
+;; The end of the input ends the line it is in, once.
+(define (pbr-end-line! st)
+  (when (vector-ref st 9)
+    (vector-set! st 3 (+ 1 (vector-ref st 3)))
+    (vector-set! st 9 #f)))
+;; One character from the wrapped reader: the LineNumberReader half, which owns the
+;; line count. read() folds each terminator to a \n; a bulk read is RAW?, the
+;; character as it stands. Pushback sits ABOVE this (as it does on the JVM), so an
+;; unread \n is handed straight back and does not count a second line.
+(define (pbr-next st raw?)
+  (when (pbr-unbuffered? st) (pbr-buffer! st))
+  (let* ((c (read-unit (vector-ref st 0)))
+         (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
     (cond
       ((and (vector-ref st 5) (eqv? n 10))     ; the \n of a \r\n pair, already counted
        (vector-set! st 5 #f)
-       (pbr-read-translated self))
+       (if raw? c (pbr-next st #f)))
       (else
        (vector-set! st 5 (eqv? n 13))
        (cond
          ((or (eqv? n 13) (eqv? n 10))
           (vector-set! st 3 (+ 1 (vector-ref st 3)))
           (vector-set! st 9 #f)
-          (->num 10))
+          (if raw? c (->num 10)))
          ((or (jolt-nil? c) (and n (< n 0)))
-          (when (vector-ref st 9)
-            (vector-set! st 3 (+ 1 (vector-ref st 3)))
-            (vector-set! st 9 #f))
+          ;; a bulk read ends the line only when it has nothing else to answer
+          (unless raw? (pbr-end-line! st))
           c)
          (else (vector-set! st 9 #t) c))))))
 ;; Every java.io.Reader has close(), so the JVM's PushbackReader.close can call
@@ -2797,9 +2822,9 @@
               (let* ((st (jhost-state self)) (pushed (vector-ref st 1))
                      (c (cond
                           ((pair? pushed) (vector-set! st 1 (cdr pushed)) (car pushed))
-                          ((vector-ref st 2) (pbr-read-translated self))
+                          ((vector-ref st 2) (pbr-next st #f))
                           (else (read-unit (vector-ref st 0)))))
-                     (n (and (number? c) (jnum->exact c))))
+                     (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
                 (vector-set! st 7 (vector-ref st 6))
                 (cond ((or (eqv? n 10) (eqv? n -1) (jolt-nil? c))
                        (vector-set! st 6 #t)
@@ -2808,6 +2833,13 @@
                        (vector-set! st 6 #f)
                        (vector-set! st 4 (+ 1 (vector-ref st 4)))))
                 c))
+            ;; a bulk read's: LineNumberingPushbackReader overrides read() alone,
+            ;; so it moves no column
+            (define (read1-raw)
+              (let* ((st (jhost-state self)) (pushed (vector-ref st 1)))
+                (cond ((pair? pushed) (vector-set! st 1 (cdr pushed)) (car pushed))
+                      ((vector-ref st 2) (pbr-next st #t))
+                      (else (read-unit (vector-ref st 0))))))
             (pbr-open! (jhost-state self))
             (if (null? rest)
                 (read1)
@@ -2815,13 +2847,15 @@
                 ;; first blocking and the rest only while the pushback or the
                 ;; wrapped reader has them; count, or -1 at immediate EOF.
                 (let-values (((cbuf off len) (reader-read-buf-args rest)))
-                  (reader-fill-available! cbuf off len
-                    (lambda ()
-                      (let ((u (read1)))
-                        (if (or (jolt-nil? u) (< (jnum->exact u) 0))
-                            (eof-object)
-                            (integer->char (jnum->exact u)))))
-                    (lambda () (pbr-ready? self))))))))
+                  (let ((n (reader-fill-available! cbuf off len
+                             (lambda ()
+                               (let ((u (read1-raw)))
+                                 (if (or (jolt-nil? u) (< (jnum->exact u) 0))
+                                     (eof-object)
+                                     (integer->char (jnum->exact u)))))
+                             (lambda () (pbr-ready? self)))))
+                    (when (eqv? n -1) (pbr-end-line! (jhost-state self)))
+                    n))))))
         ;; PushbackReader.ready: something pushed back, or the wrapped reader ready
         (cons "ready" pbr-ready?)
         (cons "unread"

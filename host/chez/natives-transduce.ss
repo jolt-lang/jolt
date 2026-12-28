@@ -97,8 +97,9 @@
                     (cseq-lazy (car o) (lambda () (step src2 acc2 comp2 started2 jolt-nil)))
                     (cseq-lazy (car o) (lambda () (build (cdr o))))))))))
     ;; seq each source ONCE; the tails seq-step hands back are already ISeq or
-    ;; cseq, so a deftype ISeq is walked by its own methods, never re-seq'd.
-    (step (if multi? (map jolt-seq src0) (jolt-seq src0))
+    ;; cseq, so a deftype ISeq is walked by its own methods, never re-seq'd. iter-seq
+    ;; (records-dispatch.ss) walks an Iterable type by its iterator, as RT.iter does.
+    (step (if multi? (map iter-seq src0) (iter-seq src0))
           jolt-nil #f #f jolt-empty-list)))
 
 ;; The 1-arity is `seq` except that an empty source yields () rather than nil, and

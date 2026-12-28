@@ -10,14 +10,14 @@
 ;; dot-dispatch fallback used by emit for (.method record args): find the method
 ;; in ANY protocol the record's type implements.
 ;; java.util.Iterator over a jolt seqable: (.iterator coll) returns a jiterator
-;; holding a mutable cursor; (.hasNext it)/(.next it) walk it. Plain persistent
-;; vectors use a (index . pvec) pair cursor to index directly via pvec-nth-in-range
+;; holding a mutable cursor; (.hasNext it)/(.next it) walk it. Persistent vectors
+;; including subvecs use a (index . pvec) pair cursor to index directly via pvec-nth-in-range
 ;; without allocating seq cells (a pair rather than a vector so it never collides
 ;; with Gambit's vector-backed records); other seqables hold a seq cursor.
 ;; hiccup/compiler's run! loop iterates collections this way.
 (define-record-type jiterator (fields (mutable cur)) (nongenerative jolt-iterator-v1))
 (define (rd-collection-iterator obj)
-  (if (and (pvec? obj) (not (jolt-subvec-view? obj)))
+  (if (pvec? obj)
       (let ((n (pvec-cnt obj)))
         (if (fx> n 0)
             (make-jiterator (cons 0 obj))
@@ -447,6 +447,10 @@
   (let ((f (reify-method-ref obj method-name))
         (d (jreify-delegate obj)))
     (cond
+      ;; an interface's default of this arity, where the method written has another
+      ((and f iface-default-hook (not (proc-accepts? f (fx+ 1 (length rest))))
+            (iface-default-hook obj method-name (length rest)))
+       => (lambda (m) (apply m obj rest)))
       (f (invoke-declared-method f obj method-name rest))
       ;; toString the proxy does not override is the base's when the base has
       ;; one of its own, and otherwise Object.toString of the PROXY: its class
@@ -813,6 +817,15 @@
                (and (jolt-truthy? (jolt-contains? o k))
                     (rd-util-equals? (jolt-nth e 1 jolt-nil) (jolt-get o k jolt-nil))
                     (loop (jolt-next s))))))))
+;; The declared field (.NAME obj) with no arguments reads when the type declares no
+;; such method, as its keyword, or #f. Declared slots only, under either spelling
+;; (jrec-member-field): a key assoc'd onto a record is in its extension map, not a
+;; field of its class. A no-arg method the class inherits, as Object.toString, is
+;; what the JVM calls, whatever the field; the compiler asks the same of a hinted
+;; read (java/records-interop.ss class-field-read, where class-nullary-method? is).
+(define (jrec-bare-field obj name)
+  (let ((k (jrec-member-field obj (keyword #f name))))
+    (and k (not (class-nullary-method? (jrec-rtag obj) name)) k)))
 (define (record-method-dispatch-base obj method-name rest-args)
   (let ((rest (method-rest-args->list rest-args)))
     (cond
@@ -838,10 +851,8 @@
        => (lambda (f) (invoke-declared-method f obj method-name rest)))
       ;; (.field inst): a deftype/record field read with no matching method.
       ;; Clojure reads the field for (.q x) just like (.-q x); a declared method
-      ;; (above) wins, this is the field-accessor fallback. Declared slots only,
-      ;; under either spelling (jrec-member-field): a key assoc'd onto a record
-      ;; is in its extension map, not a field of its class.
-      ((and (jrec? obj) (null? rest) (jrec-member-field obj (keyword #f method-name)))
+      ;; (above) wins, this is the field-accessor fallback.
+      ((and (jrec? obj) (null? rest) (jrec-bare-field obj method-name))
        => (lambda (k) (jrec-lookup obj k jolt-nil)))
       ;; a defrecord is Associative / ILookup / IPersistentMap / Seqable / Counted,
       ;; so its clojure.lang interface methods delegate to the map fns when not
@@ -860,7 +871,8 @@
       ((string? obj) (jolt-string-method method-name obj rest))
       ((jiterator? obj)
        (rd-iterator-method obj method-name rest))
-      ((string=? method-name "iterator") (rd-collection-iterator obj))
+      ((and (string=? method-name "iterator") (not (abstract-method? obj method-name (length rest))))
+       (rd-collection-iterator obj))
       ;; clojure.lang.Keyword interop: a Keyword carries an interned `sym` field
       ;; (the symbol form, ns + name) plus the Named methods. honeysql/reitit read
       ;; (.sym k) on their :clj branch to recover the symbol without the colon.
@@ -991,16 +1003,18 @@
       ;; libraries that wrap protocol methods sync this cache (schema's fn
       ;; instrumentation) and a consistent nil makes that a safe no-op.
       ((string=? method-name "__methodImplCache") jolt-nil)
-      ;; Java interface default methods (isEmpty, size, contains, iterator, entrySet,
-      ;; seq, …) for a deftype that implements java.util.Map / java.util.Collection:
-      ;; dispatch through dot-coll-method, which delegates to the method-first
-      ;; jolt-empty?/jolt-count/jolt-seq — so the type answers from its OWN seq/count.
-      ;; A deftype that implements none of them still reaches the error below, via
+      ;; The collection methods (isEmpty, size, contains, iterator, entrySet, seq, …)
+      ;; of a deftype that does not declare them: dispatch through dot-coll-method,
+      ;; which delegates to the method-first jolt-empty?/jolt-count/jolt-seq — so the
+      ;; type answers from its OWN seq/count. One whose interface declares the method
+      ;; and that does not define it (java.util.Map's size) is a miss, abstract. A
+      ;; deftype that implements none of them still reaches the error below, via
       ;; the throw those dispatchers raise. dot-coll-method BOXES its result (so a
       ;; legitimate #f is distinguishable from "no such method"); unbox it, or every
       ;; caller gets a one-element list instead of the value.
       ((jrec? obj)
-       (let ((boxed (dot-coll-method obj method-name rest)))
+       (let ((boxed (and (not (abstract-method? obj method-name (length rest)))
+                         (dot-coll-method obj method-name rest))))
          (if boxed (car boxed) (dispatch-miss obj method-name rest))))
       (else (dispatch-miss obj method-name rest)))))
 
@@ -1082,6 +1096,7 @@
                     (record-method-dispatch obj method-name (apply jolt-vector args)))))
             ((and (not (jolt-nil? obj)) (object-method-fallback method-name))
              => (lambda (m) (apply m obj args)))
+            ((abstract-method? obj method-name (length args)) (abstract-method-throw obj method-name))
             (else (no-method-throw method-name obj (length args))))))))
 
 ;; The end of the dispatch chain. A method call on nil is the JVM's
@@ -1674,8 +1689,10 @@
 
 ;; A deftype's or reify's own method, called with self. hashCode / hasheq go
 ;; through call-declared-hash (hasheq.ss): the JVM narrows their result to int.
+(define (declared-hash-method? name)
+  (or (string=? name "hashCode") (string=? name "hasheq")))
 (define (invoke-declared-method f obj name rest)
-  (if (and (null? rest) (or (string=? name "hashCode") (string=? name "hasheq")))
+  (if (and (null? rest) (declared-hash-method? name))
       (call-declared-hash f obj)
       (apply jolt-invoke f obj rest)))
 
@@ -1685,11 +1702,11 @@
 (set-str-tostring-hook!
   (lambda (v)
     (cond
-      ((and (jrec? v) (find-method-any-protocol-arity (jrec-rtag v) "toString" 1))
+      ((and (jrec? v) (methods-tostring (jrec-methods v)))
        => (lambda (f)
             (if (fx=? (caar method-dispatch-arms) arm-priority-user-override)
                 (record-method-dispatch v "toString" jolt-nil)
-                (jolt-invoke f v))))
+                (f v))))
       (else #f))))
 
 ;; reify: instance-local method table. obj is a jreify carrying a method ht +
@@ -1702,7 +1719,7 @@
 ;; refused by images, so this layout is not image surface.
 ;; A reify with metadata shares the layout and closures with the original.
 ;; Keep the metadata on the copy, out of the locked weak table (natives-meta.ss).
-(define-record-type jreify (fields methods protos delegate (mutable cname) meta) (nongenerative chez-jreify-v4))
+(define-record-type jreify (fields methods protos delegate (mutable cname) meta layout env) (nongenerative chez-jreify-v5))
 ;; likewise a reify: (def r (reify ...)) is code the restoring build already has.
 (register-code-value! jreify?)
 ;; A reify's methods are a LAYOUT and a vector of fns: (slots . fns), where SLOTS
@@ -1857,6 +1874,7 @@
              => (lambda (ck) (if (jolt-truthy? (ck coll k))
                                  (record-method-dispatch coll "get" (list->cseq (list k)))
                                  d)))
+            ((declares-iface? coll "clojure.lang.ILookup") (abstract-method-throw coll "valAt"))
             (else d)))))
 ;; (get x k nil) is valAt(k, nil), where (get x k) is valAt(k). A get arm is
 ;; handed nil for both, so jolt-get asks here for the explicit one.
@@ -1891,7 +1909,7 @@
           (hashtable-set! slots (if (keyword? p) (keyword-t-name p) p) i)
           (vector-set! fns i (jolt-get methods-map p jolt-nil))
           (loop (cdr ks) (fx+ i 1)))))
-    (make-jreify (cons slots fns) protos delegate #f jolt-nil)))
+    (make-jreify (cons slots fns) protos delegate #f jolt-nil #f #f)))
 ;; The reify macro's entry: SHAPE is the site's literal [[method-name …]
 ;; [protocol …]], a constant the site's pool binds once, so it is the same object
 ;; for every instance the site builds and its layout is computed once, keyed eq?
@@ -1931,6 +1949,9 @@
 ;; literal still is: what a protocol redefinition walks
 ;; (forget-reify-protocol!).
 (define reify-site-protos (make-weak-eq-hashtable))
+;; Closed reify sites (shared closed methods + per-instance env): slots -> clayout,
+;; so forget-reify-protocol! clears their vtables when a protocol is redefined.
+(define reify-site-layouts (make-ephemeron-eq-hashtable))
 ;; A protocol REDEFINED after a reify site was laid out: the site's class was
 ;; compiled against the old protocol interface, so its instances -- those built
 ;; before and those it builds after -- no longer implement the protocol
@@ -1961,7 +1982,11 @@
                             (hashtable-copy (unbox reify-retired-box) #t)
                             (make-weak-eq-hashtable))))
               (let ((cur (hashtable-ref t slots '())))
-                (unless (assoc proto cur) (hashtable-set! t slots (cons (cons proto gen) cur)))))))
+                (unless (assoc proto cur) (hashtable-set! t slots (cons (cons proto gen) cur))))
+              (let ((cl (hashtable-ref reify-site-layouts slots #f)))
+                (when cl
+                  (when jolt-mt? (memory-order-release))
+                  (vector-set! cl 6 #f))))))
         (when t (set-box! reify-retired-box t))))))
 
 ;; A reify form's or a proxy's generated class name, or #f. A proxy's is worked
@@ -1988,7 +2013,57 @@
       (for-each (lambda (m fn)
                   (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) (vector-ref layout 1)))
                 (vector-ref layout 4) fns))
-    (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil)))
+    (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil #f #f)))
+
+;; Closed-method reify site: methods are compiled once at load time (reading
+;; captured outer locals from `(jreify-env this)`) and shared across every
+;; instance via layout slot 5 `(slots . shared-fns)`. Slot 6 holds the per-site
+;; protocol dispatch vtable (indexed by pm-key), cleared by forget-reify-protocol!.
+(define (reify-site-layout-closed shape shared-fns)
+  (let* ((base (if (vector? shape) shape (reify-shape-layout shape)))
+         (slots (vector-ref base 0))
+         (protos (vector-ref base 1))
+         (cname (vector-ref base 2))
+         (names (vector-ref base 4))
+         (clayout (vector slots protos cname #f names (cons slots shared-fns) #f)))
+    (jolt-with-mutex reify-shape-mu
+      (hashtable-set! reify-site-layouts slots clayout))
+    clayout))
+
+(define (reify-note-impls! layout)
+  (vector-set! layout 3 #t)
+  (let ((fns (cdr (vector-ref layout 5)))
+        (protos (vector-ref layout 1)))
+    (let loop ((ns (vector-ref layout 4)) (i 0))
+      (unless (null? ns)
+        (let ((m (car ns)) (fn (vector-ref fns i)))
+          (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) protos))
+        (loop (cdr ns) (fx+ i 1))))))
+
+(define (make-reified-closed layout env)
+  (unless (vector-ref layout 3) (reify-note-impls! layout))
+  (make-jreify (vector-ref layout 5) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil layout env))
+
+(define (reify-vtable-set! layout pm-key f)
+  (jolt-with-mutex reify-shape-mu
+    (let ((slots (vector-ref layout 0))
+          (t (unbox reify-retired-box)))
+      (unless (or (and t (pair? (hashtable-ref t slots '())))
+                  (let ((vt (vector-ref layout 6)))
+                    (and vt (fx<? pm-key (vector-length vt)) (eq? (vector-ref vt pm-key) f))))
+        (let* ((old (or (vector-ref layout 6) '#()))
+               (olen (vector-length old))
+               (new (if (fx<? pm-key olen)
+                        (sa-vector-copy old)
+                        (let ((v (make-vector (fxmax (fx+ pm-key 1) (fx+ olen olen)) #f)))
+                          (let loop ((i 0))
+                            (when (fx<? i olen)
+                              (vector-set! v i (vector-ref old i))
+                              (loop (fx+ i 1))))
+                          v))))
+          (vector-set! new pm-key f)
+          (when jolt-mt? (memory-order-release))
+          (vector-set! layout 6 new))))))
 ;; Every reify from one site declares the same protocols, but the names arrive
 ;; as rest args, so each instance got its own fresh list. The questions asked of
 ;; that list — its dispatch tags (jreify-host-tags), instance? against a class
@@ -2061,8 +2136,78 @@
                    (lambda (x) (jolt-seq (iterator-cursor->seq x))))
 (register-seq-arm! (lambda (x) (and (iface-iterator-obj x) (not (iface-iterator-cursor x))))
                    (lambda (x) (jolt-seq (record-method-dispatch x "iterator" jolt-nil))))
+;; RT.seqFrom's last arm: a java.util.Map that is neither is the seq of its entries
+(define (declared-type-isa? x c) (if (jrec? x) (jrec-type-isa? x c) (reify-isa? x c)))
+(define (iface-map-entries? v)
+  (and (or (jrec? v) (jreify? v))
+       (not (iface-prefers-seq? v)) (not (iface-method v "iterator" #f))
+       (iface-method v "entrySet" #f)
+       (declared-type-isa? v "java.util.Map")))
+(register-seq-arm! iface-map-entries?
+                   (lambda (x) (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))))
 
-;; ...and the PREDICATE half of the same question, which has to answer for
+;; An Iterable is WALKED by its iterator, even where it is Seqable too and seq
+;; asks its seq method: CollReduce's Iterable arm (reduce, and all that folds
+;; with it), RT.iter (sequence with a transducer) and RT.toArray (vec, sort,
+;; to-array). Is X a deftype, reify or proxy that is an Iterable? A record's
+;; iterator is its entries', which it cannot replace.
+(define iterable-class-name "java.lang.Iterable")
+(define (iterable-type? x)
+  (cond ((jrec? x) (and (not (jrec-record? x)) (iface-method x "iterator" 1)
+                        (jrec-type-isa? x iterable-class-name)))
+        ((jreify? x) (and (iface-method x "iterator" 1) (reify-isa? x iterable-class-name)))
+        (else #f)))
+;; ...and its iterator, or #f for any other value.
+(define (iterable-iterator x)
+  (and (iterable-type? x) (record-method-dispatch x "iterator" jolt-nil)))
+;; RT.iter's walk of COLL, as a seq, pulling an element at a time.
+(define (iter-seq coll)
+  (let ((it (iterable-iterator coll)))
+    (cond ((not it) (jolt-seq coll))
+          ((jiterator? it) (jiterator-as-seq it))
+          (else (jolt-seq (iterator-cursor->seq it))))))
+(def-var! "jolt.host" "iter-seq" iter-seq)
+;; Its elements a step at a time, as seq.ss jolt-reduce-iter-hook asks: hasNext
+;; then next per element, or reduce-iter-done.
+(define (iterable-stepper x)
+  (let ((it (iterable-iterator x)))
+    (cond ((not it) #f)
+          ((jiterator? it)
+           (lambda () (if (rd-iterator-has-next? it) (rd-iterator-next it) reduce-iter-done)))
+          (else
+           (let ((has? (iterator-seq-method it "hasNext")) (next (iterator-seq-method it "next")))
+             (lambda () (if (jolt-truthy? (has? it)) (next it) reduce-iter-done)))))))
+(set! jolt-reduce-iter-hook iterable-stepper)
+;; ...and all of them: a list, or #f for a value that is no such Iterable.
+(define (iterable->list x)
+  (let ((step (iterable-stepper x)))
+    (and step
+         (let loop ((acc '()))
+           (let ((v (step)))
+             (if (eq? v reduce-iter-done) (reverse acc) (loop (cons v acc))))))))
+;; RT.toArray of a deftype, reify or proxy: a Collection's own toArray, an Iterable's
+;; iterator, a Map's entrySet, and any other is refused, seq or no seq. A list, or #f
+;; for any other value and for a record, whose entries are its elements.
+(define (type->array-list x)
+  (and (or (and (jrec? x) (not (jrec-record? x))) (jreify? x))
+       (cond ((declared-type-isa? x "java.util.Collection")
+              (seq->list (jolt-seq (record-method-dispatch x "toArray" jolt-nil))))
+             ((iterable->list x))
+             ((declared-type-isa? x "java.util.Map")
+              (seq->list (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))))
+             (else (to-array-refuse x)))))
+;; What reads a collection by its seq on the JVM, and folds here, folds this: the
+;; seq of a type that reduces some other way (its own reduce, a CollReduce impl,
+;; its iterator), and any other COLL as it is.
+(define (seq-walk-source coll)
+  (if (or (jrec? coll) (jreify? coll) (user-coll-reduce coll)) (jolt-seq coll) coll))
+(def-var! "jolt.host" "seq-walk-source" seq-walk-source)
+;; set's: the reference's set runs an IReduceInit's own reduce, and else walks
+;; the seq (reduce1).
+(def-var! "jolt.host" "set-source"
+  (lambda (coll) (if (iface-method coll "reduce" 3) coll (seq-walk-source coll))))
+
+;; ...and the PREDICATE half of seq's question, which has to answer for
 ;; exactly the values the arms above accept. seqable? on the JVM is an instance?
 ;; test over Seqable / ISeq / Iterable (plus arrays, CharSequence and Map, which
 ;; jhost-seqable-shim? covers), so a bare deftype or reify declaring one is
@@ -2084,7 +2229,8 @@
 (define (iface-seqable? v)
   (and (or (jrec? v) (jreify? v))
        (or (and (iface-method v "seq" #f) #t)
-           (and (iface-method v "iterator" #f) #t))))
+           (and (iface-method v "iterator" #f) #t)
+           (iface-map-entries? v))))
 
 
 ;; satisfies?: does obj's type implement the protocol? proto is a defprotocol
@@ -2274,9 +2420,9 @@
 ;; used to be the record's print form with the # dropped.
 (register-str-render! jrec?
   (lambda (v)
-    (let ((f (find-method-any-protocol (jrec-rtag v) "toString")))
+    (let ((f (methods-tostring (jrec-methods v))))
       (if f
-          (jolt-invoke f v)
+          (f v)
           (string-append (jolt-class-label v) "@" (jolt-hex32 (jolt-java-hashcode v)))))))
 
 ;; a reify with a toString method renders through it, like the JVM.
@@ -2365,6 +2511,8 @@
 (def-var! "clojure.core" "protocol-dispatch1" (lambda (pn mn obj) (protocol-dispatch1 pn mn obj)))
 (def-var! "clojure.core" "protocol-dispatch2" (lambda (pn mn obj a) (protocol-dispatch2 pn mn obj a)))
 (def-var! "clojure.core" "protocol-dispatch3" (lambda (pn mn obj a b) (protocol-dispatch3 pn mn obj a b)))
+(def-var! "clojure.core" "protocol-dispatch4" (lambda (pn mn obj a b c) (protocol-dispatch4 pn mn obj a b c)))
+(def-var! "clojure.core" "protocol-dispatch5" (lambda (pn mn obj a b c d) (protocol-dispatch5 pn mn obj a b c d)))
 (def-var! "clojure.core" "protocol-resolve-meta" (lambda (pn mn msym obj) (protocol-resolve-meta pn mn msym obj)))
 (def-var! "clojure.core" "satisfies?" jolt-satisfies?)
 (def-var! "clojure.core" "extenders" extenders)

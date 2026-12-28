@@ -663,7 +663,7 @@
 ;; 1, while the variadic arity's real fixed count is 2 — and calling it with one
 ;; real argument plus a box would bind b to the box and r to nil.
 (define-record-type lazy-rest (fields seq) (nongenerative jolt-lazy-rest-v1))
-;; Written on every variadic closure creation and read by jolt-apply, from
+;; Consulted on variadic closure creation and by jolt-apply, from
 ;; whatever threads the program runs — and a Chez hashtable is not thread-safe.
 ;; An unsynchronized write racing a read corrupts the table's internals (a weak
 ;; table's resize relinks the cells a reader is walking), and the damage shows
@@ -671,7 +671,7 @@
 ;; naming this table. Both sides take the lock.
 ;;
 ;; The lock is sa-with-spin-lock, a CAS word with interrupts off (hasheq.ss's
-;; proc-hasheq-lock pattern), not a mutex: the section is one table operation,
+;; proc-hasheq-lock pattern), not a mutex: the section is at most two table operations,
 ;; and a mutex through jolt-with-mutex cost 35 ns of a 45 ns lookup, paid by every
 ;; apply and every variadic closure made.
 (define variadic-fixed-arity-tbl (make-weak-eq-hashtable))
@@ -680,6 +680,18 @@
   (syntax-rules () ((_ e) (sa-with-spin-lock variadic-tbl-mu e))))
 (define (jolt-register-variadic! v proc)
   (with-variadic-tbl (hashtable-set! variadic-fixed-arity-tbl proc v))
+  proc)
+;; A compiled variadic literal always binds the same number of fixed
+;; parameters. All its closures share one code object, even when they
+;; capture different values. Keep just that weak key, not a weak entry per
+;; closure. Interpreter wrappers and native procedures can share code but
+;; differ in arity or how they consume rest arguments: those keep using
+;; jolt-register-variadic! above.
+(define (jolt-register-variadic-literal! v proc)
+  (let ((key (or (sa-procedure-code proc) proc)))
+    (with-variadic-tbl
+      (unless (eqv? (hashtable-ref variadic-fixed-arity-tbl key #f) v)
+        (hashtable-set! variadic-fixed-arity-tbl key v))))
   proc)
 ;; A native factory that mints variadic closures in a hot loop (natives-seq.ss
 ;; jolt-fnil) registers its lambdas once at boot instead of each closure, by the
@@ -696,9 +708,15 @@
     (when (and nm (not (assq nm variadic-code-names)))
       (set! variadic-code-names (cons (cons nm v) variadic-code-names)))))
 (define (variadic-fixed-arity-of proc)
-  (or (with-variadic-tbl (hashtable-ref variadic-fixed-arity-tbl proc #f))
-      (let ((e (assq (sa-procedure-code-name proc) variadic-code-names)))
-        (and e (cdr e)))))
+  ;; A finite arity mask rules out a rest parameter. Its negative counterpart
+  ;; does not tell us the fixed count, so consult the registration as before.
+  (and (negative? (procedure-arity-mask proc))
+       (or (with-variadic-tbl
+             (or (hashtable-ref variadic-fixed-arity-tbl proc #f)
+                 (let ((code (sa-procedure-code proc)))
+                   (and code (hashtable-ref variadic-fixed-arity-tbl code #f)))))
+           (let ((e (assq (sa-procedure-code-name proc) variadic-code-names)))
+             (and e (cdr e))))))
 ;; The rest binding emitted for every variadic arity. A boxed rest is the seq
 ;; itself; anything else is the ordinary Chez rest list.
 (define (jolt-rest-seq xs)
@@ -2159,11 +2177,11 @@
     ((procedure? f) (f a))
     ((jolt-multifn? f) (multifn-dispatch1 f a))
     ((keyword? f) (jolt-get a f))            ; (:k m) -> (get m :k)
-    ((pmap? f) (jolt-get f a))               ; (m k)  -> (get m k)
+    ((pmap? f) (pmap-fast-get f a jolt-nil)) ; (m k)  -> (get m k)
     ((jolt-symbol? f) (jolt-get a f))        ; ('s m) -> (get m 's)
     ;; (v i) -> nth at (.intValue i); an in-range fixnum is read inline
     ((pvec? f) (pvec-ref-or f a (pvec-nth! f (pvec-key-index! a))))
-    ((pset? f) (jolt-get f a))               ; (s x)  -> (get s x)
+    ((pset? f) (pset-get f a jolt-nil))      ; (s x)  -> (get s x)
     (else (jolt-invoke f a))))
 (define (jolt-invoke-t2 f a b)
   (cond
@@ -2535,9 +2553,11 @@
 ;; A fail-fast java.util collection (one that keeps a modCount) reduces over its
 ;; own iterator, hasNext / next per element, as clojure.core.protocols'
 ;; iter-reduce does on the JVM, so a change the reducing fn makes is the next
-;; next()'s ConcurrentModificationException. The hook answers a stepper — a
-;; procedure that runs hasNext / next once and answers the element or
-;; reduce-iter-done — or #f. #f until a host sets it.
+;; next()'s ConcurrentModificationException. So does a type of the program's that
+;; is an Iterable (records-dispatch.ss iterable-stepper), one that is Seqable too
+;; included. The hook answers a stepper — a procedure that runs hasNext / next
+;; once and answers the element or reduce-iter-done — or #f. #f until a host sets
+;; it.
 (define jolt-reduce-iter-hook #f)
 (define reduce-iter-done (list 'reduce-iter-done))
 (define (reduce-iterator f acc step)
@@ -3269,7 +3289,7 @@
     ;; so a seq of a map's entries reduces as the map does, an empty
     ;; collection answers init, and an element that is no entry (a
     ;; vector included) is the ClassCastException of that cast
-    (else (reduce-seq (entry-kv-step f) init (jolt-seq coll)))))
+    (else (jolt-reduce (entry-kv-step f) init coll))))
 
 ;; (range) with no bound is clojure.lang.Iterate on the JVM — it IS (iterate inc' 0)
 ;; there — so it wears the same flavor jolt-iterate does.
@@ -3715,17 +3735,39 @@
                  (if (fx<? i 0) acc (loop (fx- i 1) (cons (pvec-nth-in-range tail i) acc))))
                (seq->list (jolt-seq tail)))))
     (if (null? fixed) t (append fixed t))))
+;; Generate a direct call for each arity that fits in a vector tail. At
+;; arity k the accumulated indices are 0 through k-1. Stopping at eight
+;; forced wider record constructors to build and then traverse a list.
+(define-syntax apply-vector-tail
+  (syntax-rules ()
+    ((_ f v n (i ...) (arm ...) (k more ...))
+     (apply-vector-tail f v n (i ... k)
+                        (arm ... ((k) (f (vector-ref v i) ...))) (more ...)))
+    ((_ f v n (i ...) (arm ...) ())
+     (case n arm ...))))
 ;; A procedure called with every argument, arity-checked as jolt-invoke does.
 (define (apply-proc-eager f fixed tail)
-  ;; Two arguments in a reference array are common for query predicates.
-  ;; Keep the arity check but skip the ArraySeq and argument list.
-  (let ((a (and (null? fixed) (ref-array-backing tail))))
-    (if (and a (fx=? (vector-length a) 2))
-        (jolt-invoke f (vector-ref a 0) (vector-ref a 1))
-        (let* ((args (apply-arg-list fixed tail)) (n (length args)))
-          (unless (fxlogbit? n (procedure-arity-mask f))
-            (jolt-proc-arity-error f n))
-          (apply f args)))))
+  (cond
+    ;; Registered variadics with a nonempty rest already took the lazy path.
+    ;; A sliced vector can have elements outside its tail even when short.
+    ((and (null? fixed) (pvec? tail) (fx<=? (pvec-cnt tail) 32)
+          (fx=? (pvec-cnt tail) (vector-length (pvec-tail tail))))
+     (let ((n (pvec-cnt tail)) (v (pvec-tail tail)))
+       (unless (fxlogbit? n (procedure-arity-mask f))
+         (jolt-proc-arity-error f n))
+       (apply-vector-tail f v n () ()
+                          (0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+                           16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32))))
+    (else
+     ;; Two arguments in a reference array are common for query predicates.
+     ;; Keep the arity check but skip the ArraySeq and argument list.
+     (let ((a (and (null? fixed) (ref-array-backing tail))))
+       (if (and a (fx=? (vector-length a) 2))
+           (jolt-invoke f (vector-ref a 0) (vector-ref a 1))
+           (let* ((args (apply-arg-list fixed tail)) (n (length args)))
+             (unless (fxlogbit? n (procedure-arity-mask f))
+               (jolt-proc-arity-error f n))
+             (apply f args)))))))
 (define (jolt-apply* f fixed tail)
   (let ((v (and (procedure? f) (variadic-fixed-arity-of f))))
     (cond
@@ -3753,7 +3795,15 @@
          (if (and p (not (jolt-nil? (cdr p))))
              (begin
                (seq-step (cdr p))
-               (apply f (append (car p) (list (make-lazy-rest (cdr p))))))
+               ;; The common fixed prefixes can pass the box directly without
+               ;; copying the peeled list to append one argument.
+               (let ((r (make-lazy-rest (cdr p))) (xs (car p)))
+                 (case v
+                   ((0) (f r))
+                   ((1) (f (car xs) r))
+                   ((2) (f (car xs) (cadr xs) r))
+                   ((3) (f (car xs) (cadr xs) (caddr xs) r))
+                   (else (apply f (append xs (list r)))))))
              (apply-proc-eager f fixed tail))))
       ((procedure? f) (apply-proc-eager f fixed tail))
       ;; apply of nil reaches IFn.applyTo on a null reference

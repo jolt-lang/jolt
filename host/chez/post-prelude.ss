@@ -302,7 +302,7 @@
       ((stream e? ev)
        (if (reader-jhost? stream)
            (let-values (((form found? text) (host-reader-read stream #f #f (jolt-truthy? e?) #t)))
-             (jolt-vector (if found? form ev) (jstring-trim text)))
+             (jolt-vector (if found? form ev) (jstring-trim (fold-line-endings text))))
            (jolt-invoke ov-rps stream e? ev))))))
 
 ;; A throwable is not a collection, function, or meta carrier on the JVM. The
@@ -415,6 +415,10 @@
         (list "sorted?" "clojure.lang.Sorted" (lambda (x) (and (htable-sorted? x) #t)))
         (list "reversible?" "clojure.lang.Reversible" (lambda (x) (or (pvec? x) (and (htable-sorted? x) #t))))
         (list "indexed?" "clojure.lang.Indexed" pvec?)))
+;; Register after the host collections. None owns a record with a declared
+;; seq: even the iterator arms defer to that method (iface-prefers-seq?).
+;; A later seq arm still has the usual precedence.
+(register-seq-arm! jrec-seq-method self-seq-arm)
 ;; count of a reify collection with no count of its own walks its seq, as
 ;; RT.countFrom does for an IPersistentCollection that is not Counted. Last in
 ;; the arm walk, so no host collection's count passes through it first.
@@ -531,6 +535,7 @@
                   ;; and an arity error or (str mapv) names those
                   (cons "mapv" core-mapv)
                   (cons "group-by" core-group-by)
+                  (cons "some" core-some)
                   ;; the op registry's alength (natives-array.ss): value-position
                   ;; alength compiles to it, so an image needs its name
                   (cons "alength" jolt-alength)
@@ -559,4 +564,6 @@
                   ;; roots and a value built from one is as unwritable as any
                   (cons "protocol-dispatch1" protocol-dispatch1)
                   (cons "protocol-dispatch2" protocol-dispatch2)
-                (cons "protocol-dispatch3" protocol-dispatch3)))
+                  (cons "protocol-dispatch3" protocol-dispatch3)
+                  (cons "protocol-dispatch4" protocol-dispatch4)
+                  (cons "protocol-dispatch5" protocol-dispatch5)))

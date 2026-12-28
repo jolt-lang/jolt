@@ -252,14 +252,16 @@
         ;; which is what the seed fixpoint needs.
         consts (map val (sort-by (comp second val) @pool))
         layers (pool-layers consts)
-        layers (if (and cells (seq @cells))
-                 (update layers 0 (fnil into []) (map (fn [c] (str "(" c " #f)")) @cells))
-                 layers)]
-    (if (seq layers)
-      (reduce (fn [inner layer] (str "(let (" (str/join " " layer) ") " inner ")"))
-              raw
-              (rseq layers))
-      raw)))
+        body (if (seq layers)
+               (reduce (fn [inner layer] (str "(let (" (str/join " " layer) ") " inner ")"))
+                       raw
+                       (rseq layers))
+               raw)]
+    ;; Bind cache cells outside all pool layers so hoisted closed reify methods
+    ;; in the constant pool can reference per-site cells (_picv$, _cdesc$, _mkc$).
+    (if (and cells (seq @cells))
+      (str "(let (" (str/join " " (map (fn [c] (str "(" c " #f)")) @cells)) ") " body ")")
+      body)))
 (defn emit-with-cells [emit-thunk] (emit-with-scope true emit-thunk))
 ;; A cache-cell scope for a top-level EXPRESSION (jolt-g3u). Without it the
 ;; collector exists only inside a def, so every var / protocol / ctor site in a

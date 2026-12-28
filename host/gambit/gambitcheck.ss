@@ -463,6 +463,7 @@
   (check "sa-host-tag" (sa-host-tag) "gambit")
   (check "sa-os-family (documented else-default)" (sa-os-family) 'linux)
   (check "sa-arch (degraded)" (sa-arch) 'other)
+  (check "sa-machine-name (degraded)" (sa-machine-name) #f)
   (check "sa-endian" (sa-endian) 'little)
   (check "sa-real-time-ms is an exact integer" (exact-integer? (sa-real-time-ms)) #t)
   (check "sa-real-time-ms advances"

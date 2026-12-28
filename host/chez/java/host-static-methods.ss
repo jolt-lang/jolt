@@ -162,22 +162,51 @@
 ;; clojure.lang.LazilyPersistentVector/createOwning: build a vector from an array
 ;; (malli's -vmap fills an object-array then hands it over). jolt has no array
 ;; ownership transfer, so copy the array's elements into a persistent vector.
-(define (lpv-create-owning arr) (jolt-vec arr))
+(define (lpv-create-owning arr)
+  (let ((v (ref-array-backing arr)))
+    (if v
+        (let ((n (vector-length v)))
+          (cond ((fxzero? n) empty-pvec)
+                ((fx<=? n pv-width) (mk-pvec n pv-bits pv-empty-node (sa-vector-copy v) #f))
+                (else (make-pvec v))))
+        (jolt-vec arr))))
 (register-class-statics! "LazilyPersistentVector" (list (cons "createOwning" lpv-create-owning)))
 (register-class-statics! "clojure.lang.LazilyPersistentVector" (list (cons "createOwning" lpv-create-owning)))
 
-;; clojure.lang.PersistentArrayMap/createWithCheck: build a map from a [k v k v…]
-;; array, throwing on a duplicate key. malli's eager entry parser relies on the
-;; throw to report ::duplicate-keys, so a missing class would mis-fire on every
-;; map. Build the map and signal if a key collapsed (count*2 < array length).
+;; PersistentArrayMap/createWithCheck gets exactly the slots an array map
+;; needs. Snapshot the mutable array once and check each key against the
+;; preceding slots. Going through ArraySeq and assoc copied every prefix
+;; (about 51 KB allocated for 64 keyword pairs).
+(define (pam-duplicate-key k)
+  (throw-jvm 'IllegalArgumentException (string-append "Duplicate key: " (jolt-final-str k))))
+(define (pam-checked-assoc m k v)
+  (if (pmap-contains? m k) (pam-duplicate-key k) (pmap-assoc m k v)))
+(define (pam-checked-array slots)
+  (let ((n (vector-length slots)))
+    ;; Resume ordinary checked assoc at promotion or before equality can
+    ;; call user code. The prefix is already a valid array map.
+    (define (finish i)
+      (let loop ((i i) (m (amap-slots->pmap (sa-subvector slots 0 i))))
+        (if (fx=? i n) m
+            (loop (fx+ i 2) (pam-checked-assoc m (vector-ref slots i) (vector-ref slots (fx+ i 1)))))))
+    (let loop ((i 0))
+      (if (fx=? i n)
+          (amap-slots->pmap slots)
+          (let ((k (sa-uvector-ref slots i)))
+            (cond ((not (pmap-array-keep? (fxsra i 1) k)) (finish i))
+                  ((not (or (stable-hamt-key? k) (string? k) (symbol-t? k))) (finish i))
+                  ((fx>=? (amap-index slots i k) 0) (pam-duplicate-key k))
+                  (else (loop (fx+ i 2)))))))))
 (define (pam-create-with-check arr)
-  (let ((items (seq->list (jolt-seq arr))))
-    (let loop ((xs items) (m (jolt-hash-map)))
-      (if (null? xs) m
-          (if (null? (cdr xs)) (throw-jvm (quote IllegalArgumentException) "PersistentArrayMap: odd key/value count")
-              (let ((k (car xs)))
-                (if (jolt-contains? m k) (throw-jvm (quote IllegalArgumentException) (string-append "Duplicate key: " (jolt-final-str k)))
-                    (loop (cddr xs) (jolt-assoc m k (cadr xs))))))))))
+  (let ((v (ref-array-backing arr)))
+    (cond ((and v (fxzero? (vector-length v))) empty-pmap)
+          ((and v (fxeven? (vector-length v))) (pam-checked-array (sa-vector-copy v)))
+          ;; An earlier duplicate still wins over an unmatched final key.
+          (else
+           (let loop ((xs (seq->list (jolt-seq arr))) (m empty-pmap))
+             (cond ((null? xs) m)
+                   ((null? (cdr xs)) (throw-jvm 'IllegalArgumentException "PersistentArrayMap: odd key/value count"))
+                   (else (loop (cddr xs) (pam-checked-assoc m (car xs) (cadr xs))))))))))
 (register-class-statics! "PersistentArrayMap" (list (cons "createWithCheck" pam-create-with-check)))
 (register-class-statics! "clojure.lang.PersistentArrayMap" (list (cons "createWithCheck" pam-create-with-check)))
 ;; clojure.lang.PersistentHashMap/createWithCheck: the same duplicate-checking
@@ -187,10 +216,7 @@
 ;; died with "No dependency provides clojure.lang.PersistentHashMap" — a map
 ;; that size is ordinary in a sci program.
 ;;
-;; Shares pam-create-with-check: it already seqs its argument, which is what
-;; makes the two interchangeable here, since the JVM hands this one an ISeq and
-;; the array-map one an Object[]. jolt has a single map representation, so the
-;; array-vs-hash split is a size optimization the value semantics do not carry.
+;; Shares pam-create-with-check's seq path for the ISeq the JVM takes here.
 (register-class-statics! "PersistentHashMap" (list (cons "createWithCheck" pam-create-with-check)))
 (register-class-statics! "clojure.lang.PersistentHashMap" (list (cons "createWithCheck" pam-create-with-check)))
 
@@ -249,7 +275,7 @@
 ;; member table (register-class-statics! mirrors the FQN to the short name), so a
 ;; fresh closure per spelling re-registers the member with a different value and
 ;; JOLT_DEBUG reports the runtime's own boot as registry drift.
-(define (rt-iter coll) (make-jiterator (jolt-seq coll)))
+(define (rt-iter coll) (or (iterable-iterator coll) (make-jiterator (jolt-seq coll))))
 (register-class-statics! "RT" (list (cons "iter" rt-iter)))
 (register-class-statics! "clojure.lang.RT" (list (cons "iter" rt-iter)))
 
@@ -1687,7 +1713,7 @@
                        (when (jolt-nil? delim) (throw-jvm (quote NullPointerException) jolt-nil))
                        (let ((items (if (and (fx=? (length parts) 1)
                                              (not (string? (car parts))))
-                                        (seq->list (jolt-seq (car parts)))
+                                        (or (iterable->list (car parts)) (seq->list (jolt-seq (car parts))))
                                         parts)))
                          (str-join-strs (map java-string-of items)
                                         (jolt-str-piece delim)))))
@@ -1990,14 +2016,20 @@
     ((windows) "Windows")
     (else "Linux")))
 ;; os.arch in the JVM's spelling — libraries parse these exact strings
-;; (aarch64/amd64), not Chez's. An unrecognized arch answers the host tag,
-;; which is at least truthful.
-(define sys-os-arch
-  (case (sa-arch)
+;; (aarch64/amd64), not Chez's. Off the architectures sa-arch names, the JVM's
+;; spelling is the kernel's own (riscv64, ppc64le, loongarch64, s390x), except
+;; that every 32-bit ARM is "arm". The host tag answers only where the OS names no
+;; machine: it is Chez's word, and a bytecode build's (tpb64l) isn't the machine's.
+(define (sys-os-arch-for arch machine tag)
+  (case arch
     ((arm64) "aarch64")
     ((x86-64) "amd64")
     ((i386) "x86")
-    (else (sa-host-tag))))
+    (else (cond ((not machine) tag)
+                ((and (fx>=? (string-length machine) 3)
+                      (string=? (substring machine 0 3) "arm")) "arm")
+                (else machine)))))
+(define sys-os-arch (sys-os-arch-for (sa-arch) (sa-machine-name) (sa-host-tag)))
 ;; user.home, by the JVM's rule (java_props_md.c on Linux, NSHomeDirectory on
 ;; macOS): the home directory in the user's passwd entry. HOME is read only when
 ;; that entry has no usable directory (missing, empty or one character, as "/"
@@ -2005,10 +2037,15 @@
 ;; HOME set to some other directory does not move user.home, as on the JVM, and
 ;; an unset HOME no longer leaves it "" (which made ~/x expand to a relative x).
 ;; Windows has no passwd entry: the JVM reads the profile folder there, and so
-;; does sys-win-profile-dir below. Android reads HOME first: bionic has no passwd database, and
-;; its getpwuid makes up "/" or "/data" for an app's uid, so under Termux the
-;; JVM rule would answer /data instead of the app's home. Bionic is told apart
-;; by __system_property_get, which no other libc exports.
+;; does sys-win-profile-dir below.
+;;
+;; Two platforms read HOME first, because their passwd entry is not the app's
+;; home. Android: bionic has no passwd database, and its getpwuid makes up "/" or
+;; "/data" for an app's uid, so under Termux the JVM rule would answer /data.
+;; Bionic is told apart by __system_property_get, which no other libc exports.
+;; An iOS device: every app runs as mobile, whose entry says /var/mobile, where
+;; no app may write; HOME is the app's own container, which is also what
+;; NSHomeDirectory answers there.
 ;;
 ;; getpwuid's struct passwd is read at measured offsets: pw_uid at 16 on both
 ;; LP64 layouts, pw_dir at 48 on Darwin (pw_change and pw_class come first) and
@@ -2108,15 +2145,22 @@
         (let ((d (sys-win-profile-read))) (set-box! sys-win-profile-cache d) d)
         v)))
 (define sys-bionic? (and (jolt-foreign-proc-safe "__system_property_get" '(string u8*) 'int) #t))
-(define (sys-user-home)
-  (let ((home (let ((h (getenv "HOME"))) (and h (fx>? (string-length h) 0) h))))
-    (cond ((eq? (sa-os-family) 'windows) (or (sys-win-profile-dir) home ""))
-          ((and sys-bionic? home) home)
+;; The rule itself takes the platform and its sources as parameters, so the rows
+;; for a phone or for Windows are pinned on any host (win-platform-test.ss).
+;; PROFILE and PASSWD are thunks answering a directory or #f, asked only where
+;; the rule reads them.
+(define (sys-user-home-for family home-first? home profile passwd)
+  (let ((home (and home (fx>? (string-length home) 0) home)))
+    (cond ((eq? family 'windows) (or (profile) home ""))
+          ((and home-first? home) home)
           (else
-           (let ((d (sys-passwd-home)))
+           (let ((d (passwd)))
              (cond ((and d (fx>? (string-length d) 1)) d)
                    (home home)
                    (else "?")))))))
+(define (sys-user-home)
+  (sys-user-home-for (sa-os-family) (or sys-bionic? (sa-ios-device?))
+                     (getenv "HOME") sys-win-profile-dir sys-passwd-home))
 ;; user.name: as the JVM reports it, the passwd entry's pw_name for the process's
 ;; uid (java_props_md.c), so neither an unset nor a borrowed USER changes it, and
 ;; "?" with no entry. Windows has no passwd entry (the JVM asks GetUserName, which

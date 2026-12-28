@@ -5,6 +5,197 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`jolt.gpu` buffers have shapes, and kernels take matrices.**
+  `(gpu/buffer :float [[1 2] [3 4]])` is a 2x2 matrix, and a kernel parameter
+  `^floats [a n k]` names its extents, so the body says `(aget a i p)` instead of
+  `(aget a (+ p (* i k)))`. Each index is checked against its own extent, which the
+  range analysis can usually prove: a matrix multiply written this way has no
+  checks left in its loop, and runs 1.5 to 1.9x faster on an M1 Max than one with
+  its indexes flattened by hand (11 to 13x on a software Vulkan device). Extents
+  that disagree raise before anything runs. `reshape`, `row`, `rows`, `col`,
+  `submatrix`, `diagonal` and `trans` are views that copy nothing, `->vec` answers
+  nested vectors, and a vector may be passed for a buffer a kernel only reads.
+- **Vector literals in kernels**: `[x y]` and `[[c (- s)] [s c]]` are small vectors
+  and matrices kept in the kernel's variables. `let` takes them apart, loops carry
+  them and helpers take and return them.
+- **`jolt.gpu.matrix`**: `mm`, `mv`, `rk!`, `axpy`, `scal`, `dot`, `nrm2`, `trans`,
+  `rand-normal!` and others, named and ordered as in BLAS and Neanderthal. The ones
+  without a `!` also work on plain vectors, and on literals in a kernel. The
+  product works in tiles of 4x4 cells: two matrices of 2048 take 22 ms on an M1
+  Max, and 57 ms a cell at a time.
+- **`jolt.gpu.linalg`** solves systems of equations: `sv` for any square matrix,
+  `psv` for a symmetric positive definite one, `ls` for least squares and `trsv` for
+  a triangle, with `trf` and `ptrf` for the LU and Cholesky factors, `trs` to solve
+  with them, `det`, and `tri` for the inverse. All take buffers or plain vectors.
+  On an M1 Max `sv` solves 1000 equations in 0.42 s, and in 7 s on plain vectors.
+- **`jolt.gpu` scans**: `(gpu/scan! + 0 [^longs xs] [i (alength xs)] (aget xs i) out)`
+  sets each element of `out` to the sum of those before it, and `:inclusive true`
+  takes the element itself in. `+` can be any associative function of two longs or
+  two floats, a `defnative` helper included, so a state machine of up to 16 states
+  runs over a text in parallel. `associates?` tries a function on examples.
+- **`gpu/keep-indices!`** packs the indexes that pass a test together, in order, and
+  answers how many there are. Both hold to the rules kernels do: each iteration
+  writes only cells its index gives it, and every index is checked.
+- **Byte buffers in `jolt.gpu`**: `(gpu/buffer :byte (.getBytes s))`, and `^bytes` in
+  a kernel. A Vulkan device needs `storageBuffer8BitAccess` for kernels with one, and
+  runs the others without it. `bench/gpu_json.clj` uses all three to find the
+  structural characters of a JSON text and how deep each is.
+
+### Changed
+
+- **`gpu/read` and `gpu/read-into!` are up to 22x faster on Vulkan** where the
+  driver maps the device's memory uncached, as RADV does on an integrated Radeon:
+  128 MB takes 27 ms instead of 582 ms. The device copies what is read into
+  memory the CPU caches. Kernels run at the same speed.
+
+- Throwing an exception and catching it in a caller takes about half the time it
+  did. So do `clojure.string/replace` and `split` on a run of a character class, by a
+  factor of three to eight, and reading a form through a `PushbackReader` over a
+  `BufferedReader`, by up to twenty.
+- The hash of a proxy over `APersistentVector` or `APersistentSet` is kept in the
+  proxy, as the JVM keeps it, instead of being worked out on every call.
+- A deftype's `toString`, `hashCode`, `hasheq`, `seq`, `peek`, `pop` and `assoc` are
+  found once per type rather than by name on every call, and a call site of
+  `.hashCode`, `.hasheq` or a vector's `count` and `nth` keeps the method it found.
+  Array maps keyed by records and `apply` of a variadic fn are faster too.
+- Vector and map keys are hashed and compared without a detour through the general
+  path: looking one up in a map takes half the time. So does `=` of short vectors
+  and `conj` to an empty set, which hashes the element once, as the JVM does.
+- A `reify` allocates its captured values and shares its methods, so making one takes
+  under half the time and calling a protocol method on one a third. `delay` is four
+  times faster, `some` up to 2.5, `apply` of a vector to a fixed arity 2, and
+  `PersistentArrayMap/createWithCheck` 7 on a 40-key map.
+- `jolt script` reads a deftype's fields and calls protocol methods through the same
+  site caches as `jolt run`. Parsers run 18 to 30% faster there.
+
+### Fixed
+
+- A `jolt.gpu` kernel that stores an element of one `^ints` buffer in another no
+  longer raises "Value out of range for int" on Mesa's software Vulkan driver with
+  LLVM 15, which got the check wrong.
+- A deftype that declares `toString`, `hashCode` or `equals` only with other
+  arguments than `java.lang.Object`'s keeps Object's own. `str`, `hash` and `=` threw
+  ArityException.
+- `empty?` of a `clojure.lang.Counted` type asks its count, and `seq` of a type that
+  is not Seqable throws IllegalArgumentException. Both threw AbstractMethodError.
+- `peek`, `pop`, `assoc`, `conj`, `dissoc`, `disj` and `contains?` of a type that
+  declares the interface without the method throw AbstractMethodError. They threw
+  ClassCastException, naming an interface the type does have.
+- `(read r)` over `#_x )` answered end of input and threw away the rest of the
+  stream. A closing delimiter where a form is required is "Unmatched delimiter" and
+  the next read goes on past it, after `#_`, `^`, `'`, `@` and `#'` too.
+- `(read)` from standard input takes a form of several lines. One that a line of
+  input ended inside of failed with `EOF while reading`.
+- `slurp` and `.read` into a char array hand over a `LineNumberingPushbackReader`'s or
+  `*in*`'s text as it is. They turned each `\r\n` into `\n`. A `.read` of one character
+  from `*in*` answers `\n` for either line end.
+- A `LineNumberingPushbackReader` over a `StringReader` buffers it, as on the JVM: once
+  one has read, the `StringReader` is at its end.
+- After a read that failed over the program's own `java.io.Reader`, the next one could
+  throw `Pushback buffer overflow`, and `getLineNumber` was ahead.
+- A list `clojure.edn/read` takes off a `LineNumberingPushbackReader` has no `:line` and
+  `:column` metadata, as on the JVM.
+- `shuffle` takes any `java.util.Collection`, an `ArrayList` say, and `seq` a type that
+  implements `java.util.Map`. `to-array`, `vec` and `sort` of a type ask for its
+  `toArray`, its iterator or its entries, and refuse one that is only `Seqable`.
+- A read that fails leaves its stream where the JVM's does, past what it had read:
+  the whole map in `({:a} b)`, where the next read used to answer `:a`. One that
+  failed in `#inst`, `#=`, a regex or `1/0` had moved nothing on, so a loop that read
+  past errors met the same one forever. The line and column of the
+  `LispReader$ReaderException` are that place too.
+- `getLineNumber` and `getColumnNumber` of a `LineNumberingPushbackReader` after a
+  symbol, number, keyword or character count the character that ended it, which the
+  reader read and pushed back: a newline there is a line more.
+- A string or regex literal that spans lines in a source file with CRLF line endings
+  has `\n` between them, as on the JVM, and so does one read off a
+  `LineNumberingPushbackReader` or `with-in-str`. It had `\r\n`.
+- `read+string` at the end of input answers the text it read past, a trailing comment
+  say, and not `""`.
+- `^:a 1` is an IllegalArgumentException, "Metadata can only be applied to IMetas".
+- `reduce`, and `into`, `vec`, `mapv`, `sort` and the rest that fold with it, walk the
+  iterator of a type that is both `Iterable` and `Seqable`, and `every?`, `get-in` and
+  `select-keys` its seq even if it is an `IReduce`, as on the JVM.
+- `.getSimpleName` and `.getCanonicalName` of a nested class whose enclosing class jolt
+  does not have left the `$` in: `LispReader$ReaderException`, and not `ReaderException`.
+- `extend` takes any function-like value for a method: a keyword, a map, a set, a var
+  or a multimethod. Calling the method threw ClassCastException.
+- `:line` and `:column` metadata counts a lone carriage return as a line end, as
+  `LineNumberingPushbackReader` does.
+- `proxy-super` works in a proxy of `APersistentVector`, `APersistentSet` or an
+  abstract class such as `java.util.AbstractList`, and reaches `java.lang.Object`'s
+  methods in one of interfaces alone. It threw IllegalArgumentException.
+- `(io/file nil "routes.edn")` is the relative file `routes.edn`. It was
+  `/routes.edn`, so an Aero include beside a config with no parent directory failed.
+- A child thread that throws an exception its parent is still handling reports its
+  own throw, not the parent's.
+- **Windows: `jolt nrepl-server`, and any command in a project with a `:git/tag`
+  dependency, failed with `variable proc-win-FILE-SHARE-DELETE is not bound`.** So
+  did every process started with a redirected stream. Broken since 0.8.36.
+- `user.home` in an app on an iOS device is `HOME`, the app's own container. It was
+  `/var/mobile` from the passwd entry, where no app may write.
+- `os.arch` in a portable-bytecode app on an iOS device is `aarch64`. It was the
+  build's own tag, `tpb64l`.
+- `os.arch` on a machine that is neither x86 nor 64-bit ARM is the JVM's name for it,
+  `riscv64` or `loongarch64` say. It was Chez's machine tag, and LoongArch was taken
+  for x86-64, in `os.arch` and everywhere else the runtime asks.
+- A program that ended while another thread was inside OpenSSL could die with SIGSEGV
+  instead of its own status. jolt's threads are stopped before the C exit handlers run,
+  as the JVM's are. A thread that is busy in a native call has 0.3 s to finish it, so an
+  exit can take that much longer.
+- `System/exit` off the main thread, `Runtime.halt` and a signal's exit run the C exit
+  handlers, a native library's `atexit` functions, and flush C stdio, as the JVM does.
+  The library's cleanup was skipped there, and what it had written with `printf` lost.
+- A garbage collection, which every thread has to stop for, waited for a thread to make
+  up to 1000 more native calls first. With a thread that made 1 ms calls the longest
+  pause was 339 ms, and is 2 ms.
+- `defmulti` puts its docstring and attr-map on the var, so `(:doc (meta #'m))` and
+  `doc` answer them. Both were dropped. An unknown option, or a single stray one, is
+  refused as on the JVM instead of being ignored.
+- `Files/probeContentType` looks for `.mime.types` under `user.home`, as the JDK
+  does. It read `HOME`, so a `HOME` set elsewhere moved it and an unset one lost it.
+- `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
+  base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
+- `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a
+  cell, stored to it and then used what it had read got the new value.
+- `jolt.gpu` on Vulkan: a kernel of two or three dimensions was refused when one of
+  its ranges passed what the driver takes in a dispatch, often 524,280 and 262,140.
+  It is sent in pieces.
+- **A malformed `deftype` or `defrecord` says what is wrong with it.** A docstring
+  before the fields failed with `Can't pop empty vector`; it is now `No fields
+  vector given.`, as on the JVM. A list or nil for the fields, a field that is not
+  a symbol, a field declared twice (`[a-b a_b]` too), the reserved names (`__meta`,
+  `__hash`, `__hasheq`, `__extmap`) and an option other than `:load-ns` and
+  `:no-print` used to be accepted and are refused with the JVM's messages. A
+  string, a vector, nil or a method where a protocol name belongs, and a method
+  with no parameter vector, are named in the error, in `reify` too (#2477).
+- **`(.f ^T x)` of a `deftype` field with no primitive hint is a direct read**, as
+  it already was for a `^long` or `^double` field and for `(.-f x)`. It searched
+  for a method by name on every read, about 425 ns against 4. An unhinted
+  `(.f x)`, and one in `jolt script`, keeps the field's slot at the call site too
+  (#2478).
+- `(.toString x)` of a `deftype` with a field named `toString` read the field. It
+  calls the method, as on the JVM; `(.-toString x)` reads the field.
+- **Calling a method a type declares and does not define is an
+  `AbstractMethodError`**, as on the JVM, where a `deftype`, `defrecord` or `reify`
+  names a protocol or an interface in its body and leaves the method out. `(.m x)`
+  read a field of that name or found no matching method, a protocol call was an
+  `IllegalArgumentException`, `deref` and `compare` were a `ClassCastException`, and
+  `get` on an `ILookup` answered nil.
+- **A `deftype` or `reify` of a `java.util` interface has its default methods**:
+  `getOrDefault`, `putIfAbsent`, `merge`, the `compute` family, `replace`,
+  `replaceAll`, `forEach` and `remove(k, v)` of a `Map`, `removeIf` of a
+  `Collection`, `getFirst` and `sort` of a `List`, `forEachRemaining` of an
+  `Iterator`. They found no matching method.
+- A `deftype` or `defrecord` field named `a/b`, `a.b` or `&` is refused, and so is a
+  mutable field of a `defrecord`.
+- `set!` of a field a type does not have names the field and the class, as on the JVM.
+- `java.lang.reflect.Field.get` on an instance of a `deftype` answered nil, and a
+  field `a-b` is named `a_b`, as in the JVM's class file.
+
 ## [0.8.37] - 2026-12-25
 
 `jolt.gpu` runs numeric kernels on the GPU. `jolt script` compiles hot functions

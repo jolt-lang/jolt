@@ -1734,6 +1734,7 @@
 (define proc-win-SYNCHRONIZE       #x00100000)
 (define proc-win-FILE-SHARE-READ   #x00000001)
 (define proc-win-FILE-SHARE-WRITE  #x00000002)
+(define proc-win-FILE-SHARE-DELETE #x00000004)
 (define proc-win-CREATE-ALWAYS     2)
 (define proc-win-OPEN-EXISTING     3)
 (define proc-win-OPEN-ALWAYS       4)
@@ -3545,7 +3546,7 @@
           (guard (_ (#t #f)) (flush-output-port (current-output-port)))
           (guard (_ (#t #f)) (flush-output-port (current-error-port)))
           (let ((n (jnum->exact code)))
-            (if c-underscore-exit (c-underscore-exit n) (exit n)))))))
+            (if jolt-c-exit (jolt-c-exit n) (exit n)))))))
 (register-class-statics! "java.lang.Runtime" (list (cons "getRuntime" (lambda () the-jolt-runtime))))
 
 ;; instance? and (class x) for the ProcessBuilder / Process / Redirect shims are

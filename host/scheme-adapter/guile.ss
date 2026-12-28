@@ -100,6 +100,9 @@
 ;;   sa-os-family           UNIMPLEMENTED  ?? (uname) from (ice-9 posix) candidate.
 ;;   sa-arch                UNIMPLEMENTED  ?? (uname) machine field candidate.
 ;;   sa-endian              UNIMPLEMENTED  Guile: (native-endianness) — R6RS (rnrs bytevectors).
+;;   sa-ios-device?         UNIMPLEMENTED  #f permitted by contract (not an iOS device).
+;;   sa-machine-name        UNIMPLEMENTED  Guile: (utsname:machine (uname)) — posix; #f
+;;                                        permitted by contract.
 ;;   sa-stats               UNIMPLEMENTED  ?? (gc-stats); contract permits a zero vector.
 ;;   sa-introspect-enabled? UNIMPLEMENTED  #f — degraded-backtrace gate (contract's
 ;;                                        documented degradation path).

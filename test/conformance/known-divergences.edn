@@ -307,6 +307,19 @@
            :jvm "throws IllegalAccessError"
            :jolt "throws ExceptionInfo"}
    :note "With no hint and no known class both raise IllegalAccessException at run time, Can not set final java.lang.Object field."}
+;; Private mutable fields. The JVM gives a mutable field package access and its
+;; reflector sees public ones only, so (.-a t) finds it just inside the type's own
+;; methods. jolt leaves it open: libraries written for jolt keep a type's
+;; operations in plain fns over a hinted instance (jlt-commons/ebb), which on the
+;; JVM would take a protocol or an accessor for every field.
+  {:category :type-hint-model
+   :behavior "reading or setting a deftype's mutable field from outside its methods"
+   :jvm "throws IllegalArgumentException, No matching field found"
+   :jolt "reads or sets the field"
+   :check {:expr "(do (deftype MutT [^:unsynchronized-mutable a]) (let [t (MutT. 1)] (set! (.-a t) 5) (.-a t)))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "5"}
+   :note "Inside the type's methods both reach it, on this or on another instance hinted as the type. Class.getFields lists it here as a public field."}
 ;; The same cast at the binding, seen through a float parameter. The JVM
 ;; resolves (Float/isNaN x) against the hint, isNaN(float) by way of double, but
 ;; a local bound to an Object init is still emitted boxed, so RT.floatCast
@@ -1197,24 +1210,24 @@
            :jvm "nil"
            :jolt "3"}
    :note "The class, message and cause match the JVM's (RuntimeException, NumberFormatException, IllegalArgumentException); the data is what jolt's error report and JOLT_DIAG read the kind and position from. Code that asks (instance? clojure.lang.IExceptionInfo e) first behaves identically, and (str e) does not include it."}
-  ;; Where a LineNumberingPushbackReader stands after a read error other than EOF.
+  ;; A top-level form is read whole before its data readers run.
   {:category :reader-model
-   :behavior "the :clojure.error/column of the LispReader$ReaderException for a non-EOF read error, e.g. an unmatched ) or an invalid number"
-   :jvm "past what the reader consumed: the delimiter, the whole token, the whole collection"
-   :jolt "the error's own position: the start of the offending text"
-   :check {:expr "(ex-data (try (read (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"  )\"))) (catch Exception e e)))"
-           :jvm "#:clojure.error{:line 1, :column 4}"
-           :jolt "#:clojure.error{:line 1, :column 3}"}
-   :note "EOF errors — the incomplete input a REPL meets — stand where the JVM's do, past the input. The reader here works over a string and raises at the position it judges, which the error report also points at; the JVM's position is a side effect of how far its char-by-char reader got. The stream does move past the offending text either way, so a REPL reads on."}
-  ;; A token's terminator: the JVM reads it and pushes it back.
-  {:category :reader-model
-   :behavior "LineNumberingPushbackReader line/column right after reading a symbol, number or keyword"
-   :jvm "one character further on: the reader read the terminator and pushed it back (a newline is counted, the column steps back)"
-   :jolt "just past the token"
-   :check {:expr "(let [r (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"a\\nb\"))] (read r) [(.getLineNumber r) (.getColumnNumber r)])"
-           :jvm "[2 0]"
-           :jolt "[1 2]"}
-   :note "Forms that end in a delimiter (lists, vectors, maps, strings) and end of input leave identical counters. Reproducing the read-and-push-back would put a character in the pushback buffer after every token, which takes the next read off the string-indexed fast path onto the drain-and-refill one."}
+   :behavior "which of two errors in one top-level form is thrown, when a data reader throws and the text after it does not read, e.g. (#inst 5 1x)"
+   :jvm "the data reader's"
+   :jolt "the later one, the reader's own"
+   :check {:expr "(:clojure.error/column (ex-data (try (read (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"(#inst 5 1x)\"))) (catch Exception e e))))"
+           :jvm "9"
+           :jolt "12"}
+   :note "The reader here reads a top-level form whole and then runs its data readers over it. With one error in the form, that error and the place it leaves the stream are the JVM's."}
+  ;; A LineNumberingPushbackReader takes all of a StringReader, not a buffer's worth.
+  {:category :host-model
+   :behavior "what is left in a StringReader once a LineNumberingPushbackReader over it has read, when the text is longer than the reader's buffer"
+   :jvm "the text past the first 8192 characters, or the size the constructor was given"
+   :jolt "nothing"
+   :check {:expr "(let [s (java.io.StringReader. \"abcdef\") r (clojure.lang.LineNumberingPushbackReader. s 4)] [(.read r) (.read s)])"
+           :jvm "[97 101]"
+           :jolt "[97 -1]"}
+   :note "Every text shorter than the buffer is taken whole on the JVM too. Reading the StringReader behind the wrapper's back, or closing it, mid-text is the only way to tell."}
   ;; One value's printed text reaches a Writer as one write.
   {:category :printer-model
    :behavior "the calls a Writer bound to *out* receives while one value prints readably, e.g. (pr \"a\") or (prn [1 2])"

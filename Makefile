@@ -184,14 +184,14 @@ install: build
 # naming the covered tree is written ONLY on a complete pass. `make gate-status`
 # answers "is this working tree gated?" — which is not something to remember.
 
-CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait watchsmoke fifofallback completionssmoke depscpcache depsunit \
+CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaudit unit unittraced unituncached documented grenadine clishim sentinelthrow mvnhttp readscaling gcpolicy cleaner stacklimit footprint lazyretain iridentity compilescaling nsscaling applyscaling lazyscaling vecscaling recwidth pipescaling chunkscaling printscaling pmoverhead complexity ioscaling hotscaling fastpathratio stdlibratio depssmoke taskssmoke scriptsmoke exitwait exitteardown watchsmoke fifofallback completionssmoke depscpcache depsunit \
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke emitcachesmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer typeconstraint inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash stringloops opfacts instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
-  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
-  gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
+  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
+  gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure collecthurry buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild gpu gpubuild
 TEST-GATES := submodules selfhost ci
@@ -1149,6 +1149,12 @@ scriptsmoke: testbin
 exitwait: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-wait-smoke.sh
 
+# How a process ends around native code: a library's C exit handlers run on every
+# path, as on the JVM, with the status the program asked for, while other threads
+# are inside the library the handler tears down (OpenSSL's does) or hold a C stream.
+exitteardown: testbin
+	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-native-teardown-smoke.sh
+
 # `jolt watch`: a running program picks up each edit to the project's sources
 # through jolt.reload, and survives a broken one.
 watchsmoke: testbin
@@ -1439,10 +1445,12 @@ nativebuild: testbin
 
 # GPU kernels (stdlib/jolt/gpu): what must not compile, valid SPIR-V (where
 # spirv-val is installed), and, on a machine with Metal or a Vulkan 1.2 driver,
-# every kernel's answers against native regions and plain Clojure. Without a
+# every kernel's answers against native regions and plain Clojure, then random
+# kernels over random views against a model of the buffer's cells. Without a
 # device the rows that need one are skipped; GPU_REQUIRE=1 makes that a failure.
 gpu: mirlib
 	@bin/jolt run test/chez/gpu-test.clj
+	@bin/jolt run test/chez/gpu-views-test.clj
 
 # A jolt build binary runs its kernels as jolt run does.
 gpubuild: testbin
@@ -2045,11 +2053,12 @@ census:
 adaptercheck:
 	@$(CHEZ) --script host/scheme-adapter/chez.ss
 
-# The three derived host properties (sa-os-family / sa-arch / sa-endian) are all
-# host logic may ask about the platform, so one wrong row is a wrong SIGCHLD,
-# LC_TIME and struct-stat offset at once. The row that broke in #796 — a
-# portable-bytecode tag, which names no OS — is only reachable from a host we do
-# not build on, so the table is pinned per tag rather than per running machine.
+# The derived host properties (sa-os-family / sa-arch / sa-endian, and
+# sa-ios-device? where iOS and a Mac differ) are all host logic may ask about
+# the platform, so one wrong row is a wrong SIGCHLD, LC_TIME and struct-stat
+# offset at once. The row that broke in #796 — a portable-bytecode tag, which
+# names no OS — is only reachable from a host we do not build on, so the table is
+# pinned per tag rather than per running machine.
 hostprops:
 	@$(CHEZ) --script test/chez/host-derived-props-test.ss
 
@@ -2218,6 +2227,11 @@ winpath:
 winplatform:
 	@$(CHEZ) --script test/chez/win-platform-test.ss
 
+# Every name the runtime's Scheme refers to is defined by something it loads,
+# including in the branches only Windows or macOS takes, which no gate runs here.
+unboundnames:
+	@$(CHEZ) --script test/chez/unbound-names-test.ss
+
 # The Windows parity reports (#1108 spawn, #1109/#1117 PushbackReader close,
 # #1118 file: URLs, #1119 mtimes) as their own repros, end to end through the
 # CLI. A POSIX run checks the portable half; the rows it exists for are the
@@ -2257,6 +2271,11 @@ vfaslbignums:
 # a fn missed the fn the fn itself returned.
 vfaslselfclosure:
 	@$(CHEZ) --script test/chez/vfasl-self-closure-test.ss
+
+# A collection doesn't wait for a thread to make up to 1000 more foreign calls
+# (chez-patches/0019).
+collecthurry:
+	@$(CHEZ) --script test/chez/collect-hurry-test.ss
 
 # The build-side shapes `jolt build`'s back-end cost depends on (#1059): small
 # init procedures, the back end's collect trip, a failed vfasl that says so, and

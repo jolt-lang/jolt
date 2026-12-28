@@ -113,6 +113,7 @@ fiber-unmasked
 fiber-yield
 fiber?
 field-read-prim
+field-read?
 file-exists?
 file-mtime
 files-digest
@@ -208,6 +209,7 @@ interrupt!
 interrupt-on-sigint!
 interrupted?
 invoke-rewriter
+iter-seq
 jar-entry-string
 java-api-inventory
 java-coll-value-class
@@ -297,7 +299,6 @@ record-field-kw?
 record-shapes
 record-type?
 record-value-tag
-reduce1-source
 ref-get
 ref-put!
 refine-extension!
@@ -332,10 +333,12 @@ scheme-version
 script-mode!
 seed-callable?
 self-exe
+seq-walk-source
 set-default-zone-provider!
 set-dispatch-macro!
 set-field!
 set-instant-ctor!
+set-source
 set-source-roots!
 set-static-field!
 set-trace-off!
@@ -345,6 +348,7 @@ sh
 sh-out
 site-const-salt
 slice
+some
 sort-by
 sorted-cmp
 sorted-cmp-fn
