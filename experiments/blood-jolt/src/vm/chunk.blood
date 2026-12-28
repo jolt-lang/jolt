@@ -26,7 +26,7 @@ priv fn append(mut out: Vec<jolt.vm.value.JVal>, hid: u32, filter: bool, x: jolt
     true
 }
 
-pub fn try_transform(
+priv fn try_transform(
     mut heap: jolt.vm.heap.Heap,
     f: jolt.vm.value.JVal, input: jolt.vm.value.JVal, filter: bool
 ) -> Option<Vec<jolt.vm.value.JVal>> {
@@ -79,4 +79,57 @@ pub fn try_transform(
         }
         _ => .None
     }
+}
+
+// A hit creates the same lazy tail as the bytecode loop, without an
+// intermediate vector or a second copy of the output. False means that
+// the current filter chunk produced no items. Nil leaves the caller's
+// original input intact for the normal loop.
+pub fn try_chunk(
+    mut vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, input: jolt.vm.value.JVal,
+    filter: bool, self_pid: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if !self_pid.is_fixnum() || self_pid.as_fixnum() < 0 { return nil_v }
+    let pid = self_pid.as_fixnum().to_u64()
+    if pid >= vm.protos.len() || vm.protos[pid].upvalues.len() != 2 || vm.protos[pid].ns_name != "clojure.core"
+        || vm.protos[pid].name != (if filter { "filter-lazy" } else { "map-lazy" }) { return nil_v }
+    let .Some(chunk) = try_transform(mut vm.heap, f, input, filter) else { return nil_v }
+    if chunk.is_empty() { return jolt.vm.value.JVal.false_val() }
+    let rest = match vm.heap.objs[input.as_obj_id().to_u64()].obj {
+        .ChunkedSeq { more, .. } => {
+            // Leave metadata-bearing empty tails to chunk-rest's existing
+            // normalization, including when the tail was built by user code.
+            if more.is_obj() && more != vm.heap.empty_list_val {
+                let u = more.as_obj_id().to_u64()
+                if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive || vm.heap.objs[u].obj is .EmptyList { .. } {
+                    return nil_v
+                }
+            }
+            more
+        }
+        _ => {
+            let .Some(tail) = jolt.vm.ops.coll_drop_fast(mut vm.heap, input, 32) else { return nil_v }
+            tail
+        }
+    }
+    let tail = if rest.is_nil() || rest == vm.heap.empty_list_val { nil_v } else {
+        let thunk = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
+            proto_id: pid.to_u32()
+            upvalues: [f, rest]
+            meta: nil_v
+        })
+        jolt.vm.heap.alloc_obj(mut vm.heap, .LazySeq {
+            thunk
+            seq_val: nil_v
+            realized: false
+            meta: nil_v
+        })
+    }
+    jolt.vm.heap.alloc_obj(mut vm.heap, .ChunkedSeq {
+        chunk: move chunk
+        offset: 0
+        more: tail
+        meta: nil_v
+    })
 }

@@ -853,7 +853,7 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_ST_TRY_FOLD, "__st/try-fold")
     reg_builtin_host(mut vm, HFN_ST_TRY_BUILD_EDIT, "__st/try-build-edit")
     reg_builtin_host(mut vm, HFN_ST_FINISH_BUILD, "__st/finish-build")
-    reg_builtin_host(mut vm, HFN_ST_TRY_CHUNK, "__st/try-chunk")
+    reg_builtin_host(mut vm, HFN_ST_TRY_CHUNK, "__st/try-lazy-chunk")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_INDICES, "__st/distinct-indices")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_RESUME, "__st/distinct-resume")
     reg_builtin_host(mut vm, HFN_ST_CAN_BUILD, "__st/can-build?")
@@ -6019,9 +6019,8 @@ priv fn fast_eval_small(
             .Some(.Ok(a0))
         }
         HFN_ST_TRY_CHUNK => {
-            if argc != 3 { return .Some(.Ok(nil_v)) }
-            let .Some(items) = jolt.vm.chunk.try_transform(mut vm.heap, a0, a1, a2.is_true()) else { return .Some(.Ok(nil_v)) }
-            .Some(.Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, items)))
+            if argc != 4 { return .Some(.Ok(nil_v)) }
+            .Some(.Ok(jolt.vm.chunk.try_chunk(mut vm, a0, a1, a2.is_true(), a3)))
         }
         HFN_ST_TRY_FOLD => {
             if argc != 4 { return .Some(.Ok(nil_v)) }

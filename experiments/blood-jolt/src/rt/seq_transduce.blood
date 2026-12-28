@@ -5694,27 +5694,34 @@ priv fn emit_preserving_reduced_check(mut pb: ProtoBuilder, res_reg: u8, tmp_bas
     pb.patch_jump(j_no, pb.pc())
 }
 
-// Helper: chunked lazy thunk for 1-coll `map`: upvals [f, coll].
-// r0 is the realized input. On success jump to the regular output code
-// with the result vector in r9 and the unforced remainder in r6.
-priv fn emit_try_chunk(mut pb: ProtoBuilder, filter: bool, h_chunk_rest: u32, empty_list: jolt.vm.value.JVal) -> u32 {
+// On a miss the original r0 (realized input) and r1 (class) remain
+// available for the ordinary callback loop. These are boot-time protos,
+// stored in the core image at their original, absolute IDs.
+priv fn emit_try_chunk(
+    mut pb: ProtoBuilder, self_pid: u32, h_chunk_rest: u32, filter_loop: Option<u32>
+) {
+    let filter = filter_loop.is_some()
     pb.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 10, 0)
     pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 11, 0, 0)
     pb.emit_abc(if filter { jolt.vm.bytecode.OP_LOAD_TRUE } else { jolt.vm.bytecode.OP_LOAD_FALSE }, 12, 0, 0)
-    pb.emit_call_host(9, jolt.vm.eval.HFN_ST_TRY_CHUNK, 3)
+    pb.emit_load_const(13, jolt.vm.value.JVal.fixnum(self_pid.to_i64()))
+    pb.emit_call_host(9, jolt.vm.eval.HFN_ST_TRY_CHUNK, 4)
     let miss = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 9)
-    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 0, 0)
-    pb.emit_call_host(6, h_chunk_rest, 1)
-    pb.emit_load_const(7, empty_list)
-    pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 7, 6, 7)
-    let more = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 7)
-    pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 6, 0, 0)
-    pb.patch_jump(more, pb.pc())
-    let hit = pb.emit_jump(jolt.vm.bytecode.OP_JUMP, 0)
+    if filter_loop is .Some(loop_pc) {
+        // A filter that discarded the entire chunk keeps looking for the
+        // first non-empty chunk in this same thunk, without caching an empty.
+        let kept = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 9)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 0, 0)
+        pb.emit_call_host(6, h_chunk_rest, 1)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 0, 6, 0)
+        pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0, loop_pc)
+        pb.patch_jump(kept, pb.pc())
+    }
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 9, 0, 0)
     pb.patch_jump(miss, pb.pc())
-    hit
 }
 
+// Helper: chunked lazy thunk for 1-coll `map`: upvals [f, coll].
 priv fn build_map_lazy_proto(
     mut vm: jolt.vm.eval.Vm,
     seq_vid: u32,
@@ -5746,7 +5753,7 @@ priv fn build_map_lazy_proto(
     pb_map_lz.add_arity(0u16, false)
     pb_map_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 1u16) // r0 = coll
     let _ = emit_realize_head_to_cls(mut pb_map_lz, 0u8, 1u8, h_lazy_unwrap, h_lazy_thunk, h_lazy_commit, h_seq_classify)
-    let jml_fast = emit_try_chunk(mut pb_map_lz, false, h_chunk_rest, vm.heap.empty_list_val)
+    emit_try_chunk(mut pb_map_lz, map_lz_self_pid, h_chunk_rest, .None)
     let sw_ml_idx = pb_map_lz.emit_dense_switch_placeholder(1u8)
 
     // cls == 2 -> LongRange up to 32-element chunk
@@ -5887,7 +5894,6 @@ priv fn build_map_lazy_proto(
 
     // Finish chunk: r9 = out_vec, r6 = rest_s (or nil)
     let jml_finish_chunk = pb_map_lz.pc()
-    pb_map_lz.patch_jump(jml_fast, jml_finish_chunk)
     for jp in mk_jumps {
         pb_map_lz.patch_jump(jp, jml_finish_chunk)
     }
@@ -6003,7 +6009,7 @@ priv fn build_filter_lazy_proto(
     pb_filt_lz.add_arity(0u16, false)
     pb_filt_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 1u16)
     let jfl_lp = emit_realize_head_to_cls(mut pb_filt_lz, 0u8, 1u8, h_lazy_unwrap, h_lazy_thunk, h_lazy_commit, h_seq_classify)
-    let jfl_fast = emit_try_chunk(mut pb_filt_lz, true, h_chunk_rest, vm.heap.empty_list_val)
+    emit_try_chunk(mut pb_filt_lz, filt_lz_self_pid, h_chunk_rest, .Some(jfl_lp))
     let sw_fl_idx = pb_filt_lz.emit_dense_switch_placeholder(1u8)
 
     // cls == 2 -> LongRange up to 32-element chunk into r16..r47
@@ -6177,7 +6183,6 @@ priv fn build_filter_lazy_proto(
     pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 12u8, 9u8, 0u8)
     pb_filt_lz.emit_call_host(11u16, h_persistent_b, 1u8)
     pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 11u8, 0u8)
-    pb_filt_lz.patch_jump(jfl_fast, pb_filt_lz.pc())
     pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_COUNT, 11u8, 9u8, 0u8)
     pb_filt_lz.emit_load_fixnum(12u8, 0i16)
     pb_filt_lz.emit_abc(jolt.vm.bytecode.OP_EQ, 12u8, 11u8, 12u8)
