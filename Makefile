@@ -127,7 +127,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer typeconstraint inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
-  hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
+  apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
   traceemit tracecompilecost vfaslceiling protohost sbiter \
   shakesmoke smoke sortedcoll staticnativesmoke stateimage test testbin transient unit unitcontext zlibregistersmoke zlibnativesmoke noexecsmoke \
   threadsafety maskedacquire ioerrno values wp ci
@@ -190,8 +190,8 @@ CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaud
   hasheq narrowhash stringloops opfacts instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
-  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
-  gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
+  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
+  gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure collecthurry buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild gpu gpubuild
 TEST-GATES := submodules selfhost ci
@@ -1149,9 +1149,9 @@ scriptsmoke: testbin
 exitwait: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-wait-smoke.sh
 
-# How a process ends around native code: with the status it asked for while
-# another thread is inside a library whose C exit handler tears its state down
-# (OpenSSL's does) or holds a C stream, and with C stdio flushed on every path.
+# How a process ends around native code: a library's C exit handlers run on every
+# path, as on the JVM, with the status the program asked for, while other threads
+# are inside the library the handler tears down (OpenSSL's does) or hold a C stream.
 exitteardown: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/exit-native-teardown-smoke.sh
 
@@ -2080,6 +2080,33 @@ normalizecheck:
 hostregistry:
 	@$(CHEZ) --script test/chez/host-registry-test.ss
 
+apiinventory:
+	@bin/jolt run test/chez/api-manifest-test.clj
+
+apiruntime:
+	@bin/jolt run test/chez/api-runtime-test.clj
+
+# These two compare against the JDK, so they need the certify oracle, and skip
+# without it as certify does (the Termux shards have no JVM).
+API-ORACLE := command -v clojure >/dev/null 2>&1 && sh test/conformance/oracle-java.sh >/dev/null 2>&1
+
+apidocs:
+	@if $(API-ORACLE); then \
+		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api.edn; \
+	else \
+		echo "apidocs: clojure or the pinned JDK not found — skipped"; \
+	fi
+
+apidocscheck: apiinventory apiruntime
+	@if $(API-ORACLE); then \
+		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-1.edn && \
+		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-2.edn && \
+		cmp target/api/jolt-api-check-1.edn target/api/jolt-api-check-2.edn && \
+		tools/test-api-manifest.sh; \
+	else \
+		echo "apidocscheck: clojure or the pinned JDK not found — skipped"; \
+	fi
+
 # The side tables a namespace load writes (class-graph name tables, callsite
 # membership, def-ordinal stamps) answer as the slower structures they replaced.
 loadtables:
@@ -2256,6 +2283,11 @@ vfaslbignums:
 # a fn missed the fn the fn itself returned.
 vfaslselfclosure:
 	@$(CHEZ) --script test/chez/vfasl-self-closure-test.ss
+
+# A collection doesn't wait for a thread to make up to 1000 more foreign calls
+# (chez-patches/0019).
+collecthurry:
+	@$(CHEZ) --script test/chez/collect-hurry-test.ss
 
 # The build-side shapes `jolt build`'s back-end cost depends on (#1059): small
 # init procedures, the back end's collect trip, a failed vfasl that says so, and

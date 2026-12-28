@@ -23,7 +23,7 @@
 ;; foreign call and a library load per call, so the work is behind a delay: every
 ;; entry point can say `(ensure!)` on the way in without thinking about it.
 
-(ns jolt.winsock
+(ns ^{:jolt.api/internal true} jolt.winsock
   "Winsock (ws2_32) initialization for Windows hosts; a no-op everywhere else.
 
   Call (ensure!) before the first socket call on any path that can reach one. It

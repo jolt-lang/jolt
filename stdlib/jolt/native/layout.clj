@@ -1,4 +1,4 @@
-(ns jolt.native.layout
+(ns ^{:jolt.api/internal true} jolt.native.layout
   "Binary record layouts as native regions: a layout is data, known at runtime,
   and each function here lowers one into a region (jolt.native/native-fn) that
   reads it from a byte-array with no interpretation left: the offsets, widths,

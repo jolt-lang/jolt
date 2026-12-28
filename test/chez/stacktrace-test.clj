@@ -42,14 +42,19 @@
      "print-throwable renders a nil message as null")
 
 ;; --- print-stack-trace ------------------------------------------------------------
-;; The frame list is empty here (tail calls); the throwable line above it is not.
+;; The let is a fn of its own at top level, so its frame is the first one.
 (let [out (with-out-str (st/print-stack-trace (ex-info "boom" {:a 1})))]
   (ok= (first (str/split-lines out))
        "clojure.lang.ExceptionInfo: boom"
        "print-stack-trace leads with the throwable line")
-  (ok= (boolean (re-find #"\[empty stack trace\]" out))
+  (ok= (boolean (re-find #" at \S+\$eval\d+\$fn__\d+\.invoke \(stacktrace-test\.clj:46\)" out))
        true
-       "print-stack-trace reports an empty frame list rather than throwing"))
+       "print-stack-trace shows the top-level fn it was made in"))
+;; one with no frames says so rather than throwing
+(let [e (doto (ex-info "boom" {}) (.setStackTrace (into-array StackTraceElement [])))]
+  (ok= (boolean (re-find #"\[empty stack trace\]" (with-out-str (st/print-stack-trace e))))
+       true
+       "print-stack-trace reports an empty frame list"))
 
 ;; --- print-cause-trace ------------------------------------------------------------
 ;; Drop the frame lines (indented, or the " at …" line) and what is left is the

@@ -1,4 +1,4 @@
-(ns jolt.native.rt
+(ns ^{:jolt.api/internal true} jolt.native.rt
   "Runtime support for a native region call: the exceptions a failed region
   raises. C reports a code in its status; raise! throws what the JVM throws.")
 

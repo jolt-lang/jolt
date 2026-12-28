@@ -10,7 +10,7 @@
 ;; preview capped to a quarter of the screen with the full doc on a second
 ;; press, and the Enter rule that submits a balanced entry only with the cursor
 ;; at its end.
-(ns jolt.line-editor
+(ns ^{:jolt.api/internal true} jolt.line-editor
   "Line editing for the interactive REPL. `editor` claims the terminal (nil
   when stdin and stdout are not one), `read-entry` reads one entry from it.
 

@@ -269,9 +269,22 @@
 ;; procedure name to the protocol method it implements, so a tail call to the
 ;; protocol fn lands below the impl's live frame. A host without one keeps none.
 (define protocol-impl-hook (lambda (proto method fn) #f))
-(define (register-protocol-method type-tag proto method fn)
-  (protocol-impl-hook proto method fn)
-  (note-reduce-impl! type-tag proto fn)
+;; An impl as every dispatch path applies it, a procedure: extend takes any IFn (a
+;; keyword, a map, a var, a multimethod), invoked as one. A nil one is no impl, and
+;; the type's all the same: the call is refused, not sent on to a superclass's.
+(define (protocol-impl-procedure proto method f)
+  (cond ((procedure? f) f)
+        ((jolt-nil? f) (lambda (obj . args) (protocol-miss-throw proto method obj)))
+        (else (case-lambda
+                ((a) (jolt-invoke1 f a))
+                ((a b) (jolt-invoke2 f a b))
+                ((a . more) (apply jolt-invoke f a more))))))
+(define (register-protocol-method type-tag proto method impl)
+  (protocol-impl-hook proto method impl)
+  (let ((fn (protocol-impl-procedure proto method impl)))
+    (note-reduce-impl! type-tag proto fn)
+    (register-protocol-procedure type-tag proto method fn)))
+(define (register-protocol-procedure type-tag proto method fn)
   ;; the epoch bump, the two check-then-creates and the impl write are ONE step:
   ;; split, two threads extending the same type each build their own inner table
   ;; and the second overwrite drops the first's impl entirely.
@@ -355,13 +368,11 @@
 (define (proc-accepts? f n)
   (and (procedure? f) (bitwise-bit-set? (procedure-arity-mask f) n)))
 ;; #f when TYPE-TAG declares METHOD only at other arities: that is another method,
-;; and the class the type extends answers this one, as on the JVM. An impl that is
-;; no procedure (a keyword or a var, from an extend map) takes any call, and
-;; jolt-invoke is what calls it.
+;; and the class the type extends answers this one, as on the JVM.
 (define (find-method-any-protocol-arity type-tag method nargs)
   (let loop ((es (tmi-entries type-tag method)))
     (cond ((not (pair? es)) #f)
-          ((or (not (procedure? (cdar es))) (proc-accepts? (cdar es) nargs)) (cdar es))
+          ((proc-accepts? (cdar es) nargs) (cdar es))
           (else (loop (cdr es))))))
 (define (type-satisfies? type-tag proto)
   (let ((ti (hashtable-ref type-registry type-tag #f)))
@@ -1741,7 +1752,7 @@
     ((coll f init) (if reduce-internal-ext? (seq-reduce-internal coll f init) (jolt-reduce1 f init coll)))))
 ;; Does reduce hand COLL to an impl of its own type, rather than walk it?
 (def-var! "clojure.core" "__reduces-itself?"
-  (lambda (coll) (and (or (iface-method coll "reduce" 3) (user-coll-reduce coll)) #t)))
+  (lambda (coll) (and (or (iface-method coll "reduce" 3) (user-coll-reduce coll) (iterable-type? coll)) #t)))
 ;; Fixed-arity entry points the protocol-method shims call: no rest-list, no seq
 ;; round-trip — apply the resolved impl directly. defprotocol emits one clause per
 ;; declared arity that calls the matching dispatchN.

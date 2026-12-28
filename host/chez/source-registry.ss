@@ -89,6 +89,19 @@
               (list (vector-ref rec 0) (vector-ref rec 1)
                     (if dollar (substring body (fx+ dollar 1) n) "0"))))))
 
+;; A fn literal no def covers (one made at top level, a defmethod's body) is
+;; jfn$<ns>/$<n>. It has no registered source, but the literal is registered
+;; with the class it compiles into: (ns class file) for one, else #f.
+(define (srcreg-top-literal nm)
+  (and (string? nm)
+       (fx>? (string-length nm) 4)
+       (string=? (substring nm 0 4) "jfn$")
+       (let ((cls (fn-literal-class-of-name nm))
+             (reg (fn-form-ref nm))
+             (pos (fn-pos-lookup nm)))
+         (and (string? cls) reg
+              (list (vector-ref reg 1) cls (and pos (car pos)))))))
+
 ;; A frame inspector's procedure name as a string, or #f for a non-frame / unnamed.
 (define (srcreg-frame-name io)
   (and (guard (e (#t #f)) (eq? (io 'type) 'continuation))
@@ -281,12 +294,14 @@
        (if (not (and nm (or src (not (srcreg-plumbing-name? nm)))))
            '()
            (let* ((parts (and (not src) (srcreg-jfn-parts nm)))
-                  (core (and (not src) (not parts) (srcreg-core-name code)))
-                  (entry (and (or src parts)
+                  (top (and (not src) (not parts) (srcreg-top-literal nm)))
+                  (core (and (not src) (not parts) (not top) (srcreg-core-name code)))
+                  (entry (and (or src parts top)
                               (srcreg-source-pair-entry
                                 (source-pair)
                                 (cond ((vector? src) (vector-ref src 0))
                                       ((pair? parts) (car parts))
+                                      (top (car top))
                                       (else #f))))))
              (srcreg-entry-frames (or core nm) src entry)))))))
 
@@ -1741,6 +1756,10 @@
                             (string-append (cls (car p) (cadr p)) "$fn__" (caddr p)))
                         "invoke"
                         (file-of (vector-ref rec 2)) (if (fixnum? line) line -1)))))
+      ((srcreg-top-literal (srcreg-frame-nm f))
+       => (lambda (t)
+            (let ((line (srcreg-frame-line f)))
+              (ste-make (cadr t) "invoke" (file-of (caddr t)) (if (fixnum? line) line -1)))))
       (else #f))))
 
 ;; A throwable's own frames as a StackTraceElement array, or an empty one for a

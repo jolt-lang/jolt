@@ -553,6 +553,7 @@
                             (%sb-set-length! st n)))
                         self))))))
 
+(hashtable-set! jhost-tag->fqn "string-builder" "java.lang.StringBuilder")
 (register-class-ctor! "StringBuilder"
   (lambda args (make-jhost "string-builder" (sb-new-state args "java.lang.StringBuilder"))))
 (register-host-methods! "string-builder" (sb-methods sb-unguarded))
@@ -561,6 +562,7 @@
 ;; method bodies, each under the buffer's own monitor, and a second tag so
 ;; (class …) and instance? answer the class the caller wrote. rewrite-clj's reader
 ;; (cljfmt's parser) builds one per token.
+(hashtable-set! jhost-tag->fqn "string-buffer" "java.lang.StringBuffer")
 (register-class-ctor! "StringBuffer"
   (lambda args (make-locked-sb "string-buffer" (sb-new-state args "java.lang.StringBuffer"))))
 (register-host-methods! "string-buffer" (sb-methods sb-guarded))
