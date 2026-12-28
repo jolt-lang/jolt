@@ -4650,6 +4650,32 @@ priv fn shift_args_right(mut pb: ProtoBuilder, base: u8, count: u8) {
     }
 }
 
+// With a small, fixed number of captured values we can call the inner
+// function straight from registers. Only calls beyond the usual 0..3
+// arguments need a rest sequence. Pass that sequence through unchanged.
+priv fn emit_bound_call(mut pb: ProtoBuilder, first: u16, bound: u8, argc: u8) {
+    let variadic = argc == 4
+    pb.add_arity(if variadic { 3u16 } else { argc.to_u16() }, variadic)
+    let i = argc
+    while i > 0 {
+        i -= 1
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, i + bound + 1, i, 0)
+    }
+    for slot in 0..=bound {
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, slot, first + slot.to_u16())
+    }
+    let op = if variadic { jolt.vm.bytecode.OP_APPLY } else { jolt.vm.bytecode.OP_CALL }
+    pb.emit_abc(op, 0, 0, bound + argc)
+}
+
+priv fn emit_captured_fn(mut vm: jolt.vm.eval.Vm, mut ctor: ProtoBuilder, move pb: ProtoBuilder, n: u16) {
+    for i in 0..n { pb.add_upval(true, i) }
+    let pid = pb.finish(mut vm)
+    ctor.add_arity(n, false)
+    ctor.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, n.to_u8(), pid.to_u16())
+    ctor.emit_abc(jolt.vm.bytecode.OP_RETURN, n.to_u8(), 0, 0)
+}
+
 priv fn build_combinators(mut vm: jolt.vm.eval.Vm, apply_vid: u32, vec_vid: u32, seq_vid: u32, h_vec_concat: u32) {
     // constantly(x) -> (fn [& _] x)
     let pb_const_i = ProtoBuilder.new("constantly-fn", "clojure.core", 2u16)
@@ -4699,6 +4725,14 @@ priv fn build_combinators(mut vm: jolt.vm.eval.Vm, apply_vid: u32, vec_vid: u32,
     pb_part_i.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 2u8, 2u8)
     let part_i_pid = pb_part_i.finish(mut vm)
     let pb_part = ProtoBuilder.new("partial", "clojure.core", 6u16)
+    for bound in 1u8..=3u8 {
+        let inner = ProtoBuilder.new("partial-fn", "clojure.core", 8)
+        for argc in 0u8..=4u8 {
+            emit_bound_call(mut inner, 0, bound, argc)
+            inner.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+        }
+        emit_captured_fn(mut vm, mut pb_part, move inner, bound.to_u16() + 1)
+    }
     pb_part.add_arity(1u16, true) // r0=f, r1=bound_list
     pb_part.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3u8, vec_vid.to_u16())
     pb_part.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
@@ -4734,6 +4768,21 @@ priv fn build_combinators(mut vm: jolt.vm.eval.Vm, apply_vid: u32, vec_vid: u32,
     let comp_i_pid = pb_comp_i.finish(mut vm)
 
     let pb_comp = ProtoBuilder.new("comp", "clojure.core", 8u16)
+    for n in 2u16..=3u16 {
+        let inner = ProtoBuilder.new("comp-fn", "clojure.core", 5)
+        for argc in 0u8..=4u8 {
+            emit_bound_call(mut inner, n - 1, 0, argc)
+            let idx = n - 1
+            while idx > 0 {
+                idx -= 1
+                inner.emit_abc(jolt.vm.bytecode.OP_MOVE, 1, 0, 0)
+                inner.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0, idx)
+                inner.emit_abc(jolt.vm.bytecode.OP_CALL, 0, 0, 1)
+            }
+            inner.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+        }
+        emit_captured_fn(mut vm, mut pb_comp, move inner, n)
+    }
     pb_comp.add_arity(0u16, true) // r0 = fns
     pb_comp.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, seq_vid.to_u16())
     pb_comp.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)

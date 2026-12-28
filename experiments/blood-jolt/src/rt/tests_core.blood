@@ -639,6 +639,38 @@ test "jolt_rt_core_assoc_in_persistent_map_paths" {
     assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
 }
 
+test "jolt_rt_core_combinators_forward_captured_and_rest_arguments" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [a (comp first vector)
+          b (comp count vector vector)
+          c (comp first identity identity vector)
+          p (partial vector nil false :third)
+          calls (atom [])
+          stamp (fn [i] (fn [x] (swap! calls conj i) (+ i x)))
+          composed (comp (stamp 1) (stamp 2) (stamp 3))]
+      (and (= ((comp) :id) :id)
+           (identical? a (comp a))
+           (nil? (a))
+           (= (a :a :b) :a)
+           (= (b 1 2 3) 1)
+           (= (c 1 2 3 4) 1)
+           (= ((comp reverse (partial vector :a)) 1 2 3 4 5) '(5 4 3 2 1 :a))
+           (= (apply (comp vec list) (range 7)) (vec (range 7)))
+           (= (p) [nil false :third])
+           (= (p 1 2 3) [nil false :third 1 2 3])
+           (= (apply p (range 5)) [nil false :third 0 1 2 3 4])
+           (= ((partial vector :a :b) 1) [:a :b 1])
+           (= ((partial vector 1 2 3 4) 5 6) [1 2 3 4 5 6])
+           (= (composed 5) 11)
+           (= @calls [3 2 1])
+           (= (try ((comp inc (fn [_] (throw (ex-info "caught" {})))) 8)
+                   (catch Exception e (ex-message e)))
+              "caught")))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
 test "jolt_rt_core_fnil_update_fixed_and_variadic" {
     let (vm, rt) = boot_vm()
     let src = """
