@@ -1,0 +1,4060 @@
+namespace jolt.vm.shared_world
+
+// Shared values use canonical identities. Each heap interns its own local
+// representative, pinned here until local sweep or arena discard. A quiescent
+// trace follows immutable graphs and mutable cells, including future results.
+// Equal large strings share bytes but keep separate identities. Domain-local
+// imports materialize their own vectors and strings. Guest callbacks run
+// outside the shared mutex.
+
+pub const LARGE_VEC_SLAB_THRESHOLD: u64 = 128u64
+pub const LARGE_STR_SLAB_THRESHOLD: u64 = 2048u64
+pub const SHARED_STR_LARGE_BIT: u64 = 0x8000_0000_0000_0000u64
+
+// ============================================================================
+// Portable Canonical Value & Immutable Slab Representations
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SharedVal {
+    Imm(u64)         // Immediate JVal word (nil/bool/fixnum/f64/char/f32/cls/var/hfn/sentinel; NEVER raw kw/sym!)
+    Str(u64)         // Canonical SharedStrId
+    LargeStrSlab(u64)// Canonical deduplicated large string slab index (H10)
+    Obj(u64)         // Canonical SharedObjId
+    Keyword(u64)     // Canonical SharedKeywordId (C12)
+    SymSpelling(u64) // Canonical SharedSymId (C12)
+}
+
+pub struct FrozenStrSlab {
+    pub text: str
+    pub cp_len: u32
+    pub java_hash: i32
+    pub hasheq: i32
+}
+
+pub struct FrozenVecSlab {
+    pub items: Vec<SharedVal>
+}
+
+pub struct SharedImmEntry {
+    pub id: u64
+    pub canon_hash: i32
+    pub kind: SharedObjKind
+}
+
+pub enum SharedObjKind {
+    Inflating
+    Long64(i64)
+    RawDouble { bits: u64, boxed: bool }
+    BigInt { negative: bool, limbs: Vec<u16> }
+    Ratio { num: SharedVal, den: SharedVal }
+    BigDecimal { unscaled: SharedVal, scale: i32 }
+    Symbol { canon_sym_id: u64, meta: SharedVal }
+    EmptyList { meta: SharedVal }
+    List { items: Vec<SharedVal>, meta: SharedVal }
+    Cons { first: SharedVal, more: SharedVal, meta: SharedVal }
+    Vector { items: Vec<SharedVal>, meta: SharedVal }
+    VectorSlab { slab_idx: u64, count: u32, meta: SharedVal }
+    SubVec { vec_val: SharedVal, start: u32, end: u32, meta: SharedVal }
+    ArrayMap { keys: Vec<SharedVal>, vals: Vec<SharedVal>, meta: SharedVal }
+    HashMap { keys: Vec<SharedVal>, vals: Vec<SharedVal>, meta: SharedVal }
+    MapEntry { key: SharedVal, val: SharedVal }
+    SortedMap { comparator: SharedVal, keys: Vec<SharedVal>, vals: Vec<SharedVal>, meta: SharedVal }
+    HashSet { map_val: SharedVal, meta: SharedVal }
+    SortedSet { smap_val: SharedVal, meta: SharedVal }
+    BTreeSeq { ascending: bool, mode: u8, keys: Vec<SharedVal>, vals: Vec<SharedVal>, meta: SharedVal }
+    VecSeq { vec_val: SharedVal, idx: u32, end: u32, rev: bool, meta: SharedVal }
+    LongRange { cur: i64, end: i64, step: i64, meta: SharedVal }
+    Range { start: SharedVal, end: SharedVal, step: SharedVal, meta: SharedVal }
+    ChunkedSeq { chunk_vec: SharedVal, offset: u32, len: u32, more: SharedVal, meta: SharedVal }
+    ArrayChunk { items: Vec<SharedVal>, off: u32, end: u32 }
+    StringSeq { str_val: SharedVal, idx: u32 }
+    Queue { front: SharedVal, rear: SharedVal, count: u32, meta: SharedVal }
+    Reduced(SharedVal)
+    Closure { proto_id: u32, upvalues: Vec<SharedVal>, meta: SharedVal }
+    RecordInstance { type_id: u32, fields: Vec<SharedVal>, ext_map: SharedVal, meta: SharedVal }
+    DeftypeInstance { type_id: u32, fields: Vec<SharedVal> }
+    Throwable { class_id: u32, message: SharedVal, data: SharedVal, cause: SharedVal, stack_trace: SharedVal }
+    RegexObj { pattern: str }
+    Protocol { id: u32, name: str, ns_name: str, method_names: Vec<str>, impls: Vec<(u32, Vec<SharedVal>)>, version: u64 }
+    Multimethod { name: str, dispatch_fn: SharedVal, default_val: SharedVal, hierarchy_var: SharedVal, method_table: SharedVal, prefer_table: SharedVal, version: u64 }
+    // Shared mutable cell references (lazy inflation: Local -> Inflating -> Shared, Astra H2).
+    AtomRef { cell_id: u64 }
+    VolatileRef { cell_id: u64 }
+    PromiseRef { cell_id: u64 }
+    FutureRef { cell_id: u64 }
+    RefCellRef { cell_id: u64 }
+    MutCellRef { cell_id: u64 }
+    BindingCellRef { cell_id: u64, owner_id: u64 }
+    BindingFrame { owner_id: u64, parent: SharedVal, entries: Vec<(u32, SharedVal)> }
+    DelayRef { cell_id: u64 }
+    LazySeqVal { cell_id: u64, meta: SharedVal }
+    SchemePair { car: SharedVal, cdr: SharedVal }
+    SchemeVec { items: Vec<SharedVal> }
+    SchemeProc { name: str, proc_id: u32 }
+    Unsupported { type_name: str }
+}
+
+// ============================================================================
+// Per-Cell Concurrent State Types (Zero Coarse Lock Across Distinct Cells!)
+// ============================================================================
+
+pub struct SharedDelayState {
+    pub realized: bool
+    pub is_err: bool
+    pub owner_tid: u64
+    pub fn_val: SharedVal
+    pub val: SharedVal
+    pub err: SharedVal
+}
+
+pub struct SharedAtomState {
+    pub val: SharedVal
+    pub version: u64
+    pub meta: SharedVal
+    pub validator: SharedVal
+    pub watches: SharedVal
+}
+
+pub struct SharedPromiseState {
+    pub realized: bool
+    pub val: SharedVal
+}
+
+pub struct SharedFutureState {
+    pub done: bool
+    pub cancelled: bool
+    pub is_err: bool
+    pub val: SharedVal
+    pub err: SharedVal
+}
+
+pub struct SharedRefState {
+    pub history: Vec<(u64, SharedVal)>
+    pub lock_owner_txn: u64
+    pub meta: SharedVal
+    pub validator: SharedVal
+    pub watches: SharedVal
+}
+
+pub struct SharedMonitorState {
+    pub owner_tid: u64
+    pub hold_count: u32
+}
+
+pub struct SharedCellBox {
+    pub val: SharedVal
+}
+
+// Immutable snapshot of a FnProto (split from domain-local hot counters & JIT addresses per Astra H5!).
+pub struct SharedFnProto {
+    pub id: u32
+    pub name: str
+    pub ns_name: str
+    pub arities: Vec<jolt.vm.bytecode.FnArity>
+    pub max_regs: u16
+    pub code: Vec<u32>
+    pub consts: Vec<SharedVal>
+    pub upvalues: Vec<jolt.vm.bytecode.UpvalueSpec>
+    pub switches: Vec<SharedSwitchEntry>
+    pub handlers: Vec<SharedHandlerSpec>
+    pub line_table: Vec<u32>
+}
+
+pub struct SharedSwitchEntry {
+    pub default_pc: u32
+    pub is_int_dense: bool
+    pub min_int: i64
+    pub dense_targets: Vec<u32>
+    pub keys: Vec<SharedVal>
+    pub targets: Vec<u32>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SharedHandlerSpec {
+    pub catch_class: SharedVal
+    pub catch_pc: u32
+    pub finally_pc: u32
+    pub exc_reg: u16
+    pub has_catch: bool
+    pub has_finally: bool
+}
+
+pub struct SharedVarSnap {
+    pub id: u32
+    pub ns_id: u32
+    pub ns_name: str
+    pub name: str
+    pub root: SharedVal
+    pub root_version: u64
+    pub ever_bound: bool
+    pub is_dynamic: bool
+    pub is_macro: bool
+    pub is_private: bool
+    pub is_bound: bool
+    pub meta: SharedVal
+}
+
+pub struct SharedNsSnap {
+    pub id: u32
+    pub name: str
+    pub mappings: Vec<(str, u32)>
+    pub aliases: Vec<(str, u32)>
+    pub imports: Vec<(str, u32)>
+    pub refers: Vec<(str, u32)>
+}
+
+pub struct SharedTypeSnap {
+    pub id: u32
+    pub name: str
+    pub ns_name: str
+    pub is_record: bool
+    pub fields: Vec<str>
+    pub field_kw_ids: Vec<u32>
+    pub mutable_fields: Vec<bool>
+    pub class_id: u32
+    pub proto_impls: Vec<(u32, Vec<SharedVal>)>
+}
+
+pub struct SharedProtocolSnap {
+    pub id: u32
+    pub name: str
+    pub ns_name: str
+    pub method_names: Vec<str>
+    pub impls: Vec<(u32, Vec<SharedVal>)>
+    pub version: u64
+}
+
+@derive(Copy)
+pub struct SharedMultimethodSnap {
+    pub sid: u64
+    pub method_table: SharedVal
+    pub prefer_table: SharedVal
+    pub version: u64
+}
+
+pub struct SharedCodeState {
+    pub publishing: bool
+    pub epoch: u64
+    pub protos: Vec<SharedFnProto>
+    pub keywords: Vec<(Option<str>, str)>
+    pub sym_spellings: Vec<(Option<str>, str)>
+    pub host_fns: Vec<(u32, str, bool)>
+    pub vars: Vec<SharedVarSnap>
+    pub namespaces: Vec<SharedNsSnap>
+    pub types: Vec<SharedTypeSnap>
+    pub protocols: Vec<SharedProtocolSnap>
+    pub protocol_version: u64
+    pub multimethods: Map<u64, SharedMultimethodSnap>
+    pub ic_get_var: Vec<u32>
+    pub ic_call_direct: Vec<u32>
+    pub ic_get_keyword: Vec<(Option<str>, str)>
+    pub ic_get_field: Vec<Option<(Option<str>, str)>>
+    pub ic_protocol_call: Vec<(u32, u16)>
+    pub ic_invoke_method: Vec<(u32, Option<(Option<str>, str)>)>
+    pub ref_type_id: u32
+    pub agent_type_id: u32
+    pub future_type_id: u32
+}
+
+pub struct SharedImmState {
+    // One pin per live domain-local representative. The local collector
+    // batches releases so it never needs a linear SharedWorld handle.
+    pub obj_pins: Map<u64, u64>
+    pub str_pins: Map<u64, u64>
+    pub free_objs: Vec<u64>
+    pub free_vecs: Vec<u64>
+    pub free_strs: Vec<u64>
+    pub free_large_ids: Vec<u64>
+    pub free_large_slabs: Vec<u64>
+    pub unsupported_count: u64
+    pub strs: Vec<FrozenStrSlab>
+    pub objs: Vec<SharedImmEntry>
+    pub large_vec_slabs: Vec<FrozenVecSlab>
+    pub large_str_ids: Vec<u64>
+    pub large_str_slabs: Vec<FrozenStrSlab>
+    pub large_str_dedup: Map<str, u64>
+    pub canon_keywords: Vec<(Option<str>, str)>
+    pub canon_kw_bare: Map<str, u64>
+    pub canon_kw_qual: Map<str, u64>
+    pub canon_syms: Vec<(Option<str>, str)>
+    pub canon_sym_bare: Map<str, u64>
+    pub canon_sym_qual: Map<str, u64>
+    pub next_cell_id: u64
+    pub atoms: Map<u64, SharedAtomState>
+    pub promises: Map<u64, SharedPromiseState>
+    pub futures: Map<u64, SharedFutureState>
+    pub reclaimed_futures: u64
+    pub refs: Map<u64, SharedRefState>
+    pub executors: Map<u64, jolt.rt.domain_pool.ExecutorQueue>
+    pub monitors: Map<u64, SharedMonitorState>
+    pub cells: Map<u64, SharedCellBox>
+    pub delays: Map<u64, SharedDelayState>
+    pub exported_objs_total: u64
+    pub large_slabs_shared: u64
+}
+
+// Linear handle to the process-wide SharedWorld.
+// Outer runners (`DomainPool`, `LiveReactor`, `jolt_cli`) own and release `SharedWorld`
+// while keeping `Vm` and `Heap` completely non-linear (Astra C1)!
+pub linear struct SharedWorld {
+    pub imm: std.sync.Shared<std.sync.Mutex<SharedImmState>>
+    pub code: std.sync.Shared<std.sync.Mutex<SharedCodeState>>
+    pub code_epoch: std.sync.Shared<std.sync.Atomic<u64>>
+    pub txn_clock: std.sync.Shared<std.sync.Atomic<u64>>
+    pub next_txn_id: std.sync.Shared<std.sync.Atomic<u64>>
+    pub gc_epoch: std.sync.Shared<std.sync.Atomic<u64>>
+    pub wait_notify: std.sync.Shared<std.sync.WaitFlag>
+    pub monitor_notify: std.sync.Shared<std.sync.WaitFlag>
+}
+
+pub fn SharedWorld.new() -> SharedWorld {
+    let imm_st = SharedImmState {
+        obj_pins: Map.new(), str_pins: Map.new()
+        free_objs: [], free_vecs: [], free_strs: [], free_large_ids: [], free_large_slabs: []
+        unsupported_count: 0u64
+        strs: []
+        objs: []
+        large_vec_slabs: []
+        large_str_ids: []
+        large_str_slabs: []
+        large_str_dedup: Map.new()
+        canon_keywords: []
+        canon_kw_bare: Map.new()
+        canon_kw_qual: Map.new()
+        canon_syms: []
+        canon_sym_bare: Map.new()
+        canon_sym_qual: Map.new()
+        next_cell_id: 1u64
+        atoms: Map.new()
+        promises: Map.new()
+        futures: Map.new()
+        reclaimed_futures: 0u64
+        refs: Map.new()
+        executors: Map.new()
+        monitors: Map.new()
+        cells: Map.new()
+        delays: Map.new()
+        exported_objs_total: 0u64
+        large_slabs_shared: 0u64
+    }
+    let code_st = SharedCodeState {
+        publishing: false
+        epoch: 0u64
+        protos: []
+        keywords: []
+        sym_spellings: []
+        host_fns: []
+        vars: []
+        namespaces: []
+        types: []
+        protocols: []
+        protocol_version: 0u64
+        multimethods: Map.new()
+        ic_get_var: []
+        ic_call_direct: []
+        ic_get_keyword: []
+        ic_get_field: []
+        ic_protocol_call: []
+        ic_invoke_method: []
+        ref_type_id: jolt.vm.value.NO_ID
+        agent_type_id: jolt.vm.value.NO_ID
+        future_type_id: jolt.vm.value.NO_ID
+    }
+    SharedWorld {
+        imm: std.sync.Shared.new_mutex(move imm_st)
+        code: std.sync.Shared.new_mutex(move code_st)
+        code_epoch: std.sync.Shared.new_atomic(0u64)
+        txn_clock: std.sync.Shared.new_atomic(1u64)
+        next_txn_id: std.sync.Shared.new_atomic(1u64)
+        gc_epoch: std.sync.Shared.new_atomic(0u64)
+        wait_notify: std.sync.Shared.new(std.sync.WaitFlag.new())
+        monitor_notify: std.sync.Shared.new(std.sync.WaitFlag.new())
+    }
+}
+
+pub fn SharedWorld.from_parts(
+    move imm: std.sync.Shared<std.sync.Mutex<SharedImmState>>,
+    move code: std.sync.Shared<std.sync.Mutex<SharedCodeState>>,
+    move code_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    move txn_clock: std.sync.Shared<std.sync.Atomic<u64>>,
+    move next_txn_id: std.sync.Shared<std.sync.Atomic<u64>>,
+    move gc_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    move wait_notify: std.sync.Shared<std.sync.WaitFlag>,
+    move monitor_notify: std.sync.Shared<std.sync.WaitFlag>
+) -> SharedWorld {
+    SharedWorld {
+        imm: move imm
+        code: move code
+        code_epoch: move code_epoch
+        txn_clock: move txn_clock
+        next_txn_id: move next_txn_id
+        gc_epoch: move gc_epoch
+        wait_notify: move wait_notify
+        monitor_notify: move monitor_notify
+    }
+}
+
+pub fn SharedWorld.share(w: SharedWorld) -> SharedWorld {
+    SharedWorld {
+        imm: w.imm.share()
+        code: w.code.share()
+        code_epoch: w.code_epoch.share()
+        txn_clock: w.txn_clock.share()
+        next_txn_id: w.next_txn_id.share()
+        gc_epoch: w.gc_epoch.share()
+        wait_notify: w.wait_notify.share()
+        monitor_notify: w.monitor_notify.share()
+    }
+}
+
+pub fn SharedWorld.release(move w: SharedWorld) {
+    let SharedWorld { imm, code, code_epoch, txn_clock, next_txn_id, gc_epoch, wait_notify, monitor_notify } = move w
+    std.sync.Shared.release_mutex(move imm)
+    std.sync.Shared.release_mutex(move code)
+    std.sync.Shared.release_atomic(move code_epoch)
+    std.sync.Shared.release_atomic(move txn_clock)
+    std.sync.Shared.release_atomic(move next_txn_id)
+    std.sync.Shared.release_atomic(move gc_epoch)
+    std.sync.Shared.release_with(move wait_notify) { move wf => std.sync.WaitFlag.close(move wf) }
+    std.sync.Shared.release_with(move monitor_notify) { move wf => std.sync.WaitFlag.close(move wf) }
+}
+
+// ============================================================================
+// Canonical Keyword / Symbol / Singleton Helpers (C9, C12)
+// ============================================================================
+
+priv const SHARED_STR_ID_MASK: u64 = 0x7fff_ffff_ffff_ffffu64
+
+priv fn make_shared_qual_key(ns_s: str, name: str) -> str {
+    "${ns_s.len()}:$ns_s/$name"
+}
+
+priv fn intern_shared_keyword(w: SharedWorld, ns: Option<str>, name: str) -> u64 {
+    w.imm.with_mutex { mut st =>
+        match ns {
+            .None => {
+                if st.canon_kw_bare.get_view(name) is .Some(id) {
+                    return id.to_owned()
+                }
+                let id = st.canon_keywords.len()
+                st.canon_keywords.push((.None, name.clone()))
+                st.canon_kw_bare.insert(name.clone(), id)
+                id
+            }
+            .Some(ns_s) => {
+                let key = make_shared_qual_key(ns_s, name)
+                if st.canon_kw_qual.get_view(key) is .Some(id) {
+                    return id.to_owned()
+                }
+                let id = st.canon_keywords.len()
+                st.canon_keywords.push((.Some(ns_s.clone()), name.clone()))
+                st.canon_kw_qual.insert(move key, id)
+                id
+            }
+        }
+    }
+}
+
+priv fn intern_shared_sym(w: SharedWorld, ns: Option<str>, name: str) -> u64 {
+    w.imm.with_mutex { mut st =>
+        match ns {
+            .None => {
+                if st.canon_sym_bare.get_view(name) is .Some(id) {
+                    return id.to_owned()
+                }
+                let id = st.canon_syms.len()
+                st.canon_syms.push((.None, name.clone()))
+                st.canon_sym_bare.insert(name.clone(), id)
+                id
+            }
+            .Some(ns_s) => {
+                let key = make_shared_qual_key(ns_s, name)
+                if st.canon_sym_qual.get_view(key) is .Some(id) {
+                    return id.to_owned()
+                }
+                let id = st.canon_syms.len()
+                st.canon_syms.push((.Some(ns_s.clone()), name.clone()))
+                st.canon_sym_qual.insert(move key, id)
+                id
+            }
+        }
+    }
+}
+
+priv fn is_heap_singleton_oid(heap: jolt.vm.heap.Heap, oid: u32) -> bool {
+    (heap.empty_vec_val.is_obj() && heap.empty_vec_val.as_obj_id() == oid)
+        || (heap.empty_map_val.is_obj() && heap.empty_map_val.as_obj_id() == oid)
+        || (heap.empty_set_val.is_obj() && heap.empty_set_val.as_obj_id() == oid)
+        || (heap.empty_list_val.is_obj() && heap.empty_list_val.as_obj_id() == oid)
+}
+
+priv fn record_shared_str_mapping(mut heap: jolt.vm.heap.Heap, local_sid: u32, sk: u64, tag: u64) {
+    jolt.vm.heap.touch_arena_str(mut heap, local_sid)
+    heap.local_str_to_shared.insert(sk, tag)
+    let keep_existing = if heap.shared_str_to_local.get_view(tag) is .Some(prev_sid_v) {
+        let prev_sid = prev_sid_v.to_owned()
+        let pu = prev_sid.to_u64()
+        pu < heap.intern.strings.entries.len() && heap.intern.strings.entries[pu].alive
+    } else {
+        false
+    }
+    if !keep_existing {
+        heap.shared_str_to_local.insert(tag, local_sid)
+    }
+}
+
+// ============================================================================
+// Canonical Identity Export (Domain-Local JVal -> SharedVal)
+// ============================================================================
+
+priv fn reserve_shared_obj(w: SharedWorld, canon_hash: i32) -> u64 {
+    w.imm.with_mutex { mut st =>
+        let sid = st.free_objs.pop() ?? st.objs.len()
+        let entry = SharedImmEntry { id: sid, canon_hash, kind: .Inflating }
+        if sid < st.objs.len() { st.objs[sid] = move entry } else { st.objs.push(move entry) }
+        st.obj_pins.insert(sid, 1u64)
+        st.exported_objs_total += 1u64
+        sid
+    }
+}
+
+priv fn finalize_shared_obj(w: SharedWorld, sid: u64, move kind: SharedObjKind) {
+    w.imm.with_mutex { mut st =>
+        if sid < st.objs.len() {
+            if kind is .Unsupported { .. } { st.unsupported_count += 1u64 }
+            st.objs[sid].kind = move kind
+        }
+    }
+}
+
+priv fn export_val_vec(mut heap: jolt.vm.heap.Heap, w: SharedWorld, vs: [jolt.vm.value.JVal], ref_type_id: u32) -> Vec<SharedVal> {
+    let out: Vec<SharedVal> = Vec.with_capacity(vs.len())
+    for v in vs {
+        out.push(export_jval(mut heap, w, v, ref_type_id))
+    }
+    move out
+}
+
+// Both validation and reclamation walk the same graph. This includes cycles
+// through mutable cells, closures, metadata and out-of-line vector payloads.
+priv fn trace_edges(st: SharedImmState, k: SharedObjKind, mut out: Vec<SharedVal>) {
+    match k {
+        .Ratio { num, den } => { out.push(num); out.push(den) }
+        .BigDecimal { unscaled, .. } => out.push(unscaled)
+        .Symbol { meta, .. } | .EmptyList { meta } | .LongRange { meta, .. } => out.push(meta)
+        .List { items, meta } | .Vector { items, meta } => { Vec.append_copy(mut out, items); out.push(meta) }
+        .Cons { first, more, meta } => { out.push(first); out.push(more); out.push(meta) }
+        .VectorSlab { slab_idx, meta, .. } => { Vec.append_copy(mut out, st.large_vec_slabs[slab_idx].items); out.push(meta) }
+        .SubVec { vec_val, meta, .. } | .VecSeq { vec_val, meta, .. } => { out.push(vec_val); out.push(meta) }
+        .ArrayMap { keys, vals, meta } | .HashMap { keys, vals, meta } | .BTreeSeq { keys, vals, meta, .. } => {
+            Vec.append_copy(mut out, keys)
+            Vec.append_copy(mut out, vals)
+            out.push(meta)
+        }
+        .MapEntry { key, val } => { out.push(key); out.push(val) }
+        .SortedMap { comparator, keys, vals, meta } => {
+            out.push(comparator)
+            Vec.append_copy(mut out, keys)
+            Vec.append_copy(mut out, vals)
+            out.push(meta)
+        }
+        .HashSet { map_val, meta } => { out.push(map_val); out.push(meta) }
+        .SortedSet { smap_val, meta } => { out.push(smap_val); out.push(meta) }
+        .Range { start, end, step, meta } => { out.push(start); out.push(end); out.push(step); out.push(meta) }
+        .ChunkedSeq { chunk_vec, more, meta, .. } => { out.push(chunk_vec); out.push(more); out.push(meta) }
+        .ArrayChunk { items, .. } | .SchemeVec { items } => Vec.append_copy(mut out, items)
+        .StringSeq { str_val, .. } => out.push(str_val)
+        .Queue { front, rear, meta, .. } => { out.push(front); out.push(rear); out.push(meta) }
+        .Reduced(v) => out.push(v)
+        .Closure { upvalues, meta, .. } => { Vec.append_copy(mut out, upvalues); out.push(meta) }
+        .RecordInstance { fields, ext_map, meta, .. } => { Vec.append_copy(mut out, fields); out.push(ext_map); out.push(meta) }
+        .DeftypeInstance { fields, .. } => Vec.append_copy(mut out, fields)
+        .Throwable { message, data, cause, stack_trace, .. } => { out.push(message); out.push(data); out.push(cause); out.push(stack_trace) }
+        .Protocol { impls, .. } => { for p in impls { Vec.append_copy(mut out, p.1) } }
+        .Multimethod { dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, .. } => {
+            out.push(dispatch_fn)
+            out.push(default_val)
+            out.push(hierarchy_var)
+            out.push(method_table)
+            out.push(prefer_table)
+        }
+        .AtomRef { cell_id } => {
+            if st.atoms.get_view(cell_id) is .Some(a) { out.push(a.val); out.push(a.meta); out.push(a.watches); out.push(a.validator) }
+        }
+        .RefCellRef { cell_id } => {
+            if st.refs.get_view(cell_id) is .Some(r) {
+                for v in r.history { out.push(v.1) }
+                out.push(r.meta)
+                out.push(r.validator)
+                out.push(r.watches)
+            }
+        }
+        .FutureRef { cell_id } => {
+            if st.futures.get_view(cell_id) is .Some(f) { out.push(f.val); out.push(f.err) }
+        }
+        .PromiseRef { cell_id } => {
+            if st.promises.get_view(cell_id) is .Some(p) { out.push(p.val) }
+        }
+        .VolatileRef { cell_id } | .MutCellRef { cell_id } | .BindingCellRef { cell_id, .. } => {
+            if st.cells.get_view(cell_id) is .Some(c) { out.push(c.val) }
+        }
+        .DelayRef { cell_id } | .LazySeqVal { cell_id, .. } => {
+            if k is .LazySeqVal { meta, .. } { out.push(meta) }
+            if st.delays.get_view(cell_id) is .Some(d) { out.push(d.fn_val); out.push(d.val); out.push(d.err) }
+        }
+        .BindingFrame { parent, entries, .. } => {
+            out.push(parent)
+            for e in entries { out.push(e.1) }
+        }
+        .SchemePair { car, cdr } => { out.push(car); out.push(cdr) }
+        .Inflating | .Long64(_) | .RawDouble { .. } | .BigInt { .. } | .RegexObj { .. } | .SchemeProc { .. } | .Unsupported { .. } => ()
+    }
+}
+
+pub fn shared_val_unsupported_reason(w: SharedWorld, sv: SharedVal) -> Option<str> {
+    if !(sv is .Obj(_)) { return .None }
+    w.imm.with_mutex { st =>
+        if st.unsupported_count == 0u64 { return Option<str>.None }
+        let seen: Set<u64> = Set.new()
+        let work: Vec<SharedVal> = [sv]
+        while !work.is_empty() {
+            let v = work.pop() ?? SharedVal.Imm(jolt.vm.value.VAL_NIL)
+            if v is .Obj(id) && id < st.objs.len() && seen.insert(id) {
+                if st.objs[id].kind is .Unsupported { type_name } { return Option.Some(type_name.clone()) }
+                trace_edges(st, st.objs[id].kind, mut work)
+            }
+        }
+        Option<str>.None
+    }
+}
+
+pub fn export_jval_checked(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value.JVal, ref_type_id: u32) -> Result<SharedVal, str> {
+    export_jval_strict(mut heap, w, v, ref_type_id)
+}
+
+pub fn export_jval_strict(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value.JVal, ref_type_id: u32) -> Result<SharedVal, str> {
+    let sv = export_jval(mut heap, w, v, ref_type_id)
+    if shared_val_unsupported_reason(w, sv) is .Some(tn) {
+        return .Err("cannot export unsupported value type '$tn' across domains")
+    }
+    .Ok(sv)
+}
+
+pub fn export_jval(mut heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value.JVal, ref_type_id: u32) -> SharedVal {
+    if v.is_string() {
+        let sid_local = v.as_string_id()
+        let su = sid_local.to_u64()
+        if su >= heap.intern.strings.entries.len() || !heap.intern.strings.entries[su].alive {
+            return .Imm(jolt.vm.value.VAL_NIL)
+        }
+        // C11: Preserve canonical string identity across export/import!
+        let sgen = heap.intern.strings.entries[su].gen
+        let sk = jolt.vm.heap.heap_str_gen_key(sid_local, sgen)
+        if heap.local_str_to_shared.get_view(sk) is .Some(existing_tag_v) {
+            let tag = existing_tag_v.to_owned()
+            if (tag & SHARED_STR_LARGE_BIT) != 0u64 {
+                return .LargeStrSlab(tag & SHARED_STR_ID_MASK)
+            }
+            return .Str(tag)
+        }
+        let txt = heap.intern.strings.entries[su].text.clone()
+        let cp_len = heap.intern.strings.entries[su].cp_len
+        let jh = heap.intern.strings.entries[su].java_hash
+        let heq = heap.intern.strings.entries[su].hasheq
+        let is_large = txt.len() >= LARGE_STR_SLAB_THRESHOLD
+        if is_large {
+            // Deduplicate bytes only. Each allocation has its own identity for CAS.
+            let string_id = w.imm.with_mutex { mut st =>
+                let slab = if st.large_str_dedup.lookup(txt) is .Some(id) { id } else {
+                    let id = st.free_large_slabs.pop() ?? st.large_str_slabs.len()
+                    st.large_str_dedup.insert(txt.clone(), id)
+                    let bytes = FrozenStrSlab { text: move txt, cp_len, java_hash: jh, hasheq: heq }
+                    if id < st.large_str_slabs.len() { st.large_str_slabs[id] = move bytes } else { st.large_str_slabs.push(move bytes) }
+                    st.large_slabs_shared += 1u64
+                    id
+                }
+                let id = st.free_large_ids.pop() ?? st.large_str_ids.len()
+                if id < st.large_str_ids.len() { st.large_str_ids[id] = slab } else { st.large_str_ids.push(slab) }
+                st.str_pins.insert(id | SHARED_STR_LARGE_BIT, 1u64)
+                id
+            }
+            let tag = string_id | SHARED_STR_LARGE_BIT
+            record_shared_str_mapping(mut heap, sid_local, sk, tag)
+            return .LargeStrSlab(string_id)
+        }
+        let shared_str_id = w.imm.with_mutex { mut st =>
+            let id = st.free_strs.pop() ?? st.strs.len()
+            let bytes = FrozenStrSlab { text: move txt, cp_len, java_hash: jh, hasheq: heq }
+            if id < st.strs.len() { st.strs[id] = move bytes } else { st.strs.push(move bytes) }
+            st.str_pins.insert(id, 1u64)
+            id
+        }
+        record_shared_str_mapping(mut heap, sid_local, sk, shared_str_id)
+        return .Str(shared_str_id)
+    }
+    // C12: NEVER serialize raw domain-local keyword_id or sym_spelling_id!
+    if v.is_keyword() {
+        let kid = v.as_keyword_id().to_u64()
+        if kid >= heap.intern.keywords.entries.len() {
+            return .Imm(jolt.vm.value.VAL_NIL)
+        }
+        let e = heap.intern.keywords.entries[kid]
+        let ns_c: Option<str> = match e.ns { .Some(s) => .Some(s.clone()), .None => .None }
+        let name_c = e.name.clone()
+        let ckid = intern_shared_keyword(w, ns_c, name_c)
+        return .Keyword(ckid)
+    }
+    if v.is_sym_spelling() {
+        let sid_sp = v.as_sym_spelling_id().to_u64()
+        if sid_sp >= heap.intern.sym_spellings.entries.len() {
+            return .Imm(jolt.vm.value.VAL_NIL)
+        }
+        let e = heap.intern.sym_spellings.entries[sid_sp]
+        let ns_c: Option<str> = match e.ns { .Some(s) => .Some(s.clone()), .None => .None }
+        let name_c = e.name.clone()
+        let csid = intern_shared_sym(w, ns_c, name_c)
+        return .SymSpelling(csid)
+    }
+    if !v.is_obj() {
+        return .Imm(v.word)
+    }
+    let oid = v.as_obj_id()
+    let ou = oid.to_u64()
+    if ou >= heap.objs.len() || !heap.objs[ou].alive {
+        return .Imm(jolt.vm.value.VAL_NIL)
+    }
+    let gen = heap.objs[ou].gen
+    let gk = jolt.vm.heap.heap_obj_gen_key(oid, gen)
+
+    // O(1) short-circuit for already-published objects (O(new delta) + cycle termination, Astra C2/H2/M2)!
+    if heap.local_to_shared.get_view(gk) is .Some(existing_sid_v) {
+        let existing_sid = existing_sid_v.to_owned()
+        // If a previously exported Delay has since been realized locally, propagate realized state!
+        if heap.objs[ou].obj is .Delay { val, err, realized: true, .. } {
+            let cid_opt = w.imm.with_mutex { st =>
+                if existing_sid < st.objs.len() {
+                    match st.objs[existing_sid].kind {
+                        .DelayRef { cell_id } => Option.Some(cell_id)
+                        _ => Option<u64>.None
+                    }
+                } else { Option<u64>.None }
+            }
+            if cid_opt is .Some(cid) {
+                let needs_prop = w.imm.with_mutex { st =>
+                    if st.delays.get_view(cid) is .Some(d) { !d.realized } else { false }
+                }
+                if needs_prop {
+                    let is_err = !err.is_nil()
+                    let payload = if is_err { export_jval(mut heap, w, err, ref_type_id) } else { export_jval(mut heap, w, val, ref_type_id) }
+                    let _ = shared_delay_complete(w, cid, is_err, payload)
+                }
+            }
+        }
+        if heap.objs[ou].obj is .Multimethod(mb) {
+            let local_ver = mb.view().version
+            let local_mt = mb.view().method_table
+            let local_pt = mb.view().prefer_table
+            let needs_mm = w.imm.with_mutex { st =>
+                if existing_sid < st.objs.len() {
+                    match st.objs[existing_sid].kind {
+                        .Multimethod { version, .. } => local_ver > version
+                        _ => false
+                    }
+                } else { false }
+            }
+            if needs_mm {
+                let mt_sv = export_jval(mut heap, w, local_mt, ref_type_id)
+                let pt_sv = export_jval(mut heap, w, local_pt, ref_type_id)
+                update_shared_mm_imm(w, existing_sid, mt_sv, pt_sv, local_ver)
+            }
+        }
+        return .Obj(existing_sid)
+    }
+
+    // Preserve originating identity hash BEFORE publishing so HAMT routing & identityHashCode match across domains (Astra C3)!
+    let canon_hash = match jolt.vm.heap.get_canonical_hash(heap, v) {
+        .Some(ch) => ch
+        .None => jolt.vm.intern.hash_int64(ou.to_i64()) & 0x7fff_ffff
+    }
+    jolt.vm.heap.record_canonical_hash(mut heap, v, canon_hash)
+    // Mark local slot SHARED (sticky: disables future owned in-place mutation!).
+    jolt.vm.heap.mark_obj_shared(mut heap, oid)
+
+    // Reserve canonical ID FIRST (`Local -> Inflating -> Shared`) to handle cyclic graphs cleanly (Astra H2)!
+    let sid = reserve_shared_obj(w, canon_hash)
+    heap.local_to_shared.insert(gk, sid)
+    heap.shared_to_local.insert(sid, oid)
+    jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+
+    let kind: SharedObjKind = match heap.objs[ou].obj {
+        .Free => .Unsupported { type_name: "FreeSlot" }
+        .Long64(n) => .Long64(n)
+        .RawDouble { bits, boxed } => .RawDouble { bits, boxed }
+        .BigInt(bi) => {
+            let limbs: Vec<u16> = Vec.with_capacity(bi.d.len())
+            Vec.append_copy(mut limbs, bi.d)
+            .BigInt { negative: bi.negative, limbs: move limbs }
+        }
+        .Ratio { num, den } => .Ratio {
+            num: export_jval(mut heap, w, num, ref_type_id)
+            den: export_jval(mut heap, w, den, ref_type_id)
+        }
+        .BigDecimal { unscaled, scale } => .BigDecimal {
+            unscaled: export_jval(mut heap, w, unscaled, ref_type_id)
+            scale
+        }
+        .Symbol { spelling_id, meta } => {
+            // C12: Export Symbol by canonical (ns, name), NEVER raw domain-local spelling_id!
+            let spu = spelling_id.to_u64()
+            let (ns_c, name_c): (Option<str>, str) = if spu < heap.intern.sym_spellings.entries.len() {
+                let e = heap.intern.sym_spellings.entries[spu]
+                let nso: Option<str> = match e.ns { .Some(s) => .Some(s.clone()), .None => .None }
+                (move nso, e.name.clone())
+            } else {
+                (.None, "")
+            }
+            let csid = intern_shared_sym(w, ns_c, name_c)
+            .Symbol {
+                canon_sym_id: csid
+                meta: export_jval(mut heap, w, meta, ref_type_id)
+            }
+        }
+        .EmptyList { meta } => .EmptyList { meta: export_jval(mut heap, w, meta, ref_type_id) }
+        .List { .. } => {
+            let items_local: Vec<jolt.vm.value.JVal> = []
+            let meta_local = jolt.vm.ops.coll_meta(heap, v)
+            let cur = v
+            while cur.is_obj() {
+                let cu = cur.as_obj_id().to_u64()
+                if cu >= heap.objs.len() || !heap.objs[cu].alive { break }
+                match heap.objs[cu].obj {
+                    .List { first, rest, .. } => { items_local.push(first); cur = rest }
+                    .Cons { first, more, .. } => { items_local.push(first); cur = more }
+                    _ => break
+                }
+            }
+            .List {
+                items: export_val_vec(mut heap, w, items_local, ref_type_id)
+                meta: export_jval(mut heap, w, meta_local, ref_type_id)
+            }
+        }
+        .Cons { first, more, meta } => .Cons {
+            first: export_jval(mut heap, w, first, ref_type_id)
+            more: export_jval(mut heap, w, more, ref_type_id)
+            meta: export_jval(mut heap, w, meta, ref_type_id)
+        }
+        .Vector { count, meta, .. } => {
+            let items_local: Vec<jolt.vm.value.JVal> = Vec.with_capacity(count.to_u64())
+            for i in 0..count {
+                items_local.push(jolt.vm.ops.vec_nth(heap, v, i).ok() ?? jolt.vm.value.JVal.nil())
+            }
+            let exported_items = export_val_vec(mut heap, w, items_local, ref_type_id)
+            let emeta = export_jval(mut heap, w, meta, ref_type_id)
+            if exported_items.len() >= LARGE_VEC_SLAB_THRESHOLD {
+                let slab_idx = w.imm.with_mutex { mut st =>
+                    let si = st.free_vecs.pop() ?? st.large_vec_slabs.len()
+                    let slab = FrozenVecSlab { items: move exported_items }
+                    if si < st.large_vec_slabs.len() { st.large_vec_slabs[si] = move slab } else { st.large_vec_slabs.push(move slab) }
+                    st.large_slabs_shared += 1u64
+                    si
+                }
+                .VectorSlab { slab_idx, count, meta: emeta }
+            } else {
+                .Vector { items: move exported_items, meta: emeta }
+            }
+        }
+        .SubVec { vec_val, start, end, meta } => .SubVec {
+            vec_val: export_jval(mut heap, w, vec_val, ref_type_id)
+            start
+            end
+            meta: export_jval(mut heap, w, meta, ref_type_id)
+        }
+        .TransientVector { .. } => .Unsupported { type_name: "TransientVector" }
+        .ArrayMap { meta, .. } => {
+            let pairs = jolt.vm.ops.map_entries_raw(heap, v)
+            let ks: Vec<SharedVal> = Vec.with_capacity(pairs.len())
+            let vs: Vec<SharedVal> = Vec.with_capacity(pairs.len())
+            for p in pairs {
+                ks.push(export_jval(mut heap, w, p.0, ref_type_id))
+                vs.push(export_jval(mut heap, w, p.1, ref_type_id))
+            }
+            .ArrayMap { keys: move ks, vals: move vs, meta: export_jval(mut heap, w, meta, ref_type_id) }
+        }
+        .HashMap { meta, .. } => {
+            let pairs = jolt.vm.ops.map_entries_raw(heap, v)
+            let ks: Vec<SharedVal> = Vec.with_capacity(pairs.len())
+            let vs: Vec<SharedVal> = Vec.with_capacity(pairs.len())
+            for p in pairs {
+                ks.push(export_jval(mut heap, w, p.0, ref_type_id))
+                vs.push(export_jval(mut heap, w, p.1, ref_type_id))
+            }
+            .HashMap { keys: move ks, vals: move vs, meta: export_jval(mut heap, w, meta, ref_type_id) }
+        }
+        .TransientMap { .. } => .Unsupported { type_name: "TransientMap" }
+        .MapEntry { key, val } => .MapEntry {
+            key: export_jval(mut heap, w, key, ref_type_id)
+            val: export_jval(mut heap, w, val, ref_type_id)
+        }
+        .SortedMap { comparator, meta, .. } => {
+            let pairs = jolt.vm.ops.map_entries_raw(heap, v)
+            let ks: Vec<SharedVal> = Vec.with_capacity(pairs.len())
+            let vs: Vec<SharedVal> = Vec.with_capacity(pairs.len())
+            for p in pairs {
+                ks.push(export_jval(mut heap, w, p.0, ref_type_id))
+                vs.push(export_jval(mut heap, w, p.1, ref_type_id))
+            }
+            .SortedMap {
+                comparator: export_jval(mut heap, w, comparator, ref_type_id)
+                keys: move ks
+                vals: move vs
+                meta: export_jval(mut heap, w, meta, ref_type_id)
+            }
+        }
+        .HashSet { map_val, meta } => .HashSet {
+            map_val: export_jval(mut heap, w, map_val, ref_type_id)
+            meta: export_jval(mut heap, w, meta, ref_type_id)
+        }
+        .TransientSet { .. } => .Unsupported { type_name: "TransientSet" }
+        .SortedSet { smap_val, meta, .. } => .SortedSet {
+            smap_val: export_jval(mut heap, w, smap_val, ref_type_id)
+            meta: export_jval(mut heap, w, meta, ref_type_id)
+        }
+        .BTreeSeq { ascending, mode, meta, .. } => {
+            let elems = jolt.vm.ops.seq_to_elems(heap, v)
+            let ks: Vec<SharedVal> = Vec.with_capacity(elems.len())
+            let vs: Vec<SharedVal> = Vec.with_capacity(elems.len())
+            for e in elems {
+                match e {
+                    .Val(ev) => {
+                        let sev = export_jval(mut heap, w, ev, ref_type_id)
+                        ks.push(sev)
+                        vs.push(sev)
+                    }
+                    .LongVal(n) => {
+                        let fv = if jolt.vm.value.fits_fixnum(n) {
+                            SharedVal.Imm(jolt.vm.value.JVal.fixnum(n).word)
+                        } else {
+                            let l64 = jolt.vm.heap.alloc_obj(mut heap, .Long64(n))
+                            export_jval(mut heap, w, l64, ref_type_id)
+                        }
+                        ks.push(fv)
+                        vs.push(fv)
+                    }
+                    .Entry(ek, ev) => {
+                        ks.push(export_jval(mut heap, w, ek, ref_type_id))
+                        vs.push(export_jval(mut heap, w, ev, ref_type_id))
+                    }
+                }
+            }
+            .BTreeSeq {
+                ascending, mode
+                keys: move ks
+                vals: move vs
+                meta: export_jval(mut heap, w, meta, ref_type_id)
+            }
+        }
+        .VecSeq { vec_val, idx, end, rev, meta } => .VecSeq {
+            vec_val: export_jval(mut heap, w, vec_val, ref_type_id)
+            idx, end, rev
+            meta: export_jval(mut heap, w, meta, ref_type_id)
+        }
+        .Queue { front, rear, count, meta, .. } => .Queue {
+            front: export_jval(mut heap, w, front, ref_type_id)
+            rear: export_jval(mut heap, w, rear, ref_type_id)
+            count
+            meta: export_jval(mut heap, w, meta, ref_type_id)
+        }
+        .LongRange { cur, end, step, meta } => .LongRange {
+            cur, end, step
+            meta: export_jval(mut heap, w, meta, ref_type_id)
+        }
+        .Range { start, end, step, meta } => .Range {
+            start: export_jval(mut heap, w, start, ref_type_id)
+            end: export_jval(mut heap, w, end, ref_type_id)
+            step: export_jval(mut heap, w, step, ref_type_id)
+            meta: export_jval(mut heap, w, meta, ref_type_id)
+        }
+        .ChunkedSeq { chunk_vec, offset, len, more, meta } => .ChunkedSeq {
+            chunk_vec: export_jval(mut heap, w, chunk_vec, ref_type_id)
+            offset, len
+            more: export_jval(mut heap, w, more, ref_type_id)
+            meta: export_jval(mut heap, w, meta, ref_type_id)
+        }
+        .ArrayChunk { items, off, end } => {
+            let items_c: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+            Vec.append_copy(mut items_c, items)
+            .ArrayChunk {
+                items: export_val_vec(mut heap, w, items_c, ref_type_id)
+                off, end
+            }
+        }
+        .StringSeq { str_val, idx } => .StringSeq {
+            str_val: export_jval(mut heap, w, str_val, ref_type_id)
+            idx
+        }
+        .Reduced(iv) => .Reduced(export_jval(mut heap, w, iv, ref_type_id))
+        .Closure { proto_id, upvalues, meta } => {
+            let uvs_copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(upvalues.len())
+            Vec.append_copy(mut uvs_copy, upvalues)
+            .Closure {
+                proto_id: translated(heap.code_ids.protos, proto_id, true)
+                upvalues: export_val_vec(mut heap, w, uvs_copy, ref_type_id)
+                meta: export_jval(mut heap, w, meta, ref_type_id)
+            }
+        }
+        .RecordInstance { type_id, fields, ext_map, meta } => {
+            let fs_copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fields.len())
+            Vec.append_copy(mut fs_copy, fields)
+            .RecordInstance {
+                type_id
+                fields: export_val_vec(mut heap, w, fs_copy, ref_type_id)
+                ext_map: export_jval(mut heap, w, ext_map, ref_type_id)
+                meta: export_jval(mut heap, w, meta, ref_type_id)
+            }
+        }
+        .DeftypeInstance { type_id, fields } => {
+            let fs_copy: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fields.len())
+            Vec.append_copy(mut fs_copy, fields)
+            if type_id == ref_type_id && ref_type_id != jolt.vm.value.NO_ID && fs_copy.len() >= 4 {
+                // Lazy inflation of Ref into MVCC SharedRefState (Astra H1/H2)!
+                let rv = export_jval(mut heap, w, fs_copy[0], ref_type_id)
+                let rm = export_jval(mut heap, w, fs_copy[1], ref_type_id)
+                let rval = export_jval(mut heap, w, fs_copy[2], ref_type_id)
+                let rw = export_jval(mut heap, w, fs_copy[3], ref_type_id)
+                let cp = heap.local_ref_versions.lookup(oid) ?? 0u64
+                let cid = w.imm.with_mutex { mut st =>
+                    let id = st.next_cell_id
+                    st.next_cell_id += 1u64
+                    st.refs.insert(id, SharedRefState {
+                        history: [(cp, rv)]
+                        lock_owner_txn: 0u64
+                        meta: rm
+                        validator: rval
+                        watches: rw
+                    })
+                    id
+                }
+                .RefCellRef { cell_id: cid }
+            } else {
+                .DeftypeInstance {
+                    type_id
+                    fields: export_val_vec(mut heap, w, fs_copy, ref_type_id)
+                }
+            }
+        }
+        .Throwable { class_id, message, data, cause, stack_trace } => .Throwable {
+            class_id
+            message: export_jval(mut heap, w, message, ref_type_id)
+            data: export_jval(mut heap, w, data, ref_type_id)
+            cause: export_jval(mut heap, w, cause, ref_type_id)
+            stack_trace: export_jval(mut heap, w, stack_trace, ref_type_id)
+        }
+        .RegexObj { pattern, .. } => .RegexObj { pattern: pattern.clone() }
+        .Protocol(pb) => {
+            let p = pb.view()
+            let pid = p.id
+            let pname = p.name.clone()
+            let pns = p.ns_name.clone()
+            let pver = p.version
+            let mnames: Vec<str> = Vec.with_capacity(p.method_names.len())
+            for mn in p.method_names { mnames.push(mn.clone()) }
+            let raw_impls: Vec<(u32, Vec<jolt.vm.value.JVal>)> = []
+            let iks = p.impls.keys_view()
+            for tk in iks {
+                if p.impls.get_view(tk) is .Some(fns) {
+                    let fc: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fns.len())
+                    Vec.append_copy(mut fc, fns)
+                    raw_impls.push((tk, move fc))
+                }
+            }
+            let shared_impls: Vec<(u32, Vec<SharedVal>)> = Vec.with_capacity(raw_impls.len())
+            for pair in raw_impls {
+                shared_impls.push((pair.0, export_val_vec(mut heap, w, pair.1, ref_type_id)))
+            }
+            .Protocol {
+                id: pid
+                name: move pname
+                ns_name: move pns
+                method_names: move mnames
+                impls: move shared_impls
+                version: pver
+            }
+        }
+        .Multimethod(mb) => {
+            let m = mb.view()
+            let mname = m.name.clone()
+            let mdisp = m.dispatch_fn
+            let mdef = m.default_val
+            let mhier = m.hierarchy_var
+            let mtab = m.method_table
+            let mpref = m.prefer_table
+            let mver = m.version
+            .Multimethod {
+                name: move mname
+                dispatch_fn: export_jval(mut heap, w, mdisp, ref_type_id)
+                default_val: export_jval(mut heap, w, mdef, ref_type_id)
+                hierarchy_var: export_jval(mut heap, w, mhier, ref_type_id)
+                method_table: export_jval(mut heap, w, mtab, ref_type_id)
+                prefer_table: export_jval(mut heap, w, mpref, ref_type_id)
+                version: mver
+            }
+        }
+        .Atom { val, meta, validator, watches } => {
+            // Lazy inflation of Atom into SharedAtomState (unshared atoms stay 100% local & lock-free!).
+            let sv = export_jval(mut heap, w, val, ref_type_id)
+            let sm = export_jval(mut heap, w, meta, ref_type_id)
+            let sval = export_jval(mut heap, w, validator, ref_type_id)
+            let sw = export_jval(mut heap, w, watches, ref_type_id)
+            let cid = w.imm.with_mutex { mut st =>
+                let id = st.next_cell_id
+                st.next_cell_id += 1u64
+                st.atoms.insert(id, SharedAtomState {
+                    val: sv
+                    version: 1u64
+                    meta: sm
+                    validator: sval
+                    watches: sw
+                })
+                id
+            }
+            .AtomRef { cell_id: cid }
+        }
+        .Volatile { val } => {
+            let sv = export_jval(mut heap, w, val, ref_type_id)
+            let cid = w.imm.with_mutex { mut st =>
+                let id = st.next_cell_id
+                st.next_cell_id += 1u64
+                st.cells.insert(id, SharedCellBox { val: sv })
+                id
+            }
+            .VolatileRef { cell_id: cid }
+        }
+        .Delay { fn_val, val, err, realized } => {
+            // C10: Export Delay via SharedDelayState so realized/unrealized delays work across domains!
+            let s_fn = if realized { SharedVal.Imm(jolt.vm.value.VAL_NIL) } else { export_jval(mut heap, w, fn_val, ref_type_id) }
+            let s_val = if realized && err.is_nil() { export_jval(mut heap, w, val, ref_type_id) } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+            let s_err = if realized && !err.is_nil() { export_jval(mut heap, w, err, ref_type_id) } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+            let is_err = realized && !err.is_nil()
+            let cid = w.imm.with_mutex { mut st =>
+                let id = st.next_cell_id
+                st.next_cell_id += 1u64
+                st.delays.insert(id, SharedDelayState {
+                    realized
+                    is_err
+                    owner_tid: 0u64
+                    fn_val: s_fn
+                    val: s_val
+                    err: s_err
+                })
+                id
+            }
+            .DelayRef { cell_id: cid }
+        }
+        .Promise { val, realized, waiters } => {
+            let parked = !waiters.is_empty()
+            let sv = export_jval(mut heap, w, val, ref_type_id)
+            let cid = w.imm.with_mutex { mut st =>
+                let id = st.next_cell_id
+                st.next_cell_id += 1u64
+                st.promises.insert(id, SharedPromiseState { realized, val: sv })
+                id
+            }
+            if parked { heap.parked_promises.push((gk, cid)) }
+            .PromiseRef { cell_id: cid }
+        }
+        .Future(fb) => {
+            let f_val = fb.view().val
+            let f_err = fb.view().err
+            let f_realized = fb.view().realized
+            let f_cancelled = fb.view().cancelled
+            let sv = export_jval(mut heap, w, f_val, ref_type_id)
+            let se = export_jval(mut heap, w, f_err, ref_type_id)
+            let cid = w.imm.with_mutex { mut st =>
+                let id = st.next_cell_id
+                st.next_cell_id += 1u64
+                st.futures.insert(id, SharedFutureState {
+                    done: f_realized
+                    cancelled: f_cancelled
+                    is_err: !f_err.is_nil()
+                    val: sv
+                    err: se
+                })
+                id
+            }
+            .FutureRef { cell_id: cid }
+        }
+        .MutCell { val } => {
+            let sv = export_jval(mut heap, w, val, ref_type_id)
+            let cid = w.imm.with_mutex { mut st =>
+                let id = st.next_cell_id
+                st.next_cell_id += 1u64
+                st.cells.insert(id, SharedCellBox { val: sv })
+                id
+            }
+            .MutCellRef { cell_id: cid }
+        }
+        .BindingCell { val, owner_id } => {
+            let sv = export_jval(mut heap, w, val, ref_type_id)
+            let cid = w.imm.with_mutex { mut st =>
+                let id = st.next_cell_id
+                st.next_cell_id += 1u64
+                st.cells.insert(id, SharedCellBox { val: sv })
+                id
+            }
+            .BindingCellRef { cell_id: cid, owner_id }
+        }
+        .BindingFrame { owner_id, parent, entries } => {
+            let ec: Vec<(u32, u32)> = Vec.with_capacity(entries.len())
+            Vec.append_copy(mut ec, entries)
+            let sp = export_jval(mut heap, w, parent, ref_type_id)
+            let se: Vec<(u32, SharedVal)> = Vec.with_capacity(ec.len())
+            for pair in ec {
+                let cv = if pair.1 != jolt.vm.value.NO_ID {
+                    export_jval(mut heap, w, jolt.vm.value.JVal.obj_id(pair.1), ref_type_id)
+                } else {
+                    SharedVal.Imm(jolt.vm.value.VAL_NIL)
+                }
+                se.push((pair.0, cv))
+            }
+            .BindingFrame { owner_id, parent: sp, entries: move se }
+        }
+        .LazySeq { thunk, seq_val, realized, meta } => {
+            let empty = SharedVal.Imm(jolt.vm.value.VAL_NIL)
+            let fn_val = if realized { empty } else { export_jval(mut heap, w, thunk, ref_type_id) }
+            let val = if realized { export_jval(mut heap, w, seq_val, ref_type_id) } else { empty }
+            let shared_meta = export_jval(mut heap, w, meta, ref_type_id)
+            let cell_id = w.imm.with_mutex { mut st =>
+                let id = st.next_cell_id
+                st.next_cell_id += 1u64
+                st.delays.insert(id, SharedDelayState { realized, is_err: false, owner_tid: 0u64, fn_val, val, err: empty })
+                id
+            }
+            if !realized {
+                let wrapper = shared_lazy_thunk(mut heap, oid)
+                jolt.vm.arena.arena_guard_store(mut heap, .Some(oid), wrapper)
+                heap.objs[ou].obj = .LazySeq { thunk: wrapper, seq_val, realized, meta }
+            }
+            .LazySeqVal { cell_id, meta: shared_meta }
+        }
+        .EscapeToken { .. } => .Unsupported { type_name: "EscapeToken" }
+        .MultiShotCont { .. } => .Unsupported { type_name: "MultiShotCont" }
+        .FiberHandle { .. } => .Unsupported { type_name: "FiberHandle" }
+        .ChannelHandle { .. } => .Unsupported { type_name: "ChannelHandle" }
+        .JvmObj { kind: jkind, .. } => .Unsupported { type_name: "JvmObj($jkind)" }
+        .SchemePair { car, cdr } => .SchemePair {
+            car: export_jval(mut heap, w, car, ref_type_id)
+            cdr: export_jval(mut heap, w, cdr, ref_type_id)
+        }
+        .SchemeVec { items } => {
+            let ic: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+            Vec.append_copy(mut ic, items)
+            .SchemeVec { items: export_val_vec(mut heap, w, ic, ref_type_id) }
+        }
+        .SchemeProc { name, proc_id } => .SchemeProc { name: name.clone(), proc_id }
+    }
+
+    finalize_shared_obj(w, sid, move kind)
+    .Obj(sid)
+}
+
+// ============================================================================
+// Canonical Identity Import (SharedVal -> Domain-Local Representative JVal)
+// ============================================================================
+
+priv fn clone_shared_obj_kind(k: SharedObjKind) -> SharedObjKind {
+    match k {
+        .Inflating => .Inflating
+        .Long64(n) => .Long64(n)
+        .RawDouble { bits, boxed } => .RawDouble { bits, boxed }
+        .BigInt { negative, limbs } => {
+            let c: Vec<u16> = Vec.with_capacity(limbs.len())
+            Vec.append_copy(mut c, limbs)
+            .BigInt { negative, limbs: move c }
+        }
+        .Ratio { num, den } => .Ratio { num, den }
+        .BigDecimal { unscaled, scale } => .BigDecimal { unscaled, scale }
+        .Symbol { canon_sym_id, meta } => .Symbol { canon_sym_id, meta }
+        .EmptyList { meta } => .EmptyList { meta }
+        .List { items, meta } => {
+            let c: Vec<SharedVal> = Vec.with_capacity(items.len())
+            Vec.append_copy(mut c, items)
+            .List { items: move c, meta }
+        }
+        .Cons { first, more, meta } => .Cons { first, more, meta }
+        .Vector { items, meta } => {
+            let c: Vec<SharedVal> = Vec.with_capacity(items.len())
+            Vec.append_copy(mut c, items)
+            .Vector { items: move c, meta }
+        }
+        .VectorSlab { slab_idx, count, meta } => .VectorSlab { slab_idx, count, meta }
+        .SubVec { vec_val, start, end, meta } => .SubVec { vec_val, start, end, meta }
+        .ArrayMap { keys, vals, meta } => {
+            let ck: Vec<SharedVal> = Vec.with_capacity(keys.len())
+            let cv: Vec<SharedVal> = Vec.with_capacity(vals.len())
+            Vec.append_copy(mut ck, keys)
+            Vec.append_copy(mut cv, vals)
+            .ArrayMap { keys: move ck, vals: move cv, meta }
+        }
+        .HashMap { keys, vals, meta } => {
+            let ck: Vec<SharedVal> = Vec.with_capacity(keys.len())
+            let cv: Vec<SharedVal> = Vec.with_capacity(vals.len())
+            Vec.append_copy(mut ck, keys)
+            Vec.append_copy(mut cv, vals)
+            .HashMap { keys: move ck, vals: move cv, meta }
+        }
+        .MapEntry { key, val } => .MapEntry { key, val }
+        .SortedMap { comparator, keys, vals, meta } => {
+            let ck: Vec<SharedVal> = Vec.with_capacity(keys.len())
+            let cv: Vec<SharedVal> = Vec.with_capacity(vals.len())
+            Vec.append_copy(mut ck, keys)
+            Vec.append_copy(mut cv, vals)
+            .SortedMap { comparator, keys: move ck, vals: move cv, meta }
+        }
+        .HashSet { map_val, meta } => .HashSet { map_val, meta }
+        .SortedSet { smap_val, meta } => .SortedSet { smap_val, meta }
+        .BTreeSeq { ascending, mode, keys, vals, meta } => {
+            let ck: Vec<SharedVal> = Vec.with_capacity(keys.len())
+            let cv: Vec<SharedVal> = Vec.with_capacity(vals.len())
+            Vec.append_copy(mut ck, keys)
+            Vec.append_copy(mut cv, vals)
+            .BTreeSeq { ascending, mode, keys: move ck, vals: move cv, meta }
+        }
+        .VecSeq { vec_val, idx, end, rev, meta } => .VecSeq { vec_val, idx, end, rev, meta }
+        .LongRange { cur, end, step, meta } => .LongRange { cur, end, step, meta }
+        .Range { start, end, step, meta } => .Range { start, end, step, meta }
+        .ChunkedSeq { chunk_vec, offset, len, more, meta } => .ChunkedSeq { chunk_vec, offset, len, more, meta }
+        .ArrayChunk { items, off, end } => {
+            let ci: Vec<SharedVal> = Vec.with_capacity(items.len())
+            Vec.append_copy(mut ci, items)
+            .ArrayChunk { items: move ci, off, end }
+        }
+        .StringSeq { str_val, idx } => .StringSeq { str_val, idx }
+        .Queue { front, rear, count, meta } => .Queue { front, rear, count, meta }
+        .Reduced(v) => .Reduced(v)
+        .Closure { proto_id, upvalues, meta } => {
+            let c: Vec<SharedVal> = Vec.with_capacity(upvalues.len())
+            Vec.append_copy(mut c, upvalues)
+            .Closure { proto_id, upvalues: move c, meta }
+        }
+        .RecordInstance { type_id, fields, ext_map, meta } => {
+            let c: Vec<SharedVal> = Vec.with_capacity(fields.len())
+            Vec.append_copy(mut c, fields)
+            .RecordInstance { type_id, fields: move c, ext_map, meta }
+        }
+        .DeftypeInstance { type_id, fields } => {
+            let c: Vec<SharedVal> = Vec.with_capacity(fields.len())
+            Vec.append_copy(mut c, fields)
+            .DeftypeInstance { type_id, fields: move c }
+        }
+        .Throwable { class_id, message, data, cause, stack_trace } => .Throwable { class_id, message, data, cause, stack_trace }
+        .RegexObj { pattern } => .RegexObj { pattern: pattern.clone() }
+        .Protocol { id, name, ns_name, method_names, impls, version } => {
+            let mn: Vec<str> = Vec.with_capacity(method_names.len())
+            for s in method_names { mn.push(s.clone()) }
+            let im: Vec<(u32, Vec<SharedVal>)> = Vec.with_capacity(impls.len())
+            for pair in impls {
+                let fc: Vec<SharedVal> = Vec.with_capacity(pair.1.len())
+                Vec.append_copy(mut fc, pair.1)
+                im.push((pair.0, move fc))
+            }
+            .Protocol { id, name: name.clone(), ns_name: ns_name.clone(), method_names: move mn, impls: move im, version }
+        }
+        .Multimethod { name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => .Multimethod {
+            name: name.clone(), dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version
+        }
+        .AtomRef { cell_id } => .AtomRef { cell_id }
+        .VolatileRef { cell_id } => .VolatileRef { cell_id }
+        .PromiseRef { cell_id } => .PromiseRef { cell_id }
+        .FutureRef { cell_id } => .FutureRef { cell_id }
+        .RefCellRef { cell_id } => .RefCellRef { cell_id }
+        .MutCellRef { cell_id } => .MutCellRef { cell_id }
+        .BindingCellRef { cell_id, owner_id } => .BindingCellRef { cell_id, owner_id }
+        .BindingFrame { owner_id, parent, entries } => {
+            let c: Vec<(u32, SharedVal)> = Vec.with_capacity(entries.len())
+            for p in entries { c.push(p) }
+            .BindingFrame { owner_id, parent, entries: move c }
+        }
+        .DelayRef { cell_id } => .DelayRef { cell_id }
+        .LazySeqVal { cell_id, meta } => .LazySeqVal { cell_id, meta }
+        .SchemePair { car, cdr } => .SchemePair { car, cdr }
+        .SchemeVec { items } => {
+            let c: Vec<SharedVal> = Vec.with_capacity(items.len())
+            Vec.append_copy(mut c, items)
+            .SchemeVec { items: move c }
+        }
+        .SchemeProc { name, proc_id } => .SchemeProc { name: name.clone(), proc_id }
+        .Unsupported { type_name } => .Unsupported { type_name: type_name.clone() }
+    }
+}
+
+priv fn import_shared_str_by_tag(mut heap: jolt.vm.heap.Heap, w: SharedWorld, tag: u64, is_large: bool) -> jolt.vm.value.JVal {
+    // C11: Reuse local StringId if already mapped, alive, and generation-verified!
+    if heap.shared_str_to_local.get_view(tag) is .Some(existing_sid_v) {
+        let local_sid = existing_sid_v.to_owned()
+        let su = local_sid.to_u64()
+        if su < heap.intern.strings.entries.len() && heap.intern.strings.entries[su].alive {
+            let sk = jolt.vm.heap.heap_str_gen_key(local_sid, heap.intern.strings.entries[su].gen)
+            if heap.local_str_to_shared.get_view(sk) is .Some(back_tag_v) && back_tag_v.to_owned() == tag {
+                return jolt.vm.value.JVal.string_id(local_sid)
+            }
+        }
+    }
+    let idx = tag & SHARED_STR_ID_MASK
+    let txt = w.imm.with_mutex { mut st =>
+        let pins = st.str_pins.lookup(tag) ?? 0u64
+        st.str_pins.insert(tag, pins + 1u64)
+        if is_large {
+            if idx < st.large_str_ids.len() { st.large_str_slabs[st.large_str_ids[idx]].text.clone() } else { "" }
+        } else {
+            if idx < st.strs.len() { st.strs[idx].text.clone() } else { "" }
+        }
+    }
+    let local_v = jolt.vm.heap.alloc_string(mut heap, txt)
+    let local_sid = local_v.as_string_id()
+    let su = local_sid.to_u64()
+    if su < heap.intern.strings.entries.len() {
+        let sk = jolt.vm.heap.heap_str_gen_key(local_sid, heap.intern.strings.entries[su].gen)
+        record_shared_str_mapping(mut heap, local_sid, sk, tag)
+    }
+    local_v
+}
+
+// Empty imports get independent headers. Moving an existing heap singleton
+// into the shared placeholder would invalidate references to that singleton.
+priv fn import_empty_vector(meta: jolt.vm.value.JVal) -> jolt.vm.heap.HeapObj {
+    .Vector {
+        count: 0u32
+        shift: 5u8
+        root: jolt.vm.value.NO_ID
+        tail_off: 0u32
+        tail_len: 0u8
+        meta
+        hash_cache: 0
+        has_hash: false
+    }
+}
+
+priv fn import_empty_map(meta: jolt.vm.value.JVal) -> jolt.vm.heap.HeapObj {
+    .ArrayMap { off: 0u32, len: 0u8, meta, hash_cache: 0, has_hash: false }
+}
+
+pub fn import_shared_val(mut heap: jolt.vm.heap.Heap, w: SharedWorld, sv: SharedVal, ref_type_id: u32) -> jolt.vm.value.JVal {
+    match sv {
+        .Imm(word) => jolt.vm.value.JVal { word }
+        .Str(ssid) => import_shared_str_by_tag(mut heap, w, ssid, false)
+        .LargeStrSlab(slab_id) => import_shared_str_by_tag(mut heap, w, slab_id | SHARED_STR_LARGE_BIT, true)
+        .Keyword(ckid) => {
+            // C12: ALWAYS re-intern into the receiving domain's own keyword table!
+            let (ns_opt, name) = w.imm.with_mutex { st =>
+                if ckid < st.canon_keywords.len() {
+                    let ns_c: Option<str> = match st.canon_keywords[ckid].0 { .Some(s) => .Some(s.clone()), .None => .None }
+                    (move ns_c, st.canon_keywords[ckid].1.clone())
+                } else {
+                    (Option<str>.None, "")
+                }
+            }
+            jolt.vm.heap.intern_keyword(mut heap, ns_opt, name)
+        }
+        .SymSpelling(csid) => {
+            // C12: ALWAYS re-intern into the receiving domain's own symbol spelling table!
+            let (ns_opt, name) = w.imm.with_mutex { st =>
+                if csid < st.canon_syms.len() {
+                    let ns_c: Option<str> = match st.canon_syms[csid].0 { .Some(s) => .Some(s.clone()), .None => .None }
+                    (move ns_c, st.canon_syms[csid].1.clone())
+                } else {
+                    (Option<str>.None, "")
+                }
+            }
+            let local_sp = jolt.vm.intern.intern_sym_spelling(mut heap.intern.sym_spellings, ns_opt, name)
+            jolt.vm.value.JVal.sym_spelling_id(local_sp)
+        }
+        .Obj(sid) => {
+            // Canonical local representative lookup (guarantees `identical?` = pure `word == word`, Astra C2/C3!).
+            if heap.shared_to_local.get_view(sid) is .Some(existing_oid) {
+                let oid = existing_oid.to_owned()
+                let ou = oid.to_u64()
+                if ou < heap.objs.len() && heap.objs[ou].alive {
+                    return jolt.vm.value.JVal.obj_id(oid)
+                }
+            }
+            let (canon_hash, kind_opt) = w.imm.with_mutex { mut st =>
+                if sid < st.objs.len() {
+                    let pins = st.obj_pins.lookup(sid) ?? 0u64
+                    st.obj_pins.insert(sid, pins + 1u64)
+                    (st.objs[sid].canon_hash, Option.Some(clone_shared_obj_kind(st.objs[sid].kind)))
+                } else {
+                    (0i32, Option<SharedObjKind>.None)
+                }
+            }
+            let .Some(kind) = move kind_opt else {
+                return jolt.vm.value.JVal.nil()
+            }
+
+            // Pre-allocate local placeholder slot for cycle safety + canonical identity binding!
+            let placeholder_oid = jolt.vm.heap.alloc_obj_id(mut heap, .EmptyList { meta: jolt.vm.value.JVal.nil() })
+            let p_gen = heap.objs[placeholder_oid.to_u64()].gen
+            let p_gk = jolt.vm.heap.heap_obj_gen_key(placeholder_oid, p_gen)
+            heap.shared_to_local.insert(sid, placeholder_oid)
+            jolt.vm.heap.touch_arena_obj(mut heap, placeholder_oid)
+            heap.local_to_shared.insert(p_gk, sid)
+            heap.canonical_hashes.insert(p_gk, canon_hash)
+            heap.objs[placeholder_oid.to_u64()].flags = heap.objs[placeholder_oid.to_u64()].flags | jolt.vm.heap.SLOT_FLAG_SHARED
+            heap.objs[placeholder_oid.to_u64()].local_rc = jolt.vm.heap.RC_PINNED
+
+            let nil_v = jolt.vm.value.JVal.nil()
+            let constructed_obj: Option<jolt.vm.heap.HeapObj> = match move kind {
+                .Inflating => .Some(.EmptyList { meta: nil_v })
+                .Long64(n) => .Some(.Long64(n))
+                .RawDouble { bits, boxed } => .Some(.RawDouble { bits, boxed })
+                .BigInt { negative, limbs } => .Some(.BigInt(bbp.vm.integer.BigInt { negative, d: move limbs }))
+                .Ratio { num, den } => .Some(.Ratio {
+                    num: import_shared_val(mut heap, w, num, ref_type_id)
+                    den: import_shared_val(mut heap, w, den, ref_type_id)
+                })
+                .BigDecimal { unscaled, scale } => .Some(.BigDecimal {
+                    unscaled: import_shared_val(mut heap, w, unscaled, ref_type_id)
+                    scale
+                })
+                .Symbol { canon_sym_id, meta } => {
+                    // C12: ALWAYS re-intern symbol spelling in the receiving domain!
+                    let (ns_opt, name) = w.imm.with_mutex { st =>
+                        if canon_sym_id < st.canon_syms.len() {
+                            let ns_c: Option<str> = match st.canon_syms[canon_sym_id].0 { .Some(s) => .Some(s.clone()), .None => .None }
+                            (move ns_c, st.canon_syms[canon_sym_id].1.clone())
+                        } else {
+                            (Option<str>.None, "")
+                        }
+                    }
+                    let local_sp = jolt.vm.intern.intern_sym_spelling(mut heap.intern.sym_spellings, ns_opt, name)
+                    .Some(.Symbol {
+                        spelling_id: local_sp
+                        meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                    })
+                }
+                .EmptyList { meta } => .Some(.EmptyList { meta: import_shared_val(mut heap, w, meta, ref_type_id) })
+                .List { items, meta } => {
+                    let m = import_shared_val(mut heap, w, meta, ref_type_id)
+                    if items.is_empty() {
+                        // C9: NEVER steal from heap.empty_list_val singleton!
+                        .Some(.EmptyList { meta: m })
+                    } else {
+                        let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+                        for it in items { vs.push(import_shared_val(mut heap, w, it, ref_type_id)) }
+                        let final_v = jolt.vm.ops.list_from_slice_with_meta(mut heap, vs, m)
+                        if final_v.is_obj() && !is_heap_singleton_oid(heap, final_v.as_obj_id()) {
+                            let fu = final_v.as_obj_id().to_u64()
+                            let moved = std.mem.replace(mut heap.objs[fu].obj, .Free)
+                            heap.objs[placeholder_oid.to_u64()].obj = move moved
+                            jolt.vm.heap.mark_obj_dirty(mut heap, placeholder_oid)
+                            return jolt.vm.value.JVal.obj_id(placeholder_oid)
+                        }
+                        .Some(.EmptyList { meta: m })
+                    }
+                }
+                .Cons { first, more, meta } => .Some(.Cons {
+                    first: import_shared_val(mut heap, w, first, ref_type_id)
+                    more: import_shared_val(mut heap, w, more, ref_type_id)
+                    meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                })
+                .Vector { items, meta } => {
+                    let m = import_shared_val(mut heap, w, meta, ref_type_id)
+                    if items.is_empty() {
+                        // C9: NEVER steal from heap.empty_vec_val singleton!
+                        .Some(import_empty_vector(m))
+                    } else {
+                        let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+                        for it in items { vs.push(import_shared_val(mut heap, w, it, ref_type_id)) }
+                        let final_v = jolt.vm.ops.vec_from_slice_with_meta(mut heap, vs, m)
+                        if final_v.is_obj() && !is_heap_singleton_oid(heap, final_v.as_obj_id()) {
+                            let fu = final_v.as_obj_id().to_u64()
+                            let moved = std.mem.replace(mut heap.objs[fu].obj, .Free)
+                            heap.objs[placeholder_oid.to_u64()].obj = move moved
+                            jolt.vm.heap.mark_obj_dirty(mut heap, placeholder_oid)
+                            return jolt.vm.value.JVal.obj_id(placeholder_oid)
+                        }
+                        .Some(import_empty_vector(m))
+                    }
+                }
+                .VectorSlab { slab_idx, meta, .. } => {
+                    let slab_items: Vec<SharedVal> = w.imm.with_mutex { st =>
+                        let c: Vec<SharedVal> = []
+                        if slab_idx < st.large_vec_slabs.len() {
+                            c.reserve(st.large_vec_slabs[slab_idx].items.len())
+                            Vec.append_copy(mut c, st.large_vec_slabs[slab_idx].items)
+                        }
+                        move c
+                    }
+                    let m = import_shared_val(mut heap, w, meta, ref_type_id)
+                    if slab_items.is_empty() {
+                        // C9: NEVER steal from heap.empty_vec_val singleton!
+                        .Some(import_empty_vector(m))
+                    } else {
+                        let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(slab_items.len())
+                        for it in slab_items { vs.push(import_shared_val(mut heap, w, it, ref_type_id)) }
+                        let final_v = jolt.vm.ops.vec_from_slice_with_meta(mut heap, vs, m)
+                        if final_v.is_obj() && !is_heap_singleton_oid(heap, final_v.as_obj_id()) {
+                            let fu = final_v.as_obj_id().to_u64()
+                            let moved = std.mem.replace(mut heap.objs[fu].obj, .Free)
+                            heap.objs[placeholder_oid.to_u64()].obj = move moved
+                            jolt.vm.heap.mark_obj_dirty(mut heap, placeholder_oid)
+                            return jolt.vm.value.JVal.obj_id(placeholder_oid)
+                        }
+                        .Some(import_empty_vector(m))
+                    }
+                }
+                .SubVec { vec_val, start, end, meta } => .Some(.SubVec {
+                    vec_val: import_shared_val(mut heap, w, vec_val, ref_type_id)
+                    start, end
+                    meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                })
+                .ArrayMap { keys, vals, meta } | .HashMap { keys, vals, meta } => {
+                    let m = import_shared_val(mut heap, w, meta, ref_type_id)
+                    if keys.is_empty() {
+                        // C9: NEVER steal from heap.empty_map_val singleton!
+                        .Some(import_empty_map(m))
+                    } else {
+                        let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(keys.len())
+                        for i in 0..keys.len() {
+                            let k = import_shared_val(mut heap, w, keys[i], ref_type_id)
+                            let v = import_shared_val(mut heap, w, vals[i], ref_type_id)
+                            pairs.push((k, v))
+                        }
+                        let final_v = jolt.vm.ops.map_from_pairs_with_meta(mut heap, pairs, m)
+                        if final_v.is_obj() && !is_heap_singleton_oid(heap, final_v.as_obj_id()) {
+                            let fu = final_v.as_obj_id().to_u64()
+                            let moved = std.mem.replace(mut heap.objs[fu].obj, .Free)
+                            heap.objs[placeholder_oid.to_u64()].obj = move moved
+                            jolt.vm.heap.mark_obj_dirty(mut heap, placeholder_oid)
+                            return jolt.vm.value.JVal.obj_id(placeholder_oid)
+                        }
+                        .Some(import_empty_map(m))
+                    }
+                }
+                .MapEntry { key, val } => .Some(.MapEntry {
+                    key: import_shared_val(mut heap, w, key, ref_type_id)
+                    val: import_shared_val(mut heap, w, val, ref_type_id)
+                })
+                .SortedMap { comparator, keys, vals, meta } => {
+                    // C10: Full SortedMap import via B+tree bulk load directly into placeholder!
+                    let comp_v = import_shared_val(mut heap, w, comparator, ref_type_id)
+                    let m = import_shared_val(mut heap, w, meta, ref_type_id)
+                    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(keys.len())
+                    for i in 0..keys.len() {
+                        let k = import_shared_val(mut heap, w, keys[i], ref_type_id)
+                        let v = import_shared_val(mut heap, w, vals[i], ref_type_id)
+                        pairs.push((k, v))
+                    }
+                    let root = jolt.vm.ops.btree_bulk_load(mut heap, pairs)
+                    .Some(.SortedMap {
+                        comparator: comp_v
+                        root
+                        count: pairs.len().to_u32()
+                        meta: m
+                        hash_cache: 0
+                        has_hash: false
+                    })
+                }
+                .HashSet { map_val, meta } => .Some(.HashSet {
+                    map_val: import_shared_val(mut heap, w, map_val, ref_type_id)
+                    meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                })
+                .SortedSet { smap_val, meta } => .Some(.SortedSet {
+                    smap_val: import_shared_val(mut heap, w, smap_val, ref_type_id)
+                    meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                    hash_cache: 0
+                    has_hash: false
+                })
+                .BTreeSeq { ascending, mode, keys, vals, meta } => {
+                    let m = import_shared_val(mut heap, w, meta, ref_type_id)
+                    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(keys.len())
+                    for i in 0..keys.len() {
+                        let k = import_shared_val(mut heap, w, keys[i], ref_type_id)
+                        let v = import_shared_val(mut heap, w, vals[i], ref_type_id)
+                        pairs.push((k, v))
+                    }
+                    let ordered: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = if ascending {
+                        move pairs
+                    } else {
+                        let rev_p: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(pairs.len())
+                        let ri = pairs.len()
+                        while ri > 0 {
+                            ri -= 1
+                            rev_p.push(pairs[ri])
+                        }
+                        move rev_p
+                    }
+                    let root = jolt.vm.ops.btree_bulk_load(mut heap, ordered)
+                    let nodes: Vec<u32> = []
+                    let idxs: Vec<u32> = []
+                    if root != jolt.vm.value.NO_ID {
+                        jolt.vm.ops.btree_push_down(heap, root, ascending, mut nodes, mut idxs)
+                    }
+                    let stack: Vec<(u32, u32)> = Vec.with_capacity(nodes.len())
+                    for si in 0..nodes.len() {
+                        stack.push((nodes[si], idxs[si]))
+                    }
+                    .Some(.BTreeSeq { stack: move stack, ascending, mode, meta: m })
+                }
+                .VecSeq { vec_val, idx, end, rev, meta } => .Some(.VecSeq {
+                    vec_val: import_shared_val(mut heap, w, vec_val, ref_type_id)
+                    idx, end, rev
+                    meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                })
+                .Queue { front, rear, count, meta } => .Some(.Queue {
+                    front: import_shared_val(mut heap, w, front, ref_type_id)
+                    rear: import_shared_val(mut heap, w, rear, ref_type_id)
+                    count
+                    meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                    hash_cache: 0
+                    has_hash: false
+                })
+                .LongRange { cur, end, step, meta } => .Some(.LongRange {
+                    cur, end, step
+                    meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                })
+                .Range { start, end, step, meta } => .Some(.Range {
+                    start: import_shared_val(mut heap, w, start, ref_type_id)
+                    end: import_shared_val(mut heap, w, end, ref_type_id)
+                    step: import_shared_val(mut heap, w, step, ref_type_id)
+                    meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                })
+                .ChunkedSeq { chunk_vec, offset, len, more, meta } => .Some(.ChunkedSeq {
+                    chunk_vec: import_shared_val(mut heap, w, chunk_vec, ref_type_id)
+                    offset, len
+                    more: import_shared_val(mut heap, w, more, ref_type_id)
+                    meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                })
+                .ArrayChunk { items, off, end } => {
+                    let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+                    for it in items { vs.push(import_shared_val(mut heap, w, it, ref_type_id)) }
+                    .Some(.ArrayChunk { items: move vs, off, end })
+                }
+                .StringSeq { str_val, idx } => .Some(.StringSeq {
+                    str_val: import_shared_val(mut heap, w, str_val, ref_type_id)
+                    idx
+                })
+                .Reduced(iv) => .Some(.Reduced(import_shared_val(mut heap, w, iv, ref_type_id)))
+                .Closure { proto_id, upvalues, meta } => {
+                    let uvs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(upvalues.len())
+                    for uv in upvalues { uvs.push(import_shared_val(mut heap, w, uv, ref_type_id)) }
+                    .Some(.Closure {
+                        proto_id: translated(heap.code_ids.protos, proto_id, false)
+                        upvalues: move uvs
+                        meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                    })
+                }
+                .RecordInstance { type_id, fields, ext_map, meta } => {
+                    let fs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fields.len())
+                    for fv in fields { fs.push(import_shared_val(mut heap, w, fv, ref_type_id)) }
+                    .Some(.RecordInstance {
+                        type_id
+                        fields: move fs
+                        ext_map: import_shared_val(mut heap, w, ext_map, ref_type_id)
+                        meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                    })
+                }
+                .DeftypeInstance { type_id, fields } => {
+                    let fs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fields.len())
+                    for fv in fields { fs.push(import_shared_val(mut heap, w, fv, ref_type_id)) }
+                    .Some(.DeftypeInstance { type_id, fields: move fs })
+                }
+                .Throwable { class_id, message, data, cause, stack_trace } => .Some(.Throwable {
+                    class_id
+                    message: import_shared_val(mut heap, w, message, ref_type_id)
+                    data: import_shared_val(mut heap, w, data, ref_type_id)
+                    cause: import_shared_val(mut heap, w, cause, ref_type_id)
+                    stack_trace: import_shared_val(mut heap, w, stack_trace, ref_type_id)
+                })
+                .RegexObj { pattern } => .Some(.RegexObj { pattern: move pattern, compiled_id: jolt.vm.value.NO_ID })
+                .Protocol { id, name, ns_name, method_names, impls, version } => {
+                    let local_impls: Map<u32, Vec<jolt.vm.value.JVal>> = Map.new()
+                    for pair in move impls {
+                        let lf: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pair.1.len())
+                        for fv in pair.1 { lf.push(import_shared_val(mut heap, w, fv, ref_type_id)) }
+                        local_impls.insert(pair.0, move lf)
+                    }
+                    .Some(.Protocol(std.Box.new(jolt.vm.heap.ProtocolData {
+                        id
+                        name: move name
+                        ns_name: move ns_name
+                        method_names: move method_names
+                        impls: move local_impls
+                        version
+                    })))
+                }
+                .Multimethod { name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version } => {
+                    .Some(.Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+                        name: move name
+                        dispatch_fn: import_shared_val(mut heap, w, dispatch_fn, ref_type_id)
+                        default_val: import_shared_val(mut heap, w, default_val, ref_type_id)
+                        hierarchy_var: import_shared_val(mut heap, w, hierarchy_var, ref_type_id)
+                        method_table: import_shared_val(mut heap, w, method_table, ref_type_id)
+                        prefer_table: import_shared_val(mut heap, w, prefer_table, ref_type_id)
+                        cache_map: nil_v
+                        cache_hier: nil_v
+                        version
+                    })))
+                }
+                .AtomRef { cell_id } => {
+                    let (sv, sm, sval, sw) = w.imm.with_mutex { st =>
+                        if st.atoms.get_view(cell_id) is .Some(a) {
+                            (a.val, a.meta, a.validator, a.watches)
+                        } else {
+                            (SharedVal.Imm(jolt.vm.value.VAL_NIL), SharedVal.Imm(jolt.vm.value.VAL_NIL), SharedVal.Imm(jolt.vm.value.VAL_NIL), SharedVal.Imm(jolt.vm.value.VAL_NIL))
+                        }
+                    }
+                    .Some(.Atom {
+                        val: import_shared_val(mut heap, w, sv, ref_type_id)
+                        meta: import_shared_val(mut heap, w, sm, ref_type_id)
+                        validator: import_shared_val(mut heap, w, sval, ref_type_id)
+                        watches: import_shared_val(mut heap, w, sw, ref_type_id)
+                    })
+                }
+                .VolatileRef { cell_id } => {
+                    let sv = w.imm.with_mutex { st =>
+                        if st.cells.get_view(cell_id) is .Some(c) { c.val } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+                    }
+                    .Some(.Volatile { val: import_shared_val(mut heap, w, sv, ref_type_id) })
+                }
+                .PromiseRef { cell_id } => {
+                    let (realized, sv) = w.imm.with_mutex { st =>
+                        if st.promises.get_view(cell_id) is .Some(p) { (p.realized, p.val) } else { (false, SharedVal.Imm(jolt.vm.value.VAL_NIL)) }
+                    }
+                    .Some(.Promise { val: import_shared_val(mut heap, w, sv, ref_type_id), realized, waiters: [] })
+                }
+                .FutureRef { cell_id } => {
+                    let (done, cancelled, sv, se) = w.imm.with_mutex { st =>
+                        if st.futures.get_view(cell_id) is .Some(f) {
+                            (f.done, f.cancelled, f.val, f.err)
+                        } else {
+                            (false, false, SharedVal.Imm(jolt.vm.value.VAL_NIL), SharedVal.Imm(jolt.vm.value.VAL_NIL))
+                        }
+                    }
+                    .Some(.Future(std.Box.new(jolt.vm.heap.FutureData {
+                        val: import_shared_val(mut heap, w, sv, ref_type_id)
+                        err: import_shared_val(mut heap, w, se, ref_type_id)
+                        realized: done
+                        cancelled
+                        fiber_slot: jolt.vm.value.NO_ID
+                        fiber_id: cell_id
+                        waiters: []
+                    })))
+                }
+                .RefCellRef { cell_id } => {
+                    let (sv, sm, sval, sw) = w.imm.with_mutex { st =>
+                        if st.refs.get_view(cell_id) is .Some(r) {
+                            let latest = if !r.history.is_empty() { r.history[r.history.len() - 1].1 } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+                            (latest, r.meta, r.validator, r.watches)
+                        } else {
+                            (SharedVal.Imm(jolt.vm.value.VAL_NIL), SharedVal.Imm(jolt.vm.value.VAL_NIL), SharedVal.Imm(jolt.vm.value.VAL_NIL), SharedVal.Imm(jolt.vm.value.VAL_NIL))
+                        }
+                    }
+                    let lv = import_shared_val(mut heap, w, sv, ref_type_id)
+                    let lm = import_shared_val(mut heap, w, sm, ref_type_id)
+                    let lval = import_shared_val(mut heap, w, sval, ref_type_id)
+                    let lw = import_shared_val(mut heap, w, sw, ref_type_id)
+                    .Some(.DeftypeInstance { type_id: ref_type_id, fields: [lv, lm, lval, lw] })
+                }
+                .MutCellRef { cell_id } => {
+                    let sv = w.imm.with_mutex { st =>
+                        if st.cells.get_view(cell_id) is .Some(c) { c.val } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+                    }
+                    .Some(.MutCell { val: import_shared_val(mut heap, w, sv, ref_type_id) })
+                }
+                .BindingCellRef { cell_id, owner_id } => {
+                    let sv = w.imm.with_mutex { st =>
+                        if st.cells.get_view(cell_id) is .Some(c) { c.val } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+                    }
+                    .Some(.BindingCell { val: import_shared_val(mut heap, w, sv, ref_type_id), owner_id })
+                }
+                .BindingFrame { owner_id, parent, entries } => {
+                    let lp = import_shared_val(mut heap, w, parent, ref_type_id)
+                    let le: Vec<(u32, u32)> = Vec.with_capacity(entries.len())
+                    for p in entries {
+                        let cv = import_shared_val(mut heap, w, p.1, ref_type_id)
+                        let cid = if cv.is_obj() { cv.as_obj_id() } else { jolt.vm.value.NO_ID }
+                        le.push((p.0, cid))
+                    }
+                    .Some(.BindingFrame { owner_id, parent: lp, entries: move le })
+                }
+                .DelayRef { cell_id } => {
+                    let (realized, s_fn, s_val, s_err) = w.imm.with_mutex { st =>
+                        if st.delays.get_view(cell_id) is .Some(d) {
+                            (d.realized, d.fn_val, d.val, d.err)
+                        } else {
+                            (false, SharedVal.Imm(jolt.vm.value.VAL_NIL), SharedVal.Imm(jolt.vm.value.VAL_NIL), SharedVal.Imm(jolt.vm.value.VAL_NIL))
+                        }
+                    }
+                    .Some(.Delay {
+                        fn_val: import_shared_val(mut heap, w, s_fn, ref_type_id)
+                        val: import_shared_val(mut heap, w, s_val, ref_type_id)
+                        err: import_shared_val(mut heap, w, s_err, ref_type_id)
+                        realized
+                    })
+                }
+                .LazySeqVal { cell_id, meta } => {
+                    let ready = shared_delay_read(w, cell_id)
+                    let realized = ready is .Some((true, false, _, _, _))
+                    let seq_val = if ready is .Some((true, false, _, v, _)) {
+                        import_shared_val(mut heap, w, v, ref_type_id)
+                    } else { nil_v }
+                    .Some(.LazySeq {
+                        thunk: if realized { nil_v } else { shared_lazy_thunk(mut heap, placeholder_oid) }
+                        seq_val, realized
+                        meta: import_shared_val(mut heap, w, meta, ref_type_id)
+                    })
+                }
+                .SchemePair { car, cdr } => .Some(.SchemePair {
+                    car: import_shared_val(mut heap, w, car, ref_type_id)
+                    cdr: import_shared_val(mut heap, w, cdr, ref_type_id)
+                })
+                .SchemeVec { items } => {
+                    let vs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len())
+                    for it in items { vs.push(import_shared_val(mut heap, w, it, ref_type_id)) }
+                    .Some(.SchemeVec { items: move vs })
+                }
+                .SchemeProc { name, proc_id } => .Some(.SchemeProc { name: move name, proc_id })
+                .Unsupported { type_name } => {
+                    let msg_v = jolt.vm.heap.alloc_string(mut heap, "UnsupportedOperationException: cannot share $type_name across domains")
+                    .Some(.Throwable {
+                        class_id: jolt.vm.var_ns.CLASS_UNSUPPORTED_OPERATION
+                        message: msg_v
+                        data: nil_v
+                        cause: nil_v
+                        stack_trace: nil_v
+                    })
+                }
+            }
+            if constructed_obj is .Some(obj) {
+                heap.objs[placeholder_oid.to_u64()].obj = move obj
+                jolt.vm.heap.mark_obj_dirty(mut heap, placeholder_oid)
+            }
+            jolt.vm.value.JVal.obj_id(placeholder_oid)
+        }
+    }
+}
+
+// ============================================================================
+// Shared Concurrent Cell Operations (Lock-Free Compute / Optimistic CAS!)
+// ============================================================================
+
+pub fn lookup_shared_cell_id(heap: jolt.vm.heap.Heap, w: SharedWorld, v: jolt.vm.value.JVal) -> Option<(u64, u64)> {
+    if !v.is_obj() || heap.local_to_shared.is_empty() { return .None }
+    let oid = v.as_obj_id()
+    let ou = oid.to_u64()
+    if ou >= heap.objs.len() || !heap.objs[ou].alive { return .None }
+    let gk = jolt.vm.heap.heap_obj_gen_key(oid, heap.objs[ou].gen)
+    let .Some(sid_v) = heap.local_to_shared.get_view(gk) else { return .None }
+    let sid = sid_v.to_owned()
+    let cid_opt = w.imm.with_mutex { st =>
+        if sid < st.objs.len() {
+            match st.objs[sid].kind {
+                .AtomRef { cell_id } | .PromiseRef { cell_id } | .FutureRef { cell_id }
+                | .RefCellRef { cell_id } | .VolatileRef { cell_id } | .MutCellRef { cell_id }
+                | .BindingCellRef { cell_id, .. } => Option.Some(cell_id)
+                _ => Option<u64>.None
+            }
+        } else {
+            Option<u64>.None
+        }
+    }
+    match cid_opt {
+        .Some(cid) => .Some((sid, cid))
+        .None => .None
+    }
+}
+
+pub fn shared_atom_read(w: SharedWorld, cell_id: u64) -> Option<(SharedVal, u64)> {
+    w.imm.with_mutex { st =>
+        if st.atoms.get_view(cell_id) is .Some(a) {
+            Option.Some((a.val, a.version))
+        } else {
+            Option<(SharedVal, u64)>.None
+        }
+    }
+}
+
+pub fn shared_atom_reset(w: SharedWorld, cell_id: u64, new_val: SharedVal) -> Option<SharedVal> {
+    w.imm.with_mutex { mut st =>
+        if st.atoms.remove(cell_id) is .Some(a) {
+            let old_val = a.val
+            st.atoms.insert(cell_id, SharedAtomState {
+                val: new_val
+                version: a.version + 1u64
+                meta: a.meta
+                validator: a.validator
+                watches: a.watches
+            })
+            Option.Some(old_val)
+        } else {
+            Option<SharedVal>.None
+        }
+    }
+}
+
+pub fn update_watches(w: SharedWorld, cid: u64, expected: SharedVal, next: SharedVal) -> bool {
+    w.imm.with_mutex { mut st =>
+        if st.atoms.remove(cid) is .Some(a) {
+            let ok = a.watches == expected
+            if ok { a.watches = next }
+            st.atoms.insert(cid, move a)
+            ok
+        } else if st.refs.remove(cid) is .Some(r) {
+            let ok = r.watches == expected
+            if ok { r.watches = next }
+            st.refs.insert(cid, move r)
+            ok
+        } else { false }
+    }
+}
+
+// Atom versions and Ref commit points are monotonic, including ABA writes.
+pub fn install_validator(w: SharedWorld, cid: u64, checked: u64, next: SharedVal) -> bool {
+    w.imm.with_mutex { mut st =>
+        if st.atoms.remove(cid) is .Some(a) {
+            let ok = checked == std.u64.MAX || a.version == checked
+            if ok { a.validator = next }
+            st.atoms.insert(cid, move a)
+            ok
+        } else if st.refs.remove(cid) is .Some(r) {
+            let ok = checked == std.u64.MAX || r.history[r.history.len() - 1].0 == checked
+            if ok { r.validator = next }
+            st.refs.insert(cid, move r)
+            ok
+        } else { false }
+    }
+}
+
+pub fn shared_atom_cas_version(w: SharedWorld, cell_id: u64, expected_version: u64, new_val: SharedVal) -> bool {
+    w.imm.with_mutex { mut st =>
+        if st.atoms.remove(cell_id) is .Some(a) {
+            if a.version == expected_version {
+                st.atoms.insert(cell_id, SharedAtomState {
+                    val: new_val
+                    version: a.version + 1u64
+                    meta: a.meta
+                    validator: a.validator
+                    watches: a.watches
+                })
+                true
+            } else {
+                st.atoms.insert(cell_id, move a)
+                false
+            }
+        } else {
+            false
+        }
+    }
+}
+
+pub fn shared_promise_deliver(w: SharedWorld, cell_id: u64, val: SharedVal) -> bool {
+    let delivered = w.imm.with_mutex { mut st =>
+        if st.promises.remove(cell_id) is .Some(p) {
+            if !p.realized {
+                st.promises.insert(cell_id, SharedPromiseState { realized: true, val })
+                true
+            } else {
+                st.promises.insert(cell_id, move p)
+                false
+            }
+        } else {
+            false
+        }
+    }
+    if delivered {
+        w.wait_notify.with { wf => wf.notify_all() }
+    }
+    delivered
+}
+
+pub fn shared_promise_poll(w: SharedWorld, cell_id: u64) -> Option<SharedVal> {
+    w.imm.with_mutex { st =>
+        if st.promises.get_view(cell_id) is .Some(p) {
+            if p.realized { Option.Some(p.val) } else { Option<SharedVal>.None }
+        } else {
+            Option<SharedVal>.None
+        }
+    }
+}
+
+pub fn shared_future_alloc(w: SharedWorld) -> u64 {
+    w.imm.with_mutex { mut st =>
+        let id = st.next_cell_id
+        st.next_cell_id += 1u64
+        st.futures.insert(id, SharedFutureState {
+            done: false
+            cancelled: false
+            is_err: false
+            val: .Imm(jolt.vm.value.VAL_NIL)
+            err: .Imm(jolt.vm.value.VAL_NIL)
+        })
+        id
+    }
+}
+
+pub fn shared_future_complete(w: SharedWorld, cell_id: u64, is_err: bool, val_or_err: SharedVal) {
+    w.imm.with_mutex { mut st =>
+        if st.futures.remove(cell_id) is .Some(f) {
+            if !f.done && !f.cancelled {
+                st.futures.insert(cell_id, SharedFutureState {
+                    done: true
+                    cancelled: false
+                    is_err
+                    val: if is_err { .Imm(jolt.vm.value.VAL_NIL) } else { val_or_err }
+                    err: if is_err { val_or_err } else { .Imm(jolt.vm.value.VAL_NIL) }
+                })
+            } else {
+                st.futures.insert(cell_id, move f)
+            }
+        }
+    }
+    w.wait_notify.with { wf => wf.notify_all() }
+}
+
+pub fn shared_future_poll(w: SharedWorld, cell_id: u64) -> Option<(bool, bool, SharedVal, SharedVal)> {
+    w.imm.with_mutex { st =>
+        if st.futures.get_view(cell_id) is .Some(f) {
+            if f.done || f.cancelled {
+                let res = (f.cancelled, f.is_err, f.val, f.err)
+                Option.Some(res)
+            } else {
+                Option<(bool, bool, SharedVal, SharedVal)>.None
+            }
+        } else {
+            Option<(bool, bool, SharedVal, SharedVal)>.None
+        }
+    }
+}
+
+pub fn shared_future_cancel(w: SharedWorld, cell_id: u64) -> bool {
+    let ok = w.imm.with_mutex { mut st =>
+        if st.futures.remove(cell_id) is .Some(f) {
+            if !f.done && !f.cancelled {
+                st.futures.insert(cell_id, SharedFutureState {
+                    done: false
+                    cancelled: true
+                    is_err: false
+                    val: f.val
+                    err: f.err
+                })
+                true
+            } else {
+                st.futures.insert(cell_id, move f)
+                false
+            }
+        } else {
+            false
+        }
+    }
+    if ok { w.wait_notify.with { wf => wf.notify_all() } }
+    ok
+}
+
+// These explicit cell APIs are for unregistered futures. Managed handles
+// (including queued cancellations) are reclaimed only by tracing at quiescence.
+priv fn has_future_handle(st: SharedImmState, cid: u64) -> bool {
+    for entry in st.objs {
+        if entry.kind is .FutureRef { cell_id } && cell_id == cid { return true }
+    }
+    false
+}
+
+pub fn shared_future_try_reclaim(w: SharedWorld, cell_id: u64) -> bool {
+    w.imm.with_mutex { mut st =>
+        if has_future_handle(st, cell_id) { return false }
+        let can_reclaim = if st.futures.get_view(cell_id) is .Some(f) {
+            f.done || f.cancelled
+        } else {
+            false
+        }
+        if can_reclaim {
+            let _ = st.futures.remove(cell_id)
+            st.reclaimed_futures += 1u64
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// H10: Bulk-reclaim all completed/cancelled future cells and idle unlocked monitors so
+// repeated pmap/future batches keep SharedImmState bounded.
+pub fn shared_gc_reclaim_completed(w: SharedWorld) -> u64 {
+    w.imm.with_mutex { mut st =>
+        let done_ids: Vec<u64> = []
+        let fks = st.futures.keys_view()
+        for cid in fks {
+            if st.futures.get_view(cid) is .Some(f) {
+                if (f.done || f.cancelled) && !has_future_handle(st, cid) {
+                    done_ids.push(cid)
+                }
+            }
+        }
+        let reclaimed: u64 = 0u64
+        for cid in done_ids {
+            if st.futures.remove(cid) is .Some(_) {
+                st.reclaimed_futures += 1u64
+                reclaimed += 1u64
+            }
+        }
+        // Also reclaim idle (unlocked) monitor entries.
+        let idle_mons: Vec<u64> = []
+        let mks = st.monitors.keys_view()
+        for mk in mks {
+            if st.monitors.get_view(mk) is .Some(m) {
+                if m.owner_tid == 0u64 && m.hold_count == 0u32 {
+                    idle_mons.push(mk)
+                }
+            }
+        }
+        for mk in idle_mons {
+            if st.monitors.remove(mk) is .Some(_) {
+                reclaimed += 1u64
+            }
+        }
+        reclaimed
+    }
+}
+
+// C10: Shared Delay state accessors (for cross-domain delay memoization).
+priv fn shared_lazy_thunk(mut heap: jolt.vm.heap.Heap, oid: u32) -> jolt.vm.value.JVal {
+    jolt.vm.heap.alloc_obj(mut heap, .Closure {
+        proto_id: jolt.vm.eval.SHARED_THUNK_PROTO_ID
+        upvalues: [jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_MC_FORCE), jolt.vm.value.JVal.obj_id(oid)]
+        meta: jolt.vm.value.JVal.nil()
+    })
+}
+
+@derive(Copy)
+pub enum ForceClaim {
+    Run(SharedVal)
+    Wait
+    Recursive
+    Ready(bool, SharedVal)
+}
+
+pub fn claim_force(w: SharedWorld, cid: u64, tid: u64) -> ForceClaim {
+    w.imm.with_mutex { mut st =>
+        let .Some(d) = st.delays.remove(cid) else { return ForceClaim.Recursive }
+        let claim: ForceClaim = if d.realized {
+            .Ready(d.is_err, if d.is_err { d.err } else { d.val })
+        } else if d.owner_tid == 0u64 {
+            d.owner_tid = tid
+            .Run(d.fn_val)
+        } else if d.owner_tid == tid { .Recursive } else { .Wait }
+        st.delays.insert(cid, move d)
+        move claim
+    }
+}
+
+pub fn shared_delay_read(w: SharedWorld, cell_id: u64) -> Option<(bool, bool, SharedVal, SharedVal, SharedVal)> {
+    w.imm.with_mutex { st =>
+        if st.delays.get_view(cell_id) is .Some(d) {
+            Option.Some((d.realized, d.is_err, d.fn_val, d.val, d.err))
+        } else {
+            Option<(bool, bool, SharedVal, SharedVal, SharedVal)>.None
+        }
+    }
+}
+
+pub fn shared_delay_complete(w: SharedWorld, cell_id: u64, is_err: bool, val_or_err: SharedVal) -> bool {
+    let completed = w.imm.with_mutex { mut st =>
+        if st.delays.remove(cell_id) is .Some(d) {
+            if !d.realized {
+                st.delays.insert(cell_id, SharedDelayState {
+                    realized: true
+                    is_err
+                    owner_tid: 0u64
+                    fn_val: .Imm(jolt.vm.value.VAL_NIL)
+                    val: if is_err { .Imm(jolt.vm.value.VAL_NIL) } else { val_or_err }
+                    err: if is_err { val_or_err } else { .Imm(jolt.vm.value.VAL_NIL) }
+                })
+                true
+            } else {
+                st.delays.insert(cell_id, move d)
+                false
+            }
+        } else {
+            false
+        }
+    }
+    if completed {
+        w.wait_notify.with { wf => wf.notify_all() }
+    }
+    completed
+}
+
+pub fn shared_world_reclaim_stats(w: SharedWorld) -> (u64, u64, u64) {
+    w.imm.with_mutex { st =>
+        (st.futures.len(), st.reclaimed_futures, st.large_str_dedup.len())
+    }
+}
+
+// ============================================================================
+// Shared Reentrant Monitor Operations (Cross-Domain `(locking x ...)`)
+// ============================================================================
+
+pub fn shared_monitor_try_enter(w: SharedWorld, canon_key: u64, logical_tid: u64) -> bool {
+    w.imm.with_mutex { mut st =>
+        if st.monitors.remove(canon_key) is .Some(m) {
+            if m.owner_tid == 0u64 || m.owner_tid == logical_tid {
+                st.monitors.insert(canon_key, SharedMonitorState {
+                    owner_tid: logical_tid
+                    hold_count: m.hold_count + 1u32
+                })
+                true
+            } else {
+                st.monitors.insert(canon_key, move m)
+                false
+            }
+        } else {
+            st.monitors.insert(canon_key, SharedMonitorState {
+                owner_tid: logical_tid
+                hold_count: 1u32
+            })
+            true
+        }
+    }
+}
+
+pub fn shared_monitor_exit(w: SharedWorld, canon_key: u64, logical_tid: u64) -> bool {
+    let exited = w.imm.with_mutex { mut st =>
+        if st.monitors.remove(canon_key) is .Some(m) {
+            if m.owner_tid != logical_tid || m.hold_count == 0u32 {
+                st.monitors.insert(canon_key, move m)
+                false
+            } else if m.hold_count > 1u32 {
+                st.monitors.insert(canon_key, SharedMonitorState {
+                    owner_tid: logical_tid
+                    hold_count: m.hold_count - 1u32
+                })
+                true
+            } else {
+                // The entry was removed above. No owner remains at depth zero.
+                true
+            }
+        } else {
+            false
+        }
+    }
+    if exited { w.monitor_notify.with { wf => wf.notify_all() } }
+    exited
+}
+
+// ============================================================================
+// Shared MVCC STM Operations (`dosync`, `ref-set`, `alter`, `commute`, `ensure`)
+// ============================================================================
+
+pub enum StmSnapshotResult {
+    Value(SharedVal)
+    Evicted
+    NotFound
+}
+
+pub fn stm_begin_txn(w: SharedWorld) -> (u64, u64) {
+    let tid = w.next_txn_id.with { a => a.fetch_add(1u64, .AcqRel) }
+    let read_point = w.txn_clock.with { a => a.load(.Acquire) }
+    (tid, read_point)
+}
+
+// Atomically advances shared STM clock and txn ID floor when transitioning lazily
+// from single-threaded mode (`multicore_active == false`) to multi-core mode (C14).
+pub fn stm_sync_clock_floor(w: SharedWorld, min_clock: u64, min_txn_id: u64) {
+    w.imm.with_mutex { _st =>
+        let cur_clk = w.txn_clock.with { a => a.load(.Acquire) }
+        if min_clock > cur_clk {
+            w.txn_clock.with { a => a.store(min_clock, .Release) }
+        }
+        let cur_tid = w.next_txn_id.with { a => a.load(.Acquire) }
+        if min_txn_id > cur_tid {
+            w.next_txn_id.with { a => a.store(min_txn_id, .Release) }
+        }
+    }
+}
+
+pub fn stm_ref_read_snapshot(w: SharedWorld, cell_id: u64, read_point: u64) -> StmSnapshotResult {
+    w.imm.with_mutex { st =>
+        if st.refs.get_view(cell_id) is .Some(r) {
+            // Find newest committed entry with commit_point <= read_point (MVCC snapshot isolation!).
+            let idx = r.history.len()
+            while idx > 0 {
+                idx -= 1
+                if r.history[idx].0 <= read_point {
+                    return .Value(r.history[idx].1)
+                }
+            }
+            // No history entry <= read_point remains: version was evicted! Caller MUST abort & retry (C13).
+            if !r.history.is_empty() { .Evicted } else { .NotFound }
+        } else {
+            .NotFound
+        }
+    }
+}
+
+pub fn stm_ref_read_latest(w: SharedWorld, cell_id: u64) -> Option<SharedVal> {
+    w.imm.with_mutex { st =>
+        if st.refs.get_view(cell_id) is .Some(r) {
+            if !r.history.is_empty() { Option.Some(r.history[r.history.len() - 1].1) } else { Option<SharedVal>.None }
+        } else {
+            Option<SharedVal>.None
+        }
+    }
+}
+
+pub fn stm_ref_read_latest_with_cp(w: SharedWorld, cell_id: u64) -> Option<(u64, SharedVal)> {
+    w.imm.with_mutex { st =>
+        if st.refs.get_view(cell_id) is .Some(r) {
+            if !r.history.is_empty() {
+                let last = r.history[r.history.len() - 1]
+                Option.Some((last.0, last.1))
+            } else {
+                Option<(u64, SharedVal)>.None
+            }
+        } else {
+            Option<(u64, SharedVal)>.None
+        }
+    }
+}
+
+pub fn shared_ref_get_parts(w: SharedWorld, cell_id: u64) -> Option<(u64, SharedVal, SharedVal, SharedVal)> {
+    w.imm.with_mutex { st =>
+        if st.refs.get_view(cell_id) is .Some(r) {
+            let (cp, latest) = if !r.history.is_empty() {
+                let last = r.history[r.history.len() - 1]
+                (last.0, last.1)
+            } else {
+                (0u64, SharedVal.Imm(jolt.vm.value.VAL_NIL))
+            }
+            Option.Some((cp, latest, r.validator, r.watches))
+        } else {
+            Option<(u64, SharedVal, SharedVal, SharedVal)>.None
+        }
+    }
+}
+
+pub fn stm_advance_clock(w: SharedWorld) -> u64 {
+    w.imm.with_mutex { _st =>
+        let cp = w.txn_clock.with { a => a.load(.Acquire) } + 1u64
+        w.txn_clock.with { a => a.store(cp, .Release) }
+        cp
+    }
+}
+
+// Atomic multi-ref MVCC commit with `commute` replay support & watch info (C13 + H3).
+// - `ensure_ids` and `writes` require latest commit_point <= `read_point`.
+// - `commute_writes` (`(cell_id, expected_latest_cp, new_val)`) require latest commit_point == `expected_latest_cp`
+//   (so commuted-only refs do NOT conflict with earlier commits before replay, yet never lose concurrent updates!).
+// Returns `.Some((cp, committed_info))` where `committed_info` has `(cell_id, old_val, watches)` for each
+// committed write followed by each committed commute_write, or `.None` on conflict.
+pub fn stm_try_commit_ex(
+    w: SharedWorld,
+    read_point: u64,
+    ensure_ids: [u64],
+    writes: [(u64, SharedVal)],
+    commute_writes: [(u64, u64, SharedVal)]
+) -> Option<(u64, Vec<(u64, SharedVal, SharedVal)>)> {
+    w.imm.with_mutex { mut st =>
+        // 1. Validate all ensured & written refs have no commit newer than `read_point`.
+        for eid in ensure_ids {
+            if st.refs.get_view(eid) is .Some(r) {
+                if !r.history.is_empty() && r.history[r.history.len() - 1].0 > read_point {
+                    return Option<(u64, Vec<(u64, SharedVal, SharedVal)>)>.None
+                }
+            }
+        }
+        for pair in writes {
+            if st.refs.get_view(pair.0) is .Some(r) {
+                if !r.history.is_empty() && r.history[r.history.len() - 1].0 > read_point {
+                    return Option<(u64, Vec<(u64, SharedVal, SharedVal)>)>.None
+                }
+            }
+        }
+        // 2. Validate all commuted-only refs still match their replay base commit point.
+        for cw in commute_writes {
+            if st.refs.get_view(cw.0) is .Some(r) {
+                let latest_cp = if !r.history.is_empty() { r.history[r.history.len() - 1].0 } else { 0u64 }
+                if latest_cp != cw.1 {
+                    return Option<(u64, Vec<(u64, SharedVal, SharedVal)>)>.None
+                }
+            }
+        }
+        // 3. Allocate `cp` under `w.imm`, commit all writes & commutes atomically at `cp`, then publish `txn_clock`.
+        let cp = w.txn_clock.with { a => a.load(.Acquire) } + 1u64
+        let info: Vec<(u64, SharedVal, SharedVal)> = Vec.with_capacity(writes.len() + commute_writes.len())
+        for pair in writes {
+            if st.refs.remove(pair.0) is .Some(r) {
+                let old_sv = if !r.history.is_empty() { r.history[r.history.len() - 1].1 } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+                let w_sv = r.watches
+                r.history.push((cp, pair.1))
+                if r.history.len() > 64 {
+                    let trimmed: Vec<(u64, SharedVal)> = Vec.with_capacity(64)
+                    let start = r.history.len() - 64
+                    for i in start..r.history.len() {
+                        trimmed.push(r.history[i])
+                    }
+                    r.history = move trimmed
+                }
+                st.refs.insert(pair.0, move r)
+                info.push((pair.0, old_sv, w_sv))
+            }
+        }
+        for cw in commute_writes {
+            if st.refs.remove(cw.0) is .Some(r) {
+                let old_sv = if !r.history.is_empty() { r.history[r.history.len() - 1].1 } else { SharedVal.Imm(jolt.vm.value.VAL_NIL) }
+                let w_sv = r.watches
+                r.history.push((cp, cw.2))
+                if r.history.len() > 64 {
+                    let trimmed: Vec<(u64, SharedVal)> = Vec.with_capacity(64)
+                    let start = r.history.len() - 64
+                    for i in start..r.history.len() {
+                        trimmed.push(r.history[i])
+                    }
+                    r.history = move trimmed
+                }
+                st.refs.insert(cw.0, move r)
+                info.push((cw.0, old_sv, w_sv))
+            }
+        }
+        w.txn_clock.with { a => a.store(cp, .Release) }
+        Option.Some((cp, move info))
+    }
+}
+
+pub fn stm_try_commit(
+    w: SharedWorld,
+    read_point: u64,
+    ensure_ids: [u64],
+    writes: [(u64, SharedVal)]
+) -> bool {
+    let empty_commutes: [(u64, u64, SharedVal)] = []
+    stm_try_commit_ex(w, read_point, ensure_ids, writes, empty_commutes).is_some()
+}
+
+// ============================================================================
+// Versioned Shared Code & Var Synchronization (Delta Sync, Astra H5 / C12 / C17!)
+// ============================================================================
+
+priv fn clone_opt_str(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => .Some(v.clone())
+        .None => .None
+    }
+}
+
+priv fn clone_proto_impls_shared(src: [(u32, Vec<SharedVal>)]) -> Vec<(u32, Vec<SharedVal>)> {
+    let out: Vec<(u32, Vec<SharedVal>)> = Vec.with_capacity(src.len())
+    for pair in src {
+        let fc: Vec<SharedVal> = Vec.with_capacity(pair.1.len())
+        Vec.append_copy(mut fc, pair.1)
+        out.push((pair.0, move fc))
+    }
+    move out
+}
+
+priv fn export_type_proto_impls(
+    mut heap: jolt.vm.heap.Heap,
+    w: SharedWorld,
+    proto_impls: Map<u32, Vec<jolt.vm.value.JVal>>,
+    ref_type_id: u32
+) -> Vec<(u32, Vec<SharedVal>)> {
+    let raw: Vec<(u32, Vec<jolt.vm.value.JVal>)> = []
+    let pks = proto_impls.keys_view()
+    for pid in pks {
+        if proto_impls.get_view(pid) is .Some(fns) {
+            let fc: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fns.len())
+            Vec.append_copy(mut fc, fns)
+            raw.push((pid, move fc))
+        }
+    }
+    let out: Vec<(u32, Vec<SharedVal>)> = Vec.with_capacity(raw.len())
+    for pair in raw {
+        out.push((pair.0, export_val_vec(mut heap, w, pair.1, ref_type_id)))
+    }
+    move out
+}
+
+priv fn lookup_local_kw_spelling(heap: jolt.vm.heap.Heap, kw_id: u32) -> (Option<str>, str) {
+    let ku = kw_id.to_u64()
+    if ku < heap.intern.keywords.entries.len() {
+        let e = heap.intern.keywords.entries[ku]
+        (clone_opt_str(e.ns), e.name.clone())
+    } else {
+        (.None, "")
+    }
+}
+
+priv fn lookup_local_sym_spelling(heap: jolt.vm.heap.Heap, sym_id: u32) -> Option<(Option<str>, str)> {
+    if sym_id == jolt.vm.value.NO_ID {
+        return .None
+    }
+    let su = sym_id.to_u64()
+    if su < heap.intern.sym_spellings.entries.len() {
+        let e = heap.intern.sym_spellings.entries[su]
+        .Some((clone_opt_str(e.ns), e.name.clone()))
+    } else {
+        .None
+    }
+}
+
+// A domain may compile local suffixes while another domain publishes.
+// Reserve canonical IDs for the whole suffix (including forward references)
+// before exporting constants. Holes in the inverse map are foreign code.
+pub struct CodeIndex {
+    pub local_to_shared: Vec<u32>
+    pub shared_to_local: Vec<u32>
+    pub installed: u64
+}
+
+pub struct CodeIds {
+    pub installed_epoch: u64
+    pub protos: CodeIndex
+    pub get_var: CodeIndex
+    pub call_direct: CodeIndex
+    pub get_keyword: CodeIndex
+    pub get_field: CodeIndex
+    pub protocol_call: CodeIndex
+    pub invoke_method: CodeIndex
+}
+
+pub fn CodeIds.new() -> CodeIds {
+    CodeIds {
+        installed_epoch: 0u64
+        protos: CodeIndex { local_to_shared: [], shared_to_local: [], installed: 0u64 }
+        get_var: CodeIndex { local_to_shared: [], shared_to_local: [], installed: 0u64 }
+        call_direct: CodeIndex { local_to_shared: [], shared_to_local: [], installed: 0u64 }
+        get_keyword: CodeIndex { local_to_shared: [], shared_to_local: [], installed: 0u64 }
+        get_field: CodeIndex { local_to_shared: [], shared_to_local: [], installed: 0u64 }
+        protocol_call: CodeIndex { local_to_shared: [], shared_to_local: [], installed: 0u64 }
+        invoke_method: CodeIndex { local_to_shared: [], shared_to_local: [], installed: 0u64 }
+    }
+}
+
+priv fn translated(ids: CodeIndex, id: u32, exporting: bool) -> u32 {
+    let i = id.to_u64()
+    if exporting {
+        if i < ids.local_to_shared.len() { return ids.local_to_shared[i] }
+    } else if i < ids.shared_to_local.len() { return ids.shared_to_local[i] }
+    id
+}
+
+priv fn bind_prefix(mut ids: CodeIndex, count: u64) {
+    if !ids.shared_to_local.is_empty() { return }
+    for i in 0..count {
+        ids.local_to_shared.push(i.to_u32())
+        ids.shared_to_local.push(i.to_u32())
+    }
+    ids.installed = count
+}
+
+priv fn reserve_ids(mut ids: CodeIndex, local_count: u64, shared_count: u64) -> u64 {
+    let first = ids.local_to_shared.len()
+    if local_count <= first { return first }
+    if ids.shared_to_local.len() < shared_count {
+        ids.shared_to_local.reserve(shared_count - ids.shared_to_local.len())
+        while ids.shared_to_local.len() < shared_count { ids.shared_to_local.push(jolt.vm.value.NO_ID) }
+    }
+    for i in first..local_count {
+        ids.local_to_shared.push(ids.shared_to_local.len().to_u32())
+        ids.shared_to_local.push(i.to_u32())
+    }
+    first
+}
+
+priv fn import_index(mut ids: CodeIndex, i: u64) -> bool {
+    ids.installed = i + 1u64
+    if i < ids.shared_to_local.len() {
+        if ids.shared_to_local[i] != jolt.vm.value.NO_ID { return false }
+        ids.shared_to_local[i] = ids.local_to_shared.len().to_u32()
+    } else {
+        ids.shared_to_local.push(ids.local_to_shared.len().to_u32())
+    }
+    ids.local_to_shared.push(i.to_u32())
+    true
+}
+
+priv fn relocate_operands(mut code: Vec<u32>, ids: CodeIds, exporting: bool) {
+    let pc = 0u64
+    while pc < code.len() {
+        let word = code[pc]
+        let wide = jolt.vm.bytecode.dec_op(word) == jolt.vm.bytecode.OP_WIDE_REG
+        let op = if wide { jolt.vm.bytecode.dec_a(word) } else { jolt.vm.bytecode.dec_op(word) }
+        let bx = if wide { code[pc + 2] } else { jolt.vm.bytecode.dec_bx(word).to_u32() }
+        let b = if wide { jolt.vm.bytecode.dec_u16_lo(code[pc + 1]).to_u32() } else { jolt.vm.bytecode.dec_b(word).to_u32() }
+        let c = if wide { bx } else { jolt.vm.bytecode.dec_c(word).to_u32() }
+        let mapped = match op {
+            jolt.vm.bytecode.OP_MAKE_CLOSURE => translated(ids.protos, bx, exporting)
+            jolt.vm.bytecode.OP_GET_VAR_IC => translated(ids.get_var, bx, exporting)
+            jolt.vm.bytecode.OP_CALL_DIRECT_IC => translated(ids.call_direct, b, exporting)
+            jolt.vm.bytecode.OP_PROTOCOL_CALL_IC => translated(ids.protocol_call, b, exporting)
+            jolt.vm.bytecode.OP_INVOKE_METHOD_IC => translated(ids.invoke_method, b, exporting)
+            jolt.vm.bytecode.OP_GET_KEYWORD_IC => translated(ids.get_keyword, c, exporting)
+            jolt.vm.bytecode.OP_GET_FIELD_IC | jolt.vm.bytecode.OP_SET_FIELD_IC => translated(ids.get_field, c, exporting)
+            _ => jolt.vm.value.NO_ID
+        }
+        if mapped != jolt.vm.value.NO_ID {
+            let is_b = op == jolt.vm.bytecode.OP_CALL_DIRECT_IC || op == jolt.vm.bytecode.OP_PROTOCOL_CALL_IC || op == jolt.vm.bytecode.OP_INVOKE_METHOD_IC
+            if wide {
+                if is_b { code[pc + 1] = (code[pc + 1] & 0xffff_0000u32) | mapped }
+                else { code[pc + 2] = mapped }
+            } else if is_b {
+                assert mapped <= 255u32
+                code[pc] = (word & 0xffff_00ffu32) | (mapped << 8u32)
+            } else if op == jolt.vm.bytecode.OP_MAKE_CLOSURE || op == jolt.vm.bytecode.OP_GET_VAR_IC {
+                assert mapped <= 65535u32
+                code[pc] = (word & 0xffff_0000u32) | mapped
+            } else {
+                assert mapped <= 255u32
+                code[pc] = (word & 0xffff_ff00u32) | mapped
+            }
+        }
+        pc += jolt.vm.bytecode.instr_word_len(word).to_u64()
+    }
+}
+
+// Worker boot installs the same built-in runtime as the submitting domain.
+pub fn bind_worker_runtime(mut vm: jolt.vm.eval.Vm) {
+    bind_prefix(mut vm.heap.code_ids.protos, vm.protos.len())
+    bind_prefix(mut vm.heap.code_ids.get_var, vm.ics.get_var.len())
+    bind_prefix(mut vm.heap.code_ids.call_direct, vm.ics.call_direct.len())
+    bind_prefix(mut vm.heap.code_ids.get_keyword, vm.ics.get_keyword.len())
+    bind_prefix(mut vm.heap.code_ids.get_field, vm.ics.get_field.len())
+    bind_prefix(mut vm.heap.code_ids.protocol_call, vm.ics.protocol_call.len())
+    bind_prefix(mut vm.heap.code_ids.invoke_method, vm.ics.invoke_method.len())
+}
+
+priv fn update_shared_mm_imm(w: SharedWorld, sid: u64, mt: SharedVal, pt: SharedVal, ver: u64) {
+    w.imm.with_mutex { mut st =>
+        if sid < st.objs.len() {
+            let should_upd = match st.objs[sid].kind {
+                .Multimethod { version, .. } => ver > version
+                _ => false
+            }
+            if should_upd {
+                let old = std.mem.replace(mut st.objs[sid].kind, .Inflating)
+                st.objs[sid].kind = match move old {
+                    .Multimethod { name, dispatch_fn, default_val, hierarchy_var, .. } => .Multimethod {
+                        name: move name
+                        dispatch_fn
+                        default_val
+                        hierarchy_var
+                        method_table: mt
+                        prefer_table: pt
+                        version: ver
+                    }
+                    other => move other
+                }
+            }
+        }
+    }
+}
+
+pub fn publish_vm_code_delta(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id: u32, future_type_id: u32, w: SharedWorld) -> u64 {
+    loop {
+        let claimed = w.code.with_mutex { mut c =>
+            if c.publishing { false } else { c.publishing = true; true }
+        }
+        if claimed { break }
+        let _ = w.wait_notify.with { wf => wf.wait_timeout(100_000u64) }
+    }
+    let ep = publish_serial(mut vm, ref_type_id, agent_type_id, future_type_id, w)
+    vm.heap.published_vars = vm.env.vars.len()
+    vm.heap.published_mm_ver = vm.env.multimethod_version
+    vm.heap.published_proto_ver = vm.env.protocol_version
+    w.code.with_mutex { mut c => c.publishing = false }
+    ep
+}
+
+priv fn publish_serial(mut vm: jolt.vm.eval.Vm, ref_type_id: u32, agent_type_id: u32, future_type_id: u32, w: SharedWorld) -> u64 {
+    // C17: Read ALL baselines coherently in ONE single `w.code` lock acquisition!
+    let (
+        cur_proto_len,
+        cur_kw_len,
+        cur_sym_len,
+        cur_hfn_len,
+        cur_ns_len,
+        cur_type_len,
+        cur_protocol_ver,
+        cur_protocol_versions,
+        cur_ic_gv,
+        cur_ic_cd,
+        cur_ic_kw,
+        cur_ic_gf,
+        cur_ic_pc,
+        cur_ic_im,
+        cur_var_versions,
+        cur_mm_versions
+    ) = w.code.with_mutex { c =>
+        let vs: Vec<u64> = Vec.with_capacity(c.vars.len())
+        for v in c.vars { vs.push(v.root_version) }
+        let pvs: Vec<u64> = Vec.with_capacity(c.protocols.len())
+        for p in c.protocols { pvs.push(p.version) }
+        let mmvs: Map<u64, u64> = Map.new()
+        for sid in c.multimethods.keys_view() {
+            if c.multimethods.get_view(sid) is .Some(ms) {
+                mmvs.insert(sid, ms.version)
+            }
+        }
+        (
+            c.protos.len(),
+            c.keywords.len(),
+            c.sym_spellings.len(),
+            c.host_fns.len(),
+            c.namespaces.len(),
+            c.types.len(),
+            c.protocol_version,
+            move pvs,
+            c.ic_get_var.len(),
+            c.ic_call_direct.len(),
+            c.ic_get_keyword.len(),
+            c.ic_get_field.len(),
+            c.ic_protocol_call.len(),
+            c.ic_invoke_method.len(),
+            move vs,
+            move mmvs
+        )
+    }
+
+    if cur_proto_len > 0u64 && vm.heap.code_ids.protos.local_to_shared.is_empty() {
+        bind_prefix(mut vm.heap.code_ids.protos, std.num.min(cur_proto_len, jolt.vm.eval.SHARED_THUNK_PROTO_ID.to_u64() + 1u64))
+        if vm.protos.len() == vm.heap.code_ids.protos.local_to_shared.len() {
+            bind_prefix(mut vm.heap.code_ids.get_keyword, std.num.min(cur_ic_kw, vm.ics.get_keyword.len()))
+        }
+    }
+    let first_proto = reserve_ids(mut vm.heap.code_ids.protos, vm.protos.len(), cur_proto_len)
+    let first_gv = reserve_ids(mut vm.heap.code_ids.get_var, vm.ics.get_var.len(), cur_ic_gv)
+    let first_cd = reserve_ids(mut vm.heap.code_ids.call_direct, vm.ics.call_direct.len(), cur_ic_cd)
+    let first_kw = reserve_ids(mut vm.heap.code_ids.get_keyword, vm.ics.get_keyword.len(), cur_ic_kw)
+    let first_gf = reserve_ids(mut vm.heap.code_ids.get_field, vm.ics.get_field.len(), cur_ic_gf)
+    let first_pc = reserve_ids(mut vm.heap.code_ids.protocol_call, vm.ics.protocol_call.len(), cur_ic_pc)
+    let first_im = reserve_ids(mut vm.heap.code_ids.invoke_method, vm.ics.invoke_method.len(), cur_ic_im)
+
+    let new_protos: Vec<SharedFnProto> = []
+    let pi = first_proto
+    while pi < vm.protos.len() {
+        let p = vm.protos[pi]
+        let arities: Vec<jolt.vm.bytecode.FnArity> = Vec.with_capacity(p.arities.len())
+        Vec.append_copy(mut arities, p.arities)
+        let code: Vec<u32> = Vec.with_capacity(p.code.len())
+        Vec.append_copy(mut code, p.code)
+        relocate_operands(mut code, vm.heap.code_ids, true)
+        let consts_local: Vec<jolt.vm.value.JVal> = Vec.with_capacity(p.consts.len())
+        Vec.append_copy(mut consts_local, p.consts)
+        let upvalues: Vec<jolt.vm.bytecode.UpvalueSpec> = Vec.with_capacity(p.upvalues.len())
+        Vec.append_copy(mut upvalues, p.upvalues)
+        let line_table: Vec<u32> = Vec.with_capacity(p.line_table.len())
+        Vec.append_copy(mut line_table, p.line_table)
+        let sw_count = p.switches.len()
+        let h_count = p.handlers.len()
+        let pname = p.name.clone()
+        let pns = p.ns_name.clone()
+        let pid = translated(vm.heap.code_ids.protos, p.id, true)
+        let max_regs = p.max_regs
+
+        let consts_shared = export_val_vec(mut vm.heap, w, consts_local, ref_type_id)
+        let switches: Vec<SharedSwitchEntry> = Vec.with_capacity(sw_count)
+        for si in 0..sw_count {
+            let dpc = vm.protos[pi].switches[si].default_pc
+            let dense = vm.protos[pi].switches[si].is_int_dense
+            let mint = vm.protos[pi].switches[si].min_int
+            let dt: Vec<u32> = Vec.with_capacity(vm.protos[pi].switches[si].dense_targets.len())
+            Vec.append_copy(mut dt, vm.protos[pi].switches[si].dense_targets)
+            let ks_l: Vec<jolt.vm.value.JVal> = Vec.with_capacity(vm.protos[pi].switches[si].keys.len())
+            Vec.append_copy(mut ks_l, vm.protos[pi].switches[si].keys)
+            let tg: Vec<u32> = Vec.with_capacity(vm.protos[pi].switches[si].targets.len())
+            Vec.append_copy(mut tg, vm.protos[pi].switches[si].targets)
+            switches.push(SharedSwitchEntry {
+                default_pc: dpc
+                is_int_dense: dense
+                min_int: mint
+                dense_targets: move dt
+                keys: export_val_vec(mut vm.heap, w, ks_l, ref_type_id)
+                targets: move tg
+            })
+        }
+        let handlers: Vec<SharedHandlerSpec> = Vec.with_capacity(h_count)
+        for hi in 0..h_count {
+            let h = vm.protos[pi].handlers[hi]
+            handlers.push(SharedHandlerSpec {
+                catch_class: export_jval(mut vm.heap, w, h.catch_class, ref_type_id)
+                catch_pc: h.catch_pc
+                finally_pc: h.finally_pc
+                exc_reg: h.exc_reg
+                has_catch: h.has_catch
+                has_finally: h.has_finally
+            })
+        }
+        new_protos.push(SharedFnProto {
+            id: pid
+            name: move pname
+            ns_name: move pns
+            arities: move arities
+            max_regs
+            code: move code
+            consts: move consts_shared
+            upvalues: move upvalues
+            switches: move switches
+            handlers: move handlers
+            line_table: move line_table
+        })
+        pi += 1u64
+    }
+
+    // Export newly interned keywords, symbol spellings, host_fns, namespaces, types + proto_impls.
+    let new_kws: Vec<(Option<str>, str)> = []
+    let ki = cur_kw_len
+    while ki < vm.heap.intern.keywords.entries.len() {
+        let e = vm.heap.intern.keywords.entries[ki]
+        new_kws.push((clone_opt_str(e.ns), e.name.clone()))
+        ki += 1u64
+    }
+    let new_syms: Vec<(Option<str>, str)> = []
+    let syi = cur_sym_len
+    while syi < vm.heap.intern.sym_spellings.entries.len() {
+        let e = vm.heap.intern.sym_spellings.entries[syi]
+        new_syms.push((clone_opt_str(e.ns), e.name.clone()))
+        syi += 1u64
+    }
+    let new_hfns: Vec<(u32, str, bool)> = []
+    let hfi = cur_hfn_len
+    while hfi < vm.host_fns.len() {
+        let e = vm.host_fns[hfi]
+        new_hfns.push((e.id, e.name.clone(), e.builtin))
+        hfi += 1u64
+    }
+    let new_nss: Vec<SharedNsSnap> = []
+    let nsi = cur_ns_len
+    while nsi < vm.env.namespaces.len() {
+        let ns_o = vm.env.namespaces[nsi]
+        let maps: Vec<(str, u32)> = []
+        let mks = ns_o.mappings.keys_view()
+        for k in mks {
+            if ns_o.mappings.get_view(k) is .Some(v) { maps.push((k.clone(), v.to_owned())) }
+        }
+        let als: Vec<(str, u32)> = []
+        let aks = ns_o.aliases.keys_view()
+        for k in aks {
+            if ns_o.aliases.get_view(k) is .Some(v) { als.push((k.clone(), v.to_owned())) }
+        }
+        let imps: Vec<(str, u32)> = []
+        let iks = ns_o.imports.keys_view()
+        for k in iks {
+            if ns_o.imports.get_view(k) is .Some(v) { imps.push((k.clone(), v.to_owned())) }
+        }
+        let refs: Vec<(str, u32)> = []
+        let rks = ns_o.refers.keys_view()
+        for k in rks {
+            if ns_o.refers.get_view(k) is .Some(v) { refs.push((k.clone(), v.to_owned())) }
+        }
+        new_nss.push(SharedNsSnap {
+            id: ns_o.id
+            name: ns_o.name.clone()
+            mappings: move maps
+            aliases: move als
+            imports: move imps
+            refers: move refs
+        })
+        nsi += 1u64
+    }
+
+    let vm_protocol_ver = vm.env.protocol_version
+    let new_types: Vec<SharedTypeSnap> = []
+    let ti = cur_type_len
+    while ti < vm.env.types.len() {
+        let td = vm.env.types[ti]
+        let fs: Vec<str> = []
+        for f in td.fields { fs.push(f.clone()) }
+        let fkws: Vec<u32> = Vec.with_capacity(td.field_kw_ids.len())
+        Vec.append_copy(mut fkws, td.field_kw_ids)
+        let mfs: Vec<bool> = Vec.with_capacity(td.mutable_fields.len())
+        Vec.append_copy(mut mfs, td.mutable_fields)
+        let td_id = td.id
+        let td_name = td.name.clone()
+        let td_ns = td.ns_name.clone()
+        let td_rec = td.is_record
+        let td_cls = td.class_id
+        // C17: Export TypeDef.proto_impls!
+        let pimpls = export_type_proto_impls(mut vm.heap, w, vm.env.types[ti].proto_impls, ref_type_id)
+        new_types.push(SharedTypeSnap {
+            id: td_id
+            name: move td_name
+            ns_name: move td_ns
+            is_record: td_rec
+            fields: move fs
+            field_kw_ids: move fkws
+            mutable_fields: move mfs
+            class_id: td_cls
+            proto_impls: move pimpls
+        })
+        ti += 1u64
+    }
+
+    // C17: Also export updated proto_impls for existing TypeDefs when protocol_version advanced!
+    let updated_type_proto_impls: Vec<(u32, Vec<(u32, Vec<SharedVal>)>)> = []
+    if vm_protocol_ver > cur_protocol_ver {
+        let existing_limit = if cur_type_len < vm.env.types.len() { cur_type_len } else { vm.env.types.len() }
+        for eti in 0..existing_limit {
+            if !vm.env.types[eti].proto_impls.is_empty() {
+                let pimpls = export_type_proto_impls(mut vm.heap, w, vm.env.types[eti].proto_impls, ref_type_id)
+                updated_type_proto_impls.push((vm.env.types[eti].id, move pimpls))
+            }
+        }
+    }
+
+    // C17: Export new or updated vm.env.protocols so OP_PROTOCOL_CALL_IC works on worker domains!
+    let updated_protocols: Vec<SharedProtocolSnap> = []
+    for pri in 0..vm.env.protocols.len() {
+        let pou = vm.env.protocols[pri].to_u64()
+        if pou < vm.heap.objs.len() && vm.heap.objs[pou].alive {
+            if vm.heap.objs[pou].obj is .Protocol(pb) {
+                let pver = pb.view().version
+                let needs_p = pri >= cur_protocol_versions.len() || pver > cur_protocol_versions[pri]
+                if needs_p {
+                    let pid = pb.view().id
+                    let pname = pb.view().name.clone()
+                    let pns = pb.view().ns_name.clone()
+                    let mnames: Vec<str> = Vec.with_capacity(pb.view().method_names.len())
+                    for mn in pb.view().method_names { mnames.push(mn.clone()) }
+                    let raw_impls: Vec<(u32, Vec<jolt.vm.value.JVal>)> = []
+                    let iks = pb.view().impls.keys_view()
+                    for tk in iks {
+                        if pb.view().impls.get_view(tk) is .Some(fns) {
+                            let fc: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fns.len())
+                            Vec.append_copy(mut fc, fns)
+                            raw_impls.push((tk, move fc))
+                        }
+                    }
+                    let shared_impls: Vec<(u32, Vec<SharedVal>)> = Vec.with_capacity(raw_impls.len())
+                    for pair in raw_impls {
+                        shared_impls.push((pair.0, export_val_vec(mut vm.heap, w, pair.1, ref_type_id)))
+                    }
+                    updated_protocols.push(SharedProtocolSnap {
+                        id: pid
+                        name: move pname
+                        ns_name: move pns
+                        method_names: move mnames
+                        impls: move shared_impls
+                        version: pver
+                    })
+                }
+            }
+        }
+    }
+
+    // Export new or strictly-newer Vars (C17: NEVER overwrite newer root_version with older!).
+    let updated_vars: Vec<SharedVarSnap> = []
+    for vi in 0..vm.env.vars.len() {
+        let vc_ver = vm.env.vars[vi].root_version
+        let needs_sync = vi >= cur_var_versions.len() || vc_ver > cur_var_versions[vi]
+        if needs_sync {
+            let root_local = vm.env.vars[vi].root
+            let meta_local = vm.env.vars[vi].meta
+            let v_id = vm.env.vars[vi].id
+            let v_ns_id = vm.env.vars[vi].ns_id
+            let v_ns_name = vm.env.vars[vi].ns_name.clone()
+            let v_name = vm.env.vars[vi].name.clone()
+            let v_eb = vm.env.vars[vi].ever_bound
+            let v_dyn = vm.env.vars[vi].is_dynamic
+            let v_mac = vm.env.vars[vi].is_macro
+            let v_priv = vm.env.vars[vi].is_private
+            let v_bnd = vm.env.vars[vi].is_bound
+            let s_root = export_jval(mut vm.heap, w, root_local, ref_type_id)
+            let s_meta = export_jval(mut vm.heap, w, meta_local, ref_type_id)
+            updated_vars.push(SharedVarSnap {
+                id: v_id
+                ns_id: v_ns_id
+                ns_name: move v_ns_name
+                name: move v_name
+                root: s_root
+                root_version: vc_ver
+                ever_bound: v_eb
+                is_dynamic: v_dyn
+                is_macro: v_mac
+                is_private: v_priv
+                is_bound: v_bnd
+                meta: s_meta
+            })
+        }
+    }
+
+    // Propagate Multimethod table/prefer mutations (defmethod/remove-method/prefer-method)
+    // for all shared multimethods whose local version outpaced SharedCodeState.
+    let updated_multimethods: Vec<SharedMultimethodSnap> = []
+    for mmi in 0..vm.env.multimethods.len() {
+        let mm_oid = vm.env.multimethods[mmi]
+        let mu = mm_oid.to_u64()
+        if mu < vm.heap.objs.len() && vm.heap.objs[mu].alive {
+            let gk = jolt.vm.heap.heap_obj_gen_key(mm_oid, vm.heap.objs[mu].gen)
+            if vm.heap.local_to_shared.get_view(gk) is .Some(sid_v) {
+                let sid = sid_v.to_owned()
+                let mm_info: Option<(jolt.vm.value.JVal, jolt.vm.value.JVal, u64)> = match vm.heap.objs[mu].obj {
+                    .Multimethod(mb) => .Some((mb.view().method_table, mb.view().prefer_table, mb.view().version))
+                    _ => .None
+                }
+                if mm_info is .Some((mt_l, pt_l, mver)) {
+                    let shared_v = cur_mm_versions.lookup(sid) ?? 0u64
+                    if mver > shared_v {
+                        let mt_sv = export_jval(mut vm.heap, w, mt_l, ref_type_id)
+                        let pt_sv = export_jval(mut vm.heap, w, pt_l, ref_type_id)
+                        update_shared_mm_imm(w, sid, mt_sv, pt_sv, mver)
+                        updated_multimethods.push(SharedMultimethodSnap {
+                            sid
+                            method_table: mt_sv
+                            prefer_table: pt_sv
+                            version: mver
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Export newly added ICs (C12: translate keyword/symbol IDs to canonical spellings!).
+    let new_ic_gv: Vec<u32> = []
+    let igi = first_gv
+    while igi < vm.ics.get_var.len() { new_ic_gv.push(vm.ics.get_var[igi].var_id); igi += 1u64 }
+    let new_ic_cd: Vec<u32> = []
+    let icdi = first_cd
+    while icdi < vm.ics.call_direct.len() { new_ic_cd.push(vm.ics.call_direct[icdi].var_id); icdi += 1u64 }
+    let new_ic_kw: Vec<(Option<str>, str)> = []
+    let ikwi = first_kw
+    while ikwi < vm.ics.get_keyword.len() {
+        new_ic_kw.push(lookup_local_kw_spelling(vm.heap, vm.ics.get_keyword[ikwi].kw_id))
+        ikwi += 1u64
+    }
+    let new_ic_gf: Vec<Option<(Option<str>, str)>> = []
+    let igfi = first_gf
+    while igfi < vm.ics.get_field.len() {
+        new_ic_gf.push(lookup_local_sym_spelling(vm.heap, vm.ics.get_field[igfi].field_name_id))
+        igfi += 1u64
+    }
+    let new_ic_pc: Vec<(u32, u16)> = []
+    let ipci = first_pc
+    while ipci < vm.ics.protocol_call.len() { new_ic_pc.push((vm.ics.protocol_call[ipci].proto_id, vm.ics.protocol_call[ipci].method_idx)); ipci += 1u64 }
+    let new_ic_im: Vec<(u32, Option<(Option<str>, str)>)> = []
+    let iimi = first_im
+    while iimi < vm.ics.invoke_method.len() {
+        new_ic_im.push((vm.ics.invoke_method[iimi].class_id, lookup_local_sym_spelling(vm.heap, vm.ics.invoke_method[iimi].method_sym)))
+        iimi += 1u64
+    }
+
+    let changed = !new_protos.is_empty() || !new_kws.is_empty() || !new_syms.is_empty()
+        || !new_hfns.is_empty() || !new_nss.is_empty() || !new_types.is_empty()
+        || !updated_type_proto_impls.is_empty() || !updated_protocols.is_empty()
+        || !updated_vars.is_empty() || !updated_multimethods.is_empty()
+        || !new_ic_gv.is_empty() || !new_ic_cd.is_empty() || !new_ic_kw.is_empty()
+        || !new_ic_gf.is_empty() || !new_ic_pc.is_empty() || !new_ic_im.is_empty()
+    if !changed {
+        return w.code_epoch.with { a => a.load(.Acquire) }
+    }
+
+    // C17: Commit coherently under `w.code`: re-check current lengths so concurrent publishers
+    // only append the still-unpublished suffix, guard vars by monotonic root_version, AND store
+    // `w.code_epoch` monotonically INSIDE `w.code.with_mutex` so epoch can NEVER go backward!
+    w.code.with_mutex { mut c =>
+        let did_commit = false
+
+        let skip_p = if c.protos.len() > cur_proto_len { c.protos.len() - cur_proto_len } else { 0u64 }
+        let pi_idx: u64 = 0u64
+        for p in move new_protos {
+            if pi_idx >= skip_p {
+                c.protos.push(move p)
+                did_commit = true
+            }
+            pi_idx += 1u64
+        }
+
+        let skip_k = if c.keywords.len() > cur_kw_len { c.keywords.len() - cur_kw_len } else { 0u64 }
+        let ki_idx: u64 = 0u64
+        for kw in move new_kws {
+            if ki_idx >= skip_k {
+                c.keywords.push(move kw)
+                did_commit = true
+            }
+            ki_idx += 1u64
+        }
+
+        let skip_sy = if c.sym_spellings.len() > cur_sym_len { c.sym_spellings.len() - cur_sym_len } else { 0u64 }
+        let sy_idx: u64 = 0u64
+        for sy in move new_syms {
+            if sy_idx >= skip_sy {
+                c.sym_spellings.push(move sy)
+                did_commit = true
+            }
+            sy_idx += 1u64
+        }
+
+        let skip_hf = if c.host_fns.len() > cur_hfn_len { c.host_fns.len() - cur_hfn_len } else { 0u64 }
+        let hf_idx: u64 = 0u64
+        for hf in move new_hfns {
+            if hf_idx >= skip_hf {
+                c.host_fns.push(move hf)
+                did_commit = true
+            }
+            hf_idx += 1u64
+        }
+
+        let skip_ns = if c.namespaces.len() > cur_ns_len { c.namespaces.len() - cur_ns_len } else { 0u64 }
+        let ns_idx: u64 = 0u64
+        for ns in move new_nss {
+            if ns_idx >= skip_ns {
+                c.namespaces.push(move ns)
+                did_commit = true
+            }
+            ns_idx += 1u64
+        }
+
+        let skip_t = if c.types.len() > cur_type_len { c.types.len() - cur_type_len } else { 0u64 }
+        let t_idx: u64 = 0u64
+        for td in move new_types {
+            if t_idx >= skip_t {
+                c.types.push(move td)
+                did_commit = true
+            } else if vm_protocol_ver > c.protocol_version && !td.proto_impls.is_empty() && td.id.to_u64() < c.types.len() {
+                c.types[td.id.to_u64()].proto_impls = move td.proto_impls
+                did_commit = true
+            }
+            t_idx += 1u64
+        }
+
+        if vm_protocol_ver > c.protocol_version {
+            for upd in move updated_type_proto_impls {
+                let tidx = upd.0.to_u64()
+                if tidx < c.types.len() {
+                    c.types[tidx].proto_impls = move upd.1
+                    did_commit = true
+                }
+            }
+            c.protocol_version = vm_protocol_ver
+            did_commit = true
+        }
+
+        for sp in move updated_protocols {
+            let pidx = sp.id.to_u64()
+            while c.protocols.len() <= pidx {
+                let pad_id = c.protocols.len().to_u32()
+                c.protocols.push(SharedProtocolSnap {
+                    id: pad_id, name: "", ns_name: "", method_names: [], impls: [], version: 0u64
+                })
+            }
+            if sp.version > c.protocols[pidx].version {
+                c.protocols[pidx] = move sp
+                did_commit = true
+            }
+        }
+
+        let skip_gv = if c.ic_get_var.len() > cur_ic_gv { c.ic_get_var.len() - cur_ic_gv } else { 0u64 }
+        let gv_idx: u64 = 0u64
+        for x in move new_ic_gv {
+            if gv_idx >= skip_gv { c.ic_get_var.push(x); did_commit = true }
+            gv_idx += 1u64
+        }
+
+        let skip_cd = if c.ic_call_direct.len() > cur_ic_cd { c.ic_call_direct.len() - cur_ic_cd } else { 0u64 }
+        let cd_idx: u64 = 0u64
+        for x in move new_ic_cd {
+            if cd_idx >= skip_cd { c.ic_call_direct.push(x); did_commit = true }
+            cd_idx += 1u64
+        }
+
+        let skip_kw = if c.ic_get_keyword.len() > cur_ic_kw { c.ic_get_keyword.len() - cur_ic_kw } else { 0u64 }
+        let ikw_idx: u64 = 0u64
+        for x in move new_ic_kw {
+            if ikw_idx >= skip_kw { c.ic_get_keyword.push(move x); did_commit = true }
+            ikw_idx += 1u64
+        }
+
+        let skip_gf = if c.ic_get_field.len() > cur_ic_gf { c.ic_get_field.len() - cur_ic_gf } else { 0u64 }
+        let igf_idx: u64 = 0u64
+        for x in move new_ic_gf {
+            if igf_idx >= skip_gf { c.ic_get_field.push(move x); did_commit = true }
+            igf_idx += 1u64
+        }
+
+        let skip_pc = if c.ic_protocol_call.len() > cur_ic_pc { c.ic_protocol_call.len() - cur_ic_pc } else { 0u64 }
+        let ipc_idx: u64 = 0u64
+        for x in move new_ic_pc {
+            if ipc_idx >= skip_pc { c.ic_protocol_call.push(x); did_commit = true }
+            ipc_idx += 1u64
+        }
+
+        let skip_im = if c.ic_invoke_method.len() > cur_ic_im { c.ic_invoke_method.len() - cur_ic_im } else { 0u64 }
+        let iim_idx: u64 = 0u64
+        for x in move new_ic_im {
+            if iim_idx >= skip_im { c.ic_invoke_method.push(move x); did_commit = true }
+            iim_idx += 1u64
+        }
+
+        for uv in move updated_vars {
+            let idx = uv.id.to_u64()
+            let was_new = idx >= c.vars.len()
+            while c.vars.len() <= idx {
+                let pad_id = c.vars.len().to_u32()
+                c.vars.push(SharedVarSnap {
+                    id: pad_id, ns_id: 0u32, ns_name: "", name: "",
+                    root: .Imm(jolt.vm.value.JVal.unbound().word),
+                    root_version: 0u64, ever_bound: false, is_dynamic: false,
+                    is_macro: false, is_private: false, is_bound: false,
+                    meta: .Imm(jolt.vm.value.VAL_NIL)
+                })
+            }
+            if was_new || uv.root_version > c.vars[idx].root_version {
+                c.vars[idx] = move uv
+                did_commit = true
+            }
+        }
+
+        for um in updated_multimethods {
+            let cur_v = match c.multimethods.get_view(um.sid) {
+                .Some(existing) => existing.version
+                .None => 0u64
+            }
+            if um.version > cur_v {
+                c.multimethods.insert(um.sid, um)
+                did_commit = true
+            }
+        }
+
+        if ref_type_id != jolt.vm.value.NO_ID { c.ref_type_id = ref_type_id }
+        if agent_type_id != jolt.vm.value.NO_ID { c.agent_type_id = agent_type_id }
+        if future_type_id != jolt.vm.value.NO_ID { c.future_type_id = future_type_id }
+
+        if did_commit {
+            c.epoch += 1u64
+            let new_ep = c.epoch
+            w.code_epoch.with { a => a.store(new_ep, .Release) }
+            new_ep
+        } else {
+            c.epoch
+        }
+    }
+}
+
+// Sync worker domain's local Vm with SharedCodeState delta (O(delta) per epoch!).
+// C17: Reads ALL tables + ALL 6 IC tables in ONE SINGLE `w.code.with_mutex` acquisition
+// so workers NEVER observe torn snapshots between protos and ICs!
+pub fn sync_worker_vm_code(mut vm: jolt.vm.eval.Vm, w: SharedWorld, mut synced_epoch: u64) -> u64 {
+    let cur_ep = w.code_epoch.with { a => a.load(.Acquire) }
+    if cur_ep == synced_epoch {
+        return cur_ep
+    }
+    let local_kw_len = vm.heap.intern.keywords.entries.len()
+    let local_sym_len = vm.heap.intern.sym_spellings.entries.len()
+    let local_hfn_len = vm.host_fns.len()
+    let local_ns_len = vm.env.namespaces.len()
+    let local_type_len = vm.env.types.len()
+    let local_proto_len = vm.heap.code_ids.protos.installed
+    let local_protocol_ver = vm.env.protocol_version
+    let local_protocol_versions: Vec<u64> = Vec.with_capacity(vm.env.protocols.len())
+    for pri in 0..vm.env.protocols.len() {
+        let pou = vm.env.protocols[pri].to_u64()
+        let pv = if pou < vm.heap.objs.len() && vm.heap.objs[pou].alive {
+            match vm.heap.objs[pou].obj {
+                .Protocol(pb) => pb.view().version
+                _ => 0u64
+            }
+        } else { 0u64 }
+        local_protocol_versions.push(pv)
+    }
+    let l_ic_gv = vm.heap.code_ids.get_var.installed
+    let l_ic_cd = vm.heap.code_ids.call_direct.installed
+    let l_ic_kw = vm.heap.code_ids.get_keyword.installed
+    let l_ic_gf = vm.heap.code_ids.get_field.installed
+    let l_ic_pc = vm.heap.code_ids.protocol_call.installed
+    let l_ic_im = vm.heap.code_ids.invoke_method.installed
+
+    let (
+        snap_epoch,
+        ref_tid,
+        shared_proto_ver,
+        ic_gv_d,
+        ic_cd_d,
+        ic_kw_d,
+        ic_gf_d,
+        ic_pc_d,
+        ic_im_d,
+        kws_delta,
+        syms_delta,
+        hfns_delta,
+        nss_delta,
+        types_delta,
+        existing_type_pimpls,
+        protocols_delta,
+        protos_delta,
+        vars_delta,
+        mm_delta
+    ) = w.code.with_mutex { c =>
+        let gv: Vec<u32> = []
+        let i1 = l_ic_gv
+        while i1 < c.ic_get_var.len() {
+            if !import_index(mut vm.heap.code_ids.get_var, i1) { i1 += 1u64; continue }
+            gv.push(c.ic_get_var[i1]); i1 += 1u64 }
+        let cd: Vec<u32> = []
+        let i2 = l_ic_cd
+        while i2 < c.ic_call_direct.len() {
+            if !import_index(mut vm.heap.code_ids.call_direct, i2) { i2 += 1u64; continue }
+            cd.push(c.ic_call_direct[i2]); i2 += 1u64 }
+        let kw_ic: Vec<(Option<str>, str)> = []
+        let i3 = l_ic_kw
+        while i3 < c.ic_get_keyword.len() {
+            if !import_index(mut vm.heap.code_ids.get_keyword, i3) { i3 += 1u64; continue }
+
+            kw_ic.push((clone_opt_str(c.ic_get_keyword[i3].0), c.ic_get_keyword[i3].1.clone()))
+            i3 += 1u64
+        }
+        let gf_ic: Vec<Option<(Option<str>, str)>> = []
+        let i4 = l_ic_gf
+        while i4 < c.ic_get_field.len() {
+            if !import_index(mut vm.heap.code_ids.get_field, i4) { i4 += 1u64; continue }
+
+            let item: Option<(Option<str>, str)> = match c.ic_get_field[i4] {
+                .Some(pair) => .Some((clone_opt_str(pair.0), pair.1.clone()))
+                .None => .None
+            }
+            gf_ic.push(move item)
+            i4 += 1u64
+        }
+        let pc: Vec<(u32, u16)> = []
+        let i5 = l_ic_pc
+        while i5 < c.ic_protocol_call.len() {
+            if !import_index(mut vm.heap.code_ids.protocol_call, i5) { i5 += 1u64; continue }
+            pc.push(c.ic_protocol_call[i5]); i5 += 1u64 }
+        let im_ic: Vec<(u32, Option<(Option<str>, str)>)> = []
+        let i6 = l_ic_im
+        while i6 < c.ic_invoke_method.len() {
+            if !import_index(mut vm.heap.code_ids.invoke_method, i6) { i6 += 1u64; continue }
+
+            let sym_opt: Option<(Option<str>, str)> = match c.ic_invoke_method[i6].1 {
+                .Some(pair) => .Some((clone_opt_str(pair.0), pair.1.clone()))
+                .None => .None
+            }
+            im_ic.push((c.ic_invoke_method[i6].0, move sym_opt))
+            i6 += 1u64
+        }
+
+        let kws: Vec<(Option<str>, str)> = []
+        let ki = local_kw_len
+        while ki < c.keywords.len() {
+            kws.push((clone_opt_str(c.keywords[ki].0), c.keywords[ki].1.clone()))
+            ki += 1u64
+        }
+        let syms: Vec<(Option<str>, str)> = []
+        let syi = local_sym_len
+        while syi < c.sym_spellings.len() {
+            syms.push((clone_opt_str(c.sym_spellings[syi].0), c.sym_spellings[syi].1.clone()))
+            syi += 1u64
+        }
+        let hfns: Vec<(u32, str, bool)> = []
+        let hi = local_hfn_len
+        while hi < c.host_fns.len() {
+            hfns.push((c.host_fns[hi].0, c.host_fns[hi].1.clone(), c.host_fns[hi].2))
+            hi += 1u64
+        }
+        let nss: Vec<SharedNsSnap> = []
+        let ni = local_ns_len
+        while ni < c.namespaces.len() {
+            let s = c.namespaces[ni]
+            let maps: Vec<(str, u32)> = []
+            for p in s.mappings { maps.push((p.0.clone(), p.1)) }
+            let als: Vec<(str, u32)> = []
+            for p in s.aliases { als.push((p.0.clone(), p.1)) }
+            let imps: Vec<(str, u32)> = []
+            for p in s.imports { imps.push((p.0.clone(), p.1)) }
+            let refs: Vec<(str, u32)> = []
+            for p in s.refers { refs.push((p.0.clone(), p.1)) }
+            nss.push(SharedNsSnap { id: s.id, name: s.name.clone(), mappings: move maps, aliases: move als, imports: move imps, refers: move refs })
+            ni += 1u64
+        }
+        let tds: Vec<SharedTypeSnap> = []
+        let ti = local_type_len
+        while ti < c.types.len() {
+            let s = c.types[ti]
+            let fs: Vec<str> = []
+            for f in s.fields { fs.push(f.clone()) }
+            let fk: Vec<u32> = Vec.with_capacity(s.field_kw_ids.len())
+            Vec.append_copy(mut fk, s.field_kw_ids)
+            let mf: Vec<bool> = Vec.with_capacity(s.mutable_fields.len())
+            Vec.append_copy(mut mf, s.mutable_fields)
+            let pimpls = clone_proto_impls_shared(s.proto_impls.view_of())
+            tds.push(SharedTypeSnap {
+                id: s.id, name: s.name.clone(), ns_name: s.ns_name.clone(),
+                is_record: s.is_record, fields: move fs, field_kw_ids: move fk,
+                mutable_fields: move mf, class_id: s.class_id, proto_impls: move pimpls
+            })
+            ti += 1u64
+        }
+        let existing_pimpls: Vec<(u32, Vec<(u32, Vec<SharedVal>)>)> = []
+        if c.protocol_version > local_protocol_ver {
+            let lim = if local_type_len < c.types.len() { local_type_len } else { c.types.len() }
+            for eti in 0..lim {
+                if !c.types[eti].proto_impls.is_empty() {
+                    existing_pimpls.push((c.types[eti].id, clone_proto_impls_shared(c.types[eti].proto_impls.view_of())))
+                }
+            }
+        }
+        let protos_p: Vec<SharedProtocolSnap> = []
+        for pri in 0..c.protocols.len() {
+            let sp = c.protocols[pri]
+            let needs_p = pri >= local_protocol_versions.len() || sp.version > local_protocol_versions[pri]
+            if needs_p {
+                let mns: Vec<str> = Vec.with_capacity(sp.method_names.len())
+                for mn in sp.method_names { mns.push(mn.clone()) }
+                let ims = clone_proto_impls_shared(sp.impls.view_of())
+                protos_p.push(SharedProtocolSnap {
+                    id: sp.id, name: sp.name.clone(), ns_name: sp.ns_name.clone(),
+                    method_names: move mns, impls: move ims, version: sp.version
+                })
+            }
+        }
+        let ps: Vec<SharedFnProto> = []
+        let pi = local_proto_len
+        while pi < c.protos.len() {
+            if !import_index(mut vm.heap.code_ids.protos, pi) { pi += 1u64; continue }
+            let s = c.protos[pi]
+            let ar: Vec<jolt.vm.bytecode.FnArity> = Vec.with_capacity(s.arities.len())
+            Vec.append_copy(mut ar, s.arities)
+            let cd: Vec<u32> = Vec.with_capacity(s.code.len())
+            Vec.append_copy(mut cd, s.code)
+            let ks: Vec<SharedVal> = Vec.with_capacity(s.consts.len())
+            Vec.append_copy(mut ks, s.consts)
+            let uvs: Vec<jolt.vm.bytecode.UpvalueSpec> = Vec.with_capacity(s.upvalues.len())
+            Vec.append_copy(mut uvs, s.upvalues)
+            let lts: Vec<u32> = Vec.with_capacity(s.line_table.len())
+            Vec.append_copy(mut lts, s.line_table)
+            let sws: Vec<SharedSwitchEntry> = Vec.with_capacity(s.switches.len())
+            for sw in s.switches {
+                let dt: Vec<u32> = Vec.with_capacity(sw.dense_targets.len())
+                Vec.append_copy(mut dt, sw.dense_targets)
+                let sk: Vec<SharedVal> = Vec.with_capacity(sw.keys.len())
+                Vec.append_copy(mut sk, sw.keys)
+                let stg: Vec<u32> = Vec.with_capacity(sw.targets.len())
+                Vec.append_copy(mut stg, sw.targets)
+                sws.push(SharedSwitchEntry { default_pc: sw.default_pc, is_int_dense: sw.is_int_dense, min_int: sw.min_int, dense_targets: move dt, keys: move sk, targets: move stg })
+            }
+            let hds: Vec<SharedHandlerSpec> = Vec.with_capacity(s.handlers.len())
+            for hd in s.handlers { hds.push(hd) }
+            ps.push(SharedFnProto {
+                id: s.id, name: s.name.clone(), ns_name: s.ns_name.clone(),
+                arities: move ar, max_regs: s.max_regs, code: move cd, consts: move ks,
+                upvalues: move uvs, switches: move sws, handlers: move hds, line_table: move lts
+            })
+            pi += 1u64
+        }
+        let vs: Vec<SharedVarSnap> = []
+        for vi in 0..c.vars.len() {
+            let s = c.vars[vi]
+            vs.push(SharedVarSnap {
+                id: s.id, ns_id: s.ns_id, ns_name: s.ns_name.clone(), name: s.name.clone(),
+                root: s.root, root_version: s.root_version, ever_bound: s.ever_bound,
+                is_dynamic: s.is_dynamic, is_macro: s.is_macro, is_private: s.is_private,
+                is_bound: s.is_bound, meta: s.meta
+            })
+        }
+        let mms: Vec<SharedMultimethodSnap> = []
+        for sid in c.multimethods.keys_view() {
+            if c.multimethods.get_view(sid) is .Some(ms) {
+                if vm.heap.shared_to_local.get_view(sid) is .Some(loid_v) {
+                    let lou = loid_v.to_owned().to_u64()
+                    if lou < vm.heap.objs.len() && vm.heap.objs[lou].alive {
+                        if vm.heap.objs[lou].obj is .Multimethod(mb) {
+                            if ms.version > mb.view().version {
+                                mms.push(ms.to_owned())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (
+            c.epoch,
+            c.ref_type_id,
+            c.protocol_version,
+            move gv,
+            move cd,
+            move kw_ic,
+            move gf_ic,
+            move pc,
+            move im_ic,
+            move kws,
+            move syms,
+            move hfns,
+            move nss,
+            move tds,
+            move existing_pimpls,
+            move protos_p,
+            move ps,
+            move vs,
+            move mms
+        )
+    }
+
+    for kw in move kws_delta {
+        let _ = jolt.vm.intern.intern_keyword(mut vm.heap.intern.keywords, kw.0, kw.1)
+    }
+    for sy in move syms_delta {
+        let _ = jolt.vm.intern.intern_sym_spelling(mut vm.heap.intern.sym_spellings, sy.0, sy.1)
+    }
+
+    // Install ICs AFTER interning, re-interning keywords & symbols by canonical name (C12)!
+    for vid in ic_gv_d {
+        vm.ics.get_var.push(jolt.vm.bytecode.GetVarIC { var_id: vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.unbound() })
+    }
+    for vid in ic_cd_d {
+        vm.ics.call_direct.push(jolt.vm.bytecode.CallDirectIC { var_id: vid, root_version: 0u64, callee: jolt.vm.value.JVal.unbound() })
+    }
+    for kw_sp in move ic_kw_d {
+        let local_kwid = jolt.vm.intern.intern_keyword(mut vm.heap.intern.keywords, kw_sp.0, kw_sp.1)
+        vm.ics.get_keyword.push(jolt.vm.bytecode.GetKeywordIC { kw_id: local_kwid, type_id: jolt.vm.value.NO_ID, field_idx: 0u16 })
+    }
+    for gf_sp in move ic_gf_d {
+        let local_fnid = match move gf_sp {
+            .Some(pair) => jolt.vm.intern.intern_sym_spelling(mut vm.heap.intern.sym_spellings, pair.0, pair.1)
+            .None => jolt.vm.value.NO_ID
+        }
+        vm.ics.get_field.push(jolt.vm.bytecode.GetFieldIC { field_name_id: local_fnid, type_id: jolt.vm.value.NO_ID, field_idx: 0u16 })
+    }
+    for p in ic_pc_d {
+        vm.ics.protocol_call.push(jolt.vm.bytecode.ProtocolCallIC { proto_id: p.0, type_id: jolt.vm.value.NO_ID, version: 0u64, method_fn: jolt.vm.value.JVal.nil(), method_idx: p.1 })
+    }
+    for p in move ic_im_d {
+        let local_msym = match move p.1 {
+            .Some(pair) => jolt.vm.intern.intern_sym_spelling(mut vm.heap.intern.sym_spellings, pair.0, pair.1)
+            .None => jolt.vm.value.NO_ID
+        }
+        vm.ics.invoke_method.push(jolt.vm.bytecode.InvokeMethodIC { class_id: p.0, method_sym: local_msym, version: 0u64, target_id: jolt.vm.value.NO_ID })
+    }
+
+    for hf in move hfns_delta {
+        while vm.host_fns.len() <= hf.0.to_u64() {
+            let idx = vm.host_fns.len().to_u32()
+            vm.host_fns.push(jolt.vm.eval.HostFnEntry { id: idx, name: "", builtin: false })
+        }
+        vm.host_fns[hf.0.to_u64()] = jolt.vm.eval.HostFnEntry { id: hf.0, name: hf.1.clone(), builtin: hf.2 }
+        if !hf.1.is_empty() {
+            vm.host_fn_by_name.insert(hf.1.clone(), hf.0)
+        }
+    }
+    for ns in move nss_delta {
+        let nid = jolt.vm.var_ns.intern_ns(mut vm.env, ns.name)
+        let nu = nid.to_u64()
+        for p in move ns.mappings { vm.env.namespaces[nu].mappings.insert(move p.0, p.1) }
+        for p in move ns.aliases { vm.env.namespaces[nu].aliases.insert(move p.0, p.1) }
+        for p in move ns.imports { vm.env.namespaces[nu].imports.insert(move p.0, p.1) }
+        for p in move ns.refers { vm.env.namespaces[nu].refers.insert(move p.0, p.1) }
+    }
+    for td in move types_delta {
+        while vm.env.types.len() <= td.id.to_u64() {
+            let pad = vm.env.types.len().to_u32()
+            vm.env.types.push(jolt.vm.var_ns.TypeDef {
+                id: pad, name: "", ns_name: "", is_record: false,
+                fields: [], field_kw_ids: [], mutable_fields: [],
+                field_index: Map.new(),
+                class_id: 0u32, proto_impls: Map.new()
+            })
+        }
+        let fq = "${td.ns_name}/${td.name}"
+        vm.env.type_by_name.insert(move fq, td.id)
+        let fidx = jolt.vm.var_ns.build_field_index(td.fields.view_of())
+        // C12: Re-intern field keyword IDs in the receiving worker's own keyword table!
+        let local_fkws: Vec<u32> = Vec.with_capacity(td.fields.len())
+        for f in td.fields {
+            local_fkws.push(jolt.vm.intern.intern_keyword(mut vm.heap.intern.keywords, .None, f))
+        }
+        // C17: Import TypeDef.proto_impls!
+        let local_pimpls: Map<u32, Vec<jolt.vm.value.JVal>> = Map.new()
+        for pair in move td.proto_impls {
+            let lf: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pair.1.len())
+            for fv in pair.1 { lf.push(import_shared_val(mut vm.heap, w, fv, ref_tid)) }
+            local_pimpls.insert(pair.0, move lf)
+        }
+        vm.env.types[td.id.to_u64()] = jolt.vm.var_ns.TypeDef {
+            id: td.id, name: move td.name, ns_name: move td.ns_name,
+            is_record: td.is_record, fields: move td.fields,
+            field_kw_ids: move local_fkws, mutable_fields: move td.mutable_fields,
+            field_index: move fidx,
+            class_id: td.class_id, proto_impls: move local_pimpls
+        }
+    }
+    // C17: Apply updated proto_impls on already-existing TypeDefs (e.g. post-hoc extend-protocol)!
+    for upd in move existing_type_pimpls {
+        let tidx = upd.0.to_u64()
+        if tidx < vm.env.types.len() {
+            for pair in move upd.1 {
+                let lf: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pair.1.len())
+                for fv in pair.1 { lf.push(import_shared_val(mut vm.heap, w, fv, ref_tid)) }
+                vm.env.types[tidx].proto_impls.insert(pair.0, move lf)
+            }
+        }
+    }
+    // C17: Sync vm.env.protocols so OP_PROTOCOL_CALL_IC resolves protocol methods on workers!
+    for sp in move protocols_delta {
+        let pidx = sp.id.to_u64()
+        let local_impls: Map<u32, Vec<jolt.vm.value.JVal>> = Map.new()
+        for pair in move sp.impls {
+            let lf: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pair.1.len())
+            for fv in pair.1 { lf.push(import_shared_val(mut vm.heap, w, fv, ref_tid)) }
+            local_impls.insert(pair.0, move lf)
+        }
+        while vm.env.protocols.len() <= pidx {
+            let pad_id = vm.env.protocols.len().to_u32()
+            let pad_oid = jolt.vm.heap.alloc_obj_id(mut vm.heap, .Protocol(std.Box.new(jolt.vm.heap.ProtocolData {
+                id: pad_id, name: "", ns_name: "", method_names: [], impls: Map.new(), version: 0u64
+            })))
+            vm.env.protocols.push(pad_oid)
+        }
+        let target_oid = vm.env.protocols[pidx]
+        vm.heap.objs[target_oid.to_u64()].obj = .Protocol(std.Box.new(jolt.vm.heap.ProtocolData {
+            id: sp.id
+            name: move sp.name
+            ns_name: move sp.ns_name
+            method_names: move sp.method_names
+            impls: move local_impls
+            version: sp.version
+        }))
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, target_oid)
+    }
+    if shared_proto_ver > vm.env.protocol_version {
+        vm.env.protocol_version = shared_proto_ver
+    }
+
+    for sp in move protos_delta {
+        let consts: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sp.consts.len())
+        for c in sp.consts { consts.push(import_shared_val(mut vm.heap, w, c, ref_tid)) }
+        let switches: Vec<jolt.vm.bytecode.SwitchTableEntry> = Vec.with_capacity(sp.switches.len())
+        for sw in move sp.switches {
+            let ks: Vec<jolt.vm.value.JVal> = Vec.with_capacity(sw.keys.len())
+            for k in sw.keys { ks.push(import_shared_val(mut vm.heap, w, k, ref_tid)) }
+            switches.push(jolt.vm.bytecode.SwitchTableEntry {
+                default_pc: sw.default_pc, is_int_dense: sw.is_int_dense, min_int: sw.min_int,
+                dense_targets: move sw.dense_targets, keys: move ks, targets: move sw.targets
+            })
+        }
+        let handlers: Vec<jolt.vm.bytecode.HandlerSpec> = Vec.with_capacity(sp.handlers.len())
+        for hd in sp.handlers {
+            handlers.push(jolt.vm.bytecode.HandlerSpec {
+                catch_class: import_shared_val(mut vm.heap, w, hd.catch_class, ref_tid),
+                catch_pc: hd.catch_pc, finally_pc: hd.finally_pc,
+                exc_reg: hd.exc_reg, has_catch: hd.has_catch, has_finally: hd.has_finally
+            })
+        }
+        relocate_operands(mut sp.code, vm.heap.code_ids, false)
+        let fp = jolt.vm.bytecode.FnProto {
+            id: translated(vm.heap.code_ids.protos, sp.id, false), name: move sp.name, ns_name: move sp.ns_name,
+            arities: move sp.arities, max_regs: sp.max_regs, code: move sp.code,
+            consts: move consts, upvalues: move sp.upvalues, switches: move switches,
+            handlers: move handlers, line_table: move sp.line_table,
+            call_count: 0u64, backedge_count: 0u64, jit_entry: 0u64, jit_disabled: false
+        }
+        while vm.protos.len() < fp.id.to_u64() {
+            vm.protos.push(jolt.vm.bytecode.FnProto {
+                id: vm.protos.len().to_u32(), name: "", ns_name: "", arities: [],
+                max_regs: 1u16, code: [], consts: [], upvalues: [], switches: [],
+                handlers: [], line_table: [], call_count: 0u64, backedge_count: 0u64,
+                jit_entry: 0u64, jit_disabled: true
+            })
+        }
+        if fp.id.to_u64() == vm.protos.len() {
+            vm.protos.push(move fp)
+        } else {
+            vm.protos[fp.id.to_u64()] = move fp
+        }
+    }
+    for sv in move vars_delta {
+        let vid = sv.id.to_u64()
+        let needs_update = vid >= vm.env.vars.len() || sv.root_version > vm.env.vars[vid].root_version
+        if needs_update {
+            let lroot = import_shared_val(mut vm.heap, w, sv.root, ref_tid)
+            let lmeta = import_shared_val(mut vm.heap, w, sv.meta, ref_tid)
+            while vm.env.vars.len() <= vid {
+                let pad_id = vm.env.vars.len().to_u32()
+                vm.env.vars.push(jolt.vm.var_ns.VarCell {
+                    id: pad_id, ns_id: 0u32, ns_name: "", name: "",
+                    root: jolt.vm.value.JVal.unbound(), root_version: 0u64,
+                    ever_bound: false, is_dynamic: false, is_macro: false,
+                    is_private: false, is_bound: false,
+                    meta: jolt.vm.value.JVal.nil(),
+                    validator: jolt.vm.value.JVal.nil(),
+                    watches: jolt.vm.value.JVal.nil()
+                })
+            }
+            let vname_copy = sv.name.clone()
+            let vns_id = sv.ns_id
+            let v_id_u32 = sv.id
+            vm.env.vars[vid].ns_id = sv.ns_id
+            vm.env.vars[vid].ns_name = move sv.ns_name
+            vm.env.vars[vid].name = move sv.name
+            vm.env.vars[vid].root = lroot
+            vm.env.vars[vid].root_version = sv.root_version
+            vm.env.vars[vid].ever_bound = sv.ever_bound
+            vm.env.vars[vid].is_dynamic = sv.is_dynamic
+            vm.env.vars[vid].is_macro = sv.is_macro
+            vm.env.vars[vid].is_private = sv.is_private
+            vm.env.vars[vid].is_bound = sv.is_bound
+            vm.env.vars[vid].meta = lmeta
+            if vns_id.to_u64() < vm.env.namespaces.len() && !vname_copy.is_empty() {
+                vm.env.namespaces[vns_id.to_u64()].mappings.insert(move vname_copy, v_id_u32)
+            }
+            vm.env.var_mirror_gen += 1u64
+        }
+    }
+    for ms in mm_delta {
+        let l_mt = import_shared_val(mut vm.heap, w, ms.method_table, ref_tid)
+        let l_pt = import_shared_val(mut vm.heap, w, ms.prefer_table, ref_tid)
+        if vm.heap.shared_to_local.get_view(ms.sid) is .Some(loid_v) {
+            let loid = loid_v.to_owned()
+            let lou = loid.to_u64()
+            if lou < vm.heap.objs.len() && vm.heap.objs[lou].alive {
+                let should_upd = match vm.heap.objs[lou].obj {
+                    .Multimethod(mb) => ms.version > mb.view().version
+                    _ => false
+                }
+                if should_upd {
+                    let old = std.mem.replace(mut vm.heap.objs[lou].obj, .Free)
+                    vm.heap.objs[lou].obj = match move old {
+                        .Multimethod(mb) => {
+                            let m = mb.take()
+                            .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
+                                name: move m.name
+                                dispatch_fn: m.dispatch_fn
+                                default_val: m.default_val
+                                hierarchy_var: m.hierarchy_var
+                                method_table: l_mt
+                                prefer_table: l_pt
+                                cache_map: jolt.vm.value.JVal.nil()
+                                cache_hier: jolt.vm.value.JVal.nil()
+                                version: ms.version
+                            }))
+                        }
+                        other => move other
+                    }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, loid)
+                }
+            }
+        }
+    }
+    vm.heap.published_vars = vm.env.vars.len()
+    vm.heap.published_mm_ver = vm.env.multimethod_version
+    vm.heap.published_proto_ver = vm.env.protocol_version
+    vm.heap.code_ids.installed_epoch = snap_epoch
+    synced_epoch = snap_epoch
+    snap_epoch
+}
+
+// ============================================================================
+// DomainPool Bridge Helpers (Shared Cell Lookup & Registration)
+// ============================================================================
+
+pub const CELL_KIND_OTHER: u8 = 0u8
+pub const CELL_KIND_ATOM: u8 = 1u8
+pub const CELL_KIND_VOLATILE: u8 = 2u8
+pub const CELL_KIND_PROMISE: u8 = 3u8
+pub const CELL_KIND_FUTURE: u8 = 4u8
+pub const CELL_KIND_REF: u8 = 5u8
+pub const CELL_KIND_MUT_CELL: u8 = 6u8
+pub const CELL_KIND_DELAY: u8 = 7u8
+
+pub fn register_local_shared_future(mut heap: jolt.vm.heap.Heap, w: SharedWorld, local_oid: u32, cell_id: u64) -> u64 {
+    let ch = jolt.vm.ops.hasheq(mut heap, jolt.vm.value.JVal.obj_id(local_oid))
+    let sid = reserve_shared_obj(w, ch)
+    finalize_shared_obj(w, sid, .FutureRef { cell_id })
+    jolt.vm.heap.touch_arena_obj(mut heap, local_oid)
+    let gk = jolt.vm.heap.obj_gen_key(heap, local_oid)
+    heap.local_to_shared.insert(gk, sid)
+    heap.shared_to_local.insert(sid, local_oid)
+    let u = local_oid.to_u64()
+    if u < heap.objs.len() {
+        heap.objs[u].flags = heap.objs[u].flags | jolt.vm.heap.SLOT_FLAG_SHARED
+        heap.objs[u].local_rc = jolt.vm.heap.RC_PINNED
+    }
+    jolt.vm.heap.mark_obj_dirty(mut heap, local_oid)
+    sid
+}
+
+pub fn lookup_shared_cell(heap: jolt.vm.heap.Heap, w: SharedWorld, local_oid: u32) -> Option<(u64, u8, u64)> {
+    let gk = jolt.vm.heap.obj_gen_key(heap, local_oid)
+    let .Some(sid_v) = heap.local_to_shared.get_view(gk) else { return .None }
+    let sid = sid_v.to_owned()
+    w.imm.with_mutex { st =>
+        if sid >= st.objs.len() { return Option<(u64, u8, u64)>.None }
+        let pair: (u8, u64) = match st.objs[sid].kind {
+            .AtomRef { cell_id } => (CELL_KIND_ATOM, cell_id)
+            .VolatileRef { cell_id } => (CELL_KIND_VOLATILE, cell_id)
+            .PromiseRef { cell_id } => (CELL_KIND_PROMISE, cell_id)
+            .FutureRef { cell_id } => (CELL_KIND_FUTURE, cell_id)
+            .RefCellRef { cell_id } => (CELL_KIND_REF, cell_id)
+            .MutCellRef { cell_id } => (CELL_KIND_MUT_CELL, cell_id)
+            .DelayRef { cell_id } | .LazySeqVal { cell_id, .. } => (CELL_KIND_DELAY, cell_id)
+            _ => (CELL_KIND_OTHER, 0u64)
+        }
+        Option.Some((sid, pair.0, pair.1))
+    }
+}
+
+pub fn shared_atom_deref(w: SharedWorld, cell_id: u64) -> Option<SharedVal> {
+    w.imm.with_mutex { st =>
+        if st.atoms.get_view(cell_id) is .Some(a) { Option.Some(a.val) } else { Option<SharedVal>.None }
+    }
+}
+
+pub fn shared_atom_cas(w: SharedWorld, cell_id: u64, expected_val: SharedVal, new_val: SharedVal) -> bool {
+    w.imm.with_mutex { mut st =>
+        if st.atoms.remove(cell_id) is .Some(a) {
+            if a.val == expected_val {
+                st.atoms.insert(cell_id, SharedAtomState {
+                    val: new_val
+                    version: a.version + 1u64
+                    meta: a.meta
+                    validator: a.validator
+                    watches: a.watches
+                })
+                true
+            } else {
+                st.atoms.insert(cell_id, move a)
+                false
+            }
+        } else {
+            false
+        }
+    }
+}
+
+pub fn shared_atom_parts(w: SharedWorld, cell_id: u64) -> Option<(SharedVal, SharedVal, SharedVal, SharedVal)> {
+    w.imm.with_mutex { st =>
+        if st.atoms.get_view(cell_id) is .Some(a) {
+            Option.Some((a.val, a.validator, a.watches, a.meta))
+        } else {
+            Option<(SharedVal, SharedVal, SharedVal, SharedVal)>.None
+        }
+    }
+}
+
+pub fn shared_cell_box_deref(w: SharedWorld, cell_id: u64) -> Option<SharedVal> {
+    w.imm.with_mutex { st =>
+        if st.cells.get_view(cell_id) is .Some(c) { Option.Some(c.val) } else { Option<SharedVal>.None }
+    }
+}
+
+pub fn shared_cell_box_set(w: SharedWorld, cell_id: u64, new_val: SharedVal) {
+    w.imm.with_mutex { mut st =>
+        st.cells.insert(cell_id, SharedCellBox { val: new_val })
+    }
+}
+
+pub fn shared_world_stats(w: SharedWorld) -> (u64, u64, u64) {
+    w.imm.with_mutex { st =>
+        (st.exported_objs_total, st.large_slabs_shared, st.objs.len())
+    }
+}
+
+priv fn unpin(mut pins: Map<u64, u64>, id: u64) {
+    if pins.remove(id) is .Some(n) && n > 1u64 { pins.insert(id, n - 1u64) }
+}
+
+pub fn flush_releases(mut heap: jolt.vm.heap.Heap, w: SharedWorld) {
+    if heap.released_objs.is_empty() && heap.released_strs.is_empty() { return }
+    let objs = std.mem.take(mut heap.released_objs)
+    let strs = std.mem.take(mut heap.released_strs)
+    w.imm.with_mutex { mut st =>
+        for id in objs { unpin(mut st.obj_pins, id) }
+        for tag in strs { unpin(mut st.str_pins, tag) }
+    }
+}
+
+// Called only by the submitting domain when all submitted jobs (including
+// helped jobs and cancelled queue entries) have retired. Workers release local
+// pins before publishing completion. No unrooted channel payload can be live.
+pub fn collect_quiescent(w: SharedWorld) {
+    let work = w.code.with_mutex { code =>
+        let roots: Vec<SharedVal> = []
+        for v in code.vars { roots.push(v.root); roots.push(v.meta) }
+        for p in code.protos {
+            Vec.append_copy(mut roots, p.consts)
+            for sw in p.switches { Vec.append_copy(mut roots, sw.keys) }
+            for h in p.handlers { roots.push(h.catch_class) }
+        }
+        for t in code.types { for p in t.proto_impls { Vec.append_copy(mut roots, p.1) } }
+        for proto in code.protocols { for p in proto.impls { Vec.append_copy(mut roots, p.1) } }
+        move roots
+    }
+    let dead_mm_sids: Vec<u64> = w.imm.with_mutex { mut st =>
+        let objs: Set<u64> = Set.new()
+        let strs: Set<u64> = Set.new()
+        let slabs: Set<u64> = Set.new()
+        let futures: Set<u64> = Set.new()
+        let dead_mms: Vec<u64> = []
+        for id in st.obj_pins.keys_view() { work.push(.Obj(id)) }
+        for tag in st.str_pins.keys_view() { let _ = strs.insert(tag) }
+        while !work.is_empty() {
+            let v = work.pop() ?? SharedVal.Imm(jolt.vm.value.VAL_NIL)
+            match v {
+                .Obj(id) => {
+                    if objs.insert(id) {
+                        if st.objs[id].kind is .FutureRef { cell_id } { let _ = futures.insert(cell_id) }
+                        trace_edges(st, st.objs[id].kind, mut work)
+                    }
+                }
+                .Str(id) => { let _ = strs.insert(id) }
+                .LargeStrSlab(id) => { let _ = strs.insert(id | SHARED_STR_LARGE_BIT) }
+                _ => ()
+            }
+        }
+        let dead: Vec<u64> = []
+        for cid in st.futures.keys_view() {
+            if !futures.contains(cid) { dead.push(cid) }
+        }
+        for cid in dead {
+            let _ = st.futures.remove(cid)
+            st.reclaimed_futures += 1u64
+        }
+        for id in 0..st.objs.len() {
+            if objs.contains(id) || st.objs[id].kind is .Inflating { continue }
+            let old = std.mem.replace(mut st.objs[id].kind, .Inflating)
+            match move old {
+                .VectorSlab { slab_idx, .. } => {
+                    st.large_vec_slabs[slab_idx].items = []
+                    st.free_vecs.push(slab_idx)
+                }
+                .Multimethod { .. } => { dead_mms.push(id) }
+                .AtomRef { cell_id } => { let _ = st.atoms.remove(cell_id) }
+                .PromiseRef { cell_id } => { let _ = st.promises.remove(cell_id) }
+                .RefCellRef { cell_id } => { let _ = st.refs.remove(cell_id) }
+                .DelayRef { cell_id } | .LazySeqVal { cell_id, .. } => { let _ = st.delays.remove(cell_id) }
+                .VolatileRef { cell_id } | .MutCellRef { cell_id } | .BindingCellRef { cell_id, .. } => { let _ = st.cells.remove(cell_id) }
+                .Unsupported { .. } => { st.unsupported_count -= 1u64 }
+                _ => ()
+            }
+            st.free_objs.push(id)
+        }
+        st.free_strs.clear()
+        for id in 0..st.strs.len() {
+            if !strs.contains(id) {
+                st.strs[id].text = ""
+                st.free_strs.push(id)
+            }
+        }
+        st.free_large_ids.clear()
+        for id in 0..st.large_str_ids.len() {
+            if strs.contains(id | SHARED_STR_LARGE_BIT) {
+                let _ = slabs.insert(st.large_str_ids[id])
+            } else {
+                st.free_large_ids.push(id)
+            }
+        }
+        st.free_large_slabs.clear()
+        for id in 0..st.large_str_slabs.len() {
+            if !slabs.contains(id) {
+                let _ = st.large_str_dedup.remove(st.large_str_slabs[id].text)
+                st.large_str_slabs[id].text = ""
+                st.free_large_slabs.push(id)
+            }
+        }
+        move dead_mms
+    }
+    if !dead_mm_sids.is_empty() {
+        w.code.with_mutex { mut c =>
+            for sid in dead_mm_sids {
+                let _ = c.multimethods.remove(sid)
+            }
+        }
+    }
+}

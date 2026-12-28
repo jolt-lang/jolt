@@ -102,6 +102,16 @@ pub fn enqueue_ready(mut vm: jolt.vm.eval.Vm, slot: u32) {
     }
 }
 
+// Saved queues hold suspended callers during nested evaluation. They cannot
+// run in the current scheduler. Restoring a different fiber also guards the
+// arena, including when a suspended caller eventually resumes.
+pub fn enqueue_preempted(mut vm: jolt.vm.eval.Vm, slot: u32) {
+    if vm.heap.arena_depth > 0u32 && vm.ready_head < vm.ready_queue.len() {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
+    enqueue_ready(mut vm, slot)
+}
+
 pub fn is_terminal_state(st: jolt.vm.stack.FiberState) -> bool {
     st is .Done | .Dead
 }
@@ -283,9 +293,20 @@ pub fn alloc_fiber_slot(
         fiber_id: fid
         slot_idx: 0
     })
-    let slot: u32 = if !vm.free_fiber_slots.is_empty() {
+    let reuse_idx: Option<u64> = .None
+    let fi = vm.free_fiber_slots.len()
+    while fi > 0u64 {
+        fi -= 1u64
+        let cand = vm.free_fiber_slots[fi]
+        if cand.to_u64() < vm.fibers.len() && vm.fibers[cand.to_u64()].held_shared_monitors.is_empty() {
+            reuse_idx = .Some(fi)
+            break
+        }
+    }
+    let slot: u32 = if reuse_idx is .Some(ridx) {
+        let reused = vm.free_fiber_slots[ridx]
         let last = vm.free_fiber_slots.len() - 1
-        let reused = vm.free_fiber_slots[last]
+        vm.free_fiber_slots[ridx] = vm.free_fiber_slots[last]
         vm.free_fiber_slots.truncate(last)
         let next_gen = vm.fibers[reused.to_u64()].gen.wrapping_add(1u32)
         vm.fibers[reused.to_u64()] = jolt.vm.stack.Fiber.new_empty(
@@ -331,6 +352,9 @@ pub fn resolve_fiber_slot(vm: jolt.vm.eval.Vm, h: jolt.vm.value.JVal) -> Option<
 }
 
 pub fn spawn_fiber(mut vm: jolt.vm.eval.Vm, thunk: jolt.vm.value.JVal, pool_id: u32) -> Result<jolt.vm.value.JVal, str> {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
     let saved = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, thunk)
 
@@ -369,6 +393,9 @@ pub fn spawn_fiber(mut vm: jolt.vm.eval.Vm, thunk: jolt.vm.value.JVal, pool_id: 
 }
 
 pub fn begin_park(mut vm: jolt.vm.eval.Vm, slot: u32, result_reg: u16, chan_id: u32) -> (u64, u64) {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
     let su = slot.to_u64()
     let wg = vm.next_wait_gen
     vm.next_wait_gen += 1
@@ -610,6 +637,9 @@ pub fn set_park_deadline(mut vm: jolt.vm.eval.Vm, slot: u32, timeout_ms: u64, ti
 }
 
 pub fn yield_current_tail(mut vm: jolt.vm.eval.Vm, result_reg: u16, is_tail: bool) {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
     let slot = vm.cur_fiber_slot
     if slot == jolt.vm.value.NO_ID {
         return

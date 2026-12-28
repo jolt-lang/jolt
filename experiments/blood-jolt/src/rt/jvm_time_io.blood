@@ -1910,9 +1910,12 @@ pub fn dispatch_jvm_static_pure(
             return .Ok(jolt.rt.jvm_lang_math.get_properties_map(mut heap, mut store))
         }
         if member == "identityHashCode" && args.len() == 1 {
-            return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_lang_math.identity_hash_code(args[0]).to_i64()))
+            return .Ok(jolt.vm.value.JVal.fixnum(jolt.rt.jvm_lang_math.identity_hash_code_in_heap(mut heap, args[0]).to_i64()))
         }
         if member == "arraycopy" && args.len() == 5 {
+            if heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_commit_all(mut heap)
+            }
             return jolt.rt.jvm_lang_math.system_arraycopy(heap, mut store, args)
         }
         if member == "gc" && args.is_empty() {
@@ -2498,6 +2501,9 @@ pub fn dispatch_jvm_method(
     }
 
     if jolt.rt.jvm_nio_util.get_jvm_obj(heap, recv) is .Some((_, kind, pidx)) {
+        if heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_commit_all(mut heap)
+        }
         if kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUILDER || kind == jolt.rt.jvm_nio_util.JVM_KIND_STRING_BUFFER {
             if method == "append" && args.len() == 1 { return jolt.rt.jvm_nio_util.sb_append(heap, mut store, recv, args[0]) }
             if method == "append" && args.len() == 3 { return jolt.rt.jvm_nio_util.sb_append_range(heap, mut store, recv, args[0], arg_i64(heap, args[1])?, arg_i64(heap, args[2])?) }

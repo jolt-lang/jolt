@@ -192,12 +192,13 @@ pub struct JitPlan {
     pub rt_mm_resolve_hid: u32
 }
 
-// The compiler entry takes a numeric object ID. The runtime entry takes
-// the object itself. Both emitters must agree on arity and receiver layout.
+// Both resolver entry points take an object reference. The shared world
+// can remap it when transferring a closure to another worker.
 pub fn multimethod_receiver_tag(plan: JitPlan, hid: u32, argc: u16) -> Option<u64> {
     if argc != 2 || hid == jolt.vm.value.NO_ID { return .None }
-    if hid == plan.comp_mm_resolve_hid { return .Some(jolt.jit.host.JVAL_FIXNUM_TAG) }
-    if hid == plan.rt_mm_resolve_hid { return .Some(jolt.jit.host.JVAL_TAG16_OBJ) }
+    if hid == plan.comp_mm_resolve_hid || hid == plan.rt_mm_resolve_hid {
+        return .Some(jolt.jit.host.JVAL_TAG16_OBJ)
+    }
     .None
 }
 

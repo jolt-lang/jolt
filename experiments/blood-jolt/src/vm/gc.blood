@@ -114,6 +114,9 @@ pub fn GcState.new() -> GcState {
 }
 
 pub fn begin_mark(mut gc: GcState, mut heap: jolt.vm.heap.Heap) {
+    // Sweep may reuse slots and compact any of the four packed slabs.
+    // Even callers outside the evaluator must retire arena marks first.
+    if heap.arena_depth > 0u32 { jolt.vm.arena.arena_commit_all(mut heap) }
     gc.obj_marked_bits = std.mem.take(mut heap.obj_marked_bits)
     gc.str_marked_bits = std.mem.take(mut heap.intern.strings.marked_bits)
     gc.vec_marked_bits = std.mem.take(mut heap.vec_marked_bits)
@@ -591,6 +594,11 @@ pub fn sweep_heap_with_dead(
     collect_dead: bool
 ) -> GcStats {
     let has_jvm_ids = !heap.jvm_val_ids.is_empty()
+    let has_edit_toks = !heap.active_edit_tokens.is_empty()
+    let has_canon_hashes = !heap.canonical_hashes.is_empty()
+    let has_shared_maps = !heap.local_to_shared.is_empty()
+    let has_ref_versions = !heap.local_ref_versions.is_empty()
+    let has_str_hashes = !heap.canonical_str_hashes.is_empty()
     let freed_objs: u64 = 0
     let dead_obj_est: u64 = 0u64
     let obj_words = heap.obj_alive_bits.len()
@@ -651,6 +659,8 @@ pub fn sweep_heap_with_dead(
                         }
                     }
                     heap.objs[i].alive = false
+                    heap.objs[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
+                    heap.objs[i].local_rc = jolt.vm.heap.RC_UNPROVED
                     heap.objs[i].gen = old_gen + 1u32
                     let can_recycle = if jval_pool_open {
                         match heap.objs[i].obj {
@@ -673,6 +683,20 @@ pub fn sweep_heap_with_dead(
                     } else {
                         heap.objs[i].obj = .Free
                     }
+                    if has_ref_versions { let _ = heap.local_ref_versions.remove(i.to_u32()) }
+                    if has_edit_toks {
+                        let _ = heap.active_edit_tokens.remove(i.to_u32())
+                    }
+                    if has_canon_hashes {
+                        let _ = heap.canonical_hashes.remove(jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen))
+                    }
+                    if has_shared_maps {
+                        let gk = jolt.vm.heap.heap_obj_gen_key(i.to_u32(), old_gen)
+                        if heap.local_to_shared.remove(gk) is .Some(sid) {
+                            heap.released_objs.push(sid)
+                            if heap.shared_to_local.lookup(sid) == .Some(i.to_u32()) { let _ = heap.shared_to_local.remove(sid) }
+                        }
+                    }
                     heap.free_objs.push(i.to_u32())
                     heap.live_objs -= 1
                     freed_objs += 1
@@ -682,6 +706,7 @@ pub fn sweep_heap_with_dead(
         }
     }
 
+    let has_shared_str_maps = !heap.local_str_to_shared.is_empty()
     let freed_strings: u64 = 0
     let sw = heap.intern.strings.alive_bits.len()
     while sw > 0u64 {
@@ -702,12 +727,27 @@ pub fn sweep_heap_with_dead(
                 let i = base + bit
                 alive_w ^= mask
                 if i < heap.intern.strings.entries.len() && heap.intern.strings.entries[i].alive {
+                    let old_sgen = heap.intern.strings.entries[i].gen
                     heap.intern.strings.entries[i].alive = false
-                    heap.intern.strings.entries[i].gen += 1u32
+                    heap.intern.strings.entries[i].gen = old_sgen + 1u32
                     heap.intern.strings.entries[i].text = ""
                     heap.intern.strings.entries[i].cp_len = 0
                     heap.intern.strings.entries[i].java_hash = 0
                     heap.intern.strings.entries[i].hasheq = 0
+                    if has_str_hashes {
+                        let _ = heap.canonical_str_hashes.remove(jolt.vm.heap.heap_str_gen_key(i.to_u32(), old_sgen))
+                    }
+                    if has_shared_str_maps {
+                        let sk = jolt.vm.heap.heap_str_gen_key(i.to_u32(), old_sgen)
+                        if heap.local_str_to_shared.remove(sk) is .Some(sh_id) {
+                            heap.released_strs.push(sh_id)
+                            if heap.shared_str_to_local.get_view(sh_id) is .Some(mapped_sid) {
+                                if mapped_sid.to_owned() == i.to_u32() {
+                                    let _ = heap.shared_str_to_local.remove(sh_id)
+                                }
+                            }
+                        }
+                    }
                     heap.intern.strings.free_ids.push(i.to_u32())
                     heap.intern.strings.live_count -= 1
                     freed_strings += 1
@@ -738,6 +778,8 @@ pub fn sweep_heap_with_dead(
                 alive_w ^= mask
                 if i < heap.vec_nodes.len() && heap.vec_nodes[i].alive {
                     heap.vec_nodes[i].alive = false
+                    heap.vec_nodes[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
+                    heap.vec_nodes[i].local_rc = jolt.vm.heap.RC_UNPROVED
                     heap.vec_nodes[i].gen += 1u32
                     heap.vec_nodes[i].edit_id = 0
                     heap.vec_nodes[i].kind = .Free
@@ -773,6 +815,8 @@ pub fn sweep_heap_with_dead(
                 alive_w ^= mask
                 if i < heap.hamt_nodes.len() && heap.hamt_nodes[i].alive {
                     heap.hamt_nodes[i].alive = false
+                    heap.hamt_nodes[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
+                    heap.hamt_nodes[i].local_rc = jolt.vm.heap.RC_UNPROVED
                     heap.hamt_nodes[i].gen += 1u32
                     heap.hamt_nodes[i].edit_id = 0
                     heap.hamt_nodes[i].kind = .Free
@@ -807,6 +851,8 @@ pub fn sweep_heap_with_dead(
                 alive_w ^= mask
                 if i < heap.btree_nodes.len() && heap.btree_nodes[i].alive {
                     heap.btree_nodes[i].alive = false
+                    heap.btree_nodes[i].flags = jolt.vm.heap.SLOT_FLAG_NONE
+                    heap.btree_nodes[i].local_rc = jolt.vm.heap.RC_UNPROVED
                     heap.btree_nodes[i].gen += 1u32
                     heap.btree_nodes[i].leaf = false
                     heap.btree_nodes[i].off = 0u32
@@ -822,9 +868,9 @@ pub fn sweep_heap_with_dead(
 
     compact_btree_entries(mut heap)
 
-    if freed_objs > 0u64 || jval_compacted || pair_compacted {
+    if freed_objs > 0u64 || freed_vec_nodes > 0u64 || jval_compacted || pair_compacted {
         heap.mirror_gen += 1u64
-        heap.dirty_objs.clear()
+        jolt.vm.heap.clear_dirty(mut heap)
     }
 
     let total_live = jolt.vm.heap.total_live_count(heap)

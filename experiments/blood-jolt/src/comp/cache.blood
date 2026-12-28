@@ -3159,6 +3159,8 @@ pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
             let prev_gen = vm.heap.objs[id].gen
             vm.heap.objs[id] = jolt.vm.heap.HeapSlot {
                 alive: false
+                flags: jolt.vm.heap.SLOT_FLAG_NONE
+                local_rc: jolt.vm.heap.RC_UNPROVED
                 gen: prev_gen
                 obj: .Free
             }
@@ -3181,6 +3183,8 @@ pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
             let prev_gen = vm.heap.vec_nodes[id].gen
             vm.heap.vec_nodes[id] = jolt.vm.heap.VecNodeSlot {
                 alive: false
+                flags: jolt.vm.heap.SLOT_FLAG_NONE
+                local_rc: jolt.vm.heap.RC_UNPROVED
                 gen: prev_gen
                 edit_id: 0u64
                 kind: .Free
@@ -3204,6 +3208,8 @@ pub fn rollback_install_tx(mut vm: jolt.vm.eval.Vm, move tx: EnvInstallTx) {
             let prev_gen = vm.heap.hamt_nodes[id].gen
             vm.heap.hamt_nodes[id] = jolt.vm.heap.HamtNodeSlot {
                 alive: false
+                flags: jolt.vm.heap.SLOT_FLAG_NONE
+                local_rc: jolt.vm.heap.RC_UNPROVED
                 gen: prev_gen
                 edit_id: 0u64
                 kind: .Free
@@ -3548,6 +3554,9 @@ priv fn install_cached_ns_body(
                 jolt.vm.heap.alloc_obj(mut vm.heap, .RegexObj { pattern: pattern.clone(), compiled_id })
             }
         }
+        // Objects are installed in dependency order. Freeze every node, including
+        // nested constants, before exposing the graph to any prototype.
+        jolt.vm.heap.mark_obj_const_immutable(mut vm.heap, rebuilt)
         obj_vals.push(rebuilt)
     }
 

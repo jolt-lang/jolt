@@ -356,6 +356,9 @@ priv fn read(x: Value, regs: [u64], base: u64, tmp: [u64]) -> u64 {
 // original helper with its untouched arguments, even after an overflow.
 pub fn run(t: Trace, vm: jolt.vm.eval.Vm, slot: u32, mut regs: Vec<u64>, base: u64) -> bool {
     if t.captured {
+        // Use the real capture path when it must commit an arena or revoke
+        // ownership of a collection held by another frame.
+        if vm.heap.arena_depth > 0 || !vm.heap.active_edit_tokens.is_empty() { return false }
         if jolt.vm.cont.check_multishot_capture(vm, slot) is .Err(_) { return false }
         // Invoking a continuation during unwind, or re-entering a spent
         // one-shot escape extent, requires the VM's full extent checks.

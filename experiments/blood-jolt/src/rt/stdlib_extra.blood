@@ -204,8 +204,13 @@ priv fn macro_for(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeH
 
 priv fn macro_io_bang(mut vm: jolt.vm.eval.Vm, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
     let start: u64 = 2
-    if args.len() > 2 && args[2].is_string() { start = 3 }
-    let do_items: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, .None, "do")]
+    let msg_v = jolt.vm.value.JVal.nil()
+    if args.len() > 2 && args[2].is_string() {
+        msg_v = args[2]
+        start = 3
+    }
+    let check_call = mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "__stm-check-io"), msg_v])
+    let do_items: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, .None, "do"), check_call]
     for i in start..args.len() { do_items.push(args[i]) }
     .Ok(mk_list(mut vm.heap, do_items))
 }
@@ -295,9 +300,16 @@ priv fn macro_future(mut vm: jolt.vm.eval.Vm, args: [jolt.vm.value.JVal]) -> Res
 }
 
 priv fn macro_dosync(mut vm: jolt.vm.eval.Vm, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
-    let body: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, .None, "do")]
+    let body: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, .None, "fn"), mk_vec(mut vm.heap, [])]
     for i in 2..args.len() { body.push(args[i]) }
-    .Ok(mk_list(mut vm.heap, body))
+    .Ok(mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("clojure.core"), "dosync*"), mk_list(mut vm.heap, body)]))
+}
+
+priv fn macro_with_arena(mut vm: jolt.vm.eval.Vm, args: [jolt.vm.value.JVal], with_stats: bool) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    let body: Vec<jolt.vm.value.JVal> = [mk_sym(mut vm.heap, .None, "fn"), mk_vec(mut vm.heap, [])]
+    for i in 2..args.len() { body.push(args[i]) }
+    let callee = if with_stats { "call-with-arena-stats" } else { "call-with-arena" }
+    .Ok(mk_list(mut vm.heap, [mk_sym(mut vm.heap, .Some("jolt.arena"), callee), mk_list(mut vm.heap, body)]))
 }
 
 priv fn macro_with_precision(mut vm: jolt.vm.eval.Vm, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
@@ -1469,6 +1481,9 @@ priv fn dispatch_jolt_host_extra(
                     let u = ea.as_obj_id().to_u64()
                     if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
                         let nv = jolt.vm.ops.map_assoc(mut vm.heap, val, args[0], args[1]).ok() ?? val
+                        if vm.heap.arena_depth > 0u32 {
+                            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(ea.as_obj_id()), nv)
+                        }
                         vm.heap.objs[u].obj = .Atom { val: nv, meta, validator, watches }
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
                     }
@@ -1505,6 +1520,9 @@ priv fn dispatch_jolt_host_extra(
                     let u = ea.as_obj_id().to_u64()
                     if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
                         let nv = jolt.vm.ops.map_assoc(mut vm.heap, val, args[0], args[1]).ok() ?? val
+                        if vm.heap.arena_depth > 0u32 {
+                            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(ea.as_obj_id()), nv)
+                        }
                         vm.heap.objs[u].obj = .Atom { val: nv, meta, validator, watches }
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
                     }
@@ -1524,6 +1542,9 @@ priv fn dispatch_jolt_host_extra(
                         let sub_m = jolt.vm.ops.map_get(vm.heap, val, args[0], vm.heap.empty_map_val)
                         let nsub = jolt.vm.ops.map_assoc(mut vm.heap, sub_m, args[1], args[2]).ok() ?? sub_m
                         let nv = jolt.vm.ops.map_assoc(mut vm.heap, val, args[0], nsub).ok() ?? val
+                        if vm.heap.arena_depth > 0u32 {
+                            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(ea.as_obj_id()), nv)
+                        }
                         vm.heap.objs[u].obj = .Atom { val: nv, meta, validator, watches }
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
                     }
@@ -1712,7 +1733,11 @@ priv fn io_track_writer(
         let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(items.len() + 1)
         for it in items { out.push(it) }
         out.push(entry)
-        vm.heap.objs[u].obj = .Atom { val: mk_vec(mut vm.heap, out), meta, validator, watches }
+        let nv = mk_vec(mut vm.heap, out)
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(av.as_obj_id()), nv)
+        }
+        vm.heap.objs[u].obj = .Atom { val: nv, meta, validator, watches }
         jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
     }
 }
@@ -1777,7 +1802,11 @@ priv fn io_flush_tracked_writers_for(
     }
     if changed {
         if vm.heap.objs[u].obj is .Atom { meta, validator, watches, .. } {
-            vm.heap.objs[u].obj = .Atom { val: mk_vec(mut vm.heap, updated), meta, validator, watches }
+            let nv = mk_vec(mut vm.heap, updated)
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(av.as_obj_id()), nv)
+            }
+            vm.heap.objs[u].obj = .Atom { val: nv, meta, validator, watches }
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
         }
     }
@@ -1954,7 +1983,11 @@ priv fn dispatch_io_pure(
                 cur.push(content)
                 let cf: Vec<jolt.vm.value.JVal> = []
                 for f in fields { cf.push(f) }
-                cf[2] = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                let ns_v = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), ns_v)
+                }
+                cf[2] = ns_v
                 vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
             }
             return .Ok(jolt.vm.value.JVal.nil())
@@ -2072,7 +2105,11 @@ priv fn dispatch_io_effect(
                 cur.push(content)
                 let cf: Vec<jolt.vm.value.JVal> = []
                 for f in fields { cf.push(f) }
-                cf[2] = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                let ns_v = jolt.vm.heap.alloc_string(mut vm.heap, cur)
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), ns_v)
+                }
+                cf[2] = ns_v
                 vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
             }
             return .Ok(jolt.vm.value.JVal.nil())
@@ -2692,6 +2729,9 @@ priv fn add_root_counters(mut vm: jolt.vm.eval.Vm, summary: jolt.vm.value.JVal) 
                 nv = jolt.vm.ops.map_assoc(mut vm.heap, nv, kw, jolt.vm.value.JVal.fixnum(cur + delta)).ok() ?? nv
             }
         }
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(rc_ref.as_obj_id()), nv)
+        }
         vm.heap.objs[u].obj = .Atom { val: nv, meta, validator, watches }
         jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
     }
@@ -2727,6 +2767,9 @@ priv fn bump_counter(mut vm: jolt.vm.eval.Vm, key: str) {
         let kw = mk_kw(mut vm.heap, .None, key)
         let cur = jolt.vm.ops.as_i64_exact(vm.heap, jolt.vm.ops.map_get(vm.heap, val, kw, jolt.vm.value.JVal.fixnum(0))) ?? 0
         let nv = jolt.vm.ops.map_assoc(mut vm.heap, val, kw, jolt.vm.value.JVal.fixnum(cur + 1)).ok() ?? val
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(rc_ref.as_obj_id()), nv)
+        }
         vm.heap.objs[u].obj = .Atom { val: nv, meta, validator, watches }
         jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
         return
@@ -2745,6 +2788,9 @@ priv fn bump_counter(mut vm: jolt.vm.eval.Vm, key: str) {
         let kw = mk_kw(mut vm.heap, .None, key)
         let cur = jolt.vm.ops.as_i64_exact(vm.heap, jolt.vm.ops.map_get(vm.heap, val, kw, jolt.vm.value.JVal.fixnum(0))) ?? 0
         let nv = jolt.vm.ops.map_assoc(mut vm.heap, val, kw, jolt.vm.value.JVal.fixnum(cur + 1)).ok() ?? val
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(rc_ref.as_obj_id()), nv)
+        }
         cf[0] = nv
         vm.heap.objs[u].obj = .DeftypeInstance { type_id, fields: move cf }
     }
@@ -2770,7 +2816,7 @@ priv fn make_mm_closure(
     vm.env.multimethods.push(mm_oid)
     vm.env.multimethod_version += 1
     let k_jmm = mk_kw(mut vm.heap, .Some("jolt"), "multimethod")
-    let meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k_jmm, jolt.vm.value.JVal.fixnum(mm_oid.to_i64()))])
+    let meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k_jmm, jolt.vm.value.JVal.obj_id(mm_oid))])
     let cl = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure {
         proto_id: rt.mm_call_proto_id
         upvalues: [jolt.vm.value.JVal.obj_id(mm_oid)]
@@ -2790,9 +2836,13 @@ priv fn mm_add_direct(mut vm: jolt.vm.eval.Vm, mm_oid: u32, dval: jolt.vm.value.
     }
     if info_opt is .Some((name, dispatch_fn, default_val, hierarchy_var, method_table, prefer_table, version)) {
         let mt = jolt.vm.ops.map_assoc(mut vm.heap, method_table, dval, fval).ok() ?? method_table
+        if vm.heap.arena_depth > 0u32 {
+            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(mm_oid), mt)
+        }
         vm.heap.objs[mu].obj = .Multimethod(std.Box.new(jolt.vm.heap.MultimethodData {
             name: move name, dispatch_fn, default_val, hierarchy_var, method_table: mt, prefer_table, cache_map: jolt.vm.value.JVal.nil(), cache_hier: jolt.vm.value.JVal.nil(), version: version + 1
         }))
+        if !vm.env.multimethods.contains(mm_oid) { vm.env.multimethods.push(mm_oid) }
         jolt.vm.heap.mark_obj_dirty(mut vm.heap, mm_oid)
         vm.env.multimethod_version += 1
     }
@@ -3808,7 +3858,11 @@ priv fn dispatch_test(
                 }
             }
             if !replaced { out.push(entry) }
-            vm.heap.objs[u].obj = .Atom { val: mk_vec(mut vm.heap, out), meta, validator, watches }
+            let nv = mk_vec(mut vm.heap, out)
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(u.to_u32()), nv)
+            }
+            vm.heap.objs[u].obj = .Atom { val: nv, meta, validator, watches }
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
         }
         return .Ok(entry)
@@ -5705,6 +5759,8 @@ pub fn dispatch_stdlib_host(
     if full_name == "clojure.core/defprotocol" { return .Some(macro_defprotocol(mut vm, mut rt, args)) }
     if full_name == "clojure.core/future" { return .Some(macro_future(mut vm, args)) }
     if full_name == "clojure.core/dosync" { return .Some(macro_dosync(mut vm, args)) }
+    if full_name == "jolt.arena/with-arena" { return .Some(macro_with_arena(mut vm, args, false)) }
+    if full_name == "jolt.arena/with-arena-stats" { return .Some(macro_with_arena(mut vm, args, true)) }
     if full_name == "clojure.core/with-precision" { return .Some(macro_with_precision(mut vm, args)) }
     if full_name == "clojure.core/simple-symbol?"
         || full_name == "clojure.core/distinct?"
@@ -5872,6 +5928,8 @@ pub fn install_stdlib_extra(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_native
     let _ = bind_macro(mut vm, "clojure.core", "future")
     let _ = bind_macro(mut vm, "clojure.core", "dosync")
     let _ = bind_macro(mut vm, "clojure.core", "with-precision")
+    let _ = bind_macro(mut vm, "jolt.arena", "with-arena")
+    let _ = bind_macro(mut vm, "jolt.arena", "with-arena-stats")
     for nm in core_extra_fn_names() {
         let _ = jolt.rt.seq_transduce.reg_bind_host(mut vm, "clojure.core", nm)
     }
@@ -6290,6 +6348,8 @@ pub fn register_stdlib_extra_host_fns(mut vm: jolt.vm.eval.Vm) {
     for nm in se_internal_names() { let _ = jolt.vm.eval.register_host_fn(mut vm, "__se/$nm") }
     let core_macros: [str] = ["for", "io!", "with-out-str", "with-in-str", "defprotocol", "future", "dosync", "with-precision"]
     for nm in core_macros { let _ = jolt.vm.eval.register_host_fn(mut vm, "clojure.core/$nm") }
+    let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.arena/with-arena")
+    let _ = jolt.vm.eval.register_host_fn(mut vm, "jolt.arena/with-arena-stats")
     for nm in core_extra_fn_names() { let _ = jolt.vm.eval.register_host_fn(mut vm, "clojure.core/$nm") }
     for nm in math_fn_names() { let _ = jolt.vm.eval.register_host_fn(mut vm, "clojure.math/$nm") }
     let test_all: [str] = [

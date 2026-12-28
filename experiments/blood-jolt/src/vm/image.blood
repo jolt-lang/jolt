@@ -7,8 +7,8 @@ namespace jolt.vm.image
 //   [4..8]   format_version       : u32 = 1
 //   [8..12]  value_layout_version : u32 = 1
 //   [12..16] opcode_version       : u32 = 1
-//   [16..20] heap_schema_version  : u32 = 7
-//   [20..24] host_abi_version     : u32 = 1
+//   [16..20] heap_schema_version  : u32 = 8
+//   [20..24] host_abi_version     : u32 = 2
 //   [24..32] build_fingerprint    : u64
 //   [32..40] payload_len          : u64
 //   [40..48] checksum             : u64 (FNV-1a 64-bit over payload bytes)
@@ -25,8 +25,12 @@ pub const OPCODE_VERSION: u32 = 1
 // readers assume its index always names the first unread queue element.
 // Version 7 stores a ChunkedSeq's backing vector by reference. Loading an
 // older inline chunk as a vector reference would misread the payload.
-pub const HEAP_SCHEMA_VERSION: u32 = 7
-pub const HOST_ABI_VERSION: u32 = 1
+// Version 8 pins restored collection storage as shared across worker
+// domains. Mutable objects keep their own mutability after thawing.
+pub const HEAP_SCHEMA_VERSION: u32 = 8
+// Multimethod host calls now carry a relocatable JVal, not a heap index.
+// Reject older JIMG and JBC1 code, including its unsafe ownership proofs.
+pub const HOST_ABI_VERSION: u32 = 2
 pub const HEADER_SIZE: u64 = 48
 
 // Section tags
@@ -1714,6 +1718,8 @@ priv fn decode_vec_nodes(
             VEC_NODE_FREE => {
                 slots.push(jolt.vm.heap.VecNodeSlot {
                     alive: false
+                    flags: jolt.vm.heap.SLOT_FLAG_NONE
+                    local_rc: jolt.vm.heap.RC_UNPROVED
                     gen
                     edit_id: 0
                     kind: .Free
@@ -1725,6 +1731,8 @@ priv fn decode_vec_nodes(
                 let children = read_u32_vec(sec, mut at, "vec_nodes.internal.children")?
                 slots.push(jolt.vm.heap.VecNodeSlot {
                     alive: true
+                    flags: jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+                    local_rc: jolt.vm.heap.RC_PINNED
                     gen
                     edit_id
                     kind: .Internal { children: move children }
@@ -1740,6 +1748,8 @@ priv fn decode_vec_nodes(
                 }
                 slots.push(jolt.vm.heap.VecNodeSlot {
                     alive: true
+                    flags: jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+                    local_rc: jolt.vm.heap.RC_PINNED
                     gen
                     edit_id
                     kind: .RrbBranch { sizes: move sizes, children: move children }
@@ -1767,6 +1777,8 @@ priv fn decode_vec_nodes(
                 let off = if item_len == 0u64 { 0u32 } else { base.to_u32() }
                 slots.push(jolt.vm.heap.VecNodeSlot {
                     alive: true
+                    flags: jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+                    local_rc: jolt.vm.heap.RC_PINNED
                     gen
                     edit_id
                     kind: .Leaf { off, len: item_len.to_u8() }
@@ -1803,6 +1815,8 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
             HAMT_NODE_FREE => {
                 slots.push(jolt.vm.heap.HamtNodeSlot {
                     alive: false
+                    flags: jolt.vm.heap.SLOT_FLAG_NONE
+                    local_rc: jolt.vm.heap.RC_UNPROVED
                     gen
                     edit_id: 0
                     kind: .Free
@@ -1856,6 +1870,8 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
                 }
                 slots.push(jolt.vm.heap.HamtNodeSlot {
                     alive: true
+                    flags: jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+                    local_rc: jolt.vm.heap.RC_PINNED
                     gen
                     edit_id
                     kind: .Bitmap { bitmap, off, len: ecnt.to_u8() }
@@ -1891,6 +1907,8 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
                 at += pair_cnt * 8
                 slots.push(jolt.vm.heap.HamtNodeSlot {
                     alive: true
+                    flags: jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+                    local_rc: jolt.vm.heap.RC_PINNED
                     gen
                     edit_id
                     kind: .Collision { hash, keys: move keys, vals: move vals }
@@ -1976,6 +1994,8 @@ priv fn decode_heap_objs(
         if tag == OBJ_FREE {
             objs.push(jolt.vm.heap.HeapSlot {
                 alive: false
+                flags: jolt.vm.heap.SLOT_FLAG_NONE
+                local_rc: jolt.vm.heap.RC_UNPROVED
                 gen
                 obj: .Free
             })
@@ -1999,6 +2019,8 @@ priv fn decode_heap_objs(
             })
             objs.push(jolt.vm.heap.HeapSlot {
                 alive: true
+                flags: jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+                local_rc: jolt.vm.heap.RC_PINNED
                 gen
                 obj: .SortedMap {
                     comparator: jolt.vm.value.JVal.nil()
@@ -2026,6 +2048,8 @@ priv fn decode_heap_objs(
             })
             objs.push(jolt.vm.heap.HeapSlot {
                 alive: true
+                flags: jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+                local_rc: jolt.vm.heap.RC_PINNED
                 gen
                 obj: .BTreeSeq {
                     stack: []
@@ -2038,8 +2062,17 @@ priv fn decode_heap_objs(
             continue
         }
         let obj = decode_one_heap_obj(tag, sec, mut at, i, mut jval_slab, mut pair_slab)?
+        // Shared mutable boot objects must remain writable by the guest.
+        let slot_flags = match obj {
+            .Atom { .. } | .Volatile { .. } | .MutCell { .. } | .BindingCell { .. }
+            | .Delay { .. } | .LazySeq { .. } | .Promise { .. } | .Future(_)
+            | .DeftypeInstance { .. } | .JvmObj { .. } => jolt.vm.heap.SLOT_FLAG_SHARED
+            _ => jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+        }
         objs.push(jolt.vm.heap.HeapSlot {
             alive: true
+            flags: slot_flags
+            local_rc: jolt.vm.heap.RC_PINNED
             gen
             obj: move obj
         })
@@ -3959,6 +3992,33 @@ priv fn thaw_vm_inner(
         mirror_tracking: false
         dirty_objs: []
         free_jval_vecs: []
+        domain_id: 0u32
+        ownership_epoch: 1u64
+        owned_edit_count: 0u64
+        owned_fallback_count: 0u64
+        active_edit_tokens: Map.new()
+        arena_gen_floor: 0u32
+        arena_trunc_mark: std.u64.MAX
+        arena_trunc_vec_mark: std.u64.MAX
+        arena_trunc_hi: 0u64
+        arena_depth: 0u32
+        next_arena_id: 1u64
+        arena_owner_fiber: 0u64
+        arena_frames: []
+        arena_stats: jolt.vm.heap.ArenaTelemetry.empty()
+        arena_touched_objs: []
+        arena_touched_strs: []
+        arena_dirty_outer: []
+        canonical_str_hashes: Map.new()
+        local_ref_versions: Map.new()
+        code_ids: jolt.vm.shared_world.CodeIds.new(), published_vars: 0u64, published_mm_ver: 0u64, published_proto_ver: 0u64
+        released_objs: [], released_strs: []
+        parked_promises: []
+        canonical_hashes: Map.new()
+        local_to_shared: Map.new()
+        shared_to_local: Map.new()
+        local_str_to_shared: Map.new()
+        shared_str_to_local: Map.new()
     }
 
     let bounds = TableBounds {
@@ -4034,6 +4094,12 @@ priv fn thaw_vm_inner(
             mode: pbs.mode
             meta: rm
         }
+    }
+
+    // B+tree nodes are rebuilt here, after the other shared pools are decoded.
+    for i in 0..heap.btree_nodes.len() {
+        heap.btree_nodes[i].flags = jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+        heap.btree_nodes[i].local_rc = jolt.vm.heap.RC_PINNED
     }
 
     // Validate & remap FnProtos + rewrite OP_CALL_HOST + verify bytecode.
@@ -4249,6 +4315,8 @@ priv fn thaw_vm_inner(
         switch_caches: Map.new()
         scheduler_depth: 0u32
         lazy_in_flight: Map.new()
+        multicore_active: false
+        active_txn_count: 0u32
     }
     .Ok(move vm)
 }

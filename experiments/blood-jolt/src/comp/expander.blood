@@ -2397,7 +2397,7 @@ priv fn invoke_macro_with(
     }
     vm.ready_queue = move saved_queue
     vm.ready_head = saved_head
-    vm.cur_fiber_slot = saved_cur
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
     if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
@@ -2448,7 +2448,7 @@ priv fn force_lazy_node(
                 .Ok(next_v) => {
                     vm.heap.objs[u].obj = .LazySeq { thunk: nil_v, seq_val: next_v, realized: true, meta }
                     if vm.heap.mirror_tracking {
-                        vm.heap.dirty_objs.push(u.to_u32())
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
                     }
                     cur = next_v
                     steps += 1u32

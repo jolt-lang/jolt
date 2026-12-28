@@ -271,6 +271,8 @@ pub struct Fiber {
     pub error: jolt.vm.value.JVal
     pub monitors: Vec<jolt.vm.value.JVal>
     pub held_monitors: Vec<u64>
+    pub held_shared_monitors: Vec<u64>
+    pub shared_wait_deadline: u64
     pub join_waiters: Vec<JoinWaiter>
     pub pool_id: u32
     pub entry_epoch: u64
@@ -328,6 +330,8 @@ pub fn Fiber.new_empty(
         error: nil_v
         monitors: []
         held_monitors: []
+        held_shared_monitors: []
+        shared_wait_deadline: 0u64
         join_waiters: []
         pool_id
         entry_epoch: 1

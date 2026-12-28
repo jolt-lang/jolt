@@ -1,0 +1,582 @@
+namespace jolt.comp.ownership
+
+// Static Ownership & Edit-Chain Analysis for Blood Jolt (Wave 2).
+//
+// Inspired directly by `jolt-core/jolt/passes/{facts,edit_chains,loop_maps}.clj`
+// and hardened against all Astra Review C4/C5/H4/H7 soundness hazards:
+//   - Defaults all unproved values to non-editable; owned edits are emitted ONLY
+//     when static proof establishes unique ownership + runtime capability token.
+//   - Rejects self-referencing edits like `(assoc m :prev m)` (Astra C4).
+//   - Rejects sibling recur-arg aliasing like `(recur (assoc m :x 1) m)` (Astra C4).
+//   - Rejects closures, try/catch/finally, binding*, set!, def, nested loops,
+//     and opaque calls observing the accumulator (Astra C4/H4).
+//   - Rejects callback-capable keys/comparators unless scalar/safe (Astra H7).
+//   - Straight-line nested edit chains `(assoc (assoc m :a 1) :b 2)` / `(-> m ...)`
+//     never mutate the base `m` (innermost uses persistent edit; outer links
+//     mutate only freshly-allocated anonymous intermediates in place!).
+
+priv fn is_sym_bare(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
+    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
+        return ns_o.is_none() && nm == target
+    }
+    false
+}
+
+priv fn is_core_op_sym(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, target: str) -> bool {
+    if jolt.comp.form.symbol_parts(heap, v) is .Some((ns_o, nm)) {
+        if nm != target { return false }
+        return match ns_o {
+            .None => true
+            .Some(ns_s) => ns_s == "clojure.core"
+        }
+    }
+    false
+}
+
+// Conservative pure scalar key check (Astra H7: no user-defined comparator/hashCode callbacks).
+pub fn is_safe_edit_key_form(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal) -> bool {
+    if form.is_nil() || form.is_bool() || form.is_fixnum() || form.is_char() || form.is_keyword() || form.is_string() {
+        return true
+    }
+    if form.is_obj() {
+        let u = form.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            if heap.objs[u].obj is .Long64(_) {
+                return true
+            }
+            if heap.objs[u].obj is .Symbol { .. } {
+                // Local symbol (typically loop counter or scalar local); runtime check still guards against deftypes/custom sorted maps.
+                return true
+            }
+        }
+    }
+    // Simple arithmetic expression producing a number (e.g. `(inc i)`, `(+ i 1)`).
+    if jolt.comp.form.is_list(heap, form) {
+        let items = jolt.comp.form.seq_items(heap, form)
+        if !items.is_empty() {
+            if is_core_op_sym(heap, items[0], "inc")
+                || is_core_op_sym(heap, items[0], "dec")
+                || is_core_op_sym(heap, items[0], "+")
+                || is_core_op_sym(heap, items[0], "-")
+                || is_core_op_sym(heap, items[0], "*")
+                || is_core_op_sym(heap, items[0], "unchecked-add")
+                || is_core_op_sym(heap, items[0], "unchecked-inc")
+                || is_core_op_sym(heap, items[0], "rem")
+                || is_core_op_sym(heap, items[0], "mod")
+                || is_core_op_sym(heap, items[0], "quot")
+                || is_core_op_sym(heap, items[0], "str")
+                || is_core_op_sym(heap, items[0], "keyword")
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Returns true if `form` syntactically mentions bare local symbol `name` anywhere.
+pub fn form_mentions_sym(heap: jolt.vm.heap.Heap, form: jolt.vm.value.JVal, name: str, depth: u32) -> bool {
+    if depth >= 64u32 {
+        return true // conservative on very deep ASTs
+    }
+    if is_sym_bare(heap, form, name) {
+        return true
+    }
+    if jolt.comp.form.is_list(heap, form) {
+        let items = jolt.comp.form.seq_items(heap, form)
+        if !items.is_empty() && is_sym_bare(heap, items[0], "quote") {
+            return false
+        }
+        for it in items {
+            if form_mentions_sym(heap, it, name, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if jolt.comp.form.is_vector(heap, form) {
+        let items = jolt.comp.form.seq_items(heap, form)
+        for it in items {
+            if form_mentions_sym(heap, it, name, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if jolt.vm.ops.is_map_val(heap, form) {
+        let pairs = jolt.vm.ops.map_entries_raw(heap, form)
+        for p in pairs {
+            if form_mentions_sym(heap, p.0, name, depth + 1u32) || form_mentions_sym(heap, p.1, name, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    if jolt.comp.form.is_set(heap, form) {
+        let items = jolt.comp.form.seq_items(heap, form)
+        for it in items {
+            if form_mentions_sym(heap, it, name, depth + 1u32) {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+// Var calls can be rebound with with-redefs. Only syntax guarantees allocation or a frozen constant.
+pub fn is_fresh_coll_init_form(
+    heap: jolt.vm.heap.Heap,
+    form: jolt.vm.value.JVal
+) -> bool {
+    if form.is_obj() {
+        let u = form.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            if heap.objs[u].obj is .Vector { .. } | .ArrayMap { .. } | .HashMap { .. } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_fresh_rooted_edit_chain_rec(
+    env: jolt.vm.var_ns.VmEnv,
+    heap: jolt.vm.heap.Heap,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    form: jolt.vm.value.JVal,
+    depth: u32
+) -> bool {
+    if depth >= 32u32 {
+        return false
+    }
+    if is_fresh_coll_init_form(heap, form) {
+        return true
+    }
+    if !jolt.comp.form.is_list(heap, form) {
+        return false
+    }
+    let items = jolt.comp.form.seq_items(heap, form)
+    if items.len() < 3 {
+        return false
+    }
+    let .Some((ns_o, nm)) = jolt.comp.form.symbol_parts(heap, items[0]) else {
+        return false
+    }
+    let is_core = match ns_o {
+        .None => !jolt.comp.expander.is_local(exp, nm) && is_unshadowed_core(env, cur_ns_id, nm)
+        .Some(ns_s) => ns_s == "clojure.core"
+    }
+    if !is_core {
+        return false
+    }
+    if nm == "assoc" && items.len() == 4 {
+        return is_safe_edit_key_form(heap, items[2])
+            && is_fresh_rooted_edit_chain_rec(env, heap, exp, cur_ns_id, items[1], depth + 1u32)
+    }
+    if nm == "conj" && items.len() == 3 {
+        return is_fresh_rooted_edit_chain_rec(env, heap, exp, cur_ns_id, items[1], depth + 1u32)
+    }
+    if nm == "dissoc" && items.len() == 3 {
+        return is_safe_edit_key_form(heap, items[2])
+            && is_fresh_rooted_edit_chain_rec(env, heap, exp, cur_ns_id, items[1], depth + 1u32)
+    }
+    false
+}
+
+// Returns true if `form` is a direct unshadowed collection-producing edit call whose
+// root is a proven fresh allocation (safe for an enclosing outer edit in a chain!).
+// Rejects chains rooted at arbitrary outer variables (Astra C2).
+pub fn is_anonymous_edit_chain_recv(
+    env: jolt.vm.var_ns.VmEnv,
+    heap: jolt.vm.heap.Heap,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    form: jolt.vm.value.JVal
+) -> bool {
+    if !jolt.comp.form.is_list(heap, form) {
+        return false
+    }
+    let items = jolt.comp.form.seq_items(heap, form)
+    if items.len() < 3 {
+        return false
+    }
+    let .Some((ns_o, nm)) = jolt.comp.form.symbol_parts(heap, items[0]) else {
+        return false
+    }
+    let is_core = match ns_o {
+        .None => !jolt.comp.expander.is_local(exp, nm) && is_unshadowed_core(env, cur_ns_id, nm)
+        .Some(ns_s) => ns_s == "clojure.core"
+    }
+    if !is_core {
+        return false
+    }
+    if nm == "assoc" && items.len() == 4 {
+        return is_safe_edit_key_form(heap, items[2])
+            && is_fresh_rooted_edit_chain_rec(env, heap, exp, cur_ns_id, items[1], 0u32)
+    }
+    if nm == "conj" && items.len() == 3 {
+        return is_fresh_rooted_edit_chain_rec(env, heap, exp, cur_ns_id, items[1], 0u32)
+    }
+    if nm == "dissoc" && items.len() == 3 {
+        return is_safe_edit_key_form(heap, items[2])
+            && is_fresh_rooted_edit_chain_rec(env, heap, exp, cur_ns_id, items[1], 0u32)
+    }
+    false
+}
+
+priv fn is_unshadowed_core(env: jolt.vm.var_ns.VmEnv, cnid: u32, name: str) -> bool {
+    if cnid == env.core_ns_id {
+        return true
+    }
+    let cu = cnid.to_u64()
+    if cu < env.namespaces.len() {
+        let ns_obj = env.namespaces[cu]
+        if ns_obj.mappings.contains(name) || ns_obj.exclusions.contains(name) {
+            return false
+        }
+        if ns_obj.refers.get_view(name) is .Some(vid) {
+            let vi = vid.to_owned().to_u64()
+            if vi < env.vars.len() && env.vars[vi].ns_name != "clojure.core" {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Check if `expr` is a valid linear edit chain rooted at `slot_name` (used in `recur` arg `slot_idx`).
+// Rejects any self-reference in keys/values like `(assoc m :prev m)` (Astra C4).
+pub fn is_valid_owned_edit_expr(
+    env: jolt.vm.var_ns.VmEnv,
+    heap: jolt.vm.heap.Heap,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    expr: jolt.vm.value.JVal,
+    slot_name: str,
+    depth: u32
+) -> bool {
+    if depth >= 32u32 {
+        return false
+    }
+    if is_sym_bare(heap, expr, slot_name) {
+        return true
+    }
+    if !jolt.comp.form.is_list(heap, expr) {
+        return false
+    }
+    let items = jolt.comp.form.seq_items(heap, expr)
+    if items.len() < 3 {
+        return false
+    }
+    let .Some((ns_o, nm)) = jolt.comp.form.symbol_parts(heap, items[0]) else {
+        return false
+    }
+    let is_core = match ns_o {
+        .None => !jolt.comp.expander.is_local(exp, nm) && is_unshadowed_core(env, cur_ns_id, nm)
+        .Some(ns_s) => ns_s == "clojure.core"
+    }
+    if !is_core {
+        return false
+    }
+    if nm == "assoc" && items.len() == 4 {
+        if !is_safe_edit_key_form(heap, items[2]) { return false }
+        if form_mentions_sym(heap, items[2], slot_name, 0u32) || form_mentions_sym(heap, items[3], slot_name, 0u32) {
+            return false
+        }
+        return is_valid_owned_edit_expr(env, heap, exp, cur_ns_id, items[1], slot_name, depth + 1u32)
+    }
+    if nm == "conj" && items.len() == 3 {
+        if form_mentions_sym(heap, items[2], slot_name, 0u32) {
+            return false
+        }
+        return is_valid_owned_edit_expr(env, heap, exp, cur_ns_id, items[1], slot_name, depth + 1u32)
+    }
+    if nm == "dissoc" && items.len() == 3 {
+        if !is_safe_edit_key_form(heap, items[2]) { return false }
+        if form_mentions_sym(heap, items[2], slot_name, 0u32) {
+            return false
+        }
+        return is_valid_owned_edit_expr(env, heap, exp, cur_ns_id, items[1], slot_name, depth + 1u32)
+    }
+    false
+}
+
+// Pure read-only check on a non-tail expression: allows ONLY pure lookups of `slot_name`
+// (never aliasing, storing, passing to opaque calls, capturing, or observing identity).
+priv fn check_expr_readonly_uses(
+    env: jolt.vm.var_ns.VmEnv,
+    heap: jolt.vm.heap.Heap,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    expr: jolt.vm.value.JVal,
+    slot_name: str,
+    depth: u32
+) -> bool {
+    if depth >= 48u32 {
+        return false
+    }
+    if !form_mentions_sym(heap, expr, slot_name, 0u32) {
+        return true
+    }
+    if is_sym_bare(heap, expr, slot_name) {
+        // Bare escape in non-tail position is forbidden!
+        return false
+    }
+    if !jolt.comp.form.is_list(heap, expr) {
+        // Mentioned inside a vector/map/set literal -> escapes into container! (Catches Astra C4 `[m]`).
+        return false
+    }
+    let items = jolt.comp.form.seq_items(heap, expr)
+    if items.is_empty() {
+        return true
+    }
+    // Keyword lookup `(:k m)` or `(:k m default)` where `m` is not in default.
+    if items[0].is_keyword() && (items.len() == 2 || items.len() == 3) {
+        if is_sym_bare(heap, items[1], slot_name) {
+            if items.len() == 3 && form_mentions_sym(heap, items[2], slot_name, 0u32) {
+                return false
+            }
+            return true
+        }
+    }
+    let .Some((ns_o, nm)) = jolt.comp.form.symbol_parts(heap, items[0]) else {
+        return false
+    }
+    if ns_o.is_none() {
+        // Control forms that don't capture or escape
+        if nm == "if" && (items.len() == 3 || items.len() == 4) {
+            let ok = check_expr_readonly_uses(env, heap, exp, cur_ns_id, items[1], slot_name, depth + 1u32)
+                && check_expr_readonly_uses(env, heap, exp, cur_ns_id, items[2], slot_name, depth + 1u32)
+            if items.len() == 4 {
+                return ok && check_expr_readonly_uses(env, heap, exp, cur_ns_id, items[3], slot_name, depth + 1u32)
+            }
+            return ok
+        }
+        if nm == "do" {
+            for i in 1..items.len() {
+                if !check_expr_readonly_uses(env, heap, exp, cur_ns_id, items[i], slot_name, depth + 1u32) {
+                    return false
+                }
+            }
+            return true
+        }
+        // Reject fn*, letfn*, try, loop*, binding*, set!, def, reify*, deftype* if they mention slot_name.
+        if nm == "fn*" || nm == "letfn*" || nm == "try" || nm == "loop*" || nm == "binding*"
+            || nm == "set!" || nm == "def" || nm == "reify*" || nm == "deftype*" || nm == "recur"
+        {
+            return false
+        }
+        if nm == "let*" && items.len() >= 2 && jolt.comp.form.is_vector(heap, items[1]) {
+            let bs = jolt.comp.form.seq_items(heap, items[1])
+            let shadowed = false
+            let bi: u64 = 0
+            while bi + 1 < bs.len() {
+                if !shadowed && !check_expr_readonly_uses(env, heap, exp, cur_ns_id, bs[bi + 1], slot_name, depth + 1u32) {
+                    return false
+                }
+                if is_sym_bare(heap, bs[bi], slot_name) {
+                    shadowed = true
+                }
+                bi += 2
+            }
+            if !shadowed {
+                for i in 2..items.len() {
+                    if !check_expr_readonly_uses(env, heap, exp, cur_ns_id, items[i], slot_name, depth + 1u32) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+    }
+    // Pure read-only core primitives on `slot_name`.
+    let is_core = match ns_o {
+        .None => !jolt.comp.expander.is_local(exp, nm) && is_unshadowed_core(env, cur_ns_id, nm)
+        .Some(ns_s) => ns_s == "clojure.core"
+    }
+    if is_core {
+        // A live Var such as count or get can be rebound to a function
+        // that retains the accumulator. Only recurse through operations whose
+        // arguments are themselves proven not to expose the collection.
+        if nm == "+" || nm == "-" || nm == "*" || nm == "inc" || nm == "dec"
+            || nm == "unchecked-add" || nm == "unchecked-subtract" || nm == "unchecked-multiply"
+            || nm == "<" || nm == "<=" || nm == ">" || nm == ">=" || nm == "=" || nm == "=="
+            || nm == "not" || nm == "nil?" || nm == "some?" || nm == "zero?" || nm == "pos?" || nm == "neg?"
+            || nm == "bit-and" || nm == "bit-or" || nm == "bit-xor"
+        {
+            for i in 1..items.len() {
+                if !check_expr_readonly_uses(env, heap, exp, cur_ns_id, items[i], slot_name, depth + 1u32) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+// Tail-position ownership proof for a loop body expression on slot `slot_idx` (`slot_name`).
+// Sets `saw_edit = true` if at least one owned edit of `slot_name` feeds `recur` at `slot_idx`.
+priv fn check_loop_tail_expr(
+    env: jolt.vm.var_ns.VmEnv,
+    heap: jolt.vm.heap.Heap,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    expr: jolt.vm.value.JVal,
+    slot_name: str,
+    slot_idx: u64,
+    mut saw_edit: bool,
+    depth: u32
+) -> bool {
+    if depth >= 48u32 {
+        return false
+    }
+    // Returning the owned accumulator directly at loop exit is safe!
+    if is_sym_bare(heap, expr, slot_name) {
+        return true
+    }
+    if !form_mentions_sym(heap, expr, slot_name, 0u32) {
+        return true
+    }
+    if !jolt.comp.form.is_list(heap, expr) {
+        return false
+    }
+    let items = jolt.comp.form.seq_items(heap, expr)
+    if items.is_empty() {
+        return true
+    }
+    let .Some((ns_o, nm)) = jolt.comp.form.symbol_parts(heap, items[0]) else {
+        return check_expr_readonly_uses(env, heap, exp, cur_ns_id, expr, slot_name, depth + 1u32)
+    }
+    if ns_o.is_none() {
+        if nm == "if" && (items.len() == 3 || items.len() == 4) {
+            if !check_expr_readonly_uses(env, heap, exp, cur_ns_id, items[1], slot_name, depth + 1u32) {
+                return false
+            }
+            if !check_loop_tail_expr(env, heap, exp, cur_ns_id, items[2], slot_name, slot_idx, mut saw_edit, depth + 1u32) {
+                return false
+            }
+            if items.len() == 4 {
+                return check_loop_tail_expr(env, heap, exp, cur_ns_id, items[3], slot_name, slot_idx, mut saw_edit, depth + 1u32)
+            }
+            return true
+        }
+        if nm == "do" && items.len() >= 2 {
+            let last = items.len() - 1
+            for i in 1..last {
+                if !check_expr_readonly_uses(env, heap, exp, cur_ns_id, items[i], slot_name, depth + 1u32) {
+                    return false
+                }
+            }
+            return check_loop_tail_expr(env, heap, exp, cur_ns_id, items[last], slot_name, slot_idx, mut saw_edit, depth + 1u32)
+        }
+        if nm == "let*" && items.len() >= 3 && jolt.comp.form.is_vector(heap, items[1]) {
+            let bs = jolt.comp.form.seq_items(heap, items[1])
+            let shadowed = false
+            let bi: u64 = 0
+            while bi + 1 < bs.len() {
+                if !shadowed && !check_expr_readonly_uses(env, heap, exp, cur_ns_id, bs[bi + 1], slot_name, depth + 1u32) {
+                    return false
+                }
+                if is_sym_bare(heap, bs[bi], slot_name) {
+                    shadowed = true
+                }
+                bi += 2
+            }
+            if shadowed {
+                return true
+            }
+            let last = items.len() - 1
+            for i in 2..last {
+                if !check_expr_readonly_uses(env, heap, exp, cur_ns_id, items[i], slot_name, depth + 1u32) {
+                    return false
+                }
+            }
+            return check_loop_tail_expr(env, heap, exp, cur_ns_id, items[last], slot_name, slot_idx, mut saw_edit, depth + 1u32)
+        }
+        if nm == "recur" {
+            let rargs = items[1..items.len()]
+            if slot_idx >= rargs.len() {
+                return false
+            }
+            // CRITICAL (Astra C4): NO sibling recur argument may mention `slot_name`!
+            // (If another arg reads `slot_name` directly or indirectly, mutating in-place during
+            // arg evaluation order could corrupt sibling evaluation!)
+            for ai in 0..rargs.len() {
+                if ai != slot_idx && form_mentions_sym(heap, rargs[ai], slot_name, 0u32) {
+                    return false
+                }
+            }
+            let target_arg = rargs[slot_idx]
+            if is_sym_bare(heap, target_arg, slot_name) {
+                return true
+            }
+            if is_valid_owned_edit_expr(env, heap, exp, cur_ns_id, target_arg, slot_name, 0u32) {
+                saw_edit = true
+                return true
+            }
+            return false
+        }
+    }
+    // Tail expression may also be a final edit of `slot_name` or a read-only expression.
+    if is_valid_owned_edit_expr(env, heap, exp, cur_ns_id, expr, slot_name, 0u32) {
+        saw_edit = true
+        return true
+    }
+    check_expr_readonly_uses(env, heap, exp, cur_ns_id, expr, slot_name, depth + 1u32)
+}
+
+// Prove which `loop*` binding slots hold uniquely-owned editable collections.
+pub fn analyze_owned_loop_slots(
+    env: jolt.vm.var_ns.VmEnv,
+    heap: jolt.vm.heap.Heap,
+    exp: jolt.comp.expander.ExpandCtx,
+    cur_ns_id: u32,
+    binds: [jolt.vm.value.JVal],
+    body: [jolt.vm.value.JVal]
+) -> Vec<bool> {
+    let slot_count = binds.len() / 2
+    let out: Vec<bool> = Vec.with_capacity(slot_count)
+    for _ in 0..slot_count {
+        out.push(false)
+    }
+    if body.is_empty() {
+        return move out
+    }
+    for si in 0..slot_count {
+        let .Some(slot_name) = jolt.comp.form.symbol_name(heap, binds[si * 2]) else {
+            continue
+        }
+        // Reject if a later loop binding shadows or references this slot name.
+        let later_conflict = false
+        for lj in (si + 1)..slot_count {
+            if is_sym_bare(heap, binds[lj * 2], slot_name)
+                || form_mentions_sym(heap, binds[lj * 2 + 1], slot_name, 0u32)
+            {
+                later_conflict = true
+                break
+            }
+        }
+        if later_conflict {
+            continue
+        }
+        let ok = true
+        let last_b = body.len() - 1
+        for bi in 0..last_b {
+            if !check_expr_readonly_uses(env, heap, exp, cur_ns_id, body[bi], slot_name, 0u32) {
+                ok = false
+                break
+            }
+        }
+        if !ok {
+            continue
+        }
+        let saw_edit = false
+        if check_loop_tail_expr(env, heap, exp, cur_ns_id, body[last_b], slot_name, si, mut saw_edit, 0u32) && saw_edit {
+            out[si] = true
+        }
+    }
+    move out
+}

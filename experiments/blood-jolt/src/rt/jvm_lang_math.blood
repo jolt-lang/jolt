@@ -1595,6 +1595,35 @@ pub fn identity_hash_code(v: jolt.vm.value.JVal) -> i32 {
     (x & 0xffff_ffffu64).to_i32()
 }
 
+@overflow(wrap)
+pub fn identity_hash_code_in_heap(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
+    if v.is_nil() { return 0i32 }
+    if v.is_obj() {
+        let oid = v.as_obj_id()
+        if !heap.canonical_hashes.is_empty() {
+            let gk = jolt.vm.heap.obj_gen_key(heap, oid)
+            if heap.canonical_hashes.get_view(gk) is .Some(ch) {
+                return ch.to_owned()
+            }
+        }
+        let h = jolt.vm.ops.identity_hash_for_oid(oid)
+        if heap.arena_depth > 0u32 {
+            jolt.vm.heap.record_canonical_hash(mut heap, v, h)
+        }
+        return h
+    }
+    if v.is_string() {
+        let sid = v.as_string_id()
+        let key = jolt.vm.heap.heap_str_gen_key(sid, heap.intern.strings.entries[sid.to_u64()].gen)
+        if heap.canonical_str_hashes.lookup(key) is .Some(ch) { return ch }
+        if heap.arena_depth > 0u32 {
+            jolt.vm.heap.touch_arena_str(mut heap, sid)
+            heap.canonical_str_hashes.insert(key, identity_hash_code(v))
+        }
+    }
+    identity_hash_code(v)
+}
+
 pub fn system_arraycopy(
     heap: jolt.vm.heap.Heap,
     mut store: jolt.rt.jvm_nio_util.JvmStore,
@@ -2031,6 +2060,7 @@ pub fn dispatch_throwable_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt
         if args[0].is_nil() { return .Err("NullPointerException: Cannot suppress a null exception.") }
         if args[0].word == recv.word { return .Err("IllegalArgumentException: Self-suppression not permitted") }
         let key = jolt.rt.jvm_nio_util.obj_gen_key(oid, heap.objs[u].gen)
+        if heap.arena_depth > 0u32 { jolt.vm.arena.arena_commit_all(mut heap) }
         let existing: Vec<jolt.vm.value.JVal> = match store.suppressed_map.lookup(key) {
             .Some(v) => move v
             .None => []

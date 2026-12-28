@@ -494,7 +494,7 @@ priv fn fnv1a_update_u32(h: u64, v: u32) -> u64 {
 
 pub fn compute_core_fingerprint(host_fns: [jolt.vm.eval.HostFnEntry]) -> u64 {
     let h = 0xcbf2_9ce4_8422_2325u64
-    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v14"))
+    h = fnv1a_update_bytes(h, std.bytes.of_str("blood-jolt-core-v16"))
     h = fnv1a_update_u32(h, jolt.vm.image.FORMAT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.VALUE_LAYOUT_VERSION)
     h = fnv1a_update_u32(h, jolt.vm.image.OPCODE_VERSION)
@@ -940,6 +940,9 @@ pub fn dispatch_cli_host_resumable(
     host_fn_id: u32,
     args: [jolt.vm.value.JVal]
 ) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    if host_fn_id >= jolt.vm.eval.HFN_MC_DEREF && host_fn_id <= jolt.vm.eval.HFN_MC_MUT_CELL_SET {
+        return jolt.rt.core_natives.dispatch_host_resumable(mut vm, mut rt, host_fn_id, args)
+    }
     let hu = host_fn_id.to_u64()
     if hu >= vm.host_fns.len() {
         return .Throw(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unknown host fn id $host_fn_id"))
@@ -1414,10 +1417,12 @@ priv fn exec_proto_cli(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
     proto_id: u32,
     args: [jolt.vm.value.JVal],
     ns_id: u32
-) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let saved_cur = vm.cur_fiber_slot
     let saved_cur_was_running = saved_cur != jolt.vm.value.NO_ID
         && saved_cur.to_u64() < vm.fibers.len()
@@ -1450,7 +1455,7 @@ priv fn exec_proto_cli(
         jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
         vm.ready_queue = move saved_ready
         vm.ready_head = saved_head
-        vm.cur_fiber_slot = saved_cur
+        jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
         return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args (${args.len()})"))
     }
     let ar = vm.protos[pu].arities[arity_idx]
@@ -1518,29 +1523,49 @@ priv fn exec_proto_cli(
     for i in saved_head..saved_ready.len() {
         suspended_slots.push(saved_ready[i])
     }
-    vm.saved_ready_queues.push(move suspended_slots)
+    let saved_queue = !suspended_slots.is_empty()
+    if saved_queue { vm.saved_ready_queues.push(move suspended_slots) }
 
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
     let prev_auto = vm.auto_advance_manual_clock
     vm.auto_advance_manual_clock = true
+    let cli_synced_ep: u64 = 0u64
     jolt.jit.runtime.jit_run_scheduler_resumable(mut jit_engine, mut vm) { mut vm2, ev, hid, hargs, ri =>
         if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm2, pool_h)
             let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            if vm2.multicore_active { jolt.rt.domain_pool.collect_shared_if_idle(mut vm2, pool_h) }
             .Return(jolt.vm.value.JVal.nil())
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
-            dispatch_cli_host_resumable(cfg, mut vm2, mut rt, hid, hargs)
+            if !vm2.multicore_active && jolt.rt.domain_pool.is_parallel_trigger_host(vm2, rt, hid, hargs) {
+                vm2.multicore_active = true
+                jolt.rt.domain_pool.transfer_active_local_monitors(mut vm2, pool_h)
+                jolt.rt.domain_pool.migrate_stm_clock_to_shared(rt, pool_h.world)
+            }
+            if vm2.multicore_active {
+                let intercepted = jolt.rt.domain_pool.try_intercept_multicore_host(
+                    mut vm2, mut rt, mut pool_h, task_ch, false, 0u32, mut cli_synced_ep, hid, hargs
+                )
+                match move intercepted {
+                    .Some(hs) => move hs
+                    .None => dispatch_cli_host_resumable(cfg, mut vm2, mut rt, hid, hargs)
+                }
+            } else {
+                dispatch_cli_host_resumable(cfg, mut vm2, mut rt, hid, hargs)
+            }
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
             resume_cli_host_cont(cfg, mut vm2, mut rt, ri, hargs)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
-            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+            jolt.rt.domain_pool.wait_events(mut vm2, pool_h, mut cli_synced_ep)
         } else {
             .Return(jolt.vm.value.JVal.nil())
         }
     }
+    jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, pool_h)
     vm.auto_advance_manual_clock = prev_auto
 
     let sq_len = vm.saved_ready_queues.len()
-    if sq_len > 0 {
+    if saved_queue && sq_len > 0 {
         vm.saved_ready_queues.truncate(sq_len - 1)
     }
     if top_warn_vid is .Some(wvid) {
@@ -1558,7 +1583,7 @@ priv fn exec_proto_cli(
     jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
-    vm.cur_fiber_slot = saved_cur
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
     if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
@@ -1605,7 +1630,7 @@ priv fn exec_proto_leaf(
         jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
         vm.ready_queue = move saved_ready
         vm.ready_head = saved_head
-        vm.cur_fiber_slot = saved_cur
+        jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
         return .Err(mk_err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args (${args.len()})"))
     }
     let ar = vm.protos[pu].arities[arity_idx]
@@ -1713,7 +1738,7 @@ priv fn exec_proto_leaf(
     jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
     vm.ready_queue = move saved_ready
     vm.ready_head = saved_head
-    vm.cur_fiber_slot = saved_cur
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
     if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }
@@ -2261,10 +2286,12 @@ priv fn eval_top_form_cli(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
     mut cur_ns: str,
     form_in: jolt.vm.value.JVal,
     file: str
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let saved_roots = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, form_in)
 
@@ -2298,7 +2325,7 @@ priv fn eval_top_form_cli(
         if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
             let last_v = jolt.vm.value.JVal.nil()
             for i in 1..items.len() {
-                match eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, items[i], file) {
+                match eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, mut cur_ns, items[i], file) {
                     .Ok(v) => last_v = v
                     .Err(d) => {
                         jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -2356,7 +2383,7 @@ priv fn eval_top_form_cli(
             if !items.is_empty() && is_head_sym(vm.heap, items[0], "do") {
                 let last_v = jolt.vm.value.JVal.nil()
                 for i in 1..items.len() {
-                    match eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, items[i], file) {
+                    match eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, mut cur_ns, items[i], file) {
                         .Ok(v) => last_v = v
                         .Err(d) => {
                             jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -2403,7 +2430,7 @@ priv fn eval_top_form_cli(
 
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, cur_ns)
     let t_init = std.perf.now_ns()
-    let run_res = exec_proto_cli(cfg, mut vm, mut rt, mut jit_engine, pid, [], ns_id)
+    let run_res = exec_proto_cli(cfg, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, pid, [], ns_id)
     loader.stats.init_ns += (std.perf.now_ns() - t_init)
     loader.stats.init_ms = loader.stats.init_ns / 1_000_000u64
     jolt.vm.heap.pop_roots(mut vm.heap, saved_roots)
@@ -2430,10 +2457,12 @@ pub fn eval_source_cli(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
     mut cur_ns: str,
     source: str,
     file: str
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let sbytes: [u8] = source
     let tree = jolt.parser.parse_bytes(sbytes) catch {
         perr => {
@@ -2486,7 +2515,7 @@ pub fn eval_source_cli(
                 rctx_dirty = true
             }
         }
-        last_v = eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, rr.forms[0], file)?
+        last_v = eval_top_form_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, mut cur_ns, rr.forms[0], file)?
         loader.stats.form_count += 1
         if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
             let lv_rm = jolt.vm.heap.root_mark(vm.heap)
@@ -2503,9 +2532,11 @@ priv fn call_main_cli(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
     mut jit_engine: jolt.jit.runtime.JitEngine,
+    mut pool_h: jolt.rt.domain_pool.DomainPoolHandle,
+    task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask>,
     ns_name: str,
     script_args: [str]
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
     let .Some(vid) = jolt.vm.var_ns.find_var(vm.env, ns_name, "-main") else {
         return .Err(jolt.comp.compiler.CompileDiag {
             message: "namespace '$ns_name' does not define -main"
@@ -2526,7 +2557,7 @@ priv fn call_main_cli(
     let args_vec = jolt.vm.ops.vec_from_slice(mut vm.heap, arg_vals)
     jolt.vm.heap.push_root(mut vm.heap, args_vec)
     let ns_id = jolt.vm.var_ns.intern_ns(mut vm.env, ns_name)
-    let run_res = exec_proto_cli(cfg, mut vm, mut rt, mut jit_engine, rt.tramp_proto_id, [main_fn, args_vec], ns_id)
+    let run_res = exec_proto_cli(cfg, mut vm, mut rt, mut jit_engine, mut pool_h, task_ch, rt.tramp_proto_id, [main_fn, args_vec], ns_id)
     jolt.vm.heap.pop_roots(mut vm.heap, saved)
     match move run_res {
         .Ok(v) => .Ok(v)
@@ -2674,9 +2705,10 @@ pub fn run_jolt_cli_in_dir(
     vm.gc_profile_enabled = env_cfg.profile_boot
     vm.min_gc_threshold = 0u64
     vm.heap.gc_adaptive = true
-    vm.heap.gc_headroom_min = 524_288u64
+    // Bound the amount of dead work swept in one interactive pause.
+    vm.heap.gc_headroom_min = 372_736u64
     let init_live = jolt.vm.heap.total_live_count(vm.heap)
-    vm.heap.next_gc_threshold = init_live + 524_288u64
+    vm.heap.next_gc_threshold = init_live + vm.heap.gc_headroom_min
     vm.heap.gc_byte_threshold = 64u64 * 1024u64 * 1024u64
     let loader = make_cli_loader(cfg)
     let cur_ns = "user"
@@ -2697,11 +2729,94 @@ pub fn run_jolt_cli_in_dir(
         jolt.rt.jvm_io_zip_net.drain_deferred_close_fds_io(mut rt.jvm)
     }
 
+    // Blood 0.0.22 rejects returning the supervisor from a host-call scope
+    // (live_view). Fork it in the scope that joins it. On this macOS host an
+    // idle CLI had 3 OS threads vs 1 with this fork omitted (ps -M). Median
+    // fork cost was 42,792 ns across 11 runs. Worker VMs start on demand.
+    vm.heap.domain_id = 0u32
+    vm.multicore_active = false
+    let mc_world = jolt.vm.shared_world.SharedWorld.new()
+    let mc_task_ch: std.sync.Channel<jolt.rt.domain_pool.DomainTask> = std.sync.Channel.unbounded()
+    let mc_task_sink = mc_task_ch.sink()
+    let mc_start_ch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+    let mc_start_sink = mc_start_ch.sink()
+    let mc_booted = std.sync.Shared.new_atomic(false)
+    let mc_sub = std.sync.Shared.new_atomic(0u64)
+    let mc_comp = std.sync.Shared.new_atomic(0u64)
+    let mc_disc = std.sync.Shared.new_atomic(0u64)
+    let mc_base_ns = std.sys.Clock.now()
+    let pool_h = jolt.rt.domain_pool.DomainPoolHandle.new_from_parts(
+        jolt.vm.shared_world.SharedWorld.share(mc_world),
+        std.sync.Sink.share(mc_task_sink),
+        std.sync.Sink.share(mc_start_sink),
+        mc_booted.share(),
+        0u32,
+        false,
+        rt.ref_type_id,
+        rt.agent_type_id,
+        rt.future_type_id,
+        mc_sub.share(),
+        mc_comp.share(),
+        mc_disc.share(),
+        mc_base_ns
+    )
+    let sw_imm = mc_world.imm.share()
+    let sw_code = mc_world.code.share()
+    let sw_code_ep = mc_world.code_epoch.share()
+    let sw_txn_clk = mc_world.txn_clock.share()
+    let sw_next_txn = mc_world.next_txn_id.share()
+    let sw_gc_ep = mc_world.gc_epoch.share()
+    let sw_wn = mc_world.wait_notify.share()
+    let sw_mn = mc_world.monitor_notify.share()
+    let sw_sink = std.sync.Sink.share(mc_task_sink)
+    let sw_start_sink = std.sync.Sink.share(mc_start_sink)
+    let sw_booted = mc_booted.share()
+    let sw_sub = mc_sub.share()
+    let sw_comp = mc_comp.share()
+    let sw_disc = mc_disc.share()
+    let sw_ref_tid = rt.ref_type_id
+    let sw_agent_tid = rt.agent_type_id
+    let sw_fut_tid = rt.future_type_id
+    let sw_use_jit = !env_cfg.no_jit
+
+    scope {
+        let sup_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let supervisor_start = if env_cfg.profile_boot { std.sys.Clock.now() } else { 0u64 }
+        sup_tasks.push_linear(fork {
+            jolt.rt.domain_pool.run_lazy_worker_supervisor(
+                mc_start_ch,
+                mc_task_ch,
+                sw_imm.share(),
+                sw_code.share(),
+                sw_code_ep.share(),
+                sw_txn_clk.share(),
+                sw_next_txn.share(),
+                sw_gc_ep.share(),
+                sw_wn.share(),
+                sw_mn.share(),
+                std.sync.Sink.share(sw_sink),
+                std.sync.Sink.share(sw_start_sink),
+                sw_booted.share(),
+                sw_sub.share(),
+                sw_comp.share(),
+                sw_disc.share(),
+                sw_ref_tid,
+                sw_agent_tid,
+                sw_fut_tid,
+                mc_base_ns,
+                sw_use_jit
+            )
+        })
+        if env_cfg.profile_boot {
+            let elapsed = std.sys.Clock.now() - supervisor_start
+            std.sys.Stdio.eprintln("supervisor_fork_ns=$elapsed")
+        }
+
     match parsed.mode {
         .EvalExpr { expr, script_args } => {
             jolt.rt.core_natives.set_command_line_args(mut vm, script_args.view_of())
             set_file_var(mut vm, "NO_SOURCE_PATH")
-            match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, expr, "<expr>") {
+            match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, expr, "<expr>") {
                 .Ok(val) => {
                     if !val.is_nil() {
                         match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
@@ -2715,10 +2830,11 @@ pub fn run_jolt_cli_in_dir(
                 }
                 .Err(d) => {
                     if rt.exit_code is .Some(code) {
-                        return code
+                        exit_code = code
+                    } else {
+                        std.sys.Stdio.eprintln(format_diag(d))
+                        exit_code = 1
                     }
-                    std.sys.Stdio.eprintln(format_diag(d))
-                    exit_code = 1
                 }
             }
         }
@@ -2738,10 +2854,11 @@ pub fn run_jolt_cli_in_dir(
             match move read_res {
                 .Err(d) => {
                     if rt.exit_code is .Some(code) {
-                        return code
+                        exit_code = code
+                    } else {
+                        std.sys.Stdio.eprintln(format_diag(d))
+                        exit_code = 1
                     }
-                    std.sys.Stdio.eprintln(format_diag(d))
-                    exit_code = 1
                 }
                 .Ok(raw_bytes) => {
                     let utf_res: Result<str, jolt.comp.compiler.CompileDiag> = try {
@@ -2760,12 +2877,13 @@ pub fn run_jolt_cli_in_dir(
                             exit_code = 1
                         }
                         .Ok(src) => {
-                            if eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, src, path) is .Err(d) {
+                            if eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, path) is .Err(d) {
                                 if rt.exit_code is .Some(code) {
-                                    return code
+                                    exit_code = code
+                                } else {
+                                    std.sys.Stdio.eprintln(format_diag(d))
+                                    exit_code = 1
                                 }
-                                std.sys.Stdio.eprintln(format_diag(d))
-                                exit_code = 1
                             }
                         }
                     }
@@ -2776,20 +2894,22 @@ pub fn run_jolt_cli_in_dir(
             jolt.rt.core_natives.set_command_line_args(mut vm, script_args.view_of())
             match load_ns_cli(cfg, mut loader, mut vm, mut rt, ns_name, false, false) {
                 .Ok(()) => {
-                    if call_main_cli(cfg, mut vm, mut rt, mut jit_engine, ns_name, script_args.view_of()) is .Err(d) {
+                    if call_main_cli(cfg, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, ns_name, script_args.view_of()) is .Err(d) {
                         if rt.exit_code is .Some(code) {
-                            return code
+                            exit_code = code
+                        } else {
+                            std.sys.Stdio.eprintln(format_diag(d))
+                            exit_code = 1
                         }
-                        std.sys.Stdio.eprintln(format_diag(d))
-                        exit_code = 1
                     }
                 }
                 .Err(d) => {
                     if rt.exit_code is .Some(code) {
-                        return code
+                        exit_code = code
+                    } else {
+                        std.sys.Stdio.eprintln(format_diag(d))
+                        exit_code = 1
                     }
-                    std.sys.Stdio.eprintln(format_diag(d))
-                    exit_code = 1
                 }
             }
         }
@@ -2800,14 +2920,15 @@ pub fn run_jolt_cli_in_dir(
                 std.sys.Stdio.read_all_bytes(64u64 * 1024u64 * 1024u64)?
             } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
             let src = all_res.to_str() catch { std.Malformed { .. } => "" }
-            match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, src, "<stdin>") {
+            match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, "<stdin>") {
                 .Ok(_) => ()
                 .Err(d) => {
                     if rt.exit_code is .Some(code) {
-                        return code
+                        exit_code = code
+                    } else {
+                        std.sys.Stdio.eprintln(format_diag(d))
+                        exit_code = 1
                     }
-                    std.sys.Stdio.eprintln(format_diag(d))
-                    exit_code = 1
                 }
             }
         }
@@ -2820,7 +2941,7 @@ pub fn run_jolt_cli_in_dir(
                 }
                 let .Some(line) = jolt.rt.core_natives.read_stdin_line(mut rt) else {
                     if !pending.trim().is_empty() {
-                        match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, pending, "<repl>") {
+                        match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, pending, "<repl>") {
                             .Ok(val) => {
                                 match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
                                     .Ok(s) => write_stdout_line(s)
@@ -2851,7 +2972,7 @@ pub fn run_jolt_cli_in_dir(
                     continue
                 }
                 let form_src = std.mem.take(mut pending)
-                match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut cur_ns, form_src, "<repl>") {
+                match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, form_src, "<repl>") {
                     .Ok(val) => {
                         match jolt.rt.core_natives.pr_str_for_cli(mut vm, mut rt, val) {
                             .Ok(s) => write_stdout_line(s)
@@ -2866,6 +2987,40 @@ pub fn run_jolt_cli_in_dir(
         }
         _ => ()
     }
+
+        jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm, pool_h)
+        jolt.rt.domain_pool.drain_domain_pool_for_shutdown(pool_h, 2u64)
+        std.sync.Sink.close(mc_start_sink)
+        std.sync.Channel.close(mc_start_ch)
+        std.sync.Sink.close(mc_task_sink)
+        std.sync.Channel.close(mc_task_ch)
+        sup_tasks.drain_with { move st => std.tasks.Task.join_ok(move st) }
+    }
+
+    jolt.rt.domain_pool.DomainPoolHandle.release(move pool_h)
+    std.sync.Shared.release_mutex(move sw_imm)
+    std.sync.Shared.release_mutex(move sw_code)
+    std.sync.Shared.release_atomic(move sw_code_ep)
+    std.sync.Shared.release_atomic(move sw_txn_clk)
+    std.sync.Shared.release_atomic(move sw_next_txn)
+    std.sync.Shared.release_atomic(move sw_gc_ep)
+    std.sync.Shared.release_with(move sw_wn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Shared.release_with(move sw_mn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Sink.release(move sw_sink)
+    std.sync.Sink.release(move sw_start_sink)
+    std.sync.Shared.release_atomic(move sw_booted)
+    std.sync.Shared.release_atomic(move sw_sub)
+    std.sync.Shared.release_atomic(move sw_comp)
+    std.sync.Shared.release_atomic(move sw_disc)
+    std.sync.Sink.release(move mc_start_sink)
+    std.sync.Channel.release(move mc_start_ch)
+    std.sync.Sink.release(move mc_task_sink)
+    std.sync.Channel.release(move mc_task_ch)
+    std.sync.Shared.release_atomic(move mc_booted)
+    std.sync.Shared.release_atomic(move mc_sub)
+    std.sync.Shared.release_atomic(move mc_comp)
+    std.sync.Shared.release_atomic(move mc_disc)
+    jolt.vm.shared_world.SharedWorld.release(move mc_world)
 
     if env_cfg.profile_boot {
         print_profile_boot(boot.boot_ms, loader.stats, boot.core_img_status, vm.heap, jit_engine.stats, vm.gc_profile)

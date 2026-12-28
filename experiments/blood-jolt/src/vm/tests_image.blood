@@ -364,6 +364,12 @@ test "jolt_vm_image_full_round_trip_populated_vm" {
         return
     }
 
+    assert tv.heap.live_btree_nodes > 0u64
+    let protected = jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+    for node in tv.heap.btree_nodes {
+        assert node.flags == protected && node.local_rc == jolt.vm.heap.RC_PINNED
+    }
+
     // Verify namespaces, aliases, imports, refers, vars.
     let .Some(t_app_ns) = jolt.vm.var_ns.find_ns(tv.env, "app.core") else { assert false; return }
     assert t_app_ns == app_ns_id
@@ -743,13 +749,13 @@ test "jolt_vm_image_rejections_header_integrity_and_truncation" {
 }
 
 test "jolt_vm_image_l05_rejects_heap_schema_v1" {
-    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 7u32
+    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 8u32
     let vm = jolt.vm.eval.Vm.new()
     let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else {
         assert false
         return
     }
-    assert bytes[16] == 7u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
+    assert bytes[16] == 8u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
     for version in 1u32..jolt.vm.image.HEAP_SCHEMA_VERSION {
         let old = bytes.clone()
         write_u32_le(mut old, 16u64, version)
@@ -1000,7 +1006,7 @@ test "jolt_vm_reg4_h07_m01_jimg_field_ic_and_force_proto_roundtrip" {
         .Err(msg) => assert msg.contains("heap_schema_version mismatch")
     }
 
-    // Thaw valid schema-3 image: cache fields reset cold while field_name_id persists.
+    // Thaw resets the cache fields and preserves field_name_id.
     let .Ok(tv) = jolt.vm.image.thaw_vm(bytes, TEST_FP, vm.host_fn_by_name) else {
         assert false
         return

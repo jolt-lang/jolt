@@ -1,0 +1,329 @@
+namespace jolt.rt.tests_stm_hardening
+
+// Hardening test suite for Astra 6.3 xhigh findings:
+//   - C13: MVCC STM snapshot consistency across history eviction (>64 commits)
+//          and local ensure/read validation in mixed transactions.
+//   - C14: CLI lazy multicore transition (`HFN_MC_DEREF` routing before activation
+//          and STM clock/txn-id migration on `multicore_active` flip).
+//   - C8 (STM part): Arena exit inside `dosync` never truncates Refs/values
+//          recorded in `rt.active_txns`.
+//   - H3: Atomic `reset-vals!`, shared `add-watch`/`remove-watch`/`set-validator!`
+//         synchronization, Ref watches on commit, real `commute` replay under
+//         contention, and unconditional outside-txn `IllegalStateException`.
+
+test "stm_hardening_c13_history_eviction_and_snapshot_consistency" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; 1. Read-only txn held across 75 commits (>64 history cap): MUST retry and see [75 75], NEVER [0 75]!
+              a (ref 0)
+              b (ref 0)
+              reader-started (promise)
+              writes-done (promise)
+              attempts (atom 0)
+              f-reader (future
+                         (dosync
+                           (swap! attempts inc)
+                           (let [va @a]
+                             (deliver reader-started true)
+                             @writes-done
+                             (let [vb @b]
+                               [va vb]))))
+              _ (deref reader-started 5000 :timeout-started)
+              _ (dotimes [_ 75]
+                  (dosync
+                    (alter a inc)
+                    (alter b inc)))
+              _ (deliver writes-done true)
+              pair (deref f-reader 5000 :timeout-reader)
+
+              ;; 2. Read-only txn with internal invariant assertion across 75 commits:
+              ;;    spurious exception after eviction MUST trigger retry, not fail!
+              a2 (ref 0)
+              b2 (ref 0)
+              r2-started (promise)
+              w2-done (promise)
+              attempts2 (atom 0)
+              f-reader2 (future
+                          (dosync
+                            (swap! attempts2 inc)
+                            (let [va @a2]
+                              (deliver r2-started true)
+                              @w2-done
+                              (let [vb @b2]
+                                (when (not= va vb)
+                                  (throw (ex-info "torn snapshot" {:va va :vb vb})))
+                                [va vb]))))
+              _ (deref r2-started 5000 :timeout-r2)
+              _ (dotimes [_ 75]
+                  (dosync
+                    (alter a2 inc)
+                    (alter b2 inc)))
+              _ (deliver w2-done true)
+              pair2 (deref f-reader2 5000 :timeout-reader2)
+
+              ;; 3. Mixed shared + domain-local `ensure` validation:
+              ;;    `sh` is shared, `loc` is strictly domain-local. While a mixed txn holds
+              ;;    `(ensure loc)` and `(alter sh ...)`, a same-domain commit bumps `loc`.
+              ;;    `stm_commit_shared` MUST validate `loc` in `local_ref_versions` and retry!
+              sh (ref 0)
+              _ @(future @sh)
+              loc (ref 0)
+              mixed-runs (atom 0)
+              mixed-entered (promise)
+              loc-bumped-p (promise)
+              mixed-done (promise)
+              _ (jolt.fibers/spawn
+                  (fn []
+                    (deliver mixed-done
+                      (dosync
+                        (swap! mixed-runs inc)
+                        (let [lv (ensure loc)]
+                          (alter sh + (+ lv 1))
+                          (deliver mixed-entered true)
+                          @loc-bumped-p
+                          lv)))))
+              _ @mixed-entered
+              _ (dosync (alter loc inc))
+              _ (deliver loc-bumped-p true)
+              mixed-lv @mixed-done
+              mixed-ok [mixed-lv @sh (>= @mixed-runs 2)]]
+          [pair (>= @attempts 2) pair2 (>= @attempts2 2) mixed-ok])
+        """
+        let res = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move res {
+            .Ok(r) => {
+                if r.value_str != "[[75 75] true [75 75] true [1 2 true]]" {
+                    dbg(r.value_str.clone())
+                }
+                assert r.value_str == "[[75 75] true [75 75] true [1 2 true]]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "stm_hardening_c14_cli_lazy_multicore_stm_transition" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let expr = """
+        (let [r (ref 1)
+              v0 (dosync @r)
+              _ (dosync (alter r inc))
+              v1 @r
+              f @(future 42)
+              _ (dosync (alter r inc))
+              v2 @r
+              _ (dosync (commute r + 10))
+              v3 @r]
+          (when (not= [v0 v1 f v2 v3] [1 2 42 3 13])
+            (throw (ex-info "C14 mismatch" {:got [v0 v1 f v2 v3]})))
+          :ok)
+        """
+        let code = jolt.jolt_cli.run_jolt_cli(["-e", expr])
+        assert code == 0u8
+    }
+    }
+    }
+}
+
+test "stm_hardening_c8_arena_exit_inside_dosync" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; Single-threaded / multicore arena exit inside dosync must commit arena so Ref is never dangling!
+              r2 (dosync
+                   (jolt.arena/with-arena
+                     (let [r1 (ref 0)]
+                       (ref-set r1 42)
+                       (ensure r1)
+                       nil))
+                   (ref 7))
+              v2 @r2
+              r3 (dosync
+                   (jolt.arena/with-arena
+                     (let [rc (ref 10)]
+                       (commute rc + 5)
+                       nil))
+                   (ref 99))
+              v3 @r3
+              _ (System/gc)]
+          [v2 v3 @r2 @r3])
+        """
+        let res_st = jolt.rt.domain_pool.eval_multicore_source(src, false)
+        match move res_st {
+            .Ok(r) => {
+                assert r.value_str == "[7 99 7 99]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+        let res_mc = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move res_mc {
+            .Ok(r) => {
+                assert r.value_str == "[7 99 7 99]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}
+
+test "stm_hardening_h3_reset_vals_commute_watches_and_preconditions" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.sys.SystemStdio, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.Unsafe } {
+    provide { bbp.host.sys.BbpHostSys } {
+        let src = """
+        (let [;; 1. Concurrent reset-vals! across 4 OS threads: every old value is unique!
+              a (atom 0)
+              futs (mapv (fn [tid]
+                           (future
+                             (mapv (fn [k]
+                                     (let [nv (+ (* tid 50) k 1)]
+                                       (reset-vals! a nv)))
+                                   (range 50))))
+                         (range 4))
+              all-pairs (vec (mapcat deref futs))
+              olds (mapv first all-pairs)
+              final-a @a
+              reset-vals-ok (and (= (count olds) 200)
+                                 (= (count (set olds)) 200)
+                                 (= (set olds) (disj (set (range 0 201)) final-a)))
+
+              ;; 2. Shared Atom add-watch / remove-watch / set-validator! sync across domains
+              wa (atom 0)
+              _ @(future @wa)
+              wlog (atom [:init])
+              _ (add-watch wa :w1 (fn [k _r o n] (swap! wlog conj [k o n])))
+              _ @(future (reset! wa 10))
+              _ (remove-watch wa :w1)
+              _ @(future (reset! wa 20))
+              atom-watch-ok (= @wlog [:init [:w1 0 10]])
+              _ (set-validator! wa pos?)
+              atom-val-ok @(future
+                             (try
+                               (reset! wa -5)
+                               false
+                               (catch Exception e
+                                 (clojure.string/includes? (ex-message e) "Invalid reference state"))))
+
+              ;; 3. Ref watches fire on commit (both alter and commute) + shared validator sync
+              wr (ref 1)
+              _ @(future @wr)
+              rlog (atom [:init])
+              _ (add-watch wr :rw (fn [k _r o n] (swap! rlog conj [k o n])))
+              _ (dosync (alter wr inc))
+              _ @(future (dosync (commute wr + 10)))
+              ref-watch-ok (= @rlog [:init [:rw 1 2] [:rw 2 12]])
+              _ @(future (set-validator! wr pos?))
+              ref-val-ok (try
+                           (dosync (ref-set wr -1))
+                           false
+                           (catch IllegalStateException _ true))
+
+              ;; 4. Real commute replay under contention (replays against latest without retrying body!)
+              cr (ref 0)
+              c-runs (atom 0)
+              c-started (promise)
+              c-bumped (promise)
+              f-comm (future
+                       (dosync
+                         (swap! c-runs inc)
+                         (commute cr + 10)
+                         (deliver c-started true)
+                         @c-bumped
+                         :done))
+              _ @c-started
+              _ (dotimes [_ 5] (dosync (alter cr inc)))
+              _ (deliver c-bumped true)
+              _ @f-comm
+              comm-single-ok (and (= @cr 15) (= @c-runs 1))
+
+              ;; Concurrent commute stress across 4 OS threads (zero lost updates!)
+              cs (ref 0)
+              cfuts (mapv (fn [_]
+                            (future
+                              (dotimes [_ 30]
+                                (dosync (commute cs inc)))))
+                          (range 4))
+              _ (run! deref cfuts)
+              comm-stress-ok (= @cs 120)
+
+              ;; 5. Outside-txn preconditions throw IllegalStateException unconditionally
+              ur (ref 0)
+              out-rset (try (ref-set ur 1) false (catch IllegalStateException _ true))
+              out-alt  (try (alter ur inc) false (catch IllegalStateException _ true))
+              out-comm (try (commute ur inc) false (catch IllegalStateException _ true))
+              out-ens  (try (ensure ur) false (catch IllegalStateException _ true))]
+          [reset-vals-ok atom-watch-ok atom-val-ok ref-watch-ok ref-val-ok
+           comm-single-ok comm-stress-ok out-rset out-alt out-comm out-ens])
+        """
+        let res_no_jit = jolt.rt.domain_pool.eval_multicore_source(src, false)
+        match move res_no_jit {
+            .Ok(r) => {
+                if r.value_str != "[true true true true true true true true true true true]" {
+                    dbg(r.value_str.clone())
+                }
+                assert r.value_str == "[true true true true true true true true true true true]"
+            }
+            .Err(msg) => {
+                dbg("NO_JIT_ERR")
+                dbg(msg)
+                assert false
+            }
+        }
+        let res = jolt.rt.domain_pool.eval_multicore_source(src, true)
+        match move res {
+            .Ok(r) => {
+                if r.value_str != "[true true true true true true true true true true true]" {
+                    dbg(r.value_str.clone())
+                }
+                assert r.value_str == "[true true true true true true true true true true true]"
+            }
+            .Err(msg) => {
+                dbg("JIT_ERR")
+                dbg(msg)
+                assert false
+            }
+        }
+        // Also verify outside-txn preconditions + local Ref watches + local commute when multicore_active == false!
+        let src_st = """
+        (let [r (ref 10)
+              wlog (atom [])
+              _ (add-watch r :lw (fn [k _r o n] (swap! wlog conj [k o n])))
+              out-rset (try (ref-set r 1) false (catch IllegalStateException _ true))
+              out-alt  (try (alter r inc) false (catch IllegalStateException _ true))
+              out-comm (try (commute r inc) false (catch IllegalStateException _ true))
+              out-ens  (try (ensure r) false (catch IllegalStateException _ true))
+              _ (dosync (alter r inc))
+              _ (dosync (commute r + 5) (commute r + 4))]
+          [out-rset out-alt out-comm out-ens @r @wlog])
+        """
+        let res_st = jolt.rt.domain_pool.eval_multicore_source(src_st, false)
+        match move res_st {
+            .Ok(r) => {
+                assert r.value_str == "[true true true true 20 [[:lw 10 11] [:lw 11 20]]]"
+            }
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+            }
+        }
+    }
+    }
+    }
+}

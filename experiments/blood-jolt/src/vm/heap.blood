@@ -24,6 +24,19 @@ pub const ESCAPE_EXPIRED: u8 = 2
 pub const GC_MIN_THRESHOLD: u64 = 256
 pub const MAX_RECYCLED_VECS: u64 = 4096
 
+// Compact slot header flags (fits inside existing 3-byte padding between `alive: bool` and `gen: u32`).
+// Flags are semantically distinct: publication, immutability, arena membership, ownership, identity pinning.
+pub const SLOT_FLAG_NONE: u8 = 0x00u8
+pub const SLOT_FLAG_SHARED: u8 = 0x01u8       // Sticky once published/aliased; cleared only on sweep+gen++
+pub const SLOT_FLAG_IMMUTABLE: u8 = 0x02u8    // Frozen literal/boot constant or snapshot-frozen object
+pub const SLOT_FLAG_ARENA: u8 = 0x04u8        // Allocated inside an active Layer-2 request arena
+pub const SLOT_FLAG_OWNED_EDIT: u8 = 0x08u8   // Eligible for compiler-proved owned in-place editing
+pub const SLOT_FLAG_PINNED_ID: u8 = 0x10u8    // Monitor key, weak referent, or identity-observed object
+
+pub const RC_UNPROVED: u16 = 0u16
+pub const RC_OWNED: u16 = 1u16
+pub const RC_PINNED: u16 = 0xffffu16
+
 // ============================================================================
 // Persistent 32-way Vector Trie Node Pool
 // ============================================================================
@@ -37,6 +50,8 @@ pub enum VecNodeKind {
 
 pub struct VecNodeSlot {
     pub alive: bool
+    pub flags: u8
+    pub local_rc: u16
     pub gen: u32
     pub edit_id: u64
     pub kind: VecNodeKind
@@ -60,6 +75,8 @@ pub enum HamtNodeKind {
 
 pub struct HamtNodeSlot {
     pub alive: bool
+    pub flags: u8
+    pub local_rc: u16
     pub gen: u32
     pub edit_id: u64
     pub kind: HamtNodeKind
@@ -77,6 +94,8 @@ pub struct BTreeNodeSlot {
     pub alive: bool
     pub leaf: bool
     pub len: u8
+    pub flags: u8
+    pub local_rc: u16
     pub gen: u32
     pub off: u32
 }
@@ -325,8 +344,69 @@ pub enum HeapObj {
 
 pub struct HeapSlot {
     pub alive: bool
+    pub flags: u8
+    pub local_rc: u16
     pub gen: u32
     pub obj: HeapObj
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArenaFrame {
+    pub touched_objs_mark: u64
+    pub touched_strs_mark: u64
+    pub dirty_objs_mark: u64
+    pub dirty_outer_mark: u64
+    pub arena_id: u64
+    pub obj_mark: u64
+    pub str_mark: u64
+    pub vec_mark: u64
+    pub hamt_mark: u64
+    pub btree_mark: u64
+    pub jval_slab_mark: u64
+    pub pair_slab_mark: u64
+    pub hamt_slab_mark: u64
+    pub btree_slab_mark: u64
+    pub alloc_bytes_mark: u64
+    pub str_alloc_bytes_mark: u64
+    pub owner_fiber_id: u64
+    pub committed: bool
+    pub has_external_alloc: bool
+    pub start_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArenaTelemetry {
+    pub arenas_entered: u64
+    pub arenas_discarded: u64
+    pub arenas_committed: u64
+    pub last_alloc_objs: u64
+    pub last_alloc_bytes: u64
+    pub last_promoted_objs: u64
+    pub last_promoted_bytes: u64
+    pub last_discarded_objs: u64
+    pub last_discarded_bytes: u64
+    pub last_discard_ns: u64
+    pub last_committed: bool
+    pub total_discarded_objs: u64
+    pub total_promoted_objs: u64
+}
+
+pub fn ArenaTelemetry.empty() -> ArenaTelemetry {
+    ArenaTelemetry {
+        arenas_entered: 0u64
+        arenas_discarded: 0u64
+        arenas_committed: 0u64
+        last_alloc_objs: 0u64
+        last_alloc_bytes: 0u64
+        last_promoted_objs: 0u64
+        last_promoted_bytes: 0u64
+        last_discarded_objs: 0u64
+        last_discarded_bytes: 0u64
+        last_discard_ns: 0u64
+        last_committed: false
+        total_discarded_objs: 0u64
+        total_promoted_objs: 0u64
+    }
 }
 
 pub struct JvmValIdentity {
@@ -401,6 +481,38 @@ pub struct Heap {
 
     // Bounded GC buffer recycling pools.
     pub free_jval_vecs: Vec<Vec<jolt.vm.value.JVal>>
+    // Multi-core domain identity, revocable ownership epochs, Layer-2 arenas, and canonical identity maps.
+    pub domain_id: u32
+    pub ownership_epoch: u64
+    pub owned_edit_count: u64
+    pub owned_fallback_count: u64
+    pub active_edit_tokens: Map<u32, (u64, u64)>
+    pub arena_gen_floor: u32
+    pub arena_trunc_mark: u64
+    pub arena_trunc_vec_mark: u64
+    pub arena_trunc_hi: u64
+    pub arena_depth: u32
+    pub next_arena_id: u64
+    pub arena_owner_fiber: u64
+    pub arena_frames: Vec<ArenaFrame>
+    pub arena_stats: ArenaTelemetry
+    pub arena_touched_objs: Vec<u32>
+    pub arena_touched_strs: Vec<u32>
+    pub arena_dirty_outer: Vec<u32>
+    pub canonical_str_hashes: Map<u64, i32>
+    pub local_ref_versions: Map<u32, u64>
+    pub code_ids: jolt.vm.shared_world.CodeIds
+    pub published_vars: u64
+    pub published_mm_ver: u64
+    pub published_proto_ver: u64
+    pub released_objs: Vec<u64>
+    pub released_strs: Vec<u64>
+    pub parked_promises: Vec<(u64, u64)>
+    pub canonical_hashes: Map<u64, i32>
+    pub local_to_shared: Map<u64, u64>
+    pub shared_to_local: Map<u64, u32>
+    pub local_str_to_shared: Map<u64, u64>
+    pub shared_str_to_local: Map<u64, u32>
 }
 
 pub fn Heap.new() -> Heap {
@@ -459,6 +571,33 @@ pub fn Heap.new() -> Heap {
         mirror_tracking: false
         dirty_objs: []
         free_jval_vecs: []
+        domain_id: 0u32
+        ownership_epoch: 1u64
+        owned_edit_count: 0u64
+        owned_fallback_count: 0u64
+        active_edit_tokens: Map.new()
+        arena_gen_floor: 0u32
+        arena_trunc_mark: std.u64.MAX
+        arena_trunc_vec_mark: std.u64.MAX
+        arena_trunc_hi: 0u64
+        arena_depth: 0u32
+        next_arena_id: 1u64
+        arena_owner_fiber: 0u64
+        arena_frames: []
+        arena_stats: ArenaTelemetry.empty()
+        arena_touched_objs: []
+        arena_touched_strs: []
+        arena_dirty_outer: []
+        canonical_str_hashes: Map.new()
+        local_ref_versions: Map.new()
+        code_ids: jolt.vm.shared_world.CodeIds.new(), published_vars: 0u64, published_mm_ver: 0u64, published_proto_ver: 0u64
+        released_objs: [], released_strs: []
+        parked_promises: []
+        canonical_hashes: Map.new()
+        local_to_shared: Map.new()
+        shared_to_local: Map.new()
+        local_str_to_shared: Map.new()
+        shared_str_to_local: Map.new()
     }
     let nil_v = jolt.vm.value.JVal.nil()
     let empty_vec = alloc_obj(mut h, .Vector {
@@ -485,6 +624,10 @@ pub fn Heap.new() -> Heap {
     let empty_list = alloc_obj(mut h, .EmptyList {
         meta: nil_v
     })
+    mark_obj_const_immutable(mut h, empty_vec)
+    mark_obj_const_immutable(mut h, empty_map)
+    mark_obj_const_immutable(mut h, empty_set)
+    mark_obj_const_immutable(mut h, empty_list)
     h.empty_vec_val = empty_vec
     h.empty_map_val = empty_map
     h.empty_set_val = empty_set
@@ -492,9 +635,105 @@ pub fn Heap.new() -> Heap {
     move h
 }
 
+pub fn mark_obj_const_immutable(mut heap: Heap, v: jolt.vm.value.JVal) {
+    if !v.is_obj() { return }
+    let u = v.as_obj_id().to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        heap.objs[u].flags = (heap.objs[u].flags | SLOT_FLAG_SHARED | SLOT_FLAG_IMMUTABLE) & (SLOT_FLAG_OWNED_EDIT ^ 0xffu8)
+        heap.objs[u].local_rc = RC_PINNED
+        let _ = heap.active_edit_tokens.remove(v.as_obj_id())
+    }
+}
+
+pub fn mark_obj_shared(mut heap: Heap, oid: u32) {
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        heap.objs[u].flags = (heap.objs[u].flags | SLOT_FLAG_SHARED) & (SLOT_FLAG_OWNED_EDIT ^ 0xffu8)
+        heap.objs[u].local_rc = RC_PINNED
+        let _ = heap.active_edit_tokens.remove(oid)
+    }
+}
+
+pub fn mark_obj_pinned_id(mut heap: Heap, v: jolt.vm.value.JVal) {
+    if !v.is_obj() { return }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        heap.objs[u].flags = (heap.objs[u].flags | SLOT_FLAG_PINNED_ID) & (SLOT_FLAG_OWNED_EDIT ^ 0xffu8)
+        heap.objs[u].local_rc = RC_PINNED
+        let _ = heap.active_edit_tokens.remove(oid)
+    }
+}
+
+pub fn revoke_all_owned_edits(mut heap: Heap) {
+    heap.ownership_epoch += 1u64
+    if !heap.active_edit_tokens.is_empty() {
+        heap.active_edit_tokens = Map.new()
+    }
+}
+
+pub fn obj_gen_key(heap: Heap, oid: u32) -> u64 {
+    let u = oid.to_u64()
+    if u < heap.objs.len() {
+        heap_obj_gen_key(oid, heap.objs[u].gen)
+    } else {
+        oid.to_u64()
+    }
+}
+
+// Frames keep offsets into these journals so inner promotions can transfer
+// ownership of side entries without moving or copying an outer frame.
+pub fn touch_arena_obj(mut heap: Heap, oid: u32) {
+    if heap.arena_depth > 0u32 { heap.arena_touched_objs.push(oid) }
+}
+
+pub fn touch_arena_str(mut heap: Heap, sid: u32) {
+    if heap.arena_depth > 0u32 { heap.arena_touched_strs.push(sid) }
+}
+
+pub fn clear_dirty(mut heap: Heap) {
+    heap.dirty_objs.clear()
+    heap.arena_dirty_outer.clear()
+    if heap.arena_depth > 0u32 {
+        for frame in mut heap.arena_frames {
+            frame.dirty_objs_mark = 0u64
+            frame.dirty_outer_mark = 0u64
+        }
+    }
+}
+
+pub fn record_canonical_hash(mut heap: Heap, v: jolt.vm.value.JVal, h: i32) {
+    if !v.is_obj() { return }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        let gk = heap_obj_gen_key(oid, heap.objs[u].gen)
+        touch_arena_obj(mut heap, oid)
+        heap.canonical_hashes.insert(gk, h)
+    }
+}
+
+pub fn get_canonical_hash(heap: Heap, v: jolt.vm.value.JVal) -> Option<i32> {
+    if !v.is_obj() || heap.canonical_hashes.is_empty() { return .None }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u < heap.objs.len() && heap.objs[u].alive {
+        let gk = heap_obj_gen_key(oid, heap.objs[u].gen)
+        if heap.canonical_hashes.get_view(gk) is .Some(h) {
+            return .Some(h.to_owned())
+        }
+    }
+    .None
+}
+
 @overflow(wrap)
 pub fn heap_obj_gen_key(oid: u32, gen: u32) -> u64 {
     (oid.to_u64() << 32u64) | gen.to_u64()
+}
+
+@overflow(wrap)
+pub fn heap_str_gen_key(sid: u32, gen: u32) -> u64 {
+    (gen.to_u64() << 32u64) | sid.to_u64()
 }
 
 pub fn set_jvm_val_identity(mut heap: Heap, v: jolt.vm.value.JVal, kind: u32, eq_key: str, hash_code: i32) {
@@ -503,6 +742,7 @@ pub fn set_jvm_val_identity(mut heap: Heap, v: jolt.vm.value.JVal, kind: u32, eq
     let u = oid.to_u64()
     if u < heap.objs.len() && heap.objs[u].alive {
         let gk = heap_obj_gen_key(oid, heap.objs[u].gen)
+        touch_arena_obj(mut heap, oid)
         heap.jvm_val_ids.insert(gk, JvmValIdentity { kind, eq_key: eq_key.clone(), hash_code })
     }
 }
@@ -512,7 +752,21 @@ pub fn set_jvm_val_identity(mut heap: Heap, v: jolt.vm.value.JVal, kind: u32, eq
 // ============================================================================
 
 pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
-    let id = if !heap.free_objs.is_empty() {
+    let init_flags = if heap.arena_depth > 0u32 {
+        match obj {
+            .JvmObj { .. } | .ChannelHandle { .. } | .Protocol(_) | .Multimethod(_) | .Future(_) => {
+                if !heap.arena_frames.is_empty() {
+                    let top = heap.arena_frames.len() - 1
+                    heap.arena_frames[top].has_external_alloc = true
+                }
+            }
+            _ => ()
+        }
+        SLOT_FLAG_ARENA
+    } else {
+        SLOT_FLAG_NONE
+    }
+    let id = if heap.arena_depth == 0u32 && !heap.free_objs.is_empty() {
         let last = heap.free_objs.len() - 1
         let reused = heap.free_objs[last]
         heap.free_objs.truncate(last)
@@ -520,9 +774,12 @@ pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
             heap.tx_reused_objs.push(reused)
         }
         let prev_gen = heap.objs[reused.to_u64()].gen
+        let next_gen = if prev_gen < heap.arena_gen_floor { heap.arena_gen_floor } else { prev_gen }
         heap.objs[reused.to_u64()] = HeapSlot {
             alive: true
-            gen: prev_gen
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: next_gen
             obj: move obj
         }
         reused
@@ -531,7 +788,9 @@ pub fn alloc_obj_id_no_dirty(mut heap: Heap, move obj: HeapObj) -> u32 {
         assert next_id != jolt.vm.value.NO_ID
         heap.objs.push(HeapSlot {
             alive: true
-            gen: 0
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: heap.arena_gen_floor
             obj: move obj
         })
         next_id
@@ -557,12 +816,16 @@ pub fn alloc_obj(mut heap: Heap, move obj: HeapObj) -> jolt.vm.value.JVal {
 
 pub fn mark_obj_dirty(mut heap: Heap, oid: u32) {
     if heap.mirror_tracking {
+        if heap.arena_depth > 0u32 && oid.to_u64() < heap.arena_frames[heap.arena_frames.len() - 1].obj_mark {
+            heap.arena_dirty_outer.push(oid)
+        }
         heap.dirty_objs.push(oid)
     }
 }
 
 pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u32 {
-    let id = if !heap.free_vec_nodes.is_empty() {
+    let init_flags = if heap.arena_depth > 0u32 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
+    let id = if heap.arena_depth == 0u32 && !heap.free_vec_nodes.is_empty() {
         let last = heap.free_vec_nodes.len() - 1
         let reused = heap.free_vec_nodes[last]
         heap.free_vec_nodes.truncate(last)
@@ -570,9 +833,12 @@ pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u
             heap.tx_reused_vec_nodes.push(reused)
         }
         let prev_gen = heap.vec_nodes[reused.to_u64()].gen
+        let next_gen = if prev_gen < heap.arena_gen_floor { heap.arena_gen_floor } else { prev_gen }
         heap.vec_nodes[reused.to_u64()] = VecNodeSlot {
             alive: true
-            gen: prev_gen
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: next_gen
             edit_id
             kind: move kind
         }
@@ -582,7 +848,9 @@ pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u
         assert next_id != jolt.vm.value.NO_ID
         heap.vec_nodes.push(VecNodeSlot {
             alive: true
-            gen: 0
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: heap.arena_gen_floor
             edit_id
             kind: move kind
         })
@@ -591,12 +859,13 @@ pub fn alloc_vec_node(mut heap: Heap, edit_id: u64, move kind: VecNodeKind) -> u
     jolt.vm.intern.bit_set(mut heap.vec_alive_bits, id.to_u64())
     heap.live_vec_nodes += 1
     heap.total_allocs += 1
-    heap.alloc_bytes_since_gc += 48u64
+    heap.alloc_bytes_since_gc += 72u64
     id
 }
 
 pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) -> u32 {
-    let id = if !heap.free_hamt_nodes.is_empty() {
+    let init_flags = if heap.arena_depth > 0u32 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
+    let id = if heap.arena_depth == 0u32 && !heap.free_hamt_nodes.is_empty() {
         let last = heap.free_hamt_nodes.len() - 1
         let reused = heap.free_hamt_nodes[last]
         heap.free_hamt_nodes.truncate(last)
@@ -604,9 +873,12 @@ pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) ->
             heap.tx_reused_hamt_nodes.push(reused)
         }
         let prev_gen = heap.hamt_nodes[reused.to_u64()].gen
+        let next_gen = if prev_gen < heap.arena_gen_floor { heap.arena_gen_floor } else { prev_gen }
         heap.hamt_nodes[reused.to_u64()] = HamtNodeSlot {
             alive: true
-            gen: prev_gen
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: next_gen
             edit_id
             kind: move kind
         }
@@ -616,7 +888,9 @@ pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) ->
         assert next_id != jolt.vm.value.NO_ID
         heap.hamt_nodes.push(HamtNodeSlot {
             alive: true
-            gen: 0
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: heap.arena_gen_floor
             edit_id
             kind: move kind
         })
@@ -631,14 +905,18 @@ pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) ->
 
 pub fn alloc_btree_node(mut heap: Heap, leaf: bool, off: u32, len: u64) -> u32 {
     assert len <= BT_INNER_MAX && off.to_u64() + 2u64 * len <= heap.btree_entry_slab.len()
-    let id = if !heap.free_btree_nodes.is_empty() {
+    let init_flags = if heap.arena_depth > 0u32 { SLOT_FLAG_ARENA } else { SLOT_FLAG_NONE }
+    let id = if heap.arena_depth == 0u32 && !heap.free_btree_nodes.is_empty() {
         let last = heap.free_btree_nodes.len() - 1
         let reused = heap.free_btree_nodes[last]
         heap.free_btree_nodes.truncate(last)
         let prev_gen = heap.btree_nodes[reused.to_u64()].gen
+        let next_gen = if prev_gen < heap.arena_gen_floor { heap.arena_gen_floor } else { prev_gen }
         heap.btree_nodes[reused.to_u64()] = BTreeNodeSlot {
             alive: true
-            gen: prev_gen
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: next_gen
             leaf
             off
             len: len.to_u8()
@@ -649,7 +927,9 @@ pub fn alloc_btree_node(mut heap: Heap, leaf: bool, off: u32, len: u64) -> u32 {
         assert next_id != jolt.vm.value.NO_ID
         heap.btree_nodes.push(BTreeNodeSlot {
             alive: true
-            gen: 0
+            flags: init_flags
+            local_rc: RC_UNPROVED
+            gen: heap.arena_gen_floor
             leaf
             off
             len: len.to_u8()
@@ -665,7 +945,10 @@ pub fn alloc_btree_node(mut heap: Heap, leaf: bool, off: u32, len: u64) -> u32 {
 
 pub fn alloc_string(mut heap: Heap, s: str) -> jolt.vm.value.JVal {
     heap.total_allocs += 1
-    jolt.vm.intern.alloc_string(mut heap.intern.strings, s)
+    if heap.arena_depth > 0u32 {
+        return jolt.vm.intern.alloc_string_bump(mut heap.intern.strings, s, heap.arena_gen_floor)
+    }
+    jolt.vm.intern.alloc_string_with_floor(mut heap.intern.strings, s, heap.arena_gen_floor)
 }
 
 pub fn intern_keyword(mut heap: Heap, ns: Option<str>, name: str) -> jolt.vm.value.JVal {
@@ -1429,7 +1712,39 @@ pub fn chunked_seq_from_vec(
     })
 }
 
-pub fn should_gc(heap: Heap) -> bool {
+pub const ARENA_GC_SOFT_CAP_OBJS: u64 = 65_536u64
+pub const ARENA_GC_SOFT_CAP_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+@inline(never)
+priv fn should_gc_in_arena(heap: Heap) -> bool {
+    if !heap.arena_frames.is_empty() {
+        let idx: u64 = 0u64
+        while idx < heap.arena_frames.len() && heap.arena_frames[idx].committed {
+            idx += 1u64
+        }
+        if idx < heap.arena_frames.len() {
+            let base = heap.arena_frames[idx]
+            let arena_objs = if heap.objs.len() >= base.obj_mark { heap.objs.len() - base.obj_mark } else { 0u64 }
+            let arena_obj_bytes = if heap.alloc_bytes_since_gc >= base.alloc_bytes_mark {
+                heap.alloc_bytes_since_gc - base.alloc_bytes_mark
+            } else { 0u64 }
+            let arena_str_bytes = if heap.intern.strings.alloc_bytes_since_gc >= base.str_alloc_bytes_mark {
+                heap.intern.strings.alloc_bytes_since_gc - base.str_alloc_bytes_mark
+            } else { 0u64 }
+            return arena_objs >= ARENA_GC_SOFT_CAP_OBJS || (arena_obj_bytes + arena_str_bytes) >= ARENA_GC_SOFT_CAP_BYTES
+        }
+    }
+    gc_threshold_reached(heap)
+}
+
+@inline(always)
+priv fn gc_threshold_reached(heap: Heap) -> bool {
     total_live_count(heap) >= heap.next_gc_threshold
         || (heap.gc_byte_threshold > 0u64 && total_alloc_bytes_since_gc(heap) >= heap.gc_byte_threshold)
+}
+
+@inline(always)
+pub fn should_gc(heap: Heap) -> bool {
+    if heap.arena_depth == 0u32 { return gc_threshold_reached(heap) }
+    should_gc_in_arena(heap)
 }

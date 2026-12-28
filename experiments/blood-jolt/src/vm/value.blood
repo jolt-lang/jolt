@@ -58,7 +58,8 @@ pub const SENTINEL_NOT_FOUND: u32 = 0
 pub const SENTINEL_UNBOUND: u32 = 1
 pub const SENTINEL_EMPTY: u32 = 2
 pub const SENTINEL_RECUR: u32 = 3
-pub const SENTINEL_MAX: u32 = 3
+pub const SENTINEL_STM_RETRY: u32 = 4
+pub const SENTINEL_MAX: u32 = 4
 
 pub const UNICODE_MAX_SCALAR: u32 = 0x0010_ffff
 pub const CANONICAL_F64_NAN_BITS: u64 = 0x7ff8_0000_0000_0000
@@ -222,6 +223,7 @@ pub fn JVal.sentinel(code: u32) -> JVal {
     JVal { word: (TAG32_SENTINEL << 32u64) | code.to_u64() }
 }
 
+pub fn JVal.stm_retry() -> JVal { JVal.sentinel(SENTINEL_STM_RETRY) }
 pub fn JVal.not_found() -> JVal { JVal.sentinel(SENTINEL_NOT_FOUND) }
 pub fn JVal.unbound() -> JVal { JVal.sentinel(SENTINEL_UNBOUND) }
 pub fn JVal.empty_sentinel() -> JVal { JVal.sentinel(SENTINEL_EMPTY) }

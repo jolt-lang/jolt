@@ -665,7 +665,7 @@ priv fn exec_proto_with_host(
     }
     vm.ready_queue = move saved_queue
     vm.ready_head = saved_head
-    vm.cur_fiber_slot = saved_cur
+    jolt.vm.eval.restore_fiber_slot(mut vm, saved_cur)
     if saved_cur_was_running && jolt.vm.fiber.can_resume_fiber(vm, saved_cur) {
         vm.fibers[saved_cur.to_u64()].state = .Running
     }

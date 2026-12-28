@@ -4054,14 +4054,24 @@ priv fn hasheq_impl(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, for_hamt_rou
                 if heap.jvm_val_ids.get_view(gk) is .Some(id) {
                     return id.hash_code
                 }
-                return jolt.vm.intern.hash_int64(u.to_i64()) & 0x7fff_ffff
+                if jolt.vm.heap.get_canonical_hash(heap, v) is .Some(ch) {
+                    return ch
+                }
+                return identity_hash_for_oid(v.as_obj_id())
             }
             _ => {
-                return jolt.vm.intern.hash_int64(u.to_i64()) & 0x7fff_ffff
+                if jolt.vm.heap.get_canonical_hash(heap, v) is .Some(ch) {
+                    return ch
+                }
+                return identity_hash_for_oid(v.as_obj_id())
             }
         }
     }
     0
+}
+
+pub fn identity_hash_for_oid(oid: u32) -> i32 {
+    jolt.vm.intern.hash_int64(oid.to_u64().to_i64()) & 0x7fff_ffff
 }
 
 pub fn hasheq_ro(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
@@ -4455,7 +4465,11 @@ priv fn clone_vec_node(mut heap: jolt.vm.heap.Heap, edit_id: u64, node_id: u32) 
 }
 
 priv fn ensure_editable_vec_node(mut heap: jolt.vm.heap.Heap, edit_id: u64, node_id: u32) -> u32 {
-    if edit_id != 0 && heap.vec_nodes[node_id.to_u64()].edit_id == edit_id {
+    let nu = node_id.to_u64()
+    if edit_id != 0
+        && heap.vec_nodes[nu].edit_id == edit_id
+        && (heap.vec_nodes[nu].flags & (jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE)) == 0u8
+    {
         node_id
     } else {
         clone_vec_node(mut heap, edit_id, node_id)
@@ -5825,7 +5839,10 @@ pub fn vec_subvec(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, start: u32
     if start > end || end > cnt {
         return .Err("IndexOutOfBoundsException")
     }
-    let u = v.as_obj_id().to_u64()
+    let oid = v.as_obj_id()
+    // Revoke owned editability whenever a SubVec shares a backing Vector (Astra C5).
+    jolt.vm.heap.mark_obj_shared(mut heap, oid)
+    let u = oid.to_u64()
     if heap.objs[u].obj is .SubVec { vec_val, start: old_s, .. } {
         return .Ok(jolt.vm.heap.alloc_obj(mut heap, .SubVec {
             vec_val
@@ -5846,7 +5863,9 @@ pub fn vec_transient_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal)
     if !v.is_obj() {
         return .Err("ClassCastException: collection is not editable")
     }
-    let u = v.as_obj_id().to_u64()
+    let oid = v.as_obj_id()
+    jolt.vm.heap.mark_obj_shared(mut heap, oid)
+    let u = oid.to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("ClassCastException: collection is not editable")
     }
@@ -5921,6 +5940,12 @@ pub fn tvec_conj(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, item: jolt
     let u = tv.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("not a transient vector")
+    }
+    if heap.arena_depth > 0u32 {
+        if heap.objs[u].obj is .TransientVector { persisted: false, .. } {
+            jolt.vm.arena.arena_guard_outer_transient(mut heap, tv.as_obj_id())
+            jolt.vm.arena.arena_guard_store(mut heap, .Some(tv.as_obj_id()), item)
+        }
     }
     let old_obj = std.mem.replace(mut heap.objs[u].obj, .Free)
     let (edit_id, count, shift, root, old_tail) = match move old_obj {
@@ -5999,6 +6024,10 @@ pub fn tvec_assoc(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, idx: u32,
     if idx > count {
         return .Err("IndexOutOfBoundsException")
     }
+    if heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_guard_outer_transient(mut heap, tv.as_obj_id())
+        jolt.vm.arena.arena_guard_store(mut heap, .Some(tv.as_obj_id()), val)
+    }
     let off = count - tail_len.to_u32()
     if idx >= off {
         tvec_set_tail_item(mut heap, u, (idx - off).to_u64(), val)
@@ -6026,6 +6055,9 @@ pub fn tvec_pop(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal) -> Result<j
     }
     if count == 0 {
         return .Err("Can't pop empty vector")
+    }
+    if heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_guard_outer_transient(mut heap, tv.as_obj_id())
     }
     if count == 1 {
         heap.objs[u].obj = .TransientVector {
@@ -6226,7 +6258,11 @@ priv fn hamt_bitmap_update_entry(
 }
 
 priv fn ensure_editable_hamt_node(mut heap: jolt.vm.heap.Heap, edit_id: u64, node_id: u32) -> u32 {
-    if edit_id != 0 && heap.hamt_nodes[node_id.to_u64()].edit_id == edit_id {
+    let nu = node_id.to_u64()
+    if edit_id != 0
+        && heap.hamt_nodes[nu].edit_id == edit_id
+        && (heap.hamt_nodes[nu].flags & (jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE)) == 0u8
+    {
         node_id
     } else {
         clone_hamt_node(mut heap, edit_id, node_id)
@@ -6993,6 +7029,21 @@ pub fn map_assoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.v
     .Err("not a map")
 }
 
+priv fn array_map_find_index(heap: jolt.vm.heap.Heap, off: u32, len: u8, key: jolt.vm.value.JVal) -> Option<u64> {
+    let base = off.to_u64()
+    if is_word_eq_key(key) {
+        for i in 0..len.to_u64() {
+            if heap.pair_slab.get(base + i * 2u64) == key.word { return .Some(i) }
+        }
+    } else {
+        for i in 0..len.to_u64() {
+            let k = jolt.vm.value.JVal { word: heap.pair_slab.get(base + i * 2u64) }
+            if key_matches(heap, k, key) { return .Some(i) }
+        }
+    }
+    .None
+}
+
 pub fn map_dissoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
     if !m.is_obj() {
         return .Err("not a map")
@@ -7002,25 +7053,8 @@ pub fn map_dissoc(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.
         return .Err("invalid map")
     }
     if heap.objs[u].obj is .ArrayMap { off, len, meta, .. } {
-        let base = off.to_u64()
         let klen = len.to_u64()
-        let fast_word = is_word_eq_key(key)
-        let found: Option<u64> = .None
-        if fast_word {
-            for i in 0..klen {
-                if heap.pair_slab.get(base + i * 2u64) == key.word {
-                    found = .Some(i)
-                    break
-                }
-            }
-        } else {
-            for i in 0..klen {
-                if key_matches(heap, jolt.vm.value.JVal { word: heap.pair_slab.get(base + i * 2u64) }, key) {
-                    found = .Some(i)
-                    break
-                }
-            }
-        }
+        let found = array_map_find_index(heap, off, len, key)
         let .Some(fi) = found else {
             return .Ok(m)
         }
@@ -7702,7 +7736,9 @@ pub fn map_transient_checked(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal)
     if !m.is_obj() {
         return .Err("ClassCastException: collection is not editable")
     }
-    let u = m.as_obj_id().to_u64()
+    let oid = m.as_obj_id()
+    jolt.vm.heap.mark_obj_shared(mut heap, oid)
+    let u = oid.to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .Err("ClassCastException: collection is not editable")
     }
@@ -7761,6 +7797,11 @@ pub fn tmap_assoc(mut heap: jolt.vm.heap.Heap, tm: jolt.vm.value.JVal, key: jolt
     if persisted {
         return .Err("Transient used after persistent! call")
     }
+    if heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_guard_outer_transient(mut heap, tm.as_obj_id())
+        jolt.vm.arena.arena_guard_store(mut heap, .Some(tm.as_obj_id()), key)
+        jolt.vm.arena.arena_guard_store(mut heap, .Some(tm.as_obj_id()), val)
+    }
     if key.is_nil() {
         let next_cnt = if has_null { count } else { count + 1u32 }
         heap.objs[u].obj = .TransientMap {
@@ -7803,6 +7844,9 @@ pub fn tmap_dissoc(mut heap: jolt.vm.heap.Heap, tm: jolt.vm.value.JVal, key: jol
     }
     if persisted {
         return .Err("Transient used after persistent! call")
+    }
+    if heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_guard_outer_transient(mut heap, tm.as_obj_id())
     }
     if key.is_nil() {
         if has_null {
@@ -8940,6 +8984,10 @@ pub fn tset_conj(mut heap: jolt.vm.heap.Heap, ts: jolt.vm.value.JVal, item: jolt
     if persisted {
         return .Err("Transient used after persistent! call")
     }
+    if heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_guard_outer_transient(mut heap, ts.as_obj_id())
+        jolt.vm.arena.arena_guard_store(mut heap, .Some(ts.as_obj_id()), item)
+    }
     let _ = tmap_assoc(mut heap, tm, item, item)?
     .Ok(ts)
 }
@@ -8958,6 +9006,9 @@ pub fn tset_disj(mut heap: jolt.vm.heap.Heap, ts: jolt.vm.value.JVal, item: jolt
     }
     if persisted {
         return .Err("Transient used after persistent! call")
+    }
+    if heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_guard_outer_transient(mut heap, ts.as_obj_id())
     }
     let _ = tmap_dissoc(mut heap, tm, item)?
     .Ok(ts)
@@ -9744,6 +9795,407 @@ pub fn coll_dissoc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, key: jolt
     map_dissoc(mut heap, v, key)
 }
 
+// ============================================================================
+// Perceus / Ownership-Driven In-Place Persistent Edits (Wave 2, Astra C4/C5/H4/H6)
+// ============================================================================
+
+pub fn revoke_collection_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if v.is_obj() {
+        jolt.vm.heap.mark_obj_shared(mut heap, v.as_obj_id())
+    }
+    v
+}
+
+priv fn is_deftype_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    u < heap.objs.len() && heap.objs[u].alive && (heap.objs[u].obj is .DeftypeInstance { .. })
+}
+
+pub fn mark_collection_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if !v.is_obj() { return v }
+    if v.word == heap.empty_vec_val.word || v.word == heap.empty_map_val.word {
+        return v
+    }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return v }
+    let disallowed = jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE | jolt.vm.heap.SLOT_FLAG_PINNED_ID
+    if (heap.objs[u].flags & disallowed) != 0u8 {
+        return v
+    }
+    let eligible = match heap.objs[u].obj {
+        .Vector { .. } | .ArrayMap { .. } | .HashMap { .. } => true
+        _ => false
+    }
+    if !eligible { return v }
+    let eid = if heap.active_edit_tokens.get_view(oid) is .Some(pair) {
+        let p = pair.to_owned()
+        if p.1 == heap.ownership_epoch { p.0 } else { jolt.vm.heap.next_edit(mut heap) }
+    } else {
+        jolt.vm.heap.next_edit(mut heap)
+    }
+    heap.objs[u].flags = heap.objs[u].flags | jolt.vm.heap.SLOT_FLAG_OWNED_EDIT
+    heap.objs[u].local_rc = jolt.vm.heap.RC_OWNED
+    jolt.vm.heap.touch_arena_obj(mut heap, oid)
+    heap.active_edit_tokens.insert(oid, (eid, heap.ownership_epoch))
+    v
+}
+
+priv fn active_owned_edit_id(heap: jolt.vm.heap.Heap, oid: u32) -> Option<u64> {
+    let u = oid.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
+    let f = heap.objs[u].flags
+    let disallowed = jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE | jolt.vm.heap.SLOT_FLAG_PINNED_ID
+    if (f & disallowed) != 0u8
+        || (f & jolt.vm.heap.SLOT_FLAG_OWNED_EDIT) == 0u8
+        || heap.objs[u].local_rc != jolt.vm.heap.RC_OWNED
+    {
+        return .None
+    }
+    if heap.active_edit_tokens.get_view(oid) is .Some(pair) {
+        let p = pair.to_owned()
+        if p.1 == heap.ownership_epoch && p.0 != 0u64 {
+            return .Some(p.0)
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn vec_conj_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !v.is_obj() { return .Err("not a vector") }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .Err("invalid vector") }
+    if active_owned_edit_id(heap, oid) is .Some(edit_id) {
+        if heap.arena_depth > 0u32 { jolt.vm.arena.arena_guard_outer_transient(mut heap, oid) }
+        if heap.objs[u].obj is .Vector { count, shift, root, tail_off, tail_len, meta, .. } {
+            // Ownership covers the wrapper. Slices can still be shared with an older value.
+            if tail_len < 32u8 {
+                let off = jolt.vm.heap.alloc_jval_slice_copy_push(mut heap, tail_off, tail_len, item)
+                heap.objs[u].obj = .Vector {
+                    count: count + 1u32, shift, root, tail_off: off, tail_len: tail_len + 1u8,
+                    meta, hash_cache: 0, has_hash: false
+                }
+                jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+                heap.owned_edit_count += 1u64
+                return .Ok(v)
+            }
+            let tail_node = jolt.vm.heap.alloc_vec_node(mut heap, 0, .Leaf { off: tail_off, len: tail_len })
+            let new_shift = shift
+            let new_root = if root == jolt.vm.value.NO_ID {
+                let kids: Vec<u32> = [tail_node]
+                jolt.vm.heap.alloc_vec_node(mut heap, edit_id, .Internal { children: move kids })
+            } else if vec_is_rrb_node(heap, root) {
+                let pushed = rrb_push_leaf(mut heap, edit_id, root, shift, tail_node)
+                if pushed != jolt.vm.value.NO_ID {
+                    pushed
+                } else {
+                    let path = new_vec_path(mut heap, edit_id, shift, tail_node)
+                    new_shift = shift + 5u8
+                    let kids: Vec<u32> = [root, path]
+                    rrb_mk_node(mut heap, edit_id, move kids, new_shift)
+                }
+            } else if ((count >> 5u32) > (1u32 << shift.to_u32())) {
+                let path = new_vec_path(mut heap, edit_id, shift, tail_node)
+                new_shift = shift + 5u8
+                let kids: Vec<u32> = [root, path]
+                jolt.vm.heap.alloc_vec_node(mut heap, edit_id, .Internal { children: move kids })
+            } else {
+                vec_push_tail(mut heap, edit_id, count, shift, root, tail_node)
+            }
+            let next_tail_off = jolt.vm.heap.alloc_jval_slice_1(mut heap, item)
+            heap.objs[u].obj = .Vector {
+                count: count + 1u32
+                shift: new_shift
+                root: new_root
+                tail_off: next_tail_off
+                tail_len: 1u8
+                meta
+                hash_cache: 0
+                has_hash: false
+            }
+            jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+            heap.owned_edit_count += 1u64
+            return .Ok(v)
+        }
+    }
+    heap.owned_fallback_count += 1u64
+    let res = vec_conj(mut heap, v, item)?
+    if res.word != v.word {
+        let _ = mark_collection_owned(mut heap, res)
+    }
+    .Ok(res)
+}
+
+pub fn vec_assoc_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !v.is_obj() { return .Err("not a vector") }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .Err("invalid vector") }
+    if active_owned_edit_id(heap, oid) is .Some(edit_id) {
+        if heap.arena_depth > 0u32 { jolt.vm.arena.arena_guard_outer_transient(mut heap, oid) }
+        if heap.objs[u].obj is .Vector { count, shift, root, tail_off, tail_len, meta, .. } {
+            if idx == count { return vec_conj_owned(mut heap, v, val) }
+            if idx > count { return .Err("IndexOutOfBoundsException") }
+            let off = count - tail_len.to_u32()
+            let (new_root, new_tail_off) = if idx >= off {
+                (root, jolt.vm.heap.alloc_jval_slice_copy_set(mut heap, tail_off, tail_len, (idx - off).to_u64(), val))
+            } else {
+                (vec_do_assoc(mut heap, edit_id, shift, root, idx, val), tail_off)
+            }
+            heap.objs[u].obj = .Vector {
+                count, shift, root: new_root, tail_off: new_tail_off, tail_len, meta,
+                hash_cache: 0, has_hash: false
+            }
+            jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+            heap.owned_edit_count += 1u64
+            return .Ok(v)
+        }
+    }
+    heap.owned_fallback_count += 1u64
+    let res = vec_assoc(mut heap, v, idx, val)?
+    if res.word != v.word {
+        let _ = mark_collection_owned(mut heap, res)
+    }
+    .Ok(res)
+}
+
+pub fn map_assoc_owned(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !m.is_obj() { return .Err("not a map") }
+    if is_deftype_val(heap, key) {
+        heap.owned_fallback_count += 1u64
+        return map_assoc(mut heap, m, key, val)
+    }
+    let oid = m.as_obj_id()
+    let u = oid.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .Err("invalid map") }
+    if active_owned_edit_id(heap, oid) is .Some(edit_id) {
+        if heap.arena_depth > 0u32 { jolt.vm.arena.arena_guard_outer_transient(mut heap, oid) }
+        if heap.objs[u].obj is .ArrayMap { off, len, meta, .. } {
+            let found = array_map_find_index(heap, off, len, key)
+            if found.is_some() || len.to_u64() < jolt.vm.heap.ARRAY_MAP_THRESHOLD {
+                let (new_off, new_len) = if found is .Some(fi) {
+                    let old_val = jolt.vm.value.JVal { word: heap.pair_slab.get(off.to_u64() + fi * 2u64 + 1u64) }
+                    if identical(old_val, val) { return .Ok(m) }
+                    (jolt.vm.heap.alloc_pair_slice_copy_set(mut heap, off, len, fi, val), len)
+                } else {
+                    (jolt.vm.heap.alloc_pair_slice_copy_push(mut heap, off, len, key, val), len + 1u8)
+                }
+                heap.objs[u].obj = .ArrayMap { off: new_off, len: new_len, meta, hash_cache: 0, has_hash: false }
+                jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+                heap.owned_edit_count += 1u64
+                return .Ok(m)
+            }
+            // Promote the owned wrapper to a HAMT using its edit token.
+            let existing_entries = map_entries_raw(heap, m)
+            let root: u32 = jolt.vm.value.NO_ID
+            let count: u32 = 0
+            let has_null = false
+            let null_val = jolt.vm.value.JVal.nil()
+            for pair in existing_entries {
+                if pair.0.is_nil() {
+                    has_null = true
+                    null_val = pair.1
+                    count += 1u32
+                } else {
+                    let h = hamt_key_hash(heap, pair.0)
+                    let (nr, added, _) = hamt_assoc(mut heap, edit_id, root, 0u32, h, pair.0, pair.1)
+                    root = nr
+                    if added { count += 1u32 }
+                }
+            }
+            if key.is_nil() {
+                if !has_null { count += 1u32 }
+                has_null = true
+                null_val = val
+            } else {
+                let h = hamt_key_hash(heap, key)
+                let (nr, added, _) = hamt_assoc(mut heap, edit_id, root, 0u32, h, key, val)
+                root = nr
+                if added { count += 1u32 }
+            }
+            heap.objs[u].obj = .HashMap {
+                count
+                root
+                has_null
+                null_val
+                meta
+                hash_cache: 0
+                has_hash: false
+            }
+            jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+            heap.owned_edit_count += 1u64
+            return .Ok(m)
+        }
+        if heap.objs[u].obj is .HashMap { count, root, has_null, null_val, meta, .. } {
+            if key.is_nil() {
+                if has_null && identical(null_val, val) {
+                    return .Ok(m)
+                }
+                let next_cnt = if has_null { count } else { count + 1u32 }
+                heap.objs[u].obj = .HashMap {
+                    count: next_cnt
+                    root
+                    has_null: true
+                    null_val: val
+                    meta
+                    hash_cache: 0
+                    has_hash: false
+                }
+                jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+                heap.owned_edit_count += 1u64
+                return .Ok(m)
+            }
+            let h = hamt_key_hash(heap, key)
+            let (new_root, added, changed) = hamt_assoc(mut heap, edit_id, root, 0u32, h, key, val)
+            if !changed {
+                return .Ok(m)
+            }
+            let next_cnt = if added { count + 1u32 } else { count }
+            heap.objs[u].obj = .HashMap {
+                count: next_cnt
+                root: new_root
+                has_null
+                null_val
+                meta
+                hash_cache: 0
+                has_hash: false
+            }
+            jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+            heap.owned_edit_count += 1u64
+            return .Ok(m)
+        }
+    }
+    heap.owned_fallback_count += 1u64
+    let res = map_assoc(mut heap, m, key, val)?
+    if res.word != m.word {
+        let _ = mark_collection_owned(mut heap, res)
+    }
+    .Ok(res)
+}
+
+pub fn map_dissoc_owned(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if !m.is_obj() { return .Err("not a map") }
+    if is_deftype_val(heap, key) {
+        heap.owned_fallback_count += 1u64
+        return map_dissoc(mut heap, m, key)
+    }
+    let oid = m.as_obj_id()
+    let u = oid.to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return .Err("invalid map") }
+    if active_owned_edit_id(heap, oid) is .Some(edit_id) {
+        if heap.arena_depth > 0u32 { jolt.vm.arena.arena_guard_outer_transient(mut heap, oid) }
+        if heap.objs[u].obj is .ArrayMap { off, len, meta, .. } {
+            let .Some(fi) = array_map_find_index(heap, off, len, key) else { return .Ok(m) }
+            if len == 1u8 { return coll_with_meta(mut heap, heap.empty_map_val, meta) }
+            let new_off = jolt.vm.heap.alloc_pair_slice_copy_remove(mut heap, off, len, fi)
+            heap.objs[u].obj = .ArrayMap { off: new_off, len: len - 1u8, meta, hash_cache: 0, has_hash: false }
+            jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+            heap.owned_edit_count += 1u64
+            return .Ok(m)
+        }
+        if heap.objs[u].obj is .HashMap { count, root, has_null, null_val, meta, .. } {
+            if key.is_nil() {
+                if !has_null { return .Ok(m) }
+                if count <= 1u32 {
+                    return coll_with_meta(mut heap, heap.empty_map_val, meta)
+                }
+                heap.objs[u].obj = .HashMap {
+                    count: count - 1u32
+                    root
+                    has_null: false
+                    null_val: jolt.vm.value.JVal.nil()
+                    meta
+                    hash_cache: 0
+                    has_hash: false
+                }
+                jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+                heap.owned_edit_count += 1u64
+                return .Ok(m)
+            }
+            let h = hamt_key_hash(heap, key)
+            let (new_root, removed) = hamt_dissoc(mut heap, edit_id, root, 0u32, h, key)
+            if !removed { return .Ok(m) }
+            if count <= 1u32 {
+                return coll_with_meta(mut heap, heap.empty_map_val, meta)
+            }
+            heap.objs[u].obj = .HashMap {
+                count: count - 1u32
+                root: new_root
+                has_null
+                null_val
+                meta
+                hash_cache: 0
+                has_hash: false
+            }
+            jolt.vm.heap.mark_obj_dirty(mut heap, oid)
+            heap.owned_edit_count += 1u64
+            return .Ok(m)
+        }
+    }
+    heap.owned_fallback_count += 1u64
+    let res = map_dissoc(mut heap, m, key)?
+    if res.word != m.word {
+        let _ = mark_collection_owned(mut heap, res)
+    }
+    .Ok(res)
+}
+
+pub fn coll_conj_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, item: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if v.is_obj() {
+        let u = v.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            if heap.objs[u].obj is .Vector { .. } {
+                return vec_conj_owned(mut heap, v, item)
+            }
+            if heap.objs[u].obj is .ArrayMap { .. } || heap.objs[u].obj is .HashMap { .. } {
+                if item.is_nil() { return .Ok(v) }
+                if item.is_obj() && (heap.objs[item.as_obj_id().to_u64()].obj is .MapEntry { key, val }) {
+                    return map_assoc_owned(mut heap, v, key, val)
+                }
+                if is_vector_or_subvec(heap, item) && vec_count(heap, item) == 2 {
+                    let k = vec_nth(heap, item, 0)?
+                    let val = vec_nth(heap, item, 1)?
+                    return map_assoc_owned(mut heap, v, k, val)
+                }
+            }
+        }
+    }
+    coll_conj(mut heap, v, item)
+}
+
+pub fn coll_assoc_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, key: jolt.vm.value.JVal, val: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if v.is_nil() {
+        if is_deftype_val(heap, key) {
+            return map_assoc(mut heap, heap.empty_map_val, key, val)
+        }
+        let res = map_assoc(mut heap, heap.empty_map_val, key, val)?
+        return .Ok(mark_collection_owned(mut heap, res))
+    }
+    if is_map_val(heap, v) {
+        return map_assoc_owned(mut heap, v, key, val)
+    }
+    if is_vector_or_subvec(heap, v) {
+        let .Some(idx) = as_i64_exact(heap, key) else {
+            return .Err("IllegalArgumentException: Key must be integer")
+        }
+        if idx < 0 {
+            return .Err("IndexOutOfBoundsException")
+        }
+        return vec_assoc_owned(mut heap, v, idx.to_u32(), val)
+    }
+    .Err("ClassCastException: not associative")
+}
+
+pub fn coll_dissoc_owned(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, key: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    if v.is_nil() {
+        return .Ok(v)
+    }
+    map_dissoc_owned(mut heap, v, key)
+}
+
 pub fn coll_meta(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     if !v.is_obj() {
         return jolt.vm.value.JVal.nil()
@@ -9788,6 +10240,8 @@ pub fn coll_with_meta(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, meta: 
     if identical(coll_meta(heap, v), meta) {
         return .Ok(v)
     }
+    // Sharing underlying trie/entries with a new meta-wrapped version revokes owned editability (Astra C5).
+    jolt.vm.heap.mark_obj_shared(mut heap, v.as_obj_id())
     match heap.objs[u].obj {
         .Symbol { spelling_id, .. } => {
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .Symbol { spelling_id, meta }))

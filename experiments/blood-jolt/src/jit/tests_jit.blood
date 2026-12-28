@@ -6814,10 +6814,9 @@ test "jolt_jit_multimethod_exact_dispatch_refreshes_after_replace_and_remove" {
                     prefer_table: vm.heap.empty_map_val, cache_map: nil_v, cache_hier: nil_v, version: 1
                 })))
                 let mm = jolt.vm.value.JVal.obj_id(oid)
-                let id = jolt.vm.value.JVal.fixnum(oid.to_i64())
                 let k = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("jolt"), "multimethod")
-                let meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k, id)])
-                let wrapper = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: vm.boot_proto_id, upvalues: [], meta })
+                let meta = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k, mm)])
+                let wrapper = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: vm.boot_proto_id, upvalues: [nil_v, mm], meta })
                 // Both resolver ABIs hit the same exact method. Replace that
                 // method and finally remove it so the host must resolve a miss.
                 let code: Vec<u32> = []
@@ -6839,14 +6838,14 @@ test "jolt_jit_multimethod_exact_dispatch_refreshes_after_replace_and_remove" {
                 plan.comp_mm_resolve_hid = resolve
                 plan.rt_mm_resolve_hid = rt_resolve
                 assert jolt.jit.plan.multimethod_receiver_tag(plan, resolve, 1).is_none()
-                assert jolt.jit.plan.multimethod_receiver_tag(plan, resolve, 2) == .Some(jolt.jit.host.JVAL_FIXNUM_TAG)
+                assert jolt.jit.plan.multimethod_receiver_tag(plan, resolve, 2) == .Some(jolt.jit.host.JVAL_TAG16_OBJ)
                 assert jolt.jit.plan.multimethod_receiver_tag(plan, rt_resolve, 2) == .Some(jolt.jit.host.JVAL_TAG16_OBJ)
                 assert jolt.jit.compiler_arm64.compile_sparkplug_arm64_full(plan, [], 0, unused, 0).is_ok()
                 assert jolt.jit.compiler_x64.compile_sparkplug_x64_full(plan, [], 0, unused, 0).is_ok()
                 if !jolt.jit.host.detect_target().is_supported() { return }
                 proto.call_count = 5
                 let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
-                let args = [nil_v, id, key, nil_v, mm, key]
+                let args = [nil_v, mm, key, nil_v, mm, key]
                 let (res, steps, _, yields) = run_sparkplug_test_vm_with_host(mut vm, pid, args, 1000, 1) { mut v, h, _ =>
                     let rt = jolt.rt.core_natives.RuntimeHost.new()
                     if h == install {
@@ -6963,7 +6962,7 @@ test "jolt_jit_wave2b_pure_host_leaf_helpers" {
                 cache_hier: h1
                 version: 1u64
             })))
-            let mm_id_v = jolt.vm.value.JVal.fixnum(mm_oid.to_i64())
+            let mm_value = jolt.vm.value.JVal.obj_id(mm_oid)
 
             // Transient vector & transient map for __st/conj!.
             let tvec = jolt.vm.ops.vec_transient(mut vm.heap, vm.heap.empty_vec_val)
@@ -6981,7 +6980,7 @@ test "jolt_jit_wave2b_pure_host_leaf_helpers" {
             let cv_vid_v = jolt.vm.value.JVal.fixnum(cv_vid.to_i64())
 
             let consts: Vec<jolt.vm.value.JVal> = [
-                mm_id_v, kw_a, kw_b, kw_c, h_atom, h2,
+                mm_value, kw_a, kw_b, kw_c, h_atom, h2,
                 tvec, tmap, me, rng,
                 cv_vid_v, jolt.vm.value.JVal.fixnum(55i64)
             ]
@@ -8853,6 +8852,160 @@ test "jolt_jit_sparkplug_atom_stores_visible_to_aliases_and_across_exits" {
                     assert val.word == value.word
                 }
                 if quantum == 1000 { assert yields == 1 }
+            }
+        }
+    }
+}
+
+test "jolt_jit_multicore_shared_atoms_defer_to_the_vm" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            vm.multicore_active = true
+            let nil_v = jolt.vm.value.JVal.nil()
+            let initial = jolt.vm.value.JVal.fixnum(7)
+            let next = jolt.vm.value.JVal.fixnum(8)
+            let atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: initial, meta: nil_v, validator: nil_v, watches: nil_v })
+            let world = jolt.vm.shared_world.SharedWorld.new()
+            defer { jolt.vm.shared_world.SharedWorld.release(move world) }
+            let export_atom = jolt.vm.eval.register_host_fn(mut vm, "test/export-atom")
+
+            // A plain atom switches to shared storage after export. The
+            // wrapper must receive both slow-path sentinels, and a deref
+            // must go to the domain host even though the local slot is live.
+            let code: Vec<u32> = []
+            jolt.vm.bytecode.push_wide_reg(mut code, jolt.vm.bytecode.OP_CALL_HOST, 0, 0, export_atom.to_u16(), 0)
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0, jolt.vm.eval.HFN_RT_ATOM_RESET_FAST.to_u8(), 2))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 3, jolt.vm.eval.HFN_RT_ATOM_CAS_FAST.to_u8(), 3))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 7, 4, 0))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MAKE_VEC, 8, 0, 8))
+            code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 8, 0, 0))
+            let proto = make_proto("shared-atom", 7, 9, code, [])
+            proto.call_count = 5
+            let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+            let args = [nil_v, atom, next, nil_v, atom, initial, next]
+            let (res, _, _, yields) = run_sparkplug_test_vm_with_host(mut vm, pid, args, 1000, 1) { mut v, hid, vals =>
+                if hid == export_atom {
+                    let _ = jolt.vm.shared_world.export_jval(mut v.heap, world, atom, jolt.vm.value.NO_ID)
+                    .Ok(nil_v)
+                } else if hid == jolt.vm.eval.HFN_MC_DEREF && vals.len() == 1 && vals[0] == atom {
+                    .Ok(jolt.vm.value.JVal.fixnum(39))
+                } else { .Err(nil_v) }
+            }
+            let .Ok(out) = res else { assert false; return }
+            assert yields >= 2
+            assert jolt.vm.ops.vec_nth(vm.heap, out, 0).ok() == .Some(jolt.vm.value.JVal.false_val())
+            assert jolt.vm.ops.vec_nth(vm.heap, out, 3).ok() == .Some(jolt.vm.value.JVal.fixnum(-1))
+            assert jolt.vm.ops.vec_nth(vm.heap, out, 7).ok() == .Some(jolt.vm.value.JVal.fixnum(39))
+            let .Atom { val, .. } = vm.heap.objs[atom.as_obj_id().to_u64()].obj else { assert false; return }
+            assert val == initial
+        }
+    }
+}
+
+test "jolt_jit_multicore_published_cons_escapes_through_outer_atom" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let nil_v = jolt.vm.value.JVal.nil()
+            let atom = jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: nil_v, meta: nil_v, validator: nil_v, watches: nil_v })
+            let pb = jolt.rt.seq_transduce.ProtoBuilder.new("publish-atom", "test", 5)
+            pb.add_arity(2, false)
+            pb.emit_load_fixnum(3, 42)
+            pb.emit_abc(jolt.vm.bytecode.OP_LOAD_NIL, 4, 0, 0)
+            pb.emit_call_host(2, jolt.vm.eval.HFN_ST_CONS, 2)
+            pb.emit_call_host(0, jolt.vm.eval.HFN_RT_ATOM_RESET_FAST, 2)
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+            let pid = pb.finish(mut vm)
+            vm.protos[pid.to_u64()].call_count = 5
+            let arena = jolt.vm.arena.arena_enter_id(mut vm.heap, vm.next_fiber_id)
+            let (res, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, [nil_v, atom], 1000, 1)
+            assert res.ok() == .Some(jolt.vm.value.JVal.true_val())
+            assert yields == 0
+            let (_, summary) = jolt.vm.arena.arena_exit_promote_id(mut vm.heap, arena, nil_v)
+            assert summary.committed
+            let .Atom { val, .. } = vm.heap.objs[atom.as_obj_id().to_u64()].obj else { assert false; return }
+            let .Cons { first, .. } = vm.heap.objs[val.as_obj_id().to_u64()].obj else { assert false; return }
+            assert first == jolt.vm.value.JVal.fixnum(42)
+        }
+    }
+}
+
+test "jolt_jit_multicore_owned_vector_reads_observe_in_place_updates" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let items: [jolt.vm.value.JVal; 40] = [jolt.vm.value.JVal.nil(); 40]
+            let v = jolt.vm.ops.vec_from_slice(mut vm.heap, items)
+            let _ = jolt.vm.ops.mark_collection_owned(mut vm.heap, v)
+            // The first assoc creates an editable path. A later assoc can
+            // overwrite the same leaf after nth has already read it.
+            let .Ok(owned) = jolt.vm.ops.vec_assoc_owned(mut vm.heap, v, 17, jolt.vm.value.JVal.fixnum(9)) else { assert false; return }
+            let code: Vec<u32> = [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 4, 1, 2),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0, jolt.vm.eval.HFN_ST_ASSOC_OWNED.to_u8(), 3),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 5, 0, 2),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 4, 4, 5),
+                // Revocation makes the path cacheable. Check the first read
+                // and the subsequent native lookup on that same path.
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 0, jolt.vm.eval.HFN_ST_REVOKE_OWNED.to_u8(), 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 5, 0, 2),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 4, 4, 5),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 5, 0, 2),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 4, 4, 5),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 4, 0, 0)
+            ]
+            let proto = make_proto("owned-nth", 4, 6, code, [])
+            proto.call_count = 5
+            let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+            let args = [jolt.vm.value.JVal.nil(), owned, jolt.vm.value.JVal.fixnum(17), jolt.vm.value.JVal.fixnum(11)]
+            let (res, _, _, _) = run_sparkplug_test_vm(mut vm, pid, args, 1000, 1)
+            assert res.ok() == .Some(jolt.vm.value.JVal.fixnum(9 + 11 + 11 + 11))
+            assert vm.heap.owned_edit_count == 2
+            assert !vm.heap.active_edit_tokens.contains(owned.as_obj_id())
+        }
+    }
+}
+
+test "jolt_jit_multicore_worker_reuses_arena_vector_node_ids" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let engine = jolt.jit.runtime.JitEngine.new_worker()
+            defer { engine.destroy() }
+            engine.immutable_protos = true
+            engine.sparkplug_enabled = true
+            engine.hot_threshold = 1
+            let code: Vec<u32> = [
+                jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1, 17),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 2, 0, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+            ]
+            let proto = make_proto("arena-nth", 1, 3, code, [])
+            proto.call_count = 5
+            let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+            let nil_v = jolt.vm.value.JVal.nil()
+            for round in 0..3u64 {
+                let arena = jolt.vm.arena.arena_enter_id(mut vm.heap, vm.next_fiber_id)
+                let expected = jolt.vm.value.JVal.fixnum(70 + round.to_i64())
+                let items: [jolt.vm.value.JVal; 40] = [expected; 40]
+                let vec = jolt.vm.ops.vec_from_slice(mut vm.heap, items)
+                let slot = setup_manual_frame(mut vm, pid, [vec])
+                let su = slot.to_u64()
+                vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                vm.fibers[su].state = .Ready
+                jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut _v, _gc, _h, _args =>
+                    .Ok(nil_v)
+                }
+                assert vm.fibers[su].result == expected
+                assert engine.vec_trie_len > 1
+                let (_, summary) = jolt.vm.arena.arena_exit_promote_id(mut vm.heap, arena, nil_v)
+                assert !summary.committed
             }
         }
     }

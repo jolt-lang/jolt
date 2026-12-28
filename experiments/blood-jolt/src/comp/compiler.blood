@@ -576,10 +576,7 @@ priv fn extract_mm_obj(vm: jolt.vm.eval.Vm, mm_val: jolt.vm.value.JVal) -> Optio
         return .None
     }
     let id_v = get_proto_map_field(vm.heap, meta, "jolt", "multimethod")
-    match jolt.vm.ops.as_i64_exact(vm.heap, id_v) {
-        .Some(n) => .Some(n.to_u32())
-        .None => .None
-    }
+    if id_v.is_obj() { .Some(id_v.as_obj_id()) } else { .None }
 }
 
 priv fn mm_resolve_impl(vm: jolt.vm.eval.Vm, mm_obj: u32, dval: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
@@ -1327,7 +1324,7 @@ pub fn dispatch_compiler_host(
             })))
             vm.env.multimethods.push(oid)
             vm.env.multimethod_version += 1
-            .Ok(jolt.vm.value.JVal.fixnum(oid.to_i64()))
+            .Ok(jolt.vm.value.JVal.obj_id(oid))
         }
         16u8 => {
             if args.len() < 3 {
@@ -1342,6 +1339,7 @@ pub fn dispatch_compiler_host(
                 _ => vm.heap.empty_map_val
             }
             let new_tbl = jolt.vm.ops.map_assoc(mut vm.heap, cur_tbl, args[1], args[2]).ok() ?? cur_tbl
+            if vm.heap.arena_depth > 0u32 { jolt.vm.arena.arena_commit_all(mut vm.heap) }
             let old = std.mem.replace(mut vm.heap.objs[mu].obj, .Free)
             vm.heap.objs[mu].obj = match move old {
                 .Multimethod(mb) => {
@@ -1360,6 +1358,7 @@ pub fn dispatch_compiler_host(
                 }
                 other => move other
             }
+            if !vm.env.multimethods.contains(mm_oid) { vm.env.multimethods.push(mm_oid) }
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, mm_oid)
             vm.env.multimethod_version += 1
             .Ok(args[0])
@@ -1368,7 +1367,7 @@ pub fn dispatch_compiler_host(
             if args.len() < 2 {
                 return .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "mm-resolve requires mm_oid and dispatch_val", nil_v))
             }
-            let mm_oid = (jolt.vm.ops.as_i64_exact(vm.heap, args[0]) ?? 0).to_u32()
+            let mm_oid = if args[0].is_obj() { args[0].as_obj_id() } else { jolt.vm.value.NO_ID }
             match mm_resolve_impl(vm, mm_oid, args[1]) {
                 .Ok(f) => .Ok(f)
                 .Err(msg) => .Err(jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, msg, nil_v))
@@ -1465,9 +1464,10 @@ pub fn dispatch_compiler_host(
                     .Ok(res) => {
                         if vm.heap.objs[lu].obj is .LazySeq { realized: r2, seq_val: sv2, meta: m2, .. } {
                             if r2 { return .Ok(sv2) }
+                            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(lu.to_u32()), res)
                             vm.heap.objs[lu].obj = .LazySeq { thunk: nil_v, seq_val: res, realized: true, meta: m2 }
                             if vm.heap.mirror_tracking {
-                                vm.heap.dirty_objs.push(lu.to_u32())
+                                jolt.vm.heap.mark_obj_dirty(mut vm.heap, lu.to_u32())
                             }
                         }
                         let _ = meta
@@ -1930,6 +1930,7 @@ priv struct RecurTarget {
     param_regs: Vec<u16>
     param_names: Vec<str>
     param_prim_types: Vec<ExprType>
+    owned_slots: Vec<bool>
     is_variadic: bool
     loop_pc: u32
     extent_depth: u32
@@ -1986,6 +1987,8 @@ priv struct CompState {
     has_wide_jump_overflow: bool
     reify_counter: u64
     use_host: bool
+    owned_edit_var: Option<str>
+    in_owned_chain: bool
 }
 
 // ============================================================================
@@ -2234,7 +2237,9 @@ priv fn get_or_add_field_ic(mut vm: jolt.vm.eval.Vm, mut cs: CompState, type_id:
     if cs.frames[t].field_ic_cache.get_view(key) is .Some(slot) {
         return .Some(slot.to_owned())
     }
-    if vm.ics.get_field.len() >= 255 {
+    // Keep the finite narrow IC tables single-writer. Worker eval can use
+    // the same generic paths as a full table without overflowing on merge.
+    if vm.heap.domain_id != 0u32 || vm.ics.get_field.len() >= 255 {
         return .None
     }
     let tu = type_id.to_u64()
@@ -2987,7 +2992,7 @@ priv fn compile_symbol(
                 return .Err(mk_diag_from_form(vm.heap, sym, cs.file, "var: $full is not public"))
             }
         }
-        if vm.ics.get_var.len() < 65535
+        if vm.heap.domain_id == 0u32 && vm.ics.get_var.len() < 65535
             && !vm.env.vars[found_vid.to_u64()].ever_bound
             && found_vid != vm.env.ns_var_id
         {
@@ -3066,7 +3071,9 @@ priv fn compile_vector_lit(
     }
     let user_meta = has_user_meta(vm.heap, form)
     if all_const && !user_meta {
-        emit_load_const(mut cs, dst, jolt.vm.ops.vec_from_slice(mut vm.heap, items))
+        let cv = jolt.vm.ops.vec_from_slice(mut vm.heap, items)
+        jolt.vm.heap.mark_obj_const_immutable(mut vm.heap, cv)
+        emit_load_const(mut cs, dst, cv)
         return .Ok(())
     }
     let saved = saved_regs(cs)
@@ -3102,7 +3109,9 @@ priv fn compile_map_lit(
     }
     let user_meta = has_user_meta(vm.heap, form)
     if all_const && !user_meta {
-        emit_load_const(mut cs, dst, jolt.vm.ops.map_from_pairs(mut vm.heap, entries))
+        let cv = jolt.vm.ops.map_from_pairs(mut vm.heap, entries)
+        jolt.vm.heap.mark_obj_const_immutable(mut vm.heap, cv)
+        emit_load_const(mut cs, dst, cv)
         return .Ok(())
     }
     let saved = saved_regs(cs)
@@ -3197,7 +3206,7 @@ priv fn is_core_intrinsic_name(name: str) -> bool {
         | "unchecked-add" | "unchecked-subtract" | "unchecked-multiply"
         | "bit-and" | "bit-or" | "bit-xor" | "bit-shift-left" | "bit-shift-right"
         | "unsigned-bit-shift-right" | "=" | "==" | "identical?"
-        | "<" | "<=" | ">" | ">=" | "conj" | "nth" => true
+        | "<" | "<=" | ">" | ">=" | "conj" | "assoc" | "dissoc" | "nth" => true
         _ => false
     }
 }
@@ -3428,7 +3437,7 @@ priv fn compile_list(
         let saved = saved_regs(cs)
         let target_r = alloc_reg(mut cs)
         compile_expr(mut vm, mut cs, host_dispatch, args[0], target_r, false, false)?
-        if vm.ics.get_keyword.len() < 255 {
+        if vm.heap.domain_id == 0u32 && vm.ics.get_keyword.len() < 255 {
             let ic = jolt.vm.bytecode.add_get_keyword_ic(mut vm.ics, head.as_keyword_id())
             emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_GET_KEYWORD_IC, dst, target_r, ic.to_u16())
         } else {
@@ -3618,6 +3627,71 @@ priv fn try_compile_core_intrinsic(
             patch_jump(mut cs, j_end, cur_pc(cs))
             reset_regs_to(mut cs, saved)
             return .Ok(true)
+        }
+    }
+    // Ownership-driven in-place persistent edits (Wave 2: Perceus + facts.clj/edit_chains.clj/loop_maps.clj).
+    // Checked BEFORE `OP_CONJ` so proven loop-owned / chain-owned `conj`, `assoc`, `dissoc` use owned mutators.
+    if (name == "assoc" && args.len() == 3)
+        || (name == "conj" && args.len() == 2)
+        || (name == "dissoc" && args.len() == 2)
+    {
+        let recv_is_owned_var = match cs.owned_edit_var {
+            .Some(ov) => jolt.comp.ownership.is_valid_owned_edit_expr(vm.env, vm.heap, cs.exp, cs.cur_ns_id, args[0], ov, 0u32)
+            .None => false
+        }
+        let recv_is_anon_chain = jolt.comp.ownership.is_anonymous_edit_chain_recv(vm.env, vm.heap, cs.exp, cs.cur_ns_id, args[0])
+        let recv_is_fresh_in_chain = cs.in_owned_chain
+            && jolt.comp.ownership.is_fresh_coll_init_form(vm.heap, args[0])
+        let key_safe = if name == "conj" { true } else { jolt.comp.ownership.is_safe_edit_key_form(vm.heap, args[1]) }
+        if key_safe && (recv_is_owned_var || recv_is_anon_chain || recv_is_fresh_in_chain) {
+            let saved = saved_regs(cs)
+            let saved_ov = cs.owned_edit_var.clone()
+            let saved_in_chain = cs.in_owned_chain
+            // A redefined edit function can retain any version it receives. Capture
+            // the callee before evaluating the operands and invoke it exactly once.
+            let .Some(vid) = resolve_var_id_q(vm.env, cs.cur_ns_id, "clojure.core", name) else { return .Ok(false) }
+            let argc = args.len().to_u16()
+            let base = alloc_reg_block(mut cs, argc + 1u16)
+            let recv_r = base + 1u16
+            emit_abx_or_wide(mut cs, jolt.vm.bytecode.OP_GET_VAR, base, vid)
+            cs.in_owned_chain = !recv_is_owned_var && recv_is_anon_chain
+            compile_expr(mut vm, mut cs, host_dispatch, args[0], recv_r, false, false)?
+            cs.owned_edit_var = .None
+            cs.in_owned_chain = false
+            for i in 1..args.len() {
+                compile_expr(mut vm, mut cs, host_dispatch, args[i], recv_r + i.to_u16(), false, false)?
+            }
+            let (expected, helper) = match name {
+                "assoc" => (jolt.vm.eval.HFN_ST_ASSOC, "__st/assoc-owned")
+                "conj" => (jolt.vm.eval.HFN_ST_CONJ, "__st/conj-owned")
+                _ => (jolt.vm.eval.HFN_ST_DISSOC, "__st/dissoc-owned")
+            }
+            let guard = alloc_reg(mut cs)
+            emit_load_const(mut cs, guard, jolt.vm.value.JVal.host_fn_id(expected))
+            emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_IDENTICAL, guard, base, guard)
+            let rebound = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, guard)
+            if argc == 3u16 {
+                emit_host_call(mut vm, mut cs, helper, base, [recv_r, recv_r + 1u16, recv_r + 2u16])
+            } else {
+                emit_host_call(mut vm, mut cs, helper, base, [recv_r, recv_r + 1u16])
+            }
+            emit_move(mut cs, dst, base)
+            let done = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16)
+            patch_jump(mut cs, rebound, cur_pc(cs))
+            emit_host_call(mut vm, mut cs, "__st/revoke-owned", recv_r, [recv_r])
+            emit_call(mut cs, dst, base, argc, false)
+            patch_jump(mut cs, done, cur_pc(cs))
+            if !recv_is_owned_var && !saved_in_chain {
+                emit_host_call(mut vm, mut cs, "__st/revoke-owned", dst, [dst])
+            }
+            cs.owned_edit_var = move saved_ov
+            cs.in_owned_chain = saved_in_chain
+            reset_regs_to(mut cs, saved)
+            return .Ok(true)
+        }
+        if name == "assoc" || name == "dissoc" {
+            // Fall through to ordinary var call when not proven owned.
+            return .Ok(false)
         }
     }
     if args.len() == 2 {
@@ -4172,6 +4246,18 @@ priv fn compile_loop_star(
     let param_names: Vec<str> = []
     let param_prim_types: Vec<ExprType> = []
     let builders: Vec<(u16, bool)> = []
+    let body = args[1..args.len()]
+    // The body sees all loop names. Initializers below still see only prior bindings.
+    let analysis_scope: Vec<(str, Option<bool>)> = []
+    for idx in 0..(binds.len() / 2) {
+        if jolt.comp.form.symbol_name(vm.heap, binds[idx * 2]) is .Some(nm) {
+            jolt.comp.expander.push_local_one(mut cs.exp, nm, mut analysis_scope)
+        }
+    }
+    let owned_slots = jolt.comp.ownership.analyze_owned_loop_slots(
+        vm.env, vm.heap, cs.exp, cs.cur_ns_id, binds, body
+    )
+    jolt.comp.expander.pop_locals(mut cs.exp, analysis_scope)
     let i: u64 = 0
     while i < binds.len() {
         let .Some(nm) = jolt.comp.form.symbol_name(vm.heap, binds[i]) else {
@@ -4187,7 +4273,16 @@ priv fn compile_loop_star(
         }
         let r = alloc_reg(mut cs)
         compile_expr(mut vm, mut cs, host_dispatch, binds[i + 1], r, false, false)?
-        if jolt.comp.form.is_vector(vm.heap, binds[i + 1])
+        let slot_idx = i / 2
+        if slot_idx < owned_slots.len() && owned_slots[slot_idx] {
+            if jolt.comp.ownership.is_fresh_coll_init_form(vm.heap, binds[i + 1]) {
+                emit_host_call(mut vm, mut cs, "__st/mark-owned", r, [r])
+            } else {
+                // Non-fresh seed (e.g. outer local `m`): revoke any lingering ownership capability
+                // so iteration 1 copies once without mutating outer `m`, then iters 2..N mutate in place!
+                emit_host_call(mut vm, mut cs, "__st/revoke-owned", r, [r])
+            }
+        } else if jolt.comp.form.is_vector(vm.heap, binds[i + 1])
             && jolt.vm.ops.vec_count(vm.heap, binds[i + 1]) == 0 && !has_user_meta(vm.heap, binds[i + 1]) {
             builders.push((r, false))
         } else if binds[i + 1].is_obj() || jolt.comp.form.symbol_name(vm.heap, binds[i + 1]).is_some() {
@@ -4209,6 +4304,10 @@ priv fn compile_loop_star(
         jolt.comp.expander.push_local_one(mut cs.exp, nm, mut undo_list)
         i += 2
     }
+    let has_any_owned = false
+    for oi in 0..owned_slots.len() {
+        if owned_slots[oi] { has_any_owned = true; break }
+    }
     let loop_pc = cur_pc(cs)
     let cur_depth = cs.frames[cur_top(cs)].extent_depth
     cs.frames[cur_top(cs)].recur_targets.push(RecurTarget {
@@ -4217,12 +4316,16 @@ priv fn compile_loop_star(
         param_regs: move param_regs
         param_names: move param_names
         param_prim_types: move param_prim_types
+        owned_slots: move owned_slots
         is_variadic: false
         loop_pc
         extent_depth: cur_depth
     })
-    let body = args[1..args.len()]
-    let res = compile_do_body(mut vm, mut cs, host_dispatch, body, dst, in_tail, true)
+    let res = compile_do_body(mut vm, mut cs, host_dispatch, body, dst, in_tail && !has_any_owned, true)
+    if res.is_ok() && has_any_owned {
+        // Revoke ownership capability on loop exit so returned collection cannot be mutated by a later unrelated loop!
+        emit_host_call(mut vm, mut cs, "__st/revoke-owned", dst, [dst])
+    }
     if res is .Ok(_) {
         for r in builders { lower_private_builder(mut vm, mut cs, loop_pc, r.0, r.1) }
     }
@@ -4284,7 +4387,18 @@ priv fn compile_recur(
     let tmp_base = alloc_reg_block(mut cs, expected.to_u16())
     // Evaluate ALL recur arguments into fresh temps FIRST (parallel-safe swap!).
     for i in 0..args.len() {
-        compile_expr(mut vm, mut cs, host_dispatch, args[i], tmp_base + i.to_u16(), false, false)?
+        let saved_ov = cs.owned_edit_var.clone()
+        let is_owned_arg = i < cs.frames[cur_top(cs)].recur_targets[rt_idx].owned_slots.len()
+            && cs.frames[cur_top(cs)].recur_targets[rt_idx].owned_slots[i]
+        if is_owned_arg {
+            let pnm = cs.frames[cur_top(cs)].recur_targets[rt_idx].param_names[i].clone()
+            cs.owned_edit_var = .Some(move pnm)
+        } else {
+            cs.owned_edit_var = .None
+        }
+        let cres = compile_expr(mut vm, mut cs, host_dispatch, args[i], tmp_base + i.to_u16(), false, false)
+        cs.owned_edit_var = move saved_ov
+        cres?
     }
     if !is_loop && !is_var && expected <= 255 && tmp_base <= 255u16 && arity_idx <= 255u16 {
         cs.frames[cur_top(cs)].code.push(jolt.vm.bytecode.enc_abc(
@@ -4634,6 +4748,7 @@ priv fn compile_fn_star_with_fields(
             param_regs: move recur_regs
             param_names: move recur_names
             param_prim_types: move recur_prim_types
+            owned_slots: []
             is_variadic: is_var
             loop_pc: entry_pc
             extent_depth: 0
@@ -5410,7 +5525,7 @@ priv fn build_proto_method_dispatcher(
     let code: Vec<u32> = []
     let arities: Vec<jolt.vm.bytecode.FnArity> = []
     let consts: Vec<jolt.vm.value.JVal> = [proto_map, mn_str_val, bi_atom, jolt.vm.value.JVal.fixnum(0)]
-    let use_ic = vm.ics.protocol_call.len() < 255
+    let use_ic = vm.heap.domain_id == 0u32 && vm.ics.protocol_call.len() < 255
     let ic_slot: u8 = if use_ic {
         jolt.vm.bytecode.add_protocol_call_ic(mut vm.ics, sub_pid)
     } else {
@@ -6588,6 +6703,8 @@ priv fn compile_proto_inner_body(
             has_wide_jump_overflow: false
             reify_counter: 0
             use_host
+            owned_edit_var: .None
+            in_owned_chain: false
         }
         let dst = alloc_reg(mut cs)
         compile_expr(mut vm, mut cs, host_dispatch, form, dst, true, false)?

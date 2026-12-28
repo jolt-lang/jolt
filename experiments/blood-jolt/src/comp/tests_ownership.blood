@@ -1,0 +1,471 @@
+namespace jolt.comp.tests_ownership
+
+// Wave 2 Ownership-Driven In-Place Persistent Mutation Tests.
+// Covers:
+//   1. Loop-owned Vector, ArrayMap, and 32-way HAMT HashMap in-place edits (allocation reduction proof).
+//   2. Straight-line nested edit chains `(-> m (assoc ...) (assoc ...) (dissoc ...))` leaving base untouched.
+//   3. All Astra C4/C5/H4/H7 counterexamples:
+//      - `(let [m (assoc {} :x 1) holder [m] n (assoc m :x 2)] [(first holder) n])`
+//      - `(let [m (assoc {} :x 1)] (assoc m :previous m))`
+//      - `(loop [m {:x 0} previous nil i 0] (if (= i 2) [m previous] (recur (assoc m :x (inc i)) m (inc i))))`
+//      - `with-meta` & `subvec` sharing underlying trie roots
+//      - Multi-shot `call/cc` capture revoking owned editability (while keeping Atom mutations live!)
+//      - No-op inner `(assoc m :a 1)` in nested chain not mutating `m`
+
+priv fn eval_str_with_vm(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost, src: str) -> str {
+    let s = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    let res = jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [s])
+    match res {
+        .Ok(v) => jolt.rt.print_read.pr_str(vm.heap, v)
+        .Err(ev) => "ERR:${jolt.rt.print_read.str_val(vm.heap, ev)}"
+    }
+}
+
+test "jolt_wave2_owned_inplace_vector_arraymap_hamt_and_alloc_reduction" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    // 1. Loop-owned Vector building 500 elements in place (tail + trie nodes!)
+    let allocs_before = vm.heap.total_allocs
+    let edits_before = vm.heap.owned_edit_count
+    let r1 = eval_str_with_vm(mut vm, mut rt, """
+      (let [v (loop [i 0 v []]
+                (if (< i 500)
+                  (recur (inc i) (conj v i))
+                  v))]
+        [(count v) (nth v 0) (nth v 31) (nth v 32) (nth v 499)])
+    """)
+    assert r1 == "[500 0 31 32 499]"
+    let edits_vec = vm.heap.owned_edit_count - edits_before
+    assert edits_vec >= 490u64
+
+    // 2. Loop-owned ArrayMap -> HAMT HashMap promotion + 200 inserts + updates + dissocs in place!
+    let edits_before_m = vm.heap.owned_edit_count
+    let r2 = eval_str_with_vm(mut vm, mut rt, """
+      (let [m (loop [i 0 m {}]
+                (if (< i 200)
+                  (recur (inc i) (assoc m i (* i i)))
+                  m))
+            m2 (loop [i 0 m m]
+                 (if (< i 50)
+                   (recur (inc i) (dissoc m i))
+                   m))]
+        [(count m) (get m 0) (get m 199) (count m2) (get m2 0) (get m2 50) (get m2 199)])
+    """)
+    assert r2 == "[200 0 39601 150 nil 2500 39601]"
+    assert (vm.heap.owned_edit_count - edits_before_m) >= 240u64
+
+    // 3. Straight-line nested edit chains:
+    //    - `base`-rooted chains MUST leave `base` untouched.
+    //    - Fresh-rooted chains `(-> {:a 1 :b 2} ...)` mutate intermediates in place and revoke on exit!
+    let r3 = eval_str_with_vm(mut vm, mut rt, """
+      (let [base {:a 1 :b 2}
+            m2 (-> base (assoc :c 3) (assoc :d 4) (assoc :e 5) (assoc :f 6) (dissoc :b))
+            ;; No-op first assoc returning `base` unchanged must NOT mutate `base` on second assoc!
+            m3 (assoc (assoc base :a 1) :z 99)
+            m4 (-> {:a 1 :b 2} (assoc :c 3) (assoc :d 4) (assoc :e 5) (assoc :f 6) (dissoc :b))]
+        [(:a base) (:b base) (:c base) (:z base)
+         (:a m2) (:b m2) (:c m2) (:d m2) (:e m2) (:f m2)
+         (:a m3) (:z m3)
+         (:a m4) (:b m4) (:c m4) (:d m4) (:e m4) (:f m4)])
+    """)
+    assert r3 == "[1 2 nil nil 1 nil 3 4 5 6 1 99 1 nil 3 4 5 6]"
+    // Literal assoc/dissoc chains can be fused before ownership analysis.
+    // Map-entry conj has no such rewrite and must reuse its anonymous intermediates.
+    let edits_before_c = vm.heap.owned_edit_count
+    let chain = eval_str_with_vm(mut vm, mut rt, """
+      (let [a (-> {} (conj [:a 1]) (conj [:b 2]) (conj [:c 3]) (conj [:d 4]))
+            b (assoc a :a 5)]
+        [(:a a) (:a b) (:d a) (count a)])
+    """)
+    assert chain == "[1 5 4 4]"
+    assert (vm.heap.owned_edit_count - edits_before_c) >= 3u64
+    let _ = allocs_before
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_wave2_adversarial_aliasing_subvec_meta_and_multishot_callcc" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    // Astra C4 counterexample 1: holder vector captures `m`
+    let c1 = eval_str_with_vm(mut vm, mut rt, """
+      (let [m (assoc {} :x 1)
+            holder [m]
+            n (assoc m :x 2)]
+        [(:x (first holder)) (:x n)])
+    """)
+    assert c1 == "[1 2]"
+
+    // Astra C4 counterexample 2: self-referential value `(assoc m :previous m)`
+    let c2 = eval_str_with_vm(mut vm, mut rt, """
+      (let [m (assoc {} :x 1)
+            n (assoc m :previous m)]
+        [(contains? m :previous) (:x (:previous n)) (:x n)])
+    """)
+    assert c2 == "[false 1 1]"
+
+    // Astra C4 counterexample 3: sibling recur argument reads pre-edit `m`!
+    let c3 = eval_str_with_vm(mut vm, mut rt, """
+      (let [[m prev] (loop [m {:x 0} previous nil i 0]
+                       (if (= i 3)
+                         [m previous]
+                         (recur (assoc m :x (inc i)) m (inc i))))]
+        [(:x m) (:x prev)])
+    """)
+    assert c3 == "[3 2]"
+
+    // Astra C5: `with-meta` and `subvec` sharing trie roots with persistent originals
+    let c4 = eval_str_with_vm(mut vm, mut rt, """
+      (let [v1 (loop [i 0 v []] (if (< i 80) (recur (inc i) (conj v i)) v))
+            sv (subvec v1 10 50)
+            v2 (with-meta v1 {:tag :copied})
+            v3 (assoc v2 20 9999)]
+        [(nth v1 20) (nth sv 10) (nth v2 20) (nth v3 20) (:tag (meta v3))])
+    """)
+    assert c4 == "[20 20 20 9999 :copied]"
+
+    // Astra H4: multi-shot `call/cc` inside an edit loop MUST preserve prior versions AND Atom mutations!
+    let c5 = eval_str_with_vm(mut vm, mut rt, """
+      (let [visits (atom [])
+            k-box (atom nil)
+            cc (jolt.scheme/proc "call/cc")
+            base (loop [i 0 m {}] (if (< i 20) (recur (inc i) (assoc m i i)) m))
+            v (cc (fn [k] (reset! k-box k) 1))
+            m2 (assoc base 0 (+ 100 v))]
+        (swap! visits conj [(get base 0) (get m2 0)])
+        (if (< (count @visits) 3)
+          (@k-box (inc v))
+          @visits))
+    """)
+    assert c5 == "[[0 101] [0 102] [0 103]]"
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+priv fn eval_thunk_sparkplug(
+    mut vm: jolt.vm.eval.Vm,
+    mut rt: jolt.rt.core_natives.RuntimeHost,
+    thunk_src: str
+) -> (str, u64, u64) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let s = jolt.vm.heap.alloc_string(mut vm.heap, thunk_src)
+    let thunk = match jolt.rt.core_natives.eval_var_call(mut vm, mut rt, "clojure.core", "load-string", [s]) {
+        .Ok(v) => v
+        .Err(ev) => return ("ERR_LOAD:${jolt.rt.print_read.str_val(vm.heap, ev)}", 0u64, 0u64)
+    }
+    let handle_val = match jolt.vm.fiber.spawn_fiber(mut vm, thunk, 0u32) {
+        .Ok(hv) => hv
+        .Err(msg) => return ("ERR_SPAWN:$msg", 0u64, 0u64)
+    }
+    let slot_idx: u32 = match vm.heap.objs[handle_val.as_obj_id().to_u64()].obj {
+        .FiberHandle { slot_idx, .. } => slot_idx
+        _ => 0u32
+    }
+    let engine = jolt.jit.runtime.JitEngine.new()
+    engine.sparkplug_enabled = true
+    engine.hot_threshold = 1u64
+    defer { engine.destroy() }
+
+    jolt.jit.runtime.jit_run_scheduler_resumable(mut engine, mut vm) { mut vm2, ev, hid, hargs, ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            jolt.rt.core_natives.dispatch_host_resumable(mut vm2, mut rt, hid, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+            jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
+        } else {
+            .Return(jolt.vm.value.JVal.nil())
+        }
+    }
+    let su = slot_idx.to_u64()
+    let out = match vm.fibers[su].state {
+        .Done => jolt.rt.print_read.pr_str(vm.heap, vm.fibers[su].result)
+        .Dead => "ERR_SP:${jolt.rt.print_read.str_val(vm.heap, vm.fibers[su].error)}"
+        _ => "ERR_STATE"
+    }
+    (move out, engine.stats.compiled, engine.stats.entries)
+}
+
+test "jolt_wave2_reg_c1_vec_aliasing_shadowed_ctors_and_const_pool" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    // 1. Astra C1 exact repro: `(vec x)` returns `x` unchanged when `x` is already a vector!
+    let r1 = eval_str_with_vm(mut vm, mut rt, """
+      (let [x (vector 0)
+            y (loop [v (vec x) i 0]
+                (if (< i 1) (recur (conj v 1) (inc i)) v))]
+        [x y])
+    """)
+    assert r1 == "[[0] [0 1]]"
+
+    // 2. Locally shadowed `vector`, `hash-map`, `array-map` returning an aliased collection.
+    let r2 = eval_str_with_vm(mut vm, mut rt, """
+      (let [ex-v (vector 0)
+            vector (fn [_] ex-v)
+            yv (loop [v (vector 1) i 0]
+                 (if (< i 1) (recur (conj v 2) (inc i)) v))
+            ex-m {:k 1}
+            hash-map (fn [_ _] ex-m)
+            ym1 (loop [m (hash-map :a 1) i 0]
+                  (if (< i 1) (recur (assoc m :z 9) (inc i)) m))
+            ex-a {:k 1}
+            array-map (fn [_ _] ex-a)
+            ym2 (loop [m (array-map :a 1) i 0]
+                  (if (< i 1) (recur (assoc m :z 9) (inc i)) m))]
+        [ex-v yv (contains? ex-m :z) (:z ym1) (contains? ex-a :z) (:z ym2)])
+    """)
+    assert r2 == "[[0] [0 2] false 9 false 9]"
+
+    // 3. Constant-pool literal seeds in loops & anonymous chains MUST NOT mutate across repeated calls.
+    let r3 = eval_str_with_vm(mut vm, mut rt, """
+      (let [f1 (fn [] (loop [v [1] i 0] (if (< i 2) (recur (conj v i) (inc i)) v)))
+            f2 (fn [] (assoc (assoc {:a 1} :b 2) :c 3))
+            f3 (fn [] (assoc (assoc {:a 1} :a 1) :c 3))]
+        [(f1) (f1) (= (f2) (f2)) (:b (f2)) (:c (f2)) (= (f3) (f3)) (:c (f3))])
+    """)
+    assert r3 == "[[1 0 1] [1 0 1] true 2 3 true 3]"
+
+    let shadow = eval_str_with_vm(mut vm, mut rt, """
+      (let [saved (atom nil)]
+        (loop [v [1] count (fn [x] (reset! saved x)) i 0]
+          (if (< i 2) (do (count v) (recur (conj v 2) count (inc i))) v))
+        @saved)
+    """)
+    assert shadow == "[1 2]"
+    let rebound = eval_str_with_vm(mut vm, mut rt, """
+      (let [x (vector 1)]
+        (with-redefs [clojure.core/vector (fn [] x)]
+          (loop [v (clojure.core/vector) i 0]
+            (if (< i 1) (recur (conj v 2) (inc i)) v)))
+        x)
+    """)
+    assert rebound == "[1]"
+
+    // 4. `mark_collection_owned` MUST refuse empty singletons and pinned-ID objects.
+    let ev = jolt.vm.ops.mark_collection_owned(mut vm.heap, vm.heap.empty_vec_val)
+    let em = jolt.vm.ops.mark_collection_owned(mut vm.heap, vm.heap.empty_map_val)
+    assert (vm.heap.objs[ev.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_OWNED_EDIT) == 0u8
+    assert (vm.heap.objs[em.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_OWNED_EDIT) == 0u8
+
+    let fresh_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.fixnum(1)])
+    jolt.vm.heap.mark_obj_pinned_id(mut vm.heap, fresh_v)
+    let _ = jolt.vm.ops.mark_collection_owned(mut vm.heap, fresh_v)
+    assert (vm.heap.objs[fresh_v.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_OWNED_EDIT) == 0u8
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_wave2_reg_c2_anonymous_chain_revoke_and_root_check" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    // 1. Astra C2 exact repro: anonymous chain must revoke ownership & non-fresh `(dissoc a :absent)` must NOT be treated as fresh chain!
+    let r1 = eval_str_with_vm(mut vm, mut rt, """
+      (let [a (assoc (assoc {} :x 1) :y 2)
+            b (assoc (dissoc a :absent) :z 3)]
+        [(contains? a :z) (identical? a b) (:x a) (:y a) (:z b)])
+    """)
+    assert r1 == "[false false 1 2 3]"
+
+    // 2. No-op `assoc` on result of anonymous chain + outer `assoc` must not mutate `a`.
+    let r2 = eval_str_with_vm(mut vm, mut rt, """
+      (let [a (assoc (assoc {} :x 1) :y 2)
+            b (assoc (assoc a :x 1) :z 3)]
+        [(contains? a :z) (identical? a b)])
+    """)
+    assert r2 == "[false false]"
+
+    // 3. Vector anonymous chain revokes ownership on exit.
+    let r3 = eval_str_with_vm(mut vm, mut rt, """
+      (let [a (conj (conj [] 1) 2)
+            b (conj (conj a 3) 4)]
+        [(count a) (count b) (identical? a b)])
+    """)
+    assert r3 == "[2 4 false]"
+
+    // 4. Nested anonymous chain inside a constructor argument must still revoke its own ownership!
+    let r4 = eval_str_with_vm(mut vm, mut rt, """
+      (let [v (conj (conj (vector (assoc (assoc {} :x 1) :y 2)) :a) :b)
+            m (first v)
+            m2 (assoc (dissoc m :absent) :z 3)]
+        [(contains? m :z) (identical? m m2) (count v)])
+    """)
+    assert r4 == "[false false 3]"
+
+    // 5. Runtime no-op on unowned map (`coll_dissoc_owned` absent key / `coll_assoc_owned` identical val)
+    //    must NEVER newly set `SLOT_FLAG_OWNED_EDIT`.
+    let kx = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "x")
+    let kabs = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "absent")
+    let unowned_m = jolt.vm.ops.map_from_pairs(mut vm.heap, [(kx, jolt.vm.value.JVal.fixnum(1))])
+    let d_res = jolt.vm.ops.coll_dissoc_owned(mut vm.heap, unowned_m, kabs).ok() ?? jolt.vm.value.JVal.nil()
+    assert d_res.word == unowned_m.word
+    assert (vm.heap.objs[unowned_m.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_OWNED_EDIT) == 0u8
+    let a_res = jolt.vm.ops.coll_assoc_owned(mut vm.heap, unowned_m, kx, jolt.vm.value.JVal.fixnum(1)).ok() ?? jolt.vm.value.JVal.nil()
+    assert a_res.word == unowned_m.word
+    assert (vm.heap.objs[unowned_m.as_obj_id().to_u64()].flags & jolt.vm.heap.SLOT_FLAG_OWNED_EDIT) == 0u8
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_wave2_reg_h5_custom_sorted_and_deftype_interp_and_sparkplug" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    let h5_expr = """
+      (do
+        (defrecord H5Rec [a b])
+        (deftype H5Key [k])
+        (let [;; Astra H5 exact repro
+              sm0 (assoc (assoc (sorted-map-by >) 1 :a) 2 :b)
+              ;; Owned-loop assoc on custom-comparator sorted-map (forces HFN_ST_ASSOC_OWNED!)
+              sm1 (loop [m (sorted-map-by >) i 0]
+                    (if (< i 5)
+                      (recur (assoc m i (* i 10)) (inc i))
+                      m))
+              ;; Owned-loop dissoc on custom-comparator sorted-map (forces HFN_ST_DISSOC_OWNED!)
+              sm2 (loop [m sm1 i 0]
+                    (if (< i 2)
+                      (recur (dissoc m i) (inc i))
+                      m))
+              ;; Owned-loop conj on custom-comparator sorted-map & sorted-set (forces HFN_ST_CONJ_OWNED!)
+              sm3 (loop [m (sorted-map-by >) i 0]
+                    (if (< i 4)
+                      (recur (conj m [i (+ i 100)]) (inc i))
+                      m))
+              ss1 (loop [s (sorted-set-by >) i 0]
+                    (if (< i 4)
+                      (recur (conj s i) (inc i))
+                      s))
+              ;; Owned-loop assoc & conj on RecordInstance
+              rec1 (loop [r (->H5Rec 0 0) i 0]
+                     (if (< i 3)
+                       (recur (assoc r :a (inc i)) (inc i))
+                       r))
+              rec2 (loop [r (->H5Rec 0 0) i 0]
+                     (if (< i 3)
+                       (recur (conj r [:b (+ i 10)]) (inc i))
+                       r))
+              ;; Owned-loop assoc/dissoc with DeftypeInstance key (Astra H7 runtime guard)
+              dk1 (->H5Key 1)
+              dk2 (->H5Key 2)
+              dm (loop [m {} i 0]
+                   (if (< i 2)
+                     (let [k (if (= i 0) dk1 dk2)]
+                       (recur (assoc m k i) (inc i)))
+                     m))
+              dm2 (loop [m dm i 0]
+                    (if (< i 1)
+                      (recur (dissoc m dk1) (inc i))
+                      m))]
+          [(vec (keys sm0)) (vec (vals sm0))
+           (vec (keys sm1)) (vec (vals sm1))
+           (vec (keys sm2))
+           (vec (keys sm3)) (vec (vals sm3))
+           (vec ss1)
+           (:a rec1) (:b rec2)
+           (get dm dk1) (get dm dk2) (contains? dm2 dk1) (get dm2 dk2)]))
+    """
+    let expected = "[[2 1] [:b :a] [4 3 2 1 0] [40 30 20 10 0] [4 3 2] [3 2 1 0] [103 102 101 100] [3 2 1 0] 3 12 0 1 false 1]"
+
+    // 1. Interpreter verification
+    let r_interp = eval_str_with_vm(mut vm, mut rt, h5_expr)
+    assert r_interp == expected
+
+    // 2. Sparkplug verification (compile hot fn exercising owned loops on custom sorted-map/set & record!)
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let target = jolt.jit.host.detect_target()
+            if target.is_supported() {
+                let sp_src = """
+                  (do
+                    (defrecord H5SpRec [a b])
+                    (defn h5-sp-step []
+                      (let [sm0 (assoc (assoc (sorted-map-by >) 1 :a) 2 :b)
+                            sm1 (loop [m (sorted-map-by >) i 0]
+                                  (if (< i 5)
+                                    (recur (assoc m i (* i 10)) (inc i))
+                                    m))
+                            sm2 (loop [m sm1 i 0]
+                                  (if (< i 2)
+                                    (recur (dissoc m i) (inc i))
+                                    m))
+                            sm3 (loop [m (sorted-map-by >) i 0]
+                                  (if (< i 4)
+                                    (recur (conj m [i (+ i 100)]) (inc i))
+                                    m))
+                            ss1 (loop [s (sorted-set-by >) i 0]
+                                  (if (< i 4)
+                                    (recur (conj s i) (inc i))
+                                    s))
+                            rec1 (loop [r (->H5SpRec 0 0) i 0]
+                                   (if (< i 3)
+                                     (recur (assoc r :a (inc i)) (inc i))
+                                     r))
+                            rec2 (loop [r (->H5SpRec 0 0) i 0]
+                                   (if (< i 3)
+                                     (recur (conj r [:b (+ i 10)]) (inc i))
+                                     r))]
+                        [(vec (keys sm0)) (vec (vals sm0))
+                         (vec (keys sm1)) (vec (vals sm1))
+                         (vec (keys sm2))
+                         (vec (keys sm3)) (vec (vals sm3))
+                         (vec ss1)
+                         (:a rec1) (:b rec2)]))
+                    (fn []
+                      (loop [n 0 last-res nil]
+                        (if (< n 4)
+                          (recur (inc n) (h5-sp-step))
+                          last-res))))
+                """
+                let (r_sp, compiled, entries) = eval_thunk_sparkplug(mut vm, mut rt, sp_src)
+                assert r_sp == "[[2 1] [:b :a] [4 3 2 1 0] [40 30 20 10 0] [4 3 2] [3 2 1 0] [103 102 101 100] [3 2 1 0] 3 12]"
+                assert compiled > 0u64 && entries > 0u64
+            }
+        }
+    }
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}
+
+test "jolt_owned_edits_preserve_redefined_functions_and_escaped_versions" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+    let actual = eval_str_with_vm(mut vm, mut rt, """
+      (let [saved (atom nil)
+            build (fn [] (loop [v [] i 0]
+                           (if (< i 3)
+                             (do (count v) (recur (conj v i) (inc i))) v)))
+            append (fn [] (loop [v [] i 0] (if (< i 2) (recur (conj v i) (inc i)) v)))
+            remove-key (fn [] (loop [m {:x 1} i 0] (if (< i 1) (recur (dissoc m :x) (inc i)) m)))
+            original-count count
+            original-conj conj]
+        [(with-redefs [count (fn [v] (reset! saved v) (original-count v))] (build))
+         @saved
+         (with-redefs [conj (fn [v i] (original-conj v (+ 10 i)))] (append))
+         (:x (with-redefs [dissoc (fn [m k] m)] (remove-key)))])
+    """)
+    assert actual == "[[0 1 2] [0 1] [10 11] 1]"
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

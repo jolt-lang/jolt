@@ -24,6 +24,7 @@ const VM_CONT_ALTER_VAR_ROOT: u32 = 0x8000_0004u32
 const VM_CONT_VAR_SET: u32 = 0x8000_0005u32
 const VM_CONT_PUSH_BINDING: u32 = 0x8000_0006u32
 const VM_CONT_LAZY_FORCE: u32 = 0x8000_0007u32
+const VM_CONT_WITH_ARENA: u32 = 0x8000_0008u32
 
 @derive(Copy, Eq, Show)
 pub struct HostResumeInfo {
@@ -240,6 +241,26 @@ pub const HFN_ST_TRY_REDUCE_CHUNK: u32 = 220
 pub const HFN_ST_DISTINCT_INDICES: u32 = 222
 pub const HFN_ST_DISTINCT_RESUME: u32 = 223
 pub const HFN_ST_CAN_BUILD: u32 = 225
+pub const HFN_ST_ASSOC_OWNED: u32 = 226
+pub const HFN_ST_CONJ_OWNED: u32 = 227
+pub const HFN_ST_DISSOC_OWNED: u32 = 228
+pub const HFN_ST_MARK_OWNED: u32 = 229
+pub const HFN_ST_REVOKE_OWNED: u32 = 230
+pub const HFN_ARENA_CALL: u32 = 63
+pub const HFN_ARENA_CALL_STATS: u32 = 64
+pub const HFN_ARENA_STATS: u32 = 65
+pub const HFN_MC_DEREF: u32 = 231
+pub const HFN_MC_DEREF_TIMEOUT: u32 = 232
+pub const HFN_MC_DELIVER: u32 = 233
+pub const HFN_MC_ATOM_RESET: u32 = 234
+pub const HFN_MC_MONITOR_ENTER: u32 = 235
+pub const HFN_MC_MONITOR_EXIT: u32 = 236
+pub const HFN_MC_IS_REALIZED: u32 = 237
+pub const HFN_MC_VOLATILE_RESET: u32 = 238
+pub const HFN_MC_MUT_CELL_SET: u32 = 239
+pub const HFN_MC_FORCE: u32 = 240
+pub const HFN_MC_FORCE_DONE: u32 = 241
+pub const SHARED_THUNK_PROTO_ID: u32 = 8u32
 
 pub const LAZY_FORCE_PROTO_ID: u32 = 4u32
 pub const DELAY_FORCE_PROTO_ID: u32 = 5u32
@@ -345,6 +366,48 @@ pub struct Vm {
     pub switch_caches: Map<u64, Map<i32, Vec<u32>>>
     pub scheduler_depth: u32
     pub lazy_in_flight: Map<u32, (u64, Vec<jolt.vm.stack.FiberWaiter>)>
+    pub multicore_active: bool
+    pub active_txn_count: u32
+}
+
+pub fn restore_fiber_slot(mut vm: Vm, slot: u32) {
+    if vm.heap.arena_depth > 0u32 {
+        let id = if slot.to_u64() < vm.fibers.len() { vm.fibers[slot.to_u64()].id } else { 0u64 }
+        jolt.vm.arena.arena_commit_if_fiber_mismatch(mut vm.heap, id)
+    }
+    vm.cur_fiber_slot = slot
+}
+
+pub fn is_shared_deref(vm: Vm, v: jolt.vm.value.JVal) -> bool {
+    if !is_shared_local_obj(vm.heap, v) { return false }
+    match vm.heap.objs[v.as_obj_id().to_u64()].obj {
+        .Atom { .. } | .Volatile { .. } | .MutCell { .. } | .Promise { .. } | .Future(_) | .Delay { .. } => true
+        .DeftypeInstance { .. } => is_ref_deftype_obj(vm, v)
+        _ => false
+    }
+}
+
+priv fn is_shared_local_obj(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let oid = v.as_obj_id()
+    let u = oid.to_u64()
+    u < heap.objs.len()
+        && heap.objs[u].alive
+        && (heap.objs[u].flags & jolt.vm.heap.SLOT_FLAG_SHARED) != 0u8
+        && heap.local_to_shared.contains(jolt.vm.heap.obj_gen_key(heap, oid))
+}
+
+priv fn is_ref_deftype_obj(vm: Vm, v: jolt.vm.value.JVal) -> bool {
+    if !v.is_obj() { return false }
+    let u = v.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return false }
+    if vm.heap.objs[u].obj is .DeftypeInstance { type_id, .. } {
+        let tu = type_id.to_u64()
+        return tu < vm.env.types.len()
+            && vm.env.types[tu].ns_name == "__jolt.rt"
+            && vm.env.types[tu].name == "Ref"
+    }
+    false
 }
 
 priv fn empty_gc_stats() -> jolt.vm.gc.GcStats {
@@ -646,6 +709,8 @@ pub fn Vm.new() -> Vm {
         switch_caches: Map.new()
         scheduler_depth: 0u32
         lazy_in_flight: Map.new()
+        multicore_active: false
+        active_txn_count: 0u32
     }
     vm.protos.push(build_boot_thunk_proto(0u32))
     vm.protos.push(build_boot_call1_proto(1u32))
@@ -655,6 +720,23 @@ pub fn Vm.new() -> Vm {
     vm.protos.push(build_delay_force_proto(DELAY_FORCE_PROTO_ID))
     vm.protos.push(build_host_fn_meta_wrap_proto(HOST_FN_META_WRAP_PROTO_ID))
     vm.protos.push(build_lazy_count_proto(LAZY_COUNT_PROTO_ID))
+    // All lazy sequence paths, including compiled seq primitives, call the
+    // thunk. Once shared, that thunk claims the canonical cell before running.
+    vm.protos.push(jolt.vm.bytecode.FnProto {
+        id: SHARED_THUNK_PROTO_ID, name: "__shared_thunk__", ns_name: "jolt.vm"
+        arities: [jolt.vm.bytecode.FnArity { param_count: 0, is_variadic: false, entry_pc: 0, max_regs: 2 }]
+        max_regs: 2
+        code: [
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16),
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_GET_UPVAL, 1u8, 1u16),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 0u8, 0u8, 1u8),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+        ]
+        consts: []
+        upvalues: [jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 0 }, jolt.vm.bytecode.UpvalueSpec { is_local: true, index: 1 }]
+        switches: [], handlers: [], line_table: []
+        call_count: 0, backedge_count: 0, jit_entry: 0, jit_disabled: true
+    })
 
     reg_builtin_host(mut vm, jolt.vm.fiber.HFN_FIBER_SPAWN, "jolt.host/fiber-spawn")
     reg_builtin_host(mut vm, jolt.vm.fiber.HFN_FIBER_YIELD, "jolt.host/fiber-yield")
@@ -859,6 +941,14 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_INDICES, "__st/distinct-indices")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_RESUME, "__st/distinct-resume")
     reg_builtin_host(mut vm, HFN_ST_CAN_BUILD, "__st/can-build?")
+    reg_builtin_host(mut vm, HFN_ST_ASSOC_OWNED, "__st/assoc-owned")
+    reg_builtin_host(mut vm, HFN_ST_CONJ_OWNED, "__st/conj-owned")
+    reg_builtin_host(mut vm, HFN_ST_DISSOC_OWNED, "__st/dissoc-owned")
+    reg_builtin_host(mut vm, HFN_ST_MARK_OWNED, "__st/mark-owned")
+    reg_builtin_host(mut vm, HFN_ST_REVOKE_OWNED, "__st/revoke-owned")
+    reg_builtin_host(mut vm, HFN_ARENA_CALL, "jolt.arena/call-with-arena")
+    reg_builtin_host(mut vm, HFN_ARENA_CALL_STATS, "jolt.arena/call-with-arena-stats")
+    reg_builtin_host(mut vm, HFN_ARENA_STATS, "jolt.arena/stats")
     move vm
 }
 
@@ -1425,6 +1515,9 @@ priv fn commit_var_set_in_fiber(
         let vn = vm.env.vars[vu].name.clone()
         return .Err((jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Can't set!: $vn from non-binding thread"))
     }
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(cell_obj), val)
+    }
     let cou = cell_obj.to_u64()
     vm.heap.objs[cou].obj = .BindingCell { val, owner_id: frame_owner }
     .Ok(val)
@@ -1632,6 +1725,9 @@ pub fn resume_vm_internal_cont(
             let av = state[0]
             let nv = state[1]
             let au = av.as_obj_id().to_u64()
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(av.as_obj_id()), nv)
+            }
             if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
                 vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
                 jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
@@ -1674,6 +1770,9 @@ pub fn resume_vm_internal_cont(
                     _ => nil_v
                 }
                 if jolt.vm.ops.identical(cur_now, old_v) {
+                    if vm.heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(av.as_obj_id()), nv)
+                    }
                     if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
                         vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
@@ -1713,6 +1812,9 @@ pub fn resume_vm_internal_cont(
                     _ => nil_v
                 }
                 if jolt.vm.ops.identical(cur_now, old_v) {
+                    if vm.heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(av.as_obj_id()), nv)
+                    }
                     if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
                         vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
@@ -1754,6 +1856,9 @@ pub fn resume_vm_internal_cont(
             let au = av.as_obj_id().to_u64()
             if vm.heap.objs[au].obj is .Atom { val, meta, validator, watches } {
                 if jolt.vm.ops.identical(val, old_v) {
+                    if vm.heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(av.as_obj_id()), new_v)
+                    }
                     vm.heap.objs[au].obj = .Atom { val: new_v, meta, validator, watches }
                     jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
                     return .Return(jolt.vm.value.JVal.true_val())
@@ -1780,6 +1885,9 @@ pub fn resume_vm_internal_cont(
                         args: [nv]
                     }
                 }
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nv)
+                }
                 jolt.vm.var_ns.set_var_root(mut vm.env, vid, nv)
                 return .Return(nv)
             } else {
@@ -1787,6 +1895,9 @@ pub fn resume_vm_internal_cont(
                     return .Throw(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state", nil_v))
                 }
                 let nv = state[0]
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .None, nv)
+                }
                 jolt.vm.var_ns.set_var_root(mut vm.env, vid, nv)
                 return .Return(nv)
             }
@@ -1807,6 +1918,35 @@ pub fn resume_vm_internal_cont(
                 return .Throw(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state", nil_v))
             }
             start_push_binding_step(mut vm, slot, ri.meta1 != 0u64, ri.meta0 + 1u64, true, state)
+        }
+        VM_CONT_WITH_ARENA => {
+            let with_stats = ri.meta0 != 0u64
+            let arena_id = ri.meta1
+            match ri.mode {
+                .Value => {
+                    let (promoted, summary) = jolt.vm.arena.arena_exit_promote_id(mut vm.heap, arena_id, ri.val)
+                    if with_stats {
+                        let rm = jolt.vm.heap.root_mark(vm.heap)
+                        jolt.vm.heap.push_root(mut vm.heap, promoted)
+                        let smap = jolt.vm.arena.summary_to_jval_map(mut vm.heap, summary)
+                        jolt.vm.heap.push_root(mut vm.heap, smap)
+                        let pair_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [promoted, smap])
+                        jolt.vm.heap.pop_roots(mut vm.heap, rm)
+                        .Return(pair_v)
+                    } else {
+                        .Return(promoted)
+                    }
+                }
+                .CatchThrow => {
+                    let (promoted_exc, _summary) = jolt.vm.arena.arena_exit_promote_id(mut vm.heap, arena_id, ri.val)
+                    .Throw(promoted_exc)
+                }
+                .UnwindCleanup => {
+                    jolt.vm.arena.arena_cleanup_id(mut vm.heap, arena_id)
+                    .CleanupDone
+                }
+                .None => .Return(nil_v)
+            }
         }
         VM_CONT_LAZY_FORCE => {
             let discard_ret = (ri.meta1 & 1u64) != 0u64
@@ -2080,7 +2220,7 @@ priv fn call_sync_small(mut vm: Vm, callee: jolt.vm.value.JVal, args: [jolt.vm.v
         flags: jolt.vm.stack.FRAME_NONE
     }]
     vm.fibers[su].state = .Running
-    vm.cur_fiber_slot = slot
+    restore_fiber_slot(mut vm, slot)
     let init_res = call_callable(mut vm, slot, callee, args, 0u16, false, 0u64)
     match move init_res {
         .Continue => {
@@ -2962,6 +3102,9 @@ priv fn call_callable(
 
 @inline(never)
 priv fn enter_call_cc_oneshot(mut vm: Vm, slot: u32, callee: jolt.vm.value.JVal, ret_reg: u16, is_tail: bool) -> DispatchResult {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
     let su = slot.to_u64()
     let saved = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, callee)
@@ -3072,6 +3215,9 @@ priv fn enter_call_cc_multishot(mut vm: Vm, slot: u32, callee: jolt.vm.value.JVa
     } else {
         0u64
     }
+    // A multi-shot continuation can revisit the same locals after subsequent edits.
+    if vm.heap.arena_depth > 0u32 { jolt.vm.arena.arena_commit_all(mut vm.heap) }
+    jolt.vm.heap.revoke_all_owned_edits(mut vm.heap)
     let snap = jolt.vm.stack.clone_snapshot_from_fiber_tail_bounded(vm.fibers[su], keep, ret_reg, resume_pc, is_tail)
     let snap_id = jolt.vm.cont.alloc_snapshot(mut vm, move snap)
     let cont_val = jolt.vm.heap.alloc_obj(mut vm.heap, .MultiShotCont { snap_id })
@@ -3494,7 +3640,7 @@ pub fn eval_unwind(mut vm: Vm, uw_in: jolt.vm.stack.PendingUnwind) -> DispatchRe
                     }
 
                     // 1. Check catch (ONLY for Throw — NEVER for Kill/Escape/Return/ContSwitch!).
-                    if (uw.kind is .Throw) && has_catch && catch_active && catch_matches(vm.heap, catch_class, uw.payload) {
+                    if (uw.kind is .Throw) && uw.payload.word != jolt.vm.value.JVal.stm_retry().word && has_catch && catch_active && catch_matches(vm.heap, catch_class, uw.payload) {
                         vm.fibers[su].extents[top] = .Handler {
                             extent_id
                             frame_idx
@@ -3634,7 +3780,11 @@ pub fn eval_unwind(mut vm: Vm, uw_in: jolt.vm.stack.PendingUnwind) -> DispatchRe
                         }
                         continue
                     }
-                    if (uw.kind is .Throw) && catch_active {
+                    let retry_target = if uw.payload.word == jolt.vm.value.JVal.stm_retry().word {
+                        let idx = vm.fibers[su].frames[frame_idx.to_u64()].pc.to_u64()
+                        idx < vm.fibers[su].host_frames.len() && vm.fibers[su].host_frames[idx].cont_kind == jolt.rt.core_natives.RT_CONT_DOSYNC
+                    } else { true }
+                    if (uw.kind is .Throw) && catch_active && retry_target {
                         vm.fibers[su].extents[top] = .Host {
                             extent_id
                             frame_idx
@@ -3920,6 +4070,9 @@ priv fn fast_delay_commit(mut heap: jolt.vm.heap.Heap, dl: jolt.vm.value.JVal, r
                 if realized {
                     return val
                 }
+                if heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut heap, .Some(dl.as_obj_id()), realized_val)
+                }
                 heap.objs[u].obj = .Delay {
                     fn_val: jolt.vm.value.JVal.nil()
                     val: realized_val
@@ -3939,6 +4092,9 @@ priv fn fast_delay_commit_err(mut heap: jolt.vm.heap.Heap, dl: jolt.vm.value.JVa
         if u < heap.objs.len() && heap.objs[u].alive {
             if heap.objs[u].obj is .Delay { realized, .. } {
                 if !realized {
+                    if heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_guard_store(mut heap, .Some(dl.as_obj_id()), exc)
+                    }
                     heap.objs[u].obj = .Delay {
                         fn_val: jolt.vm.value.JVal.nil()
                         val: jolt.vm.value.JVal.nil()
@@ -4121,6 +4277,9 @@ priv fn fast_lazy_commit(mut heap: jolt.vm.heap.Heap, lz: jolt.vm.value.JVal, re
                 if realized {
                     return seq_val
                 }
+                if heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut heap, .Some(lz.as_obj_id()), realized_val)
+                }
                 heap.objs[u].obj = .LazySeq {
                     thunk: jolt.vm.value.JVal.nil()
                     seq_val: realized_val
@@ -4128,7 +4287,7 @@ priv fn fast_lazy_commit(mut heap: jolt.vm.heap.Heap, lz: jolt.vm.value.JVal, re
                     meta
                 }
                 if heap.mirror_tracking {
-                    heap.dirty_objs.push(u.to_u32())
+                    jolt.vm.heap.mark_obj_dirty(mut heap, u.to_u32())
                 }
             }
         }
@@ -4622,6 +4781,18 @@ priv fn fast_eager_into(mut vm: Vm, to: jolt.vm.value.JVal, from: jolt.vm.value.
             if vm.heap.objs[fu].obj is .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } {
                 let cnt = jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64)
                 if cnt == 0u64 { return .Some(.Ok(to)) }
+                // A small range fits directly in the new tail. Avoid allocating
+                // an editable collection and a second persistent wrapper.
+                if cnt <= 32u64 && jolt.vm.ops.vec_count(vm.heap, to) == 0u32 {
+                    let meta = jolt.vm.ops.coll_meta(vm.heap, to)
+                    let tail: Vec<jolt.vm.value.JVal> = Vec.with_capacity(cnt)
+                    let x = cur_i64
+                    for _ in 0..cnt {
+                        tail.push(jolt.vm.ops.make_long(mut vm.heap, x))
+                        x = x.wrapping_add(step_i64)
+                    }
+                    return .Some(.Ok(jolt.vm.ops.vec_from_slice_with_meta(mut vm.heap, tail, meta)))
+                }
                 let tv = jolt.vm.ops.vec_transient(mut vm.heap, to)
                 let v = cur_i64
                 for _ in 0..cnt {
@@ -4635,6 +4806,10 @@ priv fn fast_eager_into(mut vm: Vm, to: jolt.vm.value.JVal, from: jolt.vm.value.
         let items: Vec<jolt.vm.value.JVal> = []
         if !fast_push_eager_items(mut vm, from, mut items) { return .None }
         if items.is_empty() { return .Some(.Ok(to)) }
+        if items.len() <= 32u64 && jolt.vm.ops.vec_count(vm.heap, to) == 0u32 {
+            let meta = jolt.vm.ops.coll_meta(vm.heap, to)
+            return .Some(.Ok(jolt.vm.ops.vec_from_slice_with_meta(mut vm.heap, items, meta)))
+        }
         let tv = jolt.vm.ops.vec_transient(mut vm.heap, to)
         for item in items {
             if jolt.vm.ops.tvec_conj(mut vm.heap, tv, item) is .Err(m) {
@@ -4969,6 +5144,50 @@ priv fn fast_eval_small(
                     return .Some(fast_map_err(mut vm, r))
                 }
                 return .Some(fast_map_err(mut vm, jolt.vm.ops.coll_assoc(mut vm.heap, a0, a1, a2)))
+            }
+            .None
+        }
+        HFN_ST_ASSOC_OWNED => {
+            if argc == 3u64 {
+                if fast_is_deftype(vm.heap, a0) || jolt.vm.ops.is_custom_sorted(vm.heap, a0) { return .None }
+                if vm_record_assoc(mut vm, a0, a1, a2) is .Some(r) {
+                    return .Some(fast_map_err(mut vm, r))
+                }
+                return .Some(fast_map_err(mut vm, jolt.vm.ops.coll_assoc_owned(mut vm.heap, a0, a1, a2)))
+            }
+            .None
+        }
+        HFN_ST_CONJ_OWNED => {
+            if argc == 2u64 {
+                if fast_is_deftype(vm.heap, a0)
+                    || jolt.vm.ops.is_custom_sorted(vm.heap, a0)
+                    || (fast_is_map(vm.heap, a0) && fast_is_deftype(vm.heap, a1))
+                {
+                    return .None
+                }
+                if fast_is_record(vm.heap, a0) || (fast_is_map(vm.heap, a0) && fast_is_record(vm.heap, a1)) {
+                    return .Some(fast_map_err(mut vm, vm_coll_conj(mut vm, a0, a1)))
+                }
+                return .Some(fast_map_err(mut vm, jolt.vm.ops.coll_conj_owned(mut vm.heap, a0, a1)))
+            }
+            .None
+        }
+        HFN_ST_DISSOC_OWNED => {
+            if argc == 2u64 {
+                if fast_is_deftype(vm.heap, a0) || jolt.vm.ops.is_custom_sorted(vm.heap, a0) { return .None }
+                return .Some(fast_map_err(mut vm, jolt.vm.ops.coll_dissoc_owned(mut vm.heap, a0, a1)))
+            }
+            .None
+        }
+        HFN_ST_MARK_OWNED => {
+            if argc == 1u64 {
+                return .Some(.Ok(jolt.vm.ops.mark_collection_owned(mut vm.heap, a0)))
+            }
+            .None
+        }
+        HFN_ST_REVOKE_OWNED => {
+            if argc == 1u64 {
+                return .Some(.Ok(jolt.vm.ops.revoke_collection_owned(mut vm.heap, a0)))
             }
             .None
         }
@@ -5933,6 +6152,9 @@ priv fn fast_eval_small(
             if argc == 0u64 || !a0.is_obj() {
                 return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Atom", nil_v)))
             }
+            if vm.multicore_active && is_shared_local_obj(vm.heap, a0) {
+                return .None
+            }
             let u = a0.as_obj_id().to_u64()
             if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
                 if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
@@ -5946,9 +6168,15 @@ priv fn fast_eval_small(
             if argc != 2u64 || !a0.is_obj() {
                 return .Some(.Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "expected Atom and val", nil_v)))
             }
+            if vm.multicore_active && is_shared_local_obj(vm.heap, a0) {
+                return .None
+            }
             let u = a0.as_obj_id().to_u64()
             if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
                 if vm.heap.objs[u].obj is .Atom { meta, validator, watches, .. } {
+                    if vm.heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(a0.as_obj_id()), a1)
+                    }
                     vm.heap.objs[u].obj = .Atom { val: a1, meta, validator, watches }
                     jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
                     return .Some(.Ok(a1))
@@ -5963,13 +6191,17 @@ priv fn fast_eval_small(
             .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .Atom { val: init_v, meta, validator, watches: nil_v })))
         }
         HFN_RT_ATOM_RESET_FAST => {
-            if argc != 2u64 || !a0.is_obj() {
+            if argc != 2u64 || !a0.is_obj()
+                || (vm.multicore_active && is_shared_local_obj(vm.heap, a0)) {
                 return .Some(.Ok(jolt.vm.value.JVal.false_val()))
             }
             let u = a0.as_obj_id().to_u64()
             if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
                 if vm.heap.objs[u].obj is .Atom { meta, validator, watches, .. } {
                     if validator.is_nil() && atom_watches_empty(vm.heap, watches) {
+                        if vm.heap.arena_depth > 0u32 {
+                            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(a0.as_obj_id()), a1)
+                        }
                         vm.heap.objs[u].obj = .Atom { val: a1, meta, validator, watches }
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
                         return .Some(.Ok(jolt.vm.value.JVal.true_val()))
@@ -5979,7 +6211,8 @@ priv fn fast_eval_small(
             .Some(.Ok(jolt.vm.value.JVal.false_val()))
         }
         HFN_RT_ATOM_CAS_FAST => {
-            if argc != 3u64 || !a0.is_obj() {
+            if argc != 3u64 || !a0.is_obj()
+                || (vm.multicore_active && is_shared_local_obj(vm.heap, a0)) {
                 return .Some(.Ok(jolt.vm.value.JVal.fixnum(-1)))
             }
             let u = a0.as_obj_id().to_u64()
@@ -5987,6 +6220,9 @@ priv fn fast_eval_small(
                 if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
                     if validator.is_nil() && atom_watches_empty(vm.heap, watches) {
                         if val.word == a1.word {
+                            if vm.heap.arena_depth > 0u32 {
+                                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(a0.as_obj_id()), a2)
+                            }
                             vm.heap.objs[u].obj = .Atom { val: a2, meta, validator, watches }
                             jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
                             return .Some(.Ok(jolt.vm.value.JVal.fixnum(1)))
@@ -6391,6 +6627,46 @@ priv fn invoke_host_fn(
             if args.is_empty() {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "fiber-spawn requires thunk", nil_v))
             }
+            // Support `(jolt.fibers/spawn {:arena true} f)` (Layer 2 opt-in arena fiber!).
+            if args.len() >= 2 && jolt.vm.ops.is_map_val(vm.heap, args[0]) {
+                let k_arena = jolt.vm.heap.intern_keyword(mut vm.heap, .None, "arena")
+                let arena_flag = jolt.vm.ops.map_get(vm.heap, args[0], k_arena, jolt.vm.value.JVal.false_val())
+                let thunk = args[1]
+                if jolt.vm.value.is_truthy(arena_flag) {
+                    if vm.heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_commit_all(mut vm.heap)
+                    }
+                    let arena_fn = jolt.vm.value.JVal.host_fn_id(HFN_ARENA_CALL)
+                    let saved = jolt.vm.heap.root_mark(vm.heap)
+                    jolt.vm.heap.push_root(mut vm.heap, thunk)
+                    let parent_ns = vm.fibers[slot.to_u64()].current_ns_id
+                    let parent_bf = vm.fibers[slot.to_u64()].binding_frame_obj
+                    let carrier_id = vm.fibers[slot.to_u64()].carrier_thread_id
+                    let conveyed_bf = jolt.vm.fiber.convey_binding_frame_excluding_txn(mut vm, parent_bf)
+                    jolt.vm.heap.push_root(mut vm.heap, jolt.vm.value.JVal.obj_id(conveyed_bf))
+                    let (fslot, _fid, handle_val) = jolt.vm.fiber.alloc_fiber_slot(mut vm, parent_ns, conveyed_bf, 0u32, carrier_id, true)
+                    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+                    let boot1 = vm.boot_call1_proto_id
+                    let fsu = fslot.to_u64()
+                    vm.fibers[fsu].regs = [arena_fn, thunk, nil_v]
+                    vm.fibers[fsu].frames = [jolt.vm.stack.CallFrame {
+                        proto_id: boot1
+                        closure_val: nil_v
+                        pc: 0
+                        base: 0
+                        ret_reg: 0
+                        argc: 2
+                        extent_base: 0
+                        flags: jolt.vm.stack.FRAME_NONE
+                    }]
+                    jolt.vm.fiber.enqueue_ready(mut vm, fslot)
+                    return complete_call_with_value(mut vm, slot, ret_reg, handle_val, is_tail)
+                }
+                match jolt.vm.fiber.spawn_fiber(mut vm, thunk, 0u32) {
+                    .Ok(h) => return complete_call_with_value(mut vm, slot, ret_reg, h, is_tail)
+                    .Err(msg) => return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, msg, nil_v))
+                }
+            }
             let pool_id: u32 = if args.len() >= 2 {
                 (jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0).to_u32()
             } else {
@@ -6400,6 +6676,35 @@ priv fn invoke_host_fn(
                 .Ok(h) => complete_call_with_value(mut vm, slot, ret_reg, h, is_tail)
                 .Err(msg) => raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, msg, nil_v))
             }
+        }
+        HFN_ARENA_CALL | HFN_ARENA_CALL_STATS => {
+            if args.is_empty() {
+                return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "call-with-arena expects fn and optional args", nil_v))
+            }
+            let fid = if slot != jolt.vm.value.NO_ID && slot.to_u64() < vm.fibers.len() { vm.fibers[slot.to_u64()].id } else { 0u64 }
+            let arena_id = jolt.vm.arena.arena_enter_id(mut vm.heap, fid)
+            let with_stats: u64 = if host_fn_id == HFN_ARENA_CALL_STATS { 1u64 } else { 0u64 }
+            let call_args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(args.len() - 1)
+            for ai in 1..args.len() {
+                call_args.push(args[ai])
+            }
+            let hs = HostStepResult.CallAndResume {
+                cont_kind: VM_CONT_WITH_ARENA
+                step: 0u32
+                meta0: with_stats
+                meta1: arena_id
+                state_regs: []
+                catch_throw: true
+                has_cleanup: true
+                replay_safe: true
+                callee: args[0]
+                args: move call_args
+            }
+            apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
+        }
+        HFN_ARENA_STATS => {
+            let m = jolt.vm.arena.telemetry_to_jval_map(mut vm.heap)
+            complete_call_with_value(mut vm, slot, ret_reg, m, is_tail)
         }
         jolt.vm.fiber.HFN_FIBER_YIELD => {
             jolt.vm.fiber.yield_current_tail(mut vm, ret_reg, is_tail)
@@ -6572,6 +6877,9 @@ priv fn invoke_host_fn(
             if args.len() < 2 {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chan-put requires chan and val", nil_v))
             }
+            if vm.heap.arena_depth > 0u32 && args[0].is_obj() {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
+            }
             let .Some(cid) = resolve_chan_id(vm.heap, args[0]) else {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "expected channel", nil_v))
             }
@@ -6702,6 +7010,7 @@ priv fn invoke_host_fn(
                     let .Some(cid) = resolve_chan_id(vm.heap, cv) else {
                         return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "alts op requires channel", nil_v))
                     }
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .None, pv)
                     ops.push(jolt.vm.channel.AltsOp { chan_id: cid, chan_val: cv, is_put: true, val: pv })
                 } else {
                     return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "invalid alts op", nil_v))
@@ -6777,8 +7086,14 @@ priv fn invoke_host_fn(
             }
             let av = args[0]
             let nv = args[1]
+            if vm.multicore_active && is_shared_local_obj(vm.heap, av) {
+                return make_external_host_slice(args, HFN_MC_ATOM_RESET, ret_reg, is_tail)
+            }
             if av.is_obj() {
                 let au = av.as_obj_id().to_u64()
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(av.as_obj_id()), nv)
+                }
                 if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
                     if !validator.is_nil() {
                         let hs = HostStepResult.CallAndResume {
@@ -6865,6 +7180,9 @@ priv fn invoke_host_fn(
                             args: [args[2]]
                         }
                         return apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
+                    }
+                    if vm.heap.arena_depth > 0u32 {
+                        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(av.as_obj_id()), args[2])
                     }
                     vm.heap.objs[au].obj = .Atom { val: args[2], meta, validator, watches }
                     jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
@@ -7117,7 +7435,13 @@ priv fn invoke_host_fn(
         }
         jolt.vm.fiber.HFN_VOLATILE_RESET => {
             if args.len() >= 2 && args[0].is_obj() {
+                if vm.multicore_active && is_shared_local_obj(vm.heap, args[0]) {
+                    return make_external_host_slice(args, HFN_MC_VOLATILE_RESET, ret_reg, is_tail)
+                }
                 let vu = args[0].as_obj_id().to_u64()
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
+                }
                 if vm.heap.objs[vu].obj is .Volatile { .. } {
                     vm.heap.objs[vu].obj = .Volatile { val: args[1] }
                     jolt.vm.heap.mark_obj_dirty(mut vm.heap, vu.to_u32())
@@ -7132,7 +7456,13 @@ priv fn invoke_host_fn(
         }
         jolt.vm.fiber.HFN_PROMISE_DELIVER => {
             if args.len() >= 2 && args[0].is_obj() {
+                if vm.multicore_active && is_shared_local_obj(vm.heap, args[0]) {
+                    return make_external_host_slice(args, HFN_MC_DELIVER, ret_reg, is_tail)
+                }
                 let pu = args[0].as_obj_id().to_u64()
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(args[0].as_obj_id()), args[1])
+                }
                 if vm.heap.objs[pu].obj is .Promise { val, realized, waiters } {
                     if !realized {
                         let copied_w: Vec<jolt.vm.stack.FiberWaiter> = []
@@ -7152,6 +7482,9 @@ priv fn invoke_host_fn(
             raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "deliver requires promise", nil_v))
         }
         jolt.vm.fiber.HFN_IS_REALIZED => {
+            if vm.multicore_active && !args.is_empty() && is_shared_local_obj(vm.heap, args[0]) {
+                return make_external_host_slice(args, HFN_MC_IS_REALIZED, ret_reg, is_tail)
+            }
             let r = if !args.is_empty() && args[0].is_obj() {
                 let u = args[0].as_obj_id().to_u64()
                 match vm.heap.objs[u].obj {
@@ -7174,11 +7507,17 @@ priv fn invoke_host_fn(
             if args.len() < 3 {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "deref timeout requires target, timeout-ms, timeout-val", nil_v))
             }
+            if vm.multicore_active && is_shared_deref(vm, args[0]) {
+                return make_external_host_slice(args, HFN_MC_DEREF_TIMEOUT, ret_reg, is_tail)
+            }
             deref_target_with_timeout(mut vm, slot, args[0], args[1], args[2], ret_reg, is_tail)
         }
         jolt.vm.fiber.HFN_MONITOR_ENTER => {
             if args.is_empty() {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "monitor-enter requires target", nil_v))
+            }
+            if vm.multicore_active && !args[0].is_nil() {
+                return make_external_host_slice(args, HFN_MC_MONITOR_ENTER, ret_reg, is_tail)
             }
             match jolt.vm.fiber.monitor_enter_fiber(mut vm, slot, args[0], ret_reg, is_tail) {
                 .Ok(acquired) => {
@@ -7193,6 +7532,9 @@ priv fn invoke_host_fn(
         jolt.vm.fiber.HFN_MONITOR_EXIT => {
             if args.is_empty() {
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "monitor-exit requires target", nil_v))
+            }
+            if vm.multicore_active && !args[0].is_nil() {
+                return make_external_host_slice(args, HFN_MC_MONITOR_EXIT, ret_reg, is_tail)
             }
             match jolt.vm.fiber.monitor_exit_fiber(mut vm, slot, args[0]) {
                 .Ok(()) => complete_call_with_value(mut vm, slot, ret_reg, nil_v, is_tail)
@@ -7222,6 +7564,11 @@ priv fn invoke_host_fn(
 
 priv fn deref_target_blocking(mut vm: Vm, slot: u32, target: jolt.vm.value.JVal, ret_reg: u16, is_tail: bool) -> DispatchResult {
     let nil_v = jolt.vm.value.JVal.nil()
+    if (vm.multicore_active && is_shared_deref(vm, target))
+        || (vm.active_txn_count > 0u32 && is_ref_deftype_obj(vm, target))
+    {
+        return make_external_host_slice([target], HFN_MC_DEREF, ret_reg, is_tail)
+    }
     if target.is_obj() {
         let tu = target.as_obj_id().to_u64()
         if tu < vm.heap.objs.len() && vm.heap.objs[tu].alive {
@@ -8413,6 +8760,9 @@ priv fn exec_inner_op(
         }
         jolt.vm.bytecode.OP_SET_VAR => {
             let val = vm.fibers[su].regs[au]
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, val)
+            }
             let hs = start_var_set_step(mut vm, slot, bx, val)
             apply_host_step_result(mut vm, slot, false, a.to_u16(), false, .None, move hs, jit_hot_threshold)
         }
@@ -8421,6 +8771,9 @@ priv fn exec_inner_op(
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "invalid var id $bx", nil_v))
             }
             let val = vm.fibers[su].regs[au]
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .None, val)
+            }
             jolt.vm.var_ns.set_var_root(mut vm.env, bx, val)
             .Continue
         }
@@ -8430,6 +8783,9 @@ priv fn exec_inner_op(
             }
             if !vm.env.vars[bx.to_u64()].is_bound {
                 let val = vm.fibers[su].regs[au]
+                if vm.heap.arena_depth > 0u32 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .None, val)
+                }
                 jolt.vm.var_ns.set_var_root(mut vm.env, bx, val)
             }
             .Continue
@@ -8483,7 +8839,7 @@ priv fn exec_inner_op(
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_INDEX_OUT_OF_BOUNDS, "upvalue idx $bx out of bounds", nil_v))
             }
             if vm.heap.mirror_tracking {
-                vm.heap.dirty_objs.push(cou.to_u32())
+                jolt.vm.heap.mark_obj_dirty(mut vm.heap, cou.to_u32())
             }
             .Continue
         }
@@ -8550,6 +8906,9 @@ priv fn exec_inner_op(
                 let cou = cell.as_obj_id().to_u64()
                 if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
                     if vm.heap.objs[cou].obj is .MutCell { val } {
+                        if vm.multicore_active && is_shared_local_obj(vm.heap, cell) {
+                            return make_external_host_slice([cell], HFN_MC_DEREF, a.to_u16(), false)
+                        }
                         vm.fibers[su].regs[au] = val
                         return .Continue
                     }
@@ -8564,6 +8923,12 @@ priv fn exec_inner_op(
                 let cou = cell.as_obj_id().to_u64()
                 if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
                     if vm.heap.objs[cou].obj is .MutCell { .. } {
+                        if vm.multicore_active && is_shared_local_obj(vm.heap, cell) {
+                            return make_external_host_slice([cell, val], HFN_MC_MUT_CELL_SET, b.to_u16(), false)
+                        }
+                        if vm.heap.arena_depth > 0u32 {
+                            jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(cell.as_obj_id()), val)
+                        }
                         vm.heap.objs[cou].obj = .MutCell { val }
                         jolt.vm.heap.mark_obj_dirty(mut vm.heap, cou.to_u32())
                         return .Continue
@@ -9533,6 +9898,9 @@ priv fn exec_inner_op(
                     return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "set! requires deftype instance", nil_v))
                 }
             }
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(ou.to_u32()), val)
+            }
             let old = std.mem.replace(mut vm.heap.objs[ou].obj, .Free)
             vm.heap.objs[ou].obj = match move old {
                 .DeftypeInstance { type_id, fields } => {
@@ -9738,6 +10106,11 @@ priv fn exec_inner_op(
         }
         jolt.vm.bytecode.OP_DEREF => {
             let target = vm.fibers[su].regs[bu]
+            if (vm.multicore_active && is_shared_deref(vm, target))
+                || (vm.active_txn_count > 0u32 && is_ref_deftype_obj(vm, target))
+            {
+                return make_external_host_slice([target], HFN_MC_DEREF, a.to_u16(), false)
+            }
             if target.is_obj() {
                 let tu = target.as_obj_id().to_u64()
                 if tu < vm.heap.objs.len() && vm.heap.objs[tu].alive {
@@ -10036,7 +10409,7 @@ pub fn run_current_fiber_jit_slice(mut vm: Vm, jit_hot_threshold: u64, max_ticks
         if !vm.external_gc_driver {
             jolt.vm.fiber.safepoint_poll(mut vm)
         }
-        jolt.vm.fiber.enqueue_ready(mut vm, slot)
+        jolt.vm.fiber.enqueue_preempted(mut vm, slot)
         return (.Yield, 0u64)
     }
     let ticks: u64 = 0
@@ -10058,7 +10431,7 @@ pub fn run_current_fiber_jit_slice(mut vm: Vm, jit_hot_threshold: u64, max_ticks
             if !vm.external_gc_driver {
                 jolt.vm.fiber.safepoint_poll(mut vm)
             }
-            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+            jolt.vm.fiber.enqueue_preempted(mut vm, slot)
             return (.Yield, ticks)
         }
     }
@@ -10698,7 +11071,7 @@ pub fn run_scheduler_resumable(
             }
             break
         }
-        vm.cur_fiber_slot = slot
+        restore_fiber_slot(mut vm, slot)
         let su = slot.to_u64()
         vm.fibers[su].state = .Running
         vm.fibers[su].mutator_state = .Running
@@ -10730,7 +11103,7 @@ pub fn run_scheduler_resumable(
                         if !jolt.vm.fiber.can_resume_fiber(vm, slot) {
                             keep_fiber = false
                         } else if slice_budget == 0u64 {
-                            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                            jolt.vm.fiber.enqueue_preempted(mut vm, slot)
                             keep_fiber = false
                         }
                         break
@@ -10744,7 +11117,7 @@ pub fn run_scheduler_resumable(
                         }
                         vm.fibers[su].mutator_state = .Running
                         if slice_budget == 0u64 {
-                            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                            jolt.vm.fiber.enqueue_preempted(mut vm, slot)
                             keep_fiber = false
                         }
                         break
@@ -10774,7 +11147,7 @@ pub fn run_scheduler_resumable(
                     }
                     .ResumeHostCont => {
                         if slice_budget == 0u64 {
-                            jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                            jolt.vm.fiber.enqueue_preempted(mut vm, slot)
                             keep_fiber = false
                             break
                         }
@@ -11139,6 +11512,9 @@ pub fn collect_vm_gc_with_hooks_and_dead(
     collect_dead: bool,
     hook: (jolt.vm.heap.Heap, [jolt.vm.stack.Fiber], bool, u32, mut Vec<jolt.vm.value.JVal>, mut Vec<u32>) -> ()
 ) -> jolt.vm.gc.GcStats {
+    if vm.heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_commit_all(mut vm.heap)
+    }
     vm.gc_requested = false
     let prof = vm.gc_profile_enabled
     let t_ic: u64 = if prof { std.perf.now_ns() } else { 0u64 }

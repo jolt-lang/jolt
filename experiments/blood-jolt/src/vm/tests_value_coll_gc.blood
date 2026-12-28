@@ -65,7 +65,8 @@ test "jolt_vm_nan_boxing_fixnum_and_validation" {
     assert !jolt.vm.value.valid_encoding(jolt.vm.value.JVal { word: 0xfff9_0001_0000_0000u64 })
     assert !jolt.vm.value.valid_encoding(jolt.vm.value.JVal { word: 0xfff9_0002_0011_0000u64 })
     assert !jolt.vm.value.valid_encoding(jolt.vm.value.JVal { word: 0xfff9_0004_ffff_ffffu64 })
-    assert !jolt.vm.value.valid_encoding(jolt.vm.value.JVal { word: 0xfff9_0009_0000_0004u64 })
+    assert jolt.vm.value.valid_encoding(jolt.vm.value.JVal.stm_retry())
+    assert !jolt.vm.value.valid_encoding(jolt.vm.value.JVal { word: 0xfff9_0009_0000_0005u64 })
     assert !jolt.vm.value.valid_encoding(jolt.vm.value.JVal { word: 0xfffa_0000_ffff_ffffu64 })
     assert !jolt.vm.value.valid_encoding(jolt.vm.value.JVal { word: 0xfffb_0000_ffff_ffffu64 })
     assert !jolt.vm.value.valid_encoding(jolt.vm.value.JVal { word: 0xfffc_0000_0000_0000u64 })
@@ -1352,6 +1353,11 @@ test "jolt_vm_qw3_rrb_vec_catvec_and_queue_gc" {
 
 test "jolt_vm_heap_slot_64b_and_new_variant_layouts" {
     assert std.mem.size_of<jolt.vm.heap.HeapSlot>() == 64u64
+    // B+tree slots hold metadata and a word offset. Entries live in the packed slab.
+    assert std.mem.size_of<jolt.vm.heap.VecNodeSlot>() == 72u64
+    assert std.mem.size_of<jolt.vm.heap.HamtNodeSlot>() == 80u64
+    assert std.mem.size_of<jolt.vm.heap.BTreeNodeSlot>() == 16u64
+    assert std.mem.size_of<jolt.vm.intern.StringEntry>() == 48u64
     let heap = jolt.vm.heap.Heap.new()
     let nil_v = jolt.vm.value.JVal.nil()
 

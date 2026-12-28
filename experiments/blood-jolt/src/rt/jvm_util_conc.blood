@@ -2780,6 +2780,9 @@ priv fn sync_deftype_matcher_cells(mut heap: jolt.vm.heap.Heap, store: jolt.rt.j
         }
         jolt.vm.ops.vec_from_slice(mut heap, gs)
     }
+    if heap.arena_depth > 0u32 {
+        jolt.vm.arena.arena_guard_store(mut heap, .Some(match_c.as_obj_id()), res)
+    }
     heap.objs[match_c.as_obj_id().to_u64()].obj = .MutCell { val: res }
     jolt.vm.heap.mark_obj_dirty(mut heap, match_c.as_obj_id())
 }
