@@ -372,7 +372,7 @@ priv fn promote_visit_hamt_node(mut st: PromoteState, mut heap: jolt.vm.heap.Hea
         kind: move moved_kind
     })
     st.hamt_wl.push(idx)
-    st.promoted_obj_bytes += 80u64
+    st.promoted_obj_bytes += std.mem.size_of<jolt.vm.heap.HamtNodeSlot>()
     new_id
 }
 
@@ -708,44 +708,38 @@ priv fn rewrite_detached_vec_node(mut st: PromoteState, mut heap: jolt.vm.heap.H
 }
 
 priv fn rewrite_detached_hamt_node(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, idx: u64) {
-    let cur = std.mem.replace(mut st.hamts[idx].kind, .Free)
-    let next: jolt.vm.heap.HamtNodeKind = match move cur {
-        .Free => .Free
-        .Bitmap { bitmap, off, len } => {
-            let src = off.to_u64()
-            let mark = st.frame.hamt_slab_mark
-            let dst = mark + st.hamt_words.len()
-            if len == 0u8 {
-                .Bitmap { bitmap, off: 0u32, len }
-            } else if src < mark {
-                assert src + 2u64 * len.to_u64() <= mark
-                .Bitmap { bitmap, off, len }
-            } else {
-                assert dst <= std.u32.MAX_U64 - 2u64 * len.to_u64()
-                for i in 0..len.to_u64() {
-                    let k = heap.hamt_entry_slab.get(src + 2u64 * i)
-                    let v = heap.hamt_entry_slab.get(src + 2u64 * i + 1u64)
-                    if k == jolt.vm.heap.HAMT_SUBNODE_SENTINEL {
-                        let child = promote_visit_hamt_node(mut st, mut heap, v.to_u32())
-                        st.hamt_words.push(k)
-                        st.hamt_words.push(child.to_u64())
-                    } else {
-                        let key = promote_visit_val(mut st, mut heap, jolt.vm.value.JVal { word: k })
-                        let val = promote_visit_val(mut st, mut heap, jolt.vm.value.JVal { word: v })
-                        st.hamt_words.push(key.word)
-                        st.hamt_words.push(val.word)
-                    }
-                }
-                .Bitmap { bitmap, off: dst.to_u32(), len }
-            }
-        }
-        .Collision { hash, keys, vals } => .Collision {
-            hash
-            keys: rewrite_val_vec(mut st, mut heap, move keys)
-            vals: rewrite_val_vec(mut st, mut heap, move vals)
+    let kind = st.hamts[idx].kind
+    let (off, len) = match kind {
+        .Free => return
+        .Bitmap { off, len, .. } | .Collision { off, len, .. } => (off, len)
+    }
+    let src = off.to_u64()
+    let mark = st.frame.hamt_slab_mark
+    if len == 0 {
+        st.hamts[idx].kind = kind.with_offset(0)
+        return
+    }
+    if src < mark {
+        assert src + 2 * len.to_u64() <= mark
+        return
+    }
+    let dst = mark + st.hamt_words.len()
+    assert dst <= std.u32.MAX_U64 - 2 * len.to_u64()
+    for i in 0..len.to_u64() {
+        let k = heap.hamt_entry_slab.get(src + 2 * i)
+        let v = heap.hamt_entry_slab.get(src + 2 * i + 1)
+        if k == jolt.vm.heap.HAMT_SUBNODE_SENTINEL {
+            let child = promote_visit_hamt_node(mut st, mut heap, v.to_u32())
+            st.hamt_words.push(k)
+            st.hamt_words.push(child.to_u64())
+        } else {
+            let key = promote_visit_val(mut st, mut heap, jolt.vm.value.JVal { word: k })
+            let val = promote_visit_val(mut st, mut heap, jolt.vm.value.JVal { word: v })
+            st.hamt_words.push(key.word)
+            st.hamt_words.push(val.word)
         }
     }
-    st.hamts[idx].kind = move next
+    st.hamts[idx].kind = kind.with_offset(dst.to_u32())
 }
 
 priv fn rewrite_detached_btree_node(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, idx: u64) {

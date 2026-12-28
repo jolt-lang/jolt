@@ -1355,7 +1355,7 @@ test "jolt_vm_heap_slot_64b_and_new_variant_layouts" {
     assert std.mem.size_of<jolt.vm.heap.HeapSlot>() == 64u64
     // B+tree slots hold metadata and a word offset. Entries live in the packed slab.
     assert std.mem.size_of<jolt.vm.heap.VecNodeSlot>() == 72u64
-    assert std.mem.size_of<jolt.vm.heap.HamtNodeSlot>() == 80u64
+    assert std.mem.size_of<jolt.vm.heap.HamtNodeSlot>() == 32u64
     assert std.mem.size_of<jolt.vm.heap.BTreeNodeSlot>() == 16u64
     assert std.mem.size_of<jolt.vm.intern.StringEntry>() == 48u64
     let heap = jolt.vm.heap.Heap.new()
@@ -1599,7 +1599,7 @@ priv fn assert_hamt_slab_invariants(heap: jolt.vm.heap.Heap, expect_compact: boo
     for i in 0..heap.hamt_nodes.len() {
         if heap.hamt_nodes[i].alive {
             if heap.hamt_nodes[i].kind is .Bitmap { bitmap, off, len } {
-                assert len >= 1u8 && len <= 32u8
+                assert len >= 1u32 && len <= 32u32
                 assert len.to_u64() == std.u32.popcount(bitmap).to_u64()
                 assert off.to_u64() + len.to_u64() * 2u64 <= heap.hamt_entry_slab.len()
                 total_live_entries += len.to_u64()
@@ -1649,7 +1649,7 @@ test "jolt_vm_hamt_slab_compaction_and_invariants" {
     let trans_m = jolt.vm.ops.tmap_persistent(mut heap, tm).ok() ?? heap.empty_map_val
     assert jolt.vm.ops.map_count(heap, trans_m) == 40u32
 
-    // Normal HAMT slab allocs must NOT overcharge alloc_bytes_since_gc (only alloc_hamt_node charges 80B/node).
+    // Normal HAMT slab allocs must NOT overcharge alloc_bytes_since_gc (only alloc_hamt_node charges 32B/node).
     let bytes_before_entry_alloc = heap.alloc_bytes_since_gc
     let _ = jolt.vm.heap.alloc_hamt_entries_1(mut heap, pk5.word, nil_v.word)
     assert heap.alloc_bytes_since_gc == bytes_before_entry_alloc
@@ -2155,9 +2155,9 @@ test "jolt_vm_packed_hamt_slab_and_buf_slabs_compaction" {
     assert heap.pair_slab.get(p3.to_u64() + 3u64) == jolt.vm.value.JVal.fixnum(77).word
 
     let h0 = jolt.vm.heap.alloc_hamt_entries_2(mut heap, kw_v.word, fx_v.word, jolt.vm.heap.HAMT_SUBNODE_SENTINEL, 7u64)
-    let h1 = jolt.vm.heap.alloc_hamt_entries_copy_insert(mut heap, h0, 2u8, 1u64, f32_v.word, str_v.word)
-    let h2 = jolt.vm.heap.alloc_hamt_entries_copy_set(mut heap, h1, 3u8, 2u64, jolt.vm.heap.HAMT_SUBNODE_SENTINEL, 9u64)
-    let h3 = jolt.vm.heap.alloc_hamt_entries_copy_remove(mut heap, h2, 3u8, 0u64)
+    let h1 = jolt.vm.heap.alloc_hamt_entries_copy_insert(mut heap, h0, 2u32, 1u64, f32_v.word, str_v.word)
+    let h2 = jolt.vm.heap.alloc_hamt_entries_copy_set(mut heap, h1, 3u32, 2u64, jolt.vm.heap.HAMT_SUBNODE_SENTINEL, 9u64)
+    let h3 = jolt.vm.heap.alloc_hamt_entries_copy_remove(mut heap, h2, 3u32, 0u64)
     assert heap.hamt_entry_slab.get(h3.to_u64()) == f32_v.word
     assert heap.hamt_entry_slab.get(h3.to_u64() + 1u64) == str_v.word
     assert heap.hamt_entry_slab.get(h3.to_u64() + 2u64) == jolt.vm.heap.HAMT_SUBNODE_SENTINEL

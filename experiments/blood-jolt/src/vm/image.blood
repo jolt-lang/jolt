@@ -506,7 +506,7 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
         if vm.heap.hamt_nodes[i].alive {
             match vm.heap.hamt_nodes[i].kind {
                 .Free => ()
-                .Bitmap { off, len, .. } => {
+                .Bitmap { off, len, .. } | .Collision { off, len, .. } => {
                     let base = off.to_u64()
                     let n = len.to_u64()
                     for j in 0..n {
@@ -518,10 +518,6 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                             scan_jval_for_freeze(jolt.vm.value.JVal { word: w1 }, id_to_name, mut used)?
                         }
                     }
-                }
-                .Collision { keys, vals, .. } => {
-                    scan_jval_slice_for_freeze(keys, id_to_name, mut used)?
-                    scan_jval_slice_for_freeze(vals, id_to_name, mut used)?
                 }
             }
         }
@@ -925,7 +921,7 @@ priv fn encode_hamt_nodes(nodes: [jolt.vm.heap.HamtNodeSlot], slab: [u64]) -> st
                 out.push_u64_le(slot.edit_id)
                 out.push_u32_le(bitmap)
                 let n = len.to_u64()
-                out.push_u32_le(len.to_u32())
+                out.push_u32_le(len)
                 let base = off.to_u64()
                 for j in 0..n {
                     let s = base + j * 2u64
@@ -941,17 +937,17 @@ priv fn encode_hamt_nodes(nodes: [jolt.vm.heap.HamtNodeSlot], slab: [u64]) -> st
                     }
                 }
             }
-            .Collision { hash, keys, vals } => {
+            .Collision { hash, off, len } => {
                 out.push_byte(HAMT_NODE_COLLISION)
                 out.push_u32_le(slot.gen)
                 out.push_u64_le(slot.edit_id)
                 out.push_u32_le(hash.to_u32())
-                out.push_u32_le(keys.len().to_u32())
-                for k in keys {
-                    push_jval(mut out, k)
-                }
-                for v in vals {
-                    push_jval(mut out, v)
+                out.push_u32_le(len)
+                // Preserve the JIMG order (all keys followed by all values).
+                for field in 0..2u64 {
+                    for j in 0..len.to_u64() {
+                        out.push_u64_le(slab[off.to_u64() + 2 * j + field])
+                    }
                 }
             }
         }
@@ -1874,7 +1870,7 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
                     local_rc: jolt.vm.heap.RC_PINNED
                     gen
                     edit_id
-                    kind: .Bitmap { bitmap, off, len: ecnt.to_u8() }
+                    kind: .Bitmap { bitmap, off, len: ecnt.to_u32() }
                 })
                 live_count += 1
             }
@@ -1889,29 +1885,29 @@ priv fn decode_hamt_nodes(sec: [u8]) -> Result<(Vec<jolt.vm.heap.HamtNodeSlot>, 
                 if pair_cnt > (sec.len() - at) / 16 {
                     return .Err("truncated hamt collision pairs ($pair_cnt) at slot $i")
                 }
-                let keys: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pair_cnt)
-                let vals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(pair_cnt)
-                let ks = sec[at..(at + pair_cnt * 8)]
-                let off: u64 = 0
-                for _ in 0..pair_cnt {
-                    keys.push(jolt.vm.value.JVal { word: le_u64(ks, off) })
-                    off += 8
+                let need = 2 * pair_cnt
+                if need > std.u32.MAX_U64 || slab.len() > std.u32.MAX_U64 - need {
+                    return .Err("hamt collision slab overflow at slot $i")
                 }
-                at += pair_cnt * 8
-                let vs = sec[at..(at + pair_cnt * 8)]
-                off = 0
-                for _ in 0..pair_cnt {
-                    vals.push(jolt.vm.value.JVal { word: le_u64(vs, off) })
-                    off += 8
+                let off = if pair_cnt == 0 { 0u32 } else { slab.len().to_u32() }
+                slab.reserve(need)
+                let vals = at + pair_cnt * 8
+                for j in 0..pair_cnt {
+                    let k = le_u64(sec, at + 8 * j)
+                    if k == jolt.vm.heap.HAMT_SUBNODE_SENTINEL {
+                        return .Err("invalid hamt collision key sentinel at slot $i")
+                    }
+                    slab.push(k)
+                    slab.push(le_u64(sec, vals + 8 * j))
                 }
-                at += pair_cnt * 8
+                at += pair_cnt * 16
                 slots.push(jolt.vm.heap.HamtNodeSlot {
                     alive: true
                     flags: jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
                     local_rc: jolt.vm.heap.RC_PINNED
                     gen
                     edit_id
-                    kind: .Collision { hash, keys: move keys, vals: move vals }
+                    kind: .Collision { hash, off, len: pair_cnt.to_u32() }
                 })
                 live_count += 1
             }
@@ -3240,50 +3236,36 @@ priv fn validate_and_remap_heap_objs(
         if !heap.hamt_nodes[i].alive {
             continue
         }
-        let bm_info: Option<(u32, u32, u8)> = match heap.hamt_nodes[i].kind {
-            .Bitmap { bitmap, off, len } => .Some((bitmap, off, len))
-            _ => .None
-        }
-        if bm_info is .Some((bitmap, off, len)) {
-            if len > 32u8 {
-                return .Err("HamtNode[$i].Bitmap len $len exceeds 32")
-            }
-            if len.to_u64() != std.u32.popcount(bitmap).to_u64() {
-                return .Err("HamtNode[$i].Bitmap popcount mismatch")
-            }
-            let base = off.to_u64()
-            let n = len.to_u64()
-            if base + n * 2u64 > heap.hamt_entry_slab.len() {
-                return .Err("HamtNode[$i].Bitmap slice out of slab bounds")
-            }
-            for j in 0..n {
-                let slot = base + j * 2u64
-                let w0 = heap.hamt_entry_slab.get(slot)
-                let w1 = heap.hamt_entry_slab.get(slot + 1u64)
-                if w0 == jolt.vm.heap.HAMT_SUBNODE_SENTINEL {
-                    if w1 >= hn_alive.len() || !hn_alive[w1] {
-                        return .Err("HamtNode[$i].SubNode $w1 out of bounds or dead")
-                    }
-                } else {
-                    let rk = validate_and_remap_val_fast(jolt.vm.value.JVal { word: w0 }, heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Kv.key")?
-                    let rv = validate_and_remap_val_fast(jolt.vm.value.JVal { word: w1 }, heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Kv.val")?
-                    heap.hamt_entry_slab.set(slot, rk.word)
-                    heap.hamt_entry_slab.set(slot + 1u64, rv.word)
+        let (off, len) = match heap.hamt_nodes[i].kind {
+            .Free => continue
+            .Collision { off, len, .. } => (off, len)
+            .Bitmap { bitmap, off, len } => {
+                if len > 32 { return .Err("HamtNode[$i].Bitmap len $len exceeds 32") }
+                if len != std.u32.popcount(bitmap) {
+                    return .Err("HamtNode[$i].Bitmap popcount mismatch")
                 }
+                (off, len)
             }
-            continue
         }
-        let old = std.mem.replace(mut heap.hamt_nodes[i].kind, .Free)
-        match move old {
-            .Free => ()
-            .Collision { hash, keys, vals } => {
-                for j in 0..keys.len() {
-                    keys[j] = validate_and_remap_val_fast(keys[j], heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Collision.key")?
-                    vals[j] = validate_and_remap_val_fast(vals[j], heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Collision.val")?
+        let base = off.to_u64()
+        let n = len.to_u64()
+        if base + n * 2u64 > heap.hamt_entry_slab.len() {
+            return .Err("HamtNode[$i].entry slice out of slab bounds")
+        }
+        for j in 0..n {
+            let slot = base + j * 2u64
+            let w0 = heap.hamt_entry_slab.get(slot)
+            let w1 = heap.hamt_entry_slab.get(slot + 1u64)
+            if w0 == jolt.vm.heap.HAMT_SUBNODE_SENTINEL {
+                if w1 >= hn_alive.len() || !hn_alive[w1] {
+                    return .Err("HamtNode[$i].SubNode $w1 out of bounds or dead")
                 }
-                heap.hamt_nodes[i].kind = .Collision { hash, keys: move keys, vals: move vals }
+            } else {
+                let rk = validate_and_remap_val_fast(jolt.vm.value.JVal { word: w0 }, heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Kv.key")?
+                let rv = validate_and_remap_val_fast(jolt.vm.value.JVal { word: w1 }, heap.intern.strings.entries, obj_alive, bounds, host_remap, "HamtNode.Kv.val")?
+                heap.hamt_entry_slab.set(slot, rk.word)
+                heap.hamt_entry_slab.set(slot + 1u64, rv.word)
             }
-            other => heap.hamt_nodes[i].kind = move other
         }
     }
 

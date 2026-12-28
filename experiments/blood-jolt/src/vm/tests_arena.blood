@@ -524,10 +524,10 @@ test "jolt_review_arena_slot_accounting_and_nested_journals" {
     let start = h.alloc_bytes_since_gc
     let _ = jolt.vm.heap.alloc_vec_node(mut h, 0u64, .Leaf { off: 0u32, len: 0u8 })
     assert h.alloc_bytes_since_gc == start + 72u64
-    let _ = jolt.vm.heap.alloc_hamt_node(mut h, 0u64, .Bitmap { bitmap: 0u32, off: 0u32, len: 0u8 })
-    assert h.alloc_bytes_since_gc == start + 152u64
+    let _ = jolt.vm.heap.alloc_hamt_node(mut h, 0u64, .Bitmap { bitmap: 0u32, off: 0u32, len: 0u32 })
+    assert h.alloc_bytes_since_gc == start + 104u64
     let _ = jolt.vm.heap.alloc_btree_node(mut h, true, 0u32, 0u64)
-    assert h.alloc_bytes_since_gc == start + 168u64
+    assert h.alloc_bytes_since_gc == start + 120u64
     for _ in 0..512 { let _ = jolt.vm.heap.alloc_obj_id(mut h, .EmptyList { meta: nil }) }
     assert h.arena_touched_objs.is_empty()
     jolt.vm.heap.mark_obj_dirty(mut h, parent)

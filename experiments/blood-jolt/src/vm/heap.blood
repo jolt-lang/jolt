@@ -67,12 +67,25 @@ pub struct VecNodeSlot {
 //   otherwise                   => Kv { key: JVal { word: w0 }, val: JVal { word: w1 } }
 pub const HAMT_SUBNODE_SENTINEL: u64 = 0xFFFF_0000_0000_0000u64
 
+// Both node kinds store ordered key/value pairs in the entry slab.
+// Only a bitmap may contain subnodes. Full-hash collisions can have
+// more than 32 entries, so neither their count nor their index is a byte.
+@derive(Copy)
 pub enum HamtNodeKind {
     Free
-    Bitmap { bitmap: u32, off: u32, len: u8 }
-    Collision { hash: i32, keys: Vec<jolt.vm.value.JVal>, vals: Vec<jolt.vm.value.JVal> }
+    Bitmap { bitmap: u32, off: u32, len: u32 }
+    Collision { hash: i32, off: u32, len: u32 }
 }
 
+pub fn HamtNodeKind.with_offset(kind: HamtNodeKind, off: u32) -> HamtNodeKind {
+    match kind {
+        .Free => .Free
+        .Bitmap { bitmap, len, .. } => .Bitmap { bitmap, off, len }
+        .Collision { hash, len, .. } => .Collision { hash, off, len }
+    }
+}
+
+@derive(Copy)
 pub struct HamtNodeSlot {
     pub alive: bool
     pub flags: u8
@@ -913,7 +926,7 @@ pub fn alloc_hamt_node(mut heap: Heap, edit_id: u64, move kind: HamtNodeKind) ->
     jolt.vm.intern.bit_set(mut heap.hamt_alive_bits, id.to_u64())
     heap.live_hamt_nodes += 1
     heap.total_allocs += 1
-    heap.alloc_bytes_since_gc += 80u64
+    heap.alloc_bytes_since_gc += std.mem.size_of<HamtNodeSlot>()
     id
 }
 
@@ -1543,28 +1556,10 @@ pub fn alloc_hamt_entries_2(mut heap: Heap, a0: u64, a1: u64, b0: u64, b1: u64) 
     base.to_u32()
 }
 
-pub fn alloc_hamt_entries_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
-    let n = src_len.to_u64()
-    if n == 0u64 {
-        return 0u32
-    }
-    let need = n * 2u64
-    let src = src_off.to_u64()
-    let base = heap.hamt_entry_slab.len()
-    assert src + need <= base
-    assert base <= std.u32.MAX_U64 - need
-    ensure_hamt_slab_room(mut heap, need)
-    heap.hamt_entry_slab.copy_within(base, src, need)
-    if heap.hamt_entry_slab.len() > 8_000_000u64 {
-        heap.alloc_bytes_since_gc += need * 8u64
-    }
-    base.to_u32()
-}
-
 pub fn alloc_hamt_entries_copy_set(
     mut heap: Heap,
     src_off: u32,
-    src_len: u8,
+    src_len: u32,
     idx: u64,
     w0: u64,
     w1: u64
@@ -1590,7 +1585,7 @@ pub fn alloc_hamt_entries_copy_set(
 pub fn alloc_hamt_entries_copy_insert(
     mut heap: Heap,
     src_off: u32,
-    src_len: u8,
+    src_len: u32,
     idx: u64,
     w0: u64,
     w1: u64
@@ -1601,7 +1596,7 @@ pub fn alloc_hamt_entries_copy_insert(
     let need = new_len * 2u64
     let src = src_off.to_u64()
     let base = heap.hamt_entry_slab.len()
-    assert idx <= n && new_len <= 32u64
+    assert idx <= n && need <= std.u32.MAX_U64
     assert src + src_words <= base
     assert base <= std.u32.MAX_U64 - need
     ensure_hamt_slab_room(mut heap, need)
@@ -1624,7 +1619,7 @@ pub fn alloc_hamt_entries_copy_insert(
 pub fn alloc_hamt_entries_copy_remove(
     mut heap: Heap,
     src_off: u32,
-    src_len: u8,
+    src_len: u32,
     idx: u64
 ) -> u32 {
     let n = src_len.to_u64()

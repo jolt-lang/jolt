@@ -500,7 +500,7 @@ priv fn trace_hamt_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) 
     }
     match heap.hamt_nodes[u].kind {
         .Free => ()
-        .Bitmap { off, len, .. } => {
+        .Bitmap { off, len, .. } | .Collision { off, len, .. } => {
             let base = off.to_u64()
             let n = len.to_u64()
             for i in 0..n {
@@ -513,14 +513,6 @@ priv fn trace_hamt_node(mut gc: GcState, heap: jolt.vm.heap.Heap, node_id: u32) 
                     mark_value(mut gc, heap, jolt.vm.value.JVal { word: w0 })
                     mark_value(mut gc, heap, jolt.vm.value.JVal { word: w1 })
                 }
-            }
-        }
-        .Collision { keys, vals, .. } => {
-            for kv in keys {
-                mark_value(mut gc, heap, kv)
-            }
-            for vv in vals {
-                mark_value(mut gc, heap, vv)
             }
         }
     }
@@ -991,8 +983,9 @@ priv fn compact_hamt_entry_slab(mut heap: jolt.vm.heap.Heap) -> bool {
                 cur &= cur - 1u64
                 let idx = base + bit
                 if idx < hlen && heap.hamt_nodes[idx].alive {
-                    if heap.hamt_nodes[idx].kind is .Bitmap { len, .. } {
-                        live_entries += len.to_u64()
+                    live_entries += match heap.hamt_nodes[idx].kind {
+                        .Bitmap { len, .. } | .Collision { len, .. } => len.to_u64()
+                        .Free => 0u64
                     }
                 }
             }
@@ -1023,20 +1016,15 @@ priv fn compact_hamt_entry_slab(mut heap: jolt.vm.heap.Heap) -> bool {
                 cur &= cur - 1u64
                 let idx = base + bit
                 if idx < hlen && heap.hamt_nodes[idx].alive {
-                    let bm_info: Option<(u32, u32, u8)> = match heap.hamt_nodes[idx].kind {
-                        .Bitmap { bitmap, off, len } => .Some((bitmap, off, len))
-                        _ => .None
+                    let kind = heap.hamt_nodes[idx].kind
+                    let (off, len) = match kind {
+                        .Bitmap { off, len, .. } | .Collision { off, len, .. } => (off, len)
+                        .Free => continue
                     }
-                    if bm_info is .Some((bitmap, off, len)) {
-                        let n_u64s = len.to_u64() * 2u64
-                        if n_u64s > 0u64 {
-                            let new_off = new_slab.len()
-                            new_slab.copy_from_slice(new_off, old_view, off.to_u64(), n_u64s)
-                            heap.hamt_nodes[idx].kind = .Bitmap { bitmap, off: new_off.to_u32(), len }
-                        } else if off != 0u32 {
-                            heap.hamt_nodes[idx].kind = .Bitmap { bitmap, off: 0u32, len: 0u8 }
-                        }
-                    }
+                    let need = len.to_u64() * 2
+                    let dst = if len == 0 { 0u64 } else { new_slab.len() }
+                    if need > 0 { new_slab.copy_from_slice(dst, old_view, off.to_u64(), need) }
+                    heap.hamt_nodes[idx].kind = kind.with_offset(dst.to_u32())
                 }
             }
         }

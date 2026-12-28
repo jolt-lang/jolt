@@ -1285,6 +1285,68 @@ test "jolt_vm_image_holes_reused_gens_and_64b_variants" {
     assert thawed.heap.objs[tnr.as_obj_id().to_u64()].obj is .Range { .. }
 }
 
+// "Aa" and "BB" have equal UTF-16 lengths and Java string hashes.
+// Nine independent choices give 512 distinct keys with the same hash.
+priv fn collision_name(i: u32) -> str {
+    let name = ""
+    for b in 0..9u32 {
+        let pair = if (i & (1u32 << b)) == 0 { "Aa" } else { "BB" }
+        name = "$name$pair"
+    }
+    name
+}
+
+test "jolt_vm_image_hamt_packed_collisions_promote_edit_collect_and_thaw" {
+    let vm = jolt.vm.eval.Vm.new()
+    let frame = jolt.vm.arena.arena_enter_id(mut vm.heap, 1)
+    let m = vm.heap.empty_map_val
+    for i in 0..300u32 {
+        let k = jolt.vm.heap.alloc_string(mut vm.heap, collision_name(i))
+        let v = jolt.vm.heap.alloc_string(mut vm.heap, "value-$i")
+        let .Ok(next) = jolt.vm.ops.map_assoc(mut vm.heap, m, k, v) else { assert false; return }
+        m = next
+    }
+    let (original, stats) = jolt.vm.arena.arena_exit_promote_id(mut vm.heap, frame, m)
+    assert !stats.committed && stats.discarded_objs > 0
+    let t = jolt.vm.ops.map_transient(mut vm.heap, original)
+    let key = jolt.vm.heap.alloc_string(mut vm.heap, collision_name(257))
+    let drop = jolt.vm.heap.alloc_string(mut vm.heap, collision_name(299))
+    let add = jolt.vm.heap.alloc_string(mut vm.heap, collision_name(300))
+    for i in 1..3i64 {
+        assert jolt.vm.ops.tmap_assoc(mut vm.heap, t, key, jolt.vm.value.JVal.fixnum(i)).is_ok()
+    }
+    assert jolt.vm.ops.tmap_dissoc(mut vm.heap, t, drop).is_ok()
+    assert jolt.vm.ops.tmap_assoc(mut vm.heap, t, add, jolt.vm.value.JVal.fixnum(3)).is_ok()
+    let .Ok(updated) = jolt.vm.ops.tmap_persistent(mut vm.heap, t) else { assert false; return }
+    let a = jolt.vm.var_ns.intern_var(mut vm.env, "user", "original")
+    let b = jolt.vm.var_ns.intern_var(mut vm.env, "user", "updated")
+    jolt.vm.var_ns.set_var_root(mut vm.env, a, original)
+    jolt.vm.var_ns.set_var_root(mut vm.env, b, updated)
+    for _ in 0..5000 { let _ = jolt.vm.heap.alloc_hamt_entries_1(mut vm.heap, key.word, drop.word) }
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert vm.heap.hamt_entry_slab.len() < 5000
+    let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else { assert false; return }
+    let .Ok(tv) = jolt.vm.image.thaw_vm_default(bytes, TEST_FP) else { assert false; return }
+    let before = tv.env.vars[a.to_u64()].root
+    let after = tv.env.vars[b.to_u64()].root
+    let entries = jolt.vm.ops.map_entries_raw(tv.heap, before)
+    assert entries.len() == 300
+    for i in 0..entries.len() {
+        let (k, v) = entries[i]
+        assert jolt.vm.intern.get_str(tv.heap.intern.strings, k.as_string_id()) == collision_name(i.to_u32())
+        assert jolt.vm.intern.get_str(tv.heap.intern.strings, v.as_string_id()) == "value-$i"
+    }
+    let nf = jolt.vm.value.JVal.not_found()
+    let changed = jolt.vm.ops.map_entries_raw(tv.heap, after)
+    assert changed.len() == 300 && changed[257].0.word == entries[257].0.word
+    let k257 = jolt.vm.heap.alloc_string(mut tv.heap, collision_name(257))
+    let k299 = jolt.vm.heap.alloc_string(mut tv.heap, collision_name(299))
+    let k300 = jolt.vm.heap.alloc_string(mut tv.heap, collision_name(300))
+    assert jolt.vm.ops.map_get(tv.heap, after, k257, nf) == jolt.vm.value.JVal.fixnum(2)
+    assert jolt.vm.ops.map_get(tv.heap, after, k300, nf) == jolt.vm.value.JVal.fixnum(3)
+    assert jolt.vm.ops.map_get(tv.heap, after, k299, nf) == nf
+}
+
 test "jolt_vm_image_hamt_slab_roundtrip_after_gc" {
     let vm = jolt.vm.eval.Vm.new()
     let nil_v = jolt.vm.value.JVal.nil()
@@ -1334,7 +1396,7 @@ test "jolt_vm_image_hamt_slab_roundtrip_after_gc" {
     for i in 0..tv.heap.hamt_nodes.len() {
         if tv.heap.hamt_nodes[i].alive {
             if tv.heap.hamt_nodes[i].kind is .Bitmap { bitmap, off, len } {
-                assert len >= 1u8 && len <= 32u8
+                assert len >= 1u32 && len <= 32u32
                 assert len.to_u64() == std.u32.popcount(bitmap).to_u64()
                 assert off.to_u64() + len.to_u64() * 2u64 <= tv.heap.hamt_entry_slab.len()
                 live_entries += len.to_u64()

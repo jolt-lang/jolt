@@ -94,7 +94,7 @@ priv fn step_pair(op: Op, mut acc: i64, k: jolt.vm.value.JVal, v: jolt.vm.value.
 priv fn fold_hamt(heap: jolt.vm.heap.Heap, node_id: u32, op: Op, mut acc: i64) -> bool {
     if node_id == jolt.vm.value.NO_ID { return true }
     match heap.hamt_nodes[node_id.to_u64()].kind {
-        .Bitmap { off, len, .. } => {
+        .Bitmap { off, len, .. } | .Collision { off, len, .. } => {
             for i in 0..len.to_u64() {
                 let slot = off.to_u64() + 2 * i
                 let k = heap.hamt_entry_slab.get(slot)
@@ -104,11 +104,6 @@ priv fn fold_hamt(heap: jolt.vm.heap.Heap, node_id: u32, op: Op, mut acc: i64) -
                 } else if !step_pair(op, mut acc, jolt.vm.value.JVal { word: k }, jolt.vm.value.JVal { word: v }) {
                     return false
                 }
-            }
-        }
-        .Collision { keys, vals, .. } => {
-            for i in 0..keys.len() {
-                if !step_pair(op, mut acc, keys[i], vals[i]) { return false }
             }
         }
         .Free => return false
