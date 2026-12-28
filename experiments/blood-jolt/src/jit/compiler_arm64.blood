@@ -3491,6 +3491,24 @@ priv fn t2_arm64_ldp_x_off(mut a: jolt.jit.arm64_asm.AsmBuf, rt1: u8, rt2: u8, b
     a.emit_u32(word)
 }
 
+// For an ordinary closure with exactly one fixed arity, the entry PC,
+// register count and argument count share the word adjacent to its address.
+// Only accept the precise plain flags so special entries and uninstalled
+// prototypes still use the normal checks in both call stubs.
+priv fn try_plain_callee(mut a: jolt.jit.arm64_asm.AsmBuf, have_callee: u64, miss: u64) {
+    let other = a.new_label()
+    a.cmp_imm(jolt.jit.arm64_asm.X11, (SP_PT_FLAG_VALID | SP_PT_FLAG_HAS_ARITY0).to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, other)
+    t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X12, 0)
+    a.ubfx(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X14, 0, 16)
+    a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X2)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss)
+    a.ubfx(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, 16, 16)
+    a.lsr_imm(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X14, 32)
+    let _ = a.b_label(have_callee)
+    a.bind_label(other)
+}
+
 // Called only after an exact slot-0 arity match. A leaf may clobber
 // X0 and X9..X17 except X12. On a miss it returns zero with X1..X8
 // undisturbed so normal frame setup can still run. A fixnum is never zero
@@ -3584,6 +3602,7 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, miss_lbl)
     a.add_reg_lsl(jolt.jit.arm64_asm.X12, jolt.jit.arm64_asm.REG_PROTO_TBL, jolt.jit.arm64_asm.X4, 6)
     a.ldr_x_imm(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X12, 32)
+    try_plain_callee(mut a, have_callee, miss_lbl)
     a.ubfx(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, 0, 1)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X9, miss_lbl)
 
@@ -3923,6 +3942,7 @@ pub fn emit_sparkplug_tail_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, miss_lbl)
     a.add_reg_lsl(jolt.jit.arm64_asm.X12, jolt.jit.arm64_asm.REG_PROTO_TBL, jolt.jit.arm64_asm.X4, 6)
     a.ldr_x_imm(jolt.jit.arm64_asm.X11, jolt.jit.arm64_asm.X12, 32)
+    try_plain_callee(mut a, have_callee, miss_lbl)
     a.ubfx(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X11, 0, 1)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X9, miss_lbl)
 
@@ -5325,7 +5345,10 @@ pub fn compile_sparkplug_arm64_full(
             }
         }
         let eidx = plan.pc_to_insn[ar.entry_pc.to_u64()].to_u64()
-        let _ = a.b_label(insn_labels[eidx])
+        // The final header can fall straight into the first instruction.
+        if ai + 1u64 != plan.arities.len() || eidx != 0u64 {
+            let _ = a.b_label(insn_labels[eidx])
+        }
         fresh_arity_entries.push((ar.param_count, ar.is_variadic, ar.entry_pc, entry_off))
     }
     for si in 0..synth_zero_rest.len() {
