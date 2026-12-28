@@ -344,8 +344,8 @@
 (defn- elem-rng [node]
   (when (= :long (:type node))
     (case (subvec (:type (:arr node)) 0 2) [:ref :long] fixnum [:ref :byte] [-128 127]
-          ;; a GPU buffer's int32 (jolt.gpu); its int64 is any long
-          [:ref :int] [imin imax] full)))
+          ;; a GPU buffer's int8 and int32 (jolt.gpu); its int64 is any long
+          [:ref :int8] [-128 127] [:ref :int] [imin imax] full)))
 
 ;; --- the walk -----------------------------------------------------------------
 

@@ -32,6 +32,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a triangle, with `trf` and `ptrf` for the LU and Cholesky factors, `trs` to solve
   with them, `det`, and `tri` for the inverse. All take buffers or plain vectors.
   On an M1 Max `sv` solves 1000 equations in 0.42 s, and in 7 s on plain vectors.
+- **`jolt.gpu` scans**: `(gpu/scan! + 0 [^longs xs] [i (alength xs)] (aget xs i) out)`
+  sets each element of `out` to the sum of those before it, and `:inclusive true`
+  takes the element itself in. `+` can be any associative function of two longs or
+  two floats, a `defnative` helper included, so a state machine of up to 16 states
+  runs over a text in parallel. `associates?` tries a function on examples.
+- **`gpu/keep-indices!`** packs the indexes that pass a test together, in order, and
+  answers how many there are. Both hold to the rules kernels do: each iteration
+  writes only cells its index gives it, and every index is checked.
+- **Byte buffers in `jolt.gpu`**: `(gpu/buffer :byte (.getBytes s))`, and `^bytes` in
+  a kernel. A Vulkan device needs `storageBuffer8BitAccess` for kernels with one, and
+  runs the others without it. `bench/gpu_json.clj` uses all three to find the
+  structural characters of a JSON text and how deep each is.
 
 ### Changed
 
@@ -39,9 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
   memory the CPU caches. Kernels run at the same speed.
-- C exit handlers, a native library's `atexit` functions, no longer run when a jolt
-  process ends. They free state that a thread still running may be using. C stdio is
-  still flushed, and shutdown hooks run as before.
 
 - Throwing an exception and catching it in a caller takes about half the time it
   did. So do `clojure.string/replace` and `split` on a run of a character class, by a
@@ -65,6 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `jolt.gpu` kernel that stores an element of one `^ints` buffer in another no
+  longer raises "Value out of range for int" on Mesa's software Vulkan driver with
+  LLVM 15, which got the check wrong.
 - A deftype that declares `toString`, `hashCode` or `equals` only with other
   arguments than `java.lang.Object`'s keeps Object's own. `str`, `hash` and `=` threw
   ArityException.
@@ -131,9 +143,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `riscv64` or `loongarch64` say. It was Chez's machine tag, and LoongArch was taken
   for x86-64, in `os.arch` and everywhere else the runtime asks.
 - A program that ended while another thread was inside OpenSSL could die with SIGSEGV
-  instead of its own status.
-- `System/exit` off the main thread, `Runtime.halt` and a signal's exit flush C stdio.
-  What a native library had written with `printf` was lost there.
+  instead of its own status. jolt's threads are stopped before the C exit handlers run,
+  as the JVM's are. A thread that is busy in a native call has 0.3 s to finish it, so an
+  exit can take that much longer.
+- `System/exit` off the main thread, `Runtime.halt` and a signal's exit run the C exit
+  handlers, a native library's `atexit` functions, and flush C stdio, as the JVM does.
+  The library's cleanup was skipped there, and what it had written with `printf` lost.
+- A garbage collection, which every thread has to stop for, waited for a thread to make
+  up to 1000 more native calls first. With a thread that made 1 ms calls the longest
+  pause was 339 ms, and is 2 ms.
 - `defmulti` puts its docstring and attr-map on the var, so `(:doc (meta #'m))` and
   `doc` answer them. Both were dropped. An unknown option, or a single stray one, is
   refused as on the JVM instead of being ignored.

@@ -39,7 +39,7 @@
 (def ^:dynamic *strides* nil)   ; array binding id -> [u32 atom per dimension]
 
 ;; failure codes: jolt.native.rt's where the failure is a region's
-(def codes {:oob 1 :overflow 2 :div-zero 3 :long-range 5 :mod-zero 9 :int-range 20})
+(def codes {:oob 1 :overflow 2 :div-zero 3 :long-range 5 :mod-zero 9 :int-range 20 :byte-range 21})
 
 (defn- stmt! [s] (swap! *code* conj s) nil)
 (defmacro ^:private block [& body]
@@ -87,10 +87,16 @@
 (defn- either [a b] (def! :bool :or a b))
 (defn- select [t c a b] (def! t :select c a b))
 
+(defn- within?
+  "Whether lo <= a <= hi, by one unsigned comparison: below lo, a - lo wraps to a
+  huge one. Mesa's software driver on LLVM 15 answers false to an int read from a
+  buffer being at most Integer/MAX_VALUE."
+  [a lo hi]
+  (def! :bool :not (def! :bool :uge (def! :i64 :isub a (i64 lo)) (i64 (inc (- hi lo))))))
 (defn- small?
   "Whether a fits 32 bits, where a product cannot overflow."
   [a]
-  (both (def! :bool :ige a (i64 ranges/imin)) (def! :bool :ile a (i64 ranges/imax))))
+  (within? a ranges/imin ranges/imax))
 
 (defn- check-product!
   "Raise on overflow of a * b. Never by dividing the product back: LLVM turns
@@ -385,8 +391,10 @@
                 v (value (:val node) env)
                 v (if (= :double (:type node)) (as-f32 v) v)
                 [arr i] (index! node idx)]
-            (when (= :int (second (*arrays* (:binding (:arr node)))))
-              (fail-if! (def! :bool :not (small? v)) :int-range v zero))
+            (case (second (*arrays* (:binding (:arr node))))
+              :int (fail-if! (def! :bool :not (small? v)) :int-range v zero)
+              :int8 (fail-if! (def! :bool :not (within? v -128 127)) :byte-range v zero)
+              nil)
             (stmt! [:store arr i v])
             v)))
 

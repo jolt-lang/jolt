@@ -16,8 +16,8 @@
 
   BUFFERS. A kernel's arrays are buffers, memory the CPU and the GPU both see,
   so passing one to a kernel copies nothing: (buffer :float n) is zeroed,
-  (buffer :float coll) filled. The kinds are :float (32 bits), :int (32) and
-  :long (64). read, read-into! and write! copy to and from Jolt arrays. A
+  (buffer :float coll) filled. The kinds are :float (32 bits), :byte (8), :int (32)
+  and :long (64). read, read-into! and write! copy to and from Jolt arrays. A
   buffer is freed by close (it is Closeable); nothing frees one that is dropped.
 
   MATRICES. A buffer has a shape, kept row by row: (buffer :float [[1 2] [3 4]])
@@ -48,7 +48,7 @@
   the iterations in any order and at the same time, and answers nil when all are
   done. Two and three dimensions are [y h x w] and [z d y h x w]. params names the
   locals the body reads, each hinted ^long, ^float (or ^double), ^boolean, or
-  the buffers ^floats, ^ints, ^longs. An extent is long arithmetic over them.
+  the buffers ^floats, ^bytes, ^ints, ^longs. An extent is long arithmetic over them.
   The body is the region subset, helpers written with jolt.native/defnative
   included, except that it creates no arrays, calls no C and does not recurse. A
   kernel takes at most 30 buffers.
@@ -64,7 +64,7 @@
     compile error, and passing one buffer, or two views that share a cell, both
     as a written parameter and as another raises.
   - An index out of bounds, long overflow, division by zero or a store that does
-    not fit an int raises what a native region raises. Checks the range analysis
+    not fit an int or a byte raises what a native region raises. Checks the range analysis
     can prove needless are left out; what depends on the arguments is checked
     once before the dispatch, and a call that fails it runs a fully checked
     copy. When several iterations fail, any one of them is reported, and the
@@ -74,7 +74,10 @@
   FLOATS are 32 bits wide in a kernel, whatever the hint: a double parameter or
   literal is rounded. + - * / and Math/sqrt round as float arithmetic does on the
   CPU, near enough (a device may flush subnormals to zero); sin, cos, exp, log
-  and pow are the device's own, less exact than the CPU's. Longs are longs.
+  and pow are the device's own, less exact than the CPU's. Longs are longs, and so
+  is what is read from an int or a byte buffer. Bytes are signed, as Java's are:
+  compare (bit-and b 0xff) with a character above 127. A Vulkan device without
+  storageBuffer8BitAccess runs every kernel but those with a ^bytes parameter.
 
   COST. A dispatch that waits takes 0.1 to 0.3 ms before any arithmetic, nearly
   all of it the device waking up. Give each a lot of work, or put many in one
@@ -85,6 +88,25 @@
   fold reduces an expression over a range to one number:
 
       (gpu/fold + [^floats xs] [i (alength xs)] (* (aget xs i) (aget xs i)))
+
+  scan! is for work where each element depends on all those before it: running
+  totals, or the state of a state machine at each byte of a text. It is reduce
+  with every step kept, for a function that is associative, (f (f a b) c) = (f a
+  (f b c)), which lets the device begin in many places at once. Nothing can check
+  that of a function; associates? tries it on examples.
+
+      (gpu/scan! + 0 [^longs xs] [i (alength xs)] (aget xs i) sums)
+
+  A state machine of up to 16 states fits: turn each element into the function
+  from the state before it to the state after, as a table of 4 bits a state in one
+  long. Composing two tables is associative (bench/gpu_json.clj does it).
+
+  keep-indices! packs the indexes that pass a test together and answers how many
+  there are. A kernel over that many then does what is to be done at each:
+
+      (let [n (gpu/keep-indices! [^longs xs] [i (alength xs)] (pos? (aget xs i)) at)]
+        (gpu/kernel [^longs xs ^ints at ^longs out ^long n] [k n]
+          (aset out k (aget xs (aget at k)))))
 
   (device) says what runs the kernels, (available?) whether anything can.
   JOLT_GPU=metal or vulkan picks the backend, JOLT_GPU_DEVICE a Vulkan device by
@@ -116,6 +138,8 @@
 ;;             with a fast copy of each piece in turn of the bytes starting from
 ;;             byte from of alloc, or answers false when it cannot. A view's alloc
 ;;             has where it starts in the whole buffer's memory under :offset
+;;   :lacks-bytes what the device would need to run a kernel with a byte buffer, where
+;;             it cannot
 
 (def ^:private the-device
   (delay
@@ -140,8 +164,12 @@
 
 ;; --- buffers --------------------------------------------------------------------------
 
-(def ^:private widths {:float 4 :int 4 :long 8})
-(def ^:private ctypes {:float :float :int :int32 :long :int64})
+(def ^:private widths {:float 4 :byte 1 :int 4 :long 8})
+(def ^:private ctypes {:float :float :byte :int8 :int :int32 :long :int64})
+(defn- array-of
+  "A Jolt array for elements of this kind: of a length, or holding a collection's."
+  [kind n-or-xs]
+  (case kind :float (float-array n-or-xs) :byte (byte-array n-or-xs) :int (int-array n-or-xs) :long (long-array n-or-xs)))
 
 (declare flush!)
 
@@ -368,12 +396,13 @@
 
 (defn- allocate [kind shape]
   (when-not (widths kind)
-    (throw (IllegalArgumentException. (str "jolt.gpu: a buffer is :float, :int or :long, got " (pr-str kind)))))
+    (throw (IllegalArgumentException. (str "jolt.gpu: a buffer is :float, :byte, :int or :long, got " (pr-str kind)))))
   (let [n (reduce *' shape)
         _ (when-not (every? #(<= 0 % Integer/MAX_VALUE) (conj shape n))
             (throw (IllegalArgumentException. (str "jolt.gpu: a buffer's length is 0 to Integer/MAX_VALUE, got " (str/join "x" shape)))))
-        bytes (* (widths kind) (max 1 n))
-        ;; a driver may refuse an empty buffer; the length says it is one
+        ;; whole longs, which is how buffer zeroes it. A driver may refuse an
+        ;; empty buffer; the length says it is one
+        bytes (* 8 (quot (+ 7 (* (widths kind) (max 1 n))) 8))
         a (or ((:alloc @the-device) bytes)
               (throw (OutOfMemoryError. (str "jolt.gpu: no memory for a buffer of " bytes " bytes"))))]
     (Buffer. kind shape (row-major shape) n a (atom {:uses 0 :closed false}) false)))
@@ -402,9 +431,10 @@
             (throw (IllegalArgumentException. (str "jolt.gpu: a matrix of " (str/join "x" dims) " does not fit a buffer of "
                                                    (str/join "x" (shape b))))))
         arr (cond (and (= kind :float) (or (instance? (Class/forName "[F") xs) (instance? (Class/forName "[D") xs))) xs
+                  (and (= kind :byte) (instance? (Class/forName "[B") xs)) xs
                   (and (= kind :int) (instance? (Class/forName "[I") xs)) xs
                   (and (= kind :long) (instance? (Class/forName "[J") xs)) xs
-                  :else (case kind :float (float-array xs) :int (int-array xs) :long (long-array xs)))]
+                  :else (array-of kind xs))]
     (when (< (.-length b) (count arr))
       (throw (IllegalArgumentException. (str "jolt.gpu: " (count arr) " elements do not fit a buffer of " (.-length b)))))
     (using b (fn [p]
@@ -443,12 +473,12 @@
   (copy-out! b arr))
 
 (defn read
-  "A fresh float-array, int-array or long-array with buffer b's elements. Inside a
+  "A fresh float-array, byte-array, int-array or long-array with buffer b's elements. Inside a
   batch, the kernels before it run first."
   [^Buffer b]
   (flush!)
   (if (or (:slow? (.-alloc b)) (not (contiguous? b)))
-    (copy-out! b (case (.-kind b) :float (float-array (.-length b)) :int (int-array (.-length b)) :long (long-array (.-length b))))
+    (copy-out! b (array-of (.-kind b) (.-length b)))
     (using b (fn [p] (ffi/read-array p (ctypes (.-kind b)) (.-length b))))))
 
 (defn ->vec
@@ -461,7 +491,7 @@
       (if-not (next dims) xs (recur (chunks xs (reduce * (pop dims)) (peek dims)) (pop dims))))))
 
 (defn buffer
-  "A buffer of kind :float, :int or :long: of n zeroes, or of these extents
+  "A buffer of kind :float, :byte, :int or :long: of n zeroes, or of these extents
   (:float 2 3), or holding an array's or collection's elements, whose nesting
   gives it its shape. Close it when done."
   [kind n-or-data & more]
@@ -474,16 +504,12 @@
     (try
       (if n?
         (using b (fn [p]
-                   (let [z (long-array (min 8192 (inc (quot (* (widths kind) data) 8))))
-                         bytes (* (widths kind) data)]
-                     (loop [off 0]
-                       (when (< off bytes)
-                         (let [k (min (* 8 (count z)) (- bytes off))]
-                           ;; whole longs, then a last 32-bit element
-                           (if (= 4 k)
-                             (ffi/write p :int32 0 off)
-                             (ffi/write-array p :int64 z off 0 (quot k 8)))
-                           (recur (+ off (if (= 4 k) 4 (* 8 (quot k 8)))))))))))
+                   (let [longs (quot (+ 7 (* (widths kind) data)) 8) z (long-array (min 8192 longs))]
+                     (loop [at 0]
+                       (when (< at longs)
+                         (let [k (min (count z) (- longs at))]
+                           (ffi/write-array p :int64 z (* 8 at) 0 k)
+                           (recur (+ at k))))))))
         (fill-from! b data))
       b
       (catch Throwable t (.close ^java.io.Closeable b) (throw t)))))
@@ -510,6 +536,9 @@
   [kernel variant]
   (let [k [(:id kernel) variant]
         {:keys [msl] :as code} (variant kernel)
+        _ (when-let [feature (and (some #{:byte} (:kinds kernel)) (:lacks-bytes @the-device))]
+            (throw (UnsupportedOperationException.
+                    (str "jolt.gpu: this kernel has a byte buffer, and " (:name @the-device) " lacks " feature))))
         cached (fn [] (let [e (@pipelines k)] (when (and e (= msl (:msl e))) (:pipeline e))))]
     (or (cached)
         (locking pipeline-lock
@@ -562,8 +591,9 @@
       (let [code (ffi/read ptr :uint32 (+ offset 4))
             a (ffi/read ptr :int64 (+ offset 8))
             b (ffi/read ptr :int64 (+ offset 16))]
-        (if (= 20 code)
-          (throw (IllegalArgumentException. (str "Value out of range for int: " a)))
+        (case (int code)
+          20 (throw (IllegalArgumentException. (str "Value out of range for int: " a)))
+          21 (throw (IllegalArgumentException. (str "Value out of range for byte: " a)))
           (rt/raise! code a b (when (= 5 code) (double (Float/intBitsToFloat (unchecked-int a))))))))))
 
 (defn- run-items! [items]
@@ -761,11 +791,18 @@
   (let [code (lower/lower ck fast?)]
     {:msl (msl/emit code) :spirv (spirv/words->hex (spirv/emit code))}))
 
-(defn- kinds [ck]
-  (mapv (fn [{:keys [type]}]
+(defn- signature
+  "What bind-args wants to know of a checked kernel's parameters."
+  [ck]
+  {:names (mapv (comp str :name) (:params ck))
+   :kinds
+   (mapv (fn [{:keys [type]}]
           (case type :long :i64 :double :f32 :bool :bool
-                ({:float :float :int :int :int64 :long} (ast/elem-type type))))
-        (:params ck)))
+                ({:float :float :int8 :byte :int :int :int64 :long} (ast/elem-type type))))
+         (:params ck))
+   :nargs (:nargs ck)
+   :shapes (:shapes ck)
+   :writes (vec (:writes ck))})
 
 (defn compile-kernel
   "Check and compile a kernel given as data: what the kernel macro embeds in the
@@ -775,25 +812,21 @@
    (let [ck (check/check-kernel params ranges body form)
          fast (compiled ck true)
          checked (compiled ck false)]
-     {:id (str (hash (:msl fast)) "/" (hash (:msl checked)) "/" (count (:msl fast)))
-      :names (mapv (comp str :name) (:params ck))
-      :kinds (kinds ck)
-      :nargs (:nargs ck)
-      :shapes (:shapes ck)
-      :extents (mapv :code (:dims ck))
-      :writes (vec (:writes ck))
-      :guard (:guard ck)
-      :layout (lower/block-layout (:params ck) (count (:dims ck)))
-      :fast fast
-      ;; nil when no check was left out
-      :checked (when (not= fast checked) checked)})))
+     (assoc (signature ck)
+            :id (str (hash (:msl fast)) "/" (hash (:msl checked)) "/" (count (:msl fast)))
+            :extents (mapv :code (:dims ck))
+            :guard (:guard ck)
+            :layout (lower/block-layout (:params ck) (count (:dims ck)))
+            :fast fast
+            ;; nil when no check was left out
+            :checked (when (not= fast checked) checked)))))
 
 (defn- plain [params] (mapv #(with-meta (if (vector? %) (first %) %) nil) params))
 
 (defmacro kernel
   "Run body on the GPU for every index of ranges: [i n], [y h x w] or
   [z d y h x w]. params names the locals it reads, each hinted ^long ^float
-  ^boolean ^floats ^ints or ^longs, a buffer with a shape as ^floats [a n k].
+  ^boolean ^floats ^bytes ^ints or ^longs, a buffer with a shape as ^floats [a n k].
   Answers nil when every iteration is done (or
   at once inside a batch). See the namespace's documentation."
   [params ranges & body]
@@ -844,6 +877,25 @@
         (#{:p :len} (first code)) (update code 1 + k)
         :else (into [(first code)] (map #(shift-params % k)) (rest code))))
 
+(defn- hinted [form tag] (with-meta form {:tag tag}))
+(defn- bounded
+  "A long parameter the caller passes in lo..Integer/MAX_VALUE, so that no chunk's
+  bounds can overflow."
+  [sym lo]
+  (with-meta sym {:tag 'long :jolt.gpu/range [lo Integer/MAX_VALUE]}))
+
+(defn- read-only
+  "[type signature] of an expression over ranges, [i n], that may only read its
+  buffers, with the extent's code in the signature under :extent."
+  [what params ranges expr types must form]
+  (when-not (and (vector? ranges) (= 2 (count ranges)))
+    (ast/fail form (str "gpu/" what " takes one index range, [i n]")))
+  (let [probe (check/check-kernel params ranges [expr] form)
+        t (:type (:body probe))]
+    (when-not (types t) (ast/fail form (str "gpu/" what "'s " must)))
+    (when (seq (:writes probe)) (ast/fail form (str "gpu/" what "'s expression may only read its buffers")))
+    [t (assoc (signature probe) :extent (:code (first (:dims probe))))]))
+
 (defmacro fold
   "Reduce expr over every index of [i n] with op, one of + * max min, on the GPU:
   what (reduce op (map (fn [i] expr) (range n))) answers, a long or a double.
@@ -855,21 +907,12 @@
   (binding [ast/*line* (:line (meta &form))]
     (let [op' (if (= "clojure.core" (namespace op)) (symbol (name op)) op)
           f (or (folds op') (ast/fail &form (str "gpu/fold takes one of + * max min, got " op)))
-          _ (when-not (and (vector? ranges) (= 2 (count ranges)))
-              (ast/fail &form "gpu/fold takes one index range, [i n]"))
-          probe (check/check-kernel params ranges [expr] &form)
-          t (:type (:body probe))
-          _ (when-not (#{:long :double} t) (ast/fail &form "gpu/fold's expression must be a number"))
-          _ (when (seq (:writes probe)) (ast/fail &form "gpu/fold's expression may only read its buffers"))
-          extent (shift-params (:code (first (:dims probe))) 3)
+          [t sig] (read-only "fold" params ranges expr #{:long :double} "expression must be a number" &form)
+          extent (shift-params (:extent sig) 3)
           i (first ranges)
           [n size out c acc end] (map gensym ["n" "size" "out" "chunk" "acc" "end"])
-          hinted (fn [s tag] (with-meta s {:tag tag}))
-          ;; __fold passes both in 1..Integer/MAX_VALUE, so no chunk's bounds
-          ;; can overflow
-          sized (fn [s] (with-meta s {:tag 'long :jolt.gpu/range [1 Integer/MAX_VALUE]}))
           k (compile-kernel
-             (into [(sized n) (sized size) (hinted out (if (= t :long) 'longs 'floats))] params)
+             (into [(bounded n 1) (bounded size 1) (hinted out (if (= t :long) 'longs 'floats))] params)
              [c (list 'clojure.core/alength out)]
              [(list 'clojure.core/aset out c
                     (list 'clojure.core/let [end (list 'clojure.core/* (list 'clojure.core/inc c) size)]
@@ -881,3 +924,226 @@
                                       acc))))]
              &form)]
       `(__fold '~op' '~extent '~k ~(plain params)))))
+
+;; --- scans and packing --------------------------------------------------------------------------
+;; The range is cut into chunks, and what depends on earlier chunks goes through one
+;; short array with an element per chunk. No write here is excused from
+;; jolt.gpu.check's rules, which two iterations writing to places only the data
+;; decides would need: a chunk writes to a row of a matrix, the one its index has to
+;; itself, and what is packed is fetched by the cell it goes to.
+;; (test/native/proofs/gpu-scan.smt2)
+
+;; the most chunks: one iteration goes through their partial results alone
+(def ^:private scan-chunks 2048)
+
+(defn- chunk-width [n] (max 64 (quot (+ n scan-chunks -1) scan-chunks)))
+(defn- chunk-count [n w] (quot (+ n w -1) w))
+
+(defn- in-rows
+  "The m * w elements of flat buffer b from element `from`, as m rows of w: a view."
+  [^Buffer b from m w]
+  (let [stride (first (.-strides b))]
+    (view b [m w] [(* w stride) stride] (* stride from))))
+
+(defn- output!
+  "out as a flat buffer, when it is one of these kinds."
+  [what kinds out]
+  (when-not (and (buffer? out) (some #{(.-kind ^Buffer out)} kinds))
+    (throw (IllegalArgumentException.
+            (str "jolt.gpu: " what " writes to a " (str/join " or " kinds) " buffer, got "
+                 (if (or (nil? out) (buffer? out)) (pr-str out) (class out))))))
+  (if (= 1 (count (shape out))) out (reshape out (length out))))
+
+(defn- room! [what n out]
+  (when (< (length out) n)
+    (throw (IllegalArgumentException. (str "jolt.gpu: " what " has " n " elements to write, and out holds " (length out))))))
+
+(defn- reading
+  "f's answer, given what an expression's kernels take: how many indexes there
+  are, its arguments with vectors made buffers, and with-temps' function."
+  [sig args f]
+  (with-temps
+    (fn [temp!]
+      (let [bound (bind-args sig 0 args temp!)
+            n (max 0 (eval-extent (:extent sig) bound))]
+        (when (> n Integer/MAX_VALUE)
+          (throw (IllegalArgumentException. (str "jolt.gpu: an extent is at most Integer/MAX_VALUE, got " n))))
+        (f n (subvec bound 0 (count args)) temp!)))))
+
+(defn __scan!
+  "Run a scan's kernels (what the scan! macro calls): each chunk but the last into
+  a partial result, those into what each chunk starts from, and every chunk again
+  from there."
+  [{:keys [sig reduce-chunks scan-parts write-chunks]} init args out]
+  (reading sig args
+    (fn [n args temp!]
+      (let [kind (first (:kinds scan-parts))
+            out (output! "scan!" [(nth (:kinds write-chunks) 3)] out)]
+        (when-not (if (= :long kind) (integer? init) (number? init))
+          (throw (IllegalArgumentException. (str "jolt.gpu: scan! over " (name kind) "s cannot start from " (pr-str init)))))
+        (room! "scan!" n out)
+        (when (pos? n)
+          (let [w (chunk-width n) chunks (chunk-count n w) full (quot n w)
+                send! (fn [kernel & given] (dispatch! kernel (bind-args kernel 0 (vec given) temp!)))
+                ;; what a chunk that failed leaves unwritten is init, which f takes
+                filled (fn [k] (temp! (buffer kind (vec (repeat k init)))))
+                from (filled chunks)
+                write! (fn [chunk m w at]
+                         (apply send! write-chunks n at (rows from chunk (+ chunk m)) (in-rows out at m w) args))]
+            (batch
+             (when (< 1 chunks)
+               (let [parts (filled (dec chunks))]
+                 (apply send! reduce-chunks n w parts args)
+                 (send! scan-parts parts (in-rows from 0 1 chunks) init)))
+             (when (pos? full) (write! 0 full w 0))
+             ;; what does not fill a row is a matrix of one shorter row
+             (when (< full chunks) (write! full 1 (- n (* full w)) (* full w))))))
+        nil))))
+
+(defmacro scan!
+  "Set out's element i, for every index of [i n], to what f makes of init and expr
+  at the indexes before i, in order: what (reductions f init xs) begins with, xs
+  being (map (fn [i] expr) (range n)). With :inclusive true, expr at i is taken in
+  too. Answers nil, at once inside a batch.
+
+      (gpu/scan! + 0 [^bytes b] [i (alength b)] (if (= 34 (aget b i)) 1 0) ^ints quotes)
+
+  params are a kernel's; expr may only read, and is a long or a float. f names a
+  function a kernel can call, of two longs or two floats: + * max min bit-xor, or
+  a helper written with defnative. It must be associative, which is not checked
+  (see associates?); it need not be commutative. A float + is only nearly so, and
+  the last digits can differ from those of reductions.
+
+  out is a :long or :float buffer, whichever expr is. Hint it ^ints or ^bytes to
+  store longs there; one that does not fit raises. It holds n elements or more,
+  and may not share memory with a buffer expr reads. Without :inclusive, expr is
+  not run for the last index, so [i (inc (alength xs))] puts the total after the
+  sums. Long + and * raise when a partial result overflows, which can be one
+  reductions does not reach. When a scan raises, out can hold anything."
+  [f init params ranges expr out & options]
+  (binding [ast/*line* (:line (meta &form))]
+    (let [inclusive? (case (vec options) ([] [:inclusive false]) false [:inclusive true] true
+                           (ast/fail &form "gpu/scan!'s one option is :inclusive true"))
+          [t sig] (read-only "scan!" params ranges expr #{:long :double} "expression must be a number" &form)
+          [number array] (if (= t :long) '[long longs] '[float floats])
+          tag (or (:tag (meta out)) array)
+          _ (when-not (contains? (if (= t :long) '#{longs ints bytes} '#{floats}) tag)
+              (ast/fail &form (str "gpu/scan! cannot store " (name number) "s in a buffer hinted ^" tag)))
+          [n w parts from start c end j l m acc a b o z begin] (map gensym '[n w parts from start chunk end j l m acc a b out z init])
+          i (first ranges)
+          f-type (when (symbol? f)
+                   (:type (:body (check/check-kernel [(hinted a number) (hinted b number)] [z 1] [(list f a b)] &form))))
+          _ (when-not (= t f-type)
+              (ast/fail &form (str "gpu/scan! takes the name of a function that makes a " number " of two " number "s, got " (pr-str f))))
+          kernels
+          {:sig sig
+           :reduce-chunks
+           (compile-kernel
+            (into [(bounded n 1) (bounded w 1) (hinted parts array)] params)
+            [c `(alength ~parts)]
+            [`(let [~i (* ~c ~w) ~end (* (inc ~c) ~w)]
+                ;; always so; it is the test a bounds check can be dropped for,
+                ;; as it is in the loops
+                (when (< ~i ~n)
+                  (aset ~parts ~c (loop [~acc ~expr ~i (inc ~i)]
+                                    (if (and (< ~i ~n) (< ~i ~end))
+                                      (recur (~f ~acc ~expr) (inc ~i))
+                                      ~acc)))))]
+            &form)
+           :scan-parts
+           (compile-kernel
+            [(hinted [parts l] array) (hinted [from 1 m] array) (hinted begin number)]
+            [z 1]
+            [`(loop [~j 0 ~acc ~begin]
+                (when (< ~j ~l)
+                  (let [~acc (~f ~acc (aget ~parts ~j))]
+                    (aset ~from ~z (inc ~j) ~acc)
+                    (recur (inc ~j) ~acc))))]
+            &form)
+           :write-chunks
+           (assoc-in
+            (compile-kernel
+             (into [(bounded n 1) (bounded start 0) (hinted from array) (hinted [o m w] tag)] params)
+             [c m]
+             [`(loop [~j 0 ~i (+ ~start (* ~c ~w)) ~acc (aget ~from ~c)]
+                 (when (and (< ~i ~n) (< ~j ~w))
+                   ~(if inclusive?
+                      `(let [~acc (~f ~acc ~expr)]
+                         (aset ~o ~c ~j ~acc)
+                         (recur (inc ~j) (inc ~i) ~acc))
+                      `(do (aset ~o ~c ~j ~acc)
+                           (when (< (inc ~j) ~w)
+                             (recur (inc ~j) (inc ~i) (~f ~acc ~expr)))))))]
+             &form)
+            ;; what a refusal calls it
+            [:names 3] "out")}]
+      `(__scan! '~kernels ~init ~(plain params) ~(if (symbol? out) (with-meta out nil) out)))))
+
+(defn associates?
+  "Whether f answers the same however three of xs are grouped, tried on every three:
+  (f (f a b) c) = (f a (f b c)), which scan! needs of its function. A test with
+  telling xs, not a proof. A float + fails it over its last digits."
+  [f xs]
+  (every? true? (for [a xs b xs c xs] (= (f (f a b) c) (f a (f b c))))))
+
+(defmacro ^:private pack!
+  "Set each cell of out to what is found there: cell k is number k - starts[c] of
+  row c of found, c being the last chunk that starts at or before k. Every index
+  is checked, so starts and found that disagree raise."
+  [starts found out tag]
+  (let [[s f o m w total k c lo hi mid] (map gensym '[starts found out m w total k chunk lo hi mid])]
+    `(let [~s ~starts ~f ~found ~o ~out]
+       (kernel [~(hinted [s m] 'longs) ~(hinted [f m w] 'ints) ~(hinted [o total] tag)] [~k ~total]
+         (let [~c (loop [~lo 0 ~hi ~m]
+                    (if (< (inc ~lo) ~hi)
+                      (let [~mid (quot (+ ~lo ~hi) 2)]
+                        (if (<= (aget ~s ~mid) ~k) (recur ~mid ~hi) (recur ~lo ~mid)))
+                      ~lo))]
+           (aset ~o ~k (aget ~f ~c (- ~k (aget ~s ~c)))))))))
+
+(defn __keep-indices!
+  "Run keep-indices!'s kernels (what the macro calls): each chunk's indexes into
+  the front of a row of its own, and those one after another into out."
+  [sig find-kept args out]
+  (reading sig args
+    (fn [n args temp!]
+      (let [out (output! "keep-indices!" [:int :long] out)]
+        (if (zero? n)
+          0
+          (let [w (chunk-width n) chunks (chunk-count n w)
+                counts (temp! (buffer :long chunks))
+                found (temp! (allocate :int [chunks w]))]
+            (dispatch! find-kept (bind-args find-kept 0 (into [n counts found] args) temp!))
+            ;; the read runs what an enclosing batch collected, find-kept included
+            (let [starts (vec (reductions + 0 (read counts))) total (peek starts)]
+              (room! "keep-indices!" total out)
+              (when (pos? total)
+                (let [starts (temp! (buffer :long (pop starts))) out (rows out 0 total)]
+                  (if (= :int (.-kind ^Buffer out))
+                    (pack! starts found out ints)
+                    (pack! starts found out longs))))
+              total)))))))
+
+(defmacro keep-indices!
+  "Put the indexes of [i n] at which test is true at the start of out, in order,
+  and answer how many there are: what (keep-indexed (fn [i x] (when x i)) tests)
+  holds. params are a kernel's; test may only read, and runs once for each index.
+  out is an :int or a :long buffer. When it is too short to hold them this raises
+  and writes nothing. The answer takes a trip to the device, so inside a batch the
+  kernels before it run first."
+  [params ranges test out]
+  (binding [ast/*line* (:line (meta &form))]
+    (let [[_ sig] (read-only "keep-indices!" params ranges test #{:bool} "test must be true or false" &form)
+          [n counts found m w c end k] (map gensym '[n counts found m w chunk end k])
+          i (first ranges)
+          find-kept (compile-kernel
+                     (into [(bounded n 1) (hinted [counts m] 'longs) (hinted [found m w] 'ints)] params)
+                     [c m]
+                     [`(aset ~counts ~c
+                             (let [~end (* (inc ~c) ~w)]
+                               (loop [~i (* ~c ~w) ~k 0]
+                                 (if (and (< ~i ~n) (< ~i ~end))
+                                   (recur (inc ~i) (if ~test (do (aset ~found ~c ~k ~i) (inc ~k)) ~k))
+                                   ~k))))]
+                     &form)]
+      `(__keep-indices! '~sig '~find-kept ~(plain params) ~out))))
