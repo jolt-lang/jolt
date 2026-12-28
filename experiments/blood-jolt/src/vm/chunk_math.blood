@@ -1,0 +1,186 @@
+namespace jolt.vm.chunk_math
+
+// Verify small, straight-line integer callbacks once per chunk. Rename each
+// temporary on write, so moves disappear and literals and captures are read
+// once. Unrecognized instructions, handlers or values leave the whole chunk
+// to the VM, with no calls or other observable effects before that fallback.
+pub struct Program {
+    regs: [i64; 32]
+    ops: [u32; 32]
+    count: u64
+    result: u64
+}
+
+// Outside the fixnum range, hence unusable as a successful intermediate.
+pub const MISS: i64 = std.i64.MAX
+
+@overflow(wrap)
+priv fn arithmetic(op: u8, x: i64, y: i64) -> i64 {
+    let v = match op {
+        jolt.vm.bytecode.OP_ADD | jolt.vm.bytecode.OP_ADD_PROMOTE | jolt.vm.bytecode.OP_UNCHECKED_ADD => x + y
+        jolt.vm.bytecode.OP_SUB | jolt.vm.bytecode.OP_SUB_PROMOTE | jolt.vm.bytecode.OP_UNCHECKED_SUB => x - y
+        jolt.vm.bytecode.OP_MUL | jolt.vm.bytecode.OP_MUL_PROMOTE | jolt.vm.bytecode.OP_UNCHECKED_MUL => {
+            // Two signed 24-bit operands have an exact fixnum product.
+            if x < -8388608 || x > 8388607 || y < -8388608 || y > 8388607 { return MISS }
+            x * y
+        }
+        jolt.vm.bytecode.OP_QUOT => if y != 0 { x / y } else { MISS }
+        jolt.vm.bytecode.OP_REM => if y != 0 { x % y } else { MISS }
+        jolt.vm.bytecode.OP_MOD => {
+            if y == 0 { return MISS }
+            let r = x % y
+            if r != 0 && (r < 0) != (y < 0) { r + y } else { r }
+        }
+        jolt.vm.bytecode.OP_INC => x + 1
+        jolt.vm.bytecode.OP_DEC => x - 1
+        jolt.vm.bytecode.OP_NEG => -x
+        jolt.vm.bytecode.OP_BIT_NOT => ~x
+        jolt.vm.bytecode.OP_BIT_AND => x & y
+        jolt.vm.bytecode.OP_BIT_OR => x | y
+        jolt.vm.bytecode.OP_BIT_XOR => x ^ y
+        _ => MISS
+    }
+    if jolt.vm.value.fits_fixnum(v) { v } else { MISS }
+}
+
+pub fn run(mut p: Program, x: i64, y: i64) -> i64 {
+    p.regs[0] = x
+    p.regs[1] = y
+    for i in 0..p.count {
+        let word = p.ops[i]
+        let u = p.regs[jolt.vm.bytecode.dec_b(word).to_u64()]
+        let v = p.regs[jolt.vm.bytecode.dec_c(word).to_u64()]
+        let r = arithmetic(jolt.vm.bytecode.dec_op(word), u, v)
+        if r == MISS { return MISS }
+        p.regs[jolt.vm.bytecode.dec_a(word).to_u64()] = r
+    }
+    p.regs[p.result]
+}
+
+priv fn host_op(hid: u32) -> Option<u8> {
+    match hid {
+        jolt.vm.eval.HFN_CORE_ADD | jolt.vm.eval.HFN_CORE_ADD_PROMOTE => .Some(jolt.vm.bytecode.OP_ADD)
+        jolt.vm.eval.HFN_CORE_SUB | jolt.vm.eval.HFN_CORE_SUB_PROMOTE => .Some(jolt.vm.bytecode.OP_SUB)
+        jolt.vm.eval.HFN_CORE_MUL | jolt.vm.eval.HFN_CORE_MUL_PROMOTE => .Some(jolt.vm.bytecode.OP_MUL)
+        jolt.vm.eval.HFN_CORE_QUOT => .Some(jolt.vm.bytecode.OP_QUOT)
+        jolt.vm.eval.HFN_CORE_REM => .Some(jolt.vm.bytecode.OP_REM)
+        jolt.vm.eval.HFN_CORE_MOD => .Some(jolt.vm.bytecode.OP_MOD)
+        jolt.vm.eval.HFN_CORE_BIT_AND => .Some(jolt.vm.bytecode.OP_BIT_AND)
+        jolt.vm.eval.HFN_CORE_BIT_OR => .Some(jolt.vm.bytecode.OP_BIT_OR)
+        jolt.vm.eval.HFN_CORE_BIT_XOR => .Some(jolt.vm.bytecode.OP_BIT_XOR)
+        _ => .None
+    }
+}
+
+pub fn Program.new() -> Program {
+    Program { regs: [0i64; 32], ops: [0u32; 32], count: 0, result: 0 }
+}
+
+pub fn prepare(mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16) -> bool {
+    if arity != 1 && arity != 2 { return false }
+    if f.is_host_fn() && arity == 2 {
+        let .Some(op) = host_op(f.as_host_fn_id()) else { return false }
+        plan.ops[0] = jolt.vm.bytecode.enc_abc(op, 2, 0, 1)
+        plan.count = 1
+        plan.result = 2
+        return true
+    }
+    if !f.is_obj() { return false }
+    let u = f.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return false }
+    let .Closure { proto_id, upvalues, .. } = vm.heap.objs[u].obj else { return false }
+    if proto_id.to_u64() >= vm.protos.len() { return false }
+    let p = vm.protos[proto_id.to_u64()]
+    if p.arities.len() != 1 || p.arities[0].param_count != arity || p.arities[0].is_variadic
+        || !p.handlers.is_empty() || p.code.len() > 30 || p.max_regs > 32 { return false }
+
+    // Two argument slots, then at most one new slot per instruction.
+    // 255 marks an uninitialized source register and is never indexed.
+    let slots: [u8; 32] = [255; 32]
+    slots[0] = 0
+    if arity == 2 { slots[1] = 1 }
+    let next = 2u8
+    for pc in p.arities[0].entry_pc.to_u64()..p.code.len() {
+        let w = p.code[pc]
+        let op = jolt.vm.bytecode.dec_op(w)
+        let a = jolt.vm.bytecode.dec_a(w).to_u64()
+        let b = jolt.vm.bytecode.dec_b(w).to_u64()
+        let c = jolt.vm.bytecode.dec_c(w).to_u64()
+        let bx = jolt.vm.bytecode.dec_bx(w).to_u64()
+        if a >= 32 { return false }
+        if op == jolt.vm.bytecode.OP_RETURN {
+            if slots[a] == 255 { return false }
+            plan.result = slots[a].to_u64()
+            return true
+        }
+        if op == jolt.vm.bytecode.OP_MOVE {
+            if b >= 32 || slots[b] == 255 { return false }
+            slots[a] = slots[b]
+            continue
+        }
+        let value = match op {
+            jolt.vm.bytecode.OP_LOAD_FIXNUM => jolt.vm.value.JVal.fixnum(jolt.vm.bytecode.dec_sbx(w).to_i64())
+            jolt.vm.bytecode.OP_LOAD_CONST => {
+                if bx >= p.consts.len() { return false }
+                p.consts[bx]
+            }
+            jolt.vm.bytecode.OP_GET_UPVAL => {
+                if bx >= upvalues.len() { return false }
+                upvalues[bx]
+            }
+            jolt.vm.bytecode.OP_GET_VAR | jolt.vm.bytecode.OP_GET_VAR_IC => {
+                // Re-read the root for every batch. Only a single fiber and a
+                // never-bound, ordinary Var can have a stable root throughout.
+                if vm.active_fiber_count > 1 { return false }
+                let id = bx
+                if op == jolt.vm.bytecode.OP_GET_VAR_IC {
+                    if bx >= vm.ics.get_var.len() { return false }
+                    id = vm.ics.get_var[bx].var_id.to_u64()
+                }
+                if id >= vm.env.vars.len() || id == vm.env.ns_var_id.to_u64() { return false }
+                let cell = vm.env.vars[id]
+                if cell.ever_bound || cell.is_dynamic || !cell.is_bound { return false }
+                cell.root
+            }
+            _ => {
+                let unary = op == jolt.vm.bytecode.OP_INC || op == jolt.vm.bytecode.OP_DEC
+                    || op == jolt.vm.bytecode.OP_NEG || op == jolt.vm.bytecode.OP_BIT_NOT
+                if !unary && !((op >= jolt.vm.bytecode.OP_ADD && op <= jolt.vm.bytecode.OP_UNCHECKED_MUL && op != jolt.vm.bytecode.OP_DIV)
+                    || (op >= jolt.vm.bytecode.OP_BIT_AND && op <= jolt.vm.bytecode.OP_BIT_XOR)) { return false }
+                if b >= 32 || slots[b] == 255 || (!unary && (c >= 32 || slots[c] == 255)) { return false }
+                let rhs = if unary { 0u8 } else { slots[c] }
+                plan.ops[plan.count] = jolt.vm.bytecode.enc_abc(op, next, slots[b], rhs)
+                plan.count += 1
+                slots[a] = next
+                next += 1
+                continue
+            }
+        }
+        if !value.is_fixnum() { return false }
+        plan.regs[next.to_u64()] = value.as_fixnum()
+        slots[a] = next
+        next += 1
+    }
+    false
+}
+
+// No callbacks, allocations, reduction markers or traversal of the tail.
+pub fn try_reduce(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.value.JVal, coll: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    let miss = jolt.vm.value.JVal.nil()
+    if !init.is_fixnum() || !coll.is_obj() { return miss }
+    let u = coll.as_obj_id().to_u64()
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return miss }
+    let .ChunkedSeq { chunk, offset, .. } = vm.heap.objs[u].obj else { return miss }
+    let start = offset.to_u64()
+    if start >= chunk.len() || chunk.len() - start > 32 { return miss }
+    let plan = Program.new()
+    if !prepare(mut plan, vm, f, 2) { return miss }
+    let acc = init.as_fixnum()
+    for i in start..chunk.len() {
+        let item = chunk[i]
+        if !item.is_fixnum() { return miss }
+        acc = run(mut plan, acc, item.as_fixnum())
+        if acc == MISS { return miss }
+    }
+    jolt.vm.value.JVal.fixnum(acc)
+}

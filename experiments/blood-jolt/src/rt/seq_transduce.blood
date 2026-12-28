@@ -4171,6 +4171,16 @@ priv fn build_reduce_and_transduce(
 
     // cls == 5 -> chunked seq inner loop (ChunkedSeq / VecSeq), fallback to inline OP_FIRST/OP_REST
     let jr3_cls5 = pb_red.pc()
+    // Attempt exactly this chunk. A nil result leaves the reducer,
+    // accumulator and input in r0..r2 for the ordinary callback loop.
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 10, 0, 0)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 11, 1, 0)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 12, 2, 0)
+    pb_red.emit_call_host(9, jolt.vm.eval.HFN_ST_TRY_REDUCE_CHUNK, 3)
+    let jr3_not_pure = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 9)
+    pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 1, 9, 0)
+    let jr3_folded = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP, 0)
+    pb_red.patch_jump(jr3_not_pure, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 2u8, 0u8)
     pb_red.emit_call_host(3u16, h_chunked_seq_q, 1u8)
     let jr3_c5_unchunked = pb_red.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3u8)
@@ -4195,6 +4205,7 @@ priv fn build_reduce_and_transduce(
     pb_red.emit_abc(jolt.vm.bytecode.OP_INC, 8u8, 8u8, 0u8)
     pb_red.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jr3_ch_lp)
     pb_red.patch_jump(jr3_ch_done, pb_red.pc())
+    pb_red.patch_jump(jr3_folded, pb_red.pc())
     pb_red.emit_abc(jolt.vm.bytecode.OP_MOVE, 11u8, 2u8, 0u8)
     pb_red.emit_call_host(10u16, h_chunk_rest, 1u8)
     pb_red.emit_load_const(4u8, vm.heap.empty_list_val)

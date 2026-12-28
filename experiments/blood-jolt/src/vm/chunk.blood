@@ -18,8 +18,15 @@ priv fn unary(hid: u32, x: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     }
 }
 
-priv fn append(mut out: Vec<jolt.vm.value.JVal>, hid: u32, filter: bool, x: jolt.vm.value.JVal) -> bool {
-    let y = unary(hid, x)
+priv fn append(
+    mut out: Vec<jolt.vm.value.JVal>, hid: u32, mut plan: jolt.vm.chunk_math.Program, filter: bool, x: jolt.vm.value.JVal
+) -> bool {
+    let y = if hid == jolt.vm.value.NO_ID {
+        if !x.is_fixnum() { return false }
+        let r = jolt.vm.chunk_math.run(mut plan, x.as_fixnum(), 0)
+        if r == jolt.vm.chunk_math.MISS { return false }
+        jolt.vm.value.JVal.fixnum(r)
+    } else { unary(hid, x) }
     if y.is_nil() { return false }
     if !filter { out.push(y) }
     else if jolt.vm.value.is_truthy(y) { out.push(x) }
@@ -27,20 +34,24 @@ priv fn append(mut out: Vec<jolt.vm.value.JVal>, hid: u32, filter: bool, x: jolt
 }
 
 priv fn try_transform(
-    mut heap: jolt.vm.heap.Heap,
+    mut vm: jolt.vm.eval.Vm,
     f: jolt.vm.value.JVal, input: jolt.vm.value.JVal, filter: bool
 ) -> Option<Vec<jolt.vm.value.JVal>> {
-    if !f.is_host_fn() || !input.is_obj() { return .None }
-    let hid = f.as_host_fn_id()
+    if !input.is_obj() { return .None }
+    let hid = if f.is_host_fn() { f.as_host_fn_id() } else { jolt.vm.value.NO_ID }
+    let plan = jolt.vm.chunk_math.Program.new()
     match hid {
         jolt.vm.eval.HFN_CORE_INC | jolt.vm.eval.HFN_CORE_DEC
         | jolt.vm.eval.HFN_CORE_POS_Q | jolt.vm.eval.HFN_CORE_NEG_Q | jolt.vm.eval.HFN_CORE_ZERO_Q
         | jolt.vm.eval.HFN_CORE_EVEN_Q | jolt.vm.eval.HFN_CORE_ODD_Q => ()
+        jolt.vm.value.NO_ID => {
+            if !jolt.vm.chunk_math.prepare(mut plan, vm, f, 1) { return .None }
+        }
         _ => return .None
     }
     let u = input.as_obj_id().to_u64()
-    if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
-    match heap.objs[u].obj {
+    if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+    match vm.heap.objs[u].obj {
         .LongRange { cur, end, step, .. } => {
             // Match the regular LongRange loop's signed count and leave
             // any out-of-fixnum arithmetic to its normal numeric slow path.
@@ -49,10 +60,10 @@ priv fn try_transform(
             let n = std.num.min(count, 32u64)
             if !jolt.vm.value.fits_fixnum(step) || !jolt.vm.value.fits_fixnum(cur)
                 || !jolt.vm.value.fits_fixnum(cur + (n - 1).to_i64() * step) { return .None }
-            let out = jolt.vm.heap.take_jval_vec(mut heap, n)
+            let out = jolt.vm.heap.take_jval_vec(mut vm.heap, n)
             let v = cur
             for _ in 0..n {
-                if !append(mut out, hid, filter, jolt.vm.value.JVal.fixnum(v)) { return .None }
+                if !append(mut out, hid, mut plan, filter, jolt.vm.value.JVal.fixnum(v)) { return .None }
                 v += step
             }
             .Some(move out)
@@ -60,20 +71,20 @@ priv fn try_transform(
         .ChunkedSeq { chunk, offset, .. } => {
             let start = offset.to_u64()
             if start >= chunk.len() || chunk.len() - start > 32 { return .None }
-            let out = jolt.vm.heap.take_jval_vec(mut heap, chunk.len() - start)
+            let out = jolt.vm.heap.take_jval_vec(mut vm.heap, chunk.len() - start)
             for i in start..chunk.len() {
-                if !append(mut out, hid, filter, chunk[i]) { return .None }
+                if !append(mut out, hid, mut plan, filter, chunk[i]) { return .None }
             }
             .Some(move out)
         }
         .VecSeq { vec_val, idx, end, rev, .. } => {
             if rev || idx >= end { return .None }
             let n = std.num.min((end - idx).to_u64(), 32u64)
-            let out = jolt.vm.heap.take_jval_vec(mut heap, n)
-            let .Some(xs) = jolt.vm.ops.vec_chunk(heap, vec_val, idx) else { return .None }
+            let out = jolt.vm.heap.take_jval_vec(mut vm.heap, n)
+            let .Some(xs) = jolt.vm.ops.vec_chunk(vm.heap, vec_val, idx) else { return .None }
             if xs.len() < n { return .None }
             for i in 0..n {
-                if !append(mut out, hid, filter, xs[i]) { return .None }
+                if !append(mut out, hid, mut plan, filter, xs[i]) { return .None }
             }
             .Some(move out)
         }
@@ -94,7 +105,7 @@ pub fn try_chunk(
     let pid = self_pid.as_fixnum().to_u64()
     if pid >= vm.protos.len() || vm.protos[pid].upvalues.len() != 2 || vm.protos[pid].ns_name != "clojure.core"
         || vm.protos[pid].name != (if filter { "filter-lazy" } else { "map-lazy" }) { return nil_v }
-    let .Some(chunk) = try_transform(mut vm.heap, f, input, filter) else { return nil_v }
+    let .Some(chunk) = try_transform(mut vm, f, input, filter) else { return nil_v }
     if chunk.is_empty() { return jolt.vm.value.JVal.false_val() }
     let rest = match vm.heap.objs[input.as_obj_id().to_u64()].obj {
         .ChunkedSeq { more, .. } => {

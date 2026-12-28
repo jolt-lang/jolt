@@ -236,6 +236,7 @@ pub const HFN_ST_TRY_FOLD: u32 = 216
 pub const HFN_ST_TRY_BUILD_EDIT: u32 = 217
 pub const HFN_ST_FINISH_BUILD: u32 = 218
 pub const HFN_ST_TRY_CHUNK: u32 = 219
+pub const HFN_ST_TRY_REDUCE_CHUNK: u32 = 220
 pub const HFN_ST_DISTINCT_INDICES: u32 = 222
 pub const HFN_ST_DISTINCT_RESUME: u32 = 223
 pub const HFN_ST_CAN_BUILD: u32 = 225
@@ -854,6 +855,7 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_ST_TRY_BUILD_EDIT, "__st/try-build-edit")
     reg_builtin_host(mut vm, HFN_ST_FINISH_BUILD, "__st/finish-build")
     reg_builtin_host(mut vm, HFN_ST_TRY_CHUNK, "__st/try-lazy-chunk")
+    reg_builtin_host(mut vm, HFN_ST_TRY_REDUCE_CHUNK, "__st/try-reduce-chunk")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_INDICES, "__st/distinct-indices")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_RESUME, "__st/distinct-resume")
     reg_builtin_host(mut vm, HFN_ST_CAN_BUILD, "__st/can-build?")
@@ -6017,6 +6019,10 @@ priv fn fast_eval_small(
                 }
             }
             .Some(.Ok(a0))
+        }
+        HFN_ST_TRY_REDUCE_CHUNK => {
+            if argc != 3 { return .Some(.Ok(nil_v)) }
+            .Some(.Ok(jolt.vm.chunk_math.try_reduce(vm, a0, a1, a2)))
         }
         HFN_ST_TRY_CHUNK => {
             if argc != 4 { return .Some(.Ok(nil_v)) }
