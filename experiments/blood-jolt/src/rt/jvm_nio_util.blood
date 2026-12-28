@@ -4067,7 +4067,7 @@ priv fn seq_cursor_ro_init(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
             }
         }
         .MapEntry { key, val } => .Pair { a: key, b: val, idx: 0u8 }
-        .Queue { front, rear, .. } => {
+        .Queue { front, rear, count, .. } => {
             let (rear_val, rear_idx, rear_end) = if rear.is_obj() {
                 let ru = rear.as_obj_id().to_u64()
                 if ru < heap.objs.len() && heap.objs[ru].alive {
@@ -4082,7 +4082,10 @@ priv fn seq_cursor_ro_init(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.
             } else {
                 (rear, 0u32, 0u32)
             }
-            .QueueCursor { front_cur: front, front_off: 0u32, front_is_tail: false, rear_val, rear_idx, rear_end, in_rear: false }
+            let size = jolt.vm.ops.coll_count(heap, front)
+            let remaining = jolt.vm.ops.queue_front_count(heap, rear, count)
+            let front_off = if size > remaining { size - remaining } else { 0u32 }
+            .QueueCursor { front_cur: front, front_off, front_is_tail: false, rear_val, rear_idx, rear_end, in_rear: false }
         }
         .LongRange { cur: cur_i64, end: end_i64, step: step_i64, .. } => {
             .LongRange { cur: cur_i64, step: step_i64, remaining: jolt.vm.ops.range_long_count(cur_i64, end_i64, step_i64) }

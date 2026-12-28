@@ -747,30 +747,20 @@ test "jolt_vm_image_rejections_header_integrity_and_truncation" {
 }
 
 test "jolt_vm_image_l05_rejects_heap_schema_v1" {
-    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 5u32
+    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 6u32
     let vm = jolt.vm.eval.Vm.new()
     let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else {
         assert false
         return
     }
-    assert bytes[16] == 5u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
-    let old_v1 = bytes.clone()
-    write_u32_le(mut old_v1, 16u64, 1u32)
-    match jolt.vm.image.thaw_vm_default(old_v1, TEST_FP) {
-        .Ok(_) => assert false
-        .Err(msg) => assert msg.contains("heap_schema_version mismatch")
-    }
-    let old_v2 = bytes.clone()
-    write_u32_le(mut old_v2, 16u64, 2u32)
-    match jolt.vm.image.thaw_vm_default(old_v2, TEST_FP) {
-        .Ok(_) => assert false
-        .Err(msg) => assert msg.contains("heap_schema_version mismatch")
-    }
-    let old_v3 = bytes.clone()
-    write_u32_le(mut old_v3, 16u64, 3u32)
-    match jolt.vm.image.thaw_vm_default(old_v3, TEST_FP) {
-        .Ok(_) => assert false
-        .Err(msg) => assert msg.contains("heap_schema_version mismatch")
+    assert bytes[16] == 6u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
+    for version in 1u32..jolt.vm.image.HEAP_SCHEMA_VERSION {
+        let old = bytes.clone()
+        write_u32_le(mut old, 16u64, version)
+        match jolt.vm.image.thaw_vm_default(old, TEST_FP) {
+            .Ok(_) => assert false
+            .Err(msg) => assert msg.contains("heap_schema_version mismatch")
+        }
     }
 }
 
@@ -1193,6 +1183,14 @@ test "jolt_vm_image_qw3_btree_rrb_vecseq_queue_roundtrip" {
     }
     let q_hash = jolt.vm.ops.hasheq(mut vm.heap, q)
 
+    let .Ok(q1) = jolt.vm.ops.queue_pop(mut vm.heap, q) else { assert false; return }
+    let .Ok(q2) = jolt.vm.ops.queue_pop(mut vm.heap, q1) else { assert false; return }
+    let .Ok(q3) = jolt.vm.ops.queue_conj(mut vm.heap, q2, jolt.vm.value.JVal.fixnum(40)) else { assert false; return }
+    let v_q1 = jolt.vm.var_ns.intern_var(mut vm.env, "user", "qw3-q1")
+    let v_q3 = jolt.vm.var_ns.intern_var(mut vm.env, "user", "qw3-q3")
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_q1, q1)
+    jolt.vm.var_ns.set_var_root(mut vm.env, v_q3, q3)
+
     let v_sm = jolt.vm.var_ns.intern_var(mut vm.env, "user", "qw3-sm")
     let v_bts = jolt.vm.var_ns.intern_var(mut vm.env, "user", "qw3-bts")
     let v_vec = jolt.vm.var_ns.intern_var(mut vm.env, "user", "qw3-rrb")
@@ -1229,6 +1227,11 @@ test "jolt_vm_image_qw3_btree_rrb_vecseq_queue_roundtrip" {
 
     assert jolt.vm.ops.coll_count(tv.heap, t_q) == 40u32
     assert jolt.vm.ops.queue_peek(tv.heap, t_q) == jolt.vm.value.JVal.fixnum(0)
+    let t_q1 = tv.env.vars[v_q1.to_u64()].root
+    let t_q3 = tv.env.vars[v_q3.to_u64()].root
+    assert jolt.vm.ops.queue_peek(tv.heap, t_q1) == jolt.vm.value.JVal.fixnum(1)
+    assert jolt.vm.ops.queue_peek(tv.heap, t_q3) == jolt.vm.value.JVal.fixnum(2)
+    assert jolt.vm.ops.hasheq_ro(tv.heap, t_q3) == jolt.vm.ops.hasheq_ro(vm.heap, q3)
     assert jolt.vm.ops.hasheq_ro(tv.heap, t_q) == q_hash
 }
 

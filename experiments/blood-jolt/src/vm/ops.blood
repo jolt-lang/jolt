@@ -2212,26 +2212,7 @@ priv fn seq_cursor_next(mut heap: jolt.vm.heap.Heap, c: SeqCursor) -> SeqCurRes 
                 if idx >= count.to_u64() {
                     return .End
                 }
-                let fcnt = coll_count(heap, front).to_u64()
-                if idx < fcnt {
-                    if front.is_obj() {
-                        let fu = front.as_obj_id().to_u64()
-                        if fu < heap.objs.len() && heap.objs[fu].alive {
-                            match heap.objs[fu].obj {
-                                .VecSeq { vec_val, idx: vidx, end, rev, .. } => {
-                                    let pos = if rev { end - 1u32 - idx.to_u32() } else { vidx + idx.to_u32() }
-                                    let elem = vec_nth(heap, vec_val, pos).ok() ?? jolt.vm.value.JVal.nil()
-                                    return .Next(elem, SeqCursor { val: cur, idx: idx + 1u64, done: false })
-                                }
-                                _ => ()
-                            }
-                        }
-                    }
-                    let elem = coll_nth(heap, front, idx.to_u32()).ok() ?? jolt.vm.value.JVal.nil()
-                    return .Next(elem, SeqCursor { val: cur, idx: idx + 1u64, done: false })
-                }
-                let ridx = (idx - fcnt).to_u32()
-                let elem = vec_nth(heap, rear, ridx).ok() ?? jolt.vm.value.JVal.nil()
+                let elem = queue_item(heap, front, rear, count, idx.to_u32())
                 return .Next(elem, SeqCursor { val: cur, idx: idx + 1u64, done: false })
             }
             .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {
@@ -2842,14 +2823,9 @@ pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqEl
                 out.push(.Val(val))
                 break
             }
-            .Queue { front, rear, .. } => {
-                let fv = seq_to_elems(heap, front)
-                for item in fv {
-                    out.push(item)
-                }
-                let rv = seq_to_elems(heap, rear)
-                for item in rv {
-                    out.push(item)
+            .Queue { front, rear, count, .. } => {
+                for i in 0u32..count {
+                    out.push(.Val(queue_item(heap, front, rear, count, i)))
                 }
                 break
             }
@@ -9146,28 +9122,43 @@ pub fn queue_conj(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal, item: jolt
     }))
 }
 
-pub fn queue_peek(heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
-    if !q.is_obj() {
-        return jolt.vm.value.JVal.nil()
-    }
-    let u = q.as_obj_id().to_u64()
-    if u >= heap.objs.len() || !heap.objs[u].alive {
-        return jolt.vm.value.JVal.nil()
-    }
+// Queue versions share the front vector view until it is exhausted.
+// The unread suffix length is count - rear.count. Conj increments both
+// and pop decreases only count. Allocate a view only when the rear flips.
+pub fn queue_front_count(heap: jolt.vm.heap.Heap, rear: jolt.vm.value.JVal, count: u32) -> u32 {
+    if rear.word == heap.empty_vec_val.word { return count }
+    let n = vec_count(heap, rear)
+    if n < count { count - n } else { 0u32 }
+}
+
+pub fn queue_item(
+    heap: jolt.vm.heap.Heap, front: jolt.vm.value.JVal, rear: jolt.vm.value.JVal,
+    count: u32, i: u32
+) -> jolt.vm.value.JVal {
+    let nil_v = jolt.vm.value.JVal.nil()
+    if i >= count { return nil_v }
+    let remaining = queue_front_count(heap, rear, count)
+    if i >= remaining { return vec_nth(heap, rear, i - remaining).ok() ?? nil_v }
+    if !front.is_obj() { return nil_v }
+    let u = front.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return nil_v }
     match heap.objs[u].obj {
-        .Queue { front, count, .. } => {
-            if count == 0 || !front.is_obj() {
-                return jolt.vm.value.JVal.nil()
-            }
-            match heap.objs[front.as_obj_id().to_u64()].obj {
-                .List { first, .. } => first
-                .VecSeq { vec_val, idx, end, rev, .. } => {
-                    if idx >= end { jolt.vm.value.JVal.nil() }
-                    else { vec_nth(heap, vec_val, if rev { end - 1u32 } else { idx }).ok() ?? jolt.vm.value.JVal.nil() }
-                }
-                _ => jolt.vm.value.JVal.nil()
-            }
+        .List { first, .. } => if i == 0u32 { first } else { coll_nth(heap, front, i).ok() ?? nil_v }
+        .VecSeq { vec_val, idx, end, rev, .. } => {
+            if end < idx || end - idx < remaining { return nil_v }
+            let pos = if rev { idx + remaining - 1u32 - i } else { end - remaining + i }
+            vec_nth(heap, vec_val, pos).ok() ?? nil_v
         }
+        _ => nil_v
+    }
+}
+
+pub fn queue_peek(heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
+    if !q.is_obj() { return jolt.vm.value.JVal.nil() }
+    let u = q.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return jolt.vm.value.JVal.nil() }
+    match heap.objs[u].obj {
+        .Queue { front, rear, count, .. } => queue_item(heap, front, rear, count, 0u32)
         _ => jolt.vm.value.JVal.nil()
     }
 }
@@ -9199,18 +9190,10 @@ pub fn queue_pop(mut heap: jolt.vm.heap.Heap, q: jolt.vm.value.JVal) -> Result<j
     }
     let next_front = match heap.objs[front.as_obj_id().to_u64()].obj {
         .List { rest, .. } => rest
-        .VecSeq { vec_val, idx, end, rev, .. } => {
-            if idx + 1u32 >= end {
-                heap.empty_list_val
-            } else if rev {
-                vec_seq_new(mut heap, vec_val, idx, end - 1u32, true)
-            } else {
-                vec_seq_new(mut heap, vec_val, idx + 1u32, end, false)
-            }
-        }
+        .VecSeq { .. } => if queue_front_count(heap, rear, count) > 1u32 { front } else { heap.empty_list_val }
         _ => heap.empty_list_val
     }
-    if coll_count(heap, next_front) > 0 {
+    if next_front.word != heap.empty_list_val.word && coll_count(heap, next_front) > 0 {
         return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Queue {
             front: next_front
             rear

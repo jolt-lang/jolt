@@ -562,11 +562,10 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
                 }
                 break
             }
-            .Queue { front, rear, .. } => {
-                let f = seq_items_pure(heap, front)
-                for item in f { out.push(item) }
-                let r = seq_items_pure(heap, rear)
-                for item in r { out.push(item) }
+            .Queue { front, rear, count, .. } => {
+                for i in 0u32..count {
+                    out.push(jolt.vm.ops.queue_item(heap, front, rear, count, i))
+                }
                 break
             }
             .ArrayMap { .. } | .HashMap { .. } | .SortedMap { .. } => {

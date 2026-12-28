@@ -1026,26 +1026,14 @@ priv fn write_obj(
             }
             maybe_print_meta(mut out, heap, meta, opts, depth)
             out.push_byte('(')
-            if count > 0 {
-                let shown: u64 = 0
-                write_seq_tail(mut out, heap, front, opts, depth, mut shown)
-                let rcount = jolt.vm.ops.vec_count(heap, rear)
-                for i in 0..rcount {
-                    if length_exceeded(opts, shown) {
-                        if shown > 0 {
-                            out.push_byte(' ')
-                        }
-                        out.push_str("...")
-                        break
-                    }
-                    if shown > 0 {
-                        out.push_byte(' ')
-                    }
-                    if jolt.vm.ops.vec_nth(heap, rear, i) is .Ok(elem) {
-                        write_val(mut out, heap, elem, opts, depth + 1)
-                    }
-                    shown += 1
+            for i in 0u32..count {
+                if i > 0u32 { out.push_byte(' ') }
+                if length_exceeded(opts, i.to_u64()) {
+                    out.push_str("...")
+                    break
                 }
+                let elem = jolt.vm.ops.queue_item(heap, front, rear, count, i)
+                write_val(mut out, heap, elem, opts, depth + 1)
             }
             out.push_byte(')')
         }

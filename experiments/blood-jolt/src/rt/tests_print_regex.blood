@@ -251,6 +251,11 @@ test "jolt_rt_pr_regex_collections_and_limits" {
     let q2 = must_ok_val(jolt.vm.ops.queue_conj(mut heap, q1, v2))
     let q3 = must_ok_val(jolt.vm.ops.queue_conj(mut heap, q2, v3))
     assert jolt.rt.print_read.pr_str(heap, q3) == "(1 2 3)"
+    let q4 = must_ok_val(jolt.vm.ops.queue_pop(mut heap, q3))
+    let q5 = must_ok_val(jolt.vm.ops.queue_pop(mut heap, q4))
+    let q6 = must_ok_val(jolt.vm.ops.queue_conj(mut heap, q5, v1))
+    assert jolt.rt.print_read.pr_str(heap, q4) == "(2 3)"
+    assert jolt.rt.print_read.pr_str(heap, q6) == "(3 1)"
 
     // Map, MapEntry, HashSet
     let mp = jolt.vm.ops.map_from_pairs(mut heap, [(k1, v1), (k2, v2), (k3, v3)])

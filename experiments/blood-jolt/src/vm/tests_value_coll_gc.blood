@@ -1179,6 +1179,48 @@ test "jolt_vm_qw3_btree_sorted_map_and_set_invariants_and_gc" {
     assert st2.live_objs == 4u64
 }
 
+test "jolt_vm_queue_shared_front_and_rear_flip" {
+    let heap = jolt.vm.heap.Heap.new()
+    let xs: Vec<jolt.vm.value.JVal> = []
+    let q = jolt.vm.ops.queue_empty(mut heap)
+    for i in 0..140u64 {
+        xs.push(jolt.vm.value.JVal.fixnum(i.to_i64()))
+        if i < 100u64 {
+            let .Ok(next) = jolt.vm.ops.queue_conj(mut heap, q, xs[i]) else { assert false; return }
+            q = next
+        }
+    }
+    let original = q
+    let .Ok(first_pop) = jolt.vm.ops.queue_pop(mut heap, q) else { assert false; return }
+    q = first_pop
+    let allocated = heap.total_allocs
+    for _ in 0..39 {
+        let .Ok(next) = jolt.vm.ops.queue_pop(mut heap, q) else { assert false; return }
+        q = next
+    }
+    assert heap.total_allocs - allocated == 39
+    for i in 100..140u64 {
+        let .Ok(next) = jolt.vm.ops.queue_conj(mut heap, q, xs[i]) else { assert false; return }
+        q = next
+    }
+    let saved = q
+    let expected = jolt.vm.ops.vec_from_slice(mut heap, xs.view_of()[40..140])
+    assert jolt.vm.ops.equiv(heap, saved, expected)
+    assert jolt.vm.ops.jvm_equals(heap, saved, expected)
+    assert jolt.vm.ops.hasheq(mut heap, saved) == jolt.vm.ops.hasheq(mut heap, expected)
+    let _ = jolt.vm.gc.collect_with_roots(mut heap, [original, first_pop, saved])
+    for i in 40..140u64 {
+        assert jolt.vm.ops.queue_peek(heap, q) == xs[i]
+        let .Ok(next) = jolt.vm.ops.queue_pop(mut heap, q) else { assert false; return }
+        q = next
+    }
+    assert jolt.vm.ops.queue_peek(heap, q).is_nil()
+    assert jolt.vm.ops.queue_pop(mut heap, q) == .Ok(q)
+    assert jolt.vm.ops.queue_peek(heap, original) == xs[0]
+    assert jolt.vm.ops.queue_peek(heap, first_pop) == xs[1]
+    assert jolt.vm.ops.queue_peek(heap, saved) == xs[40]
+}
+
 test "jolt_vm_qw3_rrb_vec_catvec_and_queue_gc" {
     let heap = jolt.vm.heap.Heap.new()
     // Build unaligned vectors a (500 elems) and b (700 elems) so RRB relaxed branches are exercised
