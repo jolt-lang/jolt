@@ -853,7 +853,11 @@ priv fn grow_u64_vec(
         let grown = cur * 2u64
         if grown > needed { grown } else { needed }
     }
-    if target > cur {
+    // The first table can span millions of words. The filled-buffer
+    // intrinsic initializes them together and has no prefix to preserve.
+    if cur == 0 {
+        v = Vec.filled(target, 0u64)
+    } else if target > cur {
         v.reserve(target - cur)
         while v.len() + 8u64 <= target {
             v.push(0u64)
