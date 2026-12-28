@@ -8508,3 +8508,38 @@ test "jolt_jit_wave4a_atom_fast_leaves_and_slab_conj" {
         }
     }
 }
+
+test "jolt_jit_sparkplug_deref_forwarder_uses_live_callee_and_exact_arity" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let arch = jolt.jit.host.detect_target().arch
+            if !(arch is .Arm64 || arch is .X86_64) { return }
+            for quantum in [2u64, 1000u64] {
+                let vm = jolt.vm.eval.Vm.new()
+                let nil_v = jolt.vm.value.JVal.nil()
+                let ref_val = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: jolt.vm.value.JVal.fixnum(41) })
+                let proto = make_proto("forward", 1, 2, [
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 0, 0, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+                ], [])
+                proto.arities.push(jolt.vm.bytecode.FnArity { param_count: 2, is_variadic: false, entry_pc: 2, max_regs: 2 })
+                proto.call_count = 5
+                let fid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+                let f = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: [], meta: nil_v })
+                let caller = make_proto("call", 3, 5, [
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 3, 0, 1),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4, 0, 2),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0, 3, 4),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+                ], [])
+                caller.call_count = 5
+                let pid = jolt.vm.eval.register_proto(mut vm, caller).ok() ?? 0u32
+                let (res, steps, _, _) = run_sparkplug_test_vm(mut vm, pid, [f, ref_val, jolt.vm.value.JVal.fixnum(1)], quantum, 1)
+                let .Ok(value) = res else { assert false; return }
+                assert value.word == jolt.vm.value.JVal.fixnum(42).word
+                assert steps == 7
+            }
+        }
+    }
+}

@@ -1749,6 +1749,19 @@ priv fn emit_sp_x64_load_obj_meta(
     let _ = a.jcc(jolt.jit.x64_asm.CC_E, miss_lbl)
 }
 
+// RAX is both the input and the metadata output. Leave the resolved
+// call registers untouched on a miss.
+priv fn emit_sp_x64_deref(mut a: jolt.jit.x64_asm.AsmBuf, src: u16, slow_lbl: u64) {
+    a.load_r_mem(jolt.jit.x64_asm.RAX, SP_X64_REGS, reg_disp(src))
+    emit_sp_x64_load_obj_meta(mut a, jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R10, jolt.jit.x64_asm.R11, slow_lbl)
+    a.shl_ri(jolt.jit.x64_asm.RAX, 56)
+    a.shr_ri(jolt.jit.x64_asm.RAX, 56)
+    a.sub_ri32(jolt.jit.x64_asm.RAX, jolt.jit.compiler_arm64.SP_OBJ_VOLATILE.to_i32())
+    a.cmp_ri32(jolt.jit.x64_asm.RAX, 3)
+    let _ = a.jcc(jolt.jit.x64_asm.CC_A, slow_lbl)
+    a.load_r_mem(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.R10, 8)
+}
+
 priv fn emit_sp_x64_load_cached_field(
     mut a: jolt.jit.x64_asm.AsmBuf,
     obj_entry_r: u8,
@@ -3435,6 +3448,24 @@ pub fn compile_sparkplug_x64_full(
                     jolt.jit.x64_asm.R9,
                     jolt.jit.x64_asm.RSI
                 )
+                if argc == 1 {
+                    let normal_call = a.new_label()
+                    a.load_r_mem(jolt.jit.x64_asm.R11, jolt.jit.x64_asm.RCX, 32)
+                    a.shl_ri(jolt.jit.x64_asm.R11, 56)
+                    a.shr_ri(jolt.jit.x64_asm.R11, 60)
+                    a.cmp_ri32(jolt.jit.x64_asm.R11, jolt.jit.compiler_arm64.SP_INTR_DEREF.to_i32())
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_NE, normal_call)
+                    a.cmp_ri32(SP_X64_STEPS, (exit_len + 2).to_i32())
+                    let _ = a.jcc(jolt.jit.x64_asm.CC_L, normal_call)
+                    emit_sp_x64_deref(mut a, fn_reg + 1, normal_call)
+                    a.load_r_mem32(jolt.jit.x64_asm.R11, jolt.jit.x64_asm.RCX, 40)
+                    a.add_ri8(jolt.jit.x64_asm.R11, 1)
+                    a.store_mem32_r(jolt.jit.x64_asm.RCX, 40, jolt.jit.x64_asm.R11)
+                    a.store_mem_r(SP_X64_REGS, reg_disp(ret_reg), jolt.jit.x64_asm.RAX)
+                    emit_sub_steps(mut a, exit_len + 2)
+                    let _ = a.jmp(resume_lbl)
+                    a.bind_label(normal_call)
+                }
                 // Check frame arena capacity (R14 + 128 <= CTX_FRAME_LIMIT).
                 a.mov_rr(jolt.jit.x64_asm.RAX, SP_X64_FP)
                 a.add_ri8(jolt.jit.x64_asm.RAX, 64)
@@ -4335,14 +4366,7 @@ pub fn compile_sparkplug_x64_full(
             .Deref { dst, src } => {
                 let slow_lbl = a.new_label()
                 let resume_lbl = a.new_label()
-                a.load_r_mem(jolt.jit.x64_asm.RDI, SP_X64_REGS, reg_disp(src))
-                emit_sp_x64_load_obj_meta(mut a, jolt.jit.x64_asm.RDI, jolt.jit.x64_asm.RSI, jolt.jit.x64_asm.RDX, jolt.jit.x64_asm.R10, slow_lbl)
-                a.shl_ri(jolt.jit.x64_asm.RSI, 56)
-                a.shr_ri(jolt.jit.x64_asm.RSI, 56)
-                a.sub_ri32(jolt.jit.x64_asm.RSI, jolt.jit.compiler_arm64.SP_OBJ_VOLATILE.to_i32())
-                a.cmp_ri32(jolt.jit.x64_asm.RSI, 3)
-                let _ = a.jcc(jolt.jit.x64_asm.CC_A, slow_lbl)
-                a.load_r_mem(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RDX, 8)
+                emit_sp_x64_deref(mut a, src, slow_lbl)
                 a.store_mem_r(SP_X64_REGS, reg_disp(dst), jolt.jit.x64_asm.RAX)
                 emit_sub_steps(mut a, exit_len)
                 let _ = a.jmp(resume_lbl)

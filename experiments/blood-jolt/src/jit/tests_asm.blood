@@ -1262,7 +1262,7 @@ test "jolt_jit_asm_wave4b_call_and_tail_call_stubs_and_overlap" {
         if w == 0xA900_0151u32 { saw_call_stp = true }
         off += 4u64
     }
-    // 1 load for callee closure check + 1 reused load for entire SP_PT_FLAG_PROTO_WRAPPER bypass!
+    // One load shared by the callee and protocol guards, one for direct deref.
     assert obj_fast_len_loads == 2u64
     assert saw_call_ldp && saw_call_stp
 

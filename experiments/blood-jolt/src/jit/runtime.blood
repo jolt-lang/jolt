@@ -6005,7 +6005,24 @@ priv fn ensure_sparkplug_tables(mut engine: JitEngine, vm: jolt.vm.eval.Vm) -> b
     true
 }
 
-priv fn proto_intrinsic_tag(engine: JitEngine, pid: u32) -> u64 {
+// Recognize exact fixed-arity forwarding bodies, independent of the name
+// or current Var root. A caller must still check the actual closure's tag.
+priv fn proto_intrinsic_tag(engine: JitEngine, proto: jolt.vm.bytecode.FnProto) -> u64 {
+    let pid = proto.id
+    if !proto.arities.is_empty() && proto.arities[0].param_count == 1
+        && !proto.arities[0].is_variadic && proto.handlers.is_empty()
+    {
+        for i in 1..proto.arities.len() {
+            if proto.arities[i].param_count == 1 && !proto.arities[i].is_variadic { return 0 }
+        }
+        let pc = proto.arities[0].entry_pc.to_u64()
+        if pc + 1 < proto.code.len()
+            && proto.code[pc] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_DEREF, 0, 0, 0)
+            && proto.code[pc + 1] == jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0)
+        {
+            return jolt.jit.compiler_arm64.SP_INTR_DEREF
+        }
+    }
     if pid == jolt.vm.value.NO_ID {
         return 0u64
     }
@@ -6452,7 +6469,7 @@ priv fn write_proto_tbl_entry(
         engine.ctx_sparkplug_static_ready = false
     }
     let flags = jolt.jit.compiler_arm64.SP_PT_FLAG_VALID
-        | (proto_intrinsic_tag(engine, proto.id) << jolt.jit.compiler_arm64.SP_PT_FLAG_INTRINSIC_SHIFT.to_u64())
+        | (proto_intrinsic_tag(engine, proto) << jolt.jit.compiler_arm64.SP_PT_FLAG_INTRINSIC_SHIFT.to_u64())
     let e0: u64 = 0u64
     let a0: u64 = 0u64
     let e1: u64 = 0u64
