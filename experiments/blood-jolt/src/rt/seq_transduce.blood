@@ -6978,6 +6978,11 @@ priv fn build_lazy_and_xforms(
     pb_tk_lz.add_upval(true, 0u16) // n
     pb_tk_lz.add_upval(true, 1u16) // coll
     pb_tk_lz.add_arity(0u16, false)
+    // vm.window verifies this producer and all Vars bypassed by strict reads.
+    let _ = pb_tk_lz.add_const(jolt.vm.value.JVal.fixnum(vm.protos.len().to_i64()))
+    for vid in [seq_vid, first_vid, rest_vid, take_vid] {
+        let _ = pb_tk_lz.add_const(jolt.vm.value.JVal.var_id(vid))
+    }
     pb_tk_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 0u8, 0u16)
     pb_tk_lz.emit_load_fixnum(1u8, 0i16)
     pb_tk_lz.emit_abc(jolt.vm.bytecode.OP_LT, 2u8, 1u8, 0u8) // n > 0?
@@ -8382,6 +8387,11 @@ priv fn build_more_seq_xforms(
     pb_ip_lz.add_upval(true, 0u16)
     pb_ip_lz.add_upval(true, 1u16)
     pb_ip_lz.add_arity(0u16, false)
+    // vm.window verifies this producer and all Vars bypassed by strict reads.
+    let _ = pb_ip_lz.add_const(jolt.vm.value.JVal.fixnum(vm.protos.len().to_i64()))
+    for vid in [seq_vid, first_vid, rest_vid, prep_all_vid] {
+        let _ = pb_ip_lz.add_const(jolt.vm.value.JVal.var_id(vid))
+    }
     pb_ip_lz.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, seq_vid.to_u16())
     pb_ip_lz.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 1u16)
     pb_ip_lz.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)

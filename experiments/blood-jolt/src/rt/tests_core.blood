@@ -1929,6 +1929,34 @@ test "jolt_rt_core_fixed_destructuring" {
         "[1 :k 3 nil true 1 2 nil 1 2 (3 4) 0 1 [0 1] 1 2 [nil nil] [2 nil] [:k 3] [3 2]]")
 }
 
+test "jolt_rt_core_apply_memoizes_only_strict_lazy_tails" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [xs (interpose "-" ["a" nil "c"])
+          ys (take 3 [false nil "y" "z"])
+          src (cons 2 (cons 3 (lazy-seq (throw (ex-info "overread" {})))))
+          alias (interpose :between [nil false])
+          callback (fn [a b c] [a b c (realized? alias) (realized? (rest alias))])
+          partial (interpose :end [1 2 3 4])
+          attempts (atom 0)
+          retry (interpose "." (cons "a" (lazy-seq (if (= 1 (swap! attempts inc))
+                                                    (throw (ex-info "retry" {})) ["b"]))))
+          ip (interpose :s [:a :b])
+          tk (take 2 [1 2 3])]
+      [(realized? xs) (apply str "pre" xs) (realized? (rest xs))
+       (identical? (rest xs) (rest xs)) (vec xs)
+       (apply vector ys) (realized? (rest ys)) (apply str (take 2 src))
+       (apply str (take -1 (lazy-seq (throw (ex-info "negative" {})))))
+       (apply callback alias)
+       (apply (fn [& all] [(first all) (realized? (nnext (rest partial)))]) partial)
+       (try (apply str retry) (catch Exception e :retry)) (apply str retry) @attempts
+       (with-redefs [first (fn [_] :changed)] [(apply str ip) (apply str tk)])])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[false \"prea--c\" true true [\"a\" \"-\" nil \"-\" \"c\"] [false nil \"y\"] true \"23\" \"\" [nil :between false true true] [1 false] :retry \"a.b\" 2 [\":changed:s:changed\" \":changed:changed\"]]")
+}
+
 test "jolt_rt_core_lazy_partition_windows" {
     let (vm, rt) = boot_vm()
     let src = """

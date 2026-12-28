@@ -8624,17 +8624,28 @@ priv fn exec_apply_op(
         }
     }
 
+    // Streaming and variadic callees above can stop early. Only a strict
+    // call may commit a complete argument sequence before calling the target.
+    let args: Vec<jolt.vm.value.JVal> = []
     if find_unrealized_lazy_spine(vm.heap, tail_seq) is .Some(lz) {
-        return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
+        if lz != tail_seq { return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz) }
+        for a in fixed_args { args.push(a) }
+        let .Some(kind) = jolt.vm.window.collect_strict(vm, tail_seq, mut args) else {
+            return push_lazy_force_and_retry(mut vm, slot, cur_pc, lz)
+        }
+        jolt.vm.window.publish_strict(mut vm.heap, tail_seq, args[fixed_args.len()..args.len()], kind)
+    } else {
+        let items = jolt.vm.ops.seq_to_vec_alloc(mut vm.heap, fast_lazy_unwrap(vm.heap, tail_seq))
+        if fixed_args.is_empty() {
+            args = move items
+        } else {
+            args.reserve(fixed_args.len() + items.len())
+            for a in fixed_args { args.push(a) }
+            for x in items { args.push(x) }
+        }
     }
-    let args: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fixed_args.len())
-    for a in fixed_args { args.push(a) }
-    let tail_items = jolt.vm.ops.seq_to_vec_alloc(mut vm.heap, fast_lazy_unwrap(vm.heap, tail_seq))
-    if !callee.is_host_fn() && args.len() + tail_items.len() > 65535 {
+    if !callee.is_host_fn() && args.len() > 65535 {
         return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Too many arguments passed to apply", nil_v))
-    }
-    for item in tail_items {
-        args.push(item)
     }
     call_callable(mut vm, slot, callee, args, ret_reg, false, jit_hot_threshold)
 }

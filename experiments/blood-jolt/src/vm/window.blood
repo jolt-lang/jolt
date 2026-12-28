@@ -21,8 +21,12 @@ priv fn guarded(vm: jolt.vm.eval.Vm, marker: jolt.vm.value.JVal) -> bool {
     let p = vm.protos[pid]
     if p.ns_name != "clojure.core" || p.name != "partition-all-lazy" || p.upvalues.len() != 3
         || p.consts.len() <= PRODUCERS || !p.consts[PRODUCERS].is_var() { return false }
-    for i in PRODUCERS..p.consts.len() {
-        let v = p.consts[i]
+    initial_roots(vm, p.consts, PRODUCERS)
+}
+
+priv fn initial_roots(vm: jolt.vm.eval.Vm, consts: [jolt.vm.value.JVal], first: u64) -> bool {
+    for i in first..consts.len() {
+        let v = consts[i]
         if !v.is_var() { break }
         if v.as_var_id().to_u64() >= vm.env.vars.len() { return false }
         let cell = vm.env.vars[v.as_var_id().to_u64()]
@@ -41,6 +45,12 @@ priv struct Thunk {
 priv fn pending(
     heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal, expected: jolt.vm.value.JVal
 ) -> Option<Thunk> {
+    let .Some(t) = pending_pair(heap, x) else { return .None }
+    if expected != jolt.vm.value.JVal.fixnum(t.pid.to_i64()) { return .None }
+    .Some(t)
+}
+
+priv fn pending_pair(heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal) -> Option<Thunk> {
     if !x.is_obj() { return .None }
     let u = x.as_obj_id().to_u64()
     if u >= heap.objs.len() || !heap.objs[u].alive { return .None }
@@ -49,7 +59,7 @@ priv fn pending(
     let i = thunk.as_obj_id().to_u64()
     if i >= heap.objs.len() || !heap.objs[i].alive { return .None }
     let .Closure { proto_id, upvalues, .. } = heap.objs[i].obj else { return .None }
-    if upvalues.len() != 2 || expected != jolt.vm.value.JVal.fixnum(proto_id.to_i64()) { return .None }
+    if upvalues.len() != 2 { return .None }
     .Some(Thunk { pid: proto_id, a: upvalues.get(0), b: upvalues.get(1) })
 }
 
@@ -259,4 +269,68 @@ pub fn try_window(
     let tail = delay(mut vm.heap, marker.as_fixnum().to_u32(), .Three(n, n, rest))
     let segment = jolt.vm.ops.list_from_slice(mut vm.heap, items[0..count])
     jolt.vm.heap.alloc_obj(mut vm.heap, .Cons { first: segment, more: tail, meta: miss })
+}
+
+// A strict consumer may read a complete, bounded producer when every
+// source item is already available. Collect into the caller's temporary
+// buffer first. On a miss discard that buffer and leave all thunks pending.
+@derive(Copy)
+pub enum Spine {
+    Take
+    Interpose
+}
+
+pub fn collect_strict(
+    vm: jolt.vm.eval.Vm, coll: jolt.vm.value.JVal, mut out: Vec<jolt.vm.value.JVal>
+) -> Option<Spine> {
+    let .Some(t) = pending_pair(vm.heap, coll) else { return .None }
+    if vm.active_fiber_count > 1 || vm.multicore_active || !vm.lazy_in_flight.is_empty()
+        || vm.heap.arena_depth != 0 || t.pid.to_u64() >= vm.protos.len() { return .None }
+    let p = vm.protos[t.pid.to_u64()]
+    if p.consts.len() != 5 || p.consts[0] != jolt.vm.value.JVal.fixnum(t.pid.to_i64())
+        || p.ns_name != "clojure.core" || p.upvalues.len() != 2 { return .None }
+    for i in 1..5 { if !p.consts[i].is_var() { return .None } }
+    if !initial_roots(vm, p.consts, 1) { return .None }
+    let kind = match p.name {
+        "interpose-lazy" => Spine.Interpose
+        "take-lazy" if t.a.is_fixnum() => Spine.Take
+        _ => return .None
+    }
+    let c = cursor(t.b)
+    let n = 0u64
+    loop {
+        if (kind is .Take) && n.to_i64() >= t.a.as_fixnum() { break }
+        let item = match pull(vm.heap, mut c) {
+            .Ok(.Some(x)) => x
+            .Ok(.None) => break
+            .Err(_) => return .None
+        }
+        if n == LIMIT { return .None }
+        if (kind is .Interpose) && n != 0 { out.push(t.a) }
+        out.push(item)
+        n += 1
+    }
+    .Some(kind)
+}
+
+// Rest, realized? and identical? can observe every tail. Interpose pairs
+// each separator with its following item in a single realization, whereas
+// take creates one lazy node per item. Both end in a realized empty thunk.
+pub fn publish_strict(
+    mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal,
+    items: [jolt.vm.value.JVal], kind: Spine
+) {
+    let nil = jolt.vm.value.JVal.nil()
+    let head = nil
+    let i = items.len()
+    while i > 0 {
+        i -= 1
+        let more = if (kind is .Interpose) && (i & 1) != 0 {
+            head
+        } else {
+            jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk: nil, seq_val: head, realized: true, meta: nil })
+        }
+        head = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: items[i], more, meta: nil })
+    }
+    let _ = jolt.vm.eval.fast_lazy_commit(mut heap, coll, head)
 }

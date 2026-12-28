@@ -12098,6 +12098,17 @@ priv fn dispatch_sparkplug_helper(
                 all_args.push(jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + base_reg + 1u64 + k] })
             }
             if !sp_unpack_eager_tail_seq(vm.heap, tail_seq, mut all_args) {
+                // Only inline str is guaranteed strict and free of user calls.
+                // A non-scalar argument must bail out before publishing the tail.
+                if all_args.len() == fixed && callee.is_host_fn() && callee.as_host_fn_id() == engine.core_str_hid {
+                    if jolt.vm.window.collect_strict(vm, tail_seq, mut all_args) is .Some(kind) {
+                        if sp_try_inline_str(mut vm, all_args) is .Some(rv) {
+                            jolt.vm.window.publish_strict(mut vm.heap, tail_seq, all_args[fixed..all_args.len()], kind)
+                            engine.burst_regs[cur_local_base + op_a.to_u64()] = rv.word
+                            return (.Completed, frame_count)
+                        }
+                    }
+                }
                 return (.UnsupportedBeforeEffect, frame_count)
             }
             if callee.is_host_fn() {
