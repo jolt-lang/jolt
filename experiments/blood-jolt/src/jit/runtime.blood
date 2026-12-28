@@ -8561,27 +8561,38 @@ priv fn fast_sparkplug_leaf_helper(
             }
             return 0u8
         }
-                jolt.vm.eval.HFN_RT_ATOM_SET_VAL => {
-            if op_c != 2u64 { return 0u8 }
-            let atm = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-            let nv = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
-            if !atm.is_obj() { return 0u8 }
-            let au = atm.as_obj_id().to_u64()
-            if au >= vm.heap.objs.len() || !vm.heap.objs[au].alive { return 0u8 }
-            if vm.heap.objs[au].obj is .Atom { meta, validator, watches, .. } {
-                vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
-                engine.burst_regs[cur_local_base + op_a] = nv.word
-                if au < of_len {
-                    let moff = au * OF_WORDS
-                    engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_ATOM | v_flag
-                    engine.obj_fast[moff + OF_WORD1] = nv.word
-                    return 1u8
+                jolt.vm.eval.HFN_RT_ATOM_SET_VAL | jolt.vm.eval.HFN_RT_ATOM_RESET_FAST | jolt.vm.eval.HFN_RT_ATOM_CAS_FAST => {
+                    let cas = aux32 == jolt.vm.eval.HFN_RT_ATOM_CAS_FAST
+                    if op_c != (if cas { 3u64 } else { 2u64 }) { return 0u8 }
+                    let base = cur_local_base + op_a
+                    let atm = jolt.vm.value.JVal { word: engine.burst_regs[base + 1] }
+                    if !atm.is_obj() { return 0u8 }
+                    let au = atm.as_obj_id().to_u64()
+                    if au >= vm.heap.objs.len() || !vm.heap.objs[au].alive { return 0u8 }
+                    let .Atom { val, meta, validator, watches } = vm.heap.objs[au].obj else { return 0u8 }
+                    // Leave validator/watch handling (including empty watch maps)
+                    // to the VM. SET_VAL is the already-validated store.
+                    if aux32 != jolt.vm.eval.HFN_RT_ATOM_SET_VAL && (!validator.is_nil() || !watches.is_nil()) { return 0u8 }
+                    if cas && val.word != engine.burst_regs[base + 2] {
+                        engine.burst_regs[base] = jolt.vm.value.JVal.fixnum(0).word
+                        return 1u8
+                    }
+                    let nv = jolt.vm.value.JVal { word: engine.burst_regs[base + op_c] }
+                    vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
+                    engine.burst_regs[base] = match aux32 {
+                        jolt.vm.eval.HFN_RT_ATOM_CAS_FAST => jolt.vm.value.JVal.fixnum(1).word
+                        jolt.vm.eval.HFN_RT_ATOM_RESET_FAST => jolt.vm.value.JVal.true_val().word
+                        _ => nv.word
+                    }
+                    if au < of_len {
+                        let moff = au * OF_WORDS
+                        engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_ATOM | v_flag
+                        engine.obj_fast[moff + OF_WORD1] = nv.word
+                        return 1u8
+                    }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
+                    return 2u8
                 }
-                jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
-                return 2u8
-            }
-            return 0u8
-        }
                 jolt.vm.eval.HFN_RT_ATOM_PARTS => {
             if op_c < 1u64 { return 0u8 }
             let atm = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
