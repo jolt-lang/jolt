@@ -5204,11 +5204,17 @@ priv fn sp_flat_map_hash(key_word: u64, mask: u64) -> u64 {
     ((key_word * 0x9E37_79B9_7F4A_7C15u64) >> 32u64) & mask
 }
 
+// HashMap-only state in the mirror flags. Rewriting OF_META for a new
+// object, an edit or a full mirror refresh clears both hints.
+const MAP_SEEN_BIT: u64 = 16u64 << 8u64
+const MAP_TRIED_BIT: u64 = 32u64 << 8u64
+
 @overflow(wrap)
 priv fn populate_map_flat_mirror(
     mut engine: JitEngine,
     heap: jolt.vm.heap.Heap,
-    oid: u64
+    oid: u64,
+    eager: bool
 ) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     if oid >= engine.obj_fast_len || oid >= heap.objs.len() || !heap.objs[oid].alive {
         return false
@@ -5242,32 +5248,37 @@ priv fn populate_map_flat_mirror(
             true
         }
         .HashMap { count, has_null, .. } => {
-            let stub = engine.pool.ensure_ptr_stub()
-            if stub == 0u64 {
+            // An update often reads an immutable map once before replacing
+            // it. Wait for reuse before walking the entire trie. A method
+            // table has its own lifetime and still warms on the first hit.
+            if has_null || count == 0u32 || count > 4096u32 || (cur_meta & MAP_TRIED_BIT) != 0 {
                 return false
             }
-            if has_null || count == 0u32 || count > 4096u32 {
+            if !eager && (cur_meta & MAP_SEEN_BIT) == 0 {
+                engine.obj_fast[moff + OF_META] = cur_meta | MAP_SEEN_BIT
                 return false
             }
-            let pairs = jolt.vm.ops.map_entries_raw(heap, jolt.vm.value.JVal.obj_id(oid.to_u32()))
-            let n = pairs.len()
-            if n == 0u64 || n != count.to_u64() {
-                return false
-            }
-            for i in 0..n {
-                if !sp_is_flat_map_key(pairs[i].0) {
-                    return false
-                }
-            }
+            // The pool is append-only until a full refresh. Do not rescan
+            // mixed-key maps or retry a reservation that cannot fit.
+            engine.obj_fast[moff + OF_META] = cur_meta | MAP_TRIED_BIT
             let cap: u64 = 16u64
-            let min_cap = n * 2u64
-            while cap < min_cap {
+            let n = count.to_u64()
+            while cap < n * 2u64 {
                 cap = cap << 1u64
             }
             let need = cap * 2u64
             let poff = engine.map_pool_len
             if poff + need > MAP_POOL_MAX_U64S {
                 return false
+            }
+            let stub = engine.pool.ensure_ptr_stub()
+            if stub == 0u64 {
+                return false
+            }
+            let pairs = jolt.vm.ops.map_entries_raw(heap, jolt.vm.value.JVal.obj_id(oid.to_u32()))
+            if pairs.len() != n { return false }
+            for i in 0..n {
+                if !sp_is_flat_map_key(pairs[i].0) { return false }
             }
             if grow_u64_vec(mut engine.map_pool, mut engine.map_pool_addr, stub, poff + need, MAP_POOL_INIT_U64S) {
                 engine.ctx_sparkplug_static_ready = false
@@ -8114,7 +8125,7 @@ priv fn fast_sp_user_host_leaf(
                     && engine.obj_fast[off + OF_WORD2] == 0
                 {
                     engine.obj_fast[off + OF_WORD2] = 1
-                    let _ = populate_map_flat_mirror(mut engine, vm.heap, mtbl.as_obj_id().to_u64())
+                    let _ = populate_map_flat_mirror(mut engine, vm.heap, mtbl.as_obj_id().to_u64(), true)
                 }
             }
             engine.burst_regs[dst_idx] = exact.word
@@ -9898,7 +9909,7 @@ priv fn fast_sparkplug_leaf_helper(
             } else {
                 let res = jolt.vm.ops.coll_get(vm.heap, coll, key, nf)
                 if coll.is_obj() {
-                    let _ = populate_map_flat_mirror(mut engine, vm.heap, coll.as_obj_id().to_u64())
+                    let _ = populate_map_flat_mirror(mut engine, vm.heap, coll.as_obj_id().to_u64(), false)
                 }
                 res
             }
@@ -10346,7 +10357,7 @@ priv fn fast_sparkplug_leaf_helper(
         } else {
             let res = jolt.vm.ops.coll_get(vm.heap, coll, key, jolt.vm.value.JVal.nil())
             if coll.is_obj() {
-                let _ = populate_map_flat_mirror(mut engine, vm.heap, coll.as_obj_id().to_u64())
+                let _ = populate_map_flat_mirror(mut engine, vm.heap, coll.as_obj_id().to_u64(), false)
             }
             res
         }
@@ -10437,7 +10448,7 @@ priv fn fast_sparkplug_leaf_helper(
         let kw = jolt.vm.value.JVal.keyword_id(ic.kw_id)
         let rv = jolt.vm.ops.coll_get(vm.heap, obj, kw, jolt.vm.value.JVal.nil())
         if obj.is_obj() {
-            let _ = populate_map_flat_mirror(mut engine, vm.heap, obj.as_obj_id().to_u64())
+            let _ = populate_map_flat_mirror(mut engine, vm.heap, obj.as_obj_id().to_u64(), false)
         }
         engine.burst_regs[cur_local_base + op_a] = rv.word
         return 1u8
@@ -12463,7 +12474,7 @@ priv fn dispatch_sparkplug_helper(
             let kw = jolt.vm.value.JVal.keyword_id(ic.kw_id)
             let rv = jolt.vm.ops.coll_get(vm.heap, obj, kw, jolt.vm.value.JVal.nil())
             if obj.is_obj() {
-                let _ = populate_map_flat_mirror(mut engine, vm.heap, obj.as_obj_id().to_u64())
+                let _ = populate_map_flat_mirror(mut engine, vm.heap, obj.as_obj_id().to_u64(), false)
             }
             engine.burst_regs[cur_local_base + op_a.to_u64()] = rv.word
             (.Completed, frame_count)
