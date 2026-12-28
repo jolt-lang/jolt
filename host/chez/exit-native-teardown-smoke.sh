@@ -37,6 +37,7 @@ cat > "$work/fx.c" <<'CEOF'
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 static volatile int torn = 0, stop = 0;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -90,6 +91,48 @@ void fx_read(void) {
   if (pipe(fds) != 0 || (in = fdopen(fds[0], "r")) == NULL) abort();
   if (fgets(line, sizeof line, in) == NULL) abort();
 }
+/* waits in dprintf, whose stream has no lock at all in glibc until 2.37 */
+void fx_dprintf(void) {
+  int fds[2];
+  char *big = malloc(1 << 20);
+  if (big == NULL || pipe(fds) != 0) abort();
+  memset(big, 'x', (1 << 20) - 1);
+  big[(1 << 20) - 1] = 0;
+  dprintf(fds[1], "%s", big);
+  abort();
+}
+/* the library's own threads writing one C stream, which its teardown joins: they
+   run on during the exit, and each has to let go of the stream for the next */
+static FILE *log_file;
+static int log_fds[2];
+static volatile int log_stop = 0;
+static pthread_t log_threads[4];
+static void *log_write(void *a) {
+  static const char text[8192];
+  while (!log_stop) fwrite(text, 1, sizeof text, log_file);
+  return a;
+}
+static void *log_read(void *a) {
+  char text[4096];
+  while (read(log_fds[0], text, sizeof text) > 0) usleep(500);
+  return a;
+}
+static void log_end(void) {
+  int i;
+  log_stop = 1;
+  for (i = 0; i < 3; i++) pthread_join(log_threads[i], NULL);
+  close(log_fds[1]);
+  pthread_join(log_threads[3], NULL);
+  printf("log-ended\n");
+}
+void fx_log(void) {
+  int i;
+  if (pipe(log_fds) != 0 || (log_file = fdopen(log_fds[1], "w")) == NULL) abort();
+  setvbuf(log_file, NULL, _IONBF, 0);
+  for (i = 0; i < 4; i++)
+    if (pthread_create(&log_threads[i], NULL, i < 3 ? log_write : log_read, NULL) != 0) abort();
+  atexit(log_end);
+}
 CEOF
 # shellcheck disable=SC2086
 cc $shared "$work/fx.c" -pthread -o "$work/libfx.$soext"
@@ -104,6 +147,8 @@ setup="(require '[jolt.ffi :as ffi])
 (ffi/defcfn fx-atexit \"fx_atexit\" [:pointer] :void)
 (ffi/defcfn fx-say \"fx_say\" [] :void)
 (ffi/defcfn fx-read \"fx_read\" [] :void :blocking)
+(ffi/defcfn fx-dprintf \"fx_dprintf\" [] :void :blocking)
+(ffi/defcfn fx-log \"fx_log\" [] :void)
 (defn daemon [f] (doto (Thread. f) (.setDaemon true) (.start)))
 (fx-init)"
 prelude="$setup
@@ -184,6 +229,9 @@ reader='(daemon (fn [] (fx-read))) (Thread/sleep 200) (fx-say)'
 check "a thread waiting on a C stream" 7 "from-c" "$reader (System/exit 7)"
 check "a thread waiting on a C stream, off the main thread" 5 "from-c" \
   "$reader (.start (Thread. (fn [] (System/exit 5)))) (Thread/sleep 30000)"
+check "a thread waiting in dprintf" 7 "" '(daemon (fn [] (fx-dprintf))) (Thread/sleep 200) (System/exit 7)'
+check "a library's own threads busy with one C stream" 7 "log-ended" \
+  '(fx-log) (Thread/sleep 200) (System/exit 7)'
 
 # A teardown that never finishes can still be interrupted.
 case_begin

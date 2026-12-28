@@ -252,19 +252,34 @@ static void jolt_exe_stop_threads(void) {
   while (__atomic_load_n(&jolt_exe_held, __ATOMIC_SEQ_CST) < sent
          && jolt_exe_ms_until(&end) > 0)
     jolt_exe_nap(50);
-  pthread_mutex_unlock(&jolt_exe_threads_mu);}
+  pthread_mutex_unlock(&jolt_exe_threads_mu);
+}
 
 /* exit() flushes every stream, and from glibc 2.39 takes each one's lock for it. A
    thread waiting for input in fgets has its stream's, and the exit waited with it.
-   The older glibc, macOS and bionic take none there; so a stream that is locked now
-   is told to do without. The list is glibc's own, exported but in no header. */
+   The older glibc, macOS and bionic take none there; so a stream that a stopped
+   thread has the lock of is told to do without. No other one is: a library's own
+   threads still run, and one that is writing would leave the lock taken, with the
+   next to write waiting for it for good. vdprintf's stream has no lock at all until
+   glibc 2.37. The list is glibc's own, exported but in no header, as is its lock,
+   which exit() takes too. */
 static void jolt_exe_unlock_streams(void) {
 #ifdef __GLIBC__
+  struct stream_lock { int lock, count; void *owner; } *l;   /* its _IO_lock_t */
   FILE **all = (FILE **)dlsym(NULL, "_IO_list_all"), *f;
-  if (all == NULL) return;
+  void (*lock)(void) = (void (*)(void))dlsym(NULL, "_IO_list_lock");
+  void (*unlock)(void) = (void (*)(void))dlsym(NULL, "_IO_list_unlock");
+  struct jolt_exe_thread *t;
+  if (all == NULL || lock == NULL || unlock == NULL) return;
+  pthread_mutex_lock(&jolt_exe_threads_mu);
+  lock();
   for (f = *all; f != NULL; f = f->_chain)
-    if (ftrylockfile(f) == 0) funlockfile(f);
-    else __fsetlocking(f, FSETLOCKING_BYCALLER);
+    if ((l = (struct stream_lock *)f->_lock) != NULL)
+      for (t = jolt_exe_threads; t != NULL; t = t->next)
+        if (l->owner == (void *)t->self && !pthread_equal(t->self, jolt_exe_ender))
+          __fsetlocking(f, FSETLOCKING_BYCALLER);
+  unlock();
+  pthread_mutex_unlock(&jolt_exe_threads_mu);
 #endif
 }
 
