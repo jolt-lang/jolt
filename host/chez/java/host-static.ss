@@ -3248,6 +3248,21 @@
            ((cdr c) arg ...)
            (host-new-site-miss site class arg ...))))))
 
+;; The constructor alone, for a caller that writes the call out itself: a call a
+;; macro makes has no source position, so a throwable built by it had no line.
+(define (host-new-site-resolve site class)
+  (let* ((epoch class-ctor-epoch) (ctor (host-new-ctor class)))
+    (if ctor
+        (begin (set-box! site (cons epoch ctor)) ctor)
+        (lambda args (apply host-new class args)))))
+(define-syntax host-new-site-ctor/i
+  (syntax-rules ()
+    ((_ site0 class)
+     (let* ((site site0) (c (unbox site)))
+       (if (and c (fx= (car c) class-ctor-epoch))
+           (cdr c)
+           (host-new-site-resolve site class))))))
+
 ;; Does jolt know CLASS — a simple, imported or qualified name — as a class, ctor
 ;; or no ctor: the runtime registers statics or a ctor for it, or the class graph
 ;; models it (java.lang.Number, an interface).
