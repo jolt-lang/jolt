@@ -88,6 +88,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `(read r)` over `#_x )` answered end of input and threw away the rest of the
   stream. A closing delimiter where a form is required is "Unmatched delimiter" and
   the next read goes on past it, after `#_`, `^`, `'`, `@` and `#'` too.
+- `(read)` from standard input takes a form of several lines. One that a line of
+  input ended inside of failed with `EOF while reading`.
+- `slurp` and `.read` into a char array hand over a `LineNumberingPushbackReader`'s or
+  `*in*`'s text as it is. They turned each `\r\n` into `\n`. A `.read` of one character
+  from `*in*` answers `\n` for either line end.
+- A `LineNumberingPushbackReader` over a `StringReader` buffers it, as on the JVM: once
+  one has read, the `StringReader` is at its end.
+- After a read that failed over the program's own `java.io.Reader`, the next one could
+  throw `Pushback buffer overflow`, and `getLineNumber` was ahead.
+- A list `clojure.edn/read` takes off a `LineNumberingPushbackReader` has no `:line` and
+  `:column` metadata, as on the JVM.
+- `shuffle` takes any `java.util.Collection`, an `ArrayList` say, and `seq` a type that
+  implements `java.util.Map`. `to-array`, `vec` and `sort` of a type ask for its
+  `toArray`, its iterator or its entries, and refuse one that is only `Seqable`.
+- A read that fails leaves its stream where the JVM's does, past what it had read:
+  the whole map in `({:a} b)`, where the next read used to answer `:a`. One that
+  failed in `#inst`, `#=`, a regex or `1/0` had moved nothing on, so a loop that read
+  past errors met the same one forever. The line and column of the
+  `LispReader$ReaderException` are that place too.
+- `getLineNumber` and `getColumnNumber` of a `LineNumberingPushbackReader` after a
+  symbol, number, keyword or character count the character that ended it, which the
+  reader read and pushed back: a newline there is a line more.
+- A string or regex literal that spans lines in a source file with CRLF line endings
+  has `\n` between them, as on the JVM, and so does one read off a
+  `LineNumberingPushbackReader` or `with-in-str`. It had `\r\n`.
+- `read+string` at the end of input answers the text it read past, a trailing comment
+  say, and not `""`.
+- `^:a 1` is an IllegalArgumentException, "Metadata can only be applied to IMetas".
+- `reduce`, and `into`, `vec`, `mapv`, `sort` and the rest that fold with it, walk the
+  iterator of a type that is both `Iterable` and `Seqable`, and `every?`, `get-in` and
+  `select-keys` its seq even if it is an `IReduce`, as on the JVM.
+- `.getSimpleName` and `.getCanonicalName` of a nested class whose enclosing class jolt
+  does not have left the `$` in: `LispReader$ReaderException`, and not `ReaderException`.
+- `extend` takes any function-like value for a method: a keyword, a map, a set, a var
+  or a multimethod. Calling the method threw ClassCastException.
 - `:line` and `:column` metadata counts a lone carriage return as a line end, as
   `LineNumberingPushbackReader` does.
 - `proxy-super` works in a proxy of `APersistentVector`, `APersistentSet` or an

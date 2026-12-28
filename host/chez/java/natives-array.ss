@@ -1012,9 +1012,9 @@
 ;; An Object[] (any reference array) is its own to-array, as RT.toArray hands
 ;; one back uncopied; anything else is copied into a fresh Object[].
 (define (na-to-array coll)
-  (if (and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll)))
-      coll
-      (begin (check-to-array coll) (na-from-seq coll 'object))))
+  (cond ((and (jolt-array? coll) (na-ref-kind? (jolt-array-kind coll))) coll)
+        ((type->array-list coll) => (lambda (xs) (make-jolt-array (list->vector xs) 'object)))
+        (else (check-to-array coll) (na-from-seq coll 'object))))
 ;; vec copies from this backing, sort and sort-by write back to it.
 (set! ref-array-backing
   (lambda (coll)

@@ -11,8 +11,9 @@
 ;; (a code point, -1 at end of input), all off one cursor so they interleave.
 ;; clojure.main/repl-read is what wants the character: it skips whitespace one
 ;; character at a time before handing the rest to a form read. The default *in*
-;; reads real stdin through the host seams __stdin-read-line and, for a
-;; character read, __stdin-read-chunk, with a shared leftover buffer;
+;; reads real stdin through the host seams __stdin-read-line, __stdin-read-raw-line
+;; for a form and, for a character read, __stdin-read-chunk, with a shared leftover
+;; buffer;
 ;; with-in-str rebinds *in* to a string reader over one atom-held buffer, so
 ;; (read) consumes its form and a following (read-line) returns the REST of
 ;; that line — as in Clojure.
@@ -40,7 +41,7 @@
   (-read-form [rdr] "Next form; the reader-eof sentinel at end of input.")
   (-read+string [rdr eof-error? eof-value]
     "Next form plus the text consumed, trimmed as String.trim does, as
-    [form text]. On EOF: throws, or returns [eof-value \"\"] when eof-error? is false.")
+    [form text]. On EOF: throws, or returns [eof-value text] when eof-error? is false.")
   (-read-eof [rdr]
     "Raises end of input, as a read of this reader does when it finds nothing:
     the LispReader$ReaderException standing past the input.")
@@ -72,20 +73,30 @@
 (defn- reader-open! [closed]
   (when @closed (throw (java.io.IOException. "Stream closed"))))
 
+;; Both readers hold their text as it is, \r and all, and so does a bulk read, a
+;; slurp's among them. A character read folds each line end to one \n, as the
+;; LineNumberReader under a JVM *in* does: \r is read as \n, and the \n of a \r\n is
+;; past reading once its \r has been read. The index in s to read from:
+(defn- past-crlf [s p]
+  (if (and (pos? p) (< p (count s)) (= \newline (nth s p)) (= \return (nth s (dec p))))
+    (inc p)
+    p))
+(defn- fold-char [c] (if (= c \return) 10 (int c)))
+
 ;; read(cbuf, off, len): the first character blocks as .read does, the rest
 ;; come while more? says the reader already holds them, so over stdin this
 ;; answers what has arrived, up to the end of its line. The count, or
-;; -1 at end of input.
-(defn- read-chars [rdr more? buf off len]
+;; -1 at end of input. read1 is a read of one character, unfolded.
+(defn- read-chars [read1 more? buf off len]
   (if (zero? len)
     0
-    (let [c (-read-char rdr)]
+    (let [c (read1)]
       (if (neg? c)
         -1
         (do (aset buf off (char c))
             (loop [i 1]
               (if (and (< i len) (more?))
-                (let [c (-read-char rdr)]
+                (let [c (read1)]
                   (if (neg? c)
                     i
                     (do (aset buf (+ off i) (char c)) (recur (inc i)))))
@@ -99,7 +110,7 @@
   ;; reader and the port-backed ones cannot disagree about CRLF input.
   (reader-open! closed)
   (line-start! line-start true)
-  (let [r (__string-line-from s @pos)]
+  (let [r (__string-line-from s (past-crlf s @pos))]
     (when-not (nil? r)
       (reset! pos (nth r 1))
       (nth r 0))))
@@ -108,10 +119,15 @@
   (reader-open! closed)
   (let [r (__parse-next-numbered s @pos numbering #(reset! pos %))]
     (if (nil? r)
-      (do (line-start! line-start true) reader-eof)
+      (do (line-start! line-start true)
+          (reset! pos (count s))
+          reader-eof)
       (do (reset! pos (nth r 1))
           (line-start! line-start false)
           (nth r 0)))))
+
+;; read+string's text: what the read took, as the reference's reader hands it over
+(defn- read-text [s from to] (__jtrim (__fold-line-endings (subs s from to))))
 
 (defn- string-read+string [s pos line-start closed numbering eof-error? eof-value]
   (reader-open! closed)
@@ -122,20 +138,27 @@
           (reset! pos (count s))
           (if eof-error?
             (__read-eof s numbering)
-            [eof-value ""]))
+            [eof-value (read-text s p (count s))]))
       (do (reset! pos (nth r 1))
           (line-start! line-start false)
-          [(nth r 0) (__jtrim (subs s p (nth r 1)))]))))
+          [(nth r 0) (read-text s p (nth r 1))]))))
 
 (defn- string-read-char [s pos line-start closed]
   (reader-open! closed)
+  (let [p (past-crlf s @pos)]
+    (if (< p (count s))
+      (let [c (fold-char (nth s p))]
+        (reset! pos (inc p))
+        (line-start! line-start (= c 10))
+        c)
+      (do (reset! pos p) (line-start! line-start true) -1))))
+
+(defn- string-read-raw-char [s pos closed]
+  (reader-open! closed)
   (let [p @pos]
     (if (< p (count s))
-      (let [c (int (get s p))]
-        (reset! pos (inc p))
-        (line-start! line-start (or (= c 10) (= c 13)))
-        c)
-      (do (line-start! line-start true) -1))))
+      (do (reset! pos (inc p)) (int (nth s p)))
+      -1)))
 
 (defn __string-reader
   "A reader over string s (the with-in-str expansion calls this)."
@@ -144,6 +167,7 @@
         line-start (atom [true true])
         closed (atom false)
         more? (fn [] (< @pos (count s)))
+        read1 (fn [] (string-read-raw-char s pos closed))
         numbering (__numbering)]
     (reify IReader
       (-read-line [_] (string-read-line s pos line-start closed))
@@ -159,8 +183,8 @@
       (-at-line-start? [_] (nth @line-start 0))
       java.io.Reader
       (read [this] (-read-char this))
-      (read [this buf] (read-chars this more? buf 0 (alength buf)))
-      (read [this buf off len] (read-chars this more? buf off len))
+      (read [this buf] (read-chars read1 more? buf 0 (alength buf)))
+      (read [this buf off len] (read-chars read1 more? buf off len))
       (readLine [this] (-read-line this))
       (unread [this c] (reader-open! closed) (-unread-char this c))
       (atLineStart [this] (-at-line-start? this))
@@ -183,84 +207,107 @@
 (defn- stdin-more? []
   (let [sp @stdin-buf] (< (nth sp 1) (count (nth sp 0)))))
 (defn- stdin-drop! [s p] (__numbering-advance! stdin-numbering s 0 p))
-(defn- stdin-line! [line]
-  (when-not (nil? line)
-    (let [l (str line "\n")] (__numbering-advance! stdin-numbering l 0 (count l))))
-  line)
+(defn- stdin-count! [text] (__numbering-advance! stdin-numbering text 0 (count text)))
+;; Is text's last character a line end?
+(defn- line-ended? [text]
+  (and (pos? (count text)) (let [c (nth text (dec (count text)))] (or (= c \newline) (= c \return)))))
+
+;; Lets go of what the buffer has had read. A \r just read stays in front, for
+;; past-crlf to see.
+(defn- stdin-compact! []
+  (let [sp @stdin-buf
+        s (nth sp 0)
+        p (nth sp 1)
+        from (if (and (pos? p) (= \return (nth s (dec p)))) (dec p) p)]
+    (stdin-drop! s from)
+    (reset! stdin-buf [(subs s from) (- p from)])))
+
+;; More of stdin, text, after what the buffer has unread; false when text is nil,
+;; the end of input.
+(defn- stdin-add! [text]
+  (if (nil? text)
+    false
+    (do (stdin-compact!)
+        (swap! stdin-buf (fn [sp] [(str (nth sp 0) text) (nth sp 1)]))
+        true)))
 
 ;; A character read can leave the buffer holding part of a line. A form parse
 ;; must not see that part as the whole input, or a token cut off at its end
 ;; reads short ("ab" of "abc"), so the rest of the line comes first. nil from
 ;; the line seam means the input ended there, unterminated.
 (defn- stdin-finish-line! []
+  (when (and (stdin-more?) (not (line-ended? (nth @stdin-buf 0))))
+    (stdin-add! (__stdin-read-raw-line))))
+
+(defn- stdin-read-line []
   (let [sp @stdin-buf
         s (nth sp 0)
-        p (nth sp 1)]
-    (when (and (< p (count s)) (not= \newline (nth s (dec (count s)))))
-      (let [line (__stdin-read-line)]
-        (when-not (nil? line)
-          (stdin-drop! s p)
-          (reset! stdin-buf [(str (subs s p) line "\n") 0]))))))
+        r (__string-line-from s (past-crlf s (nth sp 1)))]
+    (if (and r (or (< (nth r 1) (count s)) (line-ended? s)))
+      (do (reset! stdin-buf [s (nth r 1)]) (nth r 0))
+      ;; the rest of the line, all of it or what a character read left, is still
+      ;; to come off stdin, and nil there means it ended unterminated
+      (let [head (when r (nth r 0))]
+        (stdin-drop! s (count s))
+        ;; the seam passes over the \n of a \r\n whose \r is read
+        (when (and (nil? r) (pos? (count s)) (= \return (nth s (dec (count s))))) (stdin-count! "\n"))
+        (reset! stdin-buf ["" 0])
+        (let [tail (__stdin-read-line)]
+          (if (nil? tail)
+            head
+            (do (stdin-count! (str tail "\n")) (str head tail))))))))
+
+;; Reads a form off the buffer, taking more of stdin until one is whole. Where the
+;; read started, and the seam's [text end form], end nil at end of input.
+(defn- stdin-parse []
+  (reader-open! stdin-closed)
+  (stdin-finish-line!)
+  ;; the seam's text is the buffer's and more, so most of a buffer that is read goes
+  (let [sp @stdin-buf]
+    (when (> (* 2 (nth sp 1)) (count (nth sp 0))) (stdin-compact!)))
+  (let [sp @stdin-buf
+        p (nth sp 1)
+        r (__parse-next-arriving (nth sp 0) p stdin-numbering
+                                 (fn [s end] (reset! stdin-buf [s end]))
+                                 __stdin-read-raw-line)
+        end (nth r 1)]
+    (reset! stdin-buf [(nth r 0) (if (nil? end) (count (nth r 0)) end)])
+    (line-start! stdin-line-start (nil? end))
+    [p r]))
+
+(defn- stdin-read-char [fold?]
+  (reader-open! stdin-closed)
+  (loop []
+    (let [sp @stdin-buf
+          s (nth sp 0)
+          p (if fold? (past-crlf s (nth sp 1)) (nth sp 1))]
+      (cond
+        (< p (count s))
+          (let [c (nth s p)]
+            (reset! stdin-buf [s (inc p)])
+            (if fold? (fold-char c) (int c)))
+        (do (reset! stdin-buf [s p]) (stdin-add! (__stdin-read-chunk))) (recur)
+        :else -1))))
 
 (def ^:dynamic *in*
   (reify IReader
     (-read-line [_]
       (reader-open! stdin-closed)
       (line-start! stdin-line-start true)
-      (let [sp @stdin-buf
-            s (nth sp 0)
-            p (nth sp 1)]
-        (if (< p (count s))
-          (let [i (str-find "\n" s p)]
-            (if (nil? i)
-              ;; a character read left part of a line: the rest of it is still
-              ;; to come off stdin, and nil there means it ended unterminated
-              (let [head (subs s p)]
-                (stdin-drop! s (count s))
-                (reset! stdin-buf ["" 0])
-                (let [tail (stdin-line! (__stdin-read-line))]
-                  (if (nil? tail) head (str head tail))))
-              (do (reset! stdin-buf [s (inc i)]) (subs s p i))))
-          (do (stdin-drop! s (count s))
-              (reset! stdin-buf ["" 0])
-              (stdin-line! (__stdin-read-line))))))
+      (stdin-read-line))
     (-read-form [_]
-      (reader-open! stdin-closed)
-      (stdin-finish-line!)
-      (loop []
-        (let [sp @stdin-buf
-              s (nth sp 0)
-              p (nth sp 1)
-              r (__parse-next-numbered s p stdin-numbering #(reset! stdin-buf [s %]))]
-          (if (nil? r)
-            (let [line (__stdin-read-line)]
-              (if (nil? line)
-                (do (line-start! stdin-line-start true) reader-eof)
-                (do (stdin-drop! s p)
-                    (reset! stdin-buf [(str (subs s p) line "\n") 0]) (recur))))
-            (do (reset! stdin-buf [s (nth r 1)])
-                (line-start! stdin-line-start false)
-                (nth r 0))))))
+      (let [r (nth (stdin-parse) 1)]
+        (if (nil? (nth r 1)) reader-eof (nth r 2))))
     (-read+string [_ eof-error? eof-value]
-      (reader-open! stdin-closed)
-      (stdin-finish-line!)
-      (loop []
-        (let [sp @stdin-buf
-              s (nth sp 0)
-              p (nth sp 1)
-              r (__parse-next-numbered s p stdin-numbering #(reset! stdin-buf [s %]))]
-          (if (nil? r)
-            (let [line (__stdin-read-line)]
-              (if (nil? line)
-                (do (line-start! stdin-line-start true)
-                    (if eof-error?
-                      (__read-eof s stdin-numbering)
-                      [eof-value ""]))
-                (do (stdin-drop! s p)
-                    (reset! stdin-buf [(str (subs s p) line "\n") 0]) (recur))))
-            (do (reset! stdin-buf [s (nth r 1)])
-                (line-start! stdin-line-start false)
-                [(nth r 0) (__jtrim (subs s p (nth r 1)))])))))
+      (let [pr (stdin-parse)
+            p (nth pr 0)
+            r (nth pr 1)
+            s (nth r 0)
+            end (nth r 1)]
+        (cond
+          end        [(nth r 2) (read-text s p end)]
+          eof-error? (__read-eof s stdin-numbering)
+          :else      [eof-value (read-text s p (count s))])))
     (-read-eof [_] (__read-eof (nth @stdin-buf 0) stdin-numbering))
     ;; A character comes off the same buffer the form and line ops read, so the
     ;; three interleave: clojure.main/repl-read skips whitespace character by
@@ -269,21 +316,9 @@
     ;; what stdin already holds, up to the end of its line, and waits only
     ;; for the first character, as .read on the JVM's stdin reader does.
     (-read-char [_]
-      (reader-open! stdin-closed)
-      (loop []
-        (let [sp @stdin-buf
-              s (nth sp 0)
-              p (nth sp 1)]
-          (if (< p (count s))
-            (let [c (int (get s p))]
-              (reset! stdin-buf [s (inc p)])
-              (line-start! stdin-line-start (or (= c 10) (= c 13)))
-              c)
-            (let [chunk (__stdin-read-chunk)]
-              (if (nil? chunk)
-                (do (line-start! stdin-line-start true) -1)
-                (do (stdin-drop! s (count s))
-                    (reset! stdin-buf [chunk 0]) (recur))))))))
+      (let [c (stdin-read-char true)]
+        (line-start! stdin-line-start (or (= c 10) (neg? c)))
+        c))
     (-unread-char [_ _c]
       (let [sp @stdin-buf
             p (nth sp 1)]
@@ -294,8 +329,8 @@
     (-at-line-start? [_] (nth @stdin-line-start 0))
     java.io.Reader
     (read [this] (-read-char this))
-    (read [this buf] (read-chars this stdin-more? buf 0 (alength buf)))
-    (read [this buf off len] (read-chars this stdin-more? buf off len))
+    (read [this buf] (read-chars #(stdin-read-char false) stdin-more? buf 0 (alength buf)))
+    (read [this buf off len] (read-chars #(stdin-read-char false) stdin-more? buf off len))
     (readLine [this] (-read-line this))
     (unread [this c] (reader-open! stdin-closed) (-unread-char this c))
     (atLineStart [this] (-at-line-start? this))

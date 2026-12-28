@@ -51,7 +51,7 @@
 ;; the result carries the source map's own key objects.
 (defn select-keys [map keyseq]
   (reduce (fn [m k] (let [e (find map k)] (if (nil? e) m (conj m e))))
-          (with-meta {} (meta map)) keyseq))
+          (with-meta {} (meta map)) (jolt.host/seq-walk-source keyseq)))
 
 ;; some? lives in the top leaf block now (forward refs are errors).
 ;; identity, not = — the reference bodies are Util/identical, and a mixed-type
@@ -131,7 +131,7 @@
 (def ^:private absent-sentinel (atom nil))
 
 (defn get-in
-  ([m ks] (reduce get m ks))
+  ([m ks] (reduce get m (jolt.host/seq-walk-source ks)))
   ([m ks not-found]
    (let [sentinel absent-sentinel]
      (loop [m m ks (seq ks)]
@@ -184,7 +184,7 @@
 ;; reference compiles to, so (identical? max (var-get #'max)) holds. An overlay
 ;; definition here replaced the root with a second, different fn.
 
-(defn reverse [coll] (reduce conj (list) coll))
+(defn reverse [coll] (reduce conj (list) (jolt.host/seq-walk-source coll)))
 
 ;; An empty coll of the same category, carrying the receiver's metadata (Clojure's
 ;; .empty() does EMPTY.withMeta(meta())). Sorted colls keep their comparator (the

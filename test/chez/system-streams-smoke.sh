@@ -60,6 +60,24 @@ c
 check d "$(run '(println [(.read System/in) (.read System/in)])' 'AB')" "[65 66]"
 check d2 "$(run '(println (.read System/in))')" "-1"
 
+# a form takes as many lines as it has, and leaves the rest of its last one; one
+# past the size where each line is parsed for (reader.ss arriving-small) too
+check rd1 "$(run '(println (pr-str [(read) (read) (read-line) (read) (read *in* false :eof)]))' '(a
+ "b
+c" ;)
+) d e
+[1
+2]')" '[(a "b\nc") d " e" [1 2] :eof]'
+check rd2 "$(run '(println (pr-str (try (read) (catch Exception e (ex-message e)))))' '(a
+b')" '"java.lang.RuntimeException: EOF while reading, starting at line 1"'
+check rd3 "$({ echo '['; i=0; while [ $i -lt 400 ]; do echo '{:a "x)" :b [1 2] :c \\]} ; ]'; i=$((i+1)); done; echo '] :z'; } \
+  | JOLT_QUIET=1 "$jolt" -e '(println [(count (read)) (read)])' 2>/dev/null | tail -1)" "[400 :z]"
+# a slurp is the bytes, and a character read folds each line end
+cr="$(printf 'a\rb\r\nc')"
+check cr1 "$(run '(println (pr-str (slurp *in*)))' "$cr")" '"a\rb\r\nc"'
+check cr2 "$(run '(println (vec (repeatedly 6 (fn [] (.read *in*)))))' "$cr")" "[97 10 98 10 99 -1]"
+check cr3 "$(run '(println (pr-str [(read-line) (.read *in*) (.read *in*) (slurp *in*)]))' "$cr")" '["a" 98 10 "\nc"]'
+
 # *in* over real stdin is a java.io.Reader, as the JVM's is (#1380): io/reader
 # takes it, and .read / .readLine share the cursor read-line uses.
 check in1 "$(run '(println (.readLine (clojure.java.io/reader *in*)))' 'line1

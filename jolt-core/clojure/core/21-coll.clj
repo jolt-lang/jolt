@@ -13,11 +13,12 @@
 ;; Clojure. Collections only — a string is seqable but not shuffleable, as on
 ;; the JVM (Collections/shuffle wants a Collection).
 (defn shuffle [coll]
-  ;; Collections/shuffle wants a java.util.Collection — a map is not one
-  (when (or (not (coll? coll)) (map? coll))
+  ;; Collections/shuffle wants a java.util.Collection — a map is not one, and
+  ;; an ArrayList is
+  (when-not (instance-check "java.util.Collection" coll)
     (jolt.host/cast-throw coll "java.util.Collection"
                           "Cannot invoke \"java.util.Collection.toArray()\" because \"c\" is null"))
-  (loop [v (vec coll) i (dec (count v))]
+  (loop [v (vec (to-array coll)) i (dec (count v))]
     (if (pos? i)
       (let [j (rand-int (inc i))
             t (nth v i)]
@@ -167,7 +168,7 @@
      ;; defer (seq coll) into the lazy-seq so a side-effecting source is not
      ;; realized at construction (dedupe is lazy, like Clojure's).
      (lazy-seq
-       (let [s (seq coll)]
+       (let [s (jolt.host/iter-seq coll)]
          (if s
            (cons (first s) (step (rest s) (first s)))
            nil))))))

@@ -1361,10 +1361,7 @@
     ((_) (fx+ jch-graph-epoch jolt-proto-epoch))))
 
 (define (rtag-method rtag name argc)
-  (let ((m (find-method-any-protocol-arity rtag name argc)))
-    (if (or (not m) (procedure? m))
-        m
-        (lambda args (apply jolt-invoke m args)))))
+  (find-method-any-protocol-arity rtag name argc))
 
 (define (jrdesc-derive-ifc d record?)
   (let ((tag (jrdesc-tag d))
@@ -2358,9 +2355,27 @@
 
 (define protocol-impl-hook (lambda (proto method fn) #f))
 
-(define (register-protocol-method type-tag proto method fn)
-  (protocol-impl-hook proto method fn)
-  (note-reduce-impl! type-tag proto fn)
+(define (protocol-impl-procedure proto method f)
+  (cond
+    ((procedure? f) f)
+    ((jolt-nil? f)
+     (lambda (obj . args)
+       (protocol-miss-throw proto method obj)))
+    (else
+     (case-lambda
+       ((a) (jolt-invoke1 f a))
+       ((a b) (jolt-invoke2 f a b))
+       ((a . more) (apply jolt-invoke f a more))))))
+
+(define (register-protocol-method type-tag proto method
+         impl)
+  (protocol-impl-hook proto method impl)
+  (let ((fn (protocol-impl-procedure proto method impl)))
+    (note-reduce-impl! type-tag proto fn)
+    (register-protocol-procedure type-tag proto method fn)))
+
+(define (register-protocol-procedure type-tag proto method
+         fn)
   (jolt-with-mutex
     rec-tbl-mu
     (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
@@ -2434,9 +2449,7 @@
   (let loop ((es (tmi-entries type-tag method)))
     (cond
       ((not (pair? es)) #f)
-      ((or (not (procedure? (cdar es)))
-           (proc-accepts? (cdar es) nargs))
-       (cdar es))
+      ((proc-accepts? (cdar es) nargs) (cdar es))
       (else (loop (cdr es))))))
 
 (define (type-satisfies? type-tag proto)
@@ -3797,7 +3810,8 @@
   "__reduces-itself?"
   (lambda (coll)
     (and (or (iface-method coll "reduce" 3)
-             (user-coll-reduce coll))
+             (user-coll-reduce coll)
+             (iterable-type? coll))
          #t)))
 
 (define (protocol-dispatch1 proto-name method-name obj)
@@ -6042,10 +6056,107 @@
   (lambda (x)
     (jolt-seq (record-method-dispatch x "iterator" jolt-nil))))
 
+(define (declared-type-isa? x c)
+  (if (jrec? x) (jrec-type-isa? x c) (reify-isa? x c)))
+
+(define (iface-map-entries? v)
+  (and (or (jrec? v) (jreify? v))
+       (not (iface-prefers-seq? v))
+       (not (iface-method v "iterator" #f))
+       (iface-method v "entrySet" #f)
+       (declared-type-isa? v "java.util.Map")))
+
+(register-seq-arm!
+  iface-map-entries?
+  (lambda (x)
+    (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))))
+
+(define iterable-class-name "java.lang.Iterable")
+
+(define (iterable-type? x)
+  (cond
+    ((jrec? x)
+     (and (not (jrec-record? x))
+          (iface-method x "iterator" 1)
+          (jrec-type-isa? x iterable-class-name)))
+    ((jreify? x)
+     (and (iface-method x "iterator" 1)
+          (reify-isa? x iterable-class-name)))
+    (else #f)))
+
+(define (iterable-iterator x)
+  (and (iterable-type? x)
+       (record-method-dispatch x "iterator" jolt-nil)))
+
+(define (iter-seq coll)
+  (let ((it (iterable-iterator coll)))
+    (cond
+      ((not it) (jolt-seq coll))
+      ((jiterator? it) (jiterator-as-seq it))
+      (else (jolt-seq (iterator-cursor->seq it))))))
+
+(def-var! "jolt.host" "iter-seq" iter-seq)
+
+(define (iterable-stepper x)
+  (let ((it (iterable-iterator x)))
+    (cond
+      ((not it) #f)
+      ((jiterator? it)
+       (lambda ()
+         (if (rd-iterator-has-next? it)
+             (rd-iterator-next it)
+             reduce-iter-done)))
+      (else
+       (let ((has? (iterator-seq-method it "hasNext"))
+             (next (iterator-seq-method it "next")))
+         (lambda ()
+           (if (jolt-truthy? (has? it))
+               (next it)
+               reduce-iter-done)))))))
+
+(set! jolt-reduce-iter-hook iterable-stepper)
+
+(define (iterable->list x)
+  (let ((step (iterable-stepper x)))
+    (and step
+         (let loop ((acc '()))
+           (let ((v (step)))
+             (if (eq? v reduce-iter-done)
+                 (reverse acc)
+                 (loop (cons v acc))))))))
+
+(define (type->array-list x)
+  (and (or (and (jrec? x) (not (jrec-record? x))) (jreify? x))
+       (cond
+         ((declared-type-isa? x "java.util.Collection")
+          (seq->list
+            (jolt-seq (record-method-dispatch x "toArray" jolt-nil))))
+         ((iterable->list x))
+         ((declared-type-isa? x "java.util.Map")
+          (seq->list
+            (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))))
+         (else (to-array-refuse x)))))
+
+(define (seq-walk-source coll)
+  (if (or (jrec? coll) (jreify? coll) (user-coll-reduce coll))
+      (jolt-seq coll)
+      coll))
+
+(def-var! "jolt.host" "seq-walk-source" seq-walk-source)
+
+(def-var!
+  "jolt.host"
+  "set-source"
+  (lambda (coll)
+    (if (iface-method coll "reduce" 3)
+        coll
+        (seq-walk-source coll))))
+
 (define (iface-seqable? v)
   (and (or (jrec? v) (jreify? v))
        (or (and (iface-method v "seq" #f) #t)
-           (and (iface-method v "iterator" #f) #t))))
+           (and (iface-method v "iterator" #f) #t)
+           (iface-map-entries? v))))
 
 (define (jolt-satisfies? proto obj)
   (if (and (jrec? obj) (pmap? proto))
