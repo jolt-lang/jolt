@@ -5581,6 +5581,26 @@ test "jolt_jit_sparkplug_handlers_and_bindings_top_and_inline_reentry" {
                 .MutCell { val } => assert val.as_fixnum() == 1i64
                 _ => assert false
             }
+
+            // 5) A rejecting validator must run once, even on a JIT bailout.
+            let calls = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.fixnum(0) })
+            let validator = make_proto("sp_reject", 1u16, 3u16, [
+                jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 1u8, 0u16),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_MUT_CELL, 2u8, 1u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_INC, 2u8, 2u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_STORE_MUT_CELL, 1u8, 2u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 0u8, 0u8, 0u8),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+            ], [calls])
+            let vpid = jolt.vm.eval.register_proto(mut vm, move validator).ok() ?? 0u32
+            let reject = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: vpid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+            jolt.vm.var_ns.set_var_validator(mut vm.env, dyn_vid, reject)
+            let (r5, _, _, _) = run_sparkplug_test_vm(mut vm, b_pid, [], 10_000u64, 1u64)
+            assert r5.is_err()
+            match vm.heap.objs[calls.as_obj_id().to_u64()].obj {
+                .MutCell { val } => assert val.as_fixnum() == 1i64
+                _ => assert false
+            }
         }
     }
 }

@@ -12051,7 +12051,13 @@ priv fn dispatch_sparkplug_helper(
                 if !var_v.is_var() {
                     return (.UnsupportedBeforeEffect, frame_count)
                 }
-                pairs.push((var_v.as_var_id(), val_v))
+                // A validator can throw, suspend or mutate state. Let the
+                // interpreter run it once, before publishing any bindings.
+                let vid = var_v.as_var_id()
+                if vid.to_u64() >= vm.env.vars.len() || !vm.env.vars[vid.to_u64()].validator.is_nil() {
+                    return (.UnsupportedBeforeEffect, frame_count)
+                }
+                pairs.push((vid, val_v))
             }
             let frame_idx = (base_frame_idx + frame_count - 1u64).to_u32()
             match jolt.vm.eval.push_binding_pairs(mut vm, slot, frame_idx, pairs) {
