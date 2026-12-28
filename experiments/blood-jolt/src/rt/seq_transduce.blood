@@ -5153,6 +5153,12 @@ priv fn build_folds_and_preds(
     // group-by(f, coll) — C3-SAFE persistent map of persistent vectors with fast loops!
     let pb_gb = ProtoBuilder.new("group-by", "clojure.core", 13u16)
     pb_gb.add_arity(2u16, false)
+    pb_gb.emit_abc(jolt.vm.bytecode.OP_MOVE, 3, 0, 0)
+    pb_gb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 1, 0)
+    pb_gb.emit_call_host(2, jolt.vm.eval.HFN_ST_TRY_GROUP_BY, 2)
+    let jgb_generic = pb_gb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 2)
+    pb_gb.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+    pb_gb.patch_jump(jgb_generic, pb_gb.pc())
     pb_gb.emit_load_const(2u8, vm.heap.empty_map_val)
     let jgb_slp = emit_realize_head_to_cls(mut pb_gb, 1u8, 3u8, h_lazy_unwrap, h_lazy_thunk, h_lazy_commit, h_seq_classify)
     let jgb_empty = emit_jump_if_cls_eq(mut pb_gb, 3u8, 0i16, 4u8, 5u8)

@@ -1492,6 +1492,34 @@ test "jolt_rt_core_frequencies_vector_keys" {
         "[[[:b 2] [1 2] [nil 2] [:a 1] [false 2] [true 1]] true true true {}]")
 }
 
+test "jolt_rt_core_group_by_pure_keys_and_fallback" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (do
+      (def labels [:a :b nil false])
+      (def ^:dynamic *groups* [:x :y])
+      (let [xs (subvec [30 0 2 3 2 0 1 3 0 50] 1 9)
+            by-label (fn [i] (nth labels (mod i 4)))
+            history (atom [])
+            f (fn [i] (swap! history conj i) (mod i 2))]
+        [(= (group-by by-label xs) {:a [0 0 0], nil [2 2], false [3 3], :b [1]})
+         (= (group-by even? (range 15 2 -3)) {false [15 9 3], true [12 6]})
+         (= (group-by by-label (range 9)) {:a [0 4 8], :b [1 5], nil [2 6], false [3 7]})
+         (with-redefs [labels [:i :j :k :l]] (= [0 4] (:i (group-by by-label (range 6)))))
+         (binding [*groups* [:u :v]] (= [:u :v] (vec (keys (group-by #(nth *groups* (mod % 2)) (range 4))))))
+         (= (group-by f (range 4)) {0 [0 2], 1 [1 3]}) @history
+         (= (group-by identity [1 2 1N 3 2N]) {1 [1 1N], 2 [2 2N], 3 [3]})
+         (= (group-by #(mod % 3) (range 1200)) (group-by #(do (identity %) (mod % 3)) (range 1200)))
+         (try (group-by #(nth labels %) (range 5)) :no-throw (catch Exception _ :threw))
+         (vec (map by-label (range 6)))
+         (vec (filter by-label (range 10)))
+         (reduce (fn [acc x] (nth [10 11] (mod (+ acc x) 2))) 0 (map inc (range 34)))]))
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[true true true true true true [0 1 2 3] true true :threw [:a :b nil false :a :b] [0 1 4 5 8 9] 11]")
+}
+
 test "jolt_rt_core_distinct_vector_lazy_batches" {
     let (vm, rt) = boot_vm()
     let src = """

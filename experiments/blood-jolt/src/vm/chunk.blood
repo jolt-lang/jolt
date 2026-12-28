@@ -19,6 +19,44 @@ priv fn unary(hid: u32, x: jolt.vm.value.JVal) -> jolt.vm.value.JVal {
     }
 }
 
+pub struct Unary {
+    hid: u32
+    math: jolt.vm.chunk_math.Program
+    lookup: jolt.vm.value.JVal
+}
+
+pub fn prepare_unary(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Unary> {
+    let hid = if f.is_host_fn() { f.as_host_fn_id() } else { jolt.vm.value.NO_ID }
+    let math = jolt.vm.chunk_math.Program.new()
+    let lookup = jolt.vm.value.JVal.nil()
+    match hid {
+        jolt.vm.eval.HFN_CORE_INC | jolt.vm.eval.HFN_CORE_DEC
+        | jolt.vm.eval.HFN_CORE_POS_Q | jolt.vm.eval.HFN_CORE_NEG_Q | jolt.vm.eval.HFN_CORE_ZERO_Q
+        | jolt.vm.eval.HFN_CORE_EVEN_Q | jolt.vm.eval.HFN_CORE_ODD_Q => ()
+        jolt.vm.value.NO_ID => {
+            if !jolt.vm.chunk_math.prepare_mapping(mut math, vm, f, 1, mut lookup) { return .None }
+        }
+        _ => return .None
+    }
+    .Some(Unary { hid, math: move math, lookup })
+}
+
+@inline(always)
+pub fn apply_unary(
+    heap: jolt.vm.heap.Heap, mut plan: Unary, x: jolt.vm.value.JVal
+) -> Option<jolt.vm.value.JVal> {
+    if plan.hid != jolt.vm.value.NO_ID {
+        let y = unary(plan.hid, x)
+        return if y.is_nil() { .None } else { .Some(y) }
+    }
+    if !x.is_fixnum() { return .None }
+    let r = jolt.vm.chunk_math.run(mut plan.math, x.as_fixnum(), 0)
+    if r == jolt.vm.chunk_math.MISS { return .None }
+    if plan.lookup.is_nil() { return .Some(jolt.vm.value.JVal.fixnum(r)) }
+    if r < 0 || r >= jolt.vm.ops.vec_count(heap, plan.lookup).to_i64() { return .None }
+    jolt.vm.ops.vec_nth(heap, plan.lookup, r.to_u32()).ok()
+}
+
 // The input can contain at most one vector leaf. Accumulate on the stack
 // so a miss allocates nothing and a hit copies into its final vector once.
 priv struct Output {
@@ -28,15 +66,9 @@ priv struct Output {
 
 @inline(always)
 priv fn append(
-    mut out: Output, hid: u32, mut plan: jolt.vm.chunk_math.Program, filter: bool, x: jolt.vm.value.JVal
+    heap: jolt.vm.heap.Heap, mut out: Output, mut plan: Unary, filter: bool, x: jolt.vm.value.JVal
 ) -> bool {
-    let y = if hid == jolt.vm.value.NO_ID {
-        if !x.is_fixnum() { return false }
-        let r = jolt.vm.chunk_math.run(mut plan, x.as_fixnum(), 0)
-        if r == jolt.vm.chunk_math.MISS { return false }
-        jolt.vm.value.JVal.fixnum(r)
-    } else { unary(hid, x) }
-    if y.is_nil() { return false }
+    let .Some(y) = apply_unary(heap, mut plan, x) else { return false }
     if !filter || jolt.vm.value.is_truthy(y) {
         out.items[out.len] = if filter { x } else { y }
         out.len += 1
@@ -49,17 +81,7 @@ priv fn try_transform(
     f: jolt.vm.value.JVal, input: jolt.vm.value.JVal, filter: bool
 ) -> bool {
     if !input.is_obj() { return false }
-    let hid = if f.is_host_fn() { f.as_host_fn_id() } else { jolt.vm.value.NO_ID }
-    let plan = jolt.vm.chunk_math.Program.new()
-    match hid {
-        jolt.vm.eval.HFN_CORE_INC | jolt.vm.eval.HFN_CORE_DEC
-        | jolt.vm.eval.HFN_CORE_POS_Q | jolt.vm.eval.HFN_CORE_NEG_Q | jolt.vm.eval.HFN_CORE_ZERO_Q
-        | jolt.vm.eval.HFN_CORE_EVEN_Q | jolt.vm.eval.HFN_CORE_ODD_Q => ()
-        jolt.vm.value.NO_ID => {
-            if !jolt.vm.chunk_math.prepare(mut plan, vm, f, 1) { return false }
-        }
-        _ => return false
-    }
+    let .Some(plan) = prepare_unary(vm, f) else { return false }
     let u = input.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return false }
     match vm.heap.objs[u].obj {
@@ -73,18 +95,18 @@ priv fn try_transform(
                 || !jolt.vm.value.fits_fixnum(cur + (n - 1).to_i64() * step) { return false }
             let v = cur
             for _ in 0..n {
-                if !append(mut out, hid, mut plan, filter, jolt.vm.value.JVal.fixnum(v)) { return false }
+                if !append(vm.heap, mut out, mut plan, filter, jolt.vm.value.JVal.fixnum(v)) { return false }
                 v += step
             }
             true
         }
         .ChunkedSeq { chunk_vec, offset, len, .. } => {
             if offset >= len || len - offset > 32 { return false }
-            transform_leaf(vm.heap, chunk_vec, offset, (len - offset).to_u64(), mut out, hid, mut plan, filter)
+            transform_leaf(vm.heap, chunk_vec, offset, (len - offset).to_u64(), mut out, mut plan, filter)
         }
         .VecSeq { vec_val, idx, end, rev: false, .. } if idx < end => {
             let n = std.num.min((end - idx).to_u64(), 32u64)
-            transform_leaf(vm.heap, vec_val, idx, n, mut out, hid, mut plan, filter)
+            transform_leaf(vm.heap, vec_val, idx, n, mut out, mut plan, filter)
         }
         _ => false
     }
@@ -92,12 +114,12 @@ priv fn try_transform(
 
 priv fn transform_leaf(
     heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, offset: u32, n: u64, mut out: Output,
-    hid: u32, mut plan: jolt.vm.chunk_math.Program, filter: bool
+    mut plan: Unary, filter: bool
 ) -> bool {
     let .Some(xs) = jolt.vm.ops.vec_chunk(heap, v, offset) else { return false }
     if xs.len() < n { return false }
     for i in 0..n {
-        if !append(mut out, hid, mut plan, filter, jolt.vm.value.JVal { word: xs[i] }) { return false }
+        if !append(heap, mut out, mut plan, filter, jolt.vm.value.JVal { word: xs[i] }) { return false }
     }
     true
 }

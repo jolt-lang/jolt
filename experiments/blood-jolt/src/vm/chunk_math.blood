@@ -79,6 +79,17 @@ pub fn Program.new() -> Program {
 }
 
 pub fn prepare(mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16) -> bool {
+    let lookup = jolt.vm.value.JVal.nil()
+    prepare_mapping(mut plan, vm, f, arity, mut lookup) && lookup.is_nil()
+}
+
+// Permit an immutable vector lookup as the *last* step of a mapping.
+// Its result can be non-numeric, so only the integer index is computed
+// by run(). Other callers of prepare() still require a fixnum result.
+pub fn prepare_mapping(
+    mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16,
+    mut lookup: jolt.vm.value.JVal
+) -> bool {
     if arity != 1 && arity != 2 { return false }
     if f.is_host_fn() && arity == 2 {
         let .Some(op) = host_op(f.as_host_fn_id()) else { return false }
@@ -97,7 +108,9 @@ pub fn prepare(mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, ar
         || !p.handlers.is_empty() || p.code.len() > 30 || p.max_regs > 32 { return false }
 
     // Two argument slots, then at most one new slot per instruction.
-    // 255 marks an uninitialized source register and is never indexed.
+    // 254 is an immutable vector and 255 an uninitialized register.
+    // Neither may be used as an arithmetic operand or result.
+    let vector = jolt.vm.value.JVal.nil()
     let slots: [u8; 32] = [255; 32]
     slots[0] = 0
     if arity == 2 { slots[1] = 1 }
@@ -111,7 +124,7 @@ pub fn prepare(mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, ar
         let bx = jolt.vm.bytecode.dec_bx(w).to_u64()
         if a >= 32 { return false }
         if op == jolt.vm.bytecode.OP_RETURN {
-            if slots[a] == 255 { return false }
+            if slots[a] >= 32 { return false }
             plan.result = slots[a].to_u64()
             return true
         }
@@ -119,6 +132,18 @@ pub fn prepare(mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, ar
             if b >= 32 || slots[b] == 255 { return false }
             slots[a] = slots[b]
             continue
+        }
+        if op == jolt.vm.bytecode.OP_NTH {
+            if b >= 32 || slots[b] != 254 || c >= 32 || slots[c] >= 32 || pc + 1 >= p.code.len() {
+                return false
+            }
+            let ret = p.code[pc + 1]
+            if jolt.vm.bytecode.dec_op(ret) != jolt.vm.bytecode.OP_RETURN || jolt.vm.bytecode.dec_a(ret).to_u64() != a {
+                return false
+            }
+            plan.result = slots[c].to_u64()
+            lookup = vector
+            return true
         }
         let value = match op {
             jolt.vm.bytecode.OP_LOAD_FIXNUM => jolt.vm.value.JVal.fixnum(jolt.vm.bytecode.dec_sbx(w).to_i64())
@@ -149,7 +174,7 @@ pub fn prepare(mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, ar
                     || op == jolt.vm.bytecode.OP_NEG || op == jolt.vm.bytecode.OP_BIT_NOT
                 if !unary && !((op >= jolt.vm.bytecode.OP_ADD && op <= jolt.vm.bytecode.OP_UNCHECKED_MUL && op != jolt.vm.bytecode.OP_DIV)
                     || (op >= jolt.vm.bytecode.OP_BIT_AND && op <= jolt.vm.bytecode.OP_BIT_XOR)) { return false }
-                if b >= 32 || slots[b] == 255 || (!unary && (c >= 32 || slots[c] == 255)) { return false }
+                if b >= 32 || slots[b] >= 32 || (!unary && (c >= 32 || slots[c] >= 32)) { return false }
                 let rhs = if unary { 0u8 } else { slots[c] }
                 plan.ops[plan.count] = jolt.vm.bytecode.enc_abc(op, next, slots[b], rhs)
                 plan.count += 1
@@ -158,7 +183,12 @@ pub fn prepare(mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, ar
                 continue
             }
         }
-        if !value.is_fixnum() { return false }
+        if !value.is_fixnum() {
+            if !vector.is_nil() || !jolt.vm.ops.is_vector_or_subvec(vm.heap, value) { return false }
+            vector = value
+            slots[a] = 254
+            continue
+        }
         plan.regs[next.to_u64()] = value.as_fixnum()
         slots[a] = next
         next += 1

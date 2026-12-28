@@ -261,6 +261,7 @@ pub const HFN_MC_MUT_CELL_SET: u32 = 239
 pub const HFN_MC_FORCE: u32 = 240
 pub const HFN_MC_FORCE_DONE: u32 = 241
 pub const HFN_ST_TRY_FREQUENCIES: u32 = 250
+pub const HFN_ST_TRY_GROUP_BY: u32 = 251
 pub const SHARED_THUNK_PROTO_ID: u32 = 8u32
 
 pub const LAZY_FORCE_PROTO_ID: u32 = 4u32
@@ -940,6 +941,7 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_ST_TRY_CHUNK, "__st/try-lazy-chunk")
     reg_builtin_host(mut vm, HFN_ST_TRY_REDUCE_CHUNK, "__st/try-reduce-chunk")
     reg_builtin_host(mut vm, HFN_ST_TRY_FREQUENCIES, "__st/try-frequencies")
+    reg_builtin_host(mut vm, HFN_ST_TRY_GROUP_BY, "__st/try-group-by")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_INDICES, "__st/distinct-indices")
     reg_builtin_host(mut vm, HFN_ST_DISTINCT_RESUME, "__st/distinct-resume")
     reg_builtin_host(mut vm, HFN_ST_CAN_BUILD, "__st/can-build?")
@@ -6171,6 +6173,10 @@ priv fn fast_eval_small(
         HFN_ST_TRY_FREQUENCIES => {
             if argc != 1 { return .Some(.Ok(nil_v)) }
             .Some(.Ok(jolt.vm.aggregate.try_frequencies(mut vm.heap, a0)))
+        }
+        HFN_ST_TRY_GROUP_BY => {
+            if argc != 2 { return .Some(.Ok(nil_v)) }
+            .Some(.Ok(jolt.vm.aggregate.try_group_by(mut vm, a0, a1)))
         }
         HFN_ST_DISTINCT_INDICES => {
             if argc != 2u64 { return .Some(.Ok(jolt.vm.value.JVal.not_found())) }
