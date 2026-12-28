@@ -9841,7 +9841,7 @@ test "jolt_jit_vector_cells_resume_after_staging_window_fills" {
         provide { bbp.host.sys.BbpHostSys } {
             if !jolt.jit.host.detect_target().is_supported() { return }
             let vm = jolt.vm.eval.Vm.new()
-            let n = jolt.jit.cells.WINDOW + 3
+            let n = jolt.jit.cells.WINDOW + jolt.jit.cells.RESERVED + 1
             let pb = jolt.rt.seq_transduce.ProtoBuilder.new("full-window", "test", 4)
             pb.add_arity(0, false)
             pb.emit_load_fixnum(0, 0)
@@ -9876,8 +9876,15 @@ test "jolt_jit_cell_ids_follow_heap_reuse_then_append" {
         assert heap.free_objs.len() == holes
         let slots = jolt.jit.cells.begin(3 * jolt.jit.cells.WINDOW, heap)
         assert slots != 0
-        assert jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .MutCell { val: nil_v }) == slots.to_u32()
-        assert jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .MutCell { val: nil_v }) == (slots >> 32).to_u32()
+        let start = slots.to_u32().to_u64()
+        let limit = slots >> 32
+        assert limit - start == (if holes > 0 { 1u64 } else { jolt.jit.cells.RESERVED })
+        for id in start..limit {
+            assert jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .MutCell { val: nil_v }) == id.to_u32()
+        }
+        if holes > 0 {
+            assert jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .MutCell { val: nil_v }) > limit.to_u32()
+        }
     }
 }
 

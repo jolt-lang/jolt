@@ -807,18 +807,15 @@ pub fn set_jvm_val_identity(mut heap: Heap, v: jolt.vm.value.JVal, kind: u32, eq
 // Allocation helpers
 // ============================================================================
 
-// Peek only. These are the next two object ids in allocation order.
-// A free-list pop may be followed by a nonadjacent slot or an append.
+// The next contiguous interval of object ids, without consuming any.
+// Never cross a free-list hole or mix reused slots with fresh appends.
 @inline(always)
-pub fn next_obj_ids(heap: Heap) -> (u64, u64) {
+pub fn next_obj_span(heap: Heap, maximum: u64) -> (u64, u64) {
     if heap.arena_depth == 0 && heap.free_objs.first < heap.free_objs.limit {
-        let first = heap.free_objs.first
-        if first + 1 < heap.free_objs.limit { return (first.to_u64(), first.to_u64() + 1) }
-        let n = heap.free_objs.older.len()
-        let second = if n > 0 { heap.free_objs.older[n - 1].0.to_u64() } else { heap.objs.len() }
-        (first.to_u64(), second)
+        let start = heap.free_objs.first.to_u64()
+        (start, std.num.min(start + maximum, heap.free_objs.limit.to_u64()))
     } else {
-        (heap.objs.len(), heap.objs.len() + 1)
+        (heap.objs.len(), heap.objs.len() + maximum)
     }
 }
 

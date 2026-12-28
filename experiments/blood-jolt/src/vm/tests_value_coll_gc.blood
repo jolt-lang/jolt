@@ -2364,8 +2364,8 @@ test "jolt_vm_gc_full_blocks_preserve_generations_and_dead_notifications" {
         assert !heap.objs[id].alive && heap.objs[id].obj is .Free && heap.objs[id].gen == gen + 1
     }
     for i in 64..192u64 {
-        let (a, b) = jolt.vm.heap.next_obj_ids(heap)
-        assert a == i && b == i + 1
+        let (a, b) = jolt.vm.heap.next_obj_span(heap, 128)
+        assert a == i && b == 192
         let reused = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: jolt.vm.value.JVal.nil() })
         assert reused.as_obj_id().to_u64() == i
     }

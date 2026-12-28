@@ -1,18 +1,18 @@
 namespace jolt.jit.cells
 
-// Avoid scanning and relocating a whole burst for a pair of allocations.
-// The first two cells get final ids up front. No other allocation can
-// consume them while native code runs. Further cells use the last
-// WINDOW mirror slots, leaving space below them to copy out a whole graph.
+// Native code has exclusive use of a short contiguous run of real ids.
+// Most bursts can publish without scanning or relocating registers. Longer
+// chains use the last WINDOW mirror slots and only publish escaping cells.
 pub const WINDOW: u64 = 16384
+pub const RESERVED: u64 = 8
 
 @inline(always)
 pub fn begin(limit: u64, heap: jolt.vm.heap.Heap) -> u64 {
-    if heap.tx_recording || heap.objs.len() + 2 + 2 * WINDOW > limit
+    if heap.tx_recording || heap.objs.len() + RESERVED + 2 * WINDOW > limit
         || limit > jolt.vm.value.NO_ID.to_u64() { return 0 }
-    let (first, second) = jolt.vm.heap.next_obj_ids(heap)
-    if first == 0 || second == 0 { return 0 }
-    first | (second << 32)
+    let (first, end) = jolt.vm.heap.next_obj_span(heap, RESERVED)
+    if first == 0 { return 0 }
+    first | (end << 32)
 }
 
 priv fn mark(mut table: Vec<u64>, base: u64, end: u64, word: u64) {
@@ -120,14 +120,13 @@ priv fn commit(engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, 
 }
 
 pub fn publish(mut engine: jolt.jit.runtime.JitEngine, mut heap: jolt.vm.heap.Heap, reserved: u64, rc: u64) {
-    let end = engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT]
+    let end = engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT].to_u32().to_u64()
     engine.sp_ctx[jolt.jit.host.CTX_CELL_NEXT] = 0
-    commit(engine, mut heap, reserved.to_u32().to_u64())
-    let second = reserved >> 32
-    if end == second { return }
-    commit(engine, mut heap, second)
+    let first = reserved.to_u32().to_u64()
+    let limit = reserved >> 32
+    for id in first..std.num.min(end, limit) { commit(engine, mut heap, id) }
     let base = engine.obj_fast_len - WINDOW
-    if end == base { return }
+    if end <= base { return }
 
     // For the remaining cells, publish only the graph reachable from
     // registers, the result and pending stores. Edges always point back.

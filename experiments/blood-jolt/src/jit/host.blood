@@ -253,8 +253,8 @@ pub const CTX_AGET_WORDS: u64 = 67
 pub const AGET_WINDOW: u64 = 128
 // Private atom, mutable cell or deftype whose mirror has pending writes, or 0.
 pub const CTX_PENDING_STORE: u64 = CTX_AGET_WORDS + AGET_WINDOW
-// Low word is the next immutable cell slot. The high word supplies
-// the second reserved slot at entry. Zero disables staging.
+// Low word is the next immutable cell slot. The high word is the
+// exclusive end of the reserved span. Zero disables staging.
 pub const CTX_CELL_NEXT: u64 = CTX_PENDING_STORE + 1
 pub const CTX_JVAL_SLAB_PTR: u64 = 197
 pub const CTX_JVAL_SLAB_LEN: u64 = 198
