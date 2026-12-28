@@ -249,8 +249,9 @@ pub enum HeapObj {
         meta: jolt.vm.value.JVal
     }
     ChunkedSeq {
-        chunk: Vec<jolt.vm.value.JVal>
+        chunk_vec: jolt.vm.value.JVal
         offset: u32
+        len: u32
         more: jolt.vm.value.JVal
         meta: jolt.vm.value.JVal
     }
@@ -347,7 +348,11 @@ pub struct Heap {
     pub vec_alive_bits: Vec<u64>
     pub vec_marked_bits: Vec<u64>
     pub jval_slab: buf<u64>
+    pub jval_slab_cap: u64
+    pub jval_slab_ptr_gen: u64
     pub pair_slab: buf<u64>
+    pub pair_slab_cap: u64
+    pub pair_slab_ptr_gen: u64
 
     pub hamt_nodes: Vec<HamtNodeSlot>
     pub free_hamt_nodes: Vec<u32>
@@ -355,6 +360,7 @@ pub struct Heap {
     pub hamt_alive_bits: Vec<u64>
     pub hamt_marked_bits: Vec<u64>
     pub hamt_entry_slab: buf<u64>
+    pub hamt_slab_cap: u64
 
     pub btree_nodes: Vec<BTreeNodeSlot>
     pub free_btree_nodes: Vec<u32>
@@ -410,13 +416,18 @@ pub fn Heap.new() -> Heap {
         vec_alive_bits: []
         vec_marked_bits: []
         jval_slab: std.buf.new<u64>()
+        jval_slab_cap: 0u64
+        jval_slab_ptr_gen: 0u64
         pair_slab: std.buf.new<u64>()
+        pair_slab_cap: 0u64
+        pair_slab_ptr_gen: 0u64
         hamt_nodes: []
         free_hamt_nodes: []
         live_hamt_nodes: 0
         hamt_alive_bits: []
         hamt_marked_bits: []
         hamt_entry_slab: std.buf.new<u64>()
+        hamt_slab_cap: 0u64
         btree_nodes: []
         free_btree_nodes: []
         live_btree_nodes: 0
@@ -701,6 +712,56 @@ pub fn take_jval_vec(mut heap: Heap, cap: u64) -> Vec<jolt.vm.value.JVal> {
 // Flat compacting JVal slab helpers (Vector tails & VecNodeKind.Leaf)
 // ============================================================================
 
+@inline
+pub fn ensure_jval_slab_room(mut heap: Heap, extra: u64) {
+    let need = heap.jval_slab.len() + extra
+    if need > heap.jval_slab_cap {
+        let cur = heap.jval_slab_cap
+        let next = if cur == 0u64 {
+            if need > 1024u64 { need } else { 1024u64 }
+        } else {
+            let doubled = cur * 2u64
+            if doubled > need { doubled } else { need }
+        }
+        heap.jval_slab.reserve(next - heap.jval_slab.len())
+        heap.jval_slab_cap = next
+        heap.jval_slab_ptr_gen += 1u64
+    }
+}
+
+@inline
+pub fn ensure_pair_slab_room(mut heap: Heap, extra: u64) {
+    let need = heap.pair_slab.len() + extra
+    if need > heap.pair_slab_cap {
+        let cur = heap.pair_slab_cap
+        let next = if cur == 0u64 {
+            if need > 1024u64 { need } else { 1024u64 }
+        } else {
+            let doubled = cur * 2u64
+            if doubled > need { doubled } else { need }
+        }
+        heap.pair_slab.reserve(next - heap.pair_slab.len())
+        heap.pair_slab_cap = next
+        heap.pair_slab_ptr_gen += 1u64
+    }
+}
+
+@inline
+pub fn ensure_hamt_slab_room(mut heap: Heap, extra: u64) {
+    let need = heap.hamt_entry_slab.len() + extra
+    if need > heap.hamt_slab_cap {
+        let cur = heap.hamt_slab_cap
+        let next = if cur == 0u64 {
+            if need > 1024u64 { need } else { 1024u64 }
+        } else {
+            let doubled = cur * 2u64
+            if doubled > need { doubled } else { need }
+        }
+        heap.hamt_entry_slab.reserve(next - heap.hamt_entry_slab.len())
+        heap.hamt_slab_cap = next
+    }
+}
+
 pub fn alloc_jval_slice_empty() -> u32 {
     0u32
 }
@@ -708,8 +769,9 @@ pub fn alloc_jval_slice_empty() -> u32 {
 pub fn alloc_jval_slice_1(mut heap: Heap, v0: jolt.vm.value.JVal) -> u32 {
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - 1u64
+    ensure_jval_slab_room(mut heap, 1u64)
     heap.jval_slab.push(v0.word)
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += 8u64
     }
     base.to_u32()
@@ -718,10 +780,10 @@ pub fn alloc_jval_slice_1(mut heap: Heap, v0: jolt.vm.value.JVal) -> u32 {
 pub fn alloc_jval_slice_2(mut heap: Heap, v0: jolt.vm.value.JVal, v1: jolt.vm.value.JVal) -> u32 {
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - 2u64
-    heap.jval_slab.reserve(2u64)
+    ensure_jval_slab_room(mut heap, 2u64)
     heap.jval_slab.push(v0.word)
     heap.jval_slab.push(v1.word)
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += 16u64
     }
     base.to_u32()
@@ -730,11 +792,11 @@ pub fn alloc_jval_slice_2(mut heap: Heap, v0: jolt.vm.value.JVal, v1: jolt.vm.va
 pub fn alloc_jval_slice_3(mut heap: Heap, v0: jolt.vm.value.JVal, v1: jolt.vm.value.JVal, v2: jolt.vm.value.JVal) -> u32 {
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - 3u64
-    heap.jval_slab.reserve(3u64)
+    ensure_jval_slab_room(mut heap, 3u64)
     heap.jval_slab.push(v0.word)
     heap.jval_slab.push(v1.word)
     heap.jval_slab.push(v2.word)
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += 24u64
     }
     base.to_u32()
@@ -749,12 +811,12 @@ pub fn alloc_jval_slice_4(
 ) -> u32 {
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - 4u64
-    heap.jval_slab.reserve(4u64)
+    ensure_jval_slab_room(mut heap, 4u64)
     heap.jval_slab.push(v0.word)
     heap.jval_slab.push(v1.word)
     heap.jval_slab.push(v2.word)
     heap.jval_slab.push(v3.word)
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += 32u64
     }
     base.to_u32()
@@ -768,11 +830,11 @@ pub fn alloc_jval_slice_from_slice(mut heap: Heap, items: [jolt.vm.value.JVal]) 
     assert n <= 32u64
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - n
-    heap.jval_slab.reserve(n)
+    ensure_jval_slab_room(mut heap, n)
     for item in items {
         heap.jval_slab.push(item.word)
     }
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += n * 8u64
     }
     base.to_u32()
@@ -786,9 +848,9 @@ pub fn alloc_jval_slice_from_words(mut heap: Heap, words: [u64], start: u64, cnt
     assert start + cnt <= words.len()
     let base = heap.jval_slab.len()
     assert base <= std.u32.MAX_U64 - cnt
-    heap.jval_slab.reserve(cnt)
+    ensure_jval_slab_room(mut heap, cnt)
     heap.jval_slab.copy_from_slice(base, words, start, cnt)
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += cnt * 8u64
     }
     base.to_u32()
@@ -803,9 +865,9 @@ pub fn alloc_jval_slice_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
     let base = heap.jval_slab.len()
     assert n <= 32u64 && src + n <= base
     assert base <= std.u32.MAX_U64 - n
-    heap.jval_slab.reserve(n)
+    ensure_jval_slab_room(mut heap, n)
     heap.jval_slab.copy_within(base, src, n)
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += n * 8u64
     }
     base.to_u32()
@@ -824,12 +886,12 @@ pub fn alloc_jval_slice_copy_push(
     let base = heap.jval_slab.len()
     assert src + n <= base
     assert base <= std.u32.MAX_U64 - new_len
-    heap.jval_slab.reserve(new_len)
+    ensure_jval_slab_room(mut heap, new_len)
     if n > 0u64 {
         heap.jval_slab.copy_within(base, src, n)
     }
     heap.jval_slab.push(item.word)
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += new_len * 8u64
     }
     base.to_u32()
@@ -852,14 +914,14 @@ pub fn alloc_jval_slice_copy_append_slice(
     let base = heap.jval_slab.len()
     assert src + n <= base
     assert base <= std.u32.MAX_U64 - new_len
-    heap.jval_slab.reserve(new_len)
+    ensure_jval_slab_room(mut heap, new_len)
     if n > 0u64 {
         heap.jval_slab.copy_within(base, src, n)
     }
     for item in extra {
         heap.jval_slab.push(item.word)
     }
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += new_len * 8u64
     }
     base.to_u32()
@@ -878,10 +940,10 @@ pub fn alloc_jval_slice_copy_set(
     let base = heap.jval_slab.len()
     assert src + n <= base
     assert base <= std.u32.MAX_U64 - n
-    heap.jval_slab.reserve(n)
+    ensure_jval_slab_room(mut heap, n)
     heap.jval_slab.copy_within(base, src, n)
     heap.jval_slab.set(base + idx, val.word)
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += n * 8u64
     }
     base.to_u32()
@@ -896,9 +958,9 @@ pub fn alloc_jval_slice_copy_range(mut heap: Heap, src_off: u32, start: u64, cou
     let base = heap.jval_slab.len()
     assert src + count <= base
     assert base <= std.u32.MAX_U64 - count
-    heap.jval_slab.reserve(count)
+    ensure_jval_slab_room(mut heap, count)
     heap.jval_slab.copy_within(base, src, count)
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += count * 8u64
     }
     base.to_u32()
@@ -923,14 +985,14 @@ pub fn alloc_jval_slice_concat(
     let base = heap.jval_slab.len()
     assert sa + na <= base && sb + nb <= base
     assert base <= std.u32.MAX_U64 - tot
-    heap.jval_slab.reserve(tot)
+    ensure_jval_slab_room(mut heap, tot)
     if na > 0u64 {
         heap.jval_slab.copy_within(base, sa, na)
     }
     if nb > 0u64 {
         heap.jval_slab.copy_within(base + na, sb, nb)
     }
-    if heap.jval_slab.len() > 4_000_000u64 {
+    if heap.jval_slab.len() > 6_000_000u64 {
         heap.alloc_bytes_since_gc += tot * 8u64
     }
     base.to_u32()
@@ -953,7 +1015,7 @@ pub fn alloc_pair_slice_1(
 ) -> u32 {
     let base = heap.pair_slab.len()
     assert base <= std.u32.MAX_U64 - 2u64
-    heap.pair_slab.reserve(2u64)
+    ensure_pair_slab_room(mut heap, 2u64)
     heap.pair_slab.push(k0.word)
     heap.pair_slab.push(v0.word)
     if heap.pair_slab.len() > 4_000_000u64 {
@@ -971,7 +1033,7 @@ pub fn alloc_pair_slice_2(
 ) -> u32 {
     let base = heap.pair_slab.len()
     assert base <= std.u32.MAX_U64 - 4u64
-    heap.pair_slab.reserve(4u64)
+    ensure_pair_slab_room(mut heap, 4u64)
     heap.pair_slab.push(k0.word)
     heap.pair_slab.push(v0.word)
     heap.pair_slab.push(k1.word)
@@ -994,7 +1056,7 @@ pub fn alloc_pair_slice_from_slice(
     let need = n * 2u64
     let base = heap.pair_slab.len()
     assert base <= std.u32.MAX_U64 - need
-    heap.pair_slab.reserve(need)
+    ensure_pair_slab_room(mut heap, need)
     for pair in pairs {
         heap.pair_slab.push(pair.0.word)
         heap.pair_slab.push(pair.1.word)
@@ -1014,7 +1076,7 @@ pub fn alloc_pair_slice_from_words(mut heap: Heap, words: [u64], start: u64, cnt
     assert start + need <= words.len()
     let base = heap.pair_slab.len()
     assert base <= std.u32.MAX_U64 - need
-    heap.pair_slab.reserve(need)
+    ensure_pair_slab_room(mut heap, need)
     heap.pair_slab.copy_from_slice(base, words, start, need)
     if heap.pair_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += need * 8u64
@@ -1032,7 +1094,7 @@ pub fn alloc_pair_slice_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32 {
     let base = heap.pair_slab.len()
     assert src + need <= base
     assert base <= std.u32.MAX_U64 - need
-    heap.pair_slab.reserve(need)
+    ensure_pair_slab_room(mut heap, need)
     heap.pair_slab.copy_within(base, src, need)
     if heap.pair_slab.len() > 4_000_000u64 {
         heap.alloc_bytes_since_gc += need * 8u64
@@ -1056,7 +1118,7 @@ pub fn alloc_pair_slice_copy_push(
     let base = heap.pair_slab.len()
     assert src + src_words <= base
     assert base <= std.u32.MAX_U64 - need
-    heap.pair_slab.reserve(need)
+    ensure_pair_slab_room(mut heap, need)
     if src_words > 0u64 {
         heap.pair_slab.copy_within(base, src, src_words)
     }
@@ -1082,7 +1144,7 @@ pub fn alloc_pair_slice_copy_set(
     let base = heap.pair_slab.len()
     assert src + need <= base
     assert base <= std.u32.MAX_U64 - need
-    heap.pair_slab.reserve(need)
+    ensure_pair_slab_room(mut heap, need)
     heap.pair_slab.copy_within(base, src, need)
     heap.pair_slab.set(base + idx * 2u64 + 1u64, val.word)
     if heap.pair_slab.len() > 4_000_000u64 {
@@ -1106,7 +1168,7 @@ pub fn alloc_pair_slice_copy_remove(
     let base = heap.pair_slab.len()
     assert src + src_words <= base
     assert base <= std.u32.MAX_U64 - need
-    heap.pair_slab.reserve(need)
+    ensure_pair_slab_room(mut heap, need)
     let pre = idx * 2u64
     if pre > 0u64 {
         heap.pair_slab.copy_within(base, src, pre)
@@ -1138,7 +1200,7 @@ pub fn alloc_pair_slice_copy_remove_mask(
     let base = heap.pair_slab.len()
     assert n <= 64u64 && src + n * 2u64 <= base
     assert base <= std.u32.MAX_U64 - need
-    heap.pair_slab.reserve(need)
+    ensure_pair_slab_room(mut heap, need)
     for i in 0..n {
         if (rm_mask & (1u64 << i)) == 0u64 {
             let slot = src + i * 2u64
@@ -1161,7 +1223,7 @@ pub fn alloc_pair_slice_copy_remove_mask(
 pub fn alloc_hamt_entries_1(mut heap: Heap, w0: u64, w1: u64) -> u32 {
     let base = heap.hamt_entry_slab.len()
     assert base <= std.u32.MAX_U64 - 2u64
-    heap.hamt_entry_slab.reserve(2u64)
+    ensure_hamt_slab_room(mut heap, 2u64)
     heap.hamt_entry_slab.push(w0)
     heap.hamt_entry_slab.push(w1)
     if heap.hamt_entry_slab.len() > 8_000_000u64 {
@@ -1173,7 +1235,7 @@ pub fn alloc_hamt_entries_1(mut heap: Heap, w0: u64, w1: u64) -> u32 {
 pub fn alloc_hamt_entries_2(mut heap: Heap, a0: u64, a1: u64, b0: u64, b1: u64) -> u32 {
     let base = heap.hamt_entry_slab.len()
     assert base <= std.u32.MAX_U64 - 4u64
-    heap.hamt_entry_slab.reserve(4u64)
+    ensure_hamt_slab_room(mut heap, 4u64)
     heap.hamt_entry_slab.push(a0)
     heap.hamt_entry_slab.push(a1)
     heap.hamt_entry_slab.push(b0)
@@ -1194,7 +1256,7 @@ pub fn alloc_hamt_entries_copy(mut heap: Heap, src_off: u32, src_len: u8) -> u32
     let base = heap.hamt_entry_slab.len()
     assert src + need <= base
     assert base <= std.u32.MAX_U64 - need
-    heap.hamt_entry_slab.reserve(need)
+    ensure_hamt_slab_room(mut heap, need)
     heap.hamt_entry_slab.copy_within(base, src, need)
     if heap.hamt_entry_slab.len() > 8_000_000u64 {
         heap.alloc_bytes_since_gc += need * 8u64
@@ -1217,7 +1279,7 @@ pub fn alloc_hamt_entries_copy_set(
     assert idx < n
     assert src + need <= base
     assert base <= std.u32.MAX_U64 - need
-    heap.hamt_entry_slab.reserve(need)
+    ensure_hamt_slab_room(mut heap, need)
     heap.hamt_entry_slab.copy_within(base, src, need)
     let dst = base + idx * 2u64
     heap.hamt_entry_slab.set(dst, w0)
@@ -1245,7 +1307,7 @@ pub fn alloc_hamt_entries_copy_insert(
     assert idx <= n && new_len <= 32u64
     assert src + src_words <= base
     assert base <= std.u32.MAX_U64 - need
-    heap.hamt_entry_slab.reserve(need)
+    ensure_hamt_slab_room(mut heap, need)
     let pre = idx * 2u64
     if pre > 0u64 {
         heap.hamt_entry_slab.copy_within(base, src, pre)
@@ -1277,7 +1339,7 @@ pub fn alloc_hamt_entries_copy_remove(
     let base = heap.hamt_entry_slab.len()
     assert src + src_words <= base
     assert base <= std.u32.MAX_U64 - need
-    heap.hamt_entry_slab.reserve(need)
+    ensure_hamt_slab_room(mut heap, need)
     let pre = idx * 2u64
     if pre > 0u64 {
         heap.hamt_entry_slab.copy_within(base, src, pre)
@@ -1315,6 +1377,56 @@ pub fn total_live_count(heap: Heap) -> u64 {
 
 pub fn total_alloc_bytes_since_gc(heap: Heap) -> u64 {
     heap.alloc_bytes_since_gc + heap.intern.strings.alloc_bytes_since_gc
+}
+
+pub fn chunked_seq_from_vec(
+    mut heap: Heap,
+    vec_val: jolt.vm.value.JVal,
+    offset: u32,
+    more: jolt.vm.value.JVal,
+    meta: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    if vec_val.is_obj() {
+        let u = vec_val.as_obj_id().to_u64()
+        if u < heap.objs.len() && heap.objs[u].alive {
+            let vinfo: Option<(u32, u8, u32, u32, u8, jolt.vm.value.JVal, i32, bool)> = match heap.objs[u].obj {
+                .Vector { count, shift, root, tail_off, tail_len, meta: vm, hash_cache, has_hash } => {
+                    .Some((count, shift, root, tail_off, tail_len, vm, hash_cache, has_hash))
+                }
+                _ => .None
+            }
+            if vinfo is .Some((count, shift, root, tail_off, tail_len, vm, hash_cache, has_hash)) {
+                let chunk_vec = if vm.is_nil() {
+                    vec_val
+                } else {
+                    alloc_obj(mut heap, .Vector {
+                        count
+                        shift
+                        root
+                        tail_off
+                        tail_len
+                        meta: jolt.vm.value.JVal.nil()
+                        hash_cache
+                        has_hash
+                    })
+                }
+                return alloc_obj(mut heap, .ChunkedSeq {
+                    chunk_vec
+                    offset
+                    len: count
+                    more
+                    meta
+                })
+            }
+        }
+    }
+    alloc_obj(mut heap, .ChunkedSeq {
+        chunk_vec: heap.empty_vec_val
+        offset: 0u32
+        len: 0u32
+        more
+        meta
+    })
 }
 
 pub fn should_gc(heap: Heap) -> bool {

@@ -3488,3 +3488,71 @@ test "jolt_rt_core_atom_fast_paths_arities_validators_watches_and_cas_retry" {
 
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
+
+test "jolt_rt_core_zero_copy_chunked_seq_identity_and_offset" {
+    let (vm, rt) = boot_vm()
+    let rm = jolt.vm.heap.root_mark(vm.heap)
+
+    let src = """
+    (let [v [10 20 30 40]
+          cs (chunk-cons v '(50 60))
+          cf0 (chunk-first cs)
+          ;; 1. Zero-copy identity: offset == 0 returns identical Vector
+          same-id (identical? v cf0)
+          ;; 2. rest / next advances offset with zero copy
+          cs1 (rest cs)
+          cs2 (next cs1)
+          cf1 (chunk-first cs1)
+          cf2 (chunk-first cs2)
+          rest-tail (next (next cs2))
+          ;; 3. Meta-bearing input vector is stripped cleanly on chunk-cons
+          vm (with-meta [1 2 3] {:tag :keep})
+          csm (chunk-cons vm nil)
+          cfm (chunk-first csm)
+          meta-stripped [(not (identical? vm cfm)) (nil? (meta cfm)) (= cfm [1 2 3]) (= (meta vm) {:tag :keep})]
+          ;; 4. Empty chunk returns more directly
+          empty-more (let [tail '(99)] (identical? tail (chunk-cons [] tail)))
+          ;; 5. Rooted (>32 elem) vector chunk works at offset 0 and offset > 0
+          bigv (vec (range 40))
+          bigcs (chunk-cons bigv nil)
+          big-same (identical? bigv (chunk-first bigcs))
+          big-off (chunk-first (rest bigcs))
+          big-off-ok [(= (count big-off) 39) (= (first big-off) 1) (= (last big-off) 39)]]
+      [same-id
+       (= cf0 [10 20 30 40])
+       (first cs1)
+       (= cf1 [20 30 40])
+       (first cs2)
+       (= cf2 [30 40])
+       (vec rest-tail)
+       meta-stripped
+       empty-more
+       big-same
+       big-off-ok])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(
+        vm,
+        core(mut vm, mut rt, "pr-str", [res]),
+        "[true true 20 true 30 true [50 60] [true true true true] true true [true true true]]"
+    )
+
+    // 6. ArrayChunk input to chunk-cons still works cleanly (slices off..end into Vector).
+    let ac = jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayChunk {
+        items: [
+            jolt.vm.value.JVal.fixnum(100),
+            jolt.vm.value.JVal.fixnum(200),
+            jolt.vm.value.JVal.fixnum(300),
+            jolt.vm.value.JVal.fixnum(400)
+        ]
+        off: 1u32
+        end: 3u32
+    })
+    let cs_ac = core(mut vm, mut rt, "chunk-cons", [ac, jolt.vm.value.JVal.nil()])
+    let cf_ac = core(mut vm, mut rt, "chunk-first", [cs_ac])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [cf_ac]), "[200 300]")
+    let r_ac = core(mut vm, mut rt, "rest", [cs_ac])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [r_ac]), "(300)")
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+}

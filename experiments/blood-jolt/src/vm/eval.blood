@@ -4178,8 +4178,8 @@ priv fn fast_seq_classify(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i64
             }
             .VecSeq { idx, end, .. } => return if idx >= end { 0 } else { 5 }
             .BTreeSeq { stack, .. } => return if stack.is_empty() { 0 } else { 5 }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                if offset.to_u64() < chunk.len() { return 5 }
+            .ChunkedSeq { offset, len, more, .. } => {
+                if offset < len { return 5 }
                 if more.word == cur.word { return 0 }
                 cur = more
             }
@@ -4370,8 +4370,12 @@ priv fn fast_push_eager_items(mut vm: Vm, from: jolt.vm.value.JVal, mut out: Vec
                 if !realized || seq_val.word == cur.word { return false }
                 cur = seq_val
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                for i in offset.to_u64()..chunk.len() { out.push(chunk[i]) }
+            .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+                let i = offset
+                while i < len {
+                    out.push(jolt.vm.ops.chunked_seq_nth(vm.heap, chunk_vec, i))
+                    i += 1u32
+                }
                 if more.word == cur.word { return false }
                 cur = more
             }
@@ -7535,8 +7539,8 @@ priv fn find_unrealized_lazy_up_to(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVa
                 tortoise = cur
                 advance_t = false
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                let avail = if offset.to_u64() < chunk.len() { chunk.len() - offset.to_u64() } else { 0u64 }
+            .ChunkedSeq { offset, len, more, .. } => {
+                let avail = if offset < len { (len - offset).to_u64() } else { 0u64 }
                 if avail >= rem { return .None }
                 rem -= avail
                 cur = more
@@ -7678,7 +7682,7 @@ pub fn is_realized_empty_seq(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> 
         .Queue { count, .. } => count == 0u32
         .VecSeq { idx, end, .. } => idx >= end
         .BTreeSeq { stack, .. } => stack.is_empty()
-        .ChunkedSeq { chunk, offset, more, .. } => offset.to_u64() >= chunk.len() && is_realized_empty_seq(heap, more)
+        .ChunkedSeq { offset, len, more, .. } => offset >= len && is_realized_empty_seq(heap, more)
         .StringSeq { str_val, idx } => !str_val.is_string() || idx >= jolt.vm.intern.codepoint_len(heap.intern.strings, str_val.as_string_id())
         .LongRange { .. } | .Range { .. } => jolt.vm.ops.range_is_empty(heap, cur)
         _ => false
@@ -9083,7 +9087,7 @@ priv fn exec_inner_op(
                 let base = vm.heap.pair_slab.len()
                 let max_u64s = cnt * 2u64
                 assert base <= std.u32.MAX_U64 - max_u64s
-                vm.heap.pair_slab.reserve(max_u64s)
+                jolt.vm.heap.ensure_pair_slab_room(mut vm.heap, max_u64s)
                 let cur_len: u64 = 0u64
                 for i in 0..cnt {
                     let k = vm.fibers[su].regs[bu + i * 2]

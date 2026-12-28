@@ -458,9 +458,9 @@ priv fn write_seq_tail(
                 }
                 cur = seq_val
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                let off = offset.to_u64()
-                for i in off..chunk.len() {
+            .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+                let i = offset
+                while i < len {
                     if length_exceeded(opts, shown) {
                         if shown > 0 {
                             out.push_byte(' ')
@@ -471,9 +471,10 @@ priv fn write_seq_tail(
                     if shown > 0 {
                         out.push_byte(' ')
                     }
-                    write_val(mut out, heap, chunk[i], opts, depth + 1)
+                    write_val(mut out, heap, jolt.vm.ops.chunked_seq_nth(heap, chunk_vec, i), opts, depth + 1)
                     shown += 1
                     emitted = true
+                    i += 1u32
                 }
                 if !emitted && more.word == cur.word {
                     return

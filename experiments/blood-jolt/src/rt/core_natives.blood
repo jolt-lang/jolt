@@ -2637,9 +2637,9 @@ priv fn coll_count_host(
                 acc += 1u64
                 cur = more
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                if offset.to_u64() < chunk.len() {
-                    acc += chunk.len() - offset.to_u64()
+            .ChunkedSeq { offset, len, more, .. } => {
+                if offset < len {
+                    acc += (len - offset).to_u64()
                 }
                 cur = more
             }

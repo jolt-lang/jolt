@@ -1564,6 +1564,9 @@ pub fn key_matches(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.va
     if a.word == b.word {
         return true
     }
+    if a.is_fixnum() && b.is_fixnum() {
+        return false
+    }
     if a.is_keyword() || b.is_keyword()
         || a.is_nil() || b.is_nil()
         || a.is_bool() || b.is_bool()
@@ -2128,10 +2131,10 @@ priv fn seq_cursor_next(mut heap: jolt.vm.heap.Heap, c: SeqCursor) -> SeqCurRes 
             .Cons { first, more, .. } => {
                 return .Next(first, SeqCursor { val: more, idx: 0u64, done: false })
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
+            .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
                 let pos = offset.to_u64() + idx
-                if pos < chunk.len() {
-                    return .Next(chunk[pos], SeqCursor { val: cur, idx: idx + 1u64, done: false })
+                if pos < len.to_u64() {
+                    return .Next(chunked_seq_nth(heap, chunk_vec, pos.to_u32()), SeqCursor { val: cur, idx: idx + 1u64, done: false })
                 }
                 cur = more
                 idx = 0u64
@@ -2268,6 +2271,9 @@ pub fn equiv_lazy(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm
 priv fn equiv_lazy_depth(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal, depth: u32) -> EquivStep {
     if depth >= 32u32 {
         return .NeedHost
+    }
+    if a.is_fixnum() && b.is_fixnum() {
+        return if a.word == b.word { .True } else { .False }
     }
     if is_floating_val(heap, a) {
         if as_floating_f64(heap, a) is .Some(af) {
@@ -2473,6 +2479,9 @@ priv fn equiv_lazy_depth(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: 
 }
 
 pub fn equiv(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> bool {
+    if a.is_fixnum() && b.is_fixnum() {
+        return a.word == b.word
+    }
     // NaN never equals itself under Clojure = (even for identical RawDouble boxes).
     if is_floating_val(heap, a) {
         if as_floating_f64(heap, a) is .Some(af) {
@@ -2739,11 +2748,11 @@ pub fn seq_to_elems(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<SeqEl
                 }
                 cur = seq_val
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                let i = offset.to_u64()
-                while i < chunk.len() {
-                    out.push(.Val(chunk[i]))
-                    i += 1
+            .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+                let i = offset
+                while i < len {
+                    out.push(.Val(chunked_seq_nth(heap, chunk_vec, i)))
+                    i += 1u32
                 }
                 if more.word == cur.word { break }
                 cur = more
@@ -3428,9 +3437,9 @@ pub fn seq_first(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.
                 }
                 cur = seq_val
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                if offset.to_u64() < chunk.len() {
-                    return chunk[offset.to_u64()]
+            .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+                if offset < len {
+                    return chunked_seq_nth(heap, chunk_vec, offset)
                 }
                 if more.word == cur.word {
                     return jolt.vm.value.JVal.nil()
@@ -3562,13 +3571,12 @@ pub fn seq_rest_checked(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> R
                 }
                 cur = seq_val
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                if offset.to_u64() + 1 < chunk.len() {
-                    let copied: Vec<jolt.vm.value.JVal> = []
-                    Vec.append_copy(mut copied, chunk)
+            .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+                if offset + 1u32 < len {
                     return .Ok(jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
-                        chunk: move copied
+                        chunk_vec
                         offset: offset + 1u32
+                        len
                         more
                         meta: jolt.vm.value.JVal.nil()
                     }))
@@ -3744,8 +3752,8 @@ pub fn seq_of(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> jolt.vm.val
             }
             .List { count, .. } => return if count == 0u32 { jolt.vm.value.JVal.nil() } else { cur }
             .Cons { .. } => return cur
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                if offset.to_u64() < chunk.len() {
+            .ChunkedSeq { offset, len, more, .. } => {
+                if offset < len {
                     return cur
                 }
                 if more.word == cur.word {
@@ -5225,10 +5233,10 @@ pub fn vec_catvec(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm
         let tot = (ca + cb).to_u64()
         let base = heap.jval_slab.len()
         assert base <= std.u32.MAX_U64 - tot
-        heap.jval_slab.reserve(tot)
+        jolt.vm.heap.ensure_jval_slab_room(mut heap, tot)
         for i in 0..ca { heap.jval_slab.push(vec_nth(heap, a, i)?.word) }
         for i in 0..cb { heap.jval_slab.push(vec_nth(heap, b, i)?.word) }
-        if heap.jval_slab.len() > 4_000_000u64 {
+        if heap.jval_slab.len() > 6_000_000u64 {
             heap.alloc_bytes_since_gc += tot * 8u64
         }
         return .Ok(jolt.vm.heap.alloc_obj(mut heap, .Vector {
@@ -5438,6 +5446,33 @@ pub fn vec_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
         .TransientVector { count, persisted, .. } => if persisted { 0u32 } else { count }
         .MapEntry { .. } => 2
         _ => 0
+    }
+}
+
+@inline
+pub fn chunked_seq_nth(heap: jolt.vm.heap.Heap, chunk_vec: jolt.vm.value.JVal, idx: u32) -> jolt.vm.value.JVal {
+    if !chunk_vec.is_obj() {
+        return jolt.vm.value.JVal.nil()
+    }
+    let u = chunk_vec.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive {
+        return jolt.vm.value.JVal.nil()
+    }
+    match heap.objs[u].obj {
+        .Vector { count, shift, root, tail_off, tail_len, .. } => {
+            if idx >= count {
+                return jolt.vm.value.JVal.nil()
+            }
+            if root == jolt.vm.value.NO_ID {
+                return jolt.vm.value.JVal { word: heap.jval_slab.get(tail_off.to_u64() + idx.to_u64()) }
+            }
+            let off = count - tail_len.to_u32()
+            if idx >= off {
+                return jolt.vm.value.JVal { word: heap.jval_slab.get(tail_off.to_u64() + (idx - off).to_u64()) }
+            }
+            vec_leaf_nth(heap, root, shift, idx)
+        }
+        _ => vec_nth(heap, chunk_vec, idx).ok() ?? jolt.vm.value.JVal.nil()
     }
 }
 
@@ -6167,19 +6202,18 @@ priv fn clone_hamt_node(mut heap: jolt.vm.heap.Heap, edit_id: u64, node_id: u32)
     }
 }
 
-priv fn clone_hamt_bitmap_with_set(
+priv fn hamt_bitmap_update_entry(
     mut heap: jolt.vm.heap.Heap,
     edit_id: u64,
     node_id: u32,
+    bitmap: u32,
+    off: u32,
+    len: u8,
     idx: u64,
     w0: u64,
     w1: u64
 ) -> u32 {
     let u = node_id.to_u64()
-    let (bitmap, off, len) = match heap.hamt_nodes[u].kind {
-        .Bitmap { bitmap, off, len } => (bitmap, off, len)
-        _ => return node_id
-    }
     if edit_id != 0 && heap.hamt_nodes[u].edit_id == edit_id {
         let slot = off.to_u64() + idx * 2u64
         heap.hamt_entry_slab.set(slot, w0)
@@ -6331,7 +6365,7 @@ priv fn hamt_assoc(
             if !changed {
                 return (node_id, false, false)
             }
-            let ret = clone_hamt_bitmap_with_set(mut heap, edit_id, node_id, idx, jolt.vm.heap.HAMT_SUBNODE_SENTINEL, new_cid.to_u64())
+            let ret = hamt_bitmap_update_entry(mut heap, edit_id, node_id, bitmap, off, len, idx, jolt.vm.heap.HAMT_SUBNODE_SENTINEL, new_cid.to_u64())
             return (ret, added, true)
         }
         let ek = jolt.vm.value.JVal { word: w0 }
@@ -6340,12 +6374,12 @@ priv fn hamt_assoc(
             if identical(ev, val) {
                 return (node_id, false, false)
             }
-            let ret = clone_hamt_bitmap_with_set(mut heap, edit_id, node_id, idx, ek.word, val.word)
+            let ret = hamt_bitmap_update_entry(mut heap, edit_id, node_id, bitmap, off, len, idx, ek.word, val.word)
             return (ret, false, true)
         }
         let eh = hamt_key_hash(heap, ek)
         let child = hamt_make_two(mut heap, edit_id, shift + 5u32, eh, ek, ev, hash, key, val)
-        let ret = clone_hamt_bitmap_with_set(mut heap, edit_id, node_id, idx, jolt.vm.heap.HAMT_SUBNODE_SENTINEL, child.to_u64())
+        let ret = hamt_bitmap_update_entry(mut heap, edit_id, node_id, bitmap, off, len, idx, jolt.vm.heap.HAMT_SUBNODE_SENTINEL, child.to_u64())
         return (ret, true, true)
     }
     // Collision node
@@ -6455,7 +6489,7 @@ priv fn hamt_dissoc(
                 .Free => .None
             }
             let (rw0, rw1) = collapsed ?? (jolt.vm.heap.HAMT_SUBNODE_SENTINEL, new_cid.to_u64())
-            let ret = clone_hamt_bitmap_with_set(mut heap, edit_id, node_id, idx, rw0, rw1)
+            let ret = hamt_bitmap_update_entry(mut heap, edit_id, node_id, bitmap, off, len, idx, rw0, rw1)
             return (ret, true)
         }
         let ek = jolt.vm.value.JVal { word: w0 }
@@ -6566,7 +6600,7 @@ pub fn map_from_pairs_with_meta(mut heap: jolt.vm.heap.Heap, pairs: [(jolt.vm.va
         let base = heap.pair_slab.len()
         let max_u64s = pairs.len() * 2u64
         assert base <= std.u32.MAX_U64 - max_u64s
-        heap.pair_slab.reserve(max_u64s)
+        jolt.vm.heap.ensure_pair_slab_room(mut heap, max_u64s)
         let cur_len: u64 = 0u64
         for pair in pairs {
             let found: Option<u64> = .None
@@ -7116,7 +7150,7 @@ pub fn map_assoc_multi(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, kvs: 
                 let base = heap.pair_slab.len()
                 let need_u64s = np * 2u64
                 assert base <= std.u32.MAX_U64 - need_u64s
-                heap.pair_slab.reserve(need_u64s)
+                jolt.vm.heap.ensure_pair_slab_room(mut heap, need_u64s)
                 let cur_len: u64 = 0u64
                 apply_amap_pair_slab(mut heap, base, 0u64, mut cur_len, -1, k0, v0)
                 apply_amap_pair_slab(mut heap, base, 0u64, mut cur_len, -1, k1, v1)
@@ -7197,7 +7231,7 @@ pub fn map_assoc_multi(mut heap: jolt.vm.heap.Heap, m: jolt.vm.value.JVal, kvs: 
                             let new_base = heap.pair_slab.len()
                             let tot_u64s = tot * 2u64
                             assert new_base <= std.u32.MAX_U64 - tot_u64s
-                            heap.pair_slab.reserve(tot_u64s)
+                            jolt.vm.heap.ensure_pair_slab_room(mut heap, tot_u64s)
                             if orig_len > 0u64 {
                                 heap.pair_slab.copy_within(new_base, orig_base, orig_len * 2u64)
                             }
@@ -9188,9 +9222,9 @@ pub fn coll_count_checked(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Res
                                 if more.word == cur.word { return .Ok(acc) }
                                 cur = more
                             }
-                            .ChunkedSeq { chunk, offset, more, .. } => {
-                                if offset.to_u64() < chunk.len() {
-                                    acc += (chunk.len() - offset.to_u64()).to_u32()
+                            .ChunkedSeq { offset, len, more, .. } => {
+                                if offset < len {
+                                    acc += len - offset
                                 }
                                 if more.word == cur.word { return .Ok(acc) }
                                 cur = more
@@ -9294,9 +9328,9 @@ pub fn coll_count(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> u32 {
                 if more.word == cur.word { return acc }
                 cur = more
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                if offset.to_u64() < chunk.len() {
-                    acc += (chunk.len() - offset.to_u64()).to_u32()
+            .ChunkedSeq { offset, len, more, .. } => {
+                if offset < len {
+                    acc += len - offset
                 }
                 if more.word == cur.word { return acc }
                 cur = more
@@ -9379,10 +9413,10 @@ pub fn coll_nth(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u32) -> Res
                 if !realized || seq_val.word == cur.word { return .Err("IndexOutOfBoundsException") }
                 cur = seq_val
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                let avail = if offset.to_u64() < chunk.len() { chunk.len() - offset.to_u64() } else { 0u64 }
+            .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+                let avail = if offset < len { (len - offset).to_u64() } else { 0u64 }
                 if rem < avail {
-                    return .Ok(chunk[offset.to_u64() + rem])
+                    return .Ok(chunked_seq_nth(heap, chunk_vec, offset + rem.to_u32()))
                 }
                 if avail > 0u64 {
                     rem -= avail
@@ -9486,10 +9520,10 @@ pub fn coll_nth_alloc(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, idx: u
                 if !realized || seq_val.word == cur.word { return .Err("IndexOutOfBoundsException") }
                 cur = seq_val
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                let avail = if offset.to_u64() < chunk.len() { chunk.len() - offset.to_u64() } else { 0u64 }
+            .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+                let avail = if offset < len { (len - offset).to_u64() } else { 0u64 }
                 if rem < avail {
-                    return .Ok(chunk[offset.to_u64() + rem])
+                    return .Ok(chunked_seq_nth(heap, chunk_vec, offset + rem.to_u32()))
                 }
                 if avail > 0u64 {
                     rem -= avail
@@ -9796,10 +9830,8 @@ pub fn coll_with_meta(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal, meta: 
         .Range { start, end, step, .. } => {
             .Ok(jolt.vm.heap.alloc_obj(mut heap, .Range { start, end, step, meta }))
         }
-        .ChunkedSeq { chunk, offset, more, .. } => {
-            let cc: Vec<jolt.vm.value.JVal> = []
-            Vec.append_copy(mut cc, chunk)
-            .Ok(jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq { chunk: move cc, offset, more, meta }))
+        .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+            .Ok(jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq { chunk_vec, offset, len, more, meta }))
         }
         .Closure { proto_id, upvalues, .. } => {
             let cu: Vec<jolt.vm.value.JVal> = []

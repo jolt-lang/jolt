@@ -168,12 +168,8 @@ test "jolt_vm_image_full_round_trip_populated_vm" {
         step: 2
         meta: nil_v
     })
-    let chunked_v = jolt.vm.heap.alloc_obj(mut vm.heap, .ChunkedSeq {
-        chunk: [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)]
-        offset: 0u32
-        more: nil_v
-        meta: nil_v
-    })
+    let chunked_vec = jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.fixnum(1), jolt.vm.value.JVal.fixnum(2)])
+    let chunked_v = jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, chunked_vec, 0u32, nil_v, nil_v)
     let achunk_v = jolt.vm.heap.alloc_obj(mut vm.heap, .ArrayChunk {
         items: [jolt.vm.value.JVal.fixnum(10), jolt.vm.value.JVal.fixnum(20)]
         off: 0u32
@@ -747,13 +743,13 @@ test "jolt_vm_image_rejections_header_integrity_and_truncation" {
 }
 
 test "jolt_vm_image_l05_rejects_heap_schema_v1" {
-    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 6u32
+    assert jolt.vm.image.HEAP_SCHEMA_VERSION == 7u32
     let vm = jolt.vm.eval.Vm.new()
     let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else {
         assert false
         return
     }
-    assert bytes[16] == 6u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
+    assert bytes[16] == 7u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 0u8
     for version in 1u32..jolt.vm.image.HEAP_SCHEMA_VERSION {
         let old = bytes.clone()
         write_u32_le(mut old, 16u64, version)
@@ -1590,4 +1586,52 @@ test "jolt_vm_image_packed_slabs_roundtrip" {
     let _ = jolt.vm.eval.collect_vm_gc(mut tv)
     assert jolt.vm.ops.vec_nth(tv.heap, tv.env.vars[r_vr.to_u64()].root, 96u32) == .Ok(jolt.vm.value.JVal.fixnum(12345))
     assert jolt.vm.ops.map_get(tv.heap, tv.env.vars[r_hm.to_u64()].root, t_kb, nf) == jolt.vm.value.JVal.fixnum(54321)
+}
+
+test "jolt_vm_image_chunked_seq_vec_roundtrip" {
+    let vm = jolt.vm.eval.Vm.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+
+    // Create garbage to force jval_slab compaction before freeze.
+    let pad_words: Vec<u64> = []
+    for i in 0..32u64 {
+        pad_words.push(jolt.vm.value.JVal.fixnum(i.to_i64()).word)
+    }
+    for _ in 0..200 {
+        let _ = jolt.vm.heap.alloc_jval_slice_from_words(mut vm.heap, pad_words, 0u64, 32u64)
+    }
+
+    let tail_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [jolt.vm.value.JVal.fixnum(40), jolt.vm.value.JVal.fixnum(50)])
+    let cvec = jolt.vm.ops.vec_from_slice(mut vm.heap, [
+        jolt.vm.value.JVal.fixnum(10),
+        jolt.vm.value.JVal.fixnum(20),
+        jolt.vm.value.JVal.fixnum(30)
+    ])
+    let cs = jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, cvec, 1u32, tail_v, nil_v)
+
+    let rv = jolt.vm.var_ns.intern_var(mut vm.env, "user", "cs-roundtrip")
+    jolt.vm.var_ns.set_var_root(mut vm.env, rv, cs)
+
+    let jv_before = vm.heap.jval_slab.len()
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert vm.heap.jval_slab.len() < jv_before
+
+    let .Ok(bytes) = jolt.vm.image.freeze_vm(vm, TEST_FP) else { assert false; return }
+    let .Ok(tv) = jolt.vm.image.thaw_vm_default(bytes, TEST_FP) else { assert false; return }
+
+    assert tv.heap.jval_slab_cap >= tv.heap.jval_slab.len()
+    assert tv.heap.jval_slab_ptr_gen == 1u64
+    assert tv.heap.pair_slab_cap >= tv.heap.pair_slab.len()
+    assert tv.heap.pair_slab_ptr_gen == 1u64
+    assert tv.heap.hamt_slab_cap >= tv.heap.hamt_entry_slab.len()
+
+    let t_cs = tv.env.vars[rv.to_u64()].root
+    assert jolt.vm.ops.coll_count(tv.heap, t_cs) == 4u32
+    assert jolt.vm.ops.seq_first(mut tv.heap, t_cs) == jolt.vm.value.JVal.fixnum(20)
+    assert jolt.vm.ops.coll_nth(tv.heap, t_cs, 0u32) == .Ok(jolt.vm.value.JVal.fixnum(20))
+    assert jolt.vm.ops.coll_nth(tv.heap, t_cs, 1u32) == .Ok(jolt.vm.value.JVal.fixnum(30))
+    assert jolt.vm.ops.coll_nth(tv.heap, t_cs, 2u32) == .Ok(jolt.vm.value.JVal.fixnum(40))
+    assert jolt.vm.ops.coll_nth(tv.heap, t_cs, 3u32) == .Ok(jolt.vm.value.JVal.fixnum(50))
+    let t_rest = jolt.vm.ops.seq_rest(mut tv.heap, t_cs)
+    assert jolt.vm.ops.seq_first(mut tv.heap, t_rest) == jolt.vm.value.JVal.fixnum(30)
 }

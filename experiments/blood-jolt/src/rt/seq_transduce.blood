@@ -486,9 +486,11 @@ pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jol
                 }
                 break
             }
-            .ChunkedSeq { chunk, offset, more, .. } => {
-                for i in offset.to_u64()..chunk.len() {
-                    out.push(chunk[i])
+            .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+                let i = offset
+                while i < len {
+                    out.push(jolt.vm.ops.chunked_seq_nth(heap, chunk_vec, i))
+                    i += 1u32
                 }
                 if more.word == cur.word { break }
                 cur = more
@@ -804,16 +806,18 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
             })
             .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [start, r]))
         }
-        .ChunkedSeq { chunk, offset, more, meta } => {
-            if offset.to_u64() >= chunk.len() {
+        .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+            if offset >= len {
                 return seq_step(mut vm, mut rt, more)
             }
-            let f = chunk[offset.to_u64()]
-            let r = if (offset + 1u32).to_u64() < chunk.len() {
-                let copy: Vec<jolt.vm.value.JVal> = []
-                Vec.append_copy(mut copy, chunk)
+            let f = jolt.vm.ops.chunked_seq_nth(vm.heap, chunk_vec, offset)
+            let r = if offset + 1u32 < len {
                 jolt.vm.heap.alloc_obj(mut vm.heap, .ChunkedSeq {
-                    chunk: move copy, offset: offset + 1u32, more, meta
+                    chunk_vec
+                    offset: offset + 1u32
+                    len
+                    more
+                    meta: nil_v
                 })
             } else { more }
             .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
@@ -1502,31 +1506,32 @@ priv fn is_chunked_seq_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> bo
         return false
     }
     match heap.objs[u].obj {
-        .ChunkedSeq { chunk, offset, .. } => offset.to_u64() < chunk.len()
+        .ChunkedSeq { offset, len, .. } => offset < len
         .LongRange { cur, end, step, .. } => long_range_chunk_fits_fixnum(cur, end, step)
         .VecSeq { idx, end, rev, .. } => !rev && idx < end
         _ => false
     }
 }
 
-priv fn chunk_vec_items(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
-    if v.is_obj() {
-        let u = v.as_obj_id().to_u64()
-        if u < heap.objs.len() && heap.objs[u].alive {
-            if heap.objs[u].obj is .Vector { root, tail_off, tail_len, .. } {
-                if root == jolt.vm.value.NO_ID {
-                    let base = tail_off.to_u64()
-                    let n = tail_len.to_u64()
-                    let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
-                    for i in 0..n {
-                        out.push(jolt.vm.value.JVal { word: heap.jval_slab.get(base + i) })
-                    }
-                    return move out
-                }
-            }
-        }
+priv fn vec_from_owned(mut heap: jolt.vm.heap.Heap, move items: Vec<jolt.vm.value.JVal>) -> jolt.vm.value.JVal {
+    if items.is_empty() {
+        return heap.empty_vec_val
     }
-    seq_items_pure(heap, v)
+    if items.len() <= 32u64 {
+        let cnt = items.len().to_u32()
+        let tail_off = jolt.vm.heap.alloc_jval_slice_from_slice(mut heap, items)
+        return jolt.vm.heap.alloc_obj(mut heap, .Vector {
+            count: cnt
+            shift: 5u8
+            root: jolt.vm.value.NO_ID
+            tail_off
+            tail_len: cnt.to_u8()
+            meta: jolt.vm.value.JVal.nil()
+            hash_cache: 0
+            has_hash: false
+        })
+    }
+    jolt.vm.ops.vec_from_slice(mut heap, items)
 }
 
 @overflow(wrap)
@@ -1538,23 +1543,53 @@ priv fn chunk_first_vec(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> O
     if u >= heap.objs.len() || !heap.objs[u].alive {
         return .None
     }
-    let items_opt: Option<Vec<jolt.vm.value.JVal>> = match heap.objs[u].obj {
-        .ChunkedSeq { chunk, offset, .. } => {
-            let off_u = offset.to_u64()
-            if off_u >= chunk.len() {
-                .None
-            } else {
-                let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(chunk.len() - off_u)
-                if off_u == 0u64 {
-                    Vec.append_copy(mut out, chunk)
-                } else {
-                    for i in off_u..chunk.len() {
-                        out.push(chunk[i])
+    let cs_info: Option<(jolt.vm.value.JVal, u32, u32)> = match heap.objs[u].obj {
+        .ChunkedSeq { chunk_vec, offset, len, .. } => .Some((chunk_vec, offset, len))
+        _ => .None
+    }
+    if cs_info is .Some((chunk_vec, offset, len)) {
+        if offset >= len {
+            return .None
+        }
+        if offset == 0u32 {
+            return .Some(chunk_vec)
+        }
+        let n = (len - offset).to_u64()
+        if chunk_vec.is_obj() {
+            let cu = chunk_vec.as_obj_id().to_u64()
+            if cu < heap.objs.len() && heap.objs[cu].alive {
+                let rootless_off: Option<u32> = match heap.objs[cu].obj {
+                    .Vector { root, tail_off, .. } => {
+                        if root == jolt.vm.value.NO_ID && n <= 32u64 {
+                            .Some(tail_off)
+                        } else {
+                            .None
+                        }
                     }
+                    _ => .None
                 }
-                .Some(move out)
+                if rootless_off is .Some(tail_off) {
+                    let new_off = jolt.vm.heap.alloc_jval_slice_copy_range(mut heap, tail_off, offset.to_u64(), n)
+                    return .Some(jolt.vm.heap.alloc_obj(mut heap, .Vector {
+                        count: n.to_u32()
+                        shift: 5u8
+                        root: jolt.vm.value.NO_ID
+                        tail_off: new_off
+                        tail_len: n.to_u8()
+                        meta: jolt.vm.value.JVal.nil()
+                        hash_cache: 0
+                        has_hash: false
+                    }))
+                }
             }
         }
+        let out: Vec<jolt.vm.value.JVal> = Vec.with_capacity(n)
+        for i in 0..n {
+            out.push(jolt.vm.ops.chunked_seq_nth(heap, chunk_vec, offset + i.to_u32()))
+        }
+        return .Some(vec_from_owned(mut heap, move out))
+    }
+    let items_opt: Option<Vec<jolt.vm.value.JVal>> = match heap.objs[u].obj {
         .LongRange { cur, end, step, .. } => {
             if !long_range_chunk_fits_fixnum(cur, end, step) {
                 .None
@@ -3039,17 +3074,46 @@ pub fn dispatch_seq_host(
     }
     if fn_name == "chunk-cons" {
         if args.len() != 2 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunk-cons expects chunk and rest"))) }
-        let items = chunk_vec_items(vm.heap, args[0])
-        if items.is_empty() {
-            return .Some(.Ok(args[1]))
+        let ch = args[0]
+        let more = args[1]
+        if ch.is_obj() {
+            let cu = ch.as_obj_id().to_u64()
+            if cu < vm.heap.objs.len() && vm.heap.objs[cu].alive {
+                if vm.heap.objs[cu].obj is .Vector { count, .. } {
+                    if count == 0u32 {
+                        return .Some(.Ok(more))
+                    }
+                    return .Some(.Ok(jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, ch, 0u32, more, nil_v)))
+                }
+                let ac_items: Option<Vec<jolt.vm.value.JVal>> = match vm.heap.objs[cu].obj {
+                    .ArrayChunk { items, off, end } => {
+                        let s = off.to_u64()
+                        let e = if end.to_u64() < items.len() { end.to_u64() } else { items.len() }
+                        let out: Vec<jolt.vm.value.JVal> = if s < e { Vec.with_capacity(e - s) } else { [] }
+                        if s < e {
+                            for i in s..e {
+                                out.push(items[i])
+                            }
+                        }
+                        .Some(move out)
+                    }
+                    _ => .None
+                }
+                if ac_items is .Some(items) {
+                    if items.is_empty() {
+                        return .Some(.Ok(more))
+                    }
+                    let chunk_vec = vec_from_owned(mut vm.heap, move items)
+                    return .Some(.Ok(jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, chunk_vec, 0u32, more, nil_v)))
+                }
+            }
         }
-        let cs = jolt.vm.heap.alloc_obj(mut vm.heap, .ChunkedSeq {
-            chunk: move items
-            offset: 0u32
-            more: args[1]
-            meta: nil_v
-        })
-        return .Some(.Ok(cs))
+        let items = seq_items_pure(vm.heap, ch)
+        if items.is_empty() {
+            return .Some(.Ok(more))
+        }
+        let chunk_vec = vec_from_owned(mut vm.heap, move items)
+        return .Some(.Ok(jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, chunk_vec, 0u32, more, nil_v)))
     }
     if fn_name == "chunk-first" {
         if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "chunk-first expects chunked seq"))) }

@@ -68,12 +68,14 @@ priv fn try_transform(
             }
             .Some(move out)
         }
-        .ChunkedSeq { chunk, offset, .. } => {
-            let start = offset.to_u64()
-            if start >= chunk.len() || chunk.len() - start > 32 { return .None }
-            let out = jolt.vm.heap.take_jval_vec(mut vm.heap, chunk.len() - start)
-            for i in start..chunk.len() {
-                if !append(mut out, hid, mut plan, filter, chunk[i]) { return .None }
+        .ChunkedSeq { chunk_vec, offset, len, .. } => {
+            if offset >= len || len - offset > 32 { return .None }
+            let n = (len - offset).to_u64()
+            let out = jolt.vm.heap.take_jval_vec(mut vm.heap, n)
+            let .Some(xs) = jolt.vm.ops.vec_chunk(vm.heap, chunk_vec, offset) else { return .None }
+            if xs.len() < n { return .None }
+            for i in 0..n {
+                if !append(mut out, hid, mut plan, filter, jolt.vm.value.JVal { word: xs[i] }) { return .None }
             }
             .Some(move out)
         }
@@ -137,10 +139,6 @@ pub fn try_chunk(
             meta: nil_v
         })
     }
-    jolt.vm.heap.alloc_obj(mut vm.heap, .ChunkedSeq {
-        chunk: move chunk
-        offset: 0
-        more: tail
-        meta: nil_v
-    })
+    let vec_val = jolt.vm.ops.vec_from_slice(mut vm.heap, chunk)
+    jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, vec_val, 0, tail, nil_v)
 }

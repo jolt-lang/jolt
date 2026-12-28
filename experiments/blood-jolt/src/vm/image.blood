@@ -7,7 +7,7 @@ namespace jolt.vm.image
 //   [4..8]   format_version       : u32 = 1
 //   [8..12]  value_layout_version : u32 = 1
 //   [12..16] opcode_version       : u32 = 1
-//   [16..20] heap_schema_version  : u32 = 6
+//   [16..20] heap_schema_version  : u32 = 7
 //   [20..24] host_abi_version     : u32 = 1
 //   [24..32] build_fingerprint    : u64
 //   [32..40] payload_len          : u64
@@ -23,7 +23,7 @@ pub const VALUE_LAYOUT_VERSION: u32 = 1
 pub const OPCODE_VERSION: u32 = 1
 // Version 6 allows a queue to share the front VecSeq across pops. Earlier
 // readers assume its index always names the first unread queue element.
-pub const HEAP_SCHEMA_VERSION: u32 = 6
+pub const HEAP_SCHEMA_VERSION: u32 = 7
 pub const HOST_ABI_VERSION: u32 = 1
 pub const HEADER_SIZE: u64 = 48
 
@@ -637,8 +637,8 @@ priv fn validate_and_collect_freeze(vm: jolt.vm.eval.Vm) -> Result<Vec<(u32, str
                 scan_jval_for_freeze(step, id_to_name, mut used)?
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
-            .ChunkedSeq { chunk, more, meta, .. } => {
-                scan_jval_slice_for_freeze(chunk, id_to_name, mut used)?
+            .ChunkedSeq { chunk_vec, more, meta, .. } => {
+                scan_jval_for_freeze(chunk_vec, id_to_name, mut used)?
                 scan_jval_for_freeze(more, id_to_name, mut used)?
                 scan_jval_for_freeze(meta, id_to_name, mut used)?
             }
@@ -1199,11 +1199,12 @@ priv fn encode_heap_objs(heap: jolt.vm.heap.Heap) -> std.bytes.Bytes {
                 out.push_u64_le(0u64)
                 push_jval(mut out, meta)
             }
-            .ChunkedSeq { chunk, offset, more, meta } => {
+            .ChunkedSeq { chunk_vec, offset, len, more, meta } => {
                 out.push_byte(OBJ_CHUNKED_SEQ)
                 out.push_u32_le(slot.gen)
-                push_jval_slice(mut out, chunk)
+                push_jval(mut out, chunk_vec)
                 out.push_u32_le(offset)
+                out.push_u32_le(len)
                 push_jval(mut out, more)
                 push_jval(mut out, meta)
             }
@@ -2352,15 +2353,16 @@ priv fn decode_one_heap_obj(
             }
         }
         OBJ_CHUNKED_SEQ => {
-            let chunk = read_jval_vec(sec, mut at, "ChunkedSeq.chunk")?
-            if sec.len() - at < 20 {
-                return .Err("truncated ChunkedSeq footer at slot $slot_idx")
+            if sec.len() - at < 32 {
+                return .Err("truncated ChunkedSeq at slot $slot_idx")
             }
-            let offset = le_u32(sec, at)
-            let more = jolt.vm.value.JVal { word: le_u64(sec, at + 4) }
-            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 12) }
-            at += 20
-            .Ok(.ChunkedSeq { chunk: move chunk, offset, more, meta })
+            let chunk_vec = jolt.vm.value.JVal { word: le_u64(sec, at) }
+            let offset = le_u32(sec, at + 8)
+            let len = le_u32(sec, at + 12)
+            let more = jolt.vm.value.JVal { word: le_u64(sec, at + 16) }
+            let meta = jolt.vm.value.JVal { word: le_u64(sec, at + 24) }
+            at += 32
+            .Ok(.ChunkedSeq { chunk_vec, offset, len, more, meta })
         }
         OBJ_ARRAY_CHUNK => {
             let items = read_jval_vec(sec, mut at, "ArrayChunk.items")?
@@ -3315,6 +3317,31 @@ priv fn validate_and_remap_heap_objs(
         )?
         heap.objs[i].obj = move remapped
     }
+    for i in 0..heap.objs.len() {
+        if !heap.objs[i].alive {
+            continue
+        }
+        if heap.objs[i].obj is .ChunkedSeq { chunk_vec, offset, len, .. } {
+            if !chunk_vec.is_obj() {
+                return .Err("ChunkedSeq[$i].chunk_vec is not an ObjId")
+            }
+            let cu = chunk_vec.as_obj_id().to_u64()
+            if cu >= heap.objs.len() || !heap.objs[cu].alive {
+                return .Err("ChunkedSeq[$i].chunk_vec $cu out of bounds or dead")
+            }
+            match heap.objs[cu].obj {
+                .Vector { count, .. } => {
+                    if count != len {
+                        return .Err("ChunkedSeq[$i] len $len != chunk_vec count $count")
+                    }
+                }
+                _ => return .Err("ChunkedSeq[$i].chunk_vec $cu is not a Vector")
+            }
+            if offset > len {
+                return .Err("ChunkedSeq[$i] offset $offset > len $len")
+            }
+        }
+    }
     .Ok(())
 }
 
@@ -3511,11 +3538,14 @@ priv fn remap_one_heap_obj(
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "Range.meta")?
             .Ok(.Range { start: rs, end: re, step: rst, meta: rm })
         }
-        .ChunkedSeq { chunk, offset, more, meta } => {
-            remap_jval_vec_fast(mut chunk, str_entries, obj_alive, bounds, host_remap, "ChunkedSeq.chunk")?
+        .ChunkedSeq { chunk_vec, offset, len, more, meta } => {
+            let rcv = validate_and_remap_val_fast(chunk_vec, str_entries, obj_alive, bounds, host_remap, "ChunkedSeq.chunk_vec")?
             let rmo = validate_and_remap_val_fast(more, str_entries, obj_alive, bounds, host_remap, "ChunkedSeq.more")?
             let rm = validate_and_remap_val_fast(meta, str_entries, obj_alive, bounds, host_remap, "ChunkedSeq.meta")?
-            .Ok(.ChunkedSeq { chunk: move chunk, offset, more: rmo, meta: rm })
+            if offset > len {
+                return .Err("ChunkedSeq[$slot_idx] offset $offset > len $len")
+            }
+            .Ok(.ChunkedSeq { chunk_vec: rcv, offset, len, more: rmo, meta: rm })
         }
         .ArrayChunk { items, off, end } => {
             remap_jval_vec_fast(mut items, str_entries, obj_alive, bounds, host_remap, "ArrayChunk.items")?
@@ -3864,6 +3894,10 @@ priv fn thaw_vm_inner(
         if hamt_nodes[i].alive { jolt.vm.intern.bit_set(mut hamt_alive_bits, i) }
     }
 
+    let jval_slab_cap = jval_slab.len()
+    let pair_slab_cap = pair_slab.len()
+    let hamt_slab_cap = hamt_entry_slab.len()
+
     let heap = jolt.vm.heap.Heap {
         objs: move hm.objs
         free_objs: move hm.free_objs
@@ -3876,13 +3910,18 @@ priv fn thaw_vm_inner(
         vec_alive_bits: move vec_alive_bits
         vec_marked_bits: []
         jval_slab: move jval_slab
+        jval_slab_cap
+        jval_slab_ptr_gen: 1u64
         pair_slab: move pair_slab
+        pair_slab_cap
+        pair_slab_ptr_gen: 1u64
         hamt_nodes: move hamt_nodes
         free_hamt_nodes: move free_hamt_nodes
         live_hamt_nodes
         hamt_alive_bits: move hamt_alive_bits
         hamt_marked_bits: []
         hamt_entry_slab: move hamt_entry_slab
+        hamt_slab_cap
         btree_nodes: []
         btree_entry_slab: std.buf.new<u64>()
         free_btree_nodes: []

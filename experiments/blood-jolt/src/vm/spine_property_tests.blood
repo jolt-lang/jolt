@@ -24,9 +24,8 @@ priv fn finite_spine(mut t: std.Tape) -> bool {
         if t.pick(2) == 0 {
             root = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: value, more: root, meta: nil })
         } else {
-            root = jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
-                chunk: [jolt.vm.value.JVal.fixnum(-999), value], offset: 1u32, more: root, meta: nil
-            })
+            let cv = jolt.vm.ops.vec_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(-999), value])
+            root = jolt.vm.heap.chunked_seq_from_vec(mut heap, cv, 1u32, root, nil)
         }
         if t.bool() {
             root = jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk: nil, seq_val: root, realized: true, meta: nil })
@@ -107,9 +106,8 @@ priv fn productive_cycle_nth(mut t: std.Tape) -> bool {
         if t.pick(2) == 0 {
             cur = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: val, more: cur, meta: nil })
         } else {
-            cur = jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
-                chunk: [jolt.vm.value.JVal.fixnum(-777), val], offset: 1u32, more: cur, meta: nil
-            })
+            let cv = jolt.vm.ops.vec_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(-777), val])
+            cur = jolt.vm.heap.chunked_seq_from_vec(mut heap, cv, 1u32, cur, nil)
         }
         let wraps = t.pick(3)
         for _ in 0..wraps {
@@ -127,9 +125,8 @@ priv fn productive_cycle_nth(mut t: std.Tape) -> bool {
         if t.pick(2) == 0 {
             head = jolt.vm.heap.alloc_obj(mut heap, .Cons { first: val, more: head, meta: nil })
         } else {
-            head = jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
-                chunk: [jolt.vm.value.JVal.fixnum(-888), val], offset: 1u32, more: head, meta: nil
-            })
+            let cv = jolt.vm.ops.vec_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(-888), val])
+            head = jolt.vm.heap.chunked_seq_from_vec(mut heap, cv, 1u32, head, nil)
         }
         if t.bool() {
             head = jolt.vm.heap.alloc_obj(mut heap, .LazySeq { thunk: nil, seq_val: head, realized: true, meta: nil })

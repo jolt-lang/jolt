@@ -171,8 +171,10 @@ pub struct JitEngine {
     // Wave 5 direct zero-copy Heap slab pointers (`jval_slab` & `pair_slab`) + scratch buffer.
     pub jval_slab_addr: u64
     pub synced_jval_slab_len: u64
+    pub synced_jval_slab_ptr_gen: u64
     pub pair_slab_addr: u64
     pub synced_pair_slab_len: u64
+    pub synced_pair_slab_ptr_gen: u64
     pub scratch_jvals: Vec<jolt.vm.value.JVal>
     // Wave 2B flat map pool, inline-cache mirrors, and standard vector trie mirrors.
     pub map_pool: Vec<u64>
@@ -492,8 +494,10 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         vec_tail_cache_len: 0u64
         jval_slab_addr: 0u64
         synced_jval_slab_len: 0u64
+        synced_jval_slab_ptr_gen: 0u64
         pair_slab_addr: 0u64
         synced_pair_slab_len: 0u64
+        synced_pair_slab_ptr_gen: 0u64
         scratch_jvals: []
         map_pool: []
         map_pool_addr: 0u64
@@ -622,8 +626,10 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         vec_tail_cache_len: 0u64
         jval_slab_addr: 0u64
         synced_jval_slab_len: 0u64
+        synced_jval_slab_ptr_gen: 0u64
         pair_slab_addr: 0u64
         synced_pair_slab_len: 0u64
+        synced_pair_slab_ptr_gen: 0u64
         scratch_jvals: []
         map_pool: []
         map_pool_addr: 0u64
@@ -728,8 +734,10 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.vec_tail_cache_addr = 0u64
     engine.jval_slab_addr = 0u64
     engine.synced_jval_slab_len = 0u64
+    engine.synced_jval_slab_ptr_gen = 0u64
     engine.pair_slab_addr = 0u64
     engine.synced_pair_slab_len = 0u64
+    engine.synced_pair_slab_ptr_gen = 0u64
     engine.scratch_jvals.clear()
     engine.map_pool.clear()
     engine.map_pool_addr = 0u64
@@ -2593,7 +2601,7 @@ priv fn fast_op_make_map(
         let base = vm.heap.pair_slab.len()
         let max_u64s = cnt * 2u64
         assert base <= std.u32.MAX_U64 - max_u64s
-        vm.heap.pair_slab.reserve(max_u64s)
+        jolt.vm.heap.ensure_pair_slab_room(mut vm.heap, max_u64s)
         let cur_len: u64 = 0u64
         for i in 0..cnt {
             let k = rs[src_base + i * 2u64]
@@ -6342,8 +6350,10 @@ priv fn sync_sparkplug_mirrors(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) -
         engine.map_pool_len = 0u64
         engine.jval_slab_addr = 0u64
         engine.synced_jval_slab_len = 0u64
+        engine.synced_jval_slab_ptr_gen = 0u64
         engine.pair_slab_addr = 0u64
         engine.synced_pair_slab_len = 0u64
+        engine.synced_pair_slab_ptr_gen = 0u64
         engine.vec_trie_len = if engine.vec_trie.is_empty() { 0u64 } else { 1u64 }
         for ni in 0..engine.vec_node_off.len() {
             if engine.vec_node_off[ni] != 0u64 {
@@ -6380,6 +6390,7 @@ priv fn sync_sparkplug_mirrors(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) -
     true
 }
 
+@inline
 @overflow(wrap)
 priv fn sync_sparkplug_slab_ptrs(
     mut engine: JitEngine,
@@ -6389,21 +6400,29 @@ priv fn sync_sparkplug_slab_ptrs(
         return
     }
     let jlen = heap.jval_slab.len()
-    if jlen != engine.synced_jval_slab_len || (jlen > 0u64 && engine.jval_slab_addr == 0u64) {
+    if heap.jval_slab_ptr_gen != engine.synced_jval_slab_ptr_gen || (jlen > 0u64 && engine.jval_slab_addr == 0u64) {
         let stub = engine.pool.ensure_ptr_stub()
         let jaddr = if jlen == 0u64 || stub == 0u64 { 0u64 } else { vec_u64_addr(stub, heap.jval_slab.view_of()) }
         engine.jval_slab_addr = jaddr
+        engine.synced_jval_slab_ptr_gen = heap.jval_slab_ptr_gen
         engine.synced_jval_slab_len = jlen
         engine.sp_ctx[jolt.jit.host.CTX_JVAL_SLAB_PTR] = jaddr
         engine.sp_ctx[jolt.jit.host.CTX_JVAL_SLAB_LEN] = jlen
+    } else if jlen != engine.synced_jval_slab_len {
+        engine.synced_jval_slab_len = jlen
+        engine.sp_ctx[jolt.jit.host.CTX_JVAL_SLAB_LEN] = jlen
     }
     let plen = heap.pair_slab.len()
-    if plen != engine.synced_pair_slab_len || (plen > 0u64 && engine.pair_slab_addr == 0u64) {
+    if heap.pair_slab_ptr_gen != engine.synced_pair_slab_ptr_gen || (plen > 0u64 && engine.pair_slab_addr == 0u64) {
         let stub = engine.pool.ensure_ptr_stub()
         let paddr = if plen == 0u64 || stub == 0u64 { 0u64 } else { vec_u64_addr(stub, heap.pair_slab.view_of()) }
         engine.pair_slab_addr = paddr
+        engine.synced_pair_slab_ptr_gen = heap.pair_slab_ptr_gen
         engine.synced_pair_slab_len = plen
         engine.sp_ctx[jolt.jit.host.CTX_PAIR_SLAB_PTR] = paddr
+        engine.sp_ctx[jolt.jit.host.CTX_PAIR_SLAB_LEN] = plen
+    } else if plen != engine.synced_pair_slab_len {
+        engine.synced_pair_slab_len = plen
         engine.sp_ctx[jolt.jit.host.CTX_PAIR_SLAB_LEN] = plen
     }
 }
@@ -6415,10 +6434,12 @@ priv fn sync_sparkplug_ctx_static(mut engine: JitEngine, vm: jolt.vm.eval.Vm) ne
     let jaddr = if jlen == 0u64 || stub == 0u64 { 0u64 } else { vec_u64_addr(stub, vm.heap.jval_slab.view_of()) }
     engine.jval_slab_addr = jaddr
     engine.synced_jval_slab_len = jlen
+    engine.synced_jval_slab_ptr_gen = vm.heap.jval_slab_ptr_gen
     let plen = vm.heap.pair_slab.len()
     let paddr = if plen == 0u64 || stub == 0u64 { 0u64 } else { vec_u64_addr(stub, vm.heap.pair_slab.view_of()) }
     engine.pair_slab_addr = paddr
     engine.synced_pair_slab_len = plen
+    engine.synced_pair_slab_ptr_gen = vm.heap.pair_slab_ptr_gen
     let frame_base_ptr = engine.burst_frames_addr
     engine.sp_ctx[jolt.jit.host.CTX_EXIT_STUB_ADDR] = engine.exit_stub_addr
     engine.sp_ctx[jolt.jit.host.CTX_FRAME_BASE_PTR] = frame_base_ptr
@@ -8194,51 +8215,61 @@ priv fn fast_sp_user_host_leaf(
         if !s.is_obj() { return 0u8 }
         let su = s.as_obj_id().to_u64()
         if su >= vm.heap.objs.len() || !vm.heap.objs[su].alive { return 0u8 }
-        let direct_chunk: Option<(u32, u64, u64, u64)> = match vm.heap.objs[su].obj {
-            .ChunkedSeq { chunk, offset, .. } => {
-                let off_u = offset.to_u64()
-                if off_u < chunk.len() && chunk.len() - off_u <= 32u64 {
-                    let n = chunk.len() - off_u
-                    let base = vm.heap.jval_slab.len()
-                    assert base <= std.u32.MAX_U64 - n
-                    vm.heap.jval_slab.reserve(n)
-                    for k in off_u..chunk.len() {
-                        vm.heap.jval_slab.push(chunk[k].word)
-                    }
-                    if vm.heap.jval_slab.len() > 4_000_000u64 {
-                        vm.heap.alloc_bytes_since_gc += n * 8u64
-                    }
-                    let w1 = chunk[off_u].word
-                    let w2 = if n >= 2u64 { chunk[off_u + 1u64].word } else { 0u64 }
-                    .Some((base.to_u32(), n, w1, w2))
-                } else { .None }
-            }
+        let cs_info: Option<(jolt.vm.value.JVal, u32, u32)> = match vm.heap.objs[su].obj {
+            .ChunkedSeq { chunk_vec, offset, len, .. } => .Some((chunk_vec, offset, len))
             _ => .None
         }
-        if direct_chunk is .Some((tail_off, n, w1, w2)) {
-            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
-                count: n.to_u32()
-                shift: 5u8
-                root: no_id
-                tail_off
-                tail_len: n.to_u8()
-                meta: jolt.vm.value.JVal.nil()
-                hash_cache: 0
-                has_hash: false
-            })
-            engine.burst_regs[dst_idx] = jolt.vm.value.JVal.obj_id(oid).word
-            let ou = oid.to_u64()
-            if ou < of_len {
-                let moff = ou * OF_WORDS
-                let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_ROOTLESS
-                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_VECTOR | (flags << 8u64) | (n << 16u64) | (n << 32u64)
-                engine.obj_fast[moff + OF_WORD1] = w1
-                engine.obj_fast[moff + OF_WORD2] = w2
-                engine.obj_fast[moff + OF_WORD3] = if n >= 3u64 { (tail_off.to_u64() << 32u64) | n } else { 0u64 }
+        if cs_info is .Some((chunk_vec, offset, len)) {
+            if offset >= len { return 0u8 }
+            if offset == 0u32 {
+                engine.burst_regs[dst_idx] = chunk_vec.word
                 return 1u8
             }
-            jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-            return 2u8
+            let n = (len - offset).to_u64()
+            if chunk_vec.is_obj() {
+                let cu = chunk_vec.as_obj_id().to_u64()
+                if cu < vm.heap.objs.len() && vm.heap.objs[cu].alive {
+                    let rootless_off: Option<u32> = match vm.heap.objs[cu].obj {
+                        .Vector { root, tail_off, .. } => {
+                            if root == no_id && n <= 32u64 {
+                                .Some(tail_off)
+                            } else {
+                                .None
+                            }
+                        }
+                        _ => .None
+                    }
+                    if rootless_off is .Some(src_tail_off) {
+                        let tail_off = jolt.vm.heap.alloc_jval_slice_copy_range(mut vm.heap, src_tail_off, offset.to_u64(), n)
+                        let w1 = vm.heap.jval_slab.get(tail_off.to_u64())
+                        let w2 = if n >= 2u64 { vm.heap.jval_slab.get(tail_off.to_u64() + 1u64) } else { 0u64 }
+                        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
+                            count: n.to_u32()
+                            shift: 5u8
+                            root: no_id
+                            tail_off
+                            tail_len: n.to_u8()
+                            meta: jolt.vm.value.JVal.nil()
+                            hash_cache: 0
+                            has_hash: false
+                        })
+                        engine.burst_regs[dst_idx] = jolt.vm.value.JVal.obj_id(oid).word
+                        let ou = oid.to_u64()
+                        if ou < of_len {
+                            let moff = ou * OF_WORDS
+                            let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID | jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_ROOTLESS
+                            engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_VECTOR | (flags << 8u64) | (n << 16u64) | (n << 32u64)
+                            engine.obj_fast[moff + OF_WORD1] = w1
+                            engine.obj_fast[moff + OF_WORD2] = w2
+                            engine.obj_fast[moff + OF_WORD3] = if n >= 3u64 { (tail_off.to_u64() << 32u64) | n } else { 0u64 }
+                            return 1u8
+                        }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+                        return 2u8
+                    }
+                }
+            }
+            return 0u8
         }
         let items_opt: Option<Vec<jolt.vm.value.JVal>> = match vm.heap.objs[su].obj {
             .LongRange { cur, end, step, .. } => {
@@ -8372,28 +8403,35 @@ priv fn fast_sp_user_host_leaf(
         if !ch.is_obj() { return 0u8 }
         let cu = ch.as_obj_id().to_u64()
         if cu >= vm.heap.objs.len() || !vm.heap.objs[cu].alive { return 0u8 }
-        let copied_opt: Option<Vec<jolt.vm.value.JVal>> = match vm.heap.objs[cu].obj {
-            .Vector { root, tail_off, tail_len, .. } => {
-                if root == no_id {
-                    let b = tail_off.to_u64()
-                    let n = tail_len.to_u64()
-                    let out = jolt.vm.heap.take_jval_vec(mut vm.heap, n)
-                    for k in 0..n {
-                        out.push(jolt.vm.value.JVal { word: vm.heap.jval_slab.get(b + k) })
-                    }
-                    .Some(move out)
-                } else { .None }
+        let vec_info: Option<(u32, u8, u32, u32, u8, jolt.vm.value.JVal, i32, bool)> = match vm.heap.objs[cu].obj {
+            .Vector { count, shift, root, tail_off, tail_len, meta, hash_cache, has_hash } => {
+                .Some((count, shift, root, tail_off, tail_len, meta, hash_cache, has_hash))
             }
             _ => .None
         }
-        let .Some(items) = copied_opt else { return 0u8 }
-        if items.is_empty() {
+        let .Some((count, shift, root, tail_off, tail_len, vmeta, hash_cache, has_hash)) = vec_info else { return 0u8 }
+        if count == 0u32 {
             engine.burst_regs[dst_idx] = more.word
             return 1u8
         }
+        let chunk_vec = if vmeta.is_nil() {
+            ch
+        } else {
+            jolt.vm.heap.alloc_obj(mut vm.heap, .Vector {
+                count
+                shift
+                root
+                tail_off
+                tail_len
+                meta: jolt.vm.value.JVal.nil()
+                hash_cache
+                has_hash
+            })
+        }
         let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .ChunkedSeq {
-            chunk: move items
+            chunk_vec
             offset: 0u32
+            len: count
             more
             meta: jolt.vm.value.JVal.nil()
         })
@@ -8401,7 +8439,7 @@ priv fn fast_sp_user_host_leaf(
         let ou = oid.to_u64()
         if ou < of_len {
             engine.obj_fast[ou * OF_WORDS + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_OTHER_NON_LAZY | v_flag
-            return 1u8
+            return if vmeta.is_nil() { 1u8 } else { 2u8 }
         }
         jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
         return 2u8

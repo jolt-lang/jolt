@@ -3712,11 +3712,11 @@ priv fn push_potential_cycle_children(
             push_if_cycle_node(heap, first, mut out)
             push_if_cycle_node(heap, more, mut out)
         }
-        .ChunkedSeq { chunk, offset, more, .. } => {
-            let i = offset.to_u64()
-            while i < chunk.len() {
-                push_if_cycle_node(heap, chunk[i], mut out)
-                i += 1
+        .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
+            let i = offset
+            while i < len {
+                push_if_cycle_node(heap, jolt.vm.ops.chunked_seq_nth(heap, chunk_vec, i), mut out)
+                i += 1u32
             }
             push_if_cycle_node(heap, more, mut out)
         }
@@ -4304,10 +4304,10 @@ priv fn seq_cursor_ro_next(
                                     cursor = .QueueCursor { front_cur: more, front_off: 0u32, front_is_tail: true, rear_val, rear_idx, rear_end, in_rear: false }
                                     return .Elem(.Val(first))
                                 }
-                                .ChunkedSeq { chunk, offset, more, .. } => {
+                                .ChunkedSeq { chunk_vec, offset, len, more, .. } => {
                                     let eff = if front_off > offset { front_off } else { offset }
-                                    if eff.to_u64() < chunk.len() {
-                                        let el = chunk[eff.to_u64()]
+                                    if eff < len {
+                                        let el = jolt.vm.ops.chunked_seq_nth(heap, chunk_vec, eff)
                                         cursor = .QueueCursor { front_cur, front_off: eff + 1u32, front_is_tail, rear_val, rear_idx, rear_end, in_rear: false }
                                         return .Elem(.Val(el))
                                     }
@@ -4421,10 +4421,10 @@ priv fn seq_cursor_ro_next(
                         }
                         continue
                     }
-                    .ChunkedSeq { chunk, offset: coff, more, .. } => {
+                    .ChunkedSeq { chunk_vec, offset: coff, len, more, .. } => {
                         let eff = if offset > coff { offset } else { coff }
-                        if eff.to_u64() < chunk.len() {
-                            let el = chunk[eff.to_u64()]
+                        if eff < len {
+                            let el = jolt.vm.ops.chunked_seq_nth(heap, chunk_vec, eff)
                             cursor = .Chain { cur, offset: eff + 1u32, is_tail }
                             return .Elem(.Val(el))
                         }

@@ -170,14 +170,16 @@ pub fn try_reduce(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, init: jolt.vm.valu
     if !init.is_fixnum() || !coll.is_obj() { return miss }
     let u = coll.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return miss }
-    let .ChunkedSeq { chunk, offset, .. } = vm.heap.objs[u].obj else { return miss }
-    let start = offset.to_u64()
-    if start >= chunk.len() || chunk.len() - start > 32 { return miss }
+    let .ChunkedSeq { chunk_vec, offset, len, .. } = vm.heap.objs[u].obj else { return miss }
+    if offset >= len || len - offset > 32 { return miss }
+    let n = (len - offset).to_u64()
+    let .Some(words) = jolt.vm.ops.vec_chunk(vm.heap, chunk_vec, offset) else { return miss }
+    if words.len() < n { return miss }
     let plan = Program.new()
     if !prepare(mut plan, vm, f, 2) { return miss }
     let acc = init.as_fixnum()
-    for i in start..chunk.len() {
-        let item = chunk[i]
+    for i in 0..n {
+        let item = jolt.vm.value.JVal { word: words[i] }
         if !item.is_fixnum() { return miss }
         acc = run(mut plan, acc, item.as_fixnum())
         if acc == MISS { return miss }

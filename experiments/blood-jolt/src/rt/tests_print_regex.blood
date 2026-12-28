@@ -576,12 +576,8 @@ test "jolt_rt_pr_regex_extra_types_and_edge_cases" {
     assert hm_str.contains("9 90")
 
     // ChunkedSeq & LazySeq (realized + unrealized)
-    let cseq = jolt.vm.heap.alloc_obj(mut heap, .ChunkedSeq {
-        chunk: [jolt.vm.value.JVal.fixnum(10), jolt.vm.value.JVal.fixnum(20), jolt.vm.value.JVal.fixnum(30)]
-        offset: 1
-        more: nil_v
-        meta: nil_v
-    })
+    let cvec = jolt.vm.ops.vec_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(10), jolt.vm.value.JVal.fixnum(20), jolt.vm.value.JVal.fixnum(30)])
+    let cseq = jolt.vm.heap.chunked_seq_from_vec(mut heap, cvec, 1u32, nil_v, nil_v)
     assert jolt.rt.print_read.pr_str(heap, cseq) == "(20 30)"
 
     let lseq_real = jolt.vm.heap.alloc_obj(mut heap, .LazySeq {
