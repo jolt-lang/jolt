@@ -9041,8 +9041,10 @@ priv fn sp_alloc_atom(
 // three-instruction forwarding body (move argument, allocate, return).
 const SP_LEAF_FORWARDER: u8 = 4
 
-/// Ultra-fast inline leaf helper path for hot single-op yields (zero `Vec<JVal>`, direct `ObjFastTable` writes).
-/// Returns: `0u8` = unhandled (no state mutated), `1u8` = completed with mirrors up-to-date, `2u8` = completed needs drain.
+// Keep common helpers in separate stack frames. Otherwise a simple call
+// or sequence step pays for the host and allocation paths' large temporaries.
+// Return the selected helper's flags intact, including the mirror drain and
+// forwarding cost bits. Zero requests fallback before any side effect.
 @overflow(wrap)
 priv fn fast_sparkplug_leaf_helper(
     mut engine: JitEngine,
@@ -9059,8 +9061,6 @@ priv fn fast_sparkplug_leaf_helper(
     let op_b = (h_op >> 32u64) & 0xFFFFu64
     let op_c = (h_op >> 48u64) & 0xFFFFu64
     let aux32 = (h_arg >> 32u64).to_u32()
-    let of_len = engine.obj_fast_len
-    let v_flag = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64
 
     // Use the same rootless vector append and mirror update for the
     // intrinsic and for two-argument calls to the actual conj builtin.
@@ -9085,148 +9085,192 @@ priv fn fast_sparkplug_leaf_helper(
 
     match kind {
         jolt.jit.compiler_arm64.HLP_CALL => {
-        let fn_reg = op_b
-        let arg_base = cur_local_base + fn_reg + 1u64
-        let callee = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + fn_reg] }
-        if callee.is_keyword() && (op_c == 1u64 || op_c == 2u64) {
-            let target = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
-            if sp_obj_is_deftype_or_lazy(vm.heap, target) {
-                return 0u8
-            }
-            let nf = if op_c == 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] } } else { jolt.vm.value.JVal.nil() }
-            let rv = if jolt.vm.eval.vm_record_get(vm, target, callee, nf) is .Some(rrv) {
-                rrv
-            } else {
-                jolt.vm.ops.coll_get(vm.heap, target, callee, nf)
-            }
-            engine.burst_regs[cur_local_base + op_a] = rv.word
-            return 1u8
+            fast_sp_call_leaf(mut engine, mut vm, cur_local_base, op_a, op_b, op_c)
         }
-        if callee.is_host_fn() {
-            let hid = callee.as_host_fn_id()
+        jolt.jit.compiler_arm64.HLP_CALL_HOST => {
+            fast_sp_call_host_leaf(mut engine, mut vm, cur_local_base, op_a, op_b, op_c, aux32)
+        }
+        jolt.jit.compiler_arm64.HLP_SEQ_OP => {
+            fast_sp_seq_op_leaf(mut engine, mut vm, cur_local_base, op_a, op_b, op_c)
+        }
+        jolt.jit.compiler_arm64.HLP_CONJ => {
+            fast_sp_conj_leaf(mut engine, mut vm, cur_local_base, op_a, op_b, op_c)
+        }
+        _ => fast_sp_other_leaf(mut engine, mut vm, slot, base_frame_idx, cur_local_base, cur_fp_idx, h_op, h_arg)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fast_sp_call_leaf(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    cur_local_base: u64,
+    op_a: u64,
+    op_b: u64,
+    op_c: u64
+) -> u8 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let fn_reg = op_b
+    let arg_base = cur_local_base + fn_reg + 1u64
+    let callee = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + fn_reg] }
+    if callee.is_keyword() && (op_c == 1u64 || op_c == 2u64) {
+        let target = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+        if sp_obj_is_deftype_or_lazy(vm.heap, target) {
+            return 0u8
+        }
+        let nf = if op_c == 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] } } else { jolt.vm.value.JVal.nil() }
+        let rv = if jolt.vm.eval.vm_record_get(vm, target, callee, nf) is .Some(rrv) {
+            rrv
+        } else {
+            jolt.vm.ops.coll_get(vm.heap, target, callee, nf)
+        }
+        engine.burst_regs[cur_local_base + op_a] = rv.word
+        return 1u8
+    }
+    if callee.is_host_fn() {
+        let hid = callee.as_host_fn_id()
+        // Most builtins go straight to the small-argument dispatcher.
+        // These four also have specialised mirror-aware paths.
+        if hid >= jolt.vm.fiber.HFN_USER_BASE
+            || hid == jolt.vm.eval.HFN_ST_POP || hid == jolt.vm.eval.HFN_ST_CONJ_B
+            || hid == jolt.vm.eval.HFN_ST_ASSOC || hid == jolt.vm.eval.HFN_ST_DISSOC {
             let urc = fast_sp_user_host_leaf(mut engine, mut vm, hid, cur_local_base + op_a, arg_base, op_c, 0u64)
             if urc != 0u8 {
                 return urc
             }
-            if op_c <= 4u64 {
-                if (hid >= jolt.vm.eval.HFN_FAST_BASE && hid < jolt.vm.fiber.HFN_USER_BASE)
-                    || hid == jolt.vm.fiber.HFN_EX_DATA
-                    || hid == jolt.vm.fiber.HFN_EX_MESSAGE
-                    || hid == jolt.vm.fiber.HFN_EX_CLASS_NAME
-                {
-                    let nil_v = jolt.vm.value.JVal.nil()
-                    let a0 = if op_c >= 1u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base] } } else { nil_v }
-                    let a1 = if op_c >= 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] } } else { nil_v }
-                    let a2 = if op_c >= 3u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 2u64] } } else { nil_v }
-                    let a3 = if op_c >= 4u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 3u64] } } else { nil_v }
-                    if try_sparkplug_host_builtin_small(mut vm, hid, op_c, a0, a1, a2, a3) is .Some(.Ok(rv)) {
-                        engine.burst_regs[cur_local_base + op_a] = rv.word
-                        return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
-                    }
-                } else if hid == engine.core_str_hid && engine.core_str_hid != jolt.vm.value.NO_ID {
-                    let nil_v = jolt.vm.value.JVal.nil()
-                    let a0 = if op_c >= 1u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base] } } else { nil_v }
-                    let a1 = if op_c >= 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] } } else { nil_v }
-                    let a2 = if op_c >= 3u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 2u64] } } else { nil_v }
-                    let a3 = if op_c >= 4u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 3u64] } } else { nil_v }
-                    let sv_opt: Option<jolt.vm.value.JVal> = match op_c {
-                        0u64 => sp_try_inline_str(mut vm, [])
-                        1u64 => sp_try_inline_str(mut vm, [a0])
-                        2u64 => sp_try_inline_str(mut vm, [a0, a1])
-                        3u64 => sp_try_inline_str(mut vm, [a0, a1, a2])
-                        _ => sp_try_inline_str(mut vm, [a0, a1, a2, a3])
-                    }
-                    if sv_opt is .Some(sv) {
-                        engine.burst_regs[cur_local_base + op_a] = sv.word
-                        return 1u8
-                    }
-                } else if hid == engine.str_join_hid && engine.str_join_hid != jolt.vm.value.NO_ID && (op_c == 1u64 || op_c == 2u64) {
-                    let a0 = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
-                    let sv_opt: Option<jolt.vm.value.JVal> = if op_c == 1u64 {
-                        sp_try_inline_str_join(mut vm, [a0])
-                    } else {
-                        let a1 = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] }
-                        sp_try_inline_str_join(mut vm, [a0, a1])
-                    }
-                    if sv_opt is .Some(sv) {
-                        engine.burst_regs[cur_local_base + op_a] = sv.word
-                        return 1u8
-                    }
-                }
-            }
-            return 0u8
         }
-        if callee.is_obj() && (op_c == 1u64 || op_c == 2u64) {
-            let cou = callee.as_obj_id().to_u64()
-            if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
-                match vm.heap.objs[cou].obj {
-                    .Closure { proto_id, .. } if op_c == 1 && proto_id.to_u64() < engine.proto_tbl_len => {
-                        let off = proto_id.to_u64() * PT_WORDS
-                        let flags = engine.proto_tbl[off + PT_FLAGS]
-                        let tag = (flags >> jolt.jit.compiler_arm64.SP_PT_FLAG_INTRINSIC_SHIFT.to_u64()) & 15
-                        if tag != jolt.jit.compiler_arm64.SP_INTR_ATOM_ALLOC
-                            || (flags & jolt.jit.compiler_arm64.SP_PT_FLAG_VALID) == 0
-                            || engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING].to_i64() < 4
-                        { return 0u8 }
-                        let init_v = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
-                        let nil_v = jolt.vm.value.JVal.nil()
-                        let deltas = engine.proto_tbl[off + PT_DELTAS]
-                        engine.proto_tbl[off + PT_DELTAS] = (deltas & 0xFFFF_FFFF_0000_0000u64) | (deltas.to_u32() + 1u32).to_u64()
-                        return SP_LEAF_FORWARDER | sp_alloc_atom(mut engine, mut vm, cur_local_base + op_a, init_v, nil_v, nil_v)
-                    }
-                    .ArrayMap { .. } | .HashMap { .. } | .HashSet { .. } | .SortedMap { .. } | .SortedSet { .. } => {
-                        if jolt.vm.ops.is_custom_sorted(vm.heap, callee) {
-                            return 0u8
-                        }
-                        let key = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
-                        let nf = if op_c == 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] } } else { jolt.vm.value.JVal.nil() }
-                        let rv = jolt.vm.ops.coll_get(vm.heap, callee, key, nf)
-                        engine.burst_regs[cur_local_base + op_a] = rv.word
-                        return 1u8
-                    }
-                    _ => ()
+        if op_c <= 4u64 {
+            if (hid >= jolt.vm.eval.HFN_FAST_BASE && hid < jolt.vm.fiber.HFN_USER_BASE)
+                || hid == jolt.vm.fiber.HFN_EX_DATA
+                || hid == jolt.vm.fiber.HFN_EX_MESSAGE
+                || hid == jolt.vm.fiber.HFN_EX_CLASS_NAME
+            {
+                let nil_v = jolt.vm.value.JVal.nil()
+                let a0 = if op_c >= 1u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base] } } else { nil_v }
+                let a1 = if op_c >= 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] } } else { nil_v }
+                let a2 = if op_c >= 3u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 2u64] } } else { nil_v }
+                let a3 = if op_c >= 4u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 3u64] } } else { nil_v }
+                if try_sparkplug_host_builtin_small(mut vm, hid, op_c, a0, a1, a2, a3) is .Some(.Ok(rv)) {
+                    engine.burst_regs[cur_local_base + op_a] = rv.word
+                    return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+                }
+            } else if hid == engine.core_str_hid && engine.core_str_hid != jolt.vm.value.NO_ID {
+                let nil_v = jolt.vm.value.JVal.nil()
+                let a0 = if op_c >= 1u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base] } } else { nil_v }
+                let a1 = if op_c >= 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] } } else { nil_v }
+                let a2 = if op_c >= 3u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 2u64] } } else { nil_v }
+                let a3 = if op_c >= 4u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 3u64] } } else { nil_v }
+                let sv_opt: Option<jolt.vm.value.JVal> = match op_c {
+                    0u64 => sp_try_inline_str(mut vm, [])
+                    1u64 => sp_try_inline_str(mut vm, [a0])
+                    2u64 => sp_try_inline_str(mut vm, [a0, a1])
+                    3u64 => sp_try_inline_str(mut vm, [a0, a1, a2])
+                    _ => sp_try_inline_str(mut vm, [a0, a1, a2, a3])
+                }
+                if sv_opt is .Some(sv) {
+                    engine.burst_regs[cur_local_base + op_a] = sv.word
+                    return 1u8
+                }
+            } else if hid == engine.str_join_hid && engine.str_join_hid != jolt.vm.value.NO_ID && (op_c == 1u64 || op_c == 2u64) {
+                let a0 = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+                let sv_opt: Option<jolt.vm.value.JVal> = if op_c == 1u64 {
+                    sp_try_inline_str_join(mut vm, [a0])
+                } else {
+                    let a1 = jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] }
+                    sp_try_inline_str_join(mut vm, [a0, a1])
+                }
+                if sv_opt is .Some(sv) {
+                    engine.burst_regs[cur_local_base + op_a] = sv.word
+                    return 1u8
                 }
             }
         }
         return 0u8
-        }
-        jolt.jit.compiler_arm64.HLP_CALL_HOST => {
-            if aux32 == jolt.vm.eval.HFN_ST_EAGER_INTO && op_c == 2 {
-                let dst = cur_local_base + op_a
-                if engine.burst_regs[dst + 1] == vm.heap.empty_vec_val.word {
-                    let from = jolt.vm.value.JVal { word: engine.burst_regs[dst + 2] }
-                    if from.is_obj() {
-                        let u = from.as_obj_id().to_u64()
-                        if u < vm.heap.objs.len() && vm.heap.objs[u].alive
-                            && vm.heap.objs[u].obj is .LongRange { cur, end, step, .. } {
-                            let rc = sp_range_leaf(mut engine, mut vm.heap, dst, cur, end, step, true)
-                            if rc != 0 { return rc }
-                        }
+    }
+    if callee.is_obj() && (op_c == 1u64 || op_c == 2u64) {
+        let cou = callee.as_obj_id().to_u64()
+        if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
+            match vm.heap.objs[cou].obj {
+                .Closure { proto_id, .. } if op_c == 1 && proto_id.to_u64() < engine.proto_tbl_len => {
+                    let off = proto_id.to_u64() * PT_WORDS
+                    let flags = engine.proto_tbl[off + PT_FLAGS]
+                    let tag = (flags >> jolt.jit.compiler_arm64.SP_PT_FLAG_INTRINSIC_SHIFT.to_u64()) & 15
+                    if tag != jolt.jit.compiler_arm64.SP_INTR_ATOM_ALLOC
+                        || (flags & jolt.jit.compiler_arm64.SP_PT_FLAG_VALID) == 0
+                        || engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING].to_i64() < 4
+                    { return 0u8 }
+                    let init_v = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+                    let nil_v = jolt.vm.value.JVal.nil()
+                    let deltas = engine.proto_tbl[off + PT_DELTAS]
+                    engine.proto_tbl[off + PT_DELTAS] = (deltas & 0xFFFF_FFFF_0000_0000u64) | (deltas.to_u32() + 1u32).to_u64()
+                    return SP_LEAF_FORWARDER | sp_alloc_atom(mut engine, mut vm, cur_local_base + op_a, init_v, nil_v, nil_v)
+                }
+                .ArrayMap { .. } | .HashMap { .. } | .HashSet { .. } | .SortedMap { .. } | .SortedSet { .. } => {
+                    if jolt.vm.ops.is_custom_sorted(vm.heap, callee) {
+                        return 0u8
                     }
+                    let key = jolt.vm.value.JVal { word: engine.burst_regs[arg_base] }
+                    let nf = if op_c == 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[arg_base + 1u64] } } else { jolt.vm.value.JVal.nil() }
+                    let rv = jolt.vm.ops.coll_get(vm.heap, callee, key, nf)
+                    engine.burst_regs[cur_local_base + op_a] = rv.word
+                    return 1u8
+                }
+                _ => ()
+            }
+        }
+    }
+    return 0u8
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fast_sp_call_host_leaf(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    cur_local_base: u64,
+    op_a: u64,
+    op_b: u64,
+    op_c: u64,
+    aux32: u32
+) -> u8 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let of_len = engine.obj_fast_len
+    let v_flag = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64
+    if aux32 == jolt.vm.eval.HFN_ST_EAGER_INTO && op_c == 2 {
+        let dst = cur_local_base + op_a
+        if engine.burst_regs[dst + 1] == vm.heap.empty_vec_val.word {
+            let from = jolt.vm.value.JVal { word: engine.burst_regs[dst + 2] }
+            if from.is_obj() {
+                let u = from.as_obj_id().to_u64()
+                if u < vm.heap.objs.len() && vm.heap.objs[u].alive
+                    && vm.heap.objs[u].obj is .LongRange { cur, end, step, .. } {
+                    let rc = sp_range_leaf(mut engine, mut vm.heap, dst, cur, end, step, true)
+                    if rc != 0 { return rc }
                 }
             }
-            match aux32 {
-                jolt.vm.eval.HFN_ST_MAKE_LAZY => {
-                    if op_c < 1u64 { return 0u8 }
-                    let thunk = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .LazySeq {
-                        thunk
-                        seq_val: jolt.vm.value.JVal.nil()
-                        realized: false
-                        meta: jolt.vm.value.JVal.nil()
-                    })
-                    engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-                    let ou = oid.to_u64()
-                    if ou < of_len {
-                        let moff = ou * OF_WORDS
-                        engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED | v_flag
-                        engine.obj_fast[moff + OF_WORD1] = thunk.word
-                        return 1u8
-                    }
-                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                    return 2u8
-                }
-                jolt.vm.eval.HFN_ST_LAZY_COMMIT => {
+        }
+    }
+    match aux32 {
+        jolt.vm.eval.HFN_ST_MAKE_LAZY => {
+            if op_c < 1u64 { return 0u8 }
+            let thunk = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .LazySeq {
+                thunk
+                seq_val: jolt.vm.value.JVal.nil()
+                realized: false
+                meta: jolt.vm.value.JVal.nil()
+            })
+            engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
+            let ou = oid.to_u64()
+            if ou < of_len {
+                let moff = ou * OF_WORDS
+                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED | v_flag
+                engine.obj_fast[moff + OF_WORD1] = thunk.word
+                return 1u8
+            }
+            jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+            return 2u8
+        }
+        jolt.vm.eval.HFN_ST_LAZY_COMMIT => {
             if op_c < 2u64 || vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() { return 0u8 }
             let lz = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
             let rv = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
@@ -9263,7 +9307,7 @@ priv fn fast_sparkplug_leaf_helper(
             }
             return 0u8
         }
-                jolt.vm.eval.HFN_ST_MAKE_CONS | jolt.vm.eval.HFN_ST_CONS => {
+        jolt.vm.eval.HFN_ST_MAKE_CONS | jolt.vm.eval.HFN_ST_CONS => {
             if op_c != 2u64 { return 0u8 }
             let first = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
             let more = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
@@ -9284,7 +9328,7 @@ priv fn fast_sparkplug_leaf_helper(
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
             return 2u8
         }
-                jolt.vm.fiber.HFN_VOLATILE_RESET => {
+        jolt.vm.fiber.HFN_VOLATILE_RESET => {
             if op_c < 2u64 { return 0u8 }
             let vol = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
             let nv = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
@@ -9311,47 +9355,47 @@ priv fn fast_sparkplug_leaf_helper(
             }
             return 0u8
         }
-                jolt.vm.eval.HFN_RT_ATOM_SET_VAL | jolt.vm.eval.HFN_RT_ATOM_RESET_FAST | jolt.vm.eval.HFN_RT_ATOM_CAS_FAST => {
-                    let cas = aux32 == jolt.vm.eval.HFN_RT_ATOM_CAS_FAST
-                    if op_c != (if cas { 3u64 } else { 2u64 }) { return 0u8 }
-                    let base = cur_local_base + op_a
-                    let atm = jolt.vm.value.JVal { word: engine.burst_regs[base + 1] }
-                    if !atm.is_obj() { return 0u8 }
-                    let au = atm.as_obj_id().to_u64()
-                    if au >= vm.heap.objs.len() || !vm.heap.objs[au].alive { return 0u8 }
-                    if vm.multicore_active && sp_is_shared(vm.heap, au) { return 0u8 }
-                    let .Atom { val, meta, validator, watches } = vm.heap.objs[au].obj else { return 0u8 }
-                    // Callback-bearing atoms signal the slow path to the wrapper.
-                    // SET_VAL is the already-validated store.
-                    if aux32 != jolt.vm.eval.HFN_RT_ATOM_SET_VAL
-                        && (!validator.is_nil() || !jolt.vm.eval.atom_watches_empty(vm.heap, watches)) {
-                        engine.burst_regs[base] = if cas { jolt.vm.value.JVal.fixnum(-1).word } else { jolt.vm.value.JVal.false_val().word }
-                        return 1u8
-                    }
-                    if cas && val.word != engine.burst_regs[base + 2] {
-                        engine.burst_regs[base] = jolt.vm.value.JVal.fixnum(0).word
-                        return 1u8
-                    }
-                    let nv = jolt.vm.value.JVal { word: engine.burst_regs[base + op_c] }
-                    if vm.heap.arena_depth > 0u32 {
-                        jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(atm.as_obj_id()), nv)
-                    }
-                    vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
-                    engine.burst_regs[base] = match aux32 {
-                        jolt.vm.eval.HFN_RT_ATOM_CAS_FAST => jolt.vm.value.JVal.fixnum(1).word
-                        jolt.vm.eval.HFN_RT_ATOM_RESET_FAST => jolt.vm.value.JVal.true_val().word
-                        _ => nv.word
-                    }
-                    if au < of_len {
-                        let moff = au * OF_WORDS
-                        engine.obj_fast[moff + OF_META] = sp_atom_meta(validator, watches)
-                        engine.obj_fast[moff + OF_WORD1] = nv.word
-                        return 1u8
-                    }
-                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
-                    return 2u8
-                }
-                jolt.vm.eval.HFN_RT_ATOM_PARTS => {
+        jolt.vm.eval.HFN_RT_ATOM_SET_VAL | jolt.vm.eval.HFN_RT_ATOM_RESET_FAST | jolt.vm.eval.HFN_RT_ATOM_CAS_FAST => {
+            let cas = aux32 == jolt.vm.eval.HFN_RT_ATOM_CAS_FAST
+            if op_c != (if cas { 3u64 } else { 2u64 }) { return 0u8 }
+            let base = cur_local_base + op_a
+            let atm = jolt.vm.value.JVal { word: engine.burst_regs[base + 1] }
+            if !atm.is_obj() { return 0u8 }
+            let au = atm.as_obj_id().to_u64()
+            if au >= vm.heap.objs.len() || !vm.heap.objs[au].alive { return 0u8 }
+            if vm.multicore_active && sp_is_shared(vm.heap, au) { return 0u8 }
+            let .Atom { val, meta, validator, watches } = vm.heap.objs[au].obj else { return 0u8 }
+            // Callback-bearing atoms signal the slow path to the wrapper.
+            // SET_VAL is the already-validated store.
+            if aux32 != jolt.vm.eval.HFN_RT_ATOM_SET_VAL
+                && (!validator.is_nil() || !jolt.vm.eval.atom_watches_empty(vm.heap, watches)) {
+                engine.burst_regs[base] = if cas { jolt.vm.value.JVal.fixnum(-1).word } else { jolt.vm.value.JVal.false_val().word }
+                return 1u8
+            }
+            if cas && val.word != engine.burst_regs[base + 2] {
+                engine.burst_regs[base] = jolt.vm.value.JVal.fixnum(0).word
+                return 1u8
+            }
+            let nv = jolt.vm.value.JVal { word: engine.burst_regs[base + op_c] }
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(atm.as_obj_id()), nv)
+            }
+            vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
+            engine.burst_regs[base] = match aux32 {
+                jolt.vm.eval.HFN_RT_ATOM_CAS_FAST => jolt.vm.value.JVal.fixnum(1).word
+                jolt.vm.eval.HFN_RT_ATOM_RESET_FAST => jolt.vm.value.JVal.true_val().word
+                _ => nv.word
+            }
+            if au < of_len {
+                let moff = au * OF_WORDS
+                engine.obj_fast[moff + OF_META] = sp_atom_meta(validator, watches)
+                engine.obj_fast[moff + OF_WORD1] = nv.word
+                return 1u8
+            }
+            jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
+            return 2u8
+        }
+        jolt.vm.eval.HFN_RT_ATOM_PARTS => {
             if op_c < 1u64 { return 0u8 }
             let atm = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
             if !atm.is_obj() { return 0u8 }
@@ -9389,15 +9433,15 @@ priv fn fast_sparkplug_leaf_helper(
             }
             return 0u8
         }
-                jolt.vm.eval.HFN_RT_ATOM_ALLOC => {
-                    let base = cur_local_base + op_a
-                    let nil_v = jolt.vm.value.JVal.nil()
-                    let init_v = if op_c == 0 { nil_v } else { jolt.vm.value.JVal { word: engine.burst_regs[base + 1] } }
-                    let meta = if op_c >= 2 { jolt.vm.value.JVal { word: engine.burst_regs[base + 2] } } else { nil_v }
-                    let validator = if op_c >= 3 { jolt.vm.value.JVal { word: engine.burst_regs[base + 3] } } else { nil_v }
-                    return sp_alloc_atom(mut engine, mut vm, base, init_v, meta, validator)
-                }
-                jolt.vm.eval.HFN_ST_REDUCED => {
+        jolt.vm.eval.HFN_RT_ATOM_ALLOC => {
+            let base = cur_local_base + op_a
+            let nil_v = jolt.vm.value.JVal.nil()
+            let init_v = if op_c == 0 { nil_v } else { jolt.vm.value.JVal { word: engine.burst_regs[base + 1] } }
+            let meta = if op_c >= 2 { jolt.vm.value.JVal { word: engine.burst_regs[base + 2] } } else { nil_v }
+            let validator = if op_c >= 3 { jolt.vm.value.JVal { word: engine.burst_regs[base + 3] } } else { nil_v }
+            return sp_alloc_atom(mut engine, mut vm, base, init_v, meta, validator)
+        }
+        jolt.vm.eval.HFN_ST_REDUCED => {
             if op_c != 1u64 { return 0u8 }
             let inner = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
             let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Reduced(inner))
@@ -9412,7 +9456,7 @@ priv fn fast_sparkplug_leaf_helper(
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
             return 2u8
         }
-                jolt.vm.eval.HFN_ST_ENSURE_REDUCED => {
+        jolt.vm.eval.HFN_ST_ENSURE_REDUCED => {
             if op_c != 1u64 { return 0u8 }
             let inner = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
             if inner.is_obj() {
@@ -9434,337 +9478,359 @@ priv fn fast_sparkplug_leaf_helper(
             jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
             return 2u8
         }
-                jolt.vm.eval.HFN_ST_MARK_OWNED => {
-                    if op_c != 1u64 { return 0u8 }
-                    let v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                    let rv = jolt.vm.ops.mark_collection_owned(mut vm.heap, v)
+        jolt.vm.eval.HFN_ST_MARK_OWNED => {
+            if op_c != 1u64 { return 0u8 }
+            let v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+            let rv = jolt.vm.ops.mark_collection_owned(mut vm.heap, v)
+            engine.burst_regs[cur_local_base + op_a] = rv.word
+            return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+        }
+        jolt.vm.eval.HFN_ST_REVOKE_OWNED => {
+            if op_c != 1u64 { return 0u8 }
+            let v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+            let rv = jolt.vm.ops.revoke_collection_owned(mut vm.heap, v)
+            engine.burst_regs[cur_local_base + op_a] = rv.word
+            return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+        }
+        jolt.vm.eval.HFN_ST_CONJ_OWNED => {
+            if op_c != 2u64 { return 0u8 }
+            let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+            let item = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
+            if sp_obj_is_special_slow(vm.heap, coll)
+                || sp_obj_is_deftype_lazy_or_jvm(vm.heap, coll)
+                || (jolt.vm.ops.is_map_val(vm.heap, coll)
+                    && (sp_obj_is_special_slow(vm.heap, item) || sp_obj_is_deftype_lazy_or_jvm(vm.heap, item)))
+            {
+                return 0u8
+            }
+            if jolt.vm.ops.coll_conj_owned(mut vm.heap, coll, item) is .Ok(rv) {
+                engine.burst_regs[cur_local_base + op_a] = rv.word
+                return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+            }
+            return 0u8
+        }
+        jolt.vm.eval.HFN_ST_ASSOC_IN_KEYS => {
+            if op_c < 3 || op_c > 10 { return 0u8 }
+            let base = cur_local_base + op_a
+            let coll = jolt.vm.value.JVal { word: engine.burst_regs[base + 1] }
+            let val = jolt.vm.value.JVal { word: engine.burst_regs[base + 2] }
+            let keys = [jolt.vm.value.JVal.nil(); 8]
+            for i in 0..(op_c - 2) {
+                keys[i] = jolt.vm.value.JVal { word: engine.burst_regs[base + i + 3] }
+            }
+            let .Some(rv) = jolt.vm.eval.assoc_in_map_keys(mut vm.heap, coll, keys[0..(op_c - 2)], val) else { return 0u8 }
+            engine.burst_regs[base] = rv.word
+            return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+        }
+        jolt.vm.eval.HFN_ST_ASSOC_OWNED => {
+            if op_c != 3u64 { return 0u8 }
+            let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+            let k = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
+            let v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 3u64] }
+            if sp_obj_is_special_slow(vm.heap, coll)
+                || sp_obj_is_deftype_lazy_or_jvm(vm.heap, coll)
+                || sp_obj_is_deftype_lazy_or_jvm(vm.heap, k)
+            {
+                return 0u8
+            }
+            if jolt.vm.ops.coll_assoc_owned(mut vm.heap, coll, k, v) is .Ok(rv) {
+                engine.burst_regs[cur_local_base + op_a] = rv.word
+                return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+            }
+            return 0u8
+        }
+        jolt.vm.eval.HFN_ST_DISSOC_OWNED => {
+            if op_c != 2u64 { return 0u8 }
+            let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+            let k = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
+            if sp_obj_is_special_slow(vm.heap, coll)
+                || sp_obj_is_deftype_lazy_or_jvm(vm.heap, coll)
+                || sp_obj_is_deftype_lazy_or_jvm(vm.heap, k)
+            {
+                return 0u8
+            }
+            if jolt.vm.ops.coll_dissoc_owned(mut vm.heap, coll, k) is .Ok(rv) {
+                engine.burst_regs[cur_local_base + op_a] = rv.word
+                return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+            }
+            return 0u8
+        }
+        // Bounded collection helpers cannot call user code or suspend.
+        // A nil result tells the caller to run its usual bytecode loop.
+        jolt.vm.eval.HFN_ST_TRY_FOLD | jolt.vm.eval.HFN_ST_TRY_REDUCE_CHUNK
+        | jolt.vm.eval.HFN_ST_TRY_CHUNK | jolt.vm.eval.HFN_ST_TRY_WINDOW
+        | jolt.vm.eval.HFN_ST_TRY_SORT_BY | jolt.vm.eval.HFN_ST_TRY_FREQUENCIES
+        | jolt.vm.eval.HFN_ST_TRY_GROUP_BY
+        | jolt.vm.fiber.HFN_EX_DATA | jolt.vm.fiber.HFN_EX_MESSAGE | jolt.vm.fiber.HFN_EX_CLASS_NAME => {
+            if op_c <= 4 {
+                let base = cur_local_base + op_a
+                let nil_v = jolt.vm.value.JVal.nil()
+                let a0 = if op_c >= 1 { jolt.vm.value.JVal { word: engine.burst_regs[base + 1] } } else { nil_v }
+                let a1 = if op_c >= 2 { jolt.vm.value.JVal { word: engine.burst_regs[base + 2] } } else { nil_v }
+                let a2 = if op_c >= 3 { jolt.vm.value.JVal { word: engine.burst_regs[base + 3] } } else { nil_v }
+                let a3 = if op_c >= 4 { jolt.vm.value.JVal { word: engine.burst_regs[base + 4] } } else { nil_v }
+                if try_sparkplug_host_builtin_small(mut vm, aux32, op_c, a0, a1, a2, a3) is .Some(.Ok(rv)) {
                     engine.burst_regs[cur_local_base + op_a] = rv.word
                     return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
                 }
-                jolt.vm.eval.HFN_ST_REVOKE_OWNED => {
-                    if op_c != 1u64 { return 0u8 }
-                    let v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                    let rv = jolt.vm.ops.revoke_collection_owned(mut vm.heap, v)
-                    engine.burst_regs[cur_local_base + op_a] = rv.word
-                    return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
-                }
-                jolt.vm.eval.HFN_ST_CONJ_OWNED => {
-                    if op_c != 2u64 { return 0u8 }
-                    let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                    let item = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
-                    if sp_obj_is_special_slow(vm.heap, coll)
-                        || sp_obj_is_deftype_lazy_or_jvm(vm.heap, coll)
-                        || (jolt.vm.ops.is_map_val(vm.heap, coll)
-                            && (sp_obj_is_special_slow(vm.heap, item) || sp_obj_is_deftype_lazy_or_jvm(vm.heap, item)))
-                    {
-                        return 0u8
+            }
+            0u8
+        }
+        _ => {
+            let urc = fast_sp_user_host_leaf(mut engine, mut vm, aux32, cur_local_base + op_a, cur_local_base + op_a + 1u64, op_c, op_b)
+            if urc != 0u8 {
+                return urc
+            }
+            if aux32 >= jolt.vm.fiber.HFN_USER_BASE {
+                if aux32 == engine.lazy_seq_make_hid && engine.lazy_seq_make_hid != jolt.vm.value.NO_ID {
+                    if op_c < 1u64 { return 0u8 }
+                    let thunk = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+                    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .LazySeq {
+                        thunk
+                        seq_val: jolt.vm.value.JVal.nil()
+                        realized: false
+                        meta: jolt.vm.value.JVal.nil()
+                    })
+                    engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
+                    let ou = oid.to_u64()
+                    if ou < of_len {
+                        let moff = ou * OF_WORDS
+                        engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED | v_flag
+                        engine.obj_fast[moff + OF_WORD1] = thunk.word
+                        return 1u8
                     }
-                    if jolt.vm.ops.coll_conj_owned(mut vm.heap, coll, item) is .Ok(rv) {
-                        engine.burst_regs[cur_local_base + op_a] = rv.word
-                        return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+                    return 2u8
+                }
+                if aux32 == engine.comp_find_type_method_hid && engine.comp_find_type_method_hid != jolt.vm.value.NO_ID {
+                    if op_c < 3u64 {
+                        engine.burst_regs[cur_local_base + op_a] = jolt.jit.host.JVAL_NIL
+                        return 1u8
+                    }
+                    let a0 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+                    let a1 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
+                    if !a0.is_obj() || !a1.is_string() {
+                        engine.burst_regs[cur_local_base + op_a] = jolt.jit.host.JVAL_NIL
+                        return 1u8
+                    }
+                    let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, a0)
+                    if tid == jolt.vm.value.NO_ID || tid.to_u64() >= vm.env.types.len() || vm.env.types[tid.to_u64()].proto_impls.is_empty() {
+                        engine.burst_regs[cur_local_base + op_a] = jolt.jit.host.JVAL_NIL
+                        return 1u8
                     }
                     return 0u8
                 }
-                jolt.vm.eval.HFN_ST_ASSOC_IN_KEYS => {
-                    if op_c < 3 || op_c > 10 { return 0u8 }
-                    let base = cur_local_base + op_a
-                    let coll = jolt.vm.value.JVal { word: engine.burst_regs[base + 1] }
-                    let val = jolt.vm.value.JVal { word: engine.burst_regs[base + 2] }
-                    let keys = [jolt.vm.value.JVal.nil(); 8]
-                    for i in 0..(op_c - 2) {
-                        keys[i] = jolt.vm.value.JVal { word: engine.burst_regs[base + i + 3] }
+                if aux32 == engine.comp_try_type_field_or_err_hid && engine.comp_try_type_field_or_err_hid != jolt.vm.value.NO_ID {
+                    if op_c < 4u64 {
+                        engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.not_found().word
+                        return 1u8
                     }
-                    let .Some(rv) = jolt.vm.eval.assoc_in_map_keys(mut vm.heap, coll, keys[0..(op_c - 2)], val) else { return 0u8 }
-                    engine.burst_regs[base] = rv.word
-                    return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
-                }
-                jolt.vm.eval.HFN_ST_ASSOC_OWNED => {
-                    if op_c != 3u64 { return 0u8 }
-                    let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                    let k = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
-                    let v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 3u64] }
-                    if sp_obj_is_special_slow(vm.heap, coll)
-                        || sp_obj_is_deftype_lazy_or_jvm(vm.heap, coll)
-                        || sp_obj_is_deftype_lazy_or_jvm(vm.heap, k)
-                    {
-                        return 0u8
+                    let a0 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+                    let a1 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
+                    if !a0.is_obj() || !a1.is_string() {
+                        engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.not_found().word
+                        return 1u8
                     }
-                    if jolt.vm.ops.coll_assoc_owned(mut vm.heap, coll, k, v) is .Ok(rv) {
-                        engine.burst_regs[cur_local_base + op_a] = rv.word
-                        return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+                    let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, a0)
+                    if tid == jolt.vm.value.NO_ID {
+                        engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.not_found().word
+                        return 1u8
                     }
-                    return 0u8
-                }
-                jolt.vm.eval.HFN_ST_DISSOC_OWNED => {
-                    if op_c != 2u64 { return 0u8 }
-                    let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                    let k = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
-                    if sp_obj_is_special_slow(vm.heap, coll)
-                        || sp_obj_is_deftype_lazy_or_jvm(vm.heap, coll)
-                        || sp_obj_is_deftype_lazy_or_jvm(vm.heap, k)
-                    {
-                        return 0u8
-                    }
-                    if jolt.vm.ops.coll_dissoc_owned(mut vm.heap, coll, k) is .Ok(rv) {
-                        engine.burst_regs[cur_local_base + op_a] = rv.word
-                        return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
-                    }
-                    return 0u8
-                }
-                // Bounded collection helpers cannot call user code or suspend.
-                // A nil result tells the caller to run its usual bytecode loop.
-                jolt.vm.eval.HFN_ST_TRY_FOLD | jolt.vm.eval.HFN_ST_TRY_REDUCE_CHUNK
-                | jolt.vm.eval.HFN_ST_TRY_CHUNK | jolt.vm.eval.HFN_ST_TRY_WINDOW
-                | jolt.vm.eval.HFN_ST_TRY_SORT_BY | jolt.vm.eval.HFN_ST_TRY_FREQUENCIES
-                | jolt.vm.eval.HFN_ST_TRY_GROUP_BY
-                | jolt.vm.fiber.HFN_EX_DATA | jolt.vm.fiber.HFN_EX_MESSAGE | jolt.vm.fiber.HFN_EX_CLASS_NAME => {
-                    if op_c <= 4 {
-                        let base = cur_local_base + op_a
-                        let nil_v = jolt.vm.value.JVal.nil()
-                        let a0 = if op_c >= 1 { jolt.vm.value.JVal { word: engine.burst_regs[base + 1] } } else { nil_v }
-                        let a1 = if op_c >= 2 { jolt.vm.value.JVal { word: engine.burst_regs[base + 2] } } else { nil_v }
-                        let a2 = if op_c >= 3 { jolt.vm.value.JVal { word: engine.burst_regs[base + 3] } } else { nil_v }
-                        let a3 = if op_c >= 4 { jolt.vm.value.JVal { word: engine.burst_regs[base + 4] } } else { nil_v }
-                        if try_sparkplug_host_builtin_small(mut vm, aux32, op_c, a0, a1, a2, a3) is .Some(.Ok(rv)) {
-                            engine.burst_regs[cur_local_base + op_a] = rv.word
-                            return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+                    let a2 = engine.burst_regs[cur_local_base + op_a + 3u64]
+                    let a3 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 4u64] }
+                    if a2 == jolt.jit.host.JVAL_FIXNUM_PREFIX && !jolt.vm.value.is_truthy(a3) {
+                        let tu = tid.to_u64()
+                        let u = a0.as_obj_id().to_u64()
+                        if tu < vm.env.types.len() && u < vm.heap.objs.len() && vm.heap.objs[u].alive {
+                            let fname_v = jolt.vm.intern.get_str_view(vm.heap.intern.strings, a1.as_string_id())
+                            match vm.heap.objs[u].obj {
+                                .RecordInstance { fields, .. } | .DeftypeInstance { fields, .. } => {
+                                    if vm.env.types[tu].field_index.get_view(fname_v) is .Some(fi) {
+                                        engine.burst_regs[cur_local_base + op_a] = fields[fi.to_owned().to_u64()].word
+                                        return 1u8
+                                    }
+                                }
+                                _ => ()
+                            }
                         }
                     }
-                    0u8
+                    return 0u8
                 }
-                _ => {
-                    let urc = fast_sp_user_host_leaf(mut engine, mut vm, aux32, cur_local_base + op_a, cur_local_base + op_a + 1u64, op_c, op_b)
-                    if urc != 0u8 {
-                        return urc
+                if aux32 == engine.comp_delay_make_hid && engine.comp_delay_make_hid != jolt.vm.value.NO_ID {
+                    if op_c < 1u64 { return 0u8 }
+                    let fn_val = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+                    let nil_v = jolt.vm.value.JVal.nil()
+                    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Delay {
+                        fn_val
+                        val: nil_v
+                        err: nil_v
+                        realized: false
+                    })
+                    engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
+                    let ou = oid.to_u64()
+                    if ou < of_len {
+                        engine.obj_fast[ou * OF_WORDS + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_OTHER_NON_LAZY | v_flag
+                        return 1u8
                     }
-                    if aux32 >= jolt.vm.fiber.HFN_USER_BASE {
-                        if aux32 == engine.lazy_seq_make_hid && engine.lazy_seq_make_hid != jolt.vm.value.NO_ID {
-                            if op_c < 1u64 { return 0u8 }
-                            let thunk = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .LazySeq {
-                                thunk
-                                seq_val: jolt.vm.value.JVal.nil()
-                                realized: false
-                                meta: jolt.vm.value.JVal.nil()
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+                    return 2u8
+                }
+                if aux32 == engine.comp_map_to_record_hid && engine.comp_map_to_record_hid != jolt.vm.value.NO_ID {
+                    if op_c < 2u64 { return 0u8 }
+                    let tid_v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+                    let m = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
+                    let type_id = (jolt.vm.ops.as_i64_exact(vm.heap, tid_v) ?? 0i64).to_u32()
+                    let tu = type_id.to_u64()
+                    if tu >= vm.env.types.len() {
+                        engine.burst_regs[cur_local_base + op_a] = jolt.jit.host.JVAL_NIL
+                        return 1u8
+                    }
+                    if !m.is_obj() { return 0u8 }
+                    let mu = m.as_obj_id().to_u64()
+                    if mu >= vm.heap.objs.len() || !vm.heap.objs[mu].alive { return 0u8 }
+                    if vm.heap.objs[mu].obj is .ArrayMap { off, len, .. } {
+                        let fcount = vm.env.types[tu].fields.len()
+                        let nil_v = jolt.vm.value.JVal.nil()
+                        let fields: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fcount)
+                        for _ in 0..fcount {
+                            fields.push(nil_v)
+                        }
+                        let pbase = off.to_u64()
+                        let plen = len.to_u64()
+                        let has_ext = for ki in 0..plen {
+                            let pslot = pbase + ki * 2u64
+                            let pk = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(pslot) }
+                            let pv = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(pslot + 1u64) }
+                            let found_i = fcount
+                            if pk.is_keyword() {
+                                let kid = pk.as_keyword_id()
+                                for fi in 0..fcount {
+                                    if vm.env.types[tu].field_kw_ids[fi] == kid {
+                                        found_i = fi
+                                        break
+                                    }
+                                }
+                            }
+                            if found_i < fcount {
+                                fields[found_i] = pv
+                            } else {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if !has_ext {
+                            let w1 = if fcount >= 1u64 { fields[0].word } else { 0u64 }
+                            let w2 = if fcount >= 2u64 { fields[1].word } else { 0u64 }
+                            let w3 = if fcount >= 3u64 { fields[2].word } else { 0u64 }
+                            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .RecordInstance {
+                                type_id
+                                fields: move fields
+                                ext_map: nil_v
+                                meta: nil_v
                             })
                             engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
                             let ou = oid.to_u64()
                             if ou < of_len {
                                 let moff = ou * OF_WORDS
-                                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED | v_flag
-                                engine.obj_fast[moff + OF_WORD1] = thunk.word
+                                let f16 = if fcount > 65535u64 { 65535u64 } else { fcount }
+                                let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
+                                    | (if fcount <= 3u64 { jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_INLINE } else { 0u64 })
+                                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_RECORD
+                                    | (flags << 8u64)
+                                    | (f16 << 16u64)
+                                    | (type_id.to_u64() << 32u64)
+                                if fcount <= 3u64 {
+                                    engine.obj_fast[moff + OF_WORD1] = w1
+                                    engine.obj_fast[moff + OF_WORD2] = w2
+                                    engine.obj_fast[moff + OF_WORD3] = w3
+                                }
                                 return 1u8
                             }
                             jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
                             return 2u8
                         }
-                        if aux32 == engine.comp_find_type_method_hid && engine.comp_find_type_method_hid != jolt.vm.value.NO_ID {
-                            if op_c < 3u64 {
-                                engine.burst_regs[cur_local_base + op_a] = jolt.jit.host.JVAL_NIL
-                                return 1u8
-                            }
-                            let a0 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                            let a1 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
-                            if !a0.is_obj() || !a1.is_string() {
-                                engine.burst_regs[cur_local_base + op_a] = jolt.jit.host.JVAL_NIL
-                                return 1u8
-                            }
-                            let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, a0)
-                            if tid == jolt.vm.value.NO_ID || tid.to_u64() >= vm.env.types.len() || vm.env.types[tid.to_u64()].proto_impls.is_empty() {
-                                engine.burst_regs[cur_local_base + op_a] = jolt.jit.host.JVAL_NIL
-                                return 1u8
-                            }
-                            return 0u8
-                        }
-                        if aux32 == engine.comp_try_type_field_or_err_hid && engine.comp_try_type_field_or_err_hid != jolt.vm.value.NO_ID {
-                            if op_c < 4u64 {
-                                engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.not_found().word
-                                return 1u8
-                            }
-                            let a0 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                            let a1 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
-                            if !a0.is_obj() || !a1.is_string() {
-                                engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.not_found().word
-                                return 1u8
-                            }
-                            let tid = jolt.vm.var_ns.type_id_of_val(vm.heap, a0)
-                            if tid == jolt.vm.value.NO_ID {
-                                engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.not_found().word
-                                return 1u8
-                            }
-                            let a2 = engine.burst_regs[cur_local_base + op_a + 3u64]
-                            let a3 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 4u64] }
-                            if a2 == jolt.jit.host.JVAL_FIXNUM_PREFIX && !jolt.vm.value.is_truthy(a3) {
-                                let tu = tid.to_u64()
-                                let u = a0.as_obj_id().to_u64()
-                                if tu < vm.env.types.len() && u < vm.heap.objs.len() && vm.heap.objs[u].alive {
-                                    let fname_v = jolt.vm.intern.get_str_view(vm.heap.intern.strings, a1.as_string_id())
-                                    match vm.heap.objs[u].obj {
-                                        .RecordInstance { fields, .. } | .DeftypeInstance { fields, .. } => {
-                                            if vm.env.types[tu].field_index.get_view(fname_v) is .Some(fi) {
-                                                engine.burst_regs[cur_local_base + op_a] = fields[fi.to_owned().to_u64()].word
-                                                return 1u8
-                                            }
-                                        }
-                                        _ => ()
-                                    }
-                                }
-                            }
-                            return 0u8
-                        }
-                        if aux32 == engine.comp_delay_make_hid && engine.comp_delay_make_hid != jolt.vm.value.NO_ID {
-                            if op_c < 1u64 { return 0u8 }
-                            let fn_val = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                            let nil_v = jolt.vm.value.JVal.nil()
-                            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Delay {
-                                fn_val
-                                val: nil_v
-                                err: nil_v
-                                realized: false
-                            })
-                            engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-                            let ou = oid.to_u64()
-                            if ou < of_len {
-                                engine.obj_fast[ou * OF_WORDS + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_OTHER_NON_LAZY | v_flag
-                                return 1u8
-                            }
-                            jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                            return 2u8
-                        }
-                        if aux32 == engine.comp_map_to_record_hid && engine.comp_map_to_record_hid != jolt.vm.value.NO_ID {
-                            if op_c < 2u64 { return 0u8 }
-                            let tid_v = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                            let m = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
-                            let type_id = (jolt.vm.ops.as_i64_exact(vm.heap, tid_v) ?? 0i64).to_u32()
-                            let tu = type_id.to_u64()
-                            if tu >= vm.env.types.len() {
-                                engine.burst_regs[cur_local_base + op_a] = jolt.jit.host.JVAL_NIL
-                                return 1u8
-                            }
-                            if !m.is_obj() { return 0u8 }
-                            let mu = m.as_obj_id().to_u64()
-                            if mu >= vm.heap.objs.len() || !vm.heap.objs[mu].alive { return 0u8 }
-                            if vm.heap.objs[mu].obj is .ArrayMap { off, len, .. } {
-                                let fcount = vm.env.types[tu].fields.len()
-                                let nil_v = jolt.vm.value.JVal.nil()
-                                let fields: Vec<jolt.vm.value.JVal> = Vec.with_capacity(fcount)
-                                for _ in 0..fcount {
-                                    fields.push(nil_v)
-                                }
-                                let pbase = off.to_u64()
-                                let plen = len.to_u64()
-                                let has_ext = for ki in 0..plen {
-                                    let pslot = pbase + ki * 2u64
-                                    let pk = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(pslot) }
-                                    let pv = jolt.vm.value.JVal { word: vm.heap.pair_slab.get(pslot + 1u64) }
-                                    let found_i = fcount
-                                    if pk.is_keyword() {
-                                        let kid = pk.as_keyword_id()
-                                        for fi in 0..fcount {
-                                            if vm.env.types[tu].field_kw_ids[fi] == kid {
-                                                found_i = fi
-                                                break
-                                            }
-                                        }
-                                    }
-                                    if found_i < fcount {
-                                        fields[found_i] = pv
-                                    } else {
-                                        break true
-                                    }
-                                } else {
-                                    false
-                                }
-                                if !has_ext {
-                                    let w1 = if fcount >= 1u64 { fields[0].word } else { 0u64 }
-                                    let w2 = if fcount >= 2u64 { fields[1].word } else { 0u64 }
-                                    let w3 = if fcount >= 3u64 { fields[2].word } else { 0u64 }
-                                    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .RecordInstance {
-                                        type_id
-                                        fields: move fields
-                                        ext_map: nil_v
-                                        meta: nil_v
-                                    })
-                                    engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-                                    let ou = oid.to_u64()
-                                    if ou < of_len {
-                                        let moff = ou * OF_WORDS
-                                        let f16 = if fcount > 65535u64 { 65535u64 } else { fcount }
-                                        let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
-                                            | (if fcount <= 3u64 { jolt.jit.compiler_arm64.SP_OF_FLAG_FIELDS_INLINE } else { 0u64 })
-                                        engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_RECORD
-                                            | (flags << 8u64)
-                                            | (f16 << 16u64)
-                                            | (type_id.to_u64() << 32u64)
-                                        if fcount <= 3u64 {
-                                            engine.obj_fast[moff + OF_WORD1] = w1
-                                            engine.obj_fast[moff + OF_WORD2] = w2
-                                            engine.obj_fast[moff + OF_WORD3] = w3
-                                        }
-                                        return 1u8
-                                    }
-                                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                                    return 2u8
-                                }
-                            }
-                            return 0u8
-                        }
-                        if aux32 == engine.core_str_hid && engine.core_str_hid != jolt.vm.value.NO_ID && op_c <= 4u64 {
-                            let nil_v = jolt.vm.value.JVal.nil()
-                            let a0 = if op_c >= 1u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] } } else { nil_v }
-                            let a1 = if op_c >= 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] } } else { nil_v }
-                            let a2 = if op_c >= 3u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 3u64] } } else { nil_v }
-                            let a3 = if op_c >= 4u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 4u64] } } else { nil_v }
-                            let sv_opt: Option<jolt.vm.value.JVal> = match op_c {
-                                0u64 => sp_try_inline_str(mut vm, [])
-                                1u64 => sp_try_inline_str(mut vm, [a0])
-                                2u64 => sp_try_inline_str(mut vm, [a0, a1])
-                                3u64 => sp_try_inline_str(mut vm, [a0, a1, a2])
-                                _ => sp_try_inline_str(mut vm, [a0, a1, a2, a3])
-                            }
-                            if sv_opt is .Some(sv) {
-                                engine.burst_regs[cur_local_base + op_a] = sv.word
-                                return 1u8
-                            }
-                            return 0u8
-                        }
-                        if aux32 == engine.str_join_hid && engine.str_join_hid != jolt.vm.value.NO_ID && (op_c == 1u64 || op_c == 2u64) {
-                            let a0 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
-                            let sv_opt: Option<jolt.vm.value.JVal> = if op_c == 1u64 {
-                                sp_try_inline_str_join(mut vm, [a0])
-                            } else {
-                                let a1 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
-                                sp_try_inline_str_join(mut vm, [a0, a1])
-                            }
-                            if sv_opt is .Some(sv) {
-                                engine.burst_regs[cur_local_base + op_a] = sv.word
-                                return 1u8
-                            }
-                            return 0u8
-                        }
-                        return 0u8
                     }
-                    if (aux32 >= 85u32 && aux32 <= 133u32)
-                        || (aux32 >= 141u32 && aux32 <= 203u32)
-                        || aux32 == 207u32
-                        || aux32 == 208u32
-                    {
-                        if op_c <= 4u64 {
-                            let nil_v = jolt.vm.value.JVal.nil()
-                            let a0 = if op_c >= 1u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] } } else { nil_v }
-                            let a1 = if op_c >= 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] } } else { nil_v }
-                            let a2 = if op_c >= 3u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 3u64] } } else { nil_v }
-                            let a3 = if op_c >= 4u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 4u64] } } else { nil_v }
-                            if jolt.vm.eval.try_call_pure_builtin_small(mut vm, aux32, op_c, a0, a1, a2, a3) is .Some(.Ok(rv)) {
-                                engine.burst_regs[cur_local_base + op_a] = rv.word
-                                return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
-                            }
-                        }
+                    return 0u8
+                }
+                if aux32 == engine.core_str_hid && engine.core_str_hid != jolt.vm.value.NO_ID && op_c <= 4u64 {
+                    let nil_v = jolt.vm.value.JVal.nil()
+                    let a0 = if op_c >= 1u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] } } else { nil_v }
+                    let a1 = if op_c >= 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] } } else { nil_v }
+                    let a2 = if op_c >= 3u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 3u64] } } else { nil_v }
+                    let a3 = if op_c >= 4u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 4u64] } } else { nil_v }
+                    let sv_opt: Option<jolt.vm.value.JVal> = match op_c {
+                        0u64 => sp_try_inline_str(mut vm, [])
+                        1u64 => sp_try_inline_str(mut vm, [a0])
+                        2u64 => sp_try_inline_str(mut vm, [a0, a1])
+                        3u64 => sp_try_inline_str(mut vm, [a0, a1, a2])
+                        _ => sp_try_inline_str(mut vm, [a0, a1, a2, a3])
                     }
-                    0u8
+                    if sv_opt is .Some(sv) {
+                        engine.burst_regs[cur_local_base + op_a] = sv.word
+                        return 1u8
+                    }
+                    return 0u8
+                }
+                if aux32 == engine.str_join_hid && engine.str_join_hid != jolt.vm.value.NO_ID && (op_c == 1u64 || op_c == 2u64) {
+                    let a0 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }
+                    let sv_opt: Option<jolt.vm.value.JVal> = if op_c == 1u64 {
+                        sp_try_inline_str_join(mut vm, [a0])
+                    } else {
+                        let a1 = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] }
+                        sp_try_inline_str_join(mut vm, [a0, a1])
+                    }
+                    if sv_opt is .Some(sv) {
+                        engine.burst_regs[cur_local_base + op_a] = sv.word
+                        return 1u8
+                    }
+                    return 0u8
+                }
+                return 0u8
+            }
+            if (aux32 >= 85u32 && aux32 <= 133u32)
+                || (aux32 >= 141u32 && aux32 <= 203u32)
+                || aux32 == 207u32
+                || aux32 == 208u32
+            {
+                if op_c <= 4u64 {
+                    let nil_v = jolt.vm.value.JVal.nil()
+                    let a0 = if op_c >= 1u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] } } else { nil_v }
+                    let a1 = if op_c >= 2u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 2u64] } } else { nil_v }
+                    let a2 = if op_c >= 3u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 3u64] } } else { nil_v }
+                    let a3 = if op_c >= 4u64 { jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 4u64] } } else { nil_v }
+                    if jolt.vm.eval.try_call_pure_builtin_small(mut vm, aux32, op_c, a0, a1, a2, a3) is .Some(.Ok(rv)) {
+                        engine.burst_regs[cur_local_base + op_a] = rv.word
+                        return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+                    }
                 }
             }
+            0u8
         }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fast_sp_other_leaf(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    slot: u32,
+    base_frame_idx: u64,
+    cur_local_base: u64,
+    cur_fp_idx: u64,
+    h_op: u64,
+    h_arg: u64
+) -> u8 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let kind = (h_op & 0xFFFFu64).to_u16()
+    let op_a = (h_op >> 16u64) & 0xFFFFu64
+    let op_b = (h_op >> 32u64) & 0xFFFFu64
+    let op_c = (h_op >> 48u64) & 0xFFFFu64
+    let aux32 = (h_arg >> 32u64).to_u32()
+    let of_len = engine.obj_fast_len
+    let v_flag = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64
+
+    match kind {
         jolt.jit.compiler_arm64.HLP_MAKE_CLOSURE => {
         let child_pu = aux32.to_u64()
         if child_pu >= vm.protos.len() { return 0u8 }
@@ -10240,297 +10306,6 @@ priv fn fast_sparkplug_leaf_helper(
         return 0u8
     }
 
-        jolt.jit.compiler_arm64.HLP_SEQ_OP => {
-        let src = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b] }
-        if (op_c == 2u64 || op_c == 3u64) && src.is_obj() {
-            let sou = src.as_obj_id().to_u64()
-            if sou < vm.heap.objs.len() && vm.heap.objs[sou].alive {
-                match vm.heap.objs[sou].obj {
-                    .VecSeq { vec_val, idx, end, rev, .. } => {
-                        return fast_sp_vector_advance(
-                            mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, vec_val, idx, end, rev, .Seq
-                        )
-                    }
-                    .Queue { .. } => {
-                        let rc = fast_sp_queue_advance(mut engine, mut vm.heap, src, cur_local_base + op_a)
-                        if rc != 0u8 { return rc }
-                    }
-                    // Both next and rest return seqs. A subvector has
-                    // different observable identity, predicates and conj.
-                    .Vector { count, .. } => {
-                        return fast_sp_vector_advance(
-                            mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, src, 0u32, count, false, .Seq
-                        )
-                    }
-                    .SubVec { vec_val, start, end, .. } => {
-                        return fast_sp_vector_advance(
-                            mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, vec_val, start, end, false, .Seq
-                        )
-                    }
-                    .LongRange { cur, end, step, .. } => {
-                        let cnt = jolt.vm.ops.range_long_count(cur, end, step)
-                        if cnt > 1u64 {
-                            let no_ovf = (step > 0i64 && cur <= std.i64.MAX - step)
-                                || (step < 0i64 && cur >= std.i64.MIN - step)
-                            if no_ovf {
-                                let next_cur = cur + step
-                                let next_cnt = cnt - 1u64
-                                if jolt.vm.value.fits_fixnum(next_cur)
-                                    && jolt.vm.value.fits_fixnum(step)
-                                    && next_cnt <= jolt.vm.value.FIXNUM_MAX.to_u64()
-                                {
-                                    let ncur_v = jolt.vm.value.JVal.fixnum(next_cur)
-                                    let step_v = jolt.vm.value.JVal.fixnum(step)
-                                    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .LongRange {
-                                        cur: next_cur
-                                        end
-                                        step
-                                        meta: jolt.vm.value.JVal.nil()
-                                    })
-                                    engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-                                    let ou = oid.to_u64()
-                                    if ou < of_len {
-                                        let moff = ou * OF_WORDS
-                                        engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_RANGE | v_flag
-                                        engine.obj_fast[moff + OF_WORD1] = ncur_v.word
-                                        engine.obj_fast[moff + OF_WORD2] = step_v.word
-                                        engine.obj_fast[moff + OF_WORD3] = jolt.vm.value.JVal.fixnum(next_cnt.to_i64()).word
-                                        return 1u8
-                                    }
-                                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                                    return 2u8
-                                }
-                            }
-                        }
-                    }
-                    _ => ()
-                }
-            }
-        }
-        if sp_obj_is_special_slow(vm.heap, src) {
-            return 0u8
-        }
-        if op_c == 0u64 {
-            let rv = jolt.vm.ops.seq_of(mut vm.heap, src)
-            engine.burst_regs[cur_local_base + op_a] = rv.word
-            return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
-        } else if op_c == 1u64 {
-            let rv = jolt.vm.ops.seq_first(mut vm.heap, src)
-            engine.burst_regs[cur_local_base + op_a] = rv.word
-            return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
-        } else if op_c == 2u64 {
-            if jolt.vm.ops.seq_rest_checked(mut vm.heap, src) is .Ok(rv) {
-                engine.burst_regs[cur_local_base + op_a] = rv.word
-                return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
-            }
-            return 0u8
-        } else {
-            if jolt.vm.ops.seq_rest_checked(mut vm.heap, src) is .Ok(rest_v) {
-                if sp_obj_is_special_slow(vm.heap, rest_v) {
-                    return 0u8
-                }
-                let rv = jolt.vm.ops.seq_of(mut vm.heap, rest_v)
-                engine.burst_regs[cur_local_base + op_a] = rv.word
-                return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
-            }
-            return 0u8
-        }
-    }
-
-        jolt.jit.compiler_arm64.HLP_CONJ => {
-        let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b] }
-        let item = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c] }
-        if coll.is_nil() {
-            let empty_l = vm.heap.empty_list_val
-            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .List {
-                first: item
-                rest: empty_l
-                count: 1u32
-                meta: jolt.vm.value.JVal.nil()
-                hash_cache: 0
-                has_hash: false
-            })
-            engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-            let ou = oid.to_u64()
-            if ou < of_len {
-                let moff = ou * OF_WORDS
-                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LIST | v_flag | (1u64 << 32u64)
-                engine.obj_fast[moff + OF_WORD1] = item.word
-                engine.obj_fast[moff + OF_WORD2] = empty_l.word
-                return 1u8
-            }
-            jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-            return 2u8
-        }
-        if coll.is_obj() {
-            let cou = coll.as_obj_id().to_u64()
-            if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
-                match vm.heap.objs[cou].obj {
-                    .EmptyList { .. } => {
-                        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .List {
-                            first: item
-                            rest: coll
-                            count: 1u32
-                            meta: jolt.vm.value.JVal.nil()
-                            hash_cache: 0
-                            has_hash: false
-                        })
-                        engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-                        let ou = oid.to_u64()
-                        if ou < of_len {
-                            let moff = ou * OF_WORDS
-                            engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LIST | v_flag | (1u64 << 32u64)
-                            engine.obj_fast[moff + OF_WORD1] = item.word
-                            engine.obj_fast[moff + OF_WORD2] = coll.word
-                            return 1u8
-                        }
-                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                        return 2u8
-                    }
-                    .List { count, .. } => {
-                        let new_cnt = count + 1u32
-                        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .List {
-                            first: item
-                            rest: coll
-                            count: new_cnt
-                            meta: jolt.vm.value.JVal.nil()
-                            hash_cache: 0
-                            has_hash: false
-                        })
-                        engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-                        let ou = oid.to_u64()
-                        if ou < of_len {
-                            let moff = ou * OF_WORDS
-                            engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LIST | v_flag | (new_cnt.to_u64() << 32u64)
-                            engine.obj_fast[moff + OF_WORD1] = item.word
-                            engine.obj_fast[moff + OF_WORD2] = coll.word
-                            return 1u8
-                        }
-                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                        return 2u8
-                    }
-                    .Vector { count, shift, root, tail_off, tail_len, meta, .. } => {
-                        let tlen = tail_len.to_u64()
-                        if root == jolt.vm.value.NO_ID && tlen < 32u64 && count.to_u64() == tlen {
-                            let new_cnt = tlen + 1u64
-                            let new_off = jolt.vm.heap.alloc_jval_slice_copy_push(mut vm.heap, tail_off, tail_len, item)
-                            let new_base = new_off.to_u64()
-                            let w1 = vm.heap.jval_slab.get(new_base)
-                            let w2 = if new_cnt >= 2u64 { vm.heap.jval_slab.get(new_base + 1u64) } else { 0u64 }
-                            let w3: u64 = if new_cnt >= 3u64 { (new_base << 32u64) | new_cnt } else { 0u64 }
-                            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
-                                count: new_cnt.to_u32()
-                                shift: 5u8
-                                root: jolt.vm.value.NO_ID
-                                tail_off: new_off
-                                tail_len: new_cnt.to_u8()
-                                meta
-                                hash_cache: 0
-                                has_hash: false
-                            })
-                            engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-                            let ou = oid.to_u64()
-                            if ou < of_len {
-                                let moff = ou * OF_WORDS
-                                let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
-                                    | jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_ROOTLESS
-                                    | (if !meta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
-                                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_VECTOR | (flags << 8u64) | (new_cnt << 16u64) | (new_cnt << 32u64)
-                                engine.obj_fast[moff + OF_WORD1] = w1
-                                engine.obj_fast[moff + OF_WORD2] = w2
-                                engine.obj_fast[moff + OF_WORD3] = w3
-                                return 1u8
-                            }
-                            jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                            return 2u8
-                        } else if root != jolt.vm.value.NO_ID && tlen < 32u64 && count < 0xFFFF_FFFFu32 {
-                            // Rooted vector tail-append fast path: zero dirty_objs drain, O(1) w1 copy from parent.
-                            let parent_w1: u64 = 0u64
-                            let have_w1 = false
-                            let is_std_trie = false
-                            if cou < of_len {
-                                let pmeta = engine.obj_fast[cou * OF_WORDS + OF_META]
-                                if ((pmeta >> 8u64) & jolt.jit.compiler_arm64.SP_OF_FLAG_VALID) != 0u64 {
-                                    parent_w1 = engine.obj_fast[cou * OF_WORDS + OF_WORD1]
-                                    have_w1 = true
-                                    is_std_trie = ((pmeta >> 8u64) & jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_STD_TRIE) != 0u64
-                                }
-                            }
-                            if !have_w1 {
-                                if jolt.vm.ops.vec_nth(vm.heap, coll, 0u32) is .Ok(e0) {
-                                    parent_w1 = e0.word
-                                    have_w1 = true
-                                }
-                                let ru = root.to_u64()
-                                is_std_trie = ru < vm.heap.vec_nodes.len() && (vm.heap.vec_nodes[ru].kind is .Internal)
-                            }
-                            if have_w1 {
-                                let new_cnt = count.to_u64() + 1u64
-                                let new_tlen = tlen + 1u64
-                                let new_off = jolt.vm.heap.alloc_jval_slice_copy_push(mut vm.heap, tail_off, tail_len, item)
-                                let new_base = new_off.to_u64()
-                                let w3: u64 = (new_base << 32u64) | new_tlen
-                                let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
-                                    count: new_cnt.to_u32()
-                                    shift
-                                    root
-                                    tail_off: new_off
-                                    tail_len: new_tlen.to_u8()
-                                    meta
-                                    hash_cache: 0
-                                    has_hash: false
-                                })
-                                engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
-                                let ou = oid.to_u64()
-                                if ou < of_len {
-                                    let moff = ou * OF_WORDS
-                                    let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
-                                        | (if is_std_trie { jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_STD_TRIE } else { 0u64 })
-                                        | (if !meta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
-                                    engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_VECTOR
-                                        | (flags << 8u64)
-                                        | (new_tlen << 16u64)
-                                        | (new_cnt << 32u64)
-                                    engine.obj_fast[moff + OF_WORD1] = parent_w1
-                                    engine.obj_fast[moff + OF_WORD2] = root.to_u64() | (shift.to_u64() << 32u64)
-                                    engine.obj_fast[moff + OF_WORD3] = w3
-                                    return 1u8
-                                }
-                                jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
-                                return 2u8
-                            }
-                        }
-                    }
-                    _ => ()
-                }
-            }
-        }
-        if sp_obj_is_deftype_or_lazy(vm.heap, coll) || sp_obj_is_deftype_or_lazy(vm.heap, item) {
-            return 0u8
-        }
-        if coll.is_obj() {
-            let cou = coll.as_obj_id().to_u64()
-            if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
-                if vm.heap.objs[cou].obj is .RecordInstance { .. } {
-                    return 0u8
-                }
-                if jolt.vm.ops.is_map_val(vm.heap, coll) && item.is_obj() {
-                    let iou = item.as_obj_id().to_u64()
-                    if iou < vm.heap.objs.len() && vm.heap.objs[iou].alive {
-                        if vm.heap.objs[iou].obj is .RecordInstance { .. } {
-                            return 0u8
-                        }
-                    }
-                }
-            }
-        }
-        if jolt.vm.ops.coll_conj(mut vm.heap, coll, item) is .Ok(rv) {
-            engine.burst_regs[cur_local_base + op_a] = rv.word
-            return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
-        }
-        return 0u8
-    }
-
         jolt.jit.compiler_arm64.HLP_GET => {
         let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b] }
         let key = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c] }
@@ -10739,6 +10514,319 @@ priv fn fast_sparkplug_leaf_helper(
         }
         _ => 0u8
     }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fast_sp_seq_op_leaf(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    cur_local_base: u64,
+    op_a: u64,
+    op_b: u64,
+    op_c: u64
+) -> u8 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let of_len = engine.obj_fast_len
+    let v_flag = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64
+    let src = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b] }
+    if (op_c == 2u64 || op_c == 3u64) && src.is_obj() {
+        let sou = src.as_obj_id().to_u64()
+        if sou < vm.heap.objs.len() && vm.heap.objs[sou].alive {
+            match vm.heap.objs[sou].obj {
+                .VecSeq { vec_val, idx, end, rev, .. } => {
+                    return fast_sp_vector_advance(
+                        mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, vec_val, idx, end, rev, .Seq
+                    )
+                }
+                .Queue { .. } => {
+                    let rc = fast_sp_queue_advance(mut engine, mut vm.heap, src, cur_local_base + op_a)
+                    if rc != 0u8 { return rc }
+                }
+                // Both next and rest return seqs. A subvector has
+                // different observable identity, predicates and conj.
+                .Vector { count, .. } => {
+                    return fast_sp_vector_advance(
+                        mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, src, 0u32, count, false, .Seq
+                    )
+                }
+                .SubVec { vec_val, start, end, .. } => {
+                    return fast_sp_vector_advance(
+                        mut engine, mut vm.heap, sou, cur_local_base + op_a, op_c == 2u64, vec_val, start, end, false, .Seq
+                    )
+                }
+                .LongRange { cur, end, step, .. } => {
+                    let cnt = jolt.vm.ops.range_long_count(cur, end, step)
+                    if cnt > 1u64 {
+                        let no_ovf = (step > 0i64 && cur <= std.i64.MAX - step)
+                            || (step < 0i64 && cur >= std.i64.MIN - step)
+                        if no_ovf {
+                            let next_cur = cur + step
+                            let next_cnt = cnt - 1u64
+                            if jolt.vm.value.fits_fixnum(next_cur)
+                                && jolt.vm.value.fits_fixnum(step)
+                                && next_cnt <= jolt.vm.value.FIXNUM_MAX.to_u64()
+                            {
+                                let ncur_v = jolt.vm.value.JVal.fixnum(next_cur)
+                                let step_v = jolt.vm.value.JVal.fixnum(step)
+                                let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .LongRange {
+                                    cur: next_cur
+                                    end
+                                    step
+                                    meta: jolt.vm.value.JVal.nil()
+                                })
+                                engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
+                                let ou = oid.to_u64()
+                                if ou < of_len {
+                                    let moff = ou * OF_WORDS
+                                    engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_RANGE | v_flag
+                                    engine.obj_fast[moff + OF_WORD1] = ncur_v.word
+                                    engine.obj_fast[moff + OF_WORD2] = step_v.word
+                                    engine.obj_fast[moff + OF_WORD3] = jolt.vm.value.JVal.fixnum(next_cnt.to_i64()).word
+                                    return 1u8
+                                }
+                                jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+                                return 2u8
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    if sp_obj_is_special_slow(vm.heap, src) {
+        return 0u8
+    }
+    if op_c == 0u64 {
+        let rv = jolt.vm.ops.seq_of(mut vm.heap, src)
+        engine.burst_regs[cur_local_base + op_a] = rv.word
+        return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+    } else if op_c == 1u64 {
+        let rv = jolt.vm.ops.seq_first(mut vm.heap, src)
+        engine.burst_regs[cur_local_base + op_a] = rv.word
+        return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+    } else if op_c == 2u64 {
+        if jolt.vm.ops.seq_rest_checked(mut vm.heap, src) is .Ok(rv) {
+            engine.burst_regs[cur_local_base + op_a] = rv.word
+            return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+        }
+        return 0u8
+    } else {
+        if jolt.vm.ops.seq_rest_checked(mut vm.heap, src) is .Ok(rest_v) {
+            if sp_obj_is_special_slow(vm.heap, rest_v) {
+                return 0u8
+            }
+            let rv = jolt.vm.ops.seq_of(mut vm.heap, rest_v)
+            engine.burst_regs[cur_local_base + op_a] = rv.word
+            return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+        }
+        return 0u8
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fast_sp_conj_leaf(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    cur_local_base: u64,
+    op_a: u64,
+    op_b: u64,
+    op_c: u64
+) -> u8 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let of_len = engine.obj_fast_len
+    let v_flag = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8u64
+    let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_b] }
+    let item = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_c] }
+    if coll.is_nil() {
+        let empty_l = vm.heap.empty_list_val
+        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .List {
+            first: item
+            rest: empty_l
+            count: 1u32
+            meta: jolt.vm.value.JVal.nil()
+            hash_cache: 0
+            has_hash: false
+        })
+        engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
+        let ou = oid.to_u64()
+        if ou < of_len {
+            let moff = ou * OF_WORDS
+            engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LIST | v_flag | (1u64 << 32u64)
+            engine.obj_fast[moff + OF_WORD1] = item.word
+            engine.obj_fast[moff + OF_WORD2] = empty_l.word
+            return 1u8
+        }
+        jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+        return 2u8
+    }
+    if coll.is_obj() {
+        let cou = coll.as_obj_id().to_u64()
+        if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
+            match vm.heap.objs[cou].obj {
+                .EmptyList { .. } => {
+                    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .List {
+                        first: item
+                        rest: coll
+                        count: 1u32
+                        meta: jolt.vm.value.JVal.nil()
+                        hash_cache: 0
+                        has_hash: false
+                    })
+                    engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
+                    let ou = oid.to_u64()
+                    if ou < of_len {
+                        let moff = ou * OF_WORDS
+                        engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LIST | v_flag | (1u64 << 32u64)
+                        engine.obj_fast[moff + OF_WORD1] = item.word
+                        engine.obj_fast[moff + OF_WORD2] = coll.word
+                        return 1u8
+                    }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+                    return 2u8
+                }
+                .List { count, .. } => {
+                    let new_cnt = count + 1u32
+                    let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .List {
+                        first: item
+                        rest: coll
+                        count: new_cnt
+                        meta: jolt.vm.value.JVal.nil()
+                        hash_cache: 0
+                        has_hash: false
+                    })
+                    engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
+                    let ou = oid.to_u64()
+                    if ou < of_len {
+                        let moff = ou * OF_WORDS
+                        engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_LIST | v_flag | (new_cnt.to_u64() << 32u64)
+                        engine.obj_fast[moff + OF_WORD1] = item.word
+                        engine.obj_fast[moff + OF_WORD2] = coll.word
+                        return 1u8
+                    }
+                    jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+                    return 2u8
+                }
+                .Vector { count, shift, root, tail_off, tail_len, meta, .. } => {
+                    let tlen = tail_len.to_u64()
+                    if root == jolt.vm.value.NO_ID && tlen < 32u64 && count.to_u64() == tlen {
+                        let new_cnt = tlen + 1u64
+                        let new_off = jolt.vm.heap.alloc_jval_slice_copy_push(mut vm.heap, tail_off, tail_len, item)
+                        let new_base = new_off.to_u64()
+                        let w1 = vm.heap.jval_slab.get(new_base)
+                        let w2 = if new_cnt >= 2u64 { vm.heap.jval_slab.get(new_base + 1u64) } else { 0u64 }
+                        let w3: u64 = if new_cnt >= 3u64 { (new_base << 32u64) | new_cnt } else { 0u64 }
+                        let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
+                            count: new_cnt.to_u32()
+                            shift: 5u8
+                            root: jolt.vm.value.NO_ID
+                            tail_off: new_off
+                            tail_len: new_cnt.to_u8()
+                            meta
+                            hash_cache: 0
+                            has_hash: false
+                        })
+                        engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
+                        let ou = oid.to_u64()
+                        if ou < of_len {
+                            let moff = ou * OF_WORDS
+                            let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
+                                | jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_ROOTLESS
+                                | (if !meta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
+                            engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_VECTOR | (flags << 8u64) | (new_cnt << 16u64) | (new_cnt << 32u64)
+                            engine.obj_fast[moff + OF_WORD1] = w1
+                            engine.obj_fast[moff + OF_WORD2] = w2
+                            engine.obj_fast[moff + OF_WORD3] = w3
+                            return 1u8
+                        }
+                        jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+                        return 2u8
+                    } else if root != jolt.vm.value.NO_ID && tlen < 32u64 && count < 0xFFFF_FFFFu32 {
+                        // Rooted vector tail-append fast path: zero dirty_objs drain, O(1) w1 copy from parent.
+                        let parent_w1: u64 = 0u64
+                        let have_w1 = false
+                        let is_std_trie = false
+                        if cou < of_len {
+                            let pmeta = engine.obj_fast[cou * OF_WORDS + OF_META]
+                            if ((pmeta >> 8u64) & jolt.jit.compiler_arm64.SP_OF_FLAG_VALID) != 0u64 {
+                                parent_w1 = engine.obj_fast[cou * OF_WORDS + OF_WORD1]
+                                have_w1 = true
+                                is_std_trie = ((pmeta >> 8u64) & jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_STD_TRIE) != 0u64
+                            }
+                        }
+                        if !have_w1 {
+                            if jolt.vm.ops.vec_nth(vm.heap, coll, 0u32) is .Ok(e0) {
+                                parent_w1 = e0.word
+                                have_w1 = true
+                            }
+                            let ru = root.to_u64()
+                            is_std_trie = ru < vm.heap.vec_nodes.len() && (vm.heap.vec_nodes[ru].kind is .Internal)
+                        }
+                        if have_w1 {
+                            let new_cnt = count.to_u64() + 1u64
+                            let new_tlen = tlen + 1u64
+                            let new_off = jolt.vm.heap.alloc_jval_slice_copy_push(mut vm.heap, tail_off, tail_len, item)
+                            let new_base = new_off.to_u64()
+                            let w3: u64 = (new_base << 32u64) | new_tlen
+                            let oid = jolt.vm.heap.alloc_obj_id_no_dirty(mut vm.heap, .Vector {
+                                count: new_cnt.to_u32()
+                                shift
+                                root
+                                tail_off: new_off
+                                tail_len: new_tlen.to_u8()
+                                meta
+                                hash_cache: 0
+                                has_hash: false
+                            })
+                            engine.burst_regs[cur_local_base + op_a] = jolt.vm.value.JVal.obj_id(oid).word
+                            let ou = oid.to_u64()
+                            if ou < of_len {
+                                let moff = ou * OF_WORDS
+                                let flags = jolt.jit.compiler_arm64.SP_OF_FLAG_VALID
+                                    | (if is_std_trie { jolt.jit.compiler_arm64.SP_OF_FLAG_VEC_STD_TRIE } else { 0u64 })
+                                    | (if !meta.is_nil() { jolt.jit.compiler_arm64.SP_OF_FLAG_HAS_META } else { 0u64 })
+                                engine.obj_fast[moff + OF_META] = jolt.jit.compiler_arm64.SP_OBJ_VECTOR
+                                    | (flags << 8u64)
+                                    | (new_tlen << 16u64)
+                                    | (new_cnt << 32u64)
+                                engine.obj_fast[moff + OF_WORD1] = parent_w1
+                                engine.obj_fast[moff + OF_WORD2] = root.to_u64() | (shift.to_u64() << 32u64)
+                                engine.obj_fast[moff + OF_WORD3] = w3
+                                return 1u8
+                            }
+                            jolt.vm.heap.mark_obj_dirty(mut vm.heap, oid)
+                            return 2u8
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    if sp_obj_is_deftype_or_lazy(vm.heap, coll) || sp_obj_is_deftype_or_lazy(vm.heap, item) {
+        return 0u8
+    }
+    if coll.is_obj() {
+        let cou = coll.as_obj_id().to_u64()
+        if cou < vm.heap.objs.len() && vm.heap.objs[cou].alive {
+            if vm.heap.objs[cou].obj is .RecordInstance { .. } {
+                return 0u8
+            }
+            if jolt.vm.ops.is_map_val(vm.heap, coll) && item.is_obj() {
+                let iou = item.as_obj_id().to_u64()
+                if iou < vm.heap.objs.len() && vm.heap.objs[iou].alive {
+                    if vm.heap.objs[iou].obj is .RecordInstance { .. } {
+                        return 0u8
+                    }
+                }
+            }
+        }
+    }
+    if jolt.vm.ops.coll_conj(mut vm.heap, coll, item) is .Ok(rv) {
+        engine.burst_regs[cur_local_base + op_a] = rv.word
+        return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+    }
+    return 0u8
 }
 
 @overflow(wrap)
