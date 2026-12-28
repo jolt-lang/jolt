@@ -8977,6 +8977,11 @@ test "jolt_jit_wave3c_direct_proto_ic_and_wrapper_bypass" {
             vm.protos[wrap_pid.to_u64()].call_count = 5u64
             let wrap_fn = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: wrap_pid, upvalues: .Empty, meta: jolt.vm.value.JVal.nil() })
 
+            let tb = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "W3C_B", true, ["v"], [false])
+            assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, proto_id, tb, [m2_fn]).is_ok()
+            let inst_b = jolt.vm.heap.alloc_obj(mut vm.heap, .RecordInstance {
+                type_id: tb, fields: [jolt.vm.value.JVal.fixnum(2)], ext_map: jolt.vm.value.JVal.nil(), meta: jolt.vm.value.JVal.nil()
+            })
             let rext_hid = jolt.vm.eval.register_host_fn(mut vm, "test/w3c-rext")
             let mut_bi_hid = jolt.vm.eval.register_host_fn(mut vm, "test/w3c-mut-bi")
 
@@ -8995,7 +9000,18 @@ test "jolt_jit_wave3c_direct_proto_ic_and_wrapper_bypass" {
             main_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 7u8))
             main_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 1u8, 1u8, 3u8))
             main_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP, 0u8, -8i16))
-            // pc 12: re-extend protocol to m2_fn
+            // After the monomorphic warmup, alternate A and B. Leave A
+            // displaced when its method changes. A stale secondary entry
+            // would now return 17 instead of 83 for the second loop.
+            let pairs = if probe.arch is .Arm64 { 8u64 } else { 0u64 }
+            for _ in 0..pairs {
+                for arg in [1u16, 2u16] {
+                    main_code.push(jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_LOAD_CONST, 6, arg))
+                    main_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 7, 5, 1))
+                    main_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0, 0, 7))
+                }
+            }
+            // Re-extend protocol to m2_fn.
             jolt.vm.bytecode.push_wide_reg(mut main_code, jolt.vm.bytecode.OP_CALL_HOST, 0u8, 7u16, rext_hid.to_u16(), 0u32)
             // Loop 2: reset i = 0
             main_code.push(jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_LOAD_FIXNUM, 1u8, 0i16))
@@ -9021,7 +9037,7 @@ test "jolt_jit_wave3c_direct_proto_ic_and_wrapper_bypass" {
             main_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_ADD, 0u8, 0u8, 7u8))
             main_code.push(jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8))
 
-            let main_pid = jolt.vm.eval.register_proto(mut vm, make_proto("w3c_pmain", 0u16, 10u16, main_code, [wrap_fn, inst_a])).ok() ?? 0u32
+            let main_pid = jolt.vm.eval.register_proto(mut vm, make_proto("w3c_pmain", 0u16, 10u16, main_code, [wrap_fn, inst_a, inst_b])).ok() ?? 0u32
             vm.protos[main_pid.to_u64()].call_count = 5u64
             let (res, _steps, _nc, yields) = run_sparkplug_test_vm_with_host(mut vm, main_pid, [], jolt.vm.fiber.DEFAULT_PREEMPT_TICKS, 1u64) { mut vm2, hid, _hargs =>
                 if hid == rext_hid {
@@ -9039,8 +9055,8 @@ test "jolt_jit_wave3c_direct_proto_ic_and_wrapper_bypass" {
                 }
             }
             assert res.is_ok()
-            assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 2110i64
-            // Only the 2 cold IC fills + 2 host calls should yield; the other 18 protocol calls are bypassed natively!
+            assert (res.ok() ?? jolt.vm.value.JVal.nil()).as_fixnum() == 2110i64 + pairs.to_i64() * 100
+            // Switching between warm receiver types must not yield on every call.
             assert yields <= 8u64
         }
     }

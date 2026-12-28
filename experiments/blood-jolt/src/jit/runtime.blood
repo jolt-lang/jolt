@@ -195,6 +195,8 @@ pub struct JitEngine {
     pub proto_ic: Vec<u64>
     pub proto_ic_addr: u64
     pub proto_ic_len: u64
+    proto_cache: Vec<u64>
+    proto_cache_addr: u64
     pub proto_extensions: Vec<jolt.vm.protocol.Registration>
     pub proto_ver: Vec<u64>
     pub proto_ver_addr: u64
@@ -526,6 +528,8 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         proto_ic: []
         proto_ic_addr: 0u64
         proto_ic_len: 0u64
+        proto_cache: []
+        proto_cache_addr: 0
         proto_extensions: []
         proto_ver: []
         proto_ver_addr: 0u64
@@ -673,6 +677,8 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         proto_ic: []
         proto_ic_addr: 0u64
         proto_ic_len: 0u64
+        proto_cache: []
+        proto_cache_addr: 0
         proto_extensions: []
         proto_ver: []
         proto_ver_addr: 0u64
@@ -787,6 +793,8 @@ pub fn JitEngine.destroy(mut engine: JitEngine) needs { bbp.host.sys.BbpHostSys 
     engine.proto_ic.clear()
     engine.proto_ic_addr = 0u64
     engine.proto_ic_len = 0u64
+    engine.proto_cache.clear()
+    engine.proto_cache_addr = 0
     engine.proto_extensions.clear()
     engine.proto_ver.clear()
     engine.proto_ver_addr = 0u64
@@ -1101,12 +1109,15 @@ priv fn clear_proto_tbl_entry(mut engine: JitEngine, pid: u32) {
         engine.proto_tbl[off + PT_ARITY2] = 0u64
         engine.proto_tbl[off + PT_FLAGS] = 0u64
     }
+    clear_protocol_callee(mut engine.proto_ic, pu)
+    clear_protocol_callee(mut engine.proto_cache, pu)
+}
+
+priv fn clear_protocol_callee(mut table: Vec<u64>, pu: u64) {
     let stride = jolt.jit.compiler_arm64.SP_PROTO_IC_WORDS
-    for s in 0..engine.proto_ic_len {
-        let soff = s * stride
-        if (engine.proto_ic[soff + 4u64] & 0xFFFF_FFFFu64) == pu {
-            engine.proto_ic[soff + 3u64] = 0u64
-        }
+    for s in 0..(table.len() / stride) {
+        let off = s * stride
+        if table[off + 4].to_u32().to_u64() == pu { table[off + 3] = 0 }
     }
 }
 
@@ -5822,6 +5833,28 @@ priv fn sync_proto_ver_table(mut engine: JitEngine, vm: jolt.vm.eval.Vm) needs {
     }
 }
 
+// Share one bounded secondary table across all polymorphic call sites.
+// Allocate on the first type conflict. It never grows or moves while
+// referenced by primary slots. Displaced methods belong to the live
+// protocol, with the same version and code retirement guards as the IC.
+@overflow(wrap)
+priv fn displace_protocol_entry(
+    mut engine: JitEngine, stub: u64, ic_idx: u64, off: u64
+) needs { bbp.host.sys.BbpHostSys } {
+    let stride = jolt.jit.compiler_arm64.SP_PROTO_IC_WORDS
+    let count = 1u64 << jolt.jit.compiler_arm64.SP_PROTO_CACHE_BITS.to_u64()
+    if engine.proto_cache_addr == 0 {
+        let _ = grow_u64_vec(mut engine.proto_cache, mut engine.proto_cache_addr, stub, count * stride, count * stride)
+        if engine.proto_cache_addr == 0 { return }
+    }
+    let tid = engine.proto_ic[off] >> 32
+    let slot = ((ic_idx * jolt.jit.compiler_arm64.SP_PROTO_CACHE_STRIDE.to_u64()) ^ tid) & (count - 1)
+    let dest = slot * stride
+    for i in 0..6u64 { engine.proto_cache[dest + i] = engine.proto_ic[off + i] }
+    engine.proto_cache[dest + 7] = ic_idx
+    engine.proto_ic[off + 7] = engine.proto_cache_addr
+}
+
 @overflow(wrap)
 priv fn write_proto_ic_slot(
     mut engine: JitEngine,
@@ -5886,6 +5919,10 @@ priv fn write_proto_ic_slot(
             }
         }
         let off = ic_idx * stride
+        if engine.immutable_protos && engine.target.arch is .Arm64
+            && engine.proto_ic[off + 3] != 0 && (engine.proto_ic[off] >> 32) != type_id.to_u64() {
+            displace_protocol_entry(mut engine, stub, ic_idx, off)
+        }
         engine.proto_ic[off] = proto_id.to_u64() | (type_id.to_u64() << 32u64)
         engine.proto_ic[off + 1u64] = version
         engine.proto_ic[off + 2u64] = method_fn.word
@@ -5898,7 +5935,6 @@ priv fn write_proto_ic_slot(
         // map. Compare identity against this root, never an arbitrary empty
         // map whose object id could later be reused.
         engine.proto_ic[off + 6u64] = vm.heap.empty_map_val.word
-        engine.proto_ic[off + 7u64] = 0u64
     }
 }
 

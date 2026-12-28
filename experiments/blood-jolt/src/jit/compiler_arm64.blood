@@ -1346,6 +1346,10 @@ pub const SP_PLAIN_ATOM_META: u64 = SP_OBJ_ATOM | ((SP_OF_FLAG_VALID | SP_OF_FLA
 pub const SP_FIELD_IC_WORDS: u64 = 2u64
 pub const SP_KW_IC_WORDS: u64 = 4u64
 pub const SP_PROTO_IC_WORDS: u64 = 8u64
+// Shared by polymorphic wrappers. Spread adjacent method slots over
+// different regions even when their receiver type sets are identical.
+pub const SP_PROTO_CACHE_BITS: u8 = 12
+pub const SP_PROTO_CACHE_STRIDE: u16 = 1009
 pub const SP_PT_FLAG_VALID: u64 = 1u64
 pub const SP_PT_FLAG_HAS_ARITY0: u64 = 2u64
 pub const SP_PT_FLAG_HAS_ARITY1: u64 = 4u64
@@ -3679,8 +3683,31 @@ pub fn emit_sparkplug_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.bind_label(pw_arg_ok)
     a.lsr_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X13, 32)
     a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 32)
+    let pw_matched = a.new_label()
     a.cmp_reg(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X15)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, pw_matched)
+    // The primary slot describes only the last receiver. A displaced
+    // method is usable only for this exact call IC, protocol and type.
+    // The ordinary arity, version and callee checks still follow.
+    a.ldr_x_imm(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X17, 56)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X17, check_a0)
+    a.ldr_w_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X12, 48)
+    a.movz(jolt.jit.arm64_asm.X10, SP_PROTO_CACHE_STRIDE, 0)
+    a.mul_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X9)
+    a.eor_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15)
+    a.ubfx(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X10, 0, SP_PROTO_CACHE_BITS)
+    a.add_reg_lsl(jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X17, jolt.jit.arm64_asm.X10, 6)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X17, 56)
+    a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X9)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
+    a.mov_w_reg(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X13)
+    a.add_reg_lsl(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X15, 32)
+    t2_arm64_ldp_x_off(mut a, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X17, 0)
+    a.cmp_reg(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X0)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, check_a0)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.X17, 24)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X16, check_a0)
+    a.bind_label(pw_matched)
     // Load packed callee metadata and verify cached argc == X2.
     a.ldr_x_imm(jolt.jit.arm64_asm.X0, jolt.jit.arm64_asm.X17, 32)
     a.lsr_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X0, 48)
