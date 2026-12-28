@@ -3715,6 +3715,7 @@ pub fn sync_worker_vm_code(mut vm: jolt.vm.eval.Vm, w: SharedWorld, mut synced_e
     }
     if shared_proto_ver > vm.env.protocol_version {
         vm.env.protocol_version = shared_proto_ver
+        vm.env.recent_protocol_ids = [jolt.vm.value.NO_ID; 8]
     }
 
     for sp in move protos_delta {

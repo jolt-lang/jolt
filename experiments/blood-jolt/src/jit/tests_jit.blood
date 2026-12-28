@@ -7608,6 +7608,32 @@ test "jolt_jit_wave2b_keyword_ic_and_flat_map_probe" {
     }
 }
 
+test "jolt_jit_protocol_version_window" {
+    let vm = jolt.vm.eval.Vm.new()
+    let tid = jolt.vm.var_ns.define_type(mut vm.env, mut vm.heap, "user", "T", false, [], [])
+    let a = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "A", ["a"])
+    let initial = vm.env.protocol_version
+    let versions: Vec<u64> = [1, 0]
+    let b = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "B", ["b"])
+    assert !jolt.vm.var_ns.apply_protocol_changes(vm.env, vm.heap, 0, mut versions)
+    let width = vm.env.recent_protocol_ids.len()
+    for i in 1..width {
+        let id = if i % 2 == 0 { a } else { b }
+        assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, id, tid, [jolt.vm.value.JVal.fixnum(i.to_i64())]).is_ok()
+    }
+    assert jolt.vm.var_ns.apply_protocol_changes(vm.env, vm.heap, initial, mut versions)
+    for id in [a, b] {
+        assert versions[id.to_u64()] == jolt.vm.var_ns.protocol_version_of(vm.env, vm.heap, id)
+    }
+    let previous = vm.env.protocol_version
+    assert jolt.vm.var_ns.extend_protocol(mut vm.env, mut vm.heap, a, tid, [jolt.vm.value.JVal.nil()]).is_ok()
+    assert !jolt.vm.var_ns.apply_protocol_changes(vm.env, vm.heap, initial, mut versions)
+    assert jolt.vm.var_ns.apply_protocol_changes(vm.env, vm.heap, previous, mut versions)
+    assert versions[a.to_u64()] == jolt.vm.var_ns.protocol_version_of(vm.env, vm.heap, a)
+    let _ = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "user", "C", ["c"])
+    assert !jolt.vm.var_ns.apply_protocol_changes(vm.env, vm.heap, previous, mut versions)
+}
+
 test "jolt_jit_wave2b_protocol_ic_tail_fusion_and_invalidation" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

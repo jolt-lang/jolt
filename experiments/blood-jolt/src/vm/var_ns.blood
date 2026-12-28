@@ -309,6 +309,9 @@ pub struct VmEnv {
     pub protocols: Vec<u32>
     pub multimethods: Vec<u32>
     pub protocol_version: u64
+    // The last local registry edits, indexed by version. A reify commonly
+    // updates both the main protocol and its per-method protocols together.
+    pub recent_protocol_ids: [u32; 8]
     pub multimethod_version: u64
     pub core_ns_id: u32
     pub user_ns_id: u32
@@ -329,6 +332,7 @@ pub fn VmEnv.new(mut heap: jolt.vm.heap.Heap) -> VmEnv {
         protocols: []
         multimethods: []
         protocol_version: 1
+        recent_protocol_ids: [jolt.vm.value.NO_ID; 8]
         multimethod_version: 1
         core_ns_id: 0
         user_ns_id: 0
@@ -571,6 +575,30 @@ pub fn define_type(
     id
 }
 
+priv fn record_protocol_change(mut env: VmEnv, proto_id: u32) {
+    env.protocol_version += 1
+    env.recent_protocol_ids[env.protocol_version % env.recent_protocol_ids.len()] = proto_id
+}
+
+// The caller must have a complete mirror at previous_version. Fall back to
+// a full refresh after startup, shared-world imports, or a missed window.
+pub fn apply_protocol_changes(
+    env: VmEnv, heap: jolt.vm.heap.Heap, previous_version: u64, mut versions: Vec<u64>
+) -> bool {
+    if previous_version == 0 || previous_version > env.protocol_version || versions.len() < env.protocols.len() {
+        return false
+    }
+    let delta = env.protocol_version - previous_version
+    let width = env.recent_protocol_ids.len()
+    if delta > width { return false }
+    for i in 0..delta {
+        let pid = env.recent_protocol_ids[(env.protocol_version - i) % width]
+        if pid.to_u64() >= env.protocols.len() { return false }
+        versions[pid.to_u64()] = protocol_version_of(env, heap, pid)
+    }
+    true
+}
+
 pub fn define_protocol(
     mut env: VmEnv,
     mut heap: jolt.vm.heap.Heap,
@@ -593,7 +621,7 @@ pub fn define_protocol(
         version: 1
     })))
     env.protocols.push(obj_id)
-    env.protocol_version += 1
+    record_protocol_change(mut env, proto_id)
     proto_id
 }
 
@@ -633,7 +661,7 @@ pub fn extend_protocol(
         }
         env.types[tu].proto_impls.insert(proto_id, move copied2)
     }
-    env.protocol_version += 1
+    record_protocol_change(mut env, proto_id)
     .Ok(())
 }
 

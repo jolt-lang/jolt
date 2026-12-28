@@ -5782,6 +5782,10 @@ priv fn sync_proto_ver_table(mut engine: JitEngine, vm: jolt.vm.eval.Vm) needs {
     if p_len == 0u64 || (engine.synced_proto_ver == vm.env.protocol_version && p_len <= engine.proto_ver_len) {
         return
     }
+    if jolt.vm.var_ns.apply_protocol_changes(vm.env, vm.heap, engine.synced_proto_ver, mut engine.proto_ver) {
+        engine.synced_proto_ver = vm.env.protocol_version
+        return
+    }
     let stub = engine.pool.ensure_ptr_stub()
     if stub == 0u64 {
         return
