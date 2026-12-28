@@ -1051,6 +1051,7 @@ pub fn sweep_vm(
 // Return the highest contiguous run in a nonempty word, in slot order.
 // first is at most 63 even when the whole word is dead.
 @inline(always)
+@overflow(trap)
 priv fn dead_run(bits: u64) -> (u64, u64) {
     let skip = std.u64.leading_zeros(bits)
     let count = std.u64.leading_zeros((bits << skip) ^ std.u64.MAX)
