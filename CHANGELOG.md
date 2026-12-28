@@ -135,6 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.reversed` of a synchronized sorted set or map is sorted, with `first`, `firstKey`
   and the rest, and `.reversed` of an unmodifiable one works over any other wrapper.
 - `(take ##NaN)` as a transducer takes nothing. It took everything.
+- In an optimized build, a chain of `assoc`, `dissoc` or `update` with integer keys on a
+  map with an `AtomicLong` for a key reads the atomic at each step, not once at the end.
 - A `BigDecimal` past the long range is refused by `long`, `int`, `short`, `byte` and
   `nth` with the JVM's message, and `(long 9223372036854775808M)` is `Long/MAX_VALUE`.
 - Vectors, lists and lazy seqs have `.subList`.
