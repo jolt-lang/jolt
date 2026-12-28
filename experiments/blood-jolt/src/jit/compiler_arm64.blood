@@ -1706,9 +1706,48 @@ priv fn sp_seq_presence_only(plan: jolt.jit.plan.JitPlan, i: u64, dst: u16) -> b
     (live & (1u64 << dst.to_u64())) == 0u64
 }
 
-priv fn emit_sp_entry_views_and_advance(
+// Stage a forward VecSeq at X10 over X3. Only a rootless vector has
+// both inline elements and, above two items, a flat tail descriptor.
+// Stack, subvector and trie views continue through the helper.
+priv fn emit_sp_vector_view(mut a: jolt.jit.arm64_asm.AsmBuf, stage: u64, miss: u64) {
+    a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 0, 10)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, (SP_OBJ_VECTOR | ((SP_OF_FLAG_VALID | SP_OF_FLAG_VEC_ROOTLESS) << 8)).to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, miss)
+    a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, 32)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HI, miss)
+    a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, miss)
+    a.sub_reg(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X10)
+    a.lsl_imm(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X15, 32)
+    a.add_reg_lsl(jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X9, jolt.jit.arm64_asm.X10, 16)
+    a.movk(jolt.jit.arm64_asm.X9, jolt.jit.cells.BACKED_VIEW_TAG.to_u16(), 0)
+    a.mov_reg(jolt.jit.arm64_asm.X4, jolt.jit.arm64_asm.X3)
+    let slab = a.new_label()
+    a.cmp_imm(jolt.jit.arm64_asm.X10, 2)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, slab)
+    a.add_imm(jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X14, 8)
+    a.ldr_x_reg_scaled(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X10)
+    let _ = a.b_label(stage)
+    a.bind_label(slab)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, 24)
+    a.mov_w_reg(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13)
+    a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, miss)
+    a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
+    a.add_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_JVAL_SLAB_LEN))
+    a.cmp_reg(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X15)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_HS, miss)
+    a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_JVAL_SLAB_PTR))
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X15, miss)
+    a.ldr_x_reg_scaled(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X10)
+    let _ = a.b_label(stage)
+}
+
+priv fn emit_sp_views_and_advance(
     mut a: jolt.jit.arm64_asm.AsmBuf, entry_view: u64, entry_tail: u64, seq_ret_self: u64, seq_advance: u64,
-    hit_nil: u64, hit_empty_list: u64, hit_lbl: u64, miss_lbl: u64
+    vec_view: u64, vec_tail: u64, hit_nil: u64, hit_empty_list: u64, hit_lbl: u64, miss_lbl: u64
 ) {
     let stage_view = a.new_label()
     a.bind_label(entry_view)
@@ -1735,16 +1774,33 @@ priv fn emit_sp_entry_views_and_advance(
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_empty_list)
     let _ = a.b_label(hit_nil)
     a.bind_label(have_more)
-    // A full entry view can be advanced repeatedly. Its second word
-    // names the immutable entry and must never be consumed as a link.
+    // A backed view can be advanced repeatedly. Never consume its
+    // backing object as a single-use successor.
     let ordinary_view = a.new_label()
-    a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, jolt.jit.cells.ENTRY_VIEW_BIT, 1)
+    a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, jolt.jit.cells.BACKED_VIEW_BIT, 1)
     let _ = a.cbz_label(jolt.jit.arm64_asm.X15, ordinary_view)
+    a.ubfx(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X13, 16, 16)
+    a.add_imm(jolt.jit.arm64_asm.X10, jolt.jit.arm64_asm.X10, 1)
     a.ldr_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X14, 16)
     emit_sp_load_obj_meta(mut a, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, miss_lbl)
-    let _ = a.b_label(entry_tail)
+    a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 0, 8)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_MAP_ENTRY.to_u16())
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, entry_tail)
+    let indexed = a.new_label()
+    let _ = a.b_label(indexed)
     a.bind_label(ordinary_view)
     emit_sp_take_successor(mut a, hit_lbl, miss_lbl)
+
+    a.bind_label(vec_view)
+    a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X15, hit_nil)
+    let _ = a.cbnz_label(jolt.jit.arm64_asm.X9, seq_ret_self)
+    a.mov_imm64(jolt.jit.arm64_asm.X10, 0)
+    let _ = a.b_label(indexed)
+    a.bind_label(vec_tail)
+    a.mov_imm64(jolt.jit.arm64_asm.X10, 1)
+    a.bind_label(indexed)
+    emit_sp_vector_view(mut a, stage_view, miss_lbl)
 }
 
 const SP_SEQ_PRESENCE: u16 = 4
@@ -1766,6 +1822,8 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let entry_view = a.new_label()
     let entry_tail = a.new_label()
     let seq_advance = a.new_label()
+    let vec_view = a.new_label()
+    let vec_tail = a.new_label()
 
     // Handle nil directly.
     a.mov_imm64(jolt.jit.arm64_asm.X15, jolt.jit.host.JVAL_NIL)
@@ -1824,7 +1882,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_QUEUE.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_cnt)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_VECTOR.to_u16())
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_empty_only)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, vec_view)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_SUBVEC.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, seq_chk_empty_only)
     a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_RANGE.to_u16())
@@ -1921,7 +1979,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
     a.cmp_imm(jolt.jit.arm64_asm.X15, 1u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LS, hit_empty_list)
-    let _ = a.b_label(miss_lbl)
+    let _ = a.b_label(vec_tail)
     a.bind_label(rest_chk_range)
     a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X14, 24)
     a.sbfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 0, 48)
@@ -1963,7 +2021,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 32)
     a.cmp_imm(jolt.jit.arm64_asm.X15, 1u16)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LS, hit_nil)
-    let _ = a.b_label(miss_lbl)
+    let _ = a.b_label(vec_tail)
     a.bind_label(next_chk_range)
     a.ldr_x_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X14, 24)
     a.sbfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 0, 48)
@@ -2017,7 +2075,7 @@ pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_nil)
     let _ = a.b_label(hit_lbl)
 
-    emit_sp_entry_views_and_advance(mut a, entry_view, entry_tail, seq_ret_self, seq_advance,
+    emit_sp_views_and_advance(mut a, entry_view, entry_tail, seq_ret_self, seq_advance, vec_view, vec_tail,
         hit_nil, hit_empty_list, hit_lbl, miss_lbl)
 
     a.bind_label(hit_empty_list)

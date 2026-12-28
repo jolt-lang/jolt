@@ -52,11 +52,13 @@ priv fn active_regs(engine: jolt.jit.runtime.JitEngine, n: u64) -> u64 {
     size
 }
 
-// A map entry's sequence stores the backing entry in word 2 instead
-// of a speculative successor. The flag is private to VecSeq mirrors.
-pub const ENTRY_VIEW_BIT: u8 = 15
-pub const ENTRY_VIEW_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
-    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8) | (1u64 << ENTRY_VIEW_BIT.to_u64()) | (2u64 << 32)
+// Map entries and small vectors can back a forward view directly.
+// Word 2 holds the backing value instead of a speculative successor.
+// Bits 16..31 hold the current index and bits 32..63 the remaining count.
+pub const BACKED_VIEW_BIT: u8 = 15
+pub const BACKED_VIEW_TAG: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8) | (1u64 << BACKED_VIEW_BIT.to_u64())
+pub const ENTRY_VIEW_META: u64 = BACKED_VIEW_TAG | (2u64 << 32)
 
 pub const ENTRY_TAIL_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
     | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8) | (1u64 << 32)
@@ -110,10 +112,11 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64, z: u6
             first: a, more: b, meta: jolt.vm.value.JVal.nil()
         })
     }
-    if header == ENTRY_TAIL_META || header == ENTRY_VIEW_META {
-        let idx = if header == ENTRY_TAIL_META { 1u32 } else { 0u32 }
+    if header == ENTRY_TAIL_META || (header & 0xFFFF) == BACKED_VIEW_TAG {
+        let idx = if header == ENTRY_TAIL_META { 1u32 } else { (header >> 16).to_u16().to_u32() }
+        let end = idx + (header >> 32).to_u32()
         return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .VecSeq {
-            vec_val: b, idx, end: 2, rev: false, meta: jolt.vm.value.JVal.nil()
+            vec_val: b, idx, end, rev: false, meta: jolt.vm.value.JVal.nil()
         })
     }
     if header == LAZY_META {
