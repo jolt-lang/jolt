@@ -96,7 +96,7 @@ priv fn project(heap: jolt.vm.heap.Heap, plan: Plan, item: jolt.vm.value.JVal) -
     .Some(v)
 }
 
-priv fn valid_key(mut tag: jolt.vm.value.ValTag, k: jolt.vm.value.JVal) -> bool {
+pub fn valid_key(mut tag: jolt.vm.value.ValTag, k: jolt.vm.value.JVal) -> bool {
     if k.is_nil() { return true }
     if !(k.is_fixnum() || k.is_string() || k.is_keyword() || k.is_char() || k.is_bool()) { return false }
     let t = jolt.vm.value.val_tag(k)
@@ -157,6 +157,7 @@ pub fn try_sort_by(
     if cmp != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_COMPARE) || !coll.is_obj() { return miss }
     let u = coll.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return miss }
+    if !jolt.vm.ops.coll_meta(vm.heap, coll).is_nil() { return miss }
     let .Some(plan) = steps(vm, key_fn) else { return miss }
     let names = plan.len > 0 && plan.steps[plan.len - 1] is .Name
     let items = match vm.heap.objs[u].obj {

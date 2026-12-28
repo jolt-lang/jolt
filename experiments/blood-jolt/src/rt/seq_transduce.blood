@@ -382,21 +382,6 @@ pub fn record_to_entries(mut heap: jolt.vm.heap.Heap, env: jolt.vm.var_ns.VmEnv,
     move out
 }
 
-// Use the stable standard-library merge sort. Equal keys (including
-// different numeric representations) must keep their input order.
-priv fn sort_default(heap: jolt.vm.heap.Heap, mut items: Vec<jolt.vm.value.JVal>) {
-    items.sort_by { a, b =>
-        if a.is_fixnum() && b.is_fixnum() {
-            let x = a.as_fixnum()
-            let y = b.as_fixnum()
-            if x < y { .Less } else if x > y { .Greater } else { .Equal }
-        } else {
-            let cmp = jolt.vm.ops.compare_vals(heap, a, b).ok() ?? 0
-            if cmp < 0 { .Less } else if cmp > 0 { .Greater } else { .Equal }
-        }
-    }
-}
-
 // Pure materializer for non-lazy seqables (used by `clojure.string/join`,
 // `clojure.set/*`, `apply`, and internal helpers).
 pub fn seq_items_pure(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Vec<jolt.vm.value.JVal> {
@@ -1985,17 +1970,6 @@ pub fn dispatch_seq_host(
         if out.is_empty() { return .Some(.Ok(nil_v)) }
         return .Some(.Ok(jolt.vm.ops.list_from_slice(mut vm.heap, out)))
     }
-    if fn_name == "map-vec-swap" {
-        // Pure swap helper for sort: swap indices i, j in vector
-        if args.len() != 3 { return .Some(.Ok(nil_v)) }
-        let i = (jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? 0).to_u32()
-        let j = (jolt.vm.ops.as_i64_exact(vm.heap, args[2]) ?? 0).to_u32()
-        let vi = jolt.vm.ops.vec_nth(vm.heap, args[0], i).ok() ?? nil_v
-        let vj = jolt.vm.ops.vec_nth(vm.heap, args[0], j).ok() ?? nil_v
-        let v1 = jolt.vm.ops.vec_assoc(mut vm.heap, args[0], i, vj).ok() ?? args[0]
-        let v2 = jolt.vm.ops.vec_assoc(mut vm.heap, v1, j, vi).ok() ?? v1
-        return .Some(.Ok(v2))
-    }
     if fn_name == "vec-concat" {
         if args.len() != 2 { return .Some(.Ok(vm.heap.empty_vec_val)) }
         if is_vector_val(vm.heap, args[0]) && is_vector_val(vm.heap, args[1]) {
@@ -2021,12 +1995,15 @@ pub fn dispatch_seq_host(
             .None => .Some(.Ok(jolt.vm.value.JVal.not_found()))
         }
     }
-    if fn_name == "sort-default" {
-        if args.is_empty() { return .Some(.Ok(vm.heap.empty_list_val)) }
-        let items = seq_items_pure(vm.heap, args[0])
-        if items.is_empty() { return .Some(.Ok(vm.heap.empty_list_val)) }
-        sort_default(vm.heap, mut items)
-        return .Some(.Ok(jolt.vm.ops.list_from_slice(mut vm.heap, items)))
+    if fn_name == "sort-keys" && args.len() == 4 {
+        return .Some(.Ok(jolt.rt.sort.try_sort(mut vm, mut rt, args[0], args[1], args[2], args[3])))
+    }
+    if fn_name == "sort-result" && args.len() == 3 {
+        return .Some(.Ok(jolt.rt.sort.from_indices(mut vm, mut rt, args[0], args[1], args[2])))
+    }
+    if fn_name == "sort-bad-comparator" && args.len() == 1 {
+        let cls = jolt.rt.core_natives.val_class_name_for_err(vm, rt, args[0])
+        return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "class $cls cannot be cast to java.util.Comparator")))
     }
     if fn_name == "throw-arity" {
         let msg = if !args.is_empty() && args[0].is_string() {
@@ -4872,8 +4849,6 @@ priv fn build_folds_and_preds(
     reduce_vid: u32,
     h_vec_drop_last: u32,
     h_vec_take_last: u32,
-    h_sort_default: u32,
-    h_vec_swap: u32,
     h_is_reduced: u32
 ) {
     // Helper vars already registered
@@ -5585,110 +5560,9 @@ priv fn build_folds_and_preds(
     pb_mw.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
     let _ = bind_var(mut vm, "clojure.core", "merge-with", make_proto_closure(mut vm, pb_mw.finish(mut vm)))
 
-    // sort(coll) / sort(comp, coll) — handles Clojure boolean OR numeric comparators!
     let list_from_vec_hid = reg_st(mut vm, "list-from-vec")
     let vec_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "vec") ?? 0u32
-    let pb_sort = ProtoBuilder.new("sort", "clojure.core", 14u16)
-    pb_sort.add_arity(1u16, false)
-    pb_sort.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, vec_vid.to_u16())
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_CALL, 2u8, 1u8, 1u8)
-    pb_sort.emit_call_host(1u16, h_sort_default, 1u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_RETURN, 1u8, 0u8, 0u8)
-    // arity 2: r0=comp, r1=coll -> insertion sort on vec using comp(a, b)
-    pb_sort.add_arity(2u16, false)
-    pb_sort.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 2u8, vec_vid.to_u16())
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_CALL, 1u8, 2u8, 1u8) // r1 = vec
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_COUNT, 2u8, 1u8, 0u8) // r2 = n
-    pb_sort.emit_load_fixnum(3u8, 1i16) // r3 = i
-    let js_out = pb_sort.pc()
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_LT, 4u8, 3u8, 2u8)
-    let js_done = pb_sort.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 4u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 3u8, 0u8) // r4 = j = i
-    let js_in = pb_sort.pc()
-    pb_sort.emit_load_fixnum(5u8, 0i16)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_LT, 6u8, 5u8, 4u8) // j > 0?
-    let js_in_d = pb_sort.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_DEC, 5u8, 4u8, 0u8) // r5 = j - 1
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_NTH, 7u8, 1u8, 4u8) // a = vec[j]
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_NTH, 8u8, 1u8, 5u8) // b = vec[j-1]
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 0u8, 0u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_CALL, 6u8, 6u8, 2u8) // r6 = comp(vec[j], vec[j-1])
-    // True if (bool true) or (number < 0)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 9u8, 0u8, 0u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 10u8, 6u8, 9u8)
-    let js_do_swap = pb_sort.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 10u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 9u8, 0u8, 0u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 10u8, 6u8, 9u8)
-    let js_no_swap1 = pb_sort.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 10u8)
-    let js_no_swap2 = pb_sort.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 6u8)
-    pb_sort.emit_load_fixnum(9u8, 0i16)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_LT, 10u8, 6u8, 9u8)
-    let js_no_swap3 = pb_sort.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10u8)
-    pb_sort.patch_jump(js_do_swap, pb_sort.pc())
-    // Swap vec[j] and vec[j-1]
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 1u8, 0u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 4u8, 0u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 5u8, 0u8)
-    pb_sort.emit_call_host(6u16, h_vec_swap, 3u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_MOVE, 1u8, 6u8, 0u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_DEC, 4u8, 4u8, 0u8)
-    pb_sort.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, js_in)
-    pb_sort.patch_jump(js_no_swap1, pb_sort.pc())
-    pb_sort.patch_jump(js_no_swap2, pb_sort.pc())
-    pb_sort.patch_jump(js_no_swap3, pb_sort.pc())
-    pb_sort.patch_jump(js_in_d, pb_sort.pc())
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_INC, 3u8, 3u8, 0u8)
-    pb_sort.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, js_out)
-    pb_sort.patch_jump(js_done, pb_sort.pc())
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_sort.emit_call_host(2u16, list_from_vec_hid, 1u8)
-    pb_sort.emit_abc(jolt.vm.bytecode.OP_RETURN, 2u8, 0u8, 0u8)
-    let sort_vid = bind_var(mut vm, "clojure.core", "sort", make_proto_closure(mut vm, pb_sort.finish(mut vm)))
-
-    // sort-by(keyfn, coll) / sort-by(keyfn, comp, coll)
-    let compare_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "compare")
-    let pb_sb_cmp = ProtoBuilder.new("sort-by-cmp", "clojure.core", 8u16)
-    pb_sb_cmp.add_upval(true, 0u16) // keyfn
-    pb_sb_cmp.add_upval(true, 1u16) // comp
-    pb_sb_cmp.add_arity(2u16, false) // r0=x, r1=y
-    pb_sb_cmp.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
-    pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // kx
-    pb_sb_cmp.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
-    pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 2u8, 1u8) // ky
-    pb_sb_cmp.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 1u16)
-    pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 2u8)
-    let sb_cmp_pid = pb_sb_cmp.finish(mut vm)
-
-    let pb_sb = ProtoBuilder.new("sort-by", "clojure.core", 8u16)
-    pb_sb.add_arity(2u16, false) // r0=keyfn, r1=coll
-    pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 1u8, 0u8)
-    pb_sb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, compare_vid.to_u16())
-    pb_sb.add_arity(3u16, false) // r0=keyfn, r1=comp, r2=coll
-    // Only bypass the comparison loop if both collection functions are
-    // unchanged. The host probe also checks the comparator and key function.
-    let guards: Vec<u32> = []
-    for vid in [sort_vid, vec_vid] {
-        pb_sb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3, vid.to_u16())
-        pb_sb.emit_load_const(4, vm.env.vars[vid.to_u64()].root)
-        pb_sb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3, 3, 4)
-        guards.push(pb_sb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3))
-    }
-    for i in 0u8..3u8 { pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, i + 4, i, 0) }
-    pb_sb.emit_call_host(3, jolt.vm.eval.HFN_ST_TRY_SORT_BY, 3)
-    let generic = pb_sb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 3)
-    pb_sb.emit_abc(jolt.vm.bytecode.OP_RETURN, 3, 0, 0)
-    pb_sb.patch_jump(generic, pb_sb.pc())
-    for guard in guards { pb_sb.patch_jump(guard, pb_sb.pc()) }
-    pb_sb.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, sb_cmp_pid.to_u16())
-    pb_sb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, sort_vid.to_u16())
-    pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8)
-    pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
-    pb_sb.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 2u8)
-    let _ = bind_var(mut vm, "clojure.core", "sort-by", make_proto_closure(mut vm, pb_sb.finish(mut vm)))
+    jolt.rt.sort.install(mut vm, vec_vid)
 
     // take-last(n, coll)
     let pb_tl = ProtoBuilder.new("take-last", "clojure.core", 6u16)
@@ -10361,9 +10235,7 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     let h_rk_entries = reg_st(mut vm, "reduce-kv-entries")
     let h_vec_drop_last = reg_st(mut vm, "vec-slice-drop-last")
     let h_vec_take_last = reg_st(mut vm, "vec-slice-take-last")
-    let h_vec_swap = reg_st(mut vm, "map-vec-swap")
     let h_vec_concat = reg_st(mut vm, "vec-concat")
-    let h_sort_default = reg_st(mut vm, "sort-default")
 
     // Pure predicates & collection primitives bound in clojure.core
     let _ = bind_st(mut vm, "seqable?")
@@ -10464,7 +10336,7 @@ pub fn install_seq_transduce(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_nativ
     build_combinators(mut vm, apply_vid, vec_vid, seq_vid, h_vec_concat)
     build_folds_and_preds(
         mut vm, seq_vid, first_vid, next_vid, apply_vid, transduce_vid, into_vid,
-        reduce_vid, h_vec_drop_last, h_vec_take_last, h_sort_default, h_vec_swap, h_red_q
+        reduce_vid, h_vec_drop_last, h_vec_take_last, h_red_q
     )
     let map_lz_pid = build_lazy_and_xforms(
         mut vm, seq_vid, first_vid, next_vid, rest_vid, apply_vid, reduce_vid, into_vid, vec_vid,

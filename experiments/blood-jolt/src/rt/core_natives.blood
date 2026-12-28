@@ -12778,7 +12778,7 @@ pub fn register_core_host_fns(mut vm: jolt.vm.eval.Vm) {
         "make-eduction", "eduction-parts", "is-vector", "is-counted", "reduced?",
         "is-eduction", "vec-conj", "list-from-vec", "set-from-vec",
         "reduce-kv-entries", "vec-slice-drop-last", "vec-slice-take-last",
-        "map-vec-swap", "vec-concat", "sort-default",
+        "vec-concat", "sort-keys", "sort-result", "sort-bad-comparator",
         "proto-coll-reduce-fn", "proto-kv-reduce-fn",
         "sorted-map-make-cmp", "sorted-set-make-cmp", "sorted-comparator",
         "sorted-entries", "is-sorted-map", "sorted-seek", "drop-fast", "throw-iae", "pmap-ready", "pending-map"

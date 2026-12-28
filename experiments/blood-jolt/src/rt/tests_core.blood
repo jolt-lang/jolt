@@ -847,7 +847,10 @@ test "jolt_rt_core_sort_by_stable_projections_and_live_callbacks" {
            (= (sort-by key [[2 :b] [2 :c] [1 :a]]) [[1 :a] [2 :b] [2 :c]])
            (= (sort-by :k [{:k 1} {} {:k nil}]) [{} {:k nil} {:k 1}])
            (= (sort-by (comp name effect) [:z :b :a]) [:a :b :z])
-           (= @calls [:b :z :a :z :a :b])
+           (= @calls [:z :b :a])
+           (= (sort-by effect []) [])
+           (= (sort-by effect [:x]) [:x])
+           (= @calls [:z :b :a])
            (= (mapv :a (sort-by :a > v)) [4 2 2 1])
            (= (with-redefs [sort (fn [_ xs] xs)] (sort-by :a v)) v)
            (= (with-redefs [compare (fn [x y] (- y x))] (mapv :a (sort-by :a v))) [4 2 2 1])
@@ -857,6 +860,60 @@ test "jolt_rt_core_sort_by_stable_projections_and_live_callbacks" {
            (try (sort-by name [:x 7]) false (catch Exception _ true))))
     """
     assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
+test "jolt_rt_core_sort_key_order_stability_and_publication" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [xs (vec (range 65))
+          seen (atom [])
+          keyfn (fn [x] (swap! seen conj x) (mod x 3))
+          cmp (fn [a b] (if (= @seen xs) (compare b a) (throw (ex-info "too early" {}))))
+          sorted (vec (sort-by keyfn cmp xs))
+          ref (object-array [4 3 1 2])
+          prim (int-array [4 3 1 2])
+          fail (fn [x] (if (= x 1) (throw (ex-info "failed" {})) x))
+          m (with-meta [{:k 2} {:k 1}] {:tag :source})]
+      (and (= @seen xs)
+           (= sorted (vec (concat (range 2 65 3) (range 1 65 3) (range 0 65 3))))
+           (= sorted (vec (sort-by #(mod % 3) (fn [x y] (> x y)) xs)))
+           (= sorted (vec (sort-by #(mod % 3) > xs)))
+           (try (sort-by :k {} m) false (catch ClassCastException _ true))
+           (= (meta (sort-by :k m)) {:tag :source})
+           (= (meta (sort (with-meta [4 3 1 2] {:tag :source}))) {:tag :source})
+           (= (sort nil [3 2 1]) [1 2 3])
+           (try (sort-by fail ref) false (catch Exception _ true))
+           (= (vec ref) [4 3 1 2])
+           (try (sort (fn [a b] (throw (ex-info "failed" {}))) ref) false (catch Exception _ true))
+           (= (vec ref) [4 3 1 2])
+           (= (vec (sort prim)) [1 2 3 4]) (= (vec prim) [4 3 1 2])
+           (= (vec (sort ref)) [1 2 3 4]) (= (vec ref) [1 2 3 4])
+           (= (vec (sort-by - ref)) [4 3 2 1]) (= (vec ref) [4 3 2 1])))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
+test "jolt_rt_core_sort_key_and_comparator_continuations_keep_independent_prefixes" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [cc (jolt.scheme/proc "call/cc")
+          saved (atom nil)
+          seen (atom [])
+          keyfn (fn [x] (if (= x 2) (cc (fn [k] (reset! saved k) 2)) x))
+          v (vec (sort-by keyfn [1 2 3]))
+          _ (swap! seen conj v)
+          _ (when (< (count @seen) 3) (@saved (if (= 1 (count @seen)) 0 4)))
+          saved-cmp (atom nil)
+          answers (atom [])
+          cmp (fn [a b] (if (and (= a 1) (= b 2)) (cc (fn [k] (reset! saved-cmp k) true)) (< a b)))
+          w (vec (sort cmp [2 1 3]))
+          _ (swap! answers conj w)
+          _ (when (< (count @answers) 3) (@saved-cmp (= 2 (count @answers))))]
+      [@seen @answers])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[[[1 2 3] [2 1 3] [1 3 2]] [[1 2 3] [2 1 3] [1 2 3]]]")
 }
 
 test "jolt_rt_core_combinators_forward_captured_and_rest_arguments" {

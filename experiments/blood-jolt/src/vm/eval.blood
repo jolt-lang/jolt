@@ -226,7 +226,6 @@ pub const HFN_RT_ATOM_PARTS: u32 = 204
 pub const HFN_RT_ATOM_SET_VAL: u32 = 205
 pub const HFN_RT_ATOM_ALLOC: u32 = 206
 pub const HFN_ST_REDUCE_KV_ENTRIES: u32 = 207
-pub const HFN_ST_MAP_VEC_SWAP: u32 = 208
 pub const HFN_ST_SORTED_MAP: u32 = 209
 pub const HFN_ST_DROP_FAST: u32 = 210
 pub const HFN_CORE_ADD_PROMOTE: u32 = 211
@@ -971,7 +970,6 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_RT_ATOM_SET_VAL, "__rt/atom-set-val")
     reg_builtin_host(mut vm, HFN_RT_ATOM_ALLOC, "__rt/atom-alloc")
     reg_builtin_host(mut vm, HFN_ST_REDUCE_KV_ENTRIES, "__st/reduce-kv-entries")
-    reg_builtin_host(mut vm, HFN_ST_MAP_VEC_SWAP, "__st/map-vec-swap")
     reg_builtin_host(mut vm, HFN_ST_SORTED_MAP, "__st/sorted-map")
     reg_builtin_host(mut vm, HFN_ST_DROP_FAST, "__st/drop-fast")
     reg_builtin_host(mut vm, HFN_CORE_ADD_PROMOTE, "clojure.core/+'")
@@ -6421,16 +6419,6 @@ priv fn fast_eval_small(
                 }
                 _ => .None
             }
-        }
-        HFN_ST_MAP_VEC_SWAP => {
-            if argc != 3u64 { return .Some(.Ok(nil_v)) }
-            let i = (jolt.vm.ops.as_i64_exact(vm.heap, a1) ?? 0i64).to_u32()
-            let j = (jolt.vm.ops.as_i64_exact(vm.heap, a2) ?? 0i64).to_u32()
-            let vi = jolt.vm.ops.vec_nth(vm.heap, a0, i).ok() ?? nil_v
-            let vj = jolt.vm.ops.vec_nth(vm.heap, a0, j).ok() ?? nil_v
-            let v1 = jolt.vm.ops.vec_assoc(mut vm.heap, a0, i, vj).ok() ?? a0
-            let v2 = jolt.vm.ops.vec_assoc(mut vm.heap, v1, j, vi).ok() ?? v1
-            .Some(.Ok(v2))
         }
         HFN_ST_SORTED_MAP => {
             if argc % 2u64 != 0u64 {

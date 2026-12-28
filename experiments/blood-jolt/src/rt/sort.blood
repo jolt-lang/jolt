@@ -1,0 +1,283 @@
+namespace jolt.rt.sort
+
+// All user functions run from VM frames. Native code only orders built-in
+// keys and publishes a finished result, so a throw cannot half-sort an array.
+priv fn finish(
+    mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost,
+    source: jolt.vm.value.JVal, items: [jolt.vm.value.JVal]
+) -> jolt.vm.value.JVal {
+    if items.is_empty() { return vm.heap.empty_list_val }
+    if jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, source) is .Some((_, kind, payload))
+        && kind == jolt.rt.jvm_nio_util.JVM_KIND_OBJ_ARRAY {
+        let u = payload.to_u64()
+        if u < rt.jvm.obj_arrays.len() && rt.jvm.obj_arrays[u].len() == items.len() {
+            for i in 0..items.len() {
+                if vm.heap.arena_depth > 0 {
+                    jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(source.as_obj_id()), items[i])
+                }
+                rt.jvm.obj_arrays[u][i] = items[i]
+            }
+        }
+    }
+    let meta = jolt.vm.ops.coll_meta(vm.heap, source)
+    jolt.vm.ops.list_from_slice_with_meta(mut vm.heap, items, meta)
+}
+
+priv fn accept_key(mut tag: jolt.vm.value.ValTag, key: jolt.vm.value.JVal, id: u32) -> bool {
+    if id != jolt.vm.eval.HFN_CORE_COMPARE { return key.is_fixnum() }
+    jolt.vm.sort.valid_key(mut tag, key)
+}
+
+priv fn order(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal, desc: bool) -> std.Ordering {
+    let c = if a.is_fixnum() && b.is_fixnum() {
+        let x = a.as_fixnum()
+        let y = b.as_fixnum()
+        if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }
+    } else {
+        jolt.vm.ops.compare_vals(heap, a, b).ok() ?? 0
+    }
+    if c == 0 { .Equal } else if (c < 0) != desc { .Less } else { .Greater }
+}
+
+// A nil result requests the resumable merge loop. Never invoke a user
+// comparator from a host sort, or replace numeric predicates on mixed keys.
+pub fn try_sort(
+    mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost,
+    source: jolt.vm.value.JVal, values: jolt.vm.value.JVal,
+    keys: jolt.vm.value.JVal, cmp: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let n = jolt.vm.ops.vec_count(vm.heap, values)
+    if n < 2 {
+        let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, values)
+        return finish(mut vm, mut rt, source, items)
+    }
+    let miss = jolt.vm.value.JVal.nil()
+    if !cmp.is_host_fn() { return miss }
+    let id = cmp.as_host_fn_id()
+    if id != jolt.vm.eval.HFN_CORE_COMPARE && id != jolt.vm.eval.HFN_CORE_LT && id != jolt.vm.eval.HFN_CORE_GT { return miss }
+    let desc = id == jolt.vm.eval.HFN_CORE_GT
+    let items = jolt.rt.seq_transduce.seq_items_pure(vm.heap, values)
+    let plain = values == keys
+    let tag = jolt.vm.value.ValTag.Nil
+    if plain {
+        for key in items {
+            if !accept_key(mut tag, key, id) { return miss }
+        }
+        items.sort_by { a, b => order(vm.heap, a, b, desc) }
+    } else {
+        let sort_keys = jolt.rt.seq_transduce.seq_items_pure(vm.heap, keys)
+        if sort_keys.len() != items.len() { return miss }
+        let rows: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(items.len())
+        for i in 0..items.len() {
+            if !accept_key(mut tag, sort_keys[i], id) { return miss }
+            rows.push((sort_keys[i], items[i]))
+        }
+        rows.sort_by { a, b => order(vm.heap, a.0, b.0, desc) }
+        for i in 0..items.len() { items[i] = rows[i].1 }
+    }
+    finish(mut vm, mut rt, source, items)
+}
+
+pub fn from_indices(
+    mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHost,
+    source: jolt.vm.value.JVal, values: jolt.vm.value.JVal, indices: jolt.vm.value.JVal
+) -> jolt.vm.value.JVal {
+    let order = jolt.rt.seq_transduce.seq_items_pure(vm.heap, indices)
+    let items: Vec<jolt.vm.value.JVal> = Vec.with_capacity(order.len())
+    for i in order {
+        items.push(jolt.vm.ops.vec_nth(vm.heap, values, i.as_fixnum().to_u32()).ok() ?? jolt.vm.value.JVal.nil())
+    }
+    finish(mut vm, mut rt, source, items)
+}
+
+// Bottom-up stable merge of indices for user comparators. Each pass builds
+// an immutable vector so a continuation taken by a comparator retains its
+// own partially merged prefix. r1=cmp, r2=source, r3=values, r4=n, r5=keys.
+priv fn emit_merge(mut pb: jolt.rt.seq_transduce.ProtoBuilder, range_id: u32, finish_id: u32) {
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 4, 0)
+    pb.emit_call_host(6, range_id, 1) // order = (range n)
+    pb.emit_load_fixnum(7, 1) // width
+    pb.emit_load_fixnum(18, 0)
+    let pass = pb.pc()
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 19, 7, 4)
+    let done = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 19)
+    pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 8, 0, 0) // new order
+    pb.emit_load_fixnum(9, 0) // left cursor
+
+    let pair = pb.pc()
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 19, 9, 4)
+    let next_pass = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 19)
+    pb.emit_abc(jolt.vm.bytecode.OP_ADD, 11, 9, 7) // mid
+    pb.emit_abc(jolt.vm.bytecode.OP_ADD, 12, 11, 7) // end
+    for reg in [11u8, 12u8] {
+        pb.emit_abc(jolt.vm.bytecode.OP_LT, 19, 4, reg)
+        let in_bounds = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 19)
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, reg, 4, 0)
+        pb.patch_jump(in_bounds, pb.pc())
+    }
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 10, 11, 0) // right cursor
+    let merge = pb.pc()
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 19, 9, 11)
+    let left_done = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 19)
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 19, 10, 12)
+    let right_done = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 19)
+
+    // Prefer the left entry for ties. Numeric comparators return a negative
+    // value for "less than", predicates return true.
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 13, 6, 9)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 14, 6, 10)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 15, 1, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 16, 5, 14)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 17, 5, 13)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 15, 15, 2)
+    pb.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 16, 0, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 19, 15, 16)
+    let take_right = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 19)
+    let take_left = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 15)
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 19, 15, 18)
+    let negative = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 19)
+
+    pb.patch_jump(right_done, pb.pc())
+    pb.patch_jump(take_left, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 13, 6, 9)
+    pb.emit_abc(jolt.vm.bytecode.OP_CONJ, 8, 8, 13)
+    pb.emit_abc(jolt.vm.bytecode.OP_INC, 9, 9, 0)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0, merge)
+
+    pb.patch_jump(left_done, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 19, 10, 12)
+    let advance = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 19)
+    pb.patch_jump(take_right, pb.pc())
+    pb.patch_jump(negative, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 14, 6, 10)
+    pb.emit_abc(jolt.vm.bytecode.OP_CONJ, 8, 8, 14)
+    pb.emit_abc(jolt.vm.bytecode.OP_INC, 10, 10, 0)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0, merge)
+
+    pb.patch_jump(advance, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 9, 12, 0)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0, pair)
+    pb.patch_jump(next_pass, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6, 8, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_ADD, 7, 7, 7)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0, pass)
+    pb.patch_jump(done, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 8, 2, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 9, 3, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 10, 6, 0)
+    pb.emit_call_host(7, finish_id, 3)
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 7, 0, 0)
+}
+
+// r0=key function (if keyed), r1=comparator, r2=source. Collect all keys in
+// input order before the first comparison. Empty and singleton inputs do
+// not call either function.
+priv fn emit_sort(
+    mut pb: jolt.rt.seq_transduce.ProtoBuilder, keyed: bool, vec_vid: u32,
+    sort_id: u32, range_id: u32, finish_id: u32
+) {
+    pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3, vec_vid.to_u16())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 2, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 3, 3, 1)
+    pb.emit_abc(jolt.vm.bytecode.OP_COUNT, 4, 3, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 5, 3, 0)
+    if keyed {
+        pb.emit_load_fixnum(6, 1)
+        pb.emit_abc(jolt.vm.bytecode.OP_LT, 7, 6, 4)
+        let small = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 7)
+        pb.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 5, 0, 0)
+        pb.emit_load_fixnum(6, 0)
+        let project = pb.pc()
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 0, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_NTH, 8, 3, 6)
+        pb.emit_abc(jolt.vm.bytecode.OP_CALL, 7, 7, 1)
+        pb.emit_abc(jolt.vm.bytecode.OP_CONJ, 5, 5, 7)
+        pb.emit_abc(jolt.vm.bytecode.OP_INC, 6, 6, 0)
+        pb.emit_abc(jolt.vm.bytecode.OP_LT, 7, 6, 4)
+        pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 7, project)
+        pb.patch_jump(small, pb.pc())
+    }
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 7, 2, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 8, 3, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 9, 5, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 10, 1, 0)
+    pb.emit_call_host(6, sort_id, 4)
+    let custom = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 6)
+    pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 6, 0, 0)
+    pb.patch_jump(custom, pb.pc())
+    emit_merge(mut pb, range_id, finish_id)
+}
+
+pub fn install(mut vm: jolt.vm.eval.Vm, vec_vid: u32) {
+    let sort_id = jolt.vm.eval.register_host_fn(mut vm, "__st/sort-keys")
+    let finish_id = jolt.vm.eval.register_host_fn(mut vm, "__st/sort-result")
+    let range_id = jolt.vm.eval.register_host_fn(mut vm, "__st/range")
+    let bad_cmp_id = jolt.vm.eval.register_host_fn(mut vm, "__st/sort-bad-comparator")
+    let natural = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_COMPARE)
+    let pb = jolt.rt.seq_transduce.ProtoBuilder.new("sort", "clojure.core", 20)
+    pb.add_arity(1, false)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0)
+    pb.emit_load_const(1, natural)
+    let one = pb.emit_jump(jolt.vm.bytecode.OP_JUMP, 0)
+    pb.add_arity(2, false)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2, 1, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 1, 0, 0)
+    let explicit = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NOT_NIL, 1)
+    pb.emit_load_const(1, natural)
+    pb.patch_jump(one, pb.pc())
+    pb.patch_jump(explicit, pb.pc())
+    emit_sort(mut pb, false, vec_vid, sort_id, range_id, finish_id)
+    let sort_vid = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "sort",
+        jolt.rt.seq_transduce.make_proto_closure(mut vm, pb.finish(mut vm)))
+
+    // sort-by(keyfn, coll) / sort-by(keyfn, comp, coll)
+    let compare_vid = jolt.vm.var_ns.intern_var(mut vm.env, "clojure.core", "compare")
+    let pb_sb_cmp = jolt.rt.seq_transduce.ProtoBuilder.new("sort-by-cmp", "clojure.core", 8u16)
+    pb_sb_cmp.add_upval(true, 0u16) // keyfn
+    pb_sb_cmp.add_upval(true, 1u16) // comp
+    pb_sb_cmp.add_arity(2u16, false) // r0=x, r1=y
+    pb_sb_cmp.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
+    pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_CALL, 4u8, 2u8, 1u8) // kx
+    pb_sb_cmp.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 2u8, 0u16)
+    pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_CALL, 5u8, 2u8, 1u8) // ky
+    pb_sb_cmp.emit_abx(jolt.vm.bytecode.OP_GET_UPVAL, 3u8, 1u16)
+    pb_sb_cmp.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 3u8, 2u8)
+    let sb_cmp_pid = pb_sb_cmp.finish(mut vm)
+
+    let pb_sb = jolt.rt.seq_transduce.ProtoBuilder.new("sort-by", "clojure.core", 20u16)
+    pb_sb.add_arity(2u16, false) // r0=keyfn, r1=coll
+    pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 1u8, 0u8)
+    pb_sb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, compare_vid.to_u16())
+    pb_sb.add_arity(3u16, false) // r0=keyfn, r1=comp, r2=coll
+    // Respect a rebound sort Var. Only bypass vec when its root is intact.
+    pb_sb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3, sort_vid.to_u16())
+    pb_sb.emit_load_const(4, vm.env.vars[sort_vid.to_u64()].root)
+    pb_sb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3, 3, 4)
+    let rebound = pb_sb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3)
+    pb_sb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3, vec_vid.to_u16())
+    pb_sb.emit_load_const(4, vm.env.vars[vec_vid.to_u64()].root)
+    pb_sb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3, 3, 4)
+    let via_vec = pb_sb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3)
+    for i in 0u8..3u8 { pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, i + 4, i, 0) }
+    pb_sb.emit_call_host(3, jolt.vm.eval.HFN_ST_TRY_SORT_BY, 3)
+    let generic = pb_sb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 3)
+    pb_sb.emit_abc(jolt.vm.bytecode.OP_RETURN, 3, 0, 0)
+    pb_sb.patch_jump(generic, pb_sb.pc())
+    pb_sb.patch_jump(via_vec, pb_sb.pc())
+    pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 1, 0)
+    pb_sb.emit_call_host(3, jolt.vm.eval.HFN_ST_COLL_Q, 1)
+    let valid = pb_sb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3)
+    pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 1, 0)
+    pb_sb.emit_call_host(3, bad_cmp_id, 1)
+    pb_sb.patch_jump(valid, pb_sb.pc())
+    emit_sort(mut pb_sb, true, vec_vid, sort_id, range_id, finish_id)
+    pb_sb.patch_jump(rebound, pb_sb.pc())
+    pb_sb.emit_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 3u8, sb_cmp_pid.to_u16())
+    pb_sb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 4u8, sort_vid.to_u16())
+    pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 5u8, 3u8, 0u8)
+    pb_sb.emit_abc(jolt.vm.bytecode.OP_MOVE, 6u8, 2u8, 0u8)
+    pb_sb.emit_abc(jolt.vm.bytecode.OP_TAIL_CALL, 0u8, 4u8, 2u8)
+    let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "sort-by", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_sb.finish(mut vm)))
+}
