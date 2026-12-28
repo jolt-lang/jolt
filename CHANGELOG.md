@@ -50,6 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown where a class answers methods the inventory cannot list.
   The methods of 42 common classes, such as `File`, the boxed numbers, `Date`, `UUID`,
   `Pattern` and the `java.io` streams, are listed in full.
+- **`java.util.Collections/checkedList`** and the other eight `checked*` wrappers:
+  `checkedCollection`, `checkedQueue`, `checkedSet`, `checkedSortedSet`,
+  `checkedNavigableSet`, `checkedMap`, `checkedSortedMap` and `checkedNavigableMap`.
+  An element, key or value of the wrong class is refused with a ClassCastException
+  before anything is written, through sub-views, iterators and map entries too.
 
 ### Changed
 
@@ -80,6 +85,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An `AtomicLong` or `AtomicInteger` is a number: `nth`, `aget` and `subs` take one as
+  an index, and arithmetic, comparison, `=`, the casts and `Math` methods read its
+  value. They threw ClassCastException, and `number?` was false. Two atomics holding
+  the same value are still two keys of a map.
+- `take`, `drop`, `split-at`, `nthrest`, `nthnext` and `rand` take a `BigDecimal` or a
+  `Float` as the count.
+- `.remove` on a `Collections/synchronizedCollection` over a list removes the element
+  it is given. It took an integer for an index.
 - An indexed `nth` in a loop, or on a vector destructured by position, compiled its
   inline vector read twice, the second time where it could never succeed. Code with
   many such reads compiles faster (`malli.impl.util/-every-pred`: about half the time).

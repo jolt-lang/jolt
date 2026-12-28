@@ -125,6 +125,8 @@
                 (string-append "Character " (if (nan? x) "N" "I")
                                " is neither a decimal digit number, decimal point, nor \"e\" notation exponential mark.")))
     ((number? x) (jolt-bigdec-from-string (jolt-num->string x)))
+    ;; clojure.core/bigdec takes any other Number (an AtomicLong) as its long
+    ((jolt-num-slow? x) (make-jbigdec (jolt-cast-truncate-slow x) 0))
     ;; nil passes every instance? test in clojure.core/bigdec and dies in its
     ;; final Number cast: a NullPointerException
     ((jolt-nil? x)
@@ -524,21 +526,9 @@
                                               (string-append "Invalid input: " (number->string x))))
              (let ((bd (jolt-bigdec-from-string (jolt-num->string x))))
                (/ (jbigdec-unscaled bd) (expt 10 (jbigdec-scale bd))))))
-        ((or (number? x) (jolt-nil? x)) x)
+        ((or (jolt-number? x) (jolt-nil? x)) x)
         (else (jolt-num-cast-throw x))))
 (def-var! "clojure.core" "rationalize" jolt-rationalize)
-
-;; bigint / biginteger of a bigdec: BigDecimal.toBigInteger, the value truncated
-;; toward zero, so (bigint -2.5M) is -2. The native knows no bigdec, and its
-;; truncate refused one as "not a real number".
-(define %jbd-prev-bigint jolt-bigint)
-(set! jolt-bigint
-  (lambda (x)
-    (if (jbigdec? x)
-        (jbd->integer x)
-        (%jbd-prev-bigint x))))
-(def-var! "clojure.core" "bigint" jolt-bigint)
-(def-var! "clojure.core" "biginteger" jolt-bigint)
 
 ;; double/float of a bigdec is its flonum value.
 (register-num-arm! 'double-slow

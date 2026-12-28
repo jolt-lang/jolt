@@ -55,10 +55,14 @@
                        (jolt-invoke2 rf acc x)
                        acc)))))))
 (define (td-remove pred) (td-filter (lambda (x) (jolt-not (jolt-invoke1 pred x)))))
+;; The count a stateful take or drop steps down from: a Float, a BigDecimal or an
+;; AtomicLong by its value. One that is no number is refused at the first element,
+;; as the reference's (dec n) is.
+(define (td-count n) (if (jolt-num-slow? n) (jolt-need-num n) n))
 (define (td-take n)
   (jvm-class-named clojure.core$take$fn__5993
     (lambda (rf)
-      (let ((left n))
+      (let ((left (td-count n)))
         (jvm-class-named clojure.core$take$fn__5993$fn__5994
           (case-lambda
             (() (jolt-invoke rf))
@@ -73,7 +77,7 @@
 (define (td-drop n)
   (jvm-class-named clojure.core$drop$fn__6009
     (lambda (rf)
-      (let ((left n))
+      (let ((left (td-count n)))
         (jvm-class-named clojure.core$drop$fn__6009$fn__6010
           (case-lambda
             (() (jolt-invoke rf))

@@ -2161,13 +2161,12 @@
 (define (make-atomic init kind)
   (make-jhost (atomic-tag-for kind) (vector (box init) (make-mutex) kind)))
 (define (atomic-box self) (vector-ref (jhost-state self) 0))
-;; AtomicInteger and AtomicLong are Numbers, and print-method writes a Number as
-;; its str under pr and print alike: 5, not #object[...]. AtomicBoolean and
-;; AtomicReference are not, and keep the #object form.
-(register-pr-arm! (lambda (x) (and (jhost? x)
-                                   (let ((t (jhost-tag x)))
-                                     (or (string=? t "atomic-long") (string=? t "atomic-integer")))))
-                  (lambda (x) (jolt-num->string (unbox (atomic-box x)))))
+;; AtomicInteger and AtomicLong are Numbers (atomic-numbers.ss), and print-method
+;; writes a Number as its str under pr and print alike: 5, not #object[...].
+;; AtomicBoolean and AtomicReference are not, and keep the #object form.
+(define-jhost-tag-pred (atomic-number? t)
+  (or (string=? t "atomic-long") (string=? t "atomic-integer")))
+(register-pr-arm! atomic-number? (lambda (x) (jolt-num->string (unbox (atomic-box x)))))
 (define (atomic-lock self) (vector-ref (jhost-state self) 1))
 (define (atomic-kind self) (vector-ref (jhost-state self) 2))
 ;; Convert a modeled Java method argument at the signature boundary. Numeric

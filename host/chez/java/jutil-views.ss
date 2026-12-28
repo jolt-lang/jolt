@@ -166,6 +166,15 @@
     (and (string? c) (jch-isa? c "java.util.RandomAccess"))))
 (define (jx-list-family x) (if (or (pvec? x) (jx-random-access? x)) 'ralist 'list))
 
+;; Collection.remove(Object) on X through a view that is a Collection and no List:
+;; the element goes, even where X is itself a List, whose own one-argument remove
+;; takes an integer for an index.
+(define (jx-remove-object x o)
+  (if (memq (jutil-coll-kind x) '(list ralist))
+      (let ((i (jnum->exact (jx-call x "indexOf" (list o)))))
+        (and (fx>=? i 0) (begin (jx-call x "remove" (list (->num i))) #t)))
+      (jx-call x "remove" (list o))))
+
 ;; What a view hands back from METHOD, for the family it is: views of views are
 ;; wrapped the same way, iterators unmodifiably (an unmodifiable view) or not
 ;; at all (a synchronized one, whose iterators are the caller's to lock).
@@ -224,6 +233,8 @@
     (lambda (self . args)
       (let ((r (jolt-call-with-monitor (jxw-lock self) (lambda () (jx-call (jxw-inner self) name args)))))
         (jx-sync-result family name r (jxw-lock self))))))
+(define (jx-sync-remove-object self o)
+  (jolt-call-with-monitor (jxw-lock self) (lambda () (jx-remove-object (jxw-inner self) o))))
 
 ;; reads through the wrapped collection, for the jx arms and the registry
 (define (jxw-elems w) (jx-seq-list (jxw-inner w)))
@@ -255,6 +266,7 @@
         (jx-register! st kind jxw-sync-elems jxw-sync-count (and (or map? set?) jxw-sync-contains)
                       (and map? jxw-sync-get)))))
   jx-families)
+(register-host-methods! "jx-sync-coll" (list (cons "remove" jx-sync-remove-object)))
 ;; the unmodifiable entry set's toArray and forEach hand out wrapped entries too
 (register-host-methods! "jx-unmod-entryset"
   (list (cons "toArray" (case-lambda ((self) (cd-to-array (jxw-entry-elems self) '()))

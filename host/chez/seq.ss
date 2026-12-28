@@ -279,11 +279,11 @@
 ;; (dec n) while (pos? n), so a positive count is ceil(n) steps whatever its type:
 ;; (take 1.5 xs) is two elements, (take 1/2 xs) one. Answers a fixnum, or 'all for
 ;; a count no fixnum reaches (+inf.0, a bigint, 1e30) — the countdown never ends
-;; there, so a take takes everything. A count that is not a number is handed back
-;; unchanged, for the fixnum ops below to refuse as they always have.
+;; there, so a take takes everything. A Float, a BigDecimal or an AtomicLong counts
+;; by its value; a count that is not a number is jolt-need-num's cast failure.
 (define (take-drop-count n)
   (cond ((fixnum? n) (if (fx<=? n 0) 0 n))
-        ((not (real? n)) n)
+        ((not (real? n)) (take-drop-count (jolt-need-num n)))
         ((not (> n 0)) 0)                       ; zero, negative, NaN
         ((and (flonum? n) (infinite? n)) 'all)
         (else (let ((k (exact (ceiling n)))) (if (fixnum? k) k 'all)))))
@@ -1237,11 +1237,12 @@
 ;; Chez's tower (a BigDecimal) as its doubleValue, through the hook (double) uses
 ;; (converters.ss, extended by java/bigdec.ss): a host method's double or long
 ;; parameter receives the Number's doubleValue/longValue, so (Math/sqrt 4M) is
-;; 2.0. Anything else is still the ClassCastException.
+;; 2.0. An AtomicLong is the exact long it holds. Anything else is still the
+;; ClassCastException.
 (define (jolt-need-num x)
   (cond ((number? x) x)
         ((jfloat? x) (jfloat-fl x))
-        (else (jolt-double-slow x))))
+        (else (let ((n (jolt-num-unbox x))) (if (number? n) n (jolt-double-slow n))))))
 ;; A number as a JVM long: the truncating coercion the host-method arms
 ;; (records-dispatch.ss compareTo) and compile-eval.ss read through. Here, in
 ;; the shared tier, because those files are shared — it used to sit in
@@ -1450,6 +1451,8 @@
 ;; the inlined native ops, not these.
 ;; recognizer for slow-path numeric types; numeric shims extend it.
 (define (jolt-num-slow? x) #f)
+;; the number inside a boxed one (register-boxed-number-arms! below); X otherwise
+(define (jolt-num-unbox x) x)
 
 ;; The one sanctioned way for a numeric shim outside the core (java/bigdec.ss)
 ;; to extend these hooks — the core owns the hook storage and the op-name
@@ -1476,6 +1479,7 @@
     ((mod-slow)      (set! jolt-mod-slow      (extend jolt-mod-slow)))
     ((num-cmp-slow)  (set! jolt-num-cmp-slow  (extend jolt-num-cmp-slow)))
     ((num-slow?)     (set! jolt-num-slow?     (extend jolt-num-slow?)))
+    ((num-unbox)     (set! jolt-num-unbox     (extend jolt-num-unbox)))
     ((zero?)         (set! jolt-zero?         (extend jolt-zero?)))
     ((pos?)          (set! jolt-pos?          (extend jolt-pos?)))
     ((neg?)          (set! jolt-neg?          (extend jolt-neg?)))
@@ -1492,6 +1496,43 @@
     (else (error 'register-num-arm!
                  "unknown numeric extension point (an op is its jolt- var minus the prefix)"
                  op))))
+;; The arms of a number that is a box around another one: a Float around its
+;; double (float.ss), an AtomicLong around its long (java/atomic-numbers.ss). Each
+;; hook unboxes both sides, once each, and asks the full op again. What is not the
+;; same for every box -- casts, =, compare, hash -- its own file registers.
+;; A macro so BOXED? and UNBOX inline where they are a record's own.
+(define-syntax register-boxed-number-arms!
+  (syntax-rules ()
+    ((_ boxed? unbox)
+     (let ((binary! (lambda (op redo)
+                      (register-num-arm! op
+                        (lambda (prev)
+                          (lambda (a b)
+                            (if (or (boxed? a) (boxed? b)) (redo (unbox a) (unbox b)) (prev a b)))))))
+           (unary! (lambda (op)
+                     (register-num-arm! op (lambda (prev) (lambda (x) (prev (unbox x)))))))
+           (claim! (lambda (op)
+                     (register-num-arm! op (lambda (prev) (lambda (x) (or (boxed? x) (prev x))))))))
+       (claim! 'num-slow?)
+       (claim! 'number?)
+       (binary! 'add-slow jolt-add2)
+       (binary! 'sub-slow jolt-sub2)
+       (binary! 'mul-slow jolt-mul2)
+       (binary! 'div-slow jolt-div2-prim)   ; jolt-div2 checked the divisor first
+       (binary! 'quot-slow jolt-quot)
+       (binary! 'rem-slow jolt-rem)
+       (binary! 'mod-slow jolt-mod)
+       (binary! 'num-cmp-slow
+         (lambda (a b)
+           (if (and (number? a) (number? b)) (jolt-cmp3 a b) (jolt-num-cmp-slow a b))))
+       (binary! 'num-equiv-slow (lambda (a b) (jolt-num-equiv-slow a b)))
+       (for-each unary! '(num-unbox inc dec zero? pos? neg?))
+       (def-var! "clojure.core" "number?" jolt-number?)
+       (def-var! "clojure.core" "inc" jolt-inc)
+       (def-var! "clojure.core" "dec" jolt-dec)
+       (def-var! "clojure.core" "zero?" jolt-zero?)
+       (def-var! "clojure.core" "pos?" jolt-pos?)
+       (def-var! "clojure.core" "neg?" jolt-neg?)))))
 ;; (+ x)/(* x) return x but still type-check it. nil passes: the reference casts
 ;; the lone operand to Number, and null passes any cast.
 (define (jolt-num-check1 x)
@@ -3548,7 +3589,7 @@
 (define (idrop-count n)
   (if (range-long-arg? n)
       (if (> n 2147483647) (throw-jvm 'ArithmeticException "integer overflow") n)
-      (let ((d (ceiling (inexact n))))
+      (let ((d (ceiling (inexact (jolt-need-num n)))))
         (cond ((> d 9.223372036854775807e18)
                (throw-jvm 'java.lang.IllegalArgumentException
                           (string-append "Value out of range for long: " (jolt-str-render-one d))))

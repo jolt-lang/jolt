@@ -256,6 +256,9 @@
                            (string-append "For input string: \""
                                           (jolt-str-render-one x) "\"")))))
         ((number? x) (inexact->exact (truncate x)))
+        ;; a number outside the tower truncates toward zero, as
+        ;; BigDecimal.toBigInteger does: (bigint -2.5M) is -2
+        ((jolt-num-slow? x) (jolt-cast-truncate-slow x))
         ;; (BigInteger. x) is what clojure.core/bigint falls through to, and a
         ;; null is taken as the String it might be
         ((jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "val")))

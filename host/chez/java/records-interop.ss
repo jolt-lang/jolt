@@ -678,7 +678,7 @@
                         (else (throw-jvm 'IllegalArgumentException
                                          (string-append "Value out of range for long: "
                                                         (jolt-str-piece x)))))))))
-        ((or (number? x) (jfloat? x) (jbigdec? x)) (jolt-int-cast x))
+        ((or (number? x) (jolt-num-slow? x)) (jolt-int-cast x))
         (else (jolt-checkcast-fail x "java.lang.Number"))))
 (define (jolt-unbox-char x)
   (cond ((or (char? x) (jsurr? x)) x)
@@ -692,7 +692,7 @@
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null"))
         ((jfloat? x) (jolt-long-cast (jfloat-fl x)))
-        ((or (number? x) (jbigdec? x)) (jolt-long-cast x))
+        ((or (number? x) (jolt-num-slow? x)) (jolt-long-cast x))
         (else (jolt-checkcast-fail x "java.lang.Number"))))
 (define (jvm-wrap n bits)
   (let* ((m (bitwise-arithmetic-shift-left 1 bits))
@@ -700,14 +700,14 @@
     (if (>= u (bitwise-arithmetic-shift-right m 1)) (- u m) u)))
 ;; Number.intValue / longValue: an integer wraps, a double saturates (NaN is
 ;; 0), a Ratio truncates (intValue through its double, longValue through its
-;; BigInteger), a BigDecimal wraps its integer part.
+;; BigInteger), a BigDecimal wraps its integer part, an AtomicLong its long.
 (define (jvm-number-value x bits)
   (let ((d (cond ((flonum? x) x) ((jfloat? x) (jfloat-fl x)) (else #f))))
     (cond (d (cond ((nan? d) 0)
                    ((fl>= d (inexact (- (expt 2 (- bits 1)) 1))) (- (expt 2 (- bits 1)) 1))
                    ((fl<= d (inexact (- (expt 2 (- bits 1))))) (- (expt 2 (- bits 1))))
                    (else (exact (truncate d)))))
-          ((jbigdec? x) (jvm-wrap (jbd->integer x) bits))
+          ((jolt-num-slow? x) (jvm-wrap (jolt-cast-truncate-slow x) bits))
           ((and (exact? x) (not (integer? x)))
            (if (= bits 32) (jvm-number-value (inexact x) 32) (jvm-wrap (truncate x) bits)))
           (else (jvm-wrap x bits)))))
@@ -716,7 +716,7 @@
         ((jolt-nil? x)
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"Object.getClass()\" because \"arg\" is null"))
-        ((or (number? x) (jfloat? x) (jbigdec? x)) (jvm-number-value x bits))
+        ((or (number? x) (jolt-num-slow? x)) (jvm-number-value x bits))
         (else (throw-jvm 'IllegalArgumentException
                          (string-append "Unexpected param type, expected: " kind
                                         ", given: " (jolt-cast-class-label x))))))
@@ -932,7 +932,7 @@
   (cond ((flonum? x) x)
         ((jfloat? x) (jfloat-fl x))
         ((number? x) (exact->inexact x))
-        ((jbigdec? x) (jolt-double x))
+        ((jolt-num-slow? x) (jolt-double x))
         ((jolt-nil? x)
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null"))

@@ -4928,6 +4928,7 @@
 ;; collections, over the jx registry jutil-views.ss keeps.
 (lazy-load "host/chez/java/jutil-concurrent.ss")
 (lazy-load "host/chez/java/array-deque.ss")        ; java.util.ArrayDeque, a ring buffer
+(lazy-load "host/chez/java/jutil-checked.ss")      ; java.util.Collections.checked*
 (lazy-load "host/chez/java/hex-format.ss")         ; java.util.HexFormat
 
 ;; java.io byte/char streams (FileInputStream/…/ByteArrayOutputStream/Buffered*)
@@ -5072,6 +5073,7 @@
 (load "host/chez/java/math-context.ss")  ; MathContext + RoundingMode constants (shared with gambit)
 (load "host/chez/java/bigdec.ss")
 (load "host/chez/float.ss")                       ; java.lang.Float as a value (jfloat)
+(load "host/chez/java/atomic-numbers.ss")         ; AtomicInteger / AtomicLong as Numbers
 (load "host/chez/surrogates.ss")                  ; a UTF-16 surrogate unit as a Character (jsurr)
 (lazy-load "host/chez/json.ss")                   ; native JSON parser/generator (jolt.host/json-*)
 

@@ -17,39 +17,10 @@
 ;;   - class is java.lang.Float; float? is true, double? false.
 ;; Shared by the Chez and Gambit hosts.
 
-(define (jfloat-either? a b) (or (jfloat? a) (jfloat? b)))
-
 ;; --- numeric tower -----------------------------------------------------------
-;; Each slow hook sees a jfloat operand, unboxes both sides and asks the full
-;; op again, so the double then meets whatever the other side is (a bigdec
-;; included) by the ordinary rules.
-(register-num-arm! 'num-slow? (lambda (prev) (lambda (x) (or (jfloat? x) (prev x)))))
-(define (jfloat-num-arm op redo)
-  (register-num-arm! op
-    (lambda (prev)
-      (lambda (a b)
-        (if (jfloat-either? a b) (redo (jfloat-unbox a) (jfloat-unbox b)) (prev a b))))))
-(jfloat-num-arm 'add-slow jolt-add2)
-(jfloat-num-arm 'sub-slow jolt-sub2)
-(jfloat-num-arm 'mul-slow jolt-mul2)
-(jfloat-num-arm 'div-slow jolt-div2-prim)   ; jolt-div2 checked the divisor first
-(jfloat-num-arm 'quot-slow jolt-quot)
-(jfloat-num-arm 'rem-slow jolt-rem)
-(jfloat-num-arm 'mod-slow jolt-mod)
-(jfloat-num-arm 'num-cmp-slow
-  (lambda (a b)
-    (if (and (number? a) (number? b)) (jolt-cmp3 a b) (jolt-num-cmp-slow a b))))
-(jfloat-num-arm 'num-equiv-slow jolt-num-equiv-slow)
-(define (jfloat-unary-arm op)
-  (register-num-arm! op (lambda (prev) (lambda (x) (prev (jfloat-unbox x))))))
-(for-each jfloat-unary-arm '(inc dec zero? pos? neg?))
-(register-num-arm! 'number? (lambda (prev) (lambda (x) (or (jfloat? x) (prev x)))))
-(def-var! "clojure.core" "number?" jolt-number?)
-(def-var! "clojure.core" "inc" jolt-inc)
-(def-var! "clojure.core" "dec" jolt-dec)
-(def-var! "clojure.core" "zero?" jolt-zero?)
-(def-var! "clojure.core" "pos?" jolt-pos?)
-(def-var! "clojure.core" "neg?" jolt-neg?)
+;; Arithmetic, comparison, == and the sign tests unbox to the double, which then
+;; meets whatever the other side is (a bigdec included) by the ordinary rules.
+(register-boxed-number-arms! jfloat? jfloat-unbox)
 ;; (long (float 2.7)) is 2: RT.longCast takes a Float through its doubleValue,
 ;; so a NaN is 0 and the narrow cast range-checks what is left.
 (register-num-arm! 'cast-truncate-slow
@@ -63,6 +34,7 @@
           (prev x)))))
 
 ;; --- equality, ordering, hashing ---------------------------------------------
+(define (jfloat-either? a b) (or (jfloat? a) (jfloat? b)))
 (define (jfloat-floating? x) (or (flonum? x) (jfloat? x)))
 (register-eq-arm! jfloat-either?
   (lambda (a b)
