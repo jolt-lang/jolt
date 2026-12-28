@@ -329,10 +329,22 @@
     (format "%.1f / %.1f (**%.2fx**)" b c r)
     "—"))
 
+(defn reload-metrics [{:keys [label code reload]}]
+  (when (and reload (not (:error reload)))
+    (let [br (get-in reload [:runtimes "blood"])
+          cr (get-in reload [:runtimes "chez"])]
+      (for [[tier path] (concat [[:cold [:cold-ms]] [:warm-0 [:warm-noop-ms]]]
+                                (for [t (sort (keys (:tiers br)))]
+                                  [t [:tiers t :median-ms]]))
+            :let [b (get-in br path) c (get-in cr path)]]
+        {:label label :code code :metric (str "reload/" (name tier))
+         :blood b :chez c :ratio (ratio b c)}))))
+
 (defn render-markdown [opts rows]
   (let [sb (StringBuilder.)
         thr (:target-ratio opts)
         ok-rows (filter passed? rows)
+        reloads (mapcat reload-metrics ok-rows)
         bad-rows (remove passed? rows)]
     (.append sb (format "# Jolt Blood vs. Chez Profile Sweep (%s LOC, seed %s, %d runs, %d iters)\n\n"
                         (:lines opts) (:seed opts) (:runs opts) (:iters opts)))
@@ -363,14 +375,14 @@
                           (or (geomean (map #(get-in % [:ratios :pipe-iter]) ok-rows)) 0.0)
                           (or (geomean (map #(get-in % [:ratios :exec-iter]) ok-rows)) 0.0)
                           (or (geomean (map #(get-in % [:ratios :rss]) ok-rows)) 0.0))))
-    (let [gaps (sort-by (comp - :ratio)
-                        (for [r ok-rows
-                              [metric k] [["cold-load" :cold] ["warm-cache" :warm-cache]
-                                          ["workers/iter" :work-iter] ["pipelines/iter" :pipe-iter]
-                                          ["exec/iter" :exec-iter]]
-                              :let [rv (get-in r [:ratios k])]
-                              :when (and rv (> rv thr))]
-                          {:label (:label r) :code (:code r) :metric metric :ratio rv}))]
+    (let [metrics (for [r ok-rows
+                        [metric k] [["cold-load" :cold] ["warm-cache" :warm-cache]
+                                    ["workers/iter" :work-iter] ["pipelines/iter" :pipe-iter]
+                                    ["exec/iter" :exec-iter]]]
+                    {:label (:label r) :code (:code r) :metric metric :ratio (get-in r [:ratios k])})
+          gaps (->> (concat metrics reloads)
+                    (filter #(and (:ratio %) (> (:ratio %) thr)))
+                    (sort-by (comp - :ratio)))]
       (when (seq gaps)
         (.append sb (format "\n## Ranked Gaps (> %.2fx Chez)\n\n" thr))
         (doseq [{:keys [label code metric ratio]} (take 25 gaps)]
@@ -384,20 +396,11 @@
           (.append sb (format "- **BLOOD** `%s` (`%s`) [%s]: %s\n" label code (name (:stage blood)) (:error blood))))
         (when-not (:ok chez)
           (.append sb (format "- **CHEZ** `%s` (`%s`) [%s]: %s\n" label code (name (:stage chez)) (:error chez))))))
-    (when (some :reload rows)
-      (.append sb "\n## Incremental AOT-Cache Reload Tiers (Blood / Chez median ms)\n\n")
-      (.append sb "| Profile | Cold | Warm-0 | Leaf body | Mid body | Hub body | Macro edit |\n")
-      (.append sb "|---|---:|---:|---:|---:|---:|---:|\n")
-      (doseq [{:keys [label reload]} ok-rows :when reload]
-        (let [br (get-in reload [:runtimes "blood"])
-              cr (get-in reload [:runtimes "chez"])
-              cell (fn [t]
-                     (let [bm (get-in br [:tiers t :median-ms])
-                           cm (get-in cr [:tiers t :median-ms])]
-                       (if (and bm cm) (format "%.0f/%.0f (%.2fx)" bm cm (/ bm (max 0.1 cm))) "—")))]
-          (.append sb (format "| `%s` | %.0f/%.0f | %.0f/%.0f | %s | %s | %s | %s |\n"
-                              label (:cold-ms br) (:cold-ms cr) (:warm-noop-ms br) (:warm-noop-ms cr)
-                              (cell :leaf-body) (cell :mid-body) (cell :hub-body) (cell :macro-edit))))))
+    (when (seq reloads)
+      (.append sb "\n## Incremental AOT-cache reloads\n\n")
+      (.append sb "| Profile | Measurement | Blood / Chez (ms) |\n|---|---|---:|\n")
+      (doseq [{:keys [label metric blood chez ratio]} reloads]
+        (.append sb (format "| `%s` | `%s` | %s |\n" label metric (fmt-pair blood chez ratio)))))
     (str sb)))
 
 (defn -main [args]

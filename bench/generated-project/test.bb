@@ -154,6 +154,17 @@
                   {:exit-before-ready 1 :error "Unknown namespace"}
                   {:error "EOF while reading the measurement response"}]]
     (assert! (not (reload/expected-reader-error? result)) "unexpected watch failure"))
+  (let [runtime {:cold-ms 8.0 :warm-noop-ms 3.0 :tiers {:leaf-comment {:median-ms 1.0}
+                                                      :leaf-new-defn {:median-ms 2.0}
+                                                      :multi-file {:median-ms 4.0}}}
+        both {:ok true :cold-rss-mb 1.0}
+        row {:label "edits" :code "R3" :loc 100 :blood both :chez both
+             :reload {:runtimes {"blood" (assoc-in runtime [:tiers :multi-file :median-ms] 6.0)
+                                 "chez" runtime}}}
+        md (sweep/render-markdown (sweep/parse-args []) [row])]
+    (doseq [tier ["cold" "warm-0" "leaf-comment" "leaf-new-defn" "multi-file"]]
+      (assert! (str/includes? md (str "`reload/" tier "`")) (str "missing reload tier " tier)))
+    (assert! (str/includes? md "**1.50x** `edits` (`R3`) — reload/multi-file") "unranked reload gap"))
   (let [path (str (fs/path dir "summary.edn"))
         runtime {:tiers {:leaf-body {:count 1}} :errors []}
         summary {:runtimes {"blood" runtime "chez" runtime}}

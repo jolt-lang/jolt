@@ -124,7 +124,7 @@ reference result for a given pipeline configuration.
 - **Worker graph execution (`workers/iter`):** in-process `System/nanoTime` per iteration over the generated worker namespaces alone (isolating the hunt-code profile's own ops from `workload.pipelines`).
 - **Standalone pipelines (`pipelines/iter`):** in-process `System/nanoTime` per iteration of `workload.pipelines/run`.
 - **Total warm execution (`exec/iter`):** in-process `System/nanoTime` per iteration over all workers + `workload.pipelines` after warmup and explicit GC.
-- **Incremental reload tiers (`--reload` / `reload-bench.bb`):** cold, warm-0, leaf, mid, hub, and macro edits against a warm `JOLT_AOT_CACHE=1` snapshot, plus `--watch-stream` semantic edit verification with per-step oracle checksums.
+- **Incremental reload tiers (`--reload` / `reload-bench.bb`):** The sweep reports cold startup, warm-0, and every edit tier in the plan. These can include leaf comments, body changes, new definitions, mid-level and hub edits, macro edits, and multi-file changes against a warm `JOLT_AOT_CACHE=1` snapshot. Reload ratios count toward the ranked gaps. The separate `--watch-stream` mode verifies per-step oracle checksums.
 
 ## Environment variables
 
