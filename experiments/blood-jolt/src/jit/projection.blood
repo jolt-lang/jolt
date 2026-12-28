@@ -44,8 +44,10 @@ priv fn has_entry(plan: jolt.jit.plan.JitPlan, first: u32, last: u32) -> bool {
             | .JumpIfEq { target_pc, .. } | .JumpIfLt { target_pc, .. } => {
                 if target_pc > first && target_pc <= last { return true }
             }
-            // single_reads already excludes switches and other forms of
-            // control transfer with implicit register uses.
+            .Recur { target_pc, .. } => {
+                if target_pc > first && target_pc <= last { return true }
+            }
+            .Switch { .. } | .SwitchSlow { .. } => return true
             _ => ()
         }
     }
@@ -62,7 +64,7 @@ priv fn collect_count(
     let first = plan.insns[start]
     let last = plan.insns[start + 1]
     let .Call { ret_reg: tmp, fn_reg: producer, argc } = first.op else { return }
-    if argc != 2 && argc != 3 { return }
+    if argc < 1 || argc > 3 { return }
     // Two calls plus the five-instruction counted? path. For a tail
     // call use the caller's adjacent return as the callee's final step.
     let (dst, consumer, cost): (u16, u16, u64) = match last.op {
@@ -99,10 +101,13 @@ pub fn collect(plan: jolt.jit.plan.JitPlan, resumes: [(u32, u64)]) -> Vec<Projec
     let out: Vec<Projection> = []
     if !plan.may_call && !plan.may_allocate { return move out }
     let single = jolt.jit.temps.single_reads(plan)
-    if single == 0 { return move out }
+    if plan.max_regs > 64 || !plan.handler_pcs.is_empty() { return move out }
     for start in 0..plan.insns.len() {
         let first = plan.insns[start]
         if first.op is .Call { .. } { collect_count(mut out, plan, resumes, start, single) }
+        // Adjacent counts can also prove the producer dead locally.
+        // A different branch containing closures may defeat single_reads.
+        if single == 0 { continue }
         let i = start
         let current = match first.op {
             .MakeMap { dst, cnt, .. } if cnt.to_u64() <= jolt.vm.heap.ARRAY_MAP_THRESHOLD => {
@@ -210,8 +215,8 @@ priv fn read_literal_map(
 }
 
 // Recognize the live closure's actual counted? branch, independent of
-// namespace, aliases or the current root of the count Var. For nil, lists
-// and vectors that predicate is always true.
+// namespace, aliases or the current root of the count Var. For nil, lists,
+// strings and vectors that predicate is always true.
 priv fn counts_collections(vm: jolt.vm.eval.Vm, word: u64) -> bool {
     let f = jolt.vm.value.JVal { word }
     if !f.is_obj() { return false }
@@ -238,6 +243,24 @@ priv fn count_call(
     if !f.is_host_fn() || !counts_collections(vm, regs[consumer]) { return .None }
     let hid = f.as_host_fn_id().to_u64()
     if hid >= vm.host_fns.len() { return .None }
+    if argc == 1 {
+        if hid != jolt.vm.eval.HFN_CORE_NAME.to_u64() { return .None }
+        // Count code points in the unqualified spelling without copying
+        // the name or allocating an intermediate VM string.
+        let x = jolt.vm.value.JVal { word: regs[producer + 1] }
+        let n = if x.is_string() {
+            jolt.vm.intern.codepoint_len(vm.heap.intern.strings, x.as_string_id())
+        } else if x.is_keyword() {
+            let k = x.as_keyword_id().to_u64()
+            if k >= vm.heap.intern.keywords.entries.len() { return .None }
+            jolt.vm.intern.hash_codepoints_len(vm.heap.intern.keywords.entries[k].name)
+        } else {
+            let .Some(s) = jolt.vm.ops.is_symbol_obj(vm.heap, x) else { return .None }
+            if s.to_u64() >= vm.heap.intern.sym_spellings.entries.len() { return .None }
+            jolt.vm.intern.hash_codepoints_len(vm.heap.intern.sym_spellings.entries[s.to_u64()].name)
+        }
+        return .Some(jolt.vm.value.JVal.fixnum(n.to_i64()).word)
+    }
     let split = match vm.host_fns[hid].name {
         "clojure.core/re-seq" if argc == 2 => false
         "clojure.string/split" => true

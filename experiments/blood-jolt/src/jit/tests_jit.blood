@@ -9327,6 +9327,48 @@ test "jolt_jit_sparkplug_atom_allocator_forwards_with_exact_step_budget" {
     }
 }
 
+test "jolt_jit_sparkplug_name_count_projects_only_a_dead_temporary" {
+    let vm = jolt.vm.eval.Vm.new()
+    let code: Vec<u32> = [
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_MOVE, 2, 0, 0),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL_HOST, 1, jolt.vm.eval.HFN_ST_IS_COUNTED.to_u8(), 1),
+        jolt.vm.bytecode.enc_asbx(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 1, 2),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_COUNT, 0, 0, 0),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0, 0, 0),
+        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+    ]
+    let .Ok(fid) = jolt.vm.eval.register_proto(mut vm, make_proto("count", 1, 3, code, [])) else { assert false; return }
+    let count = jolt.vm.heap.alloc_obj(mut vm.heap, .Closure { proto_id: fid, upvalues: [], meta: jolt.vm.value.JVal.nil() })
+    let name = jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_NAME)
+    let key = jolt.vm.heap.intern_keyword(mut vm.heap, .Some("ns"), "é文")
+    let sym = jolt.vm.heap.alloc_symbol(mut vm.heap, .Some("n"), "aλ")
+    let text = jolt.vm.heap.alloc_string(mut vm.heap, "ab")
+    let cache = jolt.rt.regex.CountCache.new()
+    for live in [false, true] {
+        let proto = make_proto("project", 4, 5, [
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 1, 2, 1),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 4, 0, 1),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, if live { 1u8 } else { 4u8 }, 0, 0),
+            // An unrelated closure makes global single-use analysis conservative.
+            jolt.vm.bytecode.enc_abx(jolt.vm.bytecode.OP_MAKE_CLOSURE, 1, fid.to_u16()),
+            jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+        ], [])
+        let .Ok(plan) = jolt.jit.plan.build_sparkplug_plan(proto) else { assert false; return }
+        let ps = jolt.jit.projection.collect(plan, [(2u32, 1u64)])
+        if live { assert ps.is_empty(); continue }
+        assert ps.len() == 1 && ps[0].cost == 7
+        for x in [key, sym, text] {
+            let regs = [count.word, 0u64, name.word, x.word, 0u64]
+            assert jolt.jit.projection.evaluate(ps[0], vm, regs, 0, mut cache) == .Some(jolt.vm.value.JVal.fixnum(2).word)
+        }
+        for regs in [[count.word, 0u64, name.word, jolt.vm.value.JVal.nil().word, 0u64],
+                     [count.word, 0u64, count.word, key.word, 0u64],
+                     [name.word, 0u64, name.word, key.word, 0u64]] {
+            assert jolt.jit.projection.evaluate(ps[0], vm, regs, 0, mut cache) == .None
+        }
+    }
+}
+
 test "jolt_jit_sparkplug_regex_projection_proves_dead_across_both_branch_arms" {
     // The two calls pass their intermediate in r1. Reusing r1 for a
     // different value is safe only if every path kills its old value.

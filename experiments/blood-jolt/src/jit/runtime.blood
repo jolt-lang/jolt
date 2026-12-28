@@ -13088,11 +13088,12 @@ priv fn sparkplug_run_seeded_burst(
                 || h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_CLOSURE)
                 && try_local_state(mut engine, vm, slot, cur_fp_idx, cur_local_base, yield_pc, rem_steps) { continue }
             let may_project = h_op.to_u16() == jolt.jit.compiler_arm64.HLP_MAKE_MAP
-            if h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && ((h_op >> 48) == 2 || (h_op >> 48) == 3) {
+            if h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && (h_op >> 48) >= 1 && (h_op >> 48) <= 3 {
                 let f = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + (h_op >> 32).to_u16().to_u64()] }
                 if f.is_host_fn() {
                     let hid = f.as_host_fn_id()
-                    may_project = hid == jolt.vm.eval.HFN_CORE_WITH_META || hid == engine.re_seq_hid || hid == engine.str_split_hid
+                    may_project = hid == jolt.vm.eval.HFN_CORE_NAME || hid == jolt.vm.eval.HFN_CORE_WITH_META
+                        || hid == engine.re_seq_hid || hid == engine.str_split_hid
                 }
             }
             if may_project && try_project(mut engine, vm, cur_fp_idx, cur_local_base, yield_pc, rem_steps) { continue }
