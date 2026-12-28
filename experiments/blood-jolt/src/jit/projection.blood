@@ -1,0 +1,81 @@
+namespace jolt.jit.projection
+
+// Scalar replacement for projections of immutable temporary values. The
+// producer and consumer must be adjacent, with no other entry to the region
+// and no other read of the temporary. On a failed guard neither has run.
+pub struct Projection {
+    pub pc: u32
+    pub resume_addr: u64
+    pub cost: u64
+    pub dst: u16
+    producer: u16
+    consumer: u16
+}
+
+priv fn has_entry(plan: jolt.jit.plan.JitPlan, first: u32, last: u32) -> bool {
+    for pc in plan.arity_entry_pcs {
+        if pc > first && pc <= last { return true }
+    }
+    for insn in plan.insns {
+        match insn.op {
+            .Jump { target_pc, .. } | .JumpIfTruthy { target_pc, .. } | .JumpIfFalsy { target_pc, .. }
+            | .JumpIfNil { target_pc, .. } | .JumpIfNotNil { target_pc, .. }
+            | .JumpIfEq { target_pc, .. } | .JumpIfLt { target_pc, .. } => {
+                if target_pc > first && target_pc <= last { return true }
+            }
+            // single_reads already excludes switches and other forms of
+            // control transfer with implicit register uses.
+            _ => ()
+        }
+    }
+    false
+}
+
+pub fn collect(plan: jolt.jit.plan.JitPlan, resumes: [(u32, u64)]) -> Vec<Projection> {
+    let out: Vec<Projection> = []
+    if !plan.may_call { return move out }
+    let single = jolt.jit.temps.single_reads(plan)
+    if single == 0 { return move out }
+    for i in 1..plan.insns.len() {
+        let first = plan.insns[i - 1]
+        let last = plan.insns[i]
+        let .Call { ret_reg: tmp, fn_reg: producer, argc: 2 } = first.op else { continue }
+        let .Call { ret_reg: dst, fn_reg: consumer, argc: 1 } = last.op else { continue }
+        if consumer + 1 != tmp || (single & (1u64 << tmp.to_u64())) == 0 { continue }
+        if has_entry(plan, first.pc, last.pc) { continue }
+        for entry in resumes {
+            if entry.0 == last.pc + last.word_len {
+                out.push(Projection { pc: first.pc, resume_addr: entry.1, cost: 2, dst, producer, consumer })
+                break
+            }
+        }
+    }
+    move out
+}
+
+// These built-ins implement with-meta by copying an immutable value and
+// setting its metadata field. User-defined types, Vars, atoms and errors
+// keep their normal semantics via the full host dispatch.
+priv fn copies_metadata(heap: jolt.vm.heap.Heap, x: jolt.vm.value.JVal) -> bool {
+    if !x.is_obj() { return false }
+    let u = x.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive { return false }
+    match heap.objs[u].obj {
+        .Symbol { .. } | .EmptyList { .. } | .List { .. } | .Cons { .. }
+        | .Vector { .. } | .SubVec { .. } | .ArrayMap { .. } | .HashMap { .. }
+        | .SortedMap { .. } | .HashSet { .. } | .SortedSet { .. } | .BTreeSeq { .. }
+        | .VecSeq { .. } | .Queue { .. } | .LazySeq { .. } | .LongRange { .. }
+        | .Range { .. } | .ChunkedSeq { .. } | .Closure { .. } | .RecordInstance { .. } => true
+        _ => false
+    }
+}
+
+pub fn evaluate(proj: Projection, vm: jolt.vm.eval.Vm, regs: [u64], base: u64) -> Option<u64> {
+    let producer = base + proj.producer.to_u64()
+    let consumer = base + proj.consumer.to_u64()
+    if regs[producer] != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_WITH_META).word
+        || regs[consumer] != jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_META).word
+        || !copies_metadata(vm.heap, jolt.vm.value.JVal { word: regs[producer + 1] })
+    { return .None }
+    .Some(regs[producer + 2])
+}

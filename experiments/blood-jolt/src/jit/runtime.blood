@@ -82,6 +82,7 @@ pub struct SparkplugProto {
     // (pc, resume_addr)
     pub resume_entries: Vec<(u32, u64)>
     pub integer_chains: Vec<jolt.jit.wide_int.Chain>
+    pub projections: Vec<jolt.jit.projection.Projection>
     pub proto_wrapper: jolt.jit.plan.ProtoWrapperInfo
 }
 
@@ -6686,6 +6687,7 @@ pub fn jit_compile_sparkplug_proto_with_ics(
         code_bytes
         fresh_arity_entries: move fresh_abs
         integer_chains: jolt.jit.wide_int.collect(plan, resume_abs)
+        projections: jolt.jit.projection.collect(plan, resume_abs)
         resume_entries: move resume_abs
         proto_wrapper: plan_proto_wrapper
     }
@@ -12409,6 +12411,29 @@ priv fn try_sp_single_fiber_continue(
     2u8
 }
 
+// The native helper exit has charged the prefix. Only advance the PC
+// after checking both live callees, the receiver, and the full step budget.
+priv fn try_project(
+    mut engine: JitEngine, vm: jolt.vm.eval.Vm, fp_idx: u64, base: u64, pc: u32, remaining: u64
+) -> bool {
+    let pid = engine.burst_frames[fp_idx + NF_PROTO_FLAGS].to_u32().to_u64()
+    if !engine.immutable_protos || pid >= engine.sparkplug_proto_idx.len() { return false }
+    let idx = engine.sparkplug_proto_idx[pid]
+    if idx == jolt.vm.value.NO_ID { return false }
+    let sp = engine.sparkplug_protos[idx.to_u64()]
+    if sp.projections.is_empty() || sp.invalidated || !engine.pool.is_chunk_active(sp.chunk_id) { return false }
+    if vm.gc_inhibit == 0 && (vm.gc_requested || jolt.vm.heap.should_gc(vm.heap)) { return false }
+    for proj in sp.projections {
+        if proj.pc != pc || remaining <= proj.cost { continue }
+        let .Some(word) = jolt.jit.projection.evaluate(proj, vm, engine.burst_regs, base) else { return false }
+        engine.burst_regs[base + proj.dst.to_u64()] = word
+        engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = remaining - proj.cost
+        engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = proj.resume_addr
+        return true
+    }
+    false
+}
+
 // Both native backends save the original PC and charge the block prefix
 // on a type guard. Publish the result and charge the suffix only after all
 // its guards succeed. The resume address is a leader with a budget check.
@@ -12545,6 +12570,10 @@ priv fn sparkplug_run_seeded_burst(
             let cur_regs_ptr = engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR]
             let cur_local_base = (cur_regs_ptr - engine.burst_regs_addr) >> 3u64
             let cur_fp_idx = (cur_fp - frame_base_ptr) >> 3u64
+            if h_op.to_u16() == jolt.jit.compiler_arm64.HLP_CALL && (h_op >> 48) == 2
+                && engine.burst_regs[cur_local_base + (h_op >> 32).to_u16().to_u64()] == jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_CORE_WITH_META).word
+                && try_project(mut engine, vm, cur_fp_idx, cur_local_base, yield_pc, rem_steps)
+            { continue }
             let fast_rc = fast_sparkplug_leaf_helper(mut engine, mut vm, slot, cur_local_base, cur_fp_idx, h_op, h_arg)
             if fast_rc != 0u8 {
                 if (fast_rc & 2u8) != 0 {

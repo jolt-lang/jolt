@@ -8635,3 +8635,43 @@ test "jolt_jit_sparkplug_atom_allocator_forwards_with_exact_step_budget" {
         }
     }
 }
+
+test "jolt_jit_sparkplug_metadata_projection_guards_calls_and_escaping_values" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            let arch = jolt.jit.host.detect_target().arch
+            if !(arch is .Arm64 || arch is .X86_64) { return }
+            for mode in 0..5u64 {
+                let vm = jolt.vm.eval.Vm.new()
+                // r0 consumes the result of r2(r3, r4). Both function values
+                // can change between invocations of the same compiled body.
+                let meta = jolt.vm.value.JVal.host_fn_id(if mode == 1 { jolt.vm.eval.HFN_ST_IS_VECTOR } else { jolt.vm.eval.HFN_CORE_META })
+                let with_meta = jolt.vm.value.JVal.host_fn_id(if mode == 2 { jolt.vm.eval.HFN_CORE_EQ } else { jolt.vm.eval.HFN_CORE_WITH_META })
+                let v = vm.heap.empty_vec_val
+                let m = vm.heap.empty_map_val
+                let proto = make_proto("project", 5, 6, [
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 1, 2, 2),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 5, 0, 1),
+                    jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, if mode == 3 { 1u8 } else { 5u8 }, 0, 0)
+                ], [])
+                proto.call_count = 5
+                let pid = jolt.vm.eval.register_proto(mut vm, proto).ok() ?? 0u32
+                let budget = if mode == 4 { 1u64 } else { 1000u64 }
+                let (res, steps, _, yields) = run_sparkplug_test_vm(mut vm, pid, [meta, jolt.vm.value.JVal.nil(), with_meta, v, m], budget, 1)
+                let .Ok(value) = res else { assert false; return }
+                if mode == 1 {
+                    assert value.word == jolt.vm.value.JVal.true_val().word
+                } else if mode == 2 {
+                    assert value.is_nil()
+                } else if mode == 3 {
+                    assert value.word != v.word
+                    assert jolt.vm.ops.coll_meta(vm.heap, value).word == m.word
+                } else {
+                    assert value.word == m.word
+                }
+                assert steps == 3
+                if mode == 0 { assert yields == 1 }
+            }
+        }
+    }
+}

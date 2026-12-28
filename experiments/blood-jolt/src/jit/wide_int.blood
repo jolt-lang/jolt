@@ -37,43 +37,6 @@ pub struct Chain {
     steps: Vec<Step>
 }
 
-// Only elide writes when the destination has exactly one read in the
-// entire function. Restrict the pass to small frames and reject implicit
-// register uses (e.g. closure capture) we cannot account for. Handlers
-// and continuation capture can also expose a frame outside the normal CFG.
-priv fn single_reads(plan: jolt.jit.plan.JitPlan) -> u64 {
-    if plan.max_regs > 64 || !plan.handler_pcs.is_empty() { return 0 }
-    let seen: u64 = 0
-    let repeated: u64 = 0
-    for insn in plan.insns {
-        let used = match insn.op {
-            .Nop | .LoadNil { .. } | .LoadTrue { .. } | .LoadFalse { .. }
-            | .LoadFixnum { .. } | .LoadConst { .. } | .GetVarRaw { .. }
-            | .GetVarIcRaw { .. } | .GetUpval { .. } | .Jump { .. } => 0u64
-            .Move { src, .. } | .Inc { src, .. } | .Dec { src, .. } | .Neg { src, .. }
-            | .BitNot { src, .. } | .Return { src } => 1u64 << src.to_u64()
-            .JumpIfTruthy { cond, .. } | .JumpIfFalsy { cond, .. }
-            | .JumpIfNil { cond, .. } | .JumpIfNotNil { cond, .. } => 1u64 << cond.to_u64()
-            .Add { lhs, rhs, .. } | .Sub { lhs, rhs, .. } | .Mul { lhs, rhs, .. }
-            | .Quot { lhs, rhs, .. } | .Rem { lhs, rhs, .. } | .Mod { lhs, rhs, .. }
-            | .Lt { lhs, rhs, .. } | .Le { lhs, rhs, .. } | .Gt { lhs, rhs, .. }
-            | .Ge { lhs, rhs, .. } | .Eq { lhs, rhs, .. } | .NumEq { lhs, rhs, .. }
-            | .Identical { lhs, rhs, .. } | .JumpIfLt { lhs, rhs, .. } | .JumpIfEq { lhs, rhs, .. } => {
-                if lhs == rhs { repeated |= 1u64 << lhs.to_u64() }
-                (1u64 << lhs.to_u64()) | (1u64 << rhs.to_u64())
-            }
-            .Call { fn_reg, argc, .. } | .TailCall { fn_reg, argc } => {
-                if argc >= 63 { return 0 }
-                ((1u64 << (argc.to_u64() + 1)) - 1) << fn_reg.to_u64()
-            }
-            _ => return 0
-        }
-        repeated |= seen & used
-        seen |= used
-    }
-    seen & ~repeated
-}
-
 priv fn arithmetic(op: jolt.jit.plan.PlanOp) -> Option<(u16, u16, Step)> {
     match op {
         .Add { dst, lhs, rhs } => .Some((dst, lhs, Step { op: .Add, rhs: .Reg(rhs) }))
@@ -91,7 +54,7 @@ priv fn arithmetic(op: jolt.jit.plan.PlanOp) -> Option<(u16, u16, Step)> {
 pub fn collect(plan: jolt.jit.plan.JitPlan, resumes: [(u32, u64)]) -> Vec<Chain> {
     let chains: Vec<Chain> = []
     if !plan.may_call { return move chains }
-    let single = single_reads(plan)
+    let single = jolt.jit.temps.single_reads(plan)
     if single == 0 { return move chains }
     for end in 1..plan.insns.len() {
         let .Call { ret_reg, fn_reg, argc: 1 } = plan.insns[end].op else { continue }
