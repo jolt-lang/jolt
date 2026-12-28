@@ -9,7 +9,7 @@
 (def filter-str (first *command-line-args*))
 
 (defn bench [label warmups runs f]
-  (when (or (nil? filter-str) (str/includes? label filter-str))
+  (when (or (nil? filter-str) (= label filter-str))
     (dotimes [_ warmups] (f))
     (let [res (atom nil)
           ts (mapv (fn [_]

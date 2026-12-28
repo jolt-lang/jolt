@@ -2,6 +2,19 @@
 
 Compares one-shot CLI `-e` latency (6 expressions) and in-process warm steady-state execution (21 expressions, including 2 collection edit-chain benchmarks) between Chez Jolt and Blood Jolt, asserting exact stdout/checksum equality on every row.
 
+## Combined Chez comparison
+
+From the repository root, run the expression benchmarks together with the collection and runtime gap benchmarks:
+
+```sh
+bb bench/chez-gaps.bb all
+bb bench/chez-gaps.bb --list
+bb bench/chez-gaps.bb gaps
+bb bench/chez-gaps.bb "map kw-get 500k"
+```
+
+Select `cli` for process latency, `warm` for in-process expression timing, or `gaps` for in-process batches that include a final explicit GC. The combined runner uses `jolt` on PATH for Chez and `target/blood-jolt/jolt` for Blood. Set `CHEZ_JOLT` and `BLOOD_JOLT` to override them.
+
 ## Build & Run
 
 Requires **Blood `0.0.22`** and Babashka (`bb`):
@@ -12,18 +25,8 @@ blood pkg fetch
 blood --db ../../target/blood-jolt/store build jolt.cli.main --opt 3 --lto thin -o ../../target/blood-jolt/jolt
 
 cd ../..
-bb bench/blood-jolt-expr/compare.bb
+bb bench/chez-gaps.bb all
 ```
-
-Useful flags:
-
-```sh
-bb bench/blood-jolt-expr/compare.bb --only "map kw-get" --no-cli
-bb bench/blood-jolt-expr/compare.bb --no-warm
-bb bench/blood-jolt-expr/compare.bb /path/to/chez-jolt /path/to/blood-jolt
-```
-
-When binary paths are omitted, `compare.bb` checks `./target/release/jolt` and `./target/blood-jolt/jolt`, falling back to the main repository root (via `git rev-parse --git-common-dir`) when invoked from a git worktree.
 
 ## Baseline (`spike/blood-jolt` `e38eea4f8` vs. Chez Jolt `v0.8.37-39-g3b6a8af19`)
 
