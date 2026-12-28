@@ -41,6 +41,15 @@ pub fn Matcher.with_allowance(allowance: i64) -> Matcher {
     Matcher { caps: [], reps: [], trail: [], stack: [], used: 0, allowance }
 }
 
+pub fn Matcher.reset(mut m: Matcher, allowance: i64) {
+    m.caps.clear()
+    m.reps.clear()
+    m.trail.clear()
+    m.stack.clear()
+    m.used = 0
+    m.allowance = allowance
+}
+
 @inline(always)
 priv fn trail_surrogate(c: i64) -> bool {
     c >= 56320 && c <= 57343
@@ -414,7 +423,80 @@ pub fn search_u16(mut m: Matcher, ops: [bbp.vm.program.PatternOp], p: bbp.vm.pro
     }
     m.trail.clear()
     m.stack.clear()
+    // Pre-filter: if the mandatory first matching instruction (peeking past
+    // non-branching capture/repeat setup) is a case-sensitive non-surrogate BMP
+    // literal char or single char range, skip non-matching start offsets before
+    // entering the full backtracking loop.
+    let prefilter_kind: u8 = 0u8
+    let prefilter_lo: u16 = 0u16
+    let prefilter_hi: u16 = 0u16
+    if !sticky && ops.len() > 0 {
+        let k: u64 = 0
+        let ops_n = ops.len()
+        while k < ops_n {
+            let opk = ops[k]
+            let kk = opk.kind.to_i64()
+            if kk == 5 || kk == 7 {
+                k += 1
+            } else if kk == 10 && k + 2 < ops_n {
+                let op11 = ops[k + 1]
+                let op12 = ops[k + 2]
+                if op11.kind.to_i64() == 11 && op12.kind.to_i64() == 12
+                    && op11.b >= 1u32 && (op11.c == 4294967295u32 || op11.c >= 1u32) {
+                    k += 3
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if k < ops_n {
+            let op0 = ops[k]
+            let k0 = op0.kind.to_i64()
+            if k0 == 0 && (op0.flags & 1u8) == 0u8 {
+                let ch = op0.a.to_i64()
+                if (ch >= 0 && ch < 0xd800) || (ch > 0xdfff && ch < 0x1_0000) {
+                    prefilter_kind = 1u8
+                    prefilter_lo = ch.to_u16()
+                }
+            } else if k0 == 2 && (op0.flags & 9u8) == 0u8 && op0.b == 1u32 {
+                let mem_idx = op0.a.to_u64()
+                if mem_idx < ops_n {
+                    let mem = ops[mem_idx]
+                    if mem.kind.to_i64() == 17 {
+                        let lo = mem.a.to_i64()
+                        let hi = mem.b.to_i64()
+                        if lo >= 0 && lo <= hi && (hi < 0xd800 || (lo > 0xdfff && hi < 0x1_0000)) {
+                            prefilter_kind = 2u8
+                            prefilter_lo = lo.to_u16()
+                            prefilter_hi = hi.to_u16()
+                        }
+                    }
+                }
+            }
+        }
+    }
     loop {
+        if prefilter_kind == 1u8 {
+            while index < len && input[index.to_u64()] != prefilter_lo {
+                index += 1
+            }
+            if index >= len {
+                return 0
+            }
+        } else if prefilter_kind == 2u8 {
+            while index < len {
+                let u = input[index.to_u64()]
+                if u >= prefilter_lo && u <= prefilter_hi {
+                    break
+                }
+                index += 1
+            }
+            if index >= len {
+                return 0
+            }
+        }
         if !spend(mut m, 1) {
             return 2
         }

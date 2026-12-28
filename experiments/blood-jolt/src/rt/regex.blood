@@ -17,12 +17,20 @@ const FLAG_X: u8 = 8
 // Compiled pattern cache & match result structures
 // ============================================================================
 
+pub enum FastRegexPlan {
+    LiteralAscii { bytes: Vec<u8> }
+    AsciiClassPlus { table: Vec<u8>, negated: bool }
+    AsciiClassSingle { table: Vec<u8>, negated: bool }
+    General
+}
+
 pub struct CompiledRegex {
     pub pattern: str
     pub pat: bbp.vm.program.Pattern
     pub ops: Vec<bbp.vm.program.PatternOp>
     pub anchored_pat: bbp.vm.program.Pattern
     pub anchored_ops: Vec<bbp.vm.program.PatternOp>
+    pub plan: FastRegexPlan
 }
 
 pub struct RegexCache {
@@ -56,6 +64,26 @@ priv struct Utf16Text {
     u16_to_cp: Vec<u64>
     u16_to_byte: Vec<u64>
     num_cps: u64
+    is_ascii: bool
+}
+
+priv fn is_all_ascii(bs: [u8]) -> bool {
+    std.bytes.find_non_ascii(bs, 0, bs.len()) == bs.len()
+}
+
+@inline(always)
+priv fn u16_cp_to_u16(t: Utf16Text, cp: u64) -> u64 {
+    if t.is_ascii { cp } else { t.cp_to_u16[cp] }
+}
+
+@inline(always)
+priv fn u16_to_cp_idx(t: Utf16Text, u16_idx: u64) -> u64 {
+    if t.is_ascii { u16_idx } else { t.u16_to_cp[u16_idx] }
+}
+
+@inline(always)
+priv fn u16_to_byte_idx(t: Utf16Text, u16_idx: u64) -> u64 {
+    if t.is_ascii { u16_idx } else { t.u16_to_byte[u16_idx] }
 }
 
 @overflow(wrap)
@@ -87,14 +115,29 @@ priv fn utf8_decode_next(bytes: [u8], i: u64) -> (u32, u64) {
 
 @overflow(wrap)
 priv fn encode_utf16_text(text: str) -> Utf16Text {
-    let bytes = std.bytes.of_str(text)
-    let units: Vec<u16> = Vec.with_capacity(bytes.len())
-    let cp_to_u16: Vec<u64> = Vec.with_capacity(bytes.len() + 1)
-    let u16_to_cp: Vec<u64> = Vec.with_capacity(bytes.len() + 1)
-    let u16_to_byte: Vec<u64> = Vec.with_capacity(bytes.len() + 1)
+    let bytes: [u8] = text
+    let n = bytes.len()
+    if is_all_ascii(bytes) {
+        let units: Vec<u16> = Vec.with_capacity(n)
+        for i in 0..n {
+            units.push(bytes[i].to_u16())
+        }
+        return Utf16Text {
+            units: move units
+            cp_to_u16: []
+            u16_to_cp: []
+            u16_to_byte: []
+            num_cps: n
+            is_ascii: true
+        }
+    }
+    let units: Vec<u16> = Vec.with_capacity(n)
+    let cp_to_u16: Vec<u64> = Vec.with_capacity(n + 1)
+    let u16_to_cp: Vec<u64> = Vec.with_capacity(n + 1)
+    let u16_to_byte: Vec<u64> = Vec.with_capacity(n + 1)
     let cp_idx: u64 = 0
     let i: u64 = 0
-    while i < bytes.len() {
+    while i < n {
         let byte_pos = i
         let (cp, next_i) = utf8_decode_next(bytes, i)
         cp_to_u16.push(units.len())
@@ -118,13 +161,14 @@ priv fn encode_utf16_text(text: str) -> Utf16Text {
     }
     cp_to_u16.push(units.len())
     u16_to_cp.push(cp_idx)
-    u16_to_byte.push(bytes.len())
+    u16_to_byte.push(n)
     Utf16Text {
         units: move units
         cp_to_u16: move cp_to_u16
         u16_to_cp: move u16_to_cp
         u16_to_byte: move u16_to_byte
         num_cps: cp_idx
+        is_ascii: false
     }
 }
 
@@ -1092,6 +1136,832 @@ priv fn compile_bbp_pattern(
     .Ok((p, move ops))
 }
 
+// ============================================================================
+// Fast Regex Plan Analyzer & Direct UTF-8 Scanners
+// ============================================================================
+
+priv fn is_regex_metachar(b: u8) -> bool {
+    b == '\\' || b == '.' || b == '[' || b == ']' || b == '(' || b == ')'
+        || b == '{' || b == '}' || b == '*' || b == '+' || b == '?'
+        || b == '|' || b == '^' || b == '$'
+}
+
+priv fn new_ascii_table() -> Vec<u8> {
+    let t: Vec<u8> = Vec.with_capacity(128)
+    for _ in 0..128 {
+        t.push(0u8)
+    }
+    move t
+}
+
+priv fn mark_shorthand_ascii(mut table: Vec<u8>, esc: u8) -> bool {
+    if esc == 'd' {
+        for c in 48..=57 {
+            table[c] = 1u8
+        }
+        return true
+    }
+    if esc == 'w' {
+        for c in 48..=57 { table[c] = 1u8 }
+        for c in 65..=90 { table[c] = 1u8 }
+        table[95] = 1u8
+        for c in 97..=122 { table[c] = 1u8 }
+        return true
+    }
+    if esc == 's' {
+        table[9] = 1u8
+        table[10] = 1u8
+        table[11] = 1u8
+        table[12] = 1u8
+        table[13] = 1u8
+        table[32] = 1u8
+        return true
+    }
+    false
+}
+
+priv fn parse_class_escaped_char(esc: u8) -> Option<u8> {
+    match esc {
+        'n' => .Some(10u8)
+        'r' => .Some(13u8)
+        't' => .Some(9u8)
+        'f' => .Some(12u8)
+        'v' => .Some(11u8)
+        '[' | ']' | '\\' | '-' | '^' | '.' | '/' | ',' | ';' | ':'
+        | '+' | '*' | '?' | '(' | ')' | '{' | '}' | '|' | '$' => .Some(esc)
+        _ => .None
+    }
+}
+
+priv fn analyze_fast_plan(pattern: str) -> FastRegexPlan {
+    let bs: [u8] = pattern
+    let n = bs.len()
+    if n == 0 || !is_all_ascii(bs) {
+        return .General
+    }
+    // 1. Pure ASCII literal with no regex metacharacters
+    let has_meta = for i in 0..n {
+        if is_regex_metachar(bs[i]) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_meta {
+        return .LiteralAscii { bytes: std.bytes.of_str(pattern) }
+    }
+    // 2. Standalone ASCII shorthand: \d, \w, \s, \d+, \w+, \s+
+    if bs[0] == '\\' && (n == 2 || (n == 3 && bs[2] == '+')) {
+        let tbl = new_ascii_table()
+        if mark_shorthand_ascii(mut tbl, bs[1]) {
+            if n == 3 {
+                return .AsciiClassPlus { table: move tbl, negated: false }
+            }
+            return .AsciiClassSingle { table: move tbl, negated: false }
+        }
+        return .General
+    }
+    // 3. Single bracketed ASCII character class: [...] or [...]+
+    if bs[0] != '[' {
+        return .General
+    }
+    let i: u64 = 1
+    let negated = false
+    if i < n && bs[i] == '^' {
+        negated = true
+        i += 1
+    }
+    if i >= n || bs[i] == ']' {
+        return .General
+    }
+    let tbl = new_ascii_table()
+    let has_any = false
+    let close_idx: u64 = 0
+    let found_close = false
+    while i < n {
+        let b = bs[i]
+        if b == ']' {
+            close_idx = i
+            found_close = true
+            break
+        }
+        if b == '[' {
+            return .General
+        }
+        if b == '&' && i + 1 < n && bs[i + 1] == '&' {
+            return .General
+        }
+        let atom_is_char = false
+        let ch: u8 = 0u8
+        if b == '\\' {
+            if i + 1 >= n {
+                return .General
+            }
+            let esc = bs[i + 1]
+            if mark_shorthand_ascii(mut tbl, esc) {
+                i += 2
+                atom_is_char = false
+                // In Java regex, `-` immediately after a shorthand class is a literal `-`.
+                if i < n && bs[i] == '-' {
+                    tbl[45] = 1u8
+                    i += 1
+                }
+            } else if parse_class_escaped_char(esc) is .Some(c) {
+                ch = c
+                i += 2
+                atom_is_char = true
+            } else {
+                return .General
+            }
+        } else {
+            ch = b
+            i += 1
+            atom_is_char = true
+        }
+        if atom_is_char {
+            if i < n && bs[i] == '-' && i + 1 < n && bs[i + 1] != ']' {
+                i += 1
+                let hi: u8 = 0u8
+                if bs[i] == '\\' {
+                    if i + 1 >= n {
+                        return .General
+                    }
+                    let .Some(c2) = parse_class_escaped_char(bs[i + 1]) else {
+                        return .General
+                    }
+                    hi = c2
+                    i += 2
+                } else if bs[i] == '[' {
+                    return .General
+                } else {
+                    hi = bs[i]
+                    i += 1
+                }
+                if hi < ch {
+                    return .General
+                }
+                for c in ch.to_u64()..=hi.to_u64() {
+                    tbl[c] = 1u8
+                }
+            } else {
+                tbl[ch.to_u64()] = 1u8
+            }
+        }
+        has_any = true
+    }
+    if !found_close || !has_any {
+        return .General
+    }
+    let after = close_idx + 1
+    let is_plus = false
+    if after == n {
+        is_plus = false
+    } else if after + 1 == n && bs[after] == '+' {
+        is_plus = true
+    } else {
+        return .General
+    }
+    if negated {
+        for c in 0..128 {
+            tbl[c] = if tbl[c] == 0u8 { 1u8 } else { 0u8 }
+        }
+    }
+    if is_plus {
+        .AsciiClassPlus { table: move tbl, negated }
+    } else {
+        .AsciiClassSingle { table: move tbl, negated }
+    }
+}
+
+priv fn fast_find_bytes(plan: FastRegexPlan, bs: [u8], from_byte: u64) -> Option<(u64, u64)> {
+    let n = bs.len()
+    if from_byte >= n {
+        return .None
+    }
+    match plan {
+        .LiteralAscii { bytes } => {
+            let mlen = bytes.len()
+            if mlen == 0 || mlen > n - from_byte {
+                return .None
+            }
+            if mlen == 1 {
+                let pos = std.bytes.find_byte(bs, from_byte, n, bytes[0])
+                if pos < n { .Some((pos, pos + 1)) } else { .None }
+            } else {
+                let pos = std.bytes.find(bs, from_byte, n, bytes.view_of())
+                if pos < n { .Some((pos, pos + mlen)) } else { .None }
+            }
+        }
+        .AsciiClassPlus { table, negated } => {
+            let tbl = table.view_of()
+            if tbl.len() < 128 {
+                return .None
+            }
+            let i = from_byte
+            if !negated {
+                while i < n {
+                    let b = bs[i]
+                    if b < 128u8 && tbl[b.to_u64()] != 0u8 {
+                        let start = i
+                        i += 1
+                        while i < n {
+                            let c = bs[i]
+                            if c < 128u8 && tbl[c.to_u64()] != 0u8 {
+                                i += 1
+                            } else {
+                                break
+                            }
+                        }
+                        return .Some((start, i))
+                    }
+                    i += 1
+                }
+                .None
+            } else {
+                while i < n {
+                    let b = bs[i]
+                    if b < 128u8 && tbl[b.to_u64()] == 0u8 {
+                        i += 1
+                        continue
+                    }
+                    let start = i
+                    if b < 128u8 {
+                        i += 1
+                    } else {
+                        let (_, next_i) = utf8_decode_next(bs, i)
+                        i = next_i
+                    }
+                    while i < n {
+                        let c = bs[i]
+                        if c < 128u8 {
+                            if tbl[c.to_u64()] != 0u8 {
+                                i += 1
+                            } else {
+                                break
+                            }
+                        } else {
+                            let (_, next_i) = utf8_decode_next(bs, i)
+                            i = next_i
+                        }
+                    }
+                    return .Some((start, i))
+                }
+                .None
+            }
+        }
+        .AsciiClassSingle { table, negated } => {
+            let tbl = table.view_of()
+            if tbl.len() < 128 {
+                return .None
+            }
+            let i = from_byte
+            if !negated {
+                while i < n {
+                    let b = bs[i]
+                    if b < 128u8 && tbl[b.to_u64()] != 0u8 {
+                        return .Some((i, i + 1))
+                    }
+                    i += 1
+                }
+                .None
+            } else {
+                while i < n {
+                    let b = bs[i]
+                    if b < 128u8 {
+                        if tbl[b.to_u64()] != 0u8 {
+                            return .Some((i, i + 1))
+                        }
+                        i += 1
+                    } else {
+                        let (_, next_i) = utf8_decode_next(bs, i)
+                        return .Some((i, next_i))
+                    }
+                }
+                .None
+            }
+        }
+        .General => .None
+    }
+}
+
+priv fn re_find_from_fast(plan: FastRegexPlan, text: str, start_cp: u64) -> Option<RegexMatch> {
+    let bs: [u8] = text
+    let n = bs.len()
+    if is_all_ascii(bs) {
+        if start_cp > n {
+            return .None
+        }
+        let .Some((sb, eb)) = fast_find_bytes(plan, bs, start_cp) else {
+            return .None
+        }
+        let sub: view str = text[sb..eb]
+        return .Some(RegexMatch {
+            start_cp: sb
+            end_cp: eb
+            start_byte: sb
+            end_byte: eb
+            groups: [.Some(sub.to_owned())]
+        })
+    }
+    let from_byte: u64 = 0
+    let cp_seen: u64 = 0
+    while cp_seen < start_cp && from_byte < n {
+        let (_, next_i) = utf8_decode_next(bs, from_byte)
+        from_byte = next_i
+        cp_seen += 1
+    }
+    if cp_seen < start_cp {
+        return .None
+    }
+    let .Some((sb, eb)) = fast_find_bytes(plan, bs, from_byte) else {
+        return .None
+    }
+    let s_cp = start_cp
+    let k = from_byte
+    while k < sb {
+        let (_, next_k) = utf8_decode_next(bs, k)
+        k = next_k
+        s_cp += 1
+    }
+    let e_cp = s_cp
+    while k < eb {
+        let (_, next_k) = utf8_decode_next(bs, k)
+        k = next_k
+        e_cp += 1
+    }
+    let sub: view str = text[sb..eb]
+    .Some(RegexMatch {
+        start_cp: s_cp
+        end_cp: e_cp
+        start_byte: sb
+        end_byte: eb
+        groups: [.Some(sub.to_owned())]
+    })
+}
+
+priv fn re_matches_fast(mut heap: jolt.vm.heap.Heap, plan: FastRegexPlan, text: str) -> jolt.vm.value.JVal {
+    let bs: [u8] = text
+    let n = bs.len()
+    let ok = match plan {
+        .LiteralAscii { bytes } => {
+            if n != bytes.len() {
+                false
+            } else {
+                for i in 0..n {
+                    if bs[i] != bytes[i] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            }
+        }
+        .AsciiClassPlus { table, negated } => {
+            let tbl = table.view_of()
+            if n == 0 || tbl.len() < 128 {
+                false
+            } else if !negated {
+                for i in 0..n {
+                    let b = bs[i]
+                    if b >= 128u8 || tbl[b.to_u64()] == 0u8 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            } else {
+                let all_ok = true
+                let i: u64 = 0
+                while i < n {
+                    let b = bs[i]
+                    if b < 128u8 {
+                        if tbl[b.to_u64()] == 0u8 {
+                            all_ok = false
+                            break
+                        }
+                        i += 1
+                    } else {
+                        let (_, next_i) = utf8_decode_next(bs, i)
+                        i = next_i
+                    }
+                }
+                all_ok
+            }
+        }
+        .AsciiClassSingle { table, negated } => {
+            let tbl = table.view_of()
+            if n == 0 || tbl.len() < 128 {
+                false
+            } else {
+                let b = bs[0]
+                if b < 128u8 {
+                    n == 1 && tbl[b.to_u64()] != 0u8
+                } else if negated {
+                    let (_, next_i) = utf8_decode_next(bs, 0)
+                    next_i == n
+                } else {
+                    false
+                }
+            }
+        }
+        .General => false
+    }
+    if ok {
+        jolt.vm.heap.alloc_string(mut heap, text)
+    } else {
+        jolt.vm.value.JVal.nil()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn alloc_ascii_str_with_hash(
+    mut heap: jolt.vm.heap.Heap,
+    text: str,
+    start: u64,
+    end: u64,
+    java_hash: i32
+) -> jolt.vm.value.JVal {
+    let seg: view str = text[start..end]
+    let owned = seg.to_owned()
+    let slen = end - start
+    let heq = jolt.vm.intern.hash_int(java_hash)
+    let entry_id = if !heap.intern.strings.free_ids.is_empty() {
+        let last = heap.intern.strings.free_ids.len() - 1
+        let reused = heap.intern.strings.free_ids[last]
+        heap.intern.strings.free_ids.truncate(last)
+        if heap.intern.strings.tx_recording {
+            heap.intern.strings.tx_reused_ids.push(reused)
+        }
+        let prev_gen = heap.intern.strings.entries[reused.to_u64()].gen
+        heap.intern.strings.entries[reused.to_u64()] = jolt.vm.intern.StringEntry {
+            alive: true
+            gen: prev_gen
+            text: move owned
+            cp_len: slen.to_u32()
+            java_hash
+            hasheq: heq
+        }
+        reused
+    } else {
+        let next_id = heap.intern.strings.entries.len().to_u32()
+        assert next_id != jolt.vm.value.NO_ID
+        heap.intern.strings.entries.push(jolt.vm.intern.StringEntry {
+            alive: true
+            gen: 0
+            text: move owned
+            cp_len: slen.to_u32()
+            java_hash
+            hasheq: heq
+        })
+        next_id
+    }
+    jolt.vm.intern.bit_set(mut heap.intern.strings.alive_bits, entry_id.to_u64())
+    heap.intern.strings.live_count += 1
+    heap.intern.strings.alloc_bytes_since_gc += 48u64 + slen
+    heap.total_allocs += 1
+    jolt.vm.value.JVal.string_id(entry_id)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_ascii_range(bs: [u8], start: u64, end: u64) -> i32 {
+    let acc: u32 = 0u32
+    let k = start
+    while k < end {
+        acc = (acc * 31u32) + bs[k].to_u32()
+        k += 1
+    }
+    acc.to_i32()
+}
+
+@inline(always)
+priv fn alloc_str_slice(mut heap: jolt.vm.heap.Heap, text: str, start: u64, end: u64) -> jolt.vm.value.JVal {
+    let seg: view str = text[start..end]
+    jolt.vm.heap.alloc_string(mut heap, seg.to_owned())
+}
+
+@overflow(wrap)
+priv fn re_seq_fast(mut heap: jolt.vm.heap.Heap, plan: FastRegexPlan, text: str) -> jolt.vm.value.JVal {
+    let bs: [u8] = text
+    let n = bs.len()
+    let results: Vec<jolt.vm.value.JVal> = []
+    match plan {
+        .LiteralAscii { bytes } => {
+            let mlen = bytes.len()
+            if mlen == 1 {
+                let needle = bytes[0]
+                let jh = needle.to_i32()
+                let i: u64 = 0
+                while i < n {
+                    let pos = std.bytes.find_byte(bs, i, n, needle)
+                    if pos >= n {
+                        break
+                    }
+                    results.push(alloc_ascii_str_with_hash(mut heap, text, pos, pos + 1, jh))
+                    i = pos + 1
+                }
+            } else if mlen > 1 {
+                let nd = bytes.view_of()
+                let jh = hash_ascii_range(nd, 0, mlen)
+                let i: u64 = 0
+                while i + mlen <= n {
+                    let pos = std.bytes.find(bs, i, n, nd)
+                    if pos >= n {
+                        break
+                    }
+                    results.push(alloc_ascii_str_with_hash(mut heap, text, pos, pos + mlen, jh))
+                    i = pos + mlen
+                }
+            }
+        }
+        .AsciiClassPlus { table, negated } => {
+            let tbl = table.view_of()
+            if tbl.len() >= 128 {
+                let i: u64 = 0
+                if !negated {
+                    while i < n {
+                        let b = bs[i]
+                        if b < 128u8 && tbl[b.to_u64()] != 0u8 {
+                            let start = i
+                            let acc: u32 = b.to_u32()
+                            i += 1
+                            while i < n {
+                                let c = bs[i]
+                                if c < 128u8 && tbl[c.to_u64()] != 0u8 {
+                                    acc = (acc * 31u32) + c.to_u32()
+                                    i += 1
+                                } else {
+                                    break
+                                }
+                            }
+                            results.push(alloc_ascii_str_with_hash(mut heap, text, start, i, acc.to_i32()))
+                        } else {
+                            i += 1
+                        }
+                    }
+                } else {
+                    while i < n {
+                        let b = bs[i]
+                        if b < 128u8 && tbl[b.to_u64()] == 0u8 {
+                            i += 1
+                            continue
+                        }
+                        let start = i
+                        if b < 128u8 {
+                            i += 1
+                        } else {
+                            let (_, next_i) = utf8_decode_next(bs, i)
+                            i = next_i
+                        }
+                        while i < n {
+                            let c = bs[i]
+                            if c < 128u8 {
+                                if tbl[c.to_u64()] != 0u8 {
+                                    i += 1
+                                } else {
+                                    break
+                                }
+                            } else {
+                                let (_, next_i) = utf8_decode_next(bs, i)
+                                i = next_i
+                            }
+                        }
+                        results.push(alloc_str_slice(mut heap, text, start, i))
+                    }
+                }
+            }
+        }
+        .AsciiClassSingle { table, negated } => {
+            let tbl = table.view_of()
+            if tbl.len() >= 128 {
+                let i: u64 = 0
+                if !negated {
+                    while i < n {
+                        let b = bs[i]
+                        if b < 128u8 && tbl[b.to_u64()] != 0u8 {
+                            results.push(alloc_ascii_str_with_hash(mut heap, text, i, i + 1, b.to_i32()))
+                        }
+                        i += 1
+                    }
+                } else {
+                    while i < n {
+                        let b = bs[i]
+                        if b < 128u8 {
+                            if tbl[b.to_u64()] != 0u8 {
+                                results.push(alloc_ascii_str_with_hash(mut heap, text, i, i + 1, b.to_i32()))
+                            }
+                            i += 1
+                        } else {
+                            let (_, next_i) = utf8_decode_next(bs, i)
+                            results.push(alloc_str_slice(mut heap, text, i, next_i))
+                            i = next_i
+                        }
+                    }
+                }
+            }
+        }
+        .General => ()
+    }
+    if results.is_empty() {
+        return jolt.vm.value.JVal.nil()
+    }
+    jolt.vm.ops.list_from_slice(mut heap, results.view_of())
+}
+
+priv fn re_split_fast(
+    mut heap: jolt.vm.heap.Heap,
+    plan: FastRegexPlan,
+    text: str,
+    limit: i64
+) -> jolt.vm.value.JVal {
+    if limit == 1 {
+        let v = jolt.vm.heap.alloc_string(mut heap, text)
+        return jolt.vm.ops.vec_from_slice(mut heap, [v])
+    }
+    let bs: [u8] = text
+    let n = bs.len()
+    let all_ascii = is_all_ascii(bs)
+    let match_limited = limit > 0
+    let max_splits: u64 = if match_limited { (limit - 1).to_u64() } else { 0 }
+    let jvals: Vec<jolt.vm.value.JVal> = []
+    let index_byte: u64 = 0
+    let matched_any = false
+    let last_non_empty_len: u64 = 0
+    match plan {
+        .LiteralAscii { bytes } if bytes.len() == 1 => {
+            let needle = bytes[0]
+            if all_ascii {
+                while index_byte < n {
+                    let pos = std.bytes.find_byte(bs, index_byte, n, needle)
+                    if pos >= n {
+                        break
+                    }
+                    matched_any = true
+                    if match_limited && jvals.len() == max_splits {
+                        let jh = hash_ascii_range(bs, index_byte, n)
+                        jvals.push(alloc_ascii_str_with_hash(mut heap, text, index_byte, n, jh))
+                        return jolt.vm.ops.vec_from_slice(mut heap, jvals.view_of())
+                    }
+                    let jh = hash_ascii_range(bs, index_byte, pos)
+                    jvals.push(alloc_ascii_str_with_hash(mut heap, text, index_byte, pos, jh))
+                    if pos > index_byte {
+                        last_non_empty_len = jvals.len()
+                    }
+                    index_byte = pos + 1
+                }
+            } else {
+                while index_byte < n {
+                    let pos = std.bytes.find_byte(bs, index_byte, n, needle)
+                    if pos >= n {
+                        break
+                    }
+                    matched_any = true
+                    if match_limited && jvals.len() == max_splits {
+                        jvals.push(alloc_str_slice(mut heap, text, index_byte, n))
+                        return jolt.vm.ops.vec_from_slice(mut heap, jvals.view_of())
+                    }
+                    jvals.push(alloc_str_slice(mut heap, text, index_byte, pos))
+                    if pos > index_byte {
+                        last_non_empty_len = jvals.len()
+                    }
+                    index_byte = pos + 1
+                }
+            }
+        }
+        _ => {
+            while index_byte < n {
+                let .Some((m_start, m_end)) = fast_find_bytes(plan, bs, index_byte) else {
+                    break
+                }
+                matched_any = true
+                if match_limited && jvals.len() == max_splits {
+                    if all_ascii {
+                        let jh = hash_ascii_range(bs, index_byte, n)
+                        jvals.push(alloc_ascii_str_with_hash(mut heap, text, index_byte, n, jh))
+                    } else {
+                        jvals.push(alloc_str_slice(mut heap, text, index_byte, n))
+                    }
+                    return jolt.vm.ops.vec_from_slice(mut heap, jvals.view_of())
+                }
+                if all_ascii {
+                    let jh = hash_ascii_range(bs, index_byte, m_start)
+                    jvals.push(alloc_ascii_str_with_hash(mut heap, text, index_byte, m_start, jh))
+                } else {
+                    jvals.push(alloc_str_slice(mut heap, text, index_byte, m_start))
+                }
+                if m_start > index_byte {
+                    last_non_empty_len = jvals.len()
+                }
+                index_byte = m_end
+            }
+        }
+    }
+    if !matched_any {
+        let v = jolt.vm.heap.alloc_string(mut heap, text)
+        return jolt.vm.ops.vec_from_slice(mut heap, [v])
+    }
+    if !match_limited || jvals.len().to_i64() < limit {
+        if index_byte < n {
+            if all_ascii {
+                let jh = hash_ascii_range(bs, index_byte, n)
+                jvals.push(alloc_ascii_str_with_hash(mut heap, text, index_byte, n, jh))
+            } else {
+                jvals.push(alloc_str_slice(mut heap, text, index_byte, n))
+            }
+            last_non_empty_len = jvals.len()
+        } else if limit != 0 {
+            jvals.push(jolt.vm.heap.alloc_string(mut heap, ""))
+        }
+    }
+    if limit == 0 {
+        jvals.truncate(last_non_empty_len)
+    }
+    jolt.vm.ops.vec_from_slice(mut heap, jvals.view_of())
+}
+
+priv fn expand_replacement_no_groups(
+    mut out: std.bytes.Bytes,
+    replacement: str,
+    whole_match: str
+) -> Result<(), str> {
+    let bs: [u8] = replacement
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b == '\\' {
+            i += 1
+            if i >= n {
+                return .Err("IllegalArgumentException: character to be escaped is missing")
+            }
+            let (cp, next_i) = utf8_decode_next(bs, i)
+            push_utf8_scalar(mut out, cp)
+            i = next_i
+            continue
+        }
+        if b == '$' {
+            i += 1
+            if i >= n {
+                return .Err("IllegalArgumentException: Illegal group reference: group index is missing")
+            }
+            if !is_ascii_digit(bs[i]) {
+                return .Err("IllegalArgumentException: Illegal group reference")
+            }
+            let ref_num: u64 = (bs[i] - '0').to_u64()
+            i += 1
+            if ref_num > 0 {
+                return .Err("IndexOutOfBoundsException: No group $ref_num")
+            }
+            while i < n && bs[i] == '0' {
+                i += 1
+            }
+            out.push_str(whole_match)
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    .Ok(())
+}
+
+priv fn re_replace_all_fast(
+    plan: FastRegexPlan,
+    text: str,
+    replacement: str
+) -> Result<str, str> {
+    let bs: [u8] = text
+    let n = bs.len()
+    let rep_bs: [u8] = replacement
+    let plain_repl = std.bytes.find_byte2(rep_bs, 0, rep_bs.len(), '\\', '$') == rep_bs.len()
+    let out = std.bytes.Bytes.new()
+    let last_copy_byte: u64 = 0
+    let matched_any = false
+    let pos: u64 = 0
+    while pos < n {
+        let .Some((sb, eb)) = fast_find_bytes(plan, bs, pos) else {
+            break
+        }
+        matched_any = true
+        let between: view str = text[last_copy_byte..sb]
+        out.push_str(between)
+        if plain_repl {
+            out.push_str(replacement)
+        } else {
+            let whole: view str = text[sb..eb]
+            expand_replacement_no_groups(mut out, replacement, whole)?
+        }
+        last_copy_byte = eb
+        pos = eb
+    }
+    if !matched_any {
+        return .Ok(text.clone())
+    }
+    let tail: view str = text[last_copy_byte..n]
+    out.push_str(tail)
+    .Ok(out.to_str() ?? "")
+}
+
 pub fn re_compile(mut cache: RegexCache, pattern: str) -> Result<u32, str> {
     if cache.by_pattern.get_view(pattern) is .Some(id) {
         return .Ok(id.to_owned())
@@ -1100,6 +1970,7 @@ pub fn re_compile(mut cache: RegexCache, pattern: str) -> Result<u32, str> {
     let (pat, ops) = compile_bbp_pattern(js_pat)?
     let anchored_js = "(?-m:^)(?:$js_pat)(?-m:$$)"
     let (anchored_pat, anchored_ops) = compile_bbp_pattern(anchored_js)?
+    let plan = analyze_fast_plan(pattern)
     let id = cache.compiled.len().to_u32()
     cache.compiled.push(CompiledRegex {
         pattern: pattern.clone()
@@ -1107,6 +1978,7 @@ pub fn re_compile(mut cache: RegexCache, pattern: str) -> Result<u32, str> {
         ops: move ops
         anchored_pat
         anchored_ops: move anchored_ops
+        plan: move plan
     })
     cache.by_pattern.insert(pattern.clone(), id)
     .Ok(id)
@@ -1116,7 +1988,8 @@ pub fn re_compile(mut cache: RegexCache, pattern: str) -> Result<u32, str> {
 // Low-level match execution
 // ============================================================================
 
-priv fn run_match_u16(
+priv fn run_match_u16_with_matcher(
+    mut m: bbp.vm.regexp_match.Matcher,
     pat: bbp.vm.program.Pattern,
     ops: [bbp.vm.program.PatternOp],
     text: str,
@@ -1126,8 +1999,8 @@ priv fn run_match_u16(
     if start_cp > u16_text.num_cps {
         return .Ok(.None)
     }
-    let from_u16 = u16_text.cp_to_u16[start_cp].to_i64()
-    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+    let from_u16 = u16_cp_to_u16(u16_text, start_cp).to_i64()
+    bbp.vm.regexp_match.Matcher.reset(mut m, bbp.vm.regexp_match.max_match_steps())
     let status = bbp.vm.regexp_match.search_u16(mut m, ops, pat, u16_text.units.view_of(), from_u16)
     if status == bbp.vm.regexp_match.MATCH_LIMIT {
         return .Err("Regex match step limit exceeded")
@@ -1137,10 +2010,10 @@ priv fn run_match_u16(
     }
     let s_u16 = m.caps[0].to_u64()
     let e_u16 = m.caps[1].to_u64()
-    let start_cp_out = u16_text.u16_to_cp[s_u16]
-    let end_cp_out = u16_text.u16_to_cp[e_u16]
-    let start_byte = u16_text.u16_to_byte[s_u16]
-    let end_byte = u16_text.u16_to_byte[e_u16]
+    let start_cp_out = u16_to_cp_idx(u16_text, s_u16)
+    let end_cp_out = u16_to_cp_idx(u16_text, e_u16)
+    let start_byte = u16_to_byte_idx(u16_text, s_u16)
+    let end_byte = u16_to_byte_idx(u16_text, e_u16)
     let n_groups = m.caps.len() / 2
     let groups: Vec<Option<str>> = Vec.with_capacity(n_groups)
     for g in 0..n_groups {
@@ -1149,8 +2022,8 @@ priv fn run_match_u16(
         if gs < 0 || ge < 0 {
             groups.push(.None)
         } else {
-            let bs_idx = u16_text.u16_to_byte[gs.to_u64()]
-            let be_idx = u16_text.u16_to_byte[ge.to_u64()]
+            let bs_idx = u16_to_byte_idx(u16_text, gs.to_u64())
+            let be_idx = u16_to_byte_idx(u16_text, ge.to_u64())
             let sub: view str = text[bs_idx..be_idx]
             groups.push(.Some(sub.to_owned()))
         }
@@ -1162,6 +2035,17 @@ priv fn run_match_u16(
         end_byte
         groups: move groups
     }))
+}
+
+priv fn run_match_u16(
+    pat: bbp.vm.program.Pattern,
+    ops: [bbp.vm.program.PatternOp],
+    text: str,
+    u16_text: Utf16Text,
+    start_cp: u64
+) -> Result<Option<RegexMatch>, str> {
+    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
+    run_match_u16_with_matcher(mut m, pat, ops, text, u16_text, start_cp)
 }
 
 priv fn match_to_jval(mut heap: jolt.vm.heap.Heap, rm: RegexMatch) -> jolt.vm.value.JVal {
@@ -1193,8 +2077,11 @@ pub fn re_find_from(
     start_cp: u64
 ) -> Result<Option<RegexMatch>, str> {
     let cid = re_compile(mut cache, pattern)?
-    let u16_text = encode_utf16_text(text)
     let cu = cid.to_u64()
+    if !(cache.compiled[cu].plan is .General) {
+        return .Ok(re_find_from_fast(cache.compiled[cu].plan, text, start_cp))
+    }
+    let u16_text = encode_utf16_text(text)
     run_match_u16(
         cache.compiled[cu].pat,
         cache.compiled[cu].ops.view_of(),
@@ -1210,7 +2097,25 @@ pub fn re_find(
     pattern: str,
     text: str
 ) -> Result<jolt.vm.value.JVal, str> {
-    match re_find_from(mut cache, pattern, text, 0)? {
+    let cid = re_compile(mut cache, pattern)?
+    let cu = cid.to_u64()
+    if !(cache.compiled[cu].plan is .General) {
+        let bs: [u8] = text
+        return match fast_find_bytes(cache.compiled[cu].plan, bs, 0) {
+            .None => .Ok(jolt.vm.value.JVal.nil())
+            .Some((sb, eb)) => {
+                .Ok(alloc_str_slice(mut heap, text, sb, eb))
+            }
+        }
+    }
+    let u16_text = encode_utf16_text(text)
+    match run_match_u16(
+        cache.compiled[cu].pat,
+        cache.compiled[cu].ops.view_of(),
+        text,
+        u16_text,
+        0
+    )? {
         .None => .Ok(jolt.vm.value.JVal.nil())
         .Some(rm) => .Ok(match_to_jval(mut heap, rm))
     }
@@ -1223,8 +2128,11 @@ pub fn re_matches(
     text: str
 ) -> Result<jolt.vm.value.JVal, str> {
     let cid = re_compile(mut cache, pattern)?
-    let u16_text = encode_utf16_text(text)
     let cu = cid.to_u64()
+    if !(cache.compiled[cu].plan is .General) {
+        return .Ok(re_matches_fast(mut heap, cache.compiled[cu].plan, text))
+    }
+    let u16_text = encode_utf16_text(text)
     match run_match_u16(
         cache.compiled[cu].anchored_pat,
         cache.compiled[cu].anchored_ops.view_of(),
@@ -1244,12 +2152,17 @@ pub fn re_seq(
     text: str
 ) -> Result<jolt.vm.value.JVal, str> {
     let cid = re_compile(mut cache, pattern)?
-    let u16_text = encode_utf16_text(text)
     let cu = cid.to_u64()
+    if !(cache.compiled[cu].plan is .General) {
+        return .Ok(re_seq_fast(mut heap, cache.compiled[cu].plan, text))
+    }
+    let u16_text = encode_utf16_text(text)
+    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
     let results: Vec<jolt.vm.value.JVal> = []
     let search_cp: u64 = 0
     while search_cp <= u16_text.num_cps {
-        let m_opt = run_match_u16(
+        let m_opt = run_match_u16_with_matcher(
+            mut m,
             cache.compiled[cu].pat,
             cache.compiled[cu].ops.view_of(),
             text,
@@ -1361,13 +2274,18 @@ pub fn re_replace_all(
     replacement: str
 ) -> Result<str, str> {
     let cid = re_compile(mut cache, pattern)?
-    let u16_text = encode_utf16_text(text)
     let cu = cid.to_u64()
+    if !(cache.compiled[cu].plan is .General) {
+        return re_replace_all_fast(cache.compiled[cu].plan, text, replacement)
+    }
+    let u16_text = encode_utf16_text(text)
+    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
     let out = std.bytes.Bytes.new()
     let last_copy_byte: u64 = 0
     let search_cp: u64 = 0
     while search_cp <= u16_text.num_cps {
-        let m_opt = run_match_u16(
+        let m_opt = run_match_u16_with_matcher(
+            mut m,
             cache.compiled[cu].pat,
             cache.compiled[cu].ops.view_of(),
             text,
@@ -1398,15 +2316,25 @@ pub fn re_split(
     limit: i64
 ) -> Result<jolt.vm.value.JVal, str> {
     let cid = re_compile(mut cache, pattern)?
-    let u16_text = encode_utf16_text(text)
     let cu = cid.to_u64()
+    if !(cache.compiled[cu].plan is .General) {
+        return .Ok(re_split_fast(mut heap, cache.compiled[cu].plan, text, limit))
+    }
+    if limit == 1 {
+        let v = jolt.vm.heap.alloc_string(mut heap, text)
+        return .Ok(jolt.vm.ops.vec_from_slice(mut heap, [v]))
+    }
+    let u16_text = encode_utf16_text(text)
+    let m = bbp.vm.regexp_match.Matcher.with_allowance(bbp.vm.regexp_match.max_match_steps())
     let match_limited = limit > 0
-    let parts: Vec<str> = []
+    let jvals: Vec<jolt.vm.value.JVal> = []
     let index_byte: u64 = 0
     let matched_any = false
+    let last_non_empty_len: u64 = 0
     let search_cp: u64 = 0
     while search_cp <= u16_text.num_cps {
-        let m_opt = run_match_u16(
+        let m_opt = run_match_u16_with_matcher(
+            mut m,
             cache.compiled[cu].pat,
             cache.compiled[cu].ops.view_of(),
             text,
@@ -1419,19 +2347,20 @@ pub fn re_split(
         } else {
             rm.end_cp
         }
-        if !match_limited || parts.len().to_i64() < limit - 1 {
+        if !match_limited || jvals.len().to_i64() < limit - 1 {
             // Java 8+ Pattern.split: skip zero-width match at the very beginning of input.
             if index_byte == 0 && rm.start_byte == 0 && rm.end_byte == 0 {
                 search_cp = next_cp
                 continue
             }
-            let seg: view str = text[index_byte..rm.start_byte]
-            parts.push(seg.to_owned())
+            jvals.push(alloc_str_slice(mut heap, text, index_byte, rm.start_byte))
+            if rm.start_byte > index_byte {
+                last_non_empty_len = jvals.len()
+            }
             index_byte = rm.end_byte
             matched_any = true
-        } else if parts.len().to_i64() == limit - 1 {
-            let rest: view str = text[index_byte..text.len()]
-            parts.push(rest.to_owned())
+        } else if jvals.len().to_i64() == limit - 1 {
+            jvals.push(alloc_str_slice(mut heap, text, index_byte, text.len()))
             index_byte = rm.end_byte
             matched_any = true
             break
@@ -1442,20 +2371,16 @@ pub fn re_split(
         let v = jolt.vm.heap.alloc_string(mut heap, text)
         return .Ok(jolt.vm.ops.vec_from_slice(mut heap, [v]))
     }
-    if !match_limited || parts.len().to_i64() < limit {
-        let tail: view str = text[index_byte..text.len()]
-        parts.push(tail.to_owned())
+    if !match_limited || jvals.len().to_i64() < limit {
+        if index_byte < text.len() {
+            jvals.push(alloc_str_slice(mut heap, text, index_byte, text.len()))
+            last_non_empty_len = jvals.len()
+        } else if limit != 0 {
+            jvals.push(jolt.vm.heap.alloc_string(mut heap, ""))
+        }
     }
     if limit == 0 {
-        let keep = parts.len()
-        while keep > 0 && parts[keep - 1].is_empty() {
-            keep -= 1
-        }
-        parts.truncate(keep)
-    }
-    let jvals: Vec<jolt.vm.value.JVal> = Vec.with_capacity(parts.len())
-    for p in parts {
-        jvals.push(jolt.vm.heap.alloc_string(mut heap, p))
+        jvals.truncate(last_non_empty_len)
     }
     .Ok(jolt.vm.ops.vec_from_slice(mut heap, jvals.view_of()))
 }

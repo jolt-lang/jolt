@@ -894,3 +894,244 @@ test "jolt_rt_pr_regex_phase6b3a_print_and_formatter" {
     }
     assert must_ok_str(jolt.rt.print_read.format_str(heap, "%-5%|%5%", [])) == "%    |    %"
 }
+
+// ============================================================================
+// FastRegexPlan classification & fast-vs-general equivalence tests
+// ============================================================================
+
+priv fn assert_fast_matches_general(
+    mut heap: jolt.vm.heap.Heap,
+    mut cache: jolt.rt.regex.RegexCache,
+    pat: str,
+    texts: [str]
+) {
+    let cid = match jolt.rt.regex.re_compile(mut cache, pat) {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert !(cache.compiled[cid.to_u64()].plan is .General)
+
+    let gen_pat = "(?:$pat)"
+    let gcid = match jolt.rt.regex.re_compile(mut cache, gen_pat) {
+        .Ok(id) => id
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert cache.compiled[gcid.to_u64()].plan is .General
+
+    let limits: [i64] = [-1, 0, 1, 2, 5]
+    let start_cps: [u64] = [0, 1, 2, 4, 8, 50]
+
+    for text in texts {
+        // re_seq
+        let fs = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, pat, text))
+        let gs = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, gen_pat, text))
+        assert jolt.rt.print_read.pr_str(heap, fs) == jolt.rt.print_read.pr_str(heap, gs)
+
+        // re_find
+        let ff = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, pat, text))
+        let gf = must_ok_val(jolt.rt.regex.re_find(mut heap, mut cache, gen_pat, text))
+        assert jolt.rt.print_read.pr_str(heap, ff) == jolt.rt.print_read.pr_str(heap, gf)
+
+        // re_matches
+        let fm = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, pat, text))
+        let gm = must_ok_val(jolt.rt.regex.re_matches(mut heap, mut cache, gen_pat, text))
+        assert jolt.rt.print_read.pr_str(heap, fm) == jolt.rt.print_read.pr_str(heap, gm)
+
+        // re_find_from across codepoint offsets (including multibyte UTF-8 & emoji)
+        for scp in start_cps {
+            let fff = jolt.rt.regex.re_find_from(mut cache, pat, text, scp)
+            let gff = jolt.rt.regex.re_find_from(mut cache, gen_pat, text, scp)
+            assert fff == gff
+        }
+
+        // re_split across limits -1, 0, 1, 2, 5
+        for lim in limits {
+            let fsp = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, pat, text, lim))
+            let gsp = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, gen_pat, text, lim))
+            assert jolt.rt.print_read.pr_str(heap, fsp) == jolt.rt.print_read.pr_str(heap, gsp)
+        }
+
+        // re_replace_all: plain replacement, $0 + escapes, and error parity
+        let fr1 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, pat, text, "X"))
+        let gr1 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, gen_pat, text, "X"))
+        assert fr1 == gr1
+
+        let fr2 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, pat, text, "[$$0]\\$$\\\\"))
+        let gr2 = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, gen_pat, text, "[$$0]\\$$\\\\"))
+        assert fr2 == gr2
+
+        let fr_err = jolt.rt.regex.re_replace_all(mut cache, pat, text, "$$1")
+        let gr_err = jolt.rt.regex.re_replace_all(mut cache, gen_pat, text, "$$1")
+        assert fr_err.is_err() == gr_err.is_err()
+
+        let fr_bs = jolt.rt.regex.re_replace_all(mut cache, pat, text, "end\\")
+        let gr_bs = jolt.rt.regex.re_replace_all(mut cache, gen_pat, text, "end\\")
+        assert fr_bs.is_err() == gr_bs.is_err()
+    }
+}
+
+test "jolt_rt_pr_regex_fast_plan_classification" {
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    // LiteralAscii
+    let lit_pats: [str] = [",", "::", "hello", "a/b"]
+    for p in lit_pats {
+        let .Ok(cid) = jolt.rt.regex.re_compile(mut cache, p) else { assert false; return }
+        assert cache.compiled[cid.to_u64()].plan is .LiteralAscii { .. }
+    }
+
+    // AsciiClassPlus (non-negated)
+    let plus_pos: [str] = ["[a-z]+", "[A-Za-z0-9_]+", "\\d+", "\\w+", "\\s+", "[\\[\\]\\\\\\-]+"]
+    for p in plus_pos {
+        let .Ok(cid) = jolt.rt.regex.re_compile(mut cache, p) else { assert false; return }
+        let .AsciiClassPlus { negated, .. } = cache.compiled[cid.to_u64()].plan else {
+            assert false
+            return
+        }
+        assert !negated
+    }
+
+    // AsciiClassPlus (negated)
+    let .Ok(neg_plus_id) = jolt.rt.regex.re_compile(mut cache, "[^,]+") else { assert false; return }
+    let .AsciiClassPlus { negated: neg_plus, .. } = cache.compiled[neg_plus_id.to_u64()].plan else {
+        assert false
+        return
+    }
+    assert neg_plus
+
+    // AsciiClassSingle (positive and negated)
+    let single_pos: [str] = ["[;,:]", "\\d", "\\w", "\\s"]
+    for p in single_pos {
+        let .Ok(cid) = jolt.rt.regex.re_compile(mut cache, p) else { assert false; return }
+        let .AsciiClassSingle { negated, .. } = cache.compiled[cid.to_u64()].plan else {
+            assert false
+            return
+        }
+        assert !negated
+    }
+    let .Ok(neg_single_id) = jolt.rt.regex.re_compile(mut cache, "[^,]") else { assert false; return }
+    let .AsciiClassSingle { negated: neg_single, .. } = cache.compiled[neg_single_id.to_u64()].plan else {
+        assert false
+        return
+    }
+    assert neg_single
+
+    // Must fall back to .General
+    let general_pats: [str] = [
+        "(?i)[a-z]+",
+        "([a-z]+)",
+        "(?:[a-z]+)",
+        "[a-z]*",
+        "[a-z]+?",
+        "^[a-z]+",
+        "[a-z]+$$",
+        "[a-z]|[0-9]",
+        "\\p{Alpha}+",
+        "",
+        "café"
+    ]
+    for p in general_pats {
+        let .Ok(cid) = jolt.rt.regex.re_compile(mut cache, p) else { assert false; return }
+        assert cache.compiled[cid.to_u64()].plan is .General
+    }
+}
+
+test "jolt_rt_pr_regex_fast_vs_general_equivalence" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    let texts: [str] = [
+        "",
+        "abc",
+        ",",
+        ",,,",
+        ",a,",
+        ",a,,b,,",
+        "a,b,c,d",
+        "::a::::b::",
+        "alpha123beta456gamma,",
+        "  hello \t world\r\n\x0c foo  ",
+        "café,naïve,日本語",
+        "α😀β,γ😀δ,",
+        "a;b,c:d;e",
+        "a[b]c\\d-e"
+    ]
+
+    let fast_pats: [str] = [
+        "[a-z]+",
+        ",",
+        "::",
+        "[A-Za-z0-9_]+",
+        "\\d+",
+        "\\w+",
+        "\\s+",
+        "[^,]+",
+        "[;,:]",
+        "[^,]",
+        "[\\[\\]\\\\\\-]+"
+    ]
+
+    for pat in fast_pats {
+        assert_fast_matches_general(mut heap, mut cache, pat, texts)
+    }
+
+    // Verify StringPool metadata (java_hash, hasheq, cp_len) for ASCII fast-allocated strings
+    let seq_v = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "[a-z]+", "alpha123beta456gamma"))
+    let cur = seq_v
+    while !cur.is_nil() {
+        let oid = cur.as_obj_id().to_u64()
+        let .List { first, rest, .. } = heap.objs[oid].obj else { break }
+        let sid = first.as_string_id().to_u64()
+        let entry = heap.intern.strings.entries[sid]
+        let (exp_jh, exp_cp) = jolt.vm.intern.hash_and_cp_len(entry.text)
+        assert entry.java_hash == exp_jh
+        assert entry.hasheq == jolt.vm.intern.hash_int(exp_jh)
+        assert entry.cp_len == exp_cp
+        cur = rest
+    }
+    let sp_v = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, ",", "alpha123,beta456,gamma", 0))
+    let sp_cnt = jolt.vm.ops.vec_count(heap, sp_v)
+    assert sp_cnt == 3
+    for idx in 0..sp_cnt {
+        let elem = must_ok_val(jolt.vm.ops.vec_nth(heap, sp_v, idx))
+        let sid = elem.as_string_id().to_u64()
+        let entry = heap.intern.strings.entries[sid]
+        let (exp_jh, exp_cp) = jolt.vm.intern.hash_and_cp_len(entry.text)
+        assert entry.java_hash == exp_jh
+        assert entry.hasheq == jolt.vm.intern.hash_int(exp_jh)
+        assert entry.cp_len == exp_cp
+    }
+}
+
+test "jolt_rt_pr_regex_general_fallback_and_prefilter" {
+    let heap = jolt.vm.heap.Heap.new()
+    let cache = jolt.rt.regex.RegexCache.new()
+
+    // (?i)[a-z]+ falls back to .General and matches mixed case
+    let .Ok(ci_id) = jolt.rt.regex.re_compile(mut cache, "(?i)[a-z]+") else { assert false; return }
+    assert cache.compiled[ci_id.to_u64()].plan is .General
+    let ci_seq = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "(?i)[a-z]+", "AbC123dEf,GHI"))
+    assert jolt.rt.print_read.pr_str(heap, ci_seq) == "(\"AbC\" \"dEf\" \"GHI\")"
+    let ci_sp = must_ok_val(jolt.rt.regex.re_split(mut heap, mut cache, "(?i)[a-z]+", "1aB2Cd3", 0))
+    assert jolt.rt.print_read.pr_str(heap, ci_sp) == "[\"1\" \"2\" \"3\"]"
+    assert must_ok_str(jolt.rt.regex.re_replace_all(mut cache, "(?i)[a-z]+", "1aB2Cd3", "_")) == "1_2_3"
+
+    // ([a-z]+) capture group falls back to .General, exercises Matcher reuse & search_u16 range prefilter
+    let .Ok(cap_id) = jolt.rt.regex.re_compile(mut cache, "([a-z]+)") else { assert false; return }
+    assert cache.compiled[cap_id.to_u64()].plan is .General
+    let cap_seq = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "([a-z]+)", "123abc456def789"))
+    assert jolt.rt.print_read.pr_str(heap, cap_seq) == "([\"abc\" \"abc\"] [\"def\" \"def\"])"
+    let cap_rep = must_ok_str(jolt.rt.regex.re_replace_all(mut cache, "([a-z]+)", "123abc456def789", "<$$1>"))
+    assert cap_rep == "123<abc>456<def>789"
+    // Emoji before ASCII match: ensures search_u16 prefilter skips surrogate pairs cleanly
+    let cap_emoji = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "([a-z]+)", "😀😀abc😀def"))
+    assert jolt.rt.print_read.pr_str(heap, cap_emoji) == "([\"abc\" \"abc\"] [\"def\" \"def\"])"
+    let lit_emoji = must_ok_val(jolt.rt.regex.re_seq(mut heap, mut cache, "(foo)", "😀😀foo😀foo"))
+    assert jolt.rt.print_read.pr_str(heap, lit_emoji) == "([\"foo\" \"foo\"] [\"foo\" \"foo\"])"
+}
