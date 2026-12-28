@@ -615,6 +615,30 @@ test "jolt_rt_core_seq_and_transducers" {
     expect_i64(vm, jolt.rt.core_natives.call_with_host(mut vm, mut rt, cf, [fx(1), fx(2)]).ok() ?? fx(-1), 99)
 }
 
+test "jolt_rt_core_assoc_in_persistent_map_paths" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [m (with-meta (zipmap (range 20) (range 20)) {:root true})
+          path [nil :item false]
+          n (assoc-in m path :stored)
+          p (assoc-in n path nil)
+          more (vec (range 33))]
+      (and (= (get-in n path) :stored)
+           (nil? (get-in p path :missing))
+           (= :missing (get-in m path :missing))
+           (= (meta n) (meta m))
+           (= (get p 10) 10)
+           (identical? n (assoc-in n path :stored))
+           (= (assoc-in nil [:a] 1) {:a 1})
+           (= (assoc-in {:a [1]} [:a 0] 2) {:a [2]})
+           (= (get-in (assoc-in {} more 4) more) 4)
+           (= (try (assoc-in {:a 1} [:a :b] 2)
+                   (catch ClassCastException _ :bad))
+              :bad)))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
 test "jolt_rt_core_fnil_update_fixed_and_variadic" {
     let (vm, rt) = boot_vm()
     let src = """

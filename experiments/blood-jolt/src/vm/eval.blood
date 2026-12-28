@@ -4990,6 +4990,32 @@ priv fn needs_host_jvm_eq(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jol
     false
 }
 
+// A rootless key vector has at most 32 entries. Walk its packed slice
+// directly, checking the whole path before allocating on the way out.
+// Unsupported receivers fall through to the ordinary assoc-in dispatch.
+priv fn assoc_in_map_slice(
+    mut heap: jolt.vm.heap.Heap,
+    coll: jolt.vm.value.JVal,
+    off: u64,
+    end: u64,
+    val: jolt.vm.value.JVal
+) -> Option<jolt.vm.value.JVal> {
+    let m = if coll.is_nil() { heap.empty_map_val } else { coll }
+    if !m.is_obj() { return .None }
+    let u = m.as_obj_id().to_u64()
+    if u >= heap.objs.len() || !heap.objs[u].alive
+        || !(heap.objs[u].obj is .ArrayMap { .. } | .HashMap { .. }) {
+        return .None
+    }
+    let key = jolt.vm.value.JVal { word: heap.jval_slab.get(off) }
+    let updated = if off + 1 == end { val } else {
+        let child = jolt.vm.ops.map_get(heap, m, key, jolt.vm.value.JVal.nil())
+        let .Some(next) = assoc_in_map_slice(mut heap, child, off + 1, end, val) else { return .None }
+        next
+    }
+    jolt.vm.ops.map_assoc(mut heap, m, key, updated).ok()
+}
+
 priv fn fast_eval_small(
     mut vm: Vm,
     hid: u32,
@@ -6016,6 +6042,16 @@ priv fn fast_eval_small(
                 return .Some(.Ok(wrap_host_fn_with_meta(mut vm.heap, a0, a1)))
             }
             .Some(fast_map_err(mut vm, jolt.vm.ops.coll_with_meta(mut vm.heap, a0, a1)))
+        }
+        HFN_ST_ASSOC_IN => {
+            if argc != 3 || !a1.is_obj() { return .None }
+            let u = a1.as_obj_id().to_u64()
+            if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .None }
+            let .Vector { root, tail_off, tail_len, .. } = vm.heap.objs[u].obj else { return .None }
+            if root != jolt.vm.value.NO_ID || tail_len == 0 { return .None }
+            let off = tail_off.to_u64()
+            let .Some(rv) = assoc_in_map_slice(mut vm.heap, a0, off, off + tail_len.to_u64(), a2) else { return .None }
+            .Some(.Ok(rv))
         }
         HFN_ST_GET_IN => {
             if argc != 2u64 && argc != 3u64 { return .None }
