@@ -2110,3 +2110,28 @@ test "jolt_comp_inline_private_escape_and_rebinding" {
         assert jolt.comp.escape.analyze(vm.protos[outer.to_u64() - 1]).is_some() == (candidate == "(fn [k] (k (+ 1 2)))")
     }
 }
+
+test "jolt_comp_primitive_operands_borrow_only_immutable_locals" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    let reader = jolt.comp.form.ReadContext.with_ns("user")
+    let .Ok(.Some(f)) = jolt.comp.form.read_one_form(mut vm.heap, mut reader, "(fn [x y] (inc (+ x y)))") else {
+        assert false
+        return
+    }
+    let .Ok(outer) = jolt.comp.compiler.compile_form_to_proto(mut vm, "user", f, "local_operands") else {
+        assert false
+        return
+    }
+    let body = vm.protos[outer.to_u64() - 1]
+    for word in body.code { assert jolt.vm.bytecode.dec_op(word) != jolt.vm.bytecode.OP_MOVE }
+    let src = """
+      (let [x 5 y 8 calls (atom []) touch (fn [z] (swap! calls conj z) z)]
+        [(+ x x x x) x (- y x) (+ (touch x) (touch y) (touch x)) @calls
+         ((fn [z] (+ x z)) y) (let [x y] (* x x))
+         (loop [a x b y i 0] (if (< i 3) (recur b (+ a b) (inc i)) [a b]))
+         (letfn [(f [n] (if (nil? n) 0 (+ n (f nil))))] (f x))])
+    """
+    assert eval_rt_pr(mut vm, mut rt, src) == "[20 5 3 18 [5 8 5] 13 64 [21 34] 5]"
+}

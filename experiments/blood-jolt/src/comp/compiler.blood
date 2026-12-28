@@ -3503,6 +3503,26 @@ priv fn is_unshadowed_in_cur_ns_cached(env: jolt.vm.var_ns.VmEnv, cnid: u32, nam
     true
 }
 
+// Primitive bytecodes have independent source registers. A lexical value
+// already in this frame needs no copy. Fields, mutable cells, captures
+// and Var reads retain their original evaluation order and temporaries.
+priv fn compile_operand(
+    mut vm: jolt.vm.eval.Vm, mut cs: CompState,
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>,
+    form: jolt.vm.value.JVal
+) -> Result<u16, CompileDiag> {
+    if jolt.comp.form.symbol_spelling_id(vm.heap, form) is .Some(id) {
+        let entry = vm.heap.intern.sym_spellings.entries[id.to_u64()]
+        if entry.ns.is_none() && find_local_in_frame(cs.frames[cur_top(cs)], entry.name) is .Some(slot)
+            && !slot.is_field && !slot.is_mut_cell {
+            return .Ok(slot.reg)
+        }
+    }
+    let reg = alloc_reg(mut cs)
+    compile_expr(mut vm, mut cs, host_dispatch, form, reg, false, false)?
+    .Ok(reg)
+}
+
 priv fn try_compile_core_intrinsic(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
@@ -3570,16 +3590,14 @@ priv fn try_compile_core_intrinsic(
         }
         if uni_op is .Some(op) {
             let saved = saved_regs(cs)
-            let ar = alloc_reg(mut cs)
-            compile_expr(mut vm, mut cs, host_dispatch, args[0], ar, false, false)?
+            let ar = compile_operand(mut vm, mut cs, host_dispatch, args[0])?
             emit_abc_or_wide(mut cs, op, dst, ar, 0u16)
             reset_regs_to(mut cs, saved)
             return .Ok(true)
         }
         if name == "nil?" {
             let saved = saved_regs(cs)
-            let ar = alloc_reg(mut cs)
-            compile_expr(mut vm, mut cs, host_dispatch, args[0], ar, false, false)?
+            let ar = compile_operand(mut vm, mut cs, host_dispatch, args[0])?
             let j_nil = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_NIL, ar)
             emit_load_bool(mut cs, dst, false)
             let j_end = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16)
@@ -3591,8 +3609,7 @@ priv fn try_compile_core_intrinsic(
         }
         if name == "not" {
             let saved = saved_regs(cs)
-            let ar = alloc_reg(mut cs)
-            compile_expr(mut vm, mut cs, host_dispatch, args[0], ar, false, false)?
+            let ar = compile_operand(mut vm, mut cs, host_dispatch, args[0])?
             let j_f = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, ar)
             emit_load_bool(mut cs, dst, false)
             let j_end = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0u16)
@@ -3637,10 +3654,8 @@ priv fn try_compile_core_intrinsic(
         }
         if bin_op is .Some(op) {
             let saved = saved_regs(cs)
-            let b = alloc_reg(mut cs)
-            let c = alloc_reg(mut cs)
-            compile_expr(mut vm, mut cs, host_dispatch, args[0], b, false, false)?
-            compile_expr(mut vm, mut cs, host_dispatch, args[1], c, false, false)?
+            let b = compile_operand(mut vm, mut cs, host_dispatch, args[0])?
+            let c = compile_operand(mut vm, mut cs, host_dispatch, args[1])?
             emit_abc_or_wide(mut cs, op, dst, b, c)
             reset_regs_to(mut cs, saved)
             return .Ok(true)
@@ -3666,12 +3681,14 @@ priv fn try_compile_core_intrinsic(
             let saved = saved_regs(cs)
             let n = args.len()
             let arg_regs: Vec<u16> = Vec.with_capacity(n)
-            for i in 0..n {
-                let ar = alloc_reg(mut cs)
-                compile_expr(mut vm, mut cs, host_dispatch, args[i], ar, false, false)?
-                arg_regs.push(ar)
+            // Keep the accumulator separate from the operands, including
+            // repeated reads of the same lexical value.
+            let acc_r = alloc_reg(mut cs)
+            compile_expr(mut vm, mut cs, host_dispatch, args[0], acc_r, false, false)?
+            arg_regs.push(acc_r)
+            for i in 1..n {
+                arg_regs.push(compile_operand(mut vm, mut cs, host_dispatch, args[i])?)
             }
-            let acc_r = arg_regs[0]
             let last_idx = n - 1
             for i in 1..last_idx {
                 emit_abc_or_wide(mut cs, op, acc_r, acc_r, arg_regs[i])
