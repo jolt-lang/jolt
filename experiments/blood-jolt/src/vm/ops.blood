@@ -4578,7 +4578,8 @@ priv fn vec_do_assoc(mut heap: jolt.vm.heap.Heap, edit_id: u64, level: u8, node_
         _ => (0u64, jolt.vm.value.NO_ID, idx)
     }
     let updated = vec_do_assoc(mut heap, edit_id, level - 5, existing, next_idx, val)
-    vec_node_set_child(mut heap, ret, sub_idx, updated)
+    // An editable subtree may already contain the update.
+    if updated != existing { vec_node_set_child(mut heap, ret, sub_idx, updated) }
     ret
 }
 
@@ -6034,7 +6035,7 @@ pub fn tvec_assoc(mut heap: jolt.vm.heap.Heap, tv: jolt.vm.value.JVal, idx: u32,
         return .Ok(tv)
     }
     let new_root = vec_do_assoc(mut heap, edit_id, shift, root, idx, val)
-    tvec_set_root(mut heap, u, new_root)
+    if new_root != root { tvec_set_root(mut heap, u, new_root) }
     .Ok(tv)
 }
 
