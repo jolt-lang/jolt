@@ -1991,3 +1991,39 @@ test "jolt_comp_literal_base_edit_chains_and_max_group_8" {
     assert assoc_when_2 == 1u64
     assert bad_host_2 == 0u64
 }
+
+priv fn loop_calls_host(mut vm: jolt.vm.eval.Vm, src: str, hid: u32) -> bool {
+    let rctx = jolt.comp.form.ReadContext.with_ns("user")
+    let .Ok(.Some(form)) = jolt.comp.form.read_one_form(mut vm.heap, mut rctx, src) else { assert false; return false }
+    let .Ok(pid) = jolt.comp.compiler.compile_form_to_proto(mut vm, "user", form, "linear_test") else { assert false; return false }
+    let code = vm.protos[pid.to_u64()].code
+    let pc = 0u64
+    while pc < code.len() {
+        let w = code[pc]
+        if jolt.vm.bytecode.dec_op(w) == jolt.vm.bytecode.OP_CALL_HOST && jolt.vm.bytecode.dec_b(w).to_u32() == hid { return true }
+        pc += jolt.vm.bytecode.instr_word_len(w).to_u64()
+    }
+    false
+}
+
+test "jolt_comp_private_vector_loop" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    let hid = jolt.vm.eval.HFN_ST_CONJ_B
+    let collect = "(loop [v [] i 0] (if (< i 1100) (recur (conj v (* 3 i)) (inc i)) (let [f (fn [] v)] [(count (f)) (nth (f) 1099)])))"
+    assert loop_calls_host(mut vm, collect, hid)
+    assert eval_rt_pr(mut vm, mut rt, collect) == "[1100 3297]"
+    assert eval_rt_pr(mut vm, mut rt, "(loop [i 0 v []] (if (< i 0) (recur (inc i) (conj v i)) (identical? v [])))") == "true"
+    let keep = "(loop [i 0 v [] old []] (if (< i 3) (recur (inc i) (conj v i) v) [v old]))"
+    assert !loop_calls_host(mut vm, keep, hid)
+    assert eval_rt_pr(mut vm, mut rt, keep) == "[[0 1 2] [0 1]]"
+    let nested = "(loop [i 0 v []] (if (< i 2) (recur (inc i) (conj v v)) v))"
+    assert !loop_calls_host(mut vm, nested, hid)
+    assert eval_rt_pr(mut vm, mut rt, nested) == "[[] [[]]]"
+    let other = "(loop [i 0 v []] (if (< i 1) (recur (inc i) (conj v i)) (if (< i 2) (recur 2 (conj v :x)) v)))"
+    assert !loop_calls_host(mut vm, other, hid)
+    assert eval_rt_pr(mut vm, mut rt, other) == "[0 :x]"
+    assert !loop_calls_host(mut vm, "(loop [i 0 v ^{:x 1} []] (if (< i 5) (recur (inc i) (conj v i)) (meta v)))", hid)
+    assert !loop_calls_host(mut vm, "(loop [i 0 v []] (if (< i 5) (recur (inc i) (conj v (identity i))) v))", hid)
+}

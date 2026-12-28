@@ -1,0 +1,86 @@
+namespace jolt.comp.linear
+
+// A loop-carried collection can be edited in place if each version flows
+// exclusively into the next edit. Prove this on emitted bytecode, after
+// macro expansion, local resolution and parallel recur argument evaluation.
+// The exit expression itself is unrestricted: it sees a persistent value.
+@derive(Copy)
+pub struct Builder {
+    pub branch_pc: u64
+    pub edit: u64
+    pub back: u64
+    pub exit: u64
+}
+
+priv fn relocatable_exit(code: [u32], start: u64) -> bool {
+    let pc = start
+    while pc < code.len() {
+        let word = code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        // A second recur, absolute target or side table needs relocation.
+        if op == jolt.vm.bytecode.OP_WIDE_JUMP || op == jolt.vm.bytecode.OP_SWITCH_TABLE
+            || op == jolt.vm.bytecode.OP_PUSH_HANDLER { return false }
+        if op >= jolt.vm.bytecode.OP_JUMP && op <= jolt.vm.bytecode.OP_JUMP_IF_EQ
+            && pc.to_i64() + 1 + jolt.vm.bytecode.dec_sbx(word).to_i64() < start.to_i64() { return false }
+        pc += jolt.vm.bytecode.instr_word_len(word).to_u64()
+    }
+    true
+}
+
+pub fn analyze(code: [u32], param: u16, first_temp: u16) -> Option<Builder> {
+    if param > 255 || first_temp > 255 { return .None }
+    // live is the unique permitted reader. A move transfers permission,
+    // but leaves the source forbidden until that register is overwritten.
+    let live = param.to_u64()
+    let aliases: [bool; 256] = [false; 256]
+    aliases[live] = true
+    let branch_pc = code.len()
+    let exit = code.len()
+    let edit = code.len()
+    for pc in 0..code.len() {
+        let word = code[pc]
+        let op = jolt.vm.bytecode.dec_op(word)
+        let a = jolt.vm.bytecode.dec_a(word).to_u64()
+        let b = jolt.vm.bytecode.dec_b(word).to_u64()
+        let c = jolt.vm.bytecode.dec_c(word).to_u64()
+        if op == jolt.vm.bytecode.OP_JUMP {
+            if pc.to_i64() + 1 + jolt.vm.bytecode.dec_sbx(word).to_i64() != 0
+                || live != param.to_u64() || edit == code.len() || exit <= pc
+                || exit > code.len() || !relocatable_exit(code, exit) { return .None }
+            return .Some(Builder { branch_pc, edit, back: pc, exit })
+        }
+        if op == jolt.vm.bytecode.OP_JUMP_IF_FALSY || op == jolt.vm.bytecode.OP_JUMP_IF_TRUTHY {
+            let diff = jolt.vm.bytecode.dec_sbx(word)
+            if diff <= 0 || aliases[a] || branch_pc != code.len() { return .None }
+            branch_pc = pc
+            exit = pc + 1 + diff.to_u64()
+            continue
+        }
+        if op == jolt.vm.bytecode.OP_MOVE && aliases[b] {
+            if b != live || pc < branch_pc || (a < first_temp.to_u64() && a != param.to_u64()) { return .None }
+            aliases[a] = true
+            live = a
+            continue
+        }
+        if op == jolt.vm.bytecode.OP_CONJ {
+            if b != live || aliases[c] || pc < branch_pc || edit != code.len() { return .None }
+            edit = pc
+            live = a
+            aliases[a] = true
+            continue
+        }
+        // Unknown calls can capture the continuation and re-enter the
+        // loop with a previous version. Only allow primitive computations.
+        if a == live { return .None }
+        if (op >= jolt.vm.bytecode.OP_ADD && op <= jolt.vm.bytecode.OP_GE)
+            && op != jolt.vm.bytecode.OP_EQ {
+            if aliases[b] || aliases[c] { return .None }
+        } else if op != jolt.vm.bytecode.OP_MOVE && op != jolt.vm.bytecode.OP_GET_VAR_IC
+            && op != jolt.vm.bytecode.OP_GET_UPVAL
+            && !(op >= jolt.vm.bytecode.OP_LOAD_NIL && op <= jolt.vm.bytecode.OP_LOAD_CONST) {
+            return .None
+        }
+        aliases[a] = false
+    }
+    .None
+}

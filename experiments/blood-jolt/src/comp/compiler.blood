@@ -3970,6 +3970,34 @@ priv fn compile_letfn_star(
     res
 }
 
+// Substitute the private edit inside the cycle and freeze its result
+// before entering user code. All jumps in the exit move as a unit.
+priv fn lower_private_builder(mut vm: jolt.vm.eval.Vm, mut cs: CompState, start: u32, param: u16) {
+    let t = cur_top(cs)
+    if cs.force_wide_jumps || cs.has_wide_jump_overflow || cs.frames[t].max_regs > 250 { return }
+    let saved = saved_regs(cs)
+    let end = cs.frames[t].code.len()
+    let .Some(plan) = jolt.comp.linear.analyze(cs.frames[t].code.view_of()[start.to_u64()..end], param, saved) else { return }
+    let body: Vec<u32> = Vec.with_capacity(end - start.to_u64())
+    for pc in start.to_u64()..end { body.push(cs.frames[t].code[pc]) }
+    cs.frames[t].code.truncate(start.to_u64())
+    cs.frames[t].next_reg = cs.frames[t].max_regs
+    emit_host_call(mut vm, mut cs, "__st/transient", param, [param])
+    let header = cur_pc(cs)
+    for pc in 0..plan.edit { cs.frames[t].code.push(body[pc]) }
+    let word = body[plan.edit]
+    let dst = jolt.vm.bytecode.dec_a(word).to_u16()
+    let b = jolt.vm.bytecode.dec_b(word).to_u16()
+    let c = jolt.vm.bytecode.dec_c(word).to_u16()
+    emit_host_call(mut vm, mut cs, "__st/conj!", dst, [b, c])
+    for pc in plan.edit + 1..plan.back { cs.frames[t].code.push(body[pc]) }
+    emit_jump_to(mut cs, header)
+    patch_jump(mut cs, header + plan.branch_pc.to_u32(), cur_pc(cs))
+    emit_host_call(mut vm, mut cs, "__st/persistent!", param, [param])
+    for pc in plan.exit..body.len() { cs.frames[t].code.push(body[pc]) }
+    reset_regs_to(mut cs, saved)
+}
+
 priv fn compile_loop_star(
     mut vm: jolt.vm.eval.Vm,
     mut cs: CompState,
@@ -3993,6 +4021,7 @@ priv fn compile_loop_star(
     let param_regs: Vec<u16> = []
     let param_names: Vec<str> = []
     let param_prim_types: Vec<ExprType> = []
+    let builders: Vec<u16> = []
     let i: u64 = 0
     while i < binds.len() {
         let .Some(nm) = jolt.comp.form.symbol_name(vm.heap, binds[i]) else {
@@ -4008,6 +4037,10 @@ priv fn compile_loop_star(
         }
         let r = alloc_reg(mut cs)
         compile_expr(mut vm, mut cs, host_dispatch, binds[i + 1], r, false, false)?
+        if jolt.comp.form.is_vector(vm.heap, binds[i + 1])
+            && jolt.vm.ops.vec_count(vm.heap, binds[i + 1]) == 0 && !has_user_meta(vm.heap, binds[i + 1]) {
+            builders.push(r)
+        }
         param_regs.push(r)
         param_names.push(nm.clone())
         param_prim_types.push(prim_et)
@@ -4038,6 +4071,9 @@ priv fn compile_loop_star(
     })
     let body = args[1..args.len()]
     let res = compile_do_body(mut vm, mut cs, host_dispatch, body, dst, in_tail, true)
+    if res is .Ok(_) {
+        for r in builders { lower_private_builder(mut vm, mut cs, loop_pc, r) }
+    }
     let rlen = cs.frames[cur_top(cs)].recur_targets.len()
     cs.frames[cur_top(cs)].recur_targets.truncate(rlen - 1)
     jolt.comp.expander.pop_locals(mut cs.exp, undo_list)
