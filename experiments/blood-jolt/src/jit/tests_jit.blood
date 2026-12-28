@@ -6588,6 +6588,39 @@ test "jolt_jit_sparkplug_seq_intr_miss_and_host_preds" {
     }
 }
 
+test "jolt_jit_sparkplug_numeric_predicates_on_float32_and_heap_values" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !(jolt.jit.host.detect_target().arch is .Arm64) { return }
+            for hid in [jolt.vm.eval.HFN_CORE_NUMBER_Q, jolt.vm.eval.HFN_CORE_INTEGER_Q, jolt.vm.eval.HFN_CORE_INT_Q] {
+                for i in 0..5u64 {
+                    let vm = jolt.vm.eval.Vm.new()
+                    let x = match i {
+                        0 => jolt.vm.value.JVal.float32(2.0f32)
+                        1 => vm.heap.empty_vec_val
+                        2 => jolt.vm.heap.alloc_obj(mut vm.heap, .BigInt(jolt.vm.ops.bigint_from_i64(std.i64.MAX)))
+                        3 => vm.heap.empty_map_val
+                        _ => jolt.vm.value.JVal.fixnum(-1)
+                    }
+                    let proto = make_proto("numeric-predicate", 2, 3, [
+                        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_CALL, 2, 0, 1),
+                        jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+                    ], [])
+                    let .Ok(pid) = jolt.vm.eval.register_proto(mut vm, proto) else { assert false; return }
+                    vm.protos[pid.to_u64()].call_count = 5
+                    let args = [jolt.vm.value.JVal.host_fn_id(hid), x]
+                    let nil = jolt.vm.value.JVal.nil()
+                    let .Some(.Ok(expected)) = jolt.vm.eval.try_call_pure_builtin_small(mut vm, hid, 1, x, nil, nil, nil)
+                        else { assert false; return }
+                    let (result, _, _, yields) = run_sparkplug_test_vm(mut vm, pid, args, 10_000, 1)
+                    assert result.ok() == .Some(expected)
+                    if i != 2 { assert yields == 0 }
+                }
+            }
+        }
+    }
+}
+
 test "jolt_jit_sparkplug_x64_compile_and_stub_encoding" {
     // Runs on ALL host architectures (byte-level encoding & compile verification).
     let ra = jolt.jit.x64_asm.AsmBuf.new()

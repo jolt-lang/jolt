@@ -2539,24 +2539,36 @@ priv fn emit_sp_h1_arith_and_tags(
     a.cmp_imm(jolt.jit.arm64_asm.X15, 1u16)
     emit_sp_ret_bool(mut a, jolt.jit.arm64_asm.COND_LS)
 
+    let numeric_obj = a.new_label()
     a.bind_label(l_num_q)
-    a.movz(jolt.jit.arm64_asm.X15, 0xFFF8u16, 48u8)
+    // Doubles and fixnums precede all immediate tags. Float32 has
+    // its own immediate subtag, independent of the double encoding.
+    a.movz(jolt.jit.arm64_asm.X15, jolt.vm.value.TAG16_IMM.to_u16(), 48u8)
     a.cmp_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X15)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_LO, hit_true)
-    a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X3, 48)
-    a.sub_imm_lsl12(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 0xF)
-    a.cmp_imm(jolt.jit.arm64_asm.X15, 0xFF8)
+    a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X3, 32)
+    a.mov_imm64(jolt.jit.arm64_asm.X14, jolt.vm.value.TAG32_FLOAT32)
+    a.cmp_reg(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X14)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
-    a.cmp_imm(jolt.jit.arm64_asm.X15, 0xFFB)
-    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
-    let _ = a.b_label(hit_false)
+    let _ = a.b_label(numeric_obj)
 
     a.bind_label(l_intg_q)
     a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X3, 48)
     a.sub_imm_lsl12(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X15, 0xF)
     a.cmp_imm(jolt.jit.arm64_asm.X15, 0xFF8)
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, hit_true)
-    a.cmp_imm(jolt.jit.arm64_asm.X15, 0xFFB)
+
+    a.bind_label(numeric_obj)
+    a.lsr_imm(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X3, 48)
+    a.mov_imm64(jolt.jit.arm64_asm.X14, jolt.vm.value.TAG16_OBJ)
+    a.cmp_reg(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X14)
+    let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_NE, hit_false)
+    // Boxed numeric values use the generic mirror tag. Only a valid
+    // specific tag proves that a heap value is non-numeric.
+    emit_sp_load_obj_meta(mut a, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X13, jolt.jit.arm64_asm.X14, jolt.jit.arm64_asm.X15, miss_lbl)
+    a.ubfx(jolt.jit.arm64_asm.X15, jolt.jit.arm64_asm.X13, 0, 8)
+    let _ = a.cbz_label(jolt.jit.arm64_asm.X15, miss_lbl)
+    a.cmp_imm(jolt.jit.arm64_asm.X15, SP_OBJ_OTHER_NON_LAZY.to_u16())
     let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, miss_lbl)
     let _ = a.b_label(hit_false)
 
