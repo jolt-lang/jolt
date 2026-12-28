@@ -758,8 +758,8 @@ priv fn seq_step(mut vm: jolt.vm.eval.Vm, mut rt: jolt.rt.core_natives.RuntimeHo
             let r = jolt.vm.ops.btree_seq_next(mut vm.heap, v)
             .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [f, r]))
         }
-        .MapEntry { key, val } => {
-            let rest = jolt.vm.ops.list_from_slice(mut vm.heap, [val])
+        .MapEntry { key, .. } => {
+            let rest = jolt.vm.ops.vec_seq_new(mut vm.heap, v, 1, 2, false)
             .Ok(jolt.vm.ops.vec_from_slice(mut vm.heap, [key, rest]))
         }
         .StringSeq { str_val, idx } => {

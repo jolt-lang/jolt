@@ -2322,11 +2322,9 @@ priv fn fast_seq_prim_eval(
                 return .Some(if kind == 2u8 { vm.heap.empty_list_val } else { nil_v })
             }
         }
-        .MapEntry { key, val } => {
-            if kind == 0u8 { return .Some(cur) }
+        .MapEntry { key, .. } => {
             if kind == 1u8 { return .Some(key) }
-            let r = jolt.vm.ops.list_from_slice(mut vm.heap, [val])
-            return .Some(r)
+            return .Some(jolt.vm.ops.vec_seq_new(mut vm.heap, cur, if kind == 0 { 0 } else { 1 }, 2, false))
         }
         .LongRange { .. } | .Range { .. } | .ChunkedSeq { .. } | .StringSeq { .. } | .Queue { .. }
         | .BTreeSeq { .. } | .VecSeq { .. }

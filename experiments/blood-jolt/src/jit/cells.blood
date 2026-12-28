@@ -47,6 +47,9 @@ priv fn active_regs(engine: jolt.jit.runtime.JitEngine, n: u64) -> u64 {
     size
 }
 
+pub const ENTRY_TAIL_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_VECSEQ
+    | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8) | (1u64 << 32)
+
 pub const LAZY_META: u64 = jolt.jit.compiler_arm64.SP_OBJ_LAZY_UNREALIZED
     | (jolt.jit.compiler_arm64.SP_OF_FLAG_VALID << 8)
 
@@ -89,6 +92,11 @@ priv fn allocate(mut heap: jolt.vm.heap.Heap, header: u64, x: u64, y: u64) -> u3
     if (header & 0xFF) == jolt.jit.compiler_arm64.SP_OBJ_CONS {
         return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .Cons {
             first: a, more: b, meta: jolt.vm.value.JVal.nil()
+        })
+    }
+    if header == ENTRY_TAIL_META {
+        return jolt.vm.heap.alloc_obj_id_no_dirty(mut heap, .VecSeq {
+            vec_val: b, idx: 1, end: 2, rev: false, meta: jolt.vm.value.JVal.nil()
         })
     }
     if header == LAZY_META {

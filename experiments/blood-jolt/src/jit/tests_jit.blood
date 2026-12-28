@@ -6181,6 +6181,34 @@ priv fn make_mock_seq_proto(name: str, miss_val: jolt.vm.value.JVal) -> jolt.vm.
     }
 }
 
+test "jolt_jit_entry_sequence_views_across_exits" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let nil_v = jolt.vm.value.JVal.nil()
+            let e = jolt.vm.heap.alloc_obj(mut vm.heap, .MapEntry { key: nil_v, val: vm.heap.empty_vec_val })
+            for op in [jolt.vm.bytecode.OP_SEQ, jolt.vm.bytecode.OP_REST, jolt.vm.bytecode.OP_NEXT] {
+                let pb = jolt.rt.seq_transduce.ProtoBuilder.new("entry-view", "test", 3)
+                pb.add_arity(1, false)
+                // Exercise the escape window as well as the reserved prefix.
+                for _ in 0..jolt.jit.cells.RESERVED + 2 { pb.emit_abc(op, 1, 0, 0) }
+                pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+                let pid = pb.finish(mut vm)
+                vm.protos[pid.to_u64()].call_count = 5
+                for steps in [1u64, 10000] {
+                    let (res, _, _, _) = run_sparkplug_test_vm(mut vm, pid, [e], steps, 1)
+                    let .Ok(out) = res else { assert false; return }
+                    let .VecSeq { vec_val, idx, end, rev, meta } = vm.heap.objs[out.as_obj_id().to_u64()].obj else { assert false; return }
+                    assert vec_val == e && !rev && end == 2 && meta.is_nil()
+                    assert idx == (if op == jolt.vm.bytecode.OP_SEQ { 0u32 } else { 1u32 })
+                    assert jolt.vm.ops.seq_first(mut vm.heap, out) == (if idx == 0 { nil_v } else { vm.heap.empty_vec_val })
+                }
+            }
+        }
+    }
+}
+
 test "jolt_jit_vector_sequence_values_and_branch_only_calls" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {
