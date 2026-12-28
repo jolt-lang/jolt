@@ -619,6 +619,38 @@ test "jolt_rt_core_seq_and_transducers" {
     expect_i64(vm, jolt.rt.core_natives.call_with_host(mut vm, mut rt, cf, [fx(1), fx(2)]).ok() ?? fx(-1), 99)
 }
 
+test "jolt_rt_core_projected_assoc_in_preserves_rebind_and_replay" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [events (atom [])
+          mark (fn [v] (swap! events conj v) v)
+          store (fn [k] (assoc-in (mark {}) [(mark :a) (mark k)] (mark 17)))
+          normal (store :x)
+          rebound (with-redefs [assoc-in vector] (store :y))
+          slot 0
+          idx :a
+          meta-path (with-redefs [assoc-in (fn [_ ks _] (meta ks))]
+                      (assoc-in {} ^{:important true} [idx] 1))
+          cc (jolt.scheme/proc "call/cc")
+          k (atom nil)
+          seen (atom [])
+          outcome (with-redefs [assoc-in (fn [_ ks v] (swap! seen conj ks) v)]
+                    (assoc-in {} [idx slot] (cc (fn [stop] (reset! k stop) 0))))
+          _ (if (= outcome 0) (@k 1) nil)]
+      (and (= normal {:a {:x 17}})
+           (= rebound [{} [:a :y] 17])
+           (= @events [{} :a :x 17 {} :a :y 17])
+           (= {:a :one} (assoc-in nil [idx] :one))
+           (= {:a [2]} (assoc-in {:a [1]} [idx slot] 2))
+           (= {:a [{:b 5}]} (assoc-in {:a [{}]} [idx slot :b] 5))
+           (= :bad (try (assoc-in {:a 1} [idx slot] 3) (catch ClassCastException _ :bad)))
+           (:important meta-path)
+           (= 1 outcome) (= 2 (count @seen))
+           (identical? (first @seen) (last @seen))))
+    """
+    assert core(mut vm, mut rt, "load-string", [sv(mut vm, src)]).is_true()
+}
+
 test "jolt_rt_core_assoc_in_persistent_map_paths" {
     let (vm, rt) = boot_vm()
     let src = """

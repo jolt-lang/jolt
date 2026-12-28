@@ -9354,6 +9354,19 @@ priv fn fast_sparkplug_leaf_helper(
                     }
                     return 0u8
                 }
+                jolt.vm.eval.HFN_ST_ASSOC_IN_KEYS => {
+                    if op_c < 3 || op_c > 10 { return 0u8 }
+                    let base = cur_local_base + op_a
+                    let coll = jolt.vm.value.JVal { word: engine.burst_regs[base + 1] }
+                    let val = jolt.vm.value.JVal { word: engine.burst_regs[base + 2] }
+                    let keys = [jolt.vm.value.JVal.nil(); 8]
+                    for i in 0..(op_c - 2) {
+                        keys[i] = jolt.vm.value.JVal { word: engine.burst_regs[base + i + 3] }
+                    }
+                    let .Some(rv) = jolt.vm.eval.assoc_in_map_keys(mut vm.heap, coll, keys[0..(op_c - 2)], val) else { return 0u8 }
+                    engine.burst_regs[base] = rv.word
+                    return if vm.heap.dirty_objs.is_empty() { 1u8 } else { 2u8 }
+                }
                 jolt.vm.eval.HFN_ST_ASSOC_OWNED => {
                     if op_c != 3u64 { return 0u8 }
                     let coll = jolt.vm.value.JVal { word: engine.burst_regs[cur_local_base + op_a + 1u64] }

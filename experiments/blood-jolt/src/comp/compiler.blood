@@ -3206,7 +3206,7 @@ priv fn is_core_intrinsic_name(name: str) -> bool {
         | "unchecked-add" | "unchecked-subtract" | "unchecked-multiply"
         | "bit-and" | "bit-or" | "bit-xor" | "bit-shift-left" | "bit-shift-right"
         | "unsigned-bit-shift-right" | "=" | "==" | "identical?"
-        | "<" | "<=" | ">" | ">=" | "conj" | "assoc" | "dissoc" | "nth" => true
+        | "<" | "<=" | ">" | ">=" | "conj" | "assoc" | "dissoc" | "nth" | "assoc-in" => true
         _ => false
     }
 }
@@ -3542,6 +3542,44 @@ priv fn try_compile_core_intrinsic(
     dst: u16,
     in_tail: bool
 ) -> Result<bool, CompileDiag> {
+    if name == "assoc-in" && args.len() == 3 && jolt.comp.form.is_vector(vm.heap, args[1])
+        && !has_user_meta(vm.heap, args[1]) {
+        let keys = jolt.comp.form.seq_items(vm.heap, args[1])
+        if keys.is_empty() || keys.len() > 8 { return .Ok(false) }
+        // Constant paths already share an immutable literal.
+        let dynamic_key = for k in keys { if !is_const_literal(vm.heap, k) { break true } } else { false }
+        if !dynamic_key { return .Ok(false) }
+        let .Some(vid) = resolve_var_id_q(vm.env, cs.cur_ns_id, "clojure.core", name) else { return .Ok(false) }
+        let saved = saved_regs(cs)
+        let n = keys.len().to_u16()
+        let base = alloc_reg_block(mut cs, n + 5)
+        let guard = base + n + 4
+        // Capture the actual callee first. On redefinition make the path
+        // before evaluating the value, preserving its identity even if a
+        // continuation captured while computing the value is replayed.
+        emit_abx_or_wide(mut cs, jolt.vm.bytecode.OP_GET_VAR, base, vid)
+        compile_expr(mut vm, mut cs, host_dispatch, args[0], base + 1, false, false)?
+        for i in 0..keys.len() {
+            compile_expr(mut vm, mut cs, host_dispatch, keys[i], base + 4 + i.to_u16(), false, false)?
+        }
+        emit_load_const(mut cs, guard, jolt.vm.value.JVal.host_fn_id(jolt.vm.eval.HFN_ST_ASSOC_IN))
+        emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_IDENTICAL, guard, base, guard)
+        let skip = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_TRUTHY, guard)
+        emit_make_coll(mut cs, jolt.vm.bytecode.OP_MAKE_VEC, jolt.vm.bytecode.WIDE_ARG_MAKE_VEC, base + 2, base + 4, n)
+        patch_jump(mut cs, skip, cur_pc(cs))
+        compile_expr(mut vm, mut cs, host_dispatch, args[2], base + 3, false, false)?
+        let rebound = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_IF_FALSY, guard)
+        emit_move(mut cs, base + 2, base + 1)
+        emit_abc_or_wide(mut cs, jolt.vm.bytecode.OP_CALL_HOST, base + 1, jolt.vm.eval.HFN_ST_ASSOC_IN_KEYS.to_u16(), n + 2)
+        emit_move(mut cs, dst, base + 1)
+        let done = emit_jump_placeholder(mut cs, jolt.vm.bytecode.WIDE_JUMP_UNCOND, 0)
+        patch_jump(mut cs, rebound, cur_pc(cs))
+        let tail = in_tail && cs.frames[cur_top(cs)].extent_depth == 0
+        emit_call(mut cs, dst, base, 3, tail)
+        patch_jump(mut cs, done, cur_pc(cs))
+        reset_regs_to(mut cs, saved)
+        return .Ok(true)
+    }
     if name == "instance?" && args.len() == 2 {
         let saved = saved_regs(cs)
         let cls_r = alloc_reg(mut cs)

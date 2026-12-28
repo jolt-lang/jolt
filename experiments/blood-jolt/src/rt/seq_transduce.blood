@@ -2622,6 +2622,9 @@ pub fn dispatch_seq_host(
         }
         return .Some(.Ok(acc))
     }
+    if fn_name == "assoc-in-keys" && args.len() >= 3 && args.len() <= 10 {
+        return .Some(assoc_in_rec(mut vm, args[0], args[2..args.len()], 0, args[1]))
+    }
     if fn_name == "assoc-in" {
         if args.len() != 3 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "assoc-in expects 3 args"))) }
         let ks = seq_items_pure(vm.heap, args[1])

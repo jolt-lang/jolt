@@ -215,6 +215,7 @@ pub const HFN_CORE_META: u32 = 194
 pub const HFN_CORE_WITH_META: u32 = 195
 pub const HFN_ST_GET_IN: u32 = 196
 pub const HFN_ST_ASSOC_IN: u32 = 197
+pub const HFN_ST_ASSOC_IN_KEYS: u32 = 243
 pub const HFN_ST_MERGE: u32 = 198
 pub const HFN_ST_SELECT_KEYS: u32 = 199
 pub const HFN_ST_ZIPMAP: u32 = 200
@@ -918,6 +919,7 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_CORE_WITH_META, "clojure.core/with-meta")
     reg_builtin_host(mut vm, HFN_ST_GET_IN, "__st/get-in")
     reg_builtin_host(mut vm, HFN_ST_ASSOC_IN, "__st/assoc-in")
+    reg_builtin_host(mut vm, HFN_ST_ASSOC_IN_KEYS, "__st/assoc-in-keys")
     reg_builtin_host(mut vm, HFN_ST_MERGE, "__st/merge")
     reg_builtin_host(mut vm, HFN_ST_SELECT_KEYS, "__st/select-keys")
     reg_builtin_host(mut vm, HFN_ST_ZIPMAP, "__st/zipmap")
@@ -4994,12 +4996,13 @@ priv fn needs_host_jvm_eq(heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jol
     false
 }
 
-// A rootless key vector has at most 32 entries. Walk its packed slice
-// directly, checking the whole path before allocating on the way out.
-// Unsupported receivers fall through to the ordinary assoc-in dispatch.
+// Walk either projected key registers or a rootless vector's slab slice.
+// Check the path before allocating on the way out. Unsupported receivers
+// fall through to the ordinary assoc-in dispatch.
 priv fn assoc_in_map_slice(
     mut heap: jolt.vm.heap.Heap,
     coll: jolt.vm.value.JVal,
+    keys: [jolt.vm.value.JVal],
     off: u64,
     end: u64,
     val: jolt.vm.value.JVal
@@ -5011,13 +5014,21 @@ priv fn assoc_in_map_slice(
         || !(heap.objs[u].obj is .ArrayMap { .. } | .HashMap { .. }) {
         return .None
     }
-    let key = jolt.vm.value.JVal { word: heap.jval_slab.get(off) }
+    let key = if keys.is_empty() { jolt.vm.value.JVal { word: heap.jval_slab.get(off) } } else { keys[off] }
     let updated = if off + 1 == end { val } else {
         let child = jolt.vm.ops.map_get(heap, m, key, jolt.vm.value.JVal.nil())
-        let .Some(next) = assoc_in_map_slice(mut heap, child, off + 1, end, val) else { return .None }
+        let .Some(next) = assoc_in_map_slice(mut heap, child, keys, off + 1, end, val) else { return .None }
         next
     }
     jolt.vm.ops.map_assoc(mut heap, m, key, updated).ok()
+}
+
+pub fn assoc_in_map_keys(
+    mut heap: jolt.vm.heap.Heap, coll: jolt.vm.value.JVal,
+    keys: [jolt.vm.value.JVal], val: jolt.vm.value.JVal
+) -> Option<jolt.vm.value.JVal> {
+    if keys.is_empty() || keys.len() > 8 { return .None }
+    assoc_in_map_slice(mut heap, coll, keys, 0, keys.len(), val)
 }
 
 priv fn fast_eval_small(
@@ -6054,7 +6065,7 @@ priv fn fast_eval_small(
             let .Vector { root, tail_off, tail_len, .. } = vm.heap.objs[u].obj else { return .None }
             if root != jolt.vm.value.NO_ID || tail_len == 0 { return .None }
             let off = tail_off.to_u64()
-            let .Some(rv) = assoc_in_map_slice(mut vm.heap, a0, off, off + tail_len.to_u64(), a2) else { return .None }
+            let .Some(rv) = assoc_in_map_slice(mut vm.heap, a0, [], off, off + tail_len.to_u64(), a2) else { return .None }
             .Some(.Ok(rv))
         }
         HFN_ST_GET_IN => {
@@ -6600,6 +6611,14 @@ priv fn invoke_fast_builtin_regs(
     cur_pc: u32
 ) -> DispatchResult {
     let su = slot.to_u64()
+    if host_fn_id == HFN_ST_ASSOC_IN_KEYS && argc >= 3 && argc <= 10 {
+        let coll = vm.fibers[su].regs[arg_base]
+        let val = vm.fibers[su].regs[arg_base + 1]
+        let keys = vm.fibers[su].regs[(arg_base + 2)..(arg_base + argc)]
+        if assoc_in_map_keys(mut vm.heap, coll, keys, val) is .Some(rv) {
+            return complete_call_with_value(mut vm, slot, ret_reg, rv, is_tail)
+        }
+    }
     if argc <= 4u64 {
         let nil_v = jolt.vm.value.JVal.nil()
         let a0 = if argc >= 1u64 { vm.fibers[su].regs[arg_base] } else { nil_v }
