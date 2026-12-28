@@ -7550,6 +7550,58 @@ test "jolt_jit_keyword_site_switches_layout_and_reads_live_fields" {
     }
 }
 
+test "jolt_jit_gc_reuses_only_stable_mirrors_across_repacking_and_replacement" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            vm.proto_roots.enabled = true
+            let engine = jolt.jit.runtime.JitEngine.new()
+            defer { engine.destroy() }
+            engine.immutable_protos = true
+            engine.sparkplug_enabled = true
+            engine.hot_threshold = 1
+            let k = jolt.vm.value.JVal.fixnum(2)
+            let code: Vec<u32> = [
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_GET, 2, 0, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_NTH, 3, 2, 1),
+                jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 3, 0, 0)
+            ]
+            let p = make_proto("read-stable", 2, 4, code, [])
+            p.call_count = 5
+            let pid = jolt.vm.eval.register_proto(mut vm, p).ok() ?? jolt.vm.value.NO_ID
+            let mark = jolt.vm.heap.root_mark(vm.heap)
+            let m = vm.heap.empty_map_val
+            for pass in 0..5 {
+                let result = jolt.vm.value.JVal.fixnum(if pass < 3 { 42i64 } else { 97i64 })
+                if pass == 0 || pass == 3 {
+                    jolt.vm.heap.pop_roots(mut vm.heap, mark)
+                    let vec = jolt.vm.ops.vec_from_slice(mut vm.heap, [k, k, result])
+                    m = jolt.vm.ops.map_from_pairs(mut vm.heap, [(k, vec)])
+                    jolt.vm.heap.push_root(mut vm.heap, m)
+                }
+                for _ in 0..5000 {
+                    let _ = jolt.vm.heap.alloc_jval_slice_1(mut vm.heap, k)
+                    let _ = jolt.vm.heap.alloc_pair_slice_1(mut vm.heap, k, k)
+                }
+                let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+                let same = jolt.vm.gc.mirrors_match(vm.proto_roots, vm.heap.mirror_gen, engine.synced_heap_gen)
+                if pass == 2 { assert same }
+                if pass == 3 { assert !same }
+                let slot = setup_manual_frame(mut vm, pid, [m, k])
+                vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                vm.fibers[slot.to_u64()].state = .Ready
+                jolt.vm.fiber.enqueue_ready(mut vm, slot)
+                jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut _vm, _gc, _hid, _args =>
+                    .Ok(jolt.vm.value.JVal.nil())
+                }
+                assert vm.fibers[slot.to_u64()].state is .Done
+                assert vm.fibers[slot.to_u64()].result == result
+            }
+        }
+    }
+}
+
 test "jolt_jit_hash_map_flat_mirror_requires_reuse" {
     provide { std.Unsafe } {
         provide { bbp.host.sys.BbpHostSys } {

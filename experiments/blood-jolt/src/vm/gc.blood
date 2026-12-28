@@ -211,10 +211,23 @@ priv struct StableStorage {
     tails_packed: bool
     pairs_packed: bool
     generation: u64
+    mirrors_since: u64
 }
 
 priv fn StableStorage.new() -> StableStorage {
-    StableStorage { ids: [], tails: 0, pairs: 0, tails_packed: false, pairs_packed: false, generation: 0 }
+    StableStorage { ids: [], tails: 0, pairs: 0, tails_packed: false, pairs_packed: false, generation: 0, mirrors_since: 0 }
+}
+
+// Only reuse an entry if the engine has already done a full refresh for
+// this exact graph and both packed prefixes still use the same offsets.
+pub fn mirrors_match(roots: ProtoRoots, current: u64, synced: u64) -> bool {
+    roots.storage.generation == current && roots.storage.mirrors_since != 0
+        && synced >= roots.storage.mirrors_since && synced < current
+}
+
+@inline(always)
+pub fn stable_mirrors(roots: ProtoRoots, wi: u64) -> u64 {
+    stable_word(roots.storage, wi)
 }
 
 @inline(always)
@@ -357,7 +370,13 @@ priv fn trace_stable(
                 .ArrayMap { len, .. } => storage.pairs += len.to_u64()
                 _ => ()
             }
-            jolt.vm.intern.bit_set(mut storage.ids, i)
+            // Hash maps can acquire an offset into the JIT's temporary
+            // lookup pool, which is cleared independently of both slabs.
+            match heap.objs[i].obj {
+                .Vector { .. } | .ArrayMap { .. } | .List { .. } | .Symbol { .. } | .Closure { .. } =>
+                    jolt.vm.intern.bit_set(mut storage.ids, i)
+                _ => ()
+            }
             // Prevent subsequent ownership claims on persistent storage.
             match heap.objs[i].obj {
                 .Vector { .. } | .ArrayMap { .. } | .HashMap { .. } =>
@@ -1100,8 +1119,11 @@ priv fn sweep(
     if storage.generation != heap.mirror_gen {
         storage.tails_packed = false
         storage.pairs_packed = false
+        storage.mirrors_since = 0
     }
     let (tails, pairs, packed) = object_slab_usage(heap, storage)
+    let old_tails = storage.tails_packed
+    let old_pairs = storage.pairs_packed
     let jval_compacted = compact_jval_slab(mut heap, tails, mut storage)
     let pair_compacted = compact_pair_slab(mut heap, pairs, packed, mut storage)
 
@@ -1182,6 +1204,10 @@ priv fn sweep(
     if freed_objs > 0u64 || freed_vec_nodes > 0u64 || jval_compacted || pair_compacted {
         heap.mirror_gen += 1u64
         jolt.vm.heap.clear_dirty(mut heap)
+        if !storage.ids.is_empty() && (storage.mirrors_since == 0
+            || (jval_compacted && !old_tails) || (pair_compacted && !old_pairs)) {
+            storage.mirrors_since = heap.mirror_gen
+        }
     }
 
     storage.generation = heap.mirror_gen

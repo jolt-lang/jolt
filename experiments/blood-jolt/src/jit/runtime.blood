@@ -6510,6 +6510,33 @@ priv fn clear_object_mirrors(mut engine: JitEngine, begin: u64, old_end: u64) {
     for i in 0..slots.len() { slots[i] = 0 }
 }
 
+// Group empty words into contiguous clears. Mixed words cover holes in
+// the stable prefix and need only a handful of individual slot clears.
+@overflow(wrap)
+priv fn clear_dynamic_mirrors(mut engine: JitEngine, roots: jolt.vm.gc.ProtoRoots, old_end: u64) {
+    let end = std.num.min(engine.obj_fast_len, std.num.max(old_end, engine.obj_fast_live_end))
+    let start = 0u64
+    for wi in 0..((end + 63) / 64) {
+        let keep = jolt.vm.gc.stable_mirrors(roots, wi)
+        if keep == 0 { continue }
+        let base = wi * 64
+        if start < base {
+            let slots = engine.obj_fast.slice_mut(start * OF_WORDS, base * OF_WORDS)
+            for i in 0..slots.len() { slots[i] = 0 }
+        }
+        let holes = keep ^ std.u64.MAX
+        while holes != 0 {
+            let oid = base + std.u64.trailing_zeros(holes)
+            if oid >= end { break }
+            let off = oid * OF_WORDS
+            for i in 0..OF_WORDS { engine.obj_fast[off + i] = 0 }
+            holes &= holes - 1
+        }
+        start = base + 64
+    }
+    clear_object_mirrors(mut engine, start, end)
+}
+
 priv fn sync_sparkplug_mirrors(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
     ensure_sparkplug_comp_hids(mut engine, vm)
     sync_proto_ver_table(mut engine, vm)
@@ -6543,6 +6570,8 @@ priv fn sync_sparkplug_mirrors(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) -
         vm.env.dirty_vars.clear()
     }
     let prev_vc = engine.vec_tail_cache_len
+    let reuse = !arena_mirrors_stale(vm.heap)
+        && jolt.vm.gc.mirrors_match(vm.proto_roots, vm.heap.mirror_gen, engine.synced_heap_gen)
     // Arena promotion reuses both object and trie node ids. The heap
     // records their low watermarks independently. Cached trie offsets
     // have no object header to guard them against a recycled node id.
@@ -6586,9 +6615,14 @@ priv fn sync_sparkplug_mirrors(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm) -
         // in one sequential pass and visit only set bits in the live map.
         // On first use all slots are already zeroed.
         let o_end = vm.heap.objs.len()
-        if !first_sync { clear_object_mirrors(mut engine, 0, o_end) }
+        if reuse {
+            clear_dynamic_mirrors(mut engine, vm.proto_roots, o_end)
+        } else if !first_sync {
+            clear_object_mirrors(mut engine, 0, o_end)
+        }
         for wi in 0..vm.heap.obj_alive_bits.len() {
             let bits = vm.heap.obj_alive_bits[wi]
+            if reuse { bits &= jolt.vm.gc.stable_mirrors(vm.proto_roots, wi) ^ std.u64.MAX }
             while bits != 0 {
                 let oid = wi * 64 + std.u64.trailing_zeros(bits)
                 write_obj_fast_entry(mut engine, vm.heap, oid)
