@@ -234,6 +234,7 @@ pub const HFN_CORE_SUB_PROMOTE: u32 = 212
 pub const HFN_CORE_MUL_PROMOTE: u32 = 213
 pub const HFN_RT_ATOM_RESET_FAST: u32 = 214
 pub const HFN_RT_ATOM_CAS_FAST: u32 = 215
+pub const HFN_RT_ATOM_TRY_CAS: u32 = 249
 pub const HFN_ST_TRY_FOLD: u32 = 216
 pub const HFN_ST_TRY_BUILD_EDIT: u32 = 217
 pub const HFN_ST_FINISH_BUILD: u32 = 218
@@ -974,6 +975,7 @@ pub fn Vm.new() -> Vm {
     reg_builtin_host(mut vm, HFN_CORE_MUL_PROMOTE, "clojure.core/*'")
     reg_builtin_host(mut vm, HFN_RT_ATOM_RESET_FAST, "__rt/atom-reset-fast")
     reg_builtin_host(mut vm, HFN_RT_ATOM_CAS_FAST, "__rt/atom-cas-fast")
+    reg_builtin_host(mut vm, HFN_RT_ATOM_TRY_CAS, "__rt/atom-try-cas")
     reg_builtin_host(mut vm, HFN_ST_TRY_FOLD, "__st/try-fold")
     reg_builtin_host(mut vm, HFN_ST_TRY_SORT_BY, "__st/try-sort-by")
     reg_builtin_host(mut vm, HFN_ST_TRY_BUILD_EDIT, "__st/try-build-edit")
@@ -6300,28 +6302,32 @@ priv fn fast_eval_small(
             }
             .Some(.Ok(jolt.vm.value.JVal.false_val()))
         }
-        HFN_RT_ATOM_CAS_FAST => {
+        HFN_RT_ATOM_CAS_FAST | HFN_RT_ATOM_TRY_CAS => {
+            // swap! uses 1/0/-1 and delegates watched stores to compare-and-set!
+            // which receives true, false or the immutable snapshot of watches
+            // to notify in VM bytecode. Nil requests validation or shared CAS.
+            let notify = hid == HFN_RT_ATOM_TRY_CAS
+            let slow = if notify { nil_v } else { jolt.vm.value.JVal.fixnum(-1) }
             if argc != 3u64 || !a0.is_obj()
                 || (vm.multicore_active && is_shared_local_obj(vm.heap, a0)) {
-                return .Some(.Ok(jolt.vm.value.JVal.fixnum(-1)))
+                return .Some(.Ok(slow))
             }
             let u = a0.as_obj_id().to_u64()
-            if u < vm.heap.objs.len() && vm.heap.objs[u].alive {
-                if vm.heap.objs[u].obj is .Atom { val, meta, validator, watches } {
-                    if validator.is_nil() && atom_watches_empty(vm.heap, watches) {
-                        if val.word == a1.word {
-                            if vm.heap.arena_depth > 0u32 {
-                                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(a0.as_obj_id()), a2)
-                            }
-                            vm.heap.objs[u].obj = .Atom { val: a2, meta, validator, watches }
-                            jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
-                            return .Some(.Ok(jolt.vm.value.JVal.fixnum(1)))
-                        }
-                        return .Some(.Ok(jolt.vm.value.JVal.fixnum(0)))
-                    }
-                }
+            if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return .Some(.Ok(slow)) }
+            let .Atom { val, meta, validator, watches } = vm.heap.objs[u].obj else { return .Some(.Ok(slow)) }
+            if !validator.is_nil() { return .Some(.Ok(slow)) }
+            let watched = !atom_watches_empty(vm.heap, watches)
+            if watched && !notify { return .Some(.Ok(slow)) }
+            if !jolt.vm.ops.identical(val, a1) {
+                return .Some(.Ok(if notify { b_f } else { jolt.vm.value.JVal.fixnum(0) }))
             }
-            .Some(.Ok(jolt.vm.value.JVal.fixnum(-1)))
+            let result = if watched { watches } else if notify { b_t } else { jolt.vm.value.JVal.fixnum(1) }
+            if vm.heap.arena_depth > 0u32 {
+                jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(a0.as_obj_id()), a2)
+            }
+            vm.heap.objs[u].obj = .Atom { val: a2, meta, validator, watches }
+            jolt.vm.heap.mark_obj_dirty(mut vm.heap, u.to_u32())
+            .Some(.Ok(result))
         }
         HFN_ST_CAN_BUILD => {
             // Validate the initial value separately so a user transient

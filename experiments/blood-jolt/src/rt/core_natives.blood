@@ -11881,12 +11881,44 @@ priv fn emit_atom_swap_fixed_arity(
     }
 }
 
+// Shared by reset-vals! and compare-and-set!. r0 is the atom, r4 the old
+// value and r6 its immutable watch map. Callbacks can suspend, throw, or
+// change the live set of watches without changing this iteration.
+priv fn emit_atom_watches(mut pb: jolt.rt.seq_transduce.ProtoBuilder, h_entries: u32, new_reg: u8) {
+    pb.emit_abc(jolt.vm.bytecode.OP_COUNT, 5, 6, 0)
+    pb.emit_load_fixnum(9, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 10, 9, 5)
+    let empty = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10)
+    pb.emit_load_fixnum(10, 1)
+    pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 10, 10, 5)
+    let many = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10)
+    pb.emit_abc(jolt.vm.bytecode.OP_FIRST, 10, 6, 0)
+    let one = pb.emit_jump(jolt.vm.bytecode.OP_JUMP, 0)
+    pb.patch_jump(many, pb.pc())
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 8, 6, 0)
+    pb.emit_call_host(7, h_entries, 1)
+    let loop_pc = pb.pc()
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 10, 7, 9)
+    pb.patch_jump(one, pb.pc())
+    pb.emit_load_fixnum(11, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 12, 10, 11)
+    pb.emit_load_fixnum(11, 1)
+    pb.emit_abc(jolt.vm.bytecode.OP_NTH, 11, 10, 11)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 13, 0, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 14, 4, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 15, new_reg, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_CALL, 10, 11, 4)
+    pb.emit_abc(jolt.vm.bytecode.OP_INC, 9, 9, 0)
+    pb.emit_abc(jolt.vm.bytecode.OP_LT, 10, 9, 5)
+    pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 10, loop_pc)
+    pb.patch_jump(empty, pb.pc())
+}
+
 priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     let h_delay_make = jolt.vm.eval.register_host_fn(mut vm, "__rt/delay-make")
     let h_delay_check = jolt.vm.eval.register_host_fn(mut vm, "__rt/delay-check")
     let _ = jolt.vm.eval.register_host_fn(mut vm, "__rt/delay-commit")
     let h_atom_parts = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-parts")
-    let h_atom_set = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-set-val")
     let h_atom_swap_old = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-swap-old")
     let h_atom_cas = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-cas-val")
     let h_atom_alloc = jolt.vm.eval.register_host_fn(mut vm, "__rt/atom-alloc")
@@ -11976,90 +12008,35 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     let _ = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "atom", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_atom.finish(mut vm)))
 
     // Helper: reset-vals!(atom, new_val) -> validates, sets, notifies watches, returns [old new]
-    let pb_rv = jolt.rt.seq_transduce.ProtoBuilder.new("reset-vals!", "clojure.core", 14u16)
-    pb_rv.add_arity(2u16, false) // r0=atom, r1=new_val
+    let pb_rv = jolt.rt.seq_transduce.ProtoBuilder.new("reset-vals!", "clojure.core", 16u16)
+    pb_rv.add_arity(2u16, false)
     pb_rv.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_rv.emit_call_host(2u16, h_atom_parts, 1u8) // [old, validator, watches, meta]
+    pb_rv.emit_call_host(2u16, h_atom_parts, 1u8)
     pb_rv.emit_load_fixnum(3u8, 0i16)
     pb_rv.emit_abc(jolt.vm.bytecode.OP_NTH, 4u8, 2u8, 3u8) // old
     pb_rv.emit_load_fixnum(3u8, 1i16)
     pb_rv.emit_abc(jolt.vm.bytecode.OP_NTH, 5u8, 2u8, 3u8) // validator
     pb_rv.emit_load_fixnum(3u8, 2i16)
     pb_rv.emit_abc(jolt.vm.bytecode.OP_NTH, 6u8, 2u8, 3u8) // watches
-    let jrv_nv = pb_rv.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 5u8)
+    let jr2_nv = pb_rv.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 5u8)
     pb_rv.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
     pb_rv.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 1u8, 0u8)
     pb_rv.emit_abc(jolt.vm.bytecode.OP_CALL, 7u8, 7u8, 1u8)
-    let jrv_vok = pb_rv.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 7u8)
+    let jr2_ok = pb_rv.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 7u8)
     pb_rv.emit_load_const(8u8, jolt.vm.heap.alloc_string(mut vm.heap, "IllegalStateException: Invalid reference state"))
     pb_rv.emit_call_host(7u16, h_iae, 1u8)
-    pb_rv.patch_jump(jrv_vok, pb_rv.pc())
-    pb_rv.patch_jump(jrv_nv, pb_rv.pc())
+    pb_rv.patch_jump(jr2_ok, pb_rv.pc())
+    pb_rv.patch_jump(jr2_nv, pb_rv.pc())
     pb_rv.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 0u8, 0u8)
     pb_rv.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 1u8, 0u8)
-    pb_rv.emit_call_host(7u16, h_atom_set, 2u8)
-    // Notify watches: for each [wk wf] in watches -> wf(wk, atom, old, new)
-    pb_rv.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 6u8, 0u8)
-    pb_rv.emit_call_host(7u16, h_rk_entries, 1u8)
-    pb_rv.emit_abc(jolt.vm.bytecode.OP_COUNT, 8u8, 7u8, 0u8)
-    pb_rv.emit_load_fixnum(9u8, 0i16)
-    let _jrv_lp = pb_rv.pc()
-    pb_rv.emit_abc(jolt.vm.bytecode.OP_LT, 10u8, 9u8, 8u8)
-    let _jrv_d = pb_rv.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10u8)
-    pb_rv.emit_abc(jolt.vm.bytecode.OP_NTH, 10u8, 7u8, 9u8) // [wk wf]
-    pb_rv.emit_load_fixnum(11u8, 0i16)
-    pb_rv.emit_abc(jolt.vm.bytecode.OP_NTH, 12u8, 10u8, 11u8) // wk -> r12
-    pb_rv.emit_load_fixnum(11u8, 1i16)
-    pb_rv.emit_abc(jolt.vm.bytecode.OP_NTH, 11u8, 10u8, 11u8) // wf -> r11 (wait: use r8? save count!)
-    // Use r13? Rewrite safely with max_regs=16!
-    let _ = pb_rv
-    let pb_rv2 = jolt.rt.seq_transduce.ProtoBuilder.new("reset-vals!", "clojure.core", 16u16)
-    pb_rv2.add_arity(2u16, false)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 0u8, 0u8)
-    pb_rv2.emit_call_host(2u16, h_atom_parts, 1u8)
-    pb_rv2.emit_load_fixnum(3u8, 0i16)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_NTH, 4u8, 2u8, 3u8) // old
-    pb_rv2.emit_load_fixnum(3u8, 1i16)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_NTH, 5u8, 2u8, 3u8) // validator
-    pb_rv2.emit_load_fixnum(3u8, 2i16)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_NTH, 6u8, 2u8, 3u8) // watches
-    let jr2_nv = pb_rv2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 5u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 5u8, 0u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 1u8, 0u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_CALL, 7u8, 7u8, 1u8)
-    let jr2_ok = pb_rv2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 7u8)
-    pb_rv2.emit_load_const(8u8, jolt.vm.heap.alloc_string(mut vm.heap, "IllegalStateException: Invalid reference state"))
-    pb_rv2.emit_call_host(7u16, h_iae, 1u8)
-    pb_rv2.patch_jump(jr2_ok, pb_rv2.pc())
-    pb_rv2.patch_jump(jr2_nv, pb_rv2.pc())
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 0u8, 0u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 1u8, 0u8)
-    pb_rv2.emit_call_host(7u16, h_atom_swap_old, 2u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 7u8, 0u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 6u8, 0u8)
-    pb_rv2.emit_call_host(7u16, h_rk_entries, 1u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_COUNT, 8u8, 7u8, 0u8) // cnt
-    pb_rv2.emit_load_fixnum(9u8, 0i16) // i
-    let jr2_lp = pb_rv2.pc()
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_LT, 10u8, 9u8, 8u8)
-    let jr2_d = pb_rv2.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_NTH, 10u8, 7u8, 9u8) // [wk wf]
-    pb_rv2.emit_load_fixnum(11u8, 0i16)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_NTH, 12u8, 10u8, 11u8) // wk -> r12
-    pb_rv2.emit_load_fixnum(11u8, 1i16)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_NTH, 11u8, 10u8, 11u8) // wf -> r11
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 13u8, 0u8, 0u8) // atom -> r13
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 14u8, 4u8, 0u8) // old -> r14
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 15u8, 1u8, 0u8) // new -> r15
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_CALL, 10u8, 11u8, 4u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_INC, 9u8, 9u8, 0u8)
-    pb_rv2.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jr2_lp)
-    pb_rv2.patch_jump(jr2_d, pb_rv2.pc())
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 4u8, 0u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 0u8, 2u8, 2u8)
-    pb_rv2.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
-    let rv_vid = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "reset-vals!", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_rv2.finish(mut vm)))
+    pb_rv.emit_call_host(7u16, h_atom_swap_old, 2u8)
+    pb_rv.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 7u8, 0u8)
+    emit_atom_watches(mut pb_rv, h_rk_entries, 1u8)
+    pb_rv.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 4u8, 0u8)
+    pb_rv.emit_abc(jolt.vm.bytecode.OP_MOVE, 3u8, 1u8, 0u8)
+    pb_rv.emit_abc(jolt.vm.bytecode.OP_MAKE_VEC, 0u8, 2u8, 2u8)
+    pb_rv.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
+    let rv_vid = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "reset-vals!", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_rv.finish(mut vm)))
 
     // reset!(atom, new_val): zero-alloc fast path when no validator/watches, else (second (reset-vals! atom new_val))
     let pb_rst = jolt.rt.seq_transduce.ProtoBuilder.new("reset!", "clojure.core", 6u16)
@@ -12082,6 +12059,20 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     // compare-and-set!(atom, old, new) — runs validator/watches in VM bytecode and revalidates identical at commit
     let pb_cas = jolt.rt.seq_transduce.ProtoBuilder.new("compare-and-set!", "clojure.core", 16u16)
     pb_cas.add_arity(3u16, false) // r0=atom, r1=old, r2=new
+    // No validator or shared state: commit once and keep the watch snapshot
+    // in r6, with any callbacks running as ordinary, resumable VM calls.
+    pb_cas.emit_abc(jolt.vm.bytecode.OP_MOVE, 7u8, 0u8, 0u8)
+    pb_cas.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 1u8, 0u8)
+    pb_cas.emit_abc(jolt.vm.bytecode.OP_MOVE, 9u8, 2u8, 0u8)
+    pb_cas.emit_call_host(6u16, jolt.vm.eval.HFN_RT_ATOM_TRY_CAS, 3u8)
+    let jcas_slow = pb_cas.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_NIL, 6u8)
+    let jcas_fail = pb_cas.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 6u8)
+    pb_cas.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 8u8, 0u8, 0u8)
+    pb_cas.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 9u8, 6u8, 8u8)
+    let jcas_done = pb_cas.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 9u8)
+    pb_cas.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 1u8, 0u8)
+    let jcas_notify = pb_cas.emit_jump(jolt.vm.bytecode.OP_JUMP, 0u8)
+    pb_cas.patch_jump(jcas_slow, pb_cas.pc())
     pb_cas.emit_abc(jolt.vm.bytecode.OP_MOVE, 4u8, 0u8, 0u8)
     pb_cas.emit_call_host(3u16, h_atom_parts, 1u8) // r3 = [cur_val, validator, watches, meta]
     pb_cas.emit_load_fixnum(4u8, 0i16)
@@ -12092,6 +12083,7 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     pb_cas.emit_abc(jolt.vm.bytecode.OP_NTH, 6u8, 3u8, 6u8) // watches
     pb_cas.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 7u8, 4u8, 1u8)
     let jcas_match = pb_cas.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 7u8)
+    pb_cas.patch_jump(jcas_fail, pb_cas.pc())
     pb_cas.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 0u8, 0u8, 0u8)
     pb_cas.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     pb_cas.patch_jump(jcas_match, pb_cas.pc())
@@ -12112,25 +12104,9 @@ priv fn install_state_bytecode_fns(mut vm: jolt.vm.eval.Vm) {
     pb_cas.emit_abc(jolt.vm.bytecode.OP_LOAD_FALSE, 0u8, 0u8, 0u8)
     pb_cas.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     pb_cas.patch_jump(jcas_ok, pb_cas.pc())
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_MOVE, 8u8, 6u8, 0u8)
-    pb_cas.emit_call_host(7u16, h_rk_entries, 1u8)
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_COUNT, 8u8, 7u8, 0u8) // cnt
-    pb_cas.emit_load_fixnum(9u8, 0i16) // i
-    let jcas_lp = pb_cas.pc()
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_LT, 10u8, 9u8, 8u8)
-    let jcas_d = pb_cas.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 10u8)
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_NTH, 10u8, 7u8, 9u8) // [wk wf]
-    pb_cas.emit_load_fixnum(11u8, 0i16)
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_NTH, 12u8, 10u8, 11u8) // wk -> r12
-    pb_cas.emit_load_fixnum(11u8, 1i16)
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_NTH, 11u8, 10u8, 11u8) // wf -> r11
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_MOVE, 13u8, 0u8, 0u8) // atom -> r13
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_MOVE, 14u8, 4u8, 0u8) // old -> r14
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_MOVE, 15u8, 2u8, 0u8) // new -> r15
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_CALL, 10u8, 11u8, 4u8)
-    pb_cas.emit_abc(jolt.vm.bytecode.OP_INC, 9u8, 9u8, 0u8)
-    pb_cas.emit_jump_to(jolt.vm.bytecode.OP_JUMP, 0u8, jcas_lp)
-    pb_cas.patch_jump(jcas_d, pb_cas.pc())
+    pb_cas.patch_jump(jcas_notify, pb_cas.pc())
+    emit_atom_watches(mut pb_cas, h_rk_entries, 2u8)
+    pb_cas.patch_jump(jcas_done, pb_cas.pc())
     pb_cas.emit_abc(jolt.vm.bytecode.OP_LOAD_TRUE, 0u8, 0u8, 0u8)
     pb_cas.emit_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)
     let cas_vid = jolt.rt.seq_transduce.bind_var(mut vm, "clojure.core", "compare-and-set!", jolt.rt.seq_transduce.make_proto_closure(mut vm, pb_cas.finish(mut vm)))

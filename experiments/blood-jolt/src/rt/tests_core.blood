@@ -4114,12 +4114,34 @@ test "jolt_rt_core_lazy_chunk_arithmetic_fallback_and_var_reads" {
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
 
+test "jolt_rt_core_atom_cas_watch_snapshot_and_identity" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [init (vector 1) a (atom init) log (atom [])
+          watch (fn [k me old new]
+                  (swap! log conj [k (identical? a me) (identical? old init) new @me])
+                  (remove-watch me k)
+                  (add-watch me :late (fn [k _ o n] (swap! log conj [k o n]))))
+          _ (add-watch a :once watch)
+          miss (compare-and-set! a (vector 1) 2)
+          hit (compare-and-set! a init 3)
+          hit2 (compare-and-set! a 3 4)
+          _ (remove-watch a :late)
+          _ (add-watch a nil (fn [_ _ _ _] (throw (ex-info "marker" {}))))
+          threw (try (compare-and-set! a 4 5) :bad (catch Exception e (.getMessage e)))]
+      [miss hit hit2 @log threw @a])
+    """
+    let res = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [res]),
+        "[false true true [[:once true true 3 3] [:late 3 4]] \"marker\" 5]")
+}
+
 test "jolt_rt_core_atom_fast_paths_arities_validators_watches_and_cas_retry" {
     let (vm, rt) = boot_vm()
     let rm = jolt.vm.heap.root_mark(vm.heap)
 
-    // 1. Zero-alloc check across 100 iterations of fast reset! and 2/3/4-arg swap! (no validator/watches)
-    let bench_src = "(do (def __atom_zero_alloc_bench (fn [n] (let [a (atom 0)] (loop [i 0] (if (< i n) (do (reset! a i) (swap! a inc) (swap! a + 10) (swap! a + 1 2) (recur (inc i))) @a))))) true)"
+    // 1. Zero-alloc check across 100 iterations of fast reset!, compare-and-set! and 2/3/4-arg swap! (no validator/watches)
+    let bench_src = "(do (def __atom_zero_alloc_bench (fn [n] (let [a (atom 0)] (loop [i 0] (if (< i n) (do (reset! a i) (compare-and-set! a i i) (swap! a inc) (swap! a + 10) (swap! a + 1 2) (recur (inc i))) @a))))) true)"
     let _ = core(mut vm, mut rt, "load-string", [sv(mut vm, bench_src)])
     expect_i64(vm, call_ok(mut vm, mut rt, "user", "__atom_zero_alloc_bench", [fx(1)]), 14)
     let b1 = vm.heap.objs.len()

@@ -9565,12 +9565,12 @@ priv fn fast_sp_call_host_leaf(
             }
             return 0u8
         }
-        // Bounded collection helpers cannot call user code or suspend.
+        // Bounded helpers cannot call user code or suspend.
         // A nil result tells the caller to run its usual bytecode loop.
         jolt.vm.eval.HFN_ST_TRY_FOLD | jolt.vm.eval.HFN_ST_TRY_REDUCE_CHUNK
         | jolt.vm.eval.HFN_ST_TRY_CHUNK | jolt.vm.eval.HFN_ST_TRY_WINDOW
         | jolt.vm.eval.HFN_ST_TRY_SORT_BY | jolt.vm.eval.HFN_ST_TRY_FREQUENCIES
-        | jolt.vm.eval.HFN_ST_TRY_GROUP_BY
+        | jolt.vm.eval.HFN_ST_TRY_GROUP_BY | jolt.vm.eval.HFN_RT_ATOM_TRY_CAS
         | jolt.vm.fiber.HFN_EX_DATA | jolt.vm.fiber.HFN_EX_MESSAGE | jolt.vm.fiber.HFN_EX_CLASS_NAME => {
             if op_c <= 4 {
                 let base = cur_local_base + op_a
