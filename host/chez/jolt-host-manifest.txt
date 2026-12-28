@@ -43,6 +43,7 @@ class-names
 class-object?
 class-supers
 class-value?
+collection-to-array
 comparator->cmp
 compare-refuse
 compile-ns
@@ -210,6 +211,7 @@ interrupted?
 invoke-rewriter
 iter-seq
 jar-entry-string
+java-api-inventory
 java-coll-value-class
 java-coll-value-items
 java-coll-value-map?

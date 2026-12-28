@@ -633,8 +633,15 @@
   (jolt-with-mutex var-table-mu
     (let-values (((ks vs) (hashtable-entries var-table))) (cons ks vs))))
 ;; The miss hook mirrors host/chez/rt.ss: lazy namespace units and lazy host
-;; files set it. Gambit registers neither, so it stays #f.
+;; files set it. Gambit registers neither, so both hooks stay #f and lookup keeps
+;; its original behavior.
 (define var-table-miss-hook #f)
+(define var-table-unbound-miss-hook #f)
+(define (add-var-table-unbound-miss-hook! f)
+  (set! var-table-unbound-miss-hook f))
+;; Chez binds this to suppress lazy host-shim autoloading while attaching
+;; declaration metadata. Gambit has no lazy host shims, but keeps the same seam.
+(define var-table-lazy-shim-autoload? (make-parameter #t))
 ;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
 ;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
 ;; Hooks chain, newest first: a miss stops at the first that loads, a listing
@@ -649,10 +656,17 @@
   (and var-table-miss-hook
        (var-table-miss-hook ns k)
        (hashtable-ref var-table k #f)))
+(define (var-table-live-or-miss! ns k)
+  (let ((c (hashtable-ref var-table k #f)))
+    (cond ((not c) (var-table-miss! ns k))
+          ((and (jolt-var-unbound? (var-cell-root c)) var-table-unbound-miss-hook)
+           (or (and (var-table-unbound-miss-hook ns k)
+                    (hashtable-ref var-table k #f))
+               c))
+          (else c))))
 (define (jolt-var ns name)
   (let ((k (string-append ns "/" name)))
-    (or (hashtable-ref var-table k #f)
-        (var-table-miss! ns k)
+    (or (var-table-live-or-miss! ns k)
         (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
               (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
@@ -663,8 +677,7 @@
 ;; probe never interns an empty cell.
 (define (var-cell-lookup ns name)
   (let ((k (string-append ns "/" name)))
-    (or (hashtable-ref var-table k #f)
-        (var-table-miss! ns k))))
+    (var-table-live-or-miss! ns k)))
 (define (var-deref ns name) (var-cell-root (jolt-var ns name)))
 ;; def-var! / declare-var! return the VAR CELL, not the value — Clojure's `def`
 ;; evaluates to #'ns/name (a first-class var), so (var? (def x 1)) is true and
@@ -870,7 +883,8 @@
 ;; (def ^:dynamic *x*) must be bindable before its root is set).
 (define (set-var-meta! ns name m0)
   (define m (jolt-meta-shared-file (jolt-meta-unit-line m0)))
-  (let ((c (jolt-var ns name)))
+  (let ((c (parameterize ((var-table-lazy-shim-autoload? #f))
+             (jolt-var ns name))))
     (var-cell-meta-set! c m)
     (var-cell-dynamic?-set! c (var-meta-dynamic? m))))
 ;; runtime-macro flag: a var whose root holds a macro expander fn, so the

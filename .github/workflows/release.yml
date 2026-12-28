@@ -241,7 +241,7 @@ jobs:
           # env inside the command: the image's entrypoint clears the environment
           docker run --rm \
             -v "$PWD":/src \
-            '${{ matrix.termux }}' env JOLT_VERSION="$JOLT_VERSION" sh /src/ci/termux-build.sh
+            '${{ matrix.termux }}' env JOLT_VERSION="$JOLT_VERSION" JOLT_API_FRAGMENT=1 sh /src/ci/termux-build.sh
           cat target/release/bionic-report.txt
 
       # --- macOS: Chez built from source with jolt's kernel patches
@@ -570,6 +570,29 @@ jobs:
           ( cd "$work/app" && $JOLT_RUN_PREFIX "$jolt" build -m app.core -o app )
           out="$(cd "$work/app" && $JOLT_RUN_PREFIX ./app)"
           test "$out" = "Hello, runtime!" || { echo "runtime require ran '$out', want 'Hello, runtime!'"; exit 1; }
+
+      - name: Export the runtime API fragment
+        if: ${{ !matrix.termux }}
+        run: |
+          set -eo pipefail
+          # The Linux build ran as root in its container, so target/ is root's.
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo mkdir -p target/api
+            sudo chown "$(id -u)" target/api
+          fi
+          mkdir -p target/api
+          jolt="$(pwd)/target/release/jolt"
+          if [ "${{ runner.os }}" = "Windows" ]; then jolt="${jolt}.exe"; fi
+          ${JOLT_RUN_PREFIX:-} "$jolt" run tools/gen-runtime-api.clj \
+            "${{ matrix.target }}" "$(pwd)/target/api/runtime.edn"
+
+      - name: Upload the runtime API fragment
+        uses: actions/upload-artifact@v6
+        with:
+          name: api-runtime-${{ matrix.target }}
+          path: target/api/runtime.edn
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Package
         env:
@@ -991,12 +1014,109 @@ jobs:
       - name: Held rows vs JVM Clojure
         run: jolt/ci/jvm-gap-gate.sh ./jolt-cand
 
+  api-manifest:
+    name: merge and validate the API manifest
+    needs: [meta, build]
+    if: needs.meta.outputs.kind != 'nightly-current'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: api-runtime-*
+          path: target/api/fragments
+      - name: Install JDK + Clojure
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y openjdk-21-jdk-headless rlwrap
+          jdk=/usr/lib/jvm/java-21-openjdk-$(dpkg --print-architecture)
+          curl --fail --retry 5 --retry-delay 10 --retry-all-errors -L -O \
+            https://github.com/clojure/brew-install/releases/latest/download/linux-install.sh
+          head -1 linux-install.sh | grep -q '^#!' || { echo "installer download corrupt"; exit 1; }
+          sudo bash linux-install.sh
+          echo "JAVA_CMD=$jdk/bin/java" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$jdk" >> "$GITHUB_ENV"
+          JAVA_CMD="$jdk/bin/java" clojure --version
+      - name: Merge and validate the runtime fragments
+        run: |
+          set -euo pipefail
+          targets=(aarch64-android aarch64-linux aarch64-macos x86_64-linux x86_64-macos x86_64-windows)
+          fragments=()
+          for target in "${targets[@]}"; do
+            fragment="target/api/fragments/api-runtime-${target}/runtime.edn"
+            [ -f "$fragment" ] || { echo "missing runtime fragment for ${target}"; exit 1; }
+            fragments+=("$fragment")
+          done
+          v=$(sed -n 's/^ :clojure-version "\([^"]*\)".*/\1/p' test/conformance/profile.edn)
+          mkdir -p target/api-manifest-release
+          cp=$(cd target/api-manifest-release && clojure -Spath -Sdeps "{:paths [] :deps {org.clojure/clojure {:mvn/version \"$v\"}}}")
+          "$JAVA_CMD" -cp "$cp:$GITHUB_WORKSPACE/tools" clojure.main \
+            -m enrich-api-manifest dist/jolt-api.edn "${fragments[@]}"
+          "$JAVA_CMD" -cp "$cp:$GITHUB_WORKSPACE/tools" clojure.main -e \
+            "(require '[clojure.edn :as edn] '[api-manifest :as api]) (let [m (edn/read-string (slurp \"dist/jolt-api.edn\"))] (api/validate-manifest! m) (println \"API manifest valid:\" (count (:targets m)) \"targets,\" (count (:namespaces m)) \"namespaces,\" (count (:classes m)) \"classes\"))"
+      - name: Check out the API consumer
+        uses: actions/checkout@v5
+        with:
+          repository: jolt-lang/jolt-lang.github.io
+          path: site
+      - uses: actions/download-artifact@v7
+        with:
+          name: jolt-x86_64-linux
+          path: candidate
+      # The site's own reader of the manifest, a task in its deps.edn, run by the
+      # jolt being released. The site deploys from the manifest of a published
+      # release, so its main can lag this check: without the task there is nothing
+      # to run, and the manifest has already passed validate-manifest! above.
+      - name: Validate with the website consumer
+        run: |
+          set -euo pipefail
+          sh ci/apt-update.sh
+          sudo apt-get install -y liblz4-1 zlib1g libtinfo6
+          tgz="$(find candidate -name '*x86_64-linux.tar.gz' -print -quit)"
+          [ -n "$tgz" ] || { echo "no linux tarball in the artifact"; exit 1; }
+          mkdir -p candidate/unpacked
+          tar -xzf "$tgz" -C candidate/unpacked
+          jolt="$(find "$PWD/candidate/unpacked" -type f -name jolt -perm -u+x -print -quit)"
+          [ -n "$jolt" ] || { echo "no jolt binary in $tgz"; exit 1; }
+          cd site
+          tasks="$("$jolt" tasks)"
+          if printf '%s\n' "$tasks" | grep -Eq '^check-api( |$)'; then
+            "$jolt" run check-api "$GITHUB_WORKSPACE/dist/jolt-api.edn"
+          else
+            echo "::warning::the website has no check-api task yet; its manifest check was skipped"
+          fi
+      - name: Attach the manifest to the stable draft
+        if: needs.meta.outputs.kind == 'release'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          draft: true
+          files: dist/jolt-api.edn
+          fail_on_unmatched_files: true
+      - name: Hand the manifest to publish-nightly
+        if: needs.meta.outputs.kind == 'nightly'
+        uses: actions/upload-artifact@v6
+        with:
+          name: nightly-api-manifest
+          path: dist/jolt-api.edn
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload the dry-run manifest
+        if: needs.meta.outputs.kind == 'dry-run'
+        uses: actions/upload-artifact@v6
+        with:
+          name: api-manifest
+          path: dist/jolt-api.edn
+          if-no-files-found: error
+          retention-days: 1
+
   # Flip the draft release public. Nothing downstream (install script, Homebrew tap)
   # sees the release until this runs, so a red fleet gate aborts the release with the
   # tag and assets intact for inspection.
   publish:
     name: publish the release
-    needs: [meta, build, libraries, libraries-db, examples, bench]
+    needs: [meta, build, libraries, libraries-db, examples, bench, api-manifest]
     if: needs.meta.outputs.kind == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1024,7 +1144,7 @@ jobs:
   # release, the new one, or a draft an earlier run left behind.
   publish-nightly:
     name: publish nightly
-    needs: [meta, build, libraries, libraries-db, examples, bench]
+    needs: [meta, build, libraries, libraries-db, examples, bench, api-manifest]
     if: needs.meta.outputs.kind == 'nightly'
     runs-on: ubuntu-latest
     timeout-minutes: 15

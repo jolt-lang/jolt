@@ -1,4 +1,4 @@
-(ns jolt.native.stack
+(ns ^{:jolt.api/internal true} jolt.native.stack
   "Which arrays a function can keep on the C stack instead of the heap: a
   (double-array n) or (long-array n) with a small constant n whose value never
   leaves the function and never outlives the iteration that made it. Such an

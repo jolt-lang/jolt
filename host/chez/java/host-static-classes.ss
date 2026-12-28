@@ -189,10 +189,17 @@
 ;; over its live elements in iteration order. Written against a LIST rather than
 ;; against ArrayList's backing vector because toArray is a Collection method, not
 ;; a List one: HashSet inherits exactly this contract and shares the code below,
-;; and whatever is modeled next needs only its own element list.
+;; and whatever is modeled next needs only its own element list. An argument that
+;; is a function is Collection.toArray(IntFunction): toArray of the array it makes
+;; for a length of 0.
 (define (jcoll-to-array elems args)
   (let ((n (length elems)))
     (cond
+      ((and (pair? args) (null? (cdr args))
+            (or (rd-ifn? (car args))
+                (rd-instance-of? "java.util.function.IntFunction" (car args))))
+       (jcoll-to-array elems
+         (list (jolt-checkcast "[Ljava.lang.Object;" (jolt-fi-call (car args) "apply" (->num 0))))))
       ;; Collection.toArray() returns a new Object[], never a Clojure vector.
       ((null? args)
        (make-jolt-array (list->vector elems) 'object))
@@ -269,12 +276,13 @@
       (unless (> f 0.0)
         (throw-jvm 'IllegalArgumentException (string-append "Illegal load factor: " (jolt-str-piece f)))))))
 (define arraylist-ctor
-  (case-lambda
-    (() (make-arraylist '()))
-    ((x) (if (ctor-int-arg? x)
-             (begin (ctor-capacity x "Capacity") (make-arraylist '()))
-             (make-arraylist (ctor-collection-elems "java.util.ArrayList" x "toArray"))))
-    (_ (throw-no-ctor "java.util.ArrayList"))))
+  (host-arity-of '(0 1) #f
+    (case-lambda
+      (() (make-arraylist '()))
+      ((x) (if (ctor-int-arg? x)
+               (begin (ctor-capacity x "Capacity") (make-arraylist '()))
+               (make-arraylist (ctor-collection-elems "java.util.ArrayList" x "toArray"))))
+      (_ (throw-no-ctor "java.util.ArrayList")))))
 (register-class-ctor! "ArrayList" arraylist-ctor)
 (register-class-ctor! "java.util.ArrayList" arraylist-ctor)
 ;; toString / equals / hashCode of the collection shims come from the shared
@@ -633,7 +641,9 @@
     (cons "removeFirst" (lambda (self) (let ((o (al-first self))) (al-remove-at! self 0) o)))
     (cons "removeLast" (lambda (self) (let ((o (al-last self))) (al-remove-at! self (fx- (al-cnt self) 1)) o)))
     (cons "getFirst" al-first) (cons "getLast" al-last)))
-(register-host-methods! "arraylist" (append arraylist-methods arraylist-capacity-methods sequenced-list-methods))
+(register-host-methods! "arraylist"
+  (append arraylist-methods arraylist-capacity-methods sequenced-list-methods
+          (list (cons "clone" (lambda (self) (make-arraylist (al->list self)))))))
 (register-modcount! "arraylist" al-mc)
 (register-modcount! "linkedlist" al-mc)
 

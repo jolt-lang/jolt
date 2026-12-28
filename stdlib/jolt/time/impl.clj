@@ -1,4 +1,4 @@
-(ns jolt.time.impl
+(ns ^{:jolt.api/internal true} jolt.time.impl
   "Machinery shared by the java.time value types.
 
   A value is an opaque host table tagged with its type keyword and carrying its

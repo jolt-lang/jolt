@@ -44,6 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a kernel. A Vulkan device needs `storageBuffer8BitAccess` for kernels with one, and
   runs the others without it. `bench/gpu_json.clj` uses all three to find the
   structural characters of a JSON text and how deep each is.
+- **A release carries `jolt-api.edn`**, a manifest of its public Clojure vars and the
+  Java classes and members it answers, merged over every release target and compared
+  with JDK 21. A Java method is listed by signature or by arity, as missing, or as
+  unknown where a class answers methods the inventory cannot list.
 
 ### Changed
 
@@ -195,6 +199,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `set!` of a field a type does not have names the field and the class, as on the JVM.
 - `java.lang.reflect.Field.get` on an instance of a `deftype` answered nil, and a
   field `a-b` is named `a_b`, as in the JVM's class file.
+- **`ArrayList.clone()` and `toArray(IntFunction)` work.** The clone has storage of
+  its own, and every `java.util` collection takes a function that makes the array,
+  `(.toArray (java.util.HashSet. xs) #(make-array String %))`.
 
 ## [0.8.37] - 2026-12-25
 
