@@ -125,11 +125,14 @@
     (jx-class! tag fqn (list super "java.io.Serializable"))
     (jx-register! tag (vector-ref o 0) (vector-ref o 2) (vector-ref o 1) (vector-ref o 3) (vector-ref o 4))
     (register-host-methods! tag (host-method-entries from))
+    ;; made outside the lock, since a constructor may park its fiber: the first in is the one
     (let ((one #f) (mu (make-mutex)))
       (lambda ()
-        (jolt-with-mutex mu
-          (unless one (set! one (make-jhost tag (vector (host-new inner-class)))))
-          one)))))
+        (or (jolt-with-mutex mu one)
+            (let ((o (make-jhost tag (vector (host-new inner-class)))))
+              (jolt-with-mutex mu
+                (unless one (set! one o))
+                one)))))))
 (define jx-the-empty-navset
   (jx-empty-sorted! "jx-empty-navset" "jx-unmod-navset" "java.util.Collections$UnmodifiableNavigableSet$EmptyNavigableSet"
                     "java.util.Collections$UnmodifiableNavigableSet" "java.util.TreeSet"))
