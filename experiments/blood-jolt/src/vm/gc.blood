@@ -101,7 +101,7 @@ pub struct GcState {
 
 pub fn GcState.new() -> GcState {
     GcState {
-        obj_worklist: Vec.with_capacity(1024)
+        obj_worklist: []
         vec_node_worklist: Vec.with_capacity(256)
         hamt_node_worklist: Vec.with_capacity(256)
         btree_node_worklist: Vec.with_capacity(256)
@@ -166,6 +166,43 @@ pub fn is_heap_str_marked(heap: jolt.vm.heap.Heap, idx: u64) -> bool {
     w < heap.intern.strings.marked_bits.len() && (heap.intern.strings.marked_bits[w] & (1u64 << (idx & 63u64))) != 0u64
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn mark_live(mut marked: Vec<u64>, alive: [u64], id: u32) {
+    let u = id.to_u64()
+    let w = u >> 6u64
+    if w < alive.len() && w < marked.len() {
+        marked[w] |= alive[w] & (1u64 << (u & 63u64))
+    }
+}
+
+// Root discovery sets bits only. No edges are followed until enqueue_roots,
+// so the object mark bitmap at that point is exactly the set of live roots.
+@inline(always)
+pub fn mark_root(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
+    if v.is_obj() {
+        mark_live(mut gc.obj_marked_bits, heap.obj_alive_bits, v.as_obj_id())
+    } else if v.is_string() {
+        mark_live(mut gc.str_marked_bits, heap.intern.strings.alive_bits, v.as_string_id())
+    }
+}
+
+// Visit roots in heap order, keeping nearby definitions and constants together.
+// Descendants still use the normal worklist and mark-once test.
+@overflow(wrap)
+pub fn enqueue_roots(mut gc: GcState) {
+    let count: u64 = 0
+    for word in gc.obj_marked_bits { count += std.u64.popcount(word) }
+    gc.obj_worklist.reserve(count + 1024)
+    for wi in 0..gc.obj_marked_bits.len() {
+        let bits = gc.obj_marked_bits[wi]
+        while bits != 0 {
+            gc.obj_worklist.push((wi * 64 + std.u64.trailing_zeros(bits)).to_u32())
+            bits &= bits - 1
+        }
+    }
+}
+
 @overflow(wrap)
 pub fn mark_value(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
     if v.is_obj() {
@@ -182,15 +219,7 @@ pub fn mark_value(mut gc: GcState, heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVa
         return
     }
     if v.is_string() {
-        let sid = v.as_string_id()
-        let u = sid.to_u64()
-        let w = u >> 6u64
-        if w < heap.intern.strings.alive_bits.len() && w < gc.str_marked_bits.len() {
-            let mask = 1u64 << (u & 63u64)
-            if (heap.intern.strings.alive_bits[w] & mask) != 0u64 {
-                gc.str_marked_bits[w] = gc.str_marked_bits[w] | mask
-            }
-        }
+        mark_live(mut gc.str_marked_bits, heap.intern.strings.alive_bits, v.as_string_id())
     }
 }
 

@@ -1678,6 +1678,48 @@ test "jolt_vm_reg_c01_handles_in_trie_and_hamt_survive_gc" {
     jolt.vm.heap.pop_roots(mut vm.heap, r2)
 }
 
+test "jolt_vm_gc_duplicate_roots_hook_edges_and_replaced_constants" {
+    let vm = jolt.vm.eval.Vm.new()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let hidden = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: nil_v })
+    // Keep the hook's child several bitmap words away from the direct root.
+    for _ in 0..130 {
+        let _ = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: nil_v })
+    }
+    let err = jolt.vm.eval.make_throwable(mut vm, jolt.vm.var_ns.CLASS_ERROR, "root", nil_v)
+    let key = jolt.vm.heap.alloc_string(mut vm.heap, "switch key")
+    let cls = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: nil_v })
+    let p = mk_proto("roots", 1, 0, [jolt.vm.bytecode.enc_abc(jolt.vm.bytecode.OP_RETURN, 0u8, 0u8, 0u8)], [err, err])
+    p.switches.push(jolt.vm.bytecode.SwitchTableEntry {
+        keys: [key], targets: [0u32], default_pc: 0, is_int_dense: false, min_int: 0, dense_targets: []
+    })
+    p.handlers.push(jolt.vm.bytecode.HandlerSpec {
+        catch_class: cls, catch_pc: 0, finally_pc: 0, exc_reg: 0, has_catch: true, has_finally: false
+    })
+    let pid = jolt.vm.eval.register_proto(mut vm, move p).ok() ?? jolt.vm.value.NO_ID
+    assert pid != jolt.vm.value.NO_ID
+    let visits = 0u64
+    let _ = jolt.vm.eval.collect_vm_gc_with_hooks(mut vm, { _h, _f, pre, oid, mut out, mut _fib =>
+        if !pre && oid == err.as_obj_id() {
+            visits += 1
+            out.push(hidden)
+        }
+    })
+    assert visits == 1
+    assert vm.heap.objs[hidden.as_obj_id().to_u64()].alive
+    assert vm.heap.objs[cls.as_obj_id().to_u64()].alive
+    assert vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
+
+    vm.protos[pid.to_u64()].consts = [hidden]
+    vm.protos[pid.to_u64()].switches[0].keys[0] = nil_v
+    vm.protos[pid.to_u64()].handlers[0].catch_class = nil_v
+    let _ = jolt.vm.eval.collect_vm_gc(mut vm)
+    assert vm.heap.objs[hidden.as_obj_id().to_u64()].alive
+    assert !vm.heap.objs[err.as_obj_id().to_u64()].alive
+    assert !vm.heap.objs[cls.as_obj_id().to_u64()].alive
+    assert !vm.heap.intern.strings.entries[key.as_string_id().to_u64()].alive
+}
+
 test "jolt_vm_gc_sparse_fiber_slots_keep_deadlines_and_completed_handles" {
     let vm = jolt.vm.eval.Vm.new()
     let roots = jolt.vm.heap.root_mark(vm.heap)

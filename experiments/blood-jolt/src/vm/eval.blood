@@ -11705,68 +11705,69 @@ pub fn collect_vm_gc_with_hooks_and_dead(
     let snap_wl: Vec<u32> = []
 
     // 2. Mark canonical empties and host_roots.
-    jolt.vm.gc.mark_value(mut gc, vm.heap, vm.heap.empty_vec_val)
-    jolt.vm.gc.mark_value(mut gc, vm.heap, vm.heap.empty_map_val)
-    jolt.vm.gc.mark_value(mut gc, vm.heap, vm.heap.empty_set_val)
-    jolt.vm.gc.mark_value(mut gc, vm.heap, vm.heap.empty_list_val)
-    for i in 0..vm.heap.host_roots.len() {
-        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.heap.host_roots[i])
+    jolt.vm.gc.mark_root(mut gc, vm.heap, vm.heap.empty_vec_val)
+    jolt.vm.gc.mark_root(mut gc, vm.heap, vm.heap.empty_map_val)
+    jolt.vm.gc.mark_root(mut gc, vm.heap, vm.heap.empty_set_val)
+    jolt.vm.gc.mark_root(mut gc, vm.heap, vm.heap.empty_list_val)
+    for root in vm.heap.host_roots {
+        jolt.vm.gc.mark_root(mut gc, vm.heap, root)
     }
 
     // 3. Mark VmEnv roots (Vars, Namespaces, TypeDefs, Protocols, Multimethods).
-    for i in 0..vm.env.vars.len() {
-        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.vars[i].root)
-        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.vars[i].meta)
-        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.vars[i].validator)
-        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.vars[i].watches)
+    for vr in vm.env.vars {
+        jolt.vm.gc.mark_root(mut gc, vm.heap, vr.root)
+        jolt.vm.gc.mark_root(mut gc, vm.heap, vr.meta)
+        jolt.vm.gc.mark_root(mut gc, vm.heap, vr.validator)
+        jolt.vm.gc.mark_root(mut gc, vm.heap, vr.watches)
     }
-    for i in 0..vm.env.namespaces.len() {
-        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.namespaces[i].meta)
-        jolt.vm.gc.mark_value(mut gc, vm.heap, vm.env.namespaces[i].name_val)
+    for ns in vm.env.namespaces {
+        jolt.vm.gc.mark_root(mut gc, vm.heap, ns.meta)
+        jolt.vm.gc.mark_root(mut gc, vm.heap, ns.name_val)
     }
-    for i in 0..vm.env.types.len() {
-        for mv in vm.env.types[i].proto_impls.values_view() {
-            for j in 0..mv.len() {
-                jolt.vm.gc.mark_value(mut gc, vm.heap, mv[j])
+    for ty in vm.env.types {
+        for mv in ty.proto_impls.values_view() {
+            for method in mv {
+                jolt.vm.gc.mark_root(mut gc, vm.heap, method)
             }
         }
     }
-    for i in 0..vm.env.protocols.len() {
-        jolt.vm.gc.mark_value(mut gc, vm.heap, jolt.vm.value.JVal.obj_id(vm.env.protocols[i]))
+    for pid in vm.env.protocols {
+        jolt.vm.gc.mark_root(mut gc, vm.heap, jolt.vm.value.JVal.obj_id(pid))
     }
-    for i in 0..vm.env.multimethods.len() {
-        jolt.vm.gc.mark_value(mut gc, vm.heap, jolt.vm.value.JVal.obj_id(vm.env.multimethods[i]))
+    for mid in vm.env.multimethods {
+        jolt.vm.gc.mark_root(mut gc, vm.heap, jolt.vm.value.JVal.obj_id(mid))
     }
 
     // 4. Mark FnProto constants & switch keys + valid IC cached values.
-    for i in 0..vm.protos.len() {
-        for j in 0..vm.protos[i].consts.len() {
-            jolt.vm.gc.mark_value(mut gc, vm.heap, vm.protos[i].consts[j])
+    for proto in vm.protos {
+        for value in proto.consts {
+            jolt.vm.gc.mark_root(mut gc, vm.heap, value)
         }
-        for j in 0..vm.protos[i].switches.len() {
-            for k in 0..vm.protos[i].switches[j].keys.len() {
-                jolt.vm.gc.mark_value(mut gc, vm.heap, vm.protos[i].switches[j].keys[k])
+        for sw in proto.switches {
+            for key in sw.keys {
+                jolt.vm.gc.mark_root(mut gc, vm.heap, key)
             }
         }
-        for j in 0..vm.protos[i].handlers.len() {
-            jolt.vm.gc.mark_value(mut gc, vm.heap, vm.protos[i].handlers[j].catch_class)
+        for handler in proto.handlers {
+            jolt.vm.gc.mark_root(mut gc, vm.heap, handler.catch_class)
         }
     }
-    for i in 0..vm.ics.get_var.len() {
-        if vm.ics.get_var[i].root_version != 0 {
-            jolt.vm.gc.mark_value(mut gc, vm.heap, vm.ics.get_var[i].cached_val)
+    for ic in vm.ics.get_var {
+        if ic.root_version != 0 {
+            jolt.vm.gc.mark_root(mut gc, vm.heap, ic.cached_val)
         }
     }
-    for i in 0..vm.ics.call_direct.len() {
-        if vm.ics.call_direct[i].root_version != 0 {
-            jolt.vm.gc.mark_value(mut gc, vm.heap, vm.ics.call_direct[i].callee)
+    for ic in vm.ics.call_direct {
+        if ic.root_version != 0 {
+            jolt.vm.gc.mark_root(mut gc, vm.heap, ic.callee)
         }
     }
-    for i in 0..vm.ics.protocol_call.len() {
-        if vm.ics.protocol_call[i].version != 0 {
-            jolt.vm.gc.mark_value(mut gc, vm.heap, vm.ics.protocol_call[i].method_fn)
+    for ic in vm.ics.protocol_call {
+        if ic.version != 0 {
+            jolt.vm.gc.mark_root(mut gc, vm.heap, ic.method_fn)
         }
     }
+    jolt.vm.gc.enqueue_roots(mut gc)
 
     // 5. Mark active scheduler roots: running fiber, ready queue, deadline-parked fibers.
     // Note: live_fiber_slots is WEAK and deliberately NOT marked!
