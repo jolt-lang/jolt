@@ -21,7 +21,7 @@
     (case a
       nil opts
       "--chez" (recur (rest more) (assoc opts :chez (let [v (first more)]
-                                                      (or (some-> (fs/which v) str) (str (fs/absolutize v))))))
+                                                      (or (some-> (fs/which v) fs/absolutize str) (str (fs/absolutize v))))))
       "--blood" (recur (rest more) (assoc opts :blood (str (fs/absolutize (first more)))))
       (throw (ex-info (str "Unknown arg: " a) {:arg a})))))
 

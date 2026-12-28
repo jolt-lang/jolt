@@ -65,7 +65,9 @@
   --help               Show this help")
 
 (defn resolve-binary [path-or-name label]
-  (or (some-> (fs/which path-or-name) str)
+  ;; fs/which can return the input unchanged for a relative executable.
+  ;; Child processes run from the generated project, not the caller's cwd.
+  (or (some-> (fs/which path-or-name) fs/absolutize str)
       (when (fs/exists? path-or-name) (str (fs/absolutize path-or-name)))
       (throw (ex-info (str label " executable unavailable: " path-or-name) {:path path-or-name}))))
 

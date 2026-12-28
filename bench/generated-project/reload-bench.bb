@@ -38,7 +38,7 @@
       (= a "--watch-stream") (recur more (assoc opts :watch-stream true))
       (= a "--blood") (recur (rest more) (assoc opts :blood (str (fs/absolutize (first more)))))
       (= a "--chez") (recur (rest more) (assoc opts :chez (let [v (first more)]
-                                                            (or (some-> (fs/which v) str)
+                                                            (or (some-> (fs/which v) fs/absolutize str)
                                                                 (str (fs/absolutize v))))))
       (= a "--rounds") (recur (rest more) (assoc opts :rounds (parse-long (first more))))
       (= a "--timeout") (recur (rest more) (assoc opts :timeout (parse-long (first more))))
