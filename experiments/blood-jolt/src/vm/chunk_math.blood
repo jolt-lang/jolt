@@ -11,6 +11,8 @@ pub struct Program {
     result: u64
     edit_index: u8
     comparison: Option<(Comparison, u8)>
+    pub width: u64
+    fields: [u8; 4]
 }
 
 // Outside the fixnum range, hence unusable as a successful intermediate.
@@ -91,27 +93,36 @@ const UNSET: u8 = 255
 pub fn Program.new() -> Program {
     Program {
         regs: [0i64; 32], ops: [0u32; 32], count: 0, result: 0,
-        edit_index: UNSET, comparison: .None
+        edit_index: UNSET, comparison: .None, width: 0, fields: [0; 4]
     }
 }
 
 pub fn prepare(mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16) -> bool {
     let lookup = jolt.vm.value.JVal.nil()
-    prepare_mapping(mut plan, vm, f, arity, mut lookup) && lookup.is_nil() && plan.comparison.is_none()
+    prepare_mapping(mut plan, vm, f, arity, mut lookup) && lookup.is_nil()
+        && plan.comparison.is_none() && plan.width == 0
 }
 
-// A final comparison or immutable vector lookup can return a non-numeric
-// result. Integer reducers still require a fixnum through prepare().
+// Comparisons, immutable vector lookups and small vector literals can
+// produce non-numeric results. Integer reducers use prepare() instead.
 pub fn prepare_mapping(
     mut plan: Program, vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal, arity: u16,
     mut lookup: jolt.vm.value.JVal
 ) -> bool {
     plan.count = 0
     plan.comparison = .None
+    plan.width = 0
     lookup = jolt.vm.value.JVal.nil()
     let next = 2u8
     let fuel = 64u8
     prepare_expr(mut plan, vm, f, arity, 0, 1, mut next, mut lookup, 0, mut fuel)
+}
+
+// A final vector literal projects renamed integer slots. The chunk builder
+// allocates these vectors only after every element of the batch succeeds.
+@inline(always)
+pub fn field(plan: Program, i: u64) -> jolt.vm.value.JVal {
+    jolt.vm.value.JVal.fixnum(plan.regs[plan.fields[i].to_u64()])
 }
 
 // Keep the final boolean separate from the integer registers. It can
@@ -230,6 +241,15 @@ priv fn prepare_expr(
             && jolt.vm.bytecode.dec_a(p.code[pc + 1]).to_u64() == a
         let tail = op == jolt.vm.bytecode.OP_TAIL_CALL || (op == jolt.vm.bytecode.OP_CALL && returned)
         if depth == 0 && arity == 1 {
+            if returned && op == jolt.vm.bytecode.OP_MAKE_VEC && c > 0 && c <= plan.fields.len() && b + c <= 32 {
+                for i in 0..c {
+                    if slots[b + i] >= 32 { return false }
+                    plan.fields[i] = slots[b + i]
+                }
+                plan.width = c
+                plan.result = slots[b].to_u64()
+                return true
+            }
             if returned && b < 32 && c < 32 && slots[b] < 32 && slots[c] < 32
                 && comparison(op) is .Some(cmp) {
                 plan.result = slots[b].to_u64()

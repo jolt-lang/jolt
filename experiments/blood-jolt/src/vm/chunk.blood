@@ -26,6 +26,12 @@ pub struct Unary {
 }
 
 pub fn prepare_unary(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Unary> {
+    let .Some(plan) = prepare_chunk(vm, f) else { return .None }
+    if plan.math.width != 0 { return .None }
+    .Some(move plan)
+}
+
+priv fn prepare_chunk(vm: jolt.vm.eval.Vm, f: jolt.vm.value.JVal) -> Option<Unary> {
     let hid = if f.is_host_fn() { f.as_host_fn_id() } else { jolt.vm.value.NO_ID }
     let math = jolt.vm.chunk_math.Program.new()
     let lookup = jolt.vm.value.JVal.nil()
@@ -57,17 +63,33 @@ pub fn apply_unary(
     jolt.vm.ops.vec_nth(heap, plan.lookup, r.to_u32()).ok()
 }
 
-// The input can contain at most one vector leaf. Accumulate on the stack
-// so a miss allocates nothing and a hit copies into its final vector once.
+// Each chunk holds at most 32 inputs, with up to four projected fields
+// per result. Stage the values on the stack so a miss allocates nothing.
 priv struct Output {
-    items: [jolt.vm.value.JVal; 32]
+    items: [jolt.vm.value.JVal; 128]
     len: u64
+    width: u64
 }
 
 @inline(always)
 priv fn append(
     heap: jolt.vm.heap.Heap, mut out: Output, mut plan: Unary, filter: bool, x: jolt.vm.value.JVal
 ) -> bool {
+    if plan.math.width > 0 {
+        if !x.is_fixnum() || jolt.vm.chunk_math.run(mut plan.math, x.as_fixnum(), 0) == jolt.vm.chunk_math.MISS {
+            return false
+        }
+        if filter {
+            // A vector is always truthy. The arithmetic above can still fail.
+            out.items[out.len] = x
+        } else {
+            out.width = plan.math.width
+            let start = out.width * out.len
+            for i in 0..out.width { out.items[start + i] = jolt.vm.chunk_math.field(plan.math, i) }
+        }
+        out.len += 1
+        return true
+    }
     let .Some(y) = apply_unary(heap, mut plan, x) else { return false }
     if !filter || jolt.vm.value.is_truthy(y) {
         out.items[out.len] = if filter { x } else { y }
@@ -81,7 +103,7 @@ priv fn try_transform(
     f: jolt.vm.value.JVal, input: jolt.vm.value.JVal, filter: bool
 ) -> bool {
     if !input.is_obj() { return false }
-    let .Some(plan) = prepare_unary(vm, f) else { return false }
+    let .Some(plan) = prepare_chunk(vm, f) else { return false }
     let u = input.as_obj_id().to_u64()
     if u >= vm.heap.objs.len() || !vm.heap.objs[u].alive { return false }
     match vm.heap.objs[u].obj {
@@ -147,7 +169,7 @@ pub fn try_chunk(
     let pid = self_pid.as_fixnum().to_u64()
     if pid >= vm.protos.len() || vm.protos[pid].upvalues.len() != 2 || vm.protos[pid].ns_name != "clojure.core"
         || vm.protos[pid].name != (if filter { "filter-lazy" } else { "map-lazy" }) { return nil_v }
-    let chunk = Output { items: [nil_v; 32], len: 0 }
+    let chunk = Output { items: [nil_v; 128], len: 0, width: 0 }
     if !try_transform(vm, mut chunk, f, input, filter) { return nil_v }
     if chunk.len == 0 { return jolt.vm.value.JVal.false_val() }
     let rest = match vm.heap.objs[input.as_obj_id().to_u64()].obj {
@@ -172,6 +194,14 @@ pub fn try_chunk(
             realized: false
             meta: nil_v
         })
+    }
+    if chunk.width != 0 {
+        // Each result slot is at or before the first input slot of its row.
+        for i in 0..chunk.len {
+            let start = i * chunk.width
+            let row = jolt.vm.ops.vec_from_slice(mut vm.heap, chunk.items[start..start + chunk.width])
+            chunk.items[i] = row
+        }
     }
     let vec_val = jolt.vm.ops.vec_from_slice(mut vm.heap, chunk.items[0..chunk.len])
     jolt.vm.heap.chunked_seq_from_vec(mut vm.heap, vec_val, 0, tail, nil_v)
