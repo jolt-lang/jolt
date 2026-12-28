@@ -6363,7 +6363,7 @@ priv fn run_sparkplug_test_vm_with_host(
 }
 
 test "jolt_jit_wave2b_ctx_layout_and_flags" {
-    assert jolt.jit.host.CTX_SLOT_COUNT == 63u64
+    assert jolt.jit.host.CTX_SLOT_COUNT == 195u64
     assert jolt.jit.host.CTX_MAP_POOL_PTR == 43u64
     assert jolt.jit.host.CTX_MAP_POOL_LEN == 44u64
     assert jolt.jit.host.CTX_FIELD_IC_PTR == 45u64
@@ -8127,6 +8127,81 @@ test "jolt_jit_wave3c_eager_small_map_flat_mirror" {
             // Only the 5 map-creation/mutation ops + 1 non-immediate OP_MAKE_MAP + 1 string-key OP_GET = 7 yields!
             // ALL 8 immediate-key OP_GET / OP_GET_DEFAULT lookups hit the eager flat mirror with ZERO yields!
             assert yields == 7u64
+        }
+    }
+}
+
+test "jolt_jit_primitive_array_read_window" {
+    provide { std.Unsafe } {
+        provide { bbp.host.sys.BbpHostSys } {
+            if !jolt.jit.host.detect_target().is_supported() { return }
+            let vm = jolt.vm.eval.Vm.new()
+            let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+            jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+            let nil_v = jolt.vm.value.JVal.nil()
+            let arr = jolt.rt.jvm_nio_util.make_long_array(mut vm.heap, mut rt.jvm, 260).ok() ?? nil_v
+            let ag = vm.host_fn_by_name.get("clojure.core/aget") ?? jolt.vm.value.NO_ID
+            let set = vm.host_fn_by_name.get("clojure.core/aset-long") ?? jolt.vm.value.NO_ID
+            assert ag != jolt.vm.value.NO_ID && set != jolt.vm.value.NO_ID
+            for i in 0..260 {
+                let x = jolt.vm.value.JVal.fixnum(i.to_i64() - 50)
+                assert jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, i.to_i64(), x).is_ok()
+            }
+            // A wide integer must stop read-ahead. Reading it still boxes
+            // the full value on demand, even after a run of fixnums.
+            let wide = jolt.vm.ops.make_long(mut vm.heap, std.i64.MAX)
+            assert jolt.rt.jvm_nio_util.array_set(vm.heap, mut rt.jvm, arr, 133, wide).is_ok()
+            let pb = jolt.rt.seq_transduce.ProtoBuilder.new("array-scan", "test", 8)
+            pb.add_arity(0, false)
+            pb.emit_load_fixnum(0, 0)
+            pb.emit_load_fixnum(1, 0)
+            pb.emit_load_fixnum(2, 260)
+            let lp = pb.pc()
+            pb.emit_load_const(3, jolt.vm.value.JVal.host_fn_id(ag))
+            pb.emit_load_const(4, arr)
+            pb.emit_abc(jolt.vm.bytecode.OP_MOVE, 5, 0, 0)
+            pb.emit_abc(jolt.vm.bytecode.OP_CALL, 3, 3, 2)
+            pb.emit_load_fixnum(4, 133)
+            pb.emit_abc(jolt.vm.bytecode.OP_EQ, 4, 0, 4)
+            let regular = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 4)
+            pb.emit_load_const(4, wide)
+            pb.emit_abc(jolt.vm.bytecode.OP_EQ, 4, 3, 4)
+            let bad = pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 4)
+            pb.emit_load_fixnum(3, 0)
+            pb.patch_jump(regular, pb.pc())
+            pb.emit_abc(jolt.vm.bytecode.OP_ADD, 1, 1, 3)
+            pb.emit_abc(jolt.vm.bytecode.OP_INC, 0, 0, 0)
+            pb.emit_abc(jolt.vm.bytecode.OP_LT, 4, 0, 2)
+            pb.emit_jump_to(jolt.vm.bytecode.OP_JUMP_IF_TRUTHY, 4, lp)
+            // The last element is still in the window. A host write
+            // must invalidate the copy before the next read.
+            pb.emit_load_const(3, jolt.vm.value.JVal.host_fn_id(set))
+            pb.emit_load_const(4, arr)
+            pb.emit_load_fixnum(5, 259)
+            pb.emit_load_fixnum(6, -777)
+            pb.emit_abc(jolt.vm.bytecode.OP_CALL, 3, 3, 3)
+            pb.emit_load_const(3, jolt.vm.value.JVal.host_fn_id(ag))
+            pb.emit_load_const(4, arr)
+            pb.emit_load_fixnum(5, 259)
+            pb.emit_abc(jolt.vm.bytecode.OP_CALL, 3, 3, 2)
+            pb.emit_abc(jolt.vm.bytecode.OP_ADD, 1, 1, 3)
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 1, 0, 0)
+            pb.patch_jump(bad, pb.pc())
+            pb.emit_abc(jolt.vm.bytecode.OP_RETURN, 4, 0, 0)
+            let pid = pb.finish(mut vm)
+            vm.protos[pid.to_u64()].call_count = 5
+            // The manual driver has no GC event handler. Keep this test in
+            // a single burst even when installing core crossed a threshold.
+            vm.gc_inhibit += 1
+            let reads = 0u64
+            let (res, _, _, yields) = run_sparkplug_test_vm_with_host(mut vm, pid, [], 10000, 1) { mut v, hid, args =>
+                if hid == ag { reads += 1 }
+                jolt.rt.core_natives.dispatch_host(mut v, mut rt, hid, args)
+            }
+            assert res == .Ok(jolt.vm.value.JVal.fixnum(259 * 130 - 260 * 50 - 83 - 777))
+            assert yields > 0 && yields < 20
+            assert reads > 0 && reads < 20
+            assert vm.array_read_limit == 0
         }
     }
 }

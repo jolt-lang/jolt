@@ -4016,6 +4016,8 @@ priv fn thaw_vm_inner(
         conts: []
         free_snap_ids: []
         host_fns: move host_fns
+        array_read_limit: 0
+        array_read_words: []
         host_fn_by_name: move host_fn_by_name
         gc_stats: jolt.vm.gc.GcStats {
             live_objs: 0

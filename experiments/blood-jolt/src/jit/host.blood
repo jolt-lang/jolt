@@ -243,7 +243,15 @@ pub const CTX_TVEC_OID: u64 = 59
 pub const CTX_TVEC_BUF_PTR: u64 = 60
 pub const CTX_TVEC_LEN: u64 = 61
 pub const CTX_TVEC_MAX: u64 = 62
-pub const CTX_SLOT_COUNT: u64 = 63
+// A bounded copy of immediate array values, never a pointer into the host.
+// LEN is zero outside uninterrupted native execution.
+pub const CTX_AGET_HID: u64 = 63
+pub const CTX_AGET_ARRAY: u64 = 64
+pub const CTX_AGET_FIRST: u64 = 65
+pub const CTX_AGET_LEN: u64 = 66
+pub const CTX_AGET_WORDS: u64 = 67
+pub const AGET_WINDOW: u64 = 128
+pub const CTX_SLOT_COUNT: u64 = CTX_AGET_WORDS + AGET_WINDOW
 
 // Bail phases (`CTX_BAIL_PHASE`)
 pub const BAIL_PHASE_BEFORE_INSN: u64 = 0

@@ -221,6 +221,7 @@ pub struct JitEngine {
     pub st_chunk_first_hid: u32
     pub st_chunk_rest_hid: u32
     pub st_chunk_cons_hid: u32
+    pub core_aget_hid: u32
     pub core_str_hid: u32
     pub str_join_hid: u32
     pub synced_heap_gen: u64
@@ -532,6 +533,7 @@ pub fn JitEngine.new() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         st_chunk_first_hid: jolt.vm.value.NO_ID
         st_chunk_rest_hid: jolt.vm.value.NO_ID
         st_chunk_cons_hid: jolt.vm.value.NO_ID
+        core_aget_hid: jolt.vm.value.NO_ID
         core_str_hid: jolt.vm.value.NO_ID
         str_join_hid: jolt.vm.value.NO_ID
         synced_heap_gen: 0u64
@@ -653,6 +655,7 @@ pub fn JitEngine.disabled() -> JitEngine needs { bbp.host.sys.BbpHostSys } {
         st_chunk_first_hid: jolt.vm.value.NO_ID
         st_chunk_rest_hid: jolt.vm.value.NO_ID
         st_chunk_cons_hid: jolt.vm.value.NO_ID
+        core_aget_hid: jolt.vm.value.NO_ID
         core_str_hid: jolt.vm.value.NO_ID
         str_join_hid: jolt.vm.value.NO_ID
         synced_heap_gen: 0u64
@@ -6118,6 +6121,9 @@ priv fn ensure_sparkplug_comp_hids(mut engine: JitEngine, vm: jolt.vm.eval.Vm) {
     if engine.st_chunk_cons_hid == jolt.vm.value.NO_ID {
         engine.st_chunk_cons_hid = lookup_hid_opt(vm, "__st/chunk-cons")
     }
+    if engine.core_aget_hid == jolt.vm.value.NO_ID {
+        engine.core_aget_hid = lookup_hid_opt(vm, "clojure.core/aget")
+    }
     if engine.core_str_hid == jolt.vm.value.NO_ID {
         engine.core_str_hid = lookup_hid_opt(vm, "clojure.core/str")
     }
@@ -7417,6 +7423,27 @@ priv fn sp_invoke_pure_host_small(
     a3: jolt.vm.value.JVal,
     driver: (mut jolt.vm.eval.Vm, u8, u32, [jolt.vm.value.JVal], jolt.vm.eval.HostResumeInfo) -> jolt.vm.eval.HostStepResult
 ) -> Option<Result<jolt.vm.value.JVal, jolt.vm.value.JVal>> {
+    if argc_u == 2 && hid == engine.core_aget_hid && a1.is_fixnum() && a1.as_fixnum() >= 0 {
+        // Require forward locality before copying a block. Alternating
+        // arrays and sparse random probes pay only for the requested read.
+        let first = engine.sp_ctx[jolt.jit.host.CTX_AGET_FIRST]
+        let nearby = engine.sp_ctx[jolt.jit.host.CTX_AGET_ARRAY] == a0.word
+            && a1.word > first && a1.word - first <= jolt.jit.host.AGET_WINDOW
+        engine.sp_ctx[jolt.jit.host.CTX_AGET_ARRAY] = a0.word
+        engine.sp_ctx[jolt.jit.host.CTX_AGET_FIRST] = a1.word
+        vm.array_read_words.clear()
+        vm.array_read_limit = if nearby { jolt.jit.host.AGET_WINDOW } else { 0 }
+        let result = sp_call_driver_pure(mut vm, hid, [a0, a1], driver)
+        vm.array_read_limit = 0
+        if result is .Some(.Ok(_)) && !vm.array_read_words.is_empty() {
+            let n = std.num.min(jolt.jit.host.AGET_WINDOW, vm.array_read_words.len())
+            engine.sp_ctx[jolt.jit.host.CTX_AGET_LEN] = n
+            for i in 0..n {
+                engine.sp_ctx[jolt.jit.host.CTX_AGET_WORDS + i] = vm.array_read_words[i]
+            }
+        }
+        return move result
+    }
     let flag = sp_pure_host_flag(mut engine, vm, hid)
     if flag == 255u8 {
         return .None
@@ -12133,6 +12160,7 @@ priv fn try_sp_single_fiber_continue(
     engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] = 0u64
     charged_steps += step_delta
 
+    engine.sp_ctx[jolt.jit.host.CTX_AGET_LEN] = 0
     let _ = driver(mut vm, jolt.vm.eval.DRIVER_EVENT_POLL_NOW, 0u32, [], jolt.vm.eval.empty_host_resume_info())
 
     if vm.active_fiber_count <= 1u64
@@ -12202,6 +12230,9 @@ priv fn sparkplug_run_seeded_burst(
     engine.sp_ctx[jolt.jit.host.CTX_TVEC_BUF_PTR] = engine.tvec_stage_buf_addr
     engine.sp_ctx[jolt.jit.host.CTX_TVEC_LEN] = 0u64
     engine.sp_ctx[jolt.jit.host.CTX_TVEC_MAX] = 0u64
+    engine.sp_ctx[jolt.jit.host.CTX_AGET_HID] = engine.core_aget_hid.to_u64()
+    engine.sp_ctx[jolt.jit.host.CTX_AGET_ARRAY] = jolt.jit.host.JVAL_NIL
+    engine.sp_ctx[jolt.jit.host.CTX_AGET_LEN] = 0
     engine.stats.entries += 1
 
     engine.in_native_burst = true
@@ -12318,6 +12349,9 @@ priv fn sparkplug_run_seeded_burst(
             }
             let frame_count = ((cur_fp - frame_base_ptr) / NF_BYTES) + 1u64
             last_fc = frame_count
+            // Slow helpers can call out to the host (aset, arraycopy, etc.).
+            // Fast VM-only leaves cannot touch the external array store.
+            engine.sp_ctx[jolt.jit.host.CTX_AGET_LEN] = 0
             let (hout, new_fc) = dispatch_sparkplug_helper(
                 mut engine,
                 mut vm,

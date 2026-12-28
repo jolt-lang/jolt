@@ -10463,8 +10463,13 @@ priv fn dispatch_clojure_core(
         return map_str_err(mut vm, jolt.rt.jvm_nio_util.make_object_array(mut vm.heap, mut rt.jvm, n, cid))
     }
     if name == "aget" {
+        if args.len() < 2 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "aget expects array and index")) }
         let idx = jolt.vm.ops.as_i64_exact(vm.heap, args[1]) ?? -1
-        return map_str_err(mut vm, jolt.rt.jvm_nio_util.array_get(mut vm.heap, rt.jvm, args[0], idx))
+        let result = map_str_err(mut vm, jolt.rt.jvm_nio_util.array_get(mut vm.heap, rt.jvm, args[0], idx))?
+        if vm.array_read_limit != 0 && result.is_fixnum() {
+            jolt.rt.jvm_nio_util.read_array_window(vm.heap, rt.jvm, args[0], idx.to_u64(), vm.array_read_limit, mut vm.array_read_words)
+        }
+        return .Ok(result)
     }
     if name == "aset" || name == "aset-byte" || name == "aset-int" || name == "aset-long" || name == "aset-short" || name == "aset-double" || name == "aset-float" || name == "aset-char" || name == "aset-boolean" {
         if args.len() < 3 { return .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "$name expects array, idx, val")) }

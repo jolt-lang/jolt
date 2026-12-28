@@ -9972,6 +9972,42 @@ pub fn array_length(heap: jolt.vm.heap.Heap, store: JvmStore, arr: jolt.vm.value
     }
 }
 
+// Read ahead only within a primitive array. A wide long needs a heap box,
+// so leave it and the rest of the block for normal array_get dispatch.
+pub fn read_array_window(
+    heap: jolt.vm.heap.Heap, store: JvmStore, arr: jolt.vm.value.JVal,
+    start: u64, limit: u64, mut words: Vec<u64>
+) {
+    let .Some((_, kind, pidx)) = get_jvm_obj(heap, arr) else { return }
+    let u = pidx.to_u64()
+    let end = start + limit
+    match kind {
+        JVM_KIND_LONG_ARRAY => {
+            for i in start..std.num.min(end, store.long_arrays[u].len()) {
+                let x = store.long_arrays[u][i]
+                if !jolt.vm.value.fits_fixnum(x) { break }
+                words.push(jolt.vm.value.JVal.fixnum(x).word)
+            }
+        }
+        JVM_KIND_INT_ARRAY => {
+            for i in start..std.num.min(end, store.int_arrays[u].len()) {
+                words.push(jolt.vm.value.JVal.fixnum(store.int_arrays[u][i].to_i64()).word)
+            }
+        }
+        JVM_KIND_BYTE_ARRAY => {
+            for i in start..std.num.min(end, store.byte_arrays[u].len()) {
+                words.push(jolt.vm.value.JVal.fixnum(store.byte_arrays[u][i].to_i8().to_i64()).word)
+            }
+        }
+        JVM_KIND_SHORT_ARRAY => {
+            for i in start..std.num.min(end, store.short_arrays[u].len()) {
+                words.push(jolt.vm.value.JVal.fixnum(store.short_arrays[u][i].to_i64()).word)
+            }
+        }
+        _ => ()
+    }
+}
+
 pub fn array_get(mut heap: jolt.vm.heap.Heap, store: JvmStore, arr: jolt.vm.value.JVal, idx: i64) -> Result<jolt.vm.value.JVal, str> {
     let .Some((_, kind, pidx)) = get_jvm_obj(heap, arr) else {
         return .Err("ClassCastException: not an array")

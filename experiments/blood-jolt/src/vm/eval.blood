@@ -305,6 +305,10 @@ pub struct Vm {
     pub free_snap_ids: Vec<u32>
     pub host_fns: Vec<HostFnEntry>
     pub host_fn_by_name: Map<str, u32>
+    // Optional read-ahead requested by a native caller of aget. Only
+    // immediate values may cross this boundary (no unrooted GC handles).
+    pub array_read_limit: u64
+    pub array_read_words: Vec<u64>
     pub gc_stats: jolt.vm.gc.GcStats
     pub preempt_quantum: u64
     pub step_count: u64
@@ -604,6 +608,8 @@ pub fn Vm.new() -> Vm {
         free_snap_ids: []
         host_fns: []
         host_fn_by_name: Map.new()
+        array_read_limit: 0
+        array_read_words: []
         gc_stats: empty_gc_stats()
         preempt_quantum: jolt.vm.fiber.DEFAULT_PREEMPT_TICKS
         step_count: 0
