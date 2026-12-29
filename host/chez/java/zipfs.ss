@@ -117,13 +117,23 @@
             (let ((v (guard (e (#t jolt-nil)) (jolt-get m "create"))))
               (or (eq? v #t) (and (string? v) (string-ci=? v "true")))))
           env))
+;; A new archive is on disk from its opening, as an end record and nothing else,
+;; so a directory that is not there is reported here and not at close.
+(define zipfs-empty-archive
+  (let ((bv (make-bytevector 22 0)))
+    (bytevector-copy! (bytevector 80 75 5 6) 0 bv 0 4)
+    bv))
+(define (zipfs-create-archive! fp)
+  (nio-fs-call fp
+    (lambda () (call-with-port (open-file-output-port fp) (lambda (out) (put-bytevector out zipfs-empty-archive))))
+    fp))
 (define (zipfs-make fp key create?)
   (let* ((exists? (file-exists? fp))
          ;; an empty file is an empty archive, as zipfs takes it
          (d (cond (exists? (if (and (file-regular? fp) (= 0 (file-length-of fp))) #f (zipdir-read fp #f)))
-                  (create? #f)
+                  (create? (zipfs-create-archive! fp) #f)
                   (else (nio-no-such-file fp))))
-         (z (make-zipfs fp key (make-mutex) #t (not exists?)
+         (z (make-zipfs fp key (make-mutex) #t #f
                         (make-hashtable string-hash string=?) (make-hashtable string-hash string=?)
                         '() d (if exists? (* 1000 (quotient (sa-file-mtime-ms fp) 1000)) (zipfs-now)) 0)))
     (when d
@@ -623,8 +633,8 @@
    (cons "write" zpath-write)
    (cons "newByteChannel" zpath-byte-channel)
    (cons "newDirectoryStream" (lambda (path . filter-arg)
-                                (make-dir-stream (nio-filter-children (and (pair? filter-arg) (car filter-arg))
-                                                                      (zpath-children path)))))
+                                (let ((keep? (nio-child-filter #f filter-arg)))
+                                  (make-dir-stream (filter keep? (zpath-children path))))))
    (cons "readAttributes" zpath-read-attributes)
    (cons "getAttribute" zpath-get-attribute)
    (cons "setAttribute" zpath-set-attribute)

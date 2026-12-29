@@ -289,6 +289,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ExceptionInfo`. `[z-a]` and `[a/b]` are refused, `[!a]` no longer matches `/`, `\a` is
   `a`, and `a}`, `[[]` and `[\]` are accepted. The syntax before the colon is read in any
   case, and a missing one is an IllegalArgumentException.
+- A `(?i)` character class folds every ASCII letter its ranges cover. A range whose ends
+  were not both letters of one case was read wrong: `(?i)[Z-b]` matched nothing.
+- On Windows a `PathMatcher` and a `newDirectoryStream` glob ignore case, as the JDK's do.
+- `Files/newDirectoryStream` filters by a deftype, a record or a fn. Only a reify was
+  read, and anything else listed every child. A bad glob is reported before a missing
+  directory, a nil filter is a NullPointerException, and a value that is no filter is
+  refused.
+- `Files/walkFileTree` calls a deftype or record `FileVisitor`, which was never called. A
+  `SimpleFileVisitor` proxy rethrows a failed visit instead of passing over it, a
+  directory that cannot be read goes to `visitFileFailed`, and so does a missing start in
+  a zip filesystem. A visitor that returns nil, or leaves out a method the walk calls, is
+  an error.
+- `PathMatcher.matches` refuses nil and anything that is not a `Path`.
+- `FileSystems/newFileSystem` with `create` writes the empty archive when it opens, so a
+  missing parent directory is a NoSuchFileException there. The file appeared only at close.
 - `Files/probeContentType` looks for `.mime.types` under `user.home`, as the JDK
   does. It read `HOME`, so a `HOME` set elsewhere moved it and an unset one lost it.
 - `str`, `.toString` or `pr-str` of an output stream other than a

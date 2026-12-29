@@ -178,6 +178,19 @@
 (bad-class "win class refuses /"  #t "a[/]b" 2)
 (bad-class "posix class refuses /" #f "a[/]b" 2)
 (rx "posix class takes a literal \\" #f "a[\\]b" "^a[[^/]&&[\\\\]]b$")
+;; a Windows filesystem matches names in any case, whichever syntax and whichever
+;; script the pattern is in; its error still names the pattern as it was given
+(define (matches label windows? spec path want)
+  (ok label (eq? want (jolt-truthy? (jolt-re-matches (jhost-state (npath-make-matcher-on windows? spec)) path)))))
+(matches "win glob ignores case"        #t "glob:*.CLJ" "a.clj" #t)
+(matches "win glob ignores case, class" #t "glob:[a-c]x" "BX" #t)
+(matches "win glob ignores case, unicode" #t "glob:\xc9;*" "\xe9;t" #t)
+(matches "win regex ignores case"       #t "regex:A.*" "abc" #t)
+(matches "posix glob keeps case"        #f "glob:*.CLJ" "a.clj" #f)
+(matches "posix regex keeps case"       #f "regex:A.*" "abc" #f)
+(ok "win regex error names the pattern as given"
+    (equal? "a[" (guard (e (#t (vector-ref (jolt-ex-info-record-error-offset (jolt-unwrap-throw e)) 2)))
+                   (npath-make-matcher-on #t "regex:a["))))
 ;; an escape of anything else is untouched on both platforms
 (rx "win escaped star"      #t "a\\*b"     "^a\\*b$")
 (rx "posix escaped star"    #f "a\\*b"     "^a\\*b$")
