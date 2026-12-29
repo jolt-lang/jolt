@@ -2875,10 +2875,24 @@ pub fn dispatch_seq_host(
     if fn_name == "transient" {
         if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "transient expects 1 arg"))) }
         let c = args[0]
-        if is_vector_val(vm.heap, c) { return .Some(.Ok(jolt.vm.ops.vec_transient(mut vm.heap, c))) }
-        if is_map_val(vm.heap, c) { return .Some(.Ok(jolt.vm.ops.map_transient(mut vm.heap, c))) }
-        if is_set_val(vm.heap, c) { return .Some(.Ok(jolt.vm.ops.set_transient(mut vm.heap, c))) }
-        return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "not editable")))
+        if c.is_nil() {
+            return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_NULL_POINTER,
+                "Cannot invoke \"clojure.lang.IEditableCollection.asTransient()\" because \"coll\" is null")))
+        }
+        // Jolt permits transient on a subvec. Copy just the visible slice so
+        // edits cannot touch the backing vector or expose hidden elements.
+        let editable = if is_vector_val(vm.heap, c) && vm.heap.objs[c.as_obj_id().to_u64()].obj is .SubVec { .. } {
+            let items = jolt.vm.ops.seq_to_vec_alloc(mut vm.heap, c)
+            jolt.vm.ops.vec_from_slice(mut vm.heap, items)
+        } else { c }
+        return match jolt.vm.ops.coll_transient(mut vm.heap, editable) {
+            .Ok(t) => .Some(.Ok(t))
+            .Err(_) => {
+                let cls = jolt.rt.core_natives.val_class_name_for_err(vm, rt, c)
+                .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST,
+                    "class $cls cannot be cast to class clojure.lang.IEditableCollection")))
+            }
+        }
     }
     if fn_name == "persistent!" {
         if args.len() != 1 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "persistent! expects 1 arg"))) }

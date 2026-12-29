@@ -5629,10 +5629,11 @@ priv fn fast_eval_small(
         HFN_ST_RECORD_Q => .Some(.Ok(jolt.vm.value.JVal.bool_val(argc >= 1u64 && fast_is_record(vm.heap, a0))))
         HFN_ST_TRANSIENT => {
             if argc != 1u64 { return .None }
-            if fast_is_vector(vm.heap, a0) { return .Some(.Ok(jolt.vm.ops.vec_transient(mut vm.heap, a0))) }
-            if jolt.vm.ops.is_map_val(vm.heap, a0) { return .Some(.Ok(jolt.vm.ops.map_transient(mut vm.heap, a0))) }
-            if fast_is_set(vm.heap, a0) { return .Some(.Ok(jolt.vm.ops.set_transient(mut vm.heap, a0))) }
-            .None
+            // The host handles subvector slices and constructs typed exceptions.
+            match jolt.vm.ops.coll_transient(mut vm.heap, a0) {
+                .Ok(t) => .Some(.Ok(t))
+                .Err(_) => .None
+            }
         }
         HFN_ST_PERSISTENT_B => {
             if argc != 1u64 || !a0.is_obj() { return .None }

@@ -92,6 +92,30 @@ test "jolt_cli_e2e_eval_expr_and_nil_suppression" {
     } }
 }
 
+test "jolt_cli_e2e_transient_checks_editability_and_copies_subvec" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let td = try std.r#test.TempDir.with_prefix("jolt_transient_")
+        let .Ok(tmp) = move td else { assert false; return }
+        let src = """
+            [(try (transient (sorted-map 1 2)) (catch ClassCastException e (.getMessage e)))
+             (try (apply transient [(sorted-set 1)]) (catch ClassCastException e (.getMessage e)))
+             (try (transient nil) (catch NullPointerException _ :nil))
+             (persistent! (conj! (transient (subvec [1 2 3 4] 1 3)) 9))]
+            """
+        let expected = "[\"class clojure.lang.PersistentTreeMap cannot be cast to class clojure.lang.IEditableCollection\" \"class clojure.lang.PersistentTreeSet cannot be cast to class clojure.lang.IEditableCollection\" :nil [2 3 9]]\n"
+        for no_jit in [true, false] {
+            let cfg = mk_env_cfg(std.path.join(tmp.path(), "cache"), false, false, false)
+            cfg.no_jit = no_jit
+            let (code, out, err) = run_captured(["-e", src.clone()], tmp.path(), cfg, "")
+            assert_msg(code == 0, "stderr=$err")
+            assert_msg(out == expected, "stdout='$out' stderr='$err'")
+        }
+        let _ = try tmp.close()
+    }
+    } }
+}
+
 test "jolt_cli_e2e_run_file_and_command_line_args" {
     provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
