@@ -122,6 +122,7 @@
 ;; unhinted (.region m a b) allocated in dispatch). Test the receiver first, and
 ;; convert with method-rest-args->list, which reads the argument vector's tail
 ;; straight into conses. test/chez/method-dispatch-alloc-test.ss pins it.
+(define absent-member (list 'absent-member))
 (define (dotform-receiver? obj)
   (or (jrec? obj) (jolt-multifn? obj) (procedure? obj) (jolt-transient? obj)
       (dot-coll? obj) (htable-sorted? obj) (jolt-map? obj) (jolt-ex-info-record? obj)))
@@ -183,7 +184,7 @@
         ;; further down.
         ((and (or (string=? mname "invoke")
                   (and (string=? mname "applyTo") (pair? rest) (null? (cdr rest))))
-              (or (procedure? obj) (jolt-multifn? obj) (jolt-map? obj) (jolt-set? obj)
+              (or (jolt-fn? obj) (jolt-multifn? obj) (jolt-map? obj) (jolt-set? obj)
                   (jolt-vector? obj)))
          (if (string=? mname "invoke")
              (apply jolt-invoke obj rest)
@@ -203,7 +204,7 @@
         ;; (.compare f a b): a fn is a java.util.Comparator — AFunction.compare
         ;; invokes it — so code holding a fn as a Comparator calls it this way. A
         ;; boolean answer is a less-than predicate's: -1, else 1 or 0 by the swap.
-        ((and (procedure? obj) (string=? mname "compare") (pair? rest) (pair? (cdr rest)))
+        ((and (procedure? obj) (string=? mname "compare") (jolt-fn? obj) (pair? rest) (pair? (cdr rest)))
          (let ((a (car rest)) (b (cadr rest)))
            (let ((r (jolt-invoke obj a b)))
              (cond ((boolean? r) (cond (r -1) ((jolt-truthy? (jolt-invoke obj b a)) 1) (else 0)))
@@ -211,14 +212,14 @@
                    (else r)))))
         ;; Comparator.reversed, a default method every fn inherits: the
         ;; reverse comparator Collections.reverseOrder(fn) builds (tree-map.ss)
-        ((and (procedure? obj) (null? rest) (string=? mname "reversed"))
+        ((and (procedure? obj) (null? rest) (string=? mname "reversed") (jolt-fn? obj))
          (tm-reverse-of obj))
         ;; (.run f) / (.call f): a fn is a Runnable and a Callable — AFn.run and
         ;; AFn.call invoke it with no arguments — so an Executor handed a fn as
         ;; its task runs it this way. run answers nil, call the fn's value.
-        ((and (procedure? obj) (null? rest) (string=? mname "run"))
+        ((and (procedure? obj) (null? rest) (string=? mname "run") (jolt-fn? obj))
          (jolt-invoke obj) jolt-nil)
-        ((and (procedure? obj) (null? rest) (string=? mname "call"))
+        ((and (procedure? obj) (null? rest) (string=? mname "call") (jolt-fn? obj))
          (jolt-invoke obj))
         ;; a transient (ITransientCollection/Set/Map): .contains / .valAt / .count —
         ;; test.check's distinct-collection gen uses (.contains transient-set k).
@@ -264,8 +265,12 @@
          (cond
            ((dot-object-method obj mname rest) => car)
            (else
-            (let ((v (jolt-get obj (keyword #f mname) jolt-nil)))
-              (if (procedure? v) (apply jolt-invoke v obj rest) v)))))
+            ;; a key the map has; any other name is a method a map does not have
+            (let ((v (jolt-get obj (keyword #f mname) absent-member)))
+              (cond ((eq? v absent-member) 'pass)
+                    ((procedure? v) (apply jolt-invoke v obj rest))
+                    ((null? rest) v)
+                    (else 'pass))))))
         ;; ex-info record: universal object-methods (getMessage/getCause/toString/...)
         ;; only — NO field lookup (ExceptionInfo is not ILookup on the JVM).
         ((jolt-ex-info-record? obj)

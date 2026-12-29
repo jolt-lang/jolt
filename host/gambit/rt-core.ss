@@ -1124,6 +1124,8 @@
 ;; Chez): the count of any array-like, nil 0 as on Chez — post-prelude names it.
 (define (jolt-alength a)
   (if (jolt-nil? a) 0 (jolt-count a)))
+;; aget in call position, likewise: Gambit has no arrays, so a vector or a string.
+(define (jolt-aget a i) (jolt-nth a i))
 ;; the hinted alength the numeric pass emits (natives-array.ss), with the hint
 ;; it casts to on Chez (array-hints.ss). Gambit has no arrays to cast.
 (define (jolt-valength a h) (jolt-alength a))
