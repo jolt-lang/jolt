@@ -4284,6 +4284,7 @@ priv fn dispatch_test(
     .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_ARGUMENT, "unknown clojure.test/$sub"))
 }
 
+@derive(Copy)
 priv enum ClParam {
     Empty
     Int(i64)

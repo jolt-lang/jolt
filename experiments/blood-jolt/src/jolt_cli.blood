@@ -997,19 +997,6 @@ pub fn dispatch_cli_host_resumable(
     dispatch_cli_host_leaf_resumable(cfg, mut vm, mut rt, host_fn_id, args)
 }
 
-pub fn resume_cli_host_cont(
-    cfg: CliLoaderConfig,
-    mut vm: jolt.vm.eval.Vm,
-    mut rt: jolt.rt.core_natives.RuntimeHost,
-    ri: jolt.vm.eval.HostResumeInfo,
-    state: [jolt.vm.value.JVal]
-) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } {
-    let _ = cfg
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
-        jolt.rt.core_natives.resume_host_cont_io(mut vm, mut rt, ri, state)
-    }
-}
-
 priv fn load_ns_leaf(
     cfg: CliLoaderConfig,
     mut loader: jolt.comp.loader.Loader,
@@ -1538,7 +1525,7 @@ priv fn exec_proto_cli(
                 dispatch_cli_host_resumable(cfg, mut vm2, mut rt, hid, hargs)
             }
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
-            resume_cli_host_cont(cfg, mut vm2, mut rt, ri, hargs)
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
             jolt.rt.domain_pool.wait_events(mut vm2, pool_h, mut cli_synced_ep)
         } else {
@@ -1694,7 +1681,7 @@ priv fn exec_proto_leaf(
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
             dispatch_cli_host_leaf_resumable(cfg, mut vm2, mut rt, hid, hargs)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
-            resume_cli_host_cont(cfg, mut vm2, mut rt, ri, hargs)
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
             jolt.rt.core_natives.handle_manual_wait_events(mut vm2)
         } else {

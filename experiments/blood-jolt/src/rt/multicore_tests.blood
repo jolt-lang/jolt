@@ -445,7 +445,7 @@ priv fn eval_lazy_multicore_source(
                     jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
                 }
             } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
-                jolt.rt.core_natives.resume_host_cont_io(mut vm2, mut rt, ri, hargs)
+                jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
             } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
                 jolt.rt.domain_pool.reap_dead_fiber_shared_monitors(mut vm2, main_h)
                 jolt.rt.core_natives.handle_manual_wait_events(mut vm2)

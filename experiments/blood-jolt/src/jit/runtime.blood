@@ -1241,6 +1241,7 @@ priv fn compile_from_plan(
     true
 }
 
+@derive(Copy)
 priv enum CompilePolicy {
     Hot
     AllEntries
@@ -13374,7 +13375,7 @@ priv fn sparkplug_run_seeded_burst(
     mut vm: jolt.vm.eval.Vm,
     slot: u32,
     base_frame_idx: u64,
-    entry_addr: u64,
+    initial_entry_addr: u64,
     clamped_budget: u64,
     add_steps_to_vm: bool,
     driver: (mut jolt.vm.eval.Vm, u8, u32, [jolt.vm.value.JVal], jolt.vm.eval.HostResumeInfo) -> jolt.vm.eval.HostStepResult
@@ -13388,7 +13389,7 @@ priv fn sparkplug_run_seeded_burst(
     engine.sp_ctx[jolt.jit.host.CTX_STEPS_REMAINING] = cur_budget
     engine.sp_ctx[jolt.jit.plan.CTX_BACKEDGE_COUNT] = 0u64
     engine.sp_ctx[jolt.jit.host.CTX_RESULT_WORD] = jolt.jit.host.JVAL_NIL
-    engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = entry_addr
+    engine.sp_ctx[jolt.jit.host.CTX_RESUME_ADDR] = initial_entry_addr
     engine.sp_ctx[jolt.jit.host.CTX_FRAME_PTR] = frame_base_ptr
     engine.sp_ctx[jolt.jit.host.CTX_FIBER_EXTENT_LEN] = vm.fibers[su].extents.len()
     engine.sp_ctx[jolt.jit.host.CTX_MULTI_FIBER_LAZY] = if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() { 1u64 } else { 0u64 }

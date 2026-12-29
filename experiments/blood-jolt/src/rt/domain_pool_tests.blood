@@ -145,7 +145,7 @@ pub fn eval_multicore_source(
                     .None => jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
                 }
             } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
-                jolt.rt.core_natives.resume_host_cont_io(mut vm2, mut rt, ri, hargs)
+                jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
             } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
                 wait_events(mut vm2, main_h, mut main_synced_ep)
             } else {

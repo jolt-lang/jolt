@@ -4172,7 +4172,7 @@ pub fn run_vm_io(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) needs { std.sys.F
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
             dispatch_host_io_resumable(mut vm2, mut rt, hid, args)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
-            resume_host_cont_io(mut vm2, mut rt, ri, args)
+            resume_host_cont(mut vm2, mut rt, ri, args)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
             handle_manual_wait_events(mut vm2)
         } else {
@@ -15862,15 +15862,6 @@ priv fn resume_load_string_cont(
         return .CleanupDone
     }
     step_load_string_resumable(mut vm, mut rt, state[0], ri.meta0, ri.val, saved_ns_root, saved_fiber_ns)
-}
-
-pub fn resume_host_cont_io(
-    mut vm: jolt.vm.eval.Vm,
-    mut rt: RuntimeHost,
-    ri: jolt.vm.eval.HostResumeInfo,
-    state: [jolt.vm.value.JVal]
-) -> jolt.vm.eval.HostStepResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process } {
-    resume_host_cont(mut vm, mut rt, ri, state)
 }
 
 // ============================================================================

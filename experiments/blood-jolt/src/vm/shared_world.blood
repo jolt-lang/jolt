@@ -99,6 +99,7 @@ pub enum SharedObjKind {
 // Per-Cell Concurrent State Types (Zero Coarse Lock Across Distinct Cells!)
 // ============================================================================
 
+@derive(Copy)
 pub struct SharedDelayState {
     pub realized: bool
     pub is_err: bool
@@ -116,11 +117,13 @@ pub struct SharedAtomState {
     pub watches: SharedVal
 }
 
+@derive(Copy)
 pub struct SharedPromiseState {
     pub realized: bool
     pub val: SharedVal
 }
 
+@derive(Copy)
 pub struct SharedFutureState {
     pub done: bool
     pub cancelled: bool
@@ -137,11 +140,13 @@ pub struct SharedRefState {
     pub watches: SharedVal
 }
 
+@derive(Copy)
 pub struct SharedMonitorState {
     pub owner_tid: u64
     pub hold_count: u32
 }
 
+@derive(Copy)
 pub struct SharedCellBox {
     pub val: SharedVal
 }
@@ -1439,8 +1444,8 @@ priv fn import_empty_map(meta: jolt.vm.value.JVal) -> jolt.vm.heap.HeapObj {
     .ArrayMap { off: 0u32, len: 0u8, meta, hash_cache: 0, has_hash: false }
 }
 
-pub fn import_shared_val(mut heap: jolt.vm.heap.Heap, w: SharedWorld, sv: SharedVal, ref_type_id: u32) -> jolt.vm.value.JVal {
-    match sv {
+pub fn import_shared_val(mut heap: jolt.vm.heap.Heap, w: SharedWorld, shared: SharedVal, ref_type_id: u32) -> jolt.vm.value.JVal {
+    match shared {
         .Imm(word) => jolt.vm.value.JVal { word }
         .Str(ssid) => import_shared_str_by_tag(mut heap, w, ssid, false)
         .LargeStrSlab(slab_id) => import_shared_str_by_tag(mut heap, w, slab_id | SHARED_STR_LARGE_BIT, true)
@@ -2274,6 +2279,7 @@ pub fn shared_monitor_exit(w: SharedWorld, canon_key: u64, logical_tid: u64) -> 
 // Shared MVCC STM Operations (`dosync`, `ref-set`, `alter`, `commute`, `ensure`)
 // ============================================================================
 
+@derive(Copy)
 pub enum StmSnapshotResult {
     Value(SharedVal)
     Evicted

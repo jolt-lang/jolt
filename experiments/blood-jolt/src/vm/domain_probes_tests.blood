@@ -14,6 +14,7 @@ pub struct FrozenProbeSlab {
     pub label: str
 }
 
+@derive(Copy)
 pub struct SharedReadProbe {
     pub slab: view std.sync.Shared<FrozenProbeSlab>
 }
@@ -36,6 +37,7 @@ priv fn sum_words_from_probe(ctx: SharedReadProbe) -> i64 {
     }
 }
 
+@derive(Copy)
 pub struct ProbeDir {
     pub version: u64
     pub slab_count: u64

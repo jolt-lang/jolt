@@ -689,7 +689,7 @@ priv fn step_one_ready_sibling_fiber(
                     let hstep = if ri.cont_kind >= jolt.vm.eval.VM_CONT_MIN {
                         jolt.vm.eval.resume_vm_internal_cont(mut vm, sib_slot, ri, state_vec)
                     } else {
-                        jolt.rt.core_natives.resume_host_cont_io(mut vm, mut rt, ri, state_vec)
+                        jolt.rt.core_natives.resume_host_cont(mut vm, mut rt, ri, state_vec)
                     }
                     jolt.vm.heap.pop_roots(mut vm.heap, rm)
                     vm.step_count += 1u64
@@ -2537,7 +2537,7 @@ priv fn execute_helped_domain_task(
                 .None => jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
             }
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
-            jolt.rt.core_natives.resume_host_cont_io(mut vm2, mut rt, ri, hargs)
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
             wait_events(mut vm2, h, mut synced_epoch)
         } else {
@@ -2657,7 +2657,7 @@ priv fn execute_one_domain_task(
                 .None => jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
             }
         } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
-            jolt.rt.core_natives.resume_host_cont_io(mut vm2, mut rt, ri, hargs)
+            jolt.rt.core_natives.resume_host_cont(mut vm2, mut rt, ri, hargs)
         } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
             wait_events(mut vm2, h, mut synced_epoch)
         } else {
