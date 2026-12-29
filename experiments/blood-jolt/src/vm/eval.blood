@@ -2231,7 +2231,7 @@ priv fn call_sync_small(mut vm: Vm, callee: jolt.vm.value.JVal, args: [jolt.vm.v
                             for sv in state_vec { jolt.vm.heap.push_root(mut vm.heap, sv) }
                             let hstep = resume_vm_internal_cont(mut vm, cur, ri, state_vec)
                             jolt.vm.heap.pop_roots(mut vm.heap, rm)
-                            pending_cb = apply_host_step_result(mut vm, cur, true, 0u16, false, ri.mode, move hstep, 0u64)
+                            pending_cb = apply_host_resume_result(mut vm, cur, ri.mode, move hstep, 0u64)
                             continue
                         }
                     }
@@ -6753,7 +6753,7 @@ priv fn invoke_fast_builtin_regs(
                 if uu < vm.heap.objs.len() && vm.heap.objs[uu].alive && (vm.heap.objs[uu].obj is .LazySeq { realized: false, .. }) {
                     vm.cur_host_ret_reg = ret_reg
                     vm.cur_host_is_tail = is_tail
-                    return apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, start_lazy_force_vm_cont(mut vm, slot, unwrapped, false, false), 0u64)
+                    return apply_host_call_result(mut vm, slot, ret_reg, is_tail, start_lazy_force_vm_cont(mut vm, slot, unwrapped, false, false), 0u64)
                 }
             }
         }
@@ -6870,7 +6870,7 @@ priv fn invoke_host_fn(
                 callee: args[0]
                 args: move call_args
             }
-            apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
+            apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hs, 0u64)
         }
         HFN_ARENA_STATS => {
             let m = jolt.vm.arena.telemetry_to_jval_map(mut vm.heap)
@@ -7278,7 +7278,7 @@ priv fn invoke_host_fn(
                             callee: validator
                             args: [nv]
                         }
-                        return apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
+                        return apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hs, 0u64)
                     }
                     vm.heap.objs[au].obj = .Atom { val: nv, meta, validator, watches }
                     jolt.vm.heap.mark_obj_dirty(mut vm.heap, au.to_u32())
@@ -7323,7 +7323,7 @@ priv fn invoke_host_fn(
                 callee: f
                 args: move call_args
             }
-            apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
+            apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hs, 0u64)
         }
         jolt.vm.fiber.HFN_ATOM_CAS => {
             if args.len() < 3 {
@@ -7349,7 +7349,7 @@ priv fn invoke_host_fn(
                             callee: validator
                             args: [args[2]]
                         }
-                        return apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
+                        return apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hs, 0u64)
                     }
                     if vm.heap.arena_depth > 0u32 {
                         jolt.vm.arena.arena_guard_store(mut vm.heap, .Some(av.as_obj_id()), args[2])
@@ -7408,7 +7408,7 @@ priv fn invoke_host_fn(
                 return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, "var-set requires var and val", nil_v))
             }
             let hs = start_var_set_step(mut vm, slot, args[0].as_var_id(), args[1])
-            apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
+            apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hs, 0u64)
         }
         jolt.vm.fiber.HFN_ALTER_VAR_ROOT => {
             if args.len() < 2 || !args[0].is_var() {
@@ -7433,7 +7433,7 @@ priv fn invoke_host_fn(
                 callee: args[1]
                 args: move call_args
             }
-            apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
+            apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hs, 0u64)
         }
         jolt.vm.fiber.HFN_VAR_BOUND => {
             if args.is_empty() || !args[0].is_var() {
@@ -7479,7 +7479,7 @@ priv fn invoke_host_fn(
                 }
             }
             let hs = start_push_binding_step(mut vm, slot, true, 0u64, false, pairs_flat)
-            apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hs, 0u64)
+            apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hs, 0u64)
         }
         jolt.vm.fiber.HFN_POP_THREAD_BINDINGS => {
             match pop_thread_binding_frame(mut vm, slot) {
@@ -8080,7 +8080,7 @@ priv fn push_lazy_force_and_retry(mut vm: Vm, slot: u32, cur_pc: u32, lz: jolt.v
     if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() {
         vm.cur_host_ret_reg = 0u16
         vm.cur_host_is_tail = false
-        return apply_host_step_result(mut vm, slot, false, 0u16, false, .None, start_lazy_force_vm_cont(mut vm, slot, lz, false, true), 0u64)
+        return apply_host_call_result(mut vm, slot, 0u16, false, start_lazy_force_vm_cont(mut vm, slot, lz, false, true), 0u64)
     }
     let thunk = fast_lazy_thunk(vm.heap, lz)
     if thunk.is_nil() {
@@ -8945,7 +8945,7 @@ priv fn exec_inner_op(
                 jolt.vm.arena.arena_guard_store(mut vm.heap, .None, val)
             }
             let hs = start_var_set_step(mut vm, slot, bx, val)
-            apply_host_step_result(mut vm, slot, false, a.to_u16(), false, .None, move hs, jit_hot_threshold)
+            apply_host_call_result(mut vm, slot, a.to_u16(), false, move hs, jit_hot_threshold)
         }
         jolt.vm.bytecode.OP_DEF_VAR => {
             if bx.to_u64() >= vm.env.vars.len() {
@@ -10257,7 +10257,7 @@ priv fn exec_inner_op(
                 pairs_flat.push(val_v)
             }
             let hs = start_push_binding_step(mut vm, slot, false, 0u64, false, pairs_flat)
-            apply_host_step_result(mut vm, slot, false, 0u16, false, .None, move hs, jit_hot_threshold)
+            apply_host_call_result(mut vm, slot, 0u16, false, move hs, jit_hot_threshold)
         }
         jolt.vm.bytecode.OP_POP_BINDINGS => {
             match pop_binding_extent(mut vm, slot) {
@@ -10718,107 +10718,113 @@ priv fn pop_host_frame_and_extent(mut vm: Vm, slot: u32, eid: u64) {
     }
 }
 
-pub fn apply_host_step_result(
+pub fn apply_host_call_result(
     mut vm: Vm,
     slot: u32,
-    from_resume: bool,
     orig_ret_reg: u16,
     orig_is_tail: bool,
+    move step_res: HostStepResult,
+    jit_hot_threshold: u64
+) -> DispatchResult {
+    let su = slot.to_u64()
+    let nil_v = jolt.vm.value.JVal.nil()
+    match move step_res {
+        .Return(val) => complete_call_with_value(mut vm, slot, orig_ret_reg, val, orig_is_tail)
+        .Throw(exc) => raise_exc(mut vm, slot, exc)
+        .TailCall { callee, args } => {
+            let rm = jolt.vm.heap.root_mark(vm.heap)
+            jolt.vm.heap.push_root(mut vm.heap, callee)
+            for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
+            let dr = call_callable(mut vm, slot, callee, args, orig_ret_reg, orig_is_tail, jit_hot_threshold)
+            jolt.vm.heap.pop_roots(mut vm.heap, rm)
+            move dr
+        }
+        .CallAndResume { cont_kind, step, meta0, meta1, state_regs, catch_throw, has_cleanup, replay_safe, callee, args } => {
+            let reg_span_u64 = 1u64 + state_regs.len()
+            if reg_span_u64 > 65535u64 {
+                return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "host continuation state exceeds register span", nil_v))
+            }
+            let rm = jolt.vm.heap.root_mark(vm.heap)
+            jolt.vm.heap.push_root(mut vm.heap, callee)
+            for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
+            for sr in state_regs { jolt.vm.heap.push_root(mut vm.heap, sr) }
+
+            let new_base: u32 = if !vm.fibers[su].frames.is_empty() {
+                let top = vm.fibers[su].frames.len() - 1
+                let cf = vm.fibers[su].frames[top]
+                (cf.base.to_u64() + frame_reg_span(vm, cf)).to_u32()
+            } else {
+                0u32
+            }
+            let nb = new_base.to_u64()
+            jolt.vm.stack.ensure_regs(mut vm.fibers[su], nb + reg_span_u64)
+            vm.fibers[su].regs[nb] = nil_v
+            for i in 0..state_regs.len() {
+                vm.fibers[su].regs[nb + 1u64 + i] = state_regs[i]
+            }
+            let eid: u64 = if catch_throw || has_cleanup {
+                let id = vm.next_extent_id
+                vm.next_extent_id += 1
+                id
+            } else {
+                0u64
+            }
+            let fidx = vm.fibers[su].frames.len().to_u32()
+            let ebase = vm.fibers[su].extents.len().to_u32()
+            let hidx = vm.fibers[su].host_frames.len().to_u32()
+            vm.fibers[su].host_frames.push(jolt.vm.stack.HostFrameMeta {
+                frame_idx: fidx
+                cont_kind
+                step
+                meta0
+                meta1
+                extent_id: eid
+                orig_ret_reg
+                orig_is_tail
+                replay_safe
+                resume_mode: .None
+            })
+            let hflags = jolt.vm.stack.FRAME_HOST_CONT
+                | (if !replay_safe { jolt.vm.stack.FRAME_HOST_NON_MULTISHOT } else { 0u32 })
+                | (if orig_is_tail { jolt.vm.stack.FRAME_TAIL_RETURN } else { 0u32 })
+            vm.fibers[su].frames.push(jolt.vm.stack.CallFrame {
+                proto_id: jolt.vm.value.NO_ID
+                closure_val: nil_v
+                pc: hidx
+                base: new_base
+                ret_reg: orig_ret_reg
+                argc: reg_span_u64.to_u16()
+                extent_base: ebase
+                flags: hflags
+            })
+            if eid != 0u64 {
+                vm.fibers[su].extents.push(.Host {
+                    extent_id: eid
+                    frame_idx: fidx
+                    catch_active: catch_throw
+                    has_cleanup
+                    cleanup_entered: false
+                })
+            }
+            let dr = call_callable(mut vm, slot, callee, args, 0u16, false, jit_hot_threshold)
+            jolt.vm.heap.pop_roots(mut vm.heap, rm)
+            move dr
+        }
+        .CleanupDone => .Continue
+        .Parked => .Park
+        .Yielded => .Yield
+    }
+}
+
+pub fn apply_host_resume_result(
+    mut vm: Vm,
+    slot: u32,
     prev_mode: jolt.vm.stack.HostResumeMode,
     move step_res: HostStepResult,
     jit_hot_threshold: u64
 ) -> DispatchResult {
     let su = slot.to_u64()
     let nil_v = jolt.vm.value.JVal.nil()
-
-    if !from_resume {
-        return match move step_res {
-            .Return(val) => complete_call_with_value(mut vm, slot, orig_ret_reg, val, orig_is_tail)
-            .Throw(exc) => raise_exc(mut vm, slot, exc)
-            .TailCall { callee, args } => {
-                let rm = jolt.vm.heap.root_mark(vm.heap)
-                jolt.vm.heap.push_root(mut vm.heap, callee)
-                for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
-                let dr = call_callable(mut vm, slot, callee, args, orig_ret_reg, orig_is_tail, jit_hot_threshold)
-                jolt.vm.heap.pop_roots(mut vm.heap, rm)
-                move dr
-            }
-            .CallAndResume { cont_kind, step, meta0, meta1, state_regs, catch_throw, has_cleanup, replay_safe, callee, args } => {
-                let reg_span_u64 = 1u64 + state_regs.len()
-                if reg_span_u64 > 65535u64 {
-                    return raise_exc(mut vm, slot, make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "host continuation state exceeds register span", nil_v))
-                }
-                let rm = jolt.vm.heap.root_mark(vm.heap)
-                jolt.vm.heap.push_root(mut vm.heap, callee)
-                for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
-                for sr in state_regs { jolt.vm.heap.push_root(mut vm.heap, sr) }
-
-                let new_base: u32 = if !vm.fibers[su].frames.is_empty() {
-                    let top = vm.fibers[su].frames.len() - 1
-                    let cf = vm.fibers[su].frames[top]
-                    (cf.base.to_u64() + frame_reg_span(vm, cf)).to_u32()
-                } else {
-                    0u32
-                }
-                let nb = new_base.to_u64()
-                jolt.vm.stack.ensure_regs(mut vm.fibers[su], nb + reg_span_u64)
-                vm.fibers[su].regs[nb] = nil_v
-                for i in 0..state_regs.len() {
-                    vm.fibers[su].regs[nb + 1u64 + i] = state_regs[i]
-                }
-                let eid: u64 = if catch_throw || has_cleanup {
-                    let id = vm.next_extent_id
-                    vm.next_extent_id += 1
-                    id
-                } else {
-                    0u64
-                }
-                let fidx = vm.fibers[su].frames.len().to_u32()
-                let ebase = vm.fibers[su].extents.len().to_u32()
-                let hidx = vm.fibers[su].host_frames.len().to_u32()
-                vm.fibers[su].host_frames.push(jolt.vm.stack.HostFrameMeta {
-                    frame_idx: fidx
-                    cont_kind
-                    step
-                    meta0
-                    meta1
-                    extent_id: eid
-                    orig_ret_reg
-                    orig_is_tail
-                    replay_safe
-                    resume_mode: .None
-                })
-                let hflags = jolt.vm.stack.FRAME_HOST_CONT
-                    | (if !replay_safe { jolt.vm.stack.FRAME_HOST_NON_MULTISHOT } else { 0u32 })
-                    | (if orig_is_tail { jolt.vm.stack.FRAME_TAIL_RETURN } else { 0u32 })
-                vm.fibers[su].frames.push(jolt.vm.stack.CallFrame {
-                    proto_id: jolt.vm.value.NO_ID
-                    closure_val: nil_v
-                    pc: hidx
-                    base: new_base
-                    ret_reg: orig_ret_reg
-                    argc: reg_span_u64.to_u16()
-                    extent_base: ebase
-                    flags: hflags
-                })
-                if eid != 0u64 {
-                    vm.fibers[su].extents.push(.Host {
-                        extent_id: eid
-                        frame_idx: fidx
-                        catch_active: catch_throw
-                        has_cleanup
-                        cleanup_entered: false
-                    })
-                }
-                let dr = call_callable(mut vm, slot, callee, args, 0u16, false, jit_hot_threshold)
-                jolt.vm.heap.pop_roots(mut vm.heap, rm)
-                move dr
-            }
-            .CleanupDone => .Continue
-            .Parked => .Park
-            .Yielded => .Yield
-        }
-    }
 
     // Resuming from an active FRAME_HOST_CONT at top of stack.
     if vm.fibers[su].frames.is_empty() {
@@ -10836,7 +10842,13 @@ pub fn apply_host_step_result(
     let meta = vm.fibers[su].host_frames[hidx]
     vm.fibers[su].host_frames[hidx].resume_mode = .None
 
-    match move step_res {
+    // A value returned during cleanup resumes the suspended unwind.
+    let outcome = if prev_mode is .UnwindCleanup && step_res is .Return(_) {
+        HostStepResult.CleanupDone
+    } else {
+        move step_res
+    }
+    match move outcome {
         .CleanupDone => {
             if meta.extent_id != 0u64 && !vm.fibers[su].extents.is_empty() {
                 let etop = vm.fibers[su].extents.len() - 1
@@ -10858,9 +10870,6 @@ pub fn apply_host_step_result(
             .Continue
         }
         .Return(val) => {
-            if prev_mode is .UnwindCleanup {
-                return apply_host_step_result(mut vm, slot, true, orig_ret_reg, orig_is_tail, prev_mode, move HostStepResult.CleanupDone, jit_hot_threshold)
-            }
             pop_host_frame_and_extent(mut vm, slot, meta.extent_id)
             if vm.fibers[su].frames.is_empty() {
                 return .FinishDone(val)
@@ -11337,7 +11346,7 @@ pub fn run_scheduler_resumable(
                             _ => driver(mut vm, DRIVER_EVENT_HOST_CALL, host_fn_id, extra, empty_ri)
                         }
                         jolt.vm.heap.pop_roots(mut vm.heap, arg_mark)
-                        pending_res = apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hstep, 0u64)
+                        pending_res = apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hstep, 0u64)
                     }
                     .ResumeHostCont => {
                         if slice_budget == 0u64 {
@@ -11363,7 +11372,7 @@ pub fn run_scheduler_resumable(
                         jolt.vm.heap.pop_roots(mut vm.heap, rm)
                         vm.step_count += 1u64
                         if slice_budget > 0u64 { slice_budget -= 1u64 }
-                        pending_res = apply_host_step_result(mut vm, slot, true, 0u16, false, ri.mode, move hstep, 0u64)
+                        pending_res = apply_host_resume_result(mut vm, slot, ri.mode, move hstep, 0u64)
                     }
                     .Yield | .Park => {
                         if vm.step_count >= next_gc_poll_step {

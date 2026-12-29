@@ -14156,7 +14156,7 @@ pub fn jit_run_scheduler_resumable(
                         jolt.vm.heap.pop_roots(mut vm.heap, arg_mark)
                         if !engine.immutable_protos { fast_cache.cache_epoch += 1u64 }
                         skip_jit_once = !engine.sparkplug_enabled
-                        pending_res = jolt.vm.eval.apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move hstep, engine.hot_threshold)
+                        pending_res = jolt.vm.eval.apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hstep, engine.hot_threshold)
                     }
                     .ResumeHostCont => {
                         if slice_budget == 0u64 {
@@ -14188,7 +14188,7 @@ pub fn jit_run_scheduler_resumable(
                         vm.step_count += 1u64
                         if slice_budget > 0u64 { slice_budget -= 1u64 }
                         skip_jit_once = !engine.sparkplug_enabled
-                        pending_res = jolt.vm.eval.apply_host_step_result(mut vm, slot, true, 0u16, false, ri.mode, move hstep, engine.hot_threshold)
+                        pending_res = jolt.vm.eval.apply_host_resume_result(mut vm, slot, ri.mode, move hstep, engine.hot_threshold)
                     }
                     .Yield | .Park => {
                         if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
@@ -14481,11 +14481,11 @@ pub fn jit_run_scheduler_resumable(
                                 vm.fibers[su].regs[dst] = val
                                 pending_res = .Continue
                             } else {
-                                pending_res = jolt.vm.eval.apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, .Return(val), engine.hot_threshold)
+                                pending_res = jolt.vm.eval.apply_host_call_result(mut vm, slot, ret_reg, is_tail, .Return(val), engine.hot_threshold)
                             }
                         }
                         other => {
-                            pending_res = jolt.vm.eval.apply_host_step_result(mut vm, slot, false, ret_reg, is_tail, .None, move other, engine.hot_threshold)
+                            pending_res = jolt.vm.eval.apply_host_call_result(mut vm, slot, ret_reg, is_tail, move other, engine.hot_threshold)
                         }
                     }
                     continue

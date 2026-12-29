@@ -667,7 +667,7 @@ priv fn step_one_ready_sibling_fiber(
                         _ => dispatch_mc_or_io(mut vm, mut rt, mut h, task_ch, can_help, help_depth + 1u32, mut synced_epoch, host_fn_id, extra)
                     }
                     jolt.vm.heap.pop_roots(mut vm.heap, arg_mark)
-                    pending_res = jolt.vm.eval.apply_host_step_result(mut vm, sib_slot, false, ret_reg, is_tail, .None, move hstep, 0u64)
+                    pending_res = jolt.vm.eval.apply_host_call_result(mut vm, sib_slot, ret_reg, is_tail, move hstep, 0u64)
                 }
                 .ResumeHostCont => {
                     if slice_budget == 0u64 {
@@ -694,7 +694,7 @@ priv fn step_one_ready_sibling_fiber(
                     jolt.vm.heap.pop_roots(mut vm.heap, rm)
                     vm.step_count += 1u64
                     if slice_budget > 0u64 { slice_budget -= 1u64 }
-                    pending_res = jolt.vm.eval.apply_host_step_result(mut vm, sib_slot, true, 0u16, false, ri.mode, move hstep, 0u64)
+                    pending_res = jolt.vm.eval.apply_host_resume_result(mut vm, sib_slot, ri.mode, move hstep, 0u64)
                 }
                 .Yield | .Park => {
                     handled_terminal = true
