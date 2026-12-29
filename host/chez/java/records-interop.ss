@@ -1211,7 +1211,7 @@
 
 ;; toString (str/print) for throwable records: Throwable's "ClassName: message",
 ;; the ": message" dropped when there is none. Only ExceptionInfo's own toString
-;; appends its data. A throwable of another class can carry data here too — a
+;; writes a nil message, as "null", and appends its data. A throwable of another class can carry data here too — a
 ;; read error keeps its diagnostic position on its RuntimeException — and
 ;; printing that into its toString broke the text a caller builds from it, the
 ;; ReaderException's message first among them.
@@ -1231,11 +1231,11 @@
                                (string-append "\n" (let ((m (jolt-ex-info-record-message c)))
                                                       (java-string-of m)))
                                "")))
-      (string-append class-name
-                     (if (jolt-nil? msg) "" (string-append ": " (jolt-str-piece msg)))
-                     (if (or (jolt-nil? data) (not (equal? class-name "clojure.lang.ExceptionInfo")))
-                         ""
-                         (string-append " " (jolt-str-piece data))))))))
+      (if (equal? class-name "clojure.lang.ExceptionInfo")
+          (string-append class-name ": " (java-string-of msg)
+                         (if (jolt-nil? data) "" (string-append " " (jolt-str-piece data))))
+          (string-append class-name
+                         (if (jolt-nil? msg) "" (string-append ": " (jolt-str-piece msg)))))))))
 
 ;; ---- java.lang.Throwable: the surface EVERY throwable inherits ---------------
 ;; On the JVM these are declared on Throwable itself, so every exception class has

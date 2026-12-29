@@ -172,6 +172,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ArityException.
 - `empty?` of a `clojure.lang.Counted` type asks its count, and `seq` of a type that
   is not Seqable throws IllegalArgumentException. Both threw AbstractMethodError.
+- `(partition 2.0 coll)`, or any size that no count equals, is an empty lazy seq when it
+  is used and not only when it is printed. `first`, `vec` and `map` of it threw
+  AbstractMethodError. A step that is a double did the same when no part was full.
+- `sort`, `sort-by`, `sorted-set-by`, `sorted-map-by` and the Java sorts take only a fn or
+  a `java.util.Comparator`. A keyword, map, set, symbol, var or multimethod was called as
+  a function, so `(sort :k [2 1])` was `(2 1)`. It is a ClassCastException, as on the
+  JVM. `(sort 5 [])` is `()`: nothing is refused when there is nothing to sort.
+- `str` of an `ex-info` with a nil message is `clojure.lang.ExceptionInfo: null {:a 1}`. It
+  left out the `: null`.
 - `peek`, `pop`, `assoc`, `conj`, `dissoc`, `disj` and `contains?` of a type that
   declares the interface without the method throw AbstractMethodError. They threw
   ClassCastException, naming an interface the type does have.

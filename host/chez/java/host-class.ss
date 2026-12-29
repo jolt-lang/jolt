@@ -583,8 +583,7 @@
               ;; Clojure's ExceptionInfo.toString names ExceptionInfo and appends
               ;; its data map, even on a proxy generated subclass
               (let ((data (record-method-dispatch x "getData" jolt-nil)))
-                (string-append "clojure.lang.ExceptionInfo"
-                               (if (jolt-nil? m) "" (string-append ": " (jolt-str-piece m)))
+                (string-append "clojure.lang.ExceptionInfo: " (java-string-of m)
                                (if (jolt-nil? data) "" (string-append " " (jolt-str-piece data)))))
               (if (jolt-nil? m) (jolt-class-label x) (string-append (jolt-class-label x) ": " (jolt-str-piece m)))))
         (or (proxy-base-str x)
