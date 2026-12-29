@@ -155,6 +155,17 @@
 ;; (catch java.io.IOException …) can see and which prints with no class on it.
 ;; A piped stream does not close its port (it marks the shared pipe), so this
 ;; leaves those to pipe-read!'s own "Pipe closed".
+;; ByteArrayInputStream.close does nothing: the array reads on. A BufferedInputStream
+;; or DataInputStream over one works its port, so closing that wrapper leaves the
+;; port open and gives the wrapper alone a closed one.
+(define byte-array-port-name "java.io.ByteArrayInputStream")
+(define (open-byte-array-port bv)
+  (let ((p (open-bytevector-input-port bv))) (set-port-name! p byte-array-port-name) p))
+(define (byte-array-port? p) (eq? (port-name p) byte-array-port-name))
+(define closed-byte-port (let ((p (open-bytevector-input-port (bytevector)))) (close-port p) p))
+(define (close-over-byte-array! self)
+  (unless (equal? (stream-class self) "java.io.ByteArrayInputStream")
+    (vector-set! (jhost-state self) 0 closed-byte-port)))
 (define (in-stream-live-port self)
   (let ((port (in-stream-port self)))
     (if (port-closed? port) (io-throw "Stream closed") port)))
@@ -465,8 +476,7 @@
                                  (set-port-input-size! (in-stream-port self) 0)))
                            (p (pipe-close-read! p))
                            (sq (sq))
-                           ;; ByteArrayInputStream.close does nothing: it reads on
-                           ((equal? (stream-class self) "java.io.ByteArrayInputStream"))
+                           ((byte-array-port? (in-stream-port self)) (close-over-byte-array! self))
                            (else (close-port (in-stream-port self)))))
                    jolt-nil))
    (cons "connect" (lambda (self other) (pipe-connect-method self other)))
@@ -1007,11 +1017,15 @@
                (vector-set! v (fx+ off i) (string-ref s i))))))
       (else (char-reader-read-elementwise! self buf off len)))))
 
+;; A closed Reader's JVM IOException, where the port would raise a classless error
+(define (char-reader-live! self)
+  (when (port-closed? (char-reader-port self)) (io-throw "Stream closed")))
 (register-host-methods! "char-reader"
   (list
    (cons "read"
          (with-charbuffer-read
          (lambda (self . rest)
+           (char-reader-live! self)
            (if (null? rest)
                (let ((c (char-reader-get-char self))) (if (eof-object? c) -1 (->num (char->integer c))))
                (let-values (((buf off len) (reader-read-buf-args rest)))
@@ -1022,7 +1036,8 @@
                      (let ((l (char-reader-line self)))
                        (if (eof-object? l) (make-stream 'ref (list->cseq (reverse acc))) (loop (cons l acc)))))))
    (cons "ready" char-reader-ready?)
-   (cons "skip" (lambda (self n) (let loop ((i 0) (k (jnum->exact n)))
+   (cons "skip" (lambda (self n) (char-reader-live! self)
+                                 (let loop ((i 0) (k (jnum->exact n)))
                                    (if (or (>= i k) (eof-object? (char-reader-get-char self))) (->num i)
                                        (loop (+ i 1) k)))))
    (cons "close" (lambda (self) (close-port (char-reader-port self)) jolt-nil))
@@ -1820,7 +1835,7 @@
   (lambda (bytes . rest)
     (let ((bv (src-bytevector bytes)))
       (stream-classed!
-        (make-in-stream-markable (open-bytevector-input-port
+        (make-in-stream-markable (open-byte-array-port
                          (if (>= (length rest) 2)
                              (let ((off (jnum->exact (car rest))) (len (jnum->exact (cadr rest))))
                                (let ((sub (make-bytevector len))) (bytevector-copy! bv off sub 0 len) sub))
@@ -3722,6 +3737,7 @@
 ;; string cursor. Only the first drain was slow, and only because of how it
 ;; asked for the characters.
 (define (char-reader-drain self)
+  (char-reader-live! self)
   (let ((out (open-output-string))
         (port (char-reader-port self)))
     ;; the pending \r that char-reader-line may have left sits ABOVE the port
