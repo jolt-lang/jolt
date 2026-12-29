@@ -2740,10 +2740,18 @@
       (and (fx>? (string-length nm) 1) (char=? (string-ref nm 0) #\.)))
     (define (undotted nm)
       (if (dotted? nm) (substring nm 1 (string-length nm)) nm))
-    ;; a constructor call is written java.net.Socket. and the class without the dot
+    ;; a constructor call is written java.net.Socket. for the class java.net.Socket
     (define (constructed nm)
       (let ((n (fx- (string-length nm) 1)))
         (if (and (fx>? n 0) (char=? (string-ref nm n) #\.)) (substring nm 0 n) nm)))
+    ;; (Class/forName "java.net.Socket"). A class name in any other string may be
+    ;; just text, so only this call counts.
+    (define (for-name? items)
+      (and (pair? items) (pair? (cdr items)) (string? (cadr items))
+           (symbol-t? (car items))
+           (equal? (symbol-t-name (car items)) "forName")
+           (member (symbol-t-ns (car items)) '("Class" "java.lang.Class"))
+           #t))
     (define (walk x)
       (cond ((symbol-t? x)
              (let ((ns (symbol-t-ns x)) (nm (symbol-t-name x)))
@@ -2757,9 +2765,22 @@
                  ((dotted? nm) (add! ns) (add-members! #f (undotted nm)))
                  ;; a static a library claims on a runtime class
                  (else (add! ns) (add-members! ns nm)))))
-            ((cseq? x) (for-each walk (seq->list x)))
-            ((or (pvec? x) (pset? x)) (for-each walk (seq->list x)))
-            ((pmap? x) (pmap-fold x (lambda (k v a) (walk k) (walk v) #f) #f))))
+            ((or (cseq? x) (pvec? x) (pset? x))
+             (let ((items (seq->list x)))
+               (when (and (cseq? x) (for-name? items)) (add! (cadr items)))
+               (for-each walk items)))
+            ((pmap? x) (walk-map x #f)))
+      ;; metadata is code too: ^{:s (java.net.Socket.)} [1] runs the call. A type
+      ;; hint names a class without using it, so it carries no provider in.
+      (when (rdr-meta-carrier? x)
+        (let ((m (jolt-meta x)))
+          (when (pmap? m) (walk-map m #t)))))
+    (define (walk-map m meta?)
+      (pmap-fold m (lambda (k v a)
+                     (unless (and meta? (or (eq? k rdr-kw-tag) (eq? k rdr-kw-param-tags)))
+                       (walk k) (walk v))
+                     #f)
+                 #f))
     (for-each walk forms)
     (filter (lambda (c) (find-ns-file c)) cands)))
 
@@ -3180,7 +3201,16 @@
     ;; hook captures dynamic requires the static scan can't see; the includes
     ;; seed it with the caller's explicit namespaces (the entry stays LAST: the
     ;; graph handling below reads it off the tail).
-    (let* ((graph (bld-require-closure (append includes (list entry-ns))))
+    ;; What the hook saw is in the graph's roots too: a namespace only a dynamic
+    ;; require or a class autoload reached needs its own requires and providers in
+    ;; the binary, and the hook misses the ones this process had already loaded
+    ;; (jolt.socket.native, which the CLI loads for itself).
+    (let* ((graph-from (lambda (loaded)
+                         (bld-require-closure
+                           (append includes
+                                   (remp (lambda (n) (string=? n entry-ns)) (map car (reverse loaded)))
+                                   (list entry-ns)))))
+           (graph0 (graph-from app-order))
            (_prof-graph (ei-mark! "require-graph DFS"))
            ;; reader namespaces with transitive closure
            (reader-ns-names (bld-data-reader-ns-names))
@@ -3204,15 +3234,24 @@
            ;; in front of walked by the static graph alone put jolt.time.fmt before
            ;; jolt.time.impl, and the binary died at startup on
            ;; (impl/register-type! …) with "Attempting to call unbound fn" (#944).
-           (_loaded (begin
-                      (for-each
-                        (lambda (p)
-                          (unless (hashtable-ref loaded-ns (car p) #f)
-                            (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
-                              (load-namespace (car p)))))
-                        (append graph reader-pairs))
-                      (set-ns-loaded-hook! (lambda (name file) #f))
-                      #t))
+           ;; Loading one can reach a namespace no scan has seen, as step 1 can, so
+           ;; the graph is taken again from what the hook has now until it holds
+           ;; everything the hook saw.
+           (graph (let settle ((graph graph0))
+                    (for-each
+                      (lambda (p)
+                        (unless (hashtable-ref loaded-ns (car p) #f)
+                          (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
+                            (load-namespace (car p)))))
+                      (append graph reader-pairs))
+                    (if (for-all (lambda (p) (or (assoc (car p) graph) (assoc (car p) reader-pairs)))
+                                 app-order)
+                        graph
+                        (let ((next (graph-from app-order)))
+                          ;; a namespace the hook saw and no file answers for stays
+                          ;; out of the graph, so stop when it stops growing
+                          (if (fx=? (length next) (length graph)) graph (settle next))))))
+           (_loaded (set-ns-loaded-hook! (lambda (name file) #f)))
            (_prof-late (ei-mark! "load provider + reader namespaces"))
            (walked (reverse app-order))
            ;; graph without the entry-ns pair (it goes last)

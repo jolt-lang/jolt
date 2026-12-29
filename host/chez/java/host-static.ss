@@ -2207,6 +2207,15 @@
               "java.nio.channels.Channels"))
            (box #f))))
 (define lib-class-providers core-class-providers)
+;; Methods of runtime classes that answer a value of a class one of those installs:
+;; toInstant of Date and FileTime, java.sql.Date.toLocalDate, TimeUnit.toChronoUnit,
+;; ProcessHandle.Info's startInstant and totalCpuDuration. Calling one loads the
+;; provider though the program names no class of it, so the build's scan goes by
+;; the method's name (lib-member-install-nss), as for a library's member claim.
+(define core-provider-methods
+  '(("toInstant" . "jolt.time.base") ("toLocalDate" . "jolt.time.base")
+    ("toChronoUnit" . "jolt.time.base")
+    ("startInstant" . "jolt.time.base") ("totalCpuDuration" . "jolt.time.base")))
 
 ;; ---- claim index: which claims have not had their chance yet ----------------
 ;; One entry per SPELLING for the claims of providers that have not been
@@ -2521,10 +2530,13 @@
 ;; that name counts; pulling a provider in that the program doesn't need only
 ;; costs binary size, and leaving one out breaks the call.
 (define (lib-member-install-nss class name)
+  (define core
+    (cond ((and (not class) (assoc name core-provider-methods)) => (lambda (p) (list (cdr p))))
+          (else '())))
   (if (fx=? (hashtable-size lib-member-claims-tbl) 0)
-      '()
+      core
       (let-values (((ks vs) (jolt-with-mutex lib-claims-mu (hashtable-entries lib-member-claims-tbl))))
-        (let loop ((i 0) (acc '()))
+        (let loop ((i 0) (acc core))
           (if (fx=? i (vector-length ks))
               acc
               (let-values (((c m) (member-claim-split (vector-ref ks i))))

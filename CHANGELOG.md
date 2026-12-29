@@ -191,8 +191,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stream. A closing delimiter where a form is required is "Unmatched delimiter" and
   the next read goes on past it, after `#_`, `^`, `'`, `@` and `#'` too.
 - `jolt build` carries the namespace behind a class the program names only in a
-  constructor call, `(java.net.ServerSocket. 0)`, or only inside a set literal. The binary
-  failed there with "No dependency provides java.net.ServerSocket", while `jolt -m` ran.
+  constructor call, `(java.net.ServerSocket. 0)`, inside a set literal or metadata, or in
+  `(Class/forName "...")`. The binary failed there with "No dependency provides
+  java.net.ServerSocket", while `jolt -m` ran. So did one that got a `java.time` value from
+  a runtime method alone (`toInstant`, `toLocalDate`, `toChronoUnit`, `startInstant`,
+  `totalCpuDuration`), and one that names the class in a namespace only
+  `requiring-resolve` reaches.
 - `(read)` from standard input takes a form of several lines. One that a line of
   input ended inside of failed with `EOF while reading`.
 - Wrong arguments are refused as the JVM refuses them:
@@ -246,6 +250,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LocalDate/now`, `LocalTime/now`, `LocalDateTime/now`, `Year/now`, `YearMonth/now` and
   `MonthDay/now` answer in the default time zone. They answered in UTC. jolt-lang/time
   replaced only the first three, so the others ignored the zone of a `Clock` too.
+- `now` of the `java.time` classes reads a program's own `Clock`, a proxy of the class,
+  whose `millis` works too. It keeps an offset `Clock`'s nanoseconds, rounds a tick
+  `Clock` down before 1970, and refuses nil or an argument that is no `Clock` or `ZoneId`,
+  as the JVM does. It answered the wall clock's time for any other argument.
 - `proxy-super` works in a proxy of `APersistentVector`, `APersistentSet` or an
   abstract class such as `java.util.AbstractList`, and reaches `java.lang.Object`'s
   methods in one of interfaces alone. It threw IllegalArgumentException.

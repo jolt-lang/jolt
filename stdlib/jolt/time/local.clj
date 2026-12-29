@@ -84,7 +84,6 @@
                       ~@(when-not (= n 0) [`(<= 0 ~ns 999999999)]))
          (u/check-time ~hs ~ms ~ss ~ns))
        (u/hmsn->nano ~hs ~ms ~ss ~ns))))
-(defn- ld-from-ms [ms] (local-date (u/floor-div ms 86400000)))
 
 (defn ld-of-year-day [y doy]
   (u/check-year-day y doy)
@@ -198,7 +197,7 @@
    "from"       (fn [x] (cond (ld? x) x
                               (ldt? x) (local-date (ldt-epoch-day x))
                               :else (from-dte! "LocalDate" x)))
-   "now"        (fn [& args] (ld-from-ms (impl/local-millis (first args))))
+   "now"        (fn [& args] (local-date (apply impl/local-day args)))
    "MIN"        (ld-of -999999999 1 1)
    "MAX"        (ld-of 999999999 12 31)})
 
@@ -283,7 +282,7 @@
    "from"         (fn [x] (cond (lt? x) x
                                 (ldt? x) (local-time (ldt-nod x))
                                 :else (from-dte! "LocalTime" x)))
-   "now"          (fn [& args] (local-time (* (u/floor-mod (impl/local-millis (first args)) 86400000) 1000000)))
+   "now"          (fn [& args] (local-time (u/floor-mod (apply impl/local-nanos args) npd)))
    "MIN"          (local-time 0)
    "MAX"          (local-time (dec npd))
    "MIDNIGHT"     (local-time 0)
@@ -391,6 +390,6 @@
                            (try (local-dt (ld-epoch-day (LocalDate/from x)) (lt-nano-of-day (LocalTime/from x)))
                                 (catch java.time.DateTimeException e (from-dte! "LocalDateTime" x e)))))
    "parse"   (fn [s & _] (let [[ed nod] (parse-iso-date-time (str s))] (local-dt ed nod)))
-   "now"     (fn [& args] (let [ms (impl/local-millis (first args))] (local-dt (u/floor-div ms 86400000) (* (u/floor-mod ms 86400000) 1000000))))
+   "now"     (fn [& args] (let [n (apply impl/local-nanos args)] (local-dt (u/floor-div n npd) (u/floor-mod n npd))))
    "MIN"     (local-dt (days-from-civil -999999999 1 1) 0)
    "MAX"     (local-dt (days-from-civil 999999999 12 31) (dec npd))})
