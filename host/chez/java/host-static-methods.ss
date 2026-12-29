@@ -1992,8 +1992,8 @@
         (cons "keys" jolt-keys) (cons "vals" jolt-vals)
         (cons "peek" jolt-peek) (cons "pop" jolt-pop) (cons "subvec" (rt-core-var "subvec"))
         ;; One representation covers the typed overloads. A two-argument aget
-        ;; is a single nth, without the core var's variadic index walk.
-        (cons "aget" (lambda (arr i) (jolt-nth arr i)))
+        ;; is a single read, without the core var's variadic index walk.
+        (cons "aget" (lambda (arr i) (jolt-aget arr i)))
         (cons "aset" (lambda (arr i v) (jolt-ref-put! arr (jnum->exact i) v) v))
         (cons "alength" (lambda (arr) (jolt-alength arr)))
         (cons "booleanCast" jolt-boolean) (cons "charCast" jolt-char)

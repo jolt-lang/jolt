@@ -2821,6 +2821,25 @@
   (let ((st (jhost-state self)))
     (pbr-open! st)
     (or (pair? (vector-ref st 1)) (reader-ready? (vector-ref st 0)))))
+(define (reader-skip-check! n)
+  (when (< n 0) (throw-jvm 'IllegalArgumentException "skip value is negative")))
+;; skip: what is pushed back first, then the wrapped reader's own skip. A
+;; LineNumberReader's reads the characters in bulk, so it counts their lines and
+;; moves no column.
+(define (pbr-skip self n0)
+  (let ((st (jhost-state self)) (n (jnum->exact n0)))
+    (reader-skip-check! n)
+    (pbr-open! st)
+    (let loop ((i 0))
+      (cond ((>= i n) (->num i))
+            ((pair? (vector-ref st 1)) (vector-set! st 1 (cdr (vector-ref st 1))) (loop (+ i 1)))
+            ((vector-ref st 2)
+             (let ((c (pbr-next st #t)))
+               (if (or (jolt-nil? c) (< (jnum->exact c) 0))
+                   (begin (pbr-end-line! st) (->num i))
+                   (loop (+ i 1)))))
+            (else (->num (+ i (jnum->exact (record-method-dispatch (vector-ref st 0) "skip"
+                                             (jolt-vector (->num (- n i))))))))))))
 (register-host-methods! "pushback-reader"
   (list (cons "read"
           (with-charbuffer-read
@@ -2865,6 +2884,7 @@
                     n))))))
         ;; PushbackReader.ready: something pushed back, or the wrapped reader ready
         (cons "ready" pbr-ready?)
+        (cons "skip" pbr-skip)
         (cons "unread"
           (lambda (self ch . rest)
             (let ((st (jhost-state self)))

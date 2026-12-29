@@ -156,16 +156,22 @@
 ;; A piped stream does not close its port (it marks the shared pipe), so this
 ;; leaves those to pipe-read!'s own "Pipe closed".
 ;; ByteArrayInputStream.close does nothing: the array reads on. A BufferedInputStream
-;; or DataInputStream over one works its port, so closing that wrapper leaves the
-;; port open and gives the wrapper alone a closed one.
+;; over one works its port, so closing that leaves the port open and gives the
+;; wrapper alone a closed one. A DataInputStream closes the stream it was made over
+;; and is as readable as that then is.
 (define byte-array-port-name "java.io.ByteArrayInputStream")
+(define data-source-slot 12)
 (define (open-byte-array-port bv)
   (let ((p (open-bytevector-input-port bv))) (set-port-name! p byte-array-port-name) p))
 (define (byte-array-port? p) (eq? (port-name p) byte-array-port-name))
 (define closed-byte-port (let ((p (open-bytevector-input-port (bytevector)))) (close-port p) p))
 (define (close-over-byte-array! self)
-  (unless (equal? (stream-class self) "java.io.ByteArrayInputStream")
-    (vector-set! (jhost-state self) 0 closed-byte-port)))
+  (let* ((st (jhost-state self))
+         (source (and (fx>? (vector-length st) data-source-slot) (vector-ref st data-source-slot))))
+    (cond (source (record-method-dispatch source "close" jolt-nil)
+                  (vector-set! st 0 (vector-ref (jhost-state source) 0)))
+          ((not (equal? (stream-class self) "java.io.ByteArrayInputStream"))
+           (vector-set! st 0 closed-byte-port)))))
 (define (in-stream-live-port self)
   (let ((port (in-stream-port self)))
     (if (port-closed? port) (io-throw "Stream closed") port)))
@@ -1036,7 +1042,9 @@
                      (let ((l (char-reader-line self)))
                        (if (eof-object? l) (make-stream 'ref (list->cseq (reverse acc))) (loop (cons l acc)))))))
    (cons "ready" char-reader-ready?)
-   (cons "skip" (lambda (self n) (char-reader-live! self)
+   (cons "skip" (lambda (self n)
+                                 (reader-skip-check! n)
+                                 (when (> n 0) (char-reader-live! self))
                                  (let loop ((i 0) (k (jnum->exact n)))
                                    (if (or (>= i k) (eof-object? (char-reader-get-char self))) (->num i)
                                        (loop (+ i 1) k)))))
@@ -1282,7 +1290,7 @@
           (vector-set! st 3 (vector-ref st 4))
           (string-append head (drain-inner inner))))))
 (define (ra-skip self n)
-  (when (< n 0) (throw-jvm (quote IllegalArgumentException) "skip value is negative"))
+  (reader-skip-check! n)
   (ra-open! self)
   (let ((st (jhost-state self)))
     (let loop ((r n))
@@ -2199,7 +2207,8 @@
              (not (in-stream-replay inner))
              (not (piped-pipe inner))
              (not (in-stream-sequence-close inner)))
-        (let ((v (make-vector (fx+ dis-native-null-slot 1) #f)))
+        (let ((v (make-vector (fx+ data-source-slot 1) #f)))
+          (vector-set! v data-source-slot inner)
           (vector-set! v 0 (vector-ref (jhost-state inner) 0))
           (vector-set! v 1 (vector-ref (jhost-state inner) 1))
           (vector-set! v 2 (vector-ref (jhost-state inner) 2))

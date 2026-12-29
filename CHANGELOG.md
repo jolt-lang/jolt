@@ -279,6 +279,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `toByteArray`, `writeTo` and `reset` on such a stream did the same and are now
   the JVM's "No matching ..." errors, and so are `connect` on a stream that is no pipe
   and `writeBytes` on one that has none.
+- `nth` of an array names `Number` when the index is no number and gives no message
+  when it is out of range, as on the JVM. `aget` takes a char index. Both refused a
+  char as "class java.lang.Character cannot be cast to class java.lang.Character".
+- Calling a method a map does not have, `(.foo {} 1)`, is "No matching method". It
+  answered nil. `.assocEx` works on maps.
+- A Class is no `Comparator`, `Runnable`, `Callable` or `IFn`: `(.reversed String)`
+  and its like are refused.
+- `find-ns`, `create-ns`, `in-ns` and `remove-ns` refuse a Namespace, which is no
+  Symbol. `remove-ns` of one removed it.
+- `ConcurrentSkipListMap`, `ConcurrentSkipListSet` and `TreeSet` refuse a constructor
+  argument that is no map or collection, and `Stream.sorted` a nil comparator.
+- `PushbackReader` and `LineNumberingPushbackReader` have `skip`, and a negative skip of
+  an `InputStreamReader` is an IllegalArgumentException.
 - Closing a `ByteArrayInputStream`, or a `BufferedInputStream` or `DataInputStream` over
   one, leaves the array readable, as on the JVM. A read after it threw `Stream closed`.
 - Reading a closed `InputStreamReader` or `FileReader` is an IOException,

@@ -108,6 +108,7 @@
 ;; exact error and (aget a 1/2) the backing's own range condition.
 (define (na-idx i)
   (cond ((fixnum? i) i)
+        ((char? i) (char->integer i))      ; RT.intCast(Object) takes a Character
         ((flonum? i)
          (cond ((not (fl= i i)) 0)
                ((or (fl> i 9.223372036854775807e18) (fl< i -9.223372036854775808e18))
@@ -1153,10 +1154,9 @@
     ((_ s0 i0 miss)
      (let ((s s0) (i i0))
        (if (and (fixnum? i) (fx>=? i 0) (fx<? i (string-length s))) (string-ref s i) miss)))))
-;; An untyped (aget a i) is this call (op registry aget -> jolt-nth), so a byte
-;; or long array at an in-range fixnum index is read right here, as jolt-vaget
-;; reads a hinted one, rather than through na-idx, ja-ref and ja-check: three
-;; calls a byte scan paid per element (#2177). Anything else -- another
+;; A byte or long array at an in-range fixnum index is read right here, as
+;; jolt-vaget reads a hinted one, rather than through na-idx, ja-ref and ja-check:
+;; three calls a byte scan paid per element (#2177). Anything else -- another
 ;; backing, a flonum index, an index out of range -- still takes ja-ref, which
 ;; owns the coercion and the exceptions.
 (define-syntax ja-ref-fx-or
@@ -1166,17 +1166,31 @@
        (cond ((bytevector? v) (if (fx<? -1 i (bytevector-length v)) (bytevector-s8-ref v i) miss))
              ((fxvector? v) (if (fx<? -1 i (fxvector-length v)) (fxvector-ref v i) miss))
              (else miss))))))
+;; nth of an array goes through java.lang.reflect.Array on the JVM: the index is a
+;; Number, never a Character, and one out of range is refused with no message.
+(define (ja-nth a i)
+  (let ((j (exact (na-number-idx i))))
+    (if (and (>= j 0) (< j (ja-len a)))
+        (ja-ref a j)
+        (begin (index-int-check! j)
+               (jolt-throw (jolt-host-throwable "java.lang.ArrayIndexOutOfBoundsException" jolt-nil))))))
+;; (aget a i), untyped: RT.aget, whose index is RT.intCast's. A vector or a string
+;; is read as nth reads it (known-divergences.edn).
+(define (jolt-aget a i)
+  (if (jolt-array? a)
+      (if (fixnum? i) (ja-ref-fx-or a i (ja-ref a i)) (ja-ref a (exact (na-idx i))))
+      (jolt-nth a i)))
 (set! jolt-nth
   (case-lambda
     ((c i)   (cond ((pvec? c) (pvec-ref-or c i (pvec-nth! c i)))
                    ((string? c) (string-ref-or c i (jolt-nth-base c i)))
                    ((jolt-array? c)
-                    (if (fixnum? i) (ja-ref-fx-or c i (ja-ref c i)) (ja-ref c (exact (na-idx i)))))
+                    (if (fixnum? i) (ja-ref-fx-or c i (ja-nth c i)) (ja-nth c i)))
                    (else (%na-nth c i))))
     ((c i d) (if (pvec? c)
                  (pvec-ref-or c i (pvec-nth-cast-d c i d))
                  (if (string? c) (string-ref-or c i (jolt-nth-base c i d)) (if (jolt-array? c)
-                     (let ((j (exact (na-idx i))))
+                     (let ((j (exact (na-number-idx i))))
                        (if (and (>= j 0) (< j (ja-len c))) (ja-ref c j) (begin (index-int-check! j) d)))
                      (%na-nth c i d)))))))
 (def-var! "jolt.host" "array-value?" (lambda (x) (if (jolt-array? x) #t jolt-nil)))
@@ -1673,7 +1687,7 @@
                                     "Array/newInstance: multi-dimensional arrays are not supported")
                                   (na-make-array component len))))
         (cons "getLength" (lambda (arr) (->num (ja-len (na-need-array arr)))))
-        (cons "get" (lambda (arr i) (ja-ref (na-need-array arr) (na-idx i))))
+        (cons "get" (lambda (arr i) (ja-nth (na-need-array arr) (na-idx i))))
         (cons "set" (lambda (arr i v) (na-array-set-reflective! (na-need-array arr) (na-idx i) v) jolt-nil)))))
   (register-class-statics! "Array" statics)
   (register-class-statics! "java.lang.reflect.Array" statics))

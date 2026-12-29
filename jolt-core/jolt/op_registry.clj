@@ -257,14 +257,14 @@
    ;; seed-callable?, root hoisted at load), so what a site pays here is the
    ;; var-cell deref + invoke of `jolt run` only.
    ;; Java arrays: the hot 1-dim forms lower to the native array-aware ops
-   ;; (aget->jolt-nth, alength->jolt-count) and a write helper (aset->jolt-aset3),
+   ;; (aget->jolt-aget, alength->jolt-count) and a write helper (aset->jolt-aset3),
    ;; skipping the clojure.core overlay's var-deref + reduce/seq alloc. Multi-dim
    ;; (aget arity >=3 / aset arity >=4) falls back to that overlay (2D corpus test).
    ;; :inline-only? — the :call proc is valid ONLY at the native arity, so it must
-   ;; NOT alias the op in value position / at other arities (jolt-nth's 3-arg form is
-   ;; nth-with-default, not multi-dim aget). Excluded from core-value-procs so those
+   ;; NOT alias the op in value position / at other arities (jolt-aget takes one
+   ;; index). Excluded from core-value-procs so those
    ;; uses fall back to the clojure.core overlay var (the multi-dim walker).
-   "aget"    {:call "jolt-nth"    :arity #(= % 2) :inline-only? true}
+   "aget"    {:call "jolt-aget"   :arity #(= % 2) :inline-only? true}
    "aset"    {:call "jolt-aset3"  :arity #(= % 3) :inline-only? true}
    "alength" {:call "jolt-alength" :arity #(= % 1) :num-result? true}
    ;; seq

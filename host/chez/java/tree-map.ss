@@ -485,7 +485,7 @@
        ((jolt-comparator? x)
         (make-tm-view "treeset" (tm-make-root x) tm-unbounded #f tm-unbounded #f #f))
        ((jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "java.util.SortedSet.comparator()" "s")))
-       ((or (jolt-map? x) (string? x) (number? x) (jolt-array? x) (eq? (jutil-coll-kind x) 'map))
+       ((not (ctor-collection? x))
         (tm-ctor-arg-error "java.util.TreeSet"))
        (else
         (let ((v (make-tm-view "treeset" (tm-make-root jolt-nil) tm-unbounded #f tm-unbounded #f #f)))
