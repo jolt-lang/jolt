@@ -106,22 +106,27 @@
          (nil? c) (throw (NullPointerException. "clock"))
          :else (host/cast-throw c "java.time.Clock"))))
 
+(defn- offset-nanos
+  "ZONE's offset at the epoch second SECS, or the default zone's for nil."
+  [zone secs]
+  (if zone
+    (* u/nanos-per-sec (.getTotalSeconds (.getOffset (.getRules zone) (java.time.Instant/ofEpochSecond secs))))
+    (* 1000000 (.getOffset (java.util.TimeZone/getDefault) (* 1000 secs)))))
+
 (defn local-nanos
   "The nanos a local `now` splits into days and time of day: the instant moved by
   the zone's offset at it. The zone is the default one, a Clock's own, or the ZoneId
   passed in place of a Clock. The library makes those, and their rules with them."
-  ([]
-   (let [ms (System/currentTimeMillis)]
-     (* 1000000 (+ ms (.getOffset (java.util.TimeZone/getDefault) ms)))))
+  ([] (let [nanos (clock-nanos nil)]
+        (+ nanos (offset-nanos nil (u/floor-div nanos u/nanos-per-sec)))))
   ([c]
    (let [zone  (cond (clock? c) (field c :zone)
                      (zone? c) c
                      (own-clock? c) (.getZone c)
                      (nil? c) (throw (NullPointerException. "zone"))
                      :else (throw (IllegalArgumentException. "No matching method now found taking 1 args")))
-         nanos (clock-nanos c)
-         at    (java.time.Instant/ofEpochSecond (u/floor-div nanos u/nanos-per-sec))]
-     (+ nanos (* u/nanos-per-sec (.getTotalSeconds (.getOffset (.getRules zone) at)))))))
+         nanos (clock-nanos c)]
+     (+ nanos (offset-nanos zone (u/floor-div nanos u/nanos-per-sec))))))
 
 (defn local-day
   "The epoch day a local `now` falls on, for the arguments local-nanos takes."
