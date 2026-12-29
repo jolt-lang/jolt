@@ -5492,11 +5492,10 @@ priv fn dispatch_clojure_set(
         }
         let acc = vm.heap.empty_set_val
         for x in jolt.rt.seq_transduce.seq_items_pure(vm.heap, args[min_i]) {
-            let in_all = true
-            for i in 0..args.len() {
+            let in_all = for i in 0..args.len() {
                 if i == min_i { continue }
-                if !jolt.vm.ops.set_contains(vm.heap, args[i], x) { in_all = false; break }
-            }
+                if !jolt.vm.ops.set_contains(vm.heap, args[i], x) { break false }
+            } else { true }
             if in_all { acc = jolt.vm.ops.set_conj(mut vm.heap, acc, x).ok() ?? acc }
         }
         return .Ok(acc)
@@ -5626,13 +5625,12 @@ priv fn dispatch_clojure_set(
         if args.len() == 2 {
             for xm in xrel {
                 for ym in yrel {
-                    let match_ok = true
-                    for xp in jolt.vm.ops.map_entries_raw(vm.heap, xm) {
+                    let match_ok = for xp in jolt.vm.ops.map_entries_raw(vm.heap, xm) {
                         if jolt.vm.ops.map_contains(vm.heap, ym, xp.0) {
                             let yv = jolt.vm.ops.map_get(vm.heap, ym, xp.0, jolt.vm.value.JVal.nil())
-                            if !jolt.vm.ops.equiv(vm.heap, xp.1, yv) { match_ok = false; break }
+                            if !jolt.vm.ops.equiv(vm.heap, xp.1, yv) { break false }
                         }
-                    }
+                    } else { true }
                     if match_ok {
                         let merged = xm
                         for yp in jolt.vm.ops.map_entries_raw(vm.heap, ym) {
@@ -5647,14 +5645,13 @@ priv fn dispatch_clojure_set(
         let km = jolt.vm.ops.map_entries_raw(vm.heap, args[2])
         for xm in xrel {
             for ym in yrel {
-                let match_ok = true
-                for kp in km {
+                let match_ok = for kp in km {
                     let xv = jolt.vm.ops.map_get(vm.heap, xm, kp.0, jolt.vm.value.JVal.not_found())
                     let yv = jolt.vm.ops.map_get(vm.heap, ym, kp.1, jolt.vm.value.JVal.not_found())
                     if xv.word == jolt.vm.value.JVal.not_found().word || !jolt.vm.ops.equiv(vm.heap, xv, yv) {
-                        match_ok = false; break
+                        break false
                     }
-                }
+                } else { true }
                 if match_ok {
                     let merged = xm
                     for yp in jolt.vm.ops.map_entries_raw(vm.heap, ym) {

@@ -550,26 +550,22 @@ pub fn analyze_owned_loop_slots(
             continue
         }
         // Reject if a later loop binding shadows or references this slot name.
-        let later_conflict = false
-        for lj in (si + 1)..slot_count {
+        let later_conflict = for lj in (si + 1)..slot_count {
             if is_sym_bare(heap, binds[lj * 2], slot_name)
                 || form_mentions_sym(heap, binds[lj * 2 + 1], slot_name, 0u32)
             {
-                later_conflict = true
-                break
+                break true
             }
-        }
+        } else { false }
         if later_conflict {
             continue
         }
-        let ok = true
         let last_b = body.len() - 1
-        for bi in 0..last_b {
+        let ok = for bi in 0..last_b {
             if !check_expr_readonly_uses(env, heap, exp, cur_ns_id, body[bi], slot_name, 0u32) {
-                ok = false
-                break
+                break false
             }
-        }
+        } else { true }
         if !ok {
             continue
         }

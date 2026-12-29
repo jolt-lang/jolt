@@ -4378,10 +4378,7 @@ priv fn compile_loop_star(
         jolt.comp.expander.push_local_one(mut cs.exp, nm, mut undo_list)
         i += 2
     }
-    let has_any_owned = false
-    for oi in 0..owned_slots.len() {
-        if owned_slots[oi] { has_any_owned = true; break }
-    }
+    let has_any_owned = owned_slots.contains(true)
     let loop_pc = cur_pc(cs)
     let first_temp = saved_regs(cs)
     let cur_depth = cs.frames[cur_top(cs)].extent_depth

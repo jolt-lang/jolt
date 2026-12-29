@@ -1217,6 +1217,13 @@ priv fn stm_prepare_shared(
     rt.active_txns.insert(tid, move tx)
 }
 
+priv fn any_shared_ref(heap: jolt.vm.heap.Heap, ids: [u32]) -> bool {
+    for id in ids {
+        if heap.local_to_shared.contains(jolt.vm.heap.obj_gen_key(heap, id)) { return true }
+    }
+    false
+}
+
 priv fn stm_commit_shared(
     mut vm: jolt.vm.eval.Vm,
     mut rt: jolt.rt.core_natives.RuntimeHost,
@@ -1253,20 +1260,9 @@ priv fn stm_commit_shared(
         }
     }
     // Check if any ensured, written, or commuted ref is already shared in SharedWorld.
-    let any_shared = false
-    for eid in tx.ensure_ids {
-        if vm.heap.local_to_shared.contains(jolt.vm.heap.obj_gen_key(vm.heap, eid)) { any_shared = true; break }
-    }
-    if !any_shared {
-        for wid in tx.write_order {
-            if vm.heap.local_to_shared.contains(jolt.vm.heap.obj_gen_key(vm.heap, wid)) { any_shared = true; break }
-        }
-    }
-    if !any_shared {
-        for cid in tx.commute_order {
-            if vm.heap.local_to_shared.contains(jolt.vm.heap.obj_gen_key(vm.heap, cid)) { any_shared = true; break }
-        }
-    }
+    let any_shared = any_shared_ref(vm.heap, tx.ensure_ids)
+        || any_shared_ref(vm.heap, tx.write_order)
+        || any_shared_ref(vm.heap, tx.commute_order)
     let watch_quads: Vec<jolt.vm.value.JVal> = []
     if !any_shared {
         // Pure domain-local transaction: commit locally using shared monotonic clock!

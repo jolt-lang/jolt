@@ -2810,10 +2810,9 @@ priv fn str_cp_idx_of_sub(hay: str, needle: str, from_cp: u64) -> Option<(u64, u
     if n_cps.len() > h_cps.len() { return .None }
     let i = from_cp
     while i + n_cps.len() <= h_cps.len() {
-        let ok = true
-        for k in 0..n_cps.len() {
-            if h_cps[i + k] != n_cps[k] { ok = false; break }
-        }
+        let ok = for k in 0..n_cps.len() {
+            if h_cps[i + k] != n_cps[k] { break false }
+        } else { true }
         if ok { return .Some((i, i + n_cps.len())) }
         i += 1
     }
