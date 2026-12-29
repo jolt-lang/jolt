@@ -8,6 +8,12 @@ If your default Blood version differs, put the installed 0.0.22 toolchain on
 your shell's `PATH` before running these commands or the performance gate.
 For a standard install, use `export PATH="$HOME/.blood/toolchains/v0.0.22:$PATH"`.
 
+Run `make bloodlint` from the repository root to reproduce the
+[lint gate](../../ci/blood-lint.sh). It uses `jq` to fail on advisories as
+well as warnings. One Linux test shard runs it in full CI and on PRs that
+change Blood Jolt sources, the package manifest, the lockfile or the lint
+script. CI downloads Blood 0.0.22 and checks the archive's SHA-256 digest.
+
 ```sh
 blood pkg fetch
 blood --db ../../target/blood-jolt/store check --all-errors

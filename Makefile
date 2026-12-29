@@ -314,7 +314,8 @@ QUIET-GATES := fastpathratio stdlibratio specializeratio pmoverhead gambitunboun
 # gate, and fastpathratio was the most frequent single failure in that month
 # (21 runs, 4 of them main). gambitunbound failed on branches that never
 # touched the Gambit backend (14GB peak, see above).
-PR-SKIP-GATES := $(QUIET-GATES)
+# ci/plan.sh also opts Blood Jolt changes into bloodlint on the PR tier.
+PR-SKIP-GATES := $(QUIET-GATES) bloodlint
 # Runs the QUIET-GATES of $(1) one at a time. -j1 takes the sub-make off the
 # jobserver, so nothing else this make started is running beside them.
 # GATE-BOOT-BUILT=1 tells that sub-make the run before it built the dev boot
@@ -366,7 +367,10 @@ SHARD-TIER ?= full
 SHARD-PR-KEEP ?=
 shard-comma := ,
 SHARD-PR-SKIP = $(filter-out $(subst $(shard-comma), ,$(SHARD-PR-KEEP)),$(PR-SKIP-GATES))
-SHARD-POOL = $(sort $(filter-out ci $(if $(filter pr,$(SHARD-TIER)),$(SHARD-PR-SKIP)),$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(TEST-GATES) $(CI-GATES))))
+# The Linux test shards provision Blood. Keep it out of the Android ci shards
+# and the local Chez-only make test prerequisites.
+SHARD-TEST-GATES = $(TEST-GATES) $(CI-GATES) bloodlint
+SHARD-POOL = $(sort $(filter-out ci $(if $(filter pr,$(SHARD-TIER)),$(SHARD-PR-SKIP)),$(if $(filter ci,$(SHARD-SET)),$(CI-GATES),$(SHARD-TEST-GATES))))
 SHARD-GATES = $(shell printf '%s\n' $(SHARD-POOL) | sh tools/shard-gates.sh '$(SHARD)' '$(SHARDS)' '$(SHARD-WEIGHTS)' '$(QUIET-GATES)' 4)
 # What each gate cost in CI, seconds, for the deal above. The deal used to be
 # every SHARDS-th name of the sorted list, which put selfhost, certify, cts and
@@ -755,6 +759,10 @@ noexecsmoke: testbin
 # tools/ns_audit.clj reports the (ns ...) forms ns refuses, without loading them.
 nsaudit: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/ns-audit-check.sh
+
+.PHONY: bloodlint
+bloodlint:
+	@ci/blood-lint.sh
 
 # clj-kondo over what jolt ships, with tools/clj-kondo-ci.edn. Its own CI job, since
 # the gate list runs where clj-kondo is not installed. jolt-core/clojure is left out:

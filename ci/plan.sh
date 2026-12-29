@@ -77,6 +77,7 @@ echo "plan: pr tier for:"; printf '  %s\n' $CHANGED | head -20
 emit tier pr
 emit gate true
 
+prgates=
 # The ratio gates a pull request skips (Makefile PR-SKIP-GATES), kept when it
 # touches what they measure: eval, the back end and its passes, protocol
 # dispatch and the specializer. #2158 made three of them fail on main with every
@@ -85,10 +86,13 @@ if touches 'host/chez/ondemand.ss' 'host/chez/compile-eval.ss' 'host/chez/specia
            'host/chez/protocols.ss' 'host/chez/records*.ss' 'host/chez/rt.ss' \
            'jolt-core/jolt/backend_scheme*' 'jolt-core/jolt/passes*' 'jolt-core/jolt/analyzer*' \
            'test/fastpath_ratio_test.clj' 'test/specialize_ratio_test.clj'; then
-  emit prgates fastpathratio,specializeratio
-else
-  emit prgates ''
+  prgates=fastpathratio,specializeratio
 fi
+if touches 'experiments/blood-jolt/src/*' 'experiments/blood-jolt/package.blood' \
+           'experiments/blood-jolt/package.lock' 'ci/blood-lint.sh'; then
+  prgates=${prgates:+$prgates,}bloodlint
+fi
+emit prgates "$prgates"
 
 # The platform jobs, by what each is there to see. A file outside these lists
 # can still break a platform; main's full run is where that shows.
