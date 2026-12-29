@@ -2097,10 +2097,7 @@ priv fn fast_seq_prim_eval(
             0u8 => .Some(jolt.vm.ops.seq_of(mut vm.heap, cur))
             1u8 => .Some(jolt.vm.ops.seq_first(mut vm.heap, cur))
             2u8 => .Some(jolt.vm.ops.seq_rest(mut vm.heap, cur))
-            _ => {
-                let r = jolt.vm.ops.seq_rest(mut vm.heap, cur)
-                .Some(jolt.vm.ops.seq_of(mut vm.heap, r))
-            }
+            _ => .Some(jolt.vm.ops.seq_next(mut vm.heap, cur))
         }
     }
     if !cur.is_obj() {

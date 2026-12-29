@@ -1043,13 +1043,9 @@ pub fn btree_get_entry_with_cmp(
             return .Ok(.None)
         }
         if hit {
-            let leaf = jolt.vm.ops.btree_last_leaf(vm.heap, jolt.vm.ops.btree_node_child(vm.heap, cur, idx))
-            let lsz = jolt.vm.ops.btree_node_size(vm.heap, leaf)
+            let child = jolt.vm.ops.btree_node_child(vm.heap, cur, idx)
             jolt.vm.heap.pop_roots(mut vm.heap, saved)
-            if lsz > 0 {
-                return .Ok(.Some((jolt.vm.ops.btree_node_key(vm.heap, leaf, lsz - 1), jolt.vm.ops.btree_node_val(vm.heap, leaf, lsz - 1))))
-            }
-            return .Ok(.None)
+            return .Ok(jolt.vm.ops.btree_max_entry(vm.heap, child))
         }
         cur = jolt.vm.ops.btree_node_child(vm.heap, cur, idx)
     }
@@ -1299,6 +1295,12 @@ priv fn btree_seek_with_cmp(
         _ => return .Ok(nil_v)
     }
     if root == jolt.vm.value.NO_ID { return .Ok(nil_v) }
+    if cmp.is_nil() && inclusive {
+        return match jolt.vm.ops.btree_seq_seek_natural(mut vm.heap, root, key, ascending, mode) {
+            .Ok(seq) => .Ok(seq)
+            .Err(msg) => .Err(err_val(mut vm, jolt.vm.var_ns.CLASS_CLASS_CAST, msg))
+        }
+    }
     let saved = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, sc_val)
     jolt.vm.heap.push_root(mut vm.heap, sm_val)
@@ -3191,40 +3193,12 @@ pub fn dispatch_seq_host(
                 entries.push((k, v))
             }
         }
-        let cnt = entries.len().to_u32()
-        let root = jolt.vm.ops.btree_bulk_load(mut vm.heap, entries)
-        return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SortedMap {
-            comparator: args[0]
-            root
-            count: cnt
-            meta: nil_v
-            hash_cache: 0
-            has_hash: false
-        })))
+        return .Some(.Ok(jolt.vm.ops.sorted_map_from_sorted_entries(mut vm.heap, args[0], entries, nil_v)))
     }
     if fn_name == "sorted-set-make-cmp" {
         if args.len() != 2 { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "sorted-set-make-cmp expects comparator and keys vec"))) }
         let raw_items = seq_items_pure(vm.heap, args[1])
-        let entries: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(raw_items.len())
-        for k in raw_items {
-            entries.push((k, k))
-        }
-        let cnt = entries.len().to_u32()
-        let root = jolt.vm.ops.btree_bulk_load(mut vm.heap, entries)
-        let sm = jolt.vm.heap.alloc_obj(mut vm.heap, .SortedMap {
-            comparator: args[0]
-            root
-            count: cnt
-            meta: nil_v
-            hash_cache: 0
-            has_hash: false
-        })
-        return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SortedSet {
-            smap_val: sm
-            meta: nil_v
-            hash_cache: 0
-            has_hash: false
-        })))
+        return .Some(.Ok(jolt.vm.ops.sorted_set_from_sorted_keys(mut vm.heap, args[0], raw_items, nil_v)))
     }
     if fn_name == "sorted-map-by" {
         if args.is_empty() { return .Some(.Err(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "sorted-map-by expects comparator"))) }

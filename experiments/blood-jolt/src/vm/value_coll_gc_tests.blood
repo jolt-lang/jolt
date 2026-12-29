@@ -108,7 +108,7 @@ test "jolt_vm_nan_bits_and_float32_conversions" {
     assert jolt.vm.value.f32_bits_to_f64_bits(0xff80_0003u32) == (-2251798203072512i64).to_u64()
 
     // Float32 preserves raw bits including all-ones payload.
-    let fv = jolt.vm.ops.make_float32_bits(0x7f80_0001u32)
+    let fv = jolt.vm.value.JVal.float32_bits(0x7f80_0001u32)
     assert fv.is_float32()
     assert fv.as_float32_bits() == 0x7f80_0001u32
     assert jolt.vm.intern.hash_double(0x8000_0000_0000_0000u64) == 0
@@ -945,7 +945,7 @@ test "jolt_vm_reg_h11_ieee_relational_boxed_div_zero_and_casts" {
     assert jolt.vm.ops.div_exact(mut heap, d_one, jolt.vm.value.JVal.fixnum(0)) == .Err("Divide by zero")
     let nan_q = (jolt.vm.ops.div_exact(mut heap, d_nan, d_zero)).ok() ?? jolt.vm.value.JVal.nil()
     assert (jolt.vm.ops.num_to_f64(heap, nan_q) ?? 0.0).is_nan()
-    let inf_q = (jolt.vm.ops.div_prim(mut heap, d_one, d_zero)).ok() ?? jolt.vm.value.JVal.nil()
+    let inf_q = jolt.vm.ops.div_prim(mut heap, 1.0, 0.0)
     assert (jolt.vm.ops.num_to_f64(heap, inf_q) ?? 0.0) == std.f64.INFINITY
     // Primitive casts reject NaN / 127.9; boxed casts truncate & map NaN -> 0.
     let d_1279 = jolt.vm.ops.make_double(mut heap, 127.9)

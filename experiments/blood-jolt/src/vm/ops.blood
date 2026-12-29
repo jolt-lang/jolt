@@ -88,10 +88,6 @@ pub fn make_double(mut heap: jolt.vm.heap.Heap, x: f64) -> jolt.vm.value.JVal {
     make_double_raw(mut heap, x.to_bits(), false)
 }
 
-pub fn make_float32_bits(bits: u32) -> jolt.vm.value.JVal {
-    jolt.vm.value.JVal.float32_bits(bits)
-}
-
 pub fn double_raw_bits(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<u64> {
     if v.is_inline_double() {
         return .Some(v.word)
@@ -879,6 +875,10 @@ pub fn unchecked_inc(a: i64) -> i64 { a + 1 }
 pub fn unchecked_dec(a: i64) -> i64 { a - 1 }
 
 pub fn div_exact(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
+    // Two fixnums need one ratio reduction and no intermediate denominators.
+    if a.is_fixnum() && b.is_fixnum() {
+        return make_ratio(mut heap, a, b)
+    }
     if is_floating_val(heap, a) || is_floating_val(heap, b) {
         let .Some(af) = num_to_f64(heap, a) else { return .Err("ClassCastException: not a number") }
         let .Some(bf) = num_to_f64(heap, b) else { return .Err("ClassCastException: not a number") }
@@ -886,7 +886,7 @@ pub fn div_exact(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.
         if bf == 0.0 && !af.is_nan() {
             return .Err("Divide by zero")
         }
-        return .Ok(make_double(mut heap, af / bf))
+        return .Ok(div_prim(mut heap, af, bf))
     }
     if get_bigdec_parts(heap, a).is_some() || get_bigdec_parts(heap, b).is_some() {
         return bigdec_div_exact(mut heap, a, b)
@@ -902,13 +902,8 @@ pub fn div_exact(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.
     make_ratio_bigints(mut heap, bigint_mul(na, db), bigint_mul(da, nb))
 }
 
-pub fn div_prim(mut heap: jolt.vm.heap.Heap, a: jolt.vm.value.JVal, b: jolt.vm.value.JVal) -> Result<jolt.vm.value.JVal, str> {
-    if is_floating_val(heap, a) || is_floating_val(heap, b) {
-        let .Some(af) = num_to_f64(heap, a) else { return .Err("ClassCastException: not a number") }
-        let .Some(bf) = num_to_f64(heap, b) else { return .Err("ClassCastException: not a number") }
-        return .Ok(make_double(mut heap, af / bf))
-    }
-    div_exact(mut heap, a, b)
+pub fn div_prim(mut heap: jolt.vm.heap.Heap, a: f64, b: f64) -> jolt.vm.value.JVal {
+    make_double(mut heap, a / b)
 }
 
 // Integer quot/rem with at least one BigInt must return a BigInt even if
@@ -8615,56 +8610,6 @@ pub fn btree_seq_seek_natural(mut heap: jolt.vm.heap.Heap, root: u32, key: jolt.
             cur = btree_node_child(heap, cur, ci)
         }
     }
-}
-
-priv fn btree_check_walk(heap: jolt.vm.heap.Heap, nid: u32, depth: u32, left_spine: bool, right_spine: bool, is_root: bool, mut leaf_depth: Option<u32>, mut prev_key: Option<jolt.vm.value.JVal>) -> bool {
-    let u = nid.to_u64()
-    if u >= heap.btree_nodes.len() || !heap.btree_nodes[u].alive { return false }
-    let sz = btree_node_size(heap, nid)
-    let cap = btree_node_cap(heap, nid)
-    if sz > cap { return false }
-    if is_root {
-        if btree_node_is_leaf(heap, nid) { if sz < 1 { return false } }
-        else { if sz < 2 { return false } }
-    } else if left_spine || right_spine {
-        if sz < 1 { return false }
-    } else {
-        if sz < btree_node_floor(heap, nid) { return false }
-    }
-    if btree_node_is_leaf(heap, nid) {
-        match leaf_depth {
-            .Some(ld) => if ld != depth { return false }
-            .None => leaf_depth = .Some(depth)
-        }
-        for i in 0..sz {
-            let k = btree_node_key(heap, nid, i)
-            if prev_key is .Some(pk) {
-                match compare_vals(heap, pk, k) {
-                    .Ok(c) => if c >= 0 { return false }
-                    .Err(_) => return false
-                }
-            }
-            prev_key = .Some(k)
-        }
-        return true
-    }
-    for i in 0..sz {
-        let ch = btree_node_child(heap, nid, i)
-        if !btree_check_walk(heap, ch, depth + 1u32, left_spine && i == 0, right_spine && i + 1 == sz, false, mut leaf_depth, mut prev_key) {
-            return false
-        }
-        if !identical(btree_node_key(heap, nid, i), btree_max_key(heap, ch)) {
-            return false
-        }
-    }
-    true
-}
-
-pub fn btree_check_invariants(heap: jolt.vm.heap.Heap, root: u32) -> bool {
-    if root == jolt.vm.value.NO_ID { return true }
-    let ld: Option<u32> = .None
-    let pk: Option<jolt.vm.value.JVal> = .None
-    btree_check_walk(heap, root, 0u32, true, true, true, mut ld, mut pk)
 }
 
 pub fn sorted_map_empty(mut heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {

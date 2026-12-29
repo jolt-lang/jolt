@@ -1,0 +1,53 @@
+namespace jolt.vm.ops
+
+// Inspect the entire tree after mutation, compaction and image round trips.
+
+priv fn btree_check_walk(heap: jolt.vm.heap.Heap, nid: u32, depth: u32, left_spine: bool, right_spine: bool, is_root: bool, mut leaf_depth: Option<u32>, mut prev_key: Option<jolt.vm.value.JVal>) -> bool {
+    let u = nid.to_u64()
+    if u >= heap.btree_nodes.len() || !heap.btree_nodes[u].alive { return false }
+    let sz = btree_node_size(heap, nid)
+    let cap = btree_node_cap(heap, nid)
+    if sz > cap { return false }
+    if is_root {
+        if btree_node_is_leaf(heap, nid) { if sz < 1 { return false } }
+        else { if sz < 2 { return false } }
+    } else if left_spine || right_spine {
+        if sz < 1 { return false }
+    } else {
+        if sz < btree_node_floor(heap, nid) { return false }
+    }
+    if btree_node_is_leaf(heap, nid) {
+        match leaf_depth {
+            .Some(ld) => if ld != depth { return false }
+            .None => leaf_depth = .Some(depth)
+        }
+        for i in 0..sz {
+            let k = btree_node_key(heap, nid, i)
+            if prev_key is .Some(pk) {
+                match compare_vals(heap, pk, k) {
+                    .Ok(c) => if c >= 0 { return false }
+                    .Err(_) => return false
+                }
+            }
+            prev_key = .Some(k)
+        }
+        return true
+    }
+    for i in 0..sz {
+        let ch = btree_node_child(heap, nid, i)
+        if !btree_check_walk(heap, ch, depth + 1u32, left_spine && i == 0, right_spine && i + 1 == sz, false, mut leaf_depth, mut prev_key) {
+            return false
+        }
+        if !identical(btree_node_key(heap, nid, i), btree_max_key(heap, ch)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn btree_check_invariants(heap: jolt.vm.heap.Heap, root: u32) -> bool {
+    if root == jolt.vm.value.NO_ID { return true }
+    let ld: Option<u32> = .None
+    let pk: Option<jolt.vm.value.JVal> = .None
+    btree_check_walk(heap, root, 0u32, true, true, true, mut ld, mut pk)
+}

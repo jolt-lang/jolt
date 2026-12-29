@@ -4814,15 +4814,8 @@ priv fn fast_eager_into(mut vm: Vm, to: jolt.vm.value.JVal, from: jolt.vm.value.
                                 v = v.wrapping_sub(step_i64)
                             }
                         }
-                        let root = jolt.vm.ops.btree_bulk_load(mut vm.heap, entries)
-                        let sm = jolt.vm.heap.alloc_obj(mut vm.heap, .SortedMap {
-                            comparator: jolt.vm.value.JVal.nil()
-                            root
-                            count: cnt.to_u32()
-                            meta: jolt.vm.value.JVal.nil()
-                            hash_cache: 0
-                            has_hash: false
-                        })
+                        let nil = jolt.vm.value.JVal.nil()
+                        let sm = jolt.vm.ops.sorted_map_from_sorted_entries(mut vm.heap, nil, entries, nil)
                         return .Some(.Ok(jolt.vm.heap.alloc_obj(mut vm.heap, .SortedSet {
                             smap_val: sm
                             meta: ss_meta
