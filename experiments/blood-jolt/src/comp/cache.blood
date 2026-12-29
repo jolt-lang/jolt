@@ -85,7 +85,6 @@ pub fn CacheConfig.from_env(default_dir: str) -> CacheConfig needs { std.sys.Env
     let enabled = match std.sys.Env.var("JOLT_AOT_CACHE") {
         .Some(raw) => match raw {
             "0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO" => false
-            "1" | "true" | "TRUE" | "on" | "ON" | "yes" | "YES" => !dir.is_empty()
             _ => !dir.is_empty()
         }
         .None => !dir.is_empty()
@@ -4007,12 +4006,4 @@ pub fn CacheIndex.try_read(
         }
     }
     .None
-}
-
-pub fn try_read_cached_for_source(
-    cfg: CacheConfig,
-    ns_name: str,
-    source_hash: u64
-) -> Option<CachedNsEntry> needs { std.sys.Fs } {
-    CacheIndex.discover(cfg).try_read(ns_name, source_hash)
 }

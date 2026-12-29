@@ -2637,8 +2637,7 @@ priv fn load_ns_claimed(
 
             // 3. Stale/corrupt/macro-changed/reload fallback: re-parse from source and compile,
             // sharing `probe_reloaded` so explicit :reload deps are never reloaded twice.
-            let sbytes: [u8] = unit.source
-            let tree = jolt.parser.parse_bytes(sbytes) catch {
+            let tree = jolt.parser.parse(unit.source) catch {
                 perr => {
                     let rctx = jolt.comp.form.ReadContext.for_file(ns_name, unit.file)
                     rctx.set_source(unit.source)

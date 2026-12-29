@@ -223,16 +223,6 @@
   (.append sb "        return .Some(move cljc)\n")
   (.append sb "    }\n")
   (.append sb "    .None\n")
-  (.append sb "}\n\n")
-
-  (.append sb "pub fn lookup_embedded_ns(ns_name: str) -> Option<(str, str)> {\n")
-  (.append sb "    let .Some(rel) = find_embedded_ns_path(ns_name) else {\n")
-  (.append sb "        return .None\n")
-  (.append sb "    }\n")
-  (.append sb "    match lookup_embedded_resource(rel) {\n")
-  (.append sb "        .Some(src) => .Some((move rel, move src))\n")
-  (.append sb "        .None => .None\n")
-  (.append sb "    }\n")
   (.append sb "}\n")
 
   (spit out-path (.toString sb))

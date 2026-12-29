@@ -2295,14 +2295,14 @@ priv fn run_reg_m09(base: str) -> Result<(), str> needs { std.sys.Fs } {
             return .Err("m09 unexpected error: $msg")
         }
     }
-    if jolt.comp.cache.try_read_cached_for_source(cfg, "a_b", 123u64).is_some() {
+    if jolt.comp.cache.CacheIndex.discover(cfg).try_read("a_b", 123u64).is_some() {
         return .Err("m09 cache index accepted mismatched namespace")
     }
 
     // Both namespaces coexist cleanly with identical hashes.
     let _w1 = jolt.comp.cache.write_cache_entry(cfg, "a/b", 123u64, 0u64, bytes_ab.view_of()).ok() ?? ""
     let _w2 = jolt.comp.cache.write_cache_entry(cfg, "a_b", 123u64, 0u64, bytes_au.view_of()).ok() ?? ""
-    if jolt.comp.cache.try_read_cached_for_source(cfg, "a_b", 123u64).is_none() {
+    if jolt.comp.cache.CacheIndex.discover(cfg).try_read("a_b", 123u64).is_none() {
         return .Err("m09 cache index missed repaired namespace")
     }
     match jolt.comp.cache.read_cache_entry(cfg, "a/b", 123u64, 0u64) {
@@ -3426,7 +3426,7 @@ priv fn run_qw1_embed(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.
 }
 
 test "jolt_comp_loader_qw1_embedded_stdlib_and_file_bindings" {
-    // 1. Direct lookup_embedded_resource & lookup_embedded_ns checks
+    // 1. Resolve paths before reading the corresponding embedded resources.
     assert jolt.comp.embedded_stdlib.lookup_embedded_resource("clojure/string.clj").is_some()
     assert jolt.comp.embedded_stdlib.lookup_embedded_resource("/clojure/string.clj").is_some()
     assert jolt.comp.embedded_stdlib.lookup_embedded_resource("clojure/set.clj").is_some()
@@ -3441,14 +3441,16 @@ test "jolt_comp_loader_qw1_embedded_stdlib_and_file_bindings" {
     assert jolt.comp.embedded_stdlib.lookup_embedded_resource("clojure/instant.clj").is_some()
     assert jolt.comp.embedded_stdlib.lookup_embedded_resource("nonexistent/no_such_file.clj").is_none()
 
-    if jolt.comp.embedded_stdlib.lookup_embedded_ns("babashka.cli") is .Some((rp, src)) {
+    if jolt.comp.embedded_stdlib.find_embedded_ns_path("babashka.cli") is .Some(rp) {
         assert rp == "babashka/cli.cljc"
+        let .Some(src) = jolt.comp.embedded_stdlib.lookup_embedded_resource(rp) else { assert false; return }
         assert src.contains("(ns babashka.cli")
     } else {
         assert false
     }
-    if jolt.comp.embedded_stdlib.lookup_embedded_ns("jolt.line-editor") is .Some((rp, _)) {
+    if jolt.comp.embedded_stdlib.find_embedded_ns_path("jolt.line-editor") is .Some(rp) {
         assert rp == "jolt/line_editor.clj"
+        assert jolt.comp.embedded_stdlib.lookup_embedded_resource(rp).is_some()
     } else {
         assert false
     }

@@ -1074,13 +1074,3 @@ pub fn find_embedded_ns_path(ns_name: str) -> Option<str> {
     }
     .None
 }
-
-pub fn lookup_embedded_ns(ns_name: str) -> Option<(str, str)> {
-    let .Some(rel) = find_embedded_ns_path(ns_name) else {
-        return .None
-    }
-    match lookup_embedded_resource(rel) {
-        .Some(src) => .Some((move rel, move src))
-        .None => .None
-    }
-}

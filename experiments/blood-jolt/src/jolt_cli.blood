@@ -22,16 +22,7 @@ priv fn env_is_truthy(val: str) -> bool {
 }
 
 pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
-    let cache_dir = match std.sys.Env.var("JOLT_CACHE_DIR") {
-        .Some(d) => {
-            if !d.is_empty() { move d } else { default_cache_dir() }
-        }
-        .None => default_cache_dir()
-    }
-    let aot_cache_enabled = match std.sys.Env.var("JOLT_AOT_CACHE") {
-        .Some(v) => !env_is_falsy(v)
-        .None => true
-    }
+    let cache = jolt.comp.cache.CacheConfig.from_env(default_cache_dir())
     let core_image_enabled = match std.sys.Env.var("JOLT_CORE_IMAGE") {
         .Some(v) => !env_is_falsy(v)
         .None => true
@@ -45,8 +36,8 @@ pub fn CliEnvConfig.from_env() -> CliEnvConfig needs { std.sys.Env } {
         .None => false
     }
     CliEnvConfig {
-        cache_dir: move cache_dir
-        aot_cache_enabled
+        aot_cache_enabled: cache.enabled
+        cache_dir: move cache.dir
         core_image_enabled
         no_jit
         profile_boot
@@ -409,7 +400,7 @@ priv fn resolve_roots_from_deps_file(deps_path: str, aliases: [str]) -> Vec<str>
         active_paths.push(p.clone())
     }
     for ep in cfg.extra_paths {
-        push_unique_root(mut active_paths, ep.clone())
+        push_unique_root(mut active_paths, ep)
     }
     for al in aliases {
         let key = if al.starts_with(":") {
@@ -450,7 +441,7 @@ pub fn resolve_roots_for_cli(project_dir: str, parsed: ParsedCli) -> Vec<str> ne
         }
         let out: Vec<str> = []
         for p in parsed.source_paths {
-            push_unique_root(mut out, p.clone())
+            push_unique_root(mut out, p)
         }
         return move out
     }
