@@ -410,8 +410,8 @@ priv fn alloc_macos_jit_arena(size: u64) -> u64 needs { bbp.host.sys.BbpHostSys 
 }
 
 priv fn set_chunk_active(mut pool: CodePool, chunk_id: u64, active: u8) {
-    while pool.chunk_active.len() <= chunk_id {
-        pool.chunk_active.push(0u8)
+    if pool.chunk_active.len() <= chunk_id {
+        pool.chunk_active.resize_u8(chunk_id + 1u64, 0u8)
     }
     pool.chunk_active[chunk_id] = active
 }

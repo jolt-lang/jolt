@@ -486,20 +486,23 @@ pub fn bit_get(bits: [u64], idx: u64) -> bool {
     (bits[w] & mask) != 0u64
 }
 
-@overflow(wrap)
+priv fn ensure_words(mut bits: Vec<u64>, need: u64) {
+    let len = bits.len()
+    if len >= need { return }
+    bits.reserve(need - len)
+    for _ in len..need { bits.push(0u64) }
+}
+
 pub fn bits_ensure_words(mut bits: Vec<u64>, slot_count: u64) {
-    let need = (slot_count + 63u64) >> 6u64
-    while bits.len() < need {
-        bits.push(0u64)
+    if slot_count > 0 {
+        ensure_words(mut bits, ((slot_count - 1u64) >> 6u64) + 1u64)
     }
 }
 
 @overflow(wrap)
 pub fn bit_set(mut bits: Vec<u64>, idx: u64) {
     let w = idx >> 6u64
-    while bits.len() <= w {
-        bits.push(0u64)
-    }
+    if w >= bits.len() { ensure_words(mut bits, w + 1u64) }
     bits[w] = bits[w] | (1u64 << (idx & 63u64))
 }
 

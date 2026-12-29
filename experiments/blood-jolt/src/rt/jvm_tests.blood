@@ -506,6 +506,23 @@ test "jolt_rt_jvm_crc32_adler32_uuid_atomics_arrays_gc" {
     assert reg.classes.len() > 90
 }
 
+test "jolt_rt_jvm_deque_growth_preserves_wrapped_order" {
+    let heap = jolt.vm.heap.Heap.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let dq = jolt.rt.jvm_nio_util.deque_new(mut heap, mut store)
+    for i in 1..=40 {
+        let x = i.to_i64()
+        assert jolt.rt.jvm_nio_util.deque_add_first(heap, mut store, dq, jolt.vm.value.JVal.fixnum(-x)).is_ok()
+        assert jolt.rt.jvm_nio_util.deque_add_last(heap, mut store, dq, jolt.vm.value.JVal.fixnum(x)).is_ok()
+    }
+    for i in 0..40 {
+        let x = 40 - i.to_i64()
+        assert jolt.rt.jvm_nio_util.deque_poll_first(heap, mut store, dq).ok() == .Some(jolt.vm.value.JVal.fixnum(-x))
+        assert jolt.rt.jvm_nio_util.deque_poll_last(heap, mut store, dq).ok() == .Some(jolt.vm.value.JVal.fixnum(x))
+    }
+    assert jolt.rt.jvm_nio_util.deque_is_empty(heap, store, dq).ok() == .Some(jolt.vm.value.JVal.true_val())
+}
+
 test "jolt_rt_jvm_gc_traces_only_reachable_payloads" {
     let vm = jolt.vm.eval.Vm.new()
     let rt = jolt.rt.core_natives.RuntimeHost.new()

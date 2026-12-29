@@ -8107,14 +8107,11 @@ priv fn deque_grow_if_full(mut dq: ArrayDequeData) {
     let cap = dq.buf.len()
     if dq.count < cap { return }
     let new_cap = if cap == 0 { 8u64 } else { cap * 2u64 }
-    let nil_v = jolt.vm.value.JVal.nil()
     let next: Vec<jolt.vm.value.JVal> = Vec.with_capacity(new_cap)
-    for i in 0..dq.count {
-        next.push(dq.buf[(dq.head + i) % cap])
-    }
-    while next.len() < new_cap {
-        next.push(nil_v)
-    }
+    // A full ring consists of two contiguous spans, starting at the head.
+    for i in dq.head..cap { next.push(dq.buf[i]) }
+    for i in 0..dq.head { next.push(dq.buf[i]) }
+    for _ in cap..new_cap { next.push(jolt.vm.value.JVal.nil()) }
     dq.buf = move next
     dq.head = 0
 }

@@ -881,9 +881,7 @@ priv fn grow_u64_vec(
             v.push(0u64)
             v.push(0u64)
         }
-        while v.len() < target {
-            v.push(0u64)
-        }
+        for _ in v.len()..target { v.push(0u64) }
     }
     addr = vec_u64_addr(stub_addr, v.view_of())
     true
@@ -896,8 +894,10 @@ priv fn sp_has_proto(engine: JitEngine, pid: u32) -> bool {
 
 priv fn set_sp_proto_idx(mut engine: JitEngine, pid: u32, idx: u32) {
     let pu = pid.to_u64()
-    while engine.sparkplug_proto_idx.len() <= pu {
-        engine.sparkplug_proto_idx.push(jolt.vm.value.NO_ID)
+    let len = engine.sparkplug_proto_idx.len()
+    if len <= pu {
+        engine.sparkplug_proto_idx.reserve(pu + 1u64 - len)
+        for _ in len..=pu { engine.sparkplug_proto_idx.push(jolt.vm.value.NO_ID) }
     }
     engine.sparkplug_proto_idx[pu] = idx
 }
@@ -7373,8 +7373,8 @@ priv fn sp_pure_host_flag(mut engine: JitEngine, vm: jolt.vm.eval.Vm, hid: u32) 
     if hu >= vm.host_fns.len() {
         return 255u8
     }
-    while engine.pure_host_flags.len() <= hu {
-        engine.pure_host_flags.push(0u8)
+    if engine.pure_host_flags.len() <= hu {
+        engine.pure_host_flags.resize_u8(hu + 1u64, 0u8)
     }
     let cached = engine.pure_host_flags[hu]
     if cached != 0u8 {
