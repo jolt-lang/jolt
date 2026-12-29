@@ -1929,6 +1929,11 @@
   (throw-jvm (quote IllegalArgumentException)
              (string-append "No value supplied for key: "
                             (java-string-of (list-ref kvs (fx- (length kvs) 1))))))
+;; array-map's own: PersistentArrayMap writes the key with str, so nil is empty
+(define (odd-array-map-kvs-error kvs)
+  (if (jolt-nil? (list-ref kvs (fx- (length kvs) 1)))
+      (throw-jvm (quote IllegalArgumentException) "No value supplied for key: ")
+      (odd-kvs-error kvs)))
 ;; map, in order and with no stack by the element: Chez's map is not a loop.
 (define (map-flat f xs)
   (let loop ((xs xs) (acc '()))
@@ -1977,7 +1982,7 @@
 ;; Never promotes — an explicit array-map stays an array map at any size.
 (define (jolt-array-map-build kvs)
   (let ((n2 (length kvs)))
-    (when (fxodd? n2) (odd-kvs-error kvs))
+    (when (fxodd? n2) (odd-array-map-kvs-error kvs))
     (if (fx=? n2 0) empty-pmap (amap-slots->pmap (amap-from-kvs kvs (fxsra n2 1))))))
 ;; hash-map-build: CL function hash-map — always hash-ordered (JVM PersistentHashMap).
 (define (jolt-hash-map-build kvs)
@@ -2867,6 +2872,8 @@
      (amap-assoc-pairs coll (jolt-assoc-fb4 coll k1 v1 k2 v2 k3 v3 k4 v4) (vector k1 v1 k2 v2 k3 v3 k4 v4)
        (i1 k1 v1) (i2 k2 v2) (i3 k3 v3) (i4 k4 v4)))
     ((coll k v) (jolt-assoc3 coll k v))
+    ((coll)
+     (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/assoc"))
     ((coll k)
      (throw-jvm (quote ArityException) "Wrong number of args (2) passed to: clojure.core/assoc"))
     ((coll . kvs)

@@ -118,6 +118,10 @@
         ((jolt-num-slow? i) (jolt-cast-truncate-slow i))
         ((jfloat? i) (na-idx (jfloat-fl i)))
         (else (jolt-int-cast-throw i))))
+;; An index a primitive int parameter takes by reflection, which casts to Number
+;; and not through RT.intCast: a Character is refused too.
+(define (na-number-idx i)
+  (if (or (number? i) (jolt-num-slow? i) (jfloat? i)) (na-idx i) (jolt-nth-index-throw i)))
 ;; A constructor's size, (double-array n) and its siblings: Numbers.T_array
 ;; reads it with Number.intValue, which keeps the low 32 bits of an integer and
 ;; saturates a double, so (double-array 4294967296) is empty and
@@ -1054,7 +1058,7 @@
                (let ((x (cast v)))
                  (when (and (jolt-array? arr) (na-ref-kind? (jolt-array-kind arr)))
                    (throw-jvm 'IllegalArgumentException "Argument is not an array of primitive type"))
-                 (na-aset! arr i x)
+                 (na-aset! arr (if (fixnum? i) i (na-number-idx i)) x)
                  v))
               ((arr i i2 . more) (apply store (jolt-nth arr i) i2 more)))))
     store))

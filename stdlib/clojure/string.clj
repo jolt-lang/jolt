@@ -122,7 +122,14 @@
 (defn split
   ([s re] (split s re 0))
   ([s re limit]
-   (when-not (nil? s) (split* s re limit))))
+   (cond
+     (and (string? s) (number? limit)) (split* s re limit)
+     ;; the reference casts the pattern, then the subject, then the limit
+     (not (or (nil? re) (instance? java.util.regex.Pattern re))) (throw (cast-error re "java.util.regex.Pattern"))
+     (nil? s) nil
+     (not (instance? CharSequence s)) (throw (cast-error s "java.lang.CharSequence"))
+     (not (or (nil? limit) (number? limit))) (throw (cast-error limit "java.lang.Number"))
+     :else (split* (.toString s) re limit))))
 
 (defn- split* [s re limit]
    ;; Java Pattern.split semantics: limit > 0 caps the parts (trailing empties

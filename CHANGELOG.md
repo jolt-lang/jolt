@@ -189,6 +189,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the next read goes on past it, after `#_`, `^`, `'`, `@` and `#'` too.
 - `(read)` from standard input takes a form of several lines. One that a line of
   input ended inside of failed with `EOF while reading`.
+- Wrong arguments are refused as the JVM refuses them:
+  - `clojure.string/split` checks its pattern, then its subject, then its limit, and
+    takes any `CharSequence`, such as a `StringBuilder`.
+  - `(String. bytes 0.5 1)`, and any `String` constructor with an offset that is no
+    integer or a source that is no array, finds no constructor. It answered a string.
+  - `NaN?` and `infinite?` of a value that is no number throw as a cast to `Number`
+    does. `infinite?` answered false. `(infinite? 1e400M)` is true.
+  - `(assoc m)` and `(assoc! t)` are arity errors. They answered the collection.
+  - `(remove-ns 'clojure.core)` is refused. It removed every core function.
+  - The bit shifts, `aset-int` and its siblings, `System/arraycopy` and the odd-argument
+    error of `array-map`, `sorted-map` and `sorted-map-by` name what the JVM names.
 - `slurp` and `.read` into a char array hand over a `LineNumberingPushbackReader`'s or
   `*in*`'s text as it is. They turned each `\r\n` into `\n`. A `.read` of one character
   from `*in*` answers `\n` for either line end.
