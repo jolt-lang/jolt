@@ -631,7 +631,7 @@ priv fn dispatch_condition_resumable(
                 return .Some(cond_finish_after_reacquire(mut vm, to_flags))
             }
             let w = jolt.vm.eval.push_host_cont_frame_for_park(
-                mut vm, slot, RT_CONT_COND_AWAIT, 1u32, saved_holds.to_u64(), to_flags, [recv, lv], false, false, false
+                mut vm, slot, RT_CONT_COND_AWAIT, 1u32, saved_holds.to_u64(), to_flags, [recv, lv], .Propagate
             )
             w.flags = saved_holds.to_u16()
             vm.fibers[slot.to_u64()].uninterruptible_park = true
@@ -643,10 +643,10 @@ priv fn dispatch_condition_resumable(
             return .Some(.Parked)
         }
 
-        // Phase 1: park on Condition queue with catch_throw=true so InterruptedException
+        // Phase 1: catch InterruptedException on the Condition queue so the fiber
         // enters Phase 2 lock reacquisition before re-throwing!
         let w = jolt.vm.eval.push_host_cont_frame_for_park(
-            mut vm, slot, RT_CONT_COND_AWAIT, 0u32, saved_holds.to_u64(), flags, [recv, lv], true, false, false
+            mut vm, slot, RT_CONT_COND_AWAIT, 0u32, saved_holds.to_u64(), flags, [recv, lv], .Catch
         )
         if !interruptible {
             vm.fibers[slot.to_u64()].uninterruptible_park = true
@@ -940,7 +940,7 @@ priv fn dispatch_cyclic_barrier_resumable(
                 return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "CyclicBarrier.await timed out")))
             }
             let w = jolt.vm.eval.push_host_cont_frame_for_park(
-                mut vm, slot, RT_CONT_JUC_TIMED_WAIT, 1u32, pidx.to_u64(), 0u64, [recv], false, false, false
+                mut vm, slot, RT_CONT_JUC_TIMED_WAIT, 1u32, pidx.to_u64(), 0u64, [recv], .Propagate
             )
             jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.unbound())
             rt.jvm.cyclic_barriers[u].waiting += 1i32
@@ -1158,7 +1158,7 @@ priv fn dispatch_cf_resumable(
                 return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "CompletableFuture.get timed out")))
             }
             let w = jolt.vm.eval.push_host_cont_frame_for_park(
-                mut vm, slot, RT_CONT_JUC_TIMED_WAIT, 0u32, 0u64, 0u64, [], false, false, false
+                mut vm, slot, RT_CONT_JUC_TIMED_WAIT, 0u32, 0u64, 0u64, [], .Propagate
             )
             jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.unbound())
             rt.jvm.completable_futures[u].waiters.push(w)
@@ -1246,7 +1246,7 @@ priv fn dispatch_ft_resumable(
                 return .Some(.Throw(mk_err(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "FutureTask.get timed out")))
             }
             let w = jolt.vm.eval.push_host_cont_frame_for_park(
-                mut vm, slot, RT_CONT_JUC_TIMED_WAIT, 0u32, 0u64, 0u64, [], false, false, false
+                mut vm, slot, RT_CONT_JUC_TIMED_WAIT, 0u32, 0u64, 0u64, [], .Propagate
             )
             jolt.vm.fiber.set_park_deadline(mut vm, slot, ms.to_u64(), jolt.vm.value.JVal.unbound())
             rt.jvm.future_tasks[u].waiters.push(w)
@@ -1316,7 +1316,8 @@ priv fn dispatch_executor_resumable(
         }
         rt.jvm.executors[u].active_tasks += 1u64
         let _ = jolt.vm.eval.spawn_host_cont_fiber(
-            mut vm, false, true, true, nil_v, RT_CONT_EXEC_RUNNABLE, pidx.to_u64(), 0u64, [recv, rest[0]], true, true
+            mut vm, .Virtual { inherit_bindings: false }, RT_CONT_EXEC_RUNNABLE,
+            pidx.to_u64(), 0u64, [recv, rest[0]], .CatchAndCleanup
         )
         return .Some(.Return(nil_v))
     }
@@ -1333,7 +1334,8 @@ priv fn dispatch_executor_resumable(
         rt.jvm.executors[u].active_tasks += 1u64
         let meta1 = (pidx.to_u64()) | (if has_fixed_res { 0x8000_0000_0000_0000u64 } else { 0u64 })
         let _ = jolt.vm.eval.spawn_host_cont_fiber(
-            mut vm, false, true, true, nil_v, RT_CONT_FUTURE_TASK_RUN, fp.to_u64(), meta1, [ftv, rest[0]], true, true
+            mut vm, .Virtual { inherit_bindings: false }, RT_CONT_FUTURE_TASK_RUN,
+            fp.to_u64(), meta1, [ftv, rest[0]], .CatchAndCleanup
         )
         return .Some(.Return(ftv))
     }

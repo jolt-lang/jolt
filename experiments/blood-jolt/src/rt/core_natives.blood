@@ -8940,16 +8940,12 @@ priv fn dispatch_fibers_and_async(
         let (cid, ch) = jolt.vm.eval.alloc_channel(mut vm, .Fixed(1u32))
         let _ = jolt.vm.eval.spawn_host_cont_fiber(
             mut vm,
-            true,
-            true,
-            true,
-            jolt.vm.value.JVal.nil(),
+            .Virtual { inherit_bindings: true },
             RT_CONT_GO_RUNNER,
             cid.to_u64(),
             0u64,
             [ch, args[0]],
-            true,
-            true
+            .CatchAndCleanup
         )
         return .Ok(ch)
     }
@@ -11338,7 +11334,7 @@ priv fn dispatch_clojure_core(
             let re = err_val(mut vm, jolt.vm.var_ns.CLASS_REJECTED_EXECUTION, "Agent pool shut down")
             if !ehandler.is_nil() {
                 let _ = jolt.vm.eval.spawn_host_cont_fiber(
-                    mut vm, true, true, true, nil_v, RT_CONT_DISCARD_RET_NIL, 0u64, 0u64, [], false, false
+                    mut vm, .Virtual { inherit_bindings: true }, RT_CONT_DISCARD_RET_NIL, 0u64, 0u64, [], .Propagate
                 )
                 let _ = call_with_host(mut vm, mut rt, ehandler, [args[0], re])
             }
@@ -13602,7 +13598,7 @@ pub fn dispatch_host_resumable(
         if args.is_empty() || !args[0].is_obj() {
             return .Return(if args.is_empty() { nil_v } else { args[0] })
         }
-        return jolt.vm.eval.start_lazy_force_vm_cont(mut vm, vm.cur_fiber_slot, args[0], false, false)
+        return jolt.vm.eval.start_lazy_force_vm_cont(mut vm, vm.cur_fiber_slot, args[0], .ReturnValue)
     }
 
     // 2. Internal `__rt/*` resumable helpers
@@ -13645,7 +13641,7 @@ pub fn dispatch_host_resumable(
             pairs_flat.push(p.0)
             pairs_flat.push(p.1)
         }
-        return jolt.vm.eval.start_push_binding_step(mut vm, vm.cur_fiber_slot, true, 0u64, false, pairs_flat)
+        return jolt.vm.eval.start_push_binding_step(mut vm, vm.cur_fiber_slot, .Manual, 0u64, pairs_flat)
     }
     if full == "clojure.core/set-validator!" {
         if args.len() != 2 { return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_ARITY, "set-validator! expects ref and fn")) }
@@ -15998,16 +15994,12 @@ priv fn spawn_future_call(mut vm: jolt.vm.eval.Vm, thunk: jolt.vm.value.JVal) ->
     jolt.vm.heap.push_root(mut vm.heap, fval)
     let (fslot, fid, _fh) = jolt.vm.eval.spawn_host_cont_fiber(
         mut vm,
-        true,
-        true,
-        true,
-        nil_v,
+        .Virtual { inherit_bindings: true },
         RT_CONT_FUTURE_RUNNER,
         0u64,
         0u64,
         [fval, thunk],
-        true,
-        true
+        .CatchAndCleanup
     )
     let fu = fval.as_obj_id().to_u64()
     if fu < vm.heap.objs.len() && vm.heap.objs[fu].alive {
@@ -16254,7 +16246,7 @@ priv fn dispatch_future_method_resumable(
             return .Throw(err_val(mut vm, jolt.vm.var_ns.CLASS_TIMEOUT, "Future.get timed out"))
         }
         let w = jolt.vm.eval.push_host_cont_frame_for_park(
-            mut vm, slot, RT_CONT_FUTURE_GET_TIMED, 0u32, 0u64, 0u64, [], false, false, false
+            mut vm, slot, RT_CONT_FUTURE_GET_TIMED, 0u32, 0u64, 0u64, [], .Propagate
         )
         jolt.vm.fiber.set_park_deadline(mut vm, slot, unit_ms.to_u64(), jolt.vm.value.JVal.unbound())
         push_future_waiter(mut vm, ru, w)
@@ -16296,16 +16288,12 @@ priv fn start_thread_fiber(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, thread_
     let is_d = rt.jvm.threads[tu].daemon
     let (slot, fid, _h) = jolt.vm.eval.spawn_host_cont_fiber(
         mut vm,
-        false,
-        is_virt,
-        is_d,
-        thread_val,
+        .Thread { object: thread_val, is_virtual: is_virt, is_daemon: is_d },
         RT_CONT_THREAD_RUNNER,
         pidx.to_u64(),
         0u64,
         [thread_val, target],
-        true,
-        true
+        .CatchAndCleanup
     )
     rt.jvm.threads[tu].fiber_slot = slot
     rt.jvm.threads[tu].fiber_id = fid
@@ -16513,16 +16501,12 @@ priv fn enqueue_agent_action(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, move 
     if need_spawn {
         let _ = jolt.vm.eval.spawn_host_cont_fiber(
             mut vm,
-            true,
-            true,
-            true,
-            jolt.vm.value.JVal.nil(),
+            .Virtual { inherit_bindings: true },
             RT_CONT_AGENT_RUNNER,
             aoid.to_u64(),
             0u64,
             [ag],
-            true,
-            true
+            .CatchAndCleanup
         )
     }
 }
@@ -16873,7 +16857,7 @@ priv fn step_agent_await(
                     let step_flag = if is_timed { 1u32 } else { 0u32 }
                     let w = if is_first {
                         jolt.vm.eval.push_host_cont_frame_for_park(
-                            mut vm, slot, RT_CONT_AGENT_AWAIT, step_flag, i, deadline_ms, st, false, false, false
+                            mut vm, slot, RT_CONT_AGENT_AWAIT, step_flag, i, deadline_ms, st, .Propagate
                         )
                     } else {
                         jolt.vm.eval.update_top_host_frame_for_park(
@@ -16916,16 +16900,12 @@ priv fn enqueue_tap_val(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost, v: jolt.vm
         rt.tap_runner_active = true
         let _ = jolt.vm.eval.spawn_host_cont_fiber(
             mut vm,
-            false,
-            true,
-            true,
-            jolt.vm.value.JVal.nil(),
+            .Virtual { inherit_bindings: false },
             RT_CONT_TAP_RUNNER,
             0u64,
             0u64,
             [],
-            true,
-            true
+            .CatchAndCleanup
         )
     }
 }
@@ -17076,16 +17056,12 @@ priv fn ensure_cleaner_runner_started(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHo
     rt.cleaner_runner_active = true
     let _ = jolt.vm.eval.spawn_host_cont_fiber(
         mut vm,
-        false,
-        true,
-        true,
-        jolt.vm.value.JVal.nil(),
+        .Virtual { inherit_bindings: false },
         RT_CONT_CLEANER_RUNNER,
         0u64,
         0u64,
         [],
-        true,
-        true
+        .CatchAndCleanup
     )
 }
 

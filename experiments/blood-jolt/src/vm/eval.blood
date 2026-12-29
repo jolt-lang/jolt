@@ -1617,12 +1617,17 @@ pub fn start_var_set_step(
     }
 }
 
+@derive(Copy)
+pub enum BindingScope {
+    Manual
+    Scoped
+}
+
 pub fn start_push_binding_step(
     mut vm: Vm,
     fiber_slot: u32,
-    is_manual: bool,
+    scope: BindingScope,
     start_idx: u64,
-    from_resume: bool,
     pairs_flat: [jolt.vm.value.JVal]
 ) -> HostStepResult {
     let nil_v = jolt.vm.value.JVal.nil()
@@ -1648,7 +1653,7 @@ pub fn start_push_binding_step(
                 cont_kind: VM_CONT_PUSH_BINDING
                 step: 0u32
                 meta0: i
-                meta1: if is_manual { 1u64 } else { 0u64 }
+                meta1: if scope is .Manual { 1u64 } else { 0u64 }
                 state_regs: move st
                 catch_throw: false
                 has_cleanup: false
@@ -1664,11 +1669,12 @@ pub fn start_push_binding_step(
         pairs.push((pairs_flat[k * 2u64].as_var_id(), pairs_flat[k * 2u64 + 1u64]))
     }
     let (prev_bf, new_bf) = alloc_and_link_binding_frame(mut vm, fiber_slot, pairs)
-    if is_manual {
+    if scope is .Manual {
         return .Return(nil_v)
     }
     let su = fiber_slot.to_u64()
-    let target_fidx: u32 = if from_resume {
+    // Only a validator resume starts after a pair and has a host frame above the caller.
+    let target_fidx: u32 = if start_idx != 0u64 {
         if vm.fibers[su].frames.len() >= 2 { (vm.fibers[su].frames.len() - 2).to_u32() } else { 0u32 }
     } else {
         if vm.fibers[su].frames.is_empty() { 0u32 } else { (vm.fibers[su].frames.len() - 1).to_u32() }
@@ -1693,13 +1699,24 @@ priv fn wake_lazy_waiters(mut vm: Vm, oid: u32) {
     }
 }
 
+@derive(Copy)
+pub enum LazyForceAction {
+    ReturnValue
+    DiscardValue
+    Resume { discard: bool }
+}
+
 pub fn start_lazy_force_vm_cont(
     mut vm: Vm,
     slot: u32,
     val: jolt.vm.value.JVal,
-    from_resume: bool,
-    discard_ret: bool
+    action: LazyForceAction
 ) -> HostStepResult {
+    let discard_ret = match action {
+        .ReturnValue => false
+        .DiscardValue => true
+        .Resume { discard } => discard
+    }
     let cur = fast_lazy_unwrap(vm.heap, val)
     let thunk_opt: Option<jolt.vm.value.JVal> = if cur.is_obj() {
         let cu = cur.as_obj_id().to_u64()
@@ -1731,10 +1748,10 @@ pub fn start_lazy_force_vm_cont(
     }
     if existing_owner is .Some(owner_fid) {
         if owner_fid != cur_fid && slot != jolt.vm.value.NO_ID {
-            let w = if from_resume {
+            let w = if action is .Resume { .. } {
                 update_top_host_frame_for_park(mut vm, slot, 1u32, oid.to_u64(), m1_base, [cur])
             } else {
-                push_host_cont_frame_for_park(mut vm, slot, VM_CONT_LAZY_FORCE, 1u32, oid.to_u64(), m1_base, [cur], false, false, false)
+                push_host_cont_frame_for_park(mut vm, slot, VM_CONT_LAZY_FORCE, 1u32, oid.to_u64(), m1_base, [cur], .Propagate)
             }
             if vm.lazy_in_flight.remove(oid) is .Some(entry) {
                 entry.1.push(w)
@@ -1979,7 +1996,8 @@ pub fn resume_vm_internal_cont(
             if jolt.vm.value.is_falsy(ri.val) {
                 return .Throw(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "Invalid reference state", nil_v))
             }
-            start_push_binding_step(mut vm, slot, ri.meta1 != 0u64, ri.meta0 + 1u64, true, state)
+            let scope: BindingScope = if ri.meta1 != 0u64 { .Manual } else { .Scoped }
+            start_push_binding_step(mut vm, slot, scope, ri.meta0 + 1u64, state)
         }
         VM_CONT_WITH_ARENA => {
             let with_stats = ri.meta0 != 0u64
@@ -2017,7 +2035,7 @@ pub fn resume_vm_internal_cont(
                 if ri.mode is .UnwindCleanup {
                     return .CleanupDone
                 }
-                return start_lazy_force_vm_cont(mut vm, slot, state[0], true, discard_ret)
+                return start_lazy_force_vm_cont(mut vm, slot, state[0], .Resume { discard: discard_ret })
             }
             let oid = ri.meta0.to_u32()
             match ri.mode {
@@ -2026,7 +2044,7 @@ pub fn resume_vm_internal_cont(
                     if !nested_self {
                         wake_lazy_waiters(mut vm, oid)
                     }
-                    start_lazy_force_vm_cont(mut vm, slot, next_v, true, discard_ret)
+                    start_lazy_force_vm_cont(mut vm, slot, next_v, .Resume { discard: discard_ret })
                 }
                 .CatchThrow => {
                     if !nested_self {
@@ -6753,7 +6771,7 @@ priv fn invoke_fast_builtin_regs(
                 if uu < vm.heap.objs.len() && vm.heap.objs[uu].alive && (vm.heap.objs[uu].obj is .LazySeq { realized: false, .. }) {
                     vm.cur_host_ret_reg = ret_reg
                     vm.cur_host_is_tail = is_tail
-                    return apply_host_call_result(mut vm, slot, ret_reg, is_tail, start_lazy_force_vm_cont(mut vm, slot, unwrapped, false, false), 0u64)
+                    return apply_host_call_result(mut vm, slot, ret_reg, is_tail, start_lazy_force_vm_cont(mut vm, slot, unwrapped, .ReturnValue), 0u64)
                 }
             }
         }
@@ -7478,7 +7496,7 @@ priv fn invoke_host_fn(
                     pairs_flat.push(pair.1)
                 }
             }
-            let hs = start_push_binding_step(mut vm, slot, true, 0u64, false, pairs_flat)
+            let hs = start_push_binding_step(mut vm, slot, .Manual, 0u64, pairs_flat)
             apply_host_call_result(mut vm, slot, ret_reg, is_tail, move hs, 0u64)
         }
         jolt.vm.fiber.HFN_POP_THREAD_BINDINGS => {
@@ -8080,7 +8098,7 @@ priv fn push_lazy_force_and_retry(mut vm: Vm, slot: u32, cur_pc: u32, lz: jolt.v
     if vm.active_fiber_count > 1u64 || !vm.lazy_in_flight.is_empty() {
         vm.cur_host_ret_reg = 0u16
         vm.cur_host_is_tail = false
-        return apply_host_call_result(mut vm, slot, 0u16, false, start_lazy_force_vm_cont(mut vm, slot, lz, false, true), 0u64)
+        return apply_host_call_result(mut vm, slot, 0u16, false, start_lazy_force_vm_cont(mut vm, slot, lz, .DiscardValue), 0u64)
     }
     let thunk = fast_lazy_thunk(vm.heap, lz)
     if thunk.is_nil() {
@@ -10256,7 +10274,7 @@ priv fn exec_inner_op(
                 pairs_flat.push(var_v)
                 pairs_flat.push(val_v)
             }
-            let hs = start_push_binding_step(mut vm, slot, false, 0u64, false, pairs_flat)
+            let hs = start_push_binding_step(mut vm, slot, .Scoped, 0u64, pairs_flat)
             apply_host_call_result(mut vm, slot, 0u16, false, move hs, jit_hot_threshold)
         }
         jolt.vm.bytecode.OP_POP_BINDINGS => {
@@ -10718,6 +10736,87 @@ priv fn pop_host_frame_and_extent(mut vm: Vm, slot: u32, eid: u64) {
     }
 }
 
+@derive(Copy)
+priv struct HostFrameOptions {
+    orig_ret_reg: u16
+    orig_is_tail: bool
+    catch_throw: bool
+    has_cleanup: bool
+    replay_safe: bool
+}
+
+priv fn push_host_cont_frame(
+    mut vm: Vm,
+    slot: u32,
+    cont_kind: u32,
+    step: u32,
+    meta0: u64,
+    meta1: u64,
+    state_regs: [jolt.vm.value.JVal],
+    opts: HostFrameOptions
+) {
+    let su = slot.to_u64()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let reg_span_u64 = 1u64 + state_regs.len()
+    let new_base: u32 = if !vm.fibers[su].frames.is_empty() {
+        let top = vm.fibers[su].frames.len() - 1
+        let cf = vm.fibers[su].frames[top]
+        (cf.base.to_u64() + frame_reg_span(vm, cf)).to_u32()
+    } else {
+        0u32
+    }
+    let nb = new_base.to_u64()
+    jolt.vm.stack.ensure_regs(mut vm.fibers[su], nb + reg_span_u64)
+    vm.fibers[su].regs[nb] = nil_v
+    for i in 0..state_regs.len() {
+        vm.fibers[su].regs[nb + 1u64 + i] = state_regs[i]
+    }
+    let eid: u64 = if opts.catch_throw || opts.has_cleanup {
+        let id = vm.next_extent_id
+        vm.next_extent_id += 1
+        id
+    } else {
+        0u64
+    }
+    let fidx = vm.fibers[su].frames.len().to_u32()
+    let ebase = vm.fibers[su].extents.len().to_u32()
+    let hidx = vm.fibers[su].host_frames.len().to_u32()
+    vm.fibers[su].host_frames.push(jolt.vm.stack.HostFrameMeta {
+        frame_idx: fidx
+        cont_kind
+        step
+        meta0
+        meta1
+        extent_id: eid
+        orig_ret_reg: opts.orig_ret_reg
+        orig_is_tail: opts.orig_is_tail
+        replay_safe: opts.replay_safe
+        resume_mode: .None
+    })
+    let hflags = jolt.vm.stack.FRAME_HOST_CONT
+        | (if !opts.replay_safe { jolt.vm.stack.FRAME_HOST_NON_MULTISHOT } else { 0u32 })
+        | (if opts.orig_is_tail { jolt.vm.stack.FRAME_TAIL_RETURN } else { 0u32 })
+    vm.fibers[su].frames.push(jolt.vm.stack.CallFrame {
+        proto_id: jolt.vm.value.NO_ID
+        closure_val: nil_v
+        pc: hidx
+        base: new_base
+        ret_reg: opts.orig_ret_reg
+        argc: reg_span_u64.to_u16()
+        extent_base: ebase
+        flags: hflags
+    })
+    if eid != 0u64 {
+        vm.fibers[su].extents.push(.Host {
+            extent_id: eid
+            frame_idx: fidx
+            catch_active: opts.catch_throw
+            has_cleanup: opts.has_cleanup
+            cleanup_entered: false
+        })
+    }
+}
+
 pub fn apply_host_call_result(
     mut vm: Vm,
     slot: u32,
@@ -10726,7 +10825,6 @@ pub fn apply_host_call_result(
     move step_res: HostStepResult,
     jit_hot_threshold: u64
 ) -> DispatchResult {
-    let su = slot.to_u64()
     let nil_v = jolt.vm.value.JVal.nil()
     match move step_res {
         .Return(val) => complete_call_with_value(mut vm, slot, orig_ret_reg, val, orig_is_tail)
@@ -10749,63 +10847,13 @@ pub fn apply_host_call_result(
             for a in args { jolt.vm.heap.push_root(mut vm.heap, a) }
             for sr in state_regs { jolt.vm.heap.push_root(mut vm.heap, sr) }
 
-            let new_base: u32 = if !vm.fibers[su].frames.is_empty() {
-                let top = vm.fibers[su].frames.len() - 1
-                let cf = vm.fibers[su].frames[top]
-                (cf.base.to_u64() + frame_reg_span(vm, cf)).to_u32()
-            } else {
-                0u32
-            }
-            let nb = new_base.to_u64()
-            jolt.vm.stack.ensure_regs(mut vm.fibers[su], nb + reg_span_u64)
-            vm.fibers[su].regs[nb] = nil_v
-            for i in 0..state_regs.len() {
-                vm.fibers[su].regs[nb + 1u64 + i] = state_regs[i]
-            }
-            let eid: u64 = if catch_throw || has_cleanup {
-                let id = vm.next_extent_id
-                vm.next_extent_id += 1
-                id
-            } else {
-                0u64
-            }
-            let fidx = vm.fibers[su].frames.len().to_u32()
-            let ebase = vm.fibers[su].extents.len().to_u32()
-            let hidx = vm.fibers[su].host_frames.len().to_u32()
-            vm.fibers[su].host_frames.push(jolt.vm.stack.HostFrameMeta {
-                frame_idx: fidx
-                cont_kind
-                step
-                meta0
-                meta1
-                extent_id: eid
+            push_host_cont_frame(mut vm, slot, cont_kind, step, meta0, meta1, state_regs, HostFrameOptions {
                 orig_ret_reg
                 orig_is_tail
+                catch_throw
+                has_cleanup
                 replay_safe
-                resume_mode: .None
             })
-            let hflags = jolt.vm.stack.FRAME_HOST_CONT
-                | (if !replay_safe { jolt.vm.stack.FRAME_HOST_NON_MULTISHOT } else { 0u32 })
-                | (if orig_is_tail { jolt.vm.stack.FRAME_TAIL_RETURN } else { 0u32 })
-            vm.fibers[su].frames.push(jolt.vm.stack.CallFrame {
-                proto_id: jolt.vm.value.NO_ID
-                closure_val: nil_v
-                pc: hidx
-                base: new_base
-                ret_reg: orig_ret_reg
-                argc: reg_span_u64.to_u16()
-                extent_base: ebase
-                flags: hflags
-            })
-            if eid != 0u64 {
-                vm.fibers[su].extents.push(.Host {
-                    extent_id: eid
-                    frame_idx: fidx
-                    catch_active: catch_throw
-                    has_cleanup
-                    cleanup_entered: false
-                })
-            }
             let dr = call_callable(mut vm, slot, callee, args, 0u16, false, jit_hot_threshold)
             jolt.vm.heap.pop_roots(mut vm.heap, rm)
             move dr
@@ -10990,6 +11038,13 @@ pub fn apply_host_resume_result(
     }
 }
 
+@derive(Copy)
+pub enum HostUnwind {
+    Propagate
+    Catch
+    CatchAndCleanup
+}
+
 pub fn push_host_cont_frame_for_park(
     mut vm: Vm,
     slot: u32,
@@ -10998,72 +11053,16 @@ pub fn push_host_cont_frame_for_park(
     meta0: u64,
     meta1: u64,
     state_regs: [jolt.vm.value.JVal],
-    catch_throw: bool,
-    has_cleanup: bool,
-    replay_safe: bool
+    unwind: HostUnwind
 ) -> jolt.vm.stack.FiberWaiter {
-    let su = slot.to_u64()
-    let nil_v = jolt.vm.value.JVal.nil()
-    let orig_ret_reg = vm.cur_host_ret_reg
-    let orig_is_tail = vm.cur_host_is_tail
-    let reg_span_u64 = 1u64 + state_regs.len()
-    let new_base: u32 = if !vm.fibers[su].frames.is_empty() {
-        let top = vm.fibers[su].frames.len() - 1
-        let cf = vm.fibers[su].frames[top]
-        (cf.base.to_u64() + frame_reg_span(vm, cf)).to_u32()
-    } else {
-        0u32
-    }
-    let nb = new_base.to_u64()
-    jolt.vm.stack.ensure_regs(mut vm.fibers[su], nb + reg_span_u64)
-    vm.fibers[su].regs[nb] = nil_v
-    for i in 0..state_regs.len() {
-        vm.fibers[su].regs[nb + 1u64 + i] = state_regs[i]
-    }
-    let eid: u64 = if catch_throw || has_cleanup {
-        let id = vm.next_extent_id
-        vm.next_extent_id += 1
-        id
-    } else {
-        0u64
-    }
-    let fidx = vm.fibers[su].frames.len().to_u32()
-    let ebase = vm.fibers[su].extents.len().to_u32()
-    let hidx = vm.fibers[su].host_frames.len().to_u32()
-    vm.fibers[su].host_frames.push(jolt.vm.stack.HostFrameMeta {
-        frame_idx: fidx
-        cont_kind
-        step
-        meta0
-        meta1
-        extent_id: eid
-        orig_ret_reg
-        orig_is_tail
-        replay_safe
-        resume_mode: .None
+    // A live waiter cannot be replayed by a multi-shot continuation.
+    push_host_cont_frame(mut vm, slot, cont_kind, step, meta0, meta1, state_regs, HostFrameOptions {
+        orig_ret_reg: vm.cur_host_ret_reg
+        orig_is_tail: vm.cur_host_is_tail
+        catch_throw: !(unwind is .Propagate)
+        has_cleanup: unwind is .CatchAndCleanup
+        replay_safe: false
     })
-    let hflags = jolt.vm.stack.FRAME_HOST_CONT
-        | (if !replay_safe { jolt.vm.stack.FRAME_HOST_NON_MULTISHOT } else { 0u32 })
-        | (if orig_is_tail { jolt.vm.stack.FRAME_TAIL_RETURN } else { 0u32 })
-    vm.fibers[su].frames.push(jolt.vm.stack.CallFrame {
-        proto_id: jolt.vm.value.NO_ID
-        closure_val: nil_v
-        pc: hidx
-        base: new_base
-        ret_reg: orig_ret_reg
-        argc: reg_span_u64.to_u16()
-        extent_base: ebase
-        flags: hflags
-    })
-    if eid != 0u64 {
-        vm.fibers[su].extents.push(.Host {
-            extent_id: eid
-            frame_idx: fidx
-            catch_active: catch_throw
-            has_cleanup
-            cleanup_entered: false
-        })
-    }
     let (fid, wg) = jolt.vm.fiber.begin_park(mut vm, slot, 0u16, jolt.vm.value.NO_ID)
     jolt.vm.fiber.set_park_tail_return(mut vm, slot, false)
     jolt.vm.stack.FiberWaiter {
@@ -11127,19 +11126,25 @@ pub fn update_top_host_frame_for_park(
     }
 }
 
+@derive(Copy)
+pub enum HostFiberKind {
+    Virtual { inherit_bindings: bool }
+    Thread { object: jolt.vm.value.JVal, is_virtual: bool, is_daemon: bool }
+}
+
 pub fn spawn_host_cont_fiber(
     mut vm: Vm,
-    convey_bindings: bool,
-    is_virtual: bool,
-    is_daemon: bool,
-    thread_obj: jolt.vm.value.JVal,
+    kind: HostFiberKind,
     cont_kind: u32,
     meta0: u64,
     meta1: u64,
     state_regs: [jolt.vm.value.JVal],
-    catch_throw: bool,
-    has_cleanup: bool
+    unwind: HostUnwind
 ) -> (u32, u64, jolt.vm.value.JVal) {
+    let (thread_obj, is_virtual, is_daemon, convey_bindings) = match kind {
+        .Virtual { inherit_bindings } => (jolt.vm.value.JVal.nil(), true, true, inherit_bindings)
+        .Thread { object, is_virtual, is_daemon } => (object, is_virtual, is_daemon, false)
+    }
     let saved = jolt.vm.heap.root_mark(vm.heap)
     jolt.vm.heap.push_root(mut vm.heap, thread_obj)
     for sr in state_regs { jolt.vm.heap.push_root(mut vm.heap, sr) }
@@ -11177,7 +11182,7 @@ pub fn spawn_host_cont_fiber(
     for sr in state_regs { regs.push(sr) }
     vm.fibers[su].regs = move regs
 
-    let eid: u64 = if catch_throw || has_cleanup {
+    let eid: u64 = if !(unwind is .Propagate) {
         let id = vm.next_extent_id
         vm.next_extent_id += 1
         id
@@ -11211,8 +11216,8 @@ pub fn spawn_host_cont_fiber(
         vm.fibers[su].extents = [.Host {
             extent_id: eid
             frame_idx: 0u32
-            catch_active: catch_throw
-            has_cleanup
+            catch_active: true
+            has_cleanup: unwind is .CatchAndCleanup
             cleanup_entered: false
         }]
     }

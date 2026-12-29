@@ -283,16 +283,12 @@ priv fn drain_foreign_ingress(
                 }
                 let (slot, _fid, _h) = jolt.vm.eval.spawn_host_cont_fiber(
                     mut vm,
-                    false,
-                    true,
-                    true,
-                    jolt.vm.value.JVal.nil(),
+                    .Virtual { inherit_bindings: false },
                     jolt.rt.core_natives.RT_CONT_FOREIGN_CALLBACK,
                     req_id,
                     0u64,
                     st,
-                    true,
-                    true
+                    .CatchAndCleanup
                 )
                 jolt.vm.heap.pop_roots(mut vm.heap, rm)
                 vm.fibers[slot.to_u64()].in_foreign_callback = true
