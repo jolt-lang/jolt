@@ -4087,6 +4087,7 @@ pub fn weak_ref_new(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util
     let pidx = jolt.rt.jvm_nio_util.peek_weak_ref_slot(store)
     let wr = jolt.rt.jvm_nio_util.alloc_jvm_obj(mut heap, jolt.rt.jvm_classes.CLS_WEAK_REFERENCE, jolt.rt.jvm_nio_util.JVM_KIND_WEAK_REF, pidx)
     let self_gen = jolt.rt.jvm_nio_util.val_gc_gen(heap, wr)
+    jolt.vm.heap.mark_obj_pinned_id(mut heap, args[0])
     let referent_gen = jolt.rt.jvm_nio_util.val_gc_gen(heap, args[0])
     let _ = jolt.rt.jvm_nio_util.alloc_weak_ref_slot(mut store, jolt.rt.jvm_nio_util.WeakRefData {
         self_val: wr, self_gen, referent: args[0], referent_gen, queue_idx, queue_gen, queue_val, enqueued: false, cleared: false
@@ -4152,6 +4153,7 @@ pub fn dispatch_cleaner_static(mut heap: jolt.vm.heap.Heap, member: str, args: [
 
 pub fn dispatch_cleaner_method(mut heap: jolt.vm.heap.Heap, mut store: jolt.rt.jvm_nio_util.JvmStore, method: str, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, str> {
     if method == "register" && args.len() == 2 {
+        jolt.vm.heap.mark_obj_pinned_id(mut heap, args[0])
         let referent_gen = jolt.rt.jvm_nio_util.val_gc_gen(heap, args[0])
         let pidx = jolt.rt.jvm_nio_util.alloc_cleanable_slot(mut store, jolt.rt.jvm_nio_util.CleanableData {
             referent: args[0], referent_gen, thunk: args[1], cleaned: false

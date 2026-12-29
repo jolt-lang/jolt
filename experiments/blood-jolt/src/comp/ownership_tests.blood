@@ -268,6 +268,55 @@ test "jolt_wave2_reg_c1_vec_aliasing_shadowed_ctors_and_const_pool" {
     jolt.vm.heap.pop_roots(mut vm.heap, rm)
 }
 
+priv fn owned_singleton(mut heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
+    let v = jolt.vm.ops.vec_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(1)])
+    let _ = jolt.vm.ops.mark_collection_owned(mut heap, v)
+    assert jolt.vm.ops.active_owned_edit_id(heap, v.as_obj_id()).is_some()
+    v
+}
+
+priv fn check_persistent_append(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) {
+    assert jolt.vm.ops.active_owned_edit_id(heap, v.as_obj_id()).is_none()
+    // A later ownership claim must not allow an observer to see the append.
+    let _ = jolt.vm.ops.mark_collection_owned(mut heap, v)
+    let .Ok(next) = jolt.vm.ops.vec_conj_owned(mut heap, v, jolt.vm.value.JVal.fixnum(2)) else {
+        assert false
+        return
+    }
+    assert jolt.vm.ops.vec_count(heap, v) == 1
+    assert jolt.vm.ops.vec_count(heap, next) == 2
+    assert v.word != next.word
+    assert jolt.vm.ops.active_owned_edit_id(heap, v.as_obj_id()).is_none()
+}
+
+test "jolt_owned_edits_preserve_identity_observed_by_weak_refs_cleaners_hashes_and_monitors" {
+    let vm = jolt.vm.eval.Vm.new()
+    let store = jolt.rt.jvm_nio_util.JvmStore.new()
+    let referent = owned_singleton(mut vm.heap)
+    let .Ok(wr) = jolt.rt.jvm_util_conc.weak_ref_new(mut vm.heap, mut store, [referent]) else {
+        assert false
+        return
+    }
+    check_persistent_append(mut vm.heap, referent)
+    let .Some((_, _, idx)) = jolt.rt.jvm_nio_util.get_jvm_obj(vm.heap, wr) else { assert false; return }
+    let .Ok(observed) = jolt.rt.jvm_util_conc.dispatch_weak_ref_method(vm.heap, mut store, idx, "get", []) else { assert false; return }
+    assert observed == referent && jolt.vm.ops.vec_count(vm.heap, observed) == 1
+
+    let watched = owned_singleton(mut vm.heap)
+    assert jolt.rt.jvm_util_conc.dispatch_cleaner_method(mut vm.heap, mut store, "register", [watched, jolt.vm.value.JVal.nil()]).is_ok()
+    check_persistent_append(mut vm.heap, watched)
+
+    let hashed = owned_singleton(mut vm.heap)
+    let _ = jolt.rt.jvm_lang_math.identity_hash_code_in_heap(mut vm.heap, hashed)
+    check_persistent_append(mut vm.heap, hashed)
+
+    let (slot, _, _) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    let key = owned_singleton(mut vm.heap)
+    assert jolt.vm.fiber.monitor_enter_fiber(mut vm, slot, key, 0u16, false).ok() == .Some(true)
+    check_persistent_append(mut vm.heap, key)
+    assert jolt.vm.fiber.monitor_exit_fiber(mut vm, slot, key).is_ok()
+}
+
 test "jolt_wave2_reg_c2_anonymous_chain_revoke_and_root_check" {
     let vm = jolt.vm.eval.Vm.new()
     let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()

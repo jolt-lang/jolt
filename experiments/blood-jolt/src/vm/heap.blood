@@ -777,6 +777,8 @@ pub fn mark_obj_shared(mut heap: Heap, oid: u32) {
     }
 }
 
+// Once an observer can recognize this object, persistent edits must allocate
+// a new wrapper. The pin affects edit ownership only. GC still traces roots.
 pub fn mark_obj_pinned_id(mut heap: Heap, v: jolt.vm.value.JVal) {
     if !v.is_obj() { return }
     let oid = v.as_obj_id()

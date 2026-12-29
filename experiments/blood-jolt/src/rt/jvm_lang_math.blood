@@ -1599,6 +1599,7 @@ pub fn identity_hash_code(v: jolt.vm.value.JVal) -> i32 {
 pub fn identity_hash_code_in_heap(mut heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> i32 {
     if v.is_nil() { return 0i32 }
     if v.is_obj() {
+        jolt.vm.heap.mark_obj_pinned_id(mut heap, v)
         let oid = v.as_obj_id()
         if !heap.canonical_hashes.is_empty() {
             let gk = jolt.vm.heap.obj_gen_key(heap, oid)

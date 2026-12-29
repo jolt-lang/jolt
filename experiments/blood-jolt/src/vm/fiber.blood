@@ -832,6 +832,7 @@ pub fn monitor_enter_fiber(
     if obj.is_nil() {
         return .Err("NullPointerException: cannot enter monitor on nil")
     }
+    jolt.vm.heap.mark_obj_pinned_id(mut vm.heap, obj)
     let su = slot.to_u64()
     let fid = vm.fibers[su].id
     let key = obj.word
