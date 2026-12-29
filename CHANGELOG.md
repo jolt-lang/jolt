@@ -243,6 +243,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or a multimethod. Calling the method threw ClassCastException.
 - `:line` and `:column` metadata counts a lone carriage return as a line end, as
   `LineNumberingPushbackReader` does.
+- `LocalDate/now`, `LocalTime/now`, `LocalDateTime/now`, `Year/now`, `YearMonth/now` and
+  `MonthDay/now` answer in the default time zone. They answered in UTC. jolt-lang/time
+  replaced only the first three, so the others ignored the zone of a `Clock` too.
 - `proxy-super` works in a proxy of `APersistentVector`, `APersistentSet` or an
   abstract class such as `java.util.AbstractList`, and reaches `java.lang.Object`'s
   methods in one of interfaces alone. It threw IllegalArgumentException.
