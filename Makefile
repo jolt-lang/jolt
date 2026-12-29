@@ -127,7 +127,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer typeconstraint inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
   deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
-  apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
+  apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource faultcontext termopen dirtycard inspectorsexpr rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
   traceemit tracecompilecost vfaslceiling protohost sbiter \
   shakesmoke smoke sortedcoll staticnativesmoke stateimage test testbin transient unit unitcontext zlibregistersmoke zlibnativesmoke noexecsmoke \
   threadsafety maskedacquire ioerrno values wp ci
@@ -188,7 +188,7 @@ CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaud
   smoke tracesmoke errorreport errorkinds buildsmoke embeddedresources reprobuildsmoke emitcachesmoke profilebuildsmoke buildlibsmoke staticnativesmoke zlibregistersmoke sci scifunctional cts loaderconf loadercache ffi ffidupsym ffiloadfail continuations stdlibfasl lazyunits zlibunit depsnounzip zlibnativesmoke zipmemory noexecsmoke \
   transient sortedcoll rrbprop rrbscaling stateimage infer typeconstraint inferscaling wp devirt fieldread numwp fieldnum fieldjoin contagion \
   hasheq narrowhash stringloops opfacts instancemiss constinline \
-  protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
+  protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext termopen dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
   inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure collecthurry buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
@@ -1869,6 +1869,12 @@ loopsource:
 # in a child process. Skips on a stock Chez unless JOLT_REQUIRE_LOCKFREE_CHEZ=1 (CI).
 faultcontext:
 	@sh test/chez/fault-context-test.sh
+
+# The kernel can claim a terminal, which the REPL's line editor needs. A Chez
+# built --disable-curses can't. Strict on macOS; elsewhere it skips on such a
+# kernel unless JOLT_REQUIRE_CURSES=1.
+termopen:
+	@sh test/chez/term-open-test.sh
 
 # A dirty card of old weak pairs or ephemerons records the youngest generation
 # its cars reach after a collection (chez-patches/0017; #2266). Stock Chez

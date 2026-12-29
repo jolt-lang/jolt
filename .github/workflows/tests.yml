@@ -404,6 +404,8 @@ jobs:
         env:
           JOLT_REQUIRE_LOCKFREE_CHEZ: "1"
         run: make faultcontext
+      - name: The REPL's terminal (termopen)
+        run: make termopen
       # The exit asks Mach whether each thread sleeps (stub/jolt_exe.h).
       - name: How a process ends (exitteardown)
         run: make exitteardown

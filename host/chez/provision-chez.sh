@@ -27,9 +27,10 @@
 #   CC       C compiler to build with (default: $CC, else cc)
 #   --hash   print the patch-set hash the prefix is keyed on
 #
-# The prefix is keyed on the patches: it holds jolt-patches-<hash>, and a
-# prefix without the current one (an unpatched Chez from before this script,
-# or one built with an older patch set) is rebuilt from a fresh extract.
+# The prefix is keyed on the patches and on kernel_config below: it holds
+# jolt-patches-<hash>, and a prefix without the current one (an unpatched Chez
+# from before this script, or one built with an older patch set or configured
+# differently) is rebuilt from a fresh extract.
 #
 # The download and extract are cached in the prefix's parent, matching makes'
 # layout: <parent>/cache/csv<version>.tar.gz, <parent>/tmp/csv<version>.
@@ -37,8 +38,12 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
+# Part of the hash: change it when the configure flags below change what the
+# kernel can do, so that a prefix built with the old ones is rebuilt.
+kernel_config=curses
 patches_hash() {
-  cat "$here"/chez-patches/*.patch | cksum | awk '{print $1 "-" $2}'
+  { cat "$here"/chez-patches/*.patch; echo "$kernel_config"; } |
+    cksum | awk '{print $1 "-" $2}'
 }
 
 if [ "${1-}" = --hash ]; then
@@ -102,6 +107,24 @@ if [ ! -f "$src/Makefile" ] || [ ! -f "$src_stamp" ]; then
   : > "$src_stamp"
 fi
 
+# The terminal under `jolt repl`'s line editor is Chez's expression editor, which
+# needs curses; a kernel without it still builds and runs, and the REPL falls back
+# to its plain reader. So curses goes in wherever this compiler can build against
+# it, which takes the development headers on Linux.
+curses=--disable-curses
+probe=$tmp/curses-probe.$$
+trap 'rm -f "$probe" "$probe.c"' EXIT
+cat > "$probe.c" <<'EOF'
+#include <curses.h>
+#include <term.h>
+int main(void) { int e; return setupterm((char *)0, 1, &e) == ERR || !cursor_up; }
+EOF
+if "$cc" -o "$probe" "$probe.c" -lncurses >/dev/null 2>&1; then
+  curses=
+else
+  echo "provision-chez: $cc cannot build against ncurses, so jolt repl will have no line editor"
+fi
+
 jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 
 echo "provision-chez: building Chez Scheme $version with $cc"
@@ -117,7 +140,7 @@ echo "provision-chez: building Chez Scheme $version with $cc"
   ./configure \
     --installprefix="$prefix" \
     --disable-x11 \
-    --disable-curses \
+    $curses \
     --threads \
     CFLAGS+=-fPIC \
     CC="$cc" \
