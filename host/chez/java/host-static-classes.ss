@@ -4503,6 +4503,7 @@
                            => (lambda (c) (jch-isa? c "java.io.BufferedReader")))
                           ((not (reader-jhost? val)) #f)
                           ((pushback-reader-tag? (jhost-tag val)) #f)
+                          ((string=? (jhost-tag val) "piped-reader") #f)
                           ((string=? (jhost-tag val) "string-reader") (string-reader-buffered? val))
                           (else #t)))
                    (else 'none))))
