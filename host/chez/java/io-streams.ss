@@ -465,6 +465,8 @@
                                  (set-port-input-size! (in-stream-port self) 0)))
                            (p (pipe-close-read! p))
                            (sq (sq))
+                           ;; ByteArrayInputStream.close does nothing: it reads on
+                           ((equal? (stream-class self) "java.io.ByteArrayInputStream"))
                            (else (close-port (in-stream-port self)))))
                    jolt-nil))
    (cons "connect" (lambda (self other) (pipe-connect-method self other)))

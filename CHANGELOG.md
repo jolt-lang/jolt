@@ -279,6 +279,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `toByteArray`, `writeTo` and `reset` on such a stream did the same and are now
   the JVM's "No matching ..." errors, and so are `connect` on a stream that is no pipe
   and `writeBytes` on one that has none.
+- Closing a `ByteArrayInputStream` does nothing, as on the JVM. A read after it threw
+  `Stream closed`.
 - `ByteArrayOutputStream`'s `toString(int hibyte)` answers the text, and a nil charset or
   a negative initial size is refused.
 - A `PipedInputStream` can be made with a size, `(PipedInputStream. 1024)` or
