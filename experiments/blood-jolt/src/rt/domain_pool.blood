@@ -829,7 +829,7 @@ priv fn wait_shared_future(
             let dt_ms = (now0 - last_tick_ns) / 1_000_000u64
             if dt_ms > 0u64 {
                 last_tick_ns += dt_ms * 1_000_000u64
-                let _ = jolt.vm.fiber.fire_due_timers(mut vm, vm.clock_ms + dt_ms)
+                jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, dt_ms)
             }
         }
         // C15: Cooperatively step runnable sibling fibers on this domain instead of deadlocking them!
@@ -944,7 +944,7 @@ priv fn wait_shared_promise(
             let dt_ms = (now0 - last_tick_ns) / 1_000_000u64
             if dt_ms > 0u64 {
                 last_tick_ns += dt_ms * 1_000_000u64
-                let _ = jolt.vm.fiber.fire_due_timers(mut vm, vm.clock_ms + dt_ms)
+                jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, dt_ms)
             }
         }
         // C15: Cooperatively step runnable sibling fibers on this domain!
@@ -1777,7 +1777,7 @@ priv fn try_intercept_multicore_host_inner(
                 let dt_ms = (now_t - last_tick_ns) / 1_000_000u64
                 if dt_ms > 0u64 {
                     last_tick_ns += dt_ms * 1_000_000u64
-                    let _ = jolt.vm.fiber.fire_due_timers(mut vm, vm.clock_ms + dt_ms)
+                    jolt.vm.fiber.advance_clock_and_wake_deadlines(mut vm, dt_ms)
                 }
             }
             // C15: Cooperatively step runnable sibling fibers so a sibling holding this monitor can release it!

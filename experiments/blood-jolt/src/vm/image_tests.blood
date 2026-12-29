@@ -344,7 +344,7 @@ test "jolt_vm_image_full_round_trip_populated_vm" {
         cached_val: jolt.vm.value.JVal.fixnum(42)
     }
     let cd_ic = jolt.vm.bytecode.add_call_direct_ic(mut vm.ics, cfg_var)
-    vm.ics.call_direct[cd_ic.to_u64()] = jolt.vm.bytecode.CallDirectIC {
+    vm.ics.call_direct[cd_ic] = jolt.vm.bytecode.CallDirectIC {
         var_id: cfg_var
         root_version: 77
         callee: closure_v

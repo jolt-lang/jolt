@@ -2151,72 +2151,6 @@ pub fn shared_future_cancel(w: SharedWorld, cell_id: u64) -> bool {
     ok
 }
 
-// These explicit cell APIs are for unregistered futures. Managed handles
-// (including queued cancellations) are reclaimed only by tracing at quiescence.
-priv fn has_future_handle(st: SharedImmState, cid: u64) -> bool {
-    for entry in st.objs {
-        if entry.kind is .FutureRef { cell_id } && cell_id == cid { return true }
-    }
-    false
-}
-
-pub fn shared_future_try_reclaim(w: SharedWorld, cell_id: u64) -> bool {
-    w.imm.with_mutex { mut st =>
-        if has_future_handle(st, cell_id) { return false }
-        let can_reclaim = if st.futures.get_view(cell_id) is .Some(f) {
-            f.done || f.cancelled
-        } else {
-            false
-        }
-        if can_reclaim {
-            let _ = st.futures.remove(cell_id)
-            st.reclaimed_futures += 1u64
-            true
-        } else {
-            false
-        }
-    }
-}
-
-// H10: Bulk-reclaim all completed/cancelled future cells and idle unlocked monitors so
-// repeated pmap/future batches keep SharedImmState bounded.
-pub fn shared_gc_reclaim_completed(w: SharedWorld) -> u64 {
-    w.imm.with_mutex { mut st =>
-        let done_ids: Vec<u64> = []
-        let fks = st.futures.keys_view()
-        for cid in fks {
-            if st.futures.get_view(cid) is .Some(f) {
-                if (f.done || f.cancelled) && !has_future_handle(st, cid) {
-                    done_ids.push(cid)
-                }
-            }
-        }
-        let reclaimed: u64 = 0u64
-        for cid in done_ids {
-            if st.futures.remove(cid) is .Some(_) {
-                st.reclaimed_futures += 1u64
-                reclaimed += 1u64
-            }
-        }
-        // Also reclaim idle (unlocked) monitor entries.
-        let idle_mons: Vec<u64> = []
-        let mks = st.monitors.keys_view()
-        for mk in mks {
-            if st.monitors.get_view(mk) is .Some(m) {
-                if m.owner_tid == 0u64 && m.hold_count == 0u32 {
-                    idle_mons.push(mk)
-                }
-            }
-        }
-        for mk in idle_mons {
-            if st.monitors.remove(mk) is .Some(_) {
-                reclaimed += 1u64
-            }
-        }
-        reclaimed
-    }
-}
-
 // C10: Shared Delay state accessors (for cross-domain delay memoization).
 priv fn shared_lazy_thunk(mut heap: jolt.vm.heap.Heap, oid: u32) -> jolt.vm.value.JVal {
     jolt.vm.heap.alloc_obj(mut heap, .Closure {
@@ -2283,12 +2217,6 @@ pub fn shared_delay_complete(w: SharedWorld, cell_id: u64, is_err: bool, val_or_
         w.wait_notify.with { wf => wf.notify_all() }
     }
     completed
-}
-
-pub fn shared_world_reclaim_stats(w: SharedWorld) -> (u64, u64, u64) {
-    w.imm.with_mutex { st =>
-        (st.futures.len(), st.reclaimed_futures, st.large_str_dedup.len())
-    }
 }
 
 // ============================================================================
@@ -3602,7 +3530,7 @@ pub fn sync_worker_vm_code(mut vm: jolt.vm.eval.Vm, w: SharedWorld, mut synced_e
         vm.ics.get_var.push(jolt.vm.bytecode.GetVarIC { var_id: vid, root_version: 0u64, cached_val: jolt.vm.value.JVal.unbound() })
     }
     for vid in ic_cd_d {
-        vm.ics.call_direct.push(jolt.vm.bytecode.CallDirectIC { var_id: vid, root_version: 0u64, callee: jolt.vm.value.JVal.unbound() })
+        let _ = jolt.vm.bytecode.add_call_direct_ic(mut vm.ics, vid)
     }
     for kw_sp in move ic_kw_d {
         let local_kwid = jolt.vm.intern.intern_keyword(mut vm.heap.intern.keywords, kw_sp.0, kw_sp.1)
@@ -3945,12 +3873,6 @@ pub fn shared_cell_box_deref(w: SharedWorld, cell_id: u64) -> Option<SharedVal> 
 pub fn shared_cell_box_set(w: SharedWorld, cell_id: u64, new_val: SharedVal) {
     w.imm.with_mutex { mut st =>
         st.cells.insert(cell_id, SharedCellBox { val: new_val })
-    }
-}
-
-pub fn shared_world_stats(w: SharedWorld) -> (u64, u64, u64) {
-    w.imm.with_mutex { st =>
-        (st.exported_objs_total, st.large_slabs_shared, st.objs.len())
     }
 }
 

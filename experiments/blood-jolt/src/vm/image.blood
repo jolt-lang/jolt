@@ -4356,8 +4356,3 @@ priv fn thaw_vm_inner(
 pub fn thaw_vm(bytes: [u8], expected_fingerprint: u64, host_lookup: Map<str, u32>) -> Result<jolt.vm.eval.Vm, str> {
     thaw_vm_inner(bytes, expected_fingerprint, host_lookup, false)
 }
-
-pub fn thaw_vm_default(bytes: [u8], expected_fingerprint: u64) -> Result<jolt.vm.eval.Vm, str> {
-    let fresh = jolt.vm.eval.Vm.new()
-    thaw_vm_inner(bytes, expected_fingerprint, fresh.host_fn_by_name, true)
-}

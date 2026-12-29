@@ -63,10 +63,6 @@ pub fn arena_enter_id(mut heap: jolt.vm.heap.Heap, owner_fiber_id: u64) -> u64 {
     arena_id
 }
 
-pub fn arena_enter(mut heap: jolt.vm.heap.Heap, owner_fiber_id: u64) {
-    let _ = arena_enter_id(mut heap, owner_fiber_id)
-}
-
 pub fn arena_commit_all(mut heap: jolt.vm.heap.Heap) {
     if heap.arena_depth == 0u32 {
         return

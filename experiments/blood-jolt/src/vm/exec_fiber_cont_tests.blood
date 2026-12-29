@@ -1491,7 +1491,7 @@ test "jolt_vm_gc_keeps_only_valid_inline_cache_roots" {
     jolt.vm.var_ns.set_var_root(mut vm.env, vid, nil_v)
     let pid = jolt.vm.var_ns.define_protocol(mut vm.env, mut vm.heap, "test", "Cache", ["run"])
     let g = jolt.vm.bytecode.add_get_var_ic(mut vm.ics, vid).to_u64()
-    let c = jolt.vm.bytecode.add_call_direct_ic(mut vm.ics, vid).to_u64()
+    let c = jolt.vm.bytecode.add_call_direct_ic(mut vm.ics, vid)
     let p = jolt.vm.bytecode.add_protocol_call_ic(mut vm.ics, pid).to_u64()
     let cached = jolt.vm.heap.alloc_string(mut vm.heap, "only-in-cache")
     let callee = jolt.vm.heap.alloc_obj(mut vm.heap, .Volatile { val: nil_v })

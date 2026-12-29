@@ -1380,7 +1380,7 @@ test "jolt_vm_closure_capture_layout_promotion_and_collection" {
     let heap = jolt.vm.heap.Heap.new()
     let nil = jolt.vm.value.JVal.nil()
     for n in 0..7u64 {
-        jolt.vm.arena.arena_enter(mut heap, 1)
+        let _ = jolt.vm.arena.arena_enter_id(mut heap, 1)
         let _ = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: nil })
         let env = jolt.vm.heap.Captures.with_capacity(n)
         for i in 0..n {

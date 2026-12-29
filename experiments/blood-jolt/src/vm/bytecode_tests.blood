@@ -1,0 +1,26 @@
+namespace jolt.vm.bytecode
+
+// Construct hand-assembled instructions whose inline cache slots must fit in one byte.
+
+pub fn add_get_var_ic(mut ic: IcTable, var_id: u32) -> u8 {
+    assert ic.get_var.len() <= 255
+    add_get_var_ic_u16(mut ic, var_id).to_u8()
+}
+
+pub fn add_get_field_ic_named(mut ic: IcTable, field_name_id: u32) -> u8 {
+    assert ic.get_field.len() <= 255
+    add_get_field_ic_named_u16(mut ic, field_name_id).to_u8()
+}
+
+pub fn add_get_field_ic(mut ic: IcTable) -> u8 {
+    add_get_field_ic_named(mut ic, jolt.vm.value.NO_ID)
+}
+
+pub fn add_protocol_call_method_ic(mut ic: IcTable, proto_id: u32, method_idx: u16) -> u8 {
+    assert ic.protocol_call.len() <= 255
+    add_protocol_call_method_ic_u16(mut ic, proto_id, method_idx).to_u8()
+}
+
+pub fn add_protocol_call_ic(mut ic: IcTable, proto_id: u32) -> u8 {
+    add_protocol_call_method_ic(mut ic, proto_id, 0u16)
+}

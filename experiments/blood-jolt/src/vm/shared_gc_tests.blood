@@ -1,0 +1,81 @@
+namespace jolt.vm.shared_world
+
+// Inspect shared counters and reclaim unregistered cells in controlled tests.
+
+// These explicit cell APIs are for unregistered futures. Managed handles
+// (including queued cancellations) are reclaimed only by tracing at quiescence.
+priv fn has_future_handle(st: SharedImmState, cid: u64) -> bool {
+    for entry in st.objs {
+        if entry.kind is .FutureRef { cell_id } && cell_id == cid { return true }
+    }
+    false
+}
+
+pub fn shared_future_try_reclaim(w: SharedWorld, cell_id: u64) -> bool {
+    w.imm.with_mutex { mut st =>
+        if has_future_handle(st, cell_id) { return false }
+        let can_reclaim = if st.futures.get_view(cell_id) is .Some(f) {
+            f.done || f.cancelled
+        } else {
+            false
+        }
+        if can_reclaim {
+            let _ = st.futures.remove(cell_id)
+            st.reclaimed_futures += 1u64
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// H10: Bulk-reclaim all completed/cancelled future cells and idle unlocked monitors so
+// repeated pmap/future batches keep SharedImmState bounded.
+pub fn shared_gc_reclaim_completed(w: SharedWorld) -> u64 {
+    w.imm.with_mutex { mut st =>
+        let done_ids: Vec<u64> = []
+        let fks = st.futures.keys_view()
+        for cid in fks {
+            if st.futures.get_view(cid) is .Some(f) {
+                if (f.done || f.cancelled) && !has_future_handle(st, cid) {
+                    done_ids.push(cid)
+                }
+            }
+        }
+        let reclaimed: u64 = 0u64
+        for cid in done_ids {
+            if st.futures.remove(cid) is .Some(_) {
+                st.reclaimed_futures += 1u64
+                reclaimed += 1u64
+            }
+        }
+        // Also reclaim idle (unlocked) monitor entries.
+        let idle_mons: Vec<u64> = []
+        let mks = st.monitors.keys_view()
+        for mk in mks {
+            if st.monitors.get_view(mk) is .Some(m) {
+                if m.owner_tid == 0u64 && m.hold_count == 0u32 {
+                    idle_mons.push(mk)
+                }
+            }
+        }
+        for mk in idle_mons {
+            if st.monitors.remove(mk) is .Some(_) {
+                reclaimed += 1u64
+            }
+        }
+        reclaimed
+    }
+}
+
+pub fn shared_world_reclaim_stats(w: SharedWorld) -> (u64, u64, u64) {
+    w.imm.with_mutex { st =>
+        (st.futures.len(), st.reclaimed_futures, st.large_str_dedup.len())
+    }
+}
+
+pub fn shared_world_stats(w: SharedWorld) -> (u64, u64, u64) {
+    w.imm.with_mutex { st =>
+        (st.exported_objs_total, st.large_slabs_shared, st.objs.len())
+    }
+}

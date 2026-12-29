@@ -1,0 +1,48 @@
+namespace jolt.vm.gc
+
+// Collect isolated heaps without VM roots, fiber stacks or JVM store callbacks.
+
+priv fn drain_worklists(mut gc: GcState, heap: jolt.vm.heap.Heap) {
+    while !gc.obj_worklist.is_empty()
+        || !gc.vec_node_worklist.is_empty()
+        || !gc.hamt_node_worklist.is_empty()
+        || !gc.btree_node_worklist.is_empty()
+    {
+        while !gc.obj_worklist.is_empty() {
+            let last = gc.obj_worklist.len() - 1
+            let oid = gc.obj_worklist[last]
+            gc.obj_worklist.truncate(last)
+            trace_heap_obj(mut gc, heap, oid)
+        }
+        drain_trie_worklists(mut gc, heap)
+    }
+}
+
+pub fn sweep_heap(mut heap: jolt.vm.heap.Heap) -> GcStats {
+    let empty_dead = SweepDeadList.new()
+    sweep_heap_with_dead(mut heap, mut empty_dead, false)
+}
+
+pub fn collect_with_roots(mut heap: jolt.vm.heap.Heap, external_roots: [jolt.vm.value.JVal]) -> GcStats {
+    let gc = GcState.new()
+    begin_mark(mut gc, mut heap)
+    mark_value(mut gc, heap, heap.empty_vec_val)
+    mark_value(mut gc, heap, heap.empty_map_val)
+    mark_value(mut gc, heap, heap.empty_set_val)
+    mark_value(mut gc, heap, heap.empty_list_val)
+
+    let hi: u64 = 0
+    while hi < heap.host_roots.len() {
+        let rv = heap.host_roots[hi]
+        mark_value(mut gc, heap, rv)
+        hi += 1
+    }
+
+    for rv in external_roots {
+        mark_value(mut gc, heap, rv)
+    }
+
+    drain_worklists(mut gc, heap)
+    finish_mark(mut gc, mut heap)
+    sweep_heap(mut heap)
+}

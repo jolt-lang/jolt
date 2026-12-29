@@ -753,21 +753,7 @@ pub fn live_fibers_vec(mut vm: jolt.vm.eval.Vm) -> jolt.vm.value.JVal {
 
 pub fn advance_clock_and_wake_deadlines(mut vm: jolt.vm.eval.Vm, delta_ms: u64) {
     let now = saturating_deadline_ms(vm.clock_ms, delta_ms)
-    vm.clock_ms = now
     let _ = fire_due_timers(mut vm, now)
-    for i in 0..vm.fibers.len() {
-        if vm.fibers[i].alive
-            && (vm.fibers[i].state is .Parked)
-            && vm.fibers[i].has_deadline
-            && now >= vm.fibers[i].park_deadline_ms
-        {
-            let fid = vm.fibers[i].id
-            let wg = vm.fibers[i].wait_gen
-            let tval = vm.fibers[i].park_timeout_val
-            let reg = vm.fibers[i].park_result_reg
-            let _ = wake_fiber(mut vm, i.to_u32(), fid, wg, tval, reg)
-        }
-    }
 }
 
 pub fn safepoint_poll(mut vm: jolt.vm.eval.Vm) {

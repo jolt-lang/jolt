@@ -373,7 +373,7 @@ test "jolt_wave3_arena_astra_c7_preemption_h7_str_aba_m2_bytes" {
     let vm2 = jolt.vm.eval.Vm.new()
     let rt2 = jolt.rt.core_natives.RuntimeHost.new_capturing()
     assert vm2.heap.arena_gen_floor == 0u32
-    jolt.vm.arena.arena_enter(mut vm2.heap, 1u64)
+    let _ = jolt.vm.arena.arena_enter_id(mut vm2.heap, 1u64)
     let s1 = jolt.vm.heap.alloc_string(mut vm2.heap, "discarded-first-arena-str")
     let s1_id = s1.as_string_id()
     let s1_gen = jolt.rt.jvm_nio_util.val_gc_gen(vm2.heap, s1)
@@ -402,7 +402,7 @@ test "jolt_wave3_arena_astra_c7_preemption_h7_str_aba_m2_bytes" {
     // M2: separate object/string byte accounting + 32 MB arena byte soft cap in `should_gc`!
     let obj_b0 = vm2.heap.alloc_bytes_since_gc
     let str_b0 = vm2.heap.intern.strings.alloc_bytes_since_gc
-    jolt.vm.arena.arena_enter(mut vm2.heap, 1u64)
+    let _ = jolt.vm.arena.arena_enter_id(mut vm2.heap, 1u64)
     for _ in 0..20 {
         let _ = jolt.vm.heap.alloc_string(mut vm2.heap, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
     }
@@ -413,7 +413,7 @@ test "jolt_wave3_arena_astra_c7_preemption_h7_str_aba_m2_bytes" {
     assert vm2.heap.intern.strings.alloc_bytes_since_gc == str_b0
 
     // Verify ARENA_GC_SOFT_CAP_BYTES (32 MB) lifts GC suppression even with few objects!
-    jolt.vm.arena.arena_enter(mut vm2.heap, 1u64)
+    let _ = jolt.vm.arena.arena_enter_id(mut vm2.heap, 1u64)
     vm2.heap.next_gc_threshold = 1u64
     assert !jolt.vm.heap.should_gc(vm2.heap)
     vm2.heap.intern.strings.alloc_bytes_since_gc += jolt.vm.heap.ARENA_GC_SOFT_CAP_BYTES

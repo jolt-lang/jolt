@@ -91,7 +91,7 @@ priv fn run_jit_proto_once(
     vm.fibers[su].state = .Ready
     jolt.vm.fiber.enqueue_ready(mut vm, slot)
     if enter_arena {
-        jolt.vm.arena.arena_enter(mut vm.heap, fid)
+        let _ = jolt.vm.arena.arena_enter_id(mut vm.heap, fid)
     }
     jolt.jit.runtime.jit_run_scheduler_with_gc(mut engine, mut vm) { mut _vmg, _is_gc, _hid, _hargs =>
         .Ok(jolt.vm.value.JVal.nil())
