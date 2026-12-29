@@ -151,6 +151,17 @@
   (when first-bad (printf "  first unsound: ~a\n" first-bad))
   (ok (format "~a boundary sequences: the guard is sound on all" n) (= bad 0)))
 
+;; The guard clears ASCII four and sixteen bytes at a step, so one byte that is not
+;; ASCII has to be seen at every offset of a run longer than two steps.
+(let ((bad 0))
+  (do ((n 1 (+ n 1))) ((> n 40))
+    (unless (%utf8-java-plain? (make-bytevector n 97)) (set! bad (+ bad 1)))
+    (do ((i 0 (+ i 1))) ((= i n))
+      (let ((b (make-bytevector n 97)))
+        (bytevector-u8-set! b i #x80)
+        (when (%utf8-java-plain? b) (set! bad (+ bad 1))))))
+  (ok "the guard sees a stray byte at every offset of an ASCII run" (= bad 0)))
+
 ;; The slow decoder is the definition, so where the guard says yes the two must
 ;; be the same answer and not merely both plausible.
 (let ((bad 0))
@@ -368,6 +379,28 @@
 
 ;; and the empty source, which must be eof and not a hang
 (ok "an empty source reads as the empty string" (string=? (drain (bytevector) 4 4) ""))
+
+;; --- the seams that used to decode on their own ------------------------------
+;; The INHERIT pump (process.ss) copies a child's pipe to jolt's textual stdio. It
+;; decoded each chunk by itself, so a character the pipe split came out as U+FFFDs.
+(load "host/chez/java/process.ss")
+(let ((bytes (string->utf8 "h\xE9;llo \x20AC; \x1F389; done")))
+  (for-each
+   (lambda (drip)
+     (let-values (((out text) (open-string-output-port)))
+       (proc-latch-wait (proc-pump (dripping-port bytes drip) out #f))
+       (ok (format "the INHERIT pump keeps characters whole, ~a bytes at a time" drip)
+           (string=? (text) (utf8-bytes->string bytes)))))
+   '(1 2 3 5 64)))
+
+;; An embedded resource reads as the file it was built from does.
+(let ((r (make-embedded-res "bom.txt" (bv 239 187 191 97 192 175)))
+      (want '(65279 97 65533 65533)))
+  (ok "slurp of an embedded resource" (equal? (cps (jolt-slurp r)) want))
+  (ok "a reader over an embedded resource"
+      (equal? (cps (drain-reader (jolt-io-reader r))) want)))
+(ok "a percent-escaped BOM in a resource name is kept"
+    (equal? (cps (embedded-percent-decode "%EF%BB%BFa")) '(65279 97)))
 
 (printf "utf8-decode: ~a/~a passed\n" (- total fails) total)
 (exit (if (= fails 0) 0 1))

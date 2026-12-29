@@ -131,6 +131,22 @@
     (check-eq "read-bytes answers U+FFFD for what is not UTF-8"
               (ffi/read-bytes buf 5) "\uFFFD\uFFFD(\u0000\uFFFD"))
 
+  ;; Foreign text decodes as (String. bytes "UTF-8") does, at every way in. A
+  ;; leading BOM used to be dropped, and an overlong sequence collapsed to one
+  ;; U+FFFD where the JVM answers one per byte.
+  (doseq [[what octets want] [["a leading BOM" [-17 -69 -65 65] "\uFEFFA"]
+                              ["a BOM alone" [-17 -69 -65] "\uFEFF"]
+                              ["an overlong sequence" [65 -32 -128 -81 66] "A\uFFFD\uFFFD\uFFFDB"]
+                              ["a sequence cut short" [65 -30 -126] "A\uFFFD"]
+                              ["no octets" [] ""]]]
+    (let [bs (byte-array octets)
+          n (count octets)]
+      (ffi/write-array buf (byte-array (conj octets 0)))
+      (check-eq (str "String. of " what) (String. bs "UTF-8") want)
+      (check-eq (str "read-bytes of " what) (ffi/read-bytes buf n) want)
+      (check-eq (str "ptr->string of " what) (ffi/ptr->string buf) want)
+      (check-eq (str "ptr->string under a limit, of " what) (ffi/ptr->string buf (inc n)) want)))
+
   (ffi/free buf))
 
 ;; --- string->ptr of a byte-array ---------------------------------------------

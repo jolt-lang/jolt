@@ -88,9 +88,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PersistentArrayMap/createWithCheck` 7 on a 40-key map.
 - `jolt script` reads a deftype's fields and calls protocol methods through the same
   site caches as `jolt run`. Parsers run 18 to 30% faster there.
-- `jolt.ffi/read-bytes` reads a short string about twice as fast: 9 bytes take 35
-  ns instead of 72. Its docstring now says that bytes which aren't valid UTF-8
-  come back as U+FFFD, as they always have, where it promised latin1.
+- `jolt.ffi/read-bytes` reads a short string 25 to 55% faster: 9 bytes take 75 ns
+  instead of 134. Its docstring now says that bytes which aren't valid UTF-8 come
+  back as U+FFFD, as they always have, where it promised latin1.
+- Checking that bytes are plain UTF-8, which `String.` and every reader do before
+  decoding, takes about a quarter of the time on ASCII.
 - Loading a namespace that is not in the AOT cache is faster: malli by 8%,
   instaparse by 2%. Code compiled as it loads takes one inlining pass rather than
   two, which made no difference to how fast it runs
@@ -109,6 +111,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `io/copy` and `Files/copy` with a stream that waits on a channel failed with "not
   permitted on closed port". Reading zip entries, starting processes with redirects and
   file attributes had the same fault.
+- **Text from C keeps a leading byte order mark.** `jolt.ffi/read-bytes`,
+  `ptr->string`, a `:string` result and a callback's `:string` argument dropped it.
+  They now decode as `(String. bytes)` does, which also gives the JVM's number of
+  U+FFFDs for invalid bytes. `slurp` and `io/reader` on a resource embedded in a
+  built binary, `%EF%BB%BF` in a `jar:` URL and `Files/readSymbolicLink` had the
+  same fault.
+- On a system without `posix_spawn`, a child process with inherited output could print
+  U+FFFD in place of a character that arrived in two reads.
 - An indexed `nth` in a loop, or on a vector destructured by position, compiled its
   inline vector read twice, the second time where it could never succeed. Code with
   many such reads compiles faster (`malli.impl.util/-every-pred`: about half the time).

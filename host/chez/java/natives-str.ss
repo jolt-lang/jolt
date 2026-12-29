@@ -789,30 +789,41 @@
 ;; utf8-bytes->string is therefore Chez's decoder behind a GUARD. Well-formed
 ;; input with no leading BOM is exactly the case where the two cannot disagree,
 ;; so it goes to utf8->string; anything else is re-decoded by the hand-written
-;; Java model below. Measured on the same 8.1MB x20, over utf8->string's 889ms:
-;; the guard adds 185ms, and decoding by hand instead would add 968ms -- ~20%
-;; to keep the C decoder against ~110% to replace it.
+;; Java model below. Decoding by hand instead would cost as much again as the C
+;; decoder does (968ms over its 889ms, on the same 8.1MB x20); the guard is a
+;; small part of that on ASCII.
 (define (%utf8-cont? b) (fx=? (fxand b #xC0) #x80))
 
 ;; #t when Chez's decoder and Java's cannot differ on bv: strictly well-formed
 ;; UTF-8, and no BOM for Chez to swallow.
 (define (%utf8-java-plain? bv)
+  (define-syntax u32 (syntax-rules () ((_ at) (sa-ubytevector-u32-ref bv at 'little))))
   (let* ((n (bytevector-length bv))
-         (n4 (fx- n 4)))
+         (n4 (fx- n 4))
+         (n16 (fx- n 16)))
     (and (not (and (fx>=? n 3)
                    (fx=? (bytevector-u8-ref bv 0) #xEF)
                    (fx=? (bytevector-u8-ref bv 1) #xBB)
                    (fx=? (bytevector-u8-ref bv 2) #xBF)))
          (let loop ((i 0))
-           ;; ASCII runs dominate real payloads, so clear four bytes per step
-           ;; while the index stays word-aligned: no high bit anywhere in the
-           ;; word means four plain characters. Byte at a time this scan cost
-           ;; 371ms per 8.1MB x20 against the 185ms it costs here.
+           ;; ASCII runs dominate real payloads, so clear four bytes per step,
+           ;; and sixteen once a run is under way: no high bit anywhere in the
+           ;; words means that many plain characters. The loads are unchecked:
+           ;; i is an index in range, and each step tests its last byte against
+           ;; n before it reads. Checked u32 loads are library calls at the
+           ;; level the runtime builds at, a third to a half the cost of the
+           ;; decode this guards.
            (let skip ((i i))
              (cond
-               ((and (fx<=? i n4) (fx=? (fxand i 3) 0)
-                     (fx=? (fxand (bytevector-u32-native-ref bv i) #x80808080) 0))
-                (skip (fx+ i 4)))
+               ((and (fx<=? i n4) (fx=? (fxand (u32 i) #x80808080) 0))
+                (let run ((i (fx+ i 4)))
+                  (if (and (fx<=? i n16)
+                           (fx=? (fxand (fxior (u32 i) (u32 (fx+ i 4))
+                                               (u32 (fx+ i 8)) (u32 (fx+ i 12)))
+                                        #x80808080)
+                                 0))
+                      (run (fx+ i 16))
+                      (skip i))))
                ((fx>=? i n) #t)
                (else
                 (let ((b1 (bytevector-u8-ref bv i)))

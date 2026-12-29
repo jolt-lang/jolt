@@ -345,7 +345,7 @@
 ;; A UTF-8 name, refused as JDK 21 refuses malformed input: the first bad
 ;; sequence is IllegalArgumentException "malformed input off : OFF, length : N"
 ;; (String.java lines 697-760 newStringUTF8NoRepl, 1125-1240 decodeUTF8_UTF16,
-;; 1266-1269 throwMalformed). Valid input then decodes with zip-utf8->string.
+;; 1266-1269 throwMalformed). Valid input then decodes as (String. bytes) does.
 (define (zip-utf8-malformed off n)
   (zip-throw "java.lang.IllegalArgumentException"
              (string-append "malformed input off : " (number->string off)
@@ -403,25 +403,7 @@
                        (loop (+ sp 3))))
                  (zip-utf8-malformed (- sp 1) 1)))
             (else (zip-utf8-malformed (- sp 1) 1))))))
-    (zip-utf8->string bv)))
-
-;; utf8->string drops a byte order mark at the start of its input (probe
-;; 2026-09-15: EF BB BF 61 decodes to "a"). JDK 21 keeps each one as U+FEFF, so
-;; the marks at the start are counted and put back.
-(define (zip-utf8->string bv)
-  (let ((len (bytevector-length bv)))
-    (let loop ((i 0))
-      (cond
-        ((and (<= (+ i 3) len)
-              (= (bytevector-u8-ref bv i) #xEF)
-              (= (bytevector-u8-ref bv (+ i 1)) #xBB)
-              (= (bytevector-u8-ref bv (+ i 2)) #xBF))
-         (loop (+ i 3)))
-        ((= i 0) (utf8->string bv))
-        (else
-         (let ((rest (make-bytevector (- len i))))
-           (bytevector-copy! bv i rest 0 (- len i))
-           (string-append (make-string (quotient i 3) #\xFEFF) (utf8->string rest))))))))
+    (utf8-bytes->string bv)))
 
 ;; A name in another charset (ZipCoder.toString, ZipCoder.java lines 82-88):
 ;; bytes the charset refuses are IllegalArgumentException with the decoder's
