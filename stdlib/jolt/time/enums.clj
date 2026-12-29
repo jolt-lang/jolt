@@ -212,6 +212,12 @@
   "V, when field F (a constant's name) can have it; else the JDK's DateTimeException."
   [f v]
   (let [[lo _ hi] (u/field-specs f)] (if (and (<= lo v) (<= v hi)) v (invalid! (field-range f) f v))))
+(defn value-checker
+  "check-value for field F alone, its limits looked up once: what a constructor
+  that checks every value it is given calls."
+  [f]
+  (let [[lo _ hi] (u/field-specs f)]
+    (fn [v] (if (and (<= lo v) (<= v hi)) v (check-value f v)))))
 (defn check-julian [f v]
   (if (in-range? (field-range f) v)
     v

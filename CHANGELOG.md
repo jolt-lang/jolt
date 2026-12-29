@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
   memory the CPU caches. Kernels run at the same speed.
 
+- **Making a java.time value is 5 to 8 times faster.** A million
+  `LocalDate/ofEpochDay` take 34 ms instead of 290, `LocalTime/ofNanoOfDay` 31 instead
+  of 198 and `Instant/ofEpochMilli` 29 instead of 152 on an M1 Pro. Each value was a
+  hashtable keyed by strings, and is now a record of its fields.
+
 - Throwing an exception and catching it in a caller takes about half the time it
   did. So do `clojure.string/replace` and `split` on a run of a character class, by a
   factor of three to eight, and reading a form through a `PushbackReader` over a

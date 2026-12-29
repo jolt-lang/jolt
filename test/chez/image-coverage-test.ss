@@ -16,6 +16,8 @@
 ;;   chez --script test/chez/image-coverage-test.ss
 (import (chezscheme))
 (load "host/chez/gate-boot.ss")
+(load "host/chez/loader.ss")   ; java.time is a namespace, loaded on first use
+(set-source-roots! (list "jolt-core" "stdlib"))
 
 (define total 0) (define fails 0)
 (define (ok name pred)
@@ -280,6 +282,20 @@
     (ok (format "~a round-trips" s)
         (jolt-truthy? (jolt-invoke (var-deref "user" "image-round-trips?") (ev s)))))
   '("(StringBuilder. \"ab\")" "(StringBuffer. \"cd\")" "(doto (java.util.BitSet. 10) (.set 3) (.set 70))"))
+;; a java.time value is a value table (host-table.ss), read back as one: equal,
+;; hashing alike, found as a key, and answering its methods and fields
+(ok "java.time values round-trip, as map keys too"
+    (begin
+      (ev (string-append
+           "(def image-times [(java.time.LocalDate/of 2026 1 2) (java.time.LocalTime/of 3 4 5) (java.time.LocalDateTime/of 2026 1 2 3 4)"
+           " (java.time.Instant/ofEpochMilli 1234) (java.time.Duration/ofSeconds 61) (java.time.Period/of 1 2 3) (java.time.Year/of 2026)"
+           " (java.time.YearMonth/of 2026 1) (java.time.MonthDay/of 1 2) java.time.Month/MAY])"
+           "(jolt.host/image-write! \"" tmp "\" {:all image-times :keyed (zipmap image-times (range))})"))
+      (jolt-truthy? (ev (string-append
+           "(let [{:keys [all keyed]} (jolt.host/image-read \"" tmp "\")]"
+           "  (and (= image-times all) (= (map hash image-times) (map hash all)) (= (map class image-times) (map class all))"
+           "       (= (map str image-times) (map str all)) (= (range 10) (map keyed image-times))"
+           "       (= 2026 (.getYear (first all))) (= :jolt.time/local-date (jolt.host/ref-get (first all) :jolt.time/type))))")))))
 (ok "a thread is refused naming its class"
     (jolt-truthy? (jolt-invoke (var-deref "user" "image-refuses?") (ev "(Thread. (fn []))"))))
 ;; a reify or proxy no var roots: its methods are this process's code

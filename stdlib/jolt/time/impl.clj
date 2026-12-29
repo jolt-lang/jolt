@@ -1,7 +1,7 @@
 (ns ^{:jolt.api/internal true} jolt.time.impl
   "Machinery shared by the java.time value types.
 
-  A value is an opaque host table tagged with its type keyword and carrying its
+  A value is an opaque host value table tagged with its type keyword and carrying its
   canonical fields. Equality, hashing, str/pr rendering, ordering, and instance?
   are supplied per type through jolt's value-semantics seams, so a java.time
   value compares, prints, and sorts like the real thing without being a map."
@@ -54,10 +54,7 @@
 (defn value
   "An opaque value of `type-kw` carrying `fields` (a map)."
   [type-kw fields]
-  (let [t (host/tagged-table type-kw)]
-    (host/ref-put! t type-key type-kw)
-    (reduce-kv (fn [_ k v] (host/ref-put! t k v)) nil fields)
-    t))
+  (host/value-table type-key type-kw fields))
 
 (defn field [v k] (host/ref-get v k))
 (defn type-of [v] (and (host/table? v) (host/ref-get v type-key)))
