@@ -963,6 +963,47 @@ else
 fi
 rm -rf "$nm_root"
 
+# Built with JOLT_PWD unset, the binary finds the shared libraries it loads from
+# any directory: the project's own, an optional one, and that of a relative
+# :local/root dependency.
+echo "build smoke: relative :jolt/native paths, started elsewhere"
+rn_root="$(mktemp -d)"
+mkdir -p "$rn_root/app/src/rn" "$rn_root/app/native" "$rn_root/dep/src/rndep" "$rn_root/dep/native"
+case "$(uname -s)" in Darwin) rn_ext=dylib; rn_flag=-dynamiclib ;; *) rn_ext=so; rn_flag="-shared -fPIC" ;; esac
+for rn_lib in app/native/rnown app/native/rnopt dep/native/rndep; do
+  rn_name="${rn_lib##*/}"
+  echo "int ${rn_name}_answer(void) { return 7; }" > "$rn_root/$rn_name.c"
+  # shellcheck disable=SC2086
+  cc $rn_flag -o "$rn_root/${rn_lib%/*}/lib$rn_name.$rn_ext" "$rn_root/$rn_name.c" || {
+    echo "  FAIL: could not compile $rn_name"; exit 1; }
+done
+cat > "$rn_root/app/deps.edn" <<EOF
+{:paths ["src"] :deps {local/rndep {:local/root "../dep"}}
+ :jolt/native [{:name "rnown" :darwin ["native/librnown.dylib"] :linux ["native/librnown.so"]}
+               {:name "rnopt" :optional true :darwin ["native/librnopt.dylib"] :linux ["native/librnopt.so"]}]}
+EOF
+cat > "$rn_root/dep/deps.edn" <<EOF
+{:paths ["src"] :jolt/native [{:name "rndep" :darwin ["native/librndep.dylib"] :linux ["native/librndep.so"]}]}
+EOF
+cat > "$rn_root/dep/src/rndep/core.clj" <<EOF
+(ns rndep.core (:require [jolt.ffi :as ffi]))
+(ffi/defcfn answer "rndep_answer" [] :int)
+EOF
+cat > "$rn_root/app/src/rn/main.clj" <<EOF
+(ns rn.main (:require [jolt.ffi :as ffi] [rndep.core :as dep]))
+(ffi/defcfn own "rnown_answer" [] :int)
+(ffi/defcfn opt "rnopt_answer" [] :int)
+(defn -main [& _] (println (own) (opt) (dep/answer)))
+EOF
+if ! (cd "$rn_root/app" && env -u JOLT_PWD "$joltabs" build -m rn.main -o rn-bin --dev >"$rn_root/build.log" 2>&1); then
+  echo "  FAIL: jolt build exited non-zero"; cat "$rn_root/build.log"; exit 1
+fi
+rn_got="$(cd / && "$rn_root/app/rn-bin" 2>&1)"
+if [ "$rn_got" != "7 7 7" ]; then
+  echo "  FAIL: want '7 7 7' from /"; echo "--- got ----"; echo "$rn_got"; exit 1
+fi
+rm -rf "$rn_root"
+
 # Portable embed: remove the build-time source tree and run from / — the
 # embedded resource must still resolve (contents baked as literals, not
 # read-file-string at startup).
@@ -2575,4 +2616,4 @@ if [ "$got_ls" != "1" ]; then
 fi
 rm -rf "$ls_d"
 
-echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + member-claim-provider + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent + lazy-shim-deps)"
+echo "build smoke: passed (release + optimized + direct-link + tree-shake + compiler+core shake + data-reader + no-main + optional-native + relative-native + deps-opt + cljc-cond + jolt-ext + vendored-fs + petite-only-fs + vendored-process + petite-only-process + ffi-clj-layer + petite-only-ffi + declare-only-var + install-owned-order + split-provider-order + member-claim-provider + embedded-value + sdeps-before-build + source-mode-driver + build-error-location + type-check + compile-error-position + scan-alias-set + as-alias + flat-split + runtime-cache + unit-cache + boot-modes + compiler-verdict + gzip-round-trip + signable + include + dep-resources + emitted-head-defs + lazy-shim-absent + lazy-shim-deps)"

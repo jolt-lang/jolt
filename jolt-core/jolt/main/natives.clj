@@ -626,6 +626,15 @@
                                    (or (:jolt.deps/lib spec) "?") ")")
                               {:native spec})))))))))
 
+;; A candidate as the binary keeps it. One naming a place is made absolute: the
+;; project directory is "." when JOLT_PWD is unset, so "./native/libfoo.so" would
+;; be looked for wherever the binary is started. Symlinks and ".." are left in the
+;; path, so it goes on naming what it did when one is repointed.
+(defn- baked-candidate [c]
+  (if (and (names-file? c) (not (path-rooted? c)))
+    (str/replace (.getAbsolutePath (java.io.File. ^String c)) #"/(\./)+" "/")
+    c))
+
 ;; Encode a deps.edn :jolt/native spec for the build launcher, resolving the
 ;; current platform's candidate list now (the binary runs on this OS). Each entry
 ;; becomes a vector the launcher (build.ss) reads:
@@ -663,6 +672,7 @@
                static          (into ["static"] static)
                :else
                (let [load (into [(if (:optional spec) "opt" "req")]
+                                (map baked-candidate)
                                 (native-candidates spec plat base))]
                  ;; a binary loads a dependency's library at startup only when
                  ;; it carries one of that dependency's namespaces, and

@@ -114,6 +114,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RandomAccess` is refused through an unmodifiable or synchronized view too. An index
   past the int range is ArithmeticException for every `java.util.List` and a `Matcher`,
   and `(nth array-list i)` no longer copies the list to read one element.
+- A binary built by an installed `jolt` finds the shared libraries of `:jolt/native`
+  from any directory. A path in the project, or in a relative `:local/root`
+  dependency, was looked for in the directory the binary was started from.
 - `count` of a `subList` whose list has since changed is a
   ConcurrentModificationException, as `.size` is.
 - `get` and `contains?` on a string or an array take a ratio, a `BigDecimal` or a
