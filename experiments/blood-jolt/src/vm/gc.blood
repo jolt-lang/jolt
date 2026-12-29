@@ -11,7 +11,7 @@ namespace jolt.vm.gc
 // Uses explicit worklists and scratch buffers so deep persistent structures
 // never overflow the host stack and no heap slot borrow crosses a mutation.
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct GcProfileStats {
     pub pre_telemetry_ns: u64
     pub ic_inval_ns: u64

@@ -71,14 +71,13 @@ pub fn arena_commit_all(mut heap: jolt.vm.heap.Heap) {
     let min_vec = heap.vec_nodes.len()
     let min_hamt = heap.hamt_nodes.len()
     let min_btree = heap.btree_nodes.len()
-    for i in 0..heap.arena_frames.len() {
-        let f = heap.arena_frames[i]
+    for f in mut heap.arena_frames {
         if !f.committed {
             if f.obj_mark < min_obj { min_obj = f.obj_mark }
             if f.vec_mark < min_vec { min_vec = f.vec_mark }
             if f.hamt_mark < min_hamt { min_hamt = f.hamt_mark }
             if f.btree_mark < min_btree { min_btree = f.btree_mark }
-            heap.arena_frames[i].committed = true
+            f.committed = true
         }
     }
     let clear_mask = jolt.vm.heap.SLOT_FLAG_ARENA ^ 0xffu8
@@ -418,8 +417,8 @@ priv fn promote_value_range(
 }
 
 priv fn rewrite_val_vec(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, move vs: Vec<jolt.vm.value.JVal>) -> Vec<jolt.vm.value.JVal> {
-    for i in 0..vs.len() {
-        vs[i] = promote_visit_val(mut st, mut heap, vs[i])
+    for v in mut vs {
+        v = promote_visit_val(mut st, mut heap, v)
     }
     move vs
 }
@@ -528,9 +527,9 @@ priv fn rewrite_detached_obj(mut st: PromoteState, mut heap: jolt.vm.heap.Heap, 
             has_hash
         }
         .BTreeSeq { stack, ascending, mode, meta } => {
-            for i in 0..stack.len() {
-                let nb = promote_visit_btree_node(mut st, mut heap, stack[i].0)
-                stack[i] = (nb, stack[i].1)
+            for entry in mut stack {
+                let node = promote_visit_btree_node(mut st, mut heap, entry.0)
+                entry = (node, entry.1)
             }
             .BTreeSeq {
                 stack: move stack
@@ -691,14 +690,14 @@ priv fn rewrite_detached_vec_node(mut st: PromoteState, mut heap: jolt.vm.heap.H
     let next: jolt.vm.heap.VecNodeKind = match move cur {
         .Free => .Free
         .Internal { children } => {
-            for i in 0..children.len() {
-                children[i] = promote_visit_vec_node(mut st, mut heap, children[i])
+            for child in mut children {
+                child = promote_visit_vec_node(mut st, mut heap, child)
             }
             .Internal { children: move children }
         }
         .RrbBranch { sizes, children } => {
-            for i in 0..children.len() {
-                children[i] = promote_visit_vec_node(mut st, mut heap, children[i])
+            for child in mut children {
+                child = promote_visit_vec_node(mut st, mut heap, child)
             }
             .RrbBranch { sizes: move sizes, children: move children }
         }
@@ -772,28 +771,27 @@ priv fn rewrite_detached_btree_node(mut st: PromoteState, mut heap: jolt.vm.heap
 }
 
 priv fn restore_slabs(mut heap: jolt.vm.heap.Heap, st: PromoteState) {
-    let f = st.frame
-    heap.jval_slab.truncate(f.jval_slab_mark)
-    heap.pair_slab.truncate(f.pair_slab_mark)
-    heap.hamt_entry_slab.truncate(f.hamt_slab_mark)
-    heap.btree_entry_slab.truncate(f.btree_slab_mark)
+    heap.jval_slab.truncate(st.frame.jval_slab_mark)
+    heap.pair_slab.truncate(st.frame.pair_slab_mark)
+    heap.hamt_entry_slab.truncate(st.frame.hamt_slab_mark)
+    heap.btree_entry_slab.truncate(st.frame.btree_slab_mark)
 
     // Overlapping live tail views may unpack into more words than the old
     // range. Use the normal growth helpers to invalidate cached pointers.
     if st.jval_words.len() > 0u64 {
         jolt.vm.heap.ensure_jval_slab_room(mut heap, st.jval_words.len())
-        heap.jval_slab.copy_from_slice(f.jval_slab_mark, st.jval_words.view_of(), 0u64, st.jval_words.len())
+        heap.jval_slab.copy_from_slice(st.frame.jval_slab_mark, st.jval_words.view_of(), 0u64, st.jval_words.len())
     }
     if st.pair_words.len() > 0u64 {
         jolt.vm.heap.ensure_pair_slab_room(mut heap, st.pair_words.len())
-        heap.pair_slab.copy_from_slice(f.pair_slab_mark, st.pair_words.view_of(), 0u64, st.pair_words.len())
+        heap.pair_slab.copy_from_slice(st.frame.pair_slab_mark, st.pair_words.view_of(), 0u64, st.pair_words.len())
     }
     if st.hamt_words.len() > 0u64 {
         jolt.vm.heap.ensure_hamt_slab_room(mut heap, st.hamt_words.len())
-        heap.hamt_entry_slab.copy_from_slice(f.hamt_slab_mark, st.hamt_words.view_of(), 0u64, st.hamt_words.len())
+        heap.hamt_entry_slab.copy_from_slice(st.frame.hamt_slab_mark, st.hamt_words.view_of(), 0u64, st.hamt_words.len())
     }
     if st.btree_words.len() > 0u64 {
-        heap.btree_entry_slab.copy_from_slice(f.btree_slab_mark, st.btree_words.view_of(), 0u64, st.btree_words.len())
+        heap.btree_entry_slab.copy_from_slice(st.frame.btree_slab_mark, st.btree_words.view_of(), 0u64, st.btree_words.len())
     }
 }
 
@@ -805,13 +803,18 @@ priv fn promoted_rc(flags: u8) -> u16 {
 priv fn retire_committed(mut heap: jolt.vm.heap.Heap, expected_id: u64) {
     for i in 0..heap.arena_frames.len() {
         if heap.arena_frames[i].arena_id == expected_id && heap.arena_frames[i].committed {
-            for j in (i + 1)..heap.arena_frames.len() {
-                heap.arena_frames[j - 1] = heap.arena_frames[j]
-            }
-            heap.arena_frames.truncate(heap.arena_frames.len() - 1)
             // Committing already removed the frame from the active depth.
+            let removed = try heap.arena_frames.remove(i)
+            assert removed.is_ok()
             return
         }
+    }
+}
+
+priv fn empty_committed_summary() -> ArenaExitSummary {
+    ArenaExitSummary {
+        alloc_objs: 0u64, alloc_bytes: 0u64, promoted_objs: 0u64, promoted_bytes: 0u64
+        discarded_objs: 0u64, discarded_bytes: 0u64, discard_ns: 0u64, committed: true
     }
 }
 
@@ -822,11 +825,7 @@ pub fn arena_exit_promote_id(
 ) -> (jolt.vm.value.JVal, ArenaExitSummary) {
     if heap.arena_frames.is_empty() || heap.arena_frames[heap.arena_frames.len() - 1].arena_id != expected_id {
         retire_committed(mut heap, expected_id)
-        let z = ArenaExitSummary {
-            alloc_objs: 0u64, alloc_bytes: 0u64, promoted_objs: 0u64, promoted_bytes: 0u64
-            discarded_objs: 0u64, discarded_bytes: 0u64, discard_ns: 0u64, committed: true
-        }
-        return (ret_val, z)
+        return (ret_val, empty_committed_summary())
     }
     arena_exit_promote(mut heap, ret_val)
 }
@@ -841,21 +840,17 @@ pub fn arena_cleanup_id(mut heap: jolt.vm.heap.Heap, expected_id: u64) {
 }
 
 pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JVal) -> (jolt.vm.value.JVal, ArenaExitSummary) {
-    if heap.arena_frames.is_empty() {
-        let z = ArenaExitSummary {
-            alloc_objs: 0u64, alloc_bytes: 0u64, promoted_objs: 0u64, promoted_bytes: 0u64
-            discarded_objs: 0u64, discarded_bytes: 0u64, discard_ns: 0u64, committed: true
+    // Commit before removing the frame so GC can still trace external objects.
+    if !heap.arena_frames.is_empty() {
+        let top = heap.arena_frames.len() - 1
+        if heap.arena_frames[top].has_external_alloc && !heap.arena_frames[top].committed {
+            arena_commit_all(mut heap)
         }
-        return (ret_val, z)
     }
-    let last = heap.arena_frames.len() - 1
-    // Conservatively commit if any external-store object (JvmObj, Channel, Protocol, Multimethod, Future)
-    // was allocated inside this arena so external references stay valid and GC dead-object hooks run (Astra C5).
-    if heap.arena_frames[last].has_external_alloc && !heap.arena_frames[last].committed {
-        arena_commit_all(mut heap)
+    let frame = heap.arena_frames.pop() catch {
+        NotFound => return (ret_val, empty_committed_summary())
     }
-    let frame = heap.arena_frames[last]
-    heap.arena_frames.truncate(last)
+    let last = heap.arena_frames.len()
     if heap.arena_depth > 0u32 && !frame.committed {
         heap.arena_depth -= 1u32
     }
@@ -903,7 +898,7 @@ pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JV
 
     // Phase 1: Selectively detach ONLY reachable escaped objects/strings/nodes from `[mark..len)`.
     let st = PromoteState {
-        frame
+        frame: move frame
         jval_words: std.buf.new<u64>()
         pair_words: std.buf.new<u64>()
         hamt_words: std.buf.new<u64>()
@@ -957,10 +952,10 @@ pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JV
 
     // Discard only recorded changes. A write to an older arena belongs to
     // the parent journal and must survive this exit.
-    let keep = frame.touched_objs_mark
-    for i in frame.touched_objs_mark..heap.arena_touched_objs.len() {
+    let keep = st.frame.touched_objs_mark
+    for i in st.frame.touched_objs_mark..heap.arena_touched_objs.len() {
         let oid = heap.arena_touched_objs[i]
-        if oid.to_u64() < frame.obj_mark {
+        if oid.to_u64() < st.frame.obj_mark {
             if heap.arena_depth > 0u32 {
                 heap.arena_touched_objs[keep] = oid
                 keep += 1
@@ -978,10 +973,10 @@ pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JV
         }
     }
     heap.arena_touched_objs.truncate(keep)
-    keep = frame.touched_strs_mark
-    for i in frame.touched_strs_mark..heap.arena_touched_strs.len() {
+    keep = st.frame.touched_strs_mark
+    for i in st.frame.touched_strs_mark..heap.arena_touched_strs.len() {
         let sid = heap.arena_touched_strs[i]
-        if sid.to_u64() < frame.str_mark {
+        if sid.to_u64() < st.frame.str_mark {
             if heap.arena_depth > 0u32 {
                 heap.arena_touched_strs[keep] = sid
                 keep += 1
@@ -996,11 +991,11 @@ pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JV
         }
     }
     heap.arena_touched_strs.truncate(keep)
-    heap.dirty_objs.truncate(frame.dirty_objs_mark)
+    heap.dirty_objs.truncate(st.frame.dirty_objs_mark)
     let dirty_end = heap.arena_dirty_outer.len()
-    keep = frame.dirty_outer_mark
+    keep = st.frame.dirty_outer_mark
     let outer_mark = if heap.arena_depth > 0u32 { heap.arena_frames[last - 1u64].obj_mark } else { 0u64 }
-    for i in frame.dirty_outer_mark..dirty_end {
+    for i in st.frame.dirty_outer_mark..dirty_end {
         let oid = heap.arena_dirty_outer[i]
         heap.dirty_objs.push(oid)
         if oid.to_u64() < outer_mark {
@@ -1011,35 +1006,35 @@ pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JV
     heap.arena_dirty_outer.truncate(keep)
 
     // Phase 2: Bulk-discard dead arena suffix across all 5 pools & bump ABA-prevention generation floor (Astra M3)!
-    let dropped_objs = old_objs - frame.obj_mark
-    let dropped_strs = old_strs - frame.str_mark
-    let dropped_vecs = old_vecs - frame.vec_mark
-    let dropped_hamts = old_hamts - frame.hamt_mark
-    let dropped_btrees = old_btrees - frame.btree_mark
+    let dropped_objs = old_objs - st.frame.obj_mark
+    let dropped_strs = old_strs - st.frame.str_mark
+    let dropped_vecs = old_vecs - st.frame.vec_mark
+    let dropped_hamts = old_hamts - st.frame.hamt_mark
+    let dropped_btrees = old_btrees - st.frame.btree_mark
 
-    heap.objs.truncate(frame.obj_mark)
-    jolt.vm.intern.bits_truncate(mut heap.obj_alive_bits, frame.obj_mark)
-    jolt.vm.intern.bits_truncate(mut heap.obj_marked_bits, frame.obj_mark)
+    heap.objs.truncate(st.frame.obj_mark)
+    jolt.vm.intern.bits_truncate(mut heap.obj_alive_bits, st.frame.obj_mark)
+    jolt.vm.intern.bits_truncate(mut heap.obj_marked_bits, st.frame.obj_mark)
     heap.live_objs -= dropped_objs
 
-    heap.intern.strings.entries.truncate(frame.str_mark)
-    jolt.vm.intern.bits_truncate(mut heap.intern.strings.alive_bits, frame.str_mark)
-    jolt.vm.intern.bits_truncate(mut heap.intern.strings.marked_bits, frame.str_mark)
+    heap.intern.strings.entries.truncate(st.frame.str_mark)
+    jolt.vm.intern.bits_truncate(mut heap.intern.strings.alive_bits, st.frame.str_mark)
+    jolt.vm.intern.bits_truncate(mut heap.intern.strings.marked_bits, st.frame.str_mark)
     heap.intern.strings.live_count -= dropped_strs
 
-    heap.vec_nodes.truncate(frame.vec_mark)
-    jolt.vm.intern.bits_truncate(mut heap.vec_alive_bits, frame.vec_mark)
-    jolt.vm.intern.bits_truncate(mut heap.vec_marked_bits, frame.vec_mark)
+    heap.vec_nodes.truncate(st.frame.vec_mark)
+    jolt.vm.intern.bits_truncate(mut heap.vec_alive_bits, st.frame.vec_mark)
+    jolt.vm.intern.bits_truncate(mut heap.vec_marked_bits, st.frame.vec_mark)
     heap.live_vec_nodes -= dropped_vecs
 
-    heap.hamt_nodes.truncate(frame.hamt_mark)
-    jolt.vm.intern.bits_truncate(mut heap.hamt_alive_bits, frame.hamt_mark)
-    jolt.vm.intern.bits_truncate(mut heap.hamt_marked_bits, frame.hamt_mark)
+    heap.hamt_nodes.truncate(st.frame.hamt_mark)
+    jolt.vm.intern.bits_truncate(mut heap.hamt_alive_bits, st.frame.hamt_mark)
+    jolt.vm.intern.bits_truncate(mut heap.hamt_marked_bits, st.frame.hamt_mark)
     heap.live_hamt_nodes -= dropped_hamts
 
-    heap.btree_nodes.truncate(frame.btree_mark)
-    jolt.vm.intern.bits_truncate(mut heap.btree_alive_bits, frame.btree_mark)
-    jolt.vm.intern.bits_truncate(mut heap.btree_marked_bits, frame.btree_mark)
+    heap.btree_nodes.truncate(st.frame.btree_mark)
+    jolt.vm.intern.bits_truncate(mut heap.btree_alive_bits, st.frame.btree_mark)
+    jolt.vm.intern.bits_truncate(mut heap.btree_marked_bits, st.frame.btree_mark)
     heap.live_btree_nodes -= dropped_btrees
     restore_slabs(mut heap, st)
 
@@ -1052,7 +1047,7 @@ pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JV
     // Phase 3: Re-install ONLY the small promoted delta cleanly at `[mark .. mark + K)`.
     let promoted_objs_cnt = st.objs.len() + st.strs.len() + st.vecs.len() + st.hamts.len() + st.btrees.len()
 
-    heap.payload_bytes_since_gc = frame.payload_bytes_mark
+    heap.payload_bytes_since_gc = st.frame.payload_bytes_mark
     for d in move st.objs {
         let payload = jolt.vm.heap.owned_payload_bytes(d.obj)
         heap.payload_bytes_since_gc += payload
@@ -1178,11 +1173,11 @@ pub fn arena_exit_promote(mut heap: jolt.vm.heap.Heap, ret_val: jolt.vm.value.JV
     // Incremental O(discarded + promoted) Sparkplug mirror invalidation (Astra H6).
     // Records both low (`arena_trunc_mark`) and high (`arena_trunc_hi`) watermarks so Sparkplug
     // clears all truncated slots even if direct mirror writers advanced beyond `obj_fast_live_end`.
-    if dropped_vecs > 0u64 && frame.vec_mark < heap.arena_trunc_vec_mark {
-        heap.arena_trunc_vec_mark = frame.vec_mark
+    if dropped_vecs > 0u64 && st.frame.vec_mark < heap.arena_trunc_vec_mark {
+        heap.arena_trunc_vec_mark = st.frame.vec_mark
     }
     if dropped_objs > 0u64 {
-        let om = frame.obj_mark
+        let om = st.frame.obj_mark
         if om < heap.arena_trunc_mark {
             heap.arena_trunc_mark = om
         }
@@ -1237,18 +1232,17 @@ pub fn summary_to_jval_map(mut heap: jolt.vm.heap.Heap, s: ArenaExitSummary) -> 
 }
 
 pub fn telemetry_to_jval_map(mut heap: jolt.vm.heap.Heap) -> jolt.vm.value.JVal {
-    let t = heap.arena_stats
     let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = [
-        (jolt.vm.heap.intern_keyword(mut heap, .None, "arenas-entered"), jolt.vm.ops.make_long(mut heap, t.arenas_entered.to_i64())),
-        (jolt.vm.heap.intern_keyword(mut heap, .None, "arenas-discarded"), jolt.vm.ops.make_long(mut heap, t.arenas_discarded.to_i64())),
-        (jolt.vm.heap.intern_keyword(mut heap, .None, "arenas-committed"), jolt.vm.ops.make_long(mut heap, t.arenas_committed.to_i64())),
-        (jolt.vm.heap.intern_keyword(mut heap, .None, "total-discarded-objs"), jolt.vm.ops.make_long(mut heap, t.total_discarded_objs.to_i64())),
-        (jolt.vm.heap.intern_keyword(mut heap, .None, "total-promoted-objs"), jolt.vm.ops.make_long(mut heap, t.total_promoted_objs.to_i64())),
-        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-alloc-objs"), jolt.vm.ops.make_long(mut heap, t.last_alloc_objs.to_i64())),
-        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-promoted-objs"), jolt.vm.ops.make_long(mut heap, t.last_promoted_objs.to_i64())),
-        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-discarded-objs"), jolt.vm.ops.make_long(mut heap, t.last_discarded_objs.to_i64())),
-        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-discard-ns"), jolt.vm.ops.make_long(mut heap, t.last_discard_ns.to_i64())),
-        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-committed?"), jolt.vm.value.JVal.bool_val(t.last_committed))
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "arenas-entered"), jolt.vm.ops.make_long(mut heap, heap.arena_stats.arenas_entered.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "arenas-discarded"), jolt.vm.ops.make_long(mut heap, heap.arena_stats.arenas_discarded.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "arenas-committed"), jolt.vm.ops.make_long(mut heap, heap.arena_stats.arenas_committed.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "total-discarded-objs"), jolt.vm.ops.make_long(mut heap, heap.arena_stats.total_discarded_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "total-promoted-objs"), jolt.vm.ops.make_long(mut heap, heap.arena_stats.total_promoted_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-alloc-objs"), jolt.vm.ops.make_long(mut heap, heap.arena_stats.last_alloc_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-promoted-objs"), jolt.vm.ops.make_long(mut heap, heap.arena_stats.last_promoted_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-discarded-objs"), jolt.vm.ops.make_long(mut heap, heap.arena_stats.last_discarded_objs.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-discard-ns"), jolt.vm.ops.make_long(mut heap, heap.arena_stats.last_discard_ns.to_i64())),
+        (jolt.vm.heap.intern_keyword(mut heap, .None, "last-committed?"), jolt.vm.value.JVal.bool_val(heap.arena_stats.last_committed))
     ]
     jolt.vm.ops.map_from_pairs(mut heap, pairs)
 }

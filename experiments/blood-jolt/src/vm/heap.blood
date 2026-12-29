@@ -426,7 +426,7 @@ pub struct HeapSlot {
     pub obj: HeapObj
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ArenaFrame {
     pub touched_objs_mark: u64
     pub touched_strs_mark: u64
@@ -451,7 +451,7 @@ pub struct ArenaFrame {
     pub start_ns: u64
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ArenaTelemetry {
     pub arenas_entered: u64
     pub arenas_discarded: u64
@@ -1898,22 +1898,16 @@ pub const ARENA_GC_SOFT_CAP_BYTES: u64 = 32u64 * 1024u64 * 1024u64
 
 @inline(never)
 priv fn should_gc_in_arena(heap: Heap) -> bool {
-    if !heap.arena_frames.is_empty() {
-        let idx: u64 = 0u64
-        while idx < heap.arena_frames.len() && heap.arena_frames[idx].committed {
-            idx += 1u64
-        }
-        if idx < heap.arena_frames.len() {
-            let base = heap.arena_frames[idx]
-            let arena_objs = if heap.objs.len() >= base.obj_mark { heap.objs.len() - base.obj_mark } else { 0u64 }
-            let arena_obj_bytes = if heap.alloc_bytes_since_gc >= base.alloc_bytes_mark {
-                heap.alloc_bytes_since_gc - base.alloc_bytes_mark
-            } else { 0u64 }
-            let arena_str_bytes = if heap.intern.strings.alloc_bytes_since_gc >= base.str_alloc_bytes_mark {
-                heap.intern.strings.alloc_bytes_since_gc - base.str_alloc_bytes_mark
-            } else { 0u64 }
-            return arena_objs >= ARENA_GC_SOFT_CAP_OBJS || (arena_obj_bytes + arena_str_bytes) >= ARENA_GC_SOFT_CAP_BYTES
-        }
+    for base in heap.arena_frames {
+        if base.committed { continue }
+        let arena_objs = if heap.objs.len() >= base.obj_mark { heap.objs.len() - base.obj_mark } else { 0u64 }
+        let arena_obj_bytes = if heap.alloc_bytes_since_gc >= base.alloc_bytes_mark {
+            heap.alloc_bytes_since_gc - base.alloc_bytes_mark
+        } else { 0u64 }
+        let arena_str_bytes = if heap.intern.strings.alloc_bytes_since_gc >= base.str_alloc_bytes_mark {
+            heap.intern.strings.alloc_bytes_since_gc - base.str_alloc_bytes_mark
+        } else { 0u64 }
+        return arena_objs >= ARENA_GC_SOFT_CAP_OBJS || (arena_obj_bytes + arena_str_bytes) >= ARENA_GC_SOFT_CAP_BYTES
     }
     gc_threshold_reached(heap)
 }

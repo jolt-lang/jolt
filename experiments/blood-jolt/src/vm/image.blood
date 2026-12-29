@@ -4118,9 +4118,9 @@ priv fn thaw_vm_inner(
     }
 
     // B+tree nodes are rebuilt here, after the other shared pools are decoded.
-    for i in 0..heap.btree_nodes.len() {
-        heap.btree_nodes[i].flags = jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
-        heap.btree_nodes[i].local_rc = jolt.vm.heap.RC_PINNED
+    for node in mut heap.btree_nodes {
+        node.flags = jolt.vm.heap.SLOT_FLAG_SHARED | jolt.vm.heap.SLOT_FLAG_IMMUTABLE
+        node.local_rc = jolt.vm.heap.RC_PINNED
     }
 
     // Validate & remap FnProtos + rewrite OP_CALL_HOST + verify bytecode.
