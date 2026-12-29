@@ -1762,10 +1762,6 @@ pub fn pr_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
     pr_str_opts(heap, v, PrintOpts.pr_defaults())
 }
 
-pub fn print_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
-    pr_str_opts(heap, v, PrintOpts.print_defaults())
-}
-
 pub fn str_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
     if v.is_nil() {
         return ""
@@ -3179,15 +3175,4 @@ pub fn format_str_detailed(
         }
     }
     .Ok(out.to_str() ?? "")
-}
-
-pub fn format_str(
-    heap: jolt.vm.heap.Heap,
-    fmt: str,
-    args: [jolt.vm.value.JVal]
-) -> Result<str, str> {
-    match format_str_detailed(heap, fmt, args) {
-        .Ok(s) => .Ok(s)
-        .Err((_, msg)) => .Err(msg)
-    }
 }

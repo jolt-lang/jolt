@@ -1521,7 +1521,7 @@ priv fn jvm_hash_code_host(
     let guard: u64 = 0
     while guard < 1_000_000 {
         guard += 1
-        match jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(vm.heap, rt.jvm, vm.env.types, v) {
+        match jolt.rt.jvm_nio_util.jvm_hash_step_with_types(vm.heap, rt.jvm, vm.env.types, v, .JavaHash) {
             .Done(h) => { res = .Ok(h); break }
             .NeedRealize(lz) => {
                 match force_lazy_step_host(mut vm, mut rt, lz) {
@@ -1547,7 +1547,7 @@ priv fn jvm_hasheq_host(
     let guard: u64 = 0
     while guard < 1_000_000 {
         guard += 1
-        match jolt.rt.jvm_nio_util.jvm_hasheq_step_with_types(vm.heap, rt.jvm, vm.env.types, v) {
+        match jolt.rt.jvm_nio_util.jvm_hash_step_with_types(vm.heap, rt.jvm, vm.env.types, v, .ClojureHasheq) {
             .Done(h) => { res = .Ok(h); break }
             .NeedRealize(lz) => {
                 match force_lazy_step_host(mut vm, mut rt, lz) {
@@ -14730,7 +14730,7 @@ priv fn step_jvm_hashcode_resumable(
     let guard: u64 = 0
     while guard < 1_000_000 {
         guard += 1
-        match jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(vm.heap, rt.jvm, vm.env.types, v) {
+        match jolt.rt.jvm_nio_util.jvm_hash_step_with_types(vm.heap, rt.jvm, vm.env.types, v, .JavaHash) {
             .Done(h) => return .Return(jolt.vm.value.JVal.fixnum(h.to_i64()))
             .NeedRealize(lz) => {
                 if lazy_thunk_or_realized(vm, lz) is .Some(thunk) {
@@ -15089,7 +15089,7 @@ priv fn step_hm_hash_phase(
     let guard: u64 = 0
     while guard < 1_000_000 {
         guard += 1
-        match jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(vm.heap, rt.jvm, vm.env.types, key) {
+        match jolt.rt.jvm_nio_util.jvm_hash_step_with_types(vm.heap, rt.jvm, vm.env.types, key, .JavaHash) {
             .Done(hv) => { h = hv; break }
             .NeedRealize(lz) => {
                 if lazy_thunk_or_realized(vm, lz) is .Some(thunk) {
@@ -15321,7 +15321,7 @@ priv fn step_lhm_hash_phase(
     let guard: u64 = 0
     while guard < 1_000_000 {
         guard += 1
-        match jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(vm.heap, rt.jvm, vm.env.types, key) {
+        match jolt.rt.jvm_nio_util.jvm_hash_step_with_types(vm.heap, rt.jvm, vm.env.types, key, .JavaHash) {
             .Done(hv) => { h = hv; break }
             .NeedRealize(lz) => {
                 if lazy_thunk_or_realized(vm, lz) is .Some(thunk) {
@@ -15509,7 +15509,7 @@ priv fn step_hs_hash_phase(
     let guard: u64 = 0
     while guard < 1_000_000 {
         guard += 1
-        match jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(vm.heap, rt.jvm, vm.env.types, item) {
+        match jolt.rt.jvm_nio_util.jvm_hash_step_with_types(vm.heap, rt.jvm, vm.env.types, item, .JavaHash) {
             .Done(hv) => { h = hv; break }
             .NeedRealize(lz) => {
                 if lazy_thunk_or_realized(vm, lz) is .Some(thunk) {

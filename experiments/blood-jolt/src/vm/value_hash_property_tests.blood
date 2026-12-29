@@ -283,20 +283,20 @@ priv fn check_hash_pair(
         .False => false
         _ => return true
     }
-    let .Done(hj_a) = jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(heap, store, types, a) else { return true }
-    let .Done(hj_b) = jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(heap, store, types, b) else { return true }
+    let .Done(hj_a) = jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, a, .JavaHash) else { return true }
+    let .Done(hj_b) = jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, b, .JavaHash) else { return true }
     if jeq_ab && hj_a != hj_b {
         t.show("failure", "java_hash mismatch: $hj_a != $hj_b")
         return false
     }
-    let .Done(hr_a) = jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, a) else { return true }
-    let .Done(hr_b) = jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, b) else { return true }
+    let .Done(hr_a) = jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, a, .EquivRouting) else { return true }
+    let .Done(hr_b) = jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, b, .EquivRouting) else { return true }
     if (jeq_ab || ceq_ab) && hr_a != hr_b {
         t.show("failure", "routing_hash mismatch: $hr_a != $hr_b (jeq=$jeq_ab ceq=$ceq_ab)")
         return false
     }
-    let .Done(hh_a) = jolt.rt.jvm_nio_util.jvm_hasheq_step_with_types(heap, store, types, a) else { return true }
-    let .Done(hh_b) = jolt.rt.jvm_nio_util.jvm_hasheq_step_with_types(heap, store, types, b) else { return true }
+    let .Done(hh_a) = jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, a, .ClojureHasheq) else { return true }
+    let .Done(hh_b) = jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, b, .ClojureHasheq) else { return true }
     if ceq_ab && !sa.has_float_or_double && !sb.has_float_or_double && !(sa.has_jvm_obj != sb.has_jvm_obj) && hh_a != hh_b {
         t.show("failure", "hasheq mismatch: $hh_a != $hh_b")
         return false
@@ -336,15 +336,15 @@ test "jolt_rt three-mode hash functions respect Java equals and Clojure equiv" {
     let al_ra = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [ra])
     let al_mp = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [mp])
     assert jolt.rt.jvm_nio_util.jvm_obj_equals_step_with_types(heap, store, types, al_ra, al_mp) is .True
-    let hr1 = jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, al_ra)
-    let hr2 = jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, al_mp)
+    let hr1 = jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, al_ra, .EquivRouting)
+    let hr2 = jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, al_mp, .EquivRouting)
     assert hash_steps_eq(hr1, hr2)
     let v1 = jolt.vm.ops.vec_from_slice(mut heap, [jolt.vm.value.JVal.fixnum(1)])
     let ov = mk_optional(mut heap, mut store, v1)
     let al1 = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [jolt.vm.value.JVal.fixnum(1)])
     let oa = mk_optional(mut heap, mut store, al1)
     assert jolt.rt.jvm_nio_util.jvm_obj_equals_step_with_types(heap, store, types, ov, oa) is .True
-    assert hash_steps_eq(jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(heap, store, types, ov), jolt.rt.jvm_nio_util.jvm_hash_code_step_with_types(heap, store, types, oa))
-    assert hash_steps_eq(jolt.rt.jvm_nio_util.jvm_hasheq_step_with_types(heap, store, types, ov), jolt.rt.jvm_nio_util.jvm_hasheq_step_with_types(heap, store, types, oa))
-    assert hash_steps_eq(jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, ov), jolt.rt.jvm_nio_util.jvm_equiv_routing_hash_step_with_types(heap, store, types, oa))
+    assert hash_steps_eq(jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, ov, .JavaHash), jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, oa, .JavaHash))
+    assert hash_steps_eq(jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, ov, .ClojureHasheq), jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, oa, .ClojureHasheq))
+    assert hash_steps_eq(jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, ov, .EquivRouting), jolt.rt.jvm_nio_util.jvm_hash_step_with_types(heap, store, types, oa, .EquivRouting))
 }

@@ -4293,7 +4293,7 @@ priv fn cyclic_obj_id_hash(v: jolt.vm.value.JVal) -> i32 {
 }
 
 @derive(Copy, Eq)
-priv enum HashMode {
+pub enum HashMode {
     JavaHash
     ClojureHasheq
     EquivRouting
@@ -4921,46 +4921,21 @@ priv fn jvm_hash_code_step_with_cache(
 }
 
 pub fn jvm_hash_code_step(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> JvmHashStep {
-    jvm_hash_code_step_with_types(heap, store, [], v)
+    jvm_hash_step_with_types(heap, store, [], v, .JavaHash)
 }
 
-pub fn jvm_hash_code_step_with_types(
+pub fn jvm_hash_step_with_types(
     heap: jolt.vm.heap.Heap,
     store: JvmStore,
     types: [jolt.vm.var_ns.TypeDef],
-    v: jolt.vm.value.JVal
+    v: jolt.vm.value.JVal,
+    mode: HashMode
 ) -> JvmHashStep {
     let known_acyclic: Set<u64> = Set.new()
     let java_cache: Map<u64, i32> = Map.new()
     let hasheq_cache: Map<u64, i32> = Map.new()
     let routing_cache: Map<u64, i32> = Map.new()
-    jvm_hash_code_step_with_cache(heap, store, types, v, .JavaHash, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
-}
-
-pub fn jvm_hasheq_step_with_types(
-    heap: jolt.vm.heap.Heap,
-    store: JvmStore,
-    types: [jolt.vm.var_ns.TypeDef],
-    v: jolt.vm.value.JVal
-) -> JvmHashStep {
-    let known_acyclic: Set<u64> = Set.new()
-    let java_cache: Map<u64, i32> = Map.new()
-    let hasheq_cache: Map<u64, i32> = Map.new()
-    let routing_cache: Map<u64, i32> = Map.new()
-    jvm_hash_code_step_with_cache(heap, store, types, v, .ClojureHasheq, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
-}
-
-pub fn jvm_equiv_routing_hash_step_with_types(
-    heap: jolt.vm.heap.Heap,
-    store: JvmStore,
-    types: [jolt.vm.var_ns.TypeDef],
-    v: jolt.vm.value.JVal
-) -> JvmHashStep {
-    let known_acyclic: Set<u64> = Set.new()
-    let java_cache: Map<u64, i32> = Map.new()
-    let hasheq_cache: Map<u64, i32> = Map.new()
-    let routing_cache: Map<u64, i32> = Map.new()
-    jvm_hash_code_step_with_cache(heap, store, types, v, .EquivRouting, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
+    jvm_hash_code_step_with_cache(heap, store, types, v, mode, mut known_acyclic, mut java_cache, mut hasheq_cache, mut routing_cache)
 }
 
 pub fn jvm_hash_code(heap: jolt.vm.heap.Heap, store: JvmStore, v: jolt.vm.value.JVal) -> i32 {
