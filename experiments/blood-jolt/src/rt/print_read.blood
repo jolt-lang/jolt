@@ -1782,12 +1782,7 @@ pub fn str_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
         let u = v.as_obj_id().to_u64()
         if u < heap.objs.len() && heap.objs[u].alive {
             match heap.objs[u].obj {
-                .BigInt(b) => {
-                    let out = std.bytes.Bytes.new()
-                    let copy = jolt.vm.ops.bigint_clone(b)
-                    bbp.vm.integer.format_digits(mut copy, 10, mut out)
-                    return out.to_str() ?? ""
-                }
+                .BigInt(b) => return bbp.vm.bigint_core.format_bigint(b, 10)
                 .BigDecimal { unscaled, scale } => {
                     let out = std.bytes.Bytes.new()
                     fmt_java_bigdec(mut out, heap, unscaled, scale, false)

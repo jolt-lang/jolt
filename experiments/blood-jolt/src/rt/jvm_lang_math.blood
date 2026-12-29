@@ -2208,10 +2208,7 @@ pub fn dispatch_bigint_method(mut heap: jolt.vm.heap.Heap, recv: jolt.vm.value.J
     }
     if method == "toString" && (args.is_empty() || args.len() == 1) {
         let rad: i64 = if args.len() == 1 { arg_i32_int_value(heap, args[0])?.to_i64() } else { 10 }
-        let buf = std.bytes.Bytes.new()
-        let ac = jolt.vm.ops.bigint_clone(a)
-        bbp.vm.integer.format_digits(mut ac, if rad < 2 || rad > 36 { 10 } else { rad }, mut buf)
-        let s = buf.to_str() catch { std.Malformed { .. } => "0" }
+        let s = bbp.vm.bigint_core.format_bigint(a, if rad < 2 || rad > 36 { 10 } else { rad })
         return .Ok(jolt.vm.heap.alloc_string(mut heap, s))
     }
     if method == "signum" && args.is_empty() {
