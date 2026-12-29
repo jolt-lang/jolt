@@ -197,6 +197,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a runtime method alone (`toInstant`, `toLocalDate`, `toChronoUnit`, `startInstant`,
   `totalCpuDuration`), and one that names the class in a namespace only
   `requiring-resolve` reaches.
+- A fiber reading a child process's pipe parks in a built binary, as under `jolt run`. It
+  held its carrier thread there unless the program used `jolt.socket`, so enough readers
+  at once stalled every other fiber. `jolt build` now carries `jolt.io-poller` in a
+  program that starts processes and runs fibers, `core.async` and virtual threads included.
 - `(read)` from standard input takes a form of several lines. One that a line of
   input ended inside of failed with `EOF while reading`.
 - Wrong arguments are refused as the JVM refuses them:
