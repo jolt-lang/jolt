@@ -1241,7 +1241,8 @@ priv fn check_dup_key(
     mut diags: Vec<ReadDiag>
 ) -> bool {
     if jolt.vm.ops.map_contains(heap, seen, k) {
-        let ks = jolt.rt.print_read.str_val(heap, k)
+        // str renders nil as empty text, losing the offending key.
+        let ks = if k.is_nil() { "nil" } else { jolt.rt.print_read.str_val(heap, k) }
         diags.push(make_diag(ctx, "Duplicate key: $ks", span))
         return true
     }
@@ -1770,6 +1771,40 @@ priv fn convert_one_required(
     }
 }
 
+// Build a complete literal with the same array-map/HAMT builder used by
+// evaluated maps. Only a duplicate needs a second pass in source order
+// to report the first offending key, after namespace qualification.
+priv fn emit_map_literal(
+    mut heap: jolt.vm.heap.Heap, ctx: ReadContext, span: jolt.tokenizer.Span,
+    elems: [jolt.vm.value.JVal], ns: Option<str>,
+    mut diags: Vec<ReadDiag>, mut out: Vec<jolt.vm.value.JVal>
+) {
+    if (elems.len() & 1) != 0 {
+        diags.push(make_diag(ctx, "Map literal must contain an even number of forms", span))
+        return
+    }
+    let n = elems.len() / 2
+    let pairs: Vec<(jolt.vm.value.JVal, jolt.vm.value.JVal)> = Vec.with_capacity(n)
+    for j in 0..n {
+        let key = match ns {
+            .Some(name) => qualify_ns_map_key(mut heap, name, elems[2 * j])
+            .None => elems[2 * j]
+        }
+        pairs.push((key, elems[2 * j + 1]))
+    }
+    let result = jolt.vm.ops.map_from_pairs(mut heap, pairs.view_of())
+    if jolt.vm.ops.map_count(heap, result).to_u64() == n {
+        out.push(result)
+        return
+    }
+    let seen = jolt.vm.ops.map_empty(heap)
+    for pair in pairs {
+        if check_dup_key(heap, ctx, seen, pair.0, span, mut diags) { return }
+        seen = jolt.vm.ops.map_assoc(mut heap, seen, pair.0, pair.1).ok() ?? seen
+    }
+    out.push(seen)
+}
+
 priv fn convert_node_into(
     mut heap: jolt.vm.heap.Heap,
     mut ctx: ReadContext,
@@ -1918,21 +1953,7 @@ priv fn convert_node_into(
                 .Map => {
                     let elems: Vec<jolt.vm.value.JVal> = Vec.with_capacity(children.len())
                     convert_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut anon, mut diags, mut elems)
-                    if (elems.len() & 1) != 0 {
-                        diags.push(make_diag(ctx, "Map literal must contain an even number of forms", span))
-                        return
-                    }
-                    let cur = jolt.vm.ops.map_empty(heap)
-                    let i: u64 = 0
-                    while i < elems.len() {
-                        let k = elems[i]
-                        if check_dup_key(heap, ctx, cur, k, span, mut diags) {
-                            return
-                        }
-                        cur = jolt.vm.ops.map_assoc(mut heap, cur, k, elems[i + 1]).ok() ?? cur
-                        i += 2
-                    }
-                    out.push(cur)
+                    emit_map_literal(mut heap, ctx, span, elems, .None, mut diags, mut out)
                 }
                 .Set => {
                     let elems: Vec<jolt.vm.value.JVal> = Vec.with_capacity(children.len())
@@ -2035,21 +2056,7 @@ priv fn convert_node_into(
                 .Collection { kind: .Map, children } => {
                     let elems: Vec<jolt.vm.value.JVal> = Vec.with_capacity(children.len())
                     convert_children_into(mut heap, mut ctx, tree, bytes, children.view_of(), mut anon, mut diags, mut elems)
-                    if (elems.len() & 1) != 0 {
-                        diags.push(make_diag(ctx, "Map literal must contain an even number of forms", span))
-                        return
-                    }
-                    let cur = jolt.vm.ops.map_empty(heap)
-                    let i: u64 = 0
-                    while i < elems.len() {
-                        let qk = qualify_ns_map_key(mut heap, ns_str, elems[i])
-                        if check_dup_key(heap, ctx, cur, qk, span, mut diags) {
-                            return
-                        }
-                        cur = jolt.vm.ops.map_assoc(mut heap, cur, qk, elems[i + 1]).ok() ?? cur
-                        i += 2
-                    }
-                    out.push(cur)
+                    emit_map_literal(mut heap, ctx, span, elems, .Some(move ns_str), mut diags, mut out)
                 }
                 _ => {
                     diags.push(make_diag(ctx, "Namespaced map requires a map literal", span))

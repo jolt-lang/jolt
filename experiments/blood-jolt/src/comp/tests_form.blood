@@ -780,6 +780,35 @@ test "jolt_comp_form_phase6b1_no_leaked_meta_and_dup_literals" {
     }
 }
 
+test "jolt_comp_form_literal_maps_publish_once_and_reject_the_first_duplicate" {
+    let heap = jolt.vm.heap.Heap.new()
+    let ctx = jolt.comp.form.ReadContext.new()
+    let before = heap.live_objs
+    let small = must_read_one(mut heap, mut ctx, "{:x false :y nil nil 42 :z 0}")
+    assert heap.live_objs == before + 1
+    assert jolt.rt.print_read.pr_str(heap, small) == "{:x false, :y nil, nil 42, :z 0}"
+    let large = must_read_one(mut heap, mut ctx, "#:cfg{:a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7 :_/h 8 nil 9 :i 10}")
+    assert heap.live_objs == before + 2
+    assert jolt.vm.ops.map_count(heap, large) == 10
+    let nil = jolt.vm.value.JVal.nil()
+    let h = jolt.vm.heap.intern_keyword(mut heap, .None, "h")
+    let i = jolt.vm.heap.intern_keyword(mut heap, .Some("cfg"), "i")
+    assert jolt.vm.ops.map_get(heap, large, h, nil) == jolt.vm.value.JVal.fixnum(8)
+    assert jolt.vm.ops.map_get(heap, large, nil, nil) == jolt.vm.value.JVal.fixnum(9)
+    assert jolt.vm.ops.map_get(heap, large, i, nil) == jolt.vm.value.JVal.fixnum(10)
+    let cases: [(str, str)] = [
+        ("{:a 1 :b 2 :b 3 :a 4}", "Duplicate key: :b"),
+        ("#:cfg{:a nil :cfg/a false}", "Duplicate key: :cfg/a"),
+        ("{nil 1 nil 2}", "Duplicate key: nil"),
+        ("{1N :a 2 :b 3 :c 4 :d 5 :e 6 :f 7 :g 8 :h 9 :i 1 :j}", "Duplicate key: 1"),
+        ("{[1 2] 1 [1 2] 2}", "Duplicate key: [1 2]")
+    ]
+    for (source, message) in cases {
+        let .Err(d) = jolt.comp.form.read_one_form(mut heap, mut ctx, source) else { assert false; return }
+        assert d.message == message
+    }
+}
+
 test "jolt_comp_form_phase6b1_digit_seps_and_syntax_quote" {
     let heap = jolt.vm.heap.Heap.new()
     let ctx = jolt.comp.form.ReadContext.with_ns("pkg.ns")
