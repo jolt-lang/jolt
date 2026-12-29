@@ -70,6 +70,7 @@ jolt.debug
 jolt.fibers
 jolt.fs
 jolt.gpu
+jolt.gpu.backprop
 jolt.gpu.check
 jolt.gpu.linalg
 jolt.gpu.lower

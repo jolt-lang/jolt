@@ -1451,6 +1451,7 @@ nativebuild: testbin
 gpu: mirlib
 	@bin/jolt run test/chez/gpu-test.clj
 	@bin/jolt run test/chez/gpu-views-test.clj
+	@bin/jolt run test/chez/gpu-backprop-test.clj
 
 # A jolt build binary runs its kernels as jolt run does.
 gpubuild: testbin
