@@ -1155,9 +1155,7 @@
 (register-host-methods! "file-time"
   (list (cons "toMillis"   (lambda (self) (file-time-ms self)))
         (cons "to"         (lambda (self unit) (file-time-to self (file-time-unit-scale unit))))
-        (cons "toInstant"  (lambda (self)
-                             (unless jt-instant-hook (load-namespace "jolt.time.base"))
-                             (jt-instant-hook (file-time-ns self))))
+        (cons "toInstant"  (lambda (self) (mk-instant-ns (file-time-ns self))))
         (cons "compareTo"  (lambda (self o) (file-time-compare self o)))
         (cons "equals"     (lambda (self o) (and (file-time? o) (= 0 (file-time-compare self o)))))
         (cons "hashCode"   (lambda (self) (file-time-hash self)))

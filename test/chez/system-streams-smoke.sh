@@ -301,8 +301,8 @@ while [ "${#r9_big}" -lt 8000 ]; do r9_big="${r9_big}${n4_long}"; done
 check r9 "$(run '(loop [total 0 tries 0] (let [n (.available System/in)] (cond (> n 4096) (println "OK") (>= (+ total n) 8000) (println "OK") (> tries 400) (println (str "STUCK avail " n " total " total)) (pos? n) (let [b (byte-array n)] (.read System/in b 0 n) (recur (+ total n) (inc tries))) :else (do (Thread/sleep 5) (recur total (inc tries))))))' "$r9_big")" "OK"
 
 # a closed stream raises the JVM IOException rather than a classless host error
-check r7 "$(run '(let [b (java.io.ByteArrayInputStream. (.getBytes "hi"))] (.close b) (println (try (.available b) (catch java.io.IOException e (.getMessage e)))))')" "Stream closed"
-check r8 "$(run '(let [o (java.io.PipedOutputStream.) i (java.io.PipedInputStream. o)] (.close i) (println (try (.available i) (catch java.io.IOException e (.getMessage e)))))')" "Pipe closed"
+check r7 "$(run '(let [b (java.io.BufferedInputStream. (java.io.ByteArrayInputStream. (.getBytes "hi")))] (.close b) (println (try (.available b) (catch java.io.IOException e (.getMessage e)))))')" "Stream closed"
+check r8 "$(run '(let [o (java.io.PipedOutputStream.) i (java.io.PipedInputStream. o)] (.close i) (println (try (.available i) (catch java.io.IOException e (.getMessage e)))))')" "0"
 
 # --- (s) PushbackInputStream over the process stream -------------------------
 # bencode (babashka.pods, nrepl) reads a byte to classify a token and puts it

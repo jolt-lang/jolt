@@ -5283,6 +5283,11 @@
        args
        (if (string=? name "assoc") dck-assoc '(vec)))
      (list (jolt-assoc obj (car args) (cadr args))))
+    ((and (string=? name "assocEx") (fx=? (length args) 2))
+     (dot-coll-has! obj name args '(map smap))
+     (if (jolt-truthy? (jolt-contains? obj (car args)))
+         (throw-jvm 'RuntimeException "Key already present")
+         (list (jolt-assoc obj (car args) (cadr args)))))
     ((string=? name "without")
      (dot-coll-has! obj name args '(map smap))
      (list (jolt-dissoc obj (car args))))

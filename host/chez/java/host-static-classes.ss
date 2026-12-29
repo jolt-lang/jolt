@@ -2821,6 +2821,25 @@
   (let ((st (jhost-state self)))
     (pbr-open! st)
     (or (pair? (vector-ref st 1)) (reader-ready? (vector-ref st 0)))))
+(define (reader-skip-check! n)
+  (when (< n 0) (throw-jvm 'IllegalArgumentException "skip value is negative")))
+;; skip: what is pushed back first, then the wrapped reader's own skip. A
+;; LineNumberReader's reads the characters in bulk, so it counts their lines and
+;; moves no column.
+(define (pbr-skip self n0)
+  (let ((st (jhost-state self)) (n (jnum->exact n0)))
+    (reader-skip-check! n)
+    (pbr-open! st)
+    (let loop ((i 0))
+      (cond ((>= i n) (->num i))
+            ((pair? (vector-ref st 1)) (vector-set! st 1 (cdr (vector-ref st 1))) (loop (+ i 1)))
+            ((vector-ref st 2)
+             (let ((c (pbr-next st #t)))
+               (if (or (jolt-nil? c) (< (jnum->exact c) 0))
+                   (begin (pbr-end-line! st) (->num i))
+                   (loop (+ i 1)))))
+            (else (->num (+ i (jnum->exact (record-method-dispatch (vector-ref st 0) "skip"
+                                             (jolt-vector (->num (- n i))))))))))))
 (register-host-methods! "pushback-reader"
   (list (cons "read"
           (with-charbuffer-read
@@ -2865,6 +2884,7 @@
                     n))))))
         ;; PushbackReader.ready: something pushed back, or the wrapped reader ready
         (cons "ready" pbr-ready?)
+        (cons "skip" pbr-skip)
         (cons "unread"
           (lambda (self ch . rest)
             (let ((st (jhost-state self)))
@@ -3197,14 +3217,6 @@
       x
       (let ((v (jolt-array-vec x)))
         (if (bytevector? v) v (na-bytearray->bv x)))))
-;; (String. bytes offset length [charset]) — fallback helper for variadic arities.
-(define (bytes-slice-for-string n copy! whole rest)
-  (if (and (pair? rest) (number? (car rest)) (pair? (cdr rest)) (number? (cadr rest)))
-      (let-values (((off len) (string-slice-range n (car rest) (cadr rest))))
-        (let ((out (make-bytevector len)))
-          (copy! off out len)
-          (cons out (cddr rest))))
-      (cons (whole) rest)))
 ;; The deprecated String(byte[] ascii, int hibyte [, int offset, int count]):
 ;; each char is hibyte's low 8 bits over the byte's, no charset involved.
 ;; Because hi has its low 8 bits clear, either every byte lands in the UTF-16
@@ -3233,15 +3245,6 @@
                      (sa-ustring-set! out i (integer->char (sa-ufxior hi (bytevector-u8-ref bv j))))
                      (loop (sa-ufx+ i 1) (sa-ufx+ j 1)))
                    out))))))))
-(define (string-hibyte-form? rest)
-  (and (pair? rest) (number? (car rest))
-       (or (null? (cdr rest))
-           (and (pair? (cdr rest)) (number? (cadr rest))
-                (pair? (cddr rest)) (number? (caddr rest)) (null? (cdddr rest))))))
-(define (string-from-hibyte n copy! whole rest)
-  (let* ((p (bytes-slice-for-string n copy! whole (cdr rest)))
-         (bv (car p)))
-    (string-from-hibyte-bv bv 0 (bytevector-length bv) (car rest))))
 ;; String(int[] codePoints, int offset, int count). The range check is the JDK's
 ;; checkBoundsOffCount, then every element must be a code point (0..0x10FFFF) or
 ;; it is IllegalArgumentException naming the value. A surrogate is a valid code
@@ -3303,37 +3306,22 @@
            (if (fx=? i cnt) out
                (begin (string-set! out i (ja-ref x (fx+ off i)))
                       (loop (fx+ i 1))))))))))
-(define (jolt-new-string-rest x rest)
-  (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
-        ((and (string-hibyte-form? rest)
-              (or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))))
-         (if (bytevector? x)
-             (string-from-hibyte (bytevector-length x)
-                                 (lambda (off out len) (bytevector-copy! x off out 0 len))
-                                 (lambda () x) rest)
-             (string-from-hibyte (ja-len x)
-                                 (lambda (off out len) (ja-bytes->bv! x off out 0 len))
-                                 (lambda () (na-bytearray->bv x)) rest)))
-        ((bytevector? x)
-         (let ((p (bytes-slice-for-string (bytevector-length x)
-                                          (lambda (off out len) (bytevector-copy! x off out 0 len))
-                                          (lambda () x) rest)))
-           (decode-bytevector (car p) (cdr p))))
-        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
-         (let ((p (bytes-slice-for-string (ja-len x)
-                                          (lambda (off out len) (ja-bytes->bv! x off out 0 len))
-                                          (lambda () (na-bytearray->bv x)) rest)))
-           (decode-bytevector (car p) (cdr p))))
-        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
-         (string-from-char-array x
-                                 (if (pair? rest) (jnum->exact (car rest)) 0)
-                                 (if (pair? rest) (jnum->exact (cadr rest)) (ja-len x))))
-        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'int))
-         (if (and (pair? rest) (pair? (cdr rest)) (null? (cddr rest)))
-             (string-from-code-points x (jnum->exact (car rest)) (jnum->exact (cadr rest)))
-             (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.lang.String")))
-        ((string? x) (string-copy x))
-        (else (jolt-str-piece x))))
+(define (string-no-ctor) (throw-no-ctor "java.lang.String"))
+(define (string-null-array)
+  (throw-jvm 'NullPointerException "Cannot read the array length because \"bytes\" is null"))
+(define (string-byte-source? x)
+  (or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))))
+;; an int parameter of a String constructor takes an integer and nothing else: a
+;; double, nil or keyword finds no constructor
+(define (string-ctor-int? n) (or (fixnum? n) (and (number? n) (exact? n) (integer? n))))
+;; a charset argument: its name, a Charset, or nil, which finds a constructor and
+;; is refused inside it
+(define (string-ctor-charset? c)
+  (or (string? c) (jolt-nil? c) (and (jhost? c) (string=? (jhost-tag c) "charset"))))
+(define (string-ctor-decode bv off len cs)
+  (if (jolt-nil? cs)
+      (throw-jvm 'NullPointerException jolt-nil)
+      (decode-bv-slice bv off len cs)))
 ;; Fixed-arity case-lambda avoids rest-list allocation and `apply` on every
 ;; (String. ...) call, and decodes byte[]/bytevector slices directly from the
 ;; backing bytevector with no intermediate bytevector copy.
@@ -3341,7 +3329,9 @@
   (case-lambda
     (() (make-string 0))
     ((x)
-     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
+     (cond ((jolt-nil? x)
+            (throw-jvm 'NullPointerException
+                       (jolt-null-invoke "java.lang.AbstractStringBuilder.getValue()" "asb")))
            ((string? x) (string-copy x))
            ((bytevector? x) (decode-utf8-bv-slice x 0 (bytevector-length x)))
            ((jolt-array? x)
@@ -3357,36 +3347,38 @@
            ((sb-jhost? x) (jolt-str-piece x))
            (else (throw-no-ctor "java.lang.String"))))
     ((x a)
-     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
-           ((or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
+     (cond ((not (or (string-ctor-int? a) (string-ctor-charset? a))) (string-no-ctor))
+           ((jolt-nil? x) (string-null-array))
+           ((string-byte-source? x)
             (let ((bv (bytes-source-whole x)))
               (if (number? a)
                   (string-from-hibyte-bv bv 0 (bytevector-length bv) a)
-                  (decode-bv-slice bv 0 (bytevector-length bv) a))))
-           (else (jolt-new-string-rest x (list a)))))
+                  (string-ctor-decode bv 0 (bytevector-length bv) a))))
+           (else (string-no-ctor))))
     ((x a b)
-     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
-           ((and (number? a) (number? b)
-                 (or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))))
+     (cond ((not (and (string-ctor-int? a) (string-ctor-int? b))) (string-no-ctor))
+           ((jolt-nil? x) (string-null-array))
+           ((string-byte-source? x)
             (let-values (((bv off len) (bytes-source-slice x a b)))
               (decode-utf8-bv-slice bv off len)))
            ((and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
-            (string-from-char-array x (jnum->exact a) (jnum->exact b)))
+            (string-from-char-array x a b))
            ((and (jolt-array? x) (eq? (jolt-array-kind x) 'int))
-            (string-from-code-points x (jnum->exact a) (jnum->exact b)))
-           (else (jolt-new-string-rest x (list a b)))))
+            (string-from-code-points x a b))
+           (else (string-no-ctor))))
     ((x a b c)
-     (cond ((jolt-nil? x) (throw-jvm 'NullPointerException "Cannot construct a String from null"))
-           ((or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
-            (cond ((and (number? a) (number? b) (number? c))
-                   (let-values (((bv off len) (bytes-source-slice x b c)))
-                     (string-from-hibyte-bv bv off len a)))
-                  ((and (number? a) (number? b))
-                   (let-values (((bv off len) (bytes-source-slice x a b)))
-                     (decode-bv-slice bv off len c)))
-                  (else (jolt-new-string-rest x (list a b c)))))
-           (else (jolt-new-string-rest x (list a b c)))))
-    ((x . rest) (jolt-new-string-rest x rest))))
+     (cond ((not (and (string-ctor-int? a) (string-ctor-int? b)
+                      (or (string-ctor-int? c) (string-ctor-charset? c))))
+            (string-no-ctor))
+           ((jolt-nil? x) (string-null-array))
+           ((not (string-byte-source? x)) (string-no-ctor))
+           ((number? c)
+            (let-values (((bv off len) (bytes-source-slice x b c)))
+              (string-from-hibyte-bv bv off len a)))
+           (else
+            (let-values (((bv off len) (bytes-source-slice x a b)))
+              (string-ctor-decode bv off len c)))))
+    ((x . rest) (string-no-ctor))))
 ;; new String() is the empty string
 (register-class-ctor! "String" jolt-new-string)
 ;; (BigInteger. s) | (BigInteger. s radix) — parse a string in the given radix

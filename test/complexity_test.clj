@@ -496,7 +496,7 @@
       (judge "String byte slice"
              #(String. b1 (int 1000) (int 30) "UTF-8")
              #(String. b4 (int 1000) (int 30) "UTF-8")
-             "(String. bytes off len) copies the whole array before cutting its slice (java/host-static-classes.ss bytes-slice-for-string)"))
+             "(String. bytes off len) copies the whole array before cutting its slice (java/host-static-classes.ss bytes-source-slice)"))
 
     ;; remove on a HashMap / HashSet is O(1) as the JDK's is. The key-order list
     ;; was rebuilt without the key on every removal, so taking one key out of a
