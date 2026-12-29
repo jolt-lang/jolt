@@ -39,9 +39,11 @@ priv fn run_captured(
             std.sys.Stdio.Capture.feed_text(stdin_text)
         }
         let code = jolt.jolt_cli.run_jolt_cli_in_dir(args, project_dir, env_cfg)
-        let out = std.sys.Stdio.Capture.stdout_text() catch { std.Malformed { .. } => "" }
-        let err = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed { .. } => "" }
-        (code, move out, move err)
+        let out = try std.sys.Stdio.Capture.stdout_text()
+        let err = try std.sys.Stdio.Capture.stderr_text()
+        assert out.is_ok()
+        assert err.is_ok()
+        (code, out.unwrap_or(""), err.unwrap_or(""))
     }
 }
 
@@ -128,6 +130,29 @@ test "jolt_cli_e2e_run_file_and_command_line_args" {
         assert_msg(o4 == "stdin: (a b)\n", "got '$o4'")
 
         let _ = try tmp.close()
+    }
+    } }
+}
+
+test "jolt_cli_e2e_stdin_keeps_text_around_malformed_utf8" {
+    provide { std.Unsafe } { provide { bbp.host.sys.BbpHostSys } {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("jolt_stdin")?
+        let cfg = mk_env_cfg(tmp.path(), false, false, false)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("(println \"a")
+            std.sys.Stdio.Capture.feed([0xffu8])
+            std.sys.Stdio.Capture.feed_text("b\")\n")
+            assert jolt.jolt_cli.run_jolt_cli_in_dir(["-"], tmp.path(), cfg) == 0
+            assert std.sys.Stdio.Capture.stdout_bytes() == std.bytes.of_str("a�b\n")
+        }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed([97u8, 0xffu8, 98u8, 13u8, 10u8, 99u8, 0xc3u8])
+            let args: Vec<str> = ["-e", "[(read-line) (read-line) (read-line)]"]
+            assert jolt.jolt_cli.run_jolt_cli_in_dir(args, tmp.path(), cfg) == 0
+            assert std.sys.Stdio.Capture.stdout_bytes() == std.bytes.of_str("[\"a�b\" \"c�\" nil]\n")
+        }
+        tmp.close()?
     }
     } }
 }

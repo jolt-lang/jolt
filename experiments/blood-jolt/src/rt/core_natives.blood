@@ -4000,7 +4000,7 @@ pub fn read_stdin_line(mut rt: RuntimeHost) -> Option<str> needs { std.sys.Stdio
         }
         if nl_opt is .Some(nl_idx) {
             let end_idx = if nl_idx > rt.stdin_pos && view_b[nl_idx - 1] == 13u8 { nl_idx - 1 } else { nl_idx }
-            let line = std.text.from_utf8_slice(view_b[rt.stdin_pos..end_idx]) catch { std.Malformed { .. } => "" }
+            let line = std.text.from_utf8_lossy(view_b[rt.stdin_pos..end_idx])
             rt.stdin_pos = nl_idx + 1
             if rt.stdin_pos >= blen {
                 rt.stdin_buf.clear()
@@ -4020,7 +4020,7 @@ pub fn read_stdin_line(mut rt: RuntimeHost) -> Option<str> needs { std.sys.Stdio
                 let tail_view = rt.stdin_buf.view_of()
                 let tlen = tail_view.len()
                 let end_idx = if tlen > rt.stdin_pos && tail_view[tlen - 1] == 13u8 { tlen - 1 } else { tlen }
-                let line = std.text.from_utf8_slice(tail_view[rt.stdin_pos..end_idx]) catch { std.Malformed { .. } => "" }
+                let line = std.text.from_utf8_lossy(tail_view[rt.stdin_pos..end_idx])
                 rt.stdin_buf.clear()
                 rt.stdin_pos = 0
                 return .Some(move line)

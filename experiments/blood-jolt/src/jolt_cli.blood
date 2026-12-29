@@ -2911,18 +2911,25 @@ pub fn run_jolt_cli_in_dir(
         .RunStdin { script_args } => {
             jolt.rt.core_natives.set_command_line_args(mut vm, script_args.view_of())
             set_file_var(mut vm, "<stdin>")
-            let all_res = try {
-                std.sys.Stdio.read_all_bytes(64u64 * 1024u64 * 1024u64)?
-            } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
-            let src = all_res.to_str() catch { std.Malformed { .. } => "" }
-            match eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, "<stdin>") {
-                .Ok(_) => ()
-                .Err(d) => {
-                    if rt.exit_code is .Some(code) {
-                        exit_code = code
+            let input = try std.sys.Stdio.read_all_bytes(64u64 * 1024u64 * 1024u64)
+            match move input {
+                .Err(err) => {
+                    if err.kind is .Invalid {
+                        std.sys.Stdio.eprintln("<stdin>: script exceeds 64 MiB")
                     } else {
-                        std.sys.Stdio.eprintln(format_diag(d))
-                        exit_code = 1
+                        std.sys.Stdio.eprintln("<stdin>: failed to read script")
+                    }
+                    exit_code = 1
+                }
+                .Ok(bytes) => {
+                    let src = std.bytes.Bytes.into_str_lossy(move bytes)
+                    if eval_source_cli(cfg, mut loader, mut vm, mut rt, mut jit_engine, mut pool_h, mc_task_ch, mut cur_ns, src, "<stdin>") is .Err(d) {
+                        if rt.exit_code is .Some(code) {
+                            exit_code = code
+                        } else {
+                            std.sys.Stdio.eprintln(format_diag(d))
+                            exit_code = 1
+                        }
                     }
                 }
             }
