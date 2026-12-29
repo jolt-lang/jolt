@@ -155,6 +155,23 @@
 ;; (catch java.io.IOException …) can see and which prints with no class on it.
 ;; A piped stream does not close its port (it marks the shared pipe), so this
 ;; leaves those to pipe-read!'s own "Pipe closed".
+;; ByteArrayInputStream.close does nothing: the array reads on. A BufferedInputStream
+;; over one works its port, so closing that leaves the port open and gives the
+;; wrapper alone a closed one. A DataInputStream closes the stream it was made over
+;; and is as readable as that then is.
+(define byte-array-port-name "java.io.ByteArrayInputStream")
+(define data-source-slot 12)
+(define (open-byte-array-port bv)
+  (let ((p (open-bytevector-input-port bv))) (set-port-name! p byte-array-port-name) p))
+(define (byte-array-port? p) (eq? (port-name p) byte-array-port-name))
+(define closed-byte-port (let ((p (open-bytevector-input-port (bytevector)))) (close-port p) p))
+(define (close-over-byte-array! self)
+  (let* ((st (jhost-state self))
+         (source (and (fx>? (vector-length st) data-source-slot) (vector-ref st data-source-slot))))
+    (cond (source (record-method-dispatch source "close" jolt-nil)
+                  (vector-set! st 0 (vector-ref (jhost-state source) 0)))
+          ((not (equal? (stream-class self) "java.io.ByteArrayInputStream"))
+           (vector-set! st 0 closed-byte-port)))))
 (define (in-stream-live-port self)
   (let ((port (in-stream-port self)))
     (if (port-closed? port) (io-throw "Stream closed") port)))
@@ -465,9 +482,10 @@
                                  (set-port-input-size! (in-stream-port self) 0)))
                            (p (pipe-close-read! p))
                            (sq (sq))
+                           ((byte-array-port? (in-stream-port self)) (close-over-byte-array! self))
                            (else (close-port (in-stream-port self)))))
                    jolt-nil))
-   (cons "connect" (lambda (self other) (pipe-connect! self other) jolt-nil))
+   (cons "connect" (lambda (self other) (pipe-connect-method self other)))
    ;; readNBytes(len) reads UP TO len bytes and answers what it got — unlike
    ;; read(byte[],off,len), it does not stop at the first short read, and it
    ;; answers an empty array at EOF rather than -1.
@@ -543,7 +561,12 @@
 ;; flush and a second close are no-ops after close on the JVM, so those two
 ;; ask port-closed? themselves rather than come through here.
 (define (out-stream-live-port self)
-  (let ((port (out-stream-port self)))
+  (let ((port (out-stream-port self)) (pipe (piped-pipe self)))
+    ;; asked before the port buffers a byte the pipe would refuse, which a later
+    ;; flush or close would try to hand over again
+    (when pipe
+      (cond ((not (jpipe-connected? pipe)) (io-throw "Pipe not connected"))
+            ((or (jpipe-rclosed? pipe) (jpipe-wclosed? pipe)) (io-throw "Pipe closed"))))
     (if (port-closed? port) (io-throw "Stream closed") port)))
 (define (make-out-stream port) (make-jhost "out-stream" (vector port #f #f)))
 (define (bv-concat a b)
@@ -580,12 +603,12 @@
      (let ((bv (na-bytearray->bv x)))
        (if (pair? rest)
            (let ((off (jolt-box-int (car rest))) (len (jolt-box-int (cadr rest))))
-             (jvm-range-check 'IndexOutOfBoundsException (bytevector-length bv) off (+ off len))
+             (check-from-index-size off len (bytevector-length bv) #f)
              (out-stream-put! self bv off len))
            (out-stream-put! self bv 0 (bytevector-length bv)))))
     ((bytevector? x) (out-stream-put! self x 0 (bytevector-length x)))
     ((jolt-nil? x) (throw-null-array "b"))
-    (else (throw-jvm (quote IllegalArgumentException) "OutputStream/write: unsupported argument")))
+    (else (no-method-throw "write" self (fx+ 1 (length rest)))))
   ;; a pipe's whole point is that the reader sees the write; Chez
   ;; buffers a custom output port, so a producer streaming into a
   ;; response body would otherwise stall until close.
@@ -615,7 +638,9 @@
             (else (close-port (out-stream-port self))))))
   jolt-nil)
 (define (out-stream-write-to! self out)
-  (when (jolt-nil? out) (throw-jvm 'NullPointerException jolt-nil))
+  (when (jolt-nil? out)
+    (throw-jvm 'NullPointerException
+               (jolt-null-invoke "java.io.OutputStream.write(byte[], int, int)" "out")))
   (let ((bv (na-byte-array (bytevector-copy (baos-bytes self)))))
     (record-method-dispatch out "write"
       (list->cseq (list bv (->num 0) (->num (ja-len bv)))))
@@ -633,21 +658,39 @@
     (baos-exclusive st
       (begin ((vector-ref st 1)) (vector-set! st 2 (make-bytevector 0)) (vector-set! st 10 0)))
     jolt-nil))
+;; A method only ByteArrayOutputStream has. Another stream has no lock for E to
+;; take, so it answers as for any method its class lacks: toString is Object's.
+(define-syntax baos-method
+  (syntax-rules ()
+    ((_ name (self arg ...) e)
+     (cons name (lambda (self arg ...)
+                  (if (vector-ref (jhost-state self) 1)
+                      e
+                      (dispatch-miss self name (list arg ...))))))))
 (register-host-methods! "out-stream"
   (list
    (cons "write" out-stream-write!)
    (cons "flush" out-stream-flush!)
    (cons "close" out-stream-close!)
-   (cons "connect" (lambda (self other) (pipe-connect! self other) jolt-nil))
-   (cons "toByteArray" (lambda (self) (na-byte-array (bytevector-copy (baos-bytes self)))))
+   (cons "connect" (lambda (self other) (pipe-connect-method self other)))
+   (baos-method "toByteArray" (self) (na-byte-array (bytevector-copy (baos-bytes self))))
    ;; ByteArrayOutputStream.writeTo: the buffered bytes, as one write(b, 0, n)
    ;; to OUT, and a nil OUT is the JDK's NullPointerException. Its writeBytes is
    ;; below, after DataOutputStream's writeBytes(String) shares the name.
-   (cons "writeTo" out-stream-write-to!)
+   (baos-method "writeTo" (self out) (out-stream-write-to! self out))
    (cons "size" out-stream-size)
-   (cons "reset" out-stream-reset!)
-   (cons "toString" (lambda (self . cs) (decode-bytevector (baos-bytes self)
-                                          (if (pair? cs) (list (jolt-str-piece (car cs))) '()))))))
+   (baos-method "reset" (self) (out-stream-reset! self))
+   (cons "toString"
+         (lambda (self . cs)
+           (if (and (vector-ref (jhost-state self) 1) (or (null? cs) (null? (cdr cs))))
+               (baos-text (baos-bytes self) cs)
+               (dispatch-miss self "toString" cs))))))
+;; toString(), toString(String or Charset) and the deprecated toString(int hibyte)
+(define (baos-text bv cs)
+  (cond ((null? cs) (decode-bytevector bv '()))
+        ((jolt-nil? (car cs)) (throw-jvm 'NullPointerException jolt-nil))
+        ((number? (car cs)) (string-from-hibyte-bv bv 0 (bytevector-length bv) (car cs)))
+        (else (decode-bytevector bv (list (jolt-str-piece (car cs)))))))
 ;; (str baos) is its toString — the collected bytes as text — as str is on the
 ;; JVM. It rendered as #object[java.io.OutputStream]; transit clients read the
 ;; payload back with (str baos).
@@ -980,11 +1023,15 @@
                (vector-set! v (fx+ off i) (string-ref s i))))))
       (else (char-reader-read-elementwise! self buf off len)))))
 
+;; A closed Reader's JVM IOException, where the port would raise a classless error
+(define (char-reader-live! self)
+  (when (port-closed? (char-reader-port self)) (io-throw "Stream closed")))
 (register-host-methods! "char-reader"
   (list
    (cons "read"
          (with-charbuffer-read
          (lambda (self . rest)
+           (char-reader-live! self)
            (if (null? rest)
                (let ((c (char-reader-get-char self))) (if (eof-object? c) -1 (->num (char->integer c))))
                (let-values (((buf off len) (reader-read-buf-args rest)))
@@ -995,7 +1042,10 @@
                      (let ((l (char-reader-line self)))
                        (if (eof-object? l) (make-stream 'ref (list->cseq (reverse acc))) (loop (cons l acc)))))))
    (cons "ready" char-reader-ready?)
-   (cons "skip" (lambda (self n) (let loop ((i 0) (k (jnum->exact n)))
+   (cons "skip" (lambda (self n)
+                                 (reader-skip-check! n)
+                                 (when (> n 0) (char-reader-live! self))
+                                 (let loop ((i 0) (k (jnum->exact n)))
                                    (if (or (>= i k) (eof-object? (char-reader-get-char self))) (->num i)
                                        (loop (+ i 1) k)))))
    (cons "close" (lambda (self) (close-port (char-reader-port self)) jolt-nil))
@@ -1240,7 +1290,7 @@
           (vector-set! st 3 (vector-ref st 4))
           (string-append head (drain-inner inner))))))
 (define (ra-skip self n)
-  (when (< n 0) (throw-jvm (quote IllegalArgumentException) "skip value is negative"))
+  (reader-skip-check! n)
   (ra-open! self)
   (let ((st (jhost-state self)))
     (let loop ((r n))
@@ -1793,7 +1843,7 @@
   (lambda (bytes . rest)
     (let ((bv (src-bytevector bytes)))
       (stream-classed!
-        (make-in-stream-markable (open-bytevector-input-port
+        (make-in-stream-markable (open-byte-array-port
                          (if (>= (length rest) 2)
                              (let ((off (jnum->exact (car rest))) (len (jnum->exact (cadr rest))))
                                (let ((sub (make-bytevector len))) (bytevector-copy! bv off sub 0 len) sub))
@@ -2157,7 +2207,8 @@
              (not (in-stream-replay inner))
              (not (piped-pipe inner))
              (not (in-stream-sequence-close inner)))
-        (let ((v (make-vector (fx+ dis-native-null-slot 1) #f)))
+        (let ((v (make-vector (fx+ data-source-slot 1) #f)))
+          (vector-set! v data-source-slot inner)
           (vector-set! v 0 (vector-ref (jhost-state inner) 0))
           (vector-set! v 1 (vector-ref (jhost-state inner) 1))
           (vector-set! v 2 (vector-ref (jhost-state inner) 2))
@@ -2322,12 +2373,13 @@
 (register-host-methods! "out-stream"
   (data-output-members data-out-emit! data-out-emit1! data-out-stream?))
 ;; writeBytes is DataOutputStream's writeBytes(String) on a data stream and
-;; ByteArrayOutputStream's writeBytes(byte[]) -- write(b, 0, b.length) -- on any
-;; other; a nil array is the JDK's NullPointerException.
+;; ByteArrayOutputStream's writeBytes(byte[]) -- write(b, 0, b.length) -- on that
+;; one, where a nil array is the JDK's NullPointerException. No other stream has it.
 (wrap-host-method! "out-stream" "writeBytes"
   (lambda (old)
     (lambda (self x)
       (cond ((data-out-stream? self) (old self x))
+            ((not (vector-ref (jhost-state self) 1)) (dispatch-miss self "writeBytes" (list x)))
             ((jolt-nil? x) (throw-null-array "b"))
             (else (record-method-dispatch self "write" (list->cseq (list x))) jolt-nil)))))
 (wrap-host-method! "out-stream" "write"
@@ -3139,7 +3191,10 @@
         (cons "toString" host-object-tostring)))
 
 (reg-ctor! '("ByteArrayOutputStream" "java.io.ByteArrayOutputStream")
-  (lambda _
+  (lambda size
+    (when (and (pair? size) (number? (car size)) (< (car size) 0))
+      (throw-jvm 'IllegalArgumentException
+                 (string-append "Negative initial size: " (jolt-str-piece (car size)))))
     (call-with-values open-bytevector-output-port
       (lambda (port extract)
         (stream-classed!
@@ -3691,6 +3746,7 @@
 ;; string cursor. Only the first drain was slow, and only because of how it
 ;; asked for the characters.
 (define (char-reader-drain self)
+  (char-reader-live! self)
   (let ((out (open-output-string))
         (port (char-reader-port self)))
     ;; the pending \r that char-reader-line may have left sits ABOVE the port
@@ -4855,9 +4911,9 @@
   ;; under the pipe mutex (`make pipescaling` gates the shape). nbytes counts
   ;; what is queued and unread, so available is O(1).
   (fields mu cv (mutable front) (mutable rear) (mutable pos) (mutable nbytes)
-          (mutable wclosed?) (mutable rclosed?))
-  (nongenerative jpipe-v2))
-(define (new-jpipe) (make-jpipe (make-mutex) (jolt-make-cv) '() '() 0 0 #f #f))
+          (mutable wclosed?) (mutable rclosed?) (mutable connected?))
+  (nongenerative jpipe-v3))
+(define (new-jpipe) (make-jpipe (make-mutex) (jolt-make-cv) '() '() 0 0 #f #f #f))
 
 ;; the queue's dequeue end, rebalancing rear->front when front has drained.
 (define (jpipe-front! p)
@@ -4873,8 +4929,7 @@
 
 (define (pipe-write! p bv start count)
   (jolt-with-mutex (jpipe-mu p)
-    (when (jpipe-rclosed? p) (io-throw "Read end dead"))
-    (when (jpipe-wclosed? p) (io-throw "Pipe closed"))
+    (when (or (jpipe-rclosed? p) (jpipe-wclosed? p)) (io-throw "Pipe closed"))
     (let ((chunk (make-bytevector count)))
       (bytevector-copy! bv start chunk 0 count)
       (jpipe-rear-set! p (cons chunk (jpipe-rear p)))
@@ -4890,6 +4945,7 @@
   (jolt-cv-wait (jpipe-mu p) (jpipe-cv p) #f
     (lambda (_timed-out?)
       (cond
+        ((not (jpipe-connected? p)) (io-throw "Pipe not connected"))
         ((jpipe-rclosed? p) (io-throw "Pipe closed"))
         ((pair? (jpipe-front! p))
          (let* ((head (car (jpipe-front p)))
@@ -4909,8 +4965,7 @@
 ;; estimate — the running byte count writes maintain and reads drain.
 (define (pipe-available p)
   (jolt-with-mutex (jpipe-mu p)
-    (when (jpipe-rclosed? p) (io-throw "Pipe closed"))
-    (jpipe-nbytes p)))
+    (if (jpipe-rclosed? p) 0 (jpipe-nbytes p))))
 
 (define (pipe-close-write! p)
   (jolt-with-mutex (jpipe-mu p)
@@ -4928,34 +4983,72 @@
 (define (piped-pipe x) (let ((c (piped-cell x))) (and c (unbox c))))
 
 ;; connect joins the two ends onto ONE pipe. Either end may be the receiver, and
-;; either may already have been connected, so both boxes are pointed at the same
-;; buffer rather than one adopting the other's.
-(define (pipe-connect! a b)
-  (let ((ca (piped-cell a)) (cb (piped-cell b)))
-    (unless (and ca cb) (io-throw "Not a piped stream"))
-    (let ((shared (unbox ca)))
-      (set-box! cb shared))))
+;; both boxes are pointed at the receiver's buffer; an end that has been connected
+;; stays so, and is refused a second time. OTHER is the opposite end, checked by
+;; the caller.
+(define (pipe-connect! self other)
+  (let ((cs (piped-cell self)) (co (piped-cell other)))
+    (when (or (jpipe-connected? (unbox cs)) (jpipe-connected? (unbox co)))
+      (io-throw "Already connected"))
+    (jpipe-connected?-set! (unbox cs) #t)
+    (set-box! co (unbox cs))))
+(define (piped-in-stream? x) (and (jhost? x) (string=? (jhost-tag x) "in-stream") (piped-cell x) #t))
+(define (piped-out-stream? x) (and (out-stream? x) (piped-cell x) #t))
+;; PipedInputStream.connect(PipedOutputStream) and its mirror; a stream that is no
+;; pipe has no such method.
+(define (pipe-connect-method self other)
+  (cond ((piped-out-stream? self) (piped-out-connect! self other))
+        ((piped-in-stream? self)
+         (cond ((jolt-nil? other) (throw-pipe-source-null))
+               ((piped-out-stream? other) (pipe-connect! self other))
+               (else (jolt-checkcast-fail other "java.io.PipedOutputStream"))))
+        (else (dispatch-miss self "connect" (list other))))
+  jolt-nil)
+(define (piped-out-connect! self other)
+  (cond ((jolt-nil? other) (throw-jvm 'NullPointerException jolt-nil))
+        ((piped-in-stream? other) (pipe-connect! self other))
+        (else (jolt-checkcast-fail other "java.io.PipedInputStream"))))
+(define (throw-pipe-source-null)
+  (throw-jvm 'NullPointerException
+             (jolt-null-invoke "java.io.PipedOutputStream.connect(java.io.PipedInputStream)" "src")))
 
-(define (make-piped-in-stream . rest)
+;; PipedInputStream() | (int size) | (PipedOutputStream) | (PipedOutputStream, int
+;; size). The queue is unbounded, so a size is checked and otherwise unused: a
+;; writer never waits for the reader.
+(define make-piped-in-stream
+  (let ((no-ctor (lambda () (throw-no-ctor "java.io.PipedInputStream")))
+        (size! (lambda (n) (unless (> n 0) (throw-jvm 'IllegalArgumentException "Pipe Size <= 0")))))
+    (case-lambda
+      (() (new-piped-in-stream))
+      ((x) (cond ((ctor-int-arg? x) (size! x) (new-piped-in-stream))
+                 ((jolt-nil? x) (throw-pipe-source-null))
+                 ((piped-out-stream? x)
+                  (let ((self (new-piped-in-stream))) (pipe-connect! self x) self))
+                 (else (no-ctor))))
+      ((x n) (unless (and (ctor-int-arg? n) (or (jolt-nil? x) (piped-out-stream? x))) (no-ctor))
+             (size! n)
+             (make-piped-in-stream x))
+      ((x n . more) (no-ctor)))))
+(define (new-piped-in-stream)
   (let* ((cell (box (new-jpipe)))
          (port (make-custom-binary-input-port
                 "piped-input"
                 (lambda (bv start count) (pipe-read! (unbox cell) bv start count))
-                #f #f (lambda () #f)))
-         (self (stream-classed! (make-jhost "in-stream" (vector port #f 0 cell)) "java.io.PipedInputStream")))
-    (when (pair? rest) (pipe-connect! self (car rest)))
-    self))
+                #f #f (lambda () #f))))
+    (stream-classed! (make-jhost "in-stream" (vector port #f 0 cell)) "java.io.PipedInputStream")))
 
-(define (make-piped-out-stream . rest)
-  (let* ((cell (box (new-jpipe)))
-         (port (make-custom-binary-output-port
-                "piped-output"
-                (lambda (bv start count) (pipe-write! (unbox cell) bv start count))
-                #f #f (lambda () #f)))
-         (self (stream-classed! (make-jhost "out-stream" (vector port #f #f cell #f #f #f #f))
-                                "java.io.PipedOutputStream")))
-    (when (pair? rest) (pipe-connect! self (car rest)))
-    self))
+;; PipedOutputStream() | (PipedInputStream)
+(define make-piped-out-stream
+  (case-lambda
+    (() (let* ((cell (box (new-jpipe)))
+               (port (make-custom-binary-output-port
+                      "piped-output"
+                      (lambda (bv start count) (pipe-write! (unbox cell) bv start count))
+                      #f #f (lambda () #f))))
+          (stream-classed! (make-jhost "out-stream" (vector port #f #f cell #f #f #f #f))
+                           "java.io.PipedOutputStream")))
+    ((sink) (let ((self (make-piped-out-stream))) (piped-out-connect! self sink) self))
+    ((sink . more) (throw-no-ctor "java.io.PipedOutputStream"))))
 
 (register-class-ctor! "PipedInputStream" make-piped-in-stream)
 (register-class-ctor! "java.io.PipedInputStream" make-piped-in-stream)

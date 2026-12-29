@@ -285,3 +285,27 @@
             (else
              (let ((next (get-next src)))
                (and next (lp1 next (get-start next) state)))))))))))
+
+;; jolt: the (?i) form of a character set. irregex folds a range by its two ends,
+;; and only when both are letters, so [Z-b] matched nothing under (?i), and [!-Z]
+;; missed the lower-case letters. The ASCII letters a range overlaps are folded
+;; here; the part from U+00C0 up keeps irregex's fold of the ends.
+(define (cset-case-insensitive a)
+  (define (shifted res lo hi from to by)
+    (let ((lo (if (char<? lo from) from lo)) (hi (if (char>? hi to) to hi)))
+      (if (char>? lo hi)
+          res
+          (cset-union res (range->cset (integer->char (+ (char->integer lo) by))
+                                       (integer->char (+ (char->integer hi) by)))))))
+  (let lp ((ls (vector->list a)) (res a))
+    (if (null? ls)
+        res
+        (let* ((lo (caar ls)) (hi (cdar ls))
+               (res (shifted res lo hi #\A #\Z 32))
+               (res (shifted res lo hi #\a #\z -32))
+               (lo (if (char<? lo #\xC0) #\xC0 lo)))
+          (lp (cdr ls)
+              (if (and (char<=? lo hi) (char-alphabetic? lo) (char-alphabetic? hi))
+                  (let ((alo (char-altcase lo)) (ahi (char-altcase hi)))
+                    (if (char<=? alo ahi) (cset-union res (range->cset alo ahi)) res))
+                  res))))))

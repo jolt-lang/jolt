@@ -924,17 +924,6 @@
            :jvm "throws ClassCastException"
            :jolt "97.0"}
    :note "(int \\a) / (long \\a) / (short \\a) / (byte \\a) are 97 on BOTH runtimes; only the float widths differ, unchecked-float and unchecked-double with them."}
-  ;; An untyped aget and nth are one read in jolt (jolt-nth), and they refuse an
-  ;; index with aget's words. nth goes through java.lang.reflect.Array on the JVM,
-  ;; which gives the same exception no message.
-  {:category :impl-detail
-   :behavior "(nth (int-array 2) 5)"
-   :jvm "ArrayIndexOutOfBoundsException with no message"
-   :jolt "ArrayIndexOutOfBoundsException \"Index 5 out of bounds for length 2\", as aget's"
-   :check {:expr "(try (nth (int-array 2) 5) (catch ArrayIndexOutOfBoundsException e (ex-message e)))"
-           :jvm "nil"
-           :jolt "\"Index 5 out of bounds for length 2\""}
-   :note "An index that is no number is refused as aget's too: cast to Character, where nth's is cast to Number."}
   ;; jolt's strings are indexed by Unicode CODE POINT where the JVM's are indexed
   ;; by UTF-16 code unit, and (char n) follows the string model rather than the
   ;; JVM's 16-bit char: it has to accept the whole scalar-value range or it could
@@ -2344,18 +2333,6 @@
            :jvm "throws IllegalArgumentException"
            :jolt "4464"}
    :note "(short 70000) throws on both; portable code passes (short v) or (unchecked-short v)."}
-  ;; nth on an array reads through java.lang.reflect.Array.get on the JVM, whose
-  ;; ArrayIndexOutOfBoundsException carries no message, while aget's array
-  ;; access carries "Index 5 out of bounds for length 1". jolt lowers an untyped
-  ;; aget to nth, so the two share one read and one message: aget's. #2045.
-  {:category :host-model
-   :behavior "(nth (long-array 1) 5) — the message of an out-of-range nth on an array"
-   :jvm "ArrayIndexOutOfBoundsException with no message"
-   :jolt "ArrayIndexOutOfBoundsException \"Index 5 out of bounds for length 1\", aget's message"
-   :check {:expr "(try (nth (long-array 1) 5) (catch ArrayIndexOutOfBoundsException e (ex-message e)))"
-           :jvm "nil"
-           :jolt "\"Index 5 out of bounds for length 1\""}
-   :note "The exception class matches; only the message differs. nth on a vector, list or seq has no message on both."}
 ]
  :entries
  [;; sorted-map/sorted-set are a B+tree, not PersistentTreeMap's red-black tree,

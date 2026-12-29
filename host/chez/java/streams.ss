@@ -394,10 +394,11 @@
    (cons "skip" (lambda (s n) (stream-derive s (stream-kind s) (lambda (xs) (st-drop (jnum->exact n) xs)) (cons 'skip (jnum->exact n)))))
    (cons "distinct" (lambda (s) (stream-derive s (stream-kind s) st-distinct 'distinct)))
    (cons "sorted" (lambda (s . cmp)
+                    (when (and (pair? cmp) (jolt-nil? (car cmp))) (throw-jvm 'NullPointerException jolt-nil))
                     (stream-derive s (stream-kind s)
                       (lambda (xs) (list->cseq (jcoll-sorted (seq->list (jolt-seq xs))
                                                              (if (pair? cmp) (car cmp) jolt-nil))))
-                      (if (and (pair? cmp) (not (jolt-nil? (car cmp)))) 'sorted-by 'sorted))))
+                      (if (pair? cmp) 'sorted-by 'sorted))))
    (cons "takeWhile" (lambda (s p) (stream-derive s (stream-kind s) (lambda (xs) (st-take-while (st-test p) xs)) 'filter)))
    (cons "dropWhile" (lambda (s p) (stream-derive s (stream-kind s) (lambda (xs) (st-drop-while (st-test p) xs)) 'filter)))
    ;; sequential execution is all there is, so these are the stream itself

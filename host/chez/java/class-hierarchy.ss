@@ -1781,6 +1781,7 @@
 (jch-register-supers! "java.nio.file.Path" '("java.lang.Comparable" "java.lang.Iterable" "java.nio.file.Watchable"))
 (jch-register-supers! "java.nio.file.Watchable" '())
 (jch-register-supers! "java.nio.file.DirectoryStream" '("java.io.Closeable" "java.lang.Iterable"))
+(jch-register-supers! "java.nio.file.SimpleFileVisitor" '("java.nio.file.FileVisitor"))
 (jch-register-supers! "java.nio.file.FileSystem" '())
 (jch-register-supers! "java.nio.file.PathMatcher" '())
 ;; the option interfaces, and the option enums that implement them (declared

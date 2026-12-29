@@ -86,7 +86,7 @@
 
 (statics! ["Year" "java.time.Year"]
   {"of"    (fn [y] (year (u/->long y)))
-   "now"   (fn [& args] (year (first (civil-from-days (u/floor-div (impl/clock-millis (first args)) 86400000)))))
+   "now"   (fn [& args] (year (first (civil-from-days (apply impl/local-day args)))))
    "isLeap" (fn [y] (u/leap? (u/->long y)))
    "parse" (fn [s & _] (year (parse-year (str s))))
    "MIN_VALUE" -999999999
@@ -154,7 +154,7 @@
 
 (statics! ["YearMonth" "java.time.YearMonth"]
   {"of"    (fn [y m] (ym-of (u/->long y) (e/month-num m)))
-   "now"   (fn [& args] (let [[y m _] (civil-from-days (u/floor-div (impl/clock-millis (first args)) 86400000))] (year-month y m)))
+   "now"   (fn [& args] (let [[y m _] (civil-from-days (apply impl/local-day args))] (year-month y m)))
    "parse" (fn [s & _] (let [[y m] (parse-year-month (str s))] (year-month y m)))})
 
 ;; --- MonthDay ----------------------------------------------------------------
@@ -202,4 +202,4 @@
 (statics! ["MonthDay" "java.time.MonthDay"]
   {"of" (fn [m d] (md-of (e/month-num m) (u/->long d)))
    "parse" (fn [s & _] (let [[m d] (parse-month-day (str s))] (month-day m d)))
-   "now" (fn [& args] (let [[_ m dd] (civil-from-days (u/floor-div (impl/clock-millis (first args)) 86400000))] (month-day m dd)))})
+   "now" (fn [& args] (let [[_ m dd] (civil-from-days (apply impl/local-day args))] (month-day m dd)))})

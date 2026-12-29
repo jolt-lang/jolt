@@ -279,13 +279,23 @@
 ;; base java.time.Instant — ONE representation. The base (stdlib/jolt/time/instant.clj)
 ;; installs its epoch-nanos ctor through set-instant-ctor! when it loads; autoload
 ;; the base the first time the bridge is used, so .toInstant works with no
-;; dependency (RFC 0008). mk-instant takes epoch-ms (its many ms-based call sites).
+;; dependency (RFC 0008). mk-instant takes epoch-ms (its many ms-based call sites),
+;; mk-instant-ns nanos. A runtime method that answers one is in host-static.ss
+;; core-provider-methods, so `jolt build` carries the base for a call to it.
 (define jt-instant-hook #f)
 (def-var! "jolt.host" "set-instant-ctor!"
   (lambda (f) (set! jt-instant-hook (lambda (nanos) (jolt-invoke f nanos))) jolt-nil))
-(define (mk-instant ms)
+(define (mk-instant-ns nanos)
   (unless jt-instant-hook (load-namespace "jolt.time.base"))
-  (jt-instant-hook (* (ms->exact ms) 1000000)))
+  (jt-instant-hook nanos))
+(define (mk-instant ms) (mk-instant-ns (* (ms->exact ms) 1000000)))
+;; java.time.InstantSource's default millis, which Clock has too: a proxy or reify
+;; of either supplies instant alone.
+(register-abstract-methods! "java.time.InstantSource"
+  (list (cons "millis"
+              (lambda (self)
+                (record-method-dispatch (record-method-dispatch self "instant" jolt-nil)
+                                        "toEpochMilli" jolt-nil)))))
 ;; java.util.Locale is only meaningful for formatting, which is the jolt-lang/time
 ;; library (DateTimeFormatter and localized names). The library owns the single
 ;; Locale registration; core does not carry a second one (RFC 0008). Where a core

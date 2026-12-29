@@ -464,79 +464,126 @@
 ;; So on Windows both "/" and "\" separate, which is also how the JDK's Globs
 ;; reads a Windows pattern. On POSIX "\" stays an ordinary filename character:
 ;; a file really named a\b is matched by "a\\b" and not by "a/b".
-(define (nio-bad-glob msg) (jolt-throw (jolt-ex-info (string-append "invalid glob: " msg) empty-pmap)))
-(define (npath-glob->regex pattern) (npath-glob->regex-for (nio-windows?) pattern))
+;;
+;; A glob the JDK's Globs refuses is its PatternSyntaxException, with the glob
+;; itself as the pattern and the index the JDK names.
+(define (nio-bad-glob desc idx pattern)
+  (jolt-throw
+   (jolt-host-throwable/detail "java.util.regex.PatternSyntaxException"
+     (pattern-syntax-message desc idx pattern)
+     (vector desc idx pattern))))
 (define (npath-glob->regex-for windows? pattern)
-  (let ((n (string-length pattern))
-        ;; one segment's worth of any character: everything but a separator
-        (not-sep (if windows? "[^/\\\\]" "[^/]"))
-        ;; an escaped "\" — the separator babashka.fs wrote on Windows, and a
-        ;; literal backslash everywhere else
-        (esc-backslash (if windows? "[/\\\\]" "\\\\")))
-    (let loop ((i 0) (out "^") (brace #f) (class #f))   ; brace = inside {}, class = inside []
-      (if (>= i n)
-          (cond (brace (nio-bad-glob "missing '}'"))
-                (class (nio-bad-glob "missing ']'"))
-                (else (string-append out "$")))
-          (let ((c (string-ref pattern i)))
-             (cond
-              ((and (char=? c #\*) (< (+ i 1) n) (char=? (string-ref pattern (+ i 1)) #\*))
-               (loop (+ i 2) (string-append out (if class "\\*\\*" ".*")) brace class))
-              ((char=? c #\*) (loop (+ i 1) (string-append out (if class "\\*" (string-append not-sep "*"))) brace class))
-              ((char=? c #\?) (loop (+ i 1) (string-append out (if class "\\?" not-sep)) brace class))
-              ((and class (char=? c #\!) (char=? (string-ref out (- (string-length out) 1)) #\[))
-               (loop (+ i 1) (string-append out "^") brace class))
-              ((char=? c #\{) (if brace (nio-bad-glob "nested '{'") (loop (+ i 1) (string-append out "(") #t class)))
-              ((char=? c #\}) (loop (+ i 1) (string-append out ")") #f class))
-              ((char=? c #\,) (loop (+ i 1) (string-append out (if brace "|" ",")) brace class))
-              ((char=? c #\[) (loop (+ i 1) (string-append out "[") brace #t))
-              ((char=? c #\]) (loop (+ i 1) (string-append out "]") brace #f))
-              ((char=? c #\\)
-               (if (< (+ i 1) n)
-                   ;; a "\\" pair outside a character class is the one the
-                   ;; Windows rewrite writes for a separator; inside a class it
-                   ;; is a literal, since [/\] would name two members there
-                   (let ((next (string-ref pattern (+ i 1))))
-                     (loop (+ i 2)
-                           (string-append out (if (and (char=? next #\\) (not class))
-                                                  esc-backslash
-                                                  (string-append "\\" (string next))))
-                           brace class))
-                   (nio-bad-glob "no character to escape after '\\'")))
-              ;; a "/" in a Windows pattern is a separator, as the JDK's
-              ;; Windows glob reads it, and the path it meets renders "\\"
-              ((and windows? (char=? c #\/) (not class))
-               (loop (+ i 1) (string-append out esc-backslash) brace class))
-              ((memv c '(#\. #\( #\) #\^ #\$ #\+ #\|))
-               (loop (+ i 1) (string-append out "\\" (string c)) brace class))
-              (else (loop (+ i 1) (string-append out (string c)) brace class))))))))
+  (define n (string-length pattern))
+  (define (at i) (and (< i n) (string-ref pattern i)))
+  (define (regex-meta? c) (memv c '(#\. #\^ #\$ #\+ #\{ #\[ #\] #\| #\( #\))))
+  (define (glob-meta? c) (memv c '(#\\ #\* #\? #\[ #\{)))
+  ;; one segment's worth of any character: everything but a separator
+  (define not-sep (if windows? "[^/\\\\]" "[^/]"))
+  ;; an escaped "\" — the separator babashka.fs wrote on Windows, and a
+  ;; literal backslash everywhere else
+  (define esc-backslash (if windows? "[/\\\\]" "\\\\"))
+  (define (class-separator? c) (or (char=? c #\/) (and windows? (char=? c #\\))))
+  ;; [...] from I, the character after the "[". It never matches a separator, so it
+  ;; is intersected with not-sep, and naming one is an error. "\" is an ordinary
+  ;; character here. START is the character a "-" would make a range from, or #f.
+  (define (char-class i out brace)
+    (let*-values (((i out) (cond ((eqv? (at i) #\^) (values (+ i 1) (string-append out "\\^")))
+                                 ((eqv? (at i) #\!) (values (+ i 1) (string-append out "^")))
+                                 (else (values i out))))
+                  ;; a leading "-", which cannot follow a literal "^"
+                  ((i out) (if (and (eqv? (at i) #\-) (not (eqv? (at (- i 1)) #\^)))
+                               (values (+ i 1) (string-append out "-"))
+                               (values i out))))
+      (let member ((i i) (out out) (start #f))
+        (let ((c (at i)))
+          (cond
+            ((not c) (nio-bad-glob "Missing ']" (- i 1) pattern))
+            ((char=? c #\]) (loop (+ i 1) (string-append out "]]") brace))
+            ((class-separator? c) (nio-bad-glob "Explicit 'name separator' in class" i pattern))
+            ((char=? c #\-)
+             (let ((end (at (+ i 1))))
+               (cond
+                 ((not start) (nio-bad-glob "Invalid range" i pattern))
+                 ((not end) (nio-bad-glob "Missing ']" (+ i 1) pattern))
+                 ((char=? end #\]) (loop (+ i 2) (string-append out "-]]") brace))
+                 ((char<? end start) (nio-bad-glob "Invalid range" (- i 1) pattern))
+                 (else (member (+ i 2) (string-append out "-" (string end)) #f)))))
+            (else
+             (member (+ i 1)
+                     (string-append out
+                                    (if (or (memv c '(#\\ #\[))
+                                            (and (char=? c #\&) (eqv? (at (+ i 1)) #\&)))
+                                        "\\" "")
+                                    (string c))
+                     c)))))))
+  (define (loop i out brace)                    ; brace = inside {}
+    (let ((c (at i)))
+      (cond
+        ((not c)
+         (when brace (nio-bad-glob "Missing '}" (- i 1) pattern))
+         (string-append out "$"))
+        ((char=? c #\\)
+         (let ((next (at (+ i 1))))
+           (unless next (nio-bad-glob "No character to escape" i pattern))
+           (loop (+ i 2)
+                 (string-append out (cond ((char=? next #\\) esc-backslash)
+                                          ((or (glob-meta? next) (regex-meta? next))
+                                           (string #\\ next))
+                                          (else (string next))))
+                 brace)))
+        ((char=? c #\*)
+         (if (eqv? (at (+ i 1)) #\*)
+             (loop (+ i 2) (string-append out ".*") brace)
+             (loop (+ i 1) (string-append out not-sep "*") brace)))
+        ((char=? c #\?) (loop (+ i 1) (string-append out not-sep) brace))
+        ((char=? c #\[) (char-class (+ i 1) (string-append out "[" not-sep "&&[") brace))
+        ((char=? c #\{)
+         (when brace (nio-bad-glob "Cannot nest groups" i pattern))
+         (loop (+ i 1) (string-append out "(?:(?:") #t))
+        ((and brace (char=? c #\})) (loop (+ i 1) (string-append out "))") #f))
+        ((and brace (char=? c #\,)) (loop (+ i 1) (string-append out ")|(?:") #t))
+        ;; a "/" in a Windows pattern is a separator, as the JDK's
+        ;; Windows glob reads it, and the path it meets renders "\\"
+        ((and windows? (char=? c #\/)) (loop (+ i 1) (string-append out esc-backslash) brace))
+        ((regex-meta? c) (loop (+ i 1) (string-append out "\\" (string c)) brace))
+        (else (loop (+ i 1) (string-append out (string c)) brace)))))
+  (loop 0 "^" #f))
+
+;; The regex a filesystem matches names with, from SOURCE. A Windows one ignores
+;; case, as the JDK's compiles it CASE_INSENSITIVE | UNICODE_CASE; SOURCE compiles
+;; alone first, so a syntax error names it and not the flags.
+(define (npath-name-pattern windows? source)
+  (let ((rx (jolt-re-pattern source)))
+    (if windows? (jolt-re-pattern (string-append "(?iu)" source)) rx)))
 
 ;; getPathMatcher("glob:..."|"regex:...") -> a matcher jhost; .matches(path) is
 ;; a whole-string match of the compiled pattern against the path's string form.
-(define (npath-make-matcher-on windows? syntax-and-pattern)
-  (let* ((idx (let loop ((i 0)) (cond ((>= i (string-length syntax-and-pattern)) #f)
-                                      ((char=? (string-ref syntax-and-pattern i) #\:) i)
-                                      (else (loop (+ i 1))))))
-         (syntax (if idx (substring syntax-and-pattern 0 idx) "glob"))
-         (pat (if idx (substring syntax-and-pattern (+ idx 1) (string-length syntax-and-pattern)) syntax-and-pattern))
-         (rx (jolt-re-pattern (cond ((string=? syntax "glob") (npath-glob->regex-for windows? pat))
-                                    ((string=? syntax "regex") pat)
-                                    (else (throw-jvm (quote UnsupportedOperationException) (string-append "unrecognized path-matcher syntax: " (jolt-final-str syntax))))))))
-    (make-jhost "nio-path-matcher" rx)))
-(define (npath-make-matcher syntax-and-pattern)
-  (npath-make-matcher-on (nio-windows?) syntax-and-pattern))
+(define (npath-make-matcher-on windows? spec)
+  (when (jolt-nil? spec) (throw-jvm 'NullPointerException jolt-nil))
+  (let* ((s (npath-string-of spec))
+         (n (string-length s))
+         (idx (let loop ((i 0)) (cond ((>= i n) #f)
+                                      ((char=? (string-ref s i) #\:) i)
+                                      (else (loop (+ i 1)))))))
+    ;; no syntax, or an empty one
+    (unless (and idx (> idx 0)) (throw-jvm 'IllegalArgumentException jolt-nil))
+    (let ((syntax (substring s 0 idx)) (pat (substring s (+ idx 1) n)))
+      (make-jhost "nio-path-matcher"
+        (npath-name-pattern windows?
+         (cond ((string-ci=? syntax "glob") (npath-glob->regex-for windows? pat))
+               ((string-ci=? syntax "regex") pat)
+               (else (throw-jvm 'UnsupportedOperationException
+                                (string-append "Syntax '" syntax "' not recognized")))))))))
+(define (npath-make-matcher spec) (npath-make-matcher-on (nio-windows?) spec))
 
 (register-host-methods! "nio-path-matcher"
   (list (cons "matches" (lambda (self p)
-                          (and (jolt-truthy?
-                                (jolt-re-matches (jhost-state self)
-                                                 (if (nio-path? p)
-                                                     (nio-path-render p)
-                                                     (path-native (npath-string-of p)))))
-                               #t)))))
+                          (when (jolt-nil? p) (throw-jvm 'NullPointerException jolt-nil))
+                          (unless (nio-path? p) (jolt-checkcast-fail p "java.nio.file.Path"))
+                          (jolt-truthy? (jolt-re-matches (jhost-state self) (nio-path-render p)))))))
 
 (register-host-methods! "nio-filesystem"
-  (list (cons "getPathMatcher" (lambda (self spec) (npath-make-matcher (npath-string-of spec))))
+  (list (cons "getPathMatcher" (lambda (self spec) (npath-make-matcher spec)))
         (cons "getPath" (lambda (self first . more) (apply npath-get first more)))
         (cons "getSeparator" (lambda (self) (file-separator)))))
 
@@ -893,12 +940,24 @@
 (define fvr-skip-subtree  (make-fvr 'skip-subtree))
 (define fvr-skip-siblings (make-fvr 'skip-siblings))
 (define fvr-terminate     (make-fvr 'terminate))
-(define (fvr-sym r) (if (fvr? r) (jhost-state r) 'continue))
+(define (fvr-sym r)
+  (cond ((fvr? r) (jhost-state r))
+        ((jolt-nil? r) (throw-jvm 'NullPointerException jolt-nil))
+        (else (jolt-checkcast-fail r "java.nio.file.FileVisitResult"))))
 (define fvo-follow-links  (make-jhost "fvo" 'follow-links))
 
-(define (nio-call-visitor visitor name . args)
-  (let ((m (reify-method-ref visitor name)))
-    (if m (fvr-sym (apply jolt-invoke m visitor args)) 'continue)))
+;; A visitor is any value with the interface's methods: a reify, a deftype or
+;; record, or a proxy inheriting SimpleFileVisitor's.
+(define (nio-call-visitor visitor name path arg)
+  (fvr-sym (record-method-dispatch visitor name (list->cseq (list path arg)))))
+(define (nio-visit-continue self path arg) fvr-continue)
+(define (nio-visit-rethrow self path e) (jolt-throw e))
+(register-abstract-methods! "java.nio.file.SimpleFileVisitor"
+  (list (cons "preVisitDirectory" nio-visit-continue)
+        (cons "visitFile" nio-visit-continue)
+        (cons "visitFileFailed" nio-visit-rethrow)
+        (cons "postVisitDirectory"
+              (lambda (self path e) (if (jolt-nil? e) fvr-continue (jolt-throw e))))))
 
 ;; Files/walkFileTree(start, opts, max-depth, visitor): pre-order directory walk
 ;; calling the visitor and honoring CONTINUE / SKIP_SUBTREE / SKIP_SIBLINGS /
@@ -912,6 +971,13 @@
        (guard (e (#t #f))
          (exists (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "fvo")))
                  (seq->list (jolt-seq opts))))))
+;; What THUNK answers, or the IOException it throws, as a value.
+(define (nio-or-io-exception thunk)
+  (guard (e ((and (jolt-throw-condition? e)
+                  (let ((v (jolt-throw-condition-value e)))
+                    (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException"))))
+             (jolt-throw-condition-value e)))
+    (thunk)))
 ;; The attributes the walk visits PATH-OBJ with, as FileTreeWalker.getAttributes
 ;; reads them: one snapshot, through links when following and of the link itself
 ;; when that fails (a link whose target is gone is still visited), or the
@@ -919,11 +985,7 @@
 ;; deleted between its listing and its visit is NoSuchFileException there.
 (define (nio-walk-attrs fp shown follow?)
   (define (read follow?)
-    (guard (e ((and (jolt-throw-condition? e)
-                    (let ((v (jolt-throw-condition-value e)))
-                      (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException"))))
-               (jolt-throw-condition-value e)))
-      (make-basic-attrs (nio-snapshot fp follow? shown #t))))
+    (nio-or-io-exception (lambda () (make-basic-attrs (nio-snapshot fp follow? shown #t)))))
   (let ((a (read follow?)))
     (if (and follow? (not (jhost? a)))
         (let ((b (read #f))) (if (jhost? b) b a))
@@ -936,25 +998,29 @@
          (follow? (and (= (length args) 3) (nio-opts-follow? (car args)))))
     (call/cc
      (lambda (stop)
+       (define (failed path-obj e)
+         (let ((r (nio-call-visitor visitor "visitFileFailed" path-obj e)))
+           (if (eq? r 'terminate) (stop #t) r)))
        (define (walk path-obj depth ancestors)
          (let* ((fp (nfp path-obj))
-                (attrs (nio-walk-attrs fp (nio-shown path-obj) follow?)))
+                (attrs (nio-walk-attrs fp (nio-shown path-obj) follow?))
+                (enter? (and (jhost? attrs) (< depth md) (nio-snap-ref (jhost-state attrs) "isDirectory"))))
            ;; a symlink is a leaf unless following (never descend its target): not
            ;; following, the snapshot is the link's own and is no directory. A
            ;; directory at max depth is visited as a file, like java.nio.file.
            (cond
              ((not (jhost? attrs))
-              (let ((r (nio-call-visitor visitor "visitFileFailed" path-obj attrs)))
-                (if (eq? r 'terminate) (stop #t) r)))
-             ((and (< depth md) (nio-snap-ref (jhost-state attrs) "isDirectory"))
+              (failed path-obj attrs))
+             ((and enter? (not (file-accessible? fp access-r-ok)))
+              ;; a directory that will not open is never entered
+              (failed path-obj (nio-fs-exception "java.nio.file.AccessDeniedException" (nio-shown path-obj))))
+             (enter?
                (let ((key (and follow? (let ((k (nio-snap-ref (jhost-state attrs) "fileKey")))
                                          (and (jhost? k) (jhost-state k))))))
                  ;; following a link back into an ancestor is a cycle -> visitFileFailed
                  (if (and key (member key ancestors))
-                     (let ((r (nio-call-visitor visitor "visitFileFailed" path-obj
-                                                (nio-fs-exception "java.nio.file.FileSystemLoopException"
-                                                                  (nio-shown path-obj)))))
-                       (if (eq? r 'terminate) (stop #t) r))
+                     (failed path-obj (nio-fs-exception "java.nio.file.FileSystemLoopException"
+                                                        (nio-shown path-obj)))
                      (let ((r (nio-call-visitor visitor "preVisitDirectory" path-obj attrs)))
                        (cond
                          ((eq? r 'terminate) (stop #t))
@@ -1006,25 +1072,35 @@
         (cons "remove" (lambda (self) (throw-jvm 'UnsupportedOperationException jolt-nil)))))
 (hashtable-set! jhost-tag->fqn "dir-stream" "java.nio.file.DirectoryStream")
 (hashtable-set! jhost-tag->fqn "dir-stream-iterator" "java.util.Iterator")
+;; Whether a directory stream keeps a child path, from newDirectoryStream's
+;; second argument: a glob its file name matches, or a DirectoryStream.Filter --
+;; a reify, a deftype, or the fn Clojure 1.12 adapts to one. Made before the
+;; directory is opened, so a bad glob is reported ahead of a missing directory.
+;; Every filesystem's stream filters with it.
+(define (nio-child-filter windows? args)
+  (let ((arg (if (pair? args) (car args) #f)))
+    (cond
+      ((not (pair? args)) (lambda (child) #t))
+      ((jolt-nil? arg) (throw-jvm 'NullPointerException jolt-nil))
+      ((string? arg)
+       (let ((rx (npath-name-pattern windows? (npath-glob->regex-for windows? arg))))
+         (lambda (child)
+           (jolt-truthy?
+            (jolt-re-matches rx (npath-string-of (npath-file-name-on (nio-path-filesystem child)
+                                                                     (nio-path-str child))))))))
+      ((or (rd-ifn? arg) (rd-instance-of? "java.nio.file.DirectoryStream$Filter" arg))
+       (lambda (child) (jolt-truthy? (jolt-fi-call arg "accept" child))))
+      (else (host-nil-prim-refuse "newDirectoryStream" 2)))))
 (define (nio-new-directory-stream dir . rest)
-  (let* ((base (npath-string-of dir))
+  (let* ((keep? (nio-child-filter (nio-windows?) rest))
+         (base (npath-string-of dir))
          (fp (project-relative base))
          (_ (cond ((not (file-exists? fp)) (nio-no-such-file base))
                   ((not (file-directory? fp))
                    (nio-fs-throw "java.nio.file.NotDirectoryException" base))))
          (names (nio-fs-call fp (lambda () (os-directory-list fp)) base))
-         (arg (and (pair? rest) (car rest)))
          (paths (map (lambda (nm) (make-nio-path (nio-path-join base nm))) names)))
-    (make-dir-stream
-     (cond
-       ;; a glob string filters by file name
-       ((string? arg)
-        (let ((rx (jolt-re-pattern (npath-glob->regex arg))))
-          (filter (lambda (p) (jolt-truthy? (jolt-re-matches rx (npath-string-of (npath-file-name (nio-path-str p)))))) paths)))
-       ;; a DirectoryStream$Filter reify filters by its accept method
-       ((and arg (reify-method-ref arg "accept"))
-        => (lambda (m) (filter (lambda (p) (jolt-truthy? (jolt-invoke m arg p))) paths)))
-       (else paths)))))
+    (make-dir-stream (filter keep? paths))))
 
 ;; dir-stream is seqable (its child Paths) and closeable (a no-op) so
 ;; (with-open [s (newDirectoryStream d)] (mapv f s)) works.
@@ -1112,9 +1188,7 @@
 (register-host-methods! "file-time"
   (list (cons "toMillis"   (lambda (self) (file-time-ms self)))
         (cons "to"         (lambda (self unit) (file-time-to self (file-time-unit-scale unit))))
-        (cons "toInstant"  (lambda (self)
-                             (unless jt-instant-hook (load-namespace "jolt.time.base"))
-                             (jt-instant-hook (file-time-ns self))))
+        (cons "toInstant"  (lambda (self) (mk-instant-ns (file-time-ns self))))
         (cons "compareTo"  (lambda (self o) (file-time-compare self o)))
         (cons "equals"     (lambda (self o) (and (file-time? o) (= 0 (file-time-compare self o)))))
         (cons "hashCode"   (lambda (self) (file-time-hash self)))

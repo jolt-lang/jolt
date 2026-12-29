@@ -90,7 +90,7 @@
 (defn- sm-assoc-many [sm kvs]
   (let [n (count kvs)]
     (when (odd? n)
-      (throw (IllegalArgumentException. (str "No value supplied for key: " (nth kvs (dec n))))))
+      (throw (IllegalArgumentException. (str "No value supplied for key: " (let [k (nth kvs (dec n))] (if (nil? k) "null" k))))))
     (if (< n (* 2 batch-min))
       (loop [m sm i 0]
         (if (< i n) (recur (sm-assoc-1 m (nth kvs i) (nth kvs (inc i))) (+ i 2)) m))

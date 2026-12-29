@@ -498,16 +498,18 @@
 (define lz-partition-any
   (register-lazy-src! 'partition-any
     (lambda (shape coll)
-      (let ((n (car shape)) (step (cadr shape)) (has-pad (caddr shape)) (pad (cadddr shape)) (s (jolt-seq coll)))
-        (if (jolt-nil? s) jolt-empty-list
-            (let* ((part (seq->list (jolt-seq (jolt-take n s)))) (p (if (null? part) jolt-empty-list (list->cseq part))))
-              (cond
-                ((jolt=2 n (length part))
-                 (cseq-lazy p (make-lazy-src lz-partition-any shape (jolt-nthrest s step))))
-                (has-pad
-                 (cseq-lazy (jolt-take n (list->cseq (append part (seq->list (jolt-seq pad)))))
-                            (make-lazy-src lz-empty #f #f)))
-                (else jolt-empty-list))))))))
+      (jolt-seq (partition-any-walk (car shape) (cadr shape) (caddr shape) (cadddr shape)
+                                    shape (jolt-seq coll))))))
+(define (partition-any-walk n step has-pad pad shape s)
+  (if (jolt-nil? s) jolt-empty-list
+      (let* ((part (seq->list (jolt-seq (jolt-take n s)))) (p (if (null? part) jolt-empty-list (list->cseq part))))
+        (cond
+          ((jolt=2 n (length part))
+           (cseq-lazy p (make-lazy-src lz-partition-any shape (jolt-nthrest s step))))
+          (has-pad
+           (cseq-lazy (jolt-take n (list->cseq (append part (seq->list (jolt-seq pad)))))
+                      (make-lazy-src lz-empty #f #f)))
+          (else jolt-empty-list)))))
 ;; The first n elements of S and what follows them, stepping past the n-th only
 ;; when PAST? asks for that rest: a step realizes the next element.
 (define (take-n n s past?)         ; -> (values list-of-first-n remaining-seq taken-count)
@@ -548,34 +550,41 @@
     (if (or (fx<=? n 0) (jolt-nil? s)) (reverse acc)
         (loop (fx- n 1) (seq-step s) (cons (seq-first s) acc)))))
 
-;; A comparator VALUE -> a 2-arg compare procedure. A fn (or any IFn: keyword,
-;; var, map) is invoked; a deftype/reify/record implementing java.util.Comparator
-;; is NOT IFn on the JVM, so its `compare` METHOD is called instead. The test is
-;; whether the value HAS that method — through the shared iface-method lookup,
-;; which covers deftype and reify alike — rather than how the value was built:
-;; keying on jreify? silently left every deftype Comparator throwing
-;; ClassCastException. THE seam for comparators, so sort / sort-by /
-;; sorted-map-by / sorted-set-by cannot drift apart on which values they accept.
-;; iface-method + record-method-dispatch live in records.ss (loaded later);
-;; resolved at call time.
 ;; A host-shim Comparator object (String/CASE_INSENSITIVE_ORDER,
 ;; Comparator/reverseOrder) keeps its `compare` in the jhost method table, not
 ;; the deftype/reify one. The java layer (java/jutil-colls.ss, loaded later on
 ;; both targets) set!s this to look there.
 (define jhost-compare-method? (lambda (x) #f))
+;; Is X a java.util.Comparator? A fn is one, through AFunction (a record's class is
+;; a procedure too, and no fn); so is a host-shim Comparator, and a deftype,
+;; reify, record or proxy whose class is one. A method that is only NAMED compare
+;; does not make its type a Comparator, nor does the marker clojure.lang.Fn, nor
+;; IFn: a keyword, map, var or multimethod is refused as the JVM's cast refuses it.
+;; instance-check lives in java/records-interop.ss (loaded later); resolved at
+;; call time.
+(define comparator-class-sym (jolt-symbol #f "java.util.Comparator"))
+(define (jolt-comparator? x)
+  (cond ((procedure? x) (jolt-fn? x))
+        ((or (jrec? x) (jreify? x)) (jolt-truthy? (instance-check comparator-class-sym x)))
+        (else (jhost-compare-method? x))))
+;; A comparator VALUE -> a 2-arg compare procedure: a fn is invoked, and any other
+;; Comparator has its `compare` METHOD called. One that writes no compare is an
+;; AFunction proxy, whose inherited compare invokes it, or a type that left the
+;; method out, which is the AbstractMethodError its call raises. THE seam for
+;; comparators, so sort / sort-by / sorted-map-by / sorted-set-by and the Java
+;; collections cannot drift apart on which values they accept.
 (define (jolt-comparator-fn cmp)
   (cond
-    ((procedure? cmp) (lambda (a b) (jolt-site-kept (cmp a b))))
     ;; the JVM's collection holds a null Comparator, refused when first called
     ((jolt-nil? cmp)
      (lambda (a b)
        (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
                      (jolt-null-invoke "java.util.Comparator.compare(Object, Object)" "this.comp")))))
-    ((or (iface-method cmp "compare" #f) (jhost-compare-method? cmp))
-     (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b))))
-    ((not (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "ifn?") cmp)))
-     (jolt-cast-throw cmp "java.util.Comparator"))
-    (else (lambda (a b) (jolt-invoke2 cmp a b)))))
+    ((not (jolt-comparator? cmp)) (jolt-cast-throw cmp "java.util.Comparator"))
+    ((procedure? cmp) (lambda (a b) (jolt-site-kept (cmp a b))))
+    ((and (jolt-fn? cmp) (not (iface-method cmp "compare" #f)))
+     (lambda (a b) (jolt-invoke2 cmp a b)))
+    (else (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b))))))
 (def-var! "clojure.core" "__comparator-fn" jolt-comparator-fn)
 ;; AFunction.compare's reading of an answer that is not a boolean: it casts it
 ;; to Number, so nil is a NullPointerException and anything else a
@@ -622,7 +631,7 @@
 (define (cmp->less cmp)
   (cond
     ((eq? cmp jolt-compare) jolt-compare-less?)
-    ((procedure? cmp)
+    ((and (procedure? cmp) (jolt-comparator? cmp))
      (lambda (a b) (cmp-result-less? (jolt-site-kept (cmp a b)))))
     (else
      (let ((f (jolt-comparator-fn cmp)))
@@ -654,7 +663,7 @@
 ;; an Object[] itself, so the JVM sorts the caller's array in place (a
 ;; primitive array is copied there too, and is here).
 ;; Sort COLL with ORDER, which is handed a fresh vector and answers one in
-;; order, that or another (and calls nothing for fewer than two elements), and
+;; order, that or another (and compares nothing for fewer than two elements), and
 ;; answer the sorted seq. A reference array gets the order written back, from a
 ;; copy, so a key fn or comparator that throws leaves the array's elements as
 ;; they were.
@@ -687,12 +696,16 @@
 
 (define jolt-sort
   (case-lambda
-    ((coll) (jolt-sort* jolt-compare-less? coll))
-    ;; Arrays.sort reads a null comparator as the natural order
-    ((cmp coll) (jolt-sort* (if (jolt-nil? cmp) jolt-compare-less? (cmp->less cmp)) coll))))
-(define (jolt-sort* less? coll)
-  (jolt-sort-coll coll
-    (lambda (v) (when (fx>? (vector-length v) 1) (vector-sort! less? v)) v)))
+    ((coll) (jolt-sort jolt-compare coll))
+    ;; Arrays.sort reads a null comparator as the natural order. RT.sort answers
+    ;; an empty coll before it casts the comparator, so only a coll with an
+    ;; element refuses a bad one.
+    ((cmp coll)
+     (jolt-sort-coll coll
+       (lambda (v)
+         (let ((less? (if (jolt-nil? cmp) jolt-compare-less? (cmp->less cmp))))
+           (when (fx>? (vector-length v) 1) (vector-sort! less? v))
+           v))))))
 
 ;; Specialize keyfn dispatch once per sort-by call rather than per element.
 (define (keyfn->proc keyfn)

@@ -662,8 +662,14 @@
        (or (hashtable-ref ns-registry nm #f)
            (and (ns-has-vars? nm) (intern-ns! nm)))))
 
+;; find-ns, create-ns, in-ns and remove-ns take a Symbol, and a Namespace is none.
+(define (ns-symbol->name d)
+  (if (jns? d)
+      (throw-jvm (quote ClassCastException)
+                 "class clojure.lang.Namespace cannot be cast to class clojure.lang.Symbol")
+      (ns-desig->name d)))
 (define (jolt-find-ns desig)
-  (or (ns-lookup (ns-desig->name desig)) jolt-nil))
+  (or (ns-lookup (ns-symbol->name desig)) jolt-nil))
 
 (define (jolt-the-ns desig)
   (if (jns? desig) desig
@@ -672,7 +678,7 @@
 
 ;; create-ns / in-ns DECLARE the namespace, so both end a deferral (above).
 (define (jolt-create-ns desig)
-  (let ((nm (ns-desig->name desig))) (ns-undefer! nm) (intern-ns! nm)))
+  (let ((nm (ns-symbol->name desig))) (ns-undefer! nm) (intern-ns! nm)))
 
 ;; in-ns: register + switch the current ns + re-bind *ns* + return the jns. This
 ;; updates only the RUNTIME current ns — subsequent defs in the same program were
@@ -686,7 +692,7 @@
 (define (set-ns-entered-hook! f) (set! ns-entered-hook f))
 
 (define (jolt-in-ns desig)
-  (let* ((nm (ns-desig->name desig)) (_ (ns-undefer! nm)) (n (intern-ns! nm)))
+  (let* ((nm (ns-symbol->name desig)) (_ (ns-undefer! nm)) (n (intern-ns! nm)))
     ;; set the THREAD-LOCAL current ns; *ns* reads derive from it (dyn-binding.ss),
     ;; so this is per-thread — concurrent nREPL sessions don't clobber each other.
     ;; A binding conveyed from another thread is that thread's own, and in-ns is a
@@ -1022,8 +1028,13 @@
 ;; remove-ns: drop the namespace from the registry AND its vars, so find-ns
 ;; (which also derives existence from the var-table) returns nil afterward.
 (define (jolt-remove-ns desig)
-  (let* ((nm (ns-desig->name desig))
+  (when (jolt-nil? desig)
+    (throw-jvm (quote NullPointerException)
+               (jolt-null-invoke "clojure.lang.Symbol.equals(Object)" "name")))
+  (let* ((nm (ns-symbol->name desig))
          (n  (jolt-find-ns desig)))            ; the removed Namespace (JVM returns it), or nil
+    (when (string=? nm "clojure.core")
+      (throw-jvm (quote IllegalArgumentException) "Cannot remove clojure namespace"))
     (jolt-with-mutex ns-registry-mu (hashtable-delete! ns-registry nm))
     ;; a qualified name into nm, from any namespace, would now resolve to a
     ;; fresh var: what was compiled against the old ones is not to be redone
