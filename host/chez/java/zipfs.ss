@@ -691,7 +691,7 @@
   (list
    (cons "provider" (lambda (fs) zip-file-system-provider))
    (cons "getPath" (lambda (fs first . more) (zfs-open-fs fs) (npath-get-strings-on fs first more)))
-   (cons "getPathMatcher" (lambda (fs spec) (zfs-open-fs fs) (npath-make-matcher-on #f (npath-string-of spec))))
+   (cons "getPathMatcher" (lambda (fs spec) (zfs-open-fs fs) (npath-make-matcher-on #f spec)))
    (cons "getSeparator" (lambda (fs) "/"))
    (cons "getRootDirectories" (lambda (fs) (zfs-open-fs fs) (list->cseq (list (make-nio-path-on fs "/")))))
    (cons "getFileStores" (lambda (fs) (zfs-open-fs fs) (list->cseq (list (zipfs-file-store fs)))))

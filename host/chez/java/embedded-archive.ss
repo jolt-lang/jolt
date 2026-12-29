@@ -53,7 +53,7 @@
   (list->cseq (list (make-nio-path-on fs "/"))))
 (define (embedded-file-system-matcher fs spec)
   (embedded-file-system-ensure-open fs)
-  (npath-make-matcher-on #f (npath-string-of spec)))
+  (npath-make-matcher-on #f spec))
 
 ;; ---- paths and what they name ---------------------------------------------------
 ;; A path's key is its normalized absolute spelling; the resource it names drops

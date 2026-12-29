@@ -245,6 +245,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `defmulti` puts its docstring and attr-map on the var, so `(:doc (meta #'m))` and
   `doc` answer them. Both were dropped. An unknown option, or a single stray one, is
   refused as on the JVM instead of being ignored.
+- A glob is read by the JDK's rules in `getPathMatcher` and `newDirectoryStream`. A bad
+  one is a `PatternSyntaxException` with the glob and an index, where it was an
+  `ExceptionInfo`. `[z-a]` and `[a/b]` are refused, `[!a]` no longer matches `/`, `\a` is
+  `a`, and `a}`, `[[]` and `[\]` are accepted. The syntax before the colon is read in any
+  case, and a missing one is an IllegalArgumentException.
 - `Files/probeContentType` looks for `.mime.types` under `user.home`, as the JDK
   does. It read `HOME`, so a `HOME` set elsewhere moved it and an unset one lost it.
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative

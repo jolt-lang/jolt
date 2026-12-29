@@ -464,67 +464,110 @@
 ;; So on Windows both "/" and "\" separate, which is also how the JDK's Globs
 ;; reads a Windows pattern. On POSIX "\" stays an ordinary filename character:
 ;; a file really named a\b is matched by "a\\b" and not by "a/b".
-(define (nio-bad-glob msg) (jolt-throw (jolt-ex-info (string-append "invalid glob: " msg) empty-pmap)))
+;; A glob the JDK's Globs refuses is its PatternSyntaxException, with the glob
+;; itself as the pattern and the index the JDK names.
+(define (nio-bad-glob desc idx pattern)
+  (jolt-throw
+   (jolt-host-throwable/detail "java.util.regex.PatternSyntaxException"
+     (pattern-syntax-message desc idx pattern)
+     (vector desc idx pattern))))
 (define (npath-glob->regex pattern) (npath-glob->regex-for (nio-windows?) pattern))
 (define (npath-glob->regex-for windows? pattern)
-  (let ((n (string-length pattern))
-        ;; one segment's worth of any character: everything but a separator
-        (not-sep (if windows? "[^/\\\\]" "[^/]"))
-        ;; an escaped "\" — the separator babashka.fs wrote on Windows, and a
-        ;; literal backslash everywhere else
-        (esc-backslash (if windows? "[/\\\\]" "\\\\")))
-    (let loop ((i 0) (out "^") (brace #f) (class #f))   ; brace = inside {}, class = inside []
-      (if (>= i n)
-          (cond (brace (nio-bad-glob "missing '}'"))
-                (class (nio-bad-glob "missing ']'"))
-                (else (string-append out "$")))
-          (let ((c (string-ref pattern i)))
-             (cond
-              ((and (char=? c #\*) (< (+ i 1) n) (char=? (string-ref pattern (+ i 1)) #\*))
-               (loop (+ i 2) (string-append out (if class "\\*\\*" ".*")) brace class))
-              ((char=? c #\*) (loop (+ i 1) (string-append out (if class "\\*" (string-append not-sep "*"))) brace class))
-              ((char=? c #\?) (loop (+ i 1) (string-append out (if class "\\?" not-sep)) brace class))
-              ((and class (char=? c #\!) (char=? (string-ref out (- (string-length out) 1)) #\[))
-               (loop (+ i 1) (string-append out "^") brace class))
-              ((char=? c #\{) (if brace (nio-bad-glob "nested '{'") (loop (+ i 1) (string-append out "(") #t class)))
-              ((char=? c #\}) (loop (+ i 1) (string-append out ")") #f class))
-              ((char=? c #\,) (loop (+ i 1) (string-append out (if brace "|" ",")) brace class))
-              ((char=? c #\[) (loop (+ i 1) (string-append out "[") brace #t))
-              ((char=? c #\]) (loop (+ i 1) (string-append out "]") brace #f))
-              ((char=? c #\\)
-               (if (< (+ i 1) n)
-                   ;; a "\\" pair outside a character class is the one the
-                   ;; Windows rewrite writes for a separator; inside a class it
-                   ;; is a literal, since [/\] would name two members there
-                   (let ((next (string-ref pattern (+ i 1))))
-                     (loop (+ i 2)
-                           (string-append out (if (and (char=? next #\\) (not class))
-                                                  esc-backslash
-                                                  (string-append "\\" (string next))))
-                           brace class))
-                   (nio-bad-glob "no character to escape after '\\'")))
-              ;; a "/" in a Windows pattern is a separator, as the JDK's
-              ;; Windows glob reads it, and the path it meets renders "\\"
-              ((and windows? (char=? c #\/) (not class))
-               (loop (+ i 1) (string-append out esc-backslash) brace class))
-              ((memv c '(#\. #\( #\) #\^ #\$ #\+ #\|))
-               (loop (+ i 1) (string-append out "\\" (string c)) brace class))
-              (else (loop (+ i 1) (string-append out (string c)) brace class))))))))
+  (define n (string-length pattern))
+  (define (at i) (and (< i n) (string-ref pattern i)))
+  (define (regex-meta? c) (memv c '(#\. #\^ #\$ #\+ #\{ #\[ #\] #\| #\( #\))))
+  (define (glob-meta? c) (memv c '(#\\ #\* #\? #\[ #\{)))
+  ;; one segment's worth of any character: everything but a separator
+  (define not-sep (if windows? "[^/\\\\]" "[^/]"))
+  ;; an escaped "\" — the separator babashka.fs wrote on Windows, and a
+  ;; literal backslash everywhere else
+  (define esc-backslash (if windows? "[/\\\\]" "\\\\"))
+  (define (class-separator? c) (or (char=? c #\/) (and windows? (char=? c #\\))))
+  ;; [...] from I, the character after the "[". It never matches a separator, so it
+  ;; is intersected with not-sep, and naming one is an error. "\" is an ordinary
+  ;; character here. START is the character a "-" would make a range from, or #f.
+  (define (char-class i out brace)
+    (let*-values (((i out) (cond ((eqv? (at i) #\^) (values (+ i 1) (string-append out "\\^")))
+                                 ((eqv? (at i) #\!) (values (+ i 1) (string-append out "^")))
+                                 (else (values i out))))
+                  ;; a leading "-", which cannot follow a literal "^"
+                  ((i out) (if (and (eqv? (at i) #\-) (not (eqv? (at (- i 1)) #\^)))
+                               (values (+ i 1) (string-append out "-"))
+                               (values i out))))
+      (let member ((i i) (out out) (start #f))
+        (let ((c (at i)))
+          (cond
+            ((not c) (nio-bad-glob "Missing ']" (- i 1) pattern))
+            ((char=? c #\]) (loop (+ i 1) (string-append out "]]") brace))
+            ((class-separator? c) (nio-bad-glob "Explicit 'name separator' in class" i pattern))
+            ((char=? c #\-)
+             (let ((end (at (+ i 1))))
+               (cond
+                 ((not start) (nio-bad-glob "Invalid range" i pattern))
+                 ((not end) (nio-bad-glob "Missing ']" (+ i 1) pattern))
+                 ((char=? end #\]) (loop (+ i 2) (string-append out "-]]") brace))
+                 ((char<? end start) (nio-bad-glob "Invalid range" (- i 1) pattern))
+                 (else (member (+ i 2) (string-append out "-" (string end)) #f)))))
+            (else
+             (member (+ i 1)
+                     (string-append out
+                                    (if (or (memv c '(#\\ #\[))
+                                            (and (char=? c #\&) (eqv? (at (+ i 1)) #\&)))
+                                        "\\" "")
+                                    (string c))
+                     c)))))))
+  (define (loop i out brace)                    ; brace = inside {}
+    (let ((c (at i)))
+      (cond
+        ((not c)
+         (when brace (nio-bad-glob "Missing '}" (- i 1) pattern))
+         (string-append out "$"))
+        ((char=? c #\\)
+         (let ((next (at (+ i 1))))
+           (unless next (nio-bad-glob "No character to escape" i pattern))
+           (loop (+ i 2)
+                 (string-append out (cond ((char=? next #\\) esc-backslash)
+                                          ((or (glob-meta? next) (regex-meta? next))
+                                           (string #\\ next))
+                                          (else (string next))))
+                 brace)))
+        ((char=? c #\*)
+         (if (eqv? (at (+ i 1)) #\*)
+             (loop (+ i 2) (string-append out ".*") brace)
+             (loop (+ i 1) (string-append out not-sep "*") brace)))
+        ((char=? c #\?) (loop (+ i 1) (string-append out not-sep) brace))
+        ((char=? c #\[) (char-class (+ i 1) (string-append out "[" not-sep "&&[") brace))
+        ((char=? c #\{)
+         (when brace (nio-bad-glob "Cannot nest groups" i pattern))
+         (loop (+ i 1) (string-append out "(?:(?:") #t))
+        ((and brace (char=? c #\})) (loop (+ i 1) (string-append out "))") #f))
+        ((and brace (char=? c #\,)) (loop (+ i 1) (string-append out ")|(?:") #t))
+        ;; a "/" in a Windows pattern is a separator, as the JDK's
+        ;; Windows glob reads it, and the path it meets renders "\\"
+        ((and windows? (char=? c #\/)) (loop (+ i 1) (string-append out esc-backslash) brace))
+        ((regex-meta? c) (loop (+ i 1) (string-append out "\\" (string c)) brace))
+        (else (loop (+ i 1) (string-append out (string c)) brace)))))
+  (loop 0 "^" #f))
 
 ;; getPathMatcher("glob:..."|"regex:...") -> a matcher jhost; .matches(path) is
 ;; a whole-string match of the compiled pattern against the path's string form.
-(define (npath-make-matcher-on windows? syntax-and-pattern)
-  (let* ((idx (let loop ((i 0)) (cond ((>= i (string-length syntax-and-pattern)) #f)
-                                      ((char=? (string-ref syntax-and-pattern i) #\:) i)
-                                      (else (loop (+ i 1))))))
-         (syntax (if idx (substring syntax-and-pattern 0 idx) "glob"))
-         (pat (if idx (substring syntax-and-pattern (+ idx 1) (string-length syntax-and-pattern)) syntax-and-pattern))
-         (rx (jolt-re-pattern (cond ((string=? syntax "glob") (npath-glob->regex-for windows? pat))
-                                    ((string=? syntax "regex") pat)
-                                    (else (throw-jvm (quote UnsupportedOperationException) (string-append "unrecognized path-matcher syntax: " (jolt-final-str syntax))))))))
-    (make-jhost "nio-path-matcher" rx)))
-(define (npath-make-matcher syntax-and-pattern)
-  (npath-make-matcher-on (nio-windows?) syntax-and-pattern))
+(define (npath-make-matcher-on windows? spec)
+  (when (jolt-nil? spec) (throw-jvm 'NullPointerException jolt-nil))
+  (let* ((s (npath-string-of spec))
+         (n (string-length s))
+         (idx (let loop ((i 0)) (cond ((>= i n) #f)
+                                      ((char=? (string-ref s i) #\:) i)
+                                      (else (loop (+ i 1)))))))
+    ;; no syntax, or an empty one
+    (unless (and idx (> idx 0)) (throw-jvm 'IllegalArgumentException jolt-nil))
+    (let ((syntax (substring s 0 idx)) (pat (substring s (+ idx 1) n)))
+      (make-jhost "nio-path-matcher"
+        (jolt-re-pattern
+         (cond ((string-ci=? syntax "glob") (npath-glob->regex-for windows? pat))
+               ((string-ci=? syntax "regex") pat)
+               (else (throw-jvm 'UnsupportedOperationException
+                                (string-append "Syntax '" syntax "' not recognized")))))))))
+(define (npath-make-matcher spec) (npath-make-matcher-on (nio-windows?) spec))
 
 (register-host-methods! "nio-path-matcher"
   (list (cons "matches" (lambda (self p)
@@ -536,7 +579,7 @@
                                #t)))))
 
 (register-host-methods! "nio-filesystem"
-  (list (cons "getPathMatcher" (lambda (self spec) (npath-make-matcher (npath-string-of spec))))
+  (list (cons "getPathMatcher" (lambda (self spec) (npath-make-matcher spec)))
         (cons "getPath" (lambda (self first . more) (apply npath-get first more)))
         (cons "getSeparator" (lambda (self) (file-separator)))))
 

@@ -164,9 +164,20 @@
 ;; * stops at either separator rather than running through the tree
 (globs "win * does not cross /"  #t "*.clj" "d1/one.clj" #f)
 (globs "win * does not cross \\" #t "*.clj" "d1\\one.clj" #f)
-;; inside a character class "\\" is still a literal: [/\] would name two
-;; members there, not one separator
-(rx "win class keeps the literal" #t "a[\\\\]b" "^a[\\\\]b$")
+;; a character class never matches a separator, and naming one is an error, as
+;; the JDK's Windows glob has it for both spellings
+(rx "win class excludes separators" #t "a[!b]" "^a[[^/\\\\]&&[^b]]$")
+(define (bad-class label windows? pattern index)
+  (let ((got (guard (e (#t (vector-ref (jolt-ex-info-record-error-offset (jolt-unwrap-throw e)) 1)))
+               (npath-glob->regex-for windows? pattern))))
+    (set! total (+ total 1))
+    (unless (eqv? got index)
+      (set! fails (+ fails 1))
+      (printf "FAIL: ~a (windows? ~s): ~s -> ~s, want an error at ~s\n" label windows? pattern got index))))
+(bad-class "win class refuses \\" #t "a[\\]b" 2)
+(bad-class "win class refuses /"  #t "a[/]b" 2)
+(bad-class "posix class refuses /" #f "a[/]b" 2)
+(rx "posix class takes a literal \\" #f "a[\\]b" "^a[[^/]&&[\\\\]]b$")
 ;; an escape of anything else is untouched on both platforms
 (rx "win escaped star"      #t "a\\*b"     "^a\\*b$")
 (rx "posix escaped star"    #f "a\\*b"     "^a\\*b$")
