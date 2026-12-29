@@ -85,15 +85,17 @@
 ;; (def/alter-var-root/set!) changes what it yields, so it must not move across
 ;; an effectful operand in either direction. A :the-var read (the var object)
 ;; is a stable reference — insensitive.
+;; So is a ^:once body's LAST read of a capture (:clear-caps, once.clj): it empties
+;; the closure's slot, which a rerun after a sibling threw can see.
 (defn- order-sensitive-read? [n]
-  (= :var (:op n)))
+  (or (= :var (:op n)) (some? (:clear-caps n))))
 
 ;; Clojure evaluates a call's operands (and recur's args, and collection-literal
 ;; elements) left to right; Chez's application order is unspecified
 ;; (right-to-left in practice). Force source order by binding operands to fresh
 ;; temps in a let* — but only when an effectful operand coexists with another
-;; order-sensitive one (effectful or a var read), so hot calls over
-;; locals/consts stay un-wrapped.
+;; order-sensitive one (effectful, a var read or a capture's release), so hot
+;; calls over locals/consts stay un-wrapped.
 (defn- needs-order? [nodes]
   (let [e (count (remove side-effect-free? nodes))]
     (and (>= e 1)
