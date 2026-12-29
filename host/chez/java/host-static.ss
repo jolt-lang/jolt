@@ -1733,6 +1733,12 @@
 (register-str-render!
   jhost?
   (lambda (x) (let ((f (host-tostring-of x))) (if f (f x) (host-object-tostring x)))))
+(set! jolt-host-list-get
+  (lambda (d i)
+    (let ((m (and (jhost? d) (host-method-ref (jhost-tag d) "get"))))
+      (if (and m (host-arity-ok? m 1 #t))
+          (m d i)
+          (jolt-nth d i)))))
 
 ;; ---- a method call site on a host object ------------------------------------
 ;; An unhinted (.size q) on a jhost walked every arm ahead of host-type-arm, each

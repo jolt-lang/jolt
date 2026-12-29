@@ -437,7 +437,7 @@ static void jolt_exe_end(int status) {
   if (jolt_exe_io_list_unlock) jolt_exe_io_list_unlock();
 #endif
   jolt_exe_default_signals();
-#if defined(__linux__) && !defined(__GLIBC__)
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__BIONIC__)
   /* musl's __stdio_exit takes every open stream's lock; a stopped thread
      blocked in stdio may hold one forever. Skip exit()'s flush there. */
   if (jolt_exe_stopped_any) _exit(status);

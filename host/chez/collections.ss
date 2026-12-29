@@ -2611,17 +2611,16 @@
 ;; is: a deftype, a reify or a proxy that says it is one. (jolt's own java.util
 ;; Lists never get this far: java/host-static-classes.ss.)
 (define (random-access? coll) (rd-instance-of? "java.util.RandomAccess" coll))
+;; Installed by java/host-static.ss so collections.ss does not forward-reference
+;; jhost record ops (recordinline) or record-method-dispatch (parkcheck).
+(define jolt-host-list-get (lambda (d i) (jolt-nth d i)))
 ;; A proxy that leaves get to the List it extends is read through its delegate.
 (define (list-get coll i)
   (cond ((iface-method coll "get" #f) => (lambda (m) (jolt-invoke m coll i)))
         ((reify-delegate coll)
          => (lambda (d)
               (cond ((iface-method d "get" #f) => (lambda (m) (jolt-invoke m d i)))
-                    ((and (jhost? d)
-                          (let ((m (host-method-ref (jhost-tag d) "get")))
-                            (and m (host-arity-ok? m 1 #t) m)))
-                     => (lambda (m) (m d i)))
-                    (else (jolt-nth d i)))))
+                    (else (jolt-host-list-get d i)))))
         (else (abstract-method-throw coll "get"))))
 ;; RT.nthFrom casts a RandomAccess to List: a RandomAccess that does not also
 ;; implement List is a ClassCastException, not an abstract get().
