@@ -111,7 +111,8 @@
         ((eq? c tm-natural-order) tm-reverse-order)
         ((and (jhost? c) (string=? (jhost-tag c) "reverse-comparator2"))
          (vector-ref (jhost-state c) 0))
-        (else (make-jhost "reverse-comparator2" (vector c)))))
+        ((jolt-comparator? c) (make-jhost "reverse-comparator2" (vector c)))
+        (else (jolt-cast-throw c "java.util.Comparator"))))
 (register-host-methods! "reverse-comparator"
   (list (cons "compare" (lambda (self a b) (tm-natural-compare b a)))
         (cons "reversed" (lambda (self) tm-natural-order))))

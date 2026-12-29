@@ -544,8 +544,11 @@
 ;; ask port-closed? themselves rather than come through here.
 (define (out-stream-live-port self)
   (let ((port (out-stream-port self)) (pipe (piped-pipe self)))
-    ;; asked before the port buffers a byte the pipe would refuse
-    (when (and pipe (not (jpipe-connected? pipe))) (io-throw "Pipe not connected"))
+    ;; asked before the port buffers a byte the pipe would refuse, which a later
+    ;; flush or close would try to hand over again
+    (when pipe
+      (cond ((not (jpipe-connected? pipe)) (io-throw "Pipe not connected"))
+            ((or (jpipe-rclosed? pipe) (jpipe-wclosed? pipe)) (io-throw "Pipe closed"))))
     (if (port-closed? port) (io-throw "Stream closed") port)))
 (define (make-out-stream port) (make-jhost "out-stream" (vector port #f #f)))
 (define (bv-concat a b)
@@ -4899,8 +4902,7 @@
 
 (define (pipe-write! p bv start count)
   (jolt-with-mutex (jpipe-mu p)
-    (when (jpipe-rclosed? p) (io-throw "Read end dead"))
-    (when (jpipe-wclosed? p) (io-throw "Pipe closed"))
+    (when (or (jpipe-rclosed? p) (jpipe-wclosed? p)) (io-throw "Pipe closed"))
     (let ((chunk (make-bytevector count)))
       (bytevector-copy! bv start chunk 0 count)
       (jpipe-rear-set! p (cons chunk (jpipe-rear p)))

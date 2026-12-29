@@ -180,7 +180,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a function, so `(sort :k [2 1])` was `(2 1)`. It is a ClassCastException, as on the
   JVM. `(sort 5 [])` is `()`: nothing is refused when there is nothing to sort. A type
   with a method that is only named `compare`, or marked only `clojure.lang.Fn`, is refused
-  too, and `TreeMap`, `TreeSet` and `PriorityQueue` go by the same rule.
+  too, and `TreeMap`, `TreeSet`, `PriorityQueue` and `Collections/reverseOrder` go by
+  the same rule.
 - `str` of an `ex-info` with a nil message is `clojure.lang.ExceptionInfo: null {:a 1}`. It
   left out the `: null`.
 - `peek`, `pop`, `assoc`, `conj`, `dissoc`, `disj` and `contains?` of a type that
@@ -284,7 +285,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(PipedInputStream. out 1024)`. The first threw `Not a piped stream`. Reading or writing
   a pipe that is not connected is the JVM's `Pipe not connected`, where a read waited for
   ever, connecting an end twice is `Already connected`, and `available` of a closed one
-  is 0.
+  is 0. `flush` and `close` after a write the closed reader refused no longer throw it again.
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 - `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a
