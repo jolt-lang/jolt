@@ -1,0 +1,90 @@
+namespace jolt.jit.runtime
+
+// Retire code at controlled epochs and verify invalidation before the test unmaps it.
+
+priv fn invalidate_chunk_entries(mut engine: JitEngine, mut vm: jolt.vm.eval.Vm, chunk_id: u64) -> u64 needs { std.Unsafe } {
+    flush_sparkplug_proto_deltas(mut engine, mut vm)
+    let bounds = engine.pool.chunk_bounds(chunk_id)
+    let doomed: Vec<(u64, u32)> = []
+    for k in engine.compiled.keys_view() {
+        if engine.compiled.get_view(k) is .Some(cp) {
+            if cp.chunk_id == chunk_id {
+                doomed.push((k, cp.proto_id))
+            }
+        }
+    }
+    for i in 0..doomed.len() {
+        let entry_addr = doomed[i].0
+        let pid = doomed[i].1
+        let _ = engine.compiled.remove(entry_addr)
+        let pu = pid.to_u64()
+        if pu < vm.protos.len() && vm.protos[pu].jit_entry == entry_addr {
+            vm.protos[pu].jit_entry = 0
+        }
+    }
+    let sp_doomed: Vec<(u32, u64)> = []
+    for i in 0..engine.sparkplug_protos.len() {
+        if !engine.sparkplug_protos[i].invalidated && engine.sparkplug_protos[i].chunk_id == chunk_id {
+            let pid = engine.sparkplug_protos[i].proto_id
+            let base_addr = engine.sparkplug_protos[i].base_addr
+            engine.sparkplug_protos[i].invalidated = true
+            sp_doomed.push((pid, base_addr))
+        }
+    }
+    for i in 0..sp_doomed.len() {
+        let pid = sp_doomed[i].0
+        let sp_base = sp_doomed[i].1
+        clear_proto_tbl_entry(mut engine, pid)
+        let pu = pid.to_u64()
+        if pu < engine.sparkplug_proto_idx.len() {
+            engine.sparkplug_proto_idx[pu] = jolt.vm.value.NO_ID
+        }
+        if pu < vm.protos.len() && vm.protos[pu].jit_entry == sp_base {
+            vm.protos[pu].jit_entry = 0u64
+        }
+    }
+    if bounds is .Some((ch_addr, ch_size)) {
+        if ch_addr != 0 && ch_size > 0 {
+            for i in 0..vm.protos.len() {
+                let e = vm.protos[i].jit_entry
+                if e >= ch_addr && e - ch_addr < ch_size {
+                    vm.protos[i].jit_entry = 0
+                }
+            }
+        }
+    }
+    doomed.len() + sp_doomed.len()
+}
+
+/// Retire a code chunk at `epoch`, invalidating every `CompiledProto` backed by it
+/// and clearing matching `vm.protos[pid].jit_entry` pointers before unmapping (C-01).
+pub fn retire_chunk_and_invalidate(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    chunk_id: u64,
+    epoch: u64
+) -> bool needs { std.Unsafe } {
+    if epoch == 0 || chunk_id == 0 || engine.in_native_burst {
+        return false
+    }
+    let _ = invalidate_chunk_entries(mut engine, mut vm, chunk_id)
+    engine.pool.retire_chunk_by_id(chunk_id, epoch)
+}
+
+/// Invalidate all `CompiledProto` entries and `vm.protos[pid].jit_entry` pointers for
+/// chunks retired at or before `safe_epoch`, then unmap and reclaim those chunks (C-01).
+pub fn reclaim_retired(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    safe_epoch: u64
+) -> u64 needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    // C-05: forbid chunk unmapping while a native burst holds suspended return addresses.
+    if engine.in_native_burst {
+        return 0u64
+    }
+    let ids = engine.pool.reclaimable_chunk_ids(safe_epoch)
+    for i in 0..ids.len() {
+        let _ = invalidate_chunk_entries(mut engine, mut vm, ids[i])
+    }
+    engine.pool.reclaim_before_epoch(safe_epoch)
+}

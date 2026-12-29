@@ -1,0 +1,485 @@
+namespace jolt.jit.runtime
+
+// Run individual protos with forced compilation, explicit budgets and optional GC callbacks.
+
+pub fn jit_compile_proto(
+    mut engine: JitEngine,
+    mut proto: jolt.vm.bytecode.FnProto
+) -> bool needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    compile_proto_with_policy(mut engine, mut proto, .AllEntries)
+}
+
+pub fn jit_execute_frame(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    fiber_slot: u32,
+    step_budget: u64
+) -> JitOutcome needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    if !engine.enabled || !engine.target.is_supported() {
+        return .Disabled
+    }
+    let su = fiber_slot.to_u64()
+    if su >= vm.fibers.len() || !vm.fibers[su].alive || vm.fibers[su].frames.is_empty() {
+        return .NotCompiled
+    }
+    let top_idx = vm.fibers[su].frames.len() - 1
+    let frame = vm.fibers[su].frames[top_idx]
+    let pid = frame.proto_id
+    let pu = pid.to_u64()
+    if pu >= vm.protos.len() {
+        return .NotCompiled
+    }
+    let jit_entry = vm.protos[pu].jit_entry
+    if jit_entry == 0 {
+        return .NotCompiled
+    }
+    let cur_fp = fn_proto_fingerprint(vm.protos[pu])
+    let frame_pc = frame.pc
+    let base = frame.base.to_u64()
+
+    // Extract metadata without allocating `Vec<u32>` copies per call (H-01 + C-01 + H-08).
+    let (call_addr, is_osr, max_regs, active_regs, uses_upvals, max_upval_idx, direct_count, ic_count) = {
+        let .Some(cp) = engine.compiled.get_view(jit_entry) else {
+            vm.protos[pu].jit_entry = 0u64
+            return .NotCompiled
+        }
+        if cp.invalidated
+            || !engine.pool.is_chunk_active(cp.chunk_id)
+            || cp.proto_id != pid
+            || cp.entry_addr != jit_entry
+            || cp.proto_fingerprint != cur_fp
+        {
+            vm.protos[pu].jit_entry = 0u64
+            return .NotCompiled
+        }
+        let (addr, osr) = lookup_entry_for_pc(cp, frame_pc)
+        if addr == 0 {
+            return .NotCompiled
+        }
+        (
+            addr,
+            osr,
+            cp.max_regs.to_u64(),
+            cp.active_regs.to_u64(),
+            cp.uses_upvals,
+            cp.max_upval_idx,
+            cp.var_ids.len(),
+            cp.var_ic_slots.len()
+        )
+    }
+
+    run_compiled_native(
+        mut engine,
+        mut vm,
+        fiber_slot,
+        su,
+        top_idx,
+        pu,
+        base,
+        frame_pc,
+        jit_entry,
+        call_addr,
+        is_osr,
+        max_regs,
+        active_regs,
+        uses_upvals,
+        max_upval_idx,
+        direct_count,
+        ic_count,
+        step_budget
+    )
+}
+
+pub fn jit_run_scheduler_with_gc(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    handler: (mut jolt.vm.eval.Vm, bool, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    jit_run_scheduler_resumable(mut engine, mut vm) { mut vm2, ev, hid, args, _ri =>
+        if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+            let _ = handler(mut vm2, true, 0u32, [])
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS || ev == jolt.vm.eval.DRIVER_EVENT_POLL_NOW {
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+            match handler(mut vm2, false, hid, args) {
+                .Ok(v) => .Return(v)
+                .Err(e) => .Throw(e)
+            }
+        } else {
+            .Throw(jolt.vm.eval.make_throwable(mut vm2, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled host resume in jit_run_scheduler_with_gc", jolt.vm.value.JVal.nil()))
+        }
+    }
+}
+
+priv fn prepend_ready_fiber(mut vm: jolt.vm.eval.Vm, cur: u32) {
+    let cu = cur.to_u64()
+    let remaining = if vm.ready_head < vm.ready_queue.len() {
+        vm.ready_queue.len() - vm.ready_head
+    } else {
+        0
+    }
+    let next: Vec<u32> = Vec.with_capacity(remaining + 1)
+    if cu < vm.fibers.len() && vm.fibers[cu].alive {
+        vm.fibers[cu].state = .Ready
+        next.push(cur)
+    }
+    if vm.ready_head < vm.ready_queue.len() {
+        for i in vm.ready_head..vm.ready_queue.len() {
+            next.push(vm.ready_queue[i])
+        }
+    }
+    vm.ready_queue = move next
+    vm.ready_head = 0
+}
+
+priv fn run_tier0_cooperative(mut vm: jolt.vm.eval.Vm, cur: u32) {
+    prepend_ready_fiber(mut vm, cur)
+    if vm.external_gc_driver {
+        // Never invoke `safepoint_poll` when an external GC driver owns collection (H-04).
+        jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vm2, is_gc, hid, _args =>
+            if is_gc {
+                .Ok(jolt.vm.value.JVal.nil())
+            } else {
+                .Err(jolt.vm.eval.make_throwable(
+                    mut vm2,
+                    jolt.vm.var_ns.CLASS_ILLEGAL_STATE,
+                    "unhandled external host fn $hid",
+                    jolt.vm.value.JVal.nil()
+                ))
+            }
+        }
+    } else {
+        jolt.vm.eval.run_scheduler(mut vm)
+    }
+}
+
+priv fn run_tier0_cooperative_with_gc(
+    mut vm: jolt.vm.eval.Vm,
+    cur: u32,
+    gc_driver: (mut jolt.vm.eval.Vm) -> ()
+) {
+    prepend_ready_fiber(mut vm, cur)
+    jolt.vm.eval.run_scheduler_with_gc(mut vm) { mut vm2, is_gc, hid, _args =>
+        if is_gc {
+            gc_driver(mut vm2)
+            .Ok(jolt.vm.value.JVal.nil())
+        } else {
+            .Err(jolt.vm.eval.make_throwable(
+                mut vm2,
+                jolt.vm.var_ns.CLASS_ILLEGAL_STATE,
+                "unhandled external host fn $hid",
+                jolt.vm.value.JVal.nil()
+            ))
+        }
+    }
+}
+
+pub fn jit_run_to_completion(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    // M-04: reject argument counts that would overflow u16 before allocating a fiber.
+    if args.len() > 65535 {
+        return .Err(jolt.vm.eval.make_throwable(
+            mut vm,
+            jolt.vm.var_ns.CLASS_ARITY,
+            "Too many arguments (${args.len()}) passed to proto $proto_id",
+            jolt.vm.value.JVal.nil()
+        ))
+    }
+    let pu = proto_id.to_u64()
+    if pu >= vm.protos.len() {
+        return .Err(jolt.vm.eval.make_throwable(
+            mut vm,
+            jolt.vm.var_ns.CLASS_ILLEGAL_STATE,
+            "invalid proto id $proto_id",
+            jolt.vm.value.JVal.nil()
+        ))
+    }
+
+    if engine.enabled {
+        let _ = jit_compile_proto(mut engine, mut vm.protos[pu])
+    }
+
+    // H-07: root args AND temporary fiber handle until after result/error extraction.
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    for a in args {
+        jolt.vm.heap.push_root(mut vm.heap, a)
+    }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
+        mut vm,
+        vm.env.user_ns_id,
+        jolt.vm.value.NO_ID,
+        0u32,
+        1u64,
+        true
+    )
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+
+    let argc_u16 = args.len().to_u16()
+    let .Some(arity_idx) = select_arity(vm.protos[pu], argc_u16) else {
+        let err = jolt.vm.eval.make_throwable(
+            mut vm,
+            jolt.vm.var_ns.CLASS_ARITY,
+            "Wrong number of args (${args.len()}) passed to proto $proto_id",
+            jolt.vm.value.JVal.nil()
+        )
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        return .Err(err)
+    }
+    let ar = vm.protos[pu].arities[arity_idx]
+    let max_r = vm.protos[pu].max_regs.to_u64()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let rest_val = if ar.is_variadic {
+        pack_variadic_rest(mut vm.heap, args, ar.param_count.to_u64())
+    } else {
+        nil_v
+    }
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r)
+    for i in 0..max_r {
+        if i < ar.param_count.to_u64() {
+            regs.push(args[i])
+        } else if ar.is_variadic && i == ar.param_count.to_u64() {
+            regs.push(rest_val)
+        } else {
+            regs.push(nil_v)
+        }
+    }
+    let su = slot.to_u64()
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: nil_v
+        pc: ar.entry_pc
+        base: 0
+        ret_reg: 0
+        argc: argc_u16
+        extent_base: 0
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Ready
+    vm.fibers[su].mutator_state = .Running
+
+    let cur_opt: Option<u32> = .Some(slot)
+    while cur_opt is .Some(cur) {
+        let cu = cur.to_u64()
+        let budget: u64 = if vm.preempt_quantum > 0 { vm.preempt_quantum } else { jolt.vm.fiber.DEFAULT_PREEMPT_TICKS }
+        jolt.vm.eval.restore_fiber_slot(mut vm, cur)
+        vm.fibers[cu].state = .Running
+        vm.fibers[cu].mutator_state = .Running
+
+        if engine.enabled && fiber_can_enter_jit(vm, cur) {
+            let outcome = jit_execute_frame(mut engine, mut vm, cur, budget)
+            match outcome {
+                .Returned(v) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, cur, false, v)
+                    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                }
+                .Preempt { .. } => {
+                    // H-03 + H-04: poll only when not under an external GC driver, then yield to ready queue.
+                    if !vm.external_gc_driver && vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
+                        jolt.vm.fiber.safepoint_poll(mut vm)
+                    }
+                    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                    jolt.vm.fiber.enqueue_preempted(mut vm, cur)
+                }
+                .GcSafepoint { .. } => {
+                    // H-04: external GC driver owns collection; never invoke `safepoint_poll` here.
+                    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                    jolt.vm.fiber.enqueue_preempted(mut vm, cur)
+                }
+                .Bailed { .. } | .NotCompiled | .Disabled => {
+                    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                    run_tier0_cooperative(mut vm, cur)
+                }
+            }
+        } else {
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            run_tier0_cooperative(mut vm, cur)
+        }
+        cur_opt = jolt.vm.fiber.pop_ready(mut vm)
+    }
+
+    let out: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => .Err(vm.fibers[su].error)
+        _ => .Err(jolt.vm.eval.make_throwable(
+            mut vm,
+            jolt.vm.var_ns.CLASS_ILLEGAL_STATE,
+            "fiber did not terminate",
+            nil_v
+        ))
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    out
+}
+
+/// Run a proto through Tier 1 JIT + cooperative scheduler with an external GC driver (H-04).
+/// Never invokes `jolt.vm.fiber.safepoint_poll` directly; calls `gc_driver(mut vm)` whenever
+/// collection is due and `vm.gc_inhibit == 0`.
+pub fn jit_run_to_completion_with_gc(
+    mut engine: JitEngine,
+    mut vm: jolt.vm.eval.Vm,
+    proto_id: u32,
+    args: [jolt.vm.value.JVal],
+    gc_driver: (mut jolt.vm.eval.Vm) -> ()
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> needs { bbp.host.sys.BbpHostSys, std.Unsafe } {
+    // M-04: reject argument counts that would overflow u16 before allocating a fiber.
+    if args.len() > 65535 {
+        return .Err(jolt.vm.eval.make_throwable(
+            mut vm,
+            jolt.vm.var_ns.CLASS_ARITY,
+            "Too many arguments (${args.len()}) passed to proto $proto_id",
+            jolt.vm.value.JVal.nil()
+        ))
+    }
+    let pu = proto_id.to_u64()
+    if pu >= vm.protos.len() {
+        return .Err(jolt.vm.eval.make_throwable(
+            mut vm,
+            jolt.vm.var_ns.CLASS_ILLEGAL_STATE,
+            "invalid proto id $proto_id",
+            jolt.vm.value.JVal.nil()
+        ))
+    }
+
+    let prev_ext = vm.external_gc_driver
+    vm.external_gc_driver = true
+
+    if engine.enabled {
+        let _ = jit_compile_proto(mut engine, mut vm.protos[pu])
+    }
+
+    // H-07: root args AND temporary fiber handle until after result/error extraction.
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    for a in args {
+        jolt.vm.heap.push_root(mut vm.heap, a)
+    }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
+        mut vm,
+        vm.env.user_ns_id,
+        jolt.vm.value.NO_ID,
+        0u32,
+        1u64,
+        true
+    )
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+
+    let argc_u16 = args.len().to_u16()
+    let .Some(arity_idx) = select_arity(vm.protos[pu], argc_u16) else {
+        let err = jolt.vm.eval.make_throwable(
+            mut vm,
+            jolt.vm.var_ns.CLASS_ARITY,
+            "Wrong number of args (${args.len()}) passed to proto $proto_id",
+            jolt.vm.value.JVal.nil()
+        )
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        vm.external_gc_driver = prev_ext
+        return .Err(err)
+    }
+    let ar = vm.protos[pu].arities[arity_idx]
+    let max_r = vm.protos[pu].max_regs.to_u64()
+    let nil_v = jolt.vm.value.JVal.nil()
+    let rest_val = if ar.is_variadic {
+        pack_variadic_rest(mut vm.heap, args, ar.param_count.to_u64())
+    } else {
+        nil_v
+    }
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r)
+    for i in 0..max_r {
+        if i < ar.param_count.to_u64() {
+            regs.push(args[i])
+        } else if ar.is_variadic && i == ar.param_count.to_u64() {
+            regs.push(rest_val)
+        } else {
+            regs.push(nil_v)
+        }
+    }
+    let su = slot.to_u64()
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: nil_v
+        pc: ar.entry_pc
+        base: 0
+        ret_reg: 0
+        argc: argc_u16
+        extent_base: 0
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    vm.fibers[su].state = .Ready
+    vm.fibers[su].mutator_state = .Running
+
+    let cur_opt: Option<u32> = .Some(slot)
+    while cur_opt is .Some(cur) {
+        let cu = cur.to_u64()
+        let budget: u64 = if vm.preempt_quantum > 0 { vm.preempt_quantum } else { jolt.vm.fiber.DEFAULT_PREEMPT_TICKS }
+        jolt.vm.eval.restore_fiber_slot(mut vm, cur)
+        vm.fibers[cu].state = .Running
+        vm.fibers[cu].mutator_state = .Running
+
+        if engine.enabled && fiber_can_enter_jit(vm, cur) {
+            let ns_before = engine.stats.native_steps
+            let outcome = jit_execute_frame(mut engine, mut vm, cur, budget)
+            let ns_delta = engine.stats.native_steps - ns_before
+            match outcome {
+                .Returned(v) => {
+                    jolt.vm.fiber.finish_fiber(mut vm, cur, false, v)
+                    if (ns_delta >= budget || (ns_delta == 0u64 && budget <= 1u64))
+                        && vm.gc_inhibit == 0u32
+                        && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested)
+                    {
+                        gc_driver(mut vm)
+                    }
+                    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                }
+                .Preempt { .. } => {
+                    if vm.gc_inhibit == 0u32 && (jolt.vm.heap.should_gc(vm.heap) || vm.gc_requested) {
+                        vm.fibers[cu].mutator_state = .AtSafepoint
+                        gc_driver(mut vm)
+                        if jolt.vm.fiber.can_resume_fiber(vm, cur) {
+                            vm.fibers[cu].mutator_state = .Running
+                        }
+                    }
+                    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                    if jolt.vm.fiber.can_resume_fiber(vm, cur) {
+                        jolt.vm.fiber.enqueue_preempted(mut vm, cur)
+                    }
+                }
+                .GcSafepoint { .. } => {
+                    gc_driver(mut vm)
+                    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                    if jolt.vm.fiber.can_resume_fiber(vm, cur) {
+                        vm.fibers[cu].mutator_state = .Running
+                        jolt.vm.fiber.enqueue_preempted(mut vm, cur)
+                    }
+                }
+                .Bailed { .. } | .NotCompiled | .Disabled => {
+                    vm.cur_fiber_slot = jolt.vm.value.NO_ID
+                    run_tier0_cooperative_with_gc(mut vm, cur, gc_driver)
+                }
+            }
+        } else {
+            vm.cur_fiber_slot = jolt.vm.value.NO_ID
+            run_tier0_cooperative_with_gc(mut vm, cur, gc_driver)
+        }
+        cur_opt = jolt.vm.fiber.pop_ready(mut vm)
+    }
+
+    let out: Result<jolt.vm.value.JVal, jolt.vm.value.JVal> = match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => .Err(vm.fibers[su].error)
+        _ => .Err(jolt.vm.eval.make_throwable(
+            mut vm,
+            jolt.vm.var_ns.CLASS_ILLEGAL_STATE,
+            "fiber did not terminate",
+            nil_v
+        ))
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    vm.external_gc_driver = prev_ext
+    out
+}

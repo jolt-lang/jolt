@@ -1,0 +1,152 @@
+namespace jolt.jit.host
+
+// Drive code pool epochs and inspect raw register buffers in the JIT tests.
+
+/// Mark a chunk as retired at `epoch` (`epoch > 0`). Retired chunks are never
+/// suballocated from again and remain mapped until `reclaim_before_epoch(safe_epoch)`
+/// proves no thread can still execute code from `epoch`.
+pub fn CodePool.retire_chunk(mut pool: CodePool, chunk_idx: u64, epoch: u64) -> bool {
+    if epoch == 0 || chunk_idx >= pool.chunks.len() {
+        return false
+    }
+    let ch = pool.chunks[chunk_idx]
+    if ch.retired_epoch != 0 {
+        return false
+    }
+    pool.chunks[chunk_idx] = CodeChunk {
+        chunk_id: ch.chunk_id
+        addr: ch.addr
+        used: ch.used
+        size: ch.size
+        is_jit_arena: ch.is_jit_arena
+        retired_epoch: epoch
+    }
+    set_chunk_active(mut pool, ch.chunk_id, 0u8)
+    pool.stats_cache.retired_chunks += 1
+    pool.version += 1u64
+    true
+}
+
+/// Mark the chunk with stable `chunk_id` as retired at `epoch` (`epoch > 0`).
+pub fn CodePool.retire_chunk_by_id(mut pool: CodePool, chunk_id: u64, epoch: u64) -> bool {
+    if epoch == 0 || chunk_id == 0 {
+        return false
+    }
+    for i in 0..pool.chunks.len() {
+        if pool.chunks[i].chunk_id == chunk_id {
+            return pool.retire_chunk(i, epoch)
+        }
+    }
+    false
+}
+
+/// Return `(addr, size)` for the chunk with stable `chunk_id`, if still tracked.
+pub fn CodePool.chunk_bounds(pool: CodePool, chunk_id: u64) -> Option<(u64, u64)> {
+    if chunk_id == 0 {
+        return .None
+    }
+    for i in 0..pool.chunks.len() {
+        let ch = pool.chunks[i]
+        if ch.chunk_id == chunk_id {
+            return .Some((ch.addr, ch.size))
+        }
+    }
+    .None
+}
+
+/// Collect stable chunk IDs that would be unmapped by `reclaim_before_epoch(safe_epoch)`.
+pub fn CodePool.reclaimable_chunk_ids(pool: CodePool, safe_epoch: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if safe_epoch == 0 || pool.stats_cache.retired_chunks == 0 {
+        return move out
+    }
+    for i in 0..pool.chunks.len() {
+        let ch = pool.chunks[i]
+        if ch.retired_epoch != 0 && ch.retired_epoch <= safe_epoch {
+            out.push(ch.chunk_id)
+        }
+    }
+    move out
+}
+
+/// Retire every currently active (non-retired) chunk at `epoch` (`epoch > 0`).
+/// Returns the number of chunks newly retired.
+pub fn CodePool.retire_all_active(mut pool: CodePool, epoch: u64) -> u64 {
+    if epoch == 0 {
+        return 0
+    }
+    let count: u64 = 0
+    for i in 0..pool.chunks.len() {
+        if pool.chunks[i].retired_epoch == 0 {
+            let ch = pool.chunks[i]
+            pool.chunks[i] = CodeChunk {
+                chunk_id: ch.chunk_id
+                addr: ch.addr
+                used: ch.used
+                size: ch.size
+                is_jit_arena: ch.is_jit_arena
+                retired_epoch: epoch
+            }
+            set_chunk_active(mut pool, ch.chunk_id, 0u8)
+            count += 1
+        }
+    }
+    pool.stats_cache.retired_chunks += count
+    if count > 0 {
+        pool.version += 1u64
+    }
+    count
+}
+
+/// Unmap and reclaim every retired chunk with `0 < retired_epoch <= safe_epoch`.
+/// Returns the number of chunks reclaimed.
+pub fn CodePool.reclaim_before_epoch(mut pool: CodePool, safe_epoch: u64) -> u64 needs { bbp.host.sys.BbpHostSys } {
+    if safe_epoch == 0 || pool.stats_cache.retired_chunks == 0 {
+        return 0
+    }
+    let kept_chunks: Vec<CodeChunk> = []
+    let kept_emitted: Vec<u64> = []
+    let reclaimed: u64 = 0
+    let ps = pool.page_size_bytes()
+
+    for i in 0..pool.chunks.len() {
+        let ch = pool.chunks[i]
+        let em = pool.chunk_emitted[i]
+        if ch.retired_epoch != 0 && ch.retired_epoch <= safe_epoch {
+            if ch.addr != 0 && ch.size > 0 {
+                let _ = bbp.host.sys.BbpHostSys.munmap(ch.addr, ch.size)
+            }
+            set_chunk_active(mut pool, ch.chunk_id, 0u8)
+            let committed = if ch.is_jit_arena {
+                chunk_committed_bytes(ch.used, ch.size, ps)
+            } else {
+                ch.size
+            }
+            pool.stats_cache.reserved_bytes -= ch.size
+            pool.stats_cache.committed_bytes -= committed
+            pool.stats_cache.emitted_bytes -= em
+            pool.stats_cache.chunk_count -= 1
+            pool.stats_cache.retired_chunks -= 1
+            reclaimed += 1
+        } else {
+            kept_chunks.push(ch)
+            kept_emitted.push(em)
+        }
+    }
+    pool.chunks = move kept_chunks
+    pool.chunk_emitted = move kept_emitted
+    if reclaimed > 0 {
+        pool.version += 1u64
+    }
+    reclaimed
+}
+
+pub fn RawU64Buf.get(buf: RawU64Buf, idx: u64) -> u64 needs { std.Unsafe } {
+    assert buf.addr != 0 && idx < buf.slot_count
+    std.ffi.Ptr.from_raw<u64>(buf.addr).read_at(idx)
+}
+
+pub fn RawU64Buf.set(buf: RawU64Buf, idx: u64, val: u64) needs { std.Unsafe } {
+    assert buf.addr != 0 && idx < buf.slot_count
+    std.ffi.MutPtr.from_raw<u64>(buf.addr).write_at(idx, val)
+}

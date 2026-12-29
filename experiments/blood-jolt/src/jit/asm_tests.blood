@@ -29,11 +29,9 @@ priv fn box_fixnum_unwrap(v: i64) -> u64 {
 }
 
 priv fn unbox_fixnum_unwrap(w: u64) -> i64 {
-    let .Some(v) = jolt.jit.host.jval_unbox_fixnum(w) else {
-        assert false
-        return 0
-    }
-    v
+    let v = jolt.vm.value.JVal { word: w }
+    assert v.is_fixnum()
+    v.as_fixnum()
 }
 
 // ---------------------------------------------------------------------------
@@ -94,10 +92,10 @@ test "jolt_jit_asm_target_detection" {
     assert jolt.jit.host.jval_box_fixnum(jolt.jit.host.FIXNUM_MIN).is_some()
     assert jolt.jit.host.jval_box_fixnum(jolt.jit.host.FIXNUM_MAX + 1).is_none()
     assert jolt.jit.host.jval_box_fixnum(jolt.jit.host.FIXNUM_MIN - 1).is_none()
-    assert jolt.jit.host.jval_is_falsy(jolt.jit.host.JVAL_NIL)
-    assert jolt.jit.host.jval_is_falsy(jolt.jit.host.JVAL_FALSE)
-    assert !jolt.jit.host.jval_is_falsy(jolt.jit.host.JVAL_TRUE)
-    assert !jolt.jit.host.jval_is_falsy(box_fixnum_unwrap(0))
+    for w in [jolt.jit.host.JVAL_NIL, jolt.jit.host.JVAL_FALSE, jolt.jit.host.JVAL_TRUE, box_fixnum_unwrap(0)] {
+        let jit_falsy = (w | 1) == jolt.jit.host.JVAL_FALSY_MASKED
+        assert jit_falsy == jolt.vm.value.is_falsy(jolt.vm.value.JVal { word: w })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -112,7 +110,7 @@ test "jolt_jit_asm_code_pool_stats_and_epochs" {
 
             // Empty slice always fails gracefully.
             let empty: Vec<u8> = []
-            assert pool.publish_code(empty) == 0
+            assert pool.publish_code_with_chunk(empty).0 == 0
 
             if !pool.target.is_supported() {
                 return
@@ -120,7 +118,7 @@ test "jolt_jit_asm_code_pool_stats_and_epochs" {
 
             // Publish a tiny 4-byte snippet (ARM64 `ret` or x64 `ret` + nops).
             let snip1: Vec<u8> = [0xC0, 0x03, 0x5F, 0xD6]
-            let a1 = pool.publish_code(snip1)
+            let a1 = pool.publish_code_with_chunk(snip1).0
             assert a1 != 0
 
             let s1 = pool.stats()
@@ -138,7 +136,7 @@ test "jolt_jit_asm_code_pool_stats_and_epochs" {
 
                 // Second publish suballocates 16-byte-aligned inside the same chunk.
                 let snip2: Vec<u8> = [0xC0, 0x03, 0x5F, 0xD6, 0xC0, 0x03, 0x5F, 0xD6]
-                let a2 = pool.publish_code(snip2)
+                let a2 = pool.publish_code_with_chunk(snip2).0
                 assert a2 == a1 + 16
                 let s2 = pool.stats()
                 assert s2.chunk_count == 1
@@ -153,7 +151,7 @@ test "jolt_jit_asm_code_pool_stats_and_epochs" {
             assert s_ret.retired_chunks == 1
             assert pool.retire_chunk(0, 2) == false
 
-            let a3 = pool.publish_code(snip1)
+            let a3 = pool.publish_code_with_chunk(snip1).0
             assert a3 != 0
             let s3 = pool.stats()
             assert s3.chunk_count == 2
@@ -174,7 +172,7 @@ test "jolt_jit_asm_code_pool_stats_and_epochs" {
 
             // Budget enforcement returns 0 cleanly.
             let tiny = jolt.jit.host.CodePool.with_budget(1024)
-            assert tiny.publish_code(snip1) == 0
+            assert tiny.publish_code_with_chunk(snip1).0 == 0
             tiny.destroy()
         }
     }
@@ -404,7 +402,7 @@ test "jolt_jit_asm_live_fixnum_add_and_overflow" {
             defer { regs.destroy() }
 
             let code = build_fixnum_add_code(target.arch)
-            let entry = pool.publish_code(code)
+            let entry = pool.publish_code_with_chunk(code).0
             assert entry != 0
 
             ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
@@ -567,7 +565,7 @@ test "jolt_jit_asm_live_loop_and_step_budget" {
             }
             defer { regs.destroy() }
 
-            let entry = pool.publish_code(build_sum_loop_code(target.arch))
+            let entry = pool.publish_code_with_chunk(build_sum_loop_code(target.arch)).0
             assert entry != 0
 
             ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
@@ -661,7 +659,7 @@ test "jolt_jit_asm_live_inline_f64_guard" {
             }
             defer { regs.destroy() }
 
-            let entry = pool.publish_code(build_inline_f64_guard_code(target.arch))
+            let entry = pool.publish_code_with_chunk(build_inline_f64_guard_code(target.arch)).0
             assert entry != 0
 
             ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
@@ -771,7 +769,7 @@ test "jolt_jit_asm_live_falsy_branch" {
             }
             defer { regs.destroy() }
 
-            let entry = pool.publish_code(build_falsy_branch_code(target.arch))
+            let entry = pool.publish_code_with_chunk(build_falsy_branch_code(target.arch)).0
             assert entry != 0
 
             ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
@@ -877,7 +875,7 @@ test "jolt_jit_asm_live_fp_ops" {
             }
             defer { regs.destroy() }
 
-            let entry = pool.publish_code(build_fp_arith_code(target.arch))
+            let entry = pool.publish_code_with_chunk(build_fp_arith_code(target.arch)).0
             assert entry != 0
 
             ctx.set(jolt.jit.host.CTX_REGS_PTR, regs.addr)
@@ -1337,20 +1335,20 @@ test "jolt_jit_asm_wave4b_call_and_tail_call_stubs_and_overlap" {
 
             let resume_b = jolt.jit.arm64_asm.AsmBuf.new()
             resume_b.emit_sparkplug_resume_stub()
-            let resume_addr = pool.publish_code(assembled_bytes(resume_b.try_finish()))
+            let resume_addr = pool.publish_code_with_chunk(assembled_bytes(resume_b.try_finish())).0
 
             let exit_b = jolt.jit.arm64_asm.AsmBuf.new()
             exit_b.emit_sparkplug_exit_stub()
-            let exit_addr = pool.publish_code(assembled_bytes(exit_b.try_finish()))
+            let exit_addr = pool.publish_code_with_chunk(assembled_bytes(exit_b.try_finish())).0
 
-            let tail_addr = pool.publish_code(ts_code)
+            let tail_addr = pool.publish_code_with_chunk(ts_code).0
 
             // Fake callee target: immediately returns `BAIL_NONE` via exit_stub so we can inspect copied regs!
             let callee_b = jolt.jit.arm64_asm.AsmBuf.new()
             callee_b.movz(jolt.jit.arm64_asm.X0, 0u16, 0u8)
             callee_b.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_EXIT_STUB_ADDR))
             callee_b.br_reg(jolt.jit.arm64_asm.X16)
-            let callee_addr = pool.publish_code(assembled_bytes(callee_b.try_finish()))
+            let callee_addr = pool.publish_code_with_chunk(assembled_bytes(callee_b.try_finish())).0
 
             // Driver: loads inputs from regs[8..11], calls tail_call_stub with slow_lbl returning 99.
             let drv = jolt.jit.arm64_asm.AsmBuf.new()
@@ -1367,7 +1365,7 @@ test "jolt_jit_asm_wave4b_call_and_tail_call_stubs_and_overlap" {
             drv.movz(jolt.jit.arm64_asm.X0, 99u16, 0u8)
             drv.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_EXIT_STUB_ADDR))
             drv.br_reg(jolt.jit.arm64_asm.X16)
-            let drv_addr = pool.publish_code(assembled_bytes(drv.try_finish()))
+            let drv_addr = pool.publish_code_with_chunk(assembled_bytes(drv.try_finish())).0
 
             // Setup obj_fast[0] = valid closure for proto 0.
             let closure_meta = jolt.jit.compiler_arm64.SP_OBJ_CLOSURE | (1u64 << 8u64)

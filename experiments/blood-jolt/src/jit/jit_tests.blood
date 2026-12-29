@@ -1652,7 +1652,7 @@ test "jolt_jit_reg_m01_linux_arm64_disabled" {
             let pool = jolt.jit.host.CodePool.new()
             defer { pool.destroy() }
             pool.target = jolt.jit.host.JitTarget.from_parts(.Arm64, .Linux)
-            assert pool.publish_code([0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8]) == 0
+            assert pool.publish_code_with_chunk([0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8]).0 == 0
         }
     }
 }
@@ -5435,7 +5435,7 @@ test "jolt_jit_vec_u64_ptr_roundtrip" {
                 assert false
                 return
             }
-            let addr = engine.pool.publish_code(code)
+            let addr = engine.pool.publish_code_with_chunk(code).0
             assert addr != 0u64
 
             engine.sp_ctx[jolt.jit.host.CTX_REGS_PTR] = engine.burst_regs_addr

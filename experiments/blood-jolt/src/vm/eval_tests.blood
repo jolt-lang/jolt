@@ -1,0 +1,84 @@
+namespace jolt.vm.eval
+
+// Execute bytecode directly with a bare scheduler and no host runtime.
+
+pub fn run_scheduler(mut vm: Vm) {
+    let prev_ext = vm.external_gc_driver
+    run_scheduler_resumable(mut vm) { mut vm2, ev, hid, _args, _ri =>
+        if ev == DRIVER_EVENT_GC {
+            if !prev_ext {
+                jolt.vm.fiber.safepoint_poll(mut vm2)
+            }
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == DRIVER_EVENT_WAIT_EVENTS || ev == DRIVER_EVENT_POLL_NOW {
+            .Return(jolt.vm.value.JVal.nil())
+        } else if ev == DRIVER_EVENT_HOST_CALL {
+            .Throw(make_throwable(mut vm2, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled external host fn $hid", jolt.vm.value.JVal.nil()))
+        } else {
+            .Throw(make_throwable(mut vm2, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "unhandled host continuation in bare scheduler", jolt.vm.value.JVal.nil()))
+        }
+    }
+}
+
+pub fn exec_proto(mut vm: Vm, proto_id: u32, args: [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if args.len() > 65535 {
+        return .Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Too many arguments (${args.len()}) passed to proto $proto_id", jolt.vm.value.JVal.nil()))
+    }
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    for a in args {
+        jolt.vm.heap.push_root(mut vm.heap, a)
+    }
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(
+        mut vm,
+        vm.env.user_ns_id,
+        jolt.vm.value.NO_ID,
+        0u32,
+        1u64,
+        true
+    )
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let pu = proto_id.to_u64()
+    let .Some(arity_idx) = select_arity(vm.protos[pu], args.len().to_u16()) else {
+        jolt.vm.heap.pop_roots(mut vm.heap, saved)
+        return .Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ARITY, "Wrong number of args (${args.len()}) passed to proto $proto_id", jolt.vm.value.JVal.nil()))
+    }
+    let ar = vm.protos[pu].arities[arity_idx]
+    let max_r = vm.protos[pu].max_regs.to_u64()
+    let regs: Vec<jolt.vm.value.JVal> = Vec.with_capacity(max_r)
+    let nil_v = jolt.vm.value.JVal.nil()
+    let rest_val = if ar.is_variadic {
+        pack_variadic_rest(mut vm.heap, args, ar.param_count.to_u64())
+    } else {
+        nil_v
+    }
+    for i in 0..max_r {
+        if i < ar.param_count.to_u64() {
+            regs.push(args[i])
+        } else if ar.is_variadic && i == ar.param_count.to_u64() {
+            regs.push(rest_val)
+        } else {
+            regs.push(nil_v)
+        }
+    }
+    let su = slot.to_u64()
+    vm.fibers[su].regs = move regs
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id
+        closure_val: nil_v
+        pc: ar.entry_pc
+        base: 0
+        ret_reg: 0
+        argc: args.len().to_u16()
+        extent_base: 0
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+    run_scheduler(mut vm)
+    let out = match vm.fibers[su].state {
+        .Done => .Ok(vm.fibers[su].result)
+        .Dead => .Err(vm.fibers[su].error)
+        _ => .Err(make_throwable(mut vm, jolt.vm.var_ns.CLASS_ILLEGAL_STATE, "fiber did not terminate", nil_v))
+    }
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    out
+}
