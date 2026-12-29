@@ -3099,10 +3099,13 @@
 (define (pushback-over-user-reader? r)
   (and (jhost? r) (pushback-reader-tag? (jhost-tag r))
        (let loop ((w (vector-ref (jhost-state r) 0)))
-         ;; a BufferedReader is as interactive as the reader it wraps
+         ;; a BufferedReader is as interactive as the reader it wraps; a
+         ;; PipedReader blocks for more input until its writer closes, so
+         ;; draining it to EOF to parse one form would deadlock an open pipe
          (cond ((not (jhost? w)) #t)
+               ((string=? (jhost-tag w) "piped-reader") #t)
                ((string=? (jhost-tag w) "reader-adapter") (loop (reader-adapter-inner w)))
-               ((string=? (jhost-tag w) "pushback-reader") (loop (vector-ref (jhost-state w) 0)))
+               ((pushback-reader-tag? (jhost-tag w)) (loop (vector-ref (jhost-state w) 0)))
                (else #f)))))
 ;; Reader W with CODES to be read before the rest of it: what W has from an earlier put
 ;; back goes after them. A pushback reader of the program's own is wrapped as any other.
@@ -4055,6 +4058,10 @@
                       daemon priority
                       (if (eqv? tid jolt-boot-thread-id) 1 (next-java-thread-id!))
                       #f #f #f #f)))
+;; alive = started and not yet completed (shared by concurrency.ss Thread.isAlive/join
+;; and io-streams.ss pipe dead-end detection).
+(define (jthread-alive? st) (and (vector-ref st 5) (not (vector-ref st 1))))
+(define (jthread-handle-alive? h) (jthread-alive? (jhost-state h)))
 ;; A fiber's Thread object: a JVM virtual thread's surface. Its flag is the fiber's
 ;; own box, it is a daemon, its name is the empty string a virtual thread gets when
 ;; none is given, and it has no runtime thread id (slot 7 #f), since the OS thread
@@ -4079,7 +4086,8 @@
       (lambda (_err)
         (jolt-with-mutex (vector-ref st 2)
           (vector-set! st 1 #t)
-          (jolt-cv-wake! (vector-ref st 3)))))))
+          (jolt-cv-wake! (vector-ref st 3)))
+        (jolt-thread-death-wake! obj)))))
 ;; The fiber's object, made once. Only the fiber's own code and whoever it hands
 ;; the object to can ask, and the fiber runs on one thread at a time, so the
 ;; field needs no lock when the fiber asks for itself.
@@ -4193,7 +4201,8 @@
       (when obj
         (let ((st (jhost-state obj)))
           (jolt-with-mutex (vector-ref st 2)
-            (jthread-finish! st id))))
+            (jthread-finish! st id))
+          (jolt-thread-death-wake! obj)))
       (jolt-with-mutex thread-handles-mutex
         (hashtable-delete! thread-names-by-id id)
         (hashtable-delete! thread-priorities-by-id id)))))
