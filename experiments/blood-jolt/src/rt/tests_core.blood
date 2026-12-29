@@ -2062,6 +2062,24 @@ test "jolt_rt_core_lazy_sequences_keep_their_private_cursors" {
         "[[0 1 2 3] [0 1 2] [4 6] [0 1 3 6]]")
 }
 
+test "jolt_rt_core_second_indexed_and_resumable_paths" {
+    let (vm, rt) = boot_vm()
+    let src = """
+    (let [hits (atom 0)
+          xs (lazy-seq (cons 1 (lazy-seq (swap! hits inc)
+                                         (cons 2 (lazy-seq (throw (Exception. "too far")))))))]
+      [(second []) (second [1]) (second [1 false]) (second [1 nil 3])
+       (second (subvec (vec (range 70)) 31 34)) (second (subvec [1 2] 1))
+       (second xs) (second xs) @hits (second '(3 4 5))
+       (with-redefs [next (fn [_] [:via-next])] (second [1 2]))
+       (with-redefs [first (fn [_] :via-first)] (second [1 2]))
+       (second [1 2])])
+    """
+    let result = core(mut vm, mut rt, "load-string", [sv(mut vm, src)])
+    expect_str(vm, core(mut vm, mut rt, "pr-str", [result]),
+        "[nil nil false nil 32 nil 2 2 1 4 :via-next :via-first 2]")
+}
+
 test "jolt_rt_core_zipmap_vector_prefix_and_dynamic_vars" {
     let (vm, rt) = boot_vm()
     let src = """

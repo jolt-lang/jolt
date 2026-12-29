@@ -3662,10 +3662,36 @@ priv fn build_seq_prim_protos(mut vm: jolt.vm.eval.Vm, h_seq_step: u32, h_lazy_e
     (seq_vid, first_vid, rest_vid, next_vid)
 }
 
+// Use two scratch registers to check the inputs and every Var the indexed
+// path bypasses. Patch these branches to the ordinary sequence code.
+priv fn emit_vector_guards(
+    mut pb: ProtoBuilder, vm: jolt.vm.eval.Vm, inputs: [u8], vars: [u32], tmp: u8
+) -> Vec<u32> {
+    let fallback: Vec<u32> = []
+    for r in inputs {
+        pb.emit_abc(jolt.vm.bytecode.OP_MOVE, tmp + 1, r, 0)
+        pb.emit_call_host(tmp.to_u16(), jolt.vm.eval.HFN_ST_IS_VECTOR, 1)
+        fallback.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, tmp))
+    }
+    for vid in vars {
+        pb.emit_abx(jolt.vm.bytecode.OP_GET_VAR, tmp, vid.to_u16())
+        pb.emit_load_const(tmp + 1, vm.env.vars[vid.to_u64()].root)
+        pb.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, tmp, tmp, tmp + 1)
+        fallback.push(pb.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, tmp))
+    }
+    move fallback
+}
+
 priv fn build_seq_helpers(mut vm: jolt.vm.eval.Vm, seq_vid: u32, first_vid: u32, rest_vid: u32, next_vid: u32, h_is_counted: u32) -> (u32, u32) {
-    // second(x) = first(next(x))
+    // second(x) = first(next(x)). GET returns nil for a short vector and
+    // avoids constructing a temporary seq just to read its first element.
     let pb_sec = ProtoBuilder.new("second", "clojure.core", 5u16)
     pb_sec.add_arity(1u16, false)
+    let generic_second = emit_vector_guards(mut pb_sec, vm, [0u8], [next_vid, first_vid], 1)
+    pb_sec.emit_load_fixnum(1, 1)
+    pb_sec.emit_abc(jolt.vm.bytecode.OP_GET, 2, 0, 1)
+    pb_sec.emit_abc(jolt.vm.bytecode.OP_RETURN, 2, 0, 0)
+    for jump in generic_second { pb_sec.patch_jump(jump, pb_sec.pc()) }
     pb_sec.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 1u8, next_vid.to_u16())
     pb_sec.emit_abc(jolt.vm.bytecode.OP_MOVE, 2u8, 0u8, 0u8)
     pb_sec.emit_abc(jolt.vm.bytecode.OP_CALL, 0u8, 1u8, 1u8)
@@ -10271,18 +10297,7 @@ priv fn build_extra_staples(
     let assoc_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "assoc") ?? 0u32
     let pb_zm = ProtoBuilder.new("zipmap", "clojure.core", 10u16)
     pb_zm.add_arity(2u16, false) // r0=ks, r1=vs, r2=acc
-    let generic_zip: Vec<u32> = []
-    for r in [0u8, 1u8] {
-        pb_zm.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, r, 0)
-        pb_zm.emit_call_host(3, jolt.vm.eval.HFN_ST_IS_VECTOR, 1)
-        generic_zip.push(pb_zm.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3))
-    }
-    for vid in [seq_vid, first_vid, next_vid, assoc_vid] {
-        pb_zm.emit_abx(jolt.vm.bytecode.OP_GET_VAR, 3, vid.to_u16())
-        pb_zm.emit_load_const(4, vm.env.vars[vid.to_u64()].root)
-        pb_zm.emit_abc(jolt.vm.bytecode.OP_IDENTICAL, 3, 3, 4)
-        generic_zip.push(pb_zm.emit_jump(jolt.vm.bytecode.OP_JUMP_IF_FALSY, 3))
-    }
+    let generic_zip = emit_vector_guards(mut pb_zm, vm, [0u8, 1u8], [seq_vid, first_vid, next_vid, assoc_vid], 3)
     pb_zm.emit_abc(jolt.vm.bytecode.OP_MOVE, 4, 0, 0)
     pb_zm.emit_abc(jolt.vm.bytecode.OP_MOVE, 5, 1, 0)
     pb_zm.emit_call_host(3, jolt.vm.eval.HFN_ST_ZIPMAP, 2)
