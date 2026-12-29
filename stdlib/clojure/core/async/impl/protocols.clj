@@ -4,7 +4,8 @@
 ;; Upstream's file has the same shape, minus the cycle.
 (ns clojure.core.async.impl.protocols
   (:refer-clojure :exclude [take!])
-  (:require [jolt.host :as host]))
+  (:require [clojure.core.protocols :as p]
+            [jolt.host :as host]))
 
 (defprotocol Handler
   (active? [h])
@@ -99,6 +100,10 @@
 (host/register-class-supers!
  "clojure.core.async.impl.channels.ManyToManyChannel" [])
 
+;; The buffers' rows, for Datafiable below.
+(doseq [b ["FixedBuffer" "DroppingBuffer" "SlidingBuffer" "PromiseBuffer"]]
+  (host/register-class-supers! (str "clojure.core.async.impl.buffers." b) []))
+
 ;; (:import (clojure.core.async.impl.protocols ReadPort)) does not load a
 ;; namespace, and instance-check does not consult the class graph, so the key
 ;; (instance? ReadPort ch) lowers to has to be answered directly. Both spellings
@@ -141,3 +146,25 @@
   Channel
   (close! [ch] (clojure.core.async/__chan-close! ch))
   (closed? [ch] (clojure.core.async/__chan-closed? ch)))
+
+;; Upstream extends Datafiable in impl/channels.clj and impl/buffers.clj.
+(defn- datafy-buffer [b]
+  (let [[type n capacity] (clojure.core.async/__buffer-state b)]
+    {:type type :count n :capacity capacity}))
+
+(extend-protocol p/Datafiable
+  clojure.core.async.impl.channels.ManyToManyChannel
+  (datafy [ch]
+    (let [[puts takes closed? type n capacity] (clojure.core.async/__chan-state ch)]
+      (with-meta
+        (cond-> {:put-count puts :take-count takes :closed? closed?}
+          type (assoc :buffer {:type type :count n :capacity capacity}))
+        {:clojure.datafy/obj ch})))
+  clojure.core.async.impl.buffers.FixedBuffer
+  (datafy [b] (datafy-buffer b))
+  clojure.core.async.impl.buffers.DroppingBuffer
+  (datafy [b] (datafy-buffer b))
+  clojure.core.async.impl.buffers.SlidingBuffer
+  (datafy [b] (datafy-buffer b))
+  clojure.core.async.impl.buffers.PromiseBuffer
+  (datafy [b] (datafy-buffer b)))
