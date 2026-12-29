@@ -27,10 +27,10 @@
           entries       ; name -> zent
           children      ; directory name -> its children: child name -> stamp
           (mutable order) ; names in the order they were made, newest first
-          dir           ; the zipdir read at open, or #f for a new archive
+          reader        ; the open archive its entries are read from, (read-at! . close!), or #f for a new one
           default-time  ; the archive's mtime at open: a pseudo directory's times
           (mutable stamp)) ; the last stamp handed out; a later one lists first
-  (nongenerative jolt-zipfs-v2))
+  (nongenerative jolt-zipfs-v3))
 (define-record-type zent
   (fields kind (mutable bytes) dirent (mutable mtime))
   (nongenerative jolt-zent-v1))
@@ -106,9 +106,16 @@
         ((hashtable-ref (zipfs-entries z) name #f) => zent-kind)
         ((hashtable-contains? (zipfs-children z) name) 'directory)
         (else #f)))
+;; An entry of the archive is read through the one reader the filesystem opened it
+;; with, as zipfs reads through its channel: a file that has since replaced the
+;; archive, or its deletion, leaves the entries as they were.
+(define (zfs-raw-bytes z dirent)
+  (zipdir-raw-bytes-via (car (zipfs-reader z)) dirent))
 (define (zfs-bytes z ent)
   (or (zent-bytes ent)
-      (zipdir-entry-bytes (zipfs-dir z) (zent-dirent ent))))
+      (let ((de (zent-dirent ent))) (zdirent-inflate de (zfs-raw-bytes z de)))))
+(define (zfs-close-reader! z)
+  (when (zipfs-reader z) ((cdr (zipfs-reader z)))))
 
 ;; ---- open, close -------------------------------------------------------------------
 ;; env is the Map argument, when there is one; a ClassLoader beside it is ignored
@@ -135,7 +142,8 @@
                   (else (nio-no-such-file fp))))
          (z (make-zipfs fp key (make-mutex) #t #f
                         (make-hashtable string-hash string=?) (make-hashtable string-hash string=?)
-                        '() d (if exists? (* 1000 (quotient (sa-file-mtime-ms fp) 1000)) (zipfs-now)) 0)))
+                        '() (and d (let-values (((read-at! close!) (zipdir-file-reader fp))) (cons read-at! close!)))
+                        (if exists? (* 1000 (quotient (sa-file-mtime-ms fp) 1000)) (zipfs-now)) 0)))
     (when d
       (vector-for-each
        (lambda (ent)
@@ -221,7 +229,7 @@
                        (record-method-dispatch ze "setSize" (list->cseq (list (zdirent-size de))))
                        (record-method-dispatch ze "setCompressedSize" (list->cseq (list (zdirent-csize de))))
                        (record-method-dispatch ze "setCrc" (list->cseq (list (zdirent-crc de))))
-                       (zipout-put-raw-entry! out (zout-of out) ze (zipdir-raw-bytes (zipfs-dir z) de)
+                       (zipout-put-raw-entry! out (zout-of out) ze (zfs-raw-bytes z de)
                                              (zdirent-flag de)))
                      (begin
                        (record-method-dispatch out "putNextEntry" (list->cseq (list ze)))
@@ -230,6 +238,8 @@
                        (record-method-dispatch out "closeEntry" jolt-nil))))))))
        (reverse (zipfs-order z)))
       (record-method-dispatch out "close" jolt-nil)
+      ;; Windows does not replace a file that is open
+      (zfs-close-reader! z)
       ;; replacing the archive in one step: rename(2), or MoveFileExW on Windows,
       ;; where Chez's rename-file refuses a target that exists
       (nio-atomic-move! tmp fp tmp fp))))
@@ -244,8 +254,12 @@
         (jolt-with-mutex zipfs-open-table-mu
           (when (eq? fs (hashtable-ref zipfs-open-table (zipfs-key z) #f))
             (hashtable-delete! zipfs-open-table (zipfs-key z)))))
-      (unless (file-exists? (zipfs-fp z)) (nio-no-such-file (zipfs-fp z)))
-      (when (zipfs-dirty? z) (zipfs-sync! z))))
+      (dynamic-wind
+        jolt-finally-in
+        (lambda ()
+          (unless (file-exists? (zipfs-fp z)) (nio-no-such-file (zipfs-fp z)))
+          (when (zipfs-dirty? z) (zipfs-sync! z)))
+        (lambda () (zfs-close-reader! z)))))
   jolt-nil)
 
 ;; ---- reading -----------------------------------------------------------------------
@@ -255,8 +269,7 @@
   (syntax-rules ()
     ((_ (z path) body ...)
      (let ((z (zpath-zfs path)))
-       (zipfs-ensure-open! z)
-       (jolt-with-mutex (zipfs-mu z) body ...)))))
+       (jolt-with-mutex (zipfs-mu z) (zipfs-ensure-open! z) body ...)))))
 (define (zpath-kind path) (with-zfs (z path) (zfs-kind z (zpath-name path))))
 (define (zpath-require path)
   (or (zpath-kind path) (nio-no-such-file (nio-path-str path))))

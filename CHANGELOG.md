@@ -306,6 +306,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   missing parent directory is a NoSuchFileException there. The file appeared only at close.
 - Closing a zip filesystem whose archive was deleted while it was open is a
   NoSuchFileException. A changed one was written anew.
+- A zip filesystem holds its archive open and reads every entry from it, so the entries
+  stay readable, and are written back at close, when another file replaces the archive.
+  The close was a ZipException and the changes were lost.
 - `Files/probeContentType` looks for `.mime.types` under `user.home`, as the JDK
   does. It read `HOME`, so a `HOME` set elsewhere moved it and an unset one lost it.
 - `str`, `.toString` or `pr-str` of an output stream other than a
