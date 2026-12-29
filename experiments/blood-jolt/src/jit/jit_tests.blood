@@ -1662,11 +1662,12 @@ test "jolt_jit_reg_m02_arm64_branch_range_overflow" {
         provide { bbp.host.sys.BbpHostSys } {
             // Part A: unit test on arm64_asm.AsmBuf exceeding 19-bit B.cond range (262,143 words = 1,048,572 bytes).
             let a = jolt.jit.arm64_asm.AsmBuf.new()
-            let ph = a.b_cond_placeholder(jolt.jit.arm64_asm.COND_EQ)
+            let dest = a.new_label()
+            let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_EQ, dest)
             for _ in 0..262_145 {
                 a.emit_u32(0xD503_201Fu32)
             }
-            a.patch_branch_here(ph)
+            a.bind_label(dest)
             assert a.range_overflow
             assert a.try_finish().is_err()
 

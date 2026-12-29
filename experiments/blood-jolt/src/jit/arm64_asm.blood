@@ -146,15 +146,6 @@ pub fn AsmBuf.emit_u32(mut a: AsmBuf, insn: u32) {
 }
 
 @overflow(wrap)
-priv fn read_u32_at(code: [u8], off: u64) -> u32 {
-    assert off + 4 <= code.len()
-    code[off].to_u32()
-        | (code[off + 1].to_u32() << 8)
-        | (code[off + 2].to_u32() << 16)
-        | (code[off + 3].to_u32() << 24)
-}
-
-@overflow(wrap)
 priv fn write_u32_at(mut code: Vec<u8>, off: u64, insn: u32) {
     assert off + 4 <= code.len()
     code[off] = (insn & 0xFF).to_u8()
@@ -258,35 +249,6 @@ pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
     a.label_head[label] = -1i32
 }
 
-/// Patch a branch instruction emitted at `branch_offset` (B, B.cond, CBZ, or CBNZ)
-/// to target the current end of the buffer. Records `range_overflow = true` instead
-/// of aborting when the displacement exceeds the architectural encoding range.
-@overflow(wrap)
-pub fn AsmBuf.patch_branch_here(mut a: AsmBuf, branch_offset: u64) {
-    assert branch_offset + 4 <= a.code.len()
-    let cur = read_u32_at(a.code, branch_offset)
-    let delta = a.code.len().to_i64() - branch_offset.to_i64()
-    let top6 = cur >> 26
-    let top8 = cur >> 24
-    let res: Option<u32> = if (cur & 0x9F00_0000u32) == 0x1000_0000u32 {
-        encode_branch_word(.Adr, (cur & 0x1Fu32).to_u8(), delta)
-    } else if top6 == 0x05u32 {
-        encode_branch_word(.B, 0, delta)
-    } else if top8 == 0x54u32 {
-        encode_branch_word(.BCond, (cur & 0xFu32).to_u8(), delta)
-    } else if top8 == 0xB4u32 {
-        encode_branch_word(.Cbz, (cur & 0x1Fu32).to_u8(), delta)
-    } else if top8 == 0xB5u32 {
-        encode_branch_word(.Cbnz, (cur & 0x1Fu32).to_u8(), delta)
-    } else {
-        .None
-    }
-    match res {
-        .Some(patched) => write_u32_at(mut a.code, branch_offset, patched)
-        .None => a.range_overflow = true
-    }
-}
-
 pub fn AsmBuf.try_finish(mut a: AsmBuf) -> Result<Vec<u8>, str> {
     if a.range_overflow {
         return .Err("arm64_asm: branch displacement out of range")
@@ -295,13 +257,6 @@ pub fn AsmBuf.try_finish(mut a: AsmBuf) -> Result<Vec<u8>, str> {
         return .Err("arm64_asm: unresolved branch fixup")
     }
     .Ok(a.code.clone())
-}
-
-pub fn AsmBuf.finish(mut a: AsmBuf) -> Vec<u8> {
-    assert !a.range_overflow
-    assert a.unresolved_count == 0u64
-    let out = a.code.clone()
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -522,16 +477,6 @@ pub fn AsmBuf.str_x_reg_scaled(mut a: AsmBuf, src: u8, base: u8, idx: u8) {
 }
 
 @overflow(wrap)
-pub fn AsmBuf.ldrb_imm(mut a: AsmBuf, dst: u8, base: u8, byte_offset: u64) {
-    assert_valid_gp(dst)
-    assert_valid_gp(base)
-    assert byte_offset <= 4095
-    let imm12 = byte_offset.to_u32()
-    let word = 0x3940_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | dst.to_u32()
-    a.emit_u32(word)
-}
-
-@overflow(wrap)
 pub fn AsmBuf.ldrh_imm(mut a: AsmBuf, dst: u8, base: u8, byte_offset: u64) {
     assert_valid_gp(dst)
     assert_valid_gp(base)
@@ -567,7 +512,6 @@ pub fn AsmBuf.str_w_imm(mut a: AsmBuf, src: u8, base: u8, byte_offset: u64) {
     a.emit_u32(0xB900_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | src.to_u32())
 }
 
-@overflow(wrap)
 pub fn AsmBuf.stp_x_off(mut a: AsmBuf, rt1: u8, rt2: u8, base: u8, offset_bytes: i64) {
     stp_off(mut a, rt1, rt2, base, offset_bytes)
 }
@@ -851,14 +795,6 @@ pub fn AsmBuf.fmul_d(mut a: AsmBuf, dd: u8, dn: u8, dm: u8) {
 }
 
 @overflow(wrap)
-pub fn AsmBuf.fdiv_d(mut a: AsmBuf, dd: u8, dn: u8, dm: u8) {
-    assert_valid_fp(dd)
-    assert_valid_fp(dn)
-    assert_valid_fp(dm)
-    a.emit_u32(0x1E60_1800u32 | (dm.to_u32() << 16) | (dn.to_u32() << 5) | dd.to_u32())
-}
-
-@overflow(wrap)
 pub fn AsmBuf.fneg_d(mut a: AsmBuf, dd: u8, dn: u8) {
     assert_valid_fp(dd)
     assert_valid_fp(dn)
@@ -877,13 +813,6 @@ pub fn AsmBuf.scvtf_d_x(mut a: AsmBuf, dd: u8, xn: u8) {
     assert_valid_fp(dd)
     assert_valid_gp(xn)
     a.emit_u32(0x9E62_0000u32 | (xn.to_u32() << 5) | dd.to_u32())
-}
-
-@overflow(wrap)
-pub fn AsmBuf.fcvtzs_x_d(mut a: AsmBuf, xd: u8, dn: u8) {
-    assert_valid_gp(xd)
-    assert_valid_fp(dn)
-    a.emit_u32(0x9E78_0000u32 | (dn.to_u32() << 5) | xd.to_u32())
 }
 
 // ---------------------------------------------------------------------------
@@ -940,21 +869,6 @@ pub fn AsmBuf.cbz_label(mut a: AsmBuf, rt: u8, label: u64) -> u64 {
 pub fn AsmBuf.cbnz_label(mut a: AsmBuf, rt: u8, label: u64) -> u64 {
     assert_valid_gp(rt)
     emit_branch_to_label(mut a, .Cbnz, rt, label)
-}
-
-/// Emit an unpatched `B` placeholder and return its byte offset for `patch_branch_here`.
-pub fn AsmBuf.b_placeholder(mut a: AsmBuf) -> u64 {
-    let off = a.code.len()
-    a.emit_u32(0x1400_0000u32)
-    off
-}
-
-/// Emit an unpatched `B.cond` placeholder and return its byte offset for `patch_branch_here`.
-pub fn AsmBuf.b_cond_placeholder(mut a: AsmBuf, cond: u8) -> u64 {
-    assert cond <= 15
-    let off = a.code.len()
-    a.emit_u32(0x5400_0000u32 | (cond.to_u32() & 0xFu32))
-    off
 }
 
 pub fn AsmBuf.adr_label(mut a: AsmBuf, rd: u8, label: u64) -> u64 {
@@ -1028,12 +942,6 @@ pub fn AsmBuf.emit_branch_if_falsy(mut a: AsmBuf, reg: u8, scratch: u8, scratch2
     a.movk(scratch2, 1, 0)
     a.cmp_reg(scratch, scratch2)
     let _ = a.b_cond_label(COND_EQ, falsy_label)
-}
-
-/// Decrement `x21` (`REG_STEPS`) and branch to `poll_label` when `<= 0`.
-pub fn AsmBuf.emit_step_budget_check(mut a: AsmBuf, poll_label: u64) {
-    a.subs_imm(REG_STEPS, REG_STEPS, 1)
-    let _ = a.b_cond_label(COND_LE, poll_label)
 }
 
 /// Store bailout metadata (`CTX_BAIL_PC`, `CTX_BAIL_REASON`, `CTX_BAIL_PHASE`,

@@ -163,7 +163,7 @@ priv fn emit_sub_steps(mut a: jolt.jit.x64_asm.AsmBuf, count: u64) {
     }
 }
 
-priv fn emit_sub_steps_and_check(mut a: jolt.jit.x64_asm.AsmBuf, count: u64, bail_steps: u64) {
+pub fn emit_sub_steps_and_check(mut a: jolt.jit.x64_asm.AsmBuf, count: u64, bail_steps: u64) {
     if count == 0 {
         a.test_rr(jolt.jit.x64_asm.REG_STEPS, jolt.jit.x64_asm.REG_STEPS)
     } else {

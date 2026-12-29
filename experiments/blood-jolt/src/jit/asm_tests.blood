@@ -3,6 +3,11 @@ namespace jolt.jit.tests_asm
 // Unit and live-execution tests for `jolt.jit.host`, `jolt.jit.arm64_asm`,
 // and `jolt.jit.x64_asm`.
 
+priv fn assembled_bytes(move result: Result<Vec<u8>, str>) -> Vec<u8> {
+    let .Ok(bytes) = result else { assert false; return [] }
+    move bytes
+}
+
 @overflow(wrap)
 priv fn read_u32le(bytes: [u8], off: u64) -> u32 {
     bytes[off].to_u32()
@@ -192,10 +197,11 @@ test "jolt_jit_asm_arm64_encoding_and_fixups" {
     let loop_lbl = a.new_label()
     let exit_lbl = a.new_label()
 
-    let ph = a.b_placeholder()
+    let skip = a.new_label()
+    let ph = a.b_label(skip)
     a.mov_imm64(jolt.jit.arm64_asm.X9, 0x1234_5678_9ABC_DEF0)
-    a.patch_branch_here(ph)
-    // 1 placeholder + 4 movz/movk instructions => delta = +20 bytes => +5 words => 0x1400_0005.
+    a.bind_label(skip)
+    // 1 branch + 4 movz/movk instructions => delta = +20 bytes => +5 words => 0x1400_0005.
     assert read_u32le(a.code, ph) == 0x1400_0005u32
 
     a.bind_label(loop_lbl)
@@ -234,7 +240,7 @@ test "jolt_jit_asm_arm64_encoding_and_fixups" {
     a.bind_label(exit_lbl)
     a.emit_normal_return()
 
-    let code = a.finish()
+    let code = assembled_bytes(a.try_finish())
     assert code.len() > 0 && (code.len() % 4) == 0
     // Final instruction must be `ret` == 0xD65F_03C0.
     assert read_u32le(code, code.len() - 4) == 0xD65F_03C0u32
@@ -268,12 +274,13 @@ test "jolt_jit_asm_x64_encoding_and_fixups" {
     assert a.code[load_r13_off + 2] == 0x45
     assert a.code[load_r13_off + 3] == 0x00
 
-    // Forward & backward branches + placeholder patching + SSE2 + NaN-box helpers.
+    // Forward & backward branches + label fixups + SSE2 + NaN-box helpers.
     let loop_lbl = a.new_label()
     let fail_lbl = a.new_label()
-    let ph = a.jmp_placeholder()
+    let skip = a.new_label()
+    let ph = a.jmp(skip)
     a.add_rr(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.RCX)
-    a.patch_branch_here(ph)
+    a.bind_label(skip)
     // `add rax, rcx` is 3 bytes => rel32 == 3.
     assert read_i32le(a.code, ph) == 3
 
@@ -301,7 +308,7 @@ test "jolt_jit_asm_x64_encoding_and_fixups" {
     a.divsd(jolt.jit.x64_asm.XMM0, jolt.jit.x64_asm.XMM1)
     a.ucomisd(jolt.jit.x64_asm.XMM0, jolt.jit.x64_asm.XMM1)
     a.movq_r_xmm(jolt.jit.x64_asm.RAX, jolt.jit.x64_asm.XMM0)
-    a.emit_step_budget_check(fail_lbl)
+    jolt.jit.compiler_x64.emit_sub_steps_and_check(mut a, 1, fail_lbl)
     let back_disp = a.jmp(loop_lbl)
     assert read_i32le(a.code, back_disp) < 0
     a.call_reg(jolt.jit.x64_asm.R10)
@@ -309,7 +316,7 @@ test "jolt_jit_asm_x64_encoding_and_fixups" {
     a.bind_label(fail_lbl)
     a.emit_bail_return(7, jolt.jit.host.BAIL_STEPS, jolt.jit.host.BAIL_PHASE_POLL)
 
-    let code = a.finish()
+    let code = assembled_bytes(a.try_finish())
     assert code.len() > 40
     // Final byte must be `ret` == 0xC3.
     assert code[code.len() - 1] == 0xC3
@@ -345,7 +352,7 @@ priv fn build_fixnum_add_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             a.bind_label(bail_ovf)
             a.emit_bail_return(11, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
 
-            a.finish()
+            assembled_bytes(a.try_finish())
         }
         .X86_64 => {
             let a = jolt.jit.x64_asm.AsmBuf.new()
@@ -370,7 +377,7 @@ priv fn build_fixnum_add_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             a.bind_label(bail_ovf)
             a.emit_bail_return(11, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
 
-            a.finish()
+            assembled_bytes(a.try_finish())
         }
         .Unsupported => []
     }
@@ -477,7 +484,7 @@ priv fn build_sum_loop_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             let _ = a.b_cond_label(jolt.jit.arm64_asm.COND_GT, done_lbl)
             a.add_reg(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.X2)
             a.add_imm(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.X2, 1)
-            a.emit_step_budget_check(poll_lbl)
+            jolt.jit.compiler_arm64.emit_sub_steps_and_check(mut a, 1, poll_lbl)
             let _ = a.b_label(loop_hdr)
 
             a.bind_label(done_lbl)
@@ -496,7 +503,7 @@ priv fn build_sum_loop_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             a.bind_label(bail_ovf)
             a.emit_bail_return(43, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
 
-            a.finish()
+            assembled_bytes(a.try_finish())
         }
         .X86_64 => {
             let a = jolt.jit.x64_asm.AsmBuf.new()
@@ -516,7 +523,7 @@ priv fn build_sum_loop_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             let _ = a.jcc(jolt.jit.x64_asm.CC_G, done_lbl)
             a.add_rr(jolt.jit.x64_asm.R8, jolt.jit.x64_asm.RDX)
             a.add_ri8(jolt.jit.x64_asm.RDX, 1)
-            a.emit_step_budget_check(poll_lbl)
+            jolt.jit.compiler_x64.emit_sub_steps_and_check(mut a, 1, poll_lbl)
             let _ = a.jmp(loop_hdr)
 
             a.bind_label(done_lbl)
@@ -534,7 +541,7 @@ priv fn build_sum_loop_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             a.bind_label(bail_ovf)
             a.emit_bail_return(43, jolt.jit.host.BAIL_OVERFLOW, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
 
-            a.finish()
+            assembled_bytes(a.try_finish())
         }
         .Unsupported => []
     }
@@ -612,7 +619,7 @@ priv fn build_inline_f64_guard_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             a.bind_label(bail_nan)
             a.emit_bail_return(77, jolt.jit.host.BAIL_NAN_BOX, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
 
-            a.finish()
+            assembled_bytes(a.try_finish())
         }
         .X86_64 => {
             let a = jolt.jit.x64_asm.AsmBuf.new()
@@ -628,7 +635,7 @@ priv fn build_inline_f64_guard_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             a.bind_label(bail_nan)
             a.emit_bail_return(77, jolt.jit.host.BAIL_NAN_BOX, jolt.jit.host.BAIL_PHASE_BEFORE_INSN)
 
-            a.finish()
+            assembled_bytes(a.try_finish())
         }
         .Unsupported => []
     }
@@ -720,7 +727,7 @@ priv fn build_falsy_branch_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             a.str_x_imm(jolt.jit.arm64_asm.X2, jolt.jit.arm64_asm.REG_REGS, 8)
             a.emit_normal_return()
 
-            a.finish()
+            assembled_bytes(a.try_finish())
         }
         .X86_64 => {
             let a = jolt.jit.x64_asm.AsmBuf.new()
@@ -738,7 +745,7 @@ priv fn build_falsy_branch_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             a.store_mem_r(jolt.jit.x64_asm.REG_REGS, 8, jolt.jit.x64_asm.RDX)
             a.emit_normal_return()
 
-            a.finish()
+            assembled_bytes(a.try_finish())
         }
         .Unsupported => []
     }
@@ -824,7 +831,7 @@ priv fn build_fp_arith_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             a.fmov_x_d(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.D2)
             a.str_x_imm(jolt.jit.arm64_asm.X3, jolt.jit.arm64_asm.REG_REGS, 16)
             a.emit_normal_return()
-            a.finish()
+            assembled_bytes(a.try_finish())
         }
         .X86_64 => {
             let a = jolt.jit.x64_asm.AsmBuf.new()
@@ -844,7 +851,7 @@ priv fn build_fp_arith_code(arch: jolt.jit.host.JitArch) -> Vec<u8> {
             a.movq_r_xmm(jolt.jit.x64_asm.R9, jolt.jit.x64_asm.XMM3)
             a.store_mem_r(jolt.jit.x64_asm.REG_REGS, 16, jolt.jit.x64_asm.R9)
             a.emit_normal_return()
-            a.finish()
+            assembled_bytes(a.try_finish())
         }
         .Unsupported => []
     }
@@ -1330,11 +1337,11 @@ test "jolt_jit_asm_wave4b_call_and_tail_call_stubs_and_overlap" {
 
             let resume_b = jolt.jit.arm64_asm.AsmBuf.new()
             resume_b.emit_sparkplug_resume_stub()
-            let resume_addr = pool.publish_code(resume_b.finish())
+            let resume_addr = pool.publish_code(assembled_bytes(resume_b.try_finish()))
 
             let exit_b = jolt.jit.arm64_asm.AsmBuf.new()
             exit_b.emit_sparkplug_exit_stub()
-            let exit_addr = pool.publish_code(exit_b.finish())
+            let exit_addr = pool.publish_code(assembled_bytes(exit_b.try_finish()))
 
             let tail_addr = pool.publish_code(ts_code)
 
@@ -1343,7 +1350,7 @@ test "jolt_jit_asm_wave4b_call_and_tail_call_stubs_and_overlap" {
             callee_b.movz(jolt.jit.arm64_asm.X0, 0u16, 0u8)
             callee_b.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_EXIT_STUB_ADDR))
             callee_b.br_reg(jolt.jit.arm64_asm.X16)
-            let callee_addr = pool.publish_code(callee_b.finish())
+            let callee_addr = pool.publish_code(assembled_bytes(callee_b.try_finish()))
 
             // Driver: loads inputs from regs[8..11], calls tail_call_stub with slow_lbl returning 99.
             let drv = jolt.jit.arm64_asm.AsmBuf.new()
@@ -1360,7 +1367,7 @@ test "jolt_jit_asm_wave4b_call_and_tail_call_stubs_and_overlap" {
             drv.movz(jolt.jit.arm64_asm.X0, 99u16, 0u8)
             drv.ldr_x_imm(jolt.jit.arm64_asm.X16, jolt.jit.arm64_asm.REG_CTX, jolt.jit.host.ctx_slot_offset(jolt.jit.host.CTX_EXIT_STUB_ADDR))
             drv.br_reg(jolt.jit.arm64_asm.X16)
-            let drv_addr = pool.publish_code(drv.finish())
+            let drv_addr = pool.publish_code(assembled_bytes(drv.try_finish()))
 
             // Setup obj_fast[0] = valid closure for proto 0.
             let closure_meta = jolt.jit.compiler_arm64.SP_OBJ_CLOSURE | (1u64 << 8u64)

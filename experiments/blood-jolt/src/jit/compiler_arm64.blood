@@ -129,7 +129,7 @@ priv fn emit_sub_steps(mut a: jolt.jit.arm64_asm.AsmBuf, count: u64) {
     }
 }
 
-priv fn emit_sub_steps_and_check(mut a: jolt.jit.arm64_asm.AsmBuf, count: u64, bail_steps: u64) {
+pub fn emit_sub_steps_and_check(mut a: jolt.jit.arm64_asm.AsmBuf, count: u64, bail_steps: u64) {
     if count == 0 {
         a.cmp_imm(jolt.jit.arm64_asm.REG_STEPS, 0)
     } else if count <= 4095 {
@@ -1907,7 +1907,6 @@ priv fn emit_sp_stage_range(mut a: jolt.jit.arm64_asm.AsmBuf) {
 /// Pinned leaf stub: `X9 = skind (0=seq, 1=first, 2=rest, 3=next, 4=presence)`, `X3 = src`.
 /// Returns `X0 = 1, X4 = result` on hit; `X0 = 0` on miss.
 /// Preserves `X1, X2, X11, X12, X19..X26, X18, SP`.
-@overflow(wrap)
 pub fn emit_sparkplug_seq_intr_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let miss_lbl = a.new_label()
     let hit_lbl = a.new_label()
@@ -2923,7 +2922,6 @@ priv fn emit_sp_h1_arith_and_tags(
 /// Pinned leaf stub: `X9 = hid`, `X3 = a0`.
 /// Returns `X0 = 1, X4 = result` on hit; `X0 = 0` on miss.
 /// Preserves `X1, X2, X11, X12, X19..X26, X18, SP`.
-@overflow(wrap)
 pub fn emit_sparkplug_host1_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     let miss_lbl = a.new_label()
     let hit_lbl = a.new_label()
@@ -4300,7 +4298,6 @@ pub fn emit_sparkplug_tail_call_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     a.br_reg(jolt.jit.arm64_asm.X7)
 }
 
-@overflow(wrap)
 pub fn emit_sparkplug_return_stub(mut a: jolt.jit.arm64_asm.AsmBuf) {
     // RAS-safe stub entered via `BR X16` (NOT `BLR`).
     // Inputs: X1=ret_val, X8=pc, X6=exit_len, X7=slow_lbl.

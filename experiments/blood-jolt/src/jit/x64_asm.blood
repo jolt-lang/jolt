@@ -204,18 +204,6 @@ pub fn AsmBuf.bind_label(mut a: AsmBuf, label: u64) {
     a.label_head[label] = -1i32
 }
 
-/// Patch a `rel32` displacement at `disp_offset` (returned by `jmp_placeholder` /
-/// `jcc_placeholder`) so the jump targets the current end of the buffer.
-pub fn AsmBuf.patch_branch_here(mut a: AsmBuf, disp_offset: u64) {
-    assert disp_offset + 4 <= a.code.len()
-    let rel = a.code.len().to_i64() - (disp_offset.to_i64() + 4)
-    if rel < -2_147_483_648 || rel > 2_147_483_647 {
-        a.range_overflow = true
-        return
-    }
-    write_i32_at(mut a.code, disp_offset, rel.to_i32())
-}
-
 pub fn AsmBuf.try_finish(mut a: AsmBuf) -> Result<Vec<u8>, str> {
     if a.range_overflow {
         return .Err("x64_asm: rel32 branch displacement out of range")
@@ -224,13 +212,6 @@ pub fn AsmBuf.try_finish(mut a: AsmBuf) -> Result<Vec<u8>, str> {
         return .Err("x64_asm: unresolved branch fixup")
     }
     .Ok(a.code.clone())
-}
-
-pub fn AsmBuf.finish(mut a: AsmBuf) -> Vec<u8> {
-    assert !a.range_overflow
-    assert a.unresolved_count == 0u64
-    let out = a.code.clone()
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -515,10 +496,6 @@ pub fn AsmBuf.mulsd(mut a: AsmBuf, dst: u8, src: u8) {
     emit_sse_sd(mut a, 0xF2, 0x59, dst, src)
 }
 
-pub fn AsmBuf.divsd(mut a: AsmBuf, dst: u8, src: u8) {
-    emit_sse_sd(mut a, 0xF2, 0x5E, dst, src)
-}
-
 pub fn AsmBuf.ucomisd(mut a: AsmBuf, lhs: u8, rhs: u8) {
     emit_sse_sd(mut a, 0x66, 0x2E, lhs, rhs)
 }
@@ -565,24 +542,6 @@ pub fn AsmBuf.jcc(mut a: AsmBuf, cc: u8, label: u64) -> u64 {
     a.code.push(0x0F)
     a.code.push(0x80 | (cc & 0xF))
     emit_rel32_to_label(mut a, label)
-}
-
-/// Emit an unpatched `jmp rel32` placeholder and return its `disp_offset` for `patch_branch_here`.
-pub fn AsmBuf.jmp_placeholder(mut a: AsmBuf) -> u64 {
-    a.code.push(0xE9)
-    let disp_offset = a.code.len()
-    emit_u32le(mut a.code, 0)
-    disp_offset
-}
-
-/// Emit an unpatched `jcc rel32` placeholder and return its `disp_offset` for `patch_branch_here`.
-pub fn AsmBuf.jcc_placeholder(mut a: AsmBuf, cc: u8) -> u64 {
-    assert cc <= 15
-    a.code.push(0x0F)
-    a.code.push(0x80 | (cc & 0xF))
-    let disp_offset = a.code.len()
-    emit_u32le(mut a.code, 0)
-    disp_offset
 }
 
 pub fn AsmBuf.call_reg(mut a: AsmBuf, reg: u8) {
@@ -728,12 +687,6 @@ pub fn AsmBuf.emit_branch_if_falsy(mut a: AsmBuf, reg: u8, scratch: u8, scratch2
     a.mov_ri64(scratch2, jolt.jit.host.JVAL_FALSY_MASKED)
     a.cmp_rr(scratch, scratch2)
     let _ = a.jcc(CC_E, falsy_label)
-}
-
-/// Decrement `r13` (`REG_STEPS`) and branch to `poll_label` when `<= 0`.
-pub fn AsmBuf.emit_step_budget_check(mut a: AsmBuf, poll_label: u64) {
-    a.sub_ri8(REG_STEPS, 1)
-    let _ = a.jcc(CC_LE, poll_label)
 }
 
 /// Store bailout metadata (`CTX_BAIL_PC`, `CTX_BAIL_REASON`, `CTX_BAIL_PHASE`,

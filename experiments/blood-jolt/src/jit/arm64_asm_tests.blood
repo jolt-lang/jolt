@@ -1,0 +1,28 @@
+namespace jolt.jit.arm64_asm
+
+// Extra instruction encodings for the standalone machine-code probes.
+
+@overflow(wrap)
+pub fn AsmBuf.ldrb_imm(mut a: AsmBuf, dst: u8, base: u8, byte_offset: u64) {
+    assert_valid_gp(dst)
+    assert_valid_gp(base)
+    assert byte_offset <= 4095
+    let imm12 = byte_offset.to_u32()
+    let word = 0x3940_0000u32 | (imm12 << 10) | (base.to_u32() << 5) | dst.to_u32()
+    a.emit_u32(word)
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fdiv_d(mut a: AsmBuf, dd: u8, dn: u8, dm: u8) {
+    assert_valid_fp(dd)
+    assert_valid_fp(dn)
+    assert_valid_fp(dm)
+    a.emit_u32(0x1E60_1800u32 | (dm.to_u32() << 16) | (dn.to_u32() << 5) | dd.to_u32())
+}
+
+@overflow(wrap)
+pub fn AsmBuf.fcvtzs_x_d(mut a: AsmBuf, xd: u8, dn: u8) {
+    assert_valid_gp(xd)
+    assert_valid_fp(dn)
+    a.emit_u32(0x9E78_0000u32 | (dn.to_u32() << 5) | xd.to_u32())
+}

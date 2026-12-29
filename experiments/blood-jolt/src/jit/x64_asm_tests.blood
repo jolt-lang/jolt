@@ -1,0 +1,7 @@
+namespace jolt.jit.x64_asm
+
+// Extra instruction encodings for the standalone machine-code probes.
+
+pub fn AsmBuf.divsd(mut a: AsmBuf, dst: u8, src: u8) {
+    emit_sse_sd(mut a, 0xF2, 0x5E, dst, src)
+}
