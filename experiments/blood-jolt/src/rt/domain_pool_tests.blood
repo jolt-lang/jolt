@@ -1,0 +1,211 @@
+namespace jolt.rt.domain_pool
+
+// Run isolated programs with eager workers and return the counters used by concurrency tests.
+
+pub struct MulticoreRunResult {
+    pub value_str: str
+    pub tasks_submitted: u64
+    pub tasks_completed: u64
+    pub arena_discards: u64
+    pub exported_objs: u64
+    pub large_slabs_shared: u64
+}
+
+pub fn eval_multicore_source(
+    src: str,
+    use_jit: bool
+) -> Result<MulticoreRunResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, bbp.host.sys.BbpHostSys, std.Unsafe } {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new_capturing()
+    jolt.rt.core_natives.install_core_runtime(mut vm, mut rt)
+    jolt.comp.compiler.ensure_compiler_runtime(mut vm)
+    vm.heap.domain_id = 0u32
+    vm.multicore_active = true
+    vm.auto_advance_manual_clock = true
+    let jit_engine = if use_jit {
+        let eng = jolt.jit.runtime.JitEngine.new_worker()
+        eng.sparkplug_enabled = true
+        move eng
+    } else {
+        jolt.jit.runtime.JitEngine.disabled()
+    }
+    let rm = jolt.rt.core_natives.push_runtime_roots(mut vm, rt)
+
+    let world = jolt.vm.shared_world.SharedWorld.new()
+    let task_ch: std.sync.Channel<DomainTask> = std.sync.Channel.unbounded()
+    let task_sink = task_ch.sink()
+    let start_ch: std.sync.Channel<bool> = std.sync.Channel.new(1u64)
+    let start_sink = start_ch.sink()
+    let workers_booted = std.sync.Shared.new_atomic(true)
+    let main_h = DomainPoolHandle {
+        world: jolt.vm.shared_world.SharedWorld.share(world)
+        task_sink: std.sync.Sink.share(task_sink)
+        start_sink: std.sync.Sink.share(start_sink)
+        workers_booted: workers_booted.share()
+        domain_id: 0u32
+        is_worker: false
+        ref_type_id: rt.ref_type_id
+        agent_type_id: rt.agent_type_id
+        future_type_id: rt.future_type_id
+        tasks_submitted: std.sync.Shared.new_atomic(0u64)
+        tasks_completed: std.sync.Shared.new_atomic(0u64)
+        arena_discards: std.sync.Shared.new_atomic(0u64)
+        local_gc_epoch: 0u64
+        base_mono_ns: std.sys.Clock.now()
+    }
+
+    let load_vid = jolt.vm.var_ns.find_var(vm.env, "clojure.core", "load-string") ?? 0u32
+    let load_fn = vm.env.vars[load_vid.to_u64()].root
+    let src_v = jolt.vm.heap.alloc_string(mut vm.heap, src)
+    let args_v = jolt.vm.ops.vec_from_slice(mut vm.heap, [src_v])
+    let (slot, _fid, hval) = jolt.vm.fiber.alloc_fiber_slot(mut vm, vm.env.user_ns_id, jolt.vm.value.NO_ID, 0u32, 1u64, true)
+    jolt.vm.heap.push_root(mut vm.heap, hval)
+    let su = slot.to_u64()
+    vm.fibers[su].regs = [load_fn, args_v, jolt.vm.value.JVal.nil()]
+    vm.fibers[su].frames = [jolt.vm.stack.CallFrame {
+        proto_id: rt.tramp_proto_id
+        closure_val: jolt.vm.value.JVal.nil()
+        pc: 0u32
+        base: 0u32
+        ret_reg: 0u16
+        argc: 2u16
+        extent_base: 0u32
+        flags: jolt.vm.stack.FRAME_NONE
+    }]
+    jolt.vm.fiber.enqueue_ready(mut vm, slot)
+
+    let w_imm = world.imm.share()
+    let w_code = world.code.share()
+    let w_code_ep = world.code_epoch.share()
+    let w_txn_clk = world.txn_clock.share()
+    let w_next_txn = world.next_txn_id.share()
+    let w_gc_ep = world.gc_epoch.share()
+    let w_wn = world.wait_notify.share()
+    let w_mn = world.monitor_notify.share()
+    let w_sink = std.sync.Sink.share(task_sink)
+    let w_start_sink = std.sync.Sink.share(start_sink)
+    let w_booted = workers_booted.share()
+    let w_sub = main_h.tasks_submitted.share()
+    let w_comp = main_h.tasks_completed.share()
+    let w_disc = main_h.arena_discards.share()
+    let ref_tid = rt.ref_type_id
+    let agent_tid = rt.agent_type_id
+    let fut_tid = rt.future_type_id
+    let base_ns = main_h.base_mono_ns
+    let main_synced_ep: u64 = 0u64
+    let n_workers = clamp_worker_count(std.tasks.Tasks.width())
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for wi in 0..n_workers {
+            let wid = (wi + 1u64).to_u32()
+            let wt = fork {
+                let w_local = jolt.vm.shared_world.SharedWorld.from_parts(
+                    w_imm.share(),
+                    w_code.share(),
+                    w_code_ep.share(),
+                    w_txn_clk.share(),
+                    w_next_txn.share(),
+                    w_gc_ep.share(),
+                    w_wn.share(),
+                    w_mn.share()
+                )
+                let wh = DomainPoolHandle {
+                    world: move w_local
+                    task_sink: std.sync.Sink.share(w_sink)
+                    start_sink: std.sync.Sink.share(w_start_sink)
+                    workers_booted: w_booted.share()
+                    domain_id: wid
+                    is_worker: true
+                    ref_type_id: ref_tid
+                    agent_type_id: agent_tid
+                    future_type_id: fut_tid
+                    tasks_submitted: w_sub.share()
+                    tasks_completed: w_comp.share()
+                    arena_discards: w_disc.share()
+                    local_gc_epoch: 0u64
+                    base_mono_ns: base_ns
+                }
+                worker_domain_loop(move wh, task_ch, use_jit)
+            }
+            workers.push_linear(move wt)
+        }
+
+        jolt.jit.runtime.jit_run_scheduler_resumable(mut jit_engine, mut vm) { mut vm2, ev, hid, hargs, ri =>
+            if ev == jolt.vm.eval.DRIVER_EVENT_GC {
+                reap_dead_fiber_shared_monitors(mut vm2, main_h)
+                let _ = jolt.rt.core_natives.gc_collect(mut vm2, mut rt)
+                collect_shared_if_idle(mut vm2, main_h)
+                .Return(jolt.vm.value.JVal.nil())
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_CALL {
+                let intercepted = try_intercept_multicore_host(
+                    mut vm2, mut rt, mut main_h, task_ch, false, 0u32, mut main_synced_ep, hid, hargs
+                )
+                match move intercepted {
+                    .Some(hs) => move hs
+                    .None => jolt.rt.core_natives.dispatch_host_io_resumable(mut vm2, mut rt, hid, hargs)
+                }
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_HOST_RESUME {
+                jolt.rt.core_natives.resume_host_cont_io(mut vm2, mut rt, ri, hargs)
+            } else if ev == jolt.vm.eval.DRIVER_EVENT_WAIT_EVENTS {
+                wait_events(mut vm2, main_h, mut main_synced_ep)
+            } else {
+                .Return(jolt.vm.value.JVal.nil())
+            }
+        }
+
+        reap_dead_fiber_shared_monitors(mut vm, main_h)
+        drain_domain_pool_for_shutdown(main_h, 2u64)
+        std.sync.Sink.close(task_sink)
+        std.sync.Channel.close(task_ch)
+        workers.drain_with { move wt => std.tasks.Task.join_ok(move wt) }
+    }
+
+    let sub = main_h.tasks_submitted.with { a => a.load(.Acquire) }
+    let comp = main_h.tasks_completed.with { a => a.load(.Acquire) }
+    let disc = main_h.arena_discards.with { a => a.load(.Acquire) }
+    let (exp, slabs, _) = jolt.vm.shared_world.shared_world_stats(world)
+
+    let out: Result<MulticoreRunResult, str> = match vm.fibers[su].state {
+        .Done => {
+            let s = jolt.rt.print_read.pr_str(vm.heap, vm.fibers[su].result)
+            .Ok(MulticoreRunResult {
+                value_str: move s
+                tasks_submitted: sub
+                tasks_completed: comp
+                arena_discards: disc
+                exported_objs: exp
+                large_slabs_shared: slabs
+            })
+        }
+        .Dead => {
+            let msg = jolt.rt.print_read.str_val(vm.heap, vm.fibers[su].error)
+            .Err(move msg)
+        }
+        _ => .Err("fiber did not complete")
+    }
+
+    jolt.vm.heap.pop_roots(mut vm.heap, rm)
+    jit_engine.destroy()
+    DomainPoolHandle.release(move main_h)
+    std.sync.Shared.release_mutex(move w_imm)
+    std.sync.Shared.release_mutex(move w_code)
+    std.sync.Shared.release_atomic(move w_code_ep)
+    std.sync.Shared.release_atomic(move w_txn_clk)
+    std.sync.Shared.release_atomic(move w_next_txn)
+    std.sync.Shared.release_atomic(move w_gc_ep)
+    std.sync.Shared.release_with(move w_wn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Shared.release_with(move w_mn, { move wf => std.sync.WaitFlag.close(move wf) })
+    std.sync.Sink.release(move w_sink)
+    std.sync.Sink.release(move w_start_sink)
+    std.sync.Shared.release_atomic(move w_booted)
+    std.sync.Shared.release_atomic(move w_sub)
+    std.sync.Shared.release_atomic(move w_comp)
+    std.sync.Shared.release_atomic(move w_disc)
+    std.sync.Sink.release(move task_sink)
+    std.sync.Channel.release(move task_ch)
+    std.sync.Sink.release(move start_sink)
+    std.sync.Channel.release(move start_ch)
+    std.sync.Shared.release_atomic(move workers_booted)
+    jolt.vm.shared_world.SharedWorld.release(move world)
+    move out
+}

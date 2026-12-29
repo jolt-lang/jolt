@@ -1,0 +1,18 @@
+namespace jolt.rt.core_natives
+
+// Capture runtime output and drive pending cleaners to completion in tests.
+
+pub fn RuntimeHost.new_capturing() -> RuntimeHost {
+    let rt = RuntimeHost.new()
+    rt.capture_io = true
+    move rt
+}
+
+// Deterministic cleaner drain helper for host/Blood tests expecting immediate post-GC cleaner effects.
+pub fn drain_cleaners(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
+    if rt.pending_cleaners_head >= rt.pending_cleaners.len() && !rt.cleaner_runner_active {
+        return
+    }
+    ensure_cleaner_runner_started(mut vm, mut rt)
+    run_vm(mut vm, mut rt)
+}

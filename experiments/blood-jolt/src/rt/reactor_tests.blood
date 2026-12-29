@@ -1,7 +1,7 @@
 namespace jolt.rt.reactor
 
-// Wave 6: Live `std.sys.Poll` Reactor, Offloaded Blocking FFI/I/O Worker Pool,
-// and Wave 6a Foreign Callback RPC Trampoline.
+// Integration harness for the live Poll reactor, offloaded blocking I/O and
+// foreign callback RPC. The CLI uses its own scheduler and worker supervisor.
 //
 // Architectural invariants:
 //   - Linear OS resources (`std.sys.Poller`, `std.sys.Waker`, `std.sync.Channel`/`Sink`,
@@ -240,6 +240,15 @@ priv fn drain_offload_completions(
     count
 }
 
+priv fn foreign_val_to_jval(mut heap: jolt.vm.heap.Heap, fv: jolt.rt.core_natives.ForeignVal) -> jolt.vm.value.JVal {
+    match fv {
+        .Nil => jolt.vm.value.JVal.nil()
+        .Bool(b) => jolt.vm.value.JVal.bool_val(b)
+        .Long(n) => jolt.vm.ops.make_long(mut heap, n)
+        .Str(s) => jolt.vm.heap.alloc_string(mut heap, s)
+    }
+}
+
 priv fn drain_foreign_ingress(
     mut r: LiveReactor,
     mut vm: jolt.vm.eval.Vm,
@@ -268,7 +277,7 @@ priv fn drain_foreign_ingress(
                 let st: Vec<jolt.vm.value.JVal> = Vec.with_capacity(1 + fargs.len())
                 st.push(callee)
                 for fa in fargs {
-                    let jv = jolt.rt.core_natives.foreign_val_to_jval(mut vm.heap, fa)
+                    let jv = foreign_val_to_jval(mut vm.heap, fa)
                     jolt.vm.heap.push_root(mut vm.heap, jv)
                     st.push(jv)
                 }

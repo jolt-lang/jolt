@@ -238,12 +238,6 @@ pub fn RuntimeHost.new() -> RuntimeHost {
     }
 }
 
-pub fn RuntimeHost.new_capturing() -> RuntimeHost {
-    let rt = RuntimeHost.new()
-    rt.capture_io = true
-    move rt
-}
-
 // ============================================================================
 // Common helpers
 // ============================================================================
@@ -17166,15 +17160,6 @@ priv fn start_drain_cleaners_resumable(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeH
     .Parked
 }
 
-// Deterministic cleaner drain helper for host/Blood tests expecting immediate post-GC cleaner effects.
-pub fn drain_cleaners(mut vm: jolt.vm.eval.Vm, mut rt: RuntimeHost) {
-    if rt.pending_cleaners_head >= rt.pending_cleaners.len() && !rt.cleaner_runner_active {
-        return
-    }
-    ensure_cleaner_runner_started(mut vm, mut rt)
-    run_vm(mut vm, mut rt)
-}
-
 // ============================================================================
 // Wave 6: Offloaded Blocking FFI/I/O Submission & Foreign Callback Trampoline
 // ============================================================================
@@ -17266,15 +17251,6 @@ pub fn jval_to_foreign_val(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Fo
     if jolt.vm.ops.as_i64_exact(heap, v) is .Some(n) { return .Long(n) }
     if v.is_string() { return .Str(jolt.vm.intern.get_str(heap.intern.strings, v.as_string_id())) }
     .Str(jolt.rt.print_read.str_val(heap, v))
-}
-
-pub fn foreign_val_to_jval(mut heap: jolt.vm.heap.Heap, fv: ForeignVal) -> jolt.vm.value.JVal {
-    match fv {
-        .Nil => jolt.vm.value.JVal.nil()
-        .Bool(b) => jolt.vm.value.JVal.bool_val(b)
-        .Long(n) => jolt.vm.ops.make_long(mut heap, n)
-        .Str(s) => jolt.vm.heap.alloc_string(mut heap, s)
-    }
 }
 
 priv fn resume_foreign_callback_cont(
