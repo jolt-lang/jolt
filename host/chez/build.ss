@@ -4746,7 +4746,6 @@
         "  Sregister_boot_file_bytes(\"jolt\", (void *)jolt_boot, jolt_boot_len);\n"
         "  Sbuild_heap(0, jolt_exe_init);\n"
         "  int status = Sscheme_start(argc, (const char **)argv);\n"
-        "  Sscheme_deinit();\n"
         "  jolt_exe_end(status);\n}\n"))
     (close-port mc))
   (bld-write-stub-headers! (path-parent main-c) bld-exe-headers))

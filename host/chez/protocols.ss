@@ -272,9 +272,28 @@
 ;; An impl as every dispatch path applies it, a procedure: extend takes any IFn (a
 ;; keyword, a map, a var, a multimethod), invoked as one. A nil one is no impl, and
 ;; the type's all the same: the call is refused, not sent on to a superclass's.
+;;
+;; The nil stub is callable so protocol dispatch reaches protocol-miss-throw, but
+;; it is marked in NIL-STUBS and object/interface method lookup ignores it: a
+;; variadic lambda would otherwise pass proc-accepts? for every arity and answer
+;; Object methods like toString with a protocol miss instead of Object's own.
+(define protocol-nil-stubs (box '()))
+(define (protocol-nil-stub? f)
+  (and (procedure? f)
+       (let loop ((ss (unbox protocol-nil-stubs)))
+         (cond ((null? ss) #f)
+               ((eq? f (car ss)) #t)
+               (else (loop (cdr ss)))))))
+(define (protocol-nil-procedure proto method)
+  (let ((stub (lambda (obj . args) (protocol-miss-throw proto method obj))))
+    (jolt-with-mutex rec-tbl-mu
+      (let ((new (cons stub (unbox protocol-nil-stubs))))
+        (when jolt-mt? (memory-order-release))
+        (set-box! protocol-nil-stubs new)))
+    stub))
 (define (protocol-impl-procedure proto method f)
   (cond ((procedure? f) f)
-        ((jolt-nil? f) (lambda (obj . args) (protocol-miss-throw proto method obj)))
+        ((jolt-nil? f) (protocol-nil-procedure proto method))
         (else (case-lambda
                 ((a) (jolt-invoke1 f a))
                 ((a b) (jolt-invoke2 f a b))
@@ -351,7 +370,8 @@
   (let ((ti (hashtable-ref type-registry type-tag #f)))
     (let loop ((es (tmi-entries type-tag method)))
       (cond ((null? es) #f)
-            ((and (proc-accepts? (cdar es) 1)
+            ((and (not (protocol-nil-stub? (cdar es)))
+                  (proc-accepts? (cdar es) 1)
                   (not (and ti (extend-impl-table? (hashtable-ref ti (caar es) #f)))))
              (cdar es))
             (else (loop (cdr es)))))))
@@ -359,14 +379,18 @@
 ;; the by-method index, first registration wins. This is the hot one (every
 ;; record collection op asks it), so it neither locks nor allocates.
 (define (find-method-any-protocol type-tag method)
-  (let ((entries (tmi-entries type-tag method)))
-    (and (pair? entries) (cdar entries))))
+  (let loop ((entries (tmi-entries type-tag method)))
+    (cond ((not (pair? entries)) #f)
+          ((protocol-nil-stub? (cdar entries)) (loop (cdr entries)))
+          (else (cdar entries)))))
 ;; A deftype can implement a method NAME at two arities from two interfaces (e.g.
 ;; data.priority-map's seq: Seqable.seq[this] and Sorted.seq[this ascending]),
 ;; registered under different protocols. Pick the impl whose procedure accepts
 ;; the call's arg count (this + args); fall back to any same-named impl.
 (define (proc-accepts? f n)
-  (and (procedure? f) (bitwise-bit-set? (procedure-arity-mask f) n)))
+  (and (procedure? f)
+       (not (protocol-nil-stub? f))
+       (bitwise-bit-set? (procedure-arity-mask f) n)))
 ;; #f when TYPE-TAG declares METHOD only at other arities: that is another method,
 ;; and the class the type extends answers this one, as on the JVM.
 (define (find-method-any-protocol-arity type-tag method nargs)

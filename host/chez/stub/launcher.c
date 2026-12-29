@@ -308,8 +308,7 @@ int main(int argc, char *argv[]) {
   int status = Sscheme_start(argc, (const char **)argv);
   startup_profile_mark(startup_profile, startup_started, &startup_last,
                        "Sscheme_start");
-  Sscheme_deinit();
-  startup_profile_mark(startup_profile, startup_started, &startup_last,
-                       "Sscheme_deinit");
+  /* jolt_exe_end stops live threads before exit(); Sscheme_deinit cannot run
+     while daemon threads are still using the runtime. */
   jolt_exe_end(status);
 }

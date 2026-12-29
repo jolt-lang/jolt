@@ -1275,8 +1275,13 @@
 (define (hm-hash k)
   ;; A keyword already holds its signed 32-bit hasheq. Keep the same
   ;; nonnegative hash as the general path (also used for iteration order).
+  ;; fxabs/fxand only when both fit a fixnum: on a 32-bit Chez a 32-bit
+  ;; khash and #x3FFFFFFF are bignums, so use the generic exact-integer ops.
   (if (keyword-t? k)
-      (fxand (fxabs (keyword-t-khash k)) #x3FFFFFFF)
+      (let ((h (keyword-t-khash k)))
+        (if (and (fixnum? h) (fixnum? #x3FFFFFFF))
+            (fxand (fxabs h) #x3FFFFFFF)
+            (bitwise-and (abs h) #x3FFFFFFF)))
       (let ((h (jolt-hash k)))
         (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF))))
 ;; The family's key equality. Chez calls a table's equivalence with the STORED
@@ -2605,6 +2610,7 @@
 (define (sr-s self)
   (or (vector-ref (jhost-state self) 0)
       (throw-jvm 'java.io.IOException "Stream closed")))
+(define (sr-ensure-open! self) (sr-s self) self)
 (define (sr-pos self) (vector-ref (jhost-state self) 1))
 (define (sr-pos! self p) (vector-set! (jhost-state self) 1 p))
 (register-host-methods! "string-reader"
@@ -2706,7 +2712,7 @@
 ;; a StringReader of its own in slot 0, and leaves the program's at the end.
 (define (pbr-unbuffered? st) (and (fx>? (vector-length st) 12) (eq? (vector-ref st 12) #t)))
 (define (pbr-buffer! st)
-  (let* ((sr (vector-ref st 0)) (s (sr-s sr)) (own (host-new "StringReader" s)))
+  (let* ((sr (vector-ref st 0)) (_ (sr-ensure-open! sr)) (s (sr-s sr)) (own (host-new "StringReader" s)))
     (sr-pos! own (sr-pos sr))
     (sr-pos! sr (string-length s))
     (vector-set! st 0 own)

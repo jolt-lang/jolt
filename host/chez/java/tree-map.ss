@@ -789,8 +789,10 @@
 
 ;; ---- values() and entrySet() ------------------------------------------------------------
 (define (tm-entry-in? v e)
-  (and (or (jolt-map-entry? e) (jutil-entry? e))
-       (let ((x (v-ref v (e-key e)))) (and (not (eq? x tm-absent)) (jolt=2 x (e-val e))))))
+  (let ((kv (or (jutil-entry-kv e)
+                (and (jolt-map-entry? e) (cons (e-key e) (e-val e))))))
+    (and kv
+         (let ((x (v-ref v (car kv)))) (and (not (eq? x tm-absent)) (jolt=2 x (cdr kv)))))))
 (define treemap-values-methods
   (list (cons "size" (lambda (self) (v-size self)))
         (cons "isEmpty" (lambda (self) (v-empty? self)))

@@ -2614,8 +2614,14 @@
 ;; A proxy that leaves get to the List it extends is read through its delegate.
 (define (list-get coll i)
   (cond ((iface-method coll "get" #f) => (lambda (m) (jolt-invoke m coll i)))
-        ((reify-delegate coll) => (lambda (d) (jolt-nth d i)))
+        ((reify-delegate coll) => (lambda (d) (record-method-dispatch d "get" (jolt-list i))))
         (else (abstract-method-throw coll "get"))))
+;; RT.nthFrom casts a RandomAccess to List: a RandomAccess that does not also
+;; implement List is a ClassCastException, not an abstract get().
+(define (random-access-list! coll)
+  (if (rd-instance-of? "java.util.List" coll)
+      coll
+      (jolt-checkcast "java.util.List" coll)))
 (define (list-size coll)
   (cond ((iface-method coll "size" #f) => (lambda (m) (jnum->exact (jolt-invoke m coll))))
         (else (jolt-count coll))))
@@ -2646,7 +2652,7 @@
               ;; RT.nthFrom walks the seq of any other Sequential (a queue, an
               ;; eduction)
               ((or (jolt-sequential? coll) (self-sequential? coll)) (seq-nth coll i #f jolt-nil))
-              ((random-access? coll) (list-get coll i))
+              ((random-access? coll) (list-get (random-access-list! coll) i))
               (else (unsupported-on-type "nth" coll)))))
     ((coll i0 d)
      (let ((i (->idx i0)))
@@ -2667,7 +2673,9 @@
              ((jolt-host-entry coll)
               => (lambda (kv) (case i ((0) (car kv)) ((1) (cdr kv)) (else d))))
              ((or (jolt-sequential? coll) (self-sequential? coll)) (seq-nth coll i #t d))
-             ((random-access? coll) (if (fx<? i (list-size coll)) (list-get coll i) d))
+             ((random-access? coll)
+              (let ((coll (random-access-list! coll)))
+                (if (fx<? i (list-size coll)) (list-get coll i) d)))
              ;; NOT (else d). RT.nth's notFound answers an out-of-range INDEX on a
              ;; type that HAS nth; a type with no nth raises here exactly as it does
              ;; in the two-arity above. Returning d instead turned "you cannot index

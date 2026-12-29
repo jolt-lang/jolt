@@ -198,6 +198,15 @@ check "a signal's exit" 143 "" \
   '(.start (ProcessBuilder. ["kill" (str (.pid (java.lang.ProcessHandle/current)))])) (Thread/sleep 30000)'
 check "two threads exiting at once" 5 "" \
   '(dotimes [_ 4] (daemon (fn [] (System/exit 5)))) (System/exit 5)'
+# fixplan F-01/F-04: concurrent exits racing a GC-heavy allocator, and a main
+# exit with live background threads allocating.
+check "four threads exiting while another allocates (GC race)" 5 "" \
+  '(dotimes [_ 4] (daemon (fn [] (System/exit 5))))
+   (daemon (fn [] (loop [] (vec (range 200)) (recur))))
+   (Thread/sleep 50) (System/exit 5)'
+check "main-thread exit with live background threads allocating" 0 "" \
+  '(dotimes [_ 3] (daemon (fn [] (loop [] (vec (range 100)) (recur)))))
+   (Thread/sleep 50) (System/exit 0)'
 # stdout is a file here, so C stdio is fully buffered: the line is lost unless
 # the exit flushes it
 check "C stdio is flushed" 0 "from-c" '(fx-say) (System/exit 0)'

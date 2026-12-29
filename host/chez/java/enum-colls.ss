@@ -316,8 +316,10 @@
 ;; The three views: live over the map, removal writes through, add is refused as
 ;; on the JDK. State: the map.
 (define (emap-view-entry-in? m e)
-  (and (or (jolt-map-entry? e) (jutil-entry? e))
-       (let ((v (emap-ref m (jolt-nth e 0)))) (and (not (eq? v emap-absent)) (objects-equals? v (jolt-nth e 1))))))
+  (let ((kv (or (jutil-entry-kv e)
+                (and (jolt-map-entry? e) (cons (jolt-nth e 0) (jolt-nth e 1))))))
+    (and kv
+         (let ((v (emap-ref m (car kv)))) (and (not (eq? v emap-absent)) (objects-equals? v (cdr kv)))))))
 ;; ITEM projects a slot (index . value) to what the view's iterator hands out
 (define (emap-view tag elems contains? remove! item)
   (hashtable-set! jhost-tag->fqn tag

@@ -755,8 +755,17 @@
       (check= "a view starts and ends at whole numbers" (repeat 9 'IllegalArgumentException)
               (mapv (comp first thrown) [#(gpu/row a 5/3) #(gpu/row a 1.0) #(gpu/col a 1/2) #(gpu/rows a 1/2 3/2) #(gpu/rows a 0 1.0)
                                          #(gpu/submatrix a 0 1/2 1 1) #(gpu/submatrix a 1/3 0 1 1) #(gpu/submatrix a 0 0 1.0 1) #(gpu/submatrix a 0 0 1 nil)]))
-      (check= "views out of bounds" '[IllegalArgumentException IndexOutOfBoundsException IndexOutOfBoundsException IllegalArgumentException]
-              (mapv (comp first thrown) [#(gpu/reshape a 4 2) #(gpu/row a 2) #(gpu/rows a 1 3) #(gpu/row (gpu/row a 0) 0)]))
+      (check= "views out of bounds" '[IllegalArgumentException IllegalArgumentException IndexOutOfBoundsException IndexOutOfBoundsException IllegalArgumentException]
+              (mapv (comp first thrown) [#(gpu/reshape a) #(gpu/reshape a 4 2) #(gpu/row a 2) #(gpu/rows a 1 3) #(gpu/row (gpu/row a 0) 0)]))
+      (check= "keep-indices! across full and partial chunk counts"
+              (vec (repeat 9 true))
+              (vec (for [n [0 1 10 64 65 100 128 129 200]]
+                     (with-open [xs (gpu/buffer :long (vec (range n)))
+                                 out (gpu/buffer :int n)]
+                       (let [k (gpu/keep-indices! [^longs xs] [i (alength xs)] (zero? (rem (aget xs i) 3)) out)
+                             got (if (pos? k) (gpu/->vec (gpu/rows out 0 k)) [])
+                             want (vec (filter #(zero? (rem % 3)) (range n)))]
+                         (= got want))))))
       ;; both ways of computing agree, so each checks the other
       (doseq [[what f args] [["mm" m/mm [pa pb]] ["mm of three" m/mm [pa pb pa]] ["mv" m/mv [pa [1 2 3]]] ["dot" m/dot [pa pa]] ["trans" m/trans [pa]]
                              ["scal" #(m/scal 3 %) [pa]] ["axpy" #(m/axpy 2 %1 %2) [pa pa]] ["xpy" m/xpy [pa pa]] ["sub" m/sub [pa [[1 1 1] [9 9 9]]]]

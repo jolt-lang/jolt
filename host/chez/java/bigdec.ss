@@ -110,23 +110,28 @@
 ;; expands to its exact decimal (throwing ArithmeticException if non-terminating);
 ;; a string parses as a BigDecimal literal; a flonum routes through its Double.toString
 ;; text (BigDecimal/valueOf semantics). Inf/NaN/garbage raise NumberFormatException.
+;; Installed by number-objects.ss: a proxy of BigDecimal / BigInteger has an
+;; exact delegate value this coercion must use instead of truncating longValue.
+(define jolt-bigdec-proxy-value (lambda (x) #f))
 (define (jolt-bigdec x)
-  (cond
-    ((jbigdec? x) x)
-    ;; BigDecimal.valueOf of the double a Float widens to, as clojure.core/bigdec
-    ((jfloat? x) (jolt-bigdec (jfloat-fl x)))
-    ((and (number? x) (exact? x) (integer? x)) (make-jbigdec x 0))
-    ((and (number? x) (exact? x) (rational? x)) (jbd-rational->bigdec x))
-    ((string? x) (jolt-bigdec-from-string x))
-    ((and (flonum? x) (or (nan? x) (infinite? x))) (jolt-bigdec-nonfinite-throw x))
-    ((number? x) (jolt-bigdec-from-string (jolt-num->string x)))
-    ;; clojure.core/bigdec takes any other Number (an AtomicLong) as its long
-    ((jolt-num-slow? x) (make-jbigdec (jolt-cast-truncate-slow x) 0))
-    ;; nil passes every instance? test in clojure.core/bigdec and dies in its
-    ;; final Number cast: a NullPointerException
-    ((jolt-nil? x)
-     (throw-jvm 'NullPointerException (jolt-null-invoke "String.toCharArray()" "val")))
-    (else (jbd-no-ctor))))
+  (let ((px (jolt-bigdec-proxy-value x)))
+    (cond
+      (px px)
+      ((jbigdec? x) x)
+      ;; BigDecimal.valueOf of the double a Float widens to, as clojure.core/bigdec
+      ((jfloat? x) (jolt-bigdec (jfloat-fl x)))
+      ((and (number? x) (exact? x) (integer? x)) (make-jbigdec x 0))
+      ((and (number? x) (exact? x) (rational? x)) (jbd-rational->bigdec x))
+      ((string? x) (jolt-bigdec-from-string x))
+      ((and (flonum? x) (or (nan? x) (infinite? x))) (jolt-bigdec-nonfinite-throw x))
+      ((number? x) (jolt-bigdec-from-string (jolt-num->string x)))
+      ;; clojure.core/bigdec takes any other Number (an AtomicLong) as its long
+      ((jolt-num-slow? x) (make-jbigdec (jolt-cast-truncate-slow x) 0))
+      ;; nil passes every instance? test in clojure.core/bigdec and dies in its
+      ;; final Number cast: a NullPointerException
+      ((jolt-nil? x)
+       (throw-jvm 'NullPointerException (jolt-null-invoke "String.toCharArray()" "val")))
+      (else (jbd-no-ctor)))))
 
 ;; value equality: unscaled_a * 10^scale_b == unscaled_b * 10^scale_a.
 (define (jbigdec=? a b)
@@ -524,6 +529,36 @@
         ((or (jolt-number? x) (jolt-nil? x)) x)
         (else (jolt-num-cast-throw x))))
 (def-var! "clojure.core" "rationalize" jolt-rationalize)
+;; What take/drop count a BigDecimal stands for: (ceil x) when positive and
+;; fixnum-sized, 0 for zero/negative, and +inf.0 for a positive count no fixnum
+;; reaches (the callers fold +inf.0 to 'all). Computed from (unscaled, scale)
+;; without first materializing 10^|scale|, so a huge scale stays O(digits)/O(1).
+(define (jbd-exact-count x)
+  (let* ((u (jbigdec-unscaled x))
+         (s (jbigdec-scale x)))
+    (if (<= u 0)
+        0
+        (let ((d (string-length (number->string u))))
+          (if (>= s 0)
+              (cond
+                ((>= s d) 1)           ; 0 < u / 10^s < 1
+                ((> (- d s) 19) +inf.0)
+                (else
+                 (let* ((p (expt 10 s))
+                        (q (quotient (+ u p -1) p)))
+                   (if (fixnum? q) q +inf.0))))
+              (let* ((k (- s))
+                     (q (if (> (+ d k) 19)
+                            #f
+                            (* u (expt 10 k)))))
+                (if (and q (fixnum? q)) q +inf.0)))))))
+(set! jolt-num-exact-count
+      (lambda (x) (if (jbigdec? x) (jbd-exact-count x) x)))
+;; jolt-num-operand coerces slow numbers with (+ x 0); a BigDecimal is already
+;; its own operand (adding zero would align scales and materialize 10^|scale|).
+(define jolt-num-operand-raw jolt-num-operand)
+(set! jolt-num-operand
+      (lambda (x) (if (jbigdec? x) x (jolt-num-operand-raw x))))
 
 ;; double/float of a bigdec is its flonum value.
 (register-num-arm! 'double-slow

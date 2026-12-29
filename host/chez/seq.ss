@@ -281,9 +281,17 @@
 ;; a count no fixnum reaches (+inf.0, a bigint, 1e30) — the countdown never ends
 ;; there, so a take takes everything. A Float, a BigDecimal or an AtomicLong counts
 ;; by its value; a count that is not a number is jolt-need-num's cast failure.
+;; BigDecimal is outside Chez's tower; bigdec.ss installs its exact-rational
+;; conversion here (a no-op until then) so count semantics stay exact.
+(define jolt-num-exact-count (lambda (x) x))
 (define (take-drop-count n)
   (cond ((fixnum? n) (if (fx<=? n 0) 0 n))
-        ((not (real? n)) (take-drop-count (jolt-need-num (jolt-num-operand n))))
+        ((jolt-num-slow? n)
+         (let* ((v (jolt-num-operand n)) (e (jolt-num-exact-count v)))
+           (if (eq? e v)
+               (take-drop-count (if (and (flonum? v) (nan? v)) 0 (jolt-need-num v)))
+               (take-drop-count e))))
+        ((not (real? n)) (take-drop-count (jolt-need-num n)))
         ((not (> n 0)) 0)                       ; zero, negative, NaN
         ((and (flonum? n) (infinite? n)) 'all)
         (else (let ((k (exact (ceiling n)))) (if (fixnum? k) k 'all)))))

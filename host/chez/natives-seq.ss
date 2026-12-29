@@ -60,9 +60,14 @@
 ;; as the reference's (dec n) is. Both go on while the count is positive, which a NaN
 ;; never is.
 (define (td-count n)
-  (cond ((jolt-num-slow? n) (jolt-need-num (jolt-num-operand n)))
-        ((and (flonum? n) (nan? n)) 0)
-        (else n)))
+  (cond
+    ((jolt-num-slow? n)
+     (let* ((v (jolt-num-operand n)) (e (jolt-num-exact-count v)))
+       (cond ((not (eq? e v)) e)
+             ((and (flonum? v) (nan? v)) 0)
+             (else (jolt-need-num v)))))
+    ((and (flonum? n) (nan? n)) 0)
+    (else n)))
 (define (td-take n)
   (jvm-class-named clojure.core$take$fn__5993
     (lambda (rf)

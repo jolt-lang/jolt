@@ -239,18 +239,26 @@
 ;; SortedMapView: here TAG, a wrapper of FROM's own behaviour under that class, over
 ;; the wrapped collection reversed (through its own reversed, for it may be another
 ;; wrapper), and FROM again when that is reversed.
-(define (jx-reversed-under tag)
+(define (jx-reversed-under tag locked?)
   (list (cons "reversed" (lambda (self)
-                           (let ((st (vector-copy (jhost-state self))))
-                             (vector-set! st 0 (jx-call (jxw-inner self) "reversed" '()))
+                           (let* ((st (vector-copy (jhost-state self)))
+                                  (rev (if locked?
+                                           (jolt-call-with-monitor
+                                            (jxw-lock self)
+                                            (lambda () (jx-call (jxw-inner self) "reversed" '())))
+                                           (jx-call (jxw-inner self) "reversed" '()))))
+                             (vector-set! st 0 rev)
                              (make-jhost tag st))))))
+(define (jx-sync-tag-name? t)
+  (and (>= (string-length t) 8)
+       (string=? (substring t 0 8) "jx-sync-")))
 (define (jx-register-reversed! from tag fqn iface)
   (let ((o (hashtable-ref jx-ops-tbl from #f)))
     (jx-class! tag fqn (list iface))
     (jx-register! tag (vector-ref o 0) (vector-ref o 2) (vector-ref o 1) (vector-ref o 3) (vector-ref o 4))
     (register-host-methods! tag (host-method-entries from))
-    (register-host-methods! tag (jx-reversed-under from))
-    (register-host-methods! from (jx-reversed-under tag))))
+    (register-host-methods! tag (jx-reversed-under from (jx-sync-tag-name? tag)))
+    (register-host-methods! from (jx-reversed-under tag (jx-sync-tag-name? from)))))
 
 ;; SortedMap has SequencedMap's defaults for its first and last entries, and so do the
 ;; wrappers that are no NavigableMap: a jdk.internal.util.NullableKeyValueHolder, a

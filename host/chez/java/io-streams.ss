@@ -3098,10 +3098,18 @@
     (if (not ctl)
         (thunk)
         (let ((quiet! (car ctl)) (restore (cdr ctl)))
+          ;; jolt-finally-in: a fiber park must not restore echo mid-password;
+          ;; setup is in the body so a throw from quiet! still removes the hook
           (dynamic-wind
-            (lambda () (jolt-add-runtime-shutdown-hook restore) (quiet!))
-            thunk
-            (lambda () (restore) (jolt-remove-shutdown-hook! restore)))))))
+            jolt-finally-in
+            (lambda ()
+              (jolt-add-runtime-shutdown-hook restore)
+              (guard (e (#t (jolt-remove-shutdown-hook! restore) (raise e)))
+                (quiet!))
+              (thunk))
+            (lambda ()
+              (guard (e (#t #f)) (restore))
+              (guard (e (#t #f)) (jolt-remove-shutdown-hook! restore))))))))
 
 (register-host-methods! "console"
   (list (cons "isTerminal" (lambda (self) #t))
