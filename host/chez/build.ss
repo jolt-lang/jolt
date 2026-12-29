@@ -2740,6 +2740,10 @@
       (and (fx>? (string-length nm) 1) (char=? (string-ref nm 0) #\.)))
     (define (undotted nm)
       (if (dotted? nm) (substring nm 1 (string-length nm)) nm))
+    ;; a constructor call is written java.net.Socket. and the class without the dot
+    (define (constructed nm)
+      (let ((n (fx- (string-length nm) 1)))
+        (if (and (fx>? n 0) (char=? (string-ref nm n) #\.)) (substring nm 0 n) nm)))
     (define (walk x)
       (cond ((symbol-t? x)
              (let ((ns (symbol-t-ns x)) (nm (symbol-t-name x)))
@@ -2747,14 +2751,14 @@
                ;; class) and a bare java.time.ZonedDateTime (no slash — the whole
                ;; name is the class, namespace is nil).
                (cond
-                 ((or (not ns) (jolt-nil? ns)) (add! nm) (add-members! #f (undotted nm)))
+                 ((or (not ns) (jolt-nil? ns)) (add! (constructed nm)) (add-members! #f (undotted nm)))
                  ;; Class/.method: the class is only a hint, and the claim may
                  ;; be on a superclass of it, so it goes by name as .method does
                  ((dotted? nm) (add! ns) (add-members! #f (undotted nm)))
                  ;; a static a library claims on a runtime class
                  (else (add! ns) (add-members! ns nm)))))
             ((cseq? x) (for-each walk (seq->list x)))
-            ((pvec? x) (for-each walk (seq->list x)))
+            ((or (pvec? x) (pset? x)) (for-each walk (seq->list x)))
             ((pmap? x) (pmap-fold x (lambda (k v a) (walk k) (walk v) #f) #f))))
     (for-each walk forms)
     (filter (lambda (c) (find-ns-file c)) cands)))
