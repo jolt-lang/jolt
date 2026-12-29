@@ -555,10 +555,11 @@ test "jolt_rt_jvm_util_regex_conc_mgmt" {
     let ut = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, mx1, "getCurrentThreadUserTime", [])))
     assert t0 > 0 && t1 > t0 && ut <= t1
 
-    // GC visitor traces new JvmStore pools & singletons
+    // Both JVM singletons must be roots even without a handle on the VM stack.
     let roots: Vec<jolt.vm.value.JVal> = []
-    jolt.rt.jvm_nio_util.gc_visit_jvm_store(store, mut roots)
-    assert !roots.is_empty()
+    jolt.rt.jvm_nio_util.gc_visit_jvm_singleton_roots(store, mut roots)
+    assert roots.contains(cur)
+    assert roots.contains(mx1)
 }
 
 // ============================================================================
@@ -599,6 +600,33 @@ test "jolt_rt_fs_expanded" {
         let t = expect_i64(heap, expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method_io(mut heap, mut store, reg, mx, "getCurrentThreadCpuTime", [])))
         assert t > 0
     }
+}
+
+test "jolt_rt_jvm_gc_enqueues_weak_reference_only_after_last_strong_root_drops" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new()
+    let reg = jolt.rt.jvm_classes.ClassRegistry.new()
+    // ReferenceQueue / WeakReference / Cleaner
+    let rq = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, reg, "java.lang.ref.ReferenceQueue", []))
+    let target = jolt.vm.heap.alloc_obj(mut vm.heap, .MutCell { val: jolt.vm.value.JVal.nil() })
+    let wr = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut vm.heap, mut rt.jvm, reg, "java.lang.ref.WeakReference", [target, rq]))
+    assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, reg, wr, "get", [])) == target
+    let cleaner = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_static_pure(mut vm.heap, mut rt.jvm, reg, "java.lang.ref.Cleaner", "create", []))
+    assert jolt.rt.jvm_classes.is_instance(vm.heap, reg, cleaner, jolt.rt.jvm_classes.CLS_CLEANER)
+    let base = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, rq)
+    jolt.vm.heap.push_root(mut vm.heap, wr)
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    jolt.vm.heap.push_root(mut vm.heap, target)
+    let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, reg, wr, "get", [])) == target
+    assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, reg, rq, "poll", [])).is_nil()
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    let _ = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, reg, wr, "get", [])).is_nil()
+    assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, reg, rq, "poll", [])) == wr
+    assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut vm.heap, mut rt.jvm, reg, rq, "poll", [])).is_nil()
+    jolt.vm.heap.pop_roots(mut vm.heap, base)
 }
 
 test "jolt_phase6b3b_jvm_runtime_pipes_zip_refs_matcher" {
@@ -642,18 +670,6 @@ test "jolt_phase6b3b_jvm_runtime_pipes_zip_refs_matcher" {
     // Verify PKZIP local file header magic (0x50, 0x4b, 0x03, 0x04)
     assert expect_i64(heap, expect_ok(jolt.rt.jvm_nio_util.array_get(mut heap, store, zbytes, 0))) == 0x50
     assert expect_i64(heap, expect_ok(jolt.rt.jvm_nio_util.array_get(mut heap, store, zbytes, 1))) == 0x4b
-
-    // ReferenceQueue / WeakReference / Cleaner
-    let rq = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.lang.ref.ReferenceQueue", []))
-    let target = jolt.vm.heap.alloc_obj(mut heap, .MutCell { val: jolt.vm.value.JVal.nil() })
-    let wr = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.lang.ref.WeakReference", [target, rq]))
-    assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, wr, "get", [])) == target
-    let _ = jolt.rt.jvm_time_io.dispatch_jvm_static(mut heap, mut store, reg, "java.lang.ref.Cleaner", "create", [])
-    // Mark target dead & run gc_process_weak_refs
-    heap.objs[target.as_obj_id().to_u64()].alive = false
-    let _ = jolt.rt.jvm_nio_util.gc_process_weak_refs(heap, mut store)
-    assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, wr, "get", [])).is_nil()
-    assert expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_method(mut heap, mut store, reg, rq, "poll", [])) == wr
 
     // ConcurrentHashMap
     let chm = expect_ok(jolt.rt.jvm_time_io.dispatch_jvm_new(mut heap, mut store, reg, "java.util.concurrent.ConcurrentHashMap", []))

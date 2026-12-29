@@ -503,39 +503,51 @@ test "jolt_rt_jvm_crc32_adler32_uuid_atomics_arrays_gc" {
     assert expect_i64(heap, jolt.rt.jvm_nio_util.array_get(mut heap, store, larr, 2).ok() ?? jolt.vm.value.JVal.nil()) == std.i64.MAX
     assert (jolt.rt.jvm_nio_util.array_length(heap, store, larr).ok() ?? 0) == 3
 
-    // GC tracing test: strings inside ArrayList, ArrayDeque, HashMap, HashSet, AtomicReference, Object[] survive GC!
-    let s_al = jolt.vm.heap.alloc_string(mut heap, "keep-arraylist")
-    let s_dq = jolt.vm.heap.alloc_string(mut heap, "keep-deque")
-    let s_hm_k = jolt.vm.heap.alloc_string(mut heap, "keep-hm-k")
-    let s_hm_v = jolt.vm.heap.alloc_string(mut heap, "keep-hm-v")
-    let s_hs = jolt.vm.heap.alloc_string(mut heap, "keep-hs")
-    let s_ar = jolt.vm.heap.alloc_string(mut heap, "keep-atomic-ref")
-    let s_oa = jolt.vm.heap.alloc_string(mut heap, "keep-obj-arr")
-    let s_dead = jolt.vm.heap.alloc_string(mut heap, "collect-me")
-
-    let keep_al = jolt.rt.jvm_nio_util.array_list_from_slice(mut heap, mut store, [s_al])
-    let keep_dq = jolt.rt.jvm_nio_util.deque_new(mut heap, mut store)
-    jolt.rt.jvm_nio_util.deque_add_last(heap, mut store, keep_dq, s_dq).ok() ?? jolt.vm.value.JVal.nil()
-    let keep_hm = jolt.rt.jvm_nio_util.hash_map_new(mut heap, mut store)
-    jolt.rt.jvm_nio_util.hash_map_put(heap, mut store, keep_hm, s_hm_k, s_hm_v).ok() ?? jolt.vm.value.JVal.nil()
-    let keep_hs = jolt.rt.jvm_nio_util.hash_set_new(mut heap, mut store)
-    jolt.rt.jvm_nio_util.hash_set_add(heap, mut store, keep_hs, s_hs).ok() ?? jolt.vm.value.JVal.nil()
-    let keep_ar = jolt.rt.jvm_nio_util.atomic_ref_new(mut heap, mut store, s_ar)
-    let keep_oa = jolt.rt.jvm_nio_util.make_object_array_from(mut heap, mut store, [s_oa], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
-
-    let roots: Vec<jolt.vm.value.JVal> = [keep_al, keep_dq, keep_hm, keep_hs, keep_ar, keep_oa]
-    jolt.rt.jvm_nio_util.gc_visit_jvm_store(store, mut roots)
-    let stats = jolt.vm.gc.collect_with_roots(mut heap, roots)
-    assert stats.freed_strings >= 1
-    assert !heap.intern.strings.entries[s_dead.as_string_id().to_u64()].alive
-    assert expect_str(heap, s_al) == "keep-arraylist"
-    assert expect_str(heap, s_dq) == "keep-deque"
-    assert expect_str(heap, s_hm_k) == "keep-hm-k"
-    assert expect_str(heap, s_hm_v) == "keep-hm-v"
-    assert expect_str(heap, s_hs) == "keep-hs"
-    assert expect_str(heap, s_ar) == "keep-atomic-ref"
-    assert expect_str(heap, s_oa) == "keep-obj-arr"
     assert reg.classes.len() > 90
+}
+
+test "jolt_rt_jvm_gc_traces_only_reachable_payloads" {
+    let vm = jolt.vm.eval.Vm.new()
+    let rt = jolt.rt.core_natives.RuntimeHost.new()
+    // GC tracing test: strings inside ArrayList, ArrayDeque, HashMap, HashSet, AtomicReference, Object[] survive GC!
+    let s_al = jolt.vm.heap.alloc_string(mut vm.heap, "keep-arraylist")
+    let s_dq = jolt.vm.heap.alloc_string(mut vm.heap, "keep-deque")
+    let s_hm_k = jolt.vm.heap.alloc_string(mut vm.heap, "keep-hm-k")
+    let s_hm_v = jolt.vm.heap.alloc_string(mut vm.heap, "keep-hm-v")
+    let s_hs = jolt.vm.heap.alloc_string(mut vm.heap, "keep-hs")
+    let s_ar = jolt.vm.heap.alloc_string(mut vm.heap, "keep-atomic-ref")
+    let s_oa = jolt.vm.heap.alloc_string(mut vm.heap, "keep-obj-arr")
+    let s_dead = jolt.vm.heap.alloc_string(mut vm.heap, "collect-me")
+
+    let keep_al = jolt.rt.jvm_nio_util.array_list_from_slice(mut vm.heap, mut rt.jvm, [s_al])
+    let keep_dq = jolt.rt.jvm_nio_util.deque_new(mut vm.heap, mut rt.jvm)
+    jolt.rt.jvm_nio_util.deque_add_last(vm.heap, mut rt.jvm, keep_dq, s_dq).ok() ?? jolt.vm.value.JVal.nil()
+    let keep_hm = jolt.rt.jvm_nio_util.hash_map_new(mut vm.heap, mut rt.jvm)
+    jolt.rt.jvm_nio_util.hash_map_put(vm.heap, mut rt.jvm, keep_hm, s_hm_k, s_hm_v).ok() ?? jolt.vm.value.JVal.nil()
+    let keep_hs = jolt.rt.jvm_nio_util.hash_set_new(mut vm.heap, mut rt.jvm)
+    jolt.rt.jvm_nio_util.hash_set_add(vm.heap, mut rt.jvm, keep_hs, s_hs).ok() ?? jolt.vm.value.JVal.nil()
+    let keep_ar = jolt.rt.jvm_nio_util.atomic_ref_new(mut vm.heap, mut rt.jvm, s_ar)
+    let keep_oa = jolt.rt.jvm_nio_util.make_object_array_from(mut vm.heap, mut rt.jvm, [s_oa], jolt.rt.jvm_classes.CLS_OBJECT_ARRAY)
+
+    // A detached payload in the pool must release its contents.
+    let dropped = jolt.vm.heap.alloc_string(mut vm.heap, "detached-list-element")
+    let _ = jolt.rt.jvm_nio_util.array_list_from_slice(mut vm.heap, mut rt.jvm, [dropped])
+    let saved = jolt.vm.heap.root_mark(vm.heap)
+    for root in [keep_al, keep_dq, keep_hm, keep_hs, keep_ar, keep_oa] {
+        jolt.vm.heap.push_root(mut vm.heap, root)
+    }
+    let stats = jolt.rt.core_natives.gc_collect(mut vm, mut rt)
+    jolt.vm.heap.pop_roots(mut vm.heap, saved)
+    assert !vm.heap.intern.strings.entries[dropped.as_string_id().to_u64()].alive
+    assert stats.freed_strings >= 1
+    assert !vm.heap.intern.strings.entries[s_dead.as_string_id().to_u64()].alive
+    assert expect_str(vm.heap, s_al) == "keep-arraylist"
+    assert expect_str(vm.heap, s_dq) == "keep-deque"
+    assert expect_str(vm.heap, s_hm_k) == "keep-hm-k"
+    assert expect_str(vm.heap, s_hm_v) == "keep-hm-v"
+    assert expect_str(vm.heap, s_hs) == "keep-hs"
+    assert expect_str(vm.heap, s_ar) == "keep-atomic-ref"
+    assert expect_str(vm.heap, s_oa) == "keep-obj-arr"
 }
 
 // ============================================================================
