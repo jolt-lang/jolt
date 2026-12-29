@@ -135,20 +135,21 @@
 ;; read+string's text: what the read took, as the reference's reader hands it over
 (defn- read-text [s from to] (__jtrim (__fold-line-endings (subs s from to))))
 
-(defn- string-read+string [s pos line-start closed numbering skip-lf? eof-error? eof-value]
-  (reader-open! closed)
-  (skip-pending-lf! s pos skip-lf?)
-  (let [p @pos
-        r (__parse-next-numbered s p numbering #(reset! pos %))]
-    (if (nil? r)
-      (do (line-start! line-start true)
-          (reset! pos (count s))
-          (if eof-error?
-            (__read-eof s numbering)
-            [eof-value (read-text s p (count s))]))
-      (do (reset! pos (nth r 1))
-          (line-start! line-start false)
-          [(nth r 0) (read-text s p (nth r 1))]))))
+(defn- string-read+string [state eof-error? eof-value]
+  (let [[s pos line-start closed numbering skip-lf?] state]
+    (reader-open! closed)
+    (skip-pending-lf! s pos skip-lf?)
+    (let [p @pos
+          r (__parse-next-numbered s p numbering #(reset! pos %))]
+      (if (nil? r)
+        (do (line-start! line-start true)
+            (reset! pos (count s))
+            (if eof-error?
+              (__read-eof s numbering)
+              [eof-value (read-text s p (count s))]))
+        (do (reset! pos (nth r 1))
+            (line-start! line-start false)
+            [(nth r 0) (read-text s p (nth r 1))])))))
 
 (defn- string-read-char [s pos line-start closed skip-lf?]
   (reader-open! closed)
@@ -184,12 +185,13 @@
         closed (atom false)
         more? (fn [] (< @pos (count s)))
         read1 (fn [] (string-read-raw-char s pos closed skip-lf?))
-        numbering (__numbering)]
+        numbering (__numbering)
+        state [s pos line-start closed numbering skip-lf?]]
     (reify IReader
       (-read-line [_] (string-read-line s pos line-start closed skip-lf?))
       (-read-form [_] (string-read-form s pos line-start closed numbering skip-lf?))
       (-read+string [_ eof-error? eof-value]
-        (string-read+string s pos line-start closed numbering skip-lf? eof-error? eof-value))
+        (string-read+string state eof-error? eof-value))
       (-read-eof [_] (__read-eof s numbering))
       (-read-char [_] (string-read-char s pos line-start closed skip-lf?))
       (-unread-char [_ _c]

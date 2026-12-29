@@ -1,20 +1,30 @@
 diff --git a/boot/pb/equates.h b/boot/pb/equates.h
-index 0000000..1111111 100644
+index 9b3374a..04daf15 100644
 --- a/boot/pb/equates.h
 +++ b/boot/pb/equates.h
-@@ -1614,5 +1614,6 @@
+@@ -1068,7 +1068,7 @@ typedef uint64_t U64;
+ #define size_rp_header 0x20
+ #define size_rtd_counts 0x810
+ #define size_symbol 0x30
+-#define size_tc 0x7E0
++#define size_tc 0x7F0
+ #define size_thread 0x10
+ #define size_tlc 0x20
+ #define size_typed_object 0x10
+@@ -1614,6 +1614,8 @@ typedef uint64_t U64;
  #define FXFIRSTBITSETBV(x) (*((ptr *)TO_VOIDP((uptr)(x)+568)))
  #define FXLENGTHBV(x) (*((ptr *)TO_VOIDP((uptr)(x)+560)))
  #define GCDATA(x) (*((xptr *)TO_VOIDP((uptr)(x)+2000)))
 +#define HURRYTICKS(x) (*((ptr *)TO_VOIDP((uptr)(x)+2008)))
++#define HURRYINC(x) (*((xptr *)TO_VOIDP((uptr)(x)+2016)))
  #define GENERATEINSPECTORINFORMATION(x) (*((ptr *)TO_VOIDP((uptr)(x)+592)))
  #define GENERATEPROCEDURESOURCEINFORMATION(x) (*((ptr *)TO_VOIDP((uptr)(x)+600)))
+ #define GENERATEPROFILEFORMS(x) (*((ptr *)TO_VOIDP((uptr)(x)+608)))
 diff --git a/c/externs.h b/c/externs.h
-index f7cbb2c..a746241 100644
+index f7cbb2c..0923e52 100644
 --- a/c/externs.h
 +++ b/c/externs.h
-@@ -288,7 +288,9 @@
- extern void S_thread_init(void);
+@@ -289,6 +289,8 @@ extern void S_thread_init(void);
  extern ptr S_create_thread_object(const char *who, ptr p_tc);
  extern iptr S_convert_native_threads(void);
  #ifdef PTHREADS
@@ -24,10 +34,10 @@ index f7cbb2c..a746241 100644
  extern uptr S_collect_requests;
  extern ptr S_fork_thread(ptr thunk);
 diff --git a/c/prim.c b/c/prim.c
-index b9c54f9..acf3ad0 100644
+index b9c54f9..a393000 100644
 --- a/c/prim.c
 +++ b/c/prim.c
-@@ -197,6 +197,8 @@
+@@ -197,6 +197,8 @@ void S_prim_init(void) {
      Sforeign_symbol("(cs)do_gc", (void *)S_do_gc);
  #ifdef PTHREADS
      Sforeign_symbol("(cs)lockfree_activation", (void *)S_lockfree_activation);
@@ -37,18 +47,19 @@ index b9c54f9..acf3ad0 100644
      Sforeign_symbol("(cs)convert_native_threads", (void *)S_convert_native_threads);
      Sforeign_symbol("(cs)check_heap_enabledp", (void *)s_check_heap_enabledp);
 diff --git a/c/thread.c b/c/thread.c
-index b20b993..8bf3dc0 100644
+index b20b993..c5ce595 100644
 --- a/c/thread.c
 +++ b/c/thread.c
-@@ -150,6 +150,7 @@
+@@ -150,6 +150,8 @@ ptr S_create_thread_object(const char *who, ptr p_tc) {
    X(tc) = Y(tc) = U(tc) = V(tc) = W(tc) = FIX(0);
  
    TIMERTICKS(tc) = Sfalse;
 +  HURRYTICKS(tc) = FIX(0);
++  HURRYINC(tc) = (ptr)0;
    DISABLECOUNT(tc) = Sfixnum(0);
    SIGNALINTERRUPTPENDING(tc) = Sfalse;
    SIGNALINTERRUPTQUEUE(tc) = S_allocate_scheme_signal_queue();
-@@ -341,6 +342,114 @@
+@@ -341,6 +343,123 @@ iptr S_convert_native_threads(void) {
    return n;
  }
  
@@ -108,16 +119,17 @@ index b20b993..8bf3dc0 100644
 +   until interrupts are re-enabled, and forcing an event into it would reset
 +   TRAP every default_timer_ticks calls.
 +
-+   Only a live trap countdown in (1, default_timer_ticks] may be shortened.
-+   $event and set-timer park TRAP at most_positive_fixnum while they run (and
-+   calls inside them decrement it to most_positive_fixnum - k), and register-
-+   trap backends (e.g. arm64) park TRAP at %tc (> default_timer_ticks) after
-+   restoring %trap on return from C so stale saved counts are never hurried
-+   while running Scheme. The shortened ticks are published in HURRYTICKS
-+   (negative while the CAS is decided, then the credit) and reconciled only on
-+   the target thread inside $event, set-timer, and disable-interrupts, before
-+   timer-ticks is read or replaced. TIMERTICKS is never written from another
-+   thread. */
++   Only a thread currently inside C ($save-scheme-state sets HURRYINC(tc) = tc,
++   $restore-scheme-state clears it to %sfp) with a live trap countdown in
++   (1, default_timer_ticks] may be shortened. A thread running pure Scheme
++   reaches its trap check on its own in <= default_timer_ticks calls; hurrying
++   it while running Scheme races non-atomic memory decrements of TRAP on x86_64
++   (losing the hurry while leaving credit) and reads stale TRAP slots on
++   register-trap backends like arm64 (which also park TRAP at %tc on return
++   from C). The shortened ticks are published in HURRYTICKS (negative while the
++   CAS is decided, then the credit) and reconciled only on the target thread
++   inside $event, set-timer, and disable-interrupts, before timer-ticks is read
++   or replaced. TIMERTICKS is never written from another thread. */
 +static void hurry_threads(ptr tc) {
 +  ptr ls;
 +  for (ls = S_threads; ls != Snil; ls = Scdr(ls)) {
@@ -126,14 +138,22 @@ index b20b993..8bf3dc0 100644
 +    if (t_tc == tc) continue;
 +    if (hurry_ptr_load_acquire(&DISABLECOUNT(t_tc)) != FIX(0))
 +      continue;
++    if (hurry_ptr_load_acquire(&HURRYINC(t_tc)) != t_tc)
++      continue;
 +    old = hurry_ptr_load_acquire(&TRAP(t_tc));
 +    while ((uptr)old > 1 && (uptr)old <= (uptr)default_timer_ticks) {
 +      iptr add = (iptr)old - 1;
 +      ptr expect = FIX(0);
++      if (hurry_ptr_load_acquire(&HURRYINC(t_tc)) != t_tc)
++        break;
 +      /* Publish a deciding marker; an event on the target waits for this
 +         decision before reconciling HURRYTICKS. */
 +      if (!hurry_ptr_cas(&HURRYTICKS(t_tc), &expect, FIX(-(add + 1))))
 +        break;
++      if (hurry_ptr_load_acquire(&HURRYINC(t_tc)) != t_tc) {
++        hurry_ptr_store_release(&HURRYTICKS(t_tc), FIX(0));
++        break;
++      }
 +      if (hurry_ptr_cas(&TRAP(t_tc), &old, (ptr)1)) {
 +        hurry_ptr_store_release(&HURRYTICKS(t_tc), FIX(add));
 +        break;
@@ -163,7 +183,7 @@ index b20b993..8bf3dc0 100644
  /* S_do_gc counts collections. S_fire_collector counts collect requests, and
     a collect waiter records the request it converted native threads for
     (S_condition_wait): the request and not the collection, since a
-@@ -749,8 +863,10 @@
+@@ -749,9 +868,11 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
       wait for a thread that is not coming (see Sdeactivate_thread). Once per
       request is enough: a thread that enters C after this walk sees the
       request already pending and deactivates itself, so the other waiters
@@ -175,45 +195,79 @@ index b20b993..8bf3dc0 100644
 +    hurry_threads(tc);
      if (S_convert_native_threads() > 0) return 1;
    }
+ 
 diff --git a/s/cmacros.ss b/s/cmacros.ss
-index d1a6d1a..e3f3a5e 100644
+index 957ba1c..93eb9bc 100644
 --- a/s/cmacros.ss
 +++ b/s/cmacros.ss
-@@ -1661,7 +1661,8 @@
+@@ -1661,7 +1661,9 @@
     [uptr pb-regs (constant pb-reg-count)] ; "pb.c" assumes that `pb-regs` through `pb-call-arena` are together
     [double pb-fpregs (constant pb-fpreg-count)]
     [uptr pb-call-arena (constant pb-call-arena-size)]
 -   [xptr gc-data]))
 +   [xptr gc-data]
-+   [ptr hurry-ticks]))
++   [ptr hurry-ticks]
++   [xptr hurry-in-c]))
  
  (define tc-field-list
    (let f ([ls (oblist)] [params '()])
 diff --git a/s/cpnanopass.ss b/s/cpnanopass.ss
-index 0000000..1111111 100644
+index 3fc6667..815b902 100644
 --- a/s/cpnanopass.ss
 +++ b/s/cpnanopass.ss
-@@ -615,8 +615,14 @@
-             [(_ k orig-x save? in out)
-              (with-implicit (k quasiquote)
+@@ -592,6 +592,13 @@
+              (with-implicit (k in-context %mref)
+                #'(in-context Lvalue
+                    (%mref ,%tc ,%zero ,(reg-tc-disp reg) ,(reg-type reg))))])))
++      (define-syntax get-tcdisp
++        (lambda (x)
++          (syntax-case x ()
++            [(_ k disp)
++             (with-implicit (k in-context %mref)
++               #'(in-context Lvalue
++                   (%mref ,%tc ,%zero ,disp uptr)))])))
+       (define-syntax $save-scheme-state
+         (lambda (x)
+           (syntax-case x ()
+@@ -608,7 +615,10 @@
+                                 (if (save? reg)
+                                     `(seq (set! ,(get-tcslot k reg) ,reg) ,body)
+                                     body))
+-                     `(nop) regs-to-save)))])))
++                     (if (save? %sfp)
++                         `(set! ,(get-tcdisp k (constant tc-hurry-in-c-disp)) ,%tc)
++                         `(nop))
++                     regs-to-save)))])))
+       (define-syntax $restore-scheme-state
+         (lambda (x)
+           (syntax-case x ()
+@@ -617,7 +627,19 @@
                 #'(let ([regs-to-restore (build-reg-list orig-x (base-in %sfp %ap %trap %eap %esp) in out)])
                     (fold-left (lambda (body reg)
                                  (if (save? reg)
 -                                    `(seq (set! ,reg ,(get-tcslot k reg)) ,body)
-+                                    (if (meta-cond
-+                                          [(real-register? '%trap) (eq? reg %trap)]
-+                                          [else #f])
-+                                        `(seq (set! ,reg ,(get-tcslot k reg))
-+                                              (seq (set! ,(get-tcslot k reg) ,%tc)
-+                                                   ,body))
-+                                        `(seq (set! ,reg ,(get-tcslot k reg)) ,body))
++                                    (cond
++                                      [(meta-cond
++                                         [(real-register? '%trap) (eq? reg %trap)]
++                                         [else #f])
++                                       `(seq (set! ,reg ,(get-tcslot k reg))
++                                             (seq (set! ,(get-tcslot k reg) ,%tc)
++                                                  ,body))]
++                                      [(eq? reg %sfp)
++                                       `(seq (set! ,reg ,(get-tcslot k reg))
++                                             (seq (set! ,(get-tcdisp k (constant tc-hurry-in-c-disp)) ,%sfp)
++                                                  ,body))]
++                                      [else
++                                       `(seq (set! ,reg ,(get-tcslot k reg)) ,body)])
                                      body))
                       `(nop) regs-to-restore)))])))
+       (define-syntax save-scheme-state
 diff --git a/s/event.ss b/s/event.ss
-index 4fd73e2..8274250 100644
+index 4fd73e2..9cd1cc0 100644
 --- a/s/event.ss
 +++ b/s/event.ss
-@@ -18,5 +18,23 @@
+@@ -17,6 +17,24 @@
+    (generate-interrupt-trap #f))
  
  (let ()
 +;; 0019: hurry credit is reconciled only on the target thread, after parking
@@ -237,7 +291,8 @@ index 4fd73e2..8274250 100644
  (define stop-event-timer
     (lambda ()
        ($set-timer (most-positive-fixnum))))
-@@ -33,21 +51,27 @@
+@@ -32,14 +50,16 @@
+     (unless (and (fixnum? ticks) (fx>= ticks 0))
         ($oops 'set-timer "~s is not a nonnegative fixnum" ticks))
      (let ([ticks-left (stop-event-timer)])
 -      (let ([t ($tc-field 'timer-ticks ($tc))])
@@ -255,7 +310,7 @@ index 4fd73e2..8274250 100644
                (start-event-timer)
                old)
              (or t 0))))))
- 
+@@ -47,9 +67,13 @@
  (set! disable-interrupts
    (lambda ()
      (let ([ticks (stop-event-timer)])
@@ -269,8 +324,10 @@ index 4fd73e2..8274250 100644
 +              ($add-timer-ticks ($tc-field 'timer-ticks ($tc))
 +                                ($add-timer-ticks ticks credit)))))
          (when (fx= disable-count (most-positive-fixnum))
+           ($oops 'disable-interrupts
+                  "too many consecutive calls to disable-interrupts"))
 diff --git a/s/library.ss b/s/library.ss
-index feee602..21e52b0 100644
+index feee602..f651281 100644
 --- a/s/library.ss
 +++ b/s/library.ss
 @@ -1192,6 +1192,19 @@
