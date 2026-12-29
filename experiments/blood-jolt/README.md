@@ -7,6 +7,7 @@ Build, check, test, and run from this directory with **Blood `0.0.22`**:
 ```sh
 blood pkg fetch
 blood --db ../../target/blood-jolt/store check --all-errors
+blood --db ../../target/blood-jolt/store lint src/
 blood --db ../../target/blood-jolt/store test --all-reaching --timeout 60
 blood --db ../../target/blood-jolt/store test -k jolt_jit_ --release --timeout 60
 blood --db ../../target/blood-jolt/store build jolt.cli.main --opt 3 --lto thin -o ../../target/blood-jolt/jolt

@@ -4,6 +4,10 @@ Run these commands in `experiments/blood-jolt` with Blood 0.0.22. The lockfile
 pins Blood's `verify` package as a test-only dependency (`test_deps` in
 `package.blood`), so production binaries are unaffected.
 
+If your default Blood version differs, put the installed 0.0.22 toolchain on
+your shell's `PATH` before running these commands or the performance gate.
+For a standard install, use `export PATH="$HOME/.blood/toolchains/v0.0.22:$PATH"`.
+
 ```sh
 blood pkg fetch
 blood --db ../../target/blood-jolt/store check --all-errors
@@ -16,6 +20,11 @@ blood --db ../../target/blood-jolt/store build jolt.cli.main --opt 3 --lto thin 
 ```
 
 Note: `blood pkg` does not accept `--db`.
+
+`lint src/` checks the project, including tests. Running `lint` without a
+path also checks the fetched `verify` sources. Keep test fixtures in
+`*_tests.blood` or `*_spec.blood` files so Blood can distinguish helpers
+used only by tests from production exports.
 
 ## Checking runtime optimizations against Chez
 
