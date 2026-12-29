@@ -3294,9 +3294,14 @@
 ;; an int parameter of a String constructor takes an integer and nothing else: a
 ;; double, nil or keyword finds no constructor
 (define (string-ctor-int? n) (or (fixnum? n) (and (number? n) (exact? n) (integer? n))))
-;; a charset argument: its name, a Charset, or nil
+;; a charset argument: its name, a Charset, or nil, which finds a constructor and
+;; is refused inside it
 (define (string-ctor-charset? c)
   (or (string? c) (jolt-nil? c) (and (jhost? c) (string=? (jhost-tag c) "charset"))))
+(define (string-ctor-decode bv off len cs)
+  (if (jolt-nil? cs)
+      (throw-jvm 'NullPointerException jolt-nil)
+      (decode-bv-slice bv off len cs)))
 ;; Fixed-arity case-lambda avoids rest-list allocation and `apply` on every
 ;; (String. ...) call, and decodes byte[]/bytevector slices directly from the
 ;; backing bytevector with no intermediate bytevector copy.
@@ -3322,12 +3327,13 @@
            ((sb-jhost? x) (jolt-str-piece x))
            (else (throw-no-ctor "java.lang.String"))))
     ((x a)
-     (cond ((jolt-nil? x) (string-null-array))
-           ((and (string-byte-source? x) (or (string-ctor-int? a) (string-ctor-charset? a)))
+     (cond ((not (or (string-ctor-int? a) (string-ctor-charset? a))) (string-no-ctor))
+           ((jolt-nil? x) (string-null-array))
+           ((string-byte-source? x)
             (let ((bv (bytes-source-whole x)))
               (if (number? a)
                   (string-from-hibyte-bv bv 0 (bytevector-length bv) a)
-                  (decode-bv-slice bv 0 (bytevector-length bv) a))))
+                  (string-ctor-decode bv 0 (bytevector-length bv) a))))
            (else (string-no-ctor))))
     ((x a b)
      (cond ((not (and (string-ctor-int? a) (string-ctor-int? b))) (string-no-ctor))
@@ -3351,7 +3357,7 @@
               (string-from-hibyte-bv bv off len a)))
            (else
             (let-values (((bv off len) (bytes-source-slice x a b)))
-              (decode-bv-slice bv off len c)))))
+              (string-ctor-decode bv off len c)))))
     ((x . rest) (string-no-ctor))))
 ;; new String() is the empty string
 (register-class-ctor! "String" jolt-new-string)

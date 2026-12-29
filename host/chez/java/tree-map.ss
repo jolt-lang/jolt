@@ -96,8 +96,6 @@
 
 ;; A comparator object as a 3-way procedure (natives-seq.ss)
 (define (tm-comparator->cmpf c) (jolt-comparator->cmp c))
-(define (tm-comparator-like? x)
-  (or (procedure? x) (jhost-compare-method? x) (and (iface-method x "compare" #f) #t)))
 
 ;; ---- Comparator objects ----------------------------------------------------------
 ;; Collections.reverseOrder() and Comparator.naturalOrder() are singletons, and
@@ -459,7 +457,7 @@
        ((tm-map? x) (let ((v (tm-new-map (v-comparator x)))) (tm-fill-map! v x) v))
        ((or (jolt-map? x) (eq? (jutil-coll-kind x) 'map))
         (let ((v (tm-new-map jolt-nil))) (tm-fill-map! v x) v))
-       ((tm-comparator-like? x) (tm-new-map x))
+       ((jolt-comparator? x) (tm-new-map x))
        ((jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "java.util.SortedMap.comparator()" "m")))
        (else (tm-ctor-arg-error "java.util.TreeMap"))))))
 (register-class-ctor! "TreeMap" tm-ctor)
@@ -483,7 +481,7 @@
         (let ((v (make-tm-view "treeset" (tm-make-root (v-comparator x))
                                tm-unbounded #f tm-unbounded #f #f)))
           (ts-add-all! v (v-keys x)) v))
-       ((tm-comparator-like? x)
+       ((jolt-comparator? x)
         (make-tm-view "treeset" (tm-make-root x) tm-unbounded #f tm-unbounded #f #f))
        ((jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "java.util.SortedSet.comparator()" "s")))
        ((or (jolt-map? x) (string? x) (number? x) (jolt-array? x) (eq? (jutil-coll-kind x) 'map))

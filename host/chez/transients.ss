@@ -508,6 +508,8 @@
   (unless (memq (jolt-transient-shape t) shapes) (jolt-trans-cast-throw t who)))
 (define (jolt-dissoc! t . ks)
   (cond
+    ((null? ks)
+     (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/dissoc!"))
     ((jrec-trans-method t "without")
      => (lambda (m) (fold-left (lambda (acc k) (jolt-invoke m acc k)) t ks)))
     (else

@@ -1048,17 +1048,22 @@
 ;; the checked cast of its type ((aset-int a 0 1e10) is out of range, as (int
 ;; 1e10) is) and the call returns the value it was handed, not the stored one.
 ;; The store is java.lang.reflect.Array.setInt and its siblings, which take only
-;; a primitive array: a reference array (Object[], String[]) is their
-;; IllegalArgumentException, raised after the cast, as def-aset casts first.
+;; a primitive array: a reference array (Object[], String[]) or no array at all is
+;; their IllegalArgumentException, raised after the index and the value are cast,
+;; in that order.
 ;; More indices walk down through aget first, def-aset's second arity.
 (define (na-typed-aset cast)
   (letrec ((store
             (case-lambda
               ((arr i v)
-               (let ((x (cast v)))
-                 (when (and (jolt-array? arr) (na-ref-kind? (jolt-array-kind arr)))
-                   (throw-jvm 'IllegalArgumentException "Argument is not an array of primitive type"))
-                 (na-aset! arr (if (fixnum? i) i (na-number-idx i)) x)
+               (let* ((k (if (fixnum? i) i (na-number-idx i))) (x (cast v)))
+                 (cond ((not (jolt-array? arr))
+                        (if (jolt-nil? arr)
+                            (throw-jvm 'NullPointerException jolt-nil)
+                            (throw-jvm 'IllegalArgumentException "Argument is not an array")))
+                       ((na-ref-kind? (jolt-array-kind arr))
+                        (throw-jvm 'IllegalArgumentException "Argument is not an array of primitive type")))
+                 (na-aset! arr k x)
                  v))
               ((arr i i2 . more) (apply store (jolt-nth arr i) i2 more)))))
     store))

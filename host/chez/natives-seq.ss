@@ -550,34 +550,41 @@
     (if (or (fx<=? n 0) (jolt-nil? s)) (reverse acc)
         (loop (fx- n 1) (seq-step s) (cons (seq-first s) acc)))))
 
-;; A comparator VALUE -> a 2-arg compare procedure. A fn is a Comparator and is
-;; invoked; so is a deftype/reify/record implementing java.util.Comparator, whose
-;; `compare` METHOD is called. Any other IFn (a keyword, map, var or multimethod)
-;; is not one, and is refused as the JVM's cast refuses it. The method test is
-;; whether the value HAS that method — through the shared iface-method lookup,
-;; which covers deftype and reify alike — rather than how the value was built:
-;; keying on jreify? silently left every deftype Comparator throwing
-;; ClassCastException. THE seam for comparators, so sort / sort-by /
-;; sorted-map-by / sorted-set-by cannot drift apart on which values they accept.
-;; iface-method + record-method-dispatch live in records.ss (loaded later);
-;; resolved at call time.
 ;; A host-shim Comparator object (String/CASE_INSENSITIVE_ORDER,
 ;; Comparator/reverseOrder) keeps its `compare` in the jhost method table, not
 ;; the deftype/reify one. The java layer (java/jutil-colls.ss, loaded later on
 ;; both targets) set!s this to look there.
 (define jhost-compare-method? (lambda (x) #f))
+;; Is X a java.util.Comparator? A fn is one, through AFunction (a record's class is
+;; a procedure too, and no fn); so is a host-shim Comparator, and a deftype,
+;; reify, record or proxy whose class is one. A method that is only NAMED compare
+;; does not make its type a Comparator, nor does the marker clojure.lang.Fn, nor
+;; IFn: a keyword, map, var or multimethod is refused as the JVM's cast refuses it.
+;; instance-check lives in java/records-interop.ss (loaded later); resolved at
+;; call time.
+(define comparator-class-sym (jolt-symbol #f "java.util.Comparator"))
+(define (jolt-comparator? x)
+  (cond ((procedure? x) (jolt-fn? x))
+        ((or (jrec? x) (jreify? x)) (jolt-truthy? (instance-check comparator-class-sym x)))
+        (else (jhost-compare-method? x))))
+;; A comparator VALUE -> a 2-arg compare procedure: a fn is invoked, and any other
+;; Comparator has its `compare` METHOD called. One that writes no compare is an
+;; AFunction proxy, whose inherited compare invokes it, or a type that left the
+;; method out, which is the AbstractMethodError its call raises. THE seam for
+;; comparators, so sort / sort-by / sorted-map-by / sorted-set-by and the Java
+;; collections cannot drift apart on which values they accept.
 (define (jolt-comparator-fn cmp)
   (cond
-    ((and (procedure? cmp) (jolt-fn? cmp)) (lambda (a b) (jolt-site-kept (cmp a b))))
     ;; the JVM's collection holds a null Comparator, refused when first called
     ((jolt-nil? cmp)
      (lambda (a b)
        (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
                      (jolt-null-invoke "java.util.Comparator.compare(Object, Object)" "this.comp")))))
-    ((or (iface-method cmp "compare" #f) (jhost-compare-method? cmp))
-     (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b))))
-    ((jolt-truthy? (jolt-fn? cmp)) (lambda (a b) (jolt-invoke2 cmp a b)))
-    (else (jolt-cast-throw cmp "java.util.Comparator"))))
+    ((not (jolt-comparator? cmp)) (jolt-cast-throw cmp "java.util.Comparator"))
+    ((procedure? cmp) (lambda (a b) (jolt-site-kept (cmp a b))))
+    ((and (jolt-fn? cmp) (not (iface-method cmp "compare" #f)))
+     (lambda (a b) (jolt-invoke2 cmp a b)))
+    (else (lambda (a b) (record-method-dispatch cmp "compare" (jolt-list a b))))))
 (def-var! "clojure.core" "__comparator-fn" jolt-comparator-fn)
 ;; AFunction.compare's reading of an answer that is not a boolean: it casts it
 ;; to Number, so nil is a NullPointerException and anything else a
@@ -624,8 +631,7 @@
 (define (cmp->less cmp)
   (cond
     ((eq? cmp jolt-compare) jolt-compare-less?)
-    ;; not a record's class, which is a procedure too
-    ((and (procedure? cmp) (jolt-fn? cmp))
+    ((and (procedure? cmp) (jolt-comparator? cmp))
      (lambda (a b) (cmp-result-less? (jolt-site-kept (cmp a b)))))
     (else
      (let ((f (jolt-comparator-fn cmp)))

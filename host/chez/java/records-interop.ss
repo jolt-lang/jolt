@@ -1211,8 +1211,9 @@
 
 ;; toString (str/print) for throwable records: Throwable's "ClassName: message",
 ;; the ": message" dropped when there is none. Only ExceptionInfo's own toString
-;; writes a nil message, as "null", and appends its data. A throwable of another class can carry data here too — a
-;; read error keeps its diagnostic position on its RuntimeException — and
+;; writes a nil message, as "null", and appends its data. A throwable of another
+;; class can carry data here too — a read error keeps its diagnostic position on
+;; its RuntimeException — and
 ;; printing that into its toString broke the text a caller builds from it, the
 ;; ReaderException's message first among them.
 ;; A CompilerException's toString is its message alone, then its cause's message

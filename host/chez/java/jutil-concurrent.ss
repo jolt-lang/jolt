@@ -1049,7 +1049,7 @@
         ((and (null? (cdr args)) (ctor-int-arg? (car args))) (make-jx-pq jolt-nil (cap! (car args))))
         ((null? (cdr args))
          (let ((x (car args)))
-           (cond ((tm-comparator-like? x) (make-jx-pq x 11))
+           (cond ((jolt-comparator? x) (make-jx-pq x 11))
                  ((and (jhost? x) (string=? (jhost-tag x) "jx-priority-queue"))
                   (let ((p (make-jx-pq (pq-cmp-obj x) 1))) (pq-fill! p (pq-list x)) p))
                  ((jx-isa? x "java.util.SortedSet")
@@ -1672,7 +1672,7 @@
 (register-class-ctor! "java.util.concurrent.ConcurrentSkipListMap"
   (case-lambda
     (() (make-cs "jx-cslm" (cs-new-root jolt-nil)))
-    ((x) (if (and (not (jolt-map? x)) (not (eq? (jutil-coll-kind x) 'map)) (not (jx-kind x)) (tm-comparator-like? x))
+    ((x) (if (and (not (jolt-map? x)) (not (eq? (jutil-coll-kind x) 'map)) (not (jx-kind x)) (jolt-comparator? x))
              (make-cs "jx-cslm" (cs-new-root x))
              (let* ((cmp (or (cs-sorted-comparator x) jolt-nil)) (m (make-cs "jx-cslm" (cs-new-root cmp))))
                (for-each (lambda (e) (tmr-put! (cs-root m) (jolt-nth e 0) (jolt-nth e 1))) (jxc-elems x))
@@ -1681,7 +1681,7 @@
 (register-class-ctor! "java.util.concurrent.ConcurrentSkipListSet"
   (case-lambda
     (() (make-cs "jx-csls" (cs-new-root jolt-nil)))
-    ((x) (if (and (not (jolt-coll? x)) (not (jutil-coll-kind x)) (not (jx-kind x)) (tm-comparator-like? x))
+    ((x) (if (and (not (jolt-coll? x)) (not (jutil-coll-kind x)) (not (jx-kind x)) (jolt-comparator? x))
              (make-cs "jx-csls" (cs-new-root x))
              (let* ((cmp (or (cs-sorted-comparator x) jolt-nil)) (s (make-cs "jx-csls" (cs-new-root cmp))))
                (for-each (lambda (k) (when (jolt-nil? k) (jx-npe)) (unless (v-contains? (cs-base s) k) (tmr-put! (cs-root s) k #t))) (jxc-elems x))

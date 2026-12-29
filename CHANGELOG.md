@@ -178,7 +178,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `sort`, `sort-by`, `sorted-set-by`, `sorted-map-by` and the Java sorts take only a fn or
   a `java.util.Comparator`. A keyword, map, set, symbol, var or multimethod was called as
   a function, so `(sort :k [2 1])` was `(2 1)`. It is a ClassCastException, as on the
-  JVM. `(sort 5 [])` is `()`: nothing is refused when there is nothing to sort.
+  JVM. `(sort 5 [])` is `()`: nothing is refused when there is nothing to sort. A type
+  with a method that is only named `compare`, or marked only `clojure.lang.Fn`, is refused
+  too, and `TreeMap`, `TreeSet` and `PriorityQueue` go by the same rule.
 - `str` of an `ex-info` with a nil message is `clojure.lang.ExceptionInfo: null {:a 1}`. It
   left out the `: null`.
 - `peek`, `pop`, `assoc`, `conj`, `dissoc`, `disj` and `contains?` of a type that
@@ -194,9 +196,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     takes any `CharSequence`, such as a `StringBuilder`.
   - `(String. bytes 0.5 1)`, and any `String` constructor with an offset that is no
     integer or a source that is no array, finds no constructor. It answered a string.
+    A nil charset is a NullPointerException. It decoded as UTF-8.
   - `NaN?` and `infinite?` of a value that is no number throw as a cast to `Number`
     does. `infinite?` answered false. `(infinite? 1e400M)` is true.
-  - `(assoc m)` and `(assoc! t)` are arity errors. They answered the collection.
+  - `(assoc m)`, `(assoc! t)` and `(dissoc! t)` are arity errors. They answered the
+    collection.
   - `(remove-ns 'clojure.core)` is refused. It removed every core function.
   - The bit shifts, `aset-int` and its siblings, `System/arraycopy` and the odd-argument
     error of `array-map`, `sorted-map` and `sorted-map-by` name what the JVM names.
@@ -272,7 +276,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `box-cas!: false is not a mutable box` (`pr-str` hid it) and left the thread's
   interrupts off, which stopped the sampler and could hang a later call.
   `toByteArray`, `writeTo` and `reset` on such a stream did the same and are now
-  the JVM's "No matching ..." errors.
+  the JVM's "No matching ..." errors, and so are `connect` on a stream that is no pipe
+  and `writeBytes` on one that has none.
+- `ByteArrayOutputStream`'s `toString(int hibyte)` answers the text, and a nil charset or
+  a negative initial size is refused.
+- A `PipedInputStream` can be made with a size, `(PipedInputStream. 1024)` or
+  `(PipedInputStream. out 1024)`. The first threw `Not a piped stream`. Reading or writing
+  a pipe that is not connected is the JVM's `Pipe not connected`, where a read waited for
+  ever, connecting an end twice is `Already connected`, and `available` of a closed one
+  is 0.
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 - `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a

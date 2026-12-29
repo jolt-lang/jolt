@@ -812,7 +812,13 @@
 (define (arraycopy-out-of-bounds what i a)
   (arraycopy-range-throw what " " (number->string i) " out of bounds for "
                          (arraycopy-label a) "[" (number->string (ja-len a)) "]"))
+;; The int arguments are cast first, in order, and then the arrays are looked at.
+(define (arraycopy-int i)
+  (let ((n (na-number-idx i))) (index-int-check! n) n))
 (define (sys-arraycopy src src-pos dst dst-pos len)
+  (let* ((sp (arraycopy-int src-pos)) (dp (arraycopy-int dst-pos)) (n (arraycopy-int len)))
+    (sys-arraycopy-ints src sp dst dp n)))
+(define (sys-arraycopy-ints src sp dst dp n)
   (when (or (jolt-nil? src) (jolt-nil? dst))
     (throw-jvm 'NullPointerException "arraycopy source or destination is nil"))
   (unless (jolt-array? src)
@@ -826,8 +832,7 @@
               (and (na-ref-kind? (jolt-array-kind src)) (na-ref-kind? (jolt-array-kind dst))))
     (arraycopy-store-throw (string-append "type mismatch: can not copy " (arraycopy-label src)
                                           "[] into " (arraycopy-label dst) "[]")))
-  (let* ((sp (na-number-idx src-pos)) (dp (na-number-idx dst-pos)) (n (na-number-idx len))
-         (slen (ja-len src)) (dlen (ja-len dst)))
+  (let ((slen (ja-len src)) (dlen (ja-len dst)))
     (cond ((negative? sp) (arraycopy-out-of-bounds "source index" sp src))
           ((negative? dp) (arraycopy-out-of-bounds "destination index" dp dst))
           ((negative? n) (arraycopy-range-throw "length " (number->string n) " is negative"))
