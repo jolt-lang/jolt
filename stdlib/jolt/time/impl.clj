@@ -5,7 +5,8 @@
   canonical fields. Equality, hashing, str/pr rendering, ordering, and instance?
   are supplied per type through jolt's value-semantics seams, so a java.time
   value compares, prints, and sorts like the real thing without being a map."
-  (:require [jolt.host :as host]))
+  (:require [jolt.host :as host]
+            [jolt.time.util :as u]))
 
 ;; --- civil <-> days since the Unix epoch (Howard Hinnant's algorithms) -------
 ;; No portable UTC mktime, so epoch days are computed directly from y/m/d.
@@ -62,17 +63,75 @@
 (defn field [v k] (host/ref-get v k))
 (defn type-of [v] (and (host/table? v) (host/ref-get v type-key)))
 
-(defn clock-millis
-  "Current epoch millis honoring a Clock argument (system/fixed/offset/tick), or
-  the wall clock for nil / a non-clock. tick's `now`/`today` pass *clock* here."
+(defn- clock? [c] (= :jolt.time/clock (type-of c)))
+(defn- zone? [c] (contains? #{:jolt.time/zone-id :jolt.time/zone-offset} (type-of c)))
+
+;; Clock is the library's class. The name is kept out of the code that asks, since
+;; `jolt build` takes a class named in code as a use of its provider, and the base
+;; would then carry the library into every binary of a program that depends on it.
+(def ^:private clock-class "java.time.Clock")
+(defn- own-clock?
+  "Is c a program's own Clock, a proxy of the class?"
   [c]
-  (if (and (host/table? c) (= :jolt.time/clock (host/ref-get c type-key)))
-    (case (field c :kind)
-      :fixed (field c :ms)
-      :offset (+ (clock-millis (field c :base)) (field c :ms))
-      :tick (let [m (clock-millis (field c :base)) dm (field c :ms)] (if (pos? dm) (* (quot m dm) dm) m))
-      (System/currentTimeMillis))
-    (System/currentTimeMillis)))
+  (.isInstance (Class/forName clock-class) c))
+
+(defn clock-nanos
+  "The epoch nanos a Clock reads, or the wall clock's for anything else, so a bare
+  ZoneId reads the wall clock. The library's clocks carry their amount as :nanos;
+  those of its releases before 0.0.22 have :ms alone."
+  [c]
+  (cond
+    (clock? c)
+    (let [amount #(or (field c :nanos) (* 1000000 (field c :ms)))]
+      (case (field c :kind)
+        :fixed  (amount)
+        :offset (+ (clock-nanos (field c :base)) (amount))
+        :tick   (let [n (clock-nanos (field c :base)) step (amount)]
+                  (if (pos? step) (- n (u/floor-mod n step)) n))
+        (* 1000000 (System/currentTimeMillis))))
+    (own-clock? c)
+    (let [i (.instant c)] (+ (* u/nanos-per-sec (.getEpochSecond i)) (.getNano i)))
+    :else (* 1000000 (System/currentTimeMillis))))
+
+(defn clock-millis
+  "clock-nanos in millis. The library's releases before 0.0.22 read it."
+  [c]
+  (u/floor-div (clock-nanos c) 1000000))
+
+(defn now-nanos
+  "The epoch nanos Instant/now answers, for no argument or a Clock."
+  ([] (clock-nanos nil))
+  ([c]
+   (cond (or (clock? c) (own-clock? c)) (clock-nanos c)
+         (nil? c) (throw (NullPointerException. "clock"))
+         :else (host/cast-throw c "java.time.Clock"))))
+
+(defn- offset-nanos
+  "ZONE's offset at the epoch second SECS, or the default zone's for nil."
+  [zone secs]
+  (if zone
+    (* u/nanos-per-sec (.getTotalSeconds (.getOffset (.getRules zone) (java.time.Instant/ofEpochSecond secs))))
+    (* 1000000 (.getOffset (java.util.TimeZone/getDefault) (* 1000 secs)))))
+
+(defn local-nanos
+  "The nanos a local `now` splits into days and time of day: the instant moved by
+  the zone's offset at it. The zone is the default one, a Clock's own, or the ZoneId
+  passed in place of a Clock. The library makes those, and their rules with them."
+  ([] (let [nanos (clock-nanos nil)]
+        (+ nanos (offset-nanos nil (u/floor-div nanos u/nanos-per-sec)))))
+  ([c]
+   (let [zone  (cond (clock? c) (field c :zone)
+                     (zone? c) c
+                     (own-clock? c) (.getZone c)
+                     (nil? c) (throw (NullPointerException. "zone"))
+                     :else (throw (IllegalArgumentException. "No matching method now found taking 1 args")))
+         nanos (clock-nanos c)]
+     (+ nanos (offset-nanos zone (u/floor-div nanos u/nanos-per-sec))))))
+
+(defn local-day
+  "The epoch day a local `now` falls on, for the arguments local-nanos takes."
+  [& args]
+  (u/floor-div (apply local-nanos args) u/nanos-per-day))
 
 ;; java.time's compareTo answers the first field difference, a magnitude, not
 ;; its sign: LocalDate's is the year difference, then the month's, then the

@@ -1769,6 +1769,72 @@ if [ "$got_pmb" != "member: pm:UTC 7 pq:UTC" ]; then
   echo "  FAIL: member-claim provider missing from the binary — want 'member: pm:UTC 7 pq:UTC', got \`$got_pmb\`"; exit 1
 fi
 
+# Every other way a program names a class: a constructor call (Class. ...), inside a
+# set literal, inside metadata, and in (Class/forName "..."). A provider each, since
+# one spelling alone would pull a shared one in for the others.
+echo "build smoke: provider of a class named by (Class. ...), in a set, in metadata, by Class/forName"
+ctp_app="$(mktemp -d)/ctp-app"
+mkdir -p "$ctp_app/src/ctp" "$ctp_app/lib/src/provct"
+echo '{:paths ["src"] :deps {local/provct {:local/root "lib"}}}' > "$ctp_app/deps.edn"
+cat > "$ctp_app/lib/deps.edn" <<'CTP_EOF'
+{:paths ["src"] :jolt/provides {provct.dot ["com.example.CtDot"] provct.set ["com.example.CtSet"]
+                                provct.meta ["com.example.CtMeta"] provct.forname ["com.example.CtForname"]}}
+CTP_EOF
+for ctp in Dot Set Meta Forname; do
+  ctp_ns="$(echo "$ctp" | tr 'A-Z' 'a-z')"
+  cat > "$ctp_app/lib/src/provct/$ctp_ns.clj" <<CTP_EOF
+(ns provct.$ctp_ns)
+(__register-class-ctor! "com.example.Ct$ctp" (fn [] "$ctp_ns"))
+(__register-class-statics! "com.example.Ct$ctp" {"id" (fn [] "$ctp_ns")})
+CTP_EOF
+done
+cat > "$ctp_app/src/ctp/core.clj" <<'CTP_EOF'
+(ns ctp.core)
+(defn- t [f] (try (f) (catch Throwable e (ex-message e))))
+(defn -main [& _]
+  (println "named:"
+           (t #(com.example.CtDot.))
+           (t #(first #{(new com.example.CtSet)}))
+           (t #(:a (meta ^{:a (new com.example.CtMeta)} [1])))
+           (t #(.getName (Class/forName "com.example.CtForname")))))
+CTP_EOF
+ctp_out="$(dirname "$out")/ctp-bin"
+if ! JOLT_PWD="$ctp_app" "$jolt" build -m ctp.core -o "$ctp_out" >"$ctp_out.log" 2>&1; then
+  echo "  FAIL: class-spelling provider app build exited non-zero"; tail -5 "$ctp_out.log"; exit 1
+fi
+got_ctp="$(cd / && "$ctp_out" 2>&1)"
+rm -rf "$(dirname "$ctp_app")"
+if [ "$got_ctp" != "named: dot set meta com.example.CtForname" ]; then
+  echo "  FAIL: a class-spelling provider missing from the binary — want 'named: dot set meta com.example.CtForname', got \`$got_ctp\`"; exit 1
+fi
+
+# Two providers no class name in the entry leads to. A runtime method can answer a
+# provided class (Date.toInstant and java.time). And a namespace only the load
+# reached, by requiring-resolve, names java.net.ServerSocket, whose provider
+# requires namespaces the jolt running the build had already loaded for itself.
+echo "build smoke: providers reached by a runtime method and from a dynamically required namespace"
+rmp_app="$(mktemp -d)/rmp-app"
+mkdir -p "$rmp_app/src/rmp"
+echo '{:paths ["src"]}' > "$rmp_app/deps.edn"
+cat > "$rmp_app/src/rmp/core.clj" <<'RMP_EOF'
+(ns rmp.core)
+(def bound? (requiring-resolve 'rmp.dyn/bound?))
+(defn -main [& _] (println "reached:" (str (.toInstant #inst "2020-03-05")) (bound?)))
+RMP_EOF
+cat > "$rmp_app/src/rmp/dyn.clj" <<'RMP_EOF'
+(ns rmp.dyn)
+(defn bound? [] (with-open [s (java.net.ServerSocket. 0)] (pos? (.getLocalPort s))))
+RMP_EOF
+rmp_out="$(dirname "$out")/rmp-bin"
+if ! JOLT_PWD="$rmp_app" "$jolt" build -m rmp.core -o "$rmp_out" >"$rmp_out.log" 2>&1; then
+  echo "  FAIL: runtime-method provider app build exited non-zero"; tail -5 "$rmp_out.log"; exit 1
+fi
+got_rmp="$(cd / && "$rmp_out" 2>&1)"
+rm -rf "$(dirname "$rmp_app")"
+if [ "$got_rmp" != "reached: 2020-03-05T00:00:00Z true" ]; then
+  echo "  FAIL: a provider missing from the binary — want 'reached: 2020-03-05T00:00:00Z true', got \`$got_rmp\`"; exit 1
+fi
+
 # A live VALUE a macro put in its expansion has to reach the BINARY. jolt rebuilds
 # one as code rather than stashing it in a process-local table (jolt-l7tq), and
 # only a built binary proves that: a table would satisfy every in-process check

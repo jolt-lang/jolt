@@ -119,7 +119,7 @@
 
 (defn- statics! [names members] (doseq [n names] (__register-class-statics! n members)))
 (statics! ["Instant" "java.time.Instant"]
-  {"now"          (fn [& args] (instant (* (impl/clock-millis (first args)) 1000000)))
+  {"now"          (fn [& args] (instant (apply impl/now-nanos args)))
    "ofEpochMilli" (fn [ms] (instant (* (u/->long ms) 1000000)))
    "ofEpochSecond" (fn ([s] (bounded (* (u/->long s) nps)))
                        ([s nano] (bounded (+ (* (u/->long s) nps) (u/->long nano)))))
