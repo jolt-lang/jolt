@@ -304,6 +304,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `PathMatcher.matches` refuses nil and anything that is not a `Path`.
 - `FileSystems/newFileSystem` with `create` writes the empty archive when it opens, so a
   missing parent directory is a NoSuchFileException there. The file appeared only at close.
+- Closing a zip filesystem whose archive was deleted while it was open is a
+  NoSuchFileException. A changed one was written anew.
 - `Files/probeContentType` looks for `.mime.types` under `user.home`, as the JDK
   does. It read `HOME`, so a `HOME` set elsewhere moved it and an unset one lost it.
 - `str`, `.toString` or `pr-str` of an output stream other than a

@@ -233,6 +233,9 @@
       ;; replacing the archive in one step: rename(2), or MoveFileExW on Windows,
       ;; where Chez's rename-file refuses a target that exists
       (nio-atomic-move! tmp fp tmp fp))))
+;; The filesystem is closed and out of the URI table whatever happens next. An
+;; archive deleted while it was open is a NoSuchFileException, changed or not, and
+;; is not written anew.
 (define (zipfs-close fs)
   (let ((z (zfs-of fs)))
     (when (jolt-with-mutex (zipfs-mu z)
@@ -241,6 +244,7 @@
         (jolt-with-mutex zipfs-open-table-mu
           (when (eq? fs (hashtable-ref zipfs-open-table (zipfs-key z) #f))
             (hashtable-delete! zipfs-open-table (zipfs-key z)))))
+      (unless (file-exists? (zipfs-fp z)) (nio-no-such-file (zipfs-fp z)))
       (when (zipfs-dirty? z) (zipfs-sync! z))))
   jolt-nil)
 
