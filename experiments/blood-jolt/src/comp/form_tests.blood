@@ -513,15 +513,16 @@ test "jolt_comp_form_diagnostics_and_exact_spans" {
     let r8 = jolt.comp.form.read_one_form(mut heap, mut ctx8, "^:foo 42")
     assert r8.is_err()
 
-    // Direct SyntaxTree conversion via convert_tree + symbol_name/symbol_ns helpers
+    // Direct SyntaxTree conversion and qualified symbol components
     let raw_src = "foo/bar"
     let .Ok(tree) = try jolt.parser.parse(raw_src) else { assert false; return }
     let ctx9 = jolt.comp.form.ReadContext.new()
     ctx9.set_source(raw_src)
     let bytes9: [u8] = raw_src
-    let r9 = jolt.comp.form.convert_tree(mut heap, mut ctx9, tree, bytes9)
+    assert tree.roots.len() == 1
+    let r9 = jolt.comp.form.convert_root(mut heap, mut ctx9, tree, tree.roots[0], bytes9)
     assert r9.diags.is_empty() && r9.forms.len() == 1
-    assert jolt.comp.form.symbol_ns(heap, r9.forms[0]) == .Some("foo")
+    assert sym_is(heap, r9.forms[0], .Some("foo"), "bar")
     assert jolt.comp.form.symbol_name(heap, r9.forms[0]) == .Some("bar")
 }
 

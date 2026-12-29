@@ -759,13 +759,6 @@ pub fn symbol_name(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<str
     }
 }
 
-pub fn symbol_ns(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<str> {
-    match symbol_parts(heap, v) {
-        .Some((ns, _)) => ns
-        .None => .None
-    }
-}
-
 pub fn keyword_parts(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> Option<(Option<str>, str)> {
     if !v.is_keyword() {
         return .None
@@ -2621,97 +2614,6 @@ pub fn convert_root(
     let anon = AnonFnState.inactive()
     convert_node_into(mut heap, mut ctx, tree, bytes, root_id, mut anon, mut diags, mut forms)
     ReadResult { forms, diags }
-}
-
-pub fn convert_tree(
-    mut heap: jolt.vm.heap.Heap,
-    mut ctx: ReadContext,
-    tree: jolt.parser.SyntaxTree,
-    bytes: [u8]
-) -> ReadResult {
-    let forms: Vec<jolt.vm.value.JVal> = []
-    let diags: Vec<ReadDiag> = []
-    let anon = AnonFnState.inactive()
-    for root in tree.roots {
-        convert_node_into(mut heap, mut ctx, tree, bytes, root, mut anon, mut diags, mut forms)
-    }
-    ReadResult { forms, diags }
-}
-
-@overflow(wrap)
-priv fn read_all_forms_bytes(
-    mut heap: jolt.vm.heap.Heap,
-    mut ctx: ReadContext,
-    bytes: [u8]
-) -> ReadResult {
-    let parser = jolt.parser.Parser.with_capacity(bytes.len() / 6 + 8)
-    let roots: Vec<jolt.parser.NodeId> = []
-    let diags: Vec<ReadDiag> = []
-    let saw_invalid_num = false
-    loop {
-        let step = try parser.read_form(bytes)
-        match step {
-            .Ok(.Some(id)) => roots.push(id)
-            .Ok(.None) => break
-            .Err(err) => {
-                if err.kind is .InvalidNumber {
-                    saw_invalid_num = true
-                }
-                diags.push(diag_from_parse_error_bytes(ctx, bytes, err))
-                break
-            }
-        }
-    }
-    if saw_invalid_num {
-        if normalize_source_digit_seps(bytes) is .Some(norm) {
-            ctx.set_source_bytes(norm.view_of())
-            let parser2 = jolt.parser.Parser.with_capacity(norm.len() / 6 + 8)
-            let roots2: Vec<jolt.parser.NodeId> = []
-            let diags2: Vec<ReadDiag> = []
-            let nbytes = norm.view_of()
-            loop {
-                let step2 = try parser2.read_form(nbytes)
-                match step2 {
-                    .Ok(.Some(id)) => roots2.push(id)
-                    .Ok(.None) => break
-                    .Err(err2) => {
-                        diags2.push(diag_from_parse_error_bytes(ctx, nbytes, err2))
-                        break
-                    }
-                }
-            }
-            let tree2 = jolt.parser.SyntaxTree {
-                nodes: parser2.into_nodes()
-                roots: roots2
-            }
-            let forms2: Vec<jolt.vm.value.JVal> = []
-            let anon2 = AnonFnState.inactive()
-            for root in tree2.roots {
-                convert_node_into(mut heap, mut ctx, tree2, nbytes, root, mut anon2, mut diags2, mut forms2)
-            }
-            return ReadResult { forms: forms2, diags: diags2 }
-        }
-    }
-    let tree = jolt.parser.SyntaxTree {
-        nodes: parser.into_nodes()
-        roots
-    }
-    let forms: Vec<jolt.vm.value.JVal> = []
-    let anon = AnonFnState.inactive()
-    for root in tree.roots {
-        convert_node_into(mut heap, mut ctx, tree, bytes, root, mut anon, mut diags, mut forms)
-    }
-    ReadResult { forms, diags }
-}
-
-pub fn read_all_forms(
-    mut heap: jolt.vm.heap.Heap,
-    mut ctx: ReadContext,
-    source: str
-) -> ReadResult {
-    ctx.set_source(source)
-    let bytes: [u8] = source
-    read_all_forms_bytes(mut heap, mut ctx, bytes)
 }
 
 pub fn read_one_form(

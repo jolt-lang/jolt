@@ -2757,22 +2757,6 @@ pub fn load_ns_with_gc(
     res
 }
 
-pub fn load_ns_with(
-    mut loader: Loader,
-    mut vm: jolt.vm.eval.Vm,
-    ns_name: str,
-    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
-) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    load_ns_with_gc(mut loader, mut vm, ns_name) { mut vm2, is_gc, hid, hargs =>
-        if is_gc {
-            jolt.vm.fiber.safepoint_poll(mut vm2)
-            .Ok(jolt.vm.value.JVal.nil())
-        } else {
-            host_dispatch(mut vm2, hid, hargs)
-        }
-    }
-}
-
 pub fn load_ns_reload_with_gc(
     mut loader: Loader,
     mut vm: jolt.vm.eval.Vm,
@@ -2786,31 +2770,6 @@ pub fn load_ns_reload_with_gc(
         evict_unloaded_parsed(mut loader)
     }
     res
-}
-
-pub fn load_ns_reload_with(
-    mut loader: Loader,
-    mut vm: jolt.vm.eval.Vm,
-    ns_name: str,
-    reload_all: bool,
-    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
-) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    load_ns_reload_with_gc(mut loader, mut vm, ns_name, reload_all) { mut vm2, is_gc, hid, hargs =>
-        if is_gc {
-            jolt.vm.fiber.safepoint_poll(mut vm2)
-            .Ok(jolt.vm.value.JVal.nil())
-        } else {
-            host_dispatch(mut vm2, hid, hargs)
-        }
-    }
-}
-
-pub fn load_ns(
-    mut loader: Loader,
-    mut vm: jolt.vm.eval.Vm,
-    ns_name: str
-) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    load_ns_with(mut loader, mut vm, ns_name, jolt.comp.compiler.dispatch_compiler_host)
 }
 
 priv fn load_file_body(
@@ -2946,53 +2905,6 @@ pub fn load_file_with_gc(
     }
 }
 
-pub fn load_file_with(
-    mut loader: Loader,
-    mut vm: jolt.vm.eval.Vm,
-    path: str,
-    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    load_file_with_gc(mut loader, mut vm, path) { mut vm2, is_gc, hid, hargs =>
-        if is_gc {
-            jolt.vm.fiber.safepoint_poll(mut vm2)
-            .Ok(jolt.vm.value.JVal.nil())
-        } else {
-            host_dispatch(mut vm2, hid, hargs)
-        }
-    }
-}
-
-pub fn load_file(
-    mut loader: Loader,
-    mut vm: jolt.vm.eval.Vm,
-    path: str
-) -> Result<jolt.vm.value.JVal, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    load_file_with(mut loader, mut vm, path, jolt.comp.compiler.dispatch_compiler_host)
-}
-
-pub fn load_project_main_with(
-    mut loader: Loader,
-    mut vm: jolt.vm.eval.Vm,
-    project_dir: str,
-    aliases: [str],
-    entry_ns: str,
-    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
-) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let resolved_roots = jolt.comp.deps.resolve_source_roots(project_dir, aliases, .None)
-    loader.roots = move resolved_roots
-    load_ns_with(mut loader, mut vm, entry_ns, host_dispatch)
-}
-
-pub fn load_project_main(
-    mut loader: Loader,
-    mut vm: jolt.vm.eval.Vm,
-    project_dir: str,
-    aliases: [str],
-    entry_ns: str
-) -> Result<(), jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    load_project_main_with(mut loader, mut vm, project_dir, aliases, entry_ns, jolt.comp.compiler.dispatch_compiler_host)
-}
-
 pub fn requiring_resolve_with_gc(
     mut loader: Loader,
     mut vm: jolt.vm.eval.Vm,
@@ -3004,20 +2916,4 @@ pub fn requiring_resolve_with_gc(
     }
     load_ns_with_gc(mut loader, mut vm, ns_name, host_dispatch_gc)?
     .Ok(jolt.vm.var_ns.find_var(vm.env, ns_name, var_name))
-}
-
-pub fn requiring_resolve_with(
-    mut loader: Loader,
-    mut vm: jolt.vm.eval.Vm,
-    qualified_sym: str,
-    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
-) -> Result<Option<u32>, jolt.comp.compiler.CompileDiag> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    requiring_resolve_with_gc(mut loader, mut vm, qualified_sym) { mut vm2, is_gc, hid, hargs =>
-        if is_gc {
-            jolt.vm.fiber.safepoint_poll(mut vm2)
-            .Ok(jolt.vm.value.JVal.nil())
-        } else {
-            host_dispatch(mut vm2, hid, hargs)
-        }
-    }
 }

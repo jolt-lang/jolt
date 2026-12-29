@@ -91,6 +91,19 @@ priv fn val_to_str(heap: jolt.vm.heap.Heap, v: jolt.vm.value.JVal) -> str {
     ""
 }
 
+priv fn loader_test_host_gc(
+    mut vm: jolt.vm.eval.Vm,
+    is_gc: bool,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if is_gc {
+        jolt.vm.fiber.safepoint_poll(mut vm)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    loader_test_host(mut vm, host_fn_id, args)
+}
+
 priv fn loader_test_host(
     mut vm: jolt.vm.eval.Vm,
     host_fn_id: u32,
@@ -354,10 +367,11 @@ priv fn run_diamond_dag(base: str) -> Result<(), str> needs { std.sys.Fs, std.sy
     )
 
     let vm = make_loader_vm()
-    let loader = jolt.comp.loader.Loader.new([], jolt.comp.cache.CacheConfig.disabled())
-    match jolt.comp.loader.load_project_main_with(mut loader, mut vm, base, [], "app.main", loader_test_host) {
+    let roots = jolt.comp.deps.resolve_source_roots(base, [], .None)
+    let loader = jolt.comp.loader.Loader.new(roots, jolt.comp.cache.CacheConfig.disabled())
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.main", loader_test_host_gc) {
         .Ok(()) => ()
-        .Err(d) => return .Err("load_project_main_with failed: ${d.message}")
+        .Err(d) => return .Err("loading app.main failed: ${d.message}")
     }
     if atom_val_i64(vm, "app.boot", "boot-count") != .Some(1) {
         return .Err("expected boot-count == 1")
@@ -373,7 +387,7 @@ priv fn run_diamond_dag(base: str) -> Result<(), str> needs { std.sys.Fs, std.sy
     }
 
     // Re-requiring app.boot must be a no-op (never re-executes!).
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.boot", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.boot", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("second load_ns_with failed: ${d.message}")
     }
@@ -458,7 +472,7 @@ priv fn run_shared_macro_ns(base: str) -> Result<(), str> needs { std.sys.Fs, st
 
     let vm = make_loader_vm()
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("macro load failed: ${d.message}")
     }
@@ -517,7 +531,7 @@ priv fn run_parallel_and_earliest_error(base: str) -> Result<(), str> needs { st
     let l_par = jolt.comp.loader.Loader.new([ok_root.clone()], jolt.comp.cache.CacheConfig.disabled())
     l_par.parallel_enabled = true
     l_par.parallel_threshold = 8
-    match jolt.comp.loader.load_ns_with(mut l_par, mut vm_par, "p.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l_par, mut vm_par, "p.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("parallel load failed: ${d.message}")
     }
@@ -525,7 +539,7 @@ priv fn run_parallel_and_earliest_error(base: str) -> Result<(), str> needs { st
     let vm_seq = make_loader_vm()
     let l_seq = jolt.comp.loader.Loader.new([ok_root.clone()], jolt.comp.cache.CacheConfig.disabled())
     l_seq.parallel_enabled = false
-    match jolt.comp.loader.load_ns_with(mut l_seq, mut vm_seq, "p.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l_seq, mut vm_seq, "p.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("sequential load failed: ${d.message}")
     }
@@ -560,7 +574,7 @@ priv fn run_parallel_and_earliest_error(base: str) -> Result<(), str> needs { st
     let l_ea = jolt.comp.loader.Loader.new([err_a.clone()], jolt.comp.cache.CacheConfig.disabled())
     l_ea.parallel_enabled = true
     l_ea.parallel_threshold = 4
-    match jolt.comp.loader.load_ns_with(mut l_ea, mut vm_ea, "e.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l_ea, mut vm_ea, "e.main", loader_test_host_gc) {
         .Ok(()) => return .Err("expected parse error for M5 Case A")
         .Err(d) => {
             if !d.file.ends_with("n2.clj") {
@@ -590,7 +604,7 @@ priv fn run_parallel_and_earliest_error(base: str) -> Result<(), str> needs { st
     let l_eb = jolt.comp.loader.Loader.new([err_b.clone()], jolt.comp.cache.CacheConfig.disabled())
     l_eb.parallel_enabled = true
     l_eb.parallel_threshold = 4
-    match jolt.comp.loader.load_ns_with(mut l_eb, mut vm_eb, "d.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l_eb, mut vm_eb, "d.main", loader_test_host_gc) {
         .Ok(()) => return .Err("expected parse error for M5 Case B")
         .Err(d) => {
             if !d.file.ends_with("deep.clj") {
@@ -674,7 +688,7 @@ priv fn run_claim_and_retry(base: str) -> Result<(), str> needs { std.sys.Fs, st
     let vm = make_loader_vm()
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
 
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.cycle-a", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.cycle-a", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("cycle load failed: ${d.message}")
     }
@@ -692,14 +706,14 @@ priv fn run_claim_and_retry(base: str) -> Result<(), str> needs { std.sys.Fs, st
     }
 
     // Parse error releases claim to Unloaded; fixing file & retrying succeeds!
-    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.flaky-parse", loader_test_host).is_ok() {
+    if jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.flaky-parse", loader_test_host_gc).is_ok() {
         return .Err("expected app.flaky-parse to fail initially")
     }
     if loader.ns_state.lookup("app.flaky-parse") != .Some(.Unloaded) {
         return .Err("expected app.flaky-parse claim released to Unloaded")
     }
     write_file(pjoin(app, "flaky_parse.clj"), "(ns app.flaky-parse)\n(def fixed 123)\n")
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.flaky-parse", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.flaky-parse", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("retry app.flaky-parse failed: ${d.message}")
     }
@@ -708,14 +722,14 @@ priv fn run_claim_and_retry(base: str) -> Result<(), str> needs { std.sys.Fs, st
     }
 
     // Runtime throw releases claim to Unloaded; fixing file & retrying succeeds!
-    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.flaky-rt", loader_test_host).is_ok() {
+    if jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.flaky-rt", loader_test_host_gc).is_ok() {
         return .Err("expected app.flaky-rt to throw initially")
     }
     if loader.ns_state.lookup("app.flaky-rt") != .Some(.Unloaded) {
         return .Err("expected app.flaky-rt claim released to Unloaded")
     }
     write_file(pjoin(app, "flaky_rt.clj"), "(ns app.flaky-rt)\n(def ok 456)\n")
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.flaky-rt", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.flaky-rt", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("retry app.flaky-rt failed: ${d.message}")
     }
@@ -724,7 +738,7 @@ priv fn run_claim_and_retry(base: str) -> Result<(), str> needs { std.sys.Fs, st
     }
 
     // requiring-resolve enters claim protocol immediately (top-level form & API).
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.caller", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.caller", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("app.caller load failed: ${d.message}")
     }
@@ -737,7 +751,7 @@ priv fn run_claim_and_retry(base: str) -> Result<(), str> needs { std.sys.Fs, st
     if !rv.is_var() {
         return .Err("expected resolved-var to hold a Var")
     }
-    match jolt.comp.loader.requiring_resolve_with(mut loader, mut vm, "app.lazy/answer", loader_test_host) {
+    match jolt.comp.loader.requiring_resolve_with_gc(mut loader, mut vm, "app.lazy/answer", loader_test_host_gc) {
         .Ok(.Some(vid)) => if jolt.vm.ops.as_i64_exact(vm.heap, vm.env.vars[vid.to_u64()].root) != .Some(99) {
             return .Err("requiring_resolve_with returned wrong var root")
         }
@@ -826,7 +840,7 @@ priv fn run_directives_and_builtins(base: str) -> Result<(), str> needs { std.sy
     jolt.vm.var_ns.set_var_root(mut vm.env, cn_vid, jolt.vm.value.JVal.fixnum(1))
 
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.dir", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.dir", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("app.dir load failed: ${d.message}")
     }
@@ -861,7 +875,7 @@ priv fn run_directives_and_builtins(base: str) -> Result<(), str> needs { std.sy
     }
 
     // Verify load-file & in-ns directive.
-    match jolt.comp.loader.load_file_with(mut loader, mut vm, extra_path, loader_test_host) {
+    match jolt.comp.loader.load_file_with_gc(mut loader, mut vm, extra_path, loader_test_host_gc) {
         .Ok(_) => ()
         .Err(d) => return .Err("load_file_with failed: ${d.message}")
     }
@@ -873,7 +887,7 @@ priv fn run_directives_and_builtins(base: str) -> Result<(), str> needs { std.sy
     if atom_val_i64(vm, "app.lib", "counter") != .Some(1) {
         return .Err("expected counter == 1 before reload")
     }
-    match jolt.comp.loader.load_ns_reload_with(mut loader, mut vm, "app.lib", false, loader_test_host) {
+    match jolt.comp.loader.load_ns_reload_with_gc(mut loader, mut vm, "app.lib", false, loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("reload failed: ${d.message}")
     }
@@ -884,7 +898,7 @@ priv fn run_directives_and_builtins(base: str) -> Result<(), str> needs { std.sy
     // Verify in-ns inside load-string.
     let script = pjoin(base, "switch.clj")
     write_file(script, "(in-ns 'app.switched)\n(def z 88)\n")
-    let _ = jolt.comp.loader.load_file_with(mut loader, mut vm, script, loader_test_host)
+    let _ = jolt.comp.loader.load_file_with_gc(mut loader, mut vm, script, loader_test_host_gc)
     if var_i64(vm, "app.switched", "z") != .Some(88) {
         return .Err("expected app.switched/z == 88")
     }
@@ -965,7 +979,7 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
     // 1. Cold run populates JBC1 cache.
     let vm1 = make_loader_vm()
     let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "c.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "c.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("cold load failed: ${d.message}")
     }
@@ -985,7 +999,7 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
     // 2. Warm run in fresh VM + fresh Loader hits cache for ALL 4 namespaces!
     let vm2 = make_loader_vm()
     let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "c.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "c.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("warm load failed: ${d.message}")
     }
@@ -1030,7 +1044,7 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
     )
     let vm3 = make_loader_vm()
     let l3 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l3, mut vm3, "c.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l3, mut vm3, "c.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("post-boot-edit load failed: ${d.message}")
     }
@@ -1051,7 +1065,7 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
     )
     let vm4 = make_loader_vm()
     let l4 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l4, mut vm4, "c.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l4, mut vm4, "c.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("post-mac-edit load failed: ${d.message}")
     }
@@ -1075,7 +1089,7 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
 
     let vm5 = make_loader_vm()
     let l5 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l5, mut vm5, "c.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l5, mut vm5, "c.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("corrupt-cache fallback failed: ${d.message}")
     }
@@ -1089,7 +1103,7 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
     // Subsequent run hits healed cache (hits=4, misses=0).
     let vm6 = make_loader_vm()
     let l6 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l6, mut vm6, "c.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l6, mut vm6, "c.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("healed-cache load failed: ${d.message}")
     }
@@ -1105,7 +1119,7 @@ priv fn run_jbc1_cache(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys
     write_file(pjoin(app, "mac.clj"), original_macro)
     let vm7 = make_loader_vm()
     let l7 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l7, mut vm7, "c.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l7, mut vm7, "c.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("macro revert failed: ${d.message}")
     }
@@ -1195,6 +1209,19 @@ test "jolt_comp_loader_cache_config_env_and_key" {
 // Wave 2C-Fix Regression Tests (Codex Review #3: 14 findings)
 // ============================================================================
 
+priv fn reg_host_dispatch_gc(
+    mut vm: jolt.vm.eval.Vm,
+    is_gc: bool,
+    host_fn_id: u32,
+    args: [jolt.vm.value.JVal]
+) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal> {
+    if is_gc {
+        jolt.vm.fiber.safepoint_poll(mut vm)
+        return .Ok(jolt.vm.value.JVal.nil())
+    }
+    reg_host_dispatch(mut vm, host_fn_id, args)
+}
+
 priv fn reg_host_dispatch(
     mut vm: jolt.vm.eval.Vm,
     host_fn_id: u32,
@@ -1283,7 +1310,7 @@ priv fn run_reg_h06(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     jolt.vm.fiber.enqueue_ready(mut vm, q_slot)
 
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.h06", reg_host_dispatch) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.h06", reg_host_dispatch_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h06 load failed: ${d.message}")
     }
@@ -1333,7 +1360,7 @@ priv fn run_reg_h07(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     let vm = make_reg_vm()
     let before_roots = vm.heap.host_roots.len()
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
-    let res = match jolt.comp.loader.load_file_with(mut loader, mut vm, script, reg_host_dispatch) {
+    let res = match jolt.comp.loader.load_file_with_gc(mut loader, mut vm, script, reg_host_dispatch_gc) {
         .Ok(v) => v
         .Err(d) => return .Err("h07 load_file_with failed: ${d.message}")
     }
@@ -1567,7 +1594,7 @@ priv fn run_reg_h08(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
 
     let vm2 = make_loader_vm()
     let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.h08", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "app.h08", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h08 source fallback failed: ${d.message}")
     }
@@ -1753,7 +1780,7 @@ priv fn run_reg_h09(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     // Cold load.
     let vm1 = make_loader_vm()
     let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.consumer", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "app.consumer", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h09 cold failed: ${d.message}")
     }
@@ -1764,7 +1791,7 @@ priv fn run_reg_h09(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     // Warm load.
     let vm2 = make_loader_vm()
     let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.consumer", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "app.consumer", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h09 warm failed: ${d.message}")
     }
@@ -1776,7 +1803,7 @@ priv fn run_reg_h09(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     write_file(pjoin(app, "helper.clj"), "(ns app.helper (:require [app.leaf :as l]))\n(defn offset [] (+ l/base 5))\n")
     let vm3 = make_loader_vm()
     let l3 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l3, mut vm3, "app.consumer", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l3, mut vm3, "app.consumer", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h09 helper-edit failed: ${d.message}")
     }
@@ -1791,7 +1818,7 @@ priv fn run_reg_h09(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     write_file(pjoin(app, "leaf.clj"), "(ns app.leaf)\n(def base 10)\n")
     let vm4 = make_loader_vm()
     let l4 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l4, mut vm4, "app.consumer", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l4, mut vm4, "app.consumer", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h09 leaf-edit failed: ${d.message}")
     }
@@ -1839,15 +1866,15 @@ priv fn run_reg_h10(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     // VM1: register Alpha (tid 0), Beta (tid 1), then t.ext.
     let vm1 = make_loader_vm()
     let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "t.alpha", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "t.alpha", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h10 vm1 alpha failed: ${d.message}")
     }
-    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "t.beta", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "t.beta", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h10 vm1 beta failed: ${d.message}")
     }
-    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "t.ext", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "t.ext", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h10 vm1 ext failed: ${d.message}")
     }
@@ -1858,16 +1885,16 @@ priv fn run_reg_h10(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     // VM2: reverse type registration order (Beta tid 0, Alpha tid 1), then t.ext.
     let vm2 = make_loader_vm()
     let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "t.beta", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "t.beta", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h10 vm2 beta failed: ${d.message}")
     }
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "t.alpha", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "t.alpha", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h10 vm2 alpha failed: ${d.message}")
     }
     let hits_before = l2.stats.cache_hits
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "t.ext", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "t.ext", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h10 vm2 ext failed: ${d.message}")
     }
@@ -1909,7 +1936,7 @@ priv fn run_reg_m03(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
 
     let vm1 = make_loader_vm()
     let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.myns", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "app.myns", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m03 cold failed: ${d.message}")
     }
@@ -1919,7 +1946,7 @@ priv fn run_reg_m03(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
 
     let vm2 = make_loader_vm()
     let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.myns", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "app.myns", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m03 warm failed: ${d.message}")
     }
@@ -1957,21 +1984,21 @@ priv fn run_reg_m05(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
 
     let vm = make_loader_vm()
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.lib", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.lib", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m05 initial load failed: ${d.message}")
     }
     if atom_val_i64(vm, "app.dep", "dep-cnt") != .Some(1) || atom_val_i64(vm, "app.lib", "lib-cnt") != .Some(1) {
         return .Err("m05 expected initial counts 1/1")
     }
-    match jolt.comp.loader.load_file_with(mut loader, mut vm, s1, loader_test_host) {
+    match jolt.comp.loader.load_file_with_gc(mut loader, mut vm, s1, loader_test_host_gc) {
         .Ok(_) => ()
         .Err(d) => return .Err("m05 :reload failed: ${d.message}")
     }
     if atom_val_i64(vm, "app.dep", "dep-cnt") != .Some(1) || atom_val_i64(vm, "app.lib", "lib-cnt") != .Some(2) {
         return .Err("m05 after :reload expected dep=1 lib=2")
     }
-    match jolt.comp.loader.load_file_with(mut loader, mut vm, s2, loader_test_host) {
+    match jolt.comp.loader.load_file_with_gc(mut loader, mut vm, s2, loader_test_host_gc) {
         .Ok(_) => ()
         .Err(d) => return .Err("m05 :reload-all failed: ${d.message}")
     }
@@ -2003,7 +2030,7 @@ priv fn run_reg_m06(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
 
     let vm = make_loader_vm()
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
-    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.main", loader_test_host).is_ok() {
+    if jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.main", loader_test_host_gc).is_ok() {
         return .Err("m06 expected initial failure")
     }
     if loader.parsed.contains("app.b") {
@@ -2011,7 +2038,7 @@ priv fn run_reg_m06(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     }
     write_file(pjoin(app, "a.clj"), "(ns app.a)\n(def x 10)\n")
     write_file(pjoin(app, "b.clj"), "(ns app.b)\n(def y 20)\n")
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m06 retry failed: ${d.message}")
     }
@@ -2023,7 +2050,7 @@ priv fn run_reg_m06(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     write_file(pjoin(app, "s.clj"), "(ns app.s)\n(def broken (+\n")
     let script = pjoin(base, "bad_script.clj")
     write_file(script, "(require 'app.s)\n")
-    if jolt.comp.loader.load_file_with(mut loader, mut vm, script, loader_test_host).is_ok() {
+    if jolt.comp.loader.load_file_with_gc(mut loader, mut vm, script, loader_test_host_gc).is_ok() {
         return .Err("m06 expected load_file_with failure")
     }
     if loader.parsed.contains("app.s") {
@@ -2057,7 +2084,7 @@ priv fn run_reg_m07(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
 
     let vm_seed = make_loader_vm()
     let l_seed = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l_seed, mut vm_seed, "app.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l_seed, mut vm_seed, "app.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m07 seed failed: ${d.message}")
     }
@@ -2068,14 +2095,14 @@ priv fn run_reg_m07(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
 
     let vm_cold = make_loader_vm()
     let l_cold = jolt.comp.loader.Loader.new([src.clone()], jolt.comp.cache.CacheConfig.disabled())
-    let cold_diag = match jolt.comp.loader.load_ns_with(mut l_cold, mut vm_cold, "app.main", loader_test_host) {
+    let cold_diag = match jolt.comp.loader.load_ns_with_gc(mut l_cold, mut vm_cold, "app.main", loader_test_host_gc) {
         .Ok(()) => return .Err("m07 cold load unexpectedly succeeded")
         .Err(d) => move d
     }
 
     let vm_warm = make_loader_vm()
     let l_warm = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    let warm_diag = match jolt.comp.loader.load_ns_with(mut l_warm, mut vm_warm, "app.main", loader_test_host) {
+    let warm_diag = match jolt.comp.loader.load_ns_with_gc(mut l_warm, mut vm_warm, "app.main", loader_test_host_gc) {
         .Ok(()) => return .Err("m07 warm load unexpectedly succeeded")
         .Err(d) => move d
     }
@@ -2511,13 +2538,13 @@ priv fn run_reg_m11(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     def_core_val(mut vm, "first", jolt.vm.value.JVal.fixnum(111))
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
 
-    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl", loader_test_host).is_ok() {
+    if jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl", loader_test_host_gc).is_ok() {
         return .Err("m11 expected bare excluded 'first' to fail resolution")
     }
-    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-int", loader_test_host).is_ok() {
+    if jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-int", loader_test_host_gc).is_ok() {
         return .Err("m11 expected excluded intrinsic 'inc' to fail resolution")
     }
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-sq", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-sq", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m11 excl-sq failed: ${d.message}")
     }
@@ -2527,14 +2554,14 @@ priv fn run_reg_m11(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     if val_to_str(vm.heap, sv) != "app.excl-sq/first" {
         return .Err("m11 syntax-quote resolved excluded 'first' to '${val_to_str(vm.heap, sv)}'")
     }
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-qual", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-qual", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m11 excl-qual failed: ${d.message}")
     }
     if var_i64(vm, "app.excl-qual", "x") != .Some(111) {
         return .Err("m11 qualified clojure.core/first failed")
     }
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-alt", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-alt", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m11 excl-alt failed: ${d.message}")
     }
@@ -2606,7 +2633,7 @@ priv fn run_reg_l04(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Cl
     let vm = make_loader_vm()
     let loader = jolt.comp.loader.Loader.new([src.clone()], jolt.comp.cache.CacheConfig.at(blocker))
     loader.verbose = true
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.l04", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.l04", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("l04 load failed: ${d.message}")
     }
@@ -2648,7 +2675,7 @@ priv fn run_phase4a_loader_ns_reuse_sq(base: str) -> Result<(), str> needs { std
 
     let vm1 = make_loader_vm()
     let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "app.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("phase4a cold load failed: ${d.message}")
     }
@@ -2664,7 +2691,7 @@ priv fn run_phase4a_loader_ns_reuse_sq(base: str) -> Result<(), str> needs { std
 
     let vm2 = make_loader_vm()
     let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.main", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "app.main", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("phase4a warm load failed: ${d.message}")
     }
@@ -2709,7 +2736,7 @@ priv fn run_reg_h09a(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     // Cold load.
     let vm1 = make_loader_vm()
     let l1 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.consumer", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "app.consumer", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h09a cold failed: ${d.message}")
     }
@@ -2720,7 +2747,7 @@ priv fn run_reg_h09a(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     // Warm load with no edits: helper and consumer hit cache, macros is uncached due to standalone require.
     let vm2 = make_loader_vm()
     let l2 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.consumer", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "app.consumer", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h09a warm failed: ${d.message}")
     }
@@ -2735,7 +2762,7 @@ priv fn run_reg_h09a(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     write_file(pjoin(app, "helper.clj"), "(ns app.helper)\n(defn offset [] 5)\n")
     let vm3 = make_loader_vm()
     let l3 = jolt.comp.loader.Loader.new([src.clone()], cfg)
-    match jolt.comp.loader.load_ns_with(mut l3, mut vm3, "app.consumer", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l3, mut vm3, "app.consumer", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("h09a edit failed: ${d.message}")
     }
@@ -2792,11 +2819,11 @@ priv fn run_reg_m03a(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
 
     let vm = make_loader_vm()
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.caller1", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.caller1", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m03a caller1 failed: ${d.message}")
     }
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.caller2", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.caller2", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m03a caller2 failed: ${d.message}")
     }
@@ -2875,14 +2902,14 @@ priv fn run_reg_m05a(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
 
     let vm = make_loader_vm()
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.lib", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.lib", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m05a initial load failed: ${d.message}")
     }
     if atom_val_i64(vm, "app.dep", "dep-cnt") != .Some(1) || atom_val_i64(vm, "app.lib", "lib-cnt") != .Some(1) {
         return .Err("m05a expected initial counts 1/1")
     }
-    match jolt.comp.loader.load_file_with(mut loader, mut vm, both, loader_test_host) {
+    match jolt.comp.loader.load_file_with_gc(mut loader, mut vm, both, loader_test_host_gc) {
         .Ok(_) => ()
         .Err(d) => return .Err("m05a both.clj failed: ${d.message}")
     }
@@ -2895,11 +2922,11 @@ priv fn run_reg_m05a(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     write_file(pjoin(app, "cycb.clj"), "(ns app.cycb (:require [app.cyca]))\n(defonce cnt (atom 0))\n(swap! cnt inc)\n")
     let cyc_f = pjoin(base, "cyc.clj")
     write_file(cyc_f, "(require 'app.cyca :reload-all)\n")
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.cyca", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.cyca", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m05a cycle initial load failed: ${d.message}")
     }
-    match jolt.comp.loader.load_file_with(mut loader, mut vm, cyc_f, loader_test_host) {
+    match jolt.comp.loader.load_file_with_gc(mut loader, mut vm, cyc_f, loader_test_host_gc) {
         .Ok(_) => ()
         .Err(d) => return .Err("m05a cycle reload-all failed: ${d.message}")
     }
@@ -2913,18 +2940,18 @@ priv fn run_reg_m05a(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     write_file(pjoin(app, "dm2.clj"), "(ns app.dm2 (:require [app.dleaf]))\n(defonce cnt (atom 0))\n(swap! cnt inc)\n")
     let dm_f = pjoin(base, "dm.clj")
     write_file(dm_f, "(require '[app.dm1] '[app.dm2] :reload-all)\n")
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.dm1", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.dm1", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m05a dm1 initial load failed: ${d.message}")
     }
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.dm2", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.dm2", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m05a dm2 initial load failed: ${d.message}")
     }
     if atom_val_i64(vm, "app.dleaf", "cnt") != .Some(1) {
         return .Err("m05a diamond initial dleaf expected 1")
     }
-    match jolt.comp.loader.load_file_with(mut loader, mut vm, dm_f, loader_test_host) {
+    match jolt.comp.loader.load_file_with_gc(mut loader, mut vm, dm_f, loader_test_host_gc) {
         .Ok(_) => ()
         .Err(d) => return .Err("m05a diamond reload-all failed: ${d.message}")
     }
@@ -3041,33 +3068,33 @@ priv fn run_reg_m11a(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     }
     let loader = jolt.comp.loader.Loader.new([base.clone()], jolt.comp.cache.CacheConfig.disabled())
 
-    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-when", loader_test_host).is_ok() {
+    if jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-when", loader_test_host_gc).is_ok() {
         return .Err("m11a excluded bare 'when' expanded unexpectedly")
     }
-    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-and", loader_test_host).is_ok() {
+    if jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-and", loader_test_host_gc).is_ok() {
         return .Err("m11a excluded bare 'and' expanded unexpectedly")
     }
-    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-or", loader_test_host).is_ok() {
+    if jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-or", loader_test_host_gc).is_ok() {
         return .Err("m11a excluded bare 'or' expanded unexpectedly")
     }
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-mac-qual", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-mac-qual", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m11a qualified clojure.core/when failed: ${d.message}")
     }
     if var_i64(vm, "app.excl-mac-qual", "x") != .Some(42) {
         return .Err("m11a qualified clojure.core/when expected 42")
     }
-    if jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-cmac", loader_test_host).is_ok() {
+    if jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-cmac", loader_test_host_gc).is_ok() {
         return .Err("m11a excluded bare core defmacro expanded unexpectedly")
     }
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-cmac-qual", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-cmac-qual", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m11a qualified clojure.core/core-plus1 failed: ${d.message}")
     }
     if var_i64(vm, "app.excl-cmac-qual", "x") != .Some(6) {
         return .Err("m11a qualified core-plus1 expected 6")
     }
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.excl-alt", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.excl-alt", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m11a referred app.alt/when failed: ${d.message}")
     }
@@ -3076,7 +3103,7 @@ priv fn run_reg_m11a(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     }
 
     // Reload refresh clears stale exclusions when removed from ns form.
-    match jolt.comp.loader.load_ns_with(mut loader, mut vm, "app.reload-excl", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut loader, mut vm, "app.reload-excl", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m11a initial reload-excl failed: ${d.message}")
     }
@@ -3090,7 +3117,7 @@ priv fn run_reg_m11a(base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
         return .Err("m11a bare 'when' expanded before reload removed exclusion")
     }
     write_file(reload_path, "(ns app.reload-excl)\n(def y (when true 99))\n(def z first)\n")
-    match jolt.comp.loader.load_ns_reload_with(mut loader, mut vm, "app.reload-excl", false, loader_test_host) {
+    match jolt.comp.loader.load_ns_reload_with_gc(mut loader, mut vm, "app.reload-excl", false, loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m11a reload-excl reload failed: ${d.message}")
     }
@@ -3138,7 +3165,7 @@ priv fn run_reg4_m02(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     let ccfg = jolt.comp.cache.CacheConfig.at(cache_dir)
     let vm1 = make_loader_vm()
     let l1 = jolt.comp.loader.Loader.new([src.clone()], ccfg)
-    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.use", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "app.use", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m02 cold load failed: ${d.message}")
     }
@@ -3150,7 +3177,7 @@ priv fn run_reg4_m02(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     write_file(helper_b, "(ns app.helper-b)\n(defn val [] 20)\n")
     let vm2 = make_loader_vm()
     let l2 = jolt.comp.loader.Loader.new([src], jolt.comp.cache.CacheConfig.at(cache_dir))
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.use", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "app.use", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m02 warm load failed: ${d.message}")
     }
@@ -3186,7 +3213,7 @@ priv fn run_reg4_m03(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     // Cold load to populate cache for app.parent.
     let vm1 = make_loader_vm()
     let l1 = jolt.comp.loader.Loader.new([src.clone()], jolt.comp.cache.CacheConfig.at(cache_dir))
-    match jolt.comp.loader.load_ns_with(mut l1, mut vm1, "app.parent", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l1, mut vm1, "app.parent", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m03 cold load failed: ${d.message}")
     }
@@ -3198,7 +3225,7 @@ priv fn run_reg4_m03(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     write_file(pjoin(app, "mac.clj"), "(ns app.mac (:require [app.counter :as c]))\n(swap! c/hits inc)\n(defmacro tag [] 2)\n")
     let vm2 = make_loader_vm()
     let l2 = jolt.comp.loader.Loader.new([src], jolt.comp.cache.CacheConfig.at(cache_dir))
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.mac", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "app.mac", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m03 preload app.mac failed: ${d.message}")
     }
@@ -3206,7 +3233,7 @@ priv fn run_reg4_m03(root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.C
     if before != 1 {
         return .Err("m03 expected hits=1 before parent load, got $before")
     }
-    match jolt.comp.loader.load_ns_with(mut l2, mut vm2, "app.parent", loader_test_host) {
+    match jolt.comp.loader.load_ns_with_gc(mut l2, mut vm2, "app.parent", loader_test_host_gc) {
         .Ok(()) => ()
         .Err(d) => return .Err("m03 parent fallback load failed: ${d.message}")
     }

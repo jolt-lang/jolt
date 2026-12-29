@@ -1,0 +1,88 @@
+namespace jolt.comp.compiler
+
+// Compile and evaluate isolated forms without a loader or a CLI runtime.
+
+pub fn compile_form_to_proto(
+    mut vm: jolt.vm.eval.Vm,
+    ns_name: str,
+    form: jolt.vm.value.JVal,
+    fn_name: str
+) -> Result<u32, CompileDiag> {
+    compile_proto_inner(mut vm, ns_name, form, fn_name, "", false, dispatch_compiler_host)
+}
+
+pub fn eval_source_with(
+    mut vm: jolt.vm.eval.Vm,
+    ns_name: str,
+    source: str,
+    file: str,
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>
+) -> Result<jolt.vm.value.JVal, CompileDiag> {
+    ensure_compiler_runtime(mut vm)
+    let bytes: [u8] = source
+    eval_source_bytes(mut vm, ns_name, bytes, file, host_dispatch, true)
+}
+
+priv fn eval_source_bytes(
+    mut vm: jolt.vm.eval.Vm,
+    ns_name: str,
+    bytes: [u8],
+    file: str,
+    host_dispatch: (mut jolt.vm.eval.Vm, u32, [jolt.vm.value.JVal]) -> Result<jolt.vm.value.JVal, jolt.vm.value.JVal>,
+    allow_digit_seps: bool
+) -> Result<jolt.vm.value.JVal, CompileDiag> {
+    let tree = match try jolt.parser.parse_bytes(bytes) {
+        .Ok(t) => move t
+        .Err(err) => {
+            if allow_digit_seps && err.kind is .InvalidNumber {
+                if jolt.comp.form.normalize_source_digit_seps(bytes) is .Some(norm) {
+                    return eval_source_bytes(mut vm, ns_name, norm.view_of(), file, host_dispatch, false)
+                }
+            }
+            let dctx = jolt.comp.form.ReadContext.for_file(ns_name, file)
+            dctx.set_source_bytes(bytes)
+            let d = jolt.comp.form.diag_from_parse_error_bytes(dctx, bytes, err)
+            return .Err(mk_diag(d.message, d.file, d.line, d.col))
+        }
+    }
+    let cur_ns = ns_name.clone()
+    let last_val = jolt.vm.value.JVal.nil()
+    let has_sq = jolt.comp.form.tree_has_syntax_quote(tree)
+    for root_id in tree.roots {
+        let rctx = read_ctx_for_forms(vm.env, cur_ns, file, has_sq)
+        rctx.set_source_bytes(bytes)
+        let rr = jolt.comp.form.convert_root(mut vm.heap, mut rctx, tree, root_id, bytes)
+        if !rr.diags.is_empty() {
+            let d = rr.diags[0]
+            return .Err(mk_diag(d.message, d.file, d.line, d.col))
+        }
+        if rr.forms.is_empty() {
+            continue
+        }
+        let form = rr.forms[0]
+        // Track (ns foo ...) / (in-ns 'foo) namespace switches for subsequent forms.
+        if jolt.comp.form.is_list(vm.heap, form) {
+            let items = jolt.comp.form.seq_items(vm.heap, form)
+            if items.len() >= 2 && is_bare_sym(vm.heap, items[0], "ns") {
+                if jolt.comp.form.symbol_parts(vm.heap, items[1]) is .Some((sn, nm)) {
+                    cur_ns = if sn is .Some(s) { "$s/$nm" } else { nm.clone() }
+                }
+            } else if items.len() == 2 && jolt.comp.form.is_core_or_bare_sym(vm.heap, items[0], "in-ns") {
+                if jolt.comp.form.is_list(vm.heap, items[1]) {
+                    let qitems = jolt.comp.form.seq_items(vm.heap, items[1])
+                    if qitems.len() == 2 && is_bare_sym(vm.heap, qitems[0], "quote") {
+                        if jolt.comp.form.symbol_parts(vm.heap, qitems[1]) is .Some((sn, nm)) {
+                            cur_ns = if sn is .Some(s) { "$s/$nm" } else { nm.clone() }
+                        }
+                    }
+                }
+            }
+        }
+        let form_roots = jolt.vm.heap.root_mark(vm.heap)
+        jolt.vm.heap.push_root(mut vm.heap, form)
+        let ev_res = eval_form_inner(mut vm, cur_ns, form, file, host_dispatch)
+        jolt.vm.heap.pop_roots(mut vm.heap, form_roots)
+        last_val = ev_res?
+    }
+    .Ok(last_val)
+}
