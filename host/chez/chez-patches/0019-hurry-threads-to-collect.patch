@@ -47,7 +47,7 @@ index b9c54f9..a393000 100644
      Sforeign_symbol("(cs)convert_native_threads", (void *)S_convert_native_threads);
      Sforeign_symbol("(cs)check_heap_enabledp", (void *)s_check_heap_enabledp);
 diff --git a/c/thread.c b/c/thread.c
-index b20b993..c5ce595 100644
+index b20b993..280ec4a 100644
 --- a/c/thread.c
 +++ b/c/thread.c
 @@ -150,6 +150,8 @@ ptr S_create_thread_object(const char *who, ptr p_tc) {
@@ -59,7 +59,7 @@ index b20b993..c5ce595 100644
    DISABLECOUNT(tc) = Sfixnum(0);
    SIGNALINTERRUPTPENDING(tc) = Sfalse;
    SIGNALINTERRUPTQUEUE(tc) = S_allocate_scheme_signal_queue();
-@@ -341,6 +343,123 @@ iptr S_convert_native_threads(void) {
+@@ -341,6 +343,125 @@ iptr S_convert_native_threads(void) {
    return n;
  }
  
@@ -120,16 +120,18 @@ index b20b993..c5ce595 100644
 +   TRAP every default_timer_ticks calls.
 +
 +   Only a thread currently inside C ($save-scheme-state sets HURRYINC(tc) = tc,
-+   $restore-scheme-state clears it to %sfp) with a live trap countdown in
-+   (1, default_timer_ticks] may be shortened. A thread running pure Scheme
-+   reaches its trap check on its own in <= default_timer_ticks calls; hurrying
-+   it while running Scheme races non-atomic memory decrements of TRAP on x86_64
-+   (losing the hurry while leaving credit) and reads stale TRAP slots on
-+   register-trap backends like arm64 (which also park TRAP at %tc on return
-+   from C). The shortened ticks are published in HURRYTICKS (negative while the
-+   CAS is decided, then the credit) and reconciled only on the target thread
-+   inside $event, set-timer, and disable-interrupts, before timer-ticks is read
-+   or replaced. TIMERTICKS is never written from another thread. */
++   $restore-scheme-state clears it to %sfp before restoring %trap) with a live
++   trap countdown in (1, default_timer_ticks] may be shortened. A thread running
++   pure Scheme reaches its trap check on its own in <= default_timer_ticks calls;
++   hurrying it while running Scheme races non-atomic memory decrements of TRAP on
++   x86_64 (losing the hurry while leaving credit) and reads stale TRAP slots on
++   register-trap backends like arm64. TRAP(tc) itself is never clobbered on
++   restore, since foreign-callable returns to an enclosing C call that still
++   reloads %trap from TRAP(tc). The shortened ticks are published in HURRYTICKS
++   (negative while the CAS is decided, then the credit) and reconciled only on
++   the target thread inside $event, set-timer, and disable-interrupts, before
++   timer-ticks is read or replaced. TIMERTICKS is never written from another
++   thread. */
 +static void hurry_threads(ptr tc) {
 +  ptr ls;
 +  for (ls = S_threads; ls != Snil; ls = Scdr(ls)) {
@@ -183,7 +185,7 @@ index b20b993..c5ce595 100644
  /* S_do_gc counts collections. S_fire_collector counts collect requests, and
     a collect waiter records the request it converted native threads for
     (S_condition_wait): the request and not the collection, since a
-@@ -749,9 +868,11 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
+@@ -749,9 +870,11 @@ IBOOL S_condition_wait(s_thread_cond_t *c, scheme_mutex_t *m, ptr t) {
       wait for a thread that is not coming (see Sdeactivate_thread). Once per
       request is enough: a thread that enters C after this walk sees the
       request already pending and deactivates itself, so the other waiters
@@ -212,7 +214,7 @@ index 957ba1c..93eb9bc 100644
  (define tc-field-list
    (let f ([ls (oblist)] [params '()])
 diff --git a/s/cpnanopass.ss b/s/cpnanopass.ss
-index 3fc6667..815b902 100644
+index 3fc6667..a504e46 100644
 --- a/s/cpnanopass.ss
 +++ b/s/cpnanopass.ss
 @@ -592,6 +592,13 @@
@@ -229,7 +231,7 @@ index 3fc6667..815b902 100644
        (define-syntax $save-scheme-state
          (lambda (x)
            (syntax-case x ()
-@@ -608,7 +615,10 @@
+@@ -608,16 +615,23 @@
                                  (if (save? reg)
                                      `(seq (set! ,(get-tcslot k reg) ,reg) ,body)
                                      body))
@@ -241,24 +243,18 @@ index 3fc6667..815b902 100644
        (define-syntax $restore-scheme-state
          (lambda (x)
            (syntax-case x ()
-@@ -617,7 +627,19 @@
-                #'(let ([regs-to-restore (build-reg-list orig-x (base-in %sfp %ap %trap %eap %esp) in out)])
+             [(_ k orig-x save? in out)
+              (with-implicit (k quasiquote)
+-               #'(let ([regs-to-restore (build-reg-list orig-x (base-in %sfp %ap %trap %eap %esp) in out)])
++               #'(let ([regs-to-restore (build-reg-list orig-x (base-in %ap %trap %eap %esp %sfp) in out)])
                     (fold-left (lambda (body reg)
                                  (if (save? reg)
 -                                    `(seq (set! ,reg ,(get-tcslot k reg)) ,body)
-+                                    (cond
-+                                      [(meta-cond
-+                                         [(real-register? '%trap) (eq? reg %trap)]
-+                                         [else #f])
-+                                       `(seq (set! ,reg ,(get-tcslot k reg))
-+                                             (seq (set! ,(get-tcslot k reg) ,%tc)
-+                                                  ,body))]
-+                                      [(eq? reg %sfp)
-+                                       `(seq (set! ,reg ,(get-tcslot k reg))
-+                                             (seq (set! ,(get-tcdisp k (constant tc-hurry-in-c-disp)) ,%sfp)
-+                                                  ,body))]
-+                                      [else
-+                                       `(seq (set! ,reg ,(get-tcslot k reg)) ,body)])
++                                    (if (eq? reg %sfp)
++                                        `(seq (set! ,reg ,(get-tcslot k reg))
++                                              (seq (set! ,(get-tcdisp k (constant tc-hurry-in-c-disp)) ,%sfp)
++                                                   ,body))
++                                        `(seq (set! ,reg ,(get-tcslot k reg)) ,body))
                                      body))
                       `(nop) regs-to-restore)))])))
        (define-syntax save-scheme-state
