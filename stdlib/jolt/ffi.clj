@@ -1562,8 +1562,8 @@
 
       (read-bytes p n)             ; n octets -> a String
 
-  The decode is UTF-8, falling back to latin1 for a sequence that is not valid
-  UTF-8, so any n octets answer a string rather than raising. That fallback is
+  The decode is UTF-8, with U+FFFD for a sequence that is not valid UTF-8, so
+  any n octets answer a string rather than raising. That substitution is
   LOSSY for data that is not text. When the bytes are data, read-array answers a
   byte-array and decodes nothing.
 

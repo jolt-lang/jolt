@@ -127,7 +127,9 @@
   (let [invalid (byte-array [-128 -61 40 0 -1])]
     (ffi/write-array buf invalid)
     (check-eq "invalid UTF-8 survives the byte-array path"
-              (seq (ffi/read-array buf 5)) (seq invalid)))
+              (seq (ffi/read-array buf 5)) (seq invalid))
+    (check-eq "read-bytes answers U+FFFD for what is not UTF-8"
+              (ffi/read-bytes buf 5) "\uFFFD\uFFFD(\u0000\uFFFD"))
 
   (ffi/free buf))
 

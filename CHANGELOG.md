@@ -88,6 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PersistentArrayMap/createWithCheck` 7 on a 40-key map.
 - `jolt script` reads a deftype's fields and calls protocol methods through the same
   site caches as `jolt run`. Parsers run 18 to 30% faster there.
+- `jolt.ffi/read-bytes` reads a short string about twice as fast: 9 bytes take 35
+  ns instead of 72. Its docstring now says that bytes which aren't valid UTF-8
+  come back as U+FFFD, as they always have, where it promised latin1.
 - Loading a namespace that is not in the AOT cache is faster: malli by 8%,
   instaparse by 2%. Code compiled as it loads takes one inlining pass rather than
   two, which made no difference to how fast it runs

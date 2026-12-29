@@ -873,12 +873,13 @@
 ;; order of magnitude more than the same loop over a bytevector — so a 64K
 ;; socket read used to spend ~2ms in the copy alone.
 
-;; read n bytes at ptr as a string (UTF-8, falling back to latin1 for invalid
-;; sequences) — for a socket recv buffer and similar fixed-length reads.
+;; read n bytes at ptr as a UTF-8 string — for a socket recv buffer and similar
+;; fixed-length reads. utf8->string answers U+FFFD for what is not UTF-8 and never
+;; raises, so it needs no guard, which cost more than decoding a short string.
 (define (ffi-read-bytes ptr n)
   (let* ((n (jnum->exact n)) (p (jnum->exact ptr)) (bv (make-bytevector n)))
     (sa-foreign-bytes-ref! p bv n)
-    (guard (e (#t (list->string (map integer->char (bytevector->u8-list bv))))) (utf8->string bv))))
+    (utf8->string bv)))
 ;; write a string's UTF-8 bytes into ptr (no NUL terminator); return the count.
 (define (ffi-write-bytes ptr s)
   (let* ((bv (string->utf8 (ffi-str-arg "write-bytes value" s))) (n (bytevector-length bv)) (p (jnum->exact ptr)))
