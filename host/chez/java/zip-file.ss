@@ -466,8 +466,10 @@
 ;; entry's CRC-32 as ZipInputStream checks an entry it finishes: a damaged jar on
 ;; the roots is refused where it is read, not loaded as whatever came out.
 (define (zipdir-entry-bytes d ent)
-  (let* ((raw (zipdir-raw-bytes d ent))
-         (out (cond
+  (zdirent-inflate ent (zipdir-raw-bytes d ent)))
+;; ENT's bytes from RAW, its compressed ones.
+(define (zdirent-inflate ent raw)
+  (let* ((out (cond
                 ((= (zdirent-method ent) zip-stored)
                  (unless (= (bytevector-length raw) (zdirent-size ent))
                    (zip-zerror (string-append "invalid entry size (expected "

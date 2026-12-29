@@ -53,7 +53,7 @@
   (list->cseq (list (make-nio-path-on fs "/"))))
 (define (embedded-file-system-matcher fs spec)
   (embedded-file-system-ensure-open fs)
-  (npath-make-matcher-on #f (npath-string-of spec)))
+  (npath-make-matcher-on #f spec))
 
 ;; ---- paths and what they name ---------------------------------------------------
 ;; A path's key is its normalized absolute spelling; the resource it names drops
@@ -174,23 +174,9 @@
           (fold-left (lambda (m name) (jolt-assoc m name (embedded-nio-attribute! path name)))
                      empty-pmap names)))))
 
-;; A directory stream's children, through its filter: a glob string, a
-;; DirectoryStream.Filter, or none. Shared with zipfs.ss.
-(define (nio-filter-children arg paths)
-  (cond
-    ((string? arg)
-     (let ((rx (jolt-re-pattern (npath-glob->regex-for #f arg))))
-       (filter (lambda (child)
-                 (jolt-truthy?
-                  (jolt-re-matches rx (npath-string-of (npath-file-name-on (nio-path-filesystem child)
-                                                                         (nio-path-str child))))))
-               paths)))
-    ((and arg (reify-method-ref arg "accept"))
-     => (lambda (m) (filter (lambda (child) (jolt-truthy? (jolt-invoke m arg child))) paths)))
-    (else paths)))
 (define (embedded-nio-directory-stream path . filter-arg)
-  (make-dir-stream (nio-filter-children (and (pair? filter-arg) (car filter-arg))
-                                        (embedded-nio-children path))))
+  (let ((keep? (nio-child-filter #f filter-arg)))
+    (make-dir-stream (filter keep? (embedded-nio-children path)))))
 
 ;; Files.walkFileTree over a filesystem that answers KIND-OF (directory, file,
 ;; or a NoSuchFileException), CHILDREN-OF and ATTRS-OF. Shared with zipfs.ss.
@@ -201,7 +187,12 @@
     (call/cc
      (lambda (stop)
        (define (walk path depth)
-         (if (and (eq? (kind-of path) 'directory) (< depth md))
+         (let ((kind (nio-or-io-exception (lambda () (kind-of path)))))
+           (cond
+            ((not (symbol? kind))               ; the start names nothing
+             (let ((result (nio-call-visitor visitor "visitFileFailed" path kind)))
+               (if (eq? result 'terminate) (stop #t) result)))
+            ((and (eq? kind 'directory) (< depth md))
              (let ((result (nio-call-visitor visitor "preVisitDirectory" path (attrs-of path))))
                (cond
                  ((eq? result 'terminate) (stop #t))
@@ -214,9 +205,10 @@
                         (unless (eq? child-result 'skip-siblings)
                           (loop (cdr children))))))
                   (let ((post (nio-call-visitor visitor "postVisitDirectory" path jolt-nil)))
-                    (if (eq? post 'terminate) (stop #t) 'continue)))))
+                    (if (eq? post 'terminate) (stop #t) 'continue))))))
+            (else
              (let ((result (nio-call-visitor visitor "visitFile" path (attrs-of path))))
-               (if (eq? result 'terminate) (stop #t) result))))
+               (if (eq? result 'terminate) (stop #t) result))))))
        (walk start 0)))
     start))
 (define (embedded-nio-walk start . args)
