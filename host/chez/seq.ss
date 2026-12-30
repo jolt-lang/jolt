@@ -281,17 +281,9 @@
 ;; a count no fixnum reaches (+inf.0, a bigint, 1e30) — the countdown never ends
 ;; there, so a take takes everything. A Float, a BigDecimal or an AtomicLong counts
 ;; by its value; a count that is not a number is jolt-need-num's cast failure.
-;; BigDecimal is outside Chez's tower; bigdec.ss installs its exact-rational
-;; conversion here (a no-op until then) so count semantics stay exact.
-(define jolt-num-exact-count (lambda (x) x))
 (define (take-drop-count n)
   (cond ((fixnum? n) (if (fx<=? n 0) 0 n))
-        ((jolt-num-slow? n)
-         (let* ((v (jolt-num-operand n)) (e (jolt-num-exact-count v)))
-           (if (eq? e v)
-               (take-drop-count (if (and (flonum? v) (nan? v)) 0 (jolt-need-num v)))
-               (take-drop-count e))))
-        ((not (real? n)) (take-drop-count (jolt-need-num n)))
+        ((not (real? n)) (take-drop-count (jolt-need-num (jolt-num-count n))))
         ((not (> n 0)) 0)                       ; zero, negative, NaN
         ((and (flonum? n) (infinite? n)) 'all)
         (else (let ((k (exact (ceiling n)))) (if (fixnum? k) k 'all)))))
@@ -1251,9 +1243,10 @@
   (cond ((number? x) x)
         ((jfloat? x) (jfloat-fl x))
         (else (let ((n (jolt-num-unbox x))) (if (number? n) n (jolt-double-slow n))))))
-;; The number arithmetic makes of X: a Float its double, an AtomicLong its long. A
-;; BigDecimal, and what is no number, is itself.
-(define (jolt-num-operand x) (if (jolt-num-slow? x) (jolt-add2 x 0) x))
+;; The number of Chez's tower a take or drop counts down from for X: a Float its
+;; double, an AtomicLong its long, a BigDecimal the integer its countdown takes
+;; (java/bigdec.ss). What is no number is itself.
+(define (jolt-num-count x) (if (jolt-num-slow? x) (jolt-add2 x 0) x))
 ;; A number as a JVM long: the truncating coercion the host-method arms
 ;; (records-dispatch.ss compareTo) and compile-eval.ss read through. Here, in
 ;; the shared tier, because those files are shared — it used to sit in
@@ -1491,6 +1484,7 @@
     ((num-cmp-slow)  (set! jolt-num-cmp-slow  (extend jolt-num-cmp-slow)))
     ((num-slow?)     (set! jolt-num-slow?     (extend jolt-num-slow?)))
     ((num-unbox)     (set! jolt-num-unbox     (extend jolt-num-unbox)))
+    ((num-count)     (set! jolt-num-count     (extend jolt-num-count)))
     ((zero?)         (set! jolt-zero?         (extend jolt-zero?)))
     ((pos?)          (set! jolt-pos?          (extend jolt-pos?)))
     ((neg?)          (set! jolt-neg?          (extend jolt-neg?)))
@@ -4106,7 +4100,7 @@
 ;; reads a vector of pairs as a seq of entries, a documented superset.
 (define (entry-like? e)
   (or (and (pvec? e) (= 2 (pvec-count e)))
-      (and (jolt-host-entry e) #t)))
+      (jolt-host-entry? e)))
 (define (entry-cast-error e)
   (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
                 (string-append
