@@ -1227,7 +1227,7 @@
 ;; nothing here is an IChunk (known-divergences, :seq-type-model).
 (jch-register-supers! "clojure.lang.ChunkBuffer" '("clojure.lang.Counted"))
 (jch-register-supers! "clojure.lang.IChunk" '("clojure.lang.Indexed"))
-(jch-register-supers! "clojure.lang.Namespace" '("java.io.Serializable"))
+(jch-register-supers! "clojure.lang.Namespace" '("clojure.lang.AReference" "java.io.Serializable"))
 (jch-register-supers! "java.util.regex.Pattern" '("java.io.Serializable"))
 ;; The matcher's BEHAVIOR was complete (re-matcher/.find/.group/.region over
 ;; matcher-t, host/chez/regex.ss, #906/#907) but the type had no NAME: (class m)

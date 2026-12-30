@@ -144,6 +144,12 @@
 ;; memo — declared here, before the first merge can run.
 (define aot-readers-digest-memo 'unset)
 (define (data-readers-table) (var-deref "clojure.core" "*data-readers*"))
+;; whether a text read now has readers to consult: a project's, or what the program
+;; bound or altered *data-readers* to. A file's load asks data-readers-active alone,
+;; as its cache key covers no other reader.
+(define (ldr-data-readers?)
+  (or data-readers-active
+      (let ((t (data-readers-table))) (and (pmap? t) (fx>? (pmap-cnt t) 0)))))
 ;; tag keyword (:#time/date) -> its registered reader symbol, or #f.
 (define (data-reader-symbol tag)
   (and (keyword? tag)
@@ -226,12 +232,20 @@
 ;; ...and in the metadata it carries, which nearly always is just a position
 (define (ldr-apply-readers x)
   (let* ((y (ldr-apply-readers* x))
-         (m (if (rdr-meta-carrier? x) (jolt-meta x) jolt-nil)))
-    (if (and (pmap? m)
-             (pmap-fold m (lambda (k v a) (or a (pmap? v) (pvec? v) (cseq? v))) #f))
-        (let ((m2 (ldr-apply-readers* m)))
-          (if (eq? m2 m) y (jolt-with-meta y m2)))
-        y)))
+         (m (if (rdr-meta-carrier? x) (jolt-meta x) jolt-nil))
+         (m2 (if (and (pmap? m)
+                      (pmap-fold m (lambda (k v a) (or a (pmap? v) (pvec? v) (cseq? v))) #f))
+                 (ldr-apply-readers* m)
+                 m)))
+    (cond ((and (pmap? m) (rdr-tagged-form? x))
+           ;; ^m #tag form: M goes on what the reader made, or nowhere when that
+           ;; takes none -- an #inst or a #uuid, still its form here. A value the
+           ;; emitter writes as the reader's call is made again without it.
+           (cond ((or (hc-inst? y) (hc-uuid? y) (not (rdr-meta-attachable? y))) (rdr-not-imeta-throw))
+                 ((jolt-nil? (hc-reader-value-call y)) (rdr-attach-meta y m2))
+                 (else y)))
+          ((eq? m2 m) y)
+          (else (jolt-with-meta y m2)))))
 (define (ldr-apply-readers* x)
   (cond
     ((and (pmap? x) (eq? (jolt-get x rdr-kw-jolt-type) rdr-kw-jolt-tagged))
