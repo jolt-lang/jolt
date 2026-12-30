@@ -1616,7 +1616,7 @@
       (vector-ref (nio-native-port fp (if (pair? shown) (car shown) fp)
                                    (nio-channel-syms opts (make-oopt 'write)) 'output)
                   0)
-      (let ((port (apply nio-fs-call fp (lambda () (open-file-output-port fp options)) shown)))
+      (let ((port (apply nio-fs-call fp (lambda () (open-file-output-port fp options (buffer-mode none))) shown)))
         (cond ((nio-opts-have? opts oopt-sym 'sync) (nio-sync-port port fp "SYNC"))
               ((nio-opts-have? opts oopt-sym 'dsync) (nio-sync-port port fp "DSYNC"))
               (else port)))))
@@ -2599,14 +2599,15 @@
 ;;
 ;; POSIX: Chez's own port on the descriptor. A directory opens for reading and
 ;; fails at the first read, as nio-directory-input-port has it; SYNC / DSYNC are
-;; already O_SYNC / O_DSYNC on the descriptor, and an output stream also writes
-;; each call through (nio-sync-port), as it does on the plain open.
+;; already O_SYNC / O_DSYNC on the descriptor, and an output stream also syncs
+;; each call (nio-sync-port), as it does on the plain open. An output stream is
+;; unbuffered, as the JDK's is.
 (define (fc-posix-port fd mode syms fp)
   (let ((port (case mode
                 ((input) (if (file-directory? fp)
                              (begin (fc-posix-close! fd) (nio-directory-input-port))
                              (open-fd-input-port fd)))
-                ((output) (open-fd-output-port fd))
+                ((output) (open-fd-output-port fd (buffer-mode none)))
                 (else (open-fd-input/output-port fd)))))
     (vector (cond ((not (eq? mode 'output)) port)
                   ((memq 'sync syms) (nio-sync-port port fp "SYNC"))
@@ -2621,8 +2622,8 @@
 ;; on a file HANDLE, so they don't wait on anything but the disk. APPEND writes
 ;; at the OVERLAPPED offset 0xFFFFFFFF:0xFFFFFFFF, the end of the file at the
 ;; moment of the write, which is how the JDK's write0 appends. SYNC / DSYNC are
-;; FILE_FLAG_WRITE_THROUGH on the HANDLE, and the output port is unbuffered so
-;; each write reaches it when it is made.
+;; FILE_FLAG_WRITE_THROUGH on the HANDLE. The output port is unbuffered, so each
+;; write reaches it when it is made.
 (define-win32-proc win32-read-file
   "kernel32.dll" "ReadFile" (iptr u8* unsigned-32 u8* u8*) int)
 (define-win32-proc win32-write-file
@@ -2640,7 +2641,6 @@
   (let ((read-file (win32-read-file)) (write-file (win32-write-file))
         (set-eof (win32-set-end-of-file))
         (append? (and (memq 'append syms) #t))
-        (sync? (or (memq 'sync syms) (memq 'dsync syms)))
         (count (make-bytevector 4 0)))
     (unless (and read-file write-file set-eof (win32-set-file-pointer-ex))
       (throw-jvm 'UnsupportedOperationException "a file stream needs ReadFile, WriteFile and SetFilePointerEx"))
@@ -2673,8 +2673,7 @@
          (close (lambda () (fc-win32-close! h)))
          (port (case mode
                  ((input) (make-custom-binary-input-port fp read! get-position set-position! close))
-                 ((output) (parameterize ((custom-port-buffer-size
-                                           (if sync? 1 (custom-port-buffer-size))))
+                 ((output) (parameterize ((custom-port-buffer-size 1))
                              (make-custom-binary-output-port fp write! get-position set-position! close)))
                  (else (make-custom-binary-input/output-port
                         fp read! write! get-position set-position! close)))))
