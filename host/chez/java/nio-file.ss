@@ -4132,7 +4132,7 @@
     (if (or (>= i (bytevector-length bv)) (= 0 (bytevector-u8-ref bv i)))
         (let ((out (make-bytevector (- i off))))
           (bytevector-copy! bv off out 0 (- i off))
-          (utf8->string out))
+          (utf8-bytes->string out))
         (loop (+ i 1)))))
 ;; Linux: the /proc/self/mounts row whose mount point is the longest prefix of
 ;; the real path; its device and type are the store's name and type.
@@ -4405,7 +4405,7 @@
   (let loop ((i 0) (start 0) (acc '()))
     (cond ((>= i n) (reverse acc))
           ((= 0 (bytevector-u8-ref buf i))
-           (let ((s (utf8->string (let ((b (make-bytevector (- i start))))
+           (let ((s (utf8-bytes->string (let ((b (make-bytevector (- i start))))
                                     (bytevector-copy! buf start b 0 (- i start)) b))))
              (loop (+ i 1) (+ i 1)
                    (if (and (> (string-length s) 5) (string=? (substring s 0 5) "user."))

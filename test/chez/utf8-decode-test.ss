@@ -402,5 +402,13 @@
 (ok "a percent-escaped BOM in a resource name is kept"
     (equal? (cps (embedded-percent-decode "%EF%BB%BFa")) '(65279 97)))
 
+;; A listed name opens the file it names.
+(let* ((dir (format "~a/jolt-bom-~a" (or (getenv "TMPDIR") "/tmp") (random 1000000000)))
+       (name "\xFEFF;x") (path (string-append dir "/" name)))
+  (mkdir dir)
+  (call-with-output-file path (lambda (o) (put-string o "in")))
+  (ok "a file name keeps its leading BOM in a listing" (equal? (os-directory-list dir) (list name)))
+  (delete-file path) (delete-directory dir))
+
 (printf "utf8-decode: ~a/~a passed\n" (- total fails) total)
 (exit (if (= fails 0) 0 1))

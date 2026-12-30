@@ -115,8 +115,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ptr->string`, a `:string` result and a callback's `:string` argument dropped it.
   They now decode as `(String. bytes)` does, which also gives the JVM's number of
   U+FFFDs for invalid bytes. `slurp` and `io/reader` on a resource embedded in a
-  built binary, `%EF%BB%BF` in a `jar:` URL and `Files/readSymbolicLink` had the
-  same fault.
+  built binary, `%EF%BB%BF` in a `jar:` URL, `Files/readSymbolicLink`,
+  `getCanonicalPath` and the names a directory listing answers had the same fault, so a
+  listed file whose name starts with one could not be opened.
 - On a system without `posix_spawn`, a child process with inherited output could print
   U+FFFD in place of a character that arrived in two reads.
 - **`jolt repl` has its line editor in a jolt built with `make`, and on Android.** The
