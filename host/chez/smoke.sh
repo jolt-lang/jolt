@@ -2937,6 +2937,28 @@ check '(do (require (quote jolt.ffi)) (try (jolt.ffi/load-library {:no-such-os "
 # root binding" here. Each of the three flags, and the write must be visible to
 # a later form in the same -e.
 check '(do (set! *warn-on-reflection* true) *warn-on-reflection*)' 'true'
+# ...as are the rest of clojure.main/with-bindings, in a script and on stdin too;
+# *read-eval* is a load's, so a script has it and -e does not
+entry_dir="$(mktemp -d)"
+cat > "$entry_dir/entry.clj" <<'CLJ'
+(defmacro ok [v x] `(try (set! ~v ~x) true (catch IllegalStateException _# false)))
+(println (ok *print-length* 3) (ok *print-level* 9) (ok *print-meta* false) (ok *print-namespace-maps* true)
+         (ok *math-context* nil) (ok *data-readers* {'e/t (fn [x] [:e x])}) (ok *default-data-reader-fn* nil)
+         (ok *compile-path* "classes") (ok *1 1) (ok *e nil) (ok *flush-on-newline* true) (ok *read-eval* true)
+         (range 9))
+(println #e/t 5)
+CLJ
+entry_want="$(printf 'true true true true true true true true true true false true (0 1 2 ...)\n[:e 5]')"
+for how in file stdin; do
+  if [ "$how" = file ]; then got="$($jolt run "$entry_dir/entry.clj" 2>&1)"; else got="$($jolt - < "$entry_dir/entry.clj" 2>&1)"; fi
+  if [ "$got" = "$entry_want" ]; then pass=$((pass + 1)); else
+    echo "  FAIL: the vars a script may set! ($how)"; echo "    want \`$entry_want\` got \`$got\`"; fails=$((fails + 1)); fi
+done
+rm -rf "$entry_dir"
+check '(do (set! *print-length* 3) [(try (set! *read-eval* false) (catch IllegalStateException _ :no)) (count (get (read-string "{:a [1 2 3 4]}") :a))])' '[:no 4]'
+check "(load-string \"(set! *data-readers* {'e/t (fn [x] [:e x])}) #e/t 5\")" '[:e 5]'
+check "(set! *data-readers* {'e/t (fn [x] [:e x])}) #e/t 5" '[:e 5]'
+check '(do (load-string "(set! *data-readers* {}) (set! *read-eval* false)") *read-eval*)' 'true'
 check '(do (set! *unchecked-math* true) *unchecked-math*)' 'true'
 check '(do (set! *assert* false) *assert*)' 'false'
 # ...and load-string scopes its own set! the way a file load does. This listed

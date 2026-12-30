@@ -312,11 +312,22 @@
   (let* ((src (read-file-string path)))
     (let-values (((m j) (rdr-read-form src 0 (string-length src))))
     (when (and (not (rdr-eof? m)) (pmap? m))
-      (let ((cur (data-readers-table)))
-        (def-dynvar! "clojure.core" "*data-readers*"
-          (apply jolt-assoc (if (pmap? cur) cur empty-pmap)
-                 (pmap-fold m (lambda (k v a) (cons k (cons v a))) '()))))
-      (set! data-readers-project-table (data-readers-table))
+      (let* ((add (lambda (cur)
+                    (apply jolt-assoc (if (pmap? cur) cur empty-pmap)
+                           (pmap-fold m (lambda (k v a) (cons k (cons v a))) '()))))
+             (cell (var-cell-lookup "clojure.core" "*data-readers*"))
+             (old (var-cell-root cell))
+             (new (add old))
+             (frame (dyn-find-binding-frame cell)))
+        ;; readers the program put in OLD stay the program's
+        (when (or (eq? old data-readers-project-table) (not (pmap? old)) (fx=? (pmap-cnt old) 0))
+          (set! data-readers-project-table new))
+        (def-dynvar! "clojure.core" "*data-readers*" new)
+        ;; a dep added while the program runs, under its entry's binding: that one
+        ;; is reloaded too, as clojure.repl.deps/add-libs does
+        (when frame
+          (let ((bound (assq cell (dyn-frame-alist frame))))
+            (set-cdr! bound (if (eq? (cdr bound) old) new (add (cdr bound)))))))
       (set! aot-readers-digest-memo 'unset)
       ;; eagerly load each reader fn's namespace so the rewritten call resolves.
       ;; Tolerant — a data_readers entry must not kill the project load — but a
@@ -719,32 +730,19 @@
 ;; skip the no-op form and continue to true end-of-string.
 ;; A file load binds *file* to the path and *source-path* to the bare file
 ;; name around its forms (the reference binds both in Compiler.load), so loaded
-;; code can read its own location. It also rebinds the compiler-flag vars
-;; *warn-on-reflection*, *assert* and *unchecked-math* to the values they
-;; currently hold, so a file's top-level (set! *unchecked-math* …) is legal and
-;; its effect ends with the file rather than leaking into the root.
-;;
-;; CURRENT, not root: Compiler.load pushes WARN_ON_REFLECTION.deref(), so a file
-;; loaded from inside another file INHERITS the outer one's flags and only stops
-;; inheriting where the outer frame ends. Binding the root reset every nested
-;; load to the defaults instead — measured against the reference, an outer
-;; (set! *unchecked-math* true) was invisible to load-string, load-file and
-;; require alike. Cells resolve lazily — the vars' defaults load after this file.
+;; code can read its own location, along with the vars every load binds
+;; (dyn-binding.ss jolt-ns-load-var-pairs). Cells resolve lazily — the vars'
+;; defaults load after this file.
 (define ldr-file-cell #f)
 (define ldr-spath-cell #f)
-(define ldr-warn-cell #f)
 (define ldr-assert-cell #f)
-(define ldr-unchecked-cell #f)
 (define ldr-allow-cells (make-hashtable string-hash string=?))
 (define (ldr-file-cells-ready?)
   (unless ldr-file-cell
     (set! ldr-file-cell (var-cell-lookup "clojure.core" "*file*"))
     (set! ldr-spath-cell (var-cell-lookup "clojure.core" "*source-path*"))
-    (set! ldr-warn-cell (var-cell-lookup "clojure.core" "*warn-on-reflection*"))
-    (set! ldr-assert-cell (var-cell-lookup "clojure.core" "*assert*"))
-    (set! ldr-unchecked-cell (var-cell-lookup "clojure.core" "*unchecked-math*")))
-  (and ldr-file-cell ldr-spath-cell ldr-warn-cell ldr-assert-cell
-       ldr-unchecked-cell #t))
+    (set! ldr-assert-cell (var-cell-lookup "clojure.core" "*assert*")))
+  (and ldr-file-cell ldr-spath-cell ldr-assert-cell #t))
 ;; The *file* / *source-path* half of the frame, for `path` as the loader resolved
 ;; it: *file* is the name the source is known by (root-relative for a classpath
 ;; namespace, as Compiler.load binds it from RT.load's resource name), and
@@ -770,9 +768,7 @@
       (dyn-with-frame
         (append
           (ldr-file-name-pairs path)
-          (list (cons ldr-warn-cell (var-cell-deref ldr-warn-cell))
-                (cons ldr-assert-cell (var-cell-deref ldr-assert-cell))
-                (cons ldr-unchecked-cell (var-cell-deref ldr-unchecked-cell)))
+          (jolt-ns-load-var-pairs)
           ;; *ns*, as RT.load binds it: the file's ns form switches this
           ;; frame's binding, not the caller's namespace
           (jolt-ns-binding-pairs))

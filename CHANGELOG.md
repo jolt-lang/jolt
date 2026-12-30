@@ -451,6 +451,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The reader refuses metadata before a `BigDecimal`, a regex or an `#inst`, and judges the
   metadata before it reads the target. What a data reader makes takes the metadata, over
   its own, and so do a var, an atom, a queue and a namespace. `clojure.edn` dropped it.
+- `*print-length*`, `*print-level*`, `*print-meta*`, `*data-readers*` and the other vars
+  `clojure.main` binds can be `set!` in a script, `-e`, a `-main` or a task, and in a
+  built binary's `-main`. It was "Can't change/establish root binding". A loaded file's
+  `set!` of `*data-readers*` or `*read-eval*` ends with the file.
 - `*data-readers*` can replace `#inst` and `#uuid`, and `load-string`, `load-file`,
   `require` and a build use what a program bound or altered it to. They knew only the
   readers of a `data_readers` file.

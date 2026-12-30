@@ -404,6 +404,7 @@ var-redefined?
 var-root-callable?
 volatile-deref
 wall-nanos
+with-entry-vars
 with-monitor
 write-loader-sidecar!
 zip-archive?

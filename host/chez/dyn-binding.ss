@@ -335,26 +335,49 @@
 ;; WARN_ON_REFLECTION/UNCHECKED_MATH around compiled-class inits as well as
 ;; source loads). Frames push directly like the loader's; an empty frame keeps
 ;; push/pop balanced if the cells are ever absent.
-(define jolt-nsload-cells #f)
+;; The set is Compiler.load's: the compiler flags, *data-readers*, and *read-eval*,
+;; which every load turns back on. Compiled code gets it too, so a namespace
+;; behaves the same from source and from its artifact.
+;;
+;; The others take the CURRENT value, not the root. A load nested inside another
+;; load -- a file that requires a namespace, a -main that load-strings -- inherits
+;; the enclosing file's flags on the JVM, because Compiler.load pushes
+;; WARN_ON_REFLECTION.deref() rather than its root. Binding the root here
+;; reset every nested load to the defaults, so an outer (set!
+;; *unchecked-math* true) stopped applying at the first require and the
+;; arithmetic under it compiled differently from the arithmetic above it.
+;; Where this frame is the OUTERMOST one -- the AOT replay this was written for --
+;; nothing is bound above it, so the current value IS the root and this reads
+;; the same.
+(define jolt-nsload-cells '())
+(define jolt-read-eval-cell #f)
 (define (jolt-ns-load-var-pairs)
-  (unless jolt-nsload-cells
-    (set! jolt-nsload-cells
-      (let ((cells (map (lambda (nm) (var-cell-lookup "clojure.core" nm))
-                        '("*warn-on-reflection*" "*assert*" "*unchecked-math*"))))
-        (if (for-all values cells) cells 'missing))))
-  (if (pair? jolt-nsload-cells)
-      ;; The CURRENT value, not the root. A load nested inside another load --
-      ;; a file that requires a namespace, a -main that load-strings -- inherits
-      ;; the enclosing file's flags on the JVM, because Compiler.load pushes
-      ;; WARN_ON_REFLECTION.deref() rather than its root. Binding the root here
-      ;; reset every nested load to the defaults, so an outer (set!
-      ;; *unchecked-math* true) stopped applying at the first require and the
-      ;; arithmetic under it compiled differently from the arithmetic above it.
-      ;; Where this frame is the OUTERMOST one -- an entry (-e, a built binary's
-      ;; -main) and the AOT replay this was written for -- nothing is bound
-      ;; above it, so the current value IS the root and this reads the same.
-      (map (lambda (c) (cons c (var-cell-deref c))) jolt-nsload-cells)
-      '()))
+  (when (null? jolt-nsload-cells)
+    (set! jolt-read-eval-cell (var-cell-lookup "clojure.core" "*read-eval*"))
+    (set! jolt-nsload-cells (core-var-cells jolt-nsload-names)))
+  (let ((pairs (cells-now jolt-nsload-cells)))
+    (if jolt-read-eval-cell (cons (cons jolt-read-eval-cell #t) pairs) pairs)))
+(define jolt-nsload-names
+  '("*warn-on-reflection*" "*assert*" "*unchecked-math*" "*data-readers*"))
+;; the cells of clojure.core's vars NAMES, or () while one of them is missing
+(define (core-var-cells names)
+  (let ((cells (map (lambda (nm) (var-cell-lookup "clojure.core" nm)) names)))
+    (if (for-all values cells) cells '())))
+(define (cells-now cells) (map (lambda (c) (cons c (var-cell-deref c))) cells))
+;; clojure.main's with-bindings, which wraps every entry (a script, -e, -m, -X, a
+;; built binary's -main): the vars a program may set! without binding them itself.
+(define (jolt-with-entry-vars thunk)
+  (dyn-with-frame
+    (cells-now
+      (core-var-cells
+        ;; the printer's first: each print reads them
+        (append '("*print-length*" "*print-level*" "*print-meta*" "*print-namespace-maps*")
+                jolt-nsload-names
+                '("*math-context*" "*default-data-reader-fn*" "*compile-path*"
+                  "*1" "*2" "*3" "*e"))))
+    thunk))
+(def-var! "jolt.host" "with-entry-vars"
+  (lambda (f) (jolt-with-entry-vars (lambda () (jolt-invoke f)))))
 (define (jolt-ns-load-vars-push!)
   (dyn-push-frame! (jolt-ns-load-var-pairs))
   jolt-nil)

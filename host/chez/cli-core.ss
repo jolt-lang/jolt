@@ -351,7 +351,7 @@
     (jolt-with-thread-bindings
       (jolt-hash-map (jolt-var "clojure.core" "*command-line-args*") cla)
       (lambda ()
-       (jolt-with-ns-load-vars
+       (jolt-with-entry-vars
         (lambda ()
     (let ((result (parameterize ((jolt-form-occurrences (make-hashtable string-hash string=?)))
                   (let ((locate (make-ce-locator expr)))
@@ -376,7 +376,8 @@
                                             (ce-enter-unpositioned! form locate expr i end #f)
                                             ;; evaluated, as clojure.main -e does
                                             (ce-eval-sited
-                                              (maybe-quote-require-args form)
+                                              (maybe-quote-require-args
+                                                (if (ldr-data-readers?) (ldr-apply-readers form) form))
                                               (chez-current-ns)))))
                               result))))))))
       (let ((s (jolt-repl-str result)))
@@ -531,7 +532,10 @@
       ;; value is not echoed, like `clojure -M -`); args after it are the argv.
       ((and (pair? cli-args) (string=? (car cli-args) "-")
             (not (jolt-project-deps-edn?)))
-       (jolt-run-expr-string (jolt-read-all-stdin) (drop-end-of-options (cdr cli-args)) #f))
+       ;; a script, so a load's frame around the entry's
+       (jolt-with-ns-load-vars
+         (lambda ()
+           (jolt-run-expr-string (jolt-read-all-stdin) (drop-end-of-options (cdr cli-args)) #f))))
       ;; otherwise dispatch the argv through jolt.main/-main
       (else
        (when (jolt-cli-build-cmd? cli-args)
