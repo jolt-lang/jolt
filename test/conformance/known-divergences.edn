@@ -1701,15 +1701,46 @@
    :note "A pair is read whole, split across the Reader's answers or not. Pinned by the \"io / Reader and Writer ends\" rows in test/chez/corpus.edn."}
   ;; StringWriter.write(String) appends "null" for a nil and write(char[]) throws. The
   ;; compiler does not type ^chars and the other array hints, so the call does not say
-  ;; which of the two a nil is, and jolt takes it for the char[].
+  ;; which of the two a nil is, and jolt takes it for the String.
   {:category :type-hint-model
-   :behavior "(let [^String s nil] (.write a-StringWriter s))"
-   :jvm "writes null"
-   :jolt "throws NullPointerException"
-   :check {:expr "(let [w (java.io.StringWriter.) ^String s nil] (try (.write w s) (str w) (catch NullPointerException e :npe)))"
-           :jvm "\"null\""
-           :jolt ":npe"}
-   :note "Every other java.io Writer throws NullPointerException for a nil String on both."}
+   :behavior "(let [^chars s nil] (.write a-StringWriter s))"
+   :jvm "throws NullPointerException"
+   :jolt "writes null, as for a nil String or an unhinted nil"
+   :check {:expr "(let [w (java.io.StringWriter.) ^chars s nil] (try (.write w s) (str w) (catch NullPointerException e :npe)))"
+           :jvm ":npe"
+           :jolt "\"null\""}
+   :note "Every other java.io Writer throws NullPointerException for a nil on both."}
+  ;; A FilterOutputStream made directly IS the stream it wraps (reg-ctor! in
+  ;; host/chez/java/io-streams.ss), which is what lets a proxy over one inherit every
+  ;; method it does not define. So an array goes on whole, where the JVM's hands its
+  ;; bytes to write(int) one at a time.
+  {:category :host-model
+   :behavior "(.write (java.io.FilterOutputStream. out) bytes)"
+   :jvm "calls out's write(int) once per byte"
+   :jolt "is out's own write(byte[], int, int)"
+   :check {:expr "(let [l (atom []) o (proxy [java.io.OutputStream] [] (write ([b] (swap! l conj b)) ([b o n] (swap! l conj [o n]))))] (.write (java.io.FilterOutputStream. o) (byte-array [1 2 3]) 1 2) @l)"
+           :jvm "[2 3]"
+           :jolt "[[1 2]]"}
+   :note "The bytes that arrive are the same. BufferedOutputStream and DataOutputStream are streams of their own and match."}
+  ;; The other way about, a BufferedInputStream reads no further into the stream it
+  ;; wraps than it was asked to: that stream's port is buffered already.
+  {:category :host-model
+   :behavior "reading a stream directly after a read through a BufferedInputStream over it"
+   :jvm "finds up to 8192 bytes already taken"
+   :jolt "goes on from the next byte"
+   :check {:expr "(let [i (java.io.ByteArrayInputStream. (byte-array [1 2 3])) b (java.io.BufferedInputStream. i)] [(.read b) (.read i)])"
+           :jvm "[1 -1]"
+           :jolt "[1 2]"}
+   :note "Mixing the two loses input on the JVM."}
+  ;; A Writer over a PrintStream hands it text, so its write takes a String too.
+  {:category :permissive
+   :behavior "(.write a-PrintStream \"text\")"
+   :jvm "throws IllegalArgumentException: there is no write(String)"
+   :jolt "prints the text"
+   :check {:expr "(let [b (java.io.ByteArrayOutputStream.)] (try (.write (java.io.PrintStream. b) \"s\") (str b) (catch IllegalArgumentException e :refused)))"
+           :jvm ":refused"
+           :jolt "\"s\""}
+   :note "PrintStream's print is the portable spelling."}
   ;; *out* and *err* hold a port that takes bytes as well as text, so io/output-stream
   ;; passes them through.
   {:category :permissive

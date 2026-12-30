@@ -530,6 +530,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `emit-quoted: unsupported quoted form`, though `String` there worked. So
   `(s/def ::r #(instance? R %))` with a record `R` failed to load, because
   clojure.spec keeps each spec's form with its classes resolved.
+- **`jolt build` overflowed the stack on an embedded binary file of a few MB** on a
+  machine with little memory, GitHub's runners among them (#2574).
+- **`extend` with a protocol method named `toString`, `equals` or `hashCode` replaced the
+  type's own.** `.toString`, `str`, `=` and `hash` keep to the class, as on the JVM, and
+  `count`, `seq`, `nth` and `get` of a record no longer ask a protocol that has methods by
+  those names.
+- **A map, a string or an array passed for a Java `Collection` or `Map` is a
+  `ClassCastException`.** `addAll`, `removeAll`, `retainAll`, `containsAll`, `putAll` and
+  the `Collections` statics took them for collections. `String/join` refuses an element
+  that is no `CharSequence`.
+- **`java.io` refuses what the JVM refuses.** A `Writer` took a character, a double or a
+  keyword for `write`, and any value for `append`; a `StringWriter` took a `byte[]`. A bad range, a nil array, a closed
+  stream and a stream over nil raise what each JDK class raises, and a write to a process
+  that has gone is an `IOException` that says so.
+- A `BufferedOutputStream` hands on its bytes in the JDK's pieces. `io/input-stream` wraps
+  a stream that is not buffered, and `io/reader` of a `char[]` is a `BufferedReader`.
+  `InputStream/nullInputStream` and `OutputStream/nullOutputStream` are there.
+- `Channels/newOutputStream` writes to any `WritableByteChannel`, until it has taken
+  everything.
+- A `LineNumberingPushbackReader` counts lines as the JVM's does when a form read or a bulk
+  read ends at the end of the input, and refuses an `unread` its buffer has no room for.
+- A `case` branch that is only a local gives up its value in a `^:once` function when the
+  result is unused.
 
 ## [0.8.37] - 2026-12-25
 

@@ -1415,7 +1415,10 @@
            (not (jch-isa? tag "java.lang.CharSequence"))
            (not (exists
                   (lambda (nm) (find-method-any-protocol rtag nm))
-                  jrec-map-method-names)))
+                  jrec-map-method-names))
+           (not (exists
+                  (lambda (p) (find-protocol-method rtag (car p) (cdr p)))
+                  jrec-reduce-protocols)))
       (hashtable-ref chez-record-prim-tbl tag #f)
       (let ((m (find-method-any-protocol rtag "meta"))
             (w (find-method-any-protocol rtag "withMeta")))
@@ -1457,10 +1460,14 @@
 (define jrec-map-method-names
   '("count" "containsKey" "contains" "assoc" "assocEx" "without"
     "seq" "cons" "empty" "valAt" "get" "entryAt" "equiv"
-    "equals" "hasheq" "hashCode" "kvreduce" "reduce"
-    "coll-reduce" "kv-reduce" "iterator" "nth" "peek" "pop"
-    "first" "next" "more" "length" "charAt" "size" "isEmpty"
-    "containsValue" "keySet" "values" "entrySet"))
+    "equals" "hasheq" "hashCode" "kvreduce" "reduce" "iterator"
+    "nth" "peek" "pop" "first" "next" "more" "length" "charAt"
+    "size" "isEmpty" "containsValue" "keySet" "values"
+    "entrySet"))
+
+(define jrec-reduce-protocols
+  '(("clojure.core.protocols/CollReduce" . "coll-reduce")
+     ("clojure.core.protocols/IKVReduce" . "kv-reduce")))
 
 (define (jrec-plain? x)
   (and (jrec? x) (vector-ref (jrdesc-ifc/i x) 14)))
@@ -1477,6 +1484,22 @@
           (jolt-with-mutex
             jrdesc-ifc-mutex
             (hashtable-set! t method m))
+          m)
+        hit)))
+
+(define (jrec-proto-method x proto method)
+  (let* ((t (vector-ref (jrdesc-ifc-of x) 7))
+         (hit (hashtable-ref t proto 'none)))
+    (if (eq? hit 'none)
+        (let* ((desc (jrec-desc x))
+               (m (or (find-protocol-method-desc desc proto method)
+                      (find-protocol-method
+                        (jrdesc-rtag desc)
+                        proto
+                        method))))
+          (jolt-with-mutex
+            jrdesc-ifc-mutex
+            (hashtable-set! t proto m))
           m)
         hit)))
 
@@ -1516,13 +1539,10 @@
          (hit (assv nargs (hashtable-ref t method '()))))
     (if hit
         (cdr hit)
-        (let* ((own (if (and (fx=? nargs 1)
-                             (jrec-member-field x (keyword #f method)))
-                        (find-class-nullary-method (jrec-rtag x) method)
-                        (find-method-any-protocol-arity
-                          (jrec-rtag x)
-                          method
-                          nargs)))
+        (let* ((own (find-method-any-protocol-arity
+                      (jrec-rtag x)
+                      method
+                      nargs))
                (m (or own
                       (and iface-default-hook
                            (iface-default-hook x method (fx- nargs 1))))))
@@ -2390,14 +2410,18 @@
 
 (define (register-protocol-method type-tag proto method
          impl)
+  (register-impl! type-tag proto method impl #t))
+
+(define (register-impl! type-tag proto method impl
+         class-method?)
   (protocol-impl-hook proto method impl)
   (let ((fn (protocol-impl-procedure proto method impl)))
     (note-reduce-impl! type-tag proto fn)
     (register-protocol-procedure type-tag proto method fn
-      (not (jolt-nil? impl)))))
+      (and class-method? (not (jolt-nil? impl))))))
 
 (define (register-protocol-procedure type-tag proto method
-         fn impl?)
+         fn method?)
   (jolt-with-mutex
     rec-tbl-mu
     (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
@@ -2410,7 +2434,7 @@
                      (hashtable-set! ti proto h)
                      h))))
       (hashtable-set! pi method fn)
-      (if impl?
+      (if method?
           (tmi-add! type-tag proto method fn)
           (tmi-drop! type-tag proto (list method)))))
   (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
@@ -2447,18 +2471,6 @@
        (hashtable-ref pi extend-mark #f)
        (not (hashtable-ref pi inline-mark #f))
        #t))
-
-(define (find-class-nullary-method type-tag method)
-  (let ((ti (hashtable-ref type-registry type-tag #f)))
-    (let loop ((es (tmi-entries type-tag method)))
-      (cond
-        ((null? es) #f)
-        ((and (proc-accepts? (cdar es) 1)
-              (not (and ti
-                        (extend-impl-table?
-                          (hashtable-ref ti (caar es) #f)))))
-         (cdar es))
-        (else (loop (cdr es)))))))
 
 (define (find-method-any-protocol type-tag method)
   (let ((entries (tmi-entries type-tag method)))
@@ -3324,7 +3336,11 @@
                    (string-append
                      "Unable to resolve classname: "
                      type-name))))))
-    (register-protocol-method tag proto-name method-name fn)
+    (register-impl! tag proto-name method-name fn
+      (or (not (proto-key-qualified? proto-name))
+          (let* ((ti (hashtable-ref type-registry tag #f))
+                 (pi (and ti (hashtable-ref ti proto-name #f))))
+            (and pi (hashtable-ref pi inline-mark #f) #t))))
     (mark-extend! tag proto-name)
     jolt-nil))
 
@@ -3715,14 +3731,7 @@
 
 (define (reduce-impl-for proto method v any?)
   (or (cond
-        ((jrec? v)
-         (and (jrec-method v method)
-              (let ((desc (jrec-desc v)))
-                (or (find-protocol-method-desc desc proto method)
-                    (find-protocol-method
-                      (jrdesc-rtag desc)
-                      proto
-                      method)))))
+        ((jrec? v) (jrec-proto-method v proto method))
         ((jreify? v)
          (and (member proto (jreify-protos v))
               (not (reify-proto-retired? v proto))
@@ -4748,6 +4757,7 @@
     (else (dispatch-miss obj method-name rest))))
 
 (define (rd-coll-mutator-call obj method-name rest)
+  (jutil-check-bulk-arg! method-name rest)
   (let ((empty? (jolt-nil? (jolt-seq obj))))
     (cond
       ((string=? method-name "removeIf")
@@ -5426,15 +5436,7 @@
       (else (loop (seq-step s) (fx+ i 1) found)))))
 
 (define (dot-coll-contains-all? coll c)
-  (cond
-    ((jolt-nil? c) (throw-jvm 'NullPointerException jolt-nil))
-    ((not (rd-instance-of? "java.util.Collection" c))
-     (throw-jvm
-       'ClassCastException
-       (string-append
-         "Cannot cast "
-         (jolt-class-name c)
-         " to java.util.Collection"))))
+  (jutil-need-coll c)
   (let ((queue? (eq? (dot-coll-kind-fast coll) 'queue)))
     (define (has? x)
       (cond

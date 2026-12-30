@@ -159,9 +159,8 @@ check h2 "$(run '(let [w (java.io.StringWriter.)] (binding [*out* w] (.println S
 check k  "$(run '(.write System/out (.getBytes "bytes-out")) (flush)')" "bytes-out"
 check k2 "$(run '(.write System/out (.getBytes "0123456789") 2 3) (flush)')" "234"
 check k3 "$(run '(do (.write System/out 65) (.write System/out 66) (flush))')" "AB"
-# the same three through a StringWriter, so the writer family agrees with the
-# stream family instead of each rendering its own way
-check k4 "$(run '(let [w (java.io.StringWriter.)] (.write w (.getBytes "abc")) (.write w 68) (.write w "0123456789" 2 3) (println (str w)))')" "abcD234"
+# the int and the region through a StringWriter; a Writer has no write(byte[])
+check k4 "$(run '(let [w (java.io.StringWriter.)] (.write w 68) (.write w "0123456789" 2 3) (println (str w) (try (.write w (.getBytes "abc")) (catch IllegalArgumentException _ :refused))))')" "D234 :refused"
 # a char[] is its characters for write AND print (the JVM has an overload for
 # both); a byte[] only for write, since print(Object) is all it can reach.
 check k5 "$(run '(let [w (java.io.StringWriter.)] (.write w (char-array [\x \y])) (.write w (char-array [\z]) 0 1) (println (str w)))')" "xyz"

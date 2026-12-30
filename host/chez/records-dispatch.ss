@@ -734,6 +734,7 @@
 ;; A java.util collection mutator on an immutable collection (see the arm in
 ;; record-method-dispatch-base).
 (define (rd-coll-mutator-call obj method-name rest)
+  (jutil-check-bulk-arg! method-name rest)
   (let ((empty? (jolt-nil? (jolt-seq obj))))
     (cond
       ((string=? method-name "removeIf")
@@ -1475,10 +1476,7 @@
 ;; Collection.containsAll. PersistentQueue's own answers whether it holds ANY of
 ;; them, so false for none (it returns true at the first it finds).
 (define (dot-coll-contains-all? coll c)
-  (cond ((jolt-nil? c) (throw-jvm 'NullPointerException jolt-nil))
-        ((not (rd-instance-of? "java.util.Collection" c))
-         (throw-jvm 'ClassCastException
-                    (string-append "Cannot cast " (jolt-class-name c) " to java.util.Collection"))))
+  (jutil-need-coll c)
   (let ((queue? (eq? (dot-coll-kind-fast coll) 'queue)))
     (define (has? x)
       (cond ((pset? coll) (rd-set-has? coll x))

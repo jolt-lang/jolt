@@ -10,6 +10,25 @@ out="$(mktemp -d)/app-bin"
 trap 'rm -rf "$(dirname "$out")"' EXIT HUP INT TERM
 
 JOLT_PWD="$app" "$jolt" build -m app.core -o "$out" >/dev/null 2>&1
+# A binary file of a few MB builds under a small stack limit and reads back whole
+# (#2574). As one #vu8 literal it took the reader a frame per byte.
+run_big() {
+  big="$(dirname "$out")/big-app"
+  cp -R "$app" "$big"
+  head -c 2097152 /dev/urandom > "$big/resources/big.bin"
+  if ! JOLT_STACK_LIMIT=64m JOLT_PWD="$big" "$joltabs" build -m app.core -o "$out-big" >"$out-big.log" 2>&1; then
+    echo "embedded resource smoke: --big failed to build" >&2
+    tail -20 "$out-big.log" >&2
+    exit 1
+  fi
+  "$out-big" --copy big.bin "$out-big.bin"
+  if ! cmp "$big/resources/big.bin" "$out-big.bin"; then
+    echo "embedded resource smoke: --big read back other bytes" >&2
+    exit 1
+  fi
+  echo "embedded resource smoke: --big passed"
+}
+
 run_mode() {
   mode="$1"
   run_dir=/
@@ -54,6 +73,9 @@ if [ "$#" -eq 0 ] || [ "$1" = "--all" ]; then
   for mode in --names --jar --nio --nio-read --migratus; do
     run_mode "$mode"
   done
+  run_big
+elif [ "$1" = "--big" ]; then
+  run_big
 else
   run_mode "$1"
 fi

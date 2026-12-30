@@ -55,7 +55,7 @@
             h)
           h))))
 
-(define (apc-uoe name argc) (list name argc (lambda _ (throw-jvm 'UnsupportedOperationException jolt-nil))))
+(define (apc-uoe name argc) (list name argc (jutil-refusal name)))
 (define (apc-render open self close)
   (string-append open (jolt-str-join-sep (map jolt-pr-readable (seq->list (apc-call self "seq"))) " ") close))
 ;; java.util.Collection, read-only, over count and seq
@@ -65,7 +65,7 @@
     (list "isEmpty" 0 (lambda (self) (eqv? 0 (apc-count self))))
     (list "containsAll" 1
           (lambda (self c)
-            (for-all (lambda (x) (jolt-truthy? (apc-call self "contains" x))) (seq->list (jolt-seq c)))))
+            (for-all (lambda (x) (jolt-truthy? (apc-call self "contains" x))) (jutil-arg-elems c))))
     (list "toArray" 0 (lambda (self) (cd-to-array (seq->list (apc-call self "seq")) '())))
     (list "toArray" 1 (lambda (self a) (cd-to-array (seq->list (apc-call self "seq")) (list a))))
     (apc-uoe "add" 1) (apc-uoe "remove" 1) (apc-uoe "addAll" 1) (apc-uoe "clear" 0)

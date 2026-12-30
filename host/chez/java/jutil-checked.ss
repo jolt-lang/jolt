@@ -152,7 +152,7 @@
                        (when (jolt-nil? m)
                          (throw-jvm 'NullPointerException "Cannot invoke \"java.util.Map.entrySet()\" because \"t\" is null"))
                        ;; all of them, then all of them in
-                       (let ((kvs (map (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (jutil-arg-elems m))))
+                       (let ((kvs (map (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (jutil-map-arg-elems m))))
                          (for-each (lambda (kv) (jxk-pair! self (car kv) (cdr kv))) kvs)
                          (for-each (lambda (kv) (jxk-fwd self "put" (car kv) (cdr kv))) kvs)
                          jolt-nil)))
@@ -241,7 +241,7 @@
   (append
     (jxk-forwards '(("size" 0) ("isEmpty" 0) ("clear" 0)))
     (list (cons "add" (lambda (self x) (jx-uoe)))
-          (cons "addAll" (lambda (self c) (jx-uoe)))
+          (cons "addAll" jutil-refuse-add-all)
           (cons "contains" (lambda (self x) (and (jxk-entry-arg? x) (jxk-fwd self "contains" x))))
           (cons "remove" (lambda (self x) (and (jxk-entry-arg? x) (jxk-fwd self "remove" x))))
           (cons "iterator" (lambda (self) (jxk-iter "jx-checked-entry-iter" (jxk-fwd self "iterator") (jxk-type self)))))))

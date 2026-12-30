@@ -4658,7 +4658,7 @@
   ;; The per-type and per-site caches instance?, record method lookup and (Name. …)
   ;; construction read must follow the registries they cache. Each row caches an
   ;; answer first, then changes what it was derived from.
-  {:suite "dispatch-caches" :expr "(load-string \"(ns uum.ns) (defprotocol Pum (pum [_])) (deftype Tum []) (def t (Tum.)) (def before (try (.pum t) (catch Exception _ :miss))) (extend-type Tum Pum (pum [_] 5)) [before (.pum t) (pum t)]\")" :expected "[:miss 5 5]"}
+  {:suite "dispatch-caches" :expr "(load-string \"(ns uum.ns) (defprotocol Pum (pum [_])) (deftype Tum []) (def t (Tum.)) (def before (try (.pum t) (catch Exception _ :miss))) (extend-type Tum Pum (pum [_] 5)) [before (try (.pum t) (catch Exception _ :miss)) (pum t)]\")" :expected "[:miss :miss 5]"}
   {:suite "dispatch-caches" :expr "(load-string \"(ns ueq.ns) (deftype Tq [a]) (def t (Tq. 1)) (def before (= t (Tq. 2))) (extend-type Tq clojure.lang.IPersistentCollection (equiv [_ o] true)) [before (= t (Tq. 2))]\")" :expected "[false true]"}
   {:suite "dispatch-caches" :expr "(load-string \"(ns uic.ns) (defprotocol Pic (pic [_])) (deftype Tic []) (def t (Tic.)) (def before (satisfies? Pic t)) (extend-type Tic Pic (pic [_] 1)) [before (satisfies? Pic t) (instance? uic.ns.Pic t)]\")" :expected "[false true false]"}
   {:suite "dispatch-caches" :expr "(do (clojure.core/__register-class-ctor! \"uctor.Foo\" (fn [& _] 1)) (defn uctor-mk [] (uctor.Foo.)) (let [a (uctor-mk) b (uctor-mk)] (clojure.core/__register-class-ctor! \"uctor.Foo\" (fn [& _] 2)) [a b (uctor-mk)]))" :expected "[1 1 2]"}

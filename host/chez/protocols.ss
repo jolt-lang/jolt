@@ -289,14 +289,20 @@
                 ((a b) (jolt-invoke2 f a b))
                 ((a . more) (apply jolt-invoke f a more))))))
 (define (register-protocol-method type-tag proto method impl)
+  (register-impl! type-tag proto method impl #t))
+;; CLASS-METHOD? says whether the type's CLASS has METHOD: one declared in the
+;; type's body is, one extend files is not. On the JVM extend adds no method to the
+;; class, so (.toString x), (count x) and every other question asked by method name
+;; alone still get the class's own answer.
+(define (register-impl! type-tag proto method impl class-method?)
   (protocol-impl-hook proto method impl)
   (let ((fn (protocol-impl-procedure proto method impl)))
     (note-reduce-impl! type-tag proto fn)
-    (register-protocol-procedure type-tag proto method fn (not (jolt-nil? impl)))))
-;; IMPL? is #f when FN only refuses the call (a nil impl): it is no method of the type
-;; then, so a lookup by method name alone -- Object's toString of a type that extends a
-;; protocol with one -- does not see it.
-(define (register-protocol-procedure type-tag proto method fn impl?)
+    (register-protocol-procedure type-tag proto method fn
+                                 (and class-method? (not (jolt-nil? impl))))))
+;; METHOD? is #f when FN is no method of the type's class -- extend filed it, or it
+;; only refuses the call (a nil impl) -- and then the by-method index leaves it out.
+(define (register-protocol-procedure type-tag proto method fn method?)
   ;; the epoch bump, the two check-then-creates and the impl write are ONE step:
   ;; split, two threads extending the same type each build their own inner table
   ;; and the second overwrite drops the first's impl entirely.
@@ -308,7 +314,7 @@
                    (let ((h (make-hashtable string-hash string=?))) (hashtable-set! ti proto h) h))))
       (hashtable-set! pi method fn)
       ;; the by-method index of the same impl, inside the same critical section
-      (if impl?
+      (if method?
           (tmi-add! type-tag proto method fn)
           (tmi-drop! type-tag proto (list method)))))
   ;; mirror onto the type's descriptor ptable (record types only — a host tag
@@ -359,17 +365,7 @@
        (hashtable-ref pi extend-mark #f)
        (not (hashtable-ref pi inline-mark #f))
        #t))
-;; ...and the impl of no-arg METHOD the type's class has, leaving out one only an
-;; extended protocol gives it: on the JVM that adds no method to the class.
-(define (find-class-nullary-method type-tag method)
-  (let ((ti (hashtable-ref type-registry type-tag #f)))
-    (let loop ((es (tmi-entries type-tag method)))
-      (cond ((null? es) #f)
-            ((and (proc-accepts? (cdar es) 1)
-                  (not (and ti (extend-impl-table? (hashtable-ref ti (caar es) #f)))))
-             (cdar es))
-            (else (loop (cdr es)))))))
-;; The impl for METHOD under any protocol this type implements — one ref into
+;; The impl for METHOD the type's class has, under any protocol — one ref into
 ;; the by-method index, first registration wins. This is the hot one (every
 ;; record collection op asks it), so it neither locks nor allocates.
 (define (find-method-any-protocol type-tag method)
@@ -1354,7 +1350,14 @@
                     ((hashtable-ref chez-simple-name-tag type-name #f))
                     (else (throw-jvm 'IllegalArgumentException
                             (string-append "Unable to resolve classname: " type-name))))))
-    (register-protocol-method tag proto-name method-name fn)
+    ;; a jolt type that declares PROTO itself keeps its methods the class's own, and
+    ;; a host interface named where a protocol belongs (the JVM refuses both) has
+    ;; only the by-method index to be found through
+    (register-impl! tag proto-name method-name fn
+                    (or (not (proto-key-qualified? proto-name))
+                        (let* ((ti (hashtable-ref type-registry tag #f))
+                               (pi (and ti (hashtable-ref ti proto-name #f))))
+                          (and pi (hashtable-ref pi inline-mark #f) #t))))
     (mark-extend! tag proto-name)
     jolt-nil))
 
@@ -1695,14 +1698,11 @@
 (def-var! "clojure.core" "__core-reduce-impls-done!"
   (lambda () (set! reduce-core-loading? #f) jolt-nil))
 ;; The impl of PROTO's METHOD to weigh for V: the one V's own type or reify gives,
-;; else, when ANY? says one may matter, whatever the protocol resolves to. A
-;; record with no method of that name at all is settled by jrec-method's cache.
+;; else, when ANY? says one may matter, whatever the protocol resolves to. What a
+;; record's type gives is jrec-proto-method's cache.
 (define (reduce-impl-for proto method v any?)
   (or (cond ((jrec? v)
-             (and (jrec-method v method)
-                  (let ((desc (jrec-desc v)))
-                    (or (find-protocol-method-desc desc proto method)
-                        (find-protocol-method (jrdesc-rtag desc) proto method)))))
+             (jrec-proto-method v proto method))
             ((jreify? v)
              (and (member proto (jreify-protos v))
                   (not (reify-proto-retired? v proto))

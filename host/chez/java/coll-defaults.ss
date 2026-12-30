@@ -20,13 +20,6 @@
 (define (cd-truthy? x) (jolt-truthy? x))
 (define (cd-size self) (jnum->exact (cd-call self "size")))
 (define (cd-elems c) (seq->list (jolt-seq c)))
-;; Collection.contains on any argument collection, as the JDK calls it: through
-;; the argument's own contains, so a TreeSet's comparator or a HashSet's hash
-;; decides.
-(define (cd-has? c x)
-  (cond ((pset? c) (jolt-contains? c x))
-        ((jhost? c) (cd-truthy? (cd-call c "contains" x)))
-        (else (and (exists (lambda (e) (objects-equals? x e)) (cd-elems c)) #t))))
 ;; a walk through ITERATOR, removing what DROP? picks; #t when anything went
 (define (cd-iter-remove! self drop?)
   (let ((it (cd-call self "iterator")))
@@ -66,7 +59,7 @@
 ;; receiver, removes each element C gives (so a Hashtable's key set refuses a nil
 ;; in it, and a TreeSet compares with its own order).
 (define (cd-remove-all! self c)
-  (jutil-need-arg c)
+  (jutil-need-coll c)
   (let ((xs (and (rd-instance-of? "java.util.Set" self) (jutil-arg-elems c))))
     (if (and xs (fx>? (cd-size self) (length xs)))
         (fold-left (lambda (gone? x) (or (cd-truthy? (cd-call self "remove" x)) gone?)) #f xs)
@@ -84,7 +77,7 @@
                        (fold-left (lambda (ch x) (or (cd-truthy? (cd-call self "add" x)) ch)) #f (jutil-arg-elems c))))
     (list "remove" 1 cd-remove)
     (list "removeAll" 1 cd-remove-all!)
-    (list "retainAll" 1 (lambda (self c) (jutil-need-arg c) (cd-iter-remove! self (lambda (x) (not (cd-has? c x))))))
+    (list "retainAll" 1 (lambda (self c) (jutil-need-coll c) (cd-iter-remove! self (lambda (x) (not (cd-has? c x))))))
     (list "removeIf" 1 (lambda (self p) (jutil-need-arg p) (cd-iter-remove! self (lambda (x) (cd-truthy? (jolt-fi-call p "test" x))))))
     (list "clear" 0 (lambda (self) (cd-iter-remove! self (lambda (x) #t)) jolt-nil))
     (list "toArray" 0 (lambda (self) (cd-to-array (cd-elems self) '())))
@@ -377,7 +370,7 @@
     (list "isEmpty" 0 (lambda (self) (fx=? 0 (cd-size self))))
     (list "containsValue" 1 (lambda (self x) (and (exists (lambda (e) (objects-equals? x (cd-ev e))) (cd-map-entries self)) #t)))
     (list "getOrDefault" 2 (lambda (self k d) (let ((v (cd-map-ref self k))) (if (eq? v cd-absent) d v))))
-    (list "putAll" 1 (lambda (self m) (for-each (lambda (e) (cd-call self "put" (cd-ek e) (cd-ev e))) (jutil-arg-elems m)) jolt-nil))
+    (list "putAll" 1 (lambda (self m) (for-each (lambda (e) (cd-call self "put" (cd-ek e) (cd-ev e))) (jutil-map-arg-elems m)) jolt-nil))
     (list "putIfAbsent" 2 (lambda (self k v)
                             (let ((old (cd-call self "get" k)))
                               (if (jolt-nil? old) (cd-call self "put" k v) old))))

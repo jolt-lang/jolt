@@ -346,6 +346,9 @@
 (check "[(try (.put (java.util.TreeMap.) nil 1) (catch NullPointerException e :npe)) (try (let [m (java.util.TreeMap.)] (.put m :a 1) (.put m \"b\" 2)) (catch ClassCastException e :cce)) (= (java.util.TreeMap. {:a 1}) {:a 1}) (reduce-kv (fn [a k v] (conj a k v)) [] (java.util.TreeMap. {2 :b 1 :a}))]"
        "[:npe :cce true [1 :a 2 :b]]")
 
+(check "(vec (for [c [[\"A\"] [\"A\" \"B\"] #{\"A\" \"b\"} [] {1 2}]] (let [s (java.util.TreeSet. (comparator (fn [a b] (neg? (compare (.toLowerCase a) (.toLowerCase b))))))] (.addAll s [\"a\" \"b\"]) (try [(.removeAll s c) (vec s)] (catch ClassCastException e :cce)))))"
+       "[[true [\"b\"]] [false [\"a\" \"b\"]] [true [\"a\"]] [false [\"a\" \"b\"]] :cce]")
+
 ;; the constructor's Collection check is jutil-colls.ss's, which this boot loads
 (check "[(vec (java.util.TreeSet. [3 1 2])) (vec (java.util.TreeSet. '(2 1))) (vec (java.util.TreeSet. #{2 1})) (vec (java.util.TreeSet. (map inc [2 1]))) (try (java.util.TreeSet. 1) (catch Throwable e :refused))]"
        "[[1 2 3] [1 2] [1 2] [2 3] :refused]")
