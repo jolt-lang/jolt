@@ -72,60 +72,33 @@
 ;;
 ;; An array class has neither of its own: the JVM spells both as the component's
 ;; followed by one "[]" per dimension (String[], int[][]).
-;; A $ segment that starts with an ASCII digit is an anonymous class ($1) or a
-;; local class ($1Local): neither has a canonical name, and getSimpleName is ""
-;; for anonymous and the digits stripped for local. Scan the final dotted
-;; segment only: a $ before the last dot is a top-level name's own character.
-(define (hsc-digit-char? c) (and (char>=? c #\0) (char<=? c #\9)))
-(define (hsc-anon-or-local-segment? cn)
-  (let ((n (string-length cn)))
-    (let ((start (let loop ((i (fx- n 1)))
-                   (cond ((fx<? i 0) 0)
-                         ((char=? (string-ref cn i) #\.) (fx+ i 1))
-                         (else (loop (fx- i 1)))))))
-      (let loop ((i start))
-        (cond ((fx>=? i n) #f)
-              ((and (char=? (string-ref cn i) #\$)
-                    (fx<? (fx+ i 1) n)
-                    (hsc-digit-char? (string-ref cn (fx+ i 1))))
-               #t)
-              (else (loop (fx+ i 1))))))))
-;; Last $ segment of CN when it starts with digits: (all-digits? . start-index).
+;; A nested segment that starts with a digit is an anonymous class (Collections$1),
+;; whose simple name is "", or a local one ($1Local), whose simple name is what
+;; follows the digits. Neither has a canonical name, nor has a class nested in one.
+(define (hsc-digit-at? s i)
+  (and (fx<? i (string-length s)) (char<=? #\0 (string-ref s i) #\9)))
 (define (hsc-simple-name cn)
   (let ((arr (hsc-array-parts cn)))
     (if arr
         (hsc-array-spelling (hsc-simple-name (car arr)) (cdr arr))
-        (let* ((n (string-length cn))
-               (start (let loop ((i (fx- n 1)))
-                        (cond ((fx<? i 0) 0)
-                              ((char=? (string-ref cn i) #\.) (fx+ i 1))
-                              (else (loop (fx- i 1))))))
-               (dollar (let loop ((i (fx- n 1)))
-                         (cond ((fx<? i start) #f)
-                               ((char=? (string-ref cn i) #\$) i)
-                               (else (loop (fx- i 1))))))
-               (seg (fx+ (if dollar dollar (fx- start 1)) 1)))
-          (if (and (fx<? seg n) (hsc-digit-char? (string-ref cn seg)))
-              (let loop ((j seg))
-                (cond ((fx>=? j n) "")
-                      ((hsc-digit-char? (string-ref cn j)) (loop (fx+ j 1)))
-                      (else (substring cn j n))))
-              (let ((i (hsc-nesting-dollar cn)))
-                (if i (substring cn (fx+ i 1) n) (hsc-last-segment cn))))))))
+        (let ((i (hsc-nesting-dollar cn)))
+          (if i
+              (let loop ((j (fx+ i 1)))
+                (if (hsc-digit-at? cn j) (loop (fx+ j 1)) (substring cn j (string-length cn))))
+              (hsc-last-segment cn))))))
 (define (hsc-canonical-name cn)
   (let ((arr (hsc-array-parts cn)))
     (if arr
         (let ((base (hsc-canonical-name (car arr))))
-          (if (jolt-nil? base)
-              jolt-nil
-              (hsc-array-spelling base (cdr arr))))
-        (if (hsc-anon-or-local-segment? cn)
-            jolt-nil
-            (let ((i (hsc-nesting-dollar cn)))
-              (if i
-                  (string-append (hsc-canonical-name (substring cn 0 i))
-                                 "." (substring cn (fx+ i 1) (string-length cn)))
-                  cn))))))
+          (if (jolt-nil? base) base (hsc-array-spelling base (cdr arr))))
+        (let ((i (hsc-nesting-dollar cn)))
+          (cond ((not i) cn)
+                ((hsc-digit-at? cn (fx+ i 1)) jolt-nil)
+                (else
+                 (let ((outer (hsc-canonical-name (substring cn 0 i))))
+                   (if (jolt-nil? outer)
+                       outer
+                       (string-append outer "." (substring cn (fx+ i 1) (string-length cn)))))))))))
 (define (hsc-array-spelling base dims)
   (if (fx=? dims 0) base (hsc-array-spelling (string-append base "[]") (fx- dims 1))))
 
