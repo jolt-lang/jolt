@@ -63,4 +63,6 @@
 (defn -main [& args]
   (case (first args)
     "memory" (memory)
-    (answers)))
+    (answers))
+  ;; or the futures' idle threads hold the exit for a minute
+  (shutdown-agents))
