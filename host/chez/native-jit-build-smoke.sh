@@ -1,0 +1,98 @@
+#!/bin/sh
+
+# native-jit-build smoke: where a jolt build binary's native regions come from.
+#   --jit            MIR is linked into the binary, so it compiles the regions it
+#                    makes while it runs (native-fn, :specialize); the ones the
+#                    build knew are still cc's.
+#   no C compiler    the build warns and links MIR in, which compiles every region
+#                    when the program starts; --no-jit makes that an error again.
+#   neither          the binary has no JIT: no library the environment names
+#                    gives it one, and it does not carry the Clojure compiler
+#                    for variants it can never make.
+root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$root"
+jolt="${JOLT_BIN:-target/release/jolt}"
+case "$jolt" in /*) ;; *) jolt="$root/$jolt" ;; esac
+app="$root/test/chez/native-jit-app"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+nocc="$work/no-such-cc"
+fails=0
+fail() { echo "  FAIL: $1"; [ -n "$2" ] && printf '%s\n' "$2"; fails=$((fails + 1)); }
+same() { # label want got
+  [ "$2" = "$3" ] || fail "$1" "--- want ---
+$2
+--- got ----
+$3"
+}
+# build OUT NS ARGS...; the log is OUT.log
+build() {
+  b_out="$work/$1"; b_ns="$2"; shift 2
+  JOLT_PWD="$app" "$jolt" build -m "$b_ns" -o "$b_out" "$@" >"$b_out.log" 2>&1
+}
+built() { build "$@" || fail "$1: jolt build exited non-zero" "$(tail -20 "$work/$1.log")"; }
+run() { r_out="$1"; shift; (cd / && env -u JOLT_MIR_LIB "$work/$r_out" "$@" 2>&1); }
+size() { wc -c <"$work/$1" | tr -d ' '; }
+
+answers='jit true
+known 14.0
+made 49
+overflow ArithmeticException: integer overflow
+helper 4.0
+macro 42
+text 9.0
+array [0.0 0.5 1.0]
+threads true
+kept 42.0
+same true'
+
+have_cc=0; command -v cc >/dev/null 2>&1 && have_cc=1
+
+if [ $have_cc = 1 ]; then
+  echo "native-jit-build smoke: --jit"
+  built jit app.main --jit
+  same "--jit: a region the build knew is cc's, one the program makes is the JIT's" "$answers
+how (:jit :linked)" "$(run jit)"
+  kb="$(run jit memory | sed -n 's/^kb-per-region //p')"
+  # MIR's own data for one region is ~800 KB; the code and constants ~20
+  { [ -n "$kb" ] && [ "$kb" -lt 200 ]; } || fail "a region keeps ${kb:-?} KB once made, want under 200"
+  echo "  (${kb:-?} KB a region)"
+  built sgn app.main --jit --signable
+  same "--jit --signable" "$answers
+how (:jit :linked)" "$(run sgn)"
+
+  echo "native-jit-build smoke: no JIT asked for"
+  built plain app.main
+  got="$(run plain)"
+  case "$got" in "jit false
+known 14.0
+made UnsupportedOperationException: "*--jit*) ;; *) fail "a binary without --jit says how to get one" "$got" ;; esac
+  for lib in "$root"/target/mir/libjoltmir.*; do
+    case "$lib" in *.dylib|*.so|*.dll)
+      got="$(cd / && JOLT_MIR_LIB="$lib" "$work/plain" 2>&1 | head -1)"
+      same "a binary built without a JIT takes none from the environment" "jit false" "$got" ;; esac
+  done
+  built known app.regions
+  built spec app.spec
+  same "a specialized region without a JIT runs as written" "3.0 variants 0" "$(run spec)"
+  [ "$(size spec)" -lt $(($(size known) + 2000000)) ] ||
+    fail "a :specialize region keeps the compiler in a binary with no JIT ($(size spec) bytes, $(size known) without it)"
+  built specjit app.spec --jit
+  same "--jit compiles a specialized region's variants" "3.0 variants 1" "$(run specjit)"
+fi
+
+echo "native-jit-build smoke: no C compiler"
+JOLT_CC="$nocc"; export JOLT_CC
+built nocc app.regions
+grep -q 'no C compiler' "$work/nocc.log" || fail "the build says it has no C compiler" "$(cat "$work/nocc.log")"
+same "without a C compiler MIR compiles every region" "15.0 49 integer overflow
+regions (:jit)" "$(run nocc)"
+built noccmake app.main --jit
+same "--jit needs no C compiler" "$answers
+how (:jit)" "$(run noccmake)"
+if build refused app.regions --no-jit; then fail "--no-jit without a C compiler still built"
+else grep -q 'C compiler' "$work/refused.log" || fail "--no-jit names what is missing" "$(cat "$work/refused.log")"; fi
+unset JOLT_CC
+
+[ $fails = 0 ] || { echo "native-jit-build smoke: $fails failure(s)"; exit 1; }
+echo "native-jit-build smoke: OK"

@@ -423,8 +423,15 @@
             ""))
       ""))
 
+;; macOS has /usr/bin/cc whether or not the command line tools it runs are there;
+;; without them, running it only opens the installer.
 (define (bld-have-cc?)
-  (and (jolt-which (bld-cc)) #t))
+  (let ((path (jolt-which (bld-cc))))
+    (and path
+         (or (not bld-osx?)
+             (not (string=? (path-parent path) "/usr/bin"))
+             (let-values (((status out) (jolt-run-capture '("xcode-select" "-p"))))
+               (eqv? status 0))))))
 
 (define (bld-check-toolchain)
   (let ((hint (if (bld-cross?)
@@ -1889,34 +1896,100 @@
 ;; binary each site's (jolt-native-entry sym) finds its entry and runs as C.
 ;; -ffp-contract=off: a fused multiply-add rounds once where the JIT (MIR, which
 ;; never fuses) rounds twice, and a region must answer the same in both.
+;;
+;; Without a C compiler they stay in the program as C and MIR, linked in
+;; (bld-link-mir?), compiles each when its call site loads.
 (define (bld-add-native-regions! natives out-path)
   (let ((regions (jolt-native-registered)))
-    (if (null? regions)
-        natives
-        (let* ((dir (string-append out-path ".build"))
-               (c (string-append dir "/jolt-native-regions.c"))
-               (o (string-append dir "/jolt-native-regions.o"))
-               (log (string-append o ".log")))
-          (unless (bld-have-cc?)
-            (error 'jolt-build
-              "native regions compile to C: jolt build needs a C compiler (JOLT_CC, or cc on PATH)"))
-          (bld-mkdir-p dir)
-          (let ((p (open-output-file c 'replace)))
-            (for-each (lambda (r) (put-string p (cdr r)) (newline p)) regions)
-            (close-port p))
-          (let ((rc (bld-system->log
-                     (string-append (bld-cc) " " (bld-arch-flag)
-                                    " -O2 -ffp-contract=off -fPIC -c " (bld-sh-quote c)
-                                    " -o " (bld-sh-quote o))
-                     log)))
-            (bld-echo-log log)
-            (unless (zero? rc)
-              (error 'jolt-build (string-append "compiling native regions failed: " c))))
-          (display (string-append "jolt build: compiled " (number->string (length regions))
-                                  " native region(s)\n"))
-          (make-pvec (list->vector
-                      (append (seq->list natives)
-                              (list (make-pvec (vector "static" "object" o))))))))))
+    (cond
+      ((null? regions) natives)
+      ((bld-have-cc?) (bld-compile-native-regions natives out-path regions))
+      ((eq? (bld-jit) 'off)
+       (error 'jolt-build
+         "native regions compile to C: jolt build needs a C compiler (JOLT_CC, or cc on PATH), or a build without --no-jit"))
+      ((not (bld-mir-available?))
+       (error 'jolt-build
+         "native regions compile to C: jolt build needs a C compiler (JOLT_CC, or cc on PATH); this jolt has no JIT to use instead"))
+      (else
+       (for-each
+         (lambda (r)
+           (when (bld-contains? (cdr r) "/* defextern :header */")
+             (error 'jolt-build
+               (string-append "native region " (car r) " calls a C function through its :header, which the machine"
+                              " the binary runs on may not have: jolt build needs a C compiler for it (JOLT_CC, or cc on PATH)"))))
+         regions)
+       (display (string-append
+                  "jolt build: warning: no C compiler (JOLT_CC, or cc on PATH), so the binary compiles its "
+                  (number->string (length regions)) " native region(s) as it starts, with MIR;\n"
+                  "  they run slower than a C compiler's (--no-jit makes this an error)\n"))
+       (unless (eq? (bld-jit) 'on) (bld-jit 'regions))
+       natives))))
+
+(define (bld-compile-native-regions natives out-path regions)
+  (let* ((dir (string-append out-path ".build"))
+         (c (string-append dir "/jolt-native-regions.c"))
+         (o (string-append dir "/jolt-native-regions.o"))
+         (log (string-append o ".log")))
+    (bld-mkdir-p dir)
+    (let ((p (open-output-file c 'replace)))
+      (for-each (lambda (r) (put-string p (cdr r)) (newline p)) regions)
+      (close-port p))
+    (let ((rc (bld-system->log
+               (string-append (bld-cc) " " (bld-arch-flag)
+                              " -O2 -ffp-contract=off -fPIC -c " (bld-sh-quote c)
+                              " -o " (bld-sh-quote o))
+               log)))
+      (bld-echo-log log)
+      (unless (zero? rc)
+        (error 'jolt-build (string-append "compiling native regions failed: " c))))
+    (display (string-append "jolt build: compiled " (number->string (length regions))
+                            " native region(s)\n"))
+    (make-pvec (list->vector
+                (append (seq->list natives)
+                        (list (make-pvec (vector "static" "object" o))))))))
+
+;; Whether the binary compiles native regions itself, with MIR linked into it:
+;;   'on       --jit: it makes regions as it runs (jolt.native/native-fn, and a
+;;             :specialize region's variants), so it keeps jolt's compiler too
+;;   'regions  no C compiler: it compiles the regions the program was built with
+;;   'off      --no-jit
+;;   'auto     neither flag; 'regions when it comes to that
+(define bld-jit (make-parameter 'auto))
+(define (bld-link-mir?) (and (memq (bld-jit) '(on regions)) #t))
+;; What makes a region at run time, baked into a --jit binary (native.clj).
+(define bld-jit-namespace "jolt.native.make")
+
+;; MIR as jolt links it into itself: embedded in a self-contained jolt, else what
+;; make mirlib left beside the library JOLT_MIR_LIB names. A list of paths under
+;; BUILDDIR (or in the checkout), or #f.
+(define bld-mir-object-names '("mir.o" "mir-gen.o" "c2mir.o" "jolt_mir.o"))
+(define (bld-mir-checkout-objects)
+  (let* ((lib (getenv "JOLT_MIR_LIB"))
+         (os (if (and lib (not (string=? lib "")))
+                 (map (lambda (n) (string-append (path-parent lib) "/" n)) bld-mir-object-names)
+                 '())))
+    (and (pair? os) (for-all file-exists? os) os)))
+(define (bld-mir-embedded?) (and (jolt-embedded-bytes "stub/mir.o") #t))
+(define (bld-mir-available?) (or (bld-mir-embedded?) (and (bld-mir-checkout-objects) #t)))
+(define (bld-mir-objects builddir)
+  (if (bld-mir-embedded?)
+      (map (lambda (n)
+             (let ((path (string-append builddir "/" n)))
+               (jolt-spill-embedded! (string-append "stub/" n) path)
+               path))
+           bld-mir-object-names)
+      (or (bld-mir-checkout-objects)
+          (error 'jolt-build "this jolt carries no MIR to link into the binary"))))
+
+;; bld-native-link-flags, and MIR when the binary takes it.
+(define (bld-link-flags natives builddir)
+  (let ((flags (bld-native-link-flags natives)))
+    (if (bld-link-mir?)
+        (string-append flags (if (string=? flags "") "" " ")
+                       (apply string-append
+                         (map (lambda (o) (string-append (bld-sh-quote o) " ")) (bld-mir-objects builddir)))
+                       "-lm")
+        flags)))
 
 (define (bld-emit-natives out natives which)
   (for-each
@@ -2990,6 +3063,11 @@
   (when (and (bld-cross?) (> (string-length (bld-native-link-flags natives)) 0))
     (error 'jolt-build
       "cross build (--target) does not support :jolt/native archives yet (they need separate host and target archives)"))
+  (when (eq? (bld-jit) 'on)
+    (when (bld-cross?)
+      (error 'jolt-build "cross build (--target) does not support --jit yet (a target pack carries no MIR)"))
+    (unless (bld-mir-available?)
+      (error 'jolt-build "--jit links MIR into the binary, and this jolt carries none (it has no code generator for this machine, or was built with JOLT_NO_MIR)")))
   (when (> (string-length (bld-native-link-flags natives)) 0)
     ;; :static natives are cc-linked into the binary, so a C compiler must be on
     ;; PATH — the self-contained jolt bundles the Chez kernel (libkernel.a +
@@ -3071,6 +3149,7 @@
   ;; And the stack depth limit (rt.ss jolt-install-stack-limit!): a runaway
   ;; recursion throws StackOverflowError instead of growing the heap.
   (put-string out "(jolt-install-stack-limit!)\n")
+  (put-string out (if (eq? (bld-jit) 'on) "(jolt-native-built! #t)\n" "(jolt-native-built! #f)\n"))
   (put-string out "(scheme-start\n  (lambda args\n")
   (bld-emit-startup-profile-mark! out "scheme-start begin")
   ;; Shutdown hooks (`:shutdown` on a jolt.process, jolt.host/
@@ -3190,7 +3269,7 @@
                     "" (and drop-compiler? (not (bld-tgt-nt?)))))
     (library?
      (build-shared entry-ns out-path mode builddir units boot boot-h
-                   (bld-native-link-flags natives)))
+                   (bld-link-flags natives builddir)))
     ;; --signable: same-machine executable, but the caller wants a
     ;; structurally complete (and therefore strictly signable) binary
     ;; even though this jolt carries the embedded stub. Checked before
@@ -3200,22 +3279,23 @@
     ;; kernel it carries (jolt#1255): no Chez install, just cc.
     ((and (bld-signable) (bld-embedded-kernel?))
      (build-self-contained-cc entry-ns out-path mode builddir units boot boot-h main-c
-                              (bld-native-link-flags natives)
+                              (bld-link-flags natives builddir)
                               (and drop-compiler? (not bld-nt?))))
     ((bld-signable)
      (build-with-cc entry-ns out-path mode builddir units boot boot-h main-c
-                    (bld-native-link-flags natives)
+                    (bld-link-flags natives builddir)
                     (and drop-compiler? (not bld-nt?))))
     ;; petite-only is POSIX-only: on Windows jolt-foreign-proc-safe still
     ;; evals its foreign-procedure forms (fasl relocations abort the boot
     ;; there), and eval needs the compiler boot resident.
     ((jolt-embedded-bytes "stub/launcher")
+     ;; with nothing else to link, the prebuilt stub that has MIR needs no cc
      (build-self-contained entry-ns out-path mode builddir units boot
-                           (bld-native-link-flags natives)
+                           (if (string=? (bld-native-link-flags natives) "") "" (bld-link-flags natives builddir))
                            (and drop-compiler? (not bld-nt?))))
     (else
      (build-with-cc entry-ns out-path mode builddir units boot boot-h main-c
-                    (bld-native-link-flags natives)
+                    (bld-link-flags natives builddir)
                     (and drop-compiler? (not bld-nt?))))))
 
 (define (build-binary entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
@@ -3225,6 +3305,7 @@
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (ei-profile-init!)
   (bld-check-includes! includes)
+  (when (eq? (bld-jit) 'on) (set! includes (append includes (list bld-jit-namespace))))
   (let ((out-path (bld-output-path out-path library?)))
   (bld-check-build-preconditions! out-path mode natives library?)
    ;; 1. record app namespaces in dependency order as they finish loading.
@@ -4763,7 +4844,7 @@
     (bld-clear-output! out-path)
     (if (> (string-length native-link) 0)
         (bld-relink-stub builddir native-link out-path)
-        (jolt-spill-embedded! "stub/launcher" out-path))
+        (jolt-spill-embedded! (if (bld-link-mir?) "stub/launcher-jit" "stub/launcher") out-path))
     ;; link: stub bytes ++ boot ++ frame, then make it executable.
     (jolt-append-payload-file! out-path boot)
     (jolt-chmod-755 out-path)
@@ -5221,6 +5302,12 @@
     (cond ((or (null? o) (< i 0)) #f)
           ((= i 0) (jolt-truthy? (car o)))
           (else (loop (cdr o) (- i 1))))))
+;; optional trailing jit, index 8: true (--jit), false (--no-jit), nil for neither
+(define (bld-opt-jit opt i)
+  (let loop ((o opt) (i i))
+    (cond ((or (null? o) (< i 0)) 'auto)
+          ((= i 0) (cond ((jolt-nil? (car o)) 'auto) ((jolt-truthy? (car o)) 'on) (else 'off)))
+          (else (loop (cdr o) (- i 1))))))
 ;; optional trailing profile, index 7: nil, "gen" (--profile-gen), or a vector
 ;; of profile files (--profile-use)
 (define (bld-opt-profile opt i)
@@ -5239,6 +5326,7 @@
     ;; registered with the profiler, so it would write no counts at all.
     (parameterize ((bld-boot-mode (if (bld-profile-gen?) 'plain (bld-opt-boot-mode opt 2)))
                    (bld-signable (bld-opt-bool opt 4))
+                   (bld-jit (bld-opt-jit opt 8))
                    (bld-exclude-resources (bld-opt-strs opt 6)))
       (build-binary (jolt-str-render-one entry)
                     (jolt-str-render-one out)
@@ -5252,6 +5340,7 @@
   (lambda (entry out mode natives embed-dirs ext-roots direct-link? tree-shake? . opt)
     (parameterize ((bld-target (bld-opt-str opt 0)) (bld-target-pack (bld-opt-str opt 1))
                    (bld-boot-mode (bld-opt-boot-mode opt 2))
+                   (bld-jit (bld-opt-jit opt 8))
                    (bld-exclude-resources (bld-opt-strs opt 6))
                    (bld-block-profile (bld-opt-profile opt 7)))
       (build-binary (jolt-str-render-one entry)

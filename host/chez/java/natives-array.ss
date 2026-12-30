@@ -2172,32 +2172,40 @@
 ;; loads, so a build served from the AOT cache sees the same set as one that
 ;; macroexpanded. Kept for the life of the process, as the JIT's code is: a
 ;; program that makes regions at runtime (native-fn) holds each distinct one.
-;; The table answers a lookup; the list keeps the order they loaded in.
+;; The table answers a lookup; the list keeps the order they loaded in. The C is
+;; kept compressed: a region's is 10 KB of text, a Scheme string four times that,
+;; and most of it the prelude every region repeats.
 (define jolt-native-regions '())
 (define jolt-native-region-table (make-hashtable string-hash string=?))
 (define jolt-native-regions-mutex (make-mutex))
 ;; A name is a hash of the C, so the same name with other C is a collision:
 ;; raised, since the second region would otherwise run the first one's code.
+(define (jolt-native-pack src) (bytevector-compress (string->utf8 src)))
+(define (jolt-native-unpack bv) (utf8->string (bytevector-uncompress bv)))
 (define (jolt-native-register! sym src)
-  (let ((clash
+  (let* ((packed (jolt-native-pack src))
+         (clash
          (jolt-with-mutex jolt-native-regions-mutex
            (let ((had (hashtable-ref jolt-native-region-table sym #f)))
              (cond
                ((not had)
-                (hashtable-set! jolt-native-region-table sym src)
-                (set! jolt-native-regions (cons (cons sym src) jolt-native-regions))
+                (hashtable-set! jolt-native-region-table sym packed)
+                (set! jolt-native-regions (cons sym jolt-native-regions))
                 #f)
-               (else (not (string=? had src))))))))
+               (else (not (bytevector=? had packed))))))))
     (when clash
       (throw-jvm 'IllegalStateException
                  (string-append "native region " sym
                                 ": another region's C has the same name (a hash collision);"
                                 " change either region")))))
-(define (jolt-native-registered)
+(define (jolt-native-region-names)
   (jolt-with-mutex jolt-native-regions-mutex (reverse jolt-native-regions)))
 (define (jolt-native-source sym)
-  (jolt-with-mutex jolt-native-regions-mutex
-    (hashtable-ref jolt-native-region-table sym #f)))
+  (let ((packed (jolt-with-mutex jolt-native-regions-mutex
+                  (hashtable-ref jolt-native-region-table sym #f))))
+    (and packed (jolt-native-unpack packed))))
+(define (jolt-native-registered)
+  (map (lambda (sym) (cons sym (jolt-native-source sym))) (jolt-native-region-names)))
 
 ;; --- the JIT ------------------------------------------------------------------
 ;; A region not linked into this process (the REPL, jolt run, the build process
@@ -2205,11 +2213,17 @@
 ;; the same C a build links, the first time its call site loads. The release
 ;; jolt links MIR in; anything else loads the object JOLT_MIR_LIB names, which
 ;; bin/jolt points at the checkout's target/mir/libjoltmir (make mirlib). There
-;; is no default path: one relative to the working directory would let a binary
-;; jolt build made (which carries no MIR, every region its program loads being
-;; linked into it) load whatever library sits under target/mir where it runs.
+;; is no default path: one relative to the working directory would load whatever
+;; library sits under target/mir there.
+;;
+;; A binary jolt build made has MIR only if it was linked in (jolt build --jit, or
+;; for want of a C compiler), and never loads one the environment names. Its
+;; launcher says which it is: 'jit can make regions as it runs, 'linked cannot,
+;; though MIR may still compile the regions it was built with.
+(define jolt-native-process 'jolt)
+(define (jolt-native-built! jit?) (set! jolt-native-process (if jit? 'jit 'linked)))
 (define (jolt-mir-object-path)
-  (let ((env (getenv "JOLT_MIR_LIB")))
+  (let ((env (and (eq? jolt-native-process 'jolt) (getenv "JOLT_MIR_LIB"))))
     (and env (not (string=? env "")) env)))
 
 ;; #(compile lookup error resolver-entry cpu-features feature-name) once MIR is
@@ -2275,9 +2289,11 @@
   (if (eq? jolt-mir-procs 'none)
       (string-append "it is not linked into this binary, and this process has no JIT"
                      (let ((path (jolt-mir-object-path)))
-                       (if path
-                           (string-append " (MIR: " path " not found)")
-                           " (no MIR linked in, and JOLT_MIR_LIB is unset)")))
+                       (cond
+                         ((not (eq? jolt-native-process 'jolt)) " (jolt build --jit links one in)")
+                         (path
+                          (string-append " (MIR: " path " not found)"))
+                         (else " (no MIR linked in, and JOLT_MIR_LIB is unset)"))))
       ;; interrupts off across the call: the resolver re-enters Scheme with C
       ;; frames on the stack, where no fiber may switch out
       (let ((m (begin (disable-interrupts)
@@ -2304,17 +2320,32 @@
      (let ((m (jolt-mir-module (substring sym 0 19))))
        (and (not (string? m)) (jolt-mir-lookup m sym))))))
 
-;; jolt.native/jit?: whether this process can compile a region (it has MIR).
-(define (jolt-native-jit?)
+(define (jolt-mir-present?)
   (jolt-with-mutex jolt-mir-mutex
     (unless jolt-mir-procs (set! jolt-mir-procs (jolt-mir-find!)))
     (not (eq? jolt-mir-procs 'none))))
+
+;; jolt.native/jit?: whether this process can make a region: it has MIR, and is
+;; not a binary built without --jit, which lacks what checks and compiles one.
+(define (jolt-native-jit?)
+  (and (not (eq? jolt-native-process 'linked)) (jolt-mir-present?)))
+
+;; The fn behind jolt.native/native-fn, (make params body ns). It lives in a
+;; namespace of its own, which sets it here as it loads, because it evals: a
+;; binary that reaches it keeps jolt's compiler, some 11 MB, and only a --jit one
+;; has a use for it. jolt loads the namespace on the first call; jolt build
+;; bakes it into a --jit binary.
+(define jolt-native-maker #f)
+(define (jolt-native-set-maker! f) (set! jolt-native-maker f))
+(define (jolt-native-get-maker)
+  (unless jolt-native-maker (load-namespace "jolt.native.make"))
+  jolt-native-maker)
 
 ;; jolt.native/cpu-features: the C macro of each CPU feature the JIT defines
 ;; when it compiles a region here (jolt_mir.c), as a jolt vector of strings;
 ;; empty without a JIT.
 (define (jolt-native-cpu-features)
-  (if (jolt-native-jit?)
+  (if (jolt-mir-present?)
       (let ((bits ((vector-ref jolt-mir-procs 4))) (name (vector-ref jolt-mir-procs 5)))
         (make-pvec
          (list->vector
@@ -2338,13 +2369,12 @@
 ;; a seq).
 (define (jolt-native-linked)
   (make-pvec (list->vector
-              (map (lambda (r)
-                     (let ((sym (car r)))
-                       (make-pvec (vector sym
-                                          (cond ((sa-foreign-entry? sym) "linked")
-                                                ((jolt-native-entry sym) "jit")
-                                                (else jolt-nil))))))
-                   (jolt-native-registered)))))
+              (map (lambda (sym)
+                     (make-pvec (vector sym
+                                        (cond ((sa-foreign-entry? sym) "linked")
+                                              ((jolt-native-entry sym) "jit")
+                                              (else jolt-nil)))))
+                   (jolt-native-region-names)))))
 
 ;; records-interop.ss jolt-checkcast-kind: an array's element kind, for the
 ;; cast a resolved call emits on a primitive array parameter.
