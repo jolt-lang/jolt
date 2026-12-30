@@ -14,10 +14,8 @@
  * flushed. A library's teardown frees state that a thread still inside the
  * library is using, though. OpenSSL's does, and an exit during a TLS handshake
  * died with SIGSEGV (#2481). The JVM ends through exit() too, and stops its
- * threads first; so does jolt_exe_end. It no longer runs Sscheme_deinit first:
- * daemon threads may still be live there, and stopping them calls into the
- * runtime, so the threads are stopped (and the runtime is left to the eventual
- * process exit) before exit() runs.
+ * threads first; so does jolt_exe_end. No main calls Sscheme_deinit before it:
+ * other threads still use the runtime, and so does stopping them.
  *
  * Stopping them has three parts:
  *
@@ -82,12 +80,6 @@
 /* Chez's request for a collection, from c/schsig.c. scheme.h doesn't have it. */
 extern void S_fire_collector(void);
 
-#if defined(_MSC_VER)
-#define JOLT_THREAD_LOCAL __declspec(thread)
-#else
-#define JOLT_THREAD_LOCAL _Thread_local
-#endif
-
 #ifndef _WIN32
 struct jolt_exe_thread {
   struct jolt_exe_thread *next, **link;
@@ -101,15 +93,14 @@ struct jolt_exe_thread {
 static struct jolt_exe_thread *jolt_exe_threads;
 static pthread_mutex_t exe_threads_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_key_t jolt_exe_thread_key;
-static JOLT_THREAD_LOCAL struct jolt_exe_thread *jolt_exe_self;
-static JOLT_THREAD_LOCAL int jolt_is_jolt_thread;
-static JOLT_THREAD_LOCAL int jolt_is_ender;
-static JOLT_THREAD_LOCAL int jolt_exe_deactivated;
-static int jolt_exe_ending;               /* 0 idle, 1 claiming/claimed, 2 claimed */
+static __thread struct jolt_exe_thread *jolt_exe_self;
+static __thread int jolt_is_jolt_thread;
+static __thread int jolt_is_ender;
+static __thread int jolt_exe_deactivated;
+static int jolt_exe_ending;               /* 1 once a thread is ending the process */
 static struct timespec jolt_exe_hold_end; /* CLOCK_MONOTONIC */
 static volatile int jolt_exe_holding;     /* signals park jolt threads only while 1 */
 static volatile int jolt_exe_held;
-static int jolt_exe_stopped_any;
 static int jolt_exe_dirty_stream_held;
 static void (*jolt_exe_hurry)(void);
 static void (*jolt_exe_disable_interrupts)(void);
@@ -131,13 +122,20 @@ static void jolt_exe_deactivate(void) {
 
 static void jolt_exe_thread_gone(void *p) {
   struct jolt_exe_thread *t = (struct jolt_exe_thread *)p;
+  int ending;
   pthread_mutex_lock(&exe_threads_mu);
-  *t->link = t->next;
-  if (t->next != NULL) t->next->link = t->link;
+  ending = __atomic_load_n(&jolt_exe_ending, __ATOMIC_ACQUIRE);
+  if (!ending) {
+    *t->link = t->next;
+    if (t->next != NULL) t->next->link = t->link;
+  }
   pthread_mutex_unlock(&exe_threads_mu);
-  /* Keep the thread marked as jolt's until its node is unlinked, so a hold
-     signal arriving while the destructor waits for the mutex still parks it
-     instead of letting it run free() concurrently with exit(). */
+  /* A thread that ends while the process does stays here: free() and the
+     destructors after this one would run beside exit(). The hold doesn't see to
+     it, since the thread-locals its handler reads can be gone by now (macOS
+     frees them in a destructor of its own). Its Scheme side is already gone, so
+     there is nothing to deactivate. */
+  if (ending) for (;;) pause();
   jolt_is_jolt_thread = 0;
   jolt_exe_self = NULL;
   free(t);
@@ -273,7 +271,6 @@ static void jolt_exe_stop_threads(void) {
   struct timespec end;
   long nap = 50;
   int sent = 0;
-  jolt_exe_stopped_any = 0;
   /* This thread takes part in no collection from here on, while staying active
      so the request keeps the other threads parked at their safe points. Then
      ask for one and hurry the others at their next trap check; no Scheme call.
@@ -288,13 +285,19 @@ static void jolt_exe_stop_threads(void) {
 
   /* The list is locked throughout, so no thread on it can end meanwhile. */
   pthread_mutex_lock(&exe_threads_mu);
-  for (t = jolt_exe_threads; t != NULL; t = t->next)
-    if (t != jolt_exe_self) { jolt_exe_stopped_any = 1; break; }
   end = jolt_exe_ms_from_now(JOLT_EXE_SETTLE_MS);
   while (!jolt_exe_settled() && jolt_exe_ms_until(&end) > 0) {
     jolt_exe_nap(nap);
     if (nap < 1000) nap *= 2;
+    /* again: only a thread that is inside C when asked is hurried */
+    if (jolt_exe_disable_interrupts && jolt_exe_hurry) jolt_exe_hurry();
   }
+
+#ifdef __GLIBC__
+  /* exit() takes the stream list's lock, so no thread may be stopped with it.
+     Only now: a thread in the middle of an fclose has had its time to finish. */
+  if (jolt_exe_io_list_lock) jolt_exe_io_list_lock();
+#endif
 
   jolt_exe_hold_end = jolt_exe_ms_from_now(JOLT_EXE_HOLD_MS);
   memset(&act, 0, sizeof act);
@@ -323,31 +326,50 @@ static void jolt_exe_stop_threads(void) {
    glibc's own, exported but in no header, as is its lock, which exit() takes too.
    The lock's owner is in no header either, and has been where it is since 2.17 at
    least. The symbols are resolved once in jolt_exe_init, never after threads stop
-   (dlsym takes _dl_load_lock, which a stopped thread may hold), and the list lock
-   is taken before stopping threads so no stopped thread can hold it. */
+   (dlsym takes _dl_load_lock, which a stopped thread may hold), and
+   jolt_exe_stop_threads has taken the list lock. */
 static void jolt_exe_unlock_streams(void) {
 #ifdef __GLIBC__
   struct stream_lock { int lock, count; void *owner; } *l;   /* its _IO_lock_t */
-  FILE **all = jolt_exe_io_list_all;
   FILE *f;
   struct jolt_exe_thread *t;
-  if (all == NULL) return;
   pthread_mutex_lock(&exe_threads_mu);
-  for (f = *all; f != NULL; f = f->_chain) {
+  for (f = jolt_exe_io_list_all ? *jolt_exe_io_list_all : NULL; f != NULL; f = f->_chain) {
     if ((l = (struct stream_lock *)f->_lock) == NULL) continue;
     for (t = jolt_exe_threads; t != NULL; t = t->next)
       if (t != jolt_exe_self && l->owner == (void *)t->self) {
-        if (f->_IO_write_ptr == f->_IO_write_base) {
+        if (f->_IO_write_ptr == f->_IO_write_base)
           __fsetlocking(f, FSETLOCKING_BYCALLER);
-        } else {
+        else
           jolt_exe_dirty_stream_held = 1;
-        }
         break;
       }
   }
   pthread_mutex_unlock(&exe_threads_mu);
+  if (jolt_exe_io_list_unlock) jolt_exe_io_list_unlock();
 #endif
 }
+
+/* stdout's and stderr's buffers, unless another thread has the lock. */
+static void jolt_exe_flush(void) {
+  if (ftrylockfile(stdout) == 0) { fflush(stdout); funlockfile(stdout); }
+  if (ftrylockfile(stderr) == 0) { fflush(stderr); funlockfile(stderr); }
+}
+
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__BIONIC__)
+/* musl's exit() takes the lock of every open stream and can't be told not to.
+   Does another thread have one of the three that can be asked about? For a
+   stream a library opened itself the exit waits, as any program's on musl does. */
+static int jolt_exe_stream_taken(void) {
+  FILE *std[3];
+  int i, taken = 0;
+  std[0] = stdin; std[1] = stdout; std[2] = stderr;
+  for (i = 0; i < 3; i++)
+    if (ftrylockfile(std[i]) == 0) funlockfile(std[i]);
+    else taken = 1;
+  return taken;
+}
+#endif
 
 /* The thread that took the shutdown signals (concurrency.ss jolt-arm-shutdown!)
    is held with the rest, so they get their default action back, on this thread:
@@ -368,79 +390,45 @@ static void jolt_exe_default_signals(void) {
   pthread_sigmask(SIG_UNBLOCK, &set, NULL);
 }
 #else /* _WIN32 */
-/* Windows: count the jolt worker threads jolt_exe_end's caller's process has
-   started. The count only grows; once any exists the CRT exit() handlers are
-   unsafe to run with them live, so Windows ends through _exit() (see below). */
-static JOLT_THREAD_LOCAL int jolt_is_jolt_thread;
+/* How many threads jolt has started. One that has ended still counts. */
 static volatile LONG jolt_exe_win_threads;
-static volatile LONG jolt_exe_win_ending;
-static JOLT_THREAD_LOCAL int jolt_exe_win_is_ender;
-static void jolt_exe_thread(void) {
-  if (jolt_is_jolt_thread) return;
-  jolt_is_jolt_thread = 1;
-  InterlockedIncrement(&jolt_exe_win_threads);
-}
+static void jolt_exe_thread(void) { InterlockedIncrement(&jolt_exe_win_threads); }
 #endif
 
-/* End the process with STATUS, from any thread. */
+/* End the process with STATUS, from any thread. On Windows only the main one gets
+   here, once: the others end the process through _exit (rt.ss jolt-c-exit). */
 static void jolt_exe_end(int status) {
 #ifdef _WIN32
-  if (InterlockedCompareExchange(&jolt_exe_win_ending, 1, 0) != 0) {
-    if (jolt_exe_win_is_ender) _exit(status);
-    for (;;) Sleep(INFINITE);
-  }
-  jolt_exe_win_is_ender = 1;
-  /* UCRT/MSVCRT's exit() runs atexit handlers and C++ static destructors before
-     ExitProcess ends the other threads, so live Jolt daemon threads continue
-     racing against native library teardown during main-thread exit. Once any
-     Jolt worker thread exists, terminate the process directly instead; the
-     count is conservative (threads that ended still count), which at worst
-     skips exit handlers for a program that has finished using threads. Flush C
-     streams while the process is still single-threaded at the target, as the
-     POSIX path does. */
+  /* exit() runs this program's own exit handlers and then ExitProcess, which ends
+     the other threads before it runs each DLL's. So the handlers that would run
+     beside jolt's threads are the ones linked into the program, and _exit() leaves
+     those out. */
   if (InterlockedCompareExchange(&jolt_exe_win_threads, 0, 0) > 0) {
     fflush(stdout);
     fflush(stderr);
     _exit(status);
   }
 #else
-  /* Re-entry by the winning thread is a C exit handler or destructor calling
-     exit(): recursive exit() is UB (and deadlocks musl), so end directly. */
-  if (jolt_is_ender) _exit(status);
-  int expected = 0;
-  if (!__atomic_compare_exchange_n(&jolt_exe_ending, &expected, 1, 0,
-                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-    /* A losing exit thread waits for the winner's end, inactive so a GC
-       rendezvous does not wait on it (the winner stays active so the
-       collection requested to stop the others cannot complete until exit). */
+  /* This thread again: a C exit handler has called back into jolt, which exits.
+     A second exit() is undefined, and musl's waits for the first. */
+  if (jolt_is_ender) { jolt_exe_flush(); _exit(status); }
+  if (__atomic_exchange_n(&jolt_exe_ending, 1, __ATOMIC_ACQ_REL)) {
+    /* A second thread that exits waits for the first one's end, inactive, so that
+       a collection the first one still takes part in doesn't wait for it. */
     jolt_exe_deactivate();
     for (;;) pause();
   }
   jolt_is_ender = 1;
-  __atomic_store_n(&jolt_exe_ending, 2, __ATOMIC_RELEASE);
 
-  /* Sscheme_deinit put back the disposition SIGPIPE had, and a reader that has
-     gone away must not replace the status. */
+  /* A reader that has gone away must not replace the status. */
   signal(SIGPIPE, SIG_IGN);
-  /* These can take as long as their reader does, so before anything is held. */
-  if (ftrylockfile(stdout) == 0) { fflush(stdout); funlockfile(stdout); }
-  if (ftrylockfile(stderr) == 0) { fflush(stderr); funlockfile(stderr); }
-
-#ifdef __GLIBC__
-  /* Take the list lock before stopping threads, so no stopped thread can hold
-     it while this thread waits for it. */
-  if (jolt_exe_io_list_lock) jolt_exe_io_list_lock();
-#endif
+  /* This can take as long as the reader does, so before anything is held. */
+  jolt_exe_flush();
   jolt_exe_stop_threads();
   jolt_exe_unlock_streams();
-#ifdef __GLIBC__
-  if (jolt_exe_io_list_unlock) jolt_exe_io_list_unlock();
-#endif
   jolt_exe_default_signals();
-#if defined(__linux__) && !defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__BIONIC__)
-  /* musl's __stdio_exit takes every open stream's lock; a stopped thread
-     blocked in stdio may hold one forever. Skip exit()'s flush there. */
-  if (jolt_exe_stopped_any) _exit(status);
+#if defined(__linux__) && !defined(__GLIBC__) && !defined(__BIONIC__)
+  if (jolt_exe_stream_taken()) _exit(status);
 #endif
 #ifdef __GLIBC__
   /* A dirty write stream was held by a stopped thread; its internal state may
@@ -454,8 +442,7 @@ static void jolt_exe_end(int status) {
 /* Sbuild_heap's custom_init, on the main thread. jolt_exe_end is registered so
  * an exit that starts on another thread, a signal's or Runtime.halt's ends the
  * process the same way (rt.ss jolt-c-exit). On Windows jolt_exe_thread is
- * registered so the main-thread exit can tell whether Jolt worker threads were
- * started. */
+ * registered so the main-thread exit can tell whether jolt has started any. */
 static void jolt_exe_init(void) {
   jolt_register_zlib();
 #ifndef _WIN32
