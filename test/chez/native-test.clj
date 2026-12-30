@@ -1232,6 +1232,10 @@
 ;; not whichever unsupported argument it was passed
 (check-reject "unknown function, unsupported argument" '[^long a]
               '((println "hi")) #"not allowed in a native region: println")
+;; a program that makes regions runs with *ns* at user, so its own helper's name
+;; means nothing there: say where the name was looked up
+(check-reject "a name nothing defines says where it was looked up" '[^long a]
+              '((no-such-helper a)) #"no-such-helper, which names nothing in native-test")
 (check-reject "unknown function, function argument" '[^doubles xs]
               '((map inc xs)) #"not allowed in a native region: map")
 ;; a literal carries no line of its own: report the enclosing form's
