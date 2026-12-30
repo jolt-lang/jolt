@@ -95,11 +95,11 @@
 ;; (right-to-left in practice). Force source order by binding operands to fresh
 ;; temps in a let* — but only when an effectful operand coexists with another
 ;; order-sensitive one (effectful, a var read or a capture's release), so hot
-;; calls over locals/consts stay un-wrapped.
+;; calls over locals/consts stay un-wrapped. An operand that is both, such as a
+;; fn holding the last use of a capture, is still one operand.
 (defn- needs-order? [nodes]
-  (let [e (count (remove side-effect-free? nodes))]
-    (and (>= e 1)
-         (>= (+ e (count (filter order-sensitive-read? nodes))) 2))))
+  (and (some (complement side-effect-free?) nodes)
+       (some? (next (filter (fn [n] (or (not (side-effect-free? n)) (order-sensitive-read? n))) nodes)))))
 
 ;; Does a host call's evaluation order show? Clojure evaluates the target, then
 ;; each arg, left to right, and a hinted arg is cast as soon as it is evaluated;

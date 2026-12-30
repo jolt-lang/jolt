@@ -121,7 +121,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `(nth array-list i)` no longer copies the list to read one element.
 - A `lazy-seq` read again after its body threw sees the captured locals the JVM would.
   `(lazy-seq (list z (f y)))` whose `(f y)` threw kept `z` for the second read, and
-  `(lazy-seq (list (f y) z))` had lost it, since v0.8.36.
+  `(lazy-seq (list (f y) z))` had lost it, since v0.8.36. A `loop` used as a value and
+  a `try` that is not the last thing evaluated let go of theirs as they start.
+- A `lazy-seq` whose body answers something that is not a seq, `(lazy-seq 1)`, runs the
+  body once. Each read ran it again, with its captured locals gone.
+- `(locking nil ...)` and `(monitor-enter nil)` throw NullPointerException. The body ran.
 - `count` of a `subList` whose list has since changed is a
   ConcurrentModificationException, as `.size` is.
 - `get` and `contains?` on a string or an array take a ratio, a `BigDecimal` or a

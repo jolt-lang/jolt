@@ -225,7 +225,9 @@
       (zero? n) (const nil)
       (= 1 n) (first v)
       :else (do-node (subvec v 0 (dec n)) (peek v)))))
-;; The fn a try or loop is wrapped in when its context asks for one.
+;; The fn a try or loop is wrapped in when its context asks for one. The node of
+;; one is marked :own-fn (own-fn), for the back end's release of ^:once captures.
+(defn- own-fn [node wrapped?] (if wrapped? (assoc node :own-fn true) node))
 (defn- wrapper-env [ctx form env]
   (assoc env :objx (objx-in ctx env [:fn nil (form-position form)]) :here :return
              :cx :expression))
@@ -577,7 +579,8 @@
           (update acc :body conj c)))))
 
 (defn- analyze-try [ctx form items env]
-  (let [env (if (wraps? (or (:here env) :expression) :try) (wrapper-env ctx form env) env)
+  (let [wrapped? (wraps? (or (:here env) :expression) :try)
+        env (if wrapped? (wrapper-env ctx form env) env)
         parts (reduce add-try-clause
                       {:body [] :catches [] :finally nil :finally? false}
                       (rest items))
@@ -603,7 +606,7 @@
         ;; finally is not a tail position in the first place and reports as such.
         benv (assoc env :recur-blocked :try)
         tenv (assoc env :recur-blocked :non-tail)
-        n {:op :try :body (analyze-body ctx (:body parts) benv :return)}
+        n (own-fn {:op :try :body (analyze-body ctx (:body parts) benv :return)} wrapped?)
         n (if (seq (:catches parts))
             (let [evar-name (gen-name "catch")
                   raw-name (gen-name "catch-raw")
@@ -894,8 +897,8 @@
         ;; (a form the loader runs on its own, a top-level do unrolled, has no
         ;; enclosing form: its own context then)
         here (if (and (map? hm) (get hm :jolt/up-context)) (or (:up-here env) (:here env)) (:here env))
-        env (if (and (wraps? (or here :expression) :loop) (not (same-objx? items)))
-              (wrapper-env ctx form env) env)
+        wrapped? (and (wraps? (or here :expression) :loop) (not (same-objx? items)))
+        env (if wrapped? (wrapper-env ctx form env) env)
         bvec (binding-vector items)
         rname (gen-name "loop")
         [pairs env*] (analyze-bindings ctx bvec env)
@@ -908,7 +911,7 @@
         ;; against THIS loop may only sit in tail position of its body.
         body-node (loop-body ctx (mapv first pairs) body-env #(analyze-body ctx (drop 2 items) % :return))]
     (check-recur-tails! body-node)
-    {:op :loop :bindings pairs :body body-node}))
+    (own-fn {:op :loop :bindings pairs :body body-node} wrapped?)))
 
 (defn- analyze-recur [ctx form items env]
   (count-recur!)
@@ -1371,7 +1374,9 @@
     (cond
       (and (nil? ns) (local? env nm))
         (let [h (get (:hints env) nm)
-              n (if h (assoc (local nm) :hint h) (local nm))]
+              n (if h (assoc (local nm) :hint h) (local nm))
+              ;; :unread, for the back end's release of ^:once captures
+              n (if (= :statement (:cx env)) (assoc n :unread true) n)]
           (if-let [k (get (:dcasts env) nm)] (assoc n :dcast k) n))
       ns (analyze-qualified-symbol ctx form nm ns env)
       :else (analyze-global-symbol ctx form nm env))))
