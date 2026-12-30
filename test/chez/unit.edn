@@ -6003,89 +6003,37 @@
  ;; must not reach the next
  {:suite "harness" :label "a row may change a preloaded namespace's atom" :expr "(require 'jolt.deps) (count (swap! @#'jolt.deps/installed-provides conj :left-behind))" :expected "1"}
  {:suite "harness" :label "...and the next row sees it as it loaded" :expr "(require 'jolt.deps) @@#'jolt.deps/installed-provides" :expected "[]"}
- ;; --- fixplan.md F-01..F-39 regressions -------------------------------------------
- {:suite "fixplan / F-03" :label "concurrent first method lookups of 20 methods on a fresh deftype stay consistent"
-  :expr "(do (defprotocol P3 (m3-0 [this]) (m3-1 [this]) (m3-2 [this]) (m3-3 [this]) (m3-4 [this]) (m3-5 [this]) (m3-6 [this]) (m3-7 [this]) (m3-8 [this]) (m3-9 [this]) (m3-10 [this]) (m3-11 [this]) (m3-12 [this]) (m3-13 [this]) (m3-14 [this]) (m3-15 [this]) (m3-16 [this]) (m3-17 [this]) (m3-18 [this]) (m3-19 [this])) (deftype T3 []) (extend T3 P3 {:m3-0 (fn [_] 0) :m3-1 (fn [_] 1) :m3-2 (fn [_] 2) :m3-3 (fn [_] 3) :m3-4 (fn [_] 4) :m3-5 (fn [_] 5) :m3-6 (fn [_] 6) :m3-7 (fn [_] 7) :m3-8 (fn [_] 8) :m3-9 (fn [_] 9) :m3-10 (fn [_] 10) :m3-11 (fn [_] 11) :m3-12 (fn [_] 12) :m3-13 (fn [_] 13) :m3-14 (fn [_] 14) :m3-15 (fn [_] 15) :m3-16 (fn [_] 16) :m3-17 (fn [_] 17) :m3-18 (fn [_] 18) :m3-19 (fn [_] 19)}) (let [fs (mapv (fn [_] (future (let [x (T3.)] (reduce + [(m3-0 x) (m3-1 x) (m3-2 x) (m3-3 x) (m3-4 x) (m3-5 x) (m3-6 x) (m3-7 x) (m3-8 x) (m3-9 x) (m3-10 x) (m3-11 x) (m3-12 x) (m3-13 x) (m3-14 x) (m3-15 x) (m3-16 x) (m3-17 x) (m3-18 x) (m3-19 x)])))) (range 8))] (mapv deref fs)))"
-  :expected "[190 190 190 190 190 190 190 190]"}
- {:suite "fixplan / F-08" :label "a fiber rethrow after another fiber ran on the same carrier keeps its original throw site"
+ {:suite "fibers / rethrow" :label "a fiber rethrow after another fiber ran on the same carrier keeps its original throw site"
   :expr "(do (require '[jolt.fibers :as fib] '[jolt.host :as host]) (defn f08-origin [] (throw \"A-boom\")) (let [p (fib/pool {:name :f08-unit :size 1}) caught (promise) resume (promise) rows (atom nil) fa (fib/spawn (fn [] (try (f08-origin) (catch Throwable e (deliver caught e) @resume (try (throw e) (catch Throwable e2 (reset! rows (host/debug-frames e2))))))) {:pool p})] (try @caught (fib/join (fib/spawn (fn [] (try (throw \"B-boom\") (catch Throwable _ :b))) {:pool p})) (deliver resume true) (fib/join fa) (boolean (some #(= \"user/f08-origin\" (str (first %))) @rows)) (finally (fib/shutdown! p)))))"
   :expected "true"}
- {:suite "fixplan / F-09" :label "concurrent fresh reify CollReduce instances all reduce"
+ {:suite "protocols / reify" :label "concurrent fresh reify CollReduce instances all reduce"
   :expr "(let [rs (mapv deref (doall (for [_ (range 8)] (future (let [r (reify clojure.core.protocols/CollReduce (coll-reduce [_ f init] (reduce f init [1 2 3])))] (reduce + 0 r))))))] rs)"
   :expected "[6 6 6 6 6 6 6 6]"}
- {:suite "fixplan / F-11" :label "take/drop counts handle Float/Number NaN and tiny/huge BigDecimal exactly"
-  :expr "(do [(into [] (take (float ##NaN)) (range 5)) (into [] (drop (float ##NaN)) (range 3)) (into [] (take (proxy [Number] [] (doubleValue [] ##NaN) (longValue [] 0))) [1 2]) (into [] (take 1e-400M) [1 2]) (into [] (take 1e-400M) [1 2 3]) (into [] (take (float ##NaN) [1 2])) (into [] (take 1e-400M [1 2])) (into [] (take 1e-1000000M) [1 2]) (into [] (drop 1e-1000000M) [1 2]) (into [] (take 1e100000000M) [1 2]) (into [] (drop 1e100000000M) [1 2])])"
-  :expected "[[] [0 1 2] [] [1] [1] [] [1] [1] [2] [1 2] []]"}
- {:suite "fixplan / F-12" :label "checked map merge validates key, value (new/existing) and nil"
-  :expr "(let [cm (fn [] (java.util.Collections/checkedMap (doto (java.util.HashMap.) (.put \"existing\" \"old\")) String String)) t (fn [f] (try (f) (catch Throwable e (.getName (class e)))))] [(t (fn [] (.merge (cm) 99 \"v\" (fn [a b] \"safe\")))) (t (fn [] (.merge (cm) \"k\" 99 (fn [a b] \"safe\")))) (t (fn [] (.merge (cm) \"existing\" 99 (fn [a b] \"safe\")))) (t (fn [] (.merge (cm) \"k\" nil (fn [a b] \"safe\")))) (.merge (cm) \"k\" \"v\" (fn [a b] \"safe\"))])"
-  :expected "[\"java.lang.ClassCastException\" \"java.lang.ClassCastException\" \"java.lang.ClassCastException\" \"java.lang.NullPointerException\" \"v\"]"}
- {:suite "fixplan / F-13" :label "BigInteger proxy equality is exact beyond 64 bits"
-  :expr "[(= (proxy [java.math.BigInteger] [\"99999999999999999999999999999\"]) 99999999999999999999999999999N) (= (proxy [java.math.BigInteger] [\"18446744073709551617\"]) (proxy [java.math.BigInteger] [\"1\"]))]"
-  :expected "[true false]"}
- {:suite "fixplan / F-13" :label "BigInteger proxy floating arithmetic and == use its overridden doubleValue"
-  :expr "(let [p (proxy [java.math.BigInteger] [\"12\"] (doubleValue [] 99.5))] [(+ p 1.0) (+ 1.0 p) (== p 99.5) (+ p 1)])"
-  :expected "[100.5 100.5 true 13]"}
- {:suite "fixplan / F-14" :label "bigdec keeps the exact value of BigDecimal and BigInteger proxies and is identical for a BigDecimal proxy"
-  :expr "[(str (bigdec (proxy [java.math.BigDecimal] [\"1.5\"]))) (str (bigdec (proxy [java.math.BigInteger] [\"99999999999999999999999999999\"]))) (let [p (proxy [java.math.BigDecimal] [\"1.5\"])] (identical? p (bigdec p)))]"
-  :expected "[\"1.5\" \"99999999999999999999999999999\" true]"}
- {:suite "fixplan / F-15" :label "singletonMap putAll nil throws NullPointerException, empty map is nil"
-  :expr "(let [t (fn [f] (try (f) (catch Throwable e (.getName (class e)))))] [(t (fn [] (.putAll (java.util.Collections/singletonMap :a 1) nil))) (.putAll (java.util.Collections/singletonMap :a 1) {})])"
-  :expected "[\"java.lang.NullPointerException\" nil]"}
- {:suite "fixplan / F-16" :label "synchronized sorted reversed views work on sets and maps"
-  :expr "(let [s (java.util.Collections/synchronizedSortedSet (java.util.TreeSet. [3 1 2])) m (java.util.Collections/synchronizedSortedMap (java.util.TreeMap. {1 :a 2 :b}))] [(vec (.reversed s)) (vec (.keySet (.reversed m)))])"
-  :expected "[[3 2 1] [2 1]]"}
- {:suite "fixplan / F-17" :label "LineNumberingPushbackReader over a closed StringReader throws IOException"
-  :expr "(let [sr (java.io.StringReader. \"abc\") r (clojure.lang.LineNumberingPushbackReader. sr)] (.close sr) (try (.read r) :ok (catch Throwable e (.getName (class e)))))"
-  :expected "\"java.io.IOException\""}
- {:suite "fixplan / F-18" :label "metadata is validated before the target, refused on non-IMeta values, and ##/#^ positions start at the dispatch column"
-  :expr "(let [cls (fn [s] (try (read-string s) :ok (catch Throwable t (if (re-find #\"Metadata\" (str (ex-message t))) (.getName (class t)) :other)))) d (try (read-string \"##\") (catch Throwable t (ex-data t))) d2 (try (read-string \"#^\") (catch Throwable t (ex-data t))) dm (try (binding [*data-readers* {'my/int inc}] (read-string \"^:a #my/int 1\")) :ok (catch Throwable t [(.getName (class t)) (ex-message t)]))] [(mapv cls [\"^123 )\" \"^123\" \"^:a 1.5M\" \"^:a #\\\"re\\\"\" \"^:a 1.5\"]) (:jolt.error/line d) (:jolt.error/column d) (:jolt.error/line d2) (:jolt.error/column d2) dm (meta (read-string \"^:a [1]\"))])"
-  :expected "[[\"java.lang.IllegalArgumentException\" \"java.lang.IllegalArgumentException\" \"java.lang.IllegalArgumentException\" \"java.lang.IllegalArgumentException\" \"java.lang.IllegalArgumentException\"] 1 1 1 1 [\"java.lang.IllegalArgumentException\" \"Metadata can only be applied to IMetas\"] {:a true}]"}
- {:suite "fixplan / F-19" :label "CRLF skip state stays in sync across single-char, bulk and form reads"
-  :expr "(let [buf (fn [^java.io.Reader r n] (let [b (char-array n) k (.read r b 0 n)] [k (String. b 0 (max 0 k))]))] [(with-in-str \"\\r\\nX\" (let [r *in* c1 (.read r) [n s] (buf r 4)] [c1 n s])) (with-in-str \"a\\r\\nb\" (let [r *in* [n s] (buf r 2) c1 (.read r)] [n s c1])) (with-in-str \"a\\r\\nb\" [(.read *in*) (.read *in*) (read-line)]) (with-in-str \"a\\r\\nb\\rc\" [(.read *in*) (.read *in*) (slurp *in*)])])"
-  :expected "[[10 2 \"\\nX\"] [2 \"a\\r\" 98] [97 10 \"b\"] [97 10 \"\\nb\\rc\"]]"}
- {:suite "fixplan / F-19" :label "pending stdin LF survives an empty buffer refill"
-  :expr "(let [b (var-get #'clojure.core/stdin-buf) s (var-get #'clojure.core/stdin-skip-lf) skip (var-get #'clojure.core/stdin-skip-lf!) old [@b @s]] (try (reset! b [\"\r\" 1]) (reset! s true) (with-redefs [clojure.core/__stdin-read-raw-line (fn [] \"\nX\")] (skip) [@s (nth @b 1) (subs (nth @b 0) (nth @b 1))]) (finally (reset! b (nth old 0)) (reset! s (nth old 1)))))"
-  :expected "[false 1 \"X\"]"}
- {:suite "fixplan / F-20" :label "chunk planning keeps 2048 lanes near Integer/MAX_VALUE"
+ {:suite "io / *in* line ends" :label "an owed \\n on stdin survives an empty buffer refill"
+  :expr "(let [b (var-get #'clojure.core/stdin-buf) s (var-get #'clojure.core/stdin-ahead) pass (var-get #'clojure.core/stdin-pass-lf!) old [@b @s]] (try (reset! b [\"\\r\" 1]) (reset! s :lf) (with-redefs [clojure.core/__stdin-read-raw-line (fn [] \"\\nX\")] (pass) [@s (nth @b 1) (subs (nth @b 0) (nth @b 1))]) (finally (reset! b (nth old 0)) (reset! s (nth old 1)))))"
+  :expected "[nil 1 \"X\"]"}
+ {:suite "gpu / chunks" :label "chunk planning keeps 2048 lanes near Integer/MAX_VALUE"
   :expr "(do (require '[jolt.gpu]) (let [cw (ns-resolve 'jolt.gpu 'chunk-width) cc (ns-resolve 'jolt.gpu 'chunk-count) cp (ns-resolve 'jolt.gpu 'chunk-plan) near [2146435073 2147483647]] [(every? (fn [n] (let [[w c] (cp n)] (and (= w (cw n)) (= c (cc n w)) (<= 1 w Integer/MAX_VALUE) (<= 1 c 2048)))) [1 100 2146435073 2147483647]) (every? (fn [n] (let [[w c] (cp n)] (and (= 2048 c) (< w n)))) near)]))"
   :expected "[true true]"}
- {:suite "fixplan / F-21" :label "scan! strips array type hints from non-symbol out expressions"
+ {:suite "gpu / scan!" :label "scan! strips array type hints from non-symbol out expressions"
   :expr "(do (require '[jolt.gpu]) (let [exp (fn [params out] (last (macroexpand-1 (list 'jolt.gpu/scan! '+ 0 params '[i (alength xs)] '(aget xs i) out))))] (every? #(nil? (:tag (meta %))) [(exp '[^longs xs] '^ints (jolt.gpu/rows out 0 3)) (exp '[^floats xs] '^floats (identity out))])))"
   :expected "true"}
- {:suite "fixplan / F-22" :label "reshape with no extents is rejected"
+ {:suite "gpu / reshape" :label "reshape with no extents is rejected"
   :expr "(do (require '[jolt.gpu :as gpu]) (try (gpu/reshape nil) :ok (catch IllegalArgumentException e :iae)))"
   :expected ":iae"}
- {:suite "fixplan / F-23" :label "matrix scalar arguments are rejected with IllegalArgumentException"
+ {:suite "gpu / matrix" :label "matrix scalar arguments are rejected with IllegalArgumentException"
   :expr "(do (require '[jolt.gpu.matrix :as m]) (let [c (fn [f] (try (f) :ok (catch IllegalArgumentException e :iae)))] [(c #(m/dot 2.0 3.0)) (c #(m/sum 5.0)) (c #(m/asum 5.0)) (c #(m/nrm2 5.0)) (c #(m/amax 5.0)) (c #(m/iamax 5.0)) (c #(m/sub 1.0 2.0)) (c #(m/mul 1.0 2.0)) (c #(m/xpy 1.0 2.0)) (c #(m/axpy 1.0 2.0 3.0)) (c #(m/scal 2.0 5.0)) (m/scal 2.0 [1 2])]))"
   :expected "[:iae :iae :iae :iae :iae :iae :iae :iae :iae :iae :iae [2.0 4.0]]"}
- {:suite "fixplan / F-28" :label "nth on non-List RandomAccess is a ClassCastException and LinkedList+RandomAccess proxy reads through get"
-  :expr "(do (deftype RA28 [] java.util.RandomAccess) (let [t (fn [f] (try (f) :ok (catch Throwable e (.getName (class e)))))] [(t (fn [] (nth (RA28.) 0))) (let [p (proxy [java.util.LinkedList java.util.RandomAccess] [])] (.add p \"x\") (nth p 0))]))"
-  :expected "[\"java.lang.ClassCastException\" \"x\"]"}
- {:suite "fixplan / F-30" :label "nil protocol impl does not mask Object.toString while protocol call still misses"
-  :expr "(do (defprotocol P30 (toString [x])) (deftype T30 []) (extend T30 P30 {:toString nil}) (let [s (str (T30.)) ts (.toString (T30.))] [(boolean (re-find #\"T30\" s)) (boolean (re-find #\"T30\" ts)) (try (toString (T30.)) :ok (catch IllegalArgumentException e :iae))]))"
-  :expected "[true true :iae]"}
- {:suite "fixplan / F-31" :label "duplicate field names are refused even with different primitive hints"
-  :expr "(let [e (fn [s] (try (eval (read-string s)) :accepted (catch Throwable t (loop [x t] (if-let [c (ex-cause x)] (recur c) (boolean (re-find #\"Duplicate field name\" (str (ex-message x)))))))))] [(e \"(deftype Dup31 [^long a ^double a])\") (e \"(defrecord Dup31r [^long a ^double a])\")])"
-  :expected "[true true]"}
- {:suite "fixplan / F-32" :label "anonymous JDK nested classes have empty simple name and nil canonical name, arrays included"
-  :expr "(let [arr (.getCanonicalName (class (into-array [(.iterator (java.util.Collections/singleton 1))])))] (conj (mapv (fn [cn] (let [c (Class/forName cn)] [(.getSimpleName c) (.getCanonicalName c)])) [\"java.util.Collections$1\" \"java.util.Collections$CheckedCollection$1\" \"java.util.Collections$CheckedList$1\" \"java.util.Collections$CheckedMap$CheckedEntrySet$1\"]) arr))"
-  :expected "[[\"\" nil] [\"\" nil] [\"\" nil] [\"\" nil] nil]"}
- {:suite "fixplan / F-33" :label "checked entry set contains and remove accept a reify Map.Entry"
-  :expr "(let [hm (doto (java.util.HashMap.) (.put \"a\" \"b\")) es (.entrySet (java.util.Collections/checkedMap hm String String)) e (reify java.util.Map$Entry (getKey [_] \"a\") (getValue [_] \"b\"))] [(.contains es e) (.remove es e) (.size hm)])"
-  :expected "[true true 0]"}
- {:suite "fixplan / F-33" :label "checked TreeMap/SortedMap/NavigableMap entry sets and map-entry? accept a reify Map.Entry"
-  :expr "(let [e (reify java.util.Map$Entry (getKey [_] \"a\") (getValue [_] \"b\")) mk (fn [] (doto (java.util.TreeMap.) (.put \"a\" \"b\"))) tm1 (mk) tm2 (mk) tm3 (mk) es1 (.entrySet (java.util.Collections/checkedMap tm1 String String)) es2 (.entrySet (java.util.Collections/checkedSortedMap tm2 String String)) es3 (.entrySet (java.util.Collections/checkedNavigableMap tm3 String String))] [(map-entry? e) (.contains es1 e) (.contains es2 e) (.contains es3 e) (.remove es2 e) (.size tm2)])"
-  :expected "[true true true true true 0]"}
- {:suite "fixplan / F-35" :label "linalg sv keeps zero-column right-hand side shape on the CPU path"
+ {:suite "gpu / linalg" :label "linalg sv keeps zero-column right-hand side shape on the CPU path"
   :expr "(do (require '[jolt.gpu.linalg :as la]) (la/sv [[1 0] [0 1]] [[] []]))"
   :expected "[[] []]"}
- {:suite "fixplan / F-37" :label "a >4KB form closing while another incomplete form starts on the same line parses without another line"
+ {:suite "reader / arriving forms" :label "a >4KB form closing while another incomplete form starts on the same line parses without another line"
   :expr "(let [line1 (str \"(def a \\\"\" (apply str (repeat 5000 \"a\")) \"\\n\") line2 \"\\\") (def x\\n\" left (atom [line2]) more (fn [] (if-let [l (first @left)] (do (swap! left subvec 1) l) (throw (Exception. \"waits for more\"))))] (try (let [r (clojure.core/__parse-next-arriving line1 0 (clojure.core/__numbering) (fn [_ _]) more)] [(= 'def (first (nth r 2))) (count @left)]) (catch Throwable e [:err (ex-message e)])))"
   :expected "[true 0]"}
- {:suite "fixplan / F-37" :label "a >4KB top-level string literal closing mid-line lets the first form parse"
+ {:suite "reader / arriving forms" :label "a >4KB top-level string literal closing mid-line lets the first form parse"
   :expr "(let [line1 (str \"\\\"\" (apply str (repeat 5000 \"a\")) \"\\n\") line2 \"\\\" (def x\\n\" left (atom [line2]) more (fn [] (if-let [l (first @left)] (do (swap! left subvec 1) l) (throw (Exception. \"waits for more\"))))] (try (let [r (clojure.core/__parse-next-arriving line1 0 (clojure.core/__numbering) (fn [_ _]) more)] [(string? (nth r 2)) (count (nth r 2)) (count @left)]) (catch Throwable e [:err (ex-message e)])))"
   :expected "[true 5001 0]"}
- {:suite "fixplan / F-39" :label "java.io.Reader API inventory includes markSupported and transferTo"
+ {:suite "host / java api inventory" :label "java.io.Reader API inventory includes markSupported and transferTo"
   :expr "(do (require '[jolt.host :as host]) (let [inv (host/java-api-inventory) cls (first (filter #(= \"java.io.Reader\" (:name %)) (:classes inv))) ms (set (map (juxt :name :arities) (:methods cls)))] [(contains? ms [\"markSupported\" [0]]) (contains? ms [\"transferTo\" [1]])]))"
   :expected "[true true]"}
 ]

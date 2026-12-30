@@ -383,6 +383,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ArrayList.clone()` and `toArray(IntFunction)` work.** The clone has storage of
   its own, and every `java.util` collection takes a function that makes the array,
   `(.toArray (java.util.HashSet. xs) #(make-array String %))`.
+- `take` and `drop` with a `Float` NaN count take none, and with a `BigDecimal` between
+  0 and 1 take one, as the JVM does.
+- A `proxy` of `BigInteger` or `BigDecimal` keeps its exact value beside a `BigInt` or a
+  `BigDecimal` and through `bigdec`, `bigint`, `biginteger` and `rationalize`. It went
+  through a double.
+- A `reify` or `proxy` of `Map.Entry` is an entry to `key`, `val`, `nth`, `count`,
+  destructuring, `conj` onto a map and `map-entry?`, and the entry sets of the `java.util`
+  maps find and remove one.
+- `nth` of a `RandomAccess` that is no `List` is a ClassCastException, and of a `proxy` of
+  `LinkedList` and `RandomAccess` calls its `get`.
+- A checked map's `merge` checks the key and the value, `merge` refuses a nil value, and
+  `putAll` of nil into a `singletonMap` is a NullPointerException.
+- `extend` with a nil method no longer makes `.toString` and other `Object` methods of the
+  type raise. Calling the protocol method still does.
+- An anonymous JDK class has the simple name `""` and no canonical name.
+- The reader refuses metadata before a `BigDecimal`, a regex or an `#inst`, and judges the
+  metadata before it reads the target. What a data reader makes takes the metadata, over
+  its own, and so do a var, an atom, a queue and a namespace. `clojure.edn` dropped it.
+- `*data-readers*` can replace `#inst` and `#uuid`, and `load-string` uses the readers it
+  is bound to.
+- A `BigDecimal`, a regex or a tagged value in a syntax-quote read with `read-string` is
+  its value. It was the reader's own map.
+- Reading `*in*` character by character, by array, by line and by form agrees with the JVM
+  about whose turn it is to pass over the `\n` of a `\r\n`. A `.readLine` of a
+  `LineNumberingPushbackReader` followed by a bulk read does too.
+- A form longer than 4 KB that ends on the line where the next one starts is evaluated at
+  once at a terminal or a pipe, not when more input arrives.
+- `Files/probeContentType` finds `.mime.types` in the working directory when `user.home`
+  is empty, as the JVM does.
 
 ## [0.8.37] - 2026-12-25
 
