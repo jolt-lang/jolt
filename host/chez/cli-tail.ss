@@ -16,6 +16,11 @@
 (jolt-install-gc-policy!)
 (jolt-install-stack-limit!)
 
+;; The native-region JIT, which this checkout's Chez does not have linked in
+;; (natives-array.ss). bin/jolt starts here, at the repo root.
+(jolt-mir-library! (string-append (current-directory) "/target/mir/libjoltmir"
+                                  (if (eq? (sa-os-family) 'macos) ".dylib" ".so")))
+
 ;; Tracing on (JOLT_TRACE=0 or a leading --no-trace turns it off), at runtime
 ;; before any app ns compiles, so the app is traced.
 (set! cli-args (jolt-trace-init! cli-args))

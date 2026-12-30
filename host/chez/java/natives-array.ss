@@ -2211,20 +2211,17 @@
 ;; A region not linked into this process (the REPL, jolt run, the build process
 ;; itself) is compiled here by MIR's C compiler (host/chez/stub/jolt_mir.c), from
 ;; the same C a build links, the first time its call site loads. The release
-;; jolt links MIR in; anything else loads the object JOLT_MIR_LIB names, which
-;; bin/jolt points at the checkout's target/mir/libjoltmir (make mirlib). There
-;; is no default path: one relative to the working directory would load whatever
-;; library sits under target/mir there.
-;;
-;; A binary jolt build made has MIR only if it was linked in (jolt build --jit, or
-;; for want of a C compiler), and never loads one the environment names. Its
-;; launcher says which it is: 'jit can make regions as it runs, 'linked cannot,
-;; though MIR may still compile the regions it was built with.
+;; jolt links MIR in, as jolt build --jit does into a binary (and a build with no C
+;; compiler). A source checkout runs on a Chez without it, so its entry script
+;; (cli-tail.ss) names the library make mirlib built.
+(define jolt-mir-library #f)
+(define (jolt-mir-library! path) (set! jolt-mir-library path))
+
+;; What this process is: 'jolt itself, or a binary jolt build made, whose launcher
+;; says which kind: 'jit can make regions as it runs, 'linked cannot, though MIR
+;; may still compile the regions it was built with.
 (define jolt-native-process 'jolt)
 (define (jolt-native-built! jit?) (set! jolt-native-process (if jit? 'jit 'linked)))
-(define (jolt-mir-object-path)
-  (let ((env (and (eq? jolt-native-process 'jolt) (getenv "JOLT_MIR_LIB"))))
-    (and env (not (string=? env "")) env)))
 
 ;; #(compile lookup error resolver-entry cpu-features feature-name) once MIR is
 ;; found, 'none when it is not
@@ -2232,9 +2229,8 @@
 (define jolt-mir-mutex (make-mutex))
 (define (jolt-mir-find!)
   (unless (sa-foreign-entry? "jolt_mir_compile")
-    (let ((path (jolt-mir-object-path)))
-      (when (and path (file-exists? path))
-        (guard (e (#t #f)) (sa-load-shared-object path)))))
+    (when (and jolt-mir-library (file-exists? jolt-mir-library))
+      (guard (e (#t #f)) (sa-load-shared-object jolt-mir-library))))
   (if (sa-foreign-entry? "jolt_mir_compile")
       ;; by address, not by name: a named foreign reference is a load-time
       ;; relocation on Windows, which aborts the boot when the symbol is absent
@@ -2288,12 +2284,11 @@
   (unless jolt-mir-procs (set! jolt-mir-procs (jolt-mir-find!)))
   (if (eq? jolt-mir-procs 'none)
       (string-append "it is not linked into this binary, and this process has no JIT"
-                     (let ((path (jolt-mir-object-path)))
-                       (cond
-                         ((not (eq? jolt-native-process 'jolt)) " (jolt build --jit links one in)")
-                         (path
-                          (string-append " (MIR: " path " not found)"))
-                         (else " (no MIR linked in, and JOLT_MIR_LIB is unset)"))))
+                     (cond
+                       ((not (eq? jolt-native-process 'jolt)) " (jolt build --jit links one in)")
+                       (jolt-mir-library
+                        (string-append " (make mirlib builds " jolt-mir-library ")"))
+                       (else " (this jolt was built without MIR)")))
       ;; interrupts off across the call: the resolver re-enters Scheme with C
       ;; frames on the stack, where no fiber may switch out
       (let ((m (begin (disable-interrupts)
