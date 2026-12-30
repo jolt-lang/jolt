@@ -91,7 +91,7 @@ statically, so the binary is as self-contained as a native `jolt build` one.
    code (ChezScheme/BUILDING, "CROSS COMPILING SCHEME PROGRAMS").
    The target's C kernel (`libkernel.a`) comes from
    `./configure --cross --force -m=<target>` — for macOS arm64→x86_64 that
-   is literally just `CFLAGS="-arch x86_64"`.
+   is literally just `CFLAGS+="-arch x86_64"`.
 
 `cross-build-poc.sh` is jolt build's step 4, retargeted. Everything else is
 stock `jolt build`.
@@ -106,7 +106,8 @@ sh ci/apply-chez-patches.sh ~/dev/ChezScheme   # before the first configure
 cd ~/dev/ChezScheme
 ./configure -m=tarm64osx && make          # host compiler
 make bootquick XM=ta6osx                  # target boots + xpatch
-./configure --cross --force -m=ta6osx CFLAGS="-arch x86_64" CC_FOR_BUILD=cc
+# CFLAGS+=, not CFLAGS=, which would drop configure's own -O2
+./configure --cross --force -m=ta6osx CFLAGS+="-arch x86_64" CC_FOR_BUILD=cc
 make                                      # target kernel
 
 # per app (~1 min), from the jolt checkout again
@@ -121,7 +122,8 @@ Don't skip the patches. The `xpatch` writes the target's constants, and one buil
 from stock 10.4.1 gets some negative bignums wrong without an error: `-862048943`
 on a 32-bit target, or `-1152921504606846977` on a 64-bit one, reads back as
 another number. A checkout that was built before it was patched has to be built
-again from `./configure`, and its pack made again.
+again from `./configure`, and its pack made again. `make-pack.sh` refuses such a
+checkout; `cross-build-poc.sh` doesn't look.
 
 ## Trying it from a Linux host
 

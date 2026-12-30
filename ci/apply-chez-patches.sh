@@ -3,11 +3,14 @@
 # order) to a cisco/ChezScheme source tree before it is configured:
 #
 #   sh ci/apply-chez-patches.sh <chez-src>
+#   sh ci/apply-chez-patches.sh --check <chez-src>   # 1 unless it has them all
 #
 # Every workflow that builds Chez from source runs this right after the clone,
 # and keys its Chez cache on the patches' hash, so a cached kernel is always
-# the patched one. Idempotent: a patch that is already applied is skipped, so a
-# tree restored from a cache or patched by an earlier step is left alone.
+# the patched one. Idempotent: <chez-src>/jolt-chez-patches lists each patch as
+# it goes in, with its checksum, and a listed one is skipped, so a tree restored
+# from a cache or patched by an earlier step is left alone. The tree itself can't
+# say: a patch whose lines a later one edits reads as unapplied there.
 #
 # The patches change the C kernel and Scheme sources (s/7.ss, s/inspect.ss,
 # s/vfasl.ss, s/arm64.ss, s/x86_64.ss, s/syntax.ss, s/cp0.ss, s/cpnanopass.ss,
@@ -32,9 +35,36 @@
 # the exit up for as many.
 set -eu
 
-src=${1:?usage: apply-chez-patches.sh <chez-src>}
+check=
+if [ "${1-}" = --check ]; then check=1; shift; fi
+src=${1:?usage: apply-chez-patches.sh [--check] <chez-src>}
 here=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$src/c/thread.c" ] || { echo "apply-chez-patches: $src is not a Chez source tree" >&2; exit 2; }
+
+stamp=$src/jolt-chez-patches
+line() { echo "$(basename "$1") $(cksum < "$1" | awk '{print $1 "-" $2}')"; }
+want=$(for p in "$here"/host/chez/chez-patches/*.patch; do line "$p"; done)
+have=$(cat "$stamp" 2>/dev/null || true)
+
+if [ "$have" = "$want" ]; then
+  [ -n "$check" ] || echo "apply-chez-patches: $src is already patched"
+  exit 0
+fi
+if [ -n "$check" ]; then
+  echo "apply-chez-patches: $src is not patched with this jolt's host/chez/chez-patches" >&2
+  exit 1
+fi
+# What the tree has must be how the current set begins; anything else was
+# patched with another version of a patch, which can't be taken out again.
+case "$want
+" in
+  "$have
+"*) ;;
+  *) [ -z "$have" ] || {
+       echo "apply-chez-patches: $src has other versions of these patches; start from a fresh checkout" >&2
+       exit 1
+     } ;;
+esac
 
 # git apply where there is git, and the tree is its own repository or in none
 # (it works outside a repository too, so a release tarball is fine). Inside
@@ -48,16 +78,10 @@ if command -v git >/dev/null 2>&1; then
   fi
 fi
 if [ -n "$use_git" ]; then
-  applied() { git -C "$src" apply --reverse --check "$1" >/dev/null 2>&1; }
   apply() { git -C "$src" apply "$1"; }
 else
   # -N refuses an already-applied hunk instead of offering to reverse it, and
-  # -f keeps patch from asking; a reverse dry run alone "succeeds" on an
-  # unpatched tree by guessing the patch is reversed.
-  applied() {
-    ! patch -d "$src" -p1 -N -f --dry-run -s < "$1" >/dev/null 2>&1 &&
-      patch -d "$src" -p1 -R -f --dry-run -s < "$1" >/dev/null 2>&1
-  }
+  # -f keeps patch from asking.
   apply() { patch -d "$src" -p1 -N -f -s < "$1"; }
 fi
 
@@ -70,10 +94,12 @@ for p in "$here"/host/chez/chez-patches/*.patch; do
     echo "apply-chez-patches: $name has CRLF line endings; it must be checked out as written (.gitattributes)" >&2
     exit 1
   fi
-  if applied "$p"; then
+  entry=$(line "$p")
+  if printf '%s\n' "$have" | grep -qxF -- "$entry"; then
     echo "apply-chez-patches: $name already applied"
   else
     apply "$p"
+    echo "$entry" >> "$stamp"
     echo "apply-chez-patches: applied $name"
   fi
 done

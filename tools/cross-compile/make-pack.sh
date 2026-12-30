@@ -2,8 +2,9 @@
 # make-pack.sh — assemble a jolt "target pack" from a prepared ChezScheme cross
 # checkout, for `jolt build --target <machine> --target-pack <pack>`.
 #
-# The checkout is patched with ci/apply-chez-patches.sh before it is built: an
-# xpatch from stock Chez writes some negative bignum constants wrong.
+# The checkout has to be patched with ci/apply-chez-patches.sh before it is
+# built, which is checked here: an xpatch from stock Chez writes some negative
+# bignum constants wrong.
 #
 # The one-time ChezScheme setup (see README.md) leaves the target's boots,
 # kernel, xpatch and static lz4/zlib scattered under the checkout; this collects
@@ -27,6 +28,16 @@ CSV="$CHEZ_SRC/$TARGET_M/boot/$TARGET_M"
 XPATCH="$CHEZ_SRC/xc-$TARGET_M/s/xpatch"
 for f in "$CSV/petite.boot" "$CSV/scheme.boot" "$CSV/libkernel.a" "$CSV/scheme.h" "$XPATCH"; do
   [ -e "$f" ] || { echo "missing: $f (did the ChezScheme cross build run? see README.md)"; exit 1; }
+done
+
+here=$(cd "$(dirname "$0")" && pwd)
+sh "$here/../../ci/apply-chez-patches.sh" --check "$CHEZ_SRC" || {
+  echo "patch a fresh ChezScheme checkout and build it again (see README.md)" >&2; exit 1; }
+for f in "$CSV/libkernel.a" "$XPATCH"; do
+  if [ "$CHEZ_SRC/jolt-chez-patches" -nt "$f" ]; then
+    echo "$f was built before $CHEZ_SRC was patched; build it again from ./configure (see README.md)" >&2
+    exit 1
+  fi
 done
 
 mkdir -p "$PACK/lib"
