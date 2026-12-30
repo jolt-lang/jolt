@@ -424,6 +424,19 @@
 (jolt-compile-eval "(def stale-acc (fn* ([] (loop [acc 0.0 i 0] (if (< i 2) (recur (+ acc (stale-d)) (inc i)) acc)))))" "u")
 (jolt-compile-eval "(def stale-let (fn* ([] (let [x (stale-d)] (* x x)))))" "u")
 (ok "^double call site before redefinition" (eqv? 1.5 (ev "(stale-user)")))
+;; ...wherever the call stands in what the op takes
+(define stale-shapes
+  '(("a loop's exit" . "(loop [i 0] (if (< i 2) (recur (inc i)) (stale-d)))")
+    ("a try's body" . "(try (stale-d) (finally nil))")
+    ("a catch" . "(try (throw (ex-info \"x\" {})) (catch Exception _ (stale-d)))")
+    ("an if beside a throw" . "(if (identity true) (stale-d) (throw (ex-info \"x\" {})))")
+    ("a case arm" . "(case (identity 1) 1 (stale-d))")
+    ("a loop var" . "(loop [x 0.5 i 0] (if (< i 2) (recur (stale-d) (inc i)) x))")))
+(define stale-fns
+  (map (lambda (s) (cons (car s) (ev (string-append "(fn* ([] (+ 0.5 " (cdr s) ")))")))) stale-shapes))
+(for-each (lambda (s) (ok (string-append "^double call before redefinition, in " (car s))
+                          (eqv? 1.5 ((cdr s)))))
+          stale-fns)
 (jolt-compile-eval "(def stale-d (fn* ([] \"x\")))" "u")
 (define (raises-cce? call)
   (jolt= (keyword #f "cce")
@@ -432,9 +445,15 @@
 (ok "stale ^double site raises on a string" (raises-cce? "(stale-user)"))
 (ok "stale ^double accumulator raises on a string" (raises-cce? "(stale-acc)"))
 (ok "stale ^double let-bound operand raises on a string" (raises-cce? "(stale-let)"))
+(jolt-compile-eval "(def raises-cce? (fn* ([f] (try (f) false (catch ClassCastException _ true)))))" "u")
+(for-each (lambda (s) (ok (string-append "stale ^double call raises on a string, in " (car s))
+                          (eq? #t ((ev "raises-cce?") (cdr s)))))
+          stale-fns)
 (jolt-compile-eval "(def stale-d (fn* ([] 2)))" "u")
 (ok "stale ^double site widens a long" (eqv? 2.5 (ev "(stale-user)")))
 (ok "stale ^double let-bound operand widens a long" (eqv? 4.0 (ev "(stale-let)")))
+(for-each (lambda (s) (ok (string-append "stale ^double call widens a long, in " (car s)) (eqv? 2.5 ((cdr s)))))
+          stale-fns)
 
 ;; --- Part 1 (jolt-30q9): (double x)/(long x)/(int x)/(float x) casts ---
 ;; A non-shadowed clojure.core cast becomes a :coerce node carrying the checked
@@ -708,6 +727,48 @@
 (ok "over a flonum, the answer is unchanged" (jolt= ((hinted "(+ (* x x) x)") (ev "[1.5]")) 3.75))
 (ok "a hinted loop local (JVM: 16.0)"
     (jolt= ((ev "(fn* ([y] (loop [^double x (first y) i 0] (if (< i 2) (recur (* x x) (inc i)) x))))") (ev "[2]")) 16.0))
+
+;; --- kinds through code that does not answer, loops, tries and cases ---
+;; A throw and a recur have no value, so what stands beside one keeps its kind, and a
+;; loop or a try answers what its body does.
+(define (all-fl? src)
+  (let ((e (emitf "u" src)))
+    (and (has? e "(#3%fl") (not (has? e "(jolt-n*")) (not (has? e "(jolt-n+")))))
+(define-syntax fl-row
+  (syntax-rules () ((_ name src) (ok name (all-fl? src)))))
+(fl-row "a throw arm leaves the kind of the other"
+        "(fn* ([^double x c] (* (if c x (throw (ex-info \"x\" {}))) 2.0)))")
+(fl-row "...through a let"
+        "(fn* ([^double x c] (let [a (if c x (throw (ex-info \"x\" {})))] (* a a))))")
+(fl-row "a loop answers what its exits do"
+        "(fn* ([^double x ^long n] (* 2.0 (loop [a x i 0] (if (< i n) (recur (* a 1.5) (inc i)) a)))))")
+(fl-row "a loop inside a loop feeds the outer var"
+        "(fn* ([^long n] (loop [a 0.0 i 0] (if (< i n) (recur (loop [b a j 0] (if (< j n) (recur (+ b 1.5) (inc j)) b)) (inc i)) a))))")
+(fl-row "a try answers its body or its catch"
+        "(fn* ([^double x] (* 2.0 (try (* x x) (catch Exception e 1.5)))))")
+(fl-row "a case with no default"
+        "(fn* ([k ^double x] (* 2.0 (case k :a x :b 1.5))))")
+(fl-row "a case with an arm that throws"
+        "(fn* ([k ^double x] (* 2.0 (case k :a x :b (throw (ex-info \"x\" {})) 1.5))))")
+(fl-row "a case through a table"
+        "(fn* ([k ^double x] (* 2.0 (case k \"a\" x \"b\" 1.5 \"c\" x \"d\" x \"e\" x \"f\" x \"g\" x \"h\" x \"i\" x \"j\" x))))")
+(let ((e (emitf "u" "(fn* ([^long m] (loop [i 0 n 0] (if (< i m) (recur (inc i) (if (= i 5) 0 (inc n))) n))))")))
+  (ok "a counter reset by a literal stays a long" (not (has? e "(jolt-n"))))
+(let ((e (emitf "u" "(fn* ([^long m] (loop [i 0 s 0] (if (< i m) (recur (inc i) (loop [j 0 t s] (if (< j m) (recur (inc j) (+ t j)) t))) s))))")))
+  (ok "a sum through a loop in a loop stays a long" (not (has? e "(jolt-n"))))
+;; ...and what is not one kind has none
+(ok "a loop with two kinds of exit has no kind"
+    (has? (emitf "u" "(fn* ([^double x y ^long n] (* 2.0 (loop [i 0] (if (< i n) (recur (inc i)) (if (= i 3) x y))))))") "(jolt-n*"))
+(ok "a catch of another kind leaves a try none"
+    (has? (emitf "u" "(fn* ([^double x y] (* 2.0 (try (* x x) (catch Exception e y)))))") "(jolt-n*"))
+(ok "a literal beside a throw stays an integer that promotes"
+    (jolt= (ev "(let [n (if (identity true) 2 (throw (ex-info \"x\" {})))] (* n 9223372036854775807))") (ev "18446744073709551614N")))
+(ok "a recur in a fn inside a loop is not the loop's"
+    (jolt= (ev "(loop [a 1.5 i 0] (if (< i 2) (recur (* a 2.0) (inc i)) [a ((fn [b j] (if (< j 2) (recur (str b) (inc j)) b)) a 0)]))")
+           (ev "[6.0 \"6.0\"]")))
+(ok "a catch's name hides the local of that name"
+    (jolt= (ev "(let [e 1.5] (try (throw (ex-info \"x\" {})) (catch Exception e (try (* e 2.0) (catch ClassCastException _ :cce)))))")
+           (keyword #f "cce")))
 
 (printf "~a/~a passed~n" (- total fails) total)
 (exit (if (zero? fails) 0 1))

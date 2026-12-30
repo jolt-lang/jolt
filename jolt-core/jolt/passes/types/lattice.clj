@@ -206,6 +206,12 @@
 (defn- join-nilable [a b]
   (let [j (join-t (strip-nilable a) (strip-nilable b))]
     (if (or (= j :any) (= j :nil) (nilable? j)) j (join-with-nil j))))
+(defn- join-values [a b]
+  (cond
+    (and (struct-type? a) (struct-type? b)) (join-structs a b)
+    (and (vec-type? a) (vec-type? b)) (mk-vec (join-t (velem a) (velem b)))
+    (and (set-type? a) (set-type? b)) (mk-set (join-t (selem a) (selem b)))
+    :else (join-scalars a b)))
 (defn join-t [a b]
   (cond
     (= a b) a
@@ -220,10 +226,7 @@
     ;; contributing value is a flonum, which is what makes the hintless fl-op sound.
     (or (= a :double) (= b :double))
       (join-t (if (= a :double) :num a) (if (= b :double) :num b))
-    (and (struct-type? a) (struct-type? b)) (join-structs a b)
-    (and (vec-type? a) (vec-type? b)) (mk-vec (join-t (velem a) (velem b)))
-    (and (set-type? a) (set-type? b)) (mk-set (join-t (selem a) (selem b)))
-    :else (join-scalars a b)))
+    :else (join-values a b)))
 (defn join [a b] (join-t a b))
 ;; depth cap (RFC 0005): truncate a type below depth d to :any, so recursive data
 ;; can't make an infinite type and the inter-procedural fixpoint stays finite.

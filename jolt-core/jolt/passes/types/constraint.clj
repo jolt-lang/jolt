@@ -102,6 +102,14 @@
       (contains? (free-vars state t) id) :none
       :else (do (swap! (:bindings state) assoc id t) t))))
 
+(declare unify)
+(defn- unify-arrows [state left right]
+  (let [params (mapv #(unify state %1 %2) (:arrow left) (:arrow right))]
+    (if (some #(= :none %) params)
+      :none
+      (let [ret (unify state (:ret left) (:ret right))]
+        (if (= :none ret) :none (assoc left :arrow params :ret ret))))))
+
 (defn unify [state left right]
   (let [left (resolve-type state left)
         right (resolve-type state right)]
@@ -122,11 +130,7 @@
         (if (= :none el) :none (mk-set el)))
       (and (arrow-type? left) (arrow-type? right)
            (= (count (:arrow left)) (count (:arrow right))))
-      (let [params (mapv #(unify state %1 %2) (:arrow left) (:arrow right))]
-        (if (some #(= :none %) params)
-          :none
-          (let [ret (unify state (:ret left) (:ret right))]
-            (if (= :none ret) :none (assoc left :arrow params :ret ret)))))
+      (unify-arrows state left right)
       :else :none)))
 
 (defn ground [state t]

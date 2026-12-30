@@ -103,15 +103,19 @@
         (let ((a (format "a~a" k)) (i (format "i~a" k)))
           (format "(loop [~a \"s\" ~a 0] (if (< ~a 3) (recur ~a (inc ~a)) ~a))"
                   a i i (build (+ k 1)) i a)))))
+;; both passes that solve a loop's vars, over (SRC n) and (SRC n+3)
 (define (scaling-row label src n)
   (let ((small (anode (string-append "(fn [x] " (src n) ")")))
         (big (anode (string-append "(fn [x] " (src (+ n 3)) ")"))))
-    (gate-check label
-      (< (report (string-append label ": run-inference depth n+3 / n")
-                 (ratio (lambda () (run-inference U small))
-                        (lambda () (run-inference U big)) 5))
-         loop-ceiling)
-      #t)))
+    (for-each
+     (lambda (pass)
+       (gate-check (string-append label ", " (car pass))
+         (< (report (string-append label ": " (car pass) " depth n+3 / n")
+                    (ratio (lambda () ((cdr pass) small)) (lambda () ((cdr pass) big)) 5))
+            loop-ceiling)
+         #t))
+     (list (cons "run-inference" (lambda (node) (run-inference U node)))
+           (cons "numeric annotate" annotate)))))
 (scaling-row "loops whose answer feeds the loop around them" fed-loop-src loop-n)
 ;; loops and reduce closures taking turns, each fed by the one inside it
 (define (mixed-src d)
@@ -131,6 +135,17 @@
         (format "(loop [a~a \"s\" i~a 0] (if (< i~a 3) (recur i~a (inc i~a)) (fn [] ~a)))"
                 k k k k k (build (+ k 1))))))
 (scaling-row "loops in closures in loops" closure-src loop-n)
+;; each var starts from the one outside it and is fed by the loop inside, so what the
+;; innermost answers (a double, where every var starts a long) widens every level, and
+;; each widening changes where the levels below it start
+(define (captured-loop-src d)
+  (let build ((k 0) (outer "0"))
+    (if (= k d)
+        (format "(+ ~a 0.5)" outer)
+        (let ((a (format "a~a" k)) (i (format "i~a" k)))
+          (format "(loop [~a ~a ~a 0] (if (< ~a 3) (recur ~a (inc ~a)) ~a))"
+                  a outer i i (build (+ k 1) a) i a)))))
+(scaling-row "loops starting from the var outside them" captured-loop-src loop-n)
 
 ;; --- nested reduce closures -------------------------------------------------
 ;; A fn-literal reduce's accumulator type is a fixpoint too (reduce-acc-type):

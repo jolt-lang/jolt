@@ -234,10 +234,16 @@
 (defn- wrapper-env [ctx form env]
   (assoc env :objx (objx-in ctx env [:fn nil (form-position form)]) :here :return
              :cx :expression))
+;; Did a jolt macro mark the head of the form with these ITEMS ^K?
+(defn- marked? [items k]
+  (let [hm (form-sym-meta (first items))] (and (map? hm) (get hm k) true)))
 ;; A head the jolt macros mark ^:jolt/same-objx is code of theirs the
 ;; reference's expansion has no class for (locking's thunk, doseq's block loop).
-(defn- same-objx? [items]
-  (let [hm (form-sym-meta (first items))] (and (map? hm) (get hm :jolt/same-objx) true)))
+(defn- same-objx? [items] (marked? items :jolt/same-objx))
+;; The name of the symbol at the head of FORM, or nil.
+(defn- head-name [form]
+  (let [head (when (form-list? form) (first (vec (form-elements form))))]
+    (when (and head (form-sym? head)) (form-sym-name head))))
 (defn- local? [env nm] (contains? (:locals env) nm))
 ;; A new binding of a name forgets what was known about the one it shadows: its
 ;; type hint and its JVM primitive type. An outer ^String s used to lend its hint
@@ -555,8 +561,7 @@
 ;; finally which must be last. Enforced eagerly (plain throw) so a misplaced
 ;; clause is a compile error rather than a silently-relocated body form.
 (defn- add-try-clause [acc c]
-  (let [head (when (form-list? c) (first (vec (form-elements c))))
-        hname (when (and head (form-sym? head)) (form-sym-name head))]
+  (let [hname (head-name c)]
     (when (:finally? acc)
       (analysis-error :analyze/invalid-try
                       "finally clause must be last in try expression"))
@@ -842,6 +847,11 @@
       (embedded-plan-node ctx plan env)
       (quote-node qf))))
 
+;; An arm of a case that is a throw and nothing else is marked :case-arm: the reference
+;; gives the case the type its other arms share.
+(defn- case-arm [form node]
+  (if (and (= :throw (get node :op)) (not= "do" (head-name form))) (assoc node :case-arm true) node))
+
 ;; 2 or 3 argument forms only (spec 03-special-forms X1)
 (defn- analyze-if [ctx items env]
   (when (or (< (count items) 3) (> (count items) 4))
@@ -849,12 +859,12 @@
                     (if (< (count items) 3)
                       "Too few arguments to if"
                       "Too many arguments to if")))
-  (let [benv (assoc env :cx (or (:here env) :expression))]
+  (let [benv (assoc env :cx (or (:here env) :expression))
+        case? (marked? items :jolt/case)
+        arm (fn [form] (let [n (analyze ctx form benv)] (if case? (case-arm form n) n)))]
     (if-node (analyze ctx (nth items 1) env)
-             (analyze ctx (nth items 2) benv)
-             (if (> (count items) 3)
-               (analyze ctx (nth items 3) benv)
-               (const nil)))))
+             (arm (nth items 2))
+             (if (> (count items) 3) (arm (nth items 3)) (const nil)))))
 
 (defn- analyze-throw [ctx form items env]
   (let [env (if (wraps? (:here env) :throw) (wrapper-env ctx form env) env)]
@@ -869,18 +879,16 @@
   (let [env (if (wraps? (:here env) :let) (wrapper-env ctx form env) env)
         bvec (binding-vector items)
         [pairs env*] (analyze-bindings ctx bvec env)
-        hm (form-sym-meta (first items))
-        env* (if (and (map? hm) (get hm :jolt/case)) (assoc env* :case-value? true) env*)
+        env* (if (marked? items :jolt/case) (assoc env* :case-value? true) env*)
         node (let-node pairs (analyze-body ctx (drop 2 items) env* (or (:here env) :expression)))]
     node))
 
 (defn- analyze-loop* [ctx form items env]
-  (let [hm (form-sym-meta (first items))
-        ;; ^:jolt/up-context: the loop stands for the form it sits in (doseq's
+  (let [;; ^:jolt/up-context: the loop stands for the form it sits in (doseq's
         ;; (do loop nil) is the reference's bare loop)
         ;; (a form the loader runs on its own, a top-level do unrolled, has no
         ;; enclosing form: its own context then)
-        here (if (and (map? hm) (get hm :jolt/up-context)) (or (:up-here env) (:here env)) (:here env))
+        here (if (marked? items :jolt/up-context) (or (:up-here env) (:here env)) (:here env))
         wrapped? (and (wraps? (or here :expression) :loop) (not (same-objx? items)))
         env (if wrapped? (wrapper-env ctx form env) env)
         bvec (binding-vector items)

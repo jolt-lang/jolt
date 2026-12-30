@@ -701,6 +701,16 @@
 ;; is under a lexically enclosing catching try (infer-try).
 (defn- fn-arg-env [a env] (if (= :fn (get a :op)) (assoc env :caught? true) env))
 
+;; What a call that happens leaves on record: what it asks of a summary's params, its
+;; argument types for whole-program inference, the fields it writes, what is wrong
+;; with it. What leaves the walk carries no type variable (constraint/erase-vars).
+(defn- note-call! [c args ares callee-t env]
+  (let [oares (if (get env :summary?) (mapv (fn [r] [(c/erase-vars (ty r)) (nd r)]) ares) ares)]
+    (summary/collect-requirements! c (mapv ty ares) env)
+    (when-not (get env :checking?) (collect-call-types! c oares env))
+    (note-call-writes! (:node c) args oares env)
+    (check-call! c ares callee-t env)))
+
 (defn- infer-call
   "Everything else: type the args, collect the call (var callee) for whole-program
   inference, run the success-type check, and use the declared/estimated return type.
@@ -720,16 +730,10 @@
         ;; carries its inferred type), else the inferred type of the callee expr
         callee-t (if iscall-var (var-entry (get env :vtypes) fnode) (ty fr))
         ares (mapv (fn [a] (infer a tenv (fn-arg-env a env))) args)
-        ;; what leaves the walk carries no type variable (constraint/erase-vars)
-        oares (if (get env :summary?) (mapv (fn [r] [(c/erase-vars (ty r)) (nd r)]) ares) ares)
         ;; the empty type of a callee or argument that never answers: the call never
         ;; happens, so it says nothing of its callee and nothing is wrong with it
         dead (after (if fr [fr] []) (after ares nil))]
-    (when-not dead
-      (summary/collect-requirements! c (mapv ty ares) env)
-      (when-not (get env :checking?) (collect-call-types! c oares env))
-      (note-call-writes! node args oares env)
-      (check-call! c ares callee-t env))
+    (when-not dead (note-call! c args ares callee-t env))
     (let [pm (and iscall-var (protocol-method-of env fnode))
           devirt (devirt-target pm (:n c) ares)
           ;; Annotate EVERY recognized protocol call with :proto/:method so the back

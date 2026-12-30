@@ -273,7 +273,7 @@
 ;;                           became: still a primitive long call to the JVM.
 ;;   :div-prim               per-step flags on a (/ ...) :invoke: a true step has a
 ;;                           primitive double/float operand (jolt-div2-prim).
-;;   :boxed-num :boxed-arith a node of a :double/:float kind whose value the JVM
+;;   :boxed-num :boxed-arith a node of a :double/:float/:long kind whose value the JVM
 ;;   :div-boxed              holds in a box / arithmetic with no primitive operand
 ;;                           / a (/ a b) of two such, which raises on a zero
 ;;                           divisor (jolt.passes.numeric).
@@ -318,6 +318,9 @@
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).
 ;;   :unread                 a :local standing as a statement (analyzer): the
 ;;                           reference compiles it to nothing.
+;;   :case-arm               a :throw standing as an arm of a case (analyzer): the
+;;                           reference gives the case the type its other arms share
+;;                           (jolt.passes.numeric).
 ;;   :own-fn                 a :loop or :try the reference compiles as a call of a
 ;;                           fn of its own (analyzer wraps?), so it takes its
 ;;                           ^:once captures as it starts (backend_scheme/once.clj).

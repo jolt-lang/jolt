@@ -927,17 +927,20 @@
           m (if (seq? t) (reduce (fn [m c] (assoc m c i)) m t) (assoc m t i))]
       (case-table g (drop 2 cls) (inc i) m (conj bodies (nth cls 1))))))
 
+;; the let* a case expands to, marked for the analyzer (:case-value?), and the ifs in
+;; it, whose arms are the case's (:case-arm)
+(def ^:private case-let (with-meta 'let* {:jolt/case true}))
+(def ^:private case-if (with-meta 'if {:jolt/case true}))
+
 ;; bodies lo..hi, i known to be in that range: no equality test at a leaf.
 (defn- case-bsearch [ix bodies lo hi]
   (if (= lo hi)
     (nth bodies lo)
     (let [mid (quot (+ lo hi) 2)]
-      `(if (< ~ix ~(inc mid))
+      `(~case-if (< ~ix ~(inc mid))
          ~(case-bsearch ix bodies lo mid)
          ~(case-bsearch ix bodies (inc mid) hi)))))
 
-;; the let* a case expands to, marked for the analyzer (:case-value?)
-(def ^:private case-let (with-meta 'let* {:jolt/case true}))
 (defn- case-dispatch-table [g expr clauses ints?]
   (let [tb (case-table g clauses 0 {} [])
         bodies (nth tb 1)
@@ -951,7 +954,7 @@
   (cond
     (empty? cls) (case-no-match g)
     (empty? (rest cls)) (first cls)
-    :else `(if ~(case-test g (first cls) ints?) ~(nth cls 1) ~(case-chain g (drop 2 cls) ints?))))
+    :else `(~case-if ~(case-test g (first cls) ints?) ~(nth cls 1) ~(case-chain g (drop 2 cls) ints?))))
 
 (defmacro case [expr & clauses]
   (let [g (fresh-sym)

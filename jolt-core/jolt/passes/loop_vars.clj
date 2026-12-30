@@ -54,9 +54,9 @@
 ;; Does the walk recorded in SEEN stand for one of NODE from START under SCOPE?
 (defn- stands? [seen node start scope]
   (and seen (= (:known seen) (:known start))
-       (let [[locals & more] scope [locals0 & more0] (:scope seen)]
+       (let [[known-of & more] scope [known-of0 & more0] (:scope seen)]
          (and (= more more0)
-              (every? (fn [nm] (= (get locals nm) (get locals0 nm))) (locals-in node))))))
+              (every? (fn [nm] (= (known-of nm) (known-of0 nm))) (locals-in node))))))
 
 ;; What is known of the nodes of a nest: [node value] pairs, found by identity, as
 ;; every walk of the outermost loop meets the same nodes (a node is a map of its
@@ -79,8 +79,8 @@
   walks the body once: given what the vars hold and an env, it answers [answer node'
   handed], HANDED being the values each hand-over to a next round gives, a vector
   each. LATTICE is {:join (fn [a b]) :top value :logs [env-key ...]}. SCOPE is what
-  else the walk reads: a map from the names of the locals around NODE, then anything
-  more."
+  else the walk reads: a fn of a local around NODE answering what is known of it, then
+  anything more, as values."
   [lattice node inits scope env walk]
   (let [nest (or (get env :nest) (atom []))
         logs (:logs lattice)
