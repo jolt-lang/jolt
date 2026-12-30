@@ -22,10 +22,11 @@
   Forward matmul, transpose, and general elementwise ops live in jolt.gpu.matrix.
 
   Conventions follow jolt.gpu.matrix:
-  - Pure functions (no trailing !) compute on the CPU in doubles when given only
-    plain vectors; when any argument is a GPU buffer they run on the GPU in
-    32-bit floats and return fresh :float buffers (or pairs of them) that the
-    caller closes. Buffers and vectors mix freely.
+  - Pure functions (no trailing !) compute on the CPU when given only plain
+    vectors, in doubles (matmul-grad keeps whole numbers whole, as m/mm does);
+    when any argument is a GPU buffer they run on the GPU in 32-bit floats and
+    return fresh :float buffers (or pairs of them) that the caller closes.
+    Buffers and vectors mix freely.
   - Functions ending in ! write into their :float output buffer arguments and
     make no persistent allocations, so prefer them inside loops and gpu/batch.
     Read-only inputs may be buffers, views, or plain vectors. rmsnorm-forward!
@@ -34,89 +35,33 @@
   - Shapes that do not fit raise IllegalArgumentException. Output buffers cannot
     share memory with inputs read by the same kernel."
   (:require [jolt.gpu :as gpu]
-            [jolt.gpu.matrix :as m]))
+            [jolt.gpu.matrix :as m]
+            [jolt.gpu.operand :as operand :refer [cells! each fresh on-gpu? with-buffers]]))
 
 ;; --- helpers ---------------------------------------------------------------------------
 
-(defn- close! [b] (.close ^java.io.Closeable b))
-
-(defn- dims
-  "The shape of a buffer or of nested sequentials; [] of a scalar."
-  [x]
-  (cond (gpu/buffer? x) (gpu/shape x)
-        (sequential? x) (let [ds (distinct (map dims x))]
-                          (when (next ds)
-                            (throw (IllegalArgumentException.
-                                     "jolt.gpu.backprop: the rows of a matrix must have the same length")))
-                          (into [(count x)] (first ds)))
-        :else []))
-
-(defn- shown [ds]
-  (if (= [] ds) "a number" (apply str (interpose "x" ds))))
-
-(defn- fit!
-  "Raise IllegalArgumentException unless ok."
-  [ok what & xs]
-  (when-not ok
-    (throw (IllegalArgumentException.
-             (str "jolt.gpu.backprop: " what " cannot take "
-                  (apply str (interpose " and " (map (comp shown dims) xs))))))))
-
-(defn- writable!
-  "Raise IllegalArgumentException unless b is a GPU buffer."
-  [what arg-name b]
-  (when-not (gpu/buffer? b)
-    (throw (IllegalArgumentException.
-             (str "jolt.gpu.backprop: " what " writes " arg-name ", so it must be a buffer")))))
+(defn- dims [x] (operand/dims "jolt.gpu.backprop" x))
+(defn- fit! [ok what & xs] (apply operand/fit! "jolt.gpu.backprop" ok what xs))
+(defn- writable! [what nm x] (operand/writable! "jolt.gpu.backprop" what nm x))
 
 (defn- check-eps!
   "Raise IllegalArgumentException unless eps is a finite non-negative number."
   [what eps]
-  (when-not (and (number? eps)
-                 (let [d (double eps)]
-                   (and (not (Double/isNaN d)) (not (Double/isInfinite d)) (>= d 0.0))))
+  (when-not (and (number? eps) (<= 0.0 (double eps) Double/MAX_VALUE))
     (throw (IllegalArgumentException.
              (str "jolt.gpu.backprop: " what " expects a finite non-negative eps, got " (pr-str eps))))))
 
-(defn- on-gpu? [& xs] (boolean (some gpu/buffer? xs)))
-
-(defn- dense? [x] (or (not (gpu/buffer? x)) (gpu/contiguous? x)))
-
-(defn- fresh
-  "A new :float buffer of extents, filled by f and closed if f throws."
-  [extents f]
-  (let [b (apply gpu/buffer :float extents)]
-    (try (f b) b (catch Throwable t (close! b) (throw t)))))
+(defn- check-lr! [what lr]
+  (when-not (number? lr)
+    (throw (IllegalArgumentException.
+             (str "jolt.gpu.backprop: " what " expects a numeric lr, got " (pr-str lr))))))
 
 (defn- fresh-pair
-  "Two new :float buffers of shapes e1 and e2, filled by f; both closed on error."
+  "Two new :float buffers of shapes e1 and e2, given to f, which fills them."
   [e1 e2 f]
-  (let [b1 (apply gpu/buffer :float e1)
-        b2 (try (apply gpu/buffer :float e2)
-                (catch Throwable t (close! b1) (throw t)))]
-    (try (f b1 b2) [b1 b2]
-         (catch Throwable t (close! b2) (close! b1) (throw t)))))
-
-(defn- with-buffers
-  "Call f with xs, copying any non-buffer inputs to temporary :float buffers
-  closed on exit (a gpu/batch keeps their memory alive until it completes)."
-  [xs f]
-  (let [made (volatile! [])]
-    (try (apply f (mapv (fn [x]
-                          (if (gpu/buffer? x)
-                            x
-                            (let [b (gpu/buffer :float x)]
-                              (vswap! made conj b)
-                              b)))
-                        xs))
-         (finally (run! close! @made)))))
-
-(defn- each
-  "Apply f elementwise across nested sequentials of identical shape."
-  [f x & ys]
-  (if (sequential? x)
-    (apply mapv (partial each f) x ys)
-    (apply f x ys)))
+  (let [b2 (volatile! nil)
+        b1 (fresh e1 (fn [b1] (vreset! b2 (fresh e2 (fn [b2] (f b1 b2))))))]
+    [b1 @b2]))
 
 ;; --- CPU row math (doubles) ------------------------------------------------------------
 
@@ -160,7 +105,9 @@
   "y := x*g/rms(x) row by row, caching rinv := 1/rms(x) per row for
   rmsnorm-backward!. Accepts 2D x and y of shape [n m] with g [m] and rinv [n],
   or 1D x and y of shape [m] with g [m] and rinv [1] (m > 0). y and rinv must
-  be :float buffers; x and g may be buffers, views, or vectors. Answers y."
+  be :float buffers; x and g may be buffers, views, or vectors. The squares are
+  32-bit floats, so in a row with elements past about 1e19 they overflow, and its
+  y and rinv are 0. Answers y."
   ([x g y rinv] (rmsnorm-forward! x g y rinv 1e-6))
   ([x g y rinv eps]
    (check-eps! "rmsnorm-forward!" eps)
@@ -195,7 +142,8 @@
                      (if (< p m)
                        (recur (inc p) (+ acc (* (aget g p) (aget dy i p) (aget x i p))))
                        acc))]
-            (aset cbuf i (* ri ri ri inv-m sm))))
+            ;; in this order: 1/rms cubed is infinite, as a float, for a row near 1e-13
+            (aset cbuf i (* ri sm inv-m ri ri))))
         ;; dx[i][j] = rinv * g * dy - x * cbuf
         (gpu/kernel [^floats [x n m] ^floats [g m] ^floats [dy n m] ^floats [rinv n]
                      ^floats [cbuf n] ^floats [dx n m]] [i n j m]
@@ -213,8 +161,8 @@
   from dy and forward's x, g, and cached rinv. Accepts 2D x/dy/dx [n m] with
   g/dg [m] and rinv [n], or 1D x/dy/dx [m] with g/dg [m] and rinv [1] (m > 0).
   The optional eps argument is accepted for symmetry with rmsnorm-forward! and
-  ignored because eps is already carried in rinv. dx and dg must be distinct
-  :float buffers. Answers dg."
+  ignored because eps is already carried in rinv. dx and dg must be :float
+  buffers that share no memory. Answers dg."
   ([x g dy rinv dx dg] (rmsnorm-backward! x g dy rinv dx dg 1e-6))
   ([x g dy rinv dx dg _eps]
    (let [dx-s (dims x)
@@ -233,9 +181,10 @@
      (fit! ok? "rmsnorm-backward!" x g dy rinv dx dg)
      (writable! "rmsnorm-backward!" "dx" dx)
      (writable! "rmsnorm-backward!" "dg" dg)
-     (when (identical? dx dg)
+     ;; no one kernel writes both, so the check of a dispatch does not see this
+     (when (gpu/__overlap? dx dg)
        (throw (IllegalArgumentException.
-                "jolt.gpu.backprop: rmsnorm-backward! writes dx and dg, so they cannot be the same buffer")))
+                "jolt.gpu.backprop: rmsnorm-backward! writes dx and dg, so they cannot share memory")))
      (with-buffers [x g dy rinv]
        (fn [xb gb dyb rinvb]
          (if (= 1 rank)
@@ -309,7 +258,8 @@
     (fit! (and (= 2 (count dc-d) (count b-d)) (= m m') (= [n k] (dims dA)))
           "matmul-grad-a!" dC b dA)
     (writable! "matmul-grad-a!" "dA" dA)
-    (m/mm! dC (m/trans b) dA)))
+    ;; a buffer first: nested vectors with no columns have no transpose
+    (with-buffers [b] (fn [b] (m/mm! dC (gpu/trans b) dA)))))
 
 (defn matmul-grad-b!
   "dB := A^T*dC in place, the gradient w.r.t. B for C = A*B.
@@ -320,7 +270,7 @@
     (fit! (and (= 2 (count a-d) (count dc-d)) (= n n') (= [k m] (dims dB)))
           "matmul-grad-b!" a dC dB)
     (writable! "matmul-grad-b!" "dB" dB)
-    (m/mm! (m/trans a) dC dB)))
+    (with-buffers [a] (fn [a] (m/mm! (gpu/trans a) dC dB)))))
 
 (defn matmul-grad
   "[dA dB] for C = A*B given dC: dA = dC*B^T, dB = A^T*dC.
@@ -338,7 +288,9 @@
                     (gpu/batch
                       (matmul-grad-a! dC b dA)
                       (matmul-grad-b! a dC dB))))
-      [(m/mm dC (m/trans b)) (m/mm (m/trans a) dC)])))
+      ;; nested vectors with no columns have no transpose
+      [(if (zero? m) (vec (repeat n (vec (repeat k 0.0)))) (m/mm dC (m/trans b)))
+       (m/mm (m/trans a) dC)])))
 
 ;; --- loss gradient and SGD step --------------------------------------------------------
 
@@ -353,16 +305,7 @@
     (writable! "sq-loss-grad!" "dy" dy)
     (let [scale (/ 2.0 (double (reduce * ds)))]
       (with-buffers [y t]
-        (fn [yb tb]
-          (if (and (dense? yb) (dense? tb) (dense? dy))
-            (gpu/kernel [^floats yb ^floats tb ^floats dy ^float scale] [i (alength dy)]
-              (aset dy i (* scale (- (aget yb i) (aget tb i)))))
-            (let [yb (gpu/__pad yb 3)
-                  tb (gpu/__pad tb 3)
-                  dy3 (gpu/__pad dy 3)]
-              (gpu/kernel [^floats [yb d h w] ^floats [tb d h w] ^floats [dy3 d h w]
-                           ^float scale] [i d j h k w]
-                (aset dy3 i j k (* scale (- (aget yb i j k) (aget tb i j k))))))))))
+        (fn [y t] (cells! [^float scale] [y t dy] [dy (* scale (- y t))]))))
     dy))
 
 (defn sq-loss-grad
@@ -384,9 +327,7 @@
   shape (and views with gaps of up to three dimensions). p must be a :float
   buffer; g may be a buffer, view, or vector. Answers p."
   [p g lr]
-  (when-not (number? lr)
-    (throw (IllegalArgumentException.
-             (str "jolt.gpu.backprop: sgd-step! expects a numeric lr, got " (pr-str lr)))))
+  (check-lr! "sgd-step!" lr)
   (let [dp (dims p)]
     (fit! (and (seq dp) (= dp (dims g))) "sgd-step!" p g)
     (writable! "sgd-step!" "p" p)
@@ -399,13 +340,8 @@
   compute on the CPU; when either p or g is a GPU buffer this runs on the GPU
   and returns a fresh :float buffer that the caller closes."
   [p g lr]
-  (when-not (number? lr)
-    (throw (IllegalArgumentException.
-             (str "jolt.gpu.backprop: sgd expects a numeric lr, got " (pr-str lr)))))
+  (check-lr! "sgd" lr)
   (let [dp (dims p)]
     (fit! (and (seq dp) (= dp (dims g))) "sgd" p g)
-    (if (on-gpu? p g)
-      (with-buffers [p g]
-        (fn [pb gb] (m/axpy (- (double lr)) gb pb)))
-      (let [lr (double lr)]
-        (each (fn [pi gi] (- (double pi) (* lr (double gi)))) p g)))))
+    (let [step (fn [p g] (m/axpy (- (double lr)) g p))]
+      (if (on-gpu? p g) (with-buffers [p g] step) (step p g)))))

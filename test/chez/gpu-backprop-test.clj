@@ -133,6 +133,10 @@
         an (dot-flat dB dBB)]
     (when-not (approx fd an 1e-5) (fail! "matmul dB finite-difference" fd an))))
 
+;; a product with no columns has gradients too: nothing flows back into A
+(when-not (= [[[0.0 0.0]] [[] []]] (bp/matmul-grad [[1 2]] [[] []] [[]]))
+  (fail! "matmul-grad of no columns" (thrown #(bp/matmul-grad [[1 2]] [[] []] [[]]))))
+
 ;; --- CPU: sq-loss-grad (1D, 2D, 3D) and sgd --------------------------------------------
 (let [y1 (rand-vec 5) t1 (rand-vec 5) d1 (rand-vec 5)
       dy1 (bp/sq-loss-grad y1 t1)
@@ -349,6 +353,32 @@
               (finally (when (gpu/buffer? gA) (close! gA))
                        (when (gpu/buffer? gB) (close! gB))))))))
 
+    ;; 5b. empty extents, with the matrix whose transpose has no rows a vector
+    (with-open [A (gpu/buffer :float [[1 2]]) dC (gpu/buffer :float 1 0)
+                dA (gpu/buffer :float [[9 9]])
+                B0 (gpu/buffer :float 0 3) dC3 (gpu/buffer :float 2 3) dB0 (gpu/buffer :float 0 3)]
+      (when-not (= [[0.0 0.0]] (gpu/->vec (bp/matmul-grad-a! dC [[] []] dA)))
+        (fail! "gpu matmul-grad-a! of no columns"))
+      (when-not (= [] (gpu/->vec (bp/matmul-grad-b! [[] []] dC3 dB0)))
+        (fail! "gpu matmul-grad-b! of no inner extent"))
+      (doseq [[args want] [[[A [[] []] [[]]] [[[0.0 0.0]] [[] []]]]
+                           [[[[] []] B0 dC3] [[[] []] []]]]]
+        (let [[gA gB] (apply bp/matmul-grad args)]
+          (with-open [gA gA gB gB]
+            (when-not (= want [(gpu/->vec gA) (gpu/->vec gB)])
+              (fail! "gpu matmul-grad with an empty extent" [(gpu/->vec gA) (gpu/->vec gB)]))))))
+
+    ;; 5c. 1/rms cubed is past what a 32-bit float holds, though the gradient is not
+    (let [x [1e-13 2e-13 -1e-13] g [1 1 1] dy [1 0.5 2]
+          [_ r] (bp/rmsnorm-forward x g 0.0)
+          [want-dx want-dg] (bp/rmsnorm-backward x g dy r)]
+      (with-open [xb (gpu/buffer :float x)]
+        (let [[dx dg] (bp/rmsnorm-backward xb g dy r)]
+          (with-open [dx dx dg dg]
+            (when-not (and (deep-approx? (mapv #(/ % r) (gpu/->vec dx)) (mapv #(/ % r) want-dx) tol)
+                           (deep-approx? (gpu/->vec dg) want-dg tol))
+              (fail! "gpu rmsnorm-backward of a tiny row" (gpu/->vec dx) want-dx))))))
+
     ;; 6. sq-loss-grad! / sq-loss-grad and sgd-step! / sgd across 1D, 2D, 3D + duality
     (let [y1 (rand-vec 5) t1 (rand-vec 5)
           y2 (rand-mat 3 4) t2 (rand-mat 3 4)
@@ -481,6 +511,17 @@
                     #(bp/rmsnorm-backward! a g3 o23 r2 a dg3))
       (check-throws "gpu rmsnorm-backward! dx identical dg" 'IllegalArgumentException
                     #(bp/rmsnorm-backward! v1 v1 v1 r1 g3 g3))
+      ;; views of one memory are not identical, and no one kernel writes both
+      (check-throws "gpu rmsnorm-backward! dx a view of dg" 'IllegalArgumentException
+                    #(bp/rmsnorm-backward! [1 2 3] [1 1 1] [1 2 3] [1] (gpu/rows dg3 0 3) dg3))
+      (check-throws "gpu rmsnorm-backward! dg a row of dx" 'IllegalArgumentException
+                    #(bp/rmsnorm-backward! [[1 2 3] [4 5 6]] [1 1 1] [[1 0 2] [1 1 1]] [1 1] o23 (gpu/row o23 1)))
+      (when-not (every? zero? (concat (gpu/read dg3) (gpu/read o23)))
+        (fail! "a refused rmsnorm-backward! wrote to its outputs"))
+      ;; columns of one matrix interleave without meeting
+      (with-open [both (gpu/buffer :float 3 2)]
+        (when-not (= 'none (or (first (thrown #(bp/rmsnorm-backward! v1 g3 [1 2 3] r1 (gpu/col both 0) (gpu/col both 1)))) 'none))
+          (fail! "gpu rmsnorm-backward! refused outputs that do not meet")))
       (check-throws "gpu matmul-grad-a! non-buffer dA" 'IllegalArgumentException
                     #(bp/matmul-grad-a! b a [[0 0 0] [0 0 0]]))
       (check-throws "gpu matmul-grad-b! non-buffer dB" 'IllegalArgumentException
