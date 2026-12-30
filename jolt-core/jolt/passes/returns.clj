@@ -5,13 +5,13 @@
   (:require [jolt.ir :as ir]
             [jolt.passes.types :refer [infer-body]]
             [jolt.passes.types.program :refer [var-key]]
-            [jolt.passes.types.lattice :refer [type-depth]]
+            [jolt.passes.types.lattice :refer [type-depth bottom?]]
             [jolt.passes.types.records :refer [record-type-from-entry]]))
 
 (defn def-return-type
   "The type a call to def NODE's fn answers, as its own body proves it with its
   params unknown (a declared ^Record param is that record, as infer-fn-arity
-  seeds it), or nil when that is :any or NODE is not a single-fixed-arity fn
+  seeds it), or nil when that is :any, it never answers, or NODE is not a single-fixed-arity fn
   that stays linked (^:dynamic/^:redef). What a runtime direct-linked def stamps
   for its callers (jolt.passes, rt.ss jolt-dl-mark!)."
   [unit node]
@@ -27,4 +27,4 @@
                                m)))
                          (zipmap (get a :params) (repeat :any)) (get a :phints))
             t (nth (infer-body unit (get a :body) tenv {:defining (var-key node)}) 0)]
-        (when (and (some? t) (not= t :any)) t)))))
+        (when (and (some? t) (not= t :any) (not (bottom? t))) t)))))

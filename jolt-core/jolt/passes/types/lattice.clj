@@ -20,7 +20,8 @@
 ;;             {:set T}                (set of T)
 ;;   scalar:   :num :str :kw :truthy   (all provably non-nil/non-false)
 ;;             :phm                    (persistent hash map; NOT raw-get-safe)
-;;   :any (top), nil (bottom, identity for join).
+;;   :any (top), nil (nothing known yet, identity for join).
+;;   :throws, :never         (no value at all: code that does not answer; below)
 ;; Compound types are small jolt maps, so they compare by value on both the
 ;; Clojure and the host (orchestrator) side. struct/vec/set use distinct keys so
 ;; a type is recognised by which key it carries.
@@ -97,6 +98,22 @@
                               #{} (umembers t))]
         (if (empty? remaining) t (union-of remaining)))
       t)))
+
+;; Code that answers nothing has a type too, the empty one, and it is the identity
+;; of a join: in (if ok 1 (throw e)) the value can only be the 1. There are two,
+;; which differ in what may be concluded from the arms beside them:
+;;
+;;   :throws  the expression always ends in a throw
+;;   :never   it does not return, and need not throw either: a recur, which hands
+;;            over to the next iteration, or a loop with no exit
+;;
+;; A call, literal or let that has to evaluate such an expression first does not
+;; answer either.
+(defn bottom? [t] (or (= t :throws) (= t :never)))
+(defn- join-bottom [a b]
+  (cond (not (bottom? a)) a
+        (not (bottom? b)) b
+        :else :never))
 
 ;; Declared scalars. A ^String or ^Keyword hint, on a binding or a record field,
 ;; is a contract for interop, not a proof of the value: Clojure dispatches a
@@ -194,6 +211,7 @@
     (= a b) a
     (nil? a) b
     (nil? b) a
+    (or (bottom? a) (bottom? b)) (join-bottom a b)
     (or (= a :nil) (= b :nil)) (join-with-nil (if (= a :nil) b a))
     (or (nilable? a) (nilable? b)) (join-nilable a b)
     ;; :double is a flonum refinement of :num: two doubles stay :double (caught by

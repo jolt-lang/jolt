@@ -7,7 +7,7 @@
   (:require [jolt.ir :refer [map-ir-children]]
             [jolt.passes.types.lattice :refer
              [union-type? umembers nilable? strip-nilable decl-of type-depth
-              subtract-type]]
+              subtract-type bottom?]]
             [jolt.passes.fold :refer [type-test-preds test-facts]]
             [jolt.passes.types.constraint :refer [var-type?]]
             [jolt.passes.types.records :refer [record-type-from-entry record-t?]]))
@@ -31,12 +31,12 @@
   #{"number?" "string?" "keyword?" "record?" "nil?" "some?" "seq?"})
 (declare pred-on)
 ;; a type no predicate can be proven on: no structural info (:any/:truthy), a
-;; DECLARED ^String/^Keyword (the value may be anything), or a nilable struct (it
+;; DECLARED ^String/^Keyword (the value may be anything), a nilable struct (it
 ;; might be nil — nil?/some?/record? can't be proven, so the runtime guard must
-;; stay; this is what makes the narrowing sound).
+;; stay; this is what makes the narrowing sound), or no value at all.
 (defn- unprovable-type? [t]
   (or (= t :any) (= t :truthy) (some? (decl-of t)) (nilable? t)
-      (var-type? t)))
+      (var-type? t) (bottom? t)))
 ;; a bounded scalar union folds only when every member agrees
 (defn- pred-on-union [pname t defrec?]
   (let [vs (map (fn [m] (pred-on pname m defrec?)) (umembers t))]

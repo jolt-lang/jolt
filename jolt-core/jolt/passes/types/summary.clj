@@ -7,6 +7,7 @@
   (:require [jolt.op-registry :as op-registry]
             [jolt.passes.types.check :refer [type-name not-number?]]
             [jolt.passes.types.constraint :as c]
+            [jolt.passes.loop-vars :refer [once-per-nest]]
             [jolt.passes.types.lattice :refer [join erase-decl]]))
 
 ;; A requirement is an argument a numeric op of the body is handed on every run
@@ -100,7 +101,7 @@
    (when (eligible-fn? node allow-named?)
      (let [params (get (first (get node :arities)) :params)
            state (get env :cstate)
-           vars (mapv (fn [_] (c/fresh-var state)) params)
+           vars (once-per-nest env node #(mapv (fn [_] (c/fresh-var state)) params))
            param-pos (into {} (map-indexed (fn [i t] [(:var t) i]) vars))
            requirements (atom [])
            sub (assoc env :summary? true :summary-conditional? false

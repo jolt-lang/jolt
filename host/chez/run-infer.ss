@@ -376,4 +376,61 @@
 (gate-check "a test before the temp is bound still does"
        (lv "(fn [x y] (if (and (string? x) y) (+ x 1) 0))") "1/0/0")
 
+;; --- code that never answers ---------------------------------------------------
+(define (same-type? a b) (jolt-truthy? (jolt= (ret-of a) (ret-of b))))
+;; A throw and a recur answer nothing, so they say nothing about the type of the
+;; if, do or let around them: what is left is what the value can be.
+(gate-check "an arm that throws leaves the other arm's type"
+       (ret-of "(if x 1 (throw y))") (kw "num"))
+(gate-check "...whichever arm it is" (ret-of "(if x (throw y) \"s\")") (kw "str"))
+(gate-check "...through a do and a let"
+       (ret-of "(if x 1 (do (prn y) (let [e (ex-info \"m\" {})] (throw e))))") (kw "num"))
+(gate-check "a throw has the type of nothing" (ret-of "(throw x)") (kw "throws"))
+(gate-check "what follows a throw is never the value" (ret-of "(do (throw x) 1)") (kw "throws"))
+(gate-check "a call whose argument throws never answers"
+       (ret-of "(if x (inc (throw y)) \"s\")") (kw "str"))
+(gate-check "a collection literal holding a throw never exists"
+       (same-type? "(if x [1 (throw y)] {:a 1})" "{:a 1}") #t)
+(gate-check "a case with no default has its clauses' type"
+       (ret-of "(case x :a 1.5 :b 2.5)") (kw "double"))
+(gate-check "a loop answers what its exits answer"
+       (ret-of "(loop [i 0] (if (< i 3) (recur (inc i)) \"done\"))") (kw "str"))
+(gate-check "a loop var's type reaches the loop's answer"
+       (ret-of "(loop [a 1.5 i 0] (if (< i 3) (recur (* a 2.0) (inc i)) a))") (kw "double"))
+(gate-check "...widened by every recur"
+       (ret-of "(loop [a 1.5 i 0] (if (< i 3) (recur (inc i) (inc i)) a))") (kw "num"))
+(gate-check "a loop with no exit never answers"
+       (ret-of "(if x (loop [] (recur)) 1)") (kw "num"))
+(gate-check "a nested loop's answer types the outer loop's var"
+       (ret-of "(loop [a 0.0 i 0] (if (< i 3) (recur (loop [b a j 0] (if (< j 3) (recur (+ b 1.0) (inc j)) b)) (inc i)) a))")
+       (kw "double"))
+(gate-check "...and widens it when the inner loop widens"
+       (ret-of "(loop [a 0.0 i 0] (if (< i 3) (recur (loop [b a j 0] (if (< j 3) (recur j (inc j)) b)) (inc i)) a))")
+       (kw "num"))
+(gate-check "a reduce inside a loop types the loop's var"
+       (ret-of "(loop [a 0.0 i 0] (if (< i 3) (recur (reduce (fn [s v] (+ s 1.5)) a x) (inc i)) a))")
+       (kw "double"))
+(gate-check "a loop inside a reduce types the accumulator"
+       (ret-of "(reduce (fn [s v] (loop [t s j 0] (if (< j 3) (recur (* t 2.0) (inc j)) t))) 1.5 x)")
+       (kw "double"))
+(gate-check "a try answers its body's value" (ret-of "(try 1 (finally x))") (kw "num"))
+(gate-check "...or its catch's" (ret-of "(try 1 (catch Exception e 2))") (kw "num"))
+(gate-check "...the catch alone when the body always throws"
+       (ret-of "(try (throw x) (catch Exception e \"s\"))") (kw "str"))
+(gate-check "a vector grown from an empty one holds what was put in it"
+       (same-type? "(loop [v [] i 0] (if (< i 3) (recur (conj v 1.5) (inc i)) v))" "[1.5]") #t)
+(gate-check "a mapv whose fn throws for some elements keeps the others' type"
+       (same-type? "(mapv (fn [e] (if e 1.5 (throw e))) x)" "[1.5]") #t)
+(gate-check "a wrong use of a value beside a throw is an error"
+       (lv "(fn [c] (inc (if c \"a\" (throw (ex-info \"x\" {})))))") "1/0/0")
+(gate-check "...of a loop's answer" (lv "(inc (loop [i 0] (if (< i 3) (recur (inc i)) \"done\")))") "1/0/0")
+(gate-check "...of a try's" (lv "(inc (try \"a\" (finally nil)))") "1/0/0")
+(gate-check "...of a case's" (lv "(fn [k] (inc (case k :a \"a\" :b \"b\")))") "1/0/0")
+(gate-check "an argument that throws is no wrong argument" (lv "(inc (throw (ex-info \"x\" {})))") "0/0/0")
+(gate-check "a loop that never ends is no wrong argument" (lv "(fn [] (inc (loop [] (recur))))") "0/0/0")
+(gate-check "a loop var's error is reported once, after the types settle"
+       (lv "(loop [a \"s\" i 0] (if (< i 3) (recur a (inc i)) (loop [b a] (inc b))))") "1/0/0")
+(gate-check "...and not at all when a later recur widens the var"
+       (lv "(loop [a \"s\" i 0] (if (< i 3) (recur i (inc i)) (loop [b a] (inc b))))") "0/0/0")
+
 (gate-summary "infer")

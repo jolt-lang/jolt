@@ -1,7 +1,7 @@
 (ns jolt.passes.types.constraint
   "Explicit-state type variables and unification for optimistic inference."
   (:require [jolt.passes.types.lattice :refer
-             [vec-type? set-type? struct-type? union-type?
+             [vec-type? set-type? struct-type? union-type? bottom?
               velem selem sfields umembers mk-vec mk-set union-of]]))
 
 (def ^:private default-resolution-budget 1024)
@@ -108,6 +108,9 @@
     (cond
       (= left right) left
       (or (= :any left) (= :any right)) :any
+      ;; no value is of an empty type, so it fits any other (an empty vector's element)
+      (bottom? left) right
+      (bottom? right) left
       (or (= :none left) (= :none right)) :none
       (var-type? left) (bind-var state left right)
       (var-type? right) (bind-var state right left)

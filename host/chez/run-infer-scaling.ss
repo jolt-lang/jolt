@@ -90,6 +90,48 @@
      loop-ceiling)
   #t)
 
+;; The same nest with each level's answer fed to the enclosing loop's recur, so an
+;; outer var's type depends on every loop below it: the inner var widens from a
+;; string to a string or a number, and the type its loop answers then widens the
+;; next one out. Solving each loop inside every pass of the one around it costs
+;; (passes per level)^depth; one fixpoint over the whole nest costs a pass per
+;; level at worst, and each pass is linear.
+(define (fed-loop-src d)
+  (let build ((k 0))
+    (if (= k d)
+        "0"
+        (let ((a (format "a~a" k)) (i (format "i~a" k)))
+          (format "(loop [~a \"s\" ~a 0] (if (< ~a 3) (recur ~a (inc ~a)) ~a))"
+                  a i i (build (+ k 1)) i a)))))
+(define (scaling-row label src n)
+  (let ((small (anode (string-append "(fn [x] " (src n) ")")))
+        (big (anode (string-append "(fn [x] " (src (+ n 3)) ")"))))
+    (gate-check label
+      (< (report (string-append label ": run-inference depth n+3 / n")
+                 (ratio (lambda () (run-inference U small))
+                        (lambda () (run-inference U big)) 5))
+         loop-ceiling)
+      #t)))
+(scaling-row "loops whose answer feeds the loop around them" fed-loop-src loop-n)
+;; loops and reduce closures taking turns, each fed by the one inside it
+(define (mixed-src d)
+  (let build ((k 0))
+    (cond ((= k d) "0")
+          ((even? k)
+           (format "(loop [a~a \"s\" i~a 0] (if (< i~a 3) (recur ~a (inc i~a)) a~a))"
+                   k k k (build (+ k 1)) k k))
+          (else (format "(reduce (fn [a~a e~a] (if e~a ~a a~a)) \"s\" x)"
+                        k k k (build (+ k 1)) k)))))
+(scaling-row "loops and reduces feeding each other" mixed-src loop-n)
+;; a loop in a closure in a loop: the closure hands nothing back
+(define (closure-src d)
+  (let build ((k 0))
+    (if (= k d)
+        "0"
+        (format "(loop [a~a \"s\" i~a 0] (if (< i~a 3) (recur i~a (inc i~a)) (fn [] ~a)))"
+                k k k k k (build (+ k 1))))))
+(scaling-row "loops in closures in loops" closure-src loop-n)
+
 ;; --- nested reduce closures -------------------------------------------------
 ;; A fn-literal reduce's accumulator type is a fixpoint too (reduce-acc-type):
 ;; the closure is probed under each seed until its return stops widening, then
