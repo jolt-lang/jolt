@@ -481,10 +481,13 @@
       (and (hashtable-ref embedded-source-index name #f) #t)))
 
 ;; --- with-port: open a port, do work, close on success or throw ----------------
+;; A close that fails (the last flush, on a full disk) is PROC's failure when PROC
+;; returned; when PROC is already leaving another way, that is what the caller sees.
 (define (with-port port proc)
-  (dynamic-wind jolt-finally-in
-                (lambda () (proc port))
-                (lambda () (guard (_ (#t #f)) (close-port port)))))
+  (let ((done? #f))
+    (dynamic-wind jolt-finally-in
+                  (lambda () (let ((result (proc port))) (close-port port) (set! done? #t) result))
+                  (lambda () (unless done? (guard (_ (#t #f)) (close-port port)))))))
 
 ;; --- entries of an archive as paths ------------------------------------------
 ;; A namespace source or a resource inside a jar on the roots is spelled as the
