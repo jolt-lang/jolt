@@ -3,9 +3,11 @@
    region's call site loads, so a region runs as native code in the REPL and
    under jolt run as it does in a binary jolt build linked it into.
 
-   The release jolt links this file and MIR in (build-jolt.ss); a source
-   checkout loads them as one shared object, target/mir/libjoltmir (make
-   mirlib). host/chez/java/natives-array.ss finds jolt_mir_compile either way.
+   The release jolt links this file and MIR in (build-jolt.ss), and jolt build
+   --jit links them into a binary, compiled for the machine it is for
+   (build.ss bld-mir-objects); a source checkout loads them as one shared
+   object, target/mir/libjoltmir (make mirlib).
+   host/chez/java/natives-array.ss finds jolt_mir_compile in each case.
 
    A region's C reaches the JIT exactly as cc sees it in a build, but c2mir
    predefines __MIRC__, and under it the prelude (stdlib/jolt/native/emit.clj)
@@ -24,8 +26,27 @@
    in (host/chez/java/ffi.ss jolt-mir-resolver-entry), which looks in each
    library ffi/load-library or :jolt/native opened and then in Chez's own
    foreign-entry (jolt_mir_find_symbol). */
-#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#if defined(_WIN32)
+/* GetCurrentThreadStackLimits is Windows 8's; mingw declares it only from there,
+   as of the first header that reads this */
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
+#endif
+#elif !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* RTLD_DEFAULT, on glibc */
+#endif
+/* What jolt build --jit --target may ask of MIR that it can't do, said here in a
+   sentence: this file is compiled first. */
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#error "MIR cannot generate code in an iOS app, so it cannot make native regions: build without --jit"
+#endif
+#endif
+#if !defined(__x86_64__) && !defined(_M_AMD64) && !defined(__aarch64__) && !defined(__PPC64__) \
+  && !defined(__s390x__) && !(defined(__riscv) && __riscv_xlen == 64)
+#error "MIR has no code generator for this machine, so it cannot make native regions: build without --jit"
 #endif
 #include <stdint.h>
 #include <stdio.h>
@@ -48,11 +69,6 @@
 #endif
 
 #if defined(_WIN32)
-/* GetCurrentThreadStackLimits is Windows 8's; mingw declares it only from there */
-#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
-#undef _WIN32_WINNT
-#define _WIN32_WINNT 0x0602
-#endif
 #include <windows.h>
 #define JOLT_MIR_EXPORT __declspec(dllexport)
 #else
@@ -292,10 +308,18 @@ typedef struct { size_t n; jolt_mir_fn fn[]; } jolt_mir_code;
    the context unmaps them only while jolt_mir_code_kept is 0. */
 static int jolt_mir_code_kept;
 static int jolt_mir_unmap(void *addr, size_t len, void *user_data) {
-  return jolt_mir_code_kept ? 0 : default_mem_unmap(addr, len, user_data);
+  if (jolt_mir_code_kept) return 0;
+#if defined(_WIN32)
+  /* MIR's own passes LEN, with which MEM_RELEASE frees nothing */
+  (void)len; (void)user_data;
+  return VirtualFree(addr, 0, MEM_RELEASE) ? 0 : -1;
+#else
+  return default_mem_unmap(addr, len, user_data);
+#endif
 }
-static struct MIR_code_alloc jolt_mir_code_alloc
-  = {default_mem_map, jolt_mir_unmap, jolt_mir_mem_protect, NULL};
+/* filled in by jolt_mir_compile, so .bss: the footprint gate keeps .data to the
+   boot arrays */
+static struct MIR_code_alloc jolt_mir_code_alloc;
 
 /* Take what MODULE's code uses out of the context, and answer its functions, or
    NULL without memory for them (having taken nothing). Besides its own pages
@@ -373,6 +397,9 @@ JOLT_MIR_EXPORT void *jolt_mir_compile(const char *src, void *(*resolve)(const c
     if (!jolt_mir_msg[0]) snprintf(jolt_mir_msg, sizeof jolt_mir_msg, "MIR failed");
     return NULL;
   }
+  jolt_mir_code_alloc.mem_map = default_mem_map;
+  jolt_mir_code_alloc.mem_unmap = jolt_mir_unmap;
+  jolt_mir_code_alloc.mem_protect = jolt_mir_mem_protect;
   jolt_mir_ctx = MIR_init2(NULL, &jolt_mir_code_alloc);
   MIR_set_error_func(jolt_mir_ctx, jolt_mir_on_error);
   c2mir_init(jolt_mir_ctx);
@@ -449,4 +476,21 @@ JOLT_MIR_EXPORT void *jolt_mir_lookup(void *code, const char *name) {
   for (size_t i = 0; i < c->n; i++)
     if (strcmp(c->fn[i].name, name) == 0) return c->fn[i].addr;
   return NULL;
+}
+
+/* Hand ADD (Chez's Sforeign_symbol) every function here that jolt or a region's
+   code asks for by name. A library's stub calls it: a host that opens the library
+   RTLD_LOCAL hides these from the lookups that find them in an executable. */
+JOLT_MIR_EXPORT void jolt_mir_register(void (*add)(const char *, void *)) {
+#define JOLT_MIR_ADD(f) add(#f, (void *)f)
+  JOLT_MIR_ADD(jolt_mir_compile);
+  JOLT_MIR_ADD(jolt_mir_lookup);
+  JOLT_MIR_ADD(jolt_mir_error);
+  JOLT_MIR_ADD(jolt_mir_abandoned);
+  JOLT_MIR_ADD(jolt_mir_cpu_features);
+  JOLT_MIR_ADD(jolt_mir_feature_name);
+  JOLT_MIR_ADD(jolt_mir_status);
+  JOLT_MIR_ADD(jolt_mir_stack_limit);
+  JOLT_MIR_ADD(jolt_mir_frame);
+#undef JOLT_MIR_ADD
 }

@@ -6,9 +6,8 @@
 #                    build knew are still cc's.
 #   no C compiler    the build warns and links MIR in, which compiles every region
 #                    when the program starts; --no-jit makes that an error again.
-#   neither          the binary has no JIT: no library the environment names
-#                    gives it one, and it does not carry the Clojure compiler
-#                    for variants it can never make.
+#   neither          the binary has no JIT, and does not carry the Clojure
+#                    compiler for variants it can never make.
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
 jolt="${JOLT_BIN:-target/release/jolt}"
@@ -31,35 +30,26 @@ build() {
   JOLT_PWD="$app" "$jolt" build -m "$b_ns" -o "$b_out" "$@" >"$b_out.log" 2>&1
 }
 built() { build "$@" || fail "$1: jolt build exited non-zero" "$(tail -20 "$work/$1.log")"; }
-run() { r_out="$1"; shift; (cd / && env -u JOLT_MIR_LIB "$work/$r_out" "$@" 2>&1); }
+run() { r_out="$1"; shift; (cd / && "$work/$r_out" "$@" 2>&1); }
 size() { wc -c <"$work/$1" | tr -d ' '; }
 
-answers='jit true
-known 14.0
-made 49
-overflow ArithmeticException: integer overflow
-helper 4.0
-macro 42
-text 9.0
-array [0.0 0.5 1.0]
-threads true
-kept 42.0
-same true'
+answers="$(cat "$app/answers.txt")"
 
 have_cc=0; command -v cc >/dev/null 2>&1 && have_cc=1
 
 if [ $have_cc = 1 ]; then
   echo "native-jit-build smoke: --jit"
   built jit app.main --jit
-  same "--jit: a region the build knew is cc's, one the program makes is the JIT's" "$answers
-how (:jit :linked)" "$(run jit)"
+  same "--jit: a region the build knew is cc's, one the program makes is the JIT's" \
+    "$answers" "$(run jit)"
   kb="$(run jit memory | sed -n 's/^kb-per-region //p')"
   # MIR's own data for one region is ~800 KB; the code and constants ~20
   { [ -n "$kb" ] && [ "$kb" -lt 200 ]; } || fail "a region keeps ${kb:-?} KB once made, want under 200"
   echo "  (${kb:-?} KB a region)"
   built sgn app.main --jit --signable
-  same "--jit --signable" "$answers
-how (:jit :linked)" "$(run sgn)"
+  same "--jit --signable" "$answers" "$(run sgn)"
+  built shook app.main --jit --tree-shake
+  same "--jit --tree-shake" "$answers" "$(run shook)"
 
   echo "native-jit-build smoke: no JIT asked for"
   built plain app.main
@@ -67,12 +57,11 @@ how (:jit :linked)" "$(run sgn)"
   case "$got" in "jit false
 known 14.0
 made UnsupportedOperationException: "*--jit*) ;; *) fail "a binary without --jit says how to get one" "$got" ;; esac
-  for lib in "$root"/target/mir/libjoltmir.*; do
-    case "$lib" in *.dylib|*.so|*.dll)
-      got="$(cd / && JOLT_MIR_LIB="$lib" "$work/plain" 2>&1 | head -1)"
-      same "a binary built without a JIT takes none from the environment" "jit false" "$got" ;; esac
-  done
-  built known app.regions
+  # a compiler with flags after it, as JN_NO_CPU_CLONES is turned on
+  (JOLT_CC="cc -DJN_NO_CPU_CLONES"; export JOLT_CC; build known app.regions) ||
+    fail "JOLT_CC with flags" "$(tail -20 "$work/known.log")"
+  same "JOLT_CC may carry flags" "15.0 49 integer overflow
+regions (:linked)" "$(run known)"
   built spec app.spec
   same "a specialized region without a JIT runs as written" "3.0 variants 0" "$(run spec)"
   [ "$(size spec)" -lt $(($(size known) + 2000000)) ] ||
@@ -88,8 +77,7 @@ grep -q 'no C compiler' "$work/nocc.log" || fail "the build says it has no C com
 same "without a C compiler MIR compiles every region" "15.0 49 integer overflow
 regions (:jit)" "$(run nocc)"
 built noccmake app.main --jit
-same "--jit needs no C compiler" "$answers
-how (:jit)" "$(run noccmake)"
+same "--jit needs no C compiler" "$(printf '%s\n' "$answers" | sed 's/^how .*/how (:jit)/')" "$(run noccmake)"
 if build refused app.regions --no-jit; then fail "--no-jit without a C compiler still built"
 else grep -q 'C compiler' "$work/refused.log" || fail "--no-jit names what is missing" "$(cat "$work/refused.log")"; fi
 unset JOLT_CC

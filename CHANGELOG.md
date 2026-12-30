@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variants of a `:specialize` region work there as they do under `jolt run`.
   Regions the build sees are still compiled by the C compiler. Also
   `:jolt/build {:jit true}`. Such a binary keeps jolt's compiler, about 11 MB.
+  Works with `--library`, and with `--target`, where the target's C compiler
+  compiles MIR.
 - **A program with native regions builds without a C compiler.** The build warns
   and links MIR in, which compiles the regions when the program starts; they run
   slower than a C compiler's, 1.1 to 3 times in most loops and 14 in one a C
@@ -105,6 +107,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of 198 and `Instant/ofEpochMilli` 29 instead of 152 on an M1 Pro. Each value was a
   hashtable keyed by strings, and is now a record of its fields.
 
+- `JOLT_MIR_LIB` is gone. A released jolt has MIR linked in, and a source checkout
+  loads the library `make mirlib` builds.
+
 - Throwing an exception and catching it in a caller takes about half the time it
   did. So do `clojure.string/replace` and `split` on a run of a character class, by a
   factor of three to eight, and reading a form through a `PushbackReader` over a
@@ -146,6 +151,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A `--library` finds the C linked into it** when the host opens it
   `RTLD_LOCAL`, as Linux does by default: a call to a `:static` native library or
   a native region raised there.
+- **`jolt build --target` links native regions in.** It compiled them for the target
+  and left them out, so the program raised at the first call of one.
+- **On an Apple silicon Mac, the x86-64 jolt could die in a native region** ("illegal
+  instruction"): Rosetta does not run one of the NOPs that MIR aligns loops with.
+- `JOLT_CC` may name a compiler with flags, such as `cc -DJN_NO_CPU_CLONES`, for a
+  program with native regions too, which said it needed a C compiler.
 - **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
   `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
   nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`

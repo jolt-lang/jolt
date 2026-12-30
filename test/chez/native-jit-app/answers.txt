@@ -1,0 +1,12 @@
+jit true
+known 14.0
+made 49
+overflow ArithmeticException: integer overflow
+helper 4.0
+macro 42
+text 9.0
+array [0.0 0.5 1.0]
+threads true
+kept 42.0
+same true
+how (:jit :linked)

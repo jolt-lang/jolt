@@ -423,10 +423,13 @@
             ""))
       ""))
 
+;; Whether the compiler (bld-cc) names is there. It is spliced into commands as it
+;; stands, so it may be a program and flags ("cc -DJN_NO_CPU_CLONES", "zig cc
+;; -target ..."): the program is what to look for.
 ;; macOS has /usr/bin/cc whether or not the command line tools it runs are there;
 ;; without them, running it only opens the installer.
 (define (bld-have-cc?)
-  (let ((path (jolt-which (bld-cc))))
+  (let ((path (or (jolt-which (bld-cc)) (jolt-which (bld-first-field (bld-cc))))))
     (and path
          (or (not bld-osx?)
              (not (string=? (path-parent path) "/usr/bin"))
@@ -1898,16 +1901,22 @@
 ;; never fuses) rounds twice, and a region must answer the same in both.
 ;;
 ;; Without a C compiler they stay in the program as C and MIR, linked in
-;; (bld-link-mir?), compiles each when its call site loads.
+;; (bld-link-mir?), compiles each when its call site loads. A cross build always
+;; has one, the target's, which links its output. A 32-bit target gets none: a
+;; region's C reads an array as 64-bit Chez lays it out.
 (define (bld-add-native-regions! natives out-path)
   (let ((regions (jolt-native-registered)))
     (cond
       ((null? regions) natives)
-      ((bld-have-cc?) (bld-compile-native-regions natives out-path regions))
+      ((bld-narrow-target?)
+       (display (string-append "jolt build: warning: native regions need a 64-bit machine, so on " (bld-target)
+                               " a call of one raises\n"))
+       natives)
+      ((or (bld-cross?) (bld-have-cc?)) (bld-compile-native-regions natives out-path regions))
       ((eq? (bld-jit) 'off)
        (error 'jolt-build
          "native regions compile to C: jolt build needs a C compiler (JOLT_CC, or cc on PATH), or a build without --no-jit"))
-      ((not (bld-mir-available?))
+      ((not (jolt-embedded-bytes "stub/launcher-jit"))
        (error 'jolt-build
          "native regions compile to C: jolt build needs a C compiler (JOLT_CC, or cc on PATH); this jolt has no JIT to use instead"))
       (else
@@ -1959,36 +1968,95 @@
 ;; What makes a region at run time, baked into a --jit binary (native.clj).
 (define bld-jit-namespace "jolt.native.make")
 
-;; MIR as jolt links it into itself: embedded in a self-contained jolt, else what
-;; make mirlib left beside the library JOLT_MIR_LIB names. A list of paths under
-;; BUILDDIR (or in the checkout), or #f.
-(define bld-mir-object-names '("mir.o" "mir-gen.o" "c2mir.o" "jolt_mir.o"))
-(define (bld-mir-checkout-objects)
-  (let* ((lib (getenv "JOLT_MIR_LIB"))
-         (os (if (and lib (not (string=? lib "")))
-                 (map (lambda (n) (string-append (path-parent lib) "/" n)) bld-mir-object-names)
-                 '())))
-    (and (pair? os) (for-all file-exists? os) os)))
-(define (bld-mir-embedded?) (and (jolt-embedded-bytes "stub/mir.o") #t))
-(define (bld-mir-available?) (or (bld-mir-embedded?) (and (bld-mir-checkout-objects) #t)))
+;; --- MIR, compiled for the machine the output runs on ------------------------
+;; Every build that has a C compiler compiles MIR with the one that links the
+;; output, a cross build's (JOLT_TARGET_CC) included; it takes a few seconds. The
+;; sources are host/chez/mir-source.sh's patched copy and jolt's shim over MIR: a
+;; checkout runs the script, and a self-contained jolt carries both as text
+;; (build-jolt.ss). Without a C compiler there is a prebuilt launcher that has MIR.
+(define bld-mir-shim "host/chez/stub/jolt_mir.c")
+(define bld-mir-units '("mir.c" "mir-gen.c" "c2mir/c2mir.c"))
+;; -fPIC for --library, -fsigned-char because MIR's C assumes it
+(define bld-mir-cflags "-O2 -DNDEBUG -std=gnu11 -fsigned-char -fPIC -w -Wno-psabi")
+
+;; What the embedded sources are keyed under; the entry named by the bare prefix
+;; lists them, a line each.
+(define bld-mir-embed-prefix "mir-src/")
+(define (bld-mir-sources?)
+  (if (jolt-embedded-bytes "stub/launcher")
+      (and (embedded-resource-ref bld-mir-embed-prefix) #t)
+      (file-exists? "vendor/mir/mir.c")))
+
+;; The directory mir-source.sh prints, made if it was not there. OUT is a file for
+;; what it prints, so that what it complains of reaches the terminal.
+(define (bld-mir-checkout-sources out)
+  (bld-system (string-append "sh host/chez/mir-source.sh > " (bld-sh-quote out)))
+  (let ((dir (call-with-input-file out get-line)))
+    (unless (and (string? dir) (file-exists? (string-append dir "/mir.c")))
+      (error 'jolt-build "host/chez/mir-source.sh named no MIR sources"))
+    dir))
+
+(define (bld-mir-sources dir)
+  (if (jolt-embedded-bytes "stub/launcher")
+      (let ((src (string-append dir "/src")))
+        (for-each
+          (lambda (name)
+            (let ((to (string-append src "/" name)))
+              (bld-mkdir-p (path-parent to))
+              (bld-write-bytes! to (embedded-resource-ref (string-append bld-mir-embed-prefix name)))))
+          (bld-string-lines (bld-source-string bld-mir-embed-prefix)))
+        src)
+      (bld-mir-checkout-sources (string-append dir "/source-dir"))))
+
+;; Compile SRC to O. An interrupted compile leaves no object a later build could
+;; take for a finished one.
+(define (bld-mir-compile-command src src-dir o)
+  (string-append "{ " (bld-cc) " " (bld-arch-flag) " " bld-mir-cflags " -I" (bld-sh-quote src-dir)
+                 " -c " (bld-sh-quote src) " -o " (bld-sh-quote (string-append o ".part"))
+                 " && mv " (bld-sh-quote (string-append o ".part")) " " (bld-sh-quote o) "; }"))
+
+;; MIR and the shim as objects under BUILDDIR.
 (define (bld-mir-objects builddir)
-  (if (bld-mir-embedded?)
-      (map (lambda (n)
-             (let ((path (string-append builddir "/" n)))
-               (jolt-spill-embedded! (string-append "stub/" n) path)
-               path))
-           bld-mir-object-names)
-      (or (bld-mir-checkout-objects)
-          (error 'jolt-build "this jolt carries no MIR to link into the binary"))))
+  (let* ((dir (string-append builddir "/mir"))
+         (src-dir (begin (bld-mkdir-p dir) (bld-mir-sources dir)))
+         (shim (string-append dir "/jolt_mir.c"))
+         (log (string-append dir "/compile.log"))
+         (obj (lambda (src)
+                (let ((base (path-last src)))
+                  (string-append dir "/" (substring base 0 (- (string-length base) 2)) ".o"))))
+         (units (map (lambda (u) (string-append src-dir "/" u)) bld-mir-units))
+         (run! (lambda (cmd)
+                 (unless (zero? (bld-system->log cmd log))
+                   (bld-echo-log log)
+                   (error 'jolt-build
+                     (string-append "MIR, which --jit links into the binary, did not compile"
+                                    (if (bld-cross?) (string-append " for " (bld-target) " with JOLT_TARGET_CC") "")))))))
+    (display "jolt build: compiling the native-region JIT (MIR)\n")
+    (let ((p (open-output-file shim 'replace)))
+      (put-string p (bld-source-string bld-mir-shim))
+      (close-port p))
+    ;; the shim alone and first: it takes no time, and it says in a sentence when
+    ;; the target is a machine MIR generates no code for
+    (run! (bld-mir-compile-command shim src-dir (obj shim)))
+    (run! (string-append
+            "{ "
+            (apply string-append
+              (map (lambda (u i) (string-append (bld-mir-compile-command u src-dir (obj u))
+                                                " & p" (number->string i) "=$!; "))
+                   units (iota (length units))))
+            "rc=0; "
+            (apply string-append
+              (map (lambda (i) (string-append "wait $p" (number->string i) " || rc=1; "))
+                   (iota (length units))))
+            "[ $rc = 0 ]; }"))
+    (map obj (append units (list shim)))))
 
 ;; bld-native-link-flags, and MIR when the binary takes it.
 (define (bld-link-flags natives builddir)
   (let ((flags (bld-native-link-flags natives)))
     (if (bld-link-mir?)
-        (string-append flags (if (string=? flags "") "" " ")
-                       (apply string-append
-                         (map (lambda (o) (string-append (bld-sh-quote o) " ")) (bld-mir-objects builddir)))
-                       "-lm")
+        (apply string-append flags
+               (map (lambda (o) (string-append " " (bld-sh-quote o))) (bld-mir-objects builddir)))
         flags)))
 
 (define (bld-emit-natives out natives which)
@@ -2143,10 +2211,10 @@
              (string-append "-Wl,-force_load," (bld-sh-quote path))
              (string-append "-Wl,--whole-archive " (bld-sh-quote path) " -Wl,--no-whole-archive"))))
       ;; ["static" "object" path]: one object file, linked whole. Native regions
-      ;; compile to one (bld-add-native-regions!); -lm because bionic leaves
-      ;; libm out unless asked, and region code calls sqrt, pow and the rest.
+      ;; compile to one (bld-add-native-regions!). The -lm that sqrt, pow and the
+      ;; rest need is in every platform's bld-link-libs, which follows.
       ((string=? kind "object")
-       (string-append (bld-sh-quote (cadr form)) " -lm"))
+       (bld-sh-quote (cadr form)))
       ((string=? kind "lib")
        (let* ((lib (cadr form)) (dir (caddr form))
               (L (if (> (string-length dir) 0) (string-append "-L" dir " ") "")))
@@ -3063,11 +3131,8 @@
   (when (and (bld-cross?) (> (string-length (bld-native-link-flags natives)) 0))
     (error 'jolt-build
       "cross build (--target) does not support :jolt/native archives yet (they need separate host and target archives)"))
-  (when (eq? (bld-jit) 'on)
-    (when (bld-cross?)
-      (error 'jolt-build "cross build (--target) does not support --jit yet (a target pack carries no MIR)"))
-    (unless (bld-mir-available?)
-      (error 'jolt-build "--jit links MIR into the binary, and this jolt carries none (it has no code generator for this machine, or was built with JOLT_NO_MIR)")))
+  (when (and (eq? (bld-jit) 'on) (not (bld-mir-sources?)))
+    (error 'jolt-build "--jit links MIR into the binary, and this jolt carries none (it was built with JOLT_NO_MIR, or its checkout has no vendor/mir)"))
   (when (> (string-length (bld-native-link-flags natives)) 0)
     ;; :static natives are cc-linked into the binary, so a C compiler must be on
     ;; PATH — the self-contained jolt bundles the Chez kernel (libkernel.a +
@@ -3262,11 +3327,14 @@
     ;; Cross-compiling (--target) always takes a spawned cc path: the
     ;; self-contained in-process compile can't load a target xpatch, and the
     ;; xpatch retargets make-boot-file for the whole spawned process.
-    ((and (bld-cross?) library?)
-     (build-shared entry-ns out-path mode builddir units boot boot-h (make-pvec (vector))))
+    ;; NATIVES holds no archive there (bld-check-build-preconditions! refused
+    ;; them), only the native regions the target's compiler compiled.
     ((bld-cross?)
-     (build-with-cc entry-ns out-path mode builddir units boot boot-h main-c
-                    "" (and drop-compiler? (not (bld-tgt-nt?)))))
+     (if library?
+         (build-shared entry-ns out-path mode builddir units boot boot-h natives)
+         (build-with-cc entry-ns out-path mode builddir units boot boot-h main-c
+                        (bld-link-flags natives builddir)
+                        (and drop-compiler? (not (bld-tgt-nt?))))))
     (library?
      (build-shared entry-ns out-path mode builddir units boot boot-h natives))
     ;; --signable: same-machine executable, but the caller wants a
@@ -3290,7 +3358,10 @@
     ((jolt-embedded-bytes "stub/launcher")
      ;; with nothing else to link, the prebuilt stub that has MIR needs no cc
      (build-self-contained entry-ns out-path mode builddir units boot
-                           (if (string=? (bld-native-link-flags natives) "") "" (bld-link-flags natives builddir))
+                           (if (and (string=? (bld-native-link-flags natives) "")
+                                    (jolt-embedded-bytes "stub/launcher-jit"))
+                               ""
+                               (bld-link-flags natives builddir))
                            (and drop-compiler? (not bld-nt?))))
     (else
      (build-with-cc entry-ns out-path mode builddir units boot boot-h main-c
@@ -5234,7 +5305,9 @@
 ;; hides an archive's names outright, so the runtime inside cannot look up the C
 ;; linked in beside it: the :static natives' functions, the native regions, MIR.
 ;; The stub registers each with Chez instead, as jolt_zlib.h does for zlib, before
-;; any boot code runs. nm says what there is to register.
+;; any boot code runs. nm says what an archive has; a region's functions are read
+;; off its C and MIR's are listed in jolt_mir.c, since a cross build's objects are
+;; ones this machine's nm may not read.
 (define (bld-static-files natives)
   (let ((sysroot-lib
          (lambda (name dir)
@@ -5246,7 +5319,8 @@
     (filter values
             (map (lambda (form)
                    (if (string=? (car form) "lib") (sysroot-lib (cadr form) (caddr form)) (cadr form)))
-                 (bld-static-forms natives)))))
+                 (filter (lambda (form) (not (string=? (car form) "object")))
+                         (bld-static-forms natives))))))
 
 (define (bld-c-identifier? s)
   (and (> (string-length s) 0)
@@ -5254,8 +5328,8 @@
        (for-all (lambda (c) (or (char<=? #\a c #\z) (char<=? #\A c #\Z) (char<=? #\0 c #\9) (char=? c #\_)))
                 (string->list s))))
 
-;; The global functions FILE (an object or an archive) defines: nm's T, and i, an
-;; ELF function with CPU clones (a native region's loop).
+;; The global functions the archive FILE defines: nm's T, and i, an ELF function
+;; the loader picks by the CPU.
 (define (bld-defined-functions file)
   (let* ((cmd (string-append "nm -g " (bld-sh-quote file) " 2>/dev/null"
                              " | awk 'NF == 3 && ($2 == \"T\" || $2 == \"i\") { print $3 }'"))
@@ -5269,9 +5343,33 @@
                             l)))
               (loop (if (bld-c-identifier? name) (cons name acc) acc))))))))
 
+;; The global functions of REGION (name . C). emit.clj names every function of a
+;; region for it, and starts a line with each; the helpers' are static.
+(define (bld-region-functions region)
+  (let* ((name (car region)) (n (string-length name)))
+    (define (name-char? c)
+      (or (char<=? #\a c #\z) (char<=? #\A c #\Z) (char<=? #\0 c #\9) (char=? c #\_)))
+    ;; the function L starts to define, or #f
+    (define (defined l)
+      (let ((len (string-length l)))
+        (let loop ((i 0))
+          (cond ((> (+ i n) len) #f)
+                ((not (string=? (substring l i (+ i n)) name)) (loop (+ i 1)))
+                (else
+                 (let end ((j (+ i n)))
+                   (cond ((>= j len) #f)
+                         ((name-char? (string-ref l j)) (end (+ j 1)))
+                         (else (and (char=? (string-ref l j) #\()
+                                    (not (bld-contains? (substring l 0 i) "static "))
+                                    (substring l i j))))))))))
+    (filter values
+            (map (lambda (l)
+                   (and (> (string-length l) 0) (name-char? (string-ref l 0)) (defined l)))
+                 (bld-string-lines (cdr region))))))
+
 ;; The C file that registers them: it includes nothing, so no header's prototype
 ;; can disagree with the declarations.
-(define (bld-library-symbols natives builddir)
+(define (bld-library-symbols natives)
   (let ((seen (make-hashtable string-hash string=?)) (names '()))
     (define (add! ns)
       (for-each (lambda (n)
@@ -5287,17 +5385,18 @@
                                     "; the library may not find them when it is opened RTLD_LOCAL\n")))
           (add! ns)))
       (bld-static-files natives))
-    (when (bld-link-mir?)
-      (add! (filter (lambda (n) (bld-contains? n "jolt_mir_"))
-                    (bld-defined-functions (car (reverse (bld-mir-objects builddir)))))))
+    (when (exists (lambda (form) (string=? (car form) "object")) (bld-static-forms natives))
+      (for-each (lambda (r) (add! (bld-region-functions r))) (jolt-native-registered)))
     (let ((ns (reverse names)))
       (string-append
         "/* generated by jolt build */\n"
         "extern void Sforeign_symbol(const char *name, void *addr);\n"
         (apply string-append (map (lambda (n) (string-append "extern void " n "(void);\n")) ns))
+        (if (bld-link-mir?) "extern void jolt_mir_register(void (*add)(const char *, void *));\n" "")
         "void jolt_register_linked(void) {\n"
         (apply string-append
           (map (lambda (n) (string-append "  Sforeign_symbol(\"" n "\", (void *)" n ");\n")) ns))
+        (if (bld-link-mir?) "  jolt_mir_register(Sforeign_symbol);\n" "")
         "}\n"))))
 
 (define (build-shared entry-ns out-path mode builddir units boot boot-h natives)
@@ -5332,7 +5431,7 @@
       (put-string p (bld-library-stub))
       (close-port p))
     (let ((p (open-output-file sc 'replace)))
-      (put-string p (bld-library-symbols natives builddir))
+      (put-string p (bld-library-symbols natives))
       (close-port p))
     (bld-clear-output! out-path)
     (bld-write-stub-headers! builddir bld-library-headers)

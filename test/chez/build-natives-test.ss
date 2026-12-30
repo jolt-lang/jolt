@@ -25,6 +25,10 @@
 ;;      of /nix/store, none of it on the linker's default path, so -llz4 and then
 ;;      -lz did not resolve. OS libraries and @rpath entries add nothing, and
 ;;      Nix's chez is a wrapper script, so the binary it execs is what answers.
+;;   g. native regions: a library registers the global functions of each region and
+;;      not its helpers, which are static; JOLT_CC may be a compiler and flags; a
+;;      32-bit target gets no regions, since their C reads arrays as 64-bit Chez
+;;      lays them out, and the build says so.
 ;;
 ;;   chez --script test/chez/build-natives-test.ss
 (import (chezscheme))
@@ -149,6 +153,47 @@ exec -a \"$0\" \"" real "\"  \"$@\"\n"))
       (ok "(f) the -L flags lead the macOS link libraries"
           (and (>= (string-length libs) (string-length cached))
                (string=? (substring libs 0 (string-length cached)) cached))))))
+
+;; --- (g) ----------------------------------------------------------------------
+(define region-name "jn_0123456789abcdef")
+(define region-c
+  (apply string-append
+    (map (lambda (l) (string-append l "\n"))
+         '("#define JN_CPU_CLONES"
+           "static int64_t jn_0123456789abcdef_h1(int64_t x) {"
+           "  return jn_0123456789abcdef_h2(x);"
+           "}"
+           "JN_CPU_CLONES static int64_t jn_0123456789abcdef_h2(int64_t x) {"
+           "  return x;"
+           "}"
+           "JN_CPU_CLONES double * jn_0123456789abcdef(int64_t x1) {"
+           "  return jn_0123456789abcdef_h1(x1);"
+           "}"
+           "int64_t jn_0123456789abcdef_status(void) { return jn_tls.code; }"
+           ""
+           "void jn_0123456789abcdef_copy_out(void *flv, double *src, int64_t n) {"
+           "}"))))
+(ok "(g) a region's global functions, and none of its helpers"
+    (equal? (bld-region-functions (cons region-name region-c))
+            (map (lambda (suffix) (string-append region-name suffix)) '("" "_status" "_copy_out"))))
+
+(let ((had (or (getenv "JOLT_CC") "")))
+  (define (have-cc? cc) (putenv "JOLT_CC" cc) (and (bld-have-cc?) #t))
+  (let ((plain (have-cc? "cc")))
+    (ok "(g) JOLT_CC may be a compiler and flags"
+        (equal? plain (have-cc? "cc -DJN_NO_CPU_CLONES")))
+    (ok "(g) JOLT_CC may name no compiler" (not (have-cc? "jolt-no-such-cc -DX"))))
+  (putenv "JOLT_CC" had))
+
+(jolt-native-register! region-name region-c)
+(let ((natives (jolt-vector (jolt-vector "global" "libz.so"))) (said (open-output-string)))
+  (ok "(g) a 32-bit target gets no regions"
+      (eq? natives
+           (guard (e (#t #f))
+             (parameterize ((bld-target "tarm32le") (current-output-port said))
+               (bld-add-native-regions! natives (string-append work "/narrow"))))))
+  (ok "(g) and the build says so"
+      (bld-contains? (get-output-string said) "native regions need a 64-bit machine")))
 
 (sh (string-append "rm -rf '" work "'"))
 (printf "\nbuild natives: ~a passed, ~a failed\n" (- total fails) fails)

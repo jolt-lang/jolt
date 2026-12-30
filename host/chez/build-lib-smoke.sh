@@ -146,7 +146,7 @@ case "$lib" in *.dylib) natlib="$work/libnat.dylib" ;; *) natlib="$work/libnat.s
 if ! JOLT_PWD="$natapp" "$jolt" build -m libnat.core -o "$natlib" --library --jit >"$work/nat.log" 2>&1; then
   echo "  FAIL: --library --jit with a static native did not build"; tail -20 "$work/nat.log"; exit 1
 fi
-got="$(env -u JOLT_MIR_LIB "$natapp/driver" "$natlib" 2>&1)"
+got="$("$natapp/driver" "$natlib" nat_archive nat_region nat_made 2>&1)"
 if [ "$got" != "nat_archive 45
 nat_region 9
 nat_made 27" ]; then
