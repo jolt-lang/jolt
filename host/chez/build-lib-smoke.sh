@@ -133,6 +133,26 @@ fi
 # the space. On macOS arm64 the library keeps code in one aligned region
 # (host/chez/stub/jolt_code_region.h, jolt#1246) through its own hidden mmap and
 # munmap, so this is the path that recycles region ranges.
+echo "build-lib smoke: C linked into the library, found when the host opens it RTLD_LOCAL"
+natapp="$work/natapp"
+cp -R "$root/test/chez/build-lib-natives" "$natapp"
+printf 'long long libnat_answer(void) { return 42; }\n' >"$natapp/answer.c"
+( cd "$natapp" && cc -O2 -fPIC -c answer.c -o answer.o && ar rcs libanswer.a answer.o &&
+  cc -O2 driver.c -ldl -o driver ) >"$work/nat.err" 2>&1 || {
+  echo "  FAIL: could not compile the driver or the archive"; cat "$work/nat.err"; exit 1; }
+printf '{:paths ["src"] :jolt/native [{:name "answer" :static {:archive "%s"}}]}\n' \
+  "$natapp/libanswer.a" >"$natapp/deps.edn"
+case "$lib" in *.dylib) natlib="$work/libnat.dylib" ;; *) natlib="$work/libnat.so" ;; esac
+if ! JOLT_PWD="$natapp" "$jolt" build -m libnat.core -o "$natlib" --library --jit >"$work/nat.log" 2>&1; then
+  echo "  FAIL: --library --jit with a static native did not build"; tail -20 "$work/nat.log"; exit 1
+fi
+got="$(env -u JOLT_MIR_LIB "$natapp/driver" "$natlib" 2>&1)"
+if [ "$got" != "nat_archive 45
+nat_region 9
+nat_made 27" ]; then
+  echo "  FAIL: a static native, a linked region and a made one in a library, got:"; echo "$got"; exit 1
+fi
+
 echo "build-lib smoke: compiling and dropping code inside the library"
 if ! cc -O2 "$app/driver-churn.c" -ldl -o "$work/driver-churn" 2>"$work/driver-churn.err"; then
   echo "  FAIL: churn driver compile failed"; cat "$work/driver-churn.err"; exit 1

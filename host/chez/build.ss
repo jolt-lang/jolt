@@ -3263,13 +3263,12 @@
     ;; self-contained in-process compile can't load a target xpatch, and the
     ;; xpatch retargets make-boot-file for the whole spawned process.
     ((and (bld-cross?) library?)
-     (build-shared entry-ns out-path mode builddir units boot boot-h ""))
+     (build-shared entry-ns out-path mode builddir units boot boot-h (make-pvec (vector))))
     ((bld-cross?)
      (build-with-cc entry-ns out-path mode builddir units boot boot-h main-c
                     "" (and drop-compiler? (not (bld-tgt-nt?)))))
     (library?
-     (build-shared entry-ns out-path mode builddir units boot boot-h
-                   (bld-link-flags natives builddir)))
+     (build-shared entry-ns out-path mode builddir units boot boot-h natives))
     ;; --signable: same-machine executable, but the caller wants a
     ;; structurally complete (and therefore strictly signable) binary
     ;; even though this jolt carries the embedded stub. Checked before
@@ -5193,13 +5192,15 @@
     "static void* (*jolt_lookup_fn)(const char*) = 0;\n"
     "void jolt_set_lookup_addr(void* fn) { jolt_lookup_fn = (void*(*)(const char*))fn; }\n"
     "void* jolt_lookup(const char* name) { return jolt_lookup_fn ? jolt_lookup_fn(name) : 0; }\n"
+    "extern void jolt_register_linked(void);\n"
+    "static void jolt_library_symbols(void) { jolt_register_zlib(); jolt_register_linked(); }\n"
     "int jolt_library_init(int argc, char** argv) {\n"
     "  if (!argv) argc = 0;  /* Sscheme_start reads argv[0..argc-1]; a NULL argv means no args */\n"
     (bld-boot-prefetch-call)
     "  jolt_save_host_faults();\n"
     "  Sscheme_init(0);\n"
     "  Sregister_boot_file_bytes(\"jolt\", (void *)jolt_boot, (iptr)jolt_boot_len);\n"
-    "  Sbuild_heap(0, jolt_register_zlib);\n"
+    "  Sbuild_heap(0, jolt_library_symbols);\n"
     "  jolt_chain_faults();\n"
     "  Sforeign_symbol(\"jolt_set_lookup_addr\", (void*)jolt_set_lookup_addr);\n"
     "  return Sscheme_start(argc, (const char**)argv); }\n"
@@ -5228,7 +5229,78 @@
     "        ((foreign-procedure \"jolt_set_lookup_addr\" (void*) void) lk-addr))\n"
     "      0)))\n"))
 
-(define (build-shared entry-ns out-path mode builddir units boot boot-h native-link)
+;; --- a library's own C, by name -------------------------------------------------
+;; A host may dlopen the library RTLD_LOCAL (Linux's default), and an ELF link
+;; hides an archive's names outright, so the runtime inside cannot look up the C
+;; linked in beside it: the :static natives' functions, the native regions, MIR.
+;; The stub registers each with Chez instead, as jolt_zlib.h does for zlib, before
+;; any boot code runs. nm says what there is to register.
+(define (bld-static-files natives)
+  (let ((sysroot-lib
+         (lambda (name dir)
+           (let ((local (string-append dir "/lib" name ".a")))
+             (if (and (> (string-length dir) 0) (file-exists? local))
+                 local
+                 (let ((p (bld-sh-capture (string-append (bld-cc) " -print-file-name=lib" name ".a 2>/dev/null"))))
+                   (and (file-exists? p) p)))))))
+    (filter values
+            (map (lambda (form)
+                   (if (string=? (car form) "lib") (sysroot-lib (cadr form) (caddr form)) (cadr form)))
+                 (bld-static-forms natives)))))
+
+(define (bld-c-identifier? s)
+  (and (> (string-length s) 0)
+       (not (char<=? #\0 (string-ref s 0) #\9))
+       (for-all (lambda (c) (or (char<=? #\a c #\z) (char<=? #\A c #\Z) (char<=? #\0 c #\9) (char=? c #\_)))
+                (string->list s))))
+
+;; The global functions FILE (an object or an archive) defines: nm's T, and i, an
+;; ELF function with CPU clones (a native region's loop).
+(define (bld-defined-functions file)
+  (let* ((cmd (string-append "nm -g " (bld-sh-quote file) " 2>/dev/null"
+                             " | awk 'NF == 3 && ($2 == \"T\" || $2 == \"i\") { print $3 }'"))
+         (out (open-input-string (bld-sh-capture cmd))))
+    (let loop ((acc '()))
+      (let ((l (get-line out)))
+        (if (eof-object? l)
+            (reverse acc)
+            (let ((name (if (and bld-osx? (> (string-length l) 0) (char=? (string-ref l 0) #\_))
+                            (substring l 1 (string-length l))
+                            l)))
+              (loop (if (bld-c-identifier? name) (cons name acc) acc))))))))
+
+;; The C file that registers them: it includes nothing, so no header's prototype
+;; can disagree with the declarations.
+(define (bld-library-symbols natives builddir)
+  (let ((seen (make-hashtable string-hash string=?)) (names '()))
+    (define (add! ns)
+      (for-each (lambda (n)
+                  (unless (hashtable-ref seen n #f)
+                    (hashtable-set! seen n #t)
+                    (set! names (cons n names))))
+                ns))
+    (for-each
+      (lambda (file)
+        (let ((ns (bld-defined-functions file)))
+          (when (null? ns)
+            (display (string-append "jolt build: warning: nm lists no functions in " file
+                                    "; the library may not find them when it is opened RTLD_LOCAL\n")))
+          (add! ns)))
+      (bld-static-files natives))
+    (when (bld-link-mir?)
+      (add! (filter (lambda (n) (bld-contains? n "jolt_mir_"))
+                    (bld-defined-functions (car (reverse (bld-mir-objects builddir)))))))
+    (let ((ns (reverse names)))
+      (string-append
+        "/* generated by jolt build */\n"
+        "extern void Sforeign_symbol(const char *name, void *addr);\n"
+        (apply string-append (map (lambda (n) (string-append "extern void " n "(void);\n")) ns))
+        "void jolt_register_linked(void) {\n"
+        (apply string-append
+          (map (lambda (n) (string-append "  Sforeign_symbol(\"" n "\", (void *)" n ");\n")) ns))
+        "}\n"))))
+
+(define (build-shared entry-ns out-path mode builddir units boot boot-h natives)
   (display (string-append "jolt build: compiling " entry-ns " (" mode " mode, shared library)\n"))
   (let ((cs (string-append builddir "/compile.ss")))
     (let ((p (open-output-file cs 'replace)))
@@ -5254,9 +5326,13 @@
     (when (bld-vfasl-ensure! builddir boot (string-append boot ".vfasl"))
       (set! boot (string-append boot ".vfasl"))))
   (bld-write-boot-header! boot boot-h)
-  (let ((lc (string-append builddir "/library.c")))
+  (let ((lc (string-append builddir "/library.c"))
+        (sc (string-append builddir "/library-symbols.c")))
     (let ((p (open-output-file lc 'replace)))
       (put-string p (bld-library-stub))
+      (close-port p))
+    (let ((p (open-output-file sc 'replace)))
+      (put-string p (bld-library-symbols natives builddir))
       (close-port p))
     (bld-clear-output! out-path)
     (bld-write-stub-headers! builddir bld-library-headers)
@@ -5267,8 +5343,8 @@
       (if (bld-tgt-osx?)
           (string-append "-dynamiclib -install_name '@rpath/" (bld-basename out-path) "' ")
           "-shared ")
-      "-I'" (bld-csv-dir) "' '" lc "' '" (bld-csv-dir) "/libkernel.a' "
-      "-o '" out-path "' " native-link " " (bld-link-libs))))
+      "-I'" (bld-csv-dir) "' '" lc "' '" sc "' '" (bld-csv-dir) "/libkernel.a' "
+      "-o '" out-path "' " (bld-link-flags natives builddir) " " (bld-link-libs))))
   (display (string-append "jolt build: wrote " out-path "\n")))
 
 ;; optional trailing (target target-pack boot-mode allow-dynamic): a Chez machine
