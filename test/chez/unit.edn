@@ -4675,6 +4675,10 @@
   ;; no class arm may claim a value the (class x) fast path answers: the runtime's
   ;; own arms, checked after boot, and a library's, refused as it registers
   {:suite "dispatch-caches" :expr "((jolt.host/scheme-eval-string \"(lambda () (length (class-arms-claiming-fast-types)))\"))" :expected "0"}
+  ;; the walks keep the arms that claimed the first value of a tag, and one tag
+  ;; serves every byte stream: each stream still answers for itself, whichever is
+  ;; asked first (host-registry-test.ss asks every arm of every tag)
+  {:suite "dispatch-caches" :expr "(let [forget (jolt.host/scheme-eval-string \"(lambda () (hashtable-clear! class-arms-tbl) (set! class-arms-last (cons #f #f)) (print-arms-invalidate!) jolt-nil)\") baos #(doto (java.io.ByteArrayOutputStream.) (.write 65)) gz (let [o (java.io.ByteArrayOutputStream.)] (with-open [g (java.util.zip.GZIPOutputStream. o)] (.write g 66)) (.toByteArray o)) in #(java.io.ByteArrayInputStream. gz) answer (juxt class #(first (.split (str %) \"@\"))) all [baos #(java.util.zip.GZIPOutputStream. (baos)) #(java.util.zip.ZipOutputStream. (baos)) in #(java.util.zip.GZIPInputStream. (in)) #(java.util.zip.ZipInputStream. (in))] ask (fn [makers] (forget) (mapv #(answer (%)) makers))] [(ask all) (= (ask all) (vec (rseq (ask (rseq all)))))])" :expected "[[[java.io.ByteArrayOutputStream \"A\"] [java.util.zip.GZIPOutputStream \"java.util.zip.GZIPOutputStream\"] [java.util.zip.ZipOutputStream \"java.util.zip.ZipOutputStream\"] [java.io.ByteArrayInputStream \"java.io.ByteArrayInputStream\"] [java.util.zip.GZIPInputStream \"java.util.zip.GZIPInputStream\"] [java.util.zip.ZipInputStream \"java.util.zip.ZipInputStream\"]] true]"}
   ;; two deftype/record values are answered by jolt=2 ahead of the equality arms
   ;; (records-coll.ss jrec-equiv=?): no arm registered before records.ss built its
   ;; probe may claim the pair, and a library arm that does is refused

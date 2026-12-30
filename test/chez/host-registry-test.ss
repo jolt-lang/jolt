@@ -13,6 +13,10 @@
 ;;     inherits the link; reflection's entries list a shadowed member once
 ;;   - the runtime's own derivations agree with the graph and with each other
 ;;
+;; It also checks the arms the class and print walks narrow by type (class-arms-for
+;; and print-arms-for, host-static.ss): each answers from the type alone or is
+;; marked live.
+;;
 ;; Loads the full runtime: the real derivations live in java/concurrency.ss.
 ;;   chez --script test/chez/host-registry-test.ss
 (import (chezscheme))
@@ -112,6 +116,119 @@
         (ok (format "runtime: ~a's class extends ~a's" tag parent)
             (and c p (not (string=? c p)) (jch-isa? c p)))))
     tags parents))
+
+;; --- the class and print walks ------------------------------------------------
+;; class-arms-for and print-arms-for keep, for each type, the arms that claimed the
+;; first value of it they were asked about. That is right only when an arm answers
+;; from what the walk is keyed on, a host object's tag or a record's type. An arm
+;; that looks at what the value holds has to be marked live; unmarked, every later
+;; value of the type gets the first one's answer, and a test that asks about one
+;; passes or fails by what ran before it.
+;;
+;; So each arm is asked, for every tag and every record type, about values that
+;; differ only in what they hold: everything they hold is X, for each X below and
+;; for an instance of every record type. The answers must agree, and none may
+;; raise, since a predicate that raises has looked inside.
+(define (ss-files dir)
+  (map (lambda (n) (string-append dir "/" n))
+       (filter (lambda (n)
+                 (let ((k (string-length n)))
+                   (and (fx> k 3) (string=? (substring n (fx- k 3) k) ".ss"))))
+               (directory-list dir))))
+;; the names of the record types the runtime's files define, and the tags of the
+;; host objects they make
+(define record-names '())
+(define object-tags (make-hashtable string-hash string=?))
+(define (scan-datum! d)
+  (when (pair? d)
+    (when (and (memq (car d) '(make-jhost make-jhost*)) (pair? (cdr d)) (string? (cadr d)))
+      (hashtable-set! object-tags (cadr d) #t))
+    (let loop ((d d))
+      (when (pair? d) (scan-datum! (car d)) (loop (cdr d))))))
+(for-each
+  (lambda (f)
+    (let ((p (open-input-file f)))
+      (let loop ()
+        (let ((d (read p)))
+          (unless (eof-object? d)
+            (when (and (pair? d) (eq? (car d) 'define-record-type) (pair? (cdr d)))
+              (set! record-names (cons (if (pair? (cadr d)) (caadr d) (cadr d)) record-names)))
+            (scan-datum! d)
+            (loop))))
+      (close-port p)))
+  (append (ss-files "host/chez") (ss-files "host/chez/java")))
+(for-each (lambda (t) (vector-for-each (lambda (k) (when (string? k) (hashtable-set! object-tags k #t)))
+                                       (hashtable-keys t)))
+          (list jhost-tag->fqn host-methods-tbl))
+;; the types of those names that this process has (a tool's file is not loaded)
+(define record-types
+  (fold-left (lambda (acc n)
+               (let ((r (guard (e (#t #f)) (eval (list 'record-type-descriptor n)))))
+                 (if (and r (not (memq r acc))) (cons r acc) acc)))
+             '() record-names))
+(define (field-count rtd)
+  (let loop ((r rtd) (n 0))
+    (if r (loop (record-type-parent r) (fx+ n (vector-length (record-type-field-names r)))) n)))
+(define (record-of rtd x)
+  (apply (record-constructor (make-record-constructor-descriptor rtd #f #f))
+         (make-list (field-count rtd) x)))
+(define contents
+  (append (list #f #t 0 1 1.5 "" "x" 'x #\x '() (vector) (list 1) car)
+          (map (lambda (r) (record-of r #f)) record-types)))
+;; the values of one type: for a tag, state X itself and a state holding X
+(define (objects-of tag)
+  (append (map (lambda (x) (make-jhost tag x)) contents)
+          (map (lambda (x) (make-jhost tag (make-vector 16 x))) contents)))
+(define (records-of rtd) (map (lambda (x) (record-of rtd x)) contents))
+(define jhost-rtd (record-rtd (make-jhost "x" #f)))
+;; The walks are not keyed on a deftype instance, a reify or a procedure, nor the
+;; class walk on a host table, so there an arm may look inside.
+(define (extends? r name)
+  (and r (or (eq? (record-type-name r) name) (extends? (record-type-parent r) name))))
+(define (unkeyed? r) (or (extends? r 'jrec) (extends? r 'jreify)))
+(define (table? r) (extends? r 'htable))
+;; values of those that an arm claims for what is in them
+(define type-token (lambda () 'a-deftype-name))
+(deftype-ctor-tag-set! type-token "reg.test.T")
+(define unkeyed-samples
+  (list type-token
+        (var-deref "clojure.core" "identity")
+        (jolt-make-proxy-in "reg.test" (jolt-hash-map) jolt-nil "java.util.ArrayList")
+        (make-scoll scoll-map-tag #f 0 #f #f #f)
+        (make-scoll kw-sorted-set #f 0 #f #f #f)))
+;; #t or #f when PRED gives every one of VALUES that answer, else 'reads
+(define (verdict pred values)
+  (guard (e (#t 'reads))
+    (let ((first (and (pred (car values)) #t)))
+      (if (for-all (lambda (v) (eq? first (and (pred v) #t))) (cdr values)) first 'reads))))
+(define (check-arms walk arms live tables-keyed?)
+  (define types
+    (append
+      (map (lambda (t) (cons t (objects-of t)))
+           (list-sort string<? (vector->list (hashtable-keys object-tags))))
+      (map (lambda (r) (cons (record-type-name r) (records-of r)))
+           (filter (lambda (r) (not (or (eq? r jhost-rtd) (unkeyed? r) (and (table? r) (not tables-keyed?)))))
+                   record-types))))
+  (define others
+    (append unkeyed-samples
+            (map (lambda (r) (record-of r #f)) (filter (lambda (r) (or (unkeyed? r) (table? r))) record-types))))
+  (for-each
+    (lambda (arm)
+      (let ((pred (car arm)))
+        (unless (memq pred live)
+          (let ((answers (map (lambda (t) (cons (car t) (verdict pred (cdr t)))) types)))
+            (ok (format "~a arm ~s answers from the type alone, or is marked live: it looks into ~s"
+                        walk pred (map car (filter (lambda (a) (eq? (cdr a) 'reads)) answers)))
+                (for-all (lambda (a) (boolean? (cdr a))) answers))
+            (ok (format "~a arm ~s claims a value of some type: it looks for something none of these holds" walk pred)
+                (or (exists cdr answers) (exists (lambda (v) (verdict pred (list v))) others)))))))
+    arms))
+(ok "walks: the scan found the runtime's tags and record types"
+    (and (fx> (hashtable-size object-tags) 400) (fx> (length record-types) 100)))
+(check-arms "class" jolt-class-arms class-arm-live-preds #f)
+(check-arms "pr-str" jolt-pr-str-arms print-arm-live-preds #t)
+(check-arms "pr" jolt-pr-readable-arms print-arm-live-preds #t)
+(check-arms "str" str-render-registry print-arm-live-preds #t)
 
 (printf "host-registry: ~a checks, ~a failures\n" total fails)
 (when (> fails 0) (exit 1))
