@@ -16,7 +16,8 @@ want="[0.0 1.0 4.0 9.0 16.0]
 out of bounds
 318549 50 98
 [[2.0 1.0] [4.0 3.0]]
-[1.0 2.0 3.0 4.0 5.0]"
+[1.0 2.0 3.0 4.0 5.0]
+[[1.0 2.0]] [[-0.75 0.75]] [0.5 1.0]"
 
 # On macOS, an Objective-C object autoreleased outside a pool (a leak) is printed,
 # and so fails the comparison with want.
