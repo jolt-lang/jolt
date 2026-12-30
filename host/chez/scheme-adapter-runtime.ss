@@ -2238,20 +2238,26 @@
 (define (sa-segment-words k)
   (+ sa-segment-overhead-words
      (max (#%$continuation-stack-length k) (#%$continuation-stack-clength k))))
+;; Whether the walk ends at K. A one-shot continuation that has been used, as the
+;; one a parked fiber left by, has a negative length. A collection copies it
+;; without its link, so what is there can be any old memory.
+(define (sa-stack-end? k)
+  (or (not (#%$continuation? k))
+      (eq? k #%$null-continuation)
+      (fx<? (#%$continuation-stack-length k) 0)))
 (define (sa-current-stack-bytes)
   (let ((top (#%$current-stack-link))
-        (bottom #%$null-continuation)
         (memo (sa-stack-memo)))
     (define (remember! words)
       (sa-stack-memo
-        (and (#%$continuation? top) (not (eq? top bottom))
+        (and (not (sa-stack-end? top))
              (weak-cons top (vector words
                                     (weak-cons (#%$continuation-link top) #f)
                                     (#%$continuation-stack-clength top)
                                     (sa-segment-words top))))))
     (let loop ((k top) (words 0))
       (cond
-        ((or (eq? k bottom) (not (#%$continuation? k)))
+        ((sa-stack-end? k)
          (remember! words)
          (* words sa-ptr-bytes))
         ((and memo
