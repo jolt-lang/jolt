@@ -3352,7 +3352,7 @@
             ;; it loads interpreted: both walks apply the reader rewrite to each
             ;; form (no-op unless the app registered data readers).
             (parameterize ((ei-emit-form-hook
-                            (lambda (form) (if data-readers-active (ldr-apply-readers form) form))))
+                            (lambda (form) (if (ldr-data-readers?) (ldr-apply-readers form) form))))
             (dynamic-wind
               (lambda ()
                 ;; Create + publish this build's compilation unit FIRST, so every

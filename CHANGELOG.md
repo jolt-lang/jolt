@@ -428,8 +428,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The reader refuses metadata before a `BigDecimal`, a regex or an `#inst`, and judges the
   metadata before it reads the target. What a data reader makes takes the metadata, over
   its own, and so do a var, an atom, a queue and a namespace. `clojure.edn` dropped it.
-- `*data-readers*` can replace `#inst` and `#uuid`, and `load-string` uses the readers it
-  is bound to.
+- `*data-readers*` can replace `#inst` and `#uuid`, and `load-string`, `load-file`,
+  `require` and a build use what a program bound or altered it to. They knew only the
+  readers of a `data_readers` file.
 - A `BigDecimal`, a regex or a tagged value in a syntax-quote read with `read-string` is
   its value. It was the reader's own map.
 - Reading `*in*` character by character, by array, by line and by form agrees with the JVM

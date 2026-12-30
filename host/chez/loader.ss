@@ -136,20 +136,22 @@
 ;; namespace, then while loading source rewrite a registered #tag form into a
 ;; call (reader-fn 'inner-form) so the value is built at runtime. #inst/#uuid and
 ;; #"regex" stay built-in (the analyzer lowers them); only tags present in
-;; *data-readers* are rewritten. data-readers-active gates the per-form walk so
-;; projects without data readers (the common case) pay nothing.
-(define data-readers-active #f)
+;; *data-readers* are rewritten. ldr-data-readers? gates the per-form walk so
+;; projects without data readers (the common case) pay nothing for it.
+;; The table the project's files made, #f with none: any other one is the program's.
+(define data-readers-project-table #f)
 ;; The AOT key folds the digest of every registered reader fn's namespace (see
 ;; aot-readers-digest). A merge adds to the registry, so it invalidates the
 ;; memo — declared here, before the first merge can run.
 (define aot-readers-digest-memo 'unset)
 (define (data-readers-table) (var-deref "clojure.core" "*data-readers*"))
 ;; whether a text read now has readers to consult: a project's, or what the program
-;; bound or altered *data-readers* to. A file's load asks data-readers-active alone,
-;; as its cache key covers no other reader.
+;; bound or set *data-readers* to
 (define (ldr-data-readers?)
-  (or data-readers-active
-      (let ((t (data-readers-table))) (and (pmap? t) (fx>? (pmap-cnt t) 0)))))
+  (let ((t (data-readers-table))) (and (pmap? t) (fx>? (pmap-cnt t) 0))))
+;; whether they are the program's own, which no cache key covers
+(define (ldr-program-readers?)
+  (and (ldr-data-readers?) (not (eq? (data-readers-table) data-readers-project-table))))
 ;; tag keyword (:#time/date) -> its registered reader symbol, or #f.
 (define (data-reader-symbol tag)
   (and (keyword? tag)
@@ -314,7 +316,7 @@
         (def-dynvar! "clojure.core" "*data-readers*"
           (apply jolt-assoc (if (pmap? cur) cur empty-pmap)
                  (pmap-fold m (lambda (k v a) (cons k (cons v a))) '()))))
-      (set! data-readers-active #t)
+      (set! data-readers-project-table (data-readers-table))
       (set! aot-readers-digest-memo 'unset)
       ;; eagerly load each reader fn's namespace so the rewritten call resolves.
       ;; Tolerant — a data_readers entry must not kill the project load — but a
@@ -907,7 +909,7 @@
                           (loop j ord last (if w (ce-advance src i j (car pos) (cdr pos)) pos))
                           ;; data readers run at the read, outside the wrap: a reader fn's throw is a
                           ;; read error, not the form's run
-                          (let* ((form (if data-readers-active (ldr-apply-readers form) form))
+                          (let* ((form (if (ldr-data-readers?) (ldr-apply-readers form) form))
                                  (v (jolt-load-run-form w pos (lambda ()
                             (when (getenv "JOLT_TRACE_LOAD")
                               (display "  [load-form] " (current-error-port))
@@ -2616,6 +2618,7 @@
          ;; embedded fasl registered but failed to load: fall back to source.
          (ldr-wrapping (lambda () (load-jolt-file file))))))
     ((and (aot-cache-enabled?) (not force?) (not (ldr-reload-all?))
+          (not (ldr-program-readers?))
           ;; jolt.profile counts code it compiled itself: a cached fasl carries no
           ;; counters, and what an instrumented compile would write to the cache
           ;; is the slower code every later run would load
@@ -3979,6 +3982,7 @@
   (lambda ()
     (if (and (aot-cache-enabled?)
              (not (ldr-reload-all?))
+             (not (ldr-program-readers?))
              (not (sa-profile-instrumenting?))
              (not (jolt-frames-instrumenting?))
              (not (ldr-source-only?))
