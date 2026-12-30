@@ -1537,13 +1537,18 @@
   (let* ((intr? (ac-opt opts 0))
          (default? (ac-opt opts 1))
          (n (pvec-count ports))
-         (idx-of (ac-alts-order n priority?)))
+         (idx-of (ac-alts-order n priority?))
+         ;; the ports the fast pass tries
+         (fast-n (cond (default? 0) ((jolt-truthy? priority?) (fxmin n 1)) (else n))))
     ;; FAST PASS: one non-blocking attempt per op, no handler. Consumption here IS
     ;; the alts result, so consuming directly is correct on this pass only.
+    ;; With :priority it tries the first port alone. It leaves nothing on a port
+    ;; it found empty, so one filled since would lose to a later port that was
+    ;; filled after it. The registering pass keeps a claim there.
     (let fast-loop ((k 0))
       (cond
         ;; with :default, the one pass is the registering one, as upstream's
-        ((and (fx<? k n) (not default?))
+        ((fx<? k fast-n)
          (or (ac-alts-now (pvec-nth-d ports (idx-of k) jolt-nil))
              (fast-loop (fx+ k 1))))
         (else

@@ -367,6 +367,35 @@
 (ok "7c. :default registered nothing on a" (null? (async-chan-alt-takers (jv-nth r7c 1))))
 (ok "7c. :default registered nothing on b" (null? (async-chan-alt-takers (jv-nth r7c 2))))
 
+;; --- 8. :priority holds while the ports are looked at -------------------------
+;; Both ports are filled right after the first was found empty, the first of them
+;; first. The alts! must still answer the first: it was filled earlier and it has
+;; the higher priority. Each way of trying a port is wrapped, so the values come in
+;; at that point whichever one the alts! uses.
+(printf "\n== 8. :priority and a value that comes meanwhile ==\n")
+(define (alts-filled-meanwhile)
+  (let* ((c1 (jolt-async-chan 1)) (c2 (jolt-async-chan 1))
+         (now ac-alts-now) (step ac-alts-step!)
+         (filled? #f)
+         (fill! (lambda (r)
+                  (unless filled?
+                    (set! filled? #t)
+                    (jolt-async-give c1 'first)
+                    (jolt-async-give c2 'second))
+                  r)))
+    (dynamic-wind
+      (lambda ()
+        (set! ac-alts-now (lambda (port) (let ((r (now port))) (if r r (fill! r)))))
+        (set! ac-alts-step! (lambda (h ch put? v) (fill! (step h ch put? v)))))
+      (lambda () (jv-nth (jolt-async-do-alts (jolt-vector c1 c2) #t) 0))
+      (lambda () (set! ac-alts-now now) (set! ac-alts-step! step)))))
+(ok "8a. filled after the first try" (eq? 'first (alts-filled-meanwhile)))
+;; the same with the fast pass out of the way
+(let ((now ac-alts-now))
+  (set! ac-alts-now (lambda (port) #f))
+  (ok "8b. filled after the first registration" (eq? 'first (alts-filled-meanwhile)))
+  (set! ac-alts-now now))
+
 (printf "\nfibers-go-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)
     (begin (printf "fibers-go-test: PASS — go on fibers, alts! wait set\n") (exit 0))
