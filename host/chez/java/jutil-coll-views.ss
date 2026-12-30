@@ -531,6 +531,11 @@
     (if (jolt-nil? d) (jx-uoe)
         (let ((m (hmv-map self)))
           (jolt-nil? (jx-call m "putIfAbsent" (list k d)))))))
+(define (wv-keyset-add-all self c)
+  (cond ((jolt-nil? (vector-ref (jhost-state self) 1)) (jx-uoe))
+        ((jolt-nil? c) (throw-jvm 'NullPointerException
+                                  "Cannot invoke \"java.util.Collection.iterator()\" because \"c\" is null"))
+        (else (fold-left (lambda (added? k) (or (wv-keyset-add self k) added?)) #f (jx-seq-list c)))))
 (define wv-key-has (lambda (m k) (hashtable-contains? (hm-tbl m) k)))
 ;; each removal is one call of the map's, so a racing write cannot slip between
 ;; finding the mapping and removing it
@@ -551,6 +556,10 @@
                            (case kind ((key) wv-key-remove) ((value) wv-value-remove) (else wv-entry-remove)))
                 (if (eq? kind 'key)
                     (list (cons "add" wv-keyset-add)
+                          (cons "addAll" wv-keyset-add-all)
+                          (cons "contains" (lambda (self k)
+                                             (jxc-npe-if-nil! k)
+                                             (wv-key-has (hmv-map self) k)))
                           (cons "getMappedValue" (lambda (self) (vector-ref (jhost-state self) 1))))
                     '())))
       (jx-register! tag (case kind ((key) 'set) ((value) 'coll) (else 'entries)) (wv-elems kind)
@@ -576,6 +585,13 @@
                                    (make-jhost "jx-chm-keyset" (vector self d)))))
         (cons "values" (lambda (self) (make-jhost "jx-chm-values" (vector self))))
         (cons "entrySet" (lambda (self) (make-jhost "jx-chm-entryset" (vector self))))))
+(register-host-methods! "jx-chm-keyset" (list (cons "getMap" hmv-map)))
+;; newKeySet([capacity]): the key view of a map of its own, each key mapped to true
+(define (chm-new-key-set m) (make-jhost "jx-chm-keyset" (vector m #t)))
+(register-class-statics! "java.util.concurrent.ConcurrentHashMap"
+  (list (cons "newKeySet" (case-lambda
+                            (() (chm-new-key-set (make-chm-jhost)))
+                            ((n) (chm-new-key-set (make-chm-jhost (sr-int-arg n))))))))
 ;; a fresh wrapper per call, as Properties' own keySet/values/entrySet make one
 (register-host-methods! "properties"
   (list (cons "keySet" (lambda (self) (make-jhost "jx-props-keyset" (vector self jolt-nil))))

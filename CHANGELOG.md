@@ -63,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `checkedNavigableSet`, `checkedMap`, `checkedSortedMap` and `checkedNavigableMap`.
   An element, key or value of the wrong class is refused with a ClassCastException
   before anything is written, through sub-views, iterators and map entries too.
+- **`java.util.concurrent.ConcurrentHashMap/newKeySet`**, with or without a capacity.
+  A key view of a `ConcurrentHashMap` also answers `getMap`, and one with a mapped
+  value takes `addAll`.
 - The rest of `java.util.Collections`: `addAll`, `binarySearch`, `copy`, `disjoint`,
   `fill`, `indexOfSubList`, `lastIndexOfSubList`, `replaceAll`, `rotate`, `shuffle`,
   `swap`, `singleton`, `singletonMap`, `asLifoQueue`, `newSequencedSetFromMap`, the empty
