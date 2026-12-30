@@ -375,7 +375,26 @@
     (ok "callback :string argument of a real char* arrives as a string"
         (equal? "hi" (jolt-deref (var-deref "user" "cb-seen"))))
     (ok "callback :string result of a real string still marshals"
-        (equal? "hi!" returned))))
+        (equal? "hi!" returned)))
+  ;; C's octets decode as (String. bytes) does: a leading BOM is content, which
+  ;; Chez's own `string` type drops
+  (let ((call-raw (foreign-procedure (jnum->exact (var-deref "user" "cb-str")) (u8*) u8*)))
+    (ok "callback :string argument keeps a leading BOM"
+        (and (equal? (call-raw #vu8(#xEF #xBB #xBF #x41 0)) #vu8(#xEF #xBB #xBF #x41 #x21))
+             (equal? "\xFEFF;A" (jolt-deref (var-deref "user" "cb-seen")))))))
+;; and so does a foreign-fn's :string result, in each shape a binding is emitted
+;; in: strstr answers a pointer into its first argument, here at the BOM
+(ev "(def c-strstr (jolt.ffi/__cfn \"strstr\" [:string :string] :string))")
+(ok ":string result keeps a leading BOM"
+    (equal? "\xFEFF;A" (ev "(c-strstr \"x\\uFEFFA\" \"\\uFEFF\")")))
+(ev "(def c-strstr-bare (jolt.ffi/__cfn \"strstr\" [:string :string :&] :string))")
+(ok ":string result keeps a leading BOM, bare :&"
+    (equal? "\xFEFF;A" (ev "(c-strstr-bare \"x\\uFEFFA\" \"\\uFEFF\")")))
+(ok ":string NULL result is nil, bare :&"
+    (jolt-nil? (ev "(c-strstr-bare \"x\" \"y\")")))
+(ev "(def c-strstr-err (jolt.ffi/__cfn \"strstr\" [:string :string] :string {:capture-native-error true}))")
+(ok ":string result keeps a leading BOM, capturing errno"
+    (equal? "\xFEFF;A" (ev "(first (c-strstr-err \"x\\uFEFFA\" \"\\uFEFF\"))")))
 (ev "(jolt.ffi/free-callable cb-str)")
 
 ;; A callback RETURNING false must be rejected the same way an argument is. This

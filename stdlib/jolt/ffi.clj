@@ -1562,9 +1562,10 @@
 
       (read-bytes p n)             ; n octets -> a String
 
-  The decode is UTF-8, falling back to latin1 for a sequence that is not valid
-  UTF-8, so any n octets answer a string rather than raising. That fallback is
-  LOSSY for data that is not text. When the bytes are data, read-array answers a
+  The decode is UTF-8, as (String. bytes) decodes it: a leading byte order mark
+  is kept as U+FEFF, and a sequence that is not valid UTF-8 becomes U+FFFD, so
+  any n octets answer a string rather than raising. That substitution is LOSSY
+  for data that is not text. When the bytes are data, read-array answers a
   byte-array and decodes nothing.
 
   n frames the read in OCTETS, not characters, so a string whose encoding is

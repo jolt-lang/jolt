@@ -2064,7 +2064,7 @@
   (let loop ((i 0) (acc '()))
     (let ((b (sa-foreign-ref 'unsigned-8 addr i)))
       (if (fx=? b 0)
-          (utf8->string (u8-list->bytevector (reverse acc)))
+          (utf8-bytes->string (u8-list->bytevector (reverse acc)))
           (loop (fx+ i 1) (cons b acc))))))
 ;; getpwuid answers in libc's static buffer, which another thread's getpw* call
 ;; (or this one's, twice at once) overwrites, so it is asked once, under a lock,

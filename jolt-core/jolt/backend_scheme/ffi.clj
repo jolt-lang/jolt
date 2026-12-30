@@ -231,10 +231,13 @@
     (#{"float" "double"} type) (str "(jolt-ffi-float->c " expr ")")
     :else expr))
 
-;; A foreign-fn's :string ARGUMENT travels as u8*, an immobile copy built by
-;; jolt-ffi-string-arg (host/chez/java/ffi.ss), so a callback that collects can't
-;; move it while C holds the pointer. Results and callable positions are unchanged.
-(defn- ffi-arg-type->chez [type]
+;; A :string travels as u8* wherever jolt converts it itself. A foreign-fn's
+;; ARGUMENT is an immobile copy built by jolt-ffi-string-arg
+;; (host/chez/java/ffi.ss), so a callback that collects can't move it while C
+;; holds the pointer. What C hands over, a foreign-fn's result or a callback's
+;; argument, arrives as octets and jolt-ffi-c->string decodes them: Chez's
+;; `string` would drop a leading BOM. Only a callback's RESULT stays `string`.
+(defn- ffi-wire-type->chez [type]
   (if (= "string" type) "u8*" (ffi-type->chez type)))
 
 (defn- ffi-string-arg [expr]
@@ -258,9 +261,9 @@
     (str "(let (" (str/join " " (map (fn [[n e]] (str "(" n " " e ")")) bindings)) ") "
          body ")")))
 
-;; C -> jolt. Chez hands back #f for a NULL char*, which is Scheme's false, not
-;; jolt's nil (getenv of an unset name returned false to Clojure before this). A
-;; C float reaches Clojure on the JVM as a java.lang.Float; Chez hands over the
+;; C -> jolt. A :string arrives as u8*, octets to decode. For a NULL char* Chez
+;; hands back #f, which is Scheme's false, not jolt's nil (getenv of an unset name
+;; returned false to Clojure before this). A C float reaches Clojure on the JVM as a java.lang.Float; Chez hands over the
 ;; single-precision flonum, so it is boxed as it is (the constructor, not a
 ;; helper: one call less). A double is already a jolt double.
 (defn- ffi-c->jolt [type expr]
@@ -363,8 +366,8 @@
 (defn- emit-ffi-bare-varargs-fn [node vi]
   (let [cx (ffi-varargs-context node vi)
         cache (str "(jolt-ffi-varargs-cache " (chez-str-lit (:csym node))
-                   " (quote (" (str/join " " (map ffi-arg-type->chez (:fixed cx))) ")) "
-                   "(quote " (ffi-type->chez (:rettype cx)) ") " (count (:fixed cx)) " "
+                   " (quote (" (str/join " " (map ffi-wire-type->chez (:fixed cx))) ")) "
+                   "(quote " (ffi-wire-type->chez (:rettype cx)) ") " (count (:fixed cx)) " "
                    (if (:capture cx) "#t" "#f") ")")]
     (str "(let ((" (:cache-name cx) " " cache ")) "
          "(case-lambda " (str/join " " (map (fn [k] (ffi-varargs-arm cx k)) (range 4)))
@@ -536,13 +539,12 @@
        (into (sorted-map))))
 
 ;; The Chez signature: each argument's foreign type, an aggregate as a pointer to
-;; its ftype, then the result's. SCALAR->CHEZ maps the rest: a foreign-fn sends a
-;; :string as u8* (ffi-arg-type->chez), a callback receives it as Chez's string.
-(defn- ffi-signature [types aggregates emitted-return scalar->chez]
+;; its ftype, then the result's.
+(defn- ffi-signature [types aggregates emitted-return]
   (let [emitted-types (map-indexed (fn [i type]
                                      (if-let [entry (get aggregates i)]
                                        (str "(& " (:name entry) ")")
-                                       (scalar->chez type)))
+                                       (ffi-wire-type->chez type)))
                                    types)]
     (str " (" (str/join " " emitted-types) ") " emitted-return)))
 
@@ -569,8 +571,7 @@
         signature (ffi-signature types aggregates
                                  (if ret-aggregate?
                                    (str "(& " return-name ")")
-                                   (ffi-type->chez rettype))
-                                 ffi-arg-type->chez)
+                                   (ffi-wire-type->chez rettype)))
         string-params (vec (keep-indexed (fn [i param]
                                            (when (= "string" (nth types i)) param))
                                          params))
@@ -747,8 +748,7 @@
                       (ffi-signature argtypes aggregates
                                      (if ret-aggregate?
                                        (str "(& " return-name ")")
-                                       (ffi-type->chez rettype))
-                                     ffi-type->chez)
+                                       (ffi-type->chez rettype)))
                       "))")
         ftypes (ffi-ftype-defs aggregates return-name rettype)]
     (if (seq ftypes)

@@ -716,22 +716,26 @@
 ;; latch (mutex + condition + done box, like Thread.join in concurrency.ss) so a
 ;; caller can block until the copy is complete — an INHERIT redirect must have
 ;; forwarded all output before the process is reported finished.
-;; Copy one chunk-worth from src to dst, handling either port being binary or
-;; textual: a child pipe is binary (bytes), while jolt's own stdio (INHERIT's
-;; target) is textual, so bytes are transcoded UTF-8 across the boundary. Returns
-;; #f at EOF, #t otherwise.
+;; Copy one chunk-worth from src to dst: bytes to a binary port, or text to either
+;; kind, encoded as UTF-8 for a binary one. Returns #f at EOF, #t otherwise.
 (define (proc-copy-chunk src dst)
   (if (binary-port? src)
       (let ((bv (get-bytevector-some src)))
         (and (not (eof-object? bv))
-             (begin (if (textual-port? dst) (put-string dst (utf8->string bv)) (put-bytevector dst bv))
-                    (flush-output-port dst) #t)))
+             (begin (put-bytevector dst bv) (flush-output-port dst) #t)))
       (let ((s (get-string-some src)))
         (and (not (eof-object? s))
              (begin (if (binary-port? dst) (put-bytevector dst (string->utf8 s)) (put-string dst s))
                     (flush-output-port dst) #t)))))
+;; A child pipe is binary while jolt's own stdio (INHERIT's target) is textual.
+;; That pair decodes through the streaming decoder every Reader uses
+;; (io-streams.ss), which holds back a character the pipe has delivered only part
+;; of; decoding each chunk alone turned one split across two reads into U+FFFDs.
 (define (proc-pump src dst close-dst?)
-  (let ((m (make-mutex)) (c (jolt-make-cv)) (done (box #f)))
+  (let ((m (make-mutex)) (c (jolt-make-cv)) (done (box #f))
+        (src (if (and (binary-port? src) (textual-port? dst))
+                 (open-java-utf8-input-port src "inherit")
+                 src)))
     (fork-thread/daemon #t                 ; jolt's own plumbing, like the JVM's process reaper
       (lambda ()
         (guard (e (#t #f))
@@ -2991,7 +2995,7 @@
     (if (or (>= i end) (= 0 (bytevector-u8-ref bv i)))
         (let ((out (make-bytevector (- i start))))
           (bytevector-copy! bv start out 0 (- i start))
-          (values (utf8->string out) (+ i 1)))
+          (values (utf8-bytes->string out) (+ i 1)))
         (scan (+ i 1)))))
 
 ;; sysctl on a two- or three-int MIB into BUF -> the byte count, or #f

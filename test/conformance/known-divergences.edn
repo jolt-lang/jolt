@@ -2338,6 +2338,13 @@
            :jvm ":iae"
            :jolt "2"}
    :note "A BigInt past the long range is a bignum and is refused as on the JVM."}
+  {:category :upstream-quirk
+   :behavior "(.listFiles dir), (.list dir) and file-seq on macOS, of a file whose name starts with U+FEFF"
+   :jvm "the name without it, which opens no file; Files/list keeps it, and so does File on Linux"
+   :jolt "the name the file has"
+   :check :prose
+   :why "java.io.File on macOS passes names through CFString, which drops a leading byte order mark"
+   :note "Pinned by test/chez/utf8-decode-test.ss."}
   ;; jolt computes java.lang.Math's transcendentals with the platform's libm (a
   ;; Chez flonum op or the C call behind it), not fdlibm. JDK 21's StrictMath is
   ;; fdlibm, and its Math is fdlibm too except where HotSpot substitutes a
