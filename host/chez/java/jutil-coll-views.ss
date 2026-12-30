@@ -536,10 +536,33 @@
         ((jolt-nil? c) (throw-jvm 'NullPointerException
                                   "Cannot invoke \"java.util.Collection.iterator()\" because \"c\" is null"))
         (else (fold-left (lambda (added? k) (or (wv-keyset-add self k) added?)) #f (jx-seq-list c)))))
-(define wv-key-has (lambda (m k) (hashtable-contains? (hm-tbl m) k)))
+(define wv-key-has (lambda (m k) (jxc-npe-if-nil! k) (hashtable-contains? (hm-tbl m) k)))
+(define (wv-has-value? m v) (jxc-npe-if-nil! v) (hmv-has-value? m v))
+;; CollectionView's bulk methods: a null collection is refused before anything is
+;; touched, and a null element is one the view doesn't have. KeySetView's and
+;; EntrySetView's removeAll removes each element C gives, unless C is a set with
+;; more in it than the map; ValuesView's walks the view.
+(define (wv-bulk kind has? remove!)
+  (define (walk self drop?) (cd-iter-remove! self drop?))
+  (list (cons "containsAll"
+              (lambda (self c)
+                (jxc-npe-if-nil! c)
+                (let ((m (hmv-map self)))
+                  (for-all (lambda (x) (and (not (jolt-nil? x)) (has? m x) #t)) (jxc-elems c)))))
+        (cons "removeAll"
+              (lambda (self c)
+                (jxc-npe-if-nil! c)
+                (let* ((m (hmv-map self)) (n (hashtable-size (hm-tbl m))))
+                  (if (or (eq? kind 'value) (fx=? n 0) (and (apm-instance? "java.util.Set" c) (fx>? (cd-size c) n)))
+                      (walk self (lambda (x) (cd-has? c x)))
+                      (fold-left (lambda (gone? x) (or (remove! m x) gone?)) #f (jxc-elems c))))))
+        (cons "retainAll"
+              (lambda (self c)
+                (jxc-npe-if-nil! c)
+                (walk self (lambda (x) (not (cd-has? c x))))))))
 ;; each removal is one call of the map's, so a racing write cannot slip between
 ;; finding the mapping and removing it
-(define wv-key-remove (lambda (m k) (not (jolt-nil? (hmv-remove-key! m k)))))
+(define wv-key-remove (lambda (m k) (jxc-npe-if-nil! k) (not (jolt-nil? (hmv-remove-key! m k)))))
 (define wv-value-remove (lambda (m v) (let loop ((kvs (hm-pairs-ordered m)))
                                         (cond ((null? kvs) #f)
                                               ((and (objects-equals? v (cdar kvs)) (jx-call m "remove" (list (caar kvs) (cdar kvs)))) #t)
@@ -551,21 +574,20 @@
     (let ((tag (car r)) (cls (cadr r)) (kind (caddr r)) (supers (cadddr r)))
       (jx-class! tag cls supers)
       (register-host-methods! tag
-        (append (wv-common kind (case kind ((key) "jx-chm-key-itr") ((value) "jx-chm-value-itr") (else "jx-chm-entry-itr"))
-                           (case kind ((key) wv-key-has) ((value) hmv-has-value?) (else hmv-has-entry?))
-                           (case kind ((key) wv-key-remove) ((value) wv-value-remove) (else wv-entry-remove)))
-                (if (eq? kind 'key)
-                    (list (cons "add" wv-keyset-add)
-                          (cons "addAll" wv-keyset-add-all)
-                          (cons "contains" (lambda (self k)
-                                             (jxc-npe-if-nil! k)
-                                             (wv-key-has (hmv-map self) k)))
-                          (cons "getMappedValue" (lambda (self) (vector-ref (jhost-state self) 1))))
-                    '())))
+        (let ((has? (case kind ((key) wv-key-has) ((value) wv-has-value?) (else hmv-has-entry?)))
+              (remove! (case kind ((key) wv-key-remove) ((value) wv-value-remove) (else wv-entry-remove))))
+          (append (wv-common kind (case kind ((key) "jx-chm-key-itr") ((value) "jx-chm-value-itr") (else "jx-chm-entry-itr"))
+                             has? remove!)
+                  (wv-bulk kind has? remove!)
+                  (if (eq? kind 'key)
+                      (list (cons "add" wv-keyset-add)
+                            (cons "addAll" wv-keyset-add-all)
+                            (cons "getMappedValue" (lambda (self) (vector-ref (jhost-state self) 1))))
+                      '()))))
       (jx-register! tag (case kind ((key) 'set) ((value) 'coll) (else 'entries)) (wv-elems kind)
                     (lambda (v) (hashtable-size (hm-tbl (hmv-map v))))
                     (case kind
-                      ((key) (lambda (v k) (hashtable-contains? (hm-tbl (hmv-map v)) k)))
+                      ((key) (lambda (v k) (wv-key-has (hmv-map v) k)))
                       ((entry) (lambda (v e) (hmv-has-entry? (hmv-map v) e)))
                       (else #f))
                     #f)
@@ -586,6 +608,16 @@
         (cons "values" (lambda (self) (make-jhost "jx-chm-values" (vector self))))
         (cons "entrySet" (lambda (self) (make-jhost "jx-chm-entryset" (vector self))))))
 (register-host-methods! "jx-chm-keyset" (list (cons "getMap" hmv-map)))
+;; EntrySetView's add puts the entry in the map, and answers whether its key is new
+(define (wv-entryset-add self e)
+  (jxc-npe-if-nil! e)
+  (let ((kv (jx-entry-kv e)))
+    (jolt-nil? (jx-call (hmv-map self) "put" (list (car kv) (cdr kv))))))
+(register-host-methods! "jx-chm-entryset"
+  (list (cons "add" wv-entryset-add)
+        (cons "addAll" (lambda (self c)
+                         (jxc-npe-if-nil! c)
+                         (fold-left (lambda (added? e) (or (wv-entryset-add self e) added?)) #f (jxc-elems c))))))
 ;; newKeySet([capacity]): the key view of a map of its own, each key mapped to true
 (define (chm-new-key-set m) (make-jhost "jx-chm-keyset" (vector m #t)))
 (register-class-statics! "java.util.concurrent.ConcurrentHashMap"

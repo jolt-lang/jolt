@@ -65,7 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before anything is written, through sub-views, iterators and map entries too.
 - **`java.util.concurrent.ConcurrentHashMap/newKeySet`**, with or without a capacity.
   A key view of a `ConcurrentHashMap` also answers `getMap`, and one with a mapped
-  value takes `addAll`.
+  value takes `addAll`. An entry view takes `add` and `addAll`.
 - The rest of `java.util.Collections`: `addAll`, `binarySearch`, `copy`, `disjoint`,
   `fill`, `indexOfSubList`, `lastIndexOfSubList`, `replaceAll`, `rotate`, `shuffle`,
   `swap`, `singleton`, `singletonMap`, `asLifoQueue`, `newSequencedSetFromMap`, the empty
@@ -128,6 +128,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`retainAll` of nil on a view of a `ConcurrentHashMap` or `Properties` removed
+  everything.** It throws, as `containsAll`, `removeAll` and `addAll` of nil do now, and
+  as `contains`, `remove` and `contains?` of a nil key do.
 - A `StackOverflowError` thrown while a `try` was being unwound no longer hangs the
   program. Depending on when a collection came, the `try`'s rethrow could return to itself
   for ever.
