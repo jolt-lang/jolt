@@ -4900,29 +4900,46 @@
 (define win32-TOKEN-ADJUST-PRIVILEGES #x20)
 (define win32-SE-PRIVILEGE-ENABLED 2)
 (define (win32-enable-thread-privilege! name)
-  (let ((tok (make-bytevector 8 0)) (tp (make-bytevector 16 0)) (luid (make-bytevector 8 0)))
-    (when (and (win32-ok? ((win32-open-thread-token) ((win32-get-current-thread))
-                                                     win32-TOKEN-ADJUST-PRIVILEGES 0 tok))
-               (win32-with-wstr name (lambda (w) (win32-ok? ((win32-lookup-privilege-value-w) 0 w luid)))))
-      ;; TOKEN_PRIVILEGES: one LUID_AND_ATTRIBUTES, enabled
-      (bytevector-u32-set! tp 0 1 (endianness little))
-      (bytevector-copy! luid 0 tp 4 8)
-      (bytevector-u32-set! tp 12 win32-SE-PRIVILEGE-ENABLED (endianness little))
-      (let ((h (bytevector-s64-ref tok 0 (endianness little))))
-        ((win32-adjust-token-privileges) h 0 tp 16 0 0)
-        ((win32-close-handle) h)))))
+  (let ((open (win32-open-thread-token))
+        (get-current (win32-get-current-thread))
+        (close (win32-close-handle))
+        (lookup (win32-lookup-privilege-value-w))
+        (adjust (win32-adjust-token-privileges)))
+    (and open get-current close lookup adjust
+         (let ((tok (make-bytevector 8 0)))
+           (and (win32-ok? (open (get-current) win32-TOKEN-ADJUST-PRIVILEGES 0 tok))
+                (let ((h (bytevector-s64-ref tok 0 (endianness little)))
+                      (tp (make-bytevector 16 0))
+                      (luid (make-bytevector 8 0)))
+                  (dynamic-wind
+                    jolt-finally-in
+                    (lambda ()
+                      (and (win32-with-wstr name
+                             (lambda (w) (win32-ok? (lookup 0 w luid))))
+                           (begin
+                             ;; TOKEN_PRIVILEGES: one LUID_AND_ATTRIBUTES, enabled
+                             (bytevector-u32-set! tp 0 1 (endianness little))
+                             (bytevector-copy! luid 0 tp 4 8)
+                             (bytevector-u32-set! tp 12 win32-SE-PRIVILEGE-ENABLED (endianness little))
+                             (adjust h 0 tp 16 0 0)
+                             #t)))
+                    (lambda () (close h)))))))))
 (define (win32-with-privilege name thunk)
   ;; the OS thread's state, not the fiber's: a counted lock keeps the fiber on its
-  ;; carrier, so nothing else there runs with the privilege
-  (let ((impersonating? #f))
+  ;; carrier, so nothing else there runs with the privilege. Setup runs inside
+  ;; the body thunk, so a failure after the lock/impersonation still reaches the
+  ;; after-thunk (a raise in before-thunk would skip it and leak both).
+  (let ((impersonating? #f)
+        (impersonate (win32-impersonate-self))
+        (revert (win32-revert-to-self)))
     (dynamic-wind
+      (lambda () (jolt-locks-enter!))
       (lambda ()
-        (jolt-locks-enter!)
-        (set! impersonating? (and (win32-impersonate-self) (win32-ok? ((win32-impersonate-self) 2))))
-        (when impersonating? (win32-enable-thread-privilege! name)))
-      thunk
+        (set! impersonating? (and impersonate (win32-ok? (impersonate 2))))
+        (when impersonating? (win32-enable-thread-privilege! name))
+        (thunk))
       (lambda ()
-        (when impersonating? ((win32-revert-to-self)))
+        (when (and impersonating? revert) (revert))
         (jolt-locks-exit!)))))
 (define (win32-set-owner! fp shown follow? owner)
   (when (jolt-nil? owner) (throw-jvm 'NullPointerException "'owner' is null"))
@@ -5818,10 +5835,13 @@
 ;; property as it was at startup (-Duser.home); System/setProperty is how a jolt
 ;; program says the same, so a set value counts.
 (define (nio-mime-files)
-  (cons (string-append (sys-get-property "user.home") "/.mime.types")
-        (case (sa-os-family)
-          ((macos windows) '())
-          (else '("/etc/mime.types")))))
+  (let ((home (sys-get-property "user.home")))
+    (append (if (and (string? home) (> (string-length home) 0))
+                (list (string-append home "/.mime.types"))
+                '())
+            (case (sa-os-family)
+              ((macos windows) '())
+              (else '("/etc/mime.types"))))))
 
 ;; AbstractFileTypeDetector.parse: type/subtype, lower-cased, each an RFC 2045
 ;; token; anything else is no answer at all (it does not fall through).

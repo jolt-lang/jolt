@@ -1733,6 +1733,12 @@
 (register-str-render!
   jhost?
   (lambda (x) (let ((f (host-tostring-of x))) (if f (f x) (host-object-tostring x)))))
+(set! jolt-host-list-get
+  (lambda (d i)
+    (let ((m (and (jhost? d) (host-method-ref (jhost-tag d) "get"))))
+      (if (and m (host-arity-ok? m 1 #t))
+          (m d i)
+          (jolt-nth d i)))))
 
 ;; ---- a method call site on a host object ------------------------------------
 ;; An unhinted (.size q) on a jhost walked every arm ahead of host-type-arm, each
@@ -1821,8 +1827,10 @@
                            (jrec-bare-field obj name))))
                (if k
                    (let* ((i (jrec-field-index obj k))
-                          (f (lambda (o) (jrec-field-ref o i))))
-                     (set-box! site (vector (jrec-desc obj) f arms epoch))
+                          (f (lambda (o) (jrec-field-ref o i)))
+                          (new (vector (jrec-desc obj) f arms epoch)))
+                     (memory-order-release)
+                     (set-box! site new)
                      (f obj))
                    (record-method-dispatch-base obj name (apply jolt-vector argl)))))
             ;; the walk reached the arm that answers a deftype's declared method
@@ -1834,10 +1842,12 @@
                   (jrec-method-arity obj name (fx+ 1 (length argl))))
              => (lambda (f)
                   (if (procedure? f)
-                      (let ((call (if hash?
-                                      (lambda (x) (declared-hash-int (f x)))
-                                      f)))
-                        (set-box! site (vector (jrec-desc obj) call arms epoch))
+                      (let* ((call (if hash?
+                                       (lambda (x) (declared-hash-int (f x)))
+                                       f))
+                             (new (vector (jrec-desc obj) call arms epoch)))
+                        (memory-order-release)
+                        (set-box! site new)
                         (apply call obj argl))
                       (record-method-dispatch obj name (apply jolt-vector argl)))))
             (else
@@ -3251,7 +3261,10 @@
 (define (host-new-site-miss site class . args)
   (let* ((epoch class-ctor-epoch) (ctor (host-new-ctor class)))
     (if ctor
-        (begin (set-box! site (cons epoch ctor)) (apply ctor args))
+        (let ((new (cons epoch ctor)))
+          (memory-order-release)
+          (set-box! site new)
+          (apply ctor args))
         (apply host-new class args))))
 (define-syntax host-new-site/i
   (syntax-rules ()
@@ -3266,7 +3279,10 @@
 (define (host-new-site-resolve site class)
   (let* ((epoch class-ctor-epoch) (ctor (host-new-ctor class)))
     (if ctor
-        (begin (set-box! site (cons epoch ctor)) ctor)
+        (let ((new (cons epoch ctor)))
+          (memory-order-release)
+          (set-box! site new)
+          ctor)
         (lambda args (apply host-new class args)))))
 (define-syntax host-new-site-ctor/i
   (syntax-rules ()

@@ -237,9 +237,10 @@
 
 (defn- same-shape!
   "The elementwise kernels run over the elements in order, so shapes that differ
-  with the same number of elements are caught here."
+  with the same number of elements are caught here. Scalars (no dimensions)
+  are refused too."
   [what & xs]
-  (apply fit! (apply = (map dims xs)) what xs))
+  (apply fit! (and (every? (comp seq dims) xs) (apply = (map dims xs))) what xs))
 
 (defn- dense? [x] (or (not (gpu/buffer? x)) (gpu/contiguous? x)))
 (defn- cube
@@ -330,6 +331,7 @@
    (expander "scal" (fn [s x] (and (= [] s) (seq x)))
              (fn [[_ d] [s x]] (grid d #(times s (apply at x %)))))}
   [alpha x]
+  (fit! (and (empty? (dims alpha)) (seq (dims x))) "scal" alpha x)
   (if (gpu/buffer? x)
     (fresh (dims x) (fn [y] (cells! [^float alpha] [x y] [y (* alpha x)])))
     (each #(* alpha %) x)))
@@ -408,12 +410,14 @@
   "The sum of x's elements."
   {:jolt.native/expand (reducing "sum" identity)}
   [x]
+  (fit! (seq (dims x)) "sum" x)
   (if (gpu/buffer? x) (packed [x] (fn [x] (gpu/fold + [^floats x] [i (alength x)] (aget x i)))) (reduce + (flatten x))))
 
 (defn asum
   "The sum of the magnitudes of x's elements."
   {:jolt.native/expand (reducing "asum" #(list 'clojure.core/abs %))}
   [x]
+  (fit! (seq (dims x)) "asum" x)
   (if (gpu/buffer? x) (packed [x] (fn [x] (gpu/fold + [^floats x] [i (alength x)] (abs (aget x i))))) (reduce + (map abs (flatten x)))))
 
 (defn nrm2
@@ -424,11 +428,13 @@
    (let [squares (reducing "nrm2" #(times % %))]
      (fn [types names] (let [f (squares types names)] (if (string? f) f (list 'Math/sqrt f)))))}
   [x]
+  (fit! (seq (dims x)) "nrm2" x)
   (Math/sqrt (double (dot x x))))
 
 (defn amax
   "The largest magnitude among x's elements; 0.0 if there are none."
   [x]
+  (fit! (seq (dims x)) "amax" x)
   (cond (some zero? (dims x)) 0.0
         (gpu/buffer? x) (packed [x] (fn [x] (gpu/fold max [^floats x] [i (alength x)] (abs (aget x i)))))
         :else (reduce max (map abs (flatten x)))))
@@ -437,6 +443,7 @@
   "The index, counting a matrix row by row, of the first element of x with the
   largest magnitude; nil if there are none, or that is NaN."
   [x]
+  (fit! (seq (dims x)) "iamax" x)
   (let [n (reduce * (dims x)) top (amax x)
         k (cond (zero? n) 0
                 (gpu/buffer? x) (packed [x] (fn [x] (gpu/fold min [^floats x ^float top] [i (alength x)]

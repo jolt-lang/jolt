@@ -30,11 +30,30 @@
       (and (fx<= (fx+ i 8) len)
            (or (string=? (substring n i (fx+ i 8)) m) (loop (fx+ i 1)))))))
 
+;; Anonymous ($1) and local ($1Local) classes have no simple name; the
+;; enumeration promises each listed class has one. Scan only the final dotted
+;; segment, matching hsc-anon-or-local-segment? in class-model.ss.
+(define (class-enum-anon-or-local? n)
+  (let* ((len (string-length n))
+         (start (let loop ((i (fx- len 1)))
+                  (cond ((fx<? i 0) 0)
+                        ((char=? (string-ref n i) #\.) (fx+ i 1))
+                        (else (loop (fx- i 1)))))))
+    (let loop ((i start))
+      (and (fx<? i len)
+           (or (and (char=? (string-ref n i) #\$)
+                    (fx<? (fx+ i 1) len)
+                    (let ((c (string-ref n (fx+ i 1))))
+                      (and (char>=? c #\0) (char<=? c #\9))))
+               (loop (fx+ i 1)))))))
+
 (define (jolt-class-names)
   (let ((seen (make-hashtable string-hash string=?)))
     (for-each
      (lambda (n)
-       (when (and (string? n) (class-enum-dotted? n) (not (class-enum-reify? n)))
+       (when (and (string? n) (class-enum-dotted? n)
+                  (not (class-enum-reify? n))
+                  (not (class-enum-anon-or-local? n)))
          (hashtable-set! seen (jch-jvm-spelling (or (jch-registered-name n) n)) #t)))
      (append (class-enum-graph-names)
              (class-enum-keys class-statics-tbl)

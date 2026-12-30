@@ -677,8 +677,10 @@
 ;; class loader refuses, with the JVM's messages. a/b and & get the illegal name's
 ;; too: the JVM refuses both, in the factory fn it defines, with a message about
 ;; that fn. A Java field is named by the munged name,
-;; so [a-b a_b] is one field twice. Two fields of one name whose primitive hints
-;; differ have different descriptors, and the JVM loads that class.
+;; so [a-b a_b] is one field twice. Jolt lowers fields to Scheme record slots
+;; and positional constructor parameters, so two fields of one name collide even
+;; when their primitive hints differ (the JVM's descriptor overload would load
+;; there, but Chez codegen would not); reject duplicates by munged name.
 (defn- validate-type-fields [tname fields]
   (let [fail (fn [msg]
                (throw (ex-info msg {:jolt.error/kind :analyze/invalid-type-fields
@@ -697,12 +699,11 @@
     (reduce (fn [seen f]
               (let [d (method-type-descriptor (:tag (meta f)))
                     d (if (= 1 (count d)) d (method-type-descriptor nil))
-                    nm (munge (name f))
-                    k [nm d]]
-                (when (contains? seen k)
+                    nm (munge (name f))]
+                (when (contains? seen nm)
                   (fail (str "Duplicate field name \"" nm "\" with signature \"" d
                              "\" in class file " (type-class-file tname))))
-                (conj seen k)))
+                (conj seen nm)))
             #{} fields)))
 
 ;; clojure.core/maybe-destructured, for deftype/defrecord method params: a param

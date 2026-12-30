@@ -49,11 +49,17 @@
 (define (number-proxy-of? x class) (and (record? x) (number-proxy? x) (reify-isa? x class)))
 (define (number-proxy-big-integer? x) (number-proxy-of? x "java.math.BigInteger"))
 (define (number-proxy-big-decimal? x) (number-proxy-of? x "java.math.BigDecimal"))
+;; bigdec.ss loads before this file and installs its coercion through this hook.
+(set! jolt-bigdec-proxy-value
+      (lambda (x)
+        (cond ((number-proxy-big-decimal? x) x)
+              ((number-proxy-big-integer? x) (make-jbigdec (reify-delegate x) 0))
+              (else #f))))
 (define (number-proxy-exact x other)
-  (cond ((jbigdec? other)
-         (and (or (number-proxy-big-integer? x) (number-proxy-big-decimal? x)) (reify-delegate x)))
+  (cond ((number-proxy-big-integer? x) (reify-delegate x))
+        ((jbigdec? other)
+         (and (number-proxy-big-decimal? x) (reify-delegate x)))
         ((not (and (number? other) (exact? other) (not (fixnum? other)))) #f)
-        ((number-proxy-big-integer? x) (reify-delegate x))
         ((and (not (integer? other)) (number-proxy-big-decimal? x)) (jolt-rationalize (reify-delegate x)))
         (else #f)))
 ;; the number X does arithmetic as, beside OTHER; X itself when it is no such object
@@ -61,6 +67,7 @@
   (cond ((atomic-number? x) (atomic-number-value x))
         ((not (number-proxy? x)) x)
         ((jolt-floating? other) (number-proxy-double x))
+        ((number-proxy-big-integer? x) (reify-delegate x))
         ((number-proxy-exact x other))
         (else (number-proxy-long x))))
 

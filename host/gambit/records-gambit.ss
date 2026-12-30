@@ -1387,9 +1387,8 @@
            (let ((m3 (rtag-method rtag "valAt" 3))
                  (m2 (rtag-method rtag "valAt" 2)))
              (and (or m3 m2) (cons m3 m2))))
+      (make-weak-eq-hashtable) (make-weak-eq-hashtable) (box '())
       (make-weak-eq-hashtable) (make-weak-eq-hashtable)
-      (make-weak-eq-hashtable) (make-weak-eq-hashtable)
-      (make-weak-eq-hashtable)
       (let ((equiv (rtag-method rtag "equiv" 2)))
         (vector equiv (rtag-method rtag "equals" 2)
           (and (or record?
@@ -1445,10 +1444,13 @@
                      (let ((fresh (jrdesc-derive-ifc
                                     d
                                     (jrec-record?-uncached x))))
+                       (memory-order-release)
                        (jrdesc-ifc-set! d fresh)
                        fresh))))
          (set! jrdesc-ifc-prev l)
-         (set! jrdesc-ifc-last (cons d v))
+         (let ((pair (cons d v)))
+           (memory-order-release)
+           (set! jrdesc-ifc-last pair))
          v)))))
 
 (define jrec-map-method-names
@@ -1508,9 +1510,17 @@
           i)
         hit)))
 
+(define (jrec-find-arity-entry method al)
+  (let loop ((al al))
+    (cond
+      ((null? al) #f)
+      ((string=? (caar al) method) (car al))
+      (else (loop (cdr al))))))
+
 (define (jrec-method-arity x method nargs)
-  (let* ((t (vector-ref (jrdesc-ifc-of x) 9))
-         (hit (assv nargs (hashtable-ref t method '()))))
+  (let* ((b (vector-ref (jrdesc-ifc-of x) 9))
+         (e (jrec-find-arity-entry method (unbox b)))
+         (hit (and e (assv nargs (cdr e)))))
     (if hit
         (cdr hit)
         (let* ((own (if (and (fx=? nargs 1)
@@ -1525,11 +1535,18 @@
                            (iface-default-hook x method (fx- nargs 1))))))
           (jolt-with-mutex
             jrdesc-ifc-mutex
-            (hashtable-set!
-              t
-              method
-              (cons (cons nargs m) (hashtable-ref t method '()))))
-          m))))
+            (let* ((cur (unbox b))
+                   (e2 (jrec-find-arity-entry method cur))
+                   (al (if e2 (cdr e2) '()))
+                   (hit2 (assv nargs al)))
+              (if hit2
+                  (cdr hit2)
+                  (let ((new (cons
+                               (cons method (cons (cons nargs m) al))
+                               (if e2 (remq e2 cur) cur))))
+                    (memory-order-release)
+                    (set-box! b new)
+                    m))))))))
 
 (define (jrec-charseq? x)
   (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 2)))
@@ -2356,12 +2373,30 @@
 
 (define protocol-impl-hook (lambda (proto method fn) #f))
 
+(define protocol-nil-stubs (box '()))
+
+(define (protocol-nil-stub? f)
+  (and (procedure? f)
+       (let loop ((ss (unbox protocol-nil-stubs)))
+         (cond
+           ((null? ss) #f)
+           ((eq? f (car ss)) #t)
+           (else (loop (cdr ss)))))))
+
+(define (protocol-nil-procedure proto method)
+  (let ((stub (lambda (obj . args)
+                (protocol-miss-throw proto method obj))))
+    (jolt-with-mutex
+      rec-tbl-mu
+      (let ((new (cons stub (unbox protocol-nil-stubs))))
+        (when jolt-mt? (memory-order-release))
+        (set-box! protocol-nil-stubs new)))
+    stub))
+
 (define (protocol-impl-procedure proto method f)
   (cond
     ((procedure? f) f)
-    ((jolt-nil? f)
-     (lambda (obj . args)
-       (protocol-miss-throw proto method obj)))
+    ((jolt-nil? f) (protocol-nil-procedure proto method))
     (else
      (case-lambda
        ((a) (jolt-invoke1 f a))
@@ -2430,7 +2465,8 @@
     (let loop ((es (tmi-entries type-tag method)))
       (cond
         ((null? es) #f)
-        ((and (proc-accepts? (cdar es) 1)
+        ((and (not (protocol-nil-stub? (cdar es)))
+              (proc-accepts? (cdar es) 1)
               (not (and ti
                         (extend-impl-table?
                           (hashtable-ref ti (caar es) #f)))))
@@ -2438,11 +2474,15 @@
         (else (loop (cdr es)))))))
 
 (define (find-method-any-protocol type-tag method)
-  (let ((entries (tmi-entries type-tag method)))
-    (and (pair? entries) (cdar entries))))
+  (let loop ((entries (tmi-entries type-tag method)))
+    (cond
+      ((not (pair? entries)) #f)
+      ((protocol-nil-stub? (cdar entries)) (loop (cdr entries)))
+      (else (cdar entries)))))
 
 (define (proc-accepts? f n)
   (and (procedure? f)
+       (not (protocol-nil-stub? f))
        (bitwise-bit-set? (procedure-arity-mask f) n)))
 
 (define (find-method-any-protocol-arity type-tag method
@@ -5679,6 +5719,13 @@
   (or (reify-method-ref x "hasheq")
       (reify-method-ref x "hashCode")))
 
+(set! hasheq-reify-disagrees?
+  (lambda (x)
+    (and (jreify? x)
+         (or (reify-method-ref x "equals")
+             (reify-method-ref x "hashCode"))
+         #t)))
+
 (register-hash-arm!
   (lambda (x) (and (jreify? x) (reify-declared-hash x) #t))
   (lambda (x) (call-declared-hash (reify-declared-hash x) x)))
@@ -5953,16 +6000,20 @@
                     shape
                     (reify-shape-layout shape))))
     (unless (vector-ref layout 3)
-      (vector-set! layout 3 #t)
-      (for-each
-        (lambda (m fn)
+      (jolt-with-mutex
+        reify-shape-mu
+        (unless (vector-ref layout 3)
           (for-each
-            (lambda (p)
-              (protocol-impl-hook p m fn)
-              (note-reduce-impl! #f p fn))
-            (vector-ref layout 1)))
-        (vector-ref layout 4)
-        fns))
+            (lambda (m fn)
+              (for-each
+                (lambda (p)
+                  (protocol-impl-hook p m fn)
+                  (note-reduce-impl! #f p fn))
+                (vector-ref layout 1)))
+            (vector-ref layout 4)
+            fns)
+          (memory-order-release)
+          (vector-set! layout 3 #t))))
     (make-jreify (cons (vector-ref layout 0) (list->vector fns))
       (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil #f
       #f)))
@@ -5983,21 +6034,26 @@
     clayout))
 
 (define (reify-note-impls! layout)
-  (vector-set! layout 3 #t)
-  (let ((fns (cdr (vector-ref layout 5)))
-        (protos (vector-ref layout 1)))
-    (let loop ((ns (vector-ref layout 4)) (i 0))
-      (unless (null? ns)
-        (let ((m (car ns)) (fn (vector-ref fns i)))
-          (for-each
-            (lambda (p)
-              (protocol-impl-hook p m fn)
-              (note-reduce-impl! #f p fn))
-            protos))
-        (loop (cdr ns) (fx+ i 1))))))
+  (unless (vector-ref layout 3)
+    (jolt-with-mutex
+      reify-shape-mu
+      (unless (vector-ref layout 3)
+        (let ((fns (cdr (vector-ref layout 5)))
+              (protos (vector-ref layout 1)))
+          (let loop ((ns (vector-ref layout 4)) (i 0))
+            (unless (null? ns)
+              (let ((m (car ns)) (fn (vector-ref fns i)))
+                (for-each
+                  (lambda (p)
+                    (protocol-impl-hook p m fn)
+                    (note-reduce-impl! #f p fn))
+                  protos))
+              (loop (cdr ns) (fx+ i 1)))))
+        (memory-order-release)
+        (vector-set! layout 3 #t)))))
 
 (define (make-reified-closed layout env)
-  (unless (vector-ref layout 3) (reify-note-impls! layout))
+  (reify-note-impls! layout)
   (make-jreify (vector-ref layout 5) (vector-ref layout 1) #f
     (vector-ref layout 2) jolt-nil layout env))
 

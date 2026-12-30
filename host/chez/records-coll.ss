@@ -272,8 +272,13 @@
             ;; slot 8: instance?'s own-type answer per class NAME
             ;; (jrec-declares-class?, records-interop.ss), keyed eq? like slot 7.
             (make-weak-eq-hashtable)
-            ;; slot 9: jrec-method-arity's answers, method name -> ((nargs . impl) …)
-            (make-weak-eq-hashtable)
+            ;; slot 9: jrec-method-arity's answers, a box holding an immutable
+            ;; alist of method name -> ((nargs . impl) …), looked up by string=?
+            ;; so non-eq? copies of a method name hit too. Readers take the
+            ;; current list lock-free; writers copy it under jrdesc-ifc-mutex
+            ;; and publish with a release barrier, so no reader walks a mutable
+            ;; hashtable being resized.
+            (box '())
             ;; slot 10: satisfies?'s answer per protocol NAME (records-dispatch.ss)
             (make-weak-eq-hashtable)
             ;; slot 11: jrec-type-isa?'s answer per interface NAME
@@ -353,10 +358,13 @@
            (let* ((c (jrdesc-ifc d))
                   (v (if (and c (fx=? (vector-ref c 0) (jrdesc-ifc-epoch))) c
                          (let ((fresh (jrdesc-derive-ifc d (jrec-record?-uncached x))))
+                           (memory-order-release)
                            (jrdesc-ifc-set! d fresh)
                            fresh))))
              (set! jrdesc-ifc-prev l)
-             (set! jrdesc-ifc-last (cons d v))
+             (let ((pair (cons d v)))
+               (memory-order-release)
+               (set! jrdesc-ifc-last pair))
              v)))))
 ;; A PLAIN record is a defrecord that declares none of the methods the generic
 ;; collection ops consult on a record — no count, containsKey, assoc, seq, valAt,
@@ -450,9 +458,15 @@
 ;; call and iface-method. Same cache, same keying; find-method-any-protocol-arity
 ;; decides, then an interface's default method of that arity (Map.remove(k, v), of
 ;; a type that writes remove(k)).
+(define (jrec-find-arity-entry method al)
+  (let loop ((al al))
+    (cond ((null? al) #f)
+          ((string=? (caar al) method) (car al))
+          (else (loop (cdr al))))))
 (define (jrec-method-arity x method nargs)
-  (let* ((t (vector-ref (jrdesc-ifc-of x) 9))
-         (hit (assv nargs (hashtable-ref t method '()))))
+  (let* ((b (vector-ref (jrdesc-ifc-of x) 9))
+         (e (jrec-find-arity-entry method (unbox b)))
+         (hit (and e (assv nargs (cdr e)))))
     (if hit
         (cdr hit)
         ;; (.f x) reads field f unless the class has a method f
@@ -461,8 +475,17 @@
                         (find-method-any-protocol-arity (jrec-rtag x) method nargs)))
                (m (or own (and iface-default-hook (iface-default-hook x method (fx- nargs 1))))))
           (jolt-with-mutex jrdesc-ifc-mutex
-            (hashtable-set! t method (cons (cons nargs m) (hashtable-ref t method '()))))
-          m))))
+            (let* ((cur (unbox b))
+                   (e2 (jrec-find-arity-entry method cur))
+                   (al (if e2 (cdr e2) '()))
+                   (hit2 (assv nargs al)))
+              (if hit2
+                  (cdr hit2)
+                  (let ((new (cons (cons method (cons (cons nargs m) al))
+                                   (if e2 (remq e2 cur) cur))))
+                    (memory-order-release)
+                    (set-box! b new)
+                    m))))))))
 
 ;; A CharSequence is not a collection, but three of RT's entry points name one
 ;; anyway — RT.count is its length, RT.seq walks its characters, RT.nth reads one

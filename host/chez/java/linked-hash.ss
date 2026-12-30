@@ -296,9 +296,11 @@
   (let ((c (lhv-chain v)) (t (jhost-tag v)))
     (cond ((string=? t "lhm-keyset") (lh-node c x))
           ((string=? t "lhm-values") (find (lambda (n) (jolt=2 x (n-val n))) (lhv-nodes v)))
-          (else (and (or (jolt-map-entry? x) (jutil-entry? x))
-                     (let ((n (lh-node c (jolt-nth x 0))))
-                       (and n (jolt=2 (n-val n) (jolt-nth x 1)) n)))))))
+          (else (let ((kv (or (jutil-entry-kv x)
+                              (and (jolt-map-entry? x) (cons (jolt-nth x 0) (jolt-nth x 1))))))
+                  (and kv
+                       (let ((n (lh-node c (car kv))))
+                         (and n (jolt=2 (n-val n) (cdr kv)) n))))))))
 (define lh-iterator-classes
   '(("lhm-keyset" . "java.util.LinkedHashMap$LinkedKeyIterator")
     ("lhm-values" . "java.util.LinkedHashMap$LinkedValueIterator")

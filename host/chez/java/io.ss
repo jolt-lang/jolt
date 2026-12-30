@@ -482,10 +482,9 @@
 
 ;; --- with-port: open a port, do work, close on success or throw ----------------
 (define (with-port port proc)
-  (guard (e (#t (guard (_ (#t #f)) (close-port port)) (raise e)))
-    (let ((result (proc port)))
-      (close-port port)
-      result)))
+  (dynamic-wind jolt-finally-in
+                (lambda () (proc port))
+                (lambda () (guard (_ (#t #f)) (close-port port)))))
 
 ;; --- entries of an archive as paths ------------------------------------------
 ;; A namespace source or a resource inside a jar on the roots is spelled as the
