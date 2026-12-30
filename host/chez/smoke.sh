@@ -2959,6 +2959,17 @@ inh_dir="$(mktemp -d)"
 printf '(println [*unchecked-math* *warn-on-reflection* *assert*])\n' > "$inh_dir/finner.clj"
 check "(do (set! *unchecked-math* true) (set! *warn-on-reflection* true) (set! *assert* false) (load-file \"$inh_dir/finner.clj\"))" '[true true false]'
 check "(load-file \"$inh_dir/finner.clj\")" '[false false true]'
+# ...and it reads its tags with the *data-readers* bound around the load, which no
+# cached artifact may answer for: a second load under other readers reads again
+printf '#my/tag 5\n' > "$inh_dir/ftag.clj"
+check "(mapv (fn [k] (binding [*data-readers* {'my/tag (fn [x] [k x])}] (load-file \"$inh_dir/ftag.clj\"))) [:a :b])" '[[:a 5] [:b 5]]'
+mkdir -p "$inh_dir/src/rtag"; printf '(ns rtag.core)\n(def v #my/tag 5)\n' > "$inh_dir/src/rtag/core.clj"
+printf '{:paths ["src"]}\n' > "$inh_dir/deps.edn"
+for k in :a :b; do
+  printf "(alter-var-root #'*data-readers* assoc 'my/tag (fn [x] [%s x]))\n(require 'rtag.core)\n(println @(resolve 'rtag.core/v))\n" "$k" > "$inh_dir/m.clj"
+  got="$(cd "$inh_dir" && JOLT_PWD="$inh_dir" "$nr_jolt" run m.clj 2>&1)"
+  if [ "$got" != "[$k 5]" ]; then echo "  FAIL: require under a program's *data-readers* — want \`[$k 5]\`, got \`$got\`"; fails=$((fails+1)); fi
+done
 rm -rf "$inh_dir"
 
 # ...and -m/run -m carry the same frame: -main is code running AFTER the
