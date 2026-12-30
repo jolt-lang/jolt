@@ -195,9 +195,10 @@
              (len (zip-int-arg (caddr args))))
         (finished-check)
         (when (jolt-nil? b) (zout-null-array))
-        (let ((whole (bytevector-length (zip-bytes "write" b))))
-          (when (or (< off 0) (< len 0) (> (+ off len) whole))
-            (zip-throw "java.lang.IndexOutOfBoundsException" #f)))
+        ;; ZipOutputStream checks with Objects.checkFromIndexSize, which names the
+        ;; range; DeflaterOutputStream's own test says nothing
+        (check-from-index-size off len (bytevector-length (zip-bytes "write" b))
+                               (not (zipout? (zout-extra z))))
         (if (= len 0) jolt-nil (put b (->num off) (->num len))))))
 
 ;; flush(): lines 304-321. With syncFlush, deflate with SYNC_FLUSH after the
