@@ -26,9 +26,8 @@
 ;;      -lz did not resolve. OS libraries and @rpath entries add nothing, and
 ;;      Nix's chez is a wrapper script, so the binary it execs is what answers.
 ;;   g. native regions: a library registers the global functions of each region and
-;;      not its helpers, which are static; JOLT_CC may be a compiler and flags; a
-;;      32-bit target gets no regions, since their C reads arrays as 64-bit Chez
-;;      lays them out, and the build says so.
+;;      not its helpers, which are static, and every function MIR's shim exports;
+;;      JOLT_CC may be a compiler and flags.
 ;;
 ;;   chez --script test/chez/build-natives-test.ss
 (import (chezscheme))
@@ -177,6 +176,17 @@ exec -a \"$0\" \"" real "\"  \"$@\"\n"))
     (equal? (bld-region-functions (cons region-name region-c))
             (map (lambda (suffix) (string-append region-name suffix)) '("" "_status" "_copy_out"))))
 
+;; the ones jolt_mir.c exports, but for the function that hands them over
+(define (registers-its-exports? file)
+  (sh (string-append
+        "cd '" work "' && f='" file "' && "
+        "sed -n 's/^JOLT_MIR_EXPORT .*[ *]\\(jolt_mir_[a-z_]*\\)(.*/\\1/p' \"$f\" | "
+        "grep -v '^jolt_mir_register$' | sort > exported && "
+        "sed -n 's/^ *JOLT_MIR_ADD(\\(.*\\));$/\\1/p' \"$f\" | sort > added && "
+        "[ -s exported ] && cmp -s exported added")))
+(ok "(g) jolt_mir_register hands a library every function jolt_mir.c exports"
+    (registers-its-exports? (string-append (current-directory) "/" bld-mir-shim)))
+
 (let ((had (or (getenv "JOLT_CC") "")))
   (define (have-cc? cc) (putenv "JOLT_CC" cc) (and (bld-have-cc?) #t))
   (let ((plain (have-cc? "cc")))
@@ -184,16 +194,6 @@ exec -a \"$0\" \"" real "\"  \"$@\"\n"))
         (equal? plain (have-cc? "cc -DJN_NO_CPU_CLONES")))
     (ok "(g) JOLT_CC may name no compiler" (not (have-cc? "jolt-no-such-cc -DX"))))
   (putenv "JOLT_CC" had))
-
-(jolt-native-register! region-name region-c)
-(let ((natives (jolt-vector (jolt-vector "global" "libz.so"))) (said (open-output-string)))
-  (ok "(g) a 32-bit target gets no regions"
-      (eq? natives
-           (guard (e (#t #f))
-             (parameterize ((bld-target "tarm32le") (current-output-port said))
-               (bld-add-native-regions! natives (string-append work "/narrow"))))))
-  (ok "(g) and the build says so"
-      (bld-contains? (get-output-string said) "native regions need a 64-bit machine")))
 
 (sh (string-append "rm -rf '" work "'"))
 (printf "\nbuild natives: ~a passed, ~a failed\n" (- total fails) fails)

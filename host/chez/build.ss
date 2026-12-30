@@ -1902,16 +1902,11 @@
 ;;
 ;; Without a C compiler they stay in the program as C and MIR, linked in
 ;; (bld-link-mir?), compiles each when its call site loads. A cross build always
-;; has one, the target's, which links its output. A 32-bit target gets none: a
-;; region's C reads an array as 64-bit Chez lays it out.
+;; has one, the target's, which links its output.
 (define (bld-add-native-regions! natives out-path)
   (let ((regions (jolt-native-registered)))
     (cond
       ((null? regions) natives)
-      ((bld-narrow-target?)
-       (display (string-append "jolt build: warning: native regions need a 64-bit machine, so on " (bld-target)
-                               " a call of one raises\n"))
-       natives)
       ((or (bld-cross?) (bld-have-cc?)) (bld-compile-native-regions natives out-path regions))
       ((eq? (bld-jit) 'off)
        (error 'jolt-build
