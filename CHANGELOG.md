@@ -372,6 +372,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   IOException, and a closed `FileOutputStream` says `Stream Closed`.
 - When both the flush and the close of a `BufferedOutputStream` or `DataOutputStream`
   fail, the flush's error is attached to the close's as suppressed.
+- `(.write w nil)` on a Writer and `(.read r nil)` on a Reader are compile errors when
+  the class is known. They were a NullPointerException when they ran.
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 - `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a
