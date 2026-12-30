@@ -83,6 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
   memory the CPU caches. Kernels run at the same speed.
 
+- **Making a java.time value is 5 to 8 times faster.** A million
+  `LocalDate/ofEpochDay` take 34 ms instead of 290, `LocalTime/ofNanoOfDay` 31 instead
+  of 198 and `Instant/ofEpochMilli` 29 instead of 152 on an M1 Pro. Each value was a
+  hashtable keyed by strings, and is now a record of its fields.
+
 - Throwing an exception and catching it in a caller takes about half the time it
   did. So do `clojure.string/replace` and `split` on a run of a character class, by a
   factor of three to eight, and reading a form through a `PushbackReader` over a
@@ -131,6 +136,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RandomAccess` is refused through an unmodifiable or synchronized view too. An index
   past the int range is ArithmeticException for every `java.util.List` and a `Matcher`,
   and `(nth array-list i)` no longer copies the list to read one element.
+- A `lazy-seq` read again after its body threw sees the captured locals the JVM would.
+  `(lazy-seq (list z (f y)))` whose `(f y)` threw kept `z` for the second read, and
+  `(lazy-seq (list (f y) z))` had lost it, since v0.8.36. A `loop` used as a value and
+  a `try` that is not the last thing evaluated let go of theirs as they start.
+- A `lazy-seq` whose body answers something that is not a seq, `(lazy-seq 1)`, runs the
+  body once. Each read ran it again, with its captured locals gone.
+- `(locking nil ...)` and `(monitor-enter nil)` throw NullPointerException. The body ran.
 - `count` of a `subList` whose list has since changed is a
   ConcurrentModificationException, as `.size` is.
 - `get` and `contains?` on a string or an array take a ratio, a `BigDecimal` or a
@@ -786,6 +798,11 @@ functions refuse more of what the JVM refuses.
   `eval` of a quoted list, vector, set, map or `java.util` collection, or of a
   constant collection literal, used stack for each element and threw
   `StackOverflowError` past about a million (#2433).
+- **A record's or deftype's class can be nested in a quoted form.** A macro that
+  put one in a quoted list, vector, map or set failed to compile with
+  `emit-quoted: unsupported quoted form`, though `String` there worked. So
+  `(s/def ::r #(instance? R %))` with a record `R` failed to load, because
+  clojure.spec keeps each spec's form with its classes resolved.
 - A collection literal of thousands of calls, `[(f) (f) ...]`, compiles in time
   close to linear in its length, where it was quadratic.
 - `(in-ns 'x)` in a `future` or an agent action throws `Can't set!: *ns* from

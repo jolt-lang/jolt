@@ -1727,12 +1727,16 @@
   (vector-set! m monitor-i-owner #f))
 
 (define (object-monitor obj)
-  (if (monitored-delay? obj)
-      (monitored-delay-monitor obj)
-      (jolt-with-mutex monitor-table-lock
-        (or (hashtable-ref monitor-table obj #f)
-            (let ((m (make-monitor)))
-              (hashtable-set! monitor-table obj m) m)))))
+  (cond
+    ((monitored-delay? obj) (monitored-delay-monitor obj))
+    ;; nil is one immediate, so every (locking nil ...) would share a monitor
+    ((jolt-nil? obj)
+     (throw-jvm 'NullPointerException "Cannot enter synchronized block because the value is null"))
+    (else
+     (jolt-with-mutex monitor-table-lock
+       (or (hashtable-ref monitor-table obj #f)
+           (let ((m (make-monitor)))
+             (hashtable-set! monitor-table obj m) m))))))
 
 ;; A delay normally takes its monitor exactly once, with no contention. Its
 ;; owner word, recursive count and release path work as usual, but no OS

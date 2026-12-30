@@ -55,20 +55,50 @@
 ;; non-htable so the atom-watch / volatile uses (which pass a different ref type
 ;; and have no table yet) stay a crash rather than silently diverging.
 (define (jolt-ref-put! t k v)
-  (unless (and (htable? t) (not (scoll? t))) (error #f "ref-put!: not a host table" t))
+  (unless (and (htable? t) (not (scoll? t)) (not (vtable? t))) (error #f "ref-put!: not a host table" t))
   (if (jolt-nil? v)
       (hashtable-delete! (htable-h t) (kw->key k))
       (hashtable-set! (htable-h t) (kw->key k) v))
   t)
 (define (jolt-ref-get t k)
-  (cond ((scoll? t) (scoll-ref t (kw->key k) jolt-nil))
+  (cond ((vtable? t) (vtable-ref t k))
+        ((scoll? t) (scoll-ref t (kw->key k) jolt-nil))
         ((htable? t) (hashtable-ref (htable-h t) (kw->key k) jolt-nil))
         (else jolt-nil)))
 ;; A table's field by its string key, for the host code that reads one directly
 ;; (the class arm, tagged method dispatch). One door, so a sorted coll answers
 ;; the same keys a tagged table does.
 (define (htable-str-ref t key dflt)
-  (if (scoll? t) (scoll-ref t key dflt) (hashtable-ref (htable-h t) key dflt)))
+  (cond ((scoll? t) (scoll-ref t key dflt))
+        ((vtable? t) (vtable-str-ref t key dflt))
+        (else (hashtable-ref (htable-h t) key dflt))))
+
+;; --- a value with fixed fields ---------------------------------------------------
+;; What stdlib/jolt/time makes every java.time value from: a tag and a field map,
+;; both set once. As a tagged table each value was a fresh hashtable plus a hashed
+;; string per field, more than ten times the cost of a defrecord. A subtype of
+;; htable, so everything that recognizes a tagged table recognizes it, and ref-get
+;; answers the same keys; the table slot is #f and ref-put! refuses it. TAG-KEY is
+;; the library's own keyword for the type, answered beside :jolt/type. M is mutable
+;; only for the image codec, which makes a value before it has its fields.
+(define-record-type (vtable make-vtable* vtable?)
+  (parent htable)
+  (fields tag-key tag (mutable m))
+  (nongenerative chez-vtable-v1))
+(define (make-vtable tag-key tag m) (make-vtable* #f #f tag-key tag m))
+(define (vtable-ref t k)
+  (cond ((eq? k (vtable-tag-key t)) (vtable-tag t))
+        ((eq? k kw-jtype) (vtable-tag t))
+        (else (pmap-get (vtable-m t) k jolt-nil))))
+;; by string key: the host asks for "jolt/type" on every method call, and for a
+;; field by name only when it is looking for some other kind of table
+(define (vtable-str-ref t key dflt)
+  (if (string=? key "jolt/type")
+      (vtable-tag t)
+      (pmap-fold (vtable-m t)
+                 (lambda (k v acc) (if (and (keyword-t? k) (string=? (kw->key k) key)) v acc))
+                 dflt)))
+(def-var! "jolt.host" "value-table" make-vtable)
 
 ;; --- the sorted collection's wrapper ---------------------------------------------
 ;; A sorted-map / sorted-set is an htable whose fields are FIXED, so it is a record
@@ -1149,6 +1179,7 @@
   (lambda (x)
     (cond
       ((scoll? x) (scoll-copy x))
+      ((vtable? x) (make-vtable (vtable-tag-key x) (vtable-tag x) (vtable-m x)))
       ((htable? x)
         (let ((h (make-hashtable string-hash string=?)))
           (vector-for-each (lambda (k) (hashtable-set! h k (hashtable-ref (htable-h x) k #f)))

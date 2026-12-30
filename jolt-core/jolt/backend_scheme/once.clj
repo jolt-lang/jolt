@@ -3,26 +3,23 @@
   a once fn's body reads each capture for the last time, and the stores that
   release it there."
   (:require [clojure.string :as str]
-            [jolt.ir :as ir]
-            [jolt.backend-scheme.session :refer [fresh-label]]))
+            [jolt.ir :as ir]))
 
 ;; ^:once captures released at their last use (see once-last-uses, near emit-fn).
 ;; While a once fn's body emits, *once-clears* maps each capture's name to the
 ;; Scheme store that empties its slot in the closure's box; a node marked
-;; :clear-caps gets those stores after it is evaluated.
+;; :clear-caps makes those stores before it runs.
 (def ^:dynamic *once-clears* nil)
 (defn once-clear-stmts [names]
   (when *once-clears*
     (let [ss (keep (fn [n] (get *once-clears* n)) names)]
       (when (seq ss) (str/join " " ss)))))
-;; S (a node's emitted text) followed by the stores its :clear-caps call for.
+;; The stores a node's :clear-caps call for, then S, its emitted text. The body
+;; holds each capture in a local by then, so S still reads it.
 (defn with-once-clears [node s]
-  (let [st (when-let [cc (:clear-caps node)] (once-clear-stmts cc))]
-    (cond
-      (nil? st) s
-      (= :local (:op node)) (str "(begin " st " " s ")")
-      :else (let [v (fresh-label "_cv$")]
-              (str "(let ((" v " " s ")) " st " " v ")")))))
+  (if-let [st (when-let [cc (:clear-caps node)] (once-clear-stmts cc))]
+    (str "(begin " st " " s ")")
+    s))
 
 ;; ---------------------------------------------------------------------------
 ;; ^:once captures, released at their last use.
@@ -33,12 +30,19 @@
 ;; not yet finished with (LazySeq reruns fn after a failure). Clearing them all on
 ;; entry released as much and diverged on the rerun (jolt-4s12.3).
 ;;
-;; once-last-uses marks, in a once fn's body, the nodes after whose evaluation a
-;; capture is dead: a :local read of it that nothing on the path reads again, or
-;; a nested :fn that captures it last. The mark is :clear-caps, a vector of names,
+;; once-last-uses marks, in a once fn's body, the nodes that take a capture out of
+;; the closure: a :local read of it that nothing on the path reads again, or a
+;; nested :fn that captures it last. The mark is :clear-caps, a vector of names,
 ;; which emit turns into the stores that let the captures go. The body reads each
 ;; capture into a local on entry, so the store changes no value the body sees --
 ;; only when the fn's own slot lets go.
+;;
+;; The reference compiles a loop used as a value, and a try anywhere but in tail
+;; position, as a call of a ^:once fn of its own (the analyzer marks one :own-fn).
+;; That fn takes its captures as it is made, so such a node is marked like a :fn:
+;; what it reads last is gone before it runs. A local standing as a statement
+;; (:unread) compiles to nothing there, so it releases nothing, though it still
+;; counts as a later read.
 ;;
 ;; Backward liveness in evaluation order: `live` is the set of captures read
 ;; later on the path. A capture read inside a loop is live across the whole loop
@@ -107,8 +111,14 @@
 (defn- once-mark-local [node caps live]
   (let [nm (:name node)]
     (if (contains? caps nm)
-      [(if (contains? live nm) node (mark-clear node #{nm})) (conj live nm)]
+      [(if (or (:unread node) (contains? live nm)) node (mark-clear node #{nm})) (conj live nm)]
       [node live])))
+
+;; A node that takes what it reads as it is made: a :fn, or a loop or try the
+;; reference compiles as one.
+(defn- once-mark-closure [node caps live]
+  (let [used (once-cap-uses node caps)]
+    [(mark-clear node (remove live used)) (into live used)]))
 
 ;; Both branches start from what is live after the if; the test sees the union.
 (defn- once-mark-if [node caps live]
@@ -160,12 +170,13 @@
     [(ir/map-ir-children (fn [_] (nth kids' (swap! i inc))) node) l]))
 
 (defn- once-mark [node caps live]
-  (if (empty? caps)
-    [node live]
+  (cond
+    (empty? caps) [node live]
+    (:own-fn node) (once-mark-closure node caps live)
+    :else
     (case (:op node)
       :local (once-mark-local node caps live)
-      :fn (let [used (once-cap-uses node caps)]
-            [(mark-clear node (remove live used)) (into live used)])
+      :fn (once-mark-closure node caps live)
       :if (once-mark-if node caps live)
       (:let :loop) (once-mark-binding node caps live)
       :try (once-mark-try node caps live)
