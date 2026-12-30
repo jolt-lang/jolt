@@ -1499,6 +1499,48 @@
           (else #f)))
       (let ((r (ac-poll! port)))
         (and (not (eq? r ac-poll-empty)) (jolt-vector r port)))))
+;; The same for port K > 0 of an alts with :priority. The pass leaves nothing on
+;; a port it found empty, so an earlier port filled since must be looked at again
+;; before this one is taken from, or a value that came second wins. The look is
+;; made holding this port's mutex: whoever filled the earlier port and then this
+;; one let go of it after both, so the first fill is visible here. When an earlier
+;; port may be ready the answer is #f, and the registering pass decides: it keeps
+;; a claim on each port it has passed. The earlier ports' mutexes are not taken
+;; (never two channel mutexes at once), which is why the look only has to be right
+;; when it says no.
+(define (ac-alts-now/after ports k)
+  (let* ((port (pvec-nth-d ports k jolt-nil))
+         (put? (pvec? port))
+         (ch (if put? (pvec-nth-d port 0 jolt-nil) port))
+         (v (and put? (pvec-nth-d port 1 jolt-nil))))
+    (when put? (async-check-put! v))
+    (ac-locked ch
+      (and (ac-alts-maybe-ready? port)
+           (let loop ((j 0))
+             (or (fx=? j k)
+                 (and (not (ac-alts-maybe-ready? (pvec-nth-d ports j jolt-nil)))
+                      (loop (fx+ j 1)))))
+           (if put?
+               (case (ac-try-give!/locked ch v)
+                 ((ok) (jolt-vector #t ch))
+                 ((closed) (jolt-vector #f ch))
+                 (else #f))
+               (let ((r (ac-poll!/locked ch)))
+                 (and (not (eq? r ac-poll-empty)) (jolt-vector r ch))))))))
+;; #f only when an op on PORT could not complete now. It reads one field at a
+;; time, with or without the channel's mutex, so it may say #t for a port that
+;; is not ready (a taker already spoken for, a dead registration).
+(define (ac-alts-maybe-ready? port)
+  (if (pvec? port)
+      (let ((ch (pvec-nth-d port 0 jolt-nil)))
+        (or (async-chan-closed? ch)
+            (pair? (async-chan-alt-takers ch))
+            (fx>? (async-chan-takew ch) 0)
+            (and (or (async-chan-xrf ch) (not (eq? (async-chan-kind ch) 'unbuffered)))
+                 (ac-put-room?/locked ch))))
+      (or (pair? (async-chan-alt-putters port))
+          (not (ac-qempty? port))
+          (async-chan-closed? port))))
 ;; A thread's handler for alts with :default, kept between calls: such an alts
 ;; leaves no registration behind (it unregisters before it answers), so the
 ;; next one on the thread can reuse it rather than pay for a fresh handler's
@@ -1537,14 +1579,17 @@
   (let* ((intr? (ac-opt opts 0))
          (default? (ac-opt opts 1))
          (n (pvec-count ports))
-         (idx-of (ac-alts-order n priority?)))
+         (idx-of (ac-alts-order n priority?))
+         (ordered? (jolt-truthy? priority?)))
     ;; FAST PASS: one non-blocking attempt per op, no handler. Consumption here IS
     ;; the alts result, so consuming directly is correct on this pass only.
     (let fast-loop ((k 0))
       (cond
         ;; with :default, the one pass is the registering one, as upstream's
         ((and (fx<? k n) (not default?))
-         (or (ac-alts-now (pvec-nth-d ports (idx-of k) jolt-nil))
+         (or (if (and ordered? (fx>? k 0))
+                 (ac-alts-now/after ports k)
+                 (ac-alts-now (pvec-nth-d ports (idx-of k) jolt-nil)))
              (fast-loop (fx+ k 1))))
         (else
           ;; No fast hit — one shared handler across all ports. Per op, under the

@@ -40,7 +40,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/chez
-          key: chez-cross-v10.4.1-ta6le-tarm64le-pic-v2-${{ hashFiles('host/chez/chez-patches/*.patch') }}
+          key: chez-cross-v10.4.1-ta6le-tarm64le-pic-v3-${{ hashFiles('host/chez/chez-patches/*.patch') }}
 
       - name: Build Chez host + tarm64le boot files + cross kernel
         if: steps.cache-chez.outputs.cache-hit != 'true'

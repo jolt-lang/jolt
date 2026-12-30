@@ -191,7 +191,7 @@ CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaud
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext termopen dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
   inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
-  gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure collecthurry buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke attributioncheck noticecheck \
+  gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure collecthurry buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke chezpatches attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild gpu gpubuild
 TEST-GATES := submodules selfhost ci
@@ -2381,6 +2381,11 @@ makefilesmoke:
 # dev-g<sha>, which no :jolt/min-version floor can misread as a version.
 versionsmoke:
 	@bash test/version-smoke.sh
+
+# ci/apply-chez-patches.sh can be run again on a patched Chez tree, and
+# tools/cross-compile/make-pack.sh refuses one that is not patched (#2558).
+chezpatches:
+	@sh test/chez-patches-smoke.sh
 
 # No AI-assistant attribution in the commits this tree adds to origin/main: a
 # session-link trailer, a co-author line, a generated-with footer. Commit

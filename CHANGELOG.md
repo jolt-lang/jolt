@@ -63,6 +63,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `checkedNavigableSet`, `checkedMap`, `checkedSortedMap` and `checkedNavigableMap`.
   An element, key or value of the wrong class is refused with a ClassCastException
   before anything is written, through sub-views, iterators and map entries too.
+- **`java.util.concurrent.ConcurrentHashMap/newKeySet`**, with or without a capacity.
+  A key view of a `ConcurrentHashMap` also answers `getMap`, and one with a mapped
+  value takes `addAll`. An entry view takes `add` and `addAll`.
 - The rest of `java.util.Collections`: `addAll`, `binarySearch`, `copy`, `disjoint`,
   `fill`, `indexOfSubList`, `lastIndexOfSubList`, `replaceAll`, `rotate`, `shuffle`,
   `swap`, `singleton`, `singletonMap`, `asLifoQueue`, `newSequencedSetFromMap`, the empty
@@ -125,9 +128,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`retainAll` of nil on a view of a `ConcurrentHashMap` or `Properties` removed
+  everything.** It throws, as `containsAll`, `removeAll` and `addAll` of nil do now, and
+  as `contains`, `remove` and `contains?` of a nil key do.
 - A `StackOverflowError` thrown while a `try` was being unwound no longer hangs the
   program. Depending on when a collection came, the `try`'s rethrow could return to itself
   for ever.
+- **A collection could fault on a fiber that had parked** ("invalid memory
+  reference" from `jolt-stack-check!`), which ended the `go` block and left whatever
+  waited for it hanging. A loop that calls `Thread/sleep` in many `go` blocks hit it
+  within seconds.
+- `alts!!` and `alts!` with `:priority true` could take from a later port although an
+  earlier one was filled first, when both were filled while it was looking.
+  `core.async.flow` reads its channels that way.
 - **A namespace that waits on a channel while it loads can be required from a `go`
   block when it is in the compile cache.** The first run worked and later ones
   failed with "error reading from ...", since v0.8.36.
@@ -505,6 +518,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once at a terminal or a pipe, not when more input arrives.
 - `Files/probeContentType` finds `.mime.types` in the working directory when `user.home`
   is empty, as the JVM does.
+- **A record's or deftype's class can be nested in a quoted form.** A macro that
+  put one in a quoted list, vector, map or set failed to compile with
+  `emit-quoted: unsupported quoted form`, though `String` there worked. So
+  `(s/def ::r #(instance? R %))` with a record `R` failed to load, because
+  clojure.spec keeps each spec's form with its classes resolved.
 
 ## [0.8.37] - 2026-12-25
 
@@ -891,11 +909,6 @@ functions refuse more of what the JVM refuses.
   `eval` of a quoted list, vector, set, map or `java.util` collection, or of a
   constant collection literal, used stack for each element and threw
   `StackOverflowError` past about a million (#2433).
-- **A record's or deftype's class can be nested in a quoted form.** A macro that
-  put one in a quoted list, vector, map or set failed to compile with
-  `emit-quoted: unsupported quoted form`, though `String` there worked. So
-  `(s/def ::r #(instance? R %))` with a record `R` failed to load, because
-  clojure.spec keeps each spec's form with its classes resolved.
 - A collection literal of thousands of calls, `[(f) (f) ...]`, compiles in time
   close to linear in its length, where it was quadratic.
 - `(in-ns 'x)` in a `future` or an agent action throws `Can't set!: *ns* from

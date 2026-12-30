@@ -14,10 +14,10 @@
 # make-boot-file (see ChezScheme/BUILDING, "CROSS COMPILING SCHEME PROGRAMS").
 #
 # One-time prereqs, in a ChezScheme checkout (with submodules) at the version
-# jolt pins (v10.4.1):
+# jolt pins (v10.4.1), patched first with ci/apply-chez-patches.sh:
 #   ./configure -m=<host>  && make        # host compiler        (~5-8 min)
 #   make bootquick XM=<target>            # target boots + xpatch (~2 min)
-#   ./configure --cross --force -m=<target> CFLAGS="<target cc flags>" CC_FOR_BUILD=cc
+#   ./configure --cross --force -m=<target> CFLAGS+="<target cc flags>" CC_FOR_BUILD=cc
 #   make                                  # target libkernel.a    (~1 min)
 #
 # Defaults below are the macOS arm64 -> macOS x86_64 (tarm64osx -> ta6osx)

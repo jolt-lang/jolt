@@ -133,6 +133,36 @@
   (ok (format "3d. a memo whose segment was relinked is not trusted (~a)" m)
       (< m (* 1024 1024))))
 
+;; A parked fiber's stack ends in the one-shot continuation it left by. That one
+;; is used, and a collection copies it without its link, leaving whatever was in
+;; that memory, so a walk has to stop there. BODY runs on such a stack, with the
+;; answer going out by DONE. No collection comes in between: the link then still
+;; leads to the stack below, and following it shows every time.
+(define (on-parked-stack body)
+  (let ((parked #f))
+    (parameterize ((collect-request-handler void))
+      (call/cc
+        (lambda (done)
+          (call/1cc
+            (lambda (leave)
+              (call/1cc (lambda (k) (set! parked k) (leave #f)))
+              (done (body))))
+          (parked #f))))))
+(define (chain-end)
+  (let loop ((k (#%$current-stack-link)))
+    (cond ((eq? k #%$null-continuation) 'bottom)
+          ((fx<? (#%$continuation-stack-length k) 0) 'used)
+          (else (loop (#%$continuation-link k))))))
+(ok "3h. the stack of a parked fiber ends in a used continuation"
+    (eq? 'used (on-parked-stack chain-end)))
+(let ((below (depth-probe 200000))
+      (m (let deep ((n 200000))
+           (if (= n 0)
+               (begin (sa-stack-memo #f) (on-parked-stack sa-current-stack-bytes))
+               (let ((r (deep (- n 1)))) r)))))
+  (ok (format "3i. what is below it isn't counted (~a against ~a)" m below)
+      (and (integer? m) (< m (* 256 1024)) (> below (* 1024 1024)))))
+
 ;; A try's call/1cc reserves headroom, then loses it to a call/cc at depth: both
 ;; count for what they hold, not for the few bytes of frames in them.
 (define probe-k #f)                      ; k has to escape, or Chez drops the call/cc

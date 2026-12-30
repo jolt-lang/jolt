@@ -5,7 +5,11 @@
 # ta6nt boot files, libkernel.a and the xpatch that `make jolt-release
 # JOLT_CROSS_TARGET=ta6nt` retargets code generation with.
 #
-#   podman build --platform linux/amd64 -t jolt-wine tools/wine
+# Both are built from a tree with jolt's Chez patches. After those change, build
+# the image again.
+#
+#   podman build --platform linux/amd64 --build-context ci=ci \
+#     --build-context chez-patches=host/chez/chez-patches -t jolt-wine tools/wine
 #   tools/wine/run.sh <command>     # repo mounted at /work
 FROM docker.io/library/debian:trixie
 ENV DEBIAN_FRONTEND=noninteractive
@@ -19,6 +23,9 @@ RUN dpkg --add-architecture i386 && apt-get update && apt-get install -y --no-in
 ARG CHEZ_TAG=v10.4.1
 RUN git clone --depth 1 --branch $CHEZ_TAG --recurse-submodules --shallow-submodules \
       https://github.com/cisco/ChezScheme /opt/chez-src
+COPY --from=ci apply-chez-patches.sh /opt/jolt/ci/
+COPY --from=chez-patches . /opt/jolt/host/chez/chez-patches/
+RUN sh /opt/jolt/ci/apply-chez-patches.sh /opt/chez-src
 WORKDIR /opt/chez-src
 RUN ./configure --threads --disable-x11 -m=ta6le --installprefix=/usr/local && make -j"$(nproc)" && make install
 RUN make bootquick XM=ta6nt

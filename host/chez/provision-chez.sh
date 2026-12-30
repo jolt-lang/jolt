@@ -94,17 +94,13 @@ fi
 
 # Reuse an existing extract: configure and make are incremental, so a retry
 # after a failure resumes instead of building the bytecode bootstrap again.
-# Only an extract stamped with this patch set is reused. apply-chez-patches
-# tests each patch alone, and in a fully patched tree a patch whose lines a
-# later one edits reads as unapplied and fails to apply again (0009 once 0014
-# landed), so a resumed extract is never re-patched; any other is replaced.
-src_stamp=$src/jolt-patches-applied-$(patches_hash)
-if [ ! -f "$src/Makefile" ] || [ ! -f "$src_stamp" ]; then
+# Only an extract with exactly this patch set is reused; any other is replaced.
+apply=$here/../../ci/apply-chez-patches.sh
+if [ ! -f "$src/Makefile" ] || ! sh "$apply" --check "$src" 2>/dev/null; then
   rm -rf "$src"
   tar -C "$tmp" -xzf "$tar"
   # jolt's kernel patches, as every CI Chez build applies them
-  sh "$here/../../ci/apply-chez-patches.sh" "$src"
-  : > "$src_stamp"
+  sh "$apply" "$src"
 fi
 
 # The terminal under `jolt repl`'s line editor is Chez's expression editor, which
