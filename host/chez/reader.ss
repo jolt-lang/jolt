@@ -887,9 +887,11 @@
      ;; symbol-t-with-meta (values.ss): carries the khash over, since ns/name are
      ;; unchanged and only the metadata differs.
      (symbol-t-with-meta target (rdr-merge-meta (symbol-t-meta target) meta)))
-    ;; a var or an atom (#=, a tag's reader) is an IReference: its metadata is replaced
+    ;; a var or an atom (#=, a tag's reader) is an IReference: its metadata is
+    ;; replaced. That takes its monitor, so like the #= or the tag's reader that made
+    ;; it the call can park, and goes through the var as theirs do.
     ((or (var-cell? target) (jolt-builtin-ireference? target))
-     (jolt-reset-meta! target meta)
+     (jolt-invoke (var-deref "clojure.core" "reset-meta!") target meta)
      target)
     ;; Lists/vectors/maps/sets attach metadata to the value itself, as Clojure's
     ;; reader does. Reading DATA (read-string, edn) then preserves it. A list form
