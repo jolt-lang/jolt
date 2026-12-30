@@ -107,6 +107,15 @@
       (if (assoc proto entries)
           (map (lambda (p) (if (string=? (car p) proto) (cons proto fn) p)) entries)
           (append entries (list (cons proto fn)))))))
+;; TYPE-TAG has METHODS from PROTO no longer
+(define (tmi-drop! type-tag proto methods)
+  (let ((mi (hashtable-ref type-method-index type-tag #f)))
+    (when mi
+      (for-each
+        (lambda (m)
+          (let ((es (remp (lambda (p) (string=? (car p) proto)) (hashtable-ref mi m '()))))
+            (if (null? es) (hashtable-delete! mi m) (hashtable-set! mi m es))))
+        methods))))
 (define (tmi-entries type-tag method)
   (let ((mi (hashtable-ref type-method-index type-tag #f)))
     (if mi (hashtable-ref mi method '()) '())))
@@ -272,28 +281,9 @@
 ;; An impl as every dispatch path applies it, a procedure: extend takes any IFn (a
 ;; keyword, a map, a var, a multimethod), invoked as one. A nil one is no impl, and
 ;; the type's all the same: the call is refused, not sent on to a superclass's.
-;;
-;; The nil stub is callable so protocol dispatch reaches protocol-miss-throw, but
-;; it is marked in NIL-STUBS and object/interface method lookup ignores it: a
-;; variadic lambda would otherwise pass proc-accepts? for every arity and answer
-;; Object methods like toString with a protocol miss instead of Object's own.
-(define protocol-nil-stubs (box '()))
-(define (protocol-nil-stub? f)
-  (and (procedure? f)
-       (let loop ((ss (unbox protocol-nil-stubs)))
-         (cond ((null? ss) #f)
-               ((eq? f (car ss)) #t)
-               (else (loop (cdr ss)))))))
-(define (protocol-nil-procedure proto method)
-  (let ((stub (lambda (obj . args) (protocol-miss-throw proto method obj))))
-    (jolt-with-mutex rec-tbl-mu
-      (let ((new (cons stub (unbox protocol-nil-stubs))))
-        (when jolt-mt? (memory-order-release))
-        (set-box! protocol-nil-stubs new)))
-    stub))
 (define (protocol-impl-procedure proto method f)
   (cond ((procedure? f) f)
-        ((jolt-nil? f) (protocol-nil-procedure proto method))
+        ((jolt-nil? f) (lambda (obj . args) (protocol-miss-throw proto method obj)))
         (else (case-lambda
                 ((a) (jolt-invoke1 f a))
                 ((a b) (jolt-invoke2 f a b))
@@ -302,8 +292,11 @@
   (protocol-impl-hook proto method impl)
   (let ((fn (protocol-impl-procedure proto method impl)))
     (note-reduce-impl! type-tag proto fn)
-    (register-protocol-procedure type-tag proto method fn)))
-(define (register-protocol-procedure type-tag proto method fn)
+    (register-protocol-procedure type-tag proto method fn (not (jolt-nil? impl)))))
+;; IMPL? is #f when FN only refuses the call (a nil impl): it is no method of the type
+;; then, so a lookup by method name alone -- Object's toString of a type that extends a
+;; protocol with one -- does not see it.
+(define (register-protocol-procedure type-tag proto method fn impl?)
   ;; the epoch bump, the two check-then-creates and the impl write are ONE step:
   ;; split, two threads extending the same type each build their own inner table
   ;; and the second overwrite drops the first's impl entirely.
@@ -315,7 +308,9 @@
                    (let ((h (make-hashtable string-hash string=?))) (hashtable-set! ti proto h) h))))
       (hashtable-set! pi method fn)
       ;; the by-method index of the same impl, inside the same critical section
-      (tmi-add! type-tag proto method fn)))
+      (if impl?
+          (tmi-add! type-tag proto method fn)
+          (tmi-drop! type-tag proto (list method)))))
   ;; mirror onto the type's descriptor ptable (record types only — a host tag
   ;; like "String"/"Object" has no desc). A re-def invalidated the old desc's
   ;; ptable (set it to #f), and this call populates the new desc's ptable.
@@ -370,8 +365,7 @@
   (let ((ti (hashtable-ref type-registry type-tag #f)))
     (let loop ((es (tmi-entries type-tag method)))
       (cond ((null? es) #f)
-            ((and (not (protocol-nil-stub? (cdar es)))
-                  (proc-accepts? (cdar es) 1)
+            ((and (proc-accepts? (cdar es) 1)
                   (not (and ti (extend-impl-table? (hashtable-ref ti (caar es) #f)))))
              (cdar es))
             (else (loop (cdr es)))))))
@@ -379,18 +373,14 @@
 ;; the by-method index, first registration wins. This is the hot one (every
 ;; record collection op asks it), so it neither locks nor allocates.
 (define (find-method-any-protocol type-tag method)
-  (let loop ((entries (tmi-entries type-tag method)))
-    (cond ((not (pair? entries)) #f)
-          ((protocol-nil-stub? (cdar entries)) (loop (cdr entries)))
-          (else (cdar entries)))))
+  (let ((entries (tmi-entries type-tag method)))
+    (and (pair? entries) (cdar entries))))
 ;; A deftype can implement a method NAME at two arities from two interfaces (e.g.
 ;; data.priority-map's seq: Seqable.seq[this] and Sorted.seq[this ascending]),
 ;; registered under different protocols. Pick the impl whose procedure accepts
 ;; the call's arg count (this + args); fall back to any same-named impl.
 (define (proc-accepts? f n)
-  (and (procedure? f)
-       (not (protocol-nil-stub? f))
-       (bitwise-bit-set? (procedure-arity-mask f) n)))
+  (and (procedure? f) (bitwise-bit-set? (procedure-arity-mask f) n)))
 ;; #f when TYPE-TAG declares METHOD only at other arities: that is another method,
 ;; and the class the type extends answers this one, as on the JVM.
 (define (find-method-any-protocol-arity type-tag method nargs)
@@ -1069,16 +1059,7 @@
                                       (loop (cdr ks) acc))
                                      (else (loop (cdr ks) (cons (car ks) acc)))))))
                 (hashtable-delete! ti proto)
-                (let ((mi (hashtable-ref type-method-index tag #f)))
-                  (when mi
-                    (for-each
-                      (lambda (m)
-                        (let ((es (let loop ((es (hashtable-ref mi m '())) (acc '()))
-                                    (cond ((null? es) (reverse acc))
-                                          ((string=? (caar es) proto) (loop (cdr es) acc))
-                                          (else (loop (cdr es) (cons (car es) acc)))))))
-                          (if (null? es) (hashtable-delete! mi m) (hashtable-set! mi m es))))
-                      methods)))
+                (tmi-drop! tag proto methods)
                 (hashtable-delete! type-class-memo tag)
                 (set! dropped (cons (cons tag (cons pi methods)) dropped))))))
         (hashtable-keys type-registry)))

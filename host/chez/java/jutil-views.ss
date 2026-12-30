@@ -239,26 +239,18 @@
 ;; SortedMapView: here TAG, a wrapper of FROM's own behaviour under that class, over
 ;; the wrapped collection reversed (through its own reversed, for it may be another
 ;; wrapper), and FROM again when that is reversed.
-(define (jx-reversed-under tag locked?)
+(define (jx-reversed-under tag)
   (list (cons "reversed" (lambda (self)
-                           (let* ((st (vector-copy (jhost-state self)))
-                                  (rev (if locked?
-                                           (jolt-call-with-monitor
-                                            (jxw-lock self)
-                                            (lambda () (jx-call (jxw-inner self) "reversed" '())))
-                                           (jx-call (jxw-inner self) "reversed" '()))))
-                             (vector-set! st 0 rev)
+                           (let ((st (vector-copy (jhost-state self))))
+                             (vector-set! st 0 (jx-call (jxw-inner self) "reversed" '()))
                              (make-jhost tag st))))))
-(define (jx-sync-tag-name? t)
-  (and (>= (string-length t) 8)
-       (string=? (substring t 0 8) "jx-sync-")))
 (define (jx-register-reversed! from tag fqn iface)
   (let ((o (hashtable-ref jx-ops-tbl from #f)))
     (jx-class! tag fqn (list iface))
     (jx-register! tag (vector-ref o 0) (vector-ref o 2) (vector-ref o 1) (vector-ref o 3) (vector-ref o 4))
     (register-host-methods! tag (host-method-entries from))
-    (register-host-methods! tag (jx-reversed-under from (jx-sync-tag-name? tag)))
-    (register-host-methods! from (jx-reversed-under tag (jx-sync-tag-name? from)))))
+    (register-host-methods! tag (jx-reversed-under from))
+    (register-host-methods! from (jx-reversed-under tag))))
 
 ;; SortedMap has SequencedMap's defaults for its first and last entries, and so do the
 ;; wrappers that are no NavigableMap: a jdk.internal.util.NullableKeyValueHolder, a
@@ -845,7 +837,7 @@
 (define (jxv-has-key? v k) (and (not (jolt-nil? k)) (not (eq? (jxm-ref (jxv-map v) k) cd-absent))))
 (define (jxv-has-val? v x) (and (exists (lambda (y) (objects-equals? x y)) (jxv-vals v)) #t))
 (define (jxv-has-entry? v e)
-  (let ((kv (or (jolt-host-entry e) (and (jolt-map-entry? e) (cons (jolt-nth e 0) (jolt-nth e 1))))))
+  (let ((kv (map-entry-kv e)))
     (and kv (not (jolt-nil? (car kv)))
          (let ((x (jxm-ref (jxv-map v) (car kv)))) (and (not (eq? x cd-absent)) (objects-equals? x (cdr kv)))))))
 (jx-class! "jx-absmap-keyset" "java.util.AbstractMap$1" '("java.util.AbstractSet"))
@@ -864,8 +856,7 @@
 (define (jx-imm-set? x) (and (jhost? x) (member (jhost-tag x) '("jx-setn" "jx-set12")) #t))
 (define (jx-imm-map? x) (and (jhost? x) (member (jhost-tag x) '("jx-mapn" "jx-map1")) #t))
 (define (jx-entry-kv e)
-  (or (jolt-host-entry e)
-      (and (jolt-map-entry? e) (cons (jolt-nth e 0) (jolt-nth e 1)))
+  (or (map-entry-kv e)
       (throw-jvm 'ClassCastException (string-append "class " (jolt-class-label e) " cannot be cast to class java.util.Map$Entry"))))
 (define (jx-map-of args)
   (unless (even? (length args))

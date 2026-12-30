@@ -862,33 +862,17 @@
   (if (or (keyword? mform) (symbol-t? mform))
       (rdr-meta-map mform)
       (rdr-at s i j (lambda () (rdr-meta-map mform)))))
-;; Which targets carry metadata: symbols, jolt's collections/seqs, records
-;; (defrecords or IObj deftypes), reifies/proxies that implement IObj, fns and
-;; sorted collections (htables). Everything else -- numbers, strings,
-;; keywords, BigDecimal, Regex, Float, ... -- is refused with the reference's
-;; IllegalArgumentException instead of letting jolt-with-meta throw a cast.
+;; Whether a target takes metadata: MetaReader asks instanceof IMeta, so a var or an
+;; atom does. A BigDecimal and a regex are tagged forms here, not yet their values; any
+;; other tag's value is judged when its reader has made it (rdr-form->data).
 (define (rdr-meta-attachable? x)
   (cond
-    ((symbol-t? x) #t)
-    ((pvec? x) (not (jolt-map-entry? x)))
-    ;; a tagged literal form has not become its value yet; the built-in ones
-    ;; (BigDecimal, regex, instant, uuid) are not IMetas
     ((rdr-tagged-form? x)
      (let ((tag (jolt-get x rdr-kw-tag)))
-       (not (or (eq? tag (keyword #f "bigdec"))
-                (eq? tag (keyword #f "regex"))
-                (eq? tag (keyword #f "#inst"))
-                (eq? tag (keyword #f "#uuid"))))))
-    ((or (pmap? x) (pset? x) (cseq? x) (empty-list-t? x) (jolt-lazyseq? x)) #t)
-    ((jrec? x)
-     (or (jrec-record? x)
-         (let ((io (jrec-iobj/i x))) (and io (cdr io) #t))))
-    ((jreify? x)
-     (or (not (jreify-proxy? x))
-         (and (reify-method-ref x "withMeta") #t)))
-    ((procedure? x) #t)
-    ((htable? x) #t)
-    (else #f)))
+       (not (or (eq? tag (keyword #f "bigdec")) (eq? tag (keyword #f "regex"))))))
+    ((or (symbol-t? x) (cseq? x) (pmap? x) (pset? x) (empty-list-t? x)) #t)
+    ((pvec? x) (not (jolt-map-entry? x)))
+    (else (jolt-truthy? (instance-check "clojure.lang.IMeta" x)))))
 ;; ^meta target: the ^ at I, the validated metadata map, and the target read
 ;; through K.
 (define (rdr-meta-form s i pos meta target k)
@@ -903,6 +887,12 @@
      ;; symbol-t-with-meta (values.ss): carries the khash over, since ns/name are
      ;; unchanged and only the metadata differs.
      (symbol-t-with-meta target (rdr-merge-meta (symbol-t-meta target) meta)))
+    ;; a var or an atom (#=, a tag's reader) is an IReference: its metadata is
+    ;; replaced. That takes its monitor, so like the #= or the tag's reader that made
+    ;; it the call can park, and goes through the var as theirs do.
+    ((or (var-cell? target) (jolt-builtin-ireference? target))
+     (jolt-invoke (var-deref "clojure.core" "reset-meta!") target meta)
+     target)
     ;; Lists/vectors/maps/sets attach metadata to the value itself, as Clojure's
     ;; reader does. Reading DATA (read-string, edn) then preserves it. A list form
     ;; is code: ^Type (expr) is a compile-time hint on the FORM, read off the form
@@ -1186,7 +1176,7 @@
   (and (or (rdr-stamps-pos?) (and (rdr-numbering) (not (rdr-suppress-pos))))
        (let-values (((line col) (rdr-form-line-col s i))) (cons line col))))
 (define (rdr-caret-meta pos target meta)
-  (if (and pos (cseq? target) (pmap? meta))
+  (if (and pos (pmap? meta) (or (cseq? target) (empty-list-t? target) (jolt-lazyseq? target)))
       (jolt-assoc (jolt-assoc meta rdr-kw-line (jolt-get meta rdr-kw-line (car pos)))
                   rdr-kw-column (jolt-get meta rdr-kw-column (cdr pos)))
       meta))
@@ -1929,7 +1919,7 @@
        (rdr-wrap s (+ i 1) end (jolt-symbol #f "var")))
       ((char=? c #\^)                    ; #^meta — deprecated metadata syntax = ^meta
        (let ((start (fx- i 1))
-             (pos (rdr-caret-pos s (fx- i 1))))
+             (pos (rdr-caret-pos s i)))
          (let-values (((mform j) (rdr-read-form s (+ i 1) end)))
            (when (rdr-eof? mform) (rdr-missing-form s start j))
            (let ((meta (rdr-meta-read s start mform j)))
@@ -2157,8 +2147,7 @@
 ;; self-evaluating literals (NOT symbols/collections) — syntax-quote passes these
 ;; through unchanged, collapsed at read time.
 (define (rdr-self-eval-literal? x)
-  (or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x) (char? x)
-      (jbigdec? x) (jfloat? x) (jolt-regex? x)))
+  (or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x) (char? x)))
 
 (define (rdr-wrap s i end head)
   (let-values (((form j) (rdr-read-form s i end)))
@@ -2305,24 +2294,22 @@
           (let ((nm (keyword-t-name tag)))
             (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\#))))
      (jolt-tagged-literal (rdr-tag->symbol tag) inner))
+    ((eq? tag (keyword #f "regex")) (jolt-re-pattern inner))
+    ;; the M-literal form: construct the BigDecimal from its numeric text
+    ((eq? tag (keyword #f "bigdec")) (jolt-bigdec-from-string inner))
+    ;; *data-readers* comes first, for #inst and #uuid too
+    ((rdr-data-reader-fn tag) => (lambda (fn) (jolt-invoke fn inner)))
     ((eq? tag (keyword #f "#inst"))
      (when (string? inner) (rdr-validate-inst! inner))
      (jolt-inst-from-string inner))
     ((eq? tag (keyword #f "#uuid"))
      (jolt-uuid-from-string inner))
-    ((eq? tag (keyword #f "regex")) (jolt-re-pattern inner))
-    ;; the M-literal form: construct the BigDecimal from its numeric text
-    ((eq? tag (keyword #f "bigdec")) (jolt-bigdec-from-string inner))
-    (else (let ((fn (rdr-data-reader-fn tag)))
-            (if fn (jolt-invoke fn inner)
-                (let ((dfn (rdr-default-data-reader-fn)))
-                  (if dfn (jolt-invoke dfn (rdr-tag->symbol tag) inner)
-                      ;; no reader for the tag: a proper tagged-literal value, like
-                      ;; Clojure's *default-data-reader-fn* (tagged-literal), so
-                      ;; tagged-literal? / :tag / :form / printing all work — not the
-                      ;; internal reader form. clojure.edn reads raw forms via
-                      ;; __read-form-raw, so its :readers/:default path is unaffected.
-                      (jolt-tagged-literal (rdr-tag->symbol tag) inner))))))))
+    ((rdr-default-data-reader-fn) => (lambda (dfn) (jolt-invoke dfn (rdr-tag->symbol tag) inner)))
+    ;; no reader for the tag: a proper tagged-literal value, like Clojure's
+    ;; *default-data-reader-fn* (tagged-literal), so tagged-literal? / :tag / :form /
+    ;; printing all work — not the internal reader form. clojure.edn reads raw forms
+    ;; via __read-form-raw, so its :readers/:default path is unaffected.
+    (else (jolt-tagged-literal (rdr-tag->symbol tag) inner))))
 
 ;; --- syntax-quote lowering for the data path ---------------------------------
 ;; Expands `(syntax-quote FORM)` to the JVM-compatible seq/concat/list form at
@@ -2489,7 +2476,7 @@
 ;; What syntaxQuote passes through bare: keywords, numbers, characters and
 ;; strings. nil, true and false are quoted, as LispReader quotes them.
 (define (rdr-sq-literal? x)
-  (or (number? x) (string? x) (keyword? x) (char? x)))
+  (or (jolt-number? x) (string? x) (keyword? x) (char? x)))
 
 ;; data path: resolve against the current ns, via the shared resolver.
 (define (rdr-sq-symbol sym gsmap)
@@ -2499,8 +2486,9 @@
 ;; template, exactly as the compile path's hc-sq-lower does (see there for why a
 ;; position or an ~unquote gets none): `(^:once fn* []) keeps the ^:once, as on
 ;; the JVM.
-(define (rdr-sq-lower form gsmap)
-  (let* ((out (rdr-sq-lower-bare form gsmap))
+(define (rdr-sq-lower form0 gsmap)
+  (let* ((form (if (rdr-tagged-form? form0) (rdr-form->data form0) form0))   ; 1.5M, #tag: its value
+         (out (rdr-sq-lower-bare form gsmap))
          (m (if (and (or (symbol-t? form) (cseq? form) (pvec? form) (pmap? form))
                      (not (rdr-sq-head-is? form "unquote")))
                 (jolt-meta form) jolt-nil))
@@ -2668,10 +2656,16 @@
 (define (rdr-form->data x)
   (let ((v (rdr-form->data* x)) (m (if (rdr-meta-carrier? x) (jolt-meta x) jolt-nil)))
     (cond ((jolt-nil? m) v)
-          ((rdr-meta-attachable? v) (jolt-with-meta v (rdr-form->data m)))
-          (else
-           (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                            "Metadata can only be applied to IMetas"))))))
+          ((rdr-tagged-form? x) (rdr-meta-onto v (rdr-form->data m)))
+          ((not (rdr-meta-attachable? v)) (rdr-not-imeta-throw))
+          (else (jolt-with-meta v (rdr-form->data m))))))
+;; ^M #tag form: M goes on V, what the tag's reader made, over any of V's own
+(define (rdr-meta-onto v m)
+  (if (rdr-meta-attachable? v) (rdr-attach-meta v m) (rdr-not-imeta-throw)))
+(def-var! "clojure.core" "__meta-onto" rdr-meta-onto)
+(define (rdr-not-imeta-throw)
+  (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
+                                   "Metadata can only be applied to IMetas")))
 
 ;; --- the two host seams -----------------------------------------------------
 ;; a top-level read: a stray close delimiter is unmatched (read-seq consumes the
@@ -3165,6 +3159,10 @@
 (def-var! "clojure.core" "__numbering-advance!" jolt-numbering-advance!)
 (def-var! "clojure.core" "__parse-next-numbered" jolt-parse-next-numbered)
 (def-var! "clojure.core" "__read-eof" jolt-read-eof)
+;; Did the read of S from I through K stop at a token's end, on a \r it looked at?
+(def-var! "clojure.core" "__read-ahead-cr?"
+  (lambda (s i k)
+    (and (fx<? k (string-length s)) (char=? (string-ref s k) #\return) (rdr-token-end? s i k))))
 ;; Text as a java.io.LineNumberReader hands it over, each \r and \r\n a \n: the
 ;; string itself when it has no \r.
 (define (fold-line-endings s)

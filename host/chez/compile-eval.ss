@@ -1167,7 +1167,7 @@
 ;; eval each in the current ns, returning the last value (nil for blank input).
 ;; Reads RAW forms (like loading a file) so reader literals — #inst/#uuid/#"regex"
 ;; and user #tag readers — stay as forms the analyzer compiles, rather than being
-;; built into opaque values the way read-string does. `data-readers-active` and
+;; built into opaque values the way read-string does. `ldr-data-readers?` and
 ;; `ldr-apply-readers` come from the loader, present in the CLI runtime; guard the
 ;; read so load-string still works in a bootstrap/build context without it.
 ;; Establishes default thread bindings for JVM-compiler vars so vendored code
@@ -1377,7 +1377,7 @@
         ;; a diagnostic's snippet in it reads this text, not the file on disk
         (noted (when (and (pair? source) (string? (car source)))
              (jolt-eval-source-text-set! (car source) s)))
-        (drl (guard (_ (#t #f)) data-readers-active)))
+        (drl (guard (_ (#t #f)) (ldr-data-readers?))))
     ;; Resolved once the vars exist (a bootstrap context may run this first),
     ;; the way ldr-with-file-vars resolves the loader's; until then no frame.
     (unless ls-file-cells

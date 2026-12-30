@@ -5836,12 +5836,11 @@
 ;; program says the same, so a set value counts.
 (define (nio-mime-files)
   (let ((home (sys-get-property "user.home")))
-    (append (if (and (string? home) (> (string-length home) 0))
-                (list (string-append home "/.mime.types"))
-                '())
-            (case (sa-os-family)
-              ((macos windows) '())
-              (else '("/etc/mime.types"))))))
+    ;; Path.of("", ".mime.types") is in the working directory
+    (cons (if (and (string? home) (fx>? (string-length home) 0)) (string-append home "/.mime.types") ".mime.types")
+          (case (sa-os-family)
+            ((macos windows) '())
+            (else '("/etc/mime.types"))))))
 
 ;; AbstractFileTypeDetector.parse: type/subtype, lower-cased, each an RFC 2045
 ;; token; anything else is no answer at all (it does not fall through).

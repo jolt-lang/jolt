@@ -244,12 +244,6 @@
                                    param "\" is null")))
         ((jolt-truthy? (instance-check sym x)) x)
         (else (throw-no-ctor fqn))))
-(define (ctor-collection? x)
-  (or (pvec? x) (cseq? x) (jolt-lazyseq? x) (pset? x) (al-family? x)
-      (let ((k (jutil-coll-kind x)))
-        (if k
-            (not (eq? k 'map))
-            (jolt-truthy? (instance-check ctor-collection-sym x))))))
 (define (ctor-collection-elems fqn x first)
   (unless (ctor-collection? x) (ctor-arg-check fqn x ctor-collection-sym "c" first))
   (seq->list (jolt-seq x)))
@@ -1577,6 +1571,7 @@
                   ((not (hashtable-contains? (hm-tbl self) k)) jolt-nil)
                   (else (hashtable-delete! (hm-tbl self) k) (hm-drop-key! self k) jolt-nil)))))
         (cons "merge" (lambda (self k v f)
+          (check-merge-args! v f)
           (let* ((old (hashtable-ref (hm-tbl self) k jolt-nil))
                  (v (if (jolt-nil? old) v (hm-apply-checked self f "apply" old v))))
             (cond ((not (jolt-nil? v)) (hm-note-key! self k) (hashtable-set! (hm-tbl self) k v) v)
@@ -2610,7 +2605,6 @@
 (define (sr-s self)
   (or (vector-ref (jhost-state self) 0)
       (throw-jvm 'java.io.IOException "Stream closed")))
-(define (sr-ensure-open! self) (sr-s self) self)
 (define (sr-pos self) (vector-ref (jhost-state self) 1))
 (define (sr-pos! self p) (vector-set! (jhost-state self) 1 p))
 (register-host-methods! "string-reader"
@@ -2685,7 +2679,8 @@
 ;; The counters split the way clojure.lang.LineNumberingPushbackReader's do. LINE
 ;; (0-based, as java.io.LineNumberReader keeps it) is counted BELOW the pushback,
 ;; so a character read twice through an unread counts once; skip-lf? marks the
-;; \n of a \r\n, already counted; line-pending? is JDK 21's end-of-input rule —
+;; \n of a \r\n, already counted, and is 'line when readLine took that line, whose \n
+;; a bulk read then passes over too; line-pending? is JDK 21's end-of-input rule —
 ;; the stream ending after anything but a line terminator ends one more line,
 ;; once. COLUMN (1-based) and at-line-start? are the pushback reader's own, moved
 ;; by every read including one out of the pushback: a newline or the end of input
@@ -2712,7 +2707,7 @@
 ;; a StringReader of its own in slot 0, and leaves the program's at the end.
 (define (pbr-unbuffered? st) (and (fx>? (vector-length st) 12) (eq? (vector-ref st 12) #t)))
 (define (pbr-buffer! st)
-  (let* ((sr (vector-ref st 0)) (_ (sr-ensure-open! sr)) (s (sr-s sr)) (own (host-new "StringReader" s)))
+  (let* ((sr (vector-ref st 0)) (s (sr-s sr)) (own (host-new "StringReader" s)))
     (sr-pos! own (sr-pos sr))
     (sr-pos! sr (string-length s))
     (vector-set! st 0 own)
@@ -2798,8 +2793,9 @@
          (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
     (cond
       ((and (vector-ref st 5) (eqv? n 10))     ; the \n of a \r\n pair, already counted
-       (vector-set! st 5 #f)
-       (if raw? c (pbr-next st #f)))
+       (let ((line? (eq? (vector-ref st 5) 'line)))
+         (vector-set! st 5 #f)
+         (if (and raw? (not line?)) c (pbr-next st raw?))))
       (else
        (vector-set! st 5 (eqv? n 13))
        (cond
@@ -2952,6 +2948,10 @@
         ;; are both honored rather than re-implemented.
         (cons "readLine"
           (lambda (self)
+            ;; a line that was not empty: LineNumberReader.readLine read the end of it
+            (define (line-done!)
+              (let ((st (jhost-state self)))
+                (when (vector-ref st 5) (vector-set! st 5 'line))))
             (let loop ((acc '()))
               (let* ((u (read-unit self))
                      (n (and (number? u) (jnum->exact u))))
@@ -2959,6 +2959,7 @@
                   ((or (jolt-nil? u) (and n (< n 0)))
                    (if (null? acc) jolt-nil (list->string (reverse acc))))
                   ((eqv? n 10)
+                   (when (pair? acc) (line-done!))
                    (list->string (reverse (if (and (pair? acc) (char=? (car acc) #\return))
                                               (cdr acc) acc))))
                   (else (loop (cons (integer->char n) acc))))))))))

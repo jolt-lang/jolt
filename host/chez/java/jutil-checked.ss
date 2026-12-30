@@ -4,11 +4,10 @@
 ;; A checked view reads through to the collection it wraps, as an unmodifiable one
 ;; does (jutil-views.ss, whose registry and helpers these use), and puts every
 ;; element it is given through Class.isInstance first: a ClassCastException, with
-;; the collection untouched. nil passes, as null does, except Map.merge's nil
-;; value, which NPEs as on the JDK. Every checked insertion point is checked,
-;; including Map.merge's key, value and remapped result (JDK-8254024); what is
-;; already in the backing collection or written to it directly is unchecked
-;; here.
+;; the collection untouched. nil passes, as null does. What the JDK leaves
+;; unchecked is unchecked here: what is already in the backing collection, a
+;; write made to it directly, and the key and value Map.merge is given, though not
+;; what its function returns (JDK 21; a later one checks all three).
 ;;
 ;; Only the methods the JDK's classes define are here. The rest are the interface
 ;; defaults (coll-defaults.ss), which reach the view through these -- addFirst
@@ -171,9 +170,7 @@
                        (lambda (k) (let ((v (jolt-fi-call f "apply" k))) (jxk-pair! self k v) v)))))
       (cons "merge"
             (lambda (self k v f)
-              (cd-non-nil! v)
-              (cd-non-nil! f)
-              (jxk-pair! self k v)
+              (check-merge-args! v f)
               (jxk-fwd self "merge" k v
                        (lambda (a b) (jxk-value (jxk-vtype self) (jolt-fi-call f "apply" a b)))))))))
 ;; SortedMap's own and SequencedMap's defaults; an entry a default hands out is a
@@ -237,7 +234,7 @@
 ;; new ones. State #(entry-set value-type).
 (define (jxk-entryset-elems s) (jxk-entries (jxw-elems s) (jxk-type s)))
 (define (jxk-entry-arg? x)
-  (or (jolt-map-entry? x) (jutil-entry? x) (jutil-entry-instance? x)))
+  (or (jolt-map-entry? x) (jolt-host-entry? x)))
 (jx-class! "jx-checked-entryset" "java.util.Collections$CheckedMap$CheckedEntrySet" '("java.util.Set"))
 (jx-register! "jx-checked-entryset" 'entries jxk-entryset-elems jxw-count jxw-contains #f)
 (register-host-methods! "jx-checked-entryset"

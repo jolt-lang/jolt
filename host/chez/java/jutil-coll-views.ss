@@ -257,10 +257,8 @@
                            (hm-keys-ordered-map (hmv-map v) (lambda (k) (hashtable-ref t k jolt-nil))))))
     (else (lambda (v) (let* ((m (hmv-map v)) (g (hmn-track! m)))
                         (hm-keys-ordered-map m (lambda (k) (hm-node* m k g))))))))
-(define (hmv-entry-kv e)
-  (or (jolt-host-entry e) (and (jolt-map-entry? e) (cons (jolt-nth e 0) (jolt-nth e 1)))))
 (define (hmv-has-entry? m e)
-  (let ((kv (hmv-entry-kv e)))
+  (let ((kv (map-entry-kv e)))
     (and kv (hashtable-contains? (hm-tbl m) (car kv)) (hm-veq? m (cdr kv) (hmv-ref m (car kv))) #t)))
 (define (hmv-remove-key! m k) (jx-call m "remove" (list k)))
 ;; HashMap$HashIterator: the key order is the walk, slot 4 the modCount it
@@ -344,7 +342,7 @@
       (jx-class! (t "-entryset") (string-append owner "$EntrySet") '("java.util.AbstractSet"))
       (register-host-methods! (t "-entryset")
         (hmv-common 'entry (t "-entry-itr") hmv-has-entry?
-                    (lambda (m e) (if (hmv-has-entry? m e) (begin (hmv-remove-key! m (car (hmv-entry-kv e))) #t) #f))))
+                    (lambda (m e) (if (hmv-has-entry? m e) (begin (hmv-remove-key! m (car (map-entry-kv e))) #t) #f))))
       (jx-register! (t "-entryset") 'entries (hmv-elems 'entry) (lambda (v) (hashtable-size (hm-tbl (hmv-map v))))
                     (lambda (v e) (hmv-has-entry? (hmv-map v) e)) #f)
       ;; a view's modCount is its map's
@@ -541,7 +539,7 @@
                                         (cond ((null? kvs) #f)
                                               ((and (objects-equals? v (cdar kvs)) (jx-call m "remove" (list (caar kvs) (cdar kvs)))) #t)
                                               (else (loop (cdr kvs)))))))
-(define wv-entry-remove (lambda (m e) (let ((kv (hmv-entry-kv e)))
+(define wv-entry-remove (lambda (m e) (let ((kv (map-entry-kv e)))
                                         (and kv (not (jolt-nil? (car kv))) (jx-call m "remove" (list (car kv) (cdr kv))) #t))))
 (for-each
   (lambda (r)
@@ -598,7 +596,7 @@
   (lambda (r)
     (let ((ctor (let ((tag (cadr r)))
                   (case-lambda ((k v) (make-jhost tag (vector k v)))
-                               ((e) (let ((kv (hmv-entry-kv e)))
+                               ((e) (let ((kv (map-entry-kv e)))
                                       (unless kv (throw-jvm 'ClassCastException "not a Map.Entry"))
                                       (make-jhost tag (vector (car kv) (cdr kv)))))))))
       (register-class-ctor! (string-append "java.util." (car r)) ctor)

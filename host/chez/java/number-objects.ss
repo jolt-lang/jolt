@@ -49,17 +49,11 @@
 (define (number-proxy-of? x class) (and (record? x) (number-proxy? x) (reify-isa? x class)))
 (define (number-proxy-big-integer? x) (number-proxy-of? x "java.math.BigInteger"))
 (define (number-proxy-big-decimal? x) (number-proxy-of? x "java.math.BigDecimal"))
-;; bigdec.ss loads before this file and installs its coercion through this hook.
-(set! jolt-bigdec-proxy-value
-      (lambda (x)
-        (cond ((number-proxy-big-decimal? x) x)
-              ((number-proxy-big-integer? x) (make-jbigdec (reify-delegate x) 0))
-              (else #f))))
 (define (number-proxy-exact x other)
-  (cond ((number-proxy-big-integer? x) (reify-delegate x))
-        ((jbigdec? other)
-         (and (number-proxy-big-decimal? x) (reify-delegate x)))
+  (cond ((jbigdec? other)
+         (and (or (number-proxy-big-integer? x) (number-proxy-big-decimal? x)) (reify-delegate x)))
         ((not (and (number? other) (exact? other) (not (fixnum? other)))) #f)
+        ((number-proxy-big-integer? x) (reify-delegate x))
         ((and (not (integer? other)) (number-proxy-big-decimal? x)) (jolt-rationalize (reify-delegate x)))
         (else #f)))
 ;; the number X does arithmetic as, beside OTHER; X itself when it is no such object
@@ -67,7 +61,6 @@
   (cond ((atomic-number? x) (atomic-number-value x))
         ((not (number-proxy? x)) x)
         ((jolt-floating? other) (number-proxy-double x))
-        ((number-proxy-big-integer? x) (reify-delegate x))
         ((number-proxy-exact x other))
         (else (number-proxy-long x))))
 
@@ -82,6 +75,9 @@
   (lambda (prev)
     (lambda (x)
       (cond ((atomic-number? x) (atomic-number-value x))
+            ;; (bigint x) and the casts ask instanceof BigInteger, BigDecimal first
+            ((number-proxy-big-integer? x) (reify-delegate x))
+            ((number-proxy-big-decimal? x) (prev (reify-delegate x)))
             ((number-proxy? x) (double-value->integer (number-proxy-double x)))
             (else (prev x))))))
 (register-num-arm! 'double-slow
@@ -98,11 +94,14 @@
             (else (number-proxy-call x "intValue" jolt-unchecked-int))))))
 
 ;; = and compare between two Numbers. = is by value and category, one of these being
-;; a long whatever it meets; against anything else it is the object's own equals.
+;; an integer whatever it meets, so its longValue or, beside a BigInt, a BigInteger's
+;; own value; against anything else it is the object's own equals.
+(define (number-object-integer x other)
+  (number-object-operand x (if (and (number? other) (exact? other) (integer? other)) other 0)))
 (define (number-object-pair? a b)
   (and (or (number-object? a) (number-object? b)) (jolt-number? a) (jolt-number? b)))
 (register-eq-arm! number-object-pair?
-  (lambda (a b) (or (eq? a b) (jolt=2 (number-object-operand a 0) (number-object-operand b 0)))))
+  (lambda (a b) (or (eq? a b) (jolt=2 (number-object-integer a b) (number-object-integer b a)))))
 (register-compare-arm! number-object-pair?
   (lambda (a b) (jolt-compare (number-object-operand a b) (number-object-operand b a))))
 ;; hash is Object.hashCode's, or a proxy's own, so a hash map finds an atomic it holds

@@ -1791,12 +1791,6 @@
 ;; jreify? is defined: hasheq.ss loads first and may not name a record op.
 (define (reify-declared-hash x)
   (or (reify-method-ref x "hasheq") (reify-method-ref x "hashCode")))
-(set! hasheq-reify-disagrees?
-      (lambda (x)
-        (and (jreify? x)
-             (or (reify-method-ref x "equals")
-                 (reify-method-ref x "hashCode"))
-             #t)))
 (register-hash-arm! (lambda (x) (and (jreify? x) (reify-declared-hash x) #t))
                     (lambda (x) (call-declared-hash (reify-declared-hash x) x)))
 ;; = on a reify or proxy follows Util.equiv(Object, Object): nil on the left is
@@ -2022,17 +2016,15 @@
   (let ((layout (if (vector? shape) shape (reify-shape-layout shape))))
     ;; every instance from a site runs the same method code, so the first one
     ;; tells protocol-impl-hook (protocols.ss) and the rest pay one slot read.
-    ;; Double-checked under reify-shape-mu: the hook and reduce flag are
-    ;; published before layout[3] is set, with a release barrier, so a racing
-    ;; thread seeing the flag also sees their effects.
+    ;; Unlocked: two threads racing here tell it the same names twice. The flag
+    ;; goes up last: raised first, a racing thread could reduce an instance before
+    ;; its type was noted.
     (unless (vector-ref layout 3)
-      (jolt-with-mutex reify-shape-mu
-        (unless (vector-ref layout 3)
-          (for-each (lambda (m fn)
-                      (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) (vector-ref layout 1)))
-                    (vector-ref layout 4) fns)
-          (memory-order-release)
-          (vector-set! layout 3 #t))))
+      (for-each (lambda (m fn)
+                  (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) (vector-ref layout 1)))
+                (vector-ref layout 4) fns)
+      (memory-order-release)
+      (vector-set! layout 3 #t))
     (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil #f #f)))
 
 ;; Closed-method reify site: methods are compiled once at load time (reading
@@ -2051,21 +2043,19 @@
     clayout))
 
 (define (reify-note-impls! layout)
-  (unless (vector-ref layout 3)
-    (jolt-with-mutex reify-shape-mu
-      (unless (vector-ref layout 3)
-        (let ((fns (cdr (vector-ref layout 5)))
-              (protos (vector-ref layout 1)))
-          (let loop ((ns (vector-ref layout 4)) (i 0))
-            (unless (null? ns)
-              (let ((m (car ns)) (fn (vector-ref fns i)))
-                (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) protos))
-              (loop (cdr ns) (fx+ i 1)))))
-        (memory-order-release)
-        (vector-set! layout 3 #t)))))
+  (let ((fns (cdr (vector-ref layout 5)))
+        (protos (vector-ref layout 1)))
+    (let loop ((ns (vector-ref layout 4)) (i 0))
+      (unless (null? ns)
+        (let ((m (car ns)) (fn (vector-ref fns i)))
+          (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) protos))
+        (loop (cdr ns) (fx+ i 1)))))
+  ;; last, as in make-reified-at
+  (memory-order-release)
+  (vector-set! layout 3 #t))
 
 (define (make-reified-closed layout env)
-  (reify-note-impls! layout)
+  (unless (vector-ref layout 3) (reify-note-impls! layout))
   (make-jreify (vector-ref layout 5) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil layout env))
 
 (define (reify-vtable-set! layout pm-key f)

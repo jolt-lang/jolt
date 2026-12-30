@@ -264,6 +264,7 @@
                             (cond ((not (jolt-nil? v)) (emap-put! self k v) v)
                                   (else (emap-remove! self k) jolt-nil)))))
         (cons "merge" (lambda (self k v f)
+                        (check-merge-args! v f)
                         (let* ((old (emap-get self k))
                                (nv (if (jolt-nil? old) v (jolt-fi-call f "apply" old v))))
                           (if (jolt-nil? nv)
@@ -316,8 +317,7 @@
 ;; The three views: live over the map, removal writes through, add is refused as
 ;; on the JDK. State: the map.
 (define (emap-view-entry-in? m e)
-  (let ((kv (or (jutil-entry-kv e)
-                (and (jolt-map-entry? e) (cons (jolt-nth e 0) (jolt-nth e 1))))))
+  (let ((kv (map-entry-kv e)))
     (and kv
          (let ((v (emap-ref m (car kv)))) (and (not (eq? v emap-absent)) (objects-equals? v (cdr kv)))))))
 ;; ITEM projects a slot (index . value) to what the view's iterator hands out

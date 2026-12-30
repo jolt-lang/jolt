@@ -45,7 +45,7 @@
         (else (record-method-dispatch self name (if (null? args) jolt-nil (list->cseq args))))))
 (define (apm-entries self) (seq->list (jolt-seq (apm-call self "seq"))))
 (define (apm-entry-kv e)
-  (or (hmv-entry-kv e)
+  (or (map-entry-kv e)
       (throw-jvm 'ClassCastException
                  (string-append "class " (jolt-class-label e) " cannot be cast to class java.util.Map$Entry"))))
 (define (apm-as-map self)

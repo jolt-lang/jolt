@@ -554,6 +554,7 @@
                               ((v-contains? self k) (v-remove! self k) jolt-nil)
                               (else jolt-nil)))))
     (cons "merge" (lambda (self k val f)
+                    (check-merge-args! val f)
                     (let* ((old (v-get self k))
                            (nv (if (jolt-nil? old) val (v-apply-checked self f "apply" old val))))
                       (if (jolt-nil? nv)
@@ -788,8 +789,7 @@
 
 ;; ---- values() and entrySet() ------------------------------------------------------------
 (define (tm-entry-in? v e)
-  (let ((kv (or (jutil-entry-kv e)
-                (and (jolt-map-entry? e) (cons (e-key e) (e-val e))))))
+  (let ((kv (map-entry-kv e)))
     (and kv
          (let ((x (v-ref v (car kv)))) (and (not (eq? x tm-absent)) (jolt=2 x (cdr kv)))))))
 (define treemap-values-methods

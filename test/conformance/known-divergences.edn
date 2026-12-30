@@ -166,6 +166,27 @@
            :jvm "[false :index]"
            :jolt "[false false]"}
    :note "Verified against Clojure 1.12.6 on JDK 27."}
+  ;; A persistent map's entrySet is a set built from its entries (apersistent-map.ss),
+  ;; so it is asked by hash; APersistentMap's own looks the key up in the map.
+  {:category :host-model
+   :behavior ".contains of a persistent map's entrySet with a Map.Entry of the program's own"
+   :jvm "true when the map has the entry"
+   :jolt "false: the entry has an identity hash"
+   :check {:expr "(.contains ^java.util.Set (.entrySet ^java.util.Map {\"a\" \"b\"}) (reify java.util.Map$Entry (getKey [_] \"a\") (getValue [_] \"b\")))"
+           :jvm "true"
+           :jolt "false"}
+   :note "The entry sets of java.util's maps answer as the JVM's."}
+  ;; Two fields of one name whose hints differ make a class the JVM loads, as the
+  ;; fields' descriptors differ. Its method bodies see the last of them; jolt binds
+  ;; a name to the first field that has it.
+  {:category :host-model
+   :behavior "a deftype with two fields of one name and different primitive hints"
+   :jvm "a method body reads the last field of that name"
+   :jolt "a method body reads the first"
+   :check {:expr "(load-string \"(do (defprotocol KdDp (kd-dp [x])) (deftype KdDup [^long a ^double a] KdDp (kd-dp [_] a)) (kd-dp (->KdDup 1 2.5)))\")"
+           :jvm "2.5"
+           :jolt "1"}
+   :note "Verified against Clojure 1.12.7 on JDK 27."}
   ;; Redefining a deftype replaces the TYPE, not just the name (jolt-nx2x). On the
   ;; JVM each deftype form is a fresh class: code compiled against the first keeps
   ;; constructing it, and its instances keep its methods. jolt keys a type's
