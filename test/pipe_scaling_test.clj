@@ -4,14 +4,14 @@
 ;; every write re-copied it ((append chunks (list chunk))), so piping N chunks
 ;; cost O(N^2) cons work plus N^2 GC pressure — all under the pipe mutex, which
 ;; is the buffer every ring.util.io/piped-input-stream response body flows
-;; through. The fix keeps a front/rear list pair (the standard amortized-O(1)
-;; queue) and a running byte count so .available is O(1) too.
+;; through. The buffer is a ring that doubles, with a running count so .available
+;; is O(1) too.
 ;;
 ;; Like read_scaling_test.clj this asserts the SHAPE in one run: quadrupling the
 ;; chunk count must not quadruple the per-chunk cost. Both arms are measured
 ;; best-of-3 in this process and only their ratio is judged — linear lands near
 ;; 4, the old quadratic near 16, and nothing here is an absolute time. The
-;; write-then-drain order is deterministic (the pipe queue is unbounded), so no
+;; write-then-drain order is deterministic (a byte pipe is unbounded), so no
 ;; second thread is involved. Behavior — byte order through the queue, available,
 ;; end-of-stream — is pinned in test/chez/unit.edn suite "piped-streams"; this
 ;; file is only about cost.

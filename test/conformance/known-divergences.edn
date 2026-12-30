@@ -1639,14 +1639,24 @@
    :check :prose
    :why "needs a thread blocked in a channel op with an interrupt landing mid-wait"
    :note "Pinned by the \"interrupt / blocking channels\" rows in test/chez/unit.edn. The mechanism is ac-intr-wait! in host/chez/java/async.ss. The parking ops (<!, >!, alts!) are not interruptible on either runtime; on jolt's default :thread go backend a go body IS its thread, so an interrupt of that thread leaves the flag set where the go body reads it afterwards (the JVM resumes a parked go on a pool thread with its own flag)."}
-  ;; The piped streams are the one blocking read left outside the interruptible set.
+  ;; Pipes (host/chez/java/io-streams.ss). The character pair is bounded, as the
+  ;; JVM's is; the byte pair is not.
   {:category :concurrency-model
-   :behavior "(.interrupt t) while t is blocked in (.read a-PipedInputStream)"
-   :jvm "the read throws java.io.InterruptedIOException"
-   :jolt "the read blocks until the writer writes or closes; the flag is set and readable afterwards"
-   :check :prose
-   :why "needs a thread blocked in a PipedInputStream read with an interrupt landing during it"
-   :note "PipedInputStream signals interruption with an IOException subclass rather than InterruptedException, so it is a different contract from the ops jolt-cv-wait-interruptibly covers. Bound the read with a timeout or close the write end to release a reader."}
+   :behavior "(.write a-PipedOutputStream (byte-array 2000)) with nobody reading"
+   :jvm "waits: the pipe holds 1024 bytes, or the size its PipedInputStream was made with"
+   :jolt "returns: a byte pipe grows, and its size is checked and otherwise unused"
+   :check {:expr "(let [o (java.io.PipedOutputStream.) i (java.io.PipedInputStream. o) p (promise)] (.start (doto (Thread. (fn [] (deliver p (try (.write o (byte-array 2000)) :written (catch java.io.IOException e :refused))))) (.setDaemon true))) (let [r (deref p 1500 :waiting)] (.close i) r))"
+           :jvm ":waiting"
+           :jolt ":written"}
+   :note "A program that runs on the JVM runs here, holding more in memory when its reader is slow. PipedReader and PipedWriter wait as the JVM's do."}
+  {:category :concurrency-model
+   :behavior "(.close a-PipedReader) or a PipedInputStream while a thread is blocked reading it"
+   :jvm "the read goes on waiting until the writer closes or its thread ends"
+   :jolt "the read throws IOException \"Pipe closed\""
+   :check {:expr "(let [w (java.io.PipedWriter.) r (java.io.PipedReader. w) p (promise)] (.start (doto (Thread. (fn [] (deliver p (try (.read r) (catch java.io.IOException e (ex-message e)))))) (.setDaemon true))) (Thread/sleep 200) (.close r) (deref p 1500 :waiting))"
+           :jvm ":waiting"
+           :jolt "\"Pipe closed\""}
+   :note "The read that starts after the close throws on both."}
   ;; Object.wait / .notify / .notifyAll exist on every object now (jolt#1011) and are
   ;; interruptible like the rest of this family, with the monitor reacquired before
   ;; the throw. The corpus rows are "locking / wait-notify" in test/chez/corpus.edn

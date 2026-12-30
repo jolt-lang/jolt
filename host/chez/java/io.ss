@@ -3101,10 +3101,13 @@
 (define (pushback-over-user-reader? r)
   (and (jhost? r) (pushback-reader-tag? (jhost-tag r))
        (let loop ((w (vector-ref (jhost-state r) 0)))
-         ;; a BufferedReader is as interactive as the reader it wraps
+         ;; a BufferedReader is as interactive as the reader it wraps; a
+         ;; PipedReader blocks for more input until its writer closes, so
+         ;; draining it to EOF to parse one form would deadlock an open pipe
          (cond ((not (jhost? w)) #t)
+               ((string=? (jhost-tag w) "piped-reader") #t)
                ((string=? (jhost-tag w) "reader-adapter") (loop (reader-adapter-inner w)))
-               ((string=? (jhost-tag w) "pushback-reader") (loop (vector-ref (jhost-state w) 0)))
+               ((pushback-reader-tag? (jhost-tag w)) (loop (vector-ref (jhost-state w) 0)))
                (else #f)))))
 ;; Reader W with CODES to be read before the rest of it: what W has from an earlier put
 ;; back goes after them. A pushback reader of the program's own is wrapped as any other.
@@ -4117,10 +4120,6 @@
         n
         (throw-jvm 'IllegalArgumentException jolt-nil))))
 ;; A handle's thread is alive while it runs: it is the caller, the boot thread
-;; (whose end is the process's), or a thread jolt started that has not finished.
-(define (thread-handle-alive? id)
-  (or (eqv? id (get-thread-id)) (eqv? id jolt-boot-thread-id) (jolt-started-thread? id)))
-;; A running thread is alive while it runs: it is the caller, the boot thread
 ;; (whose end is the process's), or a thread jolt started that has not finished.
 (define (thread-handle-alive? id)
   (or (eqv? id (get-thread-id)) (eqv? id jolt-boot-thread-id) (jolt-started-thread? id)))
