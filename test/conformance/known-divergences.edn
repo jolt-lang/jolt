@@ -92,6 +92,16 @@
    :check {:expr "(let [n (atom 0) s (map (fn [x] (swap! n inc) (if (= x 3) (throw (ex-info \"x\" {})) x)) (list 0 1 2 3 4)) go (fn [] (try (vec (doall s)) (catch Exception _ :threw)))] [(go) (go) @n])"
            :jvm "[:threw [0 1 2] 4]"
            :jolt "[:threw :threw 5]"}}
+  ;; locking's body is a thunk here (a fiber may park in it), which takes its
+  ;; captures as it is made. The reference compiles the body in place, so one that
+  ;; throws has let go only of what it had read.
+  {:category :host-model
+   :behavior "a lazy-seq read again after a throw inside a locking form in it"
+   :jvm "locals the locking body had not read yet keep their values"
+   :jolt "every local the locking body reads is nil"
+   :check {:expr "(do (def lkrerun-n (atom 0)) (defn lkrerun-b [x] (if (= 1 (swap! lkrerun-n inc)) (throw (ex-info \"x\" {})) x)) (let [a (identity :a) s (lazy-seq (locking lkrerun-b [(lkrerun-b 1) a]))] [(try (vec s) (catch Exception _ :threw)) (vec s)]))"
+           :jvm "[:threw [1 :a]]"
+           :jolt "[:threw [1 nil]]"}}
   ;; A namespace-qualified constructor head. Compiler.macroexpand1 desugars
   ;; (Name. …) from the symbol's NAME alone, so (other.ns/Name. 1) becomes
   ;; (new Name 1) and the namespace is dropped. jolt reads that head as the

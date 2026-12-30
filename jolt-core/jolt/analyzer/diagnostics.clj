@@ -5,7 +5,8 @@
   unresolved-symbol report, and the wrapper that turns any throw out of analysis
   into a positioned diagnostic. No analysis of its own — jolt.analyzer and its
   helper namespaces raise through it."
-  (:require [jolt.host :refer [form-position form-sym-name form-sym-ns compile-ns resolvable-names]]))
+  (:require [jolt.host :refer [form-position form-sym? form-sym-name form-sym-ns form-macro?
+                               compile-ns resolvable-names]]))
 
 ;; The innermost list form currently being analyzed that carries reader position
 ;; metadata — what a diagnostic raised anywhere below it should name. Without it
@@ -341,3 +342,35 @@
                            (str (if-let [ns (form-sym-ns form)] (str ns "/") "") (form-sym-name form)))
                          " is not public")
                     {:jolt.error/symbol (str (:ns r) "/" (:name r))})))
+
+;; A macro referenced in VALUE position — a bare reference or an argument, never
+;; the head of a call (a macro head macroexpands in analyze-list before this is
+;; reached) — is a real compile error on the JVM: "Can't take value of a macro:
+;; #'ns/name". A plain throw, so it surfaces as the program's own error.
+;; #'foo and (var foo) of a macro are handled in
+;; the analyzer (form-var-value? and the var special form) and never reach here.
+(defn deny-macro-value [ctx form r]
+  (when (form-macro? ctx form)
+    (analysis-error :analyze/invalid-macro-value
+           (str "Can't take value of a macro: #'" (:ns r) "/" (:name r)))))
+
+;; The shape of a (def name docstring? value?) form, checked.
+(defn check-def-form [items]
+  ;; The reference's arity rule: a docstring may sit between name and value, so
+  ;; four elements are allowed only when the third is a string.
+  (let [n (count items)]
+    (when (< n 2)
+      (analysis-error :analyze/invalid-def "Too few arguments to def"))
+    (when (or (> n 4) (and (= n 4) (not (string? (nth items 2)))))
+      (analysis-error :analyze/invalid-def "Too many arguments to def")))
+  ;; ^{:map} metadata reads as (def (with-meta name m) v): the metadata is a
+  ;; runtime expression, which a def's name can't be.
+  (when-not (form-sym? (nth items 1))
+    ;; :arg 1 — the name is the second element of the def form. A keyword or a
+    ;; number carries no reader metadata, so its position cannot come from the
+    ;; form itself; the reporter recovers it by scanning the source, and this
+    ;; says which element to scan to.
+    (analysis-error :analyze/invalid-def
+                    "First argument to def must be a Symbol"
+                    {:jolt.error/arg 1
+                     :jolt.error/note "the name must be a symbol"})))

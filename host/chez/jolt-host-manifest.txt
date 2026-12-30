@@ -397,6 +397,7 @@ tz-tzif-offset-seconds
 unchecked-math?
 unmark-loaded!
 update-vals
+value-table
 var-dynamic?
 var-linked?
 var-of

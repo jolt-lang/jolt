@@ -47,7 +47,8 @@
             [jolt.analyzer.diagnostics :refer [*positioned-form-box* *expansion-box*
                                                *macro-run-box* analysis-error
                                                resolve-error as-analysis-diagnostic
-                                               current-form-position deny-private]]
+                                               current-form-position deny-private
+                                               deny-macro-value check-def-form]]
             [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
@@ -225,7 +226,9 @@
       (zero? n) (const nil)
       (= 1 n) (first v)
       :else (do-node (subvec v 0 (dec n)) (peek v)))))
-;; The fn a try or loop is wrapped in when its context asks for one.
+;; The fn a try or loop is wrapped in when its context asks for one. The node of
+;; one is marked :own-fn (own-fn), for the back end's release of ^:once captures.
+(defn- own-fn [node wrapped?] (if wrapped? (assoc node :own-fn true) node))
 (defn- wrapper-env [ctx form env]
   (assoc env :objx (objx-in ctx env [:fn nil (form-position form)]) :here :return
              :cx :expression))
@@ -577,7 +580,8 @@
           (update acc :body conj c)))))
 
 (defn- analyze-try [ctx form items env]
-  (let [env (if (wraps? (or (:here env) :expression) :try) (wrapper-env ctx form env) env)
+  (let [wrapped? (wraps? (or (:here env) :expression) :try)
+        env (if wrapped? (wrapper-env ctx form env) env)
         parts (reduce add-try-clause
                       {:body [] :catches [] :finally nil :finally? false}
                       (rest items))
@@ -603,7 +607,7 @@
         ;; finally is not a tail position in the first place and reports as such.
         benv (assoc env :recur-blocked :try)
         tenv (assoc env :recur-blocked :non-tail)
-        n {:op :try :body (analyze-body ctx (:body parts) benv :return)}
+        n (own-fn {:op :try :body (analyze-body ctx (:body parts) benv :return)} wrapped?)
         n (if (seq (:catches parts))
             (let [evar-name (gen-name "catch")
                   raw-name (gen-name "catch-raw")
@@ -686,27 +690,6 @@
         (assoc node :meta-expr (def-meta-expr ctx new-meta env))
         node))
     (if pos (assoc node :pos pos) node)))
-
-;; The shape of a (def name docstring? value?) form, checked.
-(defn- check-def-form [items]
-  ;; The reference's arity rule: a docstring may sit between name and value, so
-  ;; four elements are allowed only when the third is a string.
-  (let [n (count items)]
-    (when (< n 2)
-      (analysis-error :analyze/invalid-def "Too few arguments to def"))
-    (when (or (> n 4) (and (= n 4) (not (string? (nth items 2)))))
-      (analysis-error :analyze/invalid-def "Too many arguments to def")))
-  ;; ^{:map} metadata reads as (def (with-meta name m) v): the metadata is a
-  ;; runtime expression, which a def's name can't be.
-  (when-not (form-sym? (nth items 1))
-    ;; :arg 1 — the name is the second element of the def form. A keyword or a
-    ;; number carries no reader metadata, so its position cannot come from the
-    ;; form itself; the reporter recovers it by scanning the source, and this
-    ;; says which element to scan to.
-    (analysis-error :analyze/invalid-def
-                    "First argument to def must be a Symbol"
-                    {:jolt.error/arg 1
-                     :jolt.error/note "the name must be a symbol"})))
 
 ;; [init node-meta] for a def whose name is hinted TAG. A ^double/^long hint on a
 ;; defn's name applies to all arities of its fn, where no class is around the defn:
@@ -894,8 +877,8 @@
         ;; (a form the loader runs on its own, a top-level do unrolled, has no
         ;; enclosing form: its own context then)
         here (if (and (map? hm) (get hm :jolt/up-context)) (or (:up-here env) (:here env)) (:here env))
-        env (if (and (wraps? (or here :expression) :loop) (not (same-objx? items)))
-              (wrapper-env ctx form env) env)
+        wrapped? (and (wraps? (or here :expression) :loop) (not (same-objx? items)))
+        env (if wrapped? (wrapper-env ctx form env) env)
         bvec (binding-vector items)
         rname (gen-name "loop")
         [pairs env*] (analyze-bindings ctx bvec env)
@@ -908,7 +891,7 @@
         ;; against THIS loop may only sit in tail position of its body.
         body-node (loop-body ctx (mapv first pairs) body-env #(analyze-body ctx (drop 2 items) % :return))]
     (check-recur-tails! body-node)
-    {:op :loop :bindings pairs :body body-node}))
+    (own-fn {:op :loop :bindings pairs :body body-node} wrapped?)))
 
 (defn- analyze-recur [ctx form items env]
   (count-recur!)
@@ -1228,17 +1211,6 @@
               :args (mapv #(analyze ctx % env) (drop 2 items))}]
     (if cls (stamp-prim-ret ctx (assoc node :target-class cls) env) node)))
 
-;; A macro referenced in VALUE position — a bare reference or an argument, never
-;; the head of a call (a macro head macroexpands in analyze-list before this is
-;; reached) — is a real compile error on the JVM: "Can't take value of a macro:
-;; #'ns/name". A plain throw, so it surfaces as the program's own error.
-;; #'foo and (var foo) of a macro are handled in
-;; `analyze` (form-var-value?) and analyze-special ("var") and never reach here.
-(defn- deny-macro-value [ctx form r]
-  (when (form-macro? ctx form)
-    (analysis-error :analyze/invalid-macro-value
-           (str "Can't take value of a macro: #'" (:ns r) "/" (:name r)))))
-
 ;; instance? is a macro on jolt (so it can quote a bare class name — the class
 ;; model has no evaluable Class for every name), but the JVM has it as a plain fn,
 ;; so a value-position reference — (partial instance? SomeClass), (map (partial
@@ -1371,7 +1343,9 @@
     (cond
       (and (nil? ns) (local? env nm))
         (let [h (get (:hints env) nm)
-              n (if h (assoc (local nm) :hint h) (local nm))]
+              n (if h (assoc (local nm) :hint h) (local nm))
+              ;; :unread, for the back end's release of ^:once captures
+              n (if (= :statement (:cx env)) (assoc n :unread true) n)]
           (if-let [k (get (:dcasts env) nm)] (assoc n :dcast k) n))
       ns (analyze-qualified-symbol ctx form nm ns env)
       :else (analyze-global-symbol ctx form nm env))))

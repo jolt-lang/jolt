@@ -11,6 +11,8 @@
 
 (def ^:private npd u/nanos-per-day)
 (def ^:private nps u/nanos-per-sec)
+(def ^:private check-epoch-day (e/value-checker "EPOCH_DAY"))
+(def ^:private check-nano-of-day (e/value-checker "NANO_OF_DAY"))
 
 ;; --- shared date/time helpers ------------------------------------------------
 (defn ld-dow [ed] (inc (u/floor-mod (+ ed 3) 7)))
@@ -191,7 +193,7 @@
 
 (statics! ["LocalDate" "java.time.LocalDate"]
   {"of"         ld-of-checked
-   "ofEpochDay" (fn [n] (local-date (e/check-value "EPOCH_DAY" (u/->long n))))
+   "ofEpochDay" (fn [n] (local-date (check-epoch-day (u/->long n))))
    "ofYearDay"  (fn [y doy] (ld-of-year-day (u/->long y) (u/->long doy)))
    "parse"      (fn [s & _] (local-date (parse-iso-date (str s))))
    "from"       (fn [x] (cond (ld? x) x
@@ -276,7 +278,7 @@
   {"of"           (fn ([h m] (local-time (nod-of-checked h m 0 0)))
                       ([h m s] (local-time (nod-of-checked h m s 0)))
                       ([h m s nano] (local-time (nod-of-checked h m s nano))))
-   "ofNanoOfDay"  (fn [n] (local-time (e/check-value "NANO_OF_DAY" (u/->long n))))
+   "ofNanoOfDay"  (fn [n] (local-time (check-nano-of-day (u/->long n))))
    "ofSecondOfDay" (fn [n] (local-time (* (e/check-value "SECOND_OF_DAY" (u/->long n)) nps)))
    "parse"        (fn [s & _] (local-time (parse-iso-time (str s))))
    "from"         (fn [x] (cond (lt? x) x
@@ -381,7 +383,7 @@
    "ofEpochSecond" (fn [secs nano off]
                      (let [nano (e/check-value "NANO_OF_SECOND" (u/->long nano))
                            es (+ (u/->long secs) (offset-seconds off))]
-                       (local-dt (e/check-value "EPOCH_DAY" (u/floor-div es 86400))
+                       (local-dt (check-epoch-day (u/floor-div es 86400))
                                  (+ (* (u/floor-mod es 86400) nps) nano))))
    ;; the JDK's LocalDate.from then LocalTime.from, the first miss as the cause
    "from"    (fn [x] (cond (ldt? x) x

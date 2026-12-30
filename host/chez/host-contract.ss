@@ -118,7 +118,8 @@
 ;; re-evaluates through the jolt-class-for interner, the same value the class
 ;; symbol itself compiles to.
 (define (hc-class-value? x) (jclass? x))
-(define (hc-class-value-name x) (jclass-name x))
+;; a deftype's class token (deftype-ctor-tag) answers too
+(define (hc-class-value-name x) (if (jclass? x) (jclass-name x) (deftype-ctor-tag x)))
 
 ;; A compile-time read of a dynamic var the host owns: its cell is found once,
 ;; on the first read, and each read after is the one compiled code does on a
