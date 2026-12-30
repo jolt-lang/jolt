@@ -97,6 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `alts!!` and `alts!` with `:priority true` could take from a later port although an
+  earlier one was filled first, when both were filled while it was looking.
+  `core.async.flow` reads its channels that way. An `alts!!` with `:priority` that finds
+  only a later port ready is slower for it, 1.2 against 0.5 microseconds on an M1 Pro.
 - **A namespace that waits on a channel while it loads can be required from a `go`
   block when it is in the compile cache.** The first run worked and later ones
   failed with "error reading from ...", since v0.8.36.
