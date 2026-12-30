@@ -2382,9 +2382,16 @@
 ;; Call it directly when its code object identifies the top handler. Never
 ;; look past a host handler, and use raise as usual if the code is unknown.
 (define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
-(define (jolt-guard-handler k old-w)
-  (lambda (c) (sa-unwind-to! old-w) (k (make-jolt-caught c))))
-(define jolt-guard-code (sa-procedure-code (jolt-guard-handler void '())))
+;; The handler stack is put back here and not only by the winder's exit: an error
+;; thrown at a collection (the stack limit's) can land after the unwind took the
+;; winder off and before its exit ran, and the rethrow would find this handler
+;; again, for ever.
+(define (jolt-guard-handler k old-w old-hs)
+  (lambda (c)
+    (sa-unwind-to! old-w)
+    (sa-handler-stack-set! old-hs)
+    (k (make-jolt-caught c))))
+(define jolt-guard-code (sa-procedure-code (jolt-guard-handler void '() '())))
 (define (jolt-raise-thrown v)
   (if (jolt-nil? v)
       ;; athrow of null raises the NullPointerException it is
@@ -4328,7 +4335,7 @@
 (define (jolt-guard-enter! k)
   (let* ((old-hs (sa-handler-stack))
          (old-w (sa-winders))
-         (new-hs (cons (jolt-guard-handler k old-w) old-hs))
+         (new-hs (cons (jolt-guard-handler k old-w old-hs) old-hs))
          (lv (virtual-register 7)))
     (set-virtual-register! 7 (fx+ lv 1))
     (sa-handler-stack-set! new-hs)

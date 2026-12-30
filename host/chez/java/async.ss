@@ -33,6 +33,12 @@
 (define (jolt-async-buffer n)          (make-async-buffer n 'fixed))
 (define (jolt-async-dropping-buffer n) (make-async-buffer n 'dropping))
 (define (jolt-async-sliding-buffer n)  (make-async-buffer n 'sliding))
+;; the simple class name upstream's buffer of KIND has, #f for no buffer
+(define (ac-buffer-type kind)
+  (case kind
+    ((fixed) "FixedBuffer") ((dropping) "DroppingBuffer")
+    ((sliding) "SlidingBuffer") ((promise) "PromiseBuffer")
+    (else #f)))
 (define (jolt-async-unblocking-buffer? b)
   (if (and (async-buffer? b) (memq (async-buffer-kind b) '(dropping sliding promise))) #t #f))
 
@@ -465,6 +471,13 @@
 (define (ac-length-upto es n)
   (let loop ((es es) (k 0))
     (if (or (null? es) (fx>=? k n)) k (loop (cdr es) (fx+ k 1)))))
+;; The puts (PUTS?) or takes pending on CH, dead registrations left out. mu held.
+(define (ac-pending-count ch puts?)
+  (if puts?
+      (fx+ (ac-blocked-puts ch)
+           (length (filter (lambda (hp) (ac-reg-live? (car hp))) (async-chan-alt-putters ch))))
+      (fx+ (ac-blocked-takes ch)
+           (length (filter ac-reg-live? (async-chan-alt-takers ch))))))
 ;; #t when one more pending put (PUTS?) or take would pass the limit
 (define (ac-pending-full? ch puts?)
   (let ((room (fx- ac-max-pending (if puts? (ac-blocked-puts ch) (ac-blocked-takes ch))))
@@ -1678,6 +1691,25 @@
       (jolt-invoke (var-deref "clojure.core.async.impl.protocols" "close!") ch))))
 (cca-def! "__chan-close!" jolt-async-close!)
 (cca-def! "__chan-closed?" (lambda (ch) (async-chan-closed? ch)))
+;; What datafy reports (impl/protocols.clj), read together under the channel's
+;; mutex: [puts takes closed? buffer-type count capacity], buffer-type nil for an
+;; unbuffered channel.
+(cca-def! "__chan-state"
+  (lambda (ch)
+    (ac-locked ch
+      (let ((type (ac-buffer-type (async-chan-kind ch))))
+        (jolt-vector (ac-pending-count ch #t) (ac-pending-count ch #f)
+                     (and (async-chan-closed? ch) #t)
+                     (if type (jolt-symbol #f type) jolt-nil)
+                     ;; closing an undelivered promise buffer delivers nil to it
+                     (if (and (eq? (async-chan-kind ch) 'promise) (async-chan-closed? ch))
+                         1
+                         (ac-qlen ch))
+                     (async-chan-cap ch))))))
+(cca-def! "__buffer-state"
+  (lambda (b)
+    (jolt-vector (jolt-symbol #f (ac-buffer-type (async-buffer-kind b)))
+                 (jolt-count b) (async-buffer-n b))))
 (cca-def! "<!" jolt-async-take)   (cca-def! "<!!" jolt-async-take!!)
 (cca-def! ">!" jolt-async-give)   (cca-def! ">!!" jolt-async-give!!)
 (cca-def! "timeout" jolt-async-timeout)
@@ -1753,6 +1785,12 @@
 (register-str-render! async-chan?
   (lambda (x) (string-append "clojure.core.async.impl.channels.ManyToManyChannel@"
                              (jolt-identity-hex x))))
+;; A buffer names itself the same way.
+(define (ac-buffer-class b)
+  (string-append "clojure.core.async.impl.buffers." (ac-buffer-type (async-buffer-kind b))))
+(register-class-arm! async-buffer? ac-buffer-class)
+(register-str-render! async-buffer?
+  (lambda (b) (string-append (ac-buffer-class b) "@" (jolt-identity-hex b))))
 
 ;; Protocol dispatch on a channel (impl.protocols ReadPort/WritePort/Channel are
 ;; extended to ManyToManyChannel) reads value-host-tags, whose generic chain only

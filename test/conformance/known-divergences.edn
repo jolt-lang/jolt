@@ -1618,6 +1618,13 @@
    :check :prose
    :why "the JVM answer loses a value, and the jolt answer depends on a timeout firing"
    :note "Probed on core.async 1.9.865. Pinned by the \"core.async / rendezvous\" rows in test/chez/unit.edn; the pairing is alt-claim-pair! in host/chez/java/async.ss."}
+  {:category :concurrency-model
+   :behavior "(let [c (chan) d (chan 1)] (>!! d 1) (alts!! [c d]) (datafy c)), and the counts of any alts! that finished on another port"
+   :jvm "when c was tried first, the finished op's handler stays in c's queue, and in :take-count or :put-count, until c's next cleanup"
+   :jolt "only ops still waiting are counted"
+   :check :prose
+   :why "when the reference cleans up depends on how many ops the channel has seen since; the count is meant to say who is waiting"
+   :note "ac-pending-count in host/chez/java/async.ss; the live counts are pinned by test/chez/datafy-async-test.clj."}
   ;; The blocking channel ops: <!!, >!! and alts!! throw InterruptedException and
   ;; clear the flag, as on the JVM, and a flag already set makes an op that would
   ;; wait throw at once while one that can complete completes. What differs is what

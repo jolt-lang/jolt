@@ -72,6 +72,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fibers. A write waits while the pipe holds its size (1024 characters unless given)
   and a read while it is empty. `slurp`, `spit`, `io/reader`, `io/writer`, `io/copy`,
   `read` through a `PushbackReader` and `*out*` take them.
+- **`datafy` of a core.async channel or buffer**, as core.async 1.9 has it: a channel
+  answers its pending puts and takes, whether it is closed, and its buffer's type,
+  count and capacity. It returned the channel. `ping` and `datafy` of a
+  `clojure.core.async.flow` graph so show how full each channel is. Code that took a
+  channel out of a datafied flow now finds it under `:clojure.datafy/obj` in the map's
+  metadata. A buffer's `class` is the reference's too, such as
+  `clojure.core.async.impl.buffers.FixedBuffer`.
 
 ### Changed
 
@@ -108,6 +115,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `StackOverflowError` thrown while a `try` was being unwound no longer hangs the
+  program. Depending on when a collection came, the `try`'s rethrow could return to itself
+  for ever.
 - **A namespace that waits on a channel while it loads can be required from a `go`
   block when it is in the compile cache.** The first run worked and later ones
   failed with "error reading from ...", since v0.8.36.

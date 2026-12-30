@@ -1562,47 +1562,52 @@
 ;; one read(cbuf,off,len) on a Reader -> the count, or -1
 (define (user-read-chars! self buf off len)
   (jnum->exact (record-method-dispatch self "read" (list->cseq (list buf (->num off) (->num len))))))
+;; Reader's own methods, over read(cbuf,off,len). Named for the shims that inherit
+;; one: a row that names it survives a shake, a lookup in Reader's table does not.
+(define (reader-skip! self n)
+  (reader-skip-check! n)
+  (let ((wanted (jnum->exact n))
+        (scratch (na-char-array 1024)))
+    (let loop ((done 0))
+      (if (fx>=? done wanted) (->num done)
+          (let ((got (user-read-chars! self scratch 0 (min 1024 (fx- wanted done)))))
+            (if (< got 0) (->num done) (loop (fx+ done got))))))))
+(define (reader-transfer-to! self out)
+  (when (jolt-nil? out) (throw-jvm 'NullPointerException "out"))
+  (let ((block (na-char-array 1024)))
+    (let loop ((total 0))
+      (let ((n (user-read-chars! self block 0 1024)))
+        (if (< n 0) (->num total)
+            (begin
+              (record-method-dispatch out "write" (list->cseq (list block (->num 0) (->num n))))
+              (loop (fx+ total n))))))))
+(define (reader-no-mark? self) #f)
+(define (reader-no-mark! self . _) (io-throw "mark() not supported"))
+(define (reader-no-reset! self) (io-throw "reset() not supported"))
 (register-abstract-methods! "java.io.Reader"
   (list
    (cons "read" (abstract-stub "read"))
    (cons "close" (abstract-stub "close"))
-   (cons "skip"
-         (lambda (self n)
-           (reader-skip-check! n)
-           (let ((wanted (jnum->exact n))
-                 (scratch (na-char-array 1024)))
-             (let loop ((done 0))
-               (if (fx>=? done wanted) (->num done)
-                   (let ((got (user-read-chars! self scratch 0 (min 1024 (fx- wanted done)))))
-                     (if (< got 0) (->num done) (loop (fx+ done got)))))))))
-   (cons "transferTo"
-         (lambda (self out)
-           (when (jolt-nil? out) (throw-jvm 'NullPointerException "out"))
-           (let ((block (na-char-array 1024)))
-             (let loop ((total 0))
-               (let ((n (user-read-chars! self block 0 1024)))
-                 (if (< n 0) (->num total)
-                     (begin
-                       (record-method-dispatch out "write" (list->cseq (list block (->num 0) (->num n))))
-                       (loop (fx+ total n)))))))))
+   (cons "skip" reader-skip!)
+   (cons "transferTo" reader-transfer-to!)
    (cons "ready" (lambda (self) #f))
-   (cons "markSupported" (lambda (self) #f))
-   (cons "mark" (lambda (self . _) (io-throw "mark() not supported")))
-   (cons "reset" (lambda (self) (io-throw "reset() not supported")))))
+   (cons "markSupported" reader-no-mark?)
+   (cons "mark" reader-no-mark!)
+   (cons "reset" reader-no-reset!)))
+;; append(csq) is write(String); append(csq,start,end) the subsequence's;
+;; append(char) is write(int)
+(define (writer-append! self x . rest)
+  (record-method-dispatch self "write"
+    (jolt-list (if (and (char? x) (null? rest))
+                   (->num (char->integer x))
+                   (append-text x rest))))
+  self)
 (register-abstract-methods! "java.io.Writer"
   (list
    (cons "write" (abstract-stub "write"))
    (cons "flush" (abstract-stub "flush"))
    (cons "close" (abstract-stub "close"))
-   ;; append(csq) is write(String); append(csq,start,end) the subsequence's;
-   ;; append(char) is write(int)
-   (cons "append"
-         (lambda (self x . rest)
-           (record-method-dispatch self "write"
-             (jolt-list (if (and (char? x) (null? rest))
-                            (->num (char->integer x))
-                            (append-text x rest))))
-           self))))
+   (cons "append" writer-append!)))
 
 ;; --- char output (Writer) ---------------------------------------------------
 (define (char-writer-port self) (vector-ref (jhost-state self) 0))
@@ -5420,30 +5425,28 @@
         (if (fx=? n 0)
             (get-output-string out)
             (begin (put-string out s 0 n) (loop)))))))
-;; skip, transferTo, mark, reset and markSupported are java.io.Reader's own, and
-;; append java.io.Writer's.
-(define (inherited-members class names)
-  (let ((h (hashtable-ref abstract-methods-tbl class #f)))
-    (map (lambda (n) (cons n (hashtable-ref h n #f))) names)))
 ;; java.io.Reader.transferTo is every Reader's
-(for-each (lambda (tag) (register-host-methods! tag (inherited-members "java.io.Reader" '("transferTo"))))
+(for-each (lambda (tag) (register-host-methods! tag (list (cons "transferTo" reader-transfer-to!))))
           '("char-reader" "string-reader" "reader-adapter" "pushback-reader"
             "line-numbering-pushback-reader"))
 (register-host-methods! "piped-reader"
-  (append
-   (inherited-members "java.io.Reader" '("skip" "transferTo" "mark" "reset" "markSupported"))
-   (list
-    (cons "read" (with-charbuffer-read
-                  (lambda (self . rest)
-                    (if (null? rest)
-                        (piped-reader-read-char self)
-                        (piped-reader-read-into self rest)))))
-    (cons "ready" (lambda (self)
-                    (piped-reader-check! self)
-                    (fx>? (pipe-available (char-pipe self)) 0)))
-    (cons "close" (lambda (self) (pipe-close-read! (char-pipe self)) jolt-nil))
-    (cons "connect" (lambda (self w) (pipe-in-connect! char-pipe-pair self w)))
-    (cons "toString" host-object-tostring))))
+  (list
+   (cons "skip" reader-skip!)
+   (cons "transferTo" reader-transfer-to!)
+   (cons "markSupported" reader-no-mark?)
+   (cons "mark" reader-no-mark!)
+   (cons "reset" reader-no-reset!)
+   (cons "read" (with-charbuffer-read
+                 (lambda (self . rest)
+                   (if (null? rest)
+                       (piped-reader-read-char self)
+                       (piped-reader-read-into self rest)))))
+   (cons "ready" (lambda (self)
+                   (piped-reader-check! self)
+                   (fx>? (pipe-available (char-pipe self)) 0)))
+   (cons "close" (lambda (self) (pipe-close-read! (char-pipe self)) jolt-nil))
+   (cons "connect" (lambda (self w) (pipe-in-connect! char-pipe-pair self w)))
+   (cons "toString" host-object-tostring)))
 
 ;; A half refused by the pipe must not be left waiting for its partner, so the pipe
 ;; is asked before sink-text takes one.
@@ -5461,16 +5464,15 @@
         (pipe-write! p s 0 (string-length s)))))
   jolt-nil)
 (register-host-methods! "piped-writer"
-  (append
-   (inherited-members "java.io.Writer" '("append"))
-   (list
-    (cons "write" piped-writer-write!)
-    ;; nothing is held back, so there is nothing to flush
-    (cons "flush" (lambda (self)
-                    (let ((p (char-pipe self)))
-                      (when (and (jpipe-connected? p) (or (jpipe-rclosed? p) (jpipe-wclosed? p)))
-                        (io-throw "Pipe closed")))
-                    jolt-nil))
-    (cons "close" (lambda (self) (pipe-close-write! (char-pipe self) (sink-text self "")) jolt-nil))
-    (cons "connect" (lambda (self r) (pipe-out-connect! char-pipe-pair self r)))
-    (cons "toString" host-object-tostring))))
+  (list
+   (cons "append" writer-append!)
+   (cons "write" piped-writer-write!)
+   ;; nothing is held back, so there is nothing to flush
+   (cons "flush" (lambda (self)
+                   (let ((p (char-pipe self)))
+                     (when (and (jpipe-connected? p) (or (jpipe-rclosed? p) (jpipe-wclosed? p)))
+                       (io-throw "Pipe closed")))
+                   jolt-nil))
+   (cons "close" (lambda (self) (pipe-close-write! (char-pipe self) (sink-text self "")) jolt-nil))
+   (cons "connect" (lambda (self r) (pipe-out-connect! char-pipe-pair self r)))
+   (cons "toString" host-object-tostring)))
