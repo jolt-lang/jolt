@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a kernel. A Vulkan device needs `storageBuffer8BitAccess` for kernels with one, and
   runs the others without it. `bench/gpu_json.clj` uses all three to find the
   structural characters of a JSON text and how deep each is.
+- **`jolt.gpu.backprop`: hand-written backward kernels.** jolt has no autograd and
+  `jolt.gpu` was forward-only, so gradients are written by hand, op by op. This adds
+  the backward half of the primitives a gradient is built from: `rmsnorm-forward!` and
+  `rmsnorm-backward!`, `matmul-grad-a!` and `matmul-grad-b!`, `sq-loss-grad!`, and
+  `sgd-step!`, in the `!` / pure duality `jolt.gpu.matrix` uses. The gpu gate runs
+  `test/chez/gpu-backprop-test.clj`, which checks the CPU half against finite
+  differences and the GPU half against the CPU model.
 - **A release carries `jolt-api.edn`**, a manifest of its public Clojure vars and the
   Java classes and members it answers, merged over every release target and compared
   with JDK 21. A Java method is listed by signature or by arity, as missing, or as

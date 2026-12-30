@@ -33,43 +33,15 @@
   gaps (gpu/col, gpu/trans) of up to three dimensions.
 
   jolt.gpu.linalg solves systems of equations with these."
-  (:require [clojure.walk :as walk]
-            [jolt.gpu :as gpu]
+  (:require [jolt.gpu :as gpu]
+            [jolt.gpu.operand :as operand :refer [cells! close! dense? each fresh on-gpu? refusal with-buffers]]
             [jolt.native :refer [defnative]]
             [jolt.native.ast :as ast]))
 
 ;; --- shapes ----------------------------------------------------------------------
 
-(defn- dims
-  "The shape of a buffer or of nested vectors; [] of a number."
-  [x]
-  (cond (gpu/buffer? x) (gpu/shape x)
-        (sequential? x) (let [ds (distinct (map dims x))]
-                          (when (next ds)
-                            (throw (IllegalArgumentException. "jolt.gpu.matrix: the rows of a matrix must have the same length")))
-                          (into [(count x)] (first ds)))
-        :else []))
-
-(defn- refuse [what & ds]
-  (str what " cannot take " (apply str (interpose " and " (map #(if (= [] %) "a number" (apply str (interpose "x" %))) ds)))))
-
-(defn- fit!
-  "Raise unless ok; what is the operation and xs its operands."
-  [ok what & xs]
-  (when-not ok (throw (IllegalArgumentException. (str "jolt.gpu.matrix: " (apply refuse what (map dims xs)))))))
-
-(defn- on-gpu? [& xs] (some gpu/buffer? xs))
-
-(defn- fresh
-  "A new :float buffer of these extents, given to f, which fills it."
-  [extents f]
-  (let [b (apply gpu/buffer :float extents)]
-    (try (f b) b (catch Throwable t (.close ^java.io.Closeable b) (throw t)))))
-
-(defn- each
-  "f over the numbers of vectors of one shape."
-  [f x & ys]
-  (if (sequential? x) (apply mapv (partial each f) x ys) (apply f x ys)))
+(defn- dims [x] (operand/dims "jolt.gpu.matrix" x))
+(defn- fit! [ok what & xs] (apply operand/fit! "jolt.gpu.matrix" ok what xs))
 
 ;; --- in a kernel -------------------------------------------------------------------
 ;; An expander (jolt.native.ast) takes the operands' types and their names, and
@@ -96,7 +68,7 @@
   (fn [types names]
     (let [ds (mapv tdims types)]
       (cond (some nil? ds) "the rows of a matrix must have the same length"
-            (not (try (apply ok? ds) (catch ArityException _ false))) (apply refuse what ds)
+            (not (try (apply ok? ds) (catch ArityException _ false))) (apply refusal what ds)
             :else (form ds names)))))
 
 (defn- elementwise [what f]
@@ -145,14 +117,6 @@
 (def ^:private cells-over (tiles 1 1 false))
 (def ^:private cells-onto (tiles 1 1 true))
 
-(defn- with-buffers
-  "f of xs with the vectors among them made buffers, which are closed after it: a
-  batch keeps their memory until its kernels are done."
-  [xs f]
-  (let [made (volatile! [])]
-    (try (apply f (mapv #(if (gpu/buffer? %) % (let [b (gpu/buffer :float %)] (vswap! made conj b) b)) xs))
-         (finally (run! (fn [b] (.close ^java.io.Closeable b)) @made)))))
-
 (defn mm!
   "c := alpha a b + beta c, the matrix product; alpha is 1 and beta 0 if left out."
   ([a b c] (mm! 1.0 a b 0.0 c))
@@ -160,7 +124,7 @@
   ([alpha a b beta c]
    (let [[n k :as da] (dims a) [k' m :as db] (dims b)]
      (fit! (and (= 2 (count da) (count db)) (= k k') (= [n m] (dims c))) "mm!" a b c)
-     (when-not (gpu/buffer? c) (throw (IllegalArgumentException. "jolt.gpu.matrix: mm! writes c, so it must be a buffer")))
+     (operand/writable! "jolt.gpu.matrix" "mm!" "c" c)
      (with-buffers [a b]
        (fn [a b]
          (let [cells (if (zero? beta) cells-over cells-onto)
@@ -193,7 +157,7 @@
   ([a b c & more]
    ;; the products on the way are closed here
    (first (reduce (fn [[x ours?] y]
-                    (let [r (try (mm x y) (finally (when ours? (.close ^java.io.Closeable x))))]
+                    (let [r (try (mm x y) (finally (when ours? (close! x))))]
                       [r (gpu/buffer? r)]))
                   [a false] (list* b c more)))))
 
@@ -241,30 +205,6 @@
   are refused too."
   [what & xs]
   (apply fit! (and (every? (comp seq dims) xs) (apply = (map dims xs))) what xs))
-
-(defn- dense? [x] (or (not (gpu/buffer? x)) (gpu/contiguous? x)))
-(defn- cube
-  "x, of three dimensions at most, with three."
-  [x]
-  (if (gpu/buffer? x) (gpu/__pad x 3) (nth (iterate vector x) (- 3 (count (dims x))))))
-
-(defmacro ^:private cells!
-  "For every cell of bufs, buffers of one shape, set out's to the value of expr,
-  in which a buffer's name is its element: [out expr ...]. Runs over the elements
-  in order, or, when one is a view with gaps, over three dimensions."
-  [scalars bufs sets]
-  (let [element (into {} (map (juxt identity #(gensym (name %)))) bufs)
-        outs (partition 2 sets)
-        read? (set (filter symbol? (tree-seq coll? seq (map second outs))))
-        body (fn [idx]
-               `(let [~@(mapcat (fn [b] [(element b) `(aget ~b ~@idx)]) (filter read? bufs))]
-                  ~@(for [[out expr] outs] `(aset ~out ~@idx ~(walk/postwalk-replace element expr)))))
-        [i j k d h w] (map gensym '[i j k d h w])
-        floats (fn [v] (with-meta v {:tag 'floats}))]
-    `(if (and ~@(map (fn [b] `(dense? ~b)) bufs))
-       (gpu/kernel [~@scalars ~@(map floats bufs)] [~i (alength ~(ffirst outs))] ~(body [i]))
-       (let [~@(mapcat (fn [b] [b `(cube ~b)]) bufs)]
-         (gpu/kernel [~@scalars ~@(map (fn [b] (floats [b d h w])) bufs)] [~i ~d ~j ~h ~k ~w] ~(body [i j k]))))))
 
 (defn copy!
   "y := x."
@@ -393,7 +333,7 @@
   [xs f]
   (let [made (volatile! [])]
     (try (apply f (mapv #(if (dense? %) % (let [b (copy %)] (vswap! made conj b) b)) xs))
-         (finally (run! (fn [b] (.close ^java.io.Closeable b)) @made)))))
+         (finally (run! close! @made)))))
 
 (defn dot
   "The sum of x times y, element by element."

@@ -346,6 +346,10 @@
 (check "[(try (.put (java.util.TreeMap.) nil 1) (catch NullPointerException e :npe)) (try (let [m (java.util.TreeMap.)] (.put m :a 1) (.put m \"b\" 2)) (catch ClassCastException e :cce)) (= (java.util.TreeMap. {:a 1}) {:a 1}) (reduce-kv (fn [a k v] (conj a k v)) [] (java.util.TreeMap. {2 :b 1 :a}))]"
        "[:npe :cce true [1 :a 2 :b]]")
 
+;; the constructor's Collection check is jutil-colls.ss's, which this boot loads
+(check "[(vec (java.util.TreeSet. [3 1 2])) (vec (java.util.TreeSet. '(2 1))) (vec (java.util.TreeSet. #{2 1})) (vec (java.util.TreeSet. (map inc [2 1]))) (try (java.util.TreeSet. 1) (catch Throwable e :refused))]"
+       "[[1 2 3] [1 2] [1 2] [2 3] :refused]")
+
 (check "(let [m (java.util.TreeMap. {:a 1 :b 2})] (doseq [e (.entrySet m)] (.setValue e (* 10 (val e)))) [(str m) (str (first m)) (into {} m) (try (.setValue (.firstEntry m) 0) (catch UnsupportedOperationException e :uoe))])"
        "[\"{:a=10, :b=20}\" \":a=10\" {:a 10, :b 20} :uoe]")
 

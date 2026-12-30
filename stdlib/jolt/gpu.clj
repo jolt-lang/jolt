@@ -359,7 +359,7 @@
                    :else (recur (inc v)))))))
      0 d)))
 
-(defn- overlap?
+(defn __overlap?
   "Whether two buffers have an element in common."
   [^Buffer a ^Buffer b]
   (let [at (fn [^Buffer x] (:ptr (.-alloc x)))
@@ -759,7 +759,7 @@
   [kernel args]
   (let [extents (mapv #(eval-extent % args) (:extents kernel))]
     (doseq [w (:writes kernel) j (range (count args))]
-      (when (and (not= w j) (buffer? (nth args j)) (overlap? (nth args w) (nth args j)))
+      (when (and (not= w j) (buffer? (nth args j)) (__overlap? (nth args w) (nth args j)))
         (throw (IllegalArgumentException.
                 (str "jolt.gpu: this kernel writes " (nth (:names kernel) w) ", so it cannot "
                      (if (some #(.-view? ^Buffer (nth args %)) [w j]) "share memory with " "be the same buffer as ")

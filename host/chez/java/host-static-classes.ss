@@ -235,7 +235,6 @@
 ;; What the collection constructors take, by the parameter's type: a Collection,
 ;; a Map, or an int capacity. FIRST is the call the JDK makes on it first, which
 ;; a nil's NullPointerException names; anything else is no overload's argument.
-(define ctor-collection-sym (jolt-symbol #f "java.util.Collection"))
 (define ctor-map-sym (jolt-symbol #f "java.util.Map"))
 (define (ctor-arg-check fqn x sym param first)
   (cond ((jolt-nil? x)

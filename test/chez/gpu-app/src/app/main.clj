@@ -1,5 +1,6 @@
 (ns app.main
   (:require [jolt.gpu :as gpu]
+            [jolt.gpu.backprop :as bp]
             [jolt.gpu.linalg :as la]
             [jolt.gpu.matrix :as m]
             [jolt.native :refer [defnative]]))
@@ -28,4 +29,14 @@
         ;; 5 rows, so mm! runs its tiles and what is left around them
         (with-open [d (gpu/buffer :float 5 5)]
           (m/fill! 2 (gpu/diagonal d))
-          (with-open [e (m/mm d d) x (la/sv e [4 8 12 16 20])] (println (vec (gpu/read x)))))))))
+          (with-open [e (m/mm d d) x (la/sv e [4 8 12 16 20])] (println (vec (gpu/read x))))))
+      (with-open [x (gpu/buffer :float [[2 2]]) g (gpu/buffer :float [1 2])
+                  y (gpu/buffer :float 1 2) r (gpu/buffer :float 1)
+                  dy (gpu/buffer :float 1 2) dx (gpu/buffer :float 1 2)
+                  dg (gpu/buffer :float 2)]
+        (gpu/batch
+          (bp/rmsnorm-forward! x g y r 0.0)
+          (bp/sq-loss-grad! y [[0 0]] dy)
+          (bp/rmsnorm-backward! x g dy r dx dg)
+          (bp/sgd-step! g dg 0.5))
+        (println (gpu/->vec y) (gpu/->vec dx) (gpu/->vec g))))))
