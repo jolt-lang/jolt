@@ -936,12 +936,14 @@
          ~(case-bsearch ix bodies lo mid)
          ~(case-bsearch ix bodies (inc mid) hi)))))
 
+;; the let* a case expands to, marked for the analyzer (:case-value?)
+(def ^:private case-let (with-meta 'let* {:jolt/case true}))
 (defn- case-dispatch-table [g expr clauses ints?]
   (let [tb (case-table g clauses 0 {} [])
         bodies (nth tb 1)
         n (dec (count bodies))
         ix (fresh-sym)]
-    `(let* [~g ~expr
+    `(~case-let [~g ~expr
             ~ix (get (quote ~(nth tb 0)) ~(if ints? `(jolt.host/case-int ~g) g) ~n)]
        ~(case-bsearch ix bodies 0 n))))
 
@@ -959,7 +961,7 @@
     (cond
       dup (throw (IllegalArgumentException. (str "Duplicate case test constant: " (first dup))))
       (case-table? consts) (case-dispatch-table g expr clauses ints?)
-      :else `(let* [~g ~expr] ~(case-chain g clauses ints?)))))
+      :else `(~case-let [~g ~expr] ~(case-chain g clauses ints?)))))
 
 ;; for/doseq share these. for-parse-groups turns a binding vector into groups
 ;; [bind coll mods], mods a vector of [kw form] in SOURCE ORDER.

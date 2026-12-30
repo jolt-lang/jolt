@@ -184,7 +184,7 @@
     (cons "putLast" (lambda (self k v) (lh-put-end! (c self) (owner self) k v rev?)))
     (cons "putAll" (lambda (self src)
                      (for-each (lambda (e) (lh-put! (c self) (owner self) (jolt-nth e 0) (jolt-nth e 1)))
-                               (jutil-arg-elems src))
+                               (jutil-map-arg-elems src))
                      jolt-nil))
     (cons "remove" (case-lambda
                      ((self k) (let ((n (lh-node (c self) k)))

@@ -1,5 +1,6 @@
 (ns app.core
-  (:require [clojure.string :as str]))
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]))
 
 (defn check [label got want]
   (when-not (= got want)
@@ -342,4 +343,6 @@
     "--nio" (nio-test)
     "--nio-read" (nio-read-test)
     "--migratus" (migratus-test)
+    "--copy" (with-open [in (io/input-stream (io/resource (second args)))]
+               (io/copy in (io/file (nth args 2))))
     nil))

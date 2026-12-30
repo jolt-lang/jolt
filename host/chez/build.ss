@@ -2447,7 +2447,34 @@
   (let ((s (utf8->string bv)))
     (if (bytevector=? (string->utf8 s) bv)
         (ei-bytes-lit s)
-        (with-output-to-string (lambda () (write bv))))))
+        (bld-bytevector-lit bv))))
+;; Chez's reader recurses once per element of a #vu8, so one literal of a few MB
+;; overflows the stack limit when flat.ss is read back (#2574). A longer one goes
+;; out in rows that a macro joins while flat.ss compiles: the binary holds the same
+;; one bytevector constant, with nothing to do at startup.
+(define bld-bytes-row 65536)
+(define (bld-bytevector-lit bv)
+  (define (lit b) (with-output-to-string (lambda () (write b))))
+  (let ((n (bytevector-length bv)))
+    (if (fx<=? n bld-bytes-row)
+        (lit bv)
+        (let ((out (open-output-string)))
+          (put-string out
+            (string-append
+              "(let-syntax ((join (lambda (x) (syntax-case x () ((k row ...)"
+              " (let ((bv (make-bytevector " (number->string n) ")))"
+              " (let loop ((rows (map syntax->datum (syntax (row ...)))) (at 0))"
+              " (unless (null? rows)"
+              " (let ((n (bytevector-length (car rows))))"
+              " (bytevector-copy! (car rows) 0 bv at n) (loop (cdr rows) (+ at n)))))"
+              " (list (syntax quote) (datum->syntax (syntax k) bv))))))))\n(join"))
+          (do ((at 0 (fx+ at bld-bytes-row))) ((fx>=? at n))
+            (let* ((k (fxmin bld-bytes-row (fx- n at))) (row (make-bytevector k)))
+              (bytevector-copy! bv at row 0 k)
+              (put-string out "\n")
+              (put-string out (lit row))))
+          (put-string out "))")
+          (get-output-string out)))))
 
 (define (bld-emit-embedded-resource out name bv)
   (put-string out (string-append

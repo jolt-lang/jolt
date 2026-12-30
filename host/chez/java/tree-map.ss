@@ -431,7 +431,7 @@
 ;; ---- constructors ---------------------------------------------------------------------
 (define (tm-fill-map! v m)
   (for-each (lambda (e) (v-put! v (jolt-nth e 0) (jolt-nth e 1)))
-            (jutil-arg-elems m)))
+            (jutil-map-arg-elems m)))
 (define (tm-new-map cmp-obj)
   (make-tm-view "treemap" (tm-make-root cmp-obj) tm-unbounded #f tm-unbounded #f #f))
 ;; a copy of a whole, ascending TreeMap shares the persistent tree
@@ -730,6 +730,17 @@
 ;; what a head/tail/sub/descending set is: a TreeSet's is a TreeSet, a key
 ;; set's a key set — the tag the receiver already has.
 (define (ts-iterator v desc?) (tm-iterator v desc?))
+;; AbstractSet's removeAll removes each element C gives from a larger receiver, by
+;; the tree's order, and else asks C of each of the receiver's, by C's own. A
+;; ConcurrentSkipListSet's always does the first.
+(define (ts-remove-all! self c)
+  (let ((xs (jutil-arg-elems c)))
+    (define (drop gone? x) (or (v-remove-present! self x) gone?))
+    (if (or (fx>? (v-size self) (length xs))
+            (and (string=? (jhost-tag self) "treeset")
+                 (tmr-concurrent? (vector-ref (jhost-state self) 0))))
+        (fold-left drop #f xs)
+        (fold-left (lambda (gone? x) (if (cd-has? c x) (drop gone? x) gone?)) #f (v-keys self)))))
 (define navigable-set-methods
   (list
     (cons "size" (lambda (self) (v-size self)))
@@ -738,9 +749,7 @@
     (cons "containsAll" (lambda (self c)
                           (tm-every? (lambda (x) (v-contains? self x)) (jutil-arg-elems c))))
     (cons "remove" (lambda (self x) (v-remove-present! self x)))
-    (cons "removeAll" (lambda (self c)
-                        (fold-left (lambda (ch x) (or (v-remove-present! self x) ch)) #f
-                                   (jutil-arg-elems c))))
+    (cons "removeAll" ts-remove-all!)
     (cons "clear" (lambda (self) (v-clear! self)))
     (cons "iterator" (lambda (self) (ts-iterator self #f)))
     (cons "descendingIterator" (lambda (self) (ts-iterator self #t)))

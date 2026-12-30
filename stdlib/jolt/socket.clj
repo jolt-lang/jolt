@@ -2149,17 +2149,21 @@
 
 ;; -- Channels --
 (defn- socket-channel-stream [ch tag cls marker]
-  (when (nil? ch) (throw (NullPointerException. "ch")))
-  (when-not (= :socket-channel (jolt.host/ref-get ch :jolt/type))
-    (throw (UnsupportedOperationException.
-            (str "Channels stream over " (class ch) ": jolt adapts socket channels only"))))
   (doto (tt tag cls)
     (jolt.host/ref-put! marker true)
     (jolt.host/ref-put! :fd (jolt.host/ref-get ch :fd))
     (jolt.host/ref-put! :socket ch)))
 
+;; the array of a channel stream's read or write, which the JDK measures first and
+;; names in its NullPointerException
+(defn- stream-array [b arg-name]
+  (when (nil? b)
+    (throw (NullPointerException.
+            (str "Cannot read the array length because \"" arg-name "\" is null"))))
+  b)
+
 (defn- generic-channel-read-into! [self b off len]
-  (check-from-index-size! b off len)
+  (check-from-index-size! (stream-array b "bs") off len)
   (if (zero? len)
     0
     (.read (jolt.host/ref-get self :channel)
@@ -2175,7 +2179,7 @@
             n (generic-channel-read-into! self b 0 1)]
         (if (= n 1) (bit-and (aget b 0) 0xff) -1)))
      ([self b]
-      (generic-channel-read-into! self b 0 (alength (need-buffer b))))
+      (generic-channel-read-into! self b 0 (alength (stream-array b "b"))))
      ([self b off len]
       (generic-channel-read-into! self b off len)))
    "available"
@@ -2186,12 +2190,49 @@
            (int (min Integer/MAX_VALUE remaining)))
          0)))
    "close"
-   (fn [self] (.close (jolt.host/ref-get self :channel)))})
+   (fn [self] (.close (jolt.host/ref-get self :channel)) nil)})
+
+;; ChannelOutputStream: every write goes to the channel until it has taken all of
+;; it, and nothing is held back, so there is nothing to flush.
+(defn- generic-channel-write-from! [self b off len]
+  (check-from-index-size! (stream-array b "bs") off len)
+  (when (pos? len)
+    (let [ch (jolt.host/ref-get self :channel)
+          bb (java.nio.ByteBuffer/wrap b off len)]
+      (while (pos? (.remaining bb))
+        (when-not (pos? (.write ch bb))
+          (throw (RuntimeException. "no bytes written")))))))
+
+(def ^:private channel-output-stream-methods
+  {"write"
+   (fn
+     ([self b]
+      (if (number? b)
+        (generic-channel-write-from! self (byte-array [(unchecked-byte b)]) 0 1)
+        (generic-channel-write-from! self b 0 (alength (stream-array b "b")))))
+     ([self b off len]
+      (generic-channel-write-from! self b off len)))
+   "flush" (fn [_] nil)
+   "close"
+   (fn [self] (.close (jolt.host/ref-get self :channel)) nil)})
+
+(defn- channel-output-stream [ch]
+  (when (nil? ch) (throw (NullPointerException. "ch")))
+  (if (= :socket-channel (jolt.host/ref-get ch :jolt/type))
+    (socket-channel-stream ch :socket-output-stream "sun.nio.ch.SocketOutputStream"
+                           :jolt/out-stream)
+    (do
+      (when-not (instance? java.nio.channels.WritableByteChannel ch)
+        (throw (ClassCastException.
+                (str (class ch) " cannot be cast to java.nio.channels.WritableByteChannel"))))
+      (doto (tt :channel-output-stream "sun.nio.ch.ChannelOutputStream")
+        (jolt.host/ref-put! :jolt/out-stream true)
+        (jolt.host/ref-put! :channel ch)))))
 
 (defn- channel-input-stream [ch]
   (when (nil? ch) (throw (NullPointerException. "ch")))
   (if (= :socket-channel (jolt.host/ref-get ch :jolt/type))
-    (socket-channel-stream ch :socket-input-stream "sun.nio.ch.ChannelInputStream"
+    (socket-channel-stream ch :socket-input-stream "sun.nio.ch.SocketInputStream"
                            :jolt/in-stream)
     (do
       (when-not (instance? java.nio.channels.ReadableByteChannel ch)
@@ -2205,7 +2246,7 @@
   {"newInputStream"
    channel-input-stream
    "newOutputStream"
-   (fn [ch] (socket-channel-stream ch :socket-output-stream "java.nio.channels.Channels$1" :jolt/out-stream))})
+   channel-output-stream})
 
 ;; -- value-semantics + registration -------------------------------------------
 
@@ -2215,6 +2256,7 @@
    :server-socket        #{"ServerSocket" "java.net.ServerSocket"}
    :socket-input-stream  #{"InputStream" "java.io.InputStream"}
    :channel-input-stream #{"InputStream" "java.io.InputStream"}
+   :channel-output-stream #{"OutputStream" "java.io.OutputStream"}
    :socket-output-stream #{"OutputStream" "java.io.OutputStream"}
    :inet-socket-address  #{"InetSocketAddress" "java.net.InetSocketAddress"
                            "SocketAddress" "java.net.SocketAddress"}
@@ -2260,6 +2302,7 @@
     (clojure.core/__register-class-statics! "java.net.StandardSocketOptions" standard-socket-options)
     (clojure.core/__register-class-methods! :socket-input-stream socket-input-stream-methods)
     (clojure.core/__register-class-methods! :channel-input-stream channel-input-stream-methods)
+    (clojure.core/__register-class-methods! :channel-output-stream channel-output-stream-methods)
     (clojure.core/__register-class-methods! :socket-output-stream socket-output-stream-methods)
     (clojure.core/__register-class-methods! :server-socket (merge server-socket-methods option-accessors))
     (clojure.core/__register-class-methods! :inet-socket-address inet-socket-address-methods)

@@ -130,8 +130,10 @@
 ;; its own), so a fn pays one conj. The env also carries the context of the form
 ;; being analyzed (:cx -- :return, :statement, :expression, or :eval for what
 ;; a top-level def's init is analyzed in, where a let, loop, letfn, try or throw
-;; is wrapped too), whether it is a top-level form (:top?) and the name a def
-;; hands its init (:def-name).
+;; is wrapped too), whether it is a top-level form (:top?), the name a def
+;; hands its init (:def-name), and whether the form is what a case answers
+;; (:case-value?): the reference's compiler reads a case's branch for its value
+;; wherever the case stands, so a local there is read even in a statement.
 (def ^:dynamic *objx* nil)
 (defn- objx-in [ctx env seg]
   (conj (or (:objx env) [(compile-ns ctx)]) seg))
@@ -219,7 +221,7 @@
 (defn- analyze-body [ctx forms env cx]
   (let [fs (vec forms)
         n (count fs)
-        senv (assoc env :cx (if (= cx :eval) :eval :statement))
+        senv (assoc (dissoc env :case-value?) :cx (if (= cx :eval) :eval :statement))
         lenv (assoc env :cx cx)
         v (mapv (fn [i] (analyze ctx (nth fs i) (if (= i (dec n)) lenv senv))) (range n))]
     (cond
@@ -618,7 +620,7 @@
                                                  (add-locals tenv [evar-name]) :expression)))
             n)
         n (if (:finally parts)
-            (assoc n :finally (analyze-body ctx (:finally parts) tenv :statement))
+            (assoc n :finally (analyze-body ctx (:finally parts) (dissoc tenv :case-value?) :statement))
             n)]
     n))
 
@@ -867,6 +869,8 @@
   (let [env (if (wraps? (:here env) :let) (wrapper-env ctx form env) env)
         bvec (binding-vector items)
         [pairs env*] (analyze-bindings ctx bvec env)
+        hm (form-sym-meta (first items))
+        env* (if (and (map? hm) (get hm :jolt/case)) (assoc env* :case-value? true) env*)
         node (let-node pairs (analyze-body ctx (drop 2 items) env* (or (:here env) :expression)))]
     node))
 
@@ -1345,7 +1349,9 @@
         (let [h (get (:hints env) nm)
               n (if h (assoc (local nm) :hint h) (local nm))
               ;; :unread, for the back end's release of ^:once captures
-              n (if (= :statement (:cx env)) (assoc n :unread true) n)]
+              n (if (and (= :statement (:cx env)) (not (:case-value? env)))
+                  (assoc n :unread true)
+                  n)]
           (if-let [k (get (:dcasts env) nm)] (assoc n :dcast k) n))
       ns (analyze-qualified-symbol ctx form nm ns env)
       :else (analyze-global-symbol ctx form nm env))))

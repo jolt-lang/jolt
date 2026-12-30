@@ -215,7 +215,7 @@
 (define (emap-entries m) (map (lambda (p) (emap-entry m (car p))) (emap-slots m)))
 (define (emap-count m) (length (emap-slots m)))
 (define (emap-put-all! m src)
-  (for-each (lambda (e) (emap-put! m (jolt-nth e 0) (jolt-nth e 1))) (jutil-arg-elems src)))
+  (for-each (lambda (e) (emap-put! m (jolt-nth e 0) (jolt-nth e 1))) (jutil-map-arg-elems src)))
 
 ;; (EnumMap. Class) | (EnumMap. EnumMap) | (EnumMap. Map), the last non-empty
 (define (emap-ctor x)

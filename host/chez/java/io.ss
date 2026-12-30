@@ -2913,31 +2913,39 @@
   (rdr-make-origin s i (+ 1 (vector-ref st 3)) (vector-ref st 4) (vector-ref st 5) (vector-ref st 9)))
 
 ;; A form read that ends a token has read the character after it and pushed it
-;; back, as LispReader does. SR, the StringReader the pushback reader ST reads out
-;; of, stands at that character. Only a line ending or the end of input leaves a
-;; trace of it: the line is counted, and the column steps back from its start.
+;; back, as LispReader does: the pushback holds it, so a one-character pushback has
+;; no room for another. SR, the StringReader the pushback reader ST reads out of,
+;; stands at that character. A line ending is counted, and the column steps back
+;; from its start.
 (define (pbr-peek! st sr)
   (let ((s (sr-s sr)) (p (sr-pos sr)))
     (cond
-      ((fx>=? p (string-length s)) (pbr-fold-eof! st))
-      ((memv (string-ref s p) '(#\newline #\return))
-       (let ((als (vector-ref st 6)))
-         (pbr-count! st s p (fx+ p 1))
-         (vector-set! st 6 als)
-         (vector-set! st 4 0)
+      ((fx>=? p (string-length s)) (when (vector-ref st 2) (pbr-fold-eof! st)))
+      (else
+       (let ((c (string-ref s p)) (als (vector-ref st 6)) (col (vector-ref st 4)))
+         (define ends-line? (and (vector-ref st 2) (memv c '(#\newline #\return)) #t))
+         (when (vector-ref st 2)
+           (pbr-count! st s p (fx+ p 1))
+           (vector-set! st 6 als)
+           (vector-set! st 4 (if ends-line? 0 col)))
          (sr-pos! sr (fx+ p 1))
-         (vector-set! st 1 (list (->num 10))))))))
-;; ...and its undoing: a line ending read and pushed back, by a form read or by
-;; the program, goes back into the string, uncounted, for the next form read to
-;; count again. So that read is still an index into the string.
+         (vector-set! st 1 (list (->num (if ends-line? 10 (char->integer c))))))))))
+;; ...and its undoing: the last character read, pushed back by a form read or by
+;; the program, goes back into the string, a line ending uncounted, for the next form
+;; read to count again. So that read is still an index into the string.
 (define (pbr-unpeek! st sr)
   (let ((pushed (vector-ref st 1)) (p (sr-pos sr)))
-    (when (and (vector-ref st 2) (pair? pushed) (null? (cdr pushed)) (eqv? (car pushed) 10)
-               (fx>? p 0) (memv (string-ref (sr-s sr) (fx- p 1)) '(#\newline #\return)))
-      (vector-set! st 1 '())
-      (vector-set! st 3 (- (vector-ref st 3) 1))
-      (vector-set! st 5 #f)
-      (sr-pos! sr (fx- p 1)))))
+    (when (and (pair? pushed) (null? (cdr pushed)) (fx>? p 0))
+      (let* ((c (string-ref (sr-s sr) (fx- p 1)))
+             (ends-line? (and (vector-ref st 2) (memv c '(#\newline #\return)))))
+        (when (and (eqv? (car pushed) (if ends-line? 10 (char->integer c)))
+                   ;; the end of the input has not ended this character's line yet
+                   (or ends-line? (not (vector-ref st 2)) (vector-ref st 9)))
+          (vector-set! st 1 '())
+          (when ends-line?
+            (vector-set! st 3 (- (vector-ref st 3) 1))
+            (vector-set! st 5 #f))
+          (sr-pos! sr (fx- p 1)))))))
 
 (define (drain-reader-by-dispatch r)
   (let loop ((acc '()))
@@ -3036,18 +3044,19 @@
   (when (and (jhost? r) (pushback-reader-tag? (jhost-tag r))) (pbr-start-read! (jhost-state r) edn?))
   (let-values (((sr lnst) (host-reader-string-cursor r)))
     (if sr
-        (let* ((s (sr-s sr)) (i (sr-pos sr)) (end (string-length s)))
+        (let* ((st (and (pushback-reader-tag? (jhost-tag r)) (jhost-state r)))
+               (s (sr-s sr)) (i (sr-pos sr)) (end (string-length s)))
           (define (consume! k peek?)
             (when lnst (pbr-count! lnst s i k))
             (sr-pos! sr k)
-            (when (and lnst peek?) (pbr-peek! lnst sr)))
+            (when (and st peek?) (pbr-peek! st sr)))
           (let ((pr (rdr-read-one s i (and lnst (pbr-numbering-origin lnst s i))
                                   edn? cb eof-error? consume!)))
             (if (not pr)
                 (begin (consume! end #t)
                        (values jolt-nil #f (if (pair? capture) (substring s i end) "")))
                 (let ((j (cdr pr)))
-                  (consume! j (and lnst (rdr-token-end? s i j)))
+                  (consume! j (and st (rdr-token-end? s i j)))
                   (values (car pr) #t (if (pair? capture) (substring s i j) ""))))))
         (if (pushback-over-user-reader? r)
             (host-reader-read-incremental r edn? cb eof-error?)
@@ -3091,7 +3100,7 @@
     (define (consume! j peek?)
       (count-through! j)
       (reader-refill! r (substring s j end))
-      (when (and lnst peek?) (pbr-peek! lnst (vector-ref lnst 0))))
+      (when (and st peek?) (pbr-peek! st (vector-ref st 0))))
     (when snap
       (for-each (lambda (k) (vector-set! lnst k (vector-ref snap k))) '(3 4 6 7 9))
       (vector-set! lnst 5 #f))
@@ -3100,7 +3109,7 @@
       (if (not pr)
           (begin (consume! end #t) (values jolt-nil #f (if capture? s "")))
           (let ((j (cdr pr)))
-            (consume! j (and lnst (rdr-token-end? s 0 j)))
+            (consume! j (and st (rdr-token-end? s 0 j)))
             (values (car pr) #t (if capture? (substring s 0 j) "")))))))
 
 ;; A pushback reader whose wrapped reader is the program's own -- a proxy/reify
