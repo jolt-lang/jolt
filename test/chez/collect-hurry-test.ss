@@ -44,7 +44,7 @@
            (ok "a collection waits for no more than a few calls" (< worst 100)
                (format "~a calls at worst" worst))))
      (set! stop? #t)
-     ;; fixplan F-02: a thread with a running set-timer must not have its timer
+     ;; a thread with a running set-timer must not have its timer
      ;; cut to one tick by repeated collections from another thread.
      (let ((stop-collect? #f) (fired #f) (ticks 0))
        (fork-thread
@@ -64,7 +64,7 @@
        (ok "hurry preserves set-timer accounting across collections"
            (and fired (>= ticks 350) (< ticks 1500))
            (format "fired=~a after ~a iterations" fired ticks)))
-     ;; fixplan F-02: a thread inside with-interrupts-disabled is not hurried
+     ;; a thread inside with-interrupts-disabled is not hurried
      ;; into spurious events; the disabled timer does not fire early.
      (let ((fired #f) (inside #f))
        (timer-interrupt-handler (lambda () (set! fired #t)))
@@ -78,7 +78,7 @@
                        fired)))
          (ok "the timer fires after interrupts are re-enabled" r
              (format "fired=~a" r))))
-     ;; fixplan F-02: repeated hurry calls under a large set-timer must not
+     ;; repeated hurry calls under a large set-timer must not
      ;; wrap TIMERTICKS negative, corrupt Sfalse, or add stale ticks.
      (let ((ready (box #f)) (stop (box #f)) (finished (box #f)) (out (box #f)))
        (fork-thread
@@ -160,7 +160,7 @@
          (ok "a hurry under set-timer 50000 does not add stale ticks"
              (and (integer? r) (<= 0 r 50000) (<= 49500 (+ i r) 50500))
              (format "iters=~a remaining=~a sum=~a" i r (+ i r)))))
-     ;; fixplan F-02: set-timer 0 immediately after hurry preserves hurry credit
+     ;; set-timer 0 immediately after hurry preserves hurry credit
      ;; (no 999-tick loss when disarming before the next trap check).
      (let ((bad 0))
        (do ((round 0 (+ round 1))) ((= round 5))
@@ -184,7 +184,7 @@
        (ok "immediate set-timer 0 after hurry preserves hurry credit"
            (= bad 0)
            (format "~a/5 lost ticks" bad)))
-     ;; fixplan F-02: disable-interrupts followed by set-timer 0 preserves hurry credit.
+     ;; disable-interrupts followed by set-timer 0 preserves hurry credit.
      (let ((bad 0))
        (do ((round 0 (+ round 1))) ((= round 5))
          (let ((ready (box #f)) (out (box #f)) (done (box #f)))
@@ -208,7 +208,7 @@
        (ok "with-interrupts-disabled + set-timer 0 preserves hurry credit"
            (= bad 0)
            (format "~a/5 lost ticks" bad)))
-     ;; fixplan F-02: hurrying while a thread runs pure Scheme after returning
+     ;; hurrying while a thread runs pure Scheme after returning
      ;; from C must not add phantom ticks or stall timer expiration.
      (let ((bad 0) (worst 0))
        (do ((round 0 (+ round 1))) ((= round 3))
