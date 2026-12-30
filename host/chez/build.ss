@@ -3098,14 +3098,14 @@
                     ;; throws skip it (jolt-capture-fault! tests) and
                     ;; raise-continuable preserves warning semantics.
                     ;; -main is user code running after the load, so it
-                    ;; gets the compiler-flag frame clojure.main's -m gives it
-                    ;; (dyn-binding.ss jolt-with-ns-load-vars; run-ns does the
+                    ;; gets the frame clojure.main's -m gives it
+                    ;; (dyn-binding.ss jolt-with-entry-vars; run-ns does the
                     ;; same for the interpreted CLI).
                     "        (when (and maincell (var-cell-defined? maincell))\n"
                     "          (with-exception-handler\n"
                     "            (lambda (c) (when (serious-condition? c) (jolt-capture-fault! c)) (raise-continuable c))\n"
                     "            (lambda ()\n"
-                    "              (jolt-with-ns-load-vars\n"
+                    "              (jolt-with-entry-vars\n"
                     "                (lambda ()\n"
                     "                  (let ((jolt-main-result (apply jolt-invoke (var-cell-root maincell) args)))\n"
                     "                    " (bld-startup-profile-form "entry -main") "\n"
