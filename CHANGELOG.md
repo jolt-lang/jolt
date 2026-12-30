@@ -518,6 +518,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once at a terminal or a pipe, not when more input arrives.
 - `Files/probeContentType` finds `.mime.types` in the working directory when `user.home`
   is empty, as the JVM does.
+- **A record's or deftype's class can be nested in a quoted form.** A macro that
+  put one in a quoted list, vector, map or set failed to compile with
+  `emit-quoted: unsupported quoted form`, though `String` there worked. So
+  `(s/def ::r #(instance? R %))` with a record `R` failed to load, because
+  clojure.spec keeps each spec's form with its classes resolved.
 
 ## [0.8.37] - 2026-12-25
 
@@ -904,11 +909,6 @@ functions refuse more of what the JVM refuses.
   `eval` of a quoted list, vector, set, map or `java.util` collection, or of a
   constant collection literal, used stack for each element and threw
   `StackOverflowError` past about a million (#2433).
-- **A record's or deftype's class can be nested in a quoted form.** A macro that
-  put one in a quoted list, vector, map or set failed to compile with
-  `emit-quoted: unsupported quoted form`, though `String` there worked. So
-  `(s/def ::r #(instance? R %))` with a record `R` failed to load, because
-  clojure.spec keeps each spec's form with its classes resolved.
 - A collection literal of thousands of calls, `[(f) (f) ...]`, compiles in time
   close to linear in its length, where it was quadratic.
 - `(in-ns 'x)` in a `future` or an agent action throws `Can't set!: *ns* from
