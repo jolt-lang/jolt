@@ -97,6 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A collection could fault on a fiber that had parked** ("invalid memory
+  reference" from `jolt-stack-check!`), which ended the `go` block and left whatever
+  waited for it hanging. A loop that calls `Thread/sleep` in many `go` blocks hit it
+  within seconds.
 - **A namespace that waits on a channel while it loads can be required from a `go`
   block when it is in the compile cache.** The first run worked and later ones
   failed with "error reading from ...", since v0.8.36.
