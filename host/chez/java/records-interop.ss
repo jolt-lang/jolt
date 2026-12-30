@@ -872,7 +872,6 @@
 ;; Double); none then is its IllegalArgumentException. The pick's arguments are
 ;; boxArg's (an int parameter takes a Long's intValue), and its own member is
 ;; called when the runtime registers one for it, else the shim under SHORT.
-(define (sig-prim? p) (member p '("double" "float" "long" "int" "short" "byte" "char" "boolean")))
 (define (sig-runtime-fits? p x)
   (cond ((string=? p "double") (flonum? x))
         ((string=? p "float") (jfloat? x))
@@ -882,16 +881,6 @@
         ((string=? p "char") (or (char? x) (jsurr? x)))
         ((string=? p "boolean") (boolean? x))
         (else (or (jolt-nil? x) (instance-check p x)))))
-;; Compiler.subsumes: every differing parameter a reference over a primitive or
-;; a subclass of the other's, and at least one differing
-(define (sig-subsumes? c1 c2)
-  (let loop ((a c1) (b c2) (better #f))
-    (cond ((null? a) better)
-          ((string=? (car a) (car b)) (loop (cdr a) (cdr b) better))
-          ((and (not (sig-prim? (car a)))
-                (or (sig-prim? (car b)) (jch-isa? (car a) (car b))))
-           (loop (cdr a) (cdr b) #t))
-          (else #f))))
 (define (sig-reflector-pick pss args)
   (let loop ((pss pss) (found #f))
     (cond ((null? pss) found)

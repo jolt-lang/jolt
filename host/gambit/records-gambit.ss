@@ -4168,17 +4168,17 @@
 (define (set-rd-class-method-hook! f)
   (set! rd-class-method-hook f))
 
-(define (rd-java-list? obj)
+(define (rd-persistent-list? obj)
   (or (pvec? obj)
       (cseq? obj)
       (empty-list-t? obj)
       (jolt-lazyseq? obj)))
 
-(define (rd-java-set? obj)
+(define (rd-persistent-set? obj)
   (or (pset? obj) (htable-sorted-set? obj)))
 
 (define (rd-persistent-coll? obj)
-  (or (rd-java-list? obj) (rd-java-set? obj)))
+  (or (rd-persistent-list? obj) (rd-persistent-set? obj)))
 
 (define (rd-coll-last obj)
   (if (pvec? obj)
@@ -4204,9 +4204,10 @@
       (else (loop (cdr t))))))
 
 (define (rd-coll-mutator? obj name argc)
-  (or (and (rd-persistent-coll? obj)
+  (or (and (or (rd-persistent-coll? obj)
+               (eq? (dot-coll-kind obj) 'queue))
            (rd-mutator-in? rd-collection-mutators name argc))
-      (and (rd-java-list? obj)
+      (and (rd-persistent-list? obj)
            (rd-mutator-in? rd-list-mutators name argc))))
 
 (define (rd-var-meta obj)
@@ -4918,20 +4919,24 @@
          ((throwable-method obj method-name rest) => car)
          (else (dispatch-miss obj method-name rest))))
       ((char? obj) (rd-char-method obj method-name rest))
-      ((and (string=? method-name "getFirst") (rd-java-list? obj))
+      ((and (string=? method-name "getFirst")
+            (rd-persistent-list? obj))
        (let ((s (jolt-seq obj)))
          (if (jolt-nil? s)
              (throw-jvm 'NoSuchElementException jolt-nil)
              (seq-first s))))
-      ((and (string=? method-name "getLast") (rd-java-list? obj))
+      ((and (string=? method-name "getLast")
+            (rd-persistent-list? obj))
        (if (jolt-nil? (jolt-seq obj))
            (throw-jvm 'NoSuchElementException jolt-nil)
            (rd-coll-last obj)))
-      ((and (string=? method-name "reversed") (rd-java-list? obj))
+      ((and (string=? method-name "reversed")
+            (rd-persistent-list? obj))
        (let ((items (reverse (seq->list (jolt-seq obj)))))
-         (if (pvec? obj)
-             (apply jolt-vector items)
-             (list->cseq items))))
+         (cond
+           ((pvec? obj) (apply jolt-vector items))
+           ((null? items) jolt-empty-list)
+           (else (list->cseq items)))))
       ((rd-coll-mutator? obj method-name (length rest))
        (rd-coll-mutator-call obj method-name rest))
       ((string=? method-name "toString") (jolt-str-one obj))
@@ -5165,7 +5170,11 @@
 
 (define rd-map-default-hook #f)
 
-(define (set-rd-coll-hooks! to-array map-default)
+(define rd-list-iterator-hook #f)
+
+(define (set-rd-coll-hooks! to-array map-default
+         list-iterator)
+  (set! rd-list-iterator-hook list-iterator)
   (set! rd-to-array-into-hook to-array)
   (set! rd-map-default-hook map-default))
 
@@ -5397,6 +5406,15 @@
     ((string=? name "rseq")
      (and (dot-coll-builtin! obj name args '(vec sset smap))
           (list (jolt-rseq obj))))
+    ((and (string=? name "containsAll") (fx=? 1 (length args)))
+     (and (dot-coll-builtin! obj name args dck-coll)
+          (list (dot-coll-contains-all? obj (car args)))))
+    ((and (string=? name "listIterator")
+          rd-list-iterator-hook
+          (fx<=? (length args) 1))
+     (and (dot-coll-builtin! obj name args dck-list)
+          (list
+            (rd-list-iterator-hook obj (dot-coll-kind-fast obj) args))))
     (else #f)))
 
 (define (dot-coll-index-of coll x last?)
@@ -5406,6 +5424,29 @@
       ((let ((e (seq-first s))) (or (eq? e x) (jolt=2 e x)))
        (if last? (loop (seq-step s) (fx+ i 1) i) i))
       (else (loop (seq-step s) (fx+ i 1) found)))))
+
+(define (dot-coll-contains-all? coll c)
+  (cond
+    ((jolt-nil? c) (throw-jvm 'NullPointerException jolt-nil))
+    ((not (rd-instance-of? "java.util.Collection" c))
+     (throw-jvm
+       'ClassCastException
+       (string-append
+         "Cannot cast "
+         (jolt-class-name c)
+         " to java.util.Collection"))))
+  (let ((queue? (eq? (dot-coll-kind-fast coll) 'queue)))
+    (define (has? x)
+      (cond
+        ((pset? coll) (rd-set-has? coll x))
+        ((htable-sorted-set? coll)
+         (jolt-truthy? (jolt-contains? coll x)))
+        (else (dot-coll-index-of coll x #f))))
+    (let loop ((s (jolt-seq c)))
+      (cond
+        ((jolt-nil? s) (not queue?))
+        ((has? (seq-first s)) (or queue? (loop (seq-step s))))
+        (else (and queue? (loop (seq-step s))))))))
 
 (define method-dispatch-arms '())
 
