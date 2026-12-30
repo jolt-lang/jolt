@@ -312,7 +312,9 @@
             (and record?
                  (not (jch-isa? tag "java.lang.CharSequence"))
                  (not (exists (lambda (nm) (find-method-any-protocol rtag nm))
-                              jrec-map-method-names)))
+                              jrec-map-method-names))
+                 (not (exists (lambda (p) (find-protocol-method rtag (car p) (cdr p)))
+                              jrec-reduce-protocols)))
             ;; slot 15: the type's field casts (chez-record-prim-tbl), or
             ;; #f — what assoc casts a replaced field by, read here rather than
             ;; through a string-keyed lookup on every assoc
@@ -388,8 +390,12 @@
 (define jrec-map-method-names
   '("count" "containsKey" "contains" "assoc" "assocEx" "without" "seq" "cons"
     "empty" "valAt" "get" "entryAt" "equiv" "equals" "hasheq" "hashCode"
-    "kvreduce" "reduce" "coll-reduce" "kv-reduce" "iterator" "nth" "peek" "pop" "first" "next" "more"
+    "kvreduce" "reduce" "iterator" "nth" "peek" "pop" "first" "next" "more"
     "length" "charAt" "size" "isEmpty" "containsValue" "keySet" "values" "entrySet"))
+;; the protocols a reduction asks, declared by the type or extended to it
+(define jrec-reduce-protocols
+  '(("clojure.core.protocols/CollReduce" . "coll-reduce")
+    ("clojure.core.protocols/IKVReduce" . "kv-reduce")))
 (define (jrec-plain? x) (and (jrec? x) (vector-ref (jrdesc-ifc/i x) 14)))
 ;; A record's own IObj impls (slot 16): (meta . withMeta), either #f, or #f,
 ;; through records.ss jrdesc-ifc/i, the derived vector's open-coded
@@ -411,6 +417,19 @@
     (if (eq? hit 'none)
         (let ((m (find-method-any-protocol (jrec-rtag x) method)))
           (jolt-with-mutex jrdesc-ifc-mutex (hashtable-set! t method m))
+          m)
+        hit)))
+;; The impl X's type gives METHOD of the protocol PROTO, declared or extended, or #f.
+;; Kept beside jrec-method's answers, under PROTO, which is no method's name; a
+;; protocol asked for two methods would need a key of its own for each.
+(define (jrec-proto-method x proto method)
+  (let* ((t (vector-ref (jrdesc-ifc-of x) 7))
+         (hit (hashtable-ref t proto 'none)))
+    (if (eq? hit 'none)
+        (let* ((desc (jrec-desc x))
+               (m (or (find-protocol-method-desc desc proto method)
+                      (find-protocol-method (jrdesc-rtag desc) proto method))))
+          (jolt-with-mutex jrdesc-ifc-mutex (hashtable-set! t proto m))
           m)
         hit)))
 ;; Does a record TYPE implement IFACE — its own tag, an interface or protocol it
@@ -458,10 +477,7 @@
          (hit (assv nargs (hashtable-ref t method '()))))
     (if hit
         (cdr hit)
-        ;; (.f x) reads field f unless the class has a method f
-        (let* ((own (if (and (fx=? nargs 1) (jrec-member-field x (keyword #f method)))
-                        (find-class-nullary-method (jrec-rtag x) method)
-                        (find-method-any-protocol-arity (jrec-rtag x) method nargs)))
+        (let* ((own (find-method-any-protocol-arity (jrec-rtag x) method nargs))
                (m (or own (and iface-default-hook (iface-default-hook x method (fx- nargs 1))))))
           (jolt-with-mutex jrdesc-ifc-mutex
             (hashtable-set! t method (cons (cons nargs m) (hashtable-ref t method '()))))

@@ -58,7 +58,7 @@
     (if identity? '()
         (list (cons "equals" (lambda (self o) (jx-call (sqv-view self) "equals" (list o))))
               (cons "hashCode" (lambda (self) (jx-call (sqv-view self) "hashCode" '())))))
-    (list (cons "add" (lambda (self x) (jx-uoe))) (cons "addAll" (lambda (self c) (jx-uoe)))
+    (list (cons "add" (lambda (self x) (jx-uoe))) (cons "addAll" (jutil-refusal "addAll"))
           (cons "addFirst" (lambda (self x) (jx-uoe))) (cons "addLast" (lambda (self x) (jx-uoe)))
           (cons "reversed" (lambda (self) (jx-call (jx-call (sqv-map self) "reversed" '()) reversed-method '())))
           (cons "getFirst" (lambda (self) (let ((xs (jxc-elems (sqv-view self)))) (if (null? xs) (throw-jvm 'NoSuchElementException jolt-nil) (car xs)))))
@@ -536,7 +536,7 @@
   (cond ((jolt-nil? (vector-ref (jhost-state self) 1)) (jx-uoe))
         ((jolt-nil? c) (throw-jvm 'NullPointerException
                                   "Cannot invoke \"java.util.Collection.iterator()\" because \"c\" is null"))
-        (else (fold-left (lambda (added? k) (or (wv-keyset-add self k) added?)) #f (jx-seq-list c)))))
+        (else (fold-left (lambda (added? k) (or (wv-keyset-add self k) added?)) #f (jutil-arg-elems c)))))
 (define wv-key-has (lambda (m k) (jxc-npe-if-nil! k) (hashtable-contains? (hm-tbl m) k)))
 (define (wv-has-value? m v) (jxc-npe-if-nil! v) (hmv-has-value? m v))
 ;; CollectionView's bulk methods: addAll is refused whatever it is given; a null collection is refused before anything is
@@ -545,21 +545,21 @@
 ;; more in it than the map; ValuesView's walks the view.
 (define (wv-bulk kind has? remove!)
   (define (walk self drop?) (cd-iter-remove! self drop?))
-  (list (cons "addAll" (lambda (self c) (jx-uoe)))
+  (list (cons "addAll" (jutil-refusal "addAll"))
         (cons "containsAll"
               (lambda (self c)
                 (let ((m (hmv-map self)))
                   (for-all (lambda (x) (and (not (jolt-nil? x)) (has? m x) #t)) (jutil-arg-elems c)))))
         (cons "removeAll"
               (lambda (self c)
-                (jxc-npe-if-nil! c)
+                (jutil-need-coll c)
                 (let* ((m (hmv-map self)) (n (hashtable-size (hm-tbl m))))
                   (if (or (eq? kind 'value) (fx=? n 0) (and (apm-instance? "java.util.Set" c) (fx>? (cd-size c) n)))
                       (walk self (lambda (x) (cd-has? c x)))
                       (fold-left (lambda (gone? x) (or (remove! m x) gone?)) #f (jxc-elems c))))))
         (cons "retainAll"
               (lambda (self c)
-                (jxc-npe-if-nil! c)
+                (jutil-need-coll c)
                 (walk self (lambda (x) (not (cd-has? c x))))))))
 ;; each removal is one call of the map's, so a racing write cannot slip between
 ;; finding the mapping and removing it

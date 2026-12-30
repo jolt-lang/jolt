@@ -516,7 +516,7 @@
     (al-cnt! self left)))
 ;; removeAll and retainAll: what C holds goes (DROP-HELD? #t) or stays (#f)
 (define (al-remove-held self c drop-held?)
-  (when (jolt-nil? c) (throw-jvm 'NullPointerException jolt-nil))
+  (jutil-need-coll c)
   (let ((n (al-cnt self)))
     (let loop ((i 0) (dead '()))
       (cond ((fx<? i n)
@@ -1480,7 +1480,7 @@
       (for-each (lambda (e)
                   (hm-note-key! self (jolt-nth e 0))
                   (hashtable-set! (hm-tbl self) (jolt-nth e 0) (jolt-nth e 1)))
-                (jutil-arg-elems src))))
+                (jutil-map-arg-elems src))))
 (register-class-ctor! "HashMap"
   (let ((new (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash hm-key=?) '())))))
     (case-lambda
@@ -2019,7 +2019,7 @@
                 (with-chm self (chm-await-key! self k) (chm-store! self k v))))
             (if (hm-hashmap? m)
                 (map-flat (lambda (kv) (make-map-entry (car kv) (cdr kv))) (hm-pairs-ordered m))
-                (jutil-arg-elems m))))
+                (jutil-map-arg-elems m))))
 ;; hashmap's methods, refusing a null key or value as ConcurrentHashMap does;
 ;; fixed arities, so a call allocates nothing for the check
 (register-host-methods! "chm"
@@ -2863,27 +2863,32 @@
                 c))
             ;; a bulk read's: LineNumberingPushbackReader overrides read() alone,
             ;; so it moves no column
-            (define (read1-raw)
-              (let* ((st (jhost-state self)) (pushed (vector-ref st 1)))
-                (cond ((pair? pushed) (vector-set! st 1 (cdr pushed)) (car pushed))
-                      ((vector-ref st 2) (pbr-next st #t))
-                      (else (read-unit (vector-ref st 0))))))
+            (define (read1-raw st)
+              (if (vector-ref st 2) (pbr-next st #t) (read-unit (vector-ref st 0))))
             (pbr-open! (jhost-state self))
             (if (null? rest)
                 (read1)
-                ;; .read(cbuf, off, len) -> one code unit at a time into cbuf, the
-                ;; first blocking and the rest only while the pushback or the
-                ;; wrapped reader has them; count, or -1 at immediate EOF.
+                ;; .read(cbuf, off, len) -> what is pushed back, and then, with room
+                ;; left, one bulk read of the wrapped reader: its first character may
+                ;; block, the rest are only what it has. Count, or -1 at immediate EOF;
+                ;; a wrapped reader found at its end has ended its line, whatever the
+                ;; pushback gave.
                 (let-values (((cbuf off len) (reader-read-buf-args rest)))
-                  (let ((n (reader-fill-available! cbuf off len
-                             (lambda ()
-                               (let ((u (read1-raw)))
-                                 (if (or (jolt-nil? u) (< (jnum->exact u) 0))
-                                     (eof-object)
-                                     (integer->char (jnum->exact u)))))
-                             (lambda () (pbr-ready? self)))))
-                    (when (eqv? n -1) (pbr-end-line! (jhost-state self)))
-                    n))))))
+                  (let ((st (jhost-state self)) (asked? #f))
+                    (reader-fill-available! cbuf off len
+                      (lambda ()
+                        (let ((pushed (vector-ref st 1)))
+                          (if (pair? pushed)
+                              (begin (vector-set! st 1 (cdr pushed))
+                                     (integer->char (jnum->exact (car pushed))))
+                              (let ((u (read1-raw st)))
+                                (if (or (jolt-nil? u) (< (jnum->exact u) 0))
+                                    (begin (unless asked? (pbr-end-line! st)) (eof-object))
+                                    (begin (set! asked? #t)
+                                           (integer->char (jnum->exact u))))))))
+                      (lambda ()
+                        (or (pair? (vector-ref st 1)) (not asked?)
+                            (reader-ready? (vector-ref st 0)))))))))))
         ;; PushbackReader.ready: something pushed back, or the wrapped reader ready
         (cons "ready" pbr-ready?)
         (cons "skip" pbr-skip)

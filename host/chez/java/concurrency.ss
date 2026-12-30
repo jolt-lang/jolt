@@ -4635,8 +4635,7 @@
                     ((number? (car args)) (make-abq* "lbq" (jnum->exact (car args))))
                     ;; (LinkedBlockingQueue. coll) — seeded and unbounded
                     (else (abq-fill! (make-abq* "lbq" lbq-unbounded-capacity)
-                                     (let ((s (jolt-seq (car args))))
-                                       (if (jolt-nil? s) '() (seq->list s)))))))))
+                                     (ctor-collection-elems nm (car args) "iterator")))))))
           '("LinkedBlockingQueue" "java.util.concurrent.LinkedBlockingQueue"))
 (register-host-methods! "abq"
   (list (cons "offer" (lambda (self v . args)

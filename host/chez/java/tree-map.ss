@@ -431,7 +431,7 @@
 ;; ---- constructors ---------------------------------------------------------------------
 (define (tm-fill-map! v m)
   (for-each (lambda (e) (v-put! v (jolt-nth e 0) (jolt-nth e 1)))
-            (jutil-arg-elems m)))
+            (jutil-map-arg-elems m)))
 (define (tm-new-map cmp-obj)
   (make-tm-view "treemap" (tm-make-root cmp-obj) tm-unbounded #f tm-unbounded #f #f))
 ;; a copy of a whole, ascending TreeMap shares the persistent tree
@@ -738,9 +738,13 @@
     (cons "containsAll" (lambda (self c)
                           (tm-every? (lambda (x) (v-contains? self x)) (jutil-arg-elems c))))
     (cons "remove" (lambda (self x) (v-remove-present! self x)))
+    ;; a ConcurrentSkipListSet's own removes each element C gives
     (cons "removeAll" (lambda (self c)
-                        (fold-left (lambda (ch x) (or (v-remove-present! self x) ch)) #f
-                                   (jutil-arg-elems c))))
+                        (if (and (string=? (jhost-tag self) "treeset")
+                                 (tmr-concurrent? (vector-ref (jhost-state self) 0)))
+                            (fold-left (lambda (ch x) (or (v-remove-present! self x) ch)) #f
+                                       (jutil-arg-elems c))
+                            (cd-remove-all! self c))))
     (cons "clear" (lambda (self) (v-clear! self)))
     (cons "iterator" (lambda (self) (ts-iterator self #f)))
     (cons "descendingIterator" (lambda (self) (ts-iterator self #t)))

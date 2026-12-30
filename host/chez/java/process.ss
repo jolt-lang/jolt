@@ -614,7 +614,7 @@
     (for-each (lambda (e)
                 (hashtable-set! h (jolt-str-piece (jolt-nth e 0))
                                   (jolt-str-piece (jolt-nth e 1))))
-              (jutil-arg-elems m))))
+              (jutil-map-arg-elems m))))
 (register-host-methods! "jolt-env-map"
   (list (cons "clear"  (lambda (self) (hashtable-clear! (jhost-state self)) jolt-nil))
         (cons "putAll" (lambda (self m) (proc-env-put-all! self m) jolt-nil))

@@ -1707,6 +1707,14 @@
   (case-lambda
     ((x) (string-value-of-chars x))
     ((x offset count) (string-value-of x offset count))))
+;; String.join takes CharSequences, so a number, keyword or character among the
+;; elements is the JDK's ClassCastException. nil is "null".
+(define (string-join-element x)
+  (cond ((string? x) x)
+        ((or (jolt-nil? x) (rd-instance-of? "java.lang.CharSequence" x)) (java-string-of x))
+        (else (throw-jvm 'ClassCastException
+                         (string-append "class " (jolt-class-name x)
+                                        " cannot be cast to class java.lang.CharSequence")))))
 (register-class-statics! "String"
   (list (cons "CASE_INSENSITIVE_ORDER" string-ci-comparator)
         (cons "valueOf" string-value-of)
@@ -1720,7 +1728,7 @@
                                              (not (string? (car parts))))
                                         (or (iterable->list (car parts)) (seq->list (jolt-seq (car parts))))
                                         parts)))
-                         (str-join-strs (map java-string-of items)
+                         (str-join-strs (map string-join-element items)
                                         (jolt-str-piece delim)))))
         ;; String.format([Locale] fmt, Object...): jvm-format-string below
         ;; a nil first argument is the format, not a Locale, unless a format

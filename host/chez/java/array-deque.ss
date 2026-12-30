@@ -210,8 +210,7 @@
 ;; started with, adding each element at the end, and then finds its tail moved:
 ;; every element is in twice and the call is a ConcurrentModificationException.
 (define (dq-add-all! self c)
-  (when (jolt-nil? c) (throw-jvm 'NullPointerException jolt-nil))
-  (let* ((xs (seq->list (jolt-seq c))) (s (dq-size self))
+  (let* ((xs (jutil-arg-elems c)) (s (dq-size self))
          (needed (fx- (fx+ s (length xs) 1) (vector-length (dq-es self)))))
     (when (fx>? needed 0) (dq-grow! self needed))
     (for-each (lambda (x) (dq-add-last! self x)) xs)
@@ -411,8 +410,8 @@
     (cons "clear" dq-clear!)
     (cons "addAll" dq-add-all!)
     (cons "removeIf" (lambda (self p) (dq-bulk-remove! self (lambda (x) (jolt-fi-call p "test" x)))))
-    (cons "removeAll" (lambda (self c) (dq-npe-if-nil c) (dq-bulk-remove! self (lambda (x) (cd-has? c x)))))
-    (cons "retainAll" (lambda (self c) (dq-npe-if-nil c) (dq-bulk-remove! self (lambda (x) (not (cd-has? c x))))))
+    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (dq-bulk-remove! self (lambda (x) (cd-has? c x)))))
+    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (dq-bulk-remove! self (lambda (x) (not (cd-has? c x))))))
     (cons "forEach" dq-for-each)
     (cons "iterator" (lambda (self) (make-dq-iterator self #f)))
     (cons "descendingIterator" (lambda (self) (make-dq-iterator self #t)))

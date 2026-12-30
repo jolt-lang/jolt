@@ -28,12 +28,36 @@
 ;; java.util's bulk methods (addAll, containsAll, removeAll, retainAll, putAll)
 ;; read the collection they are given before anything else, so a null one is a
 ;; NullPointerException even on an empty receiver. jolt-seq of nil is empty, which
-;; made (.retainAll s nil) clear s: a method that takes a collection reads it
-;; through jutil-arg-elems, or checks it with jutil-need-arg when it only asks it
-;; questions. jutil-elems->arg makes such an argument of a list of elements
-;; (list->cseq of none is nil).
+;; made (.retainAll s nil) clear s, and it reads a map, a string and an array, which
+;; are no Collection: a method that takes a collection reads it through
+;; jutil-arg-elems, or checks it with jutil-need-coll when it only asks it
+;; questions, and one that takes a Map reads its entries through
+;; jutil-map-arg-elems. jutil-elems->arg makes such an argument of a list of
+;; elements (list->cseq of none is nil).
 (define (jutil-need-arg x) (when (jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil)))
-(define (jutil-arg-elems c) (jutil-need-arg c) (seq->list (jolt-seq c)))
+(define (jutil-need-instance x cls)
+  (jutil-need-arg x)
+  (jolt-checkcast cls x))
+(define (jutil-need-coll c)
+  (unless (or (pvec? c) (cseq? c)) (jutil-need-instance c "java.util.Collection")))
+(define (jutil-arg-elems c) (jutil-need-coll c) (seq->list (jolt-seq c)))
+(define (jutil-map-arg-elems m)
+  (unless (pmap? m) (jutil-need-instance m "java.util.Map"))
+  (seq->list (jolt-seq m)))
+;; What a call by name of a bulk method checks of its last argument before the
+;; method runs, so one that refuses every change still refuses a map as an
+;; argument first. A null one is the method's own to refuse.
+(define (jutil-check-bulk-arg! name args)
+  (when (pair? args)
+    (let ((c (list-ref args (fx- (length args) 1))))
+      (unless (jolt-nil? c)
+        (cond ((member name '("addAll" "containsAll" "removeAll" "retainAll")) (jutil-need-coll c))
+              ((string=? name "putAll") (jutil-need-instance c "java.util.Map")))))))
+;; the method NAME of a collection that refuses to change
+(define (jutil-refusal name)
+  (lambda (self . args)
+    (jutil-check-bulk-arg! name args)
+    (throw-jvm 'UnsupportedOperationException jolt-nil)))
 (define (jutil-elems->arg xs) (if (null? xs) jolt-empty-list (list->cseq xs)))
 ;; AbstractCollection.addAll on a view whose add refuses: false for no elements
 (define (jutil-view-add-all self c)
