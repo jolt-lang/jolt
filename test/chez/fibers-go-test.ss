@@ -368,33 +368,63 @@
 (ok "7c. :default registered nothing on b" (null? (async-chan-alt-takers (jv-nth r7c 2))))
 
 ;; --- 8. :priority holds while the ports are looked at -------------------------
-;; Both ports are filled right after the first was found empty, the first of them
-;; first. The alts! must still answer the first: it was filled earlier and it has
-;; the higher priority. Each way of trying a port is wrapped, so the values come in
-;; at that point whichever one the alts! uses.
+;; An earlier port becomes ready and then a later one does, both right after the
+;; alts! found its AT-th port not ready. It must still answer the earlier: that
+;; was ready first and has the higher priority. Each way of trying a port is
+;; wrapped, so FILL! runs at that point whichever one the alts! uses.
 (printf "\n== 8. :priority and a value that comes meanwhile ==\n")
-(define (alts-filled-meanwhile)
-  (let* ((c1 (jolt-async-chan 1)) (c2 (jolt-async-chan 1))
-         (now ac-alts-now) (step ac-alts-step!)
-         (filled? #f)
-         (fill! (lambda (r)
-                  (unless filled?
-                    (set! filled? #t)
-                    (jolt-async-give c1 'first)
-                    (jolt-async-give c2 'second))
-                  r)))
+(define (alts-filled-after at ports fill!)
+  (let* ((now ac-alts-now) (after ac-alts-now/after) (step ac-alts-step!)
+         (tried 0)
+         (count! (lambda (r)
+                   (set! tried (+ tried 1))
+                   (when (= tried at) (fill!))
+                   r)))
     (dynamic-wind
       (lambda ()
-        (set! ac-alts-now (lambda (port) (let ((r (now port))) (if r r (fill! r)))))
-        (set! ac-alts-step! (lambda (h ch put? v) (fill! (step h ch put? v)))))
-      (lambda () (jv-nth (jolt-async-do-alts (jolt-vector c1 c2) #t) 0))
-      (lambda () (set! ac-alts-now now) (set! ac-alts-step! step)))))
-(ok "8a. filled after the first try" (eq? 'first (alts-filled-meanwhile)))
+        (set! ac-alts-now (lambda (port) (let ((r (now port))) (if r r (count! r)))))
+        (set! ac-alts-now/after (lambda (ps k) (let ((r (after ps k))) (if r r (count! r)))))
+        (set! ac-alts-step! (lambda (h ch put? v) (count! (step h ch put? v)))))
+      (lambda () (jolt-async-do-alts ports #t))
+      (lambda ()
+        (set! ac-alts-now now) (set! ac-alts-now/after after) (set! ac-alts-step! step)))))
+(define (alts-two-filled)
+  (let ((c1 (jolt-async-chan 1)) (c2 (jolt-async-chan 1)))
+    (jv-nth (alts-filled-after 1 (jolt-vector c1 c2)
+              (lambda () (jolt-async-give c1 'first) (jolt-async-give c2 'second)))
+            0)))
+(ok "8a. filled after the first try" (eq? 'first (alts-two-filled)))
 ;; the same with the fast pass out of the way
-(let ((now ac-alts-now))
+(let ((now ac-alts-now) (after ac-alts-now/after))
   (set! ac-alts-now (lambda (port) #f))
-  (ok "8b. filled after the first registration" (eq? 'first (alts-filled-meanwhile)))
-  (set! ac-alts-now now))
+  (set! ac-alts-now/after (lambda (ports k) #f))
+  (ok "8b. filled after the first registration" (eq? 'first (alts-two-filled)))
+  (set! ac-alts-now now)
+  (set! ac-alts-now/after after))
+(let ((c1 (jolt-async-chan 1)) (c2 (jolt-async-chan 1)) (c3 (jolt-async-chan 1)))
+  (ok "8c. the first of three filled after the second was tried"
+      (eq? 'first (jv-nth (alts-filled-after 2 (jolt-vector c1 c2 c3)
+                            (lambda () (jolt-async-give c1 'first) (jolt-async-give c3 'third)))
+                          0))))
+(let ((c1 (jolt-async-chan 1)) (c2 (jolt-async-chan 1)))
+  (jolt-async-give c1 'old)
+  (ok "8d. room made for a put before a take could be served"
+      (eq? c1 (jv-nth (alts-filled-after 1 (jolt-vector (jolt-vector c1 'new) c2)
+                        (lambda () (jolt-async-take c1) (jolt-async-give c2 'second)))
+                      1))))
+(let ((c1 (jolt-async-chan)) (c2 (jolt-async-chan 1)))
+  (ok "8e. an earlier port closed before a later one was filled"
+      (eq? c1 (jv-nth (alts-filled-after 1 (jolt-vector c1 c2)
+                        (lambda () (jolt-async-close! c1) (jolt-async-give c2 'second)))
+                      1))))
+;; and a later port that is the only one ready is taken without registering
+(let ((c1 (jolt-async-chan 1)) (c2 (jolt-async-chan 1)) (step ac-alts-step!) (steps 0))
+  (jolt-async-give c2 'second)
+  (set! ac-alts-step! (lambda args (set! steps (+ steps 1)) (apply step args)))
+  (let ((r (jolt-async-do-alts (jolt-vector c1 c2) #t)))
+    (set! ac-alts-step! step)
+    (ok "8f. only the later port ready: no registering pass"
+        (and (eq? 'second (jv-nth r 0)) (= steps 0)))))
 
 (printf "\nfibers-go-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)
