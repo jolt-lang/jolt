@@ -2340,6 +2340,11 @@
   {:suite "hostshim" :expr "(__register-eq! (fn [a b] (or (string? a) (string? b))) (fn [a b] false))" :expected :throws}
   {:suite "hostshim" :expr "(jolt.host/table? (jolt.host/tagged-table :t))" :expected "true"}
   {:suite "hostshim" :expr "(jolt.host/table? \"x\")" :expected "false"}
+  ;; a java.time value is a host table whose fields are fixed: it answers ref-get
+  ;; as a tagged table does, by either type key, and refuses a write
+  {:suite "hostshim" :label "a java.time value reads as a host table and cannot be written"
+   :expr "(let [d (java.time.LocalDate/ofEpochDay 5) g (fn [k] (jolt.host/ref-get d k))] [(jolt.host/table? d) (g :epoch-day) (g :jolt/type) (g :jolt.time/type) (g :nope) (try (jolt.host/ref-put! d :epoch-day 6) (catch Exception _ :refused)) (g :epoch-day)])"
+   :expected "[true 5 :jolt.time/local-date :jolt.time/local-date nil :refused 5]"}
   ;; telemetry — the observability primitives off Chez's clocks and collector.
   ;; The two clocks are deliberately distinct: wall-nanos is the epoch timestamp a
   ;; span reports, mono-nanos is what its DURATION must be measured with.
