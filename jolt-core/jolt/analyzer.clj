@@ -47,7 +47,8 @@
             [jolt.analyzer.diagnostics :refer [*positioned-form-box* *expansion-box*
                                                *macro-run-box* analysis-error
                                                resolve-error as-analysis-diagnostic
-                                               current-form-position deny-private]]
+                                               current-form-position deny-private
+                                               deny-macro-value check-def-form]]
             [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
@@ -690,27 +691,6 @@
         node))
     (if pos (assoc node :pos pos) node)))
 
-;; The shape of a (def name docstring? value?) form, checked.
-(defn- check-def-form [items]
-  ;; The reference's arity rule: a docstring may sit between name and value, so
-  ;; four elements are allowed only when the third is a string.
-  (let [n (count items)]
-    (when (< n 2)
-      (analysis-error :analyze/invalid-def "Too few arguments to def"))
-    (when (or (> n 4) (and (= n 4) (not (string? (nth items 2)))))
-      (analysis-error :analyze/invalid-def "Too many arguments to def")))
-  ;; ^{:map} metadata reads as (def (with-meta name m) v): the metadata is a
-  ;; runtime expression, which a def's name can't be.
-  (when-not (form-sym? (nth items 1))
-    ;; :arg 1 — the name is the second element of the def form. A keyword or a
-    ;; number carries no reader metadata, so its position cannot come from the
-    ;; form itself; the reporter recovers it by scanning the source, and this
-    ;; says which element to scan to.
-    (analysis-error :analyze/invalid-def
-                    "First argument to def must be a Symbol"
-                    {:jolt.error/arg 1
-                     :jolt.error/note "the name must be a symbol"})))
-
 ;; [init node-meta] for a def whose name is hinted TAG. A ^double/^long hint on a
 ;; defn's name applies to all arities of its fn, where no class is around the defn:
 ;; the reference's defn hands the tag to its fn as :rettag, which one inside a let
@@ -1230,17 +1210,6 @@
               :target target
               :args (mapv #(analyze ctx % env) (drop 2 items))}]
     (if cls (stamp-prim-ret ctx (assoc node :target-class cls) env) node)))
-
-;; A macro referenced in VALUE position — a bare reference or an argument, never
-;; the head of a call (a macro head macroexpands in analyze-list before this is
-;; reached) — is a real compile error on the JVM: "Can't take value of a macro:
-;; #'ns/name". A plain throw, so it surfaces as the program's own error.
-;; #'foo and (var foo) of a macro are handled in
-;; `analyze` (form-var-value?) and analyze-special ("var") and never reach here.
-(defn- deny-macro-value [ctx form r]
-  (when (form-macro? ctx form)
-    (analysis-error :analyze/invalid-macro-value
-           (str "Can't take value of a macro: #'" (:ns r) "/" (:name r)))))
 
 ;; instance? is a macro on jolt (so it can quote a bare class name — the class
 ;; model has no evaluable Class for every name), but the JVM has it as a plain fn,
