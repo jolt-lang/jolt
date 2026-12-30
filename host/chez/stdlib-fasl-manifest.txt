@@ -77,6 +77,7 @@ jolt.gpu.lower
 jolt.gpu.matrix
 jolt.gpu.metal
 jolt.gpu.msl
+jolt.gpu.operand
 jolt.gpu.spirv
 jolt.gpu.vulkan
 jolt.image

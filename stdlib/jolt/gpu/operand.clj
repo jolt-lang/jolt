@@ -1,0 +1,92 @@
+(ns jolt.gpu.operand
+  "What jolt.gpu.matrix, jolt.gpu.linalg and jolt.gpu.backprop share: the shapes
+  of operands that are buffers or nested vectors, refusals, buffers made for the
+  time of a call or for its answer, and elementwise kernels. Not an API: call
+  those namespaces.
+
+  who is the name of the namespace that raises."
+  (:require [clojure.walk :as walk]
+            [jolt.gpu :as gpu]))
+
+(defn- illegal! [who & msg]
+  (throw (IllegalArgumentException. (apply str who ": " msg))))
+
+;; --- shapes ----------------------------------------------------------------------
+
+(defn dims
+  "The shape of a buffer or of nested vectors; [] of a number."
+  [who x]
+  (cond (gpu/buffer? x) (gpu/shape x)
+        (sequential? x) (let [ds (distinct (map #(dims who %) x))]
+                          (when (next ds) (illegal! who "the rows of a matrix must have the same length"))
+                          (into [(count x)] (first ds)))
+        :else []))
+
+(defn shown
+  "Shape ds as an error message has it."
+  [ds]
+  (if (seq ds) (apply str (interpose "x" ds)) "a number"))
+
+(defn refusal [what & ds] (str what " cannot take " (apply str (interpose " and " (map shown ds)))))
+
+(defn fit!
+  "Raise unless ok; what is the operation and xs its operands."
+  [who ok what & xs]
+  (when-not ok (illegal! who (apply refusal what (map #(dims who %) xs)))))
+
+(defn writable!
+  "Raise unless x, which the operation what writes and calls nm, is a buffer."
+  [who what nm x]
+  (when-not (gpu/buffer? x) (illegal! who what " writes " nm ", so it must be a buffer")))
+
+;; --- buffers ---------------------------------------------------------------------
+
+(defn on-gpu? [& xs] (boolean (some gpu/buffer? xs)))
+
+(defn close! [b] (.close ^java.io.Closeable b))
+
+(defn fresh
+  "A new :float buffer of these extents, given to f, which fills it."
+  [extents f]
+  (let [b (apply gpu/buffer :float extents)]
+    (try (f b) b (catch Throwable t (close! b) (throw t)))))
+
+(defn with-buffers
+  "f of xs with the vectors among them made buffers, which are closed after it: a
+  batch keeps their memory until its kernels are done."
+  [xs f]
+  (let [made (volatile! [])]
+    (try (apply f (mapv #(if (gpu/buffer? %) % (let [b (gpu/buffer :float %)] (vswap! made conj b) b)) xs))
+         (finally (run! close! @made)))))
+
+;; --- elementwise -----------------------------------------------------------------
+
+(defn each
+  "f over the numbers of vectors of one shape."
+  [f x & ys]
+  (if (sequential? x) (apply mapv (partial each f) x ys) (apply f x ys)))
+
+(defn dense? [x] (or (not (gpu/buffer? x)) (gpu/contiguous? x)))
+
+(defn cube
+  "x, of three dimensions at most, with three."
+  [x]
+  (if (gpu/buffer? x) (gpu/__pad x 3) (nth (iterate vector x) (- 3 (count (dims "jolt.gpu" x))))))
+
+(defmacro cells!
+  "For every cell of bufs, buffers of one shape, set out's to the value of expr,
+  in which a buffer's name is its element: [out expr ...]. Runs over the elements
+  in order, or, when one is a view with gaps, over three dimensions."
+  [scalars bufs sets]
+  (let [element (into {} (map (juxt identity #(gensym (name %)))) bufs)
+        outs (partition 2 sets)
+        read? (set (filter symbol? (tree-seq coll? seq (map second outs))))
+        body (fn [idx]
+               `(let [~@(mapcat (fn [b] [(element b) `(aget ~b ~@idx)]) (filter read? bufs))]
+                  ~@(for [[out expr] outs] `(aset ~out ~@idx ~(walk/postwalk-replace element expr)))))
+        [i j k d h w] (map gensym '[i j k d h w])
+        floats (fn [v] (with-meta v {:tag 'floats}))]
+    `(if (and ~@(map (fn [b] `(dense? ~b)) bufs))
+       (gpu/kernel [~@scalars ~@(map floats bufs)] [~i (alength ~(ffirst outs))] ~(body [i]))
+       (let [~@(mapcat (fn [b] [b `(cube ~b)]) bufs)]
+         (gpu/kernel [~@scalars ~@(map (fn [b] (floats [b d h w])) bufs)] [~i ~d ~j ~h ~k ~w] ~(body [i j k]))))))
