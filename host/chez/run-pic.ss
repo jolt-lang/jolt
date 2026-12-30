@@ -183,7 +183,7 @@
 ;; same proto/method must still use the PIC path and never devirt-resolve-fl.
 (let* ((set-record-shapes!   (var-deref "jolt.passes.types" "set-record-shapes!"))
        (set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
-       (wp-infer!            (var-deref "jolt.passes.types" "wp-infer!"))
+       (wp-infer!            (var-deref "jolt.passes.types.whole" "wp-infer!"))
        (contagion-prepass!    (var-deref "jolt.backend-scheme" "contagion-prepass!"))
        (contagion-prepass-done! (var-deref "jolt.backend-scheme" "contagion-prepass-done!"))
        (reset-clone-prepass!  (var-deref "jolt.backend-scheme" "reset-clone-prepass!")))

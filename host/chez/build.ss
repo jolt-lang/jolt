@@ -1261,9 +1261,9 @@
 ;; devirtualizes protocol calls at those sites (the back end reads the resulting
 ;; :hint/:devirt annotations). Optimized builds only; registries come from the
 ;; runtime tables populated as the app loaded.
-(define jolt-wp-infer!             (var-deref "jolt.passes.types" "wp-infer!"))
-(define jolt-wp-explain!           (var-deref "jolt.passes.types" "wp-explain!"))
-(define jolt-wp-converged?         (var-deref "jolt.passes.types" "wp-converged?"))
+(define jolt-wp-infer!             (var-deref "jolt.passes.types.whole" "wp-infer!"))
+(define jolt-wp-explain!           (var-deref "jolt.passes.types.whole" "wp-explain!"))
+(define jolt-wp-converged?         (var-deref "jolt.passes.types.whole" "wp-converged?"))
 (define jolt-wp-set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define jolt-wp-set-proto-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
 (define jolt-wp-host-record-shapes (var-deref "jolt.host" "record-shapes"))

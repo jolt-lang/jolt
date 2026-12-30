@@ -1,15 +1,15 @@
 (ns jolt.passes
   "IR optimization passes (nanopass-lite) + the inference/checking
-  driver. Façade over three weakly-coupled namespaces, loaded with the compiler:
+  driver. Façade over weakly-coupled namespaces, loaded with the compiler:
 
     jolt.passes.fold    — const-fold (always-on) + the shared const-shape predicate.
     jolt.passes.inline  — inline + flatten-lets + scalar-replace (direct-link only).
-    jolt.passes.types   — collection-type inference + success-type checking
-                          (RFC 0006) + the inter-procedural driver API.
+    jolt.passes.types   — type inference + success-type checking (RFC 0006).
+    jolt.passes.types.whole — the whole-program driver over that inference.
 
   run-passes (below) is the single entry the back end applies to every analyzed
-  form. The host reaches the driver/checker fns (check-form, wp-infer!,
-  take-diags!, …) in jolt.passes.types directly, by var name.
+  form. The host reaches the checker (check-form, take-diags!, …) and the driver
+  (wp-infer!, …) in those two directly, by var name.
 
   Portable Clojure: kernel-tier fns + seed primitives only."
   (:require [jolt.host :refer [inline-enabled? guarded-inline? inference-enabled? record-shapes protocol-methods
@@ -142,7 +142,7 @@
 ;; loads, which the runtime manifest does well before loader.ss (jolt#879).
 (def ^:private ir-validate? (jolt.host/getenv "JOLT_IR_VALIDATE"))
 ;; JOLT_WP_TRACE=1 also reports each def whose inline fixpoint ran more than one
-;; round (see jolt.passes.types wp-trace?).
+;; round (see jolt.passes.types.whole wp-trace?).
 (def ^:private wp-trace? (jolt.host/getenv "JOLT_WP_TRACE"))
 ;; JOLT_PASS_TRACE=1 accumulates each run-passes phase's wall time and prints a
 ;; window sum every 500 timed phases, so where a build's per-form cost sits can

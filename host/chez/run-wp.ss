@@ -1,4 +1,4 @@
-;; run-wp.ss — whole-program param-type fixpoint gate (jolt.passes.types/wp-infer!).
+;; run-wp.ss — whole-program param-type fixpoint gate (jolt.passes.types.whole/wp-infer!).
 ;;
 ;; run-infer.ss drives the per-form inference; this drives the inter-procedural
 ;; driver: analyze a multi-def unit, run wp-infer!, and assert that a record type
@@ -13,7 +13,7 @@
 (define run-inference      (var-deref "jolt.passes.types" "run-inference"))
 (define set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
-(define wp-infer!          (var-deref "jolt.passes.types" "wp-infer!"))
+(define wp-infer!          (var-deref "jolt.passes.types.whole" "wp-infer!"))
 (define param-seeds-for    (var-deref "jolt.passes.types" "param-seeds-for"))
 (define reinfer-def        (var-deref "jolt.passes.types" "reinfer-def"))
 (define infer-body         (var-deref "jolt.passes.types" "infer-body"))

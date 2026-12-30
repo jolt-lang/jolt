@@ -1,7 +1,7 @@
 (ns jolt.passes.types.explain
   "The report JOLT_WP_EXPLAIN prints: the type whole-program inference gave each
   fn param and record field, and why for each it left untyped. Pure over the
-  solution jolt.passes.types/wp-explain! hands it: the last field round and what
+  solution jolt.passes.types.whole/wp-explain! hands it: the last field round and what
   it was derived from."
   (:require [clojure.string :as str]
             [jolt.passes.types.lattice :refer

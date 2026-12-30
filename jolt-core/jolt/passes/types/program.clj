@@ -1,8 +1,8 @@
 (ns jolt.passes.types.program
-  "Bookkeeping of the whole-program fixpoint (jolt.passes.types/wp-infer!): which
+  "Bookkeeping of the whole-program fixpoint (jolt.passes.types.whole): which
   defs it types, the param slots their callers fill, the memo that skips a node
   whose inputs did not move, and the seeds picked from the result. No inference
-  walk here; jolt.passes.types drives it and folds each walk's outputs in."
+  walk here; the driver folds each walk's outputs in."
   (:require [jolt.ir :refer [reduce-ir-children]]
             [jolt.host :refer [dl-mark]]
             [jolt.passes.types.lattice :refer [join]]

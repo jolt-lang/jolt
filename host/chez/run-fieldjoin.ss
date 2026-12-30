@@ -22,7 +22,7 @@
 (define analyze             (var-deref "jolt.analyzer" "analyze"))
 (define set-record-shapes!  (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define set-protocol-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
-(define wp-infer!           (var-deref "jolt.passes.types" "wp-infer!"))
+(define wp-infer!           (var-deref "jolt.passes.types.whole" "wp-infer!"))
 (define run-passes          (var-deref "jolt.passes" "run-passes"))
 (define emit                (var-deref "jolt.backend-scheme" "emit"))
 (define U ((var-deref "jolt.passes.types" "new-unit")))
