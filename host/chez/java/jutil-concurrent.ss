@@ -607,7 +607,7 @@
     (map (lambda (e) (case kind ((key) (he-key e)) ((value) (he-val e)) (else (ht-live-entry h e))))
          (with-ht h (ht-entry-list h)))))
 (define (ht-has-entry? h x)
-  (let ((kv (or (jolt-host-entry x) (and (jolt-map-entry? x) (cons (jolt-nth x 0) (jolt-nth x 1))))))
+  (let ((kv (map-entry-kv x)))
     (and kv (not (jolt-nil? (car kv)))
          (let ((e (ht-find h (car kv)))) (and e (objects-equals? (he-val e) (cdr kv)))))))
 (jx-class! "jx-hashtable-keyset" "java.util.Hashtable$KeySet" '("java.util.AbstractSet"))
@@ -625,7 +625,7 @@
 (jx-class! "jx-hashtable-entryset" "java.util.Hashtable$EntrySet" '("java.util.AbstractSet"))
 (register-host-methods! "jx-hashtable-entryset"
   (htv-methods 'entry ht-has-entry?
-               (lambda (h x) (if (ht-has-entry? h x) (begin (ht-remove! h (car (or (jolt-host-entry x) (cons (jolt-nth x 0) #f)))) #t) #f))))
+               (lambda (h x) (if (ht-has-entry? h x) (begin (ht-remove! h (car (map-entry-kv x))) #t) #f))))
 (jx-register! "jx-hashtable-entryset" 'entries (lambda (v) (htv-elems 'entry v)) (lambda (v) (ht-count (htv-table v)))
               (lambda (v x) (ht-has-entry? (htv-table v) x)) #f)
 

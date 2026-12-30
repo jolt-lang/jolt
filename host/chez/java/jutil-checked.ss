@@ -237,7 +237,7 @@
 ;; new ones. State #(entry-set value-type).
 (define (jxk-entryset-elems s) (jxk-entries (jxw-elems s) (jxk-type s)))
 (define (jxk-entry-arg? x)
-  (or (jolt-map-entry? x) (jutil-entry? x) (jutil-entry-instance? x)))
+  (or (jolt-map-entry? x) (jolt-host-entry? x)))
 (jx-class! "jx-checked-entryset" "java.util.Collections$CheckedMap$CheckedEntrySet" '("java.util.Set"))
 (jx-register! "jx-checked-entryset" 'entries jxk-entryset-elems jxw-count jxw-contains #f)
 (register-host-methods! "jx-checked-entryset"

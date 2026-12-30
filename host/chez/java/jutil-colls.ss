@@ -476,26 +476,24 @@
           (cons "equals" (lambda (self o) (jutil-entry-java-equals? self o)))
           (cons "hashCode" (lambda (self) (jutil-entry-hash self))))))
 (define (jutil-entry? x) (eq? (jutil-any-kind x) 'entry))
-;; Any other java.util.Map.Entry (a reify/deftype user type) is expensive to
-;; recognize: only jrec/jreify values can be one, so gate the instance walk
-;; before it runs on every LazySeq/Queue/nth-fallback value.
+;; A deftype, reify or proxy that is a java.util.Map$Entry; anything else is no
+;; instance without the walk.
 (define (jutil-entry-instance? x)
-  (and (or (jrec? x) (jreify? x))
-       (not (jolt-nil? x))
-       (instance-check "java.util.Map$Entry" x)
-       #t))
+  (and (or (jrec? x) (jreify? x)) (rd-instance-of? "java.util.Map$Entry" x)))
+(define (jutil-entry-ref x i)
+  (let ((e (jutil-tag-entry x)))
+    (if e
+        (let ((kv ((vector-ref e 1) x))) (if (eqv? i 0) (car kv) (cdr kv)))
+        (record-method-dispatch x (if (eqv? i 0) "getKey" "getValue") jolt-nil))))
 (define (jutil-entry-kv x)
   (let ((e (jutil-tag-entry x)))
-    (cond
-      ((and e (eq? (vector-ref e 0) 'entry)) ((vector-ref e 1) x))
-      ;; any other java.util.Map.Entry (a reify/deftype user type) reads
-      ;; through its own getKey / getValue, as Map.Entry.equals expects
-      ((and (not (jolt-map-entry? x))
-            (jutil-entry-instance? x))
-       (cons (record-method-dispatch x "getKey" jolt-nil)
-             (record-method-dispatch x "getValue" jolt-nil)))
-      (else #f))))
+    (cond (e (and (eq? (vector-ref e 0) 'entry) ((vector-ref e 1) x)))
+          ((jutil-entry-instance? x)
+           (let ((k (jutil-entry-ref x 0))) (cons k (jutil-entry-ref x 1))))
+          (else #f))))
 (set! jolt-host-entry jutil-entry-kv)
+(set! jolt-host-entry? (lambda (x) (or (jutil-entry? x) (jutil-entry-instance? x))))
+(set! jolt-host-entry-ref jutil-entry-ref)
 (define (jutil-entry-string-of x)
   (let ((kv (jutil-entry-kv x)))
     (string-append (jutil-elem-string x (car kv)) "=" (jutil-elem-string x (cdr kv)))))
@@ -505,10 +503,7 @@
 ;; Map.Entry.equals: any Map.Entry (a persistent map entry included) whose key
 ;; and value are Objects.equals to this one's
 (define (jutil-entry-java-equals? a b)
-  (let ((ka (jutil-entry-kv a))
-        (kb (cond ((jutil-entry-kv b))
-                  ((jolt-map-entry? b) (cons (jolt-nth b 0) (jolt-nth b 1)))
-                  (else #f))))
+  (let ((ka (jutil-entry-kv a)) (kb (map-entry-kv b)))
     (and ka kb (objects-equals? (car ka) (car kb)) (objects-equals? (cdr ka) (cdr kb)) #t)))
 (define (jutil-entry-hash x)
   (let ((kv (jutil-entry-kv x)))
@@ -516,7 +511,7 @@
 (register-count-arm! jutil-entry? (lambda (x) 2))
 ;; map-entry? is (instance? java.util.Map$Entry x) on the JVM
 (def-var! "clojure.core" "map-entry?"
-  (lambda (x) (or (jolt-map-entry? x) (jutil-entry? x) (jutil-entry-instance? x))))
+  (lambda (x) (or (jolt-map-entry? x) (jolt-host-entry? x))))
 
 ;; ---- host Comparator objects -------------------------------------------------------
 ;; The comparator seam (natives-seq.ss jolt-comparator-fn) asks whether a value

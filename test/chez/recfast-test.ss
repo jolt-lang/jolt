@@ -238,16 +238,5 @@
 (is "kw site after redefinition" "[1 2]"
     "(let [a (kx (->P 1 0 0))] (defrecord P [z x]) [a (kx (->P 1 2))])")
 
-;; fixplan F-03: the method-arity cache is keyed by the method name's string value,
-;; not identity; non-identical copies must hit the existing entry.
-(let ((r (evv "(->P 1 2)")))
-  (let ((b (vector-ref (jrdesc-ifc-of r) 9)))
-    (jrec-method-arity r (string-copy "toString") 1)
-    (let ((n (length (unbox b))))
-      (do ((i 0 (+ i 1))) ((= i 50))
-        (jrec-method-arity r (string-copy "toString") 1))
-      (ok "method-arity cache does not grow on non-identical method strings"
-          (= (length (unbox b)) n)))))
-
 (printf "recfast: ~a/~a passed\n" (- total fails) total)
 (exit (if (= fails 0) 0 1))

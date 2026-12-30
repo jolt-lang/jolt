@@ -272,13 +272,8 @@
             ;; slot 8: instance?'s own-type answer per class NAME
             ;; (jrec-declares-class?, records-interop.ss), keyed eq? like slot 7.
             (make-weak-eq-hashtable)
-            ;; slot 9: jrec-method-arity's answers, a box holding an immutable
-            ;; alist of method name -> ((nargs . impl) …), looked up by string=?
-            ;; so non-eq? copies of a method name hit too. Readers take the
-            ;; current list lock-free; writers copy it under jrdesc-ifc-mutex
-            ;; and publish with a release barrier, so no reader walks a mutable
-            ;; hashtable being resized.
-            (box '())
+            ;; slot 9: jrec-method-arity's answers, method name -> ((nargs . impl) …)
+            (make-weak-eq-hashtable)
             ;; slot 10: satisfies?'s answer per protocol NAME (records-dispatch.ss)
             (make-weak-eq-hashtable)
             ;; slot 11: jrec-type-isa?'s answer per interface NAME
@@ -458,15 +453,9 @@
 ;; call and iface-method. Same cache, same keying; find-method-any-protocol-arity
 ;; decides, then an interface's default method of that arity (Map.remove(k, v), of
 ;; a type that writes remove(k)).
-(define (jrec-find-arity-entry method al)
-  (let loop ((al al))
-    (cond ((null? al) #f)
-          ((string=? (caar al) method) (car al))
-          (else (loop (cdr al))))))
 (define (jrec-method-arity x method nargs)
-  (let* ((b (vector-ref (jrdesc-ifc-of x) 9))
-         (e (jrec-find-arity-entry method (unbox b)))
-         (hit (and e (assv nargs (cdr e)))))
+  (let* ((t (vector-ref (jrdesc-ifc-of x) 9))
+         (hit (assv nargs (hashtable-ref t method '()))))
     (if hit
         (cdr hit)
         ;; (.f x) reads field f unless the class has a method f
@@ -475,17 +464,8 @@
                         (find-method-any-protocol-arity (jrec-rtag x) method nargs)))
                (m (or own (and iface-default-hook (iface-default-hook x method (fx- nargs 1))))))
           (jolt-with-mutex jrdesc-ifc-mutex
-            (let* ((cur (unbox b))
-                   (e2 (jrec-find-arity-entry method cur))
-                   (al (if e2 (cdr e2) '()))
-                   (hit2 (assv nargs al)))
-              (if hit2
-                  (cdr hit2)
-                  (let ((new (cons (cons method (cons (cons nargs m) al))
-                                   (if e2 (remq e2 cur) cur))))
-                    (memory-order-release)
-                    (set-box! b new)
-                    m))))))))
+            (hashtable-set! t method (cons (cons nargs m) (hashtable-ref t method '()))))
+          m))))
 
 ;; A CharSequence is not a collection, but three of RT's entry points name one
 ;; anyway — RT.count is its length, RT.seq walks its characters, RT.nth reads one
@@ -843,7 +823,7 @@
 (define (jrec-plain-conj coll x)
   (cond ((pmap? x) (pmap-fold-fwd x (lambda (k v c) (jolt-assoc1 c k v)) coll))
         ((jolt-nil? x) coll)
-        ((or (pvec? x) (jolt-host-entry x)) (jrec-conj-entry coll x))
+        ((or (pvec? x) (jolt-host-entry? x)) (jrec-conj-entry coll x))
         (else (let loop ((s (jolt-seq x)) (c coll))
                 (if (jolt-nil? s)
                     c
@@ -911,6 +891,10 @@
          (and (reify-isa? x "clojure.lang.Sequential")
               #t))
         (else #f)))
+;; One that is a java.util.RandomAccess, which nth asks ahead of Map.Entry and
+;; Sequential: a lazy seq, or anything else that cannot be, pays no instance walk.
+(define (self-random-access? x)
+  (and (or (jrec? x) (jreify? x)) (rd-instance-of? "java.util.RandomAccess" x)))
 ;; The method NAME of a reify or proxy that is an IFACE (a persistent collection
 ;; interface), for the core fn that calls it on one: conj asks cons, assoc assoc,
 ;; and so on. #f for anything that is no IFACE, which the caller refuses. One
