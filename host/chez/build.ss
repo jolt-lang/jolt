@@ -2710,6 +2710,30 @@
       forms)
     (reverse reqs)))
 
+;; Every symbol FORMS' code names goes to ON-SYMBOL, and every list's items to
+;; ON-CALL. Metadata is code too: ^{:s (java.net.Socket.)} [1] runs the call. A
+;; type hint names a class without using it, so it is left out.
+(define (bld-walk-code forms on-symbol on-call)
+  (define (walk x)
+    (cond ((symbol-t? x) (on-symbol x))
+          ((cseq? x) (let ((items (seq->list x))) (on-call items) (for-each walk items)))
+          ((or (pvec? x) (pset? x)) (for-each walk (seq->list x)))
+          ((pmap? x) (walk-map x #f)))
+    (when (rdr-meta-carrier? x)
+      (let ((m (jolt-meta x)))
+        (when (pmap? m) (walk-map m #t)))))
+  (define (walk-map m meta?)
+    (pmap-fold m (lambda (k v a)
+                   (unless (and meta? (or (eq? k rdr-kw-tag) (eq? k rdr-kw-param-tags)))
+                     (walk k) (walk v))
+                   #f)
+               #f))
+  (for-each walk forms))
+;; a constructor call is written java.net.Socket. for the class java.net.Socket
+(define (bld-undotted-ctor nm)
+  (let ((n (fx- (string-length nm) 1)))
+    (if (and (fx>? n 0) (char=? (string-ref nm n) #\.)) (substring nm 0 n) nm)))
+
 ;; Host classes a file's forms reference that a PROVIDER installs (RFC 0014). At
 ;; runtime a class-miss autoloads the provider's install namespace off the source
 ;; roots (host-static.ss lib-try-autoload!); a built binary has no source roots,
@@ -2740,10 +2764,6 @@
       (and (fx>? (string-length nm) 1) (char=? (string-ref nm 0) #\.)))
     (define (undotted nm)
       (if (dotted? nm) (substring nm 1 (string-length nm)) nm))
-    ;; a constructor call is written java.net.Socket. for the class java.net.Socket
-    (define (constructed nm)
-      (let ((n (fx- (string-length nm) 1)))
-        (if (and (fx>? n 0) (char=? (string-ref nm n) #\.)) (substring nm 0 n) nm)))
     ;; (Class/forName "java.net.Socket"). A class name in any other string may be
     ;; just text, so only this call counts.
     (define (for-name? items)
@@ -2752,37 +2772,62 @@
            (equal? (symbol-t-name (car items)) "forName")
            (member (symbol-t-ns (car items)) '("Class" "java.lang.Class"))
            #t))
-    (define (walk x)
-      (cond ((symbol-t? x)
-             (let ((ns (symbol-t-ns x)) (nm (symbol-t-name x)))
-               ;; two reference shapes: java.util.Locale/US (the ns segment IS the
-               ;; class) and a bare java.time.ZonedDateTime (no slash — the whole
-               ;; name is the class, namespace is nil).
-               (cond
-                 ((or (not ns) (jolt-nil? ns)) (add! (constructed nm)) (add-members! #f (undotted nm)))
-                 ;; Class/.method: the class is only a hint, and the claim may
-                 ;; be on a superclass of it, so it goes by name as .method does
-                 ((dotted? nm) (add! ns) (add-members! #f (undotted nm)))
-                 ;; a static a library claims on a runtime class
-                 (else (add! ns) (add-members! ns nm)))))
-            ((or (cseq? x) (pvec? x) (pset? x))
-             (let ((items (seq->list x)))
-               (when (and (cseq? x) (for-name? items)) (add! (cadr items)))
-               (for-each walk items)))
-            ((pmap? x) (walk-map x #f)))
-      ;; metadata is code too: ^{:s (java.net.Socket.)} [1] runs the call. A type
-      ;; hint names a class without using it, so it carries no provider in.
-      (when (rdr-meta-carrier? x)
-        (let ((m (jolt-meta x)))
-          (when (pmap? m) (walk-map m #t)))))
-    (define (walk-map m meta?)
-      (pmap-fold m (lambda (k v a)
-                     (unless (and meta? (or (eq? k rdr-kw-tag) (eq? k rdr-kw-param-tags)))
-                       (walk k) (walk v))
-                     #f)
-                 #f))
-    (for-each walk forms)
+    (bld-walk-code forms
+      (lambda (x)
+        (let ((ns (symbol-t-ns x)) (nm (symbol-t-name x)))
+          ;; two reference shapes: java.util.Locale/US (the ns segment IS the
+          ;; class) and a bare java.time.ZonedDateTime (no slash — the whole
+          ;; name is the class, namespace is nil).
+          (cond
+            ((or (not ns) (jolt-nil? ns)) (add! (bld-undotted-ctor nm)) (add-members! #f (undotted nm)))
+            ;; Class/.method: the class is only a hint, and the claim may
+            ;; be on a superclass of it, so it goes by name as .method does
+            ((dotted? nm) (add! ns) (add-members! #f (undotted nm)))
+            ;; a static a library claims on a runtime class
+            (else (add! ns) (add-members! ns nm)))))
+      (lambda (items) (when (for-name? items) (add! (cadr items)))))
     (filter (lambda (c) (find-ns-file c)) cands)))
+
+;; jolt.io-poller, which nothing requires but jolt.socket. A fiber reading a child
+;; process's pipe loads it at run time (process.ss proc-poller-autoload!), so a
+;; binary that both starts processes and runs fibers has to carry it; without it
+;; each read holds its carrier thread. Only one that does both: it costs a binary
+;; 2 MB and 30 ms of startup.
+;;
+;; What makes a fiber: the entry points jolt.fibers and clojure.core.async call,
+;; and the virtual threads.
+(define bld-fiber-names
+  '("fiber-spawn" "fiber-pool-spawn" "startVirtualThread" "ofVirtual" "newVirtualThreadPerTaskExecutor"))
+;; What starts a process: ProcessBuilder, or exec next to Runtime/getRuntime,
+;; since exec alone is many libraries' own fn.
+(define bld-process-names '("ProcessBuilder" "exec" "getRuntime"))
+;; ns name -> those of the names its forms have, as the closure scan read them,
+;; kept as bld-ns-required is.
+(define bld-ns-fiber-io (make-hashtable string-hash string=?))
+(define (bld-ns-fiber-io* forms)
+  (let ((found '()))
+    (bld-walk-code forms
+      (lambda (x)
+        ;; java.lang.ProcessBuilder, ProcessBuilder., .exec and ProcessBuilder/startPipeline
+        (for-each (lambda (nm)
+                    (when (string? nm)
+                      (let ((nm (class-simple-name (bld-undotted-ctor nm))))
+                        (when (and (or (member nm bld-fiber-names) (member nm bld-process-names))
+                                   (not (member nm found)))
+                          (set! found (cons nm found))))))
+                  (list (symbol-t-ns x) (symbol-t-name x))))
+      (lambda (items) #f))
+    found))
+;; GRAPH with the poller and its requires in front, if its namespaces need it.
+(define (bld-with-poller graph)
+  (define (some-ns? pred)
+    (exists (lambda (p) (pred (hashtable-ref bld-ns-fiber-io (car p) '()))) graph))
+  (if (and (some-ns? (lambda (names) (exists (lambda (n) (member n bld-fiber-names)) names)))
+           (some-ns? (lambda (names) (or (member "ProcessBuilder" names)
+                                         (and (member "exec" names) (member "getRuntime" names))))))
+      (let ((poller (bld-require-closure '("jolt.io-poller"))))
+        (append poller (remp (lambda (p) (assoc (car p) poller)) graph)))
+      graph))
 
 ;; Post-order DFS from a list of root namespace names: for each name, find its
 ;; file, recurse into its requires, then append (name . file). Already-visited
@@ -2826,6 +2871,7 @@
                 (let* ((forms (bld-scan-forms name file))
                        (reqs (bld-ns-requires* forms)))
                   (hashtable-set! bld-ns-required name reqs)
+                  (hashtable-set! bld-ns-fiber-io name (bld-ns-fiber-io* forms))
                   (dfs (append (bld-ns-class-providers* forms) reqs)))
                 (set! order (cons (cons name file) order)))))
           (dfs (cdr ns)))))
@@ -3206,10 +3252,11 @@
     ;; the binary, and the hook misses the ones this process had already loaded
     ;; (jolt.socket.native, which the CLI loads for itself).
     (let* ((graph-from (lambda (loaded)
-                         (bld-require-closure
-                           (append includes
-                                   (remp (lambda (n) (string=? n entry-ns)) (map car (reverse loaded)))
-                                   (list entry-ns)))))
+                         (bld-with-poller
+                           (bld-require-closure
+                             (append includes
+                                     (remp (lambda (n) (string=? n entry-ns)) (map car (reverse loaded)))
+                                     (list entry-ns))))))
            (graph0 (graph-from app-order))
            (_prof-graph (ei-mark! "require-graph DFS"))
            ;; reader namespaces with transitive closure

@@ -1835,6 +1835,42 @@ if [ "$got_rmp" != "reached: 2020-03-05T00:00:00Z true" ]; then
   echo "  FAIL: a provider missing from the binary — want 'reached: 2020-03-05T00:00:00Z true', got \`$got_rmp\`"; exit 1
 fi
 
+# A program with fibers and child processes carries jolt.io-poller, though only the
+# runtime asks for it, so a fiber reading a pipe parks. On one carrier, the reader
+# of cat can only finish if the fiber that writes to cat gets to run. A program
+# with only one of the two leaves the poller out.
+echo "build smoke: a fiber reading a child process parks in the binary"
+fio_app="$(mktemp -d)/fio-app"
+mkdir -p "$fio_app/src/fio"
+echo '{:paths ["src"]}' > "$fio_app/deps.edn"
+cat > "$fio_app/src/fio/core.clj" <<'FIO_EOF'
+(ns fio.core (:require [jolt.fibers :as f] [clojure.java.io :as io]))
+(defn -main [& _]
+  (f/set-carrier-count! 1)
+  (let [p (.start (ProcessBuilder. ["cat"])) got (promise)]
+    (f/spawn #(deliver got (with-open [r (io/reader (.getInputStream p))] (.readLine r))))
+    (f/spawn #(with-open [w (io/writer (.getOutputStream p))] (.write w "parked\n")))
+    (println (deref got 10000 "pinned"))
+    (.destroy p)
+    (System/exit 0)))
+FIO_EOF
+cat > "$fio_app/src/fio/plain.clj" <<'FIO_EOF'
+(ns fio.plain)
+(defn -main [& _]
+  (println (.waitFor (.start (ProcessBuilder. ["true"]))) (some? (find-ns 'jolt.io-poller))))
+FIO_EOF
+fio_out="$(dirname "$out")/fio-bin"
+for fio in core plain; do
+  if ! JOLT_PWD="$fio_app" "$jolt" build -m "fio.$fio" -o "$fio_out-$fio" >"$fio_out.log" 2>&1; then
+    echo "  FAIL: fiber process app ($fio) build exited non-zero"; tail -5 "$fio_out.log"; exit 1
+  fi
+done
+got_fio="$(cd / && "$fio_out-core" 2>&1) $(cd / && "$fio_out-plain" 2>&1)"
+rm -rf "$(dirname "$fio_app")"
+if [ "$got_fio" != "parked 0 false" ]; then
+  echo "  FAIL: jolt.io-poller in the binary — want 'parked 0 false', got \`$got_fio\`"; exit 1
+fi
+
 # A live VALUE a macro put in its expansion has to reach the BINARY. jolt rebuilds
 # one as code rather than stashing it in a process-local table (jolt-l7tq), and
 # only a built binary proves that: a table would satisfy every in-process check
