@@ -316,6 +316,11 @@
 ;;   :runtime-ref            internal :host value reference emitted as the named
 ;;                           runtime procedure (the string-loop canonical str).
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).
+;;   :unread                 a :local standing as a statement (analyzer): the
+;;                           reference compiles it to nothing.
+;;   :own-fn                 a :loop or :try the reference compiles as a call of a
+;;                           fn of its own (analyzer wraps?), so it takes its
+;;                           ^:once captures as it starts (backend_scheme/once.clj).
 ;;   :dcast                  :double or :long on a :local that reads a
 ;;                           ^double/^long-hinted let/loop binding (analyzer);
 ;;                           the numeric pass casts its arithmetic uses.

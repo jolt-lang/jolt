@@ -100,13 +100,23 @@
 ;; ---- a library's tagged table (jolt.host/tagged-table): its fields ---------------
 ;; A sorted collection is an htable too, and travels by its own arm (state-image.ss).
 (register-image-codec-pred! "jolt.host.TaggedTable"
-  (lambda (x) (and (htable? x) (not (htable-sorted? x))))
+  (lambda (x) (and (htable? x) (not (htable-sorted? x)) (not (vtable? x))))
   (lambda (t)
     (vector jolt-nil
             (let-values (((ks vs) (hashtable-entries (htable-h t))))
               (codec-kvs (vectors->alist ks vs)))))
   (lambda (h) (make-htable (make-hashtable string-hash string=?)))
   (lambda (t items) (codec-each-kv! items (lambda (k v) (hashtable-set! (htable-h t) k v)))))
+
+;; ---- a value table (jolt.host/value-table, java.time's values): tag and fields ---
+(register-image-codec-pred! "jolt.host.ValueTable"
+  vtable?
+  (lambda (t)
+    (vector (jolt-vector (vtable-tag-key t) (vtable-tag t))
+            (codec-kvs (pmap-fold (vtable-m t) (lambda (k v acc) (cons (cons k v) acc)) '()))))
+  (lambda (h) (make-vtable (jolt-nth h 0) (jolt-nth h 1) empty-pmap))
+  (lambda (t items)
+    (codec-each-kv! items (lambda (k v) (vtable-m-set! t (jolt-assoc1 (vtable-m t) k v))))))
 
 ;; ---- Collections.unmodifiable* / synchronized* (jutil-views.ss) -------------------
 ;; A wrapper travels with the collection it wraps, as the JDK serializes one; a

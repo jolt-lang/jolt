@@ -862,7 +862,7 @@
                                (case (int (rnd 5)) 0 (gpu/diagonal b) 1 (gpu/col b (rnd (second (gpu/shape b)))) 2 (gpu/row b (rnd (first (gpu/shape b)))) 3 (part b) b)))
             pairs (repeatedly 400 (fn [] [(some-view) (some-view)]))
             truth (map (fn [[x y]] (boolean (some (cells x) (cells y)))) pairs)]
-        (check= "views meet when they share a cell" truth (map (fn [[x y]] (boolean (#'gpu/overlap? x y))) pairs))
+        (check= "views meet when they share a cell" truth (map (fn [[x y]] (boolean (gpu/__overlap? x y))) pairs))
         (check= "both answers came up" #{true false} (set truth))
         (check= "a view's cells are distinct and its buffer's" true
                 (every? (fn [b] (let [cs (cells b)] (and (= (count cs) (gpu/length b)) (every? #(< -1 % 12) cs)))) (map first pairs)))))

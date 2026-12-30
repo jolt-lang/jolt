@@ -420,7 +420,14 @@
 ;; seq, handed back unforced for force-lazyseq to walk in its loop (the
 ;; reference's sv). Forcing it here, inside the thunk, is what made a chain of
 ;; lazy seqs a recursion as deep as the chain.
-(define (jolt-coll->cells c) (if (jolt-lazyseq? c) c (jolt-seq c)))
+;; A value whose seq may throw (a number, a Seqable of the program's) is handed
+;; back as a node of that walk too: the body has answered by then, so a second read
+;; finds an empty seq, where a throw from inside the thunk would run the body again.
+(define lz-body-seq (register-lazy-src! 'body-seq (lambda (c _b) (jolt-seq c))))
+(define (jolt-coll->cells c)
+  (cond ((or (cseq? c) (jolt-nil? c) (jolt-lazyseq? c)) c)
+        ((or (empty-list-t? c) (pvec? c) (pmap? c) (pset? c) (string? c)) (jolt-seq c))
+        (else (jolt-make-lazy-src lz-body-seq c #f))))
 
 ;; extend jolt-seq to force a lazyseq (a lazyseq is seqable -> its realized seq).
 (register-seq-arm! jolt-lazyseq? force-lazyseq)

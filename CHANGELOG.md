@@ -44,6 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a kernel. A Vulkan device needs `storageBuffer8BitAccess` for kernels with one, and
   runs the others without it. `bench/gpu_json.clj` uses all three to find the
   structural characters of a JSON text and how deep each is.
+- **`jolt.gpu.backprop`: hand-written backward kernels.** jolt has no autograd and
+  `jolt.gpu` was forward-only, so gradients are written by hand, op by op. This adds
+  the backward half of the primitives a gradient is built from: `rmsnorm-forward!` and
+  `rmsnorm-backward!`, `matmul-grad-a!` and `matmul-grad-b!`, `sq-loss-grad!`, and
+  `sgd-step!`, in the `!` / pure duality `jolt.gpu.matrix` uses. The gpu gate runs
+  `test/chez/gpu-backprop-test.clj`, which checks the CPU half against finite
+  differences and the GPU half against the CPU model.
 - **A release carries `jolt-api.edn`**, a manifest of its public Clojure vars and the
   Java classes and members it answers, merged over every release target and compared
   with JDK 21. A Java method is listed by signature or by arity, as missing, or as
@@ -61,6 +68,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `swap`, `singleton`, `singletonMap`, `asLifoQueue`, `newSequencedSetFromMap`, the empty
   sorted and navigable collections, `emptyListIterator`, `emptyEnumeration`, and
   `EMPTY_LIST`, `EMPTY_SET` and `EMPTY_MAP`.
+- **`datafy` of a core.async channel or buffer**, as core.async 1.9 has it: a channel
+  answers its pending puts and takes, whether it is closed, and its buffer's type,
+  count and capacity. It returned the channel. `ping` and `datafy` of a
+  `clojure.core.async.flow` graph so show how full each channel is. Code that took a
+  channel out of a datafied flow now finds it under `:clojure.datafy/obj` in the map's
+  metadata. A buffer's `class` is the reference's too, such as
+  `clojure.core.async.impl.buffers.FixedBuffer`.
 
 ### Changed
 
@@ -68,6 +82,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
   memory the CPU caches. Kernels run at the same speed.
+
+- **Making a java.time value is 5 to 8 times faster.** A million
+  `LocalDate/ofEpochDay` take 34 ms instead of 290, `LocalTime/ofNanoOfDay` 31 instead
+  of 198 and `Instant/ofEpochMilli` 29 instead of 152 on an M1 Pro. Each value was a
+  hashtable keyed by strings, and is now a record of its fields.
 
 - Throwing an exception and catching it in a caller takes about half the time it
   did. So do `clojure.string/replace` and `split` on a run of a character class, by a
@@ -102,6 +121,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A `StackOverflowError` thrown while a `try` was being unwound no longer hangs the
+  program. Depending on when a collection came, the `try`'s rethrow could return to itself
+  for ever.
 - **A namespace that waits on a channel while it loads can be required from a `go`
   block when it is in the compile cache.** The first run worked and later ones
   failed with "error reading from ...", since v0.8.36.
@@ -135,6 +157,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A binary built by an installed `jolt` finds the shared libraries of `:jolt/native`
   from any directory. A path in the project, or in a relative `:local/root`
   dependency, was looked for in the directory the binary was started from.
+- A `lazy-seq` read again after its body threw sees the captured locals the JVM would.
+  `(lazy-seq (list z (f y)))` whose `(f y)` threw kept `z` for the second read, and
+  `(lazy-seq (list (f y) z))` had lost it, since v0.8.36. A `loop` used as a value and
+  a `try` that is not the last thing evaluated let go of theirs as they start.
+- A `lazy-seq` whose body answers something that is not a seq, `(lazy-seq 1)`, runs the
+  body once. Each read ran it again, with its captured locals gone.
+- `(locking nil ...)` and `(monitor-enter nil)` throw NullPointerException. The body ran.
 - `count` of a `subList` whose list has since changed is a
   ConcurrentModificationException, as `.size` is.
 - `get` and `contains?` on a string or an array take a ratio, a `BigDecimal` or a
@@ -794,6 +823,11 @@ functions refuse more of what the JVM refuses.
   `eval` of a quoted list, vector, set, map or `java.util` collection, or of a
   constant collection literal, used stack for each element and threw
   `StackOverflowError` past about a million (#2433).
+- **A record's or deftype's class can be nested in a quoted form.** A macro that
+  put one in a quoted list, vector, map or set failed to compile with
+  `emit-quoted: unsupported quoted form`, though `String` there worked. So
+  `(s/def ::r #(instance? R %))` with a record `R` failed to load, because
+  clojure.spec keeps each spec's form with its classes resolved.
 - A collection literal of thousands of calls, `[(f) (f) ...]`, compiles in time
   close to linear in its length, where it was quadratic.
 - `(in-ns 'x)` in a `future` or an agent action throws `Can't set!: *ns* from
