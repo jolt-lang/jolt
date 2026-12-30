@@ -1058,20 +1058,15 @@
 ;; (hasheq-rejects?, collections.ss). A collection's cached hash was made by hashing
 ;; its elements, so the flag is down before any cache it matters to is filled.
 (define hasheq-agrees? #t)
-;; Installed by records-dispatch.ss: a reify declaring equals/hashCode may
-;; disagree with its hasheq whatever interfaces it also implements.
-(define hasheq-reify-disagrees? (lambda (x) #f))
 (define (hasheq-may-disagree!)
   (when hasheq-agrees?
     (set! hasheq-agrees? #f)
-    ;; order the flag before any collection fills its cached hash from this path
+    ;; neither this store nor that of a cached hash, a fixnum, has a fence of its own
     (memory-order-release)))
 ;; what the arm walks of jolt-hash and jolt-hasheq are about to hash
 (define (note-hashed! x)
-  (cond
-    ((hasheq-reify-disagrees? x) (hasheq-may-disagree!))
-    ((or (number? x) (jolt-symbol? x) (jolt-sequential? x) (jolt-coll? x) (jrec? x)) #f)
-    (else (hasheq-may-disagree!))))
+  (unless (or (number? x) (jolt-symbol? x) (jolt-sequential? x) (jolt-coll? x) (jrec? x))
+    (hasheq-may-disagree!)))
 (define (hash-fast-probes)
   (append
    (list jolt-nil (keyword #f "k") (jolt-symbol #f "s") 0 "s" #\c #t #f
