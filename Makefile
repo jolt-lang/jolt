@@ -2106,9 +2106,9 @@ apidocs:
 
 apidocscheck: apiinventory apiruntime
 	@if $(API-ORACLE); then \
-		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-1.edn && \
-		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-2.edn && \
-		cmp target/api/jolt-api-check-1.edn target/api/jolt-api-check-2.edn && \
+		tools/gen-api-manifest.sh bin/jolt local target/api-check/1/jolt-api.edn && \
+		tools/gen-api-manifest.sh bin/jolt local target/api-check/2/jolt-api.edn && \
+		diff -r target/api-check/1 target/api-check/2 && \
 		tools/test-api-manifest.sh; \
 	else \
 		echo "apidocscheck: clojure or the pinned JDK not found — skipped"; \
