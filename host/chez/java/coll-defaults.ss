@@ -218,9 +218,10 @@
             ("cd-vector-listitr" . "java.util.Vector$ListItr")
             ("cd-abstractlist-listitr" . "java.util.AbstractList$ListItr")
             ("cd-vec-listitr" . "clojure.lang.APersistentVector$1")))
-(let ((refuse (lambda (self . _) (throw-jvm 'UnsupportedOperationException jolt-nil))))
+(let ((refuse (lambda _ (throw-jvm 'UnsupportedOperationException jolt-nil))))
   (register-host-methods! "cd-vec-listitr"
-    (append (map (lambda (m) (cons m refuse)) '("set" "add" "remove"))
+    (append (list (cons "set" (lambda (self x) (refuse))) (cons "add" (lambda (self x) (refuse)))
+                  (cons "remove" (lambda (self) (refuse))))
             (remp (lambda (m) (member (car m) '("set" "add" "remove"))) cd-list-iterator-methods))))
 (jch-register-supers! "java.util.ListIterator" '("java.util.Iterator"))
 (register-seq-arm-last! (lambda (x) (and (jhost? x) (member (jhost-tag x) '("cd-arraylist-listitr" "cd-vector-listitr"
