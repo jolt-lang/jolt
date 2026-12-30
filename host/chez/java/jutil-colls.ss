@@ -62,6 +62,14 @@
 ;; the collection kind, or #f — never entry
 (define (jutil-coll-kind x)
   (let ((k (jutil-any-kind x))) (and k (not (eq? k 'entry)) k)))
+;; a java.util.Collection, as the collection constructors take one
+(define ctor-collection-sym (jolt-symbol #f "java.util.Collection"))
+(define (ctor-collection? x)
+  (or (pvec? x) (cseq? x) (jolt-lazyseq? x) (pset? x)
+      (let ((k (jutil-coll-kind x)))
+        (if k
+            (not (eq? k 'map))
+            (jolt-truthy? (instance-check ctor-collection-sym x))))))
 (define (jutil-coll-elems x) ((vector-ref (jutil-tag-entry x) 1) x))
 ;; a shim the JVM compares by contents (everything but a bare Collection)
 (define (jutil-equiv-coll? x)
