@@ -198,6 +198,14 @@ check "a signal's exit" 143 "" \
   '(.start (ProcessBuilder. ["kill" (str (.pid (java.lang.ProcessHandle/current)))])) (Thread/sleep 30000)'
 check "two threads exiting at once" 5 "" \
   '(dotimes [_ 4] (daemon (fn [] (System/exit 5)))) (System/exit 5)'
+# with a thread that keeps asking for collections meanwhile
+check "four threads exiting while another allocates (GC race)" 5 "" \
+  '(dotimes [_ 4] (daemon (fn [] (System/exit 5))))
+   (daemon (fn [] (loop [] (vec (range 200)) (recur))))
+   (Thread/sleep 50) (System/exit 5)'
+check "main-thread exit with live background threads allocating" 0 "" \
+  '(dotimes [_ 3] (daemon (fn [] (loop [] (vec (range 100)) (recur)))))
+   (Thread/sleep 50) (System/exit 0)'
 # stdout is a file here, so C stdio is fully buffered: the line is lost unless
 # the exit flushes it
 check "C stdio is flushed" 0 "from-c" '(fx-say) (System/exit 0)'
@@ -223,6 +231,8 @@ handler='(fx-atexit (ffi/foreign-callable (fn [] (println (reduce + (range 10000
 check "a jolt function as an exit handler" 7 4999950000 "$handler (System/exit 7)"
 check "a jolt function as an exit handler, off the main thread" 5 4999950000 \
   "$handler (daemon (fn [] (System/exit 5))) (Thread/sleep 30000)"
+check "threads that end during the exit" 7 "" \
+  '(dotimes [i 200] (daemon (fn [] (Thread/sleep (long i))))) (Thread/sleep 50) (System/exit 7)'
 # exit() flushes every stream, and doesn't wait for one that a thread in fgets has
 # the lock of.
 reader='(daemon (fn [] (fx-read))) (Thread/sleep 200) (fx-say)'
@@ -234,6 +244,22 @@ check "several threads, each waiting on a C stream" 7 "from-c" \
 check "a thread waiting in dprintf" 7 "" '(daemon (fn [] (fx-dprintf))) (Thread/sleep 200) (System/exit 7)'
 check "a library's own threads busy with one C stream" 7 "log-ended" \
   '(fx-log) (Thread/sleep 200) (System/exit 7)'
+
+# A handler that exits ends the process there, with its own status, and what it
+# printed is not lost. The library's teardown comes after it, and doesn't run.
+handler_exits() {
+  case_begin
+  printf '%s\n(fx-atexit (ffi/foreign-callable (fn [] (fx-say) (System/exit 9)) [] :void))\n%s\n' \
+    "$prelude" "$2" > "$d/case.clj"
+  (
+    rc=0
+    run "$jolt" "$d/case.clj" > "$d/out.txt" 2> "$d/err.txt" || rc=$?
+    verdict "$1" "$rc" 9 from-c
+  ) &
+}
+handler_exits "an exit handler that exits" '(System/exit 7)'
+handler_exits "an exit handler that exits, off the main thread" \
+  '(daemon (fn [] (System/exit 7))) (Thread/sleep 30000)'
 
 # A teardown that never finishes can still be interrupted.
 case_begin

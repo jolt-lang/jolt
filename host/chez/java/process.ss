@@ -1132,7 +1132,9 @@
 (define (proc-in-stream port pipe cls)
   (stream-classed! (make-in-stream port) (if pipe cls "java.lang.ProcessBuilder$NullInputStream")))
 (define (proc-out-stream port pipe cls)
-  (stream-classed! (make-out-stream port) (if pipe cls "java.lang.ProcessBuilder$NullOutputStream")))
+  (if pipe
+      (stream-classed! (make-buffered-port-stream port) cls)
+      (stream-classed! (make-out-stream port) "java.lang.ProcessBuilder$NullOutputStream")))
 
 ;; The pipe fds are not close-on-exec: macOS has no pipe2()/O_CLOEXEC (unlike
 ;; Linux), so FD_CLOEXEC can only be applied with a SEPARATE fcntl(F_SETFD)

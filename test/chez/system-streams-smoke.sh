@@ -229,6 +229,15 @@ check n4 "$(run '(let [l (read-line)] (println (pr-str [(count l) (subs l 200 20
 # back as an empty one
 check n5 "$(run '(do (def bs (atom (seq (.getBytes "px\r\ny\n")))) (System/setIn (proxy [java.io.InputStream] [] (read [] (if-let [s @bs] (let [b (first s)] (swap! bs next) (bit-and b 255)) -1)))) (println (pr-str [(read-line) (read-line) (read-line)])))')" "[\"px\" \"y\" nil]"
 
+# whose turn it is to pass over the \n of a \r\n when the reads of *in* are mixed
+# (JVM): a character or line read owes it and the next such read passes over it, a
+# bulk read after an empty line or a form is handed it, one after any other line is not
+n6_bulk='(let [bulk (fn [n] (let [b (char-array n) k (.read *in* b 0 n)] (mapv int (take k b))))]'
+check n6 "$(run "$n6_bulk"' (println (pr-str [(read-line) (bulk 1) (read-line)])))' "$(printf '\r\nbc\n')")" "[\"\" [10] \"bc\"]"
+check n7 "$(run "$n6_bulk"' (println (pr-str [(read) (bulk 1) (read-line)])))' "$(printf 'a\r\nbc\n')")" "[a [10] \"bc\"]"
+check n8 "$(run "$n6_bulk"' (println (pr-str [(read-line) (bulk 1) (read-line)])))' "$(printf 'a\r\nbc\n')")" "[\"a\" [98] \"c\"]"
+check n9 "$(run '(println (pr-str [(read-line) (read-line) (.read *in*) (read) (read-line)]))' "$(printf '\r\n\r\nx y\r\nz')")" "[\"\" \"\" 120 y \"\"]"
+
 # --- (o) a Reader over System/in does not take the stream away ---------------
 # R6RS transcoded-port takes ownership of the port it wraps, so building the
 # reader used to CLOSE standard input: the next read of System/in — or the next

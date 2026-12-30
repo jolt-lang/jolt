@@ -107,6 +107,15 @@
       (if (assoc proto entries)
           (map (lambda (p) (if (string=? (car p) proto) (cons proto fn) p)) entries)
           (append entries (list (cons proto fn)))))))
+;; TYPE-TAG has METHODS from PROTO no longer
+(define (tmi-drop! type-tag proto methods)
+  (let ((mi (hashtable-ref type-method-index type-tag #f)))
+    (when mi
+      (for-each
+        (lambda (m)
+          (let ((es (remp (lambda (p) (string=? (car p) proto)) (hashtable-ref mi m '()))))
+            (if (null? es) (hashtable-delete! mi m) (hashtable-set! mi m es))))
+        methods))))
 (define (tmi-entries type-tag method)
   (let ((mi (hashtable-ref type-method-index type-tag #f)))
     (if mi (hashtable-ref mi method '()) '())))
@@ -283,8 +292,11 @@
   (protocol-impl-hook proto method impl)
   (let ((fn (protocol-impl-procedure proto method impl)))
     (note-reduce-impl! type-tag proto fn)
-    (register-protocol-procedure type-tag proto method fn)))
-(define (register-protocol-procedure type-tag proto method fn)
+    (register-protocol-procedure type-tag proto method fn (not (jolt-nil? impl)))))
+;; IMPL? is #f when FN only refuses the call (a nil impl): it is no method of the type
+;; then, so a lookup by method name alone -- Object's toString of a type that extends a
+;; protocol with one -- does not see it.
+(define (register-protocol-procedure type-tag proto method fn impl?)
   ;; the epoch bump, the two check-then-creates and the impl write are ONE step:
   ;; split, two threads extending the same type each build their own inner table
   ;; and the second overwrite drops the first's impl entirely.
@@ -296,7 +308,9 @@
                    (let ((h (make-hashtable string-hash string=?))) (hashtable-set! ti proto h) h))))
       (hashtable-set! pi method fn)
       ;; the by-method index of the same impl, inside the same critical section
-      (tmi-add! type-tag proto method fn)))
+      (if impl?
+          (tmi-add! type-tag proto method fn)
+          (tmi-drop! type-tag proto (list method)))))
   ;; mirror onto the type's descriptor ptable (record types only — a host tag
   ;; like "String"/"Object" has no desc). A re-def invalidated the old desc's
   ;; ptable (set it to #f), and this call populates the new desc's ptable.
@@ -1045,16 +1059,7 @@
                                       (loop (cdr ks) acc))
                                      (else (loop (cdr ks) (cons (car ks) acc)))))))
                 (hashtable-delete! ti proto)
-                (let ((mi (hashtable-ref type-method-index tag #f)))
-                  (when mi
-                    (for-each
-                      (lambda (m)
-                        (let ((es (let loop ((es (hashtable-ref mi m '())) (acc '()))
-                                    (cond ((null? es) (reverse acc))
-                                          ((string=? (caar es) proto) (loop (cdr es) acc))
-                                          (else (loop (cdr es) (cons (car es) acc)))))))
-                          (if (null? es) (hashtable-delete! mi m) (hashtable-set! mi m es))))
-                      methods)))
+                (tmi-drop! tag proto methods)
                 (hashtable-delete! type-class-memo tag)
                 (set! dropped (cons (cons tag (cons pi methods)) dropped))))))
         (hashtable-keys type-registry)))

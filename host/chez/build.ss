@@ -3144,14 +3144,14 @@
                     ;; throws skip it (jolt-capture-fault! tests) and
                     ;; raise-continuable preserves warning semantics.
                     ;; -main is user code running after the load, so it
-                    ;; gets the compiler-flag frame clojure.main's -m gives it
-                    ;; (dyn-binding.ss jolt-with-ns-load-vars; run-ns does the
+                    ;; gets the frame clojure.main's -m gives it
+                    ;; (dyn-binding.ss jolt-with-entry-vars; run-ns does the
                     ;; same for the interpreted CLI).
                     "        (when (and maincell (var-cell-defined? maincell))\n"
                     "          (with-exception-handler\n"
                     "            (lambda (c) (when (serious-condition? c) (jolt-capture-fault! c)) (raise-continuable c))\n"
                     "            (lambda ()\n"
-                    "              (jolt-with-ns-load-vars\n"
+                    "              (jolt-with-entry-vars\n"
                     "                (lambda ()\n"
                     "                  (let ((jolt-main-result (apply jolt-invoke (var-cell-root maincell) args)))\n"
                     "                    " (bld-startup-profile-form "entry -main") "\n"
@@ -3399,7 +3399,7 @@
             ;; it loads interpreted: both walks apply the reader rewrite to each
             ;; form (no-op unless the app registered data readers).
             (parameterize ((ei-emit-form-hook
-                            (lambda (form) (if data-readers-active (ldr-apply-readers form) form))))
+                            (lambda (form) (if (ldr-data-readers?) (ldr-apply-readers form) form))))
             (dynamic-wind
               (lambda ()
                 ;; Create + publish this build's compilation unit FIRST, so every
@@ -4836,7 +4836,6 @@
         "  Sregister_boot_file_bytes(\"jolt\", (void *)jolt_boot, jolt_boot_len);\n"
         "  Sbuild_heap(0, jolt_exe_init);\n"
         "  int status = Sscheme_start(argc, (const char **)argv);\n"
-        "  Sscheme_deinit();\n"
         "  jolt_exe_end(status);\n}\n"))
     (close-port mc))
   (bld-write-stub-headers! (path-parent main-c) bld-exe-headers))

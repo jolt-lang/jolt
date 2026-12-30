@@ -1035,9 +1035,9 @@ vecscaling: testbin
 recwidth: testbin
 	@JOLT_NO_USER_DEPS=1 target/release/jolt run test/record_width_scaling_test.clj
 
-# A piped-stream write costs O(1), not O(chunks-queued): the jpipe buffer was a
-# plain list re-copied per write, so piping N chunks cost O(N^2) cons work under
-# the pipe mutex (the ring.util.io/piped-input-stream path). 1x-vs-4x in-process
+# A piped-stream write costs O(1), not O(bytes queued): the jpipe ring doubles, so
+# piping N chunks does O(N) copying under the pipe mutex (the
+# ring.util.io/piped-input-stream path). 1x-vs-4x in-process
 # ratio, like readscaling.
 pipescaling: testbin
 	@JOLT_NO_USER_DEPS=1 target/release/jolt run test/pipe_scaling_test.clj

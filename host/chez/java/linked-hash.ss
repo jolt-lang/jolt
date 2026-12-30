@@ -223,6 +223,7 @@
                               (n (vector-set! n 1 v) (lh-touch! (c self) n) v)
                               (else (lh-insert! (c self) (owner self) k v #f) v)))))
     (cons "merge" (lambda (self k v f)
+                    (check-merge-args! v f)
                     (let ((n (lh-node (c self) k)))
                       (if (or (not n) (jolt-nil? (n-val n)))
                           (if n
@@ -296,9 +297,10 @@
   (let ((c (lhv-chain v)) (t (jhost-tag v)))
     (cond ((string=? t "lhm-keyset") (lh-node c x))
           ((string=? t "lhm-values") (find (lambda (n) (jolt=2 x (n-val n))) (lhv-nodes v)))
-          (else (and (or (jolt-map-entry? x) (jutil-entry? x))
-                     (let ((n (lh-node c (jolt-nth x 0))))
-                       (and n (jolt=2 (n-val n) (jolt-nth x 1)) n)))))))
+          (else (let ((kv (map-entry-kv x)))
+                  (and kv
+                       (let ((n (lh-node c (car kv))))
+                         (and n (jolt=2 (n-val n) (cdr kv)) n))))))))
 (define lh-iterator-classes
   '(("lhm-keyset" . "java.util.LinkedHashMap$LinkedKeyIterator")
     ("lhm-values" . "java.util.LinkedHashMap$LinkedValueIterator")

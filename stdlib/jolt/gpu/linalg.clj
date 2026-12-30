@@ -71,8 +71,10 @@
 
 (defn- ->nested
   "The elements of xs as nested vectors of shape ds."
-  [xs [_ m]]
-  (if m (mapv vec (partition m xs)) (vec xs)))
+  [xs [n m]]
+  (cond (nil? m) (vec xs)
+        (zero? m) (vec (repeat n []))
+        :else (mapv vec (partition m xs))))
 
 (defn- lu!
   "Factor the n x w matrix a in place, exchanging rows for the largest pivot.

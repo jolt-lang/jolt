@@ -6954,6 +6954,7 @@
 (define (jolt-install-exit-handler!)
   (unless (jolt-exit-handler-installed)
     (jolt-exit-handler-installed #t)
+    (jolt-cache-kernel-entries!)
     (let ((base (exit-handler)))
       (exit-handler
         (lambda args

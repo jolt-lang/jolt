@@ -489,8 +489,24 @@
 ;; rather than failing to boot.
 (define jolt-boot-thread-id (get-thread-id))
 (define jolt-c-exit
+  ;; Plain (active) call: jolt_exe_end keeps this thread out of the collection
+  ;; it requests to stop the others; losing exit threads deactivate themselves
+  ;; before parking.
   (or (jolt-foreign-proc-safe "jolt_exe_end" '(int) 'void)
       (jolt-foreign-proc-safe "_exit" '(int) 'void)))
+;; Cache the kernel entry teardown needs once, while Scheme is live: teardown
+;; itself makes no Scheme API call. Called by jolt-install-exit-handler!, which
+;; both CLI entry points and built apps run on their main thread at startup.
+(define (jolt-cache-kernel-entries!)
+  (let ((set (jolt-foreign-proc-safe "jolt_exe_set_kernel_entries" '(uptr uptr) 'void)))
+    (when set
+      (set (if (guard (e (#t #f)) (sa-foreign-entry? "(cs)hurry_threads"))
+               (sa-foreign-entry-address "(cs)hurry_threads")
+               0)
+           (if (guard (e (#t #f)) (sa-foreign-entry? "(cs)jolt_disable_interrupts"))
+               (sa-foreign-entry-address "(cs)jolt_disable_interrupts")
+               0))))
+  jolt-nil)
 (define jolt-exit-shutdown-runner (box #f))
 (define (jolt-exit-process code)
   (if (or (eqv? (get-thread-id) jolt-boot-thread-id) (not jolt-c-exit))

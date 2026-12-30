@@ -30,11 +30,14 @@
       (and (fx<= (fx+ i 8) len)
            (or (string=? (substring n i (fx+ i 8)) m) (loop (fx+ i 1)))))))
 
+;; An anonymous or local class, which has no canonical name, is left out.
 (define (jolt-class-names)
   (let ((seen (make-hashtable string-hash string=?)))
     (for-each
      (lambda (n)
-       (when (and (string? n) (class-enum-dotted? n) (not (class-enum-reify? n)))
+       (when (and (string? n) (class-enum-dotted? n)
+                  (not (class-enum-reify? n))
+                  (not (jolt-nil? (hsc-canonical-name n))))
          (hashtable-set! seen (jch-jvm-spelling (or (jch-registered-name n) n)) #t)))
      (append (class-enum-graph-names)
              (class-enum-keys class-statics-tbl)

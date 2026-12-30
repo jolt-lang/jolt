@@ -136,14 +136,22 @@
 ;; namespace, then while loading source rewrite a registered #tag form into a
 ;; call (reader-fn 'inner-form) so the value is built at runtime. #inst/#uuid and
 ;; #"regex" stay built-in (the analyzer lowers them); only tags present in
-;; *data-readers* are rewritten. data-readers-active gates the per-form walk so
-;; projects without data readers (the common case) pay nothing.
-(define data-readers-active #f)
+;; *data-readers* are rewritten. ldr-data-readers? gates the per-form walk so
+;; projects without data readers (the common case) pay nothing for it.
+;; The table the project's files made, #f with none: any other one is the program's.
+(define data-readers-project-table #f)
 ;; The AOT key folds the digest of every registered reader fn's namespace (see
 ;; aot-readers-digest). A merge adds to the registry, so it invalidates the
 ;; memo — declared here, before the first merge can run.
 (define aot-readers-digest-memo 'unset)
 (define (data-readers-table) (var-deref "clojure.core" "*data-readers*"))
+;; whether a text read now has readers to consult: a project's, or what the program
+;; bound or set *data-readers* to
+(define (ldr-data-readers?)
+  (let ((t (data-readers-table))) (and (pmap? t) (fx>? (pmap-cnt t) 0))))
+;; whether they are the program's own, which no cache key covers
+(define (ldr-program-readers?)
+  (and (ldr-data-readers?) (not (eq? (data-readers-table) data-readers-project-table))))
 ;; tag keyword (:#time/date) -> its registered reader symbol, or #f.
 (define (data-reader-symbol tag)
   (and (keyword? tag)
@@ -226,12 +234,20 @@
 ;; ...and in the metadata it carries, which nearly always is just a position
 (define (ldr-apply-readers x)
   (let* ((y (ldr-apply-readers* x))
-         (m (if (rdr-meta-carrier? x) (jolt-meta x) jolt-nil)))
-    (if (and (pmap? m)
-             (pmap-fold m (lambda (k v a) (or a (pmap? v) (pvec? v) (cseq? v))) #f))
-        (let ((m2 (ldr-apply-readers* m)))
-          (if (eq? m2 m) y (jolt-with-meta y m2)))
-        y)))
+         (m (if (rdr-meta-carrier? x) (jolt-meta x) jolt-nil))
+         (m2 (if (and (pmap? m)
+                      (pmap-fold m (lambda (k v a) (or a (pmap? v) (pvec? v) (cseq? v))) #f))
+                 (ldr-apply-readers* m)
+                 m)))
+    (cond ((and (pmap? m) (rdr-tagged-form? x))
+           ;; ^m #tag form: M goes on what the reader made, or nowhere when that
+           ;; takes none -- an #inst or a #uuid, still its form here. A value the
+           ;; emitter writes as the reader's call is made again without it.
+           (cond ((or (hc-inst? y) (hc-uuid? y) (not (rdr-meta-attachable? y))) (rdr-not-imeta-throw))
+                 ((jolt-nil? (hc-reader-value-call y)) (rdr-attach-meta y m2))
+                 (else y)))
+          ((eq? m2 m) y)
+          (else (jolt-with-meta y m2)))))
 (define (ldr-apply-readers* x)
   (cond
     ((and (pmap? x) (eq? (jolt-get x rdr-kw-jolt-type) rdr-kw-jolt-tagged))
@@ -296,12 +312,23 @@
   (let* ((src (read-file-string path)))
     (let-values (((m j) (rdr-read-form src 0 (string-length src))))
     (when (and (not (rdr-eof? m)) (pmap? m))
-      (let ((cur (data-readers-table)))
-        (def-dynvar! "clojure.core" "*data-readers*"
-          ;; a file of no entries adds none
-          (pmap-fold m (lambda (k v a) (jolt-assoc3 a k v))
-                     (if (pmap? cur) cur empty-pmap))))
-      (set! data-readers-active #t)
+      (let* ((add (lambda (cur)
+                    ;; a file of no entries adds none
+                    (pmap-fold m (lambda (k v a) (jolt-assoc3 a k v))
+                               (if (pmap? cur) cur empty-pmap))))
+             (cell (var-cell-lookup "clojure.core" "*data-readers*"))
+             (old (var-cell-root cell))
+             (new (add old))
+             (frame (dyn-find-binding-frame cell)))
+        ;; readers the program put in OLD stay the program's
+        (when (or (eq? old data-readers-project-table) (not (pmap? old)) (fx=? (pmap-cnt old) 0))
+          (set! data-readers-project-table new))
+        (def-dynvar! "clojure.core" "*data-readers*" new)
+        ;; a dep added while the program runs, under its entry's binding: that one
+        ;; is reloaded too, as clojure.repl.deps/add-libs does
+        (when frame
+          (let ((bound (assq cell (dyn-frame-alist frame))))
+            (set-cdr! bound (if (eq? (cdr bound) old) new (add (cdr bound)))))))
       (set! aot-readers-digest-memo 'unset)
       ;; eagerly load each reader fn's namespace so the rewritten call resolves.
       ;; Tolerant — a data_readers entry must not kill the project load — but a
@@ -704,32 +731,19 @@
 ;; skip the no-op form and continue to true end-of-string.
 ;; A file load binds *file* to the path and *source-path* to the bare file
 ;; name around its forms (the reference binds both in Compiler.load), so loaded
-;; code can read its own location. It also rebinds the compiler-flag vars
-;; *warn-on-reflection*, *assert* and *unchecked-math* to the values they
-;; currently hold, so a file's top-level (set! *unchecked-math* …) is legal and
-;; its effect ends with the file rather than leaking into the root.
-;;
-;; CURRENT, not root: Compiler.load pushes WARN_ON_REFLECTION.deref(), so a file
-;; loaded from inside another file INHERITS the outer one's flags and only stops
-;; inheriting where the outer frame ends. Binding the root reset every nested
-;; load to the defaults instead — measured against the reference, an outer
-;; (set! *unchecked-math* true) was invisible to load-string, load-file and
-;; require alike. Cells resolve lazily — the vars' defaults load after this file.
+;; code can read its own location, along with the vars every load binds
+;; (dyn-binding.ss jolt-ns-load-var-pairs). Cells resolve lazily — the vars'
+;; defaults load after this file.
 (define ldr-file-cell #f)
 (define ldr-spath-cell #f)
-(define ldr-warn-cell #f)
 (define ldr-assert-cell #f)
-(define ldr-unchecked-cell #f)
 (define ldr-allow-cells (make-hashtable string-hash string=?))
 (define (ldr-file-cells-ready?)
   (unless ldr-file-cell
     (set! ldr-file-cell (var-cell-lookup "clojure.core" "*file*"))
     (set! ldr-spath-cell (var-cell-lookup "clojure.core" "*source-path*"))
-    (set! ldr-warn-cell (var-cell-lookup "clojure.core" "*warn-on-reflection*"))
-    (set! ldr-assert-cell (var-cell-lookup "clojure.core" "*assert*"))
-    (set! ldr-unchecked-cell (var-cell-lookup "clojure.core" "*unchecked-math*")))
-  (and ldr-file-cell ldr-spath-cell ldr-warn-cell ldr-assert-cell
-       ldr-unchecked-cell #t))
+    (set! ldr-assert-cell (var-cell-lookup "clojure.core" "*assert*")))
+  (and ldr-file-cell ldr-spath-cell ldr-assert-cell #t))
 ;; The *file* / *source-path* half of the frame, for `path` as the loader resolved
 ;; it: *file* is the name the source is known by (root-relative for a classpath
 ;; namespace, as Compiler.load binds it from RT.load's resource name), and
@@ -755,9 +769,7 @@
       (dyn-with-frame
         (append
           (ldr-file-name-pairs path)
-          (list (cons ldr-warn-cell (var-cell-deref ldr-warn-cell))
-                (cons ldr-assert-cell (var-cell-deref ldr-assert-cell))
-                (cons ldr-unchecked-cell (var-cell-deref ldr-unchecked-cell)))
+          (jolt-ns-load-var-pairs)
           ;; *ns*, as RT.load binds it: the file's ns form switches this
           ;; frame's binding, not the caller's namespace
           (jolt-ns-binding-pairs))
@@ -894,7 +906,7 @@
                           (loop j ord last (if w (ce-advance src i j (car pos) (cdr pos)) pos))
                           ;; data readers run at the read, outside the wrap: a reader fn's throw is a
                           ;; read error, not the form's run
-                          (let* ((form (if data-readers-active (ldr-apply-readers form) form))
+                          (let* ((form (if (ldr-data-readers?) (ldr-apply-readers form) form))
                                  (v (jolt-load-run-form w pos (lambda ()
                             (when (getenv "JOLT_TRACE_LOAD")
                               (display "  [load-form] " (current-error-port))
@@ -2603,6 +2615,7 @@
          ;; embedded fasl registered but failed to load: fall back to source.
          (ldr-wrapping (lambda () (load-jolt-file file))))))
     ((and (aot-cache-enabled?) (not force?) (not (ldr-reload-all?))
+          (not (ldr-program-readers?))
           ;; jolt.profile counts code it compiled itself: a cached fasl carries no
           ;; counters, and what an instrumented compile would write to the cache
           ;; is the slower code every later run would load
@@ -3966,6 +3979,7 @@
   (lambda ()
     (if (and (aot-cache-enabled?)
              (not (ldr-reload-all?))
+             (not (ldr-program-readers?))
              (not (sa-profile-instrumenting?))
              (not (jolt-frames-instrumenting?))
              (not (ldr-source-only?))

@@ -831,6 +831,7 @@
 ;;   any OutputStream, which make-print-writer wraps in a real one).
 ;; - OutputStreamWriter, FileWriter, *out*: the encoder refuses a negative len
 ;;   with a plain IndexOutOfBounds, and getChars the rest with the String one.
+;; - PipedWriter: java.io.Writer's own, String.getChars for every bad region.
 ;; A region whose end passes the int range raises too; the JDK's BufferedWriter
 ;; overflows there and writes nothing.
 (define (string-write-range sink s off len)
@@ -843,7 +844,7 @@
                  (equal? tag "print-stream")))
         ""
         (begin
-          (jvm-range-check (if (or (equal? tag "writer") (< len 0))
+          (jvm-range-check (if (or (equal? tag "writer") (and (< len 0) (not (equal? tag "piped-writer"))))
                                'IndexOutOfBoundsException
                                'StringIndexOutOfBoundsException)
                            (string-length s) off (+ off len))
@@ -1268,8 +1269,13 @@
 (define (hm-hash k)
   ;; A keyword already holds its signed 32-bit hasheq. Keep the same
   ;; nonnegative hash as the general path (also used for iteration order).
+  ;; fxabs/fxand only when both fit a fixnum: on a 32-bit Chez a 32-bit
+  ;; khash and #x3FFFFFFF are bignums, so use the generic exact-integer ops.
   (if (keyword-t? k)
-      (fxand (fxabs (keyword-t-khash k)) #x3FFFFFFF)
+      (let ((h (keyword-t-khash k)))
+        (if (and (fixnum? h) (fixnum? #x3FFFFFFF))
+            (fxand (fxabs h) #x3FFFFFFF)
+            (bitwise-and (abs h) #x3FFFFFFF)))
       (let ((h (jolt-hash k)))
         (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF))))
 ;; The family's key equality. Chez calls a table's equivalence with the STORED
@@ -1565,6 +1571,7 @@
                   ((not (hashtable-contains? (hm-tbl self) k)) jolt-nil)
                   (else (hashtable-delete! (hm-tbl self) k) (hm-drop-key! self k) jolt-nil)))))
         (cons "merge" (lambda (self k v f)
+          (check-merge-args! v f)
           (let* ((old (hashtable-ref (hm-tbl self) k jolt-nil))
                  (v (if (jolt-nil? old) v (hm-apply-checked self f "apply" old v))))
             (cond ((not (jolt-nil? v)) (hm-note-key! self k) (hashtable-set! (hm-tbl self) k v) v)
@@ -2672,7 +2679,8 @@
 ;; The counters split the way clojure.lang.LineNumberingPushbackReader's do. LINE
 ;; (0-based, as java.io.LineNumberReader keeps it) is counted BELOW the pushback,
 ;; so a character read twice through an unread counts once; skip-lf? marks the
-;; \n of a \r\n, already counted; line-pending? is JDK 21's end-of-input rule —
+;; \n of a \r\n, already counted, and is 'line when readLine took that line, whose \n
+;; a bulk read then passes over too; line-pending? is JDK 21's end-of-input rule —
 ;; the stream ending after anything but a line terminator ends one more line,
 ;; once. COLUMN (1-based) and at-line-start? are the pushback reader's own, moved
 ;; by every read including one out of the pushback: a newline or the end of input
@@ -2785,8 +2793,9 @@
          (n (if (fixnum? c) c (and (number? c) (jnum->exact c)))))
     (cond
       ((and (vector-ref st 5) (eqv? n 10))     ; the \n of a \r\n pair, already counted
-       (vector-set! st 5 #f)
-       (if raw? c (pbr-next st #f)))
+       (let ((line? (eq? (vector-ref st 5) 'line)))
+         (vector-set! st 5 #f)
+         (if (and raw? (not line?)) c (pbr-next st raw?))))
       (else
        (vector-set! st 5 (eqv? n 13))
        (cond
@@ -2939,6 +2948,10 @@
         ;; are both honored rather than re-implemented.
         (cons "readLine"
           (lambda (self)
+            ;; a line that was not empty: LineNumberReader.readLine read the end of it
+            (define (line-done!)
+              (let ((st (jhost-state self)))
+                (when (vector-ref st 5) (vector-set! st 5 'line))))
             (let loop ((acc '()))
               (let* ((u (read-unit self))
                      (n (and (number? u) (jnum->exact u))))
@@ -2946,6 +2959,7 @@
                   ((or (jolt-nil? u) (and n (< n 0)))
                    (if (null? acc) jolt-nil (list->string (reverse acc))))
                   ((eqv? n 10)
+                   (when (pair? acc) (line-done!))
                    (list->string (reverse (if (and (pair? acc) (char=? (car acc) #\return))
                                               (cdr acc) acc))))
                   (else (loop (cons (integer->char n) acc))))))))))
@@ -4488,6 +4502,7 @@
                            => (lambda (c) (jch-isa? c "java.io.BufferedReader")))
                           ((not (reader-jhost? val)) #f)
                           ((pushback-reader-tag? (jhost-tag val)) #f)
+                          ((string=? (jhost-tag val) "piped-reader") #f)
                           ((string=? (jhost-tag val) "string-reader") (string-reader-buffered? val))
                           (else #t)))
                    (else 'none))))

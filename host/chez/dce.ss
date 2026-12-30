@@ -348,6 +348,8 @@
   '("clojure.core/identity" "clojure.core/isa?" "clojure.core/line-seq"
     "clojure.core/make-hierarchy" "clojure.core/read" "clojure.core/read-string"
     "clojure.core/read+string" "clojure.core/realized?" "clojure.core/reset!"
+    ;; the reader's metadata on a reference (reader.ss rdr-attach-meta)
+    "clojure.core/reset-meta!"
     ;; post-prelude's read-line wrapper routes a host reader in *in* to its own
     ;; readLine and closes over the overlay version for the reify reader
     "clojure.core/read-line"

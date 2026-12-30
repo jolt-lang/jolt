@@ -120,6 +120,8 @@
     ((string? x) (jolt-bigdec-from-string x))
     ((and (flonum? x) (or (nan? x) (infinite? x))) (jolt-bigdec-nonfinite-throw x))
     ((number? x) (jolt-bigdec-from-string (jolt-num->string x)))
+    ;; a proxy of BigDecimal: the value it was built with
+    ((jolt-decimal? x) (jolt-add2 x (make-jbigdec 0 0)))
     ;; clojure.core/bigdec takes any other Number (an AtomicLong) as its long
     ((jolt-num-slow? x) (make-jbigdec (jolt-cast-truncate-slow x) 0))
     ;; nil passes every instance? test in clojure.core/bigdec and dies in its
@@ -436,7 +438,7 @@
 (define (jbd-max x . xs) (fold-left jbd-max2 x xs))
 
 ;; --- wire into the value model ----------------------------------------------
-(def-var! "clojure.core" "bigdec" jolt-bigdec)
+(def-var! "clojure.core" "bigdec" (lambda (x) (if (and (not (number? x)) (jolt-decimal? x)) x (jolt-bigdec x))))
 
 ;; The seq.ss binary numeric dispatch (jolt-add2/… and the jolt-n* macros) routes
 ;; any op whose operand is outside Chez's tower to the *-slow hooks; extend each
@@ -515,6 +517,7 @@
 (define (jolt-rationalize x)
   (cond ((jfloat? x) (jolt-rationalize (jfloat-fl x)))
         ((jbigdec? x) (/ (jbigdec-unscaled x) (expt 10 (jbigdec-scale x))))
+        ((jolt-decimal? x) (jolt-rationalize (jolt-bigdec x)))
         ((flonum? x)
          (if (or (nan? x) (infinite? x))
              (jolt-throw (jolt-host-throwable "java.lang.NumberFormatException"
@@ -524,6 +527,18 @@
         ((or (jolt-number? x) (jolt-nil? x)) x)
         (else (jolt-num-cast-throw x))))
 (def-var! "clojure.core" "rationalize" jolt-rationalize)
+;; A take or drop of a BigDecimal steps over its ceiling: 0 for one that is not
+;; positive, +inf.0 for one past every fixnum. Worked out from the digits first, so a
+;; huge scale never makes 10^scale.
+(define (jbd-count x)
+  (let* ((u (jbigdec-unscaled x)) (s (jbigdec-scale x))
+         (whole (- (string-length (number->string (abs u))) s)))    ; digits before the point
+    (cond ((<= u 0) 0)
+          ((<= whole 0) 1)
+          ((> whole 19) +inf.0)
+          (else (ceiling (* u (expt 10 (- s))))))))
+(register-num-arm! 'num-count
+  (lambda (prev) (lambda (x) (if (jbigdec? x) (jbd-count x) (prev x)))))
 
 ;; double/float of a bigdec is its flonum value.
 (register-num-arm! 'double-slow

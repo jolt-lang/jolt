@@ -195,21 +195,15 @@
       :else                  (recur (next in) (conj acc (first in))))))
 
 (defn- with-entry-bindings
-  "Run F under clojure.main's entry bindings for the vars a source commonly
-  set!s — *warn-on-reflection*, *assert*, *unchecked-math*. clojure.main wraps
-  every entry — repl, -e, -m, -X/-T — in with-bindings, so user code running
-  AFTER the load (a -main, an exec fn, a task body, and anything it evaluates
-  at runtime, a jolt.loader source dep included) has a thread-local slot for a
-  top-level (set! *warn-on-reflection* true). jolt bound them for -e and for a
-  file load, but not around its own entries. Scoped, so a throw pops the frame
-  instead of leaving it standing for the rest of the thread. The -e evaluator
-  keeps the same frame in host/chez/dyn-binding.ss (jolt-with-ns-load-vars) and
-  the built binary's launcher takes it there too; all four agree on the set."
+  "Run F under clojure.main's entry bindings, the vars a source commonly set!s:
+  *warn-on-reflection*, *print-length*, *data-readers* and the rest of
+  clojure.main/with-bindings. clojure.main wraps every entry in it, so user code
+  running AFTER a load (a -main, an exec fn, a task body, and anything it
+  evaluates at runtime, a jolt.loader source dep included) has a thread-local slot
+  for a (set! *warn-on-reflection* true). The -e evaluator and a built binary's
+  launcher take the same frame (host/chez/dyn-binding.ss jolt-with-entry-vars)."
   [f]
-  (binding [*warn-on-reflection* *warn-on-reflection*
-            *assert* *assert*
-            *unchecked-math* *unchecked-math*]
-    (f)))
+  (jolt.host/with-entry-vars f))
 
 (defn- run-ns
   "Require ns-name and invoke its -main with the string app args. A leading
@@ -380,7 +374,7 @@
   (let [f (file-arg path)]
     (when (and named? (not= "-" path))
       (System/setProperty "jolt.file" (.getAbsolutePath (java.io.File. f))))
-    (load-file f))
+    (with-entry-bindings #(load-file f)))
   nil)
 
 ;; Does a bare argv token name a file to run (rather than a deps.edn task)? A "-"

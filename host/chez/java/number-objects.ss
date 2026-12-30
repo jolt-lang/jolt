@@ -75,6 +75,9 @@
   (lambda (prev)
     (lambda (x)
       (cond ((atomic-number? x) (atomic-number-value x))
+            ;; (bigint x) and the casts ask instanceof BigInteger, BigDecimal first
+            ((number-proxy-big-integer? x) (reify-delegate x))
+            ((number-proxy-big-decimal? x) (prev (reify-delegate x)))
             ((number-proxy? x) (double-value->integer (number-proxy-double x)))
             (else (prev x))))))
 (register-num-arm! 'double-slow
@@ -91,11 +94,14 @@
             (else (number-proxy-call x "intValue" jolt-unchecked-int))))))
 
 ;; = and compare between two Numbers. = is by value and category, one of these being
-;; a long whatever it meets; against anything else it is the object's own equals.
+;; an integer whatever it meets, so its longValue or, beside a BigInt, a BigInteger's
+;; own value; against anything else it is the object's own equals.
+(define (number-object-integer x other)
+  (number-object-operand x (if (and (number? other) (exact? other) (integer? other)) other 0)))
 (define (number-object-pair? a b)
   (and (or (number-object? a) (number-object? b)) (jolt-number? a) (jolt-number? b)))
 (register-eq-arm! number-object-pair?
-  (lambda (a b) (or (eq? a b) (jolt=2 (number-object-operand a 0) (number-object-operand b 0)))))
+  (lambda (a b) (or (eq? a b) (jolt=2 (number-object-integer a b) (number-object-integer b a)))))
 (register-compare-arm! number-object-pair?
   (lambda (a b) (jolt-compare (number-object-operand a b) (number-object-operand b a))))
 ;; hash is Object.hashCode's, or a proxy's own, so a hash map finds an atomic it holds

@@ -2861,6 +2861,10 @@ check '(let [f (java.io.File/createTempFile "lfw" ".clj") p (.getAbsolutePath f)
 check '(do (require (quote clojure.main)) (let [e (try (load-string "nil\n(/ 1 0)") (catch Exception e e))] [(str (class (clojure.main/root-cause e))) (subs (clojure.main/err->msg e) 0 36)]))' '["class clojure.lang.Compiler$CompilerException" "Execution error (ArithmeticException"]'
 check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "load-file" "file" "(ns nrx.a)\n(defn f [] (/ 1 0))\n(f)" "file-path" "/tmp/nrx/a.clj" "file-name" "a.clj" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Execution error (ArithmeticException) at nrx.a/f (a.clj:2).\nDivide by zero\n"} {"ex" "class clojure.lang.Compiler$CompilerException", "root-ex" "class clojure.lang.Compiler$CompilerException", "status" ["eval-error"]} {"status" ["done"]}]'
 check '(do (require (quote jolt.nrepl)) (let [stop (with-out-str (def st (jolt.nrepl/start 0 nil {:port-file nil}))) port (:port (meta st)) s (java.net.Socket. "127.0.0.1" (int port)) out (.getOutputStream s) in (.getInputStream s) code "(zqx-undefined 1)" msg (str "d4:code" (count code) ":" code "2:op4:evale") buf (byte-array 4096)] (.write out (.getBytes msg "ISO-8859-1")) (Thread/sleep 500) (let [n (.read in buf) r (String. buf 0 (max 0 n) "ISO-8859-1")] (.close s) (st) [(boolean (re-find #"Syntax error compiling at \(REPL:1:1\)\.\nUnable to resolve symbol: zqx-undefined in this context\n" r)) (boolean (re-find #"2:ex45:class clojure\.lang\.Compiler\$CompilerException" r)) (boolean (re-find #"5:value" r))])))' '[true true false]'
+# load-string reads with the *data-readers* it is bound to, and what a reader makes
+# takes the metadata before the tag, or refuses it (JVM). Not a corpus row: that
+# harness runs without the loader, which applies the readers.
+check '(binding [*data-readers* {(quote my/v) (fn [x] [x]) (quote my/m) (fn [x] (with-meta [x] {:own 1})) (quote my/i) inc}] (mapv (fn [s] (try (load-string s) (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) (ex-message e)))))) ["(meta ^:a #my/v 1)" "(meta (quote ^:a #my/m 1))" "^:a #my/i 1" "^:a #inst \"2020\"" "(meta (quote ^{:b #my/v 2} [1]))"]))' '[{:a true} {:own 1, :a true} "Metadata can only be applied to IMetas" "Metadata can only be applied to IMetas" {:b [2]}]'
 # A diagnostic in text evaluated under a source path shows that text in its
 # snippet, not what the file on disk holds (an editor's unsaved buffer).
 check_loc '(let [f (java.io.File/createTempFile "esnip" ".clj")] (spit f "(ns es)\n\n(defn old-content [] 1)\n") (jolt.host/eval-string "(ns es)\n\n(defn h [] (zqx-snip 1))" (.getPath f)))' ' 3 | (defn h \[\] (zqx-snip 1))'
@@ -2937,6 +2941,28 @@ check '(do (require (quote jolt.ffi)) (try (jolt.ffi/load-library {:no-such-os "
 # root binding" here. Each of the three flags, and the write must be visible to
 # a later form in the same -e.
 check '(do (set! *warn-on-reflection* true) *warn-on-reflection*)' 'true'
+# ...as are the rest of clojure.main/with-bindings, in a script and on stdin too;
+# *read-eval* is a load's, so a script has it and -e does not
+entry_dir="$(mktemp -d)"
+cat > "$entry_dir/entry.clj" <<'CLJ'
+(defmacro ok [v x] `(try (set! ~v ~x) true (catch IllegalStateException _# false)))
+(println (ok *print-length* 3) (ok *print-level* 9) (ok *print-meta* false) (ok *print-namespace-maps* true)
+         (ok *math-context* nil) (ok *data-readers* {'e/t (fn [x] [:e x])}) (ok *default-data-reader-fn* nil)
+         (ok *compile-path* "classes") (ok *flush-on-newline* true) (ok *read-eval* true)
+         (range 9))
+(println #e/t 5)
+CLJ
+entry_want="$(printf 'true true true true true true true true false true (0 1 2 ...)\n[:e 5]')"
+for how in file stdin; do
+  if [ "$how" = file ]; then got="$($jolt run "$entry_dir/entry.clj" 2>&1)"; else got="$($jolt - < "$entry_dir/entry.clj" 2>&1)"; fi
+  if [ "$got" = "$entry_want" ]; then pass=$((pass + 1)); else
+    echo "  FAIL: the vars a script may set! ($how)"; echo "    want \`$entry_want\` got \`$got\`"; fails=$((fails + 1)); fi
+done
+rm -rf "$entry_dir"
+check '(do (set! *print-length* 3) [(try (set! *read-eval* false) (catch IllegalStateException _ :no)) (count (get (read-string "{:a [1 2 3 4]}") :a))])' '[:no 4]'
+check "(load-string \"(set! *data-readers* {'e/t (fn [x] [:e x])}) #e/t 5\")" '[:e 5]'
+check "(set! *data-readers* {'e/t (fn [x] [:e x])}) #e/t 5" '[:e 5]'
+check '(do (load-string "(set! *data-readers* {}) (set! *read-eval* false)") *read-eval*)' 'true'
 check '(do (set! *unchecked-math* true) *unchecked-math*)' 'true'
 check '(do (set! *assert* false) *assert*)' 'false'
 # ...and load-string scopes its own set! the way a file load does. This listed
@@ -2970,6 +2996,17 @@ inh_dir="$(mktemp -d)"
 printf '(println [*unchecked-math* *warn-on-reflection* *assert*])\n' > "$inh_dir/finner.clj"
 check "(do (set! *unchecked-math* true) (set! *warn-on-reflection* true) (set! *assert* false) (load-file \"$inh_dir/finner.clj\"))" '[true true false]'
 check "(load-file \"$inh_dir/finner.clj\")" '[false false true]'
+# ...and it reads its tags with the *data-readers* bound around the load, which no
+# cached artifact may answer for: a second load under other readers reads again
+printf '#my/tag 5\n' > "$inh_dir/ftag.clj"
+check "(mapv (fn [k] (binding [*data-readers* {'my/tag (fn [x] [k x])}] (load-file \"$inh_dir/ftag.clj\"))) [:a :b])" '[[:a 5] [:b 5]]'
+mkdir -p "$inh_dir/src/rtag"; printf '(ns rtag.core)\n(def v #my/tag 5)\n' > "$inh_dir/src/rtag/core.clj"
+printf '{:paths ["src"]}\n' > "$inh_dir/deps.edn"
+for k in :a :b; do
+  printf "(set! *data-readers* (assoc *data-readers* 'my/tag (fn [x] [%s x])))\n(require 'rtag.core)\n(println @(resolve 'rtag.core/v))\n" "$k" > "$inh_dir/m.clj"
+  got="$(cd "$inh_dir" && JOLT_PWD="$inh_dir" "$nr_jolt" run m.clj 2>&1)"
+  if [ "$got" != "[$k 5]" ]; then echo "  FAIL: require under a program's *data-readers* — want \`[$k 5]\`, got \`$got\`"; fails=$((fails+1)); fi
+done
 rm -rf "$inh_dir"
 
 # ...and -m/run -m carry the same frame: -main is code running AFTER the

@@ -72,21 +72,33 @@
 ;;
 ;; An array class has neither of its own: the JVM spells both as the component's
 ;; followed by one "[]" per dimension (String[], int[][]).
+;; A nested segment that starts with a digit is an anonymous class (Collections$1),
+;; whose simple name is "", or a local one ($1Local), whose simple name is what
+;; follows the digits. Neither has a canonical name, nor has a class nested in one.
+(define (hsc-digit-at? s i)
+  (and (fx<? i (string-length s)) (char<=? #\0 (string-ref s i) #\9)))
 (define (hsc-simple-name cn)
   (let ((arr (hsc-array-parts cn)))
     (if arr
         (hsc-array-spelling (hsc-simple-name (car arr)) (cdr arr))
         (let ((i (hsc-nesting-dollar cn)))
-          (if i (substring cn (fx+ i 1) (string-length cn)) (hsc-last-segment cn))))))
+          (if i
+              (let loop ((j (fx+ i 1)))
+                (if (hsc-digit-at? cn j) (loop (fx+ j 1)) (substring cn j (string-length cn))))
+              (hsc-last-segment cn))))))
 (define (hsc-canonical-name cn)
   (let ((arr (hsc-array-parts cn)))
     (if arr
-        (hsc-array-spelling (hsc-canonical-name (car arr)) (cdr arr))
+        (let ((base (hsc-canonical-name (car arr))))
+          (if (jolt-nil? base) base (hsc-array-spelling base (cdr arr))))
         (let ((i (hsc-nesting-dollar cn)))
-          (if i
-              (string-append (hsc-canonical-name (substring cn 0 i))
-                             "." (substring cn (fx+ i 1) (string-length cn)))
-              cn)))))
+          (cond ((not i) cn)
+                ((hsc-digit-at? cn (fx+ i 1)) jolt-nil)
+                (else
+                 (let ((outer (hsc-canonical-name (substring cn 0 i))))
+                   (if (jolt-nil? outer)
+                       outer
+                       (string-append outer "." (substring cn (fx+ i 1) (string-length cn)))))))))))
 (define (hsc-array-spelling base dims)
   (if (fx=? dims 0) base (hsc-array-spelling (string-append base "[]") (fx- dims 1))))
 

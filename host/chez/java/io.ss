@@ -481,11 +481,13 @@
       (and (hashtable-ref embedded-source-index name #f) #t)))
 
 ;; --- with-port: open a port, do work, close on success or throw ----------------
+;; A close that fails (the last flush, on a full disk) is PROC's failure when PROC
+;; returned; when PROC is already leaving another way, that is what the caller sees.
 (define (with-port port proc)
-  (guard (e (#t (guard (_ (#t #f)) (close-port port)) (raise e)))
-    (let ((result (proc port)))
-      (close-port port)
-      result)))
+  (let ((done? #f))
+    (dynamic-wind jolt-finally-in
+                  (lambda () (let ((result (proc port))) (close-port port) (set! done? #t) result))
+                  (lambda () (unless done? (guard (_ (#t #f)) (close-port port)))))))
 
 ;; --- entries of an archive as paths ------------------------------------------
 ;; A namespace source or a resource inside a jar on the roots is spelled as the
@@ -3111,10 +3113,13 @@
 (define (pushback-over-user-reader? r)
   (and (jhost? r) (pushback-reader-tag? (jhost-tag r))
        (let loop ((w (vector-ref (jhost-state r) 0)))
-         ;; a BufferedReader is as interactive as the reader it wraps
+         ;; a BufferedReader is as interactive as the reader it wraps; a
+         ;; PipedReader blocks for more input until its writer closes, so
+         ;; draining it to EOF to parse one form would deadlock an open pipe
          (cond ((not (jhost? w)) #t)
+               ((string=? (jhost-tag w) "piped-reader") #t)
                ((string=? (jhost-tag w) "reader-adapter") (loop (reader-adapter-inner w)))
-               ((string=? (jhost-tag w) "pushback-reader") (loop (vector-ref (jhost-state w) 0)))
+               ((pushback-reader-tag? (jhost-tag w)) (loop (vector-ref (jhost-state w) 0)))
                (else #f)))))
 ;; Reader W with CODES to be read before the rest of it: what W has from an earlier put
 ;; back goes after them. A pushback reader of the program's own is wrapped as any other.
@@ -4127,10 +4132,6 @@
         n
         (throw-jvm 'IllegalArgumentException jolt-nil))))
 ;; A handle's thread is alive while it runs: it is the caller, the boot thread
-;; (whose end is the process's), or a thread jolt started that has not finished.
-(define (thread-handle-alive? id)
-  (or (eqv? id (get-thread-id)) (eqv? id jolt-boot-thread-id) (jolt-started-thread? id)))
-;; A running thread is alive while it runs: it is the caller, the boot thread
 ;; (whose end is the process's), or a thread jolt started that has not finished.
 (define (thread-handle-alive? id)
   (or (eqv? id (get-thread-id)) (eqv? id jolt-boot-thread-id) (jolt-started-thread? id)))

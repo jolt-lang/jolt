@@ -46,18 +46,19 @@
             ;; keyed by the SYMBOL (Clojure's shape) — normalize for lookup
             tag-sym (let [n (name tag)]
                       (symbol (if (= "#" (subs n 0 1)) (subs n 1) n)))
-            custom (get (get opts :readers) tag-sym)]
-        ;; one that throws leaves the stream after this element
-        (__reading-tag x
-          (fn []
-            (cond
-              custom (custom v)
-              ;; the built-in edn tags win over :default (a :readers entry can
-              ;; override them; an unknown-tag :default never sees #inst/#uuid)
-              (contains? #{'inst 'uuid 'bigdec} tag-sym) (__read-tagged tag v)
-              ;; Clojure calls :default with the tag as a SYMBOL and the value.
-              (get opts :default) ((get opts :default) tag-sym v)
-              :else (__read-tagged tag v)))))
+            custom (get (get opts :readers) tag-sym)
+            ;; one that throws leaves the stream after this element
+            made (__reading-tag x
+                   (fn []
+                     (cond
+                       custom (custom v)
+                       ;; the built-in edn tags win over :default (a :readers entry can
+                       ;; override them; an unknown-tag :default never sees #inst/#uuid)
+                       (contains? #{'inst 'uuid 'bigdec} tag-sym) (__read-tagged tag v)
+                       ;; Clojure calls :default with the tag as a SYMBOL and the value.
+                       (get opts :default) ((get opts :default) tag-sym v)
+                       :else (__read-tagged tag v))))]
+        (if-let [m (meta x)] (__meta-onto made (edn->value opts m)) made))
     (map? x)
       ;; persistent assoc, not a transient: edn->value runs :readers fns,
       ;; which can capture a continuation and resume the fold

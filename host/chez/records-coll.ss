@@ -353,10 +353,13 @@
            (let* ((c (jrdesc-ifc d))
                   (v (if (and c (fx=? (vector-ref c 0) (jrdesc-ifc-epoch))) c
                          (let ((fresh (jrdesc-derive-ifc d (jrec-record?-uncached x))))
+                           (memory-order-release)
                            (jrdesc-ifc-set! d fresh)
                            fresh))))
              (set! jrdesc-ifc-prev l)
-             (set! jrdesc-ifc-last (cons d v))
+             (let ((pair (cons d v)))
+               (memory-order-release)
+               (set! jrdesc-ifc-last pair))
              v)))))
 ;; A PLAIN record is a defrecord that declares none of the methods the generic
 ;; collection ops consult on a record — no count, containsKey, assoc, seq, valAt,
@@ -820,7 +823,7 @@
 (define (jrec-plain-conj coll x)
   (cond ((pmap? x) (pmap-fold-fwd x (lambda (k v c) (jolt-assoc1 c k v)) coll))
         ((jolt-nil? x) coll)
-        ((or (pvec? x) (jolt-host-entry x)) (jrec-conj-entry coll x))
+        ((or (pvec? x) (jolt-host-entry? x)) (jrec-conj-entry coll x))
         (else (let loop ((s (jolt-seq x)) (c coll))
                 (if (jolt-nil? s)
                     c
@@ -888,6 +891,10 @@
          (and (reify-isa? x "clojure.lang.Sequential")
               #t))
         (else #f)))
+;; One that is a java.util.RandomAccess, which nth asks ahead of Map.Entry and
+;; Sequential: a lazy seq, or anything else that cannot be, pays no instance walk.
+(define (self-random-access? x)
+  (and (or (jrec? x) (jreify? x)) (rd-instance-of? "java.util.RandomAccess" x)))
 ;; The method NAME of a reify or proxy that is an IFACE (a persistent collection
 ;; interface), for the core fn that calls it on one: conj asks cons, assoc assoc,
 ;; and so on. #f for anything that is no IFACE, which the caller refuses. One

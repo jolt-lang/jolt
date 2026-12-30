@@ -346,7 +346,8 @@
 ;; not just emitted: the analyzer reads *unchecked-math* while lowering each later
 ;; form (host-contract.ss hc-unchecked-math? decides whether +/-/* become their
 ;; wrapping variants), so a form emitted before the set! runs would compile with
-;; the flag off. The reference compiler gets this for free because Compiler.compile
+;; the flag off. (set! *data-readers* …) is one too: the later forms' tags are read
+;; by it. The reference compiler gets this for free because Compiler.compile
 ;; evaluates top-level forms as it compiles them.
 (define (ei-flag-set-form? f)
   (and (cseq? f)
@@ -356,6 +357,7 @@
               (symbol-t? (cadr items))
               (let ((n (symbol-t-name (cadr items))))
                 (or (string=? n "*unchecked-math*")
+                    (string=? n "*data-readers*")
                     (string=? n "*warn-on-reflection*")))))))
 
 ;; --- loaded files ------------------------------------------------------------

@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `swap`, `singleton`, `singletonMap`, `asLifoQueue`, `newSequencedSetFromMap`, the empty
   sorted and navigable collections, `emptyListIterator`, `emptyEnumeration`, and
   `EMPTY_LIST`, `EMPTY_SET` and `EMPTY_MAP`.
+- **`PipedReader` and `PipedWriter`**, the character pipe between two threads or
+  fibers. A write waits while the pipe holds its size (1024 characters unless given)
+  and a read while it is empty. `slurp`, `spit`, `io/reader`, `io/writer`, `io/copy`,
+  `read` through a `PushbackReader` and `*out*` take them.
 - **`datafy` of a core.async channel or buffer**, as core.async 1.9 has it: a channel
   answers its pending puts and takes, whether it is closed, and its buffer's type,
   count and capacity. It returned the channel. `ping` and `datafy` of a
@@ -396,6 +400,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a pipe that is not connected is the JVM's `Pipe not connected`, where a read waited for
   ever, connecting an end twice is `Already connected`, and `available` of a closed one
   is 0. `flush` and `close` after a write the closed reader refused no longer throw it again.
+- A thread or fiber waiting to read a `PipedInputStream` can be interrupted: the read
+  throws InterruptedIOException. It waited on until the writer wrote or closed. A pipe
+  whose other end's thread ended without closing says so, `Write end dead`,
+  `Read end dead` or `Pipe broken`, where a read waited for ever. A `PipedInputStream`
+  closed before it is connected stays closed.
+- `io/copy` from a Reader, and `InputStream.transferTo`, move the text or bytes as they
+  arrive. Both read the source to its end first, so a copy between two live pipes
+  delivered nothing until the first was closed.
+- `spit` to an open stream or writer closes it when the write fails, and encodes under
+  `:encoding`. Closing a buffered stream or writer whose flush fails closes the one it
+  wraps, and `io/reader` over a Reader closes that Reader.
+- `BufferedWriter` honours its size argument and refuses one that is not positive, every
+  Reader has `transferTo`, and `io/output-stream` refuses a `StringWriter`.
+- A Reader proxy that answers a surrogate pair as two chars can be read through a
+  `BufferedReader`, `slurp` and `io/copy`. It threw a ClassCastException.
+- A `FileOutputStream`, and what `Files/newOutputStream` opens, writes each call to the
+  file, as the JVM's does. The bytes sat in a buffer, so a program that exited without a
+  close lost them and another process did not see them. A write of one byte is now a
+  system call, about 2us where it was 0.06us; wrap the stream in a
+  `BufferedOutputStream`, or open it with `io/output-stream`, to write in small pieces.
+- `io/output-stream` over an OutputStream answers a `BufferedOutputStream` over it. It
+  answered the stream itself. `io/copy` of text flushes the OutputStream it wrote to.
+- A write to a closed `BufferedOutputStream` is silent until a flush, where it was an
+  IOException, and a closed `FileOutputStream` says `Stream Closed`.
+- When both the flush and the close of a `BufferedOutputStream` or `DataOutputStream`
+  fail, the flush's error is attached to the close's as suppressed.
+- `(.write w nil)` on a Writer and `(.read r nil)` on a Reader are compile errors when
+  the class is known. They were a NullPointerException when they ran.
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 - `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a
@@ -437,6 +469,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`ArrayList.clone()` and `toArray(IntFunction)` work.** The clone has storage of
   its own, and every `java.util` collection takes a function that makes the array,
   `(.toArray (java.util.HashSet. xs) #(make-array String %))`.
+- `take` and `drop` with a `Float` NaN count take none, and with a `BigDecimal` between
+  0 and 1 take one, as the JVM does.
+- A `proxy` of `BigInteger` or `BigDecimal` keeps its exact value beside a `BigInt` or a
+  `BigDecimal` and through `bigdec`, `bigint`, `biginteger` and `rationalize`. It went
+  through a double.
+- A `reify` or `proxy` of `Map.Entry` is an entry to `key`, `val`, `nth`, `count`,
+  destructuring, `conj` onto a map and `map-entry?`, and the entry sets of the `java.util`
+  maps find and remove one.
+- `nth` of a `RandomAccess` that is no `List` is a ClassCastException, and of a `proxy` of
+  `LinkedList` and `RandomAccess` calls its `get`.
+- `.merge` on a `java.util` map with a nil value or function, and `putAll` of nil into a
+  `singletonMap`, are a NullPointerException. A `Hashtable` takes the nil value, as the
+  JDK's does.
+- `extend` with a nil method no longer makes `.toString` and other `Object` methods of the
+  type raise. Calling the protocol method still does.
+- An anonymous JDK class has the simple name `""` and no canonical name.
+- The reader refuses metadata before a `BigDecimal`, a regex or an `#inst`, and judges the
+  metadata before it reads the target. What a data reader makes takes the metadata, over
+  its own, and so do a var, an atom, a queue and a namespace. `clojure.edn` dropped it.
+- `*print-length*`, `*print-level*`, `*print-meta*`, `*data-readers*` and the other vars
+  `clojure.main` binds can be `set!` in a script, `-e`, a `-main` or a task, and in a
+  built binary's `-main`. It was "Can't change/establish root binding". A loaded file's
+  `set!` of `*data-readers*` or `*read-eval*` ends with the file, and `alter-var-root` of
+  one of these vars no longer reaches the code running under its binding.
+- `*data-readers*` can replace `#inst` and `#uuid`, and `load-string`, `load-file`,
+  `require` and a build use what a program bound or altered it to. They knew only the
+  readers of a `data_readers` file.
+- A `BigDecimal`, a regex or a tagged value in a syntax-quote read with `read-string` is
+  its value. It was the reader's own map.
+- Reading `*in*` character by character, by array, by line and by form agrees with the JVM
+  about whose turn it is to pass over the `\n` of a `\r\n`. A `.readLine` of a
+  `LineNumberingPushbackReader` followed by a bulk read does too.
+- A form longer than 4 KB that ends on the line where the next one starts is evaluated at
+  once at a terminal or a pipe, not when more input arrives.
+- `Files/probeContentType` finds `.mime.types` in the working directory when `user.home`
+  is empty, as the JVM does.
 
 ## [0.8.37] - 2026-12-25
 

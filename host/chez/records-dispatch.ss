@@ -2016,12 +2016,15 @@
   (let ((layout (if (vector? shape) shape (reify-shape-layout shape))))
     ;; every instance from a site runs the same method code, so the first one
     ;; tells protocol-impl-hook (protocols.ss) and the rest pay one slot read.
-    ;; Unlocked: two threads racing here tell it the same names twice.
+    ;; Unlocked: two threads racing here tell it the same names twice. The flag
+    ;; goes up last: raised first, a racing thread could reduce an instance before
+    ;; its type was noted.
     (unless (vector-ref layout 3)
-      (vector-set! layout 3 #t)
       (for-each (lambda (m fn)
                   (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) (vector-ref layout 1)))
-                (vector-ref layout 4) fns))
+                (vector-ref layout 4) fns)
+      (memory-order-release)
+      (vector-set! layout 3 #t))
     (make-jreify (cons (vector-ref layout 0) (list->vector fns)) (vector-ref layout 1) #f (vector-ref layout 2) jolt-nil #f #f)))
 
 ;; Closed-method reify site: methods are compiled once at load time (reading
@@ -2040,14 +2043,16 @@
     clayout))
 
 (define (reify-note-impls! layout)
-  (vector-set! layout 3 #t)
   (let ((fns (cdr (vector-ref layout 5)))
         (protos (vector-ref layout 1)))
     (let loop ((ns (vector-ref layout 4)) (i 0))
       (unless (null? ns)
         (let ((m (car ns)) (fn (vector-ref fns i)))
           (for-each (lambda (p) (protocol-impl-hook p m fn) (note-reduce-impl! #f p fn)) protos))
-        (loop (cdr ns) (fx+ i 1))))))
+        (loop (cdr ns) (fx+ i 1)))))
+  ;; last, as in make-reified-at
+  (memory-order-release)
+  (vector-set! layout 3 #t))
 
 (define (make-reified-closed layout env)
   (unless (vector-ref layout 3) (reify-note-impls! layout))

@@ -206,7 +206,8 @@
 (define (zipfs-sync! z)
   (let* ((fp (zipfs-fp z))
          (tmp (string-append fp ".tmp" (number->string (random 1000000000))))
-         (out (host-new "ZipOutputStream" (host-new "FileOutputStream" tmp)))
+         (out (host-new "ZipOutputStream"
+                        (host-new "BufferedOutputStream" (host-new "FileOutputStream" tmp))))
          (seen (make-hashtable string-hash string=?)))
     (guard (e (#t (guard (_ (#t #f)) (record-method-dispatch out "close" jolt-nil))
                   (guard (_ (#t #f)) (delete-file tmp))

@@ -1153,6 +1153,8 @@
 (jch-register-supers! "java.io.Writer" '("java.io.Closeable" "java.io.Flushable" "java.lang.Appendable"))
 (jch-register-supers! "java.io.File" '("java.io.Serializable" "java.lang.Comparable"))
 (jch-register-supers! "java.io.StringReader" '("java.io.Reader"))
+(jch-register-supers! "java.io.PipedReader" '("java.io.Reader"))
+(jch-register-supers! "java.io.PipedWriter" '("java.io.Writer"))
 (jch-register-supers! "java.io.FilterReader" '("java.io.Reader"))
 (jch-register-supers! "java.io.PushbackReader" '("java.io.FilterReader"))
 ;; the classes Files.newInputStream/newOutputStream and Process's streams are
@@ -1227,7 +1229,7 @@
 ;; nothing here is an IChunk (known-divergences, :seq-type-model).
 (jch-register-supers! "clojure.lang.ChunkBuffer" '("clojure.lang.Counted"))
 (jch-register-supers! "clojure.lang.IChunk" '("clojure.lang.Indexed"))
-(jch-register-supers! "clojure.lang.Namespace" '("java.io.Serializable"))
+(jch-register-supers! "clojure.lang.Namespace" '("clojure.lang.AReference" "java.io.Serializable"))
 (jch-register-supers! "java.util.regex.Pattern" '("java.io.Serializable"))
 ;; The matcher's BEHAVIOR was complete (re-matcher/.find/.group/.region over
 ;; matcher-t, host/chez/regex.ss, #906/#907) but the type had no NAME: (class m)
@@ -1964,6 +1966,8 @@
     ("print-stream" . "java.io.PrintStream")
     ("writer" . "java.io.StringWriter")
     ("string-reader" . "java.io.StringReader")
+    ("piped-reader" . "java.io.PipedReader")
+    ("piped-writer" . "java.io.PipedWriter")
     ("pushback-reader" . "java.io.PushbackReader")
     ;; the line-numbering subclass carries its own tag so a value reports the
     ;; class it really is — tools.reader does (extend LineNumberingPushbackReader
@@ -2084,7 +2088,7 @@
       (string=? t "line-numbering-pushback-reader")))
 
 ;; The jhost text sinks: values that take text through their own .write method —
-;; a StringWriter, the process port-writers, a PrintWriter, a
+;; a StringWriter, the process port-writers, a PrintWriter, a PipedWriter, a
 ;; PrintStream. spit, io/copy and with-open's close all ask this, and for the same
 ;; reason as above: the set grew a fifth tag when System/out became a PrintStream,
 ;; and three hand-copied literal lists is how one of them silently stops accepting
@@ -2092,7 +2096,7 @@
 (define (text-sink-tag? t)
   (or (string=? t "writer")
       (string=? t "port-writer") (string=? t "print-writer")
-      (string=? t "print-stream")))
+      (string=? t "piped-writer") (string=? t "print-stream")))
 ;; the protocol-dispatch / instance? tag list for a jhost value's tag, or #f.
 (define (jhost-value-tags tag)
   (let ((fqn (hashtable-ref jhost-tag->fqn tag #f)))

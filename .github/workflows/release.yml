@@ -1029,6 +1029,7 @@ jobs:
       - name: Install JDK + Clojure
         run: |
           set -euo pipefail
+          sh ci/apt-update.sh
           sudo apt-get install -y openjdk-21-jdk-headless rlwrap
           jdk=/usr/lib/jvm/java-21-openjdk-$(dpkg --print-architecture)
           curl --fail --retry 5 --retry-delay 10 --retry-all-errors -L -O \
