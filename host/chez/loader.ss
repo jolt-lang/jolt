@@ -298,8 +298,9 @@
     (when (and (not (rdr-eof? m)) (pmap? m))
       (let ((cur (data-readers-table)))
         (def-dynvar! "clojure.core" "*data-readers*"
-          (apply jolt-assoc (if (pmap? cur) cur empty-pmap)
-                 (pmap-fold m (lambda (k v a) (cons k (cons v a))) '()))))
+          ;; a file of no entries adds none
+          (pmap-fold m (lambda (k v a) (jolt-assoc3 a k v))
+                     (if (pmap? cur) cur empty-pmap))))
       (set! data-readers-active #t)
       (set! aot-readers-digest-memo 'unset)
       ;; eagerly load each reader fn's namespace so the rewritten call resolves.
