@@ -1365,6 +1365,17 @@ else
   fails=$((fails + 1))
 fi
 
+# datafy on core.async channels and buffers. Unchanged on reference Clojure with
+# core.async 1.9.865 on the classpath.
+da_out="$($jolt run test/chez/datafy-async-test.clj 2>/dev/null)"
+if printf '%s' "$da_out" | grep -q 'DATAFY-ASYNC OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: clojure.datafy on core.async"
+  printf '%s' "$da_out" | grep 'datafy-async FAIL' | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # clojure.core.protocols' reduce protocols called directly. The file runs
 # unchanged on reference Clojure and prints the same CORE-PROTOCOLS OK there.
 cp_out="$($jolt run test/chez/core-protocols-test.clj 2>/dev/null)"
