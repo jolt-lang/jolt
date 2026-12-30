@@ -393,8 +393,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   maps find and remove one.
 - `nth` of a `RandomAccess` that is no `List` is a ClassCastException, and of a `proxy` of
   `LinkedList` and `RandomAccess` calls its `get`.
-- A checked map's `merge` checks the key and the value, `merge` refuses a nil value, and
-  `putAll` of nil into a `singletonMap` is a NullPointerException.
+- `.merge` on a `java.util` map with a nil value or function, and `putAll` of nil into a
+  `singletonMap`, are a NullPointerException. A `Hashtable` takes the nil value, as the
+  JDK's does.
 - `extend` with a nil method no longer makes `.toString` and other `Object` methods of the
   type raise. Calling the protocol method still does.
 - An anonymous JDK class has the simple name `""` and no canonical name.
