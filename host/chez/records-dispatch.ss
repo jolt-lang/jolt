@@ -316,6 +316,15 @@
 (define (rd-deref-as-int x) (jolt-int-cast (jolt-deref x)))
 (define (rd-deref-as-long x) (jolt-long-cast (jolt-deref x)))
 (define (rd-deref-as-double x) (jolt-double (jolt-deref x)))
+;; The deref a deftype, a record or a reify defines for itself, called with ARGC
+;; arguments counting the receiver: 1 is IDeref's, 3 IBlockingDeref's timed one. #f
+;; when it has none there, though it may have the other: the lookups answer a method
+;; of the name at any arity.
+(define (own-deref-method x argc)
+  (let ((m (if (jrec? x) (jrec-method-arity x "deref" argc) (reify-method-ref x "deref"))))
+    (and m
+         (or (not (procedure? m)) (bitwise-bit-set? (procedure-arity-mask m) argc))
+         m)))
 
 ;; clojure.lang.IAtom / IAtom2 — the five mutators, each the native the
 ;; clojure.core fn of the same meaning is bound to, so the CAS retry, the

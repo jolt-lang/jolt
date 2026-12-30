@@ -4308,6 +4308,15 @@
 
 (define (rd-deref-as-double x) (jolt-double (jolt-deref x)))
 
+(define (own-deref-method x argc)
+  (let ((m (if (jrec? x)
+               (jrec-method-arity x "deref" argc)
+               (reify-method-ref x "deref"))))
+    (and m
+         (or (not (procedure? m))
+             (bitwise-bit-set? (procedure-arity-mask m) argc))
+         m)))
+
 (define (rd-atom-method name argc)
   (cond
     ((string=? name "swap")

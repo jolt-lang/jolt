@@ -18,7 +18,8 @@
   (when-not (instance-check "java.util.Collection" coll)
     (jolt.host/cast-throw coll "java.util.Collection"
                           "Cannot invoke \"java.util.Collection.toArray()\" because \"c\" is null"))
-  (loop [v (vec (to-array coll)) i (dec (count v))]
+  ;; the elements toArray gives, which for Clojure's own collections are its seq's
+  (loop [v (vec (if (coll? coll) coll (to-array coll))) i (dec (count v))]
     (if (pos? i)
       (let [j (rand-int (inc i))
             t (nth v i)]

@@ -1384,23 +1384,8 @@
       ;; 3-arity method. A deref method that exists only at the other arity is
       ;; the JVM's fall-through to deref-future: a ClassCastException to
       ;; java.util.concurrent.Future.
-      ((and (jrec? x)
-            (jrec-method-arity x "deref" (if (null? opts) 1 3)))
-       ;; the arity lookup falls back to any same-name method, so verify the
-       ;; chosen impl really accepts this call's arity before invoking.
-       => (lambda (m)
-            (if (and (procedure? m)
-                     (not (bitwise-bit-set? (procedure-arity-mask m)
-                                            (+ 1 (length opts)))))
-                (jolt-throw (deref-cast-error x opts))
-                (apply jolt-invoke m x opts))))
-      ((reify-method-ref x "deref")
-       => (lambda (m)
-            (if (and (procedure? m)
-                     (not (bitwise-bit-set? (procedure-arity-mask m)
-                                            (+ 1 (length opts)))))
-                (jolt-throw (deref-cast-error x opts))
-                (apply jolt-invoke m x opts))))
+      ((own-deref-method x (if (null? opts) 1 3))
+       => (lambda (m) (apply jolt-invoke m x opts)))
       ;; Everything else (atom, ref, var, …) is IDeref at most: the timed arity
       ;; is the same failed cast. Without this it reached %pre-conc-deref, which
       ;; raised a host error whose (class e) was the opaque :object sentinel.
