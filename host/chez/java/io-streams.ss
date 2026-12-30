@@ -174,7 +174,9 @@
            (vector-set! st 0 closed-byte-port)))))
 (define (in-stream-live-port self)
   (let ((port (in-stream-port self)))
-    (if (port-closed? port) (io-throw "Stream closed") port)))
+    (if (port-closed? port)
+        (io-throw (if (equal? (stream-class self) "java.io.FileInputStream") "Stream Closed" "Stream closed"))
+        port)))
 
 ;; InputStream.available: how many bytes can be read without blocking. jolt
 ;; answered 0, which the JVM's contract permits ("an estimate") but which leaves
@@ -576,14 +578,41 @@
 ;; permitted on closed port" that no (catch java.io.IOException …) could see.
 ;; flush and a second close are no-ops after close on the JVM, so those two
 ;; ask port-closed? themselves rather than come through here.
+;;
+;; A BufferedOutputStream does not know it is closed: a write goes on filling its
+;; buffer, and the stream under it refuses when the buffer is handed over. One over
+;; a file has no stream under it here, so its closed port is replaced with one that
+;; refuses so.
 (define (out-stream-live-port self)
   (let ((port (out-stream-port self)) (pipe (piped-pipe self)))
     ;; asked before the port buffers a byte the pipe would refuse, which a later
     ;; flush or close would try to hand over again
     (when pipe
       (jolt-with-mutex (jpipe-mu pipe) (pipe-check-writable! pipe #f)))
-    (if (port-closed? port) (io-throw "Stream closed") port)))
+    (cond ((not (port-closed? port)) port)
+          ((out-stream-filter-state self)
+           => (lambda (state)
+                (let ((sink (refusing-sink (if (eq? state 'closed) "Stream Closed" "Stream closed"))))
+                  (vector-set! (jhost-state self) 0 sink)
+                  sink)))
+          (else (out-stream-closed-throw self)))))
+(define (out-stream-closed-throw self)
+  (let ((cls (stream-class self)))
+    (cond ((equal? cls "java.io.FileOutputStream") (io-throw "Stream Closed"))
+          ((equal? cls "sun.nio.ch.ChannelOutputStream")
+           (throw-jvm 'java.nio.channels.ClosedChannelException jolt-nil))
+          (else (io-throw "Stream closed")))))
+(define (refusing-sink msg)
+  (parameterize ((custom-port-buffer-size 8192))
+    (make-custom-binary-output-port "closed" (lambda (bv start count) (io-throw msg)) #f #f #f)))
+;; Slot 7 of a FilterOutputStream (BufferedOutputStream, DataOutputStream): 'open, or
+;; 'closed once close has been called. #f on any other stream.
+(define (out-stream-filter-state self)
+  (let ((st (jhost-state self))) (and (fx>? (vector-length st) 7) (vector-ref st 7))))
 (define (make-out-stream port) (make-jhost "out-stream" (vector port #f #f)))
+;; a BufferedOutputStream over a file or a process, which buffers in its own port
+(define (make-buffered-port-stream port)
+  (make-jhost "out-stream" (vector port #f #f #f #f #f #f 'open)))
 (define (bv-concat a b)
   (if (= 0 (bytevector-length b)) a
       (let ((m (make-bytevector (+ (bytevector-length a) (bytevector-length b)))))
@@ -607,7 +636,8 @@
                 (vector-set! st 10 (fx+ (vector-ref st 10) len)))))
       ;; straight to the pipe: the port would hold the bytes back
       ((piped-pipe self) => (lambda (p) (pipe-write! p bv off len)))
-      (else (put-bytevector (out-stream-live-port self) bv off len)))))
+      ;; none is not written, and a closed stream is not asked for it
+      ((fx>? len 0) (put-bytevector (out-stream-live-port self) bv off len)))))
 (define (out-stream-write! self x . rest)
   (cond
     ((number? x)
@@ -633,7 +663,9 @@
   jolt-nil)
 ;; for the callers (spit, io/copy) that hold raw bytes
 (define (out-stream-write-bytes! self bv)
-  (out-stream-put! self bv 0 (bytevector-length bv)))
+  (if (data-out-stream? self)
+      (data-out-write! self (na-bv->bytearray bv) '())
+      (out-stream-put! self bv 0 (bytevector-length bv))))
 ;; ByteArrayOutputStream's flush and close do nothing (toByteArray stays valid).
 (define (out-stream-flush! self)
   (unless (or (vector-ref (jhost-state self) 1) (port-closed? (out-stream-port self)))
@@ -657,28 +689,40 @@
     (body))
   (close)
   jolt-nil)
+;; FilterOutputStream.close: CLOSE runs whatever FLUSH did, once only, and here it is
+;; CLOSE's error that gets out, with FLUSH's suppressed.
+(define (filter-out-close! self flush close)
+  (let ((st (jhost-state self)))
+    (unless (eq? (vector-ref st 7) 'closed)
+      (vector-set! st 7 'closed)
+      (guard (e (#t (guard (e2 (#t (suppress-in! e2 e) (raise e2))) (close))
+                    (raise e)))
+        (flush))
+      (close))
+    jolt-nil))
 (define (out-stream-close! self)
   (let ((port (out-stream-port self)))
-    (unless (or (vector-ref (jhost-state self) 1) (port-closed? port))
-      (let ((p (piped-pipe self)) (inner (out-stream-filter-inner self)))
-        (cond
-          ;; PipedOutputStream.close flushes nothing and so cannot fail, but another
-          ;; stream made over this one may have left bytes in the port
-          (p (guard (_ (#t (clear-output-port port))) (flush-output-port port))
-             (pipe-close-write! p ""))
-          ;; FilterOutputStream.close: here the wrapped stream's own error wins
-          (inner
-           (dynamic-wind
-             jolt-finally-in
-             (lambda ()
-               (flush-output-port port)
-               (record-method-dispatch inner "flush" jolt-nil))
-             (lambda ()
-               (abandon-port! port)
-               (record-method-dispatch inner "close" jolt-nil))))
-          (else
-           (body-then-close (lambda () (flush-output-port port))
-                            (lambda () (abandon-port! port))))))))
+    (cond
+      ((vector-ref (jhost-state self) 1) jolt-nil)
+      ((out-stream-filter-state self)
+       (let ((inner (out-stream-filter-inner self)))
+         (filter-out-close! self
+           (lambda () (out-stream-flush! self))
+           ;; over a stream the port stays: it is the buffer, and holds nothing else
+           (lambda ()
+             (if inner
+                 (record-method-dispatch inner "close" jolt-nil)
+                 (abandon-port! port))))))
+      ((port-closed? port) jolt-nil)
+      ;; PipedOutputStream.close flushes nothing and so cannot fail, but another
+      ;; stream made over this one may have left bytes in the port
+      ((piped-pipe self)
+       => (lambda (p)
+            (guard (_ (#t (clear-output-port port))) (flush-output-port port))
+            (pipe-close-write! p "")))
+      (else
+       (body-then-close (lambda () (flush-output-port port))
+                        (lambda () (abandon-port! port))))))
   jolt-nil)
 (define (out-stream-write-to! self out)
   (when (jolt-nil? out)
@@ -1907,9 +1951,10 @@
       (open-file-guarded src
         (lambda (p)
           (let ((s (stream-classed!
+                     ;; unbuffered, as the JVM's is: each write is a write(2)
                      (make-out-stream (open-file-output-port p
                                         (if append? (file-options no-fail no-truncate append) (file-options no-fail))
-                                        (buffer-mode block)))
+                                        (buffer-mode none)))
                      "java.io.FileOutputStream")))
             (file-stream-note! s p append?)))))))
 ;; getChannel on the three java.io types that have one on the JVM. The stream
@@ -2435,27 +2480,20 @@
            (data-out-count! self len))))
     (else (throw-jvm (quote IllegalArgumentException) "OutputStream/write: unsupported argument")))
   jolt-nil)
-;; FilterOutputStream.close: flush, and close the wrapped stream whether or not
-;; the flush failed, once only. The flush failure is rethrown after.
 (define (data-out-close! self)
-  (let ((st (jhost-state self)))
-    (unless (vector-ref st 7)
-      (vector-set! st 7 #t)
-      (let* ((inner (out-stream-filter-inner self)) (failed #f))
-        (guard (e (#t (set! failed (list e))))
-          (let ((port (out-stream-port self)))
-            (unless (port-closed? port) (flush-output-port port)))
-          (record-method-dispatch (data-out-inner self "flush()") "flush" jolt-nil))
-        (record-method-dispatch (data-out-inner self "close()") "close" jolt-nil)
-        (when failed (raise (car failed)))))
-    jolt-nil))
+  (filter-out-close! self
+    (lambda ()
+      (let ((port (out-stream-port self)))
+        (unless (port-closed? port) (flush-output-port port)))
+      (record-method-dispatch (data-out-inner self "flush()") "flush" jolt-nil))
+    (lambda () (record-method-dispatch (data-out-inner self "close()") "close" jolt-nil))))
 (define (make-data-out-stream inner)
   (when (writer-jhost? inner)
     (throw-jvm (quote IllegalArgumentException)
                "DataOutputStream wraps an OutputStream, not a Writer (it takes characters)"))
   (stream-classed!
     (make-jhost "out-stream"
-                (vector (out-stream-sink-port inner) #f #f #f #f inner (box 0) #f))
+                (vector (out-stream-sink-port inner) #f #f #f #f inner (box 0) 'open))
     "java.io.DataOutputStream"))
 (reg-ctor! '("DataOutputStream" "java.io.DataOutputStream") make-data-out-stream)
 (register-host-methods! "out-stream"
@@ -3497,6 +3535,10 @@
        (record-method-dispatch out "write" (list->cseq (list (na-byte-array chunk) (->num 0) (->num count)))))
      count)
    #f #f (lambda () #f)))
+;; ...holding 8192 bytes, as the JDK's StreamEncoder does, so an encoder that works in
+;; smaller blocks does not cost the stream a write for each
+(define (encoder-sink-port out)
+  (parameterize ((custom-port-buffer-size 8192)) (out-stream-sink-port out)))
 (reg-ctor! '("OutputStreamWriter" "java.io.OutputStreamWriter")
   (lambda (out . rest)
     ;; The mirror of InputStreamReader above: a Writer takes characters, so there
@@ -3512,7 +3554,7 @@
                       (charset-arg-name (car rest)))
                      (else "UTF-8"))))
       (stream-with-encoding!
-        (make-reporting-charset-writer (out-stream-sink-port out) cs out #f (and encoder #t)
+        (make-reporting-charset-writer (encoder-sink-port out) cs out #f (and encoder #t)
                                        "java.io.OutputStreamWriter")
         cs))))
 ;; BufferedOutputStream is its own stream, as on the JVM: (class x) is
@@ -3529,7 +3571,7 @@
     (stream-classed!
       (make-jhost "out-stream"
                   (vector (parameterize ((custom-port-buffer-size n)) (out-stream-sink-port inner))
-                          #f #f #f #f inner #f #f))
+                          #f #f #f #f inner #f 'open))
       "java.io.BufferedOutputStream")))
 (for-each (lambda (n) (register-class-ctor! n make-buffered-out-stream))
           '("BufferedOutputStream" "java.io.BufferedOutputStream"))
@@ -4110,9 +4152,13 @@
         (else (jio-extended x "make-input-stream" opts
                 (lambda ()
                   (throw-jvm (quote IllegalArgumentException) (string-append "Cannot open <" (jolt-pr-readable x) "> as an InputStream.")))))))
+;; Any OutputStream but a BufferedOutputStream is wrapped in one, as the JVM's
+;; make-output-stream does; the bytes reach it at a flush or close.
+(define buffered-out-sym (jolt-symbol #f "java.io.BufferedOutputStream"))
 (define (jio-output-stream x . rest)
   (io-opts-check! rest)
-  (cond ((or (out-stream? x) (user-out-stream? x)) x)
+  (cond ((or (out-stream? x) (print-stream? x) (user-out-stream? x))
+         (if (jolt-truthy? (instance-check buffered-out-sym x)) x (make-buffered-out-stream x)))
         ;; a "file:" string is the URL's file, as it is for the read side
         ((and (string? x) (file-url-string? x)) (apply jio-output-stream (file-url->path x) rest))
         ((or (jfile? x) (string? x))
@@ -4125,17 +4171,16 @@
            (open-path-guarded (file-path-of x) (path-of x)
              (lambda (p)
                (stream-classed!
-                 (make-out-stream (open-file-output-port p
+                 (make-buffered-port-stream (open-file-output-port p
                                     (if append? (file-options no-fail no-truncate append) (file-options no-fail))
                                     (buffer-mode block)))
                  "java.io.BufferedOutputStream")))))
         ;; a file: URL writes its target, any other protocol raises (io.ss).
         ((url-jhost? x) (apply jio-output-stream (url-write-path x) rest))
         ((uri-jhost? x) (apply jio-output-stream (uri->url x) rest))
-        ;; System/out and System/err are already byte streams — pass them through,
-        ;; the way an out-stream passes through; *out* and *err* write to the same
-        ;; two. The other text sinks are Writers and are refused, as on the JVM.
-        ((or (print-stream? x) (and (jhost? x) (string=? (jhost-tag x) "port-writer"))) x)
+        ;; *out* and *err* take bytes too, and pass through. The JVM refuses them with
+        ;; every other Writer (test/conformance/known-divergences.edn).
+        ((and (jhost? x) (string=? (jhost-tag x) "port-writer")) x)
         ((socket-value? x) (socket-stream x "getOutputStream"))
         (else (jio-extended x "make-output-stream" rest
                 (lambda ()
@@ -4237,12 +4282,12 @@
                 ;; x is what flush and close reach, as OutputStreamWriter's are:
                 ;; with #f the encoded bytes stopped in x's port buffer (#1379)
                 ((out-stream? x)
-                 (make-charset-writer (out-stream-sink-port x) enc x #f "java.io.BufferedWriter"))
+                 (make-charset-writer (encoder-sink-port x) enc x #f "java.io.BufferedWriter"))
                 ((and (jhost? x) (text-sink-tag? (jhost-tag x))) (make-buffered-writer x))
                 ;; a java.io.OutputStream the caller wrote is encoded into, the
                 ;; way jolt's is
                 ((user-out-stream? x)
-                 (make-charset-writer (out-stream-sink-port x) enc x #f "java.io.BufferedWriter"))
+                 (make-charset-writer (encoder-sink-port x) enc x #f "java.io.BufferedWriter"))
                 ((user-writer? x) (make-buffered-writer x))
                 ((or (jfile? x) (string? x) (url-jhost? x) (uri-jhost? x))
                  (let ((out (apply jio-output-stream x opts)))
@@ -4387,6 +4432,12 @@
                        (input-text-bytes input enc))))
            (sink! bv)
            (bytevector-length bv)))))))
+;; Text goes to an OutputStream through an OutputStreamWriter that is flushed at the
+;; end, and the stream with it; bytes are only written.
+(define (copy-to-byte-stream! input output sink! enc)
+  (copy-bytes-into! input sink! enc)
+  (when (or (string? input) (char-array-arg? input) (reader-jhost? input) (user-reader? input))
+    (record-method-dispatch output "flush" jolt-nil)))
 ;; OPTS is io.clj's :encoding (and :buffer-size, which has nothing to size
 ;; here): the charset that decodes a byte source into a Writer and encodes a
 ;; char source into a byte sink. It used to be ignored, so (sh ... :out-enc
@@ -4396,7 +4447,7 @@
   (let ((enc (io-encoding opts)))
   (cond
     ((out-stream? output)
-     (copy-bytes-into! input (lambda (bv) (out-stream-write-bytes! output bv)) enc))
+     (copy-to-byte-stream! input output (lambda (bv) (out-stream-write-bytes! output bv)) enc))
     ((char-writer? output)
      (let ((port (char-writer-live-port output)))
        (copy-chars-into! input enc (lambda (s) (put-string port s)))))
@@ -4404,7 +4455,7 @@
     ;; for byte — (io/copy System/in System/out) is the cat. The other text sinks
     ;; are java.io.Writers and take characters, as they do on the JVM.
     ((print-stream? output)
-     (copy-bytes-into! input
+     (copy-to-byte-stream! input output
        (lambda (bv) (record-method-dispatch output "write" (list->cseq (list (na-bv->bytearray bv)))))
        enc))
     ((and (jhost? output) (text-sink-tag? (jhost-tag output)))
@@ -4413,7 +4464,7 @@
     ;; a reify/proxy OutputStream takes bytes through write(byte[],int,int), as
     ;; the JVM's copy loop hands them; a reify/proxy Writer takes the text
     ((user-out-stream? output)
-     (copy-bytes-into! input (lambda (bv) (user-out-stream-write! output bv)) enc))
+     (copy-to-byte-stream! input output (lambda (bv) (user-out-stream-write! output bv)) enc))
     ((user-writer? output)
      (copy-chars-into! input enc
        (lambda (s) (record-method-dispatch output "write" (list->cseq (list s))))))

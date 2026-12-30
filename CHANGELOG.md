@@ -368,6 +368,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Reader has `transferTo`, and `io/output-stream` refuses a `StringWriter`.
 - A Reader proxy that answers a surrogate pair as two chars can be read through a
   `BufferedReader`, `slurp` and `io/copy`. It threw a ClassCastException.
+- A `FileOutputStream`, and what `Files/newOutputStream` opens, writes each call to the
+  file, as the JVM's does. The bytes sat in a buffer, so a program that exited without a
+  close lost them and another process did not see them. A write of one byte is now a
+  system call, about 2us where it was 0.06us; wrap the stream in a
+  `BufferedOutputStream`, or open it with `io/output-stream`, to write in small pieces.
+- `io/output-stream` over an OutputStream answers a `BufferedOutputStream` over it. It
+  answered the stream itself. `io/copy` of text flushes the OutputStream it wrote to.
+- A write to a closed `BufferedOutputStream` is silent until a flush, where it was an
+  IOException, and a closed `FileOutputStream` says `Stream Closed`.
+- When both the flush and the close of a `BufferedOutputStream` or `DataOutputStream`
+  fail, the flush's error is attached to the close's as suppressed.
+- `(.write w nil)` on a Writer and `(.read r nil)` on a Reader are compile errors when
+  the class is known. They were a NullPointerException when they ran.
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 - `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a
