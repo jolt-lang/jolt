@@ -2901,6 +2901,11 @@
                  b))
              (begin (set! held (fx- held 1)) (get-u8 port))))))))
 
+;; An empty line ended by a \r comes with its end even when that isn't asked for: *in*
+;; reads the \r alone of it, and leaves the \n (50-io.clj stdin-read-line).
+(define-syntax stdin-bare-cr?
+  (syntax-rules () ((_ b i) (and (fx=? i 0) (fx=? b 13)))))
+
 ;; System/in is an ordinary in-stream, so its bytes come straight off the port.
 ;; The dispatched twin below is the same loop over .read; kept apart because this
 ;; one is the one a piped read-line loop runs a million times, and reading the
@@ -2920,7 +2925,7 @@
          (loop b grown (fx* cap 2) i)))
       ((or (fx=? b 10) (fx=? b 13))
        (let ((lf? (and (fx=? b 13) (stdin-take-crlf! v port))))
-         (if raw?
+         (if (or raw? (stdin-bare-cr? b i))
              (begin (bytevector-u8-set! buf i b) (stdin-raw-line buf (fx+ i 1) lf?))
              (stdin-line-string buf i))))
       (else
@@ -2949,7 +2954,7 @@
            (loop b grown (fx* cap 2) i)))
         ((or (fx=? b 10) (fx=? b 13))
          (when (fx=? b 13) (set-box! stdin-pending-lf v))
-         (if raw?
+         (if (or raw? (stdin-bare-cr? b i))
              (begin (bytevector-u8-set! buf i b) (stdin-raw-line buf (fx+ i 1) #f))
              (stdin-line-string buf i)))
         (else
