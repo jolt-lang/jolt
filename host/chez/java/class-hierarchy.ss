@@ -1153,6 +1153,8 @@
 (jch-register-supers! "java.io.Writer" '("java.io.Closeable" "java.io.Flushable" "java.lang.Appendable"))
 (jch-register-supers! "java.io.File" '("java.io.Serializable" "java.lang.Comparable"))
 (jch-register-supers! "java.io.StringReader" '("java.io.Reader"))
+(jch-register-supers! "java.io.PipedReader" '("java.io.Reader"))
+(jch-register-supers! "java.io.PipedWriter" '("java.io.Writer"))
 (jch-register-supers! "java.io.FilterReader" '("java.io.Reader"))
 (jch-register-supers! "java.io.PushbackReader" '("java.io.FilterReader"))
 ;; the classes Files.newInputStream/newOutputStream and Process's streams are
@@ -1964,6 +1966,8 @@
     ("print-stream" . "java.io.PrintStream")
     ("writer" . "java.io.StringWriter")
     ("string-reader" . "java.io.StringReader")
+    ("piped-reader" . "java.io.PipedReader")
+    ("piped-writer" . "java.io.PipedWriter")
     ("pushback-reader" . "java.io.PushbackReader")
     ;; the line-numbering subclass carries its own tag so a value reports the
     ;; class it really is — tools.reader does (extend LineNumberingPushbackReader

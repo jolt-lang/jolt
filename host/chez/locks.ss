@@ -765,13 +765,21 @@
         r)
       (jolt-cv-wait/park mu cv deadline decide ibox who)))
 
+(define (io-wait-spec? who) (or (eq? who 'io) (pair? who)))
+
 (define (jolt-cv-wait/park mu cv deadline decide ibox who)
-  (jolt-fiber-may-park! who)
-  ;; The (mu . cv) this wait is findable by while it is willing to be interrupted,
-  ;; or #f. It lives OUT here and not inside the thunk below because jolt-lock-wait
-  ;; RETAKES that thunk when a parked fiber resumes: a loop-local would forget a
-  ;; registration the park had already made, and the entry would outlive the wait.
-  (let ((entry #f))
+  (jolt-fiber-may-park! (if (pair? who) 'io who))
+  ;; The (mu . cv) this wait is findable by while it is willing to be interrupted
+  ;; or woken on peer thread death, or #f. Both live OUT here and not inside the
+  ;; thunk below because jolt-lock-wait RETAKES that thunk when a parked fiber
+  ;; resumes: loop-locals would forget registrations the park had already made,
+  ;; and the entries would outlive the wait.
+  (let ((entry #f) (watched #f))
+    (define (cleanup!)
+      (when watched (jolt-thread-death-unwatch! watched entry) (set! watched #f))
+      (when entry
+        (when ibox (jolt-interrupt-wait-remove! ibox entry))
+        (set! entry #f)))
     (jolt-lock-wait/abandon mu
       (case-lambda
        ((_)
@@ -782,8 +790,7 @@
         (let ((f (jolt-current-fiber)))
           (jolt-with-mutex mu
             (jolt-cv-fibers-set! cv (remq f (jolt-cv-fibers cv)))
-            (when entry (jolt-interrupt-wait-remove! ibox entry))))
-        (set! entry #f))
+            (cleanup!))))
        (()
         (let loop ()
           ;; The flag FIRST, on every round. That ordering is what gives the
@@ -793,16 +800,23 @@
           ;; same check covers every wake for nothing extra. The read CLEARS, which
           ;; is java.lang.Thread's own rule: "the interrupted status is cleared and
           ;; an InterruptedException is thrown."
-          (when ibox
+          ;; For an IO wait (io-wait-spec? who, jolt-cv-wait-io-interruptibly), a
+          ;; pre-set flag does not abort an op that can answer without waiting
+          ;; (data ready, EOF, space free, pipe error); it throws
+          ;; java.io.InterruptedIOException only once the op actually has to wait
+          ;; (entry non-#f on wake, or below).
+          (when (and ibox (or (not (io-wait-spec? who)) entry))
             (when (unbox ibox)
               (set-box! ibox #f)
-              (when entry (jolt-interrupt-wait-remove! ibox entry) (set! entry #f))
-              (jolt-interrupted-throw! who)))
+              (cleanup!)
+              (if (io-wait-spec? who)
+                  (jolt-interrupted-io-throw!)
+                  (jolt-interrupted-throw! who))))
           (let ((r (if entry
                        ;; REGISTERED. decide throws on its own account (a failed
-                       ;; agent is the live case), so that exit has to deregister
-                       ;; too, or the entry outlives the wait and a later interrupt
-                       ;; pokes a condition nobody is on.
+                       ;; agent or a broken pipe is the live case), so that exit
+                       ;; has to deregister too, or the entry outlives the wait
+                       ;; and a later wake pokes a condition nobody is on.
                        ;;
                        ;; with-exception-handler and not guard, for java/sm.ss's
                        ;; reason: the handler runs AT THE RAISE POINT, so
@@ -810,7 +824,7 @@
                        ;; where the throw came from. A guard would unwind first and
                        ;; the report would name this wait instead.
                        (with-exception-handler
-                         (lambda (e) (jolt-interrupt-wait-remove! ibox entry) (raise-continuable e))
+                         (lambda (e) (cleanup!) (raise-continuable e))
                          (lambda () (decide (and deadline (jolt-deadline-due? deadline)))))
                        ;; NOT REGISTERED — nothing to clean up, so decide runs with
                        ;; nothing wrapped around it. This is the arm every
@@ -819,7 +833,7 @@
                        (decide (and deadline (jolt-deadline-due? deadline))))))
             (cond
               ((not (eq? r jolt-cv-again))
-               (when entry (jolt-interrupt-wait-remove! ibox entry) (set! entry #f))
+               (cleanup!)
                r)
               (else
                ;; About to wait for the first time: become findable, then RE-READ
@@ -834,24 +848,40 @@
                    (jolt-interrupt-wait-add! ibox e)
                    (when (unbox ibox)
                      (set-box! ibox #f)
-                     (jolt-interrupt-wait-remove! ibox e)
-                     (set! entry #f)
-                     (jolt-interrupted-throw! who))))
-               (cond
-                 ((jolt-current-fiber)
-                  => (lambda (f)
-                       (jolt-cv-register! cv f)
-                       (when deadline (jolt-fiber-wstate-set! f 'TIMED_WAITING))
-                       (jolt-fiber-state-set! f 'parked)
-                       jolt-lock-parked))
-                 (else
-                  (if deadline
-                      (begin
-                        ;; the timeout starts here, at the first wait
-                        (set! deadline (jolt-deadline-start deadline))
-                        (jolt-condition-wait cv mu (jolt-deadline->timeout deadline)))
-                      (jolt-condition-wait cv mu))
-                  (loop)))))))))
+                     (cleanup!)
+                     (if (io-wait-spec? who)
+                         (jolt-interrupted-io-throw!)
+                         (jolt-interrupted-throw! who)))))
+               ;; If watching a peer thread's liveness, register before waiting
+               ;; and re-check alive? to close the exit race (exact mirror of the
+               ;; interrupt check above). If the peer already died, loop straight
+               ;; back so decide reports the broken pipe without blocking.
+               (let ((peer-dead?
+                      (and (pair? who)
+                           (let ((peer ((car who))))
+                             (unless entry (set! entry (cons mu cv)))
+                             (unless (eq? peer watched)
+                               (when watched (jolt-thread-death-unwatch! watched entry))
+                               (set! watched peer)
+                               (when peer (jolt-thread-death-watch! peer entry)))
+                             (and peer (not ((cdr who) peer)))))))
+                 (if peer-dead?
+                     (loop)
+                     (cond
+                       ((jolt-current-fiber)
+                        => (lambda (f)
+                             (jolt-cv-register! cv f)
+                             (when deadline (jolt-fiber-wstate-set! f 'TIMED_WAITING))
+                             (jolt-fiber-state-set! f 'parked)
+                             jolt-lock-parked))
+                       (else
+                        (if deadline
+                            (begin
+                              ;; the timeout starts here, at the first wait
+                              (set! deadline (jolt-deadline-start deadline))
+                              (jolt-condition-wait cv mu (jolt-deadline->timeout deadline)))
+                            (jolt-condition-wait cv mu))
+                        (loop)))))))))))
       #t)))
 
 ;; --- interruptible waiting --------------------------------------------------
@@ -977,6 +1007,9 @@
 (define (jolt-interrupted-throw! who)
   (jolt-throw (jolt-host-throwable "java.lang.InterruptedException" who)))
 
+(define (jolt-interrupted-io-throw!)
+  (jolt-throw (jolt-host-throwable "java.io.InterruptedIOException" jolt-nil)))
+
 ;; For a POLLED wait that has no condition variable to register (the subprocess
 ;; reap loop): same flag, same clear, same throw, checked once per round.
 (define (jolt-interrupt-poll-check! who)
@@ -988,6 +1021,60 @@
 ;; strictly more information and is what its other host throwables do.
 (define (jolt-cv-wait-interruptibly who mu cv deadline decide)
   (jolt-cv-wait/ibox mu cv deadline decide (current-interrupt-box) who))
+
+;; --- thread-death notifications ---------------------------------------------
+;; General peer-liveness wake registry, mirroring jolt-interrupt-waits above.
+;; A blocking op that depends on another thread/fiber staying alive (e.g.
+;; PipedReader/PipedWriter and PipedInputStream/PipedOutputStream dead-end
+;; detection) registers its (mu . cv) against that peer's Thread handle while
+;; waiting. When the peer completes (io.ss bind-virtual-thread! and
+;; jolt-thread-exit-hook, concurrency.ss Thread.start), jolt-thread-death-wake!
+;; drains the peer's set under this leaf mutex and wakes every (mu . cv) outside
+;; it — instant broken-pipe wakeups with zero idle polling and no lock cycles.
+(define jolt-thread-death-waits (make-weak-eq-hashtable))
+(define jolt-thread-death-mu (make-mutex))
+
+(define (jolt-thread-death-watch! peer entry)
+  (jolt-lock! jolt-thread-death-mu)
+  (let ((es (or (hashtable-ref jolt-thread-death-waits peer #f)
+                (let ((t (make-eq-hashtable)))
+                  (hashtable-set! jolt-thread-death-waits peer t)
+                  t))))
+    (hashtable-set! es entry #t))
+  (jolt-unlock! jolt-thread-death-mu))
+
+(define (jolt-thread-death-unwatch! peer entry)
+  (jolt-lock! jolt-thread-death-mu)
+  (let ((es (hashtable-ref jolt-thread-death-waits peer #f)))
+    (when es (hashtable-delete! es entry)))
+  (jolt-unlock! jolt-thread-death-mu))
+
+;; Call AFTER marking peer done (st[1] = #t) and releasing peer's own mutex.
+(define (jolt-thread-death-wake! peer)
+  (let ((es (jolt-with-mutex jolt-thread-death-mu
+              (let ((t (hashtable-ref jolt-thread-death-waits peer #f)))
+                (if t
+                    (let ((ks (hashtable-keys t)))
+                      (hashtable-delete! jolt-thread-death-waits peer)
+                      ks)
+                    '#())))))
+    (vector-for-each
+      (lambda (e) (jolt-with-mutex (car e) (jolt-cv-wake! (cdr e))))
+      es)))
+
+;; Interruptible IO wait for blocking pipe reads/writes (PipedReader, PipedWriter,
+;; PipedInputStream): matches the JDK's wait(1000) loop, which only checks the
+;; interrupt flag when the op actually has to wait, clearing it and throwing
+;; java.io.InterruptedIOException (with message null). When PEER-FN and
+;; PEER-ALIVE? are provided, also watches the peer thread handle returned by
+;; (PEER-FN) under MU and wakes immediately if that peer exits without closing.
+(define jolt-cv-wait-io-interruptibly
+  (case-lambda
+    ((mu cv deadline decide)
+     (jolt-cv-wait/ibox mu cv deadline decide (current-interrupt-box) 'io))
+    ((mu cv peer-fn peer-alive? decide)
+     (jolt-cv-wait/ibox mu cv #f decide (current-interrupt-box)
+                        (if peer-fn (cons peer-fn peer-alive?) 'io)))))
 
 ;; --- what a blocked context is waiting for -----------------------------------
 ;; A namespace load can wait on work it started: an install namespace's top level
