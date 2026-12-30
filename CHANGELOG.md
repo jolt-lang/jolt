@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`jolt build --jit` links the native-region compiler into the binary**, so a
+  built program can make regions as it runs: `jolt.native/native-fn` and the
+  variants of a `:specialize` region work there as they do under `jolt run`.
+  Regions the build sees are still compiled by the C compiler. Also
+  `:jolt/build {:jit true}`. Such a binary keeps jolt's compiler, about 11 MB.
+- **A program with native regions builds without a C compiler.** The build warns
+  and links MIR in, which compiles the regions when the program starts; they run
+  slower than a C compiler's, 1.1 to 3 times in most loops and 14 in one a C
+  compiler vectorizes. `--no-jit` makes it an error, as it was. A region that
+  calls a C function through a `:header` still needs the C compiler.
 - **`jolt.gpu` buffers have shapes, and kernels take matrices.**
   `(gpu/buffer :float [[1 2] [3 4]])` is a 2x2 matrix, and a kernel parameter
   `^floats [a n k]` names its extents, so the body says `(aget a i p)` instead of
@@ -128,6 +138,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Making native regions as a program runs no longer grows by 0.9 MB a region.**
+  What compiling one used is freed; its code stays, as a function's does (about
+  70 KB). `native-fn` answers the same fn for a region it has already made.
+- **A `:specialize` region no longer adds 11 MB to a binary** that has no JIT to
+  compile its variants.
+- **A `--library` finds the C linked into it** when the host opens it
+  `RTLD_LOCAL`, as Linux does by default: a call to a `:static` native library or
+  a native region raised there.
 - **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
   `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
   nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`

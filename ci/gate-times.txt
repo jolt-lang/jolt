@@ -21,6 +21,7 @@ nativesan 200
 fiberspoll 179
 closedstdout 160
 nativebuild 157
+nativejitbuild 150
 zlibregistersmoke 157
 lazyshims 141
 embeddedresources 134
