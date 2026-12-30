@@ -32,7 +32,7 @@
   (when (jolt-nil? c)
     (throw-jvm 'NullPointerException
                "Cannot invoke \"java.util.Collection.toArray(Object[])\" because \"coll\" is null"))
-  (make-arraylist (map (lambda (x) (jxk-elem w x)) (jx-seq-list c))))
+  (make-arraylist (map (lambda (x) (jxk-elem w x)) (jutil-arg-elems c))))
 
 (define (jxk-fwd w m . args) (jx-call (jxw-inner w) m args))
 ;; NAMES as methods that only ask the wrapped collection: (name argc ...)
@@ -152,7 +152,7 @@
                        (when (jolt-nil? m)
                          (throw-jvm 'NullPointerException "Cannot invoke \"java.util.Map.entrySet()\" because \"t\" is null"))
                        ;; all of them, then all of them in
-                       (let ((kvs (map (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (jx-seq-list m))))
+                       (let ((kvs (map (lambda (e) (cons (jolt-nth e 0) (jolt-nth e 1))) (jutil-arg-elems m))))
                          (for-each (lambda (kv) (jxk-pair! self (car kv) (cdr kv))) kvs)
                          (for-each (lambda (kv) (jxk-fwd self "put" (car kv) (cdr kv))) kvs)
                          jolt-nil)))

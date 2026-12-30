@@ -128,6 +128,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
+  `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
+  nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`
+  and `Arrays/asList` refuse a bulk change only when there is something to change.
+- **Clojure's collections had no `containsAll` or `listIterator`.** Sorted sets and
+  queues take `stream`, `(.reversed ())` is `()`, and a queue no longer answers
+  `getFirst`, `getLast` and `reversed`, which are a `List`'s.
 - **`retainAll` of nil on a view of a `ConcurrentHashMap` or `Properties` removed
   everything.** It throws, as `containsAll`, `removeAll` and `addAll` of nil do now, and
   as `contains`, `remove` and `contains?` of a nil key do.

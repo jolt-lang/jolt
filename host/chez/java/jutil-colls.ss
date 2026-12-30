@@ -24,6 +24,21 @@
 ;; converters.ss) and jolt-java-hashcode (natives-misc.ss). Loads before
 ;; host-static-classes.ss, which registers into it.
 
+;; ---- a collection argument ----------------------------------------------------
+;; java.util's bulk methods (addAll, containsAll, removeAll, retainAll, putAll)
+;; read the collection they are given before anything else, so a null one is a
+;; NullPointerException even on an empty receiver. jolt-seq of nil is empty, which
+;; made (.retainAll s nil) clear s: a method that takes a collection reads it
+;; through jutil-arg-elems, or checks it with jutil-need-arg when it only asks it
+;; questions. jutil-elems->arg makes such an argument of a list of elements
+;; (list->cseq of none is nil).
+(define (jutil-need-arg x) (when (jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil)))
+(define (jutil-arg-elems c) (jutil-need-arg c) (seq->list (jolt-seq c)))
+(define (jutil-elems->arg xs) (if (null? xs) jolt-empty-list (list->cseq xs)))
+;; AbstractCollection.addAll on a view whose add refuses: false for no elements
+(define (jutil-view-add-all self c)
+  (and (pair? (jutil-arg-elems c)) (throw-jvm 'UnsupportedOperationException jolt-nil)))
+
 ;; ---- the registry -------------------------------------------------------------
 ;; tag -> #(kind elems). kind is one of
 ;;   map     java.util.Map; elems answers map entries

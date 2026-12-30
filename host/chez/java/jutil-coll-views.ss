@@ -312,12 +312,13 @@
         (cons "clear" (lambda (self) (jx-call (hmv-map self) "clear" '())))
         (cons "iterator" (hmv-iterator kind itr-tag))
         (cons "add" (lambda (self x) (jx-uoe)))
-        (cons "addAll" (lambda (self c) (jx-uoe)))
+        (cons "addAll" jutil-view-add-all)
         (cons "toArray" (jxc-to-array (hmv-elems kind)))
         ;; HashMap's view forEach walks the table and checks for a structural
         ;; change once the walk ends; WeakHashMap's and IdentityHashMap's keep
         ;; Iterable's, over the fail-fast iterator
         (cons "forEach" (lambda (self f)
+                          (jutil-need-arg f)
                           (let ((m (hmv-map self)))
                             (if (eq? (hm-ff-kind m) 'end)
                                 (hm-walk m (lambda (k v) (jolt-fi-call f "accept" (hmv-project kind m k))))
@@ -538,17 +539,17 @@
         (else (fold-left (lambda (added? k) (or (wv-keyset-add self k) added?)) #f (jx-seq-list c)))))
 (define wv-key-has (lambda (m k) (jxc-npe-if-nil! k) (hashtable-contains? (hm-tbl m) k)))
 (define (wv-has-value? m v) (jxc-npe-if-nil! v) (hmv-has-value? m v))
-;; CollectionView's bulk methods: a null collection is refused before anything is
+;; CollectionView's bulk methods: addAll is refused whatever it is given; a null collection is refused before anything is
 ;; touched, and a null element is one the view doesn't have. KeySetView's and
 ;; EntrySetView's removeAll removes each element C gives, unless C is a set with
 ;; more in it than the map; ValuesView's walks the view.
 (define (wv-bulk kind has? remove!)
   (define (walk self drop?) (cd-iter-remove! self drop?))
-  (list (cons "containsAll"
+  (list (cons "addAll" (lambda (self c) (jx-uoe)))
+        (cons "containsAll"
               (lambda (self c)
-                (jxc-npe-if-nil! c)
                 (let ((m (hmv-map self)))
-                  (for-all (lambda (x) (and (not (jolt-nil? x)) (has? m x) #t)) (jxc-elems c)))))
+                  (for-all (lambda (x) (and (not (jolt-nil? x)) (has? m x) #t)) (jutil-arg-elems c)))))
         (cons "removeAll"
               (lambda (self c)
                 (jxc-npe-if-nil! c)
@@ -616,8 +617,7 @@
 (register-host-methods! "jx-chm-entryset"
   (list (cons "add" wv-entryset-add)
         (cons "addAll" (lambda (self c)
-                         (jxc-npe-if-nil! c)
-                         (fold-left (lambda (added? e) (or (wv-entryset-add self e) added?)) #f (jxc-elems c))))))
+                         (fold-left (lambda (added? e) (or (wv-entryset-add self e) added?)) #f (jutil-arg-elems c))))))
 ;; newKeySet([capacity]): the key view of a map of its own, each key mapped to true
 (define (chm-new-key-set m) (make-jhost "jx-chm-keyset" (vector m #t)))
 (register-class-statics! "java.util.concurrent.ConcurrentHashMap"

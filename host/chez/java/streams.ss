@@ -551,7 +551,7 @@
 ;; family. A map is not a Collection (it has no stream method on the JVM), and a
 ;; string is not either. Lazy: a seq source is streamed without realizing it.
 (define (stream-source? x)
-  (or (pvec? x) (pset? x) (jolt-seq? x) (jolt-lazyseq? x) (al-family? x) (hs-hashset? x)
+  (or (pvec? x) (pset? x) (jolt-seq? x) (jolt-lazyseq? x) (htable-sorted-set? x) (jolt-queue? x) (al-family? x) (hs-hashset? x)
       (jutil-collection? x)))
 ;; A list that keeps a modCount (ArrayList, LinkedList, Vector) streams live, as
 ;; its late-binding spliterator does on the JDK: the size and count are taken

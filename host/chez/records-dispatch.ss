@@ -194,12 +194,12 @@
 ;; either. It is an htable rather than a pset in jolt, which is why it needs
 ;; naming here at all — without it every Collection mutator on a sorted set fell
 ;; through to a miss instead of being refused.
-(define (rd-java-list? obj)
+(define (rd-persistent-list? obj)
   (or (pvec? obj) (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj)))
-(define (rd-java-set? obj)
+(define (rd-persistent-set? obj)
   (or (pset? obj) (htable-sorted-set? obj)))
 (define (rd-persistent-coll? obj)
-  (or (rd-java-list? obj) (rd-java-set? obj)))
+  (or (rd-persistent-list? obj) (rd-persistent-set? obj)))
 (define (rd-coll-last obj)
   (if (pvec? obj)
       (jolt-nth obj (fx- (jolt-count obj) 1))
@@ -235,8 +235,9 @@
           ((and (string=? (caar t) name) (fx=? (cadar t) argc)) #t)
           (else (loop (cdr t))))))
 (define (rd-coll-mutator? obj name argc)
-  (or (and (rd-persistent-coll? obj) (rd-mutator-in? rd-collection-mutators name argc))
-      (and (rd-java-list? obj) (rd-mutator-in? rd-list-mutators name argc))))
+  (or (and (or (rd-persistent-coll? obj) (eq? (dot-coll-kind obj) 'queue))
+           (rd-mutator-in? rd-collection-mutators name argc))
+      (and (rd-persistent-list? obj) (rd-mutator-in? rd-list-mutators name argc))))
 
 ;; clojure.lang.Var meta reads for the instance arm below. A cell's meta is a
 ;; pmap, or #f / nil before anything attached one (state-image rebuilds a cell with
@@ -956,18 +957,20 @@
        (rd-char-method obj method-name rest))
       ;; java.util.SequencedCollection (JDK 21) over jolt's own persistent
       ;; collections — a vector / list / seq is a java.util.List, which is one.
-      ;; A SET is not, sorted or otherwise (see rd-java-list? above), so these
+      ;; A SET is not, sorted or otherwise (see rd-persistent-list? above), so these
       ;; three stay off it. getFirst / getLast raise NoSuchElementException on an
       ;; empty one; reversed() is a reverse-order VIEW there, and for an
       ;; immutable collection a copy is that view.
-      ((and (string=? method-name "getFirst") (rd-java-list? obj))
+      ((and (string=? method-name "getFirst") (rd-persistent-list? obj))
        (let ((s (jolt-seq obj)))
          (if (jolt-nil? s) (throw-jvm 'NoSuchElementException jolt-nil) (seq-first s))))
-      ((and (string=? method-name "getLast") (rd-java-list? obj))
+      ((and (string=? method-name "getLast") (rd-persistent-list? obj))
        (if (jolt-nil? (jolt-seq obj)) (throw-jvm 'NoSuchElementException jolt-nil) (rd-coll-last obj)))
-      ((and (string=? method-name "reversed") (rd-java-list? obj))
+      ((and (string=? method-name "reversed") (rd-persistent-list? obj))
        (let ((items (reverse (seq->list (jolt-seq obj)))))
-         (if (pvec? obj) (apply jolt-vector items) (list->cseq items))))
+         (cond ((pvec? obj) (apply jolt-vector items))
+               ((null? items) jolt-empty-list)
+               (else (list->cseq items)))))
       ;; The java.util.Collection / List / Set mutators: an immutable collection
       ;; refuses every one it HAS with UnsupportedOperationException, as on the
       ;; JVM — these used to fall to dispatch-miss, an IllegalArgumentException
@@ -1232,11 +1235,13 @@
     ("compute" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("merge" 3)))
 ;; Collection.toArray(T[]) and toArray(IntFunction), and the Map defaults an
 ;; immutable map inherits, need the array and java.util shims, which only the
-;; Chez host loads (coll-defaults.ss sets both). Unset, toArray ignores its
-;; argument and a Map default falls through, as before.
+;; Chez host loads (coll-defaults.ss sets them), as List.listIterator does.
+;; Unset, toArray ignores its argument and the others fall through, as before.
 (define rd-to-array-into-hook #f)
 (define rd-map-default-hook #f)
-(define (set-rd-coll-hooks! to-array map-default)
+(define rd-list-iterator-hook #f)
+(define (set-rd-coll-hooks! to-array map-default list-iterator)
+  (set! rd-list-iterator-hook list-iterator)
   (set! rd-to-array-into-hook to-array)
   (set! rd-map-default-hook map-default))
 (def-var! "jolt.host" "map-for-each" jolt-map-for-each)
@@ -1451,6 +1456,11 @@
     ((string=? name "next")    (and (dot-coll-builtin! obj name args dck-seq) (list (jolt-next obj))))
     ((string=? name "more")    (and (dot-coll-builtin! obj name args dck-seq) (list (jolt-rest obj))))
     ((string=? name "rseq")    (and (dot-coll-builtin! obj name args '(vec sset smap)) (list (jolt-rseq obj))))
+    ((and (string=? name "containsAll") (fx=? 1 (length args)))
+     (and (dot-coll-builtin! obj name args dck-coll) (list (dot-coll-contains-all? obj (car args)))))
+    ((and (string=? name "listIterator") rd-list-iterator-hook (fx<=? (length args) 1))
+     (and (dot-coll-builtin! obj name args dck-list)
+          (list (rd-list-iterator-hook obj (dot-coll-kind-fast obj) args))))
     (else #f)))
 ;; index of the first (or, last?, the last) element Util.equiv to x in coll's
 ;; seq order, or #f: identity first, then =, as APersistentVector.indexOf and
@@ -1461,6 +1471,23 @@
           ((let ((e (seq-first s))) (or (eq? e x) (jolt=2 e x)))
            (if last? (loop (seq-step s) (fx+ i 1) i) i))
           (else (loop (seq-step s) (fx+ i 1) found)))))
+
+;; Collection.containsAll. PersistentQueue's own answers whether it holds ANY of
+;; them, so false for none (it returns true at the first it finds).
+(define (dot-coll-contains-all? coll c)
+  (cond ((jolt-nil? c) (throw-jvm 'NullPointerException jolt-nil))
+        ((not (rd-instance-of? "java.util.Collection" c))
+         (throw-jvm 'ClassCastException
+                    (string-append "Cannot cast " (jolt-class-name c) " to java.util.Collection"))))
+  (let ((queue? (eq? (dot-coll-kind-fast coll) 'queue)))
+    (define (has? x)
+      (cond ((pset? coll) (rd-set-has? coll x))
+            ((htable-sorted-set? coll) (jolt-truthy? (jolt-contains? coll x)))
+            (else (dot-coll-index-of coll x #f))))
+    (let loop ((s (jolt-seq c)))
+      (cond ((jolt-nil? s) (not queue?))
+            ((has? (seq-first s)) (or queue? (loop (seq-step s))))
+            (else (and queue? (loop (seq-step s))))))))
 
 ;; ---- method-dispatch arm registry ------------------------------------------
 ;; A .method call (record-method-dispatch) is resolved by an ordered list of arms

@@ -431,7 +431,7 @@
 ;; ---- constructors ---------------------------------------------------------------------
 (define (tm-fill-map! v m)
   (for-each (lambda (e) (v-put! v (jolt-nth e 0) (jolt-nth e 1)))
-            (seq->list (jolt-seq m))))
+            (jutil-arg-elems m)))
 (define (tm-new-map cmp-obj)
   (make-tm-view "treemap" (tm-make-root cmp-obj) tm-unbounded #f tm-unbounded #f #f))
 ;; a copy of a whole, ascending TreeMap shares the persistent tree
@@ -736,11 +736,11 @@
     (cons "isEmpty" (lambda (self) (v-empty? self)))
     (cons "contains" (lambda (self x) (v-contains? self x)))
     (cons "containsAll" (lambda (self c)
-                          (tm-every? (lambda (x) (v-contains? self x)) (seq->list (jolt-seq c)))))
+                          (tm-every? (lambda (x) (v-contains? self x)) (jutil-arg-elems c))))
     (cons "remove" (lambda (self x) (v-remove-present! self x)))
     (cons "removeAll" (lambda (self c)
                         (fold-left (lambda (ch x) (or (v-remove-present! self x) ch)) #f
-                                   (seq->list (jolt-seq c)))))
+                                   (jutil-arg-elems c))))
     (cons "clear" (lambda (self) (v-clear! self)))
     (cons "iterator" (lambda (self) (ts-iterator self #f)))
     (cons "descendingIterator" (lambda (self) (ts-iterator self #t)))
@@ -779,13 +779,13 @@
 (register-host-methods! "treeset"
   (append navigable-set-methods
           (list (cons "add" (lambda (self x) (ts-add! self x)))
-                (cons "addAll" (lambda (self c) (ts-add-all! self (seq->list (jolt-seq c)))))
+                (cons "addAll" (lambda (self c) (ts-add-all! self (jutil-arg-elems c))))
                 (cons "clone" (lambda (self) (ts-ctor self))))))
 (let ((unsupported (lambda (self . _) (throw-jvm 'UnsupportedOperationException jolt-nil))))
   (register-host-methods! "treemap-keyset"
     (append navigable-set-methods
             (list (cons "add" (lambda (self x) (unsupported self)))
-                  (cons "addAll" (lambda (self c) (unsupported self)))))))
+                  (cons "addAll" jutil-view-add-all)))))
 
 ;; ---- values() and entrySet() ------------------------------------------------------------
 (define (tm-entry-in? v e)

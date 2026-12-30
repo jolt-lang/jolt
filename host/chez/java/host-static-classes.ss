@@ -546,7 +546,7 @@
   ;; change even when the collection is empty; LinkedList does not.
   (let* ((at-i (= 2 (length a)))
          (i (if at-i (jnum->exact (car a)) (al-cnt self)))
-         (xs (seq->list (jolt-seq (if at-i (cadr a) (car a))))))
+         (xs (jutil-arg-elems (if at-i (cadr a) (car a)))))
     (unless (and (fx>=? i 0) (fx<=? i (al-cnt self)))
       (throw-jvm 'IndexOutOfBoundsException (string-append "Index: " (number->string i) ", Size: " (number->string (al-cnt self)))))
     (when (and (null? xs) (not (al-linked? self))) (al-bump! self))
@@ -1480,7 +1480,7 @@
       (for-each (lambda (e)
                   (hm-note-key! self (jolt-nth e 0))
                   (hashtable-set! (hm-tbl self) (jolt-nth e 0) (jolt-nth e 1)))
-                (seq->list (jolt-seq src)))))
+                (jutil-arg-elems src))))
 (register-class-ctor! "HashMap"
   (let ((new (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash hm-key=?) '())))))
     (case-lambda
@@ -2019,7 +2019,7 @@
                 (with-chm self (chm-await-key! self k) (chm-store! self k v))))
             (if (hm-hashmap? m)
                 (map-flat (lambda (kv) (make-map-entry (car kv) (cdr kv))) (hm-pairs-ordered m))
-                (seq->list (jolt-seq m)))))
+                (jutil-arg-elems m))))
 ;; hashmap's methods, refusing a null key or value as ConcurrentHashMap does;
 ;; fixed arities, so a call allocates nothing for the check
 (register-host-methods! "chm"
@@ -2375,17 +2375,17 @@
                                       (if (hashtable-contains? (hm-tbl self) x)
                                           ch
                                           (begin (hm-note-key! self x) (hashtable-set! (hm-tbl self) x #t) #t)))
-                                    #f (seq->list (jolt-seq c)))))
+                                    #f (jutil-arg-elems c))))
         (cons "containsAll" (lambda (self c)
-                              (for-all (lambda (x) (hashtable-contains? (hm-tbl self) x)) (seq->list (jolt-seq c)))))
+                              (for-all (lambda (x) (hashtable-contains? (hm-tbl self) x)) (jutil-arg-elems c))))
         (cons "removeAll" (lambda (self c)
                             (fold-left (lambda (ch x)
                                          (if (hashtable-contains? (hm-tbl self) x)
                                              (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)
                                              ch))
-                                       #f (seq->list (jolt-seq c)))))
+                                       #f (jutil-arg-elems c))))
         (cons "retainAll" (lambda (self c)
-                            (let ((keep (seq->list (jolt-seq c))))
+                            (let ((keep (jutil-arg-elems c)))
                               (fold-left (lambda (ch x)
                                            (if (exists (lambda (k) (objects-equals? k x)) keep)
                                                ch
@@ -4749,7 +4749,9 @@
            '("get" "set" "size" "isEmpty" "contains" "toArray" "iterator"))
       (list (cons "getFirst" al-first) (cons "getLast" al-last))
       (map (lambda (e) (cons (car e) (host-arity-of (cdr e) #t aslist-unsupported)))
-           '(("add" 1 2) ("addAll" 1 2) ("remove" 1) ("clear" 0)
+           ;; addAll and remove are AbstractList's (coll-defaults.ss), which refuse
+           ;; only when there is an element to add or remove
+           '(("add" 1 2) ("clear" 0)
              ("addFirst" 1) ("addLast" 1) ("removeFirst" 0) ("removeLast" 0))))))
 (register-host-methods! "arrays-aslist" arrays-aslist-methods)
 (register-jutil-coll! "arrays-aslist" 'ralist al->list)
