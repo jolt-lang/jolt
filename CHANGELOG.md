@@ -119,6 +119,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same fault.
 - On a system without `posix_spawn`, a child process with inherited output could print
   U+FFFD in place of a character that arrived in two reads.
+- **`jolt repl` has its line editor in a jolt built with `make`, and on Android.** The
+  Chez those builds use was configured without curses, so the REPL took its plain
+  reader at every terminal and arrow keys printed `^[[A`. On Linux this needs the
+  ncurses headers. The next `make` rebuilds that Chez, once.
 - An indexed `nth` in a loop, or on a vector destructured by position, compiled its
   inline vector read twice, the second time where it could never succeed. Code with
   many such reads compiles faster (`malli.impl.util/-every-pred`: about half the time).
