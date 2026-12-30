@@ -1851,17 +1851,17 @@
 ;; the body the running machine can run.
 
 ;; A region naming a C function this process does not have fails to link. The
-;; JIT checks its imports before linking, so the failure leaves its context
-;; (and the code of every region compiled in it) in use, not abandoned.
-(def mir-contexts
-  (try (scm/eval-string "(foreign-procedure \"jolt_mir_contexts\" () integer-64)")
+;; JIT checks its imports before linking, so the failure frees its context
+;; rather than abandoning it.
+(def mir-abandoned
+  (try (scm/eval-string "(foreign-procedure \"jolt_mir_abandoned\" () integer-64)")
        (catch Throwable _ (constantly :none))))
-(let [before (mir-contexts)
+(let [before (mir-abandoned)
       bad (scm/call "jolt-mir-compile-source"
                     "long jn_nope_zz(long); long jn_link_t(long x) { return jn_nope_zz(x); }")
       ok (scm/call "jolt-mir-compile-source" "long jn_link_ok(long x) { return x + 1; }")]
-  (check-eq "a region that fails to link names the symbol and keeps the JIT's context"
-            [(boolean (re-find #"undefined symbol jn_nope_zz" (str bad))) (string? ok) (and (pos-int? before) (= before (mir-contexts)))]
+  (check-eq "a region that fails to link names the symbol and frees the JIT's context"
+            [(boolean (re-find #"undefined symbol jn_nope_zz" (str bad))) (string? ok) (= 0 before (mir-abandoned))]
             [true false true]))
 
 (def feats (jolt.native/cpu-features))

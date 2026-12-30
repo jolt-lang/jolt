@@ -36,6 +36,10 @@
 #include "mir.h"
 #include "mir-gen.h"
 #include "c2mir/c2mir.h"
+/* MIR's own calls for mapping code pages; mir.o has the first name already */
+#define default_mem_protect jolt_mir_mem_protect
+#include "mir-code-alloc-default.c"
+#undef default_mem_protect
 #ifndef JOLT_MIR_PATCHES
 #error "compile MIR from the patched copy host/chez/mir-source.sh prints, not vendor/mir"
 #endif
@@ -101,17 +105,17 @@ JOLT_MIR_EXPORT uintptr_t jolt_mir_stack_limit(uintptr_t headroom) {
 }
 
 /* --- the compiler ----------------------------------------------------------
-   One MIR context for the process, used under the caller's lock (Chez holds a
-   mutex around every call here). A name the region's C uses and this process
-   lacks (a defextern's function in no loaded library) is found before the
-   module is loaded or linked, so that failure leaves the context as it was:
-   the module stays in it, unloaded, and nothing else changes. Any failure MIR
-   reports through its error function (an internal error) longjmps back to
-   jolt_mir_compile, which then abandons the context: the code it generated
-   for earlier regions stays where it is (leaked, as it must stay callable),
-   and the next compile starts a fresh one. */
+   Each compile has a MIR context of its own, used under the caller's lock (Chez
+   holds a mutex around every call here) and finished before the compile
+   returns, so what a region costs once it is compiled is its code and
+   constants: MIR's own data for one, some 800 KB, goes back. A program that
+   makes regions while it runs (jolt.native/native-fn) would otherwise keep all
+   of it. What generated code uses is taken out of the context first
+   (jolt_mir_keep). A failure MIR reports through its error function longjmps
+   back to jolt_mir_compile, where the context cannot be trusted enough to
+   finish: it is abandoned, which leaks it and touches no other region. */
 static MIR_context_t jolt_mir_ctx;
-static int64_t jolt_mir_ctx_count;
+static int64_t jolt_mir_abandoned_n;
 static long jolt_mir_modules;
 static jmp_buf *jolt_mir_jmp;
 static char jolt_mir_msg[4096];
@@ -276,15 +280,82 @@ static int jolt_mir_getc(void *data) {
   return c;
 }
 
-/* How many MIR contexts this process has made: one, unless a compile failed
-   inside MIR and abandoned one (the native gate checks a link failure does not). */
-JOLT_MIR_EXPORT int64_t jolt_mir_contexts(void) { return jolt_mir_ctx_count; }
+/* How many contexts a failure inside MIR has abandoned (the native gate checks
+   that a region which does not link is not one). */
+JOLT_MIR_EXPORT int64_t jolt_mir_abandoned(void) { return jolt_mir_abandoned_n; }
+
+/* A compiled region: the address of each function its C defines. */
+typedef struct { char *name; void *addr; } jolt_mir_fn;
+typedef struct { size_t n; jolt_mir_fn fn[]; } jolt_mir_code;
+
+/* The code pages of a context outlive it when its compile succeeded: finishing
+   the context unmaps them only while jolt_mir_code_kept is 0. */
+static int jolt_mir_code_kept;
+static int jolt_mir_unmap(void *addr, size_t len, void *user_data) {
+  return jolt_mir_code_kept ? 0 : default_mem_unmap(addr, len, user_data);
+}
+static struct MIR_code_alloc jolt_mir_code_alloc
+  = {default_mem_map, jolt_mir_unmap, jolt_mir_mem_protect, NULL};
+
+/* Take what MODULE's code uses out of the context, and answer its functions, or
+   NULL without memory for them (having taken nothing). Besides its own pages
+   the code reads each data and bss item's section, which MIR frees with the
+   item whose address starts it (section_head_p), and a floating constant right
+   where its data item holds it (u.data->u.els, in every mir-gen target): both
+   are left allocated, for as long as the code is. */
+static jolt_mir_code *jolt_mir_keep(MIR_module_t module) {
+  size_t n = 0;
+  MIR_item_t it;
+  for (it = DLIST_HEAD(MIR_item_t, module->items); it != NULL; it = DLIST_NEXT(MIR_item_t, it))
+    if (it->item_type == MIR_func_item) n++;
+  jolt_mir_code *code = malloc(sizeof *code + n * sizeof code->fn[0]);
+  if (code == NULL) return NULL;
+  code->n = 0;
+  for (it = DLIST_HEAD(MIR_item_t, module->items); it != NULL; it = DLIST_NEXT(MIR_item_t, it)) {
+    if (it->item_type != MIR_func_item) continue;
+    size_t len = strlen(it->u.func->name) + 1;
+    char *name = malloc(len);
+    if (name == NULL) {
+      while (code->n > 0) free(code->fn[--code->n].name);
+      free(code);
+      return NULL;
+    }
+    memcpy(name, it->u.func->name, len);
+    code->fn[code->n].name = name;
+    code->fn[code->n++].addr = it->addr;
+  }
+  for (it = DLIST_HEAD(MIR_item_t, module->items); it != NULL; it = DLIST_NEXT(MIR_item_t, it)) {
+    it->section_head_p = 0;
+    if (it->item_type == MIR_data_item) it->u.data = NULL; /* freed as free(NULL) */
+  }
+  return code;
+}
+
+/* Finish the context, unmapping its code unless KEEP_CODE. An error in here
+   abandons it instead, and leaves what the compile reported alone. */
+static void jolt_mir_finish(int keep_code) {
+  jmp_buf here;
+  static char reported[sizeof jolt_mir_msg];
+  memcpy(reported, jolt_mir_msg, sizeof reported);
+  jolt_mir_code_kept = keep_code;
+  jolt_mir_jmp = &here;
+  if (setjmp(here)) {
+    jolt_mir_abandoned_n++;
+    memcpy(jolt_mir_msg, reported, sizeof reported);
+  } else {
+    c2mir_finish(jolt_mir_ctx);
+    MIR_gen_finish(jolt_mir_ctx);
+    MIR_finish(jolt_mir_ctx);
+  }
+  jolt_mir_ctx = NULL;
+  jolt_mir_jmp = NULL;
+}
 
 /* What the last failed compile reported. */
 JOLT_MIR_EXPORT const char *jolt_mir_error(void) { return jolt_mir_msg; }
 
-/* Compile SRC, a region's C, and generate its code. Answers the module, whose
-   functions jolt_mir_lookup finds, or NULL with the reason in jolt_mir_error.
+/* Compile SRC, a region's C, and generate its code. Answers what jolt_mir_lookup
+   finds its functions in, or NULL with the reason in jolt_mir_error.
    RESOLVE answers the address of a C name the source uses but does not define,
    or NULL. */
 JOLT_MIR_EXPORT void *jolt_mir_compile(const char *src, void *(*resolve)(const char *)) {
@@ -295,21 +366,18 @@ JOLT_MIR_EXPORT void *jolt_mir_compile(const char *src, void *(*resolve)(const c
   jolt_mir_resolver = resolve;
   jolt_mir_jmp = &here;
   if (setjmp(here)) {
-    /* abandoned, not finished: earlier regions' code lives in it */
+    if (jolt_mir_ctx != NULL) jolt_mir_abandoned_n++;
     jolt_mir_ctx = NULL;
     jolt_mir_jmp = NULL;
     if (messages) fclose(messages);
     if (!jolt_mir_msg[0]) snprintf(jolt_mir_msg, sizeof jolt_mir_msg, "MIR failed");
     return NULL;
   }
-  if (jolt_mir_ctx == NULL) {
-    jolt_mir_ctx = MIR_init();
-    jolt_mir_ctx_count++;
-    MIR_set_error_func(jolt_mir_ctx, jolt_mir_on_error);
-    c2mir_init(jolt_mir_ctx);
-    MIR_gen_init(jolt_mir_ctx);
-    MIR_gen_set_optimize_level(jolt_mir_ctx, 2);
-  }
+  jolt_mir_ctx = MIR_init2(NULL, &jolt_mir_code_alloc);
+  MIR_set_error_func(jolt_mir_ctx, jolt_mir_on_error);
+  c2mir_init(jolt_mir_ctx);
+  MIR_gen_init(jolt_mir_ctx);
+  MIR_gen_set_optimize_level(jolt_mir_ctx, 2);
   struct c2mir_options opts;
   memset(&opts, 0, sizeof opts);
   messages = tmpfile();
@@ -346,7 +414,7 @@ JOLT_MIR_EXPORT void *jolt_mir_compile(const char *src, void *(*resolve)(const c
     jolt_mir_msg[n] = 0;
     if (n == 0) snprintf(jolt_mir_msg, sizeof jolt_mir_msg, "c2mir could not compile the region");
     if (messages) fclose(messages);
-    jolt_mir_jmp = NULL;
+    jolt_mir_finish(0);
     return NULL;
   }
   if (messages) fclose(messages);
@@ -363,19 +431,22 @@ JOLT_MIR_EXPORT void *jolt_mir_compile(const char *src, void *(*resolve)(const c
     const char *name = it->u.import_id;
     if (jolt_mir_find_symbol(name) != NULL) continue;
     snprintf(jolt_mir_msg, sizeof jolt_mir_msg, "undefined symbol %s", name);
-    jolt_mir_jmp = NULL;
+    jolt_mir_finish(0);
     return NULL;
   }
   MIR_load_module(jolt_mir_ctx, module);
   MIR_link(jolt_mir_ctx, MIR_set_gen_interface, jolt_mir_resolve);
-  jolt_mir_jmp = NULL;
-  return module;
+  jolt_mir_code *code = jolt_mir_keep(module);
+  if (code == NULL) snprintf(jolt_mir_msg, sizeof jolt_mir_msg, "out of memory");
+  jolt_mir_finish(code != NULL);
+  return code;
 }
 
-/* The address of the function NAME that MODULE defines, or NULL. */
-JOLT_MIR_EXPORT void *jolt_mir_lookup(void *module, const char *name) {
-  MIR_module_t m = module;
-  for (MIR_item_t it = DLIST_HEAD(MIR_item_t, m->items); it != NULL; it = DLIST_NEXT(MIR_item_t, it))
-    if (it->item_type == MIR_func_item && strcmp(it->u.func->name, name) == 0) return it->addr;
+/* The address of the function NAME in CODE, a region jolt_mir_compile answered,
+   or NULL. */
+JOLT_MIR_EXPORT void *jolt_mir_lookup(void *code, const char *name) {
+  jolt_mir_code *c = code;
+  for (size_t i = 0; i < c->n; i++)
+    if (strcmp(c->fn[i].name, name) == 0) return c->fn[i].addr;
   return NULL;
 }
