@@ -44,6 +44,13 @@
 (define (jutil-map-arg-elems m)
   (unless (pmap? m) (jutil-need-instance m "java.util.Map"))
   (seq->list (jolt-seq m)))
+;; Collection.contains on any argument collection, as the JDK calls it: through
+;; the argument's own contains, so a TreeSet's comparator or a HashSet's hash
+;; decides.
+(define (cd-has? c x)
+  (cond ((pset? c) (jolt-contains? c x))
+        ((jhost? c) (jolt-truthy? (record-method-dispatch c "contains" (list->cseq (list x)))))
+        (else (and (exists (lambda (e) (objects-equals? x e)) (seq->list (jolt-seq c))) #t))))
 ;; What a call by name of a bulk method checks of its last argument before the
 ;; method runs, so one that refuses every change still refuses a map as an
 ;; argument first. A null one is the method's own to refuse.

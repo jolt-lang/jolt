@@ -541,7 +541,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `Collections` statics took them for collections. `String/join` refuses an element
   that is no `CharSequence`.
 - **`java.io` refuses what the JVM refuses.** A `Writer` took a character, a double or a
-  keyword for `write`, and any value for `append`. A bad range, a nil array, a closed
+  keyword for `write`, and any value for `append`; a `StringWriter` took a `byte[]`. A bad range, a nil array, a closed
   stream and a stream over nil raise what each JDK class raises, and a write to a process
   that has gone is an `IOException` that says so.
 - A `BufferedOutputStream` hands on its bytes in the JDK's pieces. `io/input-stream` wraps

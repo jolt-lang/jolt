@@ -20,13 +20,6 @@
 (define (cd-truthy? x) (jolt-truthy? x))
 (define (cd-size self) (jnum->exact (cd-call self "size")))
 (define (cd-elems c) (seq->list (jolt-seq c)))
-;; Collection.contains on any argument collection, as the JDK calls it: through
-;; the argument's own contains, so a TreeSet's comparator or a HashSet's hash
-;; decides.
-(define (cd-has? c x)
-  (cond ((pset? c) (jolt-contains? c x))
-        ((jhost? c) (cd-truthy? (cd-call c "contains" x)))
-        (else (and (exists (lambda (e) (objects-equals? x e)) (cd-elems c)) #t))))
 ;; a walk through ITERATOR, removing what DROP? picks; #t when anything went
 (define (cd-iter-remove! self drop?)
   (let ((it (cd-call self "iterator")))
