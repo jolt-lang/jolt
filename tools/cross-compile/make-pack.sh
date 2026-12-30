@@ -2,6 +2,9 @@
 # make-pack.sh — assemble a jolt "target pack" from a prepared ChezScheme cross
 # checkout, for `jolt build --target <machine> --target-pack <pack>`.
 #
+# The checkout is patched with ci/apply-chez-patches.sh before it is built: an
+# xpatch from stock Chez writes some negative bignum constants wrong.
+#
 # The one-time ChezScheme setup (see README.md) leaves the target's boots,
 # kernel, xpatch and static lz4/zlib scattered under the checkout; this collects
 # them into one directory in the layout build.ss expects:
