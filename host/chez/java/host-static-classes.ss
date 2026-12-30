@@ -838,6 +838,7 @@
 ;;   any OutputStream, which make-print-writer wraps in a real one).
 ;; - OutputStreamWriter, FileWriter, *out*: the encoder refuses a negative len
 ;;   with a plain IndexOutOfBounds, and getChars the rest with the String one.
+;; - PipedWriter: java.io.Writer's own, String.getChars for every bad region.
 ;; A region whose end passes the int range raises too; the JDK's BufferedWriter
 ;; overflows there and writes nothing.
 (define (string-write-range sink s off len)
@@ -850,7 +851,7 @@
                  (equal? tag "print-stream")))
         ""
         (begin
-          (jvm-range-check (if (or (equal? tag "writer") (< len 0))
+          (jvm-range-check (if (or (equal? tag "writer") (and (< len 0) (not (equal? tag "piped-writer"))))
                                'IndexOutOfBoundsException
                                'StringIndexOutOfBoundsException)
                            (string-length s) off (+ off len))

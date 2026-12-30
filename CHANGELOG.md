@@ -61,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `swap`, `singleton`, `singletonMap`, `asLifoQueue`, `newSequencedSetFromMap`, the empty
   sorted and navigable collections, `emptyListIterator`, `emptyEnumeration`, and
   `EMPTY_LIST`, `EMPTY_SET` and `EMPTY_MAP`.
+- **`PipedReader` and `PipedWriter`**, the character pipe between two threads or
+  fibers. A write waits while the pipe holds its size (1024 characters unless given)
+  and a read while it is empty. `slurp`, `spit`, `io/reader`, `io/writer`, `io/copy`,
+  `read` through a `PushbackReader` and `*out*` take them.
 
 ### Changed
 
@@ -342,6 +346,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a pipe that is not connected is the JVM's `Pipe not connected`, where a read waited for
   ever, connecting an end twice is `Already connected`, and `available` of a closed one
   is 0. `flush` and `close` after a write the closed reader refused no longer throw it again.
+- A thread or fiber waiting to read a `PipedInputStream` can be interrupted: the read
+  throws InterruptedIOException. It waited on until the writer wrote or closed. A pipe
+  whose other end's thread ended without closing says so, `Write end dead`,
+  `Read end dead` or `Pipe broken`, where a read waited for ever. A `PipedInputStream`
+  closed before it is connected stays closed.
+- `io/copy` from a Reader, and `InputStream.transferTo`, move the text or bytes as they
+  arrive. Both read the source to its end first, so a copy between two live pipes
+  delivered nothing until the first was closed.
+- `spit` to an open stream or writer closes it when the write fails, and encodes under
+  `:encoding`. Closing a buffered stream or writer whose flush fails closes the one it
+  wraps, and `io/reader` over a Reader closes that Reader.
+- `BufferedWriter` honours its size argument and refuses one that is not positive, every
+  Reader has `transferTo`, and `io/output-stream` refuses a `StringWriter`.
+- A Reader proxy that answers a surrogate pair as two chars can be read through a
+  `BufferedReader`, `slurp` and `io/copy`. It threw a ClassCastException.
 - `jolt.gpu`: on Mesa's software Vulkan driver with LLVM 15, `Math/pow` of a negative
   base, and `max`, `min` and `atan2` of signed zeroes, had the wrong sign.
 - `jolt.gpu`: through MoltenVK (`JOLT_GPU=vulkan` on a Mac), a kernel that read a

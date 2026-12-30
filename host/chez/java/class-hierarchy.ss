@@ -2088,7 +2088,7 @@
       (string=? t "line-numbering-pushback-reader")))
 
 ;; The jhost text sinks: values that take text through their own .write method —
-;; a StringWriter, the process port-writers, a PrintWriter, a
+;; a StringWriter, the process port-writers, a PrintWriter, a PipedWriter, a
 ;; PrintStream. spit, io/copy and with-open's close all ask this, and for the same
 ;; reason as above: the set grew a fifth tag when System/out became a PrintStream,
 ;; and three hand-copied literal lists is how one of them silently stops accepting
@@ -2096,7 +2096,7 @@
 (define (text-sink-tag? t)
   (or (string=? t "writer")
       (string=? t "port-writer") (string=? t "print-writer")
-      (string=? t "print-stream")))
+      (string=? t "piped-writer") (string=? t "print-stream")))
 ;; the protocol-dispatch / instance? tag list for a jhost value's tag, or #f.
 (define (jhost-value-tags tag)
   (let ((fqn (hashtable-ref jhost-tag->fqn tag #f)))

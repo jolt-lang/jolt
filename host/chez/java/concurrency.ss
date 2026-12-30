@@ -2516,9 +2516,10 @@
         (let ((v (table-ref id)))
           (if (vector-ref st 1) (slot-ref st) v))
         (slot-ref st))))
-;; jthread-alive? lives in io.ss (shared with io-streams.ss pipe dead-end detection).
-;; join waits on it, so a thread that was never started is not waited for at all
-;; (JVM: isAlive is false before .start, so join returns at once).
+;; alive = started and not yet completed. join waits on exactly this, so a thread
+;; that was never started is not waited for at all (JVM: isAlive is false before
+;; .start, so join returns at once).
+(define (jthread-alive? st) (and (vector-ref st 5) (not (vector-ref st 1))))
 (define (jthread-join-wait st ms)
   (jolt-cv-wait-interruptibly "Thread.join"
                 (vector-ref st 2) (vector-ref st 3)
@@ -2658,8 +2659,7 @@
               (guard (e (#t (jolt-thread-uncaught! self e "Exception in Thread body:\n")))
                 (let ((body (jthread-body st))) (when body (jolt-invoke body))))
               (jolt-with-mutex (vector-ref st 2)
-                 (jthread-finish! st (get-thread-id)))
-              (jolt-thread-death-wake! self)))))
+                 (jthread-finish! st (get-thread-id)))))))
               (let ((id (sa-thread-id-of t)))
                 (when id
                   ;; the id-keyed name and priority first: getName and

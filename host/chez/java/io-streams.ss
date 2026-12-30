@@ -508,12 +508,14 @@
                            (let ((n (bytevector-length bv)))
                              (ja-bv->bytes! bv 0 buf off n)
                              (->num n)))))))))
-   ;; transferTo streams this InputStream into an OutputStream in bounded chunks
-   ;; and answers the byte count. Objects.requireNonNull(out) runs before any
-   ;; read, so transferTo(null) throws NPE even at EOF or on an empty open pipe.
+   ;; transferTo writes to an OutputStream a chunk at a time, so a pipe's bytes move
+   ;; as they arrive, and answers the byte count. A nil one is refused before any
+   ;; read, except by a ByteArrayInputStream, which finds out at its one write.
    (cons "transferTo"
          (lambda (self out)
-           (when (jolt-nil? out) (throw-jvm 'NullPointerException "out"))
+           (when (and (jolt-nil? out)
+                      (not (equal? (stream-class self) "java.io.ByteArrayInputStream")))
+             (throw-jvm 'NullPointerException "out"))
            (let* ((src (in-stream-reading-on self))
                   (port (in-stream-live-port src))
                   (arr (na-byte-array 8192))
@@ -523,8 +525,11 @@
                  (if (eof-object? n)
                      (->num total)
                      (begin
+                       (when (jolt-nil? out)
+                         (throw-jvm 'NullPointerException
+                                    (jolt-null-invoke "java.io.OutputStream.write(byte[], int, int)" "out")))
                        (if (out-stream? out)
-                           (out-stream-write-slice! out buf 0 n)
+                           (out-stream-put! out buf 0 n)
                            ;; any other shape of output stream (a library's shim):
                            ;; go through its own write(byte[],int,int), the way the JVM does
                            (record-method-dispatch out "write"
@@ -576,8 +581,7 @@
     ;; asked before the port buffers a byte the pipe would refuse, which a later
     ;; flush or close would try to hand over again
     (when pipe
-      (cond ((not (jpipe-connected? pipe)) (io-throw "Pipe not connected"))
-            ((or (jpipe-rclosed? pipe) (jpipe-wclosed? pipe)) (io-throw "Pipe closed"))))
+      (jolt-with-mutex (jpipe-mu pipe) (pipe-check-writable! pipe #f)))
     (if (port-closed? port) (io-throw "Stream closed") port)))
 (define (make-out-stream port) (make-jhost "out-stream" (vector port #f #f)))
 (define (bv-concat a b)
@@ -601,10 +605,8 @@
        (baos-exclusive st
          (begin (put-bytevector (vector-ref st 0) bv off len)
                 (vector-set! st 10 (fx+ (vector-ref st 10) len)))))
-      ((piped-pipe self)
-       => (lambda (p)
-            (pipe-require-connected! p)
-            (when (fx>? len 0) (pipe-write! p bv off len))))
+      ;; straight to the pipe: the port would hold the bytes back
+      ((piped-pipe self) => (lambda (p) (pipe-write! p bv off len)))
       (else (put-bytevector (out-stream-live-port self) bv off len)))))
 (define (out-stream-write! self x . rest)
   (cond
@@ -615,14 +617,13 @@
           (baos-exclusive st
             (begin (put-u8 (vector-ref st 0) b)
                    (vector-set! st 10 (fx+ (vector-ref st 10) 1)))))
-         ((piped-pipe self)
-          => (lambda (p)
-               (pipe-write! p (make-bytevector 1 b) 0 1)))
+         ((piped-pipe self) => (lambda (p) (pipe-write! p (make-bytevector 1 b) 0 1)))
          (else (put-u8 (out-stream-live-port self) b)))))
     ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
      (let ((bv (na-bytearray->bv x)))
        (if (pair? rest)
-           (let ((off (jolt-box-int (car rest))) (len (jolt-box-int (cadr rest))))
+           (let ((off (jolt-box-int (car rest))) (len (jolt-box-int (cadr rest))) (p (piped-pipe self)))
+             (when p (pipe-check-connected! p))
              (check-from-index-size off len (bytevector-length bv) #f)
              (out-stream-put! self bv off len))
            (out-stream-put! self bv 0 (bytevector-length bv)))))
@@ -630,9 +631,7 @@
     ((jolt-nil? x) (throw-null-array "b"))
     (else (no-method-throw "write" self (fx+ 1 (length rest)))))
   jolt-nil)
-;; for the callers (spit, io/copy, transferTo) that hold raw bytes
-(define (out-stream-write-slice! self bv off len)
-  (out-stream-put! self bv off len))
+;; for the callers (spit, io/copy) that hold raw bytes
 (define (out-stream-write-bytes! self bv)
   (out-stream-put! self bv 0 (bytevector-length bv)))
 ;; ByteArrayOutputStream's flush and close do nothing (toByteArray stays valid).
@@ -642,29 +641,44 @@
     (let ((inner (out-stream-filter-inner self)))
       (when inner (record-method-dispatch inner "flush" jolt-nil))))
   jolt-nil)
+;; What a failed flush left behind is dropped with the port, not handed over again.
+(define (abandon-port! port)
+  (unless (port-closed? port)
+    (clear-output-port port)
+    (close-port port)))
+;; try-with-resources: CLOSE runs whatever BODY did, and BODY's error is the one
+;; that gets out, with CLOSE's suppressed.
+(define (suppress-in! raised other)
+  (let ((e (jolt-unwrap-throw raised)) (e2 (jolt-unwrap-throw other)))
+    (unless (eq? e e2) (throwable-add-suppressed! e e2))))
+(define (body-then-close body close)
+  (guard (e (#t (guard (e2 (#t (suppress-in! e e2))) (close))
+                (raise e)))
+    (body))
+  (close)
+  jolt-nil)
 (define (out-stream-close! self)
   (let ((port (out-stream-port self)))
     (unless (or (vector-ref (jhost-state self) 1) (port-closed? port))
       (let ((p (piped-pipe self)) (inner (out-stream-filter-inner self)))
         (cond
-          (p
-           (guard (_ (#t (clear-output-port port))) (flush-output-port port))
-           (pipe-close-write! p))
+          ;; PipedOutputStream.close flushes nothing and so cannot fail, but another
+          ;; stream made over this one may have left bytes in the port
+          (p (guard (_ (#t (clear-output-port port))) (flush-output-port port))
+             (pipe-close-write! p ""))
+          ;; FilterOutputStream.close: here the wrapped stream's own error wins
           (inner
-           (let ((primary #f))
-             (guard (e (#t (set! primary e)
-                           (unless (port-closed? port) (clear-output-port port))))
+           (dynamic-wind
+             jolt-finally-in
+             (lambda ()
                (flush-output-port port)
                (record-method-dispatch inner "flush" jolt-nil))
-             (unless (port-closed? port)
-               (guard (_ (#t #f)) (clear-output-port port) (close-port port)))
-             (if primary
-                 (guard (_ (#t #f)) (record-method-dispatch inner "close" jolt-nil))
-                 (record-method-dispatch inner "close" jolt-nil))
-             (when primary (raise primary))))
+             (lambda ()
+               (abandon-port! port)
+               (record-method-dispatch inner "close" jolt-nil))))
           (else
-           (flush-output-port port)
-           (close-port port))))))
+           (body-then-close (lambda () (flush-output-port port))
+                            (lambda () (abandon-port! port))))))))
   jolt-nil)
 (define (out-stream-write-to! self out)
   (when (jolt-nil? out)
@@ -1190,6 +1204,21 @@
            (let ((c (record-method-dispatch inner "read" jolt-nil)))
              (if (or (jolt-nil? c) (< (jnum->exact c) 0)) (eof-object) (integer->char (jnum->exact c)))))
          (lambda () (reader-ready? inner))))))
+;; The N units READER has just put in BUF from OFF on, as text. A program's own Reader
+;; may answer UTF-16 units: a pair is one jolt character, so a high unit that came
+;; last is joined by the next one read.
+(define (reader-chunk-text reader buf off n)
+  (let ((v (jolt-array-vec buf)))
+    (cond
+      ((string? v) (substring v off (+ off n)))
+      ((jsurr-high? (ja-ref buf (+ off n -1)))
+       (let* ((pair (na-char-array 2))
+              (k (let loop ()
+                   (let ((k (reader-adapter-inner-read reader pair 1 1))) (if (= k 0) (loop) k)))))
+         (ja-set! pair 0 (ja-ref buf (+ off n -1)))
+         (string-append (char-array-region buf off (- n 1))
+                        (char-array-region pair 0 (if (< k 0) 1 2)))))
+      (else (char-array-region buf off n)))))
 (define (ra-open! self)
   (or (vector-ref (jhost-state self) 2) (throw-jvm 'java.io.IOException "Stream closed")))
 (define (ra-avail st) (- (vector-ref st 4) (vector-ref st 3)))
@@ -1222,8 +1251,17 @@
               (let ((n (reader-adapter-inner-read (vector-ref st 0) cb dst (- (ja-len cb) dst))))
                 (if (= n 0) (loop) n)))))
     (when (> n 0)
-      (vector-set! st 4 (+ dst n))
-      (vector-set! st 3 dst))))
+      ;; units in a backing that no longer is a string go back to one as text
+      (let ((n (if (string? (jolt-array-vec cb))
+                   n
+                   (let ((kept (char-array-region cb 0 dst))
+                         (text (reader-chunk-text (vector-ref st 0) cb dst n)))
+                     (vector-set! st 2 (na-char-array (ja-len cb)))
+                     (sa-string-copy-range! (ra-str st) 0 kept 0 dst)
+                     (sa-string-copy-range! (ra-str st) dst text 0 (string-length text))
+                     (string-length text)))))
+        (vector-set! st 4 (+ dst n))
+        (vector-set! st 3 dst)))))
 ;; read(): one character code, -1 at end of input. The common case -- open, a
 ;; character buffered, no \n owed -- is one string-ref.
 (define (ra-read-char self)
@@ -1486,7 +1524,8 @@
    (cons "close" (abstract-stub "close"))
    (cons "skip"
          (lambda (self n)
-           (let ((wanted (max 0 (jnum->exact n)))
+           (reader-skip-check! n)
+           (let ((wanted (jnum->exact n))
                  (scratch (na-char-array 1024)))
              (let loop ((done 0))
                (if (fx>=? done wanted) (->num done)
@@ -1580,29 +1619,28 @@
    (cons "close" (lambda (self)
                    (let ((port (char-writer-port self)))
                      (unless (port-closed? port)
-                       (let ((primary #f))
-                         (guard (e (#t (set! primary e)
-                                       (unless (port-closed? port) (clear-output-port port))))
+                       (body-then-close
+                         (lambda ()
                            ;; a high surrogate still waiting for its low one
                            (put-string port (sink-text self ""))
                            (flush-output-port port)
                            ;; before the downstream close, which may close the
-                           ;; stream the sink's buffered bytes are bound for
-                           (let ((bp (char-writer-sink self)))
-                             (when (and bp (not (port-closed? bp))) (flush-output-port bp))))
-                         (let ((d (char-writer-downstream self)))
-                           (when d
-                             (if primary
-                                 (guard (_ (#t #f)) (record-method-dispatch d "close" jolt-nil))
-                                 (guard (e (#t (set! primary e)))
-                                   (record-method-dispatch d "close" jolt-nil)))))
-                         (unless (port-closed? port)
-                           (if primary
-                               (guard (_ (#t #f))
-                                 (clear-output-port port)
-                                 (close-port port))
-                               (close-port port)))
-                         (when primary (raise primary)))))
+                           ;; stream the sink's buffered bytes are bound for; an
+                           ;; OutputStreamWriter flushes that stream too
+                           (let ((bp (char-writer-sink self)) (d (char-writer-downstream self)))
+                             (when bp
+                               (unless (port-closed? bp) (flush-output-port bp))
+                               (when d (record-method-dispatch d "flush" jolt-nil)))))
+                         (lambda ()
+                           (dynamic-wind
+                             jolt-finally-in
+                             (lambda ()
+                               (let ((d (char-writer-downstream self)))
+                                 (when d (record-method-dispatch d "close" jolt-nil))))
+                             (lambda ()
+                               ;; the sink first: closing the port closes it
+                               (let ((bp (char-writer-sink self))) (when bp (abandon-port! bp)))
+                               (abandon-port! port)))))))
                    jolt-nil))
    (cons "toString" host-object-tostring)))
 
@@ -3498,7 +3536,7 @@
 ;; buffering 8192 chars like the JVM's, that hands each block to the wrapped
 ;; writer's write.
 (define (make-buffered-writer inner . size)
-  (let ((sz (if (pair? size) (jolt-box-int (car size)) #f)))
+  (let ((sz (and (pair? size) (jolt-box-int (car size)))))
     (when (and sz (<= sz 0))
       (throw-jvm (quote IllegalArgumentException) "Buffer size <= 0"))
     (char-writer-classed!
@@ -3518,7 +3556,8 @@
 (reg-ctor! '("BufferedWriter" "java.io.BufferedWriter")
   (case-lambda
     ((inner) (make-buffered-writer inner))
-    ((inner sz) (make-buffered-writer inner sz))))
+    ((inner sz) (make-buffered-writer inner sz))
+    (_ (throw-no-ctor "java.io.BufferedWriter"))))
 ;; A BufferedReader is its own object over any Reader, jolt's or the program's:
 ;; the ported BufferedReader above, which reads ahead as the JDK's does.
 (for-each (lambda (n)
@@ -3948,54 +3987,35 @@
 ;; spit wraps the target in a writer under with-open. jolt rendered the target as
 ;; a path, so (spit an-output-stream "x") silently created a file literally named
 ;; "#object[java.io.OutputStream]" and the stream stayed empty.
-(define (spit-close-guarded target thunk)
-  (let ((ok? #f))
-    (guard (e (#t (unless ok? (guard (_ (#t #f)) (jolt-close target))) (raise e)))
-      (thunk)
-      (set! ok? #t))
-    (jolt-close target)
-    jolt-nil))
 (define (spit-encode-bytes text opts)
-  (io-opts-check! opts)
   (let ((enc (io-encoding opts)))
     (if (io-utf8? enc) (string->utf8 text) (charset-encode-bv text enc))))
+;; How text goes into an open TARGET, or #f when it names something to open.
+(define (spit-writer target opts)
+  (cond
+    ((out-stream? target)
+     (lambda (text) (out-stream-write-bytes! target (spit-encode-bytes text opts))))
+    ((char-writer? target)
+     (lambda (text) (put-string (char-writer-live-port target) text)))
+    ;; a reify/proxy OutputStream takes the encoded bytes through its
+    ;; write(byte[],int,int), the way the JVM's OutputStreamWriter hands them over
+    ((user-out-stream? target)
+     (lambda (text)
+       (user-out-stream-write! target (spit-encode-bytes text opts))
+       (record-method-dispatch target "flush" jolt-nil)))
+    ;; the rest are Writers, and take the text
+    ((or (and (jhost? target) (text-sink-tag? (jhost-tag target))) (user-writer? target))
+     (lambda (text) (record-method-dispatch target "write" (jolt-list text))))
+    (else #f)))
 (let ((prev jolt-spit))
   (set! jolt-spit
         (lambda (target content . opts)
           (cond
-            ((out-stream? target)
-             (spit-close-guarded target
-               (lambda ()
-                 (out-stream-write-bytes! target
-                                          (spit-encode-bytes (jolt-str-piece content) opts)))))
-            ((char-writer? target)
-             (spit-close-guarded target
-               (lambda ()
-                 (put-string (char-writer-live-port target) (jolt-str-piece content)))))
-            ;; a PipedWriter takes text through its own write and close: a write
-            ;; larger than the pipe blocks until the reader drains it
-            ((piped-writer? target)
-             (spit-close-guarded target
-               (lambda ()
-                 (record-method-dispatch target "write" (jolt-list (jolt-str-piece content))))))
-            ;; the StringWriter / PrintWriter family (io.ss) accumulates through
-            ;; its own .write method.
-            ((and (jhost? target) (text-sink-tag? (jhost-tag target)))
-             (spit-close-guarded target
-               (lambda ()
-                 (record-method-dispatch target "write" (jolt-list (jolt-str-piece content))))))
-            ;; a reify/proxy OutputStream takes the encoded bytes through its
-            ;; write(byte[],int,int), the way the JVM's OutputStreamWriter hands
-            ;; them over; a reify/proxy Writer takes the text
-            ((user-out-stream? target)
-             (spit-close-guarded target
-               (lambda ()
-                 (user-out-stream-write! target
-                                         (spit-encode-bytes (jolt-str-piece content) opts)))))
-            ((user-writer? target)
-             (spit-close-guarded target
-               (lambda ()
-                 (record-method-dispatch target "write" (jolt-list (jolt-str-piece content))))))
+            ((spit-writer target opts)
+             => (lambda (write!)
+                  (io-opts-check! opts)
+                  (body-then-close (lambda () (write! (jolt-str-piece content)))
+                                   (lambda () (jolt-close target)))))
             ;; a type extended with IOFactory: spit writes through io/writer on
             ;; the JVM, so through the extension's writer, which the writer arms
             ;; above close
@@ -4108,8 +4128,9 @@
         ((url-jhost? x) (apply jio-output-stream (url-write-path x) rest))
         ((uri-jhost? x) (apply jio-output-stream (uri->url x) rest))
         ;; System/out and System/err are already byte streams — pass them through,
-        ;; the way an out-stream passes through.
-        ((and (jhost? x) (text-sink-tag? (jhost-tag x))) x)
+        ;; the way an out-stream passes through; *out* and *err* write to the same
+        ;; two. The other text sinks are Writers and are refused, as on the JVM.
+        ((or (print-stream? x) (and (jhost? x) (string=? (jhost-tag x) "port-writer"))) x)
         ((socket-value? x) (socket-stream x "getOutputStream"))
         (else (jio-extended x "make-output-stream" rest
                 (lambda ()
@@ -4208,7 +4229,6 @@
           ;; wrapped in one, and a byte stream is encoded into by one.
           (cond ((buffered-char-writer? x) x)
                 ((char-writer? x) (make-buffered-writer x))
-                ((piped-writer? x) (make-buffered-writer x))
                 ;; x is what flush and close reach, as OutputStreamWriter's are:
                 ;; with #f the encoded bytes stopped in x's port buffer (#1379)
                 ((out-stream? x)
@@ -4316,28 +4336,23 @@
       (if (eof-object? bv)
           total
           (begin (sink! bv) (loop (+ total (bytevector-length bv))))))))
-;; A streaming char Reader source (excludes StringReader, which is already in
-;; memory): copies in bounded chunks so a live pipe-to-pipe copy streams
-;; incrementally instead of draining the source to EOF first.
+;; A Reader that produces its text as it goes (a StringReader has it all already).
 (define (streaming-reader? x)
   (or (piped-reader? x)
       (char-reader? x)
       (reader-adapter? x)
       (and (jhost? x) (pushback-reader-tag? (jhost-tag x)))
       (user-reader? x)))
+;; Read READER to its end a chunk at a time, handing each string to SINK!, so a copy
+;; from one live pipe to another moves as the source does.
 (define (copy-reader-chunks! reader sink!)
-  (let* ((buf (na-char-array copy-chunk-bytes))
-         (v (jolt-array-vec buf)))
+  (let ((buf (na-char-array copy-chunk-bytes)))
     (let loop ((total 0))
       (let ((n (reader-adapter-inner-read reader buf 0 copy-chunk-bytes)))
-        (if (< n 0)
-            total
-            (begin
-              (when (> n 0)
-                (sink! (if (and (string? v) (fx=? n (string-length v)))
-                           (string-copy v)
-                           (substring v 0 n))))
-              (loop (+ total n))))))))
+        (cond ((< n 0) total)
+              ((= n 0) (loop total))
+              (else (sink! (reader-chunk-text reader buf 0 n))
+                    (loop (+ total n))))))))
 (define (copy-chars-into! input enc sink!)
   (if (streaming-reader? input)
       (copy-reader-chunks! input sink!)
@@ -4347,14 +4362,14 @@
 ;; INPUT's bytes into SINK! a chunk at a time when it is a stream, else its
 ;; bytes (or its text encoded under ENC, UTF-8 by default) whole; the byte count.
 (define (copy-bytes-into! input sink! . enc)
-  (let ((eff-enc (if (null? enc) "UTF-8" (car enc))))
+  (let ((enc (if (null? enc) "UTF-8" (car enc))))
     (let-values (((port release!) (stream-source-port input)))
       (cond
         (port
          (dynamic-wind jolt-finally-in
                        (lambda () (copy-port-chunks! port sink!))
                        release!))
-        ((and (streaming-reader? input) (io-utf8? eff-enc))
+        ((and (streaming-reader? input) (io-utf8? enc))
          (let ((total 0))
            (copy-reader-chunks! input
              (lambda (s)
@@ -4364,7 +4379,7 @@
            total))
         (else
          (let ((bv (or (input-bytes input)
-                       (input-text-bytes input eff-enc))))
+                       (input-text-bytes input enc))))
            (sink! bv)
            (bytevector-length bv)))))))
 ;; OPTS is io.clj's :encoding (and :buffer-size, which has nothing to size
@@ -4380,15 +4395,13 @@
     ((char-writer? output)
      (let ((port (char-writer-live-port output)))
        (copy-chars-into! input enc (lambda (s) (put-string port s)))))
-    ((piped-writer? output)
-     (copy-chars-into! input enc
-       (lambda (s) (record-method-dispatch output "write" (list->cseq (list s))))))
     ;; A PrintStream is a java.io.OutputStream, so a byte source reaches it byte
     ;; for byte — (io/copy System/in System/out) is the cat. The other text sinks
     ;; are java.io.Writers and take characters, as they do on the JVM.
     ((print-stream? output)
-     (record-method-dispatch output "write"
-       (list->cseq (list (na-bv->bytearray (or (input-bytes input) (input-text-bytes input enc)))))))
+     (copy-bytes-into! input
+       (lambda (bv) (record-method-dispatch output "write" (list->cseq (list (na-bv->bytearray bv)))))
+       enc))
     ((and (jhost? output) (text-sink-tag? (jhost-tag output)))
      (copy-chars-into! input enc
        (lambda (s) (record-method-dispatch output "write" (list->cseq (list s))))))
@@ -4409,9 +4422,9 @@
                           (with-port (open-file-output-port (path-of output) (file-options no-fail) (buffer-mode block))
                             (lambda (port) (copy-port-chunks! src (lambda (bv) (put-bytevector port bv))))))
                         release!))
-         ((and (streaming-reader? input) (io-utf8? enc))
+         ((streaming-reader? input)
           (with-port (open-file-output-port (path-of output) (file-options no-fail) (buffer-mode block))
-            (lambda (port) (copy-reader-chunks! input (lambda (s) (put-bytevector port (string->utf8 s)))))))
+            (lambda (port) (copy-bytes-into! input (lambda (bv) (put-bytevector port bv)) enc))))
          ((and (not (string? input)) (input-bytes input))
           => (lambda (bv)
                (with-port (open-file-output-port (path-of output) (file-options no-fail) (buffer-mode block))
@@ -5031,712 +5044,377 @@
              (jolt-invoke m x (make-char-writer port))
              (get-output-string port))))))
 
-;; --- piped streams ----------------------------------------------------------
-;; A PipedOutputStream and its PipedInputStream share one buffer: the reader
-;; blocks until the writer produces or closes. jolt runs futures on real OS
-;; threads, which is what makes a pipe useful — ring.util.io/piped-input-stream
-;; streams a response body out of one.
+;; --- pipes ------------------------------------------------------------------
+;; PipedInputStream/PipedOutputStream and PipedReader/PipedWriter: two ends of one
+;; queue, for two threads. Both pairs are the same jpipe, holding bytes or
+;; characters.
 ;;
-;; Each end is an ordinary in-stream/out-stream jhost over a CUSTOM Chez port, so
-;; slurp, with-open, io/copy and instance? treat it like any other stream. The
-;; extra state slot holds a box carrying the shared pipe: connect makes both ends
-;; point at one, and close marks it rather than closing the port.
-;; --- shared peer-liveness checks for byte and character pipes ---------------
-;; Mirrors OpenJDK's readSide / writeSide tracking across PipedInputStream /
-;; PipedOutputStream and PipedReader / PipedWriter: each read records the reading
-;; thread handle and checks whether the last writer thread died without closing;
-;; each non-empty write records the writing thread handle and checks whether the
-;; last reader thread died without closing. Works uniformly across OS threads,
-;; pooled workers (future / executors), and fibers / virtual threads via
-;; current-thread-handle, jthread-handle-alive?, and jolt-thread-death-wake!.
-(define (pipe-peer-dead? peer)
-  (and peer (not (jthread-handle-alive? peer))))
-
-(define (pipe-check-write-peer! wthread waited?)
-  (when (pipe-peer-dead? wthread)
-    (io-throw (if waited? "Pipe broken" "Write end dead"))))
-
-(define (pipe-check-read-peer! rthread waited?)
-  (when (pipe-peer-dead? rthread)
-    (io-throw (if waited? "Pipe broken" "Read end dead"))))
-
+;; A stream end is an ordinary in-stream/out-stream jhost over a CUSTOM Chez port,
+;; so slurp, with-open, io/copy and instance? treat it like any other stream; the
+;; extra state slot holds a box carrying the shared pipe, and close marks that
+;; rather than closing the port. A reader or writer end is a jhost of its own over
+;; the same box.
 (define-record-type jpipe
-  ;; The chunk queue is a front/rear list pair — the standard amortized-O(1)
-  ;; two-list queue. front holds bytevectors oldest-first (the dequeue end, with
-  ;; `pos` bytes of its head already handed out); rear holds newly written chunks
-  ;; newest-first and reverses onto front when front drains. A write is one cons,
-  ;; where a single `chunks` list re-copied per write cost O(N^2) over N writes —
-  ;; under the pipe mutex (`make pipescaling` gates the shape). nbytes counts
-  ;; what is queued and unread, so available is O(1). rthread/wthread hold the
-  ;; last reader/writer Thread handles for JVM dead-end detection.
-  (fields mu cv (mutable front) (mutable rear) (mutable pos) (mutable nbytes)
-          (mutable connected?) (mutable wclosed?) (mutable rclosed?)
-          (mutable rthread) (mutable wthread))
+  ;; buf is a ring, a bytevector or a string, holding count elements from head on.
+  ;; It grows by doubling to limit elements, so a write costs its own length however
+  ;; much is queued (`make pipescaling`). reader and writer are the Thread that last
+  ;; read and last wrote, or #f: a pipe whose other end's thread has ended without a
+  ;; close will never move again, and says so.
+  (fields mu cv limit (mutable buf) (mutable head) (mutable count)
+          (mutable wclosed?) (mutable rclosed?) (mutable connected?)
+          (mutable reader) (mutable writer))
   (nongenerative jpipe-v4))
-(define (new-jpipe) (make-jpipe (make-mutex) (jolt-make-cv) '() '() 0 0 #f #f #f #f #f))
-
-;; the queue's dequeue end, rebalancing rear->front when front has drained.
-(define (jpipe-front! p)
-  (let ((f (jpipe-front p)))
-    (if (pair? f)
-        f
-        (let ((f (reverse (jpipe-rear p))))
-          (jpipe-front-set! p f)
-          (jpipe-rear-set! p '())
-          f))))
+(define (new-jpipe empty limit)
+  (make-jpipe (make-mutex) (jolt-make-cv) limit empty 0 0 #f #f #f #f #f))
+(define pipe-initial-capacity 1024)
+(define pipe-kept-capacity 65536)              ; a larger ring goes once it is read dry
 
 (define (io-throw msg) (jolt-throw (jolt-host-throwable "java.io.IOException" msg)))
 
-(define (pipe-require-connected! p)
-  (jolt-with-mutex (jpipe-mu p)
-    (unless (jpipe-connected? p) (io-throw "Pipe not connected"))))
+;; The ring. Called with mu held.
+(define (pipe-buffer-length b) (if (string? b) (string-length b) (bytevector-length b)))
+(define (pipe-buffer-copy! from start to at n)
+  (if (string? to)
+      (sa-string-copy-range! to at from start (fx+ start n))
+      (bytevector-copy! from start to at n)))
+;; the oldest N elements into TO, leaving them queued
+(define (pipe-peek! p to at n)
+  (let* ((buf (jpipe-buf p)) (head (jpipe-head p))
+         (first (fxmin n (fx- (pipe-buffer-length buf) head))))
+    (pipe-buffer-copy! buf head to at first)
+    (pipe-buffer-copy! buf 0 to (fx+ at first) (fx- n first))))
+(define (pipe-grow! p need)
+  (let* ((old (jpipe-buf p))
+         (cap (max need (min (jpipe-limit p)
+                             (max pipe-initial-capacity (* 2 (pipe-buffer-length old))))))
+         (new (if (string? old) (make-string cap) (na-new-bytes cap 0))))
+    (pipe-peek! p new 0 (jpipe-count p))
+    (jpipe-buf-set! p new)
+    (jpipe-head-set! p 0)))
+(define (pipe-append! p from start n)
+  (when (fx>? n 0)
+    (let ((count (jpipe-count p)))
+      (when (fx>? (fx+ count n) (pipe-buffer-length (jpipe-buf p))) (pipe-grow! p (fx+ count n)))
+      (let* ((buf (jpipe-buf p)) (cap (pipe-buffer-length buf))
+             (tail (fxmodulo (fx+ (jpipe-head p) count) cap))
+             (first (fxmin n (fx- cap tail))))
+        (pipe-buffer-copy! from start buf tail first)
+        (pipe-buffer-copy! from (fx+ start first) buf 0 (fx- n first)))
+      (jpipe-count-set! p (fx+ count n)))))
+(define (pipe-empty! p)
+  (let ((buf (jpipe-buf p)))
+    (when (fx>? (pipe-buffer-length buf) pipe-kept-capacity)
+      (jpipe-buf-set! p (if (string? buf) (make-string 0) (make-bytevector 0)))))
+  (jpipe-head-set! p 0)
+  (jpipe-count-set! p 0))
+(define (pipe-take! p to at n)
+  (let* ((count (jpipe-count p)) (k (fxmin n count)))
+    (pipe-peek! p to at k)
+    (if (fx=? k count)
+        (pipe-empty! p)
+        (begin
+          (jpipe-head-set! p (fxmodulo (fx+ (jpipe-head p) k) (pipe-buffer-length (jpipe-buf p))))
+          (jpipe-count-set! p (fx- count k))))
+    k))
 
-(define (pipe-write! p bv start count)
+;; What the JDK asks before a read and before a write, in its order. WAITED? is
+;; whether the caller has already found nothing to do and waited.
+(define (pipe-check-connected! p)
+  (unless (jpipe-connected? p) (io-throw "Pipe not connected")))
+(define (pipe-thread-ended? t) (and t (not (jthread-alive? (jhost-state t)))))
+(define (pipe-check-readable! p waited?)
+  (pipe-check-connected! p)
+  (when (jpipe-rclosed? p) (io-throw "Pipe closed"))
+  (when (and (fx=? 0 (jpipe-count p)) (not (jpipe-wclosed? p)) (pipe-thread-ended? (jpipe-writer p)))
+    (io-throw (if waited? "Pipe broken" "Write end dead"))))
+(define (pipe-check-writable! p waited?)
+  (pipe-check-connected! p)
+  (when (or (jpipe-rclosed? p) (jpipe-wclosed? p)) (io-throw "Pipe closed"))
+  (when (pipe-thread-ended? (jpipe-reader p))
+    (io-throw (if waited? "Pipe broken" "Read end dead"))))
+
+;; ATTEMPT under the pipe's lock until it answers something other than
+;; jolt-cv-again. A THREAD blocks in between and a FIBER parks, because blocking its
+;; carrier would stop the very fiber it waits for if both are on it (jolt-x1no).
+;;
+;; Nothing wakes the wait when the other end's thread just ends, so it looks again
+;; every second, as the JDK's wait(1000) does. An interrupt that is already pending
+;; is taken only by an attempt that has to wait, as there, which is why the first
+;; one is made outside the interruptible wait.
+(define pipe-recheck-ms 1000)
+(define (throw-interrupted-io)
+  (jolt-throw (jolt-host-throwable "java.io.InterruptedIOException" jolt-nil)))
+(define (pipe-wait p attempt)
+  (let ((r (jolt-with-mutex (jpipe-mu p) (attempt #f))))
+    (if (eq? r jolt-cv-again)
+        (let loop ()
+          (or (jolt-cv-wait-interruptibly throw-interrupted-io (jpipe-mu p) (jpipe-cv p)
+                (jolt-timeout pipe-recheck-ms)
+                (lambda (timed-out?)
+                  (let ((r (attempt #t)))
+                    (if (and timed-out? (eq? r jolt-cv-again)) #f r))))
+              (loop)))
+        r)))
+
+;; N elements of FROM into the pipe, waiting for room as often as it takes. Writing
+;; none asks only that the pipe is connected, as on the JVM.
+(define (pipe-write! p from start n)
+  (if (fx=? n 0)
+      (pipe-check-connected! p)
+      (let ((me (current-thread-handle)))
+        (let loop ((start start) (left n))
+          (when (fx>? left 0)
+            (let ((k (pipe-wait p
+                       (lambda (waited?)
+                         (pipe-check-writable! p waited?)
+                         (jpipe-writer-set! p me)
+                         (let ((k (fxmin left (fx- (jpipe-limit p) (jpipe-count p)))))
+                           (if (fx<=? k 0)
+                               jolt-cv-again
+                               (begin
+                                 (pipe-append! p from start k)
+                                 (jolt-cv-wake! (jpipe-cv p))
+                                 k)))))))
+              (loop (fx+ start k) (fx- left k)))))))
+  n)
+;; Up to N (> 0) elements into TO, waiting for the first; the count, 0 at the end.
+(define (pipe-read! p to at n)
   (let ((me (current-thread-handle)))
-    (jolt-with-mutex (jpipe-mu p)
-      (unless (jpipe-connected? p) (io-throw "Pipe not connected"))
-      (when (or (jpipe-rclosed? p) (jpipe-wclosed? p)) (io-throw "Pipe closed"))
-      (pipe-check-read-peer! (jpipe-rthread p) #f)
-      (jpipe-wthread-set! p me)
-      (let ((chunk (make-bytevector count)))
-        (bytevector-copy! bv start chunk 0 count)
-        (jpipe-rear-set! p (cons chunk (jpipe-rear p)))
-        (jpipe-nbytes-set! p (+ (jpipe-nbytes p) count))
-        (jolt-cv-wake! (jpipe-cv p)))))
-  count)
-
-;; Waits while the pipe is empty and the writer is still open. A THREAD blocks,
-;; which releases the mutex so a writer can run; a FIBER parks, because blocking
-;; its carrier would stop every other fiber on it until the writer wrote — and if
-;; the writer is a fiber on that same carrier, forever (jolt-x1no). Interruptible
-;; and peer-death-aware via jolt-cv-wait-io-interruptibly: raises
-;; java.io.InterruptedIOException on interrupt and IOException ("Write end dead"
-;; on entry, "Pipe broken" while waiting) if the writer thread exits unclosed.
-(define (pipe-read! p bv start count)
-  (let ((me (current-thread-handle))
-        (waited? #f))
-    (jolt-cv-wait-io-interruptibly (jpipe-mu p) (jpipe-cv p)
-      (lambda () (jpipe-wthread p))
-      jthread-handle-alive?
-      (lambda (_timed-out?)
+    (pipe-wait p
+      (lambda (waited?)
+        (pipe-check-readable! p waited?)
+        (jpipe-reader-set! p me)
         (cond
-          ((not (jpipe-connected? p)) (io-throw "Pipe not connected"))
-          ((jpipe-rclosed? p) (io-throw "Pipe closed"))
-          (else
-           (jpipe-rthread-set! p me)
-           (cond
-             ((pair? (jpipe-front! p))
-              (let* ((head (car (jpipe-front p)))
-                     (avail (- (bytevector-length head) (jpipe-pos p)))
-                     (n (min avail count)))
-                (bytevector-copy! head (jpipe-pos p) bv start n)
-                (if (= n avail)
-                    (begin (jpipe-front-set! p (cdr (jpipe-front p))) (jpipe-pos-set! p 0))
-                    (jpipe-pos-set! p (+ (jpipe-pos p) n)))
-                (jpipe-nbytes-set! p (- (jpipe-nbytes p) n))
-                n))
-             ((jpipe-wclosed? p) 0)                      ; writer done: end of stream
-             (else
-              (pipe-check-write-peer! (jpipe-wthread p) waited?)
-              (set! waited? #t)
-              jolt-cv-again))))))))
-
-;; PipedInputStream.available: what the writer has queued and the reader has not
-;; taken yet (0 when unconnected or closed, matching the JDK). The queue IS the
-;; buffer here, so this is exact rather than an estimate — the running byte count
-;; writes maintain and reads drain.
-(define (pipe-available p)
+          ((fx>? (jpipe-count p) 0)
+           (let ((k (pipe-take! p to at n)))
+             (jolt-cv-wake! (jpipe-cv p))
+             k))
+          ((jpipe-wclosed? p) 0)
+          (else jolt-cv-again))))))
+;; what is written and not yet read; none once the reader has closed
+(define (pipe-available p) (jolt-with-mutex (jpipe-mu p) (jpipe-count p)))
+;; TAIL (a string) is what a closing writer still owes; it does not wait for room, so
+;; close never blocks.
+(define (pipe-close-write! p tail)
   (jolt-with-mutex (jpipe-mu p)
-    (if (or (not (jpipe-connected? p)) (jpipe-rclosed? p))
-        0
-        (jpipe-nbytes p))))
-
-(define (pipe-close-write! p)
-  (jolt-with-mutex (jpipe-mu p)
+    (when (and (jpipe-connected? p) (not (jpipe-rclosed? p)) (not (jpipe-wclosed? p)))
+      (pipe-append! p tail 0 (string-length tail)))
     (jpipe-wclosed?-set! p #t)
-    (jpipe-wthread-set! p #f)
     (jolt-cv-wake! (jpipe-cv p))))
 (define (pipe-close-read! p)
   (jolt-with-mutex (jpipe-mu p)
     (jpipe-rclosed?-set! p #t)
-    (jpipe-rthread-set! p #f)
+    (pipe-empty! p)
     (jolt-cv-wake! (jpipe-cv p))))
 
-;; The shared pipe behind a stream, or #f when it is an ordinary file/array stream.
+;; connect points the writing end's box at the reading end's pipe. An end that has
+;; been connected stays so, and is refused a second time. A reading end closed
+;; before it is connected stays closed; one closed WRITING end a stream forgets,
+;; and with REFUSE-CLOSED? (the character pair) either is refused, as on the JVM.
+;; One lock for every connect, so two at once cannot both take an end.
+(define pipe-connect-mu (make-mutex))
+(define (pipe-connect! in-cell out-cell refuse-closed?)
+  (jolt-with-mutex pipe-connect-mu
+    (let ((in (unbox in-cell)) (out (unbox out-cell)))
+      (when (or (jpipe-connected? in) (jpipe-connected? out)) (io-throw "Already connected"))
+      (when (and refuse-closed? (or (jpipe-rclosed? in) (jpipe-wclosed? out)))
+        (io-throw "Pipe closed"))
+      (jolt-with-mutex (jpipe-mu in) (jpipe-connected?-set! in #t))
+      (set-box! out-cell in))))
+
+;; A pair of pipe classes: their names, the message a size <= 0 gets, a predicate
+;; and a maker for each end, an end's box, and whether connect refuses a closed end.
+(define-record-type pipe-pair
+  (fields in-class out-class size-message in? out? make-in make-out cell refuse-closed?)
+  (nongenerative pipe-pair-v1))
+(define (pipe-in-connect! pair self other)
+  (cond ((jolt-nil? other)
+         (throw-jvm 'NullPointerException
+                    (jolt-null-invoke (string-append (pipe-pair-out-class pair) ".connect("
+                                                     (pipe-pair-in-class pair) ")")
+                                      "src")))
+        (((pipe-pair-out? pair) other) (pipe-pair-connect! pair self other))
+        (else (jolt-checkcast-fail other (pipe-pair-out-class pair)))))
+(define (pipe-out-connect! pair self other)
+  (cond ((jolt-nil? other) (throw-jvm 'NullPointerException jolt-nil))
+        (((pipe-pair-in? pair) other) (pipe-pair-connect! pair other self))
+        (else (jolt-checkcast-fail other (pipe-pair-in-class pair)))))
+(define (pipe-pair-connect! pair in out)
+  (let ((cell (pipe-pair-cell pair)))
+    (pipe-connect! (cell in) (cell out) (pipe-pair-refuse-closed? pair))
+    jolt-nil))
+;; The reading end is made with a size, a source, both or neither; the writing end
+;; with a sink or nothing.
+(define (register-pipe-ctors! pair)
+  (define (make-in size)
+    (unless (> size 0) (throw-jvm 'IllegalArgumentException (pipe-pair-size-message pair)))
+    ((pipe-pair-make-in pair) size))
+  (define (make-in-over source size)
+    (let ((self (make-in size))) (pipe-in-connect! pair self source) self))
+  (define (source? x) (or (jolt-nil? x) ((pipe-pair-out? pair) x)))
+  (define (no-in) (throw-no-ctor (pipe-pair-in-class pair)))
+  (define (no-out) (throw-no-ctor (pipe-pair-out-class pair)))
+  (define in-ctor
+    (case-lambda
+      (() (make-in 1024))
+      ((x) (cond ((ctor-int-arg? x) (make-in x))
+                 ((source? x) (make-in-over x 1024))
+                 (else (no-in))))
+      ;; the one constructor of two, so its arguments are converted, not matched
+      ((x size) (if (source? x)
+                    (make-in-over x (jolt-box-int size))
+                    (jolt-checkcast-fail x (pipe-pair-out-class pair))))
+      ((x size . more) (no-in))))
+  (define out-ctor
+    (case-lambda
+      (() ((pipe-pair-make-out pair)))
+      ((sink)
+       (let ((self ((pipe-pair-make-out pair)))) (pipe-out-connect! pair self sink) self))
+      ((sink . more) (no-out))))
+  (define (reg! class ctor) (reg-ctor! (list (jch-last-segment class) class) ctor))
+  (reg! (pipe-pair-in-class pair) in-ctor)
+  (reg! (pipe-pair-out-class pair) out-ctor))
+
+;; --- PipedInputStream / PipedOutputStream
+;; The pipe behind a stream, or #f when it is an ordinary file/array stream.
 (define (piped-cell x)
   (let ((st (and (jhost? x) (jhost-state x))))
     (and (vector? st) (fx>? (vector-length st) 3) (vector-ref st 3))))
 (define (piped-pipe x) (let ((c (piped-cell x))) (and c (unbox c))))
-
-;; connect joins the two ends onto ONE pipe. Either end may be the receiver, and
-;; both boxes are pointed at the receiver's buffer; an end that has been connected
-;; stays so, and is refused a second time. OTHER is the opposite end, checked by
-;; the caller.
-(define (pipe-connect! self other)
-  (let ((cs (piped-cell self)) (co (piped-cell other)))
-    (when (or (jpipe-connected? (unbox cs)) (jpipe-connected? (unbox co)))
-      (io-throw "Already connected"))
-    (jpipe-connected?-set! (unbox cs) #t)
-    (set-box! co (unbox cs))))
-(define (piped-in-stream? x) (and (jhost? x) (string=? (jhost-tag x) "in-stream") (piped-cell x) #t))
+(define (piped-in-stream? x) (and (in-stream? x) (piped-cell x) #t))
 (define (piped-out-stream? x) (and (out-stream? x) (piped-cell x) #t))
-;; PipedInputStream.connect(PipedOutputStream) and its mirror; a stream that is no
-;; pipe has no such method.
-(define (pipe-connect-method self other)
-  (cond ((piped-out-stream? self) (piped-out-connect! self other))
-        ((piped-in-stream? self)
-         (cond ((jolt-nil? other) (throw-pipe-source-null))
-               ((piped-out-stream? other) (pipe-connect! self other))
-               (else (jolt-checkcast-fail other "java.io.PipedOutputStream"))))
-        (else (dispatch-miss self "connect" (list other))))
-  jolt-nil)
-(define (piped-out-connect! self other)
-  (cond ((jolt-nil? other) (throw-jvm 'NullPointerException jolt-nil))
-        ((piped-in-stream? other) (pipe-connect! self other))
-        (else (jolt-checkcast-fail other "java.io.PipedInputStream"))))
-(define (throw-pipe-source-null)
-  (throw-jvm 'NullPointerException
-             (jolt-null-invoke "java.io.PipedOutputStream.connect(java.io.PipedInputStream)" "src")))
-
-;; PipedInputStream() | (int size) | (PipedOutputStream) | (PipedOutputStream, int
-;; size). The queue is unbounded, so a size is checked and otherwise unused: a
-;; writer never waits for the reader.
-(define make-piped-in-stream
-  (let ((no-ctor (lambda () (throw-no-ctor "java.io.PipedInputStream")))
-        (size! (lambda (n) (unless (> n 0) (throw-jvm 'IllegalArgumentException "Pipe Size <= 0")))))
-    (case-lambda
-      (() (new-piped-in-stream))
-      ((x) (cond ((ctor-int-arg? x) (size! x) (new-piped-in-stream))
-                 ((jolt-nil? x) (throw-pipe-source-null))
-                 ((piped-out-stream? x)
-                  (let ((self (new-piped-in-stream))) (pipe-connect! self x) self))
-                 (else (no-ctor))))
-      ((x n) (unless (and (ctor-int-arg? n) (or (jolt-nil? x) (piped-out-stream? x))) (no-ctor))
-             (size! n)
-             (make-piped-in-stream x))
-      ((x n . more) (no-ctor)))))
-(define (new-piped-in-stream)
-  (let* ((cell (box (new-jpipe)))
+;; A byte pipe has no limit: its size is checked and otherwise unused, and a writer
+;; never waits for the reader (test/conformance/known-divergences.edn).
+(define (new-byte-pipe) (new-jpipe (make-bytevector 0) (most-positive-fixnum)))
+(define (make-piped-in-stream size)
+  (let* ((cell (box (new-byte-pipe)))
          (port (make-custom-binary-input-port
                 "piped-input"
                 (lambda (bv start count) (pipe-read! (unbox cell) bv start count))
                 #f #f (lambda () #f))))
     (stream-classed! (make-jhost "in-stream" (vector port #f 0 cell)) "java.io.PipedInputStream")))
+;; Writes go to the pipe itself (out-stream-put!); the port serves a writer or
+;; another stream made over this one, which flushes it.
+(define (make-piped-out-stream)
+  (let* ((cell (box (new-byte-pipe)))
+         (port (make-custom-binary-output-port
+                "piped-output"
+                (lambda (bv start count) (pipe-write! (unbox cell) bv start count))
+                #f #f (lambda () #f))))
+    (stream-classed! (make-jhost "out-stream" (vector port #f #f cell #f #f #f #f))
+                     "java.io.PipedOutputStream")))
+(define byte-pipe-pair
+  (make-pipe-pair "java.io.PipedInputStream" "java.io.PipedOutputStream" "Pipe Size <= 0"
+                  piped-in-stream? piped-out-stream? make-piped-in-stream make-piped-out-stream
+                  piped-cell #f))
+(register-pipe-ctors! byte-pipe-pair)
+;; PipedInputStream.connect(PipedOutputStream) and its mirror; a stream that is no
+;; pipe has no such method.
+(define (pipe-connect-method self other)
+  (cond ((piped-out-stream? self) (pipe-out-connect! byte-pipe-pair self other))
+        ((piped-in-stream? self) (pipe-in-connect! byte-pipe-pair self other))
+        (else (dispatch-miss self "connect" (list other)))))
 
-;; PipedOutputStream() | (PipedInputStream)
-(define make-piped-out-stream
-  (case-lambda
-    (() (let* ((cell (box (new-jpipe)))
-               (port (make-custom-binary-output-port
-                      "piped-output"
-                      (lambda (bv start count) (pipe-write! (unbox cell) bv start count))
-                      #f #f (lambda () #f))))
-          (stream-classed! (make-jhost "out-stream" (vector port #f #f cell #f #f #f #f))
-                           "java.io.PipedOutputStream")))
-    ((sink) (let ((self (make-piped-out-stream))) (piped-out-connect! self sink) self))
-    ((sink . more) (throw-no-ctor "java.io.PipedOutputStream"))))
-
-(register-class-ctor! "PipedInputStream" make-piped-in-stream)
-(register-class-ctor! "java.io.PipedInputStream" make-piped-in-stream)
-(register-class-ctor! "PipedOutputStream" make-piped-out-stream)
-(register-class-ctor! "java.io.PipedOutputStream" make-piped-out-stream)
-
-;; --- PipedReader / PipedWriter (character pipes) ------------------------------
-;; A PipedWriter and its PipedReader share one bounded ring buffer of characters,
-;; as the JDK's pair does: the reader blocks while the buffer is empty, the writer
-;; blocks while it is full, and close wakes whatever waits on the other end. The
-;; pipeSize constructor argument (default 1024) is honored, unlike the unbounded
-;; queue the byte jpipe above uses.
-;;
-;; The ring lives on the reader (state #(pipe pending-lf?)); the writer's state is
-;; #(sink closed mu) and holds the PipedReader it connected to. Lock order is
-;; always writer-mu -> cpipe-mu, and writer-mu is never held across a wait/park.
-;; connect follows the JDK's order and messages: Already connected before Pipe
-;; closed, NPE on null, and only when both ends are free. Writing checks the
-;; writer's sink and then the pipe's closed flags (PipedReader.receive) before
-;; updating surrogate pairing state; reading/ready check connected, then
-;; closedByReader, then EOF on closedByWriter; writer close lets the reader drain
-;; what was written and then answer -1.
-;;
-;; Peer-death detection matches OpenJDK's readSide / writeSide contract across OS
-;; threads, pooled workers, and fibers/virtual threads: each read records the
-;; reading thread handle and checks for a dead writer ("Write end dead" on entry,
-;; "Pipe broken" while waiting); each non-empty write records the writing thread
-;; handle and checks for a dead reader ("Read end dead" on entry, "Pipe broken"
-;; while waiting). Blocking goes through jolt-cv-wait-io-interruptibly with
-;; jolt-thread-death-wake!, so a fiber parks, an OS thread blocks, an interrupt
-;; raises java.io.InterruptedIOException, and peer exit wakes the waiter at once.
-;;
-;; Characters are jolt string characters (code points): a supplementary character
-;; occupies one slot and read() answers its code point, like every other jolt
-;; reader. write(int) uses unit-piece's jolt convention (a supplementary code point
-;; is written whole; other ints keep the low 16 bits, and sink-text pairs surrogate
-;; halves into the character they spell, or U+FFFD when unpaired, as every jolt
-;; text sink does). readLine/lines are Jolt conveniences: line-seq over a
-;; reader-jhost asks for readLine, though the JVM PipedReader declares neither.
-
+;; --- PipedReader / PipedWriter
+;; A reader or writer whose state is #(the box). This pair has the JDK's limit: a
+;; writer waits while the pipe is full. What it holds is jolt characters, code
+;; points, so a supplementary character takes one place of the size, not two, and a
+;; surrogate unit written alone waits for its partner (sink-text) as in any writer.
 (define (piped-reader? x) (and (jhost? x) (string=? (jhost-tag x) "piped-reader")))
 (define (piped-writer? x) (and (jhost? x) (string=? (jhost-tag x) "piped-writer")))
-(define (piped-reader-pipe r) (vector-ref (jhost-state r) 0))
-(define (piped-writer-sink w) (vector-ref (jhost-state w) 0))
-(define (piped-writer-closed? w) (vector-ref (jhost-state w) 1))
-(define (piped-writer-mu w) (vector-ref (jhost-state w) 2))
+(define (char-pipe-cell x) (vector-ref (jhost-state x) 0))
+(define (char-pipe x) (unbox (char-pipe-cell x)))
+(define (make-char-pipe-end tag size) (make-jhost tag (vector (box (new-jpipe (make-string 0) size)))))
+(define char-pipe-pair
+  (make-pipe-pair "java.io.PipedReader" "java.io.PipedWriter" "Pipe size <= 0"
+                  piped-reader? piped-writer?
+                  (lambda (size) (make-char-pipe-end "piped-reader" size))
+                  (lambda () (make-char-pipe-end "piped-writer" 1))
+                  char-pipe-cell #t))
+(register-pipe-ctors! char-pipe-pair)
 
-(define-record-type cpipe
-  (fields mu cv (mutable buf) (mutable size) (mutable head) (mutable tail)
-          (mutable count) (mutable connected) (mutable wclosed) (mutable rclosed)
-          (mutable rthread) (mutable wthread))
-  (nongenerative cpipe-v2))
-(define (new-cpipe size)
-  (make-cpipe (make-mutex) (jolt-make-cv) (make-string size #\nul) size
-              0 0 0 #f #f #f #f #f))
-
-(define (cpipe-pop-one! p)
-  (cpipe-head-set! p (fxmodulo (fx+ (cpipe-head p) 1) (cpipe-size p)))
-  (cpipe-count-set! p (fx- (cpipe-count p) 1)))
-
-;; The \n owed after a readLine ended on a \r, consumed only when a character is
-;; actually there (a peek must not block). Called with the pipe mutex held.
-(define (piped-reader-resolve-pending! p st)
-  (when (and (vector-ref st 1) (fx>? (cpipe-count p) 0))
-    (when (char=? (string-ref (cpipe-buf p) (cpipe-head p)) #\newline)
-      (cpipe-pop-one! p)
-      (jolt-cv-wake! (cpipe-cv p)))
-    (vector-set! st 1 #f)))
-
-(define (piped-reader-check-state! self)
-  (let* ((st (jhost-state self)) (p (vector-ref st 0)))
-    (jolt-with-mutex (cpipe-mu p)
-      (cond
-        ((not (cpipe-connected p)) (io-throw "Pipe not connected"))
-        ((cpipe-rclosed p) (io-throw "Pipe closed"))
-        (else
-         (piped-reader-resolve-pending! p st)
-         (when (and (fx=? (cpipe-count p) 0) (not (cpipe-wclosed p)))
-           (pipe-check-write-peer! (cpipe-wthread p) #f)))))))
-
-;; one character, or the eof object; blocks while the buffer is empty and the
-;; writer is open. When MARK-CR? is true (readLine), records pending-lf? inside
-;; the pipe mutex as the \r is popped so no concurrent read can observe a race.
-(define (piped-reader-read-unit-raw! self mark-cr?)
-  (let* ((st (jhost-state self)) (p (vector-ref st 0))
-         (me (current-thread-handle))
-         (waited? #f))
-    (jolt-cv-wait-io-interruptibly (cpipe-mu p) (cpipe-cv p)
-      (lambda () (cpipe-wthread p))
-      jthread-handle-alive?
-      (lambda (_)
-        (cond
-          ((not (cpipe-connected p)) (io-throw "Pipe not connected"))
-          ((cpipe-rclosed p) (io-throw "Pipe closed"))
-          (else
-           (cpipe-rthread-set! p me)
-           (piped-reader-resolve-pending! p st)
-           (cond
-             ((fx>? (cpipe-count p) 0)
-              (let ((c (string-ref (cpipe-buf p) (cpipe-head p))))
-                (cpipe-pop-one! p)
-                (when (and mark-cr? (char=? c #\return))
-                  (vector-set! st 1 #t))
-                (jolt-cv-wake! (cpipe-cv p))
-                c))
-             ((cpipe-wclosed p) (eof-object))
-             (else
-              (pipe-check-write-peer! (cpipe-wthread p) waited?)
-              (set! waited? #t)
-              jolt-cv-again))))))))
-
-(define (piped-reader-read-unit! self)
-  (piped-reader-read-unit-raw! self #f))
-
-;; read(char[], off, len): wait for one character, then take everything else that
-;; is already buffered (up to len) without blocking, as the JDK's does.
-(define (piped-reader-read-block! self buf off len)
-  (let* ((st (jhost-state self)) (p (vector-ref st 0))
-         (me (current-thread-handle))
-         (waited? #f))
-    (jolt-cv-wait-io-interruptibly (cpipe-mu p) (cpipe-cv p)
-      (lambda () (cpipe-wthread p))
-      jthread-handle-alive?
-      (lambda (_)
-        (cond
-          ((not (cpipe-connected p)) (io-throw "Pipe not connected"))
-          ((cpipe-rclosed p) (io-throw "Pipe closed"))
-          (else
-           (cpipe-rthread-set! p me)
-           (piped-reader-resolve-pending! p st)
-           (cond
-             ((fx>? (cpipe-count p) 0)
-              (let* ((k (fxmin len (cpipe-count p)))
-                     (head (cpipe-head p))
-                     (size (cpipe-size p))
-                     (b (cpipe-buf p))
-                     (dest (jolt-array-vec buf))
-                     (first (fxmin k (fx- size head))))
-                (if (and (string? dest) (fx<=? (fx+ off k) (string-length dest)))
-                    (begin
-                      (sa-string-copy-range! dest off b head (fx+ head first))
-                      (when (fx<? first k)
-                        (sa-string-copy-range! dest (fx+ off first) b 0 (fx- k first))))
-                    (begin
-                      (let loop ((j 0))
-                        (when (fx<? j first)
-                          (ja-set! buf (fx+ off j) (string-ref b (fx+ head j)))
-                          (loop (fx+ j 1))))
-                      (let loop ((j first))
-                        (when (fx<? j k)
-                          (ja-set! buf (fx+ off j) (string-ref b (fx- j first)))
-                          (loop (fx+ j 1))))))
-                (cpipe-head-set! p (fxmodulo (fx+ head k) size))
-                (cpipe-count-set! p (fx- (cpipe-count p) k))
-                (jolt-cv-wake! (cpipe-cv p))
-                k))
-             ((cpipe-wclosed p) -1)
-             (else
-              (pipe-check-write-peer! (cpipe-wthread p) waited?)
-              (set! waited? #t)
-              jolt-cv-again))))))))
-
-(define (piped-reader-check-cbuf! cbuf)
-  (when (jolt-nil? cbuf) (throw-null-array "cbuf"))
-  (unless (char-array-arg? cbuf)
-    (throw-jvm 'IllegalArgumentException "PipedReader/read expects a char[]")))
-
-(define (piped-reader-read-into! self rest)
-  (if (null? (cdr rest))
-      (let ((cbuf (car rest)))
-        (piped-reader-check-cbuf! cbuf)
-        (let ((len (ja-len cbuf)))
-          (piped-reader-check-state! self)
-          (if (fx=? len 0)
-              (->num 0)
-              (->num (piped-reader-read-block! self cbuf 0 len)))))
-      (let* ((cbuf (car rest))
-             (off (jolt-box-int (cadr rest)))
-             (len (jolt-box-int (caddr rest))))
-        ;; the JDK checks connected/closed before the array range (or null)
-        (piped-reader-check-state! self)
-        (piped-reader-check-cbuf! cbuf)
-        (check-from-index-size off len (ja-len cbuf) #f)
-        (if (fx=? len 0)
-            (->num 0)
-            (->num (piped-reader-read-block! self cbuf off len))))))
-
-(define (piped-reader-ready? self)
-  (let* ((st (jhost-state self)) (p (vector-ref st 0)))
-    (jolt-with-mutex (cpipe-mu p)
-      (cond
-        ((not (cpipe-connected p)) (io-throw "Pipe not connected"))
-        ((cpipe-rclosed p) (io-throw "Pipe closed"))
-        (else
-         (piped-reader-resolve-pending! p st)
-         (cond
-           ((fx>? (cpipe-count p) 0) #t)
-           ((cpipe-wclosed p) #f)
-           (else
-            (pipe-check-write-peer! (cpipe-wthread p) #f)
-            #f)))))))
-
-(define (piped-reader-skip! self n)
-  (let ((k (jolt-box-long n)))
-    (when (< k 0) (throw-jvm 'IllegalArgumentException "skip value is negative"))
-    (if (zero? k)
+(define (piped-reader-check! self)
+  (let ((p (char-pipe self)))
+    (jolt-with-mutex (jpipe-mu p) (pipe-check-readable! p #f))))
+(define (piped-reader-read-char self)
+  (let ((s (make-string 1)))
+    (if (fx=? 0 (pipe-read! (char-pipe self) s 0 1)) -1 (->num (char->integer (string-ref s 0))))))
+;; read(char[]) takes the array's length before anything else; read(char[],int,int)
+;; asks about the pipe first.
+(define (piped-reader-read-into self rest)
+  (when (and (null? (cdr rest)) (jolt-nil? (car rest))) (throw-null-array "cbuf"))
+  (unless (or (jolt-nil? (car rest)) (char-array-arg? (car rest)))
+    (no-method-throw "read" self (length rest)))
+  (piped-reader-check! self)
+  (let-values (((buf off len) (reader-read-buf-args rest)))
+    (if (fx=? len 0)
         (->num 0)
-        (let ((scratch (na-char-array 2048)))
-          (let loop ((done 0))
-            (if (>= done k)
-                (->num done)
-                (let ((want (min 2048 (- k done))))
-                  (let ((got (piped-reader-read-block! self scratch 0 want)))
-                    (if (< got 0)
-                        (->num done)
-                        (loop (+ done got)))))))))))
-
-(define (piped-reader-read-line! self)
-  (let loop ((acc '()) (any? #f))
-    (let ((c (piped-reader-read-unit-raw! self #t)))
-      (cond
-        ((eof-object? c) (if any? (list->string (reverse acc)) jolt-nil))
-        ((or (char=? c #\newline) (char=? c #\return)) (list->string (reverse acc)))
-        (else (loop (cons c acc) #t))))))
-
-(define (piped-reader-transfer-to! self out)
-  (when (jolt-nil? out) (throw-jvm 'NullPointerException "out"))
-  (let ((block (na-char-array 1024)))
-    (let loop ((total 0))
-      (let ((n (piped-reader-read-block! self block 0 1024)))
-        (if (< n 0)
-            (->num total)
-            (begin
-              (record-method-dispatch out "write"
-                                      (list->cseq (list block (->num 0) (->num n))))
-              (loop (+ total n))))))))
-
-(define (piped-reader-close! self)
-  (let* ((p (piped-reader-pipe self)))
-    (jolt-with-mutex (cpipe-mu p)
-      (cpipe-rclosed-set! p #t)
-      (cpipe-rthread-set! p #f)
-      (jolt-cv-wake! (cpipe-cv p))))
-  jolt-nil)
-
-(define (piped-reader-connect! r w)
-  (when (jolt-nil? w) (throw-jvm 'NullPointerException jolt-nil))
-  (unless (piped-writer? w)
-    (throw-jvm 'IllegalArgumentException "PipedReader connects to a PipedWriter"))
-  (piped-writer-connect! w r))
-
+        (let* ((v (jolt-array-vec buf))
+               (direct? (string? v))
+               (to (if direct? v (make-string len)))
+               (at (if direct? off 0))
+               (n (pipe-read! (char-pipe self) to at len)))
+          (unless direct?
+            (do ((i 0 (fx+ i 1))) ((fx=? i n)) (ja-set! buf (fx+ off i) (string-ref to i))))
+          (if (fx=? n 0) -1 (->num n))))))
 (define (piped-reader-drain self)
-  (let ((out (open-output-string))
-        (scratch (na-char-array 4096)))
+  (let ((out (open-output-string)) (s (make-string 4096)))
     (let loop ()
-      (let ((n (piped-reader-read-block! self scratch 0 4096)))
-        (if (< n 0)
+      (let ((n (pipe-read! (char-pipe self) s 0 4096)))
+        (if (fx=? n 0)
             (get-output-string out)
-            (begin
-              (put-string out (jolt-array-vec scratch) 0 n)
-              (loop)))))))
-
+            (begin (put-string out s 0 n) (loop)))))))
+;; skip, transferTo, mark, reset and markSupported are java.io.Reader's own, and
+;; append java.io.Writer's.
+(define (inherited-members class names)
+  (let ((h (hashtable-ref abstract-methods-tbl class #f)))
+    (map (lambda (n) (cons n (hashtable-ref h n #f))) names)))
+;; java.io.Reader.transferTo is every Reader's
+(for-each (lambda (tag) (register-host-methods! tag (inherited-members "java.io.Reader" '("transferTo"))))
+          '("char-reader" "string-reader" "reader-adapter" "pushback-reader"
+            "line-numbering-pushback-reader"))
 (register-host-methods! "piped-reader"
-  (list
-   (cons "read"
-         (with-charbuffer-read
-          (lambda (self . rest)
-            (if (null? rest)
-                (let ((c (piped-reader-read-unit! self)))
-                  (if (eof-object? c) -1 (->num (char->integer c))))
-                (piped-reader-read-into! self rest)))))
-   (cons "readLine" (lambda (self) (piped-reader-read-line! self)))
-   (cons "lines" (lambda (self)
-                   (let loop ((acc '()))
-                     (let ((l (piped-reader-read-line! self)))
-                       (if (jolt-nil? l)
-                           (make-stream 'ref (list->cseq (reverse acc)))
-                           (loop (cons l acc)))))))
-   (cons "ready" (lambda (self) (piped-reader-ready? self)))
-   (cons "skip" (lambda (self n) (piped-reader-skip! self n)))
-   (cons "markSupported" (lambda (self) #f))
-   (cons "mark" (lambda (self . rest) (io-throw "mark() not supported")))
-   (cons "reset" (lambda (self) (io-throw "reset() not supported")))
-   (cons "transferTo" (lambda (self out) (piped-reader-transfer-to! self out)))
-   (cons "close" (lambda (self) (piped-reader-close! self)))
-   (cons "connect" (lambda (self w) (piped-reader-connect! self w)))
-   (cons "toString" host-object-tostring)))
+  (append
+   (inherited-members "java.io.Reader" '("skip" "transferTo" "mark" "reset" "markSupported"))
+   (list
+    (cons "read" (with-charbuffer-read
+                  (lambda (self . rest)
+                    (if (null? rest)
+                        (piped-reader-read-char self)
+                        (piped-reader-read-into self rest)))))
+    (cons "ready" (lambda (self)
+                    (piped-reader-check! self)
+                    (fx>? (pipe-available (char-pipe self)) 0)))
+    (cons "close" (lambda (self) (pipe-close-read! (char-pipe self)) jolt-nil))
+    (cons "connect" (lambda (self w) (pipe-in-connect! char-pipe-pair self w)))
+    (cons "toString" host-object-tostring))))
 
-(define (piped-writer-require-sink! w)
-  (or (jolt-with-mutex (piped-writer-mu w) (piped-writer-sink w))
-      (io-throw "Pipe not connected")))
-
-(define (piped-writer-check-open! w sink)
-  (let ((p (piped-reader-pipe sink))
-        (me (current-thread-handle)))
-    (jolt-with-mutex (piped-writer-mu w)
-      (jolt-with-mutex (cpipe-mu p)
-        (cond
-          ((not (cpipe-connected p)) (io-throw "Pipe not connected"))
-          ((or (piped-writer-closed? w) (cpipe-wclosed p) (cpipe-rclosed p))
-           (io-throw "Pipe closed"))
-          (else
-           (pipe-check-read-peer! (cpipe-rthread p) #f)
-           (cpipe-wthread-set! p me)))))))
-
-(define (piped-writer-connect! w r)
-  (when (jolt-nil? r) (throw-jvm 'NullPointerException jolt-nil))
-  (unless (piped-reader? r)
-    (throw-jvm 'IllegalArgumentException "PipedWriter connects to a PipedReader"))
-  (let ((wst (jhost-state w)) (p (piped-reader-pipe r)))
-    (jolt-with-mutex (piped-writer-mu w)
-      (jolt-with-mutex (cpipe-mu p)
-        (when (or (vector-ref wst 0) (cpipe-connected p))
-          (io-throw "Already connected"))
-        (when (or (cpipe-rclosed p) (vector-ref wst 1))
-          (io-throw "Pipe closed"))
-        (cpipe-connected-set! p #t)
-        (cpipe-head-set! p 0)
-        (cpipe-tail-set! p 0)
-        (cpipe-count-set! p 0)
-        (cpipe-rthread-set! p #f)
-        (cpipe-wthread-set! p #f)
-        (vector-set! wst 0 r)))
-    jolt-nil))
-
-;; Emit non-empty string S into SINK's ring buffer, blocking while full.
-(define (piped-writer-emit-raw! sink s)
-  (let ((n (string-length s)))
-    (when (fx>? n 0)
-      (let ((p (piped-reader-pipe sink))
-            (me (current-thread-handle)))
-        (let loop ((i 0))
-          (when (fx<? i n)
-            (let* ((waited? #f)
-                   (k
-                    (jolt-cv-wait-io-interruptibly (cpipe-mu p) (cpipe-cv p)
-                      (lambda () (cpipe-rthread p))
-                      jthread-handle-alive?
-                      (lambda (_)
-                        (cond
-                          ((not (cpipe-connected p)) (io-throw "Pipe not connected"))
-                          ((or (cpipe-wclosed p) (cpipe-rclosed p))
-                           (io-throw "Pipe closed"))
-                          (else
-                           (pipe-check-read-peer! (cpipe-rthread p) waited?)
-                           (cpipe-wthread-set! p me)
-                           (if (fx=? (cpipe-count p) (cpipe-size p))
-                               (begin (set! waited? #t) jolt-cv-again)
-                               (let* ((space (fx- (cpipe-size p) (cpipe-count p)))
-                                      (k (fxmin space (fx- n i)))
-                                      (size (cpipe-size p))
-                                      (tail (cpipe-tail p))
-                                      (buf (cpipe-buf p))
-                                      (first (fxmin k (fx- size tail))))
-                                 (sa-string-copy-range! buf tail s i (fx+ i first))
-                                 (when (fx<? first k)
-                                   (sa-string-copy-range! buf 0 s (fx+ i first) (fx+ i k)))
-                                 (cpipe-tail-set! p (fxmodulo (fx+ tail k) size))
-                                 (cpipe-count-set! p (fx+ (cpipe-count p) k))
-                                 (jolt-cv-wake! (cpipe-cv p))
-                                 k))))))))
-              (loop (fx+ i k))))))))
+;; A half refused by the pipe must not be left waiting for its partner, so the pipe
+;; is asked before sink-text takes one.
+(define (piped-writer-write! self x . rest)
+  (let ((p (char-pipe self)))
+    ;; write(char[],int,int) asks about the pipe before the range
+    (when (char-array-arg? x)
+      (pipe-check-connected! p)
+      (when (and (pair? rest) (pair? (cdr rest)))
+        (check-from-index-size (jolt-box-int (car rest)) (jolt-box-int (cadr rest)) (ja-len x) #f)))
+    (let ((piece (writer-piece-range self x rest)))
+      (when (jsurr? piece)
+        (jolt-with-mutex (jpipe-mu p) (pipe-check-writable! p #f)))
+      (let ((s (sink-text self piece)))
+        (pipe-write! p s 0 (string-length s)))))
   jolt-nil)
-
-;; Write PIECE (string or jsurr) into W. A zero-length string still checks that
-;; W is connected, as the JDK's write(char[],0,0) does, without touching closed
-;; flags or surrogate pairing state. Any non-empty piece or surrogate unit checks
-;; connected and open BEFORE mutating sink-pending so a failed write on a closed
-;; or unconnected pipe neither succeeds silently nor leaks a pending half.
-(define (piped-writer-write-piece! w piece)
-  (let ((sink (piped-writer-require-sink! w)))
-    (unless (and (string? piece) (fx=? (string-length piece) 0))
-      (piped-writer-check-open! w sink)
-      (let ((s (sink-text w piece)))
-        (when (fx>? (string-length s) 0)
-          (piped-writer-emit-raw! sink s)))))
-  jolt-nil)
-
-(define (piped-writer-write-args! self x rest)
-  (cond
-    ((null? rest)
-     (let ((piece
-            (cond
-              ((number? x) (unit-piece (jolt-box-int x)))
-              ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
-              ((char-array-arg? x) (char-array->string x))
-              ((string? x) x)
-              ((char? x) (string x))
-              ((jsurr? x) x)
-              (else (writer-piece-range self x rest)))))
-       (piped-writer-write-piece! self piece)))
-    (else
-     (let ((off (jolt-box-int (car rest)))
-           (len (jolt-box-int (cadr rest))))
-       (cond
-         ((char-array-arg? x)
-          ;; PipedWriter.write(char[],off,len) checks sink == null before the range,
-          ;; and the range reports Objects.checkFromIndexSize's message
-          (piped-writer-require-sink! self)
-          (check-from-index-size off len (ja-len x) #f)
-          (let ((piece (char-array-chunk x off len 'IndexOutOfBoundsException)))
-            (piped-writer-write-piece! self piece)))
-         ((byte-array-arg? x)
-          (piped-writer-write-piece! self (writer-piece-range self x rest)))
-         ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
-         (else
-          (let ((s (cond
-                     ((string? x) x)
-                     ((number? x) (java-string-of (unit-piece (jolt-box-int x))))
-                     ((char? x) (string x))
-                     ((jsurr? x) (java-string-of x))
-                     (else (render-piece x)))))
-            ;; Writer.write(String,off,len): String.getChars validates the range
-            ;; before the pipe is touched
-            (jvm-range-check 'StringIndexOutOfBoundsException
-                             (string-length s) off (+ off len))
-            (piped-writer-write-piece! self (substring s off (+ off len))))))))))
-
-(define (piped-writer-flush! self)
-  (jolt-with-mutex (piped-writer-mu self)
-    (let ((sink (piped-writer-sink self)))
-      (when sink
-        (let ((p (piped-reader-pipe sink)))
-          (jolt-with-mutex (cpipe-mu p)
-            (when (or (cpipe-rclosed p) (piped-writer-closed? self))
-              (io-throw "Pipe closed"))
-            (jolt-cv-wake! (cpipe-cv p)))))))
-  jolt-nil)
-
-(define (piped-writer-close! self)
-  (let* ((st (jhost-state self))
-         (flush-sink
-          (jolt-with-mutex (piped-writer-mu self)
-            (if (vector-ref st 1)
-                #f
-                (let ((sink (vector-ref st 0)))
-                  (vector-set! st 1 #t)
-                  (cond
-                    ((not sink) #f)
-                    ((fx=? sink-pending-live 0)
-                     (let ((p (piped-reader-pipe sink)))
-                       (jolt-with-mutex (cpipe-mu p)
-                         (cpipe-wclosed-set! p #t)
-                         (cpipe-wthread-set! p #f)
-                         (jolt-cv-wake! (cpipe-cv p))))
-                     #f)
-                    (else sink)))))))
-    (when flush-sink
-      ;; flush a pending surrogate half as U+FFFD outside writer-mu so a full
-      ;; pipe can wait/park without holding writer-mu
-      (guard (_ (#t #f))
-        (let ((tail (sink-text self "")))
-          (when (fx>? (string-length tail) 0)
-            (piped-writer-emit-raw! flush-sink tail))))
-      (let ((p (piped-reader-pipe flush-sink)))
-        (jolt-with-mutex (cpipe-mu p)
-          (cpipe-wclosed-set! p #t)
-          (cpipe-wthread-set! p #f)
-          (jolt-cv-wake! (cpipe-cv p))))))
-  jolt-nil)
-
 (register-host-methods! "piped-writer"
-  (list
-   (cons "write" (lambda (self x . rest)
-                   (piped-writer-write-args! self x rest)
-                   jolt-nil))
-   (cons "append" (lambda (self x . rest)
-                    (piped-writer-write-piece! self (append-text x rest))
-                    self))
-   (cons "flush" (lambda (self) (piped-writer-flush! self)))
-   (cons "close" (lambda (self) (piped-writer-close! self)))
-   (cons "connect" (lambda (self r) (piped-writer-connect! self r)))
-   (cons "toString" host-object-tostring)))
-
-(define (make-piped-reader-sized size)
-  (let ((sz (jolt-box-int size)))
-    (when (<= sz 0) (throw-jvm 'IllegalArgumentException "Pipe size <= 0"))
-    (make-jhost "piped-reader" (vector (new-cpipe sz) #f))))
-
-(define make-piped-reader
-  (case-lambda
-    (() (make-piped-reader-sized 1024))
-    ((a)
-     (if (number? a)
-         (make-piped-reader-sized a)
-         (let ((r (make-piped-reader-sized 1024)))
-           (piped-reader-connect! r a)
-           r)))
-    ((src size)
-     (let ((r (make-piped-reader-sized size)))
-       (piped-reader-connect! r src)
-       r))))
-
-(define make-piped-writer
-  (case-lambda
-    (() (make-jhost "piped-writer" (vector #f #f (make-mutex))))
-    ((snk)
-     (let ((w (make-jhost "piped-writer" (vector #f #f (make-mutex)))))
-       (piped-writer-connect! w snk)
-       w))))
-
-(register-class-ctor! "PipedReader" make-piped-reader)
-(register-class-ctor! "java.io.PipedReader" make-piped-reader)
-(register-class-ctor! "PipedWriter" make-piped-writer)
-(register-class-ctor! "java.io.PipedWriter" make-piped-writer)
+  (append
+   (inherited-members "java.io.Writer" '("append"))
+   (list
+    (cons "write" piped-writer-write!)
+    ;; nothing is held back, so there is nothing to flush
+    (cons "flush" (lambda (self)
+                    (let ((p (char-pipe self)))
+                      (when (and (jpipe-connected? p) (or (jpipe-rclosed? p) (jpipe-wclosed? p)))
+                        (io-throw "Pipe closed")))
+                    jolt-nil))
+    (cons "close" (lambda (self) (pipe-close-write! (char-pipe self) (sink-text self "")) jolt-nil))
+    (cons "connect" (lambda (self r) (pipe-out-connect! char-pipe-pair self r)))
+    (cons "toString" host-object-tostring))))

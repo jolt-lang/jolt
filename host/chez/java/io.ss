@@ -4057,10 +4057,6 @@
                       daemon priority
                       (if (eqv? tid jolt-boot-thread-id) 1 (next-java-thread-id!))
                       #f #f #f #f)))
-;; alive = started and not yet completed (shared by concurrency.ss Thread.isAlive/join
-;; and io-streams.ss pipe dead-end detection).
-(define (jthread-alive? st) (and (vector-ref st 5) (not (vector-ref st 1))))
-(define (jthread-handle-alive? h) (jthread-alive? (jhost-state h)))
 ;; A fiber's Thread object: a JVM virtual thread's surface. Its flag is the fiber's
 ;; own box, it is a daemon, its name is the empty string a virtual thread gets when
 ;; none is given, and it has no runtime thread id (slot 7 #f), since the OS thread
@@ -4085,8 +4081,7 @@
       (lambda (_err)
         (jolt-with-mutex (vector-ref st 2)
           (vector-set! st 1 #t)
-          (jolt-cv-wake! (vector-ref st 3)))
-        (jolt-thread-death-wake! obj)))))
+          (jolt-cv-wake! (vector-ref st 3)))))))
 ;; The fiber's object, made once. Only the fiber's own code and whoever it hands
 ;; the object to can ask, and the fiber runs on one thread at a time, so the
 ;; field needs no lock when the fiber asks for itself.
@@ -4122,10 +4117,6 @@
         n
         (throw-jvm 'IllegalArgumentException jolt-nil))))
 ;; A handle's thread is alive while it runs: it is the caller, the boot thread
-;; (whose end is the process's), or a thread jolt started that has not finished.
-(define (thread-handle-alive? id)
-  (or (eqv? id (get-thread-id)) (eqv? id jolt-boot-thread-id) (jolt-started-thread? id)))
-;; A running thread is alive while it runs: it is the caller, the boot thread
 ;; (whose end is the process's), or a thread jolt started that has not finished.
 (define (thread-handle-alive? id)
   (or (eqv? id (get-thread-id)) (eqv? id jolt-boot-thread-id) (jolt-started-thread? id)))
@@ -4200,8 +4191,7 @@
       (when obj
         (let ((st (jhost-state obj)))
           (jolt-with-mutex (vector-ref st 2)
-            (jthread-finish! st id))
-          (jolt-thread-death-wake! obj)))
+            (jthread-finish! st id))))
       (jolt-with-mutex thread-handles-mutex
         (hashtable-delete! thread-names-by-id id)
         (hashtable-delete! thread-priorities-by-id id)))))
