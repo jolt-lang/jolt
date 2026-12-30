@@ -527,6 +527,10 @@ printf '{jx/up jx.rdrs/up}\n' > "$jx/src/data_readers.jolt"
 printf '(ns jx.rd (:require [jx.rdrs]))\n(defn -main [& _] (println #jx/up "shout"))\n' > "$jx/src/jx/rd.clj"
 jx_check "data_readers.jolt registers a tag" "SHOUT" \
          "$(JOLT_PWD="$jx" $jolt run -m jx.rd 2>&1 | tail -1)"
+# a data_readers file with every entry commented out
+printf '{\n ;jx/up jx.rdrs/up\n}\n' > "$jx/src/data_readers.jolt"
+jx_check "an empty data_readers map loads" "loaded 7" \
+         "$(JOLT_PWD="$jx" $jolt run -m jx.ld 2>&1 | tail -1)"
 # A RELATIVE file: URL resolves against the project directory, like the JVM
 # resolving one against user.dir. Only visible with JOLT_PWD set: the launcher
 # cd's to the jolt root, so a bare relative path here used to read from THERE and
