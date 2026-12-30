@@ -1656,6 +1656,12 @@
    :check :prose
    :why "needs a thread blocked in a channel op with an interrupt landing mid-wait"
    :note "Pinned by the \"interrupt / blocking channels\" rows in test/chez/unit.edn. The mechanism is ac-intr-wait! in host/chez/java/async.ss. The parking ops (<!, >!, alts!) are not interruptible on either runtime; on jolt's default :thread go backend a go body IS its thread, so an interrupt of that thread leaves the flag set where the go body reads it afterwards (the JVM resumes a parked go on a pool thread with its own flag)."}
+  {:category :host-model
+   :behavior "(set! *e nil), or *1, *2 or *3, in a script, -e or a -main"
+   :jvm "allowed: clojure.main binds the four around every entry"
+   :jolt "\"Can't change/establish root binding of: *e with set\""
+   :check :prose :why "the check runner evaluates inside a REPL-like binding of its own, where both hosts allow it"
+   :note "jolt's REPL binds them. Elsewhere they stay in the roots, where jolt.nrepl keeps an editor session's history."}
   ;; Pipes (host/chez/java/io-streams.ss). The character pair is bounded, as the
   ;; JVM's is; the byte pair is not.
   {:category :concurrency-model

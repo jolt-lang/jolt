@@ -366,6 +366,8 @@
 (define (cells-now cells) (map (lambda (c) (cons c (var-cell-deref c))) cells))
 ;; clojure.main's with-bindings, which wraps every entry (a script, -e, -m, -X, a
 ;; built binary's -main): the vars a program may set! without binding them itself.
+;; Not *1, *2, *3 and *e, which it binds too: jolt.nrepl keeps those in the roots,
+;; for a server started from any of these entries, and a binding would hide them.
 (define (jolt-with-entry-vars thunk)
   (dyn-with-frame
     (cells-now
@@ -373,8 +375,7 @@
         ;; the printer's first: each print reads them
         (append '("*print-length*" "*print-level*" "*print-meta*" "*print-namespace-maps*")
                 jolt-nsload-names
-                '("*math-context*" "*default-data-reader-fn*" "*compile-path*"
-                  "*1" "*2" "*3" "*e"))))
+                '("*math-context*" "*default-data-reader-fn*" "*compile-path*"))))
     thunk))
 (def-var! "jolt.host" "with-entry-vars"
   (lambda (f) (jolt-with-entry-vars (lambda () (jolt-invoke f)))))

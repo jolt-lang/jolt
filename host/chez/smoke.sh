@@ -2948,11 +2948,11 @@ cat > "$entry_dir/entry.clj" <<'CLJ'
 (defmacro ok [v x] `(try (set! ~v ~x) true (catch IllegalStateException _# false)))
 (println (ok *print-length* 3) (ok *print-level* 9) (ok *print-meta* false) (ok *print-namespace-maps* true)
          (ok *math-context* nil) (ok *data-readers* {'e/t (fn [x] [:e x])}) (ok *default-data-reader-fn* nil)
-         (ok *compile-path* "classes") (ok *1 1) (ok *e nil) (ok *flush-on-newline* true) (ok *read-eval* true)
+         (ok *compile-path* "classes") (ok *flush-on-newline* true) (ok *read-eval* true)
          (range 9))
 (println #e/t 5)
 CLJ
-entry_want="$(printf 'true true true true true true true true true true false true (0 1 2 ...)\n[:e 5]')"
+entry_want="$(printf 'true true true true true true true true false true (0 1 2 ...)\n[:e 5]')"
 for how in file stdin; do
   if [ "$how" = file ]; then got="$($jolt run "$entry_dir/entry.clj" 2>&1)"; else got="$($jolt - < "$entry_dir/entry.clj" 2>&1)"; fi
   if [ "$got" = "$entry_want" ]; then pass=$((pass + 1)); else
@@ -3003,7 +3003,7 @@ check "(mapv (fn [k] (binding [*data-readers* {'my/tag (fn [x] [k x])}] (load-fi
 mkdir -p "$inh_dir/src/rtag"; printf '(ns rtag.core)\n(def v #my/tag 5)\n' > "$inh_dir/src/rtag/core.clj"
 printf '{:paths ["src"]}\n' > "$inh_dir/deps.edn"
 for k in :a :b; do
-  printf "(alter-var-root #'*data-readers* assoc 'my/tag (fn [x] [%s x]))\n(require 'rtag.core)\n(println @(resolve 'rtag.core/v))\n" "$k" > "$inh_dir/m.clj"
+  printf "(set! *data-readers* (assoc *data-readers* 'my/tag (fn [x] [%s x])))\n(require 'rtag.core)\n(println @(resolve 'rtag.core/v))\n" "$k" > "$inh_dir/m.clj"
   got="$(cd "$inh_dir" && JOLT_PWD="$inh_dir" "$nr_jolt" run m.clj 2>&1)"
   if [ "$got" != "[$k 5]" ]; then echo "  FAIL: require under a program's *data-readers* — want \`[$k 5]\`, got \`$got\`"; fails=$((fails+1)); fi
 done

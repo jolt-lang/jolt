@@ -466,7 +466,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `*print-length*`, `*print-level*`, `*print-meta*`, `*data-readers*` and the other vars
   `clojure.main` binds can be `set!` in a script, `-e`, a `-main` or a task, and in a
   built binary's `-main`. It was "Can't change/establish root binding". A loaded file's
-  `set!` of `*data-readers*` or `*read-eval*` ends with the file.
+  `set!` of `*data-readers*` or `*read-eval*` ends with the file, and `alter-var-root` of
+  one of these vars no longer reaches the code running under its binding.
 - `*data-readers*` can replace `#inst` and `#uuid`, and `load-string`, `load-file`,
   `require` and a build use what a program bound or altered it to. They knew only the
   readers of a `data_readers` file.

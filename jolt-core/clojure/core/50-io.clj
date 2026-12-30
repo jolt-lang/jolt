@@ -148,14 +148,14 @@
 ;; read+string's text: what the read took, as the reference's reader hands it over
 (defn- read-text [s from to] (__jtrim (__fold-line-endings (subs s from to))))
 
-(defn- string-read+string [s pos line-start closed numbering ahead eof-error? eof-value]
+;; at-eof answers for a read that found no form, given the text it passed over
+(defn- string-read+string [s pos line-start closed numbering ahead at-eof]
   (let [pr (string-parse s pos line-start closed numbering ahead)
         p (nth pr 0)
         r (nth pr 1)]
-    (cond
-      r          [(nth r 0) (read-text s p (nth r 1))]
-      eof-error? (__read-eof s numbering)
-      :else      [eof-value (read-text s p (count s))])))
+    (if r
+      [(nth r 0) (read-text s p (nth r 1))]
+      (at-eof (read-text s p (count s))))))
 
 (defn- string-read-char [s pos closed ahead fold?]
   (reader-open! closed)
@@ -183,7 +183,8 @@
       (-read-line [_] (string-read-line s pos line-start closed ahead))
       (-read-form [_] (string-read-form s pos line-start closed numbering ahead))
       (-read+string [_ eof-error? eof-value]
-        (string-read+string s pos line-start closed numbering ahead eof-error? eof-value))
+        (string-read+string s pos line-start closed numbering ahead
+                            (fn [text] (if eof-error? (__read-eof s numbering) [eof-value text]))))
       (-read-eof [_] (__read-eof s numbering))
       (-read-char [_]
         (let [c (string-read-char s pos closed ahead true)]
