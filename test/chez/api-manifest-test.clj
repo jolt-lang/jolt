@@ -206,8 +206,6 @@
 (def unanswered
   {"java.io.BufferedInputStream"
    [["skipNBytes" 1]]
-   "java.io.BufferedReader"
-   [["transferTo" 1]]
    "java.io.ByteArrayInputStream"
    [["skipNBytes" 1]]
    "java.io.DataInputStream"
@@ -218,18 +216,14 @@
    [["getFD" 0] ["skipNBytes" 1]]
    "java.io.FileOutputStream"
    [["getFD" 0]]
-   "java.io.FileReader"
-   [["transferTo" 1]]
-   "java.io.InputStreamReader"
-   [["transferTo" 1]]
    "java.io.PrintStream"
    [["charset" 0] ["writeBytes" 1]]
    "java.io.PushbackInputStream"
    [["skipNBytes" 1]]
    "java.io.PushbackReader"
-   [["mark" 1] ["markSupported" 0] ["reset" 0] ["transferTo" 1]]
+   [["mark" 1] ["markSupported" 0] ["reset" 0]]
    "java.io.StringReader"
-   [["markSupported" 0] ["transferTo" 1]]
+   [["markSupported" 0]]
    "java.lang.Boolean"
    [["booleanValue" 0] ["compareTo" 1] ["describeConstable" 0]]
    "java.lang.Byte"
