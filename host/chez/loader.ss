@@ -313,8 +313,9 @@
     (let-values (((m j) (rdr-read-form src 0 (string-length src))))
     (when (and (not (rdr-eof? m)) (pmap? m))
       (let* ((add (lambda (cur)
-                    (apply jolt-assoc (if (pmap? cur) cur empty-pmap)
-                           (pmap-fold m (lambda (k v a) (cons k (cons v a))) '()))))
+                    ;; a file of no entries adds none
+                    (pmap-fold m (lambda (k v a) (jolt-assoc3 a k v))
+                               (if (pmap? cur) cur empty-pmap))))
              (cell (var-cell-lookup "clojure.core" "*data-readers*"))
              (old (var-cell-root cell))
              (new (add old))
