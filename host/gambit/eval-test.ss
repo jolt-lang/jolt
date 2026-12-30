@@ -340,6 +340,7 @@
        "[[:a :b :c] \"{:a=1, :b=2, :c=3}\" \"{:a 1, :b 2, :c 3}\" :a :b [:a :b]]")
 (check "(let [m (java.util.TreeMap. >) d (.descendingMap m)] (.put m 1 :a) (.put d 3 :c) [(vec (keys m)) (vec (keys d)) (count m) (get m 3) (try (.put (.headMap m 2) 0 :x) (catch IllegalArgumentException e :iae))])"
        "[[3 1] [1 3] 2 :c :iae]")
+(check "[(vec (java.util.TreeSet. [3 1 2])) (vec (java.util.TreeSet. (java.util.TreeSet. #{2 1})))]" "[[1 2 3] [1 2]]")
 (check "(let [s (java.util.TreeSet. (java.util.Comparator/reverseOrder))] (.addAll s [1 3 2]) [(vec s) (.first s) (vec (.headSet s 2)) (= s #{1 2 3}) (str s)])"
        "[[3 2 1] 3 [3] true \"[3, 2, 1]\"]")
 (check "[(try (.put (java.util.TreeMap.) nil 1) (catch NullPointerException e :npe)) (try (let [m (java.util.TreeMap.)] (.put m :a 1) (.put m \"b\" 2)) (catch ClassCastException e :cce)) (= (java.util.TreeMap. {:a 1}) {:a 1}) (reduce-kv (fn [a k v] (conj a k v)) [] (java.util.TreeMap. {2 :b 1 :a}))]"

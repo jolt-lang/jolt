@@ -63,6 +63,14 @@
 (define (jutil-coll-kind x)
   (let ((k (jutil-any-kind x))) (and k (not (eq? k 'entry)) k)))
 (define (jutil-coll-elems x) ((vector-ref (jutil-tag-entry x) 1) x))
+;; Map.merge refuses a nil value and a nil function before it looks at the map
+(define (check-merge-args! v f)
+  (when (or (jolt-nil? v) (jolt-nil? f)) (throw-jvm 'NullPointerException jolt-nil)))
+;; is X a java.util.Collection, for a constructor that copies one
+(define (ctor-collection? x)
+  (or (pvec? x) (cseq? x) (jolt-lazyseq? x) (pset? x)
+      (let ((k (jutil-coll-kind x)))
+        (if k (not (eq? k 'map)) (jolt-truthy? (instance-check "java.util.Collection" x))))))
 ;; a shim the JVM compares by contents (everything but a bare Collection)
 (define (jutil-equiv-coll? x)
   (let ((k (jutil-coll-kind x))) (and k (not (eq? k 'coll)))))

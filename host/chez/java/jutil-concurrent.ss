@@ -482,8 +482,9 @@
                           (cond ((not (jolt-nil? nv)) (ht-put! self k nv) nv)
                                 ((not (eq? cur cd-absent)) (ht-remove! self k) jolt-nil)
                                 (else jolt-nil))))))
+    ;; a Hashtable's takes a nil value, which leaves an absent key absent
     (cons "merge" (lambda (self k v f)
-                    (jxc-npe-if-nil! v)
+                    (jxc-npe-if-nil! f)
                     (with-ht self
                       (let* ((cur (ht-ref self k))
                              (nv (if (eq? cur cd-absent) v (jolt-fi-call f "apply" cur v))))

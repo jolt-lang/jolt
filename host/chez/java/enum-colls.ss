@@ -264,6 +264,7 @@
                             (cond ((not (jolt-nil? v)) (emap-put! self k v) v)
                                   (else (emap-remove! self k) jolt-nil)))))
         (cons "merge" (lambda (self k v f)
+                        (check-merge-args! v f)
                         (let* ((old (emap-get self k))
                                (nv (if (jolt-nil? old) v (jolt-fi-call f "apply" old v))))
                           (if (jolt-nil? nv)

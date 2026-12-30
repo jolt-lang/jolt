@@ -223,6 +223,7 @@
                               (n (vector-set! n 1 v) (lh-touch! (c self) n) v)
                               (else (lh-insert! (c self) (owner self) k v #f) v)))))
     (cons "merge" (lambda (self k v f)
+                    (check-merge-args! v f)
                     (let ((n (lh-node (c self) k)))
                       (if (or (not n) (jolt-nil? (n-val n)))
                           (if n

@@ -554,6 +554,7 @@
                               ((v-contains? self k) (v-remove! self k) jolt-nil)
                               (else jolt-nil)))))
     (cons "merge" (lambda (self k val f)
+                    (check-merge-args! val f)
                     (let* ((old (v-get self k))
                            (nv (if (jolt-nil? old) val (v-apply-checked self f "apply" old val))))
                       (if (jolt-nil? nv)
