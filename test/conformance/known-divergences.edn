@@ -1636,6 +1636,46 @@
            :jvm ":waiting"
            :jolt "\"Pipe closed\""}
    :note "The read that starts after the close throws on both."}
+  {:category :string-model
+   :behavior "a PipedWriter over a pipe of N characters, given a supplementary character"
+   :jvm "it is two chars and takes two places"
+   :jolt "it is one character and takes one place"
+   :check {:expr "(let [w (java.io.PipedWriter.) r (java.io.PipedReader. w 2) p (promise)] (.start (doto (Thread. (fn [] (deliver p (try (.write w (str (String. (Character/toChars 0x1f600)) \"a\")) :written (catch java.io.IOException e :refused))))) (.setDaemon true))) (let [r2 (deref p 1500 :waiting)] (.close r) r2))"
+           :jvm ":waiting"
+           :jolt ":written"}
+   :note "The size bounds what is held, in jolt's characters. The text read is the same."}
+  ;; The same units at a Reader: what a program's own Reader puts in the array is
+  ;; joined into characters when it is buffered, and a high surrogate with no low one
+  ;; after it is no character.
+  {:category :string-model
+   :behavior "a BufferedReader over a Reader that answers half of a surrogate pair"
+   :jvm "reads the surrogate, 55357"
+   :jolt "reads the replacement character, 65533"
+   :check {:expr "(let [q (atom false)] (.read (java.io.BufferedReader. (proxy [java.io.Reader] [] (read ([b o l] (if (compare-and-set! q false true) (do (aset b o (char 0xd83d)) 1) -1))) (close [])))))"
+           :jvm "55357"
+           :jolt "65533"}
+   :note "A pair is read whole, split across the Reader's answers or not. Pinned by the \"io / Reader and Writer ends\" rows in test/chez/corpus.edn."}
+  ;; StringWriter.write(String) appends "null" for a nil and write(char[]) throws. The
+  ;; compiler does not type ^chars and the other array hints, so the call does not say
+  ;; which of the two a nil is, and jolt takes it for the char[].
+  {:category :type-hint-model
+   :behavior "(let [^String s nil] (.write a-StringWriter s))"
+   :jvm "writes null"
+   :jolt "throws NullPointerException"
+   :check {:expr "(let [w (java.io.StringWriter.) ^String s nil] (try (.write w s) (str w) (catch NullPointerException e :npe)))"
+           :jvm "\"null\""
+           :jolt ":npe"}
+   :note "Every other java.io Writer throws NullPointerException for a nil String on both."}
+  ;; *out* and *err* hold a port that takes bytes as well as text, so io/output-stream
+  ;; passes them through.
+  {:category :permissive
+   :behavior "(clojure.java.io/output-stream *out*)"
+   :jvm "throws IllegalArgumentException: Cannot open <…> as an OutputStream — *out* is a Writer"
+   :jolt "answers *out*, which writes the bytes it is given to standard output"
+   :check {:expr "(try (clojure.java.io/output-stream *out*) :opened (catch IllegalArgumentException e :refused))"
+           :jvm ":refused"
+           :jolt ":opened"}
+   :note "Every other Writer is refused, as on the JVM. System/out is the portable spelling."}
   ;; Object.wait / .notify / .notifyAll exist on every object now (jolt#1011) and are
   ;; interruptible like the rest of this family, with the monitor reacquired before
   ;; the throw. The corpus rows are "locking / wait-notify" in test/chez/corpus.edn
