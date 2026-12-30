@@ -58,6 +58,9 @@
   (lambda (self . args)
     (jutil-check-bulk-arg! name args)
     (throw-jvm 'UnsupportedOperationException jolt-nil)))
+;; a Collection's addAll, where a List has addAll(int, Collection) as well
+(define jutil-refuse-add-all
+  (let ((refuse (jutil-refusal "addAll"))) (lambda (self c) (refuse self c))))
 (define (jutil-elems->arg xs) (if (null? xs) jolt-empty-list (list->cseq xs)))
 ;; AbstractCollection.addAll on a view whose add refuses: false for no elements
 (define (jutil-view-add-all self c)

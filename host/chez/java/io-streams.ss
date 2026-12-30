@@ -1675,8 +1675,8 @@
 ;; append(char) is write(int)
 (define (writer-append! self x . rest)
   (record-method-dispatch self "write"
-    (jolt-list (if (and (char? x) (null? rest))
-                   (->num (char->integer x))
+    (jolt-list (if (and (null? rest) (or (char? x) (jsurr? x)))
+                   (->num (if (char? x) (char->integer x) (jsurr-unit x)))
                    (writer-append-text self x rest))))
   self)
 (register-abstract-methods! "java.io.Writer"

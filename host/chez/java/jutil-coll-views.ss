@@ -58,7 +58,7 @@
     (if identity? '()
         (list (cons "equals" (lambda (self o) (jx-call (sqv-view self) "equals" (list o))))
               (cons "hashCode" (lambda (self) (jx-call (sqv-view self) "hashCode" '())))))
-    (list (cons "add" (lambda (self x) (jx-uoe))) (cons "addAll" (jutil-refusal "addAll"))
+    (list (cons "add" (lambda (self x) (jx-uoe))) (cons "addAll" jutil-refuse-add-all)
           (cons "addFirst" (lambda (self x) (jx-uoe))) (cons "addLast" (lambda (self x) (jx-uoe)))
           (cons "reversed" (lambda (self) (jx-call (jx-call (sqv-map self) "reversed" '()) reversed-method '())))
           (cons "getFirst" (lambda (self) (let ((xs (jxc-elems (sqv-view self)))) (if (null? xs) (throw-jvm 'NoSuchElementException jolt-nil) (car xs)))))
@@ -545,7 +545,7 @@
 ;; more in it than the map; ValuesView's walks the view.
 (define (wv-bulk kind has? remove!)
   (define (walk self drop?) (cd-iter-remove! self drop?))
-  (list (cons "addAll" (jutil-refusal "addAll"))
+  (list (cons "addAll" jutil-refuse-add-all)
         (cons "containsAll"
               (lambda (self c)
                 (let ((m (hmv-map self)))

@@ -241,7 +241,7 @@
   (append
     (jxk-forwards '(("size" 0) ("isEmpty" 0) ("clear" 0)))
     (list (cons "add" (lambda (self x) (jx-uoe)))
-          (cons "addAll" (jutil-refusal "addAll"))
+          (cons "addAll" jutil-refuse-add-all)
           (cons "contains" (lambda (self x) (and (jxk-entry-arg? x) (jxk-fwd self "contains" x))))
           (cons "remove" (lambda (self x) (and (jxk-entry-arg? x) (jxk-fwd self "remove" x))))
           (cons "iterator" (lambda (self) (jxk-iter "jx-checked-entry-iter" (jxk-fwd self "iterator") (jxk-type self)))))))
