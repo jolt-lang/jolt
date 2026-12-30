@@ -99,15 +99,17 @@ stock `jolt build`.
 ## Reproduction
 
 ```sh
-# one-time: prepare Chez artifacts (~10 min total on an M-series Mac)
-git clone --recurse-submodules https://github.com/cisco/ChezScheme ~/dev/ChezScheme
+# one-time, from the root of the jolt checkout: prepare Chez artifacts
+# (~10 min total on an M-series Mac)
+git clone --branch v10.4.1 --recurse-submodules https://github.com/cisco/ChezScheme ~/dev/ChezScheme
+sh ci/apply-chez-patches.sh ~/dev/ChezScheme   # before the first configure
 cd ~/dev/ChezScheme
 ./configure -m=tarm64osx && make          # host compiler
 make bootquick XM=ta6osx                  # target boots + xpatch
 ./configure --cross --force -m=ta6osx CFLAGS="-arch x86_64" CC_FOR_BUILD=cc
 make                                      # target kernel
 
-# per app (~1 min)
+# per app (~1 min), from the jolt checkout again
 cd tools/cross-compile/hello
 ../../../bin/jolt build -m hello.core -o hello-host        # normal host build
 CHEZ_SRC=~/dev/ChezScheme ../cross-build-poc.sh hello-host.build hello-x86
@@ -115,11 +117,18 @@ file hello-x86                 # Mach-O 64-bit executable x86_64
 arch -x86_64 ./hello-x86       # runs under Rosetta; same output as ./hello-host
 ```
 
+Don't skip the patches. The `xpatch` writes the target's constants, and one built
+from stock 10.4.1 gets some negative bignums wrong without an error: `-862048943`
+on a 32-bit target, or `-1152921504606846977` on a 64-bit one, reads back as
+another number. A checkout that was built before it was patched has to be built
+again from `./configure`, and its pack made again.
+
 ## Trying it from a Linux host
 
 The same flow works with Linux machine types (`ta6le` = x86_64, `tarm64le` =
 aarch64) — **verified 2026-07-19 on Arch Linux** (packages:
-`aarch64-linux-gnu-gcc`, `qemu-user-static`):
+`aarch64-linux-gnu-gcc`, `qemu-user-static`). Clone and patch the checkout as
+above first:
 
 ```sh
 cd ~/dev/ChezScheme
@@ -147,7 +156,8 @@ The productized path keeps every target-owned decision in the pack and the
 target toolchain:
 
 1. **One Chez revision.** The host compiler, xpatch, target boots, and target
-   kernel must come from one Chez tree (jolt pins 10.4.1 in CI).
+   kernel must come from one Chez tree (jolt pins 10.4.1 in CI), patched with
+   `ci/apply-chez-patches.sh` before it is configured.
 2. **Spawn-path cross compile.** Both executable and library builds spawn a
    fresh host Chez, load the pack's xpatch, and run `compile-file` plus
    `make-boot-file` against the target boots. The self-contained in-process
@@ -170,7 +180,8 @@ family — buildable from any host, but verification needs Windows or Wine.
 
 The macOS arm64 host built a `ta6le` (x86_64 Linux) binary that ran
 natively on a physical Arch Linux machine — no emulation. `zig cc` supplies
-the Linux libc/sysroot; three extra wrinkles beyond the same-OS flow:
+the Linux libc/sysroot; three extra wrinkles beyond the same-OS flow, on the
+same patched checkout:
 
 ```sh
 cd ~/dev/ChezScheme
