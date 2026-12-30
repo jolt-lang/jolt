@@ -79,7 +79,7 @@
     (cond
       ((null? classes) (embedded-connection-stream self))
       ((exists (lambda (class) (and (jclass? class) (string=? (jclass-name class) "java.lang.String"))) classes)
-       (utf8->string (embedded-connection-bytes self)))
+       (utf8-bytes->string (embedded-connection-bytes self)))
       ((exists (lambda (class) (and (jclass? class) (string=? (jclass-name class) "java.io.InputStream"))) classes)
        (embedded-connection-stream self))
       (else (embedded-connection-stream self)))))

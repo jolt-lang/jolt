@@ -107,6 +107,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PersistentArrayMap/createWithCheck` 7 on a 40-key map.
 - `jolt script` reads a deftype's fields and calls protocol methods through the same
   site caches as `jolt run`. Parsers run 18 to 30% faster there.
+- `jolt.ffi/read-bytes` reads a short string 25 to 55% faster: 9 bytes take 75 ns
+  instead of 134. Its docstring now says that bytes which aren't valid UTF-8 come
+  back as U+FFFD, as they always have, where it promised latin1.
+- Checking that bytes are plain UTF-8, which `String.` and every reader do before
+  decoding, takes about a quarter of the time on ASCII.
 - Loading a namespace that is not in the AOT cache is faster: malli by 8%,
   instaparse by 2%. Code compiled as it loads takes one inlining pass rather than
   two, which made no difference to how fast it runs
@@ -128,6 +133,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `io/copy` and `Files/copy` with a stream that waits on a channel failed with "not
   permitted on closed port". Reading zip entries, starting processes with redirects and
   file attributes had the same fault.
+- **Text from C keeps a leading byte order mark.** `jolt.ffi/read-bytes`,
+  `ptr->string`, a `:string` result and a callback's `:string` argument dropped it.
+  They now decode as `(String. bytes)` does, which also gives the JVM's number of
+  U+FFFDs for invalid bytes. `slurp` and `io/reader` on a resource embedded in a
+  built binary, `%EF%BB%BF` in a `jar:` URL, `Files/readSymbolicLink`,
+  `getCanonicalPath` and the names a directory listing answers had the same fault, so a
+  listed file whose name starts with one could not be opened.
+- On a system without `posix_spawn`, a child process with inherited output could print
+  U+FFFD in place of a character that arrived in two reads.
+- **`jolt repl` has its line editor in a jolt built with `make`, and on Android.** The
+  Chez those builds use was configured without curses, so the REPL took its plain
+  reader at every terminal and arrow keys printed `^[[A`. On Linux this needs the
+  ncurses headers. The next `make` rebuilds that Chez, once.
 - An indexed `nth` in a loop, or on a vector destructured by position, compiled its
   inline vector read twice, the second time where it could never succeed. Code with
   many such reads compiles faster (`malli.impl.util/-every-pred`: about half the time).
@@ -136,6 +154,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RandomAccess` is refused through an unmodifiable or synchronized view too. An index
   past the int range is ArithmeticException for every `java.util.List` and a `Matcher`,
   and `(nth array-list i)` no longer copies the list to read one element.
+- A binary built by an installed `jolt` finds the shared libraries of `:jolt/native`
+  from any directory. A path in the project, or in a relative `:local/root`
+  dependency, was looked for in the directory the binary was started from.
 - A `lazy-seq` read again after its body threw sees the captured locals the JVM would.
   `(lazy-seq (list z (f y)))` whose `(f y)` threw kept `z` for the second read, and
   `(lazy-seq (list (f y) z))` had lost it, since v0.8.36. A `loop` used as a value and
@@ -226,6 +247,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a runtime method alone (`toInstant`, `toLocalDate`, `toChronoUnit`, `startInstant`,
   `totalCpuDuration`), and one that names the class in a namespace only
   `requiring-resolve` reaches.
+- A fiber reading a child process's pipe parks in a built binary, as under `jolt run`. It
+  held its carrier thread there unless the program used `jolt.socket`, so enough readers
+  at once stalled every other fiber. `jolt build` now carries `jolt.io-poller` in a
+  program that starts processes and runs fibers, `core.async` and virtual threads included.
 - `(read)` from standard input takes a form of several lines. One that a line of
   input ended inside of failed with `EOF while reading`.
 - Wrong arguments are refused as the JVM refuses them:

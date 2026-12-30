@@ -41,33 +41,41 @@
       (let [t (timed b f)]
         (recur (+ spent t) (min best t) (inc k))))))
 
-(defn- best-pair [f1 f2]
-  (f1) (f2)
-  (let [b1 (batch-size f1) b2 (batch-size f2)]
-    (reduce (fn [[x1 x2] i]
+(defn- best-each
+  "The per-call cost of each of FS."
+  [fs]
+  (run! #(%) fs)
+  (let [bs (mapv batch-size fs)]
+    (reduce (fn [best i]
               (System/gc)
-              (if (even? i)
-                (let [y1 (per-call-ns b1 f1) y2 (per-call-ns b2 f2)] [(min x1 y1) (min x2 y2)])
-                (let [y2 (per-call-ns b2 f2) y1 (per-call-ns b1 f1)] [(min x1 y1) (min x2 y2)])))
-            [Double/MAX_VALUE Double/MAX_VALUE]
+              (mapv min best
+                    (if (even? i)
+                      (mapv per-call-ns bs fs)
+                      (vec (rseq (mapv per-call-ns (rseq bs) (rseq fs)))))))
+            (mapv (constantly Double/MAX_VALUE) fs)
             (range 5))))
-
-(defn- report [label max-ratio [t1 t2] note]
-  (let [ratio (/ t2 (max 1.0 t1))]
-    (println (format "record-width %s: %.1fns (8 fields) vs %.1fns ratio %.2f (ceiling %.1f)%s"
-                     label t1 t2 ratio max-ratio note))
-    ratio))
 
 (def ^:private failed (atom []))
 
-;; a miss is measured once more before it counts
-(defn- judge [label max-ratio f1 f2]
-  (let [m (best-pair f1 f2)
-        ratio (if (<= (/ (second m) (max 1.0 (first m))) max-ratio)
-                (report label max-ratio m "")
-                (do (report label max-ratio m " — over the ceiling, measuring again")
-                    (report label max-ratio (best-pair f1 f2) "")))]
+;; SCORE makes [ratio what-was-measured] of the arms' costs; a miss is measured
+;; once more before it counts
+(defn- judge-by [label max-ratio fs score]
+  (let [measure #(score (best-each fs))
+        report (fn [[ratio text] note]
+                 (println (format "record-width %s: %s ratio %.2f (ceiling %.1f)%s"
+                                  label text ratio max-ratio note))
+                 ratio)
+        m (measure)
+        ratio (if (<= (first m) max-ratio)
+                (report m "")
+                (do (report m " — over the ceiling, measuring again")
+                    (report (measure) "")))]
     (when (> ratio max-ratio) (swap! failed conj label))))
+
+(defn- judge [label max-ratio f1 f2]
+  (judge-by label max-ratio [f1 f2]
+            (fn [[t1 t2]]
+              [(/ t2 (max 1.0 t1)) (format "%.1fns (8 fields) vs %.1fns" t1 t2)])))
 
 (def r8 (->R8 1 2 3 4 5 6 7 8))
 (def r16 (->R16 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))
@@ -97,9 +105,17 @@
   ;; the spill vector, so the ceiling sits between them; at 2.5 the spill passed.
   ;; assoc's is the higher: inline, it reads 1.91 to 2.07 on the Android runners
   (judge "assoc 24" 2.2 #(assoc r8 :a 0) #(assoc r24 :a 0))
-  ;; equality reads every field of both sides: a field read is a slot read at
-  ;; any width, so three times the fields is well under three times the cost
-  (judge "= 24" 2.0 #(= r8 r8b) #(= r24 r24b))
+  ;; equality reads every field of both sides, so its cost does grow with the
+  ;; width, and 24 against 8 says mostly how dear the call around the reads is:
+  ;; a CI runner where that is cheap read 2.2 with nothing wrong. What each more
+  ;; field costs is the claim: a slot read a side, under one field read by a call
+  ;; (0.25 to 0.4). The walk through entries it replaced cost 1.8.
+  (judge-by "= per field" 1.0 [#(= r8 r8b) #(= r24 r24b) #(.-x ^T24 t24)]
+            (fn [[t8 t24 field]]
+              (let [each (/ (- t24 t8) 16)]
+                [(/ each (max 1.0 field))
+                 (format "%.1fns a field past 8 (%.1fns at 8, %.1fns at 24) vs %.1fns a field read"
+                         each t8 t24 field)])))
   (judge "(:k r) 24" 1.5 #(:h r8) #(:x r24))
   (judge ".-f 24" 1.5 #(.-h ^T8 t8) #(.-x ^T24 t24))
   (if (seq @failed)

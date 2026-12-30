@@ -267,7 +267,7 @@
         (let-values (((out extract) (open-bytevector-output-port)))
           (let loop ((i 0))
             (cond ((fx>=? i n)
-                   (utf8->string (extract)))
+                   (utf8-bytes->string (extract)))
                   ((and (char=? (string-ref s i) #\%) (fx<=? (fx+ i 3) n)
                         (string->number (substring s (fx+ i 1) (fx+ i 3)) 16))
                    => (lambda (b) (put-u8 out b) (loop (fx+ i 3))))
@@ -785,7 +785,19 @@
 ;; that needs an order sorts. Chez's directory-list conses each name onto the
 ;; front as it reads, on both (c/io.c S_directory_list, S_find_files), so its
 ;; answer is that order reversed.
-(define (os-directory-list p) (reverse (directory-list p)))
+;; On POSIX the kernel's names are octets and directory-list decodes them with
+;; utf8->string, which drops a leading BOM: the name then opened no file. Asked
+;; for here they decode as every other octet string does. A directory that can't
+;; be read goes through directory-list for its error.
+(define c-directory-list
+  (and (not (eq? (sa-os-family) 'windows))
+       (jolt-foreign-proc-safe "(cs)directory_list" '(string) 'scheme-object)))
+(define (os-directory-list p)
+  (let ((names (and c-directory-list (c-directory-list p))))
+    (if (and names (not (string? names)))
+        (remp (lambda (s) (or (string=? s ".") (string=? s "..")))
+              (fold-left (lambda (acc bv) (cons (utf8-bytes->string bv) acc)) '() names))
+        (reverse (directory-list p)))))
 
 ;; directory children in the OS's order (the __list-dir seed primitive). The children keep
 ;; the FORM OF THE PARENT, like File.listFiles(), which builds each child as
@@ -1015,10 +1027,10 @@
 
 (define (jfile-cstr buf)                        ; buf up to the first NUL, as a string
   (let loop ((i 0))
-    (cond ((>= i (bytevector-length buf)) (utf8->string buf))
+    (cond ((>= i (bytevector-length buf)) (utf8-bytes->string buf))
           ((= 0 (bytevector-u8-ref buf i))
            (let ((bv (make-bytevector i)))
-             (do ((j 0 (+ j 1))) ((= j i) (utf8->string bv))
+             (do ((j 0 (+ j 1))) ((= j i) (utf8-bytes->string bv))
                (bytevector-u8-set! bv j (bytevector-u8-ref buf j)))))
           (else (loop (+ i 1))))))
 
@@ -3462,7 +3474,7 @@
        (jolt-close r)
        text))
     ((jfile? src) (slurp-path (jfile-fs src) (jfile-path src)))
-    ((embedded-res? src) (utf8->string (embedded-res-bytes src)))
+    ((embedded-res? src) (utf8-bytes->string (embedded-res-bytes src)))
     ((reader-jhost? src) (drain-reader src))
     ((reify-method-ref src "-read-line")
      (drain-ireader src))
@@ -3640,7 +3652,7 @@
     ((reader-jhost? x) x)
     ((jfile? x) (io-note-file-read! (jfile-fs x))
                 (host-new "StringReader" (read-file-string (jfile-fs x) (jfile-path x))))
-    ((embedded-res? x) (host-new "StringReader" (utf8->string (embedded-res-bytes x))))
+    ((embedded-res? x) (host-new "StringReader" (utf8-bytes->string (embedded-res-bytes x))))
     ((url-jhost? x) (host-new "StringReader" (url-content x)))
     ((uri-jhost? x) (apply jolt-io-reader (uri->url x) opts))
     ((string? x) (let ((p (project-relative x)))

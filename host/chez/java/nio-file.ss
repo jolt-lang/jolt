@@ -759,24 +759,6 @@
   (let ((port (open-file-output-port fp (file-options no-fail))))
     (put-bytevector port bv) (close-port port)))
 
-;; readAllLines: split content on line terminators, drop a single trailing empty.
-(define (nio-read-lines fp . shown)
-  (let* ((s (utf8->string (apply nio-read-bv fp shown)))
-         (n (string-length s)))
-    (let loop ((i 0) (start 0) (acc '()))
-      (cond
-        ((= i n)
-         (let ((segs (reverse (if (> i start) (cons (substring s start i) acc) acc))))
-           (make-pvec (list->vector
-                       (map (lambda (ln)
-                              (let ((k (string-length ln)))
-                                (if (and (> k 0) (char=? (string-ref ln (- k 1)) #\return))
-                                    (substring ln 0 (- k 1)) ln)))
-                            segs)))))
-        ((char=? (string-ref s i) #\newline)
-         (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
-        (else (loop (+ i 1) start acc))))))
-
 ;; Files.write's Iterable<CharSequence>: each line and the line separator ("\n"
 ;; on every platform, known-divergences.edn), built in one pass.
 (define (nio-lines-text data)
@@ -880,7 +862,6 @@
         (cons "delete"        (lambda (p) (nio-delete1 (nfp p) #f (nio-shown p)) jolt-nil))
         (cons "deleteIfExists"(lambda (p) (nio-delete1 (nfp p) #t (nio-shown p))))
         (cons "readAllBytes"  (lambda (p) (na-bv->bytearray (nio-read-bv (nfp p) (nio-shown p)))))
-        (cons "readAllLines"  (lambda (p . _) (nio-read-lines (nfp p) (nio-shown p))))
         (cons "newInputStream"(lambda (p . opts)
                                 (let ((fp (nfp p)))
                                   ;; a read stream refuses the two write options
@@ -1398,8 +1379,8 @@
        (let* ((buf (make-bytevector 4096 0)) (n (c-readlink fp buf 4096)))
          (and (> n 0)
               (let ((bv (make-bytevector n)))
-                (do ((i 0 (+ i 1))) ((= i n) (utf8->string bv))
-                  (bytevector-u8-set! bv i (bytevector-u8-ref buf i))))))))
+                (bytevector-copy! buf 0 bv 0 n)
+                (utf8-bytes->string bv))))))
 ;; A link that was not made raises, named the JDK's way (UnixException
 ;; .translateToIOException): EEXIST is FileAlreadyExists, ENOENT NoSuchFile,
 ;; EACCES AccessDenied, and any other errno a FileSystemException whose reason is
@@ -4151,7 +4132,7 @@
     (if (or (>= i (bytevector-length bv)) (= 0 (bytevector-u8-ref bv i)))
         (let ((out (make-bytevector (- i off))))
           (bytevector-copy! bv off out 0 (- i off))
-          (utf8->string out))
+          (utf8-bytes->string out))
         (loop (+ i 1)))))
 ;; Linux: the /proc/self/mounts row whose mount point is the longest prefix of
 ;; the real path; its device and type are the store's name and type.
@@ -4424,7 +4405,7 @@
   (let loop ((i 0) (start 0) (acc '()))
     (cond ((>= i n) (reverse acc))
           ((= 0 (bytevector-u8-ref buf i))
-           (let ((s (utf8->string (let ((b (make-bytevector (- i start))))
+           (let ((s (utf8-bytes->string (let ((b (make-bytevector (- i start))))
                                     (bytevector-copy! buf start b 0 (- i start)) b))))
              (loop (+ i 1) (+ i 1)
                    (if (and (> (string-length s) 5) (string=? (substring s 0 5) "user."))

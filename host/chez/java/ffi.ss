@@ -753,15 +753,17 @@
 ;; NULL is spelled. Naming the whole non-string set in one jolt-level error
 ;; also beats Chez's "invalid foreign-procedure argument #[...]" for the rest.
 ;;
-;; c->jolt needs no such check: its input comes from Chez, which hands back a
-;; string or #f and nothing else.
+;; c->jolt needs no such check: its input comes from Chez. The position is
+;; declared u8*, not `string`, so what arrives is the octets up to the NUL, or #f
+;; for NULL, and they decode as ptr->string's do. Chez's `string` decodes with
+;; utf8->string, which drops a leading BOM.
 (define (jolt-ffi-string->c x)
   (cond ((string? x) x)                 ; the common path, one test
         ((jolt-nil? x) #f)              ; nil IS NULL, in both directions
         (else (throw-jvm 'IllegalArgumentException
                          (string-append "jolt.ffi: :string got " (jolt-pr-str x)
                                         " — NULL is spelled nil")))))
-(define (jolt-ffi-c->string x) (if x x jolt-nil))
+(define (jolt-ffi-c->string x) (if x (utf8-bytes->string x) jolt-nil))
 
 ;; A foreign-fn's :string ARGUMENT travels as u8*. Chez's own `string` type copies
 ;; into a movable heap bytevector, and a C function that calls back into jolt
@@ -873,12 +875,17 @@
 ;; order of magnitude more than the same loop over a bytevector — so a 64K
 ;; socket read used to spend ~2ms in the copy alone.
 
-;; read n bytes at ptr as a string (UTF-8, falling back to latin1 for invalid
-;; sequences) — for a socket recv buffer and similar fixed-length reads.
-(define (ffi-read-bytes ptr n)
-  (let* ((n (jnum->exact n)) (p (jnum->exact ptr)) (bv (make-bytevector n)))
+;; The n octets at address p as text. utf8-bytes->string (natives-str.ss) is the
+;; decoder (String. bytes) runs on, so foreign text and a byte-array's agree: a
+;; leading BOM is U+FEFF, which Chez's own utf8->string drops, and what is not
+;; UTF-8 is U+FFFD. Neither decoder raises.
+(define (ffi-octets->string p n)
+  (let ((bv (make-bytevector n)))
     (sa-foreign-bytes-ref! p bv n)
-    (guard (e (#t (list->string (map integer->char (bytevector->u8-list bv))))) (utf8->string bv))))
+    (utf8-bytes->string bv)))
+;; read n bytes at ptr as a string — for a socket recv buffer and similar
+;; fixed-length reads.
+(define (ffi-read-bytes ptr n) (ffi-octets->string (jnum->exact ptr) (jnum->exact n)))
 ;; write a string's UTF-8 bytes into ptr (no NUL terminator); return the count.
 (define (ffi-write-bytes ptr s)
   (let* ((bv (string->utf8 (ffi-str-arg "write-bytes value" s))) (n (bytevector-length bv)) (p (jnum->exact ptr)))
@@ -1260,16 +1267,14 @@
 (define (ffi-ptr->string* ptr limit)
   (if (ffi-null? ptr) jolt-nil
       (let ((p (jnum->exact ptr)))
-        (let loop ((i 0) (acc '()))
+        (let loop ((i 0))
           (cond
             ((and limit (>= i limit))
              (jolt-throw (jolt-ex-info
                            "jolt.ffi/ptr->string: no NUL byte within the limit"
                            (jolt-hash-map (jolt-keyword "limit") limit))))
-            (else
-             (let ((b (sa-foreign-ref 'unsigned-8 p i)))
-               (if (= b 0) (utf8->string (u8-list->bytevector (reverse acc)))
-                   (loop (+ i 1) (cons b acc))))))))))
+            ((eqv? 0 (sa-foreign-ref 'unsigned-8 p i)) (ffi-octets->string p i))
+            (else (loop (+ i 1))))))))
 ;; Copy a jolt string's UTF-8 bytes into a freshly alloc'd NUL-terminated buffer;
 ;; the caller frees it. Returns the pointer.
 ;;

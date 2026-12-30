@@ -3082,7 +3082,7 @@
       "UTF-8"))
 ;; Direct UTF-8 decode of bv[off .. off+len) matching Java's UTF-8 decoder:
 ;; whole bytevectors and slices > 16 bytes go straight to utf8-bytes->string
-;; (4-byte-aligned %utf8-java-plain? + Chez's C utf8->string), avoiding both
+;; (%utf8-java-plain? + Chez's C utf8->string), avoiding both
 ;; the byte-at-a-time loop cost at optimize-level 2 and discarding/re-decoding
 ;; an ASCII prefix on non-ASCII buffers. Short proper slices (<= 16 bytes)
 ;; decode directly into out without allocating a temporary slice bytevector,
