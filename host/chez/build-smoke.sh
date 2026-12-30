@@ -1002,6 +1002,13 @@ rn_got="$(cd / && "$rn_root/app/rn-bin" 2>&1)"
 if [ "$rn_got" != "7 7 7" ]; then
   echo "  FAIL: want '7 7 7' from /"; echo "--- got ----"; echo "$rn_got"; exit 1
 fi
+# Moved to another place with its libraries, it finds them when started from there.
+mkdir "$rn_root/moved"
+mv "$rn_root/app" "$rn_root/dep" "$rn_root/moved/"
+rn_got="$(cd "$rn_root/moved/app" && ./rn-bin 2>&1)"
+if [ "$rn_got" != "7 7 7" ]; then
+  echo "  FAIL: want '7 7 7' from the moved directory"; echo "--- got ----"; echo "$rn_got"; exit 1
+fi
 rm -rf "$rn_root"
 
 # Portable embed: remove the build-time source tree and run from / — the
