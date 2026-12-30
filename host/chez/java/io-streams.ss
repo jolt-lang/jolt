@@ -130,7 +130,7 @@
          (_ (when (jolt-nil? buf) (raf-null-array!)))
          (off (if (pair? (cdr rest)) (jnum->exact (cadr rest)) 0))
          (len (if (pair? (cdr rest)) (jnum->exact (caddr rest)) (ja-len buf))))
-    (data-array-check! buf off len)
+    (check-from-index-size off len (ja-len buf) (in-stream-bare-range? self))
     (if (fx=? len 0)
         0
         (let* ((v (jolt-array-vec buf))
@@ -148,7 +148,7 @@
 ;; a piped stream's shared pipe (piped-cell, below), slot 4 a
 ;; PushbackInputStream's pushback state (in-stream-pushback, below). Slot 5 is
 ;; a zip stream's record (zip-in-streams.ss); slot 6, on a SequenceInputStream
-;; only, closes its streams (in-stream-sequence-close).
+;; only, answers for its streams (in-stream-sequence).
 
 ;; The port behind a stream, or the JVM's IOException when it has been closed.
 ;; Reading a closed Chez port raises a classless host error instead, which no
@@ -158,7 +158,7 @@
 ;; ByteArrayInputStream.close does nothing: the array reads on. A BufferedInputStream
 ;; over one works its port, so closing that leaves the port open and gives the
 ;; wrapper alone a closed one. A DataInputStream closes the stream it was made over
-;; and is as readable as that then is.
+;; and is as readable as that then is; what it refuses it refuses as that stream does.
 (define byte-array-port-name "java.io.ByteArrayInputStream")
 (define data-source-slot 12)
 (define (open-byte-array-port bv)
@@ -172,11 +172,19 @@
                   (vector-set! st 0 (vector-ref (jhost-state source) 0)))
           ((not (equal? (stream-class self) "java.io.ByteArrayInputStream"))
            (vector-set! st 0 closed-byte-port)))))
+(define (in-stream-origin-class self)
+  (let* ((st (jhost-state self))
+         (source (and (fx>? (vector-length st) data-source-slot) (vector-ref st data-source-slot))))
+    (if source (in-stream-origin-class source) (stream-class self))))
 (define (in-stream-live-port self)
   (let ((port (in-stream-port self)))
-    (if (port-closed? port)
-        (io-throw (if (equal? (stream-class self) "java.io.FileInputStream") "Stream Closed" "Stream closed"))
-        port)))
+    (when (port-closed? port)
+      (let ((cls (in-stream-origin-class self)))
+        (cond ((equal? cls "java.io.FileInputStream") (io-throw "Stream Closed"))
+              ((equal? cls "sun.nio.ch.ChannelInputStream")
+               (throw-jvm 'java.nio.channels.ClosedChannelException jolt-nil))
+              (else (io-throw "Stream closed")))))
+    port))
 
 ;; InputStream.available: how many bytes can be read without blocking. jolt
 ;; answered 0, which the JVM's contract permits ("an estimate") but which leaves
@@ -268,6 +276,12 @@
     (cond
       ;; a stream a procedure fills answers its class's own count
       ((in-stream-ops self) => (lambda (ops) ((vector-ref ops 1))))
+      ;; the stream a SequenceInputStream is on
+      ((in-stream-sequence self)
+       => (lambda (sequence)
+            (let ((current (sequence 'current)))
+              (+ (port-buffered port)
+                 (if current (jnum->exact (record-method-dispatch current "available" jolt-nil)) 0)))))
       ;; a buffered stream's unread bytes, then the wrapped stream's own count
       ((in-stream-replay self)
        => (lambda (replay) (replay 'available #f)))
@@ -381,80 +395,87 @@
 
 ;; read(byte[]) and read(byte[],int,int)'s array, refused as the JDK refuses a
 ;; nil one: InputStream.read(byte[]) and most read(byte[],int,int)s take its
-;; length first; FileInputStream's native read and PushbackInputStream's own
-;; null test throw with no message.
-(define (in-stream-native-null? self)
-  (or (in-stream-pushback self)
-      (equal? (stream-class self) "java.io.FileInputStream")
-      ;; a DataInputStream sharing such a stream's port hands the null on to it
-      (let ((st (jhost-state self)))
-        (and (fx>? (vector-length st) dis-native-null-slot)
-             (vector-ref st dis-native-null-slot)))))
+;; length first; FileInputStream's native read and the null tests of
+;; PushbackInputStream and SequenceInputStream throw with no message. An
+;; IndexOutOfBoundsException has none from FileInputStream and BufferedInputStream.
+(define (in-stream-null-array self)
+  (let ((cls (in-stream-origin-class self)))
+    (cond ((equal? cls "sun.nio.ch.ChannelInputStream") (throw-null-array "bs"))
+          ((or (equal? cls "java.io.FileInputStream") (equal? cls "java.io.PushbackInputStream")
+               (in-stream-sequence self))
+           (throw-jvm 'NullPointerException jolt-nil))
+          (else (throw-null-array "b")))))
+(define (in-stream-bare-range? self)
+  (and (member (in-stream-origin-class self) '("java.io.FileInputStream" "java.io.BufferedInputStream")) #t))
 (define (in-stream-read-buf self rest)
   (let ((buf (car rest)))
-    (when (jolt-nil? buf)
-      (if (and (pair? (cdr rest)) (in-stream-native-null? self))
-          (throw-jvm 'NullPointerException jolt-nil)
-          (raf-null-array!)))
-    (if (>= (length rest) 3)
-        (let ((off (jolt-box-int (cadr rest))) (len (jolt-box-int (caddr rest))) (n (ja-len buf)))
-          (unless (and (fixnum? off) (fixnum? len) (fx>=? off 0) (fx>=? len 0) (fx<=? (fx+ off len) n))
-            (check-from-index-size off len n (in-stream-bare-range? self)))
-          (values buf off len))
-        (values buf 0 (ja-len buf)))))
-;; FileInputStream's native read and BufferedInputStream's own test give their
-;; IndexOutOfBoundsException no message.
-(define (in-stream-bare-range? self)
-  (or (equal? (stream-class self) "java.io.BufferedInputStream")
-      (and (not (in-stream-pushback self)) (in-stream-native-null? self))))
+    (if (null? (cdr rest))
+        (begin (when (jolt-nil? buf) (throw-null-array "b"))
+               (values buf 0 (ja-len buf)))
+        (let ((off (jolt-box-int (cadr rest))) (len (jolt-box-int (caddr rest))))
+          (when (jolt-nil? buf) (in-stream-null-array self))
+          (unless (range-within? off len (ja-len buf))
+            (check-from-index-size off len (ja-len buf) (in-stream-bare-range? self)))
+          (values buf off len)))))
+;; asked first on each call, so that only a bad range costs finding out whose it is
+(define (range-within? off len n)
+  (and (fixnum? off) (fixnum? len) (fx>=? off 0) (fx>=? len 0) (fx<=? off (fx- n len))))
+;; A closed FileInputStream or channel's stream looks at the arguments first, and a
+;; read of no bytes is 0; every other stream says it is closed before that. A
+;; SequenceInputStream past its last stream, or closed, answers -1 to anything.
+(define (in-stream-read-into self rest)
+  (define (args-first?)
+    (member (in-stream-origin-class self) '("java.io.FileInputStream" "sun.nio.ch.ChannelInputStream")))
+  (if (and (in-stream-sequence self) (not ((in-stream-sequence self) 'current))
+           (fx=? (port-buffered (in-stream-port self)) 0))
+      -1
+      (begin
+        (when (port-closed? (in-stream-port self))
+          (unless (args-first?) (in-stream-live-port self)))
+        (let-values (((buf off len) (in-stream-read-buf self rest)))
+          (if (eqv? len 0)
+              0
+              (let ((port (in-stream-live-port self)) (v (and (jolt-array? buf) (jolt-array-vec buf))))
+                ;; STRAIGHT INTO THE ARRAY'S OWN BACKING. A byte array is backed by a
+                ;; bytevector, which is exactly what the port fills, so the read needs
+                ;; no buffer of its own: one per call, block-copied into the array,
+                ;; copied the whole input a second time on its way through a decoder.
+                (if (bytevector? v)
+                    (let ((n (in-stream-read-some! self port v off len)))
+                      (if (eof-object? n) -1 n))
+                    ;; a boxed backing: a promoted array, or an older image
+                    (let* ((tmp (make-bytevector len))
+                           (n (in-stream-read-some! self port tmp 0 len)))
+                      (if (eof-object? n)
+                          -1
+                          (begin (ja-bv->bytes! tmp 0 buf off n) n))))))))))
 (register-host-methods! "in-stream"
   (list
    (cons "read"
          (lambda (self . rest)
-           (let ((port (in-stream-live-port self)))
-             (if (null? rest)
-                 ;; InputStream.read() returns the byte as an UNSIGNED int 0..255
-                 ;; (-1 at EOF) — the one place a byte is not signed, because the
-                 ;; return has to distinguish 0xff from end-of-stream.
-                 ;;
-                 ;; A pushback stream with nothing buffered asks the wrapped
-                 ;; stream's OWN read(), as the JVM's does (buffer, else
-                 ;; super.read()): a refill through the port would ask for a
-                 ;; whole block, and a reify's read(byte[],int,int) may well
-                 ;; block until it has all of it — the JVM's own default does.
-                 (let ((pb (in-stream-pushback self)))
-                   (if (and pb (fx=? (port-buffered port) 0))
-                       (record-method-dispatch (pushback-inner pb) "read" jolt-nil)
-                       (let ((b (get-u8 port))) (if (eof-object? b) -1 (->num b)))))
-                 ;; read(buf …) fills a byte-array, whose elements ARE signed.
-                 ;; Returns as soon as ANY byte is there, which is the JVM's
-                 ;; contract ("blocks until at least one byte is available") and
-                 ;; not "until the buffer is full": filling it first hung a read
-                 ;; over a pipe or a terminal, where the rest of the buffer only
-                 ;; arrives after whatever the program does with these bytes.
-                 (if (in-stream-ops self)
-                     (->num (in-stream-ops-read self (in-stream-ops self) rest))
-                 (let*-values (((buf off len) (in-stream-read-buf self rest))
-                               ((v) (and (jolt-array? buf) (jolt-array-vec buf))))
-                   (cond
-                     ((eqv? len 0) (->num 0))
-                     ;; STRAIGHT INTO THE ARRAY'S OWN BACKING. A byte array is
-                     ;; backed by a bytevector, which is exactly what the port
-                     ;; fills, so the read needs no buffer of its own: this used
-                     ;; to allocate (make-bytevector len) on EVERY call and then
-                     ;; block-copy it into the array. Under a decoded read that
-                     ;; callback runs once per block for the whole stream, so a
-                     ;; large read allocated and copied the entire input a second
-                     ;; time on its way through.
-                     ((bytevector? v)
-                      (let ((n (in-stream-read-some! self port v off len)))
-                        (if (eof-object? n) -1 (->num n))))
-                     ;; a boxed backing: a promoted array, or an older image
-                     (else
-                      (let* ((tmp (make-bytevector len))
-                             (n (in-stream-read-some! self port tmp 0 len)))
-                        (if (eof-object? n) -1
-                            (begin (ja-bv->bytes! tmp 0 buf off n) (->num n))))))))))))
+           (if (null? rest)
+               ;; InputStream.read() returns the byte as an UNSIGNED int 0..255
+               ;; (-1 at EOF) — the one place a byte is not signed, because the
+               ;; return has to distinguish 0xff from end-of-stream.
+               ;;
+               ;; A pushback stream with nothing buffered asks the wrapped
+               ;; stream's OWN read(), as the JVM's does (buffer, else
+               ;; super.read()): a refill through the port would ask for a
+               ;; whole block, and a reify's read(byte[],int,int) may well
+               ;; block until it has all of it — the JVM's own default does.
+               (let ((port (in-stream-live-port self)) (pb (in-stream-pushback self)))
+                 (if (and pb (fx=? (port-buffered port) 0))
+                     (record-method-dispatch (pushback-inner pb) "read" jolt-nil)
+                     (let ((b (get-u8 port))) (if (eof-object? b) -1 (->num b)))))
+               ;; read(buf …) fills a byte-array, whose elements ARE signed.
+               ;; Returns as soon as ANY byte is there, which is the JVM's
+               ;; contract ("blocks until at least one byte is available") and
+               ;; not "until the buffer is full": filling it first hung a read
+               ;; over a pipe or a terminal, where the rest of the buffer only
+               ;; arrives after whatever the program does with these bytes.
+               (->num (if (in-stream-ops self)
+                          (in-stream-ops-read self (in-stream-ops self) rest)
+                          (in-stream-read-into self rest))))))
    (cons "readAllBytes" (lambda (self) (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on self)))))
                                          (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv)))))
    (cons "skip" (lambda (self n)
@@ -475,7 +496,7 @@
    ;; A SequenceInputStream closes its streams and leaves its own port open:
    ;; a read after close is the end of input on the JVM, not an IOException.
    (cons "close" (lambda (self)
-                   (let ((p (piped-pipe self)) (sq (in-stream-sequence-close self)))
+                   (let ((p (piped-pipe self)) (sq (in-stream-sequence self)))
                      (cond ((in-stream-ops self)
                             ;; the class closes; the port stays open and empty, so
                             ;; every later read reaches fill and its IOException
@@ -484,7 +505,8 @@
                                  (set-port-input-size! (in-stream-port self) 0)))
                            (p (pipe-close-read! p)
                               (set-port-input-size! (in-stream-port self) 0))
-                           (sq (sq))
+                           (sq (sq 'close)
+                               (set-port-input-size! (in-stream-port self) 0))
                            ((byte-array-port? (in-stream-port self)) (close-over-byte-array! self))
                            (else (close-port (in-stream-port self)))))
                    jolt-nil))
@@ -636,31 +658,86 @@
                 (vector-set! st 10 (fx+ (vector-ref st 10) len)))))
       ;; straight to the pipe: the port would hold the bytes back
       ((piped-pipe self) => (lambda (p) (pipe-write! p bv off len)))
+      ((out-stream-buffer-size self) => (lambda (size) (out-stream-buffer! self size bv off len)))
       ;; none is not written, and a closed stream is not asked for it
       ((fx>? len 0) (put-bytevector (out-stream-live-port self) bv off len)))))
+;; BufferedOutputStream.write(byte[], int, int) over a stream: what fits in the
+;; buffer goes there, after what is in it has gone on when there is no room for
+;; both; an array as long as the buffer or longer goes straight on, as it came.
+;; The port holds one byte more than SIZE, because Chez hands on a buffer that the
+;; byte it was just given has filled, where the JDK waits for the byte after.
+(define (out-stream-buffer-size self)
+  (let ((st (jhost-state self)))
+    (and (fx>? (vector-length st) out-buffer-slot) (vector-ref st out-buffer-slot))))
+(define out-buffer-slot 11)
+(define (out-stream-buffer! self size bv off len)
+  (if (fx>=? len size)
+      (out-stream-put-through! self (na-bv->bytearray bv) off len)
+      (let ((port (out-stream-live-port self)))
+        (when (fx>? len (fx- size (port-output-index port))) (flush-output-port port))
+        (let ((at (port-output-index port)))
+          (bytevector-copy! bv off (port-output-buffer port) at len)
+          (set-port-output-index! port (fx+ at len))))))
+(define (out-stream-put-through! self x off len)
+  (flush-output-port (out-stream-live-port self))
+  (record-method-dispatch (data-out-inner self "write(byte[], int, int)") "write"
+    (list->cseq (list x (->num off) (->num len)))))
 (define (out-stream-write! self x . rest)
   (cond
-    ((number? x)
-     (let ((st (jhost-state self)) (b (bitwise-and (jolt-box-int x) #xff)))
-       (cond
-         ((vector-ref st 1)
-          (baos-exclusive st
-            (begin (put-u8 (vector-ref st 0) b)
-                   (vector-set! st 10 (fx+ (vector-ref st 10) 1)))))
-         ((piped-pipe self) => (lambda (p) (pipe-write! p (make-bytevector 1 b) 0 1)))
-         (else (put-u8 (out-stream-live-port self) b)))))
-    ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
-     (let ((bv (na-bytearray->bv x)))
-       (if (pair? rest)
-           (let ((off (jolt-box-int (car rest))) (len (jolt-box-int (cadr rest))) (p (piped-pipe self)))
-             (when p (pipe-check-connected! p))
-             (check-from-index-size off len (bytevector-length bv) #f)
-             (out-stream-put! self bv off len))
-           (out-stream-put! self bv 0 (bytevector-length bv)))))
     ((bytevector? x) (out-stream-put! self x 0 (bytevector-length x)))
-    ((jolt-nil? x) (throw-null-array "b"))
-    (else (no-method-throw "write" self (fx+ 1 (length rest)))))
+    ((and (null? rest) (fixnum? x)) (out-stream-put1! self (fxand x #xff)))
+    (else
+     (out-write-args-check! self x rest)
+     (cond ((number? x) (out-stream-put1! self (bitwise-and (jolt-box-int x) #xff)))
+           ((pair? rest) (out-stream-put-array! self x (jolt-box-int (car rest)) (jolt-box-int (cadr rest))))
+           ((jolt-nil? x) (throw-null-array "b"))
+           (else (out-stream-put-array! self x 0 (ja-len x))))))
   jolt-nil)
+;; OutputStream has write(int), write(byte[]) and write(byte[], int, int), so three
+;; arguments can only be the last, and a first one that is no byte[] fails its cast.
+(define (out-write-args-check! self x rest)
+  (cond ((null? rest)
+         (unless (or (byte-array-arg? x) (writer-int? x) (jolt-nil? x)) (no-method-throw "write" self 1)))
+        ((and (pair? (cdr rest)) (null? (cddr rest)))
+         (unless (byte-array-arg? x) (jolt-checkcast "[B" x)))
+        (else (no-method-throw "write" self (fx+ 1 (length rest))))))
+(define (out-stream-put1! self b)
+  (let ((st (jhost-state self)))
+    (cond
+      ((vector-ref st 1)
+       (baos-exclusive st
+         (begin (put-u8 (vector-ref st 0) b)
+                (vector-set! st 10 (fx+ (vector-ref st 10) 1)))))
+      ((piped-pipe self) => (lambda (p) (pipe-write! p (make-bytevector 1 b) 0 1)))
+      (else
+       (let ((port (out-stream-live-port self)) (size (out-stream-buffer-size self)))
+         ;; a full buffer goes on when the next byte needs its room, not before
+         (when (and size (fx>=? (port-output-index port) size)) (flush-output-port port))
+         (put-u8 port b))))))
+(define (out-stream-put-array! self x off len)
+  (let ((p (piped-pipe self)))
+    (when p (pipe-check-connected! p))
+    (if (and (not (jolt-nil? x)) (range-within? off len (ja-len x)))
+        (let ((v (jolt-array-vec x)))
+          (out-stream-put! self (if (bytevector? v) v (na-bytearray->bv x)) off len))
+        (begin
+          (if (and (eq? (out-stream-filter-state self) 'open) (< len (or (out-stream-buffer-size self) 8192)))
+              (arraycopy-source-check! x off len)
+              (out-array-check! self x off len))
+          (out-stream-put-through! self x off len)))))
+;; A FileOutputStream's native write says nothing about what it refuses, and a
+;; channel's stream calls its array bs. An array at least as long as a
+;; BufferedOutputStream's buffer goes to the wrapped stream, which looks at it.
+(define (out-array-check! self x off len)
+  (let* ((cls (stream-class self))
+         (file? (or (equal? cls "java.io.FileOutputStream")
+                    (and (out-stream-filter-state self) (not (out-stream-filter-inner self))))))
+    (unless (out-stream-buffer-size self)
+      (when (jolt-nil? x)
+        (if file?
+            (throw-jvm 'NullPointerException jolt-nil)
+            (throw-null-array (if (equal? cls "sun.nio.ch.ChannelOutputStream") "bs" "b"))))
+      (check-from-index-size off len (ja-len x) file?))))
 ;; for the callers (spit, io/copy) that hold raw bytes
 (define (out-stream-write-bytes! self bv)
   (if (data-out-stream? self)
@@ -670,8 +747,8 @@
 (define (out-stream-flush! self)
   (unless (or (vector-ref (jhost-state self) 1) (port-closed? (out-stream-port self)))
     (flush-output-port (out-stream-port self))
-    (let ((inner (out-stream-filter-inner self)))
-      (when inner (record-method-dispatch inner "flush" jolt-nil))))
+    (when (out-stream-filter-inner self)
+      (record-method-dispatch (data-out-inner self "flush()") "flush" jolt-nil)))
   jolt-nil)
 ;; What a failed flush left behind is dropped with the port, not handed over again.
 (define (abandon-port! port)
@@ -711,7 +788,7 @@
            ;; over a stream the port stays: it is the buffer, and holds nothing else
            (lambda ()
              (if inner
-                 (record-method-dispatch inner "close" jolt-nil)
+                 (record-method-dispatch (data-out-inner self "close()") "close" jolt-nil)
                  (abandon-port! port))))))
       ((port-closed? port) jolt-nil)
       ;; PipedOutputStream.close flushes nothing and so cannot fail, but another
@@ -1600,7 +1677,7 @@
   (record-method-dispatch self "write"
     (jolt-list (if (and (char? x) (null? rest))
                    (->num (char->integer x))
-                   (append-text x rest))))
+                   (writer-append-text self x rest))))
   self)
 (register-abstract-methods! "java.io.Writer"
   (list
@@ -1655,7 +1732,7 @@
                     (put-string (char-writer-live-port self)
                                 (if (and (null? rest) (char? x))
                                     (sink-text self (string x))
-                                    (sink-text self (append-text x rest))))
+                                    (sink-text self (writer-append-text self x rest))))
                     self))
    (cons "newLine" (lambda (self) (put-char (char-writer-live-port self) #\newline) jolt-nil))
    (cons "flush" (lambda (self)
@@ -2281,10 +2358,6 @@
                    (string-append "Cannot invoke \"java.io.InputStream." sig
                                   "\" because \"this.in\" is null"))
         inner)))
-;; Past the class slot, on a DataInputStream that shares its stream's port: #t
-;; when that stream refuses read(nil, off, len) with no message (in-stream-read-buf),
-;; which the JDK's DataInputStream reaches by handing the call on.
-(define dis-native-null-slot 10)
 (define (dis-pending self) (vector-ref (jhost-state self) 8))
 (define (dis-pending-set! self b) (vector-set! (jhost-state self) 8 b))
 ;; read(): a byte 0..255, or -1
@@ -2344,13 +2417,12 @@
     (if (and (in-stream? inner)
              (not (in-stream-replay inner))
              (not (piped-pipe inner))
-             (not (in-stream-sequence-close inner)))
+             (not (in-stream-sequence inner)))
         (let ((v (make-vector (fx+ data-source-slot 1) #f)))
           (vector-set! v data-source-slot inner)
           (vector-set! v 0 (vector-ref (jhost-state inner) 0))
           (vector-set! v 1 (vector-ref (jhost-state inner) 1))
           (vector-set! v 2 (vector-ref (jhost-state inner) 2))
-          (vector-set! v dis-native-null-slot (and (in-stream-native-null? inner) #t))
           (make-jhost "in-stream" v))
         (let* ((self #f)
                (port (make-custom-binary-input-port
@@ -2468,22 +2540,18 @@
 ;; write(int) | write(byte[]) | write(byte[],off,len), as FilterOutputStream and
 ;; DataOutputStream route them
 (define (data-out-write! self x rest)
-  (when (jolt-nil? x) (raf-null-array!))
-  ;; a jolt stream underneath refuses a range outside the array as the JDK's
-  ;; ByteArrayOutputStream does; any other stream is handed the arguments as given
-  (when (and (jolt-array? x) (pair? rest) (out-stream? (out-stream-filter-inner self)))
-    (data-array-check! x (jnum->exact (car rest)) (jnum->exact (cadr rest))))
+  (out-write-args-check! self x rest)
   (cond
     ((number? x) (data-out-emit1! self x))
-    ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
-     (if (pair? rest)
-         (let ((len (jnum->exact (cadr rest))))
-           (data-out-call! self (list x (car rest) (cadr rest)))
-           (data-out-count! self len))
-         (let ((len (ja-len x)))
-           (data-out-call! self (list x (->num 0) (->num len)))
-           (data-out-count! self len))))
-    (else (throw-jvm (quote IllegalArgumentException) "OutputStream/write: unsupported argument")))
+    ;; the wrapped stream refuses a nil array, or a range outside one
+    ((pair? rest)
+     (data-out-call! self (list x (car rest) (cadr rest)))
+     (data-out-count! self (jnum->exact (cadr rest))))
+    ((jolt-nil? x) (raf-null-array!))
+    (else
+     (let ((len (ja-len x)))
+       (data-out-call! self (list x (->num 0) (->num len)))
+       (data-out-count! self len))))
   jolt-nil)
 (define (data-out-close! self)
   (filter-out-close! self
@@ -2589,7 +2657,7 @@
          (when (jolt-nil? (car args)) (raf-null-array!))
          (values (car args) 0 (ja-len (car args))))
         ((and (pair? args) (pair? (cdr args)) (pair? (cddr args)) (null? (cdddr args)))
-         (when (jolt-nil? (car args)) (raf-null-array!))
+         (when (jolt-nil? (car args)) (throw-jvm 'NullPointerException jolt-nil))
          (let ((off (jnum->exact (cadr args))) (len (jnum->exact (caddr args))))
            (check-from-index-size off len (ja-len (car args)) #t)
            (values (car args) off len)))
@@ -2597,16 +2665,16 @@
                          (string-append "No matching method " who " found taking "
                                         (number->string (length args)) " args for class java.io.RandomAccessFile")))))
 ;; Read up to LEN bytes into BUF at OFF, as many as the file has. The count, or
-;; #f at end of file; LEN 0 is 0 even there.
+;; #f at end of file; LEN 0 is 0 even there, and in a closed file.
 (define (raf-read-into! self buf off len)
-  (let ((port (raf-port self)))
     (if (fx=? len 0)
         0
-        (let* ((tmp (make-bytevector len))
+        (let* ((port (raf-port self))
+               (tmp (make-bytevector len))
                (n (get-bytevector-n! port tmp 0 len)))
           (if (or (eof-object? n) (fx=? n 0))
               #f
-              (begin (ja-bv->bytes! tmp 0 buf off n) n))))))
+              (begin (ja-bv->bytes! tmp 0 buf off n) n)))))
 (define (raf-length self)
   (let ((port (raf-port self)))
     (when (raf-writable? self) (flush-output-port port))
@@ -2642,13 +2710,14 @@
                jolt-nil))))
    (cons "write"
          (lambda (self x . rest)
-           (let ((port (raf-writable-port self)))
-             (if (number? x)
-                 (put-u8 port (bitwise-and (jnum->exact x) #xff))
-                 (let-values (((buf off len) (raf-buffer-args "write" (cons x rest))))
-                   (put-bytevector port (na-bytearray->bv buf) off len)))
-             (flush-output-port port)
-             jolt-nil)))
+           (if (number? x)
+               (raf-data-emit1! self (jnum->exact x))
+               (let-values (((buf off len) (raf-buffer-args "write" (cons x rest))))
+                 (when (fx>? len 0)
+                   (let ((port (raf-writable-port self)))
+                     (put-bytevector port (na-bytearray->bv buf) off len)
+                     (flush-output-port port)))))
+           jolt-nil))
    (cons "seek"
          (lambda (self pos)
            (let ((port (raf-port self)) (pos (jnum->exact pos)))
@@ -2812,7 +2881,9 @@
     ;; the text a writer over this stream hands on (spit, a BufferedWriter, a
     ;; PrintWriter)
     ((string? x) (ps-emit self (sink-text self (writer-piece-range self x rest))))
+    ((and (jolt-nil? x) (null? rest)) (throw-null-array "buf"))
     (else
+     (out-write-args-check! self x rest)
      (ps-guarded self
        ;; write(byte[]) is write(b, 0, b.length) on the JVM's PrintStream; the
        ;; int and the ranged forms pass through
@@ -2856,7 +2927,7 @@
    ;; printf and format are the same call, and both answer the stream
    (cons "printf" (lambda (self a . rest) (ps-format self a rest)))
    (cons "format" (lambda (self a . rest) (ps-format self a rest)))
-   (cons "append" (lambda (self x . rest) (ps-emit self (sink-text self (append-text x rest))) self))
+   (cons "append" (lambda (self x . rest) (ps-emit self (sink-text self (writer-append-text self x rest))) self))
    (cons "write" ps-write)
    (cons "flush" ps-flush!)
    (cons "close" ps-close)
@@ -3533,6 +3604,9 @@
   (make-custom-binary-output-port
    "stream-sink"
    (lambda (bv start count)
+     (when (jolt-nil? out)
+       (throw-jvm 'NullPointerException
+                  (jolt-null-invoke "java.io.OutputStream.write(byte[], int, int)" "this.out")))
      (let ((chunk (make-bytevector count)))
        (bytevector-copy! bv start chunk 0 count)
        ;; write(byte[],int,int), the overload the JVM's encoder calls — a
@@ -3573,11 +3647,9 @@
 (define (make-buffered-out-stream inner . size)
   (let ((n (if (pair? size) (jnum->exact (car size)) 8192)))
     (when (<= n 0) (throw-jvm (quote IllegalArgumentException) "Buffer size <= 0"))
-    (stream-classed!
-      (make-jhost "out-stream"
-                  (vector (parameterize ((custom-port-buffer-size n)) (out-stream-sink-port inner))
-                          #f #f #f #f inner #f 'open))
-      "java.io.BufferedOutputStream")))
+    (make-jhost "out-stream"
+                (vector (parameterize ((custom-port-buffer-size (fx+ n 1))) (out-stream-sink-port inner))
+                        #f #f #f #f inner #f 'open #f "java.io.BufferedOutputStream" #f n))))
 (for-each (lambda (n) (register-class-ctor! n make-buffered-out-stream))
           '("BufferedOutputStream" "java.io.BufferedOutputStream"))
 ;; A BufferedWriter is its own object, as on the JVM: it reports its class, and
@@ -3722,8 +3794,35 @@
                            (+ (port-buffered src) (block-held)
                               (jnum->exact (record-method-dispatch inner "available" jolt-nil)))))
                        "java.io.BufferedInputStream")))
+                  ((jolt-nil? inner) (make-null-buffered-in-stream))
                   (else inner)))))
           '("BufferedInputStream" "java.io.BufferedInputStream"))
+;; A BufferedInputStream over nil has a buffer and nothing to fill it from: a read
+;; looks at its arguments, then says "Stream closed", as each call that would reach
+;; the wrapped stream does.
+(define (make-null-buffered-in-stream)
+  (let* ((closed (lambda _ (io-throw "Stream closed")))
+         (check void)
+         (self (make-ops-in-stream closed buffered-block-size closed (lambda () (set! check closed))
+                                   (lambda () (check)) "java.io.BufferedInputStream")))
+    (vector-set! (jhost-state self) 1
+                 (lambda (op arg) (when (eq? op 'reset) (check) (io-throw "Resetting to invalid mark"))))
+    self))
+;; InputStream.nullInputStream and OutputStream.nullOutputStream
+(define (null-stream-gate)
+  (let ((open? #t))
+    (values (lambda () (unless open? (io-throw "Stream closed")))
+            (lambda () (set! open? #f)))))
+(define (make-null-in-stream)
+  (let-values (((check close) (null-stream-gate)))
+    (make-ops-in-stream (lambda (bv start n) (check) -1) 1 (lambda () (check) 0) close void
+                        "java.io.InputStream$1")))
+(define (make-null-out-stream)
+  (stream-classed!
+    (make-out-stream (make-custom-binary-output-port "null" (lambda (bv start n) n) #f #f #f))
+    "java.io.OutputStream$1"))
+(register-class-statics! "java.io.InputStream" (list (cons "nullInputStream" make-null-in-stream)))
+(register-class-statics! "java.io.OutputStream" (list (cons "nullOutputStream" make-null-out-stream)))
 
 ;; --- java.io.PushbackInputStream ---------------------------------------------
 ;; An InputStream whose next bytes can be put back (bencode reads one byte to
@@ -3760,15 +3859,16 @@
   (let ((capacity (if (pair? rest) (jnum->exact (car rest)) 1)))
     (when (<= capacity 0) (throw-jvm (quote IllegalArgumentException) "size <= 0"))
     (let* ((pb (vector inner capacity 0))
-           (port (make-custom-binary-input-port
+           ;; one over nil is closed already, as the JDK's ensureOpen has it
+           (port (if (jolt-nil? inner) closed-byte-port (make-custom-binary-input-port
                   "pushback-source"
                   (lambda (bv start count)
                     (vector-set! pb 2 0)        ; drained: nothing pushed back is pending
                     (stream-read-into! inner bv start count))
                   #f #f
                   ;; close reaches the wrapped stream, as FilterInputStream's does
-                  (lambda () (record-method-dispatch inner "close" jolt-nil)))))
-      (make-jhost "in-stream" (vector port #f 0 #f pb)))))
+                  (lambda () (record-method-dispatch inner "close" jolt-nil))))))
+      (stream-classed! (make-jhost "in-stream" (vector port #f 0 #f pb)) "java.io.PushbackInputStream"))))
 (reg-ctor! '("PushbackInputStream" "java.io.PushbackInputStream") make-pushback-in-stream)
 
 ;; SequenceInputStream over two streams or an Enumeration of them: each is read
@@ -3777,17 +3877,15 @@
 ;; whole. close closes the current stream and every one not reached yet.
 (define (make-sequence-in-stream . args)
   (let* ((two? (fx=? (length args) 2))
-         (later (if two? (cdr args) '()))
-         (e (if two? #f (car args)))
          (next (lambda ()
-                 (cond (two? (if (null? later) #f
-                                 (let ((s (car later))) (set! later '()) s)))
-                       ((jolt-truthy? (record-method-dispatch e "hasMoreElements" jolt-nil))
-                        (let ((s (record-method-dispatch e "nextElement" jolt-nil)))
-                          (when (jolt-nil? s) (throw-jvm 'NullPointerException jolt-nil))
-                          s))
-                       (else #f))))
-         (cur (if two? (car args) (next))))
+                 (let ((s (cond ((not two?)
+                                 (and (jolt-truthy? (record-method-dispatch (car args) "hasMoreElements" jolt-nil))
+                                      (record-method-dispatch (car args) "nextElement" jolt-nil)))
+                                ((null? args) #f)
+                                (else (let ((s (car args))) (set! args (cdr args)) s)))))
+                   (when (jolt-nil? s) (throw-jvm 'NullPointerException jolt-nil))
+                   s)))
+         (cur (next)))
     (define (advance!)
       (record-method-dispatch cur "close" jolt-nil)
       (set! cur (next)))
@@ -3802,8 +3900,11 @@
                        (let ((n (stream-read-into! cur bv start count)))
                          (if (fx>? n 0) n (begin (advance!) (loop)))))))
                #f #f close-all!)
-              #f 0 #f #f #f close-all!))))
-(define (in-stream-sequence-close x)
+              #f 0 #f #f #f
+              (lambda (op) (if (eq? op 'close) (close-all!) cur))))))
+;; ('close) closes the streams that are left; ('current) is the one being read, #f
+;; when there is none.
+(define (in-stream-sequence x)
   (let ((st (and (jhost? x) (jhost-state x))))
     (and (vector? st) (fx>? (vector-length st) 6) (vector-ref st 6))))
 (reg-ctor! '("SequenceInputStream" "java.io.SequenceInputStream") make-sequence-in-stream)
@@ -4132,9 +4233,13 @@
 (define (jio-extended x method opts otherwise)
   (let ((f (jio-extension x method)))
     (if f (f x (jolt-hash-map-build opts)) (otherwise))))
+;; Any InputStream but a BufferedInputStream is wrapped in one, as the JVM's
+;; make-input-stream does.
+(define buffered-in-sym (jolt-symbol #f "java.io.BufferedInputStream"))
 (define (jio-input-stream x . opts)
   (io-opts-check! opts)
-  (cond ((or (in-stream? x) (user-in-stream? x)) x)
+  (cond ((or (in-stream? x) (user-in-stream? x))
+         (if (jolt-truthy? (instance-check buffered-in-sym x)) x (host-new "java.io.BufferedInputStream" x)))
         ((jfile? x) (jio-open-in-file-buffered (jfile-fs x) (jfile-path x)))
         ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (jio-buffered-in (make-in-stream-markable (open-bytevector-input-port (na-bytearray->bv x)))))
         ((bytevector? x) (jio-buffered-in (make-in-stream-markable (open-bytevector-input-port x))))
@@ -4572,11 +4677,15 @@
 (register-class-arm! in-stream?
   (lambda (x) (cond ((stream-class x))
                     ((in-stream-pushback x) "java.io.PushbackInputStream")
-                    ((in-stream-sequence-close x) "java.io.SequenceInputStream")
+                    ((in-stream-sequence x) "java.io.SequenceInputStream")
                     (else "java.io.InputStream"))))
 (register-class-arm! out-stream? (lambda (x) (or (stream-class x) "java.io.OutputStream")))
 (register-class-arm! char-reader? (lambda (x) (or (stream-class x) "java.io.Reader")))
 (register-class-arm! reader-adapter? (lambda (x) "java.io.BufferedReader"))
+;; a StringReader that stands for the BufferedReader io/reader makes over text it has
+;; live: whether it claims a string-reader depends on the reader, not its tag
+(class-arm-live! buffered-string-reader?)
+(register-class-arm! buffered-string-reader? (lambda (x) "java.io.BufferedReader"))
 (register-class-arm! char-writer? (lambda (x) (or (char-writer-class x) "java.io.Writer")))
 (register-instance-check-arm!
   (lambda (type-sym val)
@@ -4586,7 +4695,7 @@
         ;; a PushbackInputStream is the one in-stream that IS one; every other
         ;; in-stream answers false to it, as a ByteArrayInputStream does
         ((and (string=? short "PushbackInputStream") (in-stream? val)) (and (in-stream-pushback val) #t))
-        ((and (string=? short "SequenceInputStream") (in-stream? val)) (and (in-stream-sequence-close val) #t))
+        ((and (string=? short "SequenceInputStream") (in-stream? val)) (and (in-stream-sequence val) #t))
         ;; a classed stream or reader answers from its class, as the JVM does: a
         ;; ByteArrayInputStream is not a FileInputStream
         ((and (or (in-stream? val) (out-stream? val) (char-reader? val)) (stream-class val))

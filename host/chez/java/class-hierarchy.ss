@@ -1144,6 +1144,9 @@
 (jch-register-supers! "java.io.PushbackInputStream" '("java.io.FilterInputStream"))
 (jch-register-supers! "java.io.SequenceInputStream" '("java.io.InputStream"))
 (jch-register-supers! "java.io.FileOutputStream" '("java.io.OutputStream"))
+;; nullInputStream's and nullOutputStream's
+(jch-register-supers! "java.io.InputStream$1" '("java.io.InputStream"))
+(jch-register-supers! "java.io.OutputStream$1" '("java.io.OutputStream"))
 (jch-register-supers! "java.io.ByteArrayOutputStream" '("java.io.OutputStream"))
 (jch-register-supers! "java.io.PipedOutputStream" '("java.io.OutputStream"))
 (jch-register-supers! "java.io.BufferedOutputStream" '("java.io.FilterOutputStream"))

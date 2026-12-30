@@ -748,11 +748,6 @@
 ;; print(Object), so it renders as an object, and only write puts its bytes out.
 ;; char-array-arg? is string-builder.ss's, char-array->string natives-array.ss's.
 (define (byte-array-arg? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
-(define (writer-piece x)
-  (cond ((number? x) (unit-piece (jnum->exact x)))
-        ((jsurr? x) x)
-        ((char-array-arg? x) (char-array->string x))
-        (else (render-piece x))))
 ;; What print(x) and println(x) put out: String.valueOf, so a number is its
 ;; digits where write(int)'s is a character.
 (define (print-piece x)
@@ -849,29 +844,76 @@
                                'StringIndexOutOfBoundsException)
                            (string-length s) off (+ off len))
           (substring s off (+ off len))))))
-;; What a .write argument puts into a TEXT sink: writer-piece, plus the byte[]
-;; whose CONTENT write is defined to emit — (.write w (.getBytes s)) is how
-;; ported code writes raw output, and it used to put "#object[[B …]" in the
-;; stream. Bytes decode as UTF-8, the encoding jolt renders in; they are sliced
-;; before decoding, since the offsets are byte offsets and cutting the decoded
-;; string would land in the middle of a multi-byte character. A sink with a real
-;; descriptor under it takes the bytes themselves — see pw-write-bytes! below.
+;; What a .write argument puts into a TEXT sink. *out*, which stands for System/out's
+;; stream too, also takes the byte[] a PrintStream does: (.write *out* (.getBytes s))
+;; is how ported code writes raw output. The bytes decode as UTF-8, the encoding jolt
+;; renders in; they are sliced before decoding, since the offsets are byte offsets
+;; and cutting the decoded string would land in the middle of a multi-byte
+;; character. A sink with a real descriptor under it takes the bytes themselves —
+;; see pw-write-bytes! below.
+;; Writer has write(int), write(String), write(char[]) and the two with a region;
+;; anything else has no overload, a char among them. A value a primitive int
+;; parameter takes is an Integer, Long, Short or Byte, not a BigInt.
+(define (writer-int? x)
+  (or (fixnum? x)
+      (and (number? x)
+           (member (jolt-class-name x)
+                   '("java.lang.Long" "java.lang.Integer" "java.lang.Short" "java.lang.Byte"))
+           #t)))
+;; Which of the JDK's writers SINK is, for the calls they answer differently: what
+;; a nil is refused with (or, by a StringWriter, written as), and whether a bad
+;; char[] region says what it was.
+(define (writer-family sink)
+  (let ((tag (jhost-tag sink)))
+    (cond ((string=? tag "writer") 'string)
+          ((string=? tag "piped-writer") 'piped)
+          ((member tag '("print-writer" "print-writer-on")) 'print)
+          ((buffered-char-writer? sink) 'buffered)
+          (else 'encoder))))
+(define (writer-nil sink rest)
+  (let ((family (writer-family sink)))
+    (cond
+      ((null? rest)
+       (case family
+         ((string) "null")
+         ((print) (throw-null-array "buf"))
+         (else (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")))))
+      ((memq family '(string print piped)) (throw-null-array "cbuf"))
+      ((and (eq? family 'buffered) (<= (jnum->exact (cadr rest)) 0)) "")
+      (else (throw-jvm 'NullPointerException
+                       (jolt-null-invoke "String.getChars(int, int, char[], int)"
+                                         (if (eq? family 'buffered) "s" "str")))))))
 (define (writer-piece-range sink x rest)
+  (define (refuse) (no-method-throw "write" sink (fx+ 1 (length rest))))
+  (define (bytes?) (and (byte-array-arg? x) (string=? (jhost-tag sink) "port-writer")))
   (cond
-    ;; Writer.write(String) / write(char[]) of nil reads its length: an NPE
-    ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
-    ((byte-array-arg? x) (utf8-bytes->string (byte-array-range x rest)))
+    ((null? rest)
+     (cond ((string? x) x)
+           ((writer-int? x) (unit-piece (jnum->exact x)))
+           ((char-array-arg? x) (char-array->string x))
+           ((jolt-nil? x) (writer-nil sink rest))
+           ((bytes?) (utf8-bytes->string (byte-array-range x rest)))
+           (else (refuse))))
+    ((not (and (pair? (cdr rest)) (null? (cddr rest)) (writer-int? (car rest)) (writer-int? (cadr rest))))
+     (refuse))
+    ((string? x) (string-write-range sink x (jnum->exact (car rest)) (jnum->exact (cadr rest))))
     ;; a char[] region is (off, len) over the array's own units
-    ((and (pair? rest) (pair? (cdr rest)) (char-array-arg? x))
-     (char-array-chunk x (jnum->exact (car rest)) (jnum->exact (cadr rest))
-                       'IndexOutOfBoundsException))
-    ;; and a String's is over its characters
-    ((and (pair? rest) (pair? (cdr rest)))
-     (let ((s (writer-piece x)))
-       (if (string? s)
-           (string-write-range sink s (jnum->exact (car rest)) (jnum->exact (cadr rest)))
-           s)))
-    (else (writer-piece x))))
+    ((char-array-arg? x)
+     (let ((off (jnum->exact (car rest))) (len (jnum->exact (cadr rest))))
+       (check-from-index-size off len (ja-len x) (eq? (writer-family sink) 'encoder))
+       (char-array-chunk x off len 'IndexOutOfBoundsException)))
+    ((jolt-nil? x) (writer-nil sink rest))
+    ((bytes?) (utf8-bytes->string (byte-array-range x rest)))
+    (else (refuse))))
+;; append(char), append(CharSequence) and append(CharSequence, start, end)
+(define (writer-append-text sink x rest)
+  (define (csq?) (or (string? x) (jolt-nil? x) (rd-instance-of? "java.lang.CharSequence" x)))
+  (if (if (null? rest)
+          (or (string? x) (char? x) (jsurr? x) (csq?))
+          (and (pair? (cdr rest)) (null? (cddr rest))
+               (writer-int? (car rest)) (writer-int? (cadr rest)) (csq?)))
+      (append-text x rest)
+      (no-method-throw "append" sink (fx+ 1 (length rest)))))
 ;; Same accumulator as StringBuilder, and for the same reason: writing to a
 ;; StringWriter a piece at a time — which is what printStackTrace and every
 ;; print-to-a-writer path does — used to copy the whole buffer per write.
@@ -886,7 +928,7 @@
         (make-jhost "writer" st)))))
 (register-host-methods! "writer"
   (list (cons "write" (lambda (self x . rest) (sb-append*! self (writer-piece-range self x rest)) jolt-nil))
-        (cons "append" (lambda (self x . rest) (sb-append*! self (append-text x rest)) self))
+        (cons "append" (lambda (self x . rest) (sb-append*! self (writer-append-text self x rest)) self))
         (cons "flush" (lambda (self) jolt-nil))
         (cons "close" (lambda (self) jolt-nil))
         (cons "getBuffer" (lambda (self) (vector-ref (jhost-state self) 2)))
@@ -971,7 +1013,7 @@
                           (let ((p (port-writer-port self))) (display (sink-text p (writer-piece-range self x rest)) p)))
                         jolt-nil))
         (cons "append" (lambda (self x . rest)
-                         (let ((p (port-writer-port self))) (display (sink-text p (append-text x rest)) p)) self))
+                         (let ((p (port-writer-port self))) (display (sink-text p (writer-append-text self x rest)) p)) self))
         (cons "print" (lambda (self x) (let ((p (port-writer-port self))) (display (sink-text p (print-piece x)) p)) jolt-nil))
         (cons "println" (lambda (self . xs)
                           (let ((p (port-writer-port self)))
@@ -1173,7 +1215,7 @@
   (list (cons "write" (lambda (self x . rest)
                         (pw-guarded self
                           (lambda ()
-                            (if (and (null? rest) (number? x))
+                            (if (and (null? rest) (writer-int? x))
                                 (pw-char! self (jnum->exact x))
                                 (pw-text! self (writer-piece-range self x rest)))))
                         jolt-nil))
@@ -1191,7 +1233,7 @@
                              (cond
                                ((and (null? rest) (char? x)) (pw-char! self (char->integer x)))
                                ((and (null? rest) (jsurr? x)) (pw-char! self (jsurr-unit x)))
-                               (else (pw-text! self (append-text x rest))))))
+                               (else (pw-text! self (writer-append-text self x rest))))))
                          self))
         (cons "printf" (lambda (self a . rest)
                          (jvm-format-pieces a rest
@@ -1242,7 +1284,7 @@
                         (pwo-add! self (sink-text self (writer-piece-range self x rest)))
                         jolt-nil))
         (cons "append" (lambda (self x . rest)
-                         (pwo-add! self (sink-text self (append-text x rest)))
+                         (pwo-add! self (sink-text self (writer-append-text self x rest)))
                          self))
         (cons "flush" pwo-flush!)
         (cons "close" (lambda (self)
@@ -2527,9 +2569,6 @@
   (let ((st (jhost-state x))) (and (fx>? (vector-length st) 3) (vector-ref st 3))))
 (define (buffered-string-reader? x)
   (and (jhost? x) (string=? (jhost-tag x) "string-reader") (string-reader-buffered? x)))
-;; live: whether it claims a string-reader depends on the reader, not its tag
-(class-arm-live! buffered-string-reader?)
-(register-class-arm! buffered-string-reader? (lambda (x) "java.io.BufferedReader"))
 ;; Objects.checkFromIndexSize over an array of N elements, before anything is
 ;; read or written. BARE? for the JDK's own checks, which give no message.
 (define (check-from-index-size off len n bare?)

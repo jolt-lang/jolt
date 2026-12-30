@@ -395,9 +395,17 @@
     (else (car (reverse (list-ref (jx-family family) 4))))))
 ;; X as the argument of the static that wraps a collection of FAMILY
 (define (jx-static-arg family x) (jutil-need-instance x (jx-static-interface family)) x)
+;; an unmodifiable one asks a nil its class, by the parameter's name
+(define (jx-unmod-arg family x)
+  (when (jolt-nil? x)
+    (throw-jvm 'NullPointerException
+               (jolt-null-invoke (string-append (jx-static-interface family) ".getClass()")
+                                 (case family ((coll seqcoll) "c") ((list) "list")
+                                   ((map seqmap sortedmap navmap) "m") (else "s")))))
+  (jx-static-arg family x))
 (define (jx-unmod-static family)
   (lambda (x)
-    (jx-static-arg family x)
+    (jx-unmod-arg family x)
     (cond ((and (jhost? x) (string=? (jhost-tag x) (jx-unmod-tag family))) x)
           (else (jx-wrap-unmod family x)))))
 (register-class-statics! "java.util.Collections"
@@ -409,7 +417,7 @@
         (cons "unmodifiableNavigableSet" (jx-unmod-static 'navset))
         (cons "unmodifiableList"
               (lambda (x)
-                (jx-static-arg 'list x)
+                (jx-unmod-arg 'list x)
                 (cond ((and (jhost? x) (member (jhost-tag x) '("jx-unmod-list" "jx-unmod-ralist"))) x)
                       (else (jx-wrap-unmod (jx-list-family x) x)))))
         (cons "unmodifiableMap" (jx-unmod-static 'map))

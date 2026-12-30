@@ -818,6 +818,12 @@
 (define (sys-arraycopy src src-pos dst dst-pos len)
   (let* ((sp (arraycopy-int src-pos)) (dp (arraycopy-int dst-pos)) (n (arraycopy-int len)))
     (sys-arraycopy-ints src sp dst dp n)))
+;; an arraycopy out of SRC into a place that has the room, as a buffered stream makes
+(define (arraycopy-source-check! src sp n)
+  (cond ((jolt-nil? src) (throw-jvm 'NullPointerException jolt-nil))
+        ((negative? sp) (arraycopy-out-of-bounds "source index" sp src))
+        ((negative? n) (arraycopy-range-throw "length " (number->string n) " is negative"))
+        ((> (+ sp n) (ja-len src)) (arraycopy-out-of-bounds "last source index" (+ sp n) src))))
 (define (sys-arraycopy-ints src sp dst dp n)
   (when (or (jolt-nil? src) (jolt-nil? dst))
     (throw-jvm 'NullPointerException "arraycopy source or destination is nil"))

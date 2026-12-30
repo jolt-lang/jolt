@@ -1047,17 +1047,18 @@
         #f #f
         (lambda () (proc-fd-shut! l)))
       l)))
+;; a write to the stdin of a child that has exited, which the JDK closed with it
+(define (proc-shut-write) (io-throw "Stream closed"))
 (define (proc-fd-output-port fd)
   (proc-fd-collect-released!)
   (let* ((l (proc-fd-life-new fd))
          (buf (proc-fd-life-buf l))
-         (scratch (proc-scratch-copier))
-         (shut-write (lambda () (error 'process "write to closed pipe" fd))))
+         (scratch (proc-scratch-copier)))
     (proc-fd-register!
       (make-custom-binary-output-port
         (string-append "process-fd-" (number->string fd))
         (lambda (bv start n)
-          (proc-fd-op l shut-write
+          (proc-fd-op l proc-shut-write
             (lambda ()
               (let ((want (min n proc-fd-buf-size)))
                 (proc-bv->buf! buf bv start want scratch)
@@ -1065,7 +1066,7 @@
                   ;; the read side's twin, and the branch a fiber woken by a shut
                   ;; lands on
                   (if (proc-fd-shut-now? l)
-                      (shut-write)
+                      (proc-shut-write)
                       (let-values (((wrote err) (io-call+errno (proc-c-write fd buf want))))
                         (cond
                           ((>= wrote 0) wrote)
@@ -1077,7 +1078,7 @@
                                  (let ((flags (proc-fcntl-get fd proc-F-GETFL)))
                                    (proc-fcntl-set fd proc-F-SETFL (fxand flags (fxnot proc-O-NONBLOCK))))
                                  (retry))))
-                          (else (error 'process "write to child failed" fd))))))))))
+                          (else (io-throw (or (and c-strerror (c-strerror err)) "write to child failed")))))))))))
         #f #f
         (lambda () (proc-fd-shut! l)))
       l)))
@@ -2060,19 +2061,18 @@
   (proc-fd-collect-released!)
   (let*-values (((l nwrote) (proc-win-life h))
                 ((buf) (proc-fd-life-buf l))
-                ((scratch) (proc-scratch-copier))
-                ((shut-write) (lambda () (error 'process "write to closed pipe" h))))
+                ((scratch) (proc-scratch-copier)))
     (proc-fd-register!
       (make-custom-binary-output-port
         (string-append "process-handle-" (number->string h))
         (lambda (bv start n)
-          (proc-fd-op l shut-write
+          (proc-fd-op l proc-shut-write
             (lambda ()
               (let ((want (min n proc-fd-buf-size)))
                 (proc-bv->buf! buf bv start want scratch)
                 (let ((ok ((proc-win-write-file) h buf want nwrote 0)))
                   (if (= ok 0)
-                      (error 'process "write to child failed" h)
+                      (io-throw "The pipe is being closed")
                       (sa-foreign-ref 'unsigned-32 nwrote 0)))))))
         #f #f
         (lambda () (proc-fd-shut! l)))
