@@ -1701,7 +1701,11 @@
         (jolt-vector (ac-pending-count ch #t) (ac-pending-count ch #f)
                      (and (async-chan-closed? ch) #t)
                      (if type (jolt-symbol #f type) jolt-nil)
-                     (ac-qlen ch) (async-chan-cap ch))))))
+                     ;; closing an undelivered promise buffer delivers nil to it
+                     (if (and (eq? (async-chan-kind ch) 'promise) (async-chan-closed? ch))
+                         1
+                         (ac-qlen ch))
+                     (async-chan-cap ch))))))
 (cca-def! "__buffer-state"
   (lambda (b)
     (jolt-vector (jolt-symbol #f (ac-buffer-type (async-buffer-kind b)))

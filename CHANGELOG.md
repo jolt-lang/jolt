@@ -64,9 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`datafy` of a core.async channel or buffer**, as core.async 1.9 has it: a channel
   answers its pending puts and takes, whether it is closed, and its buffer's type,
   count and capacity. It returned the channel. `ping` and `datafy` of a
-  `clojure.core.async.flow` graph so show how full each channel is. Code that took a channel out of a datafied
-  flow now finds it under `:clojure.datafy/obj` in the map's metadata. A buffer's
-  `class` is the reference's too, such as
+  `clojure.core.async.flow` graph so show how full each channel is. Code that took a
+  channel out of a datafied flow now finds it under `:clojure.datafy/obj` in the map's
+  metadata. A buffer's `class` is the reference's too, such as
   `clojure.core.async.impl.buffers.FixedBuffer`.
 
 ### Changed

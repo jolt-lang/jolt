@@ -74,6 +74,9 @@
          [(settled c :take-count 1) (settled o :put-count 1)])
        [(state 0 1 false) (state 1 0 false)])
 
+(check "a promise-chan closed with nothing in it holds nil"
+       (d/datafy (doto (a/promise-chan) a/close!)) (state 0 0 true 'PromiseBuffer 1 1))
+
 ;; --- buffers -----------------------------------------------------------------
 (check "a buffer by itself"
        (mapv d/datafy [(a/buffer 3) (a/dropping-buffer 4) (a/sliding-buffer 5)])
