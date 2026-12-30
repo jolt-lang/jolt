@@ -4622,18 +4622,19 @@
 ;; branch answers: nth is a call, and Clojure evaluates every argument of one,
 ;; so its side effect or throw is never skipped by an in-range index (#1767).
 ;; A literal index reads through pvec-nth-const/i (collections.ss), any other
-;; through pvec-nth-in-range.
-(define-syntax jolt-nth/i
+;; through pvec-nth-in-range. The macros keep the call's position, so an index out
+;; of range is reported at the nth and not at its fn's first line.
+(sa-define-sourced-syntax jolt-nth/i
   (lambda (x)
     (syntax-case x ()
       ((_ c0 k0 d0 ...)
        (with-syntax ((read (if (fixnum? (syntax->datum #'k0)) #'pvec-nth-const/i #'pvec-nth-in-range)))
          #'(jolt-nth/i-body read c0 k0 d0 ...))))))
-(define-syntax jolt-nth/i-body
+(sa-define-sourced-syntax jolt-nth/i-body
   (syntax-rules ()
     ((_ read c0 k0 d0) (let* ((c c0) (k k0) (d d0)) (jolt-nth/i-read read c k d)))
     ((_ read c0 k0) (let* ((c c0) (k k0)) (jolt-nth/i-read read c k)))))
-(define-syntax jolt-nth/i-read
+(sa-define-sourced-syntax jolt-nth/i-read
   (syntax-rules ()
     ((_ read c k d ...)
      (if (and (pvec? c) (fixnum? k) (fx>=? k 0) (fx<? k (pvec-cnt c)))
@@ -4645,7 +4646,7 @@
 ;; that has already refused it: a fn of 136 such reads took twice as long to
 ;; compile (malli.impl.util/-every-pred, 432 ms against 217). Its operands are
 ;; names, already evaluated.
-(define-syntax jolt-nth-rest/i
+(sa-define-sourced-syntax jolt-nth-rest/i
   (syntax-rules ()
     ((_ c k d ...)
      (if (and (string? c) (fixnum? k) (fx>=? k 0) (fx<? k (string-length c)))
