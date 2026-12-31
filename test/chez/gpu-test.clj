@@ -308,6 +308,15 @@
       short (compile-ms 9) long (compile-ms 18)]
   (check= "a body twice as long takes no more than 10 times as long to compile" true (< long (* 10 short))))
 
+;; of a matrix this large there is no going through the elements to see whether two
+;; views meet; nothing is allocated for it here
+(let [n 20000 half (quot n 2)
+      m (gpu/->Buffer :float [n n] [n 1] true (* n n) {:ptr 0 :address 0} (atom {:uses 0 :closed false}) false)
+      diagonal (gpu/diagonal m)]
+  (check= "a diagonal meets no column below it, nor a block beside it" [false false true]
+          (map #(boolean (gpu/__overlap? diagonal %))
+               [(gpu/rows (gpu/col m 0) 1 n) (gpu/submatrix m half 0 half half) (gpu/submatrix m half 1 half half)])))
+
 ;; vectors in the body
 (defnative rotate [v] (let [x (nth v 0) y (nth v 1)] [(- y) x]))
 (runs "vectors" (compile! "vectors" '[^longs [a n 2]] '[i n]

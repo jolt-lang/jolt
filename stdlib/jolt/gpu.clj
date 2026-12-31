@@ -369,22 +369,40 @@
   [^Buffer b]
   (if (zero? (.-length b)) 0 (inc (reduce + (map #(* (dec %1) %2) (.-shape b) (.-strides b))))))
 
+(defn- div-up [a b] (- (Math/floorDiv (long (- a)) (long b))))
+
+(defn- pair-meets?
+  "Whether s x + t y = d for some x in x0..x1 and some y in y0..y1."
+  [d [s x0 x1] [t y0 y1]]
+  ;; Euclid's algorithm, with u s = g (mod t) for the common divisor g
+  (let [[g u] (loop [g t r s u 0 v 1]
+                (if (zero? r) [g u] (let [q (quot g r)] (recur r (- g (* q r)) v (- u (* q v))))))]
+    (and (zero? (mod d g))
+         (let [s (quot s g) t (quot t g) d (quot d g)
+               ;; t divides d - s x for x, x + t, x + 2 t and so on, from this one
+               x (mod (* (mod d t) (mod u t)) t)
+               ;; and y is in its range for x from here to there
+               from (max x0 (div-up (- d (* t y1)) s))
+               to (min x1 (Math/floorDiv (long (- d (* t y0))) (long s)))]
+           (<= (+ from (mod (- x from) t)) to)))))
+
 (defn- meet?
   "Whether some choice of a number in each [stride lo hi] makes the sum of
-  stride times number d; true, too, once deciding costs too much. The strides of
-  a buffer's dimensions are far apart, so few choices are left at each."
+  stride times number d. The two with the most to choose from are settled
+  together for each choice of the others; true, too, after many choices."
   [d terms]
-  (let [budget (volatile! 10000)
-        terms (vec (sort-by (comp - first) terms))
+  (let [terms (into (vec (repeat (- 2 (count terms)) [1 0 0])) (sort-by (fn [[_ lo hi]] (- hi lo)) terms))
+        pair (- (count terms) 2)
+        budget (volatile! 10000)
         ;; what the terms from the k-th on can add up to
         rests (vec (reverse (reductions (fn [[a b] [s lo hi]] [(+ a (* s lo)) (+ b (* s hi))]) [0 0] (rseq terms))))]
     ((fn go [k d]
-       (if (= k (count terms))
-         (zero? d)
+       (if (= k pair)
+         (pair-meets? d (terms k) (terms (inc k)))
          (let [[s lo hi] (terms k) [a b] (rests (inc k))]
-           (loop [v (max lo (long (Math/ceil (/ (- d b) (double s)))))]
-             (cond (neg? (vswap! budget dec)) true
-                   (or (> v hi) (< (- d (* s v)) a)) false
+           (loop [v (max lo (div-up (- d b) s))]
+             (cond (or (> v hi) (< (- d (* s v)) a)) false
+                   (neg? (vswap! budget dec)) true
                    (go (inc k) (- d (* s v))) true
                    :else (recur (inc v)))))))
      0 d)))
