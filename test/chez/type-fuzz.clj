@@ -2,8 +2,9 @@
 ;; Loaded form by form by test/chez/type-fuzz-test.ss.
 ;;
 ;; A program is one expression over literals, core fns, closures, loops, tries and
-;; type tests, most of its arguments of a kind the callee takes and a few not. Three
-;; things have to hold of each:
+;; type tests, most of its arguments of a kind the callee takes and a few not. Locals
+;; are handed to one call after another, so what one takes says what the next gets.
+;; Three things have to hold of each:
 ;;
 ;;   - its value is of the type inferred for it
 ;;   - a call the checker calls an :error did not return
@@ -95,6 +96,30 @@
   (let [[f & specs] (pick (get calls (if (contains? calls kind) kind :any)))]
     (apply call f (map (fn [s] (gen-arg s depth env)) specs))))
 
+(def ^:private every-call (into [] cat (vals calls)))
+(def ^:private asks-for
+  '{:num number? :int integer? :str string? :kw keyword? :vec vector? :seq seq? :map map? :set set? :coll coll? :fn fn?})
+(defn- use-of
+  "A call that takes the local X, of a library fn or, now and then, of X, and half the
+  time only when X is of the kind it takes."
+  [x depth env]
+  (let [[f & specs] (pick every-call)
+        slots (into [] (keep-indexed (fn [i s] (when (keyword? s) i))) specs)]
+    (if (or (empty? slots) (chance? 5))
+      (call x (gen :any depth env))
+      (let [at (pick slots) test (get asks-for (nth specs at))
+            used (apply call f (map-indexed (fn [i s] (if (= i at) x (gen-arg s depth env))) specs))]
+        (if (and test (chance? 60)) (list 'when (list test x) used) used)))))
+(defn- try-use
+  "A use of the local X that may not happen, or not get to its end."
+  [x depth env]
+  (let [used (use-of x depth env)]
+    (case (roll 4)
+      0 (list 'try used '(catch Throwable _ nil))
+      1 (list 'let ['w (list 'fn [] used)] 'w)
+      2 (list 'when (list 'u (pick [true false])) used)
+      3 (list 'try used (list 'catch 'Throwable '_ (use-of x depth env))))))
+
 (def ^:private classes
   '[String Number clojure.lang.Keyword Long Double clojure.lang.IPersistentMap clojure.lang.ISeq clojure.lang.IFn
     Boolean CharSequence java.util.List java.util.Map clojure.lang.Sequential clojure.lang.IPersistentCollection
@@ -108,7 +133,7 @@
   (let [x (a-local env) again (fn [] (gen-test (dec depth) env))]
     (if (or (nil? x) (chance? 15))
       (gen (pick [:bool :any]) (dec depth) env)
-      (case (roll (if (pos? depth) 17 11))
+      (case (roll (if (pos? depth) 19 11))
         (0 1 2 3) (list (pick preds) x)
         4 x
         5 (list* '= (if (chance? 70) [x (pick constants)] [(pick constants) x]))
@@ -121,7 +146,8 @@
         13 (list 'or (again) (again))
         14 (list 'if (again) (again) (again))
         15 (list 'do x (again))
-        16 (list 'let [(pick '[t x y]) (again)] (pick (conj env 't)))))))
+        16 (list 'let [(pick '[t x y]) (again)] (pick (conj env 't)))
+        (17 18) (use-of x 0 env)))))
 
 (defn- gen-fn [n kind depth env]
   (let [ps (vec (take n (if (chance? 50) '[x y z] '[z x y])))]
@@ -131,7 +157,7 @@
   "A special form answering KIND."
   [kind depth env]
   (let [d (dec depth) x (pick names) sub (fn [k e] (gen k d e))]
-    (case (roll 27)
+    (case (roll 35)
       (0 1 2 3) (list 'if (gen-test d env) (sub kind env) (sub kind env))
       (4 5) (list 'let [x (sub (pick (conj kinds :any :any)) env)] (sub kind (conj env x)))
       6 (list 'do (sub :any env) (sub kind env))
@@ -160,7 +186,16 @@
            (concat (list 'condp f (or (a-local env) (sub :any env)) (pick as) (sub kind env))
                    (when (chance? 70) [(sub kind env)])))
       25 (list (pick '[some-> some->>]) (sub :any env) (step '[identity vector str first]) (step '[count inc str vector]))
-      26 (list (pick '[when-let when-some]) [x (sub :any env)] (sub kind (conj env x))))))
+      26 (list (pick '[when-let when-some]) [x (sub :any env)] (sub kind (conj env x)))
+      (27 28 29) (let [l (a-local env)] (list 'do (if l (use-of l d env) (sub :any env)) (sub kind env)))
+      (30 31) (let [l (or (a-local env) (pick [1 "a" [1 2] {:a 1}]))]
+                (list 'let [x (sub :any env) 'w (use-of x (min d 1) (conj env x)) 'v l]
+                      (sub kind (into env [x 'w 'v]))))
+      (32 33 34) (let [l (or (a-local env) x) e (conj env l)
+                       steps (list (try-use l (min d 1) e) (use-of l (min d 1) e) (sub kind e))]
+                   (if (some #{l} env)
+                     (cons 'do steps)
+                     (list* 'let [l (list 'u (gen (pick kinds) 0 env))] steps))))))
 
 (defn- gen-items [n depth env] (map (fn [_] (gen (pick kinds) (dec depth) env)) (range n)))
 (defn- gen

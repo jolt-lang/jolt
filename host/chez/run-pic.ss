@@ -235,6 +235,11 @@
                 (jolt-final-str (evals "(pr-str (mp-any (with-meta [1] {`mp (fn [_] :meta)})))")) ":meta")
     (gate-check "...and a record's metadata ahead of extend"
                 (jolt-final-str (evals "(pr-str (mp-any (with-meta (->ME 1) {`mp (fn [_] :meta)})))")) ":meta"))
+  ;; a call with no receiver dispatches on nothing: it is one argument short
+  (run-emit (opt-emit "(defn no-receiver [] (area))"))
+  (gate-check "a protocol method called with no arguments is an arity error"
+              (jolt-final-str (evals "(try (no-receiver) (catch clojure.lang.ArityException e (ex-message e)))"))
+              "Wrong number of args (0) passed to: user/area")
   (let ((e (opt-emit "(defn mp-rec [] (mp (with-meta (->ME 1) {`mp (fn [_] :meta)})))")))
     (gate-check "via-metadata call on a proven record does not devirtualize" (gate-sub? e "devirt-resolve") #f)
     (run-emit e)

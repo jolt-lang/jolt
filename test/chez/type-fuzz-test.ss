@@ -67,7 +67,7 @@
   (or (> count least)
       (begin (printf "FAIL only ~a ~a, of ~a programs: the generator tests too little\n" count what n) #f)))
 (define tests-enough?
-  (let* ((a (enough "answer" answered (quotient n 4)))
+  (let* ((a (enough "answer" answered (quotient n 5)))
          (t (enough "are typed" typed (quotient n 2)))
          (f (enough "have a call that always throws" flagged (quotient n 40)))
          (c (enough "compile" (- n skipped) (- n (quotient n 10) 1))))

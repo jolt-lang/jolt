@@ -819,7 +819,7 @@
         rs (if fr (into [fr] ares) ares)
         dead (after rs nil)]
     (when-not dead (note-call! c args ares ats callee-t tenv env))
-    (let [pm (when (:var? c) (protocol-method-of env fnode))
+    (let [pm (when (and (:var? c) (pos? (:n c))) (protocol-method-of env fnode))
           devirt (devirt-target pm (:n c) ats)
           dbl (dbl-result c ats)
           [rt0 dl-link] (call-result-type c ats dbl env)

@@ -171,6 +171,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   float, the code around its call took whatever `with-redefs` had put in its place to
   answer one too: a record read as a meaningless number, and an integer killed the
   process. The answer is checked there now.
+- A program that calls a protocol method with no arguments builds, and the call throws an
+  ArityException. The build stopped with `invalid syntax (let* ((_r$294) ..`.
 - **`map?` and `coll?` were true of a deftype with a method named `without`, `cons` or
   `first`**, whatever protocol or interface it belonged to. They ask what the type
   implements, as `associative?` and `find` do now.
