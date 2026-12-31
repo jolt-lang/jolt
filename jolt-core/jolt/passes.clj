@@ -73,7 +73,8 @@
 ;; Literals whose value has identity: one object per source site on the JVM, so
 ;; every copy of a stashed body must hand back the same one (rt.ss
 ;; jolt-site-const). A constant collection literal is one construction --
-;; its elements are part of it, not sites of their own.
+;; its elements are part of it, not sites of their own. A load-time value is
+;; evaluated once already, and a body that holds one is never copied.
 (defn- site-const? [n]
   (let [op (:op n)]
     (cond (= op :quote) (let [f (:form n)] (not (or (form-char? f) (form-literal? f))))
@@ -81,7 +82,7 @@
           (or (= op :vector) (= op :set) (= op :map)) (jolt.ir/const-coll-node? n)
           :else false)))
 (defn- stamp-site-consts* [n prefix counter]
-  (cond (not (map? n)) n
+  (cond (or (not (map? n)) (= :load-time-value (:op n))) n
         (site-const? n) (assoc n :site-id (str prefix (let [k @counter] (swap! counter inc) k)))
         :else (jolt.ir/map-ir-children (fn [c] (stamp-site-consts* c prefix counter)) n)))
 ;; Stamp each identity-carrying literal in a def that is about to be stashed for

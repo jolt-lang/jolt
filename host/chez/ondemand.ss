@@ -4261,7 +4261,7 @@
                   (or (and (string=? hns "jolt.ffi")
                            (member hname '("__cfn" "__cfn-pointer" "__layout" "__ccallable")))
                       (and (string=? hns "jolt.native")
-                           (string=? hname "region"))))
+                           (string=? hname "__region"))))
              (od-punt! cctx 'ffi-or-native))
 
             ;; 5. Bare interop heads

@@ -129,6 +129,31 @@ if [ "$got" != "5 8 1" ] || [ "$rc" != "0" ]; then
   echo "  FAIL: exports — want '5 8 1' rc 0, got '$got' rc $rc"; exit 1
 fi
 
+# nat_archive adds two functions of a :static archive, one of them weak, which the
+# stub registers by name (build.ss bld-defined-functions).
+echo "build-lib smoke: C linked into the library, found when the host opens it RTLD_LOCAL"
+natapp="$work/natapp"
+cp -R "$root/test/chez/build-lib-natives" "$natapp"
+cat >"$natapp/answer.c" <<'EOF'
+long long libnat_answer(void) { return 40; }
+__attribute__((weak)) long long libnat_weak(void) { return 2; }
+EOF
+( cd "$natapp" && cc -O2 -fPIC -c answer.c -o answer.o && ar rcs libanswer.a answer.o &&
+  cc -O2 driver.c -ldl -o driver ) >"$work/nat.err" 2>&1 || {
+  echo "  FAIL: could not compile the driver or the archive"; cat "$work/nat.err"; exit 1; }
+printf '{:paths ["src"] :jolt/native [{:name "answer" :static {:archive "%s"}}]}\n' \
+  "$natapp/libanswer.a" >"$natapp/deps.edn"
+case "$lib" in *.dylib) natlib="$work/libnat.dylib" ;; *) natlib="$work/libnat.so" ;; esac
+if ! JOLT_PWD="$natapp" "$jolt" build -m libnat.core -o "$natlib" --library --jit >"$work/nat.log" 2>&1; then
+  echo "  FAIL: --library --jit with a static native did not build"; tail -20 "$work/nat.log"; exit 1
+fi
+got="$("$natapp/driver" "$natlib" nat_archive nat_region nat_made 2>&1)"
+if [ "$got" != "nat_archive 45
+nat_region 9
+nat_made 27" ]; then
+  echo "  FAIL: a static native, a linked region and a made one in a library, got:"; echo "$got"; exit 1
+fi
+
 # Code that is compiled and then dropped frees code chunks, and new code reuses
 # the space. On macOS arm64 the library keeps code in one aligned region
 # (host/chez/stub/jolt_code_region.h, jolt#1246) through its own hidden mmap and

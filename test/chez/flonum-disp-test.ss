@@ -125,10 +125,12 @@
       (cv (make-condition)))
   (fork-thread
     (lambda ()
-      (let ((bv (sa-bitcast-scratch-bv)))
-        (with-mutex mu
-          (set-box! child-bv bv)
-          (condition-signal cv)))))
+      (sa-call-with-adopted-thread
+        (lambda ()
+          (let ((bv (sa-bitcast-scratch-bv)))
+            (with-mutex mu
+              (set-box! child-bv bv)
+              (condition-signal cv)))))))
   (with-mutex mu
     (let wait () (unless (unbox child-bv) (condition-wait cv mu) (wait))))
   (ok "forked thread gets its own bitcast scratch bytevector"

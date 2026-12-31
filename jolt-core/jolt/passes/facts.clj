@@ -532,7 +532,10 @@
             (ir/reduce-ir-children-with-path
               (fn [_ child p] (walk state child p env recur-params)) nil node path)
             (case op
-              (:const :quote :regex :load-time-value) (site :literal path)
+              (:const :quote :regex) (site :literal path)
+              ;; one value, made before this body runs and handed to every
+              ;; evaluation of the site, in any call
+              :load-time-value (do (opaque-children) (site :literal path))
               (:vector :map :set) (walk-collection state node path)
               :if (do (effect! state :read (child :test))
                       (join-origins (child :then) (child :else)))

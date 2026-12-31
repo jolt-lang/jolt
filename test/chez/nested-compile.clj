@@ -14,7 +14,7 @@
   "Run THUNK with the collectors an outer emit binds; answer what they hold
   afterwards, beside THUNK's value or what it threw."
   [thunk]
-  (let [pool (atom {}) ids (atom {}) cells (atom []) ltp (atom []) cs (atom {})
+  (let [pool (atom {}) ids (atom {}) cells (atom []) ltp (atom {:binds [] :sites {}}) cs (atom {})
         r (binding [h/*const-pool* pool h/*const-ids* ids h/*cache-cells* cells
                     h/*load-time-pool* ltp s/*callsites* cs s/*unit-line-base* 5000
                     s/*in-fn?* true s/*in-emit?* true]
@@ -23,7 +23,7 @@
                        (seq @pool) (assoc :const-pool (vec (keys @pool)))
                        (seq @ids) (assoc :const-ids (count @ids))
                        (seq @cells) (assoc :cache-cells @cells)
-                       (seq @ltp) (assoc :load-time-pool @ltp)
+                       (seq (:binds @ltp)) (assoc :load-time-pool (:binds @ltp))
                        (seq @cs) (assoc :callsites @cs)))))
 
 (defn- check [case expected thunk]

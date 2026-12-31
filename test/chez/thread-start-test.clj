@@ -155,6 +155,9 @@
            r (promise)]
        (on-thread
          (fn []
+           ;; until the main thread is at its pump, a job runs in place
+           (while (not (jolt.host/call-on-main-thread (fn [] (identical? main (Thread/currentThread)))))
+             (Thread/sleep 1))
            (jolt.host/call-on-main-thread
              (fn [] (on-thread (fn [] @over
                                  (deliver r (jolt.host/call-on-main-thread

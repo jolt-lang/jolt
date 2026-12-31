@@ -268,6 +268,7 @@ cat >"$bldcc_ss" <<'SS'
 (import (chezscheme))
 (load "host/chez/scheme-adapter-runtime.ss")
 (load "host/chez/rt.ss")
+(set-chez-ns! "clojure.core")
 (load "host/chez/seed/prelude.ss")
 (load "host/chez/post-prelude.ss")
 (load "host/chez/post-prelude-str.ss")
