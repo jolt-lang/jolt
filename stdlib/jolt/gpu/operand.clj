@@ -15,14 +15,18 @@
 
 ;; --- shapes ----------------------------------------------------------------------
 
+(defn- extents [who x]
+  (cond (sequential? x) (let [ds (distinct (map #(extents who %) x))]
+                          (when (next ds) (illegal! who "the rows of a matrix must have the same length"))
+                          (into [(count x)] (first ds)))
+        (number? x) []
+        :else (illegal! who "an operand is a number, a vector, a vector of vectors, or a buffer, and has no "
+                        (if (nil? x) "nil" (class x)) " in it")))
+
 (defn dims
   "The shape of a buffer or of nested vectors; [] of a number."
   [who x]
-  (cond (gpu/buffer? x) (gpu/shape x)
-        (sequential? x) (let [ds (distinct (map #(dims who %) x))]
-                          (when (next ds) (illegal! who "the rows of a matrix must have the same length"))
-                          (into [(count x)] (first ds)))
-        :else []))
+  (if (gpu/buffer? x) (gpu/shape x) (extents who x)))
 
 (defn shown
   "Shape ds as an error message has it."

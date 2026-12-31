@@ -384,10 +384,11 @@
 
 (defn- dependent!
   "Raise if r, whose diagonal is ds, has a column that depends on others, to the
-  precision eps of what it was computed with."
+  precision eps of what it was computed with. With a NaN or an infinity in the
+  matrix there is no telling, and the answer has NaNs."
   [ds rows eps]
-  (let [sizes (map #(Math/abs (double %)) ds)]
-    (when-not (> (reduce min sizes) (* rows eps (reduce max sizes)))
+  (let [sizes (map #(Math/abs (double %)) ds) largest (reduce max sizes)]
+    (when (and (<= (reduce min sizes) (* rows eps largest)) (< largest ##Inf))
       (throw (ArithmeticException. "jolt.gpu.linalg: the matrix has columns that depend on each other")))))
 
 (defn- ls-buffer [a n k b m]

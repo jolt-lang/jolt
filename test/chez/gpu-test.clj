@@ -744,6 +744,7 @@
   (swap! checks inc)
   (let [m (try (binding [*ns* (the-ns 'gpu-test)] (macroexpand-1 form)) nil (catch Throwable t (str (ex-message t))))]
     (cond (nil? m) (fail! what "compiled") (not (re-find re m)) (fail! what "raised" (pr-str m)))))
+(refuses "fold with a literal fn" #"takes one of \+ \* max min, got \(fn" '(gpu/fold (fn [a b] (+ a b)) [^long n] [i n] i))
 (refuses "scan! of a boolean" #"must be a number" '(gpu/scan! + 0 [^longs a] [i 3] (pos? (aget a i)) o))
 (refuses "scan! that writes" #"only read" '(gpu/scan! + 0 [^longs a] [i 3] (aset a i 1) o))
 (refuses "scan! of two ranges" #"one index range" '(gpu/scan! + 0 [^long n] [i n j n] i o))
@@ -891,6 +892,12 @@
 (check= "mm of vectors, three" [[15 15] [33 33]] (m/mm pa pb [[1 1] [1 1]]))
 (check= "mm that does not fit" '[IllegalArgumentException "jolt.gpu.matrix: mm cannot take 2x3 and 2x3"] (thrown #(m/mm pa pa)))
 (check= "copy of a number" '[IllegalArgumentException "jolt.gpu.matrix: copy cannot take a number"] (thrown #(m/copy 5.0)))
+(doseq [[x shown] [[nil "nil"] [:k "class clojure.lang.Keyword"] ["12" "class java.lang.String"] [(double-array [1 2]) "class [D"]]
+        operand [x [x x]]]
+  (check= (str "no operand: " shown (when (vector? operand) " in a vector"))
+          (repeat 3 ['IllegalArgumentException (str "an operand is a number, a vector, a vector of vectors, or a buffer, and has no " shown " in it")])
+          (for [f [#(m/copy operand) #(m/dot operand [3 4]) #(la/det operand)]]
+            (update (thrown f) 1 str/replace #"^jolt\.gpu\.\w+: " ""))))
 ;; jolt.gpu.linalg on vectors, in doubles
 (check= "sv" [0.8 1.4] (mapv #(/ (Math/round (* 1e12 %)) 1e12) (la/sv [[2 1] [1 3]] [3 5])))
 (check= "sv that must exchange rows" [[3.0 1.0] [2.0 5.0]] (la/sv [[0 1] [1 0]] [[2 5] [3 1]]))
@@ -899,6 +906,10 @@
 (check= "tri of Cholesky factors" [[0.25 0.0] [0.0 1.0]] (la/tri (la/ptrf [[4 0] [0 1]])))
 (check= "trsv" [[1.0 1.0] [1.0 1.0]] [(la/trsv :lower [[2 9] [1 3]] [2 4]) (la/trsv :upper [[2 1] [9 3]] [3 3])])
 (check= "ls" true (near? [1.0 2.0] (la/ls [[1 0] [1 1] [1 2]] [1 3 5]) 1e-12))
+;; no telling whether its columns depend on each other: the arithmetic says nothing
+(def unknown (fn [x] (every? #(Double/isNaN %) (flatten x))))
+(check= "ls of a NaN or an infinity" [true true true]
+        [(unknown (la/ls [[##NaN]] [1])) (unknown (la/ls [[##Inf]] [1])) (unknown (la/ls [[1 0] [1 ##NaN] [1 2]] [1 3 5]))])
 (check= "linalg refuses" '[ArithmeticException ArithmeticException ArithmeticException IllegalArgumentException IllegalArgumentException IllegalArgumentException IllegalArgumentException]
         (mapv (comp first thrown) [#(la/sv [[1 2] [2 4]] [1 2]) #(la/ptrf [[1 2] [2 1]]) #(la/ls [[1 2] [2 4] [3 6]] [1 2 3])
                                    #(la/sv [[1 2]] [1]) #(la/sv [[1 2] [3 4]] [1 2 3]) #(la/ls [[1 2 3]] [1]) #(la/trsv :left [[1]] [1])]))
@@ -915,6 +926,7 @@
       (check= "half nested" (repeat 2 '[IllegalArgumentException "jolt.gpu: the rows of a matrix must have the same length"])
               [(thrown #(gpu/buffer :float [[1 2] 3])) (thrown #(gpu/buffer :long [1 [2]]))])
       (check= "copy of a list" [[1.0 2.0] [[1.0] [2.0]] [[] []]] (mapv #(v (m/copy %)) ['(1 2) '((1) (2)) [[] []]]))
+      (check= "ls of a NaN on the GPU" true (unknown (v (la/ls (m/copy [[1 0] [1 ##NaN] [1 2]]) [1 3 5]))))
       (check= "write! the wrong shape" 'IllegalArgumentException (first (thrown #(gpu/write! a pb))))
       (check= "views" [[[1.0 2.0] [3.0 4.0] [5.0 6.0]] [4.0 5.0 6.0] [[4.0 5.0 6.0]] []]
               [(gpu/->vec (gpu/reshape a 3 2)) (gpu/->vec (gpu/row a 1)) (gpu/->vec (gpu/rows a 1 2)) (gpu/->vec (gpu/rows a 2 2))])

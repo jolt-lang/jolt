@@ -984,7 +984,7 @@
   partial result overflows, which can be one the ordered reduce does not reach."
   [op params ranges expr]
   (binding [ast/*line* (:line (meta &form))]
-    (let [op' (if (= "clojure.core" (namespace op)) (symbol (name op)) op)
+    (let [op' (if (and (symbol? op) (= "clojure.core" (namespace op))) (symbol (name op)) op)
           f (or (folds op') (ast/fail &form (str "gpu/fold takes one of + * max min, got " op)))
           [t sig] (read-only "fold" params ranges expr #{:long :double} "expression must be a number" &form)
           extent (shift-params (:extent sig) 3)
