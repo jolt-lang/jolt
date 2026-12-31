@@ -1251,8 +1251,10 @@
 ;; exact raised Chez's own "exact: no exact representation" for a NaN or an
 ;; infinity, and widened 1e20 to a bignum.
 (define (jnum->exact n)
-  (let ((n (jolt-need-num n)))
-    (if (flonum? n) (jolt-long-cast n) (exact (truncate n)))))
+  (if (fixnum? n)                       ; nearly always, an address or a count
+      n
+      (let ((n (jolt-need-num n)))
+        (if (flonum? n) (jolt-long-cast n) (exact (truncate n))))))
 (define (jolt-need-str x) (if (string? x) x (jolt-cast-throw x "java.lang.CharSequence")))
 (define (jolt-need-string x) (if (string? x) x (jolt-cast-throw x "java.lang.String")))
 

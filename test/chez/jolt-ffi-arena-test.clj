@@ -390,6 +390,47 @@
          (ffi/slice a p 16 16)
          (ffi/close-arena a)
          (try (zero? (ffi/size (+ p 16))) (finally (ffi/free p)))))
+;; Memory that is given back can be somebody else's at once, and they record a size for it
+;; too. So an arena forgets a block's size before it frees the block, and of a view, whose
+;; memory only its cleanup knows about, no more than what the view itself recorded.
+(check "an arena forgets a block's size before it frees the block"
+       (let [real-free ffi/__free
+             sizes (atom [])]
+         (with-redefs [ffi/__free (fn [p] (swap! sizes conj (ffi/size p)) (real-free p))]
+           (ffi/with-arena [a] (ffi/alloc a 8))
+           (ffi/with-arena [a] (ffi/string->ptr a "one"))
+           (ffi/with-arena [a] (ffi/alloc a 8) (ffi/alloc a 8 64) (ffi/string->ptr a "two")))
+         (= [0 0 0 0 0] @sizes)))
+(check "a view's cleanup can ask for the size, and keeps one recorded after it"
+       (let [p (ffi/alloc 64)
+             seen (atom nil)]
+         (ffi/with-arena [a]
+           (ffi/reinterpret a p 64 (fn [p] (reset! seen (ffi/size p)) (ffi/segment p 32))))
+         (try (= [64 32] [@seen (ffi/size p)]) (finally (ffi/free p)))))
+(check "a view of no pointer strands nothing of its arena"
+       (let [real-free ffi/__free
+             frees (atom 0)
+             a (ffi/confined-arena)]
+         (ffi/alloc a 8)
+         (rejects? #(ffi/reinterpret a nil 8 identity))
+         (with-redefs [ffi/__free (fn [p] (swap! frees inc) (real-free p))]
+           (rejects? #(ffi/close-arena a)))
+         (= 1 @frees)))
+(check "every thread's blocks keep their sizes while others close their arenas"
+       (let [lost (atom 0)
+             raised (atom #{})
+             work (fn []
+                    (try
+                      (dotimes [_ 1500]
+                        (ffi/with-arena [a]
+                          (let [ps [(ffi/alloc a 64) (ffi/alloc a 64) (ffi/string->ptr a "sixty-four")]]
+                            (dotimes [_ 5]
+                              (when (some #(zero? (ffi/size %)) ps) (swap! lost inc))))))
+                      (catch Throwable e (swap! raised conj (ex-message e)))))
+             threads (vec (repeatedly 8 #(Thread. work)))]
+         (run! #(.start %) threads)
+         (run! #(.join %) threads)
+         (or (= [0 #{}] [@lost @raised]) [@lost @raised])))
 (check "an arena-scoped slice still records the size while the arena is open"
        (let [p (ffi/alloc 64)]
          (try (with-open [a (ffi/confined-arena)]

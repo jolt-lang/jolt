@@ -1278,37 +1278,35 @@
 ;;
 ;;   (masked (fn [] (let [r (try (unmasked body) (catch ...))] (cleanup r))))
 ;;
-;; lets body be interrupted and never cleanup. The mask is a per-fiber count,
+;; lets body be interrupted and never cleanup. The mask is the fiber's, 1 or 0,
 ;; written only by the fiber itself, so it needs no lock; it survives a park, and
 ;; a masked fiber parked when an interrupt comes is left parked (interrupt!
 ;; skips the wake), since it would only defer the raise.
 ;;
 ;; A park inside either region escapes through its winds and a resume rewinds
-;; them, so both keep the count across a park, as the loader's claim does: the
-;; before-thunk acts on the first entry only, the after-thunk not while a park
+;; them, so both keep the mask across a park, as the loader's claim does: entering
+;; the wind again changes nothing, and the after-thunk does nothing while a park
 ;; unwinds (jolt-park-unwinding?).
 (define (jolt-fiber-masked thunk)
   (let ((f (jolt-current-fiber)))
-    (if (not f)
+    (if (or (not f) (not (fx=? 0 (jolt-fiber-mask f))))
+        ;; nothing to mask, or masked already until the region around this one ends
         (thunk)
         ;; The wind's own edges are masked against an escape (jolt-wind*,
         ;; locks.ss); the counted-lock mask is dropped before the pending
         ;; interrupt is raised, which would otherwise leave it held.
-        (let ((entered #f) (lv (jolt-locks-held)))
+        (let ((lv (jolt-locks-held)))
           (jolt-locks-enter!)
+          (jolt-fiber-mask-set! f 1)
           (dynamic-wind
-            (lambda ()
-              (unless entered
-                (set! entered #t)
-                (jolt-fiber-mask-set! f (fx+ 1 (jolt-fiber-mask f)))))
+            (lambda () #f)
             (jolt-masked-body thunk)
             (lambda ()
               (unless (jolt-park-unwinding?)
-                (jolt-fiber-mask-set! f (fx- (jolt-fiber-mask f) 1))
+                (jolt-fiber-mask-set! f 0)
                 (when (fx>? (jolt-locks-held) lv) (jolt-locks-exit!))
-                ;; leaving the outermost masked region: a pending interrupt lands
-                (when (fx=? 0 (jolt-fiber-mask f))
-                  (jolt-fiber-check-interrupt! f)))))))))
+                ;; a pending interrupt lands
+                (jolt-fiber-check-interrupt! f))))))))
 
 ;; The outermost unmasked region is where a kill lands: its edge-k is set on
 ;; entry and cleared on exit (a park's unwind and rewind leave it, as they leave

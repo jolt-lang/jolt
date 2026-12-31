@@ -1477,6 +1477,7 @@
     ((string=? method "isEmpty") (fx=? (string-length s) 0))
     ((string=? method "contains") (fx>=? (str-index-of s (str-needle (arg 0)) 0) 0))
     ((string=? method "concat") (string-append s (jolt-need-str (arg 0))))
+    ((string=? method "repeat") (jolt-str-repeat s (arg 0)))   ; converters.ss, shared
     ((string=? method "equals") (let ((o (arg 0))) (and (string? o) (string=? s o))))
     ;; the JDK signature table's String methods (records-interop.ss): compareTo
     ;; refuses another class with Class.cast's wording, as natives-str.ss does

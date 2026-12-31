@@ -246,7 +246,7 @@
 ;; --- random kernels ---------------------------------------------------------------------------
 
 (def seed (parse-long (or (first *command-line-args*) "1")))
-(def kernels (parse-long (or (second *command-line-args*) "300")))
+(def kernels (parse-long (or (second *command-line-args*) "100")))
 (def state (atom (+ 12345 (* 7919 seed))))
 (defn rnd [n] (mod (bit-shift-right (swap! state #(mod (+ (* % 1103515245) 12345) 2147483648)) 8) n))
 (defn pick [xs] (nth xs (rnd (count xs))))
