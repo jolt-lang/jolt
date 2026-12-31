@@ -891,14 +891,25 @@
 (register-class-statics! "java.util.BitSet"
   (list (cons "valueOf"
               (lambda (a)
-                (case (jolt-array-kind a)
-                  ((long) (let* ((n (ja-len a)) (bv (make-bytevector (fx* 8 n))))
-                            (do ((i 0 (fx+ i 1))) ((fx=? i n) (bs-from-octets bv))
-                              (bytevector-s64-set! bv (fx* 8 i) (jnum->exact (ja-ref a i)) 'little))))
+                (define (of-longs n long-at)
+                  (let ((bv (make-bytevector (fx* 8 n))))
+                    (do ((i 0 (fx+ i 1))) ((fx=? i n) (bs-from-octets bv))
+                      (bytevector-s64-set! bv (fx* 8 i) (jnum->exact (long-at i)) 'little))))
+                (case (cond ((jolt-array? a) (jolt-array-kind a))
+                            ((bb? a) 'byte-buffer)
+                            ((nb? a) (and (eq? (nb-kind a) 'long) 'long-buffer))
+                            (else a))
+                  ((long) (of-longs (ja-len a) (lambda (i) (ja-ref a i))))
                   ((byte) (let* ((n (ja-len a)) (bv (make-bytevector n)))
                             (do ((i 0 (fx+ i 1))) ((fx=? i n) (bs-from-octets bv))
                               (bytevector-s8-set! bv i (jnum->exact (ja-ref a i))))))
-                  (else (throw-jvm 'IllegalArgumentException "BitSet.valueOf takes a long[] or a byte[]")))))))
+                  ;; a buffer gives its elements from position to limit and stays where it is
+                  ((byte-buffer) (bs-from-octets (bb-remaining-bytes a)))
+                  ((long-buffer) (let ((from (bb-pos a)))
+                                   (of-longs (nb-remaining a) (lambda (i) (nb-ref a (fx+ from i))))))
+                  (else
+                   (when (jolt-nil? a) (throw-null-array "longs"))
+                   (throw-jvm 'IllegalArgumentException "No matching method valueOf found taking 1 args")))))))
 
 ;; ======================================================================================
 ;; PriorityQueue
