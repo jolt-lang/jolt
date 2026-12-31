@@ -42,7 +42,6 @@
                   (set! jx-ops-cache (cons t ops))
                   ops))
                (else #f)))))
-(define (jx-kind x) (let ((o (jx-ops x))) (and o (vector-ref o 0))))
 ;; jx-ops only looks a tag up when it starts "jx-", so a tag without the prefix
 ;; would register and then never answer (ArrayDeque's iterators did, and
 ;; iterator-seq over one threw). Refuse it here, at load.
