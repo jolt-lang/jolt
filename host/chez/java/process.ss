@@ -735,7 +735,7 @@
         (src (if (and (binary-port? src) (textual-port? dst))
                  (open-java-utf8-input-port src "inherit")
                  src)))
-    (fork-thread/daemon #t                 ; jolt's own plumbing, like the JVM's process reaper
+    (fork-runtime-thread #t                ; jolt's own plumbing, like the JVM's process reaper
       (lambda ()
         (guard (e (#t #f))
           (let loop () (when (proc-copy-chunk src dst) (loop))))
@@ -2707,7 +2707,7 @@
                         (set! proc-reaper-kicked? #t)
                         (if (proc-xq?) (proc-xq-kick!) (condition-signal proc-reaper-cv))))
                     (and (not proc-reaper-thread) (set! proc-reaper-thread #t) #t))))
-      (when start? (fork-thread-dormant proc-reaper-loop))))
+      (when start? (fork-runtime-thread-dormant proc-reaper-loop))))
   p)
 ;; #t once P needs no more polling: its exit is recorded, or reaped here now.
 (define (proc-reaper-poll! p)
@@ -3437,7 +3437,7 @@
     d))
 
 ;; --- java.lang.Runtime shutdown hooks ----------------------------------------
-;; addShutdownHook registers a Thread hook to run at jolt exit; babashka.process's
+;; addShutdownHook registers a Thread to start at jolt's exit; babashka.process's
 ;; `:shutdown` option registers one to kill the child if jolt dies mid-run.
 ;; The registry, the runner and the SIGTERM/SIGHUP watcher all live in
 ;; concurrency.ss — these are the JVM-shaped door onto them.
@@ -3511,12 +3511,9 @@
 
 (register-host-methods! "jolt-runtime"
   (list (cons "addShutdownHook"
-          (lambda (self hook)
-            (jolt-register-shutdown-hook! hook
-              (lambda () (let ((body (jolt-thread-body hook))) (when body (jolt-invoke body)))))
-            jolt-nil))
+          (lambda (self hook) (jolt-add-hook-thread! hook)))
         (cons "removeShutdownHook"
-          (lambda (self hook) (jolt-remove-shutdown-hook! hook)))
+          (lambda (self hook) (jolt-remove-hook-thread! hook)))
         (cons "availableProcessors" (lambda (self) (->num (jolt-available-processors))))
         ;; The memory trio, over Chez's own heap accounting: current-memory-bytes
         ;; is what the collector has reserved from the OS (the JVM's totalMemory)

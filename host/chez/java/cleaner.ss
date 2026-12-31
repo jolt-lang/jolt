@@ -52,7 +52,7 @@
 ;; action's own.
 (define (cleaner-run-found! cell)
   (set-box! (current-interrupt-box) #f)
-  (guard (e (#t jolt-nil)) (cleaner-run-once! cell)))
+  (jolt-call-program (lambda () (cleaner-run-once! cell))))
 
 ;; The daemon is a thread of its own, as the JDK's is: an action sees the roots,
 ;; and one that interrupts itself does not interrupt the next one.
@@ -74,7 +74,7 @@
         ;; wakeup and drains an empty guardian, running no jolt code, so creating
         ;; a Cleaner does not by itself put the process on the multi-threaded
         ;; paths (lazy-bridge.ss fork-thread-dormant). cleaner-register marks it.
-        (fork-thread-dormant (lambda () (cleaner-worker! wait)))
+        (fork-runtime-thread-dormant (lambda () (cleaner-worker! wait)))
         (sa-gc-add-cleanup-wakeup! wake)
         (set! cleaner-started? #t))))
   (make-jhost "cleaner" #f))
@@ -85,7 +85,7 @@
 ;; the Cleaner or anything it still watches.
 (define (cleaner-own-worker own)
   (let ((queue (vector-ref own 0)))
-    (lambda ()
+    (define (watch)
       (rq-handler-ensure-started!)
       (rq-waiting-update! queue 1)
       (let loop ()
@@ -99,7 +99,10 @@
             (cleaner-run-found! cell)
             (loop))))
       (rq-waiting-update! queue -1)
-      jolt-nil)))
+      jolt-nil)
+    ;; the runtime's own work on a thread of the program's, so a hold (rt.ss jolt-held);
+    ;; but a virtual thread parks in the wait, which it cannot in one
+    (lambda () (if (jolt-current-fiber) (watch) (jolt-held (watch))))))
 
 (define (cleaner-create-own factory)
   (when (jolt-nil? factory) (throw-jvm 'NullPointerException "threadFactory"))

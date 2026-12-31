@@ -342,8 +342,10 @@
     (set! exit-nondaemon-live (fx- exit-nondaemon-live 1))
     (condition-broadcast exit-cv)))
 (define %ls-orig-fork-thread fork-thread)
-;; A forked thread's whole run: its records, then THUNK, then what its end owes.
-(define (%ls-run-thread d thunk)
+;; A forked thread's whole run: its records, then THUNK, then what its end owes. What is
+;; around THUNK is a hold (locks.ss jolt-held): an error the runtime raises itself there
+;; would skip the rest of it. So is THUNK when HELD?.
+(define (%ls-run-thread d held? thunk)
   (thread-daemon-record! (get-thread-id) d)
   ;; a thread forked while the sampler runs is sampled from its start, and any
   ;; other joins from its watch (ticks.ss)
@@ -351,8 +353,12 @@
   (let ((id (get-thread-id)))
     (dynamic-wind
       (lambda () #f)
-      thunk
       (lambda ()
+        (unless held? (jolt-hold-exit!))
+        (thunk)
+        (jolt-hold-enter!))
+      (lambda ()
+        (jolt-hold-enter!)               ; again, for a THUNK that raised
         ;; live-threads first, the exit hook after: Thread.start registers a
         ;; handle only while jolt-started-thread? holds, so a hook that ran
         ;; first could see its entries re-added by a late parent and kept forever
@@ -365,22 +371,25 @@
         (jolt-with-mutex live-threads-mutex
           (hashtable-delete! thread-daemons id))
         (unless d (exit-nondaemon-leave!))))))
-(define (%ls-fork-thread mark-mt? daemon thunk)
+(define (%ls-fork-thread mark-mt? daemon held? thunk)
   (when mark-mt? (jolt-mark-mt!))
   ;; a second thread is what can call sample! while this one runs
   (jolt-tick-watch!)
   (let* ((d (if (eq? daemon 'inherit) (jolt-thread-daemon? (get-thread-id)) (and daemon #t)))
+         (locals (jolt-thread-locals-inherited))
          (_ (unless d (exit-nondaemon-enter!)))
          (t (guard (e (#t (unless d (exit-nondaemon-leave!)) (raise e)))
              (jolt-fork-sigmask-guard
              (lambda ()
                (%ls-orig-fork-thread
                 (lambda ()
+                  (jolt-hold-enter!)
+                  (when locals (jolt-thread-locals-set! locals))
                   (jolt-thread-start-hook)
                   ;; with nothing of what its creator was in the middle of
                   ;; (scheme-adapter-runtime.ss sa-adopt-thread!)
                   (sa-call-with-adopted-thread
-                    (lambda () (%ls-run-thread d thunk)))))))))
+                    (lambda () (%ls-run-thread d held? thunk)))))))))
          (id (sa-thread-id-of t)))
     (when id
       (jolt-with-mutex live-threads-mutex
@@ -390,9 +399,13 @@
               (hashtable-set! live-threads id #t)
               (if d (hashtable-set! thread-daemons id #t) (hashtable-delete! thread-daemons id))))))
     t))
-(define (fork-thread thunk) (%ls-fork-thread #t 'inherit thunk))
+(define (fork-thread thunk) (%ls-fork-thread #t 'inherit #f thunk))
 ;; (fork-thread/daemon d thunk): a thread whose daemon status is D whoever forks it.
-(define (fork-thread/daemon d thunk) (%ls-fork-thread #t d thunk))
+(define (fork-thread/daemon d thunk) (%ls-fork-thread #t d #f thunk))
+;; (fork-runtime-thread d thunk): the same for a thread that runs the runtime's own code,
+;; a pool's worker or the timer. THUNK is a hold from end to end, so it calls whatever is
+;; the program's through jolt-call-program (locks.ss).
+(define (fork-runtime-thread d thunk) (%ls-fork-thread #t d #t thunk))
 
 ;; A thread that parks in a foreign call and runs no jolt code until something
 ;; wakes it has not made the process multi-threaded, and saying that it has is not
@@ -404,7 +417,8 @@
 ;; multi-threaded before any jolt code can reach it: for the watcher that is hook
 ;; registration (concurrency.ss), which is the moment a second mutator becomes
 ;; possible at all.
-(define (fork-thread-dormant thunk) (%ls-fork-thread #f #t thunk))
+(define (fork-thread-dormant thunk) (%ls-fork-thread #f #t #f thunk))
+(define (fork-runtime-thread-dormant thunk) (%ls-fork-thread #f #t #t thunk))
 
 ;; coll->cells: coerce a `lazy-seq` body's result to a seq | nil -- except a lazy
 ;; seq, handed back unforced for force-lazyseq to walk in its loop (the

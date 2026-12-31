@@ -4146,13 +4146,14 @@
 ;;
 ;; State (concurrency.ss reads the same slots):
 ;;   #(thunk done? mutex cond interrupt-box started? name-box thread-id daemon
-;;     priority java-id uncaught-handler thread-group fiber proxy)
+;;     priority java-id uncaught-handler thread-group fiber proxy locals)
 ;; fiber is the fiber a VIRTUAL thread's object stands for, #f for a platform
 ;; thread's (virtual-thread-object below). proxy is the (proxy [Thread] ...)
 ;; standing over this object, #f when there is none: the tables below keep this
 ;; object, and what Java code is handed (currentThread, getAllStackTraces, an
 ;; uncaught handler's argument) is jthread-visible-object, the proxy when there
-;; is one, so a call on it reaches the proxy's overrides.
+;; is one, so a call on it reaches the proxy's overrides. locals is what a thread not
+;; started yet will start with, its creator's inheritable ThreadLocals (jthread-inherit!).
 ;; thread-id is the runtime's (get-thread-id) of the running thread, #f before
 ;; start; java-id is getId/threadId, assigned at construction as the JVM assigns
 ;; it, 1 for the boot thread as the JVM's main is. Once a thread runs, its name,
@@ -4164,6 +4165,16 @@
   (jolt-with-mutex java-thread-id-mu
     (let ((n java-thread-id-next)) (set! java-thread-id-next (+ n 1)) n)))
 (define jthread-proxy-slot 14)
+(define jthread-locals-slot 15)
+;; The JVM copies them as the Thread is constructed.
+(define (jthread-inherit! t)
+  (vector-set! (jhost-state t) jthread-locals-slot (jolt-thread-locals-inherited))
+  t)
+;; Take them off the object as the thread starts.
+(define (jthread-locals-take! st)
+  (let ((p (vector-ref st jthread-locals-slot)))
+    (vector-set! st jthread-locals-slot #f)
+    p))
 (define (jthread-visible-object t)
   (or (vector-ref (jhost-state t) jthread-proxy-slot) t))
 (define (make-thread-object thunk name started? tid daemon priority ibox)
@@ -4171,7 +4182,7 @@
               (vector thunk #f (make-mutex) (jolt-make-cv) ibox started? (box name) tid
                       daemon priority
                       (if (eqv? tid jolt-boot-thread-id) 1 (next-java-thread-id!))
-                      #f #f #f #f)))
+                      #f #f #f #f #f)))
 ;; A fiber's Thread object: a JVM virtual thread's surface. Its flag is the fiber's
 ;; own box, it is a daemon, its name is the empty string a virtual thread gets when
 ;; none is given, and it has no runtime thread id (slot 7 #f), since the OS thread

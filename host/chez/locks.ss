@@ -66,20 +66,31 @@
 (define-syntax jolt-locks-exit!
   (syntax-rules ()
     ((_) (set-virtual-register! 7 (fx- (virtual-register 7) 1)))))
-;; A foreign callback's body (java/ffi.ss jolt-ffi-callable-body) counts as a lock for
-;; whoever asks to switch or park: C frames sit under it. But a program can live in
-;; one, as everything a GUI's main loop calls does, and what is refused only in the
-;; middle of the runtime's own work must not be refused there for ever. So a callback
-;; counts in a unit of its own, 2^20, and jolt-locks-here reads the locks and the
-;; masked edges alone.
+;; Two more things count as a lock for whoever asks to switch or park, each in a unit of
+;; its own, so that it can be told from one: 20 bits of the register to a kind.
+;;
+;; A foreign callback's body (java/ffi.ss jolt-ffi-callable-body), 2^20: C frames sit
+;; under it. But a program can live in one, as everything a GUI's main loop calls does,
+;; and what is refused only in the middle of the runtime's own work must not be refused
+;; there for ever. jolt-locks-here leaves the callbacks out.
+;;
+;; A hold, 2^40: a stretch of the runtime's own code that has no lock to say so, from the
+;; claim of a task to its settling, or a worker's whole loop (rt.ss jolt-held).
 (define-syntax jolt-callback-enter!
-  (syntax-rules ()
-    ((_) (set-virtual-register! 7 (fx+ (virtual-register 7) 1048576)))))
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx+ (virtual-register 7) #x100000)))))
 (define-syntax jolt-callback-exit!
-  (syntax-rules ()
-    ((_) (set-virtual-register! 7 (fx- (virtual-register 7) 1048576)))))
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx- (virtual-register 7) #x100000)))))
+(define-syntax jolt-hold-enter!
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx+ (virtual-register 7) #x10000000000)))))
+(define-syntax jolt-hold-exit!
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx- (virtual-register 7) #x10000000000)))))
 (define-syntax jolt-locks-here
-  (syntax-rules () ((_) (fxlogand (virtual-register 7) 1048575))))
+  (syntax-rules () ((_) (fxlogand (virtual-register 7) #xFFFFF00000FFFFF))))
+;; Of a count read before: is a hold in it, and what is left of it without one.
+(define-syntax jolt-count-held?
+  (syntax-rules () ((_ lv) (fx>=? lv #x10000000000))))
+(define-syntax jolt-count-unheld
+  (syntax-rules () ((_ lv) (fxlogand lv #xFFFFFFFFFF))))
 
 ;; --- winds an interrupt cannot split -------------------------------------------
 ;; run-interruptible leaves its body by jumping out of a timer interrupt, and a
@@ -293,7 +304,7 @@
       (error who
         (string-append
          "a fiber cannot leave the CPU while its carrier holds a counted lock ("
-         (number->string (fx+ (jolt-locks-here) (fxsrl n 20)))
+         (number->string (fx+ (fxlogand n #xFFFFF) (fxlogand (fxsrl n 20) #xFFFFF) (fxsrl n 40)))
          " held). Commit under the lock and switch outside it — jolt-lock-wait,"
          " host/chez/locks.ss. A foreign callback's body counts as one (java/ffi.ss"
          " jolt-ffi-callable-body), so a callback that C calls on a fiber cannot park.")))))
