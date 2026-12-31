@@ -2069,6 +2069,8 @@
   (monitor-enter! (object-monitor obj))
   jolt-nil)
 (define (jolt-monitor-exit obj)
+  (when (jolt-nil? obj)
+    (throw-jvm 'NullPointerException "Cannot exit synchronized block because the value is null"))
   (monitor-exit! (object-monitor obj))
   jolt-nil)
 (def-var! "jolt.host" "monitor-enter" jolt-monitor-enter)
