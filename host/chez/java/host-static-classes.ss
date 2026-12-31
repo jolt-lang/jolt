@@ -3222,33 +3222,76 @@
 (alias-host-methods! "line-numbering-pushback-reader" "pushback-reader")
 
 ;; ---- StringTokenizer --------------------------------------------------------
-;; state: a vector #(tokens-list pos)
-(define (tokenize s delims)
-  (let ((dset (string->list delims)))
-    (let loop ((chars (string->list s)) (cur '()) (toks '()))
-      (cond ((null? chars) (reverse (if (null? cur) toks (cons (list->string (reverse cur)) toks))))
-            ((memv (car chars) dset)
-             (loop (cdr chars) '() (if (null? cur) toks (cons (list->string (reverse cur)) toks))))
-            (else (loop (cdr chars) (cons (car chars) cur) toks))))))
-;; state: #(token-VECTOR pos) — length/list-ref per token made a full drain
-;; O(tokens^2); a vector makes every method O(1).
-(define (st-toks self) (vector-ref (jhost-state self) 0))
-(define (st-pos self) (vector-ref (jhost-state self) 1))
+;; State #(string position delimiters return-delims?). A token is looked for when it is
+;; asked for, by the delimiters as they are then: nextToken(delims) changes them for good.
+(define (st-delim? st c)
+  (let* ((ds (vector-ref st 2)) (n (string-length ds)))
+    (let loop ((i 0)) (and (fx<? i n) (or (char=? c (string-ref ds i)) (loop (fx+ i 1)))))))
+;; where the first token at or after I starts
+(define (st-token-start st i)
+  (jutil-need-arg (vector-ref st 2))
+  (if (vector-ref st 3)
+      i
+      (let* ((s (vector-ref st 0)) (n (string-length s)))
+        (let loop ((i i)) (if (and (fx<? i n) (st-delim? st (string-ref s i))) (loop (fx+ i 1)) i)))))
+;; and the end of the one that starts at I. Only a delimiter that is handed out too can
+;; start one, and it is one by itself.
+(define (st-token-end st i)
+  (let* ((s (vector-ref st 0)) (n (string-length s)))
+    (let loop ((j i))
+      (cond ((fx=? j n) j)
+            ((not (st-delim? st (string-ref s j))) (loop (fx+ j 1)))
+            ((fx=? i j) (fx+ j 1))
+            (else j)))))
+;; A tokenizer in an image written before the scan has #(token-vector position): the
+;; tokens left become a string again, about a character none of them has.
+(define (st-state self)
+  (let ((st (jhost-state self)))
+    (if (vector? (vector-ref st 0))
+        (let* ((toks (list-tail (vector->list (vector-ref st 0)) (vector-ref st 1)))
+               (sep (let loop ((c 0))
+                      (let ((c1 (integer->char c)))
+                        (if (exists (lambda (t) (memv c1 (string->list t))) toks) (loop (fx+ c 1)) (string c1)))))
+               (new (vector (fold-left (lambda (s t) (string-append s sep t)) "" toks) 0 sep #f)))
+          (jhost-state-set! self new)
+          new)
+        st)))
 (define (st-next! self)
-  (let ((toks (st-toks self)) (p (st-pos self)))
-    (if (fx<? p (vector-length toks))
-        (begin (vector-set! (jhost-state self) 1 (fx+ p 1)) (vector-ref toks p))
-        (jolt-throw (jolt-host-throwable "java.util.NoSuchElementException" "no more tokens")))))
-(define (st-more? self) (fx<? (st-pos self) (vector-length (st-toks self))))
-(register-class-ctor! "StringTokenizer"
-  (lambda (s . delims) (make-jhost "string-tokenizer"
-    (vector (list->vector
-             (tokenize (jolt-str-piece s)
-                       (if (null? delims) " \t\n\r\f" (car delims)))) 0))))
+  (let* ((st (st-state self)) (s (vector-ref st 0)) (i (st-token-start st (vector-ref st 1))))
+    (vector-set! st 1 i)
+    (unless (fx<? i (string-length s)) (throw-jvm 'NoSuchElementException jolt-nil))
+    (let ((e (st-token-end st i)))
+      (vector-set! st 1 e)
+      (substring s i e))))
+(define (st-more? self)
+  (let ((st (st-state self)))
+    (fx<? (st-token-start st (vector-ref st 1)) (string-length (vector-ref st 0)))))
+(define (st-count self)
+  (let* ((st (st-state self)) (n (string-length (vector-ref st 0))))
+    (let loop ((i (vector-ref st 1)) (count 0))
+      (if (fx>=? i n)
+          count
+          (let ((i (st-token-start st i)))
+            (if (fx>=? i n) count (loop (st-token-end st i) (fx+ count 1))))))))
+(define string-tokenizer-ctor
+  (case-lambda
+    ((s) (string-tokenizer-ctor s " \t\n\r\f" #f))
+    ((s delims) (string-tokenizer-ctor s delims #f))
+    ((s delims return?)
+     (when (jolt-nil? s) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")))
+     (jolt-checkcast "java.lang.String" s)
+     (jolt-checkcast "java.lang.String" delims)
+     (make-jhost "string-tokenizer" (vector s 0 delims (jolt-truthy? return?))))))
+(register-class-ctor! "StringTokenizer" string-tokenizer-ctor)
 (register-host-methods! "string-tokenizer"
   (list (cons "hasMoreTokens" st-more?)
-        (cons "countTokens" (lambda (self) (->num (fx- (vector-length (st-toks self)) (st-pos self)))))
-        (cons "nextToken" st-next!)
+        (cons "countTokens" (lambda (self) (->num (st-count self))))
+        (cons "nextToken" (case-lambda
+                            ((self) (st-next! self))
+                            ((self delims)
+                             (jolt-checkcast "java.lang.String" delims)
+                             (vector-set! (st-state self) 2 delims)
+                             (st-next! self))))
         ;; StringTokenizer implements java.util.Enumeration — enumeration-seq drives
         ;; it through these, so alias them onto the token methods.
         (cons "hasMoreElements" st-more?)
