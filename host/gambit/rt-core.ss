@@ -666,10 +666,28 @@
   (let ((k (string-append ns "/" name)))
     (or (var-table-live-or-miss! ns k)
         (jolt-with-mutex var-table-mu
+          (or (hashtable-ref var-table k #f) (var-table-add! ns name k))))))
+(define (var-table-add! ns name k)       ; caller holds var-table-mu
+  (let ((c (or (hashtable-ref documented-cells k #f) (make-unbound-cell ns name))))
+    (hashtable-delete! documented-cells k)
+    (hashtable-set! var-table k c)
+    (ns-cells-add! c)
+    c))
+(define (make-unbound-cell ns name)
+  (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f))
+;; The var clojure.core's docs name (9N-docs.clj). They load before the files that define
+;; eval, load and a few others, and name some that a host or a binary with no compiler
+;; never has, so one that is not there yet waits outside var-table until something refers
+;; to it or defines it. Neither touches the metadata it finds.
+(define documented-cells (make-hashtable string-hash string=?))
+(define (documented-var ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (var-table-live-or-miss! ns k)
+        (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
-              (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
-                (hashtable-set! var-table k c)
-                (ns-cells-add! c)
+              (hashtable-ref documented-cells k #f)
+              (let ((c (make-unbound-cell ns name)))
+                (hashtable-set! documented-cells k c)
                 c))))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
@@ -908,13 +926,9 @@
         ;; miss it in an AOT build. The existing root is left intact.
         (begin (var-cell-defined?-set! c #t) c)
         (jolt-with-mutex var-table-mu
-          (let ((c (hashtable-ref var-table k #f)))
-            (if c
-                (begin (var-cell-defined?-set! c #t) c)
-                (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #t #f #f #f #f)))  ; declared => interned/resolvable
-                  (hashtable-set! var-table k c)
-                  (ns-cells-add! c)
-                  c)))))))
+          (let ((c (or (hashtable-ref var-table k #f) (var-table-add! ns name k))))
+            (var-cell-defined?-set! c #t)   ; declared => interned/resolvable
+            c)))))
 
 ;; regex: defines regex-t + the re-* fns (def-var!'d into
 ;; clojure.core), so it loads after def-var! and before the printer below (which

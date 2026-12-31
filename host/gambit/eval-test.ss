@@ -566,6 +566,14 @@
 (check "[(Integer/parseInt \"42\") (Integer/parseInt \"ff\" 16) (Integer/valueOf \"-7\")]" "[42 255 -7]")
 (check "(try (Integer/parseInt \"3000000000\") (catch NumberFormatException e :nfe))" ":nfe")
 
+;; String.repeat, compiled for a known String, and StringBuilder's
+(check "[(.repeat \"ab\" 3) (.repeat \"\" 5) (str (.repeat (StringBuilder. \"x\") \"ab\" 2))]" "[\"ababab\" \"\" \"xabab\"]")
+(check "(try (.repeat \"ab\" -1) (catch IllegalArgumentException e (ex-message e)))" "\"count is negative: -1\"")
+
+;; clojure.core's docs reach a var that is defined after them, and make none of a
+;; name this target does not have
+(check "[(mapv (fn [v] (string? (:doc (meta v)))) [#'eval #'load-string #'parse-uuid]) (resolve 'load-file) (resolve 'clojure.java.io/reader)]" "[[true true true] nil nil]")
+
 (printf "eval-test: ~a failure(s)\n" failures)
 (if (= failures 0)
     (begin (display "eval-test: PASS — jolt compiles and evaluates on native gsi\n") (exit 0))

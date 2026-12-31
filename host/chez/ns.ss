@@ -1709,11 +1709,7 @@
       (if (and c (var-cell-defined? c)
                (not (jolt-var-unbound? (var-cell-root c))))
           c jolt-nil))))
-;; The var under a name, interned when there is none yet. It does not count as
-;; defined until a def, which keeps the metadata it finds: clojure.core's docs
-;; (9N-docs.clj) reach eval, load and the others that only the files after the
-;; prelude define.
-(def-var! "jolt.host" "intern-var" (lambda (ns name) (jolt-var ns name)))
+(def-var! "jolt.host" "documented-var" documented-var)
 ;; The analyzer's lookup: the var, bound or not, else nil.
 (def-var! "jolt.host" "var-of"
   (lambda (ns name)
