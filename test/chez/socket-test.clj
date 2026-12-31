@@ -619,8 +619,7 @@
 ;; Closing a socket is how another thread stops a blocked read or accept, and the
 ;; blocked call raises. It used to wait on in a private kqueue/epoll that close
 ;; never signalled, so it hung for good. The JVM prints
-;; [SocketException "Socket closed"] for each of these; a write stuck on a full
-;; send buffer answers "Broken pipe" there instead.
+;; [SocketException "Socket closed"] for each of these.
 (defn blocked-then-closed [call target]
   (let [p (promise)
         _ (future (deliver p (try (call) :no-throw
@@ -646,17 +645,21 @@
   (fn [server client conn]
     ;; The peer never reads, so the send buffer fills and a write blocks. A slow
     ;; machine can still be copying a chunk when close lands, and the next write
-    ;; then raises "Socket closed", which is also what the JVM does there; what
-    ;; matters is that the writer wakes and raises.
+    ;; then raises, with the same message.
     (let [out (.getOutputStream client)
-          chunk (byte-array (* 64 1024))
-          r (blocked-then-closed #(loop [] (.write out chunk) (recur)) client)]
+          chunk (byte-array (* 64 1024))]
       (check-eq "close wakes a thread blocked in write"
-                (if (contains? #{[:socket-exception "Broken pipe"]
-                                 [:socket-exception "Socket closed"]} r)
-                  :raised
-                  r)
-                :raised))))
+                (blocked-then-closed #(loop [] (.write out chunk) (recur)) client)
+                [:socket-exception "Socket closed"]))))
+
+;; A DataOutputStream's close takes no lock, so it reaches the socket.
+(with-pair
+  (fn [server client conn]
+    (let [out (java.io.DataOutputStream. (.getOutputStream client))
+          chunk (byte-array (* 64 1024))]
+      (check-eq "closing a DataOutputStream wakes a thread blocked in its write"
+                (blocked-then-closed #(loop [] (.write out chunk) (recur)) out)
+                [:socket-exception "Socket closed"]))))
 
 ;; The same on a fiber, where the woken read used to retry recv on the fd number
 ;; close had freed: B, opened right after, is handed that number, and A's read

@@ -11998,6 +11998,66 @@
       (.delete f)
       answer))"
    :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a child that reads slowly gets all of its input when the stream is closed under the write"
+   :expected "[[:all \"999999\"] [:all \"999999\"]]"
+   :actual "(let [n 1000000
+      ;; the child takes one byte and says so, sleeps, then counts the rest
+      run (fn [start]
+            (let [p (.start (ProcessBuilder. ^java.util.List [\"sh\" \"-c\" \"dd bs=1 count=1 2>/dev/null; sleep 0.3; wc -c\"]))
+                  out (.getOutputStream p)
+                  wrote (promise)]
+              (start (fn [] (deliver wrote (try (.write out (byte-array n) 0 n) :all (catch java.io.IOException e (ex-message e))))))
+              (.read (.getInputStream p))
+              (.close out)
+              [(deref wrote 8000 :blocked) (.trim (slurp (.getInputStream p)))]))]
+  [(run (fn [^Runnable f] (.start (Thread. f)))) (run (fn [f] (Thread/startVirtualThread f)))])"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a stream that buffers waits for a write before it closes, and a DataOutputStream does not"
+   :expected "{:data [:at-once [:write :flush :close] []] :data-flush [:at-once [:write :flush] []] :data-size [:at-once [:write] []] :buffered [:waits [:write] [:flush :close]] :data-on-buffered [:waits [:write] [:flush :flush :close]] :print [:waits [:write] [:flush :close]] :writer [:waits [:write] [:flush :flush :close]]}"
+   :actual "(do (import '(java.io BufferedOutputStream DataOutputStream OutputStream OutputStreamWriter PrintStream))
+    (let [bs (byte-array 100)
+          ;; F of a stream while WRITE of it waits in the program's own: whether F waited
+          ;; too, what the program's stream was asked by then, and after the write
+          ask (fn [ms make write f]
+                (let [log (atom []) in (promise) gate (promise)
+                      waits (fn [] (swap! log conj :write) (deliver in 1) (deref gate 8000 nil))
+                      out (make (proxy [OutputStream] []
+                                  (write ([x] (waits)) ([b off len] (waits)))
+                                  (flush [] (swap! log conj :flush))
+                                  (close [] (swap! log conj :close))))
+                      w (future (write out))
+                      _ (deref in 8000 nil)
+                      a (future (f out))
+                      r (deref a ms :waits)
+                      before @log]
+                  (deliver gate 1)
+                  @w @a
+                  [(if (= r :waits) :waits :at-once) before (subvec @log (count before))]))
+          at-once (partial ask 8000)
+          waits (partial ask 150)
+          put #(.write ^OutputStream % bs 0 100)]
+      {:data (at-once #(DataOutputStream. %) put #(.close %))
+       :data-flush (at-once #(DataOutputStream. %) put #(.flush %))
+       :data-size (at-once #(DataOutputStream. %) put #(.size %))
+       :buffered (waits #(BufferedOutputStream. % 10) put #(.close %))
+       :data-on-buffered (waits #(DataOutputStream. (BufferedOutputStream. % 10)) put #(.close %))
+       :print (waits #(PrintStream. ^OutputStream %) put #(.close %))
+       :writer (waits #(OutputStreamWriter. %) #(do (.write % \"abc\") (.flush %)) #(.close %))}))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "two closes of a DataOutputStream close the stream under it once"
+   :expected "[:closed :closed [:flush :close]]"
+   :actual "(let [log (atom []) flushing (promise) gate (promise)
+      out (java.io.DataOutputStream.
+            (proxy [java.io.OutputStream] []
+              (write ([x]) ([b off len]))
+              (flush [] (swap! log conj :flush) (deliver flushing 1) (deref gate 8000 nil))
+              (close [] (swap! log conj :close))))
+      a (future (.close out) :closed)]
+  (deref flushing 8000 nil)
+  (let [b (deref (future (.close out) :closed) 8000 :waits)]
+    (deliver gate 1)
+    [@a b @log]))"
+   :portability :jvm}
   {:suite "io / a stream several threads use" :label "a byte stream takes each array whole from every thread, whatever it writes to"
    :expected "{:file true, :buffered true, :small-buffer true, :data true, :program true, :child true}"
    :actual "(do (require '[clojure.java.io :as io])

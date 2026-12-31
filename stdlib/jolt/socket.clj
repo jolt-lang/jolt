@@ -372,11 +372,10 @@
                  (op-leave! owner))))
   nil)
 
-;; An operation woken by close raises what the JVM's does: a read, accept or
-;; connect "Socket closed", a write cut off mid-send "Broken pipe".
-(defn- raise-if-closed! [owner msg]
+;; An operation woken by close raises what the JVM's does.
+(defn- raise-if-closed! [owner]
   (when (jolt.host/ref-get owner :closed?)
-    (throw (java.net.SocketException. msg))))
+    (throw (java.net.SocketException. "Socket closed"))))
 
 ;; The exception a failed socket call raises, from its errno, as the JDK's
 ;; handleSocketError picks it. Winsock has its own wording for most of these, so
@@ -410,7 +409,7 @@
                    (zero? r) 0
                    (native/connect-pending? e)
                    (let [t (poller/wait-ready fd :write deadline)]
-                     (raise-if-closed! owner "Socket closed")
+                     (raise-if-closed! owner)
                      ;; the deadline ending the wait is not the verdict: the
                      ;; handshake may have finished while this waiter was late
                      ;; to look, so ask the kernel once more (the JDK's
@@ -929,8 +928,7 @@
   ;; TIMEOUT-MSG — never a -1 that a read would take for EOF. A close that lands
   ;; first still raises as a close.
   (with-op owner
-    (let [closed-msg (if (= wait-kind :write) "Broken pipe" "Socket closed")
-          deadline (when (pos? timeout-ms) (poller/deadline-ms timeout-ms))]
+    (let [deadline (when (pos? timeout-ms) (poller/deadline-ms timeout-ms))]
       ;; LAST-TRY: a wait that ended at its deadline. It is not yet a timeout:
       ;; the waiter may have looked late — off the CPU, or beaten to its fiber
       ;; by the timer thread — after the fd was ready. So the syscall runs once
@@ -945,11 +943,11 @@
               (when last-try
                 (throw (java.net.SocketTimeoutException. timeout-msg)))
               (let [t (poller/wait-ready fd wait-kind deadline)]
-                (raise-if-closed! owner closed-msg)
+                (raise-if-closed! owner)
                 (recur (= t :timeout))))
             :else
             (do
-              (when (neg? r) (raise-if-closed! owner closed-msg))
+              (when (neg? r) (raise-if-closed! owner))
               (when (and (neg? r) (= wait-kind :read) (= e native/econnreset))
                 (throw (java.net.SocketException. "Connection reset")))
               ;; A negative return that is neither retryable nor a wait is where a
@@ -1778,7 +1776,7 @@
               ;; Windows answers a connect in flight with WSAEWOULDBLOCK
               (native/connect-pending? e)
               (do (poller/wait-ready fd :write nil)
-                  (raise-if-closed! owner "Socket closed")
+                  (raise-if-closed! owner)
                   (let [pe (native/pending-error fd)]
                     (cond (zero? pe) nil
                           (native/connect-pending? pe) (recur)
@@ -1787,7 +1785,7 @@
               ;; writable to say it has room, so try again shortly.
               (native/eagain? e)
               (do (Thread/sleep 1)
-                  (raise-if-closed! owner "Socket closed")
+                  (raise-if-closed! owner)
                   (recur))
               :else (throw (socket-failure e))))))
       (finally (ffi/free sa)))))
@@ -2167,12 +2165,15 @@
             (str "Cannot read the array length because \"" arg-name "\" is null"))))
   b)
 
+;; A stream's reads, and its writes, are synchronized on it, as the JDK's are, and its
+;; close is not.
 (defn- generic-channel-read-into! [self b off len]
-  (check-from-index-size! (stream-array b "bs") off len)
-  (if (zero? len)
-    0
-    (.read (jolt.host/ref-get self :channel)
-           (java.nio.ByteBuffer/wrap b off len))))
+  (locking self
+    (check-from-index-size! (stream-array b "bs") off len)
+    (if (zero? len)
+      0
+      (.read (jolt.host/ref-get self :channel)
+             (java.nio.ByteBuffer/wrap b off len)))))
 
 (def ^:private channel-input-stream-methods
   {"read"
@@ -2200,13 +2201,14 @@
 ;; ChannelOutputStream: every write goes to the channel until it has taken all of
 ;; it, and nothing is held back, so there is nothing to flush.
 (defn- generic-channel-write-from! [self b off len]
-  (check-from-index-size! (stream-array b "bs") off len)
-  (when (pos? len)
-    (let [ch (jolt.host/ref-get self :channel)
-          bb (java.nio.ByteBuffer/wrap b off len)]
-      (while (pos? (.remaining bb))
-        (when-not (pos? (.write ch bb))
-          (throw (RuntimeException. "no bytes written")))))))
+  (locking self
+    (check-from-index-size! (stream-array b "bs") off len)
+    (when (pos? len)
+      (let [ch (jolt.host/ref-get self :channel)
+            bb (java.nio.ByteBuffer/wrap b off len)]
+        (while (pos? (.remaining bb))
+          (when-not (pos? (.write ch bb))
+            (throw (RuntimeException. "no bytes written"))))))))
 
 (def ^:private channel-output-stream-methods
   {"write"
