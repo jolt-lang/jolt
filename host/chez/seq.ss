@@ -1406,12 +1406,17 @@
 ;; jolt-div2 is the Object path: every value-position, unary and boxed call.
 ;; jolt-div2-prim is the primitive one, which the back end emits for a step
 ;; with an operand jolt.passes.numeric proved a double or float (:div-prim).
-(define (jolt-nan-operand? x)
-  (or (and (flonum? x) (nan? x)) (and (jfloat? x) (nan? (jfloat-fl x)))))
+;;
+;; Numbers.isNaN: a Double's or a Float's, and no other Number is asked.
+(define-syntax jolt-nan-operand?
+  (syntax-rules ()
+    ((_ e) (let ((x e))
+             (or (and (flonum? x) (nan? x)) (and (jfloat? x) (nan? (jfloat-fl x))))))))
+;; Any zero: a BigDecimal's, and an atomic's or a proxy's too.
 (define (jolt-zero-divisor? b)
-  (or (eq? b 0)
-      (and (flonum? b) (fl= b 0.0))
-      (and (jfloat? b) (fl= (jfloat-fl b) 0.0))))
+  (if (number? b)
+      (or (eq? b 0) (and (flonum? b) (fl= b 0.0)))
+      (and (jolt-num-slow? b) (jolt-zero? b))))
 (define (jolt-div2 a b)
   (cond ((and (number? a) (number? b))
          (if (or (flonum? a) (flonum? b))
@@ -1454,18 +1459,16 @@
       (let ((c (jolt-num-cmp a b))) (if (eqv? c 0) (jolt-cmp-ordered? a b) (> c 0)))))
 ;; jolt-num-cmp answers 0 for a NaN operand, and <= and >= are false for a NaN.
 (define (jolt-cmp-ordered? a b)
-  (let ((num? (lambda (x) (let ((d (if (jfloat? x) (jfloat-fl x) x)))
-                            (not (and (flonum? d) (nan? d)))))))
-    (and (num? a) (num? b))))
+  (not (or (jolt-nan-operand? a) (jolt-nan-operand? b))))
 ;; min/max return the ORIGINAL operand (type and exactness kept, like
 ;; Numbers.min): (min 1 2.0) is 1, not 1.0. A NaN operand wins.
 (define (jolt-min2 a b)
-  (cond ((and (flonum? a) (nan? a)) a)
-        ((and (flonum? b) (nan? b)) b)
+  (cond ((jolt-nan-operand? a) a)
+        ((jolt-nan-operand? b) b)
         (else (if (jolt-lt2 a b) a b))))
 (define (jolt-max2 a b)
-  (cond ((and (flonum? a) (nan? a)) a)
-        ((and (flonum? b) (nan? b)) b)
+  (cond ((jolt-nan-operand? a) a)
+        ((jolt-nan-operand? b) b)
         (else (if (jolt-gt2 a b) a b))))
 
 ;; quot/rem/mod over the full tower: truncating division; a double operand makes
