@@ -1,0 +1,1 @@
+-Sdeps {:paths["test/errors/project/data-readers-file/src"]} -e 1
