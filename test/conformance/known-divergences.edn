@@ -2013,7 +2013,7 @@
   ;; args". jolt has one exact-integer type (:integer-box-model) and so cannot tell
   ;; a Byte from a Long at the store; it applies the byteValue narrowing there too,
   ;; in na-byte-of, the one place a value entering a byte array is narrowed. Every
-  ;; door in agrees — into-array, Arrays/fill, the untyped aset, and the hinted
+  ;; store into one agrees — Arrays/fill, the untyped aset, and the hinted
   ;; (aset ^bytes …) store jolt-baset, which falls back to that seam for anything
   ;; but an in-range fixnum. test/chez/array-backing-test.ss pins the contract
   ;; value for value; this entry records that the JVM does not share it. jolt-8eef.

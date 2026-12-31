@@ -166,8 +166,11 @@
 
 ;; --- byte elements stay signed, whichever door they came in -------------------
 (is "byte narrowing at every entry point"
-    "[(vec (byte-array [200 -1 127])) (let [a (byte-array 2)] (aset a 0 200) (aset a 1 300) (vec a)) (vec (into-array Byte/TYPE [200])) (let [a (byte-array 1)] (java.util.Arrays/fill a 200) (vec a))]"
-    "[[-56 -1 127] [-56 44] [-56] [-56]]")
+    "[(vec (byte-array [200 -1 127])) (let [a (byte-array 2)] (aset a 0 200) (aset a 1 300) (vec a)) (let [a (byte-array 1)] (java.util.Arrays/fill a 200) (vec a))]"
+    "[[-56 -1 127] [-56 44] [-56]]")
+(is "into-array casts to a byte, which 200 is not"
+    "[(vec (into-array Byte/TYPE [-56 -1 127])) (try (into-array Byte/TYPE [200]) (catch IllegalArgumentException e (ex-message e)))]"
+    "[[-56 -1 127] Value out of range for byte: 200]")
 (is "and round-trip through a String and back"
     "(let [bs (byte-array [-1 0 127 -128 65])] (vec (.getBytes (String. bs \"ISO-8859-1\") \"ISO-8859-1\")))"
     "[-1 0 127 -128 65]")
