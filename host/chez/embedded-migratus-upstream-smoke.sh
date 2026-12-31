@@ -1,18 +1,19 @@
 #!/bin/sh
 # Upstream Migratus discovers migrations inside a built binary's embedded
 # resources. Migratus comes from the library-conformance checkout
-# (JOLT_CONFORMANCE_LIBS, default ../conformance-libraries; see
-# test/conformance/libs/README.md), not from Maven, so the check needs no
-# network; like the library suites it skips when the checkout is absent.
+# (JOLT_CONFORMANCE_LIBS, default conformance-libraries beside the main checkout;
+# see test/conformance/libs/README.md), not from Maven, so the check needs no
+# network; like the library suites it fails when the checkout is absent.
 set -eu
 root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$root"
-libs="${JOLT_CONFORMANCE_LIBS:-$root/../conformance-libraries}"
-if [ ! -d "$libs/migratus/src/migratus" ]; then
-  printf 'upstream Migratus discovery skipped: no migratus checkout under %s\n' "$libs"
-  exit 0
-fi
+. host/chez/siblings-lib.sh
+libs="${JOLT_CONFORMANCE_LIBS:-$(checkout_parent "$root")/conformance-libraries}"
 case "$libs" in /*) ;; *) libs="$root/$libs" ;; esac
+if [ ! -d "$libs/migratus/src/migratus" ]; then
+  printf 'FAIL: no migratus checkout under %s (set JOLT_CONFORMANCE_LIBS)\n' "$libs" >&2
+  exit 1
+fi
 jolt="${JOLT_BIN:-target/release/jolt}"
 case "$jolt" in /*) joltabs="$jolt" ;; *) joltabs="$root/$jolt" ;; esac
 work="$(mktemp -d)"

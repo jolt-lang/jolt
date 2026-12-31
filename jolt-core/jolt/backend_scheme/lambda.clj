@@ -241,8 +241,8 @@
 ;; rerun after a failure sees, as the reference's cleared fields are null.
 (defn- fn-once-box [node arities]
   (when-let [caps (when (:once node)
-                    (let [cs (ir/once-captures node)]
-                      (seq (if (:live-names node) (captures-read node cs) cs))))]
+                    (seq (or (ir/site-names node)
+                             (captures-read node (ir/once-captures node)))))]
     (let [env (fresh-label "_once$")
           marked (when (= 1 (count arities))
                    (let [a (first arities)
@@ -498,7 +498,7 @@
       (do (swap! *fnsrc-regs* conj [nm (:src-form node) src-ns frees lives (:class node) pos])
           inner)
       (do (swap! *fnsrc-regs* conj [nm (:src-form node) src-ns frees nil (:class node) pos])
-          (fnsrc-maker-site nm frees inner)))))
+          (fnsrc-maker-site nm (ir/site-names node) inner)))))
 
 ;; A named fn references itself by name — the analyzer binds that name as a
 ;; :local in the body. letrec makes the name visible to the lambda.
@@ -705,15 +705,10 @@
         me (when (and dv ds @(:used ds)) (:me ds))]
     (bind-fn-lambda node lambda qname fnsrc-nm src-ns arities me)))
 
-;; Analyze captures after inlining. Nested functions can still carry the
-;; original source names for image restore, so ignore those cached summaries.
-(defn- without-free-names [node]
-  (ir/map-ir-children without-free-names
-                      (if (= :fn (:op node)) (dissoc node :free-names) node)))
-
+;; The method is hoisted out of the scope around the reify, so it captures every
+;; name its code reads there, those only a nested literal's site reads among them.
 (defn- reify-arity [a]
-  (let [body (without-free-names (:body a))]
-    (assoc a :captures (tree/fn-free-names [(assoc a :body body)] nil))))
+  (assoc a :captures (tree/emitted-free-names [a] nil)))
 
 (defn- bind-reify-env [index a]
   (if (empty? (:captures a))

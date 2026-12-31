@@ -316,6 +316,15 @@
 (define (rd-deref-as-int x) (jolt-int-cast (jolt-deref x)))
 (define (rd-deref-as-long x) (jolt-long-cast (jolt-deref x)))
 (define (rd-deref-as-double x) (jolt-double (jolt-deref x)))
+;; The deref a deftype, a record or a reify defines for itself, called with ARGC
+;; arguments counting the receiver: 1 is IDeref's, 3 IBlockingDeref's timed one. #f
+;; when it has none there, though it may have the other: the lookups answer a method
+;; of the name at any arity.
+(define (own-deref-method x argc)
+  (let ((m (if (jrec? x) (jrec-method-arity x "deref" argc) (reify-method-ref x "deref"))))
+    (and m
+         (or (not (procedure? m)) (bitwise-bit-set? (procedure-arity-mask m) argc))
+         m)))
 
 ;; clojure.lang.IAtom / IAtom2 — the five mutators, each the native the
 ;; clojure.core fn of the same meaning is bound to, so the CAS retry, the
@@ -731,6 +740,26 @@
                  (else (jolt-compare-to-fail o "java.lang.Character")))))
         (else (dispatch-miss obj method-name rest))))
 
+;; java.lang.Boolean interop
+(define (rd-boolean-method obj method-name rest)
+  (cond ((and (string=? method-name "booleanValue") (null? rest)) obj)
+        ((string=? method-name "toString") (jolt-str-one obj))
+        ((string=? method-name "hashCode") (jolt-hash obj))
+        ((string=? method-name "equals") (and (pair? rest) (eq? obj (car rest))))
+        ((and (string=? method-name "compareTo") (pair? rest) (null? (cdr rest)))
+         (if (boolean? (car rest))
+             (jolt-compare obj (car rest))
+             (jolt-compare-to-fail (car rest) "java.lang.Boolean")))
+        (else (dispatch-miss obj method-name rest))))
+;; APersistentVector.compareTo(Object) casts its argument inside the method.
+(define (rd-vector-compare-to v o)
+  (cond ((pvec? o) (jolt-compare v o))
+        ((user-vector? o) (pvec-compare-to v o))
+        ((jolt-nil? o)
+         (throw-jvm 'NullPointerException
+                    (jolt-null-invoke "clojure.lang.IPersistentVector.count()" "v")))
+        (else (jolt-cast-throw o "clojure.lang.IPersistentVector"))))
+
 ;; A java.util collection mutator on an immutable collection (see the arm in
 ;; record-method-dispatch-base).
 (define (rd-coll-mutator-call obj method-name rest)
@@ -759,13 +788,14 @@
 ;;  - a vector, seq or list (Sequential), or a java.util list such as an
 ;;    ArrayList, equals any Sequential or java.util.List with Util.equals
 ;;    elements, in order (APersistentVector.doEquals, ASeq.equals,
-;;    AbstractList.equals)
+;;    AbstractList.equals); a queue, any Sequential
 ;;  - a map, a defrecord or a java.util map equals any java.util.Map with the
 ;;    same keys whose values are Util.equals (APersistentMap.mapEquals,
 ;;    AbstractMap.equals); a record's type is not compared, where ='s is
 ;;  - a set, or a java.util set, equals any java.util.Set of its size all of
 ;;    whose members it holds (APersistentSet.setEquals, AbstractSet.equals)
-;; Anything else is =.
+;; Anything else is =. A sorted map or set takes a key its comparator refuses for one it
+;; does not have.
 (define (rd-util-equals? a b) (or (eq? a b) (objects-equals? a b)))
 (define (rd-java-sequential? x)
   (or (pvec? x) (cseq? x) (empty-list-t? x) (jolt-lazyseq? x)
@@ -773,6 +803,22 @@
 (define (rd-java-list? x)
   (or (rd-java-sequential? x) (rd-instance-of? "java.util.List" x)))
 (define (jolt-dot-equals obj o)
+  (if (htable-sorted? obj)
+      (sc-cce-false (lambda () (rd-coll-equals? obj o)))
+      (rd-coll-equals? obj o)))
+;; AbstractMap.equals and AbstractSet.equals: the map looks its keys up in the other one
+;; and the set the other one's members in itself, and either takes a key that is refused,
+;; for its class or as null, for a missing one. A hash map or set of jolt's refuses none.
+(define (abstract-coll-equals? obj o)
+  (if (let ((asked (if (rd-java-map? obj) o obj))) (or (pmap? asked) (pset? asked)))
+      (jolt-dot-equals obj o)
+      (false-on-throw '("java.lang.ClassCastException" "java.lang.NullPointerException")
+                      (lambda () (jolt-dot-equals obj o)))))
+;; AbstractList.equals, V being the list's elements as a vector: a List equals only a
+;; List, which a Sequential need not be (PersistentQueue is none).
+(define (abstract-list-equals? v o)
+  (and (or (pvec? o) (rd-instance-of? "java.util.List" o)) (jolt-dot-equals v o)))
+(define (rd-coll-equals? obj o)
   (cond ((or (jrec-record? obj) (pmap? obj) (htable-sorted-map? obj)
              (and (jhost? obj) (rd-java-map? obj)))
          (and (rd-java-map? o) (rd-map-equals? obj o)))
@@ -790,8 +836,8 @@
                       (and (rd-util-equals? (jolt-nth obj i) (jolt-nth o i))
                            (loop (+ i 1))))))))
         ((or (pvec? obj) (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj)
-             (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
-         (and (rd-java-list? o)
+             (jolt-queue? obj) (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
+         (and (if (jolt-queue? obj) (rd-java-sequential? o) (rd-java-list? o))
               (let loop ((a (jolt-seq obj)) (b (jolt-seq o)))
                 (cond ((jolt-nil? a) (jolt-nil? b))
                       ((jolt-nil? b) #f)
@@ -956,6 +1002,8 @@
       ;; java.lang.Character interop: (.toString \+) -> "+", etc.
       ((char? obj)
        (rd-char-method obj method-name rest))
+      ((boolean? obj)
+       (rd-boolean-method obj method-name rest))
       ;; java.util.SequencedCollection (JDK 21) over jolt's own persistent
       ;; collections — a vector / list / seq is a java.util.List, which is one.
       ;; A SET is not, sorted or otherwise (see rd-persistent-list? above), so these
@@ -1462,6 +1510,8 @@
     ((and (string=? name "listIterator") rd-list-iterator-hook (fx<=? (length args) 1))
      (and (dot-coll-builtin! obj name args dck-list)
           (list (rd-list-iterator-hook obj (dot-coll-kind-fast obj) args))))
+    ((and (string=? name "compareTo") (fx=? 1 (length args)))
+     (and (dot-coll-builtin! obj name args '(vec)) (list (rd-vector-compare-to obj (car args)))))
     (else #f)))
 ;; index of the first (or, last?, the last) element Util.equiv to x in coll's
 ;; seq order, or #f: identity first, then =, as APersistentVector.indexOf and
@@ -1594,10 +1644,9 @@
                      (jrec-field-ref obj slot))
               (jrec-field obj k))))))
 ;; A deftype method's field read and write, with the field's place in the type
-;; known: the deftype macro writes (__deftype-slot this :f I N) (or
-;; __deftype-mutable-slot, for a mutable field) and (__deftype-slot-set! this :f
-;; I N v), I the field's index and N the type's
-;; field count, so the back end can open-code the read as the per-arity slot
+;; known: a read is (__deftype-slot this :f I N) (or __deftype-mutable-slot, for a
+;; mutable field) and a set! (__deftype-slot-set! this :f I N v), I the field's index
+;; and N the type's field count, so the back end can open-code the read as the per-arity slot
 ;; accessor (jrecN-fI) -- the getfield the reference compiles a field reference
 ;; to -- behind one test: that the receiver's descriptor is the one the site
 ;; cached. These are the misses. A site caches a descriptor only after checking
@@ -1868,6 +1917,9 @@
         ((and (not (jreify? b)) (eq-ipc? b)) (coll-equiv-reify=? b a))
         ((reify-method-ref a "equals") => (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
         ((jrec? a) (jrec-equiv=? a b))
+        ;; a proxy of an abstract class has that one's
+        ((and (jreify? a) abstract-class-method-hook (abstract-class-method-hook a "equals"))
+         => (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
         (else #f)))
 ;; Claimed only when a side declares something that can answer: a reify that
 ;; overrides neither, and is no Sequential, java.util.Set or Map, is = only to itself, and leaving it unclaimed keeps it on
@@ -1877,6 +1929,21 @@
                         (reify-isa? x "java.util.Set") (reify-isa? x "java.util.Map"))
        #t))
 (register-eq-arm! (lambda (a b) (or (reify-declares-eq? a) (reify-declares-eq? b))) reify-equiv=?)
+;; Is it a reify's own rule that answers A and B, whatever arm claims the other one's
+;; type? One that declares its equality, on the left; on the right against a jrec, whose
+;; rules reify-equiv=? knows, or when it has an equiv and the left side is no collection.
+(define (reify-decides-eq? a b)
+  (or (reify-declares-eq? a)
+      (and (reify-declares-eq? b)
+           (or (jrec? a) (and (reify-method-ref b "equiv") (not (eq-ipc? a)))))))
+
+;; compare of a vector and a deftype or reify that declares IPersistentVector
+;; (records-coll.ss pvec-compare-to).
+(define (user-vector? x)
+  (or (and (jrec? x) (jrec-type-isa? x "clojure.lang.IPersistentVector"))
+      (and (jreify? x) (reify-isa? x "clojure.lang.IPersistentVector"))))
+(register-compare-arm! (lambda (a b) (and (pvec? a) (user-vector? b))) pvec-compare-to)
+
 ;; (get reify k) / (:k reify) routes to a reify's ILookup valAt — clojure.spec.alpha
 ;; reifies fspec/regex specs as clojure.lang.ILookup and reads (:args spec) off them.
 (register-get-arm! jreify?
@@ -2239,7 +2306,9 @@
 ;; seq of a type that reduces some other way (its own reduce, a CollReduce impl,
 ;; its iterator), and any other COLL as it is.
 (define (seq-walk-source coll)
-  (if (or (jrec? coll) (jreify? coll) (user-coll-reduce coll)) (jolt-seq coll) coll))
+  (cond ((and (pvec? coll) (not jolt-reduce-ext)) coll)     ; the usual one, told by one test
+        ((or (jrec? coll) (jreify? coll) (user-coll-reduce coll)) (jolt-seq coll))
+        (else coll)))
 (def-var! "jolt.host" "seq-walk-source" seq-walk-source)
 ;; set's: the reference's set runs an IReduceInit's own reduce, and else walks
 ;; the seq (reduce1).

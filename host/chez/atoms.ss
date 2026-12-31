@@ -51,10 +51,10 @@
 (define (jolt-validate-with vf v)
   (unless (jolt-nil? vf)
     (when (jolt-not
-           (guard (e ((jolt-checked-exception? (jolt-unwrap-throw e))
-                      (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
-                                                       "Invalid reference state"
-                                                       (jolt-unwrap-throw e)))))
+           (jolt-catch-when (e ((jolt-checked-exception? (jolt-unwrap-throw e))
+                                (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
+                                                                 "Invalid reference state"
+                                                                 (jolt-unwrap-throw e)))))
              (jolt-invoke1 vf v)))
       (jolt-iref-state-throw))))
 
@@ -142,6 +142,9 @@
   (cond
     ((jolt-atom? x) (jolt-atom-val x))
     ((jolt-reduced? x) (jolt-reduced-val x))
+    ;; a deftype's, record's or reify's own (records-dispatch.ss); java/concurrency.ss
+    ;; asks first where it loads
+    ((own-deref-method x 1) => (lambda (m) (jolt-invoke m x)))
     ((jolt-ref-iface? x "clojure.lang.IDeref") (abstract-method-throw x "deref"))
     ;; the reference's last resort is a Future cast: nil is a NullPointerException
     (else (jolt-cast-throw x "java.util.concurrent.Future"

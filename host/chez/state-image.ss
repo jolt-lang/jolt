@@ -618,13 +618,17 @@
 ;; has restored them (walk-pmap / walk-pset consult this table); a rebuild
 ;; before the walk would hash keys that may themselves still be legacy records.
 (define image-legacy-rehash (make-weak-eq-hashtable))
+(define image-legacy-mu (make-mutex))
+(define (image-legacy-rehash? m)
+  (and (fx>? (hashtable-size image-legacy-rehash) 0)
+       (jolt-with-mutex image-legacy-mu (hashtable-contains? image-legacy-rehash m))))
 (define (legacy-root->root r) (if (hnode-v1? r) (hnode-v1->hnode r) r))
 (define (legacy-pmap->pmap x)
   (let ((m (legacy-pmap->pmap* x)))
     ;; a v4 array map carried a v1 trie beside its order list, but comes back
     ;; as slots: only a map still in hash mode is rebuilt
     (when (and (hnode-v1? ((record-accessor (record-rtd x) 0) x)) (hnode? (pmap-root m)))
-      (hashtable-set! image-legacy-rehash m #t))
+      (jolt-with-mutex image-legacy-mu (hashtable-set! image-legacy-rehash m #t)))
     m))
 (define (legacy-pmap->pmap* x)
   (let* ((rtd (record-rtd x))
@@ -1146,13 +1150,20 @@
            (wrapper (list->cseq (list (jolt-symbol #f "fn*")
                                       (apply jolt-vector params)
                                       (image-fnsrc-form x))))
+           ;; the compile makes the fn's ns the current one, as a load loop wants it;
+           ;; the program reading the image keeps the ns it is in
+           (here (chez-current-ns))
            (wfn (guard (e (#t (jolt-throw (jolt-ex-info
                                             (string-append "image: cannot compile fn "
                                                            (image-fnsrc-name x) " in ns "
                                                            (image-fnsrc-ns x) ": "
                                                            (image-condition-text e))
                                             empty-pmap))))
-                  (ce wrapper (image-fnsrc-ns x)))))
+                  (dynamic-wind
+                    void
+                    (lambda () (ce wrapper (image-fnsrc-ns x)))
+                    (lambda ()
+                      (unless (string=? here (chez-current-ns)) (set-chez-ns! here)))))))
       (apply jolt-invoke wfn tfvs))))
 
 ;; Restore fns are tried in registration order; the first that accepts wins —
@@ -1717,7 +1728,7 @@
                             ;; on the read side a rekey verdict means the
                             ;; placement is stale: rebuild in this process
                             (if (or dirty rekey (not (eq? wm m))
-                                    (hashtable-contains? image-legacy-rehash x))
+                                    (image-legacy-rehash? x))
                                 (let ((nx (coll-unshared
                                             (image-map-in-mode (pmap-array? x) (reverse entries)))))
                                   (hashtable-set! memo x nx)
@@ -1766,7 +1777,7 @@
                                   (image-carry-meta! r wm)
                                   r)
                             (if (or dirty rekey (not (eq? wm m))
-                                    (hashtable-contains? image-legacy-rehash (pset-m x)))
+                                    (image-legacy-rehash? (pset-m x)))
                                 (let ((nx (coll-unshared (pset-from-pairs pairs))))
                                   (hashtable-set! memo x nx)
                                   (image-carry-meta! nx wm)
@@ -2668,7 +2679,7 @@
     (image-world-name-vars (jolt-image-scan (vector 'jolt-world pairs)) pairs)))
 
 (define (jolt-image-restore-world! path)
-  (hashtable-clear! image-restore-stub-tbl)
+  (jolt-with-mutex image-restore-stub-mu (hashtable-clear! image-restore-stub-tbl))
   (let ((w (jolt-image-read path)))
     (unless (and (vector? w) (fx=? (vector-length w) 2) (eq? (vector-ref w 0) 'jolt-world))
       (jolt-throw (jolt-ex-info
@@ -2697,10 +2708,9 @@
               ;; rebuilt closure, still names the first.
               (image-walk v (lambda (o pth)
                               (when (image-stub? o)
-                                (hashtable-set! image-restore-stub-tbl
-                                                (image-stub-id o)
-                                                (cons o (or (image-world-path-var pv (image-stub-path o))
-                                                            k))))))
+                                (let ((entry (cons o (or (image-world-path-var pv (image-stub-path o)) k))))
+                                  (jolt-with-mutex image-restore-stub-mu
+                                    (hashtable-set! image-restore-stub-tbl (image-stub-id o) entry))))))
               (var-root-set! cell v)
               (var-cell-defined?-set! cell #t)
               (set! n (fx+ n 1)))))
@@ -2713,9 +2723,10 @@
 ;; be reached after the fact (the caller holds the graph), so resolvers must be
 ;; registered before read-image for those; this table is the WORLD workflow.
 (define image-restore-stub-tbl (make-eqv-hashtable))
+(define image-restore-stub-mu (make-mutex))
 
 (define (jolt-image-stubs)
-  (let-values (((ks vs) (hashtable-entries image-restore-stub-tbl)))
+  (let-values (((ks vs) (jolt-with-mutex image-restore-stub-mu (hashtable-entries image-restore-stub-tbl))))
     (let loop ((i 0) (acc '()))
       (if (fx>=? i (vector-length ks))
           (apply jolt-vector
@@ -2811,7 +2822,7 @@
       (values r count))))
 
 (define (jolt-image-resolve-stub! id value)
-  (let ((e (hashtable-ref image-restore-stub-tbl id #f)))
+  (let ((e (jolt-with-mutex image-restore-stub-mu (hashtable-ref image-restore-stub-tbl id #f))))
     (unless e
       (jolt-throw (jolt-ex-info
                     (string-append "image: no unresolved stub #"
@@ -2826,7 +2837,7 @@
                            (substring k (fx+ slash 1) (string-length k)))))
       (let-values (((nr cnt) (image-replace-stub (var-cell-root cell) (car e) value)))
         (var-root-set! cell nr)
-        (hashtable-delete! image-restore-stub-tbl id)
+        (jolt-with-mutex image-restore-stub-mu (hashtable-delete! image-restore-stub-tbl id))
         cnt))))
 
 (def-var! "jolt.host" "image-dump-world!" jolt-image-dump-world!)

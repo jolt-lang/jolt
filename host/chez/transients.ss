@@ -478,7 +478,7 @@
 (define jolt-assoc!
   (case-lambda
     ((t)
-     (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/assoc!"))
+     (jolt-arity-error-name "clojure.core/assoc!" 1))
     ((t k v) (jolt-assoc-one! t k v))
     ((t k1 v1 k2 v2) (jolt-assoc-one! (jolt-assoc-one! t k1 v1) k2 v2))
     ((t . kvs0)
@@ -494,9 +494,7 @@
         (jolt-trans-check t "assoc!")
         (let ((kvs (assoc-pad kvs0)))
           (when (odd? (length kvs))
-            (throw-jvm (quote ArityException)
-                       (string-append "Wrong number of args (" (jvm-arity-count (fx+ 1 (length kvs0)))
-                                      ") passed to: clojure.core/assoc!")))
+            (jolt-arity-error-name "clojure.core/assoc!" (fx+ 1 (length kvs0))))
           (case (jolt-transient-kind t)
             ((map) (let lp ((xs kvs)) (unless (null? xs) (tmap-put! t (car xs) (cadr xs)) (lp (cddr xs)))) t)
             ((vec) (let lp ((xs kvs)) (unless (null? xs) (tvec-assoc1! t (car xs) (cadr xs)) (lp (cddr xs)))) t)
@@ -509,7 +507,7 @@
 (define (jolt-dissoc! t . ks)
   (cond
     ((null? ks)
-     (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/dissoc!"))
+     (jolt-arity-error-name "clojure.core/dissoc!" 1))
     ((jrec-trans-method t "without")
      => (lambda (m) (fold-left (lambda (acc k) (jolt-invoke m acc k)) t ks)))
     (else

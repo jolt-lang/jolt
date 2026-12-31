@@ -781,6 +781,15 @@
                               #x7ff0000000000000
                               (* mant #x20000000))))
         (sa-f32-bits->flonum b))))
+;; The float nearest the exact rational Q, rounded once, as a flonum. Rounding to
+;; a double first can land halfway between two floats, and then round the wrong
+;; way. An integer a double holds exactly has no such first step.
+(define (exact->single q)
+  (cond ((and (fixnum? q) (fx<=? -9007199254740992 q 9007199254740992)) (flsingle (fixnum->flonum q)))
+        ((< q 0) (fl- (exact->single (- q))))   ; -0.0 when nothing is left of it
+        ((>= q 340282366920938463463374607431768211456) +inf.0) ; 2^128
+        ((<= (* q 1427247692705959881058285969449495136382746624) 1) 0.0) ; 2^-150, a tie with 0
+        (else (bits->flt (flt-mag->bits q)))))
 (define (jolt-float->int-bits x) (u32->s32 (flt->bits (jolt-float->flonum x))))
 ;; A signaling float NaN. A float is held as the double it widens to, and the
 ;; JVM's widening (f2d) quiets a signaling NaN, so (double f) has to answer the

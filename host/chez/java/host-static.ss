@@ -385,32 +385,19 @@
     ("future-task" "cancel" 1)
     ("future-task" "get" 0 2)
     ("hashset" "toArray" 0 1)
-    ;; java.util.stream (streams.ss). The primitive streams take no comparator
-    ;; (sorted/max/min are nullary), have no 3-argument reduce or 1-argument
-    ;; collect, and toArray takes no generator.
+    ;; java.util.stream (streams.ss). The primitive streams have no 3-argument
+    ;; reduce or 1-argument collect, and toArray takes no generator.
     ("stream" "collect" 1 3)
-    ("stream" "max" 1)
-    ("stream" "min" 1)
     ("stream" "reduce" 1 2 3)
-    ("stream" "sorted" 0 1)
     ("stream" "toArray" 0 1)
     ("int-stream" "collect" 3)
-    ("int-stream" "max" 0)
-    ("int-stream" "min" 0)
     ("int-stream" "reduce" 1 2)
-    ("int-stream" "sorted" 0)
     ("int-stream" "toArray" 0)
     ("long-stream" "collect" 3)
-    ("long-stream" "max" 0)
-    ("long-stream" "min" 0)
     ("long-stream" "reduce" 1 2)
-    ("long-stream" "sorted" 0)
     ("long-stream" "toArray" 0)
     ("double-stream" "collect" 3)
-    ("double-stream" "max" 0)
-    ("double-stream" "min" 0)
     ("double-stream" "reduce" 1 2)
-    ("double-stream" "sorted" 0)
     ("double-stream" "toArray" 0)
     ("in-stream" "mark" 1)
     ("in-stream" "read" 0 1 3)
@@ -1282,6 +1269,28 @@
                             (walk (fx+ i 1) (cons n seen)
                                   (cons (cons n (vector-ref procs i)) acc))))))))))))
 
+;; An overload that behaves differently from the method its name reaches has a row
+;; of its own, NAME(parameters), which a call the compiler resolved to it takes
+;; (records-interop.ss method-overload-entries). The one of the two that OBJ answers
+;; such a call of ARGC arguments by: its own row for ENTRY, its class's default for
+;; it when the shim has neither, or, when a proxy writes no NAME, that of the class
+;; under it. A type defined in Clojure has one method of the name for every
+;; overload, and so may a library's shim.
+(define (host-overload-name obj entry name argc)
+  (cond ((jhost? obj)
+         (let ((tag (jhost-tag obj)))
+           (cond ((host-method-ref tag entry) entry)
+                 ((host-method-ref tag name) name)
+                 ((and iface-default-hook (iface-default-hook obj entry argc)) entry)
+                 (else name))))
+        ((or (not (jreify? obj)) (reify-method-ref obj name)) name)
+        ((jreify-delegate obj) => (lambda (d) (host-overload-name d entry name argc)))
+        ((and abstract-class-method-hook (abstract-class-method-hook obj entry)) entry)
+        (else name)))
+(define (overload-row-name? name)
+  (let loop ((i (fx- (string-length name) 1)))
+    (and (fx>=? i 0) (or (char=? (string-ref name i) #\() (loop (fx- i 1))))))
+
 ;; ---- bean properties ---------------------------------------------------------
 ;; clojure.core/bean reads a value's JavaBean properties: each no-arg getX/isX
 ;; method, keyed by the decapitalized rest (getStackTrace -> :stackTrace), plus
@@ -1539,7 +1548,9 @@
 ;; per-instance state (an enum constant, a reify's toString, a proxy's delegate),
 ;; so they walk in full as before. A LIBRARY arm (__register-str!, __register-pr!)
 ;; is code this file cannot vouch for, so it is kept in every narrowed walk and
-;; asked live, in its place.
+;; asked live, in its place, as is any runtime arm that looks at more than the
+;; type (print-arm-live!). test/chez/host-registry-test.ss asks every arm about
+;; values that differ only in what they hold, and fails for one that should be.
 ;;
 ;; A narrowed walk is cached against the registry list it came from and the
 ;; invalidation epoch: registering an arm conses a new list, so a cached walk
@@ -1996,6 +2007,18 @@
 (define (jolt-host-site-call1 site obj name a) (host-site-call site obj name (a)))
 (define (jolt-host-site-call2 site obj name a b) (host-site-call site obj name (a b)))
 (define (jolt-host-site-call3 site obj name a b c) (host-site-call site obj name (a b c)))
+;; A call resolved to the overload ENTRY of NAME (host-overload-name). The site
+;; keeps the row it took under the receiver's tag, which decides between the two.
+(define-syntax host-overload-site-call
+  (syntax-rules ()
+    ((_ site obj entry name (a ...))
+     (let ((f (and (jhost? obj) (host-site-hit site obj))))
+       (if f
+           (f obj a ...)
+           (host-site-call site obj (host-overload-name obj entry name (length '(a ...))) (a ...)))))))
+(define (jolt-host-overload-site-call1 site obj entry name a) (host-overload-site-call site obj entry name (a)))
+(define (jolt-host-overload-site-call2 site obj entry name a b) (host-overload-site-call site obj entry name (a b)))
+(define (jolt-host-overload-site-call3 site obj entry name a b c) (host-overload-site-call site obj entry name (a b c)))
 
 ;; java.lang.Number method surface (the boxed-number methods cljc code calls). The
 ;; integer projections wrap modulo their width (ring-codec relies on byteValue
@@ -2067,7 +2090,7 @@
     ("intValue" (num-integral n 32))
     ("longValue" (num-integral n 64))
     ("doubleValue" (or (num-flo n) (inexact (jolt-need-num n))))
-    ("floatValue" (make-jfloat (flsingle (or (num-flo n) (inexact (jolt-need-num n))))))
+    ("floatValue" (jolt-unchecked-float n))
     ;; Comparable.compareTo, shared with the Gambit host (records-interop.ss)
     ("compareTo" (jolt-num-compare-to n (car args)))
     ("numerator" (if (num-ratio? n) (numerator n) (dispatch-miss n "numerator" args)))

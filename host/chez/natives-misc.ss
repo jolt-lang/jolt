@@ -149,9 +149,9 @@
 ;; parse-uuid: UUID/fromString, with nil for a string it refuses and an error on a
 ;; non-string.
 (define (jolt-parse-uuid s)
-  (cond ((jolt-nil? s) (throw-jvm (quote NullPointerException) jolt-nil))   ; parse-uuid's (.length s)
-        ((not (string? s)) (throw-jvm (quote ClassCastException) (string-append (jolt-final-str s) " cannot be cast to java.lang.String")))
-        (else (let ((u (uuid-parse s))) (if (string? u) jolt-nil u)))))
+  (if (string? s)
+      (let ((u (uuid-parse s))) (if (string? u) jolt-nil u))
+      (jolt-cast-throw s "java.lang.String" (jolt-null-invoke "String.length()" "name"))))
 
 ;; uuid? / random-uuid / parse-uuid are OVERLAY fns (they read :jolt/type), so
 ;; the prelude would clobber a def-var! here — they're asserted in post-prelude.ss.

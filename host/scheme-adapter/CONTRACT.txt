@@ -549,6 +549,10 @@ sa-hi32->flonum
 # jolt's range-classed integer model rather than a BigInt. Chez reads it off the
 # object's bigits; a host may answer with two compares.
 sa-bignum-s64?
+# (sa-record-rtd x): the exact type of record x, an object that is eq? for every
+# record of that type and for no other's, or #f when x is no record. seq.ss keys
+# the numbers that are not the target's own by it.
+sa-record-rtd
 # (sa-define-sourced-syntax name transformer) (added for jolt-1q1xz):
 # define-syntax, except that the forms the transformer's template makes carry
 # the source position of the use, so a frame stopped at a call the expansion

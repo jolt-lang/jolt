@@ -156,7 +156,7 @@
         (hashtable-delete! chez-record-type-tbl tag)))
     (hashtable-delete! type-registry tag)
     (hashtable-delete! type-method-index tag)
-    (hashtable-delete! type-class-memo tag)
+    (jolt-with-mutex type-class-memo-mu (hashtable-delete! type-class-memo tag))
     (hashtable-delete! clone-registry tag)
     ;; bumped AFTER the tables change: a derived vector (records-coll.ss
     ;; jrdesc-derive-ifc) reads the epoch before it reads them, so one derived
@@ -673,7 +673,8 @@
         ;; the one fn-class-tags keeps per class, so dispatch memoizes on it.
         ((and (procedure? obj)
               (or (procedure-class-name-hook obj)
-                  (let ((p (hashtable-ref proc-name-tbl obj #f)))
+                  ;; a miss may be another thread growing the table: ask again under its lock
+                  (let ((p (or (hashtable-ref proc-name-tbl obj #f) (and jolt-mt? (proc-name-of obj)))))
                     (and p (var-fn-class-name (car p) (cdr p))))))
          => fn-class-tags)
         ;; a value-layer shim value (java.time.*, URI, ByteBuffer, java.io reader/
@@ -808,6 +809,19 @@
   (lambda args
     (throw-jvm 'ClassCastException
                (string-append "class java.lang.Class cannot be cast to class clojure.lang.IFn (" tag ")"))))
+;; fn? is (instance? clojure.lang.Fn x) on the JVM, so a deftype or reify that
+;; declares the Fn marker answers true too, as instance? already does here
+;; (own-type-declares? is records-interop.ss's, loaded later), and a type's token is
+;; no fn. Every token runs the one code object of the lambda above, so a procedure
+;; that runs another is a fn without a look in the table. Where procedures answer no
+;; code (Gambit) each is looked up.
+(define jolt-fn?
+  (let ((token-code (sa-procedure-code (make-type-token ""))))
+    (lambda (x)
+      (if (procedure? x)
+          (not (and (eq? (sa-procedure-code x) token-code) (deftype-ctor-tag x)))
+          (own-type-declares? "clojure.lang.Fn" x)))))
+(def-var! "clojure.core" "fn?" jolt-fn?)
 ;; the constructor of the type TOKEN names: what (Name. ...) calls and ->Name holds
 (define (deftype-factory token)
   (hashtable-ref class-ctors-tbl (deftype-ctor-tag token) #f))
@@ -864,9 +878,7 @@
                                (r (if (jolt-nil? ext) r (jrec-assoc-entries r ext))))
                           (if (jolt-nil? m) r (jolt-with-meta r m))))
                        (else
-                        (throw-jvm (quote ArityException)
-                          (string-append "Wrong number of args (" (jvm-arity-count n)
-                                         ") passed to: " ctor-name)))))))
+                        (jolt-arity-error-name ctor-name n))))))
            ;; the positional arity, straight to the native per-field-count ctor —
            ;; see jrec-fixed-ctor
            (co (and (exists (lambda (x) x) (vector->list prim-flags))
@@ -1056,7 +1068,7 @@
                                      (else (loop (cdr ks) (cons (car ks) acc)))))))
                 (hashtable-delete! ti proto)
                 (tmi-drop! tag proto methods)
-                (hashtable-delete! type-class-memo tag)
+                (jolt-with-mutex type-class-memo-mu (hashtable-delete! type-class-memo tag))
                 (set! dropped (cons (cons tag (cons pi methods)) dropped))))))
         (hashtable-keys type-registry)))
     (let ((retired (retired-descs))
@@ -1399,7 +1411,7 @@
                     (if (string=? fqn proto-name)
                         (string-append (jch-munge-segments (chez-current-ns)) "." proto-name)
                         fqn))))))
-    (jch-mark-interface! iface)
+    (jch-declare-interface! iface)
     (jch-register-supers! (string-append (chez-current-ns) "." type-name) (list iface)))
   jolt-nil)
 

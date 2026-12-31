@@ -176,6 +176,18 @@
            :jvm "[false :index]"
            :jolt "[false false]"}
    :note "Verified against Clojure 1.12.6 on JDK 27."}
+  ;; (.remove l x) is remove(int) or remove(Object) by what the JVM's compiler knows
+  ;; of l and x. jolt knows what the common JDK methods return (records-interop.ss
+  ;; register-call-classes!); where the target or the argument comes from any other
+  ;; one, an integer stays an index, as it is for a method that returns a primitive.
+  {:category :host-model
+   :behavior ".remove on a typed list of an integer that a method jolt does not know the result type of returned"
+   :jvm "remove(Object) when the method returns a reference, remove(int) when it returns a primitive"
+   :jolt "remove(int)"
+   :check {:expr "(load-string \"(def KdRm 0) (let [l (java.util.ArrayList. [5 1 0])] (.remove l (.getRawRoot #'KdRm)) (vec l))\")"
+           :jvm "[5 1]"
+           :jolt "[1 0]"}
+   :note "Pass the value through a Clojure fn, (identity x), or bind it to a ^Object local, and both take the element; cast it, (int x), and both take the index. A list that such a method returned is the same case from the other side: the JVM removes the element for any argument."}
   ;; A persistent map's entrySet is a set built from its entries (apersistent-map.ss),
   ;; so it is asked by hash; APersistentMap's own looks the key up in the map.
   {:category :host-model
@@ -351,6 +363,31 @@
            :jvm "throws IllegalArgumentException"
            :jolt "5"}
    :note "Inside the type's methods both reach it, on this or on another instance hinted as the type. Class.getFields lists it here as a public field."}
+;; A mutable field in a try or loop outside return position. The JVM compiles such a
+;; try or loop as a fn of its own, which captures the field's value. jolt has the code
+;; inline and needs no closure for it, so the name is the field there as elsewhere in
+;; the method.
+  {:category :permissive
+   :behavior "a mutable field used in a try that is not in return position, or in a loop whose value is used"
+   :jvm "set! is refused — Cannot assign to non-mutable: x — and a read answers the value from before the try or loop"
+   :jolt "set! sets the field, and a read answers its value at the time"
+   :check {:expr "(do (defprotocol MutP (mut-bump [t]) (mut-try [t]) (mut-loop [t]))
+                     (deftype MutR [^:unsynchronized-mutable x] MutP
+                       (mut-bump [t] (set! x (inc x)) nil)
+                       (mut-try [t] (let [y (try (mut-bump t) x (catch Exception e nil))] [y x]))
+                       (mut-loop [t] (let [y (loop [i 0] (if (< i 3) (do (mut-bump t) (recur (inc i))) x))] [y x])))
+                     (defn mut-eval [body]
+                       (try (eval (list 'deftype 'MutS [(with-meta 'x {:unsynchronized-mutable true})]
+                                        'clojure.lang.IDeref (list 'deref ['_] body)))
+                            (deref (eval '(MutS. 1)))
+                            (catch Exception e :refused)))
+                     [(mut-try (MutR. 1)) (mut-loop (MutR. 1))
+                      (mut-eval '(let [y (try (set! x 2) (catch Exception e 3))] [x y]))
+                      (mut-eval '(let [y (loop [i 0] (if (< i 3) (do (set! x (inc x)) (recur (inc i))) i))] [x y]))
+                      (mut-eval '(do (try (set! x 2) (catch Exception e 3)) x))])"
+           :jvm "[[1 2] [1 4] :refused :refused :refused]"
+           :jolt "[[2 2] [4 4] [2 2] [4 3] 2]"}
+   :note "In return position, and for a loop that is a statement, both work on the field. In a fn literal, a lazy-seq or a reify both capture the value and refuse set!. The read differs only when another method, or another thread, sets the field during the try or loop."}
 ;; The same cast at the binding, seen through a float parameter. The JVM
 ;; resolves (Float/isNaN x) against the hint, isNaN(float) by way of double, but
 ;; a local bound to an Object init is still emitted boxed, so RT.floatCast
@@ -2013,7 +2050,7 @@
   ;; args". jolt has one exact-integer type (:integer-box-model) and so cannot tell
   ;; a Byte from a Long at the store; it applies the byteValue narrowing there too,
   ;; in na-byte-of, the one place a value entering a byte array is narrowed. Every
-  ;; door in agrees — into-array, Arrays/fill, the untyped aset, and the hinted
+  ;; store into one agrees — Arrays/fill, the untyped aset, and the hinted
   ;; (aset ^bytes …) store jolt-baset, which falls back to that seam for anything
   ;; but an in-range fixnum. test/chez/array-backing-test.ss pins the contract
   ;; value for value; this entry records that the JVM does not share it. jolt-8eef.

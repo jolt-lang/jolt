@@ -14,6 +14,7 @@
   Portable Clojure: kernel-tier fns + seed primitives only."
   (:require [jolt.host :refer [inline-enabled? guarded-inline? inference-enabled? record-shapes protocol-methods
                                stash-inline! var-redefined? site-const-salt form-char? form-literal?]]
+            [jolt.analyzer.tree :as tree]
             [jolt.passes.fold :refer [const-fold]]
             [jolt.passes.numeric :as numeric]
             [jolt.passes.inline :refer [inline-node flatten-lets scalar-replace direct-call-edges
@@ -132,7 +133,9 @@
 ;; entering and the node leaving the pass pipeline against the jolt.ir schema and
 ;; prints any problem (unknown :op, missing required key) — a fast way to catch a
 ;; pass or analyzer producing malformed IR, which the TOTAL child-walk would
-;; otherwise turn into a silent no-op. Off, and free, otherwise (read once at load).
+;; otherwise turn into a silent no-op. A form that reads a local nothing in it binds
+;; is a problem too: a pass dropped a binding something still names, and the emitted
+;; code would read a Scheme global. Off, and free, otherwise (read once at load).
 ;; jolt.host/getenv and jolt.ir/tree-problems (new on jolt.ir) are referenced
 ;; fully-qualified, not :refer'd. A qualified ref resolves against what the
 ;; compiling runtime has ALREADY loaded: a name it cannot see is not late-bound,
@@ -167,7 +170,9 @@
     (f)))
 (defn- report-ir! [phase node]
   (run! (fn [p] (println (str "IR-VALIDATE [" phase "] " p)))
-        (jolt.ir/tree-problems node)))
+        (concat (jolt.ir/tree-problems node)
+                (map (fn [nm] (str "local " nm " is read outside any binding of it"))
+                     (tree/emitted-free-names [{:params [] :body node}] nil)))))
 
 ;; A ^Record hint the program wrote becomes a type test around the hinted
 ;; body (types/narrow.clj guard-declared-records): the inference that follows trusts

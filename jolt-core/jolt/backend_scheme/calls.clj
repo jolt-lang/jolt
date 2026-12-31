@@ -126,13 +126,41 @@
 ;; Build a call from operand strings, forcing left-to-right evaluation when
 ;; needed. `nodes`/`strs` are the operands (parallel); `build` receives the
 ;; operand strings to splice (temps when wrapped, raw otherwise) and returns the
-;; call. Operands that don't need ordering are passed through inline.
+;; call. Operands that don't need ordering are passed through inline, so `build`
+;; writes each of them once, where it always runs; one that repeats an operand or
+;; puts it in a branch takes them through bound-call.
 (defn ordered-call [nodes strs build]
   (if (needs-order? nodes)
     (let [tmps (mapv (fn [_] (fresh-label "_a$")) strs)
           binds (str/join " " (map (fn [t a] (str "(" t " " a ")")) tmps strs))]
       (str "(let* (" binds ") " (build tmps) ")"))
     (build strs)))
+
+;; Is S a name or a number: text that computes nothing, so writing it twice, or
+;; where it may not run, changes no answer?
+(defn- simple-operand? [s]
+  (and (pos? (count s))
+       (not (some #{\( \) \space \newline \tab \" \' \# \| \;} s))))
+;; STRS with each operand that is more than that bound to a label: the texts to
+;; splice, and the bindings.
+(defn- bind-operands [strs]
+  (let [bound (mapv (fn [s] (if (simple-operand? s) [s nil] (let [t (fresh-label "_la$")] [t s]))) strs)]
+    [(mapv first bound)
+     (apply str (keep (fn [[t s]] (when s (str " (" t " " s ")"))) bound))]))
+(defn- bound-call [strs build]
+  (let [[names binds] (bind-operands strs)]
+    (if (= "" binds) (build names) (str "(let* (" (subs binds 1) ") " (build names) ")"))))
+
+;; The operands of a comparison of three or more, which is a chain: pairs compared
+;; until one fails, with each middle operand in two of them. Clojure evaluates every
+;; operand, once, before it compares any.
+(def ^:private comparison-ops #{"<" ">" "<=" ">=" "=" "=="})
+;; The :order-args of a call: a fn of the BUILD that ordered-call describes. NOP is
+;; the call's native op, if it is one.
+(defn call-orderer [nop fnode arg-nodes args]
+  (if (and nop (> (count args) 2) (contains? comparison-ops (:name fnode)))
+    (fn [build] (ordered-call arg-nodes args (fn [as] (bound-call as build))))
+    (fn [build] (ordered-call arg-nodes args build))))
 
 ;; ordered-call a row at a time, for a call too long to bind in one let*
 ;; (literals.clj large-ordered-call): a fn of a row's start and end index and its
@@ -239,8 +267,8 @@
     (cond
       (and (contains? #{"<" "<=" ">" ">=" "==" "="} nm) (> (count args) 2))
       ;; a chained comparison (<= a b c) means (and (<= a b) (<= b c)); the fast
-      ;; binary op is 2-ary, so expand rather than pass 3+ args to it. order-args
-      ;; binds each operand to a temp once, so reusing a temp across pairs is safe.
+      ;; binary op is 2-ary, so expand rather than pass 3+ args to it. A chain's
+      ;; order-args (call-orderer) hands over names, safe in two pairs or in none.
       (order-args (fn [as]
         (str "(and " (str/join " " (map (fn [pair] (str "(" op " " (first pair) " " (second pair) ")"))
                                         (partition 2 1 as))) ")")))
@@ -327,16 +355,10 @@
 ;; call of the symbol (it does so when the operands are simple). A root that has
 ;; since become a map, keyword or multimethod goes through jolt-invoke; the
 ;; operands are bound first so neither arm copies their text.
-(defn- simple-operand? [s]
-  (and (pos? (count s))
-       (not (some #{\( \) \space \newline \tab \" \' \# \| \;} s))))
 (defn- linked-call [callee operand-strs]
   (let [p (fresh-label "_lp$")
-        bound (mapv (fn [s] (if (simple-operand? s) [s nil] (let [t (fresh-label "_la$")] [t s])))
-                    operand-strs)
-        names (mapv first bound)
-        binds (str "(" p " " callee ")"
-                   (apply str (keep (fn [[t s]] (when s (str " (" t " " s ")"))) bound)))
+        [names bound] (bind-operands operand-strs)
+        binds (str "(" p " " callee ")" bound)
         args (if (seq names) (str " " (str/join " " names)) "")]
     (str "(let (" binds ") (if (" (unsafe-prefix) "procedure? " p ") (" p args
          ") (jolt-invoke " p args ")))")))
@@ -539,7 +561,6 @@
 ;; the numeric pass chose. Not a comparison: it takes fl operands and carries the
 ;; same :num-kind, and answers a boolean. A :long is no flonum either, and may be
 ;; a bignum.
-(def ^:private comparison-ops #{"<" ">" "<=" ">=" "=" "=="})
 (defn flonum-node? [node]
   (and (map? node)
        (or (and (= :const (:op node)) (double? (:val node)))

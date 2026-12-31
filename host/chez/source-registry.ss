@@ -317,7 +317,8 @@
 ;; namespace is its fn's, which the walk already has.
 (define jolt-baked-marker-tables (make-hashtable string-hash string=?))   ; ns -> table
 (define (jolt-register-marker-table! nses table)
-  (for-each (lambda (ns) (hashtable-set! jolt-baked-marker-tables ns table)) nses))
+  (jolt-with-mutex source-registry-mu
+    (for-each (lambda (ns) (hashtable-set! jolt-baked-marker-tables ns table)) nses)))
 (define (jolt-baked-marker-table ns)
   (and (string? ns) (hashtable-ref jolt-baked-marker-tables ns #f)))
 
@@ -747,9 +748,10 @@
           ;; content-keyed: exact (never stale), and a backtrace resolves many
           ;; frames against the same generated text. Cap at 16 entries so a
           ;; long-lived process can't accumulate every file it ever touched.
-          (when (fx>=? (hashtable-size jolt-marker-cache-text) 16)
-            (hashtable-clear! jolt-marker-cache-text))
-          (hashtable-set! jolt-marker-cache-text text tbl)
+          (jolt-with-mutex source-registry-mu
+            (when (fx>=? (hashtable-size jolt-marker-cache-text) 16)
+              (hashtable-clear! jolt-marker-cache-text))
+            (hashtable-set! jolt-marker-cache-text text tbl))
           (jolt-marker-line-from-table tbl offset))))))
 
 ;; --- eval-path source registry -------------------------------------------------
@@ -1273,7 +1275,8 @@
          (entry (hashtable-ref jolt-marker-cache-file path #f)))
     (unless (and entry (= (car entry) mtime))
       (set! entry (cons mtime (read-table)))
-      (hashtable-set! jolt-marker-cache-file path entry))
+      (jolt-with-mutex source-registry-mu
+        (hashtable-set! jolt-marker-cache-file path entry)))
     (jolt-marker-line-from-table (cdr entry) offset)))
 (define (jolt-marker-line-in-file path offset)
   (jolt-marker-entry-line (jolt-marker-entry-in-file path offset)))

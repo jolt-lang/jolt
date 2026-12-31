@@ -1121,24 +1121,24 @@
 
 ;; Run THUNK, and if it raises a read diagnostic with no position, fill in the one
 ;; at index I, the reader standing at K (rdr-stop). Used at the collection-literal
-;; and metadata sites only — a `guard` captures
+;; and metadata sites only — catching captures
 ;; a continuation on every call, so paying it per map and per set is a different
 ;; proposition from paying it per keyword, and the token readers thread the index
 ;; instead.
 (define (rdr-at s i k thunk)
-  (guard (e ((rdr-positionless-read-error? e)
-             (rdr-stop-at! s k 'token)
-             (let-values (((line col) (rdr-line-col-at s i)))
-               (let ((v (jolt-unwrap-throw e)))
-                 ;; The CLASS is carried over, not rebuilt as an ExceptionInfo:
-                 ;; adding a position must not change what a catch clause matches.
-                 (jolt-throw
-                  (make-jolt-ex-info-record
-                   (jolt-ex-info-record-class-name v)
-                   (jolt-ex-info-record-message v)
-                   (jolt-ex-info-record-cause v)
-                   (rdr-diagnostic-data (rdr-read-error-kind e) line col)
-                   0))))))
+  (jolt-catch-when (e ((rdr-positionless-read-error? e)
+                       (rdr-stop-at! s k 'token)
+                       (let-values (((line col) (rdr-line-col-at s i)))
+                         (let ((v (jolt-unwrap-throw e)))
+                           ;; The CLASS is carried over, not rebuilt as an ExceptionInfo:
+                           ;; adding a position must not change what a catch clause matches.
+                           (jolt-throw
+                            (make-jolt-ex-info-record
+                             (jolt-ex-info-record-class-name v)
+                             (jolt-ex-info-record-message v)
+                             (jolt-ex-info-record-cause v)
+                             (rdr-diagnostic-data (rdr-read-error-kind e) line col)
+                             0))))))
     (thunk)))
 
 (define (rdr-read-error-of e)
@@ -3079,15 +3079,19 @@
 (define (jolt-parse-next-arriving s i n resume! next-line!)
   ;; #f when S ends before a form does, and there may be more
   (define (parse s ended?)
+    (define (cut-short? e) (and (not ended?) (rdr-eof-error? e)))
     (let ((stop (string-length s)))
-      (guard (e ((and (not ended?) (rdr-eof-error? e)) #f)
-                ;; no clause: the error goes on from where it was raised
-                ((begin (jolt-invoke resume! s stop) #f) #f))
-        (let ((r (rdr-read-one s i (numbering-origin n s) #f #f #f
-                               (lambda (k peek?) (set! stop k)))))
-          (cond (r (jolt-vector s (cdr r) (car r)))
-                (ended? (jolt-vector s jolt-nil jolt-nil))
-                (else #f))))))
+      (jolt-catch-when (e ((cut-short? e) #f))
+        (with-exception-handler
+          (lambda (e)
+            (unless (cut-short? e) (jolt-invoke resume! s stop))
+            (raise-continuable e))
+          (lambda ()
+            (let ((r (rdr-read-one s i (numbering-origin n s) #f #f #f
+                                   (lambda (k peek?) (set! stop k)))))
+              (cond (r (jolt-vector s (cdr r) (car r)))
+                    (ended? (jolt-vector s jolt-nil jolt-nil))
+                    (else #f))))))))
   (let try ((s s) (depth 0) (mode 'code) (from i))
     (or (parse s #f)
         (let-values (((depth mode closed?) (arriving-scan s from depth mode)))

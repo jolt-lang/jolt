@@ -201,6 +201,13 @@
   (check "child predicate excludes base instance" (dog? (make-animal "rex")) #f)
   (check "parent accessor on child" (animal-name (make-dog "rex" 3)) "rex")
   (check "mutable field set!" (let ((d (make-dog "rex" 3))) (dog-age-set! d 4) (dog-age d)) 4)
+  (check "sa-record-rtd is one object per record type, #f for no record"
+         (let ((type sa-record-rtd))
+           (list (and (type (make-dog "rex" 3)) #t)
+                 (eq? (type (make-dog "rex" 3)) (type (make-dog "ace" 4)))
+                 (eq? (type (make-dog "rex" 3)) (type (make-animal "rex")))
+                 (type 1) (type "s") (type (vector "a")) (type (vector))))
+         '(#t #t #f #f #f #f #f))
   (check "immutable field has no setter (unbound)" (not (guard (e (#t #f)) (eval 'animal-name-set! (interaction-environment)) #t)) #t)
   (check "wrong-arity ctor raises" (guard (e (#t (condition-message e))) (make-dog "rex") "no-raise") "wrong number of arguments"))
 
@@ -348,7 +355,21 @@
   (check "condition? on non-error" (condition? 42) #f)
   (check "message-condition? on non-error" (message-condition? 42) #f)
   (check "condition-message on non-error -> #f" (condition-message 42) #f)
-  (check "condition-irritants on non-error -> '()" (condition-irritants 42) '()))
+  (check "condition-irritants on non-error -> '()" (condition-irritants 42) '())
+  ;; a handler that raises, or passes its exception on, reaches the one outside it
+  (let ((calls 0))
+    (define (seen raise-on)
+      (set! calls 0)
+      (call/cc
+        (lambda (k)
+          (guard (e (#t (list e calls)))
+            (with-exception-handler
+              (lambda (e)
+                (set! calls (+ calls 1))
+                (if (> calls 3) (k 'called-itself) (raise-on e)))
+              (lambda () (raise 'x)))))))
+    (check "a handler's own raise goes to the handler outside" (seen (lambda (e) (raise (list 'from e)))) '((from x) 1))
+    (check "raise-continuable in a handler goes to the handler outside" (seen raise-continuable) '(x 1))))
 
 (define (test-threads)
   (printf "== thread mappings ==\n")

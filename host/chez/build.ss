@@ -1466,11 +1466,10 @@
     (reverse ns-nodes)))
 
 ;; Strings emitted before each app ns's forms, replaying what the source loader
-;; does per file: (1) set chez-current-ns so runtime ns-sensitive setup forms
-;; (defmulti/defmethod resolve their target var through it) land in the right ns;
-;; (2) register the ns's :as aliases so a quoted alias resolves at runtime — a
-;; (defmethod ig/foo …) passes 'ig/foo to defmethod-setup, which needs ig -> the
-;; real ns, but the build strips the (ns …) form that would register it.
+;; does per file: (1) set chez-current-ns so what reads the current ns at runtime
+;; (*ns*, a resolve, an intern) sees the right one; (2) register the ns's :as aliases
+;; so a quoted alias resolves at runtime — (resolve 'ig/foo) needs ig -> the real ns,
+;; but the build strips the (ns …) form that would register it.
 (define (bld-scan-spec! ns-name spec emit!)
   (let ((items (cond ((pvec? spec) (seq->list spec))
                      ((cseq? spec) (seq->list spec))
@@ -1508,9 +1507,9 @@
                    (emit! (string-append "(chez-register-alias! " (ei-str-lit ns-name)
                                          " " (ei-str-lit (symbol-t-name v))
                                          " " (ei-str-lit target) ")")))
-                  ;; :refer [a b] / :refer :all — a defmethod on a referred multifn
-                  ;; resolves the bare name through the refer table at runtime, under
-                  ;; the name :rename gives it, as the loader registers it (ns.ss).
+                  ;; :refer [a b] / :refer :all — a resolve of the bare name goes
+                  ;; through the refer table at runtime, under the name :rename gives
+                  ;; it, as the loader registers it (ns.ss).
                   ((or (string=? (keyword-t-name k) "refer") (string=? (keyword-t-name k) "only"))
                    (cond
                      ((and (keyword? v) (string=? (keyword-t-name v) "all"))
@@ -3932,15 +3931,16 @@
       (let ((pv (lambda (k) (cadr (assq k params))))
             (use (bld-profile-use)))
         (when use (bld-profile-check! use src))
-        (guard (e ((and use (not (bld-profile-error? e)))
-                   ;; Chez raises when the blocks do not line up, which the
-                   ;; checksum test cannot see: the same text compiled under
-                   ;; other parameters (a --profile-gen release build used by an
-                   ;; --opt one)
-                   (bld-profile-fail! use src
-                     (string-append "its blocks do not line up with the profile's ("
-                                    (if (message-condition? e) (condition-message e) "compile failed")
-                                    "); build with --profile-gen in the same mode as this build"))))
+        (jolt-catch-when
+            (e ((and use (not (bld-profile-error? e)))
+                ;; Chez raises when the blocks do not line up, which the
+                ;; checksum test cannot see: the same text compiled under
+                ;; other parameters (a --profile-gen release build used by an
+                ;; --opt one)
+                (bld-profile-fail! use src
+                  (string-append "its blocks do not line up with the profile's ("
+                                 (if (message-condition? e) (condition-message e) "compile failed")
+                                 "); build with --profile-gen in the same mode as this build"))))
           (sa-compile-file src so
             `((optimize . ,(pv 'optimize-level))
               (inspector-info . ,(pv 'generate-inspector-information))

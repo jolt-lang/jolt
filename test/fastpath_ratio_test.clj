@@ -369,11 +369,38 @@
 ;;                      reduce resolved its own source's class against the protocol,
 ;;                      3.5x a small list's whole reduce.
 ;;
+;;   inc-value          a number fn called as a value (map inc, every? pos?) asked
+;;   pos-value          of its operand whether it is a Float, a BigDecimal, an
+;;   number-value       atomic or a proxy of Number, one call per kind, before it
+;;   fn-value           looked at the fixnum. The kinds are one table now, read
+;;                      only for what is no Scheme number (seq.ss jolt-num-kind).
+;;                      Each row's reference is a fn as cheap called the same way:
+;;                      1.0, 1.0, 1.7 and 1.1 after, 1.8, 1.9, 3.4 and 2.7 before.
+;;
+;;   get-in-path        get-in of a vector path went through reduce, a closure and
+;;                      a seq of the path. It is a loop over the vector: 1.9x the
+;;                      nested gets after, 5.3x before.
+;;
 ;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
 ;;                      class name and walked the class graph on every call,
 ;;                      ~4x a String hit. The site reads a primitive array's kind
 ;;                      inline, as it does a String's, so the two cost the same
 ;;                      (~1.3).
+;;
+;;   some-chunk         `some` walks its source's seq, and reads a chunk (a range,
+;;   some-array         a realized lazy seq) or an array in place, by index
+;;                      (natives-seq.ss core-some), so each costs what a vector
+;;                      of the same elements does; a first and a next for each
+;;                      element cost twice that and more. some-alloc counts the
+;;                      bytes: a set, a map and an array give it no cell that
+;;                      their reduce does not make.
+;;
+;;   instant-now        Instant/now with no argument reads the clock and makes the
+;;   local-now          Instant; a local class's `now` adds the default zone's
+;;                      offset, from the one TimeZone the date layer keeps. Asking
+;;                      whether no argument is a program's own Clock looks the
+;;                      class up by name, and a TimeZone made for the call looks
+;;                      its offset up again: 2 and 3 times the cost.
 ;;
 (ns fastpath-ratio-test
   (:require [clojure.core.protocols :as p]
@@ -768,6 +795,36 @@
 (def ^:private gate-inst-s "x")
 (def ^:private gate-inst-n 1)
 (def ^:private gate-inst-bytes (byte-array 1))
+
+;; Numbers and maps keyed by them, called the way library code calls them: as values,
+;; so no site of the compiler's own can answer. In a fn of its own, as
+;; judge-library-steps! is.
+(def ^:private gate-longs (vec (range 1 101)))
+(def ^:private gate-a-fn (fn [x] x))
+(def ^:private gate-nested {:a {:b {:c 1}}})
+(def ^:private gate-path [:a :b :c])
+(defn- judge-number-steps! []
+  (judge! "inc-value"
+          #(dotimes [_ 6000] (mapv identity gate-longs))
+          #(dotimes [_ 6000] (mapv inc gate-longs))
+          1.5)
+  (judge! "pos-value"
+          #(dotimes [_ 6000] (every? some? gate-longs))
+          #(dotimes [_ 6000] (every? pos? gate-longs))
+          1.5)
+  (let [f gate-a-fn string? string? fn? fn? number? number?]
+    (judge! "number-value"
+            #(dotimes [_ 600000] (string? nil))
+            #(dotimes [_ 600000] (number? nil))
+            2.4)
+    (judge! "fn-value"
+            #(dotimes [_ 600000] (string? f))
+            #(dotimes [_ 600000] (fn? f))
+            1.8))
+  (judge! "get-in-path"
+          #(let [m gate-nested] (dotimes [_ 200000] (get (get (get m :a) :b) :c)))
+          #(let [m gate-nested p gate-path] (dotimes [_ 200000] (get-in m p)))
+          3.0))
 
 ;; In a fn of its own: try-deep's reading depends on how much stack -main's frame
 ;; takes above it (1.74 -> 2.95 on x86 CI with these rows written there).
@@ -1398,12 +1455,43 @@
             8.0))
 
   (judge-library-steps!)
+  (judge-number-steps!)
 
   (judge! "aget-untyped"
           #(dotimes [_ 2000] (gate-scan-hinted gate-scan-bytes))
           #(dotimes [_ 2000] (gate-scan-unhinted gate-scan-untyped))
           ;; 1.24 after, 2.1-2.45 before
           1.8)
+
+  (let [miss #(= % :zz)
+        by-reduce (fn [src] (reduce (fn [_ x] (let [v (miss x)] (if v (reduced v) nil))) nil src))
+        r (range 1000) v (vec r) a (object-array r)]
+    (judge! "some-chunk"
+            #(dotimes [_ 2000] (some miss v))
+            #(dotimes [_ 2000] (some miss (range 1000)))
+            1.5)
+    (judge! "some-array"
+            #(dotimes [_ 2000] (some miss v))
+            #(dotimes [_ 2000] (some miss a))
+            1.5)
+    (let [per (fn [f src] (quot (reduce min (repeatedly 5 #(bytes-of (fn [] (f src))))) 1000))
+          srcs [(set r) (zipmap r r) (into (sorted-set) r) a (long-array 1000)]
+          by-some (mapv #(per (fn [s] (some miss s)) %) srcs)
+          by-red (mapv #(per by-reduce %) srcs)]
+      (check! "some-alloc" (every? true? (map #(<= %1 (+ %2 8)) by-some by-red))
+              (format "bytes an element over a set, a map, a sorted set, an object and a long array: some %s, reduce %s (want no more)"
+                      by-some by-red))))
+
+  (judge! "instant-now"
+          #(dotimes [_ 40000] (java.time.Instant/ofEpochMilli (System/currentTimeMillis)))
+          #(dotimes [_ 40000] (java.time.Instant/now))
+          ;; reads 1.66, and 4.0 with the class lookup
+          2.3)
+  (judge! "local-now"
+          #(dotimes [_ 40000] (java.time.Instant/ofEpochMilli (System/currentTimeMillis)))
+          #(dotimes [_ 40000] (java.time.LocalDateTime/now))
+          ;; reads 1.9, and 7.5 with both lookups
+          3.0)
 
   ;; These two last, since what they register stays for the rest of the process.
   ;; Once a program extends CollReduce to any class of the host's, a reduce asks

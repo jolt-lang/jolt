@@ -251,6 +251,7 @@
 ;;   sa-flonum-lo32         UNIMPLEMENTED  Guile: as sa-flonum->bits, the lower u32.
 ;;   sa-hi32->flonum        UNIMPLEMENTED  Guile: as sa-bits->flonum over a zero lower u32.
 ;;   sa-bignum-s64?         UNIMPLEMENTED  Guile: (<= -2^63 x (- 2^63 1)).
+;;   sa-record-rtd          UNIMPLEMENTED  Guile: (and (record? x) (record-type-descriptor x)).
 ;;   sa-define-sourced-syntax UNIMPLEMENTED  Guile: (define-syntax name transformer);
 ;;                                        syntax-source could carry the position.
 ;;   gensym                 UNIMPLEMENTED  Guile: (gensym) native.

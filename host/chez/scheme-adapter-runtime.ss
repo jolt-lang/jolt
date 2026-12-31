@@ -1217,9 +1217,10 @@
 ;; same object sa-stack-walk hands its PROC for P's frames, so a frame can be
 ;; matched to a procedure by identity (source-registry.ss names a runtime
 ;; clojure.core fn that way). Contract: eq? to the walk's code for P's frames.
-;; Degradation: #f, which matches no frame.
-(define (sa-procedure-code p)
-  (and (procedure? p) (#%$closure-code p)))
+;; Degradation: #f, which matches no frame. Syntax, so that it costs fn? a load.
+(define-syntax sa-procedure-code
+  (syntax-rules ()
+    ((_ e) (let ((p e)) (and (procedure? p) (#3%$closure-code p))))))
 
 ;; (sa-thread-cpu-nanos) -> exact integer: CPU time the calling thread has used.
 ;; A sampler weighs each sample by it, so time a thread spent blocked counts for
@@ -2797,9 +2798,9 @@
 ;; descriptor sa-record-rtd answered). Both open-code to a load or two, where
 ;; record? against a parent type is a library call; the protocol PIC uses them to
 ;; recognise the record family by its few concrete descriptors (rt.ss
-;; jrec-pic-desc/i). Not CONTRACT.txt names: only the Chez runtime's own
-;; emitted-code macros use them, never shared host code, so no other target has
-;; to provide them.
+;; jrec-pic-desc/i). sa-record-rtd is a CONTRACT.txt name, which shared code asks
+;; too (seq.ss jolt-num-kind). The slot forms are not: only the Chez runtime's own
+;; emitted-code macros use them, so no other target has to provide them.
 (define-syntax sa-record-rtd
   (syntax-rules ()
     ((_ x) (let ((v x)) (if (#3%$record? v) (#3%$record-type-descriptor v) #f)))))

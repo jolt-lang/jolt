@@ -115,6 +115,7 @@
 (def ^:private fl-akinds #{:doubles :floats})
 (def ^:private boxed-akinds #{:longs :ints :bytes :objects :chars :shorts :booleans})
 (def ^:private all-akinds (into fl-akinds boxed-akinds))
+(def ^:private integer-akinds #{:longs :ints :shorts :bytes})
 ;; The array a core constructor answers is that kind of array, hint or not:
 ;; (let [a (double-array n)] (aget a i)) read through jolt-nth / jolt-aset3 and
 ;; generic arithmetic, 30 ns an access where ^doubles a costs 2. The kind is what
@@ -384,6 +385,9 @@
     (or (= :long (get node :num-kind))
         (some? (get node :lng-op))
         (some? (get node :v-alength))
+        ;; an element read from or stored to an array of integers
+        (and (or (get node :v-aget) (get node :v-aset) (get node :b-aset))
+             (contains? integer-akinds (get node :akind)))
         (= :long (get fnode :num-ret))
         (true? (get fnode :jvm-long-ret))
         (true? (get node :jvm-long-call))
@@ -867,18 +871,20 @@
 ;; flag is set from THIS analysis every time, never kept from an earlier
 ;; one, so a body inlined into a new context carries only what that
 ;; context proves. The node's own kind (what it answers) is unchanged.
-;; :fl-prim says the JVM holds the operand primitive too, which picks the
+;; :prim-arg says the JVM holds the operand primitive too, which picks the
 ;; cast the back end calls: outside the window for a double, always for a
-;; float, which has no window (it is a jfloat, not a flonum).
+;; float, which has no window (it is a jfloat, not a flonum), and for the
+;; long a float cast takes.
 (defn- an-coerce [node tenv]
   (let [ir (an (get node :expr) tenv)
         k (nth ir 0)
-        node1 (dissoc (assoc node :expr (nth ir 1)) :fl-arg :fl-prim)
+        node1 (dissoc (assoc node :expr (nth ir 1)) :fl-arg :prim-arg)
         cast? (contains? lowered-cast-fns (get node :cast-fn))
-        prim? (and cast? (or (= :double k) (= :float k))
-                   (not (boxed-operand? (nth ir 1))))
+        prim? (if cast?
+                (and (or (= :double k) (= :float k)) (not (boxed-operand? (nth ir 1))))
+                (and (= "jolt-float" (get node :cast-fn)) (jvm-long-expr? (nth ir 1) tenv)))
         node2 (if (and cast? (= :double k)) (assoc node1 :fl-arg true) node1)]
-    [(get node :kind) (if prim? (assoc node2 :fl-prim true) node2)]))
+    [(get node :kind) (if prim? (assoc node2 :prim-arg true) node2)]))
 
 (defn- an-let [node tenv]
   (let [res (let-scope node tenv)

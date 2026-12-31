@@ -210,6 +210,12 @@
   (nb-store-copy! (bb-backing b) (fx+ (bb-off b) idx) (nb-array-octets dst) doff n))
 (define (bb-bulk-set! b idx src soff n)
   (nb-store-copy! (nb-array-octets src) soff (bb-backing b) (fx+ (bb-off b) idx) n))
+;; A copy of the bytes from position to limit. The position stays: a method that
+;; consumes its buffer moves it to the limit once the bytes are used.
+(define (bb-remaining-bytes b)
+  (let* ((n (fxmax 0 (nb-remaining b))) (bv (make-bytevector n)))
+    (nb-store-copy! (bb-backing b) (fx+ (bb-off b) (bb-pos b)) bv 0 n)
+    bv))
 
 ;; --- element kinds -------------------------------------------------------------
 ;; What a stored unsigned W-octet integer reads as, and what an argument stores.
@@ -392,8 +398,6 @@
 (jch-register-supers! "java.nio.DirectByteBufferR" '("java.nio.DirectByteBuffer"))
 (jch-register-supers! "java.nio.ByteOrder" '())
 (jch-register-supers! "java.nio.StringCharBuffer" '("java.nio.CharBuffer"))
-(jch-register-supers! "java.nio.InvalidMarkException" '("java.lang.IllegalStateException"))
-(jch-register-supers! "java.nio.ReadOnlyBufferException" '("java.lang.UnsupportedOperationException"))
 (for-each
   (lambda (kind)
     (let* ((t (nb-kind-name kind)) (abs (nb-abstract-class kind)))
@@ -704,7 +708,11 @@
 ;; (index x) | (index T[] src) | (index T[] src off len) |
 ;; (index Buffer src off len), and on a CharBuffer (String) / (String start end).
 (define (nb-elem-arg? b x)
-  (if (eq? (nb-kind b) 'char) (or (char? x) (number? x)) (number? x)))
+  (or (number? x)
+      (case (nb-kind b)
+        ((char) (char? x))
+        ((float double) (jfloat? x))
+        (else #f))))
 (define (nb-put-string! b s start end)
   (nb-check-writable b)
   (let ((n (fx- end start)))

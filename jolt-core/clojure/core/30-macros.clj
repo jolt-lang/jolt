@@ -22,14 +22,15 @@
 ;; The bare try is the same guard locking carries: the reference's with-out-str
 ;; expands through `binding`, which is a try/finally, so a recur may not cross it.
 ;; Without it jolt's capture thunk became the recur target and
-;; (loop [] (with-out-str (recur))) spun forever.
+;; (loop [] (with-out-str (recur))) spun forever. The thunk is no fn of the
+;; reference's either, whose body can set! a field of the type it is in.
 (defmacro with-out-str [& body]
-  `(__with-out-str (fn* [] (try ~@body))))
+  `(__with-out-str (~(with-meta 'fn* {:jolt/same-objx true}) [] (try ~@body))))
 
 ;; defmulti/defmethod are sugar over defmulti-setup/defmethod-setup (ctx-capturing
-;; clojure.core fns) so they compile as plain invokes. name/mm are passed quoted;
-;; the dispatch fn, options, and dispatch value evaluate normally, and the method
-;; body becomes a compiled (fn …).
+;; clojure.core fns) so they compile as plain invokes. defmulti's name is passed
+;; quoted; the dispatch fn, options, and dispatch value evaluate normally, and the
+;; method body becomes a compiled (fn …).
 ;; Clojure allows (defmulti name docstring? attr-map? dispatch-fn & options). The
 ;; docstring and attr-map join the name's own metadata on the def, as the JVM merges
 ;; them: the docstring over the attr-map's :doc, both over what is on the name.
@@ -57,11 +58,11 @@
     ;; defmulti returns the var (JVM), not the multifn value defmulti-setup returns.
     `(do (def ~name) (defmulti-setup (quote ~qname) ~dispatch ~@opts) (var ~name))))
 
+;; The multimethod is an expression, as in the reference's (. mm addMethod …): a name
+;; that resolves to nothing does not compile, and a value that is no multimethod is
+;; refused when the form runs.
 (defmacro defmethod [mm dispatch-val & fn-tail]
-  ;; the expansion ns rides along so a deferred defmethod resolves its multifn
-  ;; against the ns it was written in (aliases and refers included).
-  `(defmethod-setup (quote ~mm) ~dispatch-val (fn ~@fn-tail)
-                    ~(str (clojure.core/ns-name clojure.core/*ns*))))
+  `(defmethod-setup ~mm ~dispatch-val (fn ~@fn-tail)))
 
 ;; Multimethod table ops are FUNCTIONS (JVM parity): the multifn VALUE carries
 ;; its method/prefer tables, so they take the value directly — the same shape
@@ -729,16 +730,6 @@
   (let [g (last (keep (fn [[p r]] (when (= p (quote _)) r)) (map vector params renamed)))]
     (if g (list (list* 'clojure.core/let [(quote _) g] body)) body)))
 
-;; Every symbol a destructuring pattern binds (a superset: an :or default's own
-;; symbols come along, which only makes the mutable-field live-read rewrite skip
-;; a name it would have rewritten). Used to shadow those names against the fields.
-(defn- pattern-syms [x]
-  (cond
-    (symbol? x) (if (= (name x) "&") [] [x])
-    (vector? x) (vec (mapcat pattern-syms x))
-    (map? x) (vec (mapcat pattern-syms (vals x)))
-    :else []))
-
 ;; deftype's own reader-meta strip: the reader yields a (with-meta sym m) form
 ;; for e.g. (deftype ^{:doc …} Foo …), so (name …) must see the bare symbol.
 (defn- strip-with-meta-form [x]
@@ -769,9 +760,6 @@
   (let [nullary (into inherited (map (fn [s] (name (first s)))
                                      (filter (fn [s] (= 1 (count (nth s 1)))) specs)))]
     (vec (filter nullary (map name fields)))))
-;; A method's local over immutable field F: a primitive to the JVM when F's hint
-;; is one, unlike another hinted local (jolt.analyzer.hints/binding-pcast).
-(defn- field-local [f] (if (prim-field? f) (vary-meta f assoc :jolt/prim-field true) f))
 ;; defrecord expands to a deftype without its methods, and hands it those names as
 ;; an option.
 (defn- field-methods-opt [body]
@@ -789,119 +777,29 @@
                     (:volatile-mutable mt)))
       true false)))
 
-;; The name of a non-empty list form's symbol head, else nil.
-(defn- form-head-name [form]
-  (when (and (seq? form) (seq form) (symbol? (first form)))
-    (name (first form))))
+;; The binder a method's body reads field F by: a primitive to the JVM when F's hint
+;; is one, unlike another hinted local (jolt.analyzer.hints/binding-pcast), and a
+;; place in the instance rather than a value when F is mutable (jolt.analyzer
+;; add-place), so that each read and set! of it is one of the field.
+(defn- field-local [f]
+  (cond-> f
+    (prim-field? f) (vary-meta assoc :jolt/prim-field true)
+    (deftype-field-mutable? f) (vary-meta assoc :jolt/mutable-field true)))
 
-;; A deftype method's read or write of its own field FLD, at PLACE ([index
-;; field-count]): (__deftype-slot inst :f i n) for an immutable field,
-;; (__deftype-mutable-slot inst :f i n) for a live read of a mutable one -- not a
-;; pure call, so nothing moves it across a set! -- and (__deftype-slot-set! inst
-;; :f i n v).
-;; The field is still named, so anything that cannot use the place (an instance
-;; of an older definition of the type, a call that is not open-coded) finds it by
-;; name; the place lets the back end read the slot directly (backend_scheme.clj
-;; emit-deftype-slot-read).
-(defn- deftype-slot-form [op inst fld place more]
-  (list* (symbol "clojure.core" op) inst (keyword (name fld)) (nth place 0) (nth place 1) more))
+;; The binding of field F, the Ith of N, in a deftype's method: what (inst :f i n)
+;; reads of the instance INST. __deftype-mutable-slot is not a pure call, so nothing
+;; moves one across a set!. The field is still named, so anything that cannot use the
+;; place (an instance of an older definition of the type, a call that is not
+;; open-coded) finds it by name; the place lets the back end read the slot directly
+;; (backend_scheme.clj emit-deftype-slot-read). The read is the DECLARED-SLOT one, not
+;; get: a type declaring clojure.lang.ILookup answers get through its own valAt, so
+;; binding fields with get would re-enter that valAt on every method entry, valAt's
+;; own among them, and never come back.
+(defn- deftype-field-bind [inst f i n]
+  [(field-local f)
+   (list (if (deftype-field-mutable? f) 'clojure.core/__deftype-mutable-slot 'clojure.core/__deftype-slot)
+         inst (keyword (name f)) i n)])
 
-;; True when x names a mutable field no local shadows. mplace answers a mutable
-;; field's place in the type, [index field-count], and nil for anything else.
-(defn- live-field? [mplace shadowed x]
-  (and (symbol? x) (mplace x) (not (contains? shadowed x))))
-
-;; rewrite a method body: (set! mut-field v) -> an in-place slot write
-;; (__deftype-slot-set!), and a READ of a mutable field -> a slot read
-;; (__deftype-mutable-slot) so it observes the live value after a set! (the
-;; double-checked-locking idiom re-reads a field after taking a lock). Both
-;; carry the field's place, which the back end reads the slot by. Immutable
-;; fields stay let-bound (captured once is correct and cheaper). Tracks lexical
-;; shadowing through let/loop/fn/letfn so a same-named local wins over a field.
-;; mplace gives a mutable field of the type being defined its place.
-(declare rewrite-field-access)
-
-;; let/loop-style vector-binding forms: rewrite inits, then shadow the
-;; bound names in the body.
-(defn- rewrite-binding-form [mplace inst shadowed form]
-  (let [rw (fn [sh x] (rewrite-field-access mplace inst sh x))
-        bv (second form) n (count bv)
-        bv' (loop [i 0 acc []]
-              (if (< i n)
-                (recur (+ i 2)
-                       (let [a (conj acc (nth bv i))]
-                         (if (< (inc i) n) (conj a (rw shadowed (nth bv (inc i)))) a)))
-                acc))
-        sh (loop [i 0 acc shadowed]
-             (if (< i n)
-               (recur (+ i 2) (if (symbol? (nth bv i)) (conj acc (nth bv i)) acc))
-               acc))]
-    (cons (first form) (cons bv' (map (fn [x] (rw sh x)) (drop 2 form))))))
-
-;; fn/fn*: shadow each arity's params in its body.
-(defn- rewrite-fn-form [mplace inst shadowed form]
-  (let [head (first form) tail (rest form)
-        named? (and (seq tail) (symbol? (first tail)))
-        fname (when named? (first tail))
-        arts (if named? (rest tail) tail)
-        psyms (fn [pv] (loop [p (seq pv) acc shadowed]
-                         (if p
-                           (recur (next p)
-                                  (if (and (symbol? (first p)) (not= (name (first p)) "&"))
-                                    (conj acc (first p)) acc))
-                           acc)))
-        do-art (fn [ar] (cons (first ar) (map (fn [x] (rewrite-field-access mplace inst (psyms (first ar)) x))
-                                              (rest ar))))
-        arts' (if (vector? (first arts)) (do-art arts) (map do-art arts))]
-    (concat (list head) (when named? (list fname)) arts')))
-
-;; A rewritten list keeps the reader position of the list it replaces, so a
-;; method body's calls report their own lines in a backtrace, and the runtime
-;; specializer has the positions to give an inlined copy (#1861). Rebuilt by
-;; map, every list lost it.
-(declare rewrite-field-access*)
-(defn- rewrite-field-access [mplace inst shadowed form]
-  (let [r (rewrite-field-access* mplace inst shadowed form)
-        m (when (seq? form) (meta form))]
-    (if (and m (:line m) (seq? r) (not (identical? r form)))
-      (with-meta (apply list r) (merge m (meta r)))
-      r)))
-
-(defn- rewrite-field-access* [mplace inst shadowed form]
-  (let [rw (fn [x] (rewrite-field-access mplace inst shadowed x))
-        h (form-head-name form)]
-    (cond
-      (and (= "set!" h) (live-field? mplace shadowed (second form)))
-      (deftype-slot-form "__deftype-slot-set!" inst (second form) (mplace (second form))
-                         (list (rw (nth form 2))))
-      (and (contains? #{"let" "let*" "loop" "binding" "when-let" "if-let"
-                        "when-some" "if-some"} h)
-           (vector? (second form)))
-      (rewrite-binding-form mplace inst shadowed form)
-      (contains? #{"fn" "fn*"} h)
-      (rewrite-fn-form mplace inst shadowed form)
-      ;; (. obj member args*) / (. obj (method args*)): the member position
-      ;; names a field or method, it is not a value — rewrite the object and
-      ;; argument positions only. Without this a member named like a mutable
-      ;; field ((. this v)) had its member symbol rewritten into a field
-      ;; read, producing (. this (.-v this)).
-      (and (= "." h) (>= (count form) 3) (symbol? (nth form 2)))
-      (concat (list (first form) (rw (second form)) (nth form 2))
-              (map rw (drop 3 form)))
-      (and (= "." h) (= 3 (count form)) (seq? (nth form 2)) (symbol? (first (nth form 2))))
-      (list (first form) (rw (second form))
-            (cons (first (nth form 2))
-                  (map rw (rest (nth form 2)))))
-      ;; a bare read of a mutable field -> live field access
-      (live-field? mplace shadowed form)
-      (deftype-slot-form "__deftype-mutable-slot" inst form (mplace form) nil)
-      (seq? form) (map rw form)
-      (vector? form) (mapv rw form)
-      :else form)))
-
-;; build one method clause (argv + field-bound body) from a method spec.
-;; The clause is DATA, not a syntax-quote: a body that is itself a syntax-
-;; quote would have its ~unquotes consumed a level early if re-spliced.
 ;; Every name a method body could mean by a bare symbol, so a deftype or
 ;; defrecord method binds only the fields its body mentions (#1713). Each field
 ;; binding is a guarded slot read (a record's a get) on every call, and a method
@@ -912,18 +810,22 @@
 ;;
 ;; A macro's expansion can name a field the body never spells -- (defmacro
 ;; use-x [] 'x) called as (use-x) -- and on the JVM every field is in scope for
-;; it. So a body that calls a macro from outside clojure.core binds every field
-;; (nil here); clojure.core's macros only pass on the symbols they are handed.
-(defn- foreign-macro-call? [x]
-  (and (seq? x) (symbol? (first x))
-       (let [v (resolve (first x))]
-         (and (var? v) (:macro (meta v))
-              (not= "clojure.core" (str (:ns (meta v))))))))
+;; it. So a body that mentions a macro from outside clojure.core binds every field
+;; (nil here), wherever the mention is: (-> 1 use-x) calls it too. clojure.core's
+;; macros only pass on the symbols they are handed. An :inline fn is a macro here.
+(defn- expands-to-any-name? [sym]
+  (let [v (resolve sym)]
+    (and (var? v)
+         (let [m (meta v)]
+           (and (or (:macro m) (:inline m)) (not= "clojure.core" (str (:ns m))))))))
 (defn- body-sym-names [forms]
   (let [walk (fn walk [acc x]
                (cond (nil? acc) nil
-                     (symbol? x) (conj acc (name x))
-                     (foreign-macro-call? x) nil
+                     ;; the symbol itself is kept too: x and other/x share a name,
+                     ;; and each is resolved once
+                     (symbol? x) (cond (contains? acc x) acc
+                                       (expands-to-any-name? x) nil
+                                       :else (conj acc x (name x)))
                      (coll? x) (reduce walk acc x)
                      :else acc))]
     (reduce walk #{} forms)))
@@ -942,50 +844,47 @@
     body))
 
 (defn- this-typed [inst tname] (vary-meta inst assoc :jolt/this-type (str *ns* "." (name tname))))
-(defn- deftype-method-clause [tname fields mplace spec]
-  ;; fresh-name each _ param so two _ params don't collide on the
-  ;; field binds / live-read instance (see defrecord-method-clause).
-  (let [raw (mapv (fn [p] (if (= p (quote _)) (gensym "_p") p)) (nth spec 1))
+
+;; One method clause of a deftype or defrecord, from its spec: the params, the
+;; instance's as TYPED marks it, and the body inside the bindings of the fields it can
+;; name. BIND answers the binding of a field, given the instance's name, the field, its
+;; index and their count.
+;; The clause is DATA, not a syntax-quote: a body that is itself a syntax-
+;; quote would have its ~unquotes consumed a level early if re-spliced.
+(defn- field-method-clause [fields typed bind spec]
+  (let [;; each _ param gets a name of its own, so two of them don't collide on the
+        ;; field binds, and so does the instance when a later param takes its name
+        raw (mapv (fn [p] (if (= p (quote _)) (gensym "_p") p)) (nth spec 1))
+        raw (if (some (fn [p] (= p (first raw))) (rest raw)) (assoc raw 0 (gensym "_p")) raw)
         dp (destructured-params raw)
         argv (nth dp 0)
         dlets (nth dp 1)
         inst (first argv)
-        ;; A method param shadows a same-named field (Clojure
-        ;; semantics): don't let-bind a field the param already
-        ;; provides, and treat those params as shadowing so a
-        ;; mutable field's live-read rewrite doesn't override them.
-        ;; A destructured param's own bindings shadow too — hence
-        ;; the destructuring let sits INSIDE the field binds.
-        dsyms (vec (mapcat pattern-syms dlets))
-        shadowed (set (concat argv dsyms))
-        pnames (set (map name shadowed))
-        ;; let-bind only immutable fields; mutable ones are read live
-        ;; via rewrite-field-access so a set! within the method is observed.
-        ;; The read is the DECLARED-SLOT one, not get: a type
-        ;; declaring clojure.lang.ILookup answers get through its
-        ;; own valAt, so binding fields with get would re-enter
-        ;; that valAt on every method entry — including valAt's
-        ;; own — and never come back. It is also the cheaper read
-        ;; (straight to the slot, no type cascade).
+        body (drop 2 spec)
+        ;; a param hides the field of its name. A name a destructured one binds does
+        ;; too, by its let, which sits inside the fields': an :or default can read one.
+        pnames (set (map name argv))
+        used (body-sym-names (concat dlets body))
         nf (count fields)
-        used (body-sym-names (drop 2 spec))
         binds (loop [i 0 fs (seq fields) acc []]
                 (if fs
                   (let [f (first fs)]
                     (recur (inc i) (next fs)
-                           (if (or (mplace f) (contains? pnames (name f))
+                           (if (or (contains? pnames (name f))
                                    (and used (not (contains? used (name f)))))
                              acc
-                             (conj acc (field-local f) (deftype-slot-form "__deftype-slot" inst f [i nf] nil)))))
+                             (into acc (bind inst f i nf)))))
                   acc))
-        mbody (map (fn [bf] (rewrite-field-access mplace inst shadowed bf)) (drop 2 spec))
-        mbody (if (seq dlets) (list (list* 'clojure.core/let dlets mbody)) mbody)
-        mbody (underscore-rebind (nth spec 1) raw mbody)
-        ;; `this` is an instance of the type to the JVM compiler, which types a
-        ;; read of one of its fields. Not a :tag: that would have the optimizing
-        ;; passes test the receiver (jolt.analyzer.hints add-param).
-        typed (assoc argv 0 (this-typed inst tname))]
-    (list* typed (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
+        body (if (seq dlets) (list (list* 'clojure.core/let dlets body)) body)
+        body (underscore-rebind (nth spec 1) raw body)]
+    (list* (assoc argv 0 (typed inst))
+           (method-recur-body argv used (list (list* 'clojure.core/let binds body))))))
+
+;; `this` is an instance of the type to the JVM compiler, which types a read of one of
+;; its fields. Not a :tag: that would have the optimizing passes test the receiver
+;; (jolt.analyzer.hints add-param).
+(defn- deftype-method-clause [tname fields spec]
+  (field-method-clause fields (fn [inst] (this-typed inst tname)) deftype-field-bind spec))
 
 ;; A type's inline method clause, its arglist marked so the analyzer knows it is
 ;; a method of the class rather than a fn: the reference's NewInstanceMethod has
@@ -1035,15 +934,6 @@
         ;; field hints and mutability, spliced as vector literals too.
         field-tags (map deftype-field-tag fields)
         field-muts (map deftype-field-mutable? fields)
-        ;; mutable field symbols (^:unsynchronized-mutable / ^:volatile-mutable):
-        ;; (set! field v) in a method body lowers to (__deftype-slot-set! inst
-        ;; :field i n v), the in-place write of the field's slot.
-        mutable-syms (map first (filter second (map vector fields field-muts)))
-        ;; a mutable field's place in the type, [index field-count], else nil
-        nf (count fields)
-        mplace (fn [s] (when (some (fn [m] (= m s)) mutable-syms)
-                         (loop [i 0 fs (seq fields)]
-                           (when fs (if (= (first fs) s) [i nf] (recur (inc i) (next fs)))))))
         groups (impl-groups (drop-type-opts body))
         field-methods (or (field-methods-opt body) (same-named-methods fields (mapcat rest groups) #{}))
         ;; merge clauses by method NAME across ALL protocols into one multi-arity
@@ -1054,7 +944,7 @@
         ;; way.) Each (protocol, name) registers the merged fn, so dispatch by name
         ;; and satisfies? by protocol both hold.
         by-name (reduce-kv (fn [m nm specs]
-                             (assoc m nm (mapv (fn [spec] (deftype-method-clause tname fields mplace spec))
+                             (assoc m nm (mapv (fn [spec] (deftype-method-clause tname fields spec))
                                                specs)))
                            {} (merge-method-specs (type-class-file tname) (mapcat rest groups)))
         ;; the compiler knows the type's fields from here, as the JVM's does once
@@ -1504,36 +1394,15 @@
       `(with-meta ~instance ~m)
       instance)))
 
-;; One clause of a defrecord method, as DATA (see deftype), from its spec. `this`
-;; is hinted with the record type so the inference reads its fields bare-index.
-;; Unlike a hint a user writes, this one is a proof -- dispatch only reaches the
-;; method with an instance of the record -- and :jolt/proven says so (analyzer
-;; parse-params). The body sees the record fields, bound from the instance (the
-;; method's first param), matching Clojure's defrecord method scope.
+;; One clause of a defrecord method, from its spec. `this` is hinted with the record
+;; type so the inference reads its fields bare-index. Unlike a hint a user writes, this
+;; one is a proof -- dispatch only reaches the method with an instance of the record --
+;; and :jolt/proven says so (analyzer parse-params).
 (defn- defrecord-method-clause [name-sym fields spec]
-  ;; rename each _ parameter to a fresh symbol so two _ params (the common
-  ;; (m [_ _] …) on a 1-arg protocol method) don't collide — the field binds read
-  ;; (get this :field) off the FIRST param, which an ignored second _ would
-  ;; otherwise shadow.
-  (let [raw (mapv (fn [p] (if (= p (quote _)) (gensym "_p") p)) (nth spec 1))
-        dp (destructured-params raw)
-        argv (nth dp 0)
-        dlets (nth dp 1)
-        inst (first argv)
-        hinted (assoc argv 0 (vary-meta (this-typed inst name-sym) assoc :tag (name name-sym) :jolt/proven true))
-        ;; a method param shadows a same-named field (Clojure semantics), so
-        ;; don't rebind a field the param provides — including a name a
-        ;; destructured param binds, whose let sits inside the field binds.
-        pnames (set (map name (concat argv (mapcat pattern-syms dlets))))
-        used (body-sym-names (drop 2 spec))
-        binds (vec (mapcat (fn [f] [(field-local f) `(get ~inst ~(keyword (name f)))])
-                           (remove (fn [f] (or (contains? pnames (name f))
-                                               (and used (not (contains? used (name f))))))
-                                   fields)))
-        mbody (drop 2 spec)
-        mbody (if (seq dlets) (list (list* 'clojure.core/let dlets mbody)) mbody)
-        mbody (underscore-rebind (nth spec 1) raw mbody)]
-    (list* hinted (method-recur-body argv used (list (list* 'clojure.core/let binds mbody))))))
+  (field-method-clause fields
+                       (fn [inst] (vary-meta (this-typed inst name-sym) assoc :tag (name name-sym) :jolt/proven true))
+                       (fn [inst f _ _] [(field-local f) (list 'clojure.core/get inst (keyword (name f)))])
+                       spec))
 
 (defmacro defrecord [name-sym fields & body]
   (let [_ (validate-type-fields name-sym fields)

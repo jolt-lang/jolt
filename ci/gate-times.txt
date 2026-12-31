@@ -200,11 +200,13 @@ loadercache 2
 noexecsmoke 2
 nsaudit 2
 readscaling 2
+tablelockcheck 2
 winpath 2
 adaptercheck 1
 chunkscaling 1
 errorkinds 1
 gambitgencheck 1
+guardcheck 1
 ioerrno 1
 irvalidate 1
 lockcheck 1

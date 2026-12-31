@@ -260,31 +260,23 @@
 ;; Every one is a java.util.IllegalFormatException (class-hierarchy.ss), so a
 ;; (catch IllegalFormatException …) over a bad format string selects all of them
 ;; the way it does on the JVM.
-(define (fmt-jvm-throw cls msg) (jolt-throw (jolt-host-throwable cls msg)))
-(define (fmt-unknown-conversion s)
-  (fmt-jvm-throw "java.util.UnknownFormatConversionException"
-                 (string-append "Conversion = '" s "'")))
+(define (fmt-unknown-conversion s) (throw-exc "java.util.UnknownFormatConversionException" s))
 ;; Formatter keeps %E as e plus an UPPERCASE flag, so these two messages name
 ;; the lower-case conversion: %,E is "Conversion = e", %X of 1.5 "x != …".
 (define (fmt-conversion-throw d a)
-  (fmt-jvm-throw "java.util.IllegalFormatConversionException"
-                 (string-append (string (char-downcase d)) " != " (jolt-class-label a))))
-(define (fmt-precision-throw p)
-  (fmt-jvm-throw "java.util.IllegalFormatPrecisionException" (number->string p)))
-(define (fmt-width-throw w)
-  (fmt-jvm-throw "java.util.IllegalFormatWidthException" (number->string w)))
+  (throw-exc "java.util.IllegalFormatConversionException" (char-downcase d) (jolt-class a)))
+(define (fmt-precision-throw p) (throw-exc "java.util.IllegalFormatPrecisionException" p))
+(define (fmt-width-throw w) (throw-exc "java.util.IllegalFormatWidthException" w))
 (define (fmt-flag-mismatch d c)
-  (fmt-jvm-throw "java.util.FormatFlagsConversionMismatchException"
-                 (string-append "Conversion = " (string d) ", Flags = " (string c))))
-(define (fmt-missing-arg spec)
-  (fmt-jvm-throw "java.util.MissingFormatArgumentException"
-                 (string-append "Format specifier '" spec "'")))
+  (throw-exc "java.util.FormatFlagsConversionMismatchException" (string c) d))
+(define (fmt-missing-arg spec) (throw-exc "java.util.MissingFormatArgumentException" spec))
 ;; An index past int range is the JVM's Integer.MIN_VALUE case, which says so.
 (define (fmt-arg-index-throw n)
-  (fmt-jvm-throw "java.util.IllegalFormatArgumentIndexException"
-                 (if (> n fmt-int-max)
-                     "Format argument index: (not representable as int)"
-                     (string-append "Illegal format argument index = " (number->string n)))))
+  (jolt-throw
+    (jolt-host-throwable "java.util.IllegalFormatArgumentIndexException"
+      (if (> n fmt-int-max)
+          "Format argument index: (not representable as int)"
+          (string-append "Illegal format argument index = " (number->string n))))))
 
 ;; --- checking a specifier, in java.util.Formatter's order -------------------------
 ;; The JVM rejects a flag a conversion cannot use rather than ignoring it, and
@@ -322,17 +314,15 @@
                      (string d (if (char=? d #\T) (char-upcase sub) sub))
                      (string d))))
 (define (fmt-flags-throw flags upper?)
-  (fmt-jvm-throw "java.util.IllegalFormatFlagsException"
-                 (string-append "Flags = '" (fmt-canon-flags flags upper?) "'")))
+  (throw-exc "java.util.IllegalFormatFlagsException" (fmt-canon-flags flags upper?)))
 ;; checkBadFlags: every flag of BAD that is present, named together.
 (define (fmt-check-bad-flags conv flags bad)
   (let loop ((bad bad) (hit '()))
     (cond ((pair? bad)
            (loop (cdr bad) (if (fmt-flag? flags (car bad)) (cons (car bad) hit) hit)))
           ((pair? hit)
-           (fmt-jvm-throw "java.util.FormatFlagsConversionMismatchException"
-                          (string-append "Conversion = " (string conv)
-                                         ", Flags = " (fmt-canon-flags hit #f)))))))
+           (throw-exc "java.util.FormatFlagsConversionMismatchException"
+                      (fmt-canon-flags hit #f) conv)))))
 ;; The sub-conversions a %t / %T takes (Formatter.DateTime.isValid).
 (define (fmt-date-conversion? c)
   (and (memv c (string->list "HIklMNLQpsSTzZaAbBCdehjmyYrRcDF")) #t))
@@ -341,8 +331,8 @@
   (define (missing-width-unless-width . cs)
     (when (and (not width)
                (let any ((cs cs)) (and (pair? cs) (or (fmt-flag? flags (car cs)) (any (cdr cs))))))
-      (fmt-jvm-throw "java.util.MissingFormatWidthException"
-                     (fmt-spec-string flags idx width prec d sub))))
+      (throw-exc "java.util.MissingFormatWidthException"
+                 (fmt-spec-string flags idx width prec d sub))))
   (define (no-precision) (when prec (fmt-precision-throw prec)))
   ;; checkNumeric: - and 0 need a width; + with space, and - with 0, conflict
   (define (numeric)
@@ -471,8 +461,7 @@
 (define (fmt-code-point n)
   (let ((cp (->long n)))
     (cond ((or (< cp 0) (> cp #x10FFFF))
-           (fmt-jvm-throw "java.util.IllegalFormatCodePointException"
-                          (string-append "Code point = 0x" (number->string (if (< cp 0) (- cp) cp) 16))))
+           (throw-exc "java.util.IllegalFormatCodePointException" cp))
           ((and (>= cp #xD800) (<= cp #xDFFF)) (integer->char #xFFFD))
           (else (integer->char cp)))))
 (define (fmt-directive d a flags width prec)
@@ -605,8 +594,7 @@
       (when idx
         (when (or (fx=? (car idx) 0) (fx>? (car idx) fmt-int-max)) (fmt-arg-index-throw (car idx))))
       (when (vector-ref fl 1)
-        (fmt-jvm-throw "java.util.DuplicateFormatFlagsException"
-                       (string-append "Flags = '" (string (vector-ref fl 1)) "'")))
+        (throw-exc "java.util.DuplicateFormatFlagsException" (string (vector-ref fl 1))))
       (when (and width (fx>? width fmt-int-max)) (fmt-width-throw (- (+ fmt-int-max 1))))
       (when (and prec (fx>? prec fmt-int-max)) (fmt-precision-throw (- (+ fmt-int-max 1))))
       (let ((d (string-ref fmt j))

@@ -737,7 +737,7 @@
                    (bytevector-length (if (bytevector? content) content (string->utf8 content)))))
          (entry (make-jhost "jar-file-entry"
                             (make-zentry name -1 -1 size size 0 jolt-nil jolt-nil (make-file-time 0)))))
-    (hashtable-set! zentry-real-names (zentry-of entry) source)
+    (zentry-side-set! zentry-real-names (zentry-of entry) source)
     entry))
 
 
@@ -861,8 +861,8 @@
                    (let ((directory? (let ((n (string-length real)))
                                        (and (fx>? n 0) (char=? (string-ref real (fx- n 1)) #\/)))))
                      (make-embedded-jar-entry name directory? real)))))
-    (hashtable-set! zentry-real-names (zentry-of entry) real)
-    (hashtable-set! zentry-jars (zentry-of entry) self)
+    (zentry-side-set! zentry-real-names (zentry-of entry) real)
+    (zentry-side-set! zentry-jars (zentry-of entry) self)
     entry))
 ;; getEntry / getJarEntry. A multi-release jar looks a null name up as a
 ;; versioned one first, which is where the JDK's NullPointerException comes from.
@@ -882,7 +882,7 @@
   (unless (zip-entry? entry) (zip-class-cast entry "java.util.zip.ZipEntry"))
   (jar-ensure-open self)
   (let ((name (or (and (string=? (jhost-tag entry) "jar-file-entry")
-                       (hashtable-ref zentry-real-names (zentry-of entry) #f))
+                       (zentry-side-ref zentry-real-names (zentry-of entry)))
                   (zentry-name (zentry-of entry)))))
     (if (jar-on-disk? self)
         (zfile-input-stream-named self name)
@@ -1082,14 +1082,14 @@
   (list
    (zentry-member "getAttributes"
                   (lambda (self)
-                    (let* ((jar (hashtable-ref zentry-jars (zentry-of self) #f))
+                    (let* ((jar (zentry-side-ref zentry-jars (zentry-of self)))
                            (manifest (if jar (jar-manifest jar) jolt-nil)))
                       (if (jolt-nil? manifest)
                           jolt-nil
                           (manifest-entry manifest (zentry-name (zentry-of self)))))))
    (zentry-member "getRealName"
                   (lambda (self)
-                    (or (hashtable-ref zentry-real-names (zentry-of self) #f)
+                    (or (zentry-side-ref zentry-real-names (zentry-of self))
                         (zentry-name (zentry-of self)))))))
 (register-host-methods! "embedded-jar-file"
   (append

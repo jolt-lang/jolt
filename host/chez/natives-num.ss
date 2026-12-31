@@ -155,6 +155,18 @@
                   (let ((d (java-digit-value (string-ref s i) radix)))
                     (if d (loop (fx+ i 1) (+ (* acc radix) d)) (quote shape)))))))))
 
+;; parse-long, parse-double and parse-boolean of what is no string: the message names
+;; its class and not its text, which for a seq may have no end.
+(define (jolt-parse-refuse x)
+  (throw-jvm (quote IllegalArgumentException)
+             (string-append "Expected string, got " (if (jolt-nil? x) "nil" (jolt-class-label x)))))
+;; clojure.core/parse-boolean: exactly "true" or "false", and nil for any other string.
+(define (jolt-parse-boolean-exact s)
+  (cond ((not (string? s)) (jolt-parse-refuse s))
+        ((string=? s "true") #t)
+        ((string=? s "false") #f)
+        (else jolt-nil)))
+
 ;; clojure.core/parse-long: Long/valueOf with NumberFormatException caught to
 ;; nil, so a non-nil result is always a LONG and every failure -- bad shape or a
 ;; decimal outside signed 64-bit range -- is nil rather than a wider number.
@@ -162,7 +174,7 @@
 ;; half existed, so a caller branching on the nil to catch the overflow took the
 ;; wrong arm and got a clojure.lang.BigInt out of a fn documented to return Long.
 (define (jolt-parse-long s)
-  (if (not (string? s)) (throw-jvm (quote IllegalArgumentException) (string-append "parse-long requires a string: " (jolt-final-str s)))
+  (if (not (string? s)) (jolt-parse-refuse s)
       (let ((v (java-int-parse s 10 ->int-long-min ->int-long-max)))
         (if (symbol? v) jolt-nil v))))
 
@@ -378,7 +390,7 @@
     (and d (java-round-single s d))))
 
 (define (jolt-parse-double s)
-  (if (not (string? s)) (throw-jvm (quote IllegalArgumentException) (string-append "parse-double requires a string: " (jolt-final-str s)))
+  (if (not (string? s)) (jolt-parse-refuse s)
       (or (java-double-parse s) jolt-nil)))
 
 (def-var! "clojure.core" "__bit-and" jolt-bit-and)
@@ -395,3 +407,4 @@
 (def-var! "clojure.core" "unsigned-bit-shift-right" jolt-unsigned-bit-shift-right)
 (def-var! "clojure.core" "parse-long" jolt-parse-long)
 (def-var! "clojure.core" "parse-double" jolt-parse-double)
+(def-var! "clojure.core" "parse-boolean" jolt-parse-boolean-exact)

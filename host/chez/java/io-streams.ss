@@ -855,11 +855,6 @@
         ((jolt-nil? (car cs)) (throw-jvm 'NullPointerException jolt-nil))
         ((number? (car cs)) (string-from-hibyte-bv bv 0 (bytevector-length bv) (car cs)))
         (else (decode-bytevector bv (list (jolt-str-piece (car cs)))))))
-;; (str baos) is its toString — the collected bytes as text — as str is on the
-;; JVM. It rendered as #object[java.io.OutputStream]; transit clients read the
-;; payload back with (str baos).
-(register-str-render! (lambda (x) (and (out-stream? x) (vector-ref (jhost-state x) 1) #t))
-  (lambda (x) (decode-bytevector (baos-bytes x) '())))
 
 ;; --- the decoder every Reader reads through -----------------------------------
 ;; R6RS transcoded-port is Chez's UTF-8 codec, and that codec is not java.nio's:

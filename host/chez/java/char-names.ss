@@ -5703,7 +5703,7 @@
                                                  (fx* 2 (fxvector-ref char-name-starts (fx+ k 1))))
                                 (fxvector-ref char-name-cps k)))
               (let ((t (cons words names)))
-                (set! char-name-lookup t)
+                (set! char-name-lookup (jolt-published t))
                 t))))))
 ;; A listed name's code point: NAME split at single spaces into dictionary
 ;; indices, as char-name-words holds them; #f when a word is in no listed name
