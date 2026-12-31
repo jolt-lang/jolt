@@ -294,6 +294,20 @@
                                (else #f))))
                  (and d (< d radix) (loop (+ i 1) (+ (* acc radix) d)))))))))
 
+;; Are the first N characters of BODY, which starts with a digit, digits with an optional
+;; fraction and exponent, as in the JVM's floatPat? string->number takes more: Scheme's
+;; other exponent markers (1d2), a mantissa width (1|2), a complex number (1+0i).
+(define (rdr-float-text? body n)
+  (define (digits k) (if (and (fx<? k n) (rdr-digit? (string-ref body k))) (digits (fx+ k 1)) k))
+  (define (at? k c1 c2)
+    (and (fx<? k n) (let ((c (string-ref body k))) (or (char=? c c1) (char=? c c2)))))
+  (let* ((k (digits 0))
+         (k (if (at? k #\. #\.) (digits (fx+ k 1)) k)))
+    (or (fx=? k n)
+        (and (at? k #\e #\E)
+             (let* ((from (if (at? (fx+ k 1) #\+ #\-) (fx+ k 2) (fx+ k 1)))
+                    (end (digits from)))
+               (and (fx>? end from) (fx=? end n)))))))
 ;; What a ratio over 0 parses to: rdr-token->value, which has the token's place,
 ;; raises it.
 (define rdr-zero-denominator (list 'zero-denominator))
@@ -370,18 +384,15 @@
        #f)
       ;; bigint suffix N — must be an exact integer (reject floats like 1e2N)
       ((and (> blen 1) (char=? (string-ref body (- blen 1)) #\N))
-       (let ((n (string->number (substring body 0 (- blen 1)))))
-         (and n (exact? n) (integer? n) (* sign n))))
+       (and (rdr-all-digits? body 0 (- blen 1))
+            (* sign (string->number (substring body 0 (- blen 1))))))
       ;; bigdecimal suffix M -> a :bigdec form carrying the numeric text; the back
       ;; end lowers it to a runtime jbigdec.
       ((and (> blen 1) (char=? (string-ref body (- blen 1)) #\M))
-       (let ((n (string->number (substring body 0 (- blen 1)))))
-         (and n (real? n)
-              (rdr-make-tagged (keyword #f "bigdec") (substring tok 0 (- len 1))))))
-      (else
-       (let ((n (string->number tok)))   ; tok carries its own sign
-         ;; keep exactness: "42" -> exact int, "3.14"/"1e3" -> flonum.
-         (and (number? n) (real? n) n))))))
+       (and (rdr-float-text? body (- blen 1))
+            (rdr-make-tagged (keyword #f "bigdec") (substring tok 0 (- len 1)))))
+      ;; keep exactness: "42" -> exact int, "3.14"/"1e3" -> flonum; tok carries its own sign
+      (else (and (rdr-float-text? body blen) (string->number tok))))))
 
 ;; --- string / char literals -------------------------------------------------
 (define (rdr-hex->int s i n)            ; n hex digits at i -> (values int j)
