@@ -1957,6 +1957,13 @@
     ;; fasl and a built binary and does not need a process-local side table.
     :else (embedded-value ctx form env)))
 
+;; The name of the var a top-level fn form is for, on the head symbol of the fn a
+;; build makes of a defmacro (compile-eval.ss ce-defmacro->fn); nil on any other.
+(defn- baked-def-name [form]
+  (when (form-list? form)
+    (let [h (first (form-elements form))]
+      (when (form-sym? h) (:jolt/def-name (form-sym-meta h))))))
+
 (defn- coll-form? [form] (or (form-vec? form) (form-map? form) (form-set? form)))
 
 ;; A vector, map or set literal: the constant an on-demand fn already made of it
@@ -1996,8 +2003,10 @@
        ;; Stamp the compile namespace on the TOP-LEVEL node so the back end can
        ;; gate anon-fn naming/registration on it even for a non-def form (a def
        ;; carries its own :ns). Invisible to emission unless read.
-       (assoc (analyze ctx (form-syntax-quote-expand ctx form) (assoc (empty-env) :top? true :cx :return))
-              :fnsrc-ns (compile-ns ctx))
+       (let [dn (baked-def-name form)]
+         (assoc (analyze ctx (form-syntax-quote-expand ctx form)
+                         (cond-> (assoc (empty-env) :top? true :cx :return) dn (assoc :def-name dn)))
+                :fnsrc-ns (compile-ns ctx)))
        (catch Throwable e (throw (as-analysis-diagnostic e))))))
   ([ctx form env]
    (cond
