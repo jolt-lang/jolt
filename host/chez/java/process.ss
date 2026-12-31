@@ -3592,11 +3592,14 @@
 (define the-jolt-runtime (make-jhost "jolt-runtime" #f))
 
 ;; What Runtime.exec runs: a String[] (or any collection) as it is, a lone String cut
-;; at whitespace.
+;; at whitespace, by a StringTokenizer.
 (define (proc-exec-command x)
   (cond ((not (string? x)) (proc-command-of x))
         ((string=? x "") (throw-jvm 'IllegalArgumentException "Empty command"))
-        (else (tokenize x " \t\n\r\f"))))
+        (else
+         (let ((tokens (string-tokenizer-ctor x)))
+           (let loop ((acc '()))
+             (if (st-more? tokens) (loop (cons (st-next! tokens) acc)) (reverse acc)))))))
 ;; envp: a String[] of "K=V" -> a fully-specified env-map (no parent seed), so it
 ;; reproduces exactly the given environment (Runtime.exec envp semantics). An entry is
 ;; read up to a NUL, and one without a "=" is no variable.
