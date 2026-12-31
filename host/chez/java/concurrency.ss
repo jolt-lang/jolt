@@ -3722,6 +3722,10 @@
 (define (executor-most-workers st)
   (let ((most (vector-ref st 7)) (blocked (vector-ref st 27)))
     (if blocked (fxmin #x7fff (fx+ most blocked)) most)))
+;; Whether there are more than that, because the maximum has gone down. A ForkJoinPool's
+;; are left to take tasks, as the JDK leaves them, and to retire once they are idle.
+(define (executor-surplus? st)
+  (and (not (vector-ref st 27)) (fx>? (vector-ref st 4) (vector-ref st 7))))
 ;; Claim a worker slot, or answer #f because the pool is at max. Called with the
 ;; queue mutex HELD, and the slot is claimed BEFORE the fork rather than counted
 ;; by the new thread on arrival: live-workers is what isTerminated and
@@ -3926,6 +3930,10 @@
 (define (executor-worker-exit! st)
   (vector-set! st 4 (fx- (vector-ref st 4) 1))
   (executor-lead-handoff! st)
+  ;; One above a lowered maximum leaves with tasks waiting, and the signal that woke it may
+  ;; have been for one of them: a worker that stays has to hear it.
+  (when (and (fx>? (executor-queued st) 0) (fx>? (vector-ref st 9) 0))
+    (jolt-cv-signal-one! (vector-ref st 3)))
   ;; Announced on term-cond only, and only to a waiter that can care: what
   ;; awaitTermination waits for is live 0 with the pool shut down, so a keep-alive
   ;; retirement in a RUNNING pool wakes nobody at all. (isTerminated polls.)
@@ -3936,10 +3944,18 @@
 ;; allowCoreThreadTimeOut on?
 (define (executor-worker-timed? st)
   (and (vector-ref st 8) (or (vector-ref st 19) (fx>? (vector-ref st 4) (vector-ref st 6)))))
+;; IDLE, or the one that starts here. A shorter keep-alive set meanwhile counts from now, and
+;; a longer one for the next time this worker is idle, as the JDK wakes its workers for the
+;; first only.
+(define (executor-idle-since st idle)
+  (let ((ms (vector-ref st 8)))
+    (cond ((and idle (eqv? ms (car idle))) idle)
+          (else (cons ms (if (and idle (> ms (car idle))) (cdr idle) (mono-deadline ms)))))))
 ;; The next task for this worker, or #f meaning it has exited — because the pool
-;; is shut down and drained, or because this worker is above core and has been
-;; idle for keep-alive. Runs with the mutex held, and only ever exits with the
-;; queue empty, so no task is left with nobody to run it. Drained means BOTH
+;; is shut down and drained, because this worker is above core and has been idle for
+;; keep-alive, or because the maximum has gone below the count. Runs with the mutex held.
+;; Only the last of the three exits with tasks queued, and other workers are left then,
+;; so no task is left with nobody to run it. Drained means BOTH
 ;; queues: a delayed one-shot still runs after shutdown (the JVM's default
 ;; executeExistingDelayedTasksAfterShutdownPolicy), so a worker waits out its
 ;; delay rather than leaving it behind; shutdown has already dropped the periodic
@@ -3948,18 +3964,21 @@
 ;; The keep-alive deadline is absolute and survives the loop, so a broadcast that
 ;; woke every idle worker for one task resumes the losers waiting for what is LEFT
 ;; of their keep-alive rather than restarting it — the same reason Thread.join and
-;; the waits above carry deadlines rather than durations.
+;; the waits above carry deadlines rather than durations. IDLE is that deadline with the
+;; keep-alive in force, (ms . deadline), or #f.
 ;;
 ;; A thread waits in here and looks again. A fiber cannot, with the mutex held: its
-;; PARK! takes the deadline to wait until and the keep-alive one to come back with
-;; (KEEP), and answers for it.
-(define (executor-take-job! st keep park!)
-  (let poll ((deadline keep))
-    (define (wait until keep)
-      (if park!
-          (park! until keep)
-          (begin (executor-idle-wait! st until) (poll keep))))
-    (cond ((executor-stopping? st) (executor-worker-exit! st))    ; shutdownNow: take nothing
+;; PARK! takes the deadline to wait until and the IDLE to come back with, and answers
+;; for it.
+(define (executor-take-job! st idle park!)
+  (let poll ((idle idle) (spun? #f))
+    (define (wait until idle)
+      (cond (park! (park! until idle))
+            ;; the spin gives the mutex up, so everything is asked again after it
+            ((and (not spun?) (executor-idle-spin! st)) (poll idle #t))
+            (else (executor-idle-wait! st until) (poll idle #f))))
+    (cond ((or (executor-stopping? st) (executor-surplus? st))    ; shutdownNow: take nothing
+           (executor-worker-exit! st))
           ((fx>? (executor-queued st) 0)
            (if (executor-own-queue st)
                executor-poll-outside
@@ -3974,16 +3993,11 @@
           ;; since no other is there to time it (the JVM's getTask: wc > 1 || the
           ;; queue is empty).
           ((executor-worker-timed? st)
-           (let ((dl (or deadline (mono-deadline (vector-ref st 8)))))
-             (cond ((and (mono-due? dl)                    ; idle past keep-alive
-                         (or (null? (vector-ref st 13)) (fx>? (vector-ref st 4) 1)))
-                    (executor-worker-exit! st))
-                   ((mono-due? dl) (wait #f dl))
-                   ((executor-idle-spin! st) (poll dl))
-                   (else (wait dl dl)))))
-          ;; the spin gives the mutex up, and the core size may have gone down then
-          ((or (executor-idle-spin! st) (executor-worker-timed? st)) (poll deadline))
-          (else (wait #f deadline)))))
+           (let* ((idle (executor-idle-since st idle)) (due? (mono-due? (cdr idle))))
+             (if (and due? (or (null? (vector-ref st 13)) (fx>? (vector-ref st 4) 1)))
+                 (executor-worker-exit! st)                ; idle past keep-alive
+                 (wait (and (not due?) (cdr idle)) idle))))
+          (else (wait #f #f)))))
 ;; executor-take-job! for a worker that is a virtual thread, as a ThreadFactory's may
 ;; be. It parks as any fiber does (locks.ss jolt-lock-wait): registered and counted
 ;; idle under the mutex, switched out once that is released, and looking again when it
@@ -3993,16 +4007,16 @@
 ;; wait, and taken back under the same mutex hold that takes the job.
 (define (executor-park-for-job! st arrived!)
   (let ((f (jolt-current-fiber)) (mu (vector-ref st 2)) (cv (vector-ref st 3))
-        (held (jolt-locks-held)) (idle #f) (timer #f) (keep #f))
+        (held (jolt-locks-held)) (wait #f) (timer #f) (keep #f))
     (define (back!)
       (when timer (jolt-timer-cancel! timer) (set! timer #f))
-      (when idle (executor-idle-leave! st idle) (set! idle #f)))
-    (define (park! until keep-alive)
-      (set! keep keep-alive)
-      (set! idle (executor-idle-enter! st until))
-      (when (cdr idle)
+      (when wait (executor-idle-leave! st wait) (set! wait #f)))
+    (define (park! until idle)
+      (set! keep idle)
+      (set! wait (executor-idle-enter! st until))
+      (when (cdr wait)
         (jolt-fiber-wstate-set! f 'TIMED_WAITING)
-        (set! timer (jolt-timer-at! (cdr idle)
+        (set! timer (jolt-timer-at! (cdr wait)
                                     (lambda () (jolt-with-mutex mu (jolt-cv-wake-fiber! cv f))))))
       (jolt-cv-register! cv f)
       (jolt-fiber-state-set! f 'parked)
@@ -4047,7 +4061,12 @@
 ;; the condition for one when the idle count says one is parked: a spinner in
 ;; that count is not parked, so the signal reached nobody and the head went
 ;; untimed — periodic tasks skipped runs and missed their cancellation at
-;; shutdown (the corpus's scheduleAtFixedRate rows).
+;; shutdown (the corpus's scheduleAtFixedRate rows). Answers whether it span.
+;;
+;; The caller asks everything again under the mutex. An enqueue between the spin's last
+;; look and the lock counted this worker idle, so it neither grew the pool nor reached a
+;; parked waiter, and parking now would strand its task; and a maximum, a core size or a
+;; keep-alive lowered meanwhile woke only those that were parked.
 (define (executor-idle-spin! st)
   (and (null? (vector-ref st 13))
        (not (jolt-current-fiber))
@@ -4056,13 +4075,10 @@
                                     (pair? (vector-ref st 13))))))
          (vector-set! st 9 (fx+ (vector-ref st 9) 1))
          (jolt-unlock! mu)
-         (let ((found (task-spin-until ready?)))
-           (jolt-lock! mu)
-           (vector-set! st 9 (fx- (vector-ref st 9) 1))
-           ;; Asked again under the mutex: an enqueue between the spin's last look
-           ;; and the lock counted this worker idle, so it neither grew the pool
-           ;; nor reached a parked waiter, and parking now would strand its task.
-           (or found (ready?))))))
+         (task-spin-until ready?)
+         (jolt-lock! mu)
+         (vector-set! st 9 (fx- (vector-ref st 9) 1))
+         #t)))
 ;; A worker that dies must not take the pool's accounting with it. Everything a
 ;; TASK can throw is already caught at the task (submit's future keeps it, execute
 ;; reports it), so reaching this handler means the queue mechanics threw — which
@@ -5480,7 +5496,9 @@
         (cons "setMaximumPoolSize" (lambda (self n)
           (let ((st (jhost-state self)) (n (jnum->exact n)))
             (when (or (<= n 0) (< n (vector-ref st 6))) (throw-jvm 'IllegalArgumentException jolt-nil))
-            (jolt-with-mutex (vector-ref st 2) (vector-set! st 7 n))
+            (jolt-with-mutex (vector-ref st 2)
+              (vector-set! st 7 n)
+              (when (executor-surplus? st) (jolt-cv-wake! (vector-ref st 3))))   ; the idle ones leave
             jolt-nil)))
         (cons "getKeepAliveTime" (lambda (self unit)
           (let ((ms (or (vector-ref (jhost-state self) 8) 0)))
