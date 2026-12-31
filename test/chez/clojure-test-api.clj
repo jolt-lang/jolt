@@ -473,6 +473,9 @@
      "a keyword call shows its value")
 (ok= (reported (is nil "why")) [:ret {:type :fail :message "why"}]
      "nil always fails")
+(ok= (reported (is (instance? clojure.lang.IFn$LL "s")))
+     [false {:type :fail :message nil :expected '(instance? clojure.lang.IFn$LL "s") :actual String}]
+     "instance? shows the value's class, and takes the interface of a primitive fn")
 (ok= (reported (is (instance? String (inc 1))))
      [false {:type :fail :message nil :expected '(instance? String (inc 1)) :actual Long}]
      "instance? shows the class")
