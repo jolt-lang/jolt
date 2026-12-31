@@ -2027,9 +2027,11 @@
 ;; float, a jfloat. A fixnum is in range for 64 bits, and tools.reader reads
 ;; every integer through .longValue (#1713), so it returns before any bignum.
 (define (num-wrap e bits)
-  (let* ((m (bitwise-arithmetic-shift-left 1 bits))
-         (b (modulo e m)))
-    (if (>= b (bitwise-arithmetic-shift-right m 1)) (- b m) b)))
+  (if (and (fixnum? e) (or (fx=? bits 64) (let ((h (fxsll 1 (fx- bits 1)))) (and (fx<? e h) (fx<=? (fx- h) e)))))
+      e
+      (let* ((m (bitwise-arithmetic-shift-left 1 bits))
+             (b (modulo e m)))
+        (if (>= b (bitwise-arithmetic-shift-right m 1)) (- b m) b))))
 (define (num-flo-sat d bits)
   (let ((hi (- (bitwise-arithmetic-shift-left 1 (- bits 1)) 1)))
     (cond ((nan? d) 0)

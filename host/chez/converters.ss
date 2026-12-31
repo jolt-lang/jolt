@@ -668,6 +668,8 @@
     ((and (boolean? a) (boolean? b)) (if (eq? a #f) -1 1))
     ;; Character.compareTo is the difference of the two chars
     ((and (char? a) (char? b)) (sa-ufx- (char->integer a) (char->integer b)))
+    ;; Numbers.compare, for a number of any kind (seq.ss register-num-kind!)
+    ((and (jolt-number? a) (jolt-number? b)) (jolt-num-cmp a b))
     (else (let loop ((as jolt-compare-arms))
             (cond ((null? as) (jolt-compare-miss a b))
                   (((caar as) a b) ((cdar as) a b))
@@ -859,7 +861,7 @@
                     ((and (number? x) (exact? x)) (truncate x))
                     ;; a number outside the tower has the hook; anything else is cast
                     ;; to Character
-                    ((jolt-num-slow? x) (jolt-long-cast-slow x))
+                    ((jolt-num-kind x) (jolt-long-cast-slow x))
                     (else (jolt-int-cast-throw x)))))
        ;; RT.intCast(Object) narrows through longCast first, so a value past
        ;; the long range (a BigInt, a ratio truncating past it) is longCast's

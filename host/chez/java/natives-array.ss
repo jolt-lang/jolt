@@ -509,8 +509,6 @@
 (define (na-kind-default kind)
   (cond ((na-fl-kind? kind) 0.0) ((eq? kind 'char) #\nul) ((eq? kind 'boolean) #f)
         ((na-ref-kind? kind) jolt-nil) (else 0)))
-(define (na-list->backing lst kind)
-  (na-fill kind #f (length lst) (na-kind-default kind) (lambda (put) (for-each put lst))))
 ;; Each element of the seqable X to PUT, until it answers #f. A vector's run is
 ;; walked in place, as seq->list does.
 (define (na-walk-seq x put)
@@ -631,7 +629,7 @@
 (define (nb-host-new-array kind n)
   (make-jolt-array (na-make-backing n kind (case kind ((float double) 0.0) ((char) #\nul) (else 0))) kind))
 
-;; A byte array's elements are signed-byte-folded by na-list->backing, the same
+;; A byte array's elements are signed-byte-folded by na-fill, the same
 ;; coercion aset applies through na-elem-of — so (into-array Byte/TYPE …) stores
 ;; bytes rather than whatever magnitude it was handed.
 ;; (T-array coll) from a vector or another array has a count and indexed
@@ -769,7 +767,7 @@
 ;; case is the mask and the fold. Worth splitting because the general case spends
 ;; three GENERIC (bignum-capable) operations to discover that — 14.5ns — and every
 ;; door into a byte array comes through here: into-array, Arrays/fill,
-;; na-list->backing, and the untyped aset.
+;; na-fill, and the untyped aset.
 (define (na-byte-of v)
   (if (fixnum? v)
       (na-u8->byte (fxand v #xff))
@@ -1065,7 +1063,7 @@
         ;; more specific report than the JVM's would refuse elements the JVM takes.
         (when (and (string? kind) (na-head-checked? (car xs)))
           (na-check-elements! kind (cdr xs)))
-        ;; a reference array's backing is a plain vector (na-list->backing's else)
+        ;; a reference array's backing is a plain vector (na-fill's, with no typed buffer)
         (make-jolt-array (list->vector xs) kind))))
 (define (na-head-checked? h)
   (or (fixnum? h) (string? h) (keyword-t? h) (flonum? h) (symbol-t? h) (char? h) (boolean? h)

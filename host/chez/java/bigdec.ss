@@ -112,6 +112,7 @@
 ;; text (BigDecimal/valueOf semantics). Inf/NaN/garbage raise NumberFormatException.
 (define (jolt-bigdec x)
   (cond
+    ((fixnum? x) (make-jbigdec x 0))
     ((jbigdec? x) x)
     ;; BigDecimal.valueOf of the double a Float widens to, as clojure.core/bigdec
     ((jfloat? x) (jolt-bigdec (jfloat-fl x)))
@@ -130,6 +131,11 @@
      (throw-jvm 'NullPointerException (jolt-null-invoke "String.toCharArray()" "val")))
     (else (jbd-no-ctor))))
 
+;; 10^N for an N of 0 or more. expt multiplies it out each time, which is most of what
+;; bringing two short values to one scale costs.
+(define jbd-powers (list->vector (map (lambda (i) (expt 10 i)) (iota 23))))
+(define (jbd-pow10 n) (if (and (fixnum? n) (fx<? n 23)) (vector-ref jbd-powers n) (expt 10 n)))
+
 ;; value equality, whatever the scales
 (define (jbigdec=? a b) (eqv? 0 (jbd-compare2 a b)))
 
@@ -146,8 +152,9 @@
   (let ((u (jbigdec-unscaled bd))) (cond ((< u 0) -1) ((> u 0) 1) (else 0))))
 ;; A scale, or the distance between two, that is cheaper to multiply out than the
 ;; digits of a value are to count.
-(define (jbd-near? n) (<= -400 n 400))
-(define (jbd-far-apart? a b) (not (jbd-near? (- (jbigdec-scale a) (jbigdec-scale b)))))
+(define-syntax jbd-near? (syntax-rules () ((_ e) (let ((n e)) (and (<= n 400) (>= n -400))))))
+(define-syntax jbd-far-apart?
+  (syntax-rules () ((_ a b) (not (jbd-near? (- (jbigdec-scale a) (jbigdec-scale b)))))))
 
 ;; render the decimal text (no M), matching java.math.BigDecimal.toString: plain
 ;; decimal when the adjusted exponent (precision-1-scale) is >= -6 and scale >= 0,
@@ -182,8 +189,16 @@
                   (cond ((> e 309) (if (< u 0) -inf.0 +inf.0))
                         ((< e -323) (if (< u 0) -0.0 0.0))
                         (else (expanded))))))))
-;; value as a Chez flonum (for double contagion: a flonum operand wins).
-(define (jbigdec->flonum b) (jbd->floating b exact->inexact))
+;; value as a Chez flonum (for double contagion: a flonum operand wins). A double holds
+;; 2^53 and 10^22 and all below them exactly, so one division or multiplication of two
+;; such rounds the value as the exact arithmetic would.
+(define jbd-flonum-powers (vector-map exact->inexact jbd-powers))
+(define (jbigdec->flonum b)
+  (let ((u (jbigdec-unscaled b)) (s (jbigdec-scale b)))
+    (cond ((not (and (fixnum? u) (<= -9007199254740992 u 9007199254740992) (<= -22 s 22)))
+           (jbd->floating b exact->inexact))
+          ((fx<? s 0) (fl* (fixnum->flonum u) (vector-ref jbd-flonum-powers (fx- s))))
+          (else (fl/ (fixnum->flonum u) (vector-ref jbd-flonum-powers s))))))
 
 ;; coerce an exact operand to a bigdec; pass a bigdec through. Used on the
 ;; non-flonum mixed path (bigdec + long -> bigdec). A Ratio converts like
@@ -200,7 +215,7 @@
 ;; --- core arithmetic on the {unscaled, scale} pair --------------------------
 ;; align two bigdecs to a common scale, returning (unscaled-a unscaled-b scale).
 (define (jbd-align a b)
-  (define (times10 u n) (if (eqv? u 0) 0 (* u (expt 10 n))))
+  (define (times10 u n) (if (eqv? u 0) 0 (* u (jbd-pow10 n))))
   (let ((sa (jbigdec-scale a)) (sb (jbigdec-scale b)))
     (cond
       ((= sa sb) (values (jbigdec-unscaled a) (jbigdec-unscaled b) sa))
@@ -345,15 +360,17 @@
 ;; Scales far apart are not aligned: the signs settle it, or else the exponents, and
 ;; under equal exponents the alignment writes no more digits than the longer value has.
 (define (jbd-compare2 a b)
-  (define (aligned)
-    (let-values (((ua ub s) (jbd-align a b))) (cond ((< ua ub) -1) ((> ua ub) 1) (else 0))))
-  (if (jbd-far-apart? a b)
-      (let ((sa (jbd-signum a)) (sb (jbd-signum b)))
-        (cond ((not (eqv? sa sb)) (if (< sa sb) -1 1))
-              ((eqv? sa 0) 0)
-              (else (let ((d (- (jbd-exponent a) (jbd-exponent b))))
-                      (cond ((eqv? d 0) (aligned)) ((< d 0) (- sa)) (else sa))))))
-      (aligned)))
+  (let ((ua (jbigdec-unscaled a)) (ub (jbigdec-unscaled b)) (d (- (jbigdec-scale a) (jbigdec-scale b))))
+    (define (order x y) (cond ((< x y) -1) ((> x y) 1) (else 0)))
+    (define (aligned)
+      (if (> d 0) (order ua (* ub (jbd-pow10 d))) (order (* ua (jbd-pow10 (- d))) ub)))
+    (cond ((eqv? d 0) (order ua ub))
+          ((jbd-near? d) (aligned))
+          (else (let ((sa (jbd-signum a)) (sb (jbd-signum b)))
+                  (cond ((not (eqv? sa sb)) (order sa sb))
+                        ((eqv? sa 0) 0)
+                        (else (let ((e (order (jbd-exponent a) (jbd-exponent b))))
+                                (if (eqv? e 0) (aligned) (* sa e))))))))))
 
 ;; --- *math-context* (with-precision) -----------------------------------------
 ;; with-precision binds clojure.core/*math-context* to a java.math.MathContext,
@@ -361,9 +378,12 @@
 ;; and its jbd-mc accessors are java/math-context.ss's, which both hosts load.
 ;; The bound context, or #f for none. Precision 0 is MathContext.UNLIMITED's:
 ;; exact arithmetic, as with no context. Numbers casts the bound value, so
-;; anything else there is its ClassCastException.
+;; anything else there is its ClassCastException. Every op asks, so the var is not looked
+;; up by its name each time.
+(define jbd-mc-cell (jolt-var "clojure.core" "*math-context*"))
 (define (jbd-math-context)
-  (let ((mc (var-deref "clojure.core" "*math-context*")))
+  (let* ((bound (dyn-binding-value jbd-mc-cell))
+         (mc (if (eq? bound dyn-no-binding) (var-cell-root jbd-mc-cell) bound)))
     (cond ((jolt-nil? mc) #f)
           ((jbd-mc? mc) (if (eqv? 0 (jbd-mc-precision mc)) #f mc))
           (else (jolt-checkcast-fail mc "java.math.MathContext")))))
@@ -463,10 +483,11 @@
 ;; unchanged), matching java/Clojure: (min 1M 2.0) -> 1M, (max 1M 2.0) -> 2.0,
 ;; (min 1.50M 2M) -> 1.50M. Comparison handles a bigdec mixed with an int / flonum.
 (define (jbd-value-compare a b)
-  (if (or (flonum? a) (flonum? b))
-      (let ((fa (if (jbigdec? a) (jbigdec->flonum a) a)) (fb (if (jbigdec? b) (jbigdec->flonum b) b)))
-        (cond ((< fa fb) -1) ((> fa fb) 1) (else 0)))
-      (jbd-compare2 (jbd-coerce a) (jbd-coerce b))))
+  (cond ((and (jbigdec? a) (jbigdec? b)) (jbd-compare2 a b))
+        ((or (flonum? a) (flonum? b))
+         (let ((fa (if (jbigdec? a) (jbigdec->flonum a) a)) (fb (if (jbigdec? b) (jbigdec->flonum b) b)))
+           (cond ((< fa fb) -1) ((> fa fb) 1) (else 0))))
+        (else (jbd-compare2 (jbd-coerce a) (jbd-coerce b)))))
 ;; strict comparison so a tie keeps the second operand, like Clojure's
 ;; (if (< x y) x y) / (if (> x y) x y): (max 1.5M 1.50M) -> 1.50M.
 (define (jbd-min2 a b) (if (< (jbd-value-compare a b) 0) a b))
@@ -475,7 +496,8 @@
 (define (jbd-max x . xs) (fold-left jbd-max2 x xs))
 
 ;; --- wire into the value model ----------------------------------------------
-(def-var! "clojure.core" "bigdec" (lambda (x) (if (and (not (number? x)) (jolt-decimal? x)) x (jolt-bigdec x))))
+(def-var! "clojure.core" "bigdec"
+  (lambda (x) (if (and (not (number? x)) (not (string? x)) (jolt-decimal? x)) x (jolt-bigdec x))))
 
 ;; The seq.ss binary numeric dispatch (jolt-add2/… and the jolt-n* macros) routes
 ;; any op whose operand is outside Chez's tower to the *-slow hooks; extend each
@@ -498,6 +520,9 @@
 (jbd-num-arm 'sub-slow jbd-sub2)
 (jbd-num-arm 'mul-slow (lambda (a b) (jbd-binop * jbd2* a b)))
 (jbd-num-arm 'div-slow (lambda (a b) (jbd-binop / jbd2-div a b)))
+;; compare, sort and sorted collections come here too: a BigDecimal and any other number
+;; are ordered by value, whatever the scales
+(define (jbd-numberish? x) (or (jbigdec? x) (number? x)))
 (register-num-arm! 'num-cmp-slow
   (lambda (prev)
     (lambda (a b)
@@ -522,19 +547,20 @@
         (let* ((bb (jbd-coerce b))
                (m (jbd-int-rem (jbd-coerce a) bb)))
           (if (or (jbd-zero? m) (eq? (jbd-neg? m) (jbd-neg? bb))) m (jbd-mc-round (jbd2+ m bb)))))))
-;; the one-operand ops
+;; the one-operand ops, each written into its arm: the sign tests are a compare
 (define jbd-one (make-jbigdec 1 0))
-(define (jbd-num-arm1 op handler)
-  (register-num-arm! op (lambda (prev) (lambda (x) (if (jbigdec? x) (handler x) (prev x))))))
+(define-syntax jbd-num-arm1
+  (syntax-rules ()
+    ((_ op (x) body) (register-num-arm! op (lambda (prev) (lambda (x) (if (jbigdec? x) body (prev x))))))))
 ;; unary minus is Numbers.negate and abs Numbers.abs: a BigDecimal keeps its scale,
 ;; and rounds under *math-context*
-(jbd-num-arm1 'negate-slow (lambda (x) (jbd-mc-round (jbd-negate x))))
-(jbd-num-arm1 'abs-slow (lambda (x) (jbd-mc-round (if (jbd-neg? x) (jbd-negate x) x))))
-(jbd-num-arm1 'inc-slow (lambda (x) (jbd-mc-round (jbd2+ x jbd-one))))
-(jbd-num-arm1 'dec-slow (lambda (x) (jbd-mc-round (jbd2- x jbd-one))))
-(jbd-num-arm1 'zero?-slow (lambda (x) (jbd-zero? x)))
-(jbd-num-arm1 'pos?-slow (lambda (x) (jbd-pos? x)))
-(jbd-num-arm1 'neg?-slow (lambda (x) (jbd-neg? x)))
+(jbd-num-arm1 'negate-slow (x) (jbd-mc-round (jbd-negate x)))
+(jbd-num-arm1 'abs-slow (x) (jbd-mc-round (if (< (jbigdec-unscaled x) 0) (jbd-negate x) x)))
+(jbd-num-arm1 'inc-slow (x) (jbd-mc-round (jbd2+ x jbd-one)))
+(jbd-num-arm1 'dec-slow (x) (jbd-mc-round (jbd2- x jbd-one)))
+(jbd-num-arm1 'zero?-slow (x) (eqv? (jbigdec-unscaled x) 0))
+(jbd-num-arm1 'pos?-slow (x) (> (jbigdec-unscaled x) 0))
+(jbd-num-arm1 'neg?-slow (x) (< (jbigdec-unscaled x) 0))
 
 ;; rationalize: reference Clojure goes through BigDecimal.valueOf(double) — the
 ;; SHORTEST decimal print of the double, not its exact binary value — so
@@ -575,24 +601,24 @@
       (if (jbigdec? x) (jbd->floating x exact->single) (prev x)))))
 
 ;; bigint truncates it, and an unchecked cast, an array element and a string's key
-;; read its longValue. The checked casts and an index are its double's.
+;; read its longValue. The checked casts and an index are its double's, which has the
+;; integer part of the value unless that is long or the fraction is close enough to 1
+;; for the double to round up to the next integer.
+(define (jbd-short-integer x)
+  (let ((u (jbigdec-unscaled x)) (s (jbigdec-scale x)))
+    (define (short q) (and (< -4398046511104 q 4398046511104) q))
+    (cond ((not (fixnum? u)) #f)
+          ((eqv? s 0) (short u))
+          ((<= 1 s 18)
+           (let* ((p (jbd-pow10 s)) (q (quotient u p)))
+             (and (< (* 1024 (- (abs u) (* (abs q) p))) (* 1023 p)) (short q))))
+          (else #f))))
+(register-num-arm! 'long-cast-slow
+  (lambda (prev) (lambda (x) (or (and (jbigdec? x) (jbd-short-integer x)) (prev x)))))
 (register-num-arm! 'cast-truncate-slow
   (lambda (prev) (lambda (x) (if (jbigdec? x) (jbd->integer x) (prev x)))))
 (register-num-arm! 'integral-value-slow
   (lambda (prev) (lambda (x bits) (if (jbigdec? x) (jbd->long x) (prev x bits)))))
-
-;; compare: a bigdec arm on the core's arm list (enables compare / sort /
-;; sorted collections). A bigdec vs a plain number compares by value; bigdec vs
-;; bigdec is scale-independent.
-(define (jbd-numberish? x) (or (jbigdec? x) (number? x)))
-(register-compare-arm!
-  (lambda (a b) (and (or (jbigdec? a) (jbigdec? b)) (jbd-numberish? a) (jbd-numberish? b)))
-  (lambda (a b)
-    (if (or (flonum? a) (flonum? b))
-        (let ((fa (if (jbigdec? a) (jbigdec->flonum a) a))
-              (fb (if (jbigdec? b) (jbigdec->flonum b) b)))
-          (cond ((< fa fb) -1) ((> fa fb) 1) (else 0)))
-        (jbd-compare2 (jbd-coerce a) (jbd-coerce b)))))
 
 ;; equality: a bigdec equals only another bigdec, by value (matching (= 3M 3) = false).
 (register-eq-arm! (lambda (a b) (or (jbigdec? a) (jbigdec? b)))
@@ -639,6 +665,7 @@
       (let-values (((u sc) (jbd-strip (jbigdec-unscaled bd) (jbigdec-scale bd))))
         (i32 (+ (* 31 (big-integer-hashcode u)) sc)))))
 (register-hash-arm! jbigdec? jbigdec-hasheq)
+(register-hash-follows-equality! (lambda (x) (jbigdec? x)))
 ;; BigDecimal.hashCode and .equals: 31*unscaledValue().hashCode() + scale, and
 ;; the same unscaled value at the same scale. Nothing is stripped, so 10M is
 ;; 310 and 1.00M is 3102 where hash answers 30 and 31.
@@ -818,7 +845,8 @@
   (if (<= (jbigdec-scale bd) -64) 0 (num-wrap (jbd->integer bd) 64)))
 (define (jbd-narrow bits) (lambda (bd) (num-wrap (jbd->long bd) bits)))
 ;; The exact ones refuse a fraction, and one with a width a value outside it. A value
-;; of more integer digits than a long has is refused for that, whatever its fraction.
+;; of more integer digits than a long has (never a fixnum with a scale of 0 or more) is
+;; refused for that, whatever its fraction.
 (define (jbd-arithmetic-throw message)
   (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException" message)))
 (define (jbd->integer-exact bd)
@@ -826,7 +854,8 @@
     (if (jbigdec=? bd (make-jbigdec v 0)) v (jbd-arithmetic-throw "Rounding necessary"))))
 (define (jbd-narrow-exact bits)
   (lambda (bd)
-    (when (and (> (jbd-exponent bd) 19) (not (jbd-zero? bd))) (jbd-arithmetic-throw "Overflow"))
+    (unless (or (and (fixnum? (jbigdec-unscaled bd)) (>= (jbigdec-scale bd) 0)) (jbd-zero? bd))
+      (when (> (jbd-exponent bd) 19) (jbd-arithmetic-throw "Overflow")))
     (let ((v (jbd->integer-exact bd)))
       (if (= v (num-wrap v bits)) v (jbd-arithmetic-throw "Overflow")))))
 
