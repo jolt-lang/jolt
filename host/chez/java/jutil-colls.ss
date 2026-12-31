@@ -75,7 +75,7 @@
   (and (pair? (jutil-arg-elems c)) (throw-jvm 'UnsupportedOperationException jolt-nil)))
 
 ;; ---- the registry -------------------------------------------------------------
-;; tag -> #(kind elems). kind is one of
+;; tag -> #(kind elems own). kind is one of
 ;;   map     java.util.Map; elems answers map entries
 ;;   set     java.util.Set
 ;;   entries a Map's entrySet: a Set whose members are map entries, which
@@ -87,8 +87,11 @@
 ;; =, hash and str each walk ONE arm for every java.util host value — the arm
 ;; walk is paid by every value no fast path claims (a uuid's hash, an atom's =).
 (define jutil-colls-tbl (make-hashtable string-hash string=?))
+;; OWN is #f, or (equals . hash) for a class that does not compare by its contents: an
+;; IdentityHashMap, its views and its entries compare by reference
+;; (register-jutil-own-equality!, jutil-coll-views.ss).
 (define (register-jutil-coll! tag kind elems)
-  (hashtable-set! jutil-colls-tbl tag (vector kind elems))
+  (hashtable-set! jutil-colls-tbl tag (vector kind elems #f))
   ;; the tag may have been asked already and remembered as no collection
   (set! jutil-tag-cache (cons #f #f))
   ;; and the print walks narrowed by tag ask jutil-any-kind (host-static.ss)
@@ -109,6 +112,12 @@
                e)))))
 (define (jutil-any-kind x)
   (let ((e (jutil-tag-entry x))) (and e (vector-ref e 0))))
+(define (register-jutil-own-equality! tag equals hash)
+  (let ((e (hashtable-ref jutil-colls-tbl tag #f)))
+    (hashtable-set! jutil-colls-tbl tag (vector (vector-ref e 0) (vector-ref e 1) (cons equals hash))))
+  (set! jutil-tag-cache (cons #f #f)))
+(define (jutil-own-equality x)
+  (let ((e (jutil-tag-entry x))) (and e (vector-ref e 2))))
 ;; the collection kind, or #f — never entry
 (define (jutil-coll-kind x)
   (let ((k (jutil-any-kind x))) (and k (not (eq? k 'entry)) k)))
@@ -148,15 +157,11 @@
 ;; the wrapper's lock if it has one; the hook, which jutil-views.ss sets, answers the ASK of
 ;; such an X and #f for any other value.
 (define jutil-wrapper-ask (lambda (x) #f))
-;; An IdentityHashMap compares by reference, which the plain copies below would
-;; lose: its own rule answers (jutil-coll-views.ss sets this).
-(define jutil-identity-map? (lambda (x) #f))
 ;; Util.equiv: a shim is no IPersistentCollection, so a persistent collection on either
 ;; side is asked for its equiv, and only two shims compare by the left one's equals.
 (define (jutil-equals? a b)
   (let ((kind (jutil-any-kind a)))
-    (cond ((or (jutil-identity-map? a) (jutil-identity-map? b)) (jolt=2 a b))
-          ((or (eq? kind 'entry) (eq? (jutil-any-kind b) 'entry)) (jutil-entry-equals? a b))
+    (cond ((or (eq? kind 'entry) (eq? (jutil-any-kind b) 'entry)) (jutil-entry-equals? a b))
           ((memq kind '(#f coll)) (persistent-equiv-shim? a b))
           ((jutil-persistent? b) (persistent-equiv-shim? b a))
           (else (jutil-java-equals? a b)))))
@@ -187,8 +192,8 @@
 ;; ConcurrentHashMap.equals lets a refused lookup throw.
 (define (jutil-java-equals? a b)
   (let ((kind (jutil-any-kind a)))
-    (cond ((eq? kind 'entry) (jutil-entry-java-equals? a b))
-          ((jutil-identity-map? a) (jolt=2 a b))
+    (cond ((jutil-own-equality a) => (lambda (own) (and ((car own) a b) #t)))
+          ((eq? kind 'entry) (jutil-entry-java-equals? a b))
           ((and (not (eq? kind 'entries)) (jutil-wrapper-ask a))
            => (lambda (ask) (or (eq? a b) (ask a (lambda (c) (rd-util-equals? c b))))))
           ((memq kind '(ralist list))
@@ -229,6 +234,7 @@
 ;; ---- hashCode -----------------------------------------------------------------
 (define (jutil-hash-code x)
   (cond ((jutil-wrapper-ask x) => (lambda (ask) (ask x jolt-java-hashcode)))
+        ((jutil-own-equality x) => (lambda (own) ((cdr own) x)))
         (else (jutil-contents-hash x))))
 (define (jutil-contents-hash x)
   (case (jutil-any-kind x)
@@ -586,13 +592,13 @@
 ;; a MapEntry's equiv wants a List), hash as Map.Entry.hashCode (k ^ v), and
 ;; str as k=v. pr is the #object form over that toString, as on the JVM.
 (define (register-jutil-entry! tag kv)
-  (hashtable-set! jutil-colls-tbl tag (vector 'entry kv))
+  (hashtable-set! jutil-colls-tbl tag (vector 'entry kv #f))
   (register-host-methods! tag
     (list (cons "getKey" (lambda (self) (car (kv self))))
           (cons "getValue" (lambda (self) (cdr (kv self))))
           (cons "toString" (lambda (self) (jutil-entry-string-of self)))
-          (cons "equals" (lambda (self o) (jutil-entry-java-equals? self o)))
-          (cons "hashCode" (lambda (self) (jutil-entry-hash self))))))
+          (cons "equals" (lambda (self o) (jutil-java-equals? self o)))
+          (cons "hashCode" (lambda (self) (jutil-hash-code self))))))
 (define (jutil-entry? x) (eq? (jutil-any-kind x) 'entry))
 ;; A deftype, reify or proxy that is a java.util.Map$Entry; anything else is no
 ;; instance without the walk.
@@ -616,8 +622,7 @@
   (let ((kv (jutil-entry-kv x)))
     (string-append (jutil-elem-string x (car kv)) "=" (jutil-elem-string x (cdr kv)))))
 (define (jutil-entry-equals? a b)
-  (let ((ka (jutil-entry-kv a)) (kb (jutil-entry-kv b)))
-    (and ka kb (jolt=2 (car ka) (car kb)) (jolt=2 (cdr ka) (cdr kb)) #t)))
+  (and (jutil-entry-kv a) (jutil-entry-kv b) (jutil-java-equals? a b)))
 ;; Map.Entry.equals: any Map.Entry (a persistent map entry included) whose key
 ;; and value are Objects.equals to this one's
 (define (jutil-entry-java-equals? a b)

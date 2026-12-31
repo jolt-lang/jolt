@@ -380,14 +380,12 @@
                       e)))))))
 (define (hmv-view-mc v) (hm-mc (hmv-map v)))
 (register-seq-arm! hmv-view-elems (lambda (v) (jutil-ff-seq/mc v ((hmv-view-elems v) v) hmv-view-mc)))
-;; IdentityHashMap compares by reference wherever the JDK's uses ==: replace's
-;; old value, and equals, which holds a map whose mappings are the same objects
-;; (an IdentityHashMap's, or any map's entries matched by identity on both key
-;; and value); hashCode sums identityHashCode(key) ^ identityHashCode(value).
-;; Clojure's = asks the left operand, so a persistent or HashMap on the left
-;; compares as they do, through the identity map's own get.
+;; IdentityHashMap compares by reference wherever the JDK's uses ==: replace's old
+;; value, what its views hold, and the equals and hashCode of the map, its views and
+;; its entries (identityHashCode(key) ^ identityHashCode(value), summed). Another map
+;; compared with one looks its keys up there, so by reference too, and compares the
+;; values its own way.
 (define-jhost-tag-pred (ihm? t) (string=? t "jx-identity-hashmap"))
-(set! jutil-identity-map? ihm?)
 (define (ihm-contains-mapping? m k v)
   (let ((t (hm-tbl m))) (and (hashtable-contains? t k) (eq? v (hashtable-ref t k jolt-nil)))))
 (define (map-entries-of x)
@@ -402,30 +400,46 @@
            (let ((es (map-entries-of o)))
              (and (fx=? (length es) (hashtable-size (hm-tbl m)))
                   (for-all (lambda (e) (ihm-contains-mapping? m (car e) (cdr e))) es))))))
-(define (ihm-hash m)
-  (fold-left (lambda (h k)
-               (+ h (bitwise-xor (if (jolt-nil? k) 0 (jolt-identity-hasheq k))
-                                 (let ((v (hashtable-ref (hm-tbl m) k jolt-nil))) (if (jolt-nil? v) 0 (jolt-identity-hasheq v))))))
-             0 (hm-keys-ordered m)))
+(define (ihm-id-hash x) (if (jolt-nil? x) 0 (jolt-identity-hasheq x)))
+(define (ihm-kv-hash k v) (bitwise-xor (ihm-id-hash k) (ihm-id-hash v)))
+(define (ihm-sum-hash m of-entry)
+  (int32-low (fold-left (lambda (h kv) (+ h (of-entry (car kv) (cdr kv)))) 0 (hm-pairs-ordered m))))
+(define (ihm-hash m) (ihm-sum-hash m ihm-kv-hash))
+;; AbstractSet.equals over a view whose contains is HAS?
+(define (ihm-view-equals has?)
+  (lambda (v o)
+    (or (eq? v o)
+        (and (rd-java-set? o)
+             (let ((xs (jxc-elems o)))
+               (and (fx=? (length xs) (hashtable-size (hm-tbl (hmv-map v))))
+                    (for-all (lambda (x) (has? (hmv-map v) x)) xs)))))))
+(define (ihm-has-entry? m e)
+  (let ((kv (map-entry-kv e))) (and kv (ihm-contains-mapping? m (car kv) (cdr kv)))))
+(register-jutil-own-equality! "jx-identity-hashmap" ihm-equals? ihm-hash)
+(register-jutil-own-equality! "jx-ihm-keyset"
+  (ihm-view-equals (lambda (m k) (hashtable-contains? (hm-tbl m) k)))
+  (lambda (v) (ihm-sum-hash (hmv-map v) (lambda (k x) (ihm-id-hash k)))))
+(register-jutil-own-equality! "jx-ihm-entryset" (ihm-view-equals ihm-has-entry?) (lambda (v) (ihm-hash (hmv-map v))))
+(register-jutil-own-equality! "jx-ihm-node"
+  (lambda (n o)
+    (let ((kv (map-entry-kv o)))
+      (and kv (eq? (car kv) (vector-ref (jhost-state n) 1)) (eq? (cdr kv) (hmn-value n)))))
+  (lambda (n) (int32-low (ihm-kv-hash (vector-ref (jhost-state n) 1) (hmn-value n)))))
 (register-host-methods! "jx-identity-hashmap"
   (list (cons "replace" (case-lambda
                           ((self k v) ((cdr (assoc "replace" hashmap-methods)) self k v))
-                          ((self k old v) (if (ihm-contains-mapping? self k old) (begin (hashtable-set! (hm-tbl self) k v) #t) #f))))
-        (cons "equals" ihm-equals?)
-        (cons "hashCode" (lambda (self) (->num (int32-low (ihm-hash self)))))))
-;; the arm of every other java.util collection right behind this one: the files loaded
-;; since jutil-colls.ss add a score of them
+                          ((self k old v) (if (ihm-contains-mapping? self k old) (begin (hashtable-set! (hm-tbl self) k v) #t) #f))))))
+;; AbstractSet.removeAll of a smaller collection removes each element it is given, which
+;; these views would look for by reference. They walk themselves, and ask the argument.
+(for-each (lambda (t)
+            (register-host-methods! t
+              (list (cons "removeAll" (lambda (self c)
+                                        (jutil-need-coll c)
+                                        (cd-iter-remove! self (lambda (x) (cd-has? c x))))))))
+          '("jx-ihm-keyset" "jx-ihm-entryset"))
+;; the arm of every java.util collection ahead of the ones the files loaded since
+;; jutil-colls.ss add, a score of them
 (eq-arm-first! jutil-equals?)
-(register-eq-arm! (lambda (a b) (or (ihm? a) (ihm? b)))
-  (lambda (a b)
-    (cond ((ihm? a) (ihm-equals? a b))
-          ;; another map on the left: its entries, looked up in the identity map
-          ((map-value? a)
-           (let ((es (map-entries-of a)) (t (hm-tbl b)))
-             (and (fx=? (length es) (hashtable-size t))
-                  (for-all (lambda (e) (and (hashtable-contains? t (car e)) (jolt=2 (cdr e) (hashtable-ref t (car e) jolt-nil)))) es))))
-          (else #f))))
-(register-hash-arm! ihm? (lambda (m) (int32-low (ihm-hash m))))
 ;; the weak and identity maps' own views
 (for-each (lambda (r)
             (register-host-methods! (car r)
