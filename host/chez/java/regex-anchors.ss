@@ -15,7 +15,7 @@
 ;; direct predicate and compiled by regex-anchor-sre.scm into a single zero-width
 ;; test.  The SREs they replace stay in regex-translate.ss and are registered below
 ;; as the primitives' `sre-named-definitions` expansions, so every OTHER irregex
-;; walker (sre-length-ranges, sre->nfa, sre->cset) still sees the full semantics and
+;; walker (sre->nfa, sre->cset) still sees the full semantics and
 ;; needs no teaching; only the matcher takes the short path.
 ;;
 ;; Loaded from regex.ss after irregex.scm (for sre-named-definitions and the
@@ -260,7 +260,7 @@
 (jr-use-anchor-prims!)
 
 ;; Registering the expansions is what keeps the rest of irregex ignorant of these
-;; symbols: sre-length-ranges ERRORS on an unknown one, and sre->nfa answers #f,
+;; symbols: an unknown one makes sre->nfa answer #f,
 ;; which would silently drop the DFA.  Each expansion still contains a look-around,
 ;; so sre->nfa declines exactly as it declined the SRE these replaced — the engine
 ;; choice for an anchored pattern is unchanged, only its matcher is faster.

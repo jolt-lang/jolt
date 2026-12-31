@@ -2,8 +2,8 @@
 ;; Code from irregex, Copyright (c) 2005-2024 Alex Shinn, BSD-style license
 ;; (licenses/BSD-irregex.txt).
 ;;
-;; irregex's own nfa->dfa, irregex-search/matches, dfa-match/shortest
-;; and cset-case-insensitive, as of the currently checked-out
+;; irregex's own nfa->dfa, irregex-search/matches and
+;; dfa-match/shortest, as of the currently checked-out
 ;; vendor/irregex. host/chez/regex-dfa.ss holds jolt's replacements,
 ;; and `make regexdfacheck` fails when the two stop agreeing — see
 ;; host/chez/regex-dfa-check.ss. Nothing loads this file.
@@ -140,26 +140,3 @@
                  [else
                   (let ([next (get-next src)])
                     (and next (lp1 next (get-start next) state)))])))))))
-(define (cset-case-insensitive a)
-  (let lp ([ls (vector->list a)] [res '()])
-    (cond
-      [(null? ls) (list->vector (reverse res))]
-      [(and (char-alphabetic? (caar ls))
-            (char-alphabetic? (cdar ls)))
-       (lp (cdr ls)
-           (reverse
-             (vector->list
-               (cset-union
-                 (cset-union
-                   (list->vector (reverse res))
-                   (vector (car ls)))
-                 (range->cset
-                   (char-altcase (caar ls))
-                   (char-altcase (cdar ls)))))))]
-      [else
-       (lp (cdr ls)
-           (reverse
-             (vector->list
-               (cset-union
-                 (list->vector (reverse res))
-                 (vector (car ls))))))])))
