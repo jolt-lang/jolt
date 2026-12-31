@@ -1746,110 +1746,60 @@
         ((null? (cdr es)) es)
         (else (cons (rdr-nsmap-key mapns (car es))
                     (cons (cadr es) (rdr-nsmap-kvs mapns (cddr es)))))))
-(define (rdr-simple-symbol-token? tok s i)
-  (guard (e (#t #f))
-    (let ((v (rdr-token->value tok s i)))
-      (and (symbol-t? v) (not (symbol-t-ns v))))))
-(define (rdr-read-ns-map s i end)        ; i points just past "#:"
+;; #:ns{…}, #::alias{…} and #::{…}, I just past the first colon. LispReader's reads the
+;; namespace as a form like any other, and judges it once it has seen the { of the map.
+;; Blank text or a { where the namespace would be is none at all, which #:: alone goes without.
+(define (rdr-read-ns-map s i end)
   (let* ((auto? (and (< i end) (char=? (string-ref s i) #\:)))
-         (i2 (if auto? (+ i 1) i))
-         ;; Reader whitespace (a comma included) directly after the prefix means
-         ;; no namespace token was written at all. Only `#::` may still reach a
-         ;; map from there, naming the current namespace.
-         (spaced? (and (< i2 end) (rdr-ws? (string-ref s i2)))))
-    ;; The namespace is a token, not every byte up to the opening brace.
-    ;; Whitespace may separate that token from the map; anything else at the
-    ;; boundary is an error rather than part of the namespace or a non-map
-    ;; payload borrowing a later opening brace.
-    (let-values (((nstok j) (rdr-read-token s i2 end)))
-      (when (and spaced? (not auto?))
-        (rdr-error-at s i2 i2 #t "Namespaced map must specify a namespace"))
-      ;; nothing at all after #: or #:: — the reference reads a namespace FORM
-      ;; there and meets the end of input
-      (when (and (string=? nstok "") (>= j end))
-        (rdr-eof-error s j "EOF while reading"))
-      ;; The reference READS the namespace (LispReader NamespaceMapReader) before
-      ;; it looks for the map or judges the namespace, so a token the reader
-      ;; refuses fails as itself: #:a:{} is "Invalid token: a:", not a bad
-      ;; namespace. rdr-simple-symbol-token? below swallows that error, so the
-      ;; token is read here first, unguarded.
-      (unless (string=? nstok "")
-        (rdr-token->value nstok s i2))
-      (let skip-boundary ((k j))
-        (cond
-          ((and (< k end) (rdr-ws? (string-ref s k)))
-           (skip-boundary (+ k 1)))
-          ((or (>= k end) (not (char=? (string-ref s k) #\{)))
-           ;; A comment is a reader macro rather than whitespace at this exact
-           ;; boundary on the JVM, so do not use rdr-skip-ws (which skips it).
-           ;; A missing map is also reported BEFORE the namespace token is
-           ;; judged, which is the order the JVM reports these two in.
-           (rdr-error-at s k (+ k 1) #f (if spaced?
-                                            "Namespaced map must specify a namespace"
-                                            "Namespaced map must specify a map")))
-          (else
-           ;; Both prefix forms require a simple, unqualified symbol here; only
-           ;; the auto form may leave the token out, naming the current ns.
-           ;; The JVM renders the offending namespace the way Java prints the
-           ;; object it read, so an absent one reads as "null" there and as
-           ;; "nil" here. Reading a TOKEN rather than a whole form is what
-           ;; makes a non-map payload fail closed, and it is why the two
-           ;; cannot agree on every degenerate spelling (`#:"s"{}` names the
-           ;; string on the JVM and no token at all here) — so report the
-           ;; value jolt actually has rather than imitate Java's printer.
-           (when (if (string=? nstok "")
-                     (not auto?)
-                     (not (rdr-simple-symbol-token? nstok s i2)))
-             (rdr-error-at s i2 (+ k 1) #f (string-append "Namespaced map must specify a valid namespace: "
-                                            (if (string=? nstok "") "nil" nstok))))
-           (let ((mapns (if auto?
-                            (if (string=? nstok "")
-                                (let ((r (rdr-resolver)))
-                                  (if r
-                                      ;; LispReader reads currentNS().name, so a
-                                      ;; resolver answering nil is an NPE there
-                                      (or (rdr-resolver-current-ns r)
-                                          (rdr-error-class s i2 "java.lang.NullPointerException"
-                                                           (keyword "read" "invalid-syntax")
-                                                           "Cannot read field \"name\" because the return value of \"clojure.lang.LispReader$Resolver.currentNS()\" is null"))
-                                      (chez-current-ns)))
-                                (let ((a (let ((r (rdr-resolver)))
-                                           (if r (rdr-resolver-alias r nstok)
-                                               (chez-resolve-alias (chez-current-ns) nstok)))))
-                                  (cond (a a)
-                                        ;; The build's require/class-provider scans
-                                        ;; read every top-level form before the ns
-                                        ;; declaration has installed its aliases.
-                                        ;; Preserve the alias spelling just as the
-                                        ;; ::alias/keyword reader does below; scan
-                                        ;; mode discards the value after extracting
-                                        ;; dependency names.
-                                        ((rdr-scan-mode) nstok)
-                                        (else
-                                         (rdr-error-at s i2 (+ k 1) #f (string-append
-                                                          "Unknown auto-resolved namespace alias: " nstok))))))
-                            nstok)))
-             (rdr-read-ns-map-entries s k end mapns))))))))
-;; The map at K, its keys in MAPNS.
-(define (rdr-read-ns-map-entries s k end mapns)
-  (let-values (((es next) (rdr-read-seq s (+ k 1) end #\})))
-    (when (and (not (rdr-scan-mode)) (odd? (length es)))
-      (rdr-error-at s k next #f "Namespaced map literal must contain an even number of forms"))
-    (values (rdr-at s k next (lambda () (rdr-make-map (rdr-nsmap-kvs mapns es)))) next)))
-;; EdnReader's reads the namespace as a form like any other, and judges it before it
-;; looks for the map.
-(define (rdr-read-edn-ns-map s i end)    ; i points just past "#:"
+         (i (if auto? (+ i 1) i))
+         (blank? (and (< i end) (rdr-ws? (string-ref s i))))
+         (none? (or blank? (and (< i end) (char=? (string-ref s i) #\{))))
+         (nowhere "Namespaced map must specify a namespace"))
+    (when (and blank? (not auto?)) (rdr-error-at s i i #t nowhere))
+    (let-values (((ns j pending) (if none? (values jolt-nil i '()) (rdr-take-form s i i end '()))))
+      (rdr-read-nsmap-body s j end (if blank? nowhere "Namespaced map must specify a map") pending
+        (lambda (k)
+          (cond
+            ((and auto? (jolt-nil? ns)) (rdr-current-ns s i))
+            ((not (and (symbol-t? ns) (not (symbol-t-ns ns)))) (rdr-bad-map-ns s i k #f ns))
+            ((not auto?) (symbol-t-name ns))
+            ((let ((r (rdr-resolver)) (nm (symbol-t-name ns)))
+               (if r (rdr-resolver-alias r nm) (chez-resolve-alias (chez-current-ns) nm))))
+            ;; a scan reads a file's forms before its ns form has made the aliases, and
+            ;; looks at no key
+            ((rdr-scan-mode) (symbol-t-name ns))
+            (else (rdr-error-at s i k #f (string-append "Unknown auto-resolved namespace alias: "
+                                                        (symbol-t-name ns))))))))))
+;; EdnReader's judges the namespace, which it has to have, before it looks for the map.
+(define (rdr-read-edn-ns-map s i end)
   (let-values (((ns j) (rdr-read-form s i end)))
     (when (rdr-eof? ns) (rdr-missing-form s i j))
-    (unless (and (symbol-t? ns) (not (symbol-t-ns ns)))
-      (rdr-error-at s i j 'token (string-append "Namespaced map must specify a valid namespace: "
-                                                (if (jolt-nil? ns) "null" (substring s (rdr-skip-ws s i end) j)))))
-    (let skip ((k j))
-      (cond
-        ((and (< k end) (rdr-ws? (string-ref s k))) (skip (+ k 1)))
-        ((and (< k end) (char=? (string-ref s k) #\{))
-         (rdr-read-ns-map-entries s k end (symbol-t-name ns)))
-        (else (rdr-error-at s k (+ k 1) (>= k end) "Namespaced map must specify a map"))))))
+    (unless (and (symbol-t? ns) (not (symbol-t-ns ns))) (rdr-bad-map-ns s i j 'token ns))
+    (rdr-read-nsmap-body s j end "Namespaced map must specify a map" '()
+                         (lambda (k) (symbol-t-name ns)))))
+(define (rdr-bad-map-ns s i j peek? ns)
+  (rdr-error-at s i j peek? (string-append "Namespaced map must specify a valid namespace: "
+                                            (java-string-of (rdr-form->data ns)))))
+;; The map that starts at J, or past the blank text there, FORMS its first entries. (NS-OF
+;; k) answers the namespace of its keys, K the place past its {.
+(define (rdr-read-nsmap-body s j end missing forms ns-of)
+  (let ((k (let skip ((k j)) (if (and (< k end) (rdr-ws? (string-ref s k))) (skip (+ k 1)) k))))
+    (unless (and (< k end) (char=? (string-ref s k) #\{))
+      (rdr-error-at s k (+ k 1) (>= k end) missing))
+    (let*-values (((ns) (ns-of (+ k 1)))
+                  ((more next) (rdr-read-seq s (+ k 1) end #\}))
+                  ((es) (append forms more)))
+      (when (and (not (rdr-scan-mode)) (odd? (length es)))
+        (rdr-error-at s k next #f "Namespaced map literal must contain an even number of forms"))
+      (values (rdr-at s k next (lambda () (rdr-make-map (rdr-nsmap-kvs ns es)))) next))))
+;; The current namespace, or the one *reader-resolver* says is, whose .name LispReader reads.
+(define (rdr-current-ns s i)
+  (let ((r (rdr-resolver)))
+    (if r
+        (or (rdr-resolver-current-ns r)
+            (rdr-error-class s i "java.lang.NullPointerException" (keyword "read" "invalid-syntax")
+                             "Cannot read field \"name\" because the return value of \"clojure.lang.LispReader$Resolver.currentNS()\" is null"))
+        (chez-current-ns))))
 
 ;; *read-eval* gate for #= — the cell is captured lazily (the var is def'd
 ;; after this file loads) and the value read per use, so a
@@ -2174,27 +2124,28 @@
        ;; form, and only a symbol can name a symbolic value
        (let-values (((o j pending) (rdr-take-form s (- i 1) (+ i 1) end '())))
          (let ((name (and (symbol-t? o) (not (symbol-t-ns o)) (symbol-t-name o))))
-           (rdr-made (cond ((equal? name "Inf") +inf.0)
-                         ((equal? name "-Inf") -inf.0)
-                         ((equal? name "NaN") +nan.0)
-                         ((symbol-t? o)
-                          (rdr-error-at s (+ i 1) j 'token (string-append "Unknown symbolic value: ##"
-                                                              (jolt-str-render-one o))))
-                         (else
-                          (rdr-error-at s (+ i 1) j 'token (string-append "Invalid token: ##"
-                                                              (jolt-str-piece o)))))
-                   j pending))))
+           (rdr-made
+             (cond ((equal? name "Inf") +inf.0)
+                   ((equal? name "-Inf") -inf.0)
+                   ((equal? name "NaN") +nan.0)
+                   ((symbol-t? o)
+                    (rdr-error-at s (+ i 1) j 'token (string-append "Unknown symbolic value: ##"
+                                                        (jolt-str-render-one o))))
+                   (else
+                    (rdr-error-at s (+ i 1) j 'token (string-append "Invalid token: ##"
+                                                        (jolt-str-piece o)))))
+             j pending))))
       ((char=? c #\=)                    ; #=form, for its value (rdr-eval-value)
        ;; EDN has no = dispatch; the gate above rejects it there.
        (unless (rdr-read-eval?)
          (rdr-error-at s i (+ i 1) #f "EvalReader not allowed when *read-eval* is false."))
        (let-values (((form j pending) (rdr-take-form s i (+ i 1) end '())))
          (rdr-made (or (rdr-put-off)
-                     (begin
-                       (note-compile-input! #f)
-                       (rdr-stop-at! s j 'token)       ; what it calls may throw
-                       (rdr-mark-eval-result (rdr-eval-value s i form))))
-                 j pending)))
+                       (begin
+                         (note-compile-input! #f)
+                         (rdr-stop-at! s j 'token)     ; what it calls may throw
+                         (rdr-mark-eval-result (rdr-eval-value s i form))))
+                   j pending)))
       ;; #?(...) / #?@(...) reader conditional. One with no branch for this
       ;; platform reads as nothing, so the read goes on to the next form, as #_
       ;; does above: LispReader's ConditionalReader answers its no-op marker and

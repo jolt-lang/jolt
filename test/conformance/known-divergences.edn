@@ -4,9 +4,9 @@
  {:numeric-model
   "jolt has the full numeric tower (exact integer / Ratio / double / BigDecimal); binary ops dispatch by operand category with JVM contagion rules",
   :host-model
-  "no JVM host: classes->name strings, type->symbol, *in* is a map, inline-impl extenders, duck-typed with-open close",
+  "no JVM host: classes->name strings, type->symbol, inline-impl extenders, duck-typed with-open close",
   :reader-model
-  "jolt reader features (:jolt :bb) + syntax-quote literal collapse (spec 2.4 S25); map source-order preserved. nested #() literals read where the JVM rejects them. (#=(...) evaluates at read time gated by *read-eval* now, like the JVM.) The # dispatch table is open for punctuation (jolt.reader), which is where the #$ interpolation reader lives.",
+  "jolt's reader feature :jolt + syntax-quote literal collapse (spec 2.4 S25); map source-order preserved. nested #() literals read where the JVM rejects them. (#=(...) evaluates at read time gated by *read-eval* now, like the JVM.) The # dispatch table is open for punctuation (jolt.reader), which is where the #$ interpolation reader lives.",
   :printer-model
   "jolt printer renders transients/atoms/print-method overrides differently from JVM #object",
   :strictness
@@ -139,30 +139,6 @@
            :jvm "\"Call to clojure.core/let did not conform to spec.\""
            :jolt "\"Bad binding form, expected matched symbol expression pairs\""}
    :note "jolt does not load spec into clojure.core; the call is rejected either way"}
-  ;; #:{...} names no namespace. The reference prints the namespace object it
-  ;; read with Java's String.valueOf, so a missing one reads "null"; jolt reports
-  ;; the value it has (host/chez/reader.ss rdr-read-ns-map).
-  {:category :host-model
-   :behavior "(read-string \"#:{:b 1}\") error message"
-   :jvm "\"Namespaced map must specify a valid namespace: null\""
-   :jolt "\"Namespaced map must specify a valid namespace: nil\""
-   :check {:expr "(try (read-string \"#:{:b 1}\") (catch Throwable e (.getMessage e)))"
-           :jvm "\"Namespaced map must specify a valid namespace: null\""
-           :jolt "\"Namespaced map must specify a valid namespace: nil\""}}
-  ;; The JVM's read-string reads through a plain PushbackReader, not a
-  ;; LineNumberingPushbackReader, so nothing it returns carries source metadata at
-  ;; all — that only happens for forms the compiler reads out of a file. jolt's
-  ;; reader counts line and column unconditionally, so a form read out of a string
-  ;; knows where in THAT STRING it sat. A superset: :line/:column describe the
-  ;; string that was read, and code that reads meta off the JVM's read-string gets
-  ;; nil there and so cannot depend on either answer.
-  ;;
-  ;; What the two DO agree on is :file, which is absent on both. jolt binds the
-  ;; source file around a whole file load, and read-string reads a string rather
-  ;; than that file, so it reads with the binding off — otherwise a
-  ;; (read-string s) a loaded file's own code runs at runtime came back tagged
-  ;; with that file, and a read error carried a position into the string rendered
-  ;; against it.
   ;; The protocol VALUE's key set. jolt supplies :sigs, :doc, :method-map and
   ;; :var — certified rows pin each (corpus "defprotocol / protocol value") — but
   ;; not the three keys that describe the interface the reference's defprotocol
@@ -1396,25 +1372,6 @@
            :jvm "throws ClassCastException"
            :jolt "\"hi\""}
    :note "Widening only. Anything that works on the JVM works here."}
-  ;; a read stops at the end of the FORM; the JVM's LispReader consumes the
-  ;; character that terminated a bare token as part of scanning it. Only visible
-  ;; through .getLineNumber between two reads, and only for a token that ends at a
-  ;; newline rather than a delimiter — (read) of "(a)\n(b)" agrees exactly
-  ;; (corpus, "interop / read over a host reader").
-  {:category :reader-model
-   :behavior "(.getLineNumber lnpbr) after reading the bare token on line 1 of \"1\\n2\\n\""
-   :jvm "2 — the newline that ended the token was consumed with it"
-   :jolt "1 — the reader stopped at the end of the token"
-   :check :prose
-   :why "LineNumberingPushbackReader is a JVM-only class; there is nothing for jolt to evaluate"
-   :note "Extent of a token read, not a counting error: the next read still returns the next form, and a delimited form counts identically."}
-  ;; On the JVM syntax-quote is purely a reader macro, so nothing of it survives a
-  ;; read. jolt's compile-path reader emits (clojure.core/syntax-quote form) and
-  ;; the analyzer lowers it, which is invisible except when the form is itself
-  ;; quoted. The data path (read-string / read) does expand at read time and
-  ;; agrees with the JVM. The marker is qualified precisely so it reserves nothing:
-  ;; a bare `syntax-quote` is an ordinary name a program may define (corpus,
-  ;; "reader / syntax-quote is not a reserved name").
   ;; Integer/toHexString of a byte read out of a byte[]. Unlike format's %x (which
   ;; infers the width and is handled in :entries), these statics name their width.
   {:category :integer-box-model
