@@ -1350,6 +1350,9 @@
 (define (jolt-delay-force d)
   (let ((w (jolt-delay-realized? d)))
     (if (pair? w) (car w) (jolt-delay-force-slow d w))))
+;; Delay.force, what clojure.core/force calls
+(register-class-statics! "clojure.lang.Delay"
+  (list (cons "force" (lambda (x) (if (jolt-delay? x) (jolt-delay-force x) x)))))
 
 ;; --- deref extension --------------------------------------------------------
 ;; Chain the fully-built jolt-deref (atoms/vars/volatiles/reduced) with futures,

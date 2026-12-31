@@ -4286,6 +4286,15 @@
 
 (define (rd-derefable? x) (and (rd-deref-kind x) #t))
 
+(define rd-realized-hook #f)
+
+(define (set-rd-realized-hook! f) (set! rd-realized-hook f))
+
+(define (rd-realized x)
+  (and rd-realized-hook
+       (let ((r (rd-realized-hook x)))
+         (and (boolean? r) (list r)))))
+
 (define (rd-blocking-derefable? x)
   (eq? 'iblocking (rd-deref-kind x)))
 
@@ -5024,6 +5033,10 @@
            (jolt-hash obj)))
       ((string=? method-name "equals")
        (and (pair? rest) (jolt-dot-equals obj (car rest))))
+      ((and (null? rest)
+            (string=? method-name "isRealized")
+            (rd-realized obj)) =>
+       car)
       ((string=? method-name "__methodImplCache") jolt-nil)
       ((jrec? obj)
        (let ((boxed (and (not (abstract-method?

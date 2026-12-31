@@ -300,6 +300,13 @@
         (rd-extra-deref-hook (rd-extra-deref-hook x))
         (else #f)))
 (define (rd-derefable? x) (and (rd-deref-kind x) #t))
+;; clojure.lang.IPending's isRealized, boxed, or #f for what is none. realized? asks the
+;; same question (post-prelude.ss), and tells this file how.
+(define rd-realized-hook #f)
+(define (set-rd-realized-hook! f) (set! rd-realized-hook f))
+(define (rd-realized x)
+  (and rd-realized-hook
+       (let ((r (rd-realized-hook x))) (and (boolean? r) (list r)))))
 (define (rd-blocking-derefable? x) (eq? (quote iblocking) (rd-deref-kind x)))
 (define (rd-ideref-method x name argc)
   (cond ((string=? name "deref")
@@ -1050,6 +1057,7 @@
            (jolt-java-hashcode obj)
            (jolt-hash obj)))
       ((string=? method-name "equals") (and (pair? rest) (jolt-dot-equals obj (car rest))))
+      ((and (null? rest) (string=? method-name "isRealized") (rd-realized obj)) => car)
       ;; __methodImplCache is the JVM's per-fn protocol-method cache. jolt does not
       ;; cache protocol dispatch, so a read is nil (and the paired set! is a no-op):
       ;; libraries that wrap protocol methods sync this cache (schema's fn
