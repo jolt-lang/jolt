@@ -784,13 +784,14 @@ httpsfetch:
 # OPT-IN: replay third-party libraries' own clojure.test suites and compare the
 # tallies against test/conformance/libs/manifest.edn. Not in `make test` — needs
 # the upstream library checkouts ($JOLT_CONFORMANCE_LIBS, default
-# ../conformance-libraries), which are not vendored. Skips cleanly without them.
-# `make libconformance LIBS="malli honeysql"` runs a subset.
-# See test/conformance/libs/README.md.
+# conformance-libraries beside the main checkout), which are not vendored, and
+# fails without them. `make libconformance LIBS="malli honeysql"` runs a subset,
+# without the Migratus check. See test/conformance/libs/README.md.
 libconformance: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" \
 	 JOLT_NO_USER_DEPS=1 target/release/jolt run test/conformance/libs/run.clj $(LIBS)
-	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/embedded-migratus-upstream-smoke.sh
+	@[ -n "$(LIBS)" ] || \
+	 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/embedded-migratus-upstream-smoke.sh
 
 # OPT-IN: differential fuzzing against JVM Clojure. Generates forms from a
 # seed, runs each on jolt and on the oracle certify uses (the Clojure and JDK
@@ -1944,7 +1945,8 @@ inline:
 
 # Tree-shake soundness: build example apps (incl. deps.edn git-lib apps) default vs
 # --tree-shake and require identical output. Slow (two builds per app); not in the
-# default gate. Skips without the examples repo / Chez kernel dev files.
+# default gate. Needs the examples repo beside the main checkout, or $JOLT_EXAMPLES;
+# skips without the Chez kernel dev files.
 shakesmoke: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/tree-shake-smoke.sh
 
