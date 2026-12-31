@@ -394,6 +394,22 @@
              (ht-mod! h)
              (he-val e))
             (else (loop (he-next e) e))))))
+;; the walk forEach and replaceAll make, the first bucket first: F of each entry, after
+;; which the table must have the entries it had
+(define (ht-walk h f)
+  (let ((b (ht-buckets h)) (m (ht-mod h)))
+    (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length b)) jolt-nil)
+      (let loop ((e (vector-ref b i)))
+        (when e
+          (f e)
+          (let ((next (he-next e)))
+            (unless (fx=? m (ht-mod h)) (jutil-cme!))
+            (loop next)))))))
+;; the function of a compute method, called with the table as it found it
+(define (ht-apply-checked h f . args)
+  (let* ((m (ht-mod h)) (v (apply jolt-fi-call f "apply" args)))
+    (unless (fx=? m (ht-mod h)) (jutil-cme!))
+    v))
 ;; every entry, in the Enumerator's order: the last bucket first
 (define (ht-entry-list h)
   (let ((b (ht-buckets h)))
@@ -461,7 +477,7 @@
                               (with-ht self
                                 (let ((cur (ht-ref self k)))
                                   (if (eq? cur cd-absent)
-                                      (let ((nv (jolt-fi-call f "apply" k)))
+                                      (let ((nv (ht-apply-checked self f k)))
                                         (unless (jolt-nil? nv) (ht-put! self k nv))
                                         nv)
                                       cur)))))
@@ -470,13 +486,13 @@
                                  (let ((cur (ht-ref self k)))
                                    (if (eq? cur cd-absent)
                                        jolt-nil
-                                       (let ((nv (jolt-fi-call f "apply" k cur)))
+                                       (let ((nv (ht-apply-checked self f k cur)))
                                          (if (jolt-nil? nv) (ht-remove! self k) (ht-put! self k nv))
                                          nv))))))
     (cons "compute" (lambda (self k f)
                       (with-ht self
                         (let* ((cur (ht-ref self k))
-                               (nv (jolt-fi-call f "apply" k (if (eq? cur cd-absent) jolt-nil cur))))
+                               (nv (ht-apply-checked self f k (if (eq? cur cd-absent) jolt-nil cur))))
                           (cond ((not (jolt-nil? nv)) (ht-put! self k nv) nv)
                                 ((not (eq? cur cd-absent)) (ht-remove! self k) jolt-nil)
                                 (else jolt-nil))))))
@@ -485,24 +501,19 @@
                     (jxc-npe-if-nil! f)
                     (with-ht self
                       (let* ((cur (ht-ref self k))
-                             (nv (if (eq? cur cd-absent) v (jolt-fi-call f "apply" cur v))))
+                             (nv (if (eq? cur cd-absent) v (ht-apply-checked self f cur v))))
                         (if (jolt-nil? nv)
                             (begin (ht-remove! self k) jolt-nil)
                             (begin (ht-put! self k nv) nv))))))
     (cons "forEach" (lambda (self f)
                       (with-ht self
-                        (let ((m (ht-mod self)))
-                          (for-each (lambda (e) (jolt-fi-call f "accept" (he-key e) (he-val e))) (ht-entry-list self))
-                          (unless (fx=? m (ht-mod self)) (throw-jvm 'ConcurrentModificationException jolt-nil))))
-                      jolt-nil))
+                        (ht-walk self (lambda (e) (jolt-fi-call f "accept" (he-key e) (he-val e)))))))
     (cons "replaceAll" (lambda (self f)
                          (with-ht self
-                           (for-each (lambda (e)
-                                       (let ((nv (jolt-fi-call f "apply" (he-key e) (he-val e))))
-                                         (jxc-npe-if-nil! nv)
-                                         (vector-set! e 2 nv)))
-                                     (ht-entry-list self)))
-                         jolt-nil))))
+                           (ht-walk self (lambda (e)
+                                           (let ((nv (jolt-fi-call f "apply" (he-key e) (he-val e))))
+                                             (jxc-npe-if-nil! nv)
+                                             (vector-set! e 2 nv)))))))))
 (jx-class! "jx-hashtable" "java.util.Hashtable" '("java.util.Dictionary" "java.util.Map" "java.lang.Cloneable" "java.io.Serializable"))
 (jch-register-supers! "java.util.Dictionary" '())
 (register-host-methods! "jx-hashtable" hashtable-methods)
