@@ -2704,6 +2704,23 @@
   {:suite "host-interop / java.nio.file.Path" :label "a bad glob's message points at the index" :expected "\"Missing '] near index 3\\n[bad\\n   ^\"" :actual "(try (.getPathMatcher (java.nio.file.FileSystems/getDefault) \"glob:[bad\") (catch IllegalArgumentException e (ex-message e)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Path" :label "a glob class never matches a separator and takes a backslash, a bracket or && literally" :expected "[true false true true true true]" :actual "(mapv (fn [[g p]] (.matches (.getPathMatcher (java.nio.file.FileSystems/getDefault) (str \"glob:\" g)) (java.nio.file.Paths/get p (make-array String 0)))) [[\"[!a-c]x\" \"dx\"] [\"[!a-c]x\" \"/x\"] [\"[\\\\]x\" \"\\\\x\"] [\"[[]x\" \"[x\"] [\"[a&&b]x\" \"&x\"] [\"[^a]x\" \"^x\"]])" :portability :jvm}
   {:suite "host-interop / java.nio.file.Path" :label "a glob escape of a letter is the letter, and a } outside a group is itself" :expected "[true true]" :actual "(mapv (fn [[g p]] (.matches (.getPathMatcher (java.nio.file.FileSystems/getDefault) (str \"glob:\" g)) (java.nio.file.Paths/get p (make-array String 0)))) [[\"\\\\a\" \"a\"] [\"a}\" \"a}\"]])" :portability :jvm}
+  {:suite "host-interop / java.io.File" :label "macOS lists a name with its accents composed, and a glob takes it either way"
+   :expected "{:listed true :globbed true :matched true}"
+   :actual "(let [mac? (.startsWith (System/getProperty \"os.name\") \"Mac\")
+      d (.toFile (java.nio.file.Files/createTempDirectory \"names\" (make-array java.nio.file.attribute.FileAttribute 0)))
+      apart \"cafe\\u0301\"
+      composed \"caf\\u00e9\"
+      f (java.io.File. d apart)
+      globbed (fn [g] (with-open [s (java.nio.file.Files/newDirectoryStream (.toPath d) ^String g)] (count (seq s))))]
+  (try
+    (spit f \"x\")
+    {:listed (= (if mac? composed apart) (first (.list d))
+                (.getName ^java.io.File (first (.listFiles d))) (.getName ^java.io.File (second (file-seq d))))
+     :globbed (= [1 (if mac? 1 0)] [(globbed (str apart \"*\")) (globbed (str composed \"*\"))])
+     :matched (= mac? (.matches (.getPathMatcher (java.nio.file.FileSystems/getDefault) (str \"glob:\" composed))
+                                (.toPath (java.io.File. apart))))}
+    (finally (.delete f) (.delete d))))"
+   :portability :jvm}
   {:suite "host-interop / java.nio.file.Path" :label "getPathMatcher reads its syntax in any case and refuses a missing or unknown one" :expected "[true \"java.lang.IllegalArgumentException\" \"java.lang.IllegalArgumentException\" \"java.lang.UnsupportedOperationException\" \"java.lang.NullPointerException\"]" :actual "(mapv (fn [s] (try (some? (.getPathMatcher (java.nio.file.FileSystems/getDefault) s)) (catch Exception e (.getName (class e))))) [\"GLOB:*\" \"nocolon\" \":a\" \"foo:a\" nil])" :portability :jvm}
   {:suite "host-interop / java.nio.file.Path" :label "Path is Comparable and Watchable" :expected "[true true]" :actual "(do (import [java.nio.file Paths]) (let [p (Paths/get \"a\" (make-array String 0))] [(instance? java.lang.Comparable p) (instance? java.nio.file.Watchable p)]))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Path" :label "extend-protocol dispatches on Path" :expected "\"path:a\"" :actual "(do (import [java.nio.file Paths]) (defprotocol Pnio (nio-of [x])) (extend-protocol Pnio java.nio.file.Path (nio-of [x] (str \"path:\" x))) (nio-of (Paths/get \"a\" (make-array String 0))))" :portability :jvm}

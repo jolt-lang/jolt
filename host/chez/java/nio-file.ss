@@ -591,10 +591,13 @@
 
 ;; The regex a filesystem matches names with, from SOURCE. A Windows one ignores
 ;; case, as the JDK's compiles it CASE_INSENSITIVE | UNICODE_CASE; SOURCE compiles
-;; alone first, so a syntax error names it and not the flags.
+;; alone first, so a syntax error names it and not the flags. On macOS an accent matches
+;; whether it is composed or not, as with CANON_EQ.
 (define (npath-name-pattern windows? source)
-  (let ((rx (jolt-re-pattern source)))
+  (let* ((source (composed-name source)) (rx (jolt-re-pattern source)))
     (if windows? (jolt-re-pattern (string-append "(?iu)" source)) rx)))
+(define (npath-name-matches? rx name)
+  (jolt-truthy? (jolt-re-matches rx (composed-name name))))
 
 ;; getPathMatcher("glob:..."|"regex:...") -> a matcher jhost; .matches(path) is
 ;; a whole-string match of the compiled pattern against the path's string form.
@@ -620,7 +623,7 @@
   (list (cons "matches" (lambda (self p)
                           (when (jolt-nil? p) (throw-jvm 'NullPointerException jolt-nil))
                           (unless (nio-path? p) (jolt-checkcast-fail p "java.nio.file.Path"))
-                          (jolt-truthy? (jolt-re-matches (jhost-state self) (nio-path-render p)))))))
+                          (npath-name-matches? (jhost-state self) (nio-path-render p))))))
 
 (register-host-methods! "nio-filesystem"
   (list (cons "getPathMatcher" (lambda (self spec) (npath-make-matcher spec)))
@@ -1134,9 +1137,8 @@
       ((string? arg)
        (let ((rx (npath-name-pattern windows? (npath-glob->regex-for windows? arg))))
          (lambda (child)
-           (jolt-truthy?
-            (jolt-re-matches rx (npath-string-of (npath-file-name-on (nio-path-filesystem child)
-                                                                     (nio-path-str child))))))))
+           (npath-name-matches? rx (npath-string-of (npath-file-name-on (nio-path-filesystem child)
+                                                                        (nio-path-str child)))))))
       ((or (rd-ifn? arg) (rd-instance-of? "java.nio.file.DirectoryStream$Filter" arg))
        (lambda (child) (jolt-truthy? (jolt-fi-call arg "accept" child))))
       (else (host-nil-prim-refuse "newDirectoryStream" 2)))))

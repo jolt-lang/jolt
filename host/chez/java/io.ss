@@ -821,6 +821,10 @@
               (fold-left (lambda (acc bv) (cons (utf8-bytes->string bv) acc)) '() names))
         (reverse (directory-list p)))))
 
+;; The name S as macOS compares names: its accents composed. A name on the disk may have
+;; them apart, and java.io.File lists it composed. Elsewhere a name is only what it is.
+(define (composed-name s)
+  (if (and (eq? (sa-os-family) 'macos) (not (ascii-string? s))) (string-normalize-nfc s) s))
 ;; directory children in the OS's order (the __list-dir seed primitive). The children keep
 ;; the FORM OF THE PARENT, like File.listFiles(), which builds each child as
 ;; new File(this, name): listing a relative directory yields relative children.
@@ -837,7 +841,7 @@
                         (loop (- n 1))
                         (substring given 0 n))))
          (base (if (string=? trimmed "") p trimmed)))
-    (map (lambda (e) (string-append (if (string=? base "/") "" base) "/" e))
+    (map (lambda (e) (string-append (if (string=? base "/") "" base) "/" (composed-name e)))
          (os-directory-list p))))
 (define (jolt-dir? path) (if (file-directory? (project-relative (file-path-of path))) #t #f))
 
@@ -2576,7 +2580,7 @@
          (let ((all (jfile-listing fp (lambda ()
                                         (if files?
                                             (map make-jfile (jolt-list-dir p))
-                                            (os-directory-list fp))))))
+                                            (map composed-name (os-directory-list fp)))))))
            (list (if (jolt-nil? all)
                      jolt-nil
                      (jolt-ref-array
