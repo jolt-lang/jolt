@@ -47,10 +47,15 @@ if [ $have_cc = 1 ]; then
   built jit app.main --jit
   same "--jit: a region the build knew is cc's, one the program makes is the JIT's" \
     "$answers" "$(run jit)"
-  kb="$(run jit memory | sed -n 's/^kb-per-region //p')"
+  memory="$(run jit memory)"
+  kb="$(printf '%s\n' "$memory" | sed -n 's/^kb-per-region //p')"
   # MIR's own data for one region is ~800 KB; the code and constants ~20
   { [ -n "$kb" ] && [ "$kb" -lt 200 ]; } || fail "a region keeps ${kb:-?} KB once made, want under 200"
-  echo "  (${kb:-?} KB a region)"
+  # MIR asks for 128 MB of address space at a time, which regions have to share
+  space="$(printf '%s\n' "$memory" | sed -n 's/^address-kb-per-region //p')"
+  { [ -n "$space" ] && [ "$space" -lt 8000 ]; } ||
+    fail "a region takes ${space:-?} KB of address space, want under 8000"
+  echo "  (${kb:-?} KB a region, ${space:-?} KB of address space)"
   built sgn app.main --jit --signable
   same "--jit --signable" "$answers" "$(run sgn)"
   built shook app.main --jit --tree-shake

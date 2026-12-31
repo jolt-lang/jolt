@@ -19,9 +19,11 @@
                                (list 'recur '(inc i) (list '+ 's (list '* (double k) '(aget xs i))))
                                's)))))
 
-(defn rss-kb []
+(defn ps-kb
+  "The process's COLUMN of ps: \"rss\", its memory, or \"vsz\", its address space."
+  [column]
   (let [p (.exec (Runtime/getRuntime)
-                 (into-array String ["ps" "-o" "rss=" "-p"
+                 (into-array String ["ps" "-o" (str column "=") "-p"
                                      (str (.pid (java.lang.ProcessHandle/current)))]))]
     (Long/parseLong (str/trim (slurp (.getInputStream p))))))
 
@@ -43,6 +45,15 @@
                         (mapv (fn [t] (future (mapv #((weighted (+ (* 10 t) %)) xs) (range 10)))))
                         (mapcat deref)
                         (= (map #(* 6.0 %) (range 80)))))
+    ;; calls to a region while others are made, from threads that never wait
+    (row "running" (let [f (weighted 3)
+                         done (atom false)
+                         calls (mapv (fn [_] (future (loop [right true]
+                                                       (if @done right (recur (and right (= 18.0 (f xs))))))))
+                                     (range 4))]
+                     (dotimes [i 40] (weighted (+ 300 i)))
+                     (reset! done true)
+                     (every? true? (map deref calls))))
     ;; a constant read back once later compiles have reused the memory
     ;; the first one's compile gave back
     (row "kept" (let [f (weighted 7)] (dotimes [i 20] (weighted (+ 100 i))) (f xs)))
@@ -51,14 +62,15 @@
 
 (defn memory
   "What a distinct region leaves behind once made, in KB: its code, and no more
-  of the compile than that."
+  of the compile than that. Then the address space it takes."
   []
   (dotimes [i 50] (weighted (+ 1000 i)))
   (System/gc)
-  (let [before (rss-kb)]
+  (let [before (ps-kb "rss") space (ps-kb "vsz")]
     (dotimes [i 300] (weighted (+ 2000 i)))
     (System/gc)
-    (println "kb-per-region" (quot (- (rss-kb) before) 300))))
+    (println "kb-per-region" (quot (- (ps-kb "rss") before) 300))
+    (println "address-kb-per-region" (quot (- (ps-kb "vsz") space) 300))))
 
 (defn -main [& args]
   (case (first args)

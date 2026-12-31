@@ -2278,26 +2278,28 @@
         "its C source was never registered")))
 
 ;; SRC, C, compiled by MIR: the module, whose functions jolt-mir-lookup finds,
-;; or a string, why there is none. Called under jolt-mir-mutex; the native gate
-;; (test/chez/native-test.clj) calls it directly, from one thread.
+;; or a string, why there is none. MIR's compiler, its error and where the next
+;; region's code goes are statics (jolt_mir.c), so this takes the lock whoever
+;; calls it; the native gate (test/chez/native-test.clj) does so directly.
 (define (jolt-mir-compile-source src)
-  (unless jolt-mir-procs (set! jolt-mir-procs (jolt-mir-find!)))
-  (if (eq? jolt-mir-procs 'none)
-      (string-append "it is not linked into this binary, and this process has no JIT"
-                     (cond
-                       ((not (eq? jolt-native-process 'jolt)) " (jolt build --jit links one in)")
-                       (jolt-mir-library
-                        (string-append " (make mirlib builds " jolt-mir-library ")"))
-                       (else " (this jolt was built without MIR)")))
-      ;; interrupts off across the call: the resolver re-enters Scheme with C
-      ;; frames on the stack, where no fiber may switch out
-      (let ((m (begin (disable-interrupts)
-                      (let ((m ((vector-ref jolt-mir-procs 0) src (vector-ref jolt-mir-procs 3))))
-                        (enable-interrupts)
-                        m))))
-        (if (eqv? m 0)
-            (string-append "the JIT could not compile it: " ((vector-ref jolt-mir-procs 2)))
-            m))))
+  (jolt-with-mutex jolt-mir-mutex
+    (unless jolt-mir-procs (set! jolt-mir-procs (jolt-mir-find!)))
+    (if (eq? jolt-mir-procs 'none)
+        (string-append "it is not linked into this binary, and this process has no JIT"
+                       (cond
+                         ((not (eq? jolt-native-process 'jolt)) " (jolt build --jit links one in)")
+                         (jolt-mir-library
+                          (string-append " (make mirlib builds " jolt-mir-library ")"))
+                         (else " (this jolt was built without MIR)")))
+        ;; interrupts off across the call: the resolver re-enters Scheme with C
+        ;; frames on the stack, where no fiber may switch out
+        (let ((m (begin (disable-interrupts)
+                        (let ((m ((vector-ref jolt-mir-procs 0) src (vector-ref jolt-mir-procs 3))))
+                          (enable-interrupts)
+                          m))))
+          (if (eqv? m 0)
+              (string-append "the JIT could not compile it: " ((vector-ref jolt-mir-procs 2)))
+              m)))))
 
 ;; The address of the function NAME in MODULE, or #f.
 (define (jolt-mir-lookup m name)

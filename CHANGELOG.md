@@ -156,6 +156,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and left them out, so the program raised at the first call of one.
 - **On an Apple silicon Mac, the x86-64 jolt could die in a native region** ("illegal
   instruction"): Rosetta does not run one of the NOPs that MIR aligns loops with.
+- **On an Apple silicon Mac, the x86-64 jolt could die with a bus error** when one
+  thread made a native region while another ran one.
 - `JOLT_CC` may name a compiler with flags, such as `cc -DJN_NO_CPU_CLONES`, for a
   program with native regions too, which said it needed a C compiler. It may also be a
   path with a space in it, such as `C:/Program Files/LLVM/bin/clang.exe`.

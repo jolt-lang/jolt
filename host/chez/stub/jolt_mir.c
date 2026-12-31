@@ -304,19 +304,92 @@ JOLT_MIR_EXPORT int64_t jolt_mir_abandoned(void) { return jolt_mir_abandoned_n; 
 typedef struct { char *name; void *addr; } jolt_mir_fn;
 typedef struct { size_t n; jolt_mir_fn fn[]; } jolt_mir_code;
 
-/* The code pages of a context outlive it when its compile succeeded: finishing
-   the context unmaps them only while jolt_mir_code_kept is 0. */
-static int jolt_mir_code_kept;
+/* --- where a region's code goes ------------------------------------------------
+   Regions lie one after another in blocks of address space mapped here and never
+   unmapped: MIR reserves 128 MB of it for each context, too much to leave behind for
+   every region. The next one's code starts at jolt_mir_next. A compile's context
+   takes its pages from there on, and only a compile that succeeded moves
+   jolt_mir_next, past the code it wrote (jolt_mir_keep_code). What a failed one took
+   is taken again by the next, so no context is handed a byte of a region that was
+   kept. */
+#define JOLT_MIR_BLOCK ((size_t)1 << 20)
+static uint8_t *jolt_mir_next;
+static uint8_t *jolt_mir_taken; /* the end of what this compile's context asked for */
+static uint8_t *jolt_mir_last;  /* the start of what it asked for last */
+static uint8_t *jolt_mir_bound; /* the end of the block they are in */
+
+static void *jolt_mir_map(size_t len, void *user_data) {
+  if ((size_t)(jolt_mir_bound - jolt_mir_taken) < len) {
+    size_t size = 2 * len < JOLT_MIR_BLOCK ? JOLT_MIR_BLOCK : 2 * len;
+    uint8_t *mem = default_mem_map(size, user_data);
+    if (mem == MAP_FAILED) {
+      /* without the reservation it asks for as the context is made, MIR maps a page
+         at a time; without those it writes through what it gets here */
+      if (jolt_mir_ctx != NULL) jolt_mir_on_error(MIR_alloc_error, "no memory for its code");
+      return mem;
+    }
+    jolt_mir_next = jolt_mir_taken = mem;
+    jolt_mir_bound = mem + size;
+  }
+  jolt_mir_last = jolt_mir_taken;
+  jolt_mir_taken += len;
+  return jolt_mir_last;
+}
+
 static int jolt_mir_unmap(void *addr, size_t len, void *user_data) {
-  if (jolt_mir_code_kept) return 0;
+  (void)addr; (void)len; (void)user_data;
+  return 0;
+}
+
+static uintptr_t jolt_mir_page(void) {
 #if defined(_WIN32)
-  /* MIR's own passes LEN, with which MEM_RELEASE frees nothing */
-  (void)len; (void)user_data;
-  return VirtualFree(addr, 0, MEM_RELEASE) ? 0 : -1;
+  SYSTEM_INFO info;
+  GetSystemInfo(&info);
+  return info.dwPageSize;
 #else
-  return default_mem_unmap(addr, len, user_data);
+  return (uintptr_t)sysconf(_SC_PAGESIZE);
 #endif
 }
+
+/* MIR passes the address a range starts at, which mprotect wants to be a page's. */
+static int jolt_mir_protect(void *addr, size_t len, MIR_mem_protect_t prot, void *user_data) {
+  uintptr_t start = (uintptr_t)addr / jolt_mir_page() * jolt_mir_page();
+  if (jolt_mir_mem_protect((void *)start, (uintptr_t)addr + len - start, prot, user_data) == 0)
+    return 0;
+  /* it would write the code all the same */
+  jolt_mir_on_error(MIR_alloc_error, "the system does not allow writing its code");
+}
+
+/* The code CTX wrote is kept, and may run on any thread from here on. The next region
+   starts right behind it, and nothing writes to a byte of it again. The page the two
+   may share is written while a thread runs the first: it stays executable all the
+   while, since the protection MIR gives a page it writes includes that, and on Apple
+   silicon the switch to writing is the compiling thread's alone
+   (pthread_jit_write_protect_np).
+     An x86-64 macOS build runs under Rosetta on Apple silicon, where a write to a page
+   that another thread is running can fault however the page is protected. There the
+   next region starts a page later, so that no page with code is written again; and as
+   far into that page as this one's code ended, since caches place code by the low bits
+   of its address, and with every region at the start of a page, calls to eight or more
+   take each other's place.
+     Branch predictors go by those bits too. So the next region starts 16 bytes further
+   into a cache line than this one did: with all of them at the same place in one,
+   calls to 64 regions in turn take a quarter longer.
+     MIR fills each range it took from its start, and goes back to an earlier one only
+   for a function that fits what is left of it: then all it took counts as written. */
+#if defined(__APPLE__) && defined(__x86_64__)
+#define JOLT_MIR_OWN_PAGES 1
+#else
+#define JOLT_MIR_OWN_PAGES 0
+#endif
+static void jolt_mir_keep_code(MIR_context_t ctx) {
+  uint8_t *end = _MIR_get_new_code_addr(ctx, 0);
+  if (end < jolt_mir_last || end > jolt_mir_taken) end = jolt_mir_taken;
+  uintptr_t at = ((uintptr_t)end + 15) / 16 * 16 + (JOLT_MIR_OWN_PAGES ? jolt_mir_page() : 0);
+  at += ((uintptr_t)jolt_mir_next + 16 - at) % 64;
+  jolt_mir_next = at < (uintptr_t)jolt_mir_bound ? (uint8_t *)at : jolt_mir_bound;
+}
+
 /* filled in by jolt_mir_compile, so .bss: the footprint gate keeps .data to the
    boot arrays */
 static struct MIR_code_alloc jolt_mir_code_alloc;
@@ -355,13 +428,12 @@ static jolt_mir_code *jolt_mir_keep(MIR_module_t module) {
   return code;
 }
 
-/* Finish the context, unmapping its code unless KEEP_CODE. An error in here
-   abandons it instead, and leaves what the compile reported alone. */
-static void jolt_mir_finish(int keep_code) {
+/* Finish the context. An error in here abandons it instead, and leaves what the
+   compile reported alone. */
+static void jolt_mir_finish(void) {
   jmp_buf here;
   static char reported[sizeof jolt_mir_msg];
   memcpy(reported, jolt_mir_msg, sizeof reported);
-  jolt_mir_code_kept = keep_code;
   jolt_mir_jmp = &here;
   if (setjmp(here)) {
     jolt_mir_abandoned_n++;
@@ -397,9 +469,11 @@ JOLT_MIR_EXPORT void *jolt_mir_compile(const char *src, void *(*resolve)(const c
     if (!jolt_mir_msg[0]) snprintf(jolt_mir_msg, sizeof jolt_mir_msg, "MIR failed");
     return NULL;
   }
-  jolt_mir_code_alloc.mem_map = default_mem_map;
+  jolt_mir_code_alloc.mem_map = jolt_mir_map;
   jolt_mir_code_alloc.mem_unmap = jolt_mir_unmap;
-  jolt_mir_code_alloc.mem_protect = jolt_mir_mem_protect;
+  jolt_mir_code_alloc.mem_protect = jolt_mir_protect;
+  jolt_mir_taken = jolt_mir_next;
+  jolt_mir_ctx = NULL; /* until it is made (jolt_mir_map) */
   jolt_mir_ctx = MIR_init2(NULL, &jolt_mir_code_alloc);
   MIR_set_error_func(jolt_mir_ctx, jolt_mir_on_error);
   c2mir_init(jolt_mir_ctx);
@@ -441,7 +515,7 @@ JOLT_MIR_EXPORT void *jolt_mir_compile(const char *src, void *(*resolve)(const c
     jolt_mir_msg[n] = 0;
     if (n == 0) snprintf(jolt_mir_msg, sizeof jolt_mir_msg, "c2mir could not compile the region");
     if (messages) fclose(messages);
-    jolt_mir_finish(0);
+    jolt_mir_finish();
     return NULL;
   }
   if (messages) fclose(messages);
@@ -458,14 +532,17 @@ JOLT_MIR_EXPORT void *jolt_mir_compile(const char *src, void *(*resolve)(const c
     const char *name = it->u.import_id;
     if (jolt_mir_find_symbol(name) != NULL) continue;
     snprintf(jolt_mir_msg, sizeof jolt_mir_msg, "undefined symbol %s", name);
-    jolt_mir_finish(0);
+    jolt_mir_finish();
     return NULL;
   }
   MIR_load_module(jolt_mir_ctx, module);
   MIR_link(jolt_mir_ctx, MIR_set_gen_interface, jolt_mir_resolve);
   jolt_mir_code *code = jolt_mir_keep(module);
-  if (code == NULL) snprintf(jolt_mir_msg, sizeof jolt_mir_msg, "out of memory");
-  jolt_mir_finish(code != NULL);
+  if (code != NULL)
+    jolt_mir_keep_code(jolt_mir_ctx);
+  else
+    snprintf(jolt_mir_msg, sizeof jolt_mir_msg, "out of memory");
+  jolt_mir_finish();
   return code;
 }
 
