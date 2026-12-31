@@ -1771,6 +1771,21 @@
                         "java.util.concurrent.ExecutorService" "java.util.concurrent.Executor"))
 (jch-register-supers! "java.util.concurrent.Executors$DefaultThreadFactory"
                       '("java.util.concurrent.ThreadFactory"))
+;; Thread/ofVirtual's builder and the factory it makes (concurrency.ss), which
+;; Cleaner/create casts to ThreadFactory
+(jch-register-supers! "java.lang.Thread$Builder$OfVirtual" '("java.lang.Thread$Builder"))
+(jch-register-supers! "java.lang.ThreadBuilders$BaseThreadBuilder" '())
+(jch-register-supers! "java.lang.ThreadBuilders$VirtualThreadBuilder"
+                      '("java.lang.ThreadBuilders$BaseThreadBuilder" "java.lang.Thread$Builder$OfVirtual"))
+(jch-register-supers! "java.lang.ThreadBuilders$BaseThreadFactory" '("java.util.concurrent.ThreadFactory"))
+(jch-register-supers! "java.lang.ThreadBuilders$VirtualThreadFactory" '("java.lang.ThreadBuilders$BaseThreadFactory"))
+(jch-mark-interface! "java.lang.Thread$Builder$OfVirtual")
+(jch-mark-abstract! "java.lang.ThreadBuilders$BaseThreadFactory")
+(jch-mark-final! "java.lang.ThreadBuilders$VirtualThreadBuilder")
+(jch-mark-package-private! "java.lang.ThreadBuilders$VirtualThreadBuilder")
+(for-each jch-mark-private!
+          '("java.lang.ThreadBuilders$BaseThreadBuilder" "java.lang.ThreadBuilders$BaseThreadFactory"
+            "java.lang.ThreadBuilders$VirtualThreadFactory"))
 ;; ThreadPoolExecutor's four nested rejection policies (concurrency.ss)
 (for-each (lambda (c) (jch-register-supers! c '("java.util.concurrent.RejectedExecutionHandler")))
           '("java.util.concurrent.ThreadPoolExecutor$AbortPolicy"
