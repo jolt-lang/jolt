@@ -14,16 +14,24 @@
 (let [cleaner (binding [*bound* :creator] (Cleaner/create))
       seen (promise)
       interrupted (promise)
-      after (promise)]
+      after (promise)
+      later (promise)]
   (discard-referent! cleaner #(deliver seen [*bound* (ns-name *ns*)]))
   (System/gc)
   (assert (= [:root 'clojure.core] (deref seen 5000 :timeout)))
   (discard-referent! cleaner #(do (.interrupt (Thread/currentThread)) (deliver interrupted true)))
   (System/gc)
   (assert (= true (deref interrupted 5000 :timeout)))
-  (discard-referent! cleaner #(deliver after (Thread/interrupted)))
+  (discard-referent! cleaner #(deliver after [(Thread/interrupted) (Thread/currentThread)]))
   (System/gc)
-  (assert (= false (deref after 5000 :timeout))))
+  (let [[flag thread] (deref after 5000 [:timeout])]
+    (assert (= false flag))
+    ;; nor does an interrupt from outside, while the daemon waits
+    (.interrupt ^Thread thread)
+    (Thread/sleep 50)
+    (discard-referent! cleaner #(deliver later (Thread/interrupted)))
+    (System/gc)
+    (assert (= false (deref later 5000 :timeout)))))
 
 (let [cleaner (Cleaner/create)
       referent (Object.)
@@ -99,12 +107,19 @@
       threw (promise)
       cleaned (promise)
       held (atom (Object.))
-      by-hand (promise)]
+      by-hand (promise)
+      interrupted (promise)]
   (assert (and (.isAlive thread) (.isDaemon thread)))
   (discard-referent! @cleaner #(do (deliver threw (.getName (Thread/currentThread))) (throw (ex-info "own" {}))))
   (assert (= "own-cleaner" (await-collection threw)))
   (discard-referent! @cleaner #(deliver cleaned (Thread/currentThread)))
   (assert (identical? thread (await-collection cleaned)))
+  ;; an interrupt while the thread waits neither ends it nor reaches a later action
+  (.interrupt thread)
+  (Thread/sleep 100)
+  (assert (.isAlive thread))
+  (discard-referent! @cleaner #(deliver interrupted [(Thread/interrupted) (Thread/currentThread)]))
+  (assert (= [false thread] (await-collection interrupted)))
   (.clean (.register @cleaner @held (runnable #(deliver by-hand (Thread/currentThread)))))
   (assert (identical? (Thread/currentThread) (deref by-hand 0 :timeout)))
   (dotimes [_ 3] (System/gc))
@@ -141,6 +156,11 @@
   (System/gc)
   (assert (nil? (deref manual 5000 :timeout)))
   (doseq [c cleanables] (.clean c))
+  ;; a clean whose action another thread has taken returns while that one runs it
+  (loop [attempts 200]
+    (when (and (pos? attempts) (< @total 100))
+      (Thread/sleep 10)
+      (recur (dec attempts))))
   (assert (= 100 @total)))
 
 (shutdown-agents)

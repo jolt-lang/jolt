@@ -47,10 +47,12 @@
     jolt-nil))
 
 ;; Run the action of a cell the collector gave back: one that raises must not end
-;; the thread it runs on, nor its interrupt of that thread reach the next action.
+;; the thread it runs on. No interrupt of that thread reaches an action, neither one
+;; that came while it waited, which the wait takes no notice of, nor an earlier
+;; action's own.
 (define (cleaner-run-found! cell)
-  (guard (e (#t jolt-nil)) (cleaner-run-once! cell))
-  (set-box! (current-interrupt-box) #f))
+  (set-box! (current-interrupt-box) #f)
+  (guard (e (#t jolt-nil)) (cleaner-run-once! cell)))
 
 ;; The daemon is a thread of its own, as the JDK's is: an action sees the roots,
 ;; and one that interrupts itself does not interrupt the next one.
