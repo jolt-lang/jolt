@@ -95,6 +95,10 @@
 ;; closure per park site) and 240 sites spent 1.4 s here. Reading takes it to 30 ms.
 ;; A node with no :free-names (one a pass built, rather than analyze-fn) is
 ;; descended as before, so the fallback cannot silently drop a capture.
+;;
+;; EMITTED? asks about a tree the passes have been over, where :free-names is what a
+;; literal read before them. There a nested literal is descended, and what its site
+;; reads though its body no longer does (ir/site-names) counts too.
 (declare walk-free-names)
 
 (defn- note-free! [refs bound nm]
@@ -107,12 +111,13 @@
     (conj (:params arity) rest-name)
     (:params arity)))
 
-(defn- walk-free-fn [refs n bound]
-  (if-let [inner (:free-names n)]
-    (doseq [nm inner] (note-free! refs bound nm))
+(defn- walk-free-fn [refs n bound emitted?]
+  (doseq [nm (if emitted? (site-names n) (:free-names n))] (note-free! refs bound nm))
+  (when (or emitted? (not (:free-names n)))
     (doseq [a (:arities n)]
       (walk-free-names refs (:body a)
-                       (into (if (:name n) (conj bound (:name n)) bound) (arity-params a))))))
+                       (into (if (:name n) (conj bound (:name n)) bound) (arity-params a))
+                       emitted?))))
 
 ;; letrec (letfn, and the state-machine loops core.async's CPS
 ;; transform builds from it) binds EVERY name across EVERY init,
@@ -123,63 +128,59 @@
 ;; and a name the literal itself binds has no captured value to
 ;; recover, so the closure refuses at dump for a variable that
 ;; was never a capture.
-(defn- walk-free-let [refs n bound]
+(defn- walk-free-let [refs n bound emitted?]
   (if (:letrec n)
     (let [b* (into bound (map first (:bindings n)))]
-      (doseq [b (:bindings n)] (walk-free-names refs (second b) b*))
-      (walk-free-names refs (:body n) b*))
+      (doseq [b (:bindings n)] (walk-free-names refs (second b) b* emitted?))
+      (walk-free-names refs (:body n) b* emitted?))
     (let [b* (reduce (fn [b [nm init]]
-                       (walk-free-names refs init b)
+                       (walk-free-names refs init b emitted?)
                        (conj b nm))
                      bound (:bindings n))]
-      (walk-free-names refs (:body n) b*))))
+      (walk-free-names refs (:body n) b* emitted?))))
 
-(defn- walk-free-try [refs n bound]
-  (walk-free-names refs (:body n) bound)
+(defn- walk-free-try [refs n bound emitted?]
+  (walk-free-names refs (:body n) bound emitted?)
   (when (:catch-body n)
     (walk-free-names refs (:catch-body n)
-                     (if (:catch-sym n) (conj bound (:catch-sym n)) bound)))
-  (when (:finally n) (walk-free-names refs (:finally n) bound)))
+                     (if (:catch-sym n) (conj bound (:catch-sym n)) bound)
+                     emitted?))
+  (when (:finally n) (walk-free-names refs (:finally n) bound emitted?)))
 
 ;; Add to refs every :local under n that `bound` (the names in scope) does not
 ;; bind.
-(defn- walk-free-names [refs n bound]
+(defn- walk-free-names [refs n bound emitted?]
   (let [op (:op n)]
     (cond
       (= op :local) (note-free! refs bound (:name n))
-      (= op :fn) (walk-free-fn refs n bound)
-      (or (= op :let) (= op :loop)) (walk-free-let refs n bound)
+      (= op :fn) (walk-free-fn refs n bound emitted?)
+      (or (= op :let) (= op :loop)) (walk-free-let refs n bound emitted?)
       (= op :let-values)
-      (do (walk-free-names refs (:init n) bound)
-          (walk-free-names refs (:body n) (into bound (:names n))))
-      (= op :try) (walk-free-try refs n bound)
+      (do (walk-free-names refs (:init n) bound emitted?)
+          (walk-free-names refs (:body n) (into bound (:names n)) emitted?))
+      (= op :try) (walk-free-try refs n bound emitted?)
       :else
-      (reduce-ir-children (fn [acc c] (walk-free-names refs c bound) acc) nil n))))
+      (reduce-ir-children (fn [acc c] (walk-free-names refs c bound emitted?) acc) nil n))))
 
-(defn fn-free-names [arities fn-name]
+(defn- arities-free-names [arities fn-name emitted?]
   (let [refs (atom #{})
         ;; each arity's params bind only in that arity: (fn ([x] y) ([y] y))
         ;; references y free in the first arity even though the second binds it
         arity-own (fn [a] (into (set (arity-params a))
                                 (when fn-name [fn-name])))]
-    (doseq [a arities] (walk-free-names refs (:body a) (arity-own a)))
+    (doseq [a arities] (walk-free-names refs (:body a) (arity-own a) emitted?))
     (vec (sort @refs))))
 
-;; NODE with every fn literal's :free-names as the passes left them: what it reads
-;; now, a spliced body's names among them, and what its site reads though its body
-;; no longer does (ir/site-names). Bottom-up, so each literal reads its inner ones'.
-(defn- refresh-free-names [node]
-  (let [node (map-ir-children refresh-free-names node)]
-    (if (= :fn (:op node))
-      (assoc node :free-names (into (fn-free-names (:arities node) (:name node))
-                                    (site-names node)))
-      node)))
+(defn fn-free-names
+  "The names ARITIES of the fn FN-NAME, as analyzed, read from the scope around it."
+  [arities fn-name]
+  (arities-free-names arities fn-name false))
 
 (defn emitted-free-names
-  "fn-free-names of ARITIES the passes have been over: every name the code emitted
-  for them reads from the scope around it."
-  [arities fn-name]
-  (fn-free-names (mapv (fn [a] (update a :body refresh-free-names)) arities) fn-name))
+  "Every name the code emitted for NODE, which the passes have been over, reads from
+  the scope around it."
+  [node]
+  (arities-free-names [{:params [] :body node}] nil true))
 
 ;; A multi-arity fn's clauses must be distinguishable by argument count, as the
 ;; JVM's FnExpr.parse requires: one variadic clause at most, no two fixed clauses

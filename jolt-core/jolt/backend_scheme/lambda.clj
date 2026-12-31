@@ -272,7 +272,7 @@
 
 ;; One arity clause [params body]. Each clause that has a site reads the site
 ;; slot once at entry into _sw$, the value its sites restore (site-restore,
-;; site-entry above); a nested fn's clauses read their own. A clause whose
+;; session.clj site-entry); a nested fn's clauses read their own. A clause whose
 ;; only sites are self-calls reads it under the per-fn placeholder (TOKe), which
 ;; fill-self-wrap turns into the read or, when the self-calls need no restore,
 ;; into 0, which cp0 folds away with the stores.
@@ -707,7 +707,7 @@
 ;; The method is hoisted out of the scope around the reify, so it captures every
 ;; name its code reads there, those only a nested literal's site reads among them.
 (defn- reify-arity [a]
-  (assoc a :captures (tree/emitted-free-names [a] nil)))
+  (assoc a :captures (tree/emitted-free-names {:op :fn :arities [a]})))
 
 (defn- bind-reify-env [index a]
   (if (empty? (:captures a))

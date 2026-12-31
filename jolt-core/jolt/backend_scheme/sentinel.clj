@@ -10,14 +10,16 @@
   ;; marker directly. At other sites it takes a one-shot `call/1cc` escape.
   ;;
   ;; HANDLER is emitted once as a local thunk so nested tries stay O(N) in size.
-  (:require [jolt.host :refer [var-dynamic?]]
+  (:require [clojure.string :as str]
+            [jolt.host :refer [var-dynamic?]]
+            [jolt.analyzer.tree :as tree]
             [jolt.ir :as ir]
             [jolt.backend-scheme.names :refer [munge-name]]
             [jolt.backend-scheme.calls :refer [plain-call]]
             [jolt.backend-scheme.session :as session
-             :refer [*array-vecs* *dbg-scope* *sentinel-catches* *site-call*
-                     *tail?* *trace-frame* fresh-label target trace-frames?
-                     with-site]]))
+             :refer [*array-vecs* *dbg-scope* *known-procs* *self-wrap*
+                     *sentinel-catches* *site-call* *tail?* *trace-frame*
+                     fresh-label target trace-frames? unsafe-prefix with-site]]))
 
 (defn dissoc-locals [sc bindings]
   (if (empty? sc)
@@ -177,6 +179,89 @@
         node))))
 
 ;; ---------------------------------------------------------------------------
+;; The lambdas of a try, and what they hold
+;;
+;; On Chez a catch's body runs in the lambda call/1cc takes (rt.ss jolt-guard-body)
+;; and a finally in the winder's, where the reference writes both into the fn's code
+;; and lets go of a local at its last use. While a call in such a lambda runs, the
+;; frame holds the lambda if its code has anything the lambda captured still to read,
+;; a constant or a var's cell among them, and with it all the lambda captured: the
+;; head of the seq that (try (run! f rows) (g) (catch ...)) walks. So a local that a
+;; call there may find dead is not captured: it comes in a box, which the code empties
+;; as it starts, since it runs once. A local that the code's last call takes stays
+;; captured. Nothing is read after that call, as the entry value of the site slot,
+;; which the restore after a call reads, is read again from the slot and not from the
+;; lambda (session.clj site-entry).
+
+(defn- names-read [node]
+  (if node (set (tree/emitted-free-names node)) #{}))
+
+(defn- at-hand? [node]
+  (contains? #{:const :quote :local :var :the-var :host-static :fn} (:op node)))
+
+;; [before last]: the locals NODE reads ahead of the call in its result position, bar
+;; the ones that call takes on the same path, and those it takes.
+(defn- reads-by-last-call [node]
+  (case (:op node)
+    :if (let [[tb tl] (reads-by-last-call (:then node))
+              [eb el] (reads-by-last-call (:else node))
+              last (into tl el)]
+          [(into (into tb eb) (remove last) (names-read (:test node))) last])
+    :do (let [[before last] (reads-by-last-call (:ret node))]
+          [(into before (remove last) (mapcat names-read (:statements node))) last])
+    :let (let [bound (map first (:bindings node))
+               [before last] (reads-by-last-call (:body node))
+               last (reduce disj last bound)
+               inits (names-read (assoc node :body {:op :const :val nil}))]
+           [(into (reduce disj before bound) (remove last) inits) last])
+    (:loop :let-values :try) [(names-read node) #{}]
+    (if (at-hand? node)
+      [#{} (names-read node)]
+      (let [kids (ir/reduce-ir-children conj [] node)
+            last (into #{} (mapcat names-read) (filter at-hand? kids))]
+        [(into #{} (comp (mapcat names-read) (remove last)) (remove at-hand? kids)) last]))))
+
+;; The Scheme names of the locals NODE's lambda takes from a box. KEPT are live for as
+;; long as the lambda runs, and a fn's own name is a procedure Chez calls directly.
+;; Under debug locals the scope chain holds every local anyway.
+(defn- boxed-names [node kept]
+  (when-not (or (= :gambit (target)) *dbg-scope* (session/debug-locals?))
+    (->> (first (reads-by-last-call node))
+         (remove kept)
+         (map munge-name)
+         (remove (fn [n] (contains? *known-procs* n)))
+         sort)))
+
+;; What a throw leaves in the site slot is put back to on Chez: the value it had as the
+;; fn's clause began, or 0 outside any fn (emit-standard-try).
+(defn- entry-site []
+  (when (and (trace-frames?) (= :chez (target)))
+    (if *site-call*
+      (do (reset! *site-call* :site) "_sw$")
+      "0")))
+
+;; (WRAP CODE), whose lambda runs CODE, the text EMIT-CODE makes of NODE, once.
+(defn- emit-run-once [emit-code node kept wrap]
+  (let [names (boxed-names node kept)
+        used  (when *site-call* (atom nil))
+        code  (binding [*site-call* used] (emit-code))
+        site  (when used @used)
+        self  (when (= :self site) (:tok *self-wrap*))
+        code  (if site
+                (str "(let ((_sw$ " (if self (str "(" self "r)") "(virtual-register 2)") ")) " code ")")
+                code)
+        bx    (fresh-label "_bx$")
+        each  (fn [g] (str/join " " (map-indexed g names)))
+        code  (if (seq names)
+                (str "(let (" (each (fn [i n] (str "(" n " (" (unsafe-prefix) "vector-ref " bx " " i "))"))) ") "
+                     (each (fn [i _] (str "(" (unsafe-prefix) "vector-set! " bx " " i " #f)"))) " " code ")")
+                code)]
+    (when (and site (not= :site @*site-call*)) (reset! *site-call* site))
+    (if (seq names)
+      (str "(let ((" bx " (vector " (str/join " " names) "))) " (wrap code) ")")
+      (wrap code))))
+
+;; ---------------------------------------------------------------------------
 ;; Standard try/catch/finally emission
 
 ;; A try's body runs in a closure of guard's or dynamic-wind's. Under debug
@@ -227,19 +312,38 @@
 
 ;; A finally around CORE: the counted-lock mask edges emit-standard-try
 ;; describes, and on Chez the body run in place (rt.ss jolt-wind-inline) where
-;; Gambit hands a thunk to dynamic-wind (#1713).
+;; Gambit hands a thunk to dynamic-wind (#1713). A throw or an escape, which left the
+;; depth as it was, also left its own pair in the site slot.
 (defn- emit-finally-wind [emit core fin]
   (let [lv    (fresh-label "_wl$")
+        slot  (entry-site)
         r     (fresh-label "_wr$")
         body  (str "(set-virtual-register! 7 (fx- (virtual-register 7) 1))"
                    " (let ((" r " " core ")) (set-virtual-register! 7 (fx+ (virtual-register 7) 1)) " r ")")
-        after (emit-finally-thunk
-                (str "(if (fx> (virtual-register 7) " lv ") (set-virtual-register! 7 (fx- (virtual-register 7) 1)))"
-                     " " (binding [*tail?* false] (emit fin))))]
+        after (emit-run-once
+                (fn [] (binding [*tail?* false] (emit fin))) fin #{}
+                (fn [code]
+                  (emit-finally-thunk
+                    (str "(if (fx> (virtual-register 7) " lv ") (set-virtual-register! 7 (fx- (virtual-register 7) 1))"
+                         (if slot (str " (set-virtual-register! 2 " slot ")") "") ")"
+                         " " code))))]
     (str "(let ((" lv " (virtual-register 7))) (set-virtual-register! 7 (fx+ " lv " 1))"
          (if (= :gambit (session/target))
            (str " (dynamic-wind jolt-finally-in " (emit-finally-thunk body) " " after "))")
            (str " (jolt-wind-inline jolt-finally-in (begin " body ") " after "))")))))
+
+;; What the handler or the finally reads is live for as long as a catch's body runs.
+(defn- read-past-body [node]
+  (into (disj (names-read (:catch-body node)) (:catch-sym node)) (names-read (:finally node))))
+
+;; A catch's body under the one-shot escape K, where guard takes a full continuation,
+;; which costs in proportion to the stack depth at the try (rt.ss jolt-guard-body,
+;; #1713). The call/1cc call is written here, with the try's line marker, so the fn's
+;; frame that returns to it while the body runs has its line.
+(defn- emit-guarded-body [emit node k]
+  (emit-run-once
+    (fn [] (emit-try-body emit node)) (:body node) (read-past-body node)
+    (fn [code] (with-site node (str "(call/1cc (lambda (" k ") (jolt-guard-body " k " " code ")))")))))
 
 ;; ---------------------------------------------------------------------------
 ;; Deduplicated Path C sentinel-try emission
@@ -287,10 +391,7 @@
 
 (defn- emit-sentinel-try [emit node sc-match]
   (let [{:keys [sentinel-key catch-class handler]} sc-match
-        chez-slot (when (trace-frames?)
-                    (if *site-call*
-                      (do (reset! *site-call* :site) "_sw$")
-                      "0"))
+        chez-slot (entry-site)
         cl        (when (trace-frames?) (fresh-label "_cl$"))
         raw       (munge-name (:catch-raw-sym node))
         sh        (fresh-label "_sh$")
@@ -302,10 +403,10 @@
         fast-h    (str "(begin "
                        (if chez-slot (str "(set-virtual-register! 2 " chez-slot ") ") "")
                        "(jolt-catch-complete!) (" sh "))")
-        b-str     (binding [*sentinel-catches* {sentinel-key {:k k :catch-class catch-class}}]
-                    (emit-try-body emit (update node :body mark-sentinel-result)))]
+        guarded   (binding [*sentinel-catches* {sentinel-key {:k k :catch-class catch-class}}]
+                    (emit-guarded-body emit (update node :body mark-sentinel-result) k))]
     (str "(let ((" sh " " (emit-named-thunk h-str) ")) "
-         "(let ((" gr " " (with-site node (str "(call/1cc (lambda (" k ") (jolt-guard-body " k " " b-str ")))")) ")) "
+         "(let ((" gr " " guarded ")) "
          "(if (eq? " gr " jolt-lex-bt) " fast-h
          " (if (jolt-caught? " gr ") (let ((" raw " (jolt-caught-val " gr "))) " full-h ") " gr "))))")))
 
@@ -353,13 +454,10 @@
 ;; return: what the throw and the calls it left behind stored would stay there, and
 ;; the next host fault would report the thrower as its innermost frame. On Chez the
 ;; slot holds the value the fn clause read at entry whenever the clause's own code
-;; runs (lambda.clj site-entry), so the handler stores that, or 0 outside any fn,
+;; runs (session.clj site-entry), so the handler stores that, or 0 outside any fn,
 ;; with nothing read when the try begins; Gambit saves and restores both slots.
 (defn- emit-standard-try [emit node]
-  (let [chez-slot (when (and (:catch-sym node) (trace-frames?) (= :chez (target)))
-                    (if *site-call*
-                      (do (reset! *site-call* :site) "_sw$")
-                      "0"))
+  (let [chez-slot (when (:catch-sym node) (entry-site))
         ts   (when (and (:catch-sym node) (trace-frames?) (not chez-slot)) (fresh-label "_ts$"))
         to   (when ts (fresh-label "_to$"))
         core (if-let [cs (:catch-sym node)]
@@ -374,19 +472,12 @@
                      cl      (when (trace-frames?) (fresh-label "_cl$"))
                      handler (emit-catch-handler emit node {:cs cs :raw raw :cl cl
                                                             :ts ts :to to :chez-slot chez-slot})
-                     b-str   (binding [*sentinel-catches* {}] (emit-try-body emit node))
-                     ;; On Chez a one-shot escape where guard takes a full
-                     ;; continuation, which costs in proportion to the stack
-                     ;; depth at the try, around a body run in place (rt.ss
-                     ;; jolt-guard-body, #1713); guard on Gambit. The call/1cc
-                     ;; call is written here, with the try's line marker, so the
-                     ;; fn's frame that returns to it while the body runs has
-                     ;; its line.
-                     body    (if (= :gambit (session/target))
-                               (str "(guard (" raw " (else " handler ")) " b-str ")")
-                               (let [k (fresh-label "_gk$") gr (fresh-label "_gr$")]
-                                 (str "(let ((" gr " " (with-site node (str "(call/1cc (lambda (" k ") (jolt-guard-body " k " " b-str ")))")) "))"
-                                      " (if (jolt-caught? " gr ") (let ((" raw " (jolt-caught-val " gr "))) " handler ") " gr "))")))]
+                     body    (binding [*sentinel-catches* {}]
+                               (if (= :gambit (session/target))
+                                 (str "(guard (" raw " (else " handler ")) " (emit-try-body emit node) ")")
+                                 (let [k (fresh-label "_gk$") gr (fresh-label "_gr$")]
+                                   (str "(let ((" gr " " (emit-guarded-body emit node k) "))"
+                                        " (if (jolt-caught? " gr ") (let ((" raw " (jolt-caught-val " gr "))) " handler ") " gr "))"))))]
                  (if ts
                    (str "(let ((" ts " (virtual-register 2)) (" to " (virtual-register 12))) " body ")")
                    body))

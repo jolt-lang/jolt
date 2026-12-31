@@ -228,6 +228,12 @@
        (str nm ", past a catch of another class"))
   (ok= (frames (try @(future (via f x)) (catch Throwable e (.getCause e)))) want
        (str nm ", as the cause of a future's exception")))
+;; a finally that fails after its try threw: the throw's frames are no part of it
+(defn- thrown-below [n] (throw (ex-info "first" {:n n})))
+(defn- fail-in-finally [n] (try (via thrown-below n) (finally (.length ^String n) nil)))
+(ok= (take 2 (own-names (try (via fail-in-finally nil) (catch Throwable e e))))
+     ["stack_trace_test$fail_in_finally" "stack_trace_test$via"]
+     "a finally's own failure has no frame of the throw before it")
 
 ;; --- a body that locking or with-out-str hands over as a fn ------------------------
 ;; The reference has that code inline, so its frame is one of the fn around it -- or,
