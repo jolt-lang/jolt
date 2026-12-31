@@ -1058,7 +1058,7 @@
                  (or (fx=? (string-length k) 2) (char=? (string-ref k 2) #\-))
                  (member (substring k 0 2) '("tr" "az"))
                  #t)))
-    (set! last-case-locale (cons l t))
+    (set! last-case-locale (jolt-published (cons l t)))
     t))
 (define (jolt-str-upcase-in s l)
   (if (turkic-locale? l)

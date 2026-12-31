@@ -48,7 +48,7 @@
     (if hit
         (cdr hit)
         (let ((elts (sdf-compile pattern)) (l sdf-compiled))
-          (set! sdf-compiled (cons (cons pattern elts) (if (> (length l) 20) '() l)))
+          (set! sdf-compiled (jolt-published (cons (cons pattern elts) (if (> (length l) 20) '() l))))
           elts))))
 
 ;; state: #(pattern locale-id zone elements lenient? century-start-ms).

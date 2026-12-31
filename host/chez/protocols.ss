@@ -156,7 +156,7 @@
         (hashtable-delete! chez-record-type-tbl tag)))
     (hashtable-delete! type-registry tag)
     (hashtable-delete! type-method-index tag)
-    (hashtable-delete! type-class-memo tag)
+    (jolt-with-mutex type-class-memo-mu (hashtable-delete! type-class-memo tag))
     (hashtable-delete! clone-registry tag)
     ;; bumped AFTER the tables change: a derived vector (records-coll.ss
     ;; jrdesc-derive-ifc) reads the epoch before it reads them, so one derived
@@ -673,7 +673,8 @@
         ;; the one fn-class-tags keeps per class, so dispatch memoizes on it.
         ((and (procedure? obj)
               (or (procedure-class-name-hook obj)
-                  (let ((p (hashtable-ref proc-name-tbl obj #f)))
+                  ;; a miss may be another thread growing the table: ask again under its lock
+                  (let ((p (or (hashtable-ref proc-name-tbl obj #f) (and jolt-mt? (proc-name-of obj)))))
                     (and p (var-fn-class-name (car p) (cdr p))))))
          => fn-class-tags)
         ;; a value-layer shim value (java.time.*, URI, ByteBuffer, java.io reader/
@@ -1056,7 +1057,7 @@
                                      (else (loop (cdr ks) (cons (car ks) acc)))))))
                 (hashtable-delete! ti proto)
                 (tmi-drop! tag proto methods)
-                (hashtable-delete! type-class-memo tag)
+                (jolt-with-mutex type-class-memo-mu (hashtable-delete! type-class-memo tag))
                 (set! dropped (cons (cons tag (cons pi methods)) dropped))))))
         (hashtable-keys type-registry)))
     (let ((retired (retired-descs))
