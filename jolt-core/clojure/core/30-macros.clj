@@ -1172,7 +1172,8 @@
 ;; extend, the FUNCTION (extend-type's runtime sibling): protocol + method-map
 ;; pairs, methods registered under the type's (canonicalized) name — so
 ;; (extend 'String P {:m (fn [x] ...)}) dispatches exactly like extend-type. The map
-;; is all the type has for the protocol: one from an earlier extend is replaced.
+;; is all the type has for the protocol: one from an earlier extend is replaced, and
+;; nil in place of a map takes it away.
 (defn extend [atype & proto+mmaps]
   ;; nil extends on nil values; its host tag is the string "nil" (as extend-type).
   (let [tname (type->name atype)]
@@ -1183,7 +1184,8 @@
               pname (if-let [n (:name proto)]
                       (name n)
                       (throw (IllegalArgumentException. (str proto " is not a protocol"))))]
-          (when (some? mmap)
+          (if (nil? mmap)
+            (drop-extension! tname pname)
             (apply register-extension! tname pname (mapcat (fn [[k f]] [(name k) f]) mmap))))
         (recur (nnext s))))))
 

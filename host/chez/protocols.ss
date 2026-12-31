@@ -412,7 +412,7 @@
         (for-each (lambda (p f) (hashtable-set! pi (car p) f)) impls fns)
         (when extend? (hashtable-set! pi extend-mark #t))
         (unless (eq? pi old) (hashtable-set! ti proto pi))
-        (tmi-drop! type-tag proto gone)
+        (forget-impls!/locked type-tag proto gone)
         (for-each (lambda (p f)
                     (if (and own? (not (jolt-nil? (cdr p))))
                         (tmi-add! type-tag proto (car p) f)
@@ -420,16 +420,23 @@
                   impls fns)
         ;; a record type's dispatch vector (a host class has no descriptor)
         (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
-          (when desc
-            (jrdesc-ptable-write!/locked desc
-              (append (map (lambda (m) (cons (known-pm-key proto m) #f)) gone) (map cons ids fns)))))
+          (when desc (jrdesc-ptable-write!/locked desc (map cons ids fns))))
         ;; a devirt clone captured the body of the impl this one replaces
-        (drop-clones!/locked type-tag proto (append gone (map car impls)))
+        (drop-clones!/locked type-tag proto (map car impls))
         (registry-changed!/locked)))
     ;; the protocol-methods map the passes read is built from this registry, so
     ;; the inference-registry cache has to rebuild.
     (chez-infer-registry-bump!)))
 (define (known-pm-key proto method) (hashtable-ref proto-method-keys (pm-key-name proto method) #f))
+;; The impls the type TYPE-TAG had for METHODS of PROTO are gone: what is derived from
+;; the registry forgets them.
+(define (forget-impls!/locked type-tag proto methods)
+  (when (pair? methods)
+    (tmi-drop! type-tag proto methods)
+    (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
+      (when desc
+        (jrdesc-ptable-write!/locked desc (map (lambda (m) (cons (known-pm-key proto m) #f)) methods))))
+    (drop-clones!/locked type-tag proto methods)))
 ;; Set the slots of DESC's dispatch vector SLOTS gives, (id . impl or #f), in a new
 ;; vector.
 (define (jrdesc-ptable-write!/locked desc slots)
@@ -1296,6 +1303,19 @@
                (let loop ((ms methods))
                  (if (null? ms) '() (cons (cons (car ms) (cadr ms)) (loop (cddr ms)))))
                #t #t)
+  jolt-nil)
+;; What (extend T P nil) does: T has no impls for P any more, and the next class in
+;; line answers. An empty map would leave T with none and hide that class's. What a
+;; type's own body gives stays.
+(define (drop-extension! type-name proto-name)
+  (let ((tag (extend-tag type-name)))
+    (jolt-with-mutex rec-tbl-mu
+      (let ((old (impl-table tag proto-name)))
+        (when (extend-impl-table? old)
+          (hashtable-delete! (hashtable-ref type-registry tag #f) proto-name)
+          (forget-impls!/locked tag proto-name (impl-table-methods old))
+          (registry-changed!/locked)))))
+  (chez-infer-registry-bump!)
   jolt-nil)
 ;; One method of an extend form, joined to the class's others: what extend-type
 ;; expands to in a seed minted before register-extension!, as stage0 may be.

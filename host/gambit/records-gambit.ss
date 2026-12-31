@@ -2622,7 +2622,7 @@
           fns)
         (when extend? (hashtable-set! pi extend-mark #t))
         (unless (eq? pi old) (hashtable-set! ti proto pi))
-        (tmi-drop! type-tag proto gone)
+        (forget-impls!/locked type-tag proto gone)
         (for-each
           (lambda (p f)
             (if (and own? (not (jolt-nil? (cdr p))))
@@ -2632,15 +2632,8 @@
           fns)
         (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
           (when desc
-            (jrdesc-ptable-write!/locked
-              desc
-              (append
-                (map (lambda (m) (cons (known-pm-key proto m) #f)) gone)
-                (map cons ids fns)))))
-        (drop-clones!/locked
-          type-tag
-          proto
-          (append gone (map car impls)))
+            (jrdesc-ptable-write!/locked desc (map cons ids fns))))
+        (drop-clones!/locked type-tag proto (map car impls))
         (registry-changed!/locked)))
     (chez-infer-registry-bump!)))
 
@@ -2649,6 +2642,17 @@
     proto-method-keys
     (pm-key-name proto method)
     #f))
+
+(define (forget-impls!/locked type-tag proto methods)
+  (when (pair? methods)
+    (tmi-drop! type-tag proto methods)
+    (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
+      (when desc
+        (jrdesc-ptable-write!/locked
+          desc
+          (map (lambda (m) (cons (known-pm-key proto m) #f))
+               methods))))
+    (drop-clones!/locked type-tag proto methods)))
 
 (define (jrdesc-ptable-write!/locked desc slots)
   (let* ((old (or (jrdesc-ptable desc) '#()))
@@ -3420,6 +3424,23 @@
           '()
           (cons (cons (car ms) (cadr ms)) (loop (cddr ms)))))
     #t #t)
+  jolt-nil)
+
+(define (drop-extension! type-name proto-name)
+  (let ((tag (extend-tag type-name)))
+    (jolt-with-mutex
+      rec-tbl-mu
+      (let ((old (impl-table tag proto-name)))
+        (when (extend-impl-table? old)
+          (hashtable-delete!
+            (hashtable-ref type-registry tag #f)
+            proto-name)
+          (forget-impls!/locked
+            tag
+            proto-name
+            (impl-table-methods old))
+          (registry-changed!/locked)))))
+  (chez-infer-registry-bump!)
   jolt-nil)
 
 (define (register-method type-name proto-name method-name
@@ -6799,6 +6820,8 @@
   "clojure.core"
   "register-extension!"
   register-extension!)
+
+(def-var! "clojure.core" "drop-extension!" drop-extension!)
 
 (def-var!
   "clojure.core"

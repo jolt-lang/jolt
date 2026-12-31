@@ -2690,6 +2690,7 @@
 (def-var! "clojure.core" "register-protocol-fn!" register-protocol-fn!)
 (def-var! "clojure.core" "register-method" register-method)
 (def-var! "clojure.core" "register-extension!" register-extension!)
+(def-var! "clojure.core" "drop-extension!" drop-extension!)
 (def-var! "clojure.core" "register-inline-method" register-inline-method)
 (def-var! "clojure.core" "register-inline-protocol!" register-inline-protocol!)
 (def-var! "jolt.host" "set-field!" jolt-set-field!)
