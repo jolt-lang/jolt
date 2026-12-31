@@ -2663,8 +2663,9 @@
 (register-method-sig! "java.io.Writer" "write" #f '("[C" "int" "int") #f)
 (register-method-sig! "java.io.Writer" "write" #f '("java.lang.String" "int" "int") #f)
 ;; StringWriter writes a nil String as "null" and refuses a nil char[]; the other
-;; writers refuse both, and have no such row
+;; writers refuse both, and have no such rows
 (register-overload-entry! "java.io.Writer" "write" '("[C") "write([C)")
 (register-overload-entry! "java.io.Writer" "write" '("[C" "int" "int") "write([C)")
+(register-overload-entry! "java.io.Writer" "write" '("java.lang.String" "int" "int") "write(String)")
 ;; the boot's registrations are done (register-method-sig!)
 (set! method-sigs-frozen? #t)

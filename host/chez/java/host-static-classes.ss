@@ -934,10 +934,13 @@
         (make-jhost "writer" st)))))
 (register-host-methods! "writer"
   (list (cons "write" (lambda (self x . rest) (sb-append*! self (writer-piece-range self x rest)) jolt-nil))
-        ;; a nil String is written as "null", a nil char[] refused
+        ;; a nil String is written as "null", whole or in part; a nil char[] is refused
         (cons "write([C)" (lambda (self x . rest)
                             (when (jolt-nil? x) (throw-null-array "cbuf"))
                             (sb-append*! self (writer-piece-range self x rest)) jolt-nil))
+        (cons "write(String)" (lambda (self s off len)
+                                (sb-append*! self (writer-piece-range self (if (jolt-nil? s) "null" s) (list off len)))
+                                jolt-nil))
         (cons "append" (lambda (self x . rest) (sb-append*! self (writer-append-text self x rest)) self))
         (cons "flush" (lambda (self) jolt-nil))
         (cons "close" (lambda (self) jolt-nil))
