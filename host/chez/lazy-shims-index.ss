@@ -228,10 +228,10 @@
      (supers))
     ("host/chez/java/references.ss"
      (deps)
-     (classes "Reference" "ReferenceQueue" "SoftReference" "WeakReference" "java.lang.ref.Reference" "java.lang.ref.ReferenceQueue" "java.lang.ref.SoftReference" "java.lang.ref.WeakReference")
+     (classes "PhantomReference" "Reference" "ReferenceQueue" "SoftReference" "WeakReference" "java.lang.ref.PhantomReference" "java.lang.ref.Reference" "java.lang.ref.ReferenceQueue" "java.lang.ref.SoftReference" "java.lang.ref.WeakReference")
      (statics)
      (methods)
-     (tags "ref-queue" "soft-ref" "weak-ref")
+     (tags "phantom-ref" "ref-queue" "soft-ref" "weak-ref")
      (vars)
      (supers))
     ("host/chez/java/scanner.ss"

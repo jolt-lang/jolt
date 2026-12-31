@@ -2342,6 +2342,16 @@
            :jvm ":cme"
            :jolt ":ok"}
    :note "jolt does not keep the JDK's capacity, which nothing else observes. The capacity calls that count a change without looking at it match: ArrayList.trimToSize, Vector.trimToSize, and Vector.ensureCapacity with a positive request. The fail-fast rows in the corpus pin them and the rest."}
+  ;; Chez has no reference softer than a weak one, and a collector that knew the
+  ;; memory left would still have to be told how much is enough.
+  {:category :restrictive
+   :behavior "a SoftReference, once nothing else holds its referent"
+   :jvm "keeps the referent until memory runs short"
+   :jolt "loses it at the next collection, as a WeakReference does"
+   :check {:expr "(let [r (java.lang.ref.SoftReference. (Object.))] (System/gc) (some? (.get r)))"
+           :jvm "true"
+           :jolt "false"}
+   :note "A cache of soft references still answers right and forgets sooner. One that has to keep its values holds them itself."}
   {:category :host-model
    :behavior "the order a WeakHashMap walks its keys"
    :jvm "its table's buckets, last to first, by the spread hashCode and the capacity it has grown to"

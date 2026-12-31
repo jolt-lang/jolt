@@ -1605,6 +1605,7 @@
 (jch-register-supers! "java.lang.ref.Reference" '())
 (jch-register-supers! "java.lang.ref.SoftReference" '("java.lang.ref.Reference"))
 (jch-register-supers! "java.lang.ref.WeakReference" '("java.lang.ref.Reference"))
+(jch-register-supers! "java.lang.ref.PhantomReference" '("java.lang.ref.Reference"))
 (jch-register-supers! "java.lang.ref.ReferenceQueue" '())
 (jch-register-supers! "java.lang.ref.Cleaner" '("java.lang.Object"))
 ;; String.CASE_INSENSITIVE_ORDER's own class: String's private nested comparator
@@ -2200,6 +2201,7 @@
     ;; one reported (class x) => :object.
     ("soft-ref" . "java.lang.ref.SoftReference")
     ("weak-ref" . "java.lang.ref.WeakReference")
+    ("phantom-ref" . "java.lang.ref.PhantomReference")
     ("ref-queue" . "java.lang.ref.ReferenceQueue")
     ("cleaner" . "java.lang.ref.Cleaner")
     ("cleanable" . "java.lang.ref.Cleaner$Cleanable")
