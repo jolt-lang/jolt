@@ -696,7 +696,7 @@
 ;; --- var-level API (clojure.test parity) -------------------------------------
 
 
-(defn test-var
+(defn ^:dynamic test-var
   "Run the test attached to var v via its :test metadata, with *testing-vars*
   bound like clojure.test. An exception escaping the test is reported as an
   :error through report."

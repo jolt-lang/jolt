@@ -218,6 +218,19 @@
           (or (jch-isa? "clojure.lang.Ref" tname)
               (and (member tname '("Ref" "ARef" "IRef" "IDeref" "IFn")) #t)))
         'pass)))
+;; instance? is a function on the JVM and a macro here, so that it can quote a
+;; class name, which leaves the expander in its var. Called through the var --
+;; (resolve 'instance?), #'instance? -- it takes a class and a value, as the
+;; function does. The expander takes &form and &env before those two, so a macro
+;; call with no arguments passes two as well: the first is then the form.
+(let ((expand (var-cell-root (jolt-var "clojure.core" "instance?"))))
+  (define instance-fn
+    (case-lambda
+      ((t x) (if (cseq? t)
+                 (jolt-arity-error-name (jolt-proc-arity-name instance-fn) 0)
+                 (jolt-instance-of t x)))
+      ((form env t x) (expand form env t x))))
+  (def-var! "clojure.core" "instance?" instance-fn))
 ;; compare orders refs by creation, and a ref is called as the fn it holds, read
 ;; as deref reads it (Ref.fn)
 (register-compare-arm! (lambda (a b) (and (jolt-ref? a) (jolt-ref? b))) jolt-ref-compare)

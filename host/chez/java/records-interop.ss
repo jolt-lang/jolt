@@ -536,8 +536,10 @@
                     "Cannot invoke \"java.lang.Class.isInstance(Object)\" because \"c\" is null"))
         (else (jolt-checkcast-fail t "java.lang.Class"))))
 (def-var! "jolt.host" "class-arg" jolt-class-arg)
-;; instance? taken as a value ((partial instance? C)): the same cast, then the test
-(def-var! "jolt.host" "instance-of" (lambda (t x) (instance-check (jolt-class-arg t) x)))
+;; instance? taken as a value ((partial instance? C)) or called through its var
+;; (post-prelude.ss): the same cast, then the test
+(define (jolt-instance-of t x) (instance-check (jolt-class-arg t) x))
+(def-var! "jolt.host" "instance-of" jolt-instance-of)
 
 ;; ---- argument casts: the two ClassCastException wordings ---------------------
 ;; A host method's parameter refuses an argument of another class in one of two
