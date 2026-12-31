@@ -284,11 +284,15 @@
 ;; Each answers #t when it loaded something, so the caller looks again.
 
 ;; A class name, resolved the way the registries resolve one (lookup-class): as
-;; given, then by its last dotted segment.
+;; given, then by its simple name where that is this class's.
 (define (lazy-shim-class-path name)
   (and (string? name)
        (or (hashtable-ref lazy-shim-class-tbl name #f)
-           (hashtable-ref lazy-shim-class-tbl (short-class-name name) #f))))
+           (let ((short (lazy-shim-short-name name)))
+             (and short (hashtable-ref lazy-shim-class-tbl short #f))))))
+(define (lazy-shim-short-name name)
+  (let ((short (short-class-name name)))
+    (and (not (string=? short name)) (short-name-stands-for? short name) short)))
 (define (lazy-shims-class! name)
   (and (not (lazy-shims-all-seen?))
        (let ((p (lazy-shim-class-path name)))
@@ -305,14 +309,15 @@
   (and (not (lazy-shims-all-seen?))
        (or (lazy-shims-class! class)
            (let ((p (or (hashtable-ref lazy-shim-static-tbl (string-append class "#" member) #f)
-                        (hashtable-ref lazy-shim-static-tbl
-                                       (string-append (short-class-name class) "#" member) #f))))
+                        (let ((short (lazy-shim-short-name class)))
+                          (and short
+                               (hashtable-ref lazy-shim-static-tbl (string-append short "#" member) #f))))))
              (and p (lazy-shim-load! p (string-append class "/" member)))))))
 
 ;; Every static that lazy files add to CLASS, for reflection, which lists them all.
 (define (lazy-shims-statics! class)
   (unless (lazy-shims-all-seen?)
-    (let ((names (list class (short-class-name class))))
+    (let ((names (list class (or (lazy-shim-short-name class) class))))
       (vector-for-each
         (lambda (path)
           (when (exists (lambda (cm) (member (car cm) names))

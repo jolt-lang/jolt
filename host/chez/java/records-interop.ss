@@ -78,16 +78,15 @@
       ;; interface; (instance? SomeProtocol record) is true when the record
       ;; implements it — core.match dispatches on instance? IPatternCompile).
       (type-implements-class? tag tname)))
-;; Does TNAME name the type tagged TAG itself?
+;; Does TNAME name the type tagged TAG itself? In full, or, for a bare name the
+;; namespace it was written in maps to no class, by the type's simple name.
 (define (tag-names-class? tag tname)
   (or (string=? tag tname)
-      ;; a simple name matches a qualified tag only at a `.` boundary:
-      ;; "a.b.IntervalFD" is an IntervalFD, but "a.b.MultiIntervalFD" is NOT
-      ;; (a raw string-suffix would wrongly match the latter).
       (let ((tl (string-length tag)) (nl (string-length tname)))
         (and (fx>? tl nl)
              (char=? (string-ref tag (fx- (fx- tl nl) 1)) #\.)
-             (string=? (substring tag (fx- tl nl) tl) tname)))))
+             (string=? (substring tag (fx- tl nl) tl) tname)
+             (not (dotted-name? tname))))))
 ;; instance?'s no for a value whose class was REDEFINED after it was built: the
 ;; old class is not the new one (records.ss jrdesc-rtag), whatever the class
 ;; graph -- whose row for the name is the new definition's -- or an arm keyed
@@ -184,7 +183,7 @@
     (if (not (eq? hit 'none))
         hit
         (let ((ans (or (and (memp (lambda (p) (proto-class-match? p tname)) protos) #t)
-                       (and (member (last-dot tname) '("IObj" "IMeta")) 'reify))))
+                       (and (member (jch-simple-name-for tname) '("IObj" "IMeta")) 'reify))))
           (jolt-with-mutex jch-cache-mutex
             (let ((t (or (hashtable-ref reify-class-memo protos #f)
                          (let ((t (make-weak-eq-hashtable)))
@@ -1145,7 +1144,7 @@
 ;; field in (.f x): one it inherits (Object.toString), and one it declares and does
 ;; not define, which is an AbstractMethodError to call.
 (define (class-field-read cls member)
-  (let* ((cls (or (hc-deftype-dotted-tag cls) cls)) ; my_ns.T, as the JVM spells it
+  (let* ((cls (or (deftype-tag-of-name cls) cls)) ; my_ns.T, as the JVM spells it
          (e (chez-field-read cls member)))
     (and e
          (or (char=? (string-ref member 0) #\-)
@@ -1160,7 +1159,7 @@
 (def-var! "jolt.host" "field-read-prim" field-read-prim)
 ;; Is MEMBER a field of CLS that set! refuses?
 (define (final-field? cls member)
-  (chez-final-field? (or (hc-deftype-dotted-tag cls) cls) member))
+  (chez-final-field? (or (deftype-tag-of-name cls) cls) member))
 (def-var! "jolt.host" "final-field?" final-field?)
 (def-var! "jolt.host" "declare-type-fields!"
   (lambda (tag kws tags muts methods)

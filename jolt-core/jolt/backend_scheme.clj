@@ -153,7 +153,7 @@
                 (when (= 1 (count ars))
                   (let [res (types/contagion-specialize-arity unit (first ars) type-name)]
                     (when (nth res 1)
-                      (let [tag (str ns "." type-name)]
+                      (let [tag (impls/impl-tag ns type-name)]
                         (swap! (:clone-impl-keys unit) conj (clone-site-key tag proto method))
                         ;; the clone's return is :double -> the devirt sites that
                         ;; resolve it type their return :double per-site (infer-call),
@@ -1184,8 +1184,8 @@
 ;; impl body has a :num field beside a proven :double operand. Re-specializes on the
 ;; emit (run-passes'd) IR — eligibility is deterministic, so it agrees with whatever
 ;; populated clone-sites. Returns "(define <sym> <fn>) (register-clone* ..)" or nil.
-;; register-clone* tags via the runtime current ns, exactly like register-inline-method,
-;; so the clone and impl land under the same tag the devirt site's :devirt-type names.
+;; register-clone* reads the type's name as the registration does, so the clone and
+;; impl land under the same tag the devirt site's :devirt-type names.
 (defn- emit-impl-clone [node]
   (when-some [u @jolt.op-registry/current-unit-box]
    (when-some [[type-name proto method fc] (register-impl-invoke node)]

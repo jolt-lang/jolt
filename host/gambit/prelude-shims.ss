@@ -1017,32 +1017,27 @@
           ((char=? (string-ref s i) #\.) (substring s (+ i 1) (string-length s)))
           (else (loop (- i 1))))))
 (define (register-class-statics! name members)
-  (let ((h (or (hashtable-ref class-statics-tbl name #f)
-               (hashtable-ref class-statics-tbl (short-class-name name) #f)
-               (make-hashtable string-hash string=?))))
+  (let* ((short (short-class-name name))
+         ;; the simple name's entry is the first class's of that name (short-class-owner!)
+         (shared? (or (string=? name short) (string=? (short-class-owner! name) name)))
+         (h (or (hashtable-ref class-statics-tbl name #f)
+                (and shared? (hashtable-ref class-statics-tbl short #f))
+                (make-hashtable string-hash string=?))))
     (hashtable-set! class-statics-tbl name h)
-    (unless (string=? name (short-class-name name))
-      (hashtable-set! class-statics-tbl (short-class-name name) h))
+    (when (and shared? (not (string=? name short)))
+      (hashtable-set! class-statics-tbl short h))
     (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members)))
 ;; The two are one procedure here. On Chez they differ only in whether the class
 ;; is also recorded as one the RUNTIME provides (host-static.ss), and the gambit
 ;; boot has no provider registry to ask — records-dispatch.ss's defrecord
 ;; `create` takes the merge, so the name has to exist.
 (define (class-statics-merge! name members) (register-class-statics! name members))
-;; A user type's own statics table, as host-static.ss keeps it on Chez: under
-;; its tag, never merged into what its simple name already holds.
-(define user-type-statics-tables (make-weak-eq-hashtable))
+;; A user type's own statics, as host-static.ss keeps them on Chez: under its tag
+;; alone.
 (define (user-type-statics-merge! tag members)
-  (let* ((short (short-class-name tag))
-         (h (or (hashtable-ref class-statics-tbl tag #f)
-                (let ((h (make-hashtable string-hash string=?)))
-                  (hashtable-set! user-type-statics-tables h #t)
-                  h)))
-         (sh (hashtable-ref class-statics-tbl short #f)))
+  (let ((h (or (hashtable-ref class-statics-tbl tag #f)
+               (make-hashtable string-hash string=?))))
     (hashtable-set! class-statics-tbl tag h)
-    (when (and (not (string=? short tag))
-               (or (not sh) (hashtable-ref user-type-statics-tables sh #f)))
-      (hashtable-set! class-statics-tbl short h))
     (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members)))
 ;; Chez gives a checked member wrapper the arities of the procedure it wraps
 ;; (make-arity-wrapper-procedure), so a reflective arity probe sees the JVM's.

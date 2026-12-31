@@ -3022,10 +3022,7 @@
                       ((eq? k od-kw-arglists)
                        (jolt-assoc1 acc k (od-quoted cctx (od-unquote-arglists v))))
                       ((eq? k od-kw-tag)
-                       (let* ((tn (cond ((symbol-t? v) (symbol-t-name v))
-                                        ((string? v) v)
-                                        (else #f)))
-                              (c (and tn (resolve-class-hint tn))))
+                       (let ((c (od-tag->fqn cctx v)))
                          (jolt-assoc1 acc k (if (string? c) (jolt-class-for c) (od-quoted cctx v)))))
                       ((ce-static-datum? v)
                        (jolt-assoc1 acc k v))
@@ -3250,13 +3247,15 @@
   (and (fx>? argc 0) (string? cls)
        (let ((c (resolve-class-hint cls)))
          (method-sig-registered? (if (string? c) c cls) m #t argc))))
-;; Resolve a class tag symbol/string to its canonical FQN string, or 'unknown.
-(define (od-tag->fqn tag)
-  (let* ((nm (cond ((string? tag) tag)
-                   ((symbol-t? tag) (and (jolt-nil? (hc-sym-ns tag)) (symbol-t-name tag)))
-                   (else #f)))
-         (c (and nm (resolve-class-hint nm))))
-    (if (string? c) c 'unknown)))
+;; Resolve a class tag symbol/string to its canonical FQN string, or 'unknown: the
+;; class the namespace maps it to, else the host's of that name, as
+;; jolt.analyzer.hints/tag-class does.
+(define (od-tag->fqn cctx tag)
+  (let ((nm (cond ((string? tag) tag)
+                  ((symbol-t? tag) (and (jolt-nil? (hc-sym-ns tag)) (symbol-t-name tag)))
+                  (else #f))))
+    (or (and nm (or (ns-class-name (od-cctx-ns cctx) nm) (resolve-class-hint nm)))
+        'unknown)))
 ;; The receiver's known class FQN string, 'unknown when the compiler might know
 ;; its class from a complex expression, or #f when the receiver is untyped Object.
 (define (od-receiver-class cctx env target)
@@ -3271,8 +3270,8 @@
                           (and (pmap? m)
                                (let ((vt (jolt-get m od-kw-tag jolt-nil)))
                                  (and (not (jolt-nil? vt)) vt)))))))))
-       (and t (od-tag->fqn t))))
-    ((od-ctor-class-form target) => od-tag->fqn)
+       (and t (od-tag->fqn cctx t))))
+    ((od-ctor-class-form target) => (lambda (c) (od-tag->fqn cctx c)))
     (else 'unknown)))
 ;; True when FORM is guaranteed to have JVM static type Object or String (never
 ;; nil, primitive, array, or a narrowed tag), so StringBuilder.append(Object/String)
@@ -3447,7 +3446,7 @@
   (let ((own (hc-deftype-ctor-class actx sns)))
     (cond
       ((string? own) own)
-      ((hc-host-class-name? sns) sns)
+      ((hc-host-class-name? actx sns) sns)
       (else
        (let ((target (hc-namespace-for actx sns)))
          (cond
@@ -3486,13 +3485,7 @@
        (let ((nm (symbol-t-name target)))
          (cond
            ((let ((own (hc-deftype-ctor-class actx nm))) (and (string? own) own)))
-           ((hc-host-class-name? nm) nm)
-           ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
-                 (host-class-has-statics? nm))
-            nm)
-           ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
-                 (chez-deftype-simple->tag nm))
-            => (lambda (dtag) dtag))
+           ((hc-host-class-name? actx nm) nm)
            (else #f)))))
 
 (define (od-compile-dot items cctx env next-slot max-box)
@@ -3850,7 +3843,7 @@
       ;; Only the compiler knows a host member's actual return type.
       ((eq? kind 'boolean)
        (or (and bare? (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\.))
-           (and (not bare?) (hc-host-class-name? ns))
+           (and (not bare?) (hc-host-class-name? actx ns))
            (member nm '("boolean" "nil?" "zero?" "pos?" "neg?" "NaN?" "infinite?" "reduced?"
                         "instance?" "instance-check" "identical?" "=" "==" "<" "<=" ">" ">="))
            (and (string=? nm "if") (fx=? (length args) 3)

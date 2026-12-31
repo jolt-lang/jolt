@@ -251,7 +251,7 @@
                        (else #f)))
             (jch-isa? tag "java.lang.CharSequence")
             record?
-            (and (not record?) (tag-declares-coll-iface? rtag))
+            (and (not record?) (tag-declares-iface? rtag jrec-coll-ifaces))
             #f                          ; slot 5: free
             ;; slot 6: a bare deftype's DECLARED ILookup, as (3-arity . 2-arity);
             ;; either half may be #f. The JVM gives a bare deftype no key lookup
@@ -526,19 +526,25 @@
 ;; for it, like the JVM — it must not fall back to the bare-deftype
 ;; fields-as-map behavior (fireworks renders such types by catching this).
 ;; Records are exempt: defrecord generates the full map implementation.
-(define jrec-coll-iface-names
-  '("IPersistentCollection" "IPersistentMap" "IPersistentVector" "IPersistentSet"
-    "IPersistentStack" "IPersistentList" "ISeq" "Seqable" "Indexed" "Counted"
-    "Associative" "ILookup" "Reversible" "Sorted"))
-;; Keyed by TAG so jrdesc-derive-ifc can compute it once per type; the walk builds
-;; a key list, which is why answering it per call was worth caching.
-(define (tag-declares-coll-iface? tag)
+;;
+;; The roots of those interfaces: every other one extends one of them.
+(define jrec-coll-ifaces
+  '("clojure.lang.Seqable" "clojure.lang.Counted" "clojure.lang.ILookup"
+    "clojure.lang.Reversible" "clojure.lang.Sorted"))
+;; Does the type tagged TAG declare one of IFACES, or an interface that extends one?
+;; An interface filed by extend-type counts as declared. Keyed by TAG so
+;; jrdesc-derive-ifc can compute it once per type; the walk builds a key list,
+;; which is why answering it per call was worth caching.
+(define (tag-declares-iface? tag ifaces)
   (let ((ti (hashtable-ref type-registry tag #f)))
     (and ti
-         (let loop ((ps (vector->list (jolt-with-mutex rec-tbl-mu (hashtable-keys ti)))))
-           (cond ((null? ps) #f)
-                 ((member (jch-last-segment (car ps)) jrec-coll-iface-names) #t)
-                 (else (loop (cdr ps))))))))
+         (let ((ks (jolt-with-mutex rec-tbl-mu (hashtable-keys ti))))
+           (let loop ((i (fx- (vector-length ks) 1)))
+             (and (fx>=? i 0)
+                  (or (let ((k (vector-ref ks i)))
+                        (and (not (proto-key-qualified? k))
+                             (exists (lambda (w) (jch-isa? k w)) ifaces)))
+                      (loop (fx- i 1)))))))))
 (define (jrec-declares-coll-iface? x)
   (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 4)))
 ;; iface-method: the single deftype/reify interface-method lookup. Returns the

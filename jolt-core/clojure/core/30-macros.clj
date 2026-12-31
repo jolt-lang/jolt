@@ -94,11 +94,11 @@
 ;; named alike in different namespaces are distinct interfaces on the JVM, so
 ;; their impls must not share a dispatch table. protocol-key-of resolves the
 ;; symbol through :refer and :as and answers the key the protocol was defined
-;; with; a symbol naming no protocol — a host class or interface (Object,
-;; java.util.Map, an :import-ed clojure.lang.ILookup) — keeps its bare name,
-;; which is how the tags a value reports are spelled.
+;; with. A symbol naming no protocol is a class, and class-tag-of answers the full
+;; name of the one this namespace maps it to (Object keeps its own), which is how
+;; a value reports its class and interfaces.
 (defn- protocol-key [sym]
-  (or (jolt.host/protocol-key-of sym) (name sym)))
+  (or (jolt.host/protocol-key-of sym) (jolt.host/class-tag-of sym)))
 
 ;; deftype, defrecord, reify and extend-type/extend-protocol dispatch on names,
 ;; not on a generated interface, so a head that names nothing at all used to
@@ -116,8 +116,7 @@
 ;;   - ns/name whose namespace half is an undotted name that is no alias or
 ;;     loaded namespace: "No such namespace". A DOTTED namespace that is not
 ;;     loaded is let through: the JVM loads some at startup that jolt loads on
-;;     demand, and such a head keeps its bare name, the host interface's tag,
-;;     as before. One that is loaded, lacking the var: "No such var". Unlike a
+;;     demand. One that is loaded, lacking the var: "No such var". Unlike a
 ;;     qualified reference in code, which the analyzer may leave late-bound, a
 ;;     head is read HERE: the key its methods are filed under is fixed as the
 ;;     form expands, so a var that does not exist yet could never be the one
@@ -147,8 +146,7 @@
           (fail :analyze/no-such-var (str "No such var: " sym)
                 {:jolt.error/namespace (str (ns-name target))}))))))
 
-;; A head that DOES resolve must resolve to a protocol, a class or a
-;; definterface (whose var definterface marks :jolt/interface). A var holding
+;; A head that DOES resolve must resolve to a protocol or a class. A var holding
 ;; anything else is refused (:analyze/invalid-impl-head): in a protocol slot,
 ;; "<value> is not a protocol", as the JVM's extend says (its deftype and reify
 ;; die on a NullPointerException instead); for extend-type's type,
@@ -163,7 +161,7 @@
 (defn- check-var-impl-head [sym r slot fail]
   (let [bound (bound? r)]
     (cond
-      (or (:jolt/interface (meta r)) (and bound (jolt.host/class-object? @r))) nil
+      (and bound (jolt.host/class-object? @r)) nil
       (and (= slot :extend) (not bound)) r
       :else (fail :analyze/invalid-impl-head
                   (cond (= slot :class) (str "Unable to resolve classname: " sym)
@@ -245,6 +243,10 @@
                        (and (var? v) (clojure.core/bound? v)) (clojure.core/var-get v)
                        :else v)]
         (cond
+          ;; an interface, imported or a definterface, has no type behind it that a
+          ;; later definition replaces: its name is the class, and the site reads no
+          ;; var for it
+          (and (class? v) (.isInterface v)) `(instance-check (quote ~(symbol (.getName v))) ~x)
           (jolt.host/class-object? held) `(instance-check ~t ~x)
           ;; a plain value names no class: it is what is cast
           (some #(% held) [nil? string? number? keyword?])
@@ -1135,10 +1137,7 @@
       step)))
 
 ;; True when atype's methods were registered for this protocol (via extend /
-;; extend-type). Tags are canonical host names or ns-qualified record names, so a
-;; name matches its tag when either is a dotted suffix of the other — a bare
-;; record name matches its "ns.Name" tag, and a query for a qualified host class
-;; (java.util.Map) matches the canonical short tag (Map) extend registered it as.
+;; extend-type), or its class implements the protocol's interface.
 (defn extends? [protocol atype]
   (cond
     ;; not a protocol: no type extends it, but a class is asked of its interface
@@ -1152,20 +1151,12 @@
     (jolt.host/retired-class? atype)
     (boolean (some (fn [t] (identical? t atype)) (extenders protocol)))
     :else
-    (let [want (if (nil? atype) "nil" (cond (jolt.host/class-object? atype) (.getName atype)
-                                             (symbol? atype) (name atype)
-                                             :else (jolt.host/cast-throw atype "java.lang.Class")))
-          suffix? (fn [long short]
-                    (let [d (str "." short)]
-                      (and (> (count long) (count d))
-                           (= (subs long (- (count long) (count d))) d))))
-          pn-str (some-> protocol :name name)]
-      (boolean (or (some (fn [t]
-                           (when-not (jolt.host/class-object? t)
-                             (let [tn (name t)]
-                               (or (= tn want) (suffix? tn want) (suffix? want tn)))))
-                         (extenders protocol))
-                   (and pn-str (jolt.host/type-satisfies? want pn-str)))))))
+    (boolean (jolt.host/type-satisfies?
+              (cond (nil? atype) "nil"
+                    (jolt.host/class-object? atype) (.getName atype)
+                    (symbol? atype) (name atype)
+                    :else (jolt.host/cast-throw atype "java.lang.Class"))
+              (name (:name protocol))))))
 
 ;; The canonical name for a protocol-extension type: a symbol/keyword via name, a
 ;; string as-is, nil as "nil" (extends on nil values), and a Class VALUE — e.g.
@@ -1202,13 +1193,14 @@
   ;; `body` is one or more protocols, each followed by its method specs:
   ;; (extend-type T P1 (m1 [_] ..) P2 (m2 [_] ..)) — a bare symbol switches the
   ;; current protocol (like reify), so multiple protocols extend in one form.
-  ;; tsym may be a symbol/nil (name resolved at compile time) or a computed class
-  ;; expression like (Class/forName "[B") — bind its runtime name once. A type
-  ;; symbol naming nothing is refused as a protocol head is (check-impl-head).
+  ;; tsym may be a symbol/nil (its class resolved at compile time, so the form
+  ;; means it wherever it runs) or a computed class expression like
+  ;; (Class/forName "[B") — bind its runtime name once. A type symbol naming
+  ;; nothing is refused as a protocol head is (check-impl-head).
   (check-impl-head tsym :class)
   (let [literal? (or (nil? tsym) (symbol? tsym))
         tn (gensym "tname")
-        tref (if literal? (if (nil? tsym) "nil" (name tsym)) tn)
+        tref (if literal? (if (nil? tsym) "nil" (jolt.host/class-tag-of tsym)) tn)
         emit (fn []
                (loop [items (seq body) proto nil forms []]
                  (if (empty? items)
@@ -1260,14 +1252,6 @@
 ;; reify wants one (name [params*] body*) per arity and groups same-named specs
 ;; into a multi-arity fn, so both shapes flatten to the same list here. `this` is
 ;; implicit in a proxy body and explicit in a reify one, hence the cons.
-;; A proxy's supers are classes, named as the namespace names them: a simple
-;; name it imported is that import's class, which is what the class graph knows
-;; it by (java.util.AbstractList, not AbstractList), so what the class inherits
-;; is found. A protocol keeps its key; a name nothing resolves stays as written.
-(defn- proxy-super-key [sym]
-  (or (jolt.host/protocol-key-of sym)
-      (let [c (when (and (symbol? sym) (nil? (namespace sym))) (resolve sym))]
-        (if (class? c) (.getName c) (name sym)))))
 (defn- proxy-arity-specs [m]
   (let [nm (first m)
         arities (if (vector? (second m)) [(rest m)] (rest m))]
@@ -1275,7 +1259,8 @@
 
 (defmacro proxy [supers ctor-args & methods]
   (if (and (vector? supers) (= 1 (count supers))
-           (let [s (name (first supers))] (or (= s "ThreadLocal") (= s "InheritableThreadLocal"))))
+           (contains? #{"java.lang.ThreadLocal" "java.lang.InheritableThreadLocal"}
+                      (protocol-key (first supers))))
     ;; WHICH of the two is load-bearing: they differ only in what a forked thread
     ;; sees, and that is the entire difference between the classes. Lowering both
     ;; to one object made whichever storage was chosen wrong for the other.
@@ -1294,7 +1279,7 @@
                         {:class (name (first supers))
                          :unsupported (mapv (fn [m] (name (first m))) extra)})))
       `(jolt.host/make-thread-local (fn [] ~@(when init (nnext init)))
-                                    ~(= (name (first supers)) "InheritableThreadLocal")))
+                                    ~(= (protocol-key (first supers)) "java.lang.InheritableThreadLocal")))
     ;; group the flattened specs by method name, so several arities of one method
     ;; become one multi-arity fn — the same shape reify builds. Several arities
     ;; go in ONE spec, (m ([a] ...) ([a b] ...)); a name given two specs is
@@ -1314,16 +1299,18 @@
            ~(str *ns*)
            ~(reduce (fn [m k] (assoc m k `(fn ~@(get clauses k)))) {} order)
            [~@ctor-args]
-           ~(vec (map proxy-super-key supers)))
+           ~(vec (map protocol-key supers)))
         (let [spec (first specs)
               k (keyword (name (first spec)))]
           (recur (rest specs)
                  (assoc clauses k (conj (get clauses k []) `(~(nth spec 1) ~@(drop 2 spec))))
                  (if (contains? clauses k) order (conj order k))))))))
-;; definterface is JVM-only; bind the name to a marker and return the name (not a
-;; var), matching the JVM where definterface yields the interface Class.
-(defmacro definterface [name-sym & body]
-  `(do (def ~(vary-meta name-sym assoc :jolt/interface true) {}) (quote ~name-sym)))
+;; The interface is a class of this namespace, mapped by its name and answered, with
+;; no type behind it: what is kept of its methods is their names and argument
+;; counts, for the AbstractMethodError of a type that leaves one out.
+(defmacro definterface [name-sym & sigs]
+  `(make-interface-class (quote ~(strip-with-meta-form name-sym))
+                         ~(mapv (fn [sig] [(name (strip-with-meta-form (first sig))) (count (second sig))]) sigs)))
 
 ;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
 ;; String methods: the macro runs on every host.

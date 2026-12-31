@@ -64,7 +64,7 @@
           ((and (char=? (string-ref cn i) #\$)
                 (let ((outer (substring cn 0 i)))
                   (or (hsc-java-nested? cn)
-                      (if (memv #\. (string->list outer)) (jch-known-exact? outer) (jch-known? outer)))))
+                      (if (dotted-name? outer) (jch-known-exact? outer) (jch-known? outer)))))
            i)
           (else (loop (fx- i 1))))))
 ;; Class.getSimpleName drops the package and, for a nested class, the enclosing
@@ -519,8 +519,7 @@
 
 ;; JVM class assignability for isa? (20-coll): true when child and parent are both
 ;; class values and parent is child, java.lang.Object (every class's root), or a
-;; modeled ancestor of child. A last-segment match counts only when one side is a
-;; simple name, as in jch-isa?: java.lang.Process is not babashka.process.Process.
+;; modeled ancestor of child.
 ;; nil for non-class args, so isa? falls through to its hierarchy/vector logic.
 (define array-super-names
   '("java.io.Serializable" "Serializable" "java.lang.Cloneable" "Cloneable"
@@ -538,17 +537,7 @@
         ;; an array class against the three supers every array has, with no
         ;; walk (class-hierarchy.ss jch-array-supers)
         ((and cc pp (jch-array-class-name? cc) (member pp array-super-names)) #t)
-        ((and cc pp)
-          (let ((pseg (hsc-last-segment pp))
-                (pdot? (memv #\. (string->list pp))))
-            (if (let loop ((names (cons cc (jch-closure cc))))
-                  (cond ((string=? pp "java.lang.Object") #t)
-                        ((null? names) #f)
-                        ((or (string=? pp (car names))
-                             (and (not (and pdot? (memv #\. (string->list (car names)))))
-                                  (string=? pseg (hsc-last-segment (car names))))) #t)
-                        (else (loop (cdr names)))))
-                #t jolt-nil)))
+        ((and cc pp (jch-isa? cc pp)) #t)
         (else jolt-nil)))))
 
 ;; is NAME a class the host models (registered in the class graph, or a fn class)?

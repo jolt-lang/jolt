@@ -701,14 +701,27 @@
            (substring s (+ i 1) (string-length s)))
           (else (loop (- i 1))))))
 
+;; The ctor-key "ns/->Name" of the type whose tag is "ns.Name", or #f for a name
+;; with no namespace.
+(define (chez-ctor-key-of-tag tag)
+  (let* ((simple (chez-shape-simple-name tag))
+         (i (fx- (string-length tag) (string-length simple) 1)))
+    (and (fx>? i 0) (string-append (substring tag 0 i) "/->" simple))))
+;; The ctor-key of the record type NAME names in namespace NS, as a hint or a
+;; field's tag spells it, or #f: a name in full is that type's, a simple one the
+;; type NS maps it to, by its own deftype or an import. A name NS does not map
+;; names no type, whichever other namespace has one of that name. A type whose
+;; deftype has been expanded and has not run has its shape and no class yet.
+(define (chez-find-ctor-key name ns)
+  (define (known k) (and k (hashtable-ref chez-record-shapes-tbl k #f) k))
+  (or (known (chez-ctor-key-of-tag
+               (or (deftype-tag-of-name name) (ns-class-name ns name) name)))
+      (known (string-append ns "/->" name))))
+
 ;; resolve a field's declared type tag to what jolt.passes.types wants: "num"
-;; passes through; a record name (simple "Vec3" or qualified "ns.Vec3") resolves
-;; to its ctor-key (so the field reads back as that record); anything else -> nil.
-;; Resolution order: the tag as written (a qualified "ns.Vec3" hits its exact
-;; entry), then the owner namespace's record of that simple name (two namespaces
-;; can each define a Node — a simple ^Node means the local one), then any record
-;; with that simple name (imported/cross-ns).
-(define (chez-resolve-field-tag tag by-name owner-ns)
+;; passes through; a record's name resolves to its ctor-key in the namespace that
+;; declares the field (so the field reads back as that record); anything else -> nil.
+(define (chez-resolve-field-tag tag owner-ns)
   (cond ((or (not tag) (jolt-nil-t? tag)) jolt-nil)
         ((string=? tag "num") "num")
         ((string=? tag "double") "double")   ; a ^double field reads back as a flonum
@@ -723,12 +736,7 @@
         ((string=? tag "long") "long")
         ((or (string=? tag "String") (string=? tag "java.lang.String")) "str")
         ((or (string=? tag "Keyword") (string=? tag "clojure.lang.Keyword")) "kw")
-        (else (let* ((simple (chez-shape-simple-name tag))
-                     (qualified? (not (string=? simple tag)))
-                     (ck (or (and qualified? (hashtable-ref by-name tag #f))
-                             (hashtable-ref by-name (string-append owner-ns "." simple) #f)
-                             (hashtable-ref by-name simple #f))))
-                (if ck ck jolt-nil)))))
+        (else (or (chez-find-ctor-key tag owner-ns) jolt-nil))))
 
 ;; namespace part of a ctor-key "ns/->Name" (up to the /).
 (define (chez-ctor-key-ns k)
@@ -747,27 +755,17 @@
 ;; and the let-struct elimination skip it (jolt.passes.inline). Built fresh; chez-record-shapes-map
 ;; below serves it from the generation cache.
 (define (chez-record-shapes-map-build)
-  (let ((by-name (make-hashtable string-hash string=?))
-        (kw-fields (keyword #f "fields")) (kw-tags (keyword #f "tags")) (kw-type (keyword #f "type"))
+  (let ((kw-fields (keyword #f "fields")) (kw-tags (keyword #f "tags")) (kw-type (keyword #f "type"))
         (kw-record (keyword #f "record"))
         (out (jolt-hash-map)))
-    ;; index the full type tag "ns.Name" AND the simple record name -> ctor-key
-    ;; for nested-field-tag resolution (qualified entries are unambiguous; the
-    ;; simple entry is the cross-ns fallback and may be overwritten on collision).
     (let-values (((ks vs) (jolt-with-mutex rec-tbl-mu
                             (let-values (((a b) (hashtable-entries chez-record-shapes-tbl)))
                               (values a b)))))
       (vector-for-each
         (lambda (k v)
-          (let ((type-tag (vector-ref v 2)))
-            (hashtable-set! by-name type-tag k)
-            (hashtable-set! by-name (chez-shape-simple-name type-tag) k)))
-        ks vs)
-      (vector-for-each
-        (lambda (k v)
           (let* ((fields (vector-ref v 0)) (tags (vector-ref v 1)) (type-tag (vector-ref v 2))
                  (owner-ns (chez-ctor-key-ns k))
-                 (rtags (map (lambda (t) (chez-resolve-field-tag t by-name owner-ns)) tags)))
+                 (rtags (map (lambda (t) (chez-resolve-field-tag t owner-ns)) tags)))
             (set! out (jolt-assoc out k
                                   (let ((m (jolt-hash-map kw-fields (apply jolt-vector fields)
                                                           kw-tags   (apply jolt-vector rtags)
@@ -777,21 +775,6 @@
                                         m))))))
         ks vs))
     out))
-
-;; resolve a record TYPE name (a ^Type param hint's tag) to the ctor-key
-;; "ns/->Name" the inference seeds with. Prefer the ctor in `ns` (the compile ns);
-;; else any registered record with that simple name (cross-ns / imported). #f if
-;; the name isn't a record type (so a ^double/^String hint resolves to nil).
-(define (chez-find-ctor-key name ns)
-  (let* ((simple (chez-shape-simple-name name))
-         (target (string-append "->" simple))
-         (preferred (string-append ns "/->" simple)))
-    (if (hashtable-ref chez-record-shapes-tbl preferred #f)
-        preferred
-        (let loop ((ks (vector->list (jolt-with-mutex rec-tbl-mu (hashtable-keys chez-record-shapes-tbl)))))
-          (cond ((null? ks) #f)
-                ((string=? (chez-shape-simple-name (car ks)) target) (car ks))
-                (else (loop (cdr ks))))))))
 
 ;; materialize chez-protocol-methods-tbl into "ns/method" -> [proto method].
 ;; Built fresh; chez-protocol-methods-map below serves it from the generation cache.

@@ -227,6 +227,8 @@
 (defn tag-class [ctx tag]
   (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
                  (string? tag) tag
+                 ;; a var's :tag, which def evaluates
+                 (class? tag) (.getName tag)
                  :else nil)]
     (when nm
       (let [r (resolve-global ctx (symbol nm))]
