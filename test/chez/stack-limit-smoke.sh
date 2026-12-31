@@ -52,6 +52,11 @@ expect "a caught OutOfMemoryError" '^oom ok$' oom JOLT_MAX_HEAP=256m JOLT_STACK_
 #     only where the runtime is not in the middle of something.
 T=test/limits_safe_point_test.clj
 expect "limits found at an unsafe point" '^limits ok$' all JOLT_GC_TRIP_BYTES=1m JOLT_MAX_HEAP=256m
+
+# 1f. The runtime's own threads hold both Errors off around the program's code, and lose
+#     no task to one.
+T=test/worker_threads_test.clj
+expect "limits found on the runtime's own threads" '^workers ok$' all JOLT_GC_TRIP_BYTES=1m
 T=test/stack_limit_test.clj
 
 # 2. Legitimate depth under the default.

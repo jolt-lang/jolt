@@ -946,14 +946,19 @@
 ;;     lets go of what was just taken, or that lowers the count again;
 ;;   - in the scheduler between two fibers, where no program's handler is there to
 ;;     catch it and every fiber of the carrier needs the thread;
-;;   - after a fiber committed to a park and before its switch.
+;;   - after a fiber committed to a park and before its switch;
+;;   - at a new thread's first check, which comes before its first instruction and so
+;;     before the fork seam can raise the count (lazy-bridge.ss). Its stack is most of what
+;;     a thread allocates, so that is where a full heap is often found.
 ;; There whoever asks must wait and ask again, through its slot of the tick scheduler,
 ;; as the preempt handler does. In a foreign callback the answer is yes: a program's
 ;; own code runs there, for as long as a GUI's main loop does.
 (define (jolt-may-throw-here?)
   (and (fx=? 0 (jolt-locks-here))
        (not (jolt-park-committed?))
-       (not (jolt-between-fibers?))))
+       (not (jolt-between-fibers?))
+       (jolt-thread-begun?)))
+(define jolt-thread-begun? (guard (e (#t (lambda () #t))) sa-thread-adopted?))
 (define (jolt-between-fibers?) (and (not (jolt-current-fiber)) (jolt-on-carrier?)))
 ;; Is this a fiber that has committed to a park, or was woken since, and has not made
 ;; the switch ('parked and 'ready below)? A raise or an escape there would leave it

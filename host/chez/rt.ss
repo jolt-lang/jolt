@@ -4360,6 +4360,69 @@
      (begin (jolt-guard-enter! k)
             (let ((v body)) (jolt-guard-leave!) v)))))
 
+;; --- the runtime's own work around the program's code ---------------------------
+;; An error the runtime raises itself, for the stack or the heap, is thrown at any event
+;; check that finds the lock count at 0 (fibers.ss jolt-may-throw-here?). A worker that
+;; has taken a task and not settled it is no place for one: the task is gone from its
+;; queue, and whoever waits for its result waits for ever. No lock says so there, so such
+;; a stretch is a hold (locks.ss jolt-hold-enter!), and the error waits for the program's
+;; code, where it is the task's to answer for. A thread that runs the runtime's own code
+;; is one from end to end (lazy-bridge.ss fork-runtime-thread).
+;;
+;; The program's code itself never runs in a hold: a recursion in it would have no limit.
+;; It is called through jolt-call-program, jolt-run-program or jolt-pass-program.
+;;
+;; (jolt-held e ...): E ... in a hold, the value of the last (one value). The count goes
+;; back to what it was before a raise goes on. A park leaves a hold as it leaves a lock:
+;; not at all, so what may park is the program's code, and called as that.
+(define-syntax jolt-held
+  (syntax-rules ()
+    ((_ e ...) (jolt-hold-around (lambda () e ...)))))
+;; What E answers, a pair; or (#f . condition) if it raised.
+(define-syntax jolt-answer
+  (syntax-rules ()
+    ((_ e) (let ((r (call/1cc (lambda (k) (jolt-guard-body k e)))))
+             (if (jolt-caught? r) (cons #f (jolt-caught-val r)) r)))))
+(define (jolt-answer->value r)
+  (if (car r) (cdr r) (raise (cdr r))))
+(define (jolt-hold-around thunk)
+  (let ((lv (jolt-locks-held)))
+    (cond ((jolt-count-held? lv) (thunk))
+          (else
+           (jolt-hold-enter!)
+           (let ((r (jolt-answer (cons #t (thunk)))))
+             (set-virtual-register! 7 lv)
+             (jolt-answer->value r))))))
+;; The program's E with every hold let go, and nothing to catch what it raises: for a task
+;; that is run many times over. The raise leaves the count let go, so what catches it is
+;; jolt-answer-held, which puts it back.
+(define-syntax jolt-pass-program
+  (syntax-rules ()
+    ((_ e)
+     (let ((lv (jolt-locks-held)))
+       (if (jolt-count-held? lv)
+           (begin
+             (set-virtual-register! 7 (jolt-count-unheld lv))
+             (let ((v e)) (set-virtual-register! 7 lv) v))
+           e)))))
+;; The answer of an E that may pass the program's code. There are two guards, the outer for
+;; an error the runtime raises on the way out of that code, where the inner has done its
+;; work and the count is not back yet.
+(define-syntax jolt-answer-held
+  (syntax-rules ()
+    ((_ e)
+     (let* ((lv (jolt-locks-held)) (r (jolt-answer (jolt-answer e))))
+       (set-virtual-register! 7 lv)
+       r))))
+;; Call the program's THUNK with every hold let go: (#t . value), or (#f . condition) if
+;; it raised, held again either way.
+(define (jolt-call-program thunk)
+  (if (jolt-count-held? (jolt-locks-held))
+      (jolt-answer-held (cons #t (jolt-pass-program (thunk))))
+      (jolt-answer (cons #t (thunk)))))
+;; The same for a caller that is to raise what THUNK raised.
+(define (jolt-run-program thunk) (jolt-answer->value (jolt-call-program thunk)))
+
 ;; A jolt finally, on Chez (#1713): (jolt-wind-inline IN BODY AFTER) is
 ;; (dynamic-wind IN (lambda () BODY) AFTER) with BODY run in place instead of as
 ;; a thunk, for the reason jolt-guard gives -- the thunk is a closure over every

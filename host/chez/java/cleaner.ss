@@ -35,7 +35,7 @@
       (let ((cell (cleaner-guardian)))
         (when cell
           ;; An action that raises must not kill the shared daemon.
-          (guard (e (#t jolt-nil)) (cleaner-run-once! cell))
+          (jolt-call-program (lambda () (cleaner-run-once! cell)))
           (set-box! (current-interrupt-box) #f)
           (drain))))
     (loop)))
@@ -48,7 +48,7 @@
         ;; wakeup and drains an empty guardian, running no jolt code, so creating
         ;; a Cleaner does not by itself put the process on the multi-threaded
         ;; paths (lazy-bridge.ss fork-thread-dormant). cleaner-register marks it.
-        (fork-thread-dormant (lambda () (cleaner-worker! wait)))
+        (fork-runtime-thread-dormant (lambda () (cleaner-worker! wait)))
         (sa-gc-add-cleanup-wakeup! wake)
         (set! cleaner-started? #t))))
   (make-jhost "cleaner" #f))
