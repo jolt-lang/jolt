@@ -3820,38 +3820,55 @@
 (define (b64-self-width self) (b64-state-ref self 2 0))
 (define (b64-self-sep self) (b64-state-ref self 3 ""))
 (define (b64-self-mime? self) (b64-state-ref self 2 #f))
-(define (->bytevector x)
-  (cond ((bytevector? x) x)
-        ((jolt-nil? x) (throw-null-array "src"))
-        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (na-bytearray->bv x))
-        ((string? x) (string->utf8 x))
-        (else (string->utf8 (jolt-str-piece x)))))
-(define (b64-encode x alphabet pad?)
-  (let* ((bs (->bytevector x)) (n (bytevector-length bs)) (out '()))
-    (let loop ((i 0))
-      (if (>= i n) (list->string (filter char? (reverse out)))
-          (let* ((b0 (bytevector-u8-ref bs i))
-                 (b1 (if (< (+ i 1) n) (bytevector-u8-ref bs (+ i 1)) #f))
-                 (b2 (if (< (+ i 2) n) (bytevector-u8-ref bs (+ i 2)) #f)))
-            (set! out (cons (string-ref alphabet (bitwise-arithmetic-shift-right b0 2)) out))
-            (set! out (cons (string-ref alphabet (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and b0 3) 4)
-                                                                  (bitwise-arithmetic-shift-right (or b1 0) 4))) out))
-            (set! out (cons (if b1 (string-ref alphabet (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and b1 15) 2)
-                                                                         (bitwise-arithmetic-shift-right (or b2 0) 6))) (and pad? #\=)) out))
-            (set! out (cons (if b2 (string-ref alphabet (bitwise-and b2 63)) (and pad? #\=)) out))
-            (loop (+ i 3)))))))
-;; Break encoded output into lines of `width` characters joined by `sep`, with no
-;; separator after the last one — the JDK's MIME shape. A width of 0 (every
-;; non-MIME encoder, and getMimeEncoder with a non-positive length) wraps nothing.
-(define (b64-wrap-lines s width sep)
-  (let ((len (string-length s)))
-    (if (or (<= width 0) (= 0 (string-length sep)) (<= len width))
-        s
-        (let loop ((i 0) (out '()))
-          (if (>= i len)
-              (strings-append (reverse out))
-              (let ((j (min len (+ i width))))
-                (loop j (cons (substring s i j) (if (null? out) out (cons sep out))))))))))
+(define (b64-byte-array? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
+;; The bytes of a byte[] argument: null is a NullPointerException naming the
+;; parameter, and anything but a byte[] a ClassCastException.
+(define (b64-bytes x name)
+  (cond ((b64-byte-array? x) (na-bytearray->bv x))
+        ((jolt-nil? x) (throw-null-array name))
+        (else (jolt-checkcast-fail x "[B"))))
+;; The bytes of SRC as base64 text, itself in bytes. Three bytes give four
+;; characters; a tail of one or two gives two or three, and = up to four when
+;; PAD?. SEP goes between lines of WIDTH characters and never after the last one,
+;; the JDK's MIME shape. WIDTH is a multiple of 4, so a line ends where a group
+;; does; 0 (every encoder but the MIME one) wraps nothing.
+(define (b64-encode src alphabet pad? width sep)
+  (let* ((n (bytevector-length src))
+         (tail (fxremainder n 3))
+         (text (fx+ (fx* 4 (fxquotient n 3))
+                    (cond ((fx=? tail 0) 0) (pad? 4) (else (fx+ tail 1)))))
+         (seplen (string-length sep))
+         (breaks (if (and (fx>? width 0) (fx>? text 0)) (fxquotient (fx- text 1) width) 0))
+         (out (make-bytevector (fx+ text (fx* breaks seplen)) 61)))
+    (define (byte i) (bytevector-u8-ref src i))
+    ;; the character of the low 6 bits of V
+    (define (put! at v)
+      (bytevector-u8-set! out at (char->integer (string-ref alphabet (fxlogand v 63)))))
+    (let loop ((i 0) (at 0) (col 0))
+      (cond
+        ((fx=? i n) out)
+        ((and (fx=? col width) (fx>? width 0))
+         (do ((k 0 (fx+ k 1))) ((fx=? k seplen))
+           (bytevector-u8-set! out (fx+ at k) (char->integer (string-ref sep k))))
+         (loop i (fx+ at seplen) 0))
+        ((fx>=? (fx- n i) 3)
+         (let ((v (fxlogor (fxsll (byte i) 16) (fxsll (byte (fx+ i 1)) 8) (byte (fx+ i 2)))))
+           (put! at (fxsra v 18))
+           (put! (fx+ at 1) (fxsra v 12))
+           (put! (fx+ at 2) (fxsra v 6))
+           (put! (fx+ at 3) v)
+           (loop (fx+ i 3) (fx+ at 4) (fx+ col 4))))
+        ;; the tail; what follows its characters in OUT is = already
+        ((fx=? tail 1)
+         (put! at (fxsra (byte i) 2))
+         (put! (fx+ at 1) (fxsll (byte i) 4))
+         out)
+        (else
+         (let ((v (fxlogor (fxsll (byte i) 8) (byte (fx+ i 1)))))
+           (put! at (fxsra v 10))
+           (put! (fx+ at 1) (fxsra v 4))
+           (put! (fx+ at 2) (fxsll v 2))
+           out))))))
 ;; a character's 6 bits, -2 for =, -1 for anything else
 (define (b64-decode-table alphabet)
   (let ((t (make-vector 256 -1)))
@@ -3864,9 +3881,8 @@
 ;; go unpadded. Padding that is there must complete its group and end the input. A
 ;; MIME decoder skips what is outside the alphabet, after the padding too.
 (define (b64-fail msg) (throw-jvm 'IllegalArgumentException msg))
-(define (b64-decode x alphabet mime?)
-  (let* ((src (if (string? x) (charset-encode-bv x "ISO-8859-1") (->bytevector x)))
-         (n (bytevector-length src))
+(define (b64-decode src alphabet mime?)
+  (let* ((n (bytevector-length src))
          (table (if (eq? alphabet b64url-alphabet) b64url-decode-tbl b64-decode-tbl)))
     (define (val i) (vector-ref table (bytevector-u8-ref src i)))
     (when (and (fx=? n 1) (not mime?))
@@ -3909,16 +3925,36 @@
                                                 (number->string (let ((b (bytevector-u8-ref src i)))
                                                                   (if (fx>? b 127) (fx- b 256) b))
                                                                 16))))))))))))
-;; .encode / .decode return byte[] on the JVM, so they return a jolt byte-array here
-;; (signed elements, seqable, bytes?) — they used to hand back a raw Chez bytevector,
-;; which no collection dispatcher knows, so (vec (.decode dec s)) threw "Don't know
-;; how to create ISeq from" and every caller had to route it through String. first.
-(define (b64-encoded self bs)
-  (b64-wrap-lines (b64-encode bs (b64-self-alphabet self) (b64-self-pad? self))
-                  (b64-self-width self) (b64-self-sep self)))
+(define (b64-self-encode self src)
+  (b64-encode src (b64-self-alphabet self) (b64-self-pad? self) (b64-self-width self) (b64-self-sep self)))
+(define (b64-self-decode self src)
+  (b64-decode src (b64-self-alphabet self) (b64-self-mime? self)))
+;; encode(src, dst) and decode(src, dst): the result goes to the start of DST, and
+;; the answer is its length.
+(define (b64-into! bv dst too-small)
+  (let ((n (bytevector-length bv)))
+    (when (jolt-nil? dst) (throw-null-array "dst"))
+    (unless (b64-byte-array? dst) (jolt-checkcast-fail dst "[B"))
+    (when (fx<? (ja-len dst) n) (b64-fail too-small))
+    (ja-bv->bytes! bv 0 dst 0 n)
+    (->num n)))
 (register-host-methods! "b64-encoder"
-  (list (cons "encode" (lambda (self bs) (na-bv->bytearray (string->utf8 (b64-encoded self bs)))))
-        (cons "encodeToString" b64-encoded)
+  (list (cons "encode"
+              (case-lambda
+                ((self x)
+                 (cond ((or (b64-byte-array? x) (jolt-nil? x))
+                        (na-bv->bytearray (b64-self-encode self (b64-bytes x "src"))))
+                       ((bb? x) (let ((out (b64-self-encode self (bb-remaining-bytes x))))
+                                  (bb-pos! x (bb-limit x))
+                                  (bytes->byte-buffer out)))
+                       (else (no-method-throw "encode" self 1))))
+                ((self src dst)
+                 (b64-into! (b64-self-encode self (b64-bytes src "src")) dst
+                            "Output byte array is too small for encoding all input bytes"))))
+        (cons "encodeToString"
+              (lambda (self src)
+                (let ((out (b64-self-encode self (b64-bytes src "src"))))
+                  (decode-latin1-bv-slice out 0 (bytevector-length out)))))
         (cons "withoutPadding"
               (lambda (self) (make-jhost "b64-encoder"
                                (vector (b64-self-alphabet self) #f
@@ -4019,8 +4055,20 @@
      check
      "java.io.InputStream")))
 (register-host-methods! "b64-decoder"
-  (list (cons "decode" (lambda (self s)
-                         (na-bv->bytearray (b64-decode s (b64-self-alphabet self) (b64-self-mime? self)))))
+  (list (cons "decode"
+              (case-lambda
+                ((self x)
+                 (cond ((string? x) (na-bv->bytearray (b64-self-decode self (charset-encode-bv x "ISO-8859-1"))))
+                       ((or (b64-byte-array? x) (jolt-nil? x))
+                        (na-bv->bytearray (b64-self-decode self (b64-bytes x "src"))))
+                       ;; a buffer that does not decode keeps its position
+                       ((bb? x) (let ((out (b64-self-decode self (bb-remaining-bytes x))))
+                                  (bb-pos! x (bb-limit x))
+                                  (bytes->byte-buffer out)))
+                       (else (no-method-throw "decode" self 1))))
+                ((self src dst)
+                 (b64-into! (b64-self-decode self (b64-bytes src "src")) dst
+                            "Output byte array is too small for decoding all input bytes"))))
         (cons "wrap" b64-wrap-in-stream)))
 ;; getMimeEncoder(lineLength, lineSeparator): the JDK rounds the length DOWN to a
 ;; multiple of 4 (so a line never splits a 4-character group), treats a
@@ -4030,8 +4078,11 @@
 (define b64-mime-width 76)
 (define b64-mime-sep "\r\n")
 (define (b64-mime-encoder width sep)
-  (let ((w (* 4 (quotient (max 0 width) 4)))
-        (sep (if (string? sep) sep (utf8->string (->bytevector sep)))))
+  (when (jolt-nil? sep) (throw-jvm 'NullPointerException jolt-nil))
+  (let* ((w (* 4 (quotient (max 0 width) 4)))
+         (bytes (b64-bytes sep "lineSeparator"))
+         ;; one character a byte
+         (sep (decode-latin1-bv-slice bytes 0 (bytevector-length bytes))))
     (let loop ((i 0))
       (cond ((= i (string-length sep))
              (make-jhost "b64-encoder" (vector b64-alphabet #t w sep)))
