@@ -1020,11 +1020,17 @@
         ((jolt-class-value? b) (let ((r (jolt-class-compare b a)))
                                  (if (eq? r 'walk) (jolt=2-walk a b) r)))
         (else (jolt=2-walk a b))))
+;; A type's own equals or equiv answers ahead of the arms, where Util.equiv asks it: an
+;; arm claims every pair with a value of its type on either side, and says false for a
+;; deftype whose equals says true. Both tests are record tests for any other pair
+;; (records-coll.ss and records-dispatch.ss, which load later: runtime forward refs).
 (define (jolt=2-walk a b)
-  (let loop ((as jolt-eq-arms))
-    (cond ((null? as) (jolt=2-base a b))
-          (((caar as) a b) ((cdar as) a b))
-          (else (loop (cdr as))))))
+  (cond ((reify-decides-eq? a b) (reify-equiv=? a b))
+        ((jrec-decides-eq? a b) (jrec-equiv=? a b))
+        (else (let loop ((as jolt-eq-arms))
+                (cond ((null? as) (jolt=2-base a b))
+                      (((caar as) a b) ((cdar as) a b))
+                      (else (loop (cdr as))))))))
 ;; the scalar kinds whose equality the JVM decides by kind: nil, Number, Keyword,
 ;; Symbol, String, Character, Boolean. Records, host types and collections are
 ;; NOT here — those are what the arm registry exists for.

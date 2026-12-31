@@ -1877,6 +1877,14 @@
                         (reify-isa? x "java.util.Set") (reify-isa? x "java.util.Map"))
        #t))
 (register-eq-arm! (lambda (a b) (or (reify-declares-eq? a) (reify-declares-eq? b))) reify-equiv=?)
+;; Is it a reify's own rule that answers A and B, whatever arm claims the other one's
+;; type? One that declares its equality, on the left; on the right against a jrec, whose
+;; rules reify-equiv=? knows, or when it has an equiv and the left side is no collection.
+(define (reify-decides-eq? a b)
+  (or (reify-declares-eq? a)
+      (and (reify-declares-eq? b)
+           (or (jrec? a) (and (reify-method-ref b "equiv") (not (eq-ipc? a)))))))
+
 ;; (get reify k) / (:k reify) routes to a reify's ILookup valAt — clojure.spec.alpha
 ;; reifies fspec/regex specs as clojure.lang.ILookup and reads (:args spec) off them.
 (register-get-arm! jreify?

@@ -24,11 +24,11 @@
 ;;     wrong), a defrecord's field-wise compare, or IDENTITY — two equal-field
 ;;     plain deftypes are not =, and neither are two that declare only Sequential.
 ;;
-;; Two jrecs are answered from jolt=2 ahead of the arm walk (values.ss): this arm
-;; registers first, so it was the LAST one asked, and every record compare paid
-;; every other arm's predicate before reaching it. The jrec pair is in
-;; eq-fast-probes, so no arm may claim one; this arm owns the MIXED pairs, which
-;; still walk so a library arm for the other side's type is asked first.
+;; Two jrecs are answered from jolt=2 ahead of the arm walk (values.ss), and the pair is
+;; in eq-fast-probes, so no arm may claim one. The walk starts with the mixed pairs a
+;; jrec decides (jrec-decides-eq?), so no arm for the other side's type takes them
+;; either. The arm here has what is left: the jrec is on the right, and the left side is
+;; a jolt collection, or equal to nothing but itself.
 
 ;; The slots of slot 12, by name. A METHODS vector goes with one derivation:
 ;; read it afresh for each call, since an equals can extend a protocol.
@@ -74,6 +74,11 @@
         ;; type — without deriving the other side's interface vector
         (and (or (eq? (jrec-desc a) (jrec-desc b)) (jrec-record? b)) (jrec=? a b))
         (jrec-equiv=?-walk a ia b))))
+;; Is it a jrec's own rule that answers A and B, which are not both jrecs? On the left
+;; always; on the right when it is an IPersistentCollection and the left side is none.
+(define (jrec-decides-eq? a b)
+  (or (jrec? a)
+      (and (jrec? b) (methods-ipc? (jrec-methods b)) (not (jrec-eq-other-coll? a)))))
 (define (jrec-equiv=?-walk a ia b)
   (let* ((ib (and (jrec? b)
                   (if (and ia (eq? (jrec-desc a) (jrec-desc b))) ia (jrdesc-ifc-of b)))))
