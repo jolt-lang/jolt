@@ -1995,6 +1995,16 @@
    :check {:expr "(instance? clojure.lang.IChunk (chunk (chunk-buffer 1)))"
            :jvm "true"
            :jolt "false"}}
+  ;; A call's rest arguments are Chez's own list, seen as conses; the JVM hands the fn
+  ;; the array it packed them into. Counting them is linear here, so counted? says no.
+  ;; What apply passes on is the caller's own seq, on both.
+  {:category :seq-type-model
+   :behavior "((fn [& xs] [(.getName (class xs)) (counted? xs)]) 1 2)"
+   :jvm "an ArraySeq, which is counted"
+   :jolt "a Cons, which is not"
+   :check {:expr "((fn [& xs] [(.getName (class xs)) (counted? xs) (count xs)]) 1 2)"
+           :jvm "[\"clojure.lang.ArraySeq\" true 2]"
+           :jolt "[\"clojure.lang.Cons\" false 2]"}}
   ;; A deftype's class name on the JVM is its namespace MUNGED (rf.def_two.R3 for
   ;; a type in rf.def-two); the namespace as written names no class there. jolt
   ;; registers the type under the written spelling — what its values report and

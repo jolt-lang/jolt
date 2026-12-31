@@ -194,30 +194,34 @@
   {[:kw "equals"] ["java.lang.Object" "keyword-t?"]
    [:sb "isEmpty"] ["java.lang.CharSequence" "jhost?"]
    [:sbuf "isEmpty"] ["java.lang.CharSequence" "jhost?"]})
+;; EMIT of the emitted operands ES, each an identifier or a constant: one that is not is
+;; bound to a name first, in order. PREFIX i names the i-th.
+(defn- with-simple-operands [prefix es emit]
+  (let [bs (vec (map-indexed (fn [i e]
+                               (if (contains? #{"(" "\""} (subs e 0 1)) [(fresh-label (prefix i)) e] [e nil]))
+                             es))
+        binds (str/join " " (keep (fn [[l e]] (when e (str "(" l " " e ")"))) bs))]
+    (when-let [call (emit (mapv first bs))]
+      (if (= "" binds) call (str "(let* (" binds ") " call ")")))))
+;; The checked call of the direct FORM of M, on an operand receiver TT and operands AS.
+(defn- hinted-call-emit [node m [ok? cls form] tt as]
+  (when-let [f (form m tt as)]
+    (let [local (if (= :local (:op (:target node))) (:name (:target node)) "target")
+          [ok? cls f] (if-let [[declarer direct?] (get inherited-direct [(:target-type node) m])]
+                        ["jolt-some?" declarer
+                         (str "(if (" direct? " " tt ") " f " " (method-dispatch-emit tt m as) ")")]
+                        [ok? cls f])]
+      (str "(jolt-hinted-call/i " ok? " " tt " " cls " " m " " (chez-str-lit local)
+           " (" (str/join " " as) ") " f ")"))))
 ;; The direct form of a call whose receiver has a :target-type, or nil. A literal is
 ;; what it is. Any other receiver may be nil, or no more than a hint says it is, and is
 ;; tested once it and the arguments are evaluated (rt.ss jolt-hinted-call/i).
 (defn- hinted-receiver-emit [node m t args]
-  (when-let [[ok? cls form] (get direct-receivers (:target-type node))]
+  (when-let [[_ _ form :as receiver] (get direct-receivers (:target-type node))]
     (if (= :const (:op (:target node)))
       (form m t args)
-      (let [bind (fn [prefix e]
-                   (if (contains? #{"(" "\""} (subs e 0 1)) [(fresh-label prefix) e] [e nil]))
-            [tt te] (bind "_ht$" t)
-            bs (mapv (fn [e] (bind "_ha$" e)) args)
-            as (mapv first bs)
-            binds (str/join " " (keep (fn [[l e]] (when e (str "(" l " " e ")"))) (cons [tt te] bs)))
-            local (if (= :local (:op (:target node))) (:name (:target node)) "target")
-            [declarer direct?] (get inherited-direct [(:target-type node) m])]
-        (when-let [f (form m tt as)]
-          (let [call (str "(jolt-hinted-call/i "
-                          (if declarer "jolt-some?" ok?) " " tt " " (or declarer cls) " " m " "
-                          (chez-str-lit local) " (" (str/join " " as) ") "
-                          (if declarer
-                            (str "(if (" direct? " " tt ") " f " " (method-dispatch-emit tt m as) ")")
-                            f)
-                          ")")]
-            (if (= "" binds) call (str "(let* (" binds ") " call ")"))))))))
+      (with-simple-operands (fn [i] (if (zero? i) "_ht$" "_ha$")) (into [t] args)
+        (fn [[tt & as]] (hinted-call-emit node m receiver tt (vec as)))))))
 
 ;; A call resolved to the overload ENTRY of M, a row of the receiver's own
 ;; (host-static.ss host-overload-name), of one to three arguments. Outside a

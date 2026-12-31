@@ -59,6 +59,10 @@
     ("host/chez/spawn.ss" "java.lang.ProcessBuilder") ; loads process.ss (see ref-allow)
     ("host/chez/java/host-static.ss" "EnumSet")        ; an arity row: EnumSet/of
     ("host/chez/java/host-static.ss" "HexFormat")      ; arity rows: HexFormat/fromHexDigits*
+    ;; the class a method returns, which the compiler reads
+    ("host/chez/java/records-interop.ss" "java.util.Vector")
+    ("host/chez/java/records-interop.ss" "java.util.Stack")
+    ("host/chez/java/records-interop.ss" "java.lang.ref.Reference")
     ;; a ListIterator's class for a Vector or Stack it is handed
     ("host/chez/java/coll-defaults.ss" "java.util.Vector")
     ("host/chez/java/coll-defaults.ss" "java.util.Stack")))
