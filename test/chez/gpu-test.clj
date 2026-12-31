@@ -531,6 +531,10 @@
              (let [v (gpu/rows b 1 5)] (gpu/kernel [^bytes v ^bytes o] [i 4] (aset o i (aget v i))) (vec (gpu/read o)))
              (gpu/fold + [^bytes b] [i (alength b)] (aget b i))])
     (check= "written as byte-array makes them" -56 (do (gpu/write! b [200]) (first (gpu/read b))))
+    (check= "nil is no elements" [[] [7 8]]
+            (with-open [none (gpu/buffer :float nil) c (gpu/buffer :int [7 8])]
+              (gpu/write! c nil)
+              [(vec (gpu/read none)) (vec (gpu/read c))]))
     (let [k (gpu/compile-kernel '[^bytes b ^bytes o] '[i 4] '[(aset o i (aget b i))]) d (gpu/device)]
       (with-redefs [gpu/the-device (delay (assoc d :lacks-bytes "storageBuffer8BitAccess"))]
         (check= "a device without bytes says so" '[UnsupportedOperationException "lacks storageBuffer8BitAccess"]
@@ -873,7 +877,8 @@
       (check= "nested zeroes" [[0 0 0] [0 0 0]] (v (gpu/buffer :int 2 3)))
       (check= "no columns" [[] []] (v (gpu/buffer :int 2 0)))
       (check= "ragged" 'IllegalArgumentException (first (thrown #(gpu/buffer :float [[1 2] [3]]))))
-      (check= "half nested" 'IllegalArgumentException (first (thrown #(gpu/buffer :float [[1 2] 3]))))
+      (check= "half nested" (repeat 2 '[IllegalArgumentException "jolt.gpu: the rows of a matrix must have the same length"])
+              [(thrown #(gpu/buffer :float [[1 2] 3])) (thrown #(gpu/buffer :long [1 [2]]))])
       (check= "write! the wrong shape" 'IllegalArgumentException (first (thrown #(gpu/write! a pb))))
       (check= "views" [[[1.0 2.0] [3.0 4.0] [5.0 6.0]] [4.0 5.0 6.0] [[4.0 5.0 6.0]] []]
               [(gpu/->vec (gpu/reshape a 3 2)) (gpu/->vec (gpu/row a 1)) (gpu/->vec (gpu/rows a 1 2)) (gpu/->vec (gpu/rows a 2 2))])

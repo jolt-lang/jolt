@@ -225,7 +225,12 @@
 (defn- using
   "f's answer, with the memory of buffer b kept while it runs."
   [^Buffer b f]
-  (scope/holding (fn [hold] (hold #(acquire! b) let-go!) (f (:ptr (.-alloc b))))))
+  ;; what jolt.scope/holding does, for one thing and at a third of its cost, which
+  ;; a small read or write! is mostly made of
+  (let [held (volatile! false)]
+    (try (scope/masked (acquire! b) (vreset! held true))
+         (f (:ptr (.-alloc b)))
+         (finally (when @held (let-go! b))))))
 
 (defn length
   "How many elements buffer b holds."
@@ -240,7 +245,7 @@
 (defn- row-major
   "The strides of a buffer of these extents with its rows one after another."
   [shape]
-  (vec (reverse (reductions * 1 (reverse (rest shape))))))
+  (if (= 1 (count shape)) [1] (vec (reverse (reductions * 1 (reverse (rest shape)))))))
 
 (defn contiguous?
   "Whether buffer b's elements lie one after another, as all but some views' do."
@@ -408,6 +413,9 @@
 
 (defn- nested? [x] (or (sequential? x) (and (some? x) (.isArray (class x)))))
 
+(defn- uneven! []
+  (throw (IllegalArgumentException. "jolt.gpu: the rows of a matrix must have the same length")))
+
 (defn- data-shape
   "The extents of nested collections, which must be a full grid."
   [xs]
@@ -415,26 +423,35 @@
     (if-not (and (pos? n) (nested? (first xs)))
       [n]
       (let [shapes (map #(if (nested? %) (data-shape %) :number) xs)]
-        (when-not (apply = shapes)
-          (throw (IllegalArgumentException. "jolt.gpu: the rows of a matrix must have the same length")))
+        (when-not (apply = shapes) (uneven!))
         (into [n] (first shapes))))))
 
-(defn- flat-data
-  "[shape elements] of an array or a collection, nested or not."
-  [xs]
-  (if (.isArray (class xs))
-    (if (nested? (first xs)) (flat-data (vec xs)) [[(count xs)] xs])
-    (let [xs (vec xs) shape (data-shape xs)]
-      [shape (nth (iterate #(into [] cat %) xs) (dec (count shape)))])))
+;; the kind of buffer that an array of a class is copied into as it is
+(def ^:private array-kind
+  {(class (float-array 0)) :float (class (double-array 0)) :float
+   (class (byte-array 0)) :byte (class (int-array 0)) :int (class (long-array 0)) :long})
+
+(defn- elements
+  "[extents array] of what a buffer of this kind is given to hold: an array or a
+  collection, or a nested one, whose extents are nil otherwise."
+  [kind xs]
+  (cond
+    (= kind (array-kind (class xs))) [nil xs]
+    (nested? (first xs)) (let [xs (vec xs) dims (data-shape xs)]
+                           [dims (array-of kind (nth (iterate #(into [] cat %) xs) (dec (count dims))))])
+    :else [nil (try (array-of kind xs)
+                    (catch ClassCastException e (if (some nested? xs) (uneven!) (throw e))))]))
+
+(defn- check-kind [kind]
+  (when-not (widths kind)
+    (throw (IllegalArgumentException. (str "jolt.gpu: a buffer is :float, :byte, :int or :long, got " (pr-str kind))))))
 
 (defn- allocate
   "A buffer holding anything, for a hold function of jolt.scope to call: nothing
   else would free it if the fiber were killed as it is made."
   [kind shape]
-  (when-not (widths kind)
-    (throw (IllegalArgumentException. (str "jolt.gpu: a buffer is :float, :byte, :int or :long, got " (pr-str kind)))))
   (let [n (reduce *' shape)
-        _ (when-not (every? #(<= 0 % Integer/MAX_VALUE) (conj shape n))
+        _ (when-not (<= n Integer/MAX_VALUE)
             (throw (IllegalArgumentException. (str "jolt.gpu: a buffer's length is 0 to Integer/MAX_VALUE, got " (str/join "x" shape)))))
         ;; whole longs, which is how buffer zeroes it. A driver may refuse an
         ;; empty buffer; the length says it is one
@@ -458,33 +475,27 @@
       (dorun (map-indexed (fn [k at] (f at (* k run) run))
                           (reduce (fn [os [n s]] (for [o os i (range n)] (+ o (* i s)))) [0] dims))))))
 
-(defn- fill-from!
-  "Copy xs into b, which no kernel still to run may be using."
-  [^Buffer b xs]
-  (let [kind (.-kind b)
-        [dims xs] (flat-data xs)
-        _ (when (and (next dims) (not= dims (shape b)))
-            (throw (IllegalArgumentException. (str "jolt.gpu: a matrix of " (str/join "x" dims) " does not fit a buffer of "
-                                                   (str/join "x" (shape b))))))
-        arr (cond (and (= kind :float) (or (instance? (Class/forName "[F") xs) (instance? (Class/forName "[D") xs))) xs
-                  (and (= kind :byte) (instance? (Class/forName "[B") xs)) xs
-                  (and (= kind :int) (instance? (Class/forName "[I") xs)) xs
-                  (and (= kind :long) (instance? (Class/forName "[J") xs)) xs
-                  :else (array-of kind xs))]
-    (when (< (.-length b) (count arr))
-      (throw (IllegalArgumentException. (str "jolt.gpu: " (count arr) " elements do not fit a buffer of " (.-length b)))))
-    (using b (fn [p]
-               (each-run b (fn [at k n]
-                             (let [n (min n (- (count arr) k))]
-                               (when (pos? n) (ffi/write-array p (ctypes kind) arr (* (widths kind) at) k n)))))))
-    b))
+(defn- copy-in!
+  "Copy array arr, b's length at most, to p, where b's memory is."
+  [^Buffer b p arr]
+  (let [kind (.-kind b) total (count arr)]
+    (each-run b (fn [at k n]
+                  (let [n (min n (- total k))]
+                    (when (pos? n) (ffi/write-array p (ctypes kind) arr (* (widths kind) at) k n)))))))
 
 (defn write!
   "Copy array (or collection) xs into buffer b from its start; nested collections
   must have b's shape. Inside a batch, the kernels before it run first."
   [^Buffer b xs]
   (flush!)
-  (fill-from! b xs))
+  (let [[dims arr] (elements (.-kind b) xs)]
+    (when (and dims (not= dims (shape b)))
+      (throw (IllegalArgumentException. (str "jolt.gpu: a matrix of " (str/join "x" dims) " does not fit a buffer of "
+                                             (str/join "x" (shape b))))))
+    (when (< (.-length b) (count arr))
+      (throw (IllegalArgumentException. (str "jolt.gpu: " (count arr) " elements do not fit a buffer of " (.-length b)))))
+    (using b (fn [p] (copy-in! b p arr)))
+    b))
 
 ;; below this many bytes, reading slow memory costs less than a trip to the device
 (def ^:private fetch-min 16384)
@@ -532,22 +543,24 @@
   (:float 2 3), or holding an array's or collection's elements, whose nesting
   gives it its shape. Close it when done."
   [kind n-or-data & more]
+  (check-kind kind)
   (let [n? (integer? n-or-data)
         _ (when (and more (not n?))
             (throw (IllegalArgumentException. "jolt.gpu: a buffer takes its extents, or its elements")))
-        [dims data] (if n? [(check-shape (cons n-or-data more)) nil] (flat-data n-or-data))]
+        [dims arr] (if n? [(check-shape (cons n-or-data more)) nil] (elements kind n-or-data))
+        dims (or dims [(count arr)])]
     (scope/keeping
      (fn [hold]
-       (let [b (hold #(allocate kind dims))]
+       ;; nobody else has b yet, so nothing can close it meanwhile
+       (let [^Buffer b (hold #(allocate kind dims)) p (:ptr (.-alloc b))]
          (if n?
-           (using b (fn [p]
-                      (let [longs (quot (+ 7 (* (widths kind) (length b))) 8) z (long-array (min 8192 longs))]
-                        (loop [at 0]
-                          (when (< at longs)
-                            (let [k (min (count z) (- longs at))]
-                              (ffi/write-array p :int64 z (* 8 at) 0 k)
-                              (recur (+ at k))))))))
-           (fill-from! b data))
+           (let [longs (quot (+ 7 (* (widths kind) (.-length b))) 8) z (long-array (min 8192 longs))]
+             (loop [at 0]
+               (when (< at longs)
+                 (let [k (min (count z) (- longs at))]
+                   (ffi/write-array p :int64 z (* 8 at) 0 k)
+                   (recur (+ at k))))))
+           (copy-in! b p arr))
          b)))))
 
 ;; --- running kernels ----------------------------------------------------------------------
