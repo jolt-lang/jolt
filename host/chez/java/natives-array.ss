@@ -509,8 +509,6 @@
 (define (na-kind-default kind)
   (cond ((na-fl-kind? kind) 0.0) ((eq? kind 'char) #\nul) ((eq? kind 'boolean) #f)
         ((na-ref-kind? kind) jolt-nil) (else 0)))
-(define (na-list->backing lst kind)
-  (na-fill kind #f (length lst) (na-kind-default kind) (lambda (put) (for-each put lst))))
 ;; Each element of the seqable X to PUT, until it answers #f. A vector's run is
 ;; walked in place, as seq->list does.
 (define (na-walk-seq x put)
@@ -768,8 +766,8 @@
 ;; fixnum IS its own (exact (truncate v)), so all that is left of the general
 ;; case is the mask and the fold. Worth splitting because the general case spends
 ;; three GENERIC (bignum-capable) operations to discover that — 14.5ns — and every
-;; door into a byte array comes through here: into-array, Arrays/fill,
-;; na-list->backing, and the untyped aset.
+;; door into a byte array comes through here: into-array, Arrays/fill
+;; and the untyped aset.
 (define (na-byte-of v)
   (if (fixnum? v)
       (na-u8->byte (fxand v #xff))

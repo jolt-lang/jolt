@@ -1422,8 +1422,7 @@
        (def ~(factory-name mapf [m] (str "Factory function for class " (type-class-name name-sym)
                                          ", taking a map of keywords to field values."))
                   (fn* [~m]
-                    ;; anything but a map is poured into one, as (into {} m) reads it
-                    (let* [~m (if (map? ~m) ~m (into {} ~m))]
+                    (let* [~m (clojure.core/__map-source ~m)]
                       ~(let [r (gensym "r") k (gensym "k") v (gensym "v")
                              ctor `(~arrow ~@(map (fn [f] `(get ~m ~(keyword (name f)))) fields))]
                          (if (seq fields)

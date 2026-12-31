@@ -139,9 +139,7 @@
         ;; a record/reify implementing clojure.lang.IPending answers via its
         ;; isRealized method (the JVM casts to IPending and calls it); the
         ;; result is boolean-cast like any interface-boolean return.
-        ((and (jrec? x) (find-method-any-protocol (jrec-rtag x) "isRealized"))
-         => (lambda (m) (if (jolt-truthy? (jolt-invoke m x)) #t #f)))
-        ((reify-method-ref x "isRealized")
+        ((iface-method x "isRealized" 1)
          => (lambda (m) (if (jolt-truthy? (jolt-invoke m x)) #t #f)))
         ;; a seq cell answers by its forced flag: the rest of a realized lazy
         ;; chain is a cseq under jolt's seq model, and (realized? (rest s)) after
@@ -364,8 +362,8 @@
       (cond ((or (jolt-transient? x) (jolt-ref? x)) #t)
             ;; IFn is asked of the type itself: no collection interface extends
             ;; it, so a record or a reified map is a map and not a function
-            ((jrec? x) (or (jrec-type-isa? x "clojure.lang.IFn") (jolt-truthy? (jolt-invoke (var-deref "jolt.host" "jrec-method?") x "invoke"))))
-            ((jreify? x) (or (reify-iface-pred? x "clojure.lang.IFn") (and (reify-method-ref x "invoke") #t)))
+            ((jrec? x) (or (jrec-type-isa? x "clojure.lang.IFn") (and (jrec-method x "invoke") #t)))
+            ((jreify? x) (reify-iface-pred? x "clojure.lang.IFn"))
             (else (jolt-invoke1 prev x))))))
 (for-each
   (lambda (nm)
@@ -424,7 +422,7 @@
 ;; RT.countFrom does for an IPersistentCollection that is not Counted. Last in
 ;; the arm walk, so no host collection's count passes through it first.
 (register-count-arm-last!
-  (lambda (c) (and (jreify? c) (not (reify-method-ref c "count"))
+  (lambda (c) (and (jreify? c) (not (reify-core-method c "count"))
                    (reify-iface-pred? c "clojure.lang.IPersistentCollection")))
   (lambda (c) (jolt-count (if (self-iseq? c) (jrec-iseq->cseq c) (jolt-seq c)))))
 ;; coll? of a reify too: a reify seq is a collection (ISeq extends

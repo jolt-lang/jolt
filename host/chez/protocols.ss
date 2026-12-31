@@ -242,6 +242,8 @@
     (jolt-with-mutex type-class-memo-mu (hashtable-delete! type-class-memo tag))
     (hashtable-delete! clone-registry tag)
     (registry-changed!/locked))
+  ;; ...and the interfaces the old class has: the row of TAG is the new one's
+  (jch-set-supers! (jrdesc-rtag old-desc) (jch-direct-supers tag))
   ;; the inference maps (records.ss chez-record-shapes-map, the protocol-methods
   ;; map) are built from these registries: dropping a type changes them.
   (chez-infer-registry-bump!))
@@ -553,15 +555,12 @@
                             (hashtable-set! type-class-memo type-tag h) h))))
               (hashtable-set! i2 qname (cons epoch v))))
           v))))
-;; True when a deftype/record/reify instance DECLARES a method by this name (an
-;; inline protocol impl), so clojure.core can prefer it over generic collection
-;; behavior — e.g. (empty priority-map) must use the type's own empty, not return
-;; {}, and (ifn? (reify IFn (invoke [_] …))) is true as on the JVM.
+;; True when a deftype/record/reify instance has the method of this name that a core
+;; fn calls (records-coll.ss iface-method), so clojure.core can prefer it over generic
+;; collection behavior — e.g. (empty priority-map) must use the type's own empty, not
+;; return {}, and (ifn? (reify IFn (invoke [_] …))) is true as on the JVM.
 (def-var! "jolt.host" "jrec-method?"
-  (lambda (v name)
-    (cond ((jrec? v) (if (find-method-any-protocol (jrec-rtag v) name) #t #f))
-          ((jreify? v) (if (reify-method-ref v name) #t #f))
-          (else #f))))
+  (lambda (v name) (if (iface-method v name #f) #t #f)))
 
 ;; A reify's dispatch tags: each declared protocol/interface as its JVM interface
 ;; name plus that interface's modeled ancestry, deduped, Object last — so an
@@ -812,10 +811,8 @@
         ;; extends IWalkTerm to clojure.lang.IRecord, and walking a record must hit
         ;; that, not the Object default, which would recur forever.
         ;; A redefined type's old instance dispatches through its retired
-        ;; registry tag (records.ss jrdesc-rtag) ahead of the same ancestry.
-        ((jrec? obj)
-         (let ((ts (jch-tags (jrec-tag obj))))
-           (if (jrec-retired? obj) (cons (jrec-rtag obj) (cdr ts)) ts)))
+        ;; registry tag (records.ss jrdesc-rtag) and the ancestry that had.
+        ((jrec? obj) (jch-tags (jrec-rtag obj)))
         ;; a throwable reports its OWN class and that class's ancestry, so
         ;; (extend-protocol P Throwable …) reaches an ex-info or a host-constructed
         ;; RuntimeException. clojure.datafy extends Datafiable to Throwable exactly
@@ -1142,9 +1139,8 @@
             (when (and desc (jrdesc-ptable desc))
               (jolt-with-mutex rec-tbl-mu
                 (jrdesc-ptable-write!/locked desc (map (lambda (m) (cons (known-pm-key proto m) #f)) methods))))
-            ;; a live type's class graph row loses the protocol's interface (a
-            ;; retired tag has no row: it shares its name's)
-            (when (hashtable-ref chez-tag-desc tag #f)
+            ;; the type's class graph row loses the protocol's interface
+            (when desc
               (let ((supers (jch-direct-supers tag)))
                 (when (member iface supers)
                   (jch-set-supers! tag (let loop ((ss supers) (acc '()))
@@ -1424,14 +1420,10 @@
         (else #f)))
 ;; The same question for a core fn that calls one method of one interface (get
 ;; and ILookup.valAt): only that interface makes the type one it calls, whatever a
-;; protocol of the program's names its methods. An instance of a type since
-;; redefined goes by its own body: the class graph's row is the new definition's.
+;; protocol of the program's names its methods.
 (define (declares-iface? obj iface)
   (cond ((jrec? obj)
-         (and (not (jrec-record? obj))
-              (if (jrec-retired? obj)
-                  (jrec-declares-class? (jrec-rtag obj) iface)
-                  (jrec-type-isa? obj iface))))
+         (and (not (jrec-record? obj)) (jrec-type-isa? obj iface)))
         ((jreify? obj) (reify-isa? obj iface))
         (else #f)))
 (define (declares-protocol? obj key)
@@ -1904,11 +1896,8 @@
 ;; typedclojure builds every union — could not be evaluated at all.
 ;;
 ;; Registered here rather than in converters.ss because it needs the protocol
-;; registry, and it goes through find-method-any-protocol so a compareTo declared
-;; under any interface the type implements answers, the same lookup
-;; record-method-dispatch performs for the direct call.
-(define (jrec-comparable-method v)
-  (and (jrec? v) (find-method-any-protocol (jrec-rtag v) "compareTo")))
+;; registry.
+(define (jrec-comparable-method v) (and (jrec? v) (jrec-method v "compareTo")))
 (register-compare-arm!
   (lambda (a b) (and (jrec-comparable-method a) #t))
   (lambda (a b) (jnum->exact (jolt-invoke (jrec-comparable-method a) a b))))

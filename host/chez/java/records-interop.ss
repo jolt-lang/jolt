@@ -159,11 +159,11 @@
   (let ((tname (symbol-t-name type-sym)))
     (cond
       ((jrec? val)
-       (let ((tag (jrec-tag val)))
-         (or (jrec-declares-class? (jrec-rtag val) tname)
+       (let ((rtag (jrec-rtag val)))
+         (or (jrec-declares-class? rtag tname)
              ;; the class graph: a declared interface's own ancestry answers too
              ;; (IPersistentMap is an Associative is an IPersistentCollection).
-             (and (not (retired-own-class? tname val)) (jch-isa? tag tname)))))
+             (jch-isa? rtag tname))))
       ((jreify? val) (reify-isa? val tname))
       ((ex-info-map? val) (exception-isa? (ex-info-class val) tname))
       (else (case-string tname val)))))

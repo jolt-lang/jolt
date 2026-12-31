@@ -321,7 +321,7 @@
 ;; when it has none there, though it may have the other: the lookups answer a method
 ;; of the name at any arity.
 (define (own-deref-method x argc)
-  (let ((m (if (jrec? x) (jrec-method-arity x "deref" argc) (reify-method-ref x "deref"))))
+  (let ((m (iface-method x "deref" argc)))
     (and m
          (or (not (procedure? m)) (bitwise-bit-set? (procedure-arity-mask m) argc))
          m)))
@@ -1821,25 +1821,77 @@
 ;; compiled call. A caller that builds the name per call (a reflective invoke)
 ;; would add one entry per call, so past a few dozen names the memo stops
 ;; growing and those lookups hash the spelling instead.
+;; A site's slots are #(string table, memo, core memo); a proxy's the string table.
 (define reify-method-slot-memo-cap 32)
 (define (reify-method-slot-miss slots name)
-  (let ((i (hashtable-ref (car slots) name #f)))
+  (let ((i (hashtable-ref (vector-ref slots 0) name #f)) (memo (vector-ref slots 1)))
     (jolt-with-mutex reify-shape-mu
-      (when (fx<? (hashtable-size (cdr slots)) reify-method-slot-memo-cap)
-        (hashtable-set! (cdr slots) name i)))
+      (when (fx<? (hashtable-size memo) reify-method-slot-memo-cap)
+        (hashtable-set! memo name i)))
     i))
 (define (reify-method-ref obj name)
   (and (jreify? obj)
        (let* ((m (jreify-methods obj))
               (slots (car m))
-              (i (if (pair? slots)
-                     (let ((i (hashtable-ref (cdr slots) name 'uncached)))
+              (site? (vector? slots))
+              (i (if site?
+                     (let ((i (hashtable-ref (vector-ref slots 1) name 'uncached)))
                        (if (eq? i 'uncached) (reify-method-slot-miss slots name) i))
                      (hashtable-ref slots name #f))))
          (cond (i (vector-ref (cdr m) i))
-               ;; a reify form's slots are a pair; only a proxy extends a class
-               ((pair? slots) #f)
+               ;; only a proxy extends a class
+               (site? #f)
                (else (reify-inherited-hook obj name))))))
+;; What a core fn finds on a reify or proxy under NAME, or #f: the method above when X
+;; implements an interface core fns call the name through (records-coll.ss
+;; core-method-ifaces). A protocol of the program's with a method called count makes X
+;; no Counted. Kept per site in the core memo, (class graph epoch . table), which is
+;; replaced whole when the graph has changed; a proxy's answer is kept for its supers.
+(define (reify-core-method x name)
+  (let* ((m (jreify-methods x)) (slots (car m)))
+    (if (vector? slots)
+        (let* ((memo (vector-ref slots 2))
+               (i (if (eqv? (car memo) jch-graph-epoch) (hashtable-ref (cdr memo) name 'uncached) 'uncached))
+               (i (if (eq? i 'uncached) (reify-core-slot-miss x slots name) i)))
+          (and i (vector-ref (cdr m) i)))
+        (and (proxy-core-name? x name) (reify-method-ref x name)))))
+(define (reify-core-slot-miss x slots name)
+  (let* ((epoch (jch-epoch))
+         (i (hashtable-ref (vector-ref slots 0) name #f))
+         (i (and i (reify-implements-core? x name) i)))
+    (jolt-with-mutex reify-shape-mu
+      (when (not (eqv? (car (vector-ref slots 2)) epoch))
+        (let ((fresh (cons epoch (make-weak-eq-hashtable))))
+          (memory-order-release)
+          (vector-set! slots 2 fresh)))
+      (let ((memo (cdr (vector-ref slots 2))))
+        (when (fx<? (hashtable-size memo) reify-method-slot-memo-cap)
+          (hashtable-set! memo name i))))
+    i))
+;; An interface jolt has no model of could be any: X keeps the method.
+(define (reify-implements-core? x name)
+  (let ((ifaces (hashtable-ref core-method-ifaces name #f)))
+    (or (not ifaces)
+        (exists (lambda (i) (reify-isa? x i)) ifaces)
+        (exists (lambda (p) (and (not (proto-key-qualified? p)) (not (jch-known? p)))) (jreify-protos x)))))
+(define proxy-core-memo (make-weak-eq-hashtable))     ; interned supers -> (epoch . table name -> boolean)
+(define (proxy-core-name? x name)
+  (let* ((ps (jreify-protos x))
+         (e (hashtable-ref proxy-core-memo ps #f))
+         (hit (if (and e (eqv? (car e) jch-graph-epoch)) (hashtable-ref (cdr e) name 'uncached) 'uncached)))
+    (if (eq? hit 'uncached)
+        (let* ((epoch (jch-epoch)) (v (and (reify-implements-core? x name) #t)))
+          (jolt-with-mutex reify-shape-mu
+            (let* ((e (hashtable-ref proxy-core-memo ps #f))
+                   (e (if (and e (eqv? (car e) epoch))
+                          e
+                          (let ((fresh (cons epoch (make-weak-eq-hashtable))))
+                            (hashtable-set! proxy-core-memo ps fresh)
+                            fresh))))
+              (when (fx<? (hashtable-size (cdr e)) reify-method-slot-memo-cap)
+                (hashtable-set! (cdr e) name v))))
+          v)
+        hit)))
 ;; What a proxy inherits under NAME from an abstract class of clojure.lang, or #f
 ;; (java/apersistent-coll.ss; a host that models none answers #f).
 (define reify-inherited-hook (lambda (obj name) #f))
@@ -1854,17 +1906,17 @@
 (define (reify-delegate obj) (and (jreify? obj) (jreify-delegate obj)))
 ;; Is X a proxy? One over a class jolt constructs has the base as its delegate;
 ;; one over interfaces alone is known by its class (java/proxy.ss). A reify
-;; form's methods are a pair-slotted layout, so the common case is one test.
+;; form's methods are a site's layout, so the common case is one test.
 (define (jreify-proxy? x)
   (and (jreify? x)
        (or (and (jreify-delegate x) #t)
-           (and (not (pair? (car (jreify-methods x))))
+           (and (not (vector? (car (jreify-methods x))))
                 (reify-class-isa? x "clojure.lang.IProxy")))))
 ;; A reify's declared hasheq / hashCode is its hash, as a deftype's is, ahead of
 ;; the identity hash the hasheq fallback gives a record. Registered here, where
 ;; jreify? is defined: hasheq.ss loads first and may not name a record op.
 (define (reify-declared-hash x)
-  (or (reify-method-ref x "hasheq") (reify-method-ref x "hashCode")))
+  (or (reify-core-method x "hasheq") (reify-method-ref x "hashCode")))
 (register-hash-arm! (lambda (x) (and (jreify? x) (reify-declared-hash x) #t))
                     (lambda (x) (call-declared-hash (reify-declared-hash x) x)))
 ;; = on a reify or proxy follows Util.equiv(Object, Object): nil on the left is
@@ -1908,12 +1960,14 @@
                       (lambda (e) (and (jolt-truthy? (ask "containsKey" jolt-contains? (jolt-nth e 0)))
                                        (jolt=2 (jolt-nth e 1) (ask "get" jolt-get (jolt-nth e 0))))))
                   (seq->list (jolt-seq c))))))
+;; The equiv of a reify or proxy that is an IPersistentCollection.
+(define (own-equiv x) (and (jreify? x) (reify-core-method x "equiv")))
 (define (reify-equiv=? a b)
   (cond ((eq? a b) #t)
         ((jolt-nil? a) #f)
-        ((reify-method-ref a "equiv") => (lambda (ea) (jolt-truthy? (jolt-invoke ea a b))))
+        ((own-equiv a) => (lambda (ea) (jolt-truthy? (jolt-invoke ea a b))))
         ((and (not (jreify? a)) (eq-ipc? a)) (coll-equiv-reify=? a b))
-        ((reify-method-ref b "equiv") => (lambda (eb) (jolt-truthy? (jolt-invoke eb b a))))
+        ((own-equiv b) => (lambda (eb) (jolt-truthy? (jolt-invoke eb b a))))
         ((and (not (jreify? b)) (eq-ipc? b)) (coll-equiv-reify=? b a))
         ((reify-method-ref a "equals") => (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
         ((jrec? a) (jrec-equiv=? a b))
@@ -1925,7 +1979,7 @@
 ;; overrides neither, and is no Sequential, java.util.Set or Map, is = only to itself, and leaving it unclaimed keeps it on
 ;; the identity hash (jolt-identity-hashed?) instead of the record catch-all.
 (define (reify-declares-eq? x)
-  (and (jreify? x) (or (reify-method-ref x "equals") (reify-method-ref x "equiv") (self-sequential? x)
+  (and (jreify? x) (or (reify-method-ref x "equals") (own-equiv x) (self-sequential? x)
                         (reify-isa? x "java.util.Set") (reify-isa? x "java.util.Map"))
        #t))
 (register-eq-arm! (lambda (a b) (or (reify-declares-eq? a) (reify-declares-eq? b))) reify-equiv=?)
@@ -1935,7 +1989,7 @@
 (define (reify-decides-eq? a b)
   (or (reify-declares-eq? a)
       (and (reify-declares-eq? b)
-           (or (jrec? a) (and (reify-method-ref b "equiv") (not (eq-ipc? a)))))))
+           (or (jrec? a) (and (own-equiv b) (not (eq-ipc? a)))))))
 
 ;; compare of a vector and a deftype or reify that declares IPersistentVector
 ;; (records-coll.ss pvec-compare-to).
@@ -1948,7 +2002,7 @@
 ;; reifies fspec/regex specs as clojure.lang.ILookup and reads (:args spec) off them.
 (register-get-arm! jreify?
   (lambda (coll k d)
-    (let ((m (reify-method-ref coll "valAt")))
+    (let ((m (reify-core-method coll "valAt")))
       (cond ;; RT.get calls valAt(k) for (get x k): a nil default takes the
             ;; 2-arity when there is one (records.ss jrec-call-valat, same rule)
             (m (if (and (jolt-nil? d) (proc-accepts? m 2)) (jolt-invoke m coll k) (jolt-invoke m coll k d)))
@@ -1962,7 +2016,7 @@
                  d))
             ;; a reify of java.util.Map: RT.get reads it through its get, the
             ;; default when containsKey says the key is absent
-            ((and (reify-method-ref coll "get") (reify-declares-class? (jreify-protos coll) "java.util.Map"))
+            ((and (reify-method-ref coll "get") (reify-isa? coll "java.util.Map"))
              (let ((g (reify-method-ref coll "get"))
                    (ck (or (reify-method-ref coll "containsKey")
                            (and abstract-class-method-hook (abstract-class-method-hook coll "containsKey")))))
@@ -1985,8 +2039,11 @@
       (jolt-get-nil-default m k)
       (jolt-kw-get-site* m k site jolt-nil)))
 (define (jolt-get-nil-default coll k)
-  (let ((m (cond ((jrec? coll) (let ((va (vector-ref (jrdesc-ifc-of coll) 6))) (and va (car va))))
-                 ((jreify? coll) (let ((m (reify-method-ref coll "valAt"))) (and m (proc-accepts? m 3) m)))
+  (let ((m (cond ((jrec? coll)
+                  (let* ((ifc (jrdesc-ifc-of coll)) (va (vector-ref ifc 6)))
+                    ;; a defrecord's fields come before a valAt it declares
+                    (and (pair? va) (not (vector-ref ifc 3)) (car va))))
+                 ((jreify? coll) (let ((m (reify-core-method coll "valAt"))) (and m (proc-accepts? m 3) m)))
                  (else #f))))
     (if m (jolt-invoke m coll k jolt-nil) (jolt-get-dispatch coll k jolt-nil))))
 (define (reify-proto-names proto-names)
@@ -2021,7 +2078,7 @@
   (or (hashtable-ref reify-shape-memo shape #f)
       (let* ((names (seq->list (jolt-nth shape 0)))
              (named-slots (make-hashtable string-hash string=?))
-             (slots (cons named-slots (make-weak-eq-hashtable)))
+             (slots (vector named-slots (make-weak-eq-hashtable) (cons #f #f)))
              (protos (reify-proto-names (seq->list (jolt-nth shape 1))))
              ;; #(slots protos class-name impls-noted? method-names)
              (layout (vector slots protos (and (fx>? (jolt-count shape) 2) (jolt-nth shape 2)) #f names)))
@@ -2217,7 +2274,7 @@
          jolt-nil))))
 ;; RT.seqFrom asks a Seqable for its seq whatever made it, a reify included
 ;; (records-coll.ss self-seq-arm walks one that answers itself, an ISeq)
-(register-seq-arm! (lambda (x) (and (jreify? x) (reify-method-ref x "seq") #t)) self-seq-arm)
+(register-seq-arm! (lambda (x) (and (jreify? x) (reify-core-method x "seq") #t)) self-seq-arm)
 ;; A reify that IS a seq, vector, set or map prints as one through its own seq,
 ;; as print-method does on the JVM, in its order of preference (records-coll.ss
 ;; jrdesc-derive-ifc); str still routes through its own arm. One that is a
@@ -2232,12 +2289,11 @@
              (else #f))))
 (register-pr-str-arm! reify-print-shape (lambda (x) (jrec-coll-pr x (reify-print-shape x) #f)))
 (register-pr-readable-arm! reify-print-shape (lambda (x) (jrec-coll-pr x (reify-print-shape x) #t)))
-;; RT.count asks a Counted for its count, and a reify or proxy that declares
-;; count (Counted, IPersistentCollection, APersistentMap) answers for itself, as
-;; a deftype does through jolt-count-base. post-prelude.ss's last arm covers one
-;; that declares no count and is counted by walking its seq.
-(register-count-arm! (lambda (x) (and (jreify? x) (reify-method-ref x "count") #t))
-                     (lambda (x) (jnum->exact (jolt-invoke (reify-method-ref x "count") x))))
+;; RT.count asks a Counted for its count, and a reify or proxy that is one answers
+;; for itself, as a deftype does through jolt-count-base. post-prelude.ss's last arm
+;; counts any other IPersistentCollection by walking its seq.
+(register-count-arm! (lambda (x) (and (jreify? x) (reify-core-method x "count") #t))
+                     (lambda (x) (jnum->exact (jolt-invoke (reify-core-method x "count") x))))
 (register-seq-arm! iface-iterator-cursor
                    (lambda (x) (jolt-seq (iterator-cursor->seq x))))
 (register-seq-arm! (lambda (x) (and (iface-iterator-obj x) (not (iface-iterator-cursor x))))
@@ -2599,20 +2655,34 @@
         (user-type-statics-merge! tag
           (list (cons "create"
                       (lambda (m)
-                        ;; declared fields positionally, anything else assoc'd on —
-                        ;; a record keeps unknown keys in its extension map.
-                        (jolt-checkcast "clojure.lang.IPersistentMap" m)
-                        (when (jolt-nil? m)
-                          (throw-jvm 'NullPointerException
-                                     "Cannot invoke \"clojure.lang.IPersistentMap.valAt(Object, Object)\" because \"<parameter1>\" is null"))
-                        (let ((kws (vector-ref shape 0)))
-                          (let loop ((rec (apply ctor (map (lambda (k) (jolt-get m k)) kws)))
-                                     (ks (seq->list (jolt-seq (jolt-keys m)))))
-                            (cond ((null? ks) rec)
-                                  ((member (car ks) kws) (loop rec (cdr ks)))
-                                  (else (loop (jolt-assoc rec (car ks) (jolt-get m (car ks)))
-                                              (cdr ks)))))))))))))
+                        (unless (pmap? m)
+                          (jolt-checkcast "clojure.lang.IPersistentMap" m)
+                          (when (jolt-nil? m)
+                            (throw-jvm 'NullPointerException
+                                       "Cannot invoke \"clojure.lang.IPersistentMap.valAt(Object, Object)\" because \"<parameter1>\" is null")))
+                        (record-from-map ctor (vector-ref shape 0) m))))))))
   jolt-nil)
+;; A record of the fields KWS from the map M: the declared fields positionally, anything
+;; else assoc'd on, which a record keeps in its extension map.
+(define (record-from-map ctor kws m)
+  (let loop ((ks kws) (vals '()) (found 0))
+    (if (pair? ks)
+        (let ((v (jolt-get m (car ks) jrec-absent)))
+          (if (eq? v jrec-absent)
+              (loop (cdr ks) (cons jolt-nil vals) found)
+              (loop (cdr ks) (cons v vals) (fx+ found 1))))
+        (let ((rec (apply ctor (reverse vals))))
+          (if (eqv? found (jolt-count m))
+              rec
+              (fold-left (lambda (rec k)
+                           (if (and (keyword-t? k) (jrec-field-index rec k)) rec (jolt-assoc rec k (jolt-get m k))))
+                         rec
+                         (seq->list (jolt-seq (jolt-keys m)))))))))
+;; What a record's map-> factory reads: a map as it is, and anything else poured into
+;; one, as (into {} m) does.
+(def-var! "clojure.core" "__map-source"
+  (lambda (m)
+    (if (or (pmap? m) (jolt-map? m)) m (jolt-invoke2 (var-deref "clojure.core" "into") empty-pmap m))))
 (def-var! "clojure.core" "register-record-type!" register-record-type!)
 (def-var! "clojure.core" "make-protocol" make-protocol)
 (def-var! "clojure.core" "register-protocol-methods!" register-protocol-methods!)

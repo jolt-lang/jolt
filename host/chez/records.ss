@@ -521,27 +521,20 @@
         '())))
 ;; type-tag STRING -> fixed-arity ctor procedure: (lambda (f0 .. fn) (make-jrec ...))
 ;; with one arg per field, no rest-list walk. Used by the backend's emit-invoke
-;; a jrec that is coll? — a record, or a deftype implementing a collection
-;; interface (its seq/count/nth/valAt/cons method is registered). find-method-any-
-;; protocol is defined later; resolved at call time. An opaque deftype is not coll?.
+;; a jrec that is coll?, which is (instance? IPersistentCollection x): a record, or a
+;; deftype implementing it. ILookup(valAt) / Indexed(nth) / Counted(count) /
+;; Seqable(seq) alone do NOT make a value coll? (core.logic's LVar implements only
+;; valAt and is not coll?). jrec-type-isa? is records-coll.ss's, resolved at call
+;; time.
 (define (jrec-collection? x)
   (and (jrec? x)
-       (or (jrec-record? x)
-           (let ((tag (jrec-rtag x)))
-             ;; coll? is instance? IPersistentCollection — its marker is `cons`
-             ;; (and ISeq's `first`). ILookup(valAt) / Indexed(nth) / Counted(count)
-             ;; / Seqable(seq) alone do NOT make a value coll?, matching the JVM
-             ;; (e.g. core.logic's LVar implements only valAt and is not coll?).
-             (or (find-method-any-protocol tag "cons")
-                 (find-method-any-protocol tag "first"))))
+       (or (jrec-record? x) (jrec-type-isa? x "clojure.lang.IPersistentCollection"))
        #t))
 ;; a jrec that is map? — a record, or a deftype implementing clojure.lang
-;; .IPersistentMap (clojure.core.cache's caches do). `without` (dissoc) is the
-;; map-distinctive method: vectors/sets implement Associative/ILookup but not it.
+;; .IPersistentMap (clojure.core.cache's caches do).
 (define (jrec-maplike? x)
   (and (jrec? x)
-       (or (jrec-record? x)
-           (find-method-any-protocol (jrec-rtag x) "without"))
+       (or (jrec-record? x) (jrec-type-isa? x "clojure.lang.IPersistentMap"))
        #t))
 (define jolt-deftype-kw (keyword "jolt" "deftype"))
 ;; unique present-vs-absent sentinel for extension-map lookups (so a present nil
@@ -949,36 +942,20 @@
               (if i (jrec-field-ref coll i) (jrec-ref-slow coll k d))))
         (jrec-ref-slow coll k d))))
 ;; Everything the field slots did not answer: the extension map, then the type's
-;; own lookup. A deftype arrives here for every key, its own field names too,
-;; which is the point.
+;; own lookup, slot 6 of its derived answers (records-coll.ss tag-lookup): a declared
+;; valAt as (3-arity . 2-arity), a procedure that asks the java.util.Map or the set it
+;; is, or #f, a type with no lookup, whose every key is the default. A deftype arrives
+;; here for every key, its own field names too, which is the point; a defrecord with
+;; the keys its fields and extension map miss, which one that declares a valAt anyway
+;; (the JVM refuses to compile it) answers.
 (define (jrec-ref-slow coll k d)
   (let* ((ext (jrec-ext coll))
          (v (if (jolt-nil? ext) jrec-absent (jolt-get ext k jrec-absent))))
     (if (eq? v jrec-absent)
-        (let ((ifc (jrdesc-ifc/i coll)))
-          (cond ;; a plain defrecord (records-coll.ss jrec-plain?, slot 14)
-                ;; declares no valAt and no get, so a key its fields and
-                ;; extension map miss is the default: (:missing rec) asked the
-                ;; type's method table for both by name on every call, 155 ns
-                ;; against the JVM's 14
-                ((vector-ref ifc 14) d)
-                ;; slot 6: a declared valAt, as (3-arity . 2-arity)
-                ((vector-ref ifc 6)
-                 => (lambda (va) (jrec-call-valat va coll k d)))
-                ;; a defrecord that declares a valAt anyway (the JVM refuses to
-                ;; compile one, but jolt has always allowed it): its fields come
-                ;; first (jrec-ref), so this only answers keys they miss.
-                ((find-method-any-protocol (jrec-rtag coll) "valAt")
-                 => (lambda (m) (jolt-invoke m coll k d)))
-                ;; a deftype implementing clojure.lang.IPersistentSet.get
-                ;; (get returns the element when present, else nil) — a
-                ;; membership lookup, so (get an-ordered-set k) works.
-                ((find-method-any-protocol (jrec-rtag coll) "get")
-                 => (lambda (m) (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
-                ;; an ILookup that does not define it (jrec-type-isa? keeps its
-                ;; answer per type: a miss on any deftype asks)
-                ((declares-iface? coll "clojure.lang.ILookup") (abstract-method-throw coll "valAt"))
-                (else d)))
+        (let ((lookup (vector-ref (jrdesc-ifc/i coll) 6)))
+          (cond ((not lookup) d)
+                ((pair? lookup) (jrec-call-valat lookup coll k d))
+                (else (lookup coll k d))))
         v)))
 
 ;; The declared-slot read the deftype macro binds each immutable field with, and

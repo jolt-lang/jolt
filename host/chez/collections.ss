@@ -2632,10 +2632,10 @@
 (define jolt-host-list-get (lambda (d i) (jolt-nth d i)))
 ;; A proxy that leaves get to the List it extends is read through its delegate.
 (define (list-get coll i)
-  (cond ((iface-method coll "get" #f) => (lambda (m) (jolt-invoke m coll i)))
+  (cond ((iface-method coll "get" 2) => (lambda (m) (jolt-invoke m coll i)))
         ((reify-delegate coll)
          => (lambda (d)
-              (cond ((iface-method d "get" #f) => (lambda (m) (jolt-invoke m d i)))
+              (cond ((iface-method d "get" 2) => (lambda (m) (jolt-invoke m d i)))
                     (else (jolt-host-list-get d i)))))
         (else (abstract-method-throw coll "get"))))
 ;; RT.nthFrom casts a RandomAccess to List: a RandomAccess that does not also

@@ -2185,10 +2185,7 @@
                   (apply jolt-get f args)))))
     ;; a record/reify implementing clojure.lang.IFn is callable: dispatch to its
     ;; inline `invoke` method with the value itself as the leading `this`.
-    ((and (jrec? f) (find-method-any-protocol (jrec-rtag f) "invoke"))
-     => (lambda (m) (apply jolt-invoke m f args)))
-    ((reify-method-ref f "invoke")
-     => (lambda (m) (apply jolt-invoke m f args)))
+    ((iface-method f "invoke" #f) => (lambda (m) (apply jolt-invoke m f args)))
     ;; host types registered as callable (promise delivers, …): consulted only
     ;; after every built-in case missed, so the hot dispatch pays nothing.
     ((jolt-invoke-arm-for f) => (lambda (h) (h f args)))
@@ -3837,10 +3834,7 @@
 ;; an ArityException. sci.lang.Var is exactly such a value, and SCI compiles a
 ;; call with 3+ arguments to (apply f args), so no SCI-evaluated call to a
 ;; variadic core fn could carry more than 21 arguments.
-(define (jolt-apply-to-method f)
-  (cond ((jrec? f) (find-method-any-protocol (jrec-rtag f) "applyTo"))
-        ((jreify? f) (reify-method-ref f "applyTo"))
-        (else #f)))
+(define (jolt-apply-to-method f) (iface-method f "applyTo" #f))
 ;; The whole argument list of a call that takes every argument: fixed++tail. A
 ;; vector tail is read by index, without the seq a seq->list walk would make.
 (define (apply-arg-list fixed tail)
