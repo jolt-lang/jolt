@@ -1300,15 +1300,15 @@
                   jolt-nil))
             jolt-nil))
       jolt-nil))
-;; Values data readers made that have no code of their own, each with the reader's
-;; symbol and the form it was given: reader-value-call answers [ns name form],
+;; Values data readers made that have no code of their own, each with the name of the
+;; reader's var and the form it was given: reader-value-call answers [ns name form],
 ;; the call that makes the value again, or nil.
 (define hc-reader-values (make-weak-eq-hashtable))
 (define hc-reader-values-mu (make-mutex))
 (define hc-any-reader-value? #f)
 (define (hc-carry-reader-value! v rdr inner)
   (jolt-with-mutex hc-reader-values-mu
-    (hashtable-set! hc-reader-values v (jolt-vector (symbol-t-ns rdr) (symbol-t-name rdr) inner)))
+    (hashtable-set! hc-reader-values v (jolt-vector (var-cell-ns rdr) (var-cell-name rdr) inner)))
   (set! hc-any-reader-value? #t))
 (define (hc-reader-value-call x)
   (if hc-any-reader-value?

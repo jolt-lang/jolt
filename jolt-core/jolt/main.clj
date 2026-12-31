@@ -196,14 +196,15 @@
 
 (defn- with-entry-bindings
   "Run F under clojure.main's entry bindings, the vars a source commonly set!s:
-  *warn-on-reflection*, *print-length*, *data-readers* and the rest of
+  *warn-on-reflection*, *print-length*, *data-readers*, *ns* and the rest of
   clojure.main/with-bindings. clojure.main wraps every entry in it, so user code
   running AFTER a load (a -main, an exec fn, a task body, and anything it
   evaluates at runtime, a jolt.loader source dep included) has a thread-local slot
-  for a (set! *warn-on-reflection* true). The -e evaluator and a built binary's
-  launcher take the same frame (host/chez/dyn-binding.ss jolt-with-entry-vars)."
+  for a (set! *warn-on-reflection* true). One frame for the whole entry: under it
+  already, F just runs. The -e evaluator and a built binary's launcher take the same
+  frame (host/chez/dyn-binding.ss jolt-with-entry-vars)."
   [f]
-  (jolt.host/with-entry-vars f))
+  (jolt.host/in-entry-vars f))
 
 (defn- run-ns
   "Require ns-name and invoke its -main with the string app args. A leading
@@ -295,14 +296,15 @@
   ;; *command-line-args*. -i/--init loads a file (@path: a classpath resource),
   ;; -e/--eval evaluates and prints each non-nil value; --report takes a target
   ;; jolt does not use. The inits run after *command-line-args* is bound and
-  ;; before the main option acts, as initialize runs them.
+  ;; before the main option acts, as initialize runs them, all of them and it in one
+  ;; frame: what an init set!s, the main option finds.
   (loop [opts (seq (concat main-opts extra-args)) inits []]
     (let [o (first opts)]
       (cond
         (#{"-i" "--init"} o) (recur (nnext opts) (conj inits [:init (second opts)]))
         (#{"-e" "--eval"} o) (recur (nnext opts) (conj inits [:eval (second opts)]))
         (= "--report" o) (recur (nnext opts) inits)
-        :else (run-main-opt opts inits named?)))))
+        :else (with-entry-bindings #(run-main-opt opts inits named?))))))
 
 ;; One init option, as clojure.main's init-opt / eval-opt run it.
 (defn- run-init-opt [[kind arg] app-args]
@@ -698,19 +700,7 @@
          (catch :default e
            (repl-print-error! e token)))))
 
-(defn- repl-session []
-  ;; REPL-driven development: trace by default so an uncaught error in evaluated
-  ;; code shows a tail-frame backtrace, no JOLT_TRACE needed (JOLT_TRACE=0 opts out).
-  (jolt.host/enable-trace!)
-  (println (str ";; jolt " (version) " repl — :repl/quit or ^D to exit"))
-  ;; *repl* reads true inside the session, and the result/exception history
-  ;; vars update per evaluation, like clojure.main's REPL.
-  ;; *ns* too, as clojure.main/with-bindings binds it: an entry's in-ns or ns
-  ;; form switches this binding, and the prompt and the next entry read it.
-  (push-thread-bindings {#'clojure.core/*repl* true
-                         #'clojure.core/*ns* *ns*
-                         #'clojure.core/*1 nil #'clojure.core/*2 nil
-                         #'clojure.core/*3 nil #'clojure.core/*e nil})
+(defn- repl-loop []
   (loop [read-entry (repl-entry-reader)]
     (let [form (read-entry)]
       (when form
@@ -723,6 +713,22 @@
           :else
           (do (repl-eval-entry! form)
               (recur read-entry)))))))
+
+(defn- repl-session []
+  ;; REPL-driven development: trace by default so an uncaught error in evaluated
+  ;; code shows a tail-frame backtrace, no JOLT_TRACE needed (JOLT_TRACE=0 opts out).
+  (jolt.host/enable-trace!)
+  (println (str ";; jolt " (version) " repl — :repl/quit or ^D to exit"))
+  ;; The entry's frame has *ns*, which an entry's in-ns or ns form switches and the
+  ;; prompt and the next entry read, and every var an entry may set! for the ones
+  ;; after it. *repl* reads true inside the session, and the result/exception history
+  ;; vars update per evaluation, like clojure.main's REPL.
+  (with-entry-bindings
+    (fn []
+      (with-bindings {#'clojure.core/*repl* true
+                      #'clojure.core/*1 nil #'clojure.core/*2 nil
+                      #'clojure.core/*3 nil #'clojure.core/*e nil}
+        (repl-loop)))))
 
 ;; `jolt watch` (#1968): run a program, or a REPL, and reload the namespaces
 ;; whose files change while it runs, with jolt.reload doing the reloading: the
@@ -756,8 +762,9 @@
 (defn- watch-say [s]
   (binding [*out* *err*] (println (str "jolt watch: " s)) (flush)))
 
+;; A thread that loads the program again, as its entry did.
 (defn- daemon! [f]
-  (doto (Thread. f) (.setDaemon true) (.start)))
+  (doto (Thread. #(with-entry-bindings f)) (.setDaemon true) (.start)))
 
 (defn- script-watcher
   "A fn to call on each poll that runs SCRIPT (the file `jolt watch FILE` runs)

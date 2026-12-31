@@ -83,6 +83,7 @@ emit-line-base
 empty-coll-arm
 enable-trace!
 entry-at
+entry-vars
 escape-fn?
 eval-string
 exact?
@@ -206,6 +207,7 @@ image-scan
 image-scan-world
 image-stubs
 image-write!
+in-entry-vars
 inference-enabled?
 inline-enabled?
 inline-ir
