@@ -195,6 +195,7 @@
            '("java.util.Collections$SetFromMap" "java.util.SequencedSet"))
 (jx-register! "jx-seqset-from-map" 'set jx-set-from-map-keys jx-set-from-map-count
               (vector-ref (hashtable-ref jx-ops-tbl "jx-set-from-map" #f) 3) #f)
+(register-modcount! "jx-seqset-from-map" jx-set-from-map-modcount)
 (register-host-methods! "jx-seqset-from-map"
   (append
     (host-method-entries "jx-set-from-map")
