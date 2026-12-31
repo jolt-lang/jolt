@@ -13,9 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   built program can make regions as it runs: `jolt.native/native-fn` and the
   variants of a `:specialize` region work there as they do under `jolt run`.
   Regions the build sees are still compiled by the C compiler. Also
-  `:jolt/build {:jit true}`. Such a binary keeps jolt's compiler, about 11 MB.
-  Works with `--library`, and with `--target`, where the target's C compiler
-  compiles MIR.
+  `:jolt/build {:jit true}`. Such a binary keeps jolt's compiler: it is about 12 MB
+  larger and takes up to twice as long to start (207 ms against 96), and neither
+  `--closed-world` nor whole-program inference applies to it. Works with
+  `--library`, and with `--target`, where the target's C compiler compiles MIR.
 - **A program with native regions builds without a C compiler.** The build warns
   and links MIR in, which compiles the regions when the program starts; they run
   slower than a C compiler's, 1.1 to 3 times in most loops and 14 in one a C
@@ -169,6 +170,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reify` made in one.
 - A binary whose only `eval` was in the `load-time-value` of a function nothing calls was
   built without a compiler, and raised as it started.
+- `jolt completions` offers all of `jolt build`'s flags. `--closed-world`, `--signable`,
+  `--include`, `--no-trace` and the `--profile-` ones were missing.
 - **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
   `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
   nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`

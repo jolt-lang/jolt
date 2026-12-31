@@ -3398,13 +3398,22 @@
 (define (build-binary entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (parameterize ((jolt-check-in-build #t)
                  (jolt-macro-log (make-eq-hashtable)))
-    (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)))
+    (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link?
+                   (and tree-shake? (not (eq? (bld-jit) 'on)))
+                   allow-dynamic library? includes)))
+;; A --jit binary keeps jolt's compiler and jolt.native.make, which find defs by name
+;; as the binary runs, whatever :allow-dynamic says of the program: nothing can be left
+;; out, and no param typed from the calls the build sees.
+(define (bld-note-jit)
+  (display "jolt build: note: --jit keeps jolt's compiler in the binary, so --closed-world (--tree-shake) and whole-program inference do not apply\n"
+           (current-error-port)))
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (ei-profile-init!)
   (bld-check-includes! includes)
   (when (eq? (bld-jit) 'on) (set! includes (append includes (list bld-jit-namespace))))
   (let ((out-path (bld-output-path out-path library?)))
   (bld-check-build-preconditions! out-path mode natives library?)
+  (when (eq? (bld-jit) 'on) (bld-note-jit))
    ;; 1. record app namespaces in dependency order as they finish loading.
    (let ((app-order '()) (app-ns-sizes #f))
      (set-ns-loaded-hook!
@@ -3560,7 +3569,7 @@
         (define (wp-select keep)
           (lambda (nodes)
             (let-values (((open escapes) (dce-wp-by-name nodes (ns-records) core-records entry-main)))
-              (when open
+              (when (and open (not (eq? (bld-jit) 'on))) ; said by bld-note-jit
                 (display (string-append "jolt build: note: whole-program inference is off: "
                                         (car open) " calls " (cdr open)
                                         ", which can reach a fn by a name the build cannot read\n")

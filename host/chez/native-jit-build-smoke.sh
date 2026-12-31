@@ -55,6 +55,9 @@ if [ $have_cc = 1 ]; then
   same "--jit --signable" "$answers" "$(run sgn)"
   built shook app.main --jit --tree-shake
   same "--jit --tree-shake" "$answers" "$(run shook)"
+  # one line says what --jit turns off, and nothing advises what cannot help
+  [ "$(grep -c -e '--jit keeps' "$work/shook.log")" = 1 ] && ! grep -q 'allow-dynamic\|tree-shake skipped\|inference is off' "$work/shook.log" ||
+    fail "--jit says that --tree-shake does not apply" "$(cat "$work/shook.log")"
 
   echo "native-jit-build smoke: no JIT asked for"
   built plain app.main

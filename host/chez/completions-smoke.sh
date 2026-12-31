@@ -135,6 +135,15 @@ for sh_name in zsh bash fish; do
     "$([ -s "$snip" ] && echo yes || echo no)"
 done
 
+# `jolt build --help` names its flags in brackets; both snippets offer every one.
+missing=""
+for flag in $(run "$proj" build --help | grep -o '\[[^]]*\]' | grep -oE -- '--?[a-z][a-z-]*' | sort -u); do
+  for sh_name in zsh bash; do
+    grep -qE -- "['\" ]$flag([[ \"]|\$)" "$tmp/snip.$sh_name" || missing="$missing $sh_name:$flag"
+  done
+done
+check "the snippets offer every flag in build's usage" "" "$missing"
+
 # A generated snippet that does not parse is the failure mode of emitting shell
 # from a string, so parse each with its own shell where that shell exists.
 if command -v zsh >/dev/null 2>&1; then
