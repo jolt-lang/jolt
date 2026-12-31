@@ -2655,7 +2655,7 @@
               ;; pvec is the dominant receiver (every vector destructure lowers to nth);
               ;; keep it first so a destructure pays one call, not the walk below.
               ;; Every other receiver casts the index first, as RT.intCast does.
-              ((begin (index-int-check! i0) #f) #f)
+              ((begin (index-int-check! i) #f) #f)
               ((jolt-nil? coll) jolt-nil)          ; RT.nth(nil, i) is nil at any index
               ((string? coll) (if (and (fx>=? i 0) (fx<? i (string-length coll))) (string-ref coll i)
                                   (jolt-throw (jolt-host-throwable "java.lang.StringIndexOutOfBoundsException"
@@ -2680,7 +2680,7 @@
      (let ((i (->idx i0)))
        (cond ((pvec? coll) (pvec-nth-cast-d coll i d))
              ;; notFound answers an out-of-range index, not one RT.intCast refuses
-             ((begin (index-int-check! i0) #f) #f)
+             ((begin (index-int-check! i) #f) #f)
              ((jolt-nil? coll) d)                 ; RT.nth(nil, i, notFound) is notFound
              ;; so is a negative index on anything but an Indexed type, before
              ;; RT.nthFrom looks at the type: (nth {:a 1} -1 :nf) is :nf, and a
