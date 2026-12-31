@@ -5886,15 +5886,19 @@
                             (abstract-class-method-hook
                               coll
                               "containsKey")))))
-           (if ck
-               (if (jolt-truthy? (jolt-invoke ck coll k))
-                   (jolt-invoke g coll k)
-                   d)
-               (let ((v (jolt-invoke g coll k))) (if (jolt-nil? v) d v)))))
+           (cond
+             ((jolt-nil? d) (jolt-invoke g coll k))
+             (ck
+              (if (jolt-truthy? (jolt-invoke ck coll k))
+                  (jolt-invoke g coll k)
+                  d))
+             (else
+              (let ((v (jolt-invoke g coll k)))
+                (if (jolt-nil? v) d v))))))
         ((and abstract-class-method-hook
               (abstract-class-method-hook coll "containsKey")) =>
          (lambda (ck)
-           (if (jolt-truthy? (ck coll k))
+           (if (or (jolt-nil? d) (jolt-truthy? (ck coll k)))
                (record-method-dispatch coll "get" (list->cseq (list k)))
                d)))
         ((declares-iface? coll "clojure.lang.ILookup")

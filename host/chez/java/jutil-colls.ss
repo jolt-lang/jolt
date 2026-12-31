@@ -332,8 +332,10 @@
 (define (proxy-call x m . args) (record-method-dispatch x m (if (null? args) jolt-nil (list->cseq args))))
 (register-count-arm! proxy-coll-kind (lambda (x) (jnum->exact (proxy-call x "size"))))
 (register-seq-arm! proxy-coll-kind (lambda (x) (jolt-seq (jreify-delegate x))))
+;; RT.get asks containsKey only where there is a default to give
 (register-get-arm! (lambda (x) (eq? (proxy-coll-kind x) 'map))
-  (lambda (x k d) (if (jolt-truthy? (proxy-call x "containsKey" k)) (proxy-call x "get" k) d)))
+  (lambda (x k d)
+    (if (or (jolt-nil? d) (jolt-truthy? (proxy-call x "containsKey" k))) (proxy-call x "get" k) d)))
 (register-contains-arm! (lambda (x) (memq (proxy-coll-kind x) '(map set)))
   (lambda (x k) (jolt-truthy? (proxy-call x (if (eq? (proxy-coll-kind x) 'map) "containsKey" "contains") k))))
 ;; …and to =, hash, str and pr, which on the JVM reach it through the

@@ -1960,19 +1960,19 @@
                      (jolt-truthy? (jolt-invoke (reify-coll-method coll "clojure.lang.IPersistentSet" "contains") coll k)))
                  (jolt-invoke (reify-method-ref coll "get") coll k)
                  d))
-            ;; a reify of java.util.Map: RT.get reads it through its get, the
-            ;; default when containsKey says the key is absent
+            ;; a reify of java.util.Map: RT.get reads it through its get, and the
+            ;; default, if there is one, when containsKey says the key is absent
             ((and (reify-method-ref coll "get") (reify-declares-class? (jreify-protos coll) "java.util.Map"))
              (let ((g (reify-method-ref coll "get"))
                    (ck (or (reify-method-ref coll "containsKey")
                            (and abstract-class-method-hook (abstract-class-method-hook coll "containsKey")))))
-               (if ck
-                   (if (jolt-truthy? (jolt-invoke ck coll k)) (jolt-invoke g coll k) d)
-                   (let ((v (jolt-invoke g coll k))) (if (jolt-nil? v) d v)))))
+               (cond ((jolt-nil? d) (jolt-invoke g coll k))
+                     (ck (if (jolt-truthy? (jolt-invoke ck coll k)) (jolt-invoke g coll k) d))
+                     (else (let ((v (jolt-invoke g coll k))) (if (jolt-nil? v) d v))))))
             ;; a java.util.Map by an abstract class it declares (a proxy over
             ;; AbstractMap): RT.get reads it through Map.get
             ((and abstract-class-method-hook (abstract-class-method-hook coll "containsKey"))
-             => (lambda (ck) (if (jolt-truthy? (ck coll k))
+             => (lambda (ck) (if (or (jolt-nil? d) (jolt-truthy? (ck coll k)))
                                  (record-method-dispatch coll "get" (list->cseq (list k)))
                                  d)))
             ((declares-iface? coll "clojure.lang.ILookup") (abstract-method-throw coll "valAt"))
