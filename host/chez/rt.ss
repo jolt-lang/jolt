@@ -472,8 +472,9 @@
 ;; jolt_exe_end every main ends in too (stub/jolt_exe.h): it stops jolt's threads
 ;; and calls C's exit(), so a native library's exit handlers run whichever thread
 ;; ends the process, as on the JVM. Where a binary has none (script mode, Windows,
-;; a library in a host's process) it is libc's _exit. Skipping the Scheme unwind is
-;; right on its own terms: the JVM does not run finally blocks on System.exit either.
+;; a library in a host's process) it is libc's _exit. The Scheme frames are not
+;; unwound, as the JVM runs no finally on System.exit; the boot thread's handler
+;; sees to it there (concurrency.ss jolt-install-exit-handler!).
 ;;
 ;; The shutdown hooks and deleteOnExit paths run first on that path too, as the
 ;; JVM runs them for System.exit from any thread: the boot thread's exit reaches

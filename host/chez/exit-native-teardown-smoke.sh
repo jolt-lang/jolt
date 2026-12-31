@@ -330,7 +330,8 @@ cat > "$app/src/app/core.clj" <<EOF2
   (fx-init)
   (doto (Thread. (fn [] (fx-work))) (.setDaemon true) (.start))
   (Thread/sleep 100)
-  (System/exit 7))
+  ;; and no finally runs at the exit, which would give it another status
+  (try (System/exit 7) (finally (System/exit 8))))
 EOF2
 # built LABEL BUILD-FLAG
 built() {

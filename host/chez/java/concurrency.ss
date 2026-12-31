@@ -6974,6 +6974,11 @@
 ;; the console like any other output. Guarded: a hook that throws, or a broken
 ;; pipe on the flush, must not turn exit into a second crash.
 ;;
+;; Then the process ends from here, with no unwinding, as from any other thread
+;; (rt.ss jolt-exit-process): System.exit runs no finally on the JVM. Chez's own handler
+;; leaves by a continuation of the program's entry, so it finds the winders of that entry
+;; in force, those this was installed under, and has none to run.
+;;
 ;; Installed at RUN time, not as a top-level form. A standalone binary boots by
 ;; loading a boot file and then calling Sscheme_start, and whatever the boot
 ;; file's top-level forms left in exit-handler is not what is in force by the time
@@ -6992,12 +6997,14 @@
   (unless (jolt-exit-handler-installed)
     (jolt-exit-handler-installed #t)
     (jolt-cache-kernel-entries!)
-    (let ((base (exit-handler)))
+    (let ((base (exit-handler)) (entry (sa-winders)))
       (exit-handler
         (lambda args
           (guard (_ (#t #f)) (jolt-run-shutdown-hooks!))
           (guard (_ (#t #f)) (flush-output-port (current-output-port)))
           (guard (_ (#t #f)) (flush-output-port (current-error-port)))
+          (when (let tail? ((w (sa-winders))) (or (eq? w entry) (and (pair? w) (tail? (cdr w)))))
+            (sa-winders-set! entry))
           (apply base args)))))
   jolt-nil)
 

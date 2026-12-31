@@ -114,6 +114,14 @@ ends "a future after shutdown-agents is rejected" 0 "RejectedExecutionException"
 ends "a send after shutdown-agents returns the agent" 0 ":sent" \
   '(shutdown-agents) (println (try (send (agent 0) inc) :sent (catch Exception e (.getName (class e)))))'
 
+# System.exit leaves every frame where it is: no finally runs and no with-open closes,
+# on the main thread as on any other, whatever it would have done.
+ends "System/exit runs no finally: one that exits" 6 "" '(try (System/exit 6) (finally (System/exit 0)))'
+ends "System/exit runs no finally: one that throws" 6 "" '(try (System/exit 6) (finally (throw (ex-info "x" {}))))'
+ends "System/exit runs no finally: one that never ends" 6 "" '(try (System/exit 6) (finally @(promise)))'
+ends "System/exit closes no with-open" 6 "" \
+  '(with-open [c (reify java.io.Closeable (close [_] (System/exit 0)))] (System/exit 6))'
+
 # -- the other entry points wait the same way -----------------------------------
 run "$CAP" "$JOLT" -e '(future (Thread/sleep 1000) (println :done)) (shutdown-agents)'
 if [ "$rc" = 0 ] && printf '%s' "$out" | grep -q ":done"; then ok; else bad "-e waits for a pending future"; fi
