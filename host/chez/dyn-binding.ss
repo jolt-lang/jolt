@@ -49,10 +49,18 @@
 (define-record-type dyn-frame (fields owner alist (mutable cache)) (nongenerative dyn-frame-v1))
 (define dyn-cache-none (list 'dyn-cache-none))
 (define dyn-cache-empty (vector dyn-cache-none #f dyn-cache-none #f dyn-cache-none #f dyn-cache-none #f))
+;; What a binding of CELL to V leaves in the gate's flag (THE GATE below): #t, or 'nil
+;; as long as the var was only ever bound to nil. Every write to a binding goes
+;; through here first, a push and a set!.
+(define-syntax dyn-note-bound!
+  (syntax-rules ()
+    ((_ cell v)
+     (unless (eq? (var-cell-dyn-bound? cell) #t)
+       (var-cell-dyn-bound?-set! cell (if (jolt-nil? v) 'nil #t))))))
 (define (dyn-push-frame! pairs)
   (let loop ((p pairs))
     (when (pair? p)
-      (var-cell-dyn-bound?-set! (caar p) #t)
+      (dyn-note-bound! (caar p) (cdar p))
       (loop (cdr p))))
   (dyn-binding-stack (cons (make-dyn-frame (dyn-owner) pairs dyn-cache-empty) (dyn-binding-stack))))
 
@@ -257,6 +265,12 @@
                val)   ; no auto-deref — a var-cell value is the value, like JVM
             dyn-no-binding))
       dyn-no-binding))
+
+;; Does CELL read as nil on every thread? Its root is, and so was every binding it
+;; ever had: a var that a program rarely sets (*math-context*) is asked in two reads.
+(define-syntax var-cell-nil?
+  (syntax-rules ()
+    ((_ cell) (and (jolt-nil? (var-cell-root cell)) (not (eq? (var-cell-dyn-bound? cell) #t))))))
 
 ;; push-thread-bindings: frame is a jolt map of var-cell -> value. Validate each
 ;; var is ^:dynamic (matching JVM — non-dynamic vars throw), then fold into an
@@ -487,7 +501,7 @@
                  (throw-jvm (quote IllegalStateException)
                             (string-append "Can't change/establish root binding of: "
                                            (var-cell-name v) " with set")))
-                (else (dyn-check-owner f v) (set-cdr! (assq v (dyn-frame-alist f)) val) val))))
+                (else (dyn-check-owner f v) (dyn-note-bound! v val) (set-cdr! (assq v (dyn-frame-alist f)) val) val))))
       (jolt-cast-throw v "clojure.lang.Var" (jolt-null-invoke "clojure.lang.Var.set(Object)" "x"))))
 
 ;; alter-var-root: apply f to the current root plus args, atomically.

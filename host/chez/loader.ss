@@ -328,6 +328,7 @@
         ;; is reloaded too, as clojure.repl.deps/add-libs does
         (when frame
           (let ((bound (assq cell (dyn-frame-alist frame))))
+            (dyn-note-bound! cell new)
             (set-cdr! bound (if (eq? (cdr bound) old) new (add (cdr bound)))))))
       (set! aot-readers-digest-memo 'unset)
       ;; eagerly load each reader fn's namespace so the rewritten call resolves.
