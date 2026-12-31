@@ -260,6 +260,37 @@
 (runs "a shape and a long of one name" (compile! "tied" '[^longs [a n] ^long n] '[i n] '(aset a i n)) [[:long [0 0 0]] 2]
       (refused? 'IllegalArgumentException #"n is 2 and 3 in a"))
 
+;; a program may have a v12 of its own when that is what gensym makes next, for the
+;; names the macros and the analyzer put around its code: it is the kernel that any
+;; other names give
+(defn upcoming
+  "The names gensym makes next with these prefixes."
+  [prefixes]
+  (let [at (inc (parse-long (subs (name (gensym "x")) 1)))]
+    (vec (for [p prefixes k (range 40)] (symbol (str p (+ at k)))))))
+(defn any-names
+  "f makes a kernel of names and the ^long parameters of those names: its code for
+  the names gensym is about to make with prefixes is its code for others."
+  [what prefixes f]
+  (let [code (fn [names]
+               (try (hash (keep :msl (tree-seq coll? seq (binding [*ns* (the-ns 'gpu-test)]
+                                                           (f names (mapv #(with-meta % {:tag 'long}) names))))))
+                    (catch Throwable t (ex-message t))))
+        want (code (mapv #(symbol (str "q" %)) (range (* 40 (count prefixes)))))]
+    (check= (str "the names in " what) [true want] [(integer? want) (code (upcoming prefixes))])))
+(any-names "a kernel" ["v" "a" "lim" "_"]
+           (fn [names longs]
+             (gpu/compile-kernel (into '[^longs [o n] ^longs [a _]] longs) '[i n]
+                                 [(list 'let '[[x [y z]] [i [1 2]] w (m/mv [[1 2] [3 4]] [5 6])]
+                                        (list 'dotimes '[j 2] (list 'aset 'o 'i (list* 'bit-xor 'x 'y 'z 'j '(nth w 0) '(nth w 1) '(aget a j) names))))])))
+(any-names "a fold" ["n" "size" "out" "chunk" "acc" "end"]
+           (fn [names longs] (macroexpand-1 (list 'gpu/fold '+ longs '[i 3] (list* 'bit-xor 'i names)))))
+(doseq [options [[] [:inclusive true]]]
+  (any-names (str "a scan " options) '[n w parts from start chunk end j l m acc a b out z init]
+             (fn [names longs] (macroexpand-1 (list* 'gpu/scan! '+ 0 longs '[i 3] (list* 'bit-xor 'i names) 'o options)))))
+(any-names "keep-indices!" '[n start counts found m w chunk end k]
+           (fn [names longs] (macroexpand-1 (list 'gpu/keep-indices! longs '[i 3] (list '= 5 (list* 'bit-xor 'i names)) 'o))))
+
 ;; vectors in the body
 (defnative rotate [v] (let [x (nth v 0) y (nth v 1)] [(- y) x]))
 (runs "vectors" (compile! "vectors" '[^longs [a n 2]] '[i n]

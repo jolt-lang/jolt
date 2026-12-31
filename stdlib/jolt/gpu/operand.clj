@@ -6,7 +6,8 @@
 
   who is the name of the namespace that raises."
   (:require [clojure.walk :as walk]
-            [jolt.gpu :as gpu]))
+            [jolt.gpu :as gpu]
+            [jolt.native.ast :as ast]))
 
 (defn- illegal! [who & msg]
   (throw (IllegalArgumentException. (apply str who ": " msg))))
@@ -78,13 +79,13 @@
   in which a buffer's name is its element: [out expr ...]. Runs over the elements
   in order, or, when one is a view with gaps, over three dimensions."
   [scalars bufs sets]
-  (let [element (into {} (map (juxt identity #(gensym (name %)))) bufs)
+  (let [element (into {} (map (juxt identity ast/hidden)) bufs)
         outs (partition 2 sets)
         read? (set (filter symbol? (tree-seq coll? seq (map second outs))))
         body (fn [idx]
                `(let [~@(mapcat (fn [b] [(element b) `(aget ~b ~@idx)]) (filter read? bufs))]
                   ~@(for [[out expr] outs] `(aset ~out ~@idx ~(walk/postwalk-replace element expr)))))
-        [i j k d h w] (map gensym '[i j k d h w])
+        [i j k d h w] (map ast/hidden '[i j k d h w])
         floats (fn [v] (with-meta v {:tag 'floats}))]
     `(if (and ~@(map (fn [b] `(dense? ~b)) bufs))
        (gpu/kernel [~@scalars ~@(map floats bufs)] [~i (alength ~(ffirst outs))] ~(body [i]))

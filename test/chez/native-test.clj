@@ -1788,6 +1788,17 @@
           [(spec-pos-1 10 1) (spec-pos-2 1 10) (spec-pos-2 1 10) (spec-pos-1 10 1) (spec-pos-1 1 10)]
           [9 -9 -9 9 -9])
 
+;; parameters named as gensym is about to name what the expansion binds are still
+;; the parameters
+(let [at (inc (parse-long (subs (name (gensym "x")) 1)))
+      names (mapv #(symbol (str "variant" (+ at %))) (range 12))
+      params (into ['n] names)
+      site (list 'jolt.native/native (with-meta (mapv #(with-meta % {:tag 'long}) params) {:specialize '[n]})
+                 (list* '- params))
+      f (eval (list 'fn* params (macroexpand-1 site)))]
+  (check-eq "a specialized region's parameters keep their values whatever their names"
+            (outcome (fn [_] (apply f 1000 (range 12))) nil) {:value 934}))
+
 ;; a site whose budget is spent looks its values up and runs the region as
 ;; written for the rest, with no lock and no compile
 (defn spec-budget [n x] (jolt.native/native ^{:specialize [n] :max-variants 2} [^long n ^long x] (+ (* n 100) x)))

@@ -912,7 +912,7 @@
           [t sig] (read-only "fold" params ranges expr #{:long :double} "expression must be a number" &form)
           extent (shift-params (:extent sig) 3)
           i (first ranges)
-          [n size out c acc end] (map gensym ["n" "size" "out" "chunk" "acc" "end"])
+          [n size out c acc end] (map ast/hidden '[n size out chunk acc end])
           k (compile-kernel
              (into [(bounded n 1) (bounded size 1) (hinted out (if (= t :long) 'longs 'floats))] params)
              [c (list 'clojure.core/alength out)]
@@ -1035,7 +1035,7 @@
           tag (or (:tag (meta out)) array)
           _ (when-not (contains? (if (= t :long) '#{longs ints bytes} '#{floats}) tag)
               (ast/fail &form (str "gpu/scan! cannot store " (name number) "s in a buffer hinted ^" tag)))
-          [n w parts from start c end j l m acc a b o z begin] (map gensym '[n w parts from start chunk end j l m acc a b out z init])
+          [n w parts from start c end j l m acc a b o z begin] (map ast/hidden '[n w parts from start chunk end j l m acc a b out z init])
           i (first ranges)
           f-type (when (symbol? f)
                    (:type (:body (check/check-kernel [(hinted a number) (hinted b number)] [z 1] [(list f a b)] &form))))
@@ -1101,7 +1101,7 @@
   bounds-checks the flat index. Every index is checked, so starts and found that
   disagree raise."
   [starts width found out tag]
-  (let [[s w f o m n total k c lo hi mid at] (map gensym '[starts w found out m n total k chunk lo hi mid at])]
+  (let [[s w f o m n total k c lo hi mid at] (map ast/hidden '[starts w found out m n total k chunk lo hi mid at])]
     `(let [~s ~starts ~w ~width ~f ~found ~o ~out]
        (kernel [~(hinted [s m] 'longs) ~(bounded w 1) ~(hinted [f n] 'ints) ~(hinted [o total] tag)]
                [~k ~total]
@@ -1157,7 +1157,7 @@
   [params ranges test out]
   (binding [ast/*line* (:line (meta &form))]
     (let [[_ sig] (read-only "keep-indices!" params ranges test #{:bool} "test must be true or false" &form)
-          [n start counts found m w c end k] (map gensym '[n start counts found m w chunk end k])
+          [n start counts found m w c end k] (map ast/hidden '[n start counts found m w chunk end k])
           i (first ranges)
           find-kept (compile-kernel
                      (into [(bounded n 1) (bounded start 0) (hinted [counts m] 'longs) (hinted [found m w] 'ints)] params)

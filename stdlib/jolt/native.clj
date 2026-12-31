@@ -134,7 +134,7 @@
     (if-not spec
       generic
       (let [keep-params (vec (remove (comp (set spec) #(with-meta % nil)) params))
-            f (gensym "variant")
+            f (ast/hidden "variant")
             names (mapv #(with-meta % nil) params)
             ;; the generic C is positional, so a site is what it specializes by
             ;; POSITION: two regions with the same C that specialize a param of

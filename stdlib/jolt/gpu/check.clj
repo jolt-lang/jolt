@@ -326,7 +326,7 @@
         (ast/fail p (str "the shape of " nm " is a name or a positive constant for each dimension")))
       (when-not (vector? @t) (ast/fail p (str nm " has a shape, so it is ^floats, ^bytes, ^ints or ^longs"))))
     {:name (with-meta nm nil) :id (fresh) :type (if (vector? p) (conj @t (count shape)) @t)
-     :shape (when (vector? p) (mapv #(cond (= '_ %) (gensym "_") (symbol? %) (with-meta % nil) :else %) shape))
+     :shape (when (vector? p) (mapv #(cond (= '_ %) (ast/hidden "_") (symbol? %) (with-meta % nil) :else %) shape))
      ;; bounds the caller expects of a long: the guard checks them
      :range (:jolt.gpu/range (meta p))}))
 
