@@ -375,6 +375,14 @@
 ;;                      inline, as it does a String's, so the two cost the same
 ;;                      (~1.3).
 ;;
+;;   some-chunk         `some` walks its source's seq, and reads a chunk (a range,
+;;   some-array         a realized lazy seq) or an array in place, by index
+;;                      (natives-seq.ss core-some), so each costs what a vector
+;;                      of the same elements does; a first and a next for each
+;;                      element cost twice that and more. some-alloc counts the
+;;                      bytes: a set, a map and an array give it no cell that
+;;                      their reduce does not make.
+;;
 (ns fastpath-ratio-test
   (:require [clojure.core.protocols :as p]
             [clojure.data.json :as json]
@@ -1404,6 +1412,25 @@
           #(dotimes [_ 2000] (gate-scan-unhinted gate-scan-untyped))
           ;; 1.24 after, 2.1-2.45 before
           1.8)
+
+  (let [miss #(= % :zz)
+        by-reduce (fn [src] (reduce (fn [_ x] (let [v (miss x)] (if v (reduced v) nil))) nil src))
+        r (range 1000) v (vec r) a (object-array r)]
+    (judge! "some-chunk"
+            #(dotimes [_ 2000] (some miss v))
+            #(dotimes [_ 2000] (some miss (range 1000)))
+            1.5)
+    (judge! "some-array"
+            #(dotimes [_ 2000] (some miss v))
+            #(dotimes [_ 2000] (some miss a))
+            1.5)
+    (let [per (fn [f src] (quot (reduce min (repeatedly 5 #(bytes-of (fn [] (f src))))) 1000))
+          srcs [(set r) (zipmap r r) (into (sorted-set) r) a (long-array 1000)]
+          by-some (mapv #(per (fn [s] (some miss s)) %) srcs)
+          by-red (mapv #(per by-reduce %) srcs)]
+      (check! "some-alloc" (every? true? (map #(<= %1 (+ %2 8)) by-some by-red))
+              (format "bytes an element over a set, a map, a sorted set, an object and a long array: some %s, reduce %s (want no more)"
+                      by-some by-red))))
 
   ;; These two last, since what they register stays for the rest of the process.
   ;; Once a program extends CollReduce to any class of the host's, a reduce asks
