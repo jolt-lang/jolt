@@ -924,7 +924,7 @@
                          (sa-foreign-free buf)
                          (proc-c-close fd))
                        (lambda () (proc-poller-cancel! fd))
-                       (lambda () (proc-fd-waiting fd)))))
+                       (lambda () (fd-waiting fd)))))
 ;; -> #t with the operation counted, or #f when the port is already shut
 (define (proc-fd-enter! l)
   (jolt-with-mutex (proc-fd-life-mutex l)
@@ -982,6 +982,10 @@
   (proc-fd-guardian port l)
   (jolt-with-mutex proc-fd-lives-mutex (hashtable-set! proc-fd-lives port l))
   port)
+;; An input port also answers how much a read would take without waiting
+;; (io-streams.ss port-probe!): nothing once it is shut.
+(define (proc-fd-register-input! port l waiting)
+  (proc-fd-register! (port-probe! port 'waiting (lambda () (proc-fd-op l (lambda () 0) waiting))) l))
 (define (proc-fd-life-of port)
   (jolt-with-mutex proc-fd-lives-mutex (hashtable-ref proc-fd-lives port #f)))
 
@@ -1016,7 +1020,7 @@
   (let* ((l (proc-fd-life-new fd))
          (buf (proc-fd-life-buf l))
          (scratch (proc-scratch-copier)))
-    (proc-fd-register!
+    (proc-fd-register-input!
       (make-custom-binary-input-port
         (string-append "process-fd-" (number->string fd))
         (lambda (bv start n)
@@ -1046,7 +1050,8 @@
                           (else 0)))))))))
         #f #f
         (lambda () (proc-fd-shut! l)))
-      l)))
+      l
+      (proc-fd-life-waiting l))))
 ;; a write to the stdin of a child that has exited, which the JDK closed with it
 (define (proc-shut-write) (io-throw "Stream closed"))
 (define (proc-fd-output-port fd)
@@ -1087,15 +1092,6 @@
 ;; read does not keep its pipes until a collection -- the JDK closes them at
 ;; exit. With bytes waiting, or a read in flight, the reader's EOF (or the
 ;; guardian) releases it instead, and nothing it could still read is lost.
-(define (proc-fd-waiting fd)
-  (let ((f (fionread-proc)))
-    (and f
-         (let* ((out (sa-foreign-alloc 4))
-                (n (guard (_ (#t #f))
-                     (sa-foreign-set! 'int out 0 0)
-                     (and (>= (f fd fionread-request out) 0) (sa-foreign-ref 'int out 0)))))
-           (sa-foreign-free out)
-           n))))
 (define (proc-fd-shut-if-idle! l)
   (when (jolt-with-mutex (proc-fd-life-mutex l)
           (and (not (proc-fd-life-shut? l))
@@ -1688,6 +1684,8 @@
   "kernel32.dll" "GetProcessId" (void*) unsigned-32)
 (define-win32-proc proc-win-open-process
   "kernel32.dll" "OpenProcess" (unsigned-32 int unsigned-32) void*)
+(define-win32-proc proc-win-peek-named-pipe
+  "kernel32.dll" "PeekNamedPipe" (void* void* unsigned-32 void* void* void*) int)
 (define-win32-proc proc-win-last-error
   "kernel32.dll" "GetLastError" () unsigned-32)
 (define-win32-proc proc-win-create-file
@@ -2035,7 +2033,7 @@
   (let*-values (((l nread) (proc-win-life h))
                 ((buf) (proc-fd-life-buf l))
                 ((scratch) (proc-scratch-copier)))
-    (proc-fd-register!
+    (proc-fd-register-input!
       (make-custom-binary-input-port
         (string-append "process-handle-" (number->string h))
         (lambda (bv start n)
@@ -2055,7 +2053,16 @@
                         got)))))))
         #f #f
         (lambda () (proc-fd-shut! l)))
-      l)))
+      l
+      (lambda () (proc-win-waiting h)))))
+;; The bytes waiting in the pipe H, or #f for a HANDLE that is no pipe.
+(define (proc-win-waiting h)
+  (let ((peek (proc-win-peek-named-pipe)))
+    (and peek
+         (let* ((out (sa-foreign-alloc 4))
+                (n (and (not (= 0 (peek h 0 0 0 out 0))) (sa-foreign-ref 'unsigned-32 out 0))))
+           (sa-foreign-free out)
+           n))))
 
 (define (proc-win-output-port h)
   (proc-fd-collect-released!)

@@ -2637,7 +2637,7 @@
                              (make-custom-binary-output-port fp write! get-position set-position! close)))
                  (else (make-custom-binary-input/output-port
                         fp read! write! get-position set-position! close)))))
-      (port-size-probe! port (lambda () (fc-win32-size h fp)))   ; available, skip (io-streams.ss)
+      (port-probe! port 'size (lambda () (fc-win32-size h fp)))   ; available, skip (io-streams.ss)
       (vector port
               (lambda (port) (fc-win32-size h fp))
               ;; SetEndOfFile cuts at the file pointer, so move it there and back

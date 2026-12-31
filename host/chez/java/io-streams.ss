@@ -269,24 +269,35 @@
                             (and (>= c 0) c))))))
            (sa-foreign-free out)
            n))))
+;; A custom port keeps its state in closures nothing outside can ask, so what is
+;; made as one registers how to answer for it: 'size, the size of the file behind
+;; it; 'waiting, how many bytes a read would take without blocking, or #f; 'ready,
+;; whether there are any.
+(define port-probes (make-weak-eq-hashtable))   ; port -> alist
+(define port-probes-mu (make-mutex))
+(define (port-probe! port question answer)
+  (jolt-with-mutex port-probes-mu
+    (hashtable-set! port-probes port
+      (cons (cons question answer) (hashtable-ref port-probes port '()))))
+  port)
+(define (port-probe port question)
+  (let ((e (assq question (jolt-with-mutex port-probes-mu (hashtable-ref port-probes port '())))))
+    (and e (cdr e))))
+;; What the kernel holds for PORT, or #f when nothing can say.
+(define (port-fionread port)
+  (cond ((port-probe port 'waiting) => (lambda (waiting) (waiting)))
+        (else
+         (let ((fd (guard (_ (#t #f)) (port-file-descriptor port))))
+           (and fd (fixnum? fd) (fx>=? fd 0) (fd-waiting fd))))))
+;; The size of the file behind PORT, or #f when it is not a seekable file.
+(define (port-file-size port)
+  (cond ((port-probe port 'size) => (lambda (size) (size)))
+        ((port-has-port-length? port) (port-length port))
+        (else #f)))
 ;; What is left of a seekable source, or #f when it is not one. The two
 ;; predicates are not a promise: a port over a SOCKET descriptor answers #t to
 ;; both and then raises ESPIPE ("illegal seek") from port-position, so this asks
 ;; by trying rather than by asking.
-;; A custom port over a file (nio-file.ss fc-win32-port, a HANDLE on Windows)
-;; has no port-length of its own, so it registers how to ask its file's size
-;; here, the way Reader ports register a ready probe below.
-(define port-size-probes (make-weak-eq-hashtable))
-(define port-size-probes-mu (make-mutex))
-(define (port-size-probe! port size)
-  (jolt-with-mutex port-size-probes-mu (hashtable-set! port-size-probes port size))
-  port)
-;; The size of the file behind PORT, or #f when it is not a seekable file.
-(define (port-file-size port)
-  (cond ((jolt-with-mutex port-size-probes-mu (hashtable-ref port-size-probes port #f))
-         => (lambda (size) (size)))
-        ((port-has-port-length? port) (port-length port))
-        (else #f)))
 (define (port-remaining port)
   (guard (_ (#t #f))
     (and (port-has-port-position? port)
@@ -338,21 +349,13 @@
 ;; --- will a read block? -------------------------------------------------------
 ;; Reader.ready() has to see through the layers a Reader is made of: the
 ;; decoder's own read-ahead, the byte port under it, and — for InputStreamReader
-;; — the java.io stream under THAT. A custom Chez port keeps that state in a
-;; closure nothing outside can ask (input-port-ready? on one raises), so each
-;; custom port jolt builds for a Reader registers how to ask it here.
-(define port-ready-probes (make-weak-eq-hashtable))
-(define port-ready-probes-mu (make-mutex))
-(define (port-ready-probe! port probe)
-  (jolt-with-mutex port-ready-probes-mu (hashtable-set! port-ready-probes port probe))
-  port)
-(define (port-ready-probe port)
-  (jolt-with-mutex port-ready-probes-mu (hashtable-ref port-ready-probes port #f)))
+;; — the java.io stream under THAT. input-port-ready? on a custom Chez port
+;; raises, so each one jolt builds for a Reader registers a 'ready probe (above).
 ;; Would reading a byte from BP answer without blocking?
 (define (byte-port-ready? bp)
   (guard (_ (#t #f))
     (cond ((fx>? (port-buffered bp) 0) #t)
-          ((port-ready-probe bp) => (lambda (probe) (probe)))
+          ((port-probe bp 'ready) => (lambda (ready?) (ready?)))
           (else (> (port-available bp) 0)))))
 
 ;; InputStream.skip over a file moves the position instead of reading the bytes
@@ -1024,13 +1027,13 @@
     ;; Ready when a whole character already sits in lo..hi (or the source is
     ;; finished, and the tail is answered as it stands), or when the byte
     ;; source itself has more.
-    (port-ready-probe!
+    (port-probe!
      (make-custom-textual-input-port
       id read!
       (and (port-has-port-position? bp) get-pos)
       (and (port-has-set-port-position!? bp) set-pos!)
       (lambda () (close-port bp)))
-     (lambda ()
+     'ready (lambda ()
        (or (and (fx<? lo hi) (or src-eof? (fx>? (%utf8-chunk-boundary buf lo hi) lo)))
            (byte-port-ready? bp))))))
 
@@ -1176,7 +1179,7 @@
       (char-reader-pending-lf! self #f))
     (or (pair? (char-reader-replay self))
         (fx>? (port-buffered port) 0)
-        (cond ((port-ready-probe port) => (lambda (probe) (probe)))
+        (cond ((port-probe port 'ready) => (lambda (ready?) (ready?)))
               (else (guard (_ (#t #f)) (input-port-ready? port)))))))
 
 ;; One character at a time, through the generic array setter — the shape every
@@ -1958,7 +1961,7 @@
       ((or (string=? cs "iso-8859-1") (string=? cs "us-ascii"))
        (let ((top (if (string=? cs "us-ascii") 127 255))
              (buf (make-bytevector 4096)))
-         (port-ready-probe!
+         (port-probe!
           (make-custom-textual-input-port id
            (lambda (str start count)
              (let ((n (get-bytevector-some! bp buf 0 (fxmin count 4096))))
@@ -1972,7 +1975,7 @@
                        (string-set! str (fx+ start i) (if (fx<=? b top) (integer->char b) #\xFFFD)))))))
            #f #f
            (lambda () (close-port bp)))
-          (lambda () (byte-port-ready? bp)))))
+          'ready (lambda () (byte-port-ready? bp)))))
       (else
        ;; Decoded as the bytes arrive (make-java-decoder, natives-str.ss): a
        ;; read blocks only while nothing at all is decoded, so a reader over a
@@ -2002,7 +2005,7 @@
                (set! buf big)))
            (let ((got (get-bytevector-some! bp buf hi (fx- (bytevector-length buf) hi))))
              (if (eof-object? got) (set! src-eof? #t) (set! hi (fx+ hi got)))))
-         (port-ready-probe!
+         (port-probe!
           (make-custom-textual-input-port id
            (lambda (str start count)
              (let loop ()
@@ -2018,7 +2021,7 @@
                  (else (refill!) (loop)))))
            #f #f
            (lambda () (finish) (close-port bp)))
-          (lambda ()
+          'ready (lambda ()
             (or (fx<? pos (string-length text))
                 (and src-eof? (not done?))
                 (byte-port-ready? bp)))))))))
@@ -3617,7 +3620,7 @@
    ;; ready when a block is still here, or when the stream's own available says
    ;; more is — a PipedInputStream's queue, a socket's kernel count
    (values
-   (port-ready-probe!
+   (port-probe!
     (make-custom-binary-input-port
      "stream-source"
      (lambda (bv start count)
@@ -3645,7 +3648,7 @@
      ;; closes this port except a caller that owns the stream -- a copy or a
      ;; drain through it leaves it open.
      (lambda () (record-method-dispatch in "close" jolt-nil)))
-    (lambda ()
+    'ready (lambda ()
       (or (fx<? pos lim)
           (> (jnum->exact (record-method-dispatch in "available" jolt-nil)) 0))))
    (lambda () (fx- lim pos)))))
@@ -3839,7 +3842,7 @@
           (unless (eof-object? n) (set! end (+ end n))))))
     (define (open-replay-port! src)
       (set! replay-port
-        (port-ready-probe!
+        (port-probe!
          (make-custom-binary-input-port
           "buffered-stream"
           (lambda (bv start count)
@@ -3851,7 +3854,7 @@
           (lambda () pos)
           (lambda (at) (set! pos at))
           #f)
-         (lambda () (or (< pos end) (> (source-available) 0)))))
+         'ready (lambda () (or (< pos end) (> (source-available) 0)))))
       (vector-set! (jhost-state self) 0 replay-port))
     (set! self
       (make-in-stream-over wrapped source-slot
