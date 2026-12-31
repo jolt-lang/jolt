@@ -60,7 +60,7 @@
                                          host-call-node
                                          binding-unbox-kind prim-init-cast-kind prim-cast-node]]
             [jolt.analyzer.tree :refer [check-recur-tails! check-recur-tails-since! recur-mark count-recur! fn-free-names check-fn-arities uniquify-params
-                                        macro-trail-attr macro-fn-arities]]
+                                        loop-with-distinct-names macro-trail-attr macro-fn-arities]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
             [jolt.analyzer.native :refer [native-form? analyze-native-region]]
@@ -1145,7 +1145,10 @@
    "throw"   (fn [ctx _ form items env] (analyze-throw ctx form items env))
    "def"     (fn [ctx _ _ items env] (analyze-def ctx items env))
    "let*"    (fn [ctx _ form items env] (analyze-let* ctx form items env))
-   "loop*"   (fn [ctx _ form items env] (analyze-loop* ctx form items env))
+   "loop*"   (fn [ctx _ form items env]
+               (if-let [f (loop-with-distinct-names items (binding-vector items) gen-name)]
+                 (analyze ctx f env)
+                 (analyze-loop* ctx form items env)))
    "recur"   (fn [ctx _ form items env] (analyze-recur ctx form items env))
    "try"     (fn [ctx _ form items env] (analyze-try-positioned ctx form items env))
    ;; (monitor-enter x) / (monitor-exit x) — the bare halves of `locking`, which
