@@ -271,7 +271,7 @@
 
 ;; Evaluate EXPR (a string of one-or-more forms) with *command-line-args* bound
 ;; to app-args. print? echoes the final value (blank for nil), as `-e` does; a
-;; `-` stdin PROGRAM runs as a script and suppresses it.
+;; `-` stdin PROGRAM runs as a script: no echo, and a load's frame inside the entry's.
 ;; Reads, compiles, and evals each top-level form in sequence — NOT batch-wrapped
 ;; in (do …) — so each form is visible to the next, matching JVM and file-load
 ;; semantics. *allow-unresolved-vars* defaults to false; an unresolved bare symbol
@@ -338,51 +338,46 @@
                                a))
                          (cdr items)))))
           form))
-    ;; clojure.main wraps every entry — repl, -e, -m — in with-bindings, so a
-    ;; top-level (set! *warn-on-reflection* true) has a thread-local slot to
-    ;; write. jolt's REPL already binds them; -e (and the `-` stdin script, which
-    ;; comes through here too) bound only *command-line-args*, so the same
-    ;; expression that works from a file or the REPL raised "Can't
-    ;; change/establish root binding" here.
-    ;; Both frames are scoped, not bracketed by hand: a form that throws mid-loop
+    ;; Both are named jolt-, which keeps their frames out of a program's trace
+    ;; (source-registry.ss srcreg-plumbing-name?).
+    (define (jolt-run-forms)
+      (parameterize ((jolt-form-occurrences (make-hashtable string-hash string=?)))
+        (let ((locate (make-ce-locator expr)))
+          (let loop ((i 0) (result jolt-nil))
+            (if (>= i end)
+                result
+                ;; rdr-read-top: a stray close delimiter is an unmatched-delimiter error
+                ;; once the forms before it have run, as clojure.main -e has it, not end
+                ;; of input
+                (let-values (((form j) (jolt-read-stable expr i (chez-current-ns)
+                                                         (lambda () (rdr-read-top expr i end)))))
+                  (cond
+                    ((<= j i) result)
+                    ((rdr-eof? form) (loop j result))
+                    (else
+                     (ce-enter-unpositioned! form locate expr i end #f)
+                     ;; Compile each form in the CURRENT ns, re-read per form (like
+                     ;; load-jolt-file) — an (ns …) form switches it, so a later
+                     ;; (refer …)/def and its use land in the same namespace. Hardcoding
+                     ;; "user" lost mappings a runtime refer added to the switched-to ns
+                     ;; (jolt#… stdin ns-switch bug). Evaluated, as clojure.main -e does.
+                     (loop j (ce-eval-sited
+                               (maybe-quote-require-args
+                                 (if (ldr-data-readers?) (ldr-apply-readers form) form))
+                               (chez-current-ns)))))))))))
+    ;; A script's last value is not looked at: rendering it would run a lazy seq.
+    (define (jolt-run-and-echo)
+      (if print?
+          (let ((s (jolt-repl-str (jolt-run-forms))))
+            (unless (string=? s "") (display s) (newline)))
+          (jolt-with-ns-load-vars jolt-run-forms)))
+    ;; The frames are scoped, not bracketed by hand: a form that throws mid-loop
     ;; used to skip the pops and leave them standing for the rest of the thread.
     ;; That is invisible from `-e`, which exits through the uncaught handler, but
     ;; run-expr-string is also the -M/-A/-Sdeps re-dispatch path, which does not.
     (jolt-with-thread-bindings
       (jolt-hash-map (jolt-var "clojure.core" "*command-line-args*") cla)
-      (lambda ()
-       (jolt-with-entry-vars
-        (lambda ()
-    (let ((result (parameterize ((jolt-form-occurrences (make-hashtable string-hash string=?)))
-                  (let ((locate (make-ce-locator expr)))
-                  (let loop ((i 0) (result jolt-nil))
-                    (if (>= i end)
-                        result
-                        ;; rdr-read-top: a stray close delimiter is an
-                        ;; unmatched-delimiter error once the forms before it
-                        ;; have run, as clojure.main -e has it, not end of input
-                        (let-values (((form j) (jolt-read-stable expr i (chez-current-ns)
-                                                               (lambda () (rdr-read-top expr i end)))))
-                          (if (> j i)
-                              (loop j (if (rdr-eof? form)
-                                          result
-                                          ;; Compile each form in the CURRENT ns, re-read
-                                          ;; per form (like load-jolt-file) — an (ns …) form
-                                          ;; switches it, so a later (refer …)/def and its
-                                          ;; use land in the same namespace. Hardcoding
-                                          ;; "user" lost mappings a runtime refer added to
-                                          ;; the switched-to ns (jolt#… stdin ns-switch bug).
-                                          (begin
-                                            (ce-enter-unpositioned! form locate expr i end #f)
-                                            ;; evaluated, as clojure.main -e does
-                                            (ce-eval-sited
-                                              (maybe-quote-require-args
-                                                (if (ldr-data-readers?) (ldr-apply-readers form) form))
-                                              (chez-current-ns)))))
-                              result))))))))
-      (let ((s (jolt-repl-str result)))
-        (when (and print? (not (string=? s "")))
-          (display s) (newline))))))))))
+      (lambda () (jolt-in-entry-vars jolt-run-and-echo)))))
 
 ;; Expose the evaluator (and the stdin reader it pairs with) to Clojure. jolt.main's
 ;; -e arm — the project-aware path, reached from -Sdeps/-A/-M, an alias's
@@ -532,10 +527,7 @@
       ;; value is not echoed, like `clojure -M -`); args after it are the argv.
       ((and (pair? cli-args) (string=? (car cli-args) "-")
             (not (jolt-project-deps-edn?)))
-       ;; a script, so a load's frame around the entry's
-       (jolt-with-ns-load-vars
-         (lambda ()
-           (jolt-run-expr-string (jolt-read-all-stdin) (drop-end-of-options (cdr cli-args)) #f))))
+       (jolt-run-expr-string (jolt-read-all-stdin) (drop-end-of-options (cdr cli-args)) #f))
       ;; otherwise dispatch the argv through jolt.main/-main
       (else
        (when (jolt-cli-build-cmd? cli-args)

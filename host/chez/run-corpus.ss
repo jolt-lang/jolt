@@ -154,6 +154,11 @@
 (define crash-keys (make-hashtable string-hash string=?))
 (define (bucket! ht k) (hashtable-set! ht k (+ 1 (hashtable-ref ht k 0))))
 
+;; A case's own stdout (a (println ...) side effect) is discarded, so it can't
+;; pollute the gate report — as if the case ran in its own process.
+(define (corpus-eval src)
+  (parameterize ((current-output-port (open-output-string))) (jolt-compile-eval src "user")))
+
 (define t0 (current-time))
 (let loop ((i 0))
   (when (< i (pvec-count corpus))
@@ -169,11 +174,9 @@
         ;; jolt side and only certify checked the JVM half, so a jolt-side
         ;; behavioral regression on a :throws row was invisible.)
         ((eq? ev-src kw-throws)
-         (let* ((sink (open-output-string))
-                (outcome (guard (e (#t 'raised))
-                           (parameterize ((current-output-port sink))
-                             (jolt-compile-eval av-src "user"))
-                           'returned)))
+         (let ((outcome (guard (e (#t 'raised))
+                          (jolt-with-entry-vars (lambda () (corpus-eval av-src)))
+                          'returned)))
            (if (eq? outcome 'raised)
                (set! throws (+ throws 1))
                (cond
@@ -186,15 +189,15 @@
          (guard (e (#t (let ((r (crash-reason (zj-clean (zj-err->str e)))))
                          (bucket! crash-keys r)
                          (set! crashes (cons (cons label r) crashes)))))
-           ;; discard a case's own stdout (a (println ...) side effect) so it can't
-           ;; pollute the gate report — as if the case ran in its own process.
-           (let* ((sink (open-output-string))
-                  (av (parameterize ((current-output-port sink)) (jolt-compile-eval av-src "user")))
-                  (ev (parameterize ((current-output-port sink)) (jolt-compile-eval ev-src "user"))))
-             (cond
-               ((jolt= ev av) (set! pass (+ pass 1)))
-               ((hashtable-ref known-fail label #f) (set! known-hit (cons label known-hit)))
-               (else (set! diverged (cons (cons label (zj-clean (jolt-final-str av))) diverged))))))
+           ;; under the vars clojure.main binds, as the reference has them, and
+           ;; compared there too: = realizes what a row left lazy
+           (jolt-with-entry-vars
+             (lambda ()
+               (let* ((av (corpus-eval av-src)) (ev (corpus-eval ev-src)))
+                 (cond
+                   ((jolt= ev av) (set! pass (+ pass 1)))
+                   ((hashtable-ref known-fail label #f) (set! known-hit (cons label known-hit)))
+                   (else (set! diverged (cons (cons label (zj-clean (jolt-final-str av))) diverged))))))))
          (zj-reset!))))
     (loop (+ i stride))))
 
@@ -273,7 +276,7 @@
 (define floor (if limit 0 base-floor))
 (define crash-gate-fails (and (not limit) (or (pair? crash-new) (pair? crash-stale))))
 (when (or (> (length diverged) 0) (< pass floor) crash-gate-fails)
-  (printf "REGRESSION: pass ~a < floor ~a, ~a new divergence(s), ~a new / ~a stale crash(es)\n"
+  (printf "REGRESSION: pass ~a (floor ~a), ~a new divergence(s), ~a new / ~a stale crash(es)\n"
           pass floor (length diverged) (length crash-new) (length crash-stale)))
 (flush-output-port)
 (exit (if (or (> (length diverged) 0) (< pass floor) crash-gate-fails) 1 0))
