@@ -3713,14 +3713,15 @@
 (def-var! "clojure.core" "flush" jolt-flush)
 
 ;; --- with-open's close seam (__close): a map-like value closes via its :close
-;; fn; a jhost reader/writer/file via its .close method (a no-op here); anything
-;; else is an error. The :close keyword is interned once here: with-open closes
-;; through this on every exit, and interning it per call (a string hash and an
-;; intern-table probe) was a measurable share of a short-lived ffi arena.
+;; fn; a jhost reader/writer/file via its .close method (a no-op here); nil is the
+;; NullPointerException of (.close nil), and anything else an error. The :close
+;; keyword is interned once here: with-open closes through this on every exit, and
+;; interning it per call (a string hash and an intern-table probe) was a measurable
+;; share of a short-lived ffi arena.
 (define io-kw-close (keyword #f "close"))
 (define (jolt-close x)
   (cond
-    ((jolt-nil? x) jolt-nil)
+    ((jolt-nil? x) (record-method-dispatch x "close" jolt-nil))
     ((and (jhost? x) (or (pushback-reader-tag? (jhost-tag x))
                          (text-sink-tag? (jhost-tag x))
                          (string=? (jhost-tag x) "string-reader")))

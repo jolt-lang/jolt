@@ -13,7 +13,8 @@
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?* site-entry
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
                      debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames? var-cache?]]
-            [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* hoist-const hoist-const-per-site]]
+            [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* *fn-pool* emit-in-fn-pool hoist-const
+                                               hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses captures-read]]
             [jolt.backend-scheme.fnsrc
              :refer [*fnsrc-def-init?* *fnsrc-ns* *fnsrc-regs* fnsrc-maker-site
@@ -590,13 +591,13 @@
 (defn- fn-variadic-fixed [arities]
   (some (fn [a] (when (:rest a) (count (:params a)))) arities))
 
-(defn- fn-frame-info [node def-init? self]
+(defn- fn-frame-info [node def-init? once? self]
   (let [qname (when (and self *qualifying-ns* def-init?)
                 (str (munge-name *qualifying-ns*) "/" self))
         src-ns (or (:src-ns node) *fnsrc-ns*)
         fnsrc-nm (fn-registry-name node def-init? src-ns)
         site (when self (or qname fnsrc-nm self))
-        id-nm (when (and (not def-init?) (empty? (:free-names node))) (fresh-label "_fnid$"))
+        id-nm (when (and (not once?) (empty? (:free-names node))) (fresh-label "_fnid$"))
         self-wrap (when (and self (trace-frames?))
                     {:tok (fresh-label "_srself$") :unsafe (atom false)})]
     {:qname qname :src-ns src-ns :fnsrc-nm fnsrc-nm :site site
@@ -644,7 +645,7 @@
     (and fnsrc-nm (not def-init?) (some? (:free-names node)) (empty? (:free-names node))) fnsrc-nm
     :else :none))
 
-(defn emit-fn [emit node]
+(defn- emit-fn-form [emit node outside-fns?]
   (let [;; a def's DIRECT anonymous init is named by its define, so it keeps the
         ;; bare lambda; *fnsrc-def-init?* is set only around that init's emission
         ;; and cleared for the body below, so a nested literal isn't mistaken for it.
@@ -676,15 +677,16 @@
         ;;
         ;; So such a lambda is given something to capture (id-nm). Only a literal
         ;; that is EVALUATED REPEATEDLY needs it: a def's direct init runs once,
-        ;; so its single shared instance is already the only one there will ever
-        ;; be, and two distinct fn forms never share with each other.
+        ;; as does the outermost fn of a form with no loop, a registered method
+        ;; say, so its single shared instance is already the only one there will
+        ;; ever be, and two distinct fn forms never share with each other.
         ;;
         ;; :free-names absent means the analyzer did not compute it (a node a pass
         ;; built), not that there are none — so absent is treated as "might be
         ;; shared" and gets the capture. Wrong only in costing a fn that already
         ;; allocated.
         {:keys [qname src-ns fnsrc-nm site frame id-nm self-wrap] :as info}
-        (fn-frame-info node def-init? self)
+        (fn-frame-info node def-init? (or def-init? outside-fns?) self)
         ;; claimed before the bodies emit, so no nested literal takes it
         variant (claim-step-variant)
         once (fn-once-box node arities)
@@ -704,6 +706,8 @@
         lambda (fn-lambda clauses arities id-nm once)
         me (when (and dv ds @(:used ds)) (:me ds))]
     (bind-fn-lambda node lambda qname fnsrc-nm src-ns arities me)))
+(defn emit-fn [emit node]
+  (emit-in-fn-pool (fn [outside-fns?] (emit-fn-form emit node outside-fns?))))
 
 ;; The method is hoisted out of the scope around the reify, so it captures every
 ;; name its code reads there, those only a nested literal's site reads among them.
@@ -748,11 +752,12 @@
 
 ;; Only the macro's load-time reify shape has a stable method layout. Leave
 ;; with-meta around the result as an ordinary call, including under with-redefs.
+;; One outside every fn runs once, so its layout is made where it stands.
 (defn emit-closed-reify [emit node]
   (let [f (:fn node)]
     (when (and (= "make-reified-at" (:name f)) (= :var (:op f))
                (= "clojure.core" (:ns f)) (= :chez (target))
-               *const-pool* (var-cache?) (not *dbg-scope*)
+               (or *const-pool* *fn-pool*) (var-cache?) (not *dbg-scope*)
                (not *once-clears*))
       (let [[shape & methods] (:args node)
             site (:fn (:expr shape))]

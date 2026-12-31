@@ -14,6 +14,10 @@
 (define jolt-vector-filter-map-comp
   (capture-optional-guard-procedure "clojure.core" "comp"))
 
+;; What bean answers is a type here (clojure.core's BeanMap) and a proxy of
+;; APersistentMap on the JVM, so its class has the proxy's place in the class graph.
+(jch-set-supers! "clojure.core.BeanMap" '("clojure.lang.APersistentMap" "clojure.lang.IProxy"))
+
 ;; Native assoc-in / update-in / fnil (seq.ss, natives-seq.ss): installed before
 ;; jolt-assoc-in-original captures the final root so edit-chains' guard matches.
 (def-var! "clojure.core" "assoc-in" jolt-assoc-in)

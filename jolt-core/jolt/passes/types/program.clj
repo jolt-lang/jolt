@@ -59,7 +59,7 @@
 ;; which a nested closure leaves (infer-fn); :own-* is the fn, whose name still
 ;; means it in there.
 (defn self-env [s k]
-  {:self-name (:name s) :self-key k :self-params (:self-params s)
+  {:self-key k :self-params (:self-params s)
    :own-name (:own-name s) :own-key k})
 
 ;; var-key -> {:params [names] :body ir} for each fn def typed from its callers.

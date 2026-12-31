@@ -1354,12 +1354,14 @@
                  (if (contains? clauses k) order (conj order k))))))))
 ;; The interface is a class of this namespace, mapped by its name and answered, with
 ;; no type behind it: what is kept of its methods is their names and argument
-;; counts, for the AbstractMethodError of a type that leaves one out.
+;; counts, " name/count name/count ", for the AbstractMethodError of a type that
+;; leaves one out.
 (defmacro definterface [name-sym & sigs]
   (when (some (fn [sig] (some #{\-} (name (strip-with-meta-form (first sig))))) sigs)
     (throw (IllegalArgumentException. "Interface methods must not contain '-'")))
-  `(make-interface-class (quote ~(strip-with-meta-form name-sym))
-                         ~(mapv (fn [sig] [(name (strip-with-meta-form (first sig))) (count (second sig))]) sigs)))
+  `(make-interface-class ~(name (strip-with-meta-form name-sym))
+                         ~(reduce (fn [row sig] (str row (name (strip-with-meta-form (first sig))) "/" (count (second sig)) " "))
+                                  " " sigs)))
 
 ;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
 ;; String methods: the macro runs on every host.
@@ -1442,36 +1444,18 @@
                             {:jolt.error/kind :analyze/invalid-type-fields
                              :jolt.error/type :analysis-error})))
         tn (name name-sym)
-        arrow (symbol (str "->" tn))
         mapf (symbol (str "map->" tn))
         m (fresh-sym)
         [heads by-name] (type-body (type-class-file name-sym) (impl-groups (drop-type-opts body)) true)
         field-methods (same-named-methods fields (mapcat val by-name) record-nullary-methods)]
     `(do
-       ;; deftype already defines ->name (= the ctor); no (name. …) interop needed,
-       ;; so defrecord compiles too. map->name builds via that ctor.
+       ;; it defines ->name too
        (deftype ~name-sym ~fields ~@(when (seq field-methods) [:jolt/field-methods field-methods]))
        ;; mark the type a record (map?/record?/field-seq); a bare deftype is not.
        (register-record-type! (quote ~name-sym))
-       ;; build via the positional ctor for declared fields, then carry any
-       ;; remaining keys as extension fields (JVM keeps them on the record).
-       ;; One pass over the map carries the extensions, skipping the field keys
-       ;; by identity: no dissoc copy of the map, and no separate test for
-       ;; whether there are any (a count plus a contains? per field cost a map
-       ;; that HAS extensions 1.2-1.3x what the copy did).
        (def ~(factory-name mapf [m] (str "Factory function for class " (type-class-name name-sym)
                                          ", taking a map of keywords to field values."))
-                  (fn* [~m]
-                    (let* [~m (clojure.core/__map-source ~m)]
-                      ~(let [r (gensym "r") k (gensym "k") v (gensym "v")
-                             ctor `(~arrow ~@(map (fn [f] `(get ~m ~(keyword (name f)))) fields))]
-                         (if (seq fields)
-                           `(reduce-kv (fn* [~r ~k ~v]
-                                         (case ~k
-                                           ~(apply list (map (fn [f] (keyword (name f))) fields)) ~r
-                                           (assoc ~r ~k ~v)))
-                                       ~ctor ~m)
-                           `(reduce-kv assoc ~ctor ~m))))))
+         (record-map-factory ~name-sym))
        ~@(inline-impl-registrations name-sym (fn [spec] (defrecord-method-clause name-sym fields spec)) heads by-name)
        ~name-sym)))
 

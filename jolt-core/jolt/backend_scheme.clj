@@ -1567,6 +1567,7 @@
      (binding [*const-pool* nil
                ;; it runs as the unit loads
                session/*in-fn?* false
+               jolt.backend-scheme.hoist/*fn-pool* nil
                jolt.backend-scheme.hoist/*cache-cells* nil
                jolt.backend-scheme.hoist/*const-ids* nil
                literals/*quote-pool* nil
@@ -1863,7 +1864,7 @@
    #'jolt.backend-scheme.lambda/*step-variant*
    #'jolt.backend-scheme.hoist/*cache-cells*
    #'jolt.backend-scheme.hoist/*const-pool* #'jolt.backend-scheme.hoist/*pool-at-load?*
-   #'jolt.backend-scheme.hoist/*const-ids*
+   #'jolt.backend-scheme.hoist/*const-ids* #'jolt.backend-scheme.hoist/*fn-pool*
    #'jolt.backend-scheme.hoist/*load-time-pool*
    #'jolt.backend-scheme.once/*once-clears*
    #'session/*in-emit?* #'session/*unit-line-base* #'session/*in-fn?* #'session/*callsites-at-load?*

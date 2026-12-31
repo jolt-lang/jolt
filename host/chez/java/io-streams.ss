@@ -4462,15 +4462,17 @@
 
 ;; with-open closes a host object through its .close method: any jhost whose
 ;; class registers one (the streams and readers here, a ZipFile, a socket) is
-;; Closeable. This used to name five tags, and each class added since had to
-;; add its own arm or fail with-open, as ZipFile did.
+;; Closeable.
+(define (host-closeable? x)
+  (cond ((jhost? x) (host-method-ref (jhost-tag x) "close"))
+        ;; a reify/proxy whose close is the one its class supplies
+        ;; (InputStream's and OutputStream's do nothing)
+        ((jreify? x) (or (abstract-class-method x "close") (host-closeable? (jreify-delegate x))))
+        (else #f)))
 (let ((prev jolt-close))
   (set! jolt-close
         (lambda (x)
-          (if (or (and (jhost? x) (host-method-ref (jhost-tag x) "close"))
-                  ;; a reify/proxy whose close is the one its class supplies
-                  ;; (InputStream's and OutputStream's do nothing)
-                  (and (jreify? x) (abstract-class-method x "close")))
+          (if (host-closeable? x)
               (begin (record-method-dispatch x "close" jolt-nil) jolt-nil)
               (prev x))))
   (def-var! "clojure.core" "__close" jolt-close))

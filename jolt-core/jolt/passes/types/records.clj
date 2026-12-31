@@ -27,21 +27,10 @@
 ;; the same (jolt.passes.types.program wp-entry-matches?).
 (def ^:dynamic *field-type-reads* nil)
 
-;; simple record name from a ctor-key "ns/->Name".
-(defn- ctor-simple-name [ctor-key]
-  (let [i (.indexOf ^String ctor-key "/->")]
-    (if (>= i 0) (.substring ^String ctor-key (+ i 3)) ctor-key)))
 ;; "ns/->Name" -> "ns/map->Name", the record's other constructor fn.
 (defn map-ctor-key [ctor-key]
   (let [i (.indexOf ^String ctor-key "/->")]
     (str (.substring ^String ctor-key 0 (inc i)) "map" (.substring ^String ctor-key (inc i)))))
-;; defrecord emits a map->Name fn whose body is the (->Name (get m :f) ...) site —
-;; the untyped-map ctor path. Its positional ->Name call is excluded from the direct
-;; join (a map->Name call demotes the record instead, see jolt.passes.types.fields), so a
-;; never-called map->Name can't poison every field to :any.
-(defn map->-self-for-record? [self-name ctor-key]
-  (and self-name (.startsWith ^String self-name "map->")
-       (= (.substring ^String self-name 5) (ctor-simple-name ctor-key))))
 ;; join one ctor site's positional arg types into the per-pass accumulator.
 (defn join-ctor-args [joins ctor-key fields argtypes]
   (let [cur (or (get joins ctor-key) (vec (repeat (count fields) nil)))]

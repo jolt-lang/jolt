@@ -65,10 +65,12 @@
 (define jch-class-registered-hook (lambda (name) (void)))
 (define jch-closure-cache (make-hashtable string-hash string=?))
 (define jch-tags-cache (make-hashtable string-hash string=?))
+(define jch-ancestor-cache (make-hashtable string-hash string=?))
 ;; call with jch-cache-mutex HELD
 (define (jch-invalidate!/locked)
   (hashtable-clear! jch-closure-cache)
   (hashtable-clear! jch-tags-cache)
+  (hashtable-clear! jch-ancestor-cache)
   (epoch-bump-fence)
   (set! jch-graph-epoch (fx+ jch-graph-epoch 1)))
 
@@ -253,6 +255,7 @@
                        (jch-row-set!/locked name supers)
                        (hashtable-delete! jch-closure-cache name)
                        (hashtable-delete! jch-tags-cache name)
+                       (hashtable-delete! jch-ancestor-cache name)
                        (jch-update-name-caches!/locked name supers)
                        #t)))))
     (if new?
@@ -440,14 +443,33 @@
 (define (jch-isa? child wanted)
   (or (string=? wanted "java.lang.Object") (string=? wanted "Object")
       (string=? wanted child)
-      (let ((supers (jch-closure child)))
-        (or (and (member wanted supers) #t)
-            (let ((dotted? (dotted-name? wanted)) (seg (jch-last-segment wanted)))
-              (let loop ((names (cons child supers)))
-                (and (pair? names)
-                     (or (and (not (and dotted? (dotted-name? (car names))))
-                              (string=? seg (jch-last-segment (car names))))
-                         (loop (cdr names))))))))))
+      (jch-ancestor? child wanted)))
+(define (jch-find-ancestor? child wanted)
+  (let ((supers (jch-closure child)))
+    (or (and (member wanted supers) #t)
+        (let ((dotted? (dotted-name? wanted)) (seg (jch-last-segment wanted)))
+          (let loop ((names (cons child supers)))
+            (and (pair? names)
+                 (or (and (not (and dotted? (dotted-name? (car names))))
+                          (string=? seg (jch-last-segment (car names))))
+                     (loop (cdr names)))))))))
+;; Its answer, kept per CHILD in a table by WANTED: isa? of two classes, which a
+;; multimethod on class asks of every method it has, is two probes.
+(define (jch-ancestor? child wanted)
+  (let* ((row (hashtable-ref jch-ancestor-cache child #f))
+         (known (if row (hashtable-ref row wanted 'ask) 'ask)))
+    (if (boolean? known)
+        known
+        (let* ((epoch (jch-epoch))          ; read BEFORE the walk — see jch-graph-epoch
+               (answer (jch-find-ancestor? child wanted)))
+          (jolt-with-mutex jch-cache-mutex
+            (when (fx= epoch jch-graph-epoch)
+              (hashtable-set! (or (hashtable-ref jch-ancestor-cache child #f)
+                                  (let ((row (make-hashtable string-hash string=?)))
+                                    (hashtable-set! jch-ancestor-cache child row)
+                                    row))
+                              wanted answer)))
+          answer))))
 
 ;; Does the graph model WANTED at all (as a class or as any class's ancestor)? Used
 ;; by instance? to decide between a definitive #f and 'pass (defer to other arms).
@@ -900,7 +922,8 @@
                                                          "clojure.lang.AFn" "clojure.lang.IHashEq"))
 (jch-register-supers! "clojure.lang.PersistentVector" '("clojure.lang.APersistentVector" "clojure.lang.IObj"
                                                         "java.util.List" "java.lang.Comparable"
-                                                        "clojure.lang.IReduce" "clojure.lang.IKVReduce"))
+                                                        "clojure.lang.IReduce" "clojure.lang.IKVReduce"
+                                                        "clojure.lang.IEditableCollection" "clojure.lang.IDrop"))
 ;; subvec's view class (issue #629): an APersistentVector, so every vector
 ;; check holds; not a PersistentVector, so concrete-class dispatch doesn't
 (jch-register-supers! "clojure.lang.APersistentVector$SubVector"
@@ -908,13 +931,15 @@
                         "java.util.List" "java.lang.Comparable" "clojure.lang.IKVReduce"))
 (jch-register-supers! "clojure.lang.APersistentMap" '("clojure.lang.IPersistentMap" "java.util.Map" "java.lang.Iterable" "java.io.Serializable"
                                                       "clojure.lang.MapEquivalence" "clojure.lang.AFn" "clojure.lang.IHashEq"))
-(jch-register-supers! "clojure.lang.PersistentArrayMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj" "clojure.lang.IKVReduce"))
-(jch-register-supers! "clojure.lang.PersistentHashMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj" "clojure.lang.IKVReduce"))
+(jch-register-supers! "clojure.lang.PersistentArrayMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj" "clojure.lang.IKVReduce"
+                                                          "clojure.lang.IEditableCollection" "clojure.lang.IMapIterable" "clojure.lang.IDrop"))
+(jch-register-supers! "clojure.lang.PersistentHashMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj" "clojure.lang.IKVReduce"
+                                                         "clojure.lang.IEditableCollection" "clojure.lang.IMapIterable"))
 (jch-register-supers! "clojure.lang.PersistentTreeMap" '("clojure.lang.APersistentMap" "clojure.lang.IObj" "clojure.lang.Sorted" "clojure.lang.Reversible"
                                                          "clojure.lang.IKVReduce"))
 (jch-register-supers! "clojure.lang.APersistentSet" '("clojure.lang.IPersistentSet" "java.util.Collection" "java.util.Set" "java.io.Serializable"
                                                       "clojure.lang.AFn" "clojure.lang.IHashEq"))
-(jch-register-supers! "clojure.lang.PersistentHashSet" '("clojure.lang.APersistentSet" "clojure.lang.IObj"))
+(jch-register-supers! "clojure.lang.PersistentHashSet" '("clojure.lang.APersistentSet" "clojure.lang.IObj" "clojure.lang.IEditableCollection"))
 (jch-register-supers! "clojure.lang.PersistentTreeSet" '("clojure.lang.APersistentSet" "clojure.lang.IObj" "clojure.lang.Sorted" "clojure.lang.Reversible"))
 (jch-register-supers! "clojure.lang.ASeq" '("clojure.lang.ISeq" "clojure.lang.Sequential" "java.util.List" "java.io.Serializable"
                                              "clojure.lang.Obj" "clojure.lang.IHashEq"))
@@ -928,7 +953,7 @@
                       '("clojure.lang.Obj" "clojure.lang.IPersistentList" "java.util.List" "clojure.lang.ISeq"
                         "clojure.lang.Counted" "clojure.lang.IHashEq"))
 (jch-register-supers! "clojure.lang.LazySeq" '("clojure.lang.ISeq" "clojure.lang.Sequential" "java.util.List" "clojure.lang.IObj"
-                                                 "clojure.lang.Obj" "clojure.lang.IHashEq"))
+                                                 "clojure.lang.Obj" "clojure.lang.IPending" "clojure.lang.IHashEq"))
 (jch-register-supers! "clojure.lang.Cons" '("clojure.lang.ASeq"))
 ;; ---- the concrete seq classes -------------------------------------------------
 ;; One record backs every seq on this host, so which of these a value IS comes from
@@ -946,7 +971,7 @@
 ;; A vector's own seq: Counted is real here — jolt-count reads (pvec-count - ci)
 ;; without walking, exactly what Counted promises (collections.ss jolt-count).
 (jch-register-supers! "clojure.lang.PersistentVector$ChunkedSeq"
-                      '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduce"))
+                      '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduce" "clojure.lang.IDrop"))
 ;; A standalone chunk plus an arbitrary, possibly lazy rest. NOT Counted — its
 ;; length is unknown without forcing, and ChunkedCons is not Counted on the JVM either.
 (jch-register-supers! "clojure.lang.ChunkedCons" '("clojure.lang.ASeq"))
@@ -960,12 +985,12 @@
                                                '("clojure.lang.ArraySeq")))
           '("int" "long" "short" "double" "float" "boolean" "byte" "char"))
 ;; StringSeq reduces itself only from an init: IReduceInit, not IReduce
-(jch-register-supers! "clojure.lang.StringSeq" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduceInit"))
+(jch-register-supers! "clojure.lang.StringSeq" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduceInit" "clojure.lang.IDrop"))
 (jch-register-supers! "clojure.lang.APersistentVector$RSeq" '("clojure.lang.ASeq" "clojure.lang.Counted"))
 ;; The map/set seq views. An array map's seq is vector-backed like a vector's
 ;; own (seq.ss pmap-view-seq), so jolt-count answers it without walking, and it
 ;; is Counted as PersistentArrayMap$Seq is. A hash map's NodeSeq is not.
-(jch-register-supers! "clojure.lang.PersistentArrayMap$Seq" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduce"))
+(jch-register-supers! "clojure.lang.PersistentArrayMap$Seq" '("clojure.lang.ASeq" "clojure.lang.Counted" "clojure.lang.IReduce" "clojure.lang.IDrop"))
 (jch-register-supers! "clojure.lang.PersistentHashMap$NodeSeq" '("clojure.lang.ASeq"))
 (jch-register-supers! "clojure.lang.PersistentTreeMap$Seq" '("clojure.lang.ASeq"))
 (jch-register-supers! "clojure.lang.APersistentMap$KeySeq" '("clojure.lang.ASeq"))
@@ -991,13 +1016,17 @@
 (jch-mark-interface! "clojure.lang.IReduce")
 (jch-register-supers! "clojure.lang.IDrop" '())
 (jch-mark-interface! "clojure.lang.IDrop")
-(jch-register-supers! "clojure.lang.PersistentQueue" '("clojure.lang.IPersistentList" "clojure.lang.IPersistentCollection" "java.util.Collection"))
+(for-each (lambda (n) (jch-register-supers! n '()) (jch-mark-interface! n))
+          '("clojure.lang.IMapIterable" "clojure.lang.IKeywordLookup"))
+(jch-register-supers! "clojure.lang.PersistentQueue" '("clojure.lang.Obj" "clojure.lang.IPersistentList" "java.util.Collection"
+                                                       "clojure.lang.Counted" "clojure.lang.IHashEq"))
 ;; the reader's two literal wrappers: lookups on :tag/:form and :form/:splicing?
 (jch-register-supers! "clojure.lang.TaggedLiteral" '("clojure.lang.ILookup"))
 (jch-register-supers! "clojure.lang.ReaderConditional" '("clojure.lang.ILookup"))
 ;; scalars / named / callable
-(jch-register-supers! "clojure.lang.Keyword" '("clojure.lang.IFn" "clojure.lang.Named" "java.lang.Comparable" "java.io.Serializable"))
-(jch-register-supers! "clojure.lang.Symbol" '("clojure.lang.IObj" "clojure.lang.IFn" "clojure.lang.Named" "java.lang.Comparable" "java.io.Serializable"))
+(jch-register-supers! "clojure.lang.Keyword" '("clojure.lang.IFn" "clojure.lang.Named" "java.lang.Comparable" "java.io.Serializable" "clojure.lang.IHashEq"))
+(jch-register-supers! "clojure.lang.Symbol" '("clojure.lang.AFn" "clojure.lang.IObj" "clojure.lang.Named" "java.lang.Comparable" "java.io.Serializable"
+                                              "clojure.lang.IHashEq"))
 ;; The reference types extend ARef, which implements IRef — so each IS an IRef,
 ;; not just an IDeref (IRef extends IDeref, so that still holds transitively).
 ;; An atom is also the IAtom2 swap/reset surface; Ref and Var are callable.
@@ -1064,7 +1093,7 @@
 (jch-register-supers! "clojure.lang.Reduced" '("clojure.lang.IDeref"))
 (jch-register-supers! "clojure.lang.Delay" '("clojure.lang.IDeref" "clojure.lang.IPending"))
 (jch-register-supers! "clojure.lang.Ratio" '("java.lang.Number" "java.lang.Comparable"))
-(jch-register-supers! "clojure.lang.BigInt" '("java.lang.Number"))
+(jch-register-supers! "clojure.lang.BigInt" '("java.lang.Number" "clojure.lang.IHashEq"))
 (jch-register-supers! "java.lang.String" '("java.lang.CharSequence" "java.lang.Comparable" "java.io.Serializable"))
 (jch-register-supers! "java.lang.Long" '("java.lang.Number" "java.lang.Comparable"))
 (jch-register-supers! "java.lang.Integer" '("java.lang.Number" "java.lang.Comparable"))
@@ -1411,7 +1440,10 @@
 ;; StringBuilder is a CharSequence and an Appendable, which is what lets count/seq/
 ;; nth and the regex entry points take one the way they take a String.
 ;; Comparable<StringBuilder> since JDK 11, like StringBuffer below
-(jch-register-supers! "java.lang.StringBuilder" '("java.lang.CharSequence" "java.lang.Appendable" "java.lang.Comparable"))
+(jch-register-supers! "java.lang.AbstractStringBuilder" '("java.lang.Appendable" "java.lang.CharSequence"))
+(jch-mark-abstract! "java.lang.AbstractStringBuilder")
+(jch-mark-package-private! "java.lang.AbstractStringBuilder")
+(jch-register-supers! "java.lang.StringBuilder" '("java.lang.AbstractStringBuilder" "java.io.Serializable" "java.lang.Comparable" "java.lang.CharSequence"))
 (jch-register-supers! "java.lang.Appendable" '())
 (jch-register-supers! "java.util.StringTokenizer" '())
 (jch-register-supers! "java.nio.charset.Charset" '("java.lang.Comparable"))
@@ -1721,7 +1753,7 @@
 (jch-register-supers! "java.lang.SecurityManager" '())
 (jch-register-supers! "java.lang.StackTraceElement" '())
 (jch-register-supers! "java.lang.StrictMath" '())
-(jch-register-supers! "java.lang.StringBuffer" '("java.lang.CharSequence" "java.lang.Appendable" "java.lang.Comparable"))
+(jch-register-supers! "java.lang.StringBuffer" '("java.lang.AbstractStringBuilder" "java.io.Serializable" "java.lang.Comparable" "java.lang.CharSequence"))
 (jch-register-supers! "java.lang.ThreadLocal" '())
 (jch-register-supers! "java.lang.InheritableThreadLocal" '("java.lang.ThreadLocal"))
 (jch-register-supers! "java.lang.ThreadGroup" '("java.lang.Thread$UncaughtExceptionHandler"))

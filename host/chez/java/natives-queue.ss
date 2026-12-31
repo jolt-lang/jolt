@@ -90,21 +90,12 @@
 (register-pr-str-arm! jolt-queue? (lambda (x) (jolt-object-repr x #f)))
 (register-pr-readable-arm! jolt-queue? (lambda (x) (jolt-object-repr x #t)))
 
-;; class / type / instance? recognize a queue.
+;; class, and with it instance? (class-hierarchy.ss), and type recognize a queue.
 (register-class-arm! jolt-queue? (lambda (x) "clojure.lang.PersistentQueue"))
 ;; its own type tag, as a sorted set and a sorted map have, so tag-keyed dispatch
 ;; (print-method on __type-tag) tells it apart from an arbitrary host object
 (define ty-queue (keyword "jolt" "queue"))
 (register-type-arm! jolt-queue? (lambda (x) ty-queue))
-(register-instance-check-arm!
-  (lambda (type-sym val)
-    (if (jolt-queue? val)
-        (let ((tn (cond ((string? type-sym) type-sym)
-                        ((symbol-t? type-sym) (symbol-t-name type-sym)) (else ""))))
-          (and (member (jch-simple-name-for tn)
-                       '("PersistentQueue" "IPersistentCollection" "Sequential" "Collection" "Object"))
-               #t))
-        'pass)))
 
 ;; A queue is an IObj: its meta lives in the identity side table (natives-meta.ss),
 ;; like a sorted collection's, so with-meta answers a fresh-identity copy (the
@@ -133,15 +124,3 @@
 ;; the FQ class token self-evaluates to the interned Class object (for
 ;; (instance? clojure.lang.PersistentQueue …) and (= clojure.lang.PersistentQueue (type q))).
 (def-var! "clojure.core" "clojure.lang.PersistentQueue" (jolt-class-for "clojure.lang.PersistentQueue"))
-
-;; PersistentQueue's JVM taxonomy: an IPersistentStack (peek/pop), an ordinary
-;; persistent collection, and a meta carrier.
-(register-instance-check-arm!
-  (lambda (type-sym val)
-    (if (and (jolt-queue? val) (symbol-t? type-sym))
-        (let ((short (jch-simple-name-for (symbol-t-name type-sym))))
-          (if (member short '("IPersistentStack" "IPersistentCollection" "IPersistentList"
-                              "Collection" "Seqable" "Sequential" "Counted" "IObj" "IMeta"
-                              "Iterable"))
-              #t 'pass))
-        'pass)))

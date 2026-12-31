@@ -1383,6 +1383,8 @@
 ;; abstract is in its table too, raising what the proxy macro's stub raises for a
 ;; method the body omits: UnsupportedOperationException naming the method.
 ;; Keyed by the class's qualified name; io-streams.ss registers the java.io four.
+;; A proxy of a class jolt can build inherits from the instance under it, which knows
+;; its own way to do what the abstract class above it does too.
 (define abstract-methods-tbl (make-hashtable string-hash string=?))   ; FQN -> (method-ht)
 (define (register-abstract-methods! class members)
   (jolt-with-mutex host-registry-mu
@@ -1391,12 +1393,17 @@
                    (hashtable-set! abstract-methods-tbl class h) h))))
       (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members))))
 (define (abstract-class-method obj method-name)
-  (let loop ((tags (jreify-host-tags obj)))
+  (let loop ((tags (if (jreify-delegate obj) '() (jreify-host-tags obj))))
     (cond ((null? tags) #f)
           ((hashtable-ref abstract-methods-tbl (car tags) #f)
            => (lambda (h) (or (hashtable-ref h method-name #f) (loop (cdr tags)))))
           (else (loop (cdr tags))))))
 (set-abstract-class-method-hook! abstract-class-method)
+;; clojure.lang.AFn, and so every collection class that extends it: each is a call
+(register-abstract-methods! "clojure.lang.AFn"
+  (list (cons "applyTo" (lambda (self args) (apply jolt-invoke self (seq->list (jolt-seq args)))))
+        (cons "call" (lambda (self) (jolt-invoke self)))
+        (cons "run" (lambda (self) (jolt-invoke self) jolt-nil))))
 
 ;; ---- how a host value travels in a state image -------------------------------
 ;; A host value whose state is a Chez structure an image cannot write as it is —
