@@ -261,9 +261,9 @@
                          (if (< i (vector-length x)) (lp (+ i 1) (walk (vector-ref x i) n)) n)))
           (else n))))
 
-;; Each regex-cache entry is a 5-slot vector:
-;;   #(irx-or-#f sre opts backtrack? search-plan-or-#f)
-;; Slot 0 is filled lazily once by regex-compiled-irx under regex-cache-mutex;
+;; Each regex-cache entry is a 6-slot vector:
+;;   #(irx-or-#f sre opts backtrack? search-plan-or-#f anchored-irx-or-#f)
+;; Slots 0 and 5 are filled lazily once by regex-entry-irx under regex-cache-mutex;
 ;; slot 4 is filled lazily once by regex-compiled-search-plan.
 ;; The HIT is read without the mutex and only a miss takes it, then
 ;; re-reads under it: every (jolt-regex "src") — which is what a #"…" literal
@@ -283,8 +283,8 @@
                                      (or (sre-has-backref? sre)
                                          (> (sre-count-submatches sre) 0)
                                          (sre-linear-backtrack? sre))
-                                     #f)))))
-              (hashtable-set! regex-cache source entry)
+                                     #f #f)))))
+              (hashtable-set! regex-cache source (jolt-published entry))
               entry)))))
 
 ;; Two adjustments to a freshly built irregex, made before it is cached.
@@ -308,17 +308,18 @@
     (vector-set! irx 4 (flag-clear (irregex-flags irx) ~consumer?)))
   irx)
 
-;; the built engine for source, compiling once on first demand. A capturing
+;; the built engine for source, compiling once on first demand into SLOT of its
+;; entry, from what SRE-OF makes of the pattern's SRE. A capturing
 ;; pattern gets irregex's BACKTRACKING matcher (see the engine note above); a
 ;; group-free one keeps the fast DFA. An engine-build failure on an SRE the
 ;; parser accepted still surfaces as PatternSyntaxException, just at first use.
-(define (regex-compiled-irx source)
+(define (regex-entry-irx source slot sre-of)
   (let ((entry (regex-parsed-entry source)))
-    (or (vector-ref entry 0)
+    (or (vector-ref entry slot)
         (jolt-with-mutex regex-cache-mutex
           (let ((entry (or (hashtable-ref regex-cache source #f) entry)))
-            (or (vector-ref entry 0)
-                (let* ((sre (vector-ref entry 1)) (opts (vector-ref entry 2))
+            (or (vector-ref entry slot)
+                (let* ((sre (sre-of (vector-ref entry 1))) (opts (vector-ref entry 2))
                        (irx (guard (e (#t (regex-syntax-error source e)))
                               (irx-finish!
                                sre
@@ -326,8 +327,12 @@
                                    (apply irregex sre 'backtrack opts)
                                    (apply irregex sre opts))
                                opts))))
-                  (vector-set! entry 0 irx)
+                  (vector-set! entry slot (jolt-published irx))
                   irx)))))))
+(define (regex-compiled-irx source) (regex-entry-irx source 0 (lambda (sre) sre)))
+;; The same engine for the pattern after a bos, which irregex tries where the search
+;; starts and nowhere else.
+(define (regex-anchored-irx source) (regex-entry-irx source 5 (lambda (sre) (list 'seq 'bos sre))))
 
 (define (jolt-regex source)
   (regex-parsed-entry source)        ; eager syntax validation, no engine build
@@ -1494,7 +1499,7 @@
   (let ((entry (regex-parsed-entry (regex-t-source r))))
     (or (vector-ref entry 4)
         (let ((plan (rx-build-search-plan r (vector-ref entry 1) (vector-ref entry 2))))
-          (vector-set! entry 4 plan)
+          (vector-set! entry 4 (jolt-published plan))
           plan))))
 
 (define (regex-t-search-plan r)
