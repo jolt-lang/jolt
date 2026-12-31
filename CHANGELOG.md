@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`jolt build --jit` links the native-region compiler into the binary**, so a
+  built program can make regions as it runs: `jolt.native/native-fn` and the
+  variants of a `:specialize` region work there as they do under `jolt run`.
+  Regions the build sees are still compiled by the C compiler. Also
+  `:jolt/build {:jit true}`. Such a binary keeps jolt's compiler: it is about 12 MB
+  larger and takes up to twice as long to start (207 ms against 96), and neither
+  `--closed-world` nor whole-program inference applies to it. Works with
+  `--library`, and with `--target`, where the target's C compiler compiles MIR.
+- **A program with native regions builds without a C compiler.** The build warns
+  and links MIR in, which compiles the regions when the program starts; they run
+  slower than a C compiler's, 1.1 to 3 times in most loops and 14 in one a C
+  compiler vectorizes. `--no-jit` makes it an error, as it was. A region that
+  calls a C function through a `:header` still needs the C compiler.
 - **`jolt.gpu` buffers have shapes, and kernels take matrices.**
   `(gpu/buffer :float [[1 2] [3 4]])` is a 2x2 matrix, and a kernel parameter
   `^floats [a n k]` names its extents, so the body says `(aget a i p)` instead of
@@ -95,6 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of 198 and `Instant/ofEpochMilli` 29 instead of 152 on an M1 Pro. Each value was a
   hashtable keyed by strings, and is now a record of its fields.
 
+- `JOLT_MIR_LIB` is gone. A released jolt has MIR linked in, and a source checkout
+  loads the library `make mirlib` builds.
+
 - Throwing an exception and catching it in a caller takes about half the time it
   did. So do `clojure.string/replace` and `split` on a run of a character class, by a
   factor of three to eight, and reading a form through a `PushbackReader` over a
@@ -128,6 +144,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Making native regions as a program runs no longer grows by 0.9 MB a region.**
+  What compiling one used is freed; its code stays, as a function's does (about
+  70 KB). `native-fn` answers the same fn for a region it has already made.
+- **A `:specialize` region no longer adds 11 MB to a binary** that has no JIT to
+  compile its variants.
+- **A `--library` finds the C linked into it** when the host opens it
+  `RTLD_LOCAL`, as Linux does by default: a call to a `:static` native library or
+  a native region raised there.
+- **`jolt build --target` links native regions in.** It compiled them for the target
+  and left them out, so the program raised at the first call of one.
+- **On an Apple silicon Mac, the x86-64 jolt could die in a native region** ("illegal
+  instruction"): Rosetta does not run one of the NOPs that MIR aligns loops with.
+- **On an Apple silicon Mac, the x86-64 jolt could die with a bus error** when one
+  thread made a native region while another ran one.
+- `JOLT_CC` may name a compiler with flags, such as `cc -DJN_NO_CPU_CLONES`, for a
+  program with native regions too, which said it needed a C compiler. It may also be a
+  path with a space in it, such as `C:/Program Files/LLVM/bin/clang.exe`.
+- `jolt build --library` without a C compiler says so before it compiles anything.
+- **A built binary could crash, or answer wrong, when a `jolt.host/load-time-value`
+  called one of the program's functions.** The build did not see the call, so it took
+  the function's arguments to be what its other callers pass. `--closed-world` left out
+  a function that only such an expression called.
+- `jolt.host/load-time-value` is evaluated once. In a loop that builds a string, and in a
+  function that takes a `^Record`, a built binary evaluated it twice; with
+  `JOLT_TRACE=0` a hot method evaluated its own again, which also changed the class of a
+  `reify` made in one.
+- A binary whose only `eval` was in the `load-time-value` of a function nothing calls was
+  built without a compiler, and raised as it started.
+- `jolt completions` offers all of `jolt build`'s flags. `--closed-world`, `--signable`,
+  `--include`, `--no-trace` and the `--profile-` ones were missing.
 - **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
   `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
   nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`

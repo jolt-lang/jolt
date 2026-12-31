@@ -1450,21 +1450,31 @@
           pk (protocol-call-key ctx (get f :ns) (get f :name) (count (get node :args)))]
       (when (and (some? pk) (not (nth pk 2 nil))) pk))))
 
+(defn- holds-load-time-value? [node]
+  (or (= :load-time-value (get node :op))
+      (reduce-ir-children (fn [found c] (or found (holds-load-time-value? c))) false node)))
+
 (defn number-psites
   "Number the protocol call sites of each top-level fn literal in node, in walk
   order, as :psite \"0\", \"1\", .... A def's own fn init is skipped: nothing
-  can replace the procedure its define names. The numbering is a function of
-  the IR alone, so the specializer's recompile of the same source numbers the
-  same sites the same way."
+  can replace the procedure its define names. So is a literal with a load-time
+  value in it, which the specializer's recompile, having only the source, would
+  evaluate a second time; and what the value's own expression calls runs once.
+  The numbering is a function of the IR alone, so the specializer's recompile of
+  the same source numbers the same sites the same way."
   [node ctx]
   (letfn [(inner [n c]
             (let [n (map-ir-children (fn [x] (inner x c)) n)]
               (if (psite-key n ctx)
                 (let [i @c] (swap! c inc) (assoc n :psite (str i)))
                 n)))
+          (literal [n]
+            (let [c (atom 0) numbered (inner n c)]
+              (if (and (pos? @c) (holds-load-time-value? n)) n numbered)))
           (top [n]
             (cond
-              (= :fn (get n :op)) (inner n (atom 0))
+              (= :fn (get n :op)) (literal n)
+              (= :load-time-value (get n :op)) n
               (and (= :def (get n :op)) (= :fn (get (get n :init) :op))) n
               :else (map-ir-children top n)))]
     (top node)))

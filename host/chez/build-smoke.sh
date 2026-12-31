@@ -2327,14 +2327,15 @@ fi
 
 # --- the compiler verdict, per program shape ---------------------------------
 # Every build (not only --tree-shake) drops the compiler when nothing reaches
-# it. Four shapes pin the edges of "reaches": an eval in a def -main never
+# it. Five shapes pin the edges of "reaches": an eval in a def -main never
 # references (its init still RUNS at start, so the verdict roots every def, not
-# only -main's reach); a bare :& FFI binding, which compiles a foreign-procedure
+# only -main's reach); one in the load-time value of a fn nothing calls, which runs
+# at start too; a bare :& FFI binding, which compiles a foreign-procedure
 # per tail shape at the call and petite cannot; jolt.scheme/proc, a top-level
 # lookup that needs no compiler and so must answer from the runtime half; and
 # jolt.scheme/eval-string, which does compile. Each is its own entry namespace
 # of one fixture, so no shape masks another.
-echo "build smoke: compiler verdict (unreached eval def, bare :& ffi, jolt.scheme)"
+echo "build smoke: compiler verdict (unreached eval def, load-time value, bare :& ffi, jolt.scheme)"
 verdictapp="$root/test/chez/verdict-app"
 verdict_case() { # name entry-ns want-output keep|drop
   vout="$(dirname "$out")/verdict-$1"
@@ -2351,6 +2352,7 @@ verdict_case() { # name entry-ns want-output keep|drop
   fi
 }
 verdict_case evaldef verdict.evaldef "VERDICT-EVALDEF ok" keep
+verdict_case loadtime verdict.loadtime "VERDICT-LOADTIME ok" keep
 verdict_case varargs verdict.varargs "VERDICT-VARARGS ok" keep
 verdict_case sproc   verdict.sproc   "VERDICT-SPROC 42"   drop
 verdict_case seval   verdict.seval   "VERDICT-SEVAL 42"   keep

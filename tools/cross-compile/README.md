@@ -42,6 +42,11 @@ JOLT_TARGET_CC=aarch64-linux-gnu-gcc \
     --target tarm64le --target-pack /tmp/pack-tarm64le
 ```
 
+Native regions (`jolt.native`) are compiled by `$JOLT_TARGET_CC` and linked in.
+With `--jit` it compiles MIR too, so the program can also make regions while it
+runs; the pack needs nothing for that. `host/chez/native-cross-smoke.sh` checks
+both for a target and its pack.
+
 Not yet cross-supported: `:jolt/native` static archives. They must be loaded
 while emitting the app as well as linked into the target, so supporting them
 needs explicit host and per-target archive variants.

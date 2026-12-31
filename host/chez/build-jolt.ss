@@ -196,6 +196,31 @@
   (for-each (lambda (path) (jb-blob-add! path (read-file-string path)))
             (jb-collect-load-paths)))
 
+;; MIR's sources and jolt's shim over them, for a `jolt build` that links MIR into
+;; its output: it compiles them with the compiler that links that output, for this
+;; machine or a --target (build.ss bld-mir-objects). From mir-source.sh, so with
+;; jolt's patches. #f, and none embedded, under JOLT_NO_MIR=1, or in a checkout
+;; without the submodule on a machine whose jolt links no MIR anyway.
+(define (jb-mir-machine?)
+  (let ((m (bld-eff-machine)))
+    (or (bld-contains? m "a6") (bld-contains? m "arm64") (bld-contains? m "rv64")
+        (bld-contains? m "ppc64le"))))
+(define jb-mir-source-dir
+  (and (not (bld-env-override "JOLT_NO_MIR"))
+       (or (jb-mir-machine?) (bld-mir-sources?))
+       (bld-mir-checkout-sources (string-append jb-build "/mir-source-dir"))))
+(define (jb-emit-mir-embeds)
+  (when jb-mir-source-dir
+    (let ((names (filter (lambda (n) (or (bld-suffix? n ".c") (bld-suffix? n ".h")))
+                         (map car (bld-walk-files jb-mir-source-dir "" '())))))
+      (for-each (lambda (n)
+                  (jb-blob-add! (string-append bld-mir-embed-prefix n)
+                                (read-file-string (string-append jb-mir-source-dir "/" n))))
+                names)
+      (jb-blob-add! bld-mir-embed-prefix
+                    (apply string-append (map (lambda (n) (string-append n "\n")) names))))
+    (jb-blob-add! bld-mir-shim (read-file-string bld-mir-shim))))
+
 ;; The launcher (Chez scheme-start): replicates host/chez/cli.ss but reads argv
 ;; from the scheme-start lambda and has no repo root to cd into (all source is
 ;; embedded; JOLT_PWD defaults to cwd via io/jolt.main). build.ss is already
@@ -219,8 +244,9 @@
     (for-each
       (lambda (spec)
         ;; A zero length means the file was absent at jolt-build time — only the
-        ;; compression archives can be — so register nothing and let the reader's
-        ;; #f branch handle it. Every other bundle here is always non-empty.
+        ;; compression archives and the stub with MIR can be — so register nothing
+        ;; and let the reader's #f branch handle it. Every other bundle here is
+        ;; always non-empty.
         (let ((len (sa-foreign-ref 'unsigned-int (sa-foreign-entry-address (caddr spec)) 0)))
           (when (> len 0)
             (let ((bv (make-bytevector len)))
@@ -229,6 +255,7 @@
       '((\"csv/petite.boot\" \"jolt_petite_boot\" \"jolt_petite_boot_len\")
         (\"csv/scheme.boot\" \"jolt_scheme_boot\" \"jolt_scheme_boot_len\")
         (\"stub/launcher\" \"jolt_stub\" \"jolt_stub_len\")
+        (\"stub/launcher-jit\" \"jolt_stub_jit\" \"jolt_stub_jit_len\")
         (\"csv/scheme.h\" \"jolt_scheme_h\" \"jolt_scheme_h_len\")
         (\"csv/libkernel.a\" \"jolt_libkernel_a\" \"jolt_libkernel_a_len\")
         (\"csv/liblz4.a\" \"jolt_liblz4_a\" \"jolt_liblz4_a_len\")
@@ -661,6 +688,7 @@
                      (get-output-string sp))))
     (jb-blob-add! "@build-subsystem" build-src))
   (jb-emit-runtime-embeds out)
+  (jb-emit-mir-embeds)
   (put-string out "(define jb-build-subsystem-loaded #f)\n")
   (put-string out
     (string-append
@@ -970,7 +998,8 @@
 ;; The same header for a file that is not there: main.c's #include and the symbol
 ;; still have to exist, and a zero length is how jolt-materialize-bundles! tells
 ;; an absent bundle from a real one (it registers nothing, so the reader sees #f
-;; and falls back). Only the compression archives are ever optional.
+;; and falls back). Only the compression archives and the stub with MIR are ever
+;; optional.
 (define (jb-empty-c-array h name)
   (let ((p (open-output-file h 'replace)))
     (put-string p (string-append
@@ -978,11 +1007,60 @@
       "unsigned int " name "_len = 0;\n"))
     (close-port p)))
 
+;; --- the native-region JIT -----------------------------------------------------
+;; MIR (vendor/mir) and jolt's shim over it (host/chez/stub/jolt_mir.c), linked
+;; into jolt so a native region runs as native code in the REPL and under jolt
+;; run (stdlib/jolt/native, host/chez/java/natives-array.ss). Nothing calls into
+;; it until a region's call site loads. A launcher stub that has it is built too,
+;; for a `jolt build` with no C compiler. The sources sit in a directory named by
+;; their hash (jb-mir-source-dir) and the objects under the same name, so a
+;; submodule bump or a changed patch compiles anew and only the shim needs its
+;; mtime checked. A machine MIR has no code generator for, or JOLT_NO_MIR=1,
+;; leaves it out: regions then raise there unless a jolt build linked them.
+(define jb-mir-objects
+  (cond
+    ((bld-env-override "JOLT_NO_MIR")
+     (display "build-jolt: JOLT_NO_MIR set, linking no native-region JIT\n") '())
+    ((not (jb-mir-machine?))
+     (display (string-append "build-jolt: MIR has no code generator for " (bld-eff-machine)
+                             ", linking no native-region JIT\n"))
+     '())
+    (else
+     (let ((dir (string-append jb-build "/mir/" (path-last jb-mir-source-dir))))
+       (bld-mkdir-p dir)
+       (map (lambda (src)
+              (let* ((file (path-last src))
+                     (o (string-append dir "/" (substring file 0 (- (string-length file) 2)) ".o")))
+                (unless (and (file-exists? o)
+                             (or (not (string=? src bld-mir-shim))
+                                 (<= (sa-file-mtime-ms src) (sa-file-mtime-ms o))))
+                  (display (string-append "build-jolt: compiling " src "\n"))
+                  (bld-system (bld-mir-compile-command src jb-mir-source-dir o)))
+                o))
+            (append (map (lambda (u) (string-append jb-mir-source-dir "/" u)) bld-mir-units)
+                    (list bld-mir-shim)))))))
+
+(define jb-stub-jit (string-append jb-build (if (bld-tgt-nt?) "/launcher-jit.exe" "/launcher-jit")))
+(unless (null? jb-mir-objects)
+  (display "build-jolt: compiling launcher stub with the native-region JIT\n")
+  (bld-system (string-append
+    (bld-cc) " " (bld-arch-flag) " -O2 "
+    ;; the runtime finds jolt_mir_compile by name in the running executable
+    (bld-export-symbols-flag)
+    "-I'" (bld-csv-dir) "' 'host/chez/stub/launcher.c' "
+    (apply string-append (map (lambda (o) (string-append "'" o "' ")) jb-mir-objects))
+    "'" (bld-csv-dir) "/libkernel.a' -o '" jb-stub-jit "' " (bld-link-libs))))
+
 (display "build-jolt: embedding boots + stub, linking\n")
 (jb-c-array jb-vboot (string-append jb-build "/boot_data.h") "jolt_boot")
 (jb-c-array (string-append (bld-csv-dir) "/petite.boot") (string-append jb-build "/petite_data.h") "jolt_petite_boot")
 (jb-c-array (string-append (bld-csv-dir) "/scheme.boot") (string-append jb-build "/scheme_data.h") "jolt_scheme_boot")
 (jb-c-array jb-stub (string-append jb-build "/stub_data.h") "jolt_stub")
+;; absent (zero length) from a jolt with no JIT of its own
+(let ((h (string-append jb-build "/stub_jit_data.h")))
+  (if (pair? jb-mir-objects)
+      (jb-c-array jb-stub-jit h "jolt_stub_jit")
+      (jb-empty-c-array h "jolt_stub_jit")))
 ;; Also bundle the Chez kernel (libkernel.a + scheme.h) and the launcher source,
 ;; so a `build` with :static native libs can re-link a custom stub with those
 ;; archives baked in — the appended-stub path can't add object code to a prebuilt
@@ -1027,58 +1105,6 @@
 ;; (jb-emit-source-embeds). Always written by that step, so no absent-file arm.
 (jb-c-array jb-source-blob-path (string-append jb-build "/source_blob_data.h") "jolt_source_blob")
 
-;; --- the native-region JIT -----------------------------------------------------
-;; MIR (vendor/mir) and jolt's shim over it (host/chez/stub/jolt_mir.c), linked
-;; into jolt so a native region runs as native code in the REPL and under jolt
-;; run (stdlib/jolt/native, host/chez/java/natives-array.ss). Nothing calls into
-;; it until a region's call site loads. The sources come from mir-source.sh, a copy
-;; with jolt's patches in a directory named by their hash; the objects sit under
-;; the same name, so a submodule bump or a changed patch compiles anew and only
-;; the shim needs its mtime checked. A machine MIR has no code generator for, or
-;; JOLT_NO_MIR=1, leaves it out: regions then raise there unless a jolt build
-;; linked them.
-(define (jb-mir-machine?)
-  (let ((m (bld-eff-machine)))
-    (or (bld-contains? m "a6") (bld-contains? m "arm64") (bld-contains? m "rv64")
-        (bld-contains? m "ppc64le"))))
-(define (jb-mir-source-dir)
-  (let ((out (string-append jb-build "/mir-source-dir")))
-    (bld-system (string-append "mkdir -p '" jb-build "' && sh host/chez/mir-source.sh > '" out "'"))
-    (let ((dir (call-with-input-file out get-line)))
-      (unless (and (string? dir) (file-exists? (string-append dir "/mir.c")))
-        (error 'build-jolt "host/chez/mir-source.sh named no MIR sources"))
-      dir)))
-(define jb-mir-objects
-  (cond
-    ((bld-env-override "JOLT_NO_MIR")
-     (display "build-jolt: JOLT_NO_MIR set, linking no native-region JIT\n") '())
-    ((not (jb-mir-machine?))
-     (display (string-append "build-jolt: MIR has no code generator for " (bld-eff-machine)
-                             ", linking no native-region JIT\n"))
-     '())
-    (else
-     (let* ((src-dir (jb-mir-source-dir))
-            (dir (string-append jb-build "/mir/" (path-last src-dir)))
-            (shim "host/chez/stub/jolt_mir.c"))
-       (bld-system (string-append "mkdir -p '" dir "'"))
-       (map (lambda (src)
-              (let* ((file (path-last src))
-                     (base (substring file 0 (- (string-length file) 2)))
-                     (o (string-append dir "/" base ".o")))
-                (unless (and (file-exists? o)
-                             (or (not (string=? src shim))
-                                 (<= (sa-file-mtime-ms src) (sa-file-mtime-ms o))))
-                  (display (string-append "build-jolt: compiling " src "\n"))
-                  ;; an interrupted compile must not leave an object the next
-                  ;; build takes for a finished one
-                  (bld-system (string-append
-                               (bld-cc) " " (bld-arch-flag)
-                               " -O2 -DNDEBUG -std=gnu11 -fsigned-char -w -Wno-psabi -I'" src-dir "' -c '"
-                               src "' -o '" o ".part' && mv '" o ".part' '" o "'")))
-                o))
-            (list (string-append src-dir "/mir.c") (string-append src-dir "/mir-gen.c")
-                  (string-append src-dir "/c2mir/c2mir.c") shim))))))
-
 (jb-write-embed-s!)
 (define jb-main-c (string-append jb-build "/main.c"))
 (let ((mc (open-output-file jb-main-c 'replace)))
@@ -1090,6 +1116,7 @@
       "#include \"petite_data.h\"\n"
       "#include \"scheme_data.h\"\n"
       "#include \"stub_data.h\"\n"
+      "#include \"stub_jit_data.h\"\n"
       "#include \"schemeh_data.h\"\n"
       "#include \"libkernel_data.h\"\n"
       "#include \"lz4_data.h\"\n"
