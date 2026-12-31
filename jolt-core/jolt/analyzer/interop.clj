@@ -67,7 +67,7 @@
 
 ;; `Class/new` and `Class/.method` in VALUE position (Clojure 1.12 method values)
 ;; are fns. With :param-tags (^[long String] Foo/.bar) the arity is known, so the
-;; fn calls the member directly; without them the fn is variadic and reaches the
+;; fn calls the member the tags pick; without them the fn is variadic and reaches the
 ;; member reflectively, which is what the JVM compiles an unresolved method value
 ;; to. The forms are analyzed like any written fn.
 (defn method-value-form [cname mname ptags]
@@ -79,7 +79,8 @@
         (if ctor?
           (list 'fn* ps (apply list 'new csym ps))
           (let [t (symbol "target__qm")]
-            (list 'fn* (into [t] ps) (apply list '. t (symbol (subs mname 1)) ps)))))
+            (list 'fn* (into [t] ps)
+                  (apply list (with-meta (symbol cname mname) {:param-tags ptags}) t ps)))))
       (let [a (symbol "args__qm")]
         (if ctor?
           (list 'fn* ['& a]

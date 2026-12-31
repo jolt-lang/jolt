@@ -83,22 +83,19 @@
 ;; ---- the collections ------------------------------------------------------------------
 (define jxk-coll-methods
   (append
-    (jxk-forwards '(("size" 0) ("isEmpty" 0) ("contains" 1) ("containsAll" 1) ("removeAll" 1) ("retainAll" 1)
-                    ("removeIf" 1) ("clear" 0) ("toArray" 0 1) ("forEach" 1)))
+    (jxk-forwards '(("size" 0) ("isEmpty" 0) ("contains" 1) ("containsAll" 1) ("remove" 1) ("removeAll" 1)
+                    ("retainAll" 1) ("removeIf" 1) ("clear" 0) ("toArray" 0 1) ("forEach" 1)))
     (list (cons "iterator" (lambda (self) (jxk-iter "jx-checked-iter" (jxk-fwd self "iterator") (jxk-type self))))
-          (cons "remove" (lambda (self x) (jx-remove-object (jxw-inner self) x)))
           (cons "add" (lambda (self x) (jxk-fwd self "add" (jxk-elem self x))))
           (cons "addAll" (lambda (self c) (jxk-fwd self "addAll" (jxk-elems self c)))))))
 (define jxk-queue-methods
   (append
-    (jxk-forwards '(("peek" 0) ("poll" 0) ("element" 0) ("hashCode" 0)))
+    (jxk-forwards '(("peek" 0) ("poll" 0) ("element" 0) ("remove" 0 1) ("hashCode" 0)))
     (list (cons "equals" (lambda (self x) (or (eq? self x) (jxk-fwd self "equals" x))))
-          (cons "remove" (case-lambda ((self) (jxk-fwd self "remove"))
-                                      ((self x) (jx-remove-object (jxw-inner self) x))))
           (cons "offer" (lambda (self x) (jxk-fwd self "offer" (jxk-elem self x)))))))
 (define jxk-list-methods
   (append
-    (jxk-forwards '(("get" 1) ("remove" 1) ("indexOf" 1) ("lastIndexOf" 1) ("sort" 1)))
+    (jxk-forwards '(("get" 1) ("indexOf" 1) ("lastIndexOf" 1) ("sort" 1)))
     (jx-reversed-by "jx-reverse-list")
     (jxk-wrapping jxk-same '(("subList" 2)))
     (list (cons "add" (case-lambda ((self x) (jxk-fwd self "add" (jxk-elem self x)))
@@ -106,6 +103,7 @@
           (cons "addAll" (case-lambda ((self c) (jxk-fwd self "addAll" (jxk-elems self c)))
                                       ((self i c) (jxk-fwd self "addAll" i (jxk-elems self c)))))
           (cons "set" (lambda (self i x) (jxk-fwd self "set" i (jxk-elem self x))))
+          (cons "remove(int)" (lambda (self i) (cd-remove-at (jxw-inner self) i)))
           (cons "listIterator"
                 (case-lambda
                   ((self) (jxk-iter "jx-checked-listiter" (jxk-fwd self "listIterator" 0) (jxk-type self)))

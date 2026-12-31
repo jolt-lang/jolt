@@ -1596,9 +1596,7 @@
                   ((null? (cdr xs)) (jolt-num-check1 (car xs)))
                   (else (fold-left jolt-add2 (car xs) (cdr xs)))))))))
 (define (jolt-arity0-throw name)
-  (jolt-throw (jolt-host-throwable
-               "clojure.lang.ArityException"
-               (string-append "Wrong number of args (0) passed to: clojure.core/" name))))
+  (jolt-arity-error-name (string-append "clojure.core/" name) 0))
 (define jolt-sub
   (jolt-register-variadic! 0
     (lambda xs
@@ -2104,16 +2102,18 @@
 (define (jolt-proc-arity-name f)
   (let ((c (procedure-class-name f)))
     (if c (compiler-demunge c) "fn")))
-;; ArityException's count: the number, or "> 20" past twenty (CLJ-2739).
-(define (jvm-arity-count n)
-  (if (and (number? n) (> n 20)) "> 20" (if (number? n) (number->string n) (jolt-str-render-one n))))
+;; ArityException's message, whose count is "> 20" past twenty (CLJ-2739). Its
+;; actual and name fields are the count and the name as given.
+(define (jolt-arity-message name nargs)
+  (string-append "Wrong number of args (" (if (> nargs 20) "> 20" (number->string nargs))
+                 ") passed to: " name))
 (define (jolt-arity-error-name name nargs)
-  (jolt-throw (jolt-host-throwable "clojure.lang.ArityException"
-                (string-append "Wrong number of args ("
-                               (jvm-arity-count nargs)
-                               ") passed to: " name))))
+  (jolt-throw (jolt-host-throwable/detail "clojure.lang.ArityException"
+                (jolt-arity-message name nargs) (vector nargs name))))
+(define (jolt-arity-detail f nargs) (vector nargs (or (procedure-class-name f) "fn")))
 (define (jolt-proc-arity-error f nargs)
-  (jolt-arity-error-name (jolt-proc-arity-name f) nargs))
+  (jolt-throw (jolt-host-throwable/detail "clojure.lang.ArityException"
+                (jolt-arity-message (jolt-proc-arity-name f) nargs) (jolt-arity-detail f nargs))))
 ;; check one-arg-or-two: the common arity rule for keywords, symbols, maps.
 ;; Macros, not procedures, so the NAME expression — a string-append for a
 ;; keyword, jolt-class-name for a collection — is evaluated only on the error
@@ -2165,7 +2165,7 @@
                                            n)
                     (apply jolt-get (car args) f (cdr args))))   ; (:k m [d]) -> (get m :k [d])
     ((jolt-symbol? f) (let ((n (length args)))
-                        (jolt-check-arity-1or2 (symbol-t-name f) n)
+                        (jolt-check-arity-1or2 "clojure.lang.Symbol" n)
                         (apply jolt-get (car args) f (cdr args))))   ; ('s m [d]) -> (get m 's [d])
     ;; a VECTOR invokes as nth, exactly one arg (a bad index throws, like
     ;; IPersistentVector.invoke); 0 or 2+ args are an ArityException.

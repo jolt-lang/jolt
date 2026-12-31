@@ -410,8 +410,7 @@
             (lambda (self n)
               (let ((n (jnum->exact n)))
                 (when (< n 0)
-                  (throw-jvm 'StringIndexOutOfBoundsException
-                             (string-append "String index out of range: " (number->string n))))
+                  (throw-exc "java.lang.StringIndexOutOfBoundsException" n))
                 (guard (st self)
                   (let ((cur (vector-ref st 1)))
                     (%sb-ensure! st n)

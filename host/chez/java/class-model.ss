@@ -451,8 +451,7 @@
         (cons "isInstance" (lambda (self o) (if (instance-check self o) #t #f)))
         ;; --- reflection over the jch graph (epic jolt-of08.3) -----------------
         ;; getSuperclass: the graph's class edge — nil for Object, for an
-        ;; interface (the JVM's null), and for a name the graph does not model
-        ;; (statics-only shims like Math; recorded divergence).
+        ;; interface (the JVM's null), and for a name jolt knows nothing about.
         (cons "getSuperclass" (lambda (self)
                                 (let ((name (jclass-name self)))
                                   (if (jch-array-class-name? name)
@@ -609,7 +608,7 @@
         (let* ((ds (jch-direct-supers name))
                ;; jch-superclass is "java.lang.Object" exactly for a known
                ;; concrete class with no modeled concrete super; #f for Object,
-               ;; an interface, or a name the graph does not model (a fn class
+               ;; an interface, or a name jolt knows nothing about (a fn class
                ;; keeps its AFunction row and nothing else, as on the JVM).
                (ds (if (and (equal? (jch-superclass name) "java.lang.Object")
                             (not (member "java.lang.Object" ds)))

@@ -120,7 +120,17 @@
     (is (= [3] (:arities (method-entry (class-entry inv "java.time.LocalDate") "of" true))))
     (is (= [1] (:arities (method-entry (class-entry inv "java.time.LocalDate") "plusDays" false)))))
   (testing "generation is deterministic"
-    (is (= inv (jolt.host/java-api-inventory)))))
+    (is (= inv (jolt.host/java-api-inventory))))
+  (testing "a class keeps its kind once a type's body has named it, and a nested one is no fn"
+    (try (eval '(deftype KindT [] java.io.Reader)) (catch Throwable _ nil))
+    (let [inv (jolt.host/java-api-inventory)]
+      (is (= [:class :class :class :interface]
+             (map #(:kind (class-entry inv %))
+                  ["java.io.Writer" "java.io.Reader" "java.lang.Number" "java.lang.Runnable"])))
+      (is (= [] (for [class (:classes inv)
+                      :when (and (re-find #"^javax?\." (:name class))
+                                 (some #{"clojure.lang.AFunction"} (:supers class)))]
+                  (:name class)))))))
 
 ;; ---- the classes marked :complete ----
 ;; Their methods come from dispatch code that names none, so the inventory lists them

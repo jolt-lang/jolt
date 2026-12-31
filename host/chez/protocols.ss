@@ -878,9 +878,7 @@
                                (r (if (jolt-nil? ext) r (jrec-assoc-entries r ext))))
                           (if (jolt-nil? m) r (jolt-with-meta r m))))
                        (else
-                        (throw-jvm (quote ArityException)
-                          (string-append "Wrong number of args (" (jvm-arity-count n)
-                                         ") passed to: " ctor-name)))))))
+                        (jolt-arity-error-name ctor-name n))))))
            ;; the positional arity, straight to the native per-field-count ctor —
            ;; see jrec-fixed-ctor
            (co (and (exists (lambda (x) x) (vector->list prim-flags))
@@ -1413,7 +1411,7 @@
                     (if (string=? fqn proto-name)
                         (string-append (jch-munge-segments (chez-current-ns)) "." proto-name)
                         fqn))))))
-    (jch-mark-interface! iface)
+    (jch-declare-interface! iface)
     (jch-register-supers! (string-append (chez-current-ns) "." type-name) (list iface)))
   jolt-nil)
 

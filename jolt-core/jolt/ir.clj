@@ -269,6 +269,13 @@
 ;;   :arg-casts              the parameter classes of the one method such a call
 ;;                           resolves to (the runtime's signature table), which
 ;;                           the back end casts or unboxes each argument to.
+;;   :entry                  on a :host-call or a :host-static head, the row of the
+;;                           overload it resolves to where that is not the
+;;                           member's own ("remove(int)", "abs(int)").
+;;   :int-entry              on a :host-call, the row an integer argument takes, any
+;;                           other the method by name: the analyzer cannot tell
+;;                           which overload the JVM resolves (hints.clj
+;;                           host-call-resolution).
 ;;   :devirt-type :devirt-*  a monomorphic protocol call's resolved impl (backend).
 ;;   :num-ret                a ^double/^long declared return, on a :var node
 ;;   :jvm-long-ret           every arglist tagged ^long, on a :var node: the JVM

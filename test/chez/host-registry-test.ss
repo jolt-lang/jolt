@@ -12,6 +12,7 @@
 ;;   - resolution is own table first, then the parents; an alias of a derived tag
 ;;     inherits the link; reflection's entries list a shadowed member once
 ;;   - the runtime's own derivations agree with the graph and with each other
+;;   - every List shim has a row for each of List's two removes
 ;;
 ;; It also checks the arms the class and print walks narrow by type (class-arms-for
 ;; and print-arms-for, host-static.ss): each answers from the type alone or is
@@ -229,6 +230,24 @@
 (check-arms "pr-str" jolt-pr-str-arms print-arm-live-preds #t)
 (check-arms "pr" jolt-pr-readable-arms print-arm-live-preds #t)
 (check-arms "str" str-render-registry print-arm-live-preds #t)
+
+;; List.remove is two overloads (host-static.ss host-overload-name). A shim with a
+;; row for "remove" alone would take a call the compiler resolved to remove(int) for
+;; remove(Object), and answer whether the list holds the index.
+(lazy-shims-load-all!)
+(define list-tags
+  (let-values (((tags tables) (hashtable-entries host-methods-tbl)))
+    (filter (lambda (tag) (let ((c (jhost-fqn tag))) (and c (jch-isa? c "java.util.List"))))
+            (vector->list tags))))
+(ok "runtime: the tables hold the java.util lists"
+    (for-all (lambda (tag) (member tag list-tags))
+             '("arraylist" "linkedlist" "jx-vector" "jx-stack" "jx-cow-list" "cd-sublist"
+               "arrays-aslist" "immutable-list" "jx-unmod-list" "jx-sync-list" "jx-singleton-list")))
+(for-each
+  (lambda (tag)
+    (ok (format "runtime: ~a tells remove(int) from remove(Object)" tag)
+        (string=? (host-overload-name (make-jhost tag (vector)) "remove(int)" "remove" 1) "remove(int)")))
+  list-tags)
 
 (printf "host-registry: ~a checks, ~a failures\n" total fails)
 (when (> fails 0) (exit 1))

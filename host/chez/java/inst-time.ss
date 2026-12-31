@@ -1478,8 +1478,7 @@
       "null"
       (let-values (((ms zone) (fmt-dt-ms+zone a)))
         (if (not ms)
-            (jolt-throw (jolt-host-throwable "java.util.IllegalFormatConversionException"
-                                             (string-append (string sub) " != " (jolt-class-label a))))
+            (throw-exc "java.util.IllegalFormatConversionException" sub (jolt-class a))
             (let* ((off-ms (tz-offset-ms zone ms))
                    (f (inst-fields (+ ms off-ms)))
                    (hh (list-ref f 3)))

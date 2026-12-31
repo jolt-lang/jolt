@@ -2882,14 +2882,7 @@
                                     r
                                     (jrec-assoc-entries r ext))))
                         (if (jolt-nil? m) r (jolt-with-meta r m))))
-                     (else
-                      (throw-jvm
-                        'ArityException
-                        (string-append
-                          "Wrong number of args ("
-                          (jvm-arity-count n)
-                          ") passed to: "
-                          ctor-name)))))))
+                     (else (jolt-arity-error-name ctor-name n))))))
          (co (and (exists (lambda (x) x) (vector->list prim-flags))
                   (let ((v (make-vector nf #f)))
                     (do ((i 0 (fx+ i 1)))
@@ -3388,7 +3381,7 @@
                           "."
                           proto-name)
                         fqn))))))
-    (jch-mark-interface! iface)
+    (jch-declare-interface! iface)
     (jch-register-supers!
       (string-append (chez-current-ns) "." type-name)
       (list iface)))

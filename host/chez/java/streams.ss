@@ -598,9 +598,8 @@
                                                    (string-append "origin(" (number->string from) ") > fence("
                                                                   (number->string to) ")")))
                                        ((or (< from 0) (> to (length xs)))
-                                        (throw-jvm 'ArrayIndexOutOfBoundsException
-                                                   (string-append "Array index out of range: "
-                                                                  (number->string (if (< from 0) from to))))))
+                                        (throw-exc "java.lang.ArrayIndexOutOfBoundsException"
+                                                   (if (< from 0) from to))))
                                  (list-head (list-tail xs from) (- to from)))
                                xs)))
                   (make-stream-from (case (jolt-array-kind arr)

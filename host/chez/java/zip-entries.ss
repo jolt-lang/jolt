@@ -418,8 +418,8 @@
       (let loop ((i 0))
         (cond ((= i (bytevector-length bv)) (decode-bytevector bv (list name)))
               ((> (bytevector-u8-ref bv i) 127)
-               (zip-throw "java.lang.IllegalArgumentException"
-                          "java.nio.charset.MalformedInputException: Input length = 1"))
+               (throw-exc "java.lang.IllegalArgumentException"
+                          (exc-new "java.nio.charset.MalformedInputException" 1)))
               (else (loop (+ i 1)))))
       (decode-bytevector bv (list name))))
 
