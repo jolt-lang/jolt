@@ -52,6 +52,11 @@
 (define (surrogates->char hi lo)
   (integer->char (fx+ #x10000 (fx+ (fxarithmetic-shift-left (fx- hi #xD800) 10)
                                    (fx- lo #xDC00)))))
+;; The text of a char[] that starts with the low half of a pair or ends with the high
+;; half of one: LEAD and TRAIL are those units (a fixnum, or #f), TEXT all between them.
+;; What a builder or a stream takes joins LEAD to the unit that came before, and TRAIL
+;; to the one that comes next.
+(define-record-type torn-text (fields lead text trail) (nongenerative chez-torn-text-v1))
 ;; The two units of an astral character (code point > #xFFFF), as fixnums.
 (define (astral-high-unit cp) (fx+ #xD800 (fxarithmetic-shift-right (fx- cp #x10000) 10)))
 (define (astral-low-unit cp) (fx+ #xDC00 (fxand (fx- cp #x10000) #x3FF)))

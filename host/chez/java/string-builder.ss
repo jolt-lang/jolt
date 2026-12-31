@@ -193,8 +193,8 @@
                (vector-set! st 5 (cons piece (vector-ref st 5))))
            (vector-set! st 1 nn)
            (sb-wrote! st)))))))
-;; A piece is a string, a character, or a surrogate unit (values.ss jsurr)
-;; that can pair with the next unit.
+;; A piece is a string, a character, a surrogate unit (values.ss jsurr) that can pair
+;; with the next unit, or a torn-text with such a unit at its start or end.
 (define-syntax %sb-append!
   (syntax-rules ()
     ((_ st* piece*)
@@ -211,6 +211,10 @@
 (define (%sb-append-unit! st u)
   (let ((h (vector-ref st 8)) (n (vector-ref st 1)))
     (cond
+      ((torn-text? u)
+       (when (torn-text-lead u) (%sb-append-unit! st (jolt-surrogate (torn-text-lead u))))
+       (let ((text (torn-text-text u))) (%sb-push! st text (string-length text)))
+       (when (torn-text-trail u) (%sb-append-unit! st (jolt-surrogate (torn-text-trail u)))))
       ((jsurr-high? u)
        (%sb-push! st jolt-replacement-char 1)
        (vector-set! st 8 (cons n (jsurr-unit u))))
@@ -306,8 +310,16 @@
   ;; a string is nearly every argument and a char the next most common, and
   ;; render-piece would reach its own arms for them only after failed tests.
   (cond ((or (string? x) (char? x) (jsurr? x)) x)
-        ((char-array-arg? x) (char-array->string x))
+        ((char-array-arg? x) (char-array-piece x 0 (ja-len x)))
         (else (render-piece x))))
+;; …and what .insert does: the units next to it are not joined to it.
+(define (sb-insert-text p)
+  (cond ((string? p) p)
+        ((char? p) (string p))
+        ((jsurr? p) jolt-replacement-string)
+        (else (string-append (if (torn-text-lead p) jolt-replacement-string "")
+                             (torn-text-text p)
+                             (if (torn-text-trail p) jolt-replacement-string "")))))
 (define (sb-piece-range x a b who)
   (if (and (not (string? x)) (char-array-arg? x))
       (char-array-chunk x (jnum->exact a) (jnum->exact b) who)
@@ -316,10 +328,12 @@
 ;; Ranged append owns its piece. When it is the whole builder, toString can
 ;; hand out that copy without allocating and copying the same range again.
 (define (%sb-append-range! st piece)
-  (let ((empty? (fx=? (vector-ref st 1) 0)))
-    (%sb-push! st piece (string-length piece))
-    (when (and empty? (fx>? (vector-ref st 1) 0))
-      (vector-set! st 3 piece))))
+  (if (string? piece)
+      (let ((empty? (fx=? (vector-ref st 1) 0)))
+        (%sb-push! st piece (string-length piece))
+        (when (and empty? (fx>? (vector-ref st 1) 0))
+          (vector-set! st 3 piece)))
+      (%sb-append-unit! st piece)))
 
 ;; The JDK's checks, with its messages: an index is checkIndex's, a span is
 ;; checkRangeSIOOBE's (jvm-range-check above), and an insert offset reports the
@@ -520,12 +534,10 @@
                              (%sb-splice! st o o p)))
                          self)))
               (case-lambda
-                ((self offset x) (ins self offset (let ((p (sb-piece x)))
-                                                    (cond ((char? p) (string p))
-                                                          ((jsurr? p) jolt-replacement-string)
-                                                          (else p)))))
+                ((self offset x) (ins self offset (sb-insert-text (sb-piece x))))
                 ((self offset x a b)
-                 (ins self offset (sb-piece-range x a b (quote StringIndexOutOfBoundsException)))))))
+                 (ins self offset
+                      (sb-insert-text (sb-piece-range x a b (quote StringIndexOutOfBoundsException))))))))
       ;; .getChars srcBegin srcEnd dst dstBegin — the CharSequence copy-out the
       ;; String method already had (natives-str.ss). Both ends are checked before
       ;; anything is written, so a bad request does not leave the destination half

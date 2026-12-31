@@ -747,7 +747,7 @@
 ;; What print(x) and println(x) put out: String.valueOf, so a number is its
 ;; digits where write(int)'s is a character.
 (define (print-piece x)
-  (cond ((char-array-arg? x) (char-array->string x))
+  (cond ((char-array-arg? x) (char-array-piece x 0 (ja-len x)))
         ((jsurr? x) x)
         (else (render-piece x))))
 ;; write(int) writes one UTF-16 unit: a char's one-char string, or for a
@@ -798,6 +798,13 @@
   (cond
     ((string? p) (when hi (keep! #f)) (if hi (string-append jolt-replacement-string p) p))
     ((jsurr-high? p) (keep! (jsurr-unit p)) (if hi jolt-replacement-string ""))
+    ((torn-text? p)
+     (let ((lead (torn-text-lead p)) (trail (torn-text-trail p)))
+       (when (or hi trail) (keep! trail))
+       (string-append (cond ((and hi lead) (string (surrogates->char hi lead)))
+                            ((or hi lead) jolt-replacement-string)
+                            (else ""))
+                      (torn-text-text p))))
     (hi (keep! #f) (string (surrogates->char hi (jsurr-unit p))))
     (else jolt-replacement-string)))
 ;; Does a half wait in SINK?
@@ -898,7 +905,7 @@
     ((null? rest)
      (cond ((string? x) x)
            ((writer-int? x) (unit-piece (jnum->exact x)))
-           ((char-array-arg? x) (char-array->string x))
+           ((char-array-arg? x) (char-array-piece x 0 (ja-len x)))
            ((jolt-nil? x) (writer-nil sink rest))
            ((bytes?) (utf8-bytes->string (byte-array-range x rest)))
            (else (refuse))))
@@ -1113,6 +1120,10 @@
   (let ((t (pw-target self)) (w (pw-writer? self)))
     (cond
       ((not w) (pw-emit-text self t s))
+      ((torn-text? s)
+       (when (torn-text-lead s) (pw-char! self (torn-text-lead s)))
+       (pw-text! self (torn-text-text s))
+       (when (torn-text-trail s) (pw-char! self (torn-text-trail s))))
       ((eq? w 'print-stream) (record-method-dispatch t "append" (jolt-list s)))
       ((jsurr? s) (record-method-dispatch t "write" (jolt-list (->num (jsurr-unit s)))))
       (else (record-method-dispatch t "write" (jolt-list s (->num 0) (->num (string-length s))))))))

@@ -11949,6 +11949,21 @@
   {:suite "io / Reader and Writer ends" :label "spit closes its target when the write fails, and flushes it when it does not" :expected "[[nil [:w :f :c]] [[\"W\"] [:w :c]] [[\"C\"] [:w :f :c]] [[\"W\" \"C\"] [:w :c]]]" :actual "(let [m (fn [f] (try (f) (catch Throwable t (into [(.getMessage t)] (map ex-message (.getSuppressed t)))))) os (fn [log w c] (proxy [java.io.OutputStream] [] (write ([b] (swap! log conj :w) (when w (throw (java.io.IOException. w)))) ([b o l] (swap! log conj :w) (when w (throw (java.io.IOException. w))))) (flush [] (swap! log conj :f)) (close [] (swap! log conj :c) (when c (throw (java.io.IOException. c)))))) ] (vec (for [ [w c] [[nil nil] [\"W\" nil] [nil \"C\"] [\"W\" \"C\"]]] (let [log (atom [])] [(m (fn [] (spit (os log w c) \"x\"))) @log]))))" :portability :jvm}
   {:suite "io / Reader and Writer ends" :label "every Reader has transferTo" :expected "[[3 \"abc\"] [3 \"abc\"] [3 \"abc\"] [3 \"abc\"]]" :actual "(let [t (fn [r] (let [w (java.io.StringWriter.)] [(.transferTo r w) (str w)])) b (fn [] (java.io.ByteArrayInputStream. (.getBytes \"abc\")))] [(t (java.io.StringReader. \"abc\")) (t (java.io.InputStreamReader. (b))) (t (java.io.BufferedReader. (java.io.StringReader. \"abc\"))) (t (java.io.PushbackReader. (java.io.StringReader. \"abc\")))])" :portability :jvm}
   {:suite "io / Reader and Writer ends" :label "a Reader proxy that answers surrogate pairs as two chars is read, buffered and copied, across a buffer's end too" :expected "[true true true 8196]" :actual "(let [rd (fn [cs] (let [q (atom cs)] (proxy [java.io.Reader] [] (read ([b] (.read ^java.io.Reader this b 0 (alength b))) ([b o l] (if (seq @q) (let [n (min l (count (take l @q)))] (doseq [[k c] (map-indexed vector (take n @q))] (aset b (+ o k) c)) (swap! q (fn [s] (drop n s))) n) -1))) (close [])))) pair [(char 0xd83d) (char 0xde00)] face (String. (Character/toChars 0x1f600)) long-run (concat (repeat 8191 \\x) pair [\\y])] [(= (str \"a\" face \"b\") (.readLine (java.io.BufferedReader. (rd (concat [\\a] pair [\\b \\newline])) 2))) (= (str \"a\" face) (slurp (rd (cons \\a pair)))) (= (apply str (concat (repeat 8191 \\x) [face \\y])) (let [w (java.io.StringWriter.)] (clojure.java.io/copy (rd long-run) w) (str w))) (let [o (java.io.ByteArrayOutputStream.)] (clojure.java.io/copy (rd long-run) o) (.size o))])" :portability :jvm}
+  {:suite "io / Reader and Writer ends" :label "a BufferedReader's full buffer may end in half a surrogate pair that has no other half"
+   :expected "[[2 \\a] [8193 8192 \\a] [128512 98] 1]"
+   :actual "(do (import (quote (java.io BufferedReader Reader)))
+    (let [units-of (fn [us] (let [q (atom (vec us))]
+                              (proxy [Reader] []
+                                (read ([b o l] (let [n (min l (count @q))]
+                                                 (if (zero? n) -1
+                                                   (do (dotimes [i n] (aset b (+ o i) (char (nth @q i)))) (swap! q subvec n) n)))))
+                                (close []))))
+          code-points (fn [s] (vec (.toArray (.codePoints ^String s))))]
+      [((juxt count last) (.readLine (BufferedReader. (units-of [0xD83D 97]) 1)))
+       (let [s (.readLine (BufferedReader. (units-of (concat (repeat 8191 120) [0xD83D 97]))))] [(count s) (.indexOf s \"a\") (last s)])
+       (subvec (code-points (.readLine (BufferedReader. (units-of [0xD83D 0xD83D 0xDE00 98]) 1))) 1)
+       (count (.readLine (BufferedReader. (units-of [0xD83D]) 1)))]))"
+   :portability :jvm}
   {:suite "io / Reader and Writer ends" :label "a Reader's skip refuses a negative count" :expected "\"skip value is negative\"" :actual "(try (.skip (proxy [java.io.Reader] [] (read ([b o l] -1)) (close [])) -1) (catch IllegalArgumentException e (ex-message e)))" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "a FileOutputStream and Files/newOutputStream hold nothing back: each write is in the file before the next, appended or not" :expected "[[1 4 6] [3 6 8] [1 4 6] [3 6 8] [3 6 8] [2 4 6]]" :actual "(let [oo (fn [& xs] (into-array java.nio.file.OpenOption xs)) t (fn [mk & ws] (let [f (doto (java.io.File/createTempFile \"unbuf\" \".bin\") .deleteOnExit)] (spit f \"xx\") (let [s (mk f)] (try (mapv (fn [w] (w s) (.length f)) ws) (finally (.close s)))))) ws [(fn [s] (.write s 65)) (fn [s] (.write s (byte-array 3))) (fn [s] (.write s (byte-array 3) 1 2))] p (fn [f] (.toPath f)) nof java.nio.file.LinkOption/NOFOLLOW_LINKS app java.nio.file.StandardOpenOption/APPEND] [(apply t (fn [f] (java.io.FileOutputStream. f)) ws) (apply t (fn [f] (java.io.FileOutputStream. (str f) true)) ws) (apply t (fn [f] (java.nio.file.Files/newOutputStream (p f) (oo))) ws) (apply t (fn [f] (java.nio.file.Files/newOutputStream (p f) (oo app))) ws) (apply t (fn [f] (java.nio.file.Files/newOutputStream (p f) (oo app nof))) ws) (apply t (fn [f] (java.io.RandomAccessFile. f \"rw\")) ws)])" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "what is buffered over a FileOutputStream stays out of the file until a flush, and what is not does not" :expected "[[0 1] [0 1] [0 1] [0 3] [0 3] [0 3] [0 3] [3 3] [4 4] [3 3]]" :actual "(let [t (fn [mk w] (let [f (doto (java.io.File/createTempFile \"unbuf\" \".bin\") .deleteOnExit)] (with-open [s (mk f)] (w s) (let [n (.length f)] (.flush s) [n (.length f)])))) fos (fn [f] (java.io.FileOutputStream. f)) b (fn [s] (.write s 65)) c (fn [s] (.write s \"abc\"))] [(t (fn [f] (java.io.BufferedOutputStream. (fos f))) b) (t clojure.java.io/output-stream b) (t (fn [f] (clojure.java.io/output-stream (fos f))) b) (t (fn [f] (java.io.FileWriter. f)) c) (t (fn [f] (java.io.OutputStreamWriter. (fos f) \"ISO-8859-1\")) c) (t (fn [f] (clojure.java.io/writer (fos f))) c) (t (fn [f] (java.io.PrintWriter. f)) c) (t (fn [f] (java.io.PrintStream. f)) (fn [s] (.print s \"abc\"))) (t (fn [f] (java.io.DataOutputStream. (fos f))) (fn [s] (.writeInt s 5))) (t fos (fn [s] (clojure.java.io/copy (byte-array 3) s)))])" :portability :jvm}
@@ -12111,5 +12126,38 @@
    :portability :jvm}
   {:suite "io / Writer arguments" :label "a StringWriter writes null for a nil String" :expected "[\"null\" \"null\"]" :actual "(let [^String s nil u (identity nil)] [(let [w (java.io.StringWriter.)] (.write w s) (str w)) (let [w (java.io.StringWriter.)] (.write w u) (str w))])" :portability :jvm}
   {:suite "io / Writer arguments" :label "append of a char is write(int), for half a surrogate pair too" :expected "[97 55357 56832]" :actual "(let [l (atom []) w (proxy [java.io.Writer] [] (write [x] (swap! l conj x)) (flush []) (close []))] (.append w \\a) (.append w (char 0xD83D)) (.append w (char 0xDE00)) @l)" :portability :jvm}
+  {:suite "io / Writer arguments" :label "a surrogate pair whose halves end one write and begin the next is one character on every writer"
+   :expected "{:string-writer \"a😀b\" :buffered \"a😀b\" :stream \"a😀b\" :file \"a😀b\" :print-writer \"a😀b\" :print \"a😀b\" :print-stream \"a😀b\" :piped \"a😀b\" :builder \"a😀b\"}"
+   :actual "(do (import (quote (java.io BufferedWriter ByteArrayOutputStream File FileWriter OutputStreamWriter PipedReader PipedWriter PrintStream PrintWriter StringWriter)))
+    (let [high (char 0xD83D) low (char 0xDE00)
+          one (char-array [\\a high]) two (char-array [low \\b])
+          both (fn [w] (.write w one) (.write w two) (.flush w))
+          utf8 (fn [f] (let [b (ByteArrayOutputStream.)] (f b) (.toString b \"UTF-8\")))]
+      {:string-writer (str (doto (StringWriter.) both))
+       :buffered (let [s (StringWriter.)] (both (BufferedWriter. s)) (str s))
+       :stream (utf8 (fn [b] (both (OutputStreamWriter. b \"UTF-8\"))))
+       :file (let [f (File/createTempFile \"pair\" \".txt\")]
+               (try (with-open [w (FileWriter. f java.nio.charset.StandardCharsets/UTF_8)] (both w)) (slurp f) (finally (.delete f))))
+       :print-writer (let [s (StringWriter.)] (both (PrintWriter. s)) (str s))
+       :print (let [s (StringWriter.)] (doto (PrintWriter. s) (.print one) (.print two) (.flush)) (str s))
+       :print-stream (utf8 (fn [b] (doto (PrintStream. b true \"UTF-8\") (.print one) (.print two) (.flush))))
+       :piped (let [r (PipedReader.) w (PipedWriter. r)] (both w) (.close w) (slurp r))
+       :builder (str (doto (StringBuilder.) (.append one) (.append two)))}))"
+   :portability :jvm}
+  {:suite "io / Writer arguments" :label "a surrogate pair passes from a Reader that gives one unit at a time through transferTo and io/copy"
+   :expected "[\"x😀y\" \"x😀y\" \"x😀y\" \"x😀y\"]"
+   :actual "(do (require (quote [clojure.java.io :as io])) (import (quote (java.io BufferedReader Reader StringWriter)))
+    (let [units (fn [] (let [q (atom [120 0xD83D 0xDE00 121])]
+                         (proxy [Reader] []
+                           (read ([] (if-let [u (first @q)] (do (swap! q subvec 1) u) -1))
+                             ([b] (if-let [u (first @q)] (do (swap! q subvec 1) (aset b 0 (char u)) 1) -1))
+                             ([b o l] (if-let [u (first @q)] (do (swap! q subvec 1) (aset b o (char u)) 1) -1)))
+                           (close []))))
+          text (fn [f] (let [w (StringWriter.)] (f w) (str w)))]
+      [(text (fn [w] (.transferTo (BufferedReader. (units)) w)))
+       (text (fn [w] (.transferTo (units) w)))
+       (text (fn [w] (io/copy (units) w)))
+       (slurp (units))]))"
+   :portability :jvm}
   {:suite "java.util / bulk methods" :label "a TreeSet's removeAll goes by its own order for a smaller argument, and by the argument's for one as large" :expected "[[true [\"b\"]] [false [\"a\" \"b\"]] [true [\"a\"]] [true [\"b\"]] [true []]]" :actual "(let [ci String/CASE_INSENSITIVE_ORDER t (fn [s c] (.addAll s [\"a\" \"b\"]) [(.removeAll s c) (vec s)])] [(t (java.util.TreeSet. ^java.util.Comparator ci) [\"A\"]) (t (java.util.TreeSet. ^java.util.Comparator ci) [\"A\" \"B\"]) (t (java.util.TreeSet. ^java.util.Comparator ci) #{\"A\" \"b\"}) (t (java.util.TreeSet. ^java.util.Comparator ci) [\"a\" nil \"z\"]) (t (java.util.concurrent.ConcurrentSkipListSet. ^java.util.Comparator ci) [\"A\" \"B\"])])" :portability :jvm}
 ]

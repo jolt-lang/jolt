@@ -1378,19 +1378,22 @@
          (lambda () (reader-ready? inner))))))
 ;; The N units READER has just put in BUF from OFF on, as text. A program's own Reader
 ;; may answer UTF-16 units: a pair is one jolt character, so a high unit that came
-;; last is joined by the next one read.
+;; last is followed by the next one read, and that by another while it is high too.
 (define (reader-chunk-text reader buf off n)
-  (let ((v (jolt-array-vec buf)))
-    (cond
-      ((string? v) (substring v off (+ off n)))
-      ((jsurr-high? (ja-ref buf (+ off n -1)))
-       (let* ((pair (na-char-array 2))
-              (k (let loop ()
-                   (let ((k (reader-adapter-inner-read reader pair 1 1))) (if (= k 0) (loop) k)))))
-         (ja-set! pair 0 (ja-ref buf (+ off n -1)))
-         (string-append (char-array-region buf off (- n 1))
-                        (char-array-region pair 0 (if (< k 0) 1 2)))))
-      (else (char-array-region buf off n)))))
+  (if (string? (jolt-array-vec buf))
+      (substring (jolt-array-vec buf) off (+ off n))
+      (let* ((one (na-char-array 1))
+             (more? (lambda ()
+                      (let again ()
+                        (let ((k (reader-adapter-inner-read reader one 0 1)))
+                          (if (= k 0) (again) (> k 0)))))))
+        (let loop ((units '()) (last (ja-ref buf (+ off n -1))))
+          (if (and (jsurr-high? last) (more?))
+              (loop (cons (ja-ref one 0) units) (ja-ref one 0))
+              (let ((all (na-char-array (+ n (length units)))))
+                (do ((i 0 (+ i 1))) ((= i n)) (ja-set! all i (ja-ref buf (+ off i))))
+                (do ((i n (+ i 1)) (l (reverse units) (cdr l))) ((null? l)) (ja-set! all i (car l)))
+                (char-array->string all)))))))
 (define (ra-open! self)
   (or (vector-ref (jhost-state self) 2) (throw-jvm 'java.io.IOException "Stream closed")))
 (define (ra-avail st) (- (vector-ref st 4) (vector-ref st 3)))
@@ -1430,7 +1433,8 @@
                    n
                    (let ((kept (char-array-region cb 0 dst))
                          (text (reader-chunk-text (vector-ref st 0) cb dst n)))
-                     (vector-set! st 2 (na-char-array (ja-len cb)))
+                     ;; longer than what was asked for when it had to end a pair
+                     (vector-set! st 2 (na-char-array (max (ja-len cb) (+ dst (string-length text)))))
                      (sa-string-copy-range! (ra-str st) 0 kept 0 dst)
                      (sa-string-copy-range! (ra-str st) dst text 0 (string-length text))
                      (string-length text)))))
@@ -5809,7 +5813,7 @@
       (when (and (pair? rest) (pair? (cdr rest)))
         (check-from-index-size (jolt-box-int (car rest)) (jolt-box-int (cadr rest)) (ja-len x) #f)))
     (let ((piece (writer-piece-range self x rest)))
-      (when (jsurr? piece)
+      (unless (string? piece)
         (jolt-with-mutex (jpipe-mu p) (pipe-check-writable! p #f)))
       (let ((s (sink-text self piece)))
         (pipe-write! p s 0 (string-length s)))))
