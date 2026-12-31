@@ -213,9 +213,12 @@
 (defn- fail-arity [n] (inc (one-arg n 2)))
 (defn- fail-index [n] (inc (aget (long-array 2) n)))
 (defn- fail-string [n] (str (.toUpperCase ^String n)))
+(defn- fail-length [n] (.length ^String n))
+(defn- fail-append [n] (.append ^StringBuilder n "a"))
 (defn- via [f x] (let [r (f x)] r))
 (defn- own-names [e] (distinct (map first (own-frames (.getStackTrace ^Throwable e)))))
-(doseq [[f x nm] [[fail-arity 1 "fail_arity"] [fail-index 5 "fail_index"] [fail-string nil "fail_string"]]
+(doseq [[f x nm] [[fail-arity 1 "fail_arity"] [fail-index 5 "fail_index"] [fail-string nil "fail_string"]
+                    [fail-length nil "fail_length"] [fail-append nil "fail_append"]]
         :let [want [(str "stack_trace_test$" nm) "stack_trace_test$via"]
               frames (fn [e] (vec (take 2 (drop-while (fn [c] (= c "stack_trace_test$one_arg")) (own-names e)))))]]
   (ok= (frames (try (via f x) (catch Throwable e e))) want (str nm ", caught in place"))

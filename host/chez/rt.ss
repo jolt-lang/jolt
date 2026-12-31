@@ -4756,6 +4756,15 @@
                                  (else #f))))
                    (if c (dispatch c) (str-index-of-any t0 a 0))))
              #'(str-index-of-any t0 a0 0)))))))
+;; FORM, the code that stands in for a call of the method M of class CLS on T, a
+;; receiver the compiler has only a hint for (interop.clj hinted-receiver-emit); OK? is
+;; the test of it. A wrong one is refused here and not by the first thing FORM does with
+;; it, so the message names the method and not the host procedure, and by a call that is
+;; not the last, so the caller keeps its frame. The 0 is never reached.
+(define-syntax jolt-hinted-call/i
+  (syntax-rules ()
+    ((_ ok? t cls m local (arg ...) form)
+     (if (ok? t) form (begin (jolt-receiver-fail t 'cls 'm local arg ...) 0)))))
 ;; A protocol fn's cache key for a host value whose TYPE alone decides the impl
 ;; protocol-resolve finds (calls.clj emit-pic-call): a string, a fixnum, a
 ;; flonum, a char, nil, a boolean, a keyword -- values that carry no metadata, so
