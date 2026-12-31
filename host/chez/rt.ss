@@ -4874,6 +4874,7 @@
 ;; ask it.
 (load "host/chez/lazy-shims.ss")
 (load "host/chez/lazy-shims-index.ss")
+(load "host/chez/java/ctor-arities.ss")         ; the constructors' argument counts
 (load "host/chez/java/host-static.ss")          ; registries + jhost + the emit entry points
 (load "host/chez/java/enums.ss")                ; the enum model every enum shim declares through
 (load "host/chez/java/string-builder.ss")       ; StringBuilder/StringBuffer over jhost (shared)
