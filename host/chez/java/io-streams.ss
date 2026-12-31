@@ -1177,9 +1177,27 @@
                (if (eqv? c #\newline)
                    (if plain? (get-char (char-reader-port self)) (char-reader-raw-get self))
                    c)))))
-;; The next line without its terminator, or the eof object at end of input. A
+;; The next line when the port has all of it in its buffer, its terminator too, else #f.
+;; A \r there ends it as below, whatever follows.
+(define (char-reader-held-line self)
+  (let* ((port (char-reader-port self))
+         (buf (port-input-buffer port)) (at (port-input-index port)) (end (port-input-size port)))
+    (and (fx<? at end)
+         (not (char-reader-buffered? self))
+         (let* ((start (if (and (char-reader-pending-lf? self) (char=? (string-ref buf at) #\newline))
+                           (fx+ at 1)
+                           at))
+                (stop (line-end-in buf start end)))
+           (and stop
+                (begin
+                  (set-port-input-index! port (fx+ stop 1))
+                  (char-reader-pending-lf! self (char=? (string-ref buf stop) #\return))
+                  (substring buf start stop)))))))
+;; The next line without its terminator, or #f at end of input. A
 ;; line that ends at eof is still a line; only an immediate eof is the end.
 (define (char-reader-line self)
+  (or (char-reader-held-line self) (char-reader-line-across self)))
+(define (char-reader-line-across self)
   ;; The first unit goes through char-reader-get-char for the LF a \r left
   ;; owed; after it nothing within this line can set that flag, so the rest of
   ;; an unmarked reader's line is read straight off the port — the mark and
@@ -1190,7 +1208,7 @@
     (let loop ((any? #f) (first? #t))
       (let ((c (if (and plain? (not first?)) (get-char port) (char-reader-get-char self))))
         (cond
-          ((eof-object? c) (if any? (get-output-string out) c))
+          ((eof-object? c) (and any? (get-output-string out)))
           ((char=? c #\newline) (get-output-string out))
           ((char=? c #\return) (char-reader-pending-lf! self #t) (get-output-string out))
           (else (write-char c out) (loop #t #f)))))))
@@ -1297,11 +1315,8 @@
                  (char-reader-live! self)
                  (let-values (((buf off len) (reader-read-buf-args rest)))
                    (char-reader-read-block! self buf off len)))))))
-   (cons "readLine" (lambda (self) (let ((l (char-reader-line self))) (if (eof-object? l) jolt-nil l))))
-   (cons "lines" (lambda (self)
-                   (let loop ((acc '()))
-                     (let ((l (char-reader-line self)))
-                       (if (eof-object? l) (make-stream 'ref (list->cseq (reverse acc))) (loop (cons l acc)))))))
+   (cons "readLine" (lambda (self) (or (char-reader-line self) jolt-nil)))
+   (cons "lines" (lambda (self) (reader-line-stream self char-reader-held-line char-reader-line-across)))
    (cons "ready" char-reader-ready?)
    (cons "skip" (lambda (self n)
                                  (reader-skip-check! n)
@@ -1545,7 +1560,21 @@
                   n))))))
 ;; readLine: \n, \r and \r\n end a line; a \r leaves skip-lf? set so the \n of
 ;; the pair is not the next line. The line, or #f at end of input.
-(define (ra-read-line self)
+(define (ra-read-line self) (or (ra-held-line self) (ra-read-line-across self)))
+;; …when the buffer has all of it, its terminator too, else #f
+(define (ra-held-line self)
+  (let* ((st (jhost-state self)) (at (vector-ref st 3)) (end (vector-ref st 4)))
+    (and (fx<? at end)
+         (vector-ref st 2)
+         (let* ((cb (ra-str st))
+                (start (if (and (vector-ref st 1) (char=? (string-ref cb at) #\newline)) (fx+ at 1) at))
+                (stop (line-end-in cb start end)))
+           (and stop
+                (begin
+                  (vector-set! st 3 (fx+ stop 1))
+                  (vector-set! st 1 (char=? (string-ref cb stop) #\return))
+                  (substring cb start stop)))))))
+(define (ra-read-line-across self)
   (ra-open! self)
   (let ((st (jhost-state self)) (out #f))
     (define (port!) (or out (begin (set! out (open-output-string)) out)))
@@ -1566,7 +1595,6 @@
                   ((let ((c (string-ref cb i))) (or (char=? c #\newline) (char=? c #\return)))
                    (vector-set! st 3 (fx+ i 1))
                    (when (char=? (string-ref cb i) #\return) (vector-set! st 1 #t))
-                   ;; the common line sits whole in the buffer: no port at all
                    (if any?
                        (begin (put-string (port!) cb start (fx- i start)) (get-output-string out))
                        (substring cb start i)))
@@ -1623,10 +1651,7 @@
                (let-values (((buf off len) (reader-read-buf-args rest)))
                  (->num (ra-read-into self buf off len)))))))
    (cons "readLine" (lambda (self) (or (ra-read-line self) jolt-nil)))
-   (cons "lines" (lambda (self)
-                   (let loop ((acc '()))
-                     (let ((l (ra-read-line self)))
-                       (if l (loop (cons l acc)) (list->cseq (reverse acc)))))))
+   (cons "lines" (lambda (self) (reader-line-stream self ra-held-line ra-read-line-across)))
    (cons "skip" (lambda (self n) (->num (ra-skip self (jolt-box-long n)))))
    (cons "ready" (lambda (self) (ra-ready? self)))
    (cons "markSupported" (lambda (self) #t))

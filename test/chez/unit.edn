@@ -1270,7 +1270,7 @@
   {:suite "ioreader / user Reader" :expr "(do (require (quote [clojure.java.io :as io])) [(vec (line-seq (io/reader (.getBytes \"a\\r\\nb\" \"UTF-8\")))) (slurp (io/reader (.getBytes \"é\" \"UTF-8\")))])" :expected "[[\"a\" \"b\"] \"é\"]"}
   ;; BufferedReader over jolt's own StringReader is the StringReader, so it has
   ;; to answer .lines and .ready itself.
-  {:suite "ioreader / user Reader" :expr "(let [r (java.io.BufferedReader. (java.io.StringReader. \"l1\\r\\nl2\\r\\n\"))] [(.ready r) (vec (.lines r))])" :expected "[true [\"l1\" \"l2\"]]"}
+  {:suite "ioreader / user Reader" :expr "(let [r (java.io.BufferedReader. (java.io.StringReader. \"l1\\r\\nl2\\r\\n\"))] [(.ready r) (vec (.toList (.lines r)))])" :expected "[true [\"l1\" \"l2\"]]"}
 
   ;; --- java.text.Normalizer (gh-953) ------------------------------------------
   ;; The class symbol resolved while every member threw "no dependency provides".

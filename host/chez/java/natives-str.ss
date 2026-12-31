@@ -1152,13 +1152,18 @@
 ;; empty one after a final terminator.
 (define (string-lines s)
   (let ((n (string-length s)))
-    (let loop ((i 0) (start 0) (acc '()))
-      (cond
-        ((fx=? i n) (reverse (if (fx=? start n) acc (cons (substring s start n) acc))))
-        ((memv (string-ref s i) '(#\newline #\return))
-         (let ((next (fx+ i (if (crlf-at? s i) 2 1))))
-           (loop next next (cons (substring s start i) acc))))
-        (else (loop (fx+ i 1) start acc))))))
+    (let loop ((start 0) (acc '()))
+      (let ((i (line-end-in s start n)))
+        (cond
+          (i (loop (fx+ i (if (crlf-at? s i) 2 1)) (cons (substring s start i) acc)))
+          (else (reverse (if (fx=? start n) acc (cons (substring s start n) acc)))))))))
+;; Where the line that starts at START ends, its terminator's index, or #f when there is
+;; none before END.
+(define (line-end-in s start end)
+  (let loop ((i start))
+    (cond ((fx>=? i end) #f)
+          ((let ((c (string-ref s i))) (or (char=? c #\newline) (char=? c #\return))) i)
+          (else (loop (fx+ i 1))))))
 (define (crlf-at? s i)
   (and (char=? (string-ref s i) #\return) (fx<? (fx+ i 1) (string-length s))
        (char=? (string-ref s (fx+ i 1)) #\newline)))
