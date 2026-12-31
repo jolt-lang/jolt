@@ -437,7 +437,9 @@
      "clojure.core.async.impl.protocols/blockable?"
      "clojure.core.async.impl.protocols/__claim-handler"
      "clojure.core.async.impl.protocols/__claim-handler-pair"
-     "clojure.core.async.impl.protocols/__same-handler-lock?")
+     "clojure.core.async.impl.protocols/__same-handler-lock?"
+     ;; chan asks a buffer of the program's whether it is one
+     "clojure.core.async.impl.protocols/UnblockingBuffer")
     ;; nio-file.ss: FileTime/from of an Instant
     ("jolt.time.instant" "jolt.time.instant/inst?" "jolt.time.instant/inst-nanos")
     ;; clojure.edn/read over a host reader (post-prelude.ss, io.ss)
