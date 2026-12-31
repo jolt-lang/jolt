@@ -91,7 +91,7 @@
 ;; old function-import analyzed java.nio.file as a value and threw. Specs
 ;; arriving already quoted (the ns macro below quotes its clause args) are
 ;; passed through, mirroring clojure.core/import's quote-unwrap. The runtime
-;; work happens in __import (host/chez/java/natives-str.ss).
+;; work happens in __import (host/chez/ns.ss).
 (defmacro import [& specs]
   `(clojure.core/__import
      ~@(map (fn [s] (if (and (seq? s) (= 'quote (first s))) s (list 'quote s)))
@@ -219,7 +219,8 @@
         set-meta (if ns-meta
                    (list `(reset-meta! (create-ns (quote ~nm)) ~ns-meta))
                    ())]
-    `(do (in-ns (quote ~nm)) ~@set-meta ~@default ~@calls)))
+    ;; nil, whatever the last clause answers
+    `(do (in-ns (quote ~nm)) ~@set-meta ~@default ~@calls nil)))
 
 ;; letfn is a macro over the letfn* special form, matching Clojure: each
 ;; (name [params] body*) spec becomes a name + a (fn name [params] body*) binding.

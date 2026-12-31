@@ -897,30 +897,32 @@
         (list (jolt-symbol #f (substring nm 0 i))
               (jolt-symbol #f (substring nm (fx+ i 1) (string-length nm))))
         '())))
+;; Answers the class it bound last, nil for none.
 (define (chez-runtime-import . specs)
-  (for-each
-    (lambda (spec)
-      (let ((items (cond ((pvec? spec) (seq->list spec))
-                         ((or (cseq? spec) (empty-list-t? spec)) (seq->list spec))
-                         ((symbol-t? spec) (import-spec-of-fqn (symbol-t-name spec)))
-                         (else '()))))
-        (when (and (pair? items) (symbol-t? (car items)))
-          (let ((from (symbol-t-name (car items))))
-            (for-each
-              (lambda (tn)
-                (when (symbol-t? tn)
-                  ;; bind the short name to the interned CLASS value (java.lang.Class
-                  ;; token) for its fully-qualified name — the same self-evaluating
-                  ;; pattern the core Long/Integer/String tokens use. For a deftype/
-                  ;; defrecord this is its "ns.Name" class, equal to (type inst) /
-                  ;; (class inst), so (= SomeType (type inst)) and (instance? SomeType
-                  ;; x) work; (SomeType. …) construction resolves through the ctor
-                  ;; registry (host-new), not this binding.
-                  (def-var! (chez-current-ns) (symbol-t-name tn)
-                            (jolt-class-for (string-append from "." (symbol-t-name tn))))))
-              (cdr items))))))
-    specs)
-  jolt-nil)
+  (let ((bound jolt-nil))
+    (for-each
+      (lambda (spec)
+        (let ((items (cond ((pvec? spec) (seq->list spec))
+                           ((or (cseq? spec) (empty-list-t? spec)) (seq->list spec))
+                           ((symbol-t? spec) (import-spec-of-fqn (symbol-t-name spec)))
+                           (else '()))))
+          (when (and (pair? items) (symbol-t? (car items)))
+            (let ((from (symbol-t-name (car items))))
+              (for-each
+                (lambda (tn)
+                  (when (symbol-t? tn)
+                    ;; bind the short name to the interned CLASS value (java.lang.Class
+                    ;; token) for its fully-qualified name — the same self-evaluating
+                    ;; pattern the core Long/Integer/String tokens use. For a deftype/
+                    ;; defrecord this is its "ns.Name" class, equal to (type inst) /
+                    ;; (class inst), so (= SomeType (type inst)) and (instance? SomeType
+                    ;; x) work; (SomeType. …) construction resolves through the ctor
+                    ;; registry (host-new), not this binding.
+                    (set! bound (jolt-class-for (string-append from "." (symbol-t-name tn))))
+                    (def-var! (chez-current-ns) (symbol-t-name tn) bound)))
+                (cdr items))))))
+      specs)
+    bound))
 ;; clojure.core/import is a macro (00-syntax.clj) expanding to this runtime fn.
 (def-var! "clojure.core" "__import" chez-runtime-import)
 ;; The base is the auto-imports alone; host-static-classes.ss extends it with the

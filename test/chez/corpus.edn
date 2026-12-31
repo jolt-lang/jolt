@@ -9249,6 +9249,8 @@
   ;; import accepts a bare fully-qualified symbol spec as well as the (pkg Name) list.
   {:suite "ns / import" :label "a bare fully-qualified symbol spec imports like the list form" :expected "[true true true]" :actual "(do (ns rzc.bi (:import java.util.ArrayList)) [(some? (resolve 'ArrayList)) (contains? (ns-imports 'rzc.bi) 'ArrayList) (= ArrayList (class (ArrayList.)))])" :portability :jvm}
   {:suite "ns / import" :label "and so does a quoted one at runtime" :expected "[true true]" :actual "(do (ns rzc.bi2) (import 'java.util.ArrayList) [(some? (resolve 'ArrayList)) (contains? (ns-imports 'rzc.bi2) 'ArrayList)])" :portability :jvm}
+  {:suite "ns / import" :label "an ns form answers nil with an :import last" :expected "[nil java.util.Date]" :actual "(let [a (ns rzc.bi4 (:import java.util.Date))] [a (ns-resolve 'rzc.bi4 'Date)])" :portability :jvm}
+  {:suite "ns / import" :label "it answers the class it mapped last" :expected "[java.util.ArrayList java.util.List nil]" :actual "(do (ns rzc.bi3) [(import 'java.util.ArrayList) (import '(java.util Date List)) (import)])" :portability :jvm}
   {:suite "host-interop / Compiler/eval" :label "Compiler/eval evaluates a form, in both call spellings" :expected "[3 2]" :actual "[(clojure.lang.Compiler/eval '(+ 1 2)) (. clojure.lang.Compiler (eval '(inc 1)))]" :portability :jvm}
   {:suite "host-interop / LazySeq ctor" :label "a LazySeq built from a thunk is lazy, then a seq" :expected "[false 1 3 true true]" :actual "(let [s (clojure.lang.LazySeq. (fn [] (list 1 2 3)))] [(realized? s) (first s) (count s) (seq? s) (realized? s)])" :portability :jvm}
   ;; extend-type/extend-protocol take a class NAME: one the namespace maps, a
