@@ -105,12 +105,13 @@
         (find (fx+ i 1)))))
 ;; The file a literal in the code of NS was read from, or #f. DEF-FILE is that of the def
 ;; it is in, #f outside one. A copy the inline pass made is of the namespace its source
-;; was written in, which its registration names.
+;; was written in, which its registration names. Positions with no file are those of a
+;; form evaluated with none.
 (define (srcreg-literal-file nm ns def-file)
   (let ((pos (fn-pos-lookup nm)) (reg (fn-form-ref nm)))
     (cond ((and reg (not (equal? (vector-ref reg 1) ns))) (srcreg-ns-file (vector-ref reg 1)))
           ((string? def-file) def-file)
-          ((and pos (string? (car pos))) (car pos))
+          (pos (and (string? (car pos)) (car pos)))
           (else (srcreg-ns-file ns)))))
 
 ;; An anonymous fn inside a def is emitted as jfn$<ns>/<def>$<n>: (ns def n) when

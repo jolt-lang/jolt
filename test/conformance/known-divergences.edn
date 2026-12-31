@@ -164,6 +164,18 @@
            :jvm "[false :index]"
            :jolt "[false false]"}
    :note "Verified against Clojure 1.12.6 on JDK 27."}
+  ;; The class a type's body makes has the methods its interfaces declare, and the JVM
+  ;; refuses any other. jolt refuses one beneath a protocol or a definterface, where it
+  ;; is a misspelling, and keeps one written beneath Object or a host interface:
+  ;; libraries written for jolt give their types methods of their own there. Object's
+  ;; final methods are refused on both.
+  {:category :permissive
+   :behavior "a method of a deftype, defrecord or reify beneath Object or a host interface, that no interface of the type declares"
+   :jvm "refused: Can't define method not in interfaces"
+   :jolt "a method of the type's own, called as (.name x)"
+   :check {:expr "(do (eval '(deftype KdOwn [n] Object (size-of [_] n) Runnable (run [_] nil) (twice [_ m] (* 2 n m)))) (eval '(let [x (KdOwn. 3)] [(.size-of x) (.twice x 5)])))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "[3 30]"}}
   ;; A class file has one superclass, and the reference makes every type's Object, so a
   ;; class in a type body is refused there and proxy is the way to extend one. A jolt
   ;; type's class graph has no such limit: a type that names an open class is an instance

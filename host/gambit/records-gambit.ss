@@ -3815,6 +3815,9 @@
 (define object-overridables
   " clone/0 equals/1 finalize/0 hashCode/0 toString/0 ")
 
+(define object-finals
+  " getClass/0 notify/0 notifyAll/0 wait/0 wait/1 wait/2 ")
+
 (define (key-method-counts key name)
   (cond
     ((string=? key "Object")
@@ -3838,6 +3841,14 @@
       ((fx=? (car cs) (cadr cs)) (loop (cdr cs)))
       (else (cons (car cs) (loop (cdr cs)))))))
 
+(define (beneath-program-iface? heads name)
+  (exists
+    (lambda (h)
+      (and (or (proto-key-qualified? (car h))
+               (hashtable-ref jch-program-ifaces (car h) #f))
+           (member name (cdr h))))
+    heads))
+
 (define (type-body-plan heads methods record?)
   (define (rows v)
     (map (lambda (r) (seq->list (jolt-seq r)))
@@ -3859,9 +3870,15 @@
                 (counts (map (lambda (k) (key-method-counts k name)) keys))
                 (known (filter values counts))
                 (abstract (apply append (map car known)))
-                (defaults (apply append (map cdr known))))
-           (if (and (for-all values counts)
-                    (pair? (without given (append abstract defaults))))
+                (defaults (apply append (map cdr known)))
+                (undeclared (without given (append abstract defaults))))
+           (if (and (pair? undeclared)
+                    (for-all values counts)
+                    (or (beneath-program-iface? heads (caar ms))
+                        (exists
+                          (lambda (n)
+                            (memv n (row-arities object-finals name)))
+                          undeclared)))
                (jolt-vector
                  (string-append
                    "Can't define method not in interfaces: "
