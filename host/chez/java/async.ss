@@ -1121,6 +1121,9 @@
        ;; the min. A spurious wake costs one empty trip.
        '()))))
 
+;; A hold (fork-runtime-thread): a deadline taken off the list and not fired is a timeout
+;; channel that never closes. What a thunk calls of the program's it calls through
+;; jolt-call-program.
 (define (timeout-thread)
   (let loop ()
     (let ((due (jolt-with-mutex timeout-mu (timeout-collect-due!))))
@@ -1144,7 +1147,7 @@
       (condition-signal timeout-cv))
     (unless timeout-running?
       (set! timeout-running? #t)
-      (fork-thread/daemon #t timeout-thread))      ; a runtime thread: never keeps the process up
+      (fork-runtime-thread #t timeout-thread))     ; never keeps the process up
     (jolt-unlock! timeout-mu)
     e))
 
@@ -1430,15 +1433,19 @@
     (go-chan-register! w)
     (async-exec! kw
      (lambda ()
-       ;; an io-thread's body runs on a fiber: if that dies, this closes with it
-       (let ((f (jolt-current-fiber))) (when f (jolt-fiber-chan-set! f w)))
-       (dyn-binding-stack snap)
-       (chez-current-ns-param ns)
-       (let ((r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))
-         (if (car r)
-             (when (not (jolt-nil? (cdr r))) (jolt-async-give w (cdr r)))
-             (async-report-uncaught! "go/thread body (channel closed)" (cdr r)))
-         (go-chan-finish! w (and (not (car r)) (cdr r))))))
+       (define (run)
+         (dyn-binding-stack snap)
+         (chez-current-ns-param ns)
+         (let ((r (jolt-call-program (lambda () (jolt-invoke thunk)))))
+           (if (car r)
+               (when (not (jolt-nil? (cdr r))) (jolt-async-give w (cdr r)))
+               (async-report-uncaught! "go/thread body (channel closed)" (cdr r)))
+           (go-chan-finish! w (and (not (car r)) (cdr r)))))
+       ;; W closes however the body ends: on a thread the way to that is a hold, and an
+       ;; io-thread's body runs on a fiber, which closes it if it dies
+       (let ((f (jolt-current-fiber)))
+         (cond (f (jolt-fiber-chan-set! f w) (run))
+               (else (jolt-held (run)))))))
     w))
 
 ;; --- monitoring a go block ----------------------------------------------------
@@ -1749,7 +1756,10 @@
 ;; (the loader drops clojure.core.async from loaded-ns precisely so a require
 ;; always pulls the overlay). One definition now, in the overlay, where the CPS
 ;; pass can reach &env / macroexpand / resolve.
-(define cca-fn*-sym (jolt-symbol #f "fn*"))
+;; Marked :once, as the reference marks it: the body lets go of a local it captured at
+;; the last use of it.
+(define cca-fn*-sym
+  (jolt-symbol/meta #f "fn*" (jolt-hash-map (keyword #f "once") #t)))
 
 ;; (thread body...) — a real OS thread, ALWAYS: unlike go/go-loop it does NOT
 ;; honor *go-backend*, so a blocking body does not silently pin the fiber

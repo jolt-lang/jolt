@@ -334,7 +334,12 @@
       ;; NWS is a fresh alist that a swap! on another thread walks
       (memory-order-release)
       (unless (sa-record-cas! a jolt-atom-watches-slot ws nws) (retry)))))
+;; What clojure.core/ifn? says of X, a procedure without asking it.
+(define (jolt-ifn-value? x)
+  (or (procedure? x) (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "ifn?") x))))
 (define (jolt-add-watch a key f)
+  ;; IRef.addWatch's parameter is an IFn, and null is one until it is called
+  (unless (or (jolt-nil? f) (jolt-ifn-value? f)) (jolt-cast-throw f "clojure.lang.IFn"))
   (cond
     ((jolt-atom? a)
      (jolt-atom-watches-update! a (lambda (ws) (jolt-watch-add ws key f)))

@@ -153,7 +153,7 @@
         (println "read-scaling: passed")
         (do (println (str "FAIL read-scaling: reading scaled worse than linearly in the source size. "
                           "A read off a host reader is walking the whole remaining input again per form "
-                          "(host-reader-read-form / host-reader-string-cursor in host/chez/java/io.ss, "
+                          "(host-reader-read / host-reader-string-cursor in host/chez/java/io.ss, "
                           "or the position cursor in rdr-line-col-at no longer being reused)."))
             (System/exit 1))))))
 

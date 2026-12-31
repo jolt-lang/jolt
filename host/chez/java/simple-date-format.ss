@@ -506,7 +506,7 @@
 (define (parse-position-string p)
   (string-append "java.text.ParsePosition[index=" (number->string (vector-ref (jhost-state p) 0))
                  ",errorIndex=" (number->string (vector-ref (jhost-state p) 1)) "]"))
-(register-eq-arm! (lambda (a b) (or (parse-position? a) (parse-position? b))) parse-position=?)
+(register-eq-arm-last! (lambda (a b) (or (parse-position? a) (parse-position? b))) parse-position=?)
 (register-hash-arm! parse-position? parse-position-hash)
 (register-str-render! parse-position? parse-position-string)
 (register-host-methods! "parse-position"

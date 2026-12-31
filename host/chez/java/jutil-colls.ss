@@ -44,13 +44,66 @@
 (define (jutil-map-arg-elems m)
   (unless (pmap? m) (jutil-need-instance m "java.util.Map"))
   (seq->list (jolt-seq m)))
+;; A method that takes a function reads it first too, on an empty receiver as on any
+;; other. ROWS of a method table, with that check in front of each such method.
+(define (jutil-fn-rows rows)
+  (map (lambda (r)
+         (let ((name (car r)) (f (cdr r)))
+           (cons name
+                 (cond ((member name '("forEach" "replaceAll" "removeIf"))
+                        (lambda (self g) (jutil-need-arg g) (f self g)))
+                       ((member name '("computeIfAbsent" "computeIfPresent" "compute"))
+                        (lambda (self k g) (jutil-need-arg g) (f self k g)))
+                       ((string=? name "merge")
+                        (lambda (self k v g) (jutil-need-arg g) (f self k v g)))
+                       (else f)))))
+       rows))
 ;; Collection.contains on any argument collection, as the JDK calls it: through
-;; the argument's own contains, so a TreeSet's comparator or a HashSet's hash
-;; decides.
+;; the argument's own contains, so a TreeSet's comparator, a HashSet's hash or a
+;; program's class decides.
 (define (cd-has? c x)
-  (cond ((pset? c) (jolt-contains? c x))
-        ((jhost? c) (jolt-truthy? (record-method-dispatch c "contains" (list->cseq (list x)))))
-        (else (and (exists (lambda (e) (objects-equals? x e)) (seq->list (jolt-seq c))) #t))))
+  (if (pset? c)
+      (jolt-contains? c x)
+      (jolt-truthy? (record-method-dispatch c "contains" (list->cseq (list x))))))
+;; The same question as a procedure of X, for removeAll and retainAll, which put it to C
+;; for one element after another. A list looks through its elements each time. While those
+;; are all plain values, on which every kind of equality here agrees, a table of them,
+;; made once, gives its answer.
+(define (cd-asker c) (cd-asker/ended c #f))
+;; ENDED? says that all of C has been read, so a lazy one can be again
+(define (cd-asker/ended c ended?)
+  (let ((t (cd-plain-table c ended?)))
+    (lambda (x) (if (and t (cd-plain? x)) (hashtable-contains? t x) (cd-has? c x)))))
+(define (cd-plain? x)
+  (or (fixnum? x) (string? x) (keyword-t? x) (symbol-t? x) (char? x) (boolean? x) (jolt-nil? x)))
+;; the java lists that look through elements of their own
+(define cd-list-tags '("arraylist" "linkedlist" "arrays-aslist" "jx-vector" "jx-stack" "jx-cow-list"))
+(define (cd-plain-table c ended?)
+  (and (cond ((jhost? c) (member (jhost-tag c) cd-list-tags))
+             ((or (jrec? c) (jreify? c)) #f)
+             (else (or (pvec? c) (cseqn? c) (and ended? (or (cseq? c) (jolt-lazyseq? c))))))
+       (> (jolt-count c) 8)
+       (let ((t (make-hashtable jolt-hash jolt=2)))
+         (let loop ((s (jolt-seq c)))
+           (cond ((jolt-nil? s) t)
+                 ((cd-plain? (seq-first s)) (hashtable-set! t (seq-first s) #t) (loop (seq-step s)))
+                 (else #f))))))
+;; AbstractCollection.retainAll for a collection that lists its elements (XS) and takes
+;; one out by REMOVE!: each that C does not contain goes.
+(define (jutil-retain-all! c remove! xs)
+  (jutil-need-coll c)
+  (let ((has? (cd-asker c)))
+    (jutil-remove-those! (lambda (x) (not (has? x))) remove! xs)))
+(define (jutil-remove-those! doomed? remove! xs)
+  (fold-left (lambda (changed x) (if (doomed? x) (begin (remove! x) #t) changed)) #f xs))
+;; AbstractSet.removeAll for one of SIZE elements, REMOVE! answering whether its argument
+;; was there. From a set larger than C goes each element C gives, by the set's own
+;; equality; otherwise C is asked about each of the set's, which ELEMS lists.
+(define (jutil-set-remove-all! size c remove! elems)
+  (jutil-need-coll c)
+  (if (> size (jnum->exact (record-method-dispatch c "size" jolt-nil)))
+      (fold-left (lambda (changed x) (or (remove! x) changed)) #f (jutil-arg-elems c))
+      (jutil-remove-those! (cd-asker/ended c #t) remove! (elems))))
 ;; What a call by name of a bulk method checks of its last argument before the
 ;; method runs, so one that refuses every change still refuses a map as an
 ;; argument first. A null one is the method's own to refuse.
@@ -74,7 +127,7 @@
   (and (pair? (jutil-arg-elems c)) (throw-jvm 'UnsupportedOperationException jolt-nil)))
 
 ;; ---- the registry -------------------------------------------------------------
-;; tag -> #(kind elems). kind is one of
+;; tag -> #(kind elems own walk). kind is one of
 ;;   map     java.util.Map; elems answers map entries
 ;;   set     java.util.Set
 ;;   entries a Map's entrySet: a Set whose members are map entries, which
@@ -86,8 +139,13 @@
 ;; =, hash and str each walk ONE arm for every java.util host value — the arm
 ;; walk is paid by every value no fast path claims (a uuid's hash, an atom's =).
 (define jutil-colls-tbl (make-hashtable string-hash string=?))
+;; OWN is #f, or (equals . hash) for a class that does not compare by its contents: an
+;; IdentityHashMap, its views and its entries compare by reference
+;; (register-jutil-own-equality!, jutil-coll-views.ss). WALK is #f, or what answers the
+;; elements (seq x) hands out as a walk (walk-on, below), for a class that need not
+;; read them all to begin (register-jutil-walk!).
 (define (register-jutil-coll! tag kind elems)
-  (hashtable-set! jutil-colls-tbl tag (vector kind elems))
+  (hashtable-set! jutil-colls-tbl tag (vector kind elems #f #f))
   ;; the tag may have been asked already and remembered as no collection
   (set! jutil-tag-cache (cons #f #f))
   ;; and the print walks narrowed by tag ask jutil-any-kind (host-static.ss)
@@ -108,6 +166,13 @@
                e)))))
 (define (jutil-any-kind x)
   (let ((e (jutil-tag-entry x))) (and e (vector-ref e 0))))
+(define (register-jutil-own-equality! tag equals hash)
+  (vector-set! (hashtable-ref jutil-colls-tbl tag #f) 2 (cons equals hash)))
+(define (register-jutil-walk! tag walk)
+  (vector-set! (hashtable-ref jutil-colls-tbl tag #f) 3 walk))
+(define (jutil-walk-of x) (let ((e (jutil-tag-entry x))) (and e (vector-ref e 3))))
+(define (jutil-own-equality x)
+  (let ((e (jutil-tag-entry x))) (and e (vector-ref e 2))))
 ;; the collection kind, or #f — never entry
 (define (jutil-coll-kind x)
   (let ((k (jutil-any-kind x))) (and k (not (eq? k 'entry)) k)))
@@ -119,6 +184,10 @@
         (if k
             (not (eq? k 'map))
             (jolt-truthy? (instance-check ctor-collection-sym x))))))
+;; a java.util.Map, as the map constructors take one
+(define ctor-map-sym (jolt-symbol #f "java.util.Map"))
+(define (ctor-map? x)
+  (or (pmap? x) (eq? (jutil-coll-kind x) 'map) (jolt-truthy? (instance-check ctor-map-sym x))))
 (define (jutil-coll-elems x) ((vector-ref (jutil-tag-entry x) 1) x))
 ;; Map.merge refuses a nil value and a nil function before it looks at the map
 (define (check-merge-args! v f)
@@ -147,15 +216,11 @@
 ;; the wrapper's lock if it has one; the hook, which jutil-views.ss sets, answers the ASK of
 ;; such an X and #f for any other value.
 (define jutil-wrapper-ask (lambda (x) #f))
-;; An IdentityHashMap compares by reference, which the plain copies below would
-;; lose: its own rule answers (jutil-coll-views.ss sets this).
-(define jutil-identity-map? (lambda (x) #f))
 ;; Util.equiv: a shim is no IPersistentCollection, so a persistent collection on either
 ;; side is asked for its equiv, and only two shims compare by the left one's equals.
 (define (jutil-equals? a b)
   (let ((kind (jutil-any-kind a)))
-    (cond ((or (jutil-identity-map? a) (jutil-identity-map? b)) (jolt=2 a b))
-          ((or (eq? kind 'entry) (eq? (jutil-any-kind b) 'entry)) (jutil-entry-equals? a b))
+    (cond ((or (eq? kind 'entry) (eq? (jutil-any-kind b) 'entry)) (jutil-entry-equals? a b))
           ((memq kind '(#f coll)) (persistent-equiv-shim? a b))
           ((jutil-persistent? b) (persistent-equiv-shim? b a))
           (else (jutil-java-equals? a b)))))
@@ -186,8 +251,8 @@
 ;; ConcurrentHashMap.equals lets a refused lookup throw.
 (define (jutil-java-equals? a b)
   (let ((kind (jutil-any-kind a)))
-    (cond ((eq? kind 'entry) (jutil-entry-java-equals? a b))
-          ((jutil-identity-map? a) (jolt=2 a b))
+    (cond ((jutil-own-equality a) => (lambda (own) (and ((car own) a b) #t)))
+          ((eq? kind 'entry) (jutil-entry-java-equals? a b))
           ((and (not (eq? kind 'entries)) (jutil-wrapper-ask a))
            => (lambda (ask) (or (eq? a b) (ask a (lambda (c) (rd-util-equals? c b))))))
           ((memq kind '(ralist list))
@@ -228,6 +293,7 @@
 ;; ---- hashCode -----------------------------------------------------------------
 (define (jutil-hash-code x)
   (cond ((jutil-wrapper-ask x) => (lambda (ask) (ask x jolt-java-hashcode)))
+        ((jutil-own-equality x) => (lambda (own) ((cdr own) x)))
         (else (jutil-contents-hash x))))
 (define (jutil-contents-hash x)
   (case (jutil-any-kind x)
@@ -416,9 +482,20 @@
 ;; way. A view registers its backing map's count. jutil-modcount answers the
 ;; count, or #f for a collection that keeps none.
 (define jutil-modcount-tbl (make-hashtable string-hash string=?))
-(define (register-modcount! tag f) (hashtable-set! jutil-modcount-tbl tag f))
+(define (register-modcount! tag f)
+  (hashtable-set! jutil-modcount-tbl tag f)
+  (set! jutil-modcount-cache (cons #f #f)))
+;; the last tag looked up and its reader, as jutil-tag-cache keeps an entry: a walk asks
+;; after each element
+(define jutil-modcount-cache (cons #f #f))
 (define (jutil-modcount-reader x)
-  (and (jhost? x) (hashtable-ref jutil-modcount-tbl (jhost-tag x) #f)))
+  (and (jhost? x)
+       (let ((tag (jhost-tag x)) (c jutil-modcount-cache))
+         (if (eq? (car c) tag)
+             (cdr c)
+             (let ((f (hashtable-ref jutil-modcount-tbl tag #f)))
+               (set! jutil-modcount-cache (cons tag f))
+               f)))))
 (define (jutil-modcount x)
   (let ((f (jutil-modcount-reader x))) (and f (f x))))
 (define (jutil-cme!) (throw-jvm 'ConcurrentModificationException jolt-nil))
@@ -442,8 +519,56 @@
                          (let ((v (make-vector 4 #f))) (hashtable-set! jutil-views-tbl m v) v))))
               (or (vector-ref v slot) (begin (vector-set! v slot x) x))))))))
 
+;; ---- a walk, read as it goes ---------------------------------------------------------
+;; What a seq or an iterator has still to hand out: a list whose tail, where a run of
+;; it ends and more follows, is a procedure answering the rest, never an empty one.
+;; Starting to walk a collection then costs a run of it, so a loop that asks a queue or a
+;; map for its first element each time round is not quadratic. (walk-on x) is X with its
+;; front read; walk-rest the cdr of one, so.
+(define walk-run 32)
+(define (walk-on x) (if (procedure? x) (walk-on (x)) x))
+(define-syntax walk-rest
+  (syntax-rules () ((_ xs) (let ((r (cdr xs))) (if (procedure? r) (walk-on r) r)))))
+(define (walk->list x)
+  (let loop ((xs (walk-on x)) (acc '()))
+    (if (null? xs) (reverse acc) (loop (walk-rest xs) (cons (car xs) acc)))))
+;; what F answers of each, a run at a time; one it answers walk-skip for is left out
+(define walk-skip (list 'skip))
+(define (walk-project f x)
+  (let run ((x x))
+    (let loop ((xs (walk-on x)) (room walk-run))
+      (cond ((null? xs) xs)
+            ((or (procedure? xs) (fx=? room 0)) (lambda () (run xs)))
+            (else (let ((y (f (car xs))))
+                    (if (eq? y walk-skip)
+                        (loop (walk-rest xs) room)
+                        (cons y (loop (cdr xs) (fx- room 1))))))))))
+;; the elements of FRONT, then those of REAR, which has them last first
+(define (walk-queue front rear)
+  (if (null? rear)
+      front
+      (let run ((xs front) (rear rear))
+        (let loop ((xs xs) (rear rear) (room walk-run))
+          (cond ((null? xs) (if (null? rear) '() (loop (reverse rear) '() room)))
+                ((fx=? room 0) (lambda () (run xs rear)))
+                (else (cons (car xs) (loop (cdr xs) rear (fx- room 1)))))))))
+;; what REF answers of each index from I up to N
+(define (walk-index ref i n)
+  (let run ((i i))
+    (let ((e (fxmin n (fx+ i walk-run))))
+      (let loop ((j (fx- e 1)) (acc (if (fx=? e n) '() (lambda () (run e)))))
+        (if (fx<? j i) acc (loop (fx- j 1) (cons (ref j) acc)))))))
+;; what OF answers of NODE, its (next node) and so on up to #f
+(define (walk-nodes of next node)
+  (let run ((n node) (room walk-run))
+    (cond ((not n) '())
+          ((fx=? room 0) (lambda () (run n walk-run)))
+          (else (let ((x (of n))) (cons x (run (next n) (fx- room 1))))))))
+;; the elements of the shim X, as (seq x) hands them out
+(define (jutil-coll-walk x) (let ((w (jutil-walk-of x))) (if w (w x) (seq->list (jolt-seq x)))))
+
 ;; ---- an Iterator whose remove writes through ---------------------------------------
-;; (make-jutil-iterator tag items remove! [project]): walks ITEMS, a list taken
+;; (make-jutil-iterator tag items remove! [project]): walks ITEMS, a walk begun
 ;; when the iterator is made; next() answers (project item) and remove() hands
 ;; the last item to REMOVE!, once — a second remove, or one before any next, is
 ;; the JDK's IllegalStateException. An item is whatever identifies an element to
@@ -456,18 +581,18 @@
 ;; table's state, a LinkedHashMap's chain), and next checks it before anything
 ;; else (then the end),
 ;; remove checks it after the IllegalStateException and takes the new count
-;; after removing. hasNext never checks. The walk is the snapshot ITEMS, which is
-;; what the live walk hands out for as long as the count holds, and next throws
-;; the first time it does not (tools/failfast-model.pl checks the protocol).
-;; State: #(remaining last remove! project mcv mci expected); mcv is #f for an
-;; iterator that watches no count.
+;; after removing. hasNext never checks. ITEMS is what the live walk hands out for as
+;; long as the count holds, and next throws the first time it does not
+;; (tools/failfast-model.pl checks the protocol).
+;; State: #(remaining last remove! project mcv mci expected), REMAINING a walk whose
+;; front is read; mcv is #f for an iterator that watches no count.
 (define jutil-iterator-none (list 'none))
 (define (jutil-identity x) x)
 (define (make-jutil-iterator tag items remove! . project)
-  (make-jhost tag (vector items jutil-iterator-none remove!
+  (make-jhost tag (vector (walk-on items) jutil-iterator-none remove!
                           (if (pair? project) (jutil-project-slot (car project)) #f) #f 0 0)))
 (define (make-jutil-ff-iterator tag items remove! project mcv mci)
-  (make-jhost tag (vector items jutil-iterator-none remove! (jutil-project-slot project) mcv mci (vector-ref mcv mci))))
+  (make-jhost tag (vector (walk-on items) jutil-iterator-none remove! (jutil-project-slot project) mcv mci (vector-ref mcv mci))))
 ;; slot 3 holds #f for the identity projection, which next then skips calling
 (define (jutil-project-slot p) (if (eq? p jutil-identity) #f p))
 (define-syntax jutil-project
@@ -487,7 +612,7 @@
     (unless (jutil-iterator-current? st) (jutil-cme!))
     (when (null? xs) (throw-jvm 'NoSuchElementException jolt-nil))
     (let ((x (car xs)))
-      (sa-uvector-set! st 0 (cdr xs))
+      (sa-uvector-set! st 0 (walk-rest xs))
       (sa-uvector-set! st 1 x)
       (jutil-project st x))))
 (define jutil-iterator-methods
@@ -522,7 +647,7 @@
            (if (or (fx=? j 32) (null? xs))
                (begin (vector-set! st 0 xs) (vector-set! st 1 last) j)
                (begin (vector-set! buf j (project (car xs)))
-                      (loop (fx+ j 1) (cdr xs) (car xs))))))))
+                      (loop (fx+ j 1) (walk-rest xs) (car xs))))))))
 (define (register-jutil-iterator! tag)
   (set! jutil-iterator-tags (cons tag jutil-iterator-tags))
   (register-host-methods! tag jutil-iterator-methods)
@@ -531,11 +656,11 @@
 (register-seq-arm! jutil-iterator?
   (lambda (it)
     (let ((st (jhost-state it)))
-      (if (null? (vector-ref st 0)) jolt-nil (list->cseq (map (or (vector-ref st 3) jutil-identity) (vector-ref st 0)))))))
+      (if (null? (vector-ref st 0)) jolt-nil (list->cseq (map (or (vector-ref st 3) jutil-identity) (walk->list (vector-ref st 0))))))))
 
-;; (jutil-ff-seq coll xs): (seq coll) over XS, the elements COLL's fail-fast
-;; iterator hands out, 32 at a time as RT.chunkIteratorSeq realizes them: the
-;; first chunk now (a jolt seq is realized at its head), each later one when the
+;; (jutil-ff-seq coll xs): (seq coll) over XS, a walk of the elements COLL's
+;; fail-fast iterator hands out, 32 at a time as RT.chunkIteratorSeq realizes them:
+;; the first chunk now (a jolt seq is realized at its head), each later one when the
 ;; walk reaches it — a ConcurrentModificationException then if COLL's modCount
 ;; has moved since the seq was made, as the iterator's next would raise.
 (define (jutil-ff-seq coll xs) (jutil-ff-seq/mc coll xs (jutil-modcount-reader coll)))
@@ -546,16 +671,17 @@
     ;; for it. Plain cells: (seq coll) is no chunked seq on the JVM (it is the
     ;; LazySeq over RT.chunkIteratorSeq).
     (define (chunk xs)
-      (let loop ((xs xs) (i 1))
-        (let ((rest (cdr xs)))
-          (cond ((null? rest) (cseq-realized (car xs) jolt-nil))
-                ((fx=? i 32)
-                 (cseq-lazy (car xs)
-                            (lambda ()
-                              (when (and mc (not (eqv? e (mc coll)))) (jutil-cme!))
-                              (chunk rest))))
-                (else (cseq-realized (car xs) (loop rest (fx+ i 1))))))))
-    (if (null? xs) jolt-nil (chunk xs))))
+      (let loop ((xs (walk-on xs)) (i 1))
+        (if (null? xs)
+            jolt-nil
+            (let ((rest (cdr xs)))
+              (if (and (fx=? i 32) (not (null? rest)))
+                  (cseq-lazy (car xs)
+                             (lambda ()
+                               (when (and mc (not (eqv? e (mc coll)))) (jutil-cme!))
+                               (chunk rest)))
+                  (cseq-realized (car xs) (loop (if (procedure? rest) (walk-on rest) rest) (fx+ i 1))))))))
+    (chunk xs)))
 
 ;; ---- the default Collection walks over a fail-fast iterator ----------------------
 ;; Iterable.forEach and Collection.removeIf as the JDK's defaults run them: one
@@ -586,13 +712,13 @@
 ;; a MapEntry's equiv wants a List), hash as Map.Entry.hashCode (k ^ v), and
 ;; str as k=v. pr is the #object form over that toString, as on the JVM.
 (define (register-jutil-entry! tag kv)
-  (hashtable-set! jutil-colls-tbl tag (vector 'entry kv))
+  (hashtable-set! jutil-colls-tbl tag (vector 'entry kv #f #f))
   (register-host-methods! tag
     (list (cons "getKey" (lambda (self) (car (kv self))))
           (cons "getValue" (lambda (self) (cdr (kv self))))
           (cons "toString" (lambda (self) (jutil-entry-string-of self)))
-          (cons "equals" (lambda (self o) (jutil-entry-java-equals? self o)))
-          (cons "hashCode" (lambda (self) (jutil-entry-hash self))))))
+          (cons "equals" (lambda (self o) (jutil-java-equals? self o)))
+          (cons "hashCode" (lambda (self) (jutil-hash-code self))))))
 (define (jutil-entry? x) (eq? (jutil-any-kind x) 'entry))
 ;; A deftype, reify or proxy that is a java.util.Map$Entry; anything else is no
 ;; instance without the walk.
@@ -616,8 +742,7 @@
   (let ((kv (jutil-entry-kv x)))
     (string-append (jutil-elem-string x (car kv)) "=" (jutil-elem-string x (cdr kv)))))
 (define (jutil-entry-equals? a b)
-  (let ((ka (jutil-entry-kv a)) (kb (jutil-entry-kv b)))
-    (and ka kb (jolt=2 (car ka) (car kb)) (jolt=2 (cdr ka) (cdr kb)) #t)))
+  (and (jutil-entry-kv a) (jutil-entry-kv b) (jutil-java-equals? a b)))
 ;; Map.Entry.equals: any Map.Entry (a persistent map entry included) whose key
 ;; and value are Objects.equals to this one's
 (define (jutil-entry-java-equals? a b)

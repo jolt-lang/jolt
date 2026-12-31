@@ -91,12 +91,8 @@
 ;; hc-deftype-ctor-class), hints, the heads of type bodies and extend forms
 ;; (records-dispatch.ss class-tag-of), resolve.
 ;;
-;; The registered name of the class a value stands for, or #f: a Class, or the
-;; token a deftype's name holds.
-(define (class-value-name v)
-  (cond ((jclass? v) (jclass-name v))
-        ((procedure? v) (deftype-ctor-tag v))
-        (else #f)))
+;; The registered name of a Class, or #f for any other value.
+(define (class-value-name v) (and (jclass? v) (jclass-name v)))
 ;; The var NS maps NAME to, its own or one it refers, or #f.
 (define (ns-mapped-var ns name)
   (let* ((own (var-cell-lookup ns name))
@@ -153,7 +149,7 @@
 ;; ---- protocol registry ------------------------------------------------------
 ;; type-tag -> (proto-key -> (method-name -> fn)) — the source of truth for the
 ;; open world (extend-type/extend-protocol at any time, incl. mode A REPL).
-;; register-protocol-method also mirrors the impl into the type's jrdesc ptable
+;; file-impls! also mirrors the impl into the type's jrdesc ptable
 ;; (keyed by an interned proto-method identity) so protocol-resolve's record
 ;; branch resolves by descriptor identity instead of re-walking this string tree.
 (define type-registry (make-hashtable string-hash string=?))
@@ -202,6 +198,9 @@
 (define (tmi-entries type-tag method)
   (let ((mi (hashtable-ref type-method-index type-tag #f)))
     (if mi (hashtable-ref mi method '()) '())))
+(define (type-method-names type-tag)
+  (let ((mi (hashtable-ref type-method-index type-tag #f)))
+    (if mi (vector->list (jolt-with-mutex rec-tbl-mu (hashtable-keys mi))) '())))
 ;; Prune both tables together. The per-case harnesses (run-corpus.ss/run-unit.ss)
 ;; drop every type a case defined; pruning the tree alone would leave this index
 ;; answering for types that no longer exist, so the two are pruned through one
@@ -241,22 +240,14 @@
     (hashtable-delete! type-method-index tag)
     (jolt-with-mutex type-class-memo-mu (hashtable-delete! type-class-memo tag))
     (hashtable-delete! clone-registry tag)
-    ;; bumped AFTER the tables change: a derived vector (records-coll.ss
-    ;; jrdesc-derive-ifc) reads the epoch before it reads them, so one derived
-    ;; mid-retirement carries the old epoch and is re-derived, where bumping
-    ;; first let it stamp a half-moved answer with the new one
-    (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1)))
+    (registry-changed!/locked))
+  ;; ...and the interfaces the old class has: the row of TAG is the new one's
+  (jch-set-supers! (jrdesc-rtag old-desc) (jch-direct-supers tag))
   ;; the inference maps (records.ss chez-record-shapes-map, the protocol-methods
   ;; map) are built from these registries: dropping a type changes them.
   (chez-infer-registry-bump!))
 
 (define (prune-type-registry! keep?)
-  ;; a registry change like any other to the caches keyed on the epoch (the
-  ;; PICs, satisfies?'s memo): a tag a later definition reuses must not find a
-  ;; pruned type's answer
-  (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
-  ;; ...and to the inference maps, as retire-type-desc! is.
-  (chez-infer-registry-bump!)
   (vector-for-each
     (lambda (k)
       (unless (keep? k)
@@ -270,12 +261,25 @@
     (hashtable-keys type-method-index))
   (vector-for-each
     (lambda (k) (unless (keep? k) (hashtable-delete! type-class-memo k)))
-    (hashtable-keys type-class-memo)))
-;; Global protocol epoch: bumped on EVERY register-protocol-method. A per-site
-;; inline cache (the PIC the back end emits) tags itself with the epoch at
-;; populate time; a later extension (a new bump) invalidates it so a cached
-;; site re-resolves instead of serving a stale impl.
+    (hashtable-keys type-class-memo))
+  ;; a registry change like any other to the caches keyed on the epoch (the
+  ;; PICs, satisfies?'s memo): a tag a later definition reuses must not find a
+  ;; pruned type's answer
+  (jolt-with-mutex rec-tbl-mu (registry-changed!/locked))
+  ;; ...and to the inference maps, as retire-type-desc! is.
+  (chez-infer-registry-bump!))
+;; Global protocol epoch, one more for every change to the tables above. What
+;; dispatch keeps -- the per-site inline caches the back end emits, the memos
+;; below, a type's derived answers -- is stamped with the epoch it was found in, and
+;; a stamp that is not the current one is no answer.
 (define jolt-proto-epoch 0)
+;; The bump is the last step of a change, under rec-tbl-mu, and registry-epoch the
+;; first of a reader that keeps what it finds (class-hierarchy.ss epoch-bump-fence).
+(define (registry-changed!/locked)
+  (epoch-bump-fence)
+  (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1)))
+(define-syntax registry-epoch
+  (syntax-rules () ((_) (let ((e jolt-proto-epoch)) (epoch-read-fence) e))))
 ;; interned (proto . method) -> eq?-comparable key, keyed by "proto<nul>method"
 ;; so two pairs that print alike but split differently never collide. Minted once
 ;; per pair; reused by the descriptor ptable (eq?-ref).
@@ -301,8 +305,9 @@
                            t))))
               (hashtable-set! t method k)))
           k))))
+(define (pm-key-name proto method) (string-append proto (string (integer->char 0)) method))
 (define (intern-pm-key-by-name proto method)
-  (let* ((s (string-append proto (string (integer->char 0)) method))
+  (let* ((s (pm-key-name proto method))
          (k (hashtable-ref proto-method-keys s #f)))
     ;; double-checked: the whole point of this table is that one (proto . method)
     ;; has ONE eq?-comparable identity. Two threads racing a fresh pair used to
@@ -326,7 +331,7 @@
 ;; a JVM interface call reads the class's itable. Only a type's own impls live
 ;; here: one inherited through an interface or Object is not the type's, and
 ;; resolves (and is cached per site) as before. The slots stay current with no
-;; epoch because only register-protocol-method writes one, for this descriptor,
+;; epoch because only file-impls! writes one, for this descriptor,
 ;; and a redefinition retires the old descriptor's vector (#f) wholesale. The
 ;; vector is replaced, never written in place, so a reader on another thread sees
 ;; the old one or the new one. #f on any miss, so protocol-resolve drops to the
@@ -371,68 +376,100 @@
                 ((a) (jolt-invoke1 f a))
                 ((a b) (jolt-invoke2 f a b))
                 ((a . more) (apply jolt-invoke f a more))))))
+;; An impl a type's own body gives (deftype, defrecord).
 (define (register-protocol-method type-tag proto method impl)
-  (register-impl! type-tag proto method impl #t))
-;; CLASS-METHOD? says whether the type's CLASS has METHOD: one declared in the
-;; type's body is, one extend files is not. On the JVM extend adds no method to the
-;; class, so (.toString x), (count x) and every other question asked by method name
-;; alone still get the class's own answer.
-(define (register-impl! type-tag proto method impl class-method?)
-  (protocol-impl-hook proto method impl)
-  (let ((fn (protocol-impl-procedure proto method impl)))
-    (note-reduce-impl! type-tag proto fn)
-    (register-protocol-procedure type-tag proto method fn
-                                 (and class-method? (not (jolt-nil? impl))))))
-;; METHOD? is #f when FN is no method of the type's class -- extend filed it, or it
-;; only refuses the call (a nil impl) -- and then the by-method index leaves it out.
-(define (register-protocol-procedure type-tag proto method fn method?)
-  ;; the epoch bump, the two check-then-creates and the impl write are ONE step:
-  ;; split, two threads extending the same type each build their own inner table
-  ;; and the second overwrite drops the first's impl entirely.
-  (jolt-with-mutex rec-tbl-mu
-    (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
-    (let* ((ti (or (hashtable-ref type-registry type-tag #f)
-                   (let ((h (make-hashtable string-hash string=?))) (hashtable-set! type-registry type-tag h) h)))
-           (pi (or (hashtable-ref ti proto #f)
-                   (let ((h (make-hashtable string-hash string=?))) (hashtable-set! ti proto h) h))))
-      (hashtable-set! pi method fn)
-      ;; the by-method index of the same impl, inside the same critical section
-      (if method?
-          (tmi-add! type-tag proto method fn)
-          (tmi-drop! type-tag proto (list method)))))
-  ;; mirror onto the type's descriptor ptable (record types only — a host tag
-  ;; like "String"/"Object" has no desc). A re-def invalidated the old desc's
-  ;; ptable (set it to #f), and this call populates the new desc's ptable.
-  (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
-    (when desc
-      ;; intern-pm-key first, OUTSIDE the lock it takes itself, then the ptable
-      ;; create-and-write as one step for the same reason as above
-      (let ((k (intern-pm-key proto method)))
-        (jolt-with-mutex rec-tbl-mu
-          (let* ((old (or (jrdesc-ptable desc) '#()))
-                 (n (fxmax (vector-length old) (fx+ k 1)))
-                 (new (make-vector n #f)))
-            (vector-for-each (let ((i 0)) (lambda (x) (vector-set! new i x) (set! i (fx+ i 1)))) old)
-            (vector-set! new k fn)
-            (when jolt-mt? (memory-order-release))
-            (jrdesc-ptable-set! desc new))))))
-  ;; a (re)registration of this impl invalidates any contagion clone built for it —
-  ;; the clone captured the prior body. Keyed exactly (type/proto/method) so a
-  ;; sibling type's clone survives; devirt-resolve-fl then falls back to devirt-resolve.
-  (remove-clone! type-tag proto method)
-  ;; the protocol-methods map the passes read is built from this registry, so
-  ;; the inference-registry cache has to rebuild.
-  (chez-infer-registry-bump!)
-  (if #f #f))
-(define (find-protocol-method type-tag proto method)
+  (file-impls! type-tag proto (list (cons method impl)) #f #f))
+;; File IMPLS, (method . impl) pairs, as what the type TYPE-TAG has for PROTO: the
+;; impls of its own body, or with EXTEND? an extend form's. An extend form's are
+;; the type's whole impl map for the protocol where WHOLE?, and the methods an
+;; earlier one gave go; otherwise they join what is there.
+;;
+;; Only a class's own impls go in the by-method index. On the JVM extend adds no
+;; method to the class, so (.toString x), (count x) and every other question asked by
+;; method name alone still get the class's own answer. A type that declares PROTO
+;; itself keeps the methods an extension gives it its class's own, beside those of
+;; its body, and a host interface named where a protocol belongs has only the
+;; by-method index to be found through; the JVM refuses to extend either.
+;;
+;; Everything dispatch reads changes in one critical section, the epoch last: two
+;; threads extending one type would each build an inner table of their own and lose
+;; the other's impls, and a call between the parts would keep an old impl as current.
+(define (file-impls! type-tag proto impls extend? whole?)
+  (for-each (lambda (p) (protocol-impl-hook proto (car p) (cdr p))) impls)
+  (let ((fns (map (lambda (p) (protocol-impl-procedure proto (car p) (cdr p))) impls))
+        ;; interned outside the lock, which it takes
+        (ids (map (lambda (p) (intern-pm-key proto (car p))) impls)))
+    (for-each (lambda (f) (note-reduce-impl! type-tag proto f)) fns)
+    (jolt-with-mutex rec-tbl-mu
+      (let* ((ti (or (hashtable-ref type-registry type-tag #f)
+                     (let ((h (make-hashtable string-hash string=?))) (hashtable-set! type-registry type-tag h) h)))
+             (old (hashtable-ref ti proto #f))
+             (own? (or (not extend?) (not (proto-key-qualified? proto))
+                       (and old (hashtable-ref old inline-mark #f) #t)))
+             (gone (if (and whole? old (not own?)) (impl-table-methods old) '()))
+             (pi (if (and old (null? gone)) old (make-hashtable string-hash string=?))))
+        (for-each (lambda (p f) (hashtable-set! pi (car p) f)) impls fns)
+        (when extend? (hashtable-set! pi extend-mark #t))
+        (unless (eq? pi old) (hashtable-set! ti proto pi))
+        (forget-impls!/locked type-tag proto gone)
+        (for-each (lambda (p f)
+                    (if (and own? (not (jolt-nil? (cdr p))))
+                        (tmi-add! type-tag proto (car p) f)
+                        (tmi-drop! type-tag proto (list (car p)))))
+                  impls fns)
+        ;; a record type's dispatch vector (a host class has no descriptor)
+        (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
+          (when desc (jrdesc-ptable-write!/locked desc (map cons ids fns))))
+        ;; a devirt clone captured the body of the impl this one replaces
+        (drop-clones!/locked type-tag proto (map car impls))
+        (registry-changed!/locked)))
+    ;; the protocol-methods map the passes read is built from this registry, so
+    ;; the inference-registry cache has to rebuild.
+    (chez-infer-registry-bump!)))
+(define (known-pm-key proto method) (hashtable-ref proto-method-keys (pm-key-name proto method) #f))
+;; The impls the type TYPE-TAG had for METHODS of PROTO are gone: what is derived from
+;; the registry forgets them.
+(define (forget-impls!/locked type-tag proto methods)
+  (when (pair? methods)
+    (tmi-drop! type-tag proto methods)
+    (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
+      (when desc
+        (jrdesc-ptable-write!/locked desc (map (lambda (m) (cons (known-pm-key proto m) #f)) methods))))
+    (drop-clones!/locked type-tag proto methods)))
+;; Set the slots of DESC's dispatch vector SLOTS gives, (id . impl or #f), in a new
+;; vector.
+(define (jrdesc-ptable-write!/locked desc slots)
+  (let* ((old (or (jrdesc-ptable desc) '#()))
+         (new (make-vector (fold-left (lambda (n s) (fxmax n (fx+ (car s) 1))) (vector-length old) slots) #f)))
+    (let loop ((i 0))
+      (when (fx<? i (vector-length old))
+        (vector-set! new i (vector-ref old i))
+        (loop (fx+ i 1))))
+    (for-each (lambda (s) (vector-set! new (car s) (cdr s))) slots)
+    (when jolt-mt? (memory-order-release))
+    (jrdesc-ptable-set! desc new)))
+;; What the type TYPE-TAG has for PROTO, or #f: a table method name -> impl, with the
+;; marks below.
+(define (impl-table type-tag proto)
   (let ((ti (hashtable-ref type-registry type-tag #f)))
-    (and ti (let ((pi (hashtable-ref ti proto #f))) (and pi (hashtable-ref pi method #f))))))
+    (and ti (hashtable-ref ti proto #f))))
+(define (impl-table-methods pi)
+  (remp (lambda (k) (or (string=? k extend-mark) (string=? k inline-mark)))
+        (vector->list (hashtable-keys pi))))
+(define (find-protocol-method type-tag proto method)
+  (let ((pi (impl-table type-tag proto))) (and pi (hashtable-ref pi method #f))))
+;; The impl of PROTO's METHOD for a value whose classes are TAGS, or #f. The first
+;; class that has PROTO at all decides: where its impls leave METHOD out there is
+;; none, whatever a superclass or Object has, as in Clojure's find-protocol-impl.
+(define (find-tags-method tags proto method)
+  (let loop ((ts tags))
+    (and (pair? ts)
+         (let ((pi (impl-table (car ts) proto)))
+           (if pi (hashtable-ref pi method #f) (loop (cdr ts)))))))
 
-;; The key mark-extend! (below) writes into a protocol's impl table to record
-;; that the type EXTENDED the protocol rather than declaring it inline. It lives
-;; here rather than beside mark-extend! because the two questions this file
-;; answers about a type — what it implements, and what its class declares — both
-;; have to be able to tell the two apart.
+;; The key an extension writes into a protocol's impl table to record that the type
+;; EXTENDED the protocol rather than declaring it inline: extenders lists these, and
+;; what a type's class declares is a question they have no part in.
 (define extend-mark "__jolt_extend__")
 ;; …and its counterpart, written by register-inline-protocol! for a protocol a
 ;; deftype/defrecord DECLARES in its own body. Both marks can sit in one table:
@@ -467,9 +504,7 @@
     (cond ((not (pair? es)) #f)
           ((proc-accepts? (cdar es) nargs) (cdar es))
           (else (loop (cdr es))))))
-(define (type-satisfies? type-tag proto)
-  (let ((ti (hashtable-ref type-registry type-tag #f)))
-    (and ti (hashtable-ref ti proto #f) #t)))
+(define (type-satisfies? type-tag proto) (and (impl-table type-tag proto) #t))
 ;; instance?'s question, which arrives as a CLASS name rather than a protocol key:
 ;; (instance? clojure.lang.ILookup x), (instance? some.ns.SomeProtocol x). Exact
 ;; first (a host-interface key is spelled the same), then match each of the type's
@@ -526,15 +561,12 @@
                             (hashtable-set! type-class-memo type-tag h) h))))
               (hashtable-set! i2 qname (cons epoch v))))
           v))))
-;; True when a deftype/record/reify instance DECLARES a method by this name (an
-;; inline protocol impl), so clojure.core can prefer it over generic collection
-;; behavior — e.g. (empty priority-map) must use the type's own empty, not return
-;; {}, and (ifn? (reify IFn (invoke [_] …))) is true as on the JVM.
+;; True when a deftype/record/reify instance has the method of this name that a core
+;; fn calls (records-coll.ss iface-method), so clojure.core can prefer it over generic
+;; collection behavior — e.g. (empty priority-map) must use the type's own empty, not
+;; return {}, and (ifn? (reify IFn (invoke [_] …))) is true as on the JVM.
 (def-var! "jolt.host" "jrec-method?"
-  (lambda (v name)
-    (cond ((jrec? v) (if (find-method-any-protocol (jrec-rtag v) name) #t #f))
-          ((jreify? v) (if (reify-method-ref v name) #t #f))
-          (else #f))))
+  (lambda (v name) (if (iface-method v name #f) #t #f)))
 
 ;; A reify's dispatch tags: each declared protocol/interface as its JVM interface
 ;; name plus that interface's modeled ancestry, deduped, Object last — so an
@@ -543,25 +575,31 @@
 ;; answers on the JVM. The reify's own method table is consulted before these
 ;; (protocol-resolve), so an inline impl still wins.
 ;;
-;; A function of the protocol list and the class graph only, so it is memoized
-;; per list (interned by make-reified-delegating, so one per reify site) and
-;; stamped with jch-graph-epoch, which is what changes an interface's ancestry.
+;; The class a reify form or a proxy generates leads, so (extend (class r) P …)
+;; reaches its instances. IObj, which every reify implements, or a proxy's IProxy is
+;; among them, and what the instance a proxy extends is, which a library's class may say
+;; more of than the graph. One list per class for as long as the graph stands, kept by the
+;; class's name object, so the memos keyed on a tag list hold it. A reify made without a
+;; form has no class: its list goes by its protocols (interned, make-reified-delegating).
 (define jreify-tags-memo (make-weak-eq-hashtable))
-;; A reify form's or proxy's own generated class leads, so (extend (class r) P …)
-;; reaches its instances.
 (define (jreify-host-tags obj)
-  (let ((tags (jreify-protos-host-tags obj)) (c (reify-class-name obj)))
-    (if c (cons c tags) tags)))
-(define (jreify-protos-host-tags obj)
-  (let* ((ps (jreify-protos obj))
-         (e (hashtable-ref jreify-tags-memo ps #f)))
+  (let* ((c (reify-class-name obj))
+         (key (or c (jreify-protos obj)))
+         (e (hashtable-ref jreify-tags-memo key #f)))
     (if (and e (fx= (car e) jch-graph-epoch))
         (cdr e)
         (let* ((epoch jch-graph-epoch)
-               (tags (jch-spell-tags (jch-linearize (map proto-iface-name ps)))))
+               (own (if (and c (jreify-proxy? obj)) "clojure.lang.IProxy" "clojure.lang.IObj"))
+               (base (jreify-delegate obj))
+               (tags (jch-spell-tags
+                       (jch-linearize
+                         (append (map proto-iface-name (jreify-protos obj))
+                                 (if base (filter dotted-name? (value-host-tags base)) '())
+                                 (list own)))))
+               (tags (if c (cons c tags) tags)))
           (jolt-with-mutex jch-cache-mutex
             (when (fx= epoch jch-graph-epoch)
-              (hashtable-set! jreify-tags-memo ps (cons epoch tags))))
+              (hashtable-set! jreify-tags-memo key (cons epoch tags))))
           tags))))
 
 ;; A class's tags with jolt's EXTRA spellings for the same representation spliced
@@ -590,8 +628,8 @@
               (hashtable-set! jch-tags-plus-cache name (cons epoch result))))
           result))))
 ;; Is TAGS a list the class graph hands out and keeps — jch-tags', jch-tags-plus',
-;; a fn class's or a library class's cached list for its own head — as opposed to one
-;; built for a single call (a record's cons onto its ancestry, a reify's)?
+;; a fn class's, a library class's or a reify's cached list for its own head — as opposed
+;; to one built for a single call?
 ;; A per-call list is never the same object twice, so a cache keyed on the
 ;; object must not store it.
 (define (graph-owned-tags? tags)
@@ -603,7 +641,10 @@
              (let ((e (hashtable-ref fn-class-tags-tbl head #f)))
                (and e (eq? tags (cdr e))))
              (let ((e (hashtable-ref lib-class-tags-tbl head #f)))
-               (and e (eq? tags (vector-ref e 2))))))))
+               (and e (eq? tags (vector-ref e 2))))
+             (jolt-with-mutex jch-cache-mutex
+               (let ((e (hashtable-ref jreify-tags-memo head #f)))
+                 (and e (eq? tags (cdr e)))))))))
 ;; A fn class's dispatch tags: the class, then AFunction's ancestry. One list per
 ;; class (rebuilt when the class graph moves), so the memos keyed on the list
 ;; (resolve-memo, satisfies?'s) hit for every closure of a site. Read unlocked,
@@ -613,7 +654,7 @@
   (let ((e (hashtable-ref fn-class-tags-tbl cls #f)))
     (if (and e (fx= (car e) jch-graph-epoch))
         (cdr e)
-        (let* ((ge jch-graph-epoch)
+        (let* ((ge (jch-epoch))
                (tags (cons cls (jch-tags "clojure.lang.AFunction"))))
           (jolt-with-mutex jch-cache-mutex
             (hashtable-set! fn-class-tags-tbl cls (cons ge tags)))
@@ -744,11 +785,9 @@
       ;; a var is clojure.lang.Var (also IDeref / IFn) — reitit's Expand protocol
       ;; extends to Var so a #'handler route dispatches.
       ((var-cell? obj) (vht-slot bv 19 (jch-tags "clojure.lang.Var")))
-        ;; a Class VALUE — a modeled host Class (jhost "class") or a deftype/record
-        ;; type token (make-type-token). Both are java.lang.Class on the JVM, so a
-        ;; protocol extended to Class dispatches on them (schema extends its Schema
-        ;; protocol to Class, then calls (spec SomeClass)).
-        ((or (jclass? obj) (and (procedure? obj) (deftype-ctor-tag obj)))
+        ;; a Class: a protocol extended to Class dispatches on one (schema extends
+        ;; its Schema protocol to Class, then calls (spec SomeClass)).
+        ((jclass? obj)
          (vht-slot bv 21 (jch-tags "java.lang.Class")))
         ;; a named fn reports its own JVM-style class "ns$munged-name" (the same
         ;; (class the-fn) yields) ahead of AFunction's ancestry from the class
@@ -776,21 +815,12 @@
         ;; no modeled class (in-stream) returns #f and falls through.
         ((and (jhost? obj) (jhost-value-tags (jhost-tag obj))) => (lambda (tags) tags))
         ;; arrays dispatch by their JVM array-class name — extend-protocol to
-        ;; (Class/forName "[B") for byte[] (data.json, aws-api), "[C" for char[].
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'byte)) '("[B" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'char)) '("[C" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'int)) '("[I" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'long)) '("[J" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'double)) '("[D" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'short)) '("[S" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'float)) '("[F" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'boolean)) '("[Z" "Object"))
-        ;; a typed reference array (String[], int[][]) is also an Object[]
+        ;; (Class/forName "[B") for byte[] (data.json, aws-api), "[C" for char[] — and
+        ;; what every array is; a typed reference array (String[], int[][]) is also an
+        ;; Object[]
         ((jolt-array? obj)
-         (let ((k (jolt-array-kind obj)))
-           (if (string? k)
-               (list (na-kind-class-name k) "[Ljava.lang.Object;" "Object")
-               '("[Ljava.lang.Object;" "Object"))))
+         (let* ((k (jolt-array-kind obj)) (name (na-kind-class-name k)))
+           (if (string? k) (jch-tags-plus name '("[Ljava.lang.Object;")) (jch-tags name))))
         ;; host value types with a distinct record repr (not jhost-backed): a regex,
         ;; a #uuid, a #inst Date, a BigDecimal — each derives its ancestry from the
         ;; class graph. A #inst is a java.util.Date and a (Timestamp. ms) the jinst
@@ -815,10 +845,8 @@
         ;; extends IWalkTerm to clojure.lang.IRecord, and walking a record must hit
         ;; that, not the Object default, which would recur forever.
         ;; A redefined type's old instance dispatches through its retired
-        ;; registry tag (records.ss jrdesc-rtag) ahead of the same ancestry.
-        ((jrec? obj)
-         (let ((ts (jch-tags (jrec-tag obj))))
-           (if (jrec-retired? obj) (cons (jrec-rtag obj) (cdr ts)) ts)))
+        ;; registry tag (records.ss jrdesc-rtag) and the ancestry that had.
+        ((jrec? obj) (jch-tags (jrec-rtag obj)))
         ;; a throwable reports its OWN class and that class's ancestry, so
         ;; (extend-protocol P Throwable …) reaches an ex-info or a host-constructed
         ;; RuntimeException. clojure.datafy extends Datafiable to Throwable exactly
@@ -877,113 +905,106 @@
             (mk desc jolt-nil 0 jolt-nil a ...)
             (mk desc jolt-nil 0 jolt-nil (jrec-prim-coerce (vector-ref co i) a) ...)))
        (args (slow args))))))
-;; The value a deftype's name holds stands for its class (deftype-ctor-tag), so it
-;; constructs nothing: called, it is the ClassCastException a Class is. A closure
-;; of its own per type, being keyed by identity.
-(define (make-type-token tag)
-  (lambda args
-    (throw-jvm 'ClassCastException
-               (string-append "class java.lang.Class cannot be cast to class clojure.lang.IFn (" tag ")"))))
 ;; fn? is (instance? clojure.lang.Fn x) on the JVM, so a deftype or reify that
 ;; declares the Fn marker answers true too, as instance? already does here
-;; (own-type-declares? is records-interop.ss's, loaded later), and a type's token is
-;; no fn. Every token runs the one code object of the lambda above, so a procedure
-;; that runs another is a fn without a look in the table. Where procedures answer no
-;; code (Gambit) each is looked up.
-(define jolt-fn?
-  (let ((token-code (sa-procedure-code (make-type-token ""))))
-    (lambda (x)
-      (if (procedure? x)
-          (not (and (eq? (sa-procedure-code x) token-code) (deftype-ctor-tag x)))
-          (own-type-declares? "clojure.lang.Fn" x)))))
+;; (own-type-declares? is records-interop.ss's, loaded later).
+(define (jolt-fn? x) (or (procedure? x) (own-type-declares? "clojure.lang.Fn" x)))
 (def-var! "clojure.core" "fn?" jolt-fn?)
-;; the constructor of the type TOKEN names: what (Name. ...) calls and ->Name holds
-(define (deftype-factory token)
-  (hashtable-ref class-ctors-tbl (deftype-ctor-tag token) #f))
 ;; Does the constructor of the program type TAG take N arguments? Its fields, and for
 ;; a record also its metadata and the map of its other keys after them.
 (define (type-ctor-takes? tag n)
   (let* ((d (hashtable-ref chez-tag-desc tag #f)) (nf (if d (jrdesc-nfields d) -1)))
     (or (fx=? n nf)
         (and (fx=? n (fx+ nf 2)) (hashtable-ref chez-record-type-tbl tag #f) #t))))
-;; make-deftype-class is what the deftype macro calls: the type, as the token its name
-;; holds. make-deftype-ctor makes the same type and answers its constructor, standing
-;; for the class too, which is what the macro called before Name and ->Name were two
-;; values: a seed minted then, as stage0 may be, still boots on this runtime.
-(define (make-deftype-class . args) (apply define-deftype! #t args))
-(define (make-deftype-ctor . args) (apply define-deftype! #f args))
-(define (define-deftype! token? name-sym field-kws . rest-args)
+;; An instance of DESC's type from the first of ARGS, a value for each field, each cast
+;; as FLAGS says (chez-field-prim-kind).
+(define (jrec-of-args desc flags args)
+  (let* ((nf (jrdesc-nfields desc)) (v (make-vector nf jolt-nil)))
+    (let loop ((as args) (i 0))
+      (if (or (null? as) (fx=? i nf))
+          (make-jrec desc v jolt-nil)
+          (let ((a (car as)))
+            (vector-set! v i (jrec-flag-coerce flags i a))
+            (loop (cdr as) (+ i 1)))))))
+;; What constructs DESC's type from a value for each field, by the native ctor of its
+;; field count (jrec-fixed-ctor). OTHER is applied to a list of any other length.
+(define (type-ctor desc flags other)
+  (let* ((nf (jrdesc-nfields desc))
+         (slow (lambda (args)
+                 (if (fx=? (length args) nf) (jrec-of-args desc flags args) (other args))))
+         (co (and (exists (lambda (x) x) (vector->list flags))
+                  (let ((v (make-vector nf #f)))
+                    (do ((i 0 (fx+ i 1))) ((fx=? i (fxmin nf (vector-length flags))) v)
+                      (vector-set! v i (vector-ref flags i)))))))
+    (case nf
+      ;; not a case-lambda: a 0-arity clause beside a bare rest clause is the
+      ;; pair Gambit's expander drops the rest parameter of
+      ;; (backend_scheme.clj emit-fn)
+      ((0) (lambda args (if (null? args) (make-jrec0 desc jolt-nil 0 jolt-nil) (slow args))))
+      ((1) (jrec-fixed-ctor make-jrec1 desc co slow (a0) (0)))
+      ((2) (jrec-fixed-ctor make-jrec2 desc co slow (a0 a1) (0 1)))
+      ((3) (jrec-fixed-ctor make-jrec3 desc co slow (a0 a1 a2) (0 1 2)))
+      ((4) (jrec-fixed-ctor make-jrec4 desc co slow (a0 a1 a2 a3) (0 1 2 3)))
+      ((5) (jrec-fixed-ctor make-jrec5 desc co slow (a0 a1 a2 a3 a4) (0 1 2 3 4)))
+      ((6) (jrec-fixed-ctor make-jrec6 desc co slow (a0 a1 a2 a3 a4 a5) (0 1 2 3 4 5)))
+      ((7) (jrec-fixed-ctor make-jrec7 desc co slow (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
+      ((8) (jrec-fixed-ctor make-jrec8 desc co slow (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
+      ;; wider: the generated per-width positional ctor (records.ss
+      ;; jrec-wide-ctor), the variadic path past its bound
+      (else (or (jrec-wide-ctor nf desc co slow)
+                (lambda args (slow args)))))))
+;; The JVM ArityException names the factory, "… passed to: ns/->Name", PREFIX its "->"
+;; or "map->".
+(define (type-factory-arity-error tag prefix args)
+  (let ((nm (jch-import-name tag)))
+    (jolt-arity-error-name
+      (string-append (substring tag 0 (fx- (string-length tag) (string-length nm) 1)) "/" prefix nm)
+      (length args))))
+;; ->Name of the type whose class is C: it takes the fields and nothing else.
+(define (deftype-factory c)
+  (let ((tag (jclass-name c)))
+    (type-ctor (hashtable-ref chez-tag-desc tag #f) (hashtable-ref chez-record-prim-tbl tag #f)
+               (lambda (args) (type-factory-arity-error tag "->" args)))))
+;; make-deftype-class is what the deftype macro calls: the type's class, which its name
+;; holds. make-deftype-ctor makes the same type and answers its constructor, which is
+;; what the macro called when the name held that: a seed minted then, as stage0 may be,
+;; still boots on this runtime.
+(define (make-deftype-class . args) (jolt-class-for (apply define-deftype! args)))
+(define (make-deftype-ctor . args) (hashtable-ref class-ctors-tbl (apply define-deftype! args) #f))
+;; Define the type; its tag.
+(define (define-deftype! name-sym field-kws . rest-args)
   (let* ((tag (string-append (chez-current-ns) "." (symbol-t-name name-sym)))
          (kws (seq->list field-kws))
          (field-tags (if (pair? rest-args) (seq->list (car rest-args)) '()))
          ;; the cast each ^double or ^long field gives a value on construction
          ;; (JVM primitive-field parity), so reading it back is that primitive.
          (prim-flags (list->vector (map chez-field-prim-kind field-tags)))
-         (nprim (vector-length prim-flags))
-          (desc (make-jrdesc tag kws))
-          ;; index the descriptor so register-protocol-method can mirror impls
-          ;; onto its ptable (protocol-resolve's record fast path). A re-def of
-          ;; the same type tag installs a fresh desc here, and the new definition
-          ;; starts from nothing. The old descriptor is retired, not invalidated:
-          ;; instances built before keep the old class's impls (its dispatch
-          ;; vector stays) and stop being instances of the new class -- see
-          ;; retire-type-desc!.
-          (_ (let ((old-desc (hashtable-ref chez-tag-desc tag #f)))
-               (when old-desc (retire-type-desc! tag old-desc))))
-          (_ (jolt-with-mutex rec-tbl-mu
-               (hashtable-set! chez-tag-desc tag desc)))
+         (desc (make-jrdesc tag kws))
          (nf (length kws))
-         ;; the ctor var's name, baked at definition (the JVM ArityException
-         ;; names the positional ctor: "… passed to: ns/->Name").
-         (ctor-name (string-append (chez-current-ns) "/->" (symbol-t-name name-sym)))
-           (build (lambda (args)
-                    (let ((v (make-vector nf jolt-nil)))
-                      (let loop ((as args) (i 0))
-                        (if (or (null? as) (fx=? i nf)) (make-jrec desc v jolt-nil)
-                            (let ((a (car as)))
-                             (vector-set! v i (jrec-flag-coerce prim-flags i a))
-                             (loop (cdr as) (+ i 1))))))))
-           (slow (lambda (args)
-                   (let ((n (length args)))
-                     (cond
-                       ((= n nf) (build args))
-                       ;; A record class has a second constructor on the JVM:
-                       ;; the fields, then __meta and __extmap. (R. f1 .. fn m
-                       ;; ext) is what a macro building records without the
-                       ;; positional factory emits (typed.clojure's create-expr
-                       ;; expands to `new` with all eight).
-                       ((type-ctor-takes? tag n)
-                        (let* ((r (build args))
-                               (m (list-ref args nf))
-                               (ext (list-ref args (+ nf 1)))
-                               (r (if (jolt-nil? ext) r (jrec-assoc-entries r ext))))
-                          (if (jolt-nil? m) r (jolt-with-meta r m))))
-                       (else
-                        (jolt-arity-error-name ctor-name n))))))
-           ;; the positional arity, straight to the native per-field-count ctor —
-           ;; see jrec-fixed-ctor
-           (co (and (exists (lambda (x) x) (vector->list prim-flags))
-                    (let ((v (make-vector nf #f)))
-                      (do ((i 0 (fx+ i 1))) ((fx=? i (fxmin nf nprim)) v)
-                        (vector-set! v i (vector-ref prim-flags i))))))
-           (ctor (case nf
-                   ;; not a case-lambda: a 0-arity clause beside a bare rest clause is the
-                   ;; pair Gambit's expander drops the rest parameter of
-                   ;; (backend_scheme.clj emit-fn)
-                   ((0) (lambda args (if (null? args) (make-jrec0 desc jolt-nil 0 jolt-nil) (slow args))))
-                   ((1) (jrec-fixed-ctor make-jrec1 desc co slow (a0) (0)))
-                   ((2) (jrec-fixed-ctor make-jrec2 desc co slow (a0 a1) (0 1)))
-                   ((3) (jrec-fixed-ctor make-jrec3 desc co slow (a0 a1 a2) (0 1 2)))
-                   ((4) (jrec-fixed-ctor make-jrec4 desc co slow (a0 a1 a2 a3) (0 1 2 3)))
-                   ((5) (jrec-fixed-ctor make-jrec5 desc co slow (a0 a1 a2 a3 a4) (0 1 2 3 4)))
-                   ((6) (jrec-fixed-ctor make-jrec6 desc co slow (a0 a1 a2 a3 a4 a5) (0 1 2 3 4 5)))
-                   ((7) (jrec-fixed-ctor make-jrec7 desc co slow (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
-                   ((8) (jrec-fixed-ctor make-jrec8 desc co slow (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
-                   ;; wider: the generated per-width positional ctor (records.ss
-                   ;; jrec-wide-ctor), the variadic path past its bound
-                   (else (or (jrec-wide-ctor nf desc co slow)
-                             (lambda args (slow args))))))
-           (token (if token? (make-type-token tag) ctor)))
+         ;; what (Name. ...) calls. A record class has a second constructor on the JVM:
+         ;; the fields, then __meta and __extmap. (R. f1 .. fn m ext) is what a macro
+         ;; building records without the positional factory emits (typed.clojure's
+         ;; create-expr expands to `new` with all eight).
+         (ctor (type-ctor desc prim-flags
+                 (lambda (args)
+                   (if (type-ctor-takes? tag (length args))
+                       (let* ((r (jrec-of-args desc prim-flags args))
+                              (m (list-ref args nf))
+                              (ext (list-ref args (+ nf 1)))
+                              (r (if (jolt-nil? ext) r (jrec-assoc-entries r ext))))
+                         (if (jolt-nil? m) r (jolt-with-meta r m)))
+                       (type-factory-arity-error tag "->" args))))))
+    ;; index the descriptor so file-impls! can mirror impls
+    ;; onto its ptable (protocol-resolve's record fast path). A re-def of
+    ;; the same type tag installs a fresh desc here, and the new definition
+    ;; starts from nothing. The old descriptor is retired, not invalidated:
+    ;; instances built before keep the old class's impls (its dispatch
+    ;; vector stays) and stop being instances of the new class -- see
+    ;; retire-type-desc!.
+    (let ((old-desc (hashtable-ref chez-tag-desc tag #f)))
+      (when old-desc (retire-type-desc! tag old-desc)))
+    (jolt-with-mutex rec-tbl-mu
+      (hashtable-set! chez-tag-desc tag desc))
     ;; index the tag first: from here on the bare name answers this type wherever a
     ;; namespace maps it to nothing (host-static.ss lookup-class).
     (jolt-with-mutex rec-tbl-mu
@@ -998,7 +1019,6 @@
     ;; bare deftype is an IType; defrecord (which runs register-record-type!
     ;; right after) replaces the row with the record interface set.
     (jch-set-supers! tag '("clojure.lang.IType"))
-    (deftype-ctor-tag-set! token tag)
     ;; every deftype and defrecord class has a static getBasis on the JVM: its
     ;; field symbols, each carrying the metadata it was declared with (hints,
     ;; mutability). The macro hands that meta over as a 4th argument.
@@ -1024,7 +1044,7 @@
                                       ((null? xs) (cons d (loop (cdr ks) '())))
                                       (else (cons (car xs) (loop (cdr ks) (cdr xs)))))))))
       (declare-type-fields! tag kws (pad field-tags jolt-nil) (pad (arg 1) #t) (arg 3)))
-    token))
+    tag))
 
 ;; make-protocol: a protocol value the overlay reads via (get p :name)/(get p :methods),
 ;; carrying the keys Clojure's protocol map carries for everyone else — :sigs,
@@ -1108,10 +1128,6 @@
 ;; descriptor's dispatch vector, its devirt clones and the protocol interface in
 ;; the type's class graph row; and retires PROTO on every reify site laid out
 ;; against it (records-dispatch.ss forget-reify-protocol!).
-(define (vector-copy/jolt v)
-  (let* ((n (vector-length v)) (new (make-vector n #f)))
-    (let loop ((i 0))
-      (if (fx=? i n) new (begin (vector-set! new i (vector-ref v i)) (loop (fx+ i 1)))))))
 (define (forget-protocol-declarations! proto gen)
   (forget-protocol-tables! proto gen (lambda (pi) (hashtable-ref pi inline-mark #f))))
 ;; drop?: which of PROTO's impl tables go -- the declared ones on a redefinition,
@@ -1119,20 +1135,15 @@
 (define (forget-protocol-tables! proto gen drop?)
   (let ((dropped '()))                  ; ((tag table method ...) ...)
     (jolt-with-mutex rec-tbl-mu
-      (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
       (vector-for-each
         (lambda (tag)
-          (let* ((ti (hashtable-ref type-registry tag #f))
-                 (pi (and ti (hashtable-ref ti proto #f))))
+          (let ((pi (impl-table tag proto)))
             (when (and pi (drop? pi))
-              (let ((methods (let loop ((ks (vector->list (hashtable-keys pi))) (acc '()))
-                               (cond ((null? ks) acc)
-                                     ((or (string=? (car ks) extend-mark) (string=? (car ks) inline-mark))
-                                      (loop (cdr ks) acc))
-                                     (else (loop (cdr ks) (cons (car ks) acc)))))))
-                (hashtable-delete! ti proto)
+              (let ((methods (impl-table-methods pi)))
+                (hashtable-delete! (hashtable-ref type-registry tag #f) proto)
                 (tmi-drop! tag proto methods)
                 (jolt-with-mutex type-class-memo-mu (hashtable-delete! type-class-memo tag))
+                (drop-clones!/locked tag proto methods)
                 (set! dropped (cons (cons tag (cons pi methods)) dropped))))))
         (hashtable-keys type-registry)))
     (let ((retired (retired-descs))
@@ -1146,25 +1157,16 @@
                            (let loop ((rs retired))
                              (cond ((null? rs) #f)
                                    ((string=? (cdar rs) tag) (caar rs))
-                                   (else (loop (cdr rs)))))))
-                 ;; interned outside the lock, which intern-pm-key-by-name takes
-                 (ids (map (lambda (m) (intern-pm-key-by-name proto m)) methods)))
+                                   (else (loop (cdr rs))))))))
             ;; the dropped table stays the impl a call site compiled against
             ;; generation GEN reaches on this class (protocol-direct-impl/site)
             (when (and desc (hashtable-ref table inline-mark #f))
               (save-declared-impls! desc proto gen table))
-            (when desc
+            (when (and desc (jrdesc-ptable desc))
               (jolt-with-mutex rec-tbl-mu
-                (let ((pt (jrdesc-ptable desc)))
-                  (when pt
-                    (let ((new (vector-copy/jolt pt)))
-                      (for-each (lambda (id) (when (fx< id (vector-length new)) (vector-set! new id #f))) ids)
-                      (when jolt-mt? (memory-order-release))
-                      (jrdesc-ptable-set! desc new))))))
-            (for-each (lambda (m) (remove-clone! tag proto m)) methods)
-            ;; a live type's class graph row loses the protocol's interface (a
-            ;; retired tag has no row: it shares its name's)
-            (when (hashtable-ref chez-tag-desc tag #f)
+                (jrdesc-ptable-write!/locked desc (map (lambda (m) (cons (known-pm-key proto m) #f)) methods))))
+            ;; the type's class graph row loses the protocol's interface
+            (when desc
               (let ((supers (jch-direct-supers tag)))
                 (when (member iface supers)
                   (jch-set-supers! tag (let loop ((ss supers) (acc '()))
@@ -1173,6 +1175,7 @@
                                                (else (loop (cdr ss) (cons (car ss) acc)))))))))))
         dropped))
     (forget-reify-protocol! proto gen)
+    (jolt-with-mutex rec-tbl-mu (registry-changed!/locked))
     (chez-infer-registry-bump!)))
 
 ;; A defprotocol whose var does not exist yet -- its namespace was removed, or the
@@ -1216,6 +1219,15 @@
     (hashtable-set! declared-impls-by-gen desc
                     (cons (cons (cons proto gen) table)
                           (hashtable-ref declared-impls-by-gen desc '())))))
+;; The method NAME taking NARGS arguments, the receiver counted, that the class DESC
+;; describes declared of a protocol which was defined again since, or #f. The class still
+;; has it, for (.m x) to call.
+(define (dropped-method desc name nargs)
+  (jolt-with-mutex rec-tbl-mu
+    (let loop ((es (hashtable-ref declared-impls-by-gen desc '())))
+      (cond ((null? es) #f)
+            ((let ((f (hashtable-ref (cdar es) name #f))) (and (proc-accepts? f nargs) f)))
+            (else (loop (cdr es)))))))
 ;; protocol fn -> the generation of its protocol when defprotocol made it
 (define protocol-fn-gens (make-weak-eq-hashtable))
 (define (protocol-fn-gen f)
@@ -1299,16 +1311,6 @@
     (or (deftype-tag-of-name name)
         (and (not (dotted-name? name)) (ns-name-class ns name))
         name)))
-;; An extend/extend-type/extend-protocol registration marks the tag as an
-;; extender of the protocol (recorded inside type-registry so the per-case prune
-;; restores it). deftype/defrecord inline impls go through register-inline-method
-;; and skip the mark: the JVM compiles inline protocol methods into the class, so
-;; extenders excludes them.
-(define (mark-extend! tag proto-name)
-  (jolt-with-mutex rec-tbl-mu
-    (let ((ti (hashtable-ref type-registry tag #f)))
-      (when ti (let ((pi (hashtable-ref ti proto-name #f)))
-                 (when pi (hashtable-set! pi extend-mark #t)))))))
 ;; The registry tag of the class an extend form names. The type macros resolve the
 ;; name as they expand (records-dispatch.ss jolt.host/class-tag-of) and pass the
 ;; class's own; a bare one is read in the namespace now current. One that nothing
@@ -1321,18 +1323,33 @@
       (hashtable-ref chez-simple-name-tag type-name #f)
       (throw-jvm 'IllegalArgumentException
                  (string-append "Unable to resolve classname: " type-name))))
-(define (register-method type-name proto-name method-name fn)
+;; What an extend form gives the class TYPE-NAME for PROTO-NAME: METHODS is a method
+;; name and its impl by turns, all of them, so a method the class was given before and
+;; this form leaves out is gone.
+(define (register-extension! type-name proto-name . methods)
+  (file-impls! (extend-tag type-name) proto-name
+               (let loop ((ms methods))
+                 (if (null? ms) '() (cons (cons (car ms) (cadr ms)) (loop (cddr ms)))))
+               #t #t)
+  jolt-nil)
+;; What (extend T P nil) does: T has no impls for P any more, and the next class in
+;; line answers. An empty map would leave T with none and hide that class's. What a
+;; type's own body gives stays.
+(define (drop-extension! type-name proto-name)
   (let ((tag (extend-tag type-name)))
-    ;; a jolt type that declares PROTO itself keeps its methods the class's own, and
-    ;; a host interface named where a protocol belongs (the JVM refuses both) has
-    ;; only the by-method index to be found through
-    (register-impl! tag proto-name method-name fn
-                    (or (not (proto-key-qualified? proto-name))
-                        (let* ((ti (hashtable-ref type-registry tag #f))
-                               (pi (and ti (hashtable-ref ti proto-name #f))))
-                          (and pi (hashtable-ref pi inline-mark #f) #t))))
-    (mark-extend! tag proto-name)
-    jolt-nil))
+    (jolt-with-mutex rec-tbl-mu
+      (let ((old (impl-table tag proto-name)))
+        (when (extend-impl-table? old)
+          (hashtable-delete! (hashtable-ref type-registry tag #f) proto-name)
+          (forget-impls!/locked tag proto-name (impl-table-methods old))
+          (registry-changed!/locked)))))
+  (chez-infer-registry-bump!)
+  jolt-nil)
+;; One method of an extend form, joined to the class's others: what extend-type
+;; expands to in a seed minted before register-extension!, as stage0 may be.
+(define (register-method type-name proto-name method-name fn)
+  (file-impls! (extend-tag type-name) proto-name (list (cons method-name fn)) #t #f)
+  jolt-nil)
 
 ;; The registry key of a head in a type's body: a protocol's "<ns>/<Name>", or the
 ;; interface's registry tag. The type macros pass it as it is; a bare name one
@@ -1359,16 +1376,14 @@
   (let ((tag (named-type-tag type-name))
         (key (impl-head-key proto-name)))
     (jolt-with-mutex rec-tbl-mu
-      ;; the type gains a protocol: an epoch bump like a method registration,
-      ;; so a memoized satisfies? (records-dispatch.ss) re-asks
-      (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
       (let ((ti (or (hashtable-ref type-registry tag #f)
                     (let ((h (make-hashtable string-hash string=?))) (hashtable-set! type-registry tag h) h))))
         (unless (hashtable-ref ti key #f)
           (hashtable-set! ti key (make-hashtable string-hash string=?)))
         ;; the type DECLARES this protocol, whatever else marks the same table
         ;; later (see inline-mark): the class carries the interface from here on.
-        (hashtable-set! (hashtable-ref ti key #f) inline-mark #t)))
+        (hashtable-set! (hashtable-ref ti key #f) inline-mark #t)
+        (registry-changed!/locked)))
     ;; the interface joins the type's class ancestry, by its full name, so the type
     ;; inherits the interface's own (IPersistentMap -> Associative ->
     ;; IPersistentCollection)
@@ -1379,44 +1394,91 @@
 
 ;; ---- a method declared and not defined ---------------------------------------
 ;; A type that names a protocol or interface in its body has every method of it,
-;; and calling one it does not define is an AbstractMethodError. jolt files only
-;; the methods a type defines, so a call that found none asks here, on its way to
-;; the "No matching method" of a class that has no such member.
+;; and calling one it does not define is an AbstractMethodError; a proxy's raises
+;; UnsupportedOperationException with the method's name. jolt files only the methods a
+;; type defines, so a call that found none asks here, on its way to the "No matching
+;; method" of a class that has no such member.
 (define (abstract-method-throw obj method-name)
-  (jolt-throw (jolt-host-throwable "java.lang.AbstractMethodError"
-    (string-append "Method " (jolt-class-label obj) "/" (class-munge-name method-name) "() is abstract"))))
+  (jolt-throw
+    (if (jreify-proxy? obj)
+        (jolt-host-throwable "java.lang.UnsupportedOperationException" method-name)
+        (jolt-host-throwable "java.lang.AbstractMethodError"
+          (string-append "Method " (jolt-class-label obj) "/" (class-munge-name method-name) "() is abstract")))))
 ;; Every class has Object's methods, whatever an interface declares.
 (define (object-member? name argc)
   (or (and (fx=? argc 0) (member name '("hashCode" "toString" "getClass" "notify" "notifyAll" "wait")) #t)
       (and (fx=? argc 1) (string=? name "equals"))))
-(define (string-contains? s sub)
-  (let ((n (string-length s)) (m (string-length sub)))
+;; A row of the interface tables (java/iface-methods.ss) is " name/count name/count ".
+;; Where SUB starts in ROW, at or after I, or #f.
+(define (row-index row sub i)
+  (let* ((m (string-length sub)) (end (fx- (string-length row) m)))
+    (let loop ((i i))
+      (and (fx<=? i end)
+           (if (let same? ((j 0))
+                 (or (fx=? j m)
+                     (and (char=? (string-ref row (fx+ i j)) (string-ref sub j)) (same? (fx+ j 1)))))
+               i
+               (loop (fx+ i 1)))))))
+(define (row-has? row name argc)
+  (and row (row-index row (string-append " " name "/" (number->string argc) " ") 0) #t))
+;; The argument counts ROW has the method NAME at.
+(define (row-arities row name)
+  (let ((head (string-append " " name "/")))
     (let loop ((i 0))
-      (and (fx<=? (fx+ i m) n)
-           (or (string=? (substring s i (fx+ i m)) sub) (loop (fx+ i 1)))))))
-;; definterface's row in that table: METHODS is a list of (name . argument-count).
-(define (declare-iface-methods! iface methods)
-  (let ((row (fold-left (lambda (row m)
-                          (string-append row (car m) "/" (number->string (cdr m)) " "))
-                        " " methods)))
-    (jolt-with-mutex rec-tbl-mu (hashtable-set! iface-abstract-methods iface row))))
+      (let ((at (row-index row head i)))
+        (if at
+            (let* ((from (fx+ at (string-length head))) (to (row-index row " " from)))
+              (cons (string->number (substring row from to)) (loop to)))
+            '())))))
+;; The row's methods, each (name . argument count).
+(define (row-methods row)
+  (let loop ((i 1) (acc '()))
+    (let ((end (and (fx<? i (string-length row)) (row-index row " " i))))
+      (if end
+          (let ((slash (row-index row "/" i)))
+            (loop (fx+ end 1)
+                  (cons (cons (substring row i slash) (string->number (substring row (fx+ slash 1) end))) acc)))
+          (reverse acc)))))
+;; definterface's row in that table
+(define (declare-iface-methods! iface row)
+  (jolt-with-mutex rec-tbl-mu (hashtable-set! iface-abstract-methods iface row)))
 ;; Does the interface IFACE leave NAME abstract at ARGC arguments (java/iface-methods.ss)?
 (define (iface-abstract-method? iface name argc)
-  (let ((row (hashtable-ref iface-abstract-methods iface #f)))
-    (and row (string-contains? row (string-append " " name "/" (number->string argc) " ")))))
-;; The same of a jolt protocol, whose every method is abstract, by its var's :sigs.
-(define (protocol-abstract-method? key name argc)
+  (row-has? (hashtable-ref iface-abstract-methods iface #f) name argc))
+;; The methods of the jolt protocol KEY, the entries of its var's :sigs: a method's name
+;; there and the argument counts it has.
+(define (protocol-sigs key)
   (let* ((i (proto-str-index key #\/))
          (cell (var-cell-lookup (substring key 0 i) (substring key (fx+ i 1) (string-length key))))
          (v (and cell (var-cell-root cell))))
-    (and v (jolt-protocol-value? v)
-         (let ((m (class-munge-name name)))
-           (let loop ((es (seq->list (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))))
-             (and (pair? es)
-                  (or (and (string=? m (class-munge-name (keyword-t-name (jolt-nth (car es) 0))))
-                           (exists (lambda (args) (fx=? (jolt-count args) (fx+ argc 1)))
-                                   (seq->list (jolt-seq (jolt-get (jolt-nth (car es) 1) (keyword #f "arglists") jolt-nil)))))
-                      (loop (cdr es)))))))))
+    (if (and v (jolt-protocol-value? v))
+        (seq->list (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))
+        '())))
+(define (sig-name sig) (keyword-t-name (jolt-nth sig 0)))
+(define (sig-counts sig)
+  (map (lambda (args) (fx- (jolt-count args) 1))
+       (seq->list (jolt-seq (jolt-get (jolt-nth sig 1) (keyword #f "arglists") jolt-nil)))))
+;; The method of the protocol KEY that NAME calls, as its name there and its counts, or #f.
+;; Two spellings of one munged name are one method.
+(define (protocol-method key name)
+  (let* ((m (class-munge-name name))
+         (sig (find (lambda (sig) (string=? m (class-munge-name (sig-name sig)))) (protocol-sigs key))))
+    (and sig (cons (sig-name sig) (sig-counts sig)))))
+;; Every method of an interface the program made, (name . argument count) as its class has
+;; them; none for any other class.
+(define (program-iface-methods iface)
+  (cond ((protocol-key-of-iface iface)
+         => (lambda (key)
+              (apply append (map (lambda (sig)
+                                   (let ((nm (class-munge-name (sig-name sig))))
+                                     (map (lambda (n) (cons nm n)) (sig-counts sig))))
+                                 (protocol-sigs key)))))
+        ((hashtable-ref jch-program-ifaces iface #f)
+         (row-methods (hashtable-ref iface-abstract-methods iface " ")))
+        (else '())))
+;; Every method of a protocol is abstract.
+(define (protocol-abstract-method? key name argc)
+  (let ((m (protocol-method key name))) (and m (memv argc (cdr m)) #t)))
 (define (abstract-in-any? keys name argc)
   (and (not (object-member? name argc))
        (exists (lambda (k)
@@ -1424,7 +1486,7 @@
                      (protocol-abstract-method? k name argc)
                      (iface-abstract-method? k name argc)))
                keys)))
-;; What a defrecord's own class defines beside the interfaces it is written with.
+;; The interfaces a defrecord's class is of beside those it is written with.
 (define record-ifaces
   '("clojure.lang.IHashEq" "clojure.lang.IKeywordLookup" "clojure.lang.IObj"
     "clojure.lang.IPersistentMap" "java.util.Map"))
@@ -1436,37 +1498,119 @@
                 (vector->list (jolt-with-mutex rec-tbl-mu (hashtable-keys ti))))
         '())))
 (define (tag-abstract-method? tag name argc)
-  (and (abstract-in-any? (tag-declared-ifaces tag) name argc)
-       (not (and (hashtable-ref chez-record-type-tbl tag #f)
-                 (abstract-in-any? record-ifaces name argc)))))
+  (let ((record? (hashtable-ref chez-record-type-tbl tag #f)))
+    (and (not (and record? (record-class-method name argc)))
+         (abstract-in-any? (if record? (append record-ifaces (tag-declared-ifaces tag)) (tag-declared-ifaces tag))
+                           name argc))))
 ;; Has OBJ's type a method NAME of ARGC arguments that it declares and does not
-;; define? Asked once no definition was found. A proxy is not such a type: what
-;; it leaves out raises UnsupportedOperationException.
+;; define? Asked once no definition was found.
 (define (abstract-method? obj name argc)
   (cond ((jrec? obj) (tag-abstract-method? (jrec-rtag obj) name argc))
         ((jreify? obj)
-         (and (not (jreify-proxy? obj))
-              (abstract-in-any? (filter (lambda (p) (not (reify-proto-retired? obj p))) (jreify-protos obj))
-                                name argc)))
+         (abstract-in-any? (filter (lambda (p) (not (reify-proto-retired? obj p))) (jreify-protos obj))
+                           name argc))
         (else #f)))
 ;; The same question for a core fn that calls one method of one interface (get
 ;; and ILookup.valAt): only that interface makes the type one it calls, whatever a
-;; protocol of the program's names its methods. An instance of a type since
-;; redefined goes by its own body: the class graph's row is the new definition's.
+;; protocol of the program's names its methods.
 (define (declares-iface? obj iface)
   (cond ((jrec? obj)
-         (and (not (jrec-record? obj))
-              (if (jrec-retired? obj)
-                  (jrec-declares-class? (jrec-rtag obj) iface)
-                  (jrec-type-isa? obj iface))))
-        ((jreify? obj) (and (reify-isa? obj iface) (not (jreify-proxy? obj))))
+         (and (not (jrec-record? obj)) (jrec-type-isa? obj iface)))
+        ((jreify? obj) (reify-isa? obj iface))
         (else #f)))
 (define (declares-protocol? obj key)
-  (cond ((jrec? obj) (and (member key (tag-declared-ifaces (jrec-rtag obj))) #t))
-        ((jreify? obj) (and (not (jreify-proxy? obj))
-                            (member key (jreify-protos obj))
+  (cond ((jrec? obj)
+         (let ((pi (impl-table (jrec-rtag obj) key))) (and pi (hashtable-ref pi inline-mark #f) #t)))
+        ((jreify? obj) (and (member key (jreify-protos obj))
                             (not (reify-proto-retired? obj key))))
         (else #f)))
+
+;; ---- a type's body against what its heads declare ----------------------------
+;; The class a body makes has the methods of its interfaces and of Object, by name and
+;; argument count and whatever head one is written beneath. The reference refuses any
+;; other. Here one is refused beneath a protocol or a definterface, where it is a
+;; misspelling. Written beneath Object or a host interface alone it is a method of the
+;; type's own, which a dot call reaches: libraries written for jolt have such methods.
+;; deftype, defrecord and reify ask (type-body-plan heads methods record?) as they expand:
+;; HEADS is [[key name ...] ...], each head as protocol-key files it with the methods
+;; beneath it, METHODS [[name count ...] ...], what the body gives, counted without `this`.
+;; The answer is [error missing extra]:
+;;
+;;   error    the reference's message for a body that is refused, or nil. A head whose
+;;            methods jolt does not know could have any, and with one there no method is
+;;            refused
+;;   missing  [name count ...] rows: a method given at some of the counts the interfaces
+;;            declare, and the counts left out, which the class has, abstract
+;;   extra    [key name written] rows: a method that the protocol KEY declares as NAME,
+;;            written beneath another head or in another spelling of the munged name
+(define object-overridables " clone/0 equals/1 finalize/0 hashCode/0 toString/0 ")
+;; Object's final methods, which no class has one of its own of.
+(define object-finals " getClass/0 notify/0 notifyAll/0 wait/0 wait/1 wait/2 ")
+;; The argument counts KEY has the munged NAME at, as (abstract . defaults), or #f for
+;; an interface whose methods jolt does not know.
+(define (key-method-counts key name)
+  (cond ((string=? key "Object") (cons '() (row-arities object-overridables name)))
+        ((proto-key-qualified? key) (list (cond ((protocol-method key name) => cdr) (else '()))))
+        ((hashtable-ref iface-abstract-methods key #f)
+         => (lambda (row)
+              (cons (row-arities row name)
+                    (row-arities (hashtable-ref iface-default-methods key " ") name))))
+        (else #f)))
+;; COUNTS in order, each once: an interface has the methods of those it extends.
+(define (distinct-counts counts)
+  (let loop ((cs (list-sort < counts)))
+    (cond ((or (null? cs) (null? (cdr cs))) cs)
+          ((fx=? (car cs) (cadr cs)) (loop (cdr cs)))
+          (else (cons (car cs) (loop (cdr cs)))))))
+;; Is the method NAME written beneath a protocol or a definterface, among the HEADS?
+(define (beneath-program-iface? heads name)
+  (exists (lambda (h)
+            (and (or (proto-key-qualified? (car h)) (hashtable-ref jch-program-ifaces (car h) #f))
+                 (member name (cdr h))))
+          heads))
+(define (type-body-plan heads methods record?)
+  (define (rows v) (map (lambda (r) (seq->list (jolt-seq r))) (seq->list (jolt-seq v))))
+  (define (without xs ys) (remp (lambda (x) (memv x ys)) xs))
+  (let* ((heads (rows heads))
+         (own (if (jolt-truthy? record?) record-ifaces '()))
+         (keys (cons "Object" (append own (map car heads)))))
+    (let loop ((ms (rows methods)) (missing '()) (extra '()))
+      (cond
+        ((null? ms) (jolt-vector jolt-nil (apply jolt-vector missing) (apply jolt-vector extra)))
+        (else
+         (let* ((name (class-munge-name (caar ms)))
+                (given (cdar ms))
+                (counts (map (lambda (k) (key-method-counts k name)) keys))
+                (known (filter values counts))
+                (abstract (apply append (map car known)))
+                (defaults (apply append (map cdr known)))
+                (undeclared (without given (append abstract defaults))))
+           (if (and (pair? undeclared)
+                    (for-all values counts)
+                    (or (beneath-program-iface? heads (caar ms))
+                        (exists (lambda (n) (memv n (row-arities object-finals name))) undeclared)))
+               (jolt-vector (string-append "Can't define method not in interfaces: " name)
+                            (jolt-vector) (jolt-vector))
+               (let ((left (without (without (distinct-counts abstract) (append given defaults))
+                                    (apply append (map (lambda (k) (car (key-method-counts k name))) own)))))
+                 (loop (cdr ms)
+                       (if (null? left) missing (cons (apply jolt-vector (caar ms) left) missing))
+                       (append (extra-filings heads (caar ms)) extra))))))))))
+(define (extra-filings heads written)
+  (fold-left (lambda (acc h)
+               (let ((m (and (proto-key-qualified? (car h)) (protocol-method (car h) written))))
+                 (if (and m (not (member (car m) (cdr h))))
+                     (cons (jolt-vector (car h) (car m) written) acc)
+                     acc)))
+             '() heads))
+(def-var! "jolt.host" "type-body-plan" type-body-plan)
+;; The name of the class a head's KEY files, when it is a final one, as the program's own
+;; types are, or nil. No type has it for a super. An open class a type may name, to be an
+;; instance of it (pprint's writers are java.io.Writer), which the reference leaves to proxy.
+(def-var! "jolt.host" "final-class-name"
+  (lambda (key) (if (jch-final? key) (jch-jvm-spelling key) jolt-nil)))
+;; What stands for a method the body leaves out at a count it gives others at.
+(def-var! "clojure.core" "__abstract-method" abstract-method-throw)
 
 ;; A dispatch miss is worded as the reference's emit-method-builder words it —
 ;; the method as a keyword, the protocol as its var, the receiver's class by
@@ -1587,12 +1731,9 @@
           (when hk
             (proto-host-vtable-set! k hk (vector-ref e 0) (vector-ref e 1) f))
           f)
-        (let* ((pe jolt-proto-epoch)
-               (ge jch-graph-epoch)
-               (f (let loop ((ts tags))
-                    (cond ((null? ts) #f)
-                          ((find-protocol-method (car ts) proto-name method-name))
-                          (else (loop (cdr ts)))))))
+        (let* ((ge jch-graph-epoch)
+               (pe (registry-epoch))
+               (f (find-tags-method tags proto-name method-name)))
           (unless f (protocol-miss-throw proto-name method-name obj))
           (let ((hk (proto-host-kind obj)))
             (when hk
@@ -1615,26 +1756,22 @@
 ;; reads the per-type descriptor once and tries its eq?-keyed ptable (the interned
 ;; proto-method identity, current-epoch) before walking the nested string tables —
 ;; one field read + one eq?-ref instead of two field reads + three string hashes.
+;;
+;; A type that has the protocol, declared or extended, answers for it alone: its tag
+;; is the first of its host tags. A reify's methods answer for the protocols it
+;; names; any other finds it by its interfaces, or as an Object, however its methods
+;; are named.
 (define (protocol-resolve proto-name method-name obj)
   (cond
-    ((and (jrec? obj)
-          (let* ((desc (jrec-desc obj))
-                 (f (find-protocol-method-desc desc proto-name method-name)))
-            (or f (find-protocol-method (jrdesc-rtag desc) proto-name method-name)))))
+    ((and (jrec? obj) (find-protocol-method-desc (jrec-desc obj) proto-name method-name)))
     ((jreify? obj)
-     => (lambda (_)
-          (or (and (not (reify-proto-retired? obj proto-name))
-                   (let ((f (reify-method-ref obj method-name)))
-                     (when (and f (jreify-layout obj) (member proto-name (jreify-protos obj)))
-                       (reify-vtable-set! (jreify-layout obj) (intern-pm-key proto-name method-name) f))
-                     f))
-              ;; not implemented on the reify — fall back to the protocol's
-              ;; extended impls over the reify's host tags (e.g. an Object/default
-              ;; extension). malli reifies some protocols and leans on the default.
-              (let loop ((tags (value-host-tags obj)))
-                (cond ((null? tags) (protocol-miss-throw proto-name method-name obj))
-                      ((find-protocol-method (car tags) proto-name method-name))
-                      (else (loop (cdr tags))))))))
+     (or (if (declares-protocol? obj proto-name)
+             (let ((f (reify-method-ref obj method-name)))
+               (when (and f (jreify-layout obj))
+                 (reify-vtable-set! (jreify-layout obj) (intern-pm-key proto-name method-name) f))
+               f)
+             (find-tags-method (value-host-tags obj) proto-name method-name))
+         (protocol-miss-throw proto-name method-name obj)))
     (else
      (let ((k (intern-pm-key proto-name method-name)))
        (or (proto-host-vtable-ref k obj)
@@ -1718,7 +1855,8 @@
            (let ((e (vector-ref vs k)))
              (if (and e (fx=? (car e) epochs))
                  (cdr e)
-                 (reduce-verdict-add! vs k epochs (resolve coll)))))))))
+                 (begin (epoch-read-fence)
+                        (reduce-verdict-add! vs k epochs (resolve coll))))))))))
 (define (reduce-verdict-add! vs k epochs m)
   (let ((e (cons epochs m)))
     ;; the pair's contents must be visible before the pointer to it is
@@ -1792,26 +1930,20 @@
 ;; check.
 ;;
 ;; protocol-direct-impl answers the first step alone: the impl a value's own
-;; type DECLARES for the protocol, or #f. A record type's impl table counts
-;; unless extend alone filled it (extend-impl-table?); a reify counts when the
-;; protocol is one of the reify's own.
+;; type DECLARES for the protocol, or #f for a type that declares no such protocol.
+;; A method the type leaves out has an impl too, the one that raises, since its
+;; class implements the interface: neither the metadata nor an extension is asked.
 ;; It is also the JVM's interface call: a compiled protocol call on a value whose
 ;; type declares the protocol never reads the var, so with-redefs or a redef of
 ;; the protocol fn reaches only extended receivers (Compiler emitProto). The back
 ;; end's protocol call site (emit-proto-site-call) asks it when the var no longer
 ;; holds the protocol fn the site compiled against.
 (define (protocol-direct-impl proto-name method-name obj)
-  (cond
-    ((jrec? obj)
-     (let* ((tag (jrdesc-rtag (jrec-desc obj)))
-            (ti (hashtable-ref type-registry tag #f))
-            (pi (and ti (hashtable-ref ti proto-name #f))))
-       (and pi (not (extend-impl-table? pi)) (hashtable-ref pi method-name #f))))
-    ((jreify? obj)
-     (and (member proto-name (jreify-protos obj))
-          (not (reify-proto-retired? obj proto-name))
-          (reify-method-ref obj method-name)))
-    (else #f)))
+  (and (declares-protocol? obj proto-name)
+       (or (if (jrec? obj)
+               (find-protocol-method (jrec-rtag obj) proto-name method-name)
+               (reify-method-ref obj method-name))
+           (lambda (self . args) (protocol-miss-throw proto-name method-name self)))))
 ;; The impl for obj under a metadata-extensible protocol, in the reference's
 ;; order. meta-sym is the method's qualified symbol. A metadata value need not
 ;; be a procedure (any IFn implements the method on the JVM), so the shim
@@ -1831,7 +1963,7 @@
 ;; emitted call inlines the eq? scan over the cached descs (no string hashing, no
 ;; table walk, no helper call after warmup); a miss (uncached desc) or a stale
 ;; epoch resolves through jolt-pic-add, which returns the site's next cache. The
-;; epoch guard invalidates the whole cache when ANY register-protocol-method runs
+;; epoch guard invalidates the whole cache when ANY impl is filed
 ;; after it was resolved, so an extend-type at runtime can't leave a cached site
 ;; serving a pre-extension impl. jolt-pic-n is the cache width — 4 covers the
 ;; megamorphic bench; a monomorphic site stays on the devirt path below.
@@ -1858,7 +1990,7 @@
 ;; extension that lands in between leaves the new cache stale rather than holding
 ;; a pre-extension impl under the new epoch.
 (define (jolt-pic-add v d proto method obj)
-  (let* ((e jolt-proto-epoch)
+  (let* ((e (registry-epoch))
          (top (* jolt-pic-n 2))
          (current? (eqv? (vector-ref v top) e)))
     (if (and current? (vector-ref v (fx- top 2)))
@@ -1887,6 +2019,14 @@
   (or (find-protocol-method type-tag proto-name method-name)
       (protocol-resolve proto-name method-name obj)))
 
+;; What such a site keeps: (epoch . impl), the impl RESOLVE, devirt-resolve or
+;; devirt-resolve-fl, finds. The epoch is taken first, as jolt-pic-add takes it, and
+;; the pair is whole before the site's cell points to it.
+(define (devirt-cell resolve type-tag proto-name method-name obj)
+  (let* ((e (registry-epoch)) (c (cons e (resolve type-tag proto-name method-name obj))))
+    (when jolt-mt? (memory-order-release))
+    c))
+
 ;; ---- contagion clone registry -----------------------------------
 ;; A devirtualized call site over an impl whose body has a :num field beside a
 ;; proven :double operand resolves a contagion-specialized clone (fl* + the :num
@@ -1895,10 +2035,8 @@
 ;; keyed exactly like devirt-resolve's lookup. PIC and the generic protocol registry
 ;; never see it — a megamorphic site resolves the shared impl through type-registry,
 ;; so the contagion is gated to monomorphic call sites by construction.
-;; register-protocol-method invalidates a key's clone on (re)registration, so a
-;; re-extend that replaces the impl makes devirt-resolve-fl fall back to the fresh
-;; devirt-resolve. Startup order is sound: the impl registers first (bumping the
-;; epoch and removing a not-yet-present clone), then the clone's sibling def registers.
+;; An impl filed anew drops its clone with it (file-impls!), so the sites go back to
+;; the impl; the back end registers the clone after the impl.
 (define clone-registry (make-hashtable string-hash string=?))
 (define (register-clone type-tag proto method fn)
   (jolt-with-mutex rec-tbl-mu
@@ -1916,12 +2054,9 @@
 (define (find-clone type-tag proto method)
   (let ((ti (hashtable-ref clone-registry type-tag #f)))
     (and ti (let ((pi (hashtable-ref ti proto #f))) (and pi (hashtable-ref pi method #f))))))
-(define (remove-clone! type-tag proto method)
-  (jolt-with-mutex rec-tbl-mu
-    (let ((ti (hashtable-ref clone-registry type-tag #f)))
-      (when ti
-        (let ((pi (hashtable-ref ti proto #f)))
-          (when pi (hashtable-delete! pi method)))))))
+(define (drop-clones!/locked type-tag proto methods)
+  (let* ((ti (hashtable-ref clone-registry type-tag #f)) (pi (and ti (hashtable-ref ti proto #f))))
+    (when pi (for-each (lambda (m) (hashtable-delete! pi m)) methods))))
 ;; a devirt site whose (type/proto/method) has a clone resolves it; otherwise the
 ;; ordinary devirt-resolve. The non-specialized path is byte-identical to before —
 ;; the back end emits devirt-resolve-fl only at a site it knows has a clone.
@@ -1940,11 +2075,8 @@
 ;; typedclojure builds every union — could not be evaluated at all.
 ;;
 ;; Registered here rather than in converters.ss because it needs the protocol
-;; registry, and it goes through find-method-any-protocol so a compareTo declared
-;; under any interface the type implements answers, the same lookup
-;; record-method-dispatch performs for the direct call.
-(define (jrec-comparable-method v)
-  (and (jrec? v) (find-method-any-protocol (jrec-rtag v) "compareTo")))
+;; registry.
+(define (jrec-comparable-method v) (and (jrec? v) (jrec-method v "compareTo")))
 (register-compare-arm!
   (lambda (a b) (and (jrec-comparable-method a) #t))
   (lambda (a b) (jnum->exact (jolt-invoke (jrec-comparable-method a) a b))))

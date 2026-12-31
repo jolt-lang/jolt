@@ -19,6 +19,7 @@
             ;; (when clojure.pprint is present); require it here so it is in the
             ;; static closure and gets embedded in an AOT-built binary.
             [babashka.process.pprint]
+            [jolt.scope :as scope]
             [jolt.util :refer [import-vars]]))
 
 ;; Excluded from the public surface:
@@ -40,7 +41,9 @@
 ;; promise of the process that it delivers once the spawn returns. A hook that
 ;; runs inside the window waits for that delivery, then kills the tree. As
 ;; upstream, the hook is dropped and run once the process exits, and it is
-;; dropped again if the spawn throws.
+;; dropped again if the spawn throws. Masked (jolt.fibers/masked) up to the
+;; delivery: a fiber killed before it would leave a hook waiting for a process
+;; that never comes, or a process whose hook does not know it.
 (alter-var-root
   #'babashka.process/process*
   (fn [spawn]
@@ -49,16 +52,15 @@
         (let [rt (Runtime/getRuntime)
               started (promise)
               hook (Thread. (fn [] (when-let [p (deref started 5000 nil)] (shutdown p))))]
-          (.addShutdownHook rt hook)
-          (let [p (try (spawn (assoc-in args [:opts :shutdown] nil))
-                       (catch Throwable e
-                         (.removeShutdownHook rt hook)
-                         (throw e)))]
-            (deliver started p)
-            (-> (.onExit ^java.lang.Process (:proc p))
-                (.thenRun (fn []
-                            (try (.removeShutdownHook rt hook) (catch Exception _ nil))
-                            (.start hook))))
-            p))
+          (scope/masked
+           (.addShutdownHook rt hook)
+           (let [p (scope/unless-answered #(.removeShutdownHook rt hook)
+                                          #(spawn (assoc-in args [:opts :shutdown] nil)))]
+             (deliver started p)
+             (-> (.onExit ^java.lang.Process (:proc p))
+                 (.thenRun (fn []
+                             (try (.removeShutdownHook rt hook) (catch Exception _ nil))
+                             (.start hook))))
+             p)))
         (spawn args)))))
 

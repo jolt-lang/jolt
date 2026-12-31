@@ -107,8 +107,10 @@
           (mutable edge-k)
           ;; the channel a go block's fiber answers through, or #f: closed by
           ;; jolt-fiber-dead! when the fiber ends without its body having done it.
-          (mutable chan))
-  (nongenerative jolt-fiber-v9))
+          (mutable chan)
+          ;; its ThreadLocals (jolt-thread-locals), or #f
+          (mutable locals))
+  (nongenerative jolt-fiber-v10))
 
 ;; --- the per-fiber dynamic slice ---------------------------------------------
 ;; R2 (jolt-nvpr.3). jolt's `binding` macro pushes by calling the
@@ -608,6 +610,32 @@
   (let ((r (virtual-register jolt-vreg-current-fiber)))
     (if (eq? r 0) #f r)))
 
+;; --- ThreadLocals ------------------------------------------------------------
+;; The values of java.lang.ThreadLocal (java/host-static-classes.ss) are the running
+;; thread's own, and a fiber is a thread: they are in its record, where a switch has
+;; nothing to swap. Any other thread has them in virtual register 10, and not in a thread
+;; parameter, whose value a new thread would share.
+;;
+;; #(own inheritable last), or #f until it is needed. The first two are eq hashtables from
+;; the ThreadLocal to its value, each #f until its first; last is the entry used last, the
+;; (key . value) pair in its table, so the one a program reads over and over needs no lookup.
+(define jolt-vreg-threadlocals 10)
+(define-syntax jolt-thread-locals
+  (syntax-rules ()
+    ((_) (let ((f (virtual-register jolt-vreg-current-fiber)))
+           (if (eq? f 0)
+               (let ((p (virtual-register jolt-vreg-threadlocals))) (if (eq? p 0) #f p))
+               (jolt-fiber-locals f))))))
+(define (jolt-thread-locals-set! p)
+  (let ((f (virtual-register jolt-vreg-current-fiber)))
+    (if (eq? f 0)
+        (set-virtual-register! jolt-vreg-threadlocals p)
+        (jolt-fiber-locals-set! f p))))
+;; What a thread made by this one starts with: a copy of the inheritable values it has.
+(define (jolt-thread-locals-inherited)
+  (let* ((p (jolt-thread-locals)) (t (and p (vector-ref p 1))))
+    (and t (fx>? (hashtable-size t) 0) (vector #f (hashtable-copy t #t) '(#f . #f)))))
+
 ;; --- the switch -------------------------------------------------------------
 ;; Symmetric two-party switch over call/1cc. Each side captures a fresh
 ;; continuation per park; the parked continuation is invoked exactly once by
@@ -766,7 +794,7 @@
                               (jolt-slice-ns-param)
                               #f
                               0)
-            c #f '() 0 #f #f 0 #f ibox #f #f #f #f #f)))
+            c #f '() 0 #f #f 0 #f ibox #f #f #f #f #f (jolt-thread-locals-inherited))))
     (when ibox (jolt-fiber-own-ibox! f ibox))
     (when before-run (before-run f))
     ;; listed before it can run, so it can't finish (and be unlisted) first
@@ -946,14 +974,19 @@
 ;;     lets go of what was just taken, or that lowers the count again;
 ;;   - in the scheduler between two fibers, where no program's handler is there to
 ;;     catch it and every fiber of the carrier needs the thread;
-;;   - after a fiber committed to a park and before its switch.
+;;   - after a fiber committed to a park and before its switch;
+;;   - at a new thread's first check, which comes before its first instruction and so
+;;     before the fork seam can raise the count (lazy-bridge.ss). Its stack is most of what
+;;     a thread allocates, so that is where a full heap is often found.
 ;; There whoever asks must wait and ask again, through its slot of the tick scheduler,
 ;; as the preempt handler does. In a foreign callback the answer is yes: a program's
 ;; own code runs there, for as long as a GUI's main loop does.
 (define (jolt-may-throw-here?)
   (and (fx=? 0 (jolt-locks-here))
        (not (jolt-park-committed?))
-       (not (jolt-between-fibers?))))
+       (not (jolt-between-fibers?))
+       (jolt-thread-begun?)))
+(define jolt-thread-begun? (guard (e (#t (lambda () #t))) sa-thread-adopted?))
 (define (jolt-between-fibers?) (and (not (jolt-current-fiber)) (jolt-on-carrier?)))
 ;; Is this a fiber that has committed to a park, or was woken since, and has not made
 ;; the switch ('parked and 'ready below)? A raise or an escape there would leave it
@@ -1245,37 +1278,35 @@
 ;;
 ;;   (masked (fn [] (let [r (try (unmasked body) (catch ...))] (cleanup r))))
 ;;
-;; lets body be interrupted and never cleanup. The mask is a per-fiber count,
+;; lets body be interrupted and never cleanup. The mask is the fiber's, 1 or 0,
 ;; written only by the fiber itself, so it needs no lock; it survives a park, and
 ;; a masked fiber parked when an interrupt comes is left parked (interrupt!
 ;; skips the wake), since it would only defer the raise.
 ;;
 ;; A park inside either region escapes through its winds and a resume rewinds
-;; them, so both keep the count across a park, as the loader's claim does: the
-;; before-thunk acts on the first entry only, the after-thunk not while a park
+;; them, so both keep the mask across a park, as the loader's claim does: entering
+;; the wind again changes nothing, and the after-thunk does nothing while a park
 ;; unwinds (jolt-park-unwinding?).
 (define (jolt-fiber-masked thunk)
   (let ((f (jolt-current-fiber)))
-    (if (not f)
+    (if (or (not f) (not (fx=? 0 (jolt-fiber-mask f))))
+        ;; nothing to mask, or masked already until the region around this one ends
         (thunk)
         ;; The wind's own edges are masked against an escape (jolt-wind*,
         ;; locks.ss); the counted-lock mask is dropped before the pending
         ;; interrupt is raised, which would otherwise leave it held.
-        (let ((entered #f) (lv (jolt-locks-held)))
+        (let ((lv (jolt-locks-held)))
           (jolt-locks-enter!)
+          (jolt-fiber-mask-set! f 1)
           (dynamic-wind
-            (lambda ()
-              (unless entered
-                (set! entered #t)
-                (jolt-fiber-mask-set! f (fx+ 1 (jolt-fiber-mask f)))))
+            (lambda () #f)
             (jolt-masked-body thunk)
             (lambda ()
               (unless (jolt-park-unwinding?)
-                (jolt-fiber-mask-set! f (fx- (jolt-fiber-mask f) 1))
+                (jolt-fiber-mask-set! f 0)
                 (when (fx>? (jolt-locks-held) lv) (jolt-locks-exit!))
-                ;; leaving the outermost masked region: a pending interrupt lands
-                (when (fx=? 0 (jolt-fiber-mask f))
-                  (jolt-fiber-check-interrupt! f)))))))))
+                ;; a pending interrupt lands
+                (jolt-fiber-check-interrupt! f))))))))
 
 ;; The outermost unmasked region is where a kill lands: its edge-k is set on
 ;; entry and cleared on exit (a park's unwind and rewind leave it, as they leave
@@ -1696,6 +1727,7 @@
   (jolt-fiber-k-set! f #f)
   (jolt-fiber-sm-set! f #f)
   (jolt-fiber-slice-set! f #f)
+  (jolt-fiber-locals-set! f #f)
   ((jolt-carrier-sched-k (jolt-fiber-carrier f))))
 
 ;; The channel first, and with the count still down: the close runs the callbacks of
@@ -1709,6 +1741,7 @@
   (jolt-fiber-k-set! f #f)
   (jolt-fiber-sm-set! f #f)
   (jolt-fiber-slice-set! f #f)
+  (jolt-fiber-locals-set! f #f)
   ((jolt-carrier-sched-k (jolt-fiber-carrier f))))
 
 ;; Close the channel F answers through, with E as the outcome. A limit's error can land

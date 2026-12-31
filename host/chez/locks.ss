@@ -66,20 +66,31 @@
 (define-syntax jolt-locks-exit!
   (syntax-rules ()
     ((_) (set-virtual-register! 7 (fx- (virtual-register 7) 1)))))
-;; A foreign callback's body (java/ffi.ss jolt-ffi-callable-body) counts as a lock for
-;; whoever asks to switch or park: C frames sit under it. But a program can live in
-;; one, as everything a GUI's main loop calls does, and what is refused only in the
-;; middle of the runtime's own work must not be refused there for ever. So a callback
-;; counts in a unit of its own, 2^20, and jolt-locks-here reads the locks and the
-;; masked edges alone.
+;; Two more things count as a lock for whoever asks to switch or park, each in a unit of
+;; its own, so that it can be told from one: 20 bits of the register to a kind.
+;;
+;; A foreign callback's body (java/ffi.ss jolt-ffi-callable-body), 2^20: C frames sit
+;; under it. But a program can live in one, as everything a GUI's main loop calls does,
+;; and what is refused only in the middle of the runtime's own work must not be refused
+;; there for ever. jolt-locks-here leaves the callbacks out.
+;;
+;; A hold, 2^40: a stretch of the runtime's own code that has no lock to say so, from the
+;; claim of a task to its settling, or a worker's whole loop (rt.ss jolt-held).
 (define-syntax jolt-callback-enter!
-  (syntax-rules ()
-    ((_) (set-virtual-register! 7 (fx+ (virtual-register 7) 1048576)))))
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx+ (virtual-register 7) #x100000)))))
 (define-syntax jolt-callback-exit!
-  (syntax-rules ()
-    ((_) (set-virtual-register! 7 (fx- (virtual-register 7) 1048576)))))
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx- (virtual-register 7) #x100000)))))
+(define-syntax jolt-hold-enter!
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx+ (virtual-register 7) #x10000000000)))))
+(define-syntax jolt-hold-exit!
+  (syntax-rules () ((_) (set-virtual-register! 7 (fx- (virtual-register 7) #x10000000000)))))
 (define-syntax jolt-locks-here
-  (syntax-rules () ((_) (fxlogand (virtual-register 7) 1048575))))
+  (syntax-rules () ((_) (fxlogand (virtual-register 7) #xFFFFF00000FFFFF))))
+;; Of a count read before: is a hold in it, and what is left of it without one.
+(define-syntax jolt-count-held?
+  (syntax-rules () ((_ lv) (fx>=? lv #x10000000000))))
+(define-syntax jolt-count-unheld
+  (syntax-rules () ((_ lv) (fxlogand lv #xFFFFFFFFFF))))
 
 ;; --- winds an interrupt cannot split -------------------------------------------
 ;; run-interruptible leaves its body by jumping out of a timer interrupt, and a
@@ -293,7 +304,7 @@
       (error who
         (string-append
          "a fiber cannot leave the CPU while its carrier holds a counted lock ("
-         (number->string (fx+ (jolt-locks-here) (fxsrl n 20)))
+         (number->string (fx+ (fxlogand n #xFFFFF) (fxlogand (fxsrl n 20) #xFFFFF) (fxsrl n 40)))
          " held). Commit under the lock and switch outside it — jolt-lock-wait,"
          " host/chez/locks.ss. A foreign callback's body counts as one (java/ffi.ss"
          " jolt-ffi-callable-body), so a callback that C calls on a fiber cannot park.")))))
@@ -617,9 +628,18 @@
   (sealed #t))
 (define (jolt-make-cv) (make-jolt-cv (make-condition) '() 0))
 
-;; Called by the fiber about to park, inside decide, with mu held.
+;; Called by the fiber about to park, inside decide, with mu held; and for one whose
+;; wait ended without a wake, which cv would otherwise keep reachable until the next.
 (define (jolt-cv-register! cv f)
   (jolt-cv-fibers-set! cv (cons f (jolt-cv-fibers cv))))
+(define (jolt-cv-unregister! cv f)
+  (jolt-cv-fibers-set! cv (remq f (jolt-cv-fibers cv))))
+;; (jolt-cv-wake-fiber! cv f) — resume F if it still waits on cv, with mu held: for a
+;; deadline that is F's own, and no news to the others.
+(define (jolt-cv-wake-fiber! cv f)
+  (when (memq f (jolt-cv-fibers cv))
+    (jolt-cv-unregister! cv f)
+    (sa-fiber-resume f)))
 
 ;; (jolt-cv-wake! cv) — call with mu HELD, after changing the state decide reads.
 ;; The replacement for a bare condition-broadcast on any condition a fiber can wait
@@ -646,7 +666,7 @@
       (jolt-cv-fibers-set! cv '())
       (for-each sa-fiber-resume fs))))
 
-;; (jolt-cv-signal-one! cv) — wake exactly ONE thread waiting on cv, with mu held.
+;; (jolt-cv-signal-one! cv) — wake exactly ONE waiter of cv, with mu held.
 ;;
 ;; The narrow counterpart of jolt-cv-wake!, for a condition that carries a QUEUE of
 ;; interchangeable items to a crowd of interchangeable waiters: one item arrives,
@@ -654,20 +674,17 @@
 ;; that (java/concurrency.ss), plus the object monitor's entry condition
 ;; (monitor-claim-slow! there makes each new owner signal the next).
 ;;
-;; The two preconditions, both of which that condition meets and neither of which
-;; the caller can be trusted to remember, so they are stated where the call is:
-;;
-;;   NO FIBER MAY WAIT ON cv. There is no fiber half here — a parked fiber is on
-;;   the fiber list, which this does not read, so signalling would leave it parked. The executor's
-;;   workers are threads, and jolt-condition-wait REFUSES on a fiber, so the pool
-;;   cannot acquire a fiber waiter by accident; the pool's other waiters (its
-;;   awaitTermination, which a fiber can reach) wait on a second condition of their
-;;   own and are woken with jolt-cv-wake!.
+;; The precondition, which both conditions meet and no caller can be trusted to
+;; remember, so it is stated where the call is:
 ;;
 ;;   EVERY WAITER MUST WANT THE SAME THING. Broadcast is the default for the reason
 ;;   given above — when the state is true for only one waiter, the waker cannot pick
 ;;   which — and a signal here is right only because they are all waiting for "a
 ;;   task, any task", so the one that wakes can always use what arrived.
+;;
+;; A parked fiber is as good a taker as a blocked thread (a pool's workers are fibers
+;; when its ThreadFactory makes virtual threads), and is resumed when there is one:
+;; the one that parked last, which the list gives without a walk.
 ;;
 ;; What it buys, measured on the pool it was written for: an enqueue used to
 ;; broadcast, so a pool with 130 idle workers woke all 130 for one task, 129 of
@@ -676,7 +693,9 @@
 ;; needs for the same work from 134 threads to 7. Reference JVM Clojure dispatches
 ;; the same task in 5.2us.
 (define (jolt-cv-signal-one! cv)
-  (unless (fx=? 0 (jolt-cv-threads cv)) (condition-signal (jolt-cv-cond cv))))
+  (let ((fs (jolt-cv-fibers cv)))
+    (cond ((pair? fs) (jolt-cv-fibers-set! cv (cdr fs)) (sa-fiber-resume (car fs)))
+          ((fx>? (jolt-cv-threads cv) 0) (condition-signal (jolt-cv-cond cv))))))
 
 ;; A mono-millis deadline -> the time left until it, as the time-duration Chez's
 ;; condition-wait takes for a relative timeout. Relative and not an absolute
@@ -793,7 +812,7 @@
         ;; next wake.
         (let ((f (jolt-current-fiber)))
           (jolt-with-mutex mu
-            (jolt-cv-fibers-set! cv (remq f (jolt-cv-fibers cv)))
+            (jolt-cv-unregister! cv f)
             (when entry (jolt-interrupt-wait-remove! ibox entry))))
         (set! entry #f))
        (()

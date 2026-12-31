@@ -367,9 +367,6 @@
     ;; post-prelude's read-line wrapper routes a host reader in *in* to its own
     ;; readLine and closes over the overlay version for the reify reader
     "clojure.core/read-line"
-    ;; the LispReader$StringReader shim (host-static-methods.ss) pulls the literal
-    ;; off the reader it is handed, a line at a time, through the IReader method
-    "clojure.core/-read-line"
      ;; post-prelude taxonomy wrappers close over the overlay versions
      "clojure.core/ifn?" "clojure.core/seqable?"
      ;; post-prelude's coll? (deftype and reify collections) closes over the
@@ -388,6 +385,9 @@
     "clojure.core/__print1"
     ;; load-reader (compile-eval.ss) drains its reader through slurp
     "clojure.core/slurp"
+    ;; *in* reads standard input through these (reader.ss), which the host defines
+    "clojure.core/__stdin-read-line" "clojure.core/__stdin-read-chunk"
+    "clojure.core/__stdin-ready?"
     ;; the multimethod dispatch cache resolves the hierarchy value per call
     ;; (mm-current-hierarchy, multimethods.ss); mm-prefers? walks parents
     "clojure.core/global-hierarchy" "clojure.core/parents"
@@ -437,7 +437,9 @@
      "clojure.core.async.impl.protocols/blockable?"
      "clojure.core.async.impl.protocols/__claim-handler"
      "clojure.core.async.impl.protocols/__claim-handler-pair"
-     "clojure.core.async.impl.protocols/__same-handler-lock?")
+     "clojure.core.async.impl.protocols/__same-handler-lock?"
+     ;; chan asks a buffer of the program's whether it is one
+     "clojure.core.async.impl.protocols/UnblockingBuffer")
     ;; nio-file.ss: FileTime/from of an Instant
     ("jolt.time.instant" "jolt.time.instant/inst?" "jolt.time.instant/inst-nanos")
     ;; clojure.edn/read over a host reader (post-prelude.ss, io.ss)
@@ -705,39 +707,20 @@
                 (loop (cons r acc) (cdr forms))))))))))
 
 ;; A reader fn reached ONLY via runtime (read-string "#my/tag ..") resolves through
-;; *data-readers* var-deref — invisible to the IR graph. The baked *data-readers* map
-;; is the source of truth: it carries every reader-fn symbol whether registered via a
-;; data_readers.{clj,cljc} file OR programmatically (alter-var-root), so every symbol
-;; in the live map is a root. The source scan below additionally roots a reader whose
-;; ns failed to load (its symbol still in data_readers.clj, unresolved at bake time).
-(define (dce-reader-sym-roots tbl roots)
-  (if (not (pmap? tbl)) roots
-      (pmap-fold tbl
-        (lambda (k v a)
-          (if (symbol-t? v)
-              (let ((ns-part (symbol-t-ns v)) (nm-part (symbol-t-name v)))
-                (if (and ns-part (not (jolt-nil? ns-part)) nm-part)
-                    (cons (string-append ns-part "/" nm-part) a)
-                    a))
-              a))
-        roots)))
-
+;; *data-readers* — invisible to the IR graph. The table the binary bakes
+;; (build.ss bld-emit-data-readers) is the source of truth: it has the var of every
+;; reader, whether registered via a data_readers.{clj,cljc} file OR programmatically
+;; (alter-var-root), so every var in it is a root.
 (define (dce-data-reader-roots)
-  (let ((roots (dce-reader-sym-roots (var-deref "clojure.core" "*data-readers*") '())))
-    (for-each
-      (lambda (root)
-        (let ((paths (map (lambda (e) (string-append root "/data_readers" e))
-                          ldr-source-exts)))
-          (for-each (lambda (path)
-            (when (file-exists? path)
-              (let ((src (read-file-string path)))
-                (guard (e (#t #f))
-                  (let-values (((m j) (rdr-read-form src 0 (string-length src))))
-                    (when (pmap? m)
-                      (set! roots (dce-reader-sym-roots m roots))))))))
-            paths)))
-      (get-source-roots))
-    roots))
+  (let ((table (data-readers-root)))
+    (if (pmap? table)
+        (pmap-fold table
+          (lambda (tag reader roots)
+            (if (var-cell? reader)
+                (cons (string-append (var-cell-ns reader) "/" (var-cell-name reader)) roots)
+                roots))
+          '())
+        '())))
 
 ;; --- the shake: graph -> reachable -> bail check -> partition ----------------
 ;; edges: fqn -> refs (prunable defs only). roots: -main + the runtime-core roots +

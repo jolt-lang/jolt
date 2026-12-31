@@ -59,9 +59,10 @@
 (def-dynvar! "clojure.core" "*read-eval*" #t)
 ;; *print-dup* — gates print-dup (a multimethod that exists); default false.
 (def-dynvar! "clojure.core" "*print-dup*" #f)
-;; *print-namespace-maps* — jolt never prints the #:ns{…} map shorthand, so the
-;; var reads true (matches JVM 1.12.5, verified); settable for code that toggles it.
-(def-dynvar! "clojure.core" "*print-namespace-maps*" #t)
+;; *print-namespace-maps* — whether a map whose keys share a namespace prints as
+;; #:ns{…}. False here and turned on by every entry (dyn-binding.ss entry-var-pairs), so
+;; a thread that conveys no bindings prints the long form, as on the JVM.
+(def-dynvar! "clojure.core" "*print-namespace-maps*" #f)
 ;; *flush-on-newline* — jolt flushes line output; default true.
 (def-dynvar! "clojure.core" "*flush-on-newline*" #t)
 ;; *compile-files* — true for the extent of a compile, like the JVM. The loader

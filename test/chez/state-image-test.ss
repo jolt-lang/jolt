@@ -116,6 +116,13 @@
 (ok "a restored enum constant is the live one"
     (equal? (ev (string-append "(let [[u o] (jolt.host/image-read \"" tmp "\")] (pr-str [(identical? u java.util.concurrent.TimeUnit/DAYS) (identical? o java.nio.file.StandardOpenOption/SYNC) (str u)]))"))
             "[true true \"DAYS\"]"))
+;; so does a class, the host's or a program's own type, and an instance is still of it
+(cleanup!)
+(ev "(defrecord ImgCls [a]) (deftype ImgClsT [a])")
+(ev (string-append "(jolt.host/image-write! \"" tmp "\" {:s String :r ImgCls :t [ImgClsT] :by {ImgCls 1 String 2} :i (->ImgCls 1)})"))
+(ok "a restored class is the live one"
+    (equal? (ev (string-append "(let [m (jolt.host/image-read \"" tmp "\")] (pr-str [(identical? String (:s m)) (identical? ImgCls (:r m)) (identical? ImgClsT (first (:t m))) (identical? ImgCls (class (:i m))) (map (:by m) [ImgCls String]) (.get (java.util.HashMap. (:by m)) ImgCls)]))"))
+            "[true true true true (1 2) 1]"))
 
 (define (str-has? s sub)
   (let ((n (string-length s)) (m (string-length sub)))
@@ -195,6 +202,12 @@
      "(let [h (atom nil) d (delay [h @h])] (reset! h d) {:h h :d d})"
      "(let [{:keys [h d]} $rt was (realized? d) [h2 d2] @d] [was (realized? @h) (identical? d @h) (identical? h h2) (identical? d d2)])"
      "[false true true true true]")
+;; A body run once keeps its captures in a box, which nothing but the box itself
+;; describes where the literal has no maker: outside any def, and over a letfn's fn.
+(rtu "lazy seq made outside a def" "(let [h (atom 5)] (lazy-seq [h @h]))"
+     "(let [[h v] $rt] [(realized? $rt) @h v])"              "[true 5 5]")
+(rtu "lazy seq over a letfn's fn" "(letfn [(g [x] (if x x (g 1)))] [(lazy-seq [(g nil)]) (delay (g 2))])"
+     "(let [[s d] $rt] [(realized? s) (first s) @d])"        "[false 1 2]")
 
 (cleanup!)
 (ev (string-append "(let [d (delay 42)] (locking d (jolt.host/image-write! \"" tmp "\" d)))"))

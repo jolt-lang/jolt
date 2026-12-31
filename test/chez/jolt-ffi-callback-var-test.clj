@@ -63,15 +63,23 @@
                       "only option is :collect-safe"))
 
 ;; a callback refused by its arena leaves nothing registered
-(let [arena (ffi/confined-arena)
-      release ffi/free-callable
-      released (atom 0)]
-  ((:close arena))
-  (check "a closed arena refuses a callback and releases its pointer"
-         (with-redefs [ffi/free-callable (fn [p] (swap! released inc) (release p))]
-           (and (str/includes? (str (try (ffi/callback arena sq [:int] :int) (catch Throwable e (ex-message e))))
-                               "the arena is closed")
-                (= 1 @released)))))
+(defn refused [arena f]                 ; what (f arena) raises, and the pointers released
+  (let [release ffi/free-callable
+        released (atom 0)]
+    (with-redefs [ffi/free-callable (fn [p] (swap! released inc) (release p))]
+      [(try (f arena) (catch Throwable e (ex-message e))) @released])))
+(check "a closed arena refuses a callback before it makes one"
+       (= ["jolt.ffi/callback: the arena is closed" 0]
+          (refused (doto (ffi/confined-arena) ffi/close-arena)
+                   #(ffi/callback % sq [:int] :int))))
+(check "an arena that closes while a callback is made releases its pointer"
+       (= ["jolt.ffi: the arena closed while this allocation was in flight" 1]
+          (refused (ffi/confined-arena)
+                   (fn [arena]
+                     (ffi/__arena-callback arena
+                       (fn [] (let [p (ffi/foreign-callable sq [:int] :int)]
+                                (ffi/close-arena arena)
+                                p)))))))
 
 (when (seq @failures)
   (binding [*out* *err*]

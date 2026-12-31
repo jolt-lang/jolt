@@ -114,6 +114,9 @@
             (op (seq-first (jolt-seq form))))
         (cond
           ((hc-macro? ctx op) (hc-expand-1-raw ctx form env))
+          ;; a caller with an ENV has locals, which may be what the name is
+          ((and (eq? env nr-no-env) (hc-class-head-refusal ctx op))
+           => (lambda (why) (throw-jvm 'RuntimeException why)))
           (else (nr-desugar-interop ctx form op))))
       form))
 

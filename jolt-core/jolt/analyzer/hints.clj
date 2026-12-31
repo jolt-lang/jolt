@@ -14,7 +14,7 @@
                                field-read-prim field-read? final-field? deftype-var-class]]
             [jolt.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
             [jolt.analyzer.interop :refer [array-class-dims array-class-name]]
-            [jolt.ir :refer [invoke const coerce-node]]))
+            [jolt.ir :refer [invoke const coerce-node host-static]]))
 
 ;; --- the JVM's primitive boolean loop locals --------------------------------
 ;; The reference compiler gives a loop local the JVM type of its init, and a local
@@ -331,6 +331,8 @@
 ;; immutable field's read is bound to a local carrying the hint instead.
 (defn- mutable-slot-read? [f]
   (and (= :var (:op f)) (= "__deftype-mutable-slot" (:name f)) (= "clojure.core" (:ns f))))
+;; The member name a constructor's signatures are filed under.
+(def ^:private ctor-member "<init>")
 ;; Argument types as classes, nil for one jolt cannot say
 (defn- known-classes [types] (mapv #(when (string? %) %) types))
 ;; A static call resolves as an instance call does (host-call-resolution): the
@@ -346,7 +348,8 @@
         ps (when cls (method-param-classes cls (:member f) (known-classes ts) true))]
     (when (true? ps)
       (analysis-error-iae :analyze/ambiguous-method
-                          (str "More than one matching method found: " (:member f))
+                          (str "More than one matching method found: "
+                               (if (= ctor-member (:member f)) cls (:member f)))
                           (refusal-symbol head)))
     (if (some? ps)
       (let [entry (method-overload-entry cls (:member f) ts)]
@@ -359,6 +362,16 @@
             entry (when rcs (method-overload-entry cls (:member f) rcs))]
         (cond-> (invoke (if (string? entry) (assoc f :entry entry) f) args)
           (mutable-slot-read? f) (as-> n (stamp-prim-ret ctx n env)))))))
+;; (Class. args*) as the call of the one constructor its arguments' classes pick,
+;; when the runtime has a member for that one (records-interop.ss
+;; register-ctor-sig!): a shim's constructor tells its overloads apart by the
+;; value it gets, which says nothing of a nil under a hint or a SortedMap passed
+;; as a Map. nil for any other constructor call.
+(defn ctor-invoke [ctx class args env]
+  (let [cls (tag-class ctx class)]
+    (when (and cls (method-sig-registered? cls ctor-member true (count args)))
+      (let [call (static-invoke ctx (host-static cls ctor-member) args env "new")]
+        (when (:entry (:fn call)) call)))))
 ;; The class of a constant: a constant collection is the JVM's ConstantExpr,
 ;; typed by its concrete class.
 (defn- const-jclass [v]
@@ -1136,11 +1149,24 @@
                                  (cond t (tag-jtype ctx t)
                                        (get m :jolt/unknown-type) :unknown))))))
 
-(defn- rest-param-name [r]
-  (when-not (form-sym? r)
+;; A param's name; a macro's (fn [x] ...) under a syntax-quote has a qualified one.
+(defn- param-name [p]
+  (when-not (form-sym? p)
+    (analysis-error :analyze/invalid-fn-parameters "fn params must be Symbols"))
+  (when (form-sym-ns p)
     (analysis-error :analyze/invalid-fn-parameters
-                    "Bad rest parameter, expected symbol"))
-  (form-sym-name r))
+                    (str "Can't use qualified name as parameter: " (form-sym-ns p) "/" (form-sym-name p))))
+  (form-sym-name p))
+
+;; The name after the & at I, which ends the list.
+(defn- rest-param-name [pvec i]
+  (let [[r extra] (mapv param-name (subvec pvec (inc i)))]
+    (cond
+      (or (nil? r) (= "&" r) (= "&" extra))
+      (analysis-error :analyze/invalid-fn-parameters "Invalid parameter list")
+      extra
+      (analysis-error :analyze/invalid-fn-parameters "Unexpected parameter")
+      :else r)))
 
 (defn parse-params [ctx pvec]
   ;; :hints is a vector of [name hint] pairs (vector, not a map, so the caller
@@ -1153,11 +1179,8 @@
                   :ahints [] :dhints [] :jclasses [] :jlocals []}]
     (if (< i (count pvec))
       (let [p (nth pvec i)]
-        (when-not (form-sym? p)
-          (analysis-error :analyze/invalid-fn-parameters
-                          "Bad parameter, expected symbol"))
-        (if (= "&" (form-sym-name p))
-          (recur (+ i 2) (assoc acc :rest (rest-param-name (nth pvec (inc i)))))
+        (if (= "&" (param-name p))
+          (assoc acc :rest (rest-param-name pvec i))
           (recur (inc i) (add-param ctx acc p))))
       acc)))
 

@@ -193,8 +193,8 @@
                (vector-set! st 5 (cons piece (vector-ref st 5))))
            (vector-set! st 1 nn)
            (sb-wrote! st)))))))
-;; A piece is a string, a character, or a surrogate unit (values.ss jsurr)
-;; that can pair with the next unit.
+;; A piece is a string, a character, a surrogate unit (values.ss jsurr) that can pair
+;; with the next unit, or a torn-text with such a unit at its start or end.
 (define-syntax %sb-append!
   (syntax-rules ()
     ((_ st* piece*)
@@ -211,6 +211,10 @@
 (define (%sb-append-unit! st u)
   (let ((h (vector-ref st 8)) (n (vector-ref st 1)))
     (cond
+      ((torn-text? u)
+       (when (torn-text-lead u) (%sb-append-unit! st (jolt-surrogate (torn-text-lead u))))
+       (let ((text (torn-text-text u))) (%sb-push! st text (string-length text)))
+       (when (torn-text-trail u) (%sb-append-unit! st (jolt-surrogate (torn-text-trail u)))))
       ((jsurr-high? u)
        (%sb-push! st jolt-replacement-char 1)
        (vector-set! st 8 (cons n (jsurr-unit u))))
@@ -296,7 +300,7 @@
 ;; the ones csq-range cannot serve: their 3-arg form is (offset, len) over the
 ;; ARRAY, where the CharSequence one is (start, end) over the rendering. WHO is
 ;; the char[] form's exception class, the one that differs between the two.
-;; char-array->string / char-array-chunk are natives-array.ss's (the char[]
+;; char-array-piece / char-array-chunk are natives-array.ss's (the char[]
 ;; backing lives there); the predicate is here because every target answers it —
 ;; one with no arrays answers #f from its jolt-array? and never enters the other
 ;; two.
@@ -306,17 +310,23 @@
   ;; a string is nearly every argument and a char the next most common, and
   ;; render-piece would reach its own arms for them only after failed tests.
   (cond ((or (string? x) (char? x) (jsurr? x)) x)
-        ((char-array-arg? x) (char-array->string x))
+        ((char-array-arg? x) (char-array-piece x 0 (ja-len x)))
         (else (render-piece x))))
+;; …and what .insert does: the units next to it are not joined to it.
+(define (sb-insert-text p)
+  (cond ((string? p) p)
+        ((char? p) (string p))
+        ((jsurr? p) jolt-replacement-string)
+        (else (string-append (if (torn-text-lead p) jolt-replacement-string "")
+                             (torn-text-text p)
+                             (if (torn-text-trail p) jolt-replacement-string "")))))
 ;; The two overloads a char[] fits, for a call the compiler has resolved to one of
 ;; them: append(Object) puts the array's toString there, and append(char[]) its
 ;; characters, refusing a nil.
 (define (sb-object-piece x)
   (if (or (string? x) (char? x) (jsurr? x)) x (render-piece x)))
 (define (sb-chars-piece x)
-  (cond ((char-array-arg? x) (char-array->string x))
-        ((jolt-nil? x) (throw-null-array "str"))
-        (else (sb-piece x))))
+  (if (jolt-nil? x) (throw-null-array "str") (sb-piece x)))
 (define (sb-chars-range x offset len who)
   (if (jolt-nil? x) (throw-null-array "str") (sb-piece-range x offset len who)))
 (define (sb-piece-range x a b who)
@@ -327,10 +337,12 @@
 ;; Ranged append owns its piece. When it is the whole builder, toString can
 ;; hand out that copy without allocating and copying the same range again.
 (define (%sb-append-range! st piece)
-  (let ((empty? (fx=? (vector-ref st 1) 0)))
-    (%sb-push! st piece (string-length piece))
-    (when (and empty? (fx>? (vector-ref st 1) 0))
-      (vector-set! st 3 piece))))
+  (if (string? piece)
+      (let ((empty? (fx=? (vector-ref st 1) 0)))
+        (%sb-push! st piece (string-length piece))
+        (when (and empty? (fx>? (vector-ref st 1) 0))
+          (vector-set! st 3 piece)))
+      (%sb-append-unit! st piece)))
 
 ;; The JDK's checks, with its messages: an index is checkIndex's, a span is
 ;; checkRangeSIOOBE's (jvm-range-check above), and an insert offset reports the
@@ -396,8 +408,7 @@
     ((_ guard self* offset* piece)
      (let ((self self*) (o (jnum->exact offset*)))
        (guard (st self) (sb-check-offset o (vector-ref st 1)))
-       (let* ((p piece)
-              (p (cond ((char? p) (string p)) ((jsurr? p) jolt-replacement-string) (else p))))
+       (let ((p (sb-insert-text piece)))
          (guard (st self)
            (sb-check-offset o (vector-ref st 1))
            (%sb-splice! st o o p)))

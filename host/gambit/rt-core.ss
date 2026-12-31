@@ -117,8 +117,7 @@
 (define (jolt->fl x)
   (cond ((flonum? x) x)
         ((number? x) (exact->inexact x))
-        ((jfloat? x) (jfloat-fl x))
-        (else (jolt-double-slow x))))
+        (else (jolt-double x))))
 ;; jolt `not`: only nil and false are falsey.
 ;; Mirrors rt.ss's spliced jolt-not (see values.ss jolt-nil? for why these are
 ;; macros); rt-core.ss is the Gambit port of rt.ss's kernel, so the shape has to
@@ -666,10 +665,28 @@
   (let ((k (string-append ns "/" name)))
     (or (var-table-live-or-miss! ns k)
         (jolt-with-mutex var-table-mu
+          (or (hashtable-ref var-table k #f) (var-table-add! ns name k))))))
+(define (var-table-add! ns name k)       ; caller holds var-table-mu
+  (let ((c (or (hashtable-ref documented-cells k #f) (make-unbound-cell ns name))))
+    (hashtable-delete! documented-cells k)
+    (hashtable-set! var-table k c)
+    (ns-cells-add! c)
+    c))
+(define (make-unbound-cell ns name)
+  (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f))
+;; The var clojure.core's docs name (9N-docs.clj). They load before the files that define
+;; eval, load and a few others, and name some that a host or a binary with no compiler
+;; never has, so one that is not there yet waits outside var-table until something refers
+;; to it or defines it. Neither touches the metadata it finds.
+(define documented-cells (make-hashtable string-hash string=?))
+(define (documented-var ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (var-table-live-or-miss! ns k)
+        (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
-              (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
-                (hashtable-set! var-table k c)
-                (ns-cells-add! c)
+              (hashtable-ref documented-cells k #f)
+              (let ((c (make-unbound-cell ns name)))
+                (hashtable-set! documented-cells k c)
                 c))))))
 ;; non-creating lookup (resolve / find-var / ns-unmap): #f when absent, so a
 ;; probe never interns an empty cell.
@@ -731,8 +748,9 @@
 (define var-linked-tbl (make-eq-hashtable))
 (define var-linked-mu (make-mutex))      ; ns.ss's remove-ns sweep takes it
 (define (var-linked-row c)
-  (or (hashtable-ref var-linked-tbl c #f)
-      (and jolt-mt? (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f)))))
+  (if jolt-mt?
+      (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f))
+      (hashtable-ref var-linked-tbl c #f)))
 ;; the root-write hook host-contract.ss installs (chez rt.ss var-root-write-hook)
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
@@ -908,13 +926,9 @@
         ;; miss it in an AOT build. The existing root is left intact.
         (begin (var-cell-defined?-set! c #t) c)
         (jolt-with-mutex var-table-mu
-          (let ((c (hashtable-ref var-table k #f)))
-            (if c
-                (begin (var-cell-defined?-set! c #t) c)
-                (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #t #f #f #f #f)))  ; declared => interned/resolvable
-                  (hashtable-set! var-table k c)
-                  (ns-cells-add! c)
-                  c)))))))
+          (let ((c (or (hashtable-ref var-table k #f) (var-table-add! ns name k))))
+            (var-cell-defined?-set! c #t)   ; declared => interned/resolvable
+            c)))))
 
 ;; regex: defines regex-t + the re-* fns (def-var!'d into
 ;; clojure.core), so it loads after def-var! and before the printer below (which
@@ -984,15 +998,30 @@
 ;; limited-string walkers never truncate.
 (define plevel-cell #f)
 (define plength-cell #f)
-;; Neither limits a print under *print-dup*, which has to read back whole.
+;; Each answers a count, a fixnum from 0, or #f for no limit. Neither limits a print
+;; under *print-dup*, which has to read back whole.
 (define (jolt-print-level)
   (unless plevel-cell (set! plevel-cell (jolt-var "clojure.core" "*print-level*")))
   (let ((v (jolt-var-get plevel-cell)))
-    (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
+    (and (not (jolt-nil? v)) (jolt-print-limit v (lambda (n) #t) 0))))
 (define (jolt-print-length)
   (unless plength-cell (set! plength-cell (jolt-var "clojure.core" "*print-length*")))
   (let ((v (jolt-var-get plength-cell)))
-    (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
+    (and (not (jolt-nil? v)) (jolt-print-limit v (lambda (n) (jolt-num-equiv2 n v)) #f))))
+;; The count that V, a number of any kind, comes to. core_print counts a length down and
+;; stops at zero itself, which a negative one, and one with a fraction, pass by; a level it
+;; counts down until it is below zero, so there the whole part counts. (COUNTS? n) says
+;; whether V's whole part N will do, and BELOW is what a negative number is.
+(define (jolt-print-limit v counts? below)
+  (cond
+    ((or (eq? v #f) (eq? (virtual-register jolt-vreg-print-dup) #t)) #f)
+    ((fixnum? v) (if (fx>=? v 0) v below))
+    ((and (flonum? v) (not (finite? v))) (and (fl<? v 0.0) below))
+    (else
+     (let ((n (jolt-bigint (jolt-inc v))))   ; inc refuses what is no number
+       (cond ((not (counts? (- n 1))) #f)
+             ((< n 1) below)
+             (else (and (fixnum? n) (fx- n 1))))))))
 (define jolt-print-depth (sa-make-fresh-parameter 0))
 ;; A collection at depth >= *print-level* renders as "#". The top-level collection
 ;; is depth 0, so *print-level* 0 collapses any collection, 1 keeps the outermost.
@@ -1345,9 +1374,9 @@
 ;; ZonedDateTime/OffsetDateTime, localized formatting, java.util.Locale) is the
 ;; jolt-lang/time library — one implementation of each, not carried in core.
 
-;; Chez-side data reader: read-string / __parse-next /
-;; __read-tagged. Loads after inst-time.ss — __read-tagged reuses its #uuid/#inst
-;; constructors, and the reader needs the full value/collection layer above.
+;; Chez-side data reader: read-string, and the reader *in* is over. Loads after
+;; inst-time.ss, whose #uuid/#inst constructors it uses; it needs the full
+;; value/collection layer above.
 
 ;; clojure.math: native flonum-math shims def-var!'d into the
 ;; clojure.math ns. Self-contained (only def-var! + Chez math), order-independent.
@@ -1464,6 +1493,7 @@
     ((string=? method "isEmpty") (fx=? (string-length s) 0))
     ((string=? method "contains") (fx>=? (str-index-of s (str-needle (arg 0)) 0) 0))
     ((string=? method "concat") (string-append s (jolt-need-str (arg 0))))
+    ((string=? method "repeat") (jolt-str-repeat s (arg 0)))   ; converters.ss, shared
     ((string=? method "equals") (let ((o (arg 0))) (and (string? o) (string=? s o))))
     ;; the JDK signature table's String methods (records-interop.ss): compareTo
     ;; refuses another class with Class.cast's wording, as natives-str.ss does
@@ -1687,9 +1717,10 @@
     (throw-jvm 'NullPointerException "Cannot enter synchronized block because the value is null"))
   (jolt-with-mutex %monitor-mu
     (or (hashtable-ref %monitor-tbl obj #f)
-        (let ((m (make-mutex)))
+        (let ((m (make-lazy-monitor)))
           (hashtable-set! %monitor-tbl obj m)
           m))))
+(define (make-lazy-monitor) (make-mutex))
 (define (jolt-call-with-monitor m thunk) (jwm-call m thunk))
 (define (jolt-with-monitor obj thunk) (jolt-call-with-monitor (object-monitor obj) thunk))
 (def-var! "jolt.host" "with-monitor" jolt-with-monitor)

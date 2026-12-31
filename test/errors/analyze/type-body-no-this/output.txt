@@ -1,0 +1,8 @@
+error[analyze/invalid-type-body]: Must supply at least one argument for 'this' in: area
+  --> ./test/errors/analyze/type-body-no-this/input.clj:7:3
+   |
+ 5 | 
+ 6 | (def unit
+ 7 |   (reify Shape
+   |   ^
+exit: 1

@@ -386,9 +386,22 @@
         (else (let ((n (jnum->exact c)))
                 (if (and (fixnum? n) (fx>=? n #xD800) (fx<=? n #xDFFF)) n (integer->char n))))))
 (define (char-array->string x) (char-array-region x 0 (ja-len x)))
+;; The region for a builder or a stream, which joins a half of a pair at either end to
+;; what it is given before or after: a string, or a torn-text (values.ss).
+(define (char-array-piece x off cnt)
+  (if (or (string? (jolt-array-vec x)) (fx=? cnt 0))
+      (char-array-region x off cnt)
+      (let* ((unit (lambda (i) (let ((u (char-elem->unit (ja-ref x i)))) (and (fixnum? u) u))))
+             (first (unit off)) (last (unit (fx+ off (fx- cnt 1))))
+             (lead (and first (fx>=? first #xDC00) first))
+             (trail (and last (fx<? last #xDC00) last)))
+        (if (or lead trail)
+            (let ((from (if lead (fx+ off 1) off)) (to (fx- (fx+ off cnt) (if trail 1 0))))
+              (make-torn-text lead (char-array-region x from (fx- to from)) trail))
+            (char-array-region x off cnt)))))
 (define (char-array-chunk x off cnt who)
   (jvm-range-check who (ja-len x) off (+ off cnt))
-  (char-array-region x off cnt))
+  (char-array-piece x off cnt))
 ;; A fresh byte backing of N bytes, all FILL. From 64KB up it is one the collector
 ;; never copies (sa-make-large-bytevector): copied, a live 8MB byte array cost a
 ;; full collection ~1ms instead of ~100us, depending only on where its segments
@@ -791,6 +804,7 @@
     ((byte) (if (and (fixnum? v) (fx<=? -128 v 127)) v (na-byte-of v)))
     ((double) (if (flonum? v) v (na-double-of kind v)))
     ((float) (cond ((flonum? v) (flsingle v))
+                   ((fixnum? v) (exact->single v))
                    ((na-number? v) (jolt-unchecked-float->flonum v))
                    (else (na-elem-refuse kind v))))
     ((boolean) (if (boolean? v) v (na-elem-refuse kind v)))
@@ -1639,26 +1653,6 @@
   ;; (host-class.ss ref-kind-probes)
   (lambda () (list (make-jolt-array (make-bytevector 1 0) 'byte) (make-jhost "object" (vector)))))
 
-;; clojure.java.io/reader over a char-array reads its chars (the JVM char[] branch).
-;; Only a CHAR array: this used to take every array, so a byte[] — a
-;; ByteArrayInputStream decoded as UTF-8 on the JVM — read as the text of its
-;; element values ((line-seq (io/reader (.getBytes "a\nb"))) was ("971098")).
-;; Every other array kind goes to jolt-io-reader, whose byte[] arm decodes it and
-;; which refuses the rest the way the JVM does.
-;; A char[] is characters already, so :encoding has nothing to decode -- but the
-;; options are still checked, as io/reader checks them for any source.
-(def-var! "clojure.java.io" "reader"
-  (lambda (x . opts)
-    (if (and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
-        (begin
-          (io-opts-check! opts)
-          ;; a BufferedReader over the chars on the JVM
-          (let ((r (host-new "StringReader"
-                             (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq x)))))))
-            (vector-set! (jhost-state r) 3 #t)
-            r))
-        (apply jolt-io-reader x opts))))
-
 ;; --- bind into clojure.core -------------------------------------------------
 (for-each (lambda (p) (def-var! "clojure.core" (car p) (cdr p)))
   (list
@@ -1769,28 +1763,37 @@
 ;; record raised NoSuchFieldException. One helper now answers for both, with the
 ;; class file's spelling: the field a-b is a_b.
 (define (reflect-key-name k) (class-munge-name (if (keyword? k) (keyword-t-name k) (jolt-str-piece k))))
+;; What the type declares of the field: a primitive hint is its type, any other field is an
+;; Object, and one with no mutability hint is public and final. A mutable one is
+;; package-private; which of them are volatile is not kept.
+(define (reflect-field-cls self) (vector-ref (jhost-state self) 1))
+(define (reflect-field-decl self) (chez-type-field (reflect-field-cls self) (reflect-key-name (reflect-field-name self))))
+(define (reflect-field-type self) (let ((d (reflect-field-decl self))) (or (and d (cadr d)) "java.lang.Object")))
+(define (reflect-field-public? self) (let ((d (reflect-field-decl self))) (or (not d) (cadddr d))))
+(define (reflect-field-modifiers self) (if (reflect-field-public? self) 17 0))
 (register-host-methods! "reflect-field"
   (list (cons "getName" (lambda (self) (reflect-key-name (reflect-field-name self))))
         (cons "setAccessible" (lambda (self v) jolt-nil))
         ;; the declaring class travels with the field so a caller can ask where it
         ;; came from, as clojure.reflect's field->map does
-        (cons "getDeclaringClass"
-              (lambda (self) (let ((c (vector-ref (jhost-state self) 1)))
-                               (if c (jolt-class-for c) jolt-nil))))
-        (cons "getType" (lambda (self) (jolt-class-for "java.lang.Object")))
-        (cons "getModifiers" (lambda (self) (->num 1)))
+        (cons "getDeclaringClass" (lambda (self) (jolt-class-for (reflect-field-cls self))))
+        (cons "getType" (lambda (self) (jolt-class-for (reflect-field-type self))))
+        (cons "getModifiers" (lambda (self) (->num (reflect-field-modifiers self))))
         ;; the slot itself: a deftype is no map, and get would ask a valAt it declares
         (cons "get" (lambda (self obj)
-                      (let* ((k (reflect-field-name self))
-                             (i (and (jrec? obj) (keyword? k) (jrec-field-index obj k))))
-                        (if i (jrec-field-ref obj i) (jolt-get obj k jolt-nil)))))
-        ;; the JVM's shape — "public java.lang.Object user.Foo.a". It used to be
-        ;; the bare field name, which said neither where the field lives nor that
-        ;; it is a field at all.
+                      (cond ((and (jrec? obj) (string=? (jrec-rtag obj) (reflect-field-cls self))
+                                  (jrec-field-index obj (reflect-field-name self)))
+                             => (lambda (i) (jrec-field-ref obj i)))
+                            ((jolt-nil? obj) (throw-jvm 'NullPointerException (jolt-null-invoke "Object.getClass()" "obj")))
+                            (else (throw-jvm 'IllegalArgumentException
+                                             (string-append "Can not get " (if (reflect-field-public? self) "final " "")
+                                                            (reflect-field-type self) " field " (reflect-field-cls self)
+                                                            "." (reflect-key-name (reflect-field-name self))
+                                                            " on " (jclass-jvm-name (jolt-class obj))))))))
+        ;; the JVM's shape, "public final java.lang.Object user.Foo.a"
         (cons "toString"
               (lambda (self)
-                (jreflect-member-str 1 "java.lang.Object"
-                                     (let ((c (vector-ref (jhost-state self) 1))) (or c "?"))
+                (jreflect-member-str (reflect-field-modifiers self) (reflect-field-type self) (reflect-field-cls self)
                                      (reflect-key-name (reflect-field-name self)) #f)))))
 (register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "reflect-field")))
                       (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
@@ -1890,23 +1893,20 @@
     (and h (let ((v (hashtable-ref h nm host-static-miss)))
              (and (not (eq? v host-static-miss)) (not (procedure? v)))))))
 
+;; The class CLS's fields, a program type's and the registered statics.
+(define (class-field-list cls)
+  (let ((desc (hashtable-ref chez-tag-desc cls #f)))
+    (append (if desc
+                (map (lambda (k) (make-jhost "reflect-field" (vector k cls)))
+                     (vector->list (jrdesc-fkeys desc)))
+                '())
+            (map (lambda (nm) (make-jhost "static-field" (vector cls nm (lookup-static-field cls nm))))
+                 (static-field-names-of cls))
+            (map (lambda (p) (class-static-field-obj cls (car p))) (class-static-members cls #f)))))
+(define (public-field? f) (or (not (string=? (jhost-tag f) "reflect-field")) (reflect-field-public? f)))
+(define (field-array fs) (make-jolt-array (list->vector fs) "java.lang.reflect.Field"))
 (register-host-methods! "class"
-  (list (cons "getDeclaredFields"
-              (lambda (self)
-                (let* ((cls (jclass-name self))
-                       (desc (hashtable-ref chez-tag-desc cls #f))
-                       (declared (if desc
-                                     (map (lambda (k) (make-jhost "reflect-field" (vector k cls)))
-                                          (vector->list (jrdesc-fkeys desc)))
-                                     '()))
-                       (registered (map (lambda (nm)
-                                          (make-jhost "static-field"
-                                                      (vector cls nm (lookup-static-field cls nm))))
-                                        (static-field-names-of cls)))
-                       (statics (map (lambda (p) (class-static-field-obj cls (car p)))
-                                     (class-static-members cls #f))))
-                  (make-jolt-array (list->vector (append declared registered statics))
-                                   "java.lang.reflect.Field"))))
+  (list (cons "getDeclaredFields" (lambda (self) (field-array (class-field-list (jclass-name self)))))
         (cons "getDeclaredField"
               (lambda (self name)
                 (cond ((lookup-static-field (jclass-name self) name)
@@ -1921,13 +1921,15 @@
                       ((class-static-field? (jclass-name self) name)
                        (class-static-field-obj (jclass-name self) name))
                       (else (throw-jvm 'NoSuchFieldException name)))))
-        ;; getFields / getField are the public-member spellings. jolt's member
-        ;; sets are already flat per type (there is no separate inherited set to
-        ;; add), so they answer the same as the declared pair.
+        ;; getFields / getField are the public-member spellings, so a mutable field is in
+        ;; neither. jolt's member sets are already flat per type (there is no separate
+        ;; inherited set to add).
         (cons "getFields"
-              (lambda (self) (record-method-dispatch self "getDeclaredFields" jolt-nil)))
+              (lambda (self) (field-array (filter public-field? (class-field-list (jclass-name self))))))
         (cons "getField"
-              (lambda (self name) (record-method-dispatch self "getDeclaredField" (list->cseq (list name)))))
+              (lambda (self name)
+                (let ((f (record-method-dispatch self "getDeclaredField" (list->cseq (list name)))))
+                  (if (public-field? f) f (throw-jvm 'NoSuchFieldException name)))))
         ;; --- methods ----------------------------------------------------------
         ;; Every method jolt's registries record for this class: the protocol
         ;; registry's (whichever protocol or interface declares it), the host shim
@@ -1973,13 +1975,13 @@
         ;; types jolt has for everything (Object). Only an unknown NAME raises.
         (and (pair? named) (car named))
         (throw-jvm 'NoSuchMethodException
-                   (string-append (jclass-name cls) "." name "(" (jreflect-param-str want) ")")))))
+                   (string-append (jclass-name cls) "." name "(" (jreflect-param-str (jreflect-object-params want)) ")")))))
 (define (class-find-ctor cls params)
   (let ((want (jreflect-arity params))
         (cs (seq->list (jolt-seq (class-constructors cls)))))
     (or (find (lambda (c) (= want (jnum->exact (vector-ref (jhost-state c) 1)))) cs)
         (throw-jvm 'NoSuchMethodException
-                   (string-append (jclass-name cls) ".<init>(" (jreflect-param-str want) ")")))))
+                   (string-append (jclass-name cls) ".<init>(" (jreflect-param-str (jreflect-object-params want)) ")")))))
 
 ;; java.lang.reflect.Method, enough of one to name it, say where it was declared,
 ;; and call it.
@@ -2011,6 +2013,12 @@
     (if (and (fx>? (vector-length st) 4) (not (eq? #f (vector-ref st 4))))
         (vector-ref st 4)
         (reflect-method-param-count (reflect-method-fn self) (reflect-method-static? self)))))
+;; public, plus static for a class-statics entry (the bit clojure.reflect renders as :static
+;; and every "is this a static method" filter reads) and abstract for an interface's.
+(define (reflect-method-modifiers self)
+  (cond ((reflect-method-static? self) 9) ((reflect-method-fn self) 1) (else 1025)))
+;; A method an interface declares: it has no code, and a call of it is one of its name.
+(define (make-abstract-method cls name argc) (make-jhost "reflect-method" (vector cls name #f #f argc)))
 (register-host-methods! "reflect-method"
   (list (cons "getName" (lambda (self) (reflect-method-name self)))
         (cons "getDeclaringClass" (lambda (self) (jolt-class-for (reflect-method-cls self))))
@@ -2026,9 +2034,7 @@
         ;; Object-returning method with no checked exceptions anyway.
         (cons "getReturnType" (lambda (self) (jolt-class-for "java.lang.Object")))
         (cons "getExceptionTypes" (lambda (self) (make-jolt-array (vector) "java.lang.Class")))
-        ;; public, plus static for a class-statics entry — the bit clojure.reflect
-        ;; renders as :static and every "is this a static method" filter reads.
-        (cons "getModifiers" (lambda (self) (->num (if (reflect-method-static? self) 9 1))))
+        (cons "getModifiers" (lambda (self) (->num (reflect-method-modifiers self))))
         ;; Method.invoke(obj, Object... args) — from Clojure the varargs arrive as
         ;; one array, so a lone trailing array IS the argument list and gets
         ;; splatted. A lone nil is the EMPTY argument list: sci.impl.reflector's
@@ -2037,20 +2043,20 @@
         ;; caller spelling out arguments passes them straight through.
         (cons "invoke"
               (lambda (self target . args)
-                (let ((as (reflect-varargs args)))
-                  (if (reflect-method-static? self)
-                      (apply (reflect-method-fn self) as)
-                      (apply (reflect-method-fn self) target as)))))
+                (let ((as (reflect-varargs args)) (f (reflect-method-fn self)))
+                  (cond ((not f) (record-method-dispatch target (reflect-method-name self) (list->cseq as)))
+                        ((reflect-method-static? self) (apply f as))
+                        (else (apply f target as))))))
         ;; AccessibleObject.canAccess: jolt's members carry no accessibility
         ;; state, and every method it reports is public, so a reflective caller
         ;; that asks (SCI's interpreter is one) is allowed through.
         (cons "canAccess" (lambda (self target) #t))
         (cons "toString"
               (lambda (self)
-                (jreflect-member-str (if (reflect-method-static? self) 9 1)
+                (jreflect-member-str (reflect-method-modifiers self)
                                      "java.lang.Object"
                                      (reflect-method-cls self) (reflect-method-name self)
-                                     (jreflect-param-str (reflect-method-arity self)))))))
+                                     (jreflect-param-str (jreflect-object-params (reflect-method-arity self))))))))
 (register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "reflect-method")))
                       (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
 ;; The type's registered methods as a Method[]. type-registry is
@@ -2087,6 +2093,9 @@
                     (add! nm n f #f)))
                 names fns))))
          protos impls)))
+    ;; the methods an interface of the program's declares, a definterface's or a protocol's
+    (for-each (lambda (m) (set! acc (cons (make-abstract-method nm (car m) (cdr m)) acc)))
+              (program-iface-methods nm))
     ;; the shim's instance methods, for a class a jhost tag models. Two tags can
     ;; name one class, so both are walked; a name registered under both surfaces
     ;; twice, as an interface method inherited twice does on the JVM. A tag's

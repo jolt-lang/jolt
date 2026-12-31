@@ -419,6 +419,7 @@
 (ns fastpath-ratio-test
   (:require [clojure.core.protocols :as p]
             [clojure.data.json :as json]
+            [clojure.edn :as edn]
             [clojure.string :as str]))
 
 (def ^:private samples 3)
@@ -629,6 +630,13 @@
 
 (defn- read-form-from-string []
   (first (read-string (slurp src-path))))
+
+(def ^:private small-forms (apply str (repeat 20000 "1\n")))
+(defn- read-small-from-stream []
+  (let [r (java.io.PushbackReader. (java.io.StringReader. small-forms))]
+    (dotimes [_ 20000] (edn/read r))))
+(defn- read-small-from-string []
+  (dotimes [_ 20000] (read-string "1")))
 
 (defn- drain-chunked []
   (with-open [r (java.io.InputStreamReader. (java.io.FileInputStream. data-path) "UTF-8")]
@@ -945,6 +953,10 @@
   ;; Reading a form off a stream must cost about what reading it off a string
   ;; costs. Was ~70x when the drain went per-character through method dispatch.
   (judge! "reader-vs-string" read-form-from-string read-form-from-stream 8.0)
+
+  ;; One small form after another: most of the cost is what stands around each read of a
+  ;; stream. 2.4 after, 4.6 before.
+  (judge! "small-reads" read-small-from-string read-small-from-stream 3.2)
 
   ;; The memory-bounded read must not be slower than reading the whole file.
   ;; Was 2.7x when the fill loop went through the checked generic array setter.

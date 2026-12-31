@@ -1,0 +1,8 @@
+error[analyze/invalid-def]: Can't refer to qualified var that doesn't exist
+  --> ./test/errors/analyze/def-in-another-namespace/input.clj:5:1
+   |
+ 3 | 
+ 4 | (def limit 10)
+ 5 | (def str/separator ",")
+   | ^^^^^^^^^^^^^^^^^^^^^^^
+exit: 1

@@ -107,15 +107,16 @@
                         (if (and (fx=? i 0) (fx=? j (fx- len 1)))
                             s
                             (substring s i (fx+ j 1))))))))))
-(define (str-triml s)
-  (let ((len (string-length (jolt-need-str s))))
+;; clojure.string's own fns take any CharSequence (regex.ss rx-charseq->string).
+(define (str-triml cs)
+  (let* ((s (rx-charseq->string cs)) (len (string-length s)))
     (let loop ((i 0))
       (cond ((fx=? i len) "")
             ((java-whitespace? (string-ref s i)) (loop (fx+ i 1)))
             ((fx=? i 0) s)
             (else (substring s i len))))))
-(define (str-trimr s)
-  (let ((len (string-length (jolt-need-str s))))
+(define (str-trimr cs)
+  (let* ((s (rx-charseq->string cs)) (len (string-length s)))
     (let loop ((j (fx- len 1)))
       (cond ((fx<? j 0) "")
             ((java-whitespace? (string-ref s j)) (loop (fx- j 1)))
@@ -128,8 +129,8 @@
 ;; a string that needed no trimming at all. Trimming short strings measured
 ;; ~15x babashka (183 ms vs 12 ms for 100k calls) almost entirely on those
 ;; copies, which is why the fix is the allocation and not the scan.
-(define (str-trim* s)
-  (let ((len (string-length (jolt-need-str s))))
+(define (str-trim* cs)
+  (let* ((s (rx-charseq->string cs)) (len (string-length s)))
     (let scan-l ((i 0))
       (cond ((fx=? i len) "")
             ((java-whitespace? (string-ref s i)) (scan-l (fx+ i 1)))
@@ -418,6 +419,31 @@
           (list (vector c-iconv-open c-iconv-conv c-iconv-close)
                 (vector c-libiconv-open c-libiconv-conv c-libiconv-close))))
 
+;; Where the JDK's table for a charset is not iconv's, for the characters text is likely
+;; to have: the charset's names, the first of them iconv's; the characters the JDK encodes
+;; otherwise, with their bytes; and the characters iconv decodes to where the JDK has the
+;; other. 5C and 7E are the yen sign and the overline in the Shift_JIS standard, which
+;; iconv keeps to; the JDK's is a superset of ASCII. The rest iconv has no code for.
+(define charset-jdk-codes
+  '((("shift_jis" "sjis" "shift-jis" "ms_kanji" "x-sjis" "csshiftjis")
+     ((#\\ #x5C) (#\~ #x7E))
+     ((#\xA5 . #\\) (#\x203E . #\~)))
+    (("windows-31j" "ms932" "windows-932" "cswindows31j")
+     ((#\xA5 #x5C) (#\x203E #x7E) (#\xA2 #x81 #x91) (#\xA3 #x81 #x92) (#\xAB #x81 #xE1) (#\xAC #x81 #xCA)
+      (#\xAF #x81 #x50) (#\xB5 #x83 #xCA) (#\xB7 #x81 #x45) (#\xB8 #x81 #x43) (#\xBB #x81 #xE2) (#\x3094 #x83 #x94))
+     ())
+    (("euc-jp" "euc_jp" "eucjp" "eucjis" "x-euc-jp" "x-eucjp" "cseucpkdfmtjapanese")
+     ((#\xA5 #x5C) (#\x203E #x7E) (#\xFF5E #x8F #xA2 #xB7))
+     ())
+    (("gb18030" "gb18030-2022")
+     ((#\x20AC #xA2 #xE3))
+     ())
+    (("macintosh" "macroman" "x-macroman")
+     ((#\x7F #x7F))
+     ((#\xFFFD . #\x7F)))))
+(define (charset-jdk-codes-of name)
+  (let ((n (ascii-string-down name)))
+    (or (find (lambda (e) (member n (car e))) charset-jdk-codes) (list (list name) '() '()))))
 ;; The first provider that can name FROM->TO, as (provider . descriptor), or #f
 ;; when none can. A provider whose open raises is skipped too, not fatal. The
 ;; descriptor is the caller's to close, with that provider's close.
@@ -427,7 +453,7 @@
     (and (pair? ps)
          (let ((p (car ps)))
            (guard (e (#t (loop (cdr ps))))
-             (let ((cd ((vector-ref p 0) to from)))
+             (let ((cd ((vector-ref p 0) (caar (charset-jdk-codes-of to)) (caar (charset-jdk-codes-of from)))))
                (if (or (= cd iconv-size-max) (= cd 0))
                    (loop (cdr ps))
                    (cons p cd))))))))
@@ -666,12 +692,18 @@
                (loop (fx+ i 1) d (fx+ i 1) d))))))))
 (define (make-iconv-decoder name)
   (iconv-drain!)
-  (let ((pcd (iconv-open-cd name "UTF-8")))
+  (let ((pcd (iconv-open-cd name "UTF-8")) (swaps (caddr (charset-jdk-codes-of name))))
     (and pcd
          (let ((st (vector (car pcd) (cdr pcd) (iso2022-family name) #f)))
            (jolt-with-mutex iconv-guardian-mu (iconv-guardian st))
-           (cons (lambda (bv lo hi eof?) (iconv-step st bv lo hi eof?))
+           (cons (lambda (bv lo hi eof?)
+                   (let-values (((str next) (iconv-step st bv lo hi eof?)))
+                     (values (if (null? swaps) str (string-swap-chars! str swaps)) next)))
                  (lambda () (iconv-state-close! st)))))))
+;; S, its characters that SWAPS, an alist, has an entry for replaced
+(define (string-swap-chars! s swaps)
+  (do ((i 0 (fx+ i 1))) ((fx=? i (string-length s)) s)
+    (let ((e (assv (string-ref s i) swaps))) (when e (string-set! s i (cdr e))))))
 (define (iconv-step st bv lo hi eof?)
   (let ((family (vector-ref st 2)))
     (if (not family)
@@ -1012,6 +1044,22 @@
                (and back (bytevector=? (car back) u))))
          (car r))))
 (define (charset-encode-iconv s name unmappable)
+  (let* ((own (cadr (charset-jdk-codes-of name)))
+         (n (string-length s))
+         (next-own (lambda (i) (let loop ((i i)) (if (or (fx=? i n) (assv (string-ref s i) own)) i (loop (fx+ i 1)))))))
+    (if (or (null? own) (fx=? (next-own 0) n))
+        (charset-encode-iconv-run s name unmappable)
+        (let-values (((out extract) (open-bytevector-output-port)))
+          (unless (iconv-known? name) (unsupported-encoding-throw name))
+          (let loop ((from 0))
+            (let ((i (next-own from)))
+              (when (fx<? from i)
+                (put-bytevector out (charset-encode-iconv-run (substring s from i) name unmappable)))
+              (when (fx<? i n)
+                (for-each (lambda (b) (put-u8 out b)) (cdr (assv (string-ref s i) own)))
+                (loop (fx+ i 1)))))
+          (extract)))))
+(define (charset-encode-iconv-run s name unmappable)
   (cond
     ((iconv-exact-bytes s name))
     ((not (iconv-known? name)) (unsupported-encoding-throw name))
@@ -1022,8 +1070,7 @@
         s)
        (extract)))))
 (define (iconv-can-encode? s name)
-  (or (and (iconv-exact-bytes s name) #t)
-      (if (iconv-known? name) #f (unsupported-encoding-throw name))))
+  (call/cc (lambda (k) (charset-encode-iconv s name (lambda (c) (k #f))) #t)))
 
 ;; (Object.hashCode parity — jolt-s32, java-string-hash, java-symbol-hash — lives
 ;; in natives-misc.ss: records-dispatch.ss's keyword/symbol .hashCode arms read
@@ -1137,19 +1184,6 @@
     (cond ((fx=? i (string-length s)) #t)
           ((java-whitespace? (string-ref s i)) (blank (fx+ i 1)))
           (else #f))))
-(define (jolt-str-repeat s n)
-  (let ((n (jolt->idx n)))
-    (when (fx<? n 0)
-      (throw-jvm 'IllegalArgumentException (string-append "count is negative: " (number->string n))))
-    ;; an empty string repeats to itself whatever the count: without the test
-    ;; (.repeat "" 1000000000) copied nothing a billion times, 7 s
-    (let ((m (string-length s)))
-      (if (or (fx=? n 0) (fx=? m 0)) ""
-          (let ((out (make-string (fx* n m))))
-            (let rep ((i 0) (at 0))
-              (if (fx=? i n)
-                  out
-                  (begin (sa-string-copy-range! out at s 0 m) (rep (fx+ i 1) (fx+ at m))))))))))
 (define (jolt-str-code-point-at s i)
   (let ((i (jolt->idx i)) (n (string-length s)))
     (unless (and (fixnum? i) (fx>=? i 0) (fx<? i n)) (char-index-oob i n))
@@ -1164,13 +1198,18 @@
 ;; empty one after a final terminator.
 (define (string-lines s)
   (let ((n (string-length s)))
-    (let loop ((i 0) (start 0) (acc '()))
-      (cond
-        ((fx=? i n) (reverse (if (fx=? start n) acc (cons (substring s start n) acc))))
-        ((memv (string-ref s i) '(#\newline #\return))
-         (let ((next (fx+ i (if (crlf-at? s i) 2 1))))
-           (loop next next (cons (substring s start i) acc))))
-        (else (loop (fx+ i 1) start acc))))))
+    (let loop ((start 0) (acc '()))
+      (let ((i (line-end-in s start n)))
+        (cond
+          (i (loop (fx+ i (if (crlf-at? s i) 2 1)) (cons (substring s start i) acc)))
+          (else (reverse (if (fx=? start n) acc (cons (substring s start n) acc)))))))))
+;; Where the line that starts at START ends, its terminator's index, or #f when there is
+;; none before END.
+(define (line-end-in s start end)
+  (let loop ((i start))
+    (cond ((fx>=? i end) #f)
+          ((let ((c (string-ref s i))) (or (char=? c #\newline) (char=? c #\return))) i)
+          (else (loop (fx+ i 1))))))
 (define (crlf-at? s i)
   (and (char=? (string-ref s i) #\return) (fx<? (fx+ i 1) (string-length s))
        (char=? (string-ref s (fx+ i 1)) #\newline)))
@@ -1562,7 +1601,7 @@
 ;; charset name, a header key) and must not fold a non-ASCII character.
 (define (str-upper s) (string-upcase s))
 (define (str-lower s) (string-downcase s))
-(define (str-reverse-b s) (list->string (reverse (string->list (jolt-need-str s)))))
+(define (str-reverse-b s) (list->string (reverse (string->list (rx-charseq->string s)))))
 
 ;; (str-find needle haystack) -> exact int index of first occurrence, or nil.
 ;; optional third arg: search from that index (the IReader cursors use it so a

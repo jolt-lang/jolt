@@ -449,13 +449,15 @@
 
 (defn- run-deps!
   "The :depends walk — each dependency at most once per invocation. :parallel
-  runs the independent ones concurrently; the registry in ensure-run! is what
-  keeps a shared dependency from running twice when it does."
+  runs the independent ones concurrently, each on a thread with an entry frame of its
+  own, since a set! writes only the thread's own bindings; the registry in ensure-run!
+  is what keeps a shared dependency from running twice when it does."
   [ctx deps]
   (when (seq deps)
     (if (:parallel ctx)
-      (doseq [f (doall (map (fn [d] (future (binding [*parallel-branch* true]
-                                              (ensure-run! ctx d false))))
+      (doseq [f (doall (map (fn [d] (future (jolt.host/in-entry-vars
+                                              (fn [] (binding [*parallel-branch* true]
+                                                       (ensure-run! ctx d false))))))
                             deps))]
         @f)
       (doseq [d deps] (ensure-run! ctx d false)))))

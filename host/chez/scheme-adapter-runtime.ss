@@ -90,6 +90,8 @@
           (loop (cdr l))))
       (current-output-port (console-output-port))
       (current-error-port (console-error-port)))))
+;; #f until this thread has been adopted: before the first instruction of its own.
+(define (sa-thread-adopted?) (eq? (get-thread-id) (sa-thread-owner)))
 ;; (sa-call-with-adopted-thread thunk) -> thunk's values
 ;; Run THUNK, the whole of a thread's work, with the thread adopted. Its own entry
 ;; point because a target whose threads share their creator's parameter cells has

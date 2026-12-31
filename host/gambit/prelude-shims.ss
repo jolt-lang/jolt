@@ -399,8 +399,8 @@
   (list->vector (map cdr (hashtable-cells t))))
 
 ;; R6RS (hashtable-copy t [mutable?]) over table-copy, which keeps the source's
-;; test and weakness — records.ss copies the weak deftype-ctor-tag table on
-;; every deftype and expects the copy to stay weak. A jht's buckets are copied
+;; test and weakness — records.ss copies its weak table of retired types when a
+;; type is redefined and expects the copy to stay weak. A jht's buckets are copied
 ;; pair by pair: they are mutated in place.
 (define (hashtable-copy t . mutable?)
   (if (jht? t)
@@ -931,6 +931,13 @@
 (define (jolt-current-fiber) #f)
 (define (jolt-locks-enter!) (set-virtual-register! 7 (+ 1 (virtual-register 7))))
 (define (jolt-locks-exit!) (set-virtual-register! 7 (- (virtual-register 7) 1)))
+;; A hold is counted apart from a lock on Chez, which raises errors of its own at event
+;; checks. This host raises none, so there is nothing to hold off.
+(define (jolt-hold-enter!) (if #f #f))
+(define (jolt-hold-exit!) (if #f #f))
+;; This host has no java.lang.ThreadLocal, so a new thread inherits none.
+(define (jolt-thread-locals-inherited) #f)
+(define (jolt-thread-locals-set! p) (if #f #f))
 ;; locks.ss's masked winds. Nothing escapes asynchronously here, but shared files
 ;; raise and drop the count by hand around these, so they keep it balanced the
 ;; same way Chez's do.

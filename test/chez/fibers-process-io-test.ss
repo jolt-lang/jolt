@@ -568,12 +568,15 @@
   (ok "8. the drain side received the full payload byte-for-byte" (eqv? r8-total r8-payload-len))
   (ev "(deref p8 5000 :reap-timeout)")
 
-  ;; --- 9. a close under a PARKED write short-circuits on the closed? flag ---
-  (at! "9. close-while-parked-write (closed short-circuit)")
-  (printf "\n== 9. closing a pipe-write port while a fiber is parked on it takes the closed short-circuit ==\n")
+  ;; --- 9. a shut under a PARKED write short-circuits on the closed? flag ---
+  ;; The stream's own close waits for the write, as the JVM's does (corpus "io / a
+  ;; stream several threads use"). What shuts the port under it is the child's exit
+  ;; (proc-status-look), whose steps are taken here while the child lives.
+  (at! "9. shut-while-parked-write (closed short-circuit)")
+  (printf "\n== 9. shutting a pipe-write port while a fiber is parked on it takes the closed short-circuit ==\n")
   ;; Check 8's fill-the-pipe setup, minus the drain: cat's own stdout is never
   ;; read here, so cat stops consuming stdin and the write stays parked until
-  ;; the close below wakes it. What this adds over check 7 is WHICH path the
+  ;; the shut below wakes it. What this adds over check 7 is WHICH path the
   ;; woken fiber then takes, and the two candidates are told apart by the
   ;; condition each raises:
   ;;   "Stream closed"  -- the closed? test at the top of the retry loop
@@ -601,11 +604,12 @@
     (wait-until (lambda () (eq? (jolt-fiber-state f9) 'parked)) 15.0
                 "9. the pipe-write fiber parked (the pipe filled)"))
   (ok "9. the oversized write parked the fiber once the pipe filled" f9-parked)
-  (ev "(.close p9-in)")
+  (proc-streams-at-exit! (ev "(:proc p9)") #t)
+  (proc-fd-settle!)
   (set! f9-done
     (wait-until (lambda () (eq? (jolt-fiber-state f9) 'done)) 10.0
-                "9. the parked write left 'parked after the port closed"))
-  (ok "9. closing the port unparked the parked write within the bound" f9-done)
+                "9. the parked write left 'parked after the port was shut"))
+  (ok "9. shutting the port unparked the parked write within the bound" f9-done)
   (set! f9-result (and f9-done (jolt-fiber-result f9)))
   (ok "9. the woken retry took the CLOSED short-circuit (proc-c-write never re-ran on the closed fd)"
       (and (string? f9-result) (string-contains-substr? f9-result "Stream closed")))

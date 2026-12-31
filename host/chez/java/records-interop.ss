@@ -159,11 +159,11 @@
   (let ((tname (symbol-t-name type-sym)))
     (cond
       ((jrec? val)
-       (let ((tag (jrec-tag val)))
-         (or (jrec-declares-class? (jrec-rtag val) tname)
+       (let ((rtag (jrec-rtag val)))
+         (or (jrec-declares-class? rtag tname)
              ;; the class graph: a declared interface's own ancestry answers too
              ;; (IPersistentMap is an Associative is an IPersistentCollection).
-             (and (not (retired-own-class? tname val)) (jch-isa? tag tname)))))
+             (jch-isa? rtag tname))))
       ((jreify? val) (reify-isa? val tname))
       ((ex-info-map? val) (exception-isa? (ex-info-class val) tname))
       (else (case-string tname val)))))
@@ -324,7 +324,7 @@
 ;; (#t/#f, or 'pass); AFTER the rest of the chain and the taxonomy, consulted only
 ;; when neither BEFORE nor the library arm decided.
 (define (instance-kind-verdict ts val)
-  (let* ((epoch (instance-kind-epoch))
+  (let* ((epoch (let ((e (instance-kind-epoch))) (epoch-read-fence) e))
          (user instance-check-user-arm)
          (before (instance-arms-until instance-check-registry user ts val))
          (after (if (eq? before 'pass)
@@ -380,9 +380,7 @@
 ;; registering bumps instance-arms-epoch (host-static-classes.ss), retiring an
 ;; answer cached before it existed. Anything else takes the full path.
 (define (instance-type-arg t)
-  (let ((t (cond ((jclass? t) (jclass-name t))
-                 ((and (procedure? t) (deftype-ctor-tag t)))
-                 (else t))))
+  (let ((t (if (jclass? t) (jclass-name t) t)))
     (if (and (string? t)
              (or (fx= 0 (string-length t)) (not (char=? (string-ref t 0) #\[))))
         (jolt-symbol #f t)
@@ -412,7 +410,7 @@
   (let* ((same-t (and st (instance-site-same-t? t (vector-ref st 0))))
          (ts (if same-t (vector-ref st 1) (instance-type-arg t)))
          (tname (if same-t (vector-ref st 2) (and (symbol-t? ts) (symbol-t-name ts))))
-         (epoch (instance-kind-epoch))
+         (epoch (let ((e (instance-kind-epoch))) (epoch-read-fence) e))
          ;; a retired class's answer is a function of the token and the
          ;; receiver's descriptor alone, so it caches like any other
          (ans (cond ((and k (retired-class-arg? t)) (retired-class-instance? t val))
@@ -450,13 +448,7 @@
 
 ;; The plain walk, which the memo must always agree with (the dispatch-caches
 ;; unit rows compare the two).
-;; a deftype's name is asked about as the Class it stands for, whose arms know what a
-;; Class is, and not as the procedure it is
 (define (instance-check-walk ts val)
-  (if (and (procedure? val) (deftype-ctor-tag val))
-      (instance-check-walk1 ts (jolt-class-for (deftype-ctor-tag val)))
-      (instance-check-walk1 ts val)))
-(define (instance-check-walk1 ts val)
   (let loop ((rs instance-check-registry))
     (if (or (null? rs) (and (symbol-t? ts) (retired-own-class? (symbol-t-name ts) val)))
         (instance-check-base ts val)
@@ -464,10 +456,7 @@
           (if (eq? r 'pass) (loop (cdr rs)) r)))))
 
 (define (instance-check type-sym0 val)
-  ;; a Class value as the type arg (instance? (class x) y) -> use its name string.
-  ;; A deftype/defrecord type token is a procedure (protocols.ss make-type-token); use the tag
-  ;; ("ns.Name") it carries so (instance? Bar x) works when Bar is passed by value
-  ;; (schema's record*/class-schema hold the type as a value, not a literal symbol).
+  ;; a Class value as the type arg (instance? (class x) y) -> use its name string
   (let ((ts (instance-type-arg type-sym0)))
     (cond
       ;; a redefined type's OLD class (class-model.ss jolt-retired-class-token)
@@ -478,6 +467,9 @@
       ((and (symbol-t? ts) (own-type-declares? (symbol-t-name ts) val)) #t)
       ((and (symbol-t? ts) (instance-kind-key val))
        => (lambda (key) (instance-check-kind key (symbol-t-name ts) ts val)))
+      ;; What is left is a host object, and no deftype's: that is a final class, whose
+      ;; instances are records and had a key. Every arm would be asked to say so.
+      ((and (symbol-t? ts) (deftype-tag-of-name (symbol-t-name ts))) #f)
       (else (instance-check-walk ts val)))))
 (define (case-string tname val)
   (cond
@@ -506,11 +498,6 @@
      (and (jhost? val) (string=? (jhost-tag val) "uri")))
     ((member tname '("File" "java.io.File")) (jfile? val))
     ((member tname '("UUID" "java.util.UUID")) (juuid? val))
-    ;; clojure.lang.IPending — the realized?-able types (Promise/Future/Delay/
-    ;; LazySeq all implement isRealized on the JVM). A tap> that hands a promise to
-    ;; a tap fn relies on this so the fn can deliver it.
-    ((member tname '("IPending" "clojure.lang.IPending"))
-     (or (jolt-promise? val) (jolt-future? val) (jolt-delay? val) (jolt-lazyseq? val)))
     (else #f)))
 
 ;; str of a record uses a custom (Object toString) impl if the type defines one
@@ -529,7 +516,6 @@
 ;; Class token, and a deftype/defrecord's type token.
 (define (jolt-class-arg t)
   (cond ((jclass? t) t)
-        ((and (procedure? t) (deftype-ctor-tag t)) t)
         ((jolt-nil? t)
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"java.lang.Class.isInstance(Object)\" because \"c\" is null"))
@@ -763,6 +749,15 @@
 (define (register-static-method! cls method params ret . entry)
   (register-method-sig! cls method #t params ret)
   (when (pair? entry) (register-overload-entry! cls method params (car entry))))
+;; A constructor, as the static method "<init>" of its class. One with an ENTRY
+;; is called through the static member ctor-member names, which the class's shim
+;; registers; the class's constructor function serves every other call.
+(define (register-ctor-sig! cls params entry?)
+  (if entry?
+      (register-static-method! cls "<init>" params cls (ctor-member params))
+      (register-static-method! cls "<init>" params cls)))
+(define (ctor-member params)
+  (string-append "<init>(" (apply string-append (map (lambda (p) (string-append p ";")) params)) ")"))
 ;; A static overload that behaves differently from the shim its name reaches
 ;; (String.valueOf(char[]) refusing nil) registers its own member; a call the
 ;; compiler resolves to that overload calls it (analyzer hints.clj).
@@ -1010,7 +1005,9 @@
 ;; host sets it (lazy-shims.ss), the Gambit host has no such shims.
 (define method-sigs-load-class! (lambda (cls) #f))
 (define (method-sig-candidates cls method static? argc)
-  (method-sigs-load-class! cls)
+  ;; a constructor's rows are all in this file: asking for one, which every
+  ;; (Class. ...) does, loads nothing
+  (unless (string=? method "<init>") (method-sigs-load-class! cls))
   (sig-collapse-overrides
    (sig-keep (lambda (e)
              (and (eq? static? (vector-ref e 1))
@@ -1167,6 +1164,7 @@
 (define (class-nullary-method? cls nm)
   (or (and (member nm object-nullary-methods) #t)
       (method-sig-registered? cls nm #f 0)
+      (and (hashtable-ref chez-record-type-tbl cls #f) (record-class-method nm 0) #t)
       (tag-abstract-method? cls nm 0)))
 ;; The field of a deftype or defrecord that (.f x) or (.-f x) reads, as its
 ;; chez-type-fields-tbl entry, or #f. A no-arg method the class has wins over the
@@ -1406,6 +1404,9 @@
     (case-lambda ((cause) (exc-of-cause c (exc-io-cause cause)))
                  ((m cause) (exc-message-cause c (exc-string m) (exc-io-cause cause)))))
   "java.io.UncheckedIOException")
+(register-exc-ctor!
+  (lambda (c) (lambda (cause) (exc-of-cause c (exc-io-cause cause))))
+  "java.nio.file.DirectoryIteratorException")
 (register-exc-ctor!
   (lambda (c)
     (lambda (name cause)
@@ -1966,6 +1967,9 @@
     ("addSuppressed" 1) ("fillInStackTrace" 0) ("printStackTrace" 0 1)))
 
 (define (throwable-method obj name args)
+  (let ((row (assoc name throwable-method-arities)))
+    (and (or (not row) (memv (length args) (cdr row))) (throwable-method/args obj name args))))
+(define (throwable-method/args obj name args)
   (cond
     ((or (string=? name "getMessage") (string=? name "getLocalizedMessage"))
      (list (jolt-throwable-message obj)))
@@ -2365,6 +2369,12 @@
 (register-method-sig! "java.util.Collection" "remove" #f '("java.lang.Object") "boolean")
 (register-overload-entry! "java.util.List" "remove" '("int") "remove(int)")
 (register-undecided-entry! "java.util.List" "remove" '("int") "remove(int)")
+;; Comparator.thenComparing takes a Comparator or a key Function. By name an fn is the
+;; first, which the Reflector picks for it; an argument typed a Function is the second.
+(for-each
+ (lambda (ps) (register-method-sig! "java.util.Comparator" "thenComparing" #f ps "java.util.Comparator"))
+ '(("java.util.Comparator") ("java.util.function.Function") ("java.util.function.Function" "java.util.Comparator")))
+(register-overload-entry! "java.util.Comparator" "thenComparing" '("java.util.function.Function") "comparator-then-by-key")
 ;; What the methods a list or its element usually comes from return, a type variable
 ;; as its erasure: (declaring-class return-class (method argument-count ...) ...).
 ;; A call missing here stays unknown, which leaves an integer to the index overload.
@@ -2409,6 +2419,8 @@
     ("remove" 1) ("replace" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("compute" 2) ("merge" 3))
    ("java.util.Map$Entry" "java.lang.Object" ("getKey" 0) ("getValue" 0) ("setValue" 1))
    ("java.util.concurrent.atomic.AtomicReference" "java.lang.Object" ("get" 0) ("getAndSet" 1)
+    ("getPlain" 0) ("getOpaque" 0) ("getAcquire" 0) ("compareAndExchange" 2)
+    ("compareAndExchangeAcquire" 2) ("compareAndExchangeRelease" 2)
     ("getAndUpdate" 1) ("updateAndGet" 1) ("getAndAccumulate" 2) ("accumulateAndGet" 2))
    ("java.lang.ref.Reference" "java.lang.Object" ("get" 0))
    ("java.lang.ThreadLocal" "java.lang.Object" ("get" 0))
@@ -2465,6 +2477,19 @@
           '("getAbsoluteFile" "getCanonicalFile" "getParentFile"))
 (register-static-method! "java.io.File" "createTempFile" '("java.lang.String" "java.lang.String") "java.io.File")
 (register-static-method! "java.io.File" "createTempFile" '("java.lang.String" "java.lang.String" "java.io.File") "java.io.File")
+;; The constructors that take a comparator, a sorted collection or any other: which
+;; of them a nil goes to, and whether a sorted argument's comparator is kept, is
+;; the argument's type to say.
+(for-each
+ (lambda (row)
+   (for-each (lambda (p) (register-ctor-sig! (car row) (list p) #t)) (cdr row)))
+ '(("java.util.TreeMap" "java.util.Comparator" "java.util.Map" "java.util.SortedMap")
+   ("java.util.TreeSet" "java.util.Comparator" "java.util.Collection" "java.util.SortedSet")
+   ("java.util.concurrent.ConcurrentSkipListMap" "java.util.Comparator" "java.util.Map" "java.util.SortedMap")
+   ("java.util.concurrent.ConcurrentSkipListSet" "java.util.Comparator" "java.util.Collection" "java.util.SortedSet")
+   ("java.util.PriorityQueue" "java.util.Comparator" "java.util.Collection" "java.util.PriorityQueue"
+                              "java.util.SortedSet")))
+(register-ctor-sig! "java.util.PriorityQueue" '("int") #f)
 ;; java.util.zip and the java.io stream bases, every public method each class
 ;; answers (its inherited ones included, Object's left out), as JDK 21's
 ;; reflection lists them. A stream class not listed gets the complete sets of

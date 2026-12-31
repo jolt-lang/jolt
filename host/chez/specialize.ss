@@ -303,11 +303,19 @@
 
 ;; The name a backtrace gives a method the specializer recompiled or inlined:
 ;; ns/Type.method, at the line its source starts, registered (source-registry.ss
-;; jolt-register-source!) under PROCNAME -- the frame of the method itself, or of
+;; srcreg-register-record!) under PROCNAME -- the frame of the method itself, or of
 ;; its recompile -- and by that fqn, which is what an inlined copy's stamps name
-;; (jolt.passes.inline spec-splice). The fqn, or #f for a literal no dispatch
-;; vector holds under one name.
+;; (jolt.passes.inline spec-splice). The fqn, or #f for a literal that is no type's
+;; method and that no dispatch vector holds under one name.
 (define (spec-frame-name! owner procname)
+  (let ((rec (or (srcreg-method-record owner) (spec-target-record owner))))
+    (and rec
+         (begin
+           (srcreg-register-record! owner rec)
+           (unless (string=? procname owner) (srcreg-register-record! procname rec))
+           (string-append (vector-ref rec 0) "/" (vector-ref rec 1))))))
+;; ...the record of one that extend or a protocol's default installed.
+(define (spec-target-record owner)
   (let ((reg (fn-form-ref owner))
         (targets (spec-install-targets owner)))
     (and reg (pair? targets)
@@ -320,19 +328,8 @@
                 (nm (string-append simple "." (caddr t)))
                 (ns (vector-ref reg 1))
                 (pos (fn-pos-lookup owner))
-                (file (if pos (car pos) #f))
-                ;; the first list the reader positioned: the outer ones are the
-                ;; deftype macro's own
-                (line (or (and pos (let ((t (cdr pos)))
-                                     (let loop ((i 0))
-                                       (cond ((fx= i (vector-length t)) #f)
-                                             ((fx> (car (vector-ref t i)) 0) (car (vector-ref t i)))
-                                             (else (loop (fx+ i 1)))))))
-                          0)))
-           (jolt-register-source! owner ns nm (or file jolt-nil) line)
-           (unless (string=? procname owner)
-             (jolt-register-source! procname ns nm (or file jolt-nil) line))
-           (string-append ns "/" nm)))))
+                (file (if pos (car pos) #f)))
+           (vector ns nm (or file jolt-nil) (or (fn-pos-first-line pos) 0))))))
 
 ;; The sampled type's field keys in slot order, and which a hint casts -- the
 ;; layout an inlined body's field reads and writes are checked against, once,

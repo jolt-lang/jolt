@@ -45,10 +45,14 @@
 ;; every thread (the collections used to read this table on every op too — eight
 ;; threads doing assoc on their own maps ran 32x slower per thread than one).
 ;;
-;; A lock-free read of an eq-hashtable racing a locked writer is memory-safe (a
-;; resize re-threads the existing cells; a walker mid-chain lands in a valid
-;; chain and terminates) but it can MISS the key it is looking for while the
-;; buckets are being rebuilt, and a missed entry here is metadata silently
+;; A lock-free read of an eq-hashtable racing a locked writer is memory-safe as
+;; long as nothing is deleted (a resize re-threads the existing cells, so a walker
+;; mid-chain lands in a valid chain and terminates; a delete clears the link of the
+;; cell it takes out, and a walker on that cell faults). Nothing is deleted here: an
+;; entry goes with its key, and a copy that is to have no metadata has no entry.
+;;
+;; It can MISS the key it is looking for while the buckets are being rebuilt, though,
+;; and a missed entry here is metadata silently
 ;; dropped from a conj. So the read is a seqlock: meta-gen is odd while a writer
 ;; is inside and even otherwise, and a reader whose generation changed across
 ;; its lookup, or that saw an odd one, repeats the lookup under the mutex. The
@@ -69,11 +73,6 @@
   (jolt-with-mutex meta-table-mu
     (meta-gen-bump!) (memory-order-release)
     (hashtable-set! meta-table k v)
-    (memory-order-release) (meta-gen-bump!)))
-(define (meta-table-del! k)
-  (jolt-with-mutex meta-table-mu
-    (meta-gen-bump!) (memory-order-release)
-    (hashtable-delete! meta-table k)
     (memory-order-release) (meta-gen-bump!)))
 ;; Single-threaded (jolt-mt? #f, values.ss) there is no writer to race and the
 ;; plain lookup is the whole read; the fences and the generation check are for
@@ -180,7 +179,7 @@
        (if meth (jolt-invoke meth x) (jrec-meta x))))
     ((symbol-t? x) (let ((m (symbol-t-meta x))) (if (jolt-nil? m) jolt-nil m)))
     ((coll-meta x) => (lambda (m) m))
-    ;; a var's meta is {:ns :name} (derived from the cell) + :macro true for a
+    ;; a var's meta is {:name :ns} (derived from the cell) + :macro true for a
     ;; macro var (derived from the cell's macro? field, like Var.isMacro reading meta on
     ;; the JVM) + any def-time user meta from the cell's meta field. :ns is the
     ;; Namespace VALUE (intern-ns! of the cell's ns string), like the JVM, so
@@ -188,8 +187,8 @@
      ((var-cell? x)
       (let* ((user (var-cell-meta x))
              (base (jolt-assoc (if user user (jolt-hash-map))
-                               jolt-kw-var-ns (intern-ns! (var-cell-ns x))
-                               jolt-kw-var-name (jolt-symbol #f (var-cell-name x)))))
+                               jolt-kw-var-name (jolt-symbol #f (var-cell-name x))
+                               jolt-kw-var-ns (intern-ns! (var-cell-ns x)))))
        (if (macro-var? x)
            (jolt-assoc base jolt-kw-var-macro #t)
            base)))
@@ -330,7 +329,7 @@
      (if (eq? (jolt-meta x) m)
          x
          (let ((c (meta-copy x)))
-           (if (jolt-nil? m) (meta-table-del! c) (meta-table-set! c m))
+           (unless (jolt-nil? m) (meta-table-set! c m))
            c)))
     (else (with-meta-cast-throw x))))
 (define (with-meta-cast-throw x)

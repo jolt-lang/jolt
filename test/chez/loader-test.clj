@@ -95,6 +95,60 @@
   (chk "reader-throw: load surfaces the tag" (and msg (re-find #"boom" msg)))
   (chk "reader-throw: load surfaces the reader's message" (and msg (re-find #"READER-BOOM" msg))))
 
+;; --- (4b) the data_readers files of several roots make one table -----------
+(def scan-roots (vec (jolt.host/source-roots)))
+(defn table [] (update-vals (.getRawRoot #'*data-readers*) str))
+(defn scan
+  "The table a scan of files makes, [name text] each in a root of its own ahead of the
+  test's, or what it raises: the message, and the data with the file's name for its URL."
+  [& files]
+  (let [dirs (map (fn [[nm text]]
+                    (let [d (str (fs/create-temp-dir {:prefix "loader-gate-dr-"}))]
+                      (spit (str d "/" nm) text)
+                      d))
+                  files)]
+    (try
+      (jolt.host/set-source-roots! (into (vec dirs) scan-roots))
+      (table)
+      (catch Exception e
+        (let [{:keys [url mappings] :as data} (ex-data e)]
+          [(ex-message e)
+           (cond-> data
+             url      (assoc :url (.getName (java.io.File. (.getPath url))))
+             mappings (update :mappings update-vals str))]))
+      (finally (jolt.host/set-source-roots! scan-roots)))))
+(chk "data_readers: one table from every root, .clj and .cljc, a mapping given twice included"
+     (= (scan ["data_readers.clj" "{x/a rdr/boom x/b rdr/g}"]
+              ["data_readers.cljc" "{x/a rdr/boom #?@(:clj [x/c rdr/h])}"])
+        '{boom "#'rdr/boom" x/a "#'rdr/boom" x/b "#'rdr/g" x/c "#'rdr/h"}))
+(chk "data_readers: the next scan drops what no file has any more"
+     (= (table) '{boom "#'rdr/boom"}))
+(alter-var-root #'*data-readers* assoc 'own/tag #'inc)
+(chk "data_readers: a scan keeps the program's own entries"
+     (= (scan ["data_readers.clj" "{x/a rdr/boom}"])
+        '{boom "#'rdr/boom" x/a "#'rdr/boom" own/tag "#'clojure.core/inc"}))
+(alter-var-root #'*data-readers* dissoc 'own/tag)
+(doseq [text ["" ";; none yet" "[x/a rdr/boom]" "x/a"]]
+  (chk (str "data_readers: a file that is no map is refused: " (pr-str text))
+       (= (scan ["data_readers.clj" text]) ["Not a valid data-reader map" {:url "data_readers.clj"}])))
+(chk "data_readers: a tag that is no symbol is refused"
+     (= (scan ["data_readers.cljc" "{:k rdr/boom}"])
+        ["Invalid form in data-reader file" {:url "data_readers.cljc" :form :k}]))
+(chk "data_readers: a reader of no namespace is refused"
+     (= (scan ["data_readers.clj" "{x/a boom}"])
+        ["Invalid form in data-reader file" {:url "data_readers.clj" :form 'boom}]))
+(chk "data_readers: two readers for a tag are refused"
+     (= (scan ["data_readers.clj" "{x/a rdr/boom}"] ["data_readers.cljc" "{x/a rdr/g}"])
+        ["Conflicting data-reader mapping"
+         '{:url "data_readers.cljc" :conflict x/a :mappings {x/a "#'rdr/boom"}}]))
+(let [[msg data] (scan ["data_readers.clj" "\n{x/a rdr/boom"])]
+  (chk (str "data_readers: one that does not read is named, with the place: " msg " " data)
+       (and (= msg "EOF while reading, starting at line 2")
+            (= ["data_readers.clj" 2] [(some-> (:clojure.error/source data) java.io.File. .getName)
+                                       (:clojure.error/line data)]))))
+(chk "data_readers: a scan that fails leaves the table as it was"
+     (= (table) '{boom "#'rdr/boom"}))
+
 ;; --- (5) a LIST libspec (jolt superset) loads + refers, not a prefix list ----
 ;; (use '(e :only [v])) — the list (e :only [v]) has a KEYWORD second element, so
 ;; it is a libspec (target e, :only [v]), NOT the prefix-list form. On the JVM

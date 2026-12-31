@@ -745,6 +745,7 @@
         (cons "jolt.analyzer.ffi" "jolt-core/jolt/analyzer/ffi.clj")
         (cons "jolt.analyzer.native" "jolt-core/jolt/analyzer/native.clj")
         (cons "jolt.analyzer.load-eval" "jolt-core/jolt/analyzer/load_eval.clj")
+        (cons "jolt.analyzer.objx" "jolt-core/jolt/analyzer/objx.clj")
         (cons "jolt.analyzer" "jolt-core/jolt/analyzer.clj")
         (cons "jolt.passes.facts" "jolt-core/jolt/passes/facts.clj")
         (cons "jolt.passes.fold" "jolt-core/jolt/passes/fold.clj")

@@ -149,9 +149,9 @@
            (have (and cell (var-cell-defined? cell) (var-cell-root cell))))
       ;; defmulti expands through defonce on the JVM: re-evaluating it -- a file
       ;; reloaded in a REPL, a namespace required twice -- keeps the multifn and
-      ;; every method registered on it, instead of starting an empty one
+      ;; every method registered on it, instead of starting an empty one. nil says so.
       (if (jolt-multifn? have)
-          have
+          jolt-nil
           (let ((mf (make-multifn (symbol-t-name name-sym) dispatch dk h)))
             (def-var! ns (symbol-t-name name-sym) mf)
             (mm-run-seed-hooks! ns (symbol-t-name name-sym) mf)
@@ -170,7 +170,7 @@
       (jolt-cast-throw mm "clojure.lang.MultiFn"
                        (jolt-null-invoke "clojure.lang.MultiFn.addMethod(Object, clojure.lang.IFn)" "mm")))
     (jolt-with-mutex mm-tbl-mu
-      (hashtable-set! (jolt-multifn-methods mm) (mm-dispatch-val-canon dval) impl)
+      (hashtable-set! (jolt-multifn-methods mm) dval impl)
       (mm-epoch-bump!))
     mm))
 
@@ -426,11 +426,7 @@
 ;; All table ops take the multifn VALUE (Clojure semantics): the multifn record
 ;; carries its method/prefer tables, so the overlay fns pass the value directly.
 
-(define (jolt-prefer-method-setup mf dval-a* dval-b*)
-  ;; every table op keys a dispatch value as defmethod stores it: a deftype or
-  ;; defrecord name evaluates to its constructor, filed under its class tag
-  (define dval-a (mm-dispatch-val-canon dval-a*))
-  (define dval-b (mm-dispatch-val-canon dval-b*))
+(define (jolt-prefer-method-setup mf dval-a dval-b)
   (when (jolt-multifn? mf)
     ;; a preference b-over-a (direct or transitive) makes a-over-b a conflict, as
     ;; in Clojure MultiFn.preferMethod.
@@ -453,7 +449,7 @@
 (define (jolt-remove-method-setup mf dval)
   (when (jolt-multifn? mf)
     (jolt-with-mutex mm-tbl-mu
-      (hashtable-delete! (jolt-multifn-methods mf) (mm-dispatch-val-canon dval))
+      (hashtable-delete! (jolt-multifn-methods mf) dval)
       (mm-epoch-bump!)))
   mf)
 
@@ -464,8 +460,7 @@
       (mm-epoch-bump!)))
   mf)
 
-(define (jolt-get-method-setup mf dval*)
-  (define dval (mm-dispatch-val-canon dval*))
+(define (jolt-get-method-setup mf dval)
   (if (jolt-multifn? mf)
       (or (hashtable-ref (jolt-multifn-methods mf) dval #f)
           ;; isa?-based lookup, exactly like the runtime mm-resolve path —

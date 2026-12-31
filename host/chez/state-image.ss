@@ -1157,20 +1157,15 @@
            (wrapper (list->cseq (list (jolt-symbol #f "fn*")
                                       (apply jolt-vector params)
                                       (image-fnsrc-form x))))
-           ;; the compile makes the fn's ns the current one, as a load loop wants it;
-           ;; the program reading the image keeps the ns it is in
-           (here (chez-current-ns))
            (wfn (guard (e (#t (jolt-throw (jolt-ex-info
                                             (string-append "image: cannot compile fn "
                                                            (image-fnsrc-name x) " in ns "
                                                            (image-fnsrc-ns x) ": "
                                                            (image-condition-text e))
                                             empty-pmap))))
-                  (dynamic-wind
-                    void
-                    (lambda () (ce wrapper (image-fnsrc-ns x)))
-                    (lambda ()
-                      (unless (string=? here (chez-current-ns)) (set-chez-ns! here)))))))
+                  ;; the compile makes the fn's ns the current one, as a load loop wants it;
+                  ;; the program reading the image keeps the ns it is in
+                  (jolt-with-ns-bound (lambda () (ce wrapper (image-fnsrc-ns x)))))))
       (apply jolt-invoke wfn tfvs))))
 
 ;; Restore fns are tried in registration order; the first that accepts wins —
@@ -1303,6 +1298,13 @@
                      ;; (image-encode-external); restored, it is the live one
                      ((enum-constant? x)
                       (if rebuild? (begin (hashtable-set! memo x x) x) #t))
+                     ;; a class is written as it is, and the copy read back stands for
+                     ;; the one Class of that name. The name of a class that a
+                     ;; redefinition retired finds another, so that copy stays.
+                     ((and restore? (jclass? x) (not (jclass-retired? x)))
+                      (let ((c (jolt-class-for (jclass-name x))))
+                        (hashtable-set! memo x c)
+                        c))
                      ;; R3 read side: image-owned records rebuild first, before
                      ;; user handlers could claim them. A stored fn source record
                      ;; becomes a live closure; a stored handler payload is handed

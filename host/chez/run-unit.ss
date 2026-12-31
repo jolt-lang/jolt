@@ -130,9 +130,12 @@
                           (set! pass (+ pass 1))
                           (bump! suite-pass suite))
                         (record-fail! suite expr (raised-msg e)))))
-        (let ((got (jolt-repl-str
-                     (parameterize ((current-output-port sink))
-                       (jolt-compile-eval (string-append "(do " expr ")") "user")))))
+        ;; run and printed under the vars clojure.main binds, as at a REPL
+        (let ((got (jolt-with-entry-vars
+                     (lambda ()
+                       (jolt-repl-str
+                         (parameterize ((current-output-port sink))
+                           (jolt-compile-eval (string-append "(do " expr ")") "user")))))))
           (cond
             (throws? (record-fail! suite expr (string-append "expected throw; got " got)))
             ((string=? got expected)

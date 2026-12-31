@@ -237,7 +237,6 @@
 ;; What the collection constructors take, by the parameter's type: a Collection,
 ;; a Map, or an int capacity. FIRST is the call the JDK makes on it first, which
 ;; a nil's NullPointerException names; anything else is no overload's argument.
-(define ctor-map-sym (jolt-symbol #f "java.util.Map"))
 (define (ctor-arg-check fqn x sym param first)
   (cond ((jolt-nil? x)
          (throw-jvm 'NullPointerException
@@ -254,7 +253,7 @@
       (ctor-collection-elems fqn x "toArray")
       (jolt-checkcast-fail x "java.util.Collection")))
 (define (ctor-map fqn x)
-  (if (or (pmap? x) (eq? (jutil-coll-kind x) 'map)) x (ctor-arg-check fqn x ctor-map-sym "m" "size")))
+  (if (ctor-map? x) x (ctor-arg-check fqn x ctor-map-sym "m" "size")))
 ;; does X go to an int parameter? (a double or a ratio does not)
 (define (ctor-int-arg? x) (and (number? x) (exact? x) (integer? x)))
 (define (ctor-capacity x what)
@@ -391,6 +390,7 @@
     (unless (string=? (jhost-tag (ali-l it)) "arrays-aslist") (throw-jvm 'UnsupportedOperationException "set")))
   (when (fx<? (ali-lr it) 0) (throw-jvm 'IllegalStateException jolt-nil))
   (ali-check! it)
+  (when (eq? (ali-kind it) 'fixed) (aslist-store-check! (ali-l it) x))
   (al-gap-set! (jhost-state (ali-l it)) (ali-lr it) x)
   jolt-nil)
 (define (ali-add it x)
@@ -489,12 +489,17 @@
               (loop (fx+ i 1)))))
         (when (pair? dead) (al-check! self e))
         (drop!))
-      (let* ((e (al-mc self)) (n (al-cnt self))
-             (dead (let loop ((i 0) (acc '()))
-                     (if (fx=? i n) acc
-                         (loop (fx+ i 1) (if (jolt-truthy? (jolt-fi-call pred "test" (al-ref self i))) (cons i acc) acc))))))
-        (al-check! self e)
-        (and (pair? dead) (begin (al-remove-all-at! self (reverse dead)) #t)))))
+      (al-remove-if-in! self pred 0 (al-cnt self))))
+;; ArrayList's own, over the indexes from FROM up to TO: every element there is asked
+;; about before any goes
+(define (al-remove-if-in! self pred from to)
+  (when (jolt-nil? pred) (throw-jvm 'NullPointerException jolt-nil))
+  (let* ((e (al-mc self))
+         (dead (let loop ((i from) (acc '()))
+                 (if (fx=? i to) acc
+                     (loop (fx+ i 1) (if (jolt-truthy? (jolt-fi-call pred "test" (al-ref self i))) (cons i acc) acc))))))
+    (al-check! self e)
+    (and (pair? dead) (begin (al-remove-all-at! self (reverse dead)) #t))))
 ;; Drop the elements at the indexes DEAD (ascending, one at least): one pass that
 ;; moves the survivors down, where removing them one at a time moves the tail for
 ;; each.
@@ -516,15 +521,18 @@
       (vector-set! v (fx+ h k) (vector-ref v (fx+ h k n))))
     (do ((k left (fx+ k 1))) ((fx=? k cnt)) (vector-set! v (fx+ h k) jolt-nil))
     (al-cnt! self left)))
-;; removeAll and retainAll: what C holds goes (DROP-HELD? #t) or stays (#f)
-(define (al-remove-held self c drop-held?)
+;; removeAll and retainAll over those indexes: what C holds goes (DROP-HELD? #t) or
+;; stays (#f)
+(define (al-remove-held self c drop-held?) (al-remove-held-in! self c drop-held? 0 (al-cnt self)))
+(define (al-remove-held-in! self c drop-held? from to)
   (jutil-need-coll c)
-  (let ((n (al-cnt self)))
-    (let loop ((i 0) (dead '()))
-      (cond ((fx<? i n)
-             (loop (fx+ i 1) (if (eq? (and (cd-has? c (al-ref self i)) #t) drop-held?) (cons i dead) dead)))
-            ((null? dead) #f)
-            (else (al-remove-all-at! self (reverse dead)) #t)))))
+  (let ((has? (cd-asker c)) (dead '()))
+    (define (drop!) (and (pair? dead) (begin (al-remove-all-at! self (reverse dead)) #t)))
+    ;; when C's contains throws, what it doomed before is gone
+    (guard (e (#t (drop!) (raise e)))
+      (do ((i from (fx+ i 1))) ((fx>=? i to))
+        (when (eq? (and (has? (al-ref self i)) #t) drop-held?) (set! dead (cons i dead)))))
+    (drop!)))
 ;; the first element equal to X, or the last one, and whether there was one
 (define (al-remove-occurrence self x last?)
   (let loop ((k (if last? (fx- (al-cnt self) 1) 0)))
@@ -742,19 +750,20 @@
 ;; to render as "#object[[C …]" straight into the stream. A byte[] is NOT handled
 ;; here: print/println have no byte[] overload on the JVM and fall to
 ;; print(Object), so it renders as an object, and only write puts its bytes out.
-;; char-array-arg? is string-builder.ss's, char-array->string natives-array.ss's.
+;; char-array-arg? is string-builder.ss's, char-array-piece natives-array.ss's.
 (define (byte-array-arg? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
 ;; What print(x) and println(x) put out: String.valueOf, so a number is its
 ;; digits where write(int)'s is a character. A char[] is its characters, by name and
 ;; from print(char[]), and its toString from print(Object).
 (define (print-piece x)
-  (if (char-array-arg? x) (char-array->string x) (print-object-piece x)))
+  (if (char-array-arg? x) (char-array-piece x 0 (ja-len x)) (print-object-piece x)))
 (define (print-object-piece x) (if (jsurr? x) x (render-piece x)))
 ;; BUF is the name of the parameter whose length the JDK reads of a nil
 (define (print-chars-piece buf)
   (lambda (x) (if (jolt-nil? x) (throw-null-array buf) (print-piece x))))
 ;; The members of a sink that prints. PUT takes the sink, the piece, #f for none, and
-;; whether a newline follows it.
+;; whether a newline follows it. The piece is made before PUT takes the sink's lock
+;; (stream-lock.ss).
 (define (print-row put piece) (lambda (self x) (put self (piece x) #f) jolt-nil))
 (define (println-row put piece) (lambda (self x) (put self (piece x) #t) jolt-nil))
 (define (println-by-name put)
@@ -776,34 +785,53 @@
 ;; --- surrogate units written one at a time to a sink with no builder -----------
 ;; A StringWriter pairs units in its StringBuffer (string-builder.ss). A sink
 ;; that goes straight to a port has nowhere to hold a high unit while it waits
-;; for its low one, so it waits here, keyed by the sink. sink-text is what a
-;; piece puts out now: a string as it is; a high unit nothing yet; a low one
-;; after its high unit the character the two spell; a unit with no partner
+;; for its low one. A stream keeps it itself (stream-lock.ss jstream-half); the
+;; half of any other sink, a port-writer's port, waits in a table. sink-text is
+;; what a piece puts out now: a string as it is; a high unit nothing yet; a low
+;; one after its high unit the character the two spell; a unit with no partner
 ;; U+FFFD. Closing a sink writes (sink-text sink ""), so a high unit that came
-;; last is not dropped with it. The count is read unlocked as the "nothing waits anywhere" test,
-;; so a plain string write takes no lock.
+;; last is not dropped with it. The table's count is read unlocked as the "no
+;; port waits" test, so a plain string write takes no lock.
 (define sink-pending (make-weak-eq-hashtable))
 (define sink-pending-mu (make-mutex))
 (define (sink-text sink p)
+  (if (jstream? sink)
+      (let ((hi (jstream-half sink)))
+        (if (and (not hi) (string? p))
+            p
+            (paired-text hi p (lambda (half) (jstream-half-set! sink half)))))
+      (if (and (string? p) (fx=? sink-pending-live 0))
+          p
+          (jolt-with-mutex sink-pending-mu
+            (let ((hi (hashtable-ref sink-pending sink #f)))
+              (paired-text hi p
+                (lambda (half)
+                  (set! sink-pending-live
+                        (fx+ sink-pending-live (fx- (if half 1 0) (if hi 1 0))))
+                  (if half
+                      (hashtable-set! sink-pending sink half)
+                      (hashtable-delete! sink-pending sink)))))))))
+;; What P puts out after HI, the half that waits or #f. KEEP! takes the half that
+;; waits from then on, or #f, when that changes.
+(define (paired-text hi p keep!)
   (cond
-    ((and (string? p) (fx=? sink-pending-live 0)) p)
-    (else (sink-text-1 sink p))))
-(define (sink-text-1 sink p)
-  (if (and (string? p) (fx=? sink-pending-live 0))
-      p
-      (jolt-with-mutex sink-pending-mu
-        (let ((hi (hashtable-ref sink-pending sink #f)))
-          (when hi
-            (hashtable-delete! sink-pending sink)
-            (set! sink-pending-live (fx- sink-pending-live 1)))
-          (cond
-            ((string? p) (if hi (string-append jolt-replacement-string p) p))
-            ((jsurr-high? p)
-             (hashtable-set! sink-pending sink (jsurr-unit p))
-             (set! sink-pending-live (fx+ sink-pending-live 1))
-             (if hi jolt-replacement-string ""))
-            (hi (string (surrogates->char hi (jsurr-unit p))))
-            (else jolt-replacement-string))))))
+    ((string? p) (when hi (keep! #f)) (if hi (string-append jolt-replacement-string p) p))
+    ((jsurr-high? p) (keep! (jsurr-unit p)) (if hi jolt-replacement-string ""))
+    ((torn-text? p)
+     (let ((lead (torn-text-lead p)) (trail (torn-text-trail p)))
+       (when (or hi trail) (keep! trail))
+       (string-append (cond ((and hi lead) (string (surrogates->char hi lead)))
+                            ((or hi lead) jolt-replacement-string)
+                            (else ""))
+                      (torn-text-text p))))
+    (hi (keep! #f) (string (surrogates->char hi (jsurr-unit p))))
+    (else jolt-replacement-string)))
+;; Does a half wait in SINK?
+(define (sink-holds-half? sink)
+  (if (jstream? sink)
+      (and (jstream-half sink) #t)
+      (and (not (fx=? sink-pending-live 0))
+           (jolt-with-mutex sink-pending-mu (hashtable-contains? sink-pending sink)))))
 ;; A port-writer's sink is its live port, so stdout and a with-out-str capture
 ;; never pair with each other; core print's own writes to the port (printing.ss)
 ;; key by it too, so print of each half of a pair puts out the character.
@@ -889,6 +917,17 @@
       (else (throw-jvm 'NullPointerException
                        (jolt-null-invoke "String.getChars(int, int, char[], int)"
                                          (if (eq? family 'buffered) "s" "str")))))))
+;; The LEN characters of a String or char[] from OFF on, or #f when they are not all
+;; there or none are asked for, which each kind of writer answers in its own way.
+(define (writer-range-piece x off len)
+  (and (fixnum? off) (fixnum? len) (fx<=? 0 off) (fx<? 0 len)
+       (cond ((string? x)
+              (let ((n (string-length x)))
+                (cond ((fx=? len n) (and (fx=? off 0) x))
+                      ((fx<=? len (fx- n off)) (substring x off (fx+ off len)))
+                      (else #f))))
+             ((char-array-arg? x) (and (fx<=? len (fx- (ja-len x) off)) (char-array-piece x off len)))
+             (else #f))))
 (define (writer-piece-range sink x rest)
   (define (refuse) (no-method-throw "write" sink (fx+ 1 (length rest))))
   (define (bytes?) (and (byte-array-arg? x) (string=? (jhost-tag sink) "port-writer")))
@@ -896,12 +935,13 @@
     ((null? rest)
      (cond ((string? x) x)
            ((writer-int? x) (unit-piece (jnum->exact x)))
-           ((char-array-arg? x) (char-array->string x))
+           ((char-array-arg? x) (char-array-piece x 0 (ja-len x)))
            ((jolt-nil? x) (writer-nil sink rest))
            ((bytes?) (utf8-bytes->string (byte-array-range x rest)))
            (else (refuse))))
     ((not (and (pair? (cdr rest)) (null? (cddr rest)) (writer-int? (car rest)) (writer-int? (cadr rest))))
      (refuse))
+    ((writer-range-piece x (car rest) (cadr rest)))
     ((string? x) (string-write-range sink x (jnum->exact (car rest)) (jnum->exact (cadr rest))))
     ;; a char[] region is (off, len) over the array's own units
     ((char-array-arg? x)
@@ -1099,7 +1139,7 @@
     (if (fx> (vector-length st) 2) (vector-ref st 2) (pw-writer-target? (vector-ref st 0)))))
 ;; A PrintStream answers 'print-stream: it takes bytes, so a char goes to it as text.
 (define (pw-writer-target? t)
-  (or (and (jhost? t) (string=? (jhost-tag t) "print-stream") 'print-stream)
+  (or (and (print-stream? t) 'print-stream)
       (and (jhost? t)
            (not (string=? (jhost-tag t) "port-writer"))
            (not (string=? (jhost-tag t) "writer"))
@@ -1107,35 +1147,39 @@
       (and (not (jhost? t)) (iface-method t "write" #f) #t)))
 ;; Text into a target that is not a Writer of its own: stdout/stderr, a
 ;; StringWriter/StringBuilder, or clojure.pprint's pretty-writer.
-(define (pw-emit-text t s)
+(define (pw-emit-text self t s)
   (cond
     ;; through port-writer-port, not the raw slot: a port-writer holds the SYMBOL
     ;; 'out / 'err and resolves it per call, so a (PrintWriter. *out*) built inside
     ;; a with-out-str writes to the capture rather than past it.
-    ;; S may be a surrogate unit (#1455): a builder pairs it itself, and the
-    ;; other two through sink-text.
+    ;; S may be a surrogate unit (#1455): a builder pairs it itself, the other
+    ;; two through sink-text, a port with what else is written to it.
     ((and (jhost? t) (string=? (jhost-tag t) "port-writer"))
      (let ((p (port-writer-port t))) (display (sink-text p s) p)))
     ((jhost? t) (sb-append*! t s))
-    (else (jolt-invoke (var-deref "clojure.pprint" "-write") t (sink-text t s)))))
+    (else (jolt-invoke (var-deref "clojure.pprint" "-write") t (sink-text self s)))))
 (define (pw-text! self s)
   (let ((t (pw-target self)) (w (pw-writer? self)))
     (cond
-      ((not w) (pw-emit-text t s))
+      ((not w) (pw-emit-text self t s))
+      ((torn-text? s)
+       (when (torn-text-lead s) (pw-char! self (torn-text-lead s)))
+       (pw-text! self (torn-text-text s))
+       (when (torn-text-trail s) (pw-char! self (torn-text-trail s))))
       ((eq? w 'print-stream) (record-method-dispatch t "append" (jolt-list s)))
       ((jsurr? s) (record-method-dispatch t "write" (jolt-list (->num (jsurr-unit s)))))
       (else (record-method-dispatch t "write" (jolt-list s (->num 0) (->num (string-length s))))))))
 (define (pw-char! self c)                 ; c: the char's code
   (let ((t (pw-target self)) (w (pw-writer? self)))
     (cond
-      ((not w) (pw-emit-text t (unit-piece c)))
+      ((not w) (pw-emit-text self t (unit-piece c)))
       ((eq? w 'print-stream) (record-method-dispatch t "append" (jolt-list (unit-piece c))))
       (else (record-method-dispatch t "write" (jolt-list (->num c)))))))
 (define (pw-newline! self)
   (let ((t (pw-target self)))
     (if (pw-writer? self)
         (record-method-dispatch t "write" (jolt-list "\n"))
-        (pw-emit-text t "\n"))))
+        (pw-emit-text self t "\n"))))
 (define (pw-pass! self name)              ; flush / close, when the target has one
   (let ((t (pw-target self)))
     (when (or (and (jhost? t) (host-method-ref (jhost-tag t) name))
@@ -1199,23 +1243,21 @@
 ;; after println, printf and format, as the JDK's does.
 (define pw-output-stream (jolt-symbol #f "java.io.OutputStream"))
 (define (pw-wrap-output-stream t cs-args)
-  (if (and (jhost? t)
-           (not (string=? (jhost-tag t) "print-stream"))
-           (jolt-truthy? (instance-check pw-output-stream t)))
+  (if (and (not (print-stream? t)) (jolt-truthy? (instance-check pw-output-stream t)))
       (host-new "java.io.BufferedWriter" (apply host-new "java.io.OutputStreamWriter" t cs-args))
       t))
 ;; PrintWriter(fileName[, csn | charset]) and PrintWriter(File[, ...]) open the
 ;; file as a FileOutputStream (truncating it, FileNotFoundException when it
 ;; cannot), with no autoFlush: their second argument is the charset.
 (define (make-print-writer args)
-  (let* ((t0 (if (pair? args) (car args) jolt-nil))
+  (let* ((t0 (wrapped-stream (if (pair? args) (car args) jolt-nil) "writer"))
          (rest (if (pair? args) (cdr args) '()))
          (file? (or (string? t0) (jolt-file? t0)))
          (auto? (and (not file?) (pair? rest) (jolt-truthy? (car rest))))
          (t (if file?
                 (pw-wrap-output-stream (host-new "java.io.FileOutputStream" t0) rest)
                 (pw-wrap-output-stream t0 (if (pair? rest) (cdr rest) '())))))
-    (make-jhost "print-writer" (vector t #f (pw-writer-target? t) auto? #f))))
+    (make-jstream "print-writer" (vector t #f (pw-writer-target? t) auto? #f) (stream-lock-over t))))
 (define (pw-auto-flush! self)
   (let ((st (jhost-state self)))
     (when (and (fx> (vector-length st) 3) (vector-ref st 3))
@@ -1223,11 +1265,13 @@
 (register-class-ctor! "PrintWriter" (lambda args (make-print-writer args)))
 (register-class-ctor! "java.io.PrintWriter" (lambda args (make-print-writer args)))
 (define (pw-print! self piece newline?)   ; print(char) too is text: write(s, 0, 1)
-  (pw-guarded self
-    (lambda ()
-      (when piece (pw-text! self piece))
-      (when newline? (pw-newline! self))))
-  (when newline? (pw-auto-flush! self)))
+  (stream-call self #f
+    (begin
+      (pw-guarded self
+        (lambda ()
+          (when piece (pw-text! self piece))
+          (when newline? (pw-newline! self))))
+      (when newline? (pw-auto-flush! self)))))
 (register-host-methods! "print-writer"
   ;; write takes (buf off len) and renders an int as its character; append takes
   ;; (csq start end) and renders everything as text. Sharing append-text between
@@ -1247,12 +1291,13 @@
         (cons "println(Object)" (println-row pw-print! print-object-piece))
         (cons "println([C)" (println-row pw-print! (print-chars-piece "buf")))
         (cons "append" (lambda (self x . rest)
-                         (pw-guarded self
-                           (lambda ()
-                             (cond
-                               ((and (null? rest) (char? x)) (pw-char! self (char->integer x)))
-                               ((and (null? rest) (jsurr? x)) (pw-char! self (jsurr-unit x)))
-                               (else (pw-text! self (writer-append-text self x rest))))))
+                         (cond
+                           ((and (null? rest) (or (char? x) (jsurr? x)))
+                            (let ((c (if (char? x) (char->integer x) (jsurr-unit x))))
+                              (stream-call self #f (pw-guarded self (lambda () (pw-char! self c))))))
+                           (else
+                            (let ((s (writer-append-text self x rest)))
+                              (stream-call self #f (pw-guarded self (lambda () (pw-text! self s)))))))
                          self))
         (cons "printf" (lambda (self a . rest)
                          (jvm-format-pieces a rest
@@ -1283,21 +1328,29 @@
 ;; none. close flushes, then calls close-fn if given; a second close does nothing.
 ;; (binding [*out* (PrintWriter-on f nil)] …) routes print/pr through it because
 ;; they write via the jhost's "write" method.
-;; State is #(buffer flush-fn close-fn closed?).
+;; State is #(buffer flush-fn close-fn closed?), the buffer a box with the pieces written
+;; since the last flush, newest first.
 (define (pwo-buf self) (vector-ref (jhost-state self) 0))
 (define (pwo-flush-fn self) (vector-ref (jhost-state self) 1))
 (define (pwo-close-fn self) (vector-ref (jhost-state self) 2))
 (define (pwo-closed? self) (vector-ref (jhost-state self) 3))
+(define (pwo-text self) (strings-append (reverse (unbox (pwo-buf self)))))
 (define (pwo-add! self s)
-  (set-box! (pwo-buf self) (string-append (unbox (pwo-buf self)) s)))
+  (unless (fx=? (string-length s) 0)
+    (stream-call self #t (set-box! (pwo-buf self) (cons s (unbox (pwo-buf self)))))))
 (define (pwo-flush! self)
   (let ((b (pwo-buf self)) (ff (pwo-flush-fn self)))
-    (unless (or (pwo-closed? self) (string=? (unbox b) ""))
-      (unless (jolt-nil? ff) (jolt-invoke ff (unbox b)))
-      (set-box! b ""))
+    (unless (or (pwo-closed? self) (null? (unbox b)))
+      (unless (jolt-nil? ff) (jolt-invoke ff (pwo-text self)))
+      (set-box! b '()))
     jolt-nil))
-(define (jolt-print-writer-on flush-fn close-fn)
-  (make-print-writer (list (make-jhost "print-writer-on" (vector (box "") flush-fn close-fn #f)))))
+(define jolt-print-writer-on
+  (case-lambda
+    ((flush-fn close-fn) (jolt-print-writer-on flush-fn close-fn #f))
+    ((flush-fn close-fn autoflush?)
+     (make-print-writer
+       (list (make-jstream "print-writer-on" (vector (box '()) flush-fn close-fn #f) (new-program-lock))
+             autoflush?)))))
 (register-host-methods! "print-writer-on"
   (list (cons "write" (lambda (self x . rest)
                         (pwo-add! self (sink-text self (writer-piece-range self x rest)))
@@ -1314,11 +1367,11 @@
                           (let ((cf (pwo-close-fn self)))
                             (unless (jolt-nil? cf) (jolt-invoke cf))))
                         jolt-nil))
-        (cons "toString" (lambda (self) (unbox (pwo-buf self))))))
+        (cons "toString" pwo-text)))
 (def-var! "clojure.core" "PrintWriter-on" jolt-print-writer-on)
 
 ;; ---- java.util.HashMap ------------------------------------------------------
-;; A mutable map keyed by jolt values (jolt-hash / Object.equals). State
+;; A mutable map keyed by jolt values (hm-hash / Object.equals). State
 ;; #(chez-hashtable key-order modcount) — a Properties adds its defaults and
 ;; writethrough after them. Slot 2 is HashMap's modCount: a new key, a removed
 ;; key and every clear (an empty map's too) bump it; a put over an existing key
@@ -1327,6 +1380,15 @@
 ;; Constructors: () | (capacity) | (capacity load-factor) [sizing args ignored] |
 ;; (Map m) [copy]. Enough of the Map surface for libraries that build a fast lookup
 ;; (malli's fast-registry: (doto (HashMap. 1024 0.25) (.putAll m)) then .get).
+;;
+;; [1 2], an (ArrayList. [1 2]) and a program's own List of the two are one key, as are a
+;; record and a map with its entries, so a collection is hashed by its hashCode, the one
+;; hash that all of those share, mixed as a string's is. A vector, map, set or record
+;; keeps it (natives-misc.ss). Among the other values equal ones have one hasheq.
+;; a hasheq as the table takes it: nonnegative, in 30 bits
+(define-syntax hm-spread-hasheq
+  (syntax-rules ()
+    ((_ e) (let ((h e)) (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF)))))
 (define (hm-hash k)
   ;; A keyword already holds its signed 32-bit hasheq. Keep the same
   ;; nonnegative hash as the general path (also used for iteration order).
@@ -1337,8 +1399,20 @@
         (if (and (fixnum? h) (fixnum? #x3FFFFFFF))
             (fxand (fxabs h) #x3FFFFFFF)
             (bitwise-and (abs h) #x3FFFFFFF)))
-      (let ((h (jolt-hash k)))
-        (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF))))
+      (if (or (string? k) (fixnum? k) (symbol-t? k) (flonum? k))
+          (hm-spread-hasheq (jolt-hash k))
+          (cond ((hm-kept-hashcode k) => hm-spread)
+                ((or (number? k) (not (hm-hashcode-key? k))) (hm-spread-hasheq (jolt-hash k)))
+                (else (hm-spread (jolt-java-hashcode k)))))))
+;; a hashCode, spread for a table that takes its low bits as HashMap.hash spreads it
+(define (hm-spread h)
+  (if (fixnum? #x3FFFFFFF)
+      (fxand (fxxor h (fxsrl (fxand h #xFFFFFFFF) 16)) #x3FFFFFFF)
+      (bitwise-and (bitwise-xor h (bitwise-arithmetic-shift-right h 16)) #x3FFFFFFF)))
+(define (hm-hashcode-key? k)
+  (or (jolt-coll? k) (jrec? k)
+      (if (jhost? k) (jutil-any-kind k)
+          (or (jreify? k) (jolt-sequential? k) (htable-sorted? k) (jolt-lazyseq? k)))))
 ;; The family's key equality. Chez calls a table's equivalence with the STORED
 ;; key first; the JDK's HashMap, LinkedHashMap, HashSet, WeakHashMap,
 ;; ConcurrentHashMap and Map.of/Set.of all test `k == key || key.equals(k)`,
@@ -1346,38 +1420,107 @@
 ;; symmetric equals; they differ for one that is not, such as a transient strong
 ;; probe that knows how to match a weakly held key that only matches its own kind
 ;; (replikativ/spindel#489). java.util.Hashtable asks the stored key
-;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss).
+;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss). Two keys of one
+;; bucket whose kept hashCodes differ are told apart by those, as the JDK does by the
+;; hash in its node, so a lookup rarely compares two collections that are not equal.
 (define (hm-key=? stored probe)
-  (or (eq? stored probe)
-      (and (not (and (keyword-t? probe) (keyword-t? stored)))
-           (objects-equals? probe stored))))
+  (cond ((eq? stored probe) #t)
+        ((keyword-t? probe) #f)
+        ((hm-kept-hashcode probe)
+         => (lambda (h)
+              (let ((s (hm-kept-hashcode stored)))
+                (and (or (not s) (= h s)) (objects-equals? probe stored)))))
+        (else (objects-equals? probe stored))))
+(define (hm-kept-hashcode k)
+  (cond ((pvec? k) (hash-slot-hashcode (pvec-hasheq k)))
+        ((pmap? k) (hash-slot-hashcode (pmap-hasheq k)))
+        ((jrec? k) (hash-slot-hashcode (jrec-hasheq k)))
+        ((pset? k) (hash-slot-hashcode (pset-hasheq k)))
+        (else #f)))
 (define (hm-tbl self) (vector-ref (jhost-state self) 0))
 ;; insertion order for iteration (seq/keySet/values/entrySet render
 ;; deterministically; the JVM's hash order is arbitrary, insertion order is the
 ;; deterministic superset jolt's small maps already use).
-;; The slot holds the keys newest first, as a plain list, until the map's first
-;; removal of a key that is not its newest (jolt-lfm8p: filtering the list then
-;; made every such remove linear in the map). Such a removal turns the slot into
-;; an hm-idx: the keys as cells (key . live?), newest first, and a table from key
-;; to cell. remove clears its key's cell and drops it from the table, a new key
-;; pushes a cell, and a walk keeps the live cells, so a returning key sits where
-;; it was last inserted, as before. Dead cells are swept once they outnumber live
-;; keys, keeping remove amortized O(1). A map that never removes, or only pops its
-;; newest key, keeps the plain list and pays nothing for this.
-(define-record-type hm-idx (fields (mutable cells) index (mutable dead)))
+;; The slot holds the keys newest first, as a plain list, until the map needs more of
+;; them: a walk of a large one (hm-keys-walk), which must not turn the list round each
+;; time it begins, or the removal of a key that is not the newest, for which filtering
+;; the list would be linear in the map. From then on it is an hm-order: OLD, the keys a
+;; walk has turned, oldest first, and NEW, those put since, newest first. A walk begins
+;; at OLD, and turns NEW behind it only when there are more in NEW, so that turning keeps
+;; a put amortized O(1). A removal takes a key off either end. The first one that finds
+;; its key at neither makes INDEX, and from there the lists hold cells (key . live?) and
+;; INDEX the cell of each key: a removal clears its key's cell and a walk passes it by,
+;; so a returning key sits where it was last inserted. Dead cells are swept once they
+;; outnumber live keys, keeping a removal amortized O(1). A small map that never removes
+;; keeps the plain list and pays nothing for this.
+;; Two threads may walk one map that neither writes, so a walk that turns the lists makes
+;; a new hm-order and stores it whole; only a put or a removal writes one in place.
+(define-record-type hm-order
+  (fields (mutable old) (mutable n-old) (mutable new) (mutable n-new) (mutable index) (mutable dead)))
 (define (hm-ord self) (vector-ref (jhost-state self) 1))
 (define (hm-ord! self v) (vector-set! (jhost-state self) 1 v))
-(define (hm-idx-live-keys o)            ; oldest first
-  (let loop ((cs (hm-idx-cells o)) (acc '()))
-    (cond ((null? cs) acc)
-          ((cdar cs) (loop (cdr cs) (cons (caar cs) acc)))
-          (else (loop (cdr cs) acc)))))
-(define (hm-idx-sweep! o)
-  (hm-idx-cells-set! o (filter cdr (hm-idx-cells o)))
-  (hm-idx-dead-set! o 0))
-(define (hm-list->idx self ks)          ; ks newest first, all live
+;; the keys (or cells) CS, dead ones left out, ahead of ACC in the opposite order
+(define (hm-turn cs ix acc)
+  (cond ((null? cs) acc)
+        ((and ix (not (cdar cs))) (hm-turn (cdr cs) ix acc))
+        (else (hm-turn (cdr cs) ix (cons (car cs) acc)))))
+(define (hm-order-turned o)
+  (let* ((ix (hm-order-index o))
+         (old (hm-turn (hm-turn (hm-order-old o) ix '()) ix (hm-turn (hm-order-new o) ix '()))))
+    (make-hm-order old (length old) '() 0 ix 0)))
+;; the map's hm-order, with OLD no shorter than NEW
+(define (hm-order-to-walk self)
+  (let ((o (hm-ord self)))
+    (define (keep! o) (memory-order-release) (hm-ord! self o) o)
+    (cond ((not (hm-order? o)) (keep! (make-hm-order (reverse o) (hashtable-size (hm-tbl self)) '() 0 #f 0)))
+          ((fx>? (hm-order-n-new o) (hm-order-n-old o)) (keep! (hm-order-turned o)))
+          (else o))))
+;; the live keys, oldest first, as a walk (jutil-colls.ss walk-on)
+(define (hm-order-walk o)
+  (let ((ks (walk-queue (hm-order-old o) (hm-order-new o))))
+    (if (hm-order-index o) (walk-project (lambda (c) (if (cdr c) (car c) walk-skip)) ks) ks)))
+;; what F answers of each of them, in a list
+(define (hm-order-map f o)
+  (let ((ix (hm-order-index o)))
+    (define (onto cs acc)
+      (cond ((null? cs) acc)
+            ((not ix) (onto (cdr cs) (cons (f (car cs)) acc)))
+            ((cdar cs) (onto (cdr cs) (cons (f (caar cs)) acc)))
+            (else (onto (cdr cs) acc))))
+    (onto (reverse (hm-order-old o)) (onto (hm-order-new o) '()))))
+(define (hm-order-index! self o)
   (let ((ix (hm-like-table self)))
-    (make-hm-idx (map (lambda (k) (let ((c (cons k #t))) (hashtable-set! ix k c) c)) ks) ix 0)))
+    (define (cells ks) (map-flat (lambda (k) (let ((c (cons k #t))) (hashtable-set! ix k c) c)) ks))
+    (hm-order-old-set! o (cells (hm-order-old o)))
+    (hm-order-new-set! o (cells (hm-order-new o)))
+    (hm-order-index-set! o ix)
+    ix))
+;; takes K, which SAME? knows its own by, out of the order
+(define (hm-order-drop! self o k same?)
+  (define (pop-new!)
+    (hm-order-new-set! o (cdr (hm-order-new o))) (hm-order-n-new-set! o (fx- (hm-order-n-new o) 1)))
+  (define (pop-old!)
+    (hm-order-old-set! o (cdr (hm-order-old o))) (hm-order-n-old-set! o (fx- (hm-order-n-old o) 1)))
+  (define (drop-cell! ix)
+    (let ((c (hashtable-ref ix k #f)) (new (hm-order-new o)) (old (hm-order-old o)))
+      (when c
+        (hashtable-delete! ix k)
+        (set-cdr! c #f)
+        (cond ((and (pair? new) (eq? c (car new))) (pop-new!))
+              ;; the dead ones behind it go too, so that a walk begins at a live key
+              ((and (pair? old) (eq? c (car old)))
+               (let loop ()
+                 (pop-old!)
+                 (when (and (pair? (hm-order-old o)) (not (cdar (hm-order-old o)))) (loop))))
+              (else
+               (hm-order-dead-set! o (fx+ (hm-order-dead o) 1))
+               (when (fx>? (hm-order-dead o) (fx+ (hashtable-size (hm-tbl self)) 32))
+                 (hm-ord! self (hm-order-turned o))))))))
+  (let ((new (hm-order-new o)) (old (hm-order-old o)) (ix (hm-order-index o)))
+    (cond (ix (drop-cell! ix))
+          ((and (pair? new) (same? (car new) k)) (pop-new!))
+          ((and (pair? old) (same? (car old) k)) (pop-old!))
+          (else (drop-cell! (hm-order-index! self o))))))
 ;; slot 3 is a ConcurrentHashMap's claims (chm-claim!); '() elsewhere
 (define (hm-state tbl ord) (vector tbl ord 0 '()))
 ;; A ConcurrentHashMap's state adds slot 4, its private monitor, which every
@@ -1426,17 +1569,26 @@
 ;; view's iterator checks), and its keys come from the table, in the table's
 ;; order, as the JDK's come in hash order.
 (define (hm-weak? self) (hashtable-weak? (hm-tbl self)))
-(define (hm-note-key! self k)
-  (when (not (hashtable-contains? (hm-tbl self) k))
+(define hm-absent (list 'hm-absent))
+;; K mapped to V, and last in the key order when it is new. Answers the value it had, nil
+;; for none.
+(define (hm-put! self k v)
+  (let ((old (hashtable-ref (hm-tbl self) k hm-absent)))
+    (cond ((eq? old hm-absent) (hm-put-new! self k v) jolt-nil)
+          (else (hashtable-set! (hm-tbl self) k v) old))))
+;; The tables hash K before the order lists it, for K may be the collection itself.
+(define (hm-put-new! self k v)
+  (let* ((o (hm-ord self))
+         (ix (and (hm-order? o) (hm-order-index o)))
+         (cell (if ix (cons k #t) k)))
+    (when ix (hashtable-set! ix k cell))
+    (hashtable-set! (hm-tbl self) k v)
     (hm-bump! self)
-    (if (hm-weak? self)
-        (hm-ord! self (list 'v))
-        (let ((o (hm-ord self)))
-          (if (hm-idx? o)
-              (let ((c (cons k #t)))
-                (hashtable-set! (hm-idx-index o) k c)
-                (hm-idx-cells-set! o (cons c (hm-idx-cells o))))
-              (hm-ord! self (cons k o)))))))
+    (cond ((hm-weak? self) (hm-ord! self (list 'v)))
+          ((hm-order? o)
+           (hm-order-n-new-set! o (fx+ (hm-order-n-new o) 1))
+           (hm-order-new-set! o (cons cell (hm-order-new o))))
+          (else (hm-ord! self (cons k o))))))
 ;; values compare as the map's keys do: by identity in an IdentityHashMap
 (define (hm-veq? self a b)
   (if (eq? (hashtable-equivalence-function (hm-tbl self)) eq?) (eq? a b) (objects-equals? a b)))
@@ -1459,27 +1611,10 @@
   ;; equivalence (two equal keys are two keys in an IdentityHashMap).
   (if (hm-weak? self)
       (hm-ord! self (list 'v))
-      (let ((o (hm-ord self)))
-        (if (hm-idx? o)
-            (let ((c (hashtable-ref (hm-idx-index o) k #f)))
-              (when c
-                (hashtable-delete! (hm-idx-index o) k)
-                (if (eq? c (car (hm-idx-cells o)))
-                    (hm-idx-cells-set! o (cdr (hm-idx-cells o)))
-                    (let ((n (fx+ (hm-idx-dead o) 1)))
-                      (set-cdr! c #f)
-                      (hm-idx-dead-set! o n)
-                      (when (fx>? n (fx+ (hashtable-size (hm-tbl self)) 32)) (hm-idx-sweep! o))))))
-            (cond ((null? o))
-                  (((hashtable-equivalence-function (hm-tbl self)) (car o) k) (hm-ord! self (cdr o)))
-                  (else
-                   ;; k's entry is still in the list: index the rest, then k's
-                   ;; cell goes dead like any later removal's
-                   (let* ((ix (hm-list->idx self o)) (c (hashtable-ref (hm-idx-index ix) k #f)))
-                     (hashtable-delete! (hm-idx-index ix) k)
-                     (set-cdr! c #f)
-                     (hm-idx-dead-set! ix 1)
-                     (hm-ord! self ix))))))))
+      (let ((o (hm-ord self)) (same? (hashtable-equivalence-function (hm-tbl self))))
+        (cond ((null? o))
+              ((and (pair? o) (same? (car o) k)) (hm-ord! self (cdr o)))
+              (else (hm-order-drop! self (hm-order-to-walk self) k same?))))))
 (define (hm-clear! self)
   (when hm-detach-hook (hm-detach-hook self hm-detach-hook))
   (hm-bump! self)
@@ -1505,7 +1640,19 @@
       (map-flat cdr (list-sort (lambda (a b) (< (car a) (car b)))
                           (map-flat (lambda (k) (cons (hm-hash k) k)) (vector->list (hashtable-keys (hm-tbl self))))))
       (let ((o (hm-ord self)))
-        (if (hm-idx? o) (hm-idx-live-keys o) (reverse o)))))
+        (if (hm-order? o) (hm-order-map jutil-identity o) (reverse o)))))
+;; The map's keys as a walk (jutil-colls.ss walk-on), taken under its lock where
+;; hm-keys-ordered is. A small map's are read whole, and so are a WeakHashMap's.
+(define (hm-reads-whole? self) (or (fx<=? (hashtable-size (hm-tbl self)) 64) (hm-weak? self)))
+(define (hm-keys-walk self)
+  (define (walk) (hm-order-walk (hm-order-to-walk self)))
+  (cond ((hm-reads-whole? self) (hm-keys-ordered self))
+        ((hm-chm? self) (with-chm self (walk)))
+        ((hm-props? self) (with-props self (walk)))
+        (else (walk))))
+;; what F answers of each key, as a walk
+(define (hm-keys-walk-map self f)
+  (if (hm-reads-whole? self) (hm-keys-ordered-map self f) (walk-project f (hm-keys-walk self))))
 ;; (map f (hm-keys-ordered self)) in one pass: the newest-first key list folds
 ;; straight into an oldest-first result, with no reversed copy to map over.
 ;; Under the map's lock where hm-keys-ordered takes one.
@@ -1514,11 +1661,8 @@
     (if (hm-weak? self)
         (map f (hm-keys-ordered* self))
         (let ((o (hm-ord self)))
-          (if (hm-idx? o)
-              (let loop ((cs (hm-idx-cells o)) (acc '()))
-                (cond ((null? cs) acc)
-                      ((cdar cs) (loop (cdr cs) (cons (f (caar cs)) acc)))
-                      (else (loop (cdr cs) acc))))
+          (if (hm-order? o)
+              (hm-order-map f o)
               (let loop ((ks o) (acc '()))
                 (if (null? ks) acc (loop (cdr ks) (cons (f (car ks)) acc))))))))
   (cond ((hm-chm? self) (with-chm self (walk)))
@@ -1531,17 +1675,12 @@
 ;; be map-like through one of them and opaque through another.
 (define-jhost-tag-pred (hm-hashmap? t)
   (or (string=? t "hashmap") (string=? t "properties") (string=? t "chm")
-      (string=? t "jx-weak-hashmap") (string=? t "jx-identity-hashmap")))
+      (string=? t "jx-weak-hashmap") (string=? t "jx-identity-hashmap")
+      (string=? t "jolt-env-map")))
 (define (hm-copy-into-ordered! self src)  ; copy a jolt map or hashmap, keeping insertion order
   (if (hm-hashmap? src)
-      (for-each (lambda (kv)
-                  (hm-note-key! self (car kv))
-                  (hashtable-set! (hm-tbl self) (car kv) (cdr kv)))
-                (hm-pairs-ordered src))
-      (for-each (lambda (e)
-                  (hm-note-key! self (jolt-nth e 0))
-                  (hashtable-set! (hm-tbl self) (jolt-nth e 0) (jolt-nth e 1)))
-                (jutil-map-arg-elems src))))
+      (for-each (lambda (kv) (hm-put! self (car kv) (cdr kv))) (hm-pairs-ordered src))
+      (for-each (lambda (e) (hm-put! self (jolt-nth e 0) (jolt-nth e 1))) (jutil-map-arg-elems src))))
 (register-class-ctor! "HashMap"
   (let ((new (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash hm-key=?) '())))))
     (case-lambda
@@ -1590,9 +1729,7 @@
       (apply jolt-fi-call f method args)))
 ;; jolt-fi-call (records-dispatch.ss) calls the java.util.function argument.
 (define hashmap-methods
-  (list (cons "put" (lambda (self k v) (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
-                                          (hm-note-key! self k)
-                                          (hashtable-set! (hm-tbl self) k v) old)))
+  (jutil-fn-rows (list (cons "put" hm-put!)
         (cons "get" (lambda (self k) (hashtable-ref (hm-tbl self) k jolt-nil)))
         (cons "getOrDefault" (lambda (self k d) (hashtable-ref (hm-tbl self) k d)))
         ;; The java.util.Map default methods. A mapping to null counts as absent,
@@ -1604,15 +1741,13 @@
         (cons "putIfAbsent" (lambda (self k v)
           (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
             (if (jolt-nil? old)
-                (begin (hm-note-key! self k) (hashtable-set! (hm-tbl self) k v) jolt-nil)
+                (begin (hm-put! self k v) jolt-nil)
                 old))))
         (cons "computeIfAbsent" (lambda (self k f)
           (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
             (if (jolt-nil? old)
                 (let ((v (hm-apply-checked self f "apply" k)))
-                  (unless (jolt-nil? v)
-                    (hm-note-key! self k)
-                    (hashtable-set! (hm-tbl self) k v))
+                  (unless (jolt-nil? v) (hm-put! self k v))
                   v)
                 old))))
         (cons "computeIfPresent" (lambda (self k f)
@@ -1622,12 +1757,11 @@
                 (let ((v (hm-apply-checked self f "apply" k old)))
                   (if (jolt-nil? v)
                       (begin (hashtable-delete! (hm-tbl self) k) (hm-drop-key! self k) jolt-nil)
-                      (begin (hashtable-set! (hm-tbl self) k v) v)))))))
+                      (begin (hm-put! self k v) v)))))))
         (cons "compute" (lambda (self k f)
           (let* ((old (hashtable-ref (hm-tbl self) k jolt-nil))
                  (v (hm-apply-checked self f "apply" k old)))
-            (cond ((not (jolt-nil? v))
-                   (hm-note-key! self k) (hashtable-set! (hm-tbl self) k v) v)
+            (cond ((not (jolt-nil? v)) (hm-put! self k v) v)
                   ;; a nil result removes a key that is present, mapped to nil included
                   ((not (hashtable-contains? (hm-tbl self) k)) jolt-nil)
                   (else (hashtable-delete! (hm-tbl self) k) (hm-drop-key! self k) jolt-nil)))))
@@ -1635,18 +1769,23 @@
           (check-merge-args! v f)
           (let* ((old (hashtable-ref (hm-tbl self) k jolt-nil))
                  (v (if (jolt-nil? old) v (hm-apply-checked self f "apply" old v))))
-            (cond ((not (jolt-nil? v)) (hm-note-key! self k) (hashtable-set! (hm-tbl self) k v) v)
+            (cond ((not (jolt-nil? v)) (hm-put! self k v) v)
                   ;; an absent key stays absent, the key order untouched
                   ((not (hashtable-contains? (hm-tbl self) k)) jolt-nil)
                   (else (hashtable-delete! (hm-tbl self) k) (hm-drop-key! self k) jolt-nil)))))
         ;; replace only touches a key that is already mapped — including one
         ;; mapped to nil, which is why this asks containsKey rather than reading
         ;; the value like putIfAbsent does.
-        (cons "replace" (lambda (self k v)
-          (if (hashtable-contains? (hm-tbl self) k)
-              (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
-                (hashtable-set! (hm-tbl self) k v) old)
-              jolt-nil)))
+        (cons "replace" (case-lambda
+          ((self k v)
+           (if (hashtable-contains? (hm-tbl self) k)
+               (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
+                 (hashtable-set! (hm-tbl self) k v) old)
+               jolt-nil))
+          ((self k old v)
+           (let ((cur (hashtable-ref (hm-tbl self) k hm-absent)))
+             (and (not (eq? cur hm-absent)) (objects-equals? cur old)
+                  (begin (hashtable-set! (hm-tbl self) k v) #t))))))
         (cons "forEach" (lambda (self f)
           (hm-walk self (lambda (k v) (jolt-fi-call f "accept" k v)))))
         ;; Map.replaceAll(BiFunction): every value becomes f(key, value); a key
@@ -1687,7 +1826,7 @@
         ;; the JDK's HashMap$KeySet / $Values / $EntrySet are
         (cons "keySet" (lambda (self) (jutil-view self 0 (lambda () (make-jhost "jx-hm-keyset" (vector self))))))
         (cons "values" (lambda (self) (jutil-view self 1 (lambda () (make-jhost "jx-hm-values" (vector self))))))
-        (cons "entrySet" (lambda (self) (jutil-view self 2 (lambda () (make-jhost "jx-hm-entryset" (vector self))))))))
+        (cons "entrySet" (lambda (self) (jutil-view self 2 (lambda () (make-jhost "jx-hm-entryset" (vector self)))))))))
 (register-host-methods! "hashmap" hashmap-methods)
 (register-host-methods! "jx-weak-hashmap" hashmap-methods)
 (register-host-methods! "jx-identity-hashmap" hashmap-methods)
@@ -1745,8 +1884,7 @@
     (append own
             (filter (lambda (k) (not (hashtable-contains? (hm-tbl self) k))) inherited))))
 (define (props-put! self k v)
-  (hm-note-key! self k)
-  (hashtable-set! (hm-tbl self) k v)
+  (hm-put! self k v)
   (let ((wt (props-writethrough self)))
     (when wt (jolt-with-mutex sys-prop-mu (hashtable-set! wt k (jolt-str-piece v))))))
 ;; --- Properties.load ---------------------------------------------------------
@@ -1891,6 +2029,39 @@
         (drain-reader x)))
   jolt-nil)
 
+;; The mappings are in a ConcurrentHashMap on the JDK, which takes no null: how many of
+;; a method's leading arguments may not be one. remove(key, null) removes nothing.
+(define props-non-null
+  '(("get" . 1) ("getOrDefault" . 1) ("containsKey" . 1) ("containsValue" . 1) ("contains" . 1)
+    ("getProperty" . 1) ("remove" . 1) ("put" . 2) ("putIfAbsent" . 2) ("setProperty" . 2)
+    ("replace" . 3) ("computeIfAbsent" . 2) ("computeIfPresent" . 2) ("compute" . 2) ("merge" . 3)))
+(define (props-refusing-null n proc)
+  (make-arity-wrapper-procedure
+    (case-lambda
+      ((self a) (jutil-need-arg a) (proc self a))
+      ((self a b)
+       (jutil-need-arg a)
+       (when (fx>? n 1) (jutil-need-arg b))
+       (proc self a b))
+      ((self a b c)
+       (jutil-need-arg a)
+       (when (fx>? n 1) (jutil-need-arg b))
+       (when (fx>? n 2) (jutil-need-arg c))
+       (proc self a b c))
+      ((self . r) (apply proc self r)))
+    (procedure-arity-mask proc)
+    #f))
+;; What else changes a map does so in a System/getProperties through its own put and
+;; remove (Map's default methods, coll-defaults.ss), which send the change on.
+(define props-by-put
+  '("putIfAbsent" "replace" "replaceAll" "computeIfAbsent" "computeIfPresent" "compute" "merge"))
+(define (props-sending-on name proc)
+  (make-arity-wrapper-procedure
+    (lambda (self . args)
+      (apply (if (props-writethrough self) (cd-map-default name (length args)) proc) self args))
+    (procedure-arity-mask proc)
+    #f))
+
 ;; the System properties' writethrough table (host-static-methods.ss) is shared
 ;; with System/setProperty, so its writes take that table's mutex
 (define props-methods
@@ -1898,8 +2069,8 @@
     hashmap-methods
     (list
       (cons "load" props-load)
-      (cons "getProperty" (lambda (self k . dflt)
-                            (props-string-ref self k (if (pair? dflt) (car dflt) jolt-nil))))
+      (cons "getProperty" (case-lambda ((self k) (props-string-ref self k jolt-nil))
+                                       ((self k dflt) (props-string-ref self k dflt))))
       ;; setProperty delegates to put on the JVM, so it returns THIS object's
       ;; previous value and never the one it was shadowing in the defaults.
       (cons "setProperty" (lambda (self k v)
@@ -1909,6 +2080,14 @@
       (cons "put" (lambda (self k v)
                     (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
                       (props-put! self k v) old)))
+      (cons "putAll" (lambda (self m)
+                       (for-each (lambda (e)
+                                   (let ((k (jolt-nth e 0)) (v (jolt-nth e 1)))
+                                     (jutil-need-arg k)
+                                     (jutil-need-arg v)
+                                     (props-put! self k v)))
+                                 (jutil-map-arg-elems m))
+                       jolt-nil))
       (cons "remove" (letrec ((rm (case-lambda
                                     ((self k)
                                      (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
@@ -1935,7 +2114,11 @@
             (lambda (self) (apply jolt-hash-set
                              (filter (lambda (k) (string? (props-string-ref self k #f)))
                                      (props-names self)))))
-      (cons "propertyNames" (lambda (self) (list->cseq (props-names self))))
+      (cons "propertyNames" (lambda (self) (seq-enumeration (list->cseq (props-names self)))))
+      ;; Hashtable's, over the object's own mappings
+      (cons "keys" (lambda (self) (seq-enumeration (list->cseq (hm-keys-ordered self)))))
+      (cons "elements" (lambda (self) (seq-enumeration (list->cseq (map-flat cdr (hm-pairs-ordered self))))))
+      (cons "contains" (cdr (assoc "containsValue" hashmap-methods)))
       (cons "clone" (lambda (self)
                       (let ((c (if (props-defaults self) (make-properties-jhost (props-defaults self)) (make-properties-jhost))))
                         (hm-copy-into-ordered! c self)
@@ -1956,22 +2139,30 @@
     (procedure-arity-mask proc)
     #f))
 (register-host-methods! "properties"
-  (map (lambda (m) (if (member (car m) props-synchronized) (cons (car m) (props-locked (cdr m))) m))
+  (map (lambda (m)
+         (let* ((name (car m))
+                (f (if (member name props-by-put) (props-sending-on name (cdr m)) (cdr m)))
+                (f (if (member name props-synchronized) (props-locked f) f))
+                (n (assoc name props-non-null)))
+           (cons name (if n (props-refusing-null (cdr n) f) f))))
        props-methods))
-(register-class-ctor! "Properties"
-  (lambda args (apply make-properties-jhost args)))
-(register-class-ctor! "java.util.Properties"
-  (lambda args (apply make-properties-jhost args)))
+;; (), (initialCapacity), (Properties defaults)
+(define properties-ctor
+  (case-lambda
+    (() (make-properties-jhost))
+    ((x) (cond ((jolt-nil? x) (make-properties-jhost))
+               ((ctor-int-arg? x) (ctor-capacity x "initial capacity") (make-properties-jhost))
+               ((rd-instance-of? "java.util.Properties" x) (make-properties-jhost x))
+               (else (throw-no-ctor "java.util.Properties"))))))
+(register-class-ctor! "Properties" properties-ctor)
+(register-class-ctor! "java.util.Properties" properties-ctor)
 ;; System/getProperties: real entries, so get/count/seq see them as on the JVM,
 ;; recomputed per call so user.dir and java.class.path stay current, with writes
 ;; going through to the override store.
 (define (make-system-properties m override-tbl)
   (let ((self (props-own-monitor!
                 (make-jhost "properties" (props-state (make-hashtable hm-hash hm-key=?) (quote ()) #f override-tbl)))))
-    (for-each (lambda (e)
-                (hm-note-key! self (jolt-nth e 0))
-                (hashtable-set! (hm-tbl self) (jolt-nth e 0) (jolt-nth e 1)))
-              (seq->list (jolt-seq m)))
+    (for-each (lambda (e) (hm-put! self (jolt-nth e 0) (jolt-nth e 1))) (seq->list (jolt-seq m)))
     self))
 
 ;; java.util.concurrent.ConcurrentHashMap — the HashMap shim's storage under a
@@ -2041,7 +2232,7 @@
 ;; under the monitor: k mapped to v, or to nothing when v is nil
 (define (chm-store! self k v)
   (let ((t (hm-tbl self)))
-    (cond ((not (jolt-nil? v)) (hm-note-key! self k) (hashtable-set! t k v))
+    (cond ((not (jolt-nil? v)) (hm-put! self k v))
           ((hashtable-contains? t k) (hashtable-delete! t k) (hm-drop-key! self k)))
     v))
 (define chm-reserve (list 'reserve))
@@ -2081,6 +2272,9 @@
             (if (hm-hashmap? m)
                 (map-flat (lambda (kv) (make-map-entry (car kv) (cdr kv))) (hm-pairs-ordered m))
                 (jutil-map-arg-elems m))))
+(define (chm-has-value? self v)
+  (when (jolt-nil? v) (chm-npe!))
+  (and (exists (lambda (kv) (objects-equals? v (cdr kv))) (hm-pairs-ordered self)) #t))
 ;; hashmap's methods, refusing a null key or value as ConcurrentHashMap does;
 ;; fixed arities, so a call allocates nothing for the check
 (register-host-methods! "chm"
@@ -2096,9 +2290,8 @@
                   (cons "get" (lambda (self k) (when (jolt-nil? k) (chm-npe!)) (hashtable-ref (hm-tbl self) k jolt-nil)))
                   (cons "getOrDefault" (lambda (self k d) (when (jolt-nil? k) (chm-npe!)) (hashtable-ref (hm-tbl self) k d)))
                   (cons "containsKey" (lambda (self k) (when (jolt-nil? k) (chm-npe!)) (if (hashtable-contains? (hm-tbl self) k) #t #f)))
-                  (cons "containsValue" (lambda (self v)
-                                          (when (jolt-nil? v) (chm-npe!))
-                                          (if (exists (lambda (kv) (objects-equals? v (cdr kv))) (hm-pairs-ordered self)) #t #f)))
+                  (cons "containsValue" chm-has-value?)
+                  (cons "contains" chm-has-value?)
                   (cons "mappingCount" (lambda (self) (hashtable-size (hm-tbl self))))
                   (cons "remove" (case-lambda
                                    ((self k) (when (jolt-nil? k) (chm-npe!))
@@ -2150,6 +2343,7 @@
                   ;; meanwhile, when f sees the new one, as the JDK's replaceNode
                   ;; loop does; f runs with the monitor let go
                   (cons "replaceAll" (lambda (self f)
+                                       (jutil-need-arg f)
                                        (for-each (lambda (kv)
                                                    (let loop ((v (cdr kv)))
                                                      (let ((nv (jolt-fi-call f "apply" (car kv) v)))
@@ -2209,12 +2403,11 @@
     ((long) "atomic-long")
     ((boolean) "atomic-boolean")
     (else "atomic-reference")))
-(define atomic-tags '("atomic-integer" "atomic-long" "atomic-boolean" "atomic-reference"))
 ;; A jhost is a nongenerative record, so an atomic written into a jolt image
 ;; travels with its tag STRING, and this build still reads image formats 2 to 7.
 ;; Every atomic dumped before the tag split carries the old shared "atomic", and
 ;; a tag with no method table answers no method at all — the restored cell would
-;; be inert. Registering the same table under it keeps those images working
+;; be inert. Registering every method under it keeps those images working
 ;; exactly as they did: the methods read the kind out of the state, and an old
 ;; atomic reports :object to (class x) there, as it always has (there is one FQN
 ;; per tag, and the old tag names four classes).
@@ -2254,22 +2447,42 @@
            (next (atomic-wrap self (+ old delta))))
       (set-box! (atomic-box self) next)
       (if return-old? old next))))
+;; Whether compareAndSet finds the value it expects.
+(define (atomic-same? self current expected)
+  (case (atomic-kind self)
+    ((reference boolean) (eq? current expected))
+    ((integer long) (= current expected))
+    (else #f)))
 ;; CAS under the atomic's mutex. updateAndGet/getAndUpdate run the user fn
 ;; LOCK-FREE in a CAS retry loop (JVM parity), so the fn may re-enter the same
 ;; atomic; a mutex-held fn deadlocked on the non-recursive Chez mutex there
 ;; (PSL R4 cluster 4).
 (define (atomic-cas! self o n)
-  (let* ((kind (atomic-kind self))
-         (expected (atomic-convert self o))
-         (next (atomic-convert self n)))
+  (let ((expected (atomic-convert self o))
+        (next (atomic-convert self n)))
+    (jolt-with-mutex (atomic-lock self)
+      (if (atomic-same? self (unbox (atomic-box self)) expected)
+          (begin (set-box! (atomic-box self) next) #t)
+          #f))))
+;; compareAndExchange: the value that was there, EXPECTED itself when N replaced it.
+(define (atomic-exchange! self o n)
+  (let ((expected (atomic-convert self o))
+        (next (atomic-convert self n)))
     (jolt-with-mutex (atomic-lock self)
       (let ((current (unbox (atomic-box self))))
-        (if (case kind
-              ((reference boolean) (eq? current expected))
-              ((integer long) (= current expected))
-              (else #f))
-            (begin (set-box! (atomic-box self) next) #t)
-            #f)))))
+        (when (atomic-same? self current expected) (set-box! (atomic-box self) next))
+        current))))
+;; The members that read, write and compare-and-set, with the JDK's memory-order
+;; variants of each. The variants are the strong operation here: every access is
+;; ordered by the mutex or by the release barrier of a plain set, which is more
+;; than any of them promises. The atomic arrays take them too (atomic-arrays.ss).
+(define (atomic-access-methods get set cas exchange)
+  (define (named f . names) (map (lambda (nm) (cons nm f)) names))
+  (append (named get "get" "getPlain" "getOpaque" "getAcquire")
+          (named set "set" "lazySet" "setPlain" "setOpaque" "setRelease")
+          (named cas "compareAndSet" "weakCompareAndSet" "weakCompareAndSetPlain"
+                 "weakCompareAndSetVolatile" "weakCompareAndSetAcquire" "weakCompareAndSetRelease")
+          (named exchange "compareAndExchange" "compareAndExchangeAcquire" "compareAndExchangeRelease")))
 ;; updateAndGet / getAndUpdate / accumulateAndGet / getAndAccumulate: F runs
 ;; LOCK-FREE in a CAS retry loop (JVM parity), so it may re-enter the same atomic.
 ;; atomic-cas! re-normalizes V and N, which keeps every CAS caller behind one
@@ -2303,28 +2516,35 @@
             '("AtomicLong" "java.util.concurrent.atomic.AtomicLong"))
   (for-each (lambda (n) (register-class-ctor! n bool-ctor))
             '("AtomicBoolean" "java.util.concurrent.atomic.AtomicBoolean")))
-;; The four tags share ONE method table — the methods read the kind out of the
-;; state, so nothing here is per-class.
-(let ((atomic-methods
-  (list (cons "get" (lambda (self) (unbox (atomic-box self))))
-        ;; Serialization of the plain set method against read-modify-write
-        ;; methods is a separate concern. Preserve its current write boundary
-        ;; here while ensuring conversion completes before state changes.
-        (cons "set" (lambda (self v)
-          (let ((next (atomic-convert self v)))
-            ;; set is a volatile write: what was built before it is visible to
-            ;; a get on another thread
-            (memory-order-release)
-            (set-box! (atomic-box self) next)
-            jolt-nil)))
+;; The methods read the kind out of the state, so the four tags share them, and
+;; each tag takes the ones its class has: AtomicBoolean has no update members and
+;; only the two numbers have arithmetic.
+(let* ((access
+  (append
+   (atomic-access-methods
+     (lambda (self) (unbox (atomic-box self)))
+     ;; Serialization of the plain set method against read-modify-write
+     ;; methods is a separate concern. Preserve its current write boundary
+     ;; here while ensuring conversion completes before state changes.
+     (lambda (self v)
+       (let ((next (atomic-convert self v)))
+         ;; set is a volatile write: what was built before it is visible to
+         ;; a get on another thread
+         (memory-order-release)
+         (set-box! (atomic-box self) next)
+         jolt-nil))
+     (lambda (self o n) (atomic-cas! self o n))
+     (lambda (self o n) (atomic-exchange! self o n)))
+   (list
         (cons "getAndSet" (lambda (self v)
           (let ((next (atomic-convert self v)))
             (jolt-with-mutex (atomic-lock self)
               (let ((o (unbox (atomic-box self))))
                 (set-box! (atomic-box self) next)
                 o)))))
-        (cons "compareAndSet" (lambda (self o n) (atomic-cas! self o n)))
-        (cons "updateAndGet" (lambda (self f)
+        (cons "toString" (lambda (self) (java-string-of (unbox (atomic-box self))))))))
+       (update
+  (list (cons "updateAndGet" (lambda (self f)
           (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v)) #f)))
         (cons "getAndUpdate" (lambda (self f)
           (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v)) #t)))
@@ -2333,8 +2553,9 @@
             (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v x)) #f))))
         (cons "getAndAccumulate" (lambda (self x f)
           (let ((x (atomic-convert self x)))
-            (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v x)) #t))))
-        (cons "incrementAndGet"
+            (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v x)) #t))))))
+       (arithmetic
+  (list (cons "incrementAndGet"
           (lambda (self) (atomic-numeric-transition! self 1 #f)))
         (cons "decrementAndGet"
           (lambda (self) (atomic-numeric-transition! self -1 #f)))
@@ -2352,10 +2573,11 @@
           (if (eq? (atomic-kind self) 'long)
               (jolt-unchecked-int (unbox (atomic-box self)))
               (jnum->exact (unbox (atomic-box self))))))
-        (cons "longValue" (lambda (self) (jnum->exact (unbox (atomic-box self)))))
-        (cons "toString" (lambda (self) (java-string-of (unbox (atomic-box self))))))))
-  (for-each (lambda (t) (register-host-methods! t atomic-methods))
-            (cons atomic-legacy-tag atomic-tags)))
+        (cons "longValue" (lambda (self) (jnum->exact (unbox (atomic-box self))))))))
+  (register-host-methods! "atomic-boolean" access)
+  (register-host-methods! "atomic-reference" (append access update))
+  (for-each (lambda (t) (register-host-methods! t (append access update arithmetic)))
+            (list "atomic-integer" "atomic-long" atomic-legacy-tag)))
 ;; java.util.Collections/unmodifiable* and synchronized*, and the empty and
 ;; fixed collections, are in jutil-views.ss.
 
@@ -2364,6 +2586,7 @@
 ;; Enumeration (a StringTokenizer, a reify) into a fresh ArrayList. Running
 ;; past the end is NoSuchElementException with no message, as the JDK's.
 (define (seq-enum-rest self) (vector-ref (jhost-state self) 0))
+(define (seq-enumeration c) (make-jhost "seq-enumeration" (vector (jolt-seq c))))
 (register-host-methods! "seq-enumeration"
   (list (cons "hasMoreElements" (lambda (self) (not (jolt-nil? (seq-enum-rest self)))))
         (cons "nextElement"
@@ -2373,10 +2596,10 @@
                   (vector-set! (jhost-state self) 0 (jolt-next s))
                   (jolt-first s))))))
 (register-class-statics! "java.util.Collections"
-  (list (cons "enumeration"
-              (lambda (c) (make-jhost "seq-enumeration" (vector (jolt-seq c)))))
+  (list (cons "enumeration" (lambda (c) (jutil-need-coll c) (seq-enumeration c)))
         (cons "list"
               (lambda (e)
+                (jutil-need-instance e "java.util.Enumeration")
                 (let loop ((acc '()))
                   (if (jolt-truthy? (record-method-dispatch e "hasMoreElements" jolt-nil))
                       (loop (cons (record-method-dispatch e "nextElement" jolt-nil) acc))
@@ -2387,13 +2610,12 @@
 (define-jhost-tag-pred (hs-hashset? t) (string=? t "hashset"))
 (define (hs->list self) (hm-keys-ordered self))
 (define (make-hs tag elems)
-  (let* ((ht (make-hashtable hm-hash hm-key=?))
-         (self (make-jhost tag (hm-state ht '()))))
-    (for-each (lambda (e)
-                (hm-note-key! self e)
-                (hashtable-set! ht e #t))
-              elems)
+  (let ((self (make-jhost tag (hm-state (make-hashtable hm-hash hm-key=?) '()))))
+    (for-each (lambda (x) (hs-add! self x)) elems)
     self))
+(define (hs-add! self x)
+  (and (not (hashtable-contains? (hm-tbl self) x))
+       (begin (hm-put-new! self x #t) #t)))
 (define hs-ctor
   (case-lambda
     (() (make-hs "hashset" '()))
@@ -2422,36 +2644,23 @@
 (register-class-statics! "java.util.LinkedHashSet"
   (list (cons "newHashSet" (host-static-ref "java.util.HashSet" "newHashSet"))))
 
+(define (hs-remove! self x)
+  (and (hashtable-contains? (hm-tbl self) x)
+       (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)))
 (register-host-methods! "hashset"
-  (list (cons "add" (lambda (self x) (let ((had (hashtable-contains? (hm-tbl self) x)))
-                                        (hm-note-key! self x)
-                                        (hashtable-set! (hm-tbl self) x #t) (not had))))
+  (list (cons "add" hs-add!)
         ;; an absent element changes nothing, the modCount included
-        (cons "remove" (lambda (self x) (and (hashtable-contains? (hm-tbl self) x)
-                                             (begin (hashtable-delete! (hm-tbl self) x)
-                                                    (hm-drop-key! self x) #t))))
+        (cons "remove" hs-remove!)
         (cons "contains" (lambda (self x) (if (hashtable-contains? (hm-tbl self) x) #t #f)))
         (cons "addAll" (lambda (self c)
-                         (fold-left (lambda (ch x)
-                                      (if (hashtable-contains? (hm-tbl self) x)
-                                          ch
-                                          (begin (hm-note-key! self x) (hashtable-set! (hm-tbl self) x #t) #t)))
-                                    #f (jutil-arg-elems c))))
+                         (fold-left (lambda (ch x) (or (hs-add! self x) ch)) #f (jutil-arg-elems c))))
         (cons "containsAll" (lambda (self c)
                               (for-all (lambda (x) (hashtable-contains? (hm-tbl self) x)) (jutil-arg-elems c))))
         (cons "removeAll" (lambda (self c)
-                            (fold-left (lambda (ch x)
-                                         (if (hashtable-contains? (hm-tbl self) x)
-                                             (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)
-                                             ch))
-                                       #f (jutil-arg-elems c))))
+                            (jutil-set-remove-all! (hashtable-size (hm-tbl self)) c
+                                                   (lambda (x) (hs-remove! self x)) (lambda () (hs->list self)))))
         (cons "retainAll" (lambda (self c)
-                            (let ((keep (jutil-arg-elems c)))
-                              (fold-left (lambda (ch x)
-                                           (if (exists (lambda (k) (objects-equals? k x)) keep)
-                                               ch
-                                               (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)))
-                                         #f (hs->list self)))))
+                            (jutil-retain-all! c (lambda (x) (hs-remove! self x)) (hs->list self))))
         (cons "clone" (lambda (self) (make-hs (jhost-tag self) (hs->list self))))
         ;; HashMap$KeyIterator: fail-fast over the set's modCount
         (cons "iterator" (lambda (self) (hs-iterator self)))
@@ -2469,7 +2678,7 @@
         (cons "forEach" (lambda (self f) (jutil-walk-for-each (hs-iterator self) f)))
         (cons "removeIf" (lambda (self pred) (jutil-walk-remove-if (hs-iterator self) pred)))))
 (define (hs-iterator self)
-  (make-jutil-ff-iterator "hashset-iterator" (hs->list self)
+  (make-jutil-ff-iterator "hashset-iterator" (hm-keys-walk self)
                           (lambda (x) (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x))
                           jutil-identity (jhost-state self) 2))
 (register-jutil-iterator! "hashset-iterator")
@@ -2524,7 +2733,7 @@
 (register-modcount! "hashmap" hm-mc)
 (register-modcount! "jx-weak-hashmap" hm-mc)
 (register-modcount! "jx-identity-hashmap" hm-mc)
-(register-seq-arm! hs-hashset? (lambda (x) (jutil-ff-seq x (hs->list x))))
+(register-seq-arm! hs-hashset? (lambda (x) (jutil-ff-seq x (hm-keys-walk x))))
 
 ;; the HashMap family and HashSet are a java.util.Map / Set to =, hash, pr, str
 ;; and reduce-kv (java/jutil-colls.ss), in their insertion order. An ArrayList
@@ -2539,18 +2748,21 @@
 ;; yields the map's own live entries (HashMap$Node, ConcurrentHashMap$MapEntry
 ;; ...), as a LinkedHashMap's already does, not detached MapEntry pairs
 ;; (jolt-12zv0). The entrySet views (jutil-coll-views.ss) build them from the
-;; key order, never back through here.
+;; key order, never back through here. A walk (jutil-colls.ss walk-on).
 (define (hm-seq-entries self)
   (let ((t (jhost-tag self)))
     (if (or (string=? t "hashmap") (string=? t "jx-identity-hashmap") (string=? t "jx-weak-hashmap"))
-        (hm-node-list self)
-        (jutil-coll-elems (record-method-dispatch self "entrySet" jolt-nil)))))
+        (hm-node-walk self)
+        (jutil-coll-walk (record-method-dispatch self "entrySet" jolt-nil)))))
 (register-jutil-coll! "hashmap" 'map hm-entries)
 (register-jutil-coll! "chm" 'map hm-entries)
 (register-jutil-coll! "jx-weak-hashmap" 'map hm-entries)
 (register-jutil-coll! "jx-identity-hashmap" 'map hm-entries)
 (register-jutil-coll! "properties" 'map hm-entries)
 (register-jutil-coll! "hashset" 'set hs->list)
+(for-each (lambda (t) (register-jutil-walk! t hm-seq-entries))
+          '("hashmap" "chm" "jx-weak-hashmap" "jx-identity-hashmap" "properties"))
+(register-jutil-walk! "hashset" hm-keys-walk)
 (register-jutil-coll! "arraylist" 'ralist al->list)
 (register-jutil-coll! "linkedlist" 'list al->list)
 ;; Collection.toArray on the TreeSet / TreeMap views (java/tree-map.ss), which
@@ -2570,22 +2782,36 @@
 (register-contains-arm! jhost-hashmap?
   (lambda (c k) (if (hashtable-contains? (hm-tbl c) k) #t #f)))
 
+;; What a Reader or a Writer is made over, NAME in the JDK's constructor, which reads its
+;; class or its length and so refuses nil there and not at the first use.
+(define (wrapped-stream x name)
+  (if (jolt-nil? x)
+      (throw-jvm 'NullPointerException (jolt-null-invoke "Object.getClass()" name))
+      x))
+
 ;; ---- StringReader -----------------------------------------------------------
-;; state: a vector #(string pos marked).
+;; state: a vector #(string pos marked), marked at the start until mark is called.
 (register-class-ctor! "StringReader"
   ;; src is a String or a char[] ((StringReader. (char-array s)) — selmer's parser
   ;; reads templates this way); a char-array becomes the string of its chars.
   (lambda (src . _)
-    (make-jhost "string-reader"
+    (when (jolt-nil? src) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "s")))
+    (make-jstream "string-reader"
       (vector (cond ((string? src) src)
                     ((jolt-array? src) (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq src)))))
                     (else (jolt-str-piece src)))
-              0 0 #f))))
+              0 0 #f)
+      (new-stream-lock))))
 ;; Slot 3 is set on the string-reader io/reader hands back over an in-memory
 ;; source (a jar entry, a baked resource): that one is a BufferedReader on the
-;; JVM, to class and instance? alike, where a constructed StringReader is not.
+;; JVM, to class and instance? alike, where a constructed StringReader is not. It has
+;; no mark until mark is called.
 (define (string-reader-buffered? x)
   (let ((st (jhost-state x))) (and (fx>? (vector-length st) 3) (vector-ref st 3))))
+(define (string-reader-buffered! x)
+  (let ((st (jhost-state x)))
+    (when (fx>? (vector-length st) 3) (vector-set! st 2 #f) (vector-set! st 3 #t))
+    x))
 (define (buffered-string-reader? x)
   (and (jhost? x) (string=? (jhost-tag x) "string-reader") (string-reader-buffered? x)))
 ;; Objects.checkFromIndexSize over an array of N elements, before anything is
@@ -2635,8 +2861,8 @@
 ;; answer — a reify with no ready, one whose ready throws — says no, which is
 ;; java.io.Reader's own default.
 (define (reader-ready? r)
-  (guard (_ (#t #f))
-    (jolt-truthy? (record-method-dispatch r "ready" jolt-nil))))
+  (define (ask) (jolt-truthy? (record-method-dispatch r "ready" jolt-nil)))
+  (if (or (jhost? r) (iface-method r "ready" #f)) (ask) (guard (_ (#t #f)) (ask))))
 
 ;; Reader.read(CharBuffer), which every java.io.Reader inherits: the buffer's
 ;; remaining room is read through the reader's own read(char[],int,int) and put
@@ -2657,7 +2883,32 @@
      (if (and (null? rest) (nb? x))
          (reader-read-charbuffer self x)
          (apply read self x rest)))))
+;; The char[] methods of *in*, SELF, a reify over the text reader T (reader.ss).
+(def-var! "clojure.core" "__text-read-chars"
+  (lambda (self t buf . range)
+    (cond
+      ((and (null? range) (nb? buf)) (reader-read-charbuffer self buf))
+      (else
+       (txr-open! t)
+       (let*-values (((buf off len) (reader-read-buf-args (cons buf range)))
+                     ((s) (if (eqv? len 0) "" (txr-read-text t len))))
+         (if (jolt-nil? s)
+             -1
+             (let ((n (string-length s)))
+               (do ((i 0 (fx+ i 1))) ((fx=? i n) (->num n))
+                 (ja-set! buf (fx+ off i) (string-ref s i))))))))))
+(def-var! "clojure.core" "__text-unread-chars"
+  (lambda (t buf . range)
+    (let ((off (if (pair? range) (jnum->exact (car range)) 0))
+          (len (if (pair? range) (jnum->exact (cadr range)) (ja-len buf))))
+      (txr-room! t len)
+      (txr-unread-text! t (char-array-region buf off len)))))
 
+;; How far a reader may be read past its mark, checked before anything else is.
+(define (read-ahead-limit n0)
+  (let ((n (jolt-box-int n0)))
+    (when (< n 0) (throw-jvm 'IllegalArgumentException "Read-ahead limit < 0"))
+    n))
 ;; close drops the string; every read reaches it through sr-s, which then
 ;; raises what a closed java.io.StringReader does.
 (define (sr-s self)
@@ -2665,6 +2916,13 @@
       (throw-jvm 'java.io.IOException "Stream closed")))
 (define (sr-pos self) (vector-ref (jhost-state self) 1))
 (define (sr-pos! self p) (vector-set! (jhost-state self) 1 p))
+;; The next line, or #f at the end.
+(define (string-reader-line self)
+  (let* ((s (sr-s self)) (p (sr-pos self)) (len (string-length s)))
+    (and (< p len)
+         (let ((stop (line-end-in s p len)))
+           (sr-pos! self (cond ((not stop) len) ((crlf-at? s stop) (+ stop 2)) (else (+ stop 1))))
+           (substring s p (or stop len))))))
 (register-host-methods! "string-reader"
   (list (cons "read" (with-charbuffer-read (lambda (self . rest)
                        (let ((s (sr-s self)) (p (sr-pos self)))
@@ -2689,8 +2947,17 @@
                                           (sa-string-copy-range! v off s p (+ p n))
                                           (let loop ((i 0)) (when (< i n) (ja-set! cbuf (+ off i) (string-ref s (+ p i))) (loop (+ i 1)))))
                                       (sr-pos! self (+ p n)) (->num n))))))))))))
-        (cons "mark" (lambda (self . _) (sr-s self) (vector-set! (jhost-state self) 2 (sr-pos self)) jolt-nil))
-        (cons "reset" (lambda (self) (sr-s self) (sr-pos! self (vector-ref (jhost-state self) 2)) jolt-nil))
+        (cons "markSupported" (lambda (self) #t))
+        (cons "mark" (lambda (self limit)
+                       (read-ahead-limit limit)
+                       (sr-s self)
+                       (vector-set! (jhost-state self) 2 (sr-pos self))
+                       jolt-nil))
+        (cons "reset" (lambda (self)
+                        (sr-s self)
+                        (sr-pos! self (or (vector-ref (jhost-state self) 2)
+                                          (throw-jvm 'java.io.IOException "Stream not marked")))
+                        jolt-nil))
         ;; skip moves within the string, back as well as on, and answers how far;
         ;; at the end it answers 0 and stays there
         (cons "skip" (lambda (self n)
@@ -2705,29 +2972,12 @@
         ;; which is java.io.BufferedReader's rule; a LONE \r used to be carried
         ;; into the line, so text written by a classic-Mac-era tool read as one
         ;; enormous line.
-        (cons "readLine"
-          (lambda (self)
-            (let ((s (sr-s self)) (p (sr-pos self)) (len (string-length (sr-s self))))
-              (if (>= p len) jolt-nil
-                  (let scan ((i p))
-                    (cond
-                      ((>= i len) (sr-pos! self len) (substring s p len))
-                      ((char=? (string-ref s i) #\newline)
-                       (sr-pos! self (+ i 1))
-                       (substring s p i))
-                      ((char=? (string-ref s i) #\return)
-                       (sr-pos! self (if (and (< (+ i 1) len) (char=? (string-ref s (+ i 1)) #\newline))
-                                         (+ i 2)
-                                         (+ i 1)))
-                       (substring s p i))
-                      (else (scan (+ i 1)))))))))
-        ;; lines: the rest of the input one readLine at a time — what
-        ;; (BufferedReader. (StringReader. s)) hands back on the JVM, and
-        ;; BufferedReader over jolt's own readers IS the wrapped reader.
+        (cons "readLine" (lambda (self) (or (string-reader-line self) jolt-nil)))
+        ;; lines: BufferedReader over jolt's own readers IS the wrapped reader
         (cons "lines" (lambda (self)
-                        (let loop ((acc '()))
-                          (let ((l (record-method-dispatch self "readLine" jolt-nil)))
-                            (if (jolt-nil? l) (make-stream 'ref (list->cseq (reverse acc))) (loop (cons l acc)))))))
+                        (reader-line-stream self
+                          (lambda (self) (and (vector-ref (jhost-state self) 0) (string-reader-line self)))
+                          string-reader-line)))
         (cons "ready" (lambda (self) (sr-s self) #t))
         (cons "close" (lambda (self) (vector-set! (jhost-state self) 0 #f) jolt-nil))))
 
@@ -2746,20 +2996,22 @@
 ;; back. prev-at-line-start? is what an unread restores at-line-start? to.
 ;;
 ;; wrapped-reader is what reads come from, and a form read replaces it: the
-;; drain-parse-refill path of host-reader-read-form (io.ss) drains it and puts a
+;; drain-parse-refill path of host-reader-read (io.ss) drains it and puts a
 ;; StringReader over the unconsumed tail in its place. owned-reader is the
 ;; reader the constructor was handed, which that swap never touches, and it is
 ;; what close closes (jolt-lang/jolt#1117) -- closing slot 0 after a read closed
 ;; the in-memory tail and left the file open until a GC.
 ;; Slot 10 is the pushback buffer's size, 1 unless the constructor names one, and
 ;; slot 11 is set by close; slot 12 is pbr-unbuffered?, or put-back for a reader that
-;; is there to hold what a read gave back (pbr-put-under). An image from before may have
-;; none of them.
+;; is there to hold what a read gave back (pbr-put-under); slot 13 is what was read since
+;; captureString, newest character first, or #f. An image from before may have none of them.
 (define (make-pbr-state rdr line-numbering? size)
   (let ((size (if (pair? size) (jnum->exact (car size)) 1)))
     (unless (> size 0) (throw-jvm 'IllegalArgumentException "size <= 0"))
     (vector rdr '() line-numbering? 0 1 #f #t #t rdr #f size #f
-            (and line-numbering? (string-reader-jhost? rdr)))))
+            (and line-numbering? (string-reader-jhost? rdr)) #f)))
+(define (pbr-capture st) (and (fx>? (vector-length st) 13) (vector-ref st 13)))
+(define (pbr-capture! st cs) (when (fx>? (vector-length st) 13) (vector-set! st 13 cs)))
 ;; A line-numbering reader is buffered: the first read of one over a StringReader
 ;; takes the text (all of it, where the JVM's takes 8192 characters at a time) into
 ;; a StringReader of its own in slot 0, and leaves the program's at the end.
@@ -2773,6 +3025,8 @@
 (define (pbr-open! st)
   (when (and (fx>? (vector-length st) 11) (vector-ref st 11))
     (throw-jvm 'java.io.IOException "Stream closed")))
+;; Can a read be answered from what was pushed back (stream-lock.ss)?
+(define (pushback-reader-holds-char? self) (pair? (vector-ref (jhost-state self) 1)))
 ;; Room for N more characters above what is pushed back, or the JDK's IOException.
 (define (pbr-room! st n)
   (when (fx>? (vector-length st) 11)
@@ -2781,7 +3035,9 @@
       (cond ((< left 0) (throw-jvm 'java.io.IOException "Pushback buffer overflow"))
             ((pair? l) (loop (- left 1) (cdr l)))))))
 (register-class-ctor! "PushbackReader"
-  (lambda (rdr . size) (make-jhost "pushback-reader" (make-pbr-state rdr #f size))))
+  (lambda (rdr . size)
+    (wrapped-stream rdr "in")
+    (make-jstream "pushback-reader" (make-pbr-state rdr #f size) (stream-lock-over rdr))))
 ;; Fully-qualified aliases so (java.io.PushbackReader. …) / (java.io.StringReader. …)
 ;; resolve to these built-ins even when a library defines a deftype of the same
 ;; simple name (tools.reader), which would otherwise take the bare-name slot.
@@ -2797,10 +3053,11 @@
 ;; (extend LineNumberingPushbackReader IndexingReader …) to dispatch. The methods
 ;; are shared with the plain reader below, so the two cannot drift.
 (define (make-lnpbr rdr . size)
+  (wrapped-stream rdr "in")
   ;; the size is its LineNumberReader's buffer; the pushback stays one character
   (when (and (pair? size) (<= (jnum->exact (car size)) 0))
     (throw-jvm 'IllegalArgumentException "Buffer size <= 0"))
-  (make-jhost "line-numbering-pushback-reader" (make-pbr-state rdr #t '())))
+  (make-jstream "line-numbering-pushback-reader" (make-pbr-state rdr #t '()) (stream-lock-over rdr)))
 (register-class-ctor! "LineNumberingPushbackReader" make-lnpbr)
 (register-class-ctor! "clojure.lang.LineNumberingPushbackReader" make-lnpbr)
 ;; One code unit from any reader, -1 at EOF. A PushbackReader asks for every
@@ -2868,19 +3125,40 @@
          (else (vector-set! st 9 #t) c))))))
 ;; Every java.io.Reader has close(), so the JVM's PushbackReader.close can call
 ;; in.close() unconditionally. jolt can be handed something a JVM PushbackReader
-;; could not: clojure.core's *in* is a reify over IReader (jolt-core/clojure/
-;; core/50-io.clj) with no close method at all, and dispatching one at it would
-;; throw where the JVM has nothing to throw about. So a record or reify is asked
-;; whether it HAS the method; a host reader (io/reader, StringReader, the port
+;; could not, a program's reify with a read and no close at all, and dispatching one at
+;; it would throw where the JVM has nothing to throw about. So a record or reify is
+;; asked whether it HAS the method; a host reader (io/reader, StringReader, the port
 ;; readers) always does and is dispatched straight.
 (define (pbr-closeable? rdr)
   (if (or (jrec? rdr) (jreify? rdr))
       (and (iface-method rdr "close" #f) #t)
       #t))
+;; The three parts of a bulk read. What was pushed back goes to BUF first: how many.
+(define (pbr-read-pushed! st buf off len)
+  (let loop ((i 0) (pushed (vector-ref st 1)))
+    (if (or (null? pushed) (>= i len))
+        (begin (vector-set! st 1 pushed) i)
+        (begin (ja-set! buf (+ off i) (unit->jolt-char (char->cp (car pushed)))) (loop (+ i 1) (cdr pushed))))))
+(define (pbr-read-inner! st buf off len)
+  (reader-adapter-inner-read (vector-ref st 0) buf off len))
+;; A LineNumberReader's: its first character may block, the rest are only what the
+;; wrapped reader has, and each is counted. LineNumberingPushbackReader overrides read()
+;; alone, so no column moves. A reader found at its end has ended its line.
+(define (pbr-read-lines! st buf off len)
+  (jnum->exact
+    (let ((asked? #f))
+      (reader-fill-available! buf off len
+        (lambda ()
+          (let ((u (pbr-next st #t)))
+            (if (or (jolt-nil? u) (< (jnum->exact u) 0))
+                (begin (unless asked? (pbr-end-line! st)) (eof-object))
+                (begin (set! asked? #t) (unit->jolt-char (jnum->exact u))))))
+        (lambda () (reader-ready? (vector-ref st 0)))))))
 (define (pbr-ready? self)
   (let ((st (jhost-state self)))
     (pbr-open! st)
     (or (pair? (vector-ref st 1)) (reader-ready? (vector-ref st 0)))))
+(define (pbr-no-mark) (throw-jvm 'java.io.IOException "mark/reset not supported"))
 (define (reader-skip-check! n)
   (when (< n 0) (throw-jvm 'IllegalArgumentException "skip value is negative")))
 ;; skip: what is pushed back first, then the wrapped reader's own skip. A
@@ -2918,35 +3196,25 @@
                       (else
                        (vector-set! st 6 #f)
                        (vector-set! st 4 (+ 1 (vector-ref st 4)))))
+                (when (and n (>= n 0) (pbr-capture st))
+                  (pbr-capture! st (cons (integer->char n) (pbr-capture st))))
                 c))
-            ;; a bulk read's: LineNumberingPushbackReader overrides read() alone,
-            ;; so it moves no column
-            (define (read1-raw st)
-              (if (vector-ref st 2) (pbr-next st #t) (read-unit (vector-ref st 0))))
             (pbr-open! (jhost-state self))
             (if (null? rest)
                 (read1)
                 ;; .read(cbuf, off, len) -> what is pushed back, and then, with room
-                ;; left, one bulk read of the wrapped reader: its first character may
-                ;; block, the rest are only what it has. Count, or -1 at immediate EOF;
-                ;; a wrapped reader found at its end has ended its line, whatever the
-                ;; pushback gave.
+                ;; left, one bulk read of the wrapped reader. Count, or -1 at
+                ;; immediate EOF.
                 (let-values (((cbuf off len) (reader-read-buf-args rest)))
-                  (let ((st (jhost-state self)) (asked? #f))
-                    (reader-fill-available! cbuf off len
-                      (lambda ()
-                        (let ((pushed (vector-ref st 1)))
-                          (if (pair? pushed)
-                              (begin (vector-set! st 1 (cdr pushed))
-                                     (integer->char (jnum->exact (car pushed))))
-                              (let ((u (read1-raw st)))
-                                (if (or (jolt-nil? u) (< (jnum->exact u) 0))
-                                    (begin (unless asked? (pbr-end-line! st)) (eof-object))
-                                    (begin (set! asked? #t)
-                                           (integer->char (jnum->exact u))))))))
-                      (lambda ()
-                        (or (pair? (vector-ref st 1)) (not asked?)
-                            (reader-ready? (vector-ref st 0)))))))))))
+                  (let* ((st (jhost-state self)) (pushed (pbr-read-pushed! st cbuf off len)))
+                    (if (>= pushed len)
+                        (->num pushed)
+                        (let ((n ((if (vector-ref st 2) pbr-read-lines! pbr-read-inner!)
+                                  st cbuf (+ off pushed) (- len pushed))))
+                          (->num (cond ((>= n 0) (+ pushed n)) ((= pushed 0) -1) (else pushed)))))))))))
+        (cons "markSupported" (lambda (self) #f))
+        (cons "mark" (lambda (self limit) (pbr-no-mark)))
+        (cons "reset" (lambda (self) (pbr-no-mark)))
         ;; PushbackReader.ready: something pushed back, or the wrapped reader ready
         (cons "ready" pbr-ready?)
         (cons "skip" pbr-skip)
@@ -2958,21 +3226,34 @@
                 (let loop ((i (- (+ off len) 1)) (acc (vector-ref st 1)))
                   (if (< i off)
                       (vector-set! st 1 acc)
-                      (loop (- i 1) (cons (->num (char->integer (ja-ref ch i))) acc)))))
+                      (loop (- i 1) (cons (->num (char->cp (ja-ref ch i))) acc)))))
               (cond
                 ;; unread(char[] cbuf, off, len) — push cbuf[off,off+len) so cbuf[off]
                 ;; reads back first (the list head).
                 ((pair? rest) (push-chars! (jnum->exact (car rest)) (jnum->exact (cadr rest))))
                 ((and (not (number? ch)) (char-array-arg? ch)) (push-chars! 0 (ja-len ch)))
-                ;; unread(int|char) — push one code unit back, and step the column
-                ;; back over it (only this arity is LineNumberingPushbackReader's
-                ;; own; the char[] ones are PushbackReader's and leave it)
+                ;; unread(int|char) — push one code unit back, and step the counters and
+                ;; the capture back over it (only this arity is
+                ;; LineNumberingPushbackReader's own; the char[] ones are
+                ;; PushbackReader's and leave them)
                 (else
                  (pbr-room! st 1)
                  (vector-set! st 4 (- (vector-ref st 4) 1))
-                 (vector-set! st 1 (cons (if (char? ch) (->num (char->integer ch)) ch) (vector-ref st 1)))))
-              (vector-set! st 6 (vector-ref st 7)))
+                 (vector-set! st 1 (cons (if (number? ch) ch (->num (char->cp ch))) (vector-ref st 1)))
+                 (vector-set! st 6 (vector-ref st 7))
+                 (let ((cs (pbr-capture st)))
+                   (cond ((pair? cs) (pbr-capture! st (cdr cs)))
+                         (cs (throw-jvm 'StringIndexOutOfBoundsException
+                                        "Index -1 out of bounds for length 0")))))))
             jolt-nil))
+        ;; What was read from here on is kept, and getString answers it, once.
+        (cons "captureString"
+          (lambda (self) (pbr-capture! (jhost-state self) '()) jolt-nil))
+        (cons "getString"
+          (lambda (self)
+            (let* ((st (jhost-state self)) (cs (pbr-capture st)))
+              (pbr-capture! st #f)
+              (if cs (list->string (reverse cs)) jolt-nil))))
         ;; java.io.PushbackReader.close() is `in.close()` — it closes the reader it
         ;; WRAPS, and a no-op here leaked every one of them (jolt-lang/jolt#1109).
         ;; with-open over a PushbackReader is the normal spelling, so nothing else
@@ -3020,6 +3301,13 @@
                      (n (and (number? u) (jnum->exact u))))
                 (cond
                   ((or (jolt-nil? u) (and n (< n 0)))
+                   ;; captured as the reference has it: the first character's own read, and
+                   ;; then the rest of the line, null when there is none, with a newline
+                   (let* ((st (jhost-state self)) (cs (pbr-capture st)))
+                     (when (and cs (pair? acc))
+                       (pbr-capture! st (append (if (null? (cdr acc)) (list #\newline #\l #\l #\u #\n)
+                                                    (list #\newline))
+                                                cs))))
                    (if (null? acc) jolt-nil (list->string (reverse acc))))
                   ((eqv? n 10)
                    (when (pair? acc) (line-done!))
@@ -3031,33 +3319,76 @@
 (alias-host-methods! "line-numbering-pushback-reader" "pushback-reader")
 
 ;; ---- StringTokenizer --------------------------------------------------------
-;; state: a vector #(tokens-list pos)
-(define (tokenize s delims)
-  (let ((dset (string->list delims)))
-    (let loop ((chars (string->list s)) (cur '()) (toks '()))
-      (cond ((null? chars) (reverse (if (null? cur) toks (cons (list->string (reverse cur)) toks))))
-            ((memv (car chars) dset)
-             (loop (cdr chars) '() (if (null? cur) toks (cons (list->string (reverse cur)) toks))))
-            (else (loop (cdr chars) (cons (car chars) cur) toks))))))
-;; state: #(token-VECTOR pos) — length/list-ref per token made a full drain
-;; O(tokens^2); a vector makes every method O(1).
-(define (st-toks self) (vector-ref (jhost-state self) 0))
-(define (st-pos self) (vector-ref (jhost-state self) 1))
+;; State #(string position delimiters return-delims?). A token is looked for when it is
+;; asked for, by the delimiters as they are then: nextToken(delims) changes them for good.
+(define (st-delim? st c)
+  (let* ((ds (vector-ref st 2)) (n (string-length ds)))
+    (let loop ((i 0)) (and (fx<? i n) (or (char=? c (string-ref ds i)) (loop (fx+ i 1)))))))
+;; where the first token at or after I starts
+(define (st-token-start st i)
+  (jutil-need-arg (vector-ref st 2))
+  (if (vector-ref st 3)
+      i
+      (let* ((s (vector-ref st 0)) (n (string-length s)))
+        (let loop ((i i)) (if (and (fx<? i n) (st-delim? st (string-ref s i))) (loop (fx+ i 1)) i)))))
+;; and the end of the one that starts at I. Only a delimiter that is handed out too can
+;; start one, and it is one by itself.
+(define (st-token-end st i)
+  (let* ((s (vector-ref st 0)) (n (string-length s)))
+    (let loop ((j i))
+      (cond ((fx=? j n) j)
+            ((not (st-delim? st (string-ref s j))) (loop (fx+ j 1)))
+            ((fx=? i j) (fx+ j 1))
+            (else j)))))
+;; A tokenizer in an image written before the scan has #(token-vector position): the
+;; tokens left become a string again, about a character none of them has.
+(define (st-state self)
+  (let ((st (jhost-state self)))
+    (if (vector? (vector-ref st 0))
+        (let* ((toks (list-tail (vector->list (vector-ref st 0)) (vector-ref st 1)))
+               (sep (let loop ((c 0))
+                      (let ((c1 (integer->char c)))
+                        (if (exists (lambda (t) (memv c1 (string->list t))) toks) (loop (fx+ c 1)) (string c1)))))
+               (new (vector (fold-left (lambda (s t) (string-append s sep t)) "" toks) 0 sep #f)))
+          (jhost-state-set! self new)
+          new)
+        st)))
 (define (st-next! self)
-  (let ((toks (st-toks self)) (p (st-pos self)))
-    (if (fx<? p (vector-length toks))
-        (begin (vector-set! (jhost-state self) 1 (fx+ p 1)) (vector-ref toks p))
-        (jolt-throw (jolt-host-throwable "java.util.NoSuchElementException" "no more tokens")))))
-(define (st-more? self) (fx<? (st-pos self) (vector-length (st-toks self))))
-(register-class-ctor! "StringTokenizer"
-  (lambda (s . delims) (make-jhost "string-tokenizer"
-    (vector (list->vector
-             (tokenize (jolt-str-piece s)
-                       (if (null? delims) " \t\n\r\f" (car delims)))) 0))))
+  (let* ((st (st-state self)) (s (vector-ref st 0)) (i (st-token-start st (vector-ref st 1))))
+    (vector-set! st 1 i)
+    (unless (fx<? i (string-length s)) (throw-jvm 'NoSuchElementException jolt-nil))
+    (let ((e (st-token-end st i)))
+      (vector-set! st 1 e)
+      (substring s i e))))
+(define (st-more? self)
+  (let ((st (st-state self)))
+    (fx<? (st-token-start st (vector-ref st 1)) (string-length (vector-ref st 0)))))
+(define (st-count self)
+  (let* ((st (st-state self)) (n (string-length (vector-ref st 0))))
+    (let loop ((i (vector-ref st 1)) (count 0))
+      (if (fx>=? i n)
+          count
+          (let ((i (st-token-start st i)))
+            (if (fx>=? i n) count (loop (st-token-end st i) (fx+ count 1))))))))
+(define string-tokenizer-ctor
+  (case-lambda
+    ((s) (string-tokenizer-ctor s " \t\n\r\f" #f))
+    ((s delims) (string-tokenizer-ctor s delims #f))
+    ((s delims return?)
+     (when (jolt-nil? s) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")))
+     (jolt-checkcast "java.lang.String" s)
+     (jolt-checkcast "java.lang.String" delims)
+     (make-jhost "string-tokenizer" (vector s 0 delims (jolt-truthy? return?))))))
+(register-class-ctor! "StringTokenizer" string-tokenizer-ctor)
 (register-host-methods! "string-tokenizer"
   (list (cons "hasMoreTokens" st-more?)
-        (cons "countTokens" (lambda (self) (->num (fx- (vector-length (st-toks self)) (st-pos self)))))
-        (cons "nextToken" st-next!)
+        (cons "countTokens" (lambda (self) (->num (st-count self))))
+        (cons "nextToken" (case-lambda
+                            ((self) (st-next! self))
+                            ((self delims)
+                             (jolt-checkcast "java.lang.String" delims)
+                             (vector-set! (st-state self) 2 delims)
+                             (st-next! self))))
         ;; StringTokenizer implements java.util.Enumeration — enumeration-seq drives
         ;; it through these, so alias them onto the token methods.
         (cons "hasMoreElements" st-more?)
@@ -3142,7 +3473,7 @@
                 (when (eq? other jolt-nil) (throw-jvm 'NullPointerException jolt-nil))
                 (if (fx>? (sj-count other) 0) (sj-add! self (sj-body other)) self)))))
 
-;; ---- String / BigInteger / MapEntry constructors ----------------------------
+;; ---- String / MapEntry constructors -----------------------------------------
 ;; (String. bytes [charset]) decodes bytes (a bytevector OR a jolt byte-array)
 ;; with the named charset (UTF-8 default; ISO-8859-1/latin1/ascii = one byte per
 ;; char); else stringify. clj-http-lite's body coercion is (String. ^[B body cs).
@@ -3451,104 +3782,6 @@
     ((x . rest) (string-no-ctor))))
 ;; new String() is the empty string
 (register-class-ctor! "String" jolt-new-string)
-;; (BigInteger. s) | (BigInteger. s radix) — parse a string in the given radix
-;; (default 10). tools.reader's integer parser builds (BigInteger. digits radix).
-;; (BigInteger. signum magnitude-bytes) is another JVM constructor: an unsigned
-;; big-endian magnitude with an explicit sign, which is how a digest is turned into
-;; a number before hex-formatting it (Selmer's {{ x|hash:"md5" }} filter does
-;; (format "%032x" (BigInteger. 1 bs))). Each byte contributes its UNSIGNED value,
-;; so the sign of jolt's signed byte array does not leak into the result.
-(define (bigint-magnitude bytes off len)
-  (check-from-index-size off len (ja-len bytes) #f)
-  ;; by halves: a byte at a time copies the whole number for each
-  (let convert ((off off) (len len))
-    (if (fx<=? len 64)
-        (let ((end (fx+ off len)))
-          (let loop ((i off) (acc 0))
-            (if (fx>=? i end)
-                acc
-                (loop (fx+ i 1)
-                      (+ (* acc 256) (bitwise-and (jnum->exact (ja-ref bytes i)) #xFF))))))
-        (let ((lo (fxsrl len 1)))
-          (bitwise-ior (bitwise-arithmetic-shift-left (convert off (fx- len lo)) (fx* 8 lo))
-                       (convert (fx+ off (fx- len lo)) lo))))))
-(define (bigint-nfe msg) (throw-jvm 'NumberFormatException msg))
-(define (bigint-from-magnitude signum bytes off len)
-  (let ((mag (bigint-magnitude bytes off len)) (signum (sr-int-arg signum)))
-    (unless (<= -1 signum 1) (bigint-nfe "Invalid signum value"))
-    (when (and (eqv? signum 0) (not (eqv? mag 0))) (bigint-nfe "signum-magnitude mismatch"))
-    (* signum mag)))
-;; the bytes as a big-endian two's-complement number
-(define (bigint-from-bytes bytes off len)
-  (when (eqv? (ja-len bytes) 0) (bigint-nfe "Zero length BigInteger"))
-  (let ((mag (bigint-magnitude bytes off len)))
-    (if (and (> len 0) (logbit? (- (* 8 len) 1) mag)) (- mag (expt 256 len)) mag)))
-;; BigInteger.randomBits: NBITS bits out of rnd.nextBytes
-(define (bigint-random nbits rnd)
-  (when (< nbits 0) (throw-jvm 'IllegalArgumentException "numBits must be non-negative"))
-  (let* ((n (quotient (+ nbits 7) 8)) (ba (na-byte-array (make-bytevector n 0))))
-    (record-method-dispatch rnd "nextBytes" (jolt-list ba))
-    (bitwise-and (bigint-magnitude ba 0 n) (- (expt 2 nbits) 1))))
-;; A prime of exactly NBITS bits, by Miller-Rabin over the first 40 primes
-;; whatever certainty was asked for.
-(define bigint-small-primes
-  '(2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59 61 67 71 73 79 83 89 97 101 103 107 109 113
-    127 131 137 139 149 151 157 163 167 173))
-(define (bigint-mod-expt b e m)
-  (let loop ((b (modulo b m)) (e e) (r 1))
-    (if (eqv? e 0)
-        r
-        (loop (modulo (* b b) m) (bitwise-arithmetic-shift-right e 1)
-              (if (odd? e) (modulo (* r b) m) r)))))
-(define (bigint-prime? n)
-  (cond ((memv n bigint-small-primes) #t)
-        ((or (< n 2) (exists (lambda (p) (eqv? 0 (modulo n p))) bigint-small-primes)) #f)
-        (else
-         (let split ((d (- n 1)) (s 0))
-           (if (even? d)
-               (split (quotient d 2) (+ s 1))
-               (for-all (lambda (a)
-                          (let ((x (bigint-mod-expt a d n)))
-                            (or (eqv? x 1)
-                                (let loop ((x x) (i 1))
-                                  (or (eqv? x (- n 1))
-                                      (and (< i s) (loop (modulo (* x x) n) (+ i 1))))))))
-                        bigint-small-primes))))))
-(define (bigint-random-prime nbits rnd)
-  (when (< nbits 2) (throw-jvm 'ArithmeticException "bitLength < 2"))
-  (let ((top (expt 2 (- nbits 1))))
-    (let loop ()
-      (let* ((x (bitwise-ior top (bigint-random nbits rnd)))
-             (x (if (> nbits 2) (bitwise-ior x 1) x)))
-        (if (bigint-prime? x) x (loop))))))
-;; The overload the arguments' classes pick, as the reflector does.
-(define bigint-ctor
-  (let* ((none (lambda () (throw-no-ctor "java.math.BigInteger")))
-         (text? (lambda (x) (or (string? x) (jolt-nil? x))))
-         (random-sym (jolt-symbol #f "java.util.Random"))
-         (random? (lambda (x) (jolt-truthy? (instance-check random-sym x)))))
-    (case-lambda
-      ((a)
-       (cond ((text? a) (parse-int-or-throw a 10 "big"))
-             ((byte-array-arg? a) (bigint-from-bytes a 0 (ja-len a)))
-             (else (none))))
-      ((a b)
-       (cond ((and (text? a) (ctor-int-arg? b)) (parse-int-or-throw a (sr-int-arg b) "big"))
-             ((and (ctor-int-arg? a) (byte-array-arg? b)) (bigint-from-magnitude a b 0 (ja-len b)))
-             ((and (ctor-int-arg? a) (random? b)) (bigint-random (sr-int-arg a) b))
-             (else (none))))
-      ((a b c)
-       (cond ((and (byte-array-arg? a) (ctor-int-arg? b) (ctor-int-arg? c))
-              (bigint-from-bytes a (sr-int-arg b) (sr-int-arg c)))
-             ((and (ctor-int-arg? a) (ctor-int-arg? b) (random? c)) (bigint-random-prime (sr-int-arg a) c))
-             (else (none))))
-      ((a b c d)
-       (if (and (ctor-int-arg? a) (byte-array-arg? b) (ctor-int-arg? c) (ctor-int-arg? d))
-           (bigint-from-magnitude a b (sr-int-arg c) (sr-int-arg d))
-           (none)))
-      (_ (none)))))
-(register-class-ctor! "BigInteger" bigint-ctor)
-(register-class-ctor! "java.math.BigInteger" bigint-ctor)
 (register-class-ctor! "MapEntry" (lambda (k v) (make-map-entry k v)))
 ;; clojure.lang.APersistentVector$RSeq: the reverse seq of an Indexed value from
 ;; index i down to 0, as an IPersistentVector deftype's rseq builds it
@@ -4028,7 +4261,7 @@
                            pos)))
              (if (fx=? pos limit) len (decode bv off pos limit)))))))
     (make-ops-in-stream
-     fill 3
+     src fill 3
      (lambda () (check) (jnum->exact (record-method-dispatch src "available" jolt-nil)))
      (lambda () (unless closed? (set! closed? #t) (record-method-dispatch src "close" jolt-nil)))
      check
@@ -4304,56 +4537,32 @@
 
 ;; java.lang.ThreadLocal / java.lang.InheritableThreadLocal.
 ;;
-;; The two classes differ in exactly one thing — what a FORKED thread sees — and
-;; that one thing is the contract, so each gets the storage that expresses it:
+;; Both keep their values with the running thread or fiber (fibers.ss jolt-thread-locals).
+;; They differ in one thing, what a thread made by another starts with: nothing, so it runs
+;; its own initialValue, or a copy of its creator's values (childValue(parentValue), which
+;; answers the parent's). Hence two tables: the inheritable one is copied for a new thread.
 ;;
-;;   ThreadLocal             a per-thread table in a virtual register. A freshly
-;;                           forked thread starts every vreg at fixnum 0, so it
-;;                           builds its own table and re-runs initialValue: the
-;;                           JVM's "each thread has its own, independently
-;;                           initialized copy".
-;;   InheritableThreadLocal  one thread parameter per instance. Chez hands a
-;;                           forked thread the creating thread's parameter
-;;                           values, which IS childValue(parentValue) — including
-;;                           the case where the parent never read it, since the
-;;                           parameter then still holds tl-unset and the child
-;;                           runs its own initialValue like the JVM.
-;;
-;; A thread parameter for BOTH is what this was, which made the plain class the
-;; inheritable one and left jolt unable to tell them apart at all (the proxy macro
-;; lowered both to one call). It is not a cosmetic divergence: three workers
-;; sharing a ThreadLocal<Process> each got the parent's already-drained subprocess
-;; instead of spawning one, and test.check's per-thread RNG handed a forked thread
-;; the parent's generator (jolt-uecg). CONTRACT.txt recorded it as accepted; it
-;; isn't — "each thread has its own" is the entire content of the class.
-;;
-;; The table holds its entries for the life of the THREAD, where the JVM's
-;; ThreadLocalMap holds weak keys and drops an unreachable ThreadLocal early. The
-;; usual shape (a top-level defonce) is live for the process either way, and
-;; .remove — the JVM's own answer for releasing a value — deletes the entry here
-;; too. A weak table would cost every collection a scan of entries whose keys are
-;; long-lived by construction (the per-thread-cache reasoning in hasheq.ss).
+;; A table holds its entries for the life of the thread, where the JVM's ThreadLocalMap
+;; holds weak keys and drops an unreachable ThreadLocal early. The usual shape (a top-level
+;; defonce) is live for the process either way, and .remove, the JVM's own answer for
+;; releasing a value, deletes the entry here too. A weak table would cost every collection
+;; a scan of entries whose keys are long-lived by construction (the per-thread-cache
+;; reasoning in hasheq.ss).
 (define tl-unset (list 'tl-unset))
+;; The running thread's (KEY . value), which is its table's own entry, so that setting the
+;; cdr sets the value. The value is tl-unset until there is one.
+(define (tl-entry inheritable? key)
+  (let* ((p (or (jolt-thread-locals)
+                (let ((p (vector #f #f '(#f . #f)))) (jolt-thread-locals-set! p) p)))
+         (i (if inheritable? 1 0))
+         (t (or (vector-ref p i) (let ((t (make-eq-hashtable))) (vector-set! p i t) t)))
+         (e (hashtable-cell t key tl-unset)))
+    (vector-set! p 2 e)
+    e))
 
-;; slot 10: see the vreg registry in rt.ss. Per-thread, and NOT a thread
-;; parameter, for the same reason as slot 9's interrupt box: a parameter is
-;; inherited by a forked thread and this table must not be — a shared table would
-;; also be two threads mutating one hashtable, which faults inside the collector.
-(define jolt-vreg-threadlocals 10)
-(define (tl-table)
-  (let ((t (virtual-register jolt-vreg-threadlocals)))
-    (if (eq? t 0)
-        (let ((nt (make-eq-hashtable)))
-          (set-virtual-register! jolt-vreg-threadlocals nt)
-          nt)
-        t)))
-
-;; state: #(param init) — param is the instance's thread parameter for an
-;; InheritableThreadLocal and #f for a plain one, which is also the discriminator
-;; the three accessors branch on. init is the initialValue source: a thunk (the
-;; proxy lowering), a java.util.function.Supplier (withInitial), or nil (the bare
-;; constructor, whose initialValue returns null).
-(define (tl-param self) (vector-ref (jhost-state self) 0))
+;; state: #(inheritable? init) — init is the initialValue source: a thunk (the proxy
+;; lowering), a java.util.function.Supplier (withInitial), or nil (the bare constructor,
+;; whose initialValue returns null).
 (define (tl-initial self)
   (let ((f (vector-ref (jhost-state self) 1)))
     (cond ((jolt-nil? f) jolt-nil)
@@ -4363,15 +4572,15 @@
           ;; the class it models.
           ((iface-method f "get" 1) (record-method-dispatch f "get" jolt-nil))
           (else (jolt-invoke f)))))
-(define (tl-ref self)
-  (let ((p (tl-param self)))
-    (if p (p) (hashtable-ref (tl-table) self tl-unset))))
-(define (tl-set! self v)
-  (let ((p (tl-param self)))
-    (if p (p v) (hashtable-set! (tl-table) self v))))
+(define (tl-entry-of self)
+  (let* ((p (jolt-thread-locals)) (e (and p (vector-ref p 2))))
+    (if (and e (eq? (car e) self)) e (tl-entry (vector-ref (jhost-state self) 0) self))))
 (define (tl-clear! self)
-  (let ((p (tl-param self)))
-    (if p (p tl-unset) (hashtable-delete! (tl-table) self))))
+  (let* ((p (jolt-thread-locals))
+         (t (and p (vector-ref p (if (vector-ref (jhost-state self) 0) 1 0)))))
+    (when t
+      (hashtable-delete! t self)
+      (vector-set! p 2 '(#f . #f)))))
 
 ;; init: a thunk / Supplier / nil. inheritable?: build the InheritableThreadLocal.
 (define jolt-make-thread-local
@@ -4382,8 +4591,7 @@
     ((init) (jolt-make-thread-local init jolt-nil))
     ((init inheritable?)
      (if (jolt-truthy? inheritable?)
-         (make-jhost "inheritable-threadlocal"
-                     (vector (sa-make-inherited-parameter tl-unset "it is what the class is for") init))
+         (make-jhost "inheritable-threadlocal" (vector #t init))
          (make-jhost "threadlocal" (vector #f init))))))
 
 ;; .get computes initialValue on the first read and REMEMBERS it, so a fn with a
@@ -4391,14 +4599,14 @@
 ;; not once per read.
 (register-host-methods! "threadlocal"
   (list (cons "get" (lambda (self)
-                      (let ((v (tl-ref self)))
+                      (let ((v (cdr (tl-entry-of self))))
                         (if (eq? v tl-unset)
-                            (let ((nv (tl-initial self))) (tl-set! self nv) nv)
+                            (let ((nv (tl-initial self))) (set-cdr! (tl-entry-of self) nv) nv)
                             v))))
-        (cons "set" (lambda (self v) (tl-set! self v) jolt-nil))
+        (cons "set" (lambda (self v) (set-cdr! (tl-entry-of self) v) jolt-nil))
         (cons "remove" (lambda (self) (tl-clear! self) jolt-nil))))
 ;; ALIAS, not a second registration: the two tags differ only in the class they
-;; report and in the storage the state vector selects, so they must never grow
+;; report and in the table the state vector selects, so they must never grow
 ;; separate method tables that can drift.
 (alias-host-methods! "inheritable-threadlocal" "threadlocal")
 
@@ -4523,12 +4731,6 @@
                                          (string=? (hsc-last-segment t) iface)))
                         tags)))))
 
-;; values that carry metadata (mirrors jolt-with-meta's set in natives-meta.ss).
-;; A deftype is one only by declaring the interface, which its tags answer for.
-(define (hsc-imeta? x)
-  (or (pvec? x) (pmap? x) (pset? x) (cseq? x) (empty-list-t? x)
-      (jolt-lazyseq? x) (jrec-record? x) (and (jreify? x) (not (jreify-proxy? x)))
-      (procedure? x) (symbol-t? x)))
 (register-instance-check-arm!
   (lambda (type-sym val)
     ;; the value's own class-graph tags (value-host-tags) are authoritative — the
@@ -4540,21 +4742,9 @@
       (let* ((iface (jch-simple-name-for tname))
              (hit (cond
                    ((hsc-simple-name-in-tags? tname iface tags) #t)
-                   ;; IObj/IMeta — metadata-bearing values not tagged via jch-tags
-                   ;; (cseq, empty-list, procedure, sorted-map/set)
-                   ((or (string=? iface "IObj") (string=? iface "IMeta")) (hsc-imeta? val))
                    ((or (string=? iface "IMapEntry") (string=? iface "MapEntry")) (jolt-map-entry? val))
                    ;; IRecord applies only to defrecord, not bare deftype (JVM contract).
                    ((string=? iface "IRecord") (jrec-record? val))
-                   ;; IFn — maps/sets/vectors are callable in jolt beyond the JVM
-                   ;; class hierarchy, so jch-tags doesn't cover them for these types.
-                   ;; A no on these falls THROUGH rather than deciding: a deftype or
-                   ;; reify that declares clojure.lang.IFn is callable and answers
-                   ;; instance? through its own declared interfaces.
-                   ((string=? iface "IFn")
-                    (or (procedure? val) (keyword? val) (symbol-t? val)
-                        (pmap? val) (pset? val) (pvec? val)
-                        'none))
                    ;; reader jhosts — data.json re-wraps a reader in a new
                    ;; PushbackReader unless (instance? PushbackReader r), so this
                    ;; must hold for repeated reads from one reader to work.
@@ -4576,11 +4766,11 @@
                    ;; char-reader classed BufferedReader); a StringReader, a
                    ;; FileReader or an InputStreamReader is not
                    ((string=? iface "BufferedReader")
-                    (cond ((and (jhost? val) (string=? (jhost-tag val) "char-reader") (stream-class val))
+                    (cond ((and (char-reader? val) (stream-class val))
                            => (lambda (c) (jch-isa? c "java.io.BufferedReader")))
                           ((not (reader-jhost? val)) #f)
                           ((pushback-reader-tag? (jhost-tag val)) #f)
-                          ((string=? (jhost-tag val) "piped-reader") #f)
+                          ((member (jhost-tag val) '("piped-reader" "char-array-reader")) #f)
                           ((string=? (jhost-tag val) "string-reader") (string-reader-buffered? val))
                           (else #t)))
                    (else 'none))))
@@ -4671,21 +4861,23 @@
                      (map (lambda (k) (ctor-obj cls k))
                           (filter (lambda (k) (bitwise-bit-set? mask k)) ctor-arity-probe))))))
       (else (jolt-vector)))))
-;; "java.lang.Object, java.lang.Object" — the parameter list a member's toString
-;; prints between its parens. jolt carries no signatures, so every parameter is an
-;; Object; the COUNT is the part that is real, and it is the part a caller reading
-;; the string is looking for.
-(define (jreflect-param-str n)
-  (if (fx=? n 0) ""
-      (let loop ((k (fx- n 1)) (acc "java.lang.Object"))
-        (if (fx=? k 0) acc (loop (fx- k 1) (string-append acc ", java.lang.Object"))))))
+;; "long,java.lang.Object", the parameter list a member's toString prints between its
+;; parens. jolt has a signature only for the constructor of a program's type, whose fields
+;; it is; any other parameter is an Object, and what is real of such a list is its length.
+(define (jreflect-param-str types)
+  (if (null? types)
+      ""
+      (fold-left (lambda (acc t) (string-append acc "," t)) (car types) (cdr types))))
+(define (jreflect-object-params n) (make-list n "java.lang.Object"))
+(define (ctor-param-types self)
+  (let* ((st (jhost-state self))
+         (fields (map (lambda (f) (or (cadr f) "java.lang.Object")) (chez-type-fields (jclass-name (vector-ref st 0))))))
+    (append fields (jreflect-object-params (fxmax 0 (fx- (vector-ref st 1) (length fields)))))))
 (register-host-methods! "class-ctor"
   (list (cons "getParameterCount" (lambda (self) (->num (vector-ref (jhost-state self) 1))))
         (cons "getParameterTypes"
               (lambda (self)
-                (make-jolt-array (make-vector (vector-ref (jhost-state self) 1)
-                                              (jolt-class-for "java.lang.Object"))
-                                 "java.lang.Class")))
+                (make-jolt-array (list->vector (map jolt-class-for (ctor-param-types self))) "java.lang.Class")))
         (cons "getDeclaringClass" (lambda (self) (vector-ref (jhost-state self) 0)))
         ;; Constructor.getName is the DECLARING CLASS's fully qualified name on
         ;; the JVM, not a member name of its own.
@@ -4702,13 +4894,12 @@
               (lambda (self . args)
                 (apply reflect-construct (vector-ref (jhost-state self) 0)
                        (reflect-varargs args))))
-        ;; the JVM's shape — "public user.Foo(java.lang.Object, java.lang.Object)".
-        ;; It used to print the bare class name, which is also what getName answers,
-        ;; so two constructors of different arity were indistinguishable in output.
+        ;; the JVM's shape, "public user.Foo(long,java.lang.Object)", which tells two
+        ;; constructors of a class apart
         (cons "toString"
               (lambda (self)
                 (string-append "public " (jclass-name (vector-ref (jhost-state self) 0))
-                               "(" (jreflect-param-str (vector-ref (jhost-state self) 1)) ")")))))
+                               "(" (jreflect-param-str (ctor-param-types self)) ")")))))
 (register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "class-ctor")))
                       (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
 
@@ -4781,16 +4972,6 @@
         ;; state to open, and its classes are public, so the member stands.
         (cons "prepRet" (lambda (c ret) ret))
         (cons "getAsMethodOfAccessibleBase" (lambda (c m target) m))))
-;; A deftype/defrecord type token answers every java.lang.Class method, through
-;; the SAME table (class inst) uses — records-dispatch.ss owns the token arm and
-;; loads before this file, so it calls back through here. Returns a one-element
-;; list holding the result (so a nil/#f answer is still a hit) or #f for "no such
-;; method", which is what lets that arm fall through to its own error.
-(set-rd-class-method-hook!
-  (lambda (tag method-name args)
-    (let ((f (host-method-ref "class" method-name)))
-      (and f (list (apply f (jolt-class-for tag) args))))))
-
 ;; (class x) on a jclass value returns java.lang.Class, so (instance? Class
 ;; (class y)) and class-based dispatch see the correct JVM class.
 (register-class-arm! jclass? (lambda (x) "java.lang.Class"))
@@ -4805,7 +4986,9 @@
 ;; in ArrayList's state layout — #(backing count head) — so the ArrayList
 ;; accessors read it unchanged. A reference array's backing is a plain vector
 ;; and is never replaced (only fxvector and string backings promote), so the
-;; view cannot detach from its array.
+;; view cannot detach from its array. The view of a String[], or of any array of one
+;; class, has two slots more, ArrayList's modCount and the array's kind: what is set
+;; through it is checked as the array's own store is.
 ;;
 ;; asList is varargs: an Object[] is the list's array, and loose elements get a
 ;; fresh one, the looseness String/format already has.
@@ -4818,14 +5001,27 @@
                       (na-ref-kind? (jolt-array-kind (car args))))
                  (car args)
                  (make-jolt-array (list->vector args) 'object))))
-    (make-jhost "arrays-aslist" (vector (jolt-array-vec arr) (ja-len arr) 0))))
+    (make-jhost "arrays-aslist"
+                (if (string? (jolt-array-kind arr))
+                    (vector (jolt-array-vec arr) (ja-len arr) 0 0 (jolt-array-kind arr))
+                    (vector (jolt-array-vec arr) (ja-len arr) 0)))))
+(define (aslist-store-check! self x)
+  (let ((st (jhost-state self)))
+    (when (fx>? (vector-length st) 4)
+      (unless (na-ref-storable? (vector-ref st 4) x)
+        (throw-jvm 'ArrayStoreException (jolt-class-label x))))))
 (define (aslist-unsupported . _) (throw-jvm 'UnsupportedOperationException jolt-nil))
+(define (aslist-set! self i x)
+  (let* ((i (jnum->exact i)) (old (begin (al-check-index! self i) (al-ref self i))))
+    (aslist-store-check! self x)
+    (al-set! self i x)
+    old))
 (define arrays-aslist-methods
   (let ((read-only (lambda (name) (cdr (assoc name arraylist-methods)))))
     (append
       (map (lambda (n) (cons n (read-only n)))
-           '("get" "set" "size" "isEmpty" "contains" "toArray" "iterator"))
-      (list (cons "getFirst" al-first) (cons "getLast" al-last))
+           '("get" "size" "isEmpty" "contains" "toArray" "iterator"))
+      (list (cons "set" aslist-set!) (cons "getFirst" al-first) (cons "getLast" al-last))
       (map (lambda (e) (cons (car e) (host-arity-of (cdr e) #t aslist-unsupported)))
            ;; addAll and the two removes are AbstractList's (coll-defaults.ss):
            ;; addAll and remove(Object) refuse only when there is an element to add
@@ -5044,16 +5240,27 @@
 ;; a primitive one as toString, and an array already being rendered (one that
 ;; contains itself) as "[...]".
 (define (arrays-deep-to-string a)
-  (let walk ((a a) (seen '()))
+  (let walk ((a a) (outer '()))
     (if (jolt-nil? a) "null"
-        (arrays-join-strings
-         (map-flat (lambda (x)
-                (cond ((jolt-nil? x) "null")
-                      ((not (jolt-array? x)) (jolt-str-piece x))
-                      ((not (na-ref-kind? (jolt-array-kind x))) (arrays-to-string x))
-                      ((memq x seen) "[...]")
-                      (else (walk x (cons a seen)))))
-              (ja->list a))))))
+        (let ((rendering (cons a outer)))
+          (arrays-join-strings
+           (map-flat (lambda (x)
+                       (cond ((jolt-nil? x) "null")
+                             ((not (jolt-array? x)) (jolt-str-piece x))
+                             ((not (na-ref-kind? (jolt-array-kind x))) (arrays-to-string x))
+                             ((memq x rendering) "[...]")
+                             (else (walk x rendering))))
+                     (ja->list a)))))))
+;; hashCode's sum, an array inside by its own
+(define (arrays-deep-hash-code a)
+  (if (jolt-nil? a)
+      0
+      (fold-left (lambda (h x)
+                   (i32 (+ (* 31 h)
+                           (cond ((not (jolt-array? x)) (jolt-java-hashcode x))
+                                 ((na-ref-kind? (jolt-array-kind x)) (arrays-deep-hash-code x))
+                                 (else (arrays-hash-code x))))))
+                 1 (ja->list a))))
 
 ;; --- Arrays.binarySearch ----------------------------------------------------
 ;; The JDK's binarySearch0 over [from, to): the index of KEY, else -(insertion
@@ -5100,16 +5307,92 @@
        (arrays-range-check! a f t "a")
        (arrays-binary-search a f t key cmp)))))
 
+;; Arrays.equals: of two arrays, or a range of each, by a comparator where one is given
+(define arrays-equals
+  (let ((same? (lambda (a af at b bf bt cmp)
+                 (let ((c (jolt-comparator->cmp cmp)))
+                   (and (= (- at af) (- bt bf))
+                        (let loop ((i 0))
+                          (or (= (+ af i) at)
+                              (and (eqv? 0 (jnum->exact (c (ja-ref a (+ af i)) (ja-ref b (+ bf i)))))
+                                   (loop (+ i 1))))))))))
+    (case-lambda
+      ((a b)
+       (cond ((and (jolt-nil? a) (jolt-nil? b)) #t)
+             ((or (jolt-nil? a) (jolt-nil? b)) #f)
+             (else (ja-equal? a b))))
+      ((a b cmp)
+       (jutil-need-arg cmp)
+       (cond ((eq? a b) #t)
+             ((or (jolt-nil? a) (jolt-nil? b)) #f)
+             (else (same? a 0 (ja-len a) b 0 (ja-len b) cmp))))
+      ((a af at b bf bt)
+       (let ((af (jnum->exact af)) (at (jnum->exact at)) (bf (jnum->exact bf)) (bt (jnum->exact bt)))
+         (arrays-range-check! a af at "a")
+         (arrays-range-check! b bf bt "b")
+         (eqv? -1 (arrays-mismatch-range a af at b bf bt))))
+      ((a af at b bf bt cmp)
+       (jutil-need-arg cmp)
+       (let ((af (jnum->exact af)) (at (jnum->exact at)) (bf (jnum->exact bf)) (bt (jnum->exact bt)))
+         (arrays-range-check! a af at "a")
+         (arrays-range-check! b bf bt "b")
+         (same? a af at b bf bt cmp))))))
+
+;; What stands where a static takes an array. The overloads by element type take nothing
+;; but one, and two arrays of one element type. A form with a comparator, and a deep one,
+;; is the only one of its count and takes an Object[], to which the argument is cast.
+(define arrays-object-forms
+  '(("sort" 2) ("sort" 4) ("parallelSort" 2) ("parallelSort" 4) ("binarySearch" 3) ("binarySearch" 5)
+    ("equals" 3) ("equals" 7) ("deepEquals" 2) ("deepToString" 1) ("deepHashCode" 1)))
+(define (arrays-no-overload name argc)
+  (throw-jvm 'IllegalArgumentException
+             (string-append "No matching method " name " found taking " (number->string argc) " args")))
+(define (arrays-one-check name argc)
+  (if (member (list name argc) arrays-object-forms)
+      (lambda (a)
+        (unless (or (jolt-nil? a) (and (jolt-array? a) (na-ref-kind? (jolt-array-kind a))))
+          (jolt-checkcast-fail a "[Ljava.lang.Object;")))
+      (lambda (a) (unless (or (jolt-array? a) (jolt-nil? a)) (arrays-no-overload name argc)))))
+(define (arrays-two-check name argc)
+  (let ((one! (arrays-one-check name argc)))
+    (if (member (list name argc) arrays-object-forms)
+        (lambda (a b) (one! a) (one! b))
+        (lambda (a b)
+          (one! a) (one! b)
+          (unless (or (jolt-nil? a) (jolt-nil? b))
+            (let ((ka (jolt-array-kind a)) (kb (jolt-array-kind b)))
+              (unless (or (eq? ka kb) (and (na-ref-kind? ka) (na-ref-kind? kb)))
+                (arrays-no-overload name argc))))))))
+;; F, the static NAME, of an array and what else it takes; TWO? it takes two arrays, the
+;; second after the first or after the first's range
+(define (arrays-static name two? f)
+  (let ((c1 (arrays-one-check name 1))
+        (c2 (if two? (arrays-two-check name 2) (let ((c (arrays-one-check name 2))) (lambda (a b) (c a)))))
+        (c3 (if two? (arrays-two-check name 3) (let ((c (arrays-one-check name 3))) (lambda (a b) (c a)))))
+        (c4 (arrays-one-check name 4))
+        (c5 (arrays-one-check name 5))
+        (c6 (arrays-two-check name 6))
+        (c7 (arrays-two-check name 7)))
+    (make-arity-wrapper-procedure
+      (case-lambda
+        ((a) (c1 a) (f a))
+        ((a b) (c2 a b) (f a b))
+        ((a b c) (c3 a b) (f a b c))
+        ((a b c d) (c4 a) (f a b c d))
+        ((a b c d e) (c5 a) (f a b c d e))
+        ((a b c d e g) (c6 a d) (f a b c d e g))
+        ((a b c d e g h) (c7 a d) (f a b c d e g h)))
+      (procedure-arity-mask f)
+      #f)))
 (let ((arrays-statics
        (list
-         (cons "equals" (lambda (a b)
-                          (cond ((and (jolt-nil? a) (jolt-nil? b)) #t)
-                                ((or (jolt-nil? a) (jolt-nil? b)) #f)
-                                (else (ja-equal? a b)))))
+         (cons "equals" arrays-equals)
          (cons "fill" (case-lambda
-                        ((a v) (arrays-elem-arg-check! a v "fill" 2)
+                        ((a v) (when (jolt-nil? a) (arrays-null-array "a"))
+                               (arrays-elem-arg-check! a v "fill" 2)
                                (arrays-fill! a 0 (ja-len a) v))
                         ((a from to v)
+                         (when (jolt-nil? a) (arrays-null-array "a"))
                          (arrays-elem-arg-check! a v "fill" 4)
                          (let ((f (jnum->exact from)) (t (jnum->exact to)))
                            (cond ((> f t)
@@ -5126,6 +5409,7 @@
          ;; block copy behind System/arraycopy: element by element through
          ;; ja-ref/ja-set! a 64 KB byte[] took ~1.2 ms, the block move ~10 us.
          (cons "copyOf" (lambda (a n)
+                          (when (jolt-nil? a) (arrays-null-array "original"))
                           (let* ((len (jnum->exact n)) (kind (jolt-array-kind a))
                                  (out (make-jolt-array (na-make-backing len kind (na-zero-of kind)) kind)))
                             (ja-copy-range! a 0 out 0 (min len (ja-len a)))
@@ -5135,6 +5419,7 @@
          ;; source has, so a from outside [0, length] raises what arraycopy raises,
          ;; and a `to` past the end leaves the kind's zero.
          (cons "copyOfRange" (lambda (a from to)
+                               (when (jolt-nil? a) (arrays-null-array "original"))
                                (let* ((f (jnum->exact from)) (tt (jnum->exact to))
                                       (alen (ja-len a)) (kind (jolt-array-kind a)))
                                  (when (> f tt)
@@ -5161,10 +5446,18 @@
          ;; renders "[a b]" (no commas) and pr-quotes a string element.
          (cons "toString" arrays-to-string)
          (cons "deepToString" arrays-deep-to-string)
-         (cons "binarySearch" arrays-binary-search-static)
-         (cons "asList" arrays-as-list))))
-  (register-class-statics! "Arrays" arrays-statics)
-  (register-class-statics! "java.util.Arrays" arrays-statics))
+         (cons "deepHashCode" (lambda (a) (->num (arrays-deep-hash-code a))))
+         (cons "binarySearch" arrays-binary-search-static))))
+  (let ((statics
+         (cons (cons "asList" arrays-as-list)
+               (map (lambda (r)
+                      (cons (car r)
+                            (arrays-static (car r)
+                                           (member (car r) '("equals" "deepEquals" "compare" "compareUnsigned" "mismatch"))
+                                           (cdr r))))
+                    arrays-statics))))
+    (register-class-statics! "Arrays" statics)
+    (register-class-statics! "java.util.Arrays" statics)))
 
 ;; --- java.util.Objects ------------------------------------------------------
 ;; The null-safe forms of equals/hashCode/toString, over the same seams a value's
@@ -5603,18 +5896,17 @@
 ;; Bounded draws go through the same RandomSupport rejection sampling as
 ;; SplittableRandom, in exact integers, so a nextLong range past 2^53 is drawn
 ;; exactly. setSeed is UnsupportedOperationException, as on the JDK.
-;; The state lives in this thread's ThreadLocal table (tl-table, vreg slot 10)
-;; under a key of its own, NOT in a thread parameter: a forked thread inherits a
-;; parameter's value, so a thread started after its parent drew would share the
-;; parent's state vector and both would advance it unsynchronized.
+;; The state is among the running thread's or fiber's ThreadLocals (tl-entry), under a key
+;; of its own, NOT in a thread parameter: a forked thread inherits a parameter's value, so
+;; a thread started after its parent drew would share the parent's state vector and both
+;; would advance it unsynchronized.
 (define tlr-state-key (list 'tlr-state))
 (define (tlr-st)
-  (let ((tbl (tl-table)))
-    (or (hashtable-ref tbl tlr-state-key #f)
-        (let* ((s (jolt-random #x10000000000000000))
-               (st (vector (sr-u64 (sr-mix64 s)) (sr-mix-gamma (sr-u64 (+ s sr-golden))))))
-          (hashtable-set! tbl tlr-state-key st)
-          st))))
+  (let ((e (tl-entry #f tlr-state-key)))
+    (when (eq? (cdr e) tl-unset)
+      (let ((s (jolt-random #x10000000000000000)))
+        (set-cdr! e (vector (sr-u64 (sr-mix64 s)) (sr-mix-gamma (sr-u64 (+ s sr-golden)))))))
+    (cdr e)))
 (define tlr-instance (make-jhost "thread-local-random" #f))
 ;; Math.nextDown for a float
 (define (tlr-float-next-down f)
@@ -5932,45 +6224,11 @@
 (register-count-arm! hs-hashset? (lambda (c) (hashtable-size (hm-tbl c))))
 ;; contains? on a java.util.Set is Set.contains (RT.contains)
 (register-contains-arm! hs-hashset? (lambda (c k) (if (hashtable-contains? (hm-tbl c) k) #t #f)))
-;; IEditableCollection / ITransient* answer from the representation: the
-;; transient-able persistent collections are editable; a transient reports its
-;; kind's interfaces. Widening only — anything else passes to the other arms.
-(register-instance-check-arm!
-  (lambda (type-sym val)
-    (if (and (symbol-t? type-sym)
-             (or (pvec? val) (pset? val) (pmap? val) (jolt-transient? val)))
-        (let ((short (jch-simple-name-for (symbol-t-name type-sym))))
-          (cond
-             ((string=? short "IEditableCollection")
-              ;; a MapEntry is pvec-backed but not editable on the JVM
-              (if (or (and (pvec? val) (not (jolt-map-entry? val))) (pset? val)
-                      (pmap? val))
-                 #t 'pass))
-            ((string=? short "ITransientCollection")
-             (if (jolt-transient? val) #t 'pass))
-            ((string=? short "ITransientVector")
-             (if (and (jolt-transient? val) (eq? 'vec (jolt-transient-shape val))) #t 'pass))
-            ((or (string=? short "ITransientMap") (string=? short "ITransientAssociative"))
-             (if (and (jolt-transient? val) (eq? 'map (jolt-transient-shape val))) #t 'pass))
-            ((string=? short "ITransientSet")
-             (if (and (jolt-transient? val) (eq? 'set (jolt-transient-shape val))) #t 'pass))
-            (else 'pass)))
-        'pass)))
 ;; (seq a-HashMap) walks its entrySet, like RT.seqFrom over a java.util.Map: the
 ;; map's own entries in the map's own order (hm-seq-entries)
 (register-seq-arm! hm-hashmap? (lambda (x) (jutil-ff-seq x (hm-seq-entries x))))
 ;; Which shims are Iterable (seqable?) is the java.util registry's answer
 ;; (jutil-colls.ss jhost-seqable-shim?): every shim above registers there.
-;; a MapEntry does not carry meta on the JVM (AMapEntry); deny IObj/IMeta so the
-;; pvec backing doesn't claim it.
-(register-instance-check-arm!
-  (lambda (type-sym val)
-    (if (and (symbol-t? type-sym) (jolt-map-entry? val))
-        (let ((tn (symbol-t-name type-sym)))
-          (if (or (string=? tn "IObj") (string=? tn "clojure.lang.IObj")
-                  (string=? tn "IMeta") (string=? tn "clojure.lang.IMeta"))
-              #f 'pass))
-        'pass)))
 ;; a reader-conditional value reports its JVM class, not its tagged-map backing.
 (define (reader-conditional-value? x)
   (jolt-reader-conditional-record? x))
@@ -6013,13 +6271,12 @@
                (cn (jolt-class-name val)))
           (if (and (string? cn) (string=? cn q)) #t 'pass))
         'pass)))
-;; (instance? Class x) / (instance? java.lang.Class x): a jclass value IS a Class, and
-;; so is a deftype's or defrecord's name, which evaluates to its constructor.
+;; (instance? Class x) / (instance? java.lang.Class x): a jclass value IS a Class
 (register-instance-check-arm!
   (lambda (type-sym val)
     (let ((tn (symbol-t-name type-sym)))
       (if (member tn '("Class" "java.lang.Class"))
-          (if (or (jclass? val) (and (procedure? val) (deftype-ctor-tag val))) #t #f)
+          (jclass? val)
           'pass))))
 ;; nth over the java.util List shims and a StringBuilder, as RT.nthFrom reads
 ;; them once the index is cast to an int: a CharSequence by charAt, a RandomAccess
@@ -6238,14 +6495,8 @@
 ;; java.nio.file.Path. typedclojure's (u/def-object Path ...) guards on exactly
 ;; that resolve before emitting its deftype, so the guard fired, the deftype was
 ;; skipped, and the Path-maker it also emits never existed (jolt-17w2).
-(define (rsv-registration-class-name c)
-  (let ((root (var-cell-root c)))
-    (cond ((jclass? root) (jclass-name root))
-          ;; a deftype/defrecord NAME var holds its class token, which carries the tag
-          ((procedure? root) (deftype-ctor-tag root))
-          (else #f))))
 (define (rsv-registration-class c)
-  (let ((cn (rsv-registration-class-name c)))
+  (let ((cn (class-value-name (var-cell-root c))))
     (and cn
          (let ((nm (var-cell-name c)))
            (and (or (string=? nm cn) (string=? nm (hsc-last-segment cn)))
@@ -6366,7 +6617,7 @@
   ;; the cell is the ns's mapping FOR a class only when it is bound under that
   ;; class's own simple name, so Foo counts and ->Foo / map->Foo do not.
   (and (var-cell-defined? c)
-       (let ((cn (rsv-registration-class-name c)))
+       (let ((cn (class-value-name (var-cell-root c))))
          (and cn (string=? (var-cell-name c) (hsc-last-segment cn))
               (jolt-class-for cn)))))
 (define (hsc-ns-imports . desig)

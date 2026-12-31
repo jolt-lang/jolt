@@ -164,16 +164,19 @@
 ;; A simple name the namespace maps to a class is that class, as on Chez
 ;; (host-static.ss host-new*).
 (define (host-new class . args)
-  (let ((ctor (or (lookup-class class-ctors-tbl class)
-                  (let ((mapped (ns-class-name (chez-current-ns) class)))
-                    (and mapped (lookup-class class-ctors-tbl mapped))))))
-    (if ctor
-        (apply ctor args)
-        (jolt-throw
-          (jolt-host-throwable
-            "java.lang.UnsupportedOperationException"
-            (string-append "(new " class ") is unsupported on the gambit target: "
-                           "no shim registers the class (host/gambit/host-statics.ss)"))))))
+  (define (built? c) (and c (lookup-class class-ctors-tbl c) c))
+  (let ((c (or (built? class) (built? (ns-class-name (chez-current-ns) class)))))
+    (cond
+      ((not c)
+       (jolt-throw
+         (jolt-host-throwable
+           "java.lang.UnsupportedOperationException"
+           (string-append "(new " class ") is unsupported on the gambit target: "
+                          "no shim registers the class (host/gambit/host-statics.ss)"))))
+      ((host-ctor-for c (length args)) => (lambda (ctor) (apply ctor args)))
+      (else
+       (throw-jvm 'IllegalArgumentException
+                  (string-append "No matching ctor found for " (jclass-tostring (jolt-class-for c))))))))
 ;; The ctor of CLASS that takes N arguments, or #f. There are no arity masks here, so
 ;; a host class's is taken to.
 (define (host-ctor-for class n)

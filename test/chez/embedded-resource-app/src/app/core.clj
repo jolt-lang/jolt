@@ -336,6 +336,24 @@
     (.close jar)
     (prn :migratus-ok)))
 
+;; Run in the project's directory, where the binary's source roots are there too.
+(defn lookup-test []
+  (let [greeting (io/resource "greeting.txt")
+        twice (fn [in] (with-open [in in]
+                         (.mark in 10)
+                         (let [c (.read in)] (.reset in) [(char c) (char (.read in))])))]
+    (check "a resource's stream marks and resets"
+           (mapv twice [(io/input-stream greeting) (io/input-stream (str greeting))
+                        (java.io.BufferedInputStream. (.openStream greeting))])
+           [[\e \e] [\e \e] [\e \e]])
+    (check "a name's dots are resolved"
+           (mapv #(= greeting (io/resource %)) ["./greeting.txt" "migrations/../greeting.txt"])
+           [true true])
+    (check "a name does not lead out of the roots"
+           (mapv io/resource ["/greeting.txt" "../deps.edn" "migrations/../../deps.edn" ".."])
+           [nil nil nil nil])
+    (prn :lookup-ok)))
+
 (defn -main [& args]
   (case (first args)
     "--names" (prn (jolt.host/embedded-resource-names))
@@ -343,6 +361,7 @@
     "--nio" (nio-test)
     "--nio-read" (nio-read-test)
     "--migratus" (migratus-test)
+    "--lookup" (lookup-test)
     "--copy" (with-open [in (io/input-stream (io/resource (second args)))]
                (io/copy in (io/file (nth args 2))))
     nil))

@@ -12,11 +12,9 @@
 ;; handed in is cast to the element width at the call, as the compiled call
 ;; casts it.
 ;;
-;; The JDK's memory-order variants (getPlain/getOpaque/getAcquire, setPlain/
-;; setOpaque/setRelease/lazySet, the weakCompareAndSet* family and
-;; compareAndExchange*) are the strong operations here: every access is already
-;; ordered by the mutex or by the release barrier of a plain set, which is
-;; stronger than each of them promises.
+;; The JDK's memory-order variants (getPlain, setRelease, weakCompareAndSet* and
+;; the rest) are the strong operations here (host-static-classes.ss
+;; atomic-access-methods).
 
 ;; State #(vector mutex kind), kind 'integer, 'long or 'reference.
 (define (atomic-array-tag kind)
@@ -161,20 +159,13 @@
               (let ((i (aa-index self i)))
                 (aa-exchange! self i (aa-cast self e) (aa-cast self n)))))
        (common-methods
-        (list
+        (append
+         (atomic-access-methods getter setter cas cax)
+         (list
          (cons "length" (lambda (self) (vector-length (aa-vec self))))
-         (cons "get" getter) (cons "getPlain" getter) (cons "getOpaque" getter) (cons "getAcquire" getter)
-         (cons "set" setter) (cons "lazySet" setter) (cons "setPlain" setter)
-         (cons "setOpaque" setter) (cons "setRelease" setter)
          (cons "getAndSet" (lambda (self i x)
            (let ((i (aa-index self i)) (x (aa-cast self x)))
              (aa-transition! self i (lambda (old) x) #t))))
-         (cons "compareAndSet" cas)
-         (cons "weakCompareAndSet" cas) (cons "weakCompareAndSetPlain" cas)
-         (cons "weakCompareAndSetVolatile" cas) (cons "weakCompareAndSetAcquire" cas)
-         (cons "weakCompareAndSetRelease" cas)
-         (cons "compareAndExchange" cax) (cons "compareAndExchangeAcquire" cax)
-         (cons "compareAndExchangeRelease" cax)
          (cons "getAndUpdate" (lambda (self i f)
            (aa-update! self (aa-index self i) (lambda (x) (jolt-fi-call f (aa-fi-method self) x)) #t)))
          (cons "updateAndGet" (lambda (self i f)
@@ -185,7 +176,7 @@
          (cons "accumulateAndGet" (lambda (self i y f)
            (let ((y (aa-cast self y)))
              (aa-update! self (aa-index self i) (lambda (x) (jolt-fi-call f (aa-fi-method self) x y)) #f))))
-         (cons "toString" aa-tostring)))
+         (cons "toString" aa-tostring))))
        (numeric-methods
         (append
          common-methods

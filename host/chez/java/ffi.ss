@@ -1308,23 +1308,25 @@
 (define (ffi-string->ptr s)
   (if (jolt-nil? s)
       ffi-null
-      ;; ONE block move plus the terminator. This used to be a per-byte
-      ;; sa-foreign-set! loop, ~30ns a byte across the boundary — the cost this
-      ;; file's buffer-I/O section exists to avoid, on the one path that had
-      ;; kept it.
-      (let* ((bv (ffi-value-octets s))
-             (n (bytevector-length bv))
-             (p (sa-foreign-alloc (+ n 1))))
-        ;; free on a mid-copy throw — the caller only ever sees a whole buffer
-        (guard (e (#t (guard (_ (#t #f)) (sa-foreign-free p)) (raise e)))
-          (when (> n 0) (sa-foreign-bytes-set! p bv n))
-          (sa-foreign-set! 'unsigned-8 p n 0)
-          p))))
+      (ffi-octets->ptr (ffi-value-octets s))))
+;; One block move plus the terminator: a store a byte is ~30ns each across the
+;; boundary, the cost this file's buffer-I/O section exists to avoid.
+(define (ffi-octets->ptr bv)
+  (let* ((n (bytevector-length bv))
+         (p (sa-foreign-alloc (+ n 1))))
+    ;; free on a mid-copy throw — the caller only ever sees a whole buffer
+    (guard (e (#t (guard (_ (#t #f)) (sa-foreign-free p)) (raise e)))
+      (when (> n 0) (sa-foreign-bytes-set! p bv n))
+      (sa-foreign-set! 'unsigned-8 p n 0)
+      p)))
 
-;; The octet count string->ptr just copied, less the NUL, so an arena can record
-;; the block's size without scanning for the NUL again.
-(define (ffi-utf8-length s)
-  (if (jolt-nil? s) 0 (bytevector-length (ffi-value-octets s))))
+;; The same with the block's size recorded, the NUL included, which only this knows
+;; without encoding the string again.
+(define (ffi-string->sized-ptr s)
+  (if (jolt-nil? s)
+      ffi-null
+      (let ((bv (ffi-value-octets s)))
+        (jolt-ffi-remember-size! (ffi-octets->ptr bv) (+ 1 (bytevector-length bv))))))
 
 ;; --- bare :& — per-call variadic tail inference ------------------------------
 ;; babashka.ffi's BARE :& is one binding serving every tail shape: no types
@@ -1795,7 +1797,15 @@
 ;; table would serialize allocation across the whole process. Chez hashtables
 ;; are not safe for concurrent writers (two resizing at once faults inside the
 ;; collector), so each shard owns its mutex and nothing is written outside it.
-;; Single-key reads stay unlocked, as they do for the callable table.
+;;
+;; A read takes no lock, and the tables have a hash function of their own for that:
+;; a delete from an eq or eqv table clears the link that a reader is about to follow,
+;; while a cell taken out of one of these still leads on to the rest of its chain, and
+;; a resize builds new chains.
+;;
+;; The value is the size, or for a view of an arena the view, [address cleanup size].
+;; A view's memory goes when its cleanup says so, and the address can have a new owner
+;; and a new size by the time the arena forgets it: the arena removes only its own.
 ;;
 ;; The index drops the low four bits before masking: every allocator underneath
 ;; this file hands back 16-aligned addresses, so those bits are always zero and
@@ -1805,7 +1815,7 @@
 (define ffi-size-mutexes (make-vector ffi-size-shard-count))
 (let loop ((i 0))
   (when (fx<? i ffi-size-shard-count)
-    (vector-set! ffi-size-tables i (make-eqv-hashtable))
+    (vector-set! ffi-size-tables i (make-hashtable (lambda (a) a) eqv?))
     (vector-set! ffi-size-mutexes i (make-mutex))
     (loop (fx+ i 1))))
 
@@ -1823,7 +1833,7 @@
 ;; operation. Every arena allocation pays this once and every free once more.
 (define (jolt-ffi-remember-size! p n)
   (let* ((a (jnum->exact p))
-         (n (jnum->exact n))
+         (n (if (pvec? n) n (jnum->exact n)))
          (i (ffi-size-shard-index a))
          (mu (vector-ref ffi-size-mutexes i)))
     (jolt-lock! mu)
@@ -1833,58 +1843,57 @@
 
 (define (jolt-ffi-recorded-size p)
   (let* ((a (jnum->exact p))
-         (i (ffi-size-shard-index a)))
-    (hashtable-ref (vector-ref ffi-size-tables i) a 0)))
+         (i (ffi-size-shard-index a))
+         (n (hashtable-ref (vector-ref ffi-size-tables i) a 0)))
+    (if (pvec? n) (jnum->exact (pvec-nth-in-range n 2)) n)))
 
-(define (ffi-forget-size! p)
+(define (jolt-ffi-forget-size! p)
   (let* ((a (jnum->exact p))
          (i (ffi-size-shard-index a))
          (mu (vector-ref ffi-size-mutexes i)))
     (jolt-lock! mu)
     (hashtable-delete! (vector-ref ffi-size-tables i) a)
-    (jolt-unlock! mu)))
+    (jolt-unlock! mu)
+    jolt-nil))
 
-;; Batch, because an arena close forgets its whole group at once and a per-entry
-;; crossing of the jolt/host boundary is the expensive part, not the delete.
-;; ffi/free and the one-block arena close forget exactly one address and use the
-;; single entry: wrapping it in a vector only to walk it back out was most of
-;; their cost. Two entries rather than one that guesses from the argument's
-;; shape, so a bad pointer (a string, say) reaches jnum->exact as itself.
-(define (jolt-ffi-forget-size! p)
-  (ffi-forget-size! p)
-  jolt-nil)
-(define (jolt-ffi-forget-sizes! ps)
-  (for-each ffi-forget-size! (seq->list (jolt-seq ps)))
-  jolt-nil)
+(define (jolt-ffi-forget-view! view)
+  (let* ((a (jnum->exact (pvec-nth-in-range view 0)))
+         (i (ffi-size-shard-index a))
+         (mu (vector-ref ffi-size-mutexes i)))
+    (jolt-lock! mu)
+    (when (eq? view (hashtable-ref (vector-ref ffi-size-tables i) a #f))
+      (hashtable-delete! (vector-ref ffi-size-tables i) a))
+    (jolt-unlock! mu)
+    jolt-nil))
 
 ;; ffi-auto-live counts the state cells registered with the guardian and not yet
 ;; handed back. Every arena creation drains, so the common program that never
 ;; makes an automatic arena must not pay the guardian's lock and an empty vector
-;; per creation: at zero there is nothing the guardian could return. Read
-;; without the lock: a stale zero only defers a release to the next drain, and
-;; registration bumps the count before the guardian holds the cell, so a nonzero
-;; count is never missed for a cell the guardian could already return.
+;; per creation: at zero there is nothing the guardian could return, and
+;; drain-auto-arenas! asks no further. Read without the lock: a stale zero only
+;; defers a release to the next drain, and registration bumps the count before the
+;; guardian holds the cell, so a nonzero count is never missed for a cell the
+;; guardian could already return.
 (define ffi-auto-mu (make-mutex))
 (define ffi-auto-guardian (make-guardian))
 (define ffi-auto-live 0)
-(define ffi-auto-none (make-pvec (vector)))
 (define (jolt-ffi-auto-guard! token)
   (jolt-with-mutex ffi-auto-mu
     (set! ffi-auto-live (fx+ ffi-auto-live 1))
     (ffi-auto-guardian token))
   token)
+(define (jolt-ffi-auto-live?) (fx>? ffi-auto-live 0))
 ;; Every state cell the collector has reclaimed since the last drain, as a jolt
 ;; vector. Resurrected by the guardian, so reading each one is safe.
 (define (jolt-ffi-auto-reclaimed)
-  (if (fx=? ffi-auto-live 0)
-      ffi-auto-none
-      (let ((got (jolt-with-mutex ffi-auto-mu
-                   (let loop ((acc '()) (k 0))
-                     (let ((t (ffi-auto-guardian)))
-                       (if t
-                           (loop (cons t acc) (fx+ k 1))
-                           (begin (set! ffi-auto-live (fx- ffi-auto-live k)) acc)))))))
-        (if (null? got) ffi-auto-none (make-pvec (list->vector got))))))
+  (make-pvec
+    (list->vector
+      (jolt-with-mutex ffi-auto-mu
+        (let loop ((acc '()) (k 0))
+          (let ((t (ffi-auto-guardian)))
+            (if t
+                (loop (cons t acc) (fx+ k 1))
+                (begin (set! ffi-auto-live (fx- ffi-auto-live k)) acc))))))))
 
 ;; --- expose under jolt.ffi ---------------------------------------------------
 (def-var! "jolt.ffi" "free-callable" ffi-free-callable)
@@ -1938,7 +1947,7 @@
 ;; under the layout-aware read/write.
 (def-var! "jolt.ffi" "__remember-size!" jolt-ffi-remember-size!)
 (def-var! "jolt.ffi" "__forget-size!" jolt-ffi-forget-size!)
-(def-var! "jolt.ffi" "__forget-sizes!" jolt-ffi-forget-sizes!)
+(def-var! "jolt.ffi" "__forget-view!" jolt-ffi-forget-view!)
 (def-var! "jolt.ffi" "__size" jolt-ffi-recorded-size)
 (def-var! "jolt.ffi" "__free" ffi-free)
 (def-var! "jolt.ffi" "__alloc" ffi-alloc)
@@ -1948,13 +1957,14 @@
 (def-var! "jolt.ffi" "__sizeof" ffi-sizeof)
 (def-var! "jolt.ffi" "__copy" ffi-copy)
 (def-var! "jolt.ffi" "__auto-guard!" jolt-ffi-auto-guard!)
+(def-var! "jolt.ffi" "__auto-live?" jolt-ffi-auto-live?)
 (def-var! "jolt.ffi" "__auto-reclaimed" jolt-ffi-auto-reclaimed)
 (def-var! "jolt.ffi" "null?" (lambda (p) (if (ffi-null? p) #t #f)))
 (def-var! "jolt.ffi" "null" ffi-null)
 (def-var! "jolt.ffi" "ptr->string" ffi-ptr->string)
 (def-var! "jolt.ffi" "string->ptr" ffi-string->ptr)
 (def-var! "jolt.ffi" "__string->ptr" ffi-string->ptr)
-(def-var! "jolt.ffi" "__utf8-length" ffi-utf8-length)
+(def-var! "jolt.ffi" "__string->sized-ptr" ffi-string->sized-ptr)
 (def-var! "jolt.ffi" "__byte-buffer" ffi-byte-buffer)
 
 ;; --- foreign calls: arguments past the registers -------------------------------

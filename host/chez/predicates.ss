@@ -69,14 +69,19 @@
     ((keyword? x) (keyword-t-name x))
     ((symbol-t? x) (symbol-t-name x))
     ((string? x) x)
-    (else (jolt-cast-throw x "clojure.lang.Named" (jolt-null-invoke "clojure.lang.Named.getName()" "x")))))
+    (else (named-call x "getName"))))
+;; Named.getName or getNamespace of a type or reify that is a Named, else the failed
+;; cast. iface-method is records-coll.ss's, resolved at call time.
+(define (named-call x method)
+  (cond ((iface-method x method 1) => (lambda (m) (jolt-invoke m x)))
+        (else (jolt-cast-throw x "clojure.lang.Named"
+                               (jolt-null-invoke (string-append "clojure.lang.Named." method "()") "x")))))
 
 ;; (namespace x): keyword/symbol ns string, or nil when unqualified.
 (define (jolt-namespace x)
   (let ((ns (cond ((keyword? x) (keyword-t-ns x))
                   ((symbol-t? x) (symbol-t-ns x))
-                  (else (jolt-cast-throw x "clojure.lang.Named"
-                                         (jolt-null-invoke "clojure.lang.Named.getNamespace()" "x"))))))
+                  (else (named-call x "getNamespace")))))
     (if (or (jolt-nil? ns) (not ns) (eq? ns '())) jolt-nil ns)))
 
 (def-var! "clojure.core" "nil?" jolt-nil?-fn)

@@ -1,8 +1,9 @@
 (ns drtest.main
-  (:require drtest.reader))
+  (:require [clojure.edn :as edn]
+            drtest.reader))
 ;; a *data-readers* entry added at runtime, holding the reader FUNCTION rather
-;; than a symbol naming it — the shape the JVM's own table uses. The load path
-;; used to hand the analyzer (#<procedure> 'form) and die there.
+;; than a var, as a file's has. The load path used to hand the analyzer
+;; (#<procedure> 'form) and die there.
 ;; set!, not alter-var-root: a load binds the var, as Compiler.load does.
 (set! *data-readers*
       (assoc *data-readers*
@@ -16,4 +17,8 @@
   (println (read-string "#my/rev \"hello\""))
   (println #fnr/code [:ignored])
   (println #fnr/value "shout")
-  (println #fnr/classes [1M #{1} #inst "2020"]))
+  (println #fnr/classes [1M #{1} #inst "2020"])
+  (println [#my/private 1 #my/cljc 2 #my/plat 3])
+  (println (class (get *data-readers* 'my/rev)))
+  (println (edn/read-string {:readers *data-readers*}
+                            "[#my/rev \"hello\" #my/private 1 #my/cljc 2 #my/plat 3]")))

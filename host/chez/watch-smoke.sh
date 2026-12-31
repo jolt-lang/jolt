@@ -50,7 +50,9 @@ pid=$!
 
 if wait_for "$p/out.txt" "1!" 60; then ok; else bad "the program did not start under watch"; fi
 
+# the thread that reloads has the vars a file may set! too, as the program's entry had
 edit "$p/src/app/core.clj" '(ns app.core)
+(set! *print-length* 5)
 (defn value [] 2)'
 if wait_for "$p/out.txt" "2!" 20; then ok; else bad "an edit was not reloaded into the running program"; fi
 

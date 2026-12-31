@@ -173,7 +173,7 @@
   (run! (fn [p] (println (str "IR-VALIDATE [" phase "] " p)))
         (concat (jolt.ir/tree-problems node)
                 (map (fn [nm] (str "local " nm " is read outside any binding of it"))
-                     (tree/emitted-free-names [{:params [] :body node}] nil)))))
+                     (tree/emitted-free-names node)))))
 
 ;; A ^Record hint the program wrote becomes a type test around the hinted
 ;; body (types/narrow.clj guard-declared-records): the inference that follows trusts

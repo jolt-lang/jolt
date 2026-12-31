@@ -138,7 +138,6 @@
 ;; forEach: the elements as the buffer holds them while the walk runs (a slot
 ;; emptied under it reads nil), then a tail that moved is a CME
 (define (dq-for-each self f)
-  (when (jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
   (let ((es (dq-es self)) (end (dq-tail self)))
     (dq-each-index es (dq-head self) end (lambda (i) (jolt-fi-call f "accept" (vector-ref es i))))
     (unless (fx=? end (dq-tail self)) (throw-jvm 'ConcurrentModificationException jolt-nil))
@@ -379,7 +378,7 @@
   (let ((st (dq-st self)))
     (make-jhost "arraydeque" (vector (vector-copy (vector-ref st 0)) (vector-ref st 1) (vector-ref st 2) #f))))
 (register-host-methods! "arraydeque"
-  (list
+  (jutil-fn-rows (list
     (cons "addFirst" (lambda (self x) (dq-add-first! self x) jolt-nil))
     (cons "addLast" (lambda (self x) (dq-add-last! self x) jolt-nil))
     (cons "offerFirst" (lambda (self x) (dq-add-first! self x) #t))
@@ -410,8 +409,8 @@
     (cons "clear" dq-clear!)
     (cons "addAll" dq-add-all!)
     (cons "removeIf" (lambda (self p) (dq-bulk-remove! self (lambda (x) (jolt-fi-call p "test" x)))))
-    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (dq-bulk-remove! self (lambda (x) (cd-has? c x)))))
-    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (dq-bulk-remove! self (lambda (x) (not (cd-has? c x))))))
+    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (dq-bulk-remove! self (cd-asker c))))
+    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (dq-bulk-remove! self (cd-lacks c))))
     (cons "forEach" dq-for-each)
     (cons "iterator" (lambda (self) (make-dq-iterator self #f)))
     (cons "descendingIterator" (lambda (self) (make-dq-iterator self #t)))
@@ -420,11 +419,24 @@
     (cons "clone" dq-clone)
     ;; an ArrayDeque keeps Object's identity equals and hashCode
     (cons "equals" (lambda (self o) (eq? self o)))
-    (cons "hashCode" (lambda (self) (->num (jolt-identity-hasheq self))))))
+    (cons "hashCode" (lambda (self) (->num (jolt-identity-hasheq self)))))))
 (register-jutil-coll! "arraydeque" 'coll dq-elems)
+;; what an iterator hands out, read a run at a time (jutil-colls.ss walk-on): as many
+;; elements as there were when it began, from the slots as they are when it comes to
+;; them, a slot found empty a ConcurrentModificationException
+(define (dq-walk self)
+  (let run ((c (dq-head self)) (left (dq-size self)))
+    (let* ((es (dq-es self)) (n (vector-length es)))
+      (let loop ((c c) (left left) (room walk-run))
+        (cond ((fx=? left 0) '())
+              ((fx=? room 0) (lambda () (run c left)))
+              (else (let ((x (vector-ref es c)))
+                      (when (jolt-nil? x) (throw-jvm 'ConcurrentModificationException jolt-nil))
+                      (cons x (loop (dq-inc c n) (fx- left 1) (fx- room 1))))))))))
+(register-jutil-walk! "arraydeque" dq-walk)
 (jch-register-supers! "java.util.ArrayDeque" '("java.util.AbstractCollection" "java.util.Deque" "java.lang.Cloneable" "java.io.Serializable"))
 (define-jhost-tag-pred (array-deque? t) (string=? t "arraydeque"))
-(register-seq-arm! array-deque? (lambda (x) (let ((xs (dq-elems x))) (if (null? xs) jolt-nil (list->cseq xs)))))
+(register-seq-arm! array-deque? (lambda (x) (jutil-ff-seq x (dq-walk x))))
 (register-count-arm! array-deque? dq-size)
 (let ((ctor (lambda args
               (cond ((null? args) (make-array-deque 17))

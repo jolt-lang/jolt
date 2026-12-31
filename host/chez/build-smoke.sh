@@ -1190,7 +1190,7 @@ if ! JOLT_PWD="$rec_hint_app" "$jolt" build -m app.core -o "$rec_hint_out" --opt
   echo "  FAIL: rec-hint --opt build exited non-zero"; exit 1
 fi
 rec_hint_got="$(cd "$rec_hint_app" && "$rec_hint_out" 2>&1)"
-rec_hint_want="$(printf '1\nnil\nnil\n9\nfalse\ntrue\n25\n[:a 2.0]\n:fn\n:sp\n[:m 2.0 4]\n[7 :w :z]\n[7 4.0 nil]\n[7 4.0 6]\n7 25.0')"
+rec_hint_want="$(printf '1\nnil\nnil\n9\nfalse\ntrue\n25\n[:a 2.0]\n:fn\n:sp\n[:m 2.0 4]\n[7 :w :z]\n[7 4.0 nil]\n[7 4.0 6]\n5 nil nil 2\nfalse 6 9 :sw\n7 25.0')"
 if [ "$rec_hint_got" != "$rec_hint_want" ]; then
   echo "  FAIL: a ^Record hint taken as proof of the value — got \`$rec_hint_got\`, want \`$rec_hint_want\`"; exit 1
 fi
@@ -1447,7 +1447,10 @@ dr_want='42
 olleh!
 3
 shout-value
-[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]'
+[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]
+[[:private 1] [:cljc 2] [:clj 3]]
+clojure.lang.Var
+[olleh! [:private 1] [:cljc 2] [:clj 3]]'
 if [ "$got_dr" != "$dr_want" ]; then
   echo "  FAIL: built data-reader output mismatch"
   echo "--- want ---"; echo "$dr_want"
@@ -1584,9 +1587,10 @@ fi
 # -main is user code after the load, so both the CLI's `run -m` and a built
 # binary's launcher run it under clojure.main's compiler-flag frame: a set! in
 # -main is legal and reads back. Before the fix both threw "Can't
-# change/establish root binding".
+# change/establish root binding". The namespaces load under it as well: a top-level
+# set! of *print-length* ran from source and failed the build.
 efapp="$root/test/chez/entry-flags-app"
-efwant="ENTRY-FLAGS true false"
+efwant="ENTRY-FLAGS true false [3 eflags.lib] (0 1 2 ...) eflags.other :refused"
 got_ef_src="$(cd "$efapp" && JOLT_PWD="$efapp" "$joltabs" run -m eflags.main 2>&1 | tail -1)"
 if [ "$got_ef_src" != "$efwant" ]; then
   echo "  FAIL: (set! *warn-on-reflection* …) in -main from source — want \`$efwant\`, got \`$got_ef_src\`"; exit 1
@@ -1598,6 +1602,10 @@ fi
 got_ef_bin="$(cd / && "$efout" 2>&1 | tail -1)"
 if [ "$got_ef_bin" != "$efwant" ]; then
   echo "  FAIL: (set! *warn-on-reflection* …) in -main in a built binary — want \`$efwant\`, got \`$got_ef_bin\`"; exit 1
+fi
+# a root the top level changed shows in -main too, as in a jar java starts
+if ! (cd / && "$efout" 2>&1) | grep -qxF "ROOT [[#]]"; then
+  echo "  FAIL: alter-var-root of an entry var at a binary's start does not reach -main"; exit 1
 fi
 
 # A built binary must have the vendored babashka.fs (via jolt.fs) available and
@@ -1838,17 +1846,18 @@ if [ "$got_pmb" != "member: pm:UTC 7 pq:UTC" ]; then
 fi
 
 # Every other way a program names a class: a constructor call (Class. ...), inside a
-# set literal, inside metadata, and in (Class/forName "..."). A provider each, since
-# one spelling alone would pull a shared one in for the others.
+# set literal, inside metadata, and in (Class/forName "...") with a slash or a dot. A
+# provider each, since one spelling alone would pull a shared one in for the others.
 echo "build smoke: provider of a class named by (Class. ...), in a set, in metadata, by Class/forName"
 ctp_app="$(mktemp -d)/ctp-app"
 mkdir -p "$ctp_app/src/ctp" "$ctp_app/lib/src/provct"
 echo '{:paths ["src"] :deps {local/provct {:local/root "lib"}}}' > "$ctp_app/deps.edn"
 cat > "$ctp_app/lib/deps.edn" <<'CTP_EOF'
 {:paths ["src"] :jolt/provides {provct.dot ["com.example.CtDot"] provct.set ["com.example.CtSet"]
-                                provct.meta ["com.example.CtMeta"] provct.forname ["com.example.CtForname"]}}
+                                provct.meta ["com.example.CtMeta"] provct.forname ["com.example.CtForname"]
+                                provct.dotname ["com.example.CtDotname"] provct.callname ["com.example.CtCallname"]}}
 CTP_EOF
-for ctp in Dot Set Meta Forname; do
+for ctp in Dot Set Meta Forname Dotname Callname; do
   ctp_ns="$(echo "$ctp" | tr 'A-Z' 'a-z')"
   cat > "$ctp_app/lib/src/provct/$ctp_ns.clj" <<CTP_EOF
 (ns provct.$ctp_ns)
@@ -1864,7 +1873,9 @@ cat > "$ctp_app/src/ctp/core.clj" <<'CTP_EOF'
            (t #(com.example.CtDot.))
            (t #(first #{(new com.example.CtSet)}))
            (t #(:a (meta ^{:a (new com.example.CtMeta)} [1])))
-           (t #(.getName (Class/forName "com.example.CtForname")))))
+           (t #(.getName (Class/forName "com.example.CtForname")))
+           (t #(.getName (. Class forName "com.example.CtDotname")))
+           (t #(.getName (. java.lang.Class (forName "com.example.CtCallname"))))))
 CTP_EOF
 ctp_out="$(dirname "$out")/ctp-bin"
 if ! JOLT_PWD="$ctp_app" "$jolt" build -m ctp.core -o "$ctp_out" >"$ctp_out.log" 2>&1; then
@@ -1872,8 +1883,9 @@ if ! JOLT_PWD="$ctp_app" "$jolt" build -m ctp.core -o "$ctp_out" >"$ctp_out.log"
 fi
 got_ctp="$(cd / && "$ctp_out" 2>&1)"
 rm -rf "$(dirname "$ctp_app")"
-if [ "$got_ctp" != "named: dot set meta com.example.CtForname" ]; then
-  echo "  FAIL: a class-spelling provider missing from the binary — want 'named: dot set meta com.example.CtForname', got \`$got_ctp\`"; exit 1
+want_ctp="named: dot set meta com.example.CtForname com.example.CtDotname com.example.CtCallname"
+if [ "$got_ctp" != "$want_ctp" ]; then
+  echo "  FAIL: a class-spelling provider missing from the binary — want '$want_ctp', got \`$got_ctp\`"; exit 1
 fi
 
 # Two providers no class name in the entry leads to. A runtime method can answer a

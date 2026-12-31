@@ -73,6 +73,16 @@
 
 ;; --- newlines indent, and parinfer keeps the closers where they belong --------
 (chk-keys "newline in a call" "(defn foo [x]|)" [:newline] "(defn foo [x]\n  |)")
+;; a comment typed inside a form does not close it
+(chk-keys "newline after a comment in a call" "|" (concat (typed "(+ 1 ; one") [:newline] (typed "2)"))
+          "(+ 1 ; one\n  2)|")
+(chk-keys "newline after a comment in a nested form" "|"
+          (concat (typed "(let [a 1 ; first") [:newline] (typed "b 2] a"))
+          "(let [a 1 ; first\n      b 2] a|)")
+(chk-keys "newline after a comment behind a closed form" "|"
+          (concat (typed "(foo [1 2] ; (c") [:newline] (typed "3"))
+          "(foo [1 2] ; (c\n  3|)")
+(chk-keys "newline in a comment of its own" "(f)\n; ab|)" [:newline] "(f)\n; ab\n|")
 (chk-keys "newline body" "(defn foo [x]|)" (cons :newline (typed "(inc x")) "(defn foo [x]\n  (inc x|))")
 (chk-keys "newline in a vector" "[1 2|]" [:newline] "[1 2\n |]")
 (chk-keys "newline aligns a keyword list" "(:require [a]|)" [:newline] "(:require [a]\n          |)")

@@ -203,7 +203,7 @@
         ;; and never touches a jolt value, so it is no second mutator and must
         ;; not put the process on the multi-threaded paths (lazy-bridge.ss
         ;; fork-thread-dormant; the Cleaner daemon is forked the same way).
-        (fork-thread-dormant
+        (fork-runtime-thread-dormant
           (lambda ()
             (let loop ()
               (wait)

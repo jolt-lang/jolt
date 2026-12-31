@@ -22,7 +22,6 @@ host/chez/hasheq.ss::java-string-hashcode
 host/chez/hasheq.ss::jolt-hasheq
 host/chez/hasheq.ss::jolt-hasheq-fallback
 host/chez/hasheq.ss::jolt-identity-hashed?
-host/chez/hasheq.ss::jolt-identity-hasheq-seed!
 host/chez/hasheq.ss::jolt-identity-hasheq/locked
 host/chez/hasheq.ss::mix-coll-hash
 host/chez/hasheq.ss::murmur3-fmix

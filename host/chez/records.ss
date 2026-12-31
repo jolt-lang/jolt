@@ -30,14 +30,14 @@
      (let ((k kind))
        (cond ((not k) v)
              ((eq? k #t) (jolt-rec-dbl v))
-             ((fixnum? v) v)
-             (else (jolt->fx v)))))))
-;; Whether V is already what a field of KIND holds.
+             ((eq? k 'long) (if (fixnum? v) v (jolt->fx v)))
+             (else (k v)))))))
+;; Whether V is already what a field of KIND holds; #f when only its cast can say.
 (define-syntax jrec-prim-fits?
   (syntax-rules ()
     ((_ kind v)
      (let ((k kind))
-       (cond ((not k) #t) ((eq? k #t) (flonum? v)) (else (fixnum? v)))))))
+       (cond ((not k) #t) ((eq? k #t) (flonum? v)) ((eq? k 'long) (fixnum? v)) (else #f))))))
 (define-syntax jrec-flag-coerce
   (syntax-rules ()
     ((_ flags i v)
@@ -53,9 +53,9 @@
 ;; reads it with one field read + one eq?-ref instead of recomputing the tag and
 ;; protocol-resolution reads it with one field read + one eq?-ref instead of
 ;; recomputing the tag and walking three nested string tables. ptable is #f
-;; (uninitialized) until the first register-protocol-method for this desc; a
+;; (uninitialized) until an impl is first filed for this desc; a
 ;; stale (pre-redef) descriptor has its ptable set to #f explicitly so lookups
-;; fall back to the string registry. See register-protocol-method / protocol-resolve.
+;; fall back to the string registry. See protocols.ss file-impls! / protocol-resolve.
 ;; The FIELD LIST IS FROZEN: a jrec rides raw in a jolt.image dump and carries its
 ;; descriptor with it, so a released image holding any record stops restoring the
 ;; moment this layout changes (the same trap jolt-ref-v1 sprang in v0.6.5).
@@ -420,45 +420,6 @@
 ;; resolves "Raw" to its real tag "a.util.Raw" here instead of prepending the
 ;; calling ns. The local ns is preferred, so a same-named local type still wins.
 (define chez-deftype-tag-set (make-hashtable string-hash string=?))
-;; ctor procedure -> its class tag: the type NAME var holds the ctor (a jolt-ism;
-;; the JVM resolves it to the class), so class-key maps the ctor back to the
-;; class for (ancestors TypeName) / (isa? x TypeName) / derive on the type.
-;; COPY-ON-WRITE, because this one is read-mostly and write-almost-never: it is
-;; written once per deftype/defrecord DEFINITION and read on multimethod dispatch
-;; (mm-dispatch-val-canon), the class-tag chain and the interop path. A weak-eq
-;; table cannot be read unlocked while another thread writes it — Chez's eq
-;; adjust! relinks live cells in place with $set-tlc-next! (s/library.ss) and the
-;; reader is unsafe primitive code, so a resize concurrent with a lookup hangs or
-;; faults. But a mutex on THIS read path would sit on dispatch.
-;;
-;; So the writer copies under the lock and swaps the box; a reader unboxes once
-;; and walks a table nobody will ever mutate again. The copy is O(number of
-;; deftypes) and happens only at definition time. The GC's own rehash of a weak
-;; table is not a factor: it stops the world.
-(define chez-deftype-ctor-tag-box (box (make-weak-eq-hashtable)))
-(define chez-deftype-ctor-tag-mu (make-mutex))
-(define (deftype-ctor-tag p) (hashtable-ref (unbox chez-deftype-ctor-tag-box) p #f))
-(define (deftype-ctor-tag-set! ctor tag)
-  ;; The token is = to its Class (host-static-classes.ss), so pin its identity
-  ;; hash to the class NAME's hash before anything can ask — =/hash have to agree
-  ;; or a map keyed by one spelling answers nil for the other.
-  (jolt-identity-hasheq-seed! ctor (jolt-hash tag))
-  (jolt-with-mutex chez-deftype-ctor-tag-mu
-    (let ((t (hashtable-copy (unbox chez-deftype-ctor-tag-box) #t)))  ; copy is weak too
-      (hashtable-set! t ctor tag)
-      (set-box! chez-deftype-ctor-tag-box t))))
-;; A deftype/defrecord name used as a multimethod DISPATCH VALUE evaluates to its
-;; class token (a procedure). A table files it under the type's Class, as the JVM
-;; does: the class is = to the token with the same hash, so (get (methods f)
-;; SomeType) finds it, and it stays apart from a string dispatch value spelled
-;; like the class name. A (class x) or __type-tag dispatch value reaches it as an
-;; exact key or through isa?, which takes the tag string for its class. Any
-;; non-deftype dispatch value passes through unchanged. Called from
-;; multimethods.ss (forward-referenced; records.ss loads after it but before any
-;; user defmethod runs; jolt-class-for is the java layer's, loaded by then too).
-(define (mm-dispatch-val-canon dval)
-  (let ((tag (and (procedure? dval) (deftype-ctor-tag dval))))
-    (if tag (jolt-class-for tag) dval)))
 (define chez-simple-name-tag (make-hashtable string-hash string=?))
 ;; simple deftype/defrecord name -> its "ns.Name" tag, or #f. Used by the analyzer
 ;; (host-contract.ss) to resolve a bare class name to its class-name string.
@@ -467,7 +428,7 @@
 ;; ctor construction). Strong: a desc lives as long as any instance does (every
 ;; instance references it), so this never outlives the type. string=? because the
 ;; tag strings registered by extend-type/inline-method are fresh allocations, not
-;; the ctor's exact object — equal tags must match. register-protocol-method
+;; the ctor's exact object — equal tags must match. file-impls!
 ;; mirrors an impl into desc's ptable through this index so protocol-resolve's
 ;; record branch can resolve by descriptor identity.
 (define chez-tag-desc (make-hashtable string-hash string=?))
@@ -486,9 +447,14 @@
 ;; under jrec-rtag; what presents the type (its name, its print form, its hash)
 ;; still reads the real tag.
 ;;
-;; Copy-on-write, like chez-deftype-ctor-tag-box: read on dispatch paths, written
-;; only by a redefinition. #f until the first one, so a program that never
-;; redefines a type pays one unbox per question.
+;; Copy-on-write: read on dispatch paths, written only by a redefinition. A weak-eq
+;; table cannot be read unlocked while another thread writes it — Chez's eq adjust!
+;; relinks live cells in place with $set-tlc-next! (s/library.ss) and the reader is
+;; unsafe primitive code, so a resize concurrent with a lookup hangs or faults — and a
+;; mutex would sit on dispatch. So the writer copies under rec-tbl-mu and swaps the
+;; box; a reader unboxes once and walks a table nobody mutates again. #f until the
+;; first redefinition, so a program that never redefines a type pays one unbox per
+;; question.
 (define retired-tag-marker "$jolt-retired$")
 (define retired-desc-box (box #f))
 (define retired-tag-next 0)
@@ -521,27 +487,20 @@
         '())))
 ;; type-tag STRING -> fixed-arity ctor procedure: (lambda (f0 .. fn) (make-jrec ...))
 ;; with one arg per field, no rest-list walk. Used by the backend's emit-invoke
-;; a jrec that is coll? — a record, or a deftype implementing a collection
-;; interface (its seq/count/nth/valAt/cons method is registered). find-method-any-
-;; protocol is defined later; resolved at call time. An opaque deftype is not coll?.
+;; a jrec that is coll?, which is (instance? IPersistentCollection x): a record, or a
+;; deftype implementing it. ILookup(valAt) / Indexed(nth) / Counted(count) /
+;; Seqable(seq) alone do NOT make a value coll? (core.logic's LVar implements only
+;; valAt and is not coll?). jrec-type-isa? is records-coll.ss's, resolved at call
+;; time.
 (define (jrec-collection? x)
   (and (jrec? x)
-       (or (jrec-record? x)
-           (let ((tag (jrec-rtag x)))
-             ;; coll? is instance? IPersistentCollection — its marker is `cons`
-             ;; (and ISeq's `first`). ILookup(valAt) / Indexed(nth) / Counted(count)
-             ;; / Seqable(seq) alone do NOT make a value coll?, matching the JVM
-             ;; (e.g. core.logic's LVar implements only valAt and is not coll?).
-             (or (find-method-any-protocol tag "cons")
-                 (find-method-any-protocol tag "first"))))
+       (or (jrec-record? x) (jrec-type-isa? x "clojure.lang.IPersistentCollection"))
        #t))
 ;; a jrec that is map? — a record, or a deftype implementing clojure.lang
-;; .IPersistentMap (clojure.core.cache's caches do). `without` (dissoc) is the
-;; map-distinctive method: vectors/sets implement Associative/ILookup but not it.
+;; .IPersistentMap (clojure.core.cache's caches do).
 (define (jrec-maplike? x)
   (and (jrec? x)
-       (or (jrec-record? x)
-           (find-method-any-protocol (jrec-rtag x) "without"))
+       (or (jrec-record? x) (jrec-type-isa? x "clojure.lang.IPersistentMap"))
        #t))
 (define jolt-deftype-kw (keyword "jolt" "deftype"))
 ;; unique present-vs-absent sentinel for extension-map lookups (so a present nil
@@ -561,13 +520,35 @@
 ;; method var-key "ns/method" -> (cons proto-name method-name).
 (define chez-protocol-methods-tbl (make-hashtable string-hash string=?))
 ;; type-tag "ns.Name" -> #(kind ...), the cast each field's hint asks of a value
-;; stored in it (jrec-prim-coerce): #t for ^double, long for ^long, #f for none.
+;; stored in it (jrec-prim-coerce): #t for ^double, long for ^long, a procedure for
+;; another primitive, #f for none.
 ;; The ctor, assoc and set! apply it (JVM primitive-field semantics, and what makes
 ;; reading the field back as :double or :num sound).
 (define chez-record-prim-tbl (make-hashtable string-hash string=?))
 (define (chez-field-prim-kind t)
   (and (string? t)
-       (cond ((string=? t "double") #t) ((string=? t "long") 'long) (else #f))))
+       (cond ((string=? t "double") #t)
+             ((string=? t "long") 'long)
+             ((assoc t jolt-field-casts) => cdr)
+             (else #f))))
+;; The other primitives' casts, which the back end's inlined constructor calls by name
+;; (ir.clj field-casts). The value is cast to the primitive's box class first, a Number
+;; for a numeric one: a char is no int there, though (int \a) is one.
+(define (field-number v)
+  (if (or (char? v) (jsurr? v)) (jolt-num-cast-throw v) v))
+(define (jolt-rec-int v) (jolt-int-cast (field-number v)))
+(define (jolt-rec-short v) (jolt-short-cast (field-number v)))
+(define (jolt-rec-byte v) (jolt-byte-cast (field-number v)))
+(define (jolt-rec-float v) (jolt-float (field-number v)))
+(define (jolt-rec-char v)
+  (if (jolt-char-pred? v) v
+      (jolt-cast-throw v "java.lang.Character" (jolt-null-invoke "java.lang.Character.charValue()" "x"))))
+(define (jolt-rec-boolean v)
+  (if (boolean? v) v
+      (jolt-cast-throw v "java.lang.Boolean" (jolt-null-invoke "java.lang.Boolean.booleanValue()" "x"))))
+(define jolt-field-casts
+  (list (cons "int" jolt-rec-int) (cons "short" jolt-rec-short) (cons "byte" jolt-rec-byte)
+        (cons "float" jolt-rec-float) (cons "char" jolt-rec-char) (cons "boolean" jolt-rec-boolean)))
 ;; What the compiler knows of a type's fields, type-tag "ns.Name" -> a list of
 ;; (field-name prim method? final?), one per field. prim is its primitive hint or
 ;; #f: on the JVM such a field is a primitive field, so the compiler types a read
@@ -575,8 +556,10 @@
 ;; name, which is what (.f x) then calls; (.-f x) still reads the field. final? is
 ;; a field with no mutability hint, which set! refuses.
 (define chez-type-fields-tbl (make-hashtable string-hash string=?))
+(define (chez-type-fields cls)
+  (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-type-fields-tbl cls '())))
 (define (chez-type-field cls nm)
-  (let ((es (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-type-fields-tbl cls '()))))
+  (let ((es (chez-type-fields cls)))
     (or (assoc nm es)
         ;; another spelling of it: (.my_field x), as jrec-member-field
         (and (pair? es)
@@ -724,16 +707,15 @@
 (define (chez-resolve-field-tag tag owner-ns)
   (cond ((or (not tag) (jolt-nil-t? tag)) jolt-nil)
         ((string=? tag "num") "num")
-        ((string=? tag "double") "double")   ; a ^double field reads back as a flonum
         ;; The scalar tags a declared field can carry, normalized to the short
         ;; names jolt.passes.types/field-type-from-tag keys on. They resolve HERE,
         ;; ahead of the record-name lookup below, so a record that happens to be
         ;; named String cannot shadow the scalar reading.
         ;;
-        ;; The passes type a ^long field :num (jolt.passes.types.records): the
-        ;; lattice has no :long scalar. The tag stays "long" because the inlined
-        ;; ctor casts by it.
-        ((string=? tag "long") "long")
+        ;; A primitive stays as it is, since the inlined ctor casts by it. The
+        ;; passes type a ^double field :double and the other numbers :num
+        ;; (jolt.passes.types.records): the lattice has no :long scalar.
+        ((chez-prim-tag? tag) tag)
         ((or (string=? tag "String") (string=? tag "java.lang.String")) "str")
         ((or (string=? tag "Keyword") (string=? tag "clojure.lang.Keyword")) "kw")
         (else (or (chez-find-ctor-key tag owner-ns) jolt-nil))))
@@ -949,36 +931,20 @@
               (if i (jrec-field-ref coll i) (jrec-ref-slow coll k d))))
         (jrec-ref-slow coll k d))))
 ;; Everything the field slots did not answer: the extension map, then the type's
-;; own lookup. A deftype arrives here for every key, its own field names too,
-;; which is the point.
+;; own lookup, slot 6 of its derived answers (records-coll.ss tag-lookup): a declared
+;; valAt as (3-arity . 2-arity), a procedure that asks the java.util.Map or the set it
+;; is, or #f, a type with no lookup, whose every key is the default. A deftype arrives
+;; here for every key, its own field names too, which is the point; a defrecord with
+;; the keys its fields and extension map miss, which one that declares a valAt anyway
+;; (the JVM refuses to compile it) answers.
 (define (jrec-ref-slow coll k d)
   (let* ((ext (jrec-ext coll))
          (v (if (jolt-nil? ext) jrec-absent (jolt-get ext k jrec-absent))))
     (if (eq? v jrec-absent)
-        (let ((ifc (jrdesc-ifc/i coll)))
-          (cond ;; a plain defrecord (records-coll.ss jrec-plain?, slot 14)
-                ;; declares no valAt and no get, so a key its fields and
-                ;; extension map miss is the default: (:missing rec) asked the
-                ;; type's method table for both by name on every call, 155 ns
-                ;; against the JVM's 14
-                ((vector-ref ifc 14) d)
-                ;; slot 6: a declared valAt, as (3-arity . 2-arity)
-                ((vector-ref ifc 6)
-                 => (lambda (va) (jrec-call-valat va coll k d)))
-                ;; a defrecord that declares a valAt anyway (the JVM refuses to
-                ;; compile one, but jolt has always allowed it): its fields come
-                ;; first (jrec-ref), so this only answers keys they miss.
-                ((find-method-any-protocol (jrec-rtag coll) "valAt")
-                 => (lambda (m) (jolt-invoke m coll k d)))
-                ;; a deftype implementing clojure.lang.IPersistentSet.get
-                ;; (get returns the element when present, else nil) — a
-                ;; membership lookup, so (get an-ordered-set k) works.
-                ((find-method-any-protocol (jrec-rtag coll) "get")
-                 => (lambda (m) (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
-                ;; an ILookup that does not define it (jrec-type-isa? keeps its
-                ;; answer per type: a miss on any deftype asks)
-                ((declares-iface? coll "clojure.lang.ILookup") (abstract-method-throw coll "valAt"))
-                (else d)))
+        (let ((lookup (vector-ref (jrdesc-ifc/i coll) 6)))
+          (cond ((not lookup) d)
+                ((pair? lookup) (jrec-call-valat lookup coll k d))
+                (else (lookup coll k d))))
         v)))
 
 ;; The declared-slot read the deftype macro binds each immutable field with, and
@@ -1199,3 +1165,19 @@
                                            (jolt-pr-readable (jrec-field-ref r i)))
                             acc))))))
     (string-append "{" (jolt-str-join-comma (jolt-limited-list-strs entry-strs)) "}")))
+
+;; reify: instance-local method table. obj is a jreify carrying a method ht +
+;; the protocol short-names it implements (for satisfies?/instance?).
+;; A reify may carry a DELEGATE: an object that answers any method the reify's own
+;; table does not. clojure.core/proxy over a concrete class builds one that way —
+;; see java/proxy.ss. A plain reify has no delegate and a method miss still throws.
+;; cname: the generated class's name (a reify form's), a #(ns) a proxy's is
+;; worked out from on first ask (java/proxy.ss), or #f. A reify is a code value,
+;; refused by images, so this layout is not image surface.
+;; A reify with metadata shares the layout and closures with the original.
+;; Keep the metadata on the copy, out of the locked weak table (natives-meta.ss).
+;; Defined ahead of the arms records-coll.ss registers: a registration calls the
+;; predicate, and an unbound name ends the heap build of a binary.
+(define-record-type jreify (fields methods protos delegate (mutable cname) meta layout env) (nongenerative chez-jreify-v5))
+;; (def r (reify ...)) is code the restoring build already has.
+(register-code-value! jreify?)

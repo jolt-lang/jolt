@@ -472,8 +472,9 @@
 ;; jolt_exe_end every main ends in too (stub/jolt_exe.h): it stops jolt's threads
 ;; and calls C's exit(), so a native library's exit handlers run whichever thread
 ;; ends the process, as on the JVM. Where a binary has none (script mode, Windows,
-;; a library in a host's process) it is libc's _exit. Skipping the Scheme unwind is
-;; right on its own terms: the JVM does not run finally blocks on System.exit either.
+;; a library in a host's process) it is libc's _exit. The Scheme frames are not
+;; unwound, as the JVM runs no finally on System.exit; the boot thread's handler
+;; sees to it there (concurrency.ss jolt-install-exit-handler!).
 ;;
 ;; The shutdown hooks and deleteOnExit paths run first on that path too, as the
 ;; JVM runs them for System.exit from any thread: the boot thread's exit reaches
@@ -1849,13 +1850,11 @@
         ((char? x) (jolt-num-cast-throw x))
         ;; a BigDecimal (jolt-unchecked-long is longValue too)
         (else (jolt-unchecked-long x))))
-;; ((Number) x).doubleValue(). jolt-double-slow answers for a number outside
-;; Chez's tower, a BigDecimal, and throws for anything else.
+;; ((Number) x).doubleValue(): the double cast (converters.ss), a flonum answered here.
 (define (jolt->fl x)
   (cond ((flonum? x) x)
         ((number? x) (exact->inexact x))
-        ((jfloat? x) (jfloat-fl x))
-        (else (jolt-double-slow x))))
+        (else (jolt-double x))))
 ;; jolt `not`: only nil and false are falsey.
 ;; Spliced, like the predicates in values.ss (see jolt-nil? there for why).
 (define (jolt-not-fn x) (if (jolt-truthy? x) #f #t))
@@ -1999,12 +1998,8 @@
 ;;   front cache over the symbol-string pool (intern-symbol-cell)
 ;; slot 9: java/host-static-methods.ss jolt-vreg-interrupt-box — this thread's
 ;;   interrupt flag
-;; slot 10: java/host-static-classes.ss jolt-vreg-threadlocals — this thread's
-;;   java.lang.ThreadLocal -> value table. Same reason as slot 9, and one step
-;;   stronger: a thread parameter here does not merely leak a flag, it hands a
-;;   child the parent's stored VALUE, which is the one thing ThreadLocal promises
-;;   it will not do (jolt-uecg). InheritableThreadLocal, whose contract is the
-;;   opposite, keeps a per-instance thread parameter and its inheritance.
+;; slot 10: fibers.ss jolt-vreg-threadlocals — this thread's ThreadLocal values.
+;;   Same reason as slot 9. A fiber's are in its record.
 ;; slot 11: java/async.ss jolt-vreg-chan-wait — (box . cell): the cell a thread
 ;;   blocked in <!! / >!! / alts!! points at the channel it waits on, so the one
 ;;   interrupt wake registered for its box can find it
@@ -2743,10 +2738,28 @@
   (let ((k (string-append ns "/" name)))
     (or (var-table-live-or-miss! ns k)
         (jolt-with-mutex var-table-mu
+          (or (hashtable-ref var-table k #f) (var-table-add! ns name k))))))
+(define (var-table-add! ns name k)       ; caller holds var-table-mu
+  (let ((c (or (hashtable-ref documented-cells k #f) (make-unbound-cell ns name))))
+    (hashtable-delete! documented-cells k)
+    (hashtable-set! var-table k c)
+    (ns-cells-add! c)
+    c))
+(define (make-unbound-cell ns name)
+  (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f))
+;; The var clojure.core's docs name (9N-docs.clj). They load before the files that define
+;; eval, load and a few others, and name some that a host or a binary with no compiler
+;; never has, so one that is not there yet waits outside var-table until something refers
+;; to it or defines it. Neither touches the metadata it finds.
+(define documented-cells (make-hashtable string-hash string=?))
+(define (documented-var ns name)
+  (let ((k (string-append ns "/" name)))
+    (or (var-table-live-or-miss! ns k)
+        (jolt-with-mutex var-table-mu
           (or (hashtable-ref var-table k #f)
-              (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #f #f #f #f #f)))
-                (hashtable-set! var-table k c)
-                (ns-cells-add! c)
+              (hashtable-ref documented-cells k #f)
+              (let ((c (make-unbound-cell ns name)))
+                (hashtable-set! documented-cells k c)
                 c))))))
 ;; A whole-table scan is the one read that DOES need the lock, and for a different
 ;; reason than a rehash: hashtable-keys/values read ht-size, allocate a
@@ -2922,12 +2935,13 @@
 ;; into a strong hashtable lose each other — see var-table above).
 (define var-linked-tbl (make-eq-hashtable))
 (define var-linked-mu (make-mutex))
-;; C's row, or #f. The table is keyed by address, so a reader can walk past a cell that
-;; an insert on another thread is moving to a larger one: a miss is settled under the
-;; lock. A row missed here would move the root and leave the binding behind.
+;; C's row, or #f. The table is keyed by address, so an insert on another thread can move
+;; the cells under a reader, and a remove-ns there makes it fault. A row missed here would
+;; move the root and leave the binding behind.
 (define (var-linked-row c)
-  (or (hashtable-ref var-linked-tbl c #f)
-      (and jolt-mt? (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f)))))
+  (if jolt-mt?
+      (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f))
+      (hashtable-ref var-linked-tbl c #f)))
 ;; Called with the cell on every root write once something installs it: the
 ;; inline stash (host-contract.ss) drops a body stashed by a direct-linked REPL
 ;; form when its var is written again, since a caller compiled after that must
@@ -3552,13 +3566,9 @@
         ;; miss it in an AOT build. The existing root is left intact.
         (begin (var-cell-defined?-set! c #t) c)
         (jolt-with-mutex var-table-mu
-          (let ((c (hashtable-ref var-table k #f)))
-            (if c
-                (begin (var-cell-defined?-set! c #t) c)
-                (let ((c (make-var-cell ns name (make-jolt-var-unbound ns name) #t #f #f #f #f)))  ; declared => interned/resolvable
-                  (hashtable-set! var-table k c)
-                  (ns-cells-add! c)
-                  c)))))))
+          (let ((c (or (hashtable-ref var-table k #f) (var-table-add! ns name k))))
+            (var-cell-defined?-set! c #t)   ; declared => interned/resolvable
+            c)))))
 
 ;; regex: defines regex-t + the re-* fns (def-var!'d into
 ;; clojure.core), so it loads after def-var! and before the printer below (which
@@ -3632,15 +3642,30 @@
 ;; limited-string walkers never truncate.
 (define plevel-cell #f)
 (define plength-cell #f)
-;; Neither limits a print under *print-dup*, which has to read back whole.
+;; Each answers a count, a fixnum from 0, or #f for no limit. Neither limits a print
+;; under *print-dup*, which has to read back whole.
 (define (jolt-print-level)
   (unless plevel-cell (set! plevel-cell (jolt-var "clojure.core" "*print-level*")))
   (let ((v (jolt-var-get plevel-cell)))
-    (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
+    (and (not (jolt-nil? v)) (jolt-print-limit v (lambda (n) #t) 0))))
 (define (jolt-print-length)
   (unless plength-cell (set! plength-cell (jolt-var "clojure.core" "*print-length*")))
   (let ((v (jolt-var-get plength-cell)))
-    (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
+    (and (not (jolt-nil? v)) (jolt-print-limit v (lambda (n) (jolt-num-equiv2 n v)) #f))))
+;; The count that V, a number of any kind, comes to. core_print counts a length down and
+;; stops at zero itself, which a negative one, and one with a fraction, pass by; a level it
+;; counts down until it is below zero, so there the whole part counts. (COUNTS? n) says
+;; whether V's whole part N will do, and BELOW is what a negative number is.
+(define (jolt-print-limit v counts? below)
+  (cond
+    ((or (eq? v #f) (eq? (virtual-register jolt-vreg-print-dup) #t)) #f)
+    ((fixnum? v) (if (fx>=? v 0) v below))
+    ((and (flonum? v) (not (finite? v))) (and (fl<? v 0.0) below))
+    (else
+     (let ((n (jolt-bigint (jolt-inc v))))   ; inc refuses what is no number
+       (cond ((not (counts? (- n 1))) #f)
+             ((< n 1) below)
+             (else (and (fixnum? n) (fx- n 1))))))))
 (define jolt-print-depth (sa-make-fresh-parameter 0))
 ;; A collection at depth >= *print-level* renders as "#". The top-level collection
 ;; is depth 0, so *print-level* 0 collapses any collection, 1 keeps the outermost.
@@ -4360,6 +4385,69 @@
      (begin (jolt-guard-enter! k)
             (let ((v body)) (jolt-guard-leave!) v)))))
 
+;; --- the runtime's own work around the program's code ---------------------------
+;; An error the runtime raises itself, for the stack or the heap, is thrown at any event
+;; check that finds the lock count at 0 (fibers.ss jolt-may-throw-here?). A worker that
+;; has taken a task and not settled it is no place for one: the task is gone from its
+;; queue, and whoever waits for its result waits for ever. No lock says so there, so such
+;; a stretch is a hold (locks.ss jolt-hold-enter!), and the error waits for the program's
+;; code, where it is the task's to answer for. A thread that runs the runtime's own code
+;; is one from end to end (lazy-bridge.ss fork-runtime-thread).
+;;
+;; The program's code itself never runs in a hold: a recursion in it would have no limit.
+;; It is called through jolt-call-program, jolt-run-program or jolt-pass-program.
+;;
+;; (jolt-held e ...): E ... in a hold, the value of the last (one value). The count goes
+;; back to what it was before a raise goes on. A park leaves a hold as it leaves a lock:
+;; not at all, so what may park is the program's code, and called as that.
+(define-syntax jolt-held
+  (syntax-rules ()
+    ((_ e ...) (jolt-hold-around (lambda () e ...)))))
+;; What E answers, a pair; or (#f . condition) if it raised.
+(define-syntax jolt-answer
+  (syntax-rules ()
+    ((_ e) (let ((r (call/1cc (lambda (k) (jolt-guard-body k e)))))
+             (if (jolt-caught? r) (cons #f (jolt-caught-val r)) r)))))
+(define (jolt-answer->value r)
+  (if (car r) (cdr r) (raise (cdr r))))
+(define (jolt-hold-around thunk)
+  (let ((lv (jolt-locks-held)))
+    (cond ((jolt-count-held? lv) (thunk))
+          (else
+           (jolt-hold-enter!)
+           (let ((r (jolt-answer (cons #t (thunk)))))
+             (set-virtual-register! 7 lv)
+             (jolt-answer->value r))))))
+;; The program's E with every hold let go, and nothing to catch what it raises: for a task
+;; that is run many times over. The raise leaves the count let go, so what catches it is
+;; jolt-answer-held, which puts it back.
+(define-syntax jolt-pass-program
+  (syntax-rules ()
+    ((_ e)
+     (let ((lv (jolt-locks-held)))
+       (if (jolt-count-held? lv)
+           (begin
+             (set-virtual-register! 7 (jolt-count-unheld lv))
+             (let ((v e)) (set-virtual-register! 7 lv) v))
+           e)))))
+;; The answer of an E that may pass the program's code. There are two guards, the outer for
+;; an error the runtime raises on the way out of that code, where the inner has done its
+;; work and the count is not back yet.
+(define-syntax jolt-answer-held
+  (syntax-rules ()
+    ((_ e)
+     (let* ((lv (jolt-locks-held)) (r (jolt-answer (jolt-answer e))))
+       (set-virtual-register! 7 lv)
+       r))))
+;; Call the program's THUNK with every hold let go: (#t . value), or (#f . condition) if
+;; it raised, held again either way.
+(define (jolt-call-program thunk)
+  (if (jolt-count-held? (jolt-locks-held))
+      (jolt-answer-held (cons #t (jolt-pass-program (thunk))))
+      (jolt-answer (cons #t (thunk)))))
+;; The same for a caller that is to raise what THUNK raised.
+(define (jolt-run-program thunk) (jolt-answer->value (jolt-call-program thunk)))
+
 ;; A jolt finally, on Chez (#1713): (jolt-wind-inline IN BODY AFTER) is
 ;; (dynamic-wind IN (lambda () BODY) AFTER) with BODY run in place instead of as
 ;; a thunk, for the reason jolt-guard gives -- the thunk is a closure over every
@@ -4874,7 +4962,9 @@
 ;; ask it.
 (load "host/chez/lazy-shims.ss")
 (load "host/chez/lazy-shims-index.ss")
+(load "host/chez/java/ctor-arities.ss")         ; the constructors' argument counts
 (load "host/chez/java/host-static.ss")          ; registries + jhost + the emit entry points
+(load "host/chez/java/stream-lock.ss")          ; the lock a java.io stream's methods run under
 (load "host/chez/java/enums.ss")                ; the enum model every enum shim declares through
 (load "host/chez/java/string-builder.ss")       ; StringBuilder/StringBuffer over jhost (shared)
 (lazy-load "host/chez/java/text-normalize.ss")       ; java.text.Normalizer's quick-check fast paths
@@ -4934,9 +5024,9 @@
 ;; ZonedDateTime/OffsetDateTime, localized formatting, java.util.Locale) is the
 ;; jolt-lang/time library — one implementation of each, not carried in core.
 
-;; Chez-side data reader: read-string / __parse-next /
-;; __read-tagged. Loads after inst-time.ss — __read-tagged reuses its #uuid/#inst
-;; constructors, and the reader needs the full value/collection layer above.
+;; Chez-side data reader: read-string, and the reader *in* is over. Loads after
+;; inst-time.ss, whose #uuid/#inst constructors it uses; it needs the full
+;; value/collection layer above.
 (load "host/chez/reader.ss")
 
 ;; reader/macro runtime support: #?() feature set, reader-conditional + re-matcher
@@ -5121,6 +5211,7 @@
 (load "host/chez/java/math-context.ss")  ; MathContext + RoundingMode constants (shared with gambit)
 (load "host/chez/java/bigdec.ss")
 (load "host/chez/java/number-objects.ss")         ; atomics and proxies of Number as numbers
+(load "host/chez/java/biginteger.ss")             ; java.math.BigInteger over the exact integers
 (load "host/chez/float.ss")                       ; java.lang.Float as a value (jfloat)
 (load "host/chez/surrogates.ss")                  ; a UTF-16 surrogate unit as a Character (jsurr)
 (lazy-load "host/chez/json.ss")                   ; native JSON parser/generator (jolt.host/json-*)

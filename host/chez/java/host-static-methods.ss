@@ -1740,6 +1740,9 @@
         (else (throw-jvm 'ClassCastException
                          (string-append "class " (jolt-class-name x)
                                         " cannot be cast to class java.lang.CharSequence")))))
+(let ((statics (list (cons "compare" (lambda (a b) (jolt-str-compare (rx-charseq->string a) (rx-charseq->string b)))))))
+  (register-class-statics! "CharSequence" statics)
+  (register-class-statics! "java.lang.CharSequence" statics))
 (register-class-statics! "String"
   (list (cons "CASE_INSENSITIVE_ORDER" string-ci-comparator)
         (cons "valueOf" string-value-of)
@@ -1916,7 +1919,9 @@
   ;; chez-condition-exc-class hands over), where (Class/forName "String") is a
   ;; ClassNotFoundException on the JVM. Every class the graph models answers,
   ;; interfaces included — the set resolve answers for.
-  (and (forname-qualified? nm)
+  (and (or (forname-qualified? nm)
+           ;; a class made in a namespace whose name has no dot: user$reify__12
+           (and (jch-fn-class-name? nm) (jch-known-exact? nm)))
        (or (hashtable-ref class-statics-tbl nm #f)
            (hashtable-ref class-ctors-tbl nm #f)
            ;; a class whose host shim loads on first reference: forName is one
@@ -2035,6 +2040,11 @@
         (cons "byteCast" jolt-byte-cast) (cons "shortCast" jolt-short-cast)
         (cons "intCast" jolt-int-cast) (cons "longCast" jolt-long-cast)
         (cons "floatCast" jolt-float) (cons "doubleCast" jolt-double)
+        (cons "uncheckedByteCast" (rt-core-var "unchecked-byte"))
+        (cons "uncheckedShortCast" (rt-core-var "unchecked-short"))
+        (cons "uncheckedCharCast" (rt-core-var "unchecked-char"))
+        (cons "uncheckedIntCast" jolt-unchecked-int) (cons "uncheckedLongCast" jolt-unchecked-long)
+        (cons "uncheckedFloatCast" jolt-unchecked-float) (cons "uncheckedDoubleCast" jolt-double)
         (cons "isReduced" jolt-reduced-pred)
         ;; list has fixed-arity overloads, so it takes the elements; vector and
         ;; set are Object... only, an ARRAY to a reflective caller (which is what
@@ -2424,33 +2434,22 @@
 ;; — so the ctor here hands back a procedure with that convention rather than an
 ;; object; nothing ever reads a field or calls a method on it.
 ;;
-;; It consumes the literal's BODY, up to and including the closing quote, and
-;; returns the unescaped string. Characters come from the jolt reader the caller
-;; passes (with-in-str binds *in* to one). IReader hands out lines rather than
-;; chars, so the body is accumulated a line at a time until the terminating quote
-;; appears, then parsed by the same helper jolt's own reader uses — so \n, \uXXXX
-;; and the octal escapes all agree with the reader proper.
-;;
-;; Anything after the closing quote is consumed rather than pushed back: IReader
-;; has no push-back, and the callers build a reader per literal and drop it. A
-;; caller that shared one reader across reads would lose the remainder, so this is
-;; deliberately not registered as a general-purpose reader.
-(define (lrsr-terminated? s)
-  (let ((n (string-length s)))
-    (let loop ((i 0))
-      (cond ((fx>=? i n) #f)
-            ((char=? (string-ref s i) #\\) (loop (fx+ i 2)))
-            ((char=? (string-ref s i) #\") #t)
-            (else (loop (fx+ i 1)))))))
+;; It consumes the literal's BODY, up to and including the closing quote, a character at
+;; a time off the java.io.Reader the caller passes (with-in-str binds *in* to one), and
+;; returns the unescaped string. The body is parsed by the helper jolt's own reader uses,
+;; so \n, \uXXXX and the octal escapes all agree with the reader proper.
 (define (lrsr-read-literal rdr)
-  (let ((read-line-fn (var-deref "clojure.core" "-read-line")))
-    (let loop ((acc ""))
-      (if (lrsr-terminated? acc)
-          (let-values (((v _) (rdr-read-string-lit acc 0 (string-length acc)))) v)
-          (let ((line (jolt-invoke1 read-line-fn rdr)))
-            (if (jolt-nil? line)
-                (throw-jvm 'RuntimeException "EOF while reading string")
-                (loop (string-append acc line "\n"))))))))
+  (define (next)
+    (let ((c (jnum->exact (record-method-dispatch rdr "read" jolt-nil))))
+      (when (< c 0) (throw-jvm 'RuntimeException "EOF while reading string"))
+      (integer->char c)))
+  (let loop ((acc '()))
+    (let ((c (next)))
+      (cond ((char=? c #\\) (loop (cons (next) (cons c acc))))
+            ((char=? c #\")
+             (let ((s (list->string (reverse (cons c acc)))))
+               (let-values (((v _) (rdr-read-string-lit s 0 (string-length s)))) v)))
+            (else (loop (cons c acc)))))))
 (for-each (lambda (nm)
             (register-class-ctor! nm (lambda _ (lambda (rdr . _) (lrsr-read-literal rdr)))))
           '("LispReader$StringReader" "clojure.lang.LispReader$StringReader"))

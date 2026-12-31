@@ -24,38 +24,92 @@
 (define-jhost-tag-pred (stream? t) (and (assoc t stream-tags) #t))
 (define (stream-kind s) (cdr (assoc (jhost-tag s) stream-tags)))
 (define (kind-tag k) (car (find (lambda (p) (eq? (cdr p) k)) stream-tags)))
-;; state: #(seq consumed? close-handlers source origin ops): source is the
+;; state: #(seq consumed? close-handlers source origin ops): close-handlers is the
+;; head stream's list, newest first, and the head itself in a stream derived from
+;; it, for closing any stage of a pipeline runs them all, once. source is the
 ;; collection a Collection.stream() came from, whose own spliterator a head
-;; stream hands back. origin and ops describe the pipeline for Stream.spliterator
-;; (jutil-coll-views.ss): origin is what the head was made from — (coll . c),
-;; (array . n), (range . n), (iterate), (generate) or #f — and ops the
-;; intermediate operations since, newest first, each a symbol or (op . arg).
+;; stream hands back. origin and ops describe the pipeline for count and for
+;; Stream.spliterator (jutil-coll-views.ss): origin is what the head was made from —
+;; (coll . c), (array . n), (range . n), (iterate), (generate), (concat a . b) with
+;; an (origin . ops) for both, or #f — and ops the intermediate operations since,
+;; newest first, each a symbol or (op . arg). A flatMap's arg is a box with the stream
+;; it is reading, or #f.
 (define (make-stream kind seq) (make-jhost (kind-tag kind) (vector seq #f '() #f #f '())))
 (define (make-stream-from kind seq origin)
   (let ((s (make-stream kind seq))) (vector-set! (jhost-state s) 4 origin) s))
 (define (stream-source s) (vector-ref (jhost-state s) 3))
-(define (stream-origin s) (vector-ref (jhost-state s) 4))
+(define (stream-origin s)
+  (or (vector-ref (jhost-state s) 4) (and (stream-source s) (cons 'coll (stream-source s)))))
 (define (stream-ops s) (vector-ref (jhost-state s) 5))
 
 ;; Take a stream's elements, marking it used: every op, intermediate or
-;; terminal, links or consumes the stream it is called on exactly once.
+;; terminal, links or consumes the stream it is called on exactly once. The stream
+;; lets go of them, so one that a program still holds, to close it, keeps none.
 (define (stream-take! s)
-  (let ((st (jhost-state s)))
-    (when (vector-ref st 1)
-      (throw-jvm 'IllegalStateException "stream has already been operated upon or closed"))
+  (stream-need-unused s)
+  (let* ((st (jhost-state s)) (xs (vector-ref st 0)))
+    (vector-set! st 0 jolt-nil)
     (vector-set! st 1 #t)
-    (vector-ref st 0)))
-;; An intermediate op: a new stream of KIND over (f seq), carrying the close
-;; handlers along so closing the end of a pipeline runs them all.
+    xs))
+(define (stream-need-unused s)
+  (when (vector-ref (jhost-state s) 1)
+    (throw-jvm 'IllegalStateException "stream has already been operated upon or closed")))
+(define (stream-head s)
+  (let ((h (vector-ref (jhost-state s) 2))) (if (jhost? h) h s)))
+;; An intermediate op: a new stream of KIND over (f seq).
 (define (stream-derive s kind f . op)
   ;; OP names the operation for the pipeline description (none: it changes
   ;; nothing a spliterator reports)
-  (let* ((st (jhost-state s)) (handlers (vector-ref st 2))
-         (n (make-stream kind (f (stream-take! s)))) (nst (jhost-state n)))
-    (vector-set! nst 2 handlers)
-    (vector-set! nst 4 (or (vector-ref st 4) (and (vector-ref st 3) (cons 'coll (vector-ref st 3)))))
-    (vector-set! nst 5 (if (pair? op) (cons (car op) (vector-ref st 5)) (cons 'same (vector-ref st 5))))
+  (let* ((n (make-stream kind (f (stream-take! s)))) (nst (jhost-state n)))
+    (vector-set! nst 2 (stream-head s))
+    (vector-set! nst 4 (stream-origin s))
+    (vector-set! nst 5 (cons (if (pair? op) (car op) 'same) (stream-ops s)))
     n))
+
+;; ---- closing --------------------------------------------------------------------
+;; The close handlers HS, newest first: each runs whatever an older one did, and the
+;; first error gets out with the others' suppressed.
+(define (run-close-handlers! hs)
+  (unless (null? hs)
+    (body-then-close (lambda () (run-close-handlers! (cdr hs)))
+                     (lambda () (jolt-fi-call (car hs) "run")))))
+(define (stream-close! s)
+  (vector-set! (jhost-state s) 0 jolt-nil)
+  (vector-set! (jhost-state s) 1 #t)
+  (body-then-close
+    (lambda () (for-each stream-close-flat! (stream-flats s)))
+    (lambda ()
+      (let* ((st (jhost-state (stream-head s))) (hs (vector-ref st 2)))
+        (vector-set! st 2 '())
+        (run-close-handlers! hs)))))
+(define (stream-on-close! s h)
+  (stream-need-unused s)
+  (jutil-need-arg h)
+  (let ((st (jhost-state (stream-head s))))
+    (vector-set! st 2 (cons h (vector-ref st 2)))
+    s))
+;; A flatMap closes each stream its function gave once that one's elements are through.
+;; FLAT is the box in the operation's description.
+(define (stream-close-flat! flat)
+  (let ((inner (unbox flat)))
+    (when inner
+      (set-box! flat #f)
+      (stream-close! inner))))
+(define (stream-flats s)
+  (let loop ((ops (stream-ops s)))
+    (cond ((null? ops) '())
+          ((and (pair? (car ops)) (eq? (caar ops) 'flat)) (cons (cdar ops) (loop (cdr ops))))
+          (else (loop (cdr ops))))))
+;; A terminal operation: (WALK xs) over the elements. One that stops early or fails
+;; leaves a flatMap in the middle of a stream, which is closed too.
+(define (stream-run s walk)
+  (let ((xs (stream-take! s)) (flats (stream-flats s)))
+    (if (null? flats)
+        (walk xs)
+        (let ((answer jolt-nil))
+          (body-then-close (lambda () (set! answer (walk xs)))
+                           (lambda () (for-each stream-close-flat! flats)))
+          answer))))
 
 ;; ---- the pipeline: one element at a time ----------------------------------------
 ;; A JDK stream pulls each element through every stage before the next one, and
@@ -103,22 +157,21 @@
   (st-lazy (lambda ()
              (let loop ((q (jolt-seq xs)))
                (if (and (not (jolt-nil? q)) (drop? (jolt-first q))) (loop (jolt-seq (st-rest q))) q)))))
-;; flatMap: each element's stream (or seqable) in turn
-(define (st-append inner rest)
+;; flatMap: each element's seqable in turn, and (DONE!) when one has ended
+(define (st-append inner done! rest)
   (st-lazy (lambda ()
              (let ((q (jolt-seq inner)))
-               (if (jolt-nil? q) (jolt-seq rest)
-                   (st-cell (jolt-first q) (st-append (st-rest q) rest)))))))
-(define (st-flat-map f xs)
+               (cond ((jolt-nil? q) (done!) (jolt-seq rest))
+                     (else (st-cell (jolt-first q) (st-append (st-rest q) done! rest))))))))
+(define (st-flat-map f done! xs)
   (st-lazy (lambda ()
              (let loop ((q (jolt-seq xs)))
                (if (jolt-nil? q) jolt-nil
                    (let ((inner (jolt-seq (f (jolt-first q)))))
-                     (if (jolt-nil? inner)
-                         (loop (jolt-seq (st-rest q)))
-                         (jolt-seq (st-append inner (st-flat-map f (st-rest q)))))))))))
+                     (cond ((jolt-nil? inner) (done!) (loop (jolt-seq (st-rest q))))
+                           (else (jolt-seq (st-append inner done! (st-flat-map f done! (st-rest q))))))))))))
 (define (st-distinct xs)
-  (let ((seen (make-hashtable hm-hash jolt=2)))
+  (let ((seen (make-hashtable hm-hash hm-key=?)))
     (let walk ((xs xs))
       (st-lazy (lambda ()
                  (let loop ((q (jolt-seq xs)))
@@ -131,14 +184,29 @@
 ;; side effects interleave per element as the JDK's do; stream-find stops at the
 ;; first element PRED accepts and answers it boxed in a list, or #f.
 (define (stream-fold s acc f)
-  (let loop ((q (jolt-seq (stream-take! s))) (acc acc))
-    (if (jolt-nil? q) acc (loop (jolt-seq (jolt-rest q)) (f acc (jolt-first q))))))
+  (stream-run s
+    (lambda (xs)
+      (let loop ((q (jolt-seq xs)) (acc acc))
+        (if (jolt-nil? q) acc (loop (jolt-next q) (f acc (jolt-first q))))))))
 (define (stream-list! s) (reverse (stream-fold s '() (lambda (acc x) (cons x acc)))))
 (define (stream-find s pred)
-  (let loop ((q (jolt-seq (stream-take! s))))
-    (cond ((jolt-nil? q) #f)
-          ((pred (jolt-first q)) (list (jolt-first q)))
-          (else (loop (jolt-seq (jolt-rest q)))))))
+  (stream-run s
+    (lambda (xs)
+      (let loop ((q (jolt-seq xs)))
+        (cond ((jolt-nil? q) #f)
+              ((pred (jolt-first q)) (list (jolt-first q)))
+              (else (loop (jolt-next q))))))))
+;; The Optional of what a walk found: #f, or a value in a list. Optional.of refuses a nil.
+(define (stream-optional r)
+  (cond (r (jutil-need-arg (car r)) (jt-optional #t (car r)))
+        (else jt-optional-empty)))
+;; A stream whose size its source and operations tell is counted without pulling an
+;; element, so nothing a program put in the pipeline runs.
+(define (stream-count s)
+  (stream-need-unused s)
+  (let ((shape (stream-shape s)))
+    (cond ((spl-sized-flags? (car shape)) (stream-take! s) (cdr shape))
+          (else (stream-fold s 0 (lambda (n _) (+ n 1)))))))
 
 ;; The functional-interface method names per kind, for the ops whose argument
 ;; type follows the stream's element type.
@@ -204,7 +272,7 @@
                                     (if acc
                                         (list (kind-coerce k (jolt-fi-call (car args) (kind-binary-method k) (car acc) x)))
                                         (list x))))))
-         (if r (jt-optional #t (car r)) jt-optional-empty)))
+         (stream-optional r)))
       ;; reduce(identity, accumulator [, combiner]) — sequential, so the
       ;; combiner never runs
       (else
@@ -221,22 +289,23 @@
 (define (joining . args)
   (let ((sep (if (pair? args) (jolt-str-piece (car args)) ""))
         (pre (if (and (pair? args) (pair? (cdr args))) (jolt-str-piece (cadr args)) ""))
-        (suf (if (and (pair? args) (pair? (cdr args))) (jolt-str-piece (caddr args)) "")))
+        (suf (if (and (pair? args) (pair? (cdr args))) (jolt-str-piece (caddr args)) ""))
+        ;; a nil among the elements reads "null", as String.valueOf has it
+        (piece (lambda (x)
+                 (cond ((string? x) x)
+                       ((jolt-nil? x) "null")
+                       (else (jolt-checkcast "java.lang.CharSequence" x) (jolt-str-piece x))))))
     (make-collector
      (lambda (xs)
-       (string-append
-        pre
-        (jolt-str-join-sep (map-flat jolt-str-piece xs) sep)
-        suf)))))
+       (string-append pre (jolt-str-join-sep (map-flat piece xs) sep) suf)))))
 (define (collector-to-list) (make-collector (lambda (xs) (make-arraylist xs))))
 (define (st-put! m k v) (record-method-dispatch m "put" (list->cseq (list k v))))
-(define (st-get m k) (record-method-dispatch m "get" (list->cseq (list k))))
-(define (st-contains-key? m k) (jolt-truthy? (record-method-dispatch m "containsKey" (list->cseq (list k)))))
 ;; Group XS by (classify x) in encounter order: an alist of (key . reversed-members).
 (define (st-group classify xs)
-  (let ((tbl (make-hashtable hm-hash jolt=2)) (order '()))
+  (let ((tbl (make-hashtable hm-hash hm-key=?)) (order '()))
     (for-each (lambda (x)
                 (let ((k (classify x)))
+                  (when (jolt-nil? k) (throw-jvm 'NullPointerException "element cannot be mapped to a null key"))
                   (unless (hashtable-contains? tbl k) (set! order (cons k order)))
                   (hashtable-update! tbl k (lambda (l) (cons x l)) '())))
               xs)
@@ -261,14 +330,16 @@
     ((p down)
      (make-collector
       (lambda (xs)
-        (let ((yes (filter (lambda (x) (jolt-truthy? (jolt-fi-call p "test" x))) xs))
-              (no (filter (lambda (x) (not (jolt-truthy? (jolt-fi-call p "test" x)))) xs))
-              (m (host-new "java.util.HashMap")))
-          (st-put! m #f (collector-finish down no))
-          (st-put! m #t (collector-finish down yes))
-          m))))))
-;; toMap(keyMapper, valueMapper [, merge [, mapFactory]]): a duplicate key with
-;; no merge function is the JDK's IllegalStateException.
+        (let loop ((xs xs) (no '()) (yes '()))
+          (cond ((null? xs)
+                 (let ((m (host-new "java.util.HashMap")))
+                   (st-put! m #f (collector-finish down (reverse no)))
+                   (st-put! m #t (collector-finish down (reverse yes)))
+                   m))
+                ((jolt-truthy? (jolt-fi-call p "test" (car xs))) (loop (cdr xs) no (cons (car xs) yes)))
+                (else (loop (cdr xs) (cons (car xs) no) yes)))))))))
+;; toMap(keyMapper, valueMapper [, merge [, mapFactory]]): the map's own putIfAbsent or
+;; merge decides; a duplicate key with no merge function is an IllegalStateException.
 (define collectors-to-map
   (case-lambda
     ((kf vf) (collectors-to-map kf vf #f (lambda () (host-new "java.util.HashMap"))))
@@ -279,17 +350,17 @@
         (let ((m (jolt-fi-call factory "get")))
           (for-each
            (lambda (x)
-             (let ((k (jolt-fi-call kf "apply" x)) (v (jolt-fi-call vf "apply" x)))
-               (if (st-contains-key? m k)
-                   (let ((old (st-get m k)))
-                     (if merge
-                         (st-put! m k (jolt-fi-call merge "apply" old v))
-                         (throw-jvm 'IllegalStateException
-                                    (string-append "Duplicate key " (jolt-str-piece k)
-                                                   " (attempted merging values "
-                                                   (jolt-str-piece old) " and "
-                                                   (jolt-str-piece v) ")"))))
-                   (st-put! m k v))))
+             (let* ((k (jolt-fi-call kf "apply" x)) (v (jolt-fi-call vf "apply" x)))
+               (jutil-need-arg v)
+               (if merge
+                   (record-method-dispatch m "merge" (list->cseq (list k v merge)))
+                   (let ((old (record-method-dispatch m "putIfAbsent" (list->cseq (list k v)))))
+                     (unless (jolt-nil? old)
+                       (throw-jvm 'IllegalStateException
+                                  (string-append "Duplicate key " (jolt-str-piece k)
+                                                 " (attempted merging values "
+                                                 (jolt-str-piece old) " and "
+                                                 (jolt-str-piece v) ")")))))))
            xs)
           m))))))
 (let ((statics
@@ -328,8 +399,7 @@
 
 ;; The extreme element by PICK, of two elements the one to keep
 (define (stream-best s pick)
-  (let ((r (stream-fold s #f (lambda (best x) (if best (list (pick (car best) x)) (list x))))))
-    (if r (jt-optional #t (car r)) jt-optional-empty)))
+  (stream-optional (stream-fold s #f (lambda (best x) (if best (list (pick (car best) x)) (list x))))))
 
 ;; ---- IntSummaryStatistics & co ---------------------------------------------------
 ;; state #(count total min max), total as make-total keeps it; an empty one's
@@ -384,17 +454,11 @@
                          (vector-set! (jhost-state self) 0 (cons x (vector-ref (jhost-state self) 0)))
                          jolt-nil))))
 
-(define (stream-close! s)
-  (let ((hs (vector-ref (jhost-state s) 2)))
-    (vector-set! (jhost-state s) 2 '())
-    (vector-set! (jhost-state s) 1 #t)
-    (for-each (lambda (h) (jolt-fi-call h "run")) (reverse hs))
-    jolt-nil))
-
 (define (st-test p) (lambda (x) (jolt-truthy? (jolt-fi-call p "test" x))))
+;; sorted reads its elements when the first is asked for
 (define (stream-sort s cmp op)
   (stream-derive s (stream-kind s)
-    (lambda (xs) (list->cseq (jcoll-sorted (seq->list (jolt-seq xs)) cmp)))
+    (lambda (xs) (st-lazy (lambda () (list->cseq (jcoll-sorted (seq->list (jolt-seq xs)) cmp)))))
     op))
 ;; The methods that Stream and its primitive kinds do not share: K's own.
 (define (stream-own-methods k)
@@ -437,19 +501,27 @@
           ;; by Math.min and Math.max: -0.0 is below 0.0, and a NaN wins
           (cons "min" (lambda (s) (stream-best s jolt-math-min)))
           (cons "max" (lambda (s) (stream-best s jolt-math-max)))))))
+(define (stream-find-first s) (stream-optional (stream-find s (lambda (x) #t))))
+(define (stream-cut s op f n)
+  (let ((n (jnum->exact n)))
+    (when (< n 0) (throw-jvm 'IllegalArgumentException (number->string n)))
+    (stream-derive s (stream-kind s) (lambda (xs) (f n xs)) (cons op n))))
 (define (stream-methods)
   (list
    ;; --- intermediate ------------------------------------------------------
    (cons "map" (lambda (s f) ((stream-map s (kind-unary-method (stream-kind s)) (stream-kind s)) f)))
    (cons "filter" (lambda (s p) (stream-derive s (stream-kind s) (lambda (xs) (st-filter (st-test p) xs)) 'filter)))
    (cons "flatMap" (lambda (s f)
-                     (stream-derive s (stream-kind s)
-                       (lambda (xs)
-                         (st-flat-map (lambda (x)
-                                        (let ((r (jolt-fi-call f "apply" x)))
-                                          (if (stream? r) (stream-take! r) r)))
-                                      xs))
-                       'flat)))
+                     (let ((flat (box #f)))
+                       (stream-derive s (stream-kind s)
+                         (lambda (xs)
+                           (st-flat-map (lambda (x)
+                                          (let ((r (jolt-fi-call f "apply" x)))
+                                            (cond ((stream? r) (set-box! flat r) (stream-take! r))
+                                                  (else r))))
+                                        (lambda () (stream-close-flat! flat))
+                                        xs))
+                         (cons 'flat flat)))))
    (cons "mapMulti" (lambda (s f)
                       (stream-derive s (stream-kind s)
                         (lambda (xs)
@@ -457,14 +529,15 @@
                                          (let ((sink (make-stream-sink)))
                                            (jolt-fi-call f "accept" x sink)
                                            (list->cseq (reverse (vector-ref (jhost-state sink) 0)))))
+                                       void
                                        xs))
                         'flat)))
    (cons "peek" (lambda (s f)
                   (stream-derive s (stream-kind s)
                     (lambda (xs) (st-map (lambda (x) (jolt-fi-call f "accept" x) x) xs))
                     'same)))
-   (cons "limit" (lambda (s n) (stream-derive s (stream-kind s) (lambda (xs) (st-take (jnum->exact n) xs)) (cons 'limit (jnum->exact n)))))
-   (cons "skip" (lambda (s n) (stream-derive s (stream-kind s) (lambda (xs) (st-drop (jnum->exact n) xs)) (cons 'skip (jnum->exact n)))))
+   (cons "limit" (lambda (s n) (stream-cut s 'limit st-take n)))
+   (cons "skip" (lambda (s n) (stream-cut s 'skip st-drop n)))
    (cons "distinct" (lambda (s) (stream-derive s (stream-kind s) st-distinct 'distinct)))
    (cons "takeWhile" (lambda (s p) (stream-derive s (stream-kind s) (lambda (xs) (st-take-while (st-test p) xs)) 'filter)))
    (cons "dropWhile" (lambda (s p) (stream-derive s (stream-kind s) (lambda (xs) (st-drop-while (st-test p) xs)) 'filter)))
@@ -472,28 +545,23 @@
    (cons "sequential" (lambda (s) s)) (cons "parallel" (lambda (s) s))
    (cons "unordered" (lambda (s) (stream-derive s (stream-kind s) (lambda (xs) xs) 'unordered)))
    (cons "isParallel" (lambda (s) #f))
-   (cons "onClose" (lambda (s h)
-                     (vector-set! (jhost-state s) 2 (cons h (vector-ref (jhost-state s) 2)))
-                     s))
+   (cons "onClose" stream-on-close!)
    (cons "close" stream-close!)
    ;; --- terminal ------------------------------------------------------------
-   (cons "iterator" (lambda (s) (make-jiterator (jolt-seq (stream-take! s)))))
+   ;; nothing is pulled until hasNext or next asks for it
+   (cons "iterator" (lambda (s) (make-jiterator (stream-take! s))))
    (cons "forEach" (lambda (s f) (stream-fold s jolt-nil (lambda (_ x) (jolt-fi-call f "accept" x) jolt-nil))))
    (cons "forEachOrdered" (lambda (s f) (stream-fold s jolt-nil (lambda (_ x) (jolt-fi-call f "accept" x) jolt-nil))))
    (cons "toArray" (lambda (s . gen) (stream-to-array s gen)))
    (cons "collect" (lambda (s . args) (stream-collect s args)))
    (cons "reduce" (lambda (s . args) (stream-reduce s args)))
-   (cons "count" (lambda (s) (stream-fold s 0 (lambda (n _) (+ n 1)))))
+   (cons "count" stream-count)
    ;; the short-circuiting terminals stop at the first deciding element
    (cons "anyMatch" (lambda (s p) (and (stream-find s (st-test p)) #t)))
    (cons "allMatch" (lambda (s p) (not (stream-find s (lambda (x) (not ((st-test p) x)))))))
    (cons "noneMatch" (lambda (s p) (not (stream-find s (st-test p)))))
-   (cons "findFirst" (lambda (s)
-                       (let ((r (stream-find s (lambda (x) #t))))
-                         (if r (jt-optional #t (car r)) jt-optional-empty))))
-   (cons "findAny" (lambda (s)
-                     (let ((r (stream-find s (lambda (x) #t))))
-                       (if r (jt-optional #t (car r)) jt-optional-empty))))))
+   (cons "findFirst" stream-find-first)
+   (cons "findAny" stream-find-first)))
 (for-each (lambda (p) (register-host-methods! (car p) (append (stream-own-methods (cdr p)) (stream-methods))))
           stream-tags)
 
@@ -503,6 +571,16 @@
 (define (string->int-stream s)
   (make-stream 'int (list->cseq (map char->integer (string->list s)))))
 (define (string->line-stream s) (make-stream 'ref (list->cseq (string-lines s))))
+;; BufferedReader.lines: a line is read when the stream is asked for it, as a program may
+;; read on where the stream stopped. (HELD rdr) is the next line when the reader has all
+;; of it already, else #f. So only (NEXT rdr), the line or #f at the end, can fail, and an
+;; IOException is UncheckedIOException then (nio-file.ss).
+(define (reader-line-stream rdr held next)
+  (define (more)
+    (let ((line (or (stream-call rdr #f (held rdr))
+                    (unchecked-io (lambda () (stream-call rdr #f (next rdr)))))))
+      (if line (cseq-lazy line more) jolt-nil)))
+  (make-stream 'ref (st-lazy more)))
 (for-each (lambda (tag)
             (register-host-methods! tag
               (list (cons "chars" (lambda (self) (string->int-stream (sb-str* self))))
@@ -537,8 +615,13 @@
      (make-stream-from kind
        (st-take-while (lambda (x) (jolt-truthy? (jolt-fi-call has-next "test" x))) (values-from seed f))
        '(iterate)))))
+;; its size is known where both sizes are, and closing it closes both
 (define (stream-concat kind)
-  (lambda (a b) (make-stream kind (jolt-concat (stream-take! a) (stream-take! b)))))
+  (lambda (a b)
+    (let* ((made-of (lambda (s) (cons (stream-origin s) (stream-ops s))))
+           (s (make-stream-from kind (jolt-concat (stream-take! a) (stream-take! b))
+                                (cons 'concat (cons (made-of a) (made-of b))))))
+      (stream-on-close! s (lambda () (body-then-close (lambda () (stream-close! a)) (lambda () (stream-close! b))))))))
 (define (stream-range closed?)
   (lambda (kind)
     (lambda (from to)
@@ -551,13 +634,17 @@
          (cons "empty" (lambda () (make-stream-from kind jolt-nil '(empty))))
          (cons "iterate" (stream-iterate kind))
          (cons "generate" (lambda (f)
+                            (jutil-need-arg f)
                             (make-stream-from kind (jolt-invoke1 (clj "repeatedly")
                                                                  (lambda ()
                                                                    (kind-coerce kind (jolt-fi-call f (kind-supplier-method kind)))))
                                               '(generate))))
          (cons "concat" (stream-concat kind)))
    (if (eq? kind 'ref)
-       (list (cons "ofNullable" (lambda (x) (make-stream 'ref (if (jolt-nil? x) jolt-nil (list->cseq (list x)))))))
+       (list (cons "ofNullable" (lambda (x)
+                                  (if (jolt-nil? x)
+                                      (make-stream-from 'ref jolt-nil '(empty))
+                                      (make-stream-from 'ref (list->cseq (list x)) '(array . 1))))))
        (list (cons "range" ((stream-range #f) kind))
              (cons "rangeClosed" ((stream-range #t) kind))))))
 ;; One member list per class, registered under both spellings: a fresh closure

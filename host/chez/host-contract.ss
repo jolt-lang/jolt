@@ -118,8 +118,7 @@
 ;; re-evaluates through the jolt-class-for interner, the same value the class
 ;; symbol itself compiles to.
 (define (hc-class-value? x) (jclass? x))
-;; a deftype's class token (deftype-ctor-tag) answers too
-(define (hc-class-value-name x) (if (jclass? x) (jclass-name x) (deftype-ctor-tag x)))
+(define (hc-class-value-name x) (jclass-name x))
 
 ;; A compile-time read of a dynamic var the host owns: its cell is found once,
 ;; on the first read, and each read after is the one compiled code does on a
@@ -298,11 +297,11 @@
 ;; `eval` is NOT here: it is a clojure.core FUNCTION on the spine (compile-eval.ss
 ;; def-var!s it), so it must resolve as an ordinary var, not punt.
 ;; `defmacro` stays special — the spine intercepts it before analysis.
-;; `syntax-quote` is NOT here: jolt's ` marker is clojure.core-qualified, and the
-;; bare name reserves nothing (no Clojure special form goes by it), so a program
-;; is free to define one — reserving it silently miscompiled every call.
+;; `syntax-quote`, `unquote` and `unquote-splicing` are NOT here: the reader's
+;; markers are clojure.core-qualified, and no Clojure special form goes by a bare
+;; one, so a program is free to define it.
 (define hc-special-names
-  '("quote" "unquote" "unquote-splicing" "do" "if" "def"
+  '("quote" "do" "if" "def"
     "defmacro" "fn*" "let*" "loop*" "recur" "throw" "try" "set!" "new"
     "." "gen-class" "monitor-enter" "monitor-exit" "letfn"))
 (define (hc-interop-head? name)
@@ -455,6 +454,15 @@
 (define (hc-macro? ctx sym)
   (let ((c (hc-resolve-cell ctx sym)))
     (and (macro-var? c) (var-macro-version c) #t)))
+;; What Compiler.lookupVar says of a name in call position that its namespace maps to a
+;; class, or #f: it names no macro and no function. A var that holds a class under a
+;; name that is not the class's own is a var like any other.
+(define (hc-class-head-refusal ctx sym)
+  (let* ((cell (and (not (string? (symbol-t-ns sym))) (hc-resolve-cell ctx sym)))
+         (class (and cell (var-cell-root cell))))
+    (and class (jclass? class)
+         (string=? (symbol-t-name sym) (jch-import-name (jclass-name class)))
+         (string-append "Expecting var, but " (symbol-t-name sym) " is mapped to " (jclass-tostring class)))))
 ;; The expander a macro's uses take: the var's root, or during a build's walks the
 ;; version current at the form being walked (rt.ss jolt-macro-log).
 (define (hc-macro-root c)
@@ -634,7 +642,7 @@
               (or (eq? tag hc-kw-uuid)
                   (and (eq? tag hc-kw-bigdec) jolt-host-bigdec?)
                   (and (eq? tag hc-kw-inst) jolt-host-inst?))
-              (hc-read-literal x (lambda () (jolt-read-tagged tag f)))))))
+              (hc-read-literal x (lambda () (rdr-built-in-value tag f)))))))
 (define (hc-macro-visit x) (or (hc-set-form->set x) (hc-literal-form->value x)))
 ;; Rewrite X, remembering the collections found unchanged in CTX's table, which
 ;; lives as long as the top-level form's analysis.
@@ -668,6 +676,10 @@
 ;; jolt-compile-eval-form* around one form's analysis, so a nested compile
 ;; shadows it; only a top-level expansion (no locals in &env) is ever in it.
 (define hc-probe-expansions (sa-make-fresh-parameter '()))
+;; Where the expansion of a form would be there or in hc-replay-expansions, what its
+;; expander raised.
+(define-record-type hc-raised (fields condition) (nongenerative hc-raised-v1))
+(define (hc-expansion x) (if (hc-raised? x) (raise (hc-raised-condition x)) x))
 ;; Expansions recorded by an aborted on-demand compile attempt (ondemand.ss)
 ;; so its fallback compilation replays them once (in FIFO order, matched by eq?
 ;; on `form`, or by normalized form+meta when an enclosing core macro
@@ -716,8 +728,8 @@
          (rb (and (not hit) (hc-replay-expansions)))
          (rhit (and rb (hc-replay-pop! rb form))))
     (cond
-      (hit (cdr hit))
-      (rhit (vector-ref rhit 2))
+      (hit (hc-expansion (cdr hit)))
+      (rhit (hc-expansion (vector-ref rhit 2)))
       (else (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env))))))
 ;; What the macro itself returned. clojure.core/macroexpand-1 answers this: the
 ;; reference's hands back the expander's value untouched, so (meta
@@ -1093,8 +1105,8 @@
 ;; __sqset/__sq1 + quote — that the analyzer re-analyzes, so a backtick compiles
 ;; with zero runtime cost (read -> macroexpand -> compile). Symbols resolve to
 ;; clojure.core / the compile ns; a foo# auto-gensym is stable within one `.
-;; the syntax-quote specials + resolver live in reader.ss (jsq-specials /
-;; jsq-resolve-symbol), shared with the read-string data path.
+;; the specials, the resolver and the markers' test live in reader.ss (jsq-specials,
+;; jsq-resolve-symbol, rdr-marker?), shared with the read-string data path.
 
 ;; The bump and the read are one step. This one runs during COMPILATION, which is
 ;; now parallel across namespaces, and unlocked two threads draw the same number
@@ -1111,28 +1123,6 @@
                                  "__auto__")))  ; the reference's x__N__auto__
 
 (define (hc-sym nm) (jolt-symbol #f nm))
-;; is `x` a non-empty list FORM whose head is the unqualified symbol `nm`?
-;; Detect a (unquote …) / (unquote-splicing …) form in a syntax-quote template.
-;; Any seq counts, not just a proper list: a macro that builds the template with
-;; map/for yields a LAZY seq, and its ~unquotes must still be recognized.
-;; head symbol matches name nm, bare or clojure.core-qualified — the reader
-;; produces clojure.core/unquote(-splicing) for ~/~@ (JVM parity), and this is
-;; only used to spot those heads in syntax-quote templates.
-;; hc-list?, not cseq?: a macro that REBUILDS a template, mapping over the body it
-;; is given, hands back a lazy seq, and a ~ inside it must still read as an unquote:
-;; testing cseq? only would lower its (unquote x) as an ordinary list call. The
-;; JVM's isUnquote is likewise a plain ISeq + head check.
-(define (hc-head-is? x nm)
-  (and (hc-list? x)
-       (let ((s (jolt-seq x)))
-         (and (not (jolt-nil? s))
-              (let ((h (seq-first s)))
-                (and (symbol-t? h) (string=? (symbol-t-name h) nm)
-                     (let ((ns (hc-sym-ns h)))
-                       (or (jolt-nil? ns)
-                           (and (string? ns) (string=? ns "clojure.core"))))))))))
-(define (hc-second x) (seq-first (seq-step (jolt-seq x))))
-
 ;; compile path: resolve against the compile ns, via the shared resolver
 ;; (reader.ss jsq-resolve-symbol). Same resolution the data path uses, so a
 ;; compiled ` and a read-string ` agree on every name.
@@ -1153,30 +1143,16 @@
   ;; An ~unquote's metadata is dropped, as LispReader drops it: `^long ~x is the
   ;; value of x, which need not take metadata at all.
   (let* ((out (hc-sq-lower-bare ctx form gsmap))
-         (m (if (hc-head-is? form "unquote") jolt-nil (jolt-meta form)))
+         (m (if (rdr-marker? form "unquote") jolt-nil (jolt-meta form)))
          (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-file))))
     (if (or (jolt-nil? m)
             (zero? (jolt-count (jolt-dissoc m rdr-kw-line rdr-kw-column))))
         out
         (jolt-list (hc-sym "with-meta") out (hc-sq-lower ctx m gsmap)))))
 
-;; Is this the raw (clojure.core/syntax-quote x) form the reader emits for a `?
-;; The qualification is the point, exactly as in rdr-syntax-quote-form?: a BARE
-;; (syntax-quote x) is an ordinary call to whatever the program means by that
-;; name, not a marker. hc-head-is? accepts either spelling, so it cannot be used
-;; here.
-(define (hc-syntax-quote-form? x)
-  (and (hc-list? x)
-       (let ((s (jolt-seq x)))
-         (and (not (jolt-nil? s))
-              (let ((h (seq-first s)))
-                (and (symbol-t? h) (string=? (symbol-t-name h) "syntax-quote")
-                     (let ((ns (hc-sym-ns h)))
-                       (and (string? ns) (string=? ns "clojure.core")))))))))
-
 (define (hc-sq-lower-bare ctx form gsmap)
   (cond
-    ((hc-head-is? form "unquote") (hc-second form))
+    ((rdr-marker? form "unquote") (rdr-marked form))
     ;; A NESTED backquote, lowered INSIDE-OUT — the order the JVM gets for free
     ;; by resolving syntax-quote in the reader, where the inner ` has already
     ;; become construction code before the outer one walks it. Two things follow
@@ -1192,11 +1168,9 @@
     ;;     parameter vector and the x# in the body get the same gensym.
     ;;
     ;; Fresh gsmap for the inner: each ` has its own auto-gensym scope.
-    ((hc-syntax-quote-form? form)
-     (hc-sq-lower ctx (hc-syntax-quote-lower ctx (hc-second form)) gsmap))
-    ((hc-head-is? form "unquote-splicing")
-     (jolt-throw (jolt-ex-info "~@ used outside of a list or vector in syntax-quote"
-                               (jolt-hash-map))))
+    ((rdr-marker? form "syntax-quote")
+     (hc-sq-lower ctx (hc-syntax-quote-lower ctx (rdr-marked form)) gsmap))
+    ((rdr-marker? form "unquote-splicing") (rdr-splice-outside-list))
     ((hc-literal? form) form)
     ((symbol-t? form) (jolt-list (hc-sym "quote") (hc-sq-symbol ctx form gsmap)))
     ;; a record literal whose type was not loaded when it was read: the JVM's
@@ -1222,8 +1196,8 @@
                            (cons (lower ctx (caar pairs) gsmap) acc))))))
        ;; a ~@ among the keys and values splices its items in place, as in
        ;; `{:a ~@xs}; the JVM applies hash-map to the concatenation for every map
-       (if (exists (lambda (p) (or (hc-head-is? (car p) "unquote-splicing")
-                                   (hc-head-is? (cadr p) "unquote-splicing")))
+       (if (exists (lambda (p) (or (rdr-marker? (car p) "unquote-splicing")
+                                   (rdr-marker? (cadr p) "unquote-splicing")))
                    pairs)
            (jolt-list (jolt-symbol "clojure.core" "apply") (jolt-symbol "clojure.core" "hash-map")
                       (apply jolt-list (hc-sym "__sqcat") (parts hc-sq-lower-part)))
@@ -1233,8 +1207,8 @@
 ;; a list/vector/set element: a ~@ splice passes through (its seq is spliced by
 ;; __sqcat), any other item is wrapped (__sq1 <lowered>) so __sqcat flattens it.
 (define (hc-sq-lower-part ctx item gsmap)
-  (if (hc-head-is? item "unquote-splicing")
-      (hc-second item)
+  (if (rdr-marker? item "unquote-splicing")
+      (rdr-marked item)
       (jolt-list (hc-sym "__sq1") (hc-sq-lower ctx item gsmap))))
 
 (define (hc-syntax-quote-lower ctx inner)
@@ -1261,7 +1235,7 @@
 (define (hc-sq-expand-all ctx form)
   (hc-walk-form
     (lambda (f)
-      (and (hc-syntax-quote-form? f) (hc-syntax-quote-lower ctx (hc-second f))))
+      (and (rdr-marker? f "syntax-quote") (hc-syntax-quote-lower ctx (rdr-marked f))))
     ;; another visitor: what hc-macro-visit left alone may still need this one
     #f
     form))
@@ -1292,15 +1266,15 @@
                   jolt-nil))
             jolt-nil))
       jolt-nil))
-;; Values data readers made that have no code of their own, each with the reader's
-;; symbol and the form it was given: reader-value-call answers [ns name form],
+;; Values data readers made that have no code of their own, each with the name of the
+;; reader's var and the form it was given: reader-value-call answers [ns name form],
 ;; the call that makes the value again, or nil.
 (define hc-reader-values (make-weak-eq-hashtable))
 (define hc-reader-values-mu (make-mutex))
 (define hc-any-reader-value? #f)
 (define (hc-carry-reader-value! v rdr inner)
   (jolt-with-mutex hc-reader-values-mu
-    (hashtable-set! hc-reader-values v (jolt-vector (symbol-t-ns rdr) (symbol-t-name rdr) inner)))
+    (hashtable-set! hc-reader-values v (jolt-vector (var-cell-ns rdr) (var-cell-name rdr) inner)))
   (set! hc-any-reader-value? #t))
 (define (hc-reader-value-call x)
   (if hc-any-reader-value?
@@ -1838,6 +1812,8 @@
   (def-var! "jolt.host" "ctx-for-ns" (lambda (ns) (make-analyze-ctx ns)))
   (def-var! "jolt.host" "late-bind?" hc-late-bind?)
   (def-var! "jolt.host" "form-macro?" hc-macro?)
+  (def-var! "jolt.host" "class-head-refusal"
+    (lambda (ctx sym) (or (hc-class-head-refusal ctx sym) jolt-nil)))
   (def-var! "jolt.host" "form-expand-1" hc-expand-1)
   (def-var! "jolt.host" "resolve-global" hc-resolve-global)
   (def-var! "jolt.host" "resolvable-names" hc-resolvable-names)

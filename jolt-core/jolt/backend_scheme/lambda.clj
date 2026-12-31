@@ -13,7 +13,8 @@
                      *psite-owner* *qualifying-ns* *recur-target* *self-wrap* *sentinel-catches* *site-call* *tail?* site-entry
                      *trace-frame* *trace-self* *trace-site* *variadic-reg-suppressed?* akind-lit dbg-record
                      debug-locals? *in-fn?* fresh-label seed-mint? target trace-frames? var-cache?]]
-            [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* hoist-const hoist-const-per-site]]
+            [jolt.backend-scheme.hoist :refer [*cache-cells* *const-pool* *fn-pool* emit-in-fn-pool hoist-const
+                                               hoist-const-per-site]]
             [jolt.backend-scheme.once :refer [*once-clears* once-last-uses captures-read]]
             [jolt.backend-scheme.fnsrc
              :refer [*fnsrc-def-init?* *fnsrc-ns* *fnsrc-regs* fnsrc-maker-site
@@ -219,19 +220,31 @@
 ;; needed: each closes a lazy-seq thunk over a letfn-bound fn, and that
 ;; captured fn had no source to rebuild from however well the thunk itself
 ;; travelled.
+;;
+;; A literal with no source of its own to rebuild it from (one that reads a deftype's
+;; mutable fields) registers its class alone, for its frame in a stack trace.
 (defn- fn-registry-name [node def-init? src-ns]
   (when (and (not def-init?)
              (not (fnsrc-system-ns? *fnsrc-ns*))
              (not (fnsrc-system-ns? src-ns))
-             (:src-form node))
+             (or (:src-form node) (:class node)))
     (if (:name node)
       (str (fnsrc-name) "/" (munge-chars (:name node)))
       (fnsrc-name))))
 
+;; Is a registered literal made through a MAKER (register-fn-literal)? Not a spliced
+;; copy, whose captures are other than its source's free names; not a literal emitted
+;; outside any cache-cell scope, where there is nowhere to bind one, and a site calling
+;; an unbound maker is worse than a closure that refuses; and not one that captures
+;; nothing, whose restore wrapper binds no names, so its layout is never asked for.
+(defn- maker-site? [node]
+  (not (or (:live-names node) (nil? *cache-cells*) (empty? (:free-names node))
+           (some *letrec-binders* (:free-names node)))))
+
 ;; A ^:once fn's capture box: {:env :ps :marked :clears}, or nil when the fn is
 ;; not ^:once or captures nothing. A spliced copy boxes the captures its body still
-;; reads, under the names the splice gave them; those are recorded nowhere an image
-;; could match to a slot, so its box's tag lists them (state-image.ss image-once-box?).
+;; reads, under the names the splice gave them. Where no maker tells an image which
+;; slot holds which capture, the box's tag lists them (state-image.ss image-once-box?).
 ;; A single-arity body releases each capture at its last use
 ;; (once-last-uses), as the reference's compiler nulls a once fn's field, except
 ;; a primitive one (:prim-captures), which it keeps.
@@ -251,9 +264,9 @@
                      [(assoc a :body (once-last-uses (:body a) (remove hidden caps)))]))
           cleared (if (= :chez (target)) "#!bwp" "jolt-nil")]
       {:env env
-       :tag (if (:live-names node)
-              (str "'(jolt-once " (str/join " " (map (fn [c] (chez-str-lit (munge-name c))) caps)) ")")
-              "jolt-once-tag")
+       :tag (if (or (= :gambit (target)) (maker-site? node))
+              "jolt-once-tag"
+              (str "'(jolt-once " (str/join " " (map (fn [c] (chez-str-lit (munge-name c))) caps)) ")"))
        :ps (map munge-name caps)
        :marked marked
        :clears (when marked
@@ -263,7 +276,7 @@
 
 ;; One arity clause [params body]. Each clause that has a site reads the site
 ;; slot once at entry into _sw$, the value its sites restore (site-restore,
-;; site-entry above); a nested fn's clauses read their own. A clause whose
+;; session.clj site-entry); a nested fn's clauses read their own. A clause whose
 ;; only sites are self-calls reads it under the per-fn placeholder (TOKe), which
 ;; fill-self-wrap turns into the read or, when the self-calls need no restore,
 ;; into 0, which cp0 folds away with the stores.
@@ -478,6 +491,7 @@
 (defn- register-fn-literal [node nm src-ns inner]
   (let [frees (:free-names node)
         lives (:live-names node)
+        cls (if (:method node) [(:class node) (:method node)] (:class node))
         ;; a top-level literal that closes over nothing is what the runtime
         ;; specializer recompiles and inlines (#1861), from text that reads
         ;; back with no positions: its positions ride alongside
@@ -487,18 +501,8 @@
                 [(or (fnsrc-pos-file (:src-form node))
                      (let [p (:pos node)] (when (map? p) (:file p))))
                  t]))]
-    (if (or lives (nil? *cache-cells*)
-            ;; nothing captured, nothing to recover: the restore wrapper
-            ;; binds no free names, so this closure never needs a layout
-            (empty? frees)
-            (some *letrec-binders* frees))
-      ;; no maker: a spliced copy (see above), or a literal emitted outside
-      ;; any cache-cell scope — there would be nowhere to bind one, and a
-      ;; site calling an unbound maker is worse than a closure that refuses.
-      (do (swap! *fnsrc-regs* conj [nm (:src-form node) src-ns frees lives (:class node) pos])
-          inner)
-      (do (swap! *fnsrc-regs* conj [nm (:src-form node) src-ns frees nil (:class node) pos])
-          (fnsrc-maker-site nm (ir/site-names node) inner)))))
+    (swap! *fnsrc-regs* conj [nm (:src-form node) src-ns frees lives cls pos])
+    (if (maker-site? node) (fnsrc-maker-site nm (ir/site-names node) inner) inner)))
 
 ;; A named fn references itself by name — the analyzer binds that name as a
 ;; :local in the body. letrec makes the name visible to the lambda.
@@ -590,13 +594,13 @@
 (defn- fn-variadic-fixed [arities]
   (some (fn [a] (when (:rest a) (count (:params a)))) arities))
 
-(defn- fn-frame-info [node def-init? self]
+(defn- fn-frame-info [node def-init? once? self]
   (let [qname (when (and self *qualifying-ns* def-init?)
                 (str (munge-name *qualifying-ns*) "/" self))
         src-ns (or (:src-ns node) *fnsrc-ns*)
         fnsrc-nm (fn-registry-name node def-init? src-ns)
         site (when self (or qname fnsrc-nm self))
-        id-nm (when (and (not def-init?) (empty? (:free-names node))) (fresh-label "_fnid$"))
+        id-nm (when (and (not once?) (empty? (:free-names node))) (fresh-label "_fnid$"))
         self-wrap (when (and self (trace-frames?))
                     {:tok (fresh-label "_srself$") :unsafe (atom false)})]
     {:qname qname :src-ns src-ns :fnsrc-nm fnsrc-nm :site site
@@ -644,7 +648,7 @@
     (and fnsrc-nm (not def-init?) (some? (:free-names node)) (empty? (:free-names node))) fnsrc-nm
     :else :none))
 
-(defn emit-fn [emit node]
+(defn- emit-fn-form [emit node outside-fns?]
   (let [;; a def's DIRECT anonymous init is named by its define, so it keeps the
         ;; bare lambda; *fnsrc-def-init?* is set only around that init's emission
         ;; and cleared for the body below, so a nested literal isn't mistaken for it.
@@ -676,15 +680,16 @@
         ;;
         ;; So such a lambda is given something to capture (id-nm). Only a literal
         ;; that is EVALUATED REPEATEDLY needs it: a def's direct init runs once,
-        ;; so its single shared instance is already the only one there will ever
-        ;; be, and two distinct fn forms never share with each other.
+        ;; as does the outermost fn of a form with no loop, a registered method
+        ;; say, so its single shared instance is already the only one there will
+        ;; ever be, and two distinct fn forms never share with each other.
         ;;
         ;; :free-names absent means the analyzer did not compute it (a node a pass
         ;; built), not that there are none — so absent is treated as "might be
         ;; shared" and gets the capture. Wrong only in costing a fn that already
         ;; allocated.
         {:keys [qname src-ns fnsrc-nm site frame id-nm self-wrap] :as info}
-        (fn-frame-info node def-init? self)
+        (fn-frame-info node def-init? (or def-init? outside-fns?) self)
         ;; claimed before the bodies emit, so no nested literal takes it
         variant (claim-step-variant)
         once (fn-once-box node arities)
@@ -704,11 +709,13 @@
         lambda (fn-lambda clauses arities id-nm once)
         me (when (and dv ds @(:used ds)) (:me ds))]
     (bind-fn-lambda node lambda qname fnsrc-nm src-ns arities me)))
+(defn emit-fn [emit node]
+  (emit-in-fn-pool (fn [outside-fns?] (emit-fn-form emit node outside-fns?))))
 
 ;; The method is hoisted out of the scope around the reify, so it captures every
 ;; name its code reads there, those only a nested literal's site reads among them.
 (defn- reify-arity [a]
-  (assoc a :captures (tree/emitted-free-names [a] nil)))
+  (assoc a :captures (tree/emitted-free-names {:op :fn :arities [a]})))
 
 (defn- bind-reify-env [index a]
   (if (empty? (:captures a))
@@ -748,11 +755,12 @@
 
 ;; Only the macro's load-time reify shape has a stable method layout. Leave
 ;; with-meta around the result as an ordinary call, including under with-redefs.
+;; One outside every fn runs once, so its layout is made where it stands.
 (defn emit-closed-reify [emit node]
   (let [f (:fn node)]
     (when (and (= "make-reified-at" (:name f)) (= :var (:op f))
                (= "clojure.core" (:ns f)) (= :chez (target))
-               *const-pool* (var-cache?) (not *dbg-scope*)
+               (or *const-pool* *fn-pool*) (var-cache?) (not *dbg-scope*)
                (not *once-clears*))
       (let [[shape & methods] (:args node)
             site (:fn (:expr shape))]

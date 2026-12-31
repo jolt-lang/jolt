@@ -54,11 +54,16 @@
     ("host/chez/java/class-hierarchy.ss")              ; class-graph rows
     ("host/chez/java/jdk-interfaces.ss")               ; class-graph rows (generated)
     ("host/chez/java/iface-methods.ss")                ; read by protocols.ss (generated)
+    ("host/chez/java/ctor-arities.ss")                 ; argument counts
     ("host/chez/java/image-codecs.ss")                 ; codec kinds
     ("host/chez/ns.ss" "ProcessBuilder")               ; the default java.lang imports
     ("host/chez/spawn.ss" "java.lang.ProcessBuilder") ; loads process.ss (see ref-allow)
     ("host/chez/java/host-static.ss" "EnumSet")        ; an arity row: EnumSet/of
     ("host/chez/java/host-static.ss" "HexFormat")      ; arity rows: HexFormat/fromHexDigits*
+    ;; the signatures of the constructors that take a comparator
+    ("host/chez/java/records-interop.ss" "java.util.PriorityQueue")
+    ("host/chez/java/records-interop.ss" "java.util.concurrent.ConcurrentSkipListMap")
+    ("host/chez/java/records-interop.ss" "java.util.concurrent.ConcurrentSkipListSet")
     ;; the class a method returns, which the compiler reads
     ("host/chez/java/records-interop.ss" "java.util.Vector")
     ("host/chez/java/records-interop.ss" "java.util.Stack")
@@ -117,7 +122,7 @@
 
 (define (snapshot)
   (vector (members-of 'class-statics-tbl) (flat-of 'class-ctors-tbl) (flat-of 'enum-class-tbl)
-          (members-of 'host-methods-tbl) (flat-of 'jhost-tag->fqn) (flat-of 'cd-default-tbl)
+          (members-of 'host-methods-tbl) (flat-of 'jhost-tag->fqn) (flat-of 'iface-default-tbl)
           (flat-of 'jvm-class-parents) (chains) (bound-syms)
           (keys-of 'class-statics-tbl) (keys-of 'host-methods-tbl)
           (var-roots) (untracked-keys)))
@@ -216,7 +221,7 @@
     (for-each (lambda (p) (emit! "var " (car p) " " (value-sig (cdr p)))) (var-roots))
     (for-each (lambda (k) (emit! "registry " k)) (untracked-keys))
     (for-each (lambda (p) (emit! "fqn " (car p) " " (value-sig (cdr p)))) (flat-of 'jhost-tag->fqn))
-    (for-each (lambda (p) (emit! "iface " (car p) " " (value-sig (cdr p)))) (flat-of 'cd-default-tbl))
+    (for-each (lambda (p) (emit! "iface " (car p) " " (value-sig (cdr p)))) (flat-of 'iface-default-tbl))
     (for-each (lambda (p) (emit! "supers " (car p) (apply string-append (map (lambda (x) (string-append " " x)) (cdr p)))))
               (flat-of 'jvm-class-parents))
     ;; a chain as a multiset: its ORDER is the arm-order rule's
@@ -317,7 +322,7 @@
     ;; ProcessBuilder.start, whatever file names java.lang.Process)
     (let ((makers (hashtable-ref tag-makers tag '())))
       (and (= (length makers) 1) (lazy? (car makers)) (car makers)))))
-;; tag -> the files with a (make-jhost "TAG" …) / (make-jutil-iterator "TAG" …)
+;; tag -> the files with a (make-jhost "TAG" …), or make-jstream or make-jutil-iterator
 (define tag-makers (make-hashtable string-hash string=?))
 (define (note-tag-makers! f)
   (guard (e (#t #f))
@@ -327,7 +332,7 @@
           (unless (eof-object? x)
             (let walk ((x x))
               (when (pair? x)
-                (when (and (memq (car x) '(make-jhost make-jutil-iterator))
+                (when (and (memq (car x) '(make-jhost make-jstream make-jutil-iterator))
                            (pair? (cdr x)) (string? (cadr x)))
                   (hashtable-update! tag-makers (cadr x) (lambda (fs) (if (member f fs) fs (cons f fs))) '()))
                 (walk (car x)) (walk (cdr x))))
@@ -587,7 +592,7 @@
               (unless (eof-object? x)
                 (let walk ((x x))
                   (when (pair? x)
-                    (when (and (memq (car x) '(make-jhost make-jutil-iterator))
+                    (when (and (memq (car x) '(make-jhost make-jstream make-jutil-iterator))
                                (pair? (cdr x)) (string? (cadr x))
                                (hashtable-ref lazy-owned-tags (cadr x) #f))
                       (violate! "lazy-tag" (hashtable-ref lazy-owned-tags (cadr x) #f)

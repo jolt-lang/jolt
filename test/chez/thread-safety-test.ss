@@ -171,67 +171,71 @@
                  90.0 "4. concurrent map-literal reads"))
 (ok "4. every map kept its own source order" (= rdr-bad 0))
 
-;; --- 5. the deftype ctor -> tag table ----------------------------------------
-;; Also weak-eq, but the opposite profile: read on multimethod dispatch and the
-;; class-tag chain, written only at deftype/defrecord DEFINITION. A mutex would
-;; sit on dispatch to protect a write that happens a few hundred times in a
-;; process, so it is COPY-ON-WRITE instead — the writer copies under a lock and
-;; swaps the box, and a reader unboxes once and walks a table nobody will mutate
-;; again.
+;; --- 5. the retired types ----------------------------------------------------
+;; records.ss retired-desc-box: weak-eq, read wherever an instance's type is asked
+;; about and written only when a type is REDEFINED. A mutex would sit on dispatch to
+;; protect a write that happens a few times in a process, so it is COPY-ON-WRITE
+;; instead — the writer copies and swaps the box, and a reader unboxes once and
+;; walks a table nobody will mutate again.
 ;;
-;; No hammer here. A rare-writer table cannot be made to fault on demand, and a
-;; synthetic one would pass unfixed (this scenario did, at 200 ctors and again at
-;; 20000). What IS exact is the mechanism: a snapshot taken before a write must
-;; still be the table it was. Revert the writer to mutating in place and the first
-;; two checks fail immediately, with no timing involved.
-(printf "\n== 5. the ctor-tag table is copy-on-write ==\n")
-(define tag-ctor-a (lambda () 'a))
-(define tag-ctor-b (lambda () 'b))
-(deftype-ctor-tag-set! tag-ctor-a "t.A")
-(define tag-snapshot (unbox chez-deftype-ctor-tag-box))
-(define tag-snapshot-size (hashtable-size tag-snapshot))
-(deftype-ctor-tag-set! tag-ctor-b "t.B")
+;; No hammer that waits for a crash. A rare-writer table cannot be made to fault on
+;; demand, and a synthetic one would pass unfixed. What IS exact is the mechanism: a
+;; snapshot taken before a write must still be the table it was. Revert the writer to
+;; mutating in place and the first two checks fail immediately, with no timing
+;; involved.
+(printf "\n== 5. the table of retired types is copy-on-write ==\n")
+(define (retire! d) (with-mutex rec-tbl-mu (retire-desc! d)))
+(define (retired-under? d tag) (string=? (jrdesc-rtag d) tag))
+(define desc-a (make-jrdesc "t.A" '()))
+(define desc-b (make-jrdesc "t.B" '()))
+(define rtag-a (retire! desc-a))
+(define retired-snapshot (unbox retired-desc-box))
+(define retired-snapshot-size (hashtable-size retired-snapshot))
+(define rtag-b (retire! desc-b))
 (ok "5. a write swaps the box instead of mutating in place"
-    (not (eq? tag-snapshot (unbox chez-deftype-ctor-tag-box))))
+    (not (eq? retired-snapshot (unbox retired-desc-box))))
 (ok "5. a reader's snapshot is unaffected by the write"
-    (and (= tag-snapshot-size (hashtable-size tag-snapshot))
-         (not (hashtable-ref tag-snapshot tag-ctor-b #f))))
+    (and (= retired-snapshot-size (hashtable-size retired-snapshot))
+         (not (hashtable-ref retired-snapshot desc-b #f))))
 (ok "5. the new table carries both entries"
-    (and (equal? (deftype-ctor-tag tag-ctor-a) "t.A")
-         (equal? (deftype-ctor-tag tag-ctor-b) "t.B")))
-;; the copy has to stay WEAK, or every ctor ever defined would be pinned
-(ok "5. the copy is still a weak table" (hashtable-weak? (unbox chez-deftype-ctor-tag-box)))
-;; and concurrent readers must still see a consistent table while types register
-(define tag-bad 0)
-(define tag-bad-mu (make-mutex))
-(define tag-n 4000)
-(define tag-ctors
+    (and (retired-under? desc-a rtag-a) (retired-under? desc-b rtag-b)
+         (not (string=? rtag-a "t.A")) (not (string=? rtag-a rtag-b))))
+;; the copy has to stay WEAK, or every type ever redefined would be pinned
+(ok "5. the copy is still a weak table" (hashtable-weak? (unbox retired-desc-box)))
+;; and concurrent readers must still see a consistent table while types are redefined
+(define retired-bad 0)
+(define retired-bad-mu (make-mutex))
+(define retired-n 2000)
+(define (desc-tag i) (string-append "t.T" (number->string i)))
+(define descs
   (let loop ((i 0) (acc '()))
-    (if (fx=? i tag-n) (list->vector (reverse acc)) (loop (fx+ i 1) (cons (lambda () i) acc)))))
-(define (tag-want i) (string-append "t.T" (number->string i)))
+    (if (fx=? i retired-n) (list->vector (reverse acc)) (loop (fx+ i 1) (cons (make-jrdesc (desc-tag i) '()) acc)))))
+(define rtags (make-vector retired-n #f))
+(define (rtag-of? i got)
+  (let ((want (desc-tag i)) (n (string-length got)))
+    (and (fx>=? n (string-length want)) (string=? (substring got 0 (string-length want)) want))))
 (ok "5. definers and dispatchers all finished"
     (run-threads 9
                  (lambda (t)
                    (if (fx=? t 0)
                        (let loop ((i 0))
-                         (when (fx<? i tag-n)
-                           (deftype-ctor-tag-set! (vector-ref tag-ctors i) (tag-want i))
+                         (when (fx<? i retired-n)
+                           (vector-set! rtags i (retire! (vector-ref descs i)))
                            (loop (fx+ i 1))))
                        (let loop ((r 0))
-                         (when (fx<? r 40)
+                         (when (fx<? r 80)
                            (let inner ((i 0))
-                             (when (fx<? i tag-n)
-                               (let ((got (deftype-ctor-tag (vector-ref tag-ctors i))))
-                                 (when (and got (not (string=? got (tag-want i))))
-                                   (with-mutex tag-bad-mu (set! tag-bad (+ tag-bad 1)))))
+                             (when (fx<? i retired-n)
+                               (unless (rtag-of? i (jrdesc-rtag (vector-ref descs i)))
+                                 (with-mutex retired-bad-mu (set! retired-bad (+ retired-bad 1))))
                                (inner (fx+ i 1))))
                            (loop (fx+ r 1))))))
-                 120.0 "5. ctor-tag churn"))
-(ok "5. no read ever returned another type's tag" (= tag-bad 0))
-(ok "5. every ctor is registered at the end"
+                 120.0 "5. redefinition churn"))
+(ok "5. no read ever returned another type's tag" (= retired-bad 0))
+(ok "5. every descriptor has its own registry tag at the end"
     (let loop ((i 0))
-      (cond ((fx=? i tag-n) #t)
-            ((equal? (deftype-ctor-tag (vector-ref tag-ctors i)) (tag-want i)) (loop (fx+ i 1)))
+      (cond ((fx=? i retired-n) #t)
+            ((retired-under? (vector-ref descs i) (vector-ref rtags i)) (loop (fx+ i 1)))
             (else #f))))
 
 ;; --- 6. the multimethod tables ------------------------------------------------
@@ -802,22 +806,25 @@
 (ok "12. its body ran exactly once" (and (= 1 ts12-lruns) (= 4 (seq-first (force-lazyseq ts12-node)))))
 (ok "12. and its claim is released" (not (jolt-lazyseq-lock ts12-node)))
 
-;; 13. The reader's mode switches are per-thread. rdr-edn-mode, rdr-discard-cb,
-;; rdr-scan-mode and rdr-suppress-pos were plain parameters, which Chez shares
+;; 13. The reader's mode switches are per-thread. rdr-data-read, which carries the edn
+;; mode, rdr-scan-mode and rdr-suppress-pos were plain parameters, which Chez shares
 ;; across threads: an edn read on one thread put every other thread's reader
 ;; into edn mode for its duration, and a #$ interpolation dropped the positions
 ;; off the lists another thread was loading at that moment. The holder thread
 ;; sits inside its parameterize while this thread reads.
+(define (ts13-as-edn thunk)
+  (rdr-under (rdr-make-origin #f 0 #f #f #f #f) #t #f
+    (lambda () (parameterize ((rdr-suppress-pos #t) (rdr-scan-mode #t)) (thunk)))))
 (define ts13-mu (make-mutex))
 (define ts13-cv (make-condition))
 (define ts13-state 'start)
 (fork-thread
   (lambda ()
-    (parameterize ((rdr-edn-mode #t) (rdr-suppress-pos #t) (rdr-scan-mode #t))
+    (ts13-as-edn (lambda ()
       (with-mutex ts13-mu
         (set! ts13-state 'held)
         (condition-broadcast ts13-cv)
-        (let wait () (unless (eq? ts13-state 'release) (condition-wait ts13-cv ts13-mu) (wait)))))))
+        (let wait () (unless (eq? ts13-state 'release) (condition-wait ts13-cv ts13-mu) (wait))))))))
 (with-mutex ts13-mu
   (let wait () (unless (eq? ts13-state 'held) (condition-wait ts13-cv ts13-mu) (wait))))
 (ok "13. another thread's edn-mode read leaves this thread's reader alone"
@@ -865,9 +872,10 @@
 ;; middle of (scheme-adapter-runtime.ss sa-adopt-thread!): a future that an edn
 ;; :readers fn started reads in the default modes.
 (define ts15-inherited
-  (parameterize ((rdr-edn-mode #t) (rdr-scan-mode #t))
-    (jolt-future-deref
-      (jolt-future-call (lambda () (or (rdr-edn-mode) (rdr-scan-mode)))))))
+  (ts13-as-edn
+    (lambda ()
+      (jolt-future-deref
+        (jolt-future-call (lambda () (or (rdr-edn-mode) (rdr-scan-mode))))))))
 (ok "15. a thread jolt forks reads in the default modes" (not ts15-inherited))
 ;; ...and so for every parameter of the runtime that is not declared inherited, by
 ;; the fork itself (lazy-bridge.ss): each holds a mark while a bare fork-thread
@@ -1038,6 +1046,32 @@
               (with-mutex ts19-mu (set! ts19-right (+ ts19-right right))))))
       120 "19. 8 threads x 40000 entries"))
 (ok "19. each entry kept the times it was given" (= ts19-right (* 8 ts19-n)))
+
+;; --- 20. extend while other threads call -------------------------------------
+;; A protocol call caches the implementation it finds under the registry's epoch, so
+;; the epoch must move last, after every table it speaks for. Moved first, a call that
+;; misses in between files the old implementation under the new epoch and nothing moves
+;; it again: that receiver class answers with the old one for good.
+(printf "\n== 20. extend while other threads call ==\n")
+(define ex-n 20000)
+(define ex-stop #f)
+(define ex-stale 0)
+(define (ex-call) (protocol-dispatch1 "ts20/P" "m" "abc"))
+(make-protocol "ts20/P" jolt-nil)
+(register-extension! "String" "ts20/P" "m" (lambda (x) -1))
+(ok "20. every thread finished its rounds"
+    (run-threads 4
+      (lambda (t)
+        (if (fx=? t 0)
+            (let loop ((i 0))
+              (cond ((fx=? i ex-n) (set! ex-stop #t))
+                    (else
+                     (register-extension! "String" "ts20/P" "m" (lambda (x) i))
+                     (unless (eqv? (ex-call) i) (set! ex-stale (fx+ ex-stale 1)))
+                     (loop (fx+ i 1)))))
+            (let loop () (unless ex-stop (ex-call) (loop)))))
+      120 "20. one thread extending, three calling"))
+(ok "20. a call after an extend finds that extend's method" (fx=? ex-stale 0))
 
 (printf "\nthread-safety-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)
