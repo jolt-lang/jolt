@@ -4404,10 +4404,11 @@
 ;; Writer whose text lands in a port is printed into that port directly: *out*
 ;; and the other port-writers, and a char-writer (io/writer, FileWriter,
 ;; OutputStreamWriter, BufferedWriter). Any other Writer -- a StringWriter, a
-;; proxy or reify, a PrintWriter shim -- gets a port of its own whose blocks go to
+;; proxy or reify, a PrintWriter shim -- gets a port of its own whose writes go to
 ;; the Writer's write method, so a proxy java.io.Writer sees the output through
-;; its own methods. A pending surrogate half (sink-text) keeps the plain write
-;; path, which knows how to pair it.
+;; its own methods, one write per printed token as the JVM printer does. A pending
+;; surrogate half (sink-text) keeps the plain write path, which knows how to pair
+;; it.
 ;;
 ;; While a print is under way, pr-sink holds (port . writer): a user print-method
 ;; reached mid-stream is handed that Writer, as on the JVM, with the port flushed
@@ -4420,10 +4421,15 @@
                ((string=? tag "char-writer") (char-writer-live-port w))
                (else #f)))))
 (define (writer-block-port w)
-  (parameterize ((custom-port-buffer-size 4096))
+  ;; Buffer size 1 hands each put-string/put-char to the Writer as its own write,
+  ;; preserving Clojure's per-token write granularity (a larger buffer coalesces a
+  ;; whole printed value into one write, invisible on the JVM but visible to a
+  ;; Writer that inspects writes, e.g. report.clj's bounded printer).
+  (parameterize ((custom-port-buffer-size 1))
    (make-custom-textual-output-port "print-method"
     (lambda (s start count)
-      (record-method-dispatch w "write" (jolt-list (substring s start (fx+ start count))))
+      (when (fx>? count 0)
+        (record-method-dispatch w "write" (jolt-list (substring s start (fx+ start count)))))
       count)
     #f #f #f)))
 ;; *print-dup*, read by the print entries below and in the section further on
