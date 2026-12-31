@@ -2134,18 +2134,20 @@
 ;; strings (Selmer stores a resource path as one), so rendering the spec verbatim
 ;; diverges on the most common shape there is — a file: URL built from a path.
 (define url-known-protocols '("http" "https" "file" "jar" "ftp" "mailto" "netdoc"))
-(define (url-canonical spec)
+(define (url-malformed! . pieces)
+  (jolt-throw (jolt-host-throwable "java.net.MalformedURLException" (apply string-append pieces))))
+;; HANDLER is the caller's own, which reads whatever protocol it is given
+(define (url-check-protocol! proto handler)
+  (unless (or handler (member proto url-known-protocols))
+    (url-malformed! "unknown protocol: " proto)))
+(define (url-canonical spec handler)
   (let* ((i (let loop ((j 0)) (cond ((>= j (string-length spec)) #f)
                                     ((char=? (string-ref spec j) #\:) j)
                                     (else (loop (+ j 1))))))
          (proto (and i (string-downcase (substring spec 0 i))))
          (rest (and i (substring spec (+ i 1) (string-length spec)))))
-    (unless (and proto (> (string-length proto) 0))
-      (jolt-throw (jolt-host-throwable "java.net.MalformedURLException"
-                                       (string-append "no protocol: " spec))))
-    (unless (member proto url-known-protocols)
-      (jolt-throw (jolt-host-throwable "java.net.MalformedURLException"
-                                       (string-append "unknown protocol: " proto))))
+    (unless (and proto (> (string-length proto) 0)) (url-malformed! "no protocol: " spec))
+    (url-check-protocol! proto handler)
     ;; An empty authority drops its "//": "file:///a/b/" renders "file:/a/b/" and
     ;; "http:///a" renders "http:/a". A FOURTH slash does not — "file:////x" stays
     ;; as written, because the path itself then begins "//" and the JVM keeps it.
@@ -2157,11 +2159,14 @@
                             (not (char=? (string-ref rest 3) #\/)))
                        (substring rest 2 (string-length rest))
                        rest))))
-;; The constructors, told apart by argument TYPE the way the JVM's overloads are:
+;; The constructors, the two of three arguments told apart by type as the JVM's
+;; overloads are:
 ;;   (URL. spec)
 ;;   (URL. context spec)             context a URL or nil
 ;;   (URL. context spec handler)
 ;;   (URL. protocol host file)       three strings
+;;   (URL. protocol host port file)
+;;   (URL. protocol host port file handler)
 ;; A relative spec resolves against the context, as the protocol's handler
 ;; parses it (URLStreamHandler.parseURL, and the jar handler's own for a jar:
 ;; context); an absolute one ignores the context, as on the JVM. The context is
@@ -2318,30 +2323,89 @@
           ;; a colon after a slash is part of the path, not a scheme
           ((char=? (string-ref spec j) #\/) #f)
           (else (loop (+ j 1))))))
-(define (jolt-make-url . args)
-  (cond
-    ((null? args) (throw-jvm (quote IllegalArgumentException) "URL: no arguments"))
-    ;; (URL. protocol host file) — first arg a string means the protocol form
-    ((and (= (length args) 3) (string? (car args)) (not (url-jhost? (car args))))
-     (let ((proto (jolt-str-piece (car args)))
-           (host (jolt-str-piece (cadr args)))
-           (file (jolt-str-piece (caddr args))))
-       (make-url (url-canonical (string-append proto "://" host file)))))
-    ((= (length args) 1)
-     (let ((spec (jolt-str-piece (car args))))
-       ;; a URL into the image's own archive is the resource it names
-       (or (embedded-jar-path-res spec)
-           (make-url (url-canonical spec)))))
-    ;; (URL. context spec [handler])
-    (else
-     (let* ((context (car args))
-            (spec (jolt-str-piece (cadr args)))
-            (handler (and (>= (length args) 3) (caddr args)))
-            (resolved (url-resolve-spec context spec)))
-       ;; a URL into the image's own archive is the resource it names, as the
-       ;; one-argument form makes it
-       (or (and (not handler) (embedded-jar-path-res resolved))
-           (make-url (url-canonical resolved) handler))))))
+(define jolt-make-url
+  (case-lambda
+    ((spec) (url-of-spec jolt-nil spec jolt-nil))
+    ((context spec) (url-of-spec context spec jolt-nil))
+    ((a b c)
+     (cond ((if (string? a) (or (jolt-nil? c) (string? c)) (and (jolt-nil? a) (string? c)))
+            (url-of-parts a b -1 c jolt-nil))
+           ((and (not (string? a))
+                 (or (jolt-nil? c) (rd-instance-of? "java.net.URLStreamHandler" c)))
+            (url-of-spec a b c))
+           (else (throw-no-ctor "java.net.URL"))))
+    ((protocol host port file) (url-of-parts protocol host port file jolt-nil))
+    ((protocol host port file handler) (url-of-parts protocol host port file handler))))
+;; a URL into the image's own archive is the resource it names
+(define (url-or-resource spec handler)
+  (or (and (not handler) (embedded-jar-path-res spec))
+      (make-url spec handler)))
+(define (url-handler-of x)
+  (let ((h (jolt-checkcast "java.net.URLStreamHandler" x))) (and (not (jolt-nil? h)) h)))
+(define (url-of-spec context spec handler)
+  (let ((context (jolt-checkcast "java.net.URL" context))
+        (spec (jolt-checkcast "java.lang.String" spec))
+        (handler (url-handler-of handler)))
+    ;; the JDK's constructor makes any failure of its parser a MalformedURLException
+    (when (jolt-nil? spec)
+      (let ((why "Cannot invoke \"String.length()\" because \"spec\" is null"))
+        (jolt-throw (jolt-host-throwable "java.net.MalformedURLException" why
+                                         (jolt-host-throwable "java.lang.NullPointerException" why)))))
+    (url-or-resource
+      (url-canonical (if (jolt-nil? context) spec (url-resolve-spec context spec)) handler)
+      handler)))
+;; The pieces go in as they are, but for a host with a colon, which is bracketed as
+;; an IPv6 literal, and one no URL can have, which is refused unless the URL is for a
+;; handler of the caller's. A nil or empty host leaves no authority, and -1 no port.
+(define (url-of-parts protocol host port file handler)
+  (let* ((protocol (jolt-checkcast "java.lang.String" protocol))
+         (host (jolt-checkcast "java.lang.String" host))
+         (port (jolt-unbox-int port))
+         (file (jolt-checkcast "java.lang.String" file))
+         (handler (url-handler-of handler))
+         (absent (lambda (method name)
+                   (throw-jvm 'NullPointerException
+                              (string-append "Cannot invoke \"String." method "\" because \"" name "\" is null"))))
+         (proto (if (jolt-nil? protocol) (absent "equals(Object)" "protocol") (string-downcase protocol)))
+         (host (cond ((jolt-nil? host) #f)
+                     ((and (url-index-of host #\: 0) (not (char=? (string-ref host 0) #\[)))
+                      (string-append "[" host "]"))
+                     (else host))))
+    (when (and host (< port -1)) (url-malformed! "Invalid port number :" (number->string port)))
+    (when (jolt-nil? file) (absent "indexOf(int)" "file"))
+    (url-check-protocol! proto handler)
+    (when (and host (not handler)) (url-check-host! host))
+    (when (and (not handler) (string=? proto "jar") (>= (string-length file) 4)
+               (string-ci=? (substring file 0 4) "jar:"))
+      (url-malformed! "Nested JAR URLs are not supported"))
+    (let ((authority (cond ((not host) "")
+                           ((= port -1) host)
+                           (else (string-append host ":" (number->string port))))))
+      (url-or-resource (string-append proto ":" (if (string=? authority "") "" "//") authority file)
+                       handler))))
+;; The JDK's check of a host it is handed (IPAddressUtil.checkHost): a bracketed one
+;; is an IPv6 address, any other has no control character, no character that ends a
+;; host or has to be escaped, and none that normalizes to one of those.
+(define (url-check-host! host)
+  (let ((n (string-length host)))
+    (if (and (> n 0) (char=? (string-ref host 0) #\[) (char=? (string-ref host (- n 1)) #\]))
+        (unless (guard (e (#t #f)) (uri-parse (string-append "x://" host) #t) #t)
+          (url-malformed! "Unrecognized IPv6 address format"))
+        (string-for-each
+          (lambda (c)
+            (let ((i (char->integer c)))
+              (when (or (< i 32) (= i 127) (memv c url-host-refused))
+                (url-malformed! "Illegal character found in host: "
+                                (cond ((= i 10) "LF")
+                                      ((= i 13) "CR")
+                                      ((or (< i 32) (= i 127))
+                                       (string-append "control char (code=" (number->string i) ")"))
+                                      (else (string #\' c #\')))))))
+          host))))
+(define url-host-refused
+  (append (string->list " \"#/<>?@[\\]^`{|}")
+          (map integer->char '(8263 8264 8265 8448 8449 8453 8454 10868 65109 65110 65119
+                               65131 65283 65295 65306 65311 65312))))
 (register-class-ctor! "URL" jolt-make-url)
 (register-class-ctor! "java.net.URL" jolt-make-url)
 ;; (str url) is the spec, like the JVM — without this it renders the opaque
