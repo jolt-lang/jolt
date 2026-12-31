@@ -10,16 +10,6 @@
 
 (define (->long x) (exact (truncate x)))
 
-;; Guard for the conversions that need a number. The JVM renders a nil argument as
-;; "null" whatever the conversion, and rejects one it cannot take with
-;; IllegalFormatConversionException, whose message names the conversion and the
-;; argument's class ("d != java.lang.String"). Without this the argument reached a
-;; Chez numeric primitive and the raw condition escaped with no class, so no catch
-;; clause could select it. %c also takes a char.
-(define (fmt-numeric d a f)
-  (cond ((jolt-nil? a) "null")
-        ((or (number? a) (and (or (char? a) (jsurr? a)) (char-ci=? d #\c))) (f a))
-        (else (fmt-conversion-throw d a))))
 ;; %x / %X / %o are UNSIGNED conversions on the JVM: a negative argument prints the
 ;; two's complement of its integer type, not a signed magnitude ("%x" -1 was "-1"
 ;; here, which is wrong under any width). The WIDTH is the argument's Java type —
@@ -432,7 +422,7 @@
     ;; Formatter prints a Float as the double it widens to
     ((jfloat? a) (fmt-real d (jfloat-fl a) flags width prec render))
     ((flonum? a)
-     (cond ((nan? a) (fmt-sign-pad #f (fmt-upper d "NaN") flags width #f))
+     (cond ((nan? a) (fmt-pad (fmt-upper d "NaN") flags width #f))     ; which has no sign
            ((infinite? a) (fmt-sign-pad (< a 0) (fmt-upper d "Infinity") flags width #f))
            (else (let-values (((ds ex) (num-digits (abs a))))
                    (fmt-sign-pad (or (< a 0) (eqv? a -0.0)) (render ds ex) flags width #t)))))
@@ -447,23 +437,27 @@
     ((jolt-nil? a) (fmt-null d flags width prec))
     ((jfloat? a) (fmt-hex-real d (jfloat-fl a) flags width prec))
     ((flonum? a)
-     (cond ((nan? a) (fmt-sign-pad #f (fmt-upper d "NaN") flags width #f))
+     (cond ((nan? a) (fmt-pad (fmt-upper d "NaN") flags width #f))
            ((infinite? a) (fmt-sign-pad (< a 0) (fmt-upper d "Infinity") flags width #f))
            (else (fmt-hex-float-pad (or (< a 0) (eqv? a -0.0))
                                     (fmt-upper d (fmt-hex-float a prec))
                                     flags width))))
     (else (fmt-conversion-throw d a))))
-;; %c of a number is Character.isValidCodePoint: past U+10FFFF is the JVM's
-;; IllegalFormatCodePointException — not the raw Chez condition integer->char
-;; would raise, which no catch clause could select. A lone surrogate is a valid
-;; code point there and renders as itself; a Chez string holds code points, not
-;; UTF-16 units, so it has no representation here and renders as U+FFFD.
-(define (fmt-code-point n)
-  (let ((cp (->long n)))
-    (cond ((or (< cp 0) (> cp #x10FFFF))
-           (throw-exc "java.util.IllegalFormatCodePointException" cp))
-          ((and (>= cp #xD800) (<= cp #xDFFF)) (integer->char #xFFFD))
-          (else (integer->char cp)))))
+;; %c takes a char, or a code point in an int: any integer one holds, since jolt has a
+;; single integer type, and no other number. A code point past U+10FFFF or below zero is
+;; the JVM's IllegalFormatCodePointException. A surrogate on its own is a valid one
+;; there and renders as itself; a Chez string holds code points, not UTF-16 units, so
+;; it has no representation here and renders as U+FFFD.
+(define (fmt-char d a)
+  (cond ((jolt-nil? a) "null")
+        ((char? a) (string a))
+        ((jsurr? a) jolt-replacement-string)
+        ((and (fmt-integer? a) (<= -2147483648 a 2147483647))
+         (cond ((not (<= 0 a #x10FFFF))
+                (throw-exc "java.util.IllegalFormatCodePointException" a))
+               ((<= #xD800 a #xDFFF) jolt-replacement-string)
+               (else (string (integer->char a)))))
+        (else (fmt-conversion-throw d a))))
 (define (fmt-directive d a flags width prec)
   ;; # on %s asks a Formattable argument for its alternate form; nothing is one
   (when (and (memv d '(#\s #\S)) (fmt-flag? flags #\#)) (fmt-flag-mismatch #\s #\#))
@@ -505,12 +499,7 @@
       ((#\B) (fmt-pad (string-upcase (fmt-truncate (if (jolt-truthy? a) "true" "false") prec)) flags width #f))
       ((#\h) (fmt-pad (fmt-truncate (fmt-hash a) prec) flags width #f))
       ((#\H) (fmt-pad (string-upcase (fmt-truncate (fmt-hash a) prec)) flags width #f))
-      ;; a surrogate unit ((char 0xD83D)) is a char too; on its own it is a
-      ;; lone unit, U+FFFD in finished text
-      ((#\c #\C) (fmt-pad (fmt-upper d (fmt-numeric d a (lambda (n) (cond ((char? n) (string n))
-                                                                       ((jsurr? n) jolt-replacement-string)
-                                                                       (else (string (fmt-code-point n)))))))
-                          flags width #f))
+      ((#\c #\C) (fmt-pad (fmt-upper d (fmt-char d a)) flags width #f))
       (else (fmt-unknown-conversion (string d))))))
 
 ;; --- the format string -----------------------------------------------------------

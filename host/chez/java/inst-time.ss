@@ -1451,7 +1451,8 @@
 ;; the honest answer until the library registers a projection. jolt-0la
 (define (fmt-dt-ms+zone a)               ; -> (values ms zone) | (values #f #f)
   (cond ((and (jhost? a) (string=? (jhost-tag a) "calendar")) (values (cal-ms a) (cal-zone a)))
-        ((number? a) (values (ms->exact a) (default-timezone)))
+        ((and (fmt-integer? a) (<= -9223372036854775808 a 9223372036854775807))
+         (values a (default-timezone)))
         ((jinst? a) (values (ms->exact (jinst-ms a)) (default-timezone)))
         ((and (jhost? a) (string=? (jhost-tag a) "sql-date"))
          (values (ms->exact (vector-ref (jhost-state a) 0)) (default-timezone)))
