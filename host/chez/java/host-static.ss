@@ -404,6 +404,7 @@
     ("in-stream" "read" 0 1 3)
     ("in-stream" "readNBytes" 1 3)
     ("in-stream" "skip" 1)
+    ("in-stream" "skipNBytes" 1)
     ("in-stream" "unread" 1 3)
     ("j-future" "cancel" 1)
     ("j-future" "get" 0 2)

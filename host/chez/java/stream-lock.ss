@@ -160,7 +160,7 @@
 
 ;; io-streams.ss has the questions about a port, host-static-classes.ss those about a
 ;; string and a pushback reader.
-(guard-stream-methods! "in-stream" '("transferTo") '()
+(guard-stream-methods! "in-stream" '("transferTo" "skipNBytes") '()
   (list (cons "close" #t) (cons "available" (lambda (self) (in-stream-available-late self))))
   (list (cons "read" (case-lambda ((self) (in-stream-holds-byte? self)) ((self . args) #f)))))
 ;; A close waits for a write in the stream, as the JDK's does: what a slow reader has not

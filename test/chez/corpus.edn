@@ -9312,6 +9312,70 @@
    (= (seq (byte-array (drop 16384 bs))) (seq (.readAllBytes big)))
    (try (.readNBytes big -1) (catch IllegalArgumentException e (.getMessage e)))])"
    :portability :jvm}
+  {:suite "host-interop / java.io.InputStream" :label "skipNBytes skips as many bytes as it is asked to, or raises"
+   :expected "'{:some 3 :all -1 :past [EOFException nil] :none 1 :negative 1 :filter 4 :sequence 2 :own 7 :too-far [IOException \"Unable to skip exactly\"]}"
+   :actual "(let [in (fn [] (java.io.ByteArrayInputStream. (byte-array [1 2 3 4])))
+      after (fn [^java.io.InputStream s n]
+              (try (.skipNBytes s n) (.read s)
+                   (catch java.io.IOException e [(symbol (.getSimpleName (class e))) (.getMessage e)])))]
+  {:some (after (in) 2)
+   :all (after (in) 4)
+   :past (after (in) 5)
+   :none (after (in) 0)
+   :negative (after (in) -3)
+   :filter (after (java.io.DataInputStream. (in)) 3)
+   :sequence (after (java.io.SequenceInputStream. (in) (in)) 5)
+   :own (after (proxy [java.io.InputStream] [] (read [] 7) (skip [n] (quot n 2))) 5)
+   :too-far (after (proxy [java.io.InputStream] [] (read [] 7) (skip [n] (inc n))) 5)})"
+   :portability :jvm}
+  {:suite "host-interop / java.io.InputStream" :label "a read into an array checks the array and the range, and no bytes at the end of a ByteArrayInputStream are -1"
+   :expected "'{:nil \"Cannot read the array length because \\\"b\\\" is null\" :range \"Range [1, 1 + 4) out of bounds for length 4\" :own-nil \"Cannot read the array length because \\\"b\\\" is null\" :own-range \"Range [1, 1 + 4) out of bounds for length 4\" :before 0 :end -1 :end-filter -1 :end-buffered 0 :transfer 0}"
+   :actual "(let [in (fn ^java.io.InputStream [n] (java.io.ByteArrayInputStream. (byte-array n)))
+      own (fn ^java.io.InputStream [] (proxy [java.io.InputStream] [] (read ([] 1) ([b off len] len))))
+      message (fn [f] (try (f) (catch Exception e (.getMessage e))))
+      none (fn [^java.io.InputStream s] (.read s (byte-array 0)))]
+  {:nil (message #(.readNBytes (in 3) nil 0 1))
+   :range (message #(.readNBytes (in 3) (byte-array 4) 1 4))
+   :own-nil (message #(.readNBytes (own) nil 0 1))
+   :own-range (message #(.readNBytes (own) (byte-array 4) 1 4))
+   :before (none (in 1))
+   :end (none (in 0))
+   :end-filter (none (java.io.DataInputStream. (in 0)))
+   :end-buffered (none (java.io.BufferedInputStream. (in 0)))
+   :transfer (.transferTo (in 0) nil)})"
+   :portability :jvm}
+  {:suite "host-interop / java.io.InputStream" :label "skip of a buffered file goes no further than its buffer, then the file's own; readNBytes of none asks nothing of a closed file"
+   :expected "'{:skips [8 99 -1] :marked [9 0 48] :from-mark [4 52 48] :closed [0 0]}"
+   :actual "(let [f (java.io.File/createTempFile \"skip\" \".txt\")
+      open (fn ^java.io.InputStream [] (java.io.BufferedInputStream. (java.io.FileInputStream. f)))]
+  (try
+    (spit f \"0123456789\")
+    {:skips (with-open [in (open)]
+              (.read in) (.read in)
+              [(.skip in 99) (.skip in 99) (.read in)])
+     :marked (with-open [in (open)]
+               (.mark in 100) (.read in)
+               [(.skip in 1000) (.skip in 1000) (do (.reset in) (.read in))])
+     :from-mark (with-open [in (open)]
+                  (.mark in 100)
+                  [(.skip in 4) (.read in) (do (.reset in) (.read in))])
+     :closed (mapv (fn [^java.io.InputStream in] (.close in) (alength (.readNBytes in 0)))
+                   [(java.io.FileInputStream. f)
+                    (java.nio.file.Files/newInputStream (.toPath f) (make-array java.nio.file.OpenOption 0))])}
+    (finally (.delete f))))"
+   :portability :jvm}
+  {:suite "host-interop / java.io.OutputStream" :label "a closed BufferedOutputStream checks the range of an array as an open one does"
+   :expected "'{:open \"arraycopy: last source index 6 out of bounds for byte[3]\" :closed \"arraycopy: last source index 6 out of bounds for byte[3]\" :reached []}"
+   :actual "(let [reached (atom [])
+      target (fn [] (proxy [java.io.OutputStream] []
+                      (write ([b] nil) ([b off len] (swap! reached conj [off len])))))
+      message (fn [f] (try (f) (catch Exception e (.getMessage e))))]
+  {:open (message #(.write (java.io.BufferedOutputStream. (target)) (byte-array 3) 1 5))
+   :closed (let [out (java.io.BufferedOutputStream. (target))]
+             (.close out)
+             (message #(.write out (byte-array 3) 1 5)))
+   :reached @reached})"
+   :portability :jvm}
   {:suite "interop / java.io streams" :label "a program's InputStream that answers 0 is not at its end: readAllBytes and its like read on, and a decoder refuses it"
    :expected "[[\"hello\\nworld\\n\" \"hello\\nworld\\n\" \"hello\\nworld\\n\" \"hello\\nworld\\n\" [12 \"hello\\nworld\\n\"] [12 \"hello\\nworld\\n\"] [5 5 2 0]] [[0 0 3 0 0 3] [0 0 3 0 0 3] [-1 -1 3 -1 -1 3] [-1 -1 104 101 108 -1]] [\"a\" \"hello\\nworld\\n\"] [:refused :refused :refused :refused :refused :refused]]"
    :actual "(let [text (.getBytes \"hello\\nworld\\n\")
@@ -10556,6 +10620,25 @@
   {:suite "java.util.zip / ZipFile" :label "getInputStream of an entry from another archive is nil, of nil is NullPointerException, and a closed ZipFile's streams are closed" :expected "[nil \"entry\" \"Stream closed\"]" :actual "(with-open [a (java.util.zip.ZipFile. \"test/chez/fixtures/zip/stored.zip\") b (java.util.zip.ZipFile. \"test/chez/fixtures/zip/mixed.zip\")] [(.getInputStream a (.getEntry b \"two.txt\")) (try (.getInputStream a nil) (catch NullPointerException e (.getMessage e))) (let [z (java.util.zip.ZipFile. \"test/chez/fixtures/zip/mixed.zip\") in (.getInputStream z (.getEntry z \"two.txt\"))] (.close z) (try (.read in) (catch java.io.IOException e (.getMessage e))))])" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "an archive with a launcher stub before it or padding after it opens as on the JDK: the central directory is found from the END record, not at the offset it states, and the stub's length is added to every local header" :expected "[[4 [\"a.txt\" \"b/\" \"b/random.bin\" \"empty.txt\"] \"stored\\n\" 3000] [4 \"first, stored\\n\" \"fourth, deflated\\n\" 700]]" :actual "(with-open [p (java.util.zip.ZipFile. \"test/chez/fixtures/zip/prefixed.zip\") q (java.util.zip.ZipFile. \"test/chez/fixtures/zip/padded.zip\")] [[(.size p) (mapv #(.getName %) (enumeration-seq (.entries p))) (slurp (.getInputStream p (.getEntry p \"a.txt\"))) (alength (.readAllBytes (.getInputStream p (.getEntry p \"b/random.bin\"))))] [(.size q) (slurp (.getInputStream q (.getEntry q \"one.txt\"))) (slurp (.getInputStream q (.getEntry q \"four.txt\"))) (.getCompressedSize (.getEntry q \"three.bin\"))]])" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "every entry stream of one ZipFile reads through its one file descriptor: 300 open at once add a handful of descriptors, not one each, and each still reads its entry" :expected "[true 300 \"entry 299\" 0]" :actual "(let [f (java.io.File/createTempFile \"jolt-zf\" \".zip\") fds (fn [] (count (.list (java.io.File. \"/dev/fd\"))))] (try (with-open [z (java.util.zip.ZipOutputStream. (java.io.FileOutputStream. f))] (dotimes [i 300] (.putNextEntry z (java.util.zip.ZipEntry. (str \"e\" i \".txt\"))) (.write z (.getBytes (str \"entry \" i) \"UTF-8\")) (.closeEntry z))) (let [before (fds)] (with-open [zf (java.util.zip.ZipFile. f)] (let [ins (mapv #(.getInputStream zf %) (enumeration-seq (.entries zf))) opened (- (fds) before) texts (mapv #(String. (.readAllBytes %) \"UTF-8\") ins)] [(< opened 8) (count texts) (nth texts 299) (.available (nth ins 0))]))) (finally (.delete f))))" :portability :jvm}
+  {:suite "host-interop / java.util.zip" :label "a ZipFile entry's stream has nothing available once it is closed"
+   :expected "[[1000 0] [2 0]]"
+   :actual "(let [f (java.io.File/createTempFile \"avail\" \".zip\")]
+  (try
+    (with-open [z (java.util.zip.ZipOutputStream. (java.io.FileOutputStream. f))]
+      (.putNextEntry z (java.util.zip.ZipEntry. \"deflated\"))
+      (.write z (byte-array 1000))
+      (.closeEntry z)
+      (.putNextEntry z (doto (java.util.zip.ZipEntry. \"stored\")
+                         (.setMethod java.util.zip.ZipEntry/STORED) (.setSize 2) (.setCrc 0x41D912FF)))
+      (.write z (byte-array 2))
+      (.closeEntry z))
+    (with-open [z (java.util.zip.ZipFile. f)]
+      (mapv (fn [n]
+              (let [in (.getInputStream z (.getEntry z ^String n))]
+                [(.available in) (do (.close in) (.available in))]))
+            [\"deflated\" \"stored\"]))
+    (finally (.delete f))))"
+   :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "available counts the uncompressed bytes not yet delivered, exactly, after a one-byte read, an array read and readAllBytes, on a stored and on a deflated entry" :expected "[10000 48 9999 100 9899 9899 0 10000 48 9999 100 9899 9899 0]" :actual "(let [f (java.io.File/createTempFile \"jolt-za\" \".zip\") data (.getBytes (apply str (repeat 1000 \"0123456789\")) \"UTF-8\") crc (fn [b] (let [c (java.util.zip.CRC32.)] (.update c b) (.getValue c)))] (try (with-open [z (java.util.zip.ZipOutputStream. (java.io.FileOutputStream. f))] (.putNextEntry z (doto (java.util.zip.ZipEntry. \"s\") (.setMethod java.util.zip.ZipEntry/STORED) (.setSize 10000) (.setCrc (crc data)))) (.write z data) (.putNextEntry z (java.util.zip.ZipEntry. \"d\")) (.write z data)) (with-open [zf (java.util.zip.ZipFile. f)] (let [s (.getInputStream zf (.getEntry zf \"s\")) d (.getInputStream zf (.getEntry zf \"d\")) buf (byte-array 100)] [(.available s) (.read s) (.available s) (.read s buf) (.available s) (alength (.readAllBytes s)) (.available s) (.available d) (.read d) (.available d) (.read d buf) (.available d) (alength (.readAllBytes d)) (.available d)])) (finally (.delete f))))" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "an archive comment the charset cannot decode refuses at getComment, not at open, and every entry still reads; an entry name or comment it cannot decode refuses the open with the JDK's CEN message; the archive's own charset reads all three" :expected "[[1 \"plain\" [\"java.lang.IllegalArgumentException\" \"malformed input off : 0, length : 2\"]] \"éA\" [\"java.util.zip.ZipException\" \"invalid CEN header (bad entry name or comment)\"] \"éA\" [\"java.util.zip.ZipException\" \"invalid CEN header (bad entry name or comment)\"] \"é.txt\"]" :actual "(let [latin (java.nio.charset.Charset/forName \"ISO-8859-1\") ex (fn [f] (try (f) (catch Exception e [(.getName (class e)) (.getMessage e)]))) mk (fn [suffix setup] (let [f (java.io.File/createTempFile (str \"jolt-zc\" suffix) \".zip\")] (with-open [z (java.util.zip.ZipOutputStream. (java.io.FileOutputStream. f) latin)] (setup z) (.putNextEntry z (java.util.zip.ZipEntry. \"plain.txt\")) (.write z (.getBytes \"plain\" \"UTF-8\"))) f)) archive (mk \"a\" (fn [z] (.setComment z \"\\u00e9A\"))) entry (mk \"e\" (fn [z] (.putNextEntry z (doto (java.util.zip.ZipEntry. \"c.txt\") (.setComment \"\\u00e9A\"))) (.write z (.getBytes \"c\" \"UTF-8\")))) named (mk \"n\" (fn [z] (.putNextEntry z (java.util.zip.ZipEntry. \"\\u00e9.txt\")) (.write z (.getBytes \"n\" \"UTF-8\"))))] (try [(with-open [zf (java.util.zip.ZipFile. archive)] [(.size zf) (slurp (.getInputStream zf (.getEntry zf \"plain.txt\"))) (ex #(.getComment zf))]) (with-open [zf (java.util.zip.ZipFile. archive latin)] (.getComment zf)) (ex #(with-open [zf (java.util.zip.ZipFile. entry)] (.size zf))) (with-open [zf (java.util.zip.ZipFile. entry latin)] (.getComment (.getEntry zf \"c.txt\"))) (ex #(with-open [zf (java.util.zip.ZipFile. named)] (.size zf))) (with-open [zf (java.util.zip.ZipFile. named latin)] (.getName (first (enumeration-seq (.entries zf)))))] (finally (.delete archive) (.delete entry) (.delete named))))" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "an archive that is there but cannot be read is FileNotFoundException (Permission denied), not the NoSuchFileException a missing one raises (a process that may read anything, root, answers :still-readable on both)" :expected "[\"java.io.FileNotFoundException\" true]" :actual "(let [f (java.io.File/createTempFile \"jolt-zr\" \".zip\") p (.toPath f) perms (fn [s] (java.nio.file.Files/setPosixFilePermissions p (java.nio.file.attribute.PosixFilePermissions/fromString s)))] (try (perms \"---------\") (if (.canRead f) :still-readable (try (.size (java.util.zip.ZipFile. f)) (catch Exception e [(.getName (class e)) (.endsWith (.getMessage e) \"(Permission denied)\")]))) (finally (perms \"rw-------\") (.delete f))))" :portability :jvm}
@@ -12394,6 +12477,16 @@
    (printed \"UTF-16BE\" #(do (.print % \"a\") (.append % \"b\")))
    (do (spit f \"\" :encoding \"UTF-16\") (.length f))
    (do (with-open [w (java.io.OutputStreamWriter. (java.io.FileOutputStream. f) \"UTF-16\")] (.write w \"\")) (.length f))])"
+   :portability :jvm}
+  {:suite "host-interop / java.io.PrintStream" :label "writeBytes writes the whole array, and an empty text reaches the target as nothing"
+   :expected "'{:bytes \"ab\" :nil \"Cannot read the array length because \\\"buf\\\" is null\" :writes [[0 1] [0 1]]}"
+   :actual "(let [out (java.io.ByteArrayOutputStream.)
+      writes (atom [])
+      ps (java.io.PrintStream. ^java.io.OutputStream
+           (proxy [java.io.OutputStream] [] (write ([b] nil) ([b off len] (swap! writes conj [off len])))))]
+  {:bytes (do (.writeBytes (java.io.PrintStream. out) (.getBytes \"ab\")) (str out))
+   :nil (try (.writeBytes (java.io.PrintStream. out) nil) (catch NullPointerException e (.getMessage e)))
+   :writes (do (.print ps \"\") (.print ps \"a\") (.append ps \"\") (.print ps \"b\") @writes)})"
    :portability :jvm}
   {:suite "interop / java.util.Date / constructors" :label "Date takes a long, and no double, ratio, decimal or integer past the long range" :expected "[5 \"No matching ctor found for class java.util.Date\" \"No matching ctor found for class java.util.Date\" \"No matching ctor found for class java.util.Date\" \"No matching ctor found for class java.util.Date\" \"No matching ctor found for class java.util.Date\" \"No matching ctor found for class java.util.Date\"]" :actual "(mapv (fn [x] (try (.getTime (java.util.Date. x)) (catch IllegalArgumentException e (.getMessage e)))) [5 5.5 5.0 (float 5) 5/2 5M 10000000000000000000000N])"}
   {:suite "interop / java.util.Date / constructors" :label "Timestamp and java.sql.Date have one constructor for the arity, so any number is cast to a long" :expected "[[5 5 5 -5 5 2 5 \"java.lang.IllegalArgumentException\" 0 \"java.lang.NullPointerException\" \"java.lang.ClassCastException\" \"java.lang.ClassCastException\"] [5 5 5 -5 5 2 5 \"java.lang.IllegalArgumentException\" 0 \"java.lang.NullPointerException\" \"java.lang.ClassCastException\" \"java.lang.ClassCastException\"]]" :actual "(let [e (fn [f x] (try (.getTime (f x)) (catch Throwable t (.getName (class t)))))] (mapv (fn [f] (mapv (fn [x] (e f x)) [5 5.5 5.9 -5.9 (float 5) 5/2 5M 10000000000000000000000N ##NaN nil \"x\" \\a])) [(fn [x] (java.sql.Timestamp. x)) (fn [x] (java.sql.Date. x))]))"}
