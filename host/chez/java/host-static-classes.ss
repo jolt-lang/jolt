@@ -488,12 +488,17 @@
               (loop (fx+ i 1)))))
         (when (pair? dead) (al-check! self e))
         (drop!))
-      (let* ((e (al-mc self)) (n (al-cnt self))
-             (dead (let loop ((i 0) (acc '()))
-                     (if (fx=? i n) acc
-                         (loop (fx+ i 1) (if (jolt-truthy? (jolt-fi-call pred "test" (al-ref self i))) (cons i acc) acc))))))
-        (al-check! self e)
-        (and (pair? dead) (begin (al-remove-all-at! self (reverse dead)) #t)))))
+      (al-remove-if-in! self pred 0 (al-cnt self))))
+;; ArrayList's own, over the indexes from FROM up to TO: every element there is asked
+;; about before any goes
+(define (al-remove-if-in! self pred from to)
+  (when (jolt-nil? pred) (throw-jvm 'NullPointerException jolt-nil))
+  (let* ((e (al-mc self))
+         (dead (let loop ((i from) (acc '()))
+                 (if (fx=? i to) acc
+                     (loop (fx+ i 1) (if (jolt-truthy? (jolt-fi-call pred "test" (al-ref self i))) (cons i acc) acc))))))
+    (al-check! self e)
+    (and (pair? dead) (begin (al-remove-all-at! self (reverse dead)) #t))))
 ;; Drop the elements at the indexes DEAD (ascending, one at least): one pass that
 ;; moves the survivors down, where removing them one at a time moves the tail for
 ;; each.
@@ -515,15 +520,18 @@
       (vector-set! v (fx+ h k) (vector-ref v (fx+ h k n))))
     (do ((k left (fx+ k 1))) ((fx=? k cnt)) (vector-set! v (fx+ h k) jolt-nil))
     (al-cnt! self left)))
-;; removeAll and retainAll: what C holds goes (DROP-HELD? #t) or stays (#f)
-(define (al-remove-held self c drop-held?)
+;; removeAll and retainAll over those indexes: what C holds goes (DROP-HELD? #t) or
+;; stays (#f)
+(define (al-remove-held self c drop-held?) (al-remove-held-in! self c drop-held? 0 (al-cnt self)))
+(define (al-remove-held-in! self c drop-held? from to)
   (jutil-need-coll c)
-  (let ((n (al-cnt self)))
-    (let loop ((i 0) (dead '()))
-      (cond ((fx<? i n)
-             (loop (fx+ i 1) (if (eq? (and (cd-has? c (al-ref self i)) #t) drop-held?) (cons i dead) dead)))
-            ((null? dead) #f)
-            (else (al-remove-all-at! self (reverse dead)) #t)))))
+  (let ((has? (cd-asker c)) (dead '()))
+    (define (drop!) (and (pair? dead) (begin (al-remove-all-at! self (reverse dead)) #t)))
+    ;; when C's contains throws, what it doomed before is gone
+    (guard (e (#t (drop!) (raise e)))
+      (do ((i from (fx+ i 1))) ((fx>=? i to))
+        (when (eq? (and (has? (al-ref self i)) #t) drop-held?) (set! dead (cons i dead)))))
+    (drop!)))
 ;; the first element equal to X, or the last one, and whether there was one
 (define (al-remove-occurrence self x last?)
   (let loop ((k (if last? (fx- (al-cnt self) 1) 0)))
@@ -1700,7 +1708,7 @@
       (apply jolt-fi-call f method args)))
 ;; jolt-fi-call (records-dispatch.ss) calls the java.util.function argument.
 (define hashmap-methods
-  (list (cons "put" hm-put!)
+  (jutil-fn-rows (list (cons "put" hm-put!)
         (cons "get" (lambda (self k) (hashtable-ref (hm-tbl self) k jolt-nil)))
         (cons "getOrDefault" (lambda (self k d) (hashtable-ref (hm-tbl self) k d)))
         ;; The java.util.Map default methods. A mapping to null counts as absent,
@@ -1792,7 +1800,7 @@
         ;; the JDK's HashMap$KeySet / $Values / $EntrySet are
         (cons "keySet" (lambda (self) (jutil-view self 0 (lambda () (make-jhost "jx-hm-keyset" (vector self))))))
         (cons "values" (lambda (self) (jutil-view self 1 (lambda () (make-jhost "jx-hm-values" (vector self))))))
-        (cons "entrySet" (lambda (self) (jutil-view self 2 (lambda () (make-jhost "jx-hm-entryset" (vector self))))))))
+        (cons "entrySet" (lambda (self) (jutil-view self 2 (lambda () (make-jhost "jx-hm-entryset" (vector self)))))))))
 (register-host-methods! "hashmap" hashmap-methods)
 (register-host-methods! "jx-weak-hashmap" hashmap-methods)
 (register-host-methods! "jx-identity-hashmap" hashmap-methods)
@@ -2251,6 +2259,7 @@
                   ;; meanwhile, when f sees the new one, as the JDK's replaceNode
                   ;; loop does; f runs with the monitor let go
                   (cons "replaceAll" (lambda (self f)
+                                       (jutil-need-arg f)
                                        (for-each (lambda (kv)
                                                    (let loop ((v (cdr kv)))
                                                      (let ((nv (jolt-fi-call f "apply" (car kv) v)))
@@ -2522,30 +2531,23 @@
 (register-class-statics! "java.util.LinkedHashSet"
   (list (cons "newHashSet" (host-static-ref "java.util.HashSet" "newHashSet"))))
 
+(define (hs-remove! self x)
+  (and (hashtable-contains? (hm-tbl self) x)
+       (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)))
 (register-host-methods! "hashset"
   (list (cons "add" hs-add!)
         ;; an absent element changes nothing, the modCount included
-        (cons "remove" (lambda (self x) (and (hashtable-contains? (hm-tbl self) x)
-                                             (begin (hashtable-delete! (hm-tbl self) x)
-                                                    (hm-drop-key! self x) #t))))
+        (cons "remove" hs-remove!)
         (cons "contains" (lambda (self x) (if (hashtable-contains? (hm-tbl self) x) #t #f)))
         (cons "addAll" (lambda (self c)
                          (fold-left (lambda (ch x) (or (hs-add! self x) ch)) #f (jutil-arg-elems c))))
         (cons "containsAll" (lambda (self c)
                               (for-all (lambda (x) (hashtable-contains? (hm-tbl self) x)) (jutil-arg-elems c))))
         (cons "removeAll" (lambda (self c)
-                            (fold-left (lambda (ch x)
-                                         (if (hashtable-contains? (hm-tbl self) x)
-                                             (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)
-                                             ch))
-                                       #f (jutil-arg-elems c))))
+                            (jutil-set-remove-all! (hashtable-size (hm-tbl self)) c
+                                                   (lambda (x) (hs-remove! self x)) (lambda () (hs->list self)))))
         (cons "retainAll" (lambda (self c)
-                            (let ((keep (jutil-arg-elems c)))
-                              (fold-left (lambda (ch x)
-                                           (if (exists (lambda (k) (objects-equals? k x)) keep)
-                                               ch
-                                               (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)))
-                                         #f (hs->list self)))))
+                            (jutil-retain-all! c (lambda (x) (hs-remove! self x)) (hs->list self))))
         (cons "clone" (lambda (self) (make-hs (jhost-tag self) (hs->list self))))
         ;; HashMap$KeyIterator: fail-fast over the set's modCount
         (cons "iterator" (lambda (self) (hs-iterator self)))

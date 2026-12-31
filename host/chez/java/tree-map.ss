@@ -540,7 +540,7 @@
   (make-tm-view "treemap-keyset" (v-root v) (v-lo v) (v-lo-incl v) (v-hi v) (v-hi-incl v) desc?
                 (if (pair? sub) (car sub) (v-sub? v))))
 (define treemap-methods
-  (list
+  (jutil-fn-rows (list
     (cons "size" (lambda (self) (v-size self)))
     (cons "isEmpty" (lambda (self) (v-empty? self)))
     (cons "get" (lambda (self k) (v-get self k)))
@@ -651,7 +651,7 @@
     (cons "putFirst" (lambda (self k val) (throw-jvm 'UnsupportedOperationException jolt-nil)))
     (cons "putLast" (lambda (self k val) (throw-jvm 'UnsupportedOperationException jolt-nil)))
     (cons "comparator" (lambda (self) (v-comparator self)))
-    (cons "clone" (lambda (self) (tm-ctor self)))))
+    (cons "clone" (lambda (self) (tm-ctor self))))))
 ;; the compute family's function: a change it made to the map's structure is a
 ;; ConcurrentModificationException once it returns (TreeMap's
 ;; callMappingFunctionWithCheck)
@@ -771,17 +771,14 @@
 ;; what a head/tail/sub/descending set is: a TreeSet's is a TreeSet, a key
 ;; set's a key set — the tag the receiver already has.
 (define (ts-iterator v desc?) (tm-iterator v desc?))
-;; AbstractSet's removeAll removes each element C gives from a larger receiver, by
-;; the tree's order, and else asks C of each of the receiver's, by C's own. A
-;; ConcurrentSkipListSet's always does the first.
+;; AbstractSet's removeAll; a ConcurrentSkipListSet's removes each element C gives
+;; however many there are.
 (define (ts-remove-all! self c)
-  (let ((xs (jutil-arg-elems c)))
-    (define (drop gone? x) (or (v-remove-present! self x) gone?))
-    (if (or (fx>? (v-size self) (length xs))
-            (and (string=? (jhost-tag self) "treeset")
-                 (tmr-concurrent? (vector-ref (jhost-state self) 0))))
-        (fold-left drop #f xs)
-        (fold-left (lambda (gone? x) (if (cd-has? c x) (drop gone? x) gone?)) #f (v-keys self)))))
+  (define (remove! x) (v-remove-present! self x))
+  (if (and (string=? (jhost-tag self) "treeset")
+           (tmr-concurrent? (vector-ref (jhost-state self) 0)))
+      (fold-left (lambda (gone? x) (or (remove! x) gone?)) #f (jutil-arg-elems c))
+      (jutil-set-remove-all! (v-size self) c remove! (lambda () (v-keys self)))))
 (define navigable-set-methods
   (list
     (cons "size" (lambda (self) (v-size self)))

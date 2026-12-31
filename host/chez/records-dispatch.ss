@@ -815,6 +815,7 @@
   (let ((empty? (jolt-nil? (jolt-seq obj))))
     (cond
       ((string=? method-name "removeIf")
+       (jutil-need-arg (car rest))
        (if (and (not empty?)
                 (let loop ((s (jolt-seq obj)))
                   (and (not (jolt-nil? s))
@@ -822,10 +823,13 @@
                            (loop (seq-step s))))))
            (throw-jvm 'UnsupportedOperationException jolt-nil)
            #f))
+      ((string=? method-name "replaceAll")
+       (jutil-need-arg (car rest))
+       (if empty? jolt-nil (throw-jvm 'UnsupportedOperationException jolt-nil)))
       ((not empty?) (throw-jvm 'UnsupportedOperationException jolt-nil))
       ((or (string=? method-name "removeFirst") (string=? method-name "removeLast"))
        (throw-jvm 'NoSuchElementException jolt-nil))
-      ((or (string=? method-name "replaceAll") (string=? method-name "sort")) jolt-nil)
+      ((string=? method-name "sort") jolt-nil)
       (else (throw-jvm 'UnsupportedOperationException jolt-nil)))))
 
 ;; x.equals(o) for a value with no equals of its own: the JVM's equals for a

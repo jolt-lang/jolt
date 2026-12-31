@@ -75,7 +75,9 @@
   (jutil-need-coll c)
   (if (and (rd-instance-of? "java.util.Set" self) (fx>? (cd-size self) (cd-size c)))
       (cd-each-changes? (lambda (x) (cd-call self "remove" x)) c)
-      (cd-iter-remove! self (lambda (x) (cd-has? c x)))))
+      (cd-iter-remove! self (cd-asker/ended c #t))))
+;; what retainAll removes
+(define (cd-lacks c) (let ((has? (cd-asker c))) (lambda (x) (not (has? x)))))
 ;; does CHANGE! of any element of C answer true: every one is asked
 (define (cd-each-changes? change! c)
   (let ((changed #f))
@@ -101,7 +103,7 @@
     (list "addAll" 1 (lambda (self c) (jutil-need-coll c) (cd-each-changes? (lambda (x) (cd-call self "add" x)) c)))
     (list "remove" 1 cd-remove)
     (list "removeAll" 1 cd-remove-all!)
-    (list "retainAll" 1 (lambda (self c) (jutil-need-coll c) (cd-iter-remove! self (lambda (x) (not (cd-has? c x))))))
+    (list "retainAll" 1 (lambda (self c) (jutil-need-coll c) (cd-iter-remove! self (cd-lacks c))))
     (list "removeIf" 1 (lambda (self p) (jutil-need-arg p) (cd-iter-remove! self (lambda (x) (cd-truthy? (jolt-fi-call p "test" x))))))
     (list "clear" 0 (lambda (self) (cd-iter-remove! self (lambda (x) #t)) jolt-nil))
     (list "toArray" 0 (lambda (self) (cd-to-array (cd-elems self) '())))
@@ -146,6 +148,7 @@
     (list "iterator" 0 (lambda (self) (make-cd-list-iterator self 0)))
     (list "subList" 2 (lambda (self from to) (make-cd-sublist self (jnum->exact from) (jnum->exact to))))
     (list "replaceAll" 1 (lambda (self f)
+                           (jutil-need-arg f)
                            (do ((i 0 (fx+ i 1))) ((fx=? i (cd-size self)) jolt-nil)
                              (cd-call self "set" (->num i) (jolt-fi-call f "apply" (cd-get self i))))))
     (list "sort" 1 (lambda (self cmp)
@@ -379,6 +382,18 @@
 (jch-register-supers! "java.util.AbstractList$SubList" '("java.util.AbstractList"))
 (jch-register-supers! "java.util.AbstractList$RandomAccessSubList" '("java.util.AbstractList$SubList" "java.util.RandomAccess"))
 (jch-register-supers! "java.util.ArrayList$SubList" '("java.util.AbstractList" "java.util.RandomAccess"))
+;; ArrayList's SubList filters its part of the list as the list does the whole of it;
+;; the other two remove through their iterator.
+(define (cds-filtering remove-in!)
+  (lambda (self x)
+    (cds-check! self)
+    (let* ((l (cds-parent self)) (n (al-cnt l)) (from (cds-off self)))
+      (and (remove-in! l x from (fx+ from (cds-n self)))
+           (begin (cds-moved! self (fx- (al-cnt l) n)) #t)))))
+(register-host-methods! "cd-arraylist-sublist"
+  (list (cons "removeIf" (cds-filtering al-remove-if-in!))
+        (cons "removeAll" (cds-filtering (lambda (l c from to) (al-remove-held-in! l c #t from to))))
+        (cons "retainAll" (cds-filtering (lambda (l c from to) (al-remove-held-in! l c #f from to))))))
 (define-jhost-tag-pred (cd-sublist? t)
   (and (member t '("cd-arraylist-sublist" "cd-ra-sublist" "cd-sublist")) #t))
 (register-seq-arm-last! cd-sublist? (lambda (x) (let ((xs (cds-elems x))) (if (null? xs) jolt-nil (list->cseq xs)))))
@@ -421,6 +436,7 @@
                               (begin (cd-call self "put" k v) #t)
                               #f))))
     (list "computeIfAbsent" 2 (lambda (self k f)
+                                (cd-non-nil! f)
                                 (let ((old (cd-call self "get" k)))
                                   (if (jolt-nil? old)
                                       (let ((nv (jolt-fi-call f "apply" k)))
@@ -428,6 +444,7 @@
                                         nv)
                                       old))))
     (list "computeIfPresent" 2 (lambda (self k f)
+                                 (cd-non-nil! f)
                                  (let ((old (cd-call self "get" k)))
                                    (if (jolt-nil? old)
                                        jolt-nil
@@ -435,6 +452,7 @@
                                          (if (jolt-nil? nv) (cd-call self "remove" k) (cd-call self "put" k nv))
                                          nv)))))
     (list "compute" 2 (lambda (self k f)
+                        (cd-non-nil! f)
                         (let* ((old (cd-call self "get" k)) (nv (jolt-fi-call f "apply" k old)))
                           (cond ((not (jolt-nil? nv)) (cd-call self "put" k nv) nv)
                                 ((cd-truthy? (cd-call self "containsKey" k)) (cd-call self "remove" k) jolt-nil)
@@ -460,6 +478,7 @@
                           ((cd-iterable-map? self) (no-method-throw "forEach" self 1))
                           (else (jolt-reflect-cast-fail f "java.util.function.BiConsumer")))))
     (list "replaceAll" 1 (lambda (self f)
+                           (cd-non-nil! f)
                            ;; a shim's put of a key it has; the entry's setValue
                            ;; elsewhere, since a Map someone wrote may refuse put.
                            ;; A clojure.lang.MapEntry's setValue refuses.

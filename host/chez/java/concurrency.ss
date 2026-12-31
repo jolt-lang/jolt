@@ -4708,6 +4708,10 @@
     (let ((hit (memp (lambda (a) (objects-equals? v a)) (abq-snapshot self))))
       ;; gone since the snapshot: another remover had it, so look again
       (and hit (or (abq-remove-eq! self (car hit)) (loop))))))
+;; removeIf, removeAll and retainAll: every element is asked about before any goes
+(define (abq-remove-if! self doomed?)
+  (let ((remove! (abq-remover)))
+    (fold-left (lambda (gone? x) (or (remove! self x) gone?)) #f (filter doomed? (abq-snapshot self)))))
 ;; drainTo: one at a time, each added outside the mutex. One the target refuses
 ;; goes back to the head, so it is not lost.
 (define (abq-drain! self c max)
@@ -4890,6 +4894,16 @@
                                          (abq-deq! st)
                                          (throw-jvm (quote NoSuchElementException) jolt-nil)))))
                          ((self v) (abq-remove-equal! self v))))
+        ;; AbstractQueue refuses to add a queue to itself
+        (cons "addAll" (lambda (self c)
+          (jutil-need-coll c)
+          (when (eq? c self) (throw-jvm (quote IllegalArgumentException) jolt-nil))
+          (cd-each-changes? (lambda (x) (cd-call self "add" x)) c)))
+        (cons "removeIf" (lambda (self p)
+          (bq-null-check p)
+          (abq-remove-if! self (lambda (x) (jolt-truthy? (jolt-fi-call p "test" x))))))
+        (cons "removeAll" (lambda (self c) (jutil-need-coll c) (abq-remove-if! self (cd-asker c))))
+        (cons "retainAll" (lambda (self c) (jutil-need-coll c) (abq-remove-if! self (cd-lacks c))))
         (cons "drainTo" (case-lambda
                           ((self c) (abq-drain! self c lbq-unbounded-capacity))
                           ((self c n) (abq-drain! self c (jnum->exact n)))))

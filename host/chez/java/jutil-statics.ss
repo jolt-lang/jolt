@@ -58,7 +58,7 @@
 ;; Set's own business, and may be by a comparator
 (define (jxa-disjoint a b)
   (define (set-like? c) (or (pset? c) (memq (jutil-coll-kind c) '(set entries))))
-  (define (none? walk ask) (not (exists (lambda (x) (cd-has? ask x)) (jx-seq-list walk))))
+  (define (none? walk ask) (not (exists (cd-asker ask) (jx-seq-list walk))))
   (jolt-checkcast "java.util.Collection" a)
   (jolt-checkcast "java.util.Collection" b)
   (jxa-non-nil! a "Collection.size()\" because \"c1")

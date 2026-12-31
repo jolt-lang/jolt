@@ -44,14 +44,66 @@
 (define (jutil-map-arg-elems m)
   (unless (pmap? m) (jutil-need-instance m "java.util.Map"))
   (seq->list (jolt-seq m)))
+;; A method that takes a function reads it first too, on an empty receiver as on any
+;; other. ROWS of a method table, with that check in front of each such method.
+(define (jutil-fn-rows rows)
+  (map (lambda (r)
+         (let ((name (car r)) (f (cdr r)))
+           (cons name
+                 (cond ((member name '("forEach" "replaceAll" "removeIf"))
+                        (lambda (self g) (jutil-need-arg g) (f self g)))
+                       ((member name '("computeIfAbsent" "computeIfPresent" "compute"))
+                        (lambda (self k g) (jutil-need-arg g) (f self k g)))
+                       ((string=? name "merge")
+                        (lambda (self k v g) (jutil-need-arg g) (f self k v g)))
+                       (else f)))))
+       rows))
 ;; Collection.contains on any argument collection, as the JDK calls it: through
-;; the argument's own contains, so a TreeSet's comparator or a HashSet's hash
-;; decides.
+;; the argument's own contains, so a TreeSet's comparator, a HashSet's hash or a
+;; program's class decides.
 (define (cd-has? c x)
-  (cond ((pset? c) (jolt-contains? c x))
-        ((or (jhost? c) (jrec? c) (jreify? c))
-         (jolt-truthy? (record-method-dispatch c "contains" (list->cseq (list x)))))
-        (else (and (exists (lambda (e) (objects-equals? x e)) (seq->list (jolt-seq c))) #t))))
+  (if (pset? c)
+      (jolt-contains? c x)
+      (jolt-truthy? (record-method-dispatch c "contains" (list->cseq (list x))))))
+;; The same question as a procedure of X, for removeAll and retainAll, which put it to C
+;; for one element after another. A list looks through its elements each time. While those
+;; are all plain values, on which every kind of equality here agrees, a table of them,
+;; made once, gives its answer.
+(define (cd-asker c) (cd-asker/ended c #f))
+;; ENDED? says that all of C has been read, so a lazy one can be again
+(define (cd-asker/ended c ended?)
+  (let ((t (cd-plain-table c ended?)))
+    (lambda (x) (if (and t (cd-plain? x)) (hashtable-contains? t x) (cd-has? c x)))))
+(define (cd-plain? x)
+  (or (fixnum? x) (string? x) (keyword-t? x) (symbol-t? x) (char? x) (boolean? x) (jolt-nil? x)))
+;; the java lists that look through elements of their own
+(define cd-list-tags '("arraylist" "linkedlist" "arrays-aslist" "jx-vector" "jx-stack" "jx-cow-list"))
+(define (cd-plain-table c ended?)
+  (and (cond ((jhost? c) (member (jhost-tag c) cd-list-tags))
+             ((or (jrec? c) (jreify? c)) #f)
+             (else (or (pvec? c) (cseqn? c) (and ended? (or (cseq? c) (jolt-lazyseq? c))))))
+       (> (jolt-count c) 8)
+       (let ((t (make-hashtable jolt-hash jolt=2)))
+         (let loop ((s (jolt-seq c)))
+           (cond ((jolt-nil? s) t)
+                 ((cd-plain? (seq-first s)) (hashtable-set! t (seq-first s) #t) (loop (seq-step s)))
+                 (else #f))))))
+;; AbstractCollection.retainAll for a collection that lists its elements (XS) and takes
+;; one out by REMOVE!: each that C does not contain goes.
+(define (jutil-retain-all! c remove! xs)
+  (jutil-need-coll c)
+  (let ((has? (cd-asker c)))
+    (jutil-remove-those! (lambda (x) (not (has? x))) remove! xs)))
+(define (jutil-remove-those! doomed? remove! xs)
+  (fold-left (lambda (changed x) (if (doomed? x) (begin (remove! x) #t) changed)) #f xs))
+;; AbstractSet.removeAll for one of SIZE elements, REMOVE! answering whether its argument
+;; was there. From a set larger than C goes each element C gives, by the set's own
+;; equality; otherwise C is asked about each of the set's, which ELEMS lists.
+(define (jutil-set-remove-all! size c remove! elems)
+  (jutil-need-coll c)
+  (if (> size (jnum->exact (record-method-dispatch c "size" jolt-nil)))
+      (fold-left (lambda (changed x) (or (remove! x) changed)) #f (jutil-arg-elems c))
+      (jutil-remove-those! (cd-asker/ended c #t) remove! (elems))))
 ;; What a call by name of a bulk method checks of its last argument before the
 ;; method runs, so one that refuses every change still refuses a map as an
 ;; argument first. A null one is the method's own to refuse.

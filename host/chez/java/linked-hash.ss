@@ -174,7 +174,7 @@
 (define (lhm-methods chain-of rev?)
   (define (c self) (chain-of self))
   (define (owner self) self)
-  (list
+  (jutil-fn-rows (list
     (cons "size" (lambda (self) (lh-size (c self))))
     (cons "isEmpty" (lambda (self) (fx=? 0 (lh-size (c self)))))
     (cons "get" (lambda (self k) (lh-get (c self) k jolt-nil)))
@@ -262,7 +262,7 @@
     (cons "entrySet" (lambda (self) (jutil-view self 2 (lambda () (lh-view "lhm-entryset" (c self) rev?)))))
     (cons "sequencedKeySet" (lambda (self) (lh-view "lhm-keyset" (c self) rev?)))
     (cons "sequencedValues" (lambda (self) (lh-view "lhm-values" (c self) rev?)))
-    (cons "sequencedEntrySet" (lambda (self) (lh-view "lhm-entryset" (c self) rev?)))))
+    (cons "sequencedEntrySet" (lambda (self) (lh-view "lhm-entryset" (c self) rev?))))))
 
 (register-host-methods! "linkedhashmap"
   (append (lhm-methods lhm-chain #f)
@@ -330,6 +330,7 @@
                                                 (lh-project tag) c 5))))
               ;; LinkedKeySet / LinkedValues / LinkedEntrySet walk the chain
               (cons "forEach" (lambda (self f)
+                                (jutil-need-arg f)
                                 (let ((p (lh-project tag)))
                                   (lh-walk (lhv-chain self) (lhv-rev? self) (lambda (n) (jolt-fi-call f "accept" (p n)))))))
               (cons "toArray" (case-lambda
@@ -384,6 +385,9 @@
   (let ((c (lhs-chain-of s)))
     (if (eq? first? (not (lhs-rev? s))) (lh-head c) (lh-tail c))))
 (define (lhs-no-such) (throw-jvm 'NoSuchElementException jolt-nil))
+(define (lhs-remove! self x)
+  (let ((n (lh-node (lhs-chain-of self) x)))
+    (and n (begin (lh-remove-node! (lhs-chain-of self) n) #t))))
 (define lhs-methods
   (list (cons "add" (lambda (self x) (lhs-add! (lhs-chain-of self) x)))
         (cons "addFirst" (lambda (self x) (lh-put-end! (lhs-chain-of self) #f x #t (not (lhs-rev? self))) jolt-nil))
@@ -396,25 +400,18 @@
         (cons "removeLast" (lambda (self) (let ((n (lhs-end self #f)))
                                             (unless n (lhs-no-such))
                                             (lh-remove-node! (lhs-chain-of self) n) (n-key n))))
-        (cons "remove" (lambda (self x) (let ((n (lh-node (lhs-chain-of self) x)))
-                                          (and n (begin (lh-remove-node! (lhs-chain-of self) n) #t)))))
+        (cons "remove" lhs-remove!)
         (cons "contains" (lambda (self x) (and (lh-node (lhs-chain-of self) x) #t)))
         (cons "containsAll" (lambda (self c) (for-all (lambda (x) (and (lh-node (lhs-chain-of self) x) #t))
                                                       (jutil-arg-elems c))))
         (cons "addAll" (lambda (self c) (fold-left (lambda (ch x) (or (lhs-add! (lhs-chain-of self) x) ch))
                                                    #f (jutil-arg-elems c))))
         (cons "removeAll" (lambda (self c)
-                            (fold-left (lambda (ch x)
-                                         (let ((n (lh-node (lhs-chain-of self) x)))
-                                           (if n (begin (lh-remove-node! (lhs-chain-of self) n) #t) ch)))
-                                       #f (jutil-arg-elems c))))
+                            (jutil-set-remove-all! (lh-size (lhs-chain-of self)) c (lambda (x) (lhs-remove! self x))
+                                                   (lambda () (map-flat n-key (lh-nodes (lhs-chain-of self) #f))))))
         (cons "retainAll" (lambda (self c)
-                            (let ((keep (jutil-arg-elems c)))
-                              (fold-left (lambda (ch n)
-                                           (if (exists (lambda (k) (jolt=2 k (n-key n))) keep)
-                                               ch
-                                               (begin (lh-remove-node! (lhs-chain-of self) n) #t)))
-                                         #f (lh-nodes (lhs-chain-of self) #f)))))
+                            (jutil-retain-all! c (lambda (x) (lhs-remove! self x))
+                                               (map-flat n-key (lh-nodes (lhs-chain-of self) #f)))))
         ;; Collection.removeIf's default, through the iterator
         (cons "removeIf" (lambda (self pred) (jutil-walk-remove-if (lhs-iterator self) pred)))
         (cons "size" (lambda (self) (lh-size (lhs-chain-of self))))
