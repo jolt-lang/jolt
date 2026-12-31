@@ -1497,8 +1497,9 @@
                                (append excl (map (lambda (p) (symbol-t-name (car p))) renames))
                                only)
     ;; the JVM's refer maps core's publics OVER what the ns referred before, so a
-    ;; name an earlier :require or use referred is core's now (with a WARNING);
-    ;; an interned var keeps its name (refer-replacement-ok?)
+    ;; name an earlier :require or use referred is core's now (with a WARNING), and
+    ;; so is one an ns-unmap took out; an interned var keeps its name
+    ;; (refer-replacement-ok?)
     (let ((core-public? (lambda (nm)
                           (let ((c (var-cell-lookup "clojure.core" nm)))
                             (and c (var-cell-defined? c) (not (var-private? c))))))
@@ -1510,7 +1511,8 @@
                                acc
                                (let ((v (vector-ref (cdr e) i)))
                                  (loop (fx+ i 1)
-                                       (if (and (pair? v) (not (string=? (car v) "clojure.core")))
+                                       (if (or (eq? v 'unmapped)
+                                               (and (pair? v) (not (string=? (car v) "clojure.core"))))
                                            (cons (vector-ref (car e) i) acc)
                                            acc)))))
                          '())
