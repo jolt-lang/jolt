@@ -1576,6 +1576,7 @@
     ((float-slow)    (set! jolt-float-slow    (extend jolt-float-slow)))
     ((cast-truncate-slow) (set! jolt-cast-truncate-slow (extend jolt-cast-truncate-slow)))
     ((integral-value-slow) (set! jolt-integral-value-slow (extend jolt-integral-value-slow)))
+    ((long-cast-slow) (set! jolt-long-cast-slow (extend jolt-long-cast-slow)))
     (else (error 'register-num-arm!
                  "unknown numeric extension point (an op is its jolt- var minus the prefix)"
                  op))))
