@@ -180,6 +180,7 @@
    "java.lang.Integer" #(int 5)
    "java.lang.Long" (constantly 5)
    "java.lang.Short" #(short 5)
+   "java.lang.String" (constantly "abc")
    "java.math.BigInteger" #(biginteger 100000000000000000000)
    "java.net.URI" #(java.net.URI. "http://example.invalid/x")
    "java.net.URL" #(java.net.URL. "http://example.invalid/x")
@@ -265,6 +266,8 @@
    [["describeConstable" 0] ["resolveConstantDesc" 1]]
    "java.lang.Short"
    [["describeConstable" 0]]
+   "java.lang.String"
+   [["describeConstable" 0] ["resolveConstantDesc" 1] ["splitWithDelimiters" 2]]
    "java.math.BigInteger"
    [["add" 1] ["and" 1] ["andNot" 1] ["bitCount" 0] ["byteValueExact" 0] ["clearBit" 1]
     ["divide" 1] ["divideAndRemainder" 1] ["flipBit" 1] ["gcd" 1] ["getLowestSetBit" 0]
@@ -362,7 +365,7 @@
     (testing "every class marked complete has a sample"
       (is (= (set (keys samples))
              (disj (set (map :name (filter #(= :complete (:instance-dispatch %)) (:classes inv))))
-                   "java.lang.String" "java.math.BigDecimal"))))
+                   "java.math.BigDecimal"))))
     (testing "every class with rows of its own has one"
       (is (= [] (into [] (remove (merge samples partial-samples base-samples)) listed-by-hand))))
     (testing "the probe tells a method from a missing one"

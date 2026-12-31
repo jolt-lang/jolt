@@ -3482,9 +3482,8 @@
 ;; UnsupportedEncodingException -- the same check Charset/forName makes, minus
 ;; the IllegalCharsetNameException split, which an OutputStreamWriter does not
 ;; draw.
-(define (io-encoding-known? name) (or (charset-lookup name) (iconv-known? name)))
 (define (io-check-encoding! name)
-  (unless (io-encoding-known? name)
+  (unless (charset-known? name)
     (unsupported-encoding-throw name)))
 ;; (slurp src :encoding "...") as the rest list decode-bytevector takes.
 (define (slurp-encoding opts) (list (io-encoding opts)))
@@ -3624,7 +3623,7 @@
                   ;; The JVM's spit opens the target and THEN builds the writer
                   ;; that refuses the charset, so a charset it does not know
                   ;; still truncates the file (or creates it) before raising.
-                  (unless (io-encoding-known? enc)
+                  (unless (charset-known? enc)
                     (close-port (open-path-guarded given p
                                   (lambda (rp)
                                     (open-file-output-port rp

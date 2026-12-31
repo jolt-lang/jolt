@@ -3675,7 +3675,7 @@
 ;; would have run.
 (define (url-charset cs)
   (let ((name (charset-arg-name cs)))
-    (if (or (charset-lookup name) (iconv-known? name)) cs (unsupported-encoding-throw name))))
+    (if (charset-known? name) cs (unsupported-encoding-throw name))))
 (define (url-encode s . rest)
   (let* ((str (jolt-str-piece s))
          (cs (url-charset (if (null? rest) "UTF-8" (car rest))))
@@ -3708,6 +3708,8 @@
         ((and (char<=? #\a c) (char<=? c #\f)) (- (char->integer c) 87))
          (else (throw-jvm 'IllegalArgumentException "URLDecoder: illegal hex escape"))))
 (define (url-decode s . rest)
+  (when (and (pair? rest) (equal? (car rest) ""))
+    (unsupported-encoding-throw "URLDecoder: empty string enc parameter"))
   (let* ((str (jolt-str-piece s))
          (cs (list (url-charset (if (null? rest) "UTF-8" (car rest)))))
          (n (string-length str))
@@ -6007,15 +6009,16 @@
 ;; UnsupportedCharsetException, malformed ones IllegalCharsetNameException (the
 ;; JVM's distinction: IllegalCharsetNameException for names that can't be a
 ;; charset name, UnsupportedCharsetException for well-formed but unknown).
+;; Charset.checkName: ASCII letters and digits, and after the first character - + : _ .
 (define (charset-legal-name? s)
-  (and (> (string-length s) 0)
-       (let loop ((i 0))
-         (cond ((= i (string-length s)) #t)
-               ((let ((c (string-ref s i)))
-                  (or (char-alphabetic? c) (char-numeric? c)
-                      (memv c '(#\- #\_ #\. #\:))))
-                (loop (+ i 1)))
-               (else #f)))))
+  (let ((n (string-length s)))
+    (and (fx>? n 0)
+         (let loop ((i 0))
+           (or (fx=? i n)
+               (and (let ((c (string-ref s i)))
+                      (or (char<=? #\a c #\z) (char<=? #\A c #\Z) (char<=? #\0 c #\9)
+                          (and (fx>? i 0) (memv c '(#\- #\+ #\: #\_ #\.)))))
+                    (loop (fx+ i 1))))))))
 ;; (canonical-name encode-max alias …). The alias lists are the JVM's own —
 ;; java.nio.charset.Charset/aliases, read off OpenJDK 21 — because that is what
 ;; libraries pass: clj-http-lite hands (Charset/forName body-encoding) whatever
@@ -6060,18 +6063,22 @@
 (define (charset-canonical-down s)
   (let ((hit (charset-lookup s)))
     (ascii-string-down (if hit (car hit) s))))
-(define (charset-for-name s)
+;; the name forName and isSupported are given, checked as both check it first
+(define (charset-checked-name s)
+  (when (jolt-nil? s) (throw-jvm 'IllegalArgumentException "Null charset name"))
   (let ((s (jolt-str-piece s)))
-    (if (not (charset-legal-name? s))
-        (throw-exc "java.nio.charset.IllegalCharsetNameException" s)
-        (let ((hit (charset-lookup s)))
-          (cond
-            (hit (make-jhost "charset" (vector (car hit) (cdr hit))))
-            ;; the table lists the charsets Chez encodes natively; the rest come
-            ;; from the system iconv, so forName must accept whatever encoding
-            ;; through it will accept or the two disagree about the same name.
-            ((iconv-known? s) (make-jhost "charset" (vector s #x10FFFF)))
-            (else (throw-exc "java.nio.charset.UnsupportedCharsetException" s)))))))
+    (unless (charset-legal-name? s)
+      (throw-exc "java.nio.charset.IllegalCharsetNameException" s))
+    s))
+;; The table lists the charsets Chez encodes natively; the rest come from the
+;; system iconv. Every caller that takes a charset by name takes what either has.
+(define (charset-known? name) (or (charset-lookup name) (iconv-known? name)))
+(define (charset-for-name s)
+  (let* ((s (charset-checked-name s)) (hit (charset-lookup s)))
+    (cond
+      (hit (make-jhost "charset" (vector (car hit) (cdr hit))))
+      ((iconv-known? s) (make-jhost "charset" (vector s #x10FFFF)))
+      (else (throw-exc "java.nio.charset.UnsupportedCharsetException" s)))))
 (define (charset-name c) (vector-ref (jhost-state c) 0))
 (define (charset-encode-max c) (vector-ref (jhost-state c) 1))
 ;; does jolt encode NAME itself, not through iconv?
@@ -6088,6 +6095,7 @@
 (define (charset-arg-name c)
   (cond ((string? c) c)
         ((and (jhost? c) (string=? (jhost-tag c) "charset")) (charset-name c))
+        ((jolt-nil? c) (throw-jvm 'NullPointerException jolt-nil))
         (else (jolt-str-piece c))))
 ;; Charset.availableCharsets: a SortedMap from each charset's canonical name to
 ;; the Charset, over the table above. muuntaja reads its keySet at load to know
@@ -6103,7 +6111,7 @@
   (list (cons "forName" charset-for-name)
         (cons "availableCharsets" charset-available)
         (cons "defaultCharset" (lambda () (make-jhost "charset" (vector "UTF-8" #x10FFFF))))
-        (cons "isSupported" (lambda (s) (if (charset-lookup (jolt-str-piece s)) #t #f)))))
+        (cons "isSupported" (lambda (s) (if (charset-known? (charset-checked-name s)) #t #f)))))
 (register-host-methods! "charset"
   (list (cons "name" (lambda (c) (charset-name c)))
         (cons "displayName" (lambda (c) (charset-name c)))
