@@ -252,11 +252,7 @@
             (jch-isa? tag "java.lang.CharSequence")
             record?
             (and (not record?) (tag-declares-coll-iface? rtag))
-            ;; slot 5: declares clojure.lang.Sequential. Derived here with the
-            ;; rest because it is asked on the EQUALITY path — every (= record x)
-            ;; consults it for both operands — and answering it from the protocol
-            ;; table meant a mutex and a key-vector allocation per comparison.
-            (and (not record?) (tag-declares-sequential? rtag))
+            #f                          ; slot 5: free
             ;; slot 6: a bare deftype's DECLARED ILookup, as (3-arity . 2-arity);
             ;; either half may be #f. The JVM gives a bare deftype no key lookup
             ;; of its own, so a declared valAt IS the lookup and answers for
@@ -299,7 +295,7 @@
                       (rtag-method rtag "equals" 2)
                       (and (or record? equiv (jch-isa? tag "clojure.lang.IPersistentCollection")) #t)
                       (and (not record?)
-                           (or (tag-declares-sequential? rtag) (jch-isa? tag "java.util.List")) #t)
+                           (or (jch-isa? tag "clojure.lang.Sequential") (jch-isa? tag "java.util.List")) #t)
                       (and (jch-isa? tag "java.util.Map")
                            (or (not (jch-isa? tag "clojure.lang.IPersistentMap"))
                                (jch-isa? tag "clojure.lang.MapEquivalence"))
@@ -545,23 +541,6 @@
                  (else (loop (cdr ps))))))))
 (define (jrec-declares-coll-iface? x)
   (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 4)))
-;; Does this deftype DECLARE clojure.lang.Sequential? On the JVM that marker is
-;; what makes a value participate in sequential value equality — the collection
-;; side's .equiv tests `instanceof Sequential` and then compares element-wise —
-;; so it governs (= some-vector an-eduction) in both directions. Records are
-;; excluded: a defrecord is a map, not a sequential.
-;;
-;; Keyed by TAG, like tag-declares-coll-iface? beside it, so jrdesc-derive-ifc
-;; answers it once per type per epoch (slot 5, read by jrec-equiv=?) instead of
-;; once per comparison.
-(define (tag-declares-sequential? tag)
-  (let ((ti (hashtable-ref type-registry tag #f)))
-    (and ti
-         (let loop ((ps (vector->list (jolt-with-mutex rec-tbl-mu (hashtable-keys ti)))))
-           (cond ((null? ps) #f)
-                 ((string=? (jch-last-segment (car ps)) "Sequential") #t)
-                 (else (loop (cdr ps))))))))
-
 ;; iface-method: the single deftype/reify interface-method lookup. Returns the
 ;; impl fn for METHOD declared by V (a deftype/record OR a reify), or #f. NARGS
 ;; (including `this`) selects the matching arity for a deftype; #f means any
@@ -627,8 +606,11 @@
 (register-contains-arm! (lambda (coll) (jrec-cl coll "containsKey"))
   (lambda (coll k) (if (jolt-truthy? (jolt-invoke (jrec-cl coll "containsKey") coll k)) #t #f)))
 ;; a deftype implementing clojure.lang.IPersistentSet/Set.contains (a set-like type
-;; has membership, not keys) — (contains? an-ordered-set k) routes to it.
-(register-contains-arm! (lambda (coll) (and (jrec? coll) (jrec-cl coll "contains")))
+;; has membership, not keys) — (contains? an-ordered-set k) routes to it. RT.contains
+;; asks for an Associative first: a vector type has both, and its contains is
+;; java.util.Collection's, which looks for a value.
+(register-contains-arm! (lambda (coll) (and (jrec? coll) (jrec-cl coll "contains")
+                                            (not (jrec-cl coll "containsKey"))))
   (lambda (coll k) (if (jolt-truthy? (jolt-invoke (jrec-cl coll "contains") coll k)) #t #f)))
 ;; a defrecord (no containsKey/contains of its own) checks its fields; guarded so
 ;; the containsKey- and contains-method arms above (registered first, checked
@@ -644,6 +626,20 @@
                                             (not (jrec-cl coll "contains"))))
   (lambda (coll k) (jrec-has? coll k)))
 (register-contains-arm! jolt-transient? t-contains?)
+;; APersistentVector.compareTo: a vector of N elements, which ITH reads, against any
+;; IPersistentVector, by the counts and then the elements. compare's own vector clause
+;; is for two of jolt's; here O is a deftype or reify that declares the interface.
+(define (vector-compare-to n ith o)
+  (let ((m (jnum->exact (jolt-count o))))
+    (cond ((< n m) -1)
+          ((> n m) 1)
+          (else (let loop ((i 0))
+                  (if (fx=? i n)
+                      0
+                      (let ((c (jolt-compare (ith i) (jolt-nth o i))))
+                        (if (eqv? c 0) (loop (fx+ i 1)) c))))))))
+(define (pvec-compare-to v o)
+  (vector-compare-to (pvec-cnt v) (lambda (i) (pvec-nth-in-range v i)) o))
 ;; empty?: a transient is empty when its count is 0 (transients gained empty?/
 ;; bounded-count support in Clojure 1.12). Without this arm empty? fell through to
 ;; (jolt-seq coll), which throws on a transient.

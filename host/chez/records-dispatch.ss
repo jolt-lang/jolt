@@ -731,6 +731,26 @@
                  (else (jolt-compare-to-fail o "java.lang.Character")))))
         (else (dispatch-miss obj method-name rest))))
 
+;; java.lang.Boolean interop
+(define (rd-boolean-method obj method-name rest)
+  (cond ((and (string=? method-name "booleanValue") (null? rest)) obj)
+        ((string=? method-name "toString") (jolt-str-one obj))
+        ((string=? method-name "hashCode") (jolt-hash obj))
+        ((string=? method-name "equals") (and (pair? rest) (eq? obj (car rest))))
+        ((and (string=? method-name "compareTo") (pair? rest) (null? (cdr rest)))
+         (if (boolean? (car rest))
+             (jolt-compare obj (car rest))
+             (jolt-compare-to-fail (car rest) "java.lang.Boolean")))
+        (else (dispatch-miss obj method-name rest))))
+;; APersistentVector.compareTo(Object) casts its argument inside the method.
+(define (rd-vector-compare-to v o)
+  (cond ((pvec? o) (jolt-compare v o))
+        ((user-vector? o) (pvec-compare-to v o))
+        ((jolt-nil? o)
+         (throw-jvm 'NullPointerException
+                    (jolt-null-invoke "clojure.lang.IPersistentVector.count()" "v")))
+        (else (jolt-cast-throw o "clojure.lang.IPersistentVector"))))
+
 ;; A java.util collection mutator on an immutable collection (see the arm in
 ;; record-method-dispatch-base).
 (define (rd-coll-mutator-call obj method-name rest)
@@ -956,6 +976,8 @@
       ;; java.lang.Character interop: (.toString \+) -> "+", etc.
       ((char? obj)
        (rd-char-method obj method-name rest))
+      ((boolean? obj)
+       (rd-boolean-method obj method-name rest))
       ;; java.util.SequencedCollection (JDK 21) over jolt's own persistent
       ;; collections — a vector / list / seq is a java.util.List, which is one.
       ;; A SET is not, sorted or otherwise (see rd-persistent-list? above), so these
@@ -1462,6 +1484,8 @@
     ((and (string=? name "listIterator") rd-list-iterator-hook (fx<=? (length args) 1))
      (and (dot-coll-builtin! obj name args dck-list)
           (list (rd-list-iterator-hook obj (dot-coll-kind-fast obj) args))))
+    ((and (string=? name "compareTo") (fx=? 1 (length args)))
+     (and (dot-coll-builtin! obj name args '(vec)) (list (rd-vector-compare-to obj (car args)))))
     (else #f)))
 ;; index of the first (or, last?, the last) element Util.equiv to x in coll's
 ;; seq order, or #f: identity first, then =, as APersistentVector.indexOf and
@@ -1884,6 +1908,13 @@
   (or (reify-declares-eq? a)
       (and (reify-declares-eq? b)
            (or (jrec? a) (and (reify-method-ref b "equiv") (not (eq-ipc? a)))))))
+
+;; compare of a vector and a deftype or reify that declares IPersistentVector
+;; (records-coll.ss pvec-compare-to).
+(define (user-vector? x)
+  (or (and (jrec? x) (jrec-type-isa? x "clojure.lang.IPersistentVector"))
+      (and (jreify? x) (reify-isa? x "clojure.lang.IPersistentVector"))))
+(register-compare-arm! (lambda (a b) (and (pvec? a) (user-vector? b))) pvec-compare-to)
 
 ;; (get reify k) / (:k reify) routes to a reify's ILookup valAt — clojure.spec.alpha
 ;; reifies fspec/regex specs as clojure.lang.ILookup and reads (:args spec) off them.

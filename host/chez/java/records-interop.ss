@@ -609,6 +609,7 @@
         ((string=? to "java.lang.Float") "Cannot read field \"value\" because \"anotherFloat\" is null")
         ((string=? to "java.lang.String") "Cannot read field \"value\" because \"anotherString\" is null")
         ((string=? to "java.lang.Character") "Cannot read field \"value\" because \"anotherCharacter\" is null")
+        ((string=? to "java.lang.Boolean") "Cannot read field \"value\" because \"b\" is null")
         ((string=? to "java.util.UUID") "Cannot read field \"mostSigBits\" because \"val\" is null")
         ((string=? to "java.io.File") "Cannot invoke \"java.io.File.getPath()\" because \"f2\" is null")
         ((string=? to "java.net.URI") "Cannot read field \"scheme\" because \"that\" is null")
