@@ -32,9 +32,9 @@
 
 (defn floor-div [a b]
   (let [q (quot a b) r (rem a b)]
-    (if (and (not (zero? r)) (neg? (* a b))) (dec q) q)))
+    (if (or (zero? r) (= (neg? r) (neg? b))) q (dec q))))
 
-(defn floor-mod [a b] (- a (* (floor-div a b) b)))
+(defn floor-mod [a b] (mod a b))
 
 ;; java.time coerces its numeric args toward zero (truncating); a value already
 ;; an exact integer is left as-is so large counts keep arbitrary precision.

@@ -383,6 +383,13 @@
 ;;                      bytes: a set, a map and an array give it no cell that
 ;;                      their reduce does not make.
 ;;
+;;   instant-now        Instant/now with no argument reads the clock and makes the
+;;   local-now          Instant; a local class's `now` adds the default zone's
+;;                      offset, from the one TimeZone the date layer keeps. Asking
+;;                      whether no argument is a program's own Clock looks the
+;;                      class up by name, and a TimeZone made for the call looks
+;;                      its offset up again: 2 and 3 times the cost.
+;;
 (ns fastpath-ratio-test
   (:require [clojure.core.protocols :as p]
             [clojure.data.json :as json]
@@ -1431,6 +1438,17 @@
       (check! "some-alloc" (every? true? (map #(<= %1 (+ %2 8)) by-some by-red))
               (format "bytes an element over a set, a map, a sorted set, an object and a long array: some %s, reduce %s (want no more)"
                       by-some by-red))))
+
+  (judge! "instant-now"
+          #(dotimes [_ 40000] (java.time.Instant/ofEpochMilli (System/currentTimeMillis)))
+          #(dotimes [_ 40000] (java.time.Instant/now))
+          ;; reads 1.66, and 4.0 with the class lookup
+          2.3)
+  (judge! "local-now"
+          #(dotimes [_ 40000] (java.time.Instant/ofEpochMilli (System/currentTimeMillis)))
+          #(dotimes [_ 40000] (java.time.LocalDateTime/now))
+          ;; reads 1.9, and 7.5 with both lookups
+          3.0)
 
   ;; These two last, since what they register stays for the rest of the process.
   ;; Once a program extends CollReduce to any class of the host's, a reduce asks
