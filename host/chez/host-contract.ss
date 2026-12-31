@@ -118,8 +118,7 @@
 ;; re-evaluates through the jolt-class-for interner, the same value the class
 ;; symbol itself compiles to.
 (define (hc-class-value? x) (jclass? x))
-;; a deftype's class token (deftype-ctor-tag) answers too
-(define (hc-class-value-name x) (if (jclass? x) (jclass-name x) (deftype-ctor-tag x)))
+(define (hc-class-value-name x) (jclass-name x))
 
 ;; A compile-time read of a dynamic var the host owns: its cell is found once,
 ;; on the first read, and each read after is the one compiled code does on a
@@ -455,6 +454,15 @@
 (define (hc-macro? ctx sym)
   (let ((c (hc-resolve-cell ctx sym)))
     (and (macro-var? c) (var-macro-version c) #t)))
+;; What Compiler.lookupVar says of a name in call position that its namespace maps to a
+;; class, or #f: it names no macro and no function. A var that holds a class under a
+;; name that is not the class's own is a var like any other.
+(define (hc-class-head-refusal ctx sym)
+  (let* ((cell (and (not (string? (symbol-t-ns sym))) (hc-resolve-cell ctx sym)))
+         (class (and cell (var-cell-root cell))))
+    (and class (jclass? class)
+         (string=? (symbol-t-name sym) (jch-import-name (jclass-name class)))
+         (string-append "Expecting var, but " (symbol-t-name sym) " is mapped to " (jclass-tostring class)))))
 ;; The expander a macro's uses take: the var's root, or during a build's walks the
 ;; version current at the form being walked (rt.ss jolt-macro-log).
 (define (hc-macro-root c)
@@ -1838,6 +1846,8 @@
   (def-var! "jolt.host" "ctx-for-ns" (lambda (ns) (make-analyze-ctx ns)))
   (def-var! "jolt.host" "late-bind?" hc-late-bind?)
   (def-var! "jolt.host" "form-macro?" hc-macro?)
+  (def-var! "jolt.host" "class-head-refusal"
+    (lambda (ctx sym) (or (hc-class-head-refusal ctx sym) jolt-nil)))
   (def-var! "jolt.host" "form-expand-1" hc-expand-1)
   (def-var! "jolt.host" "resolve-global" hc-resolve-global)
   (def-var! "jolt.host" "resolvable-names" hc-resolvable-names)

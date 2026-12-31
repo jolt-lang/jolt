@@ -116,6 +116,13 @@
 (ok "a restored enum constant is the live one"
     (equal? (ev (string-append "(let [[u o] (jolt.host/image-read \"" tmp "\")] (pr-str [(identical? u java.util.concurrent.TimeUnit/DAYS) (identical? o java.nio.file.StandardOpenOption/SYNC) (str u)]))"))
             "[true true \"DAYS\"]"))
+;; so does a class, the host's or a program's own type, and an instance is still of it
+(cleanup!)
+(ev "(defrecord ImgCls [a]) (deftype ImgClsT [a])")
+(ev (string-append "(jolt.host/image-write! \"" tmp "\" {:s String :r ImgCls :t [ImgClsT] :by {ImgCls 1 String 2} :i (->ImgCls 1)})"))
+(ok "a restored class is the live one"
+    (equal? (ev (string-append "(let [m (jolt.host/image-read \"" tmp "\")] (pr-str [(identical? String (:s m)) (identical? ImgCls (:r m)) (identical? ImgClsT (first (:t m))) (identical? ImgCls (class (:i m))) (map (:by m) [ImgCls String]) (.get (java.util.HashMap. (:by m)) ImgCls)]))"))
+            "[true true true true (1 2) 1]"))
 
 (define (str-has? s sub)
   (let ((n (string-length s)) (m (string-length sub)))

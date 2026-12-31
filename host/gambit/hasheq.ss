@@ -507,9 +507,7 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
 
 ;; A weak-eq side table hands each procedure (and each plain deftype instance —
 ;; records-coll.ss) a murmured id on first hash; see the Chez file for why it is
-;; a table and not an address hash. jolt-identity-hasheq-seed! pins a deftype
-;; token's hash to its Class's before anything asks (records.ss
-;; deftype-ctor-tag-set!, a shared file — which is why these are here).
+;; a table and not an address hash.
 (define proc-hasheq-tbl (make-weak-eq-hashtable))
 (define proc-hasheq-mu (make-mutex))
 (define proc-hasheq-counter 0)
@@ -528,10 +526,6 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
             (hashtable-set! proc-hasheq-tbl p h)
             h)))))
 (define (procedure-hasheq p) (jolt-identity-hasheq p))
-(define (jolt-identity-hasheq-seed! p h)
-  (jolt-with-mutex proc-hasheq-mu
-    (unless (hashtable-ref proc-hasheq-tbl p #f)
-      (hashtable-set! proc-hasheq-tbl p h))))
 
 ;; pvec hasheq cached in the record's field, computed by leaf runs with no seq
 ;; cells (collections.ss's jolt-coll-hash reads this). Plain arithmetic where
@@ -589,8 +583,7 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
     ((string? x) (string-hasheq x))
     ;; As on Chez: a char is in hash-fast-probes.
     ((char? x) (char->integer x))
-    ;; A procedure hashes by identity, ahead of the arm walk as on Chez: a
-    ;; deftype token's seeded hash (deftype-ctor-tag-set!) is read here.
+    ;; A procedure hashes by identity, ahead of the arm walk as on Chez.
     ((procedure? x) (procedure-hasheq x))
     (else
      (note-hashed! x)

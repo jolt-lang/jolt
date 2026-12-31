@@ -1101,8 +1101,18 @@
         ((jx-isa? self "java.util.List") ((spl-iter-of "java.util.Spliterators$IteratorSpliterator" spl-OSS) self))
         ((jx-isa? self "java.util.Set") ((spl-iter-of "java.util.Spliterators$IteratorSpliterator" (fxior spl-SIZED spl-SUBSIZED spl-DISTINCT)) self))
         (else ((spl-iter-of "java.util.Spliterators$IteratorSpliterator" (fxior spl-SIZED spl-SUBSIZED)) self))))
-(hashtable-set! cd-default-tbl "java.util.Collection"
-                (append (hashtable-ref cd-default-tbl "java.util.Collection" '()) (list (list "spliterator" 0 spl-default))))
+(define (cd-default-add! iface . entries)
+  (hashtable-set! cd-default-tbl iface (append (hashtable-ref cd-default-tbl iface '()) entries)))
+;; Collection.stream reads the collection when the pipeline runs
+(define (cd-stream self)
+  (make-stream 'ref (jolt-make-lazy-seq (lambda () (jolt-seq (stream-iterator-seq (cd-call self "iterator")))))))
+(cd-default-add! "java.util.Collection"
+  (list "spliterator" 0 spl-default) (list "stream" 0 cd-stream) (list "parallelStream" 0 cd-stream))
+;; Iterable's: over iterator(), of unknown size
+(cd-default-add! "java.lang.Iterable"
+  (list "spliterator" 0
+        (lambda (self)
+          (make-iter-spl "java.util.Spliterators$IteratorSpliterator" 0 (cd-call self "iterator") spl-long-max))))
 ;; a persistent collection: a vector's own (PersistentVector$3), a map's
 ;; Iterable default (no size, no characteristics), a set's and any seq's the
 ;; Collection one

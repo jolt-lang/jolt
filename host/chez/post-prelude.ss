@@ -152,20 +152,13 @@
           ;; a record/reify implementing clojure.lang.IPending answers via its
           ;; isRealized method (the JVM casts to IPending and calls it); the
           ;; result is boolean-cast like any interface-boolean return.
-          ((and (jrec? x) (find-method-any-protocol (jrec-rtag x) "isRealized"))
+          ((iface-method x "isRealized" 1)
            => (lambda (m) (if (jolt-truthy? (jolt-invoke m x)) #t #f)))
-          ((reify-method-ref x "isRealized")
-           => (lambda (m) (if (jolt-truthy? (jolt-invoke m x)) #t #f)))
-          ;; a seq cell answers by its forced flag: the rest of a realized lazy
-          ;; chain is a cseq under jolt's seq model, and (realized? (rest s)) after
-          ;; a next must be true like the JVM's realized LazySeq — never a throw
-          ;; whose message renders the (possibly infinite) seq.
-          ;; a PLAIN seq (list/cons/range — not a lazy-seq wrapper) is not an
-          ;; IPending on the JVM: realized? throws.
-          ;; ...and neither is a java.util.concurrent.Future that is not a clojure
-          ;; future (a FutureTask, a CompletableFuture): the overlay would read it
-          ;; through its own future? test and answer false.
-          ((or (cseq? x) (empty-list-t? x) (jolt-java-future? x))
+          ;; a PLAIN seq (list/cons/range - not a lazy-seq wrapper), a type or reify that
+          ;; is none, and a java.util.concurrent.Future that is not a clojure future (a
+          ;; FutureTask, a CompletableFuture) are no IPending: realized? throws. The
+          ;; overlay would read the last through its own future? test and answer false.
+          ((or (cseq? x) (empty-list-t? x) (jrec? x) (jreify? x) (jolt-java-future? x))
            (jolt-throw (jolt-host-throwable
                         "java.lang.ClassCastException"
                         (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
@@ -204,7 +197,7 @@
 (def-var! "clojure.core" "==" jolt-num-equiv)
 ;; chunked-seq? is true for a vector's seq (a real chunked-seq); the overlay's
 ;; always-false stub loaded over the host fn, so re-assert it.
-(def-var! "clojure.core" "chunked-seq?" na-chunked-seq?)
+(def-var! "clojure.core" "chunked-seq?" jolt-chunked-seq?)
 ;; refs: native record (jolt-ref) not a :jolt/type-tagged map. The overlay has
 ;; no Clojure-level ref?/ref-set/alter/commute/ensure/loaded-libs, but establish
 ;; the priority so a future overlay tier can't clobber the host fns. sync/io!
@@ -350,6 +343,7 @@
   (lambda (e)
     (cond ((jolt-ex-info-record? e) (jolt-ex-info-record-data e))
           ((exception-info-proxy? e) (record-method-dispatch e "getData" jolt-nil))
+          ((iface-method e "getData" 1) => (lambda (m) (jolt-invoke m e)))
           (else jolt-nil))))
 (def-var! "clojure.core" "ex-message"
   (lambda (e) (cond ((jolt-ex-info-record? e) (jolt-ex-info-record-message e))
@@ -387,8 +381,8 @@
       (cond ((or (jolt-transient? x) (jolt-ref? x)) #t)
             ;; IFn is asked of the type itself: no collection interface extends
             ;; it, so a record or a reified map is a map and not a function
-            ((jrec? x) (or (jrec-type-isa? x "clojure.lang.IFn") (jolt-truthy? (jolt-invoke (var-deref "jolt.host" "jrec-method?") x "invoke"))))
-            ((jreify? x) (or (reify-iface-pred? x "clojure.lang.IFn") (and (reify-method-ref x "invoke") #t)))
+            ((jrec? x) (or (jrec-type-isa? x "clojure.lang.IFn") (and (jrec-method x "invoke") #t)))
+            ((jreify? x) (reify-iface-pred? x "clojure.lang.IFn"))
             (else (jolt-invoke1 prev x))))))
 (for-each
   (lambda (nm)
@@ -443,13 +437,11 @@
 ;; seq: even the iterator arms defer to that method (iface-prefers-seq?).
 ;; A later seq arm still has the usual precedence.
 (register-seq-arm! jrec-seq-method self-seq-arm)
-;; count of a reify collection with no count of its own walks its seq, as
-;; RT.countFrom does for an IPersistentCollection that is not Counted. Last in
+;; count of a reify that is no Counted (records-coll.ss count-from). Last in
 ;; the arm walk, so no host collection's count passes through it first.
 (register-count-arm-last!
-  (lambda (c) (and (jreify? c) (not (reify-method-ref c "count"))
-                   (reify-iface-pred? c "clojure.lang.IPersistentCollection")))
-  (lambda (c) (jolt-count (if (self-iseq? c) (jrec-iseq->cseq c) (jolt-seq c)))))
+  (lambda (c) (and (jreify? c) (not (reify-core-method c "count")) (count-from c) #t))
+  (lambda (c) (jnum->exact (jolt-invoke (count-from c) c))))
 ;; coll? of a reify too: a reify seq is a collection (ISeq extends
 ;; IPersistentCollection), as seq? below says it is a seq
 (let ((prev (var-deref "clojure.core" "coll?")))

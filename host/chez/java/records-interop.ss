@@ -159,11 +159,11 @@
   (let ((tname (symbol-t-name type-sym)))
     (cond
       ((jrec? val)
-       (let ((tag (jrec-tag val)))
-         (or (jrec-declares-class? (jrec-rtag val) tname)
+       (let ((rtag (jrec-rtag val)))
+         (or (jrec-declares-class? rtag tname)
              ;; the class graph: a declared interface's own ancestry answers too
              ;; (IPersistentMap is an Associative is an IPersistentCollection).
-             (and (not (retired-own-class? tname val)) (jch-isa? tag tname)))))
+             (jch-isa? rtag tname))))
       ((jreify? val) (reify-isa? val tname))
       ((ex-info-map? val) (exception-isa? (ex-info-class val) tname))
       (else (case-string tname val)))))
@@ -324,7 +324,7 @@
 ;; (#t/#f, or 'pass); AFTER the rest of the chain and the taxonomy, consulted only
 ;; when neither BEFORE nor the library arm decided.
 (define (instance-kind-verdict ts val)
-  (let* ((epoch (instance-kind-epoch))
+  (let* ((epoch (let ((e (instance-kind-epoch))) (epoch-read-fence) e))
          (user instance-check-user-arm)
          (before (instance-arms-until instance-check-registry user ts val))
          (after (if (eq? before 'pass)
@@ -380,9 +380,7 @@
 ;; registering bumps instance-arms-epoch (host-static-classes.ss), retiring an
 ;; answer cached before it existed. Anything else takes the full path.
 (define (instance-type-arg t)
-  (let ((t (cond ((jclass? t) (jclass-name t))
-                 ((and (procedure? t) (deftype-ctor-tag t)))
-                 (else t))))
+  (let ((t (if (jclass? t) (jclass-name t) t)))
     (if (and (string? t)
              (or (fx= 0 (string-length t)) (not (char=? (string-ref t 0) #\[))))
         (jolt-symbol #f t)
@@ -412,7 +410,7 @@
   (let* ((same-t (and st (instance-site-same-t? t (vector-ref st 0))))
          (ts (if same-t (vector-ref st 1) (instance-type-arg t)))
          (tname (if same-t (vector-ref st 2) (and (symbol-t? ts) (symbol-t-name ts))))
-         (epoch (instance-kind-epoch))
+         (epoch (let ((e (instance-kind-epoch))) (epoch-read-fence) e))
          ;; a retired class's answer is a function of the token and the
          ;; receiver's descriptor alone, so it caches like any other
          (ans (cond ((and k (retired-class-arg? t)) (retired-class-instance? t val))
@@ -450,13 +448,7 @@
 
 ;; The plain walk, which the memo must always agree with (the dispatch-caches
 ;; unit rows compare the two).
-;; a deftype's name is asked about as the Class it stands for, whose arms know what a
-;; Class is, and not as the procedure it is
 (define (instance-check-walk ts val)
-  (if (and (procedure? val) (deftype-ctor-tag val))
-      (instance-check-walk1 ts (jolt-class-for (deftype-ctor-tag val)))
-      (instance-check-walk1 ts val)))
-(define (instance-check-walk1 ts val)
   (let loop ((rs instance-check-registry))
     (if (or (null? rs) (and (symbol-t? ts) (retired-own-class? (symbol-t-name ts) val)))
         (instance-check-base ts val)
@@ -464,10 +456,7 @@
           (if (eq? r 'pass) (loop (cdr rs)) r)))))
 
 (define (instance-check type-sym0 val)
-  ;; a Class value as the type arg (instance? (class x) y) -> use its name string.
-  ;; A deftype/defrecord type token is a procedure (protocols.ss make-type-token); use the tag
-  ;; ("ns.Name") it carries so (instance? Bar x) works when Bar is passed by value
-  ;; (schema's record*/class-schema hold the type as a value, not a literal symbol).
+  ;; a Class value as the type arg (instance? (class x) y) -> use its name string
   (let ((ts (instance-type-arg type-sym0)))
     (cond
       ;; a redefined type's OLD class (class-model.ss jolt-retired-class-token)
@@ -529,7 +518,6 @@
 ;; Class token, and a deftype/defrecord's type token.
 (define (jolt-class-arg t)
   (cond ((jclass? t) t)
-        ((and (procedure? t) (deftype-ctor-tag t)) t)
         ((jolt-nil? t)
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"java.lang.Class.isInstance(Object)\" because \"c\" is null"))
@@ -1167,6 +1155,7 @@
 (define (class-nullary-method? cls nm)
   (or (and (member nm object-nullary-methods) #t)
       (method-sig-registered? cls nm #f 0)
+      (and (hashtable-ref chez-record-type-tbl cls #f) (record-class-method nm 0) #t)
       (tag-abstract-method? cls nm 0)))
 ;; The field of a deftype or defrecord that (.f x) or (.-f x) reads, as its
 ;; chez-type-fields-tbl entry, or #f. A no-arg method the class has wins over the
@@ -1966,6 +1955,9 @@
     ("addSuppressed" 1) ("fillInStackTrace" 0) ("printStackTrace" 0 1)))
 
 (define (throwable-method obj name args)
+  (let ((row (assoc name throwable-method-arities)))
+    (and (or (not row) (memv (length args) (cdr row))) (throwable-method/args obj name args))))
+(define (throwable-method/args obj name args)
   (cond
     ((or (string=? name "getMessage") (string=? name "getLocalizedMessage"))
      (list (jolt-throwable-message obj)))

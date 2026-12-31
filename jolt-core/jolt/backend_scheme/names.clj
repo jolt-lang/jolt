@@ -176,7 +176,7 @@
                   "var-deref" "list->cseq" "cseq->list"
                   "jolt-rest-seq" "jolt-register-variadic!" "jolt-register-variadic-literal!"
                   "make-jrec" "jrec-field-at" "jrec-field-set!"
-                  "devirt-resolve" "devirt-resolve-fl"
+                  "devirt-resolve" "devirt-resolve-fl" "devirt-cell"
                   "register-clone*" "protocol-resolve"
                   "protocol-dispatch1" "protocol-dispatch2" "protocol-dispatch3"
                   "protocol-dispatch4" "protocol-dispatch5"

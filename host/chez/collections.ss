@@ -2632,10 +2632,10 @@
 (define jolt-host-list-get (lambda (d i) (jolt-nth d i)))
 ;; A proxy that leaves get to the List it extends is read through its delegate.
 (define (list-get coll i)
-  (cond ((iface-method coll "get" #f) => (lambda (m) (jolt-invoke m coll i)))
+  (cond ((iface-method coll "get" 2) => (lambda (m) (jolt-invoke m coll i)))
         ((reify-delegate coll)
          => (lambda (d)
-              (cond ((iface-method d "get" #f) => (lambda (m) (jolt-invoke m d i)))
+              (cond ((iface-method d "get" 2) => (lambda (m) (jolt-invoke m d i)))
                     (else (jolt-host-list-get d i)))))
         (else (abstract-method-throw coll "get"))))
 ;; RT.nthFrom casts a RandomAccess to List: a RandomAccess that does not also
@@ -2665,8 +2665,8 @@
               ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #f jolt-nil))
               ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i)))
               ;; RT.nth reads a CharSequence by charAt once Indexed has missed —
-              ;; jrec-charseq-method (records.ss) resolves at call time.
-              ((jrec-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
+              ;; own-charseq-method (records-coll.ss) resolves at call time.
+              ((own-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
               ((self-random-access? coll) (list-get (random-access-list! coll) i))
               ;; RT.nthFrom reads a Map.Entry: 0 is the key, 1 the value
               ((jolt-host-entry? coll)
@@ -2689,7 +2689,7 @@
              ((string? coll) (if (and (fx>=? i 0) (fx<? i (string-length coll))) (string-ref coll i) d))
              ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #t d))
              ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i d)))
-             ((jrec-charseq-method coll "charAt")
+             ((own-charseq-method coll "charAt")
               => (lambda (m) (let ((n (jolt-count coll)))
                                (if (and (fx>=? i 0) (fx<? i n)) (jolt-invoke m coll i) d))))
              ((self-random-access? coll)

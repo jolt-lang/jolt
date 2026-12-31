@@ -582,8 +582,8 @@
 ;; same record.
 (defn emit-record-ctor [s arg-nodes args]
   (let [tag (:type s)
-        ;; A ^double or ^long field is cast on the way in, exactly as the dispatched
-        ;; ctor does it (records.ss jrec-prim-coerce).
+        ;; A field with a primitive hint is cast on the way in, exactly as the
+        ;; dispatched ctor does it (records.ss jrec-prim-coerce).
         ;; This used to disqualify the whole inline path — which meant a
         ;; coordinate record, the shape the ^double machinery exists for, always
         ;; paid the slow ctor: jolt-invoke, var-deref, rest-list, ctor call,
@@ -609,13 +609,15 @@
         ;; question about the value. Named field-tag, not tag, because `tag`
         ;; in this scope is the record's TYPE tag, bound above.
         coerce-arg (fn [field-tag nd a]
-                     (case (ir/field-cast-kinds field-tag)
-                       :double (if (flonum-node? nd) a (str "(jolt-rec-dbl " a ")"))
-                       :long (if (long-node? nd)
-                               a
-                               (let [t (fresh-label "_rl$")]
-                                 (str "(let ((" t " " a ")) (if (fixnum? " t ") " t " (jolt->fx " t ")))")))
-                       a))
+                     (let [[kind cast-fn] (ir/field-casts field-tag)]
+                       (cond
+                         cast-fn (str "(" cast-fn " " a ")")
+                         (= :double kind) (if (flonum-node? nd) a (str "(jolt-rec-dbl " a ")"))
+                         (= :long kind) (if (long-node? nd)
+                                          a
+                                          (let [t (fresh-label "_rl$")]
+                                            (str "(let ((" t " " a ")) (if (fixnum? " t ") " t " (jolt->fx " t ")))")))
+                         :else a)))
         cached-desc (cached-tag-desc tag)]
     (ordered-call arg-nodes args (fn [as]
                   (let [n (count as)
@@ -644,23 +646,23 @@
                      ;; outside a whole-program build).
                      resolver-name (if (clone-site? (:devirt-type node) (:devirt-proto node) (:devirt-method node))
                                       "devirt-resolve-fl" "devirt-resolve")
-                     dv (str "(" resolver-name " " (chez-str-lit (:devirt-type node)) " "
+                     dv (str resolver-name " " (chez-str-lit (:devirt-type node)) " "
                              (chez-str-lit (:devirt-proto node)) " " (chez-str-lit (:devirt-method node))
-                             " " r ")")
+                             " " r)
                      cells *cache-cells*
                      ;; cache the resolved impl in a per-site cell when inside a
-                     ;; def; else resolve per call. The cell carries (epoch . fn):
-                     ;; each call compares its epoch against jolt-proto-epoch and
-                     ;; re-resolves on mismatch, so an extend-type after warmup
-                     ;; (a register-protocol-method epoch bump) invalidates this
-                     ;; site like every other dispatch path, mirroring the PIC.
+                     ;; def; else resolve per call. The cell carries (epoch . fn)
+                     ;; (protocols.ss devirt-cell): each call compares its epoch
+                     ;; against jolt-proto-epoch and re-resolves on mismatch, so an
+                     ;; extend-type after warmup invalidates this site like every
+                     ;; other dispatch path, mirroring the PIC.
                      resolver (if cells
                                  (let [c (fresh-label "_dvc$")]
                                    (swap! cells conj c)
                                    (str "(if (and (pair? " c ") (fx= (car " c ") jolt-proto-epoch))"
                                         " (cdr " c ")"
-                                        " (let ((_f " dv ")) (set! " c " (cons jolt-proto-epoch _f)) _f))"))
-                                 dv)]
+                                        " (begin (set! " c " (devirt-cell " dv ")) (cdr " c ")))"))
+                                 (str "(" dv ")"))]
                  (str "(let* ((" r " " (first as) ")) ("
                       resolver " " (str/join " " (cons r (rest as))) "))")))))
 

@@ -54,6 +54,7 @@
     ("host/chez/java/class-hierarchy.ss")              ; class-graph rows
     ("host/chez/java/jdk-interfaces.ss")               ; class-graph rows (generated)
     ("host/chez/java/iface-methods.ss")                ; read by protocols.ss (generated)
+    ("host/chez/java/ctor-arities.ss")                 ; argument counts
     ("host/chez/java/image-codecs.ss")                 ; codec kinds
     ("host/chez/ns.ss" "ProcessBuilder")               ; the default java.lang imports
     ("host/chez/spawn.ss" "java.lang.ProcessBuilder") ; loads process.ss (see ref-allow)

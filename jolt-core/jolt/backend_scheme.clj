@@ -32,7 +32,7 @@
                      target trace-callsite-reg unsafe-prefix var-cache? with-site marker-head]]
             [jolt.backend-scheme.hoist
              :refer [*const-pool* hoist-coll-literal
-                     emit-top-cells emit-with-cells hoist-const hoist-const-for
+                     emit-init-cells emit-top-cells emit-with-cells hoist-const hoist-const-for
                      hoist-const-per-site hoist-inline-guard hoist-load-time-site hoist-seed-root hoist-var-cell
                      site-const unique-keyword-key-literal? with-load-time-scope line-text
                      def-meta-line set-line-pairs trace-source-reg linked-def-source-reg]]
@@ -145,10 +145,9 @@
 (defn reset-clone-prepass! [unit]
   (reset! (:clone-impl-keys unit) #{}) (reset! (:clone-sites unit) nil)
   (types/reset-clone-double-ret! unit))
-(declare register-impl-invoke)
 (defn contagion-prepass! [unit nodes ns]
   (letfn [(walk [n]
-            (when-some [[type-name proto method fc] (register-impl-invoke n)]
+            (doseq [[type-name proto method fc] (impls/registered-impls n)]
               (let [ars (:arities fc)]
                 (when (= 1 (count ars))
                   (let [res (types/contagion-specialize-arity unit (first ars) type-name)]
@@ -1174,39 +1173,32 @@
      :else false)))
 
 
-;; A (register-inline-method type-name proto method fn) / register-method call whose
-;; fn arg is a single-arity impl literal. Returns [type-name proto method fn-node] or
-;; nil — the seed of a contagion-specialized clone.
-(defn- register-impl-invoke [node]
-  (impls/register-impl-invoke? node))
-
-;; Emit a contagion-specialized clone of an impl alongside its registration, when the
-;; impl body has a :num field beside a proven :double operand. Re-specializes on the
-;; emit (run-passes'd) IR — eligibility is deterministic, so it agrees with whatever
-;; populated clone-sites. Returns "(define <sym> <fn>) (register-clone* ..)" or nil.
+;; The contagion-specialized clones of the single-arity impls NODE registers, each
+;; as " (register-clone* ..)", or nil: of those whose body has a :num field beside a
+;; proven :double operand. Re-specializes on the emit (run-passes'd) IR — eligibility
+;; is deterministic, so it agrees with whatever populated clone-sites.
 ;; register-clone* reads the type's name as the registration does, so the clone and
 ;; impl land under the same tag the devirt site's :devirt-type names.
-(defn- emit-impl-clone [node]
+(defn- emit-impl-clones [node]
   (when-some [u @jolt.op-registry/current-unit-box]
-   (when-some [[type-name proto method fc] (register-impl-invoke node)]
-    (let [ars (:arities fc)]
-      (when (= 1 (count ars))
-        (let [res (types/contagion-specialize-arity u (first ars) type-name)]
-          (when (nth res 1)
-            (let [spar (nth res 0)
-                  sym (fresh-label "_jcf$")
-                  clone (emit (numeric/annotate {:op :fn :arities [spar]}))]
-              (str "(define " sym " " clone ") (register-clone* "
-                   (chez-str-lit type-name) " " (chez-str-lit proto) " "
-                   (chez-str-lit method) " " sym ")")))))))))
+    (not-empty
+      (str/join
+        (for [[type-name proto method fc] (impls/registered-impls node)
+              :let [ars (:arities fc)
+                    res (when (= 1 (count ars))
+                          (types/contagion-specialize-arity u (first ars) type-name))]
+              :when (and res (nth res 1))]
+          (str " (register-clone* " (chez-str-lit type-name) " " (chez-str-lit proto) " "
+               (chez-str-lit method) " "
+               (emit (numeric/annotate {:op :fn :arities [(nth res 0)]})) ")"))))))
 
-;; Wrap emit-invoke so an eligible impl registration also emits its contagion clone as
-;; a sibling. The non-eligible path is byte-identical to before (no clone emitted).
+;; Wrap emit-invoke so a registration also registers its impls' contagion clones,
+;; after the impls themselves: filing an impl drops the clone of the one it replaces.
 (defn- emit-invoke-maybe-clone [node]
   (let [base (emit-invoke node)]
     (with-site node
-      (if-some [c (emit-impl-clone node)]
-        (str "(begin " c " " base ")")
+      (if-some [cs (emit-impl-clones node)]
+        (let [r (fresh-label "_jcr$")] (str "(let ((" r " " base "))" cs " " r ")"))
         base))))
 
 ;; A def: the var, its init, and the linked or cached forms it takes.
@@ -1238,10 +1230,10 @@
                 (str "(declare-var! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) ")"))
               (jmeta-nonempty? (:meta node))
               (str "(def-var-with-meta! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                   (emit-with-cells #(emit (:init node))) " " (emit-def-meta node) ")")
+                   (emit-init-cells (:init node) #(emit (:init node))) " " (emit-def-meta node) ")")
               :else
               (str "(def-var-plain! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                   (emit-with-cells #(emit (:init node))) ")"))
+                   (emit-init-cells (:init node) #(emit (:init node))) ")"))
             ;; a def a guarded splice may copy (jolt.passes prepare-node)
             ;; stamps its var with the splice's token once the root is set
             ;; (rt.ss jolt-inline-mark!, which answers the var)
@@ -1466,7 +1458,7 @@
                     (with-site node
                      (if (and (not= :gambit (session/target)) *const-pool* (var-cache?))
                       (str "((host-new-site-ctor/i " (hoist-const-per-site "(host-new-site-make)") " "
-                           (chez-str-lit (:class node)) ")" tail ")")
+                           (chez-str-lit (:class node)) " " (count args) ")" tail ")")
                       (str "(host-new " (chez-str-lit (:class node)) tail ")"))))))))))
 
 ;; if: the test is non-tail; then/else inherit the if's tail position.

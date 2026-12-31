@@ -4460,12 +4460,7 @@
 ;; tag. The io fns dispatch on the source themselves, so each calls this only
 ;; where it would otherwise raise "Cannot open". The impl takes OPTS as a map.
 (define jio-factory-key "clojure.java.io/IOFactory")
-(define (jio-extension x method)
-  (or (and (jrec? x) (find-protocol-method (jrec-rtag x) jio-factory-key method))
-      (let loop ((tags (value-host-tags x)))
-        (cond ((null? tags) #f)
-              ((find-protocol-method (car tags) jio-factory-key method))
-              (else (loop (cdr tags)))))))
+(define (jio-extension x method) (find-tags-method (value-host-tags x) jio-factory-key method))
 (define (jio-extended x method opts otherwise)
   (let ((f (jio-extension x method)))
     (if f (f x (jolt-hash-map-build opts)) (otherwise))))

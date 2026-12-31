@@ -107,7 +107,8 @@
 ;; with no such protocol (jolt-cad). The JVM resolves each head when it compiles
 ;; the form, and this refuses what it would, with its messages:
 ;;
-;;   - a bare name that is no protocol, var or class: "Unable to resolve symbol".
+;;   - a bare name that is no protocol, var or class: "Unable to resolve symbol"
+;;     (a proxy's super, slot :proxy: "Can't resolve").
 ;;     A class is what the analyzer takes as one: an :import (jolt records any
 ;;     import, modelled or not), the default imports (all of which jolt
 ;;     models), and the short name of any class jolt registers or deftype it
@@ -129,12 +130,14 @@
 ;; there, and libraries name unmodelled JVM interfaces routinely; their methods
 ;; then answer by name, as they always have. *allow-unresolved-vars* lifts the
 ;; check, as it does for any other reference.
-(defn- check-unresolved-impl-head [sym fail]
+(defn- check-unresolved-impl-head [sym slot fail]
   (let [ns-part (namespace sym)]
     (if (nil? ns-part)
       (when-not (or (some #{\.} (name sym)) (jolt.host/host-class-name? (name sym)))
         (fail :analyze/unresolved-symbol
-              (str "Unable to resolve symbol: " (name sym) " in this context")
+              (if (= slot :proxy)
+                (str "Can't resolve: " sym)
+                (str "Unable to resolve symbol: " (name sym) " in this context"))
               {:jolt.error/suggestions []}))
       (let [target (or (get (ns-aliases *ns*) (symbol ns-part))
                        (find-ns (symbol ns-part)))]
@@ -165,6 +168,7 @@
       (and (= slot :extend) (not bound)) r
       :else (fail :analyze/invalid-impl-head
                   (cond (= slot :class) (str "Unable to resolve classname: " sym)
+                        (= slot :proxy) (str "Can't resolve: " sym)
                         bound (str @r " is not a protocol")
                         :else (str r " is not a protocol: it is unbound when this form expands"))
                   {:jolt.error/var (str r)}))))
@@ -183,7 +187,7 @@
                                               :jolt.error/ns (str *ns*)}
                                              extra))))]
        (cond
-         (nil? r) (check-unresolved-impl-head sym fail)
+         (nil? r) (check-unresolved-impl-head sym slot fail)
          (var? r) (check-var-impl-head sym r slot fail))))))
 
 ;; The head as protocol-key files it, once check-impl-head has let it through.
@@ -577,9 +581,12 @@
 
 ;; X, a method spec of a type body, or an error when it is not one.
 (defn- checked-method-spec [x]
-  (if (and (symbol? (first x)) (vector? (second x)))
-    x
-    (type-body-error (str "Expected a method (name [params*] body*) in the type body, got: " (pr-str x)))))
+  (cond
+    (not (and (symbol? (first x)) (vector? (second x))))
+    (type-body-error (str "Expected a method (name [params*] body*) in the type body, got: " (pr-str x)))
+    (empty? (second x))
+    (type-body-error (str "Must supply at least one argument for 'this' in: " (first x)))
+    :else x))
 
 ;; Group a type body's specs into [[head spec spec ...] ...] runs: a symbol starts
 ;; a new group and a method goes in the current one. The reference takes any other
@@ -660,6 +667,47 @@
                 :else m)))
           {} specs))
 
+;; Specs of the method NM for COUNTS, the argument counts its interfaces declare and
+;; the body leaves out, GIVEN being those it has: a call with one reaches a method of the
+;; class that is abstract. Several past the largest given share a rest parameter
+;; (IFn.invoke has them all).
+(defn- abstract-specs [nm given counts]
+  (let [top (apply max given)
+        spec (fn [n tail]
+               (let [this (gensym "this")]
+                 (list (symbol nm) (into (into [this] (map (fn [_] (gensym "p")) (range n))) tail)
+                       (list 'clojure.core/__abstract-method this nm))))
+        above (drop-while (fn [n] (< n top)) counts)]
+    (concat (map (fn [n] (spec n [])) (take-while (fn [n] (< n top)) counts))
+            (if (> (count above) 3)
+              [(spec (first above) ['& (gensym "more")])]
+              (map (fn [n] (spec n [])) above)))))
+
+;; A type's body as deftype, defrecord and reify define it, from its GROUPS
+;; (impl-groups), once the reference would take it (jolt.host/type-body-plan):
+;; [heads by-name], HEADS a [key [[name written] ...]] per group, the methods filed under
+;; its key, and BY-NAME the specs of each name written.
+(declare distinct keep) ; 40-lazy.clj
+(defn- type-body [class-file groups record?]
+  (if (empty? groups)
+    [[] {}]
+    (let [names (fn [specs] (distinct (map (fn [s] (name (first s))) specs)))
+          specs (mapcat rest groups)
+          by-name (merge-method-specs class-file specs)
+          counts (fn [nm] (map (fn [s] (dec (count (nth s 1)))) (get by-name nm)))
+          heads (mapv (fn [g] (into [(checked-protocol-key (first g))] (names (rest g)))) groups)
+          final (some (fn [h] (jolt.host/final-class-name (first h))) heads)
+          plan (jolt.host/type-body-plan heads (mapv (fn [nm] (into [nm] (counts nm))) (names specs)) record?)]
+      (when final (type-body-error (str "only interfaces are supported, had: " final)))
+      (when (nth plan 0) (type-body-error (nth plan 0)))
+      [(mapv (fn [h]
+               [(first h) (into (mapv (fn [nm] [nm nm]) (rest h))
+                                (keep (fn [[k nm written]] (when (= k (first h)) [nm written])) (nth plan 2)))])
+             heads)
+       (reduce (fn [m row]
+                 (let [nm (first row)] (assoc m nm (into (get m nm) (abstract-specs nm (counts nm) (rest row))))))
+               by-name (nth plan 1))])))
+
 ;; The class file a deftype in the current namespace is written to, as the JVM's
 ;; message names it: the namespace munged into a package path, the type's name as
 ;; written.
@@ -727,7 +775,6 @@
 ;; collide on the field binds, but _ is still a binding the body can read: on the
 ;; JVM it names the last _ param, as (fn [_ _] _) does. PARAMS is the method's
 ;; params as written, RENAMED the same vector after renaming.
-(declare keep)
 (defn- underscore-rebind [params renamed body]
   (let [g (last (keep (fn [[p r]] (when (= p (quote _)) r)) (map vector params renamed)))]
     (if g (list (list* 'clojure.core/let [(quote _) g] body)) body)))
@@ -900,20 +947,18 @@
 
 ;; inline impls register for dispatch but are NOT extenders of the
 ;; protocol (the JVM compiles them into the class) — register-inline-method,
-;; not extend-type. One registration per protocol group, then one per method
-;; name in it, each the merged fn by-name holds for that name.
-(declare distinct) ; 40-lazy.clj; a defmacro body may reach ahead, a defn may not
-(defn- inline-impl-registrations [tname by-name groups]
-  (mapcat (fn [g]
-            (let [proto (checked-protocol-key (first g))
-                  names (distinct (map (fn [spec] (name (first spec))) (rest g)))]
-              (cons `(register-inline-protocol! ~(name tname) ~proto)
-                    (map (fn [nm]
-                           `(register-inline-method ~(name tname) ~proto ~nm
+;; not extend-type. One registration per head, then one per method name filed under it,
+;; each the merged fn BY-NAME has for that name, its clauses made by CLAUSE from the specs.
+(defn- inline-impl-registrations [tname clause heads by-name]
+  (let [clauses (reduce-kv (fn [m nm specs] (assoc m nm (mapv clause specs))) {} by-name)]
+    (mapcat (fn [[key names]]
+              (cons `(register-inline-protocol! ~(name tname) ~key)
+                    (map (fn [[nm written]]
+                           `(register-inline-method ~(name tname) ~key ~nm
                                                     (fn ~@(map (fn [c] (type-method-clause (cons (vary-meta (first c) assoc :jolt/type-name (name tname)) (rest c))))
-                                                               (get by-name nm)))))
-                         names))))
-          groups))
+                                                               (get clauses written)))))
+                         names)))
+            heads)))
 
 ;; deftype is sugar over make-deftype-class (a ctx-capturing clojure.core fn that
 ;; bakes the ns-qualified type tag at def time) plus extend-type for any inline
@@ -936,8 +981,6 @@
         ;; field hints and mutability, spliced as vector literals too.
         field-tags (map deftype-field-tag fields)
         field-muts (map deftype-field-mutable? fields)
-        groups (impl-groups (drop-type-opts body))
-        field-methods (or (field-methods-opt body) (same-named-methods fields (mapcat rest groups) #{}))
         ;; merge clauses by method NAME across ALL protocols into one multi-arity
         ;; fn, so a name appearing in two interfaces with different arities
         ;; (data.priority-map's seq is in Seqable [this] AND Sorted [this asc])
@@ -945,10 +988,8 @@
         ;; (Within one protocol, distinct arities like Indexed's nth merge the same
         ;; way.) Each (protocol, name) registers the merged fn, so dispatch by name
         ;; and satisfies? by protocol both hold.
-        by-name (reduce-kv (fn [m nm specs]
-                             (assoc m nm (mapv (fn [spec] (deftype-method-clause tname fields spec))
-                                               specs)))
-                           {} (merge-method-specs (type-class-file tname) (mapcat rest groups)))
+        [heads by-name] (type-body (type-class-file tname) (impl-groups (drop-type-opts body)) false)
+        field-methods (or (field-methods-opt body) (same-named-methods fields (mapcat val by-name) #{}))
         ;; the compiler knows the type's fields from here, as the JVM's does once
         ;; it has compiled the deftype*: its methods are compiled before the code
         ;; that defines the type runs when the form is not at the top level
@@ -960,7 +1001,7 @@
        (def ~(factory-name arrow (factory-arglist fields)
                            (str "Positional factory function for class " (type-class-name tname) "."))
          (deftype-factory ~tname))
-       ~@(inline-impl-registrations tname by-name groups)
+       ~@(inline-impl-registrations tname (fn [spec] (deftype-method-clause tname fields spec)) heads by-name)
        ~tname)))
 
 ;; The protocol value is built by make-protocol (a fn call) rather than an embedded
@@ -1171,7 +1212,9 @@
 
 ;; extend, the FUNCTION (extend-type's runtime sibling): protocol + method-map
 ;; pairs, methods registered under the type's (canonicalized) name — so
-;; (extend 'String P {:m (fn [x] ...)}) dispatches exactly like extend-type.
+;; (extend 'String P {:m (fn [x] ...)}) dispatches exactly like extend-type. The map
+;; is all the type has for the protocol: one from an earlier extend is replaced, and
+;; nil in place of a map takes it away.
 (defn extend [atype & proto+mmaps]
   ;; nil extends on nil values; its host tag is the string "nil" (as extend-type).
   (let [tname (type->name atype)]
@@ -1182,43 +1225,14 @@
               pname (if-let [n (:name proto)]
                       (name n)
                       (throw (IllegalArgumentException. (str proto " is not a protocol"))))]
-          (doseq [[k f] mmap]
-            (register-method tname pname (name k) f)))
+          (if (nil? mmap)
+            (drop-extension! tname pname)
+            (apply register-extension! tname pname (mapcat (fn [[k f]] [(name k) f]) mmap))))
         (recur (nnext s))))))
 
-(defmacro extend-type [tsym & body]
-  ;; register-method is a fn (clojure.core); pass type/protocol/method NAMES as
-  ;; strings (not the symbols) so the call compiles as a plain invoke. A nil
-  ;; type extends on nil values (the host tag is the string "nil").
-  ;; `body` is one or more protocols, each followed by its method specs:
-  ;; (extend-type T P1 (m1 [_] ..) P2 (m2 [_] ..)) — a bare symbol switches the
-  ;; current protocol (like reify), so multiple protocols extend in one form.
-  ;; tsym may be a symbol/nil (its class resolved at compile time, so the form
-  ;; means it wherever it runs) or a computed class expression like
-  ;; (Class/forName "[B") — bind its runtime name once. A type symbol naming
-  ;; nothing is refused as a protocol head is (check-impl-head).
-  (check-impl-head tsym :class)
-  (let [literal? (or (nil? tsym) (symbol? tsym))
-        tn (gensym "tname")
-        tref (if literal? (if (nil? tsym) "nil" (jolt.host/class-tag-of tsym)) tn)
-        emit (fn []
-               (loop [items (seq body) proto nil forms []]
-                 (if (empty? items)
-                   forms
-                   (let [x (first items)]
-                     (if (symbol? x)
-                       (recur (rest items) (extend-protocol-key x) forms)
-                       (recur (rest items) proto
-                              (conj forms
-                                    `(register-method ~tref ~proto ~(name (first x))
-                                                      (fn ~(nth x 1) ~@(drop 2 x))))))))))]
-    (if literal?
-      `(do ~@(emit))
-      `(let [~tn (type->name ~tsym)] ~@(emit) nil))))
-
-;; Group an extend-protocol body into [type method-spec*] groups: the type is the
-;; first item and its method specs are the seqs that follow it (up to the next
-;; type — a symbol/nil — or end). Handles a computed class type (a seq like
+;; Group an extend-protocol body into [type method-spec*] groups, or extend-type's into
+;; [protocol method-spec*]: the type is the first item and its method specs are the
+;; seqs that follow it (up to the next type — a symbol/nil — or end). Handles a computed class type (a seq like
 ;; (Class/forName "[B")) positionally, matching Clojure's parse-impls.
 (defn- parse-extend-impls [items]
   (loop [s (seq items) groups []]
@@ -1227,6 +1241,33 @@
       (let [after (rest s)]
         (recur (drop-while seq? after)
                (conj groups (vec (cons (first s) (take-while seq? after)))))))))
+
+(defmacro extend-type [tsym & body]
+  ;; register-extension! is a fn (clojure.core); pass type/protocol/method NAMES as
+  ;; strings (not the symbols) so the call compiles as a plain invoke. A nil
+  ;; type extends on nil values (the host tag is the string "nil").
+  ;; `body` is one or more protocols, each followed by its method specs:
+  ;; (extend-type T P1 (m1 [_] ..) P2 (m2 [_] ..)) — a bare symbol switches the
+  ;; current protocol (like reify), so multiple protocols extend in one form. A
+  ;; protocol's methods go in one call, as they are all the type has for it.
+  ;; tsym may be a symbol/nil (its class resolved at compile time, so the form
+  ;; means it wherever it runs) or a computed class expression like
+  ;; (Class/forName "[B") — bind its runtime name once. A type symbol naming
+  ;; nothing is refused as a protocol head is (check-impl-head).
+  (check-impl-head tsym :class)
+  (let [literal? (or (nil? tsym) (symbol? tsym))
+        tn (gensym "tname")
+        tref (if literal? (if (nil? tsym) "nil" (jolt.host/class-tag-of tsym)) tn)
+        call (fn [[proto & specs]]
+               `(register-extension! ~tref ~(if (symbol? proto) (extend-protocol-key proto) proto)
+                                     ~@(mapcat (fn [m]
+                                                 (when (= [] (second m)) (checked-method-spec m))
+                                                 [(name (first m)) `(fn ~(nth m 1) ~@(drop 2 m))])
+                                               specs)))
+        calls (mapv call (parse-extend-impls body))]
+    (if literal?
+      `(do ~@calls)
+      `(let [~tn (type->name ~tsym)] ~@calls nil))))
 
 (defmacro extend-protocol [psym & type-impls]
   `(do ~@(map (fn [g] `(extend-type ~(first g) ~psym ~@(rest g)))
@@ -1257,6 +1298,12 @@
         arities (if (vector? (second m)) [(rest m)] (rest m))]
     (map (fn [a] (list* nm (vec (cons 'this (first a))) (rest a))) arities)))
 
+;; The key a proxy has the class or interface S under. A proxy is a subclass.
+(defn- proxy-super-key [s]
+  (check-impl-head s :proxy)
+  (let [k (protocol-key s) final (jolt.host/final-class-name k)]
+    (when final (type-body-error (str "A proxy cannot inherit from final class " final)))
+    k))
 (defmacro proxy [supers ctor-args & methods]
   (if (and (vector? supers) (= 1 (count supers))
            (contains? #{"java.lang.ThreadLocal" "java.lang.InheritableThreadLocal"}
@@ -1299,7 +1346,7 @@
            ~(str *ns*)
            ~(reduce (fn [m k] (assoc m k `(fn ~@(get clauses k)))) {} order)
            [~@ctor-args]
-           ~(vec (map protocol-key supers)))
+           ~(mapv proxy-super-key supers))
         (let [spec (first specs)
               k (keyword (name (first spec)))]
           (recur (rest specs)
@@ -1309,6 +1356,8 @@
 ;; no type behind it: what is kept of its methods is their names and argument
 ;; counts, for the AbstractMethodError of a type that leaves one out.
 (defmacro definterface [name-sym & sigs]
+  (when (some (fn [sig] (some #{\-} (name (strip-with-meta-form (first sig))))) sigs)
+    (throw (IllegalArgumentException. "Interface methods must not contain '-'")))
   `(make-interface-class (quote ~(strip-with-meta-form name-sym))
                          ~(mapv (fn [sig] [(name (strip-with-meta-form (first sig))) (count (second sig))]) sigs)))
 
@@ -1360,21 +1409,16 @@
   ;; fresh in a later process can never share a name; a form with no position
   ;; takes a gensym. The JVM's N is one global counter instead.
   (let [cls (reify-class-name &form)
-        ;; methods before any protocol name sit under a nil head
-        [loose impls] (split-with seq? (drop-type-opts forms))
-        groups (into (if (seq loose) [(into [nil] (map checked-method-spec loose))] [])
-                     (impl-groups impls))
-        protos (remove nil? (map first groups))
-        specs (mapcat rest groups)
-        methods (merge-method-specs cls specs)
-        order (distinct (map (fn [x] (name (first x))) specs))
+        [heads methods] (type-body cls (impl-groups (drop-type-opts forms)) false)
+        ;; [name written] pairs: a protocol's own spelling of a method is a second name
+        order (distinct (mapcat second heads))
         ;; The layout is built when the code loads, before a protocol it
         ;; implements can be redefined (records-dispatch.ss reify-site-shape).
         instance `(make-reified-at
-                    (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@order] [~@(map checked-protocol-key protos)] ~cls]))
+                    (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@(map first order)] [~@(map first heads)] ~cls]))
                     ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
                                                (get methods k))))
-                           order))]
+                           (map second order)))]
     ;; The JVM drops source positions and evaluates the remaining metadata
     ;; values in the enclosing scope when the instance is constructed.
     (if-let [m (not-empty (dissoc (meta &form) :line :column :file))]
@@ -1401,16 +1445,8 @@
         arrow (symbol (str "->" tn))
         mapf (symbol (str "map->" tn))
         m (fresh-sym)
-        ;; inline impls register for dispatch but are NOT extenders of the
-        ;; protocol (the JVM compiles them into the class) — register-inline-method,
-        ;; not extend-type.
-        groups (impl-groups (drop-type-opts body))
-        field-methods (same-named-methods fields (mapcat rest groups)
-                                          record-nullary-methods)
-        ;; merge clauses by name across protocols into one multi-arity fn (see
-        ;; deftype's by-name).
-        by-name (reduce-kv (fn [m nm specs] (assoc m nm (mapv (fn [spec] (defrecord-method-clause name-sym fields spec)) specs)))
-                           {} (merge-method-specs (type-class-file name-sym) (mapcat rest groups)))]
+        [heads by-name] (type-body (type-class-file name-sym) (impl-groups (drop-type-opts body)) true)
+        field-methods (same-named-methods fields (mapcat val by-name) record-nullary-methods)]
     `(do
        ;; deftype already defines ->name (= the ctor); no (name. …) interop needed,
        ;; so defrecord compiles too. map->name builds via that ctor.
@@ -1426,8 +1462,7 @@
        (def ~(factory-name mapf [m] (str "Factory function for class " (type-class-name name-sym)
                                          ", taking a map of keywords to field values."))
                   (fn* [~m]
-                    ;; anything but a map is poured into one, as (into {} m) reads it
-                    (let* [~m (if (map? ~m) ~m (into {} ~m))]
+                    (let* [~m (clojure.core/__map-source ~m)]
                       ~(let [r (gensym "r") k (gensym "k") v (gensym "v")
                              ctor `(~arrow ~@(map (fn [f] `(get ~m ~(keyword (name f)))) fields))]
                          (if (seq fields)
@@ -1437,16 +1472,8 @@
                                            (assoc ~r ~k ~v)))
                                        ~ctor ~m)
                            `(reduce-kv assoc ~ctor ~m))))))
-       ~@(mapcat (fn [g]
-                   (let [proto (checked-protocol-key (first g))
-                         names (distinct (map (fn [spec] (name (first spec))) (rest g)))]
-                     (cons `(register-inline-protocol! ~(name name-sym) ~proto)
-                           (map (fn [nm]
-                                  `(register-inline-method ~(name name-sym) ~proto ~nm
-                                                           (fn ~@(map (fn [c] (type-method-clause (cons (vary-meta (first c) assoc :jolt/type-name (name name-sym)) (rest c))))
-                                                                      (get by-name nm)))))
-                                names))))
-                 groups) ~name-sym)))
+       ~@(inline-impl-registrations name-sym (fn [spec] (defrecord-method-clause name-sym fields spec)) heads by-name)
+       ~name-sym)))
 
 ;; --- laziness --------------------------------------------------------------
 ;; lazy-seq / lazy-cat moved to the 00-syntax tier: the seq/coll tiers (10-seq,
@@ -1497,9 +1524,7 @@
   (iterator [_] (.iterator ^java.lang.Iterable (sequence xform coll)))
   clojure.lang.Sequential
   clojure.lang.Seqable
-  (seq [_] (seq (sequence xform coll)))
-  (count [_] (throw (UnsupportedOperationException.
-                     "count not supported on this type: Eduction"))))
+  (seq [_] (seq (sequence xform coll))))
 
 (defn eduction [& args]
   (->Eduction (apply comp (butlast args)) (last args)))
@@ -1511,8 +1536,9 @@
 ;; changes state or blocks runs when asked, not when the bean is made. Changing
 ;; it (assoc, dissoc, conj) gives a plain map of every property read once.
 ;; java.util.Map + MapEquivalence: a map compares equal to it, as to the JVM's
-;; APersistentMap proxy. The type and its factory are private, the JVM's bean
-;; class being an anonymous proxy.
+;; APersistentMap proxy, whose methods it writes out. The type and its factory are
+;; private, the JVM's bean class being an anonymous proxy.
+(defn- ^java.util.Map bean-snapshot [b] (into {} (seq b)))
 (deftype BeanMap [getters]
   clojure.lang.ILookup
   (valAt [_ k] (when-let [g (get getters k)] (g)))
@@ -1520,21 +1546,36 @@
   clojure.lang.Associative
   (containsKey [_ k] (contains? getters k))
   (entryAt [_ k] (when-let [g (get getters k)] (clojure.lang.MapEntry/create k (g))))
-  (assoc [this k v] (assoc (into {} (seq this)) k v))
+  (assoc [this k v] (assoc (bean-snapshot this) k v))
   clojure.lang.IPersistentMap
-  (without [this k] (dissoc (into {} (seq this)) k))
+  (without [this k] (dissoc (bean-snapshot this) k))
+  (assocEx [_ _ _] (throw (UnsupportedOperationException. "assocEx")))
+  (iterator [this] (.iterator ^Iterable (or (seq this) ())))
   clojure.lang.IPersistentCollection
   (count [_] (count getters))
-  (cons [this x] (conj (into {} (seq this)) x))
-  (empty [_] {})
-  (equiv [this o] (= (into {} (seq this)) o))
+  (cons [this x] (conj (bean-snapshot this) x))
+  (empty [_] (throw (UnsupportedOperationException. "empty")))
+  (equiv [this o] (= (bean-snapshot this) o))
   clojure.lang.Counted
   clojure.lang.MapEquivalence
   java.util.Map
   (size [_] (count getters))
+  (isEmpty [_] (= 0 (count getters)))
   (get [this k] (.valAt this k))
+  (containsValue [this v] (.containsValue (bean-snapshot this) v))
+  (keySet [this] (.keySet (bean-snapshot this)))
+  (values [this] (.values (bean-snapshot this)))
+  (entrySet [this] (.entrySet (bean-snapshot this)))
+  (put [_ _ _] (throw (UnsupportedOperationException.)))
+  (remove [_ _] (throw (UnsupportedOperationException.)))
+  (putAll [_ _] (throw (UnsupportedOperationException.)))
+  (clear [_] (throw (UnsupportedOperationException.)))
+  Object
+  (equals [this o] (.equals (bean-snapshot this) o))
+  (hashCode [this] (.hashCode (bean-snapshot this)))
+  (toString [this] (str (bean-snapshot this)))
   clojure.lang.IHashEq
-  (hasheq [this] (hash (into {} (seq this))))
+  (hasheq [this] (hash (bean-snapshot this)))
   clojure.lang.Seqable
   (seq [_]
     ((fn step [ks]
@@ -1545,7 +1586,8 @@
      (keys getters)))
   clojure.lang.IFn
   (invoke [this k] (.valAt this k))
-  (invoke [this k d] (.valAt this k d)))
+  (invoke [this k d] (.valAt this k d))
+  (applyTo [this args] (apply (fn ([k] (.valAt this k)) ([k d] (.valAt this k d))) args)))
 (alter-meta! #'BeanMap assoc :private true)
 (alter-meta! #'->BeanMap assoc :private true)
 

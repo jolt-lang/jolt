@@ -47,7 +47,16 @@
 ;; first could derive from the old graph and stamp the answer as current, which
 ;; revalidation could never catch.
 (define jch-cache-mutex (make-mutex))
+;; What is kept from the graph or from the protocol registry carries the epoch it was
+;; found in. A change stores everything and then bumps its epoch, and a reader takes
+;; the epoch before it reads anything else, so an answer found while a change was
+;; under way carries the old epoch. These two keep a processor to that order: one
+;; before the bump, one after the read.
+(define-syntax epoch-bump-fence (syntax-rules () ((_) (when jolt-mt? (memory-order-release)))))
+(define-syntax epoch-read-fence (syntax-rules () ((_) (when jolt-mt? (memory-order-acquire)))))
 (define jch-graph-epoch 0)
+(define-syntax jch-epoch
+  (syntax-rules () ((_) (let ((e jch-graph-epoch)) (epoch-read-fence) e))))
 ;; Runs after a class is registered, OUTSIDE jch-cache-mutex, with its name. The
 ;; class-token interner (host-static-classes.ss) installs it to drop a token it
 ;; interned under the JVM spelling of a deftype before the deftype existed. Outside
@@ -60,6 +69,7 @@
 (define (jch-invalidate!/locked)
   (hashtable-clear! jch-closure-cache)
   (hashtable-clear! jch-tags-cache)
+  (epoch-bump-fence)
   (set! jch-graph-epoch (fx+ jch-graph-epoch 1)))
 
 ;; A register ADDS its names to the three published name tables in place, under
@@ -338,16 +348,20 @@
 ;; universal root supplied by callers. In jch-linearize's order.
 (define (jch-closure name)
   (or (hashtable-ref jch-closure-cache name #f)
-      (let* ((epoch jch-graph-epoch)      ; read BEFORE the walk — see jch-graph-epoch
+      (let* ((epoch (jch-epoch))          ; read BEFORE the walk — see jch-graph-epoch
              (result (remp (lambda (n) (string=? n name)) (jch-linearize (jch-direct-supers name)))))
         (jolt-with-mutex jch-cache-mutex
           (when (fx= epoch jch-graph-epoch) (hashtable-set! jch-closure-cache name result)))
         result)))
 
 ;; ns segment munging for a JVM-spelled class name: dashes become underscores
-;; (clojure.core-test.x -> clojure.core_test.x).
+;; (clojure.core-test.x -> clojure.core_test.x). S itself when it has none.
 (define (jch-munge-segments s)
-  (list->string (map (lambda (c) (if (char=? c #\-) #\_ c)) (string->list s))))
+  (let loop ((i (fx- (string-length s) 1)))
+    (cond ((fx<? i 0) s)
+          ((char=? (string-ref s i) #\-)
+           (list->string (map (lambda (c) (if (char=? c #\-) #\_ c)) (string->list s))))
+          (else (loop (fx- i 1))))))
 ;; The JVM name of a deftype/defrecord class: the namespace munged and the type's
 ;; own name as written. deftype names its class (str (namespace-munge *ns*) "."
 ;; name), so (defrecord exception-record ...) in clj-commons.slingshot-test is
@@ -400,7 +414,7 @@
 ;; Memoized — this is on the hot protocol-dispatch path.
 (define (jch-tags name)
   (or (hashtable-ref jch-tags-cache name #f)
-      (let* ((epoch jch-graph-epoch)      ; read BEFORE the walk — see jch-graph-epoch
+      (let* ((epoch (jch-epoch))          ; read BEFORE the walk — see jch-graph-epoch
              (result (jch-spell-tags (cons name (jch-closure name)))))
         (jolt-with-mutex jch-cache-mutex
           (when (fx= epoch jch-graph-epoch) (hashtable-set! jch-tags-cache name result)))
@@ -742,7 +756,8 @@
   (jolt-with-mutex jch-cache-mutex (hashtable-set! jch-visibility-tbl name 0)))
 (define (jch-mark-private! name)
   (jolt-with-mutex jch-cache-mutex (hashtable-set! jch-visibility-tbl name jch-mod-private)))
-(define (jch-final? name) (and (hashtable-ref jch-final-set name #f) #t))
+(define (jch-final? name)
+  (and (or (hashtable-ref jch-final-set name #f) (hashtable-ref chez-deftype-tag-set name #f)) #t))
 (define (jch-abstract? name)
   (or (jch-interface? name) (and (hashtable-ref jch-abstract-set name #f) #t)))
 (define (jch-enum? name) (and (hashtable-ref jch-enum-set name #f) #t))
@@ -2350,14 +2365,8 @@
      ;; the represented class name via jclass-name (defined in host-static-classes.ss,
      ;; loaded after us — resolved at call time). For other values (number, string,
      ;; etc.), jolt-class-name gives their JVM class name (java.lang.Long, etc.).
-     ;; A deftype/defrecord TYPE TOKEN is its class, not a function: without this
-     ;; (bases Rec) walked the ctor PROCEDURE's ancestry and answered
-     ;; clojure.lang.AFunction, while (bases (class inst)) gave the record's real
-     ;; interfaces. supers/ancestors already routed through the same question via
-     ;; class-key; this was the one spelling that did not.
      (let ((name (cond ((and (jhost? c) (string=? (jhost-tag c) "class"))
                         (vector-ref (jhost-state c) 0))
-                       ((and (procedure? c) (deftype-ctor-tag c)) => values)
                        (else (jolt-class-name c)))))
        (let ((supers (jch-direct-supers name)))
          (if (null? supers) jolt-nil (list->cseq supers)))))))
