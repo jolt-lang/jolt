@@ -215,7 +215,6 @@
                                          (make-cd-list-iterator self i)))))
       (cons "subList" (lambda (self from to)
                         (with-vec self (jx-wrap-sync 'ralist (make-cd-sublist self (jnum->exact from) (jnum->exact to)) (vec-mu self)))))
-      (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self))))
       (cons "clone" (lambda (self)
                       (with-vec self (make-jx-vector (jhost-tag self) (al->list (vec-al self)) (vec-cap self) (vec-incr self))))))))
 (define stack-methods
@@ -1430,7 +1429,10 @@
     (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (lambda (x) (cd-truthy? (cd-call c "contains" x))))))
     (cons "retainAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (lambda (x) (not (cd-truthy? (cd-call c "contains" x)))))))
     (cons "replaceAll" (lambda (self f)
-                         (with-cow self (cow-publish! self (vector-map (lambda (x) (jolt-fi-call f "apply" x)) (cow-vec self))))
+                         (with-cow self
+                           (let* ((old (cow-vec self)) (n (vector-length old)) (new (make-vector n jolt-nil)))
+                             (do ((i 0 (fx+ i 1))) ((fx=? i n) (cow-publish! self new))
+                               (vector-set! new i (jolt-fi-call f "apply" (vector-ref old i))))))
                          jolt-nil))
     (cons "sort" (lambda (self c)
                    (with-cow self
@@ -1461,7 +1463,6 @@
                                                       (cow-publish! self (cow-delete v (fx- n 1))) (vector-ref v (fx- n 1))))))
     (cons "addFirst" (lambda (self x) (with-cow self (cow-publish! self (cow-insert (cow-vec self) 0 (list x)))) jolt-nil))
     (cons "addLast" (lambda (self x) (with-cow self (cow-publish! self (cow-insert (cow-vec self) (cow-n self) (list x)))) jolt-nil))
-    (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self))))
     (cons "clone" (lambda (self) (make-jhost "jx-cow-list" (vector (cow-vec self) (make-monitor)))))))
 (jx-class! "jx-cow-list" "java.util.concurrent.CopyOnWriteArrayList" '("java.util.List" "java.util.RandomAccess" "java.lang.Cloneable" "java.io.Serializable"))
 (register-host-methods! "jx-cow-list" cow-list-methods)

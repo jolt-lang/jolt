@@ -707,7 +707,7 @@
       (cons "getLast" (lambda (self) (let ((n (vector-length (jxl-vec self))))
                                        (if (fx=? 0 n) (throw-jvm 'NoSuchElementException jolt-nil) (vector-ref (jxl-vec self) (fx- n 1))))))
       ;; List.reversed: ReverseOrderListView over it, whose writes the list refuses
-      (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self)))))))
+      (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self #f)))))))
 (for-each (lambda (p)
             (jx-class! (car p) (cdr p))
             (register-host-methods! (car p) jx-imm-list-methods)

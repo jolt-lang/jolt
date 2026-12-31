@@ -33,10 +33,6 @@
 (define (jxc-to-array elems)
   (case-lambda ((self) (cd-to-array (elems self) '())) ((self a) (cd-to-array (elems self) (list a)))))
 
-;; a Vector / CopyOnWriteArrayList's reversed() view, state #(list)
-(define (rev-list r) (vector-ref (jhost-state r) 0))
-(define (rev-n r) (cd-size (rev-list r)))
-(define (rev-elems r) (reverse (jxc-elems (rev-list r))))
 (define (jx-isa? x cls) (let ((c (guard (e (#t #f)) (jolt-class-name x)))) (and (string? c) (jch-isa? c cls))))
 
 ;; ======================================================================================
@@ -93,32 +89,120 @@
 ;; ======================================================================================
 ;; reversed() views
 ;; ======================================================================================
-;; List.reversed(): ReverseOrderListView, a live view through the list's own get /
-;; set / add / remove at mirrored indexes. State #(list). An ArrayList's, an
-;; unmodifiable list's (jutil-views.ss) and a Vector's all answer through it.
-(jx-class! "jx-reverse-list" "java.util.ReverseOrderListView$Rand" '("java.util.ReverseOrderListView" "java.util.RandomAccess"))
-(jch-register-supers! "java.util.ReverseOrderListView" '("java.util.List"))
-(register-host-methods! "jx-reverse-list"
-  (list (cons "size" (lambda (self) (->num (rev-n self))))
-        (cons "get" (lambda (self i) (let ((i (jnum->exact i))) (cd-index-check! i (rev-n self))
-                                       (cd-get (rev-list self) (fx- (fx- (rev-n self) 1) i)))))
-        (cons "set" (lambda (self i x) (let ((i (jnum->exact i))) (cd-index-check! i (rev-n self))
-                                         (cd-call (rev-list self) "set" (->num (fx- (fx- (rev-n self) 1) i)) x))))
-        (cons "add" (case-lambda
-                      ((self x) (cd-call (rev-list self) "add" (->num 0) x) #t)
-                      ((self i x) (cd-call (rev-list self) "add" (->num (fx- (rev-n self) (jnum->exact i))) x) jolt-nil)))
-        (cons "remove" (lambda (self x)
-                         (let ((k (cd-last-index-of (rev-list self) x)))
-                           (and (fx>=? k 0) (begin (cd-remove-at (rev-list self) k) #t)))))
-        (cons "remove(int)" (lambda (self i)
-                              (cd-index-check! i (rev-n self))
-                              (cd-remove-at (rev-list self) (fx- (fx- (rev-n self) 1) i))))
-        (cons "iterator" (lambda (self) (make-jutil-iterator "jx-reverse-list-itr" (rev-elems self) (lambda (x) (jx-uoe)))))
-        (cons "reversed" (lambda (self) (rev-list self)))))
-(jx-class! "jx-reverse-list-itr" "java.util.ReverseOrderListView$DescendingIterator" '("java.util.Iterator"))
-(register-jutil-iterator! "jx-reverse-list-itr")
-(jx-register! "jx-reverse-list" 'ralist rev-elems rev-n #f #f)
-;; Deque.reversed(): ReverseOrderDequeView, each end swapped for the other.
+;; List.reversed(): ReverseOrderListView, a live view of any java.util.List, a shim or
+;; a program's own, through its get / set / add / remove at mirrored indexes and its
+;; listIterator from the end. A change goes to the list as the view's method says,
+;; so clear and removeIf are the list's own, and an iterator is as fail-fast as the
+;; list's is. State #(list writable?): a view of an immutable list refuses every write
+;; before it looks at its arguments.
+(define (rev-list r) (vector-ref (jhost-state r) 0))
+(define (rev-writable! r) (unless (vector-ref (jhost-state r) 1) (jx-uoe)))
+(define (rev-n r) (cd-size (rev-list r)))
+(define (rev-elems r) (reverse (jxc-elems (rev-list r))))
+;; index I of the view as the list's; only an index in range has one
+(define (rev-index r i) (let ((n (rev-n r)) (i (jnum->exact i))) (cd-index-check! i n) (->num (fx- (fx- n 1) i))))
+(define (rev-position r i)
+  (let ((n (rev-n r)) (i (jnum->exact i)))
+    (unless (and (fx>=? i 0) (fx<=? i n))
+      (throw-jvm 'IndexOutOfBoundsException
+                 (string-append "Index: " (number->string i) ", Size: " (number->string n))))
+    (->num (fx- n i))))
+(define (rev-found r i) (let ((i (jnum->exact i))) (->num (if (fx<? i 0) -1 (fx- (fx- (rev-n r) 1) i)))))
+(define (rev-remove-object r x)
+  (let ((it (jx-call r "iterator" '())))
+    (let loop ()
+      (cond ((not (jolt-truthy? (jx-call it "hasNext" '()))) #f)
+            ((objects-equals? x (jx-call it "next" '())) (jx-call it "remove" '()) #t)
+            (else (loop))))))
+;; addAll(c) and addAll(i, c), into the list at the position AT answers for the view
+(define (rev-add-all! r at c)
+  (let ((xs (jutil-arg-elems c)))
+    (if (null? xs) #f (jx-call (rev-list r) "addAll" (list (at) (list->cseq (reverse xs)))))))
+(define rev-list-methods
+  (append
+    (map (lambda (m) (cons m (jxc-arity-of m (lambda (self . args) (jx-call (rev-list self) m args)))))
+         '("isEmpty" "contains" "containsAll"))
+    (list
+      (cons "size" (lambda (self) (->num (rev-n self))))
+      (cons "get" (lambda (self i) (jx-call (rev-list self) "get" (list (rev-index self i)))))
+      (cons "indexOf" (lambda (self x) (rev-found self (jx-call (rev-list self) "lastIndexOf" (list x)))))
+      (cons "lastIndexOf" (lambda (self x) (rev-found self (jx-call (rev-list self) "indexOf" (list x)))))
+      (cons "set" (lambda (self i x) (rev-writable! self) (jx-call (rev-list self) "set" (list (rev-index self i) x))))
+      (cons "add" (case-lambda
+                    ((self x) (rev-writable! self) (jx-call (rev-list self) "add" (list (->num 0) x)) #t)
+                    ((self i x) (rev-writable! self) (jx-call (rev-list self) "add" (list (rev-position self i) x)) jolt-nil)))
+      (cons "addAll" (case-lambda
+                       ((self c) (rev-writable! self) (rev-add-all! self (lambda () (->num 0)) c))
+                       ((self i c) (rev-writable! self)
+                                   (let ((at (rev-position self i))) (rev-add-all! self (lambda () at) c)))))
+      (cons "remove" (lambda (self x) (rev-writable! self) (rev-remove-object self x)))
+      (cons "remove(int)" (lambda (self i) (rev-writable! self) (cd-remove-at (rev-list self) (rev-index self i))))
+      (cons "removeAll" (lambda (self c) (rev-writable! self) (jutil-need-coll c) (cd-iter-remove! self (lambda (x) (cd-has? c x)))))
+      (cons "retainAll" (lambda (self c) (rev-writable! self) (jutil-need-coll c)
+                          (cd-iter-remove! self (lambda (x) (not (cd-has? c x))))))
+      (cons "removeIf" (lambda (self p) (rev-writable! self) (jx-call (rev-list self) "removeIf" (list p))))
+      (cons "clear" (lambda (self) (rev-writable! self) (jx-call (rev-list self) "clear" '())))
+      (cons "replaceAll" (lambda (self f) (rev-writable! self) (jx-call (rev-list self) "replaceAll" (list f))))
+      (cons "sort" (lambda (self c) (rev-writable! self) (jx-call (rev-list self) "sort" (list (tm-reverse-of c)))))
+      (cons "iterator" (lambda (self) (rev-iterator self "itr" (->num (rev-n self)))))
+      (cons "listIterator" (case-lambda ((self) (rev-iterator self "listitr" (->num (rev-n self))))
+                                        ((self i) (rev-iterator self "listitr" (rev-position self i)))))
+      (cons "subList" (lambda (self from to)
+                        (let ((from (jnum->exact from)) (to (jnum->exact to)) (n (rev-n self)))
+                          (unless (and (fx<=? 0 from) (fx<=? from to) (fx<=? to n))
+                            (throw-jvm 'IndexOutOfBoundsException
+                                       (string-append "Range [" (number->string from) ", " (number->string to)
+                                                      ") out of bounds for length " (number->string n))))
+                          (rev-sub-list self "jx-reverse-seqlist" n from to))))
+      ;; the list's own array reversed, as the JDK's view asks for it
+      (cons "toArray" (case-lambda ((self) (cd-to-array (rev-array self) '()))
+                                   ((self a) (cd-to-array (rev-array self) (list a)))))
+      (cons "spliterator" (lambda (self) ((spl-iter-of "java.util.Spliterators$IteratorSpliterator" spl-OSS) self)))
+      (cons "reversed" (lambda (self) (rev-list self))))))
+(define (rev-array r) (reverse (seq->list (jolt-seq (jx-call (rev-list r) "toArray" '())))))
+(define (rev-sub-list r tag n from to)
+  (make-jhost tag (vector (jx-call (rev-list r) "subList" (list (->num (fx- n to)) (->num (fx- n from))))
+                          (vector-ref (jhost-state r) 1))))
+;; The view's iterators: the list's own list iterator, from POSITION, walked
+;; backwards. State #(list-iterator view).
+(define (rev-iterator r kind position)
+  (make-jhost (string-append (if (string=? (jhost-tag r) "jx-cow-reversed") "jx-cow-reversed-" "jx-reverse-list-") kind)
+              (vector (jx-call (rev-list r) "listIterator" (list position)) r)))
+(define (rvi-call self m . args) (jx-call (vector-ref (jhost-state self) 0) m args))
+(define (rvi-write self m . args)
+  (rev-writable! (vector-ref (jhost-state self) 1))
+  (apply rvi-call self m args)
+  jolt-nil)
+(define (rvi-next-index self)
+  (fx- (rev-n (vector-ref (jhost-state self) 1)) (jnum->exact (rvi-call self "nextIndex"))))
+;; what is left of the walk: the list's elements before the list iterator's cursor
+(define (rvi-rest self)
+  (let ((xs (jxc-elems (rev-list (vector-ref (jhost-state self) 1)))))
+    (reverse (list-head xs (fxmin (length xs) (jnum->exact (rvi-call self "nextIndex")))))))
+(define rev-iterator-methods
+  (list (cons "hasNext" (lambda (self) (rvi-call self "hasPrevious")))
+        (cons "next" (lambda (self) (rvi-call self "previous")))
+        (cons "remove" (lambda (self) (rvi-write self "remove")))))
+(define rev-list-iterator-methods
+  (append rev-iterator-methods
+    (list (cons "hasPrevious" (lambda (self) (rvi-call self "hasNext")))
+          (cons "previous" (lambda (self) (rvi-call self "next")))
+          (cons "nextIndex" (lambda (self) (->num (rvi-next-index self))))
+          (cons "previousIndex" (lambda (self) (->num (fx- (rvi-next-index self) 1))))
+          (cons "set" (lambda (self x) (rvi-write self "set" x)))
+          (cons "add" (lambda (self x) (rvi-write self "add" x) (rvi-call self "previous") jolt-nil)))))
+(for-each
+  (lambda (r)
+    (jx-class! (car r) (cadr r) (list (caddr r)))
+    (register-host-methods! (car r) (cadddr r))
+    (jx-register! (car r) 'iter rvi-rest #f #f #f))
+  (list (list "jx-reverse-list-itr" "java.util.ReverseOrderListView$DescendingIterator" "java.util.Iterator" rev-iterator-methods)
+        (list "jx-reverse-list-listitr" "java.util.ReverseOrderListView$DescendingListIterator" "java.util.ListIterator" rev-list-iterator-methods)
+        (list "jx-cow-reversed-itr" "java.util.concurrent.CopyOnWriteArrayList$Reversed$DescendingIterator" "java.util.Iterator" rev-iterator-methods)
+        (list "jx-cow-reversed-listitr" "java.util.concurrent.CopyOnWriteArrayList$Reversed$DescendingListIterator" "java.util.ListIterator" rev-list-iterator-methods)))
+
+;; Deque.reversed(): ReverseOrderDequeView, each end swapped for the other. State
+;; #(deque).
 (define (rvd-d r) (vector-ref (jhost-state r) 0))
 (define rvd-swaps
   '(("addFirst" . "addLast") ("addLast" . "addFirst") ("offerFirst" . "offerLast") ("offerLast" . "offerFirst")
@@ -126,38 +210,82 @@
     ("getFirst" . "getLast") ("getLast" . "getFirst") ("removeFirst" . "removeLast") ("removeLast" . "removeFirst")
     ("removeFirstOccurrence" . "removeLastOccurrence") ("removeLastOccurrence" . "removeFirstOccurrence")
     ("push" . "addLast") ("pop" . "removeLast") ("poll" . "pollLast") ("peek" . "peekLast") ("element" . "getLast")
-    ("offer" . "offerFirst") ("add" . "addFirst") ("iterator" . "descendingIterator") ("descendingIterator" . "iterator")))
+    ("offer" . "offerFirst") ("descendingIterator" . "iterator")))
+(define rvd-swapped-methods
+  (map (lambda (s) (cons (car s) (jxc-arity-of (car s) (lambda (self . args) (jx-call (rvd-d self) (cdr s) args)))))
+       rvd-swaps))
 (jx-class! "jx-reverse-deque" "java.util.ReverseOrderDequeView" '("java.util.Deque"))
 (register-host-methods! "jx-reverse-deque"
   (append
-    (map (lambda (s)
-           (cons (car s) (jxc-arity-of (car s)
-                           (lambda (self . args)
-                             (let ((r (jx-call (rvd-d self) (cdr s) args)))
-                               (if (string=? (car s) "add") #t r))))))
-         rvd-swaps)
-    (list (cons "size" (lambda (self) (jx-call (rvd-d self) "size" '())))
-          (cons "isEmpty" (lambda (self) (jx-call (rvd-d self) "isEmpty" '())))
-          (cons "contains" (lambda (self x) (jx-call (rvd-d self) "contains" (list x))))
+    rvd-swapped-methods
+    (map (lambda (m) (cons m (jxc-arity-of m (lambda (self . args) (jx-call (rvd-d self) m args)))))
+         '("size" "isEmpty" "contains" "containsAll" "clear"))
+    (list (cons "iterator" (lambda (self) (jx-call (rvd-d self) "descendingIterator" '())))
+          (cons "add" (lambda (self x) (jx-call (rvd-d self) "addFirst" (list x)) #t))
           (cons "remove" (case-lambda ((self) (jx-call (rvd-d self) "removeLast" '()))
-                                      ((self x) (jx-call (rvd-d self) "removeLastOccurrence" (list x)))))
+                                      ((self x) (rev-remove-object self x))))
+          (cons "spliterator" (lambda (self) ((spl-iter-of "java.util.Spliterators$IteratorSpliterator" spl-OSS) self)))
           (cons "reversed" (lambda (self) (rvd-d self))))))
 (jx-register! "jx-reverse-deque" 'coll (lambda (r) (reverse (jxc-elems (rvd-d r)))) (lambda (r) (jolt-count (rvd-d r))) #f #f)
-;; List.reversed is ReverseOrderListView over the list (jx-reverse-list above),
-;; except where a class overrides it: LinkedList's own view, CopyOnWriteArrayList's
-;; Reversed. Deque.reversed is ReverseOrderDequeView. Each reads and writes the
-;; list it reverses, so an unmodifiable or immutable list refuses the writes.
+;; The list views by tag. A RandomAccess list's is RandomAccess too, its sub-lists'
+;; and any other list's not. A LinkedList's is a LinkedList: the list view, with the
+;; Deque view's methods for what a List has not.
 (for-each (lambda (r)
             (jx-class! (car r) (cadr r) (caddr r))
-            (register-host-methods! (car r) (host-method-entries "jx-reverse-list"))
-            (jx-register! (car r) (cadddr r) rev-elems rev-n #f #f))
-          '(("jx-reverse-linkedlist" "java.util.LinkedList$ReverseOrderLinkedListView" ("java.util.LinkedList") list)
+            (register-host-methods! (car r) rev-list-methods)
+            (jx-register! (car r) (cadddr r) rev-elems rev-n #f #f)
+            (register-modcount! (car r) (lambda (v) (jutil-modcount (rev-list v)))))
+          '(("jx-reverse-list" "java.util.ReverseOrderListView$Rand" ("java.util.ReverseOrderListView" "java.util.RandomAccess") ralist)
+            ("jx-reverse-seqlist" "java.util.ReverseOrderListView" ("java.util.List") list)
+            ("jx-reverse-linkedlist" "java.util.LinkedList$ReverseOrderLinkedListView" ("java.util.LinkedList") list)
             ("jx-cow-reversed" "java.util.concurrent.CopyOnWriteArrayList$Reversed" ("java.util.List" "java.util.RandomAccess") ralist)))
-(define (jx-reversed-by tag) (list (cons "reversed" (lambda (self) (make-jhost tag (vector self))))))
+(register-host-methods! "jx-reverse-linkedlist"
+  (append rvd-swapped-methods
+          (list (cons "remove" (case-lambda ((self) (jx-call (rvd-d self) "removeLast" '()))
+                                            ((self x) (rev-remove-object self x)))))))
+;; CopyOnWriteArrayList's asks the list at the mirrored index without a check of its
+;; own, and removes through the list, whose iterators refuse to.
+(define (cwr-mirror r i) (->num (fx- (rev-n r) (jnum->exact i))))
+(define (cwr-index r i) (->num (fx- (fx- (rev-n r) 1) (jnum->exact i))))
+(register-host-methods! "jx-cow-reversed"
+  (append
+    (map (lambda (m) (cons m (lambda (self c) (jx-call (rev-list self) m (list c))))) '("removeAll" "retainAll"))
+    (list
+      (cons "get" (lambda (self i) (jx-call (rev-list self) "get" (list (cwr-index self i)))))
+      (cons "set" (lambda (self i x) (jx-call (rev-list self) "set" (list (cwr-index self i) x))))
+      (cons "add" (case-lambda ((self x) (jx-call (rev-list self) "add" (list (->num 0) x)) #t)
+                               ((self i x) (jx-call (rev-list self) "add" (list (cwr-mirror self i) x)) jolt-nil)))
+      (cons "addAll" (case-lambda ((self c) (rev-add-all! self (lambda () (->num 0)) c))
+                                  ((self i c) (rev-add-all! self (lambda () (cwr-mirror self i)) c))))
+      (cons "remove" (lambda (self x)
+                       (let ((i (jnum->exact (jx-call (rev-list self) "lastIndexOf" (list x)))))
+                         (and (fx>=? i 0) (begin (cd-remove-at (rev-list self) i) #t)))))
+      (cons "remove(int)" (lambda (self i) (cd-remove-at (rev-list self) (cwr-index self i))))
+      ;; toArray(T[]) fills no array it is given, only takes its class
+      (cons "toArray" (case-lambda ((self) (cd-to-array (rev-array self) '()))
+                                   ((self a) (cd-to-array (rev-array self)
+                                                          (list (if (jolt-array? a) (make-jolt-array (vector) (jolt-array-kind a)) a))))))
+      (cons "listIterator" (case-lambda ((self) (rev-iterator self "listitr" (->num (rev-n self))))
+                                        ((self i) (let ((at (cwr-mirror self i)))
+                                                    (unless (fx<=? 0 (jnum->exact at) (rev-n self))
+                                                      (throw-jvm 'IndexOutOfBoundsException jolt-nil))
+                                                    (rev-iterator self "listitr" at)))))
+      (cons "subList" (lambda (self from to) (rev-sub-list self "jx-cow-reversed" (rev-n self) (jnum->exact from) (jnum->exact to)))))))
+;; reversed for the lists that have a tag of their own to answer with; any other list
+;; gets its view from List's row, and any other deque from Deque's.
+(define (jx-reversed-by tag) (list (cons "reversed" (lambda (self) (make-jhost tag (vector self #t))))))
 (for-each (lambda (t) (register-host-methods! t (jx-reversed-by "jx-reverse-list")))
-          '("arraylist" "arrays-aslist" "immutable-list" "jx-unmod-list" "jx-unmod-ralist" "jx-sync-list" "jx-sync-ralist"))
+          '("arraylist" "arrays-aslist" "jx-unmod-ralist" "jx-sync-ralist"))
+(for-each (lambda (t) (register-host-methods! t (jx-reversed-by "jx-reverse-seqlist"))) '("jx-unmod-list" "jx-sync-list"))
+(register-host-methods! "immutable-list"
+  (list (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self #f))))))
 (register-host-methods! "linkedlist" (jx-reversed-by "jx-reverse-linkedlist"))
-(register-host-methods! "arraydeque" (jx-reversed-by "jx-reverse-deque"))
+(iface-defaults! "java.util.List"
+  (list (list "reversed" 0
+              (lambda (self)
+                (make-jhost (if (jx-isa? self "java.util.RandomAccess") "jx-reverse-list" "jx-reverse-seqlist") (vector self #t))))))
+(iface-defaults! "java.util.Deque"
+  (list (list "reversed" 0 (lambda (self) (make-jhost "jx-reverse-deque" (vector self))))))
 ;; an unmodifiable navigable map or set reverses to its unmodifiable descending
 ;; view; a merely sorted wrapper to a ReverseOrderSortedMapView or SetView
 ;; (jutil-views.ss jx-register-reversed!)
