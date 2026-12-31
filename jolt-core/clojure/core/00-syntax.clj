@@ -1097,8 +1097,8 @@
       ;; loop of its own, and one element at a time -- and a class the body
       ;; compiles (a reify) is named by the copy that runs. So two copies over
       ;; map here too, picked by the seq's chunkedness: the first named as
-      ;; that loop's class, the second as no class of its own (jolt.analyzer
-      ;; *objx*).
+      ;; that loop's class, the second as no class of its own
+      ;; (jolt.analyzer.objx).
       (empty? mods)
       (let [gs (gensym "s__")]
         `(fn ~giter [~gxs]
@@ -1158,8 +1158,8 @@
 (defn- doseq-chunk-loop [sv cv iv ev bind mods k-form]
   (let [in-chunk `(recur (unchecked-inc ~iv))]
     ;; loop* marked as no class of its own: the reference's doseq is one loop,
-    ;; so a reify in the body names the code around the doseq (jolt.analyzer
-    ;; *objx*), where this expression-position loop would be wrapped
+    ;; so a reify in the body names the code around the doseq
+    ;; (jolt.analyzer.objx), where this expression-position loop would be wrapped
     `(let [~ev (__chunk-end ~sv)]
        (~(with-meta 'loop* {:jolt/same-objx true}) [~iv (__chunk-start ~sv)]
          (if (< ~iv ~ev)
@@ -1186,7 +1186,7 @@
         sv (fresh-sym) cv (fresh-sym) iv (fresh-sym) ev (fresh-sym) ps (fresh-sym)
         nx (fresh-sym)]
     ;; loop*, marked as standing for the doseq itself: the reference's doseq IS
-    ;; this loop, where jolt's answers nil after it (jolt.analyzer *objx*)
+    ;; this loop, where jolt's answers nil after it (jolt.analyzer.objx)
     `(~(with-meta 'loop* {:jolt/up-context true}) [~sv (seq ~(nth g 1))]
        (when ~sv
          (let [~cv (__chunk-vec ~sv)]
@@ -1227,7 +1227,7 @@
   ;; not pin the source's head
   ;; The body is the thunk's return value in the reference's (new LazySeq (fn*
   ;; [] body)); the do is marked as standing in that place, past the
-  ;; coll->cells call jolt adds (jolt.analyzer *objx*).
+  ;; coll->cells call jolt adds (jolt.analyzer.objx).
   `(make-lazy-seq (~(with-meta 'fn* {:once true}) [] (coll->cells (~(with-meta 'do {:jolt/up-context true}) ~@body)))))
 
 (defmacro lazy-cat [& colls]

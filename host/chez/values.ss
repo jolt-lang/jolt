@@ -1216,7 +1216,7 @@
 (define jolt-unit-line-base (sa-make-fresh-parameter #f))
 ;; (top-level form . its number, or until that is asked for the load's count) beside jolt-emit-line-base: what
 ;; tells apart the generated classes of two forms that lines counted from their
-;; own first line do not (jolt.host/emit-form-hash; jolt.analyzer objx-pos-id).
+;; own first line do not (jolt.host/emit-form-hash; jolt.analyzer.objx objx-pos-id).
 (define jolt-emit-form (sa-make-fresh-parameter #f))
 ;; The form's hash and which of the load's equal forms it is, in one number: two
 ;; (reify P …) entries alike to the letter are two classes. compile-eval.ss, which
