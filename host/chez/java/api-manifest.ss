@@ -173,7 +173,8 @@
 ;; Methods a class answers from a dispatch arm or a record-method resolver, which are
 ;; procedures and name no methods: (classes (name arity ...) ...). Object's methods are
 ;; left out, as every class has them. Each row holds for the classes it names and not
-;; for their subclasses. test/chez/api-manifest-test.clj calls every one of these.
+;; for their subclasses. test/chez/api-manifest-test.clj has a value for every class
+;; named here, and calls each of its methods on it.
 (define api-dispatch-method-rows
   '((("java.io.BufferedInputStream" "java.io.ByteArrayInputStream" "java.io.InputStream")
      ("available" 0) ("close" 0) ("mark" 1) ("markSupported" 0) ("read" 0 1 3)

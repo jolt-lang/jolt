@@ -142,6 +142,9 @@
   (cond
     ((jolt-atom? x) (jolt-atom-val x))
     ((jolt-reduced? x) (jolt-reduced-val x))
+    ;; a deftype's, record's or reify's own (records-dispatch.ss); java/concurrency.ss
+    ;; asks first where it loads
+    ((own-deref-method x 1) => (lambda (m) (jolt-invoke m x)))
     ((jolt-ref-iface? x "clojure.lang.IDeref") (abstract-method-throw x "deref"))
     ;; the reference's last resort is a Future cast: nil is a NullPointerException
     (else (jolt-cast-throw x "java.util.concurrent.Future"

@@ -25,6 +25,12 @@
 (check "(+ 1 2)" "3")
 (check "(* 2/3 6)" "4")
 (check "(+ 9007199254740993 1)" "9007199254740994")
+;; comparisons of proven doubles, whose heads are the op registry's :dbl names
+(check "[((fn [^double a ^double b] [(= a b) (== a b) (< a b) (> a b) (<= a b) (>= a b)]) 1.0 1.0) (== 1 1.0) (case 1.5 1.5 :a :b) (loop [i 0 s 0.0] (if (= s 2.0) i (recur (inc i) (+ s 0.5))))]"
+       "[[true true false false true true] true :a 4]")
+;; the random draws: a double's from [0, n), an integer's below its bound
+(check "[(every? (fn [_] (<= 0.0 (rand) 1.0)) (range 20)) (every? (fn [_] (<= 0 (rand-int 10) 9)) (range 50)) (contains? #{1 2 3} (rand-nth [1 2 3])) (count (random-sample 1 [1 2])) (sort (shuffle [3 1 2])) (vector? (shuffle '(1))) (count (distinct (repeatedly 20 rand)))]"
+       "[true true true 2 (1 2 3) true 20]")
 ;; collections + rendering
 (check "{:a 1 :b 2}" "{:a 1, :b 2}")
 (check "(conj [1 2] 3)" "[1 2 3]")
@@ -251,6 +257,9 @@
        "[true false true true true]")
 (check "(count (supers Long))" "4")
 (check "(do (defmulti m1 (fn [x] (class x))) (defmethod m1 Number [x] :num) (m1 1))" ":num")
+;; a type's own deref, and a reify's; one that declares IDeref without it
+(check "(do (deftype Dr [x] clojure.lang.IDeref (deref [_] x)) [@(Dr. 1) (deref (reify clojure.lang.IDeref (deref [_] 2))) (.deref (Dr. 3))])" "[1 2 3]")
+(check "(do (deftype Dn [] clojure.lang.IDeref) (try @(Dn.) (catch AbstractMethodError e :abstract)))" ":abstract")
 ;; the prelude's own (import '(clojure.lang … Sequential …)) binds under
 ;; clojure.core now that the boot brackets the prelude in that namespace
 (check "(instance? Sequential (eduction (map inc) [1 2]))" "true")

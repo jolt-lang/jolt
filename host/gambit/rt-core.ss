@@ -1225,9 +1225,10 @@
 ;; GAMBIT ADAPTATION (see port-log): no lazy clock-seed. Gambit's default
 ;; random source is already seeded from time+pid at process start, so the
 ;; Chez seeding machinery (random-seeded?/random-seed-counter/seed-random!)
-;; is deleted; every jolt-level draw is (random-integer n), same [0, n) contract
-;; as Chez's (random n).
-(define (jolt-random n) (random-integer n))
+;; is deleted. The contract is Chez's (random n): an integer in [0, n) for an exact
+;; n, a double in [0, n) for a double, which Gambit draws with another procedure.
+(define (jolt-random n)
+  (if (flonum? n) (fl* n (random-real)) (random-integer n)))
 
 ;; GAMBIT ADAPTATION (see port-log): no OS CSPRNG on this target — the whole
 ;; entropy-source region (/dev/urandom, BCryptGenRandom, the warn-once
