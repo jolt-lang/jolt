@@ -2391,12 +2391,21 @@
 ;; field tags), so this answers a LIST — Class.getDeclaredMethods walks it to
 ;; report the methods jolt has registered for the class, and dropping the second
 ;; tag would silently halve the answer for exactly the classes that have two.
+;; Kept as (rows . class -> tags) and made again when there are more rows than it was
+;; made of: a row is only ever added, and never moves to another class.
+(define jhost-fqn->tags #f)
 (define (jhost-tags-for-fqn name)
-  (let-values (((ks vs) (hashtable-entries jhost-tag->fqn)))
-    (let loop ((i 0) (acc '()))
-      (cond ((fx=? i (vector-length ks)) (reverse acc))
-            ((string=? (vector-ref vs i) name) (loop (fx+ i 1) (cons (vector-ref ks i) acc)))
-            (else (loop (fx+ i 1) acc))))))
+  (let ((rows (hashtable-size jhost-tag->fqn)) (kept jhost-fqn->tags))
+    (if (and kept (fx=? (car kept) rows))
+        (hashtable-ref (cdr kept) name '())
+        (let-values (((tags fqns) (hashtable-entries jhost-tag->fqn)))
+          (let ((t (make-hashtable string-hash string=?)))
+            (do ((i (fx- (vector-length tags) 1) (fx- i 1))) ((fx<? i 0))
+              (let ((fqn (vector-ref fqns i)))
+                (hashtable-set! t fqn (cons (vector-ref tags i) (hashtable-ref t fqn '())))))
+            (memory-order-release)
+            (set! jhost-fqn->tags (cons rows t))
+            (hashtable-ref t name '()))))))
 
 ;; Is this tag one of the pushback readers? Two tags model the pair
 ;; (java.io.PushbackReader and its line-numbering subclass), and everything that
