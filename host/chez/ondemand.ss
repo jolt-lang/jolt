@@ -3034,6 +3034,11 @@
   (let ((q (ce-quoted-datum v)))
     (if q q v)))
 
+;; Is the :tag V of a def data? One written as a call, ^{:tag 'String}, is evaluated.
+;; The compiler names the class of an array symbol, ^String/1.
+(define (od-tag-datum? cctx v)
+  (when (and (symbol-t? v) (not (jolt-nil? (hc-sym-ns v)))) (od-punt! cctx 'array-tag))
+  (not (cseq? v)))
 ;; Build runtime metadata evaluator thunk for a def/defn/defmacro metadata pmap.
 (define (od-compile-meta-map base-meta form cctx env next-slot max-box)
   (let* ((pos (hc-form-position form))
@@ -3057,7 +3062,7 @@
                     (cond
                       ((eq? k od-kw-arglists)
                        (jolt-assoc1 acc k (od-quoted cctx (od-unquote-arglists v))))
-                      ((eq? k od-kw-tag)
+                      ((and (eq? k od-kw-tag) (od-tag-datum? cctx v))
                        (let ((c (od-tag->fqn cctx v)))
                          (jolt-assoc1 acc k (if (string? c) (jolt-class-for c) (od-quoted cctx v)))))
                       ((ce-static-datum? v)
@@ -3072,7 +3077,8 @@
               (let ((dyn-entries '()))
                 (pmap-fold m1
                   (lambda (k v _)
-                    (unless (or (eq? k od-kw-arglists) (eq? k od-kw-tag) (ce-static-datum? v))
+                    (unless (or (eq? k od-kw-arglists) (and (eq? k od-kw-tag) (od-tag-datum? cctx v))
+                                (ce-static-datum? v))
                       (set! dyn-entries
                             (cons (cons k (od-compile v cctx env next-slot max-box #f #f))
                                   dyn-entries)))
@@ -3387,11 +3393,10 @@
                                   (not (and (jolt-nil? (hc-sym-ns h)) (od-env-local env (symbol-t-name h))))
                                   (od-core-sym? (od-cctx-actx cctx) h "str"))))))
                 string-append))))
-;; The member the compiler emits for a receiver of class CLS, a String, Keyword or
-;; string builder, or #f; KNOWN is od-known-member's. The receiver may still be nil, or
-;; anything a hint is wrong about, so it is tested as in compiled code (rt.ss
-;; jolt-hinted-call/i), where a call by name would read a map's key. LOCAL is what the
-;; program calls it.
+;; The member the compiler emits for a receiver of class CLS, or #f; KNOWN is
+;; od-known-member's. The receiver may still be nil, or anything a hint is wrong
+;; about, so it is tested as in compiled code (rt.ss jolt-hinted-call/i), where a
+;; call by name would read a map's key. LOCAL is what the program calls it.
 (define (od-hinted-member cls m n local known)
   (define (checked ok? cls direct)
     (let ((class (string->symbol cls)) (method (string->symbol m)))
@@ -3417,7 +3422,7 @@
                   (and (fxzero? n)
                        (string=? cls "java.lang.StringBuilder")
                        (cond ((string=? m "toString") sb-str) ((string=? m "length") sb-length) (else #f))))))
-    (else #f)))
+    (else (checked jolt-some?-fn cls known))))
 (define (od-compile-host-call m target-form arg-forms cctx env next-slot max-box)
   (let* ((rcls (od-receiver-class cctx env target-form))
          (argc (length arg-forms))
@@ -3515,14 +3520,16 @@
            (else (or target sns))))))))
 
 (define (od-compile-host-static-call cls mem arg-forms cctx env next-slot max-box)
-  (let ((c (and (string? cls) (let ((r (resolve-class-hint cls))) (if (string? r) r cls)))))
-    (when (and (od-static-sig? cls mem (length arg-forms))
-               (not (and (equal? c "java.lang.String")
-                         (string=? mem "valueOf")
-                         (fx=? (length arg-forms) 1)
-                         (od-plain-ref-or-str? cctx env (car arg-forms)))))
-      (od-punt! cctx 'resolved-static)))
-  (let* ((avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
+  (let* ((c (and (string? cls) (let ((r (resolve-class-hint cls))) (if (string? r) r cls))))
+         ;; the overload the compiler picks for such an argument
+         (mem (cond ((and (equal? c "java.lang.String")
+                          (string=? mem "valueOf")
+                          (fx=? (length arg-forms) 1)
+                          (od-plain-ref-or-str? cctx env (car arg-forms)))
+                     "valueOf(Object)")
+                    ((od-static-sig? cls mem (length arg-forms)) (od-punt! cctx 'resolved-static))
+                    (else mem)))
+         (avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
          (n (vector-length avec))
          (hsite (host-static-site-make)))
     (od-apply-proc

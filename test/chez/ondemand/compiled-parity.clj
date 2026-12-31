@@ -63,6 +63,16 @@
          (e (String/valueOf ^chars (identity nil))) (e (String/valueOf nil))
          (e (.write (java.io.StringWriter.) ^chars (identity nil)))
          (remove-any (java.util.ArrayList. [1 8]) 1) (let [l (java.util.ArrayList. [1 8])] (.remove l 1) (vec l)))
+(defn value-of-any [x] (String/valueOf x))
+(defn printed [x] (let [b (java.io.ByteArrayOutputStream.)] (.print (java.io.PrintStream. b) x) (shown b)))
+(println "chars of unknown type" (shown (value-of-any (char-array "ok"))) (printed (char-array "ok")) (printed nil)
+         (let [f #(.append ^StringBuilder % %2)] (shown (f (StringBuilder.) (char-array "ok")))))
+
+;; a tag written as a call is evaluated, one that is a name is not
+(def ^{:tag 'String} quoted-tag "x")
+(def ^{:tag (symbol "String")} computed-tag "x")
+(def ^String/1 array-tag (into-array ["x"]))
+(println "tags" (:tag (meta #'quoted-tag)) (:tag (meta #'computed-tag)) (:tag (meta #'array-tag)))
 
 ;; a macro may return a fn
 (defn maker [] (fn [x] (+ x 100)))
