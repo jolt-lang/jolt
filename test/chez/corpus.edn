@@ -12716,6 +12716,24 @@
    :expected "{:into {\"A\" \"1\" \"B\" \"2\"} :get [\"1\" nil \"d\"] :count [2 2] :keys [[\"A\" \"B\"] [\"A\" \"B\"] [\"1\" \"2\"] [\"A\" \"B\"]] :empty [false true] :put [\"1\" nil] :remove [\"1\" nil] :absent [\"1\" nil] :value [true false] :contains [true false] :str #{\"{A=1, B=2}\" \"{B=2, A=1}\"} :map [true true] :seq #{[\"A\" \"1\"] [\"B\" \"2\"]} :child \"from the map\\n\"}"
    :actual "(let [pb (fn [& c] (ProcessBuilder. ^java.util.List (vec c)))
       env (fn ^java.util.Map [] (doto (.environment ^ProcessBuilder (pb \"true\")) (.clear) (.put \"A\" \"1\") (.put \"B\" \"2\")))]
+  {:into (into {} (env))
+   :get [(get (env) \"A\") (get (env) \"Z\") (.getOrDefault ^java.util.Map (env) \"Z\" \"d\")]
+   :count [(count (env)) (.size ^java.util.Map (env))]
+   :keys [(vec (sort (keys (env)))) (vec (sort (.keySet ^java.util.Map (env)))) (vec (sort (.values ^java.util.Map (env))))
+          (vec (sort (map key (.entrySet ^java.util.Map (env)))))]
+   :empty [(.isEmpty ^java.util.Map (env)) (.isEmpty ^java.util.Map (doto ^java.util.Map (env) (.clear)))]
+   :put [(.put ^java.util.Map (env) \"A\" \"3\") (.put ^java.util.Map (env) \"C\" \"3\")]
+   :remove [(.remove ^java.util.Map (env) \"A\") (.remove ^java.util.Map (env) \"Z\")]
+   :absent [(.putIfAbsent ^java.util.Map (env) \"A\" \"d\") (.putIfAbsent ^java.util.Map (env) \"Z\" \"d\")]
+   :value [(.containsValue ^java.util.Map (env) \"1\") (.containsValue ^java.util.Map (env) \"9\")]
+   :contains [(.containsKey ^java.util.Map (env) \"A\") (.containsKey ^java.util.Map (env) \"Z\")]
+   :str (conj #{\"{A=1, B=2}\" \"{B=2, A=1}\"} (str (env)))
+   :map [(instance? java.util.Map (env)) (= {\"A\" \"1\" \"B\" \"2\"} (env))]
+   :seq (set (map (juxt key val) (seq (env))))
+   :child (let [b (pb \"sh\" \"-c\" \"echo $GREETING\")]
+            (.put (.environment ^ProcessBuilder b) \"GREETING\" \"from the map\")
+            (slurp (.getInputStream (.start ^ProcessBuilder b))))})"
+   :portability :jvm}
   {:suite "java.lang / ProcessBuilder" :label "environment refuses a nil, and a name or value that would reach the child as something else"
    :expected "'[NullPointerException NullPointerException [IllegalArgumentException \"Invalid environment variable name: \\\"X=Y\\\"\"] [IllegalArgumentException \"Invalid environment variable name: \\\"X\\u0000Y\\\"\"] [IllegalArgumentException \"Invalid environment variable value: \\\"a\\u0000\\\"\"] [IllegalArgumentException \"Invalid environment variable name: \\\"X=Y\\\"\"] {\"A\" \"x=y\"}]"
    :actual "(let [t (fn [f] (try (f) :ok (catch Exception e [(symbol (.getSimpleName (class e))) (.getMessage e)])))
@@ -12740,6 +12758,12 @@
       err (fn [x] (t (fn [] (.redirectError ^ProcessBuilder (pb) ^java.lang.ProcessBuilder$Redirect x))))
       in (fn [x] (t (fn [] (.redirectInput ^ProcessBuilder (pb) ^java.lang.ProcessBuilder$Redirect x))))
       file (fn [x] (.file ^java.lang.ProcessBuilder$Redirect x))]
+  {:out (out from) :err (err from) :in [(in to) (in append)]
+   :right [(out append) (err java.lang.ProcessBuilder$Redirect/DISCARD) (in from)]
+   :files [(str (file from)) (str (file to)) (str (file append)) (file r) (file java.lang.ProcessBuilder$Redirect/INHERIT)
+           (instance? java.io.File (file java.lang.ProcessBuilder$Redirect/DISCARD))]
+   :nil (first (t (fn [] (java.lang.ProcessBuilder$Redirect/from nil))))})"
+   :portability :jvm}
   {:suite "java.lang / ProcessBuilder" :label "startPipeline refuses a redirect between two processes, and keeps the streams it joins to itself"
    :expected "'{:out [IllegalArgumentException \"builder redirectOutput() must be PIPE except for the last builder: redirect to write to file \\\"x\\\"\"] :in [IllegalArgumentException \"builder redirectInput() must be PIPE except for the first builder: redirect to read from file \\\"x\\\"\"] :missing IOException :none [] :joined [\"java.lang.ProcessBuilder$NullInputStream\" \"java.lang.ProcessBuilder$NullOutputStream\" \"\" \"HI\\n\"]}"
    :actual "(let [pb (fn ^ProcessBuilder [& c] (ProcessBuilder. ^java.util.List (vec c)))
@@ -12753,30 +12777,6 @@
    :joined (let [[a b] (line (pb \"echo\" \"hi\") (pb \"tr\" \"hi\" \"HI\"))]
              [(.getName (class (.getInputStream ^Process a))) (.getName (class (.getOutputStream ^Process b)))
               (slurp (.getInputStream ^Process a)) (slurp (.getInputStream ^Process b))])})"
-   :portability :jvm}
-  {:out (out from) :err (err from) :in [(in to) (in append)]
-   :right [(out append) (err java.lang.ProcessBuilder$Redirect/DISCARD) (in from)]
-   :files [(str (file from)) (str (file to)) (str (file append)) (file r) (file java.lang.ProcessBuilder$Redirect/INHERIT)
-           (instance? java.io.File (file java.lang.ProcessBuilder$Redirect/DISCARD))]
-   :nil (first (t (fn [] (java.lang.ProcessBuilder$Redirect/from nil))))})"
-   :portability :jvm}
-  {:into (into {} (env))
-   :get [(get (env) \"A\") (get (env) \"Z\") (.getOrDefault ^java.util.Map (env) \"Z\" \"d\")]
-   :count [(count (env)) (.size ^java.util.Map (env))]
-   :keys [(vec (sort (keys (env)))) (vec (sort (.keySet ^java.util.Map (env)))) (vec (sort (.values ^java.util.Map (env))))
-          (vec (sort (map key (.entrySet ^java.util.Map (env)))))]
-   :empty [(.isEmpty ^java.util.Map (env)) (.isEmpty ^java.util.Map (doto ^java.util.Map (env) (.clear)))]
-   :put [(.put ^java.util.Map (env) \"A\" \"3\") (.put ^java.util.Map (env) \"C\" \"3\")]
-   :remove [(.remove ^java.util.Map (env) \"A\") (.remove ^java.util.Map (env) \"Z\")]
-   :absent [(.putIfAbsent ^java.util.Map (env) \"A\" \"d\") (.putIfAbsent ^java.util.Map (env) \"Z\" \"d\")]
-   :value [(.containsValue ^java.util.Map (env) \"1\") (.containsValue ^java.util.Map (env) \"9\")]
-   :contains [(.containsKey ^java.util.Map (env) \"A\") (.containsKey ^java.util.Map (env) \"Z\")]
-   :str (conj #{\"{A=1, B=2}\" \"{B=2, A=1}\"} (str (env)))
-   :map [(instance? java.util.Map (env)) (= {\"A\" \"1\" \"B\" \"2\"} (env))]
-   :seq (set (map (juxt key val) (seq (env))))
-   :child (let [b (pb \"sh\" \"-c\" \"echo $GREETING\")]
-            (.put (.environment ^ProcessBuilder b) \"GREETING\" \"from the map\")
-            (slurp (.getInputStream (.start ^ProcessBuilder b))))})"
    :portability :jvm}
   {:suite "io / a child's output" :label "available and ready answer for what the child has written, before the first read and after it"
    :expected "{:before 6, :first 108, :after 5, :ready true, :line \"ine1\", :polled \"line1\\nline2\\nline3\\n\", :end 0, :eof -1}"
