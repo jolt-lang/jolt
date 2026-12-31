@@ -4149,6 +4149,7 @@
   {:suite "core / with-open" :label "body result" :expected ":r" :actual "(let [log (atom [])] (with-open [c {:close (fn [] (swap! log conj :closed))}] :r))" :portability :jvm}
   {:suite "core / with-open" :label "close runs" :expected "[:closed]" :actual "(let [log (atom [])] (with-open [c {:close (fn [] (swap! log conj :closed))}] :r) (deref log))" :portability :jvm}
   {:suite "core / with-open" :label "close on throw" :expected "[]" :actual "(let [log (atom [])] (try (with-open [c {:close (fn [] (swap! log conj :closed))}] (throw (ex-info \"boom\" {}))) (catch Exception e nil)) (deref log))" :portability :jvm}
+  {:suite "core / with-open" :label "a nil that is bound is a NullPointerException when it is closed" :expected "[:npe :npe]" :actual "(let [t (fn [f] (try (f) (catch NullPointerException _ :npe) (catch Exception e (ex-message e))))] [(t (fn [] (with-open [x nil] 1))) (t (fn [] (with-open [x nil] (throw (ex-info \"body\" {})))))])" :portability :jvm}
   {:suite "core / with-open" :label "nested close order" :expected "[:inner :outer]" :actual "(let [log (atom [])] (with-open [a {:close (fn [] (swap! log conj :outer))} b {:close (fn [] (swap! log conj :inner))}] :r) (deref log))" :portability :jvm}
   {:suite "core / with-open" :label "zero bindings" :expected ":r" :actual "(with-open [] :r)" :portability :common}
   {:suite "core / with-open" :label "binding visible" :expected "5" :actual "(with-open [c {:close (fn [] nil) :v 5}] (:v c))" :portability :jvm}
