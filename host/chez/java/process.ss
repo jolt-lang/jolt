@@ -3437,7 +3437,7 @@
     d))
 
 ;; --- java.lang.Runtime shutdown hooks ----------------------------------------
-;; addShutdownHook registers a Thread hook to run at jolt exit; babashka.process's
+;; addShutdownHook registers a Thread to start at jolt's exit; babashka.process's
 ;; `:shutdown` option registers one to kill the child if jolt dies mid-run.
 ;; The registry, the runner and the SIGTERM/SIGHUP watcher all live in
 ;; concurrency.ss — these are the JVM-shaped door onto them.
@@ -3511,12 +3511,9 @@
 
 (register-host-methods! "jolt-runtime"
   (list (cons "addShutdownHook"
-          (lambda (self hook)
-            (jolt-register-shutdown-hook! hook
-              (lambda () (let ((body (jolt-thread-body hook))) (when body (jolt-invoke body)))))
-            jolt-nil))
+          (lambda (self hook) (jolt-add-hook-thread! hook)))
         (cons "removeShutdownHook"
-          (lambda (self hook) (jolt-remove-shutdown-hook! hook)))
+          (lambda (self hook) (jolt-remove-hook-thread! hook)))
         (cons "availableProcessors" (lambda (self) (->num (jolt-available-processors))))
         ;; The memory trio, over Chez's own heap accounting: current-memory-bytes
         ;; is what the collector has reserved from the OS (the JVM's totalMemory)

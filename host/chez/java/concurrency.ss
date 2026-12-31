@@ -6836,17 +6836,24 @@
 ;;   - on SIGINT (^C), SIGTERM and SIGHUP, through the watcher thread further down;
 ;;   - on ^C while parked in park-until-interrupt without the watcher armed
 ;;     (jolt-pump-kih exits) — the fallback for a hook-free park.
-;; Once per process, in registration order, each hook isolated so one that
-;; throws cannot keep the rest from running.
+;; Once per process.
 ;;
-;; Entries are (key . thunk): the key is what removeShutdownHook matches on (the
-;; JVM hands back the same Thread object), and is the thunk itself for the
-;; anonymous jolt.host form.
+;; Entries are (key . hook), latest first. A program's HOOK is a java.lang.Thread, as on
+;; the JVM: all are started, in the order they were registered, and then all joined, so
+;; one can wait for what another does, and one that throws is reported as any thread's
+;; throw is. One of the runtime's own is a thunk, called on the exiting thread before
+;; them. The key is what removeShutdownHook matches on: the Thread, or the fn that
+;; jolt.host/add-shutdown-hook was given.
 (define jolt-shutdown-hooks (box '()))
 (define jolt-shutdown-mutex (make-mutex))
+;; #f until the hooks run, then who runs them (jolt-block-ctx: a thread or a fiber)
 (define jolt-shutdown-ran (box #f))
+;; the program's hooks, once they have been started
+(define jolt-shutdown-threads (box '()))
 
-(define (jolt-register-shutdown-hook! key thunk)
+(define (jolt-shutdown-late!) (throw-jvm 'IllegalStateException "Shutdown in progress"))
+;; REFUSED, called with the entries there are, answers why HOOK cannot be one, or #f.
+(define (jolt-register-shutdown-hook! key hook refused)
   ;; A program's hook is a second mutator: on a signal the watcher thread runs it
   ;; while the program's own threads are still running, and it can touch whatever
   ;; jolt value they can. That is what jolt-mt? guards. Flipping HERE is race-free
@@ -6856,9 +6863,33 @@
   ;; may be halfway through realizing a cell the hook goes on to force, and what it
   ;; published on the single-threaded path went out without a release fence.
   (jolt-mark-mt!)
-  (jolt-enlist-shutdown-hook! key thunk))
+  (let ((why (jolt-enlist-shutdown-hook! key hook refused)))
+    (cond ((not why) jolt-nil)
+          ((eq? why 'late) (jolt-shutdown-late!))
+          (else (throw-jvm 'IllegalArgumentException why)))))
 
-(define (jolt-add-shutdown-hook thunk) (jolt-register-shutdown-hook! thunk thunk))
+(define (jolt-add-shutdown-hook f)
+  (jolt-register-shutdown-hook! f (make-jthread f "shutdown hook") (lambda (entries) #f)))
+;; Runtime.addShutdownHook and removeShutdownHook, whose TH may be a (proxy [Thread] ...).
+(define (jolt-hook-thread th) (or (reify-delegate th) th))
+(define (jolt-hook-thread-check! th null-message)
+  (let ((t (jolt-hook-thread th)))
+    (cond ((jolt-nil? th) (throw-jvm 'NullPointerException null-message))
+          ((and (jhost? t) (string=? (jhost-tag t) "user-thread")) (void))
+          (else (throw-jvm 'ClassCastException
+                  (or (wrong-type-cast-message th "java.lang.Thread") jolt-nil))))))
+(define (jolt-add-hook-thread! th)
+  (jolt-hook-thread-check! th
+    "Cannot invoke \"java.lang.Thread.isAlive()\" because \"hook\" is null")
+  (jolt-register-shutdown-hook! th th
+    (lambda (entries)
+      (cond ((jthread-alive? (jhost-state (jolt-hook-thread th))) "Hook already running")
+            ((assq th entries) "Hook previously registered")
+            (else #f)))))
+(define (jolt-remove-hook-thread! th)
+  (when (unbox jolt-shutdown-ran) (jolt-shutdown-late!))
+  (jolt-hook-thread-check! th jolt-nil)
+  (jolt-remove-shutdown-hook! th))
 
 ;; A hook of the runtime's own: the JOLT_PROFILE reports and the block-count dump
 ;; a --profile-gen binary writes (sampler.ss, cli-core.ss). Every built binary's
@@ -6869,14 +6900,20 @@
 ;; middle of, so they are not a second mutator of anything the flag guards. They
 ;; run on the exiting thread, or on the watcher, which marks the process
 ;; multi-threaded as it wakes so that its own reads take the guarded paths.
-(define (jolt-add-runtime-shutdown-hook thunk) (jolt-enlist-shutdown-hook! thunk thunk))
-
-(define (jolt-enlist-shutdown-hook! key thunk)
-  (jolt-with-mutex jolt-shutdown-mutex
-    (set-box! jolt-shutdown-hooks (cons (cons key thunk) (unbox jolt-shutdown-hooks))))
-  ;; outside the mutex: arming takes it to test the watcher's flag
-  (jolt-arm-shutdown!)
+(define (jolt-add-runtime-shutdown-hook thunk)
+  (jolt-enlist-shutdown-hook! thunk thunk (lambda (entries) #f))
   jolt-nil)
+
+;; #f when it is enlisted, else why not: 'late once the hooks run, or what REFUSED answers.
+(define (jolt-enlist-shutdown-hook! key hook refused)
+  (let ((why (jolt-with-mutex jolt-shutdown-mutex
+               (let ((entries (unbox jolt-shutdown-hooks)))
+                 (cond ((unbox jolt-shutdown-ran) 'late)
+                       ((refused entries))
+                       (else (set-box! jolt-shutdown-hooks (cons (cons key hook) entries)) #f))))))
+    ;; outside the mutex: arming takes it to test the watcher's flag
+    (unless why (jolt-arm-shutdown!))
+    why))
 
 ;; #t when a hook keyed by KEY was registered and is now removed, matching
 ;; Runtime.removeShutdownHook's boolean.
@@ -6925,7 +6962,6 @@
 ;; Runs the hooks exactly once per process, whichever exit path gets here first.
 ;; The once-flag is flipped under the mutex together with taking the list, so a
 ;; SIGTERM landing while the main thread is already exiting cannot run them twice.
-;; jolt-shutdown-ran holds the id of the thread running them.
 ;;
 ;; A second thread that gets here while they are running WAITS, as the JVM blocks
 ;; a second System.exit caller: answering at once let it end the process with the
@@ -6933,42 +6969,54 @@
 ;; rather than the first caller's. Every caller ends the process once this
 ;; returns, so the runner is about to; the waiter gives it a moment to, and only
 ;; then goes on to end the process itself, so a runner that somehow does not end
-;; it cannot hang the process forever. The runner's own thread re-entering — a
-;; hook calling System/exit, which on the JVM blocks forever — returns at once.
+;; it cannot hang the process forever. A hook that calls System/exit, which blocks
+;; forever on the JVM, returns at once, and so ends the process.
 (define jolt-shutdown-done (box #f))
 (define (jolt-run-shutdown-hooks!)
-  (let* ((me (get-thread-id))
+  (let* ((me (jolt-block-ctx))
          (hooks (jolt-with-mutex jolt-shutdown-mutex
                   (and (not (unbox jolt-shutdown-ran))
                        (begin (set-box! jolt-shutdown-ran me)
-                              (reverse (unbox jolt-shutdown-hooks)))))))
+                              (map cdr (reverse (unbox jolt-shutdown-hooks))))))))
     (if hooks
-        (begin
-          (for-each (lambda (e) (guard (_ (#t #f)) ((cdr e)))) hooks)
+        (let-values (((own threads) (partition procedure? hooks)))
+          (for-each (lambda (thunk) (guard (_ (#t #f)) (thunk))) own)
+          (set-box! jolt-shutdown-threads (map jolt-hook-thread threads))
+          (let start ((ths threads) (started '()))
+            (if (pair? ths)
+                (start (cdr ths) (if (jolt-hook-start! (car ths)) (cons (car ths) started) started))
+                (for-each jolt-hook-join! started)))
           (for-each (lambda (p) (guard (_ (#t #f)) (delete-path! p)))
                     (jolt-with-mutex jolt-shutdown-mutex
                       (set-box! jolt-delete-on-exit-taken #t)
                       (unbox jolt-delete-on-exit-paths)))
           (set-box! jolt-shutdown-done #t))
-        (unless (eqv? (unbox jolt-shutdown-ran) me)
-          ;; polled, not a condition wait: this is the process ending, and a
-          ;; fiber's carrier may be the caller
-          (let ((tick (make-time 'time-duration 10000000 0)))
-            (let wait () (unless (unbox jolt-shutdown-done) (sleep tick) (wait)))
-            (let grace ((n 0)) (when (fx<? n 500) (sleep tick) (grace (fx+ n 1))))))))
+        (unless (or (eqv? (unbox jolt-shutdown-ran) me)
+                    (memq (current-thread-handle) (unbox jolt-shutdown-threads)))
+          (jolt-exit-wait-while (lambda () (not (unbox jolt-shutdown-done))))
+          (let ((end (mono-deadline 5000)))
+            (jolt-exit-wait-while (lambda () (not (mono-due? end))))))))
   jolt-nil)
+;; Polls, and sleeps with its carrier where a fiber may not park: whatever the program was
+;; in the middle of, its exit waits.
+(define (jolt-exit-wait-while more?)
+  (when (more?)
+    (guard (_ (#t (sleep (ms->duration 10)))) (jolt-pause-ms 10))
+    (jolt-exit-wait-while more?)))
+;; #f when TH cannot start, because it has already run as a thread of the program's.
+(define (jolt-hook-start! th)
+  (guard (_ (#t #f)) (record-method-dispatch th "start" jolt-nil) #t))
+;; Until the hook thread TH has ended, whatever interrupts this one.
+(define (jolt-hook-join! th)
+  (let* ((t (jolt-hook-thread th)) (st (jhost-state t)))
+    (guard (_ (#t #f))
+      (jolt-call-blocked-on t
+        (lambda ()
+          (jolt-cv-wait (vector-ref st 2) (vector-ref st 3) #f
+            (lambda (timed-out?) (if (jthread-alive? st) jolt-cv-again #t))))))
+    (jolt-exit-wait-while (lambda () (jthread-alive? st)))))
 ;; rt.ss's jolt-exit-process is defined before this file loads
 (set-box! jolt-exit-shutdown-runner jolt-run-shutdown-hooks!)
-
-;; What a java.lang.Thread runs (jthread-body), or #f (Thread() with no target is
-;; legal); TH may be a (proxy [Thread] ...). A shutdown hook is registered AS a Thread — that is the JVM's
-;; API — and the runner invokes its body directly on the thread doing the
-;; shutdown, rather than forking one thread per hook only to wait for it.
-(define (jolt-thread-body th)
-  (let ((t (or (reify-delegate th) th)))
-    (and (jhost? t)
-         (string=? (jhost-tag t) "user-thread")
-         (jthread-body (jhost-state t)))))
 
 ;; Every exit runs the hooks first, then flushes — a hook that prints must reach
 ;; the console like any other output. Guarded: a hook that throws, or a broken
