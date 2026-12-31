@@ -7,12 +7,12 @@
 ;;   char-reader  #(textual-input-port pending-lf?) FileReader / InputStreamReader
 ;;   char-writer  #(textual-output-port)           FileWriter / OutputStreamWriter
 ;;
-;; Buffered{Reader,Writer,Input,Output}Stream are buffering wrappers; Chez ports
-;; are already buffered, so their constructors return the wrapped stream.
-;;
 ;; Loaded after io.ss + natives-array.ss (uses make-jfile/slurp helpers + the
 ;; byte-array <-> bytevector bridge), and extends io.ss's reader-jhost? / slurp /
 ;; __close so the new readers/streams flow through slurp / line-seq / with-open.
+
+;; one constructor under a class's simple and full name
+(define (reg-ctor! names ctor) (for-each (lambda (n) (register-class-ctor! n ctor)) names))
 
 ;; --- byte input stream ------------------------------------------------------
 ;; The port is resolved through here rather than read straight out of the slot so
@@ -1362,10 +1362,12 @@
    (cons "lines" (lambda (self) (reader-line-stream self char-reader-held-line char-reader-line-across)))
    (cons "ready" char-reader-ready?)
    (cons "skip" (lambda (self n)
-                                 (reader-skip-check! n)
-                                 (let loop ((i 0) (k (jnum->exact n)))
-                                   (if (or (>= i k) (eof-object? (char-reader-get-char self))) (->num i)
-                                       (loop (+ i 1) k)))))
+                  (reader-skip-check! n)
+                  ;; of none, only a BufferedReader looks whether it is open
+                  (unless (char-reader-markless? self) (char-reader-live! self))
+                  (let loop ((i 0) (k (jnum->exact n)))
+                    (if (or (>= i k) (eof-object? (char-reader-get-char self))) (->num i)
+                        (loop (+ i 1) k)))))
    (cons "close" (lambda (self) (char-reader-close! self) jolt-nil))
    (cons "markSupported" (lambda (self) (not (char-reader-markless? self))))
    (cons "mark" (lambda (self limit)
@@ -1410,7 +1412,7 @@
 ;; NAME alone, so iface-method cannot answer the arity question for one; the
 ;; stored method is a plain procedure whose arity mask includes its own `self`,
 ;; so ask the procedure. A deftype's table is keyed by arity and iface-method
-;; already answered.
+;; already answered. A proxy that does not write the method has its base object's.
 (define (obj-has-method? obj name n)
   (if (jhost? obj)
       ;; a host shim's methods live in its tag table, not iface-method (which
@@ -1419,8 +1421,9 @@
       (let ((f (host-method-ref (jhost-tag obj) name)))
         (and f (host-arity-ok? f n #t)))
       (let ((m (iface-method obj name n)))
-        (and m (or (not (procedure? m))
-                   (logbit? (+ n 1) (procedure-arity-mask m)))))))
+        (if m
+            (or (not (procedure? m)) (logbit? (+ n 1) (procedure-arity-mask m)))
+            (let ((base (reify-delegate obj))) (and base (obj-has-method? base name n)))))))
 ;; A reify/proxy records the interfaces it was written against, and a
 ;; java.io.InputStream has a .read too — one that hands back BYTES. Decoding
 ;; those as characters would be a silent mojibake, so a value that declares
@@ -1697,8 +1700,11 @@
          (lambda (self . rest)
            (if (null? rest)
                (ra-read-char self)
-               (let-values (((buf off len) (reader-read-buf-args rest)))
-                 (->num (ra-read-into self buf off len)))))))
+               (begin
+                 ;; read(char[]) asks the array its length before it is about the reader
+                 (when (pair? (cdr rest)) (ra-open! self))
+                 (let-values (((buf off len) (reader-read-buf-args rest)))
+                   (->num (ra-read-into self buf off len))))))))
    (cons "readLine" (lambda (self) (or (ra-read-line self) jolt-nil)))
    (cons "lines" (lambda (self) (reader-line-stream self ra-held-line ra-read-line-across)))
    (cons "skip" (lambda (self n) (->num (ra-skip self (jolt-box-long n)))))
@@ -1730,6 +1736,70 @@
                                       (record-method-dispatch inner "close" jolt-nil)))
                          (lambda () (vector-set! st 2 #f)))))
                    jolt-nil))
+   (cons "toString" host-object-tostring)))
+
+;; --- java.io.CharArrayReader --------------------------------------------------
+;; state: #(array pos marked end), the array #f once closed. It is the program's own, read
+;; as it stands at each read.
+(define (char-array-reader? x) (and (jhost? x) (string=? (jhost-tag x) "char-array-reader")))
+(define (make-char-array-reader a off end)
+  (when (jolt-nil? a) (throw-null-array "buf"))
+  (unless (char-array-arg? a)
+    (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.io.CharArrayReader"))
+  (make-jstream "char-array-reader" (vector a off off (or end (ja-len a))) (new-stream-lock)))
+(reg-ctor! '("CharArrayReader" "java.io.CharArrayReader")
+  (case-lambda
+    ((a) (make-char-array-reader a 0 #f))
+    ((a off len)
+     (let* ((off (jolt-box-int off)) (len (jolt-box-int len)) (r (make-char-array-reader a off #f))
+            (n (vector-ref (jhost-state r) 3)))
+       (unless (and (<= 0 off n) (<= 0 len) (<= (+ off len) 2147483647))
+         (throw-jvm 'IllegalArgumentException jolt-nil))
+       (vector-set! (jhost-state r) 3 (min n (+ off len)))
+       r))))
+;; How many characters are left, or what a closed one raises.
+(define (char-array-reader-left self)
+  (let ((st (jhost-state self)))
+    (unless (vector-ref st 0) (io-throw "Stream closed"))
+    (fx- (vector-ref st 3) (vector-ref st 1))))
+;; Where it is, before it moves on by N.
+(define (char-array-reader-pass! self n)
+  (let* ((st (jhost-state self)) (at (vector-ref st 1)))
+    (vector-set! st 1 (fx+ at n))
+    at))
+(define (char-array-reader-read self . rest)
+  (define (array) (vector-ref (jhost-state self) 0))
+  (if (null? rest)
+      (if (fx=? (char-array-reader-left self) 0)
+          -1
+          (->num (char-or-unit->integer (ja-ref (array) (char-array-reader-pass! self 1)))))
+      (begin
+        ;; read(char[]) asks the array its length before it is about the reader
+        (when (pair? (cdr rest)) (char-array-reader-left self))
+        (let-values (((buf off len) (reader-read-buf-args rest)))
+          (let* ((left (char-array-reader-left self)) (n (min left len)))
+            (cond ((and (fx=? left 0) (> len 0)) -1)
+                  (else (sys-arraycopy (array) (char-array-reader-pass! self n) buf off n)
+                        (->num n))))))))
+(register-host-methods! "char-array-reader"
+  (list
+   (cons "read" (with-charbuffer-read char-array-reader-read))
+   (cons "skip" (lambda (self n)
+                  (let ((k (max 0 (min (jolt-box-long n) (char-array-reader-left self)))))
+                    (char-array-reader-pass! self k)
+                    (->num k))))
+   (cons "ready" (lambda (self) (fx>? (char-array-reader-left self) 0)))
+   (cons "markSupported" (lambda (self) #t))
+   (cons "mark" (lambda (self limit)
+                  (jolt-box-int limit)
+                  (char-array-reader-left self)
+                  (vector-set! (jhost-state self) 2 (char-array-reader-pass! self 0))
+                  jolt-nil))
+   (cons "reset" (lambda (self)
+                   (char-array-reader-left self)
+                   (vector-set! (jhost-state self) 1 (vector-ref (jhost-state self) 2))
+                   jolt-nil))
+   (cons "close" (lambda (self) (vector-set! (jhost-state self) 0 #f) jolt-nil))
    (cons "toString" host-object-tostring)))
 
 ;; --- the java.io classes a reify/proxy extends ------------------------------
@@ -2195,8 +2265,6 @@
          (let ((v (jolt-array-vec x))) (if (bytevector? v) v (na-bytearray->bv x))))
         (else (throw-jvm (quote ClassCastException) "expected a byte array"))))
 
-(define (reg-ctor! names ctor) (for-each (lambda (n) (register-class-ctor! n ctor)) names))
-
 ;; Every file-opening constructor here opens through this, so a failure arrives
 ;; as the JVM's java.io.FileNotFoundException rather than a raw Chez condition.
 ;; The guard and the classification live in io.ss, which loads first, because
@@ -2252,16 +2320,19 @@
 ;; constructing the base as the wrapped stream itself gives that inheritance,
 ;; and proxy-super reaches the wrapped stream's implementation too. The JDK
 ;; constructors are protected, but proxy construction is how they are reached.
-(reg-ctor! '("FilterInputStream" "java.io.FilterInputStream")
-  (lambda args
-    (unless (= (length args) 1)
-      (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.io.FilterInputStream"))
-    (car args)))
-(reg-ctor! '("FilterOutputStream" "java.io.FilterOutputStream")
-  (lambda args
-    (unless (= (length args) 1)
-      (throw-jvm 'IllegalArgumentException "No matching ctor found for class java.io.FilterOutputStream"))
-    (car args)))
+;; FilterReader and FilterWriter are the same, and refuse nil.
+(define (reg-filter-ctor! name takes-nil?)
+  (let ((fqn (string-append "java.io." name)))
+    (reg-ctor! (list name fqn)
+      (lambda args
+        (unless (= (length args) 1)
+          (throw-jvm 'IllegalArgumentException (string-append "No matching ctor found for class " fqn)))
+        (when (and (not takes-nil?) (jolt-nil? (car args))) (throw-jvm 'NullPointerException jolt-nil))
+        (car args)))))
+(reg-filter-ctor! "FilterInputStream" #t)
+(reg-filter-ctor! "FilterOutputStream" #t)
+(reg-filter-ctor! "FilterReader" #f)
+(reg-filter-ctor! "FilterWriter" #f)
 (reg-ctor! '("FileInputStream" "java.io.FileInputStream")
   (lambda (src . _)
     (open-file-guarded src
@@ -4312,7 +4383,7 @@
 ;; a char-reader joins the reader-jhost set (drain-reader / line-seq read it via
 ;; its .read method).
 (let ((prev reader-jhost?))
-  (set! reader-jhost? (lambda (x) (or (char-reader? x) (reader-adapter? x) (piped-reader? x) (prev x)))))
+  (set! reader-jhost? (lambda (x) (or (char-reader? x) (reader-adapter? x) (piped-reader? x) (char-array-reader? x) (prev x)))))
 
 ;; Drain a char-reader in BLOCKS.
 ;;
@@ -4651,6 +4722,7 @@
             ((and (reader-jhost? x)
                   (not (and (string=? (jhost-tag x) "string-reader") (string-reader-buffered? x))))
              (make-reader-adapter x))
+            ((char-array-arg? x) (make-reader-adapter (make-char-array-reader x 0 #f)))
             ((in-stream? x) (make-char-reader (charset-input-port (in-stream-text-port x) enc "reader") x))
             ;; a byte[] is a ByteArrayInputStream decoded as UTF-8 on the JVM.
             ;; It used to fall through to the seq arm in io.ss and read as the
@@ -4734,6 +4806,7 @@
                 (else (jio-extended x "make-writer" opts (lambda () (apply prev x opts)))))))))
 ;; re-bound: the clojure.java.io vars hold the VALUE these names had when io.ss
 ;; ran, so a set! above would not reach them.
+(def-var! "clojure.java.io" "reader" jolt-io-reader)
 (def-var! "clojure.java.io" "writer" jolt-io-writer)
 
 ;; io/make-parents: create the parent directories of the last path segment.
@@ -5945,7 +6018,7 @@
             (begin (put-string out s 0 n) (loop)))))))
 ;; java.io.Reader.transferTo is every Reader's
 (for-each (lambda (tag) (register-host-methods! tag (list (cons "transferTo" reader-transfer-to!))))
-          '("char-reader" "string-reader" "reader-adapter" "pushback-reader"
+          '("char-reader" "string-reader" "char-array-reader" "reader-adapter" "pushback-reader"
             "line-numbering-pushback-reader"))
 (register-host-methods! "piped-reader"
   (list

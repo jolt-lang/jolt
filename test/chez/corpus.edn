@@ -7787,6 +7787,20 @@
            #(java.io.BufferedOutputStream. nil) #(java.io.PushbackInputStream. nil)
            #(java.io.BufferedInputStream. nil 0) #(java.io.BufferedOutputStream. nil 0)]))"
    :portability :jvm}
+  {:suite "host-interop / java.io.Reader" :label "a proxy over FilterReader, FilterWriter or a Reader class has what the class does"
+   :expected "'{:read 97 :slurp \"abc\" :write \"ab\" :string-reader [\"ab\" \"ab\" [\"ab\"]] :nil [NullPointerException NullPointerException]}"
+   :actual "(let [out (java.io.StringWriter.)
+      made (fn [f] (try (f) (catch Exception e (symbol (.getSimpleName (class e))))))
+      text (fn [] (proxy [java.io.StringReader] [\"ab\"]))]
+  {:read (.read ^java.io.Reader (proxy [java.io.FilterReader] [(java.io.StringReader. \"abc\")]))
+   :slurp (slurp (proxy [java.io.FilterReader] [(java.io.StringReader. \"abc\")]))
+   :write (do (doto ^java.io.Writer (proxy [java.io.FilterWriter] [out]) (.write \"a\") (.write (int \\b)) (.flush))
+              (str out))
+   :string-reader [(slurp (text))
+                   (let [w (java.io.StringWriter.)] (clojure.java.io/copy (text) w) (str w))
+                   (vec (line-seq (clojure.java.io/reader (text))))]
+   :nil [(made #(proxy [java.io.FilterReader] [nil])) (made #(proxy [java.io.FilterWriter] [nil]))]})"
+   :portability :jvm}
   {:suite "interop / java.io streams" :label "FileOutputStream then FileInputStream round-trip" :expected "90" :actual "(let [f (java.io.File/createTempFile \"jcat\" \".t\") o (java.io.FileOutputStream. f)] (.write o (byte-array [90])) (.close o) (let [in (java.io.FileInputStream. f) b (.read in)] (.close in) (.delete f) b))" :portability :jvm}
   {:suite "interop / java.io streams" :label "transferTo and a PrintStream write to a stream as any caller does, so its count and its refusals hold"
    :expected "[[3 6 6] \"Stream Closed\" \"no current ZIP entry\" \"write beyond end of stream\" [:taken true]]"
@@ -7823,6 +7837,61 @@
      (.close buffered)
      (.close bare)
      [(try (.read buffered) (catch java.io.IOException e (.getMessage e))) (.read bare)])])"
+   :portability :jvm}
+  {:suite "host-interop / java.io.Reader" :label "a CharArrayReader reads the program's own array, and io/reader of a char[] is a BufferedReader over one"
+   :expected "'{:read [98 2 \"cd\" 0 -1] :in-place 120 :range \"bc\" :bad IllegalArgumentException :skip [0 3 0] :ready [true false] :mark [97 98 97] :closed \"Stream closed\" :class [\"java.io.CharArrayReader\" true false] :lines [\"a\" \"b\"] :buffered [true false \"skip value is negative\"]}"
+   :actual "(let [r (fn ^java.io.CharArrayReader [s] (java.io.CharArrayReader. (char-array s)))
+      message (fn [f] (try (f) (catch Exception e (.getMessage e))))]
+  {:read (let [in (doto (r \"abcd\") (.read)) buf (char-array 2)]
+           [(.read in) (.read in buf) (String. buf) (.read in buf 0 0) (.read in buf)])
+   :in-place (let [a (char-array \"abc\") in (java.io.CharArrayReader. a)]
+               (aset a 0 \\x)
+               (.read in))
+   :range (slurp (java.io.CharArrayReader. (char-array \"abcd\") 1 2))
+   :bad (try (java.io.CharArrayReader. (char-array \"abcd\") 5 1)
+             (catch IllegalArgumentException e (symbol (.getSimpleName (class e)))))
+   :skip (let [in (r \"abc\")] [(.skip in -1) (.skip in 9) (.skip in 9)])
+   :ready (let [in (r \"a\")] [(.ready in) (do (.read in) (.ready in))])
+   :mark (let [in (r \"ab\")]
+           (.mark in 0)
+           [(.read in) (.read in) (do (.reset in) (.read in))])
+   :closed (message #(.read (doto (r \"a\") (.close))))
+   :class [(.getName (class (r \"a\"))) (instance? java.io.Reader (r \"a\")) (instance? java.io.BufferedReader (r \"a\"))]
+   :lines (vec (line-seq (clojure.java.io/reader (char-array \"a\\nb\"))))
+   :buffered (let [in (clojure.java.io/reader (char-array \"a\"))]
+               [(.ready in) (do (.read in) (.ready in)) (message #(.skip in -1))])})"
+   :portability :jvm}
+  {:suite "host-interop / java.io.Reader" :label "a bulk read of a PushbackReader takes what was pushed back and makes one read of the wrapped reader"
+   :expected "'{:asked [[1 4] [0 5]] :counts [5 1] :text \"xabcd\" :closed [\"Stream closed\" \"Stream closed\"]}"
+   :actual "(let [asked (atom []) left (atom \"abcde\")
+      source (proxy [java.io.Reader] []
+               (read ([] -1)
+                     ([buf off len]
+                      (swap! asked conj [off len])
+                      (let [n (min len (count @left))]
+                        (dotimes [i n] (aset ^chars buf (+ off i) (nth @left i)))
+                        (swap! left subs n)
+                        (if (zero? n) -1 n))))
+               (close []))
+      in (doto (java.io.PushbackReader. source) (.unread (int \\x)))
+      buf (char-array 5)
+      message (fn [f] (try (f) (catch Exception e (.getMessage e))))
+      first-read (.read in buf)
+      text (String. buf)]
+  {:counts [first-read (.read in buf)]
+   :text text
+   :asked @asked
+   :closed (mapv (fn [^java.io.Reader r] (.close r) (message #(.read r buf 0 99)))
+                 [in (java.io.BufferedReader. source)])})"
+   :portability :jvm}
+  {:suite "host-interop / java.io.Reader" :label "a surrogate put back into a PushbackReader is read as its code unit"
+   :expected "[55357 55357 97]"
+   :actual "(let [r (java.io.PushbackReader. (java.io.StringReader. \"a\") 2)
+      high (char 0xD83D)]
+  (.unread r (char-array [high]))
+  (let [one (.read r)]
+    (.unread r (int high))
+    [one (.read r) (.read r)]))"
    :portability :jvm}
   {:suite "clojure.edn / unknown tags" :label "unknown tag throws naming the tag" :expected "\"No reader function for tag foobar\"" :actual "(do (require (quote [clojure.edn :as e1])) (try (e1/read-string \"#foobar 1\") (catch Exception e (ex-message e))))" :portability :common}
   {:suite "clojure.edn / unknown tags" :label "object tag throws naming the tag" :expected "\"No reader function for tag object\"" :actual "(do (require (quote [clojure.edn :as e2])) (try (e2/read-string \"#object [1 2 3]\") (catch Exception e (ex-message e))))" :portability :common}
@@ -12724,7 +12793,7 @@
   {:suite "namespaces" :label "find-ns, create-ns, in-ns and remove-ns take a symbol, not a namespace" :expected "[:ClassCastException :ClassCastException :ClassCastException :ClassCastException :NullPointerException true]" :actual "(let [n (create-ns 'corpus.ns.strict) id identity e (fn [f] (try (f) (catch Throwable t (keyword (.getSimpleName (class t))))))] [(e #(find-ns (id n))) (e #(create-ns (id n))) (e #(in-ns (id n))) (e #(remove-ns (id n))) (e #(remove-ns (id nil))) (= n (remove-ns 'corpus.ns.strict))])" :portability :jvm}
   {:suite "io / Reader read contract" :label "PushbackReader.skip takes what is pushed back first, then skips the reader under it" :expected "[[3 108 2 0 -1] [:IllegalArgumentException \"skip value is negative\"] [:IOException \"Stream closed\"] [3 2 1 10] [:IllegalArgumentException \"skip value is negative\"]]" :actual "(let [pb (fn [s] (java.io.PushbackReader. (java.io.StringReader. s) 4)) e (fn [f] (try (f) (catch Throwable t [(keyword (.getSimpleName (class t))) (ex-message t)])))] [(let [r (pb \"hello\")] (.unread r (int \\x)) [(.skip r 3) (.read r) (.skip r 9) (.skip r 1) (.read r)]) (e #(.skip (pb \"a\") -1)) (e #(.skip (doto (pb \"a\") .close) 0)) (let [r (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"a\\nb\\nc\"))] [(.skip r 3) (.getLineNumber r) (.getColumnNumber r) (.read r)]) (e #(.skip (java.io.InputStreamReader. (java.io.ByteArrayInputStream. (byte-array 3))) -1))])" :portability :jvm}
   {:suite "io / Reader read contract" :label "every method of a closed file reader is an IOException, Stream closed: a line-seq read after its with-open, readLine, mark and reset included"
-   :expected "[\"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\"]"
+   :expected "[\"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\"]"
    :actual "(do (require '[clojure.java.io :as io])
     (let [f (java.io.File/createTempFile \"io-closed\" \".txt\")
           told (fn [g] (try (g) (catch java.io.IOException e (.getMessage e))))
@@ -12743,6 +12812,7 @@
                      (told #(.read (closed) (char-array 3)))
                      (told #(.read (closed) (char-array 3) 0 0))
                      (told #(.skip (closed) 1))
+                     (told #(.skip (closed) 0))
                      (told #(.ready (closed)))
                      (told #(.mark (closed) 5))
                      (told #(.reset (closed)))]]

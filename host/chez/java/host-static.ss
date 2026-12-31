@@ -347,6 +347,8 @@
     ("chm" "remove" 1 2)
     ("immutable-list" "toArray" 0 1)
     ("calendar" "set" 2 3 5 6)
+    ("char-array-reader" "mark" 1)
+    ("char-array-reader" "read" 0 1 3)
     ("char-reader" "mark" 1)
     ("char-reader" "read" 0 1 3)
     ("char-writer" "append" 1 3)

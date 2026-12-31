@@ -176,6 +176,7 @@
 (guard-stream-methods! "reader-adapter" '("transferTo") '() reader-soon
   (list (cons "read" (case-lambda ((self) (reader-adapter-holds-char? self)) ((self . args) #f)))))
 (guard-stream-methods! "string-reader" '("transferTo") '() reader-soon '())
+(guard-stream-methods! "char-array-reader" '("transferTo") '() reader-soon '())
 (guard-stream-methods! "pushback-reader" '("transferTo") '() reader-soon
   (list (cons "read" (case-lambda ((self) (pushback-reader-holds-char? self)) ((self . args) #f)))
         (cons "unread" (lambda args #t))))

@@ -2933,6 +2933,27 @@
   (if (or (jrec? rdr) (jreify? rdr))
       (and (iface-method rdr "close" #f) #t)
       #t))
+;; The three parts of a bulk read. What was pushed back goes to BUF first: how many.
+(define (pbr-read-pushed! st buf off len)
+  (let loop ((i 0) (pushed (vector-ref st 1)))
+    (if (or (null? pushed) (>= i len))
+        (begin (vector-set! st 1 pushed) i)
+        (begin (ja-set! buf (+ off i) (unit->jolt-char (char->cp (car pushed)))) (loop (+ i 1) (cdr pushed))))))
+(define (pbr-read-inner! st buf off len)
+  (reader-adapter-inner-read (vector-ref st 0) buf off len))
+;; A LineNumberReader's: its first character may block, the rest are only what the
+;; wrapped reader has, and each is counted. LineNumberingPushbackReader overrides read()
+;; alone, so no column moves. A reader found at its end has ended its line.
+(define (pbr-read-lines! st buf off len)
+  (jnum->exact
+    (let ((asked? #f))
+      (reader-fill-available! buf off len
+        (lambda ()
+          (let ((u (pbr-next st #t)))
+            (if (or (jolt-nil? u) (< (jnum->exact u) 0))
+                (begin (unless asked? (pbr-end-line! st)) (eof-object))
+                (begin (set! asked? #t) (unit->jolt-char (jnum->exact u))))))
+        (lambda () (reader-ready? (vector-ref st 0)))))))
 (define (pbr-ready? self)
   (let ((st (jhost-state self)))
     (pbr-open! st)
@@ -2976,34 +2997,19 @@
                        (vector-set! st 6 #f)
                        (vector-set! st 4 (+ 1 (vector-ref st 4)))))
                 c))
-            ;; a bulk read's: LineNumberingPushbackReader overrides read() alone,
-            ;; so it moves no column
-            (define (read1-raw st)
-              (if (vector-ref st 2) (pbr-next st #t) (read-unit (vector-ref st 0))))
             (pbr-open! (jhost-state self))
             (if (null? rest)
                 (read1)
                 ;; .read(cbuf, off, len) -> what is pushed back, and then, with room
-                ;; left, one bulk read of the wrapped reader: its first character may
-                ;; block, the rest are only what it has. Count, or -1 at immediate EOF;
-                ;; a wrapped reader found at its end has ended its line, whatever the
-                ;; pushback gave.
+                ;; left, one bulk read of the wrapped reader. Count, or -1 at
+                ;; immediate EOF.
                 (let-values (((cbuf off len) (reader-read-buf-args rest)))
-                  (let ((st (jhost-state self)) (asked? #f))
-                    (reader-fill-available! cbuf off len
-                      (lambda ()
-                        (let ((pushed (vector-ref st 1)))
-                          (if (pair? pushed)
-                              (begin (vector-set! st 1 (cdr pushed))
-                                     (integer->char (jnum->exact (car pushed))))
-                              (let ((u (read1-raw st)))
-                                (if (or (jolt-nil? u) (< (jnum->exact u) 0))
-                                    (begin (unless asked? (pbr-end-line! st)) (eof-object))
-                                    (begin (set! asked? #t)
-                                           (integer->char (jnum->exact u))))))))
-                      (lambda ()
-                        (or (pair? (vector-ref st 1)) (not asked?)
-                            (reader-ready? (vector-ref st 0)))))))))))
+                  (let* ((st (jhost-state self)) (pushed (pbr-read-pushed! st cbuf off len)))
+                    (if (>= pushed len)
+                        (->num pushed)
+                        (let ((n ((if (vector-ref st 2) pbr-read-lines! pbr-read-inner!)
+                                  st cbuf (+ off pushed) (- len pushed))))
+                          (->num (cond ((>= n 0) (+ pushed n)) ((= pushed 0) -1) (else pushed)))))))))))
         (cons "markSupported" (lambda (self) #f))
         (cons "mark" (lambda (self limit) (pbr-no-mark)))
         (cons "reset" (lambda (self) (pbr-no-mark)))
@@ -3018,7 +3024,7 @@
                 (let loop ((i (- (+ off len) 1)) (acc (vector-ref st 1)))
                   (if (< i off)
                       (vector-set! st 1 acc)
-                      (loop (- i 1) (cons (->num (char->integer (ja-ref ch i))) acc)))))
+                      (loop (- i 1) (cons (->num (char->cp (ja-ref ch i))) acc)))))
               (cond
                 ;; unread(char[] cbuf, off, len) — push cbuf[off,off+len) so cbuf[off]
                 ;; reads back first (the list head).
@@ -3030,7 +3036,7 @@
                 (else
                  (pbr-room! st 1)
                  (vector-set! st 4 (- (vector-ref st 4) 1))
-                 (vector-set! st 1 (cons (if (char? ch) (->num (char->integer ch)) ch) (vector-ref st 1)))))
+                 (vector-set! st 1 (cons (if (number? ch) ch (->num (char->cp ch))) (vector-ref st 1)))))
               (vector-set! st 6 (vector-ref st 7)))
             jolt-nil))
         ;; java.io.PushbackReader.close() is `in.close()` — it closes the reader it
@@ -4517,7 +4523,7 @@
                            => (lambda (c) (jch-isa? c "java.io.BufferedReader")))
                           ((not (reader-jhost? val)) #f)
                           ((pushback-reader-tag? (jhost-tag val)) #f)
-                          ((string=? (jhost-tag val) "piped-reader") #f)
+                          ((member (jhost-tag val) '("piped-reader" "char-array-reader")) #f)
                           ((string=? (jhost-tag val) "string-reader") (string-reader-buffered? val))
                           (else #t)))
                    (else 'none))))
