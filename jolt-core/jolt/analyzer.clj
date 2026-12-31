@@ -50,7 +50,8 @@
                                                *macro-run-box* analysis-error
                                                resolve-error as-analysis-diagnostic
                                                current-form-position deny-private
-                                               deny-macro-value check-def-form]]
+                                               deny-macro-value check-def-form check-macro-name
+                                               binding-vector binding-name check-catch-clause]]
             [jolt.analyzer.hints :refer [fn-name+defn-var baked-def-name def-tag-meta
                                          recur-prim-args add-hint tag->nkind jtag-node
                                          add-jclass loop-boolean-prims set-field-node
@@ -165,28 +166,11 @@
 
 
 
-(defn- binding-vector
-  "The binding vector of a (let*|loop*|letfn* [...] body*) form, as a Clojure vector."
-  [items]
-  (let [bvec (nth items 1 nil)]
-    (when-not (form-vec? bvec)
-      (analysis-error :analyze/invalid-binding "Bad binding form, expected vector"))
-    (vec (form-vec-items bvec))))
-
 (defn- analyze-bindings [ctx bvec env]
-  ;; Checked BEFORE the walk, because the walk reads pairs: an odd vector sent
-  ;; (nth bvec (inc i)) past the end and the user got the raw fault that came
-  ;; back — "java.lang.IndexOutOfBoundsException: index out of bounds" as the
-  ;; compile error for (let [a 1 b] a). The reference reports the binding form.
-  (when (odd? (count bvec))
-    (analysis-error :analyze/invalid-binding
-                    "Bad binding form, expected matched symbol expression pairs"))
   (loop [i 0 env env pairs []]
     (if (< i (count bvec))
-      (let [bsym (nth bvec i)]
-        (when-not (form-sym? bsym)
-          (analysis-error :analyze/invalid-binding
-                          "Bad binding form, expected symbol"))
+      (let [bsym (nth bvec i)
+            nm (binding-name bsym)]
         (if (get (form-sym-meta bsym) :jolt/mutable-field)
           (recur (+ i 2) (add-place env bsym (nth bvec (inc i)) gen-name) pairs)
           (let [fi (fi-tag-class ctx bsym)
@@ -196,7 +180,7 @@
                                         (analyze ctx (if fi
                                                        (fi-adapt-form fi (nth bvec (inc i)))
                                                        (nth bvec (inc i)))
-                                                 (assoc env :def-name (form-sym-name bsym))))]
+                                                 (assoc env :def-name nm)))]
             (recur (+ i 2) env* (conj pairs pair)))))
       [pairs env])))
 
@@ -459,15 +443,7 @@
                       "finally clause must be last in try expression"))
     (cond
       (= hname "catch")
-        (let [cl (vec (form-elements c))]
-          ;; (catch class binding body*) — binding (3rd elem) MUST be a symbol.
-          ;; Validate eagerly (plain throw, NOT uncompilable, so it's a real
-          ;; error rather than a compile->interpret punt) instead of letting
-          ;; form-sym-name crash on a non-symbol.
-          (when (or (< (count cl) 3) (not (form-sym? (nth cl 2))))
-            (analysis-error :analyze/invalid-try
-                          "Unable to parse catch clause; expected (catch class binding body*)"))
-          (update acc :catches conj cl))
+        (update acc :catches conj (check-catch-clause c))
       (= hname "finally")
         (assoc acc :finally? true :finally (rest (vec (form-elements c))))
       :else
@@ -531,7 +507,7 @@
   (let [env   (if (wraps? (:here env) :letfn) (wrapper-env ctx form env) env)
         bvec  (binding-vector items)
         n     (quot (count bvec) 2)
-        names (mapv (fn [i] (form-sym-name (nth bvec (* 2 i)))) (range n))
+        names (mapv (fn [i] (binding-name (nth bvec (* 2 i)))) (range n))
         env*  (add-locals env names)
         [pairs inits] (lift-captured (mapv (fn [i] (analyze ctx (nth bvec (inc (* 2 i))) env*)) (range n)))]
     (captured-node pairs
@@ -602,7 +578,7 @@
           :else [init (assoc node-meta :jolt/num-ret :none)])))
 
 (defn- analyze-def [ctx items env]
-  (check-def-form items)
+  (check-def-form ctx items)
   (let [name-sym (nth items 1)
         nm (form-sym-name name-sym)
         cur (compile-ns ctx)
@@ -834,6 +810,7 @@
 ;; does: def the expander fn, then mark the var a macro at runtime so later
 ;; forms expand it. Strip a leading docstring / attr-map, as defmacro allows.
 (defn- analyze-defmacro [ctx items env]
+  (check-macro-name ctx items)
   (let [name-sym (nth items 1)
         nm (form-sym-name name-sym)
         cur (compile-ns ctx)
@@ -1402,6 +1379,11 @@
     ;; (new Class args*) — explicit constructor.
     (and (= hname "new") (>= (count items) 2) (form-sym? (nth items 1)))
       (analyze-ctor ctx (form-sym-name (nth items 1)) form (drop 2 items) env)
+    (= hname "new")
+      (analysis-error :analyze/unsupported-special-form
+                      (if (< (count items) 2)
+                        "wrong number of arguments, expecting: (new Classname args...)"
+                        (str "Unable to resolve classname: " (pr-str (nth items 1)))))
     ;; (. target member arg*) — the `.` special form.
     (= hname ".")
       (stamp-pos (analyze-dot ctx items env) form)

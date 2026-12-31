@@ -84,7 +84,9 @@
 (defmacro cond [& clauses]
   (if (empty? clauses)
     nil
-    `(if ~(first clauses) ~(nth clauses 1) (cond ~@(drop 2 clauses)))))
+    (if (next clauses)
+      `(if ~(first clauses) ~(nth clauses 1) (cond ~@(drop 2 clauses)))
+      (throw (new IllegalArgumentException "cond requires an even number of forms")))))
 
 ;; import is a MACRO like the JVM's: its specs are never evaluated, so
 ;; (import [java.nio.file Paths]) works bare — under strict resolution the
@@ -94,7 +96,13 @@
 ;; work happens in __import (host/chez/ns.ss).
 (defmacro import [& specs]
   `(clojure.core/__import
-     ~@(map (fn [s] (if (and (seq? s) (= 'quote (first s))) s (list 'quote s)))
+     ~@(map (fn [s]
+              (cond
+                (and (seq? s) (= 'quote (first s))) s
+                (or (symbol? s) (sequential? s)) (list 'quote s)
+                :else (throw (new IllegalArgumentException
+                                  (str "import takes a class name or a (package Class*) list, got: "
+                                       (pr-str s))))))
             specs)))
 
 ;; Threading: a list form threads x in as the first (->) or last (->>) arg; a bare
@@ -254,7 +262,7 @@
     (if (< i (count pat))
       (let* [elem (nth pat i)]
         (if (= elem :as)
-          (destructure-indexed pat g (+ i 2) idx (destructure-binding (nth pat (inc i)) g a))
+          (destructure-indexed pat g (+ i 2) idx (destructure-binding (nth pat (inc i) nil) g a))
           (destructure-indexed pat g (inc i) (inc idx)
                                (destructure-binding elem `(nth ~g ~idx nil) a))))
       a)))
@@ -271,9 +279,9 @@
       (let* [elem (nth pat i)]
         (cond
           (destructure-amp? elem)
-            (destructure-seq-walk pat g gs (+ i 2) true (destructure-binding (nth pat (inc i)) gs a))
+            (destructure-seq-walk pat g gs (+ i 2) true (destructure-binding (nth pat (inc i) nil) gs a))
           (= elem :as)
-            (destructure-seq-walk pat g gs (+ i 2) rest? (destructure-binding (nth pat (inc i)) g a))
+            (destructure-seq-walk pat g gs (+ i 2) rest? (destructure-binding (nth pat (inc i) nil) g a))
           rest?
             (throw (new Exception "Unsupported binding form, only :as can follow & parameter"))
           :else
@@ -504,7 +512,7 @@
       (symbol? pat) (conj (conj acc pat) init)
       (vector? pat) (destructure-vector pat init acc)
       (map? pat) (destructure-map pat init acc)
-      :else (throw (IllegalArgumentException. (str "unsupported destructuring pattern: " (pr-str pat)))))))
+      :else (throw (new Exception (str "Unsupported binding form: " pat))))))
 
 (def destructure
  (fn* destructure [bindings]
@@ -526,6 +534,19 @@
                        :jolt.error/type :analysis-error}))
       (ploop 0 [])))))
 
+;; The reference's assert-args for the macros of this tier (30-macros has the macro
+;; itself): FORM needs WHAT, and the message names the macro, *ns* and the form's line
+;; exactly as clojure.core's does.
+(def ^:private refuse-form
+  (fn* refuse-form [form what]
+    (throw (new IllegalArgumentException
+                (str (first form) " requires " what " in " *ns* ":" (:line (meta form)))))))
+
+;; Made before the binding form is read.
+(def ^:private check-binding-vector
+  (fn* check-binding-vector [form bindings]
+    (if (vector? bindings) nil (refuse-form form "a vector for its binding"))))
+
 ;; let desugars destructuring patterns to plain bindings (via destructure) so the
 ;; COMPILER sees only plain symbols — analyze-bindings rejects patterns as
 ;; uncompilable, relying on this macro to have expanded them.
@@ -533,6 +554,7 @@
 ;; a later init can reference an earlier destructured name. Splice via [~@..] so the
 ;; binding vector is a tuple form (destructure returns a pvec), not a pvec literal.
 (defmacro let [bindings & body]
+  (check-binding-vector &form bindings)
   `(let* [~@(destructure bindings)] ~@body))
 
 ;; loop binds destructuring forms like let, but recur must target the loop* vars,
@@ -541,6 +563,7 @@
 ;; let establishes the destructured names so later inits can see them. Plain loops
 ;; (no patterns) pass straight through to loop*.
 (defmacro loop [bindings & body]
+  (check-binding-vector &form bindings)
   (let [d (destructure bindings)]
     (if (= d bindings)
       `(loop* ~bindings ~@body)
@@ -639,11 +662,37 @@
             `(~pv ~@body)
             `(~pv (let ~lv ~@body))))))))
 
+;; The reference's checks of fn's signatures, before one is taken apart. There the
+;; core specs refuse them first; jolt has none, so the messages are the macro's own.
+(def ^:private fn-bad-signature
+  (fn* fn-bad-signature [msg]
+    (throw (ex-info msg {:jolt.error/kind :analyze/invalid-fn-parameters
+                         :jolt.error/type :analysis-error}))))
+
+(def ^:private fn-check-params
+  (fn* fn-check-params [params]
+    (if (vector? (fn-unhint params))
+      true
+      (fn-bad-signature (str "Parameter declaration " params " should be a vector")))))
+
+(def ^:private fn-check-signatures
+  (fn* fn-check-signatures [sigs]
+    (cond
+      (empty? sigs) (fn-bad-signature "Parameter declaration missing")
+      (not (seq? (first sigs))) (fn-check-params (first sigs))
+      (vector? (fn-unhint (first sigs))) true
+      :else (every? (fn* [sig]
+                      (if (seq? sig)
+                        (fn-check-params (first sig))
+                        (fn-bad-signature (str "Invalid signature " sig " should be a list"))))
+                    sigs))))
+
 ;; The literal's metadata goes to the fn* form, which puts it on the fn
 ;; (jolt.analyzer analyze-fn-form).
 (defmacro fn [& raw]
   (let [nm (if (symbol? (first raw)) (first raw) nil)
         aftn (if nm (next raw) raw)
+        _ (fn-check-signatures aftn)
         form (if (vector? (fn-unhint (first aftn)))
                (let [a (fn-arity aftn)]
                  (if nm `(fn* ~nm ~@a) `(fn* ~@a)))
@@ -686,28 +735,6 @@
     (if (and (vector? pv) (> (count pv) 1) (= (first pv) '&form))
       (subvec pv 2)
       pv)))
-
-;; Past the single-arity `[params] body*` shape, every remaining form must
-;; be a `([params] body*)` clause. Checked here because the arglists walk
-;; below reaches straight into each one with (first (first cs)): given
-;; (defn f 5 6) that is (first 5), and the user got the raw cast back —
-;; "Don't know how to create ISeq from: java.lang.Long" as the compile
-;; error for their defn. The reference reports this through
-;; clojure.core.specs.alpha; jolt has no core specs, so it says so itself.
-;; Only `assert`-tier primitives are available this early in the prelude.
-(def ^:private defn-check-clauses
-  (fn defn-check-clauses [body]
-    (when (not (vector? (first body)))
-      (loop [cs body]
-        (if (seq cs)
-          (let [c (first cs)]
-            (if (if (seq? c) (vector? (first c)) false)
-              (recur (rest cs))
-              (throw (ex-info (str "Parameter declaration " (pr-str c)
-                                   " should be a vector")
-                              {:jolt.error/kind :analyze/invalid-fn-parameters
-                               :jolt.error/type :analysis-error}))))
-          nil)))))
 
 ;; :arglists — the parameter vectors as written (single arity: the one
 ;; vector; multi-arity: each clause's), attached to the var like Clojure so
@@ -760,8 +787,11 @@
         trail-attr (defn-trailing-attr-map body)
         body (if trail-attr (defn-drop-last body) body)
         ;; the bare name + any ^{:map} metadata the reader attached to it.
-        fn-only-name (if (symbol? fn-name) fn-name (first (rest fn-name)))
-        _ (defn-check-clauses body)
+        fn-only-name (if (seq? fn-name) (first (rest fn-name)) fn-name)
+        _ (when (not (symbol? fn-only-name))
+            (throw (new IllegalArgumentException "First argument to defn must be a symbol")))
+        ;; before the arglists are read out of the clauses
+        _ (fn-check-signatures body)
         meta-map (defn-var-meta (meta fn-only-name) (defn-arglists body)
                                 docstring attr-map trail-attr)]
     ;; pass the name through to fn: the compiled fn's host name carries it, so
@@ -783,6 +813,11 @@
 ;; the analyzer build the kernel is in place (the build is gated until then).
 (defn- fresh-sym [] (symbol (str (gensym))))
 
+;; the reference's assertion on the clauses of cond-> and cond->>
+(defn- check-clause-pairs [clauses]
+  (when (odd? (count clauses))
+    (throw (new AssertionError "Assert failed: (even? (count clauses))"))))
+
 ;; cond->: thread expr through each (test form) pair, only when the test is truthy.
 ;; ONE let with g rebound per step, each step delegating to -> rather than
 ;; building the call itself — the reference's shape, and cond->>'s (30-macros).
@@ -794,6 +829,7 @@
 ;; this body runs at expansion time (like `ns` above), so `let` and `loop` from
 ;; earlier in this file are what it has.
 (defmacro cond-> [expr & clauses]
+  (check-clause-pairs clauses)
   (let [g (fresh-sym)
         steps (loop [cs (seq clauses) acc []]
                 (if cs
@@ -1110,23 +1146,16 @@
       :else
       (for-chunked-step-fn bind body mods giter gxs do-mod))))
 
-;; The reference's assert-args, for the comprehension macros: the binding form
-;; is checked before it is read, and the message names the macro, *ns* and the
-;; form's line exactly as clojure.core's does.
-(defn- comprehension-assert-args [form bindings]
-  (let [where (str " in " *ns* ":" (:line (meta form)))]
-    (when-not (vector? bindings)
-      (throw (new IllegalArgumentException
-                  (str (first form) " requires a vector for its binding" where))))
-    (when-not (even? (count bindings))
-      (throw (new IllegalArgumentException
-                  (str (first form) " requires an even number of forms in binding vector" where))))))
+(defn- check-comprehension-bindings [form bindings]
+  (check-binding-vector form bindings)
+  (when-not (even? (count bindings))
+    (refuse-form form "an even number of forms in binding vector")))
 
 ;; An empty binding vector is not an error of its own here, as in the reference,
 ;; where the one group it destructures binds nil -- (let [nil ...]), which fails
 ;; to compile. [nil nil] is that group.
 (defmacro for [bindings body]
-  (comprehension-assert-args &form bindings)
+  (check-comprehension-bindings &form bindings)
   (let [groups (for-parse-groups (if (seq bindings) bindings [nil nil]) 0 [])]
     `(let [iter# ~(for-step-fn groups body 0)]
        (iter# ~(nth (nth groups 0) 1)))))
@@ -1198,7 +1227,7 @@
 ;; With no bindings the body runs once and its value is the answer, as the
 ;; reference's (do ~@body) is.
 (defmacro doseq [bindings & body]
-  (comprehension-assert-args &form bindings)
+  (check-comprehension-bindings &form bindings)
   (if (seq bindings)
     `(do ~(doseq-group (for-parse-groups bindings 0 []) 0 body) nil)
     `(do ~@body)))
@@ -1208,8 +1237,9 @@
 ;; name binds only in the taken branch (temp# tests the value); via `let` so the
 ;; binding form may itself destructure, matching Clojure.
 (defmacro when-let [bindings & body]
-  (when (not= 2 (count bindings))
-    (throw (new IllegalArgumentException "when-let requires exactly 2 forms in binding vector")))
+  (check-binding-vector &form bindings)
+  (when (not (= 2 (count bindings)))
+    (refuse-form &form "exactly 2 forms in binding vector"))
   (let [form (bindings 0) tst (bindings 1)]
     `(let [temp# ~tst]
        (if temp# (let [~form temp#] ~@body) nil))))

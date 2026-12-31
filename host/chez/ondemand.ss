@@ -1620,22 +1620,25 @@
                           (or (scan (car xs)) (loop (cdr xs)))))))))))
       (else #f))))
 
+;; A parameter list: how many are fixed, whether one is a rest, and whether each is a
+;; plain symbol. The count is #f for a list no fn has (hints.clj parse-params): a
+;; qualified name, or an & that other than one name follows.
 (define (od-scan-params pvec)
+  (define (amp? p) (and (symbol-t? p) (string=? (symbol-t-name p) "&")))
+  (define (qualified? p) (and (symbol-t? p) (not (jolt-nil? (hc-sym-ns p)))))
   (let ((n (pvec-count pvec)))
-    (let loop ((i 0) (nf 0) (var? #f) (plain? #t))
+    (let loop ((i 0) (plain? #t))
       (if (fx>=? i n)
-          (values nf var? plain?)
+          (values i #f plain?)
           (let ((p (pvec-nth-d pvec i jolt-nil)))
             (cond
-              ((and (symbol-t? p) (jolt-nil? (hc-sym-ns p))
-                    (string=? (symbol-t-name p) "&"))
-               (if (fx=? (fx+ i 2) n)
-                   (let ((rp (pvec-nth-d pvec (fx+ i 1) jolt-nil)))
-                     (values nf #t (and plain? (symbol-t? rp))))
-                   (values nf #t #f)))
-              (var? (values nf #t #f))
-              (else
-               (loop (fx+ i 1) (fx+ nf 1) #f (and plain? (symbol-t? p))))))))))
+              ((qualified? p) (values #f #f #f))
+              ((amp? p)
+               (let ((rp (and (fx=? (fx+ i 2) n) (pvec-nth-d pvec (fx+ i 1) jolt-nil))))
+                 (if (or (not rp) (amp? rp) (qualified? rp))
+                     (values #f #t #f)
+                     (values i #t (and plain? (symbol-t? rp))))))
+              (else (loop (fx+ i 1) (and plain? (symbol-t? p))))))))))
 
 ;; Does a map lead the body of a fn, with a form after it? It is the condition map,
 ;; which is no code of the body, whether or not it has :pre or :post.
@@ -2344,11 +2347,14 @@
   (when (null? rest-items)
     (od-punt! cctx 'invalid-fn))
   (let* ((first0 (od-strip-arglist-meta (car rest-items)))
+         (arity
+          (lambda (pv body)
+            (let-values (((nf var? plain?) (od-scan-params pv)))
+              (unless (and nf (or plain? is-fn-macro?)) (od-punt! cctx 'invalid-fn-params))
+              (make-od-lazy-arity nf var? pv body #f))))
          (arities
           (cond
-            ((pvec? first0)
-             (let-values (((nf var? plain?) (od-scan-params first0)))
-               (list (make-od-lazy-arity nf var? first0 (cdr rest-items) #f))))
+            ((pvec? first0) (list (arity first0 (cdr rest-items))))
             ((and (cseq? first0) (not (empty-list-t? first0)))
              (map (lambda (cl)
                     (unless (and (cseq? cl) (not (empty-list-t? cl)))
@@ -2357,8 +2363,7 @@
                            (pv (od-strip-arglist-meta (car es))))
                       (unless (pvec? pv)
                         (od-punt! cctx 'invalid-fn-params))
-                      (let-values (((nf var? plain?) (od-scan-params pv)))
-                        (make-od-lazy-arity nf var? pv (cdr es) #f))))
+                      (arity pv (cdr es))))
                   rest-items))
             (else (od-punt! cctx 'invalid-fn-params))))
          (single? (fx=? (length arities) 1))
@@ -2677,8 +2682,10 @@
          (and (even? n)
               (let loop ((i 0))
                 (or (fx>=? i n)
-                    (and (symbol-t? (pvec-nth-d bvec i jolt-nil))
+                    (and (od-local-name? (pvec-nth-d bvec i jolt-nil))
                          (loop (fx+ i 2)))))))))
+;; Can X name a local? A qualified symbol is the compiler's to refuse.
+(define (od-local-name? x) (and (symbol-t? x) (jolt-nil? (hc-sym-ns x))))
 
 ;; Is binder BSYM a deftype's mutable field (30-macros.clj field-local)?
 (define (od-place-binder? bsym)
@@ -3294,7 +3301,7 @@
           (cond
             (fin (od-punt! cctx 'invalid-try))
             ((and h (string=? h "catch"))
-             (unless (and (fx>=? (length xl) 3) (symbol-t? (caddr xl)))
+             (unless (and (fx>=? (length xl) 3) (od-local-name? (caddr xl)))
                (od-punt! cctx 'invalid-try))
              (loop (cdr xs) body (cons xl catches) #f))
             ((and h (string=? h "finally"))
@@ -3365,12 +3372,16 @@
                         (loop (cdr es)
                               (jolt-assoc1 m (caar es) ((cdar es) frame))))))))))))
 
+;; Can the symbol X name a var of the namespace being compiled?
+(define (od-def-name? cctx x)
+  (and (symbol-t? x)
+       (or (jolt-nil? (hc-sym-ns x)) (equal? (hc-sym-ns x) (od-cctx-ns cctx)))))
 (define (od-compile-def form items cctx env next-slot max-box)
   (let ((n (length items)))
     (when (or (fx<? n 2) (fx>? n 4) (and (fx=? n 4) (not (string? (caddr items)))))
       (od-punt! cctx 'invalid-def))
     (let ((name-sym (cadr items)))
-      (unless (symbol-t? name-sym) (od-punt! cctx 'invalid-def))
+      (unless (od-def-name? cctx name-sym) (od-punt! cctx 'invalid-def))
       (let ((nm (symbol-t-name name-sym))
             (ns (od-cctx-ns cctx))
             (actx (od-cctx-actx cctx)))
@@ -3429,7 +3440,7 @@
 (define (od-compile-defmacro form items cctx env next-slot max-box)
   (when (fx<? (length items) 2) (od-punt! cctx 'invalid-defmacro))
   (let* ((name-sym (cadr items))
-         (nm (begin (unless (symbol-t? name-sym) (od-punt! cctx 'invalid-defmacro))
+         (nm (begin (unless (od-def-name? cctx name-sym) (od-punt! cctx 'invalid-defmacro))
                     (symbol-t-name name-sym)))
          (ns (od-cctx-ns cctx))
          (actx (od-cctx-actx cctx))

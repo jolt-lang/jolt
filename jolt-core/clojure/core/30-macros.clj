@@ -27,6 +27,20 @@
 (defmacro with-out-str [& body]
   `(__with-out-str (~(with-meta 'fn* {:jolt/same-objx true :once true}) [] (try ~@body))))
 
+;; Macro-argument validation, the reference implementation verbatim: each
+;; pred/message pair expands to a check that throws IllegalArgumentException
+;; naming the calling macro (via &form) and the requirement. Private on the JVM,
+;; but reachable there as @#'clojure.core/assert-args, which typedclojure and
+;; other macro-heavy libraries use.
+(defmacro ^{:private true} assert-args
+  [& pairs]
+  `(do (when-not ~(first pairs)
+         (throw (IllegalArgumentException.
+                  (str (first ~'&form) " requires " ~(second pairs) " in " ~'*ns* ":" (:line (meta ~'&form))))))
+     ~(let [more (nnext pairs)]
+        (when more
+          (list* `assert-args more)))))
+
 ;; defmulti/defmethod are sugar over defmulti-setup/defmethod-setup (ctx-capturing
 ;; clojure.core fns) so they compile as plain invokes. defmulti's name is passed
 ;; quoted; the dispatch fn, options, and dispatch value evaluate normally, and the
@@ -329,6 +343,9 @@
 ;; write. The frame is scoped like `binding`'s, so leaving the form — by a throw as
 ;; much as by returning — unbinds them again.
 (defmacro with-local-vars [bindings & body]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (even? (count bindings)) "an even number of forms in binding vector")
   (let [ps (partition 2 bindings)
         binds (reduce (fn [acc p] (conj (conj acc (first p)) `(__local-var))) [] ps)
         pairs (reduce (fn [acc p] (conj (conj acc (first p)) (second p))) [] ps)]
@@ -340,12 +357,17 @@
 ;; Canonical recursive expansion; closing goes through the host seam __close
 ;; (a map-like value's :close fn or a host file — no .close interop here).
 (defmacro with-open [bindings & body]
-  (if (zero? (count bindings))
-    `(do ~@body)
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (even? (count bindings)) "an even number of forms in binding vector")
+  (cond
+    (zero? (count bindings)) `(do ~@body)
+    (symbol? (first bindings))
     `(let [~(first bindings) ~(second bindings)]
        (try
          (with-open ~(vec (drop 2 bindings)) ~@body)
-         (finally (__close ~(first bindings)))))))
+         (finally (__close ~(first bindings)))))
+    :else (throw (IllegalArgumentException. "with-open only allows Symbols in bindings"))))
 
 ;; Binds *math-context* to a java.math.MathContext, expanding as the JVM's does;
 ;; BigDecimal arithmetic in the dynamic scope rounds its results to it (default
@@ -401,42 +423,33 @@
 (defmacro if-not [test then & [else]]
   `(if (not ~test) ~then ~else))
 
-;; Macro-argument validation, the reference implementation verbatim: each
-;; pred/message pair expands to a check that throws IllegalArgumentException
-;; naming the calling macro (via &form) and the requirement. Private on the JVM,
-;; but reachable there as @#'clojure.core/assert-args — the shape typedclojure
-;; and other macro-heavy libraries use, and what this exists to serve.
-(defmacro ^{:private true} assert-args
-  [& pairs]
-  `(do (when-not ~(first pairs)
-         (throw (IllegalArgumentException.
-                  (str (first ~'&form) " requires " ~(second pairs) " in " ~'*ns* ":" (:line (meta ~'&form))))))
-     ~(let [more (nnext pairs)]
-        (when more
-          (list* `assert-args more)))))
-
 ;; Conditional binding macros: the name is bound ONLY in the taken branch (the
 ;; auto-gensym temp# tests the value; the else/empty branch sees the surrounding
 ;; scope). temp# is a single template-local gensym — referenced twice, same symbol.
-(defmacro if-let [bindings then & [else]]
-  (when-not (= 2 (count bindings))
-    (throw (new IllegalArgumentException "if-let requires exactly 2 forms in binding vector")))
+(defmacro if-let [bindings then & [else & more]]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (nil? more) "1 or 2 forms after binding vector"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [form (bindings 0) tst (bindings 1)]
     `(let [temp# ~tst]
        (if temp# (let [~form temp#] ~then) ~else))))
 
 ;; when-let lives in 00-syntax (not here): 20-coll uses it, which loads before this tier.
 
-(defmacro if-some [bindings then & [else]]
-  (when-not (= 2 (count bindings))
-    (throw (new IllegalArgumentException "if-some requires exactly 2 forms in binding vector")))
+(defmacro if-some [bindings then & [else & more]]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (nil? more) "1 or 2 forms after binding vector"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [form (bindings 0) tst (bindings 1)]
     `(let [temp# ~tst]
        (if (some? temp#) (let [~form temp#] ~then) ~else))))
 
 (defmacro when-some [bindings & body]
-  (when-not (= 2 (count bindings))
-    (throw (new IllegalArgumentException "when-some requires exactly 2 forms in binding vector")))
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [form (bindings 0) tst (bindings 1)]
     `(let [temp# ~tst]
        (if (some? temp#) (let [~form temp#] ~@body) nil))))
@@ -446,6 +459,9 @@
 
 ;; n goes through long, as the reference's does: (dotimes [i 2.5] …) runs twice.
 (defmacro dotimes [bindings & body]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [i (bindings 0) n (bindings 1)]
     `(let [n# (long ~n)]
        (loop [~i 0]
@@ -457,6 +473,9 @@
 ;; Lazy-safe: take only the head via first (Clojure uses (seq coll), but Jolt's
 ;; eager seq would realize an infinite coll like (repeat nil) and hang).
 (defmacro when-first [bindings & body]
+  (assert-args
+    (vector? bindings) "a vector for its binding"
+    (= 2 (count bindings)) "exactly 2 forms in binding vector")
   (let [[x xs] bindings]
     `(when-let [xs# (seq ~xs)]
        (let [~x (first xs#)]
@@ -490,6 +509,7 @@
     `(let [~g ~expr ~@(thread-binds g steps)] ~(if (empty? steps) g (last steps)))))
 
 (defmacro cond->> [expr & clauses]
+  (check-clause-pairs clauses)
   (let [g (fresh-sym)
         steps (map (fn [pair] `(if ~(first pair) (->> ~g ~(second pair)) ~g))
                    (partition 2 clauses))]
@@ -583,6 +603,17 @@
         (type-body-error (apply str "Unsupported option(s) - " (interpose " " bad)))
         b))))
 
+;; A method's params by the names its class gives them. The namespace a syntax-quote
+;; puts on one is dropped, but the instance's, whose param no name in the body then
+;; reaches (Compiler.NewInstanceMethod.parse).
+(defn- unqualified-params [argv]
+  (with-meta (mapv (fn [p i]
+                     (if (qualified-symbol? p)
+                       (with-meta (if (zero? i) (fresh-sym) (symbol (name p))) (meta p))
+                       p))
+                   argv (range))
+    (meta argv)))
+
 ;; X, a method spec of a type body, or an error when it is not one.
 (defn- checked-method-spec [x]
   (cond
@@ -590,6 +621,8 @@
     (type-body-error (str "Expected a method (name [params*] body*) in the type body, got: " (pr-str x)))
     (empty? (second x))
     (type-body-error (str "Must supply at least one argument for 'this' in: " (first x)))
+    (some qualified-symbol? (second x))
+    (with-meta (list* (first x) (unqualified-params (second x)) (nnext x)) (meta x))
     :else x))
 
 ;; Group a type body's specs into [[head spec spec ...] ...] runs: a symbol starts
@@ -1053,15 +1086,25 @@
       :else [d s o])))
 
 ;; The value's :sigs map, keyed by method keyword (see the comment above).
-(defn- protocol-sigs-map [sigs]
+(defn- protocol-sigs-map [pname sigs]
   (reduce (fn [m sig]
             (let [mname (first sig)
+                  k (keyword (name mname))
                   args (rest sig)
+                  arglists (filter vector? args)
                   doc (when (string? (last args)) (last args))]
-              (assoc m (keyword (name mname))
+              (when (some empty? arglists)
+                (throw (IllegalArgumentException.
+                        (str "Definition of function " mname " in protocol " pname
+                             " must take at least one arg."))))
+              (when (contains? m k)
+                (throw (IllegalArgumentException.
+                        (str "Function " mname " in protocol " pname
+                             " was redefined. Specify all arities in single definition."))))
+              (assoc m k
                      {:tag (:tag (meta mname))
                       :name (with-meta mname nil)
-                      :arglists (apply list (filter vector? args))
+                      :arglists (apply list arglists)
                       :doc doc})))
           {} sigs))
 
@@ -1139,7 +1182,7 @@
                              (let [k (keyword (name (first sig)))]
                                (assoc m k k)))
                            {} sigs)
-        sigs-map (protocol-sigs-map sigs)
+        sigs-map (protocol-sigs-map pname sigs)
         ;; the protocol's identity: this namespace plus the name (see protocol-key).
         ;; Baked here so the value, the dispatch shims and every later impl
         ;; registration all key on one string.
@@ -1290,7 +1333,7 @@
 ;;   (name ([params*] body*) ([params*] body*) ...)  — several
 ;; Only the first was handled, so the multi-arity form fed reify a spec whose
 ;; "arglist" was the whole ([params*] body*) list and destructuring died on the
-;; body expression ("unsupported destructuring pattern: (.read src buf off ...)").
+;; body expression ("Unsupported binding form: (.read src buf off ...)").
 ;; reify wants one (name [params*] body*) per arity and groups same-named specs
 ;; into a multi-arity fn, so both shapes flatten to the same list here. `this` is
 ;; implicit in a proxy body and explicit in a reify one, hence the cons.
