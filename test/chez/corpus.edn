@@ -8628,6 +8628,24 @@
   {:suite "io / PushbackInputStream" :label "mark is not supported" :expected "[false \"mark/reset not supported\"]" :actual "(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"x\")))] [(.markSupported p) (try (.reset p) :no-error (catch java.io.IOException e (.getMessage e)))])" :portability :jvm}
   {:suite "io / PushbackInputStream" :label "close reaches the wrapped stream, and the stream is closed after" :expected "[[:closed] \"Stream closed\" \"Stream closed\"]" :actual "(let [log (atom []) inner (proxy [java.io.InputStream] [] (read ([] 65) ([^bytes b off len] (aset b off (byte 65)) 1)) (close [] (swap! log conj :closed))) p (java.io.PushbackInputStream. inner)] (.read p) (.close p) [@log (try (.read p) (catch java.io.IOException e (.getMessage e))) (try (.unread p 65) (catch java.io.IOException e (.getMessage e)))])" :portability :jvm}
   {:suite "io / PushbackInputStream" :label "a stream jolt did not build is read through its own read" :expected "[[7 8 9] 7 [1 [8 0]]]" :actual "(let [src (atom [7 8 9 10]) inner (proxy [java.io.InputStream] [] (read ([] (if-let [b (first @src)] (do (swap! src rest) b) -1)) ([^bytes b off len] (if-let [x (first @src)] (do (swap! src rest) (aset b off (byte x)) 1) -1)))) p (java.io.PushbackInputStream. inner 3)] (.unread p 9) (.unread p 8) (.unread p 7) [(let [b (byte-array 3)] (.read p b) (vec b)) (.read p) (let [b (byte-array 2)] [(.read p b) (vec b)])])" :portability :jvm}
+  {:suite "io / InputStream proxies" :label "readNBytes and readAllBytes of a program's stream read what is there, in short reads and across blocks"
+   :expected "[[1 2] [3 4 5] [] 0 true true true \"len < 0\"]"
+   :actual "(let [stream (fn [bs step]
+               (let [in (java.io.ByteArrayInputStream. bs)]
+                 (proxy [java.io.InputStream] []
+                   (read ([] (.read in))
+                         ([b] (.read in b 0 (alength ^bytes b)))
+                         ([b off len] (.read in b off (int (min len step))))))))
+      small (stream (byte-array [1 2 3 4 5]) 2)
+      bs (byte-array (map unchecked-byte (range 40000)))
+      big (stream bs 3001)]
+  [(vec (.readNBytes small 2)) (vec (.readNBytes small Integer/MAX_VALUE)) (vec (.readNBytes small 3))
+   (alength (.readNBytes (stream bs 100) 0))
+   (= (seq bs) (seq (.readAllBytes (stream bs 3001))))
+   (= (seq (byte-array (take 16384 bs))) (seq (.readNBytes big 16384)))
+   (= (seq (byte-array (drop 16384 bs))) (seq (.readAllBytes big)))
+   (try (.readNBytes big -1) (catch IllegalArgumentException e (.getMessage e)))])"
+   :portability :jvm}
   {:suite "io / PushbackInputStream" :label "a reader over a pushback stream decodes the pushed-back bytes in place" :expected "[\"hello\" \"hello\"]" :actual "[(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"ello\")))] (.unread p 104) (.readLine (java.io.BufferedReader. (java.io.InputStreamReader. p \"UTF-8\")))) (let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"ello\")))] (.unread p 104) (slurp (clojure.java.io/reader p)))]" :portability :jvm}
   {:suite "io / PushbackInputStream" :label "io/copy carries the pushed-back bytes into the target" :expected "\"xyz\"" :actual "(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"yz\"))) out (java.io.ByteArrayOutputStream.)] (.unread p 120) (clojure.java.io/copy p out) (.toString out \"UTF-8\"))" :portability :jvm}
   {:suite "io / PushbackInputStream" :label "the bencode shape: classify a byte, put it back, read the netstring" :expected "\"hello\"" :actual "(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"5:hello\"))) c (.read p)] (when-not (= c (int \\i)) (.unread p c)) (let [n (loop [n 0] (let [b (.read p)] (if (= b (int \\:)) n (recur (+ (* n 10) (- b 48)))))) buf (byte-array n)] (loop [off 0] (when (< off n) (recur (+ off (.read p buf off (- n off)))))) (String. buf \"UTF-8\")))" :portability :jvm}

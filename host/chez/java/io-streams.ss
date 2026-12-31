@@ -1629,31 +1629,33 @@
     (if (fx>=? got len) got
         (let ((n (user-read-into! self buf (fx+ off got) (fx- len got))))
           (if (< n 0) got (loop (fx+ got n)))))))
-;; everything left in the stream, read in 8K blocks like readAllBytes
-(define (user-read-all self)
-  (let ((block (na-byte-array 8192)))
-    (let loop ((acc (make-bytevector 0)))
-      (let ((n (user-read-into! self block 0 8192)))
-        (if (< n 0)
-            acc
-            (let ((chunk (make-bytevector n)))
-              (ja-bytes->bv! block 0 chunk 0 n)
-              (loop (bv-concat acc chunk))))))))
+;; What is left in the stream, up to LIMIT bytes, read in 8K blocks like
+;; readAllBytes and joined once.
+(define (user-read-bytes self limit)
+  (let loop ((left limit) (blocks '()) (total 0))
+    (let* ((size (min left 8192)) (block (na-byte-array size))
+           (n (if (fx=? size 0) 0 (user-read-fully! self block 0 size)))
+           (blocks (if (fx=? n 0) blocks (cons (cons block n) blocks)))
+           (total (+ total n)))
+      (if (and (fx>? size 0) (fx=? n size))
+          (loop (- left n) blocks total)
+          (let ((all (make-bytevector total)))
+            (let copy ((blocks blocks) (end total))
+              (if (null? blocks)
+                  (make-jolt-array all 'byte)
+                  (let* ((n (cdar blocks)) (start (- end n)))
+                    (ja-bytes->bv! (caar blocks) 0 all start n)
+                    (copy (cdr blocks) start)))))))))
 (register-abstract-methods! "java.io.InputStream"
   (list
    (cons "read" (abstract-stub "read"))
-   (cons "readAllBytes" (lambda (self) (na-bv->bytearray (user-read-all self))))
+   (cons "readAllBytes" (lambda (self) (user-read-bytes self 2147483647)))
    (cons "readNBytes"
          (lambda (self . args)
            (if (= 1 (length args))
                (let ((len (jolt-box-int (car args))))
                  (when (< len 0) (throw-jvm (quote IllegalArgumentException) "len < 0"))
-                 (let* ((buf (na-byte-array len))
-                        (n (user-read-fully! self buf 0 len)))
-                   (if (= n len) buf
-                       (let ((out (make-bytevector n)))
-                         (ja-bytes->bv! buf 0 out 0 n)
-                         (na-bv->bytearray out)))))
+                 (user-read-bytes self len))
                (let ((buf (car args)) (off (jolt-box-int (cadr args))) (len (jolt-box-int (caddr args))))
                  (when (or (< off 0) (< len 0) (> (+ off len) (ja-len buf)))
                    (throw-jvm (quote IndexOutOfBoundsException) "readNBytes range"))
