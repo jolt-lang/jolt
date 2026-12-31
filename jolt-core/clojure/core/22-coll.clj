@@ -404,8 +404,6 @@
 (defn promise [] (atom nil))
 (defn deliver [p v] (reset! p v) p)
 
-(defn uri? [x] false)
-
 ;; An EVALUATED set of quoted symbols — a quoted set literal ('#{if ...})
 ;; stays an unevaluated reader form on jolt and contains? can't see into it.
 (def ^:private special-syms

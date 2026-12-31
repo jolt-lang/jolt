@@ -128,6 +128,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `uri?` answered false for a `java.net.URI`.
 - **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
   `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
   nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`

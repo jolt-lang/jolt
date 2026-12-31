@@ -650,6 +650,8 @@
 (defn inst-ms [inst] (inst-ms* inst))
 (defn inst? [x] (satisfies? Inst x))
 
+(defn uri? [x] (instance? java.net.URI x))
+
 ;; The rest of the reference clojure.core's public surface that code names, often
 ;; on a path that rarely runs ((catch … (resultset-seq rs))). Since a reference
 ;; to a var a namespace lacks is a compile error, as on the JVM, a missing one
