@@ -294,6 +294,20 @@
 (any-names "keep-indices!" '[n start counts found m w chunk end k]
            (fn [names longs] (macroexpand-1 (list 'gpu/keep-indices! longs '[i 3] (list '= 5 (list* 'bit-xor 'i names)) 'o))))
 
+;; every step of this hash uses the one before it twice
+(let [compile-ms (fn [steps]
+                   (let [hash (vec (mapcat identity (repeat steps '[h (bit-xor h (unsigned-bit-shift-right h 7))])))
+                         body [(list 'aset 'o 'i (list 'loop '[j 0 h 1 before 0]
+                                                       (list 'if '(< j 4)
+                                                             (list 'let hash '(recur (inc j) (bit-xor h i) h))
+                                                             '(bit-xor h before))))]]
+                     (reduce min (repeatedly 3 (fn []
+                                                 (let [t (System/nanoTime)]
+                                                   (gpu/compile-kernel '[^longs o] '[i (alength o)] body)
+                                                   (- (System/nanoTime) t)))))))
+      short (compile-ms 9) long (compile-ms 18)]
+  (check= "a body twice as long takes no more than 10 times as long to compile" true (< long (* 10 short))))
+
 ;; vectors in the body
 (defnative rotate [v] (let [x (nth v 0) y (nth v 1)] [(- y) x]))
 (runs "vectors" (compile! "vectors" '[^longs [a n 2]] '[i n]
