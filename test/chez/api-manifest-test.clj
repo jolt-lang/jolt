@@ -280,13 +280,9 @@
    "java.sql.Timestamp"
    [["clone" 0] ["setDate" 1] ["setHours" 1] ["setMinutes" 1] ["setMonth" 1]
     ["setNanos" 1] ["setSeconds" 1] ["setTime" 1] ["setYear" 1] ["toGMTString" 0]
-    ["toLocalDateTime" 0] ["toLocaleString" 0]]
+    ["toLocaleString" 0]]
    "java.time.DayOfWeek"
    [["describeConstable" 0] ["query" 1]]
-   "java.time.Duration"
-   [["isPositive" 0] ["toDaysPart" 0] ["toHoursPart" 0] ["toMillisPart" 0]
-    ["toMinutesPart" 0] ["toNanosPart" 0] ["toSeconds" 0] ["toSecondsPart" 0]
-    ["truncatedTo" 1]]
    "java.time.Month"
    [["describeConstable" 0] ["query" 1]]
    "java.time.Period"

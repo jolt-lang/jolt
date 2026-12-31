@@ -21,19 +21,25 @@
         doe (+ (* yoe 365) (quot yoe 4) (- (quot yoe 100)) doy)]
     (+ (* era 146097) doe -719468)))
 
+(defmacro with-civil
+  "BODY with Y, M and D bound to the year, month and day that are Z days from
+  1970-01-01. No vector carries them, so a hash that needs all three allocates nothing."
+  [[y m d] z & body]
+  `(let [z#   (+ (long ~z) 719468)
+         era# (quot (if (>= z# 0) z# (- z# 146096)) 146097)
+         doe# (- z# (* era# 146097))
+         yoe# (quot (+ doe# (- (quot doe# 1460)) (quot doe# 36524) (- (quot doe# 146096))) 365)
+         doy# (- doe# (+ (* 365 yoe#) (quot yoe# 4) (- (quot yoe# 100))))
+         mp#  (quot (+ (* 5 doy#) 2) 153)
+         ~d   (+ (- doy# (quot (+ (* 153 mp#) 2) 5)) 1)
+         ~m   (+ mp# (if (< mp# 10) 3 -9))
+         ~y   (+ yoe# (* era# 400) (if (<= ~m 2) 1 0))]
+     ~@body))
+
 (defn civil-from-days
   "Inverse of days-from-civil; returns [year month day]."
   [z]
-  (let [z2  (+ z 719468)
-        era (quot (if (>= z2 0) z2 (- z2 146096)) 146097)
-        doe (- z2 (* era 146097))
-        yoe (quot (+ doe (- (quot doe 1460)) (quot doe 36524) (- (quot doe 146096))) 365)
-        y   (+ yoe (* era 400))
-        doy (- doe (+ (* 365 yoe) (quot yoe 4) (- (quot yoe 100))))
-        mp  (quot (+ (* 5 doy) 2) 153)
-        d   (+ (- doy (quot (+ (* 153 mp) 2) 5)) 1)
-        m   (+ mp (if (< mp 10) 3 -9))]
-    [(if (<= m 2) (inc y) y) m d]))
+  (with-civil [y m d] z [y m d]))
 
 ;; --- value machinery ---------------------------------------------------------
 
@@ -160,6 +166,13 @@
   (cond (same? b) b
         (nil? b) (throw (NullPointerException. "other"))
         :else (host/compare-refuse a b)))
+(defn arg
+  "V, the argument PARAM of a method that takes a CLS, when OK? takes it for one, else
+  the JVM's exception for nil or for a value of another class."
+  [ok? v cls param]
+  (cond (ok? v) v
+        (nil? v) (throw (NullPointerException. param))
+        :else (host/cast-throw v cls)))
 (defn compare-to "The compareTo method: compare, which nil is no value to." [a b]
   (if (nil? b) (throw (NullPointerException. "other")) (compare a b)))
 

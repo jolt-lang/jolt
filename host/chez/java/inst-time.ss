@@ -360,19 +360,21 @@
 (define (mk-sql-date ms) (make-jhost "sql-date" (vector (ms->exact ms))))
 (define (sql-date-midnight epoch-day)
   (mk-sql-date (local->utc (default-timezone) (* 86400000 epoch-day))))
-;; Date.valueOf: a LocalDate, or yyyy-[m]m-[d]d with a day past the end of its month
+;; The index of C in S from FROM, before END.
+(define (sql-find s c from end bad)
+  (let loop ((i from)) (cond ((>= i end) (bad)) ((char=? (string-ref s i) c) i) (else (loop (+ i 1))))))
+;; The epoch day of S up to END, yyyy-[m]m-[d]d with a day past the end of its month
 ;; rolling over as far as the 31st.
+(define (sql-day s end bad)
+  (let* ((d1 (sql-find s #\- 0 end bad)) (d2 (sql-find s #\- (+ d1 1) end bad))
+         (part (lambda (from to least most)
+                 (or (and (<= least (- to from) most) (digits-at s from (- to from))) (bad))))
+         (y (part 0 d1 4 4)) (m (part (+ d1 1) d2 1 2)) (d (part (+ d2 1) end 1 2)))
+    (if (and (<= 1 m 12) (<= 1 d 31)) (days-from-civil y m d) (bad))))
+;; Date.valueOf: a LocalDate, or the text of a day.
 (define (sql-date-value-of s)
   (define (bad) (throw-jvm 'IllegalArgumentException jolt-nil))
-  (define (parse s)
-    (let* ((n (string-length s))
-           (d1 (let loop ((i 0)) (cond ((= i n) (bad)) ((char=? (string-ref s i) #\-) i) (else (loop (+ i 1))))))
-           (d2 (let loop ((i (+ d1 1))) (cond ((= i n) (bad)) ((char=? (string-ref s i) #\-) i) (else (loop (+ i 1))))))
-           (part (lambda (from to least most)
-                   (or (and (<= least (- to from) most) (digits-at s from (- to from))) (bad))))
-           (y (part 0 d1 4 4)) (m (part (+ d1 1) d2 1 2)) (d (part (+ d2 1) n 1 2)))
-      (if (and (<= 1 m 12) (<= 1 d 31)) (sql-date-midnight (days-from-civil y m d)) (bad))))
-  (cond ((string? s) (parse s))
+  (cond ((string? s) (sql-date-midnight (sql-day s (string-length s) bad)))
         ((jolt-nil? s) (bad))
         ((string=? (jolt-class-name s) "java.time.LocalDate")
          (sql-date-midnight (record-method-dispatch s "toEpochDay" jolt-nil)))
@@ -384,6 +386,30 @@
     (_ (throw-no-ctor "java.sql.Date"))))
 (register-class-statics! "java.sql.Date"
   (list (cons "valueOf" sql-date-value-of)))
+;; Timestamp.valueOf: a LocalDateTime, or the text toString writes, a day and
+;; hh:mm:ss[.f...], where the hours, minutes and seconds may run past their ends.
+(define (timestamp-value-of x)
+  (define (bad) (throw-jvm 'IllegalArgumentException "Timestamp format must be yyyy-mm-dd hh:mm:ss[.fffffffff]"))
+  (define (at epoch-day ms) (make-jts (local->utc (default-timezone) (+ (* 86400000 epoch-day) ms))))
+  (define (get o method) (record-method-dispatch o method jolt-nil))
+  (define (parse s)
+    (let* ((n (string-length s))
+           (number (lambda (from to) (or (and (< from to) (digits-at s from (- to from))) (bad))))
+           (space (sql-find s #\space 0 n bad))
+           (c1 (sql-find s #\: space n bad)) (c2 (sql-find s #\: (+ c1 1) n bad))
+           (dot (sql-find s #\. c2 n (lambda () #f))) (digits (if dot (- n dot 1) 0))
+           (secs (+ (* 3600 (number (+ space 1) c1)) (* 60 (number (+ c1 1) c2)) (number (+ c2 1) (or dot n)))))
+      (if (> digits 9)
+          (bad)
+          (at (sql-day s space bad)
+              (+ (* 1000 secs) (if dot (quotient (* 1000 (number (+ dot 1) n)) (expt 10 digits)) 0))))))
+  (cond ((string? x) (parse (str-trim x)))
+        ((jolt-nil? x) (throw-jvm 'IllegalArgumentException "null string"))
+        ((string=? (jolt-class-name x) "java.time.LocalDateTime")
+         (at (get (get x "toLocalDate") "toEpochDay") (quotient (get (get x "toLocalTime") "toNanoOfDay") 1000000)))
+        (else (jolt-cast-throw x "java.lang.String"))))
+(for-each (lambda (n) (register-class-statics! n (list (cons "valueOf" timestamp-value-of))))
+          '("java.sql.Timestamp" "Timestamp"))
 ;; A java.sql.Date prints as the #inst it is (it is a java.util.Date).
 (register-pr-arm! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "sql-date")))
                   (lambda (x) (inst-pr (make-jinst (ms-of x)))))
@@ -1545,6 +1571,10 @@
 (define (date-compare-to obj o) (date-ms-compare (date-value-ms obj) (date-arg-ms o)))
 (define (jts-get-nanos obj)
   (* 1000000 (inst-floor-mod (exact (truncate (jinst-ms obj))) 1000)))
+(define (timestamp-local-date-time ts)
+  (let ((f (date-local-fields (jinst-ms ts))))
+    (host-static-call "java.time.LocalDateTime" "of" (list-ref f 0) (list-ref f 1) (list-ref f 2)
+                      (list-ref f 3) (list-ref f 4) (list-ref f 5) (jts-get-nanos ts))))
 ;; Resolvers by method name and argument count for java.util.Date (jinst) and
 ;; java.sql.Timestamp (jts, its child record type — distinct RTDs, with getNanos
 ;; and toString differing). The record call sites cache what they answer, and the
@@ -1575,6 +1605,7 @@
 (define (timestamp-method-resolve name n)
   (cond ((string=? name "toString") (and (fx=? n 0) timestamp-string))
         ((string=? name "getNanos") (and (fx=? n 0) jts-get-nanos))
+        ((string=? name "toLocalDateTime") (and (fx=? n 0) timestamp-local-date-time))
         (else (date-shared-method-resolve name n))))
 (register-record-method-resolver! (record-type-descriptor jinst) date-method-resolve)
 (register-record-method-resolver! (record-type-descriptor jts) timestamp-method-resolve)

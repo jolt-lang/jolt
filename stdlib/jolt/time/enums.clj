@@ -60,8 +60,8 @@
 (defn- month-name [e] (nth u/month-names (dec (month-val e))))
 ;; A month argument: the JDK overloads every `of` that takes a month number with
 ;; one that takes a Month (LocalDate, LocalDateTime, YearMonth, MonthDay).
-(defn month-num [m]
-  (if (= :jolt.time/month (impl/type-of m)) (month-val m) (u/->long m)))
+(defn month? [m] (= :jolt.time/month (impl/type-of m)))
+(defn month-num [m] (if (month? m) (month-val m) (u/->long m)))
 
 ;; The four enums below order as Enum.compareTo does: by the ordinal
 ;; DIFFERENCE, not its sign, so compare and .compareTo answer the same number.
@@ -187,13 +187,17 @@
       (= smin lmin) (str lmin " - " smax "/" lmax)
       (= smax lmax) (str smin "/" lmin " - " lmax)
       :else (str smin "/" lmin " - " smax "/" lmax))))
+(defn- value-range-hash [r]
+  (let [smin (impl/field r :smin) lmin (impl/field r :lmin) smax (impl/field r :smax) lmax (impl/field r :lmax)
+        << (fn [n k] (* n (bit-shift-left 1 k))) >> bit-shift-right]
+    (u/wrap-int (u/long-bits (u/wrap-long (+ smin (<< lmin 16) (>> lmin 48) (<< smax 32) (>> smax 32)
+                                             (<< lmax 48) (>> lmax 16)))))))
 (impl/register-type! :jolt.time/value-range
   {:eq   (fn [a b] (and (= (impl/field a :smin) (impl/field b :smin))
                         (= (impl/field a :lmin) (impl/field b :lmin))
                         (= (impl/field a :smax) (impl/field b :smax))
                         (= (impl/field a :lmax) (impl/field b :lmax))))
-   :hash (fn [r] (hash [(impl/field r :smin) (impl/field r :lmin)
-                        (impl/field r :smax) (impl/field r :lmax)]))
+   :hash value-range-hash
    :str  value-range->string
    :cmp  nil
    :classes #{"java.time.temporal.ValueRange" "ValueRange" "java.io.Serializable" "Serializable"}})
@@ -222,8 +226,10 @@
   (if (in-range? (field-range f) v)
     v
     (throw (jolt.host/throwable "java.time.DateTimeException" (str "Invalid value: " (u/field-label f) " " v)))))
-(defn field-constant "The constant name of a field value, or nil." [f]
-  (when (impl/jt? f) (impl/field f :name)))
+(defn field-constant "The constant name of a TemporalField, or nil for a program's own and for none." [f]
+  (cond (impl/jt? f) (impl/field f :name)
+        (or (nil? f) (instance? java.time.temporal.TemporalField f)) nil
+        :else (jolt.host/cast-throw f "java.time.temporal.TemporalField")))
 
 (__register-class-methods! :jolt.time/value-range
   {"getMinimum" (fn [r] (impl/field r :smin))
@@ -238,17 +244,30 @@
    "checkValidValue" (fn [r v f] (check-in r (field-constant f) (u/->long v)))
    "checkValidIntValue" (fn [r v f] (check-int-value r (field-constant f) (u/->long v)))
    "equals" (fn [a b] (= a b))
+   "hashCode" value-range-hash
    "toString" value-range->string})
 
-(defn- checked-range [smin lmin smax lmax]
-  (let [[smin lmin smax lmax] (map u/->long [smin lmin smax lmax])
-        bad! (fn [msg] (throw (jolt.host/throwable "java.lang.IllegalArgumentException" msg)))]
-    (when (> smin lmin) (bad! "Smallest minimum value must be less than largest minimum value"))
-    (when (> smax lmax) (bad! "Smallest maximum value must be less than largest maximum value"))
-    (when (> lmin lmax) (bad! "Minimum value must be less than maximum value"))
-    (value-range smin lmin smax lmax)))
-(statics! ["ValueRange" "java.time.temporal.ValueRange"]
-  {"of" (fn ([mn mx] (checked-range mn mn mx mx)) ([mn smx lmx] (checked-range mn mn smx lmx)) ([smn lmn smx lmx] (checked-range smn lmn smx lmx)))})
+;; Each `of` checks its own arguments before it calls the next.
+(defn- in-order! [a b what of-what]
+  (when (> a b)
+    (throw (jolt.host/throwable "java.lang.IllegalArgumentException" (str what " value must be less than " of-what " value")))))
+(defn- range-of
+  ([mn mx]
+   (let [mn (u/->long mn) mx (u/->long mx)]
+     (in-order! mn mx "Minimum" "maximum")
+     (value-range mn mn mx mx)))
+  ([mn smax lmax]
+   (let [mn (u/->long mn) smax (u/->long smax)]
+     (in-order! mn smax "Minimum" "smallest maximum")
+     (range-of mn mn smax lmax)))
+  ([smin lmin smax lmax]
+   (let [smin (u/->long smin) lmin (u/->long lmin) smax (u/->long smax) lmax (u/->long lmax)]
+     (in-order! smin lmin "Smallest minimum" "largest minimum")
+     (in-order! smax lmax "Smallest maximum" "largest maximum")
+     (in-order! lmin lmax "Largest minimum" "largest maximum")
+     (in-order! smin smax "Smallest minimum" "smallest maximum")
+     (value-range smin lmin smax lmax))))
+(statics! ["ValueRange" "java.time.temporal.ValueRange"] {"of" range-of})
 
 ;; ---- ChronoField ------------------------------------------------------------
 
