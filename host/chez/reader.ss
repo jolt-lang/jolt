@@ -2195,35 +2195,6 @@
   (let ((m (if (rdr-meta-carrier? src) (jolt-meta src) jolt-nil)))
     (if (jolt-nil? m) dst (jolt-with-meta dst (rdr-form->data m)))))
 
-;; tag keyword (:#time/date) -> its *data-readers* reader fn, or #f. The fn's
-;; namespace must already be loaded (the loader requires them when a project's
-;; data_readers.{clj,cljc} registers a tag).
-(define (rdr-data-reader-fn tag)
-  (and (keyword? tag)
-       (let ((nm (keyword-t-name tag)))
-         (and (> (string-length nm) 0) (char=? (string-ref nm 0) #\#)
-              (let* ((bare (substring nm 1 (string-length nm)))
-                     (slash (let loop ((i 0))
-                              (cond ((>= i (string-length bare)) #f)
-                                    ((char=? (string-ref bare i) #\/) i)
-                                    (else (loop (+ i 1))))))
-                     (sym (if slash
-                              (jolt-symbol (substring bare 0 slash) (substring bare (+ slash 1) (string-length bare)))
-                              (jolt-symbol #f bare)))
-                     (dr (var-deref "clojure.core" "*data-readers*"))
-                     (v (and (pmap? dr) (jolt-get dr sym))))
-                ;; *data-readers* maps a tag to a var or a fn (JVM). A fn value is
-                ;; applied as-is; a var yields its root fn; a qualified symbol is
-                ;; resolved to its var, as before.
-                (cond
-                  ((or (not v) (jolt-nil? v)) #f)
-                  ((procedure? v) v)
-                  ((var-cell? v) (let ((fn (var-cell-root v))) (and (procedure? fn) fn)))
-                  ((and (symbol-t? v) (not (jolt-nil? (symbol-t-ns v))))
-                   (guard (e (#t #f))
-                     (let ((fn (var-deref (symbol-t-ns v) (symbol-t-name v))))
-                       (and (procedure? fn) fn))))
-                  (else #f)))))))
 ;; the bare tag SYMBOL for a :#name / :#ns/name reader keyword (strip the leading
 ;; #, split a qualified tag on /). *default-data-reader-fn* receives it.
 (define (rdr-tag->symbol tag)
@@ -2235,12 +2206,25 @@
             ((char=? (string-ref bare i) #\/)
              (jolt-symbol (substring bare 0 i) (substring bare (+ i 1) (string-length bare))))
             (else (loop (+ i 1)))))))
-;; *default-data-reader-fn* — a (fn [tag value]) consulted for an unregistered
-;; tag, or #f when unset/nil. Honors a `binding` (var-deref reads the stack).
-(define (rdr-default-data-reader-fn)
-  (guard (e (#t #f))
-    (let ((v (var-deref "clojure.core" "*default-data-reader-fn*")))
-      (and (not (jolt-nil? v)) (procedure? v) v))))
+;; What *data-readers* has for the tag keyword :#time/date, or #f. The table's values
+;; are vars (loader.ss load-data-readers!), or whatever the program put there; the JVM
+;; casts one to IFn and calls it, so callers jolt-invoke what they get.
+(define (rdr-data-reader tag)
+  (and (rdr-data-tag? tag)
+       (rdr-reader-var-value "*data-readers*"
+         (lambda (table) (rdr-non-nil (jolt-get table (rdr-tag->symbol tag) jolt-nil))))))
+(define (rdr-data-tag? tag)              ; not one of the reader's own (:regex, :bigdec)
+  (and (keyword? tag)
+       (let ((nm (keyword-t-name tag)))
+         (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\#)))))
+(define (rdr-non-nil v) (and (not (jolt-nil? v)) (or v (jolt-invoke v))))  ; a call refuses false
+;; (F value) of the clojure.core var NAME, or #f where that is nil or not defined yet
+(define (rdr-reader-var-value name f)
+  (let ((v (var-deref "clojure.core" name)))
+    (and (not (jolt-nil? v)) (not (jolt-var-unbound? v)) (f v))))
+;; *default-data-reader-fn*, called with the tag and the value for a tag that has no
+;; reader, or #f when nil.
+(define (rdr-default-data-reader-fn) (rdr-reader-var-value "*default-data-reader-fn*" values))
 
 ;; --- the text of an #inst ----------------------------------------------------
 ;; What clojure.instant reads: yyyy[-MM[-dd[Thh[:mm[:ss[.f+]]]]]] with Z, ±hh:mm or
@@ -2326,7 +2310,7 @@
     ;; the M-literal form: construct the BigDecimal from its numeric text
     ((eq? tag (keyword #f "bigdec")) (jolt-bigdec-from-string inner))
     ;; *data-readers* comes first, for #inst and #uuid too
-    ((rdr-data-reader-fn tag) => (lambda (fn) (jolt-invoke fn inner)))
+    ((rdr-data-reader tag) => (lambda (rdr) (jolt-invoke rdr inner)))
     ((eq? tag (keyword #f "#inst"))
      (when (string? inner) (rdr-validate-inst! inner))
      (jolt-inst-from-string inner))
