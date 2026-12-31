@@ -129,9 +129,8 @@
         (cons "convert"
               (case-lambda
                 ((self d)
-                 (let ((secs (jnum->exact (record-method-dispatch d "getSeconds" jolt-nil)))
-                       (nano (jnum->exact (record-method-dispatch d "getNano" jolt-nil))))
-                   (tu-from-nanos self (+ (* secs 1000000000) nano))))
+                 (tu-from-nanos self (or (duration-arg-nanos d)
+                                         (jolt-checkcast "java.time.Duration" d))))
                 ((self n unit)
                  (tu-from-nanos self (* (jnum->exact n) (time-unit-scale unit))))))
         ;; timedJoin / timedWait: Thread.join / Object.wait for a timeout in
@@ -2517,6 +2516,19 @@
       (cond ((not (jthread-alive? st)) #t)
             (timed-out? #f)
             (else jolt-cv-again)))))
+;; Wait for the thread, at most MS (exact, in milliseconds) unless that is #f or 0.
+(define (jthread-join self ms)
+  (let ((st (jhost-state self)))
+    ;; An absolute deadline, so a spurious wakeup resumes waiting for what
+    ;; is LEFT of the timeout rather than restarting it. A joining FIBER
+    ;; parks: blocking its carrier would stop every other fiber on it until
+    ;; the thread it joins exits.
+    ;; a thread that has finished is joined without being recorded as a
+    ;; wait (the read is a hint; the wait's decide is the answer)
+    (if (jthread-alive? st)
+        (jolt-call-blocked-on self (lambda () (jthread-join-wait st ms)))
+        (jthread-join-wait st ms))
+    jolt-nil))
 ;; Under st's mutex: the thread is done. The object takes the name, priority and
 ;; daemon status the id-keyed tables held, is marked done and its joiners woken,
 ;; in that order (jthread-attr relies on it) — ONCE. The body's end and the exit
@@ -2671,29 +2683,23 @@
             jolt-nil)))
         (cons "run" (lambda (self)
           (let ((body (jthread-target (jhost-state self)))) (when body (jolt-invoke body))) jolt-nil))
-        ;; join() and join(0) wait indefinitely; join(ms) waits at most ms and
-        ;; returns whether or not the thread finished. The timeout used to be
-        ;; discarded, which turned every bounded join into an unbounded one — a
-        ;; caller that joined a long-lived worker with a timeout deadlocked instead
-        ;; of giving up, with nothing in the code to suggest why. A negative timeout
-        ;; is an IllegalArgumentException on the JVM, not an unbounded wait.
-        (cons "join" (lambda (self . args)
-          (let* ((st (jhost-state self))
-                 (a (if (null? args) #f (car args)))
-                 (ms (if (or (not a) (jolt-nil? a)) #f (jnum->exact a))))
-            (when (and ms (negative? ms))
-              (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                               "timeout value is negative")))
-            ;; An absolute deadline, so a spurious wakeup resumes waiting for what
-            ;; is LEFT of the timeout rather than restarting it. A joining FIBER
-            ;; parks: blocking its carrier would stop every other fiber on it until
-            ;; the thread it joins exits.
-            ;; a thread that has finished is joined without being recorded as a
-            ;; wait (the read is a hint; the wait's decide is the answer)
-            (if (jthread-alive? st)
-                (jolt-call-blocked-on self (lambda () (jthread-join-wait st ms)))
-                (jthread-join-wait st ms)))
-          jolt-nil))
+        ;; join() and join(0) wait indefinitely; join(ms) and join(ms, nanos) wait
+        ;; at most that long and return whether or not the thread finished, and
+        ;; join(Duration) answers whether it did. A negative timeout is an
+        ;; IllegalArgumentException, a negative Duration no wait at all.
+        (cons "join" (case-lambda
+          ((self) (jthread-join self #f))
+          ((self t)
+           (if (number? t)
+               (jthread-join self (thread-sleep-millis-arg t))
+               (let ((ns (duration-arg-nanos t)))
+                 (unless ns (no-method-throw "join" self 1))
+                 (let ((st (jhost-state self)))
+                   (unless (vector-ref st 5)
+                     (jolt-throw (jolt-host-throwable "java.lang.IllegalThreadStateException" "Thread not started")))
+                   (when (positive? ns) (jthread-join self (/ ns 1000000)))
+                   (not (jthread-alive? st))))))
+          ((self ms ns) (jthread-join self (thread-timeout-ms ms ns)))))
         (cons "isAlive" (lambda (self) (jthread-alive? (jhost-state self))))
         ;; flag then poke, so a wait already parked on a condition this thread
         ;; registered is thrown out of it rather than merely told afterwards. A
