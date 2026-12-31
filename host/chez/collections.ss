@@ -304,7 +304,7 @@
 ;; dense trie descent is inline too (a 1000-element vector is one level below
 ;; the root); only a relaxed (RRB) node makes a call. P and I are each
 ;; evaluated once.
-(define-syntax pvec-nth-in-range
+(sa-define-sourced-syntax pvec-nth-in-range
   (syntax-rules ()
     ((_ p0 i0)
      (let* ((p p0) (i i0) (tail (pvec-tail p)) (tailoff (fx- (pvec-cnt p) (vector-length tail))))
@@ -320,7 +320,7 @@
 ;; vector apart has one of these per name, and the descent, never taken, was most
 ;; of what Chez compiled for it (malli.impl.util/-every-pred). P and I are each
 ;; evaluated once.
-(define-syntax pvec-nth-const/i
+(sa-define-sourced-syntax pvec-nth-const/i
   (syntax-rules ()
     ((_ p0 i0)
      (let* ((p p0) (i i0) (tail (pvec-tail p)) (tailoff (fx- (pvec-cnt p) (vector-length tail))))
