@@ -57,7 +57,8 @@
             [jolt.native.emit :as emit]
             [jolt.native.rt]
             [jolt.ffi]
-            [jolt.scheme]))
+            [jolt.scheme]
+            [jolt.scope :as scope]))
 
 (defn- fnv32
   "FNV-1a over the string's chars, kept in 32 bits: a stable name for a region
@@ -256,42 +257,40 @@
   "Call raw, a jolt.ffi binding whose array parameters each take a pointer
   and a length, with jolt arrays: each array is copied into foreign memory for
   the call and copied back after it, so what the C wrote shows, as it does in
-  a region, where the C gets the array's own storage. kinds says which
+  a region, where the C gets the array's own storage. An array given twice is
+  copied once, since there its two pointers are the same. kinds says which
   arguments are arrays (:doubles, :longs) and which are scalars (nil)."
   [raw kinds args]
-  ;; each buffer is recorded as soon as it exists, so one argument failing to
-  ;; copy (not an array) frees those made before it; copied back only once
-  ;; the call ran
-  (let [held (volatile! [])
-        called (volatile! false)]
-    (try
-      (let [cargs (vec (mapcat (fn [k a]
-                                 (if-not k
-                                   [a]
-                                   ;; a declared array parameter is a contract: nil
-                                   ;; is the NPE, not the 0 an unhinted alength puns
-                                   (let [_ (when (nil? a)
-                                             (throw (NullPointerException.
-                                                     (str "defextern: a ^" (name k) " argument got nil"))))
-                                         _ (when (not= (class a) (extern-array-class k))
-                                             (throw (ClassCastException.
-                                                     (str "defextern: a ^" (name k) " argument got "
-                                                          (.getName (class a))))))
-                                         n (alength a) t (if (= k :doubles) :double :int64)
-                                         p (jolt.ffi/alloc (* 8 (max 1 n)))]
-                                     (vswap! held conj {:p p :n n :t t :arr a})
-                                     (jolt.ffi/write-array p t a)
-                                     [p n])))
-                               kinds args))]
-        (vreset! called true)
-        (apply raw cargs))
-      (finally
-        (doseq [{:keys [p n t arr]} @held]
-          (try
-            (when @called
-              (let [back (jolt.ffi/read-array p t n)]
-                (dotimes [i n] (aset arr i (aget back i)))))
-            (finally (jolt.ffi/free p))))))))
+  (let [copies (volatile! [])
+        called (volatile! false)
+        ;; copied back only once the call ran
+        release (fn [p t a]
+                  (try (when @called (jolt.ffi/read-into! p t a))
+                       (finally (jolt.ffi/free p))))
+        copy (fn [hold t a]
+               (or (some (fn [[b p]] (when (identical? a b) p)) @copies)
+                   (let [p (hold #(jolt.ffi/alloc (* 8 (max 1 (alength a)))) #(release % t a))]
+                     (vswap! copies conj [a p])
+                     (jolt.ffi/write-array p t a)
+                     p)))]
+    (scope/holding
+     (fn [hold]
+       (let [cargs (vec (mapcat (fn [k a]
+                                  (if-not k
+                                    [a]
+                                    ;; a declared array parameter is a contract: nil
+                                    ;; is the NPE, not the 0 an unhinted alength puns
+                                    (do (when (nil? a)
+                                          (throw (NullPointerException.
+                                                  (str "defextern: a ^" (name k) " argument got nil"))))
+                                        (when (not= (class a) (extern-array-class k))
+                                          (throw (ClassCastException.
+                                                  (str "defextern: a ^" (name k) " argument got "
+                                                       (.getName (class a))))))
+                                        [(copy hold (if (= k :doubles) :double :int64) a) (alength a)])))
+                                kinds args))]
+         (vreset! called true)
+         (apply raw cargs))))))
 
 (defmacro defextern
   "Declare a C function native regions can call:
@@ -491,13 +490,16 @@
         (not @(.-open st)) nil
         (>= (count known) (.-max st)) (do (vreset! (.-open st) false) nil)
         :else
-        (let [f (try (let [[keep b] (specialized-body (.-params st) (.-body st) (.-names st) cs)]
-                       (native-fn keep b (.-ns st)))
-                     (catch Throwable _ :failed))]
-          (swap! (.-variants st) assoc k f)
-          (when (fn? f) (swap! (.-vals st) assoc k cs))
-          (when (>= (count @(.-variants st)) (.-max st)) (vreset! (.-open st) false))
-          (when (fn? f) f))))))
+        ;; masked, or an interrupt! of the fiber would be taken for a region that
+        ;; does not compile with these values, and noted down for good
+        (scope/masked
+         (let [f (try (let [[keep b] (specialized-body (.-params st) (.-body st) (.-names st) cs)]
+                        (native-fn keep b (.-ns st)))
+                      (catch Throwable _ :failed))]
+           (swap! (.-variants st) assoc k f)
+           (when (fn? f) (swap! (.-vals st) assoc k cs))
+           (when (>= (count @(.-variants st)) (.-max st)) (vreset! (.-open st) false))
+           (when (fn? f) f)))))))
 
 (defn- site-miss
   "A site's lookup of key k found hit, which is not a variant fn: nil, or the
