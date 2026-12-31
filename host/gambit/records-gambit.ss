@@ -11,8 +11,8 @@
        (cond
          ((not k) v)
          ((eq? k #t) (jolt-rec-dbl v))
-         ((fixnum? v) v)
-         (else (jolt->fx v)))))))
+         ((eq? k 'long) (if (fixnum? v) v (jolt->fx v)))
+         (else (k v)))))))
 
 (define-syntax jrec-prim-fits?
   (syntax-rules ()
@@ -21,7 +21,8 @@
        (cond
          ((not k) #t)
          ((eq? k #t) (flonum? v))
-         (else (fixnum? v)))))))
+         ((eq? k 'long) (fixnum? v))
+         (else #f))))))
 
 (define-syntax jrec-flag-coerce
   (syntax-rules ()
@@ -533,7 +534,34 @@
        (cond
          ((string=? t "double") #t)
          ((string=? t "long") 'long)
+         ((assoc t jolt-field-casts) => cdr)
          (else #f))))
+
+(define (field-number v)
+  (if (or (char? v) (jsurr? v)) (jolt-num-cast-throw v) v))
+
+(define (jolt-rec-int v) (jolt-int-cast (field-number v)))
+
+(define (jolt-rec-short v)
+  (jolt-short-cast (field-number v)))
+
+(define (jolt-rec-byte v) (jolt-byte-cast (field-number v)))
+
+(define (jolt-rec-float v) (jolt-float (field-number v)))
+
+(define (jolt-rec-char v)
+  (if (jolt-char-pred? v)
+      v
+      (jolt-cast-throw v "java.lang.Character")))
+
+(define (jolt-rec-boolean v)
+  (if (boolean? v) v (jolt-cast-throw v "java.lang.Boolean")))
+
+(define jolt-field-casts
+  (list (cons "int" jolt-rec-int) (cons "short" jolt-rec-short)
+    (cons "byte" jolt-rec-byte) (cons "float" jolt-rec-float)
+    (cons "char" jolt-rec-char)
+    (cons "boolean" jolt-rec-boolean)))
 
 (define chez-type-fields-tbl
   (make-hashtable string-hash string=?))
@@ -685,8 +713,7 @@
   (cond
     ((or (not tag) (jolt-nil-t? tag)) jolt-nil)
     ((string=? tag "num") "num")
-    ((string=? tag "double") "double")
-    ((string=? tag "long") "long")
+    ((chez-prim-tag? tag) tag)
     ((or (string=? tag "String")
          (string=? tag "java.lang.String"))
      "str")

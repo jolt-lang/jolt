@@ -30,14 +30,14 @@
      (let ((k kind))
        (cond ((not k) v)
              ((eq? k #t) (jolt-rec-dbl v))
-             ((fixnum? v) v)
-             (else (jolt->fx v)))))))
-;; Whether V is already what a field of KIND holds.
+             ((eq? k 'long) (if (fixnum? v) v (jolt->fx v)))
+             (else (k v)))))))
+;; Whether V is already what a field of KIND holds; #f when only its cast can say.
 (define-syntax jrec-prim-fits?
   (syntax-rules ()
     ((_ kind v)
      (let ((k kind))
-       (cond ((not k) #t) ((eq? k #t) (flonum? v)) (else (fixnum? v)))))))
+       (cond ((not k) #t) ((eq? k #t) (flonum? v)) ((eq? k 'long) (fixnum? v)) (else #f))))))
 (define-syntax jrec-flag-coerce
   (syntax-rules ()
     ((_ flags i v)
@@ -520,13 +520,31 @@
 ;; method var-key "ns/method" -> (cons proto-name method-name).
 (define chez-protocol-methods-tbl (make-hashtable string-hash string=?))
 ;; type-tag "ns.Name" -> #(kind ...), the cast each field's hint asks of a value
-;; stored in it (jrec-prim-coerce): #t for ^double, long for ^long, #f for none.
+;; stored in it (jrec-prim-coerce): #t for ^double, long for ^long, a procedure for
+;; another primitive, #f for none.
 ;; The ctor, assoc and set! apply it (JVM primitive-field semantics, and what makes
 ;; reading the field back as :double or :num sound).
 (define chez-record-prim-tbl (make-hashtable string-hash string=?))
 (define (chez-field-prim-kind t)
   (and (string? t)
-       (cond ((string=? t "double") #t) ((string=? t "long") 'long) (else #f))))
+       (cond ((string=? t "double") #t)
+             ((string=? t "long") 'long)
+             ((assoc t jolt-field-casts) => cdr)
+             (else #f))))
+;; The other primitives' casts, which the back end's inlined constructor calls by name
+;; (ir.clj field-casts). The value is cast to the primitive's box class first, a Number
+;; for a numeric one: a char is no int there, though (int \a) is one.
+(define (field-number v)
+  (if (or (char? v) (jsurr? v)) (jolt-num-cast-throw v) v))
+(define (jolt-rec-int v) (jolt-int-cast (field-number v)))
+(define (jolt-rec-short v) (jolt-short-cast (field-number v)))
+(define (jolt-rec-byte v) (jolt-byte-cast (field-number v)))
+(define (jolt-rec-float v) (jolt-float (field-number v)))
+(define (jolt-rec-char v) (if (jolt-char-pred? v) v (jolt-cast-throw v "java.lang.Character")))
+(define (jolt-rec-boolean v) (if (boolean? v) v (jolt-cast-throw v "java.lang.Boolean")))
+(define jolt-field-casts
+  (list (cons "int" jolt-rec-int) (cons "short" jolt-rec-short) (cons "byte" jolt-rec-byte)
+        (cons "float" jolt-rec-float) (cons "char" jolt-rec-char) (cons "boolean" jolt-rec-boolean)))
 ;; What the compiler knows of a type's fields, type-tag "ns.Name" -> a list of
 ;; (field-name prim method? final?), one per field. prim is its primitive hint or
 ;; #f: on the JVM such a field is a primitive field, so the compiler types a read
@@ -683,16 +701,15 @@
 (define (chez-resolve-field-tag tag owner-ns)
   (cond ((or (not tag) (jolt-nil-t? tag)) jolt-nil)
         ((string=? tag "num") "num")
-        ((string=? tag "double") "double")   ; a ^double field reads back as a flonum
         ;; The scalar tags a declared field can carry, normalized to the short
         ;; names jolt.passes.types/field-type-from-tag keys on. They resolve HERE,
         ;; ahead of the record-name lookup below, so a record that happens to be
         ;; named String cannot shadow the scalar reading.
         ;;
-        ;; The passes type a ^long field :num (jolt.passes.types.records): the
-        ;; lattice has no :long scalar. The tag stays "long" because the inlined
-        ;; ctor casts by it.
-        ((string=? tag "long") "long")
+        ;; A primitive stays as it is, since the inlined ctor casts by it. The
+        ;; passes type a ^double field :double and the other numbers :num
+        ;; (jolt.passes.types.records): the lattice has no :long scalar.
+        ((chez-prim-tag? tag) tag)
         ((or (string=? tag "String") (string=? tag "java.lang.String")) "str")
         ((or (string=? tag "Keyword") (string=? tag "clojure.lang.Keyword")) "kw")
         (else (or (chez-find-ctor-key tag owner-ns) jolt-nil))))

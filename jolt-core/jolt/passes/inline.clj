@@ -1079,16 +1079,16 @@
 (defn- ctor-all-args-pure? [node] (every? pure? (get node :args)))
 
 (defn- field-casts
-  "The [kind arg] of each arg of a ctor of shape rs, kind the cast its field makes
-  of it (ir/field-cast-kinds). nil for no cast, or for a literal that is already
+  "The [cast arg] of each arg of a ctor of shape rs, cast what its field makes
+  of it (ir/field-casts). nil for no cast, or for a literal that is already
   that kind."
   [rs args]
   (let [tags (vec (get rs :tags))]
     (mapv (fn [i]
-            (let [v (nth args i) kind (ir/field-cast-kinds (nth tags i nil))]
-              [(when-not (and (= :const (get v :op))
+            (let [v (nth args i) [kind cast-fn :as cast] (ir/field-casts (nth tags i nil))]
+              [(when-not (and (= :const (get v :op)) (nil? cast-fn)
                               ((if (= :double kind) float? int?) (get v :val)))
-                 kind)
+                 cast)
                v]))
           (range (count args)))))
 
@@ -1101,7 +1101,11 @@
 (defn- field-vals
   "The args of a ctor of shape rs as its fields hold them."
   [rs args]
-  (mapv (fn [[kind v]] (if kind (coerce-node kind v) v)) (field-casts rs args)))
+  (mapv (fn [[[kind cast-fn :as cast] v]]
+          (cond (nil? cast) v
+                cast-fn (coerce-node kind v cast-fn)
+                :else (coerce-node kind v)))
+        (field-casts rs args)))
 
 (defn- field-index
   "Index of scalar key k in the declared field tuple fields, or nil."

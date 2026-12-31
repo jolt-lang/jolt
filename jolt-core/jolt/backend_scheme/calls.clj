@@ -582,8 +582,8 @@
 ;; same record.
 (defn emit-record-ctor [s arg-nodes args]
   (let [tag (:type s)
-        ;; A ^double or ^long field is cast on the way in, exactly as the dispatched
-        ;; ctor does it (records.ss jrec-prim-coerce).
+        ;; A field with a primitive hint is cast on the way in, exactly as the
+        ;; dispatched ctor does it (records.ss jrec-prim-coerce).
         ;; This used to disqualify the whole inline path — which meant a
         ;; coordinate record, the shape the ^double machinery exists for, always
         ;; paid the slow ctor: jolt-invoke, var-deref, rest-list, ctor call,
@@ -609,13 +609,15 @@
         ;; question about the value. Named field-tag, not tag, because `tag`
         ;; in this scope is the record's TYPE tag, bound above.
         coerce-arg (fn [field-tag nd a]
-                     (case (ir/field-cast-kinds field-tag)
-                       :double (if (flonum-node? nd) a (str "(jolt-rec-dbl " a ")"))
-                       :long (if (long-node? nd)
-                               a
-                               (let [t (fresh-label "_rl$")]
-                                 (str "(let ((" t " " a ")) (if (fixnum? " t ") " t " (jolt->fx " t ")))")))
-                       a))
+                     (let [[kind cast-fn] (ir/field-casts field-tag)]
+                       (cond
+                         cast-fn (str "(" cast-fn " " a ")")
+                         (= :double kind) (if (flonum-node? nd) a (str "(jolt-rec-dbl " a ")"))
+                         (= :long kind) (if (long-node? nd)
+                                          a
+                                          (let [t (fresh-label "_rl$")]
+                                            (str "(let ((" t " " a ")) (if (fixnum? " t ") " t " (jolt->fx " t ")))")))
+                         :else a)))
         cached-desc (cached-tag-desc tag)]
     (ordered-call arg-nodes args (fn [as]
                   (let [n (count as)

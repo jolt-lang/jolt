@@ -1201,6 +1201,7 @@
   (let [r (infer (get node :expr) tenv env)
         k (get node :kind)]
     [(cond (= :double k) :double (= :long k) :num (= :float k) :num
+           (= "jolt-rec-boolean" (get node :cast-fn)) :any
            (get node :cast-fn) :truthy
            :else (nth r 0))
      (assoc-ir node :expr (nth r 1))]))

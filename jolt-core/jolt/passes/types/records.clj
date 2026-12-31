@@ -59,7 +59,7 @@
     (let [t (get-in @box [ctor-key field-kw])]
       (when-let [rd *field-type-reads*] (swap! rd assoc [ctor-key field-kw] t))
       t)))
-;; the type a field reads back as. A declared ^double or ^long hint always wins
+;; the type a field reads back as. A declared primitive hint always wins
 ;; (the ctor casts the arg). An UNTAGGED field takes the inferred join of every write
 ;; from the unit lean field types (or :any), and so does one tagged with a record type (its
 ;; ctor-key): the constructor stores whatever it is given, so the hint proves nothing. Where
@@ -69,8 +69,8 @@
 ;; type can't loop.
 ;;
 ;; The scalar tags arrive already normalized by chez-resolve-field-tag
-;; (host/chez/records.ss): "double", "long" (:num, the lattice having no long),
-;; "num", "str" and "kw". The point of "str"/"kw" is that a field read now carries its declared
+;; (host/chez/records.ss): "double", the other primitives (a number is :num, the
+;; lattice having no long), "num", "str" and "kw". The point of "str"/"kw" is that a field read now carries its declared
 ;; type to the interop path — (.length (:nm p)) on a ^String field emits the
 ;; string native with no runtime string? test. Declared, not proven: the
 ;; constructor doesn't check the value, so nothing else trusts it (lattice decl).
@@ -78,7 +78,7 @@
   (cond
     (<= depth 0) :any
     (= tag "double") :double
-    (or (= tag "num") (= tag "long")) :num
+    (contains? #{"num" "long" "int" "short" "byte" "float"} tag) :num
     (= tag "str") (decl :str)
     (= tag "kw") (decl :kw)
     (nil? tag) (or (inferred-field-type ctor-key field-kw) :any)
