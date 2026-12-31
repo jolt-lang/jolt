@@ -788,6 +788,13 @@
                  (make-eq-hashtable) form))
            (nf* (and (or made? (not (eq? nf form))) nf)))
       (set-box! exp-box (cons (vector form nf* expanded) (unbox exp-box))))))
+;; One macro step on FORM, recorded in EXP-BOX -> the expansion, or an hc-raised for an
+;; expander that throws. FORM is then the compiler's, which takes what was raised from the
+;; record and reports it at its place, without running the expander again.
+(define (od-expand-recorded ctx form env exp-box)
+  (let ((expanded (guard (e (#t (make-hc-raised e))) (od-expand-1 ctx form env))))
+    (od-record-expansion! exp-box form expanded)
+    expanded))
 
 ;; Run `jolt-compile-eval-form-fallback` with any expansions already recorded in
 ;; `exp-box` installed in `hc-replay-expansions` so macros do not expand twice.
@@ -4302,8 +4309,8 @@
                (when (and cell (not (string=? (var-cell-ns cell) (od-cctx-ns cctx)))
                           (var-private? cell))
                  (od-punt! cctx 'private-macro)))
-             (let ((expanded (od-expand-1 actx form env)))
-               (od-record-expansion! (od-cctx-exp-box cctx) form expanded)
+             (let ((expanded (od-expand-recorded actx form env (od-cctx-exp-box cctx))))
+               (when (hc-raised? expanded) (od-punt! cctx 'macro-expand-error))
                (od-compile expanded cctx env next-slot max-box recur-target tail?)))
 
             ;; 4. FFI / native special forms -> punt to full compiler
@@ -4519,14 +4526,11 @@
             (if (and cell (not (string=? (var-cell-ns cell) ns))
                      (var-private? cell))
                 (od-record-punt! 'private-macro)
-                (let ((expanded (guard (e (#t od-punt))
-                                  (ce-with-form-unit unit
-                                    (lambda () (od-expand-1 actx form '()))))))
-                  (if (eq? expanded od-punt)
+                (let ((expanded (ce-with-form-unit unit
+                                  (lambda () (od-expand-recorded actx form '() exp-box)))))
+                  (if (hc-raised? expanded)
                       (od-record-punt! 'macro-expand-error)
-                      (begin
-                        (od-record-expansion! exp-box form expanded)
-                        (od-eval-top-one expanded ns (or outer form) exp-box unit)))))))
+                      (od-eval-top-one expanded ns (or outer form) exp-box unit))))))
          ;; Direct compile + execute of one top-level form!
          (else
           (let* ((cenv (od-capture-compile-env ns form unit))

@@ -676,8 +676,10 @@
 ;; jolt-compile-eval-form* around one form's analysis, so a nested compile
 ;; shadows it; only a top-level expansion (no locals in &env) is ever in it.
 (define hc-probe-expansions (sa-make-fresh-parameter '()))
-;; Where the expansion of a form would be there, what its expander raised.
+;; Where the expansion of a form would be there or in hc-replay-expansions, what its
+;; expander raised.
 (define-record-type hc-raised (fields condition) (nongenerative hc-raised-v1))
+(define (hc-expansion x) (if (hc-raised? x) (raise (hc-raised-condition x)) x))
 ;; Expansions recorded by an aborted on-demand compile attempt (ondemand.ss)
 ;; so its fallback compilation replays them once (in FIFO order, matched by eq?
 ;; on `form`, or by normalized form+meta when an enclosing core macro
@@ -726,8 +728,8 @@
          (rb (and (not hit) (hc-replay-expansions)))
          (rhit (and rb (hc-replay-pop! rb form))))
     (cond
-      (hit (let ((x (cdr hit))) (if (hc-raised? x) (raise (hc-raised-condition x)) x)))
-      (rhit (vector-ref rhit 2))
+      (hit (hc-expansion (cdr hit)))
+      (rhit (hc-expansion (vector-ref rhit 2)))
       (else (hc-propagate-pos form (apply hc-expand-1-raw ctx form maybe-env))))))
 ;; What the macro itself returned. clojure.core/macroexpand-1 answers this: the
 ;; reference's hands back the expander's value untouched, so (meta
