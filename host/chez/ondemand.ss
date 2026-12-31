@@ -3034,11 +3034,12 @@
   (let ((q (ce-quoted-datum v)))
     (if q q v)))
 
-;; Is the :tag V of a def data? One written as a call, ^{:tag 'String}, is evaluated.
-;; The compiler names the class of an array symbol, ^String/1.
-(define (od-tag-datum? cctx v)
+;; Does the :tag V of a def name a class? A string is a constant and a call,
+;; ^{:tag 'String}, is evaluated. The compiler names the class of an array symbol,
+;; ^String/1.
+(define (od-tag-class? cctx v)
   (when (and (symbol-t? v) (not (jolt-nil? (hc-sym-ns v)))) (od-punt! cctx 'array-tag))
-  (not (cseq? v)))
+  (not (or (cseq? v) (string? v))))
 ;; Build runtime metadata evaluator thunk for a def/defn/defmacro metadata pmap.
 (define (od-compile-meta-map base-meta form cctx env next-slot max-box)
   (let* ((pos (hc-form-position form))
@@ -3062,7 +3063,7 @@
                     (cond
                       ((eq? k od-kw-arglists)
                        (jolt-assoc1 acc k (od-quoted cctx (od-unquote-arglists v))))
-                      ((and (eq? k od-kw-tag) (od-tag-datum? cctx v))
+                      ((and (eq? k od-kw-tag) (od-tag-class? cctx v))
                        (let ((c (od-tag->fqn cctx v)))
                          (jolt-assoc1 acc k (if (string? c) (jolt-class-for c) (od-quoted cctx v)))))
                       ((ce-static-datum? v)
@@ -3077,7 +3078,7 @@
               (let ((dyn-entries '()))
                 (pmap-fold m1
                   (lambda (k v _)
-                    (unless (or (eq? k od-kw-arglists) (and (eq? k od-kw-tag) (od-tag-datum? cctx v))
+                    (unless (or (eq? k od-kw-arglists) (and (eq? k od-kw-tag) (od-tag-class? cctx v))
                                 (ce-static-datum? v))
                       (set! dyn-entries
                             (cons (cons k (od-compile v cctx env next-slot max-box #f #f))

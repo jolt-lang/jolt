@@ -713,10 +713,14 @@
         ;; namespace at def time, as the JVM compiler does (^String ->
         ;; java.lang.String, ^Rec -> the ns's own); unknown hints pass.
         ;; def-meta-expr turns the resolved name into the Class object at
-        ;; runtime (the JVM stores the Class itself in var meta).
+        ;; runtime (the JVM stores the Class itself in var meta). A tag written as
+        ;; a string is a constant like any other, and is quoted to tell it from a
+        ;; resolved name.
         tag (get base0 :tag)
         tag-cls (when (and tag (not (array-word-tag? tag))) (tag-class ctx tag))
-        base-meta (if tag-cls (assoc base0 :tag tag-cls) base0)
+        base-meta (cond (string? tag) (assoc base0 :tag (list 'quote tag))
+                        tag-cls (assoc base0 :tag tag-cls)
+                        :else base0)
         node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
     (host-intern! ctx cur nm (some-> (:arglists base0) le/unquote-form))
     (if (< (count items) 3)
