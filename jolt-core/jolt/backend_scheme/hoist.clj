@@ -361,6 +361,15 @@
     (top-form-has-fn? node) (emit-with-scope false emit-thunk)
     :else (emit-thunk)))
 
+;; A def's INIT, by the same rule: one with no loop and no fn runs once, as its def
+;; does, so it takes no cells and no pool. What it takes them for is a `let` around
+;; the init, and Chez compiles a form that holds one where it interprets a plain call
+;; of variables and constants: (def x y) ran in 112 us with the pool and 10 without.
+(defn emit-init-cells [init emit-thunk]
+  (if (and (var-cache?) (not (top-form-repeats? init)) (not (top-form-has-fn? init)))
+    (emit-thunk)
+    (emit-with-cells emit-thunk)))
+
 ;; Hoist the VAR CELL a late-bound reference reads through, so the name lookup
 ;; (string-append + string-hash + a hashtable probe, measured at ~102ns) runs once
 ;; per def instead of once per access. Rides the same interning pool as the keyword

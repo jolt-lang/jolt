@@ -32,7 +32,7 @@
                      target trace-callsite-reg unsafe-prefix var-cache? with-site marker-head]]
             [jolt.backend-scheme.hoist
              :refer [*const-pool* hoist-coll-literal
-                     emit-top-cells emit-with-cells hoist-const hoist-const-for
+                     emit-init-cells emit-top-cells emit-with-cells hoist-const hoist-const-for
                      hoist-const-per-site hoist-inline-guard hoist-load-time hoist-seed-root hoist-var-cell
                      site-const unique-keyword-key-literal? with-load-time-scope line-text
                      def-meta-line set-line-pairs trace-source-reg linked-def-source-reg]]
@@ -1230,10 +1230,10 @@
                 (str "(declare-var! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) ")"))
               (jmeta-nonempty? (:meta node))
               (str "(def-var-with-meta! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                   (emit-with-cells #(emit (:init node))) " " (emit-def-meta node) ")")
+                   (emit-init-cells (:init node) #(emit (:init node))) " " (emit-def-meta node) ")")
               :else
               (str "(def-var-plain! " (chez-str-lit (:ns node)) " " (chez-str-lit (:name node)) " "
-                   (emit-with-cells #(emit (:init node))) ")"))
+                   (emit-init-cells (:init node) #(emit (:init node))) ")"))
             ;; a def a guarded splice may copy (jolt.passes prepare-node)
             ;; stamps its var with the splice's token once the root is set
             ;; (rt.ss jolt-inline-mark!, which answers the var)
