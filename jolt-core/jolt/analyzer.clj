@@ -702,38 +702,37 @@
 
 (defn- analyze-def [ctx items env]
   (check-def-form items)
-  (let [name-sym (nth items 1)]
+  (let [name-sym (nth items 1)
+        nm (form-sym-name name-sym)
+        cur (compile-ns ctx)
+        ;; (def name docstring value): docstring is form 2, value form 3, else the
+        ;; docstring is taken as the value.
+        has-doc (and (> (count items) 3) (string? (nth items 2)))
+        base0 (or (form-sym-meta name-sym) {})
+        ;; resolve a ^Type hint to the name of the class it means in this
+        ;; namespace at def time, as the JVM compiler does (^String ->
+        ;; java.lang.String, ^Rec -> the ns's own); unknown hints pass.
+        ;; def-meta-expr turns the resolved name into the Class object at
+        ;; runtime (the JVM stores the Class itself in var meta).
+        tag (get base0 :tag)
+        tag-cls (when (and tag (not (array-word-tag? tag))) (tag-class ctx tag))
+        base-meta (if tag-cls (assoc base0 :tag tag-cls) base0)
+        node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
+    (host-intern! ctx cur nm)
     (if (< (count items) 3)
-      ;; (def name) with no init (declare): intern + reserve the cell so a forward
-      ;; reference resolves; the back end keys on :no-init.
-      (let [nm (form-sym-name name-sym) cur (compile-ns ctx)]
-        (host-intern! ctx cur nm)
-        ;; keep the reader meta: (def ^:dynamic *x*) must be bindable before
-        ;; its root is set (the backend emits set-var-meta! beside declare-var!).
-        {:op :def :ns cur :name nm :no-init true
-         :meta (or (form-sym-meta name-sym) {})})
-      ;; (def name docstring value): docstring is form 2, value form 3, else the
-      ;; docstring is taken as the value.
-      (let [nm (form-sym-name name-sym)
-            cur (compile-ns ctx)
-            has-doc (and (> (count items) 3) (string? (nth items 2)))
-            val-form (nth items (if has-doc 3 2))
-            base0 (or (form-sym-meta name-sym) {})
-            ;; resolve a ^Type hint to the name of the class it means in this
-            ;; namespace at def time, as the JVM compiler does (^String ->
-            ;; java.lang.String, ^Rec -> the ns's own); unknown hints pass.
-            ;; def-meta-expr turns the resolved name into the Class object at
-            ;; runtime (the JVM stores the Class itself in var meta).
-            tag (get base0 :tag)
-            tag-cls (when (and tag (not (array-word-tag? tag))) (tag-class ctx tag))
-            base-meta (if tag-cls (assoc base0 :tag tag-cls) base0)
-            node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
-        (host-intern! ctx cur nm)
-        (let [init (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic))))
-              [init node-meta] (apply-ret-hint init node-meta tag env)
-              node (def-node cur nm init node-meta)
-              me (def-meta-expr ctx node-meta env)]
-          (if me (assoc node :meta-expr me) node))))))
+      ;; (def name) with no init (declare): the cell is reserved, so a forward
+      ;; reference resolves; the back end keys on :no-init, and emits set-var-meta!
+      ;; beside declare-var!: (def ^:dynamic *x*) must be bindable before its root is
+      ;; set.
+      (let [me (def-meta-expr ctx node-meta env)]
+        (cond-> {:op :def :ns cur :name nm :no-init true :meta node-meta}
+          me (assoc :meta-expr me)))
+      (let [val-form (nth items (if has-doc 3 2))
+            init (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic))))
+            [init node-meta] (apply-ret-hint init node-meta tag env)
+            node (def-node cur nm init node-meta)
+            me (def-meta-expr ctx node-meta env)]
+        (if me (assoc node :meta-expr me) node)))))
 
 (defn- analyze-set-member [ctx ti thead val-node env]
   (cond
