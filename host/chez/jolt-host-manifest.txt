@@ -85,6 +85,7 @@ enable-trace!
 entry-at
 entry-vars
 escape-fn?
+eval-forms
 eval-string
 exact?
 extend-class!
@@ -236,6 +237,7 @@ list-dir
 list?
 load-loader-artifact!
 load-namespace
+load-stdin
 load-string
 loader-cache-dir
 loader-cache-salt

@@ -149,9 +149,9 @@
            (have (and cell (var-cell-defined? cell) (var-cell-root cell))))
       ;; defmulti expands through defonce on the JVM: re-evaluating it -- a file
       ;; reloaded in a REPL, a namespace required twice -- keeps the multifn and
-      ;; every method registered on it, instead of starting an empty one
+      ;; every method registered on it, instead of starting an empty one. nil says so.
       (if (jolt-multifn? have)
-          have
+          jolt-nil
           (let ((mf (make-multifn (symbol-t-name name-sym) dispatch dk h)))
             (def-var! ns (symbol-t-name name-sym) mf)
             (mm-run-seed-hooks! ns (symbol-t-name name-sym) mf)

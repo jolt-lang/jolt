@@ -802,6 +802,13 @@
                  (make-eq-hashtable) form))
            (nf* (and (or made? (not (eq? nf form))) nf)))
       (set-box! exp-box (cons (vector form nf* expanded) (unbox exp-box))))))
+;; One macro step on FORM, recorded in EXP-BOX -> the expansion, or an hc-raised for an
+;; expander that throws. FORM is then the compiler's, which takes what was raised from the
+;; record and reports it at its place, without running the expander again.
+(define (od-expand-recorded ctx form env objx exp-box)
+  (let ((expanded (guard (e (#t (make-hc-raised e))) (od-expand-1 ctx form env objx))))
+    (od-record-expansion! exp-box form expanded)
+    expanded))
 
 ;; Run `jolt-compile-eval-form-fallback` with any expansions already recorded in
 ;; `exp-box` installed in `hc-replay-expansions` so macros do not expand twice.
@@ -2610,15 +2617,12 @@
                                                 (and (string? hns) (string=? hns "clojure.core"))))))
              (cond
                ;; (clojure.core/syntax-quote x) enters/deepens template data
-               ((and hname (string=? hname "syntax-quote")
-                     (string? hns) (string=? hns "clojure.core"))
+               ((rdr-marker? f "syntax-quote")
                 (when (pair? (cdr items))
                   (walk (cadr items) (fx+ sq-depth 1))))
                ;; Inside syntax-quote template: only unquote(-splicing) exits a level
                ((fx>? sq-depth 0)
-                (if (and core-or-bare?
-                         (or (string=? hname "unquote")
-                             (string=? hname "unquote-splicing")))
+                (if (or (rdr-marker? f "unquote") (rdr-marker? f "unquote-splicing"))
                     (when (pair? (cdr items))
                       (walk (cadr items) (fx- sq-depth 1)))
                     (for-each (lambda (x) (walk x sq-depth)) items)))
@@ -4054,8 +4058,8 @@
 (define (od-constant-form? form)
   (cond
     ((hc-literal? form) #t)
-    ((or (cseq? form) (empty-list-t? form))
-     (or (empty-list-t? form) (and (ce-quoted-datum form) #t)))
+    ((empty-list-t? form) (jolt-nil? (hc-coll-meta form)))
+    ((cseq? form) (and (ce-quoted-datum form) #t))
     ((pvec? form)
      (and (jolt-nil? (hc-coll-meta form)) (for-all od-constant-form? (seq->list form))))
     ((hc-map? form)
@@ -4593,8 +4597,10 @@
                  (od-punt! cctx 'private-macro)))
              (let* ((cenv (od-cctx-cenv cctx))
                     (expanded (od-with-unit cenv
-                                (lambda () (od-expand-1 actx form env (od-objx-path cenv))))))
-               (od-record-expansion! (od-cctx-exp-box cctx) form expanded)
+                                (lambda ()
+                                  (od-expand-recorded actx form env (od-objx-path cenv)
+                                                      (od-cctx-exp-box cctx))))))
+               (when (hc-raised? expanded) (od-punt! cctx 'macro-expand-error))
                (od-compile expanded cctx env next-slot max-box recur-target tail?)))
 
             ;; 4. FFI / native special forms -> punt to full compiler
@@ -4744,7 +4750,8 @@
     ((pvec? form) (od-compile-coll od-compile-vector form cctx env next-slot max-box))
     ((hc-map? form) (od-compile-coll od-compile-map form cctx env next-slot max-box))
     ((hc-set? form) (od-compile-coll od-compile-set form cctx env next-slot max-box))
-    ((empty-list-t? form) (lambda (frame) form))
+    ((empty-list-t? form)
+     (od-wrap-coll-meta form (lambda (frame) form) cctx env next-slot max-box))
     ((or (cseq? form) (jolt-lazyseq? form))
      (od-compile-list form cctx env next-slot max-box recur-target tail?))
     ((hc-regex? form) (lambda (frame) form))
@@ -4814,14 +4821,11 @@
             (if (and cell (not (string=? (var-cell-ns cell) ns))
                      (var-private? cell))
                 (od-record-punt! 'private-macro)
-                (let ((expanded (guard (e (#t od-punt))
-                                  (ce-with-form-unit unit
-                                    (lambda () (od-expand-1 actx form '() od-kw-top))))))
-                  (if (eq? expanded od-punt)
+                (let ((expanded (ce-with-form-unit unit
+                                  (lambda () (od-expand-recorded actx form '() od-kw-top exp-box)))))
+                  (if (hc-raised? expanded)
                       (od-record-punt! 'macro-expand-error)
-                      (begin
-                        (od-record-expansion! exp-box form expanded)
-                        (od-eval-top-one expanded ns (or outer form) exp-box unit)))))))
+                      (od-eval-top-one expanded ns (or outer form) exp-box unit))))))
          ;; Direct compile + execute of one top-level form!
          (else
           (let* ((cenv (od-capture-compile-env ns form unit))

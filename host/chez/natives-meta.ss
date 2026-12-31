@@ -179,7 +179,7 @@
        (if meth (jolt-invoke meth x) (jrec-meta x))))
     ((symbol-t? x) (let ((m (symbol-t-meta x))) (if (jolt-nil? m) jolt-nil m)))
     ((coll-meta x) => (lambda (m) m))
-    ;; a var's meta is {:ns :name} (derived from the cell) + :macro true for a
+    ;; a var's meta is {:name :ns} (derived from the cell) + :macro true for a
     ;; macro var (derived from the cell's macro? field, like Var.isMacro reading meta on
     ;; the JVM) + any def-time user meta from the cell's meta field. :ns is the
     ;; Namespace VALUE (intern-ns! of the cell's ns string), like the JVM, so
@@ -187,8 +187,8 @@
      ((var-cell? x)
       (let* ((user (var-cell-meta x))
              (base (jolt-assoc (if user user (jolt-hash-map))
-                               jolt-kw-var-ns (intern-ns! (var-cell-ns x))
-                               jolt-kw-var-name (jolt-symbol #f (var-cell-name x)))))
+                               jolt-kw-var-name (jolt-symbol #f (var-cell-name x))
+                               jolt-kw-var-ns (intern-ns! (var-cell-ns x)))))
        (if (macro-var? x)
            (jolt-assoc base jolt-kw-var-macro #t)
            base)))

@@ -1531,7 +1531,7 @@
 (defn- analyze-list* [ctx form env]
   (let [env (le/aot-eval-env env form) items (vec (form-elements form))]
     (if (zero? (count items))
-      (quote-node form)
+      (if-let [m (form-coll-meta form)] (with-node-meta ctx m env (quote-node ())) (quote-node form))
       (let [head (first items)
             hname (when (and (form-sym? head) (nil? (form-sym-ns head))) (form-sym-name head))
             sf-name (special-form-name head hname)
