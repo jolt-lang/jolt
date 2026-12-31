@@ -1138,14 +1138,16 @@
   (let ((data? (rdr-data-read)))
     (cond
       ((or (rdr-scan-mode) (rdr-suppress-pos) (rdr-data-pos)
-           (rdr-anon-discards) (rdr-keep-tags) (rdr-read-cond-preserve) (pair? (rdr-read-features))
-           (and data? (rdr-source-file)))
+           (rdr-anon-discards) (rdr-keep-tags) (rdr-read-cond-preserve) (pair? (rdr-read-features)))
        (parameterize ((rdr-data-read #f)
                       (rdr-source-file (if data? #f (rdr-source-file)))
                       (rdr-scan-mode #f) (rdr-suppress-pos #f)
                       (rdr-data-pos #f) (rdr-anon-discards #f) (rdr-keep-tags #f)
                       (rdr-read-cond-preserve #f) (rdr-read-features '()))
          (thunk)))
+      ;; data that the code of a file being loaded reads: one read with no option
+      ((and data? (rdr-source-file))
+       (parameterize ((rdr-data-read #f) (rdr-source-file #f)) (thunk)))
       (data? (parameterize ((rdr-data-read #f)) (thunk)))
       (else (thunk)))))
 (define (rdr-phase-keys m)
@@ -2395,22 +2397,31 @@
 ;; What *data-readers* has for the tag keyword :#time/date, or #f. The table's values
 ;; are vars (loader.ss load-data-readers!), or whatever the program put there; the JVM
 ;; casts one to IFn and calls it, so callers jolt-invoke what they get.
+(define rdr-data-readers-cell #f)
 (define (rdr-data-reader tag)
+  (unless rdr-data-readers-cell
+    (set! rdr-data-readers-cell (jolt-var "clojure.core" "*data-readers*")))
   (and (rdr-data-tag? tag)
-       (rdr-reader-var-value "*data-readers*"
-         (lambda (table) (rdr-non-nil (jolt-get table (rdr-tag->symbol tag) jolt-nil))))))
+       (rdr-reader-var-value rdr-data-readers-cell
+         (lambda (table)
+           (and (not (eq? table empty-pmap))
+                (rdr-non-nil (jolt-get table (rdr-tag->symbol tag) jolt-nil)))))))
 (define (rdr-data-tag? tag)              ; not one of the reader's own (:regex, :bigdec)
   (and (keyword? tag)
        (let ((nm (keyword-t-name tag)))
          (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\#)))))
 (define (rdr-non-nil v) (and (not (jolt-nil? v)) (or v (jolt-invoke v))))  ; a call refuses false
-;; (F value) of the clojure.core var NAME, or #f where that is nil or not defined yet
-(define (rdr-reader-var-value name f)
-  (let ((v (var-deref "clojure.core" name)))
+;; (F value) of the var of CELL, or #f where that is nil or not defined yet
+(define (rdr-reader-var-value cell f)
+  (let ((v (jolt-var-get cell)))
     (and (not (jolt-nil? v)) (not (jolt-var-unbound? v)) (f v))))
 ;; *default-data-reader-fn*, called with the tag and the value for a tag that has no
 ;; reader, or #f when nil.
-(define (rdr-default-data-reader-fn) (rdr-reader-var-value "*default-data-reader-fn*" values))
+(define rdr-default-reader-cell #f)
+(define (rdr-default-data-reader-fn)
+  (unless rdr-default-reader-cell
+    (set! rdr-default-reader-cell (jolt-var "clojure.core" "*default-data-reader-fn*")))
+  (rdr-reader-var-value rdr-default-reader-cell values))
 
 ;; --- the text of an #inst ----------------------------------------------------
 ;; What clojure.instant reads: yyyy[-MM[-dd[Thh[:mm[:ss[.f+]]]]]] with Z, ±hh:mm or
@@ -2901,21 +2912,24 @@
   (if (pmap? opts)
       (let ((fs (jolt-get opts rdr-kw-features))
             (rc (jolt-get opts rdr-kw-read-cond)))
-        (parameterize ((rdr-read-features
-                         (if (jolt-nil? fs)
-                             '()
-                             ;; a branch's feature is a plain keyword
-                             ;; (rdr-feature?), and the JVM compares features
-                             ;; by equality, so only a plain keyword can match
-                             (let loop ((ks (seq->list (jolt-seq fs))) (acc '()))
-                               (cond
-                                 ((null? ks) acc)
-                                 ((and (keyword? (car ks))
-                                       (let ((n (keyword-t-ns (car ks)))) (or (not n) (jolt-nil? n))))
-                                  (loop (cdr ks) (cons (keyword-t-name (car ks)) acc)))
-                                 (else (loop (cdr ks) acc))))))
-                       (rdr-read-cond-preserve (eq? rc rdr-kw-preserve)))
-          (thunk)))
+        (if (and (jolt-nil? fs) (not (eq? rc rdr-kw-preserve))
+                 (null? (rdr-read-features)) (not (rdr-read-cond-preserve)))
+            (thunk)                      ; there is nothing to bind, as in {:eof x}
+            (parameterize ((rdr-read-features
+                             (if (jolt-nil? fs)
+                                 '()
+                                 ;; a branch's feature is a plain keyword
+                                 ;; (rdr-feature?), and the JVM compares features
+                                 ;; by equality, so only a plain keyword can match
+                                 (let loop ((ks (seq->list (jolt-seq fs))) (acc '()))
+                                   (cond
+                                     ((null? ks) acc)
+                                     ((and (keyword? (car ks))
+                                           (let ((n (keyword-t-ns (car ks)))) (or (not n) (jolt-nil? n))))
+                                      (loop (cdr ks) (cons (keyword-t-name (car ks)) acc)))
+                                     (else (loop (cdr ks) acc))))))
+                           (rdr-read-cond-preserve (eq? rc rdr-kw-preserve)))
+              (thunk))))
       (thunk)))
 ;; read-string: the 1-arity returns nil at end of input (the documented seed
 ;; wart, src 18); the (opts s) arity is the reference's, where :eof sets the
