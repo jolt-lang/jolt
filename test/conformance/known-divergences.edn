@@ -92,6 +92,18 @@
    :check {:expr "(let [n (atom 0) s (map (fn [x] (swap! n inc) (if (= x 3) (throw (ex-info \"x\" {})) x)) (list 0 1 2 3 4)) go (fn [] (try (vec (doall s)) (catch Exception _ :threw)))] [(go) (go) @n])"
            :jvm "[:threw [0 1 2] 4]"
            :jolt "[:threw :threw 5]"}}
+  ;; A file's *assert* is its own here, as its *unchecked-math* and
+  ;; *warn-on-reflection* are on both hosts. A file is cached under the flags it was
+  ;; loaded with and jolt build compiles files side by side, so one that switched it
+  ;; off for whatever loads next would make their code depend on the order.
+  {:category :strictness
+   :behavior "(set! *assert* false) in a loaded file, once that file has loaded"
+   :jvm "still false: the load binds the other compiler flags, not this one"
+   :jolt "what it was before the load"
+   :check {:expr "(let [f (java.io.File/createTempFile \"assert\" \".clj\")] (try (spit f \"(set! *assert* false)\") (binding [*assert* true] (load-file (str f)) *assert*) (finally (.delete f))))"
+           :jvm "false"
+           :jolt "true"}
+   :note "A file that sets it before it loads others switches theirs off too, on both."}
   ;; locking's body is a thunk here (a fiber may park in it), which takes its
   ;; captures as it is made. The reference compiles the body in place, so one that
   ;; throws has let go only of what it had read.
