@@ -3018,7 +3018,7 @@
   (vector target autoflush? charset #f #f (ps-target-kind target)))
 (define (ps-target self) (vector-ref (jhost-state self) 0))
 (define (ps-autoflush? self) (vector-ref (jhost-state self) 1))
-;; the charset the ctor named, or #f for UTF-8 (System.out and System.err have none)
+;; the charset to encode with, or #f for UTF-8 (System.out and System.err have none)
 (define (ps-charset self) (ps-slot self 2))
 ;; #t once close is done, 'closing while it runs
 (define (ps-closed? self) (eq? (ps-slot self 3) #t))
@@ -3073,8 +3073,11 @@
               (display str p)))
         ;; through write(byte[],int,int), the overload the JVM's PrintStream
         ;; hands its encoded text to
-        (ps-write-bytes self
-          (let ((cs (ps-charset self))) (if cs (charset-encode-bv str cs) (string->utf8 str)))))))
+        (let ((cs (ps-charset self)))
+          (ps-write-bytes self (if cs (charset-encode-bv str cs) (string->utf8 str)))
+          ;; the stream has its byte order mark now (charset-output-port)
+          (when (and cs (string=? cs "UTF-16") (fx>? (string-length str) 0))
+            (ps-slot-set! self 2 "UTF-16BE"))))))
 (define (ps-emit self str) (ps-guarded self (ps-put self str)))
 (define (ps-flush! self) (ps-guarded self (ps-flush-target self)))
 (define (ps-emit-line self str)
@@ -3164,7 +3167,9 @@
 ;; as a FileOutputStream.
 (define ps-output-stream (jolt-symbol #f "java.io.OutputStream"))
 (define (ps-charset-arg x)
-  (let ((name (charset-arg-name x))) (io-check-encoding! name) name))
+  (let* ((name (charset-arg-name x)) (cs (charset-canonical-down name)))
+    (io-check-encoding! name)
+    (cond ((string=? cs "utf-8") #f) ((string=? cs "utf-16") "UTF-16") (else name))))
 (reg-ctor! '("PrintStream" "java.io.PrintStream")
   (lambda args
     (define (none) (throw-no-ctor "java.io.PrintStream"))
