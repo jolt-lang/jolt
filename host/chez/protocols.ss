@@ -1399,7 +1399,7 @@
                     (if (string=? fqn proto-name)
                         (string-append (jch-munge-segments (chez-current-ns)) "." proto-name)
                         fqn))))))
-    (jch-mark-interface! iface)
+    (jch-declare-interface! iface)
     (jch-register-supers! (string-append (chez-current-ns) "." type-name) (list iface)))
   jolt-nil)
 

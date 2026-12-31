@@ -3383,7 +3383,7 @@
                           "."
                           proto-name)
                         fqn))))))
-    (jch-mark-interface! iface)
+    (jch-declare-interface! iface)
     (jch-register-supers!
       (string-append (chez-current-ns) "." type-name)
       (list iface)))

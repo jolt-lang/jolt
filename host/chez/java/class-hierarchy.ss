@@ -211,9 +211,19 @@
 ;; A munged fn class name "ns$name" (jolt-class for a def'd fn) isn't in the
 ;; table; like the JVM (a fn extends clojure.lang.AFunction) its super is
 ;; AFunction, whose registered supers give AFn / IFn / Fn / Runnable / Callable
-;; transitively.
+;; transitively. In a JDK package or clojure.lang a $ is a nested class's.
 (define (str-has-dollar? s)
   (let loop ((i 0)) (and (< i (string-length s)) (or (char=? (string-ref s i) #\$) (loop (+ i 1))))))
+(define (jch-name-in? name packages)
+  (exists (lambda (p)
+            (let ((k (string-length p)))
+              (and (fx>? (string-length name) k) (string=? (substring name 0 k) p))))
+          packages))
+(define jch-jdk-packages '("java." "javax." "com.sun." "jdk."))
+(define (jch-fn-class-name? name)
+  (and (str-has-dollar? name)
+       (not (jch-name-in? name jch-jdk-packages))
+       (not (jch-name-in? name '("clojure.lang." "sun.")))))
 
 ;; A row registered with NO supers (java.util.Map$Entry, a marker interface) is
 ;; still a row: only a name the table has never seen falls to the fn rule. It
@@ -230,7 +240,7 @@
   (let ((direct (hashtable-ref jvm-class-parents name #f)))
     (cond (direct direct)
           ((jch-array-class-name? name) jch-array-supers)
-          ((str-has-dollar? name) '("clojure.lang.AFunction"))
+          ((jch-fn-class-name? name) '("clojure.lang.AFunction"))
           (else '()))))
 
 ;; Replace a class's direct supers outright (defrecord re-declares the row its
@@ -473,6 +483,15 @@
 (define (jch-mark-interface! name)
   (unless (or (string=? name "java.lang.Object") (string=? name "Object"))
     (jolt-with-mutex jch-cache-mutex (hashtable-set! jch-interface-set name #t))))
+;; A name a type's body lists is an interface, so one nothing else marked is
+;; marked here. The JVM refuses a class in that place; jolt takes it, as what this
+;; type implements, and it stays a class to everybody else.
+(define (jch-declare-interface! name)
+  (unless (or (jch-jdk-class? name)
+              (hashtable-ref chez-deftype-tag-set name #f)
+              (and (jch-name-in? name '("clojure.lang."))
+                   (hashtable-contains? jvm-class-parents name)))
+    (jch-mark-interface! name)))
 ;; an interface the graph marked, or one of java.base's (jdk-interfaces.ss)
 (define (jch-interface? name)
   (or (hashtable-ref jch-interface-set name #f) (hashtable-ref jdk-public-interfaces name #f)))
@@ -481,9 +500,8 @@
 ;; extends it). The interface table covers the com.sun.* and jdk.* packages
 ;; the JDK exports, which are the ones a program can name.
 (define (jch-jdk-class? name)
-  (define (prefix? p) (let ((k (string-length p))) (and (fx>? (string-length name) k) (string=? (substring name 0 k) p))))
   (and (string? name)
-       (or (prefix? "java.") (prefix? "javax.") (prefix? "com.sun.") (prefix? "jdk."))
+       (jch-name-in? name jch-jdk-packages)
        (not (jch-interface? name))))
 (for-each jch-mark-interface!
           '("clojure.lang.Seqable" "clojure.lang.Sequential" "clojure.lang.Sorted"
@@ -499,7 +517,7 @@
             "clojure.lang.IPersistentList" "clojure.lang.IObj" "clojure.lang.IMeta" "clojure.lang.IProxy"
             "clojure.lang.IDeref" "clojure.lang.IRecord" "clojure.lang.IType"
             "clojure.lang.IHashEq" "clojure.lang.IEditableCollection"
-            "clojure.lang.IReference"
+            "clojure.lang.IReference" "clojure.lang.Settable"
             "clojure.lang.IExceptionInfo" "clojure.lang.IReduceInit"
             "java.util.List" "java.util.Set" "java.util.Collection" "java.util.Map"
             "java.util.Iterator" "java.lang.Iterable" "java.lang.CharSequence"
@@ -649,6 +667,8 @@
 (jch-register-supers! "clojure.lang.Indexed" '("clojure.lang.Counted"))
 (jch-register-supers! "clojure.lang.IKVReduce" '())
 (jch-register-supers! "clojure.lang.MapEquivalence" '())
+(for-each (lambda (n) (jch-register-supers! n '()))
+          '("clojure.lang.IEditableCollection" "clojure.lang.IProxy" "clojure.lang.IRecord" "clojure.lang.Settable"))
 (jch-register-supers! "clojure.lang.Obj" '("clojure.lang.IObj" "java.io.Serializable"))
 (for-each jch-mark-interface! '("clojure.lang.IKVReduce" "clojure.lang.MapEquivalence"))
 (jch-mark-abstract! "clojure.lang.Obj")
@@ -2111,15 +2131,15 @@
 
 ;; the ONE superclass edge for Class.getSuperclass: the first direct super that
 ;; is not an interface, else java.lang.Object for a known concrete class. #f for
-;; Object itself, for interfaces (the JVM's null), and for names the graph does
-;; not model — the caller decides what unknown means (the reflection surface
-;; answers nil there, a recorded divergence for statics-only shims like Math).
+;; Object itself, for interfaces (the JVM's null), and for a name that is neither
+;; in the graph, nor a JDK class (one the graph lacks is taken to extend Object, as
+;; Math does), nor a fn's.
 (define (jch-superclass name)
   (cond
     ((string=? name "java.lang.Object") #f)
     ((jch-array-class-name? name) "java.lang.Object")
     ((jch-interface? name) #f)
-    ((not (jch-known? name)) #f)
+    ((not (or (jch-known? name) (jch-jdk-class? name) (jch-fn-class-name? name))) #f)
     (else
      ;; prefer a concrete super over Object wherever it sits in the row —
      ;; a row may list Object ahead of an abstract base.
@@ -2137,7 +2157,7 @@
       (jch-closure name)
       (let ((as (jch-closure name)))
         (cond ((member "java.lang.Object" as) as)
-              ((null? as) (if (jch-known? name) '("java.lang.Object") '()))
+              ((null? as) (if (or (jch-known? name) (jch-jdk-class? name)) '("java.lang.Object") '()))
               (else (append as '("java.lang.Object")))))))
 
 ;; bases — the direct supers of a class from the jch graph. c may be a class-name
