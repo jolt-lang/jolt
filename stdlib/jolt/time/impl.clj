@@ -54,9 +54,10 @@
 (defn register-type!
   "Register value semantics for a java.time type keyword. :cmp may be nil for an
   unordered type; :classes lists every class/interface name the type satisfies
-  (its own plus supertypes like Temporal/Comparable), simple and fully qualified."
+  (its own plus supertypes like Temporal/Comparable), simple and fully qualified.
+  Serializable is added for all of them."
   [type-kw spec]
-  (swap! registry assoc type-kw spec))
+  (swap! registry assoc type-kw (update spec :classes conj "java.io.Serializable" "Serializable")))
 
 (defn value
   "An opaque value of `type-kw` carrying `fields` (a map)."
@@ -239,8 +240,7 @@
    (fn [class-name v]
      (when (jt? v)
        (boolean (or (contains? (:classes (spec-of v)) class-name)
-                    (contains? #{"java.io.Serializable" "Serializable"
-                                 "java.lang.Object" "Object"} class-name))))))
+                    (contains? #{"java.lang.Object" "Object"} class-name))))))
   ;; (class x)/(type x) and — crucially — protocol dispatch on these values, which
   ;; keys on value-host-tags. Without this a value's class is :object and
   ;; (extend-protocol P java.time.X …) never fires (tick extends its protocols this way).
@@ -248,6 +248,6 @@
    jt?
    ;; a type a library registers names its own class (:class); core's are here
    class-name-of
-   (fn [x] (conj (vec (:classes (spec-of x))) "java.io.Serializable" "Serializable"))))
+   (fn [x] (:classes (spec-of x)))))
 
 (defonce ^:private installed (install-seams!))

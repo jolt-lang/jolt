@@ -2455,9 +2455,7 @@
 ;; Keyed by the tag list OBJECT (eq?): the lists the class graph hands out are
 ;; its cached ones, one per class, so a value of a class seen before finds its
 ;; answer without hashing a string. Only such a list is ever STORED — a list
-;; built per call (a number's through jch-tags-plus, a record's or deftype's
-;; cons onto its ancestry, a reify's, a __register-class! type's — whose tags
-;; come from a user fn in set order, so the FIRST tag is no identity) could
+;; built per call (a record's or deftype's cons onto its ancestry, a reify's) could
 ;; never hit again and never answer for another value, and storing one per call
 ;; was worse than the walk it saved: an entry the collector scans and a table
 ;; that grows between collections (a record miss went 1921 ns with those
