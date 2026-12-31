@@ -552,10 +552,18 @@
 (define (jolt-rec-char v)
   (if (jolt-char-pred? v)
       v
-      (jolt-cast-throw v "java.lang.Character")))
+      (jolt-cast-throw
+        v
+        "java.lang.Character"
+        (jolt-null-invoke "java.lang.Character.charValue()" "x"))))
 
 (define (jolt-rec-boolean v)
-  (if (boolean? v) v (jolt-cast-throw v "java.lang.Boolean")))
+  (if (boolean? v)
+      v
+      (jolt-cast-throw
+        v
+        "java.lang.Boolean"
+        (jolt-null-invoke "java.lang.Boolean.booleanValue()" "x"))))
 
 (define jolt-field-casts
   (list (cons "int" jolt-rec-int) (cons "short" jolt-rec-short)

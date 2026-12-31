@@ -1850,13 +1850,11 @@
         ((char? x) (jolt-num-cast-throw x))
         ;; a BigDecimal (jolt-unchecked-long is longValue too)
         (else (jolt-unchecked-long x))))
-;; ((Number) x).doubleValue(). jolt-double-slow answers for a number outside
-;; Chez's tower, a BigDecimal, and throws for anything else.
+;; ((Number) x).doubleValue(): the double cast (converters.ss), a flonum answered here.
 (define (jolt->fl x)
   (cond ((flonum? x) x)
         ((number? x) (exact->inexact x))
-        ((jfloat? x) (jfloat-fl x))
-        (else (jolt-double-slow x))))
+        (else (jolt-double x))))
 ;; jolt `not`: only nil and false are falsey.
 ;; Spliced, like the predicates in values.ss (see jolt-nil? there for why).
 (define (jolt-not-fn x) (if (jolt-truthy? x) #f #t))
