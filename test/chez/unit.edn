@@ -4659,7 +4659,7 @@
   ;; reference's shape, minus the trace frame it names); the source reads are
   ;; the syntax errors
   {:suite "clojure.main" :expr "(do (require 'clojure.main) (clojure.main/err->msg (try (read-string \"(\") (catch Throwable e e))))" :expected "\"Execution error at (REPL:1).\\nEOF while reading\\n\""}
-  {:suite "clojure.main" :expr "(do (require 'clojure.main) (clojure.main/err->msg (try (load-string \"(\") (catch Throwable e e))))" :expected "\"Syntax error reading source at (REPL:1:2).\\nEOF while reading\\n\""}
+  {:suite "clojure.main" :expr "(do (require 'clojure.main) (clojure.main/err->msg (try (load-string \"(\") (catch Throwable e e))))" :expected "\"Syntax error reading source at (REPL:1:2).\\nEOF while reading, starting at line 1\\n\""}
   ;; ...and repl files what ITS read raised under :read-source, as the
   ;; reference's does around LispReader$ReaderException: the hook sees the
   ;; phase on a wrapper whose cause is that ReaderException, with its position
