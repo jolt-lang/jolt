@@ -20,7 +20,9 @@
 
 (import (chezscheme))
 ;; the hoist itself (lazy-shim-hoist and its helpers) as the runtime defines it;
-;; the file's top level only defines, so it loads without the rest of the runtime
+;; the file's top level only defines, so it loads with no more of the runtime than
+;; the adapter, which makes its parameter
+(load "host/chez/scheme-adapter-runtime.ss")
 (load "host/chez/lazy-shims.ss")
 
 (define total 0) (define fails 0)

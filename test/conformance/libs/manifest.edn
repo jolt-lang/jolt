@@ -296,10 +296,10 @@
    ;; The suite checks jolt's base64 against commons-codec's, which the
    ;; jolt.shim.commons-codec shim registers ahead of the library's sources.
    ;; The 2 remaining failures are clojure.lang.IFn$O..O primitive-interface
-   ;; instance? checks — JVM function interfaces jolt has no model for.
+   ;; instance? checks — jolt knows the interfaces and not which fns have hints.
    :shims ["!test/conformance/libs/shims/data.codec"]
    :preload ["jolt.shim.commons-codec"]
-   :note "IFn$O..O primitive function interfaces are JVM-only"
+   :note "a fn with primitive hints is no instance of its IFn$O..O interface"
    :expect {:tests 14 :pass 12 :fail 2 :error 0}}
 
   {:name "data.json"
