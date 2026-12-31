@@ -524,11 +524,6 @@
           (begin (cb-wait-idle! st) (retry))
           r))))
 
-(define (cb-interrupted-exception? e)
-  (let ((v (jolt-unwrap-throw e)))
-    (and (jolt-ex-info-record? v)
-         (equal? (jolt-ex-info-record-class-name v) "java.lang.InterruptedException"))))
-
 ;; A waiter of G in the middle of a trip, interrupted or timed out: wait for the
 ;; outcome. FLAG? re-sets the interrupt flag, as the JDK does when it swallows the
 ;; interrupt of a generation that is already decided.
@@ -588,7 +583,7 @@
               (index (caddr r))
               (res (guard (e (#t
                               (let ((act (jolt-with-mutex mu
-                                           (cond ((cb-interrupted-exception? e)
+                                           (cond ((interrupted-exception? e)
                                                   (if (or (cb-gen-tripping? g) (cb-gen-tripped? g)
                                                           (cb-gen-broken? g))
                                                       'defer

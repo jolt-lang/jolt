@@ -332,7 +332,7 @@
                  (jolt-future-settled? f))
     (jolt-call-blocked-on f
       (lambda ()
-        (jolt-cv-wait-interruptibly "future deref" (jolt-future-mu f) (jolt-future-cv f) #f
+        (jolt-cv-await-settled "future deref" (jolt-future-mu f) (jolt-future-cv f) #f
           (lambda (_timed-out?)
             (if (jolt-future-done? f) #t jolt-cv-again))))))
   (jolt-future-finish f))
@@ -357,17 +357,15 @@
 ;; (deref f timeout-ms timeout-val): wait up to timeout-ms; return timeout-val if
 ;; it has not settled by the absolute deadline.
 (define (jolt-future-deref-timed f ms timeout-val)
-  (let ((settled (or (jolt-future-settled? f)
-                     (jolt-cv-wait-interruptibly "future deref"
-                                                 (jolt-future-mu f) (jolt-future-cv f)
-                                                 (ms->timeout ms)
-                       (lambda (timed-out?)
-                         ;; done? FIRST on both paths: a future that settled as the
-                         ;; deadline passed is not a timeout, which is the re-check the
-                         ;; old (else (jolt-future-done? f)) arm was there for.
-                         (cond ((jolt-future-done? f) #t)
-                               (timed-out? #f)
-                               (else jolt-cv-again)))))))
+  (let ((settled (jolt-cv-await-settled "future deref" (jolt-future-mu f) (jolt-future-cv f)
+                                        (ms->timeout ms)
+                   (lambda (timed-out?)
+                     ;; done? FIRST on both paths: a future that settled as the
+                     ;; deadline passed is not a timeout, which is the re-check the
+                     ;; old (else (jolt-future-done? f)) arm was there for.
+                     (cond ((jolt-future-done? f) #t)
+                           (timed-out? #f)
+                           (else jolt-cv-again))))))
     (if settled (jolt-future-finish f) timeout-val)))
 
 ;; future-cancel: mark the future cancelled+done if it has not settled — so derefs
@@ -473,7 +471,10 @@
 (define (jolt-promise-settled? p)
   (jolt-with-mutex (jolt-promise-mu p) (jolt-promise-delivered? p)))
 
+;; CountDownLatch.await's order: the interrupt flag is asked ahead of the value, so a
+;; thread told to stop does so at its next deref, delivered or not.
 (define (jolt-promise-deref p)
+  (jolt-interrupt-poll-check! "promise deref")
   (unless (jolt-promise-settled? p)
     (jolt-cv-wait-interruptibly "promise deref" (jolt-promise-mu p) (jolt-promise-cv p) #f
       (lambda (_timed-out?)
@@ -481,6 +482,7 @@
   (jolt-promise-value p))
 
 (define (jolt-promise-deref-timed p ms timeout-val)
+  (jolt-interrupt-poll-check! "promise deref")
   (let ((got (or (jolt-promise-settled? p)
                  (jolt-cv-wait-interruptibly "promise deref"
                                              (jolt-promise-mu p) (jolt-promise-cv p)
@@ -2562,7 +2564,7 @@
 ;; a pool's, which nothing would end.
 (define (jthread-joinable? st) (and (vector-ref st 5) (not (vector-ref st 1))))
 (define (jthread-join-wait st ms)
-  (jolt-cv-wait-interruptibly "Thread.join"
+  (jolt-cv-await-settled "Thread.join"
                 (vector-ref st 2) (vector-ref st 3)
                 (and ms (not (= ms 0)) (ms->timeout ms))
     (lambda (timed-out?)
@@ -3319,9 +3321,6 @@
 ;; the thread running it (task-runners, below), as the JVM's does.
 (define (make-j-future) (make-jhost "j-future" (vector 'new jolt-nil #f (make-mutex) (jolt-make-cv))))
 (define (j-future-settled? status) (and (memq status '(done cancelled)) #t))
-;; A missed deadline, as a value the waiter can test: eq?-unique, so no task
-;; result can be mistaken for one.
-(define j-future-timed-out (list 'j-future-timed-out))
 ;; THE RUNNER, for cancel(true). A task future records the interrupt box of the
 ;; thread running it while it runs — under the future's own mutex, the one its
 ;; claim and its completion take — so a cancel that finds it still unsettled
@@ -3386,29 +3385,27 @@
 ;; `deref` with a timeout value returns it instead (Clojure's deref-future
 ;; swallows exactly TimeoutException), so both spellings share one wait rather
 ;; than one of them catching what the other just threw.
-;; The wait, against an ABSOLUTE deadline (or #f for none): invokeAll shares one
-;; deadline across every future it waits on, so the bound is the whole call's, not
-;; each task's in turn.
-(define (j-future-get-until self deadline on-timeout)
-  (let* ((st (jhost-state self))
-         ;; the deref's short spin (task-spin-until), for an untimed get: a hint
-         ;; only, the wait below reads the status again under the mutex. A timed
-         ;; one does not spin, so a zero-timeout poll still answers at once.
-         (_ (unless deadline (task-spin-until (lambda () (j-future-settled? (vector-ref st 0))))))
-         (status (jolt-cv-wait-interruptibly "Future.get"
-                             (vector-ref st 3) (vector-ref st 4) deadline
-                   (lambda (timed-out?)
-                     (cond ((j-future-settled? (vector-ref st 0)) (vector-ref st 0))
-                           (timed-out? #f)
-                           (else jolt-cv-again))))))
+;; The wait, against a deadline or #f for none, raising nothing that the task did: the
+;; status, or #f at the deadline. WHO as jolt-cv-await-settled takes it.
+(define (j-future-await self deadline who)
+  (let ((st (jhost-state self)))
+    ;; the deref's short spin (task-spin-until), for an untimed get: a hint
+    ;; only, the wait below reads the status again under the mutex. A timed
+    ;; one does not spin, so a zero-timeout poll still answers at once.
+    (unless deadline (task-spin-until (lambda () (j-future-settled? (vector-ref st 0)))))
+    (jolt-cv-await-settled who (vector-ref st 3) (vector-ref st 4) deadline
+      (lambda (timed-out?)
+        (cond ((j-future-settled? (vector-ref st 0)) (vector-ref st 0))
+              (timed-out? #f)
+              (else jolt-cv-again))))))
+(define (j-future-get* self ms on-timeout)
+  (let* ((status (j-future-await self (and ms (ms->timeout ms)) "Future.get")) (st (jhost-state self)))
     (cond ((not status) (on-timeout))
           ((eq? status 'cancelled)
            (jolt-throw (jolt-host-throwable "java.util.concurrent.CancellationException"
                                             "task was cancelled")))
           ((vector-ref st 2) (jolt-throw (task-execution-exception (vector-ref st 2))))
           (else (vector-ref st 1)))))
-(define (j-future-get* self ms on-timeout)
-  (j-future-get-until self (and ms (ms->timeout ms)) on-timeout))
 (define (future-timeout-throw)
   ;; no message: FutureTask.get's TimeoutException carries none on the JVM
   (jolt-throw (jolt-host-throwable "java.util.concurrent.TimeoutException" jolt-nil)))
@@ -4173,15 +4170,22 @@
     (for-each (lambda (b) (set-box! b #t) (jolt-interrupt-wake-waits! b)) boxes)
     (apply jolt-vector dropped)))
 
+;; Is the thrown X the InterruptedException of a wait?
+(define (interrupted-exception? x)
+  (let ((v (jolt-unwrap-throw x)))
+    (and (jolt-ex-info-record? v)
+         (equal? (jolt-ex-info-record-class-name v) "java.lang.InterruptedException"))))
 ;; The wait awaitTermination and close share. DEADLINE #f waits for as long as it
 ;; takes, which is what close does.
 (define (executor-await-termination st deadline)
-  (jolt-cv-wait-interruptibly "ExecutorService.awaitTermination"
-                              (vector-ref st 2) (vector-ref st 11) deadline
+  (jolt-cv-await-settled "ExecutorService.awaitTermination"
+                         (vector-ref st 2) (vector-ref st 11) deadline
     (lambda (timed-out?)
-      (cond ((and (vector-ref st 0) (fx=? 0 (vector-ref st 4))) #t)
+      (cond ((executor-workers-gone? st) #t)
             (timed-out? #f)
             (else jolt-cv-again)))))
+;; Under the queue mutex: shut down, and the last worker has left?
+(define (executor-workers-gone? st) (and (vector-ref st 0) (fx=? 0 (vector-ref st 4))))
 
 ;; A submit or execute after shutdown is REJECTED, as on the JVM, whose default
 ;; handler is AbortPolicy. jolt used to accept it and queue it, which is a promise
@@ -4436,22 +4440,47 @@
   (runnable->thunk task))
 (define (executor-submit-thunk self thunk)
   (let ((fut (make-j-future)))
-    (executor-enqueue! self (lambda () (j-future-complete! fut thunk)) fut)
+    (executor-run-future! self fut thunk)
     fut))
+(define (executor-run-future! self fut thunk)
+  (executor-enqueue! self (lambda () (j-future-complete! fut thunk)) fut))
 (define (executor-task-list tasks)
+  (when (jolt-nil? tasks) (throw-jvm 'NullPointerException jolt-nil))
   (let ((s (jolt-seq tasks))) (if (jolt-nil? s) '() (seq->list s))))
-;; Submit every task, IN LIST ORDER, and answer the futures in that order. Not
-;; `map`: its element order is unspecified, and the compiled runtime evaluated it
-;; right-to-left, so a three-task invokeAll reached the queue as (c a b) and a
-;; single-worker pool ran it that way — while .submit and .execute, which enqueue
-;; one at a time, were FIFO. Submission order is observable (it is the order a
-;; serial executor runs them in), so it has to be spelled out.
-(define (executor-submit-all self ts)
-  (let loop ((ts ts) (acc '()))
-    (if (null? ts)
-        (reverse acc)
-        (let ((f (executor-submit self (car ts))))     ; forced: bound before the recursion
-          (loop (cdr ts) (cons f acc))))))
+;; invokeAll: run every task and wait for them all -> their futures, in the tasks' order. A
+;; task that threw is done, and what it threw is its future's to raise. Whatever ends the
+;; call early cancels every task of it, as the JDK's cancelAll does: a task that is nil or
+;; refused, an interrupt of the wait. WHO is the wait's (jolt-cv-await-settled).
+;;
+;; Without a deadline a task is submitted as the collection's iterator comes to it. With
+;; one, for the whole call and not for each task, they are read first, and what has not
+;; been submitted or has not finished by then is cancelled.
+(define (executor-invoke-all self tasks deadline who)
+  (when (jolt-nil? tasks) (throw-jvm 'NullPointerException jolt-nil))
+  (let ((futs '()))                                ; newest first
+    (define (cancel! fs) (for-each (lambda (f) (j-future-cancel! f #t)) fs))
+    (define (add! task)
+      (let ((thunk (executor-task-thunk task)) (f (make-j-future)))
+        (set! futs (cons f futs))
+        (lambda () (executor-run-future! self f thunk))))
+    (define (due?) (and deadline (jolt-deadline-due? deadline)))
+    (guard (e (#t (cancel! (reverse futs)) (raise e)))
+      (let ((runs '()))
+        (cd-some (lambda (task)
+                   (let ((run (add! task)))
+                     (if deadline (set! runs (cons run runs)) (run))
+                     #f))
+                 tasks)
+        (let submit ((rs (reverse runs)))
+          (unless (or (null? rs) (due?))
+            ((car rs))
+            (submit (cdr rs)))))
+      (let ((all (reverse futs)))
+        (let wait ((fs all))
+          (cond ((null? fs))
+                ((j-future-await (car fs) deadline who) (wait (cdr fs)))
+                (else (cancel! fs))))
+        (apply jolt-vector all)))))
 
 (register-host-methods! "executor-service"
   (list (cons "submit" executor-submit)
@@ -4468,29 +4497,9 @@
         ;; whichever one a signal would pick), term-cond because a pool with no
         ;; live worker is already terminated and awaitTermination has to re-read
         ;; the flag to find out.
-        ;; invokeAll submits every task and BLOCKS until each has finished, then
-        ;; answers their futures — so a caller that maps .get over the result is
-        ;; waiting on work that has already run, and one that does not still gets
-        ;; the JVM's guarantee that the tasks are done when it returns. A task
-        ;; that threw is DONE with its failure held in its own future (.get raises
-        ;; ExecutionException); invokeAll itself does not raise.
         (cons "invokeAll" (lambda (self tasks . timeout)
-          (let* ((deadline (let ((ms (tu-args->ms timeout))) (and ms (ms->deadline-millis ms))))
-                 (futs (executor-submit-all self (executor-task-list tasks))))
-            ;; ONE deadline for the whole call, not one per task, and a miss
-            ;; cancels the rest rather than waiting them out — a caller that gave
-            ;; a bound gets it. The deadline used to be discarded entirely.
-            ;; A task that THREW is finished, so its ExecutionException is
-            ;; swallowed here (it stays in its own future, where .get raises it);
-            ;; only a missed deadline stops the wait.
-            (let loop ((fs futs))
-              (unless (null? fs)
-                (if (eq? j-future-timed-out
-                         (guard (e (#t #f))
-                           (j-future-get-until (car fs) deadline (lambda () j-future-timed-out))))
-                    (for-each (lambda (f) (j-future-cancel! f #t)) fs)
-                    (loop (cdr fs)))))
-            (apply jolt-vector futs))))
+          (let ((ms (tu-args->ms timeout)))
+            (executor-invoke-all self tasks (and ms (ms->deadline-millis ms)) "ExecutorService.invokeAll"))))
         ;; invokeAny answers the first task that succeeded, skipping the ones that
         ;; threw, and raises only when every one of them failed (the JVM re-raises
         ;; the last failure as an ExecutionException). An empty task list is
@@ -4587,10 +4596,18 @@
         ;; spelling of shutdown that promises the work is finished when it returns
         ;; was the one that did not wait: (with-open [ex …] …) left its tasks
         ;; running behind it and the body's cleanup ran against a live pool.
+        ;;
+        ;; An interrupt does not end the wait. The first stops the tasks, as shutdownNow
+        ;; does, and the caller's flag is set again once the pool has terminated.
         (cons "close" (lambda (self)
           (let ((st (jhost-state self)))
             (executor-shutdown! st)
-            (executor-await-termination st #f))
+            (let wait ((interrupted? #f))
+              (cond ((jolt-catch-when (e ((interrupted-exception? e) #f)) (executor-await-termination st #f))
+                     (when interrupted? (set-box! (current-interrupt-box) #t)))
+                    (else
+                     (unless interrupted? (executor-shutdown-now! st))
+                     (wait #t)))))
           jolt-nil))
         (cons "isShutdown" (lambda (self) (vector-ref (jhost-state self) 0)))
         (cons "isTerminated" (lambda (self) (let ((st (jhost-state self)))
@@ -4608,10 +4625,12 @@
         ;; calling this from sleeping its carrier in 100ms chunks. term-cond and not
         ;; task-cond: a wait that can belong to a FIBER must not sit on the
         ;; condition the enqueue path signals one thread on.
+        ;; No time to wait is no wait, so no interrupt ends it either.
         (cons "awaitTermination" (lambda (self ms . rest)
-          (executor-await-termination
-            (jhost-state self)
-            (ms->timeout (tu->ms ms (if (null? rest) #f (car rest)))))))))
+          (let ((ms (tu->ms ms (if (null? rest) #f (car rest)))) (st (jhost-state self)))
+            (if (<= ms 0)
+                (jolt-with-mutex (vector-ref st 2) (executor-workers-gone? st))
+                (executor-await-termination st (ms->timeout ms))))))))
 
 ;; --- ArrayBlockingQueue / FutureTask / ThreadPoolExecutor --------------------
 ;; The construction Grain's SQLite write coordinator does directly:
@@ -4943,7 +4962,9 @@
 ;; Hand V over, waiting until a taker has it. TIMEOUT is the (n unit) argument
 ;; list, or #f to wait for as long as it takes. Answers #t once taken, #f when
 ;; the timeout runs out first.
+;; put and take, which have no timeout, ask the interrupt flag before anything else (JDK 21).
 (define (sq-put-wait self v timeout)
+  (unless timeout (jolt-interrupt-poll-check! "SynchronousQueue.put"))
   (let* ((st (jhost-state self)) (mu (vector-ref st 0)) (e (vector v #f)))
     (or (jolt-with-mutex mu
           (or (sq-fill-taker! st v)
@@ -4955,12 +4976,9 @@
               (cond ((vector-ref e 1) #t)
                     (timed-out? (sq-withdraw! st e) #f)
                     (else jolt-cv-again))))))))
-(define (sq-interrupted-exception? x)
-  (let ((v (jolt-unwrap-throw x)))
-    (and (jolt-ex-info-record? v)
-         (equal? (jolt-ex-info-record-class-name v) "java.lang.InterruptedException"))))
 ;; Take an item, waiting for one. Answers (v . #t), or #f on a timeout.
 (define (sq-take-wait self timeout)
+  (unless timeout (jolt-interrupt-poll-check! "SynchronousQueue.take"))
   (let* ((st (jhost-state self)) (mu (vector-ref st 0)) (slot (vector jolt-nil #f)))
     (or (jolt-with-mutex mu
           (if (pair? (vector-ref st 2))
@@ -4974,7 +4992,7 @@
                                        (or (vector-ref slot 1)
                                            (begin (vector-set! st 3 (remq slot (vector-ref st 3))) #f)))))
                         (cond ((not filled?) (raise x))
-                              (else (when (sq-interrupted-exception? x)
+                              (else (when (interrupted-exception? x)
                                       (set-box! (current-interrupt-box) #t))
                                     (cons (vector-ref slot 0) #t))))))
           (jolt-cv-wait-interruptibly "SynchronousQueue.take" mu (vector-ref st 1)
@@ -5061,7 +5079,7 @@
           '("FutureTask" "java.util.concurrent.FutureTask"))
 (define (future-task-get* self ms on-timeout)
   (let* ((st (jhost-state self))
-         (r (jolt-cv-wait-interruptibly "FutureTask.get"
+         (r (jolt-cv-await-settled "FutureTask.get"
                           (vector-ref st 5) (vector-ref st 6)
                           (and ms (ms->timeout ms))
               (lambda (timed-out?)
@@ -5667,10 +5685,15 @@
   (lambda (self . args) (apply (host-method-ref "executor-service" name) self args)))
 (register-host-methods! "forkjoin-pool"
   (map (lambda (nm) (cons nm (fj-delegate nm)))
-       '("submit" "execute" "invokeAll" "invokeAny" "isShutdown" "isTerminated"
+       '("submit" "execute" "invokeAny" "isShutdown" "isTerminated"
          "awaitTermination" "getPoolSize" "getActiveCount" "toString")))
 (register-host-methods! "forkjoin-pool"
-  (list (cons "getParallelism" (lambda (self) (vector-ref (jhost-state self) 7)))
+  (list ;; no interrupt ends the untimed one, which joins its tasks
+        (cons "invokeAll" (lambda (self tasks . timeout)
+          (if (null? timeout)
+              (executor-invoke-all self tasks #f #f)
+              (apply (host-method-ref "executor-service" "invokeAll") self tasks timeout))))
+        (cons "getParallelism" (lambda (self) (vector-ref (jhost-state self) 7)))
         (cons "shutdown" (lambda (self)
           (unless (fj-common? self) ((host-method-ref "executor-service" "shutdown") self))
           jolt-nil))
@@ -5930,27 +5953,20 @@
         (jolt-throw (if (or (cf-cancellation? x) (cf-completion? x)) x (cf-completion-exception x))))
       r))
 
-;; The wait. The result is read FIRST: a future that has settled answers even to
-;; a thread whose interrupt flag is set (JVM: get and join both return it and
-;; leave the flag alone), where the wait seam would throw before looking.
-(define (cf-await c who interruptible? deadline)
-  (let ((r (cf-result c)))
-    (if (not (cf-pending? r))
-        r
-        (let* ((st (jhost-state c))
-               (decide (lambda (timed-out?)
-                         (let ((r (vector-ref st 0)))
-                           (cond ((not (cf-pending? r)) r)
-                                 (timed-out? cf-timed-out)
-                                 (else jolt-cv-again))))))
-          (if interruptible?
-              (jolt-cv-wait-interruptibly who (vector-ref st 1) (vector-ref st 2) deadline decide)
-              (jolt-cv-wait (vector-ref st 1) (vector-ref st 2) deadline decide))))))
+;; The wait: the result, or cf-timed-out. WHO as jolt-cv-await-settled takes it.
+(define (cf-await c who deadline)
+  (let ((st (jhost-state c)))
+    (jolt-cv-await-settled who (vector-ref st 1) (vector-ref st 2) deadline
+      (lambda (timed-out?)
+        (let ((r (vector-ref st 0)))
+          (cond ((not (cf-pending? r)) r)
+                (timed-out? cf-timed-out)
+                (else jolt-cv-again)))))))
 (define (cf-timeout-throw)
   (jolt-throw (jolt-host-throwable "java.util.concurrent.TimeoutException" jolt-nil)))
 ;; get and its timed overload, in the shape future-shim-get* hands deref.
 (define (cf-get* c ms on-timeout)
-  (let ((r (cf-await c "CompletableFuture.get" #t (and ms (ms->timeout ms)))))
+  (let ((r (cf-await c "CompletableFuture.get" (and ms (ms->timeout ms)))))
     (if (eq? r cf-timed-out) (on-timeout) (cf-report-get r))))
 
 (define (cf-cancelled? c)
@@ -6248,7 +6264,7 @@
     (cons "get" (case-lambda
       ((self) (cf-get* self #f cf-timeout-throw))
       ((self amount unit) (cf-get* self (tu->ms amount unit) cf-timeout-throw))))
-    (cons "join" (lambda (self) (cf-report-join (cf-await self "CompletableFuture.join" #f #f))))
+    (cons "join" (lambda (self) (cf-report-join (cf-await self #f #f))))
     (cons "getNow" (lambda (self v)
       (let ((r (cf-result self))) (if (cf-pending? r) v (cf-report-join r)))))
     (cons "resultNow" (lambda (self)

@@ -9920,6 +9920,153 @@
   ;; and was flaky in the other direction -- under load the JVM did not reach
   ;; even the first get before the deadline, and cancelled BOTH.
   {:suite "concurrency / invokeAll deadlines" :label "invokeAll cancels what missed the deadline" :expected "[[true false :fast] [true true \"CancellationException\"]]" :actual "(let [ex (java.util.concurrent.Executors/newFixedThreadPool 1) fs (.invokeAll ex [(fn [] :fast) (fn [] (Thread/sleep 3000) :slow)] 1000 java.util.concurrent.TimeUnit/MILLISECONDS)] (try (mapv (fn [f] [(.isDone f) (.isCancelled f) (try (.get f) (catch Throwable e (.getSimpleName (class e))))]) fs) (finally (.shutdownNow ex))))" :portability :jvm}
+  ;; A Future's get, Thread.join and awaitTermination look for the answer first and at the
+  ;; interrupt flag only when they have to wait. Each threw on an answer that was there.
+  ;; A latch, a permit, a queue and so a promise look at the flag first.
+  {:suite "interrupt / an answer that is there" :label "a set interrupt flag does not hide a settled answer, and stays set"
+   :expected "{:get [1 true], :timed-get [1 true], :failed [:threw true], :task [7 true], :deref [2 true], :join [:joined true], :timed-join [:joined true], :terminated [true true], :no-time [false true], :less-than-none [false true], :closed [:closed true]}"
+   :actual "(let [flagged (fn [f]
+                (.interrupt (Thread/currentThread))
+                (let [r (try (f) (catch InterruptedException _ :interrupted) (catch java.util.concurrent.ExecutionException _ :threw))]
+                  [r (Thread/interrupted)]))
+      sec java.util.concurrent.TimeUnit/SECONDS
+      ex (java.util.concurrent.Executors/newFixedThreadPool 1)
+      f (doto (.submit ex ^Callable (fn [] 1)) (.get))
+      bad (.submit ex ^Callable (fn [] (throw (ex-info \"no\" {}))))
+      _ (try (.get bad) (catch java.util.concurrent.ExecutionException _ nil))
+      ft (doto (java.util.concurrent.FutureTask. ^Callable (fn [] 7)) (.run))
+      fut (doto (future 2) deref)
+      t (doto (Thread. (fn [] nil)) (.start) (.join))
+      dead (doto (java.util.concurrent.Executors/newFixedThreadPool 1) (.shutdown) (.awaitTermination 15 sec))
+      r {:get (flagged (fn [] (.get f))) :timed-get (flagged (fn [] (.get f 1 sec)))
+         :failed (flagged (fn [] (.get bad))) :task (flagged (fn [] (.get ft)))
+         :deref (flagged (fn [] (deref fut)))
+         :join (flagged (fn [] (.join t) :joined)) :timed-join (flagged (fn [] (.join t 100) :joined))
+         :terminated (flagged (fn [] (.awaitTermination dead 1 sec)))
+         :no-time (flagged (fn [] (.awaitTermination ex 0 sec)))
+         :less-than-none (flagged (fn [] (.awaitTermination ex -1 sec)))
+         :closed (flagged (fn [] (.close dead) :closed))}]
+  (.shutdown ex)
+  r)"
+   :portability :jvm}
+  {:suite "interrupt / an answer that is there" :label "an interrupt after the answer does not take it back"
+   :expected "#{:answer}"
+   :actual "(set (for [i (range 60)]
+       (let [f (java.util.concurrent.FutureTask. ^Callable (fn [] :answer)) in (promise) out (promise)
+             t (Thread. (fn [] (deliver in true) (deliver out (try (.get f) (catch InterruptedException _ :interrupted)))))]
+         (.start t)
+         (deref in)
+         (when (odd? i) (Thread/sleep 1))
+         (.run f)
+         (.interrupt t)
+         (deref out 15000 :hung))))"
+   :portability :jvm}
+  {:suite "interrupt / an answer that is there" :label "a wait with no answer yet is interrupted, with no time left too"
+   :expected "{:get [:interrupted false], :no-time [:interrupted false], :task [:interrupted false], :stage [:interrupted false], :join [:interrupted false], :pool [:interrupted false]}"
+   :actual "(let [flagged (fn [f]
+                (.interrupt (Thread/currentThread))
+                (let [r (try (f) (catch InterruptedException _ :interrupted) (catch java.util.concurrent.TimeoutException _ :late))]
+                  [r (Thread/interrupted)]))
+      sec java.util.concurrent.TimeUnit/SECONDS
+      ex (java.util.concurrent.Executors/newFixedThreadPool 1)
+      gate (promise)
+      f (.submit ex ^Callable (fn [] (deref gate)))
+      ft (java.util.concurrent.FutureTask. ^Callable (fn [] 7))
+      t (doto (Thread. (fn [] (deref gate))) (.start))
+      r {:get (flagged (fn [] (.get f))) :no-time (flagged (fn [] (.get f 0 sec)))
+         :task (flagged (fn [] (.get ft 0 sec)))
+         :stage (flagged (fn [] (.get (java.util.concurrent.CompletableFuture.) 0 sec)))
+         :join (flagged (fn [] (.join t 20000) :joined))
+         :pool (flagged (fn [] (.awaitTermination ex 20 sec)))}]
+  (deliver gate 1)
+  (.shutdown ex)
+  r)"
+   :portability :jvm}
+  {:suite "interrupt / an answer that is there" :label "a promise, a latch, a permit and a queue look at the interrupt flag first"
+   :expected "{:promise [:interrupted false], :timed-promise [:interrupted false], :latch [:interrupted false], :permit [:interrupted false], :queue [:interrupted false], :put [:interrupted false], :take [:interrupted false]}"
+   :actual "(let [flagged (fn [f]
+                (.interrupt (Thread/currentThread))
+                (let [r (try (f) (catch InterruptedException _ :interrupted))] [r (Thread/interrupted)]))
+      p (doto (promise) (deliver 3))
+      queue (doto (java.util.concurrent.LinkedBlockingQueue.) (.put 1))
+      hands (java.util.concurrent.SynchronousQueue.)
+      other (fn [f] (doto (Thread. (fn [] (try (f) (catch InterruptedException _ nil)))) (.start)))
+      parked (fn [t] (while (not= \"WAITING\" (str (.getState t))) (Thread/sleep 1)) t)
+      taker (parked (other (fn [] (.take hands))))
+      put (flagged (fn [] (.put hands 1) :put))
+      _ (do (.interrupt taker) (.join taker 15000))
+      giver (parked (other (fn [] (.put hands 2))))
+      take (flagged (fn [] (.take hands)))
+      r {:promise (flagged (fn [] (deref p))) :timed-promise (flagged (fn [] (deref p 1000 :late)))
+         :latch (flagged (fn [] (.await (java.util.concurrent.CountDownLatch. 0)) :passed))
+         :permit (flagged (fn [] (.acquire (java.util.concurrent.Semaphore. 1)) :got))
+         :queue (flagged (fn [] (.take queue)))
+         :put put :take take}]
+  (.interrupt giver)
+  r)"
+   :portability :jvm}
+  {:suite "concurrency / invokeAll deadlines" :label "an interrupt ends invokeAll's wait and cancels its tasks"
+   :expected "[[:interrupted :cancelled] [:interrupted :cancelled]]"
+   :actual "(let [ends (fn [invoke-all]
+             (let [ex (java.util.concurrent.Executors/newFixedThreadPool 1) started (promise) task (promise) caller (promise)
+                   waits (fn [] (deliver started true)
+                           (try (Thread/sleep 20000) (deliver task :ran) (catch InterruptedException _ (deliver task :cancelled))))
+                   t (Thread. (fn [] (deliver caller (try (invoke-all ex [waits (fn [] (deliver task :next))]) :returned
+                                                         (catch InterruptedException _ :interrupted)))))]
+               (.start t)
+               @started
+               (.interrupt t)
+               (let [r [(deref caller 15000 :hung) (deref task 15000 :hung)]] (.shutdownNow ex) r)))]
+  [(ends (fn [ex tasks] (.invokeAll ex tasks)))
+   (ends (fn [ex tasks] (.invokeAll ex tasks 60 java.util.concurrent.TimeUnit/SECONDS)))])"
+   :portability :jvm}
+  {:suite "concurrency / invokeAll deadlines" :label "a task that is refused cancels the ones before it"
+   :expected "[[:npe :next] [:rejected :next]]"
+   :actual "(let [waits (fn [] (Thread/sleep 20000))
+      ;; the one worker is free again only if what it was at was cancelled
+      after (fn [ex] (let [f (loop [] (or (try (.submit ex ^Callable (fn [] :next))
+                                               (catch java.util.concurrent.RejectedExecutionException _ (Thread/sleep 5) nil))
+                                          (recur)))]
+                       (.get f 15 java.util.concurrent.TimeUnit/SECONDS)))
+      all (fn [ex tasks]
+            (let [r [(try (.invokeAll ex tasks)
+                          (catch NullPointerException _ :npe)
+                          (catch java.util.concurrent.RejectedExecutionException _ :rejected))
+                     (try (after ex) (catch java.util.concurrent.TimeoutException _ :busy))]]
+              (.shutdownNow ex)
+              r))]
+  [(all (java.util.concurrent.Executors/newFixedThreadPool 1) [waits nil])
+   (all (java.util.concurrent.ThreadPoolExecutor. 1 1 1 java.util.concurrent.TimeUnit/SECONDS (java.util.concurrent.ArrayBlockingQueue. 1))
+        [waits waits waits waits])])"
+   :portability :jvm}
+  {:suite "concurrency / ExecutorService.invokeAll" :label "invokeAll submits each task as it comes to it"
+   :expected "[[:first :second] :ran]"
+   :actual "(let [ex (java.util.concurrent.Executors/newFixedThreadPool 1) first-ran (promise) seen (volatile! nil)
+      tasks [(fn [] (deliver first-ran :ran) :first) (fn [] :second)]
+      waits-for-first (reify java.util.Collection
+                        (size [_] 2)
+                        (iterator [_] (let [i (volatile! 0)]
+                                        (reify java.util.Iterator
+                                          (hasNext [_] (< @i 2))
+                                          (next [_] (when (= 1 @i) (vreset! seen (deref first-ran 5000 :not-yet))) (nth tasks (dec (vswap! i inc))))))))
+      r (mapv (fn [f] (.get f)) (.invokeAll ex waits-for-first))]
+  (.shutdown ex)
+  [r @seen])"
+   :portability :jvm}
+  {:suite "concurrency / ExecutorService.close" :label "an interrupt of close stops the tasks, and is still set when it has closed"
+   :expected "[[:closed true true] :cancelled :interrupted]"
+   :actual "(let [ex (java.util.concurrent.Executors/newFixedThreadPool 1) started (promise) task (promise) caller (promise)
+      f (.submit ex ^Callable (fn [] (deliver started true) (Thread/sleep 100)
+                                (try (Thread/sleep 20000) (deliver task :ran) (catch InterruptedException _ (deliver task :cancelled) :interrupted))))
+      t (Thread. (fn [] (deliver caller (try (.close ex) [:closed (.isTerminated ex) (.isInterrupted (Thread/currentThread))]
+                                             (catch InterruptedException _ :thrown)))))]
+  @started
+  (Thread/sleep 150)
+  (.start t)
+  (Thread/sleep 50)
+  (.interrupt t)
+  (let [r [(deref caller 15000 :hung) (deref task 15000 :hung) (.get f)]] (.shutdownNow ex) r))"
+   :portability :jvm}
   {:suite "concurrency / invokeAll deadlines" :label "invokeAny raises TimeoutException at its deadline" :expected "\"TimeoutException\"" :actual "(let [ex (java.util.concurrent.Executors/newFixedThreadPool 2)] (try (try (.invokeAny ex [(fn [] (Thread/sleep 400) :slow)] 1 java.util.concurrent.TimeUnit/MILLISECONDS) (catch Throwable e (.getSimpleName (class e)))) (finally (.shutdown ex))))" :portability :jvm}
   ;; One worker, so the ordering is decided rather than raced: the winner runs
   ;; first, loser1's second-long sleep then holds the only worker, and loser2 is
