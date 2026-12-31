@@ -90,7 +90,7 @@
 (define (jx1-entry m) (make-jhost "jx-simple-imm-entry" (vector (jx1-x m) (jx1-v m))))
 (jx-class! "jx-singleton-set" "java.util.Collections$SingletonSet" '("java.util.AbstractSet" "java.io.Serializable"))
 (jx-register! "jx-singleton-set" 'set (lambda (s) (list (jx1-x s))) (lambda (s) 1) jx1-has? #f)
-(jx-class! "jx-singleton-iter" "java.util.Collections$1" '("java.util.Iterator"))
+(jx-register-imm-iter! "jx-singleton-iter" "java.util.Collections$1")
 (register-host-methods! "jx-singleton-set"
   (list (cons "size" (lambda (self) 1))
         (cons "isEmpty" (lambda (self) #f))

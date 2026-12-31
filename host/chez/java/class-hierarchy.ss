@@ -1455,8 +1455,11 @@
 ;; Object, like java.util.Base64. #999.
 (jch-register-supers! "java.net.URLEncoder" '())
 (jch-register-supers! "java.net.URLDecoder" '())
-(jch-register-supers! "java.util.ArrayList" '("java.util.List" "java.util.RandomAccess"))
-(jch-register-supers! "java.util.Arrays$ArrayList" '("java.util.List" "java.util.RandomAccess"))
+(jch-register-supers! "java.util.AbstractList" '("java.util.AbstractCollection" "java.util.List"))
+(jch-register-supers! "java.util.AbstractSequentialList" '("java.util.AbstractList"))
+(jch-register-supers! "java.util.ArrayList"
+  '("java.util.AbstractList" "java.util.List" "java.util.RandomAccess" "java.lang.Cloneable" "java.io.Serializable"))
+(jch-register-supers! "java.util.Arrays$ArrayList" '("java.util.AbstractList" "java.util.RandomAccess" "java.io.Serializable"))
 (jch-register-supers! "java.util.Queue" '("java.util.Collection"))
 ;; the two blocking queues concurrency.ss models: without a row here they were
 ;; no BlockingQueue, Queue or Collection to instance?, so a (satisfies-ish) check
@@ -1472,9 +1475,11 @@
 (jch-register-supers! "java.util.concurrent.ScheduledThreadPoolExecutor$DelayedWorkQueue"
   '("java.util.AbstractQueue" "java.util.concurrent.BlockingQueue"))
 (jch-register-supers! "java.util.Deque" '("java.util.Queue" "java.util.SequencedCollection"))
-(jch-register-supers! "java.util.LinkedList" '("java.util.List" "java.util.Deque"))
+(jch-register-supers! "java.util.LinkedList"
+  '("java.util.AbstractSequentialList" "java.util.List" "java.util.Deque" "java.lang.Cloneable" "java.io.Serializable"))
 (jch-register-supers! "java.util.ArrayDeque" '("java.util.Deque"))
-(jch-register-supers! "java.util.HashMap" '("java.util.Map"))
+(jch-register-supers! "java.util.HashMap"
+  '("java.util.AbstractMap" "java.util.Map" "java.lang.Cloneable" "java.io.Serializable"))
 (jch-register-supers! "java.util.concurrent.ConcurrentMap" '("java.util.Map"))
 (jch-register-supers! "java.util.WeakHashMap" '("java.util.AbstractMap" "java.util.Map"))
 (jch-register-supers! "java.util.IdentityHashMap" '("java.util.AbstractMap" "java.util.Map" "java.io.Serializable" "java.lang.Cloneable"))
@@ -1485,7 +1490,8 @@
 ;; (instance? java.util.Map …) as well as (instance? java.util.Properties …).
 (jch-register-supers! "java.util.Hashtable" '("java.util.Map"))
 (jch-register-supers! "java.util.Properties" '("java.util.Hashtable"))
-(jch-register-supers! "java.util.HashSet" '("java.util.Set"))
+(jch-register-supers! "java.util.HashSet"
+  '("java.util.AbstractSet" "java.util.Set" "java.lang.Cloneable" "java.io.Serializable"))
 (jch-register-supers! "java.util.LinkedHashSet" '("java.util.HashSet" "java.util.SequencedSet"))
 ;; the LinkedHashMap / LinkedHashSet views and entries (linked-hash.ss)
 (jch-register-supers! "java.util.LinkedHashMap$ReversedLinkedHashMapView" '("java.util.AbstractMap" "java.util.SequencedMap"))
@@ -1597,6 +1603,7 @@
 (jch-register-supers! "clojure.lang.RT$DefaultComparator" '("java.util.Comparator" "java.io.Serializable"))
 (for-each jch-mark-abstract!
           '("java.util.AbstractMap" "java.util.AbstractCollection" "java.util.AbstractSet"
+            "java.util.AbstractList" "java.util.AbstractSequentialList" "java.util.AbstractQueue"
             "java.util.TreeMap$NavigableSubMap" "java.util.TreeMap$PrivateEntryIterator"))
 (for-each jch-mark-final!
           '("java.util.TreeMap$AscendingSubMap" "java.util.TreeMap$DescendingSubMap"
@@ -1979,12 +1986,12 @@
 (jch-register-supers! "java.util.Calendar" '("java.io.Serializable" "java.lang.Cloneable" "java.lang.Comparable"))
 (jch-mark-abstract! "java.util.Calendar")
 (jch-register-supers! "java.util.GregorianCalendar" '("java.util.Calendar"))
-(jch-register-supers! "java.util.Locale" '())
+(jch-register-supers! "java.util.Locale" '("java.lang.Cloneable" "java.io.Serializable"))
 (jch-register-supers! "java.util.TimeZone" '())
 ;; #inst / (Date.) classes. java.sql.Date and java.sql.Timestamp are Date
 ;; subclasses: the sql-date shim and the jts child of the #inst record report
 ;; them, and their dispatch tags walk up to java.util.Date from here.
-(jch-register-supers! "java.util.Date" '("java.lang.Comparable" "java.io.Serializable"))
+(jch-register-supers! "java.util.Date" '("java.lang.Comparable" "java.lang.Cloneable" "java.io.Serializable"))
 (jch-register-supers! "java.sql.Date" '("java.util.Date"))
 (jch-register-supers! "java.sql.Timestamp" '("java.util.Date"))
 (jch-register-supers! "java.nio.ByteBuffer" '("java.nio.Buffer" "java.lang.Comparable"))

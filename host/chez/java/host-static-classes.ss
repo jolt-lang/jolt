@@ -237,7 +237,6 @@
 ;; What the collection constructors take, by the parameter's type: a Collection,
 ;; a Map, or an int capacity. FIRST is the call the JDK makes on it first, which
 ;; a nil's NullPointerException names; anything else is no overload's argument.
-(define ctor-map-sym (jolt-symbol #f "java.util.Map"))
 (define (ctor-arg-check fqn x sym param first)
   (cond ((jolt-nil? x)
          (throw-jvm 'NullPointerException
@@ -254,7 +253,7 @@
       (ctor-collection-elems fqn x "toArray")
       (jolt-checkcast-fail x "java.util.Collection")))
 (define (ctor-map fqn x)
-  (if (or (pmap? x) (eq? (jutil-coll-kind x) 'map)) x (ctor-arg-check fqn x ctor-map-sym "m" "size")))
+  (if (ctor-map? x) x (ctor-arg-check fqn x ctor-map-sym "m" "size")))
 ;; does X go to an int parameter? (a double or a ratio does not)
 (define (ctor-int-arg? x) (and (number? x) (exact? x) (integer? x)))
 (define (ctor-capacity x what)

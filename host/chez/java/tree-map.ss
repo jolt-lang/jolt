@@ -113,11 +113,15 @@
          (vector-ref (jhost-state c) 0))
         ((jolt-comparator? c) (make-jhost "reverse-comparator2" (vector c)))
         (else (jolt-cast-throw c "java.util.Comparator"))))
+;; compareTo is asked of A by the name the JDK's comparator gives it
+(define (tm-compare-named a b var)
+  (when (jolt-nil? a) (tm-ctor-npe "java.lang.Comparable.compareTo(Object)" var))
+  (tm-natural-compare a b))
 (register-host-methods! "reverse-comparator"
-  (list (cons "compare" (lambda (self a b) (tm-natural-compare b a)))
+  (list (cons "compare" (lambda (self a b) (tm-compare-named b a "c2")))
         (cons "reversed" (lambda (self) tm-natural-order))))
 (register-host-methods! "natural-comparator"
-  (list (cons "compare" (lambda (self a b) (tm-natural-compare a b)))
+  (list (cons "compare" (lambda (self a b) (tm-compare-named a b "c1")))
         (cons "reversed" (lambda (self) tm-reverse-order))))
 (register-host-methods! "reverse-comparator2"
   (list (cons "compare" (lambda (self a b)
@@ -182,7 +186,8 @@
     (lambda ()
       ;; put on an empty map compares the key with itself: the JDK's type (and
       ;; null) check, so (.put (TreeMap.) {:a 1} 1) fails before anything is stored.
-      (when (eqv? 0 (tmr-count r)) ((tmr-cmpf r) k k))
+      (when (eqv? 0 (tmr-count r))
+        (if (and (tmr-natural? r) (not (tmr-concurrent? r))) (tm-compare-named k k "k1") ((tmr-cmpf r) k k)))
       (tmr-check-key r k)
       (let-values (((sm old) (sc-put (tmr-sm r) k v tm-absent)))
         (tmr-sm! r sm)
@@ -441,26 +446,45 @@
     (make-tm-view tag nr tm-unbounded #f tm-unbounded #f #f)))
 (define (tm-ctor-arg-error class)
   (throw-jvm 'IllegalArgumentException (string-append "No matching ctor found for class " class)))
-;; (TreeMap.) | (TreeMap. Comparator) | (TreeMap. SortedMap) | (TreeMap. Map).
-;; A SortedMap keeps its comparator; any other Map — a Clojure sorted-map is
-;; not a java.util.SortedMap — is copied under natural ordering.
+(define (tm-ctor-npe method var) (throw-jvm 'NullPointerException (jolt-null-invoke method var)))
 ;; A ConcurrentSkipListMap / Set is a SortedMap / SortedSet with a view's state
 ;; under a tag of its own; tm-foreign-view answers that view, so the copy
-;; constructors keep its comparator and share its tree. Set by jutil-concurrent.ss.
+;; constructors share its tree. Set by jutil-concurrent.ss.
 (define tm-foreign-view (lambda (x) #f))
+;; A SortedMap or SortedSet of any class is copied with its comparator; every
+;; other Map or Collection, a Clojure sorted one included (it is no
+;; java.util.SortedMap), goes in under the natural order. The call the compiler
+;; resolves by its argument's type (TreeMap. ^Comparator x) goes to that one
+;; (records-interop.ss register-ctor-sig!), any other picks by what x is.
+(define tm-sorted-map-sym (jolt-symbol #f "java.util.SortedMap"))
+(define tm-sorted-set-sym (jolt-symbol #f "java.util.SortedSet"))
+(define (tm-is? sym x) (jolt-truthy? (instance-check sym x)))
+(define (tm-comparator-of x)
+  (if (tm-view? x) (v-comparator x) (record-method-dispatch x "comparator" jolt-nil)))
+(define (tm-whole? x) (and (tm-view? x) (v-unbounded? x) (not (v-desc? x))))
+(define (tm-of-map m)
+  (when (jolt-nil? m) (tm-ctor-npe "java.util.Map.size()" "map"))
+  (let ((v (tm-new-map jolt-nil))) (tm-fill-map! v m) v))
+(define (tm-of-sorted-map m)
+  (when (jolt-nil? m) (tm-ctor-npe "java.util.SortedMap.comparator()" "m"))
+  (let ((x (or (tm-foreign-view m) m)))
+    (if (tm-whole? x)
+        (tm-copy-root-view x "treemap")
+        (let ((v (tm-new-map (tm-comparator-of x)))) (tm-fill-map! v x) v))))
 (define tm-ctor
   (case-lambda
     (() (tm-new-map jolt-nil))
-    ((x0)
-     (define x (or (tm-foreign-view x0) x0))
+    ((x)
      (cond
-       ((and (tm-map? x) (v-unbounded? x) (not (v-desc? x))) (tm-copy-root-view x "treemap"))
-       ((tm-map? x) (let ((v (tm-new-map (v-comparator x)))) (tm-fill-map! v x) v))
-       ((or (jolt-map? x) (eq? (jutil-coll-kind x) 'map))
-        (let ((v (tm-new-map jolt-nil))) (tm-fill-map! v x) v))
+       ((pmap? x) (tm-of-map x))
+       ((or (jolt-nil? x) (tm-is? tm-sorted-map-sym x)) (tm-of-sorted-map x))
+       ((ctor-map? x) (tm-of-map x))
        ((jolt-comparator? x) (tm-new-map x))
-       ((jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "java.util.SortedMap.comparator()" "m")))
        (else (tm-ctor-arg-error "java.util.TreeMap"))))))
+(register-class-statics! "java.util.TreeMap"
+  (list (cons (ctor-member '("java.util.Comparator")) (lambda (c) (tm-new-map c)))
+        (cons (ctor-member '("java.util.Map")) (lambda (m) (tm-of-map m)))
+        (cons (ctor-member '("java.util.SortedMap")) (lambda (m) (tm-of-sorted-map m)))))
 (register-class-ctor! "TreeMap" tm-ctor)
 (register-class-ctor! "java.util.TreeMap" tm-ctor)
 ;; (TreeSet.) | (TreeSet. Comparator) | (TreeSet. SortedSet) | (TreeSet. Collection)
@@ -471,25 +495,31 @@
 (define (ts-add! v x)
   (unless (v-in-range? v x) (throw-jvm 'IllegalArgumentException "key out of range"))
   (eq? (tmr-put-raw! (v-root v) x #t) tm-absent))
+(define (ts-new cmp-obj)
+  (make-tm-view "treeset" (tm-make-root cmp-obj) tm-unbounded #f tm-unbounded #f #f))
+(define (ts-of-collection c)
+  (when (jolt-nil? c) (tm-ctor-npe "java.util.Collection.size()" "c"))
+  (let ((v (ts-new jolt-nil))) (ts-add-all! v (seq->list (jolt-seq c))) v))
+(define (ts-of-sorted-set s)
+  (when (jolt-nil? s) (tm-ctor-npe "java.util.SortedSet.comparator()" "s"))
+  (let ((x (or (tm-foreign-view s) s)))
+    (if (tm-whole? x)
+        (tm-copy-root-view x "treeset")
+        (let ((v (ts-new (tm-comparator-of x)))) (ts-add-all! v (seq->list (jolt-seq x))) v))))
 (define ts-ctor
   (case-lambda
-    (() (make-tm-view "treeset" (tm-make-root jolt-nil) tm-unbounded #f tm-unbounded #f #f))
-    ((x0)
-     (define x (or (tm-foreign-view x0) x0))
+    (() (ts-new jolt-nil))
+    ((x)
      (cond
-       ((and (tm-set? x) (v-unbounded? x) (not (v-desc? x))) (tm-copy-root-view x "treeset"))
-       ((tm-set? x)
-        (let ((v (make-tm-view "treeset" (tm-make-root (v-comparator x))
-                               tm-unbounded #f tm-unbounded #f #f)))
-          (ts-add-all! v (v-keys x)) v))
-       ((jolt-comparator? x)
-        (make-tm-view "treeset" (tm-make-root x) tm-unbounded #f tm-unbounded #f #f))
-       ((jolt-nil? x) (throw-jvm 'NullPointerException (jolt-null-invoke "java.util.SortedSet.comparator()" "s")))
-       ((not (ctor-collection? x))
-        (tm-ctor-arg-error "java.util.TreeSet"))
-       (else
-        (let ((v (make-tm-view "treeset" (tm-make-root jolt-nil) tm-unbounded #f tm-unbounded #f #f)))
-          (ts-add-all! v (seq->list (jolt-seq x))) v))))))
+       ((or (pvec? x) (pset? x) (cseq? x)) (ts-of-collection x))
+       ((or (jolt-nil? x) (tm-is? tm-sorted-set-sym x)) (ts-of-sorted-set x))
+       ((ctor-collection? x) (ts-of-collection x))
+       ((jolt-comparator? x) (ts-new x))
+       (else (tm-ctor-arg-error "java.util.TreeSet"))))))
+(register-class-statics! "java.util.TreeSet"
+  (list (cons (ctor-member '("java.util.Comparator")) (lambda (c) (ts-new c)))
+        (cons (ctor-member '("java.util.Collection")) (lambda (c) (ts-of-collection c)))
+        (cons (ctor-member '("java.util.SortedSet")) (lambda (s) (ts-of-sorted-set s)))))
 (register-class-ctor! "TreeSet" ts-ctor)
 (register-class-ctor! "java.util.TreeSet" ts-ctor)
 

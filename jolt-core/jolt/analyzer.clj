@@ -53,7 +53,7 @@
                                          recur-prim-args add-hint tag->nkind jtag-node
                                          add-jclass loop-boolean-prims set-field-node
                                          add-jlocal loop-body note-recur! *jmemo* jmemo
-                                         host-call-resolution field-read-member static-invoke
+                                         host-call-resolution field-read-member static-invoke ctor-invoke
                                          host-call-target-class stamp-prim-ret with-ret-nhint
                                          fi-tag-class fi-adapt-form parse-params strip-arglist-meta
                                          arglist-ret-nkind arglist-type-method? arglist-meta
@@ -1082,7 +1082,8 @@
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
 ;; token and the analyzed args. The Chez back end lowers it to a runtime
-;; constructor dispatch.
+;; constructor dispatch. A constructor the runtime has by its signature is a call
+;; of that one (hints.clj ctor-invoke).
 (defn- analyze-ctor [ctx class form args env]
   ;; Qualify a bare (Name. …) to the class this ns maps the name to, a type it
   ;; defines or an import, so a deftype named like a built-in host class
@@ -1090,8 +1091,10 @@
   ;; ns's bare (PushbackReader. …) still reaches java.io.PushbackReader.
   ;; A throwable is captured where it is constructed, so the node takes the
   ;; form's position as a call's does.
-  (assoc (host-new (or (deftype-ctor-class ctx class) class) (mapv #(analyze ctx % env) args))
-         :pos (or (form-position form) (current-form-position))))
+  (let [class (or (deftype-ctor-class ctx class) class)
+        args (mapv #(analyze ctx % env) args)]
+    (assoc (or (ctor-invoke ctx class args env) (host-new class args))
+           :pos (or (form-position form) (current-form-position)))))
 
 ;; jolt.ffi/__ccallable: the foreign-CALLBACK form (via the jolt.ffi/foreign-callable
 ;; macro) — the inverse of __cfn. It wraps a jolt fn as a C-callable function
