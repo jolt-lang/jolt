@@ -327,23 +327,10 @@
              self)
             (else (sc-no-token))))))))
 ;; P anchored at POS of B[.. N), Matcher.lookingAt: (values match-or-#f hit-end?).
-;; P is compiled once more with a leading bos, which irregex tries at POS alone,
-;; over a chunker that notes the matcher asking for input past N.
-(define sc-anchored (make-weak-eq-hashtable))
-(define (sc-anchored-irx p)
-  (or (hashtable-ref sc-anchored p #f)
-      (let* ((entry (regex-parsed-entry (regex-t-source p)))
-             (sre (list 'seq 'bos (vector-ref entry 1)))
-             (opts (vector-ref entry 2))
-             (irx (irx-finish! sre
-                               (if (vector-ref entry 3)
-                                   (apply irregex sre 'backtrack opts)
-                                   (apply irregex sre opts))
-                               opts)))
-        (hashtable-set! sc-anchored p irx)
-        irx)))
+;; The pattern is tried at POS alone, over a chunker that notes the matcher asking
+;; for input past N.
 (define (sc-looking-at p b pos n)
-  (let* ((irx (sc-anchored-irx p))
+  (let* ((irx (regex-anchored-irx (regex-t-source p)))
          (hit #f)
          (cnk (make-irregex-chunker (lambda (c) (set! hit #t) #f)
                                     car cadr caddr

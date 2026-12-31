@@ -1524,9 +1524,11 @@ gosm:
 # The runtime's shared side-tables under concurrent access (jolt-3907). Scenario 1
 # is a reproducer: with the hasheq caches shared instead of per-thread it faults
 # inside the collector on most runs. test/chez/thread-tables.clj (smoke.sh) covers
-# the same bug class through a core.async pipeline sweep.
+# the same bug class through a core.async pipeline sweep. A thread lost in a broken
+# table never reaches a safe point, so the test's own time limits can hang in a
+# collection that waits for it: the script runs under an outside cap.
 threadsafety:
-	@$(CHEZ) --script test/chez/thread-safety-test.ss
+	@sh host/chez/cap.sh 600 $(CHEZ) --script test/chez/thread-safety-test.ss
 
 # A lock a fiber park takes with interrupts disabled must not stall a collection
 # whose requester holds it (locks.ss jolt-mutex-acquire!), nor may a condition
