@@ -996,12 +996,19 @@
            (let ((c (var-cell-lookup sns nm)))
              (if (and c (ns-cell-class-mapping? c)) jolt-nil (ns-answer-var c)))))))
 
+;; The name of a symbol a namespace is to VERB (intern, unintern): its own, so one with
+;; a namespace is refused, as Namespace.intern and Namespace.unmap refuse it.
+(define (ns-own-name sym verb)
+  (when (string? (symbol-t-ns sym))
+    (throw-jvm 'IllegalArgumentException
+               (string-append "Can't " verb " namespace-qualified symbol")))
+  (symbol-t-name sym))
 ;; ns-unmap: clear the mapping — drop defined? and reset the root to unbound, so a
 ;; later resolve returns nil. Also records an 'unmapped tombstone in the refer table
 ;; so the name won't resolve through a refer/all mapping.
 (define (jolt-ns-unmap ns-desig sym)
   (let* ((cns (jns-name (jolt-the-ns ns-desig)))   ; the-ns throws if the ns is missing (JVM parity)
-         (nm  (symbol-t-name sym))
+         (nm  (ns-own-name sym "unintern"))
          (c   (var-cell-lookup cns nm)))
     (when c (var-cell-defined?-set! c #f)
             (var-root-set! c (make-jolt-var-unbound (var-cell-ns c) (var-cell-name c))))
@@ -1270,17 +1277,18 @@
 ;; The symbol's metadata becomes the var's metadata (Var.setMeta), and a truthy
 ;; :macro marks the var as a macro so later-compiled forms expand it.
 (define (jolt-intern ns-desig sym . vopt)
-  (let ((nm (ns-desig->name ns-desig)) (s (symbol-t-name sym)))
+  (let ((nm (ns-desig->name ns-desig)))
     ;; the namespace must exist (the-ns), like the JVM's intern -- found the way
     ;; find-ns finds it, so a required image namespace counts before anything
     ;; has materialized its jns. The JVM's throw is a plain Exception.
     (unless (ns-lookup nm)
       (throw-jvm (quote Exception) (string-append "No namespace: " nm " found")))
-    (ns-check-replacement! nm s)
-    (let ((cell (if (pair? vopt) (def-var! nm s (car vopt)) (declare-var! nm s)))
-          (m (jolt-meta sym)))
-      (unless (jolt-nil? m) (jolt-reset-meta! cell m))
-      cell)))
+    (let ((s (ns-own-name sym "intern")))
+      (ns-check-replacement! nm s)
+      (let ((cell (if (pair? vopt) (def-var! nm s (car vopt)) (declare-var! nm s)))
+            (m (jolt-meta sym)))
+        (unless (jolt-nil? m) (jolt-reset-meta! cell m))
+        cell))))
 
 ;; alias / ns-unalias: register/drop an :as alias under the current (or given) ns.
 ;; A runtime alias is registered into the SAME table the analyzer consults, so a
