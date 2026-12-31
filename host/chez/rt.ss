@@ -4626,17 +4626,17 @@
 ;; so its side effect or throw is never skipped by an in-range index (#1767).
 ;; A literal index reads through pvec-nth-const/i (collections.ss), any other
 ;; through pvec-nth-in-range.
-(define-syntax jolt-nth/i
+(sa-define-sourced-syntax jolt-nth/i
   (lambda (x)
     (syntax-case x ()
       ((_ c0 k0 d0 ...)
        (with-syntax ((read (if (fixnum? (syntax->datum #'k0)) #'pvec-nth-const/i #'pvec-nth-in-range)))
          #'(jolt-nth/i-body read c0 k0 d0 ...))))))
-(define-syntax jolt-nth/i-body
+(sa-define-sourced-syntax jolt-nth/i-body
   (syntax-rules ()
     ((_ read c0 k0 d0) (let* ((c c0) (k k0) (d d0)) (jolt-nth/i-read read c k d)))
     ((_ read c0 k0) (let* ((c c0) (k k0)) (jolt-nth/i-read read c k)))))
-(define-syntax jolt-nth/i-read
+(sa-define-sourced-syntax jolt-nth/i-read
   (syntax-rules ()
     ((_ read c k d ...)
      (if (and (pvec? c) (fixnum? k) (fx>=? k 0) (fx<? k (pvec-cnt c)))
@@ -4648,7 +4648,7 @@
 ;; that has already refused it: a fn of 136 such reads took twice as long to
 ;; compile (malli.impl.util/-every-pred, 432 ms against 217). Its operands are
 ;; names, already evaluated.
-(define-syntax jolt-nth-rest/i
+(sa-define-sourced-syntax jolt-nth-rest/i
   (syntax-rules ()
     ((_ c k d ...)
      (if (and (string? c) (fixnum? k) (fx>=? k 0) (fx<? k (string-length c)))
@@ -4734,7 +4734,7 @@
 ;; token boundary as (.indexOf "\":;'@^`~()[]{}\\" (int c)), and the scan of the
 ;; literal was most of that. Anything else is str-index-of-any, which owns the
 ;; rest (a string needle, a wide code point, a non-literal target).
-(define-syntax str-index-of-any/i
+(sa-define-sourced-syntax str-index-of-any/i
   (lambda (x)
     (syntax-case x ()
       ((k t0 a0)
@@ -4790,7 +4790,7 @@
 ;; code point -- takes the static site, FALLBACK, as before. Java's rules in
 ;; ASCII: whitespace is 9-13, 28-31 (the separators) and space; digits 0-9;
 ;; letters A-Z a-z.
-(define-syntax jolt-char-pred/i
+(sa-define-sourced-syntax jolt-char-pred/i
   (lambda (x)
     (syntax-case x ()
       ((_ kind c0 fallback)
@@ -4815,7 +4815,7 @@
 ;; cached place read unchecked (records-dispatch.ss jrec-field-site-ref, which
 ;; fills the site and answers every other receiver). As a call, each read paid
 ;; the call and the checked per-arity accessor behind it: ~13 ns for a load.
-(define-syntax jrec-field-site-ref/i
+(sa-define-sourced-syntax jrec-field-site-ref/i
   (syntax-rules ()
     ((_ site0 o0 name)
      (let ((site site0) (o o0))

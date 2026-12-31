@@ -355,15 +355,15 @@ fi
 # the binding split and never rejoin. The first three lines print the compiled
 # read and the var-cell read of the SAME var; before the fix the left half stayed
 # nil/:original in a built binary while the right half moved, and only in a built
-# binary. fn-direct pins the other half of the closed world, unchanged: an
-# inlined direct CALL keeps the body it was compiled with, and ^:redef opts out.
+# binary. fn-direct is the call: the program holds root-fn's var, so its calls read it
+# rather than a body copied in at compile time.
 got_vr="$(cd / && "$out" --varroot 2>&1)"
 # grep per line, not one equality: -main prints its unconditional output around
 # these, exactly as the --redef check above works around.
 for line in 'same-ns: :set / :set' \
             'cross-ns: :set / :set' \
             'fn-value: :patched / :patched' \
-            'fn-direct: :original' \
+            'fn-direct: :patched' \
             'with-redefs: :bound' \
             'after-redefs: :set'; do
   if ! printf '%s\n' "$got_vr" | grep -qxF "$line"; then

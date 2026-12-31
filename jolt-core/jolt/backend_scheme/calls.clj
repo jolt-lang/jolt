@@ -13,7 +13,7 @@
             [jolt.passes.types.records :refer [factory-shape]]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-name]]
             [jolt.backend-scheme.session :as session
-             :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site* site-entry with-site akind-lit
+             :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site* site-entry with-operands akind-lit
                      clone-site? ctor-shapes direct-link? fresh-label marker-safe-fqn?
                      note-tail-call! seed-mint? target trace-frames? unsafe-prefix var-cache?]]
             [jolt.backend-scheme.hoist
@@ -124,15 +124,15 @@
                      (:arities ds)))
       ds)))
 
-;; Build a call from operand strings, forcing left-to-right evaluation when
+;; Build NODE's call from operand strings, forcing left-to-right evaluation when
 ;; needed. `nodes`/`strs` are the operands (parallel); `build` receives the
 ;; operand strings to splice (temps when wrapped, raw otherwise) and returns the
 ;; call. Operands that don't need ordering are passed through inline.
-(defn ordered-call [nodes strs build]
+(defn ordered-call [node nodes strs build]
   (if (needs-order? nodes)
     (let [tmps (mapv (fn [_] (fresh-label "_a$")) strs)
           binds (str/join " " (map (fn [t a] (str "(" t " " a ")")) tmps strs))]
-      (str "(let* (" binds ") " (build tmps) ")"))
+      (with-operands node binds (build tmps)))
     (build strs)))
 
 ;; ordered-call a row at a time, for a call too long to bind in one let*
@@ -141,7 +141,7 @@
 (defn row-orderer [nodes strs]
   (when (needs-order? nodes)
     (fn [from to build]
-      (ordered-call (subvec nodes from to) (subvec strs from to) build))))
+      (ordered-call nil (subvec nodes from to) (subvec strs from to) build))))
 
 ;; If fnode is a clojure.core (or host) ref to a native-op primitive, return the
 ;; Scheme op string — only at an arity where the Scheme op and the jolt fn agree.
@@ -482,9 +482,9 @@
         binds (apply str (map (fn [t a] (str " (" t " " a ")")) ts (rest operands)))
         direct (emit-call tail? vf ts (:tl c) (:ich c))
         direct (if (or tail? (trace-frames?)) direct (str "(jolt-site-kept " direct ")"))]
-    (str "(let* ((" vf " " fn-expr ")" binds ")"
-         " (if (procedure? " vf ") " (with-site (:node c) direct)
-         " " (emit-call tail? invoker (cons vf ts) (:tl c) (:ich c)) "))")))
+    (with-operands (:node c) (str "(" vf " " fn-expr ")" binds)
+      (str "(if (procedure? " vf ") " direct
+           " " (emit-call tail? invoker (cons vf ts) (:tl c) (:ich c)) ")"))))
 
 ;; A defn's call to itself whose fn position is its var's cell PCELL (backend
 ;; emit-jolt-invoke), or nil. The root is read first, as the JVM reads the var,
@@ -507,11 +507,11 @@
           binds (apply str (map (fn [t a] (str " (" t " " a ")")) ts args))
           direct (emit-call tail? vr ts (:tl c) (:ich c))
           direct (if (or tail? (trace-frames?)) direct (str "(jolt-site-kept " direct ")"))]
-      (str "(let* ((" vr " (jolt-var-root " pcell "))" binds ")"
-           " (if (eq? " vr " " me ") " (emit-call tail? proc ts (:tl c) (:ich c))
-           " (begin (if (jolt-self-root? " vr " " proc ") (set! " me " " vr "))"
-           " (if (procedure? " vr ") " (with-site (:node c) direct)
-           " " (emit-call tail? callee (cons vr ts) (:tl c) (:ich c)) "))))"))))
+      (with-operands (:node c) (str "(" vr " (jolt-var-root " pcell "))" binds)
+        (str "(if (eq? " vr " " me ") " (emit-call tail? proc ts (:tl c) (:ich c))
+             " (begin (if (jolt-self-root? " vr " " proc ") (set! " me " " vr "))"
+             " (if (procedure? " vr ") " direct
+             " " (emit-call tail? callee (cons vr ts) (:tl c) (:ich c)) ")))")))))
 
 ;; The call in a direct-linked unit, through the var's jv$ BINDING, or nil. The
 ;; def stores the fn itself there, so the fn is its own :me; a root write
@@ -532,8 +532,8 @@
                                    ")) (set-virtual-register! 2 _sk$) _sr$)")
                   *trace-site* (sited-tail-call *trace-site* tl binding ts ich)
                   :else (plain-call binding ts))]
-      (str "(let* (" binds ") (if (eq? " binding " " (:proc ds) ") "
-           (emit-call tail? (:proc ds) ts tl ich) " " other "))"))))
+      (with-operands (:node c) binds
+        (str "(if (eq? " binding " " (:proc ds) ") " (emit-call tail? (:proc ds) ts tl ich) " " other ")")))))
 
 ;; Does node emit an expression that can only answer a flonum? A literal one
 ;; (double? is exact here — a bigdec and a ratio both answer false), or an fl op
@@ -560,7 +560,7 @@
 ;; record-shapes ({:fields :tags :type}); ARG-NODES / ARGS the field arguments,
 ;; nodes and emitted strings. Shared by (->R …) and (R. …), which construct the
 ;; same record.
-(defn emit-record-ctor [s arg-nodes args]
+(defn emit-record-ctor [node s arg-nodes args]
   (let [tag (:type s)
         ;; A ^double or ^long field is cast on the way in, exactly as the dispatched
         ;; ctor does it (records.ss jrec-prim-coerce).
@@ -597,7 +597,7 @@
                                  (str "(let ((" t " " a ")) (if (fixnum? " t ") " t " (jolt->fx " t ")))")))
                        a))
         cached-desc (cached-tag-desc tag)]
-    (ordered-call arg-nodes args (fn [as]
+    (ordered-call node arg-nodes args (fn [as]
                   (let [n (count as)
                         as (vec (map coerce-arg arg-tags arg-nodes as))]
                     (cond
@@ -641,8 +641,8 @@
                                         " (cdr " c ")"
                                         " (let ((_f " dv ")) (set! " c " (cons jolt-proto-epoch _f)) _f))"))
                                  dv)]
-                 (str "(let* ((" r " " (first as) ")) ("
-                      resolver " " (str/join " " (cons r (rest as))) "))")))))
+                 (with-operands node (str "(" r " " (first as) ")")
+                   (str "(" resolver " " (str/join " " (cons r (rest as))) ")"))))))
 
 ;; The body of a defprotocol method fn (30-macros.clj protocol-dispatch-clause):
 ;; (protocol-dispatchN "proto" "method" obj arg ...) with the two names as
@@ -696,13 +696,13 @@
                                      " (if (procedure? _nv) _nv"
                                      " (begin (set! " c " _nv) (" (unsafe-prefix) "vector-ref _nv 1))))")]
                        (if (= :gambit (session/target))
-                         (str "(let* ((" r " " (first as) ")"
-                              " (" v " (or " c " jolt-pic-empty))"
-                              " (" d " (jrec-pic-desc " r ")))"
-                              " ((if (and " d " (" (unsafe-prefix) "fx= (" (unsafe-prefix) "vector-ref " v " " pic-epoch-idx ") jolt-proto-epoch))"
-                              " (or " scan " " miss ")"
-                              " (if " d " " miss " (protocol-resolve " proto " " method " " r ")))"
-                              " " apply-args "))")
+                         (with-operands node (str "(" r " " (first as) ")"
+                                                  " (" v " (or " c " jolt-pic-empty))"
+                                                  " (" d " (jrec-pic-desc " r "))")
+                           (str "((if (and " d " (" (unsafe-prefix) "fx= (" (unsafe-prefix) "vector-ref " v " " pic-epoch-idx ") jolt-proto-epoch))"
+                                " (or " scan " " miss ")"
+                                " (if " d " " miss " (protocol-resolve " proto " " method " " r ")))"
+                                " " apply-args ")"))
                          ;; Chez: a record receiver reads its type's own impl
                          ;; from the descriptor's dispatch vector, at the
                          ;; method's interned id (protocols.ss
@@ -722,18 +722,19 @@
                                kmiss (str "(let ((_nv (jolt-pic-add " v " " k " " proto " " method " " r ")))"
                                           " (if (procedure? _nv) _nv"
                                           " (begin (set! " c " _nv) (" (unsafe-prefix) "vector-ref _nv 1))))")]
-                           (str "(let* ((" r " " (first as) ")"
-                                " (" d " (jrec-pic-desc/i " r "))"
-                                " (" f " (if " d " (jrdesc-vtable-ref " d " " id ") (jreify-vtable-ref/i " r " " id "))))"
-                                " (if " f " (" f " " apply-args ")"
-                                " (let* ((" v " (or " c " jolt-pic-empty))"
-                                " (" k " (or " d " (jolt-pic-host-key/i " r "))))"
-                                " ((if (and " k " (" (unsafe-prefix) "fx= (" (unsafe-prefix) "vector-ref " v " " pic-epoch-idx ") jolt-proto-epoch))"
-                                " (or " kscan " " kmiss ")"
-                                " (if " k " " kmiss " (protocol-resolve " proto " " method " " r ")))"
-                                " " apply-args "))))")))))
-                   (str "(let* ((" r " " (first as) "))"
-                        " ((protocol-resolve " proto " " method " " r ") " apply-args "))"))))))
+                           (with-operands node
+                             (str "(" r " " (first as) ")"
+                                  " (" d " (jrec-pic-desc/i " r "))"
+                                  " (" f " (if " d " (jrdesc-vtable-ref " d " " id ") (jreify-vtable-ref/i " r " " id ")))")
+                             (str "(if " f " (" f " " apply-args ")"
+                                  " (let* ((" v " (or " c " jolt-pic-empty))"
+                                  " (" k " (or " d " (jolt-pic-host-key/i " r "))))"
+                                  " ((if (and " k " (" (unsafe-prefix) "fx= (" (unsafe-prefix) "vector-ref " v " " pic-epoch-idx ") jolt-proto-epoch))"
+                                  " (or " kscan " " kmiss ")"
+                                  " (if " k " " kmiss " (protocol-resolve " proto " " method " " r ")))"
+                                  " " apply-args ")))"))))))
+                   (with-operands node (str "(" r " " (first as) ")")
+                     (str "((protocol-resolve " proto " " method " " r ") " apply-args ")")))))))
 
 ;; The backing flvector of the array A names, cast to its hint for OP ('load
 ;; or 'store) where it is used (array-hints.ss jolt-fl-backing).
@@ -764,22 +765,21 @@
        (let [wrap? (and fl? (not (:fl-unbox node)))
              r (if (and (:fl-idx-long node) (:fl-val-double node))
                  (let [v (fresh-label "_v$")]
-                   (str "(let ((" v " " (if fl? (str "(flsingle " (nth as 2) ")") (nth as 2)) ")) (flvector-set! "
-                        (or hv (fl-backing (first as) (:akind node) "store"))
-                        " " (second as) " " v ") " v ")"))
+                   (with-operands node (str "(" v " " (if fl? (str "(flsingle " (nth as 2) ")") (nth as 2)) ")")
+                     (str "(flvector-set! " (or hv (fl-backing (first as) (:akind node) "store"))
+                          " " (second as) " " v ") " v)))
                  (emit-call (and tail? (not wrap?)) "jolt-flaset" (conj (vec as) (akind-lit (:akind node))) tl ich))]
          (if wrap? (str "(make-jfloat " r ")") r))))))
 
 ;; A bit op on two fixnums, with the generic op as the fallback.
-(defn emit-bit-fx-call [tail? args tl ich nop]
+(defn emit-bit-fx-call [node tail? args tl ich nop]
   (let [[fxop _] (bit-fx-ops nop)
         tmps (mapv (fn [_] (fresh-label "_bx$")) args)
         binds (str/join " " (map (fn [t a] (str "(" t " " a ")")) tmps args))
         tests (str/join " " (map (fn [t] (str "(fixnum? " t ")")) tmps))
         test (if (= 1 (count tmps)) tests (str "(and " tests ")"))]
-    (str "(let* (" binds ") (if " test
-         " (" fxop " " (str/join " " tmps) ")"
-         " " (emit-call tail? nop tmps tl ich) "))")))
+    (with-operands node binds
+      (str "(if " test " (" fxop " " (str/join " " tmps) ") " (emit-call tail? nop tmps tl ich) ")"))))
 
 ;; java.lang.Character's predicates that open-code for an ASCII char on Chez
 ;; (rt.ss jolt-char-pred/i), by member name.

@@ -3146,7 +3146,7 @@
 ;; hit is a slot read and an epoch compare, where the procedure above was three
 ;; calls -- itself, host-static-site-hit, host-static-epoch -- ahead of the
 ;; method, on every Character/isWhitespace a scanner makes per character.
-(define-syntax host-static-proc-site/i
+(sa-define-sourced-syntax host-static-proc-site/i
   (syntax-rules ()
     ((_ site0 class member n)
      (let* ((site site0) (st (vector-ref site 0)))
@@ -3270,7 +3270,7 @@
           (set-box! site new)
           (apply ctor args))
         (apply host-new class args))))
-(define-syntax host-new-site/i
+(sa-define-sourced-syntax host-new-site/i
   (syntax-rules ()
     ((_ site0 class arg ...)
      (let* ((site site0) (c (unbox site)))
@@ -3288,7 +3288,7 @@
           (set-box! site new)
           ctor)
         (lambda args (apply host-new class args)))))
-(define-syntax host-new-site-ctor/i
+(sa-define-sourced-syntax host-new-site-ctor/i
   (syntax-rules ()
     ((_ site0 class)
      (let* ((site site0) (c (unbox site)))

@@ -108,15 +108,19 @@
       op))
 
 ;; :lng/:dbl seeded by a param hint, :obj by none (the generic jolt-n path), and
-;; :bd by a literal operand, since there is no ^bigdec hint.
-(define (fn-src op kind n)
+;; :bd by a literal operand, since there is no ^bigdec hint. AROUND puts the call in
+;; its fn: last, where the calls it makes are tail calls and leave no return point, or
+;; with more to do after it, where each one does.
+(define (last-in-fn call) call)
+(define (then-nil call) (string-append "(do " call " nil)"))
+(define (fn-src op kind n around)
   (let* ((ps (map (lambda (i) (string-append "p" (number->string i))) (iota n)))
          (hint (cond ((string=? kind "lng") "^long ")
                      ((string=? kind "dbl") "^double ")
                      (else "")))
          (params (sep-join " " (map (lambda (p) (string-append hint p)) ps)))
          (args (if (string=? kind "bd") (cons "1M" (cdr ps)) ps)))
-    (string-append "(fn* ([" params "] (" (op-ref op) " " (sep-join " " args) ")))")))
+    (string-append "(fn* ([" params "] " (around (string-append "(" (op-ref op) " " (sep-join " " args) ")")) "))")))
 
 (define cases
   (jolt-compile-eval
@@ -134,7 +138,9 @@
            (op   (pvec-nth-d row 0 jolt-nil))
            (kind (pvec-nth-d row 1 jolt-nil))
            (n    (pvec-nth-d row 2 jolt-nil)))
-      (check-src (string-append op "/" kind "/arity-" (number->string n)) (fn-src op kind n)))
+      (let ((label (string-append op "/" kind "/arity-" (number->string n))))
+        (check-src label (fn-src op kind n last-in-fn))
+        (check-src (string-append label ", not last") (fn-src op kind n then-nil))))
     (loop (+ i 1))))
 
 ;; The shape the bead was found on: sample_fixture.clj's spin, a loop whose body

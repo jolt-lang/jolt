@@ -175,6 +175,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all. A fn whose var the program holds, `#'f`, is now called as it is under `jolt run`.
 - `(defn ->Name ..)` after a `defrecord` or `deftype` of that name is what a built binary
   calls. It still called the type's own constructor.
+- **A stack trace names the line of the call that threw.** Where a call's arguments were
+  on lines of their own the frame had the last argument's line, and for `nth`, a host
+  method, a static or a constructor call often the line of the `defn`.
 - A program that calls a protocol method with no arguments builds, and the call throws an
   ArityException. The build stopped with `invalid syntax (let* ((_r$294) ..`.
 - **`map?` and `coll?` were true of a deftype with a method named `without`, `cons` or

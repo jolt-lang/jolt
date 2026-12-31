@@ -105,7 +105,7 @@
   [ctor nodes strs]
   (or (when-let [order-row (row-orderer nodes strs)]
         (large-ordered-call ctor strs order-row))
-      (ordered-call nodes strs
+      (ordered-call nil nodes strs
         (fn [strs]
           (or (large-ctor-call ctor strs)
               (str "(" ctor (if (empty? strs) "" (str " " (str/join " " strs))) ")"))))))
