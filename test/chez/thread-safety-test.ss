@@ -806,22 +806,25 @@
 (ok "12. its body ran exactly once" (and (= 1 ts12-lruns) (= 4 (seq-first (force-lazyseq ts12-node)))))
 (ok "12. and its claim is released" (not (jolt-lazyseq-lock ts12-node)))
 
-;; 13. The reader's mode switches are per-thread. rdr-edn-mode, rdr-discard-cb,
-;; rdr-scan-mode and rdr-suppress-pos were plain parameters, which Chez shares
+;; 13. The reader's mode switches are per-thread. rdr-data-read, which carries the edn
+;; mode, rdr-scan-mode and rdr-suppress-pos were plain parameters, which Chez shares
 ;; across threads: an edn read on one thread put every other thread's reader
 ;; into edn mode for its duration, and a #$ interpolation dropped the positions
 ;; off the lists another thread was loading at that moment. The holder thread
 ;; sits inside its parameterize while this thread reads.
+(define (ts13-as-edn thunk)
+  (rdr-under (rdr-make-origin #f 0 #f #f #f #f) #t #f
+    (lambda () (parameterize ((rdr-suppress-pos #t) (rdr-scan-mode #t)) (thunk)))))
 (define ts13-mu (make-mutex))
 (define ts13-cv (make-condition))
 (define ts13-state 'start)
 (fork-thread
   (lambda ()
-    (parameterize ((rdr-edn-mode #t) (rdr-suppress-pos #t) (rdr-scan-mode #t))
+    (ts13-as-edn (lambda ()
       (with-mutex ts13-mu
         (set! ts13-state 'held)
         (condition-broadcast ts13-cv)
-        (let wait () (unless (eq? ts13-state 'release) (condition-wait ts13-cv ts13-mu) (wait)))))))
+        (let wait () (unless (eq? ts13-state 'release) (condition-wait ts13-cv ts13-mu) (wait))))))))
 (with-mutex ts13-mu
   (let wait () (unless (eq? ts13-state 'held) (condition-wait ts13-cv ts13-mu) (wait))))
 (ok "13. another thread's edn-mode read leaves this thread's reader alone"
@@ -869,9 +872,10 @@
 ;; middle of (scheme-adapter-runtime.ss sa-adopt-thread!): a future that an edn
 ;; :readers fn started reads in the default modes.
 (define ts15-inherited
-  (parameterize ((rdr-edn-mode #t) (rdr-scan-mode #t))
-    (jolt-future-deref
-      (jolt-future-call (lambda () (or (rdr-edn-mode) (rdr-scan-mode)))))))
+  (ts13-as-edn
+    (lambda ()
+      (jolt-future-deref
+        (jolt-future-call (lambda () (or (rdr-edn-mode) (rdr-scan-mode))))))))
 (ok "15. a thread jolt forks reads in the default modes" (not ts15-inherited))
 ;; ...and so for every parameter of the runtime that is not declared inherited, by
 ;; the fork itself (lazy-bridge.ss): each holds a mark while a bare fork-thread

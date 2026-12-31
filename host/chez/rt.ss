@@ -5010,9 +5010,9 @@
 ;; ZonedDateTime/OffsetDateTime, localized formatting, java.util.Locale) is the
 ;; jolt-lang/time library — one implementation of each, not carried in core.
 
-;; Chez-side data reader: read-string / __parse-next /
-;; __read-tagged. Loads after inst-time.ss — __read-tagged reuses its #uuid/#inst
-;; constructors, and the reader needs the full value/collection layer above.
+;; Chez-side data reader: read-string, and the reader *in* is over. Loads after
+;; inst-time.ss, whose #uuid/#inst constructors it uses; it needs the full
+;; value/collection layer above.
 (load "host/chez/reader.ss")
 
 ;; reader/macro runtime support: #?() feature set, reader-conditional + re-matcher

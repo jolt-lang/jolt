@@ -642,7 +642,7 @@
               (or (eq? tag hc-kw-uuid)
                   (and (eq? tag hc-kw-bigdec) jolt-host-bigdec?)
                   (and (eq? tag hc-kw-inst) jolt-host-inst?))
-              (hc-read-literal x (lambda () (jolt-read-tagged tag f)))))))
+              (hc-read-literal x (lambda () (rdr-built-in-value tag f)))))))
 (define (hc-macro-visit x) (or (hc-set-form->set x) (hc-literal-form->value x)))
 ;; Rewrite X, remembering the collections found unchanged in CTX's table, which
 ;; lives as long as the top-level form's analysis.

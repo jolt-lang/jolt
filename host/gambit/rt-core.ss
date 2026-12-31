@@ -1359,9 +1359,9 @@
 ;; ZonedDateTime/OffsetDateTime, localized formatting, java.util.Locale) is the
 ;; jolt-lang/time library — one implementation of each, not carried in core.
 
-;; Chez-side data reader: read-string / __parse-next /
-;; __read-tagged. Loads after inst-time.ss — __read-tagged reuses its #uuid/#inst
-;; constructors, and the reader needs the full value/collection layer above.
+;; Chez-side data reader: read-string, and the reader *in* is over. Loads after
+;; inst-time.ss, whose #uuid/#inst constructors it uses; it needs the full
+;; value/collection layer above.
 
 ;; clojure.math: native flonum-math shims def-var!'d into the
 ;; clojure.math ns. Self-contained (only def-var! + Chez math), order-independent.
@@ -1701,9 +1701,10 @@
     (throw-jvm 'NullPointerException "Cannot enter synchronized block because the value is null"))
   (jolt-with-mutex %monitor-mu
     (or (hashtable-ref %monitor-tbl obj #f)
-        (let ((m (make-mutex)))
+        (let ((m (make-lazy-monitor)))
           (hashtable-set! %monitor-tbl obj m)
           m))))
+(define (make-lazy-monitor) (make-mutex))
 (define (jolt-call-with-monitor m thunk) (jwm-call m thunk))
 (define (jolt-with-monitor obj thunk) (jolt-call-with-monitor (object-monitor obj) thunk))
 (def-var! "jolt.host" "with-monitor" jolt-with-monitor)

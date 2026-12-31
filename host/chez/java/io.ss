@@ -2967,17 +2967,23 @@
         (list->string (reverse acc))
         (loop (cdr ps) (cons (integer->char (jnum->exact (car ps))) acc)))))
 
-;; What a slurp takes of a line-numbering reader's input, S being the rest of it: a
-;; bulk read hands the text over as it is, \r and all, and counts its lines but
-;; moves no column, on the JVM too.
-(define (pbr-count-drained! st s)
-  (when (vector-ref st 2)
-    (let ((col (vector-ref st 4)) (als (vector-ref st 6)) (prev (vector-ref st 7)))
-      (pbr-count! st s 0 (string-length s))
-      (pbr-end-line! st)
-      (vector-set! st 4 col)
-      (vector-set! st 6 als)
-      (vector-set! st 7 prev))))
+;; All that is left of the pushback reader R, REST being what its own reader had: what is
+;; pushed back goes before it. A line-numbering one's comes as a bulk read of it hands it
+;; over: the text as it is, \r and all, but for the \n of a line that readLine took, which
+;; went with that line; its lines counted, and no column moved.
+(define (pbr-rest! r rest)
+  (let* ((st (jhost-state r)) (pushed (pbr-pushed-string r))
+         (lf? (and (eq? (vector-ref st 5) 'line) (fx>? (string-length rest) 0)
+                   (char=? (string-ref rest 0) #\newline))))
+    (vector-set! st 1 '())
+    (when (vector-ref st 2)
+      (let ((col (vector-ref st 4)) (als (vector-ref st 6)) (prev (vector-ref st 7)))
+        (pbr-count! st rest 0 (string-length rest))
+        (pbr-end-line! st)
+        (vector-set! st 4 col)
+        (vector-set! st 6 als)
+        (vector-set! st 7 prev)))
+    (string-append pushed (if lf? (substring rest 1 (string-length rest)) rest))))
 
 ;; Advance as pbr-next and the column update do over s[a, b).
 (define (pbr-count! st s a b)
@@ -3003,9 +3009,18 @@
   (vector-set! st 4 1))
 
 ;; The numbering origin a read at index I of S starts from (reader.ss
-;; rdr-read-one): the line the reader reports, its column, and the two flags.
+;; rdr-make-origin): the line the reader reports, its column, and the two flags.
 (define (pbr-numbering-origin st s i)
   (rdr-make-origin s i (+ 1 (vector-ref st 3)) (vector-ref st 4) (vector-ref st 5) (vector-ref st 9)))
+
+;; The counters of ST after a read that began where the origin O says and took its text up
+;; to K.
+(define (pbr-count-from! st o k)
+  (vector-set! st 3 (- (vector-ref o 2) 1))
+  (vector-set! st 4 (vector-ref o 3))
+  (vector-set! st 5 (vector-ref o 4))
+  (vector-set! st 9 (vector-ref o 5))
+  (pbr-count! st (vector-ref o 0) (vector-ref o 1) k))
 
 ;; A form read that ends a token has read the character after it and pushed it
 ;; back, as LispReader does: the pushback holds it, so a one-character pushback has
@@ -3059,12 +3074,7 @@
     ;; rest
     ((and (jhost? r) (pushback-reader-tag? (jhost-tag r))
           (string-reader-jhost? (vector-ref (jhost-state r) 0)))
-     (let* ((st (jhost-state r))
-            (pushed (pbr-pushed-string r))
-            (rest (drain-reader (vector-ref st 0))))
-       (vector-set! st 1 '())
-       (pbr-count-drained! st rest)
-       (string-append pushed rest)))
+     (pbr-rest! r (drain-reader (vector-ref (jhost-state r) 0))))
     ;; a BufferedReader over one of jolt's readers: its buffered rest, then that
     ;; reader's own drain (io-streams.ss ra-drain). Over a Reader the program
     ;; wrote it drains through its own read, which drives whichever read the
@@ -3124,8 +3134,8 @@
 ;; anything reading a source file form by form — and read+string and
 ;; clojure.edn/read over one.
 ;;
-;; EDN? and CB pick clojure.edn's grammar (reader.ss rdr-read-one); EOF-ERROR?
-;; raises "EOF while reading" at end of input instead of answering found? #f.
+;; EDN picks clojure.edn's grammar (reader.ss rdr-under) and EOF-ERROR? raises "EOF while
+;; reading" at end of input instead of answering found? #f.
 ;; Over a LineNumberingPushbackReader the read is numbered from the reader's own
 ;; counters, so an error escapes as the reference's ReaderException, and the
 ;; counters then move over exactly what the read consumed (reader.ss rdr-stop, for
@@ -3135,84 +3145,105 @@
 ;; drain-parse-refill fallback below re-materializes the whole remaining input per
 ;; form, which is quadratic over a file. The fallback still covers a char-reader
 ;; over a Chez port, a library's own reader shim, and a reader with pushback.
-;; The whole form is read under the reader's lock (stream-lock.ss): what a read leaves
+;; The form's text is read under the reader's lock (stream-lock.ss): what a read leaves
 ;; for the next one goes back in several steps.
-(define (host-reader-read r edn? cb eof-error? . capture)
-  (apply values
-    (call-with-stream r
-      (lambda ()
-        (call-with-values (lambda () (host-reader-read-1 r edn? cb eof-error? (pair? capture))) list)))))
-(define (host-reader-read-1 r edn? cb eof-error? capture?)
-  (when (and (jhost? r) (pushback-reader-tag? (jhost-tag r))) (pbr-start-read! (jhost-state r) edn?))
-  (let-values (((sr lnst) (host-reader-string-cursor r)))
-    (if sr
-        (let* ((st (and (pushback-reader-tag? (jhost-tag r)) (jhost-state r)))
-               (s (sr-s sr)) (i (sr-pos sr)) (end (string-length s)))
-          (define (consume! k peek?)
-            (when lnst (pbr-count! lnst s i k))
-            (sr-pos! sr k)
-            (when (and st peek?) (pbr-peek! st sr)))
-          (let ((pr (rdr-read-one s i (and lnst (pbr-numbering-origin lnst s i))
-                                  edn? cb eof-error? consume!)))
-            (if (not pr)
-                (begin (consume! end #t)
-                       (values jolt-nil #f (if capture? (substring s i end) "")))
-                (let ((j (cdr pr)))
-                  (consume! j (and st (rdr-token-end? s i j)))
-                  (values (car pr) #t (if capture? (substring s i j) ""))))))
-        (if (pushback-over-user-reader? r)
-            (host-reader-read-incremental r edn? cb eof-error?)
-            (host-reader-read-drained r edn? cb eof-error? capture?)))))
+(define (host-reader-read r edn eof-error? . capture)
+  (rdr-read-off (lambda (thunk) (call-with-stream r thunk))
+                (lambda () (host-reader-source r edn (pair? capture)))
+                edn eof-error?
+                (if (pair? capture)
+                    (lambda (v found? o k)
+                      (when (pushback-reader-jhost? r) (pbr-capture! (jhost-state r) #f))
+                      (values v found? (rdr-taken o k)))
+                    (lambda (v found? o k) (values v found? "")))))
+(define (pushback-reader-jhost? r) (and (jhost? r) (pushback-reader-tag? (jhost-tag r))))
+;; What R's text is, as rdr-read-off has it. TEXT? is read+string's, which captures what it
+;; reads (captureString): a read that fails leaves that much captured.
+(define (host-reader-source r edn? text?)
+  (let ((st (and (pushback-reader-jhost? r) (jhost-state r))))
+    (when st (pbr-start-read! st edn?))
+    (let-values (((o more! waits? stand! unmoved?)
+                  (let-values (((sr lnst) (host-reader-string-cursor r)))
+                    (cond
+                      (sr (host-string-source r sr lnst))
+                      ((pushback-over-user-reader? r) (host-arriving-source r))
+                      (else (host-drained-source r)))))
+                 ((captured) (and st (if text? '() (pbr-capture st)))))
+      (values o more! waits?
+              (if captured
+                  (lambda (o k peek?)
+                    (stand! o k peek?)
+                    (pbr-capture! st (append (reverse (string->list (fold-line-endings (rdr-taken o k))))
+                                             captured)))
+                  stand!)
+              unmoved?))))
+(define (host-string-source r sr lnst)
+  (let* ((st (and (pushback-reader-jhost? r) (jhost-state r)))
+         (s (sr-s sr)) (i (sr-pos sr)) (at #f) (pushed #f))
+    (define (stand! o k peek?)
+      (when lnst (pbr-count-from! lnst o k))
+      (sr-pos! sr k)
+      (when st
+        (vector-set! st 1 '())
+        (when peek? (pbr-peek! st sr))
+        (set! pushed (vector-ref st 1)))
+      (set! at (sr-pos sr)))
+    (define (unmoved?)
+      (and (eqv? (sr-pos sr) at) (eq? (vector-ref (jhost-state sr) 0) s)
+           (or (not st) (and (eq? (vector-ref st 0) sr) (eq? (vector-ref st 1) pushed)))))
+    (values (if lnst (pbr-numbering-origin lnst s i) (rdr-make-origin s i #f #f #f #f))
+            #f #f stand! unmoved?)))
 
 ;; The fallback: drain, read from the front, and put back what the read did not
-;; consume. Draining through .read counts everything it drains, so restore the
-;; counters before advancing them over only the consumed text. The
-;; drained text is already folded (no \r left in it), which is also why skip-lf
-;; starts over; characters that came out of the pushback buffer were counted when
-;; they were first read, so they move the column only.
-(define (host-reader-read-drained r edn? cb eof-error? capture?)
-  (let* ((st (and (jhost? r) (pushback-reader-tag? (jhost-tag r)) (jhost-state r)))
+;; consume. Draining through .read counts everything it drains, so the counters go back
+;; to where they were before they move over the consumed text. Characters that came out of
+;; the pushback buffer were counted when they were first read, so of those the lines are
+;; taken off first; and a \r there is one that the program put, no line's end.
+(define (host-drained-source r)
+  (let* ((st (and (pushback-reader-jhost? r) (jhost-state r)))
          (lnst (and st (vector-ref st 2) st))
          (snap (and lnst (vector-copy lnst)))
-         (npushed (if st (length (vector-ref st 1)) 0))
-         (s (let ((s (if (and st (zero? npushed)) (pbr-drain-form r st) (drain-reader r))))
-              ;; the \n after a \r already read belongs to that line ending
-              (if (and snap (vector-ref snap 5) (fx<? npushed (string-length s))
-                       (char=? (string-ref s npushed) #\newline))
-                  (string-append (substring s 0 npushed)
-                                 (substring s (fx+ npushed 1) (string-length s)))
-                  s)))
-         (end (string-length s)))
-    (define (count-through! j)
-      (when lnst
-        (let ((p (fxmin npushed j)))
-          (when (fx>? p 0)
-            (let ((line (vector-ref lnst 3)) (pending (vector-ref lnst 9)))
-              (pbr-count! lnst s 0 p)
-              (vector-set! lnst 3 line)
-              (vector-set! lnst 9 pending)))
-          (pbr-count! lnst s p j))))
-    ;; the lines pushed back are counted already
-    (define (numbering-origin)
-      (let ((o (pbr-numbering-origin lnst s 0)))
-        (do ((k 0 (fx+ k 1))) ((fx=? k npushed) o)
-          (when (char=? (string-ref s k) #\newline)
-            (vector-set! o 2 (- (vector-ref o 2) 1))))))
+         (pushed (if st (pbr-pushed-text r) ""))
+         (npushed (string-length pushed))
+         (all (if (and st (fx=? npushed 0)) (pbr-drain-form r st) (drain-reader r)))
+         ;; the \n after a \r already read belongs to that line ending
+         (from (if (and snap (vector-ref snap 5) (fx<? npushed (string-length all))
+                        (char=? (string-ref all npushed) #\newline))
+                   (fx+ npushed 1)
+                   npushed))
+         (s (cond ((fx=? from 0) all)
+                  (else (string-append pushed (substring all from (string-length all))))))
+         (left #f))
+    (define (origin)
+      (let ((o (pbr-numbering-origin snap s 0)))
+        (vector-set! o 2 (- (vector-ref o 2) (newlines-in s 0 npushed)))
+        (vector-set! o 4 #f)
+        o))
     ;; the rest goes back under R whole, for the next read to index into
-    (define (consume! j peek?)
-      (count-through! j)
-      (reader-refill! r (substring s j end))
-      (when (and st peek?) (pbr-peek! st (vector-ref st 0))))
-    (when snap
-      (for-each (lambda (k) (vector-set! lnst k (vector-ref snap k))) '(3 4 6 7 9))
-      (vector-set! lnst 5 #f))
-    (let ((pr (rdr-read-one s 0 (and lnst (numbering-origin))
-                            edn? cb eof-error? consume!)))
-      (if (not pr)
-          (begin (consume! end #t) (values jolt-nil #f (if capture? s "")))
-          (let ((j (cdr pr)))
-            (consume! j (and st (rdr-token-end? s 0 j)))
-            (values (car pr) #t (if capture? (substring s 0 j) "")))))))
+    (define (stand! o k peek?)
+      (when lnst
+        (vector-set! lnst 6 (vector-ref snap 6))
+        (vector-set! lnst 7 (vector-ref snap 7))
+        (pbr-count-from! lnst o k))
+      (reader-refill! r (substring s k (string-length s)))
+      (when (and st peek?) (pbr-peek! st (vector-ref st 0)))
+      (set! left (host-reader-place r st)))
+    (values (if lnst (origin) (rdr-make-origin s 0 #f #f #f #f))
+            #f #f stand! (lambda () (for-all eqv? left (host-reader-place r st))))))
+;; What moves when a reader that was refilled is read.
+(define (host-reader-place r st)
+  (let ((sr (if st (vector-ref st 0) r)))
+    (list sr (vector-ref (jhost-state sr) 0) (sr-pos sr) (and st (vector-ref st 1)))))
+(define (newlines-in s a b)
+  (let loop ((k a) (n 0))
+    (if (fx>=? k b) n (loop (fx+ k 1) (if (char=? (string-ref s k) #\newline) (fx+ n 1) n)))))
+;; What was pushed back on R, for a form read. A line-numbering reader takes a \n from there
+;; for the end of a line and a \r for a character like another, so that is a blank here.
+(define (pbr-pushed-text r)
+  (let ((s (pbr-pushed-string r)))
+    (if (vector-ref (jhost-state r) 2)
+        (list->string (map (lambda (c) (if (char=? c #\return) #\space c)) (string->list s)))
+        s)))
 
 ;; A pushback reader whose wrapped reader is the program's own -- a proxy/reify
 ;; java.io.Reader, or the adapter io/reader puts around one. Such a reader can
@@ -3222,7 +3253,7 @@
 ;; The string and char-reader cases stay on their drains: those end, and the
 ;; char-reader drain is the fast path loading a file depends on.
 (define (pushback-over-user-reader? r)
-  (and (jhost? r) (pushback-reader-tag? (jhost-tag r))
+  (and (pushback-reader-jhost? r)
        (let loop ((w (vector-ref (jhost-state r) 0)))
          ;; a BufferedReader is as interactive as the reader it wraps; a
          ;; PipedReader blocks for more input until its writer closes, so
@@ -3237,9 +3268,7 @@
 (define (pbr-put-under w codes)
   (cond
     ((null? codes) w)
-    ((and (jhost? w) (string=? (jhost-tag w) "pushback-reader")
-          (fx>? (vector-length (jhost-state w)) 12)
-          (eq? (vector-ref (jhost-state w) 12) 'put-back))
+    ((pbr-put-back? w)
      (vector-set! (jhost-state w) 1 (append codes (vector-ref (jhost-state w) 1)))
      w)
     (else
@@ -3247,175 +3276,91 @@
        (vector-set! (jhost-state under) 1 codes)
        (vector-set! (jhost-state under) 12 'put-back)
        under))))
+(define (pbr-put-back? w)
+  (and (jhost? w) (string=? (jhost-tag w) "pushback-reader")
+       (fx>? (vector-length (jhost-state w)) 12)
+       (eq? (vector-ref (jhost-state w) 12) 'put-back)))
 
-;; Read ONE form from a pushback reader through its own read/unread, taking
-;; only as much input as the form needs. Characters go into a buffer while a
-;; small scanner tracks bracket depth and whether it is inside a string, regex,
-;; char literal or comment. The real parser runs only at a top-level boundary:
-;; the bracket that closes depth back to 0, the quote that closes a top-level
-;; string, whitespace or a comment after a top-level token, or a terminating
-;; macro character right after one (where the reference's token read stops). An
-;; EOF read error there means the form continues (a quote or #_ with nothing
-;; after it yet), so reading goes on. What the parser did not consume is
-;; unread, so the next read starts right after the form; a read error puts back
-;; what lies past where it stopped, as the string path leaves it unread.
-;; At end of input the buffer is parsed as it stands, so its errors are the
-;; string path's errors.
+;; A pushback reader that is read through its own read/unread, taking only as much input
+;; as the form needs: rdr-arrive asks for a character at a time. What the read did not
+;; consume goes back, so the next one starts right after the form, or, after an error,
+;; past where it stopped.
 ;;
-;; The pushback reader's own read counts lines, so a line-numbering reader's
-;; counters need no bookkeeping here; the numbering origin for a ReaderException
-;; is the counters as they stood before the first character was read.
-(define (host-reader-read-incremental r edn? cb eof-error?)
+;; The pushback reader's own read counts lines; the origin is the counters as they stood
+;; before the first character was read, and the counters are set from it afterwards.
+(define (host-arriving-source r)
   (let* ((st (jhost-state r))
          (snap (and (vector-ref st 2) (vector-copy st)))
-         (buf (open-output-string)))
-    (define (read-char!)
+         (pushed (pbr-pushed-text r))
+         (npushed (string-length pushed))
+         (end #f)                       ; ST as it was once all of the text had been read
+         (under '())                    ; ...and what a reader of pbr-put-under's still held
+         (left #f))
+    (define (more!)
       (let ((u (record-method-dispatch r "read" jolt-nil)))
-        (if (or (jolt-nil? u) (and (number? u) (< u 0)))
-            #f
-            (integer->char (exact (truncate u))))))
-    ;; what lies past a form that ends at J: the character that ended it, or more,
-    ;; the # and tag after a number say
-    (define (unread-tail! s j)
-      (case (fx- (string-length s) j)
-        ((0) (if #f #f))
-        ((1) (record-method-dispatch r "unread" (jolt-list (string-ref s j))))
-        (else (put-back! s j (rdr-token-end? s 0 j)))))
-    ;; What a read did not consume. After an error it is more than an unread has room
-    ;; for, as the collection holding the error has been read to its end, and lines the
-    ;; counters must come to again. So it goes back under them, in a pushback reader
-    ;; between R and its own; only what was R's pushback to begin with goes back on that.
-    (define npushed (length (vector-ref st 1)))
-    (define (char-codes s) (map (lambda (c) (->num (char->integer c))) (string->list s)))
-    (define (put-back! s k peek?)
-      (let* ((end (string-length s))
-             (m (fxmin npushed end))
-             (back (substring s (fxmax k m) end))
-             ;; a \r last read, as a \n, still has the \n of its \r\n to come
-             (cr? (and (vector-ref st 5) (fx>? (string-length back) 0))))
-        (when cr? (string-set! back (fx- (string-length back) 1) #\return))
-        (vector-set! st 0 (pbr-put-under (vector-ref st 0) (char-codes back)))
-        (when (fx<? k m)
-          (vector-set! st 1 (append (char-codes (substring s k m)) (vector-ref st 1))))
-        (when snap
-          (let ((o (numbering-origin s)))
-            (let-values (((line col skip-lf pending)
-                          (lnpr-advance s 0 k (vector-ref o 2) (vector-ref o 3) #f #f)))
-              ;; the lines of what went back on the pushback stay counted
-              (vector-set! st 3 (- (+ line (newlines s k m)) 1))
-              (vector-set! st 4 col)
-              (when cr? (vector-set! st 5 #f))
-              (vector-set! st 6 #f)
-              (vector-set! st 7 #f)
-              (vector-set! st 9 pending)))
-          ;; the character that ended a token was read and pushed back
-          (when (and peek? (fx>=? k m))
-            (cond ((fx=? k end) (pbr-fold-eof! st))
-                  ((char=? (string-ref s k) #\newline)
-                   (record-method-dispatch r "read" jolt-nil)
-                   (record-method-dispatch r "unread" (jolt-list #\newline))))))))
-    (define (newlines s a b)
-      (let loop ((k a) (n 0))
-        (if (fx>=? k b) n (loop (fx+ k 1) (if (char=? (string-ref s k) #\newline) (fx+ n 1) n)))))
-    ;; the lines pushed back are counted already
-    (define (numbering-origin s)
-      (let ((o (pbr-numbering-origin snap s 0)))
-        (vector-set! o 2 (- (vector-ref o 2) (newlines s 0 (fxmin npushed (string-length s)))))
-        (vector-set! o 4 #f)
-        o))
-    ;; the read at the buffer's front; ON-ERROR is given where a failed one stopped
-    (define (read-buffer s eof-err? on-error)
-      (rdr-read-one s 0 (and snap (numbering-origin s)) edn? cb eof-err? on-error))
-    (define (buffer-text)
-      ;; get-output-string resets the port, so put the text back
-      (let ((s (get-output-string buf))) (put-string buf s) s))
-    ;; -> (form . text) when a form is complete, #f when more input is needed
-    (define (attempt)
-      (let* ((s (buffer-text))
-             (stop (string-length s))
-             (stop-peek? #f)
-             (pr (jolt-catch-when (e ((rdr-eof-error? e) #f))
-                   (with-exception-handler
-                     (lambda (e)
-                       (unless (rdr-eof-error? e) (put-back! s stop stop-peek?))
-                       (raise-continuable e))
-                     (lambda ()
-                       (read-buffer s #t (lambda (k peek?) (set! stop k) (set! stop-peek? peek?))))))))
-        (and pr
-             (begin (unread-tail! s (cdr pr))
-                    (cons (car pr) (substring s 0 (cdr pr)))))))
-    (define (finish)
-      (let* ((s (buffer-text))
-             (pr (read-buffer s eof-error? (lambda (k peek?) (put-back! s k peek?)))))
-        (if pr
-            (begin (unread-tail! s (cdr pr)) (values (car pr) #t (substring s 0 (cdr pr))))
-            (values jolt-nil #f s))))
-    (define (done-or got otherwise)
-      (if got (values (car got) #t (cdr got)) (otherwise)))
-    (define (step depth mode content?)
-      (let ((c (read-char!)))
-        (if (not c)
-            (finish)
-            (begin
-              (write-char c buf)
-              (case mode
-                ((code)
-                 (if (and content? (fx<=? depth 0)
-                          (memv c '(#\( #\[ #\{ #\" #\; #\\ #\@ #\^ #\` #\~)))
-                     ;; a terminating macro character ends a pending token
-                     (done-or (attempt) (lambda () (code-char depth c content?)))
-                     (code-char depth c content?)))
-                ((char-escape) (step depth 'code #t))
-                ((string)
-                 (cond
-                   ((char=? c #\\) (step depth 'string-escape #t))
-                   ((char=? c #\")
-                    (if (fx<=? depth 0)
-                        (done-or (attempt) (lambda () (step depth 'code #t)))
-                        (step depth 'code #t)))
-                   (else (step depth 'string #t))))
-                ((string-escape) (step depth 'string #t))
-                ((comment)
-                 (if (memv c '(#\newline #\return))
-                     (if (and content? (fx<=? depth 0))
-                         (done-or (attempt) (lambda () (step depth 'code content?)))
-                         (step depth 'code content?))
-                     (step depth 'comment content?))))))))
-    (define (code-char depth c content?)
+        (cond ((or (jolt-nil? u) (and (number? u) (< u 0))) #f)
+              ((and snap (eqv? u 13)) " ")   ; pushed back (pbr-pushed-text)
+              (else (string (integer->char (exact (truncate u))))))))
+    (define (origin)
+      (if snap
+          (let ((o (pbr-numbering-origin snap "" 0)))
+            (vector-set! o 2 (- (vector-ref o 2) (newlines-in pushed 0 npushed)))
+            (vector-set! o 4 #f)
+            o)
+          (rdr-make-origin "" 0 #f #f #f #f)))
+    (define (back-to-end!)
       (cond
-        ((char=? c #\;) (step depth 'comment content?))
-        ((char=? c #\\) (step depth 'char-escape #t))
-        ((char=? c #\") (step depth 'string #t))
-        ((memv c '(#\( #\[ #\{)) (step (fx+ depth 1) 'code #t))
-        ((memv c '(#\) #\] #\}))
-         (let ((d (fx- depth 1)))
-           (if (fx<=? d 0)
-               (done-or (attempt) (lambda () (step d 'code #t)))
-               (step d 'code #t))))
-        ((or (char-whitespace? c) (char=? c #\,))
-         (if (and content? (fx<=? depth 0))
-             (done-or (attempt) (lambda () (step depth 'code content?)))
-             (step depth 'code content?)))
-        (else (step depth 'code #t))))
-    (step 0 'code #f)))
-
-(define (host-reader-read-form r)
-  (let-values (((form found? text) (host-reader-read r #f #f #f)))
-    (values form found?)))
-
-;; java.lang.String.trim: every char at or below U+0020 off both ends.
-;; clojure.edn/read over a reader: one EDN form off the reader, leaving the rest
-;; of it for the next read, through clojure.edn's own tag pass. Absent :eof in
-;; opts makes end of input an error, as on the JVM.
-(define (chez-edn-read opts reader)
-  (let ((edn->value (var-deref "clojure.edn" "edn->value"))
-        (kw-eof (keyword #f "eof")))
-    (let-values (((v found? text)
-                  (host-reader-read reader
-                                    (lambda (f) (jolt-invoke edn->value opts f))
-                                    (lambda (f) (jolt-invoke edn->value opts f) jolt-nil)
-                                    (not (jolt-truthy? (jolt-contains? opts kw-eof))))))
-      (if found? v (jolt-get opts kw-eof)))))
+        (end (do ((k 0 (fx+ k 1))) ((fx=? k (vector-length end))) (vector-set! st k (vector-ref end k)))
+             (when (pbr-put-back? (vector-ref st 0))
+               (vector-set! (jhost-state (vector-ref st 0)) 1 under)))
+        (else (set! end (vector-copy st))
+              (when (pbr-put-back? (vector-ref st 0))
+                (set! under (vector-ref (jhost-state (vector-ref st 0)) 1))))))
+    (define (stand! o k peek?)
+      (back-to-end!)
+      (let* ((s (vector-ref o 0)) (n (string-length s)))
+        (cond
+          ((fx=? k n))
+          ;; the character that ended the form's last token
+          ((and peek? (fx=? k (fx- n 1)))
+           (record-method-dispatch r "unread" (jolt-list (string-ref s k))))
+          (else
+           ;; what was R's pushback to begin with goes back on that
+           (pbr-put-tail! r snap o k
+                          (fxmin n (fx+ (vector-ref o 1) (fxmax 0 (fx- npushed (rdr-taken-before o)))))
+                          peek?))))
+      (set! left (list (vector-ref st 0) (vector-ref st 1))))
+    ;; nothing tells whether another thread has read on, off a reader of the program's
+    (define (unmoved?)
+      (and (not jolt-mt?) (for-all eq? left (list (vector-ref st 0) (vector-ref st 1)))))
+    (values (origin) more! (lambda () #f) stand! unmoved?)))
+;; R, all of O's text having been read off it, put back at K. More than an unread has
+;; room for goes back under it, in a pushback reader between it and its own: the
+;; collection holding an error has been read to its end, and lines the counters must come
+;; to again. Only the characters before M go on its own pushback.
+(define (pbr-put-tail! r snap o k m peek?)
+  (define (char-codes s) (map (lambda (c) (->num (char->integer c))) (string->list s)))
+  (let* ((st (jhost-state r))
+         (s (vector-ref o 0)) (end (string-length s))
+         (back (substring s (fxmax k m) end))
+         ;; a \r last read, as a \n, still has the \n of its \r\n to come
+         (cr? (and (vector-ref st 5) (fx>? (string-length back) 0))))
+    (when cr? (string-set! back (fx- (string-length back) 1) #\return))
+    (vector-set! st 0 (pbr-put-under (vector-ref st 0) (char-codes back)))
+    (when (fx<? k m)
+      (vector-set! st 1 (append (char-codes (substring s k m)) (vector-ref st 1))))
+    (when snap
+      (let-values (((line col skip-lf pending) (rdr-origin-advance o k)))
+        ;; the lines of what went back on the pushback stay counted
+        (vector-set! st 3 (- (+ line (if (fx<? k m) (newlines-in s k m) 0)) 1))
+        (vector-set! st 4 col)
+        (when cr? (vector-set! st 5 #f))
+        (vector-set! st 6 #f)
+        (vector-set! st 7 #f)
+        (vector-set! st 9 pending)))
+    ;; the character that ended a token was read and pushed back
+    (when (and peek? (fx>=? k m))
+      (record-method-dispatch r "unread" (jolt-list (record-method-dispatch r "read" jolt-nil))))))
 
 ;; line-seq: an io/reader is a jhost StringReader. Drain it (or take a string)
 ;; and split on a line terminator; a trailing terminator does NOT yield a final
@@ -3546,21 +3491,6 @@
          (utf8-bytes->string (na-bytearray->bv
                               (record-method-dispatch s "readAllBytes" jolt-nil))))
         (else (jolt-str-piece s))))
-;; slurp over a clojure.core/IReader (what *in* and with-in-str hand out). The
-;; protocol is line-based — -read-line, -read-form, -read+string, no char read —
-;; and -read-line drops the delimiter, so whether the input ended with a newline
-;; is not recoverable here: "a\nb" and "a\nb\n" both drain to "a\nb". Reading
-;; source text off a pipe, which is what this is for, does not care.
-(define (drain-ireader src)
-  (let ((out (open-output-string)))
-    (let loop ((first? #t))
-      (let ((line (record-method-dispatch src "-read-line" jolt-nil)))
-        (if (jolt-nil? line)
-            (get-output-string out)
-            (begin
-              (unless first? (put-char out #\newline))
-              (put-string out line)
-              (loop #f)))))))
 ;; The coercion error clojure.java.io raises for a value it cannot open. io.clj
 ;; extends IOFactory to nil with a make-reader/make-writer that refuse it by
 ;; name, while every other non-source reaches Object's impl, whose make-reader
@@ -3590,8 +3520,6 @@
     ((jfile? src) (slurp-path (jfile-fs src) (jfile-path src)))
     ((embedded-res? src) (utf8-bytes->string (embedded-res-bytes src)))
     ((reader-jhost? src) (drain-reader src))
-    ((reify-method-ref src "-read-line")
-     (drain-ireader src))
     ;; a file: URL reads its target (jar:/http:/… raise in url-content).
     ((and (jhost? src) (string=? (jhost-tag src) "url")) (url-content src))
     ;; bytes (a bytevector or a jolt byte-array): decode with :encoding (UTF-8
@@ -3688,9 +3616,6 @@
 ;; --- str / type / instance? integration ------------------------------------
 ;; str of a jfile is its path (Clojure's File.toString).
 (register-str-render! jfile? (lambda (f) (path-native (jfile-path f))))
-
-;; The stdin line seam (__stdin-read-line, the *in* reader's source) lives in
-;; io-streams.ss, next to the System/in stream it reads.
 
 ;; (type f) -> :jolt/file (the tagged-file :jolt/type). Registered through the
 ;; type-arm registry (natives-meta.ss) so the dispatcher picks it up.

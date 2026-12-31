@@ -78,6 +78,27 @@ check rd4 "$(run '(println (pr-str (try (read) (catch Throwable e (.getSimpleNam
 ')" '"PatternSyntaxException"'
 check rd5 "$(run '(let [n (atom 0) bad (fn [_] (try (throw (IllegalStateException. "no")) (finally (swap! n inc))))] (println (pr-str [(try (binding [*data-readers* {(quote my/bad) bad}] (read)) (catch Throwable e (ex-message (ex-cause e)))) @n])))' '#my/bad 1
 ')" '["no" 1]'
+# code of the program's in a form runs once, however many lines the form has
+check rd6 "$(run '(do (def n (atom 0)) (defn bump [] (swap! n inc)) (println (pr-str [(read) (read) @n])))' '[#=(user/bump) 1
+2
+3] #=(user/bump)
+')" '[[1 1 2 3] 2 2]'
+# clojure.edn/read takes its form off *in* as read does
+check rd7 "$(run '(println (pr-str [(clojure.edn/read) (read-line) (clojure.edn/read *in*) (clojure.edn/read {:eof :e} *in*)]))' '{:a [1
+2]} b
+#{3} ; no more')" '[{:a [1 2]} " b" #{3} :e]'
+# a line and a form each go to one thread whole, and none is lost
+check mt1 "$(i=0; while [ $i -lt 4000 ]; do printf 'line %s\n(x\n %s)\n' $i $i; i=$((i+1)); done | JOLT_QUIET=1 "$jolt" -e '
+  (let [readers (doall (repeatedly 4 #(future (loop [acc []]
+                                                (let [f (read *in* false nil)]
+                                                  (if f (recur (conj acc f)) acc))))))
+        forms (mapcat deref readers)
+        {lists true others false} (group-by seq? forms)]
+    (println (= (range 4000) (sort (map second lists))) (= (range 4000) (sort (filter number? others)))
+             (count (filter (quote #{line}) others))))' 2>/dev/null | tail -1)" "true true 4000"
+check mt2 "$(i=0; while [ $i -lt 8000 ]; do echo "$i"; i=$((i+1)); done | JOLT_QUIET=1 "$jolt" -e '
+  (let [readers (doall (repeatedly 4 #(future (loop [acc []] (if-let [l (read-line)] (recur (conj acc l)) acc)))))]
+    (println (= (range 8000) (sort (map parse-long (mapcat deref readers))))))' 2>/dev/null | tail -1)" "true"
 # a slurp is the bytes, and a character read folds each line end
 cr="$(printf 'a\rb\r\nc')"
 check cr1 "$(run '(println (pr-str (slurp *in*)))' "$cr")" '"a\rb\r\nc"'
@@ -126,6 +147,15 @@ ef
 # token the chunk cut off reads whole
 check held5 "$(held "(let [c (.read *in*)] (.unread *in* c) $mark (println (pr-str (read))))" 'ab' 'c
 ')" "abc"
+# a form is answered as soon as it is whole, with no line end after it
+check held6 "$(held "(let [x (read)] $mark (println (pr-str [x (read-line)])))" '(+ 1
+ 2)' ' b
+')" "[(+ 1 2) \" b\"]"
+# an end of input that a data reader meets in a text of its own is an error, not a
+# sign that the form goes on
+check held7 "$(held "(let [x (try (binding [*data-readers* {(quote my/half) (fn [_] (read-string \"(\"))}] (read)) (catch Throwable e (ex-message e)))] $mark (println (pr-str [x (read-line)])))" '#my/half 1
+' 'b
+')" '["java.lang.RuntimeException: EOF while reading" ""]'
 # .ready is false at end of input, as the JVM's (available() is 0 there), so a
 # loop that drains while .ready ends
 check ready-eof "$(run '(println (pr-str [(.ready *in*) (read-line) (.ready *in*) (.read *in*) (.ready *in*)]))' 'abc

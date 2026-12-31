@@ -367,9 +367,6 @@
     ;; post-prelude's read-line wrapper routes a host reader in *in* to its own
     ;; readLine and closes over the overlay version for the reify reader
     "clojure.core/read-line"
-    ;; the LispReader$StringReader shim (host-static-methods.ss) pulls the literal
-    ;; off the reader it is handed, a line at a time, through the IReader method
-    "clojure.core/-read-line"
      ;; post-prelude taxonomy wrappers close over the overlay versions
      "clojure.core/ifn?" "clojure.core/seqable?"
      ;; post-prelude's coll? (deftype and reify collections) closes over the

@@ -230,13 +230,13 @@
   (let* ((tag (jolt-get x rdr-kw-tag)) (form (jolt-get x rdr-kw-form))
          (inner (ldr-apply-readers form)))
     (cond
-      ((rdr-data-reader tag) => (lambda (rdr) (ldr-read-with rdr tag inner)))
-      ((and (rdr-data-tag? tag) (not (memq tag ldr-built-in-tags)) (rdr-default-data-reader-fn))
+      ((rdr-data-reader tag) => (lambda (rdr) (rdr-tagged-value x (ldr-read-with rdr tag inner))))
+      ((and (rdr-data-tag? tag) (not (memq tag rdr-built-in-tags)) (rdr-default-data-reader-fn))
        => (lambda (f)
-            (ldr-run-reader tag inner (lambda (v) (jolt-invoke f (rdr-tag->symbol tag) v)))))
+            (rdr-tagged-value x
+              (ldr-run-reader tag inner (lambda (v) (jolt-invoke f (rdr-tag->symbol tag) v))))))
       ((eq? inner form) x)
       (else (rdr-make-tagged tag inner)))))
-(define ldr-built-in-tags (list (keyword #f "#inst") (keyword #f "#uuid")))
 ;; One value with no code of its own (time-literals #time/date -> a Date) carries the
 ;; call that makes it again (host-contract.ss hc-carry-reader-value!): the emitter
 ;; writes that call, which rebuilds it at startup. A collection holding such a value
@@ -732,10 +732,10 @@
 ;; normally (ns …), which expands to (in-ns …) and switches the current ns, so
 ;; later forms compile in that namespace — (chez-current-ns) is re-read each step.
 ;;
-;; Reads by POSITION rather than via __parse-next: a top-level form that reads as
+;; Reads by POSITION: a top-level form that reads as
 ;; nothing — a :cljs-only #? with no matching branch, a #_ discard, a trailing
-;; comment — yields rdr-eof but still advances. parse-next collapses that to "no
-;; more forms", which would silently drop the entire rest of the file; here we
+;; comment — yields rdr-eof but still advances. Taking that for "no
+;; more forms" would silently drop the entire rest of the file; here we
 ;; skip the no-op form and continue to true end-of-string.
 ;; A file load binds *file* to the path and *source-path* to the bare file
 ;; name around its forms (the reference binds both in Compiler.load), so loaded

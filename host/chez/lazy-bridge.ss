@@ -240,7 +240,7 @@
 ;; It is also where a new thread's per-thread state is reset. A Chez thread
 ;; parameter hands a forked thread the CREATING thread's value, and two of
 ;; jolt's are a read's transient state that must not travel: the reader's mode
-;; switches (rdr-edn-mode, rdr-scan-mode, …, reader.ss) and the STM transaction
+;; switches (rdr-data-read, rdr-scan-mode, …, reader.ss) and the STM transaction
 ;; (*txn*, refs.ss). A go block forked from inside an edn :readers fn used to
 ;; read every later form on that thread in edn mode, for the life of the
 ;; thread. Every spawn site did its own reset and five of them (core.async's

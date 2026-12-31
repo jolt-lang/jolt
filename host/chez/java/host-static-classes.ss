@@ -2662,8 +2662,8 @@
 ;; answer — a reify with no ready, one whose ready throws — says no, which is
 ;; java.io.Reader's own default.
 (define (reader-ready? r)
-  (guard (_ (#t #f))
-    (jolt-truthy? (record-method-dispatch r "ready" jolt-nil))))
+  (define (ask) (jolt-truthy? (record-method-dispatch r "ready" jolt-nil)))
+  (if (or (jhost? r) (iface-method r "ready" #f)) (ask) (guard (_ (#t #f)) (ask))))
 
 ;; Reader.read(CharBuffer), which every java.io.Reader inherits: the buffer's
 ;; remaining room is read through the reader's own read(char[],int,int) and put
@@ -2684,6 +2684,26 @@
      (if (and (null? rest) (nb? x))
          (reader-read-charbuffer self x)
          (apply read self x rest)))))
+;; The char[] methods of *in*, SELF, a reify over the text reader T (reader.ss).
+(def-var! "clojure.core" "__text-read-chars"
+  (lambda (self t buf . range)
+    (cond
+      ((and (null? range) (nb? buf)) (reader-read-charbuffer self buf))
+      (else
+       (txr-open! t)
+       (let*-values (((buf off len) (reader-read-buf-args (cons buf range)))
+                     ((s) (if (eqv? len 0) "" (txr-read-text t len))))
+         (if (jolt-nil? s)
+             -1
+             (let ((n (string-length s)))
+               (do ((i 0 (fx+ i 1))) ((fx=? i n) (->num n))
+                 (ja-set! buf (fx+ off i) (string-ref s i))))))))))
+(def-var! "clojure.core" "__text-unread-chars"
+  (lambda (t buf . range)
+    (let ((off (if (pair? range) (jnum->exact (car range)) 0))
+          (len (if (pair? range) (jnum->exact (cadr range)) (ja-len buf))))
+      (txr-room! t len)
+      (txr-unread-text! t (char-array-region buf off len)))))
 
 ;; close drops the string; every read reaches it through sr-s, which then
 ;; raises what a closed java.io.StringReader does.
@@ -2773,20 +2793,22 @@
 ;; back. prev-at-line-start? is what an unread restores at-line-start? to.
 ;;
 ;; wrapped-reader is what reads come from, and a form read replaces it: the
-;; drain-parse-refill path of host-reader-read-form (io.ss) drains it and puts a
+;; drain-parse-refill path of host-reader-read (io.ss) drains it and puts a
 ;; StringReader over the unconsumed tail in its place. owned-reader is the
 ;; reader the constructor was handed, which that swap never touches, and it is
 ;; what close closes (jolt-lang/jolt#1117) -- closing slot 0 after a read closed
 ;; the in-memory tail and left the file open until a GC.
 ;; Slot 10 is the pushback buffer's size, 1 unless the constructor names one, and
 ;; slot 11 is set by close; slot 12 is pbr-unbuffered?, or put-back for a reader that
-;; is there to hold what a read gave back (pbr-put-under). An image from before may have
-;; none of them.
+;; is there to hold what a read gave back (pbr-put-under); slot 13 is what was read since
+;; captureString, newest character first, or #f. An image from before may have none of them.
 (define (make-pbr-state rdr line-numbering? size)
   (let ((size (if (pair? size) (jnum->exact (car size)) 1)))
     (unless (> size 0) (throw-jvm 'IllegalArgumentException "size <= 0"))
     (vector rdr '() line-numbering? 0 1 #f #t #t rdr #f size #f
-            (and line-numbering? (string-reader-jhost? rdr)))))
+            (and line-numbering? (string-reader-jhost? rdr)) #f)))
+(define (pbr-capture st) (and (fx>? (vector-length st) 13) (vector-ref st 13)))
+(define (pbr-capture! st cs) (when (fx>? (vector-length st) 13) (vector-set! st 13 cs)))
 ;; A line-numbering reader is buffered: the first read of one over a StringReader
 ;; takes the text (all of it, where the JVM's takes 8192 characters at a time) into
 ;; a StringReader of its own in slot 0, and leaves the program's at the end.
@@ -2898,10 +2920,9 @@
          (else (vector-set! st 9 #t) c))))))
 ;; Every java.io.Reader has close(), so the JVM's PushbackReader.close can call
 ;; in.close() unconditionally. jolt can be handed something a JVM PushbackReader
-;; could not: clojure.core's *in* is a reify over IReader (jolt-core/clojure/
-;; core/50-io.clj) with no close method at all, and dispatching one at it would
-;; throw where the JVM has nothing to throw about. So a record or reify is asked
-;; whether it HAS the method; a host reader (io/reader, StringReader, the port
+;; could not, a program's reify with a read and no close at all, and dispatching one at
+;; it would throw where the JVM has nothing to throw about. So a record or reify is
+;; asked whether it HAS the method; a host reader (io/reader, StringReader, the port
 ;; readers) always does and is dispatched straight.
 (define (pbr-closeable? rdr)
   (if (or (jrec? rdr) (jreify? rdr))
@@ -2948,6 +2969,8 @@
                       (else
                        (vector-set! st 6 #f)
                        (vector-set! st 4 (+ 1 (vector-ref st 4)))))
+                (when (and n (>= n 0) (pbr-capture st))
+                  (pbr-capture! st (cons (integer->char n) (pbr-capture st))))
                 c))
             ;; a bulk read's: LineNumberingPushbackReader overrides read() alone,
             ;; so it moves no column
@@ -2994,15 +3017,28 @@
                 ;; reads back first (the list head).
                 ((pair? rest) (push-chars! (jnum->exact (car rest)) (jnum->exact (cadr rest))))
                 ((and (not (number? ch)) (char-array-arg? ch)) (push-chars! 0 (ja-len ch)))
-                ;; unread(int|char) — push one code unit back, and step the column
-                ;; back over it (only this arity is LineNumberingPushbackReader's
-                ;; own; the char[] ones are PushbackReader's and leave it)
+                ;; unread(int|char) — push one code unit back, and step the counters and
+                ;; the capture back over it (only this arity is
+                ;; LineNumberingPushbackReader's own; the char[] ones are
+                ;; PushbackReader's and leave them)
                 (else
                  (pbr-room! st 1)
                  (vector-set! st 4 (- (vector-ref st 4) 1))
-                 (vector-set! st 1 (cons (if (char? ch) (->num (char->integer ch)) ch) (vector-ref st 1)))))
-              (vector-set! st 6 (vector-ref st 7)))
+                 (vector-set! st 1 (cons (if (char? ch) (->num (char->integer ch)) ch) (vector-ref st 1)))
+                 (vector-set! st 6 (vector-ref st 7))
+                 (let ((cs (pbr-capture st)))
+                   (cond ((pair? cs) (pbr-capture! st (cdr cs)))
+                         (cs (throw-jvm 'StringIndexOutOfBoundsException
+                                        "Index -1 out of bounds for length 0")))))))
             jolt-nil))
+        ;; What was read from here on is kept, and getString answers it, once.
+        (cons "captureString"
+          (lambda (self) (pbr-capture! (jhost-state self) '()) jolt-nil))
+        (cons "getString"
+          (lambda (self)
+            (let* ((st (jhost-state self)) (cs (pbr-capture st)))
+              (pbr-capture! st #f)
+              (if cs (list->string (reverse cs)) jolt-nil))))
         ;; java.io.PushbackReader.close() is `in.close()` — it closes the reader it
         ;; WRAPS, and a no-op here leaked every one of them (jolt-lang/jolt#1109).
         ;; with-open over a PushbackReader is the normal spelling, so nothing else
@@ -3050,6 +3086,13 @@
                      (n (and (number? u) (jnum->exact u))))
                 (cond
                   ((or (jolt-nil? u) (and n (< n 0)))
+                   ;; captured as the reference has it: the first character's own read, and
+                   ;; then the rest of the line, null when there is none, with a newline
+                   (let* ((st (jhost-state self)) (cs (pbr-capture st)))
+                     (when (and cs (pair? acc))
+                       (pbr-capture! st (append (if (null? (cdr acc)) (list #\newline #\l #\l #\u #\n)
+                                                    (list #\newline))
+                                                cs))))
                    (if (null? acc) jolt-nil (list->string (reverse acc))))
                   ((eqv? n 10)
                    (when (pair? acc) (line-done!))

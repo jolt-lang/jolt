@@ -3189,8 +3189,9 @@
 ;; byte stream, and *in* is a Reader built over it (RT.in is a
 ;; LineNumberingPushbackReader over an InputStreamReader over System.in) — so
 ;; read-line ultimately pulls its bytes out of System.in. jolt has the same shape:
-;; the clojure.core *in* reader (50-io.clj) drives read-line / read / read+string
-;; through this one seam, and this seam reads System/in.
+;; the clojure.core *in* reader (50-io.clj over reader.ss's text reader) drives
+;; read-line, read, read+string and its .read through these three seams, and they read
+;; System/in.
 ;;
 ;; Standard input is therefore buffered in exactly one place, the Chez port on
 ;; fd 0, which is the layer the JVM's BufferedInputStream is. What jolt does not
@@ -3247,17 +3248,12 @@
 (define stdin-cell (mutable-static-cell "System" "in" #t))
 (define stdin-line-cap0 128)
 
-;; The first byte of a line, minus the \n owed by a \r that ended the last one. A
-;; read of the line RAW?, its terminator with it, has that \n too.
-(define (stdin-first-byte v get raw?)
+;; The first byte of a line or a chunk, minus the \n owed by a \r that ended the last line.
+(define (stdin-first-byte v get)
   (if (eq? (unbox stdin-pending-lf) v)
       (begin (set-box! stdin-pending-lf #f)
-             (let ((b (get))) (if (and (eqv? b 10) (not raw?)) (get) b)))
+             (let ((b (get))) (if (eqv? b 10) (get) b)))
       (get)))
-;; What BUF, I bytes of a raw line ending in \r, comes to: the \n after it goes with
-;; it when LF? says one was there to take.
-(define (stdin-raw-line buf i lf?)
-  (string-append (stdin-line-string buf i) (if lf? "\n" "")))
 ;; utf8-bytes->string, not utf8->string: this is the decoder seam for
 ;; (read-line) off the process's own stdin, and it answers to the same rules as
 ;; every other Reader (natives-str.ss) -- a leading BOM is U+FEFF and not a
@@ -3266,16 +3262,23 @@
   (let ((out (make-bytevector i)))
     (bytevector-copy! buf 0 out 0 i)
     (utf8-bytes->string out)))
+(define (stdin-buf-double buf cap)
+  (let ((grown (make-bytevector (fx* cap 2))))
+    (bytevector-copy! buf 0 grown 0 cap)
+    grown))
 
-;; The \n of a CRLF, when the port can say it is already sitting there. A port
-;; that cannot answer, or that has nothing yet, leaves it to the flag: peeking
-;; would block, and blocking here is what this must not do. -> was one taken?
-(define (stdin-take-crlf! v port)
-  (if (and (unbox jolt-stdin-poll-ok)
+;; The \n of a CRLF, when the port can say it is already sitting there. One that
+;; cannot answer, or that has nothing yet, would block on a peek, and blocking here
+;; is what this must not do. -> was one taken?
+(define (stdin-take-lf? port)
+  (and (stdin-more-there? port)
+       (eqv? (lookahead-u8 port) 10)
+       (begin (get-u8 port) #t)))
+(define (stdin-more-there? port)
+  (or (fx>? (binary-port-input-count port) 0)
+      (and (unbox jolt-stdin-poll-ok)
            (eq? (unbox jolt-stdin-poll-port) port)
-           (input-port-ready? port))
-      (and (eqv? (lookahead-u8 port) 10) (begin (get-u8 port) #t))
-      (begin (set-box! stdin-pending-lf v) #f)))
+           (input-port-ready? port))))
 
 ;; A thunk for the next byte of PORT, the stdin port, after jolt-stdin-about-to-read.
 ;; A line can end past what the port holds, so it counts down to the byte that
@@ -3293,33 +3296,31 @@
                  b))
              (begin (set! held (fx- held 1)) (get-u8 port))))))))
 
-;; An empty line ended by a \r comes with its end even when that isn't asked for: *in*
-;; reads the \r alone of it, and leaves the \n (50-io.clj stdin-read-line).
-(define-syntax stdin-bare-cr?
-  (syntax-rules () ((_ b i) (and (fx=? i 0) (fx=? b 13)))))
+;; A line whose terminator B was read after I bytes of BUF. An empty one that a \r ends
+;; comes with its end, "\r\n" or "\r", for *in* to tell: it reads the \r alone, and leaves
+;; the \n for a bulk read to hand on (reader.ss txr-stdin-line!).
+(define (stdin-line-ended v b buf i take-lf?)
+  (cond ((fx=? b 10) (stdin-line-string buf i))
+        ((fx=? i 0) (if (take-lf?) "\r\n" "\r"))
+        (else (unless (take-lf?) (set-box! stdin-pending-lf v))
+              (stdin-line-string buf i))))
 
 ;; System/in is an ordinary in-stream, so its bytes come straight off the port.
 ;; The dispatched twin below is the same loop over .read; kept apart because this
 ;; one is the one a piped read-line loop runs a million times, and reading the
 ;; byte through a passed-in procedure instead of inline costs it a quarter.
-(define (stdin-line-from-port v port raw?)
+(define (stdin-line-from-port v port)
   (define next (stdin-byte-getter port))
   (jolt-stdin-wait-ready! port)
-  (let loop ((b (stdin-first-byte v next raw?))
+  (let loop ((b (stdin-first-byte v next))
              (buf (make-bytevector stdin-line-cap0))
              (cap stdin-line-cap0)
              (i 0))
     (cond
       ((eof-object? b) (if (fx=? i 0) jolt-nil (stdin-line-string buf i)))
-      ((fx=? i cap)
-       (let ((grown (make-bytevector (fx* cap 2))))
-         (bytevector-copy! buf 0 grown 0 cap)
-         (loop b grown (fx* cap 2) i)))
+      ((fx=? i cap) (loop b (stdin-buf-double buf cap) (fx* cap 2) i))
       ((or (fx=? b 10) (fx=? b 13))
-       (let ((lf? (and (fx=? b 13) (stdin-take-crlf! v port))))
-         (if (or raw? (stdin-bare-cr? b i))
-             (begin (bytevector-u8-set! buf i b) (stdin-raw-line buf (fx+ i 1) lf?))
-             (stdin-line-string buf i))))
+       (stdin-line-ended v b buf i (lambda () (stdin-take-lf? port))))
       (else
         (bytevector-u8-set! buf i b)
         (loop (next) buf cap (fx+ i 1))))))
@@ -3332,73 +3333,35 @@
     (if (or (jolt-nil? b) (not (number? b)) (< (jnum->exact b) 0))
         (eof-object)
         (bitwise-and (jnum->exact b) #xff))))
-(define (stdin-line-from-stream v raw?)
+(define (stdin-line-from-stream v)
   (let ((get (lambda () (stream-read-byte v))))
-    (let loop ((b (stdin-first-byte v get raw?))
+    (let loop ((b (stdin-first-byte v get))
                (buf (make-bytevector stdin-line-cap0))
                (cap stdin-line-cap0)
                (i 0))
       (cond
         ((eof-object? b) (if (fx=? i 0) jolt-nil (stdin-line-string buf i)))
-        ((fx=? i cap)
-         (let ((grown (make-bytevector (fx* cap 2))))
-           (bytevector-copy! buf 0 grown 0 cap)
-           (loop b grown (fx* cap 2) i)))
-        ((or (fx=? b 10) (fx=? b 13))
-         (when (fx=? b 13) (set-box! stdin-pending-lf v))
-         (if (or raw? (stdin-bare-cr? b i))
-             (begin (bytevector-u8-set! buf i b) (stdin-raw-line buf (fx+ i 1) #f))
-             (stdin-line-string buf i)))
+        ((fx=? i cap) (loop b (stdin-buf-double buf cap) (fx* cap 2) i))
+        ((or (fx=? b 10) (fx=? b 13)) (stdin-line-ended v b buf i (lambda () #f)))
         (else
           (bytevector-u8-set! buf i b)
           (loop (get) buf cap (fx+ i 1)))))))
 
-;; The line of `s` starting at `from`, as [line next-index], or nil when `from`
-;; is already at the end. Backs the IReader over a string (with-in-str's reader,
-;; clojure/core/50-io.clj) — which knew only \n and so handed back a trailing \r
-;; on CRLF input, the same divergence char-reader-line above fixes for the
-;; port-backed readers. The rule lives here, beside the other two line readers in
-;; this file, so the three cannot drift apart.
-;;
-;; It returns the resume index rather than just the terminator's so the caller
-;; needs ONE scan: searching for \n and \r separately re-scans the whole tail for
-;; whichever is absent, which is quadratic over \n-only input — the exact shape
-;; test/io_scaling_test.clj gates.
-(define (string-line-from s from)
-  (let ((n (string-length s)))
-    (if (fx>=? from n)
-        jolt-nil
-        (let loop ((i from))
-          (cond
-            ((fx=? i n) (jolt-vector (substring s from n) n))
-            ((char=? (string-ref s i) #\newline) (jolt-vector (substring s from i) (fx+ i 1)))
-            ((char=? (string-ref s i) #\return)
-             (jolt-vector (substring s from i)
-                          (if (and (fx<? (fx+ i 1) n) (char=? (string-ref s (fx+ i 1)) #\newline))
-                              (fx+ i 2)
-                              (fx+ i 1))))
-            (else (loop (fx+ i 1))))))))
-(def-var! "clojure.core" "__string-line-from"
-  (lambda (s from) (string-line-from (jolt-str-piece s) (jnum->exact from))))
+;; The next line of System/in, its terminator stripped (but see stdin-line-ended), or nil
+;; at end of input: what readLine of *in* reads.
+(def-var! "clojure.core" "__stdin-read-line"
+  (lambda ()
+    (let ((v (vector-ref stdin-cell 0)))
+      (if (in-stream? v)
+          (call-with-stream v (lambda () (stdin-line-from-port v (in-stream-live-port v))))
+          (stdin-line-from-stream v)))))
 
-;; The next line of System/in, its terminator stripped, or nil at end of input.
-;; Without this seam (read-line) and the REPL call nil.
-(define (stdin-read-line raw?)
-  (let ((v (vector-ref stdin-cell 0)))
-    (if (in-stream? v)
-        (call-with-stream v (lambda () (stdin-line-from-port v (in-stream-live-port v) raw?)))
-        (stdin-line-from-stream v raw?))))
-(def-var! "clojure.core" "__stdin-read-line" (lambda () (stdin-read-line #f)))
-;; ...with its terminator, \n, \r or \r\n, as it stands. The \n of a \r\n can start
-;; the next one instead, when it had not arrived.
-(def-var! "clojure.core" "__stdin-read-raw-line" (lambda () (stdin-read-line #t)))
-
-;; The characters of System/in that have already arrived, for a .read of *in*:
-;; the first one waits as a read does, then the rest come while the port says
-;; more is there without blocking. nil at end of input. It stops after the first
-;; line end, as __stdin-read-line does, so it never takes bytes past the line it
-;; is in and (.read System/in) after it still answers the next byte. The line end
-;; comes as it stands, as __stdin-read-raw-line's does.
+;; The characters of System/in that have already arrived, for a .read of *in* or a form:
+;; the first one waits as a read does, then come the rest of what the port holds. nil at
+;; end of input. It stops after the first line end, as __stdin-read-line does, so it never
+;; takes bytes past the line it is in and (.read System/in) after it still answers the next
+;; byte. The line end comes as it stands, \n, \r or \r\n; the \n of a \r\n can start the
+;; next chunk instead, when it had not arrived.
 ;; A character split across reads is finished before returning, so the decode
 ;; never sees half of one. A stream System/setIn was handed reads one character,
 ;; since it has no way to say more is there.
@@ -3409,22 +3372,26 @@
         ((fx=? (fxand b #xf0) #xe0) 3)
         ((fx=? (fxand b #xf8) #xf0) 4)
         (else 1)))
-(define (stdin-chunk v get ready? crlf!)
-  (let ((buf (make-bytevector stdin-chunk-cap)))
-    (let loop ((b (stdin-first-byte v get #t)) (i 0) (need 0))
-      (cond
-        ((eof-object? b) (if (fx=? i 0) jolt-nil (stdin-line-string buf i)))
-        ((and (fx=? need 0) (or (fx=? b 10) (fx=? b 13)))
-         (bytevector-u8-set! buf i b)
-         (stdin-raw-line buf (fx+ i 1) (and (fx=? b 13) (crlf!))))
-        (else
-          (bytevector-u8-set! buf i b)
-          (let ((i (fx+ i 1))
-                (need (if (fx>? need 0) (fx- need 1) (fx- (utf8-lead-len b) 1))))
-            (if (or (fx>? need 0)
-                    (and (fx<? i (fx- stdin-chunk-cap 4)) (ready?)))
-                (loop (get) i need)
-                (stdin-line-string buf i))))))))
+(define (stdin-chunk v get more? take-lf?)
+  (let loop ((b (stdin-first-byte v get))
+             (buf (make-bytevector stdin-line-cap0))
+             (cap stdin-line-cap0)
+             (i 0)
+             (need 0))                  ; how many bytes the character at the end still wants
+    (cond
+      ((eof-object? b) (if (fx=? i 0) jolt-nil (stdin-line-string buf i)))
+      ((fx=? i cap) (loop b (stdin-buf-double buf cap) (fx* cap 2) i need))
+      (else
+       (bytevector-u8-set! buf i b)
+       (let ((i (fx+ i 1))
+             (need (if (fx>? need 0) (fx- need 1) (fx- (utf8-lead-len b) 1))))
+         (cond
+           ((fx=? b 10) (stdin-line-string buf i))
+           ((fx=? b 13)
+            (let ((line (stdin-line-string buf i)))
+              (if (take-lf?) (string-append line "\n") line)))
+           ((or (fx>? need 0) (and (fx<? i stdin-chunk-cap) (more?))) (loop (get) buf cap i need))
+           (else (stdin-line-string buf i))))))))
 (def-var! "clojure.core" "__stdin-read-chunk"
   (lambda ()
     (let ((v (vector-ref stdin-cell 0)))
@@ -3434,13 +3401,9 @@
               (let ((port (in-stream-live-port v)))
                 (jolt-stdin-wait-ready! port)
                 (stdin-chunk v (stdin-byte-getter port)
-                             (lambda () (and (unbox jolt-stdin-poll-ok)
-                                             (eq? (unbox jolt-stdin-poll-port) port)
-                                             (input-port-ready? port)))
-                             (lambda () (stdin-take-crlf! v port))))))
-          (stdin-chunk v (lambda () (stream-read-byte v))
-                       (lambda () #f)
-                       (lambda () (set-box! stdin-pending-lf v) #f))))))
+                             (lambda () (fx>? (binary-port-input-count port) 0))
+                             (lambda () (stdin-take-lf? port))))))
+          (stdin-chunk v (lambda () (stream-read-byte v)) (lambda () #f) (lambda () #f))))))
 
 ;; Whether System/in has input a read would take without waiting: what .ready
 ;; on *in* answers once *in*'s own buffer is empty. A stream System/setIn was
@@ -3454,13 +3417,18 @@
              ;; goes through available(), which is 0 there, and a loop draining
              ;; while .ready would never end. The lookahead cannot block once
              ;; the port is ready.
+             (define (another?)
+               (and (input-port-ready? port)
+                    (not (eof-object? (if (binary-port? port)
+                                          (lookahead-u8 port)
+                                          (lookahead-char port))))))
              (guard (_ (#t #f))
                (call-with-stream-soon v
                  (lambda ()
-                   (and (input-port-ready? port)
-                        (not (eof-object? (if (binary-port? port)
-                                              (lookahead-u8 port)
-                                              (lookahead-char port))))))
+                   (and (another?)
+                        ;; a read passes over the \n that the last line's \r is owed
+                        (or (not (and (eq? (unbox stdin-pending-lf) v) (stdin-take-lf? port)))
+                            (begin (set-box! stdin-pending-lf #f) (another?)))))
                  (lambda () #f))))))))
 
 ;; --- System/console: java.io.Console ------------------------------------------
@@ -3500,8 +3468,13 @@
     (if r
         ;; once reader() has decoded ahead, the line is in its buffer
         (record-method-dispatch r "readLine" jolt-nil)
-        (call-with-stream system-in-stream
-          (lambda () (stdin-line-from-port system-in-stream (in-stream-port system-in-stream) #f))))))
+        (let ((line (call-with-stream system-in-stream
+                      (lambda ()
+                        (stdin-line-from-port system-in-stream (in-stream-port system-in-stream))))))
+          (cond ((not (and (string? line) (bare-cr-line? line))) line)
+                ;; stdin-line-ended has the end with an empty line that a \r ends
+                (else (when (fx=? (string-length line) 1) (set-box! stdin-pending-lf system-in-stream))
+                      ""))))))
 
 ;; Terminal echo, for readPassword. The JDK clears ECHO in c_lflag with
 ;; tcsetattr(TCSANOW) and puts the saved settings back afterwards; so does this.
@@ -4225,7 +4198,7 @@
 ;; (3909 ms vs 52 ms), and jolt was FASTER than babashka on the string form.
 ;;
 ;; Nothing about the buffering changes: the general arm drained the whole
-;; reader too, and host-reader-read-form refills the pushback reader with the
+;; reader too, and host-reader-read refills the pushback reader with the
 ;; unconsumed tail as a StringReader, so every subsequent read already took the
 ;; string cursor. Only the first drain was slow, and only because of how it
 ;; asked for the characters.
@@ -4313,12 +4286,7 @@
       ((char-reader? r) (char-reader-drain r))
       ((and (jhost? r) (pushback-reader-tag? (jhost-tag r))
             (char-reader? (vector-ref (jhost-state r) 0)))
-       (let* ((st (jhost-state r))
-              (pushed (pbr-pushed-string r))
-              (rest (char-reader-drain (vector-ref st 0))))
-         (vector-set! st 1 '())
-         (pbr-count-drained! st rest)
-         (string-append pushed rest)))
+       (pbr-rest! r (char-reader-drain (vector-ref (jhost-state r) 0))))
       ((and (jhost? r) (pushback-reader-tag? (jhost-tag r))
             (not (string-reader-jhost? (vector-ref (jhost-state r) 0)))
             (pbr-stock-lines? r))
