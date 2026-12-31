@@ -1343,7 +1343,7 @@
 (def-var! "clojure.core" "PrintWriter-on" jolt-print-writer-on)
 
 ;; ---- java.util.HashMap ------------------------------------------------------
-;; A mutable map keyed by jolt values (jolt-hash / Object.equals). State
+;; A mutable map keyed by jolt values (hm-hash / Object.equals). State
 ;; #(chez-hashtable key-order modcount) — a Properties adds its defaults and
 ;; writethrough after them. Slot 2 is HashMap's modCount: a new key, a removed
 ;; key and every clear (an empty map's too) bump it; a put over an existing key
@@ -1352,6 +1352,15 @@
 ;; Constructors: () | (capacity) | (capacity load-factor) [sizing args ignored] |
 ;; (Map m) [copy]. Enough of the Map surface for libraries that build a fast lookup
 ;; (malli's fast-registry: (doto (HashMap. 1024 0.25) (.putAll m)) then .get).
+;;
+;; [1 2], an (ArrayList. [1 2]) and a program's own List of the two are one key, as are a
+;; record and a map with its entries, so a collection is hashed by its hashCode, the one
+;; hash that all of those share, mixed as a string's is. A vector, map, set or record
+;; keeps it (natives-misc.ss). Among the other values equal ones have one hasheq.
+;; a hasheq as the table takes it: nonnegative, in 30 bits
+(define-syntax hm-spread-hasheq
+  (syntax-rules ()
+    ((_ e) (let ((h e)) (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF)))))
 (define (hm-hash k)
   ;; A keyword already holds its signed 32-bit hasheq. Keep the same
   ;; nonnegative hash as the general path (also used for iteration order).
@@ -1362,8 +1371,20 @@
         (if (and (fixnum? h) (fixnum? #x3FFFFFFF))
             (fxand (fxabs h) #x3FFFFFFF)
             (bitwise-and (abs h) #x3FFFFFFF)))
-      (let ((h (jolt-hash k)))
-        (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF))))
+      (if (or (string? k) (fixnum? k) (symbol-t? k) (flonum? k))
+          (hm-spread-hasheq (jolt-hash k))
+          (cond ((hm-kept-hashcode k) => hm-spread)
+                ((or (number? k) (not (hm-hashcode-key? k))) (hm-spread-hasheq (jolt-hash k)))
+                (else (hm-spread (jolt-java-hashcode k)))))))
+;; a hashCode, spread for a table that takes its low bits as HashMap.hash spreads it
+(define (hm-spread h)
+  (if (fixnum? #x3FFFFFFF)
+      (fxand (fxxor h (fxsrl (fxand h #xFFFFFFFF) 16)) #x3FFFFFFF)
+      (bitwise-and (bitwise-xor h (bitwise-arithmetic-shift-right h 16)) #x3FFFFFFF)))
+(define (hm-hashcode-key? k)
+  (or (jolt-coll? k) (jrec? k)
+      (if (jhost? k) (jutil-any-kind k)
+          (or (jreify? k) (jolt-sequential? k) (htable-sorted? k) (jolt-lazyseq? k)))))
 ;; The family's key equality. Chez calls a table's equivalence with the STORED
 ;; key first; the JDK's HashMap, LinkedHashMap, HashSet, WeakHashMap,
 ;; ConcurrentHashMap and Map.of/Set.of all test `k == key || key.equals(k)`,
@@ -1371,11 +1392,23 @@
 ;; symmetric equals; they differ for one that is not, such as a transient strong
 ;; probe that knows how to match a weakly held key that only matches its own kind
 ;; (replikativ/spindel#489). java.util.Hashtable asks the stored key
-;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss).
+;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss). Two keys of one
+;; bucket whose kept hashCodes differ are told apart by those, as the JDK does by the
+;; hash in its node, so a lookup rarely compares two collections that are not equal.
 (define (hm-key=? stored probe)
-  (or (eq? stored probe)
-      (and (not (and (keyword-t? probe) (keyword-t? stored)))
-           (objects-equals? probe stored))))
+  (cond ((eq? stored probe) #t)
+        ((keyword-t? probe) #f)
+        ((hm-kept-hashcode probe)
+         => (lambda (h)
+              (let ((s (hm-kept-hashcode stored)))
+                (and (or (not s) (= h s)) (objects-equals? probe stored)))))
+        (else (objects-equals? probe stored))))
+(define (hm-kept-hashcode k)
+  (cond ((pvec? k) (hash-slot-hashcode (pvec-hasheq k)))
+        ((pmap? k) (hash-slot-hashcode (pmap-hasheq k)))
+        ((jrec? k) (hash-slot-hashcode (jrec-hasheq k)))
+        ((pset? k) (hash-slot-hashcode (pset-hasheq k)))
+        (else #f)))
 (define (hm-tbl self) (vector-ref (jhost-state self) 0))
 ;; insertion order for iteration (seq/keySet/values/entrySet render
 ;; deterministically; the JVM's hash order is arbitrary, insertion order is the

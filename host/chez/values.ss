@@ -185,6 +185,22 @@
 (define-record-type (pvec %mk-pvec pvec?)
   (fields cnt shift root tail ent (mutable hasheq) (mutable meta)) (nongenerative chez-pvec-v4))
 
+;; The hasheq slot of a vector, map, set or record holds both of its hashes, as the
+;; reference caches _hasheq and _hash: 0, its hasheq, or once its hashCode has been asked
+;; for (natives-misc.ss jolt-java-hashcode) the pair (hasheq . hashCode), whose car is 0
+;; until the hasheq is known too. Few are asked for both, so a lookup that reads the slot
+;; itself tests for a fixnum and leaves the pair to the function behind it.
+(define (hash-slot-hasheq c) (if (pair? c) (car c) c))
+(define (hash-slot-hashcode c) (and (pair? c) (cdr c)))
+(define (hash-slot-pair hasheq hashcode)
+  (let ((p (cons hasheq hashcode)))
+    ;; its fields before the store that lets another thread see it
+    (when jolt-mt? (memory-order-release))
+    p))
+;; what to store in place of C, to add one of the two
+(define (hash-slot-with-hasheq c h) (if (pair? c) (hash-slot-pair h (cdr c)) h))
+(define (hash-slot-with-hashcode c h) (hash-slot-pair (hash-slot-hasheq c) h))
+
 ;; persistent map (collections.ss): `root` is a slot vector in array mode or an
 ;; hnode in hash mode, `cnt` the entry count, `hasheq` the cached hash, `meta`
 ;; the map's metadata (natives-meta.ss owns the slot, as for pvec). The two

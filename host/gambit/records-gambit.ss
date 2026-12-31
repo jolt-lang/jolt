@@ -1322,11 +1322,13 @@
        (let ((h (if (vector-ref ifc 3)
                     (jrec-hash x)
                     (jolt-identity-hasheq x))))
-         (jrec-hasheq-set! x h)
+         (jrec-hasheq-set!
+           x
+           (hash-slot-with-hasheq (jrec-hasheq x) h))
          h)))))
 
 (define (jrec-hasheq-fast x)
-  (let ((h (jrec-hasheq x)))
+  (let ((h (hash-slot-hasheq (jrec-hasheq x))))
     (if (eqv? h 0) (jrec-hasheq-slow x) h)))
 
 (define jrec-cl rec-coll-method)
@@ -5013,11 +5015,7 @@
            "")
        (keyword-t-name obj)))
     ((and (null? rest) (string=? method-name "hashCode"))
-     (jolt-s32
-       (+ (java-symbol-hash
-            (keyword-t-name obj)
-            (keyword-t-ns obj))
-          2654435769)))
+     (java-keyword-hash obj))
     ((and (pair? rest)
           (null? (cdr rest))
           (string=? method-name "equals"))
