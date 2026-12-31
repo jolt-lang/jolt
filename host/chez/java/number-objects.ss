@@ -86,6 +86,12 @@
       (cond ((atomic-number? x) (exact->inexact (atomic-number-value x)))
             ((number-proxy? x) (number-proxy-double x))
             (else (prev x))))))
+(register-num-arm! 'float-slow
+  (lambda (prev)
+    (lambda (x)
+      (cond ((atomic-number? x) (jolt-unchecked-float->flonum (atomic-number-value x)))
+            ((number-proxy? x) (number-proxy-call x "floatValue" jolt-unchecked-float->flonum))
+            (else (prev x))))))
 (register-num-arm! 'integral-value-slow
   (lambda (prev)
     (lambda (x bits)
@@ -127,7 +133,7 @@
   (lambda (tag)
     (register-host-methods! tag
       (list (cons "doubleValue" (lambda (self) (jolt-double (atomic-number-value self))))
-            (cons "floatValue" (lambda (self) (jolt-float (atomic-number-value self))))
+            (cons "floatValue" (lambda (self) (jolt-unchecked-float (atomic-number-value self))))
             (cons "shortValue" (lambda (self) (int-low-bits (atomic-number-value self) #xffff 16)))
             (cons "byteValue" (lambda (self) (int-low-bits (atomic-number-value self) #xff 8))))))
   '("atomic-long" "atomic-integer"))

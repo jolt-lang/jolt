@@ -2067,7 +2067,7 @@
     ("intValue" (num-integral n 32))
     ("longValue" (num-integral n 64))
     ("doubleValue" (or (num-flo n) (inexact (jolt-need-num n))))
-    ("floatValue" (make-jfloat (flsingle (or (num-flo n) (inexact (jolt-need-num n))))))
+    ("floatValue" (jolt-unchecked-float n))
     ;; Comparable.compareTo, shared with the Gambit host (records-interop.ss)
     ("compareTo" (jolt-num-compare-to n (car args)))
     ("numerator" (if (num-ratio? n) (numerator n) (dispatch-miss n "numerator" args)))

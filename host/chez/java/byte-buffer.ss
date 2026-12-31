@@ -710,7 +710,11 @@
 ;; (index x) | (index T[] src) | (index T[] src off len) |
 ;; (index Buffer src off len), and on a CharBuffer (String) / (String start end).
 (define (nb-elem-arg? b x)
-  (if (eq? (nb-kind b) 'char) (or (char? x) (number? x)) (number? x)))
+  (or (number? x)
+      (case (nb-kind b)
+        ((char) (char? x))
+        ((float double) (jfloat? x))
+        (else #f))))
 (define (nb-put-string! b s start end)
   (nb-check-writable b)
   (let ((n (fx- end start)))
