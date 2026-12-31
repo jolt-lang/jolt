@@ -2265,8 +2265,9 @@ winpath:
 winplatform:
 	@$(CHEZ) --script test/chez/win-platform-test.ss
 
-# Every name the runtime's Scheme refers to is defined by something it loads,
-# including in the branches only Windows or macOS takes, which no gate runs here.
+# Every name the runtime's Scheme refers to is defined by something it loads, and
+# every procedure it calls by name takes that many arguments, including in the
+# branches only Windows or macOS takes, which no gate runs here.
 unboundnames:
 	@$(CHEZ) --script test/chez/unbound-names-test.ss
 
