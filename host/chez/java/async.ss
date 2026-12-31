@@ -787,21 +787,20 @@
                          (else (ac-qremove! ch entry)
                                (jolt-interrupted-throw! ">!!"))))))))))))
 
-;; remove + return the head value, waking a parked rendezvous putter.
+;; The value one taker gets from the non-empty queue. Every take goes through
+;; here, whoever it is for: a promise channel keeps its one value for all of its
+;; takers, any other channel gives its head away and wakes the putter waiting on it.
 (define (ac-take-head! ch)
-  (let* ((entry (ac-qpop! ch)) (v (car entry)) (box (cdr entry)))
-    (when box (vector-set! box 0 #t))
-    (ac-notify! ch)
-    v))
-
-;; peek the front value without removing it (promise channels keep their value).
-(define (ac-peek ch)
-  (let ((q (async-chan-items ch)))
-    (ac-qfront! q)
-    (car (car (vector-ref q 0)))))
+  (if (eq? (async-chan-kind ch) 'promise)
+      (let ((q (async-chan-items ch)))
+        (ac-qfront! q)
+        (car (car (vector-ref q 0))))
+      (let* ((entry (ac-qpop! ch)) (v (car entry)) (box (cdr entry)))
+        (when box (vector-set! box 0 #t))
+        (ac-notify! ch)
+        v)))
 
 ;; <! / <!! — take, blocking. Drains buffered values, then nil once closed + empty.
-;; A promise channel PEEKS — its one value stays for every taker.
 ;; When the queue is empty, drains pending alt-putters before parking.
 (define (jolt-async-take ch)
   (if (async-chan? ch) (ac-take ch #f) (async-custom-take!! ch)))
@@ -810,12 +809,7 @@
 (define (ac-take ch intr?)
   (ac-locked ch
     (let loop ((reg #f))
-      (cond ((eq? (async-chan-kind ch) 'promise)
-             (cond ((not (ac-qempty? ch)) (ac-done reg (ac-peek ch)))
-                   ((async-chan-closed? ch) (ac-done reg jolt-nil))
-                   ((ac-take-wait ch intr? reg) => loop)
-                   (else (jolt-interrupted-throw! "<!!"))))
-            ((not (ac-qempty? ch)) (ac-done reg (ac-take-head! ch)))
+      (cond ((not (ac-qempty? ch)) (ac-done reg (ac-take-head! ch)))
             ;; drain an alt-putter if one is parked (no xform chans — those
             ;; complete immediately into the buffer via ac-buf-give!), before
             ;; the closed answer: a put pending at close! is still taken
@@ -856,8 +850,7 @@
 ;; ac-poll!/locked: mutex must already be held.
 (define ac-poll-empty (list 'empty))
 (define (ac-poll!/locked ch)
-  (cond ((and (eq? (async-chan-kind ch) 'promise) (not (ac-qempty? ch))) (ac-peek ch))
-        ((not (ac-qempty? ch)) (ac-take-head! ch))
+  (cond ((not (ac-qempty? ch)) (ac-take-head! ch))
         ;; a parked putter before the closed answer, as ac-take
         ((and (pair? (async-chan-alt-putters ch)) (not (async-chan-xrf ch)))
          (let* ((hp (car (async-chan-alt-putters ch)))
