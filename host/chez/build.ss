@@ -2919,14 +2919,21 @@
       (and (fx>? (string-length nm) 1) (char=? (string-ref nm 0) #\.)))
     (define (undotted nm)
       (if (dotted? nm) (substring nm 1 (string-length nm)) nm))
-    ;; (Class/forName "java.net.Socket"). A class name in any other string may be
-    ;; just text, so only this call counts.
-    (define (for-name? items)
-      (and (pair? items) (pair? (cdr items)) (string? (cadr items))
-           (symbol-t? (car items))
-           (equal? (symbol-t-name (car items)) "forName")
-           (member (symbol-t-ns (car items)) '("Class" "java.lang.Class"))
-           #t))
+    ;; The class ITEMS, a call's, load by name: (Class/forName "java.net.Socket"), or
+    ;; the same with a dot, (. Class forName "..") and (. Class (forName "..")). A class
+    ;; name in any other string may be just text, so only this call counts.
+    (define class-names '("Class" "java.lang.Class"))
+    (define (named? x names) (and (symbol-t? x) (member (symbol-t-name x) names) #t))
+    (define (leading-string xs) (and (pair? xs) (string? (car xs)) (car xs)))
+    (define (for-name items)
+      (cond ((not (pair? items)) #f)
+            ((named? (car items) '("forName"))
+             (and (member (symbol-t-ns (car items)) class-names) (leading-string (cdr items))))
+            ((and (named? (car items) '(".")) (pair? (cdr items)) (named? (cadr items) class-names)
+                  (pair? (cddr items)))
+             (let ((call (if (cseq? (caddr items)) (seq->list (caddr items)) (cddr items))))
+               (and (named? (car call) '("forName")) (leading-string (cdr call)))))
+            (else #f)))
     (bld-walk-code forms
       (lambda (x)
         (let ((ns (symbol-t-ns x)) (nm (symbol-t-name x)))
@@ -2940,7 +2947,7 @@
             ((dotted? nm) (add! ns) (add-members! #f (undotted nm)))
             ;; a static a library claims on a runtime class
             (else (add! ns) (add-members! ns nm)))))
-      (lambda (items) (when (for-name? items) (add! (cadr items)))))
+      (lambda (items) (cond ((for-name items) => add!))))
     (filter (lambda (c) (find-ns-file c)) cands)))
 
 ;; jolt.io-poller, which nothing requires but jolt.socket. A fiber reading a child
