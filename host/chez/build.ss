@@ -1364,15 +1364,16 @@
                (error 'jolt-build "JOLT_WP_MAX_ROUNDS must be a non-negative integer" s))))))
 
 ;; A procedure that answers a node of the program with the vars the program holds marked
-;; in it (jolt.passes.types.program mark-held): the ones ALL, its nodes, take, and the
-;; defs it reaches by a literal name, NAMED. A program that is OPEN can reach any def, and
-;; one that calls through vars then any record's factory too. A linked call of a factory
-;; makes the record in place.
+;; in it (jolt.passes.types.program held-vars, mark-held). ALL is its nodes, NAMED the keys
+;; of the vars it reaches by a literal name. A program that is OPEN runs code the build
+;; cannot see, which can also replace any record's factory where calls go through vars; a
+;; linked call of one makes the record in place.
 (define (bld-held-marker all named open?)
   (let* ((factories (if (and open? (not hc-direct-link?))
                         (seq->list (jolt-keys (jolt-wp-host-record-shapes #f)))
                         '()))
-         (held (fold-left jolt-conj1 (jolt-wp-held-vars (apply jolt-vector all)) (append named factories)))
+         (held (jolt-wp-held-vars (apply jolt-vector all) (apply jolt-vector (append named factories))
+                                  open?))
          (marked (make-eq-hashtable)))
     (if (jolt-truthy? (jolt-empty? held))
         (lambda (node) node)

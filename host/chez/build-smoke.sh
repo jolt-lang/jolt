@@ -1112,15 +1112,16 @@ fi
 # the first definition.
 echo "build smoke: with-redefs in a release build"
 redefs_app="$root/test/chez/redefs-app"
-redefs_want="$(cat "$redefs_app/expected.txt")"
-for mode in "" --no-direct-link; do
-  redefs_out="$(dirname "$out")/redefs-bin$mode"
-  if ! JOLT_PWD="$redefs_app" "$jolt" build -m app.core -o "$redefs_out" $mode >/dev/null 2>&1; then
-    echo "  FAIL: redefs-app build $mode exited non-zero"; exit 1
+for redefs in "core" "core --no-direct-link" "by-value"; do
+  set -- $redefs
+  redefs_out="$(dirname "$out")/redefs-bin-$1${2:-}"
+  if ! JOLT_PWD="$redefs_app" "$jolt" build -m "app.$1" -o "$redefs_out" ${2:-} >/dev/null 2>&1; then
+    echo "  FAIL: redefs-app build of $redefs exited non-zero"; exit 1
   fi
+  redefs_want="$(cat "$redefs_app/$1.txt")"
   redefs_got="$(cd "$redefs_app" && "$redefs_out" 2>&1)"
   if [ "$redefs_got" != "$redefs_want" ]; then
-    echo "  FAIL: a build $mode does not follow a redefinition"
+    echo "  FAIL: a build of $redefs does not follow a redefinition"
     echo "--- want ---"; echo "$redefs_want"; echo "--- got ----"; echo "$redefs_got"
     exit 1
   fi

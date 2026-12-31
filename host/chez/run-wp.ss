@@ -226,4 +226,64 @@
                        ":double")
             #t)
 
+;; --- the vars a program can replace (jolt.passes.types.program) -------------------
+;; Once with-redefs or alter-var-root gives f another root, its definition says nothing
+;; about a call of it.
+(define held-vars (var-deref "jolt.passes.types.program" "held-vars"))
+(define mark-held (var-deref "jolt.passes.types.program" "mark-held"))
+(for-each (lambda (n) (declare-var! "user" n)) (list "hf" "use-hf" "hg"))
+(define (held src open?)
+  (pr-str ((var-deref "clojure.core" "sort")
+           (held-vars (jolt-vector (anode src)) (jolt-vector "user/by-name") open?))))
+(for-each
+  (lambda (c) (gate-check (string-append "held in " (car c)) (held (car c) #f) (cadr c)))
+  '(;; the var it names
+    ("(with-redefs [hf inc] #'hg)" "(\"user/hf\")")
+    ("(with-redefs-fn {#'hf inc} (fn [] 1))" "(\"user/hf\")")
+    ("(alter-var-root #'hf (fn [f] #'hg))" "(\"user/hf\")")
+    ("(alter-var-root (def hf 1) inc)" "(\"user/hf\")")
+    ("(#'alter-var-root #'hf inc)" "(\"user/hf\")")
+    ("(.bindRoot #'hf #'hg)" "(\"user/hf\")")
+    ("(intern 'user 'hf #'hg)" "(\"user/hf\")")
+    ("(intern 'user 'hf)" "()")
+    ("(def hg (fn [] [#'hf (def hf 1)]))" "()")
+    ;; one it does not name is any of those taken as values, or reached by name
+    ("(let [v #'hf] (alter-var-root v inc))" "(\"user/by-name\" \"user/hf\")")
+    ("(let [v (def hf 1)] (.alterRoot v inc nil))" "(\"user/by-name\" \"user/hf\")")
+    ("(with-redefs-fn (zipmap [#'hf] [inc]) (fn [] 1))" "(\"user/by-name\" \"user/hf\")")
+    ("(apply alter-var-root #'hf [inc])" "(\"user/by-name\" \"user/hf\")")
+    ("(intern *ns* 'hf #'hf)" "(\"user/by-name\" \"user/hf\")")
+    ("[(intern 'user (symbol \"hf\") 1) #'hf]" "(\"user/by-name\" \"user/hf\")")
+    ("[(clojure.lang.Var/intern (the-ns 'user) 'hf 1) #'hf]" "(\"user/by-name\" \"user/hf\")")
+    ("[(run! intern []) #'hf]" "(\"user/by-name\" \"user/hf\")")
+    ("[#'alter-var-root #'hf]" "(\"user/by-name\" \"user/hf\")")))
+(for-each
+  (lambda (c) (gate-check (string-append "held by unseen code in " (car c)) (held (car c) #t) (cadr c)))
+  '(("[#'hf]" "(\"user/by-name\" \"user/hf\")")
+    ("(def hg (fn [] (def hf 1)))" "(\"user/by-name\" \"user/hf\")")
+    ;; reading a var takes nothing, nor does a def whose value goes nowhere
+    ("[(deref #'hf) (var-get #'hf) (meta #'hf) (alter-meta! #'hf assoc :a 1)]" "(\"user/by-name\")")
+    ("(alter-meta! (def hf 1) assoc :a 1)" "(\"user/by-name\")")
+    ("(do (def hf 1) (when (rand) (def hg 2)))" "(\"user/by-name\")")
+    ("(let [x 1] (def hg (fn [] x)) (def hf (fn [] x)))" "(\"user/by-name\")")
+    ("(try (def hf 1) (catch Exception e (def hf 2)))" "(\"user/by-name\")")))
+(define (held-ret held def-src call-src)
+  (let ((use (string-append "(def use-hf (fn [] " call-src "))"))
+        (mark (lambda (src) (mark-held held (anode src)))))
+    (let ((u (mark use)))
+      (wp-infer! U (jolt-vector (mark def-src) u))
+      (def-body-ret u))))
+(define hf-held (jolt-hash-set "user/hf" "clojure.core/name" "clojure.core/inc"))
+(define none-held (jolt-hash-set))
+(for-each
+  (lambda (c)
+    (gate-check (string-append (car c) " answers what its definition does") (held-ret none-held (cadr c) (car c)) (caddr c))
+    (gate-check (string-append (car c) " answers anything once its var is held")
+                (held-ret hf-held (cadr c) (car c)) (keyword #f "any")))
+  (list (list "(hf 1)" "(def hf (fn [x] (str x)))" (keyword #f "str"))
+        (list "(hf \"s\")" "(def hf (fn [x] x))" (keyword #f "str"))
+        (list "(name :a)" "(def hf 1)" (keyword #f "str"))))
+(gate-check "a native op compiles in place, whoever holds its var"
+            (held-ret hf-held "(def hf 1)" "(inc 1)") (keyword #f "num"))
+
 (gate-summary "wp")

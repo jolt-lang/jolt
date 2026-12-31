@@ -599,8 +599,7 @@
 
 (defn- assoc-in-call? [node]
   (let [f (:fn node)]
-    (and (= :invoke (:op node)) (= :var (:op f))
-         (= "clojure.core" (:ns f)) (= "assoc-in" (:name f))
+    (and (= :invoke (:op node)) (= "assoc-in" (ir/core-callee f))
          (= 3 (count (:args node)))
          (not (or (:proto node) (:devirt-type node) (:prim-op node))))))
 

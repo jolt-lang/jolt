@@ -88,7 +88,7 @@
 (define (node src) (analyze (make-analyze-ctx "user") (jolt-ce-read src)))
 (define mark-held (var-deref "jolt.passes.types.program" "mark-held"))
 (define held-vars (var-deref "jolt.passes.types.program" "held-vars"))
-(define (held-by src) (held-vars (jolt-vector (node src))))
+(define (held-by src) (held-vars (jolt-vector (node src)) (jolt-vector) #f))
 (define redefs "(with-redefs [->RP (fn [x y z] [x y z])] (rp-mk 1))")
 (define rp-mk "(defn rp-mk [a] (->RP a 2 3))")
 (gate-check "a factory the program holds no var of makes the record in place"
@@ -101,7 +101,5 @@
 (gate-check "with-redefs reaches the calls of a factory the program holds"
             (jolt-final-str (evals (string-append "(pr-str (rp-mk 1) " redefs ")")))
             "#user.RP{:x 1, :y 2, :z 3} [1 2 3]")
-(gate-check "reading a var is not holding it"
-            (jolt-count (held-by "[(deref #'->RP) (var-get #'->RP) (meta #'->RP) (alter-meta! #'->RP assoc :a 1)]")) 0)
 
 (gate-summary "recfold")

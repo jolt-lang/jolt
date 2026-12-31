@@ -5,7 +5,7 @@
   walk here; the driver folds each walk's outputs in."
   (:require [jolt.ir :refer [reduce-ir-children map-ir-children]]
             [jolt.op-registry :as op-registry]
-            [jolt.host :refer [dl-mark]]
+            [jolt.host :refer [dl-mark form-sym? form-sym-name]]
             [jolt.passes.types.lattice :refer [join]]
             [jolt.passes.types.params :refer [bound-in]]))
 
@@ -15,27 +15,82 @@
   (str (get node :ns) "/" (get node :name)))
 
 ;; --- the vars a program holds ----------------------------------------------------
-;; A program that holds a var, #'f, can give it another value while it runs: with-redefs
-;; and alter-var-root do. A call of f is then a call of whatever the var holds, so nothing
-;; may be concluded from the definition of f, nor a copy of its body stand in for the call.
-;; mark-held marks each node naming such a var :held, for whatever would to ask.
+;; A program holds a var when it can give it another root as it runs, as with-redefs and
+;; alter-var-root do. A call of f is then a call of whatever its var holds, so nothing may
+;; be concluded from the definition of f, nor a copy of its body stand in for the call.
+;; mark-held marks each node naming such a var :held, for whatever would to ask. Not seen:
+;; a method of Var called by reflection.
 (def ^:private var-readers
   "Core fns that only read the var they are handed, or change its metadata."
   #{"deref" "var-get" "bound?" "thread-bound?" "meta" "alter-meta!" "reset-meta!"})
-(defn- reads-var? [node]
-  (let [f (get node :fn)]
-    (and (= :invoke (get node :op)) (= "clojure.core" (get f :ns))
-         (contains? var-readers (get f :name))
-         (= :the-var (get (first (get node :args)) :op)))))
+(def ^:private root-setters
+  "Core fns that give another root to the var they are handed or name, or to each key of
+  the map."
+  #{"alter-var-root" "with-redefs-fn" "intern"})
+(def ^:private root-methods "Var's methods that do." #{"bindRoot" "alterRoot" "unbindRoot"})
+
+(defn- core-name [n]
+  (when (and (contains? #{:var :the-var} (get n :op)) (= "clojure.core" (get n :ns))) (get n :name)))
+(defn- core-call
+  "The name of the core fn that N calls, or nil. (Var/intern ..) calls intern."
+  [n]
+  (let [f (get n :fn)]
+    (cond (not= :invoke (get n :op)) nil
+          (and (= :host-static (get f :op)) (= "intern" (get f :member))) "intern"
+          :else (core-name f))))
+
+(defn- interned
+  "What stands for the var of the name NM in the namespace NS, two nodes: one that names it
+  where both are quoted."
+  [ns nm]
+  (let [[ns-sym sym] (map (fn [n] (when (= :quote (get n :op)) (get n :form))) [ns nm])]
+    (if (and (form-sym? ns-sym) (form-sym? sym))
+      {:op :the-var :ns (form-sym-name ns-sym) :name (form-sym-name sym)}
+      nm)))
+(defn- rerooted
+  "The operands that stand for a var the call N gives another root, nil when it is no call
+  that does so."
+  [n]
+  (let [setter (core-call n) [arg nm & root] (get n :args)]
+    (cond (= "alter-var-root" setter) [arg]
+          (= "intern" setter) (if root [(interned arg nm)] [])
+          (= "with-redefs-fn" setter) (cond (= :map (get arg :op)) (map first (get arg :pairs))
+                                            (= "hash-map" (core-call arg)) (take-nth 2 (get arg :args))
+                                            :else [arg])
+          (and (= :host-call (get n :op)) (contains? root-methods (get n :method))) [(get n :target)])))
 
 (defn held-vars
-  "The keys of the vars NODES take as values, for more than to read them."
-  [nodes]
-  (letfn [(walk [acc n]
-            (cond (= :the-var (get n :op)) (conj acc (var-key n))
-                  (reads-var? n) (reduce walk acc (rest (get n :args)))
-                  :else (reduce-ir-children walk acc n)))]
-    (reduce walk #{} nodes)))
+  "The keys of the vars that NODES, top-level forms, hold: each one that a call giving it
+  another root names, (alter-var-root #'f ..). When they give one to a var they do not name,
+  or OPEN? code the build cannot see may, also each of NAMED, the keys of those reached by a
+  literal name, and each that NODES take as a value for more than to read it. What a def
+  answers is its var, taken unless it is what the form itself answers, which goes nowhere."
+  [nodes named open?]
+  (letfn [(names? [v] (or (= :the-var (get v :op)) (= :def (get v :op))))
+          (taken [acc n]
+            (let [op (get n :op) vars (rerooted n)]
+              (cond (= :def op) (update (untaken acc n) :taken conj (var-key n))
+                    (contains? root-setters (core-name n)) (assoc acc :any? true)
+                    (= :the-var op) (update acc :taken conj (var-key n))
+                    vars (reduce taken (reduce (fn [a v] (if (names? v)
+                                                           (update a :named conj (var-key v))
+                                                           (assoc a :any? true)))
+                                               acc vars)
+                                 (if (= :invoke op) (get n :args) (cons (get n :target) (get n :args))))
+                    (contains? var-readers (core-call n)) (let [[v & more] (get n :args)]
+                                                            (reduce taken (untaken acc v) more))
+                    :else (reduce-ir-children taken acc n))))
+          (untaken [acc n]
+            (case (get n :op)
+              :the-var acc
+              :def (reduce-ir-children taken acc n)
+              (:do :if :try) (reduce-ir-children untaken acc n)
+              :let (untaken (reduce (fn [a b] (taken a (nth b 1))) acc (get n :bindings)) (get n :body))
+              (taken acc n)))]
+    (let [found (reduce untaken {:named #{} :taken #{} :any? open?} nodes)]
+      (if (:any? found)
+        (into (into (:named found) (:taken found)) named)
+        (:named found)))))
 
 (defn mark-held
   "NODE with each :var and :def node in it that names one of the vars HELD, a set of keys,

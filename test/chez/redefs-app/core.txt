@@ -6,6 +6,22 @@ items [true 3]
 sum 4.0
 made [true 1.0]
 made-wide [true 8]
+-- core fns
+joined "012"
+counted {:a 3}
+updated {:a 2, :b 3, :c 1}
+nested {:a {:z 1, :b 1, :c 2}}
+tested [true false false 2]
+tail 2
+vec-of 2
+abc
+joined "abc"
+counted {:a 0, :edited true}
+updated {:a 1, :b 2, :edited true, :c 1}
+nested {:a {:z 1}, :edited true}
+tested ["abc" "abc" "abc" 2]
+tail 3
+vec-of 3
 -- nil
 field nil
 kinds [false true false 2]
@@ -41,3 +57,5 @@ area :flat
 of-hinted ClassCastException
 halves (8.0 4.0 2.0)
 named ClassCastException
+of-interned ClassCastException
+of-small ["x"]

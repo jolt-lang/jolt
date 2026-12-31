@@ -27,7 +27,7 @@
   (assoc (ir/invoke (ir/host-ref name) args) :runtime-call (str "jolt-" name)))
 
 (defn- core-head? [f nm]
-  (and (= :var (:op f)) (= "clojure.core" (:ns f)) (= nm (:name f))))
+  (= nm (ir/core-callee f)))
 
 (defn- named-local? [node names]
   (and (= :local (:op node)) (contains? names (:name node))))

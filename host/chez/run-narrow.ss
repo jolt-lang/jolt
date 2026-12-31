@@ -125,7 +125,7 @@
                 (and (or (gate-sub? e "fl*") (gate-sub? e "fl<")) (not (gate-sub? e "flonum?"))) #t)))
           '("times" "less" "held" "arm" "some-k"))
 (let ((held ((var-deref "jolt.passes.types.program" "held-vars")
-             (jolt-vector (anode "(with-redefs [mk nil number? nil] nil)"))))
+             (jolt-vector (anode "(with-redefs [mk nil number? nil] nil)")) (jolt-vector) #f))
       (mark-held (var-deref "jolt.passes.types.program" "mark-held")))
   (set! claims (map (lambda (c) (list (car c) (mark-held held (cadr c)))) claims)))
 (type-claims!)

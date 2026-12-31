@@ -167,12 +167,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`with-redefs` and `alter-var-root` reach every call in a built binary.** The code
-  around a call kept what it knew of the first definition: `(nil? (f x))` stayed false of
-  a fn replaced by one that answers nil, and a value read as a float was memory that held
+- **`with-redefs`, `alter-var-root` and `intern` reach every call in a built binary.** The
+  code around a call kept what it knew of the first definition: `(nil? (f x))` stayed false
+  of a fn replaced by one that answers nil, and a value read as a float was memory that held
   something else, which could crash the process. A small fn copied into its callers, a
-  record's `->Name`, a protocol method and core fns such as `slurp` were not replaced at
-  all. A fn whose var the program holds, `#'f`, is now called as it is under `jolt run`.
+  record's `->Name`, a protocol method and core fns such as `slurp`, `vec` and `string?`
+  were not replaced at all. The build now looks for the vars a program gives another value
+  and makes a plain call of each; the calls of all others are compiled as before.
 - `(defn ->Name ..)` after a `defrecord` or `deftype` of that name is what a built binary
   calls. It still called the type's own constructor.
 - **A stack trace names the line of the call that threw.** Where a call's arguments were
