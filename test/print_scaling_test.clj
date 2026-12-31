@@ -32,6 +32,15 @@
   (let [r (reduce (fn [r i] (assoc r (keyword (str "k" i)) i)) (->ExtRec) (range n))]
     (count (pr-str r))))
 
+;; What a PrintWriter-on was given goes to its flush-fn as one string, which a writer that
+;; appends each piece to a growing one copies again for every write.
+(defn- write-pieces [n]
+  (let [got (volatile! 0)
+        w ^java.io.PrintWriter (PrintWriter-on (fn [s] (vreset! got (count s))) nil)]
+    (dotimes [_ n] (.write w "0123456789"))
+    (.flush w)
+    @got))
+
 ;; --- timing ---------------------------------------------------------------------
 ;; The harness of read_scaling_test.clj (and test/complexity_test.clj before it):
 ;; one sample of each arm per round, the order swapped every round, so a busy
@@ -171,6 +180,12 @@
   (judge "record " #(render-rec n1) #(render-rec (* factor n1))
          (str "record rendering scaled worse than linearly in the entry count. "
               "jrec-field-pr is appending each entry to a growing accumulator (host/chez/records.ss)."))
+  (when-not (= (write-pieces 10) 100)
+    (println "FAIL print-scaling: a PrintWriter-on lost part of what was written")
+    (System/exit 1))
+  (judge "PrintWriter-on " #(write-pieces n1) #(write-pieces (* factor n1))
+         (str "writing to a PrintWriter-on scaled worse than linearly in the number of writes. "
+              "pwo-add! is appending each piece to a growing string (host/chez/java/host-static-classes.ss)."))
   (judge-pprint-loaded)
   (if (pos? @failures)
     (System/exit 1)

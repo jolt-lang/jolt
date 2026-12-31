@@ -1524,6 +1524,19 @@
   {:suite "interop / write(buf, off, len) outside the buffer" :label "an OutputStreamWriter refuses a negative String length with the plain IndexOutOfBounds, and the rest with the String one" :expected "[\"java.lang.IndexOutOfBoundsException\" \"java.lang.StringIndexOutOfBoundsException\" \"java.lang.StringIndexOutOfBoundsException\"]" :actual "(let [t (fn [f] (try (f) :wrote (catch IndexOutOfBoundsException e (.getName (class e))))) w (java.io.OutputStreamWriter. (java.io.ByteArrayOutputStream.))] [(t (fn [] (.write w \"abc\" 1 -1))) (t (fn [] (.write w \"abc\" 4 0))) (t (fn [] (.write w \"abc\" 2 5)))])" :portability :jvm}
   {:suite "interop / write(buf, off, len) outside the buffer" :label "System/out refuses a byte region outside the array" :expected ":raised" :actual "(try (.write System/out (.getBytes \"abc\") 2 5) :wrote (catch IndexOutOfBoundsException _ :raised))" :portability :jvm}
   {:suite "core / PrintWriter-on" :label "close flushes what was written last, once, and an empty flush calls nothing" :expected "[\"last\" :closed \"x\" \"y\"]" :actual "(let [log (atom []) f (fn [s] (swap! log conj s))] (let [w (PrintWriter-on f (fn [] (swap! log conj :closed)))] (.write w \"last\") (.close w) (.close w) (.flush w)) (let [w (PrintWriter-on f nil)] (.flush w) (.write w \"x\") (.flush w) (.flush w) (.write w \"y\") (.close w)) @log)" :portability :jvm}
+  {:suite "core / PrintWriter-on" :label "autoflush? flushes at the end of a line, and what flush-fn is given is all that was written since the last flush"
+   :expected "[[\"a\\n\" \"bc\"] [\"a\\nbc\"] 30000]"
+   :actual "(let [run (fn [& more]
+            (let [got (atom [])
+                  w ^java.io.PrintWriter (apply PrintWriter-on (fn [s] (swap! got conj s)) nil more)]
+              (.println w \"a\") (.print w \"b\") (.write w (char-array \"c\")) (.write w \"\") (.flush w) (.flush w)
+              (mapv (fn [s] (clojure.string/replace s \"\\r\\n\" \"\\n\")) @got)))
+      long-text (atom nil)
+      w ^java.io.PrintWriter (PrintWriter-on (fn [s] (reset! long-text s)) nil)]
+  (dotimes [i 10000] (.write w (str (mod i 10))) (.append w \\-) (.write w (int \\+)))
+  (.flush w)
+  [(run true) (run false) (count @long-text)])"
+   :portability :jvm}
   {:suite "io / surrogate units" :label "closing a writer puts out a high surrogate that never got its low one" :expected "[97 63]" :actual "(let [b (java.io.ByteArrayOutputStream.) w (java.io.OutputStreamWriter. b \"ISO-8859-1\")] (.write w \"a\") (.write w (int 0xD83D)) (.close w) (vec (.toByteArray b)))" :portability :jvm}
   {:suite "interop / Arrays" :label "equals on byte arrays" :expected "true" :actual "(java.util.Arrays/equals (byte-array [1 2 3]) (byte-array [1 2 3]))" :portability :jvm}
   {:suite "interop / Arrays" :label "equals on unequal byte arrays" :expected "false" :actual "(java.util.Arrays/equals (byte-array [1 2]) (byte-array [1 9]))" :portability :jvm}

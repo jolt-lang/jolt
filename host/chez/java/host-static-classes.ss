@@ -1307,22 +1307,29 @@
 ;; none. close flushes, then calls close-fn if given; a second close does nothing.
 ;; (binding [*out* (PrintWriter-on f nil)] …) routes print/pr through it because
 ;; they write via the jhost's "write" method.
-;; State is #(buffer flush-fn close-fn closed?).
+;; State is #(buffer flush-fn close-fn closed?), the buffer a box with the pieces written
+;; since the last flush, newest first.
 (define (pwo-buf self) (vector-ref (jhost-state self) 0))
 (define (pwo-flush-fn self) (vector-ref (jhost-state self) 1))
 (define (pwo-close-fn self) (vector-ref (jhost-state self) 2))
 (define (pwo-closed? self) (vector-ref (jhost-state self) 3))
+(define (pwo-text self) (strings-append (reverse (unbox (pwo-buf self)))))
 (define (pwo-add! self s)
-  (stream-call self #t (set-box! (pwo-buf self) (string-append (unbox (pwo-buf self)) s))))
+  (unless (fx=? (string-length s) 0)
+    (stream-call self #t (set-box! (pwo-buf self) (cons s (unbox (pwo-buf self)))))))
 (define (pwo-flush! self)
   (let ((b (pwo-buf self)) (ff (pwo-flush-fn self)))
-    (unless (or (pwo-closed? self) (string=? (unbox b) ""))
-      (unless (jolt-nil? ff) (jolt-invoke ff (unbox b)))
-      (set-box! b ""))
+    (unless (or (pwo-closed? self) (null? (unbox b)))
+      (unless (jolt-nil? ff) (jolt-invoke ff (pwo-text self)))
+      (set-box! b '()))
     jolt-nil))
-(define (jolt-print-writer-on flush-fn close-fn)
-  (make-print-writer
-    (list (make-jstream "print-writer-on" (vector (box "") flush-fn close-fn #f) (new-program-lock)))))
+(define jolt-print-writer-on
+  (case-lambda
+    ((flush-fn close-fn) (jolt-print-writer-on flush-fn close-fn #f))
+    ((flush-fn close-fn autoflush?)
+     (make-print-writer
+       (list (make-jstream "print-writer-on" (vector (box '()) flush-fn close-fn #f) (new-program-lock))
+             autoflush?)))))
 (register-host-methods! "print-writer-on"
   (list (cons "write" (lambda (self x . rest)
                         (pwo-add! self (sink-text self (writer-piece-range self x rest)))
@@ -1339,7 +1346,7 @@
                           (let ((cf (pwo-close-fn self)))
                             (unless (jolt-nil? cf) (jolt-invoke cf))))
                         jolt-nil))
-        (cons "toString" (lambda (self) (unbox (pwo-buf self))))))
+        (cons "toString" pwo-text)))
 (def-var! "clojure.core" "PrintWriter-on" jolt-print-writer-on)
 
 ;; ---- java.util.HashMap ------------------------------------------------------
