@@ -2475,7 +2475,7 @@
   {:suite "cached-pool" :expr "(do (require '[clojure.core.async :as a]) (let [ex (java.util.concurrent.Executors/newCachedThreadPool) out (a/chan 20)] (dotimes [i 20] (a/io-thread (let [p (promise)] (.execute ex (fn [] (deliver p i))) (a/>!! out (deref p 5000 :timeout))))) (= (set (repeatedly 20 (fn [] (a/<!! out)))) (set (range 20)))))" :expected "true"}
   ;; A ThreadPoolExecutor's core, max and keepAlive all reach the pool: it grows to
   ;; max on demand and retires the grown workers after keepAlive, keeping core.
-  {:suite "cached-pool" :expr "(let [ex (java.util.concurrent.ThreadPoolExecutor. 1 6 100 java.util.concurrent.TimeUnit/MILLISECONDS) latch (java.util.concurrent.CountDownLatch. 6) go (promise)] (dotimes [_ 6] (.execute ex (fn [] (.countDown latch) (deref go 20000 :timeout)))) (let [started (.await latch 20 java.util.concurrent.TimeUnit/SECONDS) grown (.getPoolSize ex)] (deliver go true) (Thread/sleep 1000) [started grown (.getPoolSize ex) (.getActiveCount ex)]))" :expected "[true 6 1 0]"}
+  {:suite "cached-pool" :expr "(let [ex (java.util.concurrent.ThreadPoolExecutor. 1 6 100 java.util.concurrent.TimeUnit/MILLISECONDS (java.util.concurrent.SynchronousQueue.)) latch (java.util.concurrent.CountDownLatch. 6) go (promise)] (dotimes [_ 6] (.execute ex (fn [] (.countDown latch) (deref go 20000 :timeout)))) (let [started (.await latch 20 java.util.concurrent.TimeUnit/SECONDS) grown (.getPoolSize ex)] (deliver go true) (Thread/sleep 1000) [started grown (.getPoolSize ex) (.getActiveCount ex)]))" :expected "[true 6 1 0]"}
   ;; A fixed pool is still fixed: none retired, max = core. Its core threads
   ;; start on demand, as the JVM's do, so getPoolSize is 0 until the first task
   ;; (the corpus has the JVM-certified row).

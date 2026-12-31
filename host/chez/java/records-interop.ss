@@ -1126,6 +1126,7 @@
 (define (class-nullary-method? cls nm)
   (or (and (member nm object-nullary-methods) #t)
       (method-sig-registered? cls nm #f 0)
+      (and (hashtable-ref chez-record-type-tbl cls #f) (record-class-method nm 0) #t)
       (tag-abstract-method? cls nm 0)))
 ;; The field of a deftype or defrecord that (.f x) or (.-f x) reads, as its
 ;; chez-type-fields-tbl entry, or #f. A no-arg method the class has wins over the
@@ -1924,6 +1925,9 @@
     ("addSuppressed" 1) ("fillInStackTrace" 0) ("printStackTrace" 0 1)))
 
 (define (throwable-method obj name args)
+  (let ((row (assoc name throwable-method-arities)))
+    (and (or (not row) (memv (length args) (cdr row))) (throwable-method/args obj name args))))
+(define (throwable-method/args obj name args)
   (cond
     ((or (string=? name "getMessage") (string=? name "getLocalizedMessage"))
      (list (jolt-throwable-message obj)))

@@ -1168,6 +1168,13 @@
       (jolt-str-join-comma (jolt-limited-list-strs entry-strs))
       "}")))
 
+(define-record-type jreify
+  (fields methods protos delegate (mutable cname) meta layout
+    env)
+  (nongenerative chez-jreify-v5))
+
+(register-code-value! jreify?)
+
 (define-syntax jrec-methods
   (syntax-rules () ((_ x) (vector-ref (jrdesc-ifc/i x) 12))))
 
@@ -3375,6 +3382,19 @@
         (cons (cons proto gen) table)
         (hashtable-ref declared-impls-by-gen desc '())))))
 
+(define (dropped-method desc name nargs)
+  (jolt-with-mutex
+    rec-tbl-mu
+    (let loop ((es (hashtable-ref
+                     declared-impls-by-gen
+                     desc
+                     '())))
+      (cond
+        ((null? es) #f)
+        ((let ((f (hashtable-ref (cdar es) name #f)))
+           (and (proc-accepts? f nargs) f)))
+        (else (loop (cdr es)))))))
+
 (define protocol-fn-gens (make-weak-eq-hashtable))
 
 (define (protocol-fn-gen f)
@@ -3681,9 +3701,14 @@
         '())))
 
 (define (tag-abstract-method? tag name argc)
-  (and (abstract-in-any? (tag-declared-ifaces tag) name argc)
-       (not (and (hashtable-ref chez-record-type-tbl tag #f)
-                 (abstract-in-any? record-ifaces name argc)))))
+  (let ((record? (hashtable-ref chez-record-type-tbl tag #f)))
+    (and (not (and record? (record-class-method name argc)))
+         (abstract-in-any?
+           (if record?
+               (append record-ifaces (tag-declared-ifaces tag))
+               (tag-declared-ifaces tag))
+           name
+           argc))))
 
 (define (abstract-method? obj name argc)
   (cond
@@ -4684,7 +4709,7 @@
     ((string=? method-name "getMethod")
      (or (hashtable-ref (jolt-multifn-methods obj) (car rest) #f)
          jolt-nil))
-    ((string=? method-name "getMethodTable")
+    ((and (null? rest) (string=? method-name "getMethodTable"))
      (let* ((tbl (jolt-multifn-methods obj))
             (kv (jolt-with-mutex
                   mm-tbl-mu
@@ -4698,45 +4723,142 @@
              (loop
                (fx+ i 1)
                (jolt-assoc1 m (vector-ref ks i) (vector-ref vs i)))))))
-    ((string=? method-name "toString")
+    ((and (null? rest) (string=? method-name "toString"))
      (jolt-str-render-one obj))
     (else (dispatch-miss obj method-name rest))))
 
-(define (rd-record-map-method obj method-name rest)
+(define record-class-methods
+  (make-hashtable string-hash string=?))
+
+(for-each
+  (lambda (e)
+    (hashtable-set!
+      record-class-methods
+      (car e)
+      (cons
+        (cdr e)
+        (hashtable-ref record-class-methods (car e) '()))))
+  (let ((value-at (lambda (r k) (jolt-get r k jolt-nil)))
+        (count (lambda (r) (jolt-count r)))
+        (refuse (lambda (r . _)
+                  (throw-jvm 'UnsupportedOperationException jolt-nil))))
+    (list (cons* "valAt" 1 value-at)
+     (cons* "valAt" 2 (lambda (r k d) (jolt-get r k d)))
+     (cons* "assoc" 2 (lambda (r k v) (jolt-assoc1 r k v)))
+     (cons* "without" 1 (lambda (r k) (jolt-dissoc r k)))
+     (cons*
+       "containsKey"
+       1
+       (lambda (r k) (jolt-truthy? (jolt-contains? r k))))
+     (cons*
+       "entryAt"
+       1
+       (lambda (r k)
+         (if (jolt-truthy? (jolt-contains? r k))
+             (make-map-entry k (value-at r k))
+             jolt-nil)))
+     (cons* "cons" 1 (lambda (r x) (jolt-conj1 r x)))
+     (cons* "equiv" 1 (lambda (r x) (jolt= r x)))
+     (cons* "count" 0 count)
+     (cons* "seq" 0 (lambda (r) (jolt-seq r)))
+     (cons*
+       "empty"
+       0
+       (lambda (r)
+         (throw-jvm
+           'UnsupportedOperationException
+           (string-append
+             "Can't create empty: "
+             (jolt-class-label r)))))
+     (cons* "iterator" 0 (lambda (r) (rd-collection-iterator r)))
+     (cons* "hasheq" 0 (lambda (r) (jolt-hasheq r)))
+     (cons* "meta" 0 (lambda (r) (jolt-meta r)))
+     (cons* "withMeta" 1 (lambda (r m) (jolt-with-meta r m)))
+     (cons* "size" 0 count)
+     (cons* "isEmpty" 0 (lambda (r) (eqv? 0 (jolt-count r))))
+     (cons* "get" 1 value-at)
+     (cons*
+       "containsValue"
+       1
+       (lambda (r v)
+         (and (jolt-truthy? v)
+              (exists
+                (lambda (x) (jolt= v x))
+                (seq->list (jolt-vals r))))))
+     (cons*
+       "keySet"
+       0
+       (lambda (r)
+         (apply jolt-hash-set (seq->list (jolt-keys r)))))
+     (cons* "values" 0 (lambda (r) (jolt-vals r)))
+     (cons*
+       "entrySet"
+       0
+       (lambda (r) (apply jolt-hash-set (seq->list (jolt-seq r)))))
+     (cons* "getLookupThunk" 1 (lambda (r k) jolt-nil))
+     (cons* "put" 2 refuse) (cons* "remove" 1 refuse)
+     (cons* "putAll" 1 refuse) (cons* "clear" 0 refuse))))
+
+(define (record-class-method name argc)
   (cond
-    ((string=? method-name "valAt")
-     (if (null? (cdr rest))
-         (jolt-get obj (car rest) jolt-nil)
-         (jolt-get obj (car rest) (cadr rest))))
-    ((string=? method-name "assoc")
-     (jolt-assoc1 obj (car rest) (cadr rest)))
-    ((string=? method-name "without")
-     (jolt-dissoc obj (car rest)))
-    ((string=? method-name "containsKey")
-     (if (jolt-truthy? (jolt-contains? obj (car rest))) #t #f))
-    ((string=? method-name "cons") (jolt-conj1 obj (car rest)))
-    ((string=? method-name "count") (jolt-count obj))
-    ((string=? method-name "seq") (jolt-seq obj))
-    ((string=? method-name "equiv")
-     (if (jolt= obj (car rest)) #t #f))
-    ((string=? method-name "entryAt")
-     (if (jolt-truthy? (jolt-contains? obj (car rest)))
-         (make-map-entry
-           (car rest)
-           (jolt-get obj (car rest) jolt-nil))
-         jolt-nil))
-    (else jolt-nil)))
+    ((assv argc (hashtable-ref record-class-methods name '())) =>
+     cdr)
+    (else #f)))
+
+(define (jrec-dot-method x name nargs)
+  (or (jrec-method-arity x name nargs)
+      (and (jrec-record? x)
+           (record-class-method name (fx- nargs 1)))))
+
+(define (rd-jrec-method obj name rest)
+  (let ((nargs (fx+ 1 (length rest))))
+    (cond
+      ((jrec-dot-method obj name nargs) =>
+       (lambda (f) (invoke-declared-method f obj name rest)))
+      ((and (null? rest) (jrec-bare-field obj name)) =>
+       (lambda (k) (jrec-lookup obj k jolt-nil)))
+      ((and (null? rest) (string=? name "toString"))
+       (jolt-str-one obj))
+      ((and (null? rest) (string=? name "hashCode"))
+       (jolt-java-hashcode obj))
+      ((and (fx=? nargs 2) (string=? name "equals"))
+       (if (jrec-record? obj)
+           (jolt-dot-equals obj (car rest))
+           (eq? obj (car rest))))
+      ((dropped-method (jrec-desc obj) name nargs) =>
+       (lambda (f) (apply jolt-invoke f obj rest)))
+      (else (dispatch-miss obj name rest)))))
+
+(define (proxy-class-method? obj name argc)
+  (or (jreify-delegate obj)
+      (let ((name (class-munge-name name)))
+        (exists
+          (lambda (key)
+            (let ((counts (key-method-counts key name)))
+              (or (not counts)
+                  (memv argc (car counts))
+                  (memv argc (cdr counts)))))
+          (jreify-protos obj)))))
 
 (define (rd-reify-method obj method-name rest rest-args)
   (let ((f (reify-method-ref obj method-name))
-        (d (jreify-delegate obj)))
+        (d (jreify-delegate obj))
+        (proxy? (jreify-proxy? obj)))
     (cond
       ((and f
-            iface-default-hook
-            (not (proc-accepts? f (fx+ 1 (length rest))))
-            (iface-default-hook obj method-name (length rest))) =>
-       (lambda (m) (apply m obj rest)))
-      (f (invoke-declared-method f obj method-name rest))
+            (or (proc-accepts? f (fx+ 1 (length rest)))
+                (and proxy?
+                     (proxy-class-method? obj method-name (length rest)))))
+       (invoke-declared-method f obj method-name rest))
+      ((and (not proxy?)
+            (null? rest)
+            (string=? method-name "meta"))
+       (jolt-meta obj))
+      ((and (not proxy?)
+            (pair? rest)
+            (null? (cdr rest))
+            (string=? method-name "withMeta"))
+       (jolt-with-meta obj (car rest)))
       ((and d (null? rest) (string=? method-name "toString"))
        (let* ((s (record-method-dispatch d method-name rest-args))
               (cn (jolt-class-label d))
@@ -4823,26 +4945,31 @@
 
 (define (rd-keyword-method obj method-name rest)
   (cond
-    ((string=? method-name "sym")
+    ((and (null? rest)
+          (or (string=? method-name "sym")
+              (string=? method-name "-sym")))
      (jolt-symbol (keyword-t-ns obj) (keyword-t-name obj)))
-    ((string=? method-name "getName") (keyword-t-name obj))
-    ((string=? method-name "getNamespace")
+    ((and (null? rest) (string=? method-name "getName"))
+     (keyword-t-name obj))
+    ((and (null? rest) (string=? method-name "getNamespace"))
      (or (keyword-t-ns obj) jolt-nil))
-    ((string=? method-name "toString")
+    ((and (null? rest) (string=? method-name "toString"))
      (string-append
        ":"
        (if (keyword-t-ns obj)
            (string-append (keyword-t-ns obj) "/")
            "")
        (keyword-t-name obj)))
-    ((string=? method-name "hashCode")
+    ((and (null? rest) (string=? method-name "hashCode"))
      (jolt-s32
        (+ (java-symbol-hash
             (keyword-t-name obj)
             (keyword-t-ns obj))
           2654435769)))
-    ((string=? method-name "equals")
-     (and (pair? rest) (eq? obj (car rest))))
+    ((and (pair? rest)
+          (null? (cdr rest))
+          (string=? method-name "equals"))
+     (eq? obj (car rest)))
     ((and (string=? method-name "compareTo")
           (pair? rest)
           (null? (cdr rest)))
@@ -4871,18 +4998,21 @@
 
 (define (rd-symbol-method obj method-name rest)
   (cond
-    ((string=? method-name "getName") (symbol-t-name obj))
-    ((string=? method-name "getNamespace")
+    ((and (null? rest) (string=? method-name "getName"))
+     (symbol-t-name obj))
+    ((and (null? rest) (string=? method-name "getNamespace"))
      (or (symbol-t-ns obj) jolt-nil))
-    ((string=? method-name "toString")
+    ((and (null? rest) (string=? method-name "toString"))
      (string-append
        (if (symbol-t-ns obj)
            (string-append (symbol-t-ns obj) "/")
            "")
        (symbol-t-name obj)))
-    ((string=? method-name "equals")
-     (and (pair? rest) (jolt=2 obj (car rest))))
-    ((string=? method-name "hashCode")
+    ((and (pair? rest)
+          (null? (cdr rest))
+          (string=? method-name "equals"))
+     (jolt=2 obj (car rest)))
+    ((and (null? rest) (string=? method-name "hashCode"))
      (java-symbol-hash (symbol-t-name obj) (symbol-t-ns obj)))
     ((and (string=? method-name "compareTo")
           (pair? rest)
@@ -4902,10 +5032,11 @@
 
 (define (rd-namespace-method obj method-name rest)
   (cond
-    ((or (string=? method-name "name")
-         (string=? method-name "getName"))
+    ((and (null? rest)
+          (member method-name '("name" "-name" "getName")))
      (jolt-symbol #f (jns-name obj)))
-    ((string=? method-name "toString") (jns-name obj))
+    ((and (null? rest) (string=? method-name "toString"))
+     (jns-name obj))
     ((and (string=? method-name "findInternedVar")
           (pair? rest)
           (null? (cdr rest)))
@@ -4922,57 +5053,68 @@
 
 (define (rd-var-method obj method-name rest)
   (cond
-    ((or (string=? method-name "ns")
-         (string=? method-name "-ns"))
+    ((and (null? rest)
+          (or (string=? method-name "ns")
+              (string=? method-name "-ns")))
      (intern-ns! (var-cell-ns obj)))
-    ((or (string=? method-name "sym")
-         (string=? method-name "-sym"))
+    ((and (null? rest)
+          (or (string=? method-name "sym")
+              (string=? method-name "-sym")))
      (jolt-symbol #f (var-cell-name obj)))
-    ((string=? method-name "toSymbol")
+    ((and (null? rest) (string=? method-name "toSymbol"))
      (jolt-symbol (var-cell-ns obj) (var-cell-name obj)))
-    ((string=? method-name "toString")
+    ((and (null? rest) (string=? method-name "toString"))
      (string-append
        "#'"
        (var-cell-ns obj)
        "/"
        (var-cell-name obj)))
-    ((string=? method-name "getRawRoot") (var-cell-root obj))
+    ((and (null? rest) (string=? method-name "getRawRoot"))
+     (var-cell-root obj))
     ((string=? method-name "invoke")
      (apply jolt-invoke obj rest))
     ((and (string=? method-name "applyTo")
           (pair? rest)
           (null? (cdr rest)))
      (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
-    ((string=? method-name "isMacro") (var-cell-macro? obj))
-    ((string=? method-name "isBound") (jolt-var-bound-one? obj))
-    ((string=? method-name "hasRoot")
+    ((and (null? rest) (string=? method-name "isMacro"))
+     (var-cell-macro? obj))
+    ((and (null? rest) (string=? method-name "isBound"))
+     (jolt-var-bound-one? obj))
+    ((and (null? rest) (string=? method-name "hasRoot"))
      (not (jolt-var-unbound? (var-cell-root obj))))
-    ((string=? method-name "isDynamic") (var-cell-dynamic? obj))
-    ((string=? method-name "isPublic")
+    ((and (null? rest) (string=? method-name "isDynamic"))
+     (var-cell-dynamic? obj))
+    ((and (null? rest) (string=? method-name "isPublic"))
      (not (rd-var-meta-flag? obj "private")))
-    ((string=? method-name "getTag")
+    ((and (null? rest) (string=? method-name "getTag"))
      (rd-var-meta-get obj "tag"))
-    ((or (string=? method-name "deref")
-         (string=? method-name "get"))
+    ((and (null? rest)
+          (or (string=? method-name "deref")
+              (string=? method-name "get")))
      (var-cell-deref obj))
     ((and (string=? method-name "getThreadBinding")
           (null? rest))
      (jolt-var-thread-binding obj))
-    ((string=? method-name "setDynamic")
+    ((and (string=? method-name "setDynamic")
+          (or (null? rest) (null? (cdr rest))))
      (var-cell-dynamic?-set!
        obj
        (if (pair? rest) (jolt-truthy? (car rest)) #t))
      obj)
-    ((string=? method-name "setMacro")
+    ((and (null? rest) (string=? method-name "setMacro"))
      (jolt-alter-meta! obj jolt-assoc jolt-kw-var-macro #t)
      jolt-nil)
-    ((string=? method-name "bindRoot")
+    ((and (string=? method-name "bindRoot")
+          (pair? rest)
+          (null? (cdr rest)))
      (jolt-alter-var-root obj (lambda (_) (car rest)))
      (var-cell-macro-flag! obj #f)
      (when (rd-var-meta obj)
        (jolt-alter-meta! obj jolt-dissoc2 jolt-kw-var-macro))
      jolt-nil)
-    ((string=? method-name "alterRoot")
+    ((and (string=? method-name "alterRoot")
+          (fx=? (length rest) 2))
      (apply
        jolt-alter-var-root
        obj
@@ -4985,7 +5127,9 @@
          (var-cell-ns obj)
          (var-cell-name obj)))
      jolt-nil)
-    ((and (string=? method-name "set") (pair? rest))
+    ((and (string=? method-name "set")
+          (pair? rest)
+          (null? (cdr rest)))
      (jolt-set-var! obj (car rest)))
     ((and (string=? method-name "fn") (null? rest))
      (let ((v (var-cell-deref obj)))
@@ -5003,13 +5147,15 @@
 
 (define (rd-char-method obj method-name rest)
   (cond
-    ((string=? method-name "toString") (string obj))
-    ((string=? method-name "charValue") obj)
-    ((string=? method-name "hashCode") (char->integer obj))
-    ((string=? method-name "equals")
-     (and (pair? rest)
-          (char? (car rest))
-          (char=? obj (car rest))))
+    ((and (null? rest) (string=? method-name "toString"))
+     (string obj))
+    ((and (null? rest) (string=? method-name "charValue")) obj)
+    ((and (null? rest) (string=? method-name "hashCode"))
+     (char->integer obj))
+    ((and (pair? rest)
+          (null? (cdr rest))
+          (string=? method-name "equals"))
+     (and (char? (car rest)) (char=? obj (car rest))))
     ((and (string=? method-name "compareTo")
           (pair? rest)
           (null? (cdr rest)))
@@ -5024,10 +5170,14 @@
   (cond
     ((and (string=? method-name "booleanValue") (null? rest))
      obj)
-    ((string=? method-name "toString") (jolt-str-one obj))
-    ((string=? method-name "hashCode") (jolt-hash obj))
-    ((string=? method-name "equals")
-     (and (pair? rest) (eq? obj (car rest))))
+    ((and (null? rest) (string=? method-name "toString"))
+     (jolt-str-one obj))
+    ((and (null? rest) (string=? method-name "hashCode"))
+     (jolt-hash obj))
+    ((and (pair? rest)
+          (null? (cdr rest))
+          (string=? method-name "equals"))
+     (eq? obj (car rest)))
     ((and (string=? method-name "compareTo")
           (pair? rest)
           (null? (cdr rest)))
@@ -5091,9 +5241,16 @@
       (rd-instance-of? "java.util.List" x)))
 
 (define (jolt-dot-equals obj o)
-  (if (htable-sorted? obj)
-      (sc-cce-false (lambda () (rd-coll-equals? obj o)))
-      (rd-coll-equals? obj o)))
+  (cond
+    ((htable-sorted? obj)
+     (sc-cce-false (lambda () (rd-coll-equals? obj o))))
+    ((and (pvec? obj)
+          (or (jrec? o) (jreify? o))
+          (not (user-vector? o))
+          (rd-instance-of? "java.util.List" o))
+     (and (eqv? (jolt-java-hashcode o) (jolt-java-hashcode obj))
+          (rd-coll-equals? obj o)))
+    (else (rd-coll-equals? obj o))))
 
 (define (abstract-coll-equals? obj o)
   (if (let ((asked (if (rd-java-map? obj) o obj)))
@@ -5106,7 +5263,7 @@
 
 (define (abstract-list-equals? v o)
   (and (or (pvec? o) (rd-instance-of? "java.util.List" o))
-       (jolt-dot-equals v o)))
+       (rd-coll-equals? v o)))
 
 (define (rd-coll-equals? obj o)
   (cond
@@ -5190,27 +5347,13 @@
     (cond
       ((jolt-multifn? obj)
        (rd-multifn-method obj method-name rest))
-      ((and (jrec? obj)
-            (jrec-method-arity obj method-name (+ 1 (length rest)))) =>
-       (lambda (f)
-         (invoke-declared-method f obj method-name rest)))
-      ((and (jrec? obj)
-            (null? rest)
-            (jrec-bare-field obj method-name)) =>
-       (lambda (k) (jrec-lookup obj k jolt-nil)))
-      ((and (jrec-record? obj)
-            (member
-              method-name
-              '("valAt" "assoc" "without" "containsKey" "cons" "count"
-                 "seq" "equiv" "entryAt" "empty")))
-       (rd-record-map-method obj method-name rest))
+      ((jrec? obj) (rd-jrec-method obj method-name rest))
       ((jreify? obj) =>
        (lambda (_)
          (rd-reify-method obj method-name rest rest-args)))
       ((string? obj) (jolt-string-method method-name obj rest))
       ((jiterator? obj) (rd-iterator-method obj method-name rest))
-      ((and (string=? method-name "iterator")
-            (not (abstract-method? obj method-name (length rest))))
+      ((and (null? rest) (string=? method-name "iterator"))
        (rd-collection-iterator obj))
       ((keyword-t? obj) (rd-keyword-method obj method-name rest))
       ((symbol-t? obj) (rd-symbol-method obj method-name rest))
@@ -5261,23 +5404,17 @@
            (else (list->cseq items)))))
       ((rd-coll-mutator? obj method-name (length rest))
        (rd-coll-mutator-call obj method-name rest))
-      ((string=? method-name "toString") (jolt-str-one obj))
-      ((string=? method-name "hashCode")
+      ((and (null? rest) (string=? method-name "toString"))
+       (jolt-str-one obj))
+      ((and (null? rest) (string=? method-name "hashCode"))
        (if (or (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj))
            (jolt-java-hashcode obj)
            (jolt-hash obj)))
-      ((string=? method-name "equals")
-       (and (pair? rest) (jolt-dot-equals obj (car rest))))
+      ((and (pair? rest)
+            (null? (cdr rest))
+            (string=? method-name "equals"))
+       (jolt-dot-equals obj (car rest)))
       ((string=? method-name "__methodImplCache") jolt-nil)
-      ((jrec? obj)
-       (let ((boxed (and (not (abstract-method?
-                                obj
-                                method-name
-                                (length rest)))
-                         (dot-coll-method obj method-name rest))))
-         (if boxed
-             (car boxed)
-             (dispatch-miss obj method-name rest))))
       (else (dispatch-miss obj method-name rest)))))
 
 (define class-ext-fallback-hook #f)
@@ -5341,6 +5478,39 @@
                      (reify-method-ref obj nm)))))
     (and f (proc-accepts? f (fx+ nargs 1)) f)))
 
+(define meta-methods
+  (list
+    (list
+      "meta"
+      0
+      "clojure.lang.IMeta"
+      (lambda (o) (jolt-meta o)))
+    (list
+      "withMeta"
+      1
+      "clojure.lang.IObj"
+      (lambda (o m) (jolt-with-meta o m)))
+    (list
+      "alterMeta"
+      2
+      "clojure.lang.IReference"
+      (lambda (o f args)
+        (apply jolt-alter-meta! o f (rd-args->list args))))
+    (list
+      "resetMeta"
+      1
+      "clojure.lang.IReference"
+      (lambda (o m) (jolt-reset-meta! o m)))))
+
+(define (meta-method obj name argc)
+  (let ((row (assoc name meta-methods)))
+    (and row
+         (fx=? argc (cadr row))
+         (not (jrec? obj))
+         (not (jreify? obj))
+         (jolt-truthy? (instance-check (caddr row) obj))
+         (cadddr row))))
+
 (define (dispatch-miss obj method-name args)
   (let ((d (or (and enum-method-hook
                     (enum-method-hook obj method-name (length args)))
@@ -5364,6 +5534,8 @@
                    obj
                    method-name
                    (apply jolt-vector args)))))
+            ((meta-method obj method-name (length args)) =>
+             (lambda (m) (apply m obj args)))
             ((and (not (jolt-nil? obj))
                   (object-method-fallback method-name)) =>
              (lambda (m) (apply m obj args)))
@@ -5588,40 +5760,45 @@
 (define (dot-coll-core name . args)
   (apply jolt-invoke (var-deref "clojure.core" name) args))
 
+(define-syntax dot-is?
+  (syntax-rules ()
+    ((_ name n s c ...)
+     (and (string=? name s) (or (fx=? n c) ...)))))
+
 (define (dot-coll-method obj name args)
+  (dot-coll-method/n obj name args (length args)))
+
+(define (dot-coll-method/n obj name args n)
   (cond
-    ((string=? name "count") (list (jolt-count obj)))
-    ((and (string=? name "seq") (null? args))
-     (list (jolt-seq obj)))
-    ((string=? name "iterator")
+    ((dot-is? name n "count" 0) (list (jolt-count obj)))
+    ((dot-is? name n "seq" 0) (list (jolt-seq obj)))
+    ((dot-is? name n "iterator" 0)
      (list (rd-collection-iterator obj)))
-    ((string=? name "nth")
+    ((dot-is? name n "nth" 1 2)
      (dot-coll-has! obj name args '(vec))
      (list (apply jolt-nth obj args)))
-    ((string=? name "get")
+    ((dot-is? name n "get" 1)
      (let ((k (dot-coll-kind-fast obj)))
        (cond
          ((eq? k 'queue) (no-method-throw name obj (length args)))
          ((memq k dck-list) (list (jolt-nth obj (car args))))
          (else (list (apply jolt-get obj args))))))
-    ((string=? name "valAt")
+    ((dot-is? name n "valAt" 1 2)
      (dot-coll-has! obj name args dck-assoc)
      (list (apply jolt-get obj args)))
-    ((string=? name "containsKey")
+    ((dot-is? name n "containsKey" 1)
      (dot-coll-has! obj name args dck-assoc)
      (list (jolt-contains? obj (car args))))
-    ((and (string=? name "contains")
-          (or (dot-coll-kind-fast obj)
-              (rd-instance-of? "java.util.Collection" obj)))
+    ((dot-is? name n "contains" 1)
      (dot-coll-has! obj name args dck-coll)
      (list
        (cond
          ((pset? obj) (rd-set-has? obj (car args)))
          ((htable-sorted-set? obj) (jolt-contains? obj (car args)))
          (else (if (dot-coll-index-of obj (car args) #f) #t #f)))))
-    ((string=? name "size") (list (jolt-count obj)))
-    ((string=? name "isEmpty") (list (jolt-empty? obj)))
-    ((string=? name "forEach")
+    ((dot-is? name n "size" 0) (list (jolt-count obj)))
+    ((dot-is? name n "isEmpty" 0) (list (jolt-empty? obj)))
+    ((dot-is? name n "forEach" 1)
      (let ((f (car args)))
        (cond
          ((jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
@@ -5632,75 +5809,75 @@
          ((jolt-map? obj) (no-method-throw name obj 1))
          (else
           (jolt-reflect-cast-fail f "java.util.function.Consumer")))))
-    ((string=? name "hashCode") (list (jolt-java-hashcode obj)))
-    ((string=? name "cons") (list (jolt-conj obj (car args))))
-    ((or (string=? name "assoc") (string=? name "assocN"))
+    ((dot-is? name n "hashCode" 0)
+     (list (jolt-java-hashcode obj)))
+    ((dot-is? name n "cons" 1)
+     (list (jolt-conj obj (car args))))
+    ((or (dot-is? name n "assoc" 2) (dot-is? name n "assocN" 2))
      (dot-coll-has!
        obj
        name
        args
        (if (string=? name "assoc") dck-assoc '(vec)))
      (list (jolt-assoc obj (car args) (cadr args))))
-    ((and (string=? name "assocEx") (fx=? (length args) 2))
+    ((dot-is? name n "assocEx" 2)
      (dot-coll-has! obj name args '(map smap))
      (if (jolt-truthy? (jolt-contains? obj (car args)))
          (throw-jvm 'RuntimeException "Key already present")
          (list (jolt-assoc obj (car args) (cadr args)))))
-    ((string=? name "without")
+    ((dot-is? name n "without" 1)
      (dot-coll-has! obj name args '(map smap))
      (list (jolt-dissoc obj (car args))))
-    ((string=? name "disjoin")
+    ((dot-is? name n "disjoin" 1)
      (dot-coll-has! obj name args '(set sset))
      (list (jolt-disj obj (car args))))
-    ((string=? name "pop")
+    ((dot-is? name n "pop" 0)
      (dot-coll-has! obj name args dck-stack)
      (list (jolt-pop obj)))
-    ((string=? name "peek")
+    ((dot-is? name n "peek" 0)
      (dot-coll-has! obj name args dck-stack)
      (list (jolt-peek obj)))
-    ((string=? name "equiv")
+    ((dot-is? name n "equiv" 1)
      (list (if (jolt= obj (car args)) #t #f)))
-    ((string=? name "asTransient")
+    ((dot-is? name n "asTransient" 0)
+     (dot-coll-has! obj name args '(vec map set))
      (list (jolt-transient-new obj)))
-    ((string=? name "meta") (list (jolt-meta obj)))
-    ((string=? name "withMeta")
+    ((dot-is? name n "meta" 0) (list (jolt-meta obj)))
+    ((dot-is? name n "withMeta" 1)
      (list (jolt-with-meta obj (car args))))
-    ((and (jolt-map-entry? obj)
+    ((and (fx=? n 0)
+          (jolt-map-entry? obj)
           (or (string=? name "key") (string=? name "getKey")))
      (list (jolt-nth obj 0)))
-    ((and (jolt-map-entry? obj)
+    ((and (fx=? n 0)
+          (jolt-map-entry? obj)
           (or (string=? name "val") (string=? name "getValue")))
      (list (jolt-nth obj 1)))
-    ((and (jolt-map? obj) (string=? name "keySet"))
+    ((and (dot-is? name n "keySet" 0) (jolt-map? obj))
      (list (apply jolt-hash-set (seq->list (jolt-keys obj)))))
-    ((and (jolt-map? obj) (string=? name "values"))
+    ((and (dot-is? name n "values" 0) (jolt-map? obj))
      (list (apply jolt-vector (seq->list (jolt-vals obj)))))
-    ((and (jolt-map? obj)
-          (string=? name "entrySet")
-          (jrec-record? obj))
-     (list (apply jolt-hash-set (seq->list (jolt-seq obj)))))
-    ((and (jolt-map? obj) (string=? name "entrySet"))
+    ((and (dot-is? name n "entrySet" 0) (jolt-map? obj))
      (list (jolt-seq obj)))
-    ((and (string=? name "spliterator")
+    ((and (dot-is? name n "spliterator" 0)
           persistent-spliterator-hook)
      (list (persistent-spliterator-hook obj)))
-    ((string=? name "reduce")
-     (when (and (dot-coll-kind-fast obj)
-                (not (rd-instance-of?
-                       (if (pair? (cdr args))
-                           "clojure.lang.IReduceInit"
-                           "clojure.lang.IReduce")
-                       obj)))
-       (no-method-throw name obj (length args)))
+    ((dot-is? name n "reduce" 1 2)
+     (unless (rd-instance-of?
+               (if (pair? (cdr args))
+                   "clojure.lang.IReduceInit"
+                   "clojure.lang.IReduce")
+               obj)
+       (no-method-throw name obj n))
      (list
        (if (pair? (cdr args))
            (jolt-reduce (car args) (cadr args) obj)
            (jolt-reduce (car args) obj))))
-    ((string=? name "entryAt")
+    ((dot-is? name n "entryAt" 1)
      (dot-coll-has! obj name args dck-assoc)
      (list (dot-coll-core "find" obj (car args))))
-    ((or (string=? name "indexOf")
-         (string=? name "lastIndexOf"))
+    ((or (dot-is? name n "indexOf" 1)
+         (dot-is? name n "lastIndexOf" 1))
      (and (dot-coll-builtin! obj name args dck-list)
           (list
             (or (dot-coll-index-of
@@ -5708,7 +5885,7 @@
                   (car args)
                   (string=? name "lastIndexOf"))
                 -1))))
-    ((string=? name "subList")
+    ((dot-is? name n "subList" 2)
      (and (dot-coll-builtin! obj name args dck-list)
           (list
             (dot-coll-core
@@ -5716,49 +5893,47 @@
               (if (pvec? obj) obj (dot-coll-core "vec" obj))
               (car args)
               (cadr args)))))
-    ((string=? name "toArray")
+    ((dot-is? name n "toArray" 0 1)
      (and (dot-coll-builtin! obj name args dck-coll)
           (list
             (if (or (null? args) (not rd-to-array-into-hook))
                 (dot-coll-core "to-array" obj)
                 (rd-to-array-into-hook obj (car args))))))
     ((and (jolt-map? obj)
-          (rd-mutator-in? rd-map-mutators name (length args)))
+          (rd-mutator-in? rd-map-mutators name n))
      (throw-jvm 'UnsupportedOperationException jolt-nil))
     ((and rd-map-default-hook
           (jolt-map? obj)
-          (rd-mutator-in? rd-map-default-names name (length args)))
-     (list
-       (apply (rd-map-default-hook name (length args)) obj args)))
-    ((string=? name "empty")
+          (rd-mutator-in? rd-map-default-names name n))
+     (list (apply (rd-map-default-hook name n) obj args)))
+    ((dot-is? name n "empty" 0)
      (and (dot-coll-builtin! obj name args dck-all)
           (list (dot-coll-core "empty" obj))))
-    ((string=? name "hasheq") (list (jolt-hasheq obj)))
-    ((string=? name "kvreduce")
+    ((dot-is? name n "hasheq" 0) (list (jolt-hasheq obj)))
+    ((dot-is? name n "kvreduce" 2)
      (and (dot-coll-builtin! obj name args dck-assoc)
           (list (jolt-reduce-kv (car args) (cadr args) obj))))
-    ((string=? name "first")
+    ((dot-is? name n "first" 0)
      (and (dot-coll-builtin! obj name args dck-seq)
           (list (jolt-first obj))))
-    ((string=? name "next")
+    ((dot-is? name n "next" 0)
      (and (dot-coll-builtin! obj name args dck-seq)
           (list (jolt-next obj))))
-    ((string=? name "more")
+    ((dot-is? name n "more" 0)
      (and (dot-coll-builtin! obj name args dck-seq)
           (list (jolt-rest obj))))
-    ((string=? name "rseq")
+    ((dot-is? name n "rseq" 0)
      (and (dot-coll-builtin! obj name args '(vec sset smap))
           (list (jolt-rseq obj))))
-    ((and (string=? name "containsAll") (fx=? 1 (length args)))
+    ((dot-is? name n "containsAll" 1)
      (and (dot-coll-builtin! obj name args dck-coll)
           (list (dot-coll-contains-all? obj (car args)))))
-    ((and (string=? name "listIterator")
-          rd-list-iterator-hook
-          (fx<=? (length args) 1))
+    ((and (dot-is? name n "listIterator" 0 1)
+          rd-list-iterator-hook)
      (and (dot-coll-builtin! obj name args dck-list)
           (list
             (rd-list-iterator-hook obj (dot-coll-kind-fast obj) args))))
-    ((and (string=? name "compareTo") (fx=? 1 (length args)))
+    ((dot-is? name n "compareTo" 1)
      (and (dot-coll-builtin! obj name args '(vec))
           (list (rd-vector-compare-to obj (car args)))))
     (else #f)))
@@ -5981,7 +6156,8 @@
 (register-method-arm!
   arm-priority-getclass
   (lambda (obj method-name rest-args)
-    (if (string=? method-name "getClass")
+    (if (and (string=? method-name "getClass")
+             (method-rest-args-empty? rest-args))
         (jolt-class obj)
         'pass)))
 
@@ -6004,13 +6180,6 @@
              (record-method-dispatch v "toString" jolt-nil)
              (f v))))
       (else #f))))
-
-(define-record-type jreify
-  (fields methods protos delegate (mutable cname) meta layout
-    env)
-  (nongenerative chez-jreify-v5))
-
-(register-code-value! jreify?)
 
 (define reify-method-slot-memo-cap 32)
 

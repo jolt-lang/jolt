@@ -30,8 +30,7 @@
 ;; (jolt-java-hashcode — Java .hashCode() for a collection — lives in
 ;; natives-misc.ss beside the hash API, where hash-combine reads it;
 ;; dot-coll-method — the java.util.Map/Collection/List surface of a collection
-;; — in records-dispatch.ss, where record-method-dispatch reaches it for a
-;; deftype built on the clojure.lang interfaces.)
+;; — in records-dispatch.ss.)
 
 ;; Universal object-methods: on a
 ;; non-record map these win OVER a field lookup, like dispatch-member. getMessage
@@ -45,13 +44,14 @@
     ((and (jolt-ex-info-record? obj) (throwable-method obj name args)) => values)
     ;; getMessage/toString on a plain map: legacy exception-as-map interop, kept
     ;; because a non-record map reaches this table too.
+    ((pair? args)
+     (and (null? (cdr args)) (string=? name "equals") (list (jolt-dot-equals obj (car args)))))
     ((string=? name "getMessage") (list (jolt-str-piece obj)))
     ((string=? name "getCause")  (list jolt-nil))
     ((string=? name "getNextException") (list jolt-nil))
     ((string=? name "getStackTrace") (list (jolt-ref-array '() "java.lang.StackTraceElement")))
     ((string=? name "toString")  (list (jolt-str-one obj)))
     ((string=? name "hashCode")  (list (jolt-hash obj)))
-    ((string=? name "equals")    (list (jolt-dot-equals obj (car args))))
     (else #f)))
 
 ;; The record class's own two public fields on the JVM, boxed, or #f: __extmap
@@ -82,9 +82,9 @@
 (define (sorted-comparator-of sc)
   (let ((f (jolt-ref-get sc sorted-cmp-fn-kw)))
     (if (jolt-nil? f) rt-default-comparator f)))
-(define (sorted-iface-method? m)
-  (or (string=? m "comparator") (string=? m "entryKey")
-      (string=? m "seqFrom") (string=? m "seq")))
+(define (sorted-iface-method? m n)
+  (or (dot-is? m n "comparator" 0) (dot-is? m n "entryKey" 1)
+      (dot-is? m n "seqFrom" 2) (dot-is? m n "seq" 0 1)))
 (define (sorted-iface-dispatch obj method rest)
   (cond
     ((string=? method "comparator") (sorted-comparator-of obj))
@@ -111,6 +111,13 @@
 ;; convert with method-rest-args->list, which reads the argument vector's tail
 ;; straight into conses. test/chez/method-dispatch-alloc-test.ss pins it.
 (define absent-member (list 'absent-member))
+;; What map OBJ has under the member's name, or ABSENT. A sorted map whose comparator
+;; refuses the keyword has none.
+(define (map-member obj kw absent)
+  (if (htable-sorted? obj)
+      (let ((hit (sc-cce-false (lambda () (list (jolt-get obj kw absent))))))
+        (if hit (car hit) absent))
+      (jolt-get obj kw absent)))
 (define (dotform-receiver? obj)
   (or (jrec? obj) (jolt-multifn? obj) (procedure? obj) (jolt-transient? obj)
       (dot-coll? obj) (htable-sorted? obj) (jolt-map? obj) (jolt-ex-info-record? obj)))
@@ -158,20 +165,26 @@
               (cond ((jrec-member-field obj kw) => (lambda (k) (jrec-lookup obj k jolt-nil)))
                     ((jrec-class-field obj mname) => car)
                     (else 'pass)))
-             ((and (jolt-map? obj) (jolt-truthy? (jolt-contains? obj kw)))
-              (jolt-get obj kw jolt-nil))
+             ((jolt-map? obj) (map-member obj kw 'pass))
              ;; an exception class's public fields (records-interop.ss)
              ((throwable-detail-method obj method-name) => car)
              (else 'pass))))
-        ;; (. rec __extmap) with no args: no method by that name, then the field
-        ((and (null? rest) (jrec? obj) (jrec-class-field obj mname)) => car)
+        ;; A type of the program's: the method its class has under this name for this many
+        ;; arguments. Its fields and Object's methods are the end of the chain's.
+        ;; (. rec __extmap) has no method by that name, then the field.
+        ((jrec? obj)
+         (cond ((and (null? rest) (jrec-class-field obj mname)) => car)
+               ((jrec-dot-method obj mname (fx+ 1 (length rest)))
+                => (lambda (f) (invoke-declared-method f obj mname rest)))
+               (else 'pass)))
+        ;; a reify's methods are its own too; a proxy that is a map has a map's
+        ((and (jreify? obj) (not (jreify-proxy? obj))) 'pass)
         ;; (.invoke f a ...) and (.applyTo f args): IFn's own methods, for the
         ;; IFn receivers this arm admits (fns, multimethods, maps, sets,
         ;; vectors). A deftype that forwards through a ^clojure.lang.IFn field
         ;; calls it this way (yaml-parser's Rule); clojure.spec's instrument
         ;; uses applyTo. Ahead of the map-as-object read below, which answered
-        ;; (.applyTo {:a 1} '(:a)) with nil. A deftype's own invoke is answered
-        ;; further down.
+        ;; (.applyTo {:a 1} '(:a)) with nil.
         ((and (or (string=? mname "invoke")
                   (and (string=? mname "applyTo") (pair? rest) (null? (cdr rest))))
               (or (jolt-fn? obj) (jolt-multifn? obj) (jolt-map? obj) (jolt-set? obj)
@@ -215,29 +228,23 @@
         ;; a transient (ITransientCollection/Set/Map): .contains / .valAt / .count —
         ;; test.check's distinct-collection gen uses (.contains transient-set k).
         ((jolt-transient? obj)
+         (let ((n (length rest)))
          (cond
-           ((string=? mname "contains") (if (jolt-truthy? (t-contains? obj (car rest))) #t #f))
-           ((or (string=? mname "valAt") (string=? mname "get"))
+           ((dot-is? mname n "contains" 1) (if (jolt-truthy? (t-contains? obj (car rest))) #t #f))
+           ((or (dot-is? mname n "valAt" 1 2) (dot-is? mname n "get" 1))
             (t-get obj (car rest) (if (null? (cdr rest)) jolt-nil (cadr rest))))
-           ((string=? mname "count") (t-count obj))
+           ((dot-is? mname n "count" 0) (t-count obj))
            ;; ITransient{Collection,Vector,Map,Set} mutators — a deftype built on
            ;; the clojure.lang transient interfaces calls these on its native
            ;; transient backing (flatland.ordered's TransientOrderedMap/Set).
-           ((string=? mname "conj") (apply jolt-conj! obj rest))
-           ((or (string=? mname "assoc") (string=? mname "assocN"))
+           ((dot-is? mname n "conj" 1) (jolt-conj! obj (car rest)))
+           ((or (dot-is? mname n "assoc" 2) (dot-is? mname n "assocN" 2))
             (jolt-assoc! obj (car rest) (cadr rest)))
-           ((string=? mname "without") (jolt-dissoc! obj (car rest)))
-           ((string=? mname "disjoin") (jolt-disj! obj (car rest)))
-           ((string=? mname "pop") (jolt-pop! obj))
-           ((string=? mname "persistent") (jolt-persistent! obj))
-           (else 'pass)))
-        ;; a deftype/record's OWN declared method (matched by name AND arity) wins
-        ;; over the generic collection interop below — e.g. data.priority-map
-        ;; declares both seq[this] (Seqable) and seq[this ascending] (Sorted), and
-        ;; (.seq pm false) must reach the 2-arg one, not dot-coll's plain seq.
-        ((and (jrec? obj)
-              (jrec-method-arity obj mname (+ 1 (length rest))))
-         => (lambda (f) (invoke-declared-method f obj mname rest)))
+           ((dot-is? mname n "without" 1) (jolt-dissoc! obj (car rest)))
+           ((dot-is? mname n "disjoin" 1) (jolt-disj! obj (car rest)))
+           ((dot-is? mname n "pop" 0) (jolt-pop! obj))
+           ((dot-is? mname n "persistent" 0) (jolt-persistent! obj))
+           (else 'pass))))
         ;; collection interop first (entry count / seq / nth / get / containsKey).
         ((and (dot-coll? obj) (dot-coll-method obj mname rest))
          => (lambda (box) (car box)))
@@ -248,16 +255,16 @@
         ;; clojure.lang.Sorted (comparator / entryKey / seqFrom) on a sorted
         ;; map/set, before the map arm below reads the method name as a key.
         ;; data.priority-map's subseq/rsubseq reach for these.
-        ((and (htable-sorted? obj) (sorted-iface-method? mname))
+        ((and (htable-sorted? obj) (sorted-iface-method? mname (length rest)))
          (sorted-iface-dispatch obj mname rest))
         ;; non-record map: a universal object-method (getMessage/...) wins first,
         ;; then a stored procedure is a method (call with self), else the field.
-        ((and (jolt-map? obj) (not (jrec? obj)))
+        ((jolt-map? obj)
          (cond
            ((dot-object-method obj mname rest) => car)
            (else
             ;; a key the map has; any other name is a method a map does not have
-            (let ((v (jolt-get obj (keyword #f mname) absent-member)))
+            (let ((v (map-member obj (keyword #f mname) absent-member)))
               (cond ((eq? v absent-member) 'pass)
                     ((procedure? v) (apply jolt-invoke v obj rest))
                     ((null? rest) v)

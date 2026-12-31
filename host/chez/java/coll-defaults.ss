@@ -81,6 +81,12 @@
     (cd-some (lambda (x) (when (cd-truthy? (change! x)) (set! changed #t)) #f) c)
     changed))
 
+;; Iterable's defaults: forEach here, spliterator in jutil-coll-views.ss
+(define (cd-for-each self f)
+  (jutil-need-arg f)
+  (cd-some (lambda (x) (jolt-fi-call f "accept" x) #f) self)
+  jolt-nil)
+
 ;; ---- AbstractCollection -------------------------------------------------------------
 (define cd-collection-defaults
   (list
@@ -99,10 +105,7 @@
     (list "clear" 0 (lambda (self) (cd-iter-remove! self (lambda (x) #t)) jolt-nil))
     (list "toArray" 0 (lambda (self) (cd-to-array (cd-elems self) '())))
     (list "toArray" 1 (lambda (self a) (cd-to-array (cd-elems self) (list a))))
-    (list "forEach" 1 (lambda (self f)
-                        (jutil-need-arg f)
-                        (cd-some (lambda (x) (jolt-fi-call f "accept" x) #f) self)
-                        jolt-nil))))
+    (list "forEach" 1 cd-for-each)))
 
 ;; ---- AbstractList -------------------------------------------------------------------
 (define (cd-index-of self x)
@@ -125,13 +128,11 @@
       (let loop ((xs (cd-elems self)) (i 0) (hit -1))
         (if (null? xs) hit (loop (cdr xs) (fx+ i 1) (if (objects-equals? x (car xs)) i hit))))))
 (define (cd-get self i) (cd-call self "get" (->num i)))
-(define (cd-first self)
-  (when (fx=? 0 (cd-size self)) (throw-jvm 'NoSuchElementException jolt-nil))
-  (cd-get self 0))
-(define (cd-last self)
-  (let ((n (cd-size self)))
-    (when (fx=? 0 n) (throw-jvm 'NoSuchElementException jolt-nil))
-    (cd-get self (fx- n 1))))
+(define (cd-non-empty! self)
+  (when (if (cd-own? self) (cd-truthy? (cd-call self "isEmpty")) (fx=? 0 (cd-size self)))
+    (throw-jvm 'NoSuchElementException jolt-nil)))
+(define (cd-first self) (cd-non-empty! self) (cd-get self 0))
+(define (cd-last self) (cd-non-empty! self) (cd-get self (fx- (cd-size self) 1)))
 (define cd-list-defaults
   (list
     (list "indexOf" 1 (lambda (self x) (->num (cd-index-of self x))))
@@ -158,8 +159,8 @@
     (list "addFirst" 1 (lambda (self x) (cd-call self "add" (->num 0) x) jolt-nil))
     (list "addLast" 1 (lambda (self x) (cd-call self "add" (->num (cd-size self)) x) jolt-nil))
     (list "remove(int)" 1 (lambda (self i) (throw-jvm 'UnsupportedOperationException jolt-nil)))
-    (list "removeFirst" 0 (lambda (self) (cd-first self) (cd-remove-at self 0)))
-    (list "removeLast" 0 (lambda (self) (cd-last self) (cd-remove-at self (fx- (cd-size self) 1))))
+    (list "removeFirst" 0 (lambda (self) (cd-non-empty! self) (cd-remove-at self 0)))
+    (list "removeLast" 0 (lambda (self) (cd-non-empty! self) (cd-remove-at self (fx- (cd-size self) 1))))
     (list "addAll" 2 (lambda (self i c)
                        (let ((i (jnum->exact i)) (n (cd-size self)))
                          (unless (and (fx>=? i 0) (fx<=? i n))
@@ -492,6 +493,12 @@
 
 ;; interface or abstract class -> ((name argc proc) ...)
 (define cd-default-tbl (make-hashtable string-hash string=?))
+;; a Map that is Iterable too has Map.forEach beside it, which picks between them
+(hashtable-set! cd-default-tbl "java.lang.Iterable"
+  (list (list "forEach" 1 (lambda (self f)
+                            (if (rd-instance-of? "java.util.Map" self)
+                                ((cd-map-default "forEach" 1) self f)
+                                (cd-for-each self f))))))
 (hashtable-set! cd-default-tbl "java.util.Collection" cd-collection-defaults)
 (hashtable-set! cd-default-tbl "java.util.List" cd-list-defaults)
 (hashtable-set! cd-default-tbl "java.util.Map" cd-map-defaults)

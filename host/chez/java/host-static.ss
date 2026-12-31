@@ -1768,8 +1768,8 @@
       (record-method-dispatch obj name (apply jolt-vector argl))))
 (define record-method-resolver-arms #f) ; initialized by rt.ss after loading built-in arms
 ;; A deftype or defrecord receiver: (.m x) on one resolves, once the arms ahead
-;; of the dot-form arm have passed, to the method its type declares (dot-forms.ss
-;; dotform-method-arm, jrec-method-arity), so the site keeps that one too: #(desc proc arms epoch),
+;; of the dot-form arm have passed, to the method its class has (dot-forms.ss
+;; dotform-method-arm, jrec-dot-method), so the site keeps that one too: #(desc proc arms epoch),
 ;; hit on the same descriptor, the same arm list and the same type-interface
 ;; epoch (jrdesc-ifc-epoch, which an extension of the type or its protocols
 ;; bumps). It was the full by-name walk, with an argument vector, on every call
@@ -1804,7 +1804,7 @@
           (cond
             ((null? as)
              (let ((k (and (null? argl)
-                           (not (jrec-method-arity obj name 1))
+                           (not (jrec-dot-method obj name 1))
                            (jrec-bare-field obj name))))
                (if k
                    (let* ((i (jrec-field-index obj k))
@@ -1814,13 +1814,10 @@
                      (set-box! site new)
                      (f obj))
                    (record-method-dispatch-base obj name (apply jolt-vector argl)))))
-            ;; the walk reached the arm that answers a deftype's declared method
-            ;; (dot-forms.ss dotform-method-arm): keep that method. The names that
-            ;; arm answers otherwise (IFn's invoke/applyTo, a record's __extmap
-            ;; and __meta) are left to it.
+            ;; the walk reached the arm that answers a method of the type's class
+            ;; (dot-forms.ss dotform-method-arm): keep that method
             ((and (eq? (cdar as) dotform-method-arm)
-                  (not (member name '("invoke" "applyTo" "__extmap" "__meta")))
-                  (jrec-method-arity obj name (fx+ 1 (length argl))))
+                  (jrec-dot-method obj name (fx+ 1 (length argl))))
              => (lambda (f)
                   (if (procedure? f)
                       (let* ((call (if hash?

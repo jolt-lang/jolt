@@ -1159,3 +1159,19 @@
                                            (jolt-pr-readable (jrec-field-ref r i)))
                             acc))))))
     (string-append "{" (jolt-str-join-comma (jolt-limited-list-strs entry-strs)) "}")))
+
+;; reify: instance-local method table. obj is a jreify carrying a method ht +
+;; the protocol short-names it implements (for satisfies?/instance?).
+;; A reify may carry a DELEGATE: an object that answers any method the reify's own
+;; table does not. clojure.core/proxy over a concrete class builds one that way —
+;; see java/proxy.ss. A plain reify has no delegate and a method miss still throws.
+;; cname: the generated class's name (a reify form's), a #(ns) a proxy's is
+;; worked out from on first ask (java/proxy.ss), or #f. A reify is a code value,
+;; refused by images, so this layout is not image surface.
+;; A reify with metadata shares the layout and closures with the original.
+;; Keep the metadata on the copy, out of the locked weak table (natives-meta.ss).
+;; Defined ahead of the arms records-coll.ss registers: a registration calls the
+;; predicate, and an unbound name ends the heap build of a binary.
+(define-record-type jreify (fields methods protos delegate (mutable cname) meta layout env) (nongenerative chez-jreify-v5))
+;; (def r (reify ...)) is code the restoring build already has.
+(register-code-value! jreify?)

@@ -1188,6 +1188,15 @@
     (hashtable-set! declared-impls-by-gen desc
                     (cons (cons (cons proto gen) table)
                           (hashtable-ref declared-impls-by-gen desc '())))))
+;; The method NAME taking NARGS arguments, the receiver counted, that the class DESC
+;; describes declared of a protocol which was defined again since, or #f. The class still
+;; has it, for (.m x) to call.
+(define (dropped-method desc name nargs)
+  (jolt-with-mutex rec-tbl-mu
+    (let loop ((es (hashtable-ref declared-impls-by-gen desc '())))
+      (cond ((null? es) #f)
+            ((let ((f (hashtable-ref (cdar es) name #f))) (and (proc-accepts? f nargs) f)))
+            (else (loop (cdr es)))))))
 ;; protocol fn -> the generation of its protocol when defprotocol made it
 (define protocol-fn-gens (make-weak-eq-hashtable))
 (define (protocol-fn-gen f)
@@ -1425,7 +1434,7 @@
                      (protocol-abstract-method? k name argc)
                      (iface-abstract-method? k name argc)))
                keys)))
-;; What a defrecord's own class defines beside the interfaces it is written with.
+;; The interfaces a defrecord's class is of beside those it is written with.
 (define record-ifaces
   '("clojure.lang.IHashEq" "clojure.lang.IKeywordLookup" "clojure.lang.IObj"
     "clojure.lang.IPersistentMap" "java.util.Map"))
@@ -1437,9 +1446,10 @@
                 (vector->list (jolt-with-mutex rec-tbl-mu (hashtable-keys ti))))
         '())))
 (define (tag-abstract-method? tag name argc)
-  (and (abstract-in-any? (tag-declared-ifaces tag) name argc)
-       (not (and (hashtable-ref chez-record-type-tbl tag #f)
-                 (abstract-in-any? record-ifaces name argc)))))
+  (let ((record? (hashtable-ref chez-record-type-tbl tag #f)))
+    (and (not (and record? (record-class-method name argc)))
+         (abstract-in-any? (if record? (append record-ifaces (tag-declared-ifaces tag)) (tag-declared-ifaces tag))
+                           name argc))))
 ;; Has OBJ's type a method NAME of ARGC arguments that it declares and does not
 ;; define? Asked once no definition was found.
 (define (abstract-method? obj name argc)
