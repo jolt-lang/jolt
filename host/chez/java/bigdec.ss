@@ -431,14 +431,19 @@
       (flonum-op (if (jbigdec? a) (jbigdec->flonum a) a)
                  (if (jbigdec? b) (jbigdec->flonum b) b))
       (jbd-mc-round (bd-op (jbd-coerce a) (jbd-coerce b)))))
+;; The + of the ops. A context keeps few enough digits that two values far apart need not
+;; be written out at one scale.
+(define (jbd-add2 a b)
+  (cond ((and (jbd-far-apart? a b) (jbd-math-context)) => (lambda (mc) (jbd-add/mc a b mc)))
+        (else (jbd2+ a b))))
 ;; a - b is Numbers.minus, a + (negate b), and negating a BigDecimal b already
 ;; rounds under *math-context*: (with-precision 3 (- 2.675M 2.675M)) is -0.005M.
 ;; An exact b negates exactly first, so a ratio converts negated and a directed
 ;; rounding mode rounds -1/3, not 1/3: (with-precision 5 :rounding FLOOR
 ;; (- 1M 1/3)) is 0.66666M.
 (define (jbd-sub2 a b)
-  (cond ((jbigdec? b) (jbd-binop + jbd2+ a (jbd-mc-round (jbd-negate b))))
-        ((and (number? b) (exact? b)) (jbd-binop + jbd2+ a (- b)))
+  (cond ((jbigdec? b) (jbd-binop + jbd-add2 a (jbd-mc-round (jbd-negate b))))
+        ((and (number? b) (exact? b)) (jbd-binop + jbd-add2 a (- b)))
         (else (jbd-binop - jbd2- a b))))
 
 ;; --- variadic engine ops (Phase-2 emit targets + value-position folds) -------
@@ -449,7 +454,7 @@
 (define (jbd-add . xs)
   (cond ((null? xs) (make-jbigdec 0 0))
         ((null? (cdr xs)) (car xs))
-        (else (jbd-fold + jbd2+ (car xs) (cdr xs)))))
+        (else (jbd-fold + jbd-add2 (car xs) (cdr xs)))))
 (define (jbd-sub . xs)
   (cond ((null? xs) (throw-jvm (quote ArityException) "Wrong number of args (0) passed to: -"))
         ((null? (cdr xs)) (if (jbigdec? (car xs)) (jbd-mc-round (jbd-negate (car xs))) (- (car xs))))
@@ -516,7 +521,7 @@
     (lambda (prev)
       (lambda (a b)
         (if (or (jbigdec? a) (jbigdec? b)) (handler a b) (prev a b))))))
-(jbd-num-arm 'add-slow (lambda (a b) (jbd-binop + jbd2+ a b)))
+(jbd-num-arm 'add-slow (lambda (a b) (jbd-binop + jbd-add2 a b)))
 (jbd-num-arm 'sub-slow jbd-sub2)
 (jbd-num-arm 'mul-slow (lambda (a b) (jbd-binop * jbd2* a b)))
 (jbd-num-arm 'div-slow (lambda (a b) (jbd-binop / jbd2-div a b)))
@@ -549,6 +554,7 @@
           (if (or (jbd-zero? m) (eq? (jbd-neg? m) (jbd-neg? bb))) m (jbd-mc-round (jbd2+ m bb)))))))
 ;; the one-operand ops, each written into its arm: the sign tests are a compare
 (define jbd-one (make-jbigdec 1 0))
+(define jbd-minus-one (make-jbigdec -1 0))
 (define-syntax jbd-num-arm1
   (syntax-rules ()
     ((_ op (x) body) (register-num-arm! op (lambda (prev) (lambda (x) (if (jbigdec? x) body (prev x))))))))
@@ -556,8 +562,8 @@
 ;; and rounds under *math-context*
 (jbd-num-arm1 'negate-slow (x) (jbd-mc-round (jbd-negate x)))
 (jbd-num-arm1 'abs-slow (x) (jbd-mc-round (if (< (jbigdec-unscaled x) 0) (jbd-negate x) x)))
-(jbd-num-arm1 'inc-slow (x) (jbd-mc-round (jbd2+ x jbd-one)))
-(jbd-num-arm1 'dec-slow (x) (jbd-mc-round (jbd2- x jbd-one)))
+(jbd-num-arm1 'inc-slow (x) (jbd-mc-round (jbd-add2 x jbd-one)))
+(jbd-num-arm1 'dec-slow (x) (jbd-mc-round (jbd-add2 x jbd-minus-one)))
 (jbd-num-arm1 'zero?-slow (x) (eqv? (jbigdec-unscaled x) 0))
 (jbd-num-arm1 'pos?-slow (x) (> (jbigdec-unscaled x) 0))
 (jbd-num-arm1 'neg?-slow (x) (< (jbigdec-unscaled x) 0))
@@ -878,7 +884,15 @@
 
 ;; add(augend, mc): the exact sum rounded, except that a zero operand leaves the
 ;; other one (rounded) at a scale as near the larger operand scale as the
-;; precision allows, as BigDecimal.add does.
+;; precision allows, as BigDecimal.add does. Its preAlign is here too: where the digits of
+;; the value of the larger scale all end below the last one the context keeps, a 1 of its
+;; sign three places under that one rounds as they do.
+(define (jbd-pre-align big small p)
+  (let ((ulp (+ (- (jbigdec-scale big) (jbd-precision big)) p))
+        (top (+ (- (jbigdec-scale small) (jbd-precision small)) 1)))
+    (if (and (> top (+ (jbigdec-scale big) 2)) (> top (+ ulp 2)))
+        (make-jbigdec (jbd-signum small) (+ (max (jbigdec-scale big) ulp) 3))
+        small)))
 (define (jbd-add/mc a b mc)
   (let ((p (jbd-mc-precision mc)))
     (cond
@@ -893,7 +907,9 @@
                      ((> s pref) (jbd-strip-to r pref))
                      (else (let ((pd (- p (jbd-precision r))) (sd (- pref s)))
                              (jbd-pad-to r (if (>= pd sd) pref (+ s pd))))))))))
-      (else (jbd-round-mc (jbd2+ a b) mc)))))
+      ((jbd-near? (- (jbigdec-scale a) (jbigdec-scale b))) (jbd-round-mc (jbd2+ a b) mc))
+      (else (let-values (((big small) (if (< (jbigdec-scale a) (jbigdec-scale b)) (values a b) (values b a))))
+              (jbd-round-mc (jbd2+ big (jbd-pre-align big small p)) mc))))))
 
 ;; divide's shapes: exact (ArithmeticException on a non-terminating expansion),
 ;; rounded to a MathContext, rounded at THIS value's scale, and rounded at a
@@ -984,7 +1000,10 @@
       (else
        (let* ((p (jbd-mc-precision mc)) (mode (jbd-mc-mode mc))
               (st (jbd-strip-trailing-zeros bd))
-              (v (/ (jbigdec-unscaled st) (expt 10 (jbigdec-scale st))))
+              ;; a large scale is halved by itself: the root of u * 10^(-s) is that of
+              ;; u * 10^(2h-s), at a scale h larger
+              (h (if (jbd-near? (jbigdec-scale st)) 0 (quotient (jbigdec-scale st) 2)))
+              (v (/ (jbigdec-unscaled st) (expt 10 (- (jbigdec-scale st) (* 2 h)))))
               (exact-only (or (= p 0) (string=? mode "UNNECESSARY")))
               ;; the root's significant digits: the context's, or for an exact
               ;; root enough for any root of v (an N-digit square has a root of
@@ -998,16 +1017,16 @@
               (exact (= (* q q) x))
               (root
                (cond
-                 (exact (make-jbigdec q k))
+                 (exact (make-jbigdec q (+ k h)))
                  (exact-only (jolt-throw (jolt-host-throwable "java.lang.ArithmeticException"
                                            "Computed square root not exact.")))
                  ;; where the root lies against q + 1/2 is where 4x lies against
                  ;; (2q+1)^2, handed to the rounding rule as a fraction of 4
                  (else
-                  (let* ((c (- (* 4 x) (let ((h (+ (* 2 q) 1))) (* h h))))
+                  (let* ((c (- (* 4 x) (let ((o (+ (* 2 q) 1))) (* o o))))
                          (q2 (if (jbd-round-inc? q (cond ((< c 0) 1) ((= c 0) 2) (else 3)) 4 mode #f)
                                  (+ q 1) q))
-                         (r (make-jbigdec q2 k)))
+                         (r (make-jbigdec q2 (+ k h))))
                     (if (> (jbd-digits q2) tp) (jbd-round-prec r tp mode) r)))))
               (pref (quotient s 2)))
          (if (= (jbigdec-scale root) pref)
