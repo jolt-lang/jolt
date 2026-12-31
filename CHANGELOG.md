@@ -157,6 +157,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instruction"): Rosetta does not run one of the NOPs that MIR aligns loops with.
 - `JOLT_CC` may name a compiler with flags, such as `cc -DJN_NO_CPU_CLONES`, for a
   program with native regions too, which said it needed a C compiler.
+- `jolt.host/load-time-value` is evaluated once. In a loop that builds a string, and in a
+  function that takes a `^Record`, a built binary evaluated it twice; with
+  `JOLT_TRACE=0` a hot method evaluated its own again, which also changed the class of a
+  `reify` made in one.
 - **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
   `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
   nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`

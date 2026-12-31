@@ -346,7 +346,7 @@
    :ffi-layout [:layout]
    :ffi-fn [:csym :argtypes :rettype] :ffi-callable [:fn :argtypes :rettype]
    :regex [:source] :inst [:source] :uuid [:source] :bigdec [:source]
-   :the-ns [:name] :load-time-value [:expr] :inline-guard [:fn :ns :name :token]
+   :the-ns [:name] :load-time-value [:expr :site] :inline-guard [:fn :ns :name :token]
    :proto-guard [:fn :recv :ns :name :proto :method :desc :k]
    :native-region [:sym :src :kinds :result :mode :args :raise]})
 

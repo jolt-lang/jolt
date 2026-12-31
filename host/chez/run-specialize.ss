@@ -119,6 +119,23 @@
 (gate-check "a chain into a ^double param is specialized" (specialized-in? "user.SpW" "user/SpSc" "sp-scale") #t)
 (gate-check "a ^double param of an inlined impl is coerced" (evals "(sp-scale-hot)") "2.0")
 
+;; --- a load-time value is evaluated once ---------------------------------------
+;; the recompile has only the literal's source, so it would evaluate the expression
+;; again: a method that holds one is left as it is. A reify's class is one such value.
+(evals "(defprotocol SpLt (sp-lt [x]) (sp-made [x]))")
+(evals "(def sp-lt-made (atom 0))")
+(evals "(deftype SpLtLeaf [] SpLt (sp-lt [_] 1) (sp-made [_] nil))")
+(evals "(deftype SpLtBox [r] SpLt
+          (sp-lt [_] (let [c (jolt.host/load-time-value (do (swap! sp-lt-made inc) (atom 0)))]
+                       (sp-lt r)
+                       (swap! c inc)))
+          (sp-made [_] (sp-lt r) (reify Object (toString [_] \"made\"))))")
+(gate-check "a hot method keeps its load-time value, and its reify's class"
+            (evals "(let [b (SpLtBox. (SpLtLeaf.)) made (class (sp-made b))]
+                      (dotimes [_ 20000] (sp-lt b) (sp-made b))
+                      (pr-str [(sp-lt b) @sp-lt-made (identical? made (class (sp-made b)))]))")
+            "[20001 1 true]")
+
 ;; --- a name registered twice is not specialized -------------------------------
 ;; a literal inside a def takes the same registry name each time the def is
 ;; evaluated; the old literal, still installed by an earlier extend, must not be
