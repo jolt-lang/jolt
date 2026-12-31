@@ -2,5 +2,5 @@
 
 (defn sign [n]
   (cond (neg? n) :negative
-        (pos? n) :positive
-        :zero))
+        (zero? n) :zero
+        (pos? n)))
