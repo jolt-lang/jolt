@@ -489,9 +489,10 @@
 (define jbd-one (make-jbigdec 1 0))
 (define (jbd-num-arm1 op handler)
   (register-num-arm! op (lambda (prev) (lambda (x) (if (jbigdec? x) (handler x) (prev x))))))
-;; unary minus is Numbers.negate, so a BigDecimal keeps its scale and rounds
-;; under *math-context*
+;; unary minus is Numbers.negate and abs Numbers.abs: a BigDecimal keeps its scale,
+;; and rounds under *math-context*
 (jbd-num-arm1 'negate-slow (lambda (x) (jbd-mc-round (jbd-negate x))))
+(jbd-num-arm1 'abs-slow (lambda (x) (jbd-mc-round (if (jbd-neg? x) (jbd-negate x) x))))
 (jbd-num-arm1 'inc-slow (lambda (x) (jbd-mc-round (jbd2+ x jbd-one))))
 (jbd-num-arm1 'dec-slow (lambda (x) (jbd-mc-round (jbd2- x jbd-one))))
 (jbd-num-arm1 'zero?-slow (lambda (x) (jbd-zero? x)))

@@ -1380,8 +1380,10 @@
      (begin
        (define (slow x) (jolt-num-cast-throw x))
        (define (name x) (if (number? x) plain (jolt-num-redo1 name slow x)))))))
-;; unary minus is Numbers.negate, not 0 - x: a BigDecimal keeps its scale
+;; unary minus is Numbers.negate and abs is Numbers.abs, neither an addition or
+;; subtraction with 0: a BigDecimal keeps its scale
 (define-num-op1 (jolt-negate x) jolt-negate-slow (- x))
+(define-num-op1 (jolt-abs x) jolt-abs-slow (abs x))
 (define-num-op1 (jolt-inc x) jolt-inc-slow (+ x 1))
 (define-num-op1 (jolt-dec x) jolt-dec-slow (- x 1))
 ;; A fixnum answers first in the sign tests, as the /i forms (rt.ss jolt-zero?/i)
@@ -1549,6 +1551,7 @@
     ((add-slow)      (set! jolt-add-slow      (extend jolt-add-slow)))
     ((sub-slow)      (set! jolt-sub-slow      (extend jolt-sub-slow)))
     ((negate-slow)   (set! jolt-negate-slow   (extend jolt-negate-slow)))
+    ((abs-slow)      (set! jolt-abs-slow      (extend jolt-abs-slow)))
     ((mul-slow)      (set! jolt-mul-slow      (extend jolt-mul-slow)))
     ((div-slow)      (set! jolt-div-slow      (extend jolt-div-slow)))
     ((quot-slow)     (set! jolt-quot-slow     (extend jolt-quot-slow)))

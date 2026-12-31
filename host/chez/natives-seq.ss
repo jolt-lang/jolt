@@ -857,13 +857,15 @@
     (else (jolt-cast-throw coll "clojure.lang.Reversible"))))
 (def-var! "clojure.core" "rseq" jolt-rseq)
 
-;; clojure.core/unchecked-* — host-defined wrapping (Java long) arithmetic from
-;; seq.ss. def-var!'d here because def-var! isn't bound when seq.ss loads.
+;; clojure.core/abs and unchecked-* — the first one more op over every kind of
+;; number, the rest host-defined wrapping (Java long) arithmetic — are seq.ss's,
+;; def-var!'d here because def-var! isn't bound when seq.ss loads.
 ;; The -int variants are INT-width: they wrap at 32 bits, not 64. Aliasing them to
 ;; the long ops let a value climb past 2^31 and then blow up at the next (int x) —
 ;; instaparse's hash mixing (unchecked-multiply-int in a loop) is exactly that
 ;; shape. Each is a fixed-arity helper from seq.ss, which op_registry.clj lowers to.
 (let ((d! (lambda (n v) (def-var! "clojure.core" n v))))
+  (d! "abs" jolt-abs)
   (d! "unchecked-add" jolt-uncadd2)             (d! "unchecked-add-int" jolt-uncaddi2)
   (d! "unchecked-subtract" jolt-uncsub2)        (d! "unchecked-subtract-int" jolt-uncsubi2)
   (d! "unchecked-multiply" jolt-uncmul2)        (d! "unchecked-multiply-int" jolt-uncmuli2)
