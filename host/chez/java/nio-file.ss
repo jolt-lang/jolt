@@ -108,6 +108,18 @@
   (if (and (null? more) (uri-jhost? first))
       (nio-uri-path first)
       (npath-get-strings first more)))
+;; The URI the default filesystem goes by, "file:///"
+;; (UnixFileSystemProvider.checkUri).
+(define (nio-check-file-system-uri uri)
+  (define (check ok? msg) (unless ok? (throw-jvm 'IllegalArgumentException msg)))
+  (define (absent? field) (jolt-nil? (uri-field uri field)))
+  (let ((scheme (uri-field uri 'scheme)) (path (uri-field uri 'path)))
+    (check (and (string? scheme) (string-ci=? scheme "file")) "URI does not match this provider")
+    (check (absent? 'authority) "Authority component present")
+    (check (string? path) "Path component is undefined")
+    (check (string=? path "/") "Path component should be '/'")
+    (check (absent? 'query) "Query component present")
+    (check (absent? 'fragment) "Fragment component present")))
 ;; Path.of(URI): the provider installed for the URI's scheme answers it, as
 ;; FileSystemProvider.getPath(URI) does on the JDK; "file" is the host's own.
 (define (nio-uri-path uri)
@@ -254,8 +266,10 @@
   (make-nio-provider "file" nio-windows? (lambda (s) (path-native s))
                      (make-hashtable string-hash string=?) (make-hashtable string-hash string=?)
                      #f
-                     (lambda (uri . env) (zip-throw "java.nio.file.FileSystemAlreadyExistsException" jolt-nil))
-                     (lambda (uri) default-nio-filesystem)
+                     (lambda (uri . env)
+                       (nio-check-file-system-uri uri)
+                       (zip-throw "java.nio.file.FileSystemAlreadyExistsException" jolt-nil))
+                     (lambda (uri) (nio-check-file-system-uri uri) default-nio-filesystem)
                      (lambda (p) (nio-read-bv (nfp p) (nio-shown p)))))
 (define nio-fs-providers (make-hashtable string-hash string=?))      ; FileSystem tag -> provider
 (define nio-scheme-providers (make-hashtable string-ci-hash string-ci=?)) ; URI scheme -> provider
@@ -1242,36 +1256,33 @@
     (cond ((= i (string-length s)) (reverse (cons (substring s start i) acc)))
           ((char=? (string-ref s i) #\,) (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
           (else (loop (+ i 1) start acc)))))
-(define (nio-str-suffix? s suf)
-  (let ((n (string-length s)) (m (string-length suf)))
-    (and (>= n m) (string=? (substring s (- n m) n) suf))))
 ;; readAttributes(path, Class | "view:names", LinkOption...). Both forms take
 ;; one snapshot (nio-snapshot, below); NOFOLLOW_LINKS describes a symbolic link
 ;; as itself. The Class form IS the snapshot, so its getters answer what was
 ;; there at this call; the String form is a map of the names the spec asks for.
 (define (nio-read-attributes path what . opts)
-  (let ((w (if (jclass? what) (jclass-name what) (npath-string-of what)))
-        (fp (nfp path))
-        (follow? (not (nio-opts-nofollow? opts))))
-    (if (nio-str-suffix? w "Attributes")
-        (cond ((nio-str-suffix? w "PosixFileAttributes")
-               (nio-posix-view!)
-               (make-jhost "posix-attrs" (nio-snapshot fp follow? (nio-shown path) #t)))
-              ((nio-str-suffix? w "BasicFileAttributes")
-               (make-basic-attrs (nio-snapshot fp follow? (nio-shown path) #t)))
-              ((and (nio-str-suffix? w "DosFileAttributes") (nio-dos-view?))
-               (make-jhost "dos-attrs" (nio-dos-snapshot path follow? #t)))
-              ;; a view this host has not
-              (else (jolt-throw (jolt-host-throwable "java.lang.UnsupportedOperationException" jolt-nil))))
-        (cond
-          ((nio-special-view-read path w opts)
-           => (lambda (alist) (fold-left (lambda (m e) (jolt-assoc m (car e) (cdr e))) empty-pmap alist)))
-          (else
-        (let* ((snap #f)
-               (take! (lambda () (unless snap (set! snap (nio-snapshot fp follow? (nio-shown path) #f)))))
-               (names (nio-attr-spec-names w take!)))
-          (unless snap (set! snap (nio-snapshot fp follow? (nio-shown path) (and (member "creationTime" names) #t))))
-          (fold-left (lambda (m nm) (jolt-assoc m nm (nio-snap-ref snap nm))) empty-pmap names)))))))
+  (let ((fp (nfp path)) (follow? (not (nio-opts-nofollow? opts))))
+    (if (jclass? what)
+        (let ((class (jclass-name what)))
+          (cond ((string=? class "java.nio.file.attribute.BasicFileAttributes")
+                 (make-basic-attrs (nio-snapshot fp follow? (nio-shown path) #t)))
+                ((string=? class "java.nio.file.attribute.PosixFileAttributes")
+                 (nio-posix-view!)
+                 (make-jhost "posix-attrs" (nio-snapshot fp follow? (nio-shown path) #t)))
+                ((and (string=? class "java.nio.file.attribute.DosFileAttributes") (nio-dos-view?))
+                 (make-jhost "dos-attrs" (nio-dos-snapshot path follow? #t)))
+                ;; a view this host has not, or no attributes at all
+                (else (throw-jvm 'UnsupportedOperationException jolt-nil))))
+        (let ((spec (npath-string-of what)))
+          (cond
+            ((nio-special-view-read path spec opts)
+             => (lambda (alist) (fold-left (lambda (m e) (jolt-assoc m (car e) (cdr e))) empty-pmap alist)))
+            (else
+             (let* ((snap #f)
+                    (take! (lambda () (unless snap (set! snap (nio-snapshot fp follow? (nio-shown path) #f)))))
+                    (names (nio-attr-spec-names spec take!)))
+               (unless snap (set! snap (nio-snapshot fp follow? (nio-shown path) (and (member "creationTime" names) #t))))
+               (fold-left (lambda (m nm) (jolt-assoc m nm (nio-snap-ref snap nm))) empty-pmap names))))))))
 ;; getAttribute(path, "view:name", LinkOption...): Files.getAttribute refuses a
 ;; spec naming more than one attribute, then reads that one from a snapshot.
 (define (nio-get-attribute path attr . opts)
@@ -5590,19 +5601,24 @@
   (append
    (list
     (cons "getScheme" (lambda (self) "file"))
-    (cons "getFileSystem" (lambda (self uri) default-nio-filesystem))
+    (cons "getFileSystem" (lambda (self uri) ((nio-provider-get-file-system default-nio-provider) uri)))
     (cons "getPath" (lambda (self uri) (npath-get uri)))
     (cons "newFileSystem"
           (lambda (self first . rest)
             (if (nio-path? first)
                 (throw-jvm 'UnsupportedOperationException jolt-nil)
-                (jolt-throw (jolt-host-throwable "java.nio.file.FileSystemAlreadyExistsException" jolt-nil)))))
+                (apply (nio-provider-new-file-system default-nio-provider) first rest))))
+    (cons "newFileChannel" (lambda (self path . opts) (apply nio-host-file-channel path opts)))
+    (cons "readAttributesIfExists"
+          (lambda (self path what . opts)
+            (guard (e ((rd-instance-of? "java.nio.file.NoSuchFileException" (jolt-unwrap-throw e)) jolt-nil))
+              (apply nio-files-call "readAttributes" path what opts))))
     (cons "checkAccess" nio-host-check-access))
    (map (lambda (op) (cons op (nio-host-provider-files op)))
         '("newInputStream" "newOutputStream" "newByteChannel" "newDirectoryStream" "createDirectory"
           "createSymbolicLink" "createLink" "delete" "deleteIfExists" "readSymbolicLink" "copy"
           "move" "isSameFile" "isHidden" "getFileStore" "getFileAttributeView" "readAttributes"
-          "setAttribute"))))
+          "setAttribute" "exists"))))
 (hashtable-set! jhost-tag->fqn "host-file-system-provider" "java.nio.file.spi.FileSystemProvider")
 (define nio-host-provider (make-jhost "host-file-system-provider" #f))
 (register-host-methods! "nio-filesystem"
