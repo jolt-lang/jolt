@@ -2880,7 +2880,10 @@
 ;; reported — which is the JVM's dispatch through the thread's ThreadGroup. A
 ;; handler's own throw is ignored, as the JVM ignores it.
 (define default-uncaught-handler #f)
+;; A killed fiber (jolt.fibers/kill!) was asked to end: nothing went uncaught.
 (define (jolt-thread-uncaught! th e label)
+  (unless (jolt-kill? e) (jolt-tell-uncaught! th e label)))
+(define (jolt-tell-uncaught! th e label)
   (let* ((x (jolt-unwrap-throw e))
          (h (or (and th (jhost? th) (vector-ref (jhost-state th) 11))
                 default-uncaught-handler)))
@@ -4037,6 +4040,7 @@
       (when first
         (unless (executor-stopping? st) (set-box! (current-interrupt-box) #f))
         (first)
+        (jolt-fiber-check-killed!)
         (executor-task-done! st))
       (let loop ()
         ;; Out of STARTING and into whatever executor-take-job! decides,
@@ -4056,6 +4060,7 @@
           (cond (job
                  (unless (executor-stopping? st) (set-box! (current-interrupt-box) #f))
                  (job)
+                 (jolt-fiber-check-killed!)
                  (executor-task-done! st)
                  (loop))
                 (own? (loop))))))   ; another worker took it
@@ -5031,20 +5036,24 @@
               (vector 'new override-flag override jolt-nil #f (make-mutex) (jolt-make-cv)
                       (runnable->thunk thunk) thunk)))
 (define (future-task? x) (and (jhost? x) (string=? (jhost-tag x) "future-task")))
+;; in a hold from the claim to the wake, as j-future-complete! is
 (define (future-task-run! self)
   (let ((st (jhost-state self)))
-    (when (jolt-with-mutex (vector-ref st 5)
-            (and (eq? (vector-ref st 0) 'new)
-                 (begin (vector-set! st 0 'running) (task-runner-set! self) #t)))
-      (let ((r (guard (e (#t (vector-set! st 4 e) jolt-nil)) (jolt-invoke (vector-ref st 7)))))
-        (jolt-with-mutex (vector-ref st 5)
-          (task-runner-clear! self)
-          ;; a cancel that landed while it ran keeps it cancelled, as the JVM's
-          ;; does (this used to overwrite it with the result)
-          (unless (eq? (vector-ref st 0) 'cancelled)
-            (vector-set! st 3 (if (vector-ref st 1) (vector-ref st 2) r))
-            (vector-set! st 0 'done))
-          (jolt-cv-wake! (vector-ref st 6)))))
+    (jolt-held
+      (when (jolt-with-mutex (vector-ref st 5)
+              (and (eq? (vector-ref st 0) 'new)
+                   (begin (vector-set! st 0 'running) (task-runner-set! self) #t)))
+        (let ((r (jolt-call-program (lambda () (jolt-invoke (vector-ref st 7))))))
+          (jolt-with-mutex (vector-ref st 5)
+            (task-runner-clear! self)
+            ;; a cancel that landed while it ran keeps it cancelled, as the JVM's
+            ;; does (this used to overwrite it with the result)
+            (unless (eq? (vector-ref st 0) 'cancelled)
+              (if (car r)
+                  (vector-set! st 3 (if (vector-ref st 1) (vector-ref st 2) (cdr r)))
+                  (vector-set! st 4 (cdr r)))
+              (vector-set! st 0 'done))
+            (jolt-cv-wake! (vector-ref st 6))))))
     jolt-nil))
 (for-each (lambda (nm) (register-class-ctor! nm
             (lambda (thunk . rest)
