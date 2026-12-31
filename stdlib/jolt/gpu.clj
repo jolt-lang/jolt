@@ -110,9 +110,8 @@
 
   (device) says what runs the kernels, (available?) whether anything can.
   JOLT_GPU=metal or vulkan picks the backend, JOLT_GPU_DEVICE a Vulkan device by
-  part of its name. Vulkan on macOS, through MoltenVK, is for trying a kernel's
-  SPIR-V: it can lose the device when buffers are freed while kernels run, and
-  fail to compile a long loop. Metal is what to use there."
+  part of its name. Vulkan on macOS goes through MoltenVK and is there to try a
+  kernel's SPIR-V on: Metal is what to use."
   (:refer-clojure :exclude [read])
   (:require [clojure.string :as str]
             [jolt.ffi :as ffi]
