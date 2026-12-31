@@ -2388,16 +2388,29 @@
 ;; Call it directly when its code object identifies the top handler. Never
 ;; look past a host handler, and use raise as usual if the code is unknown.
 (define-record-type jolt-caught (fields val) (nongenerative jolt-caught-v1) (sealed #t))
+;; The handler of a program's try, and the one of the runtime's own jolt-answer. The
+;; first declines the kill the fiber is dying of (fibers.ss jolt-fiber-kill!): it is
+;; raised like any error, and whatever the runtime cleans up after one is cleaned up, but
+;; of the program's code it is for the finally blocks and not for the catch clauses. A
+;; kill met anywhere else, kept as a task's failure say, is the throwable it carries.
+;;
 ;; The handler stack is put back here and not only by the winder's exit: an error
 ;; thrown at a collection (the stack limit's) can land after the unwind took the
 ;; winder off and before its exit ran, and the rethrow would find this handler
 ;; again, for ever.
 (define (jolt-guard-handler k old-w old-hs)
   (lambda (c)
+    (when (and (jolt-kill? c) (jolt-fiber-dying-of? c)) (raise-continuable c))
+    (sa-unwind-to! old-w)
+    (sa-handler-stack-set! old-hs)
+    (k (make-jolt-caught c))))
+(define (jolt-answer-handler k old-w old-hs)
+  (lambda (c)
     (sa-unwind-to! old-w)
     (sa-handler-stack-set! old-hs)
     (k (make-jolt-caught c))))
 (define jolt-guard-code (sa-procedure-code (jolt-guard-handler void '() '())))
+(define jolt-answer-code (sa-procedure-code (jolt-answer-handler void '() '())))
 (define (jolt-raise-thrown v)
   (if (jolt-nil? v)
       ;; athrow of null raises the NullPointerException it is
@@ -2405,8 +2418,9 @@
                                        "Cannot throw exception because \"null\" is null"))
       (let* ((hs (sa-handler-stack))
              (handler (and (pair? hs) (car hs)))
+             (code (sa-procedure-code handler))
              (c (make-jolt-throw-condition (jolt-throw-message v) v)))
-        (if (and jolt-guard-code (eq? (sa-procedure-code handler) jolt-guard-code))
+        (if (and code (or (eq? code jolt-guard-code) (eq? code jolt-answer-code)))
             (handler c)
             (raise c)))))
 
@@ -2488,6 +2502,7 @@
 (define (jolt-unwrap-throw x)
   (cond ((jolt-throw-condition? x) (jolt-throw-condition-value x))
         ((condition? x) (jolt-fault->throwable x))
+        ((jolt-kill? x) (jolt-kill-throwable x))
         (else x)))
 ;; The raw condition a converted fault came from, or #f: the reporter reads the
 ;; continuation Chez attached to it (source-registry.ss). Installed with the
@@ -4364,10 +4379,13 @@
 ;; the enter left them (an escape and a re-entry through a continuation put back
 ;; the very pairs the enter pushed).
 (define (jolt-guard-enter! k)
-  (let* ((old-hs (sa-handler-stack))
-         (old-w (sa-winders))
-         (new-hs (cons (jolt-guard-handler k old-w old-hs) old-hs))
-         (lv (virtual-register 7)))
+  (let ((hs (sa-handler-stack)))
+    (jolt-handlers-enter! hs (cons (jolt-guard-handler k (sa-winders) hs) hs))))
+(define (jolt-answer-enter! k)
+  (let ((hs (sa-handler-stack)))
+    (jolt-handlers-enter! hs (cons (jolt-answer-handler k (sa-winders) hs) hs))))
+(define (jolt-handlers-enter! old-hs new-hs)
+  (let ((lv (virtual-register 7)))
     (set-virtual-register! 7 (fx+ lv 1))
     (sa-handler-stack-set! new-hs)
     (sa-winders-set! (cons (sa-make-winder (lambda () (sa-handler-stack-set! new-hs))
@@ -4397,16 +4415,18 @@
 ;; The program's code itself never runs in a hold: a recursion in it would have no limit.
 ;; It is called through jolt-call-program, jolt-run-program or jolt-pass-program.
 ;;
-;; (jolt-held e ...): E ... in a hold, the value of the last (one value). The count goes
-;; back to what it was before a raise goes on. A park leaves a hold as it leaves a lock:
-;; not at all, so what may park is the program's code, and called as that.
+;; (jolt-held e ...): E ... in a hold, the value of the last (one value). A raise or an
+;; escape puts the count back as it unwinds. A park leaves a hold as it leaves a lock: not
+;; at all, so what may park is the program's code, and called as that.
 (define-syntax jolt-held
   (syntax-rules ()
     ((_ e ...) (jolt-hold-around (lambda () e ...)))))
 ;; What E answers, a pair; or (#f . condition) if it raised.
 (define-syntax jolt-answer
   (syntax-rules ()
-    ((_ e) (let ((r (call/1cc (lambda (k) (jolt-guard-body k e)))))
+    ((_ e) (let ((r (call/1cc (lambda (k)
+                                (jolt-answer-enter! k)
+                                (let ((v e)) (jolt-guard-leave!) v)))))
              (if (jolt-caught? r) (cons #f (jolt-caught-val r)) r)))))
 (define (jolt-answer->value r)
   (if (car r) (cdr r) (raise (cdr r))))
@@ -4415,9 +4435,11 @@
     (cond ((jolt-count-held? lv) (thunk))
           (else
            (jolt-hold-enter!)
-           (let ((r (jolt-answer (cons #t (thunk)))))
+           (jolt-wind-enter! jolt-finally-in (lambda () (set-virtual-register! 7 lv)))
+           (let ((r (thunk)))
+             (sa-winders-set! (cdr (sa-winders)))
              (set-virtual-register! 7 lv)
-             (jolt-answer->value r))))))
+             r)))))
 ;; The program's E with every hold let go, and nothing to catch what it raises: for a task
 ;; that is run many times over. The raise leaves the count let go, so what catches it is
 ;; jolt-answer-held, which puts it back.
@@ -4430,15 +4452,24 @@
              (set-virtual-register! 7 (jolt-count-unheld lv))
              (let ((v e)) (set-virtual-register! 7 lv) v))
            e)))))
-;; The answer of an E that may pass the program's code. There are two guards, the outer for
-;; an error the runtime raises on the way out of that code, where the inner has done its
-;; work and the count is not back yet.
+;; The answer of an E that may pass the program's code. A raise out of that code finds the
+;; count let go, so the runtime may raise an error of its own as the handler begins. That
+;; one is E's too: the handler is on the stack twice, and the second takes it.
 (define-syntax jolt-answer-held
   (syntax-rules ()
     ((_ e)
-     (let* ((lv (jolt-locks-held)) (r (jolt-answer (jolt-answer e))))
+     (let* ((lv (jolt-locks-held))
+            (r (call/1cc (lambda (k)
+                           (jolt-answer-twice-enter! k)
+                           (let ((v e)) (jolt-answer-twice-leave!) v)))))
        (set-virtual-register! 7 lv)
-       r))))
+       (if (jolt-caught? r) (cons #f (jolt-caught-val r)) r)))))
+(define (jolt-answer-twice-enter! k)
+  (let* ((hs (sa-handler-stack)) (h (jolt-answer-handler k (sa-winders) hs)))
+    (jolt-handlers-enter! hs (cons h (cons h hs)))))
+(define (jolt-answer-twice-leave!)
+  (jolt-guard-leave!)
+  (sa-handler-stack-set! (cdr (sa-handler-stack))))
 ;; Call the program's THUNK with every hold let go: (#t . value), or (#f . condition) if
 ;; it raised, held again either way.
 (define (jolt-call-program thunk)

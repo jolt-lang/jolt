@@ -188,7 +188,8 @@
     (go-chan-register! w)                     ; before the spawn — see async.ss
     (jolt-fiber-spawn/chan
      (lambda ()
-       (let ((r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))
+       ;; a kill goes by: the fiber dies of it, which closes w (fibers.ss jolt-fiber-dead!)
+       (let ((r (jolt-catch-when (e ((not (jolt-kill? e)) (cons #f e))) (cons #t (jolt-invoke thunk)))))
          (if (car r)
              (begin
                (when task? (jthread-task-over!))
