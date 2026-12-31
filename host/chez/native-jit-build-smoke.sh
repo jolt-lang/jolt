@@ -35,7 +35,12 @@ size() { wc -c <"$work/$1" | tr -d ' '; }
 
 answers="$(cat "$app/answers.txt")"
 
-have_cc=0; command -v cc >/dev/null 2>&1 && have_cc=1
+# Most of this needs cc. CI's machines have one, and set JOLT_REQUIRE_BUILDLIB
+# so that a skip there is a failure.
+have_cc=0
+if command -v cc >/dev/null 2>&1; then have_cc=1
+elif [ -n "${JOLT_REQUIRE_BUILDLIB:-}" ]; then fail "no cc on PATH, and JOLT_REQUIRE_BUILDLIB is set"
+else echo "native-jit-build smoke: no cc on PATH, skipping everything but the builds without one"; fi
 
 if [ $have_cc = 1 ]; then
   echo "native-jit-build smoke: --jit"

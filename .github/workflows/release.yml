@@ -574,6 +574,27 @@ jobs:
           out="$(cd "$work/app" && $JOLT_RUN_PREFIX ./app)"
           test "$out" = "Hello, runtime!" || { echo "runtime require ran '$out', want 'Hello, runtime!'"; exit 1; }
 
+      # A --jit binary writes machine code as it runs, which each system allows in its
+      # own way (Apple silicon per thread, Windows by VirtualProtect). JOLT_CC names no
+      # compiler, so this is the prebuilt launcher with MIR in it, the one a machine
+      # without a C compiler links; nativejitbuild builds the other.
+      - name: Smoke a --jit build
+        if: ${{ !matrix.termux }}
+        run: |
+          jolt="$(pwd)/target/release/jolt"
+          work="$(mktemp -d)"
+          mkdir -p "$work/app/src/app"
+          printf '{:paths ["src"]}\n' > "$work/app/deps.edn"
+          cat > "$work/app/src/app/core.clj" <<'EOF'
+          (ns app.core (:require [jolt.native :refer [native-fn]]))
+          (defn times [k] (native-fn '[^long a] (list (list '* k 'a))))
+          (defn -main [& _]
+            (println "made:" (mapv (fn [k] ((times k) 6)) (range 2 8))))
+          EOF
+          ( cd "$work/app" && JOLT_CC=no-such-cc $JOLT_RUN_PREFIX "$jolt" build -m app.core --jit -o app )
+          out="$($JOLT_RUN_PREFIX "$work/app/app")"
+          test "$out" = "made: [12 18 24 30 36 42]" || { echo "--jit build ran '$out', want 'made: [12 18 24 30 36 42]'"; exit 1; }
+
       - name: Export the runtime API fragment
         if: ${{ !matrix.termux }}
         run: |
