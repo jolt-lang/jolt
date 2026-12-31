@@ -290,9 +290,7 @@
           (string-append ":"
                          (if (keyword-t-ns t) (string-append (keyword-t-ns t) "/") "")
                          (keyword-t-name t))))
-       ((string=? m "hashCode")
-        (lambda (t)
-          (jolt-s32 (+ (java-symbol-hash (keyword-t-name t) (keyword-t-ns t)) #x9e3779b9))))
+       ((string=? m "hashCode")     java-keyword-hash)
        (else #f)))
     ((1)
      (if (string=? m "equals") eq? #f))

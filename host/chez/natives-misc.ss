@@ -336,32 +336,33 @@
 (define (jolt-u32 x) (bitwise-and x #xFFFFFFFF))
 (define (jolt-s32 x) (let ((m (jolt-u32 x))) (if (>= m #x80000000) (- m #x100000000) m)))
 ;; String.hashCode is over UTF-16 units, so an astral char adds both halves.
-(define (java-string-hash s)
-  (let ((n (string-length s)))
-    (let loop ((i 0) (h 0))
-      (if (fx<? i n)
-          (let ((cp (char->integer (string-ref s i))))
-            (loop (fx+ i 1)
-                  (if (fx<? cp #x10000)
-                      (jolt-s32 (+ (* 31 h) cp))
-                      (jolt-s32 (+ (* 31 (jolt-s32 (+ (* 31 h) (astral-high-unit cp))))
-                                   (astral-low-unit cp))))))
-          (jolt-s32 h)))))
+(define (java-string-hash s) (java-string-hashcode s))   ; hasheq.ss
+;; in fixnums where they hold the sum, whose terms are below 2^38
 (define (java-hash-combine seed hash)
-  (let* ((su (jolt-u32 seed))
-         (sl (bitwise-arithmetic-shift-left su 6))
-         (sr (bitwise-arithmetic-shift-right (jolt-s32 su) 2))
-         (add (+ (jolt-u32 hash) #x9e3779b9 sl sr)))
-    (jolt-s32 (bitwise-xor su (jolt-u32 add)))))
+  (if (fixnum? #xFFFFFFFFFF)
+      (let* ((su (fxand seed #xFFFFFFFF))
+             (signed (fx- (fxxor su #x80000000) #x80000000))
+             (add (fx+ (fx+ (fxand hash #xFFFFFFFF) #x9e3779b9) (fx+ (fx* su 64) (fxsra signed 2)))))
+        (fx- (fxxor (fxxor su (fxand add #xFFFFFFFF)) #x80000000) #x80000000))
+      (let* ((su (jolt-u32 seed))
+             (sl (bitwise-arithmetic-shift-left su 6))
+             (sr (bitwise-arithmetic-shift-right (jolt-s32 su) 2))
+             (add (+ (jolt-u32 hash) #x9e3779b9 sl sr)))
+        (jolt-s32 (bitwise-xor su (jolt-u32 add))))))
 (define (java-symbol-hash name ns)
   (java-hash-combine (java-string-hash name) (if ns (java-string-hash ns) 0)))
+;; Keyword.hashCode() is sym.hashCode() + 0x9e3779b9: the JAVA hash of the symbol, not
+;; the hasheq a keyword holds.
+(define (java-keyword-hash k)
+  (jolt-s32 (+ (java-symbol-hash (keyword-t-name k) (keyword-t-ns k)) #x9e3779b9)))
 
 ;; Number.hashCode: Long's (int)(v ^ v>>>32) inside long range (BigInt's too —
 ;; it hashes its long part the same way), the BigInteger hash outside it,
 ;; Double's over doubleToLongBits (one canonical NaN), Ratio's numerator ^
 ;; denominator. Not the hasheq clojure.core/hash answers for a number.
 (define (jolt-java-number-hashcode n)
-  (cond ((flonum? n)
+  (cond ((and (fixnum? n) (<= 0 n 2147483647)) n)
+        ((flonum? n)
          (let ((bits (if (= n n) (double-to-raw-bits n) #x7ff8000000000000)))
            (i32 (bitwise-xor bits (bitwise-arithmetic-shift-right bits 32)))))
         ((and (exact? n) (integer? n))
@@ -379,16 +380,30 @@
 ;; summing element .hashCodes) must agree with jolt's builtins, so map/set/vector
 ;; .hashCode go here. Recursive: a nested collection element hashes the same way; a
 ;; scalar routes to its own .hashCode. Every fold accumulates in a 32-bit int, as
-;; APersistentMap.mapHash / APersistentSet.hashCode / List.hashCode do.
+;; APersistentMap.mapHash / APersistentSet.hashCode / List.hashCode do. A vector, map,
+;; set or record keeps the answer beside its hasheq, as the reference's _hash does.
+(define-syntax java-hash-kept
+  (syntax-rules ()
+    ((_ x slot slot-set! compute)
+     (or (hash-slot-hashcode (slot x))
+         (let ((h compute))
+           (slot-set! x (hash-slot-with-hashcode (slot x) h))
+           h)))))
 (define (jolt-java-hashcode x)
   (cond
     ((jolt-nil? x) 0)
+    ((string? x) (java-string-hashcode x))
     ((number? x) (jolt-java-number-hashcode x))
+    ((keyword-t? x) (java-keyword-hash x))
+    ((symbol-t? x) (java-symbol-hash (symbol-t-name x) (symbol-t-ns x)))
+    ((pvec? x) (java-hash-kept x pvec-hasheq pvec-hasheq-set! (pvec-java-hash x)))
     ((pmap? x)
-     (pmap-fold x (lambda (k v a)
-                    (i32 (+ a (bitwise-xor (jolt-java-hashcode k) (jolt-java-hashcode v))))) 0))
+     (java-hash-kept x pmap-hasheq pmap-hasheq-set!
+       (pmap-fold x (lambda (k v a)
+                      (i32 (+ a (bitwise-xor (jolt-java-hashcode k) (jolt-java-hashcode v))))) 0)))
     ((pset? x)
-     (pset-fold x (lambda (e a) (if (jolt-nil? e) a (i32 (+ a (jolt-java-hashcode e))))) 0))
+     (java-hash-kept x pset-hasheq pset-hasheq-set!
+       (pset-fold x (lambda (e a) (if (jolt-nil? e) a (i32 (+ a (jolt-java-hashcode e))))) 0)))
     ;; a sorted coll is a Map / Set too. Without this arm it fell to the else
     ;; clause, whose record-method-dispatch "hashCode" comes straight back here.
     ((htable-sorted-map? x)
@@ -398,36 +413,51 @@
     ((htable-sorted-set? x)
      (sc-tree-fold-kv (scoll-tree x)
                       (lambda (k v a) (i32 (+ a (jolt-java-hashcode k)))) 0))
-    ((pvec? x)
-     (let ((n (pvec-count x)))
-       (let loop ((i 0) (h 1))
-         (if (fx>=? i n) h
-             (loop (fx+ i 1) (i32 (+ (* 31 h) (jolt-java-hashcode (pvec-nth-d x i jolt-nil)))))))))
     ((or (cseq? x) (empty-list-t? x) (jolt-lazyseq? x))
      (seq-hash-refuse-unbounded! (jolt-seq x))
-     (let loop ((s (jolt-seq x)) (h 1))
-       (if (jolt-nil? s) h
-           (loop (seq-step s) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s))))))))
+     ;; a long one's is remembered for it; a short one's costs less than looking it up
+     (let loop ((s (jolt-seq x)) (i 0) (h 1))
+       (cond ((jolt-nil? s) h)
+             ((fx=? i 16) (seq-hashcode-cached x (lambda () (seq-java-hash s h))))
+             (else (loop (seq-step s) (fx+ i 1)
+                         (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s)))))))))
     ;; a jrec is jolt-map? (so dot-coll?) — route it here directly, NOT through
     ;; record-method-dispatch, which would re-enter the .hashCode arm and loop. A
     ;; declared hashCode governs (flatland's types via APersistentMap/mapHash);
     ;; else a record's is APersistentMap.mapHash over its entries, as defrecord's
     ;; hashCode is, and a deftype's is Object.hashCode, its identity. Both used
     ;; to answer the record hasheq.
-    ((jrec? x) (let ((m (jrec-method-arity x "hashCode" 1)))
-                 (cond (m (call-declared-hash m x))
-                       ((jrec-record? x)
-                        (fold-left (lambda (a e)
-                                     (i32 (+ a (bitwise-xor (jolt-java-hashcode (car e))
-                                                            (jolt-java-hashcode (cdr e))))))
-                                   0 (jrec-entry-pairs x)))
-                       (else (jolt-identity-hasheq x)))))
+    ;; One whose slot holds a hashCode has declared none.
+    ((jrec? x) (or (hash-slot-hashcode (jrec-hasheq x))
+                   (let ((m (jrec-method-arity x "hashCode" 1)))
+                     (if m
+                         (call-declared-hash m x)
+                         (java-hash-kept x jrec-hasheq jrec-hasheq-set!
+                           (if (jrec-record? x)
+                               (fold-left (lambda (a e)
+                                            (i32 (+ a (bitwise-xor (jolt-java-hashcode (car e))
+                                                                   (jolt-java-hashcode (cdr e))))))
+                                          0 (jrec-entry-pairs x))
+                               (jolt-identity-hasheq x)))))))
     ;; any other sequential coll (a PersistentQueue) is a java.util.List
-    ((jolt-sequential? x)
-     (let loop ((s (jolt-seq x)) (h 1))
-       (if (jolt-nil? s) h
-           (loop (seq-step s) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s))))))))
+    ((jolt-sequential? x) (seq-java-hash (jolt-seq x) 1))
     (else (record-method-dispatch x "hashCode" jolt-nil))))
+;; List.hashCode from H on, over what is left of a seq
+(define (seq-java-hash s h)
+  (if (jolt-nil? s) h
+      (seq-java-hash (seq-step s) (i32 (+ (* 31 h) (jolt-java-hashcode (seq-first s)))))))
+(define (pvec-java-hash p)
+  (let ((n (pvec-cnt p)))
+    (define (over leaf from to h)
+      (if (fx=? from to) h
+          (over leaf (fx+ from 1) to (i32 (+ (* 31 h) (jolt-java-hashcode (vector-ref leaf from)))))))
+    (if (fx=? n (vector-length (pvec-tail p)))
+        (over (pvec-tail p) 0 n 1)
+        (let loop ((i 0) (h 1))
+          (if (fx=? i n) h
+              (let-values (((leaf off) (pv-leaf-for p i)))
+                (let ((run (fxmin (fx- (vector-length leaf) off) (fx- n i))))
+                  (loop (fx+ i run) (over leaf off (fx+ off run) h)))))))))
 (def-var! "jolt.host" "java-hashcode" jolt-java-hashcode)
 
 ;; Replaces the old 24-bit masked hash with JVM Murmur3 hasheq.

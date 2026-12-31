@@ -779,7 +779,7 @@
 ;; The 0-means-unset convention shares pmap's one-in-2^32 flaw: a content whose
 ;; hash IS 0 recomputes per call, harmlessly.
 (define (pvec-hasheq-cached p)
-  (let ((c (pvec-hasheq p)))
+  (let ((c (hash-slot-hasheq (pvec-hasheq p))))
     (if (and (fixnum? c) (not (fx=? c 0)))
         c
         (let* ((n (pvec-cnt p)) (tail (pvec-tail p))
@@ -788,7 +788,7 @@
                (h (if (and (fx=? n 2) (fx=? (vector-length tail) 2))
                       (entry-hasheq (vector-ref tail 0) (vector-ref tail 1))
                       (pvec-hasheq-leaves p n))))
-          (pvec-hasheq-set! p h)
+          (pvec-hasheq-set! p (hash-slot-with-hasheq (pvec-hasheq p) h))
           h))))
 
 (define (pvec-hasheq-leaves p n)
@@ -815,15 +815,25 @@
 ;; hash-ordered recurses into elements, and a seq of seqs re-enters.
 (define seq-hasheq-tbl (make-weak-eq-hashtable))
 (define seq-hasheq-mu (make-mutex))
+;; Its values are what a collection's hasheq slot holds (values.ss hash-slot-hasheq).
+(define (seq-hash-slot x) (jolt-with-mutex seq-hasheq-mu (hashtable-ref seq-hasheq-tbl x 0)))
+(define (seq-hash-slot! x with h)
+  (jolt-with-mutex seq-hasheq-mu
+    (hashtable-set! seq-hasheq-tbl x (with (hashtable-ref seq-hasheq-tbl x 0) h)))
+  h)
 (define (seq-hasheq-cached x)
   (if (or (cseq? x) (jolt-lazyseq? x))
-      (or (jolt-with-mutex seq-hasheq-mu (hashtable-ref seq-hasheq-tbl x #f))
-          (let ((h (let ((s (jolt-seq x)))
-                     (seq-hash-refuse-unbounded! s)
-                     (hash-ordered s))))
-            (jolt-with-mutex seq-hasheq-mu (hashtable-set! seq-hasheq-tbl x h))
-            h))
+      (let ((c (hash-slot-hasheq (seq-hash-slot x))))
+        (if (not (eqv? c 0)) c
+            (seq-hash-slot! x hash-slot-with-hasheq
+                            (let ((s (jolt-seq x)))
+                              (seq-hash-refuse-unbounded! s)
+                              (hash-ordered s)))))
       (hash-ordered (jolt-seq x))))
+;; Its hashCode, which COMPUTE answers when it is not known.
+(define (seq-hashcode-cached x compute)
+  (or (hash-slot-hashcode (seq-hash-slot x))
+      (seq-hash-slot! x hash-slot-with-hashcode (compute))))
 
 (define (jolt-hasheq x)
   ;; Fast path for the most common types (matching Util.hasheq order).
@@ -915,12 +925,13 @@
     ;; Collections (map/set) → hashUnordered (Murmur3.hashUnordered)
     ((pmap? x) (pmap-hasheq-cached x))
     ((pset? x)
-     (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
-         (let ((h (mix-coll-hash
-                   (pset-fold x (lambda (e acc) (add32 acc (hasheq/inline e))) 0)
-                   (pset-count x))))
-           (pset-hasheq-set! x h)
-           h)))
+     (let ((c (hash-slot-hasheq (pset-hasheq x))))
+       (if (not (= 0 c)) c
+           (let ((h (mix-coll-hash
+                     (pset-fold x (lambda (e acc) (add32 acc (hasheq/inline e))) 0)
+                     (pset-count x))))
+             (pset-hasheq-set! x (hash-slot-with-hasheq (pset-hasheq x) h))
+             h))))
     ((procedure? x) (procedure-hasheq x))   ; direct fallback callers too
     ;; every earlier route and both arm registries have already passed on x
     ((and (record? x) (not (eq-arm-claims? x))) (jolt-identity-hasheq x))

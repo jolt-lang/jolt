@@ -137,9 +137,9 @@
                                    (let ((at (rev-position self i))) (rev-add-all! self (lambda () at) c)))))
       (cons "remove" (lambda (self x) (rev-writable! self) (rev-remove-object self x)))
       (cons "remove(int)" (lambda (self i) (rev-writable! self) (cd-remove-at (rev-list self) (rev-index self i))))
-      (cons "removeAll" (lambda (self c) (rev-writable! self) (jutil-need-coll c) (cd-iter-remove! self (lambda (x) (cd-has? c x)))))
+      (cons "removeAll" (lambda (self c) (rev-writable! self) (jutil-need-coll c) (cd-iter-remove! self (cd-asker c))))
       (cons "retainAll" (lambda (self c) (rev-writable! self) (jutil-need-coll c)
-                          (cd-iter-remove! self (lambda (x) (not (cd-has? c x))))))
+                          (cd-iter-remove! self (cd-lacks c))))
       (cons "removeIf" (lambda (self p) (rev-writable! self) (jx-call (rev-list self) "removeIf" (list p))))
       (cons "clear" (lambda (self) (rev-writable! self) (jx-call (rev-list self) "clear" '())))
       (cons "replaceAll" (lambda (self f) (rev-writable! self) (jx-call (rev-list self) "replaceAll" (list f))))
@@ -307,7 +307,7 @@
 ;; the map, a later put shows through, and an entry is a HashMap$Node whose
 ;; getValue reads the map and whose setValue writes it. Their iterators are
 ;; fail-fast: the map replaces its key-order list on every structural change
-;; (host-static-classes.ss hm-note-key! / hm-drop-key!), so an iterator holds the
+;; (host-static-classes.ss hm-put-new! / hm-drop-key!), so an iterator holds the
 ;; list it started from and throws ConcurrentModificationException when the
 ;; map's is another. State #(map); an iterator's #(map remaining last kind expected).
 (define (hmv-map v) (vector-ref (jhost-state v) 0))
@@ -575,7 +575,7 @@
             (register-host-methods! t
               (list (cons "removeAll" (lambda (self c)
                                         (jutil-need-coll c)
-                                        (cd-iter-remove! self (lambda (x) (cd-has? c x))))))))
+                                        (cd-iter-remove! self (cd-asker c)))))))
           '("jx-ihm-keyset" "jx-ihm-entryset"))
 ;; the arm of every java.util collection ahead of the ones the files loaded since
 ;; jutil-colls.ss add, a score of them
@@ -694,7 +694,10 @@
   (append (hmv-common kind itr-tag has? remove!)
           (list (cons "iterator" (wv-iterator kind itr-tag))
                 (cons "toArray" (jxc-to-array (wv-elems kind)))
-                (cons "forEach" (lambda (self f) (for-each (lambda (x) (jolt-fi-call f "accept" x)) ((wv-elems kind) self)) jolt-nil)))))
+                (cons "forEach" (lambda (self f)
+                                  (jutil-need-arg f)
+                                  (for-each (lambda (x) (jolt-fi-call f "accept" x)) ((wv-elems kind) self))
+                                  jolt-nil)))))
 (define (wv-keyset-add self k)
   (let ((d (vector-ref (jhost-state self) 1)))
     (if (jolt-nil? d) (jx-uoe)
@@ -711,6 +714,11 @@
 ;; touched, and a null element is one the view doesn't have. KeySetView's and
 ;; EntrySetView's removeAll removes each element C gives, unless C is a set with
 ;; more in it than the map; ValuesView's walks the view.
+;; how long the JDK's table is for N mappings put one by one: with a Set of more elements
+;; than that, removeAll asks the Set about each of the map's, and otherwise takes out each
+;; element it is given
+(define (chm-table-length n)
+  (let loop ((t 16)) (if (fx>? (fx* 4 n) (fx* 3 t)) (loop (fx* 2 t)) t)))
 (define (wv-bulk kind has? remove!)
   (define (walk self drop?) (cd-iter-remove! self drop?))
   (list (cons "addAll" jutil-refuse-add-all)
@@ -722,13 +730,14 @@
               (lambda (self c)
                 (jutil-need-coll c)
                 (let* ((m (hmv-map self)) (n (hashtable-size (hm-tbl m))))
-                  (if (or (eq? kind 'value) (fx=? n 0) (and (apm-instance? "java.util.Set" c) (fx>? (cd-size c) n)))
-                      (walk self (lambda (x) (cd-has? c x)))
+                  (if (or (eq? kind 'value) (fx=? n 0)
+                          (and (apm-instance? "java.util.Set" c) (fx>? (cd-size c) (chm-table-length n))))
+                      (walk self (cd-asker c))
                       (fold-left (lambda (gone? x) (or (remove! m x) gone?)) #f (jxc-elems c))))))
         (cons "retainAll"
               (lambda (self c)
                 (jutil-need-coll c)
-                (walk self (lambda (x) (not (cd-has? c x))))))))
+                (walk self (cd-lacks c))))))
 ;; each removal is one call of the map's, so a racing write cannot slip between
 ;; finding the mapping and removing it
 (define wv-key-remove (lambda (m k) (jxc-npe-if-nil! k) (not (jolt-nil? (hmv-remove-key! m k)))))

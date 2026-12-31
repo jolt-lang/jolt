@@ -34,11 +34,11 @@
                 ((string=? tag "chm") (make-chm-jhost))
                 (else (make-jhost tag (hm-state (make-hashtable hm-hash hm-key=?) '())))))))
   (lambda (m items)
-    (codec-each-kv! items (lambda (k v) (hm-note-key! m k) (hashtable-set! (hm-tbl m) k v)))))
+    (codec-each-kv! items (lambda (k v) (hm-put! m k v)))))
 (register-image-codec! "java.util.HashSet" '("hashset")
   (lambda (s) (vector "hashset" (hs->list s)))
   (lambda (h) (make-jhost h (hm-state (make-hashtable hm-hash hm-key=?) '())))
-  (lambda (s items) (for-each (lambda (x) (hm-note-key! s x) (hashtable-set! (hm-tbl s) x #t)) items)))
+  (lambda (s items) (for-each (lambda (x) (hs-add! s x)) items)))
 
 ;; ---- LinkedHashMap / LinkedHashSet: encounter order and access order -------------
 (register-image-codec! "java.util.LinkedHashMap" '("linkedhashmap")

@@ -488,12 +488,17 @@
               (loop (fx+ i 1)))))
         (when (pair? dead) (al-check! self e))
         (drop!))
-      (let* ((e (al-mc self)) (n (al-cnt self))
-             (dead (let loop ((i 0) (acc '()))
-                     (if (fx=? i n) acc
-                         (loop (fx+ i 1) (if (jolt-truthy? (jolt-fi-call pred "test" (al-ref self i))) (cons i acc) acc))))))
-        (al-check! self e)
-        (and (pair? dead) (begin (al-remove-all-at! self (reverse dead)) #t)))))
+      (al-remove-if-in! self pred 0 (al-cnt self))))
+;; ArrayList's own, over the indexes from FROM up to TO: every element there is asked
+;; about before any goes
+(define (al-remove-if-in! self pred from to)
+  (when (jolt-nil? pred) (throw-jvm 'NullPointerException jolt-nil))
+  (let* ((e (al-mc self))
+         (dead (let loop ((i from) (acc '()))
+                 (if (fx=? i to) acc
+                     (loop (fx+ i 1) (if (jolt-truthy? (jolt-fi-call pred "test" (al-ref self i))) (cons i acc) acc))))))
+    (al-check! self e)
+    (and (pair? dead) (begin (al-remove-all-at! self (reverse dead)) #t))))
 ;; Drop the elements at the indexes DEAD (ascending, one at least): one pass that
 ;; moves the survivors down, where removing them one at a time moves the tail for
 ;; each.
@@ -515,15 +520,18 @@
       (vector-set! v (fx+ h k) (vector-ref v (fx+ h k n))))
     (do ((k left (fx+ k 1))) ((fx=? k cnt)) (vector-set! v (fx+ h k) jolt-nil))
     (al-cnt! self left)))
-;; removeAll and retainAll: what C holds goes (DROP-HELD? #t) or stays (#f)
-(define (al-remove-held self c drop-held?)
+;; removeAll and retainAll over those indexes: what C holds goes (DROP-HELD? #t) or
+;; stays (#f)
+(define (al-remove-held self c drop-held?) (al-remove-held-in! self c drop-held? 0 (al-cnt self)))
+(define (al-remove-held-in! self c drop-held? from to)
   (jutil-need-coll c)
-  (let ((n (al-cnt self)))
-    (let loop ((i 0) (dead '()))
-      (cond ((fx<? i n)
-             (loop (fx+ i 1) (if (eq? (and (cd-has? c (al-ref self i)) #t) drop-held?) (cons i dead) dead)))
-            ((null? dead) #f)
-            (else (al-remove-all-at! self (reverse dead)) #t)))))
+  (let ((has? (cd-asker c)) (dead '()))
+    (define (drop!) (and (pair? dead) (begin (al-remove-all-at! self (reverse dead)) #t)))
+    ;; when C's contains throws, what it doomed before is gone
+    (guard (e (#t (drop!) (raise e)))
+      (do ((i from (fx+ i 1))) ((fx>=? i to))
+        (when (eq? (and (has? (al-ref self i)) #t) drop-held?) (set! dead (cons i dead)))))
+    (drop!)))
 ;; the first element equal to X, or the last one, and whether there was one
 (define (al-remove-occurrence self x last?)
   (let loop ((k (if last? (fx- (al-cnt self) 1) 0)))
@@ -1350,7 +1358,7 @@
 (def-var! "clojure.core" "PrintWriter-on" jolt-print-writer-on)
 
 ;; ---- java.util.HashMap ------------------------------------------------------
-;; A mutable map keyed by jolt values (jolt-hash / Object.equals). State
+;; A mutable map keyed by jolt values (hm-hash / Object.equals). State
 ;; #(chez-hashtable key-order modcount) — a Properties adds its defaults and
 ;; writethrough after them. Slot 2 is HashMap's modCount: a new key, a removed
 ;; key and every clear (an empty map's too) bump it; a put over an existing key
@@ -1359,6 +1367,15 @@
 ;; Constructors: () | (capacity) | (capacity load-factor) [sizing args ignored] |
 ;; (Map m) [copy]. Enough of the Map surface for libraries that build a fast lookup
 ;; (malli's fast-registry: (doto (HashMap. 1024 0.25) (.putAll m)) then .get).
+;;
+;; [1 2], an (ArrayList. [1 2]) and a program's own List of the two are one key, as are a
+;; record and a map with its entries, so a collection is hashed by its hashCode, the one
+;; hash that all of those share, mixed as a string's is. A vector, map, set or record
+;; keeps it (natives-misc.ss). Among the other values equal ones have one hasheq.
+;; a hasheq as the table takes it: nonnegative, in 30 bits
+(define-syntax hm-spread-hasheq
+  (syntax-rules ()
+    ((_ e) (let ((h e)) (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF)))))
 (define (hm-hash k)
   ;; A keyword already holds its signed 32-bit hasheq. Keep the same
   ;; nonnegative hash as the general path (also used for iteration order).
@@ -1369,8 +1386,20 @@
         (if (and (fixnum? h) (fixnum? #x3FFFFFFF))
             (fxand (fxabs h) #x3FFFFFFF)
             (bitwise-and (abs h) #x3FFFFFFF)))
-      (let ((h (jolt-hash k)))
-        (bitwise-and (if (and (integer? h) (exact? h)) (abs h) 0) #x3FFFFFFF))))
+      (if (or (string? k) (fixnum? k) (symbol-t? k) (flonum? k))
+          (hm-spread-hasheq (jolt-hash k))
+          (cond ((hm-kept-hashcode k) => hm-spread)
+                ((or (number? k) (not (hm-hashcode-key? k))) (hm-spread-hasheq (jolt-hash k)))
+                (else (hm-spread (jolt-java-hashcode k)))))))
+;; a hashCode, spread for a table that takes its low bits as HashMap.hash spreads it
+(define (hm-spread h)
+  (if (fixnum? #x3FFFFFFF)
+      (fxand (fxxor h (fxsrl (fxand h #xFFFFFFFF) 16)) #x3FFFFFFF)
+      (bitwise-and (bitwise-xor h (bitwise-arithmetic-shift-right h 16)) #x3FFFFFFF)))
+(define (hm-hashcode-key? k)
+  (or (jolt-coll? k) (jrec? k)
+      (if (jhost? k) (jutil-any-kind k)
+          (or (jreify? k) (jolt-sequential? k) (htable-sorted? k) (jolt-lazyseq? k)))))
 ;; The family's key equality. Chez calls a table's equivalence with the STORED
 ;; key first; the JDK's HashMap, LinkedHashMap, HashSet, WeakHashMap,
 ;; ConcurrentHashMap and Map.of/Set.of all test `k == key || key.equals(k)`,
@@ -1378,11 +1407,23 @@
 ;; symmetric equals; they differ for one that is not, such as a transient strong
 ;; probe that knows how to match a weakly held key that only matches its own kind
 ;; (replikativ/spindel#489). java.util.Hashtable asks the stored key
-;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss).
+;; (e.key.equals(key)) and keeps its own table (jutil-concurrent.ss). Two keys of one
+;; bucket whose kept hashCodes differ are told apart by those, as the JDK does by the
+;; hash in its node, so a lookup rarely compares two collections that are not equal.
 (define (hm-key=? stored probe)
-  (or (eq? stored probe)
-      (and (not (and (keyword-t? probe) (keyword-t? stored)))
-           (objects-equals? probe stored))))
+  (cond ((eq? stored probe) #t)
+        ((keyword-t? probe) #f)
+        ((hm-kept-hashcode probe)
+         => (lambda (h)
+              (let ((s (hm-kept-hashcode stored)))
+                (and (or (not s) (= h s)) (objects-equals? probe stored)))))
+        (else (objects-equals? probe stored))))
+(define (hm-kept-hashcode k)
+  (cond ((pvec? k) (hash-slot-hashcode (pvec-hasheq k)))
+        ((pmap? k) (hash-slot-hashcode (pmap-hasheq k)))
+        ((jrec? k) (hash-slot-hashcode (jrec-hasheq k)))
+        ((pset? k) (hash-slot-hashcode (pset-hasheq k)))
+        (else #f)))
 (define (hm-tbl self) (vector-ref (jhost-state self) 0))
 ;; insertion order for iteration (seq/keySet/values/entrySet render
 ;; deterministically; the JVM's hash order is arbitrary, insertion order is the
@@ -1515,18 +1556,26 @@
 ;; view's iterator checks), and its keys come from the table, in the table's
 ;; order, as the JDK's come in hash order.
 (define (hm-weak? self) (hashtable-weak? (hm-tbl self)))
-(define (hm-note-key! self k)
-  (when (not (hashtable-contains? (hm-tbl self) k))
+(define hm-absent (list 'hm-absent))
+;; K mapped to V, and last in the key order when it is new. Answers the value it had, nil
+;; for none.
+(define (hm-put! self k v)
+  (let ((old (hashtable-ref (hm-tbl self) k hm-absent)))
+    (cond ((eq? old hm-absent) (hm-put-new! self k v) jolt-nil)
+          (else (hashtable-set! (hm-tbl self) k v) old))))
+;; The tables hash K before the order lists it, for K may be the collection itself.
+(define (hm-put-new! self k v)
+  (let* ((o (hm-ord self))
+         (ix (and (hm-order? o) (hm-order-index o)))
+         (cell (if ix (cons k #t) k)))
+    (when ix (hashtable-set! ix k cell))
+    (hashtable-set! (hm-tbl self) k v)
     (hm-bump! self)
-    (if (hm-weak? self)
-        (hm-ord! self (list 'v))
-        (let ((o (hm-ord self)))
-          (if (hm-order? o)
-              (let ((ix (hm-order-index o)))
-                (hm-order-n-new-set! o (fx+ (hm-order-n-new o) 1))
-                (hm-order-new-set! o (cons (if ix (let ((c (cons k #t))) (hashtable-set! ix k c) c) k)
-                                           (hm-order-new o))))
-              (hm-ord! self (cons k o)))))))
+    (cond ((hm-weak? self) (hm-ord! self (list 'v)))
+          ((hm-order? o)
+           (hm-order-n-new-set! o (fx+ (hm-order-n-new o) 1))
+           (hm-order-new-set! o (cons cell (hm-order-new o))))
+          (else (hm-ord! self (cons k o))))))
 ;; values compare as the map's keys do: by identity in an IdentityHashMap
 (define (hm-veq? self a b)
   (if (eq? (hashtable-equivalence-function (hm-tbl self)) eq?) (eq? a b) (objects-equals? a b)))
@@ -1617,14 +1666,8 @@
       (string=? t "jolt-env-map")))
 (define (hm-copy-into-ordered! self src)  ; copy a jolt map or hashmap, keeping insertion order
   (if (hm-hashmap? src)
-      (for-each (lambda (kv)
-                  (hm-note-key! self (car kv))
-                  (hashtable-set! (hm-tbl self) (car kv) (cdr kv)))
-                (hm-pairs-ordered src))
-      (for-each (lambda (e)
-                  (hm-note-key! self (jolt-nth e 0))
-                  (hashtable-set! (hm-tbl self) (jolt-nth e 0) (jolt-nth e 1)))
-                (jutil-map-arg-elems src))))
+      (for-each (lambda (kv) (hm-put! self (car kv) (cdr kv))) (hm-pairs-ordered src))
+      (for-each (lambda (e) (hm-put! self (jolt-nth e 0) (jolt-nth e 1))) (jutil-map-arg-elems src))))
 (register-class-ctor! "HashMap"
   (let ((new (lambda () (make-jhost "hashmap" (hm-state (make-hashtable hm-hash hm-key=?) '())))))
     (case-lambda
@@ -1673,9 +1716,7 @@
       (apply jolt-fi-call f method args)))
 ;; jolt-fi-call (records-dispatch.ss) calls the java.util.function argument.
 (define hashmap-methods
-  (list (cons "put" (lambda (self k v) (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
-                                          (hm-note-key! self k)
-                                          (hashtable-set! (hm-tbl self) k v) old)))
+  (jutil-fn-rows (list (cons "put" hm-put!)
         (cons "get" (lambda (self k) (hashtable-ref (hm-tbl self) k jolt-nil)))
         (cons "getOrDefault" (lambda (self k d) (hashtable-ref (hm-tbl self) k d)))
         ;; The java.util.Map default methods. A mapping to null counts as absent,
@@ -1687,15 +1728,13 @@
         (cons "putIfAbsent" (lambda (self k v)
           (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
             (if (jolt-nil? old)
-                (begin (hm-note-key! self k) (hashtable-set! (hm-tbl self) k v) jolt-nil)
+                (begin (hm-put! self k v) jolt-nil)
                 old))))
         (cons "computeIfAbsent" (lambda (self k f)
           (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
             (if (jolt-nil? old)
                 (let ((v (hm-apply-checked self f "apply" k)))
-                  (unless (jolt-nil? v)
-                    (hm-note-key! self k)
-                    (hashtable-set! (hm-tbl self) k v))
+                  (unless (jolt-nil? v) (hm-put! self k v))
                   v)
                 old))))
         (cons "computeIfPresent" (lambda (self k f)
@@ -1705,12 +1744,11 @@
                 (let ((v (hm-apply-checked self f "apply" k old)))
                   (if (jolt-nil? v)
                       (begin (hashtable-delete! (hm-tbl self) k) (hm-drop-key! self k) jolt-nil)
-                      (begin (hashtable-set! (hm-tbl self) k v) v)))))))
+                      (begin (hm-put! self k v) v)))))))
         (cons "compute" (lambda (self k f)
           (let* ((old (hashtable-ref (hm-tbl self) k jolt-nil))
                  (v (hm-apply-checked self f "apply" k old)))
-            (cond ((not (jolt-nil? v))
-                   (hm-note-key! self k) (hashtable-set! (hm-tbl self) k v) v)
+            (cond ((not (jolt-nil? v)) (hm-put! self k v) v)
                   ;; a nil result removes a key that is present, mapped to nil included
                   ((not (hashtable-contains? (hm-tbl self) k)) jolt-nil)
                   (else (hashtable-delete! (hm-tbl self) k) (hm-drop-key! self k) jolt-nil)))))
@@ -1718,7 +1756,7 @@
           (check-merge-args! v f)
           (let* ((old (hashtable-ref (hm-tbl self) k jolt-nil))
                  (v (if (jolt-nil? old) v (hm-apply-checked self f "apply" old v))))
-            (cond ((not (jolt-nil? v)) (hm-note-key! self k) (hashtable-set! (hm-tbl self) k v) v)
+            (cond ((not (jolt-nil? v)) (hm-put! self k v) v)
                   ;; an absent key stays absent, the key order untouched
                   ((not (hashtable-contains? (hm-tbl self) k)) jolt-nil)
                   (else (hashtable-delete! (hm-tbl self) k) (hm-drop-key! self k) jolt-nil)))))
@@ -1770,7 +1808,7 @@
         ;; the JDK's HashMap$KeySet / $Values / $EntrySet are
         (cons "keySet" (lambda (self) (jutil-view self 0 (lambda () (make-jhost "jx-hm-keyset" (vector self))))))
         (cons "values" (lambda (self) (jutil-view self 1 (lambda () (make-jhost "jx-hm-values" (vector self))))))
-        (cons "entrySet" (lambda (self) (jutil-view self 2 (lambda () (make-jhost "jx-hm-entryset" (vector self))))))))
+        (cons "entrySet" (lambda (self) (jutil-view self 2 (lambda () (make-jhost "jx-hm-entryset" (vector self)))))))))
 (register-host-methods! "hashmap" hashmap-methods)
 (register-host-methods! "jx-weak-hashmap" hashmap-methods)
 (register-host-methods! "jx-identity-hashmap" hashmap-methods)
@@ -1828,8 +1866,7 @@
     (append own
             (filter (lambda (k) (not (hashtable-contains? (hm-tbl self) k))) inherited))))
 (define (props-put! self k v)
-  (hm-note-key! self k)
-  (hashtable-set! (hm-tbl self) k v)
+  (hm-put! self k v)
   (let ((wt (props-writethrough self)))
     (when wt (jolt-with-mutex sys-prop-mu (hashtable-set! wt k (jolt-str-piece v))))))
 ;; --- Properties.load ---------------------------------------------------------
@@ -2051,10 +2088,7 @@
 (define (make-system-properties m override-tbl)
   (let ((self (props-own-monitor!
                 (make-jhost "properties" (props-state (make-hashtable hm-hash hm-key=?) (quote ()) #f override-tbl)))))
-    (for-each (lambda (e)
-                (hm-note-key! self (jolt-nth e 0))
-                (hashtable-set! (hm-tbl self) (jolt-nth e 0) (jolt-nth e 1)))
-              (seq->list (jolt-seq m)))
+    (for-each (lambda (e) (hm-put! self (jolt-nth e 0) (jolt-nth e 1))) (seq->list (jolt-seq m)))
     self))
 
 ;; java.util.concurrent.ConcurrentHashMap — the HashMap shim's storage under a
@@ -2124,7 +2158,7 @@
 ;; under the monitor: k mapped to v, or to nothing when v is nil
 (define (chm-store! self k v)
   (let ((t (hm-tbl self)))
-    (cond ((not (jolt-nil? v)) (hm-note-key! self k) (hashtable-set! t k v))
+    (cond ((not (jolt-nil? v)) (hm-put! self k v))
           ((hashtable-contains? t k) (hashtable-delete! t k) (hm-drop-key! self k)))
     v))
 (define chm-reserve (list 'reserve))
@@ -2233,6 +2267,7 @@
                   ;; meanwhile, when f sees the new one, as the JDK's replaceNode
                   ;; loop does; f runs with the monitor let go
                   (cons "replaceAll" (lambda (self f)
+                                       (jutil-need-arg f)
                                        (for-each (lambda (kv)
                                                    (let loop ((v (cdr kv)))
                                                      (let ((nv (jolt-fi-call f "apply" (car kv) v)))
@@ -2470,13 +2505,12 @@
 (define-jhost-tag-pred (hs-hashset? t) (string=? t "hashset"))
 (define (hs->list self) (hm-keys-ordered self))
 (define (make-hs tag elems)
-  (let* ((ht (make-hashtable hm-hash hm-key=?))
-         (self (make-jhost tag (hm-state ht '()))))
-    (for-each (lambda (e)
-                (hm-note-key! self e)
-                (hashtable-set! ht e #t))
-              elems)
+  (let ((self (make-jhost tag (hm-state (make-hashtable hm-hash hm-key=?) '()))))
+    (for-each (lambda (x) (hs-add! self x)) elems)
     self))
+(define (hs-add! self x)
+  (and (not (hashtable-contains? (hm-tbl self) x))
+       (begin (hm-put-new! self x #t) #t)))
 (define hs-ctor
   (case-lambda
     (() (make-hs "hashset" '()))
@@ -2505,36 +2539,23 @@
 (register-class-statics! "java.util.LinkedHashSet"
   (list (cons "newHashSet" (host-static-ref "java.util.HashSet" "newHashSet"))))
 
+(define (hs-remove! self x)
+  (and (hashtable-contains? (hm-tbl self) x)
+       (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)))
 (register-host-methods! "hashset"
-  (list (cons "add" (lambda (self x) (let ((had (hashtable-contains? (hm-tbl self) x)))
-                                        (hm-note-key! self x)
-                                        (hashtable-set! (hm-tbl self) x #t) (not had))))
+  (list (cons "add" hs-add!)
         ;; an absent element changes nothing, the modCount included
-        (cons "remove" (lambda (self x) (and (hashtable-contains? (hm-tbl self) x)
-                                             (begin (hashtable-delete! (hm-tbl self) x)
-                                                    (hm-drop-key! self x) #t))))
+        (cons "remove" hs-remove!)
         (cons "contains" (lambda (self x) (if (hashtable-contains? (hm-tbl self) x) #t #f)))
         (cons "addAll" (lambda (self c)
-                         (fold-left (lambda (ch x)
-                                      (if (hashtable-contains? (hm-tbl self) x)
-                                          ch
-                                          (begin (hm-note-key! self x) (hashtable-set! (hm-tbl self) x #t) #t)))
-                                    #f (jutil-arg-elems c))))
+                         (fold-left (lambda (ch x) (or (hs-add! self x) ch)) #f (jutil-arg-elems c))))
         (cons "containsAll" (lambda (self c)
                               (for-all (lambda (x) (hashtable-contains? (hm-tbl self) x)) (jutil-arg-elems c))))
         (cons "removeAll" (lambda (self c)
-                            (fold-left (lambda (ch x)
-                                         (if (hashtable-contains? (hm-tbl self) x)
-                                             (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)
-                                             ch))
-                                       #f (jutil-arg-elems c))))
+                            (jutil-set-remove-all! (hashtable-size (hm-tbl self)) c
+                                                   (lambda (x) (hs-remove! self x)) (lambda () (hs->list self)))))
         (cons "retainAll" (lambda (self c)
-                            (let ((keep (jutil-arg-elems c)))
-                              (fold-left (lambda (ch x)
-                                           (if (exists (lambda (k) (objects-equals? k x)) keep)
-                                               ch
-                                               (begin (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x) #t)))
-                                         #f (hs->list self)))))
+                            (jutil-retain-all! c (lambda (x) (hs-remove! self x)) (hs->list self))))
         (cons "clone" (lambda (self) (make-hs (jhost-tag self) (hs->list self))))
         ;; HashMap$KeyIterator: fail-fast over the set's modCount
         (cons "iterator" (lambda (self) (hs-iterator self)))

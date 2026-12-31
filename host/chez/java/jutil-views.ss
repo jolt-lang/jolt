@@ -692,7 +692,7 @@
     (map (lambda (m) (cons m (host-arity-of '(0 1 2) #t (jutil-refusal m))))
          '("add" "addAll" "clear" "remove" "remove(int)" "removeAll" "removeIf" "retainAll" "replaceAll" "set"
            "sort" "addFirst" "addLast" "removeFirst" "removeLast"))
-    (list
+    (jutil-fn-rows (list
       (cons "size" (lambda (self) (->num (vector-length (jxl-vec self)))))
       (cons "isEmpty" (lambda (self) (fx=? 0 (vector-length (jxl-vec self)))))
       (cons "get" jxl-ref)
@@ -718,7 +718,7 @@
       (cons "getLast" (lambda (self) (let ((n (vector-length (jxl-vec self))))
                                        (if (fx=? 0 n) (throw-jvm 'NoSuchElementException jolt-nil) (vector-ref (jxl-vec self) (fx- n 1))))))
       ;; List.reversed: ReverseOrderListView over it, whose writes the list refuses
-      (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self #f)))))))
+      (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self #f))))))))
 (for-each (lambda (p)
             (jx-class! (car p) (cdr p))
             (register-host-methods! (car p) jx-imm-list-methods)
@@ -799,7 +799,7 @@
   (append
     (map (lambda (m) (cons m (host-arity-of '(0 1) #t (jutil-refusal m))))
          '("add" "addAll" "clear" "remove" "removeAll" "removeIf" "retainAll"))
-    (list
+    (jutil-fn-rows (list
       (cons "size" (lambda (self) (->num (vector-length (jxs-vec self)))))
       (cons "isEmpty" (lambda (self) (fx=? 0 (vector-length (jxs-vec self)))))
       (cons "contains" jxs-has?)
@@ -807,7 +807,7 @@
       (cons "iterator" (lambda (self) (jx-iter-from-list (if (string=? (jhost-tag self) "jx-set12") "jx-imm-set12-iter" "jx-imm-setn-iter")
                                                          (jxs-list self))))
       (cons "toArray" (case-lambda ((self) (cd-to-array (jxs-list self) '())) ((self a) (cd-to-array (jxs-list self) (list a)))))
-      (cons "forEach" (lambda (self f) (for-each (lambda (x) (jolt-fi-call f "accept" x)) (jxs-list self)) jolt-nil)))))
+      (cons "forEach" (lambda (self f) (for-each (lambda (x) (jolt-fi-call f "accept" x)) (jxs-list self)) jolt-nil))))))
 (for-each (lambda (p)
             (jx-class! (car p) (cdr p) '("java.util.ImmutableCollections$AbstractImmutableSet" "java.io.Serializable"))
             (register-host-methods! (car p) jx-imm-set-methods)
@@ -847,7 +847,7 @@
     (map (lambda (m) (cons m (host-arity-of '(0 1 2 3) #t (jutil-refusal m))))
          '("clear" "compute" "computeIfAbsent" "computeIfPresent" "merge" "put" "putAll" "putIfAbsent"
            "remove" "replace" "replaceAll"))
-    (list
+    (jutil-fn-rows (list
       (cons "size" (lambda (self) (->num (vector-length (vector-ref (jhost-state self) 0)))))
       (cons "isEmpty" (lambda (self) (fx=? 0 (vector-length (vector-ref (jhost-state self) 0)))))
       (cons "get" (lambda (self k) (let ((v (jxm-ref self k))) (if (eq? v cd-absent) jolt-nil v))))
@@ -863,7 +863,7 @@
                              (make-jhost "jx-imm-mapn-entryset" (vector self)))))
       (cons "forEach" (lambda (self f)
                         (for-each (lambda (k) (jolt-fi-call f "accept" k (hashtable-ref (jxm-tbl self) k jolt-nil))) (jxm-keys self))
-                        jolt-nil)))))
+                        jolt-nil))))))
 (for-each (lambda (p)
             (jx-class! (car p) (cdr p) '("java.util.ImmutableCollections$AbstractImmutableMap" "java.io.Serializable"))
             (register-host-methods! (car p) jx-imm-map-methods)

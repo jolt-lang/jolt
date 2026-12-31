@@ -118,7 +118,7 @@
                          (loop (jolt-seq (st-rest q)))
                          (jolt-seq (st-append inner (st-flat-map f (st-rest q)))))))))))
 (define (st-distinct xs)
-  (let ((seen (make-hashtable hm-hash jolt=2)))
+  (let ((seen (make-hashtable hm-hash hm-key=?)))
     (let walk ((xs xs))
       (st-lazy (lambda ()
                  (let loop ((q (jolt-seq xs)))
@@ -234,7 +234,7 @@
 (define (st-contains-key? m k) (jolt-truthy? (record-method-dispatch m "containsKey" (list->cseq (list k)))))
 ;; Group XS by (classify x) in encounter order: an alist of (key . reversed-members).
 (define (st-group classify xs)
-  (let ((tbl (make-hashtable hm-hash jolt=2)) (order '()))
+  (let ((tbl (make-hashtable hm-hash hm-key=?)) (order '()))
     (for-each (lambda (x)
                 (let ((k (classify x)))
                   (unless (hashtable-contains? tbl k) (set! order (cons k order)))

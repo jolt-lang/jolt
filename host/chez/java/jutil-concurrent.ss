@@ -54,8 +54,8 @@
 (define (vec-mod v) (vector-ref (jhost-state v) 4))
 (define (vec-mod! v) (vector-set! (jhost-state v) 4 (fxand (fx+ 1 (vec-mod v)) #x3fffffff)))
 (define vec-structural '("add" "addAll" "remove" "clear" "replaceAll" "sort" "removeFirst" "removeLast"))
-;; a change only when they remove something, as Vector's bulkRemove counts one
-(define vec-structural-if-changed '("removeAll" "retainAll" "removeIf"))
+;; a change only when it removes something, as Vector's bulkRemove counts one
+(define vec-structural-if-changed '("removeIf"))
 (define (vec-grow! v min)
   (let ((old (vec-cap v)))
     (when (> min old)
@@ -71,7 +71,7 @@
 ;; the ArrayList members a Vector answers as they are, under its lock
 (define vec-plain
   '(("size" 0) ("isEmpty" 0) ("contains" 1) ("indexOf" 1) ("lastIndexOf" 1) ("toArray" 0 1)
-    ("clear" 0) ("containsAll" 1) ("removeAll" 1) ("retainAll" 1) ("removeIf" 1)
+    ("clear" 0) ("containsAll" 1) ("removeIf" 1)
     ("forEach" 1) ("replaceAll" 1) ("sort" 1) ("getFirst" 0) ("getLast" 0) ("removeFirst" 0) ("removeLast" 0)))
 (define (vec-index-from xs x from step)
   ;; indexOf(o, index) / lastIndexOf(o, index): from INDEX in direction STEP
@@ -91,8 +91,12 @@
     (let ((i (vec-index-from (al->list (vec-al self)) x 0 1)))
       (vec-mod! self)
       (and (fx>=? i 0) (begin (al-remove-at! (vec-al self) i) #t)))))
+;; Vector's bulkRemove asks about every element before it takes one out
+(define (vec-bulk-remove doomed)
+  (lambda (self c) (jutil-need-coll c) (with-vec self (vec-call self "removeIf" (doomed c)))))
 (define vector-methods
   (append
+    (list (cons "removeAll" (vec-bulk-remove cd-asker)) (cons "retainAll" (vec-bulk-remove cd-lacks)))
     (map (lambda (m)
            (cons (car m)
                  (host-arity-of (cdr m) #t
@@ -394,6 +398,22 @@
              (ht-mod! h)
              (he-val e))
             (else (loop (he-next e) e))))))
+;; the walk forEach and replaceAll make, the first bucket first: F of each entry, after
+;; which the table must have the entries it had
+(define (ht-walk h f)
+  (let ((b (ht-buckets h)) (m (ht-mod h)))
+    (do ((i 0 (fx+ i 1))) ((fx=? i (vector-length b)) jolt-nil)
+      (let loop ((e (vector-ref b i)))
+        (when e
+          (f e)
+          (let ((next (he-next e)))
+            (unless (fx=? m (ht-mod h)) (jutil-cme!))
+            (loop next)))))))
+;; the function of a compute method, called with the table as it found it
+(define (ht-apply-checked h f . args)
+  (let* ((m (ht-mod h)) (v (apply jolt-fi-call f "apply" args)))
+    (unless (fx=? m (ht-mod h)) (jutil-cme!))
+    v))
 ;; every entry, in the Enumerator's order: the last bucket first
 (define (ht-entry-list h)
   (let ((b (ht-buckets h)))
@@ -407,7 +427,7 @@
 (define (ht-clear! h)
   (vector-fill! (ht-buckets h) #f) (ht-count! h 0) (ht-mod! h))
 (define hashtable-methods
-  (list
+  (jutil-fn-rows (list
     (cons "size" (lambda (self) (with-ht self (->num (ht-count self)))))
     (cons "isEmpty" (lambda (self) (with-ht self (fx=? 0 (ht-count self)))))
     (cons "get" (lambda (self k) (with-ht self (let ((v (ht-ref self k))) (if (eq? v cd-absent) jolt-nil v)))))
@@ -461,7 +481,7 @@
                               (with-ht self
                                 (let ((cur (ht-ref self k)))
                                   (if (eq? cur cd-absent)
-                                      (let ((nv (jolt-fi-call f "apply" k)))
+                                      (let ((nv (ht-apply-checked self f k)))
                                         (unless (jolt-nil? nv) (ht-put! self k nv))
                                         nv)
                                       cur)))))
@@ -470,13 +490,13 @@
                                  (let ((cur (ht-ref self k)))
                                    (if (eq? cur cd-absent)
                                        jolt-nil
-                                       (let ((nv (jolt-fi-call f "apply" k cur)))
+                                       (let ((nv (ht-apply-checked self f k cur)))
                                          (if (jolt-nil? nv) (ht-remove! self k) (ht-put! self k nv))
                                          nv))))))
     (cons "compute" (lambda (self k f)
                       (with-ht self
                         (let* ((cur (ht-ref self k))
-                               (nv (jolt-fi-call f "apply" k (if (eq? cur cd-absent) jolt-nil cur))))
+                               (nv (ht-apply-checked self f k (if (eq? cur cd-absent) jolt-nil cur))))
                           (cond ((not (jolt-nil? nv)) (ht-put! self k nv) nv)
                                 ((not (eq? cur cd-absent)) (ht-remove! self k) jolt-nil)
                                 (else jolt-nil))))))
@@ -485,24 +505,19 @@
                     (jxc-npe-if-nil! f)
                     (with-ht self
                       (let* ((cur (ht-ref self k))
-                             (nv (if (eq? cur cd-absent) v (jolt-fi-call f "apply" cur v))))
+                             (nv (if (eq? cur cd-absent) v (ht-apply-checked self f cur v))))
                         (if (jolt-nil? nv)
                             (begin (ht-remove! self k) jolt-nil)
                             (begin (ht-put! self k nv) nv))))))
     (cons "forEach" (lambda (self f)
                       (with-ht self
-                        (let ((m (ht-mod self)))
-                          (for-each (lambda (e) (jolt-fi-call f "accept" (he-key e) (he-val e))) (ht-entry-list self))
-                          (unless (fx=? m (ht-mod self)) (throw-jvm 'ConcurrentModificationException jolt-nil))))
-                      jolt-nil))
+                        (ht-walk self (lambda (e) (jolt-fi-call f "accept" (he-key e) (he-val e)))))))
     (cons "replaceAll" (lambda (self f)
                          (with-ht self
-                           (for-each (lambda (e)
-                                       (let ((nv (jolt-fi-call f "apply" (he-key e) (he-val e))))
-                                         (jxc-npe-if-nil! nv)
-                                         (vector-set! e 2 nv)))
-                                     (ht-entry-list self)))
-                         jolt-nil))))
+                           (ht-walk self (lambda (e)
+                                           (let ((nv (jolt-fi-call f "apply" (he-key e) (he-val e))))
+                                             (jxc-npe-if-nil! nv)
+                                             (vector-set! e 2 nv))))))))))
 (jx-class! "jx-hashtable" "java.util.Hashtable" '("java.util.Dictionary" "java.util.Map" "java.lang.Cloneable" "java.io.Serializable"))
 (jch-register-supers! "java.util.Dictionary" '())
 (register-host-methods! "jx-hashtable" hashtable-methods)
@@ -1024,7 +1039,7 @@
     (vector-set! (jhost-state p) 0 (if (fx=? 0 (vector-length v)) (make-vector 1 jolt-nil) v))
     (pq-n! p (vector-length v))))
 (define priority-queue-methods
-  (list
+  (jutil-fn-rows (list
     (cons "add" (lambda (self x) (pq-offer! self x)))
     (cons "offer" (lambda (self x) (pq-offer! self x)))
     (cons "poll" (lambda (self) (pq-poll! self)))
@@ -1049,9 +1064,9 @@
                         (for-each (lambda (x) (jolt-fi-call f "accept" x)) (pq-list self))
                         (unless (fx=? m (pq-mod self)) (throw-jvm 'ConcurrentModificationException jolt-nil)))
                       jolt-nil))
-    (cons "removeIf" (lambda (self f) (when (jolt-nil? f) (jx-npe)) (pq-bulk-remove! self (lambda (x) (jolt-fi-call f "test" x)))))
-    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (pq-bulk-remove! self (lambda (x) (cd-truthy? (cd-call c "contains" x))))))
-    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (pq-bulk-remove! self (lambda (x) (not (cd-truthy? (cd-call c "contains" x)))))))))
+    (cons "removeIf" (lambda (self f) (pq-bulk-remove! self (lambda (x) (jolt-fi-call f "test" x)))))
+    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (pq-bulk-remove! self (cd-asker c))))
+    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (pq-bulk-remove! self (cd-lacks c)))))))
 (jx-class! "jx-priority-queue" "java.util.PriorityQueue" '("java.util.AbstractQueue" "java.io.Serializable"))
 (jch-register-supers! "java.util.AbstractQueue" '("java.util.AbstractCollection" "java.util.Queue"))
 (register-host-methods! "jx-priority-queue" priority-queue-methods)
@@ -1291,7 +1306,7 @@
     (with-cl q (for-each (lambda (x) (cl-link-last! q x)) xs))
     (pair? xs)))
 (define (cl-common-methods itr-tag)
-  (list
+  (jutil-fn-rows (list
     (cons "size" (lambda (self) (->num (cl-count self))))
     (cons "isEmpty" (lambda (self) (not (with-cl self (cl-first-node self)))))
     (cons "contains" (lambda (self x) (and (not (jolt-nil? x)) (with-cl self (cl-find self x #t)) #t)))
@@ -1300,14 +1315,14 @@
     (cons "addAll" (lambda (self c) (cl-add-all! self c)))
     (cons "clear" (lambda (self) (with-cl self (let loop () (let ((n (cl-first-node self))) (when n (cl-unlink! n) (loop))))) jolt-nil))
     (cons "forEach" (lambda (self f) (for-each (lambda (x) (jolt-fi-call f "accept" x)) (cl-list self)) jolt-nil))
-    (cons "removeIf" (lambda (self f) (when (jolt-nil? f) (jx-npe)) (cl-bulk-remove! self (lambda (x) (jolt-fi-call f "test" x)))))
-    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cl-bulk-remove! self (lambda (x) (cd-truthy? (cd-call c "contains" x))))))
-    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (cl-bulk-remove! self (lambda (x) (not (cd-truthy? (cd-call c "contains" x)))))))
+    (cons "removeIf" (lambda (self f) (cl-bulk-remove! self (lambda (x) (jolt-fi-call f "test" x)))))
+    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cl-bulk-remove! self (cd-asker c))))
+    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (cl-bulk-remove! self (cd-lacks c))))
     (cons "offer" (lambda (self x) (with-cl self (cl-link-last! self x)) #t))
     (cons "add" (lambda (self x) (with-cl self (cl-link-last! self x)) #t))
     (cons "poll" (lambda (self) (cl-or-nil (cl-take! self #t))))
     (cons "peek" (lambda (self) (cl-or-nil (cl-peek self #t))))
-    (cons "element" (lambda (self) (cl-or-throw (cl-peek self #t))))))
+    (cons "element" (lambda (self) (cl-or-throw (cl-peek self #t)))))))
 (define clq-methods
   (append (cl-common-methods "jx-clq-itr")
           (list (cons "remove" (case-lambda
@@ -1386,15 +1401,20 @@
 ;; the list itself indexes its array, so a bad index is the array's exception
 (define (cow-aindex! i n) (unless (and (fx>=? i 0) (fx<? i n)) (throw-jvm 'ArrayIndexOutOfBoundsException (string-append "Index " (number->string i) " out of bounds for length " (number->string n)))))
 (define (cow-add-index! i n) (unless (and (fx>=? i 0) (fx<=? i n)) (throw-jvm 'IndexOutOfBoundsException (string-append "Index: " (number->string i) ", Size: " (number->string n)))))
+;; V without the elements from FROM up to TO that are DOOMED?, or #f when none is
+(define (cow-without v from to doomed?)
+  (let loop ((i 0) (kept '()))
+    (cond ((fx=? i (vector-length v)) (and (fx<? (length kept) i) (list->vector (reverse kept))))
+          ((and (fx>=? i from) (fx<? i to) (jolt-truthy? (doomed? (vector-ref v i)))) (loop (fx+ i 1) kept))
+          (else (loop (fx+ i 1) (cons (vector-ref v i) kept))))))
 (define (cow-remove-if! l doomed?)
   ;; the test runs on a snapshot outside the lock; the write publishes only if
   ;; nothing changed meanwhile, else it tests again — removeIf is atomic on the JDK
   (let retry ()
-    (let* ((v (cow-vec l)) (keep (filter (lambda (x) (not (jolt-truthy? (doomed? x)))) (vector->list v))))
-      (if (fx=? (length keep) (vector-length v))
-          #f
-          (or (with-cow l (and (eq? v (cow-vec l)) (begin (cow-publish! l (list->vector keep)) #t)))
-              (retry))))))
+    (let* ((v (cow-vec l)) (new (cow-without v 0 (vector-length v) doomed?)))
+      (and new
+           (or (with-cow l (and (eq? v (cow-vec l)) (begin (cow-publish! l new) #t)))
+               (retry))))))
 (define (cow-add-if-absent! l x)
   (with-cow l (let ((v (cow-vec l)))
                 (if (fx>=? (cow-index-of v x 0 (vector-length v)) 0) #f
@@ -1403,7 +1423,7 @@
   (with-cow l (let* ((v (cow-vec l)) (i (cow-index-of v x 0 (vector-length v))))
                 (and (fx>=? i 0) (begin (cow-publish! l (cow-delete v i)) #t)))))
 (define cow-list-methods
-  (list
+  (jutil-fn-rows (list
     (cons "size" (lambda (self) (->num (cow-n self))))
     (cons "isEmpty" (lambda (self) (fx=? 0 (cow-n self))))
     (cons "get" (lambda (self i) (let ((v (cow-vec self)) (i (jnum->exact i))) (cow-aindex! i (vector-length v)) (vector-ref v i))))
@@ -1422,12 +1442,12 @@
                                                (cow-publish! self (cow-insert (cow-vec self) i (list x))))) jolt-nil)))
     (cons "addAll" (case-lambda
                      ((self c) (let ((xs (jutil-arg-elems c)))
-                                 (with-cow self (cow-publish! self (cow-insert (cow-vec self) (cow-n self) xs)))
-                                 (pair? xs)))
+                                 (and (pair? xs)
+                                      (with-cow self (cow-publish! self (cow-insert (cow-vec self) (cow-n self) xs)) #t))))
                      ((self i c) (let ((xs (jutil-arg-elems c)))
                                    (with-cow self (let ((i (jnum->exact i))) (cow-add-index! i (cow-n self))
-                                                    (cow-publish! self (cow-insert (cow-vec self) i xs))))
-                                   (pair? xs)))))
+                                                    (and (pair? xs)
+                                                         (begin (cow-publish! self (cow-insert (cow-vec self) i xs)) #t))))))))
     (cons "addIfAbsent" (lambda (self x) (cow-add-if-absent! self x)))
     (cons "addAllAbsent" (lambda (self c)
                            (let ((xs (jutil-arg-elems c)))
@@ -1452,9 +1472,9 @@
                           ((self x i) (let ((v (cow-vec self)) (i (jnum->exact i)))
                                         (when (fx>=? i (vector-length v)) (cow-aindex! i (vector-length v)))
                                         (->num (cow-last-index-of v x i))))))
-    (cons "removeIf" (lambda (self f) (when (jolt-nil? f) (jx-npe)) (cow-remove-if! self (lambda (x) (jolt-fi-call f "test" x)))))
-    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (lambda (x) (cd-truthy? (cd-call c "contains" x))))))
-    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (lambda (x) (not (cd-truthy? (cd-call c "contains" x)))))))
+    (cons "removeIf" (lambda (self f) (cow-remove-if! self (lambda (x) (jolt-fi-call f "test" x)))))
+    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (cd-asker c))))
+    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (cd-lacks c))))
     (cons "replaceAll" (lambda (self f)
                          (with-cow self
                            (let* ((old (cow-vec self)) (n (vector-length old)) (new (make-vector n jolt-nil)))
@@ -1490,7 +1510,7 @@
                                                       (cow-publish! self (cow-delete v (fx- n 1))) (vector-ref v (fx- n 1))))))
     (cons "addFirst" (lambda (self x) (with-cow self (cow-publish! self (cow-insert (cow-vec self) 0 (list x)))) jolt-nil))
     (cons "addLast" (lambda (self x) (with-cow self (cow-publish! self (cow-insert (cow-vec self) (cow-n self) (list x)))) jolt-nil))
-    (cons "clone" (lambda (self) (make-jhost "jx-cow-list" (vector (cow-vec self) (make-monitor)))))))
+    (cons "clone" (lambda (self) (make-jhost "jx-cow-list" (vector (cow-vec self) (make-monitor))))))))
 (jx-class! "jx-cow-list" "java.util.concurrent.CopyOnWriteArrayList" '("java.util.List" "java.util.RandomAccess" "java.lang.Cloneable" "java.io.Serializable"))
 (register-host-methods! "jx-cow-list" cow-list-methods)
 (jx-register! "jx-cow-list" 'ralist cow-list cow-n #f #f)
@@ -1535,9 +1555,23 @@
 (define (cows-resync! s dn) (vector-set! (jhost-state s) 2 (fx+ (cows-n s) dn)) (vector-set! (jhost-state s) 3 (cow-vec (cows-l s))))
 (define (cows-elems s) (cows-check! s) (let ((v (cow-vec (cows-l s)))) (let loop ((i (fx- (cows-n s) 1)) (acc '())) (if (fx<? i 0) acc (loop (fx- i 1) (cons (vector-ref v (fx+ (cows-off s) i)) acc))))))
 (define (cows-locked s thunk) (with-cow (cows-l s) (cows-check! s) (thunk)))
+;; every element is asked about with no lock held, and none goes if the list was written
+;; meanwhile
+(define (cows-remove-if! s doomed?)
+  (cows-check! s)
+  (let* ((v (cow-vec (cows-l s))) (new (cow-without v (cows-off s) (fx+ (cows-off s) (cows-n s)) doomed?)))
+    (cows-locked s
+      (lambda ()
+        (and new
+             (begin (cow-publish! (cows-l s) new)
+                    (cows-resync! s (fx- (vector-length new) (vector-length v)))
+                    #t))))))
 (jx-class! "jx-cow-sublist" "java.util.concurrent.CopyOnWriteArrayList$COWSubList" '("java.util.List" "java.util.RandomAccess"))
 (register-host-methods! "jx-cow-sublist"
   (list (cons "size" (lambda (self) (cows-check! self) (->num (cows-n self))))
+        (cons "removeIf" (lambda (self p) (when (jolt-nil? p) (jx-npe)) (cows-remove-if! self (lambda (x) (jolt-fi-call p "test" x)))))
+        (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cows-remove-if! self (cd-asker c))))
+        (cons "retainAll" (lambda (self c) (jutil-need-coll c) (cows-remove-if! self (cd-lacks c))))
         (cons "get" (lambda (self i) (cows-check! self) (let ((i (jnum->exact i))) (cow-index! i (cows-n self)) (vector-ref (cow-vec (cows-l self)) (fx+ (cows-off self) i)))))
         (cons "set" (lambda (self i x) (cows-locked self (lambda () (let ((i (jnum->exact i))) (cow-index! i (cows-n self))
                                                                        (let ((old (jx-call (cows-l self) "set" (list (->num (fx+ (cows-off self) i)) x)))) (cows-resync! self 0) old))))))
@@ -1563,7 +1597,7 @@
 (jx-register! "jx-cow-sublist-itr" 'iter (lambda (it) (list-tail (vector->list (cowi-v it)) (cowi-i it))) #f #f #f)
 ;; CopyOnWriteArraySet: a CopyOnWriteArrayList in which add is addIfAbsent.
 (define cow-set-methods
-  (list
+  (jutil-fn-rows (list
     (cons "size" (lambda (self) (->num (cow-n self))))
     (cons "isEmpty" (lambda (self) (fx=? 0 (cow-n self))))
     (cons "contains" (lambda (self x) (let ((v (cow-vec self))) (fx>=? (cow-index-of v x 0 (vector-length v)) 0))))
@@ -1577,13 +1611,13 @@
                            (pair? new))))))
     (cons "remove" cow-remove-element)
     (cons "clear" (lambda (self) (with-cow self (cow-publish! self (vector))) jolt-nil))
-    (cons "removeIf" (lambda (self f) (when (jolt-nil? f) (jx-npe)) (cow-remove-if! self (lambda (x) (jolt-fi-call f "test" x)))))
-    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (lambda (x) (cd-truthy? (cd-call c "contains" x))))))
-    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (lambda (x) (not (cd-truthy? (cd-call c "contains" x)))))))
+    (cons "removeIf" (lambda (self f) (cow-remove-if! self (lambda (x) (jolt-fi-call f "test" x)))))
+    (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (cd-asker c))))
+    (cons "retainAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (cd-lacks c))))
     (cons "containsAll" (lambda (self c) (let ((v (cow-vec self))) (for-all (lambda (x) (fx>=? (cow-index-of v x 0 (vector-length v)) 0)) (jutil-arg-elems c)))))
     (cons "forEach" (lambda (self f) (vector-for-each (lambda (x) (jolt-fi-call f "accept" x)) (cow-vec self)) jolt-nil))
     (cons "toArray" (jxc-to-array cow-list))
-    (cons "iterator" (lambda (self) (make-jhost "jx-cow-itr" (vector (cow-vec self) 0))))))
+    (cons "iterator" (lambda (self) (make-jhost "jx-cow-itr" (vector (cow-vec self) 0)))))))
 (jx-class! "jx-cow-set" "java.util.concurrent.CopyOnWriteArraySet" '("java.util.AbstractSet" "java.io.Serializable"))
 (register-host-methods! "jx-cow-set" cow-set-methods)
 (jx-register! "jx-cow-set" 'set cow-list cow-n

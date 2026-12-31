@@ -531,14 +531,14 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
 ;; cells (collections.ss's jolt-coll-hash reads this). Plain arithmetic where
 ;; the Chez copy uses its hash-fx operators — the documented per-host split.
 (define (pvec-hasheq-cached p)
-  (let ((c (pvec-hasheq p)))
+  (let ((c (hash-slot-hasheq (pvec-hasheq p))))
     (if (and (fixnum? c) (not (= c 0)))
         c
         (let ((n (pvec-count p)))
           (let loop ((i 0) (h 1))
             (if (= i n)
                 (let ((r (mix-coll-hash h n)))
-                  (pvec-hasheq-set! p r)
+                  (pvec-hasheq-set! p (hash-slot-with-hasheq (pvec-hasheq p) r))
                   r)
                 (let-values (((leaf off) (pv-leaf-for p i)))
                   (let ((run (min (- (vector-length leaf) off) (- n i))))
@@ -553,15 +553,25 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
 ;; never change, so the ordered hash of a head is fixed once computed.
 (define seq-hasheq-tbl (make-weak-eq-hashtable))
 (define seq-hasheq-mu (make-mutex))
+;; Its values are what a collection's hasheq slot holds (values.ss hash-slot-hasheq).
+(define (seq-hash-slot x) (jolt-with-mutex seq-hasheq-mu (hashtable-ref seq-hasheq-tbl x 0)))
+(define (seq-hash-slot! x with h)
+  (jolt-with-mutex seq-hasheq-mu
+    (hashtable-set! seq-hasheq-tbl x (with (hashtable-ref seq-hasheq-tbl x 0) h)))
+  h)
 (define (seq-hasheq-cached x)
   (if (or (cseq? x) (jolt-lazyseq? x))
-      (or (jolt-with-mutex seq-hasheq-mu (hashtable-ref seq-hasheq-tbl x #f))
-          (let ((h (let ((s (jolt-seq x)))
-                     (seq-hash-refuse-unbounded! s)
-                     (hash-ordered s))))
-            (jolt-with-mutex seq-hasheq-mu (hashtable-set! seq-hasheq-tbl x h))
-            h))
+      (let ((c (hash-slot-hasheq (seq-hash-slot x))))
+        (if (not (eqv? c 0)) c
+            (seq-hash-slot! x hash-slot-with-hasheq
+                            (let ((s (jolt-seq x)))
+                              (seq-hash-refuse-unbounded! s)
+                              (hash-ordered s)))))
       (hash-ordered (jolt-seq x))))
+;; Its hashCode, which COMPUTE answers when it is not known.
+(define (seq-hashcode-cached x compute)
+  (or (hash-slot-hashcode (seq-hash-slot x))
+      (seq-hash-slot! x hash-slot-with-hashcode (compute))))
 
 ;; ============================================================================
 ;; jolt-hasheq — the top-level dispatch (mirrors Util.hasheq).
@@ -626,23 +636,23 @@ function joltSymbolHash(ns, name) { return joltHashCombine(joltM3Chars(name), jo
     ((jolt-sequential? x) (hash-ordered (jolt-seq x)))
     ;; Collections (map/set) → hashUnordered (Murmur3.hashUnordered)
     ((pmap? x)
-     (or (and (not (= 0 (pmap-hasheq x))) (pmap-hasheq x))
+     (or (let ((c (hash-slot-hasheq (pmap-hasheq x)))) (and (not (= 0 c)) c))
          (let* ((result (pmap-fold x
                          (lambda (k v acc)
                            (cons (add32 (car acc) (entry-hasheq k v))
                                  (+ (cdr acc) 1)))
                          (cons 0 0)))
                 (h (mix-coll-hash (car result) (cdr result))))
-           (pmap-hasheq-set! x h)
+           (pmap-hasheq-set! x (hash-slot-with-hasheq (pmap-hasheq x) h))
            h)))
     ((pset? x)
-     (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
+     (or (let ((c (hash-slot-hasheq (pset-hasheq x)))) (and (not (= 0 c)) c))
          (let* ((result (pset-fold x
                          (lambda (e acc) (cons (+ (car acc) (jolt-hasheq e))
                                                (+ (cdr acc) 1)))
                          (cons 0 0)))
                 (h (mix-coll-hash (car result) (cdr result))))
-           (pset-hasheq-set! x h)
+           (pset-hasheq-set! x (hash-slot-with-hasheq (pset-hasheq x) h))
            h)))
     ((jolt-identity-hashed? x) (jolt-identity-hasheq x))
     (else (equal-hash x))))

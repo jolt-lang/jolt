@@ -143,10 +143,11 @@
 ;;
 ;; The slot is the cache because the jrec LAYOUT is image-format surface — adding
 ;; a field means bumping every family tag — so there is nowhere else to put it.
-;; A type with a declared hasheq/hashCode never fills it. The write is a plain
-;; fixnum store with no lock: racing writers compute the same value (a structural
-;; hash is deterministic, and the identity table answers one id per object), so a
-;; double store is benign. The slot never travels — the image dump starts it
+;; A type with a declared hasheq/hashCode never fills it with that one. It is written
+;; with no lock: racing writers compute the same value (a structural hash is
+;; deterministic, and the identity table answers one id per object), so a double store
+;; is benign, and one that loses the other hash (values.ss hash-slot-hasheq) has it
+;; computed again. The slot never travels — the image dump starts it
 ;; unset (state-image.ss), the way the JVM marks __hasheq transient.
 ;; Only a plain record's equality is sure to follow its hash (values.ss hasheq-agrees?).
 (define (jrec-hasheq-slow x)
@@ -156,10 +157,10 @@
            => (lambda (m) (declared-hash-int (jolt-site-kept (m x)))))
           (else
            (let ((h (if (vector-ref ifc 3) (jrec-hash x) (jolt-identity-hasheq x))))
-             (jrec-hasheq-set! x h)
+             (jrec-hasheq-set! x (hash-slot-with-hasheq (jrec-hasheq x) h))
              h)))))
 (define (jrec-hasheq-fast x)
-  (let ((h (jrec-hasheq x)))
+  (let ((h (hash-slot-hasheq (jrec-hasheq x))))
     (if (eqv? h 0) (jrec-hasheq-slow x) h)))
 ;; get on a jrec: a real field reads raw (so a deftype method's own field bindings,
 ;; compiled to (get inst :field), never recurse); a NON-field key on a deftype that

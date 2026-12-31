@@ -1333,11 +1333,13 @@
        (let ((h (if (vector-ref ifc 3)
                     (jrec-hash x)
                     (jolt-identity-hasheq x))))
-         (jrec-hasheq-set! x h)
+         (jrec-hasheq-set!
+           x
+           (hash-slot-with-hasheq (jrec-hasheq x) h))
          h)))))
 
 (define (jrec-hasheq-fast x)
-  (let ((h (jrec-hasheq x)))
+  (let ((h (hash-slot-hasheq (jrec-hasheq x))))
     (if (eqv? h 0) (jrec-hasheq-slow x) h)))
 
 (define jrec-cl rec-coll-method)
@@ -5040,11 +5042,7 @@
            "")
        (keyword-t-name obj)))
     ((and (null? rest) (string=? method-name "hashCode"))
-     (jolt-s32
-       (+ (java-symbol-hash
-            (keyword-t-name obj)
-            (keyword-t-ns obj))
-          2654435769)))
+     (java-keyword-hash obj))
     ((and (pair? rest)
           (null? (cdr rest))
           (string=? method-name "equals"))
@@ -5282,6 +5280,7 @@
   (let ((empty? (jolt-nil? (jolt-seq obj))))
     (cond
       ((string=? method-name "removeIf")
+       (jutil-need-arg (car rest))
        (if (and (not empty?)
                 (let loop ((s (jolt-seq obj)))
                   (and (not (jolt-nil? s))
@@ -5293,14 +5292,17 @@
                            (loop (seq-step s))))))
            (throw-jvm 'UnsupportedOperationException jolt-nil)
            #f))
+      ((string=? method-name "replaceAll")
+       (jutil-need-arg (car rest))
+       (if empty?
+           jolt-nil
+           (throw-jvm 'UnsupportedOperationException jolt-nil)))
       ((not empty?)
        (throw-jvm 'UnsupportedOperationException jolt-nil))
       ((or (string=? method-name "removeFirst")
            (string=? method-name "removeLast"))
        (throw-jvm 'NoSuchElementException jolt-nil))
-      ((or (string=? method-name "replaceAll")
-           (string=? method-name "sort"))
-       jolt-nil)
+      ((string=? method-name "sort") jolt-nil)
       (else
        (throw-jvm 'UnsupportedOperationException jolt-nil)))))
 

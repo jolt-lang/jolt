@@ -585,6 +585,32 @@
              #(churn c4)
              "taking the first element out of a java.util collection through its iterator is linear in it (hm-order-drop!, java/host-static-classes.ss)"))
 
+    ;; removeAll and retainAll ask the collection they are given about each element,
+    ;; which costs a hash set one lookup and a list a search through it. Neither may
+    ;; make the call quadratic: a list is asked through a table of its elements. Nothing
+    ;; is removed, so every arm finds the collection as it was; the arm over the small
+    ;; ones makes four calls, as many elements as the other's one.
+    (let [bulk (fn [n]
+                 (let [xs (vec (range n)) others (vec (range n (* 2 n)))]
+                   {:colls [(java.util.HashSet. xs) (java.util.LinkedHashSet. xs) (java.util.TreeSet. xs) (java.util.ArrayList. xs)
+                            (java.util.ArrayDeque. xs) (java.util.Vector. xs) (java.util.concurrent.CopyOnWriteArrayList. xs)
+                            (.keySet (java.util.HashMap. (zipmap xs xs)))]
+                    :same [xs (java.util.HashSet. xs) (java.util.ArrayList. xs)]
+                    :other [others (java.util.HashSet. others) (java.util.ArrayList. others)]}))
+          k1 (quot n1 25) b1 (bulk k1) b4 (bulk (quot n2 25))
+          calls (fn [{:keys [colls same other]} times]
+                  (dotimes [_ times]
+                    (doseq [c colls s same] (.retainAll c s))
+                    (doseq [c colls o other] (.removeAll c o))))]
+      (calls b1 1)
+      (when-not (every? #(= (range k1) (sort (seq %))) (:colls b1))
+        (println "FAIL complexity java-bulk: wrong values before timing")
+        (System/exit 1))
+      (judge "retainAll of java colls"
+             #(calls b1 4)
+             #(calls b4 1)
+             "removeAll or retainAll looks through the whole of its argument for each element (cd-asker, java/jutil-colls.ss)"))
+
     (if (pos? @failures)
       (do (println (str "complexity: " @failures " section(s) failed"))
           (System/exit 1))
