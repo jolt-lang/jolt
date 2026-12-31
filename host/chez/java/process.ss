@@ -182,7 +182,7 @@
 ;; Bridge to jolt.io-poller/cancel!: a port being shut wakes every wait on its fd,
 ;; parked fiber or blocked thread, and makes any later wait return at once until
 ;; the release forgets the fd. Without it a thread blocked in the poller's private
-;; wait never learned of the shut, and a fiber that registered just after the shut
+;; wait never learned of the shut, and a fiber that was on its way to register
 ;; slept on a quiet pipe for good. Same loaded check as proc-poller-forget!.
 (define (proc-poller-cancel! fd)
   (when (proc-poller-loaded?)
@@ -254,11 +254,10 @@
 
 ;; --- shell command construction ----------------------------------------------
 (define (proc-sh-quote s)      ; single-quote a token for /bin/sh
-  (let ((s (jolt-str-piece s)))
-    (string-append "'"
-      (apply string-append
-        (map (lambda (c) (if (char=? c #\') "'\\''" (string c))) (string->list s)))
-      "'")))
+  (string-append "'"
+    (apply string-append
+      (map (lambda (c) (if (char=? c #\') "'\\''" (string c))) (string->list s)))
+    "'"))
 
 (define (proc-join sep xs)
   (if (null? xs) ""
@@ -362,7 +361,7 @@
     ((= (string-length prog) 0) #f)
     ((char=? (string-ref prog 0) #\/) (and (proc-direct-candidate? prog) prog))
     ((proc-has-separator-for? #f prog)
-     (let ((p (proc-path-join-for #f (or dir (current-directory)) prog)))
+     (let ((p (proc-path-join-for #f (or dir (process-directory)) prog)))
        (and (proc-direct-candidate? p) p)))
     (else
      (let loop ((dirs (proc-path-entries-for #f (getenv "PATH"))))
@@ -377,14 +376,13 @@
                       ;; found but not exec'able as an image: the shell decides
                       ((file-exists? p) #f)
                       (else (loop (cdr dirs)))))))))))
-(define (proc-render-arg s) (jolt-str-piece s))
 
 ;; What a spawn runs: the program path, its argv, its environment (an alist),
 ;; the directory to start in (or #f), and whether stderr is stdout (dup2 1 2).
-;; proc-spawn-spec fills in the last two from the builder: what a failure to
-;; start says it could not run.
+;; proc-spawn-spec fills in what a failure to start says it could not run, and
+;; proc-spawn-failed! the errno of that failure.
 (define (make-proc-spawn-spec path argv env dir merge? files)
-  (vector path argv env dir merge? files ""))
+  (vector path argv env dir merge? files "" #f))
 (define (proc-spec-path s) (vector-ref s 0))
 (define (proc-spec-argv s) (vector-ref s 1))
 (define (proc-spec-env s)  (vector-ref s 2))
@@ -395,6 +393,8 @@
 (define (proc-spec-files s) (vector-ref s 5))
 ;; `Cannot run program "x" (in directory "d")`, the head of every start() failure
 (define (proc-spec-what s) (vector-ref s 6))
+;; EMFILE or ENFILE: no descriptor was to be had. The same numbers everywhere.
+(define (proc-spec-no-fds? s) (memv (vector-ref s 7) '(23 24)))
 
 ;; The file redirects go in here too, though the command line redirects as well:
 ;; the parent opening them is what makes an unopenable target throw from start()
@@ -412,14 +412,13 @@
          (dir (proc-effective-dir (proc-pb-dir st)))
          (env-map (proc-pb-env st))
          (files (proc-redirect-files st)))
-    (and (pair? cmd)
-         (not (proc-via-shell-forced?))
+    (and (not (proc-via-shell-forced?))
          (or (null? files) proc-open-flags)
          (or (not dir) proc-fa-chdir)
-         (let ((path (proc-resolve-direct (proc-render-arg (car cmd)) dir)))
+         (let ((path (proc-resolve-direct (car cmd) dir)))
            (and path
                 (make-proc-spawn-spec
-                  path (map proc-render-arg cmd)
+                  path cmd
                   (proc-env-with-pwd
                     (if env-map (proc-env-map-pairs env-map) (proc-child-env-pairs))
                     dir)
@@ -461,25 +460,18 @@
   (and proc-open-flags
        (jolt-foreign-proc-collect-safe (__varargs_after 2) "open" '(cstring int int) 'int)))
 (define proc-c-strerror (jolt-foreign-proc-safe "strerror" '(int) 'string))
-;; Open every file in FILES -> ((fd . opened-fd) ...), or throw the JDK's
-;; IOException naming the path as given. A relative path is the user's
-;; directory's, as a File is (user.dir), not the child's :dir.
-(define (proc-open-redirect-files files what)
-  (let loop ((fs files) (acc '()))
+;; Open every file redirect of SPEC -> ((fd . opened-fd) ...), each fd told to OWN!,
+;; or throw the JDK's IOException naming the path as given. A relative path is the
+;; user's directory's, as a File is (user.dir), not the child's :dir.
+(define (proc-open-redirect-files spec own!)
+  (let loop ((fs (proc-spec-files spec)) (acc '()))
     (if (null? fs)
         (reverse acc)
-        (let* ((fd (car (car fs))) (kind (cadr (car fs))) (given (caddr (car fs)))
-               (path (if (eq? kind 'discard) "/dev/null" (jfile-abs given))))
-          (let-values (((r err) (io-call+errno (proc-c-open path (proc-open-flags kind) #o666))))
-            (if (< r 0)
-                (begin
-                  (for-each (lambda (p) (proc-c-close (cdr p))) acc)
-                  (throw-jvm (quote java.io.IOException)
-                    (string-append what ": "
-                                   (if (eq? kind 'discard) "/dev/null" given) " ("
-                                   (or (and proc-c-strerror (proc-c-strerror err)) "open failed")
-                                   ")")))
-                (loop (cdr fs) (cons (cons fd r) acc))))))))
+        (let* ((fd (car (car fs))) (kind (cadr (car fs)))
+               (given (if (eq? kind 'discard) "/dev/null" (caddr (car fs)))))
+          (let-values (((r err) (io-call+errno (proc-c-open (jfile-abs given) (proc-open-flags kind) #o666))))
+            (when (< r 0) (proc-spawn-failed! spec err given))
+            (loop (cdr fs) (cons (cons fd (own! r)) acc)))))))
 ;; The shell's `cd` set PWD for the child, and a child that asks for its
 ;; directory by $PWD (pwd, any shell) answered the directory as given rather than
 ;; its resolved path (/var/... rather than /private/var/... on macOS). A chdir
@@ -499,28 +491,32 @@
 (define (proc-cannot-run-what st)
   (let ((cmd (proc-pb-cmd st)) (dir (proc-pb-dir st)))
     (string-append "Cannot run program \""
-                   (if (pair? cmd) (proc-render-arg (car cmd)) "")
+                   (car cmd)
                    "\""
                    (if dir (string-append " (in directory \"" dir "\")") ""))))
 ;; The cause the JDK gives for a start that never reaches the program: KIND is
-;; no-program, no-dir (the start directory is missing) or not-dir (it is a
-;; file). POSIX words it as errno and strerror; Windows words a bad directory
-;; as CreateProcess's error code and its FormatMessage text. A missing program
-;; keeps the POSIX wording there, which it has always had.
+;; no-program, no-access (it may not be executed), no-dir (the start directory is
+;; missing) or not-dir (it is a file). POSIX words it as errno and strerror, as the
+;; JDK did up to 20; Windows words it as CreateProcess's error code and its
+;; FormatMessage text. A missing program keeps the POSIX wording there, which it
+;; has always had.
 (define proc-bad-start-cause
   (if (eq? (sa-os-family) 'windows)
       (lambda (kind)
         (case kind
           ((no-program) "error=2, No such file or directory")
+          ((no-access) "CreateProcess error=5, Access is denied")
           (else "CreateProcess error=267, The directory name is invalid")))
       (lambda (kind)
         (case kind
+          ((no-access) "error=13, Permission denied")
           ((not-dir) "error=20, Not a directory")
           (else "error=2, No such file or directory")))))
 ;; The cause of a failed spawn as the JDK words it: errno and strerror.
 (define (proc-errno-cause err)
-  (string-append "error=" (number->string err) ", "
-                 (or (and proc-c-strerror (proc-c-strerror err)) "Unknown error")))
+  (string-append "error=" (number->string err) ", " (proc-strerror err "Unknown error")))
+(define (proc-strerror err default)
+  (or (and proc-c-strerror (proc-c-strerror err)) default))
 
 ;; --- java.lang.ProcessBuilder$Redirect ---------------------------------------
 ;; state: #(kind file) — kind in {inherit discard pipe write append read}.
@@ -536,13 +532,16 @@
 (define proc-redirect-inherit (make-proc-redirect 'inherit #f))
 (define proc-redirect-pipe (make-proc-redirect 'pipe #f))
 
+(define (proc-redirect-over kind f)
+  (when (jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
+  (make-proc-redirect kind (file-path-of f)))
 (define proc-redirect-statics
   (list (cons "INHERIT" proc-redirect-inherit)
         (cons "DISCARD" (make-proc-redirect 'discard #f))
         (cons "PIPE"    proc-redirect-pipe)
-        (cons "to"       (lambda (f) (make-proc-redirect 'write  (file-path-of f))))
-        (cons "appendTo" (lambda (f) (make-proc-redirect 'append (file-path-of f))))
-        (cons "from"     (lambda (f) (make-proc-redirect 'read   (file-path-of f))))))
+        (cons "to"       (lambda (f) (proc-redirect-over 'write f)))
+        (cons "appendTo" (lambda (f) (proc-redirect-over 'append f)))
+        (cons "from"     (lambda (f) (proc-redirect-over 'read f)))))
 ;; register-class-statics! mirrors the FQN table to the short name, so a single
 ;; call serves both java.lang.ProcessBuilder$Redirect/… and ProcessBuilder$Redirect/….
 (register-class-statics! "java.lang.ProcessBuilder$Redirect" proc-redirect-statics)
@@ -559,6 +558,12 @@
 ;; toString: a constant redirect prints its type, a file one names the file
 (register-host-methods! "process-redirect"
   (list (cons "type" proc-redirect-type)
+        (cons "file"
+              (lambda (self)
+                (case (proc-redirect-kind self)
+                  ((pipe inherit) jolt-nil)
+                  ((discard) (jolt-make-file (if proc-win? "NUL" "/dev/null")))
+                  (else (jolt-make-file (proc-redirect-file self))))))
         (cons "toString"
               (lambda (self)
                 (case (proc-redirect-kind self)
@@ -574,9 +579,16 @@
 ;; ignored by proc-redir-fragment, which only understands a Redirect jhost: the
 ;; child silently kept jolt's own fd, so `:in (fs/file "/dev/null")` through
 ;; babashka.process left the child reading the terminal forever (jolt#947).
-;; `kind` is the one Redirect.from/to would build for this stream.
+;; `kind` is the one Redirect.from/to would build for this stream: read or write. A
+;; Redirect that goes the other way is refused, since the child would get a
+;; descriptor it cannot use.
 (define (proc-redirect-arg who kind x)
-  (cond ((proc-redirect? x) x)
+  (cond ((proc-redirect? x)
+         (when (memq (proc-redirect-kind x) (if (eq? kind 'read) '(write append discard) '(read)))
+           (throw-jvm 'IllegalArgumentException
+             (string-append "Redirect invalid for " (if (eq? kind 'read) "reading" "writing") ": "
+                            (jolt-str-piece x))))
+         x)
         ((jfile? x) (make-proc-redirect kind (jfile-path x)))
         ;; a Path (nio-file.ss) or a plain path string: not JDK overloads, but
         ;; .directory already takes either through file-path-of, and refusing
@@ -588,9 +600,10 @@
                                (jolt-str-piece x))))))
 
 ;; --- environment map (ProcessBuilder.environment()) --------------------------
-;; A live mutable Map<String,String>, seeded from the parent environment. jolt's
-;; babashka.process only calls clear/putAll, but put/get/remove are provided too.
-;; state: a Scheme string->string hashtable.
+;; A live mutable Map<String,String>, seeded from the parent environment: a jhost of
+;; the HashMap family (host-static-classes.ss hm-hashmap?), so that it is a Map to
+;; everything that takes one, whose put refuses what ProcessEnvironment's does.
+;;
 ;; The environment a child starts from: the parent's, less JOLT_PWD. That variable
 ;; is the launcher's message to THIS process — bin/jolt exports the user's cwd
 ;; before cd'ing to its checkout — and a child's cwd is whatever the spawn chose
@@ -601,29 +614,38 @@
 ;; here, so there is no spawn shape that forwards it.
 (define (proc-child-env-pairs)
   (filter (lambda (p) (not (string=? (car p) "JOLT_PWD"))) (all-env-pairs)))
-(define (make-proc-env-map)
-  (let ((h (make-hashtable string-hash string=?)))
-    (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) (proc-child-env-pairs))
-    (make-jhost "jolt-env-map" h)))
+(define (make-proc-env-map pairs)
+  (let ((m (make-jhost "jolt-env-map" (hm-state (make-hashtable hm-hash hm-key=?) '()))))
+    (for-each (lambda (p) (proc-env-hm-put! m (car p) (cdr p))) pairs)
+    m))
+(define proc-env-hm-put! (cdr (assoc "put" hashmap-methods)))
+;; (name . value) as the text a child gets, or the JDK's refusal: a name with a "=" in
+;; it is another name to whoever reads it, and a NUL ends the string there. Windows
+;; keeps a drive's directory in a variable whose name starts with "=".
+(define (proc-env-variable k v)
+  (define (text x) (if (jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil) (jolt-str-piece x)))
+  (define (refuse what s)
+    (throw-jvm 'IllegalArgumentException
+      (string-append "Invalid environment variable " what ": \"" s "\"")))
+  (let* ((k (text k)) (v (text v)) (from (if proc-win? (min 1 (string-length k)) 0)))
+    (when (or (string-has-char? k #\nul) (string-has-char? (substring k from (string-length k)) #\=))
+      (refuse "name" k))
+    (when (string-has-char? v #\nul) (refuse "value" v))
+    (cons k v)))
+;; What a child is given of EM. Map has more ways in than put, so each variable is
+;; looked at here again.
 (define (proc-env-map-pairs em)
-  (let ((h (jhost-state em)))
-    (vector->list
-      (vector-map (lambda (k) (cons k (hashtable-ref h k ""))) (hashtable-keys h)))))
-(define (proc-env-put-all! em m)
-  (let ((h (jhost-state em)))
-    (for-each (lambda (e)
-                (hashtable-set! h (jolt-str-piece (jolt-nth e 0))
-                                  (jolt-str-piece (jolt-nth e 1))))
-              (jutil-map-arg-elems m))))
+  (map (lambda (p) (proc-env-variable (car p) (cdr p))) (hm-pairs-ordered em)))
+(define (proc-env-put! self k v)
+  (let ((p (proc-env-variable k v))) (proc-env-hm-put! self (car p) (cdr p))))
+(register-host-methods! "jolt-env-map" hashmap-methods)
 (register-host-methods! "jolt-env-map"
-  (list (cons "clear"  (lambda (self) (hashtable-clear! (jhost-state self)) jolt-nil))
-        (cons "putAll" (lambda (self m) (proc-env-put-all! self m) jolt-nil))
-        (cons "put"    (lambda (self k v)
-                         (hashtable-set! (jhost-state self) (jolt-str-piece k) (jolt-str-piece v)) jolt-nil))
-        (cons "get"    (lambda (self k)
-                         (let ((v (hashtable-ref (jhost-state self) (jolt-str-piece k) #f))) (or v jolt-nil))))
-        (cons "remove" (lambda (self k) (hashtable-delete! (jhost-state self) (jolt-str-piece k)) jolt-nil))
-        (cons "containsKey" (lambda (self k) (and (hashtable-contains? (jhost-state self) (jolt-str-piece k)) #t)))))
+  (list (cons "put" proc-env-put!)
+        (cons "putAll" (lambda (self m)
+                         (for-each (lambda (e) (proc-env-put! self (jolt-nth e 0) (jolt-nth e 1)))
+                                   (jutil-map-arg-elems m))
+                         jolt-nil))))
+(register-jutil-coll! "jolt-env-map" 'map hm-entries)
 
 ;; --- java.lang.ProcessBuilder ------------------------------------------------
 ;; state: #(cmd env-map dir redir-in redir-out redir-err merge-err?)
@@ -641,12 +663,16 @@
 ;; the ProcessBuilder ctor: (java.lang.ProcessBuilder. cmd) where cmd is a jolt
 ;; vector/list of strings (or its varargs form).
 (define (proc-builder-ctor . args)
-  (let ((cmd (cond ((null? args) '())
-                   ((and (null? (cdr args)) (not (string? (car args))) (not (jolt-nil? (car args))))
-                    ;; a single collection argument -> its elements
-                    (map jolt-str-piece (seq->list (jolt-seq (car args)))))
-                   (else (map jolt-str-piece args)))))
-    (make-proc-builder cmd)))
+  (make-proc-builder
+    (if (and (= (length args) 1) (not (string? (car args))))
+        (proc-command-of (car args))
+        (map proc-command-arg args))))
+;; A command as the builder holds it: each element as its text, a nil as it is, which
+;; start refuses.
+(define (proc-command-of coll)
+  (when (jolt-nil? coll) (throw-jvm 'NullPointerException jolt-nil))
+  (map proc-command-arg (seq->list (jolt-seq coll))))
+(define (proc-command-arg x) (if (jolt-nil? x) x (jolt-str-piece x)))
 (register-class-ctor! "java.lang.ProcessBuilder" proc-builder-ctor)
 (register-class-ctor! "ProcessBuilder" proc-builder-ctor)
 
@@ -654,7 +680,7 @@
   (list (cons "command" (lambda (self . args)
           (if (null? args)
               (apply jolt-vector (proc-pb-cmd self))               ; getter
-              (begin (proc-pb-set! self 0 (map jolt-str-piece (seq->list (jolt-seq (car args))))) self))))
+              (begin (proc-pb-set! self 0 (proc-command-of (car args))) self))))
         ;; directory(null) is the default again (this process's directory), and
         ;; directory() reads it back, null when unset. A nil used to be
         ;; rendered as "" and fail the start.
@@ -665,7 +691,7 @@
                      self))))
         (cons "environment" (lambda (self)
           (or (proc-pb-env self)
-              (let ((em (make-proc-env-map))) (proc-pb-set! self 1 em) em))))
+              (let ((em (make-proc-env-map (proc-child-env-pairs)))) (proc-pb-set! self 1 em) em))))
         ;; Each redirect method is a setter with an argument and a GETTER with
         ;; none, like the JDK's. An unset stream reads back as PIPE, which is the
         ;; documented default rather than nil.
@@ -698,20 +724,46 @@
         (cons "start" (lambda (self) (proc-pb-start self)))))
 
 ;; startPipeline: connect N builders stdout->stdin with pump threads, returning a
-;; jolt list of the resulting Processes (JDK9 semantics).
+;; jolt list of the resulting Processes (JDK9 semantics). The streams between them
+;; are the pipeline's: each builder's must be PIPE, and the Process hands out a null
+;; stream for it. When one fails to start, those before it are destroyed.
 (define (proc-start-pipeline pbs)
-  (let* ((pb-list (seq->list (jolt-seq pbs)))
-         (procs   (map proc-pb-start pb-list)))
-    (let loop ((ps procs))
-      (when (and (pair? ps) (pair? (cdr ps)))
-        (proc-pump (proc-p-stdout-port (car ps)) (proc-p-stdin-port (cadr ps)) #t)
-        (loop (cdr ps))))
-    (list->cseq procs)))
+  (define (check! ends redirect what which)
+    (for-each (lambda (pb)
+                (let ((r (redirect pb)))
+                  (when (and r (not (eq? (proc-redirect-kind r) 'pipe)))
+                    (throw-jvm 'IllegalArgumentException
+                      (string-append "builder " what "() must be PIPE except for the " which
+                                     " builder: " (jolt-str-piece r))))))
+              ends))
+  (define (start-all builders started)
+    (if (null? builders)
+        (reverse started)
+        (let ((p (guard (e (#t (for-each (lambda (p) (proc-signal p proc-SIGKILL)) started)
+                               (for-each proc-wait-blocking started)
+                               (raise e)))
+                   (proc-pb-start (car builders)))))
+          (start-all (cdr builders) (cons p started)))))
+  (let ((builders (seq->list (jolt-seq pbs))))
+    (when (pair? builders)
+      (check! (cdr builders) proc-pb-redir-in "redirectInput" "first")
+      (check! (cdr (reverse builders)) proc-pb-redir-out "redirectOutput" "last"))
+    (let ((procs (start-all builders '())))
+      (let loop ((ps procs))
+        (when (and (pair? ps) (pair? (cdr ps)))
+          (let ((from (car ps)) (to (cadr ps)))
+            (proc-pump (proc-p-stdout-port from) (proc-p-stdin-port to) #t #t)
+            (vector-set! (jhost-state from) 1 (proc-in-stream (proc-null-input-port) #f #f))
+            (vector-set! (jhost-state to) 0 (proc-out-stream (proc-null-output-port) #f #f)))
+          (loop (cdr ps))))
+      (list->cseq procs))))
 (register-class-statics! "java.lang.ProcessBuilder" (list (cons "startPipeline" proc-start-pipeline)))
 
 ;; --- pump threads ------------------------------------------------------------
-;; Copy a binary input port to a binary output port until EOF; optionally close
-;; the destination at EOF (so a downstream process sees end-of-input). Returns a
+;; Copy a binary input port to a binary output port until EOF or until the output
+;; takes no more; optionally close the destination then (so a downstream process sees
+;; end-of-input) and the source (so an upstream one is not left writing to a pipe
+;; nobody reads). Returns a
 ;; latch (mutex + condition + done box, like Thread.join in concurrency.ss) so a
 ;; caller can block until the copy is complete — an INHERIT redirect must have
 ;; forwarded all output before the process is reported finished.
@@ -730,7 +782,7 @@
 ;; That pair decodes through the streaming decoder every Reader uses
 ;; (io-streams.ss), which holds back a character the pipe has delivered only part
 ;; of; decoding each chunk alone turned one split across two reads into U+FFFDs.
-(define (proc-pump src dst close-dst?)
+(define (proc-pump src dst close-dst? close-src?)
   (let ((m (make-mutex)) (c (jolt-make-cv)) (done (box #f))
         (src (if (and (binary-port? src) (textual-port? dst))
                  (open-java-utf8-input-port src "inherit")
@@ -740,6 +792,7 @@
         (guard (e (#t #f))
           (let loop () (when (proc-copy-chunk src dst) (loop))))
         (when close-dst? (guard (e (#t #f)) (close-port dst)))
+        (when close-src? (guard (e (#t #f)) (close-port src)))
         (jolt-with-mutex m (set-box! done #t) (jolt-cv-wake! c))))
     (vector m c done)))
 ;; A fiber waiting for a subprocess's output collector PARKS. Blocking the carrier
@@ -898,33 +951,57 @@
 ;; waiting on it, and the release forgets it just before the close; both run
 ;; while the fd is still ours.
 ;;
+;; A fiber can be killed at any call, and a count it took along, or a pipe it was
+;; about to close, would keep the descriptor open for good. So each step is a hold
+;; (rt.ss jolt-held) that is done or not begun. The poller's two calls are jolt
+;; code, which can park and so has no place in one: a life that has them to come
+;; waits in proc-fd-unsettled for proc-fd-settle!, which every step ends with, and
+;; what a killed fiber leaves there the next step finds. A pipe no wait has gone to
+;; the poller for (polled?) has none to come, so the reaper, which runs no jolt
+;; code, can shut and release it. A wait sets polled? and a shut sets shut? under
+;; the same mutex, so one of the two always sees the other.
+;;
 ;; A port is shut by close-port, by reading a true EOF on it (the write end is
 ;; gone for good, and the JVM's pipe stream likewise lets go of its descriptor
-;; once the child exits), by proc-shut-stdin! when the child's exit is
-;; recorded (the JDK closes a child's stdin then), and, for a pipe nobody read
-;; to the end or closed, by the guardian below once the port is unreachable.
+;; once the child exits), by the child's exit (proc-fd-at-exit!), and, for a pipe
+;; that is left after that, by the guardian below once the port is unreachable.
 ;;
-;; A shut port reads as EOF and raises on write, with its own message, so a
-;; port shut under a parked write is not misreported as a failing child.
+;; A shut port reads as EOF, after what its exit kept of the pipe, and raises on
+;; write, with its own message, so a port shut under a parked write is not
+;; misreported as a failing child.
 
 (define proc-fd-buf-size 32768)
-;; RELEASE frees what the port owns and closes its descriptor; WAKE stops a wait
-;; parked on it; WAITING answers the bytes the kernel holds for it, or #f when it
-;; cannot say. They are the platform's: a descriptor here, a HANDLE for the
-;; Windows ports (proc-win-input-port), which share the counting.
+;; RELEASE frees what the port owns and closes its descriptor; WAITING answers the
+;; bytes the kernel holds for it, or #f when it cannot say; HUNG-UP? whether every
+;; other process has let go of the pipe. They are the platform's: a descriptor
+;; here, a HANDLE for the Windows ports (proc-win-input-port), which share the
+;; counting and never go to the poller. REST is a port over the bytes the exit took
+;; out of the pipe, or #f.
 (define-record-type proc-fd-life
   (fields fd buf mutex (mutable busy) (mutable shut?) (mutable released?)
-          release wake waiting)
-  (nongenerative jolt-proc-fd-life-v2))
-(define (proc-fd-life-new fd)
+          (mutable polled?) (mutable rest) release waiting hung-up?)
+  (nongenerative jolt-proc-fd-life-v3))
+(define (proc-fd-life-new fd input?)
   (let ((buf (sa-foreign-alloc proc-fd-buf-size)))
-    (make-proc-fd-life fd buf (make-mutex) 0 #f #f
+    (make-proc-fd-life fd buf (make-mutex) 0 #f #f #f #f
                        (lambda ()
-                         (proc-poller-forget! fd)
                          (sa-foreign-free buf)
                          (proc-c-close fd))
-                       (lambda () (proc-poller-cancel! fd))
-                       (lambda () (fd-waiting fd)))))
+                       (if input? (lambda () (fd-waiting fd)) (lambda () 0))
+                       (lambda () (proc-fd-hung-up? fd input?)))))
+;; poll(2) of one descriptor, without waiting. macOS tells POLLHUP only with an
+;; event asked for; a pipe nobody reads is POLLERR on Linux and POLLHUP there.
+(define proc-c-poll (jolt-foreign-proc-safe "poll" '(void* unsigned-long int) 'int))
+(define (proc-fd-hung-up? fd input?)
+  (and proc-c-poll
+       (let ((p (sa-foreign-alloc 8)))
+         (sa-foreign-set! 'int p 0 fd)
+         (sa-foreign-set! 'short p 4 (if input? 1 4))     ; POLLIN, POLLOUT
+         (sa-foreign-set! 'short p 6 0)
+         (proc-c-poll p 1 0)
+         (let ((got (sa-foreign-ref 'short p 6)))
+           (sa-foreign-free p)
+           (not (fx=? 0 (fxand got #x18)))))))            ; POLLERR, POLLHUP
 ;; -> #t with the operation counted, or #f when the port is already shut
 (define (proc-fd-enter! l)
   (jolt-with-mutex (proc-fd-life-mutex l)
@@ -935,35 +1012,113 @@
   (and (proc-fd-life-shut? l) (fx=? (proc-fd-life-busy l) 0)
        (not (proc-fd-life-released? l))
        (begin (proc-fd-life-released?-set! l #t) #t)))
-(define (proc-fd-release! l) ((proc-fd-life-release l)))
+(define (proc-fd-release! l)
+  (if (proc-fd-life-polled? l) (proc-fd-unsettled! l) ((proc-fd-life-release l))))
 (define (proc-fd-leave! l)
-  (when (jolt-with-mutex (proc-fd-life-mutex l)
-          (proc-fd-life-busy-set! l (fx- (proc-fd-life-busy l) 1))
-          (proc-fd-claim-release! l))
-    (proc-fd-release! l)))
+  (jolt-held
+    (when (jolt-with-mutex (proc-fd-life-mutex l)
+            (proc-fd-life-busy-set! l (fx- (proc-fd-life-busy l) 1))
+            (proc-fd-claim-release! l))
+      (proc-fd-release! l))))
 ;; The wake counts as an operation: without it, the last operation out could
 ;; claim the release and close the fd between the shut and the wake, and the
 ;; wake would then cancel a number the next pipe or socket may already hold.
+(define (proc-fd-mark-shut! l)
+  (jolt-held
+    (when (jolt-with-mutex (proc-fd-life-mutex l)
+            (and (not (proc-fd-life-shut? l))
+                 (begin (proc-fd-life-shut?-set! l #t)
+                        (proc-fd-life-busy-set! l (fx+ (proc-fd-life-busy l) 1))
+                        #t)))
+      (if (proc-fd-life-polled? l) (proc-fd-unsettled! l) (proc-fd-leave! l)))))
 (define (proc-fd-shut! l)
-  (let ((first? (jolt-with-mutex (proc-fd-life-mutex l)
-                  (and (not (proc-fd-life-shut? l))
-                       (begin (proc-fd-life-shut?-set! l #t)
-                              (proc-fd-life-busy-set! l (fx+ (proc-fd-life-busy l) 1))
-                              #t)))))
-    (when first?
-      ((proc-fd-life-wake l))
-      (proc-fd-leave! l))))
+  (proc-fd-mark-shut! l)
+  (proc-fd-settle!))
+;; The lives the poller has yet to be told about: to cancel, or once released to
+;; forget. Each is here at most once.
+(define proc-fd-unsettled '())
+(define proc-fd-unsettled-mutex (make-mutex))
+(define (proc-fd-unsettled! l)
+  (jolt-with-mutex proc-fd-unsettled-mutex (set! proc-fd-unsettled (cons l proc-fd-unsettled))))
+(define (proc-fd-next-unsettled!)
+  (jolt-with-mutex proc-fd-unsettled-mutex
+    (and (pair? proc-fd-unsettled)
+         (let ((l (car proc-fd-unsettled)))
+           (set! proc-fd-unsettled (cdr proc-fd-unsettled))
+           l))))
+;; Masked, so that a kill waits until it is done. Under a lock or a hold it is left
+;; to the next one: nothing there may park.
+(define (proc-fd-settle!)
+  (when (and (pair? proc-fd-unsettled) (fx=? 0 (jolt-locks-here)))
+    (jolt-fiber-masked
+      (lambda ()
+        (let loop ()
+          (let ((l (proc-fd-next-unsettled!)))
+            (when l
+              (cond ((proc-fd-life-released? l)
+                     (proc-poller-forget! (proc-fd-life-fd l))
+                     ((proc-fd-life-release l)))
+                    (else (proc-poller-cancel! (proc-fd-life-fd l))
+                          (proc-fd-leave! l)))
+              (loop))))))))
+;; A pipe at its child's exit. The JDK takes what is left in it into memory and
+;; closes it then, so a child whose output nobody reads keeps no descriptor. Not
+;; here while an operation is in flight, nor while a process the child left behind
+;; holds the far end: a reader has that one's output still to come. ASKED? is #t
+;; when it is the program that asked for the exit, and an idle pipe with nothing
+;; in it is closed for it all the same. The reaper runs no jolt code, so it leaves
+;; a pipe the poller has to be told about.
+(define (proc-fd-at-exit! l asked?)
+  (jolt-held
+    (when (jolt-with-mutex (proc-fd-life-mutex l)
+            (and (not (proc-fd-life-shut? l))
+                 (fx=? (proc-fd-life-busy l) 0)
+                 (or asked? (not (proc-fd-life-polled? l)))
+                 (or ((proc-fd-life-hung-up? l))
+                     (and asked? (eqv? ((proc-fd-life-waiting l)) 0)))
+                 (begin
+                   (unless (eqv? ((proc-fd-life-waiting l)) 0) (proc-fd-keep-rest! l))
+                   (proc-fd-life-shut?-set! l #t)
+                   (proc-fd-claim-release! l))))
+      (proc-fd-release! l))))
+;; Every read answers at once: the far end is gone.
+(define (proc-fd-keep-rest! l)
+  (let ((buf (proc-fd-life-buf l)))
+    (let-values (((out bytes) (open-bytevector-output-port)))
+      (let loop ()
+        (let-values (((got err) (io-call+errno (proc-c-read (proc-fd-life-fd l) buf proc-fd-buf-size))))
+          (cond ((> got 0)
+                 (let ((bv (make-bytevector got)))
+                   (sa-foreign-bytes-ref! buf bv got)
+                   (put-bytevector out bv)
+                   (loop)))
+                ((and (< got 0) (= err proc-EINTR)) (loop)))))
+      (proc-fd-life-rest-set! l (open-bytevector-input-port (bytes))))))
+(define (proc-fd-rest-size l)
+  (jolt-with-mutex (proc-fd-life-mutex l)
+    (let ((rest (proc-fd-life-rest l)))
+      (if rest (- (port-length rest) (port-position rest)) 0))))
+(define (proc-fd-rest-read! l bv start n)
+  (jolt-with-mutex (proc-fd-life-mutex l)
+    (let* ((rest (proc-fd-life-rest l))
+           (got (if rest (get-bytevector-n! rest bv start n) 0)))
+      (if (eof-object? got) 0 got))))
 ;; OP inside a counted operation; SHUT is the answer for a port already shut
 (define (proc-fd-op l shut op)
-  (if (proc-fd-enter! l)
-      (let ((r (guard (e (#t (proc-fd-leave! l) (raise e))) (op))))
-        (proc-fd-leave! l)
-        r)
-      (shut)))
+  (let ((in? #f))
+    (dynamic-wind
+      jolt-finally-in
+      (lambda ()
+        (jolt-wind* jolt-finally-in
+          (set! in? (proc-fd-enter! l))
+          (lambda () (if in? (op) (shut)))
+          (when in? (proc-fd-leave! l))))
+      proc-fd-settle!)))
 (define (proc-fd-shut-now? l) (proc-fd-life-shut? l))
 
 ;; A port collected without being closed hands its lifetime back here; drained
-;; at each spawn, which is when the process is about to want descriptors.
+;; before each spawn, which is when the process is about to want descriptors, and
+;; outside its hold, since letting go of one can run the poller's jolt code.
 ;; Dequeuing from a guardian is not safe from two threads at once: spawning
 ;; threads draining it together corrupted it (an invalid memory reference within
 ;; a few hundred spawns on bionic), so the drain holds a lock. Registering needs
@@ -972,10 +1127,12 @@
 (define proc-fd-guardian-mutex (make-mutex))
 (define (proc-fd-collect-released!)
   (let loop ()
-    (let ((l (jolt-with-mutex proc-fd-guardian-mutex (proc-fd-guardian))))
-      (when l (proc-fd-shut! l) (loop)))))
+    (when (jolt-held (let ((l (jolt-with-mutex proc-fd-guardian-mutex (proc-fd-guardian))))
+                       (and l (begin (proc-fd-mark-shut! l) #t))))
+      (loop)))
+  (proc-fd-settle!))
 
-;; the stdin lifetime of each live child port, for proc-shut-stdin!
+;; the lifetime of each live child port, for proc-streams-at-exit!
 (define proc-fd-lives (make-weak-eq-hashtable))
 (define proc-fd-lives-mutex (make-mutex))
 (define (proc-fd-register! port l)
@@ -983,9 +1140,11 @@
   (jolt-with-mutex proc-fd-lives-mutex (hashtable-set! proc-fd-lives port l))
   port)
 ;; An input port also answers how much a read would take without waiting
-;; (io-streams.ss port-probe!): nothing once it is shut.
+;; (io-streams.ss port-probe!).
 (define (proc-fd-register-input! port l waiting)
-  (proc-fd-register! (port-probe! port 'waiting (lambda () (proc-fd-op l (lambda () 0) waiting))) l))
+  (proc-fd-register!
+    (port-probe! port 'waiting (lambda () (proc-fd-op l (lambda () (proc-fd-rest-size l)) waiting)))
+    l))
 (define (proc-fd-life-of port)
   (jolt-with-mutex proc-fd-lives-mutex (hashtable-ref proc-fd-lives port #f)))
 
@@ -1015,16 +1174,22 @@
         (bytevector-copy! bv start tmp 0 n)
         (sa-foreign-bytes-set! buf tmp n))))
 
+;; #t once the operation should look at the port again, #f where only a blocking
+;; call can wait for it.
+(define (proc-fd-await-ready l filt-kw)
+  (if (jolt-with-mutex (proc-fd-life-mutex l)
+        (and (not (proc-fd-life-shut? l)) (begin (proc-fd-life-polled?-set! l #t) #t)))
+      (proc-poller-wait-ready (proc-fd-life-fd l) filt-kw)
+      #t))
 (define (proc-fd-input-port fd)
-  (proc-fd-collect-released!)
-  (let* ((l (proc-fd-life-new fd))
+  (let* ((l (proc-fd-life-new fd #t))
          (buf (proc-fd-life-buf l))
          (scratch (proc-scratch-copier)))
     (proc-fd-register-input!
       (make-custom-binary-input-port
         (string-append "process-fd-" (number->string fd))
         (lambda (bv start n)
-          (proc-fd-op l (lambda () 0)
+          (proc-fd-op l (lambda () (proc-fd-rest-read! l bv start n))
             (lambda ()
               (let ((want (min n proc-fd-buf-size)))
                 (let retry ()
@@ -1041,7 +1206,7 @@
                           ((= got 0) (proc-fd-shut! l) 0)
                           ((= err proc-EINTR) (retry))
                           ((= err proc-EAGAIN)
-                           (if (proc-poller-wait-ready fd (jolt-keyword "read"))
+                           (if (proc-fd-await-ready l (jolt-keyword "read"))
                                (retry)
                                (begin
                                  (let ((flags (proc-fcntl-get fd proc-F-GETFL)))
@@ -1055,8 +1220,7 @@
 ;; a write to the stdin of a child that has exited, which the JDK closed with it
 (define (proc-shut-write) (io-throw "Stream closed"))
 (define (proc-fd-output-port fd)
-  (proc-fd-collect-released!)
-  (let* ((l (proc-fd-life-new fd))
+  (let* ((l (proc-fd-life-new fd #f))
          (buf (proc-fd-life-buf l))
          (scratch (proc-scratch-copier)))
     (proc-fd-register!
@@ -1077,7 +1241,7 @@
                           ((>= wrote 0) wrote)
                           ((= err proc-EINTR) (retry))
                           ((= err proc-EAGAIN)
-                           (if (proc-poller-wait-ready fd (jolt-keyword "write"))
+                           (if (proc-fd-await-ready l (jolt-keyword "write"))
                                (retry)
                                (begin
                                  (let ((flags (proc-fcntl-get fd proc-F-GETFL)))
@@ -1087,31 +1251,20 @@
         #f #f
         (lambda () (proc-fd-shut! l)))
       l)))
-;; A child's stdout or stderr at its exit: let go of now when nobody is reading
-;; it and the kernel holds nothing for it, so a child whose output was never
-;; read does not keep its pipes until a collection -- the JDK closes them at
-;; exit. With bytes waiting, or a read in flight, the reader's EOF (or the
-;; guardian) releases it instead, and nothing it could still read is lost.
-(define (proc-fd-shut-if-idle! l)
-  (when (jolt-with-mutex (proc-fd-life-mutex l)
-          (and (not (proc-fd-life-shut? l))
-               (fx=? (proc-fd-life-busy l) 0)
-               (eqv? ((proc-fd-life-waiting l)) 0)
-               (begin (proc-fd-life-shut?-set! l #t) #t)))
-    (proc-fd-release! l)))
-(define (proc-shut-idle-output! st)
+;; ST's streams once it has exited: ASKED? as for proc-fd-at-exit!, which has the
+;; rule. For the program its stdin goes whatever is in flight: nothing can read what
+;; is written now, and the JDK closes it at exit, so a later write raises. Bytes
+;; still in the Chez port's buffer are dropped with it. A stream that is no pipe
+;; port of ours has no life here.
+(define (proc-streams-at-exit! st asked?)
+  (let ((in (proc-fd-life-of (proc-p-stdin-port st))))
+    (cond ((not in))
+          (asked? (proc-fd-mark-shut! in))
+          (else (proc-fd-at-exit! in #f))))
   (for-each (lambda (is)
               (let ((l (and (in-stream? is) (proc-fd-life-of (in-stream-port is)))))
-                (when l (proc-fd-shut-if-idle! l))))
+                (when l (proc-fd-at-exit! l asked?))))
             (list (proc-p-stdout-is st) (proc-p-stderr-is st))))
-
-;; The child's stdin once its exit is recorded: nothing can read what is written
-;; now, and the JDK closes it at exit (a later write raises). Bytes still in the
-;; Chez port's buffer are dropped with it. A no-op for a stdin that is not a
-;; pipe port of ours.
-(define (proc-shut-stdin! st)
-  (let ((l (proc-fd-life-of (proc-p-stdin-port st))))
-    (when l (proc-fd-shut! l))))
 
 ;; What the API hands back for a stream that was INHERITED: the JVM's null
 ;; streams. Reads are at EOF from the start; writes are accepted and dropped.
@@ -1263,19 +1416,10 @@
 ;; goes: at exec, or earlier under tier 1's closefrom, which has already done
 ;; the closing the barrier exists for. A child that dies before exec closes it
 ;; too. On a spawn that already waits the EOF is there by the first read.
-;; Without a working fcntl the barrier is skipped (#f): the write end would
-;; survive into the child and the read would last as long as the child does.
+;; Without a working fcntl there is no barrier (#f): the write end would survive
+;; into the child and the read would last as long as the child does.
 (define proc-F-SETFD 2)
 (define proc-FD-CLOEXEC 1)
-(define (proc-exec-barrier-pipe)
-  (and proc-fcntl-set
-       (let ((fds (sa-foreign-alloc 8)))
-         (let ((p (and (= 0 (proc-c-pipe fds))
-                       (cons (sa-foreign-ref 'int fds 0) (sa-foreign-ref 'int fds 4)))))
-           (sa-foreign-free fds)
-           (cond ((not p) #f)
-                 ((= 0 (proc-fcntl-set (cdr p) proc-F-SETFD proc-FD-CLOEXEC)) p)
-                 (else (proc-c-close (car p)) (proc-c-close (cdr p)) #f))))))
 
 ;; Block until the barrier's read end reads EOF, then close it.
 (define (proc-await-exec fd)
@@ -1289,171 +1433,152 @@
     (proc-c-close fd)))
 
 ;; Spawn SPEC (proc-spawn-spec: the program itself, or `/bin/sh -c cmd`) with
-;; fd-level stdio: an inherited stream gets no file action (the child keeps the
-;; parent's descriptor); the rest get pipes, except a stderr merged into stdout,
-;; which is a dup2 of the child's 1 onto its 2.
+;; fd-level stdio: a stream in INHERITED, a list of 0, 1 and 2, gets no file action
+;; (the child keeps the parent's descriptor); the rest get pipes, except a stderr
+;; merged into stdout, which is a dup2 of the child's 1 onto its 2.
 ;; Returns (values stdin-port stdout-port stderr-port pid), #f for inherited
 ;; ends. The child starts with an empty signal mask, set through the attribute
 ;; (POSIX_SPAWN_SETSIGMASK) where the platform has it, else by emptying this
 ;; thread's mask around the spawn itself (see the call below).
-(define (proc-spawn-fd-level spec inherit-in? inherit-out? inherit-err?)
-  ;; The file redirects are opened first, outside the lock, and closed here
-  ;; whatever the spawn does: the child has its own copies once it exists.
-  (let ((files (proc-open-redirect-files (proc-spec-files spec) (proc-spec-what spec))))
-    (dynamic-wind
-      jolt-finally-in
-      (lambda () (proc-spawn-fd-level* spec files inherit-in? inherit-out? inherit-err?))
-      (lambda () (for-each (lambda (p) (proc-c-close (cdr p))) files)))))
-(define (proc-spawn-fd-level* spec files inherit-in? inherit-out? inherit-err?)
-  ;; nonblocking-read? / nonblocking-write? -- set O_NONBLOCK unconditionally
-  ;; on the PARENT's own RETAINED end at creation (never poller-gated), so
-  ;; the retry loops below
-  ;; (proc-fd-input-port / proc-fd-output-port) can park a fiber on EAGAIN
-  ;; instead of pinning the carrier. Which end is "the parent's own" is
-  ;; per-role and asymmetric: for out-p/err-p the parent keeps the read end
-  ;; (car) and the child gets the write end (cdr) via dup2, so only
-  ;; nonblocking-read? applies; in-p is the mirror image -- the CHILD gets
-  ;; the read end (dup2'd to its own stdin) and the PARENT keeps the write
-  ;; end (cdr, feeding proc-fd-output-port), so only nonblocking-write?
-  ;; applies. Per POSIX, dup2/dup/fork-duplicated descriptors share file
-  ;; status flags -- including O_NONBLOCK -- via the shared open file
-  ;; description; only per-descriptor flags like FD_CLOEXEC are NOT shared
-  ;; (verified standalone: a dup()'d fd inherits O_NONBLOCK from the fd it
-  ;; was dup'd from). So flipping O_NONBLOCK on the end that gets dup2'd into
-  ;; the child would silently change the CHILD's own stdio behavior, not just
-  ;; the parent's -- a non-blocking in-p read end makes the child's own
-  ;; stdin reads see spurious EAGAIN; a non-blocking out-p/err-p write end
-  ;; would do the same to the child's own stdout/stderr writes. Each of the
-  ;; three pipes below only ever sets non-blocking on the end the parent
-  ;; itself retains.
-  (define (mk-pipe nonblocking-read? nonblocking-write?)
-    (let ((fds (sa-foreign-alloc 8)))
-      (if (= 0 (proc-c-pipe fds))
-          (let ((p (cons (sa-foreign-ref 'int fds 0) (sa-foreign-ref 'int fds 4))))
-            (sa-foreign-free fds)
-            (when nonblocking-read? (proc-set-nonblocking! (car p)))
-            (when nonblocking-write? (proc-set-nonblocking! (cdr p)))
-            p)
-          (begin (sa-foreign-free fds)
-                 (throw-jvm (quote java.io.IOException) "pipe: cannot allocate")))))
-  ;; spawn-locked hands back RAW FDS and the ports are built after it returns,
-  ;; not inside. proc-fd-input-port / proc-fd-output-port can park now (an EAGAIN on
-  ;; a fiber waits on jolt.io-poller, and the first such wait may autoload it),
-  ;; and a park inside a jolt-with-mutex region is the deadlock shape
-  ;; test/parkcheck refuses outright -- host/chez/locks.ss. Only their
-  ;; read!/write! callbacks can actually reach a park, and those run when
-  ;; someone reads the port rather than here, so nothing was wrong before; but
-  ;; the lock has no reason to span the construction either, and its own
-  ;; contract is pipe() through posix_spawn and nothing else. Narrowing it makes
-  ;; the call graph say what is true instead of asking for an exemption.
-  (define (spawn-locked)
-    (jolt-with-mutex proc-spawn-fd-mutex
-      (let* ((file-fd (lambda (fd) (let ((p (assv fd files))) (and p (cdr p)))))
-             (in-p  (and (not inherit-in?)  (not (file-fd 0)) (mk-pipe #f #t)))
-             (out-p (and (not inherit-out?) (not (file-fd 1)) (mk-pipe #t #f)))
-             (merge? (proc-spec-merge? spec))
-             (err-p (and (not inherit-err?) (not merge?) (not (file-fd 2)) (mk-pipe #t #f)))
-             (barrier (proc-exec-barrier-pipe))
-             (fa (sa-foreign-alloc 128))
-             (cloexec? (proc-cloexec-default?))
-             (sigdef? (proc-sigdefault-ok?))
-             (sigmask? (proc-sigmask-attr-ok?))
-             (attr (and (or cloexec? sigdef? sigmask?) (sa-foreign-alloc proc-attr-bytes)))
-             (pidbuf (sa-foreign-alloc 8)))
-        (proc-fa-init fa)
-        (when attr
-          (proc-attr-init attr)
-          (proc-attr-setflags attr
-            (fxior (if cloexec? proc-POSIX-SPAWN-CLOEXEC-DEFAULT 0)
-                   (if sigdef? proc-POSIX-SPAWN-SETSIGDEF 0)
-                   (if sigmask? proc-POSIX-SPAWN-SETSIGMASK 0)))
-          (when sigmask?
-            (let ((set (sa-foreign-alloc proc-sigset-bytes)))
-              (proc-c-sigemptyset set)
-              (proc-attr-setsigmask attr set)
-              (sa-foreign-free set)))
-          (when sigdef?
-            (let ((set (sa-foreign-alloc proc-sigset-bytes)))
-              (proc-c-sigemptyset set)
-              (proc-c-sigaddset set proc-SIGPIPE)
-              ;; the attribute keeps its own copy
-              (proc-attr-setsigdefault attr set)
-              (sa-foreign-free set))))
-        (when cloexec?
-          ;; An inherited stream has no dup2 naming it, so under the flag it
-          ;; would be closed with everything else: name it.
-          (when inherit-in?  (proc-fa-inherit fa 0))
-          (when inherit-out? (proc-fa-inherit fa 1))
-          (when inherit-err? (proc-fa-inherit fa 2)))
-        (when in-p  (proc-fa-dup2 fa (car in-p) 0)
-                    (proc-fa-close fa (car in-p)) (proc-fa-close fa (cdr in-p)))
-        (when out-p (proc-fa-dup2 fa (cdr out-p) 1)
-                    (proc-fa-close fa (cdr out-p)) (proc-fa-close fa (car out-p)))
-        (when err-p (proc-fa-dup2 fa (cdr err-p) 2)
-                    (proc-fa-close fa (cdr err-p)) (proc-fa-close fa (car err-p)))
-        ;; a file redirect: the parent's descriptor onto the stream, then shut
-        (for-each (lambda (p) (proc-fa-dup2 fa (cdr p) (car p)) (proc-fa-close fa (cdr p)))
-                  files)
-        ;; after stdout's own dup2, so 2 becomes whatever 1 is now: the pipe, or
-        ;; the inherited descriptor
-        (when merge? (proc-fa-dup2 fa 1 2))
-        (when (proc-spec-dir spec) (proc-fa-chdir fa (proc-spec-dir spec)))
-        ;; The barrier's write end stays open until exec (it is FD_CLOEXEC).
-        (when barrier (proc-fa-close fa (car barrier)))
-        ;; LAST of the file actions, so the dup2s above have already moved the
-        ;; child's ends onto 0/1/2 by the time everything else goes. Under
-        ;; CLOEXEC_DEFAULT the kernel does this part.
-        (unless cloexec?
-          (proc-close-inherited-fds!
-            fa (append (if in-p  (list (car in-p)  (cdr in-p))  '())
-                       (if out-p (list (car out-p) (cdr out-p)) '())
-                       (if err-p (list (car err-p) (cdr err-p)) '())
-                       (map cdr files)
-                       (if barrier (list (car barrier) (cdr barrier)) '()))))
-        (let* ((path (proc-spec-path spec))
-               (argv (proc-marshal-argv (proc-spec-argv spec)))
-               (envp (proc-marshal-argv
-                      (map (lambda (p) (string-append (car p) "=" (cdr p)))
-                           (proc-spec-env spec))))
-               ;; With SETSIGMASK the attribute gives the child its empty mask
-               ;; and this thread's stays as it is; without it the child
-               ;; inherits this thread's mask, which must then carry none of
-               ;; jolt's own blocking for the length of the spawn (concurrency.ss).
-               (rc (let ((spawn (lambda () (proc-c-spawn pidbuf path fa (or attr 0) (car argv) (car envp)))))
-                     (if sigmask? (spawn) (jolt-with-empty-sigmask spawn))))
-               (pid (sa-foreign-ref 'int pidbuf 0)))
-          (proc-fa-destroy fa)
-          (when attr (proc-attr-destroy attr) (sa-foreign-free attr))
-          (sa-foreign-free fa) (sa-foreign-free pidbuf)
-          (proc-free-argv argv) (proc-free-argv envp)
-          ;; parent side: the child's pipe ends close unconditionally; on a failed
-          ;; spawn the parent ends close too, before the throw.
-          (when in-p  (proc-c-close (car in-p)))
-          (when out-p (proc-c-close (cdr out-p)))
-          (when err-p (proc-c-close (cdr err-p)))
-          (when barrier (proc-c-close (cdr barrier)))
-          (if (= rc 0)
-              (vector (and in-p  (cdr in-p))
-                      (and out-p (car out-p))
-                      (and err-p (car err-p))
-                      pid
-                      (and barrier (car barrier)))
-              (begin
-                (when barrier (proc-c-close (car barrier)))
-                (when in-p  (proc-c-close (cdr in-p)))
-                (when out-p (proc-c-close (car out-p)))
-                (when err-p (proc-c-close (car err-p)))
-                (throw-jvm (quote java.io.IOException)
-                  (string-append (proc-spec-what spec) ": " (proc-errno-cause rc)))))))))
-  (let ((fds (spawn-locked)))
-    ;; Outside the lock: the child's table was copied at fork, so a spawn that
-    ;; starts meanwhile cannot reach it, and waiting on exec here would
-    ;; serialise every spawn behind the slowest child's exec.
-    (let ((fd (vector-ref fds 4))) (when fd (proc-await-exec fd)))
-    (values (let ((fd (vector-ref fds 0))) (and fd (proc-fd-output-port fd)))
-            (let ((fd (vector-ref fds 1))) (and fd (proc-fd-input-port fd)))
-            (let ((fd (vector-ref fds 2))) (and fd (proc-fd-input-port fd)))
-            (vector-ref fds 3))))
+;;
+;; Every descriptor made on the way is OPEN's until it is closed or behind a port,
+;; and what is still there at the end is closed, whatever ended it: the child's ends
+;; and the redirect files after a spawn, the parent's as well after a failed one.
+(define (proc-spawn-fd-level spec inherited)
+  (define open '())
+  (define (own! fd) (set! open (cons fd open)) fd)
+  (define (disown! fd) (set! open (remv fd open)) fd)
+  (define (shut! fd) (proc-c-close (disown! fd)))
+  (dynamic-wind
+    jolt-finally-in
+    (lambda ()
+      ;; The file redirects are opened first, outside the lock.
+      (let* ((files (proc-open-redirect-files spec own!))
+             (fds (proc-spawn-locked spec files inherited own! shut!)))
+        ;; Outside the lock: the child's table was copied at fork, so a spawn that
+        ;; starts meanwhile cannot reach it, and waiting on exec here would
+        ;; serialise every spawn behind the slowest child's exec.
+        (let ((fd (vector-ref fds 4))) (when fd (proc-await-exec (disown! fd))))
+        ;; the ports are built out here because their read and write can park,
+        ;; which nothing in a jolt-with-mutex may (test/parkcheck)
+        (let ((port (lambda (i make) (let ((fd (vector-ref fds i))) (and fd (make (disown! fd)))))))
+          (values (port 0 proc-fd-output-port) (port 1 proc-fd-input-port) (port 2 proc-fd-input-port)
+                  (vector-ref fds 3)))))
+    (lambda () (for-each proc-c-close open))))
+;; The errno of the call that failed SPEC's start, kept there for proc-spawn-posix.
+(define (proc-spawn-failed! spec err . subject)
+  (vector-set! spec 7 err)
+  (throw-jvm (quote java.io.IOException)
+    (apply string-append (proc-spec-what spec) ": "
+           (if (null? subject)
+               (list (proc-errno-cause err))
+               (list (car subject) " (" (proc-strerror err "open failed") ")")))))
+;; A pipe as (read end . write end). A nonblocking end is one the PARENT keeps
+;; (NONBLOCKING is car or cdr): O_NONBLOCK is set at creation and never
+;; poller-gated, so the retry loops of proc-fd-input-port and proc-fd-output-port
+;; can park a fiber on EAGAIN instead of pinning the carrier. Never the child's end:
+;; dup'd descriptors share their file status flags, O_NONBLOCK included, so the
+;; child would find its own stdio non-blocking and see spurious EAGAINs.
+(define (proc-spawn-pipe spec own! nonblocking)
+  (let ((fds (sa-foreign-alloc 8)))
+    (let*-values (((rc err) (io-call+errno (proc-c-pipe fds)))
+                  ((p) (and (= rc 0) (cons (own! (sa-foreign-ref 'int fds 0))
+                                           (own! (sa-foreign-ref 'int fds 4))))))
+      (sa-foreign-free fds)
+      (unless p (proc-spawn-failed! spec err))
+      (when nonblocking (proc-set-nonblocking! (nonblocking p)))
+      p)))
+;; pipe() through posix_spawn, under the one lock. -> #(stdin-write stdout-read
+;; stderr-read pid barrier-read), #f for a pipe that was not made. The child's ends
+;; are closed.
+(define (proc-spawn-locked spec files inherited own! shut!)
+  (jolt-with-mutex proc-spawn-fd-mutex
+    (let* ((pipe (lambda (fd nonblocking)
+                   (and (not (memv fd inherited)) (not (assv fd files))
+                        (proc-spawn-pipe spec own! nonblocking))))
+           (in-p  (pipe 0 cdr))
+           (out-p (pipe 1 car))
+           (err-p (and (not (proc-spec-merge? spec)) (pipe 2 car)))
+           (barrier (and proc-fcntl-set
+                         (let ((p (proc-spawn-pipe spec own! #f)))
+                           (and (= 0 (proc-fcntl-set (cdr p) proc-F-SETFD proc-FD-CLOEXEC)) p))))
+           (ours (lambda (p end) (and p (end p))))
+           (pid (proc-spawn-call spec files inherited in-p out-p err-p barrier)))
+      (when in-p  (shut! (car in-p)))
+      (when out-p (shut! (cdr out-p)))
+      (when err-p (shut! (cdr err-p)))
+      (when barrier (shut! (cdr barrier)))
+      (vector (ours in-p cdr) (ours out-p car) (ours err-p car) pid (ours barrier car)))))
+;; posix_spawn itself, its attributes and file actions around it -> the pid
+(define (proc-spawn-call spec files inherited in-p out-p err-p barrier)
+  (let* ((fa (sa-foreign-alloc 128))
+         (cloexec? (proc-cloexec-default?))
+         (sigmask? (proc-sigmask-attr-ok?))
+         (attr (proc-spawn-attr cloexec? (proc-sigdefault-ok?) sigmask?))
+         (pidbuf (sa-foreign-alloc 8))
+         (child-end (lambda (p end other to)
+                      (when p
+                        (proc-fa-dup2 fa (end p) to)
+                        (proc-fa-close fa (end p)) (proc-fa-close fa (other p))))))
+    (proc-fa-init fa)
+    ;; An inherited stream has no dup2 naming it, so under the flag it
+    ;; would be closed with everything else: name it.
+    (when cloexec? (for-each (lambda (fd) (proc-fa-inherit fa fd)) inherited))
+    (child-end in-p car cdr 0)
+    (child-end out-p cdr car 1)
+    (child-end err-p cdr car 2)
+    ;; a file redirect: the parent's descriptor onto the stream, then shut
+    (for-each (lambda (p) (proc-fa-dup2 fa (cdr p) (car p)) (proc-fa-close fa (cdr p)))
+              files)
+    ;; after stdout's own dup2, so 2 becomes whatever 1 is now: the pipe, or
+    ;; the inherited descriptor
+    (when (proc-spec-merge? spec) (proc-fa-dup2 fa 1 2))
+    (when (proc-spec-dir spec) (proc-fa-chdir fa (proc-spec-dir spec)))
+    ;; The barrier's write end stays open until exec (it is FD_CLOEXEC).
+    (when barrier (proc-fa-close fa (car barrier)))
+    ;; LAST of the file actions, so the dup2s above have already moved the
+    ;; child's ends onto 0/1/2 by the time everything else goes. Under
+    ;; CLOEXEC_DEFAULT the kernel does this part.
+    (unless cloexec?
+      (proc-close-inherited-fds!
+        fa (append (map cdr files)
+                   (apply append (map (lambda (p) (if p (list (car p) (cdr p)) '()))
+                                      (list in-p out-p err-p barrier))))))
+    (let* ((path (proc-spec-path spec))
+           (argv (proc-marshal-argv (proc-spec-argv spec)))
+           (envp (proc-marshal-argv
+                  (map (lambda (p) (string-append (car p) "=" (cdr p)))
+                       (proc-spec-env spec))))
+           ;; With SETSIGMASK the attribute gives the child its empty mask
+           ;; and this thread's stays as it is; without it the child
+           ;; inherits this thread's mask, which must then carry none of
+           ;; jolt's own blocking for the length of the spawn (concurrency.ss).
+           (rc (let ((spawn (lambda () (proc-c-spawn pidbuf path fa (or attr 0) (car argv) (car envp)))))
+                 (if sigmask? (spawn) (jolt-with-empty-sigmask spawn))))
+           (pid (sa-foreign-ref 'int pidbuf 0)))
+      (proc-fa-destroy fa)
+      (when attr (proc-attr-destroy attr) (sa-foreign-free attr))
+      (sa-foreign-free fa) (sa-foreign-free pidbuf)
+      (proc-free-argv argv) (proc-free-argv envp)
+      (if (= rc 0) pid (proc-spawn-failed! spec rc)))))
+;; The spawn's attributes, allocated, or #f where none is to be set.
+(define (proc-spawn-attr cloexec? sigdef? sigmask?)
+  (define (with-sigset signals set-attr!)
+    (let ((set (sa-foreign-alloc proc-sigset-bytes)))
+      (proc-c-sigemptyset set)
+      (for-each (lambda (s) (proc-c-sigaddset set s)) signals)
+      (set-attr! set)                    ; the attribute keeps its own copy
+      (sa-foreign-free set)))
+  (and (or cloexec? sigdef? sigmask?)
+       (let ((attr (sa-foreign-alloc proc-attr-bytes)))
+         (proc-attr-init attr)
+         (proc-attr-setflags attr
+           (fxior (if cloexec? proc-POSIX-SPAWN-CLOEXEC-DEFAULT 0)
+                  (if sigdef? proc-POSIX-SPAWN-SETSIGDEF 0)
+                  (if sigmask? proc-POSIX-SPAWN-SETSIGMASK 0)))
+         (when sigmask? (with-sigset '() (lambda (set) (proc-attr-setsigmask attr set))))
+         (when sigdef? (with-sigset (list proc-SIGPIPE) (lambda (set) (proc-attr-setsigdefault attr set))))
+         attr)))
 
 ;; --- java.lang.Process -------------------------------------------------------
 ;; state: #(stdin-os stdout-is stderr-is pid exit-box cmd mutex stdout-port
@@ -1623,14 +1748,19 @@
        (proc-candidate-found windows? pathext proc-which-candidate? prog))
       ((proc-has-separator-for? windows? prog)
        (proc-candidate-found windows? pathext proc-which-candidate?
-                             (proc-path-join-for windows? (current-directory) prog)))
+                             (proc-path-join-for windows? (process-directory) prog)))
       (else (proc-on-path-found windows? pathext (getenv "PATH") prog proc-which-candidate?)))))
 
-(define (proc-program-resolvable? prog effective-dir)
-  (let ((prog (jolt-str-piece prog)))
+;; How PROG would start from EFFECTIVE-DIR: ok, barred (there is such a file, and
+;; none that may be executed) or missing.
+(define (proc-program-state prog effective-dir)
+  (define (resolves? exists?)
     (proc-program-resolvable-for?
-     (eq? (sa-os-family) 'windows) (getenv "PATHEXT") (getenv "PATH")
-     (or effective-dir (getenv "JOLT_PWD") ".") prog file-exists?)))
+      (eq? (sa-os-family) 'windows) (getenv "PATHEXT") (getenv "PATH")
+      (or effective-dir ".") prog exists?))
+  (cond ((resolves? proc-which-candidate?) 'ok)
+        ((resolves? file-exists?) 'barred)
+        (else 'missing)))
 
 
 ;; --- the Windows spawn path (CreateProcessW) ---------------------------------
@@ -2020,7 +2150,7 @@
 (define (proc-win-life h)
   (let ((buf (sa-foreign-alloc proc-fd-buf-size))
         (count (sa-foreign-alloc 4)))
-    (values (make-proc-fd-life h buf (make-mutex) 0 #f #f
+    (values (make-proc-fd-life h buf (make-mutex) 0 #f #f #f #f
                                (lambda ()
                                  (sa-foreign-free buf)
                                  (sa-foreign-free count)
@@ -2029,7 +2159,6 @@
                                (lambda () #f))
             count)))
 (define (proc-win-input-port h)
-  (proc-fd-collect-released!)
   (let*-values (((l nread) (proc-win-life h))
                 ((buf) (proc-fd-life-buf l))
                 ((scratch) (proc-scratch-copier)))
@@ -2065,7 +2194,6 @@
            n))))
 
 (define (proc-win-output-port h)
-  (proc-fd-collect-released!)
   (let*-values (((l nwrote) (proc-win-life h))
                 ((buf) (proc-fd-life-buf l))
                 ((scratch) (proc-scratch-copier)))
@@ -2322,121 +2450,127 @@
                   pid
                   hproc))))))
 
+;; What the JDK refuses before it makes a child: a nil or a NUL in the command, an
+;; empty one, a program that is missing or may not be executed, and a start
+;; directory that is none, as chdir fails the JDK's child before its exec. Asked
+;; here rather than left to the spawn, so that the shell some spawns go through
+;; (which would only fail inside the child) and every platform answer the same way.
+(define (proc-check-start! self)
+  (define (refuse kind)
+    (throw-jvm (quote java.io.IOException)
+      (string-append (proc-cannot-run-what self) ": " (proc-bad-start-cause kind))))
+  (let ((cmd (proc-pb-cmd self)) (dir (proc-effective-dir (proc-pb-dir self))))
+    (when (exists (lambda (arg) (jolt-nil? arg)) cmd) (throw-jvm 'NullPointerException jolt-nil))
+    (when (null? cmd)
+      (throw-jvm 'ArrayIndexOutOfBoundsException "Index 0 out of bounds for length 0"))
+    (when (exists (lambda (arg) (string-has-char? arg #\nul)) cmd)
+      (throw-jvm (quote java.io.IOException) "invalid null character in command"))
+    (case (proc-program-state (car cmd) dir)
+      ((missing) (refuse 'no-program))
+      ((barred) (refuse 'no-access)))
+    (when (proc-pb-dir self)
+      (cond ((not (file-exists? dir)) (refuse 'no-dir))
+            ((not (file-directory? dir)) (refuse 'not-dir))))))
+
+;; A builder's Process over the parent's ends of the child's pipes, #f for a stream
+;; that was redirected or inherited. HANDLE is the Windows process handle.
+(define (proc-new-process self in out err pid out-class in-class . handle)
+  (let ((stdin (or in (proc-null-output-port)))
+        (stdout (or out (proc-null-input-port)))
+        (stderr (or err (proc-null-input-port))))
+    (make-jhost "process"
+      (apply vector
+        (proc-out-stream stdin in out-class)
+        (proc-in-stream stdout out in-class)
+        (proc-in-stream stderr err in-class)
+        pid (box #f) (proc-pb-cmd self) (make-mutex) stdout stdin (box '()) (box #f)
+        handle))))
+(define (proc-inherits? redir) (and (proc-redirect? redir) (eq? (proc-redirect-kind redir) 'inherit)))
+
+;; posix_spawn drives EVERY spawn where the FFI surface exists, not only the ones
+;; with an INHERIT stream. Chez's fork leaves SIGINT set to SIG_IGN in the child,
+;; which no amount of care on this side can undo (it happens between its fork and
+;; its exec), and a child that cannot be interrupted by ^C is not what
+;; ProcessBuilder hands you anywhere else (jolt-a4hs); through posix_spawn a
+;; child's dispositions match a plain shell's exactly. The fork path stays as the
+;; fallback for machine types without the FFI.
 (define (proc-pb-start self)
-  (let* ((st (jhost-state self))
-         (cmd (proc-pb-cmd self)))
-    (when (and (pair? cmd)
-               (not (proc-program-resolvable? (car cmd) (proc-effective-dir (proc-pb-dir self)))))
-      (throw-jvm (quote java.io.IOException)
-        (string-append (proc-cannot-run-what self) ": " (proc-bad-start-cause 'no-program))))
-    ;; A start directory that is not there fails the start, as chdir fails the
-    ;; JDK's child before its exec. Asked here rather than left to the spawn, so
-    ;; the shell fallback (whose `cd` would only fail inside the child) and every
-    ;; platform answer the same way.
-    (let ((dir (proc-pb-dir self)))
-      (when dir
-        (let ((eff (proc-effective-dir dir)))
-          (cond ((not (file-exists? eff))
-                 (throw-jvm (quote java.io.IOException)
-                   (string-append (proc-cannot-run-what self) ": " (proc-bad-start-cause 'no-dir))))
-                ((not (file-directory? eff))
-                 (throw-jvm (quote java.io.IOException)
-                   (string-append (proc-cannot-run-what self) ": " (proc-bad-start-cause 'not-dir))))))))
-    (proc-ensure-reapable!)
-    (let* ((rin  (proc-pb-redir-in self))
-           (rout (proc-pb-redir-out self))
-           (rerr (proc-pb-redir-err self))
-           (inherit? (lambda (r) (and (proc-redirect? r) (eq? (proc-redirect-kind r) 'inherit)))))
-      ;; posix_spawn drives EVERY spawn where the FFI surface exists, not only the
-      ;; ones with an INHERIT stream — it already pipes each stream that is not
-      ;; inherited, so the two differ in how the child is created, not in what it
-      ;; gets. Chez's fork leaves SIGINT set to SIG_IGN in the child, which no
-      ;; amount of care on this side can undo (it happens between its fork and its
-      ;; exec), and a child that cannot be interrupted by ^C is not what
-      ;; ProcessBuilder hands you anywhere else. That is the system(3) leak the
-      ;; convention exists to avoid, not the convention (jolt-a4hs); through
-      ;; posix_spawn a child's dispositions match a plain shell's exactly.
-      ;; The fork path stays as the fallback for machine types without the FFI,
-      ;; INHERIT emulation and all.
-      (cond
-        ;; --- Windows: CreateProcessW, no shell in sight (jolt-lang/jolt#1108) ---
-        (proc-win?
-         (unless (proc-win-spawn-ok?)
-           ;; The old behaviour here was Chez's open-process-ports handed a
-           ;; /bin/sh command string, which cmd.exe answered with exit 0, empty
-           ;; stdout and a complaint on stderr — so a caller that only checked the
-           ;; status saw a successful spawn that never ran. Refuse loudly instead;
-           ;; there is no correct string to fall back to.
-           (throw-jvm (quote java.io.IOException)
-             "ProcessBuilder: no Windows spawn path — kernel32 CreateProcessW/CreatePipe unavailable"))
-         (when (or (inherit? rout) (inherit? rerr))
-           (guard (e (#t #f)) (flush-output-port (current-output-port)))
-           (guard (e (#t #f)) (flush-output-port (current-error-port))))
-         (call-with-values
-           ;; Serialised for the same reason the posix_spawn path is, and a
-           ;; sharper one: CreateProcess with bInheritHandles inherits EVERY
-           ;; inheritable handle in the process, so two spawns overlapping would
-           ;; each hand the other's pipe ends to their child — and a read whose
-           ;; write end is still open in some unrelated child never sees EOF
-           ;; (KB 315939, the race the JDK holds a lock for).
-           (lambda () (jolt-with-mutex proc-spawn-fd-mutex (proc-win-spawn self)))
-           (lambda (cin cout cerr pid hproc)
-             (let* ((child-stdin  (or cin  (proc-null-output-port)))
-                    (child-stdout (or cout (proc-null-input-port)))
-                    (child-stderr (or cerr (proc-null-input-port)))
-                    (pst (vector (proc-out-stream child-stdin cin "java.io.BufferedOutputStream")
-                                 (proc-in-stream child-stdout cout "java.io.BufferedInputStream")
-                                 (proc-in-stream child-stderr cerr "java.io.BufferedInputStream")
-                                 pid (box #f) (proc-pb-cmd self) (make-mutex)
-                                 child-stdout child-stdin (box '()) (box #f)
-                                 hproc)))
-               ;; No inherit latches: INHERIT here is real handle inheritance, so
-               ;; there is no pump whose output waitFor has to join.
-               (proc-reaper-add! (make-jhost "process" pst))))))
-        (proc-spawn-fd-ok?
-          ;; An INHERITED stream means the child writes jolt's real descriptors,
-          ;; so anything jolt has buffered must land first to keep its order.
-          (begin
-            (when (or (inherit? rout) (inherit? rerr))
-              (guard (e (#t #f)) (flush-output-port (current-output-port)))
-              (guard (e (#t #f)) (flush-output-port (current-error-port))))
-            (call-with-values
-              (lambda () (proc-spawn-fd-level (proc-spawn-spec self)
-                                              (inherit? rin) (inherit? rout) (inherit? rerr)))
-              (lambda (cin cout cerr pid)
-                (let* ((child-stdin  (or cin  (proc-null-output-port)))
-                       (child-stdout (or cout (proc-null-input-port)))
-                       (child-stderr (or cerr (proc-null-input-port)))
-                       (pst (vector (proc-out-stream child-stdin cin proc-pipe-out-class)
-                                    (proc-in-stream child-stdout cout proc-pipe-in-class)
-                                    (proc-in-stream child-stderr cerr proc-pipe-in-class)
-                                    pid (box #f) (proc-pb-cmd self) (make-mutex)
-                                    child-stdout child-stdin (box '()) (box #f))))
-                  (proc-reaper-add! (make-jhost "process" pst)))))))
-        (else
-          (call-with-values
-            ;; Chez forks for this one, so the child inherits this thread's
-            ;; signal mask just as the posix_spawn path does. (It also leaves
-            ;; SIGINT ignored in the child, which is why this is the fallback.)
-            ;; POSIX only — the string it is handed is /bin/sh's, and Windows is
-            ;; served by the CreateProcessW arm above.
-            (lambda () (jolt-with-empty-sigmask
-                         (lambda () (sa-run-process (proc-build-shell-command self) #f))))
-            (lambda (child-stdin child-stdout child-stderr pid)
-              (let* ((latches (box '()))
-                     (pst (vector (proc-out-stream child-stdin #t proc-pipe-out-class)
-                                  (proc-in-stream child-stdout #t proc-pipe-in-class)
-                                  (proc-in-stream child-stderr #t proc-pipe-in-class)
-                                  pid (box #f) (proc-pb-cmd self) (make-mutex)
-                                  child-stdout child-stdin latches (box #f))))
-                ;; INHERIT emulation fallback (no posix_spawn FFI): pump between
-                ;; the pipe and jolt's own stdio. The output pumps are latched so
-                ;; waitFor can join them — INHERIT output must be flushed before
-                ;; the process is reported finished.
-                (when (inherit? rin)  (proc-pump (current-input-port) child-stdin #t))
-                (when (inherit? rout) (set-box! latches (cons (proc-pump child-stdout (current-output-port) #f) (unbox latches))))
-                (when (inherit? rerr) (set-box! latches (cons (proc-pump child-stderr (current-error-port) #f) (unbox latches))))
-                (proc-reaper-add! (make-jhost "process" pst))))))))))
+  (proc-check-start! self)
+  (proc-ensure-reapable!)
+  ;; An INHERITED stream means the child writes jolt's real descriptors, so
+  ;; anything jolt has buffered must land first to keep its order.
+  (when (or (proc-inherits? (proc-pb-redir-out self)) (proc-inherits? (proc-pb-redir-err self)))
+    (guard (e (#t #f)) (flush-output-port (current-output-port)))
+    (guard (e (#t #f)) (flush-output-port (current-error-port))))
+  (cond (proc-win? (proc-start-windows self))
+        (proc-spawn-fd-ok? (proc-start-posix self))
+        (else (proc-start-forked self))))
+;; Each of the three is a hold (rt.ss jolt-held) from its first descriptor to the
+;; Process the reaper knows: a kill or an interrupt that landed in between would
+;; leave the pipes open and the child a zombie.
+;;
+;; A start that finds no descriptor left is made once more after a collection,
+;; which hands back those of the children nobody can reach any more.
+(define (proc-start-posix self)
+  (let ((spec (proc-spawn-spec self))
+        (inherited (append (if (proc-inherits? (proc-pb-redir-in self)) '(0) '())
+                           (if (proc-inherits? (proc-pb-redir-out self)) '(1) '())
+                           (if (proc-inherits? (proc-pb-redir-err self)) '(2) '()))))
+    (define (start)
+      (proc-fd-collect-released!)
+      (jolt-held
+        (let-values (((in out err pid) (proc-spawn-fd-level spec inherited)))
+          (proc-reaper-add!
+            (proc-new-process self in out err pid proc-pipe-out-class proc-pipe-in-class)))))
+    (guard (e (#t (if (proc-spec-no-fds? spec)
+                      (begin (jolt-collect-full!) (start))
+                      (raise e))))
+      (start))))
+;; Windows: CreateProcessW, no shell in sight (jolt-lang/jolt#1108).
+(define (proc-start-windows self)
+  (unless (proc-win-spawn-ok?)
+    ;; The old behaviour here was Chez's open-process-ports handed a
+    ;; /bin/sh command string, which cmd.exe answered with exit 0, empty
+    ;; stdout and a complaint on stderr — so a caller that only checked the
+    ;; status saw a successful spawn that never ran. Refuse loudly instead;
+    ;; there is no correct string to fall back to.
+    (throw-jvm (quote java.io.IOException)
+      "ProcessBuilder: no Windows spawn path — kernel32 CreateProcessW/CreatePipe unavailable"))
+  (proc-fd-collect-released!)
+  (jolt-held
+    (call-with-values
+      ;; Serialised for the same reason the posix_spawn path is, and a
+      ;; sharper one: CreateProcess with bInheritHandles inherits EVERY
+      ;; inheritable handle in the process, so two spawns overlapping would
+      ;; each hand the other's pipe ends to their child — and a read whose
+      ;; write end is still open in some unrelated child never sees EOF
+      ;; (KB 315939, the race the JDK holds a lock for).
+      (lambda () (jolt-with-mutex proc-spawn-fd-mutex (proc-win-spawn self)))
+      (lambda (in out err pid handle)
+        ;; No inherit latches: INHERIT here is real handle inheritance, so
+        ;; there is no pump whose output waitFor has to join.
+        (proc-reaper-add!
+          (proc-new-process self in out err pid "java.io.BufferedOutputStream"
+                            "java.io.BufferedInputStream" handle))))))
+;; No posix_spawn: Chez forks, so the child inherits this thread's signal mask just
+;; as it does there. The string it is handed is /bin/sh's.
+(define (proc-start-forked self)
+  (jolt-held
+    (call-with-values
+      (lambda () (jolt-with-empty-sigmask
+                   (lambda () (sa-run-process (proc-build-shell-command self) #f))))
+      (lambda (in out err pid)
+        (let* ((p (proc-new-process self in out err pid proc-pipe-out-class proc-pipe-in-class))
+               (latch! (lambda (pump)
+                         (let ((latches (proc-p-inherit-latches p)))
+                           (set-box! latches (cons pump (unbox latches)))))))
+          ;; INHERIT emulated: pump between the pipe and jolt's own stdio. The output
+          ;; pumps are latched so waitFor can join them — INHERIT output must be
+          ;; flushed before the process is reported finished.
+          (when (proc-inherits? (proc-pb-redir-in self)) (proc-pump (current-input-port) in #t #f))
+          (when (proc-inherits? (proc-pb-redir-out self)) (latch! (proc-pump out (current-output-port) #f #f)))
+          (when (proc-inherits? (proc-pb-redir-err self)) (latch! (proc-pump err (current-error-port) #f #f)))
+          (proc-reaper-add! p))))))
 
 ;; Block until the process exits, caching and returning the decoded status. Any
 ;; INHERIT output pumps are joined first, so all forwarded output has landed by
@@ -2459,19 +2593,23 @@
 ;; that did not. Backs off 0.2ms -> 10ms so a short-lived child is still reaped
 ;; promptly while a long-lived one costs ~100 wakeups a second.
 ;; Every exit status is recorded here, under the process mutex: the box, and the
-;; child's stdin let go of (proc-shut-stdin!).
+;; child's streams let go of.
 (define (proc-record-exit! st code)
   (set-box! (proc-p-exit-box st) code)
-  (proc-shut-stdin! st)
-  (proc-shut-idle-output! st)
+  (proc-streams-at-exit! st #t)
   code)
+;; A look at ST's status, under its mutex, that may record the exit. The poller hears
+;; of the pipes that lets go of once the mutex is left.
+(define-syntax proc-status-look
+  (syntax-rules ()
+    ((_ st e ...) (let ((r (jolt-with-mutex (proc-p-mutex st) e ...))) (proc-fd-settle!) r))))
 (define proc-poll-step-max 10)                   ; 10ms
 ;; ONE reap attempt, under the mutex. -> the exit status, or #f meaning "ask again".
 ;; The mutex is what stops two callers reaping the same child at once, and one
 ;; attempt is all it has to cover: the exit-box is written under it and read under
 ;; it, so a caller that loses the race sees the winner's answer on its next pass.
 (define (proc-reap-once st)
-  (jolt-with-mutex (proc-p-mutex st)
+  (proc-status-look st
     (or (unbox (proc-p-exit-box st))
         (call-with-values (lambda () (proc-status-once st))
           (lambda (rc decoded err)
@@ -2517,10 +2655,11 @@
 
 ;; --- the reaper ----------------------------------------------------------------
 ;; The JDK reaps every child whether or not anyone waits; without this a child that
-;; exited or was destroyed stayed a zombie until waitFor. The thread only waitpids
-;; (under the process mutex) and parks the status in proc-reaped, which
-;; proc-status-once hands to the next caller, so it runs no jolt code and is forked
-;; dormant: spawning a child does not make the process multi-threaded.
+;; exited or was destroyed stayed a zombie until waitFor, and kept its pipes. The
+;; thread only waitpids (under the process mutex), parks the status in proc-reaped,
+;; which proc-status-once hands to the next caller, and lets go of the streams that
+;; need no jolt code for it, so it is forked dormant: spawning a child does not make
+;; the process multi-threaded.
 ;;
 ;; It waits on the kernel's word that a child exited, not on a clock: a kqueue
 ;; EVFILT_PROC/NOTE_EXIT per child on macOS, a pidfd in an epoll set on Linux. Each
@@ -2724,6 +2863,7 @@
           (lambda (rc decoded err)
             (cond ((and decoded (= rc (proc-p-pid p)))
                    (jolt-with-mutex proc-reaper-mu (hashtable-set! proc-reaped p decoded))
+                   (proc-streams-at-exit! p #f)
                    #t)
                   ;; running, or interrupted: poll again
                   ((or (= rc 0) (and (< rc 0) (= err proc-EINTR))) #f)
@@ -2770,7 +2910,7 @@
 ;; reported dead AND has its status cached, so a waitFor after it cannot go looking
 ;; for a child that will never be there.
 (define (proc-alive? st)
-  (jolt-with-mutex (proc-p-mutex st)
+  (proc-status-look st
     (if (unbox (proc-p-exit-box st)) #f
         (call-with-values (lambda () (proc-status-once st))
           (lambda (rc decoded err)
@@ -2821,7 +2961,7 @@
               ;; (.waitFor p 10 SECONDS) gave the child 10ms.
               (proc-wait-timed self (tu-args->ms args)))))
         (cons "exitValue" (lambda (self)
-          (jolt-with-mutex (proc-p-mutex self)
+          (proc-status-look self
             (or (unbox (proc-p-exit-box self))
                 (call-with-values (lambda () (proc-status-once self))
                   (lambda (rc decoded err)
@@ -3450,26 +3590,29 @@
 ;; concurrency.ss — these are the JVM-shaped door onto them.
 (define the-jolt-runtime (make-jhost "jolt-runtime" #f))
 
-;; A String[] / collection of strings -> a Scheme list of strings; a lone String
-;; is whitespace-split (Runtime.exec(String) tokenizes on whitespace).
-(define (proc-strings->list x)
-  (if (string? x)
-      (filter (lambda (s) (> (string-length s) 0))
-              (str-literal-split x " "))
-      (map jolt-str-piece (seq->list (jolt-seq x)))))
+;; What Runtime.exec runs: a String[] (or any collection) as it is, a lone String cut
+;; at whitespace.
+(define (proc-exec-command x)
+  (cond ((not (string? x)) (proc-command-of x))
+        ((string=? x "") (throw-jvm 'IllegalArgumentException "Empty command"))
+        (else (tokenize x " \t\n\r\f"))))
 ;; envp: a String[] of "K=V" -> a fully-specified env-map (no parent seed), so it
-;; reproduces exactly the given environment (Runtime.exec envp semantics).
-(define (make-proc-env-from-strings envp)
-  (let ((h (make-hashtable string-hash string=?)))
-    (for-each (lambda (kv)
-                (let* ((s (jolt-str-piece kv))
-                       (eq (let scan ((i 0))
-                             (cond ((= i (string-length s)) #f)
-                                   ((char=? (string-ref s i) #\=) i)
-                                   (else (scan (+ i 1)))))))
-                  (when eq (hashtable-set! h (substring s 0 eq) (substring s (+ eq 1) (string-length s))))))
-              (seq->list (jolt-seq envp)))
-    (make-jhost "jolt-env-map" h)))
+;; reproduces exactly the given environment (Runtime.exec envp semantics). An entry is
+;; read up to a NUL, and one without a "=" is no variable.
+(define (proc-env-from-strings envp)
+  (define (upto s c)
+    (let loop ((i 0))
+      (cond ((= i (string-length s)) #f)
+            ((char=? (string-ref s i) c) i)
+            (else (loop (+ i 1))))))
+  (make-proc-env-map
+    (fold-right
+      (lambda (kv acc)
+        (when (jolt-nil? kv) (throw-jvm 'NullPointerException jolt-nil))
+        (let* ((s (jolt-str-piece kv)) (s (substring s 0 (or (upto s #\nul) (string-length s))))
+               (eq (upto s #\=)))
+          (if eq (cons (cons (substring s 0 eq) (substring s (+ eq 1) (string-length s))) acc) acc)))
+      '() (seq->list (jolt-seq envp)))))
 
 ;; A copy of jolt doing work for this one (`jolt build`'s compile workers): ARGV run directly, stdin the null device, stdout and stderr
 ;; written to LOG (truncated first). It runs where this process runs and with
@@ -3477,10 +3620,8 @@
 ;; user program's, so neither the user directory nor proc-child-env-pairs
 ;; applies. -> the Process; waitFor it (proc-wait-blocking).
 (define (proc-spawn-worker argv log)
-  (let ((pb (make-proc-builder argv))
-        (env (make-hashtable string-hash string=?)))
-    (for-each (lambda (p) (hashtable-set! env (car p) (cdr p))) (all-env-pairs))
-    (proc-pb-set! pb 1 (make-jhost "jolt-env-map" env))
+  (let ((pb (make-proc-builder argv)))
+    (proc-pb-set! pb 1 (make-proc-env-map (all-env-pairs)))
     (proc-pb-set! pb 2 (current-directory))
     (proc-pb-set! pb 3 (make-proc-redirect 'read (if proc-win? "NUL" "/dev/null")))
     ;; truncated: a build reuses its builddir, and one log per spawn is what
@@ -3493,10 +3634,8 @@
 ;; device and stderr discarded. -> (values exit-status stdout-text). The output
 ;; is read to EOF before the wait, so a child that fills the pipe never blocks.
 (define (proc-run-capture argv)
-  (let ((pb (make-proc-builder argv))
-        (env (make-hashtable string-hash string=?)))
-    (for-each (lambda (p) (hashtable-set! env (car p) (cdr p))) (all-env-pairs))
-    (proc-pb-set! pb 1 (make-jhost "jolt-env-map" env))
+  (let ((pb (make-proc-builder argv)))
+    (proc-pb-set! pb 1 (make-proc-env-map (all-env-pairs)))
     (proc-pb-set! pb 2 (current-directory))
     (proc-pb-set! pb 3 (make-proc-redirect 'read (if proc-win? "NUL" "/dev/null")))
     (proc-pb-set! pb 5 (make-proc-redirect 'discard #f))
@@ -3508,11 +3647,11 @@
 ;; Runtime.exec(cmdarray [envp [dir]]): the classic spawn API clojure.java.shell
 ;; uses. envp/dir may be nil (inherit / cwd). Returns a Process.
 (define (proc-runtime-exec args)
-  (let* ((cmd  (proc-strings->list (car args)))
+  (let* ((cmd  (proc-exec-command (car args)))
          (envp (and (pair? (cdr args)) (cadr args)))
          (dir  (and (pair? (cdr args)) (pair? (cddr args)) (caddr args)))
          (pb   (make-proc-builder cmd)))
-    (when (and envp (not (jolt-nil? envp))) (proc-pb-set! pb 1 (make-proc-env-from-strings envp)))
+    (when (and envp (not (jolt-nil? envp))) (proc-pb-set! pb 1 (proc-env-from-strings envp)))
     (when (and dir  (not (jolt-nil? dir)))  (proc-pb-set! pb 2 (file-path-of dir)))
     (proc-pb-start pb)))
 

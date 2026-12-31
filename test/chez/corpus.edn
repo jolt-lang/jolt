@@ -12501,6 +12501,101 @@
   {:suite "io / Writer arguments" :label "write takes an int, a String or a char[], and append a char or a CharSequence" :expected "'[[[IllegalArgumentException \"No matching method write found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method write found taking 3 args for class java.io.StringWriter\"] [IndexOutOfBoundsException \"Range [2, 2 + 5) out of bounds for length 3\"] :ok [NullPointerException \"Cannot read the array length because \\\"cbuf\\\" is null\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method append found taking 3 args for class java.io.StringWriter\"] :ok :ok] [[IllegalArgumentException \"No matching method write found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method write found taking 3 args for class java.io.BufferedWriter\"] [IndexOutOfBoundsException \"Range [2, 2 + 5) out of bounds for length 3\"] [NullPointerException \"Cannot invoke \\\"String.length()\\\" because \\\"str\\\" is null\"] [NullPointerException \"Cannot invoke \\\"String.getChars(int, int, char[], int)\\\" because \\\"s\\\" is null\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method append found taking 3 args for class java.io.BufferedWriter\"] :ok :ok] [[IllegalArgumentException \"No matching method write found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method write found taking 3 args for class java.io.PrintWriter\"] [IndexOutOfBoundsException \"Range [2, 2 + 5) out of bounds for length 3\"] [NullPointerException \"Cannot read the array length because \\\"buf\\\" is null\"] [NullPointerException \"Cannot read the array length because \\\"cbuf\\\" is null\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method append found taking 3 args for class java.io.PrintWriter\"] :ok :ok] [[IllegalArgumentException \"No matching method write found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method write found taking 3 args for class java.io.OutputStreamWriter\"] [IndexOutOfBoundsException nil] [NullPointerException \"Cannot invoke \\\"String.length()\\\" because \\\"str\\\" is null\"] [NullPointerException \"Cannot invoke \\\"String.getChars(int, int, char[], int)\\\" because \\\"str\\\" is null\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method append found taking 3 args for class java.io.OutputStreamWriter\"] :ok :ok]]" :actual "(let [t (fn [f] (try (f) :ok (catch Exception e [(symbol (.getSimpleName (class e))) (.getMessage e)])))] (vec (for [mk [(fn [] (java.io.StringWriter.)) (fn [] (java.io.BufferedWriter. (java.io.StringWriter.))) (fn [] (java.io.PrintWriter. (java.io.StringWriter.))) (fn [] (java.io.OutputStreamWriter. (java.io.ByteArrayOutputStream.)))]] [(t (fn [] (.write (mk) \\a))) (t (fn [] (.write (mk) 1.5))) (t (fn [] (.write (mk) :k))) (t (fn [] (.write (mk) (StringBuilder. \"x\")))) (t (fn [] (.write (mk) (byte-array 1)))) (t (fn [] (.write (mk) 65 0 1))) (t (fn [] (.write (mk) (char-array \"abc\") 2 5))) (t (fn [] (.write (mk) nil))) (t (fn [] (.write (mk) nil 0 1))) (t (fn [] (.append (mk) 65))) (t (fn [] (.append (mk) 'x))) (t (fn [] (.append (mk) \\a 0 1))) (t (fn [] (.append (mk) nil))) (t (fn [] (.append (mk) (StringBuilder. \"x\"))))])))" :portability :jvm}
   {:suite "clojure.java.io / coercions" :label "input-stream wraps a stream that is not buffered, and reader reads a char[] buffered" :expected "'[\"java.io.BufferedInputStream\" true \"java.io.BufferedInputStream\" \"java.io.BufferedReader\" true]" :actual "(let [i (java.io.ByteArrayInputStream. (byte-array 3)) b (java.io.BufferedInputStream. i)] [(.getName (class (clojure.java.io/input-stream i))) (identical? b (clojure.java.io/input-stream b)) (.getName (class (clojure.java.io/input-stream (java.io.InputStream/nullInputStream)))) (.getName (class (clojure.java.io/reader (char-array \"ab\")))) (.markSupported (clojure.java.io/input-stream (java.io.DataInputStream. i)))])" :portability :jvm}
   {:suite "java.lang / Process" :label "a write to a child's stdin once nothing can read it is an IOException" :expected "'[\"Stream closed\" \"Stream closed\"]" :actual "(let [t (fn [f] (try (f) :ok (catch java.io.IOException e (.getMessage e)))) p (.start (ProcessBuilder. [\"true\"])) o (.getOutputStream p) settle (fn [f] (loop [n 100] (let [r (t f)] (if (or (= r \"Stream closed\") (zero? n)) r (do (Thread/sleep 50) (recur (dec n)))))))] (.waitFor p) [(settle (fn [] (.write o 65) (.flush o))) (settle (fn [] (.write o (byte-array 10000))))])" :portability :jvm}
+  {:suite "java.lang / ProcessBuilder" :label "start refuses a nil, an empty command and a NUL in it; the constructor and command keep what they are given but a nil list"
+   :expected "'[[NullPointerException nil] [ArrayIndexOutOfBoundsException \"Index 0 out of bounds for length 0\"] [IOException \"invalid null character in command\"] [NullPointerException nil] [NullPointerException nil] [\"a\" nil \"b\"] [\"c\" nil]]"
+   :actual "(let [t (fn [f] (try (f) :ok (catch Exception e [(symbol (.getSimpleName (class e))) (.getMessage e)])))
+      pb (fn [c] (ProcessBuilder. ^java.util.List c))]
+  [(t (fn [] (.start (pb [\"true\" nil]))))
+   (t (fn [] (.start (pb []))))
+   (t (fn [] (.start (pb [\"true\" \"a\\u0000b\"]))))
+   (t (fn [] (pb nil)))
+   (t (fn [] (.command ^ProcessBuilder (pb [\"a\"]) ^java.util.List (identity nil))))
+   (vec (.command ^ProcessBuilder (pb [\"a\" nil \"b\"])))
+   (vec (.command (.command ^ProcessBuilder (pb [\"a\"]) ^java.util.List [\"c\" nil])))])"
+   :portability :jvm}
+  {:suite "java.lang / ProcessBuilder" :label "Runtime.exec cuts a String at white space and takes an array as it is, with the environment it is given"
+   :expected "'[\"a b c\\n\" \"a b\\n\" [IllegalArgumentException \"Empty command\"] NullPointerException ArrayIndexOutOfBoundsException NullPointerException #{\"A=1\" \"=B=2\" \"D=x=y\" \"E=cut\"} NullPointerException]"
+   :actual "(let [rt (Runtime/getRuntime)
+      out (fn [p] (slurp (.getInputStream ^Process p)))
+      t (fn [f] (try (f) :ok (catch Exception e [(symbol (.getSimpleName (class e))) (.getMessage e)])))
+      strings (fn [& xs] (into-array String xs))]
+  [(out (.exec rt \"echo  a\\tb\\nc\"))
+   (out (.exec rt ^\"[Ljava.lang.String;\" (strings \"echo\" \"a b\")))
+   (t (fn [] (.exec rt \"\")))
+   (first (t (fn [] (.exec rt ^String (identity nil)))))
+   (first (t (fn [] (.exec rt ^\"[Ljava.lang.String;\" (strings)))))
+   (first (t (fn [] (.exec rt ^\"[Ljava.lang.String;\" (strings \"echo\" nil)))))
+   (set (remove (fn [s] (.startsWith ^String s \"PWD=\"))
+                (clojure.string/split-lines
+                  (out (.exec rt \"/usr/bin/env\" ^\"[Ljava.lang.String;\" (strings \"A=1\" \"=B=2\" \"C\" \"D=x=y\" \"E=cut\\u0000here\"))))))
+   (first (t (fn [] (.exec rt \"true\" ^\"[Ljava.lang.String;\" (strings \"A=1\" nil)))))])"
+   :portability :jvm}
+  {:suite "java.lang / ProcessBuilder" :label "environment is a Map, to clojure.core as to its own methods"
+   :expected "{:into {\"A\" \"1\" \"B\" \"2\"} :get [\"1\" nil \"d\"] :count [2 2] :keys [[\"A\" \"B\"] [\"A\" \"B\"] [\"1\" \"2\"] [\"A\" \"B\"]] :empty [false true] :put [\"1\" nil] :remove [\"1\" nil] :absent [\"1\" nil] :value [true false] :contains [true false] :str #{\"{A=1, B=2}\" \"{B=2, A=1}\"} :map [true true] :seq #{[\"A\" \"1\"] [\"B\" \"2\"]} :child \"from the map\\n\"}"
+   :actual "(let [pb (fn [& c] (ProcessBuilder. ^java.util.List (vec c)))
+      env (fn ^java.util.Map [] (doto (.environment ^ProcessBuilder (pb \"true\")) (.clear) (.put \"A\" \"1\") (.put \"B\" \"2\")))]
+  {:suite "java.lang / ProcessBuilder" :label "environment refuses a nil, and a name or value that would reach the child as something else"
+   :expected "'[NullPointerException NullPointerException [IllegalArgumentException \"Invalid environment variable name: \\\"X=Y\\\"\"] [IllegalArgumentException \"Invalid environment variable name: \\\"X\\u0000Y\\\"\"] [IllegalArgumentException \"Invalid environment variable value: \\\"a\\u0000\\\"\"] [IllegalArgumentException \"Invalid environment variable name: \\\"X=Y\\\"\"] {\"A\" \"x=y\"}]"
+   :actual "(let [t (fn [f] (try (f) :ok (catch Exception e [(symbol (.getSimpleName (class e))) (.getMessage e)])))
+      env (fn ^java.util.Map [] (doto (.environment (ProcessBuilder. ^java.util.List [\"true\"])) (.clear)))]
+  [(first (t (fn [] (.put ^java.util.Map (env) nil \"3\"))))
+   (first (t (fn [] (.put ^java.util.Map (env) \"X\" nil))))
+   (t (fn [] (.put ^java.util.Map (env) \"X=Y\" \"3\")))
+   (t (fn [] (.put ^java.util.Map (env) \"X\\u0000Y\" \"3\")))
+   (t (fn [] (.put ^java.util.Map (env) \"X\" \"a\\u0000\")))
+   (t (fn [] (.putAll ^java.util.Map (env) {\"X=Y\" \"1\"})))
+   (into {} (doto ^java.util.Map (env) (.put \"A\" \"x=y\")))])"
+   :portability :jvm}
+  {:suite "java.lang / ProcessBuilder" :label "a redirect that goes the other way is refused, and each says which file it is"
+   :expected "'{:out [IllegalArgumentException \"Redirect invalid for writing: redirect to read from file \\\"in\\\"\"] :err [IllegalArgumentException \"Redirect invalid for writing: redirect to read from file \\\"in\\\"\"] :in [[IllegalArgumentException \"Redirect invalid for reading: redirect to write to file \\\"out\\\"\"] [IllegalArgumentException \"Redirect invalid for reading: redirect to append to file \\\"out\\\"\"]] :right [:ok :ok :ok] :files [\"in\" \"out\" \"out\" nil nil true] :nil NullPointerException}"
+   :actual "(let [r java.lang.ProcessBuilder$Redirect/PIPE
+      from (java.lang.ProcessBuilder$Redirect/from (java.io.File. \"in\"))
+      to (java.lang.ProcessBuilder$Redirect/to (java.io.File. \"out\"))
+      append (java.lang.ProcessBuilder$Redirect/appendTo (java.io.File. \"out\"))
+      pb (fn ^ProcessBuilder [] (ProcessBuilder. ^java.util.List [\"true\"]))
+      t (fn [f] (try (f) :ok (catch Exception e [(symbol (.getSimpleName (class e))) (.getMessage e)])))
+      out (fn [x] (t (fn [] (.redirectOutput ^ProcessBuilder (pb) ^java.lang.ProcessBuilder$Redirect x))))
+      err (fn [x] (t (fn [] (.redirectError ^ProcessBuilder (pb) ^java.lang.ProcessBuilder$Redirect x))))
+      in (fn [x] (t (fn [] (.redirectInput ^ProcessBuilder (pb) ^java.lang.ProcessBuilder$Redirect x))))
+      file (fn [x] (.file ^java.lang.ProcessBuilder$Redirect x))]
+  {:suite "java.lang / ProcessBuilder" :label "startPipeline refuses a redirect between two processes, and keeps the streams it joins to itself"
+   :expected "'{:out [IllegalArgumentException \"builder redirectOutput() must be PIPE except for the last builder: redirect to write to file \\\"x\\\"\"] :in [IllegalArgumentException \"builder redirectInput() must be PIPE except for the first builder: redirect to read from file \\\"x\\\"\"] :missing IOException :none [] :joined [\"java.lang.ProcessBuilder$NullInputStream\" \"java.lang.ProcessBuilder$NullOutputStream\" \"\" \"HI\\n\"]}"
+   :actual "(let [pb (fn ^ProcessBuilder [& c] (ProcessBuilder. ^java.util.List (vec c)))
+      x (java.io.File. \"x\")
+      line (fn [& bs] (ProcessBuilder/startPipeline ^java.util.List (vec bs)))
+      t (fn [f] (try (f) :ok (catch Exception e [(symbol (.getSimpleName (class e))) (.getMessage e)])))]
+  {:out (t (fn [] (line (.redirectOutput ^ProcessBuilder (pb \"echo\" \"a\") x) (pb \"cat\"))))
+   :in (t (fn [] (line (pb \"echo\" \"a\") (.redirectInput ^ProcessBuilder (pb \"cat\") x))))
+   :missing (first (t (fn [] (line (pb \"echo\" \"a\") (pb \"/no/such/program\")))))
+   :none (vec (line))
+   :joined (let [[a b] (line (pb \"echo\" \"hi\") (pb \"tr\" \"hi\" \"HI\"))]
+             [(.getName (class (.getInputStream ^Process a))) (.getName (class (.getOutputStream ^Process b)))
+              (slurp (.getInputStream ^Process a)) (slurp (.getInputStream ^Process b))])})"
+   :portability :jvm}
+  {:out (out from) :err (err from) :in [(in to) (in append)]
+   :right [(out append) (err java.lang.ProcessBuilder$Redirect/DISCARD) (in from)]
+   :files [(str (file from)) (str (file to)) (str (file append)) (file r) (file java.lang.ProcessBuilder$Redirect/INHERIT)
+           (instance? java.io.File (file java.lang.ProcessBuilder$Redirect/DISCARD))]
+   :nil (first (t (fn [] (java.lang.ProcessBuilder$Redirect/from nil))))})"
+   :portability :jvm}
+  {:into (into {} (env))
+   :get [(get (env) \"A\") (get (env) \"Z\") (.getOrDefault ^java.util.Map (env) \"Z\" \"d\")]
+   :count [(count (env)) (.size ^java.util.Map (env))]
+   :keys [(vec (sort (keys (env)))) (vec (sort (.keySet ^java.util.Map (env)))) (vec (sort (.values ^java.util.Map (env))))
+          (vec (sort (map key (.entrySet ^java.util.Map (env)))))]
+   :empty [(.isEmpty ^java.util.Map (env)) (.isEmpty ^java.util.Map (doto ^java.util.Map (env) (.clear)))]
+   :put [(.put ^java.util.Map (env) \"A\" \"3\") (.put ^java.util.Map (env) \"C\" \"3\")]
+   :remove [(.remove ^java.util.Map (env) \"A\") (.remove ^java.util.Map (env) \"Z\")]
+   :absent [(.putIfAbsent ^java.util.Map (env) \"A\" \"d\") (.putIfAbsent ^java.util.Map (env) \"Z\" \"d\")]
+   :value [(.containsValue ^java.util.Map (env) \"1\") (.containsValue ^java.util.Map (env) \"9\")]
+   :contains [(.containsKey ^java.util.Map (env) \"A\") (.containsKey ^java.util.Map (env) \"Z\")]
+   :str (conj #{\"{A=1, B=2}\" \"{B=2, A=1}\"} (str (env)))
+   :map [(instance? java.util.Map (env)) (= {\"A\" \"1\" \"B\" \"2\"} (env))]
+   :seq (set (map (juxt key val) (seq (env))))
+   :child (let [b (pb \"sh\" \"-c\" \"echo $GREETING\")]
+            (.put (.environment ^ProcessBuilder b) \"GREETING\" \"from the map\")
+            (slurp (.getInputStream (.start ^ProcessBuilder b))))})"
+   :portability :jvm}
   {:suite "io / a child's output" :label "available and ready answer for what the child has written, before the first read and after it"
    :expected "{:before 6, :first 108, :after 5, :ready true, :line \"ine1\", :polled \"line1\\nline2\\nline3\\n\", :end 0, :eof -1}"
    :actual "(let [start (fn [script] (.start (ProcessBuilder. ^java.util.List [\"sh\" \"-c\" script])))

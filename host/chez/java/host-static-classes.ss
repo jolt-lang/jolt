@@ -1557,7 +1557,8 @@
 ;; be map-like through one of them and opaque through another.
 (define-jhost-tag-pred (hm-hashmap? t)
   (or (string=? t "hashmap") (string=? t "properties") (string=? t "chm")
-      (string=? t "jx-weak-hashmap") (string=? t "jx-identity-hashmap")))
+      (string=? t "jx-weak-hashmap") (string=? t "jx-identity-hashmap")
+      (string=? t "jolt-env-map")))
 (define (hm-copy-into-ordered! self src)  ; copy a jolt map or hashmap, keeping insertion order
   (if (hm-hashmap? src)
       (for-each (lambda (kv)

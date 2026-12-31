@@ -631,6 +631,13 @@
         ((eq? (sa-os-family) 'windows) 0)
         (else (error 'jolt-chmod-755 "chmod does not resolve in this process's libc" path))))))
 
+;; The process's working directory. A process at its descriptor limit cannot ask for it
+;; on macOS, where getcwd opens the directory: then it is where it was when last asked.
+(define process-directory-last #f)
+(define (process-directory)
+  (let ((cwd (guard (e (#t (or process-directory-last (raise e)))) (current-directory))))
+    (set! process-directory-last cwd)
+    cwd))
 ;; user.dir — the project dir every user-facing relative path resolves against.
 ;; JOLT_PWD carries it when the launcher moved away from it (bin/jolt exports the
 ;; user's cwd before cd'ing to the repo root); otherwise it is the process's own
@@ -648,7 +655,7 @@
   (let ((jp (getenv "JOLT_PWD")))
     (if (and jp (> (string-length jp) 0))
         jp
-        (let ((cwd (current-directory))
+        (let ((cwd (process-directory))
               (wd (getenv "PWD")))
           (cond ((and wd (> (string-length wd) 0) (string=? wd cwd)) wd)
                 ((> (string-length cwd) 0) cwd)
@@ -3891,11 +3898,11 @@
                     (char=? (string-ref p 1) #\/))
                (substring p 2 (string-length p))
                p)))
-    (if (or (string=? (jolt-user-dir) (current-directory))
+    (if (or (string=? (jolt-user-dir) (process-directory))
             (= (string-length p) 0) (jfile-path-absolute? p) (jar-path? p)
             (windows-root-relative? p))
         (jfile-abs p)
-        (path-under (current-directory) p))))
+        (path-under (process-directory) p))))
 ;; The jar: URL for `nm` inside the jar at root JAR, absolute like the file: one.
 (define (resource-jar-url jar nm)
   (make-url (string-append jar-path-prefix (embedded-url-encode (file-uri-path (root-path-abs jar)))
