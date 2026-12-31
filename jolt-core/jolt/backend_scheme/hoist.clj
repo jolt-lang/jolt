@@ -415,9 +415,9 @@
 
 (defn hoist-load-time-site
   "hoist-load-time for load-time-value SITE, whose expression EMIT-THUNK emits.
-  A pass can leave several copies of the code around a site (the two arms of a
-  ^Record test, a string loop and its fallback): the first one emitted binds the
-  value and the others read it, so it is evaluated once however often it is copied."
+  A pass can leave several copies of the code around a site, such as the two arms
+  of a ^Record test: the first one emitted binds the value and the others read it,
+  so it is evaluated once however often it is copied."
   [site emit-thunk]
   (if-let [pool *load-time-pool*]
     (or (get (:sites @pool) site)
