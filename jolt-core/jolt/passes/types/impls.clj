@@ -13,20 +13,24 @@
     (let [ss (mapv const-str (get node :items))]
       (when (every? some? ss) ss))))
 
-;; An impl is emitted as (register-(inline-)method TAG "Proto" "method" (fn ...)).
-(defn register-impl-invoke?
-  "Recognize a register-inline-method / register-method invoke node whose first
-  three args are const strings and whose fn arg is a fn literal. Returns
-  [type-name proto method fn-node] or nil. The one shared predicate — the
-  backend and both inference paths use it so the checks can't drift."
+;; A type's own impls are emitted one by one, (register-inline-method TAG "Proto"
+;; "method" (fn ...)), and an extend form's together, (register-extension! TAG
+;; "Proto" "method" (fn ...) "method" (fn ...) ...).
+(defn registered-impls
+  "The impls that NODE, a register-inline-method or register-extension! invoke, gives
+  as fn literals, each [type-name proto method fn-node arg-index], or nil. The one
+  shared predicate — the backend and both inference paths use it so the checks can't
+  drift."
   [node]
-  (let [f (get node :fn) a (get node :args)]
-    (when (and (= :var (get f :op)) (= "clojure.core" (get f :ns))
-               (#{"register-inline-method" "register-method"} (get f :name))
-               (= 4 (count a)))
-      (let [[tc pc mc fc] a]
-        (when (and (const-str tc) (const-str pc) (const-str mc) (= :fn (get fc :op)))
-          [(const-str tc) (const-str pc) (const-str mc) fc])))))
+  (let [f (get node :fn)]
+    (when (and (= :invoke (get node :op)) (= :var (get f :op)) (= "clojure.core" (get f :ns))
+               (#{"register-inline-method" "register-extension!"} (get f :name)))
+      (let [a (get node :args) tn (const-str (first a)) pn (const-str (second a))]
+        (when (and tn pn)
+          (seq (keep (fn [i]
+                       (let [m (const-str (nth a i)) fc (nth a (inc i))]
+                         (when (and m (= :fn (get fc :op))) [tn pn m fc (inc i)])))
+                     (range 2 (dec (count a)) 2))))))))
 
 ;; The type a registration names: a type's own body by its simple name, in the
 ;; namespace the form runs in, extend-type by its tag, "ns.Name".
@@ -46,11 +50,12 @@
       (update-in acc [:impls k] (fnil conj []) [type-name f])
       (unknown acc k))))
 
-;; The type name may be computed; it only types the receiver.
-(defn- registration [acc [tag proto method f :as args]]
-  (let [p (const-str proto) m (const-str method)]
-    (if (and p m (= 4 (count args)))
-      (impl acc p m (const-str tag) f)
+;; (register-(inline-method|extension!) tag proto method f method f ...). The type name
+;; may be computed; it only types the receiver.
+(defn- registration [acc [tag proto & impls]]
+  (let [p (const-str proto)]
+    (if (and p (even? (count impls)) (every? const-str (take-nth 2 impls)))
+      (reduce (fn [acc [m f]] (impl acc p (const-str m) (const-str tag) f)) acc (partition 2 impls))
       (unknown acc p))))
 
 ;; (make-reified-at (load-time-value (reify-site-shape [[name ...] [proto ...] cls])) f ...)
@@ -75,8 +80,8 @@
     (all-unknown acc)))
 
 (def ^:private givers
-  {"clojure.core/register-method" registration
-   "clojure.core/register-inline-method" registration
+  {"clojure.core/register-inline-method" registration
+   "clojure.core/register-extension!" registration
    "clojure.core/make-reified-at" reified
    "clojure.core/make-reified" (fn [acc _] (all-unknown acc))
    "clojure.core/extend" extended

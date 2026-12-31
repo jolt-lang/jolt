@@ -1171,7 +1171,8 @@
 
 ;; extend, the FUNCTION (extend-type's runtime sibling): protocol + method-map
 ;; pairs, methods registered under the type's (canonicalized) name — so
-;; (extend 'String P {:m (fn [x] ...)}) dispatches exactly like extend-type.
+;; (extend 'String P {:m (fn [x] ...)}) dispatches exactly like extend-type. The map
+;; is all the type has for the protocol: one from an earlier extend is replaced.
 (defn extend [atype & proto+mmaps]
   ;; nil extends on nil values; its host tag is the string "nil" (as extend-type).
   (let [tname (type->name atype)]
@@ -1182,43 +1183,13 @@
               pname (if-let [n (:name proto)]
                       (name n)
                       (throw (IllegalArgumentException. (str proto " is not a protocol"))))]
-          (doseq [[k f] mmap]
-            (register-method tname pname (name k) f)))
+          (when (some? mmap)
+            (apply register-extension! tname pname (mapcat (fn [[k f]] [(name k) f]) mmap))))
         (recur (nnext s))))))
 
-(defmacro extend-type [tsym & body]
-  ;; register-method is a fn (clojure.core); pass type/protocol/method NAMES as
-  ;; strings (not the symbols) so the call compiles as a plain invoke. A nil
-  ;; type extends on nil values (the host tag is the string "nil").
-  ;; `body` is one or more protocols, each followed by its method specs:
-  ;; (extend-type T P1 (m1 [_] ..) P2 (m2 [_] ..)) — a bare symbol switches the
-  ;; current protocol (like reify), so multiple protocols extend in one form.
-  ;; tsym may be a symbol/nil (its class resolved at compile time, so the form
-  ;; means it wherever it runs) or a computed class expression like
-  ;; (Class/forName "[B") — bind its runtime name once. A type symbol naming
-  ;; nothing is refused as a protocol head is (check-impl-head).
-  (check-impl-head tsym :class)
-  (let [literal? (or (nil? tsym) (symbol? tsym))
-        tn (gensym "tname")
-        tref (if literal? (if (nil? tsym) "nil" (jolt.host/class-tag-of tsym)) tn)
-        emit (fn []
-               (loop [items (seq body) proto nil forms []]
-                 (if (empty? items)
-                   forms
-                   (let [x (first items)]
-                     (if (symbol? x)
-                       (recur (rest items) (extend-protocol-key x) forms)
-                       (recur (rest items) proto
-                              (conj forms
-                                    `(register-method ~tref ~proto ~(name (first x))
-                                                      (fn ~(nth x 1) ~@(drop 2 x))))))))))]
-    (if literal?
-      `(do ~@(emit))
-      `(let [~tn (type->name ~tsym)] ~@(emit) nil))))
-
-;; Group an extend-protocol body into [type method-spec*] groups: the type is the
-;; first item and its method specs are the seqs that follow it (up to the next
-;; type — a symbol/nil — or end). Handles a computed class type (a seq like
+;; Group an extend-protocol body into [type method-spec*] groups, or extend-type's into
+;; [protocol method-spec*]: the type is the first item and its method specs are the
+;; seqs that follow it (up to the next type — a symbol/nil — or end). Handles a computed class type (a seq like
 ;; (Class/forName "[B")) positionally, matching Clojure's parse-impls.
 (defn- parse-extend-impls [items]
   (loop [s (seq items) groups []]
@@ -1227,6 +1198,31 @@
       (let [after (rest s)]
         (recur (drop-while seq? after)
                (conj groups (vec (cons (first s) (take-while seq? after)))))))))
+
+(defmacro extend-type [tsym & body]
+  ;; register-extension! is a fn (clojure.core); pass type/protocol/method NAMES as
+  ;; strings (not the symbols) so the call compiles as a plain invoke. A nil
+  ;; type extends on nil values (the host tag is the string "nil").
+  ;; `body` is one or more protocols, each followed by its method specs:
+  ;; (extend-type T P1 (m1 [_] ..) P2 (m2 [_] ..)) — a bare symbol switches the
+  ;; current protocol (like reify), so multiple protocols extend in one form. A
+  ;; protocol's methods go in one call, as they are all the type has for it.
+  ;; tsym may be a symbol/nil (its class resolved at compile time, so the form
+  ;; means it wherever it runs) or a computed class expression like
+  ;; (Class/forName "[B") — bind its runtime name once. A type symbol naming
+  ;; nothing is refused as a protocol head is (check-impl-head).
+  (check-impl-head tsym :class)
+  (let [literal? (or (nil? tsym) (symbol? tsym))
+        tn (gensym "tname")
+        tref (if literal? (if (nil? tsym) "nil" (jolt.host/class-tag-of tsym)) tn)
+        call (fn [[proto & specs]]
+               `(register-extension! ~tref ~(if (symbol? proto) (extend-protocol-key proto) proto)
+                                     ~@(mapcat (fn [m] [(name (first m)) `(fn ~(nth m 1) ~@(drop 2 m))])
+                                               specs)))
+        calls (mapv call (parse-extend-impls body))]
+    (if literal?
+      `(do ~@calls)
+      `(let [~tn (type->name ~tsym)] ~@calls nil))))
 
 (defmacro extend-protocol [psym & type-impls]
   `(do ~@(map (fn [g] `(extend-type ~(first g) ~psym ~@(rest g)))

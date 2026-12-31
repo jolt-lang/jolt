@@ -47,7 +47,16 @@
 ;; first could derive from the old graph and stamp the answer as current, which
 ;; revalidation could never catch.
 (define jch-cache-mutex (make-mutex))
+;; What is kept from the graph or from the protocol registry carries the epoch it was
+;; found in. A change stores everything and then bumps its epoch, and a reader takes
+;; the epoch before it reads anything else, so an answer found while a change was
+;; under way carries the old epoch. These two keep a processor to that order: one
+;; before the bump, one after the read.
+(define-syntax epoch-bump-fence (syntax-rules () ((_) (when jolt-mt? (memory-order-release)))))
+(define-syntax epoch-read-fence (syntax-rules () ((_) (when jolt-mt? (memory-order-acquire)))))
 (define jch-graph-epoch 0)
+(define-syntax jch-epoch
+  (syntax-rules () ((_) (let ((e jch-graph-epoch)) (epoch-read-fence) e))))
 ;; Runs after a class is registered, OUTSIDE jch-cache-mutex, with its name. The
 ;; class-token interner (host-static-classes.ss) installs it to drop a token it
 ;; interned under the JVM spelling of a deftype before the deftype existed. Outside
@@ -60,6 +69,7 @@
 (define (jch-invalidate!/locked)
   (hashtable-clear! jch-closure-cache)
   (hashtable-clear! jch-tags-cache)
+  (epoch-bump-fence)
   (set! jch-graph-epoch (fx+ jch-graph-epoch 1)))
 
 ;; A register ADDS its names to the three published name tables in place, under
@@ -322,7 +332,7 @@
 ;; universal root supplied by callers. In jch-linearize's order.
 (define (jch-closure name)
   (or (hashtable-ref jch-closure-cache name #f)
-      (let* ((epoch jch-graph-epoch)      ; read BEFORE the walk — see jch-graph-epoch
+      (let* ((epoch (jch-epoch))          ; read BEFORE the walk — see jch-graph-epoch
              (result (remp (lambda (n) (string=? n name)) (jch-linearize (jch-direct-supers name)))))
         (jolt-with-mutex jch-cache-mutex
           (when (fx= epoch jch-graph-epoch) (hashtable-set! jch-closure-cache name result)))
@@ -384,7 +394,7 @@
 ;; Memoized — this is on the hot protocol-dispatch path.
 (define (jch-tags name)
   (or (hashtable-ref jch-tags-cache name #f)
-      (let* ((epoch jch-graph-epoch)      ; read BEFORE the walk — see jch-graph-epoch
+      (let* ((epoch (jch-epoch))          ; read BEFORE the walk — see jch-graph-epoch
              (result (jch-spell-tags (cons name (jch-closure name)))))
         (jolt-with-mutex jch-cache-mutex
           (when (fx= epoch jch-graph-epoch) (hashtable-set! jch-tags-cache name result)))

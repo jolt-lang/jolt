@@ -2412,6 +2412,7 @@
       ((and e (fx= (car e) epoch))
         (cdr e))
       (else
+        (epoch-read-fence)
         (let ((ans (and (jolt-satisfies-walk obj pn-str) #t)))
           (jolt-with-mutex reify-satisfies-mu
             (let ((t (or (hashtable-ref reify-satisfies-memo protos #f)
@@ -2440,8 +2441,8 @@
              (memo (satisfies-memo-ref pn-str tags)))
         (if memo
             (vector-ref memo 2)
-            (let* ((pe jolt-proto-epoch)
-                   (ge jch-graph-epoch)
+            (let* ((ge jch-graph-epoch)
+                   (pe (registry-epoch))
                    (ans (let loop ((tags tags))
                           (cond ((null? tags) #f)
                                 ((type-satisfies? (car tags) pn-str) #t)
@@ -2618,6 +2619,7 @@
 (def-var! "clojure.core" "protocol-fresh-def!" protocol-fresh-def!)
 (def-var! "clojure.core" "register-protocol-fn!" register-protocol-fn!)
 (def-var! "clojure.core" "register-method" register-method)
+(def-var! "clojure.core" "register-extension!" register-extension!)
 (def-var! "clojure.core" "register-inline-method" register-inline-method)
 (def-var! "clojure.core" "register-inline-protocol!" register-inline-protocol!)
 (def-var! "jolt.host" "set-field!" jolt-set-field!)

@@ -644,23 +644,23 @@
                      ;; outside a whole-program build).
                      resolver-name (if (clone-site? (:devirt-type node) (:devirt-proto node) (:devirt-method node))
                                       "devirt-resolve-fl" "devirt-resolve")
-                     dv (str "(" resolver-name " " (chez-str-lit (:devirt-type node)) " "
+                     dv (str resolver-name " " (chez-str-lit (:devirt-type node)) " "
                              (chez-str-lit (:devirt-proto node)) " " (chez-str-lit (:devirt-method node))
-                             " " r ")")
+                             " " r)
                      cells *cache-cells*
                      ;; cache the resolved impl in a per-site cell when inside a
-                     ;; def; else resolve per call. The cell carries (epoch . fn):
-                     ;; each call compares its epoch against jolt-proto-epoch and
-                     ;; re-resolves on mismatch, so an extend-type after warmup
-                     ;; (a register-protocol-method epoch bump) invalidates this
-                     ;; site like every other dispatch path, mirroring the PIC.
+                     ;; def; else resolve per call. The cell carries (epoch . fn)
+                     ;; (protocols.ss devirt-cell): each call compares its epoch
+                     ;; against jolt-proto-epoch and re-resolves on mismatch, so an
+                     ;; extend-type after warmup invalidates this site like every
+                     ;; other dispatch path, mirroring the PIC.
                      resolver (if cells
                                  (let [c (fresh-label "_dvc$")]
                                    (swap! cells conj c)
                                    (str "(if (and (pair? " c ") (fx= (car " c ") jolt-proto-epoch))"
                                         " (cdr " c ")"
-                                        " (let ((_f " dv ")) (set! " c " (cons jolt-proto-epoch _f)) _f))"))
-                                 dv)]
+                                        " (begin (set! " c " (devirt-cell " dv ")) (cdr " c ")))"))
+                                 (str "(" dv ")"))]
                  (str "(let* ((" r " " (first as) ")) ("
                       resolver " " (str/join " " (cons r (rest as))) "))")))))
 

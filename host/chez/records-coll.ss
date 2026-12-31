@@ -233,7 +233,7 @@
   ;; which differs for a redefined type's old instances (records.ss jrdesc-rtag)
   (let ((tag (jrdesc-tag d))
         (rtag (jrdesc-rtag d))
-        (epoch (jrdesc-ifc-epoch)))
+        (epoch (let ((e (jrdesc-ifc-epoch))) (epoch-read-fence) e)))
     (vector epoch
             (and (not record?)
                  (cond ((jch-isa? tag "clojure.lang.ISeq") 'seq)

@@ -1039,6 +1039,32 @@
       120 "19. 8 threads x 40000 entries"))
 (ok "19. each entry kept the times it was given" (= ts19-right (* 8 ts19-n)))
 
+;; --- 20. extend while other threads call -------------------------------------
+;; A protocol call caches the implementation it finds under the registry's epoch, so
+;; the epoch must move last, after every table it speaks for. Moved first, a call that
+;; misses in between files the old implementation under the new epoch and nothing moves
+;; it again: that receiver class answers with the old one for good.
+(printf "\n== 20. extend while other threads call ==\n")
+(define ex-n 20000)
+(define ex-stop #f)
+(define ex-stale 0)
+(define (ex-call) (protocol-dispatch1 "ts20/P" "m" "abc"))
+(make-protocol "ts20/P" jolt-nil)
+(register-extension! "String" "ts20/P" "m" (lambda (x) -1))
+(ok "20. every thread finished its rounds"
+    (run-threads 4
+      (lambda (t)
+        (if (fx=? t 0)
+            (let loop ((i 0))
+              (cond ((fx=? i ex-n) (set! ex-stop #t))
+                    (else
+                     (register-extension! "String" "ts20/P" "m" (lambda (x) i))
+                     (unless (eqv? (ex-call) i) (set! ex-stale (fx+ ex-stale 1)))
+                     (loop (fx+ i 1)))))
+            (let loop () (unless ex-stop (ex-call) (loop)))))
+      120 "20. one thread extending, three calling"))
+(ok "20. a call after an extend finds that extend's method" (fx=? ex-stale 0))
+
 (printf "\nthread-safety-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)
     (begin (printf "thread-safety-test: PASS — shared side-tables under concurrency\n") (exit 0))

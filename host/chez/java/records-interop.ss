@@ -324,7 +324,7 @@
 ;; (#t/#f, or 'pass); AFTER the rest of the chain and the taxonomy, consulted only
 ;; when neither BEFORE nor the library arm decided.
 (define (instance-kind-verdict ts val)
-  (let* ((epoch (instance-kind-epoch))
+  (let* ((epoch (let ((e (instance-kind-epoch))) (epoch-read-fence) e))
          (user instance-check-user-arm)
          (before (instance-arms-until instance-check-registry user ts val))
          (after (if (eq? before 'pass)
@@ -412,7 +412,7 @@
   (let* ((same-t (and st (instance-site-same-t? t (vector-ref st 0))))
          (ts (if same-t (vector-ref st 1) (instance-type-arg t)))
          (tname (if same-t (vector-ref st 2) (and (symbol-t? ts) (symbol-t-name ts))))
-         (epoch (instance-kind-epoch))
+         (epoch (let ((e (instance-kind-epoch))) (epoch-read-fence) e))
          ;; a retired class's answer is a function of the token and the
          ;; receiver's descriptor alone, so it caches like any other
          (ans (cond ((and k (retired-class-arg? t)) (retired-class-instance? t val))

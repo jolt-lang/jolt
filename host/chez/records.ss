@@ -53,9 +53,9 @@
 ;; reads it with one field read + one eq?-ref instead of recomputing the tag and
 ;; protocol-resolution reads it with one field read + one eq?-ref instead of
 ;; recomputing the tag and walking three nested string tables. ptable is #f
-;; (uninitialized) until the first register-protocol-method for this desc; a
+;; (uninitialized) until an impl is first filed for this desc; a
 ;; stale (pre-redef) descriptor has its ptable set to #f explicitly so lookups
-;; fall back to the string registry. See register-protocol-method / protocol-resolve.
+;; fall back to the string registry. See protocols.ss file-impls! / protocol-resolve.
 ;; The FIELD LIST IS FROZEN: a jrec rides raw in a jolt.image dump and carries its
 ;; descriptor with it, so a released image holding any record stops restoring the
 ;; moment this layout changes (the same trap jolt-ref-v1 sprang in v0.6.5).
@@ -467,7 +467,7 @@
 ;; ctor construction). Strong: a desc lives as long as any instance does (every
 ;; instance references it), so this never outlives the type. string=? because the
 ;; tag strings registered by extend-type/inline-method are fresh allocations, not
-;; the ctor's exact object — equal tags must match. register-protocol-method
+;; the ctor's exact object — equal tags must match. file-impls!
 ;; mirrors an impl into desc's ptable through this index so protocol-resolve's
 ;; record branch can resolve by descriptor identity.
 (define chez-tag-desc (make-hashtable string-hash string=?))

@@ -31,7 +31,7 @@
              [var-key wp-specializable wp-empty-ptypes wp-find-entry self-env dl-call-mark
               wp-contribute wp-memo-entry wp-pick-seeds]]
             [jolt.passes.types.params :refer [rebound-params param-types arity-ret nhint-seeded-doubles]]
-            [jolt.passes.types.impls :refer [method-impls register-impl-invoke? tag?]]
+            [jolt.passes.types.impls :refer [method-impls registered-impls tag?]]
             [jolt.passes.types.narrow :refer
              [fold-preds defrec-tag-fn pure-node? if-narrow]]
             [jolt.passes.types.constraint :as c]
@@ -1396,7 +1396,7 @@
 ;; A defrecord/deftype inline method body reads its fields via (get this :field).
 ;; With the receiver param seeded as the record type, those reads resolve to
 ;; jrec-field-at (bare index) instead of jolt-get. The receiver-typed node is
-;; spliced into the register-inline-method's fn arg so the backend emits the
+;; spliced into the registration's fn arg so the backend emits the
 ;; fast-path body. See also collect-pm-rets! (return-type inference only).
 
 (defn- inline-impl-receiver-type
@@ -1418,30 +1418,36 @@
         (let [ctor-key (key (first matches))]
           (record-type-from-entry (get shapes ctor-key) ctor-key type-depth shapes))))))
 
+(defn- reinfer-impl
+  "The impl `fnn` of the type `type-name` with every arity re-inferred under param 0
+  (the receiver) seeded as the record type, or nil when the type is no known record."
+  [unit type-name fnn]
+  (when (seq (get fnn :arities))
+    (let [rtype (inline-impl-receiver-type unit type-name
+                   (get (first (get fnn :arities)) :params))
+          rebound (rebound-params fnn)
+          env (mk-env unit false false)]
+      (when rtype
+        (assoc fnn :arities
+               (vec (map-indexed
+                      (fn [i arity]
+                        (assoc arity :body
+                               (nth (infer (get arity :body) (impl-param-types fnn i rtype rebound) env) 1)))
+                      (get fnn :arities))))))))
+
 (defn- reinfer-impl-registration
-  "The register-(inline-)method invoke `n` with every arity of its fn re-inferred
-  under param 0 (the receiver) seeded as the record type, or nil when `n` is no
-  such registration or its type name is no known record."
+  "The registration invoke `n` (registered-impls) with each impl re-inferred, or nil
+  when `n` is no such registration or its type name is no known record."
   [unit n]
-  (when-some [[type-name _ _ fnn] (register-impl-invoke? n)]
-    (when (seq (get fnn :arities))
-      (let [rtype (inline-impl-receiver-type unit type-name
-                     (get (first (get fnn :arities)) :params))
-            rebound (rebound-params fnn)
-            env (mk-env unit false false)
-            args (:args n)]
-        (when rtype
-          ;; re-infer every arity with param 0 seeded as record type
-          (let [annotated (vec (map-indexed
-                                 (fn [i arity]
-                                   (assoc arity :body
-                                          (nth (infer (get arity :body) (impl-param-types fnn i rtype rebound) env) 1)))
-                                 (get fnn :arities)))]
-            (assoc n :args (assoc args 3 (assoc fnn :arities annotated)))))))))
+  (reduce (fn [r [type-name _ _ fnn i]]
+            (if-some [f (reinfer-impl unit type-name fnn)]
+              (assoc-in (or r n) [:args i] f)
+              r))
+          nil (registered-impls n)))
 
 (defn reinfer-inline-method-bodies
   "Walk node and re-infer the fn bodies of register-inline-method and
-  register-method invocations with param 0 (the receiver) seeded as the
+  register-extension! invocations with param 0 (the receiver) seeded as the
   record type. This lets field reads in inline method bodies emit
   jrec-field-at (bare index) instead of jolt-get + keyword.
   Must be called after record-shapes are installed (set-record-shapes!).
