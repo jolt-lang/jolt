@@ -10665,6 +10665,81 @@
   {:suite "interop / completable future" :label "a nil function is a NullPointerException" :expected "[:npe :npe]" :actual "[(try (.thenApply (java.util.concurrent.CompletableFuture/completedFuture 1) nil) (catch NullPointerException e :npe)) (try (.thenApply (java.util.concurrent.CompletableFuture.) nil) (catch NullPointerException e :npe))]" :portability :jvm}
   {:suite "interop / completable future" :label "cancelling a dependent leaves its source alone" :expected "[true false true true 1]" :actual "(let [c (java.util.concurrent.CompletableFuture.) d (.thenApply c inc)] [(.cancel d true) (.isDone c) (.complete c 1) (.isCancelled d) (.join c)])" :portability :jvm}
   {:suite "interop / completable future" :label "a dependent of a cancelled source fails with a wrapped CancellationException" :expected "[false true true true true]" :actual "(let [c (java.util.concurrent.CompletableFuture.) d (.thenApply c inc)] (.cancel c true) [(.isCancelled d) (.isCompletedExceptionally d) (try (.join d) (catch java.util.concurrent.CompletionException e (instance? java.util.concurrent.CancellationException (.getCause e)))) (try (.get d) (catch java.util.concurrent.ExecutionException e (instance? java.util.concurrent.CancellationException (.getCause e)))) (.join (.exceptionally c (fn [e] (instance? java.util.concurrent.CancellationException e))))])" :portability :jvm}
+  {:suite "interop / completable future" :label "a stage completed or cancelled before its source is not asked for its answer"
+   :expected "[{:thenApply [:mine true] :thenAccept [:mine true] :thenRun [:mine true] :handle [:mine true] :whenComplete [:mine true] :thenCompose [:mine true] :thenCombine [:mine true] :applyToEither [:mine true] :exceptionally [:mine true] :thenApplyAsync [:mine true] :handleAsync [:mine true]} []]"
+   :actual "(let [called (atom [])
+      f (fn [& _] (swap! called conj :function) 1)
+      direct (reify java.util.concurrent.Executor (execute [_ r] (swap! called conj :execute) (.run r)))
+      one (java.util.concurrent.CompletableFuture/completedFuture 1)
+      on (fn [stage] (let [c (java.util.concurrent.CompletableFuture.)] [c (stage c)]))
+      ends (fn [stage]
+             [(let [[c d] (on stage)] (.complete d :mine) (.complete c 1) (.get d))
+              (let [[c d] (on stage)] (.cancel d true) (.complete c 1) (.isCancelled d))])]
+  [(update-vals {:thenApply (fn [c] (.thenApply c f)) :thenAccept (fn [c] (.thenAccept c f)) :thenRun (fn [c] (.thenRun c f))
+                 :handle (fn [c] (.handle c f)) :whenComplete (fn [c] (.whenComplete c f))
+                 :thenCompose (fn [c] (.thenCompose c (fn [x] (f x) one))) :thenCombine (fn [c] (.thenCombine c one f))
+                 :applyToEither (fn [c] (.applyToEither c (java.util.concurrent.CompletableFuture.) f))
+                 :exceptionally (fn [c] (.exceptionally c f))
+                 :thenApplyAsync (fn [c] (.thenApplyAsync c f direct)) :handleAsync (fn [c] (.handleAsync c f direct))}
+                ends)
+   @called])"
+   :portability :jvm}
+  {:suite "interop / completable future" :label "a stage completed while its function waits on an executor is not asked either"
+   :expected "[:mine :mine []]"
+   :actual "(let [called (atom []) queued (atom [])
+      later (reify java.util.concurrent.Executor (execute [_ r] (swap! queued conj r)))
+      f (fn [& _] (swap! called conj :function) 1)
+      supplied (java.util.concurrent.CompletableFuture/supplyAsync f later)
+      applied (.thenApplyAsync (java.util.concurrent.CompletableFuture/completedFuture 1) f later)]
+  (.complete supplied :mine)
+  (.complete applied :mine)
+  (run! (fn [r] (.run ^Runnable r)) @queued)
+  [(.get supplied) (.get applied) @called])"
+   :portability :jvm}
+  {:suite "interop / completable future" :label "dependents of dependents run in postComplete's order, those of a stage completed inside one before the rest of it"
+   :expected "[[:b :b1 :b2 :a :a1 :a2 :a3] [:a :a1 :a1x :a1y :a2 :a2x :a2y] [:a3 :a2 :b2 :b1 :a2-end :a1] [:b2 :ab :b1]]"
+   :actual "(let [cf (fn [] (java.util.concurrent.CompletableFuture.))
+      seen (atom [])
+      note (fn [k] (fn [& _] (swap! seen conj k) k))
+      run (fn [c & ks] (run! (fn [k] (.thenRun c (note k))) ks))
+      done (fn [& cs] (reset! seen []) (run! (fn [c] (.complete c 1)) cs) @seen)]
+  [(let [c (cf) a (.thenRun c (note :a)) b (.thenRun c (note :b))]
+     (run a :a1 :a2 :a3) (run b :b1 :b2)
+     (done c))
+   (let [c (cf) a (.thenRun c (note :a)) a1 (.thenRun a (note :a1)) a2 (.thenRun a (note :a2))]
+     (run a1 :a1x :a1y) (run a2 :a2x :a2y)
+     (done c))
+   (let [a (cf) b (cf)]
+     (run b :b1 :b2)
+     (run a :a1)
+     (.thenRun a (fn [] ((note :a2)) (.complete b 1) ((note :a2-end))))
+     (run a :a3)
+     (done a))
+   (let [a (cf) b (cf)]
+     (run b :b1)
+     (.thenCombine a b (note :ab))
+     (run b :b2)
+     (done a b))])"
+   :portability :jvm}
+  {:suite "interop / completable future" :label "a chain of stages may be of any length"
+   :expected "20000"
+   :actual "(let [c (java.util.concurrent.CompletableFuture.)
+      end (loop [s c i 0] (if (< i 20000) (recur (.thenApply ^java.util.concurrent.CompletableFuture s inc) (inc i)) s))]
+  (.complete c 0)
+  (.get ^java.util.concurrent.CompletableFuture end))"
+   :portability :jvm}
+  {:suite "interop / completable future" :label "getNumberOfDependents counts a stage of two sources at both"
+   :expected "[[2 2] 4 [2 2 1]]"
+   :actual "(let [cf (fn [] (java.util.concurrent.CompletableFuture.))
+      n (fn [c] (.getNumberOfDependents ^java.util.concurrent.CompletableFuture c))
+      stages (fn [& cs] (into-array java.util.concurrent.CompletableFuture cs))
+      a (cf) b (cf) x (cf) y (cf) z (cf)]
+  (.thenCombine a b vector)
+  (.runAfterEither a b (fn []))
+  (java.util.concurrent.CompletableFuture/allOf (stages x y z))
+  (java.util.concurrent.CompletableFuture/anyOf (stages x y))
+  [[(n a) (n b)] (do (.thenCombine a a vector) (n a)) (mapv n [x y z])])"
+   :portability :jvm}
   {:suite "interop / completable future" :label "allOf completes with nil once every stage has" :expected "[false true nil]" :actual "(let [a (java.util.concurrent.CompletableFuture.) b (java.util.concurrent.CompletableFuture.) all (java.util.concurrent.CompletableFuture/allOf (into-array java.util.concurrent.CompletableFuture [a b]))] (.complete b 2) (let [early (.isDone all)] (.complete a 1) [early (.isDone all) (.join all)]))" :portability :jvm}
   {:suite "interop / completable future" :label "allOf of nothing is already complete" :expected "[nil true]" :actual "[(.join (java.util.concurrent.CompletableFuture/allOf (into-array java.util.concurrent.CompletableFuture []))) (.isDone (java.util.concurrent.CompletableFuture/allOf (make-array java.util.concurrent.CompletableFuture 0)))]" :portability :jvm}
   {:suite "interop / completable future" :label "allOf reports the first failure in argument order, after all complete" :expected "[false \"java.lang.RuntimeException: first\"]" :actual "(let [a (java.util.concurrent.CompletableFuture.) b (java.util.concurrent.CompletableFuture/failedFuture (RuntimeException. \"second\")) c (java.util.concurrent.CompletableFuture/failedFuture (RuntimeException. \"third\")) all (java.util.concurrent.CompletableFuture/allOf (into-array java.util.concurrent.CompletableFuture [a b c]))] (let [early (.isDone all)] (.completeExceptionally a (RuntimeException. \"first\")) [early (try (.join all) (catch java.util.concurrent.CompletionException e (.getMessage e)))]))" :portability :jvm}

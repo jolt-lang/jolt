@@ -5737,14 +5737,20 @@
 ;; throwable — the JVM's AltResult, and for the same reason: a result slot that
 ;; holds either a value or a failure, written once under the mutex.
 ;;
-;; DEPENDENTS are thunks of one argument, the result, pushed onto a list while
+;; DEPENDENTS are procedures of one argument, the result, pushed onto a list while
 ;; the future is pending and run by whichever call settles it, AFTER the mutex is
-;; released. A thunk registered once the future has settled runs at once in the
-;; registering thread instead. Both decisions are taken under the mutex, so every
-;; thunk runs exactly once: either it was on the list when the settle took it, or
-;; the registrar saw the result and ran it itself. The list is a stack and runs
-;; newest first, which is the order the JVM's Treiber stack of completions runs
-;; them in (certified: five thenRuns registered 0..4 run 4 3 2 1 0).
+;; released. One registered once the future has settled runs at once in the
+;; registering thread instead. Both decisions are taken under the mutex, so each
+;; runs exactly once: either it was on the list when the settle took it, or
+;; the registrar saw the result and ran it itself.
+;;
+;; A dependent settles a stage of its own, whose dependents are then to run. It does not
+;; run them but answers them (cf-put!), and the call that began it all runs them in a
+;; loop (cf-run!), so a chain may be of any length. The order is the JVM's postComplete's:
+;; the list is a stack, so the dependents of the future settled first run newest first,
+;; and those of each stage settled on the way oldest first, before what was left to run.
+;; A stage with a result of its own by then, completed or cancelled by hand, does not
+;; have its function called.
 ;;
 ;; THE EXCEPTION WRAPPING is the JVM's, and it is what most code catching around
 ;; a CompletableFuture depends on, so it is spelled out:
@@ -5770,11 +5776,19 @@
 (define (make-cf* r) (make-jhost "completable-future" (vector r (make-mutex) (jolt-make-cv) '())))
 (define (make-cf) (make-cf* cf-pending))
 (define (cf? x) (and (jhost? x) (string=? (jhost-tag x) "completable-future")))
+;; E with the future's mutex held, by the pair of locks.ss rather than jolt-with-mutex,
+;; whose winds are a tenth of what completing a stage takes. For an E that cannot raise and
+;; does not park.
+(define-syntax cf-locked
+  (syntax-rules ()
+    ((_ st e)
+     (let ((mu (vector-ref st 1)))
+       (jolt-lock! mu)
+       (let ((r e)) (jolt-unlock! mu) r)))))
 ;; The result, read under the mutex: it is published by another thread, and the
 ;; lock is what orders the read after the write on a weakly-ordered machine.
 (define (cf-result c)
-  (let ((st (jhost-state c)))
-    (jolt-with-mutex (vector-ref st 1) (vector-ref st 0))))
+  (let ((st (jhost-state c))) (cf-locked st (vector-ref st 0))))
 
 ;; Class tests on a stored throwable, by the class graph like a catch clause.
 (define (cf-exc-isa? x simple)
@@ -5799,34 +5813,53 @@
       (make-cf-alt (cf-completion-exception (cf-alt-ex r)))
       r))
 
-;; Settle C with R — a value or a cf-alt. #t iff this call did it. FORCE? is
-;; obtrude's overwrite of a result already there. Dependents run after the
-;; mutex is released, in the settling thread.
-(define (cf-settle! c r force?)
+;; Make R — a value or a cf-alt — the result of C. What that leaves to run, a list of
+;; (dependent . R) with the newest first; #f if C has a result. FORCE? is obtrude's
+;; overwrite of one.
+(define (cf-put! c r force?)
   (let* ((st (jhost-state c))
-         (deps (jolt-with-mutex (vector-ref st 1)
+         (deps (cf-locked st
                  (and (or force? (cf-pending? (vector-ref st 0)))
                       (let ((ds (vector-ref st 3)))
                         (vector-set! st 0 r)
                         (vector-set! st 3 '())
                         (jolt-cv-wake! (vector-ref st 2))
                         ds)))))
-    (and deps
-         (begin (for-each (lambda (d) (d r)) deps) #t))))
-
-;; Run (thunk result) once C has settled: now, or from whichever call settles it.
-(define (cf-when-done! c thunk)
+    (and deps (map-flat (lambda (d) (cons d r)) deps))))
+;; Make what the program's THUNK answers the result of D, or the failure it throws, wrapped.
+(define (cf-put-answer! d thunk)
+  (let ((r (jolt-call-program thunk)))
+    (cf-put! d (if (car r) (cdr r) (cf-encode-throwable (jolt-unwrap-throw (cdr r)))) #f)))
+;; Have DEPENDENT called with C's result once it has one. What there is to run now: it, if
+;; C had one, else #f.
+(define (cf-then! c dependent)
   (let* ((st (jhost-state c))
-         (r (jolt-with-mutex (vector-ref st 1)
+         (r (cf-locked st
               (let ((r (vector-ref st 0)))
                 (when (cf-pending? r)
-                  (vector-set! st 3 (cons thunk (vector-ref st 3))))
+                  (vector-set! st 3 (cons dependent (vector-ref st 3))))
                 r))))
-    (unless (cf-pending? r) (thunk r))))
+    (if (cf-pending? r) #f (list (cons dependent r)))))
+;; Run the work E answers and all that it leaves. In a hold (rt.ss jolt-held), E too: a
+;; dependent taken off a list and not run is a stage waited for for ever.
+(define-syntax cf-run
+  (syntax-rules () ((_ e) (jolt-held (cf-run! e)))))
+(define (cf-run! work)
+  (let loop ((work (or work '())))
+    (when (pair? work)
+      (let ((left ((caar work) (cdar work))))
+        (loop (if (pair? left)
+                  (fold-left (lambda (work d) (cons d work)) (cdr work) left)
+                  (cdr work)))))))
 
-;; Settle D with what THUNK answers, or with the failure it throws, wrapped.
-(define (cf-complete-with! d thunk)
-  (cf-settle! d (guard (e (#t (cf-encode-throwable (jolt-unwrap-throw e)))) (thunk)) #f))
+;; Settle C with R and run its dependents, on the calling thread. #t iff this call did it.
+(define (cf-settle! c r force?)
+  (jolt-held
+    (let ((work (cf-put! c r force?)))
+      (and work (begin (cf-run! work) #t)))))
+;; Have DEPENDENT called with C's result, at once if it has one. That needs no hold: the
+;; stage DEPENDENT settles is one that nobody has yet, let alone waits for.
+(define (cf-when-done! c dependent) (cf-run! (cf-then! c dependent)))
 
 ;; The functional-interface argument of a stage method — a Clojure fn, or a
 ;; reified Function/Supplier/Consumer/Runnable/BiFunction/BiConsumer — goes
@@ -5850,14 +5883,17 @@
 (define (cf-execute! exec thunk)
   (let ((e (if (eq? exec 'default) (cf-default-executor) exec)))
     (record-method-dispatch e "execute" (jolt-list (lambda () (thunk) jolt-nil)))))
-;; Run a dependent's work inline (EXEC #f) or on EXEC. An executor that refuses
-;; the task (a shut-down pool) fails the dependent with the rejection, as the
-;; JVM's claim() does.
-(define (cf-fire! d exec thunk)
-  (if exec
-      (guard (e (#t (cf-settle! d (cf-encode-throwable (jolt-unwrap-throw e)) #f)))
-        (cf-execute! exec thunk))
-      (thunk)))
+;; Do WORK, which gives D its result, inline (EXEC #f) or on EXEC, and answer what is left
+;; to run; not when D has one, now or by the time EXEC comes to it. An executor that
+;; refuses the task (a shut-down pool) fails D with the rejection, as the JVM's claim()
+;; does.
+(define (cf-fire! d exec work)
+  (define (work-if-pending) (and (cf-pending? (cf-result d)) (work)))
+  (cond ((not exec) (work-if-pending))
+        ((not (cf-pending? (cf-result d))) #f)
+        (else
+         (let ((r (jolt-call-program (lambda () (cf-execute! exec (lambda () (cf-run (work-if-pending))))))))
+           (if (car r) #f (cf-put! d (cf-encode-throwable (jolt-unwrap-throw (cdr r))) #f))))))
 ;; The two overloads of an *Async method: without an Executor it is the async
 ;; pool, with one it is that (a nil one is a NullPointerException). G takes the
 ;; executor ahead of the function; a two-stage method passes the other stage.
@@ -5930,10 +5966,10 @@
     (cf-when-done! src
       (lambda (r)
         (if (cf-alt? r)
-            (cf-settle! d (cf-encode-relay r) #f)
+            (cf-put! d (cf-encode-relay r) #f)
             (cf-fire! d exec
               (lambda ()
-                (cf-complete-with! d
+                (cf-put-answer! d
                   (lambda ()
                     (case kind
                       ((apply) (cf-fn-call f "apply" r))
@@ -5941,26 +5977,28 @@
                       (else (cf-fn-call f "run") jolt-nil)))))))))
     d))
 
-;; thenCombine / thenAcceptBoth / runAfterBoth: both sides settle first, then the
-;; first failure in (this, other) order wins, or the function runs.
+;; thenCombine / thenAcceptBoth / runAfterBoth: a dependent of both sides, which does its
+;; work when it finds both settled. Then the first failure in (this, other) order wins, or
+;; the function runs. The claim box makes the second call a no-op.
 (define (cf-both a other exec f kind)
   (cf-require! f)
-  (let ((b (cf-as-cf other)) (d (make-cf)))
-    (cf-when-done! a
-      (lambda (r)
-        (cf-when-done! b
-          (lambda (s)
-            (cond ((cf-alt? r) (cf-settle! d (cf-encode-relay r) #f))
-                  ((cf-alt? s) (cf-settle! d (cf-encode-relay s) #f))
-                  (else
-                   (cf-fire! d exec
-                     (lambda ()
-                       (cf-complete-with! d
-                         (lambda ()
-                           (case kind
-                             ((apply) (cf-fn-call f "apply" r s))
-                             ((accept) (cf-fn-call f "accept" r s) jolt-nil)
-                             (else (cf-fn-call f "run") jolt-nil))))))))))))
+  (let* ((b (cf-as-cf other)) (d (make-cf)) (claimed (box #f))
+         (fire (lambda (_)
+                 (let ((r (cf-result a)) (s (cf-result b)))
+                   (cond ((or (cf-pending? r) (cf-pending? s) (not (sa-box-cas! claimed #f #t))) #f)
+                         ((cf-alt? r) (cf-put! d (cf-encode-relay r) #f))
+                         ((cf-alt? s) (cf-put! d (cf-encode-relay s) #f))
+                         (else
+                          (cf-fire! d exec
+                            (lambda ()
+                              (cf-put-answer! d
+                                (lambda ()
+                                  (case kind
+                                    ((apply) (cf-fn-call f "apply" r s))
+                                    ((accept) (cf-fn-call f "accept" r s) jolt-nil)
+                                    (else (cf-fn-call f "run") jolt-nil))))))))))))
+    (cf-when-done! a fire)
+    (cf-when-done! b fire)
     d))
 
 ;; applyToEither / acceptEither / runAfterEither: whichever side settles first,
@@ -5969,33 +6007,34 @@
   (cf-require! f)
   (let* ((b (cf-as-cf other)) (d (make-cf)) (claimed (box #f))
          (fire (lambda (r)
-                 (when (sa-box-cas! claimed #f #t)
-                   (if (cf-alt? r)
-                       (cf-settle! d (cf-encode-relay r) #f)
-                       (cf-fire! d exec
-                         (lambda ()
-                           (cf-complete-with! d
-                             (lambda ()
-                               (case kind
-                                 ((apply) (cf-fn-call f "apply" r))
-                                 ((accept) (cf-fn-call f "accept" r) jolt-nil)
-                                 (else (cf-fn-call f "run") jolt-nil)))))))))))
+                 (cond ((not (sa-box-cas! claimed #f #t)) #f)
+                       ((cf-alt? r) (cf-put! d (cf-encode-relay r) #f))
+                       (else
+                        (cf-fire! d exec
+                          (lambda ()
+                            (cf-put-answer! d
+                              (lambda ()
+                                (case kind
+                                  ((apply) (cf-fn-call f "apply" r))
+                                  ((accept) (cf-fn-call f "accept" r) jolt-nil)
+                                  (else (cf-fn-call f "run") jolt-nil)))))))))))
     (cf-when-done! a fire)
     (cf-when-done! b fire)
     d))
 
-;; Settle D with whatever stage G settles with, relayed — thenCompose's second half.
-(define (cf-relay-stage! d g)
-  (let ((g (guard (e (#t (cf-settle! d (cf-encode-throwable (jolt-unwrap-throw e)) #f) #f))
-             (if (jolt-nil? g)
-                 (throw-jvm 'NullPointerException "the function answered null where a CompletionStage is required")
-                 (cf-as-cf g)))))
-    (when g
-      (cf-when-done! g (lambda (s) (cf-settle! d (cf-encode-relay s) #f))))))
-;; Call F for the stage it answers, or settle D with the failure: #f then.
-(define (cf-call-for-stage d f method arg)
-  (guard (e (#t (cf-settle! d (cf-encode-throwable (jolt-unwrap-throw e)) #f) #f))
-    (cons 'stage (cf-fn-call f method arg))))
+;; Give D the result, relayed, of the stage that F answers for ARG, or the failure F throws:
+;; thenCompose's work.
+(define (cf-put-stage! d f arg)
+  (let ((g (jolt-call-program
+             (lambda ()
+               (let ((g (cf-fn-call f "apply" arg)))
+                 (if (jolt-nil? g)
+                     (throw-jvm 'NullPointerException
+                                "Cannot invoke \"java.util.concurrent.CompletionStage.toCompletableFuture()\" because the return value of \"java.util.function.Function.apply(Object)\" is null")
+                     (cf-as-cf g)))))))
+    (if (car g)
+        (cf-then! (cdr g) (lambda (r) (cf-put! d (cf-encode-relay r) #f)))
+        (cf-put! d (cf-encode-throwable (jolt-unwrap-throw (cdr g))) #f))))
 
 (define (cf-compose src exec f)
   (cf-require! f)
@@ -6003,11 +6042,8 @@
     (cf-when-done! src
       (lambda (r)
         (if (cf-alt? r)
-            (cf-settle! d (cf-encode-relay r) #f)
-            (cf-fire! d exec
-              (lambda ()
-                (let ((g (cf-call-for-stage d f "apply" r)))
-                  (when g (cf-relay-stage! d (cdr g)))))))))
+            (cf-put! d (cf-encode-relay r) #f)
+            (cf-fire! d exec (lambda () (cf-put-stage! d f r))))))
     d))
 
 (define (cf-exceptionally-compose src exec f)
@@ -6016,11 +6052,8 @@
     (cf-when-done! src
       (lambda (r)
         (if (cf-alt? r)
-            (cf-fire! d exec
-              (lambda ()
-                (let ((g (cf-call-for-stage d f "apply" (cf-alt-ex r))))
-                  (when g (cf-relay-stage! d (cdr g))))))
-            (cf-settle! d r #f))))
+            (cf-fire! d exec (lambda () (cf-put-stage! d f (cf-alt-ex r))))
+            (cf-put! d r #f))))
     d))
 
 ;; handle: the function sees (value, nil) or (nil, the stored throwable) and its
@@ -6032,7 +6065,7 @@
       (lambda (r)
         (cf-fire! d exec
           (lambda ()
-            (cf-complete-with! d
+            (cf-put-answer! d
               (lambda ()
                 (if (cf-alt? r)
                     (cf-fn-call f "apply" jolt-nil (cf-alt-ex r))
@@ -6050,19 +6083,19 @@
       (lambda (r)
         (cf-fire! d exec
           (lambda ()
-            (let ((thrown (guard (e (#t (jolt-unwrap-throw e)))
-                            (if (cf-alt? r)
-                                (cf-fn-call f "accept" jolt-nil (cf-alt-ex r))
-                                (cf-fn-call f "accept" r jolt-nil))
-                            cf-pending)))
-              (when (and (cf-alt? r) (not (eq? thrown cf-pending))
-                         (not (eq? thrown (cf-alt-ex r))))
+            (let* ((a (jolt-call-program
+                        (lambda ()
+                          (if (cf-alt? r)
+                              (cf-fn-call f "accept" jolt-nil (cf-alt-ex r))
+                              (cf-fn-call f "accept" r jolt-nil)))))
+                   (thrown (and (not (car a)) (jolt-unwrap-throw (cdr a)))))
+              (when (and thrown (cf-alt? r) (not (eq? thrown (cf-alt-ex r))))
                 (throwable-add-suppressed! (cf-alt-ex r) thrown))
-              (cf-settle! d
-                          (if (or (eq? thrown cf-pending) (cf-alt? r))
-                              (cf-encode-relay r)
-                              (cf-encode-throwable thrown))
-                          #f))))))
+              (cf-put! d
+                       (if (and thrown (not (cf-alt? r)))
+                           (cf-encode-throwable thrown)
+                           (cf-encode-relay r))
+                       #f))))))
     d))
 
 ;; exceptionally: a value passes through inline; a failure goes to the function.
@@ -6073,8 +6106,8 @@
       (lambda (r)
         (if (cf-alt? r)
             (cf-fire! d exec
-              (lambda () (cf-complete-with! d (lambda () (cf-fn-call f "apply" (cf-alt-ex r))))))
-            (cf-settle! d r #f))))
+              (lambda () (cf-put-answer! d (lambda () (cf-fn-call f "apply" (cf-alt-ex r))))))
+            (cf-put! d r #f))))
     d))
 
 ;; supplyAsync / runAsync / completeAsync. An executor that refuses the task
@@ -6083,9 +6116,11 @@
   (cf-require! s)
   (cf-execute! exec
     (lambda ()
-      (cf-complete-with! d
-        (lambda ()
-          (if (eq? kind 'supply) (cf-fn-call s "get") (begin (cf-fn-call s "run") jolt-nil))))))
+      (cf-run
+        (and (cf-pending? (cf-result d))
+             (cf-put-answer! d
+               (lambda ()
+                 (if (eq? kind 'supply) (cf-fn-call s "get") (begin (cf-fn-call s "run") jolt-nil))))))))
   d)
 
 (define (cf-stage-list args)
@@ -6107,10 +6142,10 @@
           (lambda (c)
             (cf-when-done! c
               (lambda (_)
-                (when (let retry ()
-                        (let ((n (unbox left)))
-                          (if (box-cas! left n (fx- n 1)) (fx=? n 1) (retry))))
-                  (cf-settle! d
+                (and (let retry ()
+                       (let ((n (unbox left)))
+                         (if (box-cas! left n (fx- n 1)) (fx=? n 1) (retry))))
+                     (cf-put! d
                               (let loop ((cs cfs))
                                 (if (null? cs)
                                     jolt-nil
@@ -6124,7 +6159,7 @@
 ;; registers). Of none, a future that never completes.
 (define (cf-any-of cfs)
   (let ((d (make-cf)))
-    (for-each (lambda (c) (cf-when-done! c (lambda (r) (cf-settle! d (cf-encode-relay r) #f)))) cfs)
+    (for-each (lambda (c) (cf-when-done! c (lambda (r) (cf-put! d (cf-encode-relay r) #f)))) cfs)
     d))
 
 ;; orTimeout / completeOnTimeout. The deadline is the shared timer's (async.ss),
@@ -6134,7 +6169,7 @@
   (when (cf-pending? (cf-result self))
     (let ((e (jolt-timer-at! (ms->deadline-millis (tu->ms amount unit))
                (lambda () (cf-execute! 'default (lambda () (cf-settle! self (r) #f)))))))
-      (cf-when-done! self (lambda (_) (jolt-timer-cancel! e)))))
+      (cf-when-done! self (lambda (_) (jolt-timer-cancel! e) #f))))
   self)
 
 ;; CompletableFuture.delayedExecutor(delay, unit[, executor]): an Executor that
@@ -6241,7 +6276,7 @@
     (cons "toCompletableFuture" (lambda (self) self))
     (cons "copy" (lambda (self)
       (let ((d (make-cf)))
-        (cf-when-done! self (lambda (r) (cf-settle! d (cf-encode-relay r) #f)))
+        (cf-when-done! self (lambda (r) (cf-put! d (cf-encode-relay r) #f)))
         d)))
     (cons "newIncompleteFuture" (lambda (self) (make-cf)))
     (cons "toString" cf-to-string)
