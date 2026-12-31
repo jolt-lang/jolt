@@ -356,10 +356,12 @@
 (let ((e (emit-num "(def x14 (str (identity 1) \"\"))")))
   (gate-check "(14) a top-level site stores 0" (gate-sub? e (string-append site-wr "0)")) #t)
   (gate-check "(14) ...and reads nothing" (gate-sub? e site-rd) #f))
-;; a catch puts back the clause's entry value, with nothing read when the try begins
-(let ((e (emit-num "(def _ (fn rt14t [g x] (try (g x) (catch Exception e (g e)))))")))
+;; a catch puts back the clause's entry value, with nothing read when the try begins.
+;; The body's lambda reads the slot itself, once: a site in it that read the clause's
+;; value would keep the lambda, and what it captured, while the call runs (sentinel.clj)
+(let ((e (emit-num "(def _ (fn rt14t [g x] (try (g x) (g x) (catch Exception e (g e)))))")))
   (gate-check "(14) a catch stores the entry value" (gate-sub? e site-store) #t)
-  (gate-check "(14) ...and the fn reads the slot once" (count-sub e site-rd) 1))
+  (gate-check "(14) ...and the fn reads the slot once, its try's body once" (count-sub e site-rd) 2))
 ;; what Chez compiles: the entry read, a store per site, nothing per site to inline.
 ;; Seven stores: the four non-tail sites' restores, the entry's unbox, and the two
 ;; tail sites' jolt-site!, which is syntax (rt.ss) so its store is inline too.

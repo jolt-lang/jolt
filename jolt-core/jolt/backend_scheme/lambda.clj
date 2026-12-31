@@ -229,10 +229,19 @@
       (str (fnsrc-name) "/" (munge-chars (:name node)))
       (fnsrc-name))))
 
+;; Is a registered literal made through a MAKER (register-fn-literal)? Not a spliced
+;; copy, whose captures are other than its source's free names; not a literal emitted
+;; outside any cache-cell scope, where there is nowhere to bind one, and a site calling
+;; an unbound maker is worse than a closure that refuses; and not one that captures
+;; nothing, whose restore wrapper binds no names, so its layout is never asked for.
+(defn- maker-site? [node]
+  (not (or (:live-names node) (nil? *cache-cells*) (empty? (:free-names node))
+           (some *letrec-binders* (:free-names node)))))
+
 ;; A ^:once fn's capture box: {:env :ps :marked :clears}, or nil when the fn is
 ;; not ^:once or captures nothing. A spliced copy boxes the captures its body still
-;; reads, under the names the splice gave them; those are recorded nowhere an image
-;; could match to a slot, so its box's tag lists them (state-image.ss image-once-box?).
+;; reads, under the names the splice gave them. Where no maker tells an image which
+;; slot holds which capture, the box's tag lists them (state-image.ss image-once-box?).
 ;; A single-arity body releases each capture at its last use
 ;; (once-last-uses), as the reference's compiler nulls a once fn's field, except
 ;; a primitive one (:prim-captures), which it keeps.
@@ -252,9 +261,9 @@
                      [(assoc a :body (once-last-uses (:body a) (remove hidden caps)))]))
           cleared (if (= :chez (target)) "#!bwp" "jolt-nil")]
       {:env env
-       :tag (if (:live-names node)
-              (str "'(jolt-once " (str/join " " (map (fn [c] (chez-str-lit (munge-name c))) caps)) ")")
-              "jolt-once-tag")
+       :tag (if (or (= :gambit (target)) (maker-site? node))
+              "jolt-once-tag"
+              (str "'(jolt-once " (str/join " " (map (fn [c] (chez-str-lit (munge-name c))) caps)) ")"))
        :ps (map munge-name caps)
        :marked marked
        :clears (when marked
@@ -264,7 +273,7 @@
 
 ;; One arity clause [params body]. Each clause that has a site reads the site
 ;; slot once at entry into _sw$, the value its sites restore (site-restore,
-;; site-entry above); a nested fn's clauses read their own. A clause whose
+;; session.clj site-entry); a nested fn's clauses read their own. A clause whose
 ;; only sites are self-calls reads it under the per-fn placeholder (TOKe), which
 ;; fill-self-wrap turns into the read or, when the self-calls need no restore,
 ;; into 0, which cp0 folds away with the stores.
@@ -488,18 +497,8 @@
                 [(or (fnsrc-pos-file (:src-form node))
                      (let [p (:pos node)] (when (map? p) (:file p))))
                  t]))]
-    (if (or lives (nil? *cache-cells*)
-            ;; nothing captured, nothing to recover: the restore wrapper
-            ;; binds no free names, so this closure never needs a layout
-            (empty? frees)
-            (some *letrec-binders* frees))
-      ;; no maker: a spliced copy (see above), or a literal emitted outside
-      ;; any cache-cell scope — there would be nowhere to bind one, and a
-      ;; site calling an unbound maker is worse than a closure that refuses.
-      (do (swap! *fnsrc-regs* conj [nm (:src-form node) src-ns frees lives (:class node) pos])
-          inner)
-      (do (swap! *fnsrc-regs* conj [nm (:src-form node) src-ns frees nil (:class node) pos])
-          (fnsrc-maker-site nm (ir/site-names node) inner)))))
+    (swap! *fnsrc-regs* conj [nm (:src-form node) src-ns frees lives (:class node) pos])
+    (if (maker-site? node) (fnsrc-maker-site nm (ir/site-names node) inner) inner)))
 
 ;; A named fn references itself by name — the analyzer binds that name as a
 ;; :local in the body. letrec makes the name visible to the lambda.
@@ -712,7 +711,7 @@
 ;; The method is hoisted out of the scope around the reify, so it captures every
 ;; name its code reads there, those only a nested literal's site reads among them.
 (defn- reify-arity [a]
-  (assoc a :captures (tree/emitted-free-names [a] nil)))
+  (assoc a :captures (tree/emitted-free-names {:op :fn :arities [a]})))
 
 (defn- bind-reify-env [index a]
   (if (empty? (:captures a))

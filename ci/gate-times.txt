@@ -140,7 +140,7 @@ vfaslceiling 11
 winplatform 11
 buildscaling 10
 gosm 10
-lazyretain 10
+lazyretain 15
 oparity 10
 arithsource 10
 loopsource 13

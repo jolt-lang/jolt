@@ -480,8 +480,6 @@
 (define od-kw-line     (keyword #f "line"))
 (define od-kw-column   (keyword #f "column"))
 (define od-kw-file     (keyword #f "file"))
-(define od-kw-pre      (keyword #f "pre"))
-(define od-kw-post     (keyword #f "post"))
 (define od-kw-jolt-objx (keyword "jolt" "objx"))
 (define od-kw-same-objx (keyword "jolt" "same-objx"))
 (define od-kw-mutable-field (keyword "jolt" "mutable-field"))
@@ -1470,14 +1468,12 @@
               (else
                (loop (fx+ i 1) (fx+ nf 1) #f (and plain? (symbol-t? p))))))))))
 
-;; Does raw body start with a {:pre [...] :post [...]} condition map?
-(define (od-has-prepost? raw-body)
+;; Does a map lead the body of a fn, with a form after it? It is the condition map,
+;; which is no code of the body, whether or not it has :pre or :post.
+(define (od-has-conditions? raw-body)
   (and (pair? raw-body)
        (pair? (cdr raw-body))
-       (hc-map? (car raw-body))
-       (let ((m (car raw-body)))
-         (or (not (jolt-nil? (jolt-get m od-kw-pre jolt-nil)))
-             (not (jolt-nil? (jolt-get m od-kw-post jolt-nil)))))))
+       (hc-map? (car raw-body))))
 
 ;; Extract fixed param names (list of strings) and optional rest param name (string or #f)
 ;; from a plain-symbol pvec.
@@ -1606,7 +1602,7 @@
                    (needs-expand?
                     (and (od-lazy-fn-spec-is-fn-macro? spec)
                          (let-values (((nf var? plain?) (od-scan-params pvec0)))
-                           (or (not plain?) (od-has-prepost? raw-body0))))))
+                           (or (not plain?) (od-has-conditions? raw-body0))))))
               (let-values (((pvec raw-body)
                             (if needs-expand?
                                 (let-values (((ep eb) (od-expand-arity-via-fn actx pvec0 raw-body0 cap-env)))

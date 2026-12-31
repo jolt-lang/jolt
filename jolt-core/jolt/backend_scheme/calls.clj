@@ -387,7 +387,7 @@
 ;; contain: this is the path the continuation walk cannot cover, because the
 ;; tail call erased the frame.
 ;; On Chez the pair is boxed, #&(fn . line): a box in the slot is the innermost
-;; erased frame, and a fn clause unboxes it at entry (lambda.clj site-entry). The
+;; erased frame, and a fn clause unboxes it at entry (session.clj site-entry). The
 ;; constant is built once, when the code loads, so a tail site still stores
 ;; without allocating.
 ;; The line is relative where the site's registrations are (calls.clj
@@ -432,7 +432,7 @@
 ;; load and a store.
 ;;
 ;; On Chez, inside a fn clause, a site is ONE store after the call: of the value
-;; the clause read at entry (lambda.clj site-entry), bound to _sw$. The clause
+;; the clause read at entry (session.clj site-entry), bound to _sw$. The clause
 ;; unboxed the slot there, so a call it makes never runs with an innermost pair
 ;; in the slot: nothing the call runs is the tail call that pair describes, and
 ;; a pair a callback left behind when it returned to untraced code (a core HOF)

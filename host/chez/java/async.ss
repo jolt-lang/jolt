@@ -1756,7 +1756,10 @@
 ;; (the loader drops clojure.core.async from loaded-ns precisely so a require
 ;; always pulls the overlay). One definition now, in the overlay, where the CPS
 ;; pass can reach &env / macroexpand / resolve.
-(define cca-fn*-sym (jolt-symbol #f "fn*"))
+;; Marked :once, as the reference marks it: the body lets go of a local it captured at
+;; the last use of it.
+(define cca-fn*-sym
+  (jolt-symbol/meta #f "fn*" (jolt-hash-map (keyword #f "once") #t)))
 
 ;; (thread body...) — a real OS thread, ALWAYS: unlike go/go-loop it does NOT
 ;; honor *go-backend*, so a blocking body does not silently pin the fiber
