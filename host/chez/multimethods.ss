@@ -17,8 +17,7 @@
 ;; to "user" (matching the analyzer's ns for -e user code); the assembled prelude
 ;; sets it to "clojure.core" around its own load (program-with-prelude), so the
 ;; print-method/print-dup defmultis land in clojure.core. defmethod-setup and the
-;; symbol-taking table ops resolve the multifn via (var-deref (chez-current-ns) …),
-;; so they agree with defmulti. Loaded from rt.ss after seq.ss (jolt-invoke),
+;; table ops take the multifn itself. Loaded from rt.ss after seq.ss (jolt-invoke),
 ;; collections.ss (jolt=/key-hash/jolt-hash-map) and the var-cell machinery.
 
 ;; THREAD-LOCAL: a Chez thread-parameter, so each OS thread (an nREPL
@@ -155,73 +154,22 @@
             (mm-run-seed-hooks! ns (symbol-t-name name-sym) mf)
             mf)))))
 
-;; (defmethod-setup 'mm dispatch-val impl) — add a method. Auto-creates the multifn
-;; if absent (defmethod before defmulti — rare; identity dispatch as a fallback).
-(define (jolt-defmethod-setup mm-sym dval impl . rest)
-  (let* ((nm (symbol-t-name mm-sym))
-         (sns (symbol-t-ns mm-sym))
-         (qns (and sns (not (jolt-nil? sns)) (not (null? sns)) sns))
-         ;; the macro passes its EXPANSION ns so a defmethod deferred inside a
-         ;; fn resolves like the JVM (against the ns it was written in, not the
-         ;; ns current when it runs); absent (old emitted code) fall back to the
-         ;; runtime ns.
-         (here (if (and (pair? rest) (string? (car rest))) (car rest) (chez-current-ns)))
-         ;; qualified (cf.mm/ext) resolves in its own ns (cross-ns defmethod);
-         ;; unqualified resolves in the writing ns, else a :refer's home ns (so a
-         ;; defmethod on a referred multifn lands on the real one), else stays in
-         ;; the writing ns (a shadow, as before).
-         ;; ONE decision, yielding (ns . name) together: which namespace holds
-         ;; the multifn AND what it is called there. Deriving the two separately
-         ;; let them disagree -- a :rename'd refer whose local name is also
-         ;; defined here took the local branch for the ns and the refer's source
-         ;; name for the name, and looked up a var that was in neither place.
-         (mns+name
-          (cond
-            (qns (cons (or (chez-resolve-alias here qns) qns) nm))
-            ;; a locally DEFINED var (a multifn interned in `here`) wins; an
-            ;; unbound forward-ref cell the analyzer interned for the multifn
-            ;; name while compiling the defmethod body does NOT — otherwise a
-            ;; library's unqualified (defmethod print-method …), loaded via
-            ;; require, would shadow the referred clojure.core multifn instead
-            ;; of extending it. An undefined local falls through to the refer.
-            ((let ((c (var-cell-lookup here nm))) (and c (var-cell-defined? c)))
-             (cons here nm))
-            ;; the refer table's value IS (target . source-name), so a :rename'd
-            ;; local reaches the var it was renamed FROM.
-            ((chez-resolve-refer here nm) => values)
-            ;; implicit refer-clojure: an unqualified name that isn't defined
-            ;; or explicitly referred locally but names a clojure.core MULTIFN
-            ;; (print-method, print-dup, …) extends that multifn. refer-clojure
-            ;; is resolved at compile time, so chez-resolve-refer doesn't record
-            ;; it; without this a library's (defmethod print-method …) built a
-            ;; dead per-ns shadow the printer never consults.
-            ((jolt-multifn? (var-deref "clojure.core" nm)) (cons "clojure.core" nm))
-            (else (cons here nm))))
-         (mns (car mns+name))
-         ;; the multifn's name IN mns — the same as nm unless a :rename brought
-         ;; it in under a different local name.
-         (source-name (cdr mns+name))
-         (cur (var-deref mns source-name))
-         (mf (if (jolt-multifn? cur) cur
-                 ;; auto-create: copy the dispatch fn + default from a same-named
-                 ;; clojure.core multifn (e.g. print-method's 2-arg dispatch) so a
-                 ;; (defmethod print-method ...) before naming clojure.core's still
-                 ;; dispatches right — the old 1-arg identity fallback crashed.
-                 ;; source-name throughout, not nm: under a :rename the var lives
-                 ;; in mns under its ORIGINAL name, and it is core's same-named
-                 ;; multifn -- not one named after the local alias -- that has the
-                 ;; dispatch fn worth copying.
-                 (let* ((core (var-deref "clojure.core" source-name))
-                        (disp (if (jolt-multifn? core)
-                                  (jolt-multifn-dispatch-fn core)
-                                  (var-deref "clojure.core" "identity")))
-                        (deft (if (jolt-multifn? core) (jolt-multifn-default core) kw-default))
-                        (m (make-jolt-multifn source-name disp (new-mm-table) deft #f (new-mm-table) (new-mm-table) -1 #f mm-icache-empty)))
-                   (def-var! mns source-name m) m))))
+;; (defmethod-setup mm dispatch-val impl): add a method to MM, the value of the
+;; expression defmethod names its multimethod by. Anything but a multifn is refused:
+;; a method says nothing about how a multimethod would dispatch, so it makes none.
+;;
+;; OLD-NS is what a seed minted before MM was an expression passes, with MM the quoted
+;; name of a multimethod of that namespace. stage0 is one, and still has to load while
+;; it mints the next (protocols.ss make-protocol).
+(define (jolt-defmethod-setup mm dval impl . old-ns)
+  (let ((mm (if (pair? old-ns) (var-deref (car old-ns) (symbol-t-name mm)) mm)))
+    (unless (jolt-multifn? mm)
+      (jolt-cast-throw mm "clojure.lang.MultiFn"
+                       (jolt-null-invoke "clojure.lang.MultiFn.addMethod(Object, clojure.lang.IFn)" "mm")))
     (jolt-with-mutex mm-tbl-mu
-      (hashtable-set! (jolt-multifn-methods mf) (mm-dispatch-val-canon dval) impl)
+      (hashtable-set! (jolt-multifn-methods mm) (mm-dispatch-val-canon dval) impl)
       (mm-epoch-bump!))
-    mf))
+    mm))
 
 ;; --- dispatch ----------------------------------------------------------------
 ;; The hierarchy VALUE a multifn resolves against. On the JVM the field is an

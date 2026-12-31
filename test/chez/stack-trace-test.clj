@@ -206,6 +206,26 @@
      ['stack_trace_test$thrower 'invoke "stack-trace-test.clj" 163]
      "StackTraceElement->vec names class and method as symbols")
 
+;; what the host's own primitives raise -- a wrong argument count, an index past the
+;; end of an array, a nil where a string is wanted -- is made a Throwable by the catch,
+;; and has the frames of the call that failed all the same
+(defn- one-arg [x] x)
+(defn- fail-arity [n] (inc (one-arg n 2)))
+(defn- fail-index [n] (inc (aget (long-array 2) n)))
+(defn- fail-string [n] (str (.toUpperCase ^String n)))
+(defn- via [f x] (let [r (f x)] r))
+(defn- own-names [e] (distinct (map first (own-frames (.getStackTrace ^Throwable e)))))
+(doseq [[f x nm] [[fail-arity 1 "fail_arity"] [fail-index 5 "fail_index"] [fail-string nil "fail_string"]]
+        :let [want [(str "stack_trace_test$" nm) "stack_trace_test$via"]
+              frames (fn [e] (vec (take 2 (drop-while (fn [c] (= c "stack_trace_test$one_arg")) (own-names e)))))]]
+  (ok= (frames (try (via f x) (catch Throwable e e))) want (str nm ", caught in place"))
+  (ok= (frames (try (try (via f x) (finally (count "x"))) (catch Throwable e e))) want
+       (str nm ", through a finally"))
+  (ok= (frames (try (try (via f x) (catch java.io.IOException e nil)) (catch Throwable e e))) want
+       (str nm ", past a catch of another class"))
+  (ok= (frames (try @(future (via f x)) (catch Throwable e (.getCause e)))) want
+       (str nm ", as the cause of a future's exception")))
+
 ;; --- a body that locking or with-out-str hands over as a fn ------------------------
 ;; The reference has that code inline, so its frame is one of the fn around it -- or,
 ;; where the macro is not in return position, of the fn its try is compiled as.
