@@ -1229,7 +1229,7 @@
 ;; file as a FileOutputStream (truncating it, FileNotFoundException when it
 ;; cannot), with no autoFlush: their second argument is the charset.
 (define (make-print-writer args)
-  (let* ((t0 (if (pair? args) (car args) jolt-nil))
+  (let* ((t0 (wrapped-stream (if (pair? args) (car args) jolt-nil) "writer"))
          (rest (if (pair? args) (cdr args) '()))
          (file? (or (string? t0) (jolt-file? t0)))
          (auto? (and (not file?) (pair? rest) (jolt-truthy? (car rest))))
@@ -2595,12 +2595,20 @@
 (register-contains-arm! jhost-hashmap?
   (lambda (c k) (if (hashtable-contains? (hm-tbl c) k) #t #f)))
 
+;; What a Reader or a Writer is made over, NAME in the JDK's constructor, which reads its
+;; class or its length and so refuses nil there and not at the first use.
+(define (wrapped-stream x name)
+  (if (jolt-nil? x)
+      (throw-jvm 'NullPointerException (jolt-null-invoke "Object.getClass()" name))
+      x))
+
 ;; ---- StringReader -----------------------------------------------------------
-;; state: a vector #(string pos marked).
+;; state: a vector #(string pos marked), marked at the start until mark is called.
 (register-class-ctor! "StringReader"
   ;; src is a String or a char[] ((StringReader. (char-array s)) — selmer's parser
   ;; reads templates this way); a char-array becomes the string of its chars.
   (lambda (src . _)
+    (when (jolt-nil? src) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "s")))
     (make-jstream "string-reader"
       (vector (cond ((string? src) src)
                     ((jolt-array? src) (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq src)))))
@@ -2609,9 +2617,14 @@
       (new-stream-lock))))
 ;; Slot 3 is set on the string-reader io/reader hands back over an in-memory
 ;; source (a jar entry, a baked resource): that one is a BufferedReader on the
-;; JVM, to class and instance? alike, where a constructed StringReader is not.
+;; JVM, to class and instance? alike, where a constructed StringReader is not. It has
+;; no mark until mark is called.
 (define (string-reader-buffered? x)
   (let ((st (jhost-state x))) (and (fx>? (vector-length st) 3) (vector-ref st 3))))
+(define (string-reader-buffered! x)
+  (let ((st (jhost-state x)))
+    (when (fx>? (vector-length st) 3) (vector-set! st 2 #f) (vector-set! st 3 #t))
+    x))
 (define (buffered-string-reader? x)
   (and (jhost? x) (string=? (jhost-tag x) "string-reader") (string-reader-buffered? x)))
 ;; Objects.checkFromIndexSize over an array of N elements, before anything is
@@ -2684,6 +2697,11 @@
          (reader-read-charbuffer self x)
          (apply read self x rest)))))
 
+;; How far a reader may be read past its mark, checked before anything else is.
+(define (read-ahead-limit n0)
+  (let ((n (jolt-box-int n0)))
+    (when (< n 0) (throw-jvm 'IllegalArgumentException "Read-ahead limit < 0"))
+    n))
 ;; close drops the string; every read reaches it through sr-s, which then
 ;; raises what a closed java.io.StringReader does.
 (define (sr-s self)
@@ -2722,8 +2740,17 @@
                                           (sa-string-copy-range! v off s p (+ p n))
                                           (let loop ((i 0)) (when (< i n) (ja-set! cbuf (+ off i) (string-ref s (+ p i))) (loop (+ i 1)))))
                                       (sr-pos! self (+ p n)) (->num n))))))))))))
-        (cons "mark" (lambda (self . _) (sr-s self) (vector-set! (jhost-state self) 2 (sr-pos self)) jolt-nil))
-        (cons "reset" (lambda (self) (sr-s self) (sr-pos! self (vector-ref (jhost-state self) 2)) jolt-nil))
+        (cons "markSupported" (lambda (self) #t))
+        (cons "mark" (lambda (self limit)
+                       (read-ahead-limit limit)
+                       (sr-s self)
+                       (vector-set! (jhost-state self) 2 (sr-pos self))
+                       jolt-nil))
+        (cons "reset" (lambda (self)
+                        (sr-s self)
+                        (sr-pos! self (or (vector-ref (jhost-state self) 2)
+                                          (throw-jvm 'java.io.IOException "Stream not marked")))
+                        jolt-nil))
         ;; skip moves within the string, back as well as on, and answers how far;
         ;; at the end it answers 0 and stays there
         (cons "skip" (lambda (self n)
@@ -2800,6 +2827,7 @@
             ((pair? l) (loop (- left 1) (cdr l)))))))
 (register-class-ctor! "PushbackReader"
   (lambda (rdr . size)
+    (wrapped-stream rdr "in")
     (make-jstream "pushback-reader" (make-pbr-state rdr #f size) (stream-lock-over rdr))))
 ;; Fully-qualified aliases so (java.io.PushbackReader. …) / (java.io.StringReader. …)
 ;; resolve to these built-ins even when a library defines a deftype of the same
@@ -2816,6 +2844,7 @@
 ;; (extend LineNumberingPushbackReader IndexingReader …) to dispatch. The methods
 ;; are shared with the plain reader below, so the two cannot drift.
 (define (make-lnpbr rdr . size)
+  (wrapped-stream rdr "in")
   ;; the size is its LineNumberReader's buffer; the pushback stays one character
   (when (and (pair? size) (<= (jnum->exact (car size)) 0))
     (throw-jvm 'IllegalArgumentException "Buffer size <= 0"))
@@ -2900,6 +2929,7 @@
   (let ((st (jhost-state self)))
     (pbr-open! st)
     (or (pair? (vector-ref st 1)) (reader-ready? (vector-ref st 0)))))
+(define (pbr-no-mark) (throw-jvm 'java.io.IOException "mark/reset not supported"))
 (define (reader-skip-check! n)
   (when (< n 0) (throw-jvm 'IllegalArgumentException "skip value is negative")))
 ;; skip: what is pushed back first, then the wrapped reader's own skip. A
@@ -2966,6 +2996,9 @@
                       (lambda ()
                         (or (pair? (vector-ref st 1)) (not asked?)
                             (reader-ready? (vector-ref st 0)))))))))))
+        (cons "markSupported" (lambda (self) #f))
+        (cons "mark" (lambda (self limit) (pbr-no-mark)))
+        (cons "reset" (lambda (self) (pbr-no-mark)))
         ;; PushbackReader.ready: something pushed back, or the wrapped reader ready
         (cons "ready" pbr-ready?)
         (cons "skip" pbr-skip)

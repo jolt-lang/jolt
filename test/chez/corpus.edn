@@ -7644,6 +7644,23 @@
   {:suite "interop / java.io streams" :label "ByteArrayInputStream read to EOF" :expected "[65 66 -1]" :actual "(let [in (java.io.ByteArrayInputStream. (.getBytes \"AB\"))] [(.read in) (.read in) (.read in)])" :portability :jvm}
   {:suite "interop / java.io streams" :label "BufferedReader over StringReader readLine" :expected "[\"a\" \"b\" nil]" :actual "(let [r (java.io.BufferedReader. (java.io.StringReader. \"a\\nb\\n\"))] [(.readLine r) (.readLine r) (.readLine r)])" :portability :jvm}
   {:suite "interop / java.io streams" :label "instance? InputStream" :expected "true" :actual "(instance? java.io.InputStream (java.io.ByteArrayInputStream. (.getBytes \"x\")))" :portability :jvm}
+  {:suite "interop / java.io streams" :label "a Reader or a Writer over nil, and a file stream of a nil path, are refused by the constructor"
+   :expected "(repeat 17 :npe)"
+   :actual "(let [e (fn [f] (try (f) :made (catch NullPointerException _ :npe)))
+      ^String s nil ^java.io.File f nil ^java.io.InputStream in nil ^java.io.OutputStream out nil ^java.io.Writer w nil]
+  (map e [#(java.io.StringReader. s) #(java.io.BufferedReader. nil) #(java.io.InputStreamReader. in) #(java.io.InputStreamReader. in \"UTF-8\")
+          #(java.io.PushbackReader. nil) #(clojure.lang.LineNumberingPushbackReader. nil) #(java.io.BufferedWriter. nil)
+          #(java.io.OutputStreamWriter. out) #(java.io.PrintWriter. w) #(java.io.PrintWriter. out true) #(java.io.PrintWriter. s)
+          #(java.io.FileReader. s) #(java.io.FileReader. f) #(java.io.FileWriter. s) #(java.io.FileInputStream. s) #(java.io.FileInputStream. f)
+          #(java.io.FileOutputStream. s)]))"
+   :portability :jvm}
+  {:suite "interop / java.io streams" :label "a filter stream over nil is made, as the JDK makes it, but not with an empty buffer"
+   :expected "[:made :made :made :made :made \"Buffer size <= 0\" \"Buffer size <= 0\"]"
+   :actual "(let [e (fn [f] (try (f) :made (catch NullPointerException _ :npe) (catch IllegalArgumentException t (.getMessage t))))]
+  (mapv e [#(java.io.DataInputStream. nil) #(java.io.DataOutputStream. nil) #(java.io.BufferedInputStream. nil)
+           #(java.io.BufferedOutputStream. nil) #(java.io.PushbackInputStream. nil)
+           #(java.io.BufferedInputStream. nil 0) #(java.io.BufferedOutputStream. nil 0)]))"
+   :portability :jvm}
   {:suite "interop / java.io streams" :label "FileOutputStream then FileInputStream round-trip" :expected "90" :actual "(let [f (java.io.File/createTempFile \"jcat\" \".t\") o (java.io.FileOutputStream. f)] (.write o (byte-array [90])) (.close o) (let [in (java.io.FileInputStream. f) b (.read in)] (.close in) (.delete f) b))" :portability :jvm}
   {:suite "interop / java.io streams" :label "transferTo and a PrintStream write to a stream as any caller does, so its count and its refusals hold"
    :expected "[[3 6 6] \"Stream Closed\" \"no current ZIP entry\" \"write beyond end of stream\" [:taken true]]"
@@ -8726,6 +8743,13 @@
   ;; file: (io/copy f stream) used to slurp the file as UTF-8 and replace each
   ;; non-UTF-8 byte with U+FFFD (ef bf bd), so binary bodies came out corrupt.
   {:suite "io / binary copy File→File" :label "io/copy File→OutputStream stays byte-exact" :expected "[-1 -128 0 65]" :actual "(do (require '[clojure.java.io :as io]) (let [f (java.io.File/createTempFile \"jcps\" \".bin\") _ (io/copy (byte-array [255 128 0 65]) f) baos (java.io.ByteArrayOutputStream.)] (io/copy f baos) (.delete f) (vec (.toByteArray baos))))" :portability :jvm}
+  {:suite "io / binary copy File→File" :label "a source or a target with no copy method is refused, and no file is made for it"
+   :expected "[\"No method in multimethod 'do-copy' for dispatch value: [nil java.io.StringWriter]\" \"No method in multimethod 'do-copy' for dispatch value: [java.lang.Long java.io.ByteArrayOutputStream]\" \"No method in multimethod 'do-copy' for dispatch value: [java.net.URL java.io.File]\" \"No method in multimethod 'do-copy' for dispatch value: [java.lang.String nil]\" false]"
+   :actual "(do (require '[clojure.java.io :as io])
+(let [f (doto (java.io.File/createTempFile \"jolt-copy\" \"\") .delete)
+      e (fn [from to] (try (io/copy from to) :copied (catch IllegalArgumentException e (.getMessage e))))]
+  [(e nil (java.io.StringWriter.)) (e 42 (java.io.ByteArrayOutputStream.)) (e (io/as-url f) f) (e \"a\" nil) (.exists f)]))"
+   :portability :jvm}
   {:suite "io / binary copy File→File" :label "a byte round-trip through Base64 survives" :expected "\"sõme\"" :actual "(String. (.decode (java.util.Base64/getDecoder) (.encodeToString (java.util.Base64/getEncoder) (.getBytes \"sõme\" \"UTF-8\"))) \"UTF-8\")" :portability :jvm}
   {:suite "io / File.delete non-empty dir" :label "File.delete returns false for non-empty directory" :expected "false" :actual "(do (require '[clojure.java.io :as io]) (let [d (doto (java.io.File/createTempFile \"jtd\" \".d\") (.delete) (.mkdir)) child (java.io.File. d \"child.txt\")] (spit child \"x\") (let [deleted (.delete d)] (.delete child) (.delete d) deleted)))" :portability :jvm}
   {:suite "async / transducer backpressure" :label "fixed-buffer transducer put blocks when full" :expected "[true 2 3 4 :done]" :actual "(do (require '[clojure.core.async :as a]) (let [c (a/chan 1 (map inc)) p (future (a/>!! c 1) (a/>!! c 2) (a/>!! c 3) :done)] (Thread/sleep 100) (let [parked (not (realized? p)) v1 (a/<!! c) v2 (a/<!! c) v3 (a/<!! c) result @p] [parked v1 v2 v3 result])))" :portability :jvm}
@@ -10484,6 +10508,33 @@
   {:suite "io / reader mark and reset" :label "a block read after a reset delivers the replayed chars first" :expected "[5 \"bcdef\"]" :actual "(let [f (java.io.File/createTempFile \"markblock\" \".txt\")] (spit f \"abcdef\") (with-open [r (clojure.java.io/reader f)] (.read r) (.mark r 1) (.read r) (.reset r) (let [buf (char-array 6) n (.read r buf 0 6)] [n (String. buf 0 n)])))" :portability :common}
   {:suite "io / reader mark and reset" :label "reset with no mark is the JVM's IOException" :expected "\"Stream not marked\"" :actual "(let [f (java.io.File/createTempFile \"marknone\" \".txt\")] (spit f \"abc\") (try (with-open [r (clojure.java.io/reader f)] (.reset r)) (catch java.io.IOException e (.getMessage e))))" :portability :common}
   {:suite "io / reader mark and reset" :label "markSupported on the file reader" :expected "true" :actual "(let [f (java.io.File/createTempFile \"marksup\" \".txt\")] (spit f \"abc\") (with-open [r (clojure.java.io/reader f)] (.markSupported r)))" :portability :common}
+  {:suite "io / reader mark and reset" :label "which readers have a mark, and what mark and reset raise on the ones that do not"
+   :expected "'{:string [true :ok \"Read-ahead limit < 0\" \"Stream closed\"] :buffered [true :ok \"Read-ahead limit < 0\" \"Stream closed\" \"Stream not marked\"] :file [true :ok \"Read-ahead limit < 0\" \"Stream closed\" \"Stream not marked\"] :chars [true :ok \"Read-ahead limit < 0\" \"Stream closed\" \"Stream not marked\"] :input-stream-reader [false \"mark() not supported\" \"reset() not supported\"] :file-reader [false \"mark() not supported\" \"reset() not supported\"] :pushback [false \"mark/reset not supported\" \"mark/reset not supported\"] :line-numbering [false \"mark/reset not supported\" \"mark/reset not supported\"]}"
+   :actual "(let [f (doto (java.io.File/createTempFile \"jolt-marks\" \"\") .deleteOnExit)
+      _ (spit f \"abc\")
+      sr #(java.io.StringReader. \"abc\")
+      isr #(java.io.InputStreamReader. (java.io.ByteArrayInputStream. (.getBytes \"abc\")))
+      e (fn [f] (try (f) :ok (catch IllegalArgumentException t (.getMessage t)) (catch java.io.IOException t (.getMessage t))))
+      marks (fn [mk]
+              (with-open [^java.io.Reader r (mk)]
+                (.read r) (.mark r 2) (.read r) (.reset r)
+                [(.markSupported r)
+                 (if (= \\b (char (.read r))) :ok :other-char)
+                 (e #(.mark r -1))
+                 (do (.close r) (e #(.reset r)))]))
+      unmarked (fn [mk] (conj (marks mk) (with-open [^java.io.Reader r (mk)] (e #(.reset r)))))
+      none (fn [mk]
+             (with-open [^java.io.Reader r (mk)]
+               [(.markSupported r) (e #(.mark r 2)) (e #(.reset r))]))]
+  {:string (marks sr)
+   :buffered (unmarked #(java.io.BufferedReader. (isr)))
+   :file (unmarked #(clojure.java.io/reader f))
+   :chars (unmarked #(clojure.java.io/reader (char-array \"abc\")))
+   :input-stream-reader (none isr)
+   :file-reader (none #(java.io.FileReader. f))
+   :pushback (none #(java.io.PushbackReader. (sr)))
+   :line-numbering (none #(clojure.lang.LineNumberingPushbackReader. (sr)))})"
+   :portability :jvm}
   ;; ...and a mark the reader has read past. The JVM keeps a mark only while its
   ;; buffer still holds the marked position (8192, the default size), then DROPS
   ;; it and goes on delivering characters — only reset() raises, with "Mark
@@ -11846,6 +11897,25 @@
   {:suite "interop / slurp" :label "a char[] is its characters" :expected "[\"héllo\" \"\"]" :actual "[(slurp (char-array \"héllo\")) (slurp (char-array 0))]"}
   {:suite "interop / number parsing" :label "any decimal digit counts, as Character.digit has it" :expected "[3 -12 123 34 3 3 3 255 \"34\" [\"NumberFormatException\" \"For input string: \\\"٣\\\" under radix 2\"] [\"NumberFormatException\" \"For input string: \\\"²\\\"\"] [\"NumberFormatException\" \"For input string: \\\"٣\\\"\"]]" :actual "(let [t (fn [f] (try (f) (catch Throwable e [(.getSimpleName (class e)) (.getMessage e)])))] [(Integer/parseInt \"٣\") (Integer/parseInt \"-१२\") (Long/parseLong \"１２３\") (Long/valueOf \"٣٤\") (Short/parseShort \"٣\") (Byte/parseByte \"٣\") (parse-long \"٣\") (Integer/parseInt \"ｆＦ\" 16) (str (BigInteger. \"٣٤\")) (t #(Integer/parseInt \"٣\" 2)) (t #(Integer/parseInt \"²\")) (t #(Double/parseDouble \"٣\"))])"}
   {:suite "interop / charsets" :label "a character the charset lacks is a ?, not a letter like it" :expected "[[63 63 63 63 63 63 -23 -128] [-16 -77 -15 -93 63 63 63] [63 63 -92 -23] [63 -109 -6 -106 123 63] \"?? é\"]" :actual "(let [f (java.io.File/createTempFile \"jolt\" \"enc\")] (spit f \"đł é\" :encoding \"windows-1252\") [(vec (.getBytes \"đłń日ı∞é€\" \"windows-1252\")) (vec (.getBytes \"đłńŁ日ı∞\" \"ISO-8859-2\")) (vec (.getBytes \"đł€é\" \"ISO-8859-15\")) (vec (.getBytes \"đ日本é\" \"Shift_JIS\")) (let [s (slurp f :encoding \"windows-1252\")] (.delete f) s)])"}
+  {:suite "interop / charsets" :label "a character that iconv's table has elsewhere, or not at all, has the code the JDK gives it"
+   :expected "'[[67 58 92 97 126] \"C:\\\\a~ソ\" [131 92 92] [129 145 92 126 131 202] [92 143 162 183] [49 162 227] \"€\" [97 92 98] \"\\\\\" [true false] [127 127]]"
+   :actual "(let [bs (fn [s cs] (mapv #(bit-and % 255) (.getBytes ^String s ^String cs)))
+      s (fn [bs cs] (String. (byte-array (map unchecked-byte bs)) ^String cs))
+      sjis (.newEncoder (java.nio.charset.Charset/forName \"Shift_JIS\"))]
+  [(bs \"C:\\\\a~\" \"Shift_JIS\")
+   (s [67 58 92 97 126 0x83 0x5C] \"Shift_JIS\")
+   (bs \"ソ\\\\\" \"x-sjis\")
+   (bs \"¢¥‾µ\" \"windows-31j\")
+   (bs \"¥～\" \"EUC-JP\")
+   (bs \"1€\" \"GB18030\")
+   (s [0xA2 0xE3] \"GB18030\")
+   (let [o (java.io.ByteArrayOutputStream.)]
+     (with-open [w (java.io.OutputStreamWriter. o \"Shift_JIS\")] (.write w \"a\\\\b\"))
+     (vec (.toByteArray o)))
+   (slurp (java.io.ByteArrayInputStream. (byte-array [92])) :encoding \"Shift_JIS\")
+   [(.canEncode sjis \"\\\\~\") (.canEncode sjis \"€\")]
+   [(first (bs \"\\u007f\" \"x-MacRoman\")) (int (first (s [127] \"MacRoman\")))]])"
+   :portability :jvm}
   {:suite "interop / charsets" :label "an encoder says so, and refuses" :expected "[false false true [\"UnmappableCharacterException\" \"Input length = 1\"] 2]" :actual "(let [t (fn [f] (try (f) (catch Throwable e [(.getSimpleName (class e)) (.getMessage e)]))) e (.newEncoder (java.nio.charset.Charset/forName \"windows-1252\"))] [(.canEncode e \"đ\") (.canEncode e \\đ) (.canEncode e \"é€\") (t #(.encode e (java.nio.CharBuffer/wrap \"ađ\"))) (.remaining (.encode e (java.nio.CharBuffer/wrap \"é€\")))])"}
   {:suite "interop / StringBuilder" :label "a constructor argument that is no capacity, String or CharSequence" :expected "[\"IllegalArgumentException\" \"IllegalArgumentException\" \"IllegalArgumentException\" \"IllegalArgumentException\" \"\" \"NegativeArraySizeException\"]" :actual "(let [t (fn [f] (try (f) (catch Throwable e (.getSimpleName (class e))))) i (fn [x] x)] [(t #(StringBuilder. (i 1/2))) (t #(StringBuilder. (i 50000000000000000000N))) (t #(StringBuilder. (i 1.5))) (t #(StringBuilder. (i :a))) (t #(str (StringBuilder. (i 10)))) (t #(StringBuilder. -1))])"}
   {:suite "interop / String.valueOf" :label "a refusal that quotes a collection quotes it readably" :expected "[[\"IllegalArgumentException\" \"No value supplied for key: [\\\"x\\\"]\"] [\"IllegalArgumentException\" \"Duplicate key: [\\\"a\\\"]\"] [\"IllegalArgumentException\" \"Duplicate key: [\\\"a\\\"]\"] [\"IllegalArgumentException\" \"duplicate element: [\\\"x\\\"]\"]]" :actual "(let [t (fn [f] (try (f) (catch Throwable e (let [e (if (instance? clojure.lang.Compiler$CompilerException e) (.getCause e) e)] [(.getSimpleName (class e)) (.getMessage e)]))))] [(t #(hash-map :a 1 [\"x\"])) (t #(read-string \"{[\\\"a\\\"] 1 [\\\"a\\\"] 2}\")) (t #(read-string \"#{[\\\"a\\\"] [\\\"a\\\"]}\")) (t #(java.util.Set/of [\"x\"] [\"x\"]))])"}
@@ -12102,6 +12172,18 @@
   {:suite "interop / java.io.PrintStream / autoFlush" :label "every text and array write flushes, a byte only when it is a newline" :expected "[\"a\" :flush \"b\" :flush 65 10 :flush \"yz\" :flush \"l\\n\" :flush :flush]" :actual "(let [log (atom []) p (java.io.PrintStream. (proxy [java.io.OutputStream] [] (write ([b] (swap! log conj b)) ([b off len] (swap! log conj (String. b off len)))) (flush [] (swap! log conj :flush))) true)] (.print p \"a\") (.append p \"b\") (.write p 65) (.write p 10) (.write p (.getBytes \"xyz\") 1 2) (.println p \"l\") @log)"}
   {:suite "interop / java.io.PrintStream / writers over it" :label "a PrintWriter, spit, io/copy and io/writer put text into one" :expected "[\"qéz1\\n\" \"hé\" \"hé\" \"r\" \"w\"]" :actual "(let [f (fn [g] (let [b (java.io.ByteArrayOutputStream.)] (g (java.io.PrintStream. b)) (str b)))] [(f (fn [p] (let [w (java.io.PrintWriter. p)] (.print w \"q\") (.write w 233) (.append w \\z) (.println w 1) (.flush w)))) (f (fn [p] (spit p \"hé\"))) (f (fn [p] (clojure.java.io/copy \"hé\" p))) (f (fn [p] (clojure.java.io/copy (java.io.StringReader. \"r\") p))) (f (fn [p] (with-open [w (clojure.java.io/writer p)] (.write w \"w\"))))])"}
   {:suite "interop / java.io.PrintStream / constructors" :label "a File or a name opens the file; nil and anything that is no OutputStream are refused" :expected "[2 2 1 \"java.io.FileNotFoundException\" \"java.lang.NullPointerException\" \"java.lang.IllegalArgumentException\" \"java.lang.IllegalArgumentException\"]" :actual "(let [f (java.io.File/createTempFile \"jolt-ps\" \".txt\") put (fn [p] (with-open [p p] (.print p \"é\")) (count (java.nio.file.Files/readAllBytes (.toPath f)))) e (fn [g] (try (g) (catch Throwable t (.getName (class t)))))] (let [r [(put (java.io.PrintStream. f)) (put (java.io.PrintStream. (str f))) (put (java.io.PrintStream. (str f) \"ISO-8859-1\")) (e (fn [] (java.io.PrintStream. (str f \"/none/x\")))) (e (fn [] (let [^java.io.OutputStream o nil] (java.io.PrintStream. o)))) (e (fn [] (java.io.PrintStream. 5))) (e (fn [] (java.io.PrintStream. (java.io.StringWriter.))))]] (.delete f) r))"}
+  {:suite "interop / java.io.PrintStream / constructors" :label "a PrintStream in UTF-16 marks its byte order once, before its first text, and an empty file in it has no mark"
+   :expected "[[-2 -1 0 97 0 98 0 99 0 10] [0 97 0 98] 0 0]"
+   :actual "(let [printed (fn [cs f]
+                (let [b (java.io.ByteArrayOutputStream.)]
+                  (f (java.io.PrintStream. b true ^String cs))
+                  (vec (.toByteArray b))))
+      f (doto (java.io.File/createTempFile \"jolt-bom\" \"\") .deleteOnExit)]
+  [(printed \"unicode\" #(do (.print % \"\") (.print % \"a\") (.print % \\b) (.println % \"c\")))
+   (printed \"UTF-16BE\" #(do (.print % \"a\") (.append % \"b\")))
+   (do (spit f \"\" :encoding \"UTF-16\") (.length f))
+   (do (with-open [w (java.io.OutputStreamWriter. (java.io.FileOutputStream. f) \"UTF-16\")] (.write w \"\")) (.length f))])"
+   :portability :jvm}
   {:suite "interop / java.util.Date / constructors" :label "Date takes a long, and no double, ratio, decimal or integer past the long range" :expected "[5 \"No matching ctor found for class java.util.Date\" \"No matching ctor found for class java.util.Date\" \"No matching ctor found for class java.util.Date\" \"No matching ctor found for class java.util.Date\" \"No matching ctor found for class java.util.Date\" \"No matching ctor found for class java.util.Date\"]" :actual "(mapv (fn [x] (try (.getTime (java.util.Date. x)) (catch IllegalArgumentException e (.getMessage e)))) [5 5.5 5.0 (float 5) 5/2 5M 10000000000000000000000N])"}
   {:suite "interop / java.util.Date / constructors" :label "Timestamp and java.sql.Date have one constructor for the arity, so any number is cast to a long" :expected "[[5 5 5 -5 5 2 5 \"java.lang.IllegalArgumentException\" 0 \"java.lang.NullPointerException\" \"java.lang.ClassCastException\" \"java.lang.ClassCastException\"] [5 5 5 -5 5 2 5 \"java.lang.IllegalArgumentException\" 0 \"java.lang.NullPointerException\" \"java.lang.ClassCastException\" \"java.lang.ClassCastException\"]]" :actual "(let [e (fn [f x] (try (.getTime (f x)) (catch Throwable t (.getName (class t)))))] (mapv (fn [f] (mapv (fn [x] (e f x)) [5 5.5 5.9 -5.9 (float 5) 5/2 5M 10000000000000000000000N ##NaN nil \"x\" \\a])) [(fn [x] (java.sql.Timestamp. x)) (fn [x] (java.sql.Date. x))]))"}
   {:suite "seqs / nth on a java.util.List" :label "nth and a destructure read a subList, of any depth and any RandomAccess list" :expected "[1 3 :d :IndexOutOfBoundsException [1 2 [3]] 3 2 3]" :actual "(let [al (java.util.ArrayList. [0 1 2 3 4]) s (.subList al 1 4) f (fn [g] (try (g) (catch Throwable e (keyword (.getSimpleName (class e))))))] [(nth s 0) (nth s 2) (nth s 3 :d) (f (fn [] (nth s 3))) (let [[a b & r] s] [a b (vec r)]) (nth (.subList s 1 3) 1) (nth (.subList (java.util.Vector. [1 2 3]) 1 3) 0) (nth (.subList (java.util.Arrays/asList (object-array [1 2 3])) 1 3) 1)])" :portability :jvm}

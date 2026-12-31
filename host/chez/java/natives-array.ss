@@ -1666,10 +1666,8 @@
         (begin
           (io-opts-check! opts)
           ;; a BufferedReader over the chars on the JVM
-          (let ((r (host-new "StringReader"
-                             (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq x)))))))
-            (vector-set! (jhost-state r) 3 #t)
-            r))
+          (string-reader-buffered!
+            (host-new "StringReader" (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq x)))))))
         (apply jolt-io-reader x opts))))
 
 ;; --- bind into clojure.core -------------------------------------------------

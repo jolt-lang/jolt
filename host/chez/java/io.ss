@@ -3674,11 +3674,8 @@
 ;; flush has to reach THAT, mirroring how jolt-write routes a write (printing.ss).
 ;; Flushing only the Chez port left a buffered writer unflushed, so text printed
 ;; through an OutputStreamWriter never reached the stream underneath it.
-(define flush-out-cell #f)
 (define (jolt-flush)
-  (let ((w (begin (unless flush-out-cell
-                    (set! flush-out-cell (jolt-var "clojure.core" "*out*")))
-                  (var-cell-deref flush-out-cell))))
+  (let ((w (out-writer)))
     (if (and (or (iface-method w "flush" #f)
                  (and (jhost? w) (not (out-port-writer? w))))
              w)
