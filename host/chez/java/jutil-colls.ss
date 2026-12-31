@@ -49,7 +49,8 @@
 ;; decides.
 (define (cd-has? c x)
   (cond ((pset? c) (jolt-contains? c x))
-        ((jhost? c) (jolt-truthy? (record-method-dispatch c "contains" (list->cseq (list x)))))
+        ((or (jhost? c) (jrec? c) (jreify? c))
+         (jolt-truthy? (record-method-dispatch c "contains" (list->cseq (list x)))))
         (else (and (exists (lambda (e) (objects-equals? x e)) (seq->list (jolt-seq c))) #t))))
 ;; What a call by name of a bulk method checks of its last argument before the
 ;; method runs, so one that refuses every change still refuses a map as an

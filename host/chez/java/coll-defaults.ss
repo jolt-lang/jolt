@@ -20,6 +20,18 @@
 (define (cd-truthy? x) (jolt-truthy? x))
 (define (cd-size self) (jnum->exact (cd-call self "size")))
 (define (cd-elems c) (seq->list (jolt-seq c)))
+;; The first true answer of F over the elements of C, or #f. A program's own collection
+;; hands each one over before its iterator is asked for the next, so a walk that stops,
+;; or a consumer that throws, leaves the rest unread: it may have no end. A shim's
+;; iterator has nobody's code to run.
+(define (cd-own? c) (or (jrec? c) (jreify? c)))
+(define (cd-some f c)
+  (if (cd-own? c)
+      (let ((it (cd-call c "iterator")))
+        (let loop ()
+          (and (cd-truthy? (cd-call it "hasNext"))
+               (or (f (cd-call it "next")) (loop)))))
+      (exists f (cd-elems c))))
 ;; a walk through ITERATOR, removing what DROP? picks; #t when anything went
 (define (cd-iter-remove! self drop?)
   (let ((it (cd-call self "iterator")))
@@ -60,10 +72,14 @@
 ;; in it, and a TreeSet compares with its own order).
 (define (cd-remove-all! self c)
   (jutil-need-coll c)
-  (let ((xs (and (rd-instance-of? "java.util.Set" self) (jutil-arg-elems c))))
-    (if (and xs (fx>? (cd-size self) (length xs)))
-        (fold-left (lambda (gone? x) (or (cd-truthy? (cd-call self "remove" x)) gone?)) #f xs)
-        (cd-iter-remove! self (lambda (x) (cd-has? c x))))))
+  (if (and (rd-instance-of? "java.util.Set" self) (fx>? (cd-size self) (cd-size c)))
+      (cd-each-changes? (lambda (x) (cd-call self "remove" x)) c)
+      (cd-iter-remove! self (lambda (x) (cd-has? c x)))))
+;; does CHANGE! of any element of C answer true: every one is asked
+(define (cd-each-changes? change! c)
+  (let ((changed #f))
+    (cd-some (lambda (x) (when (cd-truthy? (change! x)) (set! changed #t)) #f) c)
+    changed))
 
 ;; ---- AbstractCollection -------------------------------------------------------------
 (define cd-collection-defaults
@@ -71,10 +87,11 @@
     (list "isEmpty" 0 (lambda (self) (fx=? 0 (cd-size self))))
     ;; AbstractCollection.add: a collection that defines no add refuses one
     (list "add" 1 (lambda (self x) (throw-jvm 'UnsupportedOperationException jolt-nil)))
-    (list "contains" 1 (lambda (self x) (and (exists (lambda (e) (objects-equals? x e)) (cd-elems self)) #t)))
-    (list "containsAll" 1 (lambda (self c) (for-all (lambda (x) (cd-truthy? (cd-call self "contains" x))) (jutil-arg-elems c))))
-    (list "addAll" 1 (lambda (self c)
-                       (fold-left (lambda (ch x) (or (cd-truthy? (cd-call self "add" x)) ch)) #f (jutil-arg-elems c))))
+    (list "contains" 1 (lambda (self x) (and (cd-some (lambda (e) (objects-equals? x e)) self) #t)))
+    (list "containsAll" 1 (lambda (self c)
+                            (jutil-need-coll c)
+                            (not (cd-some (lambda (x) (not (cd-truthy? (cd-call self "contains" x)))) c))))
+    (list "addAll" 1 (lambda (self c) (jutil-need-coll c) (cd-each-changes? (lambda (x) (cd-call self "add" x)) c)))
     (list "remove" 1 cd-remove)
     (list "removeAll" 1 cd-remove-all!)
     (list "retainAll" 1 (lambda (self c) (jutil-need-coll c) (cd-iter-remove! self (lambda (x) (not (cd-has? c x))))))
@@ -82,15 +99,31 @@
     (list "clear" 0 (lambda (self) (cd-iter-remove! self (lambda (x) #t)) jolt-nil))
     (list "toArray" 0 (lambda (self) (cd-to-array (cd-elems self) '())))
     (list "toArray" 1 (lambda (self a) (cd-to-array (cd-elems self) (list a))))
-    (list "forEach" 1 (lambda (self f) (jutil-need-arg f) (for-each (lambda (x) (jolt-fi-call f "accept" x)) (cd-elems self)) jolt-nil))))
+    (list "forEach" 1 (lambda (self f)
+                        (jutil-need-arg f)
+                        (cd-some (lambda (x) (jolt-fi-call f "accept" x) #f) self)
+                        jolt-nil))))
 
 ;; ---- AbstractList -------------------------------------------------------------------
 (define (cd-index-of self x)
-  (let loop ((xs (cd-elems self)) (i 0))
-    (cond ((null? xs) -1) ((objects-equals? x (car xs)) i) (else (loop (cdr xs) (fx+ i 1))))))
+  (if (cd-own? self)
+      (let ((it (cd-call self "listIterator")))
+        (let loop ((i 0))
+          (cond ((not (cd-truthy? (cd-call it "hasNext"))) -1)
+                ((objects-equals? x (cd-call it "next")) i)
+                (else (loop (fx+ i 1))))))
+      (let loop ((xs (cd-elems self)) (i 0))
+        (cond ((null? xs) -1) ((objects-equals? x (car xs)) i) (else (loop (cdr xs) (fx+ i 1)))))))
+;; from the end, as AbstractList looks
 (define (cd-last-index-of self x)
-  (let loop ((xs (cd-elems self)) (i 0) (hit -1))
-    (if (null? xs) hit (loop (cdr xs) (fx+ i 1) (if (objects-equals? x (car xs)) i hit)))))
+  (if (cd-own? self)
+      (let* ((n (cd-size self)) (it (cd-call self "listIterator" (->num n))))
+        (let loop ((i (fx- n 1)))
+          (cond ((not (cd-truthy? (cd-call it "hasPrevious"))) -1)
+                ((objects-equals? x (cd-call it "previous")) i)
+                (else (loop (fx- i 1))))))
+      (let loop ((xs (cd-elems self)) (i 0) (hit -1))
+        (if (null? xs) hit (loop (cdr xs) (fx+ i 1) (if (objects-equals? x (car xs)) i hit))))))
 (define (cd-get self i) (cd-call self "get" (->num i)))
 (define (cd-first self)
   (when (fx=? 0 (cd-size self)) (throw-jvm 'NoSuchElementException jolt-nil))
