@@ -683,8 +683,12 @@
     (if (and tz (string=? (tz-id tz) id))
         tz
         (let ((tz (timezone-of id)))
-          (set! default-timezone-memo tz)
+          (set! default-timezone-memo (jolt-published tz))
           tz))))
+;; Its offset in seconds at the epoch second SEC, which java.time's local `now`s add
+;; to the clock (stdlib jolt/time/impl.clj).
+(def-var! "jolt.host" "default-zone-offset"
+  (lambda (sec) (tz-period-offset (jhost-state (default-timezone)) sec)))
 ;; :zone-names -- the names of time zones in a locale, which core does not carry:
 ;; it knows the abbreviations tzdata has. A provider's :name is a function of a
 ;; zone id, an instant in epoch seconds and whether the full name is wanted,
