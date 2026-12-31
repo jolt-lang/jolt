@@ -8625,6 +8625,35 @@
   {:suite "io / stream classes" :label "instance? answers from the stream's class" :expected "[false true true false true false false true]" :actual "(let [b (java.io.ByteArrayInputStream. (byte-array 1)) r (java.io.InputStreamReader. b)] [(instance? java.io.FileInputStream b) (instance? java.io.InputStream b) (instance? java.io.FilterInputStream (java.io.BufferedInputStream. b)) (instance? java.io.FilterInputStream b) (instance? java.io.Reader r) (instance? java.io.BufferedReader r) (instance? java.io.FileOutputStream (java.io.ByteArrayOutputStream.)) (instance? java.io.FilterOutputStream (java.io.BufferedOutputStream. (java.io.ByteArrayOutputStream.)))])" :portability :jvm}
   {:suite "io / stream classes" :label "a constructed StringReader is not a BufferedReader; io/reader's answer is" :expected "[false java.io.StringReader true java.io.BufferedReader]" :actual "(let [s (java.io.StringReader. \"x\") r (clojure.java.io/reader (.getBytes \"x\"))] [(instance? java.io.BufferedReader s) (class s) (instance? java.io.BufferedReader r) (class r)])" :portability :jvm}
   {:suite "io / stream classes" :label "BufferedOutputStream holds bytes until a flush and closes what it wraps" :expected "[0 2 \"hiA\"]" :actual "(let [b (java.io.ByteArrayOutputStream.) o (java.io.BufferedOutputStream. b)] (.write o (.getBytes \"hi\")) (let [before (.size b)] (.flush o) (let [after (.size b)] (.write o 65) (.close o) [before after (str b)])))" :portability :jvm}
+  {:suite "io / stream classes" :label "closing a buffered stream closes the stream it wraps through that stream's own close, once: a pipe's writer is told, a program's close runs, a file's channel closes"
+   :expected "[[\"Pipe closed\" 1 false \"Stream closed\"] [\"Pipe closed\" 1 false \"Stream closed\"]]"
+   :actual "(do (require '[clojure.java.io :as io])
+    (let [told (fn [f] (try (f) (catch java.io.IOException e (.getMessage e))))
+          closed-by
+          (fn [wrap]
+            [(let [o (java.io.PipedOutputStream.) i (java.io.PipedInputStream. o)]
+               (.close (wrap i))
+               (told #(.write o 1)))
+             (let [n (atom 0)
+                   in (proxy [java.io.InputStream] []
+                        (read ([] -1) ([b] -1) ([b off len] -1))
+                        (close [] (swap! n inc)))
+                   w (wrap (java.io.DataInputStream. in))]
+               (.close w)
+               (.close w)
+               @n)
+             (let [f (java.io.File/createTempFile \"io-close\" \".bin\")
+                   i (java.io.FileInputStream. f)
+                   ch (.getChannel i)]
+               (.close (wrap i))
+               (.delete f)
+               (.isOpen ch))
+             (let [w (wrap (java.io.DataInputStream. (java.io.ByteArrayInputStream. (byte-array 3))))]
+               (.close w)
+               (.mark w 10)
+               (told #(.read w)))])]
+      [(closed-by #(java.io.BufferedInputStream. %)) (closed-by io/input-stream)]))"
+   :portability :jvm}
   {:suite "io / stream classes" :label "io/reader wraps a Reader that is not a BufferedReader in one" :expected "[java.io.BufferedReader java.io.BufferedReader false [\"x\" \"y\"] true]" :actual "(let [p (java.io.PushbackReader. (java.io.StringReader. \"x\\ny\")) r (clojure.java.io/reader p) b (clojure.java.io/reader (.getBytes \"z\"))] [(class (clojure.java.io/reader (java.io.StringReader. \"x\"))) (class r) (identical? p r) (line-seq r) (identical? b (clojure.java.io/reader b))])" :portability :jvm}
   {:suite "io / stream classes" :label "a PushbackReader is a FilterReader" :expected "[java.io.FilterReader true]" :actual "[(.getSuperclass java.io.PushbackReader) (instance? java.io.FilterReader (java.io.PushbackReader. (java.io.StringReader. \"x\")))]" :portability :jvm}
   {:suite "io / stream classes" :label "a process's streams are its pipe classes" :expected "[\"java.lang.ProcessImpl$ProcessPipeOutputStream\" \"java.lang.ProcessImpl$ProcessPipeInputStream\" \"java.lang.ProcessImpl$ProcessPipeInputStream\" java.io.BufferedInputStream]" :actual "(let [p (.start (ProcessBuilder. [\"true\"]))] (.waitFor p) [(.getName (class (.getOutputStream p))) (.getName (class (.getInputStream p))) (.getName (class (.getErrorStream p))) (.getSuperclass (class (.getInputStream p)))])" :portability :jvm}
@@ -8698,6 +8727,19 @@
   {:suite "interop / proxy over an abstract stream class" :label "an abstract method the body omits is the proxy stub on every root" :expected "[\"write\" \"close\" \"flush\"]" :actual "[(try (.write (proxy [java.io.OutputStream] []) 1) (catch UnsupportedOperationException e (.getMessage e))) (try (.close (proxy [java.io.Reader] [] (read [b o l] -1))) (catch UnsupportedOperationException e (.getMessage e))) (try (.flush (proxy [java.io.Writer] [] (write [b o l] nil))) (catch UnsupportedOperationException e (.getMessage e)))]" :portability :jvm}
   {:suite "io / ByteArrayOutputStream" :label "str of a ByteArrayOutputStream is its bytes as text, as toString is" :expected "[\"transit\" \"transit\" \"transit\"]" :actual "(let [o (java.io.ByteArrayOutputStream.)] (.write o (.getBytes \"transit\" \"UTF-8\")) [(str o) (.toString o) (.toString o \"UTF-8\")])" :portability :jvm}
   {:suite "io / OutputStream after close" :label "flush and a second close are no-ops, a write is an IOException" :expected "[nil nil :ioe]" :actual "(let [f (java.io.File/createTempFile \"closed\" \".bin\")] (try (let [o (java.io.FileOutputStream. f)] (.close o) [(.flush o) (.close o) (try (.write o 65) :no-error (catch java.io.IOException e :ioe))]) (finally (.delete f))))" :portability :jvm}
+  {:suite "io / OutputStream after close" :label "writing no bytes to a closed ZipOutputStream or null OutputStream still says it is closed"
+   :expected "[\"Stream closed\" \"Stream closed\" nil]"
+   :actual "(let [none (fn [w] (try (.write w (byte-array 0)) (catch java.io.IOException e (.getMessage e))))
+      z (java.util.zip.ZipOutputStream. (java.io.ByteArrayOutputStream.))
+      n (java.io.OutputStream/nullOutputStream)
+      f (java.io.File/createTempFile \"io-none\" \".bin\")
+      o (java.io.FileOutputStream. f)]
+  (.close z)
+  (.close n)
+  (.close o)
+  (.delete f)
+  [(none z) (none n) (none o)])"
+   :portability :jvm}
   {:suite "arrays / signed byte elements" :label "Random/nextBytes matches the JVM LCG, four bytes per nextInt" :expected "[53 -99 65 -70 -9 -118 -2 13]" :actual "(let [a (byte-array 8)] (.nextBytes (java.util.Random. 42) a) (vec a))" :portability :jvm}
   {:suite "arrays / signed byte elements" :label "nextBytes consumes one nextInt per four bytes" :expected "true" :actual "(let [a (byte-array 4) r (java.util.Random. 7) _ (.nextBytes r a)] (= (.nextInt r) (.nextInt (doto (java.util.Random. 7) (.nextInt)))))" :portability :jvm}
 
@@ -10134,6 +10176,12 @@
   {:suite "io / SequenceInputStream" :label "two streams read in turn, and a read after close is the end" :expected "[\"java.io.SequenceInputStream\" true \"abcd\" -1]" :actual "(let [s (java.io.SequenceInputStream. (java.io.ByteArrayInputStream. (.getBytes \"ab\")) (java.io.ByteArrayInputStream. (.getBytes \"cd\")))] [(.getName (class s)) (instance? java.io.SequenceInputStream s) (slurp s) (.read s)])" :portability :common}
   {:suite "io / SequenceInputStream" :label "an Enumeration of streams skips an empty one" :expected "[120 \"yz\"]" :actual "(let [s (java.io.SequenceInputStream. (java.util.Collections/enumeration (map #(java.io.ByteArrayInputStream. (.getBytes %)) [\"x\" \"\" \"yz\"])))] [(.read s) (slurp s)])" :portability :common}
   {:suite "io / SequenceInputStream" :label "close closes every stream not yet read" :expected "[65 [:a :b] -1]" :actual "(let [closed (atom []) mk (fn [k] (proxy [java.io.InputStream] [] (read ([] 65) ([b off len] (aset b off (byte 65)) 1)) (close [] (swap! closed conj k)))) s (java.io.SequenceInputStream. (mk :a) (mk :b))] [(.read s) (do (.close s) @closed) (.read s)])" :portability :common}
+  {:suite "io / SequenceInputStream" :label "reading a SequenceInputStream into nil is a NullPointerException at its end too"
+   :expected "[-1 :npe]"
+   :actual "(let [s (java.io.SequenceInputStream. (java.io.ByteArrayInputStream. (byte-array 0))
+                                      (java.io.ByteArrayInputStream. (byte-array 0)))]
+  [(.read s) (try (.read s nil) (catch NullPointerException _ :npe))])"
+   :portability :jvm}
   {:suite "io / RandomAccessFile" :label "a write then seek and read round-trips, and length and the pointer track it" :expected "[[10 10] 4 [4 [5 6 7 8]] [2 [0 0 9 10 0 0]] 10]" :actual "(let [f (java.io.File/createTempFile \"jraf\" \".bin\")] (try (with-open [r (java.io.RandomAccessFile. f \"rw\")] (.write r (byte-array [1 2 3 4 5 6 7 8 9 10])) (let [a [(.getFilePointer r) (.length r)] _ (.seek r 3) b (.read r) c (let [buf (byte-array 4) n (.read r buf)] [n (vec buf)]) d (let [buf (byte-array 6) n (.read r buf 2 3)] [n (vec buf)]) e (.getFilePointer r)] [a b c d e])) (finally (.delete f))))" :portability :jvm}
   {:suite "io / RandomAccessFile" :label "reads at and past the end answer -1, and a zero-length read answers 0" :expected "[-1 -1 0 50 -1]" :actual "(let [f (java.io.File/createTempFile \"jraf\" \".bin\")] (try (spit f \"ab\") (with-open [r (java.io.RandomAccessFile. f \"r\")] (.seek r 2) [(.read r) (.read r (byte-array 3)) (.read r (byte-array 3) 0 0) (do (.seek r 50) (.getFilePointer r)) (.read r)]) (finally (.delete f))))" :portability :jvm}
   {:suite "io / RandomAccessFile" :label "readFully fills the array, and a short file is EOFException with no message" :expected "[[0 1 2 3 0] [:eof nil 10]]" :actual "(let [f (java.io.File/createTempFile \"jraf\" \".bin\")] (try (with-open [o (java.io.FileOutputStream. f)] (.write o (byte-array [1 2 3 4 5 6 7 8 9 10]))) (with-open [r (java.io.RandomAccessFile. f \"r\")] (let [a (byte-array 5)] (.readFully r a 1 3) [(vec a) (try (.readFully r (byte-array 20)) :none (catch java.io.EOFException e [:eof (.getMessage e) (.getFilePointer r)]))])) (finally (.delete f))))" :portability :jvm}
@@ -11232,6 +11280,32 @@
   {:suite "interop / dot forms" :label "a Class is no Comparator, Runnable, Callable or IFn" :expected "[:IllegalArgumentException :IllegalArgumentException :IllegalArgumentException :IllegalArgumentException :IllegalArgumentException]" :actual "(let [id identity e (fn [f] (try (f) (catch Throwable t (keyword (.getSimpleName (class t))))))] [(e #(.compare (id String) 1 2)) (e #(.reversed (id String))) (e #(.run (id String))) (e #(.call (id String))) (e #(.applyTo (id String) nil))])" :portability :jvm}
   {:suite "namespaces" :label "find-ns, create-ns, in-ns and remove-ns take a symbol, not a namespace" :expected "[:ClassCastException :ClassCastException :ClassCastException :ClassCastException :NullPointerException true]" :actual "(let [n (create-ns 'corpus.ns.strict) id identity e (fn [f] (try (f) (catch Throwable t (keyword (.getSimpleName (class t))))))] [(e #(find-ns (id n))) (e #(create-ns (id n))) (e #(in-ns (id n))) (e #(remove-ns (id n))) (e #(remove-ns (id nil))) (= n (remove-ns 'corpus.ns.strict))])" :portability :jvm}
   {:suite "io / Reader read contract" :label "PushbackReader.skip takes what is pushed back first, then skips the reader under it" :expected "[[3 108 2 0 -1] [:IllegalArgumentException \"skip value is negative\"] [:IOException \"Stream closed\"] [3 2 1 10] [:IllegalArgumentException \"skip value is negative\"]]" :actual "(let [pb (fn [s] (java.io.PushbackReader. (java.io.StringReader. s) 4)) e (fn [f] (try (f) (catch Throwable t [(keyword (.getSimpleName (class t))) (ex-message t)])))] [(let [r (pb \"hello\")] (.unread r (int \\x)) [(.skip r 3) (.read r) (.skip r 9) (.skip r 1) (.read r)]) (e #(.skip (pb \"a\") -1)) (e #(.skip (doto (pb \"a\") .close) 0)) (let [r (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"a\\nb\\nc\"))] [(.skip r 3) (.getLineNumber r) (.getColumnNumber r) (.read r)]) (e #(.skip (java.io.InputStreamReader. (java.io.ByteArrayInputStream. (byte-array 3))) -1))])" :portability :jvm}
+  {:suite "io / Reader read contract" :label "every method of a closed file reader is an IOException, Stream closed: a line-seq read after its with-open, readLine, mark and reset included"
+   :expected "[\"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\"]"
+   :actual "(do (require '[clojure.java.io :as io])
+    (let [f (java.io.File/createTempFile \"io-closed\" \".txt\")
+          told (fn [g] (try (g) (catch java.io.IOException e (.getMessage e))))
+          closed (fn []
+                   (let [r (io/reader f)]
+                     (.readLine r)
+                     (.mark r 10)
+                     (.read r)
+                     (.reset r)
+                     (.close r)
+                     r))]
+      (spit f \"a\\nb\\nc\\n\")
+      (let [answers [(told #(doall (with-open [r (io/reader f)] (line-seq r))))
+                     (told #(.readLine (closed)))
+                     (told #(.read (closed)))
+                     (told #(.read (closed) (char-array 3)))
+                     (told #(.read (closed) (char-array 3) 0 0))
+                     (told #(.skip (closed) 1))
+                     (told #(.ready (closed)))
+                     (told #(.mark (closed) 5))
+                     (told #(.reset (closed)))]]
+        (.delete f)
+        answers)))"
+   :portability :jvm}
   {:suite "java.util / concurrent collections" :label "a skip-list map or set refuses what is no map or collection" :expected "[:IllegalArgumentException :IllegalArgumentException :NullPointerException {1 2} :IllegalArgumentException :IllegalArgumentException :NullPointerException [1 2] :IllegalArgumentException :IllegalArgumentException [1 2]]" :actual "(let [id identity m (fn [x] (java.util.concurrent.ConcurrentSkipListMap. x)) s (fn [x] (java.util.concurrent.ConcurrentSkipListSet. x)) e (fn [f] (try (f) (catch Throwable t (keyword (.getSimpleName (class t))))))] [(e #(m [1])) (e #(m \"ab\")) (e #(m nil)) (e #(into {} (m {1 2}))) (e #(s {})) (e #(s \"ab\")) (e #(s nil)) (e #(vec (s [2 1]))) (e #(java.util.TreeSet. (id 5))) (e #(java.util.TreeSet. (id :k))) (e #(vec (java.util.TreeSet. (id [2 1]))))])" :portability :jvm}
   {:suite "java.util.stream" :label "sorted refuses a nil comparator" :expected "[:NullPointerException [1 2]]" :actual "(let [e (fn [f] (try (f) (catch Throwable t (keyword (.getSimpleName (class t))))))] [(e (fn [] (.sorted (.stream [2 1]) nil))) (vec (.toArray (.sorted (.stream [2 1]))))])" :portability :jvm}
   {:suite "io / byte input streams" :label "closing a DataInputStream closes the stream under it and reads as that does" :expected "[104 104 [\"Stream closed\" \"Stream closed\"]]" :actual "(let [e (fn [f] (try (f) (catch java.io.IOException t (ex-message t)))) bs (fn [] (java.io.ByteArrayInputStream. (byte-array [104 105]))) x (bs) d (java.io.DataInputStream. x)] (.close d) [(e #(.read d)) (let [y (bs)] (.close (java.io.DataInputStream. y)) (e #(.read y))) (let [b (java.io.BufferedInputStream. (bs)) d (java.io.DataInputStream. b)] (.close d) [(e #(.read d)) (e #(.read b))])])" :portability :jvm}
