@@ -125,12 +125,14 @@
 (defn kill!
   "Make fib die of throwable as an Erlang process dies of kill: delivered as
   interrupt! is, but no try/catch of fib's can catch it. At its safe point fib
-  escapes -- its finally blocks run, its catch clauses do not -- to its
-  outermost unmasked region, where the throwable is raised in the masked code
-  around it (the cleanup of the masked/unmasked shape), or, outside any, to its
-  entry, and fib dies with it. A masked region defers it as it defers an
-  interrupt. A later interrupt! does not replace a pending kill. Returns true,
-  or false when fib had already finished."
+  leaves what it is in -- its finally blocks run, its catch clauses do not --
+  up to its outermost unmasked region, where the throwable is raised in the
+  masked code around it (the cleanup of the masked/unmasked shape), or, outside
+  any, up to its entry, and fib dies with it. A task it was running for an
+  executor, a FutureTask or a CompletableFuture fails with throwable, and what
+  it was waiting in no longer counts it. A masked region defers it as it defers
+  an interrupt. A later interrupt! does not replace a pending kill. Returns
+  true, or false when fib had already finished."
   [fib throwable]
   (jolt.host/fiber-kill! fib throwable))
 

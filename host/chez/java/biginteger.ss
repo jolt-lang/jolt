@@ -190,8 +190,10 @@
   (syntax-rules ()
     ((_ (n args) (name (arity ...) expr) ...)
      (begin
-       (register-number-method! name '(arity ...)
-         (lambda (n args) (if (num-exact-integer? n) expr (dispatch-miss n name args))))
+       (begin
+         (hashtable-set! number-method-arities name (number-arity-mask '(arity ...)))
+         (hashtable-set! number-method-tbl name
+           (lambda (n args) (if (num-exact-integer? n) expr (dispatch-miss n name args)))))
        ...))))
 (define-integer-methods (n args)
   ("negate" (0) (- n))

@@ -749,7 +749,7 @@
       (sleep (ms->duration ms))))
 
 (define (jolt-cv-wait mu cv deadline decide)
-  (jolt-cv-wait/ibox mu cv deadline decide #f #f))
+  (jolt-cv-wait/ibox mu cv deadline decide #f #f #f))
 
 ;; The wait itself. ibox is the caller's interrupt box, or #f for a wait that is
 ;; NOT interruptible — which is the default and what jolt-cv-wait above passes,
@@ -764,7 +764,9 @@
 ;; promise or a settled future runs decide once and returns. That cost a settled
 ;; deref 1.15x against a 1.1x ceiling (release binary, A/B/A). Threaded through,
 ;; the fast path is an `(if ibox ...)` that falls through (jolt-a0f1).
-(define (jolt-cv-wait/ibox mu cv deadline decide ibox who)
+;;
+;; SETTLES? is jolt-cv-await-settled's: decide is asked ahead of the flag.
+(define (jolt-cv-wait/ibox mu cv deadline decide ibox who settles?)
   ;; The deadline wake is registered only for a fiber; a thread waits on cv with
   ;; the deadline itself. It is cancelled as the wait ends, however it ends, so a
   ;; timed deref answered in a millisecond does not leave its wake — and, through
@@ -791,12 +793,12 @@
                            (v (raise-continuable e)))
                       (when pending? (set! timer (arm)))
                       v))
-                  (lambda () (jolt-cv-wait/park mu cv deadline decide ibox who)))))
+                  (lambda () (jolt-cv-wait/park mu cv deadline decide ibox who settles?)))))
         (jolt-timer-cancel! timer)
         r)
-      (jolt-cv-wait/park mu cv deadline decide ibox who)))
+      (jolt-cv-wait/park mu cv deadline decide ibox who settles?)))
 
-(define (jolt-cv-wait/park mu cv deadline decide ibox who)
+(define (jolt-cv-wait/park mu cv deadline decide ibox who settles?)
   (jolt-fiber-may-park! who)
   ;; The (mu . cv) this wait is findable by while it is willing to be interrupted,
   ;; or #f. It lives OUT here and not inside the thunk below because jolt-lock-wait
@@ -824,11 +826,11 @@
           ;; same check covers every wake for nothing extra. The read CLEARS, which
           ;; is java.lang.Thread's own rule: "the interrupted status is cleared and
           ;; an InterruptedException is thrown."
-          (when ibox
-            (when (unbox ibox)
-              (set-box! ibox #f)
-              (when entry (jolt-interrupt-wait-remove! ibox entry) (set! entry #f))
-              (jolt-interrupted-throw! who)))
+          ;;
+          ;; A wait that SETTLES asks decide first, and the flag only when it would
+          ;; have to go on waiting (the else arm below).
+          (when (and ibox (not settles?) (unbox ibox))
+            (let ((e entry)) (set! entry #f) (jolt-cv-interrupted! ibox e who)))
           (let ((r (if entry
                        ;; REGISTERED. decide throws on its own account (a failed
                        ;; agent is the live case), so that exit has to deregister
@@ -842,12 +844,12 @@
                        ;; the report would name this wait instead.
                        (with-exception-handler
                          (lambda (e) (jolt-interrupt-wait-remove! ibox entry) (raise-continuable e))
-                         (lambda () (decide (and deadline (jolt-deadline-due? deadline)))))
+                         (lambda () (decide (jolt-cv-timed-out? deadline ibox))))
                        ;; NOT REGISTERED — nothing to clean up, so decide runs with
                        ;; nothing wrapped around it. This is the arm every
                        ;; non-interruptible wait takes, and the one a wait that
                        ;; answers on its first run takes.
-                       (decide (and deadline (jolt-deadline-due? deadline))))))
+                       (decide (jolt-cv-timed-out? deadline ibox)))))
             (cond
               ((not (eq? r jolt-cv-again))
                (when entry (jolt-interrupt-wait-remove! ibox entry) (set! entry #f))
@@ -859,15 +861,13 @@
                ;; interrupter sets the flag BEFORE it reads the registry, so either
                ;; it found us, and its wake is already on its way to a mutex we
                ;; still hold, or it did not and its flag is set for this read.
-               (when (and ibox (not entry))
-                 (let ((e (cons mu cv)))
-                   (set! entry e)
-                   (jolt-interrupt-wait-add! ibox e)
-                   (when (unbox ibox)
-                     (set-box! ibox #f)
-                     (jolt-interrupt-wait-remove! ibox e)
-                     (set! entry #f)
-                     (jolt-interrupted-throw! who))))
+               (when ibox
+                 (unless entry
+                   (let ((e (cons mu cv)))
+                     (set! entry e)
+                     (jolt-interrupt-wait-add! ibox e)))
+                 (when (unbox ibox)
+                   (let ((e entry)) (set! entry #f) (jolt-cv-interrupted! ibox e who))))
                (cond
                  ((jolt-current-fiber)
                   => (lambda (f)
@@ -1005,6 +1005,16 @@
 ;; "the interrupted status is cleared and an InterruptedException is thrown."
 (define (jolt-interrupt-take! b) (and (unbox b) (begin (set-box! b #f) #t)))
 
+;; ...out of a wait on a condition, whose registration ENTRY, or #f, ends with it.
+(define (jolt-cv-interrupted! ibox entry who)
+  (set-box! ibox #f)
+  (when entry (jolt-interrupt-wait-remove! ibox entry))
+  (jolt-interrupted-throw! who))
+;; Is a round of a wait to be told its time is up? Not with the flag set: a wait that is
+;; both is an interrupted one, as on the JVM.
+(define (jolt-cv-timed-out? deadline ibox)
+  (and deadline (not (and ibox (unbox ibox))) (jolt-deadline-due? deadline)))
+
 (define (jolt-interrupted-throw! who)
   (if (procedure? who)
       (who)
@@ -1022,7 +1032,22 @@
 ;; interrupt is another exception (a pipe's InterruptedIOException) passes a
 ;; procedure that raises it.
 (define (jolt-cv-wait-interruptibly who mu cv deadline decide)
-  (jolt-cv-wait/ibox mu cv deadline decide (current-interrupt-box) who))
+  (jolt-cv-wait/ibox mu cv deadline decide (current-interrupt-box) who #f))
+
+;; (jolt-cv-await-settled who mu cv deadline decide)
+;;
+;; The same for what, once so, stays so: a Future's result, a thread's end, a pool's.
+;; Each round asks DECIDE first, so an answer that is there is given whatever the flag
+;; says, which is left set: FutureTask.get, Thread.join and awaitTermination on the JVM.
+;; Asking first takes only mu, so it may be done where a wait may not
+;; (jolt-fiber-may-park!). With WHO #f no interrupt ends the wait (CompletableFuture.join).
+;;
+;; Not for a latch, a permit or a queue, whose waits begin with the flag there.
+(define (jolt-cv-await-settled who mu cv deadline decide)
+  (let ((r (jolt-with-mutex mu (decide #f))))
+    (if (eq? r jolt-cv-again)
+        (jolt-cv-wait/ibox mu cv deadline decide (and who (current-interrupt-box)) who #t)
+        r)))
 
 ;; --- what a blocked context is waiting for -----------------------------------
 ;; A namespace load can wait on work it started: an install namespace's top level
