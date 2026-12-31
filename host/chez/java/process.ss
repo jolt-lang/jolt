@@ -2280,9 +2280,9 @@
 ;; Returns (values child-stdin-port child-stdout-port child-stderr-port pid handle),
 ;; each port #f where the stream was inherited rather than piped — the same shape
 ;; proc-spawn-fd-level answers with, plus the handle the reaping needs.
-(define (proc-win-spawn st)
+;; ENV-PAIRS are the builder's own environment's, or #f for this process's.
+(define (proc-win-spawn st env-pairs)
   (let* ((cmdline (proc-win-command-line (proc-pb-cmd st)))
-         (env-map (proc-pb-env st))
          (dir     (proc-effective-dir (proc-pb-dir st)))
          (rin     (proc-pb-redir-in st))
          (rout    (proc-pb-redir-out st))
@@ -2395,8 +2395,8 @@
            (pi (keep-free! (sa-foreign-alloc proc-win-pi-size)))
            (wcmd (keep-free! (win32-wstr cmdline)))
            (wdir (and dir (keep-free! (win32-wstr dir))))
-           (wenv (and env-map
-                      (keep-free! (win32-wstr (proc-win-env-entries (proc-env-map-pairs env-map) (getenv "SystemRoot"))))))
+           (wenv (and env-pairs
+                      (keep-free! (win32-wstr (proc-win-env-entries env-pairs (getenv "SystemRoot"))))))
            ;; CREATE_NO_WINDOW would hide a console the child was meant to share,
            ;; so it is dropped exactly when a standard handle is being inherited
            ;; and this process has a console — ProcessImpl_md.c's own test.
@@ -2538,6 +2538,7 @@
       "ProcessBuilder: no Windows spawn path — kernel32 CreateProcessW/CreatePipe unavailable"))
   (proc-fd-collect-released!)
   (jolt-held
+    (define env-pairs (let ((em (proc-pb-env self))) (and em (proc-env-map-pairs em))))
     (call-with-values
       ;; Serialised for the same reason the posix_spawn path is, and a
       ;; sharper one: CreateProcess with bInheritHandles inherits EVERY
@@ -2545,7 +2546,7 @@
       ;; each hand the other's pipe ends to their child — and a read whose
       ;; write end is still open in some unrelated child never sees EOF
       ;; (KB 315939, the race the JDK holds a lock for).
-      (lambda () (jolt-with-mutex proc-spawn-fd-mutex (proc-win-spawn self)))
+      (lambda () (jolt-with-mutex proc-spawn-fd-mutex (proc-win-spawn self env-pairs)))
       (lambda (in out err pid handle)
         ;; No inherit latches: INHERIT here is real handle inheritance, so
         ;; there is no pump whose output waitFor has to join.
