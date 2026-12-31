@@ -658,6 +658,19 @@
 (defn- const-jtype [v]
   (let [c (const-jvm-class v)]
     (cond (= :null c) "null" (string? c) c :else (const-jclass v))))
+(defn- let-jtype [ctx node env]
+  (or (:let-jtype node)
+      (jvm-type ctx (:body node)
+                (reduce (fn [e [nm init]]
+                          (add-jlocal (update e :jclasses dissoc nm) nm
+                                      {:init init :env e :memo (volatile! nil)}))
+                        env (:bindings node)))))
+(defn- coerce-jtype [ctx node env]
+  (if-let [c (:cast-fn node)] (get cast-jtypes c :unknown) (jvm-type ctx (:expr node) env)))
+(defn- invoke-node-jtype [ctx node env]
+  (if (jvm-boolean-prim? node env)
+    "boolean"
+    (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
 (defn jvm-type [ctx node env]
   (cond
     (:jtag-class node) (:jtag-class node)
@@ -671,17 +684,10 @@
       :const (const-jtype (:val node))
       :if (if-jtype (jvm-type ctx (:then node) env) (jvm-type ctx (:else node) env))
       :do (jvm-type ctx (:ret node) env)
-      :let (or (:let-jtype node)
-               (jvm-type ctx (:body node)
-                         (reduce (fn [e [nm init]]
-                                   (add-jlocal (update e :jclasses dissoc nm) nm
-                                               {:init init :env e :memo (volatile! nil)}))
-                                 env (:bindings node))))
-      :coerce (if-let [c (:cast-fn node)] (get cast-jtypes c :unknown) (jvm-type ctx (:expr node) env))
+      :let (let-jtype ctx node env)
+      :coerce (coerce-jtype ctx node env)
       ;; an inline to a primitive boolean ahead of its var's ^Boolean tag
-      :invoke (memo :jt node #(if (jvm-boolean-prim? node env)
-                                "boolean"
-                                (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
+      :invoke (memo :jt node #(invoke-node-jtype ctx node env))
       :host-call (memo :jt node #(host-call-jtype ctx node env))
       :recur :recur
       ;; a loop or try as an argument compiles as a call to a fn: an Object

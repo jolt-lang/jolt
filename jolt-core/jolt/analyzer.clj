@@ -1092,10 +1092,10 @@
         cls (host-call-target-class ctx raw target env)
         args (mapv #(analyze ctx % env) (drop 2 items))
         casts (host-call-arg-casts ctx cls (subs hname 1) args env)
-        entry (when casts (host-call-entry ctx cls (subs hname 1) args env))]
-    (let [hname (str "." (field-read-member cls (subs hname 1) args))
-          node (host-call-node hname raw target cls args casts entry)]
-      (if cls (stamp-prim-ret ctx node env) node))))
+        entry (when casts (host-call-entry ctx cls (subs hname 1) args env))
+        hname (str "." (field-read-member cls (subs hname 1) args))
+        node (host-call-node hname raw target cls args casts entry)]
+    (if cls (stamp-prim-ret ctx node env) node)))
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
 ;; token and the analyzed args. The Chez back end lowers it to a runtime
