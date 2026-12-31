@@ -1948,6 +1948,7 @@
 (jch-register-supers! "java.text.NumberFormat" '("java.text.Format"))
 (jch-register-supers! "java.text.DecimalFormat" '("java.text.NumberFormat"))
 (jch-register-supers! "java.text.Normalizer" '())
+(jch-register-supers! "java.text.ParsePosition" '())
 ;; The JDK enums the shims model. Each is declared through java/enums.ss, which
 ;; gives it the enum surface; the rows are here because the class graph is read
 ;; at boot before the shims load (the auto-import table, class tokens).
@@ -2087,6 +2088,7 @@
     ("clock" . "java.time.Clock")
     ("dt-formatter" . "java.time.format.DateTimeFormatter")
     ("sdf" . "java.text.SimpleDateFormat")
+    ("parse-position" . "java.text.ParsePosition")
     ("calendar" . "java.util.GregorianCalendar")
     ("locale" . "java.util.Locale")
     ("timezone" . "java.util.TimeZone")

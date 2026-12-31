@@ -193,6 +193,7 @@
    "java.time.temporal.ChronoUnit" (constantly java.time.temporal.ChronoUnit/DAYS)
    "java.time.temporal.ValueRange" #(java.time.temporal.ValueRange/of 1 5)
    "java.util.Date" #(java.util.Date. 0)
+   "java.util.GregorianCalendar" #(java.util.GregorianCalendar. 2020 0 2)
    "java.util.Random" #(java.util.Random. 1)
    "java.util.UUID" #(java.util.UUID/randomUUID)
    "java.util.concurrent.atomic.AtomicBoolean" #(java.util.concurrent.atomic.AtomicBoolean. true)
@@ -297,6 +298,12 @@
    "java.util.Date"
    [["clone" 0] ["setDate" 1] ["setHours" 1] ["setMinutes" 1] ["setMonth" 1]
     ["setSeconds" 1] ["setTime" 1] ["setYear" 1] ["toGMTString" 0] ["toLocaleString" 0]]
+   ;; the names are locale data, and the settings a calendar would have to keep
+   "java.util.GregorianCalendar"
+   [["getDisplayName" 3] ["getDisplayNames" 3] ["getGreatestMinimum" 1]
+    ["getGregorianChange" 0] ["getLeastMaximum" 1] ["isSet" 1] ["setFirstDayOfWeek" 1]
+    ["setGregorianChange" 1] ["setLenient" 1] ["setMinimalDaysInFirstWeek" 1]
+    ["toZonedDateTime" 0]]
    "java.util.Random"
    [["doubles" 0 1 2 3] ["ints" 0 1 2 3] ["isDeprecated" 0] ["longs" 0 1 2 3]
     ["nextDouble" 1 2] ["nextExponential" 0] ["nextFloat" 1 2] ["nextGaussian" 2]

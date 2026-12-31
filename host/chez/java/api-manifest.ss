@@ -452,7 +452,7 @@
     "java.time.DayOfWeek" "java.time.Duration" "java.time.Month" "java.time.Period"
     "java.time.temporal.ChronoField" "java.time.temporal.ChronoUnit"
     "java.time.temporal.ValueRange"
-    "java.util.Date" "java.util.Random" "java.util.UUID"
+    "java.util.Date" "java.util.GregorianCalendar" "java.util.Random" "java.util.UUID"
     "java.util.concurrent.atomic.AtomicBoolean"
     "java.util.concurrent.atomic.AtomicInteger" "java.util.concurrent.atomic.AtomicLong"
     "java.util.concurrent.atomic.AtomicReference" "java.util.regex.Matcher"
