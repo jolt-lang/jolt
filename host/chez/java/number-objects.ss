@@ -77,7 +77,8 @@
 (register-num-arm! 'long-cast-slow
   (lambda (prev)
     (lambda (x)
-      (cond ((atomic-number? x) (atomic-number-value x))
+      (cond ((jbigdec? x) (prev x))     ; the usual one here: spare it the two questions
+            ((atomic-number? x) (atomic-number-value x))
             ((number-proxy-big-integer? x) (jolt-long-cast (reify-delegate x)))
             (else (prev x))))))
 (register-num-arm! 'cast-truncate-slow
