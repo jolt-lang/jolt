@@ -11091,6 +11091,239 @@
   {:suite "interop / constructors refuse" :label "every collection class takes a Collection, a Map or a capacity and nothing else" :expected "[[\"IllegalArgumentException\" \"No matching ctor found for class java.util.HashSet\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.LinkedHashSet\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.HashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.LinkedHashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.ArrayDeque\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.TreeSet\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.Vector\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.PriorityQueue\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.concurrent.ConcurrentHashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.concurrent.CopyOnWriteArrayList\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.WeakHashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.IdentityHashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.Hashtable\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.ArrayList\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.HashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.ArrayDeque\"] [\"IllegalArgumentException\" \"Illegal Initial Capacity: -1\"] [\"IllegalArgumentException\" \"expectedMaxSize is negative: -1\"] [\"IllegalArgumentException\" nil] [\"IllegalArgumentException\" \"Illegal load factor: 0.0\"] [\"IllegalArgumentException\" \"Illegal load factor: -1.0\"] [\"IllegalArgumentException\" \"Illegal initial capacity: -5\"] \"[1]\" \"{1=2}\" \"[1]\" \"[2]\" \"[1]\" \"{}\" \"[]\"]" :actual "(let [i identity t (fn [f] (try (f) (catch Throwable e [(.getSimpleName (class e)) (.getMessage e)]))) m (i {1 2}) v (i [1])] (mapv t [#(java.util.HashSet. m) #(java.util.LinkedHashSet. m) #(java.util.HashMap. v) #(java.util.LinkedHashMap. v) #(java.util.ArrayDeque. m) #(java.util.TreeSet. m) #(java.util.Vector. m) #(java.util.PriorityQueue. m) #(java.util.concurrent.ConcurrentHashMap. v) #(java.util.concurrent.CopyOnWriteArrayList. m) #(java.util.WeakHashMap. v) #(java.util.IdentityHashMap. v) #(java.util.Hashtable. v) #(java.util.ArrayList. (i 1.5)) #(java.util.HashMap. (i 1.5)) #(java.util.ArrayDeque. (i 1.5)) #(java.util.WeakHashMap. -1) #(java.util.IdentityHashMap. -1) #(java.util.concurrent.ConcurrentHashMap. -1) #(java.util.HashMap. 5 0.0) #(java.util.HashSet. 5 -1.0) #(java.util.LinkedHashMap. -5 0.5) #(str (java.util.HashSet. v)) #(str (java.util.LinkedHashMap. m)) #(str (java.util.ArrayList. (.keySet (java.util.HashMap. m)))) #(str (java.util.ArrayList. (.values (java.util.TreeMap. m)))) #(str (java.util.ArrayList. (java.util.ArrayDeque. v))) #(str (java.util.HashMap. 5 0.5)) #(str (java.util.ArrayList. ()))]))"}
   {:suite "interop / ExecutorService" :label "an interrupt a ThreadFactory makes before the start reaches the task" :expected "[false true]" :actual "(let [go (fn [mk] (with-open [ex (java.util.concurrent.Executors/newThreadPerTaskExecutor (reify java.util.concurrent.ThreadFactory (newThread [_ r] (mk r))))] (deref (.submit ex ^Callable (fn [] (Thread/interrupted))) 10000 :timeout)))] [(go (fn [r] (Thread. ^Runnable r))) (go (fn [r] (doto (Thread. ^Runnable r) (.interrupt))))])"}
   {:suite "interop / ByteArrayOutputStream" :label "writers racing a reader lose nothing and tear nothing" :expected "[6000 :ok true 1]" :actual "(let [b (java.io.ByteArrayOutputStream.) stop (volatile! false) reader (future (loop [] (let [s (.size b) l (alength (.toByteArray b))] (if (and (<= s l) (zero? (rem l 3))) (if @stop :ok (recur)) [s l])))) fs (doall (for [k (range 1 5)] (future (let [a (byte-array 5 (byte k))] (dotimes [_ 500] (.write b a 1 3))))))] (run! deref fs) (vreset! stop true) [(.size b) @reader (every? (fn [t] (apply = t)) (partition 3 (.toByteArray b))) (.size (doto b (.reset) (.write 1)))])"}
+  {:suite "io / a stream several threads use" :label "a writer takes each piece whole from every thread, whatever it writes to"
+   :expected "{:file-writer true, :io-writer true, :charset true, :buffered true, :program true, :print-writer true, :string true}"
+   :actual "(do (require '[clojure.java.io :as io])
+    (import '(java.io BufferedWriter File FileWriter OutputStreamWriter PrintWriter StringWriter))
+    (let [f (File/createTempFile \"io-shared\" \".txt\")
+          piece (fn [t k] (str \"<\" t \":\" k \">\\n\"))
+          want (frequencies (for [t (range 4) k (range 1500)] (str \"<\" t \":\" k \">\")))
+          sound? (fn [[^java.io.Writer w text]]
+                   (run! deref (doall (for [t (range 4)] (future (dotimes [k 1500] (.write w ^String (piece t k)))))))
+                   (.close w)
+                   (= want (frequencies (.split ^String (text) \"\\n\"))))
+          on-file (fn [mk] [(mk) #(slurp f)])
+          program (fn [^StringBuilder sb]
+                    (proxy [java.io.OutputStream] []
+                      (write ([b] (.append sb (char b)))
+                             ([b off len] (.append sb (String. ^bytes b (int off) (int len)))))
+                      (flush [])
+                      (close [])))
+          sb (StringBuilder.)
+          sw (StringWriter.)
+          answer {:file-writer (sound? (on-file #(FileWriter. f)))
+                  :io-writer (sound? (on-file #(io/writer f)))
+                  :charset (sound? (on-file #(io/writer f :encoding \"ISO-8859-1\")))
+                  :buffered (sound? (on-file #(BufferedWriter. (FileWriter. f))))
+                  :program (sound? [(OutputStreamWriter. (program sb)) #(str sb)])
+                  :print-writer (sound? (on-file #(PrintWriter. (FileWriter. f))))
+                  :string (sound? [(PrintWriter. sw) #(str sw)])}]
+      (.delete f)
+      answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "println on one PrintWriter or PrintStream puts the line and its end out together"
+   :expected "[true true true]"
+   :actual "(do (import '(java.io ByteArrayOutputStream File FileOutputStream FileWriter PrintStream PrintWriter))
+    (let [f (File/createTempFile \"io-shared\" \".txt\")
+          b (ByteArrayOutputStream.)
+          want (frequencies (for [t (range 4) k (range 1500)] (str \"<\" t \":\" k \">\")))
+          lines (fn [put! close! text]
+                  (run! deref (doall (for [t (range 4)] (future (dotimes [k 1500] (put! (str \"<\" t \":\" k \">\")))))))
+                  (close!)
+                  (= want (frequencies (.split ^String (text) \"\\n\"))))
+          answer [(let [w (PrintWriter. (FileWriter. f))] (lines #(.println w ^String %) #(.close w) #(slurp f)))
+                  (let [w (PrintStream. (FileOutputStream. f))] (lines #(.println w ^String %) #(.close w) #(slurp f)))
+                  (let [w (PrintStream. b)] (lines #(.println w ^String %) #(.close w) #(str b)))]]
+      (.delete f)
+      answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a byte stream takes each array whole from every thread, whatever it writes to"
+   :expected "{:file true, :buffered true, :small-buffer true, :data true, :program true, :child true}"
+   :actual "(do (require '[clojure.java.io :as io])
+    (import '(java.io BufferedOutputStream ByteArrayOutputStream DataOutputStream File FileOutputStream))
+    (let [f (File/createTempFile \"io-shared\" \".txt\")
+          want (frequencies (for [t (range 4) k (range 1500)] (str \"<\" t \":\" k \">\")))
+          sound? (fn [[^java.io.OutputStream o text]]
+                   (run! deref (doall (for [t (range 4)]
+                                        (future (dotimes [k 1500] (.write o (.getBytes (str \"<\" t \":\" k \">\\n\"))))))))
+                   (.close o)
+                   (= want (frequencies (.split ^String (text) \"\\n\"))))
+          on-file (fn [mk] [(mk) #(slurp f)])
+          b (ByteArrayOutputStream.)
+          sb (StringBuilder.)
+          program (proxy [java.io.OutputStream] []
+                    (write ([b] (.append sb (char b)))
+                           ([b off len] (.append sb (String. ^bytes b (int off) (int len)))))
+                    (flush [])
+                    (close []))
+          answer {:file (sound? (on-file #(FileOutputStream. f)))
+                  :buffered (sound? (on-file #(io/output-stream f)))
+                  :small-buffer (sound? [(BufferedOutputStream. b 64) #(str b)])
+                  :data (sound? (on-file #(DataOutputStream. (BufferedOutputStream. (FileOutputStream. f)))))
+                  :program (sound? [(BufferedOutputStream. program 64) #(str sb)])
+                  :child (let [p (.start (ProcessBuilder. ^java.util.List [\"cat\"]))
+                               text (future (slurp (.getInputStream p)))]
+                           (sound? [(.getOutputStream p) #(deref text)]))}]
+      (.delete f)
+      answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a byte stream gives each byte to one of the threads that read it"
+   :expected "{:bytes true, :file true, :buffered true, :pipe true, :pushback true, :program true, :child true}"
+   :actual "(do (import '(java.io BufferedInputStream ByteArrayInputStream File FileInputStream InputStream PipedInputStream
+                      PipedOutputStream PushbackInputStream))
+    (let [n 20000
+          bs (byte-array (map #(unchecked-byte (mod % 251)) (range n)))
+          want [n (reduce + (map #(mod % 251) (range n)))]
+          f (File/createTempFile \"io-shared\" \".bin\")
+          _ (with-open [o (java.io.FileOutputStream. f)] (.write o bs))
+          sound? (fn [^InputStream in]
+                   (= want (apply mapv +
+                                  (map deref
+                                       (doall (for [t (range 4)]
+                                                (future
+                                                  (if (even? t)
+                                                    (loop [k 0 s 0]
+                                                      (let [b (.read in)] (if (neg? b) [k s] (recur (inc k) (+ s b)))))
+                                                    (let [buf (byte-array 7)]
+                                                      (loop [k 0 s 0]
+                                                        (let [r (.read in buf)]
+                                                          (if (neg? r)
+                                                            [k s]
+                                                            (recur (+ k r)
+                                                                   (long (reduce + s (map #(bit-and 255 (aget buf %)) (range r))))))))))))))))) 
+          program (let [in (ByteArrayInputStream. bs)]
+                    (proxy [InputStream] []
+                      (read ([] (.read in)) ([b] (.read in ^bytes b)) ([b off len] (.read in ^bytes b (int off) (int len))))))
+          answer {:bytes (sound? (ByteArrayInputStream. bs))
+                  :file (sound? (FileInputStream. f))
+                  :buffered (sound? (BufferedInputStream. (FileInputStream. f)))
+                  :pipe (let [o (PipedOutputStream.) in (PipedInputStream. o)
+                              w (future (with-open [o o] (.write o bs)))
+                              r (sound? in)]
+                          @w
+                          r)
+                  :pushback (sound? (PushbackInputStream. (FileInputStream. f)))
+                  :program (sound? (BufferedInputStream. program 64))
+                  :child (sound? (.getInputStream (.start (ProcessBuilder. ^java.util.List [\"cat\" (str f)]))))}]
+      (.delete f)
+      answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a reader gives each line, and each character, to one of the threads that read it"
+   :expected "{:lines true, :io-reader true, :string true, :lined true, :chars true, :decoder true}"
+   :actual "(do (require '[clojure.java.io :as io])
+    (import '(java.io BufferedReader File FileInputStream FileReader InputStreamReader PushbackReader Reader StringReader))
+    (let [f (File/createTempFile \"io-shared\" \".txt\")
+          text (apply str (map #(str \"line\" % \"\\n\") (range 4000)))
+          want (frequencies (map #(str \"line\" %) (range 4000)))
+          _ (spit f text)
+          lines? (fn [^BufferedReader r]
+                   (= want (frequencies (mapcat deref (doall (for [_ (range 4)]
+                                                               (future (doall (take-while some? (repeatedly #(.readLine r)))))))))))
+          chars? (fn [^Reader r]
+                   (= (frequencies text)
+                      (frequencies (map char (mapcat deref (doall (for [_ (range 4)]
+                                                                    (future (doall (take-while nat-int? (repeatedly #(.read r))))))))))))
+          answer {:lines (lines? (BufferedReader. (FileReader. f)))
+                  :io-reader (lines? (io/reader f))
+                  :string (lines? (BufferedReader. (StringReader. text)))
+                  :lined (chars? (clojure.lang.LineNumberingPushbackReader. (FileReader. f)))
+                  :chars (chars? (PushbackReader. (StringReader. text)))
+                  :decoder (chars? (InputStreamReader. (FileInputStream. f)))}]
+      (.delete f)
+      answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "print, pr and println to one writer from several threads lose and repeat nothing"
+   :expected "[true true]"
+   :actual "(do (require '[clojure.java.io :as io])
+    (let [f (java.io.File/createTempFile \"io-shared\" \".txt\")
+          value (fn [t k] {:t t :k [k (str k)] :s (list 'a t)})
+          put (fn [t k] (print (str \"<\" t \":\" k \">\\n\")) (pr (value t k)) (println (value t k)))
+          alone (with-out-str (dotimes [t 4] (dotimes [k 500] (put t k))))
+          w (io/writer f)
+          _ (binding [*out* w] (run! deref (doall (for [t (range 4)] (future (dotimes [k 500] (put t k)))))))
+          _ (.close w)
+          text (slurp f)]
+      (.delete f)
+      [(= (count alone) (count text)) (= (frequencies alone) (frequencies text))]))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a value being printed to a writer may wait for threads that print to it too"
+   :expected "[\"(01234)\" true]"
+   :actual "(do (require '[clojure.java.io :as io])
+    (let [f (java.io.File/createTempFile \"io-shared\" \".txt\")
+          w (io/writer f)
+          done (future (binding [*out* w]
+                         (println (map (fn [i] @(future (print (str \"<\" i \">\"))) i) (range 5)))
+                         :done))
+          r (deref done 20000 :stuck)
+          _ (.close w)
+          text (slurp f)]
+      (.delete f)
+      [(apply str (re-seq #\"[()\\d]\" (clojure.string/replace text #\"<\\d>\" \"\"))) (= :done r)]))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "spit, slurp and io/copy keep to a stream that other threads use"
+   :expected "[true true]"
+   :actual "(do (require '[clojure.java.io :as io])
+    (import '(java.io ByteArrayInputStream File FileOutputStream BufferedOutputStream BufferedInputStream FileInputStream StringReader))
+    (let [f (File/createTempFile \"io-shared\" \".txt\")
+          want (frequencies (for [t (range 4) k (range 1000)] (str \"<\" t \":\" k \">\")))
+          o (BufferedOutputStream. (FileOutputStream. f))
+          _ (run! deref (doall (for [t (range 4)]
+                                 (future (dotimes [k 1000]
+                                           (let [bs (.getBytes (str \"<\" t \":\" k \">\\n\"))]
+                                             (if (even? t) (io/copy (ByteArrayInputStream. bs) o) (.write o bs))))))))
+          _ (.close o)
+          written (= want (frequencies (.split ^String (slurp f) \"\\n\")))
+          in (BufferedInputStream. (FileInputStream. f))
+          total (.length f)
+          read-by (doall (for [t (range 4)]
+                           (future (let [b (java.io.ByteArrayOutputStream.)]
+                                     (if (even? t)
+                                       (io/copy in b)
+                                       (loop [] (let [x (.read in)] (when-not (neg? x) (.write b x) (recur)))))
+                                     (.size b)))))
+          got (reduce + (map deref read-by))]
+      (.delete f)
+      [written (= total got)]))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "go blocks share a writer over a stream of the program's whose write waits"
+   :expected "true"
+   :actual "(do (require '[clojure.core.async :as a])
+    (import '(java.io BufferedOutputStream BufferedWriter OutputStream OutputStreamWriter))
+    (let [sb (StringBuilder.)
+          out (proxy [OutputStream] []
+                (write ([b] (.append sb (char b)))
+                       ([b off len]
+                        (let [s (String. ^bytes b (int off) (int len))]
+                          (doseq [half [(subs s 0 (quot (count s) 2)) (subs s (quot (count s) 2))]]
+                            (a/<!! (a/timeout 1))
+                            (.append sb ^String half)))))
+                (flush [])
+                (close []))
+          w (BufferedWriter. (OutputStreamWriter. (BufferedOutputStream. out 32)) 16)
+          piece (fn [t k] (str \"<\" t \":\" k \">\"))
+          done (doall (for [t (range 6)]
+                        (a/go (dotimes [k 40] (.write w (str (piece t k) \"\\n\")) (when (zero? (mod k 10)) (.flush w))) :done)))
+          _ (run! a/<!! done)
+          _ (.close w)]
+      (= (frequencies (for [t (range 6) k (range 40)] (piece t k)))
+         (frequencies (.split (str sb) \"\\n\")))))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "available answers while another thread waits in a read"
+   :expected "[0 0 [7 8]]"
+   :actual "(do (import '(java.io BufferedInputStream PipedInputStream PipedOutputStream))
+    (let [one (fn [wrap]
+                (let [o (PipedOutputStream.)
+                      in (PipedInputStream. o)
+                      in2 (wrap in)
+                      first-byte (future (.read in2))
+                      _ (Thread/sleep 100)
+                      n (deref (future (.available in)) 10000 :stuck)]
+                  [n first-byte o]))
+          [a fa oa] (one identity)
+          [b fb ob] (one #(BufferedInputStream. %))]
+      (.write oa 7) (.write ob 8) (.close oa) (.close ob)
+      [a b [(deref fa 10000 :stuck) (deref fb 10000 :stuck)]]))"
+   :portability :jvm}
   {:suite "defrecord / primitive fields" :label "a ^long field holds what a long cast makes of the value, however it is stored" :expected "[1 2 3 4 2 1 true java.lang.Long [9 10.0 1 \"NullPointerException\"] [-1 3 2 0 \"IllegalArgumentException\" \"NullPointerException\" \"ClassCastException\" \"ClassCastException\"] \"NullPointerException\"]" :actual "(do (defrecord LfR [^long a b]) (deftype LfT [^long a]) (defrecord LfW [a b c d e f g h ^long i ^double j]) (let [t (fn [f] (try (f) (catch Throwable e (.getSimpleName (class e))))) r (->LfR 1.5 2) f (fn [v] (t (fn [] (:a (->LfR v 2)))))] [(:a r) (:a (LfR. 2.5 2)) (:a (assoc r :a 7/2)) (:a (into r {:a 4.5})) (:a (update r :a + 1.5)) (.-a (LfT. 1.5)) (= r (->LfR 1 2)) (class (:a r)) (let [w (->LfW 1 2 3 4 5 6 7 8 9.5 10)] [(:i w) (:j w) (:i (assoc w :i 1.5)) (t (fn [] (->LfW 1 2 3 4 5 6 7 8 nil 10)))]) (mapv f [-1.5 3N 2.7M ##NaN 1e30 nil \"s\" \\a]) (t (fn [] (assoc r :a nil)))]))" :portability :jvm}
   {:suite "deftype / mutable fields" :label "a ^long mutable field is set to a long" :expected "[1 2]" :actual "(do (defprotocol LmP (lm-put [t v]) (lm-get [t])) (deftype LmT [^:unsynchronized-mutable ^long c] LmP (lm-put [this v] (set! c (long v)) this) (lm-get [_] c)) [(lm-get (->LmT 1.5)) (lm-get (lm-put (->LmT 1) 2.7))])" :portability :jvm}
   {:suite "deftype / mutable fields" :label "a field is read wherever its name is an expression, in a map, a set, a key or metadata" :expected "[{:a 11} #{20} {11 1} {:b [11 {:c 20}]} {:k 11}]" :actual "(do (definterface MfA (go [])) (deftype MfA1 [^:unsynchronized-mutable x ^:volatile-mutable y] MfA (go [_] (set! x 11) [{:a x} #{y} {x 1} {:b [x {:c y}]} (meta ^{:k x} [])])) (.go (MfA1. 10 20)))" :portability :jvm}

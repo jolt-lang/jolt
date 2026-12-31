@@ -165,17 +165,19 @@
 ;; needed exactly when something that MAKES such an object is kept — not when a
 ;; dispatcher merely names the tag, as the instance?/class-of tables name all of
 ;; them. Tag triggers are the strings of kept forms that make an object or reach
-;; a table by a literal tag: those naming make-jhost, the table entry points, or
+;; a table by a literal tag: those naming make-jhost (or make-jstream, the one with a
+;; lock, stream-lock.ss), the table entry points, or
 ;; a constructor helper (a define that calls make-jhost, or another helper, with
 ;; a computed tag — its callers spell the tag). alias-/derive-host-methods! read
 ;; their parent's table at boot and fail without it, so their strings count too.
-(define hdce-tag-heads '(register-host-methods! alias-host-methods! derive-host-methods!))
+(define hdce-tag-heads
+  '(register-host-methods! alias-host-methods! derive-host-methods! guard-stream-methods!))
 (define hdce-tag-syms
-  '(make-jhost host-method-ref host-method-entries host-methods-tbl host-methods-parent
-    alias-host-methods! derive-host-methods!))
+  '(make-jhost make-jstream host-method-ref host-method-behind host-method-entries host-methods-tbl
+    host-methods-parent alias-host-methods! derive-host-methods!))
 (define (hdce-tag-helpers units)
   (let ((h (make-eq-hashtable)))
-    (for-each (lambda (s) (hashtable-set! h s #t)) '(make-jhost))
+    (for-each (lambda (s) (hashtable-set! h s #t)) '(make-jhost make-jstream))
     (let loop ()
       (let ((grew #f))
         (for-each

@@ -1167,11 +1167,33 @@
   (let ((h (or (hashtable-ref host-methods-tbl tag #f)
                (let ((h (make-hashtable string-hash string=?)))
                  (hashtable-set! host-methods-tbl tag h) h))))
-    (for-each (lambda (p)
-                (hashtable-set! h (car p)
-                  (host-arity-declared host-method-arities tag (car p) (cdr p) #t)))
-              members)))
+    (let ((guard (hashtable-ref host-method-guards h #f)))
+      (for-each (lambda (p)
+                  (let ((f (host-arity-declared host-method-arities tag (car p) (cdr p) #t)))
+                    (hashtable-set! h (car p)
+                      (if guard (guarded-host-method! guard (car p) (cdr p) f) f))))
+                members))))
 
+;; A tag's guard is what its methods run under, as a stream's run under the stream's
+;; lock (stream-lock.ss): (guard name f mask) answers the procedure the table holds for
+;; the method f, which takes the numbers of arguments in mask. It is set before the
+;; tag's first method, so there is none without it, a library's included.
+(define host-method-guards (make-eq-hashtable))   ; method table -> (guard . name -> the method itself)
+(define (guard-host-methods! tag guard)
+  (when (hashtable-ref host-methods-tbl tag #f)
+    (error 'guard-host-methods! "the tag has methods already" tag))
+  (register-host-methods! tag '())
+  (hashtable-set! host-method-guards (hashtable-ref host-methods-tbl tag #f)
+    (cons guard (make-hashtable string-hash string=?))))
+(define (guarded-host-method! guard name f declared)
+  (hashtable-set! (cdr guard) name declared)
+  ((car guard) name f (procedure-arity-mask declared)))
+;; The method NAME of TAG without its guard, or #f: what a method that takes its place
+;; and may hand a call on to it calls, being under the guard itself.
+(define (host-method-behind tag name)
+  (let* ((h (hashtable-ref host-methods-tbl tag #f))
+         (guard (and h (hashtable-ref host-method-guards h #f))))
+    (and h (hashtable-ref (if guard (cdr guard) h) name #f))))
 
 ;; ---- how two tags relate ----------------------------------------------------
 ;; A tag is a REPRESENTATION: the procedures in its table read the state vector

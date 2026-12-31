@@ -37,12 +37,13 @@
 ;; a ByteArrayOutputStream, not piped.
 (define (make-zout-stream z)
   (stream-classed!
-   (make-jhost "out-stream"
-               (vector (make-custom-binary-output-port
-                        (zout-fqn z)
-                        (lambda (bv start count) ((zout-write-proc z) z bv start count) count)
-                        #f #f #f)
-                       #f #f #f z))
+   (make-jstream "out-stream"
+                 (vector (make-custom-binary-output-port
+                          (zout-fqn z)
+                          (lambda (bv start count) ((zout-write-proc z) z bv start count) count)
+                          #f #f #f)
+                         #f #f #f z)
+                 (stream-lock-over (zout-inner z)))
    (zout-fqn z)))
 
 ;; Call METHOD with no arguments on the wrapped stream X. A reify or proxy that
@@ -151,18 +152,20 @@
 ;; Each override answers for a zip stream and hands any other out-stream to the
 ;; method it replaces.
 (define (zout-prior name)
-  (hashtable-ref (hashtable-ref host-methods-tbl "out-stream" #f) name #f))
+  (host-method-behind "out-stream" name))
 (define zout-prior-write (zout-prior "write"))
 (define zout-prior-flush (zout-prior "flush"))
 (define zout-prior-close (zout-prior "close"))
 
 (define (zout-method name arities prior f)
+  (define (call self z args)
+    (if (memv (length args) arities)
+        (apply f self z args)
+        (no-method-throw name self (length args))))
   (host-arity-over prior arities
-    (lambda (self . args)
-      (let ((z (zout-of self)))
-        (cond ((not z) (apply prior self args))
-              ((memv (length args) arities) (apply f self z args))
-              (else (no-method-throw name self (length args))))))))
+    (case-lambda
+      ((self x) (let ((z (zout-of self))) (if z (call self z (list x)) (prior self x))))
+      ((self . args) (let ((z (zout-of self))) (if z (call self z args) (apply prior self args)))))))
 
 (define (zout-null-array)
   (throw-jvm 'NullPointerException "Cannot read the array length because \"b\" is null"))

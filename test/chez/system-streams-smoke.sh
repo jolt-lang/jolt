@@ -679,6 +679,31 @@ case "$emfile_out" in
 esac
 rm -rf "$rd_dir"
 
+# The process's first other thread starts inside a write of the program's own stream,
+# while the main thread is in a BufferedOutputStream over it: that write has to be over
+# before the new thread's goes in (host/chez/java/stream-lock.ss). A process of its own,
+# since a stream takes no lock before there is a second thread.
+check "the first thread starts inside a stream's write" \
+  "$(run '(let [sb (StringBuilder.)
+                o (atom nil)
+                other (atom nil)
+                out (proxy [java.io.OutputStream] []
+                      (write ([b] nil)
+                             ([b off len]
+                              (when-not @other
+                                (reset! other (future (dotimes [k 3000] (.write @o (.getBytes (str "<b" k ">\n"))))))
+                                (Thread/sleep 50))
+                              (.append sb (String. ^bytes b (int off) (int len)))))
+                      (flush [])
+                      (close []))]
+            (reset! o (java.io.BufferedOutputStream. out 16))
+            (dotimes [k 3000] (.write @o (.getBytes (str "<a" k ">\n"))))
+            @@other
+            (.close @o)
+            (println (= (frequencies (for [t "ab" k (range 3000)] (str "<" t k ">")))
+                        (frequencies (.split (str sb) "\n")))))')" \
+  "true"
+
 echo ""
 echo "system-streams smoke: $pass passed, $fails failed"
 [ "$fails" -eq 0 ]

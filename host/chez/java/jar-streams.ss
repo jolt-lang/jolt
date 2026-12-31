@@ -105,7 +105,7 @@
             (no-method-throw name self (length args)))))))
 
 (define jarin-prior-next-entry
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) "getNextEntry" #f))
+  (host-method-behind "in-stream" "getNextEntry"))
 (register-host-methods! "in-stream"
   (list
    ;; the prior member's arity, so a wrong count is still no matching method
@@ -124,7 +124,7 @@
 ;; JarEntry.getAttributes for an entry a JarInputStream made: its manifest
 ;; section. Any other JarEntry answers as it did.
 (define jar-entry-prior-attributes
-  (hashtable-ref (hashtable-ref host-methods-tbl "jar-entry" #f) "getAttributes" #f))
+  (host-method-behind "jar-entry" "getAttributes"))
 (register-host-methods! "jar-entry"
   (list
    (cons "getAttributes"
@@ -170,7 +170,7 @@
 (define (jarout? self)
   (let ((z (zout-of self))) (and z (string=? (zout-fqn z) "java.util.jar.JarOutputStream"))))
 (define jarout-prior-put
-  (hashtable-ref (hashtable-ref host-methods-tbl "out-stream" #f) "putNextEntry" #f))
+  (host-method-behind "out-stream" "putNextEntry"))
 (register-host-methods! "out-stream"
   (list
    (cons "putNextEntry"

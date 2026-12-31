@@ -5493,6 +5493,18 @@
   {:suite "process-handle info" :label "startInstant of the current process is present, not after now and within a day" :expr "(let [i (.info (ProcessHandle/current)) s (.orElse (.startInstant i) nil) now (java.time.Instant/now)] [(instance? java.lang.ProcessHandle$Info i) (instance? java.time.Instant s) (not (.isAfter s now)) (< (.toMillis (java.time.Duration/between s now)) 86400000) (.isPresent (.user i)) (= (System/getProperty \"user.name\") (.orElse (.user i) nil)) (instance? java.time.Duration (.orElse (.totalCpuDuration i) nil))])" :expected "[true true true true true true true]"}
   {:suite "process-handle info" :label "info of a freshly started child: start within 2s of now, its command, arguments and parent" :expr "(let [p (.start (ProcessBuilder. [\"sleep\" \"5\"]))] (try (Thread/sleep 100) (let [h (.toHandle p) i (.info h) s (.get (.startInstant i)) cmd (.get (.command i))] [(< (Math/abs (.toMillis (java.time.Duration/between s (java.time.Instant/now)))) 2000) (.startsWith cmd \"/\") (vec (.get (.arguments i))) (= (str cmd \" 5\") (.get (.commandLine i))) (= (.pid (ProcessHandle/current)) (.pid (.get (.parent h))))]) (finally (.destroyForcibly p) (.waitFor p))))" :expected "[true true [\"5\"] true true]"}
   {:suite "process-handle info" :label "info and parent of a reaped pid answer empty Optionals" :expr "(let [p (.start (ProcessBuilder. [\"true\"])) _ (.waitFor p) h (.toHandle p) i (.info h)] [(.isPresent (.startInstant i)) (.isPresent (.command i)) (.isPresent (.arguments i)) (.isPresent (.commandLine i)) (.isPresent (.user i)) (.isPresent (.totalCpuDuration i)) (.isPresent (.parent h))])" :expected "[false false false false false false false]"}
+  {:suite "io / a stream several threads use" :label "ready and close do not wait for a read that another thread is blocked in"
+   :expr "(do (import '(java.io BufferedReader InputStreamReader))
+    (let [child (.start (ProcessBuilder. [\"sleep\" \"60\"]))
+          in (.getInputStream child)
+          r (BufferedReader. (InputStreamReader. in))
+          line (future (try (.readLine r) (catch java.io.IOException _ :failed)))
+          _ (Thread/sleep 100)
+          within (fn [f] (deref (future (f)) 10000 :stuck))
+          answer [(within #(.ready r)) (within #(.ready r)) (within #(do (.close r) :closed))]]
+      (.destroy child)
+      (conj answer (contains? #{nil :failed} (deref line 10000 :stuck)))))"
+   :expected "[false false :closed true]"}
   ;; String(int[] codePoints, int offset, int count): a slice of code points
   ;; (JVM-verified), the JDK's range and code point checks, and no int[]-only
   ;; overload. A lone surrogate is U+FFFD and a high+low pair joins, as in the

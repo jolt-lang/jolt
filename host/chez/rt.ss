@@ -4875,6 +4875,7 @@
 (load "host/chez/lazy-shims.ss")
 (load "host/chez/lazy-shims-index.ss")
 (load "host/chez/java/host-static.ss")          ; registries + jhost + the emit entry points
+(load "host/chez/java/stream-lock.ss")          ; the lock a java.io stream's methods run under
 (load "host/chez/java/enums.ss")                ; the enum model every enum shim declares through
 (load "host/chez/java/string-builder.ss")       ; StringBuilder/StringBuffer over jhost (shared)
 (lazy-load "host/chez/java/text-normalize.ss")       ; java.text.Normalizer's quick-check fast paths

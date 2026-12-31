@@ -639,9 +639,9 @@
 ;; half. Without one, a unit is U+FFFD, what finished jolt text holds for it.
 (define jolt-port-text (lambda (key p) (if (jsurr? p) jolt-replacement-string p)))
 (define (set-jolt-port-text! f) (set! jolt-port-text f))
-;; How many sinks hold a high unit waiting for its low one (the pairing sink
-;; keeps it, host-static-classes.ss). 0 is the "nothing waits anywhere" test, so
-;; a plain string write is a fixnum compare and the port, nothing more.
+;; How many ports hold a high unit waiting for its low one (the pairing sink
+;; keeps it, host-static-classes.ss). 0 is the "no port waits" test, so a plain
+;; string write is a fixnum compare and the port, nothing more.
 (define sink-pending-live 0)
 (define-syntax port-text
   (syntax-rules ()

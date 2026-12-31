@@ -259,7 +259,7 @@
 ;; NullPointerException even after the end. Other argument counts go to the
 ;; frame's read.
 (define gzip-prior-read
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) "read" #f))
+  (host-method-behind "in-stream" "read"))
 (define (gzip-read self . rest)
   (let ((z (zin-of self)))
     (if (and z (gzin? (zin-extra z)) (memv (length rest) '(1 3)))

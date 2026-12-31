@@ -3131,7 +3131,14 @@
 ;; drain-parse-refill fallback below re-materializes the whole remaining input per
 ;; form, which is quadratic over a file. The fallback still covers a char-reader
 ;; over a Chez port, a library's own reader shim, and a reader with pushback.
+;; The whole form is read under the reader's lock (stream-lock.ss): what a read leaves
+;; for the next one goes back in several steps.
 (define (host-reader-read r edn? cb eof-error? . capture)
+  (apply values
+    (call-with-stream r
+      (lambda ()
+        (call-with-values (lambda () (host-reader-read-1 r edn? cb eof-error? (pair? capture))) list)))))
+(define (host-reader-read-1 r edn? cb eof-error? capture?)
   (when (and (jhost? r) (pushback-reader-tag? (jhost-tag r))) (pbr-start-read! (jhost-state r) edn?))
   (let-values (((sr lnst) (host-reader-string-cursor r)))
     (if sr
@@ -3145,13 +3152,13 @@
                                   edn? cb eof-error? consume!)))
             (if (not pr)
                 (begin (consume! end #t)
-                       (values jolt-nil #f (if (pair? capture) (substring s i end) "")))
+                       (values jolt-nil #f (if capture? (substring s i end) "")))
                 (let ((j (cdr pr)))
                   (consume! j (and st (rdr-token-end? s i j)))
-                  (values (car pr) #t (if (pair? capture) (substring s i j) ""))))))
+                  (values (car pr) #t (if capture? (substring s i j) ""))))))
         (if (pushback-over-user-reader? r)
             (host-reader-read-incremental r edn? cb eof-error?)
-            (host-reader-read-drained r edn? cb eof-error? (pair? capture))))))
+            (host-reader-read-drained r edn? cb eof-error? capture?)))))
 
 ;; The fallback: drain, read from the front, and put back what the read did not
 ;; consume. Draining through .read counts everything it drains, so restore the
@@ -3218,7 +3225,7 @@
          ;; draining it to EOF to parse one form would deadlock an open pipe
          (cond ((not (jhost? w)) #t)
                ((string=? (jhost-tag w) "piped-reader") #t)
-               ((string=? (jhost-tag w) "reader-adapter") (loop (reader-adapter-inner w)))
+               ((reader-adapter? w) (loop (reader-adapter-inner w)))
                ((pushback-reader-tag? (jhost-tag w)) (loop (vector-ref (jhost-state w) 0)))
                (else #f)))))
 ;; Reader W with CODES to be read before the rest of it: what W has from an earlier put
@@ -3535,7 +3542,7 @@
   (cond ((reader-jhost? s) (drain-reader s))
         ;; jolt's byte stream, or a reify/proxy InputStream (io-streams.ss),
         ;; whose readAllBytes is the class's
-        ((or (and (jhost? s) (string=? (jhost-tag s) "in-stream"))
+        ((or (in-stream? s)
              (user-in-stream? s))
          (utf8-bytes->string (na-bytearray->bv
                               (record-method-dispatch s "readAllBytes" jolt-nil))))

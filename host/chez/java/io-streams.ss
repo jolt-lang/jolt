@@ -58,7 +58,7 @@
 ;; seekable, so "can I seek" is the wrong test and would answer true where the
 ;; JVM answers false. The constructor says.
 (define (make-in-stream port . opt)
-  (make-jhost "in-stream" (vector port (and (pair? opt) (eq? (car opt) 'markable)) 0)))
+  (make-jstream "in-stream" (vector port (and (pair? opt) (eq? (car opt) 'markable)) 0) (new-stream-lock)))
 (define (in-stream-markable? self) (vector-ref (jhost-state self) 1))
 (define (make-in-stream-markable port) (make-in-stream port 'markable))
 ;; A BufferedInputStream has no mark until mark is called, where a
@@ -68,7 +68,6 @@
 ;; markable slot in place of #t.
 (define (in-stream-replay self)
   (let ((m (vector-ref (jhost-state self) 1))) (and (procedure? m) m)))
-(define (in-stream? x) (and (jhost? x) (string=? (jhost-tag x) "in-stream")))
 ;; The JDK class a stream or reader was made as. One tag serves every byte
 ;; input stream (and one every output stream, one every port-backed Reader), so
 ;; the class is carried in the state, at a slot past every optional one: a
@@ -108,7 +107,7 @@
   (let ((st (and (jhost? x) (jhost-state x))))
     (and (vector? st) (fx>? (vector-length st) in-stream-ops-slot)
          (vector-ref st in-stream-ops-slot))))
-(define (make-ops-in-stream fill chunk available close check cls)
+(define (make-ops-in-stream over fill chunk available close check cls)
   (let ((v (make-vector (fx+ in-stream-ops-slot 1) #f)))
     (vector-set! v 0 (make-custom-binary-input-port
                       "ops-source"
@@ -119,7 +118,7 @@
     (vector-set! v 2 0)
     (vector-set! v stream-class-slot cls)
     (vector-set! v in-stream-ops-slot (vector fill available close check))
-    (make-jhost "in-stream" v)))
+    (make-jstream "in-stream" v (stream-lock-over over))))
 ;; read(buf) / read(buf, off, len) on such a stream: the bytes the port already
 ;; holds, then fill for the rest of the range. The array's own bytevector is
 ;; filled where it has one, so the bytes a read stored before an error raised
@@ -144,6 +143,13 @@
                (n (if (fx<? r 0) (if (fx=? k 0) -1 k) (fx+ k r))))
           (when (and (not direct?) (fx>? n 0)) (ja-bv->bytes! bv 0 buf off n))
           n))))
+;; What stream-lock.ss asks: has the port a byte of its own, and what is there to read
+;; while another call has the stream, which only the source under the port can say.
+(define (in-stream-holds-byte? self) (fx>? (port-buffered (in-stream-port self)) 0))
+(define (in-stream-available-late self)
+  (->num (cond ((piped-pipe self) => pipe-available)
+               ((port-fionread (in-stream-port self)))
+               (else 0))))
 ;; Two optional slots follow, each #f or absent on an ordinary stream: slot 3 is
 ;; a piped stream's shared pipe (piped-cell, below), slot 4 a
 ;; PushbackInputStream's pushback state (in-stream-pushback, below). Slot 5 is
@@ -176,7 +182,7 @@
     (vector-set! st 1 markable)
     (vector-set! st 2 mark-at)
     (vector-set! st wrapped-slot wrapped)
-    (make-jhost "in-stream" st)))
+    (make-jstream "in-stream" st (stream-lock-over wrapped))))
 (define closed-byte-port (let ((p (open-bytevector-input-port (bytevector)))) (close-port p) p))
 (define (in-stream-close-wrapped! self wrapped)
   (let ((st (jhost-state self)))
@@ -250,13 +256,11 @@
                (jolt-foreign-proc-safe (__varargs_after 2) "ioctl" '(int unsigned-long void*) 'int))))
   fionread-fn)
 
-;; The count for PORT's descriptor, or #f when it cannot be had — no ioctl, no
-;; descriptor behind the port, or a descriptor that does not answer FIONREAD (a
-;; regular file on macOS says ENOTTY).
-(define (port-fionread port)
-  (let ((f (fionread-proc))
-        (fd (guard (_ (#t #f)) (port-file-descriptor port))))
-    (and f fd (fixnum? fd) (fx>=? fd 0)
+;; The count for descriptor FD, or #f when it cannot be had — no ioctl, or a
+;; descriptor that does not answer FIONREAD (a regular file on macOS says ENOTTY).
+(define (fd-waiting fd)
+  (let ((f (fionread-proc)))
+    (and f
          (let* ((out (sa-foreign-alloc 4))
                 (n (guard (_ (#t #f))
                      (sa-foreign-set! 'int out 0 0)
@@ -472,30 +476,31 @@
 (register-host-methods! "in-stream"
   (list
    (cons "read"
-         (lambda (self . rest)
-           (if (null? rest)
-               ;; InputStream.read() returns the byte as an UNSIGNED int 0..255
-               ;; (-1 at EOF) — the one place a byte is not signed, because the
-               ;; return has to distinguish 0xff from end-of-stream.
-               ;;
-               ;; A pushback stream with nothing buffered asks the wrapped
-               ;; stream's OWN read(), as the JVM's does (buffer, else
-               ;; super.read()): a refill through the port would ask for a
-               ;; whole block, and a reify's read(byte[],int,int) may well
-               ;; block until it has all of it — the JVM's own default does.
-               (let ((port (in-stream-live-port self)) (pb (in-stream-pushback self)))
-                 (if (and pb (fx=? (port-buffered port) 0))
-                     (record-method-dispatch (pushback-inner pb) "read" jolt-nil)
-                     (let ((b (get-u8 port))) (if (eof-object? b) -1 (->num b)))))
-               ;; read(buf …) fills a byte-array, whose elements ARE signed.
-               ;; Returns as soon as ANY byte is there, which is the JVM's
-               ;; contract ("blocks until at least one byte is available") and
-               ;; not "until the buffer is full": filling it first hung a read
-               ;; over a pipe or a terminal, where the rest of the buffer only
-               ;; arrives after whatever the program does with these bytes.
-               (->num (if (in-stream-ops self)
-                          (in-stream-ops-read self (in-stream-ops self) rest)
-                          (in-stream-read-into self rest))))))
+         (case-lambda
+           ;; InputStream.read() returns the byte as an UNSIGNED int 0..255
+           ;; (-1 at EOF) — the one place a byte is not signed, because the
+           ;; return has to distinguish 0xff from end-of-stream.
+           ;;
+           ;; A pushback stream with nothing buffered asks the wrapped
+           ;; stream's OWN read(), as the JVM's does (buffer, else
+           ;; super.read()): a refill through the port would ask for a
+           ;; whole block, and a reify's read(byte[],int,int) may well
+           ;; block until it has all of it — the JVM's own default does.
+           ((self)
+            (let ((port (in-stream-live-port self)) (pb (in-stream-pushback self)))
+              (if (and pb (fx=? (port-buffered port) 0))
+                  (record-method-dispatch (pushback-inner pb) "read" jolt-nil)
+                  (let ((b (get-u8 port))) (if (eof-object? b) -1 (->num b))))))
+           ;; read(buf …) fills a byte-array, whose elements ARE signed.
+           ;; Returns as soon as ANY byte is there, which is the JVM's
+           ;; contract ("blocks until at least one byte is available") and
+           ;; not "until the buffer is full": filling it first hung a read
+           ;; over a pipe or a terminal, where the rest of the buffer only
+           ;; arrives after whatever the program does with these bytes.
+           ((self . rest)
+            (->num (if (in-stream-ops self)
+                       (in-stream-ops-read self (in-stream-ops self) rest)
+                       (in-stream-read-into self rest))))))
    (cons "readAllBytes" (lambda (self) (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on self)))))
                                          (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv)))))
    (cons "skip" (lambda (self n)
@@ -567,7 +572,7 @@
                   (arr (na-byte-array 8192))
                   (buf (jolt-array-vec arr)))
              (let loop ((total 0))
-               (let ((n (in-stream-read-some! src port buf 0 8192)))
+               (let ((n (stream-call self #f (in-stream-read-some! src port buf 0 8192))))
                  (if (eof-object? n)
                      (->num total)
                      (begin
@@ -575,7 +580,7 @@
                          (throw-jvm 'NullPointerException
                                     (jolt-null-invoke "java.io.OutputStream.write(byte[], int, int)" "out")))
                        (if (out-stream? out)
-                           (out-stream-put! out buf 0 n)
+                           (stream-call out #f (out-stream-put! out buf 0 n))
                            ;; any other shape of output stream (a library's shim):
                            ;; go through its own write(byte[],int,int), the way the JVM does
                            (record-method-dispatch out "write"
@@ -612,10 +617,10 @@
 ;; proc + an accumulator bytevector (Chez's extract resets the port, so snapshot
 ;; on demand, not per write). A Chez port is not safe for concurrent writers and
 ;; ByteArrayOutputStream's methods are synchronized, so whatever touches its port
-;; or accumulator does so inside baos-exclusive. The other streams take no lock:
-;; one may write through to a stream that parks a fiber (a socket, a proxy).
+;; or accumulator does so inside baos-exclusive. The other streams are locked by
+;; stream-lock.ss, with a lock a fiber may park under: one may write through to a
+;; stream that parks it (a socket, a proxy).
 (define (out-stream-port self) (vector-ref (jhost-state self) 0))
-(define (out-stream? x) (and (jhost? x) (string=? (jhost-tag x) "out-stream")))
 ;; E must not raise: check the arguments first (sa-with-spin-lock).
 (define-syntax baos-exclusive
   (syntax-rules () ((_ st e) (let ((b (vector-ref st 8))) (sa-with-spin-lock b e)))))
@@ -655,10 +660,10 @@
 ;; 'closed once close has been called. #f on any other stream.
 (define (out-stream-filter-state self)
   (let ((st (jhost-state self))) (and (fx>? (vector-length st) 7) (vector-ref st 7))))
-(define (make-out-stream port) (make-jhost "out-stream" (vector port #f #f)))
+(define (make-out-stream port) (make-jstream "out-stream" (vector port #f #f) (new-stream-lock)))
 ;; a BufferedOutputStream over a file or a process, which buffers in its own port
 (define (make-buffered-port-stream port)
-  (make-jhost "out-stream" (vector port #f #f #f #f #f #f 'open)))
+  (make-jstream "out-stream" (vector port #f #f #f #f #f #f 'open) (new-stream-lock)))
 (define (bv-concat a b)
   (if (= 0 (bytevector-length b)) a
       (let ((m (make-bytevector (+ (bytevector-length a) (bytevector-length b)))))
@@ -704,21 +709,30 @@
         (let ((at (port-output-index port)))
           (bytevector-copy! bv off (port-output-buffer port) at len)
           (set-port-output-index! port (fx+ at len))))))
+;; Is there room for the byte X in a buffer of the stream's own (stream-lock.ss)?
+(define (out-stream-holds-room? self x)
+  (let ((size (out-stream-buffer-size self)))
+    (and size (number? x) (fx<? (port-output-index (out-stream-port self)) size))))
 (define (out-stream-put-through! self x off len)
   (flush-output-port (out-stream-live-port self))
   (record-method-dispatch (data-out-inner self "write(byte[], int, int)") "write"
     (list->cseq (list x (->num off) (->num len)))))
-(define (out-stream-write! self x . rest)
-  (cond
-    ((bytevector? x) (out-stream-put! self x 0 (bytevector-length x)))
-    ((and (null? rest) (fixnum? x)) (out-stream-put1! self (fxand x #xff)))
-    (else
-     (out-write-args-check! self x rest)
-     (cond ((number? x) (out-stream-put1! self (bitwise-and (jolt-box-int x) #xff)))
-           ((pair? rest) (out-stream-put-array! self x (jolt-box-int (car rest)) (jolt-box-int (cadr rest))))
-           ((jolt-nil? x) (throw-null-array "b"))
-           (else (out-stream-put-array! self x 0 (ja-len x))))))
-  jolt-nil)
+(define out-stream-write!
+  (case-lambda
+    ((self x)
+     (cond
+       ((fixnum? x) (out-stream-put1! self (fxand x #xff)))
+       ((bytevector? x) (out-stream-put! self x 0 (bytevector-length x)))
+       (else
+        (out-write-args-check! self x '())
+        (cond ((number? x) (out-stream-put1! self (bitwise-and (jolt-box-int x) #xff)))
+              ((jolt-nil? x) (throw-null-array "b"))
+              (else (out-stream-put-array! self x 0 (ja-len x))))))
+     jolt-nil)
+    ((self x off len)
+     (out-write-args-check! self x (list off len))
+     (out-stream-put-array! self x (jolt-box-int off) (jolt-box-int len))
+     jolt-nil)))
 ;; OutputStream has write(int), write(byte[]) and write(byte[], int, int), so three
 ;; arguments can only be the last, and a first one that is no byte[] fails its cast.
 (define (out-write-args-check! self x rest)
@@ -736,7 +750,9 @@
                 (vector-set! st 10 (fx+ (vector-ref st 10) 1)))))
       ((piped-pipe self) => (lambda (p) (pipe-write! p (make-bytevector 1 b) 0 1)))
       (else
-       (let ((port (out-stream-live-port self)) (size (out-stream-buffer-size self)))
+       (let* ((port (vector-ref st 0))
+              (port (if (port-closed? port) (out-stream-live-port self) port))
+              (size (out-stream-buffer-size self)))
          ;; a full buffer goes on when the next byte needs its room, not before
          (when (and size (fx>=? (port-output-index port) size)) (flush-output-port port))
          (put-u8 port b))))))
@@ -766,9 +782,10 @@
       (check-from-index-size off len (ja-len x) file?))))
 ;; for the callers (spit, io/copy) that hold raw bytes
 (define (out-stream-write-bytes! self bv)
-  (if (data-out-stream? self)
-      (data-out-write! self (na-bv->bytearray bv) '())
-      (out-stream-put! self bv 0 (bytevector-length bv))))
+  (stream-call self #f
+    (if (data-out-stream? self)
+        (data-out-write! self (na-bv->bytearray bv) '())
+        (out-stream-put! self bv 0 (bytevector-length bv)))))
 ;; ByteArrayOutputStream's flush and close do nothing (toByteArray stays valid).
 (define (out-stream-flush! self)
   (unless (or (vector-ref (jhost-state self) 1) (port-closed? (out-stream-port self)))
@@ -1021,9 +1038,11 @@
 ;; state #(port pending-lf? scratch mark replay): pending-lf? is the \n owed by
 ;; a \r that ended the last line — see char-reader-get-char.
 (define (char-reader-port self) (vector-ref (jhost-state self) 0))
+;; Can a read be answered from the port's buffer (stream-lock.ss)? The first character
+;; there may be a line feed to pass over.
+(define (char-reader-holds-char? self) (fx>? (port-buffered (char-reader-port self)) 1))
 (define (char-reader-pending-lf? self) (vector-ref (jhost-state self) 1))
 (define (char-reader-pending-lf! self v) (vector-set! (jhost-state self) 1 v))
-(define (char-reader? x) (and (jhost? x) (string=? (jhost-tag x) "char-reader")))
 ;; Slot 2 is the block-read scratch string (see char-reader-read-block!), grown
 ;; on demand and reused across calls so a streaming read allocates once rather
 ;; than once per call.
@@ -1044,7 +1063,9 @@
 ;; Until 0.8.11 the streamed file reader took mark as a no-op and reset as
 ;; "seek to 0" — a peek written as mark/read/reset restarted the file every
 ;; time, and Selmer's template parser never reached EOF.
-(define (make-char-reader port) (make-jhost "char-reader" (vector port #f #f #f '())))
+(define (make-char-reader port . over)
+  (make-jstream "char-reader" (vector port #f #f #f '())
+    (if (pair? over) (stream-lock-over (car over)) (new-stream-lock))))
 (define (char-reader-mark self) (vector-ref (jhost-state self) 3))
 (define (char-reader-mark! self m) (vector-set! (jhost-state self) 3 m))
 (define (char-reader-replay self) (vector-ref (jhost-state self) 4))
@@ -1141,7 +1162,7 @@
 
 ;; Will the next read answer without blocking? Something reset() put back, a
 ;; character Chez already holds, or whatever the decoder under the port says
-;; (port-ready-probe!) — a string port answers for itself. A \r that ended the
+;; (its 'ready probe) — a string port answers for itself. A \r that ended the
 ;; last line owes a \n that is skipped rather than returned, so a buffered \n
 ;; standing behind it is dropped first and the question asked again, as
 ;; java.io.BufferedReader's ready does.
@@ -1268,12 +1289,11 @@
 ;; array (#f once closed), cb[next..n) the unread chars, mark the marked index,
 ;; -1 unmarked or -2 invalidated, and skip-lf? that a readLine ended on \r so a
 ;; \n next is the same line end.
-(define (reader-adapter? x) (and (jhost? x) (string=? (jhost-tag x) "reader-adapter")))
 (define (reader-adapter-inner self) (vector-ref (jhost-state self) 0))
 (define (make-reader-adapter inner . size)
   (let ((sz (if (pair? size) (car size) 8192)))
     (when (<= sz 0) (throw-jvm (quote IllegalArgumentException) "Buffer size <= 0"))
-    (make-jhost "reader-adapter" (vector inner #f (na-char-array sz) 0 0 -1 0 #f))))
+    (make-jstream "reader-adapter" (vector inner #f (na-char-array sz) 0 0 -1 0 #f) (stream-lock-over inner))))
 ;; Does obj implement `name` at n arguments? A reify's method table is keyed by
 ;; NAME alone, so iface-method cannot answer the arity question for one; the
 ;; stored method is a plain procedure whose arity mask includes its own `self`,
@@ -1371,6 +1391,8 @@
 (define (ra-open! self)
   (or (vector-ref (jhost-state self) 2) (throw-jvm 'java.io.IOException "Stream closed")))
 (define (ra-avail st) (- (vector-ref st 4) (vector-ref st 3)))
+;; stream-lock.ss's question, as char-reader-holds-char? answers it
+(define (reader-adapter-holds-char? self) (> (ra-avail (jhost-state self)) 1))
 ;; cb is a char[]; its backing is a Scheme string, which the scans and copies
 ;; below use directly
 (define (ra-str st) (jolt-array-vec (vector-ref st 2)))
@@ -1716,7 +1738,6 @@
 
 ;; --- char output (Writer) ---------------------------------------------------
 (define (char-writer-port self) (vector-ref (jhost-state self) 0))
-(define (char-writer? x) (and (jhost? x) (string=? (jhost-tag x) "char-writer")))
 ;; Every jhost on the CHARACTER side of the io split, the mirror of reader-jhost?:
 ;; char-writer here, and StringWriter / *out* / io/writer-of-a-file over in io.ss
 ;; and host-static-classes.ss. A print-stream is deliberately absent -- it is a
@@ -1731,7 +1752,13 @@
 ;; flushes its own encoder AND the stream underneath, which is what makes a
 ;; PrintStream over a logging proxy emit on (println …), since println flushes.
 (define (make-char-writer port . down)
-  (make-jhost "char-writer" (vector port (and (pair? down) (car down)) #f #f)))
+  (let ((down (and (pair? down) (car down))))
+    (make-jstream "char-writer" (vector port down #f #f)
+      (if down (stream-lock-over down) (new-stream-lock)))))
+;; The writer a print-method is handed over the port of the print it is called from,
+;; which that print has to itself.
+(define (make-print-port-writer port)
+  (make-jstream "char-writer" (vector port #f #f #f) #f))
 (define (char-writer-downstream self) (vector-ref (jhost-state self) 1))
 ;; The byte port a charset writer encodes into (make-charset-writer), or #f. A
 ;; flush has to reach it: the encoder hands it whole blocks and leaves them in
@@ -1748,22 +1775,45 @@
 (define (char-writer-live-port self)
   (let ((port (char-writer-port self)))
     (if (port-closed? port) (io-throw "Stream closed") port)))
+;; What the calling thread is printing into SELF goes there before anything it writes
+;; from inside the print (print-to-char-writer).
+(define-syntax char-writer-own-prints!
+  (syntax-rules ()
+    ((_ self) (unless (null? (jstream-prints self)) (char-writer-hand-over! self)))))
+;; The piece S into the writer. S is made before the lock is taken (stream-lock.ss).
+(define (char-writer-put! self s)
+  (char-writer-own-prints! self)
+  (stream-call self (char-writer-holds-room? self s)
+    (put-string (char-writer-live-port self) (sink-text self s))))
+(define (char-writer-holds-room? self s)
+  (and (string? s)
+       (let ((port (char-writer-port self)))
+         (fx<? (string-length s) (fx- (port-output-size port) (port-output-index port))))))
 ;; write and append take what every other Writer here takes (writer-piece-range,
 ;; append-text): an int as its character, a char[] or String with an (off len)
 ;; region, and append's (csq start end) subsequence with nil as "null".
 (register-host-methods! "char-writer"
   (list
-   (cons "write" (lambda (self x . rest)
-                   (put-string (char-writer-live-port self) (sink-text self (writer-piece-range self x rest)))
-                   jolt-nil))
-   (cons "append" (lambda (self x . rest)
-                    (put-string (char-writer-live-port self)
-                                (if (and (null? rest) (char? x))
-                                    (sink-text self (string x))
-                                    (sink-text self (writer-append-text self x rest))))
-                    self))
-   (cons "newLine" (lambda (self) (put-char (char-writer-live-port self) #\newline) jolt-nil))
+   (cons "write" (case-lambda
+                   ((self x)
+                    (char-writer-put! self (if (string? x) x (writer-piece-range self x '())))
+                    jolt-nil)
+                   ((self x off len)
+                    (char-writer-put! self (writer-piece-range self x (list off len)))
+                    jolt-nil)))
+   (cons "append" (case-lambda
+                    ((self x)
+                     (char-writer-put! self (if (char? x) (string x) (writer-append-text self x '())))
+                     self)
+                    ((self x start end)
+                     (char-writer-put! self (writer-append-text self x (list start end)))
+                     self)))
+   (cons "newLine" (lambda (self)
+                     (char-writer-own-prints! self)
+                     (put-char (char-writer-live-port self) #\newline)
+                     jolt-nil))
    (cons "flush" (lambda (self)
+                   (char-writer-own-prints! self)
                    (flush-output-port (char-writer-live-port self))
                    (let ((bp (char-writer-sink self)))
                      (when (and bp (not (port-closed? bp))) (flush-output-port bp)))
@@ -1771,6 +1821,7 @@
                      (when d (record-method-dispatch d "flush" jolt-nil)))
                    jolt-nil))
    (cons "close" (lambda (self)
+                   (char-writer-own-prints! self)
                    (let ((port (char-writer-port self)))
                      (unless (port-closed? port)
                        (body-then-close
@@ -1864,13 +1915,14 @@
   (make-reporting-charset-writer bp enc down own? #f (and (pair? cls) (car cls))))
 ;; …and one that encodes with REPORT? (charset-output-port).
 (define (make-reporting-charset-writer bp enc down own? report? cls)
-  (make-jhost "char-writer"
+  (make-jstream "char-writer"
     (vector (if own?
                 (guard (e (#t (close-port bp) (raise e))) (charset-output-port bp enc report?))
                 (charset-output-port bp enc report?))
             down
             bp
-            cls)))
+            cls)
+    (if down (stream-lock-over down) (new-stream-lock))))
 ;; Reading: a one-byte charset decodes as the bytes arrive, so a pipe still
 ;; streams. A multi-byte or stateful one decodes the whole input on the first
 ;; read, through decode-bytevector -- the decoder (String. bytes cs) and slurp
@@ -2459,7 +2511,7 @@
                                (begin (ja-bytes->bv! arr 0 bv start n) n))))
                        #f #f
                        (lambda () #f))))
-          (set! self (make-jhost "in-stream" (vector port #f 0 #f #f #f #f inner #f)))
+          (set! self (make-jstream "in-stream" (vector port #f 0 #f #f #f #f inner #f) (stream-lock-over inner)))
           self))
     "java.io.DataInputStream"))
 (reg-ctor! '("DataInputStream" "java.io.DataInputStream") make-data-in-stream)
@@ -2484,19 +2536,22 @@
                 (dispatch-miss self "skipBytes" (list n))))))))
 ;; The InputStream methods a DataInputStream over a dispatched stream hands on.
 (define (wrap-host-method! tag name wrap)
-  (let ((old (hashtable-ref (hashtable-ref host-methods-tbl tag #f) name #f)))
+  (let ((old (host-method-behind tag name)))
     (register-host-methods! tag (list (cons name (wrap old))))))
 (wrap-host-method! "in-stream" "read"
   (lambda (old)
-    (lambda (self . rest)
-      (if (in-stream-data-inner self)
-          (cond ((null? rest) (->num (dis-d-read1 self)))
-                ((null? (cdr rest))
-                 (when (jolt-nil? (car rest)) (raf-null-array!))
-                 (->num (dis-d-fill self (car rest) 0 (ja-len (car rest)))))
-                (else (->num (dis-d-fill self (car rest) (jnum->exact (cadr rest))
-                                         (jnum->exact (caddr rest))))))
-          (apply old self rest)))))
+    (case-lambda
+      ((self) (if (in-stream-data-inner self) (->num (dis-d-read1 self)) (old self)))
+      ((self buf)
+       (if (in-stream-data-inner self)
+           (begin
+             (when (jolt-nil? buf) (raf-null-array!))
+             (->num (dis-d-fill self buf 0 (ja-len buf))))
+           (old self buf)))
+      ((self buf off len)
+       (if (in-stream-data-inner self)
+           (->num (dis-d-fill self buf (jnum->exact off) (jnum->exact len)))
+           (old self buf off len))))))
 (wrap-host-method! "in-stream" "skip"
   (lambda (old)
     (lambda (self n)
@@ -2589,8 +2644,9 @@
     (throw-jvm (quote IllegalArgumentException)
                "DataOutputStream wraps an OutputStream, not a Writer (it takes characters)"))
   (stream-classed!
-    (make-jhost "out-stream"
-                (vector (out-stream-sink-port inner) #f #f #f #f inner (box 0) 'open))
+    (make-jstream "out-stream"
+                  (vector (out-stream-sink-port inner) #f #f #f #f inner (box 0) 'open)
+                  (stream-lock-over inner))
     "java.io.DataOutputStream"))
 (reg-ctor! '("DataOutputStream" "java.io.DataOutputStream") make-data-out-stream)
 (register-host-methods! "out-stream"
@@ -2607,10 +2663,10 @@
             (else (record-method-dispatch self "write" (list->cseq (list x))) jolt-nil)))))
 (wrap-host-method! "out-stream" "write"
   (lambda (old)
-    (lambda (self x . rest)
-      (if (data-out-stream? self)
-          (data-out-write! self x rest)
-          (apply old self x rest)))))
+    (case-lambda
+      ((self x) (if (data-out-stream? self) (data-out-write! self x '()) (old self x)))
+      ((self x off len)
+       (if (data-out-stream? self) (data-out-write! self x (list off len)) (old self x off len))))))
 (wrap-host-method! "out-stream" "close"
   (lambda (old)
     (lambda (self)
@@ -2798,13 +2854,15 @@
         (lambda (p)
           (if (eq? mode 'r)
               (file-stream-note!
-                (make-jhost "random-access-file"
-                            (vector (open-file-input-port p (file-options) (buffer-mode none)) #f))
+                (make-jstream "random-access-file"
+                              (vector (open-file-input-port p (file-options) (buffer-mode none)) #f)
+                              (new-stream-lock))
                 p #f)
               (file-stream-note!
-                (make-jhost "random-access-file"
-                            (vector (open-file-input/output-port p (file-options no-fail no-truncate) (buffer-mode none))
-                                    #t))
+                (make-jstream "random-access-file"
+                              (vector (open-file-input/output-port p (file-options no-fail no-truncate) (buffer-mode none))
+                                      #t)
+                              (new-stream-lock))
                 p #f)))))))
 
 ;; --- java.io.PrintStream ------------------------------------------------------
@@ -2844,7 +2902,6 @@
         ((vector-ref (jhost-state t) 1) 'memory)
         (else 'stream)))
 (define (ps-kind self) (or (ps-slot self 5) (ps-target-kind (ps-target self))))
-(define (print-stream? x) (and (jhost? x) (string=? (jhost-tag x) "print-stream")))
 ;; ensureOpen, and what the JDK does with the target's IOException: neither is
 ;; raised, both set what checkError answers.
 (define-syntax ps-guarded
@@ -2944,21 +3001,27 @@
                  (jolt-truthy? (record-method-dispatch t "checkError" jolt-nil)))))))
 (register-host-methods! "print-stream"
   (list
-   (cons "print" (lambda (self x) (ps-emit self (sink-text self (print-piece x)))))
+   ;; the text of a value is made before the lock is taken (stream-lock.ss)
+   (cons "print" (lambda (self x)
+                   (let ((s (print-piece x)))
+                     (stream-call self #f (ps-emit self (sink-text self s))))))
    (cons "println" (lambda (self . xs)
-                     (ps-emit-line self (string-append (sink-text self (if (null? xs) "" (print-piece (car xs))))
-                                                       "\n"))))
+                     (let ((s (if (null? xs) "" (print-piece (car xs)))))
+                       (stream-call self #f (ps-emit-line self (string-append (sink-text self s) "\n"))))))
    ;; printf and format are the same call, and both answer the stream
    (cons "printf" (lambda (self a . rest) (ps-format self a rest)))
    (cons "format" (lambda (self a . rest) (ps-format self a rest)))
-   (cons "append" (lambda (self x . rest) (ps-emit self (sink-text self (writer-append-text self x rest))) self))
+   (cons "append" (lambda (self x . rest)
+                    (let ((s (writer-append-text self x rest)))
+                      (stream-call self #f (ps-emit self (sink-text self s))))
+                    self))
    (cons "write" ps-write)
    (cons "flush" ps-flush!)
    (cons "close" ps-close)
    (cons "checkError" ps-check-error)
    (cons "toString" host-object-tostring)))
 (define (make-print-stream target autoflush? charset)
-  (make-jhost "print-stream" (make-print-stream-state target autoflush? charset)))
+  (make-jstream "print-stream" (make-print-stream-state target autoflush? charset) (stream-lock-over target)))
 ;; (PrintStream. out) / (PrintStream. out autoFlush) / (PrintStream. out autoFlush
 ;; charset), the charset a Charset or its name; text is encoded through it, with
 ;; "?" for a character it cannot hold, as the JVM's PrintStream writes.
@@ -3005,7 +3068,7 @@
 ;; BufferedInputStream (markSupported true); honouring a mark on interactive
 ;; stdin would need replay buffering over fd 0 (see stdin-one-port-on-fd0), so
 ;; jolt answers false and reset throws cleanly. See known-divergences.edn.
-(define system-in-stream (stream-classed! (make-jhost "in-stream" (vector 'stdin #f 0)) "java.io.BufferedInputStream"))
+(define system-in-stream (stream-classed! (make-jstream "in-stream" (vector 'stdin #f 0) (new-stream-lock)) "java.io.BufferedInputStream"))
 (define (sys-set-in! v)
   (for-each (lambda (c) (vector-set! (mutable-static-cell c "in" #t) 0 v))
             '("System" "java.lang.System"))
@@ -3220,7 +3283,7 @@
 (define (stdin-read-line raw?)
   (let ((v (vector-ref stdin-cell 0)))
     (if (in-stream? v)
-        (stdin-line-from-port v (in-stream-live-port v) raw?)
+        (call-with-stream v (lambda () (stdin-line-from-port v (in-stream-live-port v) raw?)))
         (stdin-line-from-stream v raw?))))
 (def-var! "clojure.core" "__stdin-read-line" (lambda () (stdin-read-line #f)))
 ;; ...with its terminator, \n, \r or \r\n, as it stands. The \n of a \r\n can start
@@ -3263,13 +3326,15 @@
   (lambda ()
     (let ((v (vector-ref stdin-cell 0)))
       (if (in-stream? v)
-          (let ((port (in-stream-live-port v)))
-            (jolt-stdin-wait-ready! port)
-            (stdin-chunk v (stdin-byte-getter port)
-                         (lambda () (and (unbox jolt-stdin-poll-ok)
-                                         (eq? (unbox jolt-stdin-poll-port) port)
-                                         (input-port-ready? port)))
-                         (lambda () (stdin-take-crlf! v port))))
+          (call-with-stream v
+            (lambda ()
+              (let ((port (in-stream-live-port v)))
+                (jolt-stdin-wait-ready! port)
+                (stdin-chunk v (stdin-byte-getter port)
+                             (lambda () (and (unbox jolt-stdin-poll-ok)
+                                             (eq? (unbox jolt-stdin-poll-port) port)
+                                             (input-port-ready? port)))
+                             (lambda () (stdin-take-crlf! v port))))))
           (stdin-chunk v (lambda () (stream-read-byte v))
                        (lambda () #f)
                        (lambda () (set-box! stdin-pending-lf v) #f))))))
@@ -3287,10 +3352,13 @@
              ;; while .ready would never end. The lookahead cannot block once
              ;; the port is ready.
              (guard (_ (#t #f))
-               (and (input-port-ready? port)
-                    (not (eof-object? (if (binary-port? port)
-                                          (lookahead-u8 port)
-                                          (lookahead-char port)))))))))))
+               (call-with-stream-soon v
+                 (lambda ()
+                   (and (input-port-ready? port)
+                        (not (eof-object? (if (binary-port? port)
+                                              (lookahead-u8 port)
+                                              (lookahead-char port))))))
+                 (lambda () #f))))))))
 
 ;; --- System/console: java.io.Console ------------------------------------------
 ;; The JVM hands out a Console only when standard input AND standard output are
@@ -3329,7 +3397,8 @@
     (if r
         ;; once reader() has decoded ahead, the line is in its buffer
         (record-method-dispatch r "readLine" jolt-nil)
-        (stdin-line-from-port system-in-stream (in-stream-port system-in-stream) #f))))
+        (call-with-stream system-in-stream
+          (lambda () (stdin-line-from-port system-in-stream (in-stream-port system-in-stream) #f))))))
 
 ;; Terminal echo, for readPassword. The JDK clears ECHO in c_lflag with
 ;; tcsetattr(TCSANOW) and puts the saved settings back afterwards; so does this.
@@ -3404,7 +3473,8 @@
                                (let ((r (stream-classed!
                                           (make-char-reader
                                             (charset-input-port (in-stream-source-port system-in-stream)
-                                                                "UTF-8" "InputStreamReader" #f))
+                                                                "UTF-8" "InputStreamReader" #f)
+                                            system-in-stream)
                                           "java.io.InputStreamReader")))
                                  (vector-set! st 1 r)
                                  r)))))
@@ -3437,8 +3507,9 @@
     (call-with-values open-bytevector-output-port
       (lambda (port extract)
         (stream-classed!
-          (make-jhost "out-stream"
-                      (vector port extract (make-bytevector 0) #f #f #f #f #f (box #f) #f 0))
+          (make-jstream "out-stream"
+                        (vector port extract (make-bytevector 0) #f #f #f #f #f (box #f) #f 0)
+                        #f)
           "java.io.ByteArrayOutputStream")))))
 ;; getEncoding: the charset an InputStreamReader, OutputStreamWriter, FileReader
 ;; or FileWriter was built with, by the JDK's historical name for it (UTF8,
@@ -3615,7 +3686,8 @@
       (stream-with-encoding!
         (stream-classed!
           (make-char-reader (charset-input-port (in-stream-source-port in) cs "InputStreamReader"
-                                                (and decoder (decoder-reports-malformed? decoder))))
+                                                (and decoder (decoder-reports-malformed? decoder)))
+                            in)
           "java.io.InputStreamReader")
         cs))))
 ;; A byte port that hands each encoded block to the stream's OWN write method,
@@ -3671,9 +3743,10 @@
 (define (make-buffered-out-stream inner . size)
   (let ((n (if (pair? size) (jnum->exact (car size)) 8192)))
     (when (<= n 0) (throw-jvm (quote IllegalArgumentException) "Buffer size <= 0"))
-    (make-jhost "out-stream"
-                (vector (parameterize ((custom-port-buffer-size (fx+ n 1))) (out-stream-sink-port inner))
-                        #f #f #f #f inner #f 'open #f "java.io.BufferedOutputStream" #f n))))
+    (make-jstream "out-stream"
+                  (vector (parameterize ((custom-port-buffer-size (fx+ n 1))) (out-stream-sink-port inner))
+                          #f #f #f #f inner #f 'open #f "java.io.BufferedOutputStream" #f n)
+                  (stream-lock-over inner))))
 (for-each (lambda (n) (register-class-ctor! n make-buffered-out-stream))
           '("BufferedOutputStream" "java.io.BufferedOutputStream"))
 ;; A BufferedWriter is its own object, as on the JVM: it reports its class, and
@@ -3826,7 +3899,7 @@
 (define (make-null-buffered-in-stream)
   (let* ((closed (lambda _ (io-throw "Stream closed")))
          (check void)
-         (self (make-ops-in-stream closed buffered-block-size closed (lambda () (set! check closed))
+         (self (make-ops-in-stream jolt-nil closed buffered-block-size closed (lambda () (set! check closed))
                                    (lambda () (check)) "java.io.BufferedInputStream")))
     (vector-set! (jhost-state self) 1
                  (lambda (op arg) (when (eq? op 'reset) (check) (io-throw "Resetting to invalid mark"))))
@@ -3838,7 +3911,7 @@
             (lambda () (set! open? #f)))))
 (define (make-null-in-stream)
   (let-values (((check close) (null-stream-gate)))
-    (make-ops-in-stream (lambda (bv start n) (check) -1) 1 (lambda () (check) 0) close void
+    (make-ops-in-stream jolt-nil (lambda (bv start n) (check) -1) 1 (lambda () (check) 0) close void
                         "java.io.InputStream$1")))
 (define (make-null-out-stream)
   (stream-classed!
@@ -3891,7 +3964,8 @@
                   #f #f
                   ;; close reaches the wrapped stream, as FilterInputStream's does
                   (lambda () (record-method-dispatch inner "close" jolt-nil))))))
-      (stream-classed! (make-jhost "in-stream" (vector port #f 0 #f pb)) "java.io.PushbackInputStream"))))
+      (stream-classed! (make-jstream "in-stream" (vector port #f 0 #f pb) (stream-lock-over inner))
+                       "java.io.PushbackInputStream"))))
 (reg-ctor! '("PushbackInputStream" "java.io.PushbackInputStream") make-pushback-in-stream)
 
 ;; SequenceInputStream over two streams or an Enumeration of them: each is read
@@ -3913,7 +3987,7 @@
       (record-method-dispatch cur "close" jolt-nil)
       (set! cur (next)))
     (define (close-all!) (let loop () (when cur (advance!) (loop))))
-    (make-jhost "in-stream"
+    (make-jstream "in-stream"
       (vector (make-custom-binary-input-port
                "sequence-source"
                (lambda (bv start count)
@@ -3924,7 +3998,8 @@
                          (if (fx>? n 0) n (begin (advance!) (loop)))))))
                #f #f close-all!)
               #f 0 #f #f #f
-              (lambda (op) (if (eq? op 'close) (close-all!) cur))))))
+              (lambda (op) (if (eq? op 'close) (close-all!) cur)))
+      (new-program-lock))))
 ;; ('close) closes the streams that are left; ('current) is the one being read, #f
 ;; when there is none.
 (define (in-stream-sequence x)
@@ -4102,25 +4177,29 @@
 ;; string-reader does. Over anything else, or with a mark to keep, a line-numbering
 ;; one is drained by pbr-drain-raw.
 (let ((prev drain-reader))
-  (set! drain-reader
-        (lambda (r)
-          (cond
-            ((char-reader? r) (char-reader-drain r))
-            ((and (jhost? r) (pushback-reader-tag? (jhost-tag r))
-                  (char-reader? (vector-ref (jhost-state r) 0)))
-             (let* ((st (jhost-state r))
-                    (pushed (pbr-pushed-string r))
-                    (rest (char-reader-drain (vector-ref st 0))))
-               (vector-set! st 1 '())
-               (pbr-count-drained! st rest)
-               (string-append pushed rest)))
-            ((and (jhost? r) (pushback-reader-tag? (jhost-tag r))
-                  (not (string-reader-jhost? (vector-ref (jhost-state r) 0)))
-                  (pbr-stock-lines? r))
-             (pbr-drain-raw r))
-            ((piped-reader? r) (piped-reader-drain r))
-            (else (prev r))))))
+  (define (drain r)
+    (cond
+      ((char-reader? r) (char-reader-drain r))
+      ((and (jhost? r) (pushback-reader-tag? (jhost-tag r))
+            (char-reader? (vector-ref (jhost-state r) 0)))
+       (let* ((st (jhost-state r))
+              (pushed (pbr-pushed-string r))
+              (rest (char-reader-drain (vector-ref st 0))))
+         (vector-set! st 1 '())
+         (pbr-count-drained! st rest)
+         (string-append pushed rest)))
+      ((and (jhost? r) (pushback-reader-tag? (jhost-tag r))
+            (not (string-reader-jhost? (vector-ref (jhost-state r) 0)))
+            (pbr-stock-lines? r))
+       (pbr-drain-raw r))
+      ((piped-reader? r) (piped-reader-drain r))
+      (else (prev r))))
+  (set! drain-reader (lambda (r) (call-with-stream r (lambda () (drain r))))))
 
+;; What is left of a byte stream.
+(define (in-stream-drain self)
+  (let ((bv (stream-call self #f (get-bytevector-all (in-stream-live-port (in-stream-reading-on self))))))
+    (if (eof-object? bv) (make-bytevector 0) bv)))
 ;; slurp a char-reader (drain chars) or a byte in-stream (drain bytes -> decode).
 ;; slurp is a with-open over a reader on the JVM, so a stream or reader handed
 ;; to it is closed once read, or when reading it throws.
@@ -4136,9 +4215,7 @@
             ((piped-reader? src) (drain-reader src))
             ;; IOFactory's char[]: a CharArrayReader over it
             ((and (jolt-array? src) (eq? (jolt-array-kind src) 'char)) (char-array->string src))
-            ((in-stream? src) (decode-bytevector (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on src)))))
-                                                   (if (eof-object? bv) (make-bytevector 0) bv))
-                                                 (slurp-encoding opts)))
+            ((in-stream? src) (decode-bytevector (in-stream-drain src) (slurp-encoding opts)))
             ;; a reify/proxy InputStream: its bytes through its own read, as the
             ;; JVM's InputStreamReader reads it; a reify/proxy Reader: through
             ;; the same adapter io/reader hands back for one
@@ -4172,7 +4249,7 @@
     ((out-stream? target)
      (lambda (text) (out-stream-write-bytes! target (spit-encode-bytes text opts))))
     ((char-writer? target)
-     (lambda (text) (put-string (char-writer-live-port target) text)))
+     (lambda (text) (char-writer-put! target text)))
     ;; a reify/proxy OutputStream takes the encoded bytes through its
     ;; write(byte[],int,int), the way the JVM's OutputStreamWriter hands them over
     ((user-out-stream? target)
@@ -4346,7 +4423,7 @@
             ((and (reader-jhost? x)
                   (not (and (string=? (jhost-tag x) "string-reader") (string-reader-buffered? x))))
              (make-reader-adapter x))
-            ((in-stream? x) (make-char-reader (charset-input-port (in-stream-source-port x) enc "reader")))
+            ((in-stream? x) (make-char-reader (charset-input-port (in-stream-source-port x) enc "reader") x))
             ;; a byte[] is a ByteArrayInputStream decoded as UTF-8 on the JVM.
             ;; It used to fall through to the seq arm in io.ss and read as the
             ;; TEXT of its element values, so (line-seq (io/reader (.getBytes
@@ -4355,7 +4432,7 @@
              (make-char-reader (charset-input-port (open-bytevector-input-port (na-bytearray->bv x)) enc "reader")))
             ;; a java.io.InputStream the caller wrote: decoded through its own
             ;; read, the way the in-stream arm above decodes jolt's
-            ((user-in-stream? x) (make-char-reader (charset-input-port (in-stream-source-port x) enc "reader")))
+            ((user-in-stream? x) (make-char-reader (charset-input-port (in-stream-source-port x) enc "reader") x))
             ;; a java.io.Reader the caller wrote: io/reader wraps a non-buffered
             ;; Reader in a BufferedReader on the JVM, and that is what the adapter
             ;; is. Without this arm io/reader refused every reify/proxy Reader.
@@ -4368,7 +4445,8 @@
                   (or (jfile? x) (string? x) (url-jhost? x) (embedded-res? x)))
              (let ((in (jio-input-stream x)))
                (make-char-reader (guard (e (#t (jolt-close in) (raise e)))
-                                   (charset-input-port (stream-byte-port in) enc "reader")))))
+                                   (charset-input-port (stream-byte-port in) enc "reader"))
+                                 in)))
             ;; A FILE is STREAMED, not slurped.  io.ss's file and path arms answer
             ;; a StringReader over the whole content, which is right for a file
             ;; sitting still and wrong for one that is not: the content had to be
@@ -4466,7 +4544,7 @@
 ;; A byte source copies byte-exact to a byte/file destination (no lossy text
 ;; round-trip); otherwise the content is read as text. UTF-8 bridges byte<->char.
 (define (input-bytes input)   ; bytevector for a byte source, else #f
-  (cond ((in-stream? input) (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on input))))) (if (eof-object? bv) (make-bytevector 0) bv)))
+  (cond ((in-stream? input) (in-stream-drain input))
         ((user-in-stream? input) (user-in-stream-bytes input))
         ((bytevector? input) input)
         ((and (jolt-array? input) (eq? (jolt-array-kind input) 'byte)) (na-bytearray->bv input))
@@ -4512,11 +4590,11 @@
         ((jfile? input) (let ((p (open-file-input-port (path-of input))))
                           (values p (lambda () (close-port p)))))
         (else (values #f #f))))
-;; Read PORT to its end a chunk at a time, handing each bytevector to SINK!;
-;; the byte count.
-(define (copy-port-chunks! port sink!)
+;; Read PORT, which is INPUT's, to its end a chunk at a time, handing each bytevector
+;; to SINK!; the byte count.
+(define (copy-port-chunks! input port sink!)
   (let loop ((total 0))
-    (let ((bv (get-bytevector-n port copy-chunk-bytes)))
+    (let ((bv (call-with-stream input (lambda () (get-bytevector-n port copy-chunk-bytes)))))
       (if (eof-object? bv)
           total
           (begin (sink! bv) (loop (+ total (bytevector-length bv))))))))
@@ -4532,11 +4610,15 @@
 (define (copy-reader-chunks! reader sink!)
   (let ((buf (na-char-array copy-chunk-bytes)))
     (let loop ((total 0))
-      (let ((n (reader-adapter-inner-read reader buf 0 copy-chunk-bytes)))
-        (cond ((< n 0) total)
-              ((= n 0) (loop total))
-              (else (sink! (reader-chunk-text reader buf 0 n))
-                    (loop (+ total n))))))))
+      (let ((s (call-with-stream reader
+                 (lambda ()
+                   (let ((n (reader-adapter-inner-read reader buf 0 copy-chunk-bytes)))
+                     (cond ((< n 0) #f)
+                           ((= n 0) "")
+                           (else (reader-chunk-text reader buf 0 n))))))))
+        (cond ((not s) total)
+              ((fx=? (string-length s) 0) (loop total))
+              (else (sink! s) (loop (+ total (string-length s)))))))))
 (define (copy-chars-into! input enc sink!)
   (if (streaming-reader? input)
       (copy-reader-chunks! input sink!)
@@ -4551,7 +4633,7 @@
       (cond
         (port
          (dynamic-wind jolt-finally-in
-                       (lambda () (copy-port-chunks! port sink!))
+                       (lambda () (copy-port-chunks! input port sink!))
                        release!))
         ((and (streaming-reader? input) (io-utf8? enc))
          (let ((total 0))
@@ -4583,8 +4665,7 @@
     ((out-stream? output)
      (copy-to-byte-stream! input output (lambda (bv) (out-stream-write-bytes! output bv)) enc))
     ((char-writer? output)
-     (let ((port (char-writer-live-port output)))
-       (copy-chars-into! input enc (lambda (s) (put-string port s)))))
+     (copy-chars-into! input enc (lambda (s) (char-writer-put! output s))))
     ;; A PrintStream is a java.io.OutputStream, so a byte source reaches it byte
     ;; for byte — (io/copy System/in System/out) is the cat. The other text sinks
     ;; are java.io.Writers and take characters, as they do on the JVM.
@@ -4610,7 +4691,7 @@
           (dynamic-wind jolt-finally-in
                         (lambda ()
                           (with-port (open-file-output-port (path-of output) (file-options no-fail) (buffer-mode block))
-                            (lambda (port) (copy-port-chunks! src (lambda (bv) (put-bytevector port bv))))))
+                            (lambda (port) (copy-port-chunks! input src (lambda (bv) (put-bytevector port bv))))))
                         release!))
          ((streaming-reader? input)
           (with-port (open-file-output-port (path-of output) (file-options no-fail) (buffer-mode block))
@@ -4748,25 +4829,89 @@
         (else 'pass))))))
 
 ;; --- printing straight to a Writer ---------------------------------------------
-;; The streaming printer (printing.ss pr-to!) writes to a Chez textual port. A
-;; Writer whose text lands in a port is printed into that port directly: *out*
-;; and the other port-writers, and a char-writer (io/writer, FileWriter,
-;; OutputStreamWriter, BufferedWriter). Any other Writer -- a StringWriter, a
-;; proxy or reify, a PrintWriter shim -- gets a port of its own whose blocks go to
-;; the Writer's write method, so a proxy java.io.Writer sees the output through
-;; its own methods. A pending surrogate half (sink-text) keeps the plain write
-;; path, which knows how to pair it.
+;; The streaming printer (printing.ss pr-to!) writes to a Chez textual port. The port
+;; of *out* and the other port-writers takes the text directly, and so does the port of
+;; the print a print-method was called from. A char-writer (io/writer, FileWriter,
+;; OutputStreamWriter, BufferedWriter) gets it in blocks, print-to-char-writer below.
+;; Any other Writer -- a StringWriter, a proxy or reify, a PrintWriter shim -- gets a
+;; port of its own whose blocks go to the Writer's write method, so a proxy
+;; java.io.Writer sees the output through its own methods. A pending surrogate half
+;; (sink-text) keeps the plain write path, which knows how to pair it.
 ;;
-;; While a print is under way, pr-sink holds (port . writer): a user print-method
-;; reached mid-stream is handed that Writer, as on the JVM, with the port flushed
-;; first when the port is the Writer's own buffer, so its writes land in order.
+;; While a print is under way, pr-sink holds (port . writer), unless it is into a
+;; char-writer, whose print ports know it: a user print-method reached mid-stream is
+;; handed that Writer, as on the JVM, with the port flushed first when it is not the
+;; Writer's own, so its writes land in order.
 (define pr-sink (sa-make-fresh-parameter #f))
 (define (writer-direct-port w)
-  (and (jhost? w) (fx=? sink-pending-live 0)
-       (let ((tag (jhost-tag w)))
-         (cond ((string=? tag "port-writer") (port-writer-port w))
-               ((string=? tag "char-writer") (char-writer-live-port w))
-               (else #f)))))
+  (cond ((char-writer? w)
+         (and (not (jstream-lock w)) (not (sink-holds-half? w)) (char-writer-live-port w)))
+        ((and (jhost? w) (string=? (jhost-tag w) "port-writer"))
+         (let ((port (port-writer-port w))) (and (not (sink-holds-half? port)) port)))
+        (else #f)))
+;; Printing runs the program's code (a print-method, the elements of a lazy seq), so it
+;; cannot hold a char-writer's lock (stream-lock.ss), and the writer's port takes one
+;; thread at a time. A print therefore goes into a port of its own, which hands the text
+;; to the writer a block at a time, under the lock. The writer keeps these ports. One in
+;; use has an OWNER (monitor-self): what that thread writes from inside the print comes
+;; after what the print has written so far (char-writer-own-prints!). One without is
+;; free for the next print.
+(define-record-type jprint
+  (fields (mutable owner) port)
+  (nongenerative jolt-jprint-v1)
+  (sealed #t))
+(define jprint-owner-slot 0)
+(define (make-print-port w)
+  (let ((port (parameterize ((custom-port-buffer-size 4096))
+                (make-custom-textual-output-port "print"
+                  (lambda (s start count) (char-writer-put-block! w s start count) count)
+                  #f #f #f))))
+    ;; what pr-sink-writer hands to a print-method
+    (set-port-name! port w)
+    port))
+(define (char-writer-put-block! w s start count)
+  (when (fx>? count 0)
+    (stream-call w #f
+      (let ((port (char-writer-live-port w)))
+        (put-string port (sink-text w ""))
+        (put-string port s start count)))))
+(define (char-writer-take-print! w)
+  (let ((me (monitor-self)))
+    (let look ((prints (jstream-prints w)))
+      (cond ((null? prints)
+             (let ((print (make-jprint me (make-print-port w))))
+               (let add ()
+                 (let ((old (jstream-prints w)))
+                   (unless (jstream-prints-cas! w old (cons print old)) (add))))
+               print))
+            ((jprint-owner (car prints)) (look (cdr prints)))
+            ((sa-record-cas! (car prints) jprint-owner-slot #f me)
+             (when jolt-mt? (memory-order-acquire))
+             (car prints))
+            (else (look prints))))))
+(define (print-to-char-writer write! w x)
+  (char-writer-live-port w)
+  (char-writer-own-prints! w)
+  (let* ((print (char-writer-take-print! w)) (port (jprint-port print)))
+    (dynamic-wind
+      (lambda () #f)
+      (lambda () (write! port x) (flush-output-port port))
+      (lambda ()
+        (unless (jolt-park-unwinding?)
+          ;; an error cut the print short: what it had written goes to the writer, or
+          ;; nowhere when the writer is what failed
+          (when (fx>? (port-output-index port) 0)
+            (guard (_ (#t #f)) (flush-output-port port))
+            (set-port-output-index! port 0))
+          (when jolt-mt? (memory-order-release))
+          (jprint-owner-set! print #f))))))
+;; What this thread is printing into W goes there now.
+(define (char-writer-hand-over! w)
+  (let each ((prints (jstream-prints w)))
+    (unless (null? prints)
+      (let ((owner (jprint-owner (car prints))))
+        (when (and owner (eq? owner (monitor-self))) (flush-output-port (jprint-port (car prints)))))
+      (each (cdr prints)))))
 (define (writer-block-port w)
   (parameterize ((custom-port-buffer-size 4096))
    (make-custom-textual-output-port "print-method"
@@ -4797,19 +4942,22 @@
       (print-to-writer* print w x)
       (with-print-dup-mode (print-dup-on?) (print-to-writer* print w x))))
 (define (print-to-writer* print w x)
-  (let ((direct (writer-direct-port w)))
-    (if direct
-        (parameterize ((pr-sink (cons direct w))) (print direct x))
-        (let ((p (writer-block-port w)))
-          (parameterize ((pr-sink (cons p w)))
-            (print p x)
-            (flush-output-port p))))))
+  (cond ((and (char-writer? w) (jstream-lock w)) (print-to-char-writer print w x))
+        ((writer-direct-port w)
+         => (lambda (port) (parameterize ((pr-sink (cons port w))) (print port x))))
+        (else
+         (let ((p (writer-block-port w)))
+           (parameterize ((pr-sink (cons p w)))
+             (print p x)
+             (flush-output-port p))))))
 ;; The Writer a user print-method is handed while printing into port p.
 (define (pr-sink-writer p)
-  (let ((s (pr-sink)))
-    (if (and s (eq? (car s) p))
-        (begin (unless (writer-direct-port (cdr s)) (flush-output-port p)) (cdr s))
-        (make-char-writer p))))
+  (let ((w (port-name p)) (s (pr-sink)))
+    (cond ((jstream? w) (flush-output-port p) w)
+          ((and s (eq? (car s) p))
+           (unless (writer-direct-port (cdr s)) (flush-output-port p))
+           (cdr s))
+          (else (make-print-port-writer p)))))
 
 ;; pr and print of one value to *out*, and print-method's :default to a Writer,
 ;; printing into the Writer as they go. A scalar is one small string, written as
@@ -4826,13 +4974,14 @@
        ;; so: an empty string tells which, writing nothing
        (or (jolt-nil? jolt-pprint-write-hook) (jolt-pprint-hook-suppressed)
            (not (jolt-truthy? (jolt-invoke jolt-pprint-write-hook ""))))
-       (fx=? sink-pending-live 0)
        (let ((w (pr-out-writer)))
-         (if (or (iface-method w "write" #f) (and (jhost? w) (not (out-port-writer? w))))
-             (print-to-writer write! w x)
-             (let ((p (current-output-port)))
-               (parameterize ((pr-sink (cons p w))) (write! p x))))
-         #t)))
+         (cond ((or (iface-method w "write" #f) (and (jhost? w) (not (out-port-writer? w))))
+                (print-to-writer write! w x)
+                #t)
+               ((sink-holds-half? (current-output-port)) #f)
+               (else (let ((p (current-output-port)))
+                       (parameterize ((pr-sink (cons p w))) (write! p x)))
+                     #t)))))
 ;; print: pr with *print-readably* off, as converters.ss jolt-print-one sets it
 (define (print-to! p x)
   (let ((prev (virtual-register jolt-vreg-print-readably)) (lv (jolt-locks-held)))
@@ -5237,7 +5386,7 @@
     (let ((m (user-print-method x)))
       (and m
            (let ((port (open-output-string)))
-             (jolt-invoke m x (make-char-writer port))
+             (jolt-invoke m x (make-print-port-writer port))
              (get-output-string port))))))
 
 ;; --- pipes ------------------------------------------------------------------
@@ -5488,7 +5637,7 @@
                 "piped-input"
                 (lambda (bv start count) (pipe-read! (unbox cell) bv start count))
                 #f #f (lambda () #f))))
-    (stream-classed! (make-jhost "in-stream" (vector port #f 0 cell)) "java.io.PipedInputStream")))
+    (stream-classed! (make-jstream "in-stream" (vector port #f 0 cell) (new-stream-lock)) "java.io.PipedInputStream")))
 ;; Writes go to the pipe itself (out-stream-put!); the port serves a writer or
 ;; another stream made over this one, which flushes it.
 (define (make-piped-out-stream)
@@ -5497,7 +5646,7 @@
                 "piped-output"
                 (lambda (bv start count) (pipe-write! (unbox cell) bv start count))
                 #f #f (lambda () #f))))
-    (stream-classed! (make-jhost "out-stream" (vector port #f #f cell #f #f #f #f))
+    (stream-classed! (make-jstream "out-stream" (vector port #f #f cell #f #f #f #f) #f)
                      "java.io.PipedOutputStream")))
 (define byte-pipe-pair
   (make-pipe-pair "java.io.PipedInputStream" "java.io.PipedOutputStream" "Pipe Size <= 0"
@@ -5520,7 +5669,9 @@
 (define (piped-writer? x) (and (jhost? x) (string=? (jhost-tag x) "piped-writer")))
 (define (char-pipe-cell x) (vector-ref (jhost-state x) 0))
 (define (char-pipe x) (unbox (char-pipe-cell x)))
-(define (make-char-pipe-end tag size) (make-jhost tag (vector (box (new-jpipe (make-string 0) size)))))
+;; no lock: the pipe has its own, which a reader that waits gives up
+(define (make-char-pipe-end tag size)
+  (make-jstream tag (vector (box (new-jpipe (make-string 0) size))) #f))
 (define char-pipe-pair
   (make-pipe-pair "java.io.PipedReader" "java.io.PipedWriter" "Pipe size <= 0"
                   piped-reader? piped-writer?

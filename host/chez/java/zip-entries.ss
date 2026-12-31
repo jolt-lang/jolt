@@ -679,7 +679,7 @@
 ;; is cast as the other zip streams cast it (zin-long-arg); another argument
 ;; count has no matching method. Other in-streams keep the skip this replaces.
 (define zipin-prior-skip
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) "skip" #f))
+  (host-method-behind "in-stream" "skip"))
 (define (zipin-skip self . args)
   (let ((z (zipin-of self)))
     (cond
@@ -736,17 +736,21 @@
 ;; 400-402), so JDK 21's NullPointerException carries the message of the failed
 ;; b.length read (probe 2026-09-15).
 (define zipin-prior-read
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) "read" #f))
-(define (zipin-read self . rest)
-  (when (and (= (length rest) 3) (zipin-of self))
-    (let ((b (zin-bytes-arg (car rest))))
-      (zip-int-arg (cadr rest))
-      (zip-int-arg (caddr rest))
-      (when (jolt-nil? b)
-        (in-stream-live-port self)
-        (zip-throw "java.lang.NullPointerException"
-                   "Cannot read the array length because \"b\" is null"))))
-  (apply zipin-prior-read self rest))
+  (host-method-behind "in-stream" "read"))
+(define zipin-read
+  (case-lambda
+    ((self) (zipin-prior-read self))
+    ((self buf) (zipin-prior-read self buf))
+    ((self buf off len)
+     (when (zipin-of self)
+       (let ((b (zin-bytes-arg buf)))
+         (zip-int-arg off)
+         (zip-int-arg len)
+         (when (jolt-nil? b)
+           (in-stream-live-port self)
+           (zip-throw "java.lang.NullPointerException"
+                      "Cannot read the array length because \"b\" is null"))))
+     (zipin-prior-read self buf off len))))
 
 (register-host-methods! "in-stream"
   (list (cons "getNextEntry" (zipin-method "getNextEntry" '(0) zipin-next-entry))

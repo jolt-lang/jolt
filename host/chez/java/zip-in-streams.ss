@@ -38,13 +38,14 @@
 ;; pushback zin): not markable, not piped, no pushback.
 (define (make-zin-stream z)
   (stream-classed!
-   (make-jhost "in-stream"
-               (vector (make-custom-binary-input-port
-                        (zin-fqn z)
-                        (lambda (bv start count) ((zin-read-proc z) z bv start count))
-                        #f #f
-                        (lambda () ((zin-close-proc z) z)))
-                       #f 0 #f #f z))
+   (make-jstream "in-stream"
+                 (vector (make-custom-binary-input-port
+                          (zin-fqn z)
+                          (lambda (bv start count) ((zin-read-proc z) z bv start count))
+                          #f #f
+                          (lambda () ((zin-close-proc z) z)))
+                         #f 0 #f #f z)
+                 (stream-lock-over (zin-inner z)))
    (zin-fqn z)))
 
 ;; in.read(buf, 0, buf.length) on the wrapped stream; -1 at its end.
@@ -195,7 +196,7 @@
 ;; Each override answers for a zip stream and hands any other in-stream to the
 ;; method it replaces.
 (define (zin-prior name)
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) name #f))
+  (host-method-behind "in-stream" name))
 (define zin-prior-available (zin-prior "available"))
 (define zin-prior-skip (zin-prior "skip"))
 (define zin-prior-read (zin-prior "read"))
@@ -208,12 +209,14 @@
 ;; A method NAME of zip streams that takes one of ARITIES arguments; F gets the
 ;; stream, its zin record and the arguments.
 (define (zin-method name arities prior f)
+  (define (call self z args)
+    (if (memv (length args) arities)
+        (apply f self z args)
+        (no-method-throw name self (length args))))
   (host-arity-over prior arities
-    (lambda (self . args)
-      (let ((z (zin-of self)))
-        (cond ((not z) (apply prior self args))
-              ((memv (length args) arities) (apply f self z args))
-              (else (no-method-throw name self (length args))))))))
+    (case-lambda
+      ((self) (let ((z (zin-of self))) (if z (call self z '()) (prior self))))
+      ((self . args) (let ((z (zin-of self))) (if z (call self z args) (apply prior self args)))))))
 
 ;; A byte[] argument of a call that took its overload: nil passes.
 (define (zin-bytes-arg b)
