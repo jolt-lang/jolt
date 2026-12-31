@@ -563,7 +563,7 @@
                      ;; Same acceptance logic as ac-try-give!'s body
                      (cond
                        ((async-chan-xrf ch)
-                        (let ((r (ac-xrf-apply ch v)))
+                        (let ((r (ac-xrf-step! ch v #t)))
                           (when (jolt-reduced? r) (ac-close! ch))))
                        (else
                         (case (async-chan-kind ch)
@@ -638,23 +638,39 @@
           ((null? (cdr args)) (car args))                     ; completion
           (else (ac-buf-give! ch (cadr args)) (car args)))))  ; step
 
-;; run the transducer step (or completion) guarded by the channel's ex-handler:
-;; if the xform throws and exh returns non-nil, that value is added to the buffer.
-(define (ac-xrf-apply ch . v) (apply ac-xrf-apply* ch (async-chan-xrf ch) v))
-(define (ac-xrf-apply* ch xrf . v)
+;; Run one value through the channel's transducer, or its completion. Both run
+;; under the channel's mutex. A throw goes to the channel's ex-handler, whose
+;; non-nil answer is added to the buffer; a channel without one has core.async's
+;; default, which hands the exception to the thread's uncaught-exception handler
+;; and adds nothing. Either way the put is done. The answer is what the step
+;; answered, for the caller to test for `reduced`.
+;;
+;; An ex-handler that throws raises out of the put it was running for, unless
+;; that put belongs to someone else (OTHERS?): a pending put runs on the thread
+;; whose take made room for it, which must get its own value, not that exception.
+(define (ac-xrf-step! ch v others?)
+  (guard (e (#t (ac-xrf-failed! ch e others?)))
+    (jolt-invoke (async-chan-xrf ch) ch v)))
+(define (ac-xrf-complete! ch xrf)
+  (guard (e (#t (ac-xrf-failed! ch e #t)))
+    (jolt-invoke xrf ch)))
+(define (ac-xrf-failed! ch e others?)
   (let ((exh (async-chan-exh ch)))
-    ;; The handler is jolt code and takes a THROWABLE, so the raised condition
-    ;; has to be unwrapped exactly as a catch clause would — jolt-throw raises a
-    ;; &jolt-throw condition wrapping the value, and handing that straight to the
-    ;; handler delivers an opaque #object[:object] whose ex-data, ex-message and
-    ;; class are all nil. The future path (concurrency.ss) already unwraps; this
-    ;; was the one site that did not.
-    (guard (e (#t (if exh
-                      (let ((else (jolt-invoke exh (jolt-unwrap-throw e))))
-                        (unless (jolt-nil? else) (ac-buf-give! ch else))
-                        (async-chan-xrf ch))   ; treat as non-reduced
-                      (raise e))))
-      (apply jolt-invoke xrf ch v))))
+    (cond
+      ((not exh) (ac-owe-uncaught! e))
+      (others? (guard (e (#t (ac-owe-uncaught! e))) (ac-ex-handle! ch exh e)))
+      (else (ac-ex-handle! ch exh e)))
+    #f))
+;; the handler is jolt code and takes the throwable, unwrapped as a catch
+;; clause unwraps it
+(define (ac-ex-handle! ch exh e)
+  (let ((else (jolt-invoke exh (jolt-unwrap-throw e))))
+    (unless (jolt-nil? else) (ac-buf-give! ch else))))
+;; The uncaught-exception handler is user code that may use this channel or wait
+;; on another, so it runs as an on-caller callback does, on this thread once the
+;; channel's mutex is let go (async-dispatch.ss).
+(define (ac-owe-uncaught! e) (ac-callback! ac-xrf-uncaught! e #t))
+(define (ac-xrf-uncaught! e) (async-report-uncaught! "a channel's transducer" e))
 
 (define (ac-make cap kind xrf) (make-async-chan (make-mutex) (jolt-make-cv) (ac-qnew) cap kind #f xrf 0 #f '() '() 0))
 (define (ac-make/exh cap kind exh buf)
@@ -707,8 +723,7 @@
     (and xrf (async-chan-closed? ch) (null? (async-chan-alt-putters ch))
          (begin
            (async-chan-xrf-set! ch #f)
-           (guard (e (#t (async-report-uncaught! "transducer completion on close!" e)))
-             (ac-xrf-apply* ch xrf))
+           (ac-xrf-complete! ch xrf)
            #t))))
 (define (jolt-async-close! ch) (ac-locked ch (ac-close! ch)))
 
@@ -744,14 +759,14 @@
            ;; parks and notify applies it once a take makes room. The xform step
            ;; may overfill transiently (e.g. mapcat); the NEXT put waits again.
            (if (< (ac-qlen ch) (async-chan-cap ch))
-               (let ((r (ac-xrf-apply ch v)))
+               (let ((r (ac-xrf-step! ch v #f)))
                  (when (jolt-reduced? r) (ac-close! ch))
                  #t)
                (ac-park-putter! ch v))
            ;; Unbuffered with xform: apply immediately (output goes to rendezvous
            ;; queue). A dropping or sliding buffer too: ac-buf-give! drops or
            ;; slides what the xform yields, so a put never waits.
-           (let ((r (ac-xrf-apply ch v)))
+           (let ((r (ac-xrf-step! ch v #f)))
              (when (jolt-reduced? r) (ac-close! ch))
              #t)))
       (else
@@ -878,7 +893,7 @@
     ((async-chan-xrf ch) (if (and (ac-bounded? ch)
                             (>= (ac-qlen ch) (async-chan-cap ch)))
                        'full
-                       (let ((r (ac-xrf-apply ch v)))
+                       (let ((r (ac-xrf-step! ch v #f)))
                          (when (jolt-reduced? r) (ac-close! ch)) 'ok)))
     (else
      (case (async-chan-kind ch)
@@ -1252,14 +1267,13 @@
 ;; conveys its value once then closes (a nil result just closes). Dynamic bindings
 ;; are conveyed (Chez inherits the thread-parameter at fork; we install explicitly).
 
-;; Print an uncaught-exception report to stderr — the JVM routes a thread body's
-;; throw to the default uncaught-exception handler; silence here made a throwing
-;; worker indistinguishable from one that returned nil. Reporting failures are
-;; themselves swallowed (a worker must never die reporting).
+;; A throw nothing caught, in a go block, a thread body, a callback or a channel's
+;; transducer: to the thread's uncaught-exception handler, as core.async leaves it
+;; to the thread the code runs on, or printed under WHERE when there is none. It
+;; never raises (concurrency.ss jolt-thread-uncaught!): a worker must not die
+;; reporting.
 (define (async-report-uncaught! where e)
-  (guard (_ (#t #f))
-    (display (string-append "Exception in " where ":\n") (current-error-port))
-    (jolt-report-throwable e (current-error-port)))
+  (jolt-thread-uncaught! (current-thread-handle) e (string-append "Exception in " where ":\n"))
   #f)
 
 ;; shared nil-put guard (was pasted at three put sites)
