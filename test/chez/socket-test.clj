@@ -49,6 +49,17 @@
           n   (.read (.getInputStream client) buf 0 16)]
       (check-eq "roundtrip server->client" (String. buf 0 n "UTF-8") "pong"))))
 
+;; a nil array is refused before the stream is asked anything, closed or not
+(with-pair
+  (fn [server client conn]
+    (let [in (.getInputStream client) out (.getOutputStream client) ^bytes none nil
+          refusals (fn [] (mapv (fn [f] (try (f) (catch NullPointerException e (.getMessage e))))
+                                [#(.read in none) #(.read in none 0 1) #(.write out none) #(.write out none 0 1)]))
+          named (vec (repeat 4 "Cannot read the array length because \"b\" is null"))]
+      (check-eq "a nil array on a socket's streams" (refusals) named)
+      (.close client)
+      (check-eq "a nil array on a closed socket's streams" (refusals) named))))
+
 ;; hostname resolution (gethostbyname path)
 (let [server (java.net.ServerSocket. 0)
       client (java.net.Socket. "localhost" (.getLocalPort server))]
