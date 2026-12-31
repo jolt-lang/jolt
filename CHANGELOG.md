@@ -165,6 +165,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   function that takes a `^Record`, a built binary evaluated it twice; with
   `JOLT_TRACE=0` a hot method evaluated its own again, which also changed the class of a
   `reify` made in one.
+- A binary whose only `eval` was in the `load-time-value` of a function nothing calls was
+  built without a compiler, and raised as it started.
 - **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
   `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
   nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`

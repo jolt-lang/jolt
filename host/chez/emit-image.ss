@@ -710,7 +710,7 @@
          (refs (ei-timed "emit: dce-refs" (lambda () (dce-app-refs ir str)))))
     (dce-rec-with-sites
       (if fqn
-          (dce-rec #f fqn refs str (dce-def-init-runs? ir))
+          (dce-rec #f fqn refs str (dce-def-load-refs ir))
           (dce-rec-kept-in refs str ns))
       (dce-diagnostic-sites ir refs))))
 
