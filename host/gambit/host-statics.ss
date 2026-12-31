@@ -331,4 +331,4 @@
           (else jolt-nil))))
 (register-class-statics! "System"
   (list (cons "getProperty" gambit-get-property)
-        (cons "identityHashCode" (lambda (x) (if (jolt-nil? x) 0 (->num (jolt-identity-hasheq x)))))))
+        (cons "identityHashCode" (lambda (x) (if (jolt-nil? x) 0 (jolt-identity-hasheq x))))))

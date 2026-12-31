@@ -10,7 +10,6 @@
   (:require [jolt.ir :refer [once-captures reduce-ir-children map-ir-children coerce-node thread-bindings letrec?
                               assoc-ir ann-ir keep-mapped keep-bindings keep-pair]]
             [jolt.host :refer [protocol-method-var?]]
-            [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.fold :refer [const-fold scalar-const? kw-callee? get-callee?]]
             [jolt.passes.types.annotations :refer [annotate-numeric-read str-prim-op]]
@@ -1334,25 +1333,6 @@
      (let [env (mk-env unit true strict?)]
        (infer node {} env)
        (vec @(get env :diags))))))
-
-;; A check's :error diagnostics are a compile error. The first one is the
-;; message and names the position; the rest are listed under it, so one compile
-;; reports every call in the form that can never succeed.
-(defn- pos-str [pos]
-  (if (and pos (:line pos)) (str (:line pos) ":" (or (:column pos) "?") ": ") ""))
-
-(defn raise-check-errors!
-  "Throw the positioned :analyze/type-error for the :error-level entries of
-  `diags` (a check-form result), if there are any; else nil."
-  [diags]
-  (let [errs (filterv (fn [d] (= :error (:level d))) diags)]
-    (when (seq errs)
-      (let [d (first errs)
-            msg (apply str (:msg d)
-                       (map (fn [e] (str "\n  also at " (pos-str (:pos e)) (:msg e))) (rest errs)))]
-        (throw (ex-info msg (diagnostic-data :analyze/type-error (:pos d)
-                                             {:jolt.error/errors
-                                              (mapv (fn [e] (select-keys e [:op :argpos :type :msg :pos])) errs)})))))))
 
 (defn infer-body
   "Type `body` under tenv (local-name -> type). Returns [ret-type node' calls],
