@@ -746,15 +746,20 @@
                                          (loop))))
                                    jolt-nil))))
 (define (jx-iter-from-list tag xs) (make-jhost tag (vector (list->vector xs) 0)))
+(define jx-imm-iter-tags '("jx-imm-listitr"))
 (register-seq-arm-last! (lambda (x) (and (jhost? x) (member (jhost-tag x) jx-imm-iter-tags) #t))
   (lambda (it) (let ((rest (list-tail (vector->list (jxi-v it)) (jxi-i it))))
                  (if (null? rest) jolt-nil (list->cseq rest)))))
-;; sets and maps iterate the same way, read-only, each its JDK iterator class
-(define jx-imm-iter-tags '("jx-imm-listitr" "jx-imm-setn-iter" "jx-imm-set12-iter" "jx-imm-mapn-iter"
-                           "jx-absmap-keys-iter" "jx-absmap-values-iter"))
-(for-each (lambda (p)
-            (jx-class! (car p) (cdr p) '("java.util.Iterator"))
-            (alias-host-methods! (car p) "jx-imm-listitr"))
+;; Sets and maps iterate the same way, read-only, each through its own JDK class,
+;; which has Iterator's methods only. TAG is all jx-iter-from-list needs then.
+(define jx-imm-itr-methods
+  (map (lambda (m) (cons m (host-method-ref "jx-imm-listitr" m))) '("hasNext" "next" "remove" "forEachRemaining")))
+(define (jx-register-imm-iter! tag fqn)
+  (jx-class! tag fqn '("java.util.Iterator"))
+  (register-host-methods! tag jx-imm-itr-methods)
+  (register-image-refusal! (list tag) "an iterator is a position in a walk this process is making; write the collection instead")
+  (set! jx-imm-iter-tags (cons tag jx-imm-iter-tags)))
+(for-each (lambda (p) (jx-register-imm-iter! (car p) (cdr p)))
           '(("jx-imm-setn-iter" . "java.util.ImmutableCollections$SetN$SetNIterator")
             ("jx-imm-set12-iter" . "java.util.ImmutableCollections$Set12$1")
             ("jx-imm-mapn-iter" . "java.util.ImmutableCollections$MapN$MapNIterator")

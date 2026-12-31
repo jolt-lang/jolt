@@ -183,8 +183,7 @@
   "it is a view of another collection, which the image would have to share; write the collection itself")
 (register-image-refusal!
   '("jx-unmod-iter" "jx-unmod-entry-iter" "jx-unmod-listiter" "jx-checked-iter" "jx-checked-entry-iter"
-    "jx-checked-listiter" "jx-imm-listitr" "jx-imm-setn-iter"
-    "jx-imm-set12-iter" "jx-imm-mapn-iter" "jx-absmap-keys-iter" "jx-absmap-values-iter"
+    "jx-checked-listiter" "jx-imm-listitr"
     "cd-arraylist-listitr" "cd-vector-listitr" "cd-abstractlist-listitr")
   "an iterator is a position in a walk this process is making; write the collection instead")
 
