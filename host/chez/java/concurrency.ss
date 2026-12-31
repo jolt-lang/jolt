@@ -2645,7 +2645,7 @@
 (define (thread-runnable? x)
   (or (procedure? x) (var-cell? x) (keyword? x) (jolt-symbol? x)
       (jolt-truthy? (instance-check "java.lang.Runnable" x))
-      (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "ifn?") x))
+      (jolt-ifn-value? x)
       (and (iface-method x "run" #f) #t)))
 ;; What Thread.run calls: the target, or #f without one. runnable->thunk and not
 ;; the target itself, since Thread(Runnable) takes any Runnable on the JVM: a

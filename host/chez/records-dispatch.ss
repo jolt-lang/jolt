@@ -768,7 +768,7 @@
         ;; than handing back a value the caller then fails to invoke.
         ((and (string=? method-name "fn") (null? rest))
          (let ((v (var-cell-deref obj)))
-           (if (jolt-truthy? (jolt-invoke1 (var-deref "clojure.core" "ifn?") v))
+           (if (jolt-ifn-value? v)
                v
                (jolt-throw
                 (jolt-host-throwable

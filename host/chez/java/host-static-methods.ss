@@ -1740,6 +1740,9 @@
         (else (throw-jvm 'ClassCastException
                          (string-append "class " (jolt-class-name x)
                                         " cannot be cast to class java.lang.CharSequence")))))
+(let ((statics (list (cons "compare" (lambda (a b) (jolt-str-compare (rx-charseq->string a) (rx-charseq->string b)))))))
+  (register-class-statics! "CharSequence" statics)
+  (register-class-statics! "java.lang.CharSequence" statics))
 (register-class-statics! "String"
   (list (cons "CASE_INSENSITIVE_ORDER" string-ci-comparator)
         (cons "valueOf" string-value-of)
@@ -1916,7 +1919,9 @@
   ;; chez-condition-exc-class hands over), where (Class/forName "String") is a
   ;; ClassNotFoundException on the JVM. Every class the graph models answers,
   ;; interfaces included — the set resolve answers for.
-  (and (forname-qualified? nm)
+  (and (or (forname-qualified? nm)
+           ;; a class made in a namespace whose name has no dot: user$reify__12
+           (and (jch-fn-class-name? nm) (jch-known-exact? nm)))
        (or (hashtable-ref class-statics-tbl nm #f)
            (hashtable-ref class-ctors-tbl nm #f)
            ;; a class whose host shim loads on first reference: forName is one

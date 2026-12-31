@@ -253,6 +253,7 @@
                 (and (not (hashtable-contains? jvm-class-parents name))
                      (begin
                        (jch-row-set!/locked name supers)
+                       (hashtable-set! jch-inner-set name #t)
                        (hashtable-delete! jch-closure-cache name)
                        (hashtable-delete! jch-tags-cache name)
                        (hashtable-delete! jch-ancestor-cache name)
@@ -745,7 +746,8 @@
 ;; visibility table below (package-private contributes nothing, private its own
 ;; bit); a nested class — a $ in a modeled name — is STATIC unless it is marked
 ;; INNER below (an instance-bound or anonymous class, which the JVM reports
-;; without the bit: TreeMap$Values, AbstractMap$2); INTERFACE implies ABSTRACT the
+;; without the bit: TreeMap$Values, AbstractMap$2) or Clojure's: a type named A$B, a
+;; reify's or a proxy's class is written in no other; INTERFACE implies ABSTRACT the
 ;; way javac emits it; and FINAL / ABSTRACT / ENUM come from the marks below.
 ;;
 ;; The lists were derived by probing the reference JVM for every java.* class and
@@ -786,14 +788,20 @@
 ;; The bitmask for `name`, resolving a simple name to its FQN first so
 ;; (.getModifiers String) and (.getModifiers java.lang.String) agree.
 (define (jch-modifiers name)
-  (let ((n (if (jch-known? name) (jch-fqn-of-simple name) name)))
-    (+ (hashtable-ref jch-visibility-tbl n jch-mod-public)
-       (if (and (str-has-dollar? n) (jch-known-exact? n) (not (hashtable-ref jch-inner-set n #f)))
-           jch-mod-static 0)
-       (if (jch-final? n) jch-mod-final 0)
-       (if (jch-interface? n) jch-mod-interface 0)
-       (if (jch-abstract? n) jch-mod-abstract 0)
-       (if (jch-enum? n) jch-mod-enum 0))))
+  (let* ((n (if (jch-known? name) (jch-fqn-of-simple name) name))
+         (parts (hsc-array-parts n)))
+    (if (or parts (member n jclass-primitive-names))
+        ;; an array class is as visible as what it holds
+        (+ (hashtable-ref jch-visibility-tbl (if parts (car parts) n) jch-mod-public) jch-mod-final jch-mod-abstract)
+        (+ (hashtable-ref jch-visibility-tbl n jch-mod-public)
+           (if (and (str-has-dollar? n) (jch-known-exact? n) (not (hashtable-ref jch-inner-set n #f))
+                    (not (hashtable-ref chez-deftype-tag-set n #f)))
+               jch-mod-static 0)
+           ;; a fn's class has no row
+           (if (or (jch-final? n) (and (jch-fn-class-name? n) (not (jch-known-exact? n)))) jch-mod-final 0)
+           (if (jch-interface? n) jch-mod-interface 0)
+           (if (jch-abstract? n) jch-mod-abstract 0)
+           (if (jch-enum? n) jch-mod-enum 0)))))
 (for-each jch-mark-final!
           '(
             "java.lang.Boolean" "java.lang.Byte" "java.lang.Character"
@@ -801,14 +809,13 @@
             "java.lang.Integer" "java.lang.Long" "java.lang.Math"
             "java.lang.Short" "java.lang.String" "java.lang.StringBuffer"
             "java.lang.StringBuilder"
-            "java.lang.System" "java.math.MathContext" "java.net.URI" "java.net.URLDecoder"
-            "java.net.URLEncoder" "java.time.DayOfWeek"
+            "java.lang.System" "java.math.MathContext" "java.net.URI" "java.time.DayOfWeek"
             "java.time.Duration" "java.time.format.DateTimeFormatter" "java.time.Instant"
             "java.time.LocalDate" "java.time.LocalDateTime" "java.time.LocalTime"
             "java.time.Month" "java.time.OffsetDateTime" "java.time.OffsetTime"
             "java.time.Period" "java.time.temporal.ChronoField" "java.time.temporal.ChronoUnit"
             "java.time.Year" "java.time.YearMonth" "java.time.zone.ZoneRules"
-            "java.time.ZonedDateTime" "java.time.ZoneOffset" "java.util.Base64"
+            "java.time.ZonedDateTime" "java.time.ZoneOffset"
             "java.util.Locale" "java.util.regex.Matcher" "java.util.regex.Pattern"
             "java.util.UUID"
             ;; clojure.lang's final classes, from their declarations
@@ -821,6 +828,29 @@
             "clojure.lang.PersistentVector$TransientVector"
             "clojure.lang.PersistentVector$ChunkedSeq" "clojure.lang.PersistentHashMap$NodeSeq"
             "java.lang.Thread$State"
+            "clojure.lang.Atom" "clojure.lang.BigInt" "clojure.lang.ChunkedCons"
+            "clojure.lang.Cons" "clojure.lang.LazySeq" "clojure.lang.Murmur3"
+            "clojure.lang.Var" "com.sun.nio.file.SensitivityWatchEventModifier"
+            "java.lang.ProcessBuilder" "java.lang.RuntimePermission"
+            "java.lang.StackTraceElement" "java.lang.StrictMath" "java.lang.Void"
+            "java.lang.ref.Cleaner" "java.lang.reflect.Array"
+            "java.lang.reflect.Constructor" "java.lang.reflect.Field"
+            "java.lang.reflect.Method" "java.net.NetworkInterface"
+            "java.net.StandardSocketOptions" "java.net.URL"
+            "java.net.UnixDomainSocketAddress" "java.nio.ByteOrder"
+            "java.nio.channels.Channels" "java.nio.charset.StandardCharsets"
+            "java.nio.file.FileSystems" "java.nio.file.Files" "java.nio.file.Paths"
+            "java.nio.file.StandardWatchEventKinds" "java.nio.file.attribute.AclEntry"
+            "java.nio.file.attribute.FileTime"
+            "java.nio.file.attribute.PosixFilePermissions" "java.text.Normalizer"
+            "java.time.MonthDay" "java.time.temporal.IsoFields"
+            "java.time.temporal.JulianFields" "java.time.temporal.TemporalAdjusters"
+            "java.time.temporal.ValueRange" "java.util.Arrays" "java.util.HexFormat"
+            "java.util.Objects" "java.util.Optional" "java.util.Scanner"
+            "java.util.Spliterators" "java.util.SplittableRandom"
+            "java.util.StringJoiner" "java.util.concurrent.ThreadLocalRandom"
+            "java.util.stream.Collectors" "java.util.stream.StreamSupport"
+            "jdk.internal.util.NullableKeyValueHolder" "sun.misc.Signal"
             ))
 (for-each jch-mark-abstract!
           '(
@@ -830,6 +860,23 @@
             "java.lang.ProcessBuilder$Redirect" "java.lang.ref.Reference"
             "java.nio.ByteBuffer" "java.nio.charset.Charset" "java.nio.file.FileSystem"
             "java.time.Clock" "java.time.ZoneId" "java.util.TimeZone"
+            "clojure.lang.AFn" "clojure.lang.AFunction" "clojure.lang.APersistentMap"
+            "clojure.lang.APersistentSet" "clojure.lang.APersistentVector"
+            "clojure.lang.ARef" "clojure.lang.ASeq" "java.io.FilterReader"
+            "java.lang.ClassLoader" "java.lang.Process" "java.lang.reflect.Executable"
+            "java.net.JarURLConnection" "java.net.SocketAddress"
+            "java.net.URLConnection" "java.nio.CharBuffer"
+            "java.nio.channels.FileChannel" "java.nio.channels.FileLock"
+            "java.nio.channels.SelectableChannel"
+            "java.nio.channels.ServerSocketChannel" "java.nio.channels.SocketChannel"
+            "java.nio.channels.spi.AbstractInterruptibleChannel"
+            "java.nio.channels.spi.AbstractSelectableChannel"
+            "java.nio.charset.CharsetDecoder" "java.nio.charset.CharsetEncoder"
+            "java.nio.file.FileStore"
+            "java.nio.file.attribute.UserPrincipalLookupService"
+            "java.nio.file.spi.FileSystemProvider" "java.text.Format"
+            "java.text.NumberFormat" "java.util.Dictionary"
+            "java.util.concurrent.AbstractExecutorService"
             ))
 ;; the ENUM bit is set by java/enums.ss as each enum is declared
 ;; the package-private classes the graph models (probed): the four transient

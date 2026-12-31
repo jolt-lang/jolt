@@ -4649,21 +4649,23 @@
                      (map (lambda (k) (ctor-obj cls k))
                           (filter (lambda (k) (bitwise-bit-set? mask k)) ctor-arity-probe))))))
       (else (jolt-vector)))))
-;; "java.lang.Object, java.lang.Object" — the parameter list a member's toString
-;; prints between its parens. jolt carries no signatures, so every parameter is an
-;; Object; the COUNT is the part that is real, and it is the part a caller reading
-;; the string is looking for.
-(define (jreflect-param-str n)
-  (if (fx=? n 0) ""
-      (let loop ((k (fx- n 1)) (acc "java.lang.Object"))
-        (if (fx=? k 0) acc (loop (fx- k 1) (string-append acc ", java.lang.Object"))))))
+;; "long,java.lang.Object", the parameter list a member's toString prints between its
+;; parens. jolt has a signature only for the constructor of a program's type, whose fields
+;; it is; any other parameter is an Object, and what is real of such a list is its length.
+(define (jreflect-param-str types)
+  (if (null? types)
+      ""
+      (fold-left (lambda (acc t) (string-append acc "," t)) (car types) (cdr types))))
+(define (jreflect-object-params n) (make-list n "java.lang.Object"))
+(define (ctor-param-types self)
+  (let* ((st (jhost-state self))
+         (fields (map (lambda (f) (or (cadr f) "java.lang.Object")) (chez-type-fields (jclass-name (vector-ref st 0))))))
+    (append fields (jreflect-object-params (fxmax 0 (fx- (vector-ref st 1) (length fields)))))))
 (register-host-methods! "class-ctor"
   (list (cons "getParameterCount" (lambda (self) (->num (vector-ref (jhost-state self) 1))))
         (cons "getParameterTypes"
               (lambda (self)
-                (make-jolt-array (make-vector (vector-ref (jhost-state self) 1)
-                                              (jolt-class-for "java.lang.Object"))
-                                 "java.lang.Class")))
+                (make-jolt-array (list->vector (map jolt-class-for (ctor-param-types self))) "java.lang.Class")))
         (cons "getDeclaringClass" (lambda (self) (vector-ref (jhost-state self) 0)))
         ;; Constructor.getName is the DECLARING CLASS's fully qualified name on
         ;; the JVM, not a member name of its own.
@@ -4680,13 +4682,12 @@
               (lambda (self . args)
                 (apply reflect-construct (vector-ref (jhost-state self) 0)
                        (reflect-varargs args))))
-        ;; the JVM's shape — "public user.Foo(java.lang.Object, java.lang.Object)".
-        ;; It used to print the bare class name, which is also what getName answers,
-        ;; so two constructors of different arity were indistinguishable in output.
+        ;; the JVM's shape, "public user.Foo(long,java.lang.Object)", which tells two
+        ;; constructors of a class apart
         (cons "toString"
               (lambda (self)
                 (string-append "public " (jclass-name (vector-ref (jhost-state self) 0))
-                               "(" (jreflect-param-str (vector-ref (jhost-state self) 1)) ")")))))
+                               "(" (jreflect-param-str (ctor-param-types self)) ")")))))
 (register-str-render! (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "class-ctor")))
                       (lambda (x) (record-method-dispatch x "toString" jolt-nil)))
 

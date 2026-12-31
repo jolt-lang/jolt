@@ -100,10 +100,11 @@
 
 (def-var! "clojure.core" "make-proxy" jolt-make-proxy)
 
-;; a reify form's class in the class graph: the interfaces it implements, a
-;; protocol's among them, and IObj
+;; a reify form's class in the class graph, a final one: the interfaces it implements,
+;; a protocol's among them, and IObj
 (set! reify-class-graph-hook
   (lambda (name keys)
+    (jch-mark-final! name)
     (jch-register-leaf! name
       (append (map proto-iface-name (filter (lambda (k) (not (string=? k "Object"))) keys))
               '("clojure.lang.IObj")))))

@@ -556,8 +556,10 @@
 ;; name, which is what (.f x) then calls; (.-f x) still reads the field. final? is
 ;; a field with no mutability hint, which set! refuses.
 (define chez-type-fields-tbl (make-hashtable string-hash string=?))
+(define (chez-type-fields cls)
+  (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-type-fields-tbl cls '())))
 (define (chez-type-field cls nm)
-  (let ((es (jolt-with-mutex rec-tbl-mu (hashtable-ref chez-type-fields-tbl cls '()))))
+  (let ((es (chez-type-fields cls)))
     (or (assoc nm es)
         ;; another spelling of it: (.my_field x), as jrec-member-field
         (and (pair? es)

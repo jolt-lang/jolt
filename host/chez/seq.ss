@@ -4156,14 +4156,6 @@
 (define (entry-like? e)
   (or (and (pvec? e) (= 2 (pvec-count e)))
       (jolt-host-entry? e)))
-(define (entry-cast-error e)
-  (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                (string-append
-                  "class "
-                  (guard (x (#t "value"))
-                    (let ((c (jolt-class-label e)))
-                      (if (string? c) c (jolt-pr-str e))))
-                  " cannot be cast to class java.util.Map$Entry"))))
 ;; idx picks the half; the flavor says which half, since the JVM has a class for
 ;; each (APersistentMap$KeySeq / $ValSeq).
 (define (entry-seq-part m idx kind)
@@ -4171,7 +4163,7 @@
     (if (jolt-nil? s)
         (list->cseq/k (reverse acc) kind)
         (let ((e (seq-first s)))
-          (unless (entry-like? e) (entry-cast-error e))
+          (unless (entry-like? e) (jolt-cast-throw e "java.util.Map$Entry"))
           (loop (seq-step s) (cons (jolt-nth e idx jolt-nil) acc))))))
 (define (jolt-keys m)
   (cond ((jolt-nil? m) jolt-nil)
