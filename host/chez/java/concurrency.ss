@@ -4582,6 +4582,12 @@
     (jolt-with-mutex (vector-ref st 1)
       (abq-norm! st)
       (let ((q (vector-ref st 3))) (append (car q) (reverse (cdr q)))))))
+;; the same as a walk (jutil-colls.ss walk-on)
+(define (abq-walk self)
+  (let ((st (jhost-state self)))
+    (jolt-with-mutex (vector-ref st 1)
+      (abq-norm! st)
+      (let ((q (vector-ref st 3))) (walk-queue (car q) (cdr q))))))
 (define (abq-deq! st)
   (abq-norm! st)
   (let* ((q (vector-ref st 3)) (out (car q)) (v (car out)))
@@ -4719,12 +4725,13 @@
 ;; are. Its remove takes the element it last returned out of the queue through
 ;; REMOVE-EQ!, by identity; one already gone is left alone.
 ;; State #(queue remove-eq! remaining last has-last?).
-(define (make-bq-itr tag q xs remove-eq!) (make-jhost tag (vector q remove-eq! xs jolt-nil #f)))
+;; XS is a walk (jutil-colls.ss walk-on)
+(define (make-bq-itr tag q xs remove-eq!) (make-jhost tag (vector q remove-eq! (walk-on xs) jolt-nil #f)))
 (define (bqi-left it) (vector-ref (jhost-state it) 2))
 (define (bqi-next! it)
   (let ((st (jhost-state it)) (xs (bqi-left it)))
     (when (null? xs) (throw-jvm (quote NoSuchElementException) jolt-nil))
-    (vector-set! st 2 (cdr xs))
+    (vector-set! st 2 (walk-rest xs))
     (vector-set! st 3 (car xs))
     (vector-set! st 4 #t)
     (car xs)))
@@ -4747,7 +4754,7 @@
           jolt-nil))))
 (define (register-bq-itr! tag class)
   (jx-class! tag class '("java.util.Iterator"))
-  (jx-register! tag 'iter bqi-left #f #f #f)
+  (jx-register! tag 'iter (lambda (it) (walk->list (bqi-left it))) #f #f #f)
   (register-host-methods! tag bq-itr-methods))
 (register-bq-itr! "jx-abq-itr" "java.util.concurrent.ArrayBlockingQueue$Itr")
 (register-bq-itr! "jx-lbq-itr" "java.util.concurrent.LinkedBlockingQueue$Itr")
@@ -4821,7 +4828,7 @@
                           ((self c n) (abq-drain! self c (jnum->exact n)))))
         (cons "iterator" (lambda (self)
           (make-bq-itr (if (string=? (jhost-tag self) "abq") "jx-abq-itr" "jx-lbq-itr")
-                       self (abq-snapshot self) (abq-remover))))
+                       self (abq-walk self) (abq-remover))))
         (cons "toArray" (lambda (self . args) (cd-to-array (abq-snapshot self) args)))
         ;; the tag, not a literal: "lbq" shares this table and must not print as
         ;; an ArrayBlockingQueue.
@@ -4945,11 +4952,14 @@
 ;; elements (jutil-colls.ss)
 (register-jutil-coll! "abq" 'coll abq-snapshot)
 (register-jutil-coll! "lbq" 'coll abq-snapshot)
+(register-jutil-walk! "abq" abq-walk)
+(register-jutil-walk! "lbq" abq-walk)
 (register-jutil-coll! "sync-queue" 'coll (lambda (q) '()))
-;; (seq q), (vec q) over a queue: the same snapshot, head first; (count q) is
-;; the size, without one. A SynchronousQueue holds nothing: nil and 0.
-(register-seq-arm! abq? (lambda (q) (list->cseq (abq-snapshot q))))
+;; (seq q), (vec q) over a queue: its elements as the seq was made, head first;
+;; (count q) is the size, without them. A SynchronousQueue holds nothing: nil and 0.
+(register-seq-arm! abq? (lambda (q) (jutil-ff-seq q (abq-walk q))))
 (register-count-arm! abq? (lambda (q) (vector-ref (jhost-state q) 4)))
+(register-empty-arm! abq? (lambda (q) (fx=? 0 (vector-ref (jhost-state q) 4))))
 (register-seq-arm! sync-queue? (lambda (q) jolt-nil))
 (register-count-arm! sync-queue? (lambda (q) 0))
 

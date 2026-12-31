@@ -1380,29 +1380,86 @@
 ;; insertion order for iteration (seq/keySet/values/entrySet render
 ;; deterministically; the JVM's hash order is arbitrary, insertion order is the
 ;; deterministic superset jolt's small maps already use).
-;; The slot holds the keys newest first, as a plain list, until the map's first
-;; removal of a key that is not its newest (jolt-lfm8p: filtering the list then
-;; made every such remove linear in the map). Such a removal turns the slot into
-;; an hm-idx: the keys as cells (key . live?), newest first, and a table from key
-;; to cell. remove clears its key's cell and drops it from the table, a new key
-;; pushes a cell, and a walk keeps the live cells, so a returning key sits where
-;; it was last inserted, as before. Dead cells are swept once they outnumber live
-;; keys, keeping remove amortized O(1). A map that never removes, or only pops its
-;; newest key, keeps the plain list and pays nothing for this.
-(define-record-type hm-idx (fields (mutable cells) index (mutable dead)))
+;; The slot holds the keys newest first, as a plain list, until the map needs more of
+;; them: a walk of a large one (hm-keys-walk), which must not turn the list round each
+;; time it begins, or the removal of a key that is not the newest, for which filtering
+;; the list would be linear in the map. From then on it is an hm-order: OLD, the keys a
+;; walk has turned, oldest first, and NEW, those put since, newest first. A walk begins
+;; at OLD, and turns NEW behind it only when there are more in NEW, so that turning keeps
+;; a put amortized O(1). A removal takes a key off either end. The first one that finds
+;; its key at neither makes INDEX, and from there the lists hold cells (key . live?) and
+;; INDEX the cell of each key: a removal clears its key's cell and a walk passes it by,
+;; so a returning key sits where it was last inserted. Dead cells are swept once they
+;; outnumber live keys, keeping a removal amortized O(1). A small map that never removes
+;; keeps the plain list and pays nothing for this.
+;; Two threads may walk one map that neither writes, so a walk that turns the lists makes
+;; a new hm-order and stores it whole; only a put or a removal writes one in place.
+(define-record-type hm-order
+  (fields (mutable old) (mutable n-old) (mutable new) (mutable n-new) (mutable index) (mutable dead)))
 (define (hm-ord self) (vector-ref (jhost-state self) 1))
 (define (hm-ord! self v) (vector-set! (jhost-state self) 1 v))
-(define (hm-idx-live-keys o)            ; oldest first
-  (let loop ((cs (hm-idx-cells o)) (acc '()))
-    (cond ((null? cs) acc)
-          ((cdar cs) (loop (cdr cs) (cons (caar cs) acc)))
-          (else (loop (cdr cs) acc)))))
-(define (hm-idx-sweep! o)
-  (hm-idx-cells-set! o (filter cdr (hm-idx-cells o)))
-  (hm-idx-dead-set! o 0))
-(define (hm-list->idx self ks)          ; ks newest first, all live
+;; the keys (or cells) CS, dead ones left out, ahead of ACC in the opposite order
+(define (hm-turn cs ix acc)
+  (cond ((null? cs) acc)
+        ((and ix (not (cdar cs))) (hm-turn (cdr cs) ix acc))
+        (else (hm-turn (cdr cs) ix (cons (car cs) acc)))))
+(define (hm-order-turned o)
+  (let* ((ix (hm-order-index o))
+         (old (hm-turn (hm-turn (hm-order-old o) ix '()) ix (hm-turn (hm-order-new o) ix '()))))
+    (make-hm-order old (length old) '() 0 ix 0)))
+;; the map's hm-order, with OLD no shorter than NEW
+(define (hm-order-to-walk self)
+  (let ((o (hm-ord self)))
+    (define (keep! o) (memory-order-release) (hm-ord! self o) o)
+    (cond ((not (hm-order? o)) (keep! (make-hm-order (reverse o) (hashtable-size (hm-tbl self)) '() 0 #f 0)))
+          ((fx>? (hm-order-n-new o) (hm-order-n-old o)) (keep! (hm-order-turned o)))
+          (else o))))
+;; the live keys, oldest first, as a walk (jutil-colls.ss walk-on)
+(define (hm-order-walk o)
+  (let ((ks (walk-queue (hm-order-old o) (hm-order-new o))))
+    (if (hm-order-index o) (walk-project (lambda (c) (if (cdr c) (car c) walk-skip)) ks) ks)))
+;; what F answers of each of them, in a list
+(define (hm-order-map f o)
+  (let ((ix (hm-order-index o)))
+    (define (onto cs acc)
+      (cond ((null? cs) acc)
+            ((not ix) (onto (cdr cs) (cons (f (car cs)) acc)))
+            ((cdar cs) (onto (cdr cs) (cons (f (caar cs)) acc)))
+            (else (onto (cdr cs) acc))))
+    (onto (reverse (hm-order-old o)) (onto (hm-order-new o) '()))))
+(define (hm-order-index! self o)
   (let ((ix (hm-like-table self)))
-    (make-hm-idx (map (lambda (k) (let ((c (cons k #t))) (hashtable-set! ix k c) c)) ks) ix 0)))
+    (define (cells ks) (map-flat (lambda (k) (let ((c (cons k #t))) (hashtable-set! ix k c) c)) ks))
+    (hm-order-old-set! o (cells (hm-order-old o)))
+    (hm-order-new-set! o (cells (hm-order-new o)))
+    (hm-order-index-set! o ix)
+    ix))
+;; takes K, which SAME? knows its own by, out of the order
+(define (hm-order-drop! self o k same?)
+  (define (pop-new!)
+    (hm-order-new-set! o (cdr (hm-order-new o))) (hm-order-n-new-set! o (fx- (hm-order-n-new o) 1)))
+  (define (pop-old!)
+    (hm-order-old-set! o (cdr (hm-order-old o))) (hm-order-n-old-set! o (fx- (hm-order-n-old o) 1)))
+  (define (drop-cell! ix)
+    (let ((c (hashtable-ref ix k #f)) (new (hm-order-new o)) (old (hm-order-old o)))
+      (when c
+        (hashtable-delete! ix k)
+        (set-cdr! c #f)
+        (cond ((and (pair? new) (eq? c (car new))) (pop-new!))
+              ;; the dead ones behind it go too, so that a walk begins at a live key
+              ((and (pair? old) (eq? c (car old)))
+               (let loop ()
+                 (pop-old!)
+                 (when (and (pair? (hm-order-old o)) (not (cdar (hm-order-old o)))) (loop))))
+              (else
+               (hm-order-dead-set! o (fx+ (hm-order-dead o) 1))
+               (when (fx>? (hm-order-dead o) (fx+ (hashtable-size (hm-tbl self)) 32))
+                 (hm-ord! self (hm-order-turned o))))))))
+  (let ((new (hm-order-new o)) (old (hm-order-old o)) (ix (hm-order-index o)))
+    (cond (ix (drop-cell! ix))
+          ((and (pair? new) (same? (car new) k)) (pop-new!))
+          ((and (pair? old) (same? (car old) k)) (pop-old!))
+          (else (drop-cell! (hm-order-index! self o))))))
 ;; slot 3 is a ConcurrentHashMap's claims (chm-claim!); '() elsewhere
 (define (hm-state tbl ord) (vector tbl ord 0 '()))
 ;; A ConcurrentHashMap's state adds slot 4, its private monitor, which every
@@ -1457,10 +1514,11 @@
     (if (hm-weak? self)
         (hm-ord! self (list 'v))
         (let ((o (hm-ord self)))
-          (if (hm-idx? o)
-              (let ((c (cons k #t)))
-                (hashtable-set! (hm-idx-index o) k c)
-                (hm-idx-cells-set! o (cons c (hm-idx-cells o))))
+          (if (hm-order? o)
+              (let ((ix (hm-order-index o)))
+                (hm-order-n-new-set! o (fx+ (hm-order-n-new o) 1))
+                (hm-order-new-set! o (cons (if ix (let ((c (cons k #t))) (hashtable-set! ix k c) c) k)
+                                           (hm-order-new o))))
               (hm-ord! self (cons k o)))))))
 ;; values compare as the map's keys do: by identity in an IdentityHashMap
 (define (hm-veq? self a b)
@@ -1484,27 +1542,10 @@
   ;; equivalence (two equal keys are two keys in an IdentityHashMap).
   (if (hm-weak? self)
       (hm-ord! self (list 'v))
-      (let ((o (hm-ord self)))
-        (if (hm-idx? o)
-            (let ((c (hashtable-ref (hm-idx-index o) k #f)))
-              (when c
-                (hashtable-delete! (hm-idx-index o) k)
-                (if (eq? c (car (hm-idx-cells o)))
-                    (hm-idx-cells-set! o (cdr (hm-idx-cells o)))
-                    (let ((n (fx+ (hm-idx-dead o) 1)))
-                      (set-cdr! c #f)
-                      (hm-idx-dead-set! o n)
-                      (when (fx>? n (fx+ (hashtable-size (hm-tbl self)) 32)) (hm-idx-sweep! o))))))
-            (cond ((null? o))
-                  (((hashtable-equivalence-function (hm-tbl self)) (car o) k) (hm-ord! self (cdr o)))
-                  (else
-                   ;; k's entry is still in the list: index the rest, then k's
-                   ;; cell goes dead like any later removal's
-                   (let* ((ix (hm-list->idx self o)) (c (hashtable-ref (hm-idx-index ix) k #f)))
-                     (hashtable-delete! (hm-idx-index ix) k)
-                     (set-cdr! c #f)
-                     (hm-idx-dead-set! ix 1)
-                     (hm-ord! self ix))))))))
+      (let ((o (hm-ord self)) (same? (hashtable-equivalence-function (hm-tbl self))))
+        (cond ((null? o))
+              ((and (pair? o) (same? (car o) k)) (hm-ord! self (cdr o)))
+              (else (hm-order-drop! self (hm-order-to-walk self) k same?))))))
 (define (hm-clear! self)
   (when hm-detach-hook (hm-detach-hook self hm-detach-hook))
   (hm-bump! self)
@@ -1530,7 +1571,19 @@
       (map-flat cdr (list-sort (lambda (a b) (< (car a) (car b)))
                           (map-flat (lambda (k) (cons (hm-hash k) k)) (vector->list (hashtable-keys (hm-tbl self))))))
       (let ((o (hm-ord self)))
-        (if (hm-idx? o) (hm-idx-live-keys o) (reverse o)))))
+        (if (hm-order? o) (hm-order-map jutil-identity o) (reverse o)))))
+;; The map's keys as a walk (jutil-colls.ss walk-on), taken under its lock where
+;; hm-keys-ordered is. A small map's are read whole, and so are a WeakHashMap's.
+(define (hm-reads-whole? self) (or (fx<=? (hashtable-size (hm-tbl self)) 64) (hm-weak? self)))
+(define (hm-keys-walk self)
+  (define (walk) (hm-order-walk (hm-order-to-walk self)))
+  (cond ((hm-reads-whole? self) (hm-keys-ordered self))
+        ((hm-chm? self) (with-chm self (walk)))
+        ((hm-props? self) (with-props self (walk)))
+        (else (walk))))
+;; what F answers of each key, as a walk
+(define (hm-keys-walk-map self f)
+  (if (hm-reads-whole? self) (hm-keys-ordered-map self f) (walk-project f (hm-keys-walk self))))
 ;; (map f (hm-keys-ordered self)) in one pass: the newest-first key list folds
 ;; straight into an oldest-first result, with no reversed copy to map over.
 ;; Under the map's lock where hm-keys-ordered takes one.
@@ -1539,11 +1592,8 @@
     (if (hm-weak? self)
         (map f (hm-keys-ordered* self))
         (let ((o (hm-ord self)))
-          (if (hm-idx? o)
-              (let loop ((cs (hm-idx-cells o)) (acc '()))
-                (cond ((null? cs) acc)
-                      ((cdar cs) (loop (cdr cs) (cons (f (caar cs)) acc)))
-                      (else (loop (cdr cs) acc))))
+          (if (hm-order? o)
+              (hm-order-map f o)
               (let loop ((ks o) (acc '()))
                 (if (null? ks) acc (loop (cdr ks) (cons (f (car ks)) acc))))))))
   (cond ((hm-chm? self) (with-chm self (walk)))
@@ -2494,7 +2544,7 @@
         (cons "forEach" (lambda (self f) (jutil-walk-for-each (hs-iterator self) f)))
         (cons "removeIf" (lambda (self pred) (jutil-walk-remove-if (hs-iterator self) pred)))))
 (define (hs-iterator self)
-  (make-jutil-ff-iterator "hashset-iterator" (hs->list self)
+  (make-jutil-ff-iterator "hashset-iterator" (hm-keys-walk self)
                           (lambda (x) (hashtable-delete! (hm-tbl self) x) (hm-drop-key! self x))
                           jutil-identity (jhost-state self) 2))
 (register-jutil-iterator! "hashset-iterator")
@@ -2549,7 +2599,7 @@
 (register-modcount! "hashmap" hm-mc)
 (register-modcount! "jx-weak-hashmap" hm-mc)
 (register-modcount! "jx-identity-hashmap" hm-mc)
-(register-seq-arm! hs-hashset? (lambda (x) (jutil-ff-seq x (hs->list x))))
+(register-seq-arm! hs-hashset? (lambda (x) (jutil-ff-seq x (hm-keys-walk x))))
 
 ;; the HashMap family and HashSet are a java.util.Map / Set to =, hash, pr, str
 ;; and reduce-kv (java/jutil-colls.ss), in their insertion order. An ArrayList
@@ -2564,18 +2614,21 @@
 ;; yields the map's own live entries (HashMap$Node, ConcurrentHashMap$MapEntry
 ;; ...), as a LinkedHashMap's already does, not detached MapEntry pairs
 ;; (jolt-12zv0). The entrySet views (jutil-coll-views.ss) build them from the
-;; key order, never back through here.
+;; key order, never back through here. A walk (jutil-colls.ss walk-on).
 (define (hm-seq-entries self)
   (let ((t (jhost-tag self)))
     (if (or (string=? t "hashmap") (string=? t "jx-identity-hashmap") (string=? t "jx-weak-hashmap"))
-        (hm-node-list self)
-        (jutil-coll-elems (record-method-dispatch self "entrySet" jolt-nil)))))
+        (hm-node-walk self)
+        (jutil-coll-walk (record-method-dispatch self "entrySet" jolt-nil)))))
 (register-jutil-coll! "hashmap" 'map hm-entries)
 (register-jutil-coll! "chm" 'map hm-entries)
 (register-jutil-coll! "jx-weak-hashmap" 'map hm-entries)
 (register-jutil-coll! "jx-identity-hashmap" 'map hm-entries)
 (register-jutil-coll! "properties" 'map hm-entries)
 (register-jutil-coll! "hashset" 'set hs->list)
+(for-each (lambda (t) (register-jutil-walk! t hm-seq-entries))
+          '("hashmap" "chm" "jx-weak-hashmap" "jx-identity-hashmap" "properties"))
+(register-jutil-walk! "hashset" hm-keys-walk)
 (register-jutil-coll! "arraylist" 'ralist al->list)
 (register-jutil-coll! "linkedlist" 'list al->list)
 ;; Collection.toArray on the TreeSet / TreeMap views (java/tree-map.ss), which

@@ -352,9 +352,9 @@
 ;; every entry of m in its order, as its entrySet's iterator hands them out: the
 ;; seq of a HashMap (host-static-classes.ss hm-seq-entries), which skips making
 ;; the view and picks the node class once
-(define (hm-node-list m)
+(define (hm-node-walk m)
   (let ((g (hmn-track! m)) (tag (hm-node-tag m)) (t (hm-tbl m)))
-    (hm-keys-ordered-map m (lambda (k) (make-jhost tag (vector m k (hashtable-ref t k jolt-nil) (hmn-gen* g k) g))))))
+    (hm-keys-walk-map m (lambda (k) (make-jhost tag (vector m k (hashtable-ref t k jolt-nil) (hmn-gen* g k) g))))))
 (define hmn-absent (list 'absent))
 (define (hmn-attached? st) (= (vector-ref st 3) (hmn-gen* (vector-ref st 4) (vector-ref st 1))))
 (define (hmn-value n)
@@ -386,14 +386,22 @@
                            (hm-keys-ordered-map (hmv-map v) (lambda (k) (hashtable-ref t k jolt-nil))))))
     (else (lambda (v) (let* ((m (hmv-map v)) (g (hmn-track! m)))
                         (hm-keys-ordered-map m (lambda (k) (hm-node* m k g))))))))
+;; the same as a walk (jutil-colls.ss walk-on), for seq
+(define (hmv-walk kind)
+  (case kind
+    ((key) (lambda (v) (hm-keys-walk (hmv-map v))))
+    ((value) (lambda (v) (let ((t (hm-tbl (hmv-map v))))
+                           (hm-keys-walk-map (hmv-map v) (lambda (k) (hashtable-ref t k jolt-nil))))))
+    (else (lambda (v) (hm-node-walk (hmv-map v))))))
 (define (hmv-has-entry? m e)
   (let ((kv (map-entry-kv e)))
     (and kv (hashtable-contains? (hm-tbl m) (car kv)) (hm-veq? m (cdr kv) (hmv-ref m (car kv))) #t)))
 (define (hmv-remove-key! m k) (jx-call m "remove" (list k)))
-;; HashMap$HashIterator: the key order is the walk, slot 4 the modCount it
-;; expects; next checks it before the end, remove after the IllegalStateException
+;; HashMap$HashIterator: slot 1 is what is left of a walk of the keys, its front read,
+;; slot 4 the modCount it expects; next checks it before the end, remove after the
+;; IllegalStateException
 (define (hmv-iterator kind tag)
-  (lambda (self) (let ((m (hmv-map self))) (make-jhost tag (vector m (hm-keys-ordered m) jutil-iterator-none kind (hm-mc m))))))
+  (lambda (self) (let ((m (hmv-map self))) (make-jhost tag (vector m (walk-on (hm-keys-walk m)) jutil-iterator-none kind (hm-mc m))))))
 (define (hmi-comod! it)
   (let ((st (jhost-state it)))
     (unless (fx=? (vector-ref st 4) (hm-mc (vector-ref st 0))) (jutil-cme!))))
@@ -403,7 +411,7 @@
                        (hmi-comod! self)
                        (let* ((st (jhost-state self)) (ks (vector-ref st 1)))
                          (when (null? ks) (throw-jvm 'NoSuchElementException jolt-nil))
-                         (vector-set! st 1 (cdr ks))
+                         (vector-set! st 1 (walk-rest ks))
                          (vector-set! st 2 (car ks))
                          (hmv-project (vector-ref st 3) (vector-ref st 0) (car ks)))))
         (cons "remove" (lambda (self)
@@ -422,11 +430,11 @@
             (jx-class! (car r) (cadr r) '("java.util.Iterator"))
             (register-host-methods! (car r) hm-iterator-methods)
             (jx-register! (car r) 'iter
-                          (lambda (it) (let ((st (jhost-state it)))
+                          (lambda (it) (let* ((st (jhost-state it)) (ks (walk->list (vector-ref st 1))))
                                          (if (eq? (vector-ref st 3) 'entry)
                                              (let* ((m (vector-ref st 0)) (g (hmn-track! m)))
-                                               (map (lambda (k) (hm-node* m k g)) (vector-ref st 1)))
-                                             (map (lambda (k) (hmv-project (vector-ref st 3) (vector-ref st 0) k)) (vector-ref st 1)))))
+                                               (map-flat (lambda (k) (hm-node* m k g)) ks))
+                                             (map-flat (lambda (k) (hmv-project (vector-ref st 3) (vector-ref st 0) k)) ks))))
                           #f #f #f))
           (apply append
                  (map (lambda (f)
@@ -489,26 +497,29 @@
 ;; the tag OBJECTS seen are few: each is remembered by identity the first time
 ;; the table names it, and after that the arm answers with an assq rather than
 ;; a string hash. Bounded, since a tag read back from an image is a fresh string.
-(define hmv-seq-elems (make-hashtable string-hash string=?))
+(define hmv-seq-walks (make-hashtable string-hash string=?))
 (for-each (lambda (f)
-            (for-each (lambda (k) (hashtable-set! hmv-seq-elems (string-append (car f) (car k)) (hmv-elems (cdr k))))
+            (for-each (lambda (k)
+                        (let ((tag (string-append (car f) (car k))) (walk (hmv-walk (cdr k))))
+                          (register-jutil-walk! tag walk)
+                          (hashtable-set! hmv-seq-walks tag walk)))
                       '(("-keyset" . key) ("-values" . value) ("-entryset" . entry))))
           hm-families)
-(define hmv-seq-seen '())               ; ((tag-object . elems) ...), written under the mutex
+(define hmv-seq-seen '())               ; ((tag-object . walk) ...), written under the mutex
 (define hmv-seq-mu (make-mutex))
-(define (hmv-view-elems x)
+(define (hmv-view-walk x)
   (and (jhost? x)
        (let ((t (jhost-tag x)))
          (and (jx-tag? t)
               (let ((hit (assq t hmv-seq-seen)))
                 (if hit
                     (cdr hit)
-                    (let ((e (hashtable-ref hmv-seq-elems t #f)))
+                    (let ((e (hashtable-ref hmv-seq-walks t #f)))
                       (when (and e (fx<? (length hmv-seq-seen) 16))
                         (jolt-with-mutex hmv-seq-mu (set! hmv-seq-seen (cons (cons t e) hmv-seq-seen))))
                       e)))))))
 (define (hmv-view-mc v) (hm-mc (hmv-map v)))
-(register-seq-arm! hmv-view-elems (lambda (v) (jutil-ff-seq/mc v ((hmv-view-elems v) v) hmv-view-mc)))
+(register-seq-arm! hmv-view-walk (lambda (v) (jutil-ff-seq/mc v ((hmv-view-walk v) v) hmv-view-mc)))
 ;; IdentityHashMap compares by reference wherever the JDK's uses ==: replace's old
 ;; value, what its views hold, and the equals and hashCode of the map, its views and
 ;; its entries (identityHashCode(key) ^ identityHashCode(value), summed). Another map
@@ -606,7 +617,7 @@
           (let ((ks (vector-ref st 1)))
             (and (pair? ks)
                  (let ((v (hashtable-ref t (car ks) wv-absent)))
-                   (vector-set! st 1 (cdr ks))
+                   (vector-set! st 1 (walk-rest ks))
                    (if (eq? v wv-absent)
                        (loop)
                        (let ((kv (cons (car ks) v))) (vector-set! st 4 kv) kv)))))))))
@@ -619,6 +630,17 @@
   (case kind
     ((entry) (lambda (v) (let ((m (hmv-map v))) (map (lambda (kv) (wv-node m (car kv) (cdr kv))) (hm-pairs-ordered m)))))
     (else (hmv-elems kind))))
+;; the same as a walk (jutil-colls.ss walk-on), for seq: each key's value as it is when
+;; its run is read, a key removed by then left out
+(define (wv-walk kind)
+  (lambda (v)
+    (let* ((m (hmv-map v)) (t (hm-tbl m)))
+      (cond ((hm-reads-whole? m) ((wv-elems kind) v))
+            ((eq? kind 'key) (hm-keys-walk m))
+            (else (walk-project (lambda (k)
+                              (let ((x (hashtable-ref t k wv-absent)))
+                                (if (eq? x wv-absent) walk-skip (wv-project kind m k x))))
+                            (hm-keys-walk m)))))))
 (define wv-iterator-methods
   (list (cons "hasNext" (lambda (self) (if (wv-advance! (jhost-state self)) #t #f)))
         (cons "next" (lambda (self)
@@ -648,7 +670,7 @@
                                          (let ((rest (fold-right (lambda (k acc)
                                                                    (let ((v (hashtable-ref t k wv-absent)))
                                                                      (if (eq? v wv-absent) acc (cons (cons k v) acc))))
-                                                                 '() (vector-ref st 1))))
+                                                                 '() (walk->list (vector-ref st 1)))))
                                            (map project (if pending (cons pending rest) rest)))))
                           #f #f #f))
           '(("jx-chm-key-itr" "java.util.concurrent.ConcurrentHashMap$KeyIterator")
@@ -666,7 +688,7 @@
                              (vector-set! st 2 v)
                              old)))))
 (define (wv-iterator kind tag)
-  (lambda (self) (let ((m (hmv-map self))) (make-jhost tag (vector m (hm-keys-ordered m) jutil-iterator-none kind #f)))))
+  (lambda (self) (let ((m (hmv-map self))) (make-jhost tag (vector m (walk-on (hm-keys-walk m)) jutil-iterator-none kind #f)))))
 (define (wv-common kind itr-tag has? remove!)
   ;; hmv-common's view methods over a weakly consistent iterator (later wins)
   (append (hmv-common kind itr-tag has? remove!)
@@ -738,6 +760,7 @@
                       ((entry) (lambda (v e) (hmv-has-entry? (hmv-map v) e)))
                       (else #f))
                     #f)
+      (register-jutil-walk! tag (wv-walk kind))
       (register-image-refusal! (list tag) "a view is a window onto a map this process holds; write the map instead")))
   '(("jx-chm-keyset" "java.util.concurrent.ConcurrentHashMap$KeySetView" key ("java.util.Set" "java.io.Serializable"))
     ("jx-chm-values" "java.util.concurrent.ConcurrentHashMap$ValuesView" value ("java.util.Collection" "java.io.Serializable"))

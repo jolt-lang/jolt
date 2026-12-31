@@ -267,15 +267,18 @@
 (define (v-floor v k) (if (v-desc? v) (v-abs-ceiling v k #t) (v-abs-floor v k #t)))
 (define (v-lower v k) (if (v-desc? v) (v-abs-ceiling v k #f) (v-abs-floor v k #f)))
 
-;; the view's entries in its own order, as a Scheme list: one walk of the tree
-;; from the view's near bound, stopping at its far one
-(define (v-fold v f acc)
-  (let ((r (v-root v)))
+;; the view's entries in its own order: one walk of the tree from the view's near
+;; bound, stopping at its far one. v-fold calls (f k val acc) for each, v-walk answers
+;; what (f k val) does of each as a walk (jutil-colls.ss walk-on), v-entries them all.
+(define (v-between v walk)
+  (let ((sm (tmr-sm (v-root v))))
     (if (v-desc? v)
-        (sc-walk (tmr-sm r) (not (eq? (v-hi v) tm-unbounded)) (v-hi v) (v-hi-incl v) #f
-                 (lambda (k) (not (v-too-low? v k))) f acc)
-        (sc-walk (tmr-sm r) (not (eq? (v-lo v) tm-unbounded)) (v-lo v) (v-lo-incl v) #t
-                 (lambda (k) (not (v-too-high? v k))) f acc))))
+        (walk sm (not (eq? (v-hi v) tm-unbounded)) (v-hi v) (v-hi-incl v) #f (lambda (k) (not (v-too-low? v k))))
+        (walk sm (not (eq? (v-lo v) tm-unbounded)) (v-lo v) (v-lo-incl v) #t (lambda (k) (not (v-too-high? v k)))))))
+(define (v-fold v f acc)
+  (v-between v (lambda (sm start? start incl? asc? keep?) (sc-walk sm start? start incl? asc? keep? f acc))))
+(define (v-walk v f)
+  (v-between v (lambda (sm start? start incl? asc? keep?) (sc-walk-by-leaf sm start? start incl? asc? keep? f))))
 (define (v-entries v)
   (reverse (v-fold v (lambda (k val acc) (cons (make-map-entry k val) acc)) '())))
 (define (v-keys v) (map e-key (v-entries v)))
@@ -426,8 +429,15 @@
     (cond ((member t tm-set-tags) (v-keys v))
           ((member t tm-values-tags) (map e-val (v-entries v)))
           (else (v-live-entries v)))))
+;; the same as a walk, read from the tree as it is now
+(define (tm-walk v)
+  (let ((t (jhost-tag v)))
+    (cond ((member t tm-set-tags) (v-walk v (lambda (k x) k)))
+          ((member t tm-values-tags)
+           (let ((live (tm-live-value (v-root v)))) (v-walk v (lambda (k x) (live k x)))))
+          (else (v-walk v (lambda (k x) (tm-live-entry v (make-map-entry k x))))))))
 ;; (seq v) chunk by chunk, as RT.seq walks the fail-fast iterator (jutil-ff-seq)
-(define (tm-elems-seq v) (jutil-ff-seq v (tm-elems v)))
+(define (tm-elems-seq v) (jutil-ff-seq v (tm-walk v)))
 (define (tm-no-such-element) (throw-jvm 'NoSuchElementException jolt-nil))
 (define (tm-key-or-throw e) (if e (e-key e) (tm-no-such-element)))
 (define (tm-key-or-nil e) (if e (e-key e) jolt-nil))
@@ -652,15 +662,16 @@
 (for-each (lambda (t) (register-host-methods! t treemap-methods)) tm-map-tags)
 
 ;; ---- iterators ---------------------------------------------------------------------------
-;; An iterator over a view walks a snapshot of it taken when the iterator is
+;; An iterator over a view walks the tree as it was when the iterator was
 ;; made, and remove() takes the last element it returned out of the map through
 ;; the view it came from — the JDK idiom for filtering a TreeMap in place. It is
 ;; fail-fast as TreeMap$PrivateEntryIterator is: next checks the end first, then
 ;; the modCount; remove the IllegalStateException first, then the count, and
-;; takes the new count after removing. With the count unchanged the snapshot is
-;; the walk the JDK makes.
-;; State: #(view remaining-entries last-entry-or-#f project expected-modcount root)
-;; where project maps an entry to what next() hands back.
+;; takes the new count after removing. With the count unchanged that tree's walk is
+;; the one the JDK makes.
+;; State: #(view remaining last-entry-or-#f project expected-modcount root), REMAINING
+;; a walk of entries with its front read (jutil-colls.ss walk-on), where project maps an
+;; entry to what next() hands back.
 ;; One tag per JDK iterator class (classes follow tags), all sharing these
 ;; methods: the map's own Entry/Key/ValueIterator, a sub-map's SubMap* and
 ;; DescendingSubMap* iterators, and a sub-map values() view's anonymous one.
@@ -670,7 +681,7 @@
     "treemap-desc-submap-entry-iterator" "treemap-desc-submap-key-iterator"
     "treemap-submap-value-iterator"))
 (define (make-tm-iterator tag v entries project)
-  (let ((r (v-root v))) (make-jhost tag (vector v entries #f project (tmr-expect r) r))))
+  (let ((r (v-root v))) (make-jhost tag (vector v (walk-on entries) #f project (tmr-expect r) r))))
 (define (tmi-ref it i) (vector-ref (jhost-state it) i))
 (define (tmi-set! it i x) (vector-set! (jhost-state it) i x))
 ;; inline: next pays it per element. Unchecked reads (sa-uvector-ref): ST is
@@ -684,7 +695,7 @@
   (let* ((st (jhost-state self)) (es (vector-ref st 1)))
     (when (null? es) (tm-no-such-element))
     (unless (tmi-current-st? st) (jutil-cme!))
-    (vector-set! st 1 (cdr es))
+    (vector-set! st 1 (walk-rest es))
     (vector-set! st 2 (car es))
     ((vector-ref st 3) (car es))))
 ;; iterator-seq's chunk fill (records-dispatch.ss): up to 32 nexts at once
@@ -695,7 +706,7 @@
       (if (or (fx=? j 32) (null? es))
           (begin (tmi-set! it 1 es) (tmi-set! it 2 last) j)
           (begin (vector-set! buf j (project (car es)))
-                 (loop (fx+ j 1) (cdr es) (car es))))))))
+                 (loop (fx+ j 1) (walk-rest es) (car es))))))))
 (define treemap-iterator-methods
   (list (cons "hasNext" (lambda (self) (pair? (vector-ref (jhost-state self) 1))))
         (cons "next" tmi-next)
@@ -720,14 +731,13 @@
 (register-iterator-seq-fill! tm-iterator-tags tmi-fill tmi-next)
 ;; (iterator-seq it) / (seq it): what the iterator has not handed out yet
 (define-jhost-tag-pred (tm-iterator? t) (and (member t tm-iterator-tags) #t))
-(register-seq-arm! tm-iterator?
-                   (lambda (it) (list->cseq (map (tmi-ref it 3) (tmi-ref it 1)))))
+(define (tmi-left it) (map (tmi-ref it 3) (walk->list (tmi-ref it 1))))
+(register-seq-arm! tm-iterator? (lambda (it) (list->cseq (tmi-left it))))
 ;; DESC? is a descendingIterator() call, which on the JDK goes through the
 ;; map's descending key set — a sub-map — even on the map itself.
 (define (tm-iterator v desc?)
   (let* ((t (jhost-tag v))
-         (es (v-entries v))
-         (es (if desc? (reverse es) es))
+         (es (v-walk (if desc? (v-flip v t) v) make-map-entry))
          (kind (cond ((member t tm-set-tags) 'key) ((member t tm-values-tags) 'value) (else 'entry)))
          (sub? (or desc? (v-sub? v)))
          (down? (if desc? (not (v-desc? v)) (v-desc? v)))
@@ -742,18 +752,19 @@
                               "treemap-submap-entry-iterator")))))
     (make-tm-iterator tag v es (case kind
                                  ((key) e-key)
-                                 ((value) (tm-live-value (v-root v)))
+                                 ((value) (let ((live (tm-live-value (v-root v))))
+                                            (lambda (e) (live (e-key e) (e-val e)))))
                                  (else (lambda (e) (tm-live-entry v e)))))))
 ;; a value iterator hands out the value the map holds when next() is called, as
-;; the JDK's (which reads the node) does: the snapshot's while the tree is the
-;; one it was taken from, else the map's for that key
+;; the JDK's (which reads the node) does: the walked tree's X while the map still has
+;; that tree, else the map's for the key K
 (define (tm-live-value r)
-  (let ((sm0 (vector-ref r 0)))
-    (lambda (e)
-      (let ((sm (vector-ref r 0)))
+  (let ((sm0 (tmr-sm r)))
+    (lambda (k x)
+      (let ((sm (tmr-sm r)))
         (if (eq? sm sm0)
-            (e-val e)
-            (let ((x (sc-call sm kw-op-get (e-key e) tm-absent))) (if (eq? x tm-absent) (e-val e) x)))))))
+            x
+            (let ((now (sc-call sm kw-op-get k tm-absent))) (if (eq? now tm-absent) x now)))))))
 
 ;; ---- the NavigableSet surface: TreeSet and a map's key set -------------------------------
 ;; The two differ in add (a key set has no value to put, so it refuses) and in
@@ -869,6 +880,8 @@
 (for-each (lambda (t) (register-jutil-coll! t 'coll tm-elems)) tm-values-tags)
 ;; (seq m) walks the entries (RT.seq over an Iterable); count is size().
 (register-seq-arm! tm-view? tm-elems-seq)
+(for-each (lambda (t) (register-jutil-walk! t tm-walk))
+          (append tm-map-tags tm-set-tags tm-values-tags tm-entryset-tags))
 (register-count-arm! tm-view? v-size)
 ;; get / contains? on a java.util.Map are Map.get / containsKey — so a key the
 ;; ordering cannot compare raises, as it does on the JVM; on a Set, contains? is

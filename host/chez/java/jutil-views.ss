@@ -57,7 +57,7 @@
 ;; last in each walk: these are rare, and HashMap / ArrayList lookups should not
 ;; pay their predicate
 (register-seq-arm-last! (lambda (x) (and (jx-op x 2) #t))
-  (lambda (x) (let ((xs ((jx-op x 2) x))) (if (null? xs) jolt-nil (list->cseq xs)))))
+  (lambda (x) (jutil-ff-seq x ((or (jutil-walk-of x) (jx-op x 2)) x))))
 (register-count-arm-last! (lambda (x) (and (jx-op x 1) #t)) (lambda (x) ((jx-op x 1) x)))
 ;; reduce folds the element list itself (seq.ss jolt-reduce-elems-hook)
 (set! jolt-reduce-elems-hook (lambda (x) (let ((el (jx-op x 2))) (and el (el x)))))
@@ -290,12 +290,22 @@
 
 ;; reads through the wrapped collection, for the jx arms and the registry
 (define (jxw-elems w) (jx-seq-list (jxw-inner w)))
+;; the wrapped collection's walk (jutil-colls.ss walk-on), if it is one that has its own
+(define (jxw-walk w)
+  (let ((c (jxw-inner w))) (if (jutil-coll-kind c) (jutil-coll-walk c) (jx-seq-list c))))
 (define (jxw-count w) (jolt-count (jxw-inner w)))
 ;; an entry set's elements are the entries its iterator hands out: unmodifiable
 (define (jxw-entry-elems w) (map jx-unmod-entry (jxw-elems w)))
 (define (jxw-contains w k) (jolt-contains? (jxw-inner w) k))
 (define (jxw-get w k d) (jolt-get (jxw-inner w) k d))
 (define (jxw-sync-elems w) (jolt-call-with-monitor (jxw-lock w) (lambda () (jxw-elems w))))
+;; a synchronized one's, each run read under the wrapper's lock
+(define (jxw-sync-walk w)
+  (let run ((walk (lambda () (jxw-walk w))))
+    (let locked ((xs (jolt-call-with-monitor (jxw-lock w) (lambda () (walk-on (walk))))))
+      (cond ((null? xs) xs)
+            ((procedure? (cdr xs)) (cons (car xs) (lambda () (run (cdr xs)))))
+            (else (cons (car xs) (locked (cdr xs))))))))
 (define (jxw-sync-count w) (jolt-call-with-monitor (jxw-lock w) (lambda () (jxw-count w))))
 (define (jxw-sync-contains w k) (jolt-call-with-monitor (jxw-lock w) (lambda () (jxw-contains w k))))
 (define (jxw-sync-get w k d) (jolt-call-with-monitor (jxw-lock w) (lambda () (jxw-get w k d))))
@@ -312,11 +322,13 @@
       ;; wherever they are handed out — seq, reduce, into — not only through
       ;; the iterator
       (jx-register! ut kind (if (or map? (eq? family 'entryset)) jxw-entry-elems jxw-elems) jxw-count (and (or map? set?) jxw-contains) (and map? jxw-get))
+      (register-jutil-walk! ut (if (or map? (eq? family 'entryset)) (lambda (w) (walk-project jx-unmod-entry (jxw-walk w))) jxw-walk))
       (when st
         (jx-class! st (string-append "java.util." (list-ref fam 6)))
         (register-host-methods! st (map (lambda (m) (cons (car m) (jx-sync-method family (car m) (cdr m)))) methods))
         (jx-register! st kind jxw-sync-elems jxw-sync-count (and (or map? set?) jxw-sync-contains)
-                      (and map? jxw-sync-get)))))
+                      (and map? jxw-sync-get))
+        (register-jutil-walk! st jxw-sync-walk))))
   jx-families)
 (for-each (lambda (t) (register-host-methods! t (list (cons "remove(int)" jx-sync-remove-at))))
           '("jx-sync-list" "jx-sync-ralist"))

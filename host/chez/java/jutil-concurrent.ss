@@ -242,7 +242,16 @@
 (register-host-methods! "jx-stack" (append vector-methods stack-methods))
 (register-range-remover! "jx-vector" vec-remove-range!)
 (register-range-remover! "jx-stack" vec-remove-range!)
-(for-each (lambda (t) (jx-register! t 'ralist vec-list (lambda (v) (with-vec v (vec-size v))) #f #f))
+;; a run of the elements at a time (jutil-colls.ss walk-on), read under the lock
+(define (vec-walk v)
+  (let run ((i 0))
+    (with-vec v
+      (let* ((al (vec-al v)) (n (al-cnt al)) (e (fxmin n (fx+ i walk-run))))
+        (let loop ((j (fx- e 1)) (acc (if (fx=? e n) '() (lambda () (run e)))))
+          (if (fx<? j i) acc (loop (fx- j 1) (cons (al-ref al j) acc))))))))
+(for-each (lambda (t)
+            (jx-register! t 'ralist vec-list (lambda (v) (with-vec v (vec-size v))) #f #f)
+            (register-jutil-walk! t vec-walk))
           '("jx-vector" "jx-stack"))
 (define (vec-ctor tag)
   (case-lambda
@@ -1047,6 +1056,11 @@
 (jch-register-supers! "java.util.AbstractQueue" '("java.util.AbstractCollection" "java.util.Queue"))
 (register-host-methods! "jx-priority-queue" priority-queue-methods)
 (jx-register! "jx-priority-queue" 'coll pq-list (lambda (p) (pq-n p)) #f #f)
+;; what an iterator hands out, a run at a time (jutil-colls.ss walk-on)
+(register-jutil-walk! "jx-priority-queue"
+  (lambda (p)
+    (let ((q (pq-q p)) (m (pq-mod p)))
+      (walk-index (lambda (i) (unless (fx=? m (pq-mod p)) (jutil-cme!)) (vector-ref q i)) 0 (pq-n p)))))
 (define (pq-copy x cmp) (let ((p (make-jx-pq cmp 1))) (pq-fill! p (jxc-elems x)) p))
 (define (pq-of-collection x)
   (cond ((and (jhost? x) (string=? (jhost-tag x) "jx-priority-queue")) (pq-copy x (pq-cmp-obj x)))
@@ -1181,6 +1195,17 @@
   (with-cl q
     (let loop ((n (cln-prev (cl-tail q))) (acc '()))
       (if (eq? n (cl-head q)) acc (loop (cln-prev n) (cons (cln-item n) acc))))))
+;; the same a run at a time (jutil-colls.ss walk-on), each read under the monitor: the
+;; walk goes on from the last node it read, removed since or not
+(define (cl-walk q)
+  (let run ((at (cl-head q)))
+    (with-cl q
+      (let loop ((at at) (room walk-run))
+        (let ((n (cln-next at)))
+          (cond ((or (not n) (eq? n (cl-tail q))) '())
+                ((eq? (cln-item n) cl-dead) (loop n room))
+                ((fx=? room 0) (lambda () (run at)))
+                (else (let ((x (cln-item n))) (cons x (loop n (fx- room 1)))))))))))
 (define (cl-count q) (with-cl q (let loop ((n (cln-next (cl-head q))) (k 0)) (if (eq? n (cl-tail q)) k (loop (cln-next n) (fx+ k 1))))))
 (define (cl-find q x forward?)
   (let ((end (if forward? (cl-tail q) (cl-head q))))
@@ -1319,6 +1344,8 @@
 (register-host-methods! "jx-cld" cld-methods)
 (jx-register! "jx-clq" 'coll cl-list cl-count #f #f)
 (jx-register! "jx-cld" 'coll cl-list cl-count #f #f)
+(register-jutil-walk! "jx-clq" cl-walk)
+(register-jutil-walk! "jx-cld" cl-walk)
 (for-each (lambda (p)
             (register-class-ctor! (car p) (case-lambda (() (make-jx-clq (cdr p) '())) ((c) (make-jx-clq (cdr p) (ctor-only-collection-elems (car p) c)))))
             (register-class-ctor! (substring (car p) 21 (string-length (car p))) (lookup-class class-ctors-tbl (car p))))
@@ -1467,6 +1494,8 @@
 (jx-class! "jx-cow-list" "java.util.concurrent.CopyOnWriteArrayList" '("java.util.List" "java.util.RandomAccess" "java.lang.Cloneable" "java.io.Serializable"))
 (register-host-methods! "jx-cow-list" cow-list-methods)
 (jx-register! "jx-cow-list" 'ralist cow-list cow-n #f #f)
+(define (cow-walk self) (let ((v (cow-vec self))) (walk-index (lambda (i) (vector-ref v i)) 0 (vector-length v))))
+(register-jutil-walk! "jx-cow-list" cow-walk)
 (register-class-ctor! "java.util.concurrent.CopyOnWriteArrayList"
   (case-lambda (() (make-jx-cow "jx-cow-list" '()))
                ((c) (make-jx-cow "jx-cow-list"
@@ -1732,23 +1761,29 @@
 ;; what the rest of the runtime sees: = / hash / str / seq / count / get / contains?
 ;; (v-size reads the state vector alone, so it needs no tree-map.ss tag)
 (define (cs-base-call f) (lambda (x . args) (apply f (cs-base x) args)))
+;; (seq x) walks the tree it was made from, handing out (of key value)
+(define (cs-walks! tag of) (register-jutil-walk! tag (lambda (x) (v-walk (cs-base x) of))))
 (for-each
   (lambda (r)
     (let* ((base (car r)) (tag (cadr r)) (kind (cadddr r)))
       (cond
         ((eq? kind 'iter)
-         (jx-register! tag 'iter (lambda (it) (map cs-out (map (tmi-ref it 3) (tmi-ref it 1)))) #f #f #f))
+         (jx-register! tag 'iter (lambda (it) (map cs-out (tmi-left it))) #f #f #f))
         ((member base tm-map-tags)
          ;; seq / first / reduce hand out the JDK's SimpleImmutableEntry snapshots
          (jx-register! tag 'map (lambda (m) (map tm-snapshot-entry (v-entries (cs-base m)))) v-size (cs-base-call v-contains?)
-                       (lambda (m k d) (let ((x (v-ref (cs-base m) k))) (if (eq? x tm-absent) d x)))))
+                       (lambda (m k d) (let ((x (v-ref (cs-base m) k))) (if (eq? x tm-absent) d x))))
+         (cs-walks! tag cs-entry-of))
         ((member base tm-set-tags)
-         (jx-register! tag 'set (cs-base-call v-keys) v-size (cs-base-call v-contains?) #f))
+         (jx-register! tag 'set (cs-base-call v-keys) v-size (cs-base-call v-contains?) #f)
+         (cs-walks! tag (lambda (k x) k)))
         ((member base tm-entryset-tags)
          (jx-register! tag 'entries (lambda (v) (map tm-snapshot-entry (v-entries (cs-base v))))
-                       v-size (cs-base-call tm-entry-in?) #f))
+                       v-size (cs-base-call tm-entry-in?) #f)
+         (cs-walks! tag cs-entry-of))
         (else
-         (jx-register! tag 'coll (lambda (v) (map e-val (v-entries (cs-base v)))) v-size #f #f)))))
+         (jx-register! tag 'coll (lambda (v) (map e-val (v-entries (cs-base v)))) v-size #f #f)
+         (cs-walks! tag (lambda (k x) x))))))
   cs-tag-table)
 (jch-register-supers! "java.util.concurrent.ConcurrentMap" '("java.util.Map"))
 (jch-register-supers! "java.util.concurrent.ConcurrentNavigableMap" '("java.util.concurrent.ConcurrentMap" "java.util.NavigableMap"))
