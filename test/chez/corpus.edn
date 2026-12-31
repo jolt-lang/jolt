@@ -4097,6 +4097,7 @@
   {:suite "predicates / types" :label "reversible? smap" :expected "true" :actual "(reversible? (sorted-map :a 1))" :portability :common}
   {:suite "predicates / types" :label "reversible? hmap" :expected "false" :actual "(reversible? (hash-map :a 1))" :portability :common}
   {:suite "predicates / types" :label "indexed? vector" :expected "true" :actual "(indexed? [1])" :portability :common}
+  {:suite "predicates / types" :label "a transient is counted?, a transient vector indexed?, and bounded-count takes one" :expected "'[[true true true true true] [true false false] 4 1 2]" :actual "[(mapv counted? [(transient [1]) (transient {}) (transient {1 2}) (transient #{1}) (transient (zipmap (range 20) (range)))]) (mapv indexed? [(transient [1]) (transient {}) (transient #{1})]) (bounded-count 3 (transient [1 2 3 4])) (bounded-count 3 (transient {1 2})) (count (transient #{1 2}))]"}
   {:suite "predicates / types" :label "counted? vector" :expected "true" :actual "(counted? [1])" :portability :common}
   {:suite "predicates / idents" :label "ident? keyword" :expected "true" :actual "(ident? :a)" :portability :common}
   {:suite "predicates / idents" :label "ident? symbol" :expected "true" :actual "(ident? (quote a))" :portability :common}
