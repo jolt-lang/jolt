@@ -4318,6 +4318,7 @@
   {:suite "reader / anonymous fn literal" :label "a ^long return hint survives #()" :expected "[0 0]" :actual "(do (def B18 18446744073709551616N) [(#((fn ^long [x] x) B18)) (#(let [g (fn ^long [x] x)] (g B18)))])" :portability :common}
   {:suite "reader / anonymous fn literal" :label "a ^double return hint survives #() too" :expected "5.0" :actual "(#((fn ^double [x] x) 5))" :portability :common}
   {:suite "reader / anonymous fn literal" :label "#() still substitutes its params" :expected "[[2 4 6] [:b :a] [1 2 3]]" :actual "[(mapv #(* % 2) [1 2 3]) (#(vector %2 %1) :a :b) ((fn [& xs] (apply #(vec %&) xs)) 1 2 3)]" :portability :common}
+  {:suite "reader / anonymous fn literal" :label "a hint or other metadata on a % is on the name it becomes" :expected "['StringBuilder 'long 'String {:a 1} 'vector :cast]" :actual "(let [[_ _ [f a b c d]] '#(vector ^StringBuilder % ^long %2 ^String %& ^{:a 1} %)] [(:tag (meta a)) (:tag (meta b)) (:tag (meta c)) (meta d) f (try (#(.length ^String %) 5) (catch ClassCastException _ :cast))])" :portability :jvm}
   ;; var-reference cell caching (runtime path): a ref inside a fn caches the
   ;; resolved cell, but stays correct under redefinition (cell root mutated in
   ;; place) and dynamic binding (read goes through the binding-aware path).
