@@ -11867,6 +11867,25 @@
   {:suite "interop / slurp" :label "a char[] is its characters" :expected "[\"héllo\" \"\"]" :actual "[(slurp (char-array \"héllo\")) (slurp (char-array 0))]"}
   {:suite "interop / number parsing" :label "any decimal digit counts, as Character.digit has it" :expected "[3 -12 123 34 3 3 3 255 \"34\" [\"NumberFormatException\" \"For input string: \\\"٣\\\" under radix 2\"] [\"NumberFormatException\" \"For input string: \\\"²\\\"\"] [\"NumberFormatException\" \"For input string: \\\"٣\\\"\"]]" :actual "(let [t (fn [f] (try (f) (catch Throwable e [(.getSimpleName (class e)) (.getMessage e)])))] [(Integer/parseInt \"٣\") (Integer/parseInt \"-१२\") (Long/parseLong \"１２３\") (Long/valueOf \"٣٤\") (Short/parseShort \"٣\") (Byte/parseByte \"٣\") (parse-long \"٣\") (Integer/parseInt \"ｆＦ\" 16) (str (BigInteger. \"٣٤\")) (t #(Integer/parseInt \"٣\" 2)) (t #(Integer/parseInt \"²\")) (t #(Double/parseDouble \"٣\"))])"}
   {:suite "interop / charsets" :label "a character the charset lacks is a ?, not a letter like it" :expected "[[63 63 63 63 63 63 -23 -128] [-16 -77 -15 -93 63 63 63] [63 63 -92 -23] [63 -109 -6 -106 123 63] \"?? é\"]" :actual "(let [f (java.io.File/createTempFile \"jolt\" \"enc\")] (spit f \"đł é\" :encoding \"windows-1252\") [(vec (.getBytes \"đłń日ı∞é€\" \"windows-1252\")) (vec (.getBytes \"đłńŁ日ı∞\" \"ISO-8859-2\")) (vec (.getBytes \"đł€é\" \"ISO-8859-15\")) (vec (.getBytes \"đ日本é\" \"Shift_JIS\")) (let [s (slurp f :encoding \"windows-1252\")] (.delete f) s)])"}
+  {:suite "interop / charsets" :label "a character that iconv's table has elsewhere, or not at all, has the code the JDK gives it"
+   :expected "'[[67 58 92 97 126] \"C:\\\\a~ソ\" [131 92 92] [129 145 92 126 131 202] [92 143 162 183] [49 162 227] \"€\" [97 92 98] \"\\\\\" [true false] [127 127]]"
+   :actual "(let [bs (fn [s cs] (mapv #(bit-and % 255) (.getBytes ^String s ^String cs)))
+      s (fn [bs cs] (String. (byte-array (map unchecked-byte bs)) ^String cs))
+      sjis (.newEncoder (java.nio.charset.Charset/forName \"Shift_JIS\"))]
+  [(bs \"C:\\\\a~\" \"Shift_JIS\")
+   (s [67 58 92 97 126 0x83 0x5C] \"Shift_JIS\")
+   (bs \"ソ\\\\\" \"x-sjis\")
+   (bs \"¢¥‾µ\" \"windows-31j\")
+   (bs \"¥～\" \"EUC-JP\")
+   (bs \"1€\" \"GB18030\")
+   (s [0xA2 0xE3] \"GB18030\")
+   (let [o (java.io.ByteArrayOutputStream.)]
+     (with-open [w (java.io.OutputStreamWriter. o \"Shift_JIS\")] (.write w \"a\\\\b\"))
+     (vec (.toByteArray o)))
+   (slurp (java.io.ByteArrayInputStream. (byte-array [92])) :encoding \"Shift_JIS\")
+   [(.canEncode sjis \"\\\\~\") (.canEncode sjis \"€\")]
+   [(first (bs \"\\u007f\" \"x-MacRoman\")) (int (first (s [127] \"MacRoman\")))]])"
+   :portability :jvm}
   {:suite "interop / charsets" :label "an encoder says so, and refuses" :expected "[false false true [\"UnmappableCharacterException\" \"Input length = 1\"] 2]" :actual "(let [t (fn [f] (try (f) (catch Throwable e [(.getSimpleName (class e)) (.getMessage e)]))) e (.newEncoder (java.nio.charset.Charset/forName \"windows-1252\"))] [(.canEncode e \"đ\") (.canEncode e \\đ) (.canEncode e \"é€\") (t #(.encode e (java.nio.CharBuffer/wrap \"ađ\"))) (.remaining (.encode e (java.nio.CharBuffer/wrap \"é€\")))])"}
   {:suite "interop / StringBuilder" :label "a constructor argument that is no capacity, String or CharSequence" :expected "[\"IllegalArgumentException\" \"IllegalArgumentException\" \"IllegalArgumentException\" \"IllegalArgumentException\" \"\" \"NegativeArraySizeException\"]" :actual "(let [t (fn [f] (try (f) (catch Throwable e (.getSimpleName (class e))))) i (fn [x] x)] [(t #(StringBuilder. (i 1/2))) (t #(StringBuilder. (i 50000000000000000000N))) (t #(StringBuilder. (i 1.5))) (t #(StringBuilder. (i :a))) (t #(str (StringBuilder. (i 10)))) (t #(StringBuilder. -1))])"}
   {:suite "interop / String.valueOf" :label "a refusal that quotes a collection quotes it readably" :expected "[[\"IllegalArgumentException\" \"No value supplied for key: [\\\"x\\\"]\"] [\"IllegalArgumentException\" \"Duplicate key: [\\\"a\\\"]\"] [\"IllegalArgumentException\" \"Duplicate key: [\\\"a\\\"]\"] [\"IllegalArgumentException\" \"duplicate element: [\\\"x\\\"]\"]]" :actual "(let [t (fn [f] (try (f) (catch Throwable e (let [e (if (instance? clojure.lang.Compiler$CompilerException e) (.getCause e) e)] [(.getSimpleName (class e)) (.getMessage e)]))))] [(t #(hash-map :a 1 [\"x\"])) (t #(read-string \"{[\\\"a\\\"] 1 [\\\"a\\\"] 2}\")) (t #(read-string \"#{[\\\"a\\\"] [\\\"a\\\"]}\")) (t #(java.util.Set/of [\"x\"] [\"x\"]))])"}
