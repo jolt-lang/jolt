@@ -806,7 +806,8 @@
           (cons "clojure.core" "jolt-core/clojure/core/90-docs.clj")
           (cons "clojure.core" "jolt-core/clojure/core/91-docs.clj")
           (cons "clojure.core" "jolt-core/clojure/core/92-docs.clj")
-          (cons "clojure.core" "jolt-core/clojure/core/93-docs.clj"))))
+          (cons "clojure.core" "jolt-core/clojure/core/93-docs.clj")
+          (cons "clojure.core" "jolt-core/clojure/core/94-docs.clj"))))
 
 ;; Join a list of form strings with "\n", no trailing newline.
 (define (ei-join forms)
