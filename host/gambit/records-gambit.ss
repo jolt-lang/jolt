@@ -6470,8 +6470,7 @@
       (else
        (and (or (eq? (car as) (car bs)) (equal? (car as) (car bs)))
             (same? (cdr as) (cdr bs))))))
-  (define (kept) (hashtable-ref proxy-slots-memo protos '()))
-  (let loop ((es (kept)))
+  (let loop ((es (hashtable-ref proxy-slots-memo protos '())))
     (cond
       ((null? es)
        (let ((slots (make-reify-slots
@@ -6480,11 +6479,12 @@
                            ks))))
          (jolt-with-mutex
            reify-shape-mu
-           (when (fx<? (length (kept)) proxy-slots-memo-cap)
-             (hashtable-set!
-               proxy-slots-memo
-               protos
-               (cons (cons ks slots) (kept)))))
+           (let ((es (hashtable-ref proxy-slots-memo protos '())))
+             (when (fx<? (length es) proxy-slots-memo-cap)
+               (hashtable-set!
+                 proxy-slots-memo
+                 protos
+                 (cons (cons ks slots) es)))))
          slots))
       ((same? (caar es) ks) (cdar es))
       (else (loop (cdr es))))))

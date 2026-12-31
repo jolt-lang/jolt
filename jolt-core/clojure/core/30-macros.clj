@@ -1536,8 +1536,9 @@
 ;; changes state or blocks runs when asked, not when the bean is made. Changing
 ;; it (assoc, dissoc, conj) gives a plain map of every property read once.
 ;; java.util.Map + MapEquivalence: a map compares equal to it, as to the JVM's
-;; APersistentMap proxy. The type and its factory are private, the JVM's bean
-;; class being an anonymous proxy.
+;; APersistentMap proxy, whose methods it writes out. The type and its factory are
+;; private, the JVM's bean class being an anonymous proxy.
+(defn- ^java.util.Map bean-snapshot [b] (into {} (seq b)))
 (deftype BeanMap [getters]
   clojure.lang.ILookup
   (valAt [_ k] (when-let [g (get getters k)] (g)))
@@ -1545,21 +1546,36 @@
   clojure.lang.Associative
   (containsKey [_ k] (contains? getters k))
   (entryAt [_ k] (when-let [g (get getters k)] (clojure.lang.MapEntry/create k (g))))
-  (assoc [this k v] (assoc (into {} (seq this)) k v))
+  (assoc [this k v] (assoc (bean-snapshot this) k v))
   clojure.lang.IPersistentMap
-  (without [this k] (dissoc (into {} (seq this)) k))
+  (without [this k] (dissoc (bean-snapshot this) k))
+  (assocEx [_ _ _] (throw (UnsupportedOperationException. "assocEx")))
+  (iterator [this] (.iterator ^Iterable (or (seq this) ())))
   clojure.lang.IPersistentCollection
   (count [_] (count getters))
-  (cons [this x] (conj (into {} (seq this)) x))
-  (empty [_] {})
-  (equiv [this o] (= (into {} (seq this)) o))
+  (cons [this x] (conj (bean-snapshot this) x))
+  (empty [_] (throw (UnsupportedOperationException. "empty")))
+  (equiv [this o] (= (bean-snapshot this) o))
   clojure.lang.Counted
   clojure.lang.MapEquivalence
   java.util.Map
   (size [_] (count getters))
+  (isEmpty [_] (= 0 (count getters)))
   (get [this k] (.valAt this k))
+  (containsValue [this v] (.containsValue (bean-snapshot this) v))
+  (keySet [this] (.keySet (bean-snapshot this)))
+  (values [this] (.values (bean-snapshot this)))
+  (entrySet [this] (.entrySet (bean-snapshot this)))
+  (put [_ _ _] (throw (UnsupportedOperationException.)))
+  (remove [_ _] (throw (UnsupportedOperationException.)))
+  (putAll [_ _] (throw (UnsupportedOperationException.)))
+  (clear [_] (throw (UnsupportedOperationException.)))
+  Object
+  (equals [this o] (.equals (bean-snapshot this) o))
+  (hashCode [this] (.hashCode (bean-snapshot this)))
+  (toString [this] (str (bean-snapshot this)))
   clojure.lang.IHashEq
-  (hasheq [this] (hash (into {} (seq this))))
+  (hasheq [this] (hash (bean-snapshot this)))
   clojure.lang.Seqable
   (seq [_]
     ((fn step [ks]
@@ -1570,7 +1586,8 @@
      (keys getters)))
   clojure.lang.IFn
   (invoke [this k] (.valAt this k))
-  (invoke [this k d] (.valAt this k d)))
+  (invoke [this k d] (.valAt this k d))
+  (applyTo [this args] (apply (fn ([k] (.valAt this k)) ([k d] (.valAt this k d))) args)))
 (alter-meta! #'BeanMap assoc :private true)
 (alter-meta! #'->BeanMap assoc :private true)
 
