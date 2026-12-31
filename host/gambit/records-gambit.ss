@@ -574,10 +574,13 @@
 (define chez-type-fields-tbl
   (make-hashtable string-hash string=?))
 
+(define (chez-type-fields cls)
+  (jolt-with-mutex
+    rec-tbl-mu
+    (hashtable-ref chez-type-fields-tbl cls '())))
+
 (define (chez-type-field cls nm)
-  (let ((es (jolt-with-mutex
-              rec-tbl-mu
-              (hashtable-ref chez-type-fields-tbl cls '()))))
+  (let ((es (chez-type-fields cls)))
     (or (assoc nm es)
         (and (pair? es)
              (let ((m (class-munge-name nm)))
@@ -3673,6 +3676,21 @@
               (cons (string->number (substring row from to)) (loop to)))
             '())))))
 
+(define (row-methods row)
+  (let loop ((i 1) (acc '()))
+    (let ((end (and (fx<? i (string-length row))
+                    (row-index row " " i))))
+      (if end
+          (let ((slash (row-index row "/" i)))
+            (loop
+              (fx+ end 1)
+              (cons
+                (cons
+                  (substring row i slash)
+                  (string->number (substring row (fx+ slash 1) end)))
+                acc)))
+          (reverse acc)))))
+
 (define (declare-iface-methods! iface row)
   (jolt-with-mutex
     rec-tbl-mu
@@ -3684,31 +3702,50 @@
     name
     argc))
 
-(define (protocol-method key name)
+(define (protocol-sigs key)
   (let* ((i (proto-str-index key #\/))
          (cell (var-cell-lookup
                  (substring key 0 i)
                  (substring key (fx+ i 1) (string-length key))))
          (v (and cell (var-cell-root cell))))
-    (and v
-         (jolt-protocol-value? v)
-         (let ((m (class-munge-name name)))
-           (let loop ((es (seq->list
-                            (jolt-seq
-                              (jolt-get v (keyword #f "sigs") jolt-nil)))))
-             (and (pair? es)
-                  (let ((nm (keyword-t-name (jolt-nth (car es) 0))))
-                    (if (string=? m (class-munge-name nm))
-                        (cons
-                          nm
-                          (map (lambda (args) (fx- (jolt-count args) 1))
-                               (seq->list
-                                 (jolt-seq
-                                   (jolt-get
-                                     (jolt-nth (car es) 1)
-                                     (keyword #f "arglists")
-                                     jolt-nil)))))
-                        (loop (cdr es))))))))))
+    (if (and v (jolt-protocol-value? v))
+        (seq->list
+          (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))
+        '())))
+
+(define (sig-name sig) (keyword-t-name (jolt-nth sig 0)))
+
+(define (sig-counts sig)
+  (map (lambda (args) (fx- (jolt-count args) 1))
+       (seq->list
+         (jolt-seq
+           (jolt-get
+             (jolt-nth sig 1)
+             (keyword #f "arglists")
+             jolt-nil)))))
+
+(define (protocol-method key name)
+  (let* ((m (class-munge-name name))
+         (sig (find
+                (lambda (sig)
+                  (string=? m (class-munge-name (sig-name sig))))
+                (protocol-sigs key))))
+    (and sig (cons (sig-name sig) (sig-counts sig)))))
+
+(define (program-iface-methods iface)
+  (cond
+    ((protocol-key-of-iface iface) =>
+     (lambda (key)
+       (apply
+         append
+         (map (lambda (sig)
+                (let ((nm (class-munge-name (sig-name sig))))
+                  (map (lambda (n) (cons nm n)) (sig-counts sig))))
+              (protocol-sigs key)))))
+    ((hashtable-ref jch-program-ifaces iface #f)
+     (row-methods
+       (hashtable-ref iface-abstract-methods iface " ")))
+    (else '())))
 
 (define (protocol-abstract-method? key name argc)
   (let ((m (protocol-method key name)))

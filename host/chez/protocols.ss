@@ -1430,28 +1430,52 @@
             (let* ((from (fx+ at (string-length head))) (to (row-index row " " from)))
               (cons (string->number (substring row from to)) (loop to)))
             '())))))
+;; The row's methods, each (name . argument count).
+(define (row-methods row)
+  (let loop ((i 1) (acc '()))
+    (let ((end (and (fx<? i (string-length row)) (row-index row " " i))))
+      (if end
+          (let ((slash (row-index row "/" i)))
+            (loop (fx+ end 1)
+                  (cons (cons (substring row i slash) (string->number (substring row (fx+ slash 1) end))) acc)))
+          (reverse acc)))))
 ;; definterface's row in that table
 (define (declare-iface-methods! iface row)
   (jolt-with-mutex rec-tbl-mu (hashtable-set! iface-abstract-methods iface row)))
 ;; Does the interface IFACE leave NAME abstract at ARGC arguments (java/iface-methods.ss)?
 (define (iface-abstract-method? iface name argc)
   (row-has? (hashtable-ref iface-abstract-methods iface #f) name argc))
-;; The method of the jolt protocol KEY that NAME calls, as its name there and the
-;; argument counts its var's :sigs give it, or #f. Two spellings of one munged name are
-;; one method.
-(define (protocol-method key name)
+;; The methods of the jolt protocol KEY, the entries of its var's :sigs: a method's name
+;; there and the argument counts it has.
+(define (protocol-sigs key)
   (let* ((i (proto-str-index key #\/))
          (cell (var-cell-lookup (substring key 0 i) (substring key (fx+ i 1) (string-length key))))
          (v (and cell (var-cell-root cell))))
-    (and v (jolt-protocol-value? v)
-         (let ((m (class-munge-name name)))
-           (let loop ((es (seq->list (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))))
-             (and (pair? es)
-                  (let ((nm (keyword-t-name (jolt-nth (car es) 0))))
-                    (if (string=? m (class-munge-name nm))
-                        (cons nm (map (lambda (args) (fx- (jolt-count args) 1))
-                                      (seq->list (jolt-seq (jolt-get (jolt-nth (car es) 1) (keyword #f "arglists") jolt-nil)))))
-                        (loop (cdr es))))))))))
+    (if (and v (jolt-protocol-value? v))
+        (seq->list (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))
+        '())))
+(define (sig-name sig) (keyword-t-name (jolt-nth sig 0)))
+(define (sig-counts sig)
+  (map (lambda (args) (fx- (jolt-count args) 1))
+       (seq->list (jolt-seq (jolt-get (jolt-nth sig 1) (keyword #f "arglists") jolt-nil)))))
+;; The method of the protocol KEY that NAME calls, as its name there and its counts, or #f.
+;; Two spellings of one munged name are one method.
+(define (protocol-method key name)
+  (let* ((m (class-munge-name name))
+         (sig (find (lambda (sig) (string=? m (class-munge-name (sig-name sig)))) (protocol-sigs key))))
+    (and sig (cons (sig-name sig) (sig-counts sig)))))
+;; Every method of an interface the program made, (name . argument count) as its class has
+;; them; none for any other class.
+(define (program-iface-methods iface)
+  (cond ((protocol-key-of-iface iface)
+         => (lambda (key)
+              (apply append (map (lambda (sig)
+                                   (let ((nm (class-munge-name (sig-name sig))))
+                                     (map (lambda (n) (cons nm n)) (sig-counts sig))))
+                                 (protocol-sigs key)))))
+        ((hashtable-ref jch-program-ifaces iface #f)
+         (row-methods (hashtable-ref iface-abstract-methods iface " ")))
+        (else '())))
 ;; Every method of a protocol is abstract.
 (define (protocol-abstract-method? key name argc)
   (let ((m (protocol-method key name))) (and m (memv argc (cdr m)) #t)))

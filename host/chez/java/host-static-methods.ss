@@ -1916,7 +1916,9 @@
   ;; chez-condition-exc-class hands over), where (Class/forName "String") is a
   ;; ClassNotFoundException on the JVM. Every class the graph models answers,
   ;; interfaces included — the set resolve answers for.
-  (and (forname-qualified? nm)
+  (and (or (forname-qualified? nm)
+           ;; a class made in a namespace whose name has no dot: user$reify__12
+           (and (jch-fn-class-name? nm) (jch-known-exact? nm)))
        (or (hashtable-ref class-statics-tbl nm #f)
            (hashtable-ref class-ctors-tbl nm #f)
            ;; a class whose host shim loads on first reference: forName is one

@@ -2024,6 +2024,16 @@
            :jvm "true"
            :jolt "false"}
    :note "A class whose methods jolt models as a cond rather than a table under-reports; a member that IS registered reports its JVM class (java.lang.reflect.Method/Field/Constructor) and prints like one. getMethod raises NoSuchMethodException only for a name no registry has."}
+  ;; A fn's class is a name worked out from the fn, not a class anything is filed under,
+  ;; so the name alone leads back to nothing.
+  {:category :reflection-member-model
+   :behavior "(Class/forName (.getName (class inc))) — the class of a fn by its name"
+   :jvm "the class, which the class loader defined"
+   :jolt "ClassNotFoundException; a type, a reify and a proxy are found"
+   :check {:expr "(= (class inc) (Class/forName (.getName (class inc))))"
+           :jvm "true"
+           :jolt "throws ClassNotFoundException"}
+   :note "Members of Class and java.lang.reflect that jolt does not have: Class.getPackage, toGenericString and isSealed, Field.set, the volatile bit of a mutable field, and the record constructor that also takes the two cached hashes."}
   ;; chunk seals a ChunkBuffer into a plain vector where the JVM builds an
   ;; ArrayChunk, an IChunk. Every consumer — chunk-cons, chunk-first, nth —
   ;; reads the Indexed block it is, so only the class differs. IChunk itself
