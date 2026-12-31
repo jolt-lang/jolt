@@ -1808,16 +1808,24 @@
 ;; rt.ss binds jolt-s64-{add,sub,mul}-wrap to kernel entries (chez-patches/0008)
 ;; that return the wrapped result in one; on a stock Chez, and on Gambit, they
 ;; are #f and the exact op and jolt-wrap64 answer the same value.
+;;
+;; NAME is the op being defined: an atomic or a proxy of Number is a long pair's
+;; operand on the JVM, so it is asked again as the number it stands for.
 (define-syntax unc-wide2
   (syntax-rules ()
-    ((_ op checked prim x y)
-     (if (and (unc-long? x) (unc-long? y))
-         (if prim (prim x y) (jolt-wrap64 (op x y)))
-         (checked x y)))))
+    ((_ name op checked prim x y)
+     (cond ((and (unc-long? x) (unc-long? y))
+            (if prim (prim x y) (jolt-wrap64 (op x y))))
+           ((and (number? x) (number? y)) (checked x y))
+           (else (jolt-num-redo name checked x y))))))
 (define (jolt-uncadd2 a b)
-  (if (and (fixnum? a) (fixnum? b)) (+ a b) (unc-wide2 + jolt-add2 jolt-s64-add-wrap a b)))
+  (if (and (fixnum? a) (fixnum? b))
+      (+ a b)
+      (unc-wide2 jolt-uncadd2 + jolt-add2 jolt-s64-add-wrap a b)))
 (define (jolt-uncsub2 a b)
-  (if (and (fixnum? a) (fixnum? b)) (- a b) (unc-wide2 - jolt-sub2 jolt-s64-sub-wrap a b)))
+  (if (and (fixnum? a) (fixnum? b))
+      (- a b)
+      (unc-wide2 jolt-uncsub2 - jolt-sub2 jolt-s64-sub-wrap a b)))
 ;; Two fixnum factors whose product is plainly inside the fixnum range multiply
 ;; with no wrap: both under 2^30 in magnitude (the cheapest test, and the usual
 ;; case), or a flonum estimate of the product under 1e18 (2^60 is 1.15e18, so
@@ -1834,27 +1842,22 @@
               (fl< (flabs (fl* (fixnum->flonum a) (fixnum->flonum b))) 1e18))
           (* a b)
           (if jolt-s64-mul-wrap (jolt-s64-mul-wrap a b) (jolt-wrap64 (* a b))))
-      (unc-wide2 * jolt-mul2 jolt-s64-mul-wrap a b)))
-;; jolt-inc/jolt-dec are inc and dec themselves: they carry the BigDecimal arm
-;; and raise for nil and non-numbers as the JVM's do.
-(define (jolt-uncinc x)
-  (cond ((fixnum? x) (+ x 1))
-        ((unc-long? x) (if jolt-s64-add-wrap (jolt-s64-add-wrap x 1) (jolt-wrap64 (+ x 1))))
-        (else (jolt-inc x))))
-(define (jolt-uncdec x)
-  (cond ((fixnum? x) (- x 1))
-        ((unc-long? x) (if jolt-s64-sub-wrap (jolt-s64-sub-wrap x 1) (jolt-wrap64 (- x 1))))
-        (else (jolt-dec x))))
-;; A flonum is negated in place, not as (- 0 x): that is 0.0 on 0.0, where
-;; negate must answer -0.0. A Float negates to the double it widens to (the
-;; JVM's Float is in the double category). Anything else outside Chez's tower
-;; (a BigDecimal, nil, a non-number) is 0 minus it through the checked op.
-(define (jolt-uncneg x)
-  (cond ((fixnum? x) (- x))
-        ((unc-long? x) (if jolt-s64-sub-wrap (jolt-s64-sub-wrap 0 x) (jolt-wrap64 (- x))))
-        ((number? x) (- x))
-        ((jfloat? x) (fl- (jfloat-fl x)))
-        (else (jolt-sub2 0 x))))
+      (unc-wide2 jolt-uncmul2 * jolt-mul2 jolt-s64-mul-wrap a b)))
+;; Only a long wraps. The rest is inc, dec and unary minus themselves, which carry the
+;; BigDecimal arm and raise for nil and non-numbers as the JVM's do. Minus is no
+;; subtraction from 0: that is 0.0 on 0.0, where negate must answer -0.0, and it gives
+;; a BigDecimal 0's scale.
+(define-syntax define-unc-op1
+  (syntax-rules ()
+    ((_ (name x) checked plain prim wrapped)
+     (define (name x)
+       (cond ((fixnum? x) plain)
+             ((unc-long? x) (if prim wrapped (jolt-wrap64 plain)))
+             ((number? x) (checked x))
+             (else (jolt-num-redo1 name checked x)))))))
+(define-unc-op1 (jolt-uncinc x) jolt-inc (+ x 1) jolt-s64-add-wrap (jolt-s64-add-wrap x 1))
+(define-unc-op1 (jolt-uncdec x) jolt-dec (- x 1) jolt-s64-sub-wrap (jolt-s64-sub-wrap x 1))
+(define-unc-op1 (jolt-uncneg x) jolt-negate (- x) jolt-s64-sub-wrap (jolt-s64-sub-wrap 0 x))
 ;; The -int family is Numbers.unchecked_int_add(int, int) and its siblings: the
 ;; compiler casts EACH operand to int before the op, and only the op wraps. So
 ;; (unchecked-add-int 1/2 1/2) is 0 + 0 and (unchecked-add-int 1.5 1.5) is 2.
@@ -1878,10 +1881,8 @@
 (define-syntax unc-int-fx?
   (syntax-rules ()
     ((_ e) (let ((x e)) (and (fixnum? x) (fx>=? x -2147483648) (fx<=? x 2147483647))))))
-(define (unc-int-arg x)
-  (if (or (char? x) (jsurr? x)) (jolt-num-cast-throw x) (jolt-int-cast x)))
-(define (unc-int-arg-w x)
-  (if (or (char? x) (jsurr? x)) (jolt-num-cast-throw x) (jolt-unchecked-int x)))
+(define (unc-int-arg x) (jolt-int-cast (jolt-num-check1 x)))
+(define (unc-int-arg-w x) (jolt-unchecked-int (jolt-num-check1 x)))
 (define-syntax unc-i32
   (syntax-rules ()
     ((_ e) (let* ((r e)
