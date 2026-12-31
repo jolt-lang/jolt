@@ -830,6 +830,53 @@
   {:suite "io / BufferedReader over jolt's own readers (jolt-kjlp)" :label "slurp after a \\r\\n line drops the owed \\n" :expected "[\"a\" \"b\"]" :actual "(let [br (java.io.BufferedReader. (java.io.StringReader. \"a\\r\\nb\"))] [(.readLine br) (slurp br)])" :portability :common}
   {:suite "io / BufferedReader over jolt's own readers (jolt-kjlp)" :label "read through a PushbackReader over one" :expected "[\"(+ 1 2)\" :k :eof]" :actual "(let [r (java.io.PushbackReader. (java.io.BufferedReader. (java.io.StringReader. \"(+ 1 2) :k\")))] [(pr-str (read r)) (read r) (read r false :eof)])" :portability :common}
   {:suite "io / BufferedReader over jolt's own readers (jolt-kjlp)" :label "a BufferedReader over a BufferedReader" :expected "[java.io.BufferedReader [\"q\" \"r\"]]" :actual "(let [br (java.io.BufferedReader. (java.io.BufferedReader. (java.io.StringReader. \"q\\nr\")))] [(class br) (vec (line-seq br))])" :portability :common}
+  {:suite "java.io / BufferedReader" :label "lines is a Stream that reads a line when it is asked for one, and the reader goes on where it stopped"
+   :expected "[[0 [] false] [2 [\"a\" \"b\"] \"a\"] [[\"1\" \"2\"] \"3\" \"4\" false] [[\"1\" \"2\"] \"3\" \"4\" false] [[\"1\" \"2\"] \"3\" \"4\" false] [[\"1\" \"2\"] \"3\" \"4\" false] [\"1\" \"2\" \"3\" \"4\" nil]]"
+   :actual "(let [text \"1\\n2\\r\\n3\\r4\"
+      f (doto (java.io.File/createTempFile \"jolt-lines\" \"\") .deleteOnExit)
+      _ (spit f text)
+      rdr (fn [s] (java.io.BufferedReader. (java.io.StringReader. s)))
+      left (fn [^String s]
+             (let [at (atom 0)]
+               (proxy [java.io.Reader] []
+                 (read ([b off len]
+                        (let [n (min 3 (int len) (- (count s) @at))]
+                          (if (pos? n)
+                            (do (.getChars s (int @at) (int (+ @at n)) ^chars b (int off))
+                                (swap! at + n)
+                                (int n))
+                            (int -1)))))
+                 (close []))))
+      parts (fn [^java.io.BufferedReader r]
+              (let [it (.iterator (.lines r))
+                    two [(.next it) (.next it)]]
+                [two (.readLine r) (.next it) (.hasNext it)]))]
+  [[(.count (.lines (rdr \"\"))) (vec (.toList (.lines (rdr \"\")))) (.isPresent (.findFirst (.lines (rdr \"\"))))]
+   [(.count (.lines (rdr \"a\\nb\"))) (vec (.toList (.lines (rdr \"a\\nb\")))) (.get (.findFirst (.lines (rdr \"a\\nb\"))))]
+   (parts (rdr text))
+   (parts (java.io.BufferedReader. (left text)))
+   (with-open [r (clojure.java.io/reader f)] (parts r))
+   (parts (clojure.java.io/reader (char-array text)))
+   (let [r (clojure.java.io/reader (char-array text))] (vec (repeatedly 5 #(.readLine r))))])"
+   :portability :jvm}
+  {:suite "java.io / BufferedReader" :label "a read that fails while lines is consumed is an UncheckedIOException, after the lines that came before it"
+   :expected "[[\"a\" 1] [\"java.io.IOException: gone\" \"gone\"] \"java.io.IOException: Stream closed\"]"
+   :actual "(let [asked (atom 0)
+      failing (proxy [java.io.Reader] []
+                (read ([b off len]
+                       (if (= 1 (swap! asked inc))
+                         (do (.getChars \"a\\nb\" 0 3 ^chars b (int off)) (int 3))
+                         (throw (java.io.IOException. \"gone\")))))
+                (close []))
+      it (.iterator (.lines (java.io.BufferedReader. failing)))
+      line (.next it)
+      closed (java.io.BufferedReader. (java.io.StringReader. \"a\"))
+      later (.iterator (.lines closed))]
+  (.close closed)
+  [[line @asked]
+   (try (.next it) (catch java.io.UncheckedIOException e [(.getMessage e) (.getMessage (.getCause e))]))
+   (try (.next later) (catch java.io.UncheckedIOException e (.getMessage e)))])"
+   :portability :jvm}
   {:suite "io / charset constructors" :label "a closed writer: a second close is a no-op, a write or flush is IOException Stream closed" :expected "[[:ok \"Stream closed\" \"Stream closed\" \"Stream closed\" \"Stream closed\" \"q\"] [:ok \"Stream closed\" \"Stream closed\" [-23]] [:ok \"Stream closed\" \"r\"]]" :actual "(let [f (java.io.File/createTempFile \"dclose\" \".txt\") m (fn [g] (try (g) :ok (catch java.io.IOException e (ex-message e))))] [(let [w (clojure.java.io/writer f)] (.write w \"q\") (.close w) [(m #(.close w)) (m #(.write w \"x\")) (m #(.append w \"x\")) (m #(.newLine w)) (m #(.flush w)) (slurp f)]) (let [b (java.io.ByteArrayOutputStream.) w (java.io.OutputStreamWriter. b \"ISO-8859-1\")] (.write w \"é\") (.close w) [(m #(.close w)) (m #(.write w \"x\")) (m #(.flush w)) (vec (.toByteArray b))]) (let [w (java.io.FileWriter. f)] (.write w \"r\") (.close w) [(m #(.close w)) (m #(.write w \"x\")) (slurp f)])])" :portability :common}
   {:suite "io / charset constructors" :label "an encoding writer's flush reaches the bytes: a file, a byte stream, a proxy OutputStream, FileWriter append" :expected "[[-23 49] [-23 50] [-23 51] [-23 51 120] [-23 49 -23 52]]" :actual "(let [f (java.io.File/createTempFile \"flush\" \".txt\") w (clojure.java.io/writer f :encoding \"ISO-8859-1\") b (java.io.ByteArrayOutputStream.) w2 (java.io.OutputStreamWriter. b \"ISO-8859-1\") got (java.util.ArrayList.) closed (atom nil) u (proxy [java.io.OutputStream] [] (write ([x] (.add got x)) ([bs off len] (dotimes [i len] (.add got (aget ^bytes bs (+ off i)))))) (close [] (reset! closed (vec got)))) w3 (clojure.java.io/writer u :encoding \"ISO-8859-1\") w4 (java.io.FileWriter. f (java.nio.charset.Charset/forName \"ISO-8859-1\") true)] (.write w \"é1\") (.flush w) (.write w2 \"é2\") (.flush w2) (.write w3 \"é3\") (.flush w3) (let [a [(vec (.readAllBytes (clojure.java.io/input-stream f))) (vec (.toByteArray b)) (vec got)]] (.write w3 \"x\") (.close w3) (.close w) (.write w4 \"é4\") (.flush w4) (let [r (conj a @closed (vec (.readAllBytes (clojure.java.io/input-stream f))))] (.close w4) r)))" :portability :common}
   {:suite "io / opener options (#1316)" :label "an unknown :encoding still opens the target first, so spit and io/writer truncate it" :expected "[\"java.io.UnsupportedEncodingException\" \"\" \"java.io.UnsupportedEncodingException\" \"\"]" :actual "(let [f (java.io.File/createTempFile \"badenc\" \".txt\") c (fn [g] (try (g) :no (catch Exception e (.getName (class e)))))] (spit f \"seed\") (let [a (c #(spit f \"x\" :encoding \"NOPE-9\")) s1 (slurp f)] (spit f \"seed\") (let [b (c #(clojure.java.io/writer f :encoding \"NOPE-9\"))] [a s1 b (slurp f)])))" :portability :common}
@@ -10739,6 +10786,15 @@
   {:suite "clojure 1.12 / typed arrays", :label "to-array-2d is an Object[][]", :expected "[\"[[Ljava.lang.Object;\" [[1 2] [3]]]", :actual "[(.getName (class (to-array-2d [[1 2] [3]]))) (vec (map vec (to-array-2d [[1 2] [3]])))]", :portability :jvm}
   {:suite "clojure 1.12 / streams", :label "matching on an infinite stream stops", :expected "[true false false 6 6 [1 2 3]]", :actual "[(.anyMatch (java.util.stream.Stream/iterate 1 inc) even?) (.allMatch (java.util.stream.Stream/iterate 1 inc) (fn [x] (< x 5))) (.noneMatch (java.util.stream.Stream/iterate 1 inc) (fn [x] (> x 5))) (.get (.findFirst (.filter (java.util.stream.Stream/iterate 1 inc) (fn [x] (> x 5))))) (.get (.findAny (.filter (java.util.stream.Stream/iterate 1 inc) (fn [x] (> x 5))))) (.toList (.takeWhile (java.util.stream.Stream/iterate 1 inc) (fn [x] (< x 4))))]", :portability :jvm}
   {:suite "clojure 1.12 / streams", :label "a pipeline pulls one element at a time", :expected "[2 2 1 3 3]", :actual "(let [n (atom 0) cnt (fn [f] (reset! n 0) (f (.peek (.stream [1 2 3 4]) (fn [_] (swap! n inc)))) @n)] [(cnt (fn [s] (.anyMatch s (fn [x] (= x 2))))) (cnt (fn [s] (.allMatch s (fn [x] (< x 2))))) (cnt (fn [s] (.findFirst s))) (do (reset! n 0) (.forEach (.limit (.peek (java.util.stream.Stream/iterate 1 inc) (fn [_] (swap! n inc))) 3) (fn [_])) @n) (do (reset! n 0) (.forEach (.takeWhile (.peek (java.util.stream.Stream/iterate 1 inc) (fn [_] (swap! n inc))) (fn [x] (< x 3))) (fn [_])) @n)])", :portability :jvm}
+  {:suite "clojure 1.12 / streams" :label "a stream's iterator takes an element when hasNext or next asks for it"
+   :expected "[[0 true 1 1 1 true 2] :made]"
+   :actual "[(let [n (atom 0)
+       it (.iterator (.map (.stream [1 2 3]) (reify java.util.function.Function (apply [_ x] (swap! n inc) x))))]
+   [@n (.hasNext it) @n (.next it) @n (.hasNext it) @n])
+ (try (.iterator (java.util.stream.Stream/generate (reify java.util.function.Supplier (get [_] (throw (ex-info \"asked\" {}))))))
+      :made
+      (catch Exception e (ex-message e)))]"
+   :portability :jvm}
   {:suite "clojure 1.12 / streams", :label "stages interleave per element", :expected "[[:peek 1] [:each 1] [:peek 2] [:each 2] [:map 1] [:filter 1] [:map 2] [:filter 2]]", :actual "(let [log (atom [])] (.forEach (.peek (.stream [1 2]) (fn [x] (swap! log conj [:peek x]))) (fn [x] (swap! log conj [:each x]))) (.toList (.filter (.map (.stream [1 2]) (fn [x] (swap! log conj [:map x]) x)) (fn [x] (swap! log conj [:filter x]) true))) @log)", :portability :jvm}
   {:suite "clojure 1.12 / streams", :label "Stream.toList is an unmodifiable java.util.List", :expected "[false true true :uoe]", :actual "(let [l (.toList (.stream [1 2]))] [(vector? l) (instance? java.util.List l) (= [1 2] l) (try (.add l 3) (catch UnsupportedOperationException e :uoe))])", :portability :jvm}
   {:suite "clojure 1.12 / streams", :label "groupingBy", :expected "[{1 [\"a\" \"c\"], 2 [\"bb\"]} {1 2, 2 1} \"java.util.HashMap\"]", :actual "[(.collect (.stream [\"a\" \"bb\" \"c\"]) (java.util.stream.Collectors/groupingBy (fn [x] (long (count x))))) (.collect (.stream [\"a\" \"bb\" \"c\"]) (java.util.stream.Collectors/groupingBy (fn [x] (long (count x))) (java.util.stream.Collectors/counting))) (.getName (class (.collect (.stream [\"a\"]) (java.util.stream.Collectors/groupingBy (fn [x] (long (count x)))))))]", :portability :jvm}

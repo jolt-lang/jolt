@@ -2692,6 +2692,13 @@
       (throw-jvm 'java.io.IOException "Stream closed")))
 (define (sr-pos self) (vector-ref (jhost-state self) 1))
 (define (sr-pos! self p) (vector-set! (jhost-state self) 1 p))
+;; The next line, or #f at the end.
+(define (string-reader-line self)
+  (let* ((s (sr-s self)) (p (sr-pos self)) (len (string-length s)))
+    (and (< p len)
+         (let ((stop (line-end-in s p len)))
+           (sr-pos! self (cond ((not stop) len) ((crlf-at? s stop) (+ stop 2)) (else (+ stop 1))))
+           (substring s p (or stop len))))))
 (register-host-methods! "string-reader"
   (list (cons "read" (with-charbuffer-read (lambda (self . rest)
                        (let ((s (sr-s self)) (p (sr-pos self)))
@@ -2732,29 +2739,12 @@
         ;; which is java.io.BufferedReader's rule; a LONE \r used to be carried
         ;; into the line, so text written by a classic-Mac-era tool read as one
         ;; enormous line.
-        (cons "readLine"
-          (lambda (self)
-            (let ((s (sr-s self)) (p (sr-pos self)) (len (string-length (sr-s self))))
-              (if (>= p len) jolt-nil
-                  (let scan ((i p))
-                    (cond
-                      ((>= i len) (sr-pos! self len) (substring s p len))
-                      ((char=? (string-ref s i) #\newline)
-                       (sr-pos! self (+ i 1))
-                       (substring s p i))
-                      ((char=? (string-ref s i) #\return)
-                       (sr-pos! self (if (and (< (+ i 1) len) (char=? (string-ref s (+ i 1)) #\newline))
-                                         (+ i 2)
-                                         (+ i 1)))
-                       (substring s p i))
-                      (else (scan (+ i 1)))))))))
-        ;; lines: the rest of the input one readLine at a time — what
-        ;; (BufferedReader. (StringReader. s)) hands back on the JVM, and
-        ;; BufferedReader over jolt's own readers IS the wrapped reader.
+        (cons "readLine" (lambda (self) (or (string-reader-line self) jolt-nil)))
+        ;; lines: BufferedReader over jolt's own readers IS the wrapped reader
         (cons "lines" (lambda (self)
-                        (let loop ((acc '()))
-                          (let ((l (record-method-dispatch self "readLine" jolt-nil)))
-                            (if (jolt-nil? l) (make-stream 'ref (list->cseq (reverse acc))) (loop (cons l acc)))))))
+                        (reader-line-stream self
+                          (lambda (self) (and (vector-ref (jhost-state self) 0) (string-reader-line self)))
+                          string-reader-line)))
         (cons "ready" (lambda (self) (sr-s self) #t))
         (cons "close" (lambda (self) (vector-set! (jhost-state self) 0 #f) jolt-nil))))
 
