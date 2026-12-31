@@ -77,25 +77,48 @@
 ;; JDK 21 multiplies by one rounded constant; dividing pi*d by 180 rounds twice
 (define (jolt-math-to-degrees r) (fl* (exact->inexact r) 57.29577951308232))
 (define (jolt-math-to-radians d) (fl* (exact->inexact d) 0.017453292519943295))
-;; java.lang.Math.hypot — scale by a power of 2 (exact) so a^2+b^2 can't overflow
-;; before the sqrt; the only rounding is the correctly-rounded sqrt. NaN->NaN,
-;; either Inf -> +Inf. (Naive sqrt(a^2+b^2) returns Inf for 3e200,4e200.)
-(define (jolt-math-hypot a b)
-  ;; Java Math.hypot: Inf if either is Inf (even if the other is NaN), else NaN if
-  ;; either is NaN. Otherwise la * sqrt(1 + (sm/la)^2), factoring out the larger
-  ;; magnitude so the squares never overflow (sm/la <= 1). This is exact for the
-  ;; scaled Pythagorean cases (e.g. 3e200,4e200 -> 5e200) and within 1 ULP
-  ;; elsewhere, matching Java's correctly-rounded result to ~15-16 digits.
-  (cond
-    ((or (infinite? a) (infinite? b)) +inf.0)
-    ((or (nan? a) (nan? b)) +nan.0)
-    (else
-     (let* ((ax (abs a)) (bx (abs b))
-            (la (max ax bx)) (sm (min ax bx)))
-       (if (= la 0.0)
-           0.0
-           (let ((r (/ sm la)))
-             (* la (sqrt (+ 1.0 (* r r))))))))))
+;; java.lang.Math.hypot is fdlibm's e_hypot.c (the JDK's FdLibm.Hypot), ported
+;; so it answers the JVM's digits: within one ulp, and not always the nearest
+;; double. With a >= b >= 0 it is sqrt(a^2 + b^2), where the larger product is
+;; split at the high word of a double so that little of it is lost to rounding;
+;; a^2 when a > 2b, else 2ab + (a-b)^2. Both are scaled by a power of two first
+;; when a square would overflow or underflow, and a b under 2^-60 of a adds
+;; nothing. Inf if either is Inf, even beside a NaN.
+(define (hypot-medium a b ha hb)                    ; HA, HB: the high words of a, b
+  (let ((w (fl- a b)))
+    (if (fl> w b)
+        (let* ((t1 (sa-hi32->flonum ha)) (t2 (fl- a t1)))
+          (flsqrt (fl- (fl* t1 t1) (fl- (fl* b (fl- b)) (fl* t2 (fl+ a t1))))))
+        (let* ((a (fl+ a a))
+               (y1 (sa-hi32->flonum hb)) (y2 (fl- b y1))
+               (t1 (sa-hi32->flonum (+ ha #x00100000))) (t2 (fl- a t1)))
+          (flsqrt (fl- (fl* t1 y1) (fl- (fl* w (fl- w)) (fl+ (fl* t1 y2) (fl* t2 b)))))))))
+(define hypot-2^600 (inexact (expt 2 600)))
+(define hypot-2^-600 (inexact (expt 2 -600)))
+(define (hypot-scaled a b by back)
+  (let ((a (fl* a by)) (b (fl* b by)))
+    (fl* back (hypot-medium a b (sa-flonum-hi32 a) (sa-flonum-hi32 b)))))
+(define (jolt-math-hypot x y)
+  (let* ((x (flabs (if (flonum? x) x (inexact x))))
+         (y (flabs (if (flonum? y) y (inexact y))))
+         (a (if (fl> y x) y x))
+         (b (if (fl> y x) x y)))
+    (cond
+      ((or (fl= x +inf.0) (fl= y +inf.0)) +inf.0)
+      ((or (nan? x) (nan? y)) +nan.0)
+      (else
+       (let ((ha (sa-flonum-hi32 a)) (hb (sa-flonum-hi32 b)))
+         (cond
+           ((> (- ha hb) #x3c00000) (fl+ a b))
+           ((fl> a 3.273390607896142e150) (hypot-scaled a b hypot-2^-600 hypot-2^600)) ; 2^500
+           ((fl>= b 3.054936363499605e-151) (hypot-medium a b ha hb))                  ; 2^-500
+           ((fl= b 0.0) a)
+           ;; b subnormal: fdlibm splits by the unscaled high words, which come to
+           ;; nothing beside the scaled values
+           ((fl< b 2.2250738585072014e-308)
+            (fl* 2.2250738585072014e-308
+                 (hypot-medium (fl* a 4.49423283715579e307) (fl* b 4.49423283715579e307) 0 0)))
+           (else (hypot-scaled a b hypot-2^600 hypot-2^-600))))))))
 ;; java.lang.Math.expm1, fdlibm's s_expm1.c (what StrictMath runs), so it
 ;; answers the JVM's bits; the old Taylor series was up to 4 ulps off for
 ;; |x| < 0.5. Reduce x = k*ln2 + r (hi - lo, c the rounding of that), take

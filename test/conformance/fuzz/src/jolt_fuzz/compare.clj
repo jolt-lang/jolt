@@ -153,7 +153,7 @@
     :doc "known-divergences.edn: Math's transcendentals are the platform libm's, whose last digit differs from fdlibm on a few inputs in a thousand"
     :match (fn [{:keys [b form]}]
              (and (= b :ulp)
-                  (re-find #"(?i)math/|\b(sin|cos|tan|asin|acos|atan2?|sinh|cosh|tanh|exp|expm1|log|log1p|pow|hypot)\b" form)))}
+                  (re-find #"\b(sin|cos|tan|asin|acos|atan2?|sinh|cosh|tanh|exp|log|pow)\b" form)))}
    {:id :distinct-any-coll
     :doc "known-divergences.edn: distinct takes its head off the seq, so it accepts a set or a map where the reference's [[f :as xs]] destructure refuses them"
     :match (fn [{:keys [b form jvm]}]
