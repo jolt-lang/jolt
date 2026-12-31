@@ -28,9 +28,9 @@
   `(__with-out-str (~(with-meta 'fn* {:jolt/same-objx true}) [] (try ~@body))))
 
 ;; defmulti/defmethod are sugar over defmulti-setup/defmethod-setup (ctx-capturing
-;; clojure.core fns) so they compile as plain invokes. name/mm are passed quoted;
-;; the dispatch fn, options, and dispatch value evaluate normally, and the method
-;; body becomes a compiled (fn …).
+;; clojure.core fns) so they compile as plain invokes. defmulti's name is passed
+;; quoted; the dispatch fn, options, and dispatch value evaluate normally, and the
+;; method body becomes a compiled (fn …).
 ;; Clojure allows (defmulti name docstring? attr-map? dispatch-fn & options). The
 ;; docstring and attr-map join the name's own metadata on the def, as the JVM merges
 ;; them: the docstring over the attr-map's :doc, both over what is on the name.
@@ -58,11 +58,11 @@
     ;; defmulti returns the var (JVM), not the multifn value defmulti-setup returns.
     `(do (def ~name) (defmulti-setup (quote ~qname) ~dispatch ~@opts) (var ~name))))
 
+;; The multimethod is an expression, as in the reference's (. mm addMethod …): a name
+;; that resolves to nothing does not compile, and a value that is no multimethod is
+;; refused when the form runs.
 (defmacro defmethod [mm dispatch-val & fn-tail]
-  ;; the expansion ns rides along so a deferred defmethod resolves its multifn
-  ;; against the ns it was written in (aliases and refers included).
-  `(defmethod-setup (quote ~mm) ~dispatch-val (fn ~@fn-tail)
-                    ~(str (clojure.core/ns-name clojure.core/*ns*))))
+  `(defmethod-setup ~mm ~dispatch-val (fn ~@fn-tail)))
 
 ;; Multimethod table ops are FUNCTIONS (JVM parity): the multifn VALUE carries
 ;; its method/prefer tables, so they take the value directly — the same shape

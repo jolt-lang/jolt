@@ -254,7 +254,7 @@
 ;; have nothing to do with what is under test. Resolving a key that a definer has
 ;; not written yet is exactly how that happened.
 (define mm-sentinel -1)
-(jolt-defmethod-setup mm-sym mm-sentinel (lambda (x) x))
+(jolt-defmethod-setup mm-mf mm-sentinel (lambda (x) x))
 (ok "6. definers and dispatchers all finished"
     (run-threads 8
                  (lambda (t)
@@ -263,7 +263,7 @@
                        ;; the other's methods
                        (let loop ((i 0))
                          (when (fx<? i mm-n)
-                           (jolt-defmethod-setup mm-sym (+ (* t mm-n) i) (lambda (x) x))
+                           (jolt-defmethod-setup mm-mf (+ (* t mm-n) i) (lambda (x) x))
                            (loop (fx+ i 1))))
                        (let loop ((r 0))
                          (when (fx<? r 60)
