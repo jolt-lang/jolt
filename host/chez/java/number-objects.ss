@@ -113,16 +113,22 @@
   (lambda (a b) (or (eq? a b) (jolt=2 (number-object-integer a b) (number-object-integer b a)))))
 (register-compare-arm! number-object-pair?
   (lambda (a b) (jolt-compare (number-object-operand a b) (number-object-operand b a))))
-;; hash is Object.hashCode's, or a proxy's own, so a hash map finds an atomic it holds
+;; hash is the object's hashCode: a proxy's own, that of the value a proxy of BigInteger
+;; or BigDecimal was built with, else Object's, so a hash map finds an atomic it holds
 ;; after the value has changed. Registered because a type with an = arm no longer
 ;; hashes by identity on its own.
 (register-hash-arm! number-object?
   (lambda (x)
-    (let ((h (and (jreify? x) (reify-declared-hash x))))
-      (if h (call-declared-hash h x) (jolt-identity-hasheq x)))))
-;; print-method writes a Number as its str; an atomic's arm is by its box
-;; (host-static-classes.ss)
-(register-pr-arm! number-proxy? java-string-of)
+    (cond ((and (jreify? x) (reify-declared-hash x)) => (lambda (h) (call-declared-hash h x)))
+          ((number-proxy-big-integer? x) (big-integer-hashcode (reify-delegate x)))
+          ((number-proxy-big-decimal? x) (jbigdec-java-hashcode (reify-delegate x)))
+          (else (jolt-identity-hasheq x)))))
+;; print-method writes a Number as its str, a BigDecimal with an M behind it; an
+;; atomic's arm is by its box (host-static-classes.ss)
+(register-pr-arm! number-proxy?
+  (lambda (x)
+    (let ((s (java-string-of x)))
+      (if (number-proxy-big-decimal? x) (string-append s "M") s))))
 
 ;; ---- integer? and decimal?, which ask the class ---------------------------------------
 (set! number-object-integer? number-proxy-big-integer?)

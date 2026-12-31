@@ -317,23 +317,33 @@
 (defn ns-name [ns]
   (let [nm (get ns :name)] (if nm (symbol (str nm)) nil)))
 
-;; Java-array element access. Jolt arrays are mutable backing arrays; aget/alength
-;; read them (nth/count) and aset writes a slot through ref-put!. Both handle the
-;; multi-dimensional form (aget a i j ... / aset a i j ... v) by walking. The array
+;; Java-array element access. Jolt arrays are mutable backing arrays; the array
 ;; constructors (object-array/make-array/to-array/...) stay native — they build the
-;; mutable backing.
-(defn aget [arr & idxs]
-  (reduce (fn [v i] (nth v i)) arr idxs))
+;; mutable backing. A call with one index compiles to the runtime's own read or write
+;; (op_registry), so these two are for more indexes and for aget and aset as values.
+;; The step to an inner array is that same read, which names an index out of range.
+;; The last index is java.lang.reflect.Array's, which names none: nth of an array, and
+;; ref-put!.
+(defn aget
+  ([array idx] (nth array idx))
+  ([array idx & idxs]
+   (loop [a (clojure.core/aget array idx) s idxs]
+     (if (next s)
+       (recur (clojure.core/aget a (first s)) (next s))
+       (nth a (first s))))))
 (defn alength [arr]
   ;; the op registry's jolt-alength (natives-array.ss), so the var answers as a
   ;; call does: NPE on nil, IllegalArgumentException on a non-array (#1677)
   (clojure.core/alength arr))
-(defn aset [arr & idxs+val]
-  (let [n (count idxs+val)
-        val (nth idxs+val (dec n))
-        target (reduce (fn [t k] (nth t k)) arr (take (- n 2) idxs+val))]
-    (jolt.host/ref-put! target (nth idxs+val (- n 2)) val)
-    val))
+(defn aset
+  ([array idx val] (jolt.host/ref-put! array idx val) val)
+  ([array idx idx2 & idxv]
+   (loop [a (clojure.core/aget array idx) i idx2 s idxv]
+     (if (next s)
+       (recur (clojure.core/aget a i) (first s) (next s))
+       (let [val (first s)]
+         (jolt.host/ref-put! a i val)
+         val)))))
 
 ;; areduce / amap: index-loop macros over an array, verbatim in shape from
 ;; clojure.core. Both bind the array once (the expression may have side effects)

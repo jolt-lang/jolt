@@ -464,16 +464,19 @@
   (lambda (x) (jolt-count (jolt-seq x))))
 (register-empty-arm! jolt-lazyseq? (lambda (x) (jolt-empty? (jolt-seq x))))
 (define %ls-nth jolt-nth)
+(define (lazy-nth-idx i) (let ((i (->idx i))) (index-int-check! i) i))
 (set! jolt-nth (case-lambda
-  ;; an empty lazy seq realizes to nil, but it is still a Sequential: RT.nthFrom
-  ;; walks it and throws, where (nth nil i) is nil
+  ;; the index is cast to an int before the seq is realized, and an empty lazy seq
+  ;; realizes to nil, but it is still a Sequential: RT.nthFrom walks it and throws,
+  ;; where (nth nil i) is nil
   ((coll i)   (if (jolt-lazyseq? coll)
-                  (let ((s (jolt-seq coll)))
+                  (let* ((i (lazy-nth-idx i)) (s (jolt-seq coll)))
                     (%ls-nth (if (jolt-nil? s) jolt-empty-list s) i))
                   (%ls-nth coll i)))
   ;; a negative index answers d unrealized (RT.nthFrom tests it first)
   ((coll i d) (if (jolt-lazyseq? coll)
-                  (%ls-nth (if (and (real? i) (< i 0)) jolt-empty-list (jolt-seq coll)) i d)
+                  (let ((i (lazy-nth-idx i)))
+                    (%ls-nth (if (fx<? i 0) jolt-empty-list (jolt-seq coll)) i d))
                   (%ls-nth coll i d)))))
 ;; a lazy seq prints as its realized seq — force, then re-dispatch through the
 ;; printer. An empty realized lazy seq is still a sequence, printing "()" (like a
