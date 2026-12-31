@@ -6143,4 +6143,28 @@
  {:suite "host / java api inventory" :label "java.io.Reader API inventory includes markSupported and transferTo"
   :expr "(do (require '[jolt.host :as host]) (let [inv (host/java-api-inventory) cls (first (filter #(= \"java.io.Reader\" (:name %)) (:classes inv))) ms (set (map (juxt :name :arities) (:methods cls)))] [(contains? ms [\"markSupported\" [0]]) (contains? ms [\"transferTo\" [1]])]))"
   :expected "[true true]"}
+ ;; A go block parks inside a write to the program's own stream. In this suite and not
+ ;; the corpus because the corpus harness loads no core.async source; true on the JVM too.
+ {:suite "io / a stream several threads use" :label "go blocks share a writer over a stream of the program's whose write waits"
+   :expected "true"
+   :expr "(do (require '[clojure.core.async :as a])
+    (import '(java.io BufferedOutputStream BufferedWriter OutputStream OutputStreamWriter))
+    (let [sb (StringBuilder.)
+          out (proxy [OutputStream] []
+                (write ([b] (.append sb (char b)))
+                       ([b off len]
+                        (let [s (String. ^bytes b (int off) (int len))]
+                          (doseq [half [(subs s 0 (quot (count s) 2)) (subs s (quot (count s) 2))]]
+                            (a/<!! (a/timeout 1))
+                            (.append sb ^String half)))))
+                (flush [])
+                (close []))
+          w (BufferedWriter. (OutputStreamWriter. (BufferedOutputStream. out 32)) 16)
+          piece (fn [t k] (str \"<\" t \":\" k \">\"))
+          done (doall (for [t (range 6)]
+                        (a/go (dotimes [k 40] (.write w (str (piece t k) \"\\n\")) (when (zero? (mod k 10)) (.flush w))) :done)))
+          _ (run! a/<!! done)
+          _ (.close w)]
+      (= (frequencies (for [t (range 6) k (range 40)] (piece t k)))
+         (frequencies (.split (str sb) \"\\n\")))))"}
 ]

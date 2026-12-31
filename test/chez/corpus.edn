@@ -2712,7 +2712,7 @@
             '(java.util.zip ZipEntry ZipFile ZipOutputStream))
     (let [none (make-array OpenOption 0)
           at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
-          t (FileTime/from (java.time.Instant/parse \"2020-01-02T03:04:07Z\"))
+          t (FileTime/fromMillis 1577934247000)
           zip (Files/createTempFile \"zipfs\" \".zip\" (make-array FileAttribute 0))]
       (try
         (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
@@ -12016,29 +12016,6 @@
           got (reduce + (map deref read-by))]
       (.delete f)
       [written (= total got)]))"
-   :portability :jvm}
-  {:suite "io / a stream several threads use" :label "go blocks share a writer over a stream of the program's whose write waits"
-   :expected "true"
-   :actual "(do (require '[clojure.core.async :as a])
-    (import '(java.io BufferedOutputStream BufferedWriter OutputStream OutputStreamWriter))
-    (let [sb (StringBuilder.)
-          out (proxy [OutputStream] []
-                (write ([b] (.append sb (char b)))
-                       ([b off len]
-                        (let [s (String. ^bytes b (int off) (int len))]
-                          (doseq [half [(subs s 0 (quot (count s) 2)) (subs s (quot (count s) 2))]]
-                            (a/<!! (a/timeout 1))
-                            (.append sb ^String half)))))
-                (flush [])
-                (close []))
-          w (BufferedWriter. (OutputStreamWriter. (BufferedOutputStream. out 32)) 16)
-          piece (fn [t k] (str \"<\" t \":\" k \">\"))
-          done (doall (for [t (range 6)]
-                        (a/go (dotimes [k 40] (.write w (str (piece t k) \"\\n\")) (when (zero? (mod k 10)) (.flush w))) :done)))
-          _ (run! a/<!! done)
-          _ (.close w)]
-      (= (frequencies (for [t (range 6) k (range 40)] (piece t k)))
-         (frequencies (.split (str sb) \"\\n\")))))"
    :portability :jvm}
   {:suite "io / a stream several threads use" :label "available answers while another thread waits in a read"
    :expected "[0 0 [7 8]]"
