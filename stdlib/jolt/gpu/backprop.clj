@@ -36,7 +36,8 @@
     share memory with inputs read by the same kernel."
   (:require [jolt.gpu :as gpu]
             [jolt.gpu.matrix :as m]
-            [jolt.gpu.operand :as operand :refer [cells! each fresh on-gpu? with-buffers]]))
+            [jolt.gpu.operand :as operand :refer [cells! each fresh fresh-all on-gpu? with-buffers]]
+            [jolt.scope :as scope]))
 
 ;; --- helpers ---------------------------------------------------------------------------
 
@@ -55,13 +56,6 @@
   (when-not (number? lr)
     (throw (IllegalArgumentException.
              (str "jolt.gpu.backprop: " what " expects a numeric lr, got " (pr-str lr))))))
-
-(defn- fresh-pair
-  "Two new :float buffers of shapes e1 and e2, given to f, which fills them."
-  [e1 e2 f]
-  (let [b2 (volatile! nil)
-        b1 (fresh e1 (fn [b1] (vreset! b2 (fresh e2 (fn [b2] (f b1 b2))))))]
-    [b1 @b2]))
 
 ;; --- CPU row math (doubles) ------------------------------------------------------------
 
@@ -132,7 +126,7 @@
 (defn- rmsnorm-backward-2d! [x g dy rinv dx dg]
   (let [[n m] (gpu/shape x)
         inv-m (/ 1.0 (double m))]
-    (with-open [cbuf (gpu/buffer :float n)]
+    (scope/with-held [cbuf (gpu/buffer :float n)]
       (gpu/batch
         ;; cbuf[i] = rinv^3 * mean_j(g * dy * x)
         (gpu/kernel [^floats [x n m] ^floats [g m] ^floats [dy n m] ^floats [rinv n]
@@ -208,7 +202,7 @@
            "rmsnorm-forward" x g)
      (if (on-gpu? x g)
        (let [rshape (if (= 1 rank) [1] [(first dx)])]
-         (fresh-pair dx rshape (fn [y rinv] (rmsnorm-forward! x g y rinv eps))))
+         (fresh-all [dx rshape] (fn [y rinv] (rmsnorm-forward! x g y rinv eps))))
        (if (= 1 rank)
          (rmsnorm-row x g eps)
          (let [per-row (mapv (fn [row] (rmsnorm-row row g eps)) x)]
@@ -237,8 +231,8 @@
      (if (on-gpu? x g dy rinv)
        (let [m (peek dx-s)
              rinv-arg (if (and (= 1 rank) (number? rinv)) [rinv] rinv)]
-         (fresh-pair dx-s [m]
-                     (fn [dx dg] (rmsnorm-backward! x g dy rinv-arg dx dg))))
+         (fresh-all [dx-s [m]]
+                    (fn [dx dg] (rmsnorm-backward! x g dy rinv-arg dx dg))))
        (if (= 1 rank)
          (rmsnorm-row-backward x g dy (if (number? rinv) rinv (first rinv)))
          (let [per-row (mapv (fn [xi dyi ri] (rmsnorm-row-backward xi g dyi ri)) x dy rinv)
@@ -283,11 +277,11 @@
     (fit! (and (= 2 (count a-d) (count b-d)) (= k k') (= [n m] (dims dC)))
           "matmul-grad" a b dC)
     (if (on-gpu? a b dC)
-      (fresh-pair [n k] [k m]
-                  (fn [dA dB]
-                    (gpu/batch
-                      (matmul-grad-a! dC b dA)
-                      (matmul-grad-b! a dC dB))))
+      (fresh-all [[n k] [k m]]
+                 (fn [dA dB]
+                   (gpu/batch
+                     (matmul-grad-a! dC b dA)
+                     (matmul-grad-b! a dC dB))))
       ;; nested vectors with no columns have no transpose
       [(if (zero? m) (vec (repeat n (vec (repeat k 0.0)))) (m/mm dC (m/trans b)))
        (m/mm (m/trans a) dC)])))

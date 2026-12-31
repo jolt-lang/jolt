@@ -2259,17 +2259,14 @@
            :jvm "[1 1]"
            :jolt "[2 1]"}
    :note "Declaring the var ^:dynamic, as portable code has to for the binding to mean anything, agrees on both: [2 1]."}
-  ;; io/copy puts bytes into the port directly, not through write(), so after
-  ;; finish() a copy of a few bytes waits in the port's buffer and is refused when
-  ;; it reaches the finished Deflater, at close, where the JDK refuses the write.
-  {:category :host-model
-   :behavior "clojure.java.io/copy of one byte into a DeflaterOutputStream after finish(), then close()"
-   :jvm "the copy throws IOException; close succeeds"
-   :jolt "the copy succeeds; close throws IOException \"write beyond end of stream\""
-   :check {:expr "(let [o (java.util.zip.DeflaterOutputStream. (java.io.ByteArrayOutputStream.))] (.finish o) [(try (clojure.java.io/copy (byte-array 1) o) :no-error (catch java.io.IOException e :refused)) (try (.close o) :closed (catch java.io.IOException e :refused-at-close))])"
-           :jvm "[:refused :closed]"
-           :jolt "[:no-error :refused-at-close]"}
-   :note "write() after finish() throws at the call on both; only a copy that bypasses write() is refused late, and only while it fits the port's buffer: a copy of 128 bytes or more (Chez 10.4.1) fills the buffer during the copy and is refused there, as on the JVM (measured 2026-09-15)."}
+  {:category :permissive
+   :behavior "clojure.java.io/copy to a String"
+   :jvm "IllegalArgumentException: do-copy has no method for a String target"
+   :jolt "the String is the path of the file to write"
+   :check {:expr "(let [f (doto (java.io.File/createTempFile \"jolt\" \"\") .deleteOnExit)] (clojure.java.io/copy \"ab\" (.getPath f)) (slurp f))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "\"ab\""}
+   :note "io/output-stream and io/writer take a path too. A String source is its characters on both."}
   ;; ZipInputStream refuses a Zip64 entry: a local header size of 0xFFFFFFFF, or a
   ;; Zip64 block (header ID 0x0001) in the extra field (zip-entries.ss
   ;; zipin-read-loc; PKWARE APPNOTE 6.3.10 sections 4.4.8-4.4.9, 4.5.3). In the literal, the 20 bytes
@@ -2354,6 +2351,16 @@
            :jvm "[12354 65533]"
            :jolt "[12354 65533 65]"}
    :note "GBK, Shift_JIS and the windows code pages replace one byte where the JDK does (corpus io / Reader charsets)."}
+  ;; Tables: natives-str.ss charset-jdk-codes has the characters text is likely to
+  ;; have where iconv's code for them is not the JDK's.
+  {:category :host-model
+   :behavior "The user-defined areas of GBK and GB18030, and the characters some hosts add to Big5"
+   :jvm "a user-defined code is a private use character, and Big5 has the standard's characters alone"
+   :jolt "whatever the system iconv has: no user-defined area, and on macOS the ETEN characters in Big5"
+   :check {:expr "(vec (.getBytes \"\\ue4c6\" \"GBK\"))"
+           :jvm "[-95 64]"
+           :jolt "[63]"}
+   :note "Shift_JIS, windows-31j, EUC-JP, EUC-KR and MacRoman agree with the JDK on every character."}
   ;; Jolt's java.nio.charset.StandardCharsets constants are strings, so
   ;; ZipInputStream(in, charset) takes a string where JDK 21 casts the argument to
   ;; Charset and refuses one (zip-entries.ss make-zip-input-stream). Refusing

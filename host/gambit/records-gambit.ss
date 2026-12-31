@@ -3803,7 +3803,7 @@
     (else #f)))
 
 (define (distinct-counts counts)
-  (let loop ((cs (list-sort fx<? counts)))
+  (let loop ((cs (list-sort < counts)))
     (cond
       ((or (null? cs) (null? (cdr cs))) cs)
       ((fx=? (car cs) (cadr cs)) (loop (cdr cs)))

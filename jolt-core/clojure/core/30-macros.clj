@@ -269,7 +269,7 @@
 ;; being refused.
 (defmacro locking [x & body]
   ;; the thunk is no class of the reference's (it has a let and a try), so it
-  ;; names nothing (jolt.analyzer *objx*)
+  ;; names nothing (jolt.analyzer.objx)
   `(jolt.host/with-monitor ~x (~(with-meta 'fn* {:jolt/same-objx true}) [] (try ~@body))))
 
 ;; STM macros over the host transaction seams (refs.ss). sync keeps the
@@ -941,7 +941,7 @@
 (defn- type-method-clause [clause]
   (cons (vary-meta (first clause) assoc :jolt/type-method true
                    ;; the class it is a method of, which names a reify inside it
-                   ;; (jolt.analyzer *objx*)
+                   ;; (jolt.analyzer.objx)
                    :jolt/objx (str (munge (str *ns*)) "." (name (:jolt/type-name (meta (first clause))))))
         (rest clause)))
 
@@ -1368,13 +1368,13 @@
     (cond (neg? i) s
           (and (= \_ (nth s i)) (= \_ (nth s (inc i)))) (subs s 0 i)
           :else (recur (dec i)))))
-;; The enclosing class path and its spelling are the analyzer's (jolt.analyzer
-;; *objx*), the one place every generated class is named.
+;; The enclosing class path and its spelling are the analyzer's (jolt.analyzer.objx),
+;; the one place every generated class is named.
 (defn- reify-class-name [form]
-  (let [f (resolve 'jolt.analyzer/current-objx-name)
-        spell (resolve 'jolt.analyzer/objx-path-name)
-        id (resolve 'jolt.analyzer/objx-pos-id)
-        unit (resolve 'jolt.analyzer/unit-pos)
+  (let [f (resolve 'jolt.analyzer.objx/current-objx-name)
+        spell (resolve 'jolt.analyzer.objx/objx-path-name)
+        id (resolve 'jolt.analyzer.objx/objx-pos-id)
+        unit (resolve 'jolt.analyzer.objx/unit-pos)
         o (when f (f))
         pos (meta form)
         nsm (munge (str *ns*))]

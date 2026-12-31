@@ -132,13 +132,13 @@
 ;; first element PRED accepts and answers it boxed in a list, or #f.
 (define (stream-fold s acc f)
   (let loop ((q (jolt-seq (stream-take! s))) (acc acc))
-    (if (jolt-nil? q) acc (loop (jolt-seq (jolt-rest q)) (f acc (jolt-first q))))))
+    (if (jolt-nil? q) acc (loop (jolt-next q) (f acc (jolt-first q))))))
 (define (stream-list! s) (reverse (stream-fold s '() (lambda (acc x) (cons x acc)))))
 (define (stream-find s pred)
   (let loop ((q (jolt-seq (stream-take! s))))
     (cond ((jolt-nil? q) #f)
           ((pred (jolt-first q)) (list (jolt-first q)))
-          (else (loop (jolt-seq (jolt-rest q)))))))
+          (else (loop (jolt-next q))))))
 
 ;; The functional-interface method names per kind, for the ops whose argument
 ;; type follows the stream's element type.
@@ -477,7 +477,8 @@
                      s))
    (cons "close" stream-close!)
    ;; --- terminal ------------------------------------------------------------
-   (cons "iterator" (lambda (s) (make-jiterator (jolt-seq (stream-take! s)))))
+   ;; nothing is pulled until hasNext or next asks for it
+   (cons "iterator" (lambda (s) (make-jiterator (stream-take! s))))
    (cons "forEach" (lambda (s f) (stream-fold s jolt-nil (lambda (_ x) (jolt-fi-call f "accept" x) jolt-nil))))
    (cons "forEachOrdered" (lambda (s f) (stream-fold s jolt-nil (lambda (_ x) (jolt-fi-call f "accept" x) jolt-nil))))
    (cons "toArray" (lambda (s . gen) (stream-to-array s gen)))
@@ -503,6 +504,16 @@
 (define (string->int-stream s)
   (make-stream 'int (list->cseq (map char->integer (string->list s)))))
 (define (string->line-stream s) (make-stream 'ref (list->cseq (string-lines s))))
+;; BufferedReader.lines: a line is read when the stream is asked for it, as a program may
+;; read on where the stream stopped. (HELD rdr) is the next line when the reader has all
+;; of it already, else #f. So only (NEXT rdr), the line or #f at the end, can fail, and an
+;; IOException is UncheckedIOException then (nio-file.ss).
+(define (reader-line-stream rdr held next)
+  (define (more)
+    (let ((line (or (stream-call rdr #f (held rdr))
+                    (unchecked-io (lambda () (stream-call rdr #f (next rdr)))))))
+      (if line (cseq-lazy line more) jolt-nil)))
+  (make-stream 'ref (st-lazy more)))
 (for-each (lambda (tag)
             (register-host-methods! tag
               (list (cons "chars" (lambda (self) (string->int-stream (sb-str* self))))

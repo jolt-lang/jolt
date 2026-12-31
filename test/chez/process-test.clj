@@ -2,6 +2,7 @@
 ;; Run: bin/jolt run test/chez/process-test.clj (smoke.sh greps for "PROCESS-TEST OK").
 (ns process-test
   (:require [jolt.process :as p :refer [process sh check pipeline]]
+            [jolt.fibers :as fibers]
             [jolt.fs :as fs]
             [jolt.scheme :as scm]
             [clojure.string :as str]))
@@ -513,6 +514,27 @@
                                         " (Thread. (fn [] (println \"HOOK\"))))"
                                         " (println \"MAIN\") (System/exit 0)")]))]
   (check-eq "shutdown hook runs on System/exit" (str/split-lines out) ["MAIN" "HOOK"]))
+
+;; `:shutdown` registers its hook before the spawn, with a promise of the process.
+;; A fiber stopped on the way must not leave the hook waiting for a process that
+;; never comes: the exit would wait for it too.
+(doseq [[how stop!] [["killed" fibers/kill!] ["interrupted" fibers/interrupt!]]]
+  (let [hooks   #(scm/eval-string "(length (unbox jolt-shutdown-hooks))")
+        before  (hooks)
+        waiting (promise)
+        go      (promise)
+        fib     (fibers/spawn (fn [] (process {:shutdown p/destroy-tree
+                                               :pre-start-fn (fn [_] (deliver waiting true) @go)}
+                                              "true")))]
+    (deref waiting 5000 nil)
+    (stop! fib (ex-info "stopped" {}))
+    (deliver go true)
+    (check-eq (str "a fiber " how " as it starts a process leaves no shutdown hook behind")
+              [(try (fibers/join fib) (catch Throwable e (ex-message e)))
+               (loop [n 200]
+                 (let [left (- (hooks) before)]
+                   (if (or (zero? left) (zero? n)) left (do (Thread/sleep 25) (recur (dec n))))))]
+              ["stopped" 0])))
 
 ;; The watcher takes only a signal from its set (HUP, INT, TERM). macOS's sigwait
 ;; answers 0 for a kernel EINTR without writing the signal number, so a handled

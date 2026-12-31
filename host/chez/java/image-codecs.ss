@@ -183,8 +183,7 @@
   "it is a view of another collection, which the image would have to share; write the collection itself")
 (register-image-refusal!
   '("jx-unmod-iter" "jx-unmod-entry-iter" "jx-unmod-listiter" "jx-checked-iter" "jx-checked-entry-iter"
-    "jx-checked-listiter" "jx-imm-listitr" "jx-imm-setn-iter"
-    "jx-imm-set12-iter" "jx-imm-mapn-iter" "jx-absmap-keys-iter" "jx-absmap-values-iter"
+    "jx-checked-listiter" "jx-imm-listitr"
     "cd-arraylist-listitr" "cd-vector-listitr" "cd-abstractlist-listitr")
   "an iterator is a position in a walk this process is making; write the collection instead")
 
@@ -237,11 +236,14 @@
     "jx-cslm-subvalues" "jx-cslm-entryset" "jx-cslm-subentryset" "jx-cslm-dsubentryset"
     "jx-seq-keyset" "jx-seq-values" "jx-seq-entryset"
     "jx-reverse-linkedlist" "jx-cow-reversed" "jx-rev-sortedmap" "jx-rev-sortedset"
-    "jx-sync-rev-sortedmap" "jx-sync-rev-sortedset"
+    "jx-sync-rev-sortedmap" "jx-sync-rev-sortedset" "jx-reverse-seqlist"
+    "jx-rso-set" "jx-rso-subset" "jx-rso-map" "jx-rso-submap" "jx-rso-entry" "jx-rso-keyset" "jx-rso-values" "jx-rso-entryset"
+    "jx-rso-sub-keyset" "jx-rso-sub-values" "jx-rso-sub-entryset"
     "jx-hm-keyset" "jx-hm-values" "jx-hm-entryset" "jx-hm-node")
   "it is a view of another collection, which the image would have to share; write the collection itself")
 (register-image-refusal!
-  '("jx-vector-itr" "jx-vector-enum" "jx-enum-iterator" "jx-reverse-list-itr" "jx-hashtable-enumerator"
+  '("jx-vector-itr" "jx-vector-enum" "jx-enum-iterator" "jx-reverse-list-itr" "jx-reverse-list-listitr"
+    "jx-cow-reversed-itr" "jx-cow-reversed-listitr" "jx-rso-itr" "jx-rso-sub-itr" "jx-hashtable-enumerator"
     "jx-pq-itr" "jx-pbq-itr" "jx-abq-itr" "jx-lbq-itr" "jx-clq-itr" "jx-cld-itr" "jx-cld-desc-itr" "jx-cow-itr" "jx-cow-sublist-itr"
     "jx-cslm-entry-itr" "jx-cslm-key-itr" "jx-cslm-value-itr" "jx-cslm-sub-entry-itr" "jx-cslm-sub-key-itr"
     "jx-cslm-dsub-entry-itr" "jx-cslm-dsub-key-itr" "jx-cslm-sub-value-itr"

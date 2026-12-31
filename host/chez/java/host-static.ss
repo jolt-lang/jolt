@@ -2009,14 +2009,15 @@
 ;; is here for the same reason: these arms take `. args` and most never read it, so
 ;; (.intValue (int 5) 1) answered 5 where the JVM raises "No matching method
 ;; intValue found taking 1 args". A name absent from the table is unchecked.
+;; The bits of the argument counts NS.
+(define (number-arity-mask ns)
+  (fold-left (lambda (m k) (bitwise-ior m (bitwise-arithmetic-shift-left 1 k))) 0 ns))
 (define number-method-arities
-  (let ((h (make-hashtable string-hash string=?))
-        (mask (lambda (ns) (fold-left (lambda (m k) (bitwise-ior m (bitwise-arithmetic-shift-left 1 k))) 0 ns))))
-    (for-each (lambda (e) (hashtable-set! h (car e) (mask (cdr e))))
+  (let ((h (make-hashtable string-hash string=?)))
+    (for-each (lambda (e) (hashtable-set! h (car e) (number-arity-mask (cdr e))))
       '(("byteValue" 0) ("shortValue" 0) ("intValue" 0) ("longValue" 0)
         ("doubleValue" 0) ("floatValue" 0) ("toString" 0 1) ("hashCode" 0)
-        ("isNaN" 0) ("isInfinite" 0) ("negate" 0) ("abs" 0) ("bitLength" 0)
-        ("signum" 0) ("shiftLeft" 1) ("shiftRight" 1) ("equals" 1)
+        ("isNaN" 0) ("isInfinite" 0) ("equals" 1)
         ("compareTo" 1) ("numerator" 0) ("denominator" 0)))
     h))
 (define (number-method method n . args)
@@ -2037,6 +2038,10 @@
   (syntax-rules ()
     ((_ (n args) (name expr) ...)
      (begin (hashtable-set! number-method-tbl name (lambda (n args) expr)) ...))))
+;; ...and one row with its argument counts (biginteger.ss)
+(define (register-number-method! name arities f)
+  (hashtable-set! number-method-arities name (number-arity-mask arities))
+  (hashtable-set! number-method-tbl name f))
 ;; The Number projections as the JVM computes them. An integer truncates and
 ;; keeps the low bits of its width (BigInteger.intValue, the narrowing casts); a
 ;; double saturates at the width's range with NaN as 0, the JLS (int)/(long)
@@ -2098,24 +2103,7 @@
     ("equals" (java-number-equals? n (car args)))
     ;; Double/Float .isNaN / .isInfinite (a non-flonum is neither).
     ("isNaN" (and (flonum? n) (not (= n n))))
-    ("isInfinite" (and (flonum? n) (infinite? n)))
-    ;; BigInteger interop: .negate / .bitLength / .signum / .abs. A jolt integer is
-    ;; a Chez exact integer, so these are native (integer-length = JVM bitLength,
-    ;; matching for negative values too). tools.reader's number parser uses them.
-    ;; They are BigInteger's: a double or a Ratio has none (jolt's one integer
-    ;; type answers for a Long too, which cannot be told from a small BigInt).
-    ("negate" (if (num-exact-integer? n) (- n) (dispatch-miss n "negate" args)))
-    ("abs" (if (num-exact-integer? n) (abs n) (dispatch-miss n "abs" args)))
-    ("bitLength" (if (num-exact-integer? n) (integer-length n) (dispatch-miss n "bitLength" args)))
-    ("signum" (if (num-exact-integer? n) (cond ((> n 0) 1) ((< n 0) -1) (else 0)) (dispatch-miss n "signum" args)))
-    ;; BigInteger.shiftLeft/shiftRight (test.check's size-bounded-bigint): arbitrary
-    ;; precision, so an arithmetic shift by the (positive) amount.
-    ("shiftLeft" (if (num-exact-integer? n)
-                     (bitwise-arithmetic-shift-left n (jnum->exact (car args)))
-                     (dispatch-miss n "shiftLeft" args)))
-    ("shiftRight" (if (num-exact-integer? n)
-                      (bitwise-arithmetic-shift-right n (jnum->exact (car args)))
-                      (dispatch-miss n "shiftRight" args))))
+    ("isInfinite" (and (flonum? n) (infinite? n))))
 (define (number-method-arms method n args)
   (let ((f (hashtable-ref number-method-tbl method #f)))
     (if f (f n args) (dispatch-miss n method args))))

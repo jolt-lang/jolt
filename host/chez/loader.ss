@@ -456,13 +456,14 @@
       ;; The answer is the key itself, not a path: ldr-read-source reads such a
       ;; key (embedded-resource-ref), and io.ss's reader/opener accept it the
       ;; way they accept any other source location.
-      (let ((k (string-append (ldr-embedded-root-prefix root) "/" name)))
-        (and (embedded-resource-has? k) k))
+      (let* ((name (resource-name-under (lambda () "") name))
+             (k (and name (string-append (ldr-embedded-root-prefix root) "/" name))))
+        (and k (embedded-resource-has? k) k))
       (let ((d (root-jar-index root)))
         (if d
             (and (zipdir-has? d name) (make-jar-path (root-path-abs root) name))
-            (let ((f (string-append root "/" name)))
-              (and (file-exists? f) f))))))
+            (let ((f (directory-root-file root name)))
+              (and f (file-exists? f) f))))))
 ;; The source of REL on ROOT: the first extension present, in ldr-source-exts
 ;; order, or #f.
 (define (ldr-root-source root rel)
@@ -4223,7 +4224,7 @@
   (lambda (root name)
     (let ((root (host-fs-path root)))
       (unless (ldr-embedded-root? root)
-        (io-note-file-read! (car (resource-candidate root name)))))
+        (note-resource-candidate! (resource-candidate root name))))
     jolt-nil))
 
 ;; True when NAME is a key in the runtime's embedded-resource table — what

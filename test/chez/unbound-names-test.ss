@@ -1,13 +1,17 @@
-;; Every name the runtime's Scheme refers to is defined by something it loads.
+;; Every name the runtime's Scheme refers to is defined by something it loads,
+;; and every procedure it calls by name takes that many arguments.
 ;;   chez --script test/chez/unbound-names-test.ss
 ;;
-;; Chez compiles a reference to a name nothing defines, and it raises only when
-;; it runs. In a branch only Windows or macOS takes, no Linux gate runs it:
-;; proc-win-open-redirect lost a constant in v0.8.36 and every process jolt.exe
-;; started with a redirect failed, git for a :git/tag dependency among them.
+;; Chez compiles a reference to a name nothing defines, and a call with an
+;; argument too few, and either raises only when it runs. In a branch only Windows
+;; or macOS takes, no Linux gate runs it: proc-win-open-redirect lost a constant
+;; in v0.8.36 and every process jolt.exe started with a redirect failed, git for a
+;; :git/tag dependency among them. A helper renamed or given a parameter leaves
+;; such a line in each caller that was missed.
 ;;
 ;; Each file is expanded over the booted runtime. The expander renames locals to
-;; gensyms, so a plain symbol left outside a quote is a top-level reference.
+;; gensyms, so a plain symbol left outside a quote is a top-level reference, and
+;; at the head of a list a call. A call through a value is not seen.
 ;;
 ;; The code the compiler emits is held to the same rule: a local's name left
 ;; outside its binding reads a global, which raises or, in a build, does not.
@@ -48,8 +52,29 @@
 ;; The keywords an expansion is written in (top-level-syntax? says yes to any
 ;; name, so it cannot tell). A definition is a set! by now.
 (define core-forms '(begin case-lambda if lambda let letrec letrec* set!))
+;; a name a file sets -> (how often . how many arguments the lambdas it is set to
+;; take between them, as procedure-arity-mask says it, #f when one is no lambda)
 (define defined (make-eq-hashtable))
 (define refs '())                      ; (file . name), once per file
+(define calls '())                     ; (file name . argument count)
+(define (formals-mask formals)
+  (let loop ((f formals) (n 0))
+    (cond ((null? f) (ash 1 n)) ((pair? f) (loop (cdr f) (fx+ n 1))) (else (- (ash 1 n))))))
+(define (value-mask x)
+  (case (and (pair? x) (car x))
+    ((lambda) (formals-mask (cadr x)))
+    ((case-lambda) (fold-left (lambda (m clause) (logor m (formals-mask (car clause)))) 0 (cdr x)))
+    (else #f)))
+(define (define-name! name x)
+  (hashtable-update! defined name
+    (lambda (old) (let ((m (value-mask x))) (cons (fx+ 1 (car old)) (and m (cdr old) (logor m (cdr old))))))
+    '(0 . 0)))
+(define (primitive-ref? x) (and (pair? x) (eq? (car x) '$primitive)))
+(define (note-call! file x)
+  (let ((head (car x)))
+    (when (or (primitive-ref? head)
+              (and (symbol? head) (not (gensym? head)) (not (memq head core-forms))))
+      (set! calls (cons (cons* file head (length (cdr x))) calls)))))
 (define (walk! seen file x)
   (cond
     ((pair? x)
@@ -58,7 +83,8 @@
        ;; (_ conventions entry-expression argument-types result-type)
        (($foreign-procedure $foreign-callable) (walk! seen file (caddr x)))
        (else
-        (when (and (eq? (car x) 'set!) (symbol? (cadr x))) (hashtable-set! defined (cadr x) #t))
+        (when (and (eq? (car x) 'set!) (symbol? (cadr x))) (define-name! (cadr x) (caddr x)))
+        (when (list? x) (note-call! file x))
         (let loop ((x x))
           (cond ((pair? x) (walk! seen file (car x)) (loop (cdr x)))
                 ((not (null? x)) (walk! seen file x)))))))
@@ -68,9 +94,13 @@
 (define forms 0)
 ;; asked before anything is expanded: expanding a record definition again unbinds
 ;; the names the loaded one gave
-(define bound-at-boot
+(define bound-at-boot                  ; name -> its arity mask, #t when it is no procedure
   (let ((t (make-eq-hashtable)))
-    (for-each (lambda (s) (when (top-level-bound? s) (hashtable-set! t s #t))) (oblist))
+    (for-each (lambda (s)
+                (when (top-level-bound? s)
+                  (let ((v (top-level-value s)))
+                    (hashtable-set! t s (if (procedure? v) (procedure-arity-mask v) #t)))))
+              (oblist))
     t))
 (for-each
   (lambda (file)
@@ -82,11 +112,47 @@
                 (read-forms file))))
   runtime-files)
 (define missing
-  (filter (lambda (r) (not (or (hashtable-ref bound-at-boot (cdr r) #f) (hashtable-ref defined (cdr r) #f))))
+  (filter (lambda (r) (not (or (hashtable-ref bound-at-boot (cdr r) #f) (hashtable-contains? defined (cdr r)))))
           refs))
 
 (for-each (lambda (m) (printf "FAIL: ~a refers to ~a, which nothing defines\n" (car m) (cdr m))) (reverse missing))
 (printf "unbound names: ~a files, ~a forms, ~a missing\n" (length runtime-files) forms (length missing))
+
+;; --- calls ------------------------------------------------------------------
+;; What a name takes: what any lambda it is set to does. One set to something else
+;; takes what it did at boot, if that is the only thing it is ever set to.
+(define (arity-of head)
+  (if (pair? head)
+      (let ((v (eval head))) (and (procedure? v) (procedure-arity-mask v)))
+      (let ((d (hashtable-ref defined head '(0 . #f))) (b (hashtable-ref bound-at-boot head #f)))
+        (or (cdr d) (and (fx<=? (car d) 1) (integer? b) b)))))
+(define (wrong-calls)
+  (filter (lambda (c) (let ((m (arity-of (cadr c)))) (and m (not (logbit? (cddr c) m))))) calls))
+(define (call-line c)
+  (format "~a calls ~a with ~a argument~a, which it does not take"
+          (car c) (cadr c) (cddr c) (if (fx=? (cddr c) 1) "" "s")))
+(define wrong (wrong-calls))
+(for-each (lambda (c) (printf "FAIL: ~a\n" (call-line c))) (reverse wrong))
+(printf "calls: ~a, ~a wrong\n" (length calls) (length wrong))
+
+;; the check on calls that are known
+(set! calls '())
+(for-each (lambda (form) (walk! (make-eq-hashtable) "sample" (expand form)))
+  '((define (ubn-two a b) (list a b))
+    (define ubn-some (case-lambda ((a) a) ((a b c . more) more)))
+    (define ubn-either (lambda (a) a))
+    (set! ubn-either (lambda (a b) b))
+    (define ubn-any (car (list ubn-two)))
+    ;; right
+    (define (ubn-right-1) (ubn-two 1 2) (ubn-some 1) (ubn-some 1 2 3 4) (ubn-either 1) (ubn-either 1 2) (ubn-any 1))
+    (define (ubn-right-2 ubn-two) (ubn-two 1) (let loop ((ubn-some 0)) (if (fx<? ubn-some 3) (loop (fx+ 1 ubn-some)))) '(ubn-two 1))
+    ;; wrong
+    (define (ubn-wrong-1) (when (ubn-two 1) (let ((y (ubn-some))) y)))
+    (define (ubn-wrong-2) (guard (e (#t (ubn-some 1 2))) (map (lambda (x) (ubn-either x 2 3)) '(1))))
+    (define (ubn-wrong-3 x) (vector-ref x))))
+(define sample-wrong (map (lambda (c) (cons (if (pair? (cadr c)) (caddr (cadr c)) (cadr c)) (cddr c))) (reverse (wrong-calls))))
+(define sample-ok (equal? sample-wrong '((ubn-two . 1) (ubn-some . 0) (ubn-some . 2) (ubn-either . 3) (vector-ref . 1))))
+(unless sample-ok (printf "FAIL: of the sample calls these were found wrong: ~s\n" sample-wrong))
 
 ;; --- emitted code -----------------------------------------------------------
 ;; Shapes where code moves or a binding goes away around a fn literal that still
@@ -144,4 +210,4 @@
 (printf "unbound names: ~a emitted forms, ~a missing\n" (length emitted-forms) (length emitted-missing))
 
 ;; a scan that read next to nothing passes too
-(when (or (pair? missing) (pair? emitted-missing) (< (length runtime-files) 60)) (exit 1))
+(when (or (pair? missing) (pair? wrong) (not sample-ok) (pair? emitted-missing) (< (length runtime-files) 60)) (exit 1))

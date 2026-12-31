@@ -1270,7 +1270,7 @@
   {:suite "ioreader / user Reader" :expr "(do (require (quote [clojure.java.io :as io])) [(vec (line-seq (io/reader (.getBytes \"a\\r\\nb\" \"UTF-8\")))) (slurp (io/reader (.getBytes \"é\" \"UTF-8\")))])" :expected "[[\"a\" \"b\"] \"é\"]"}
   ;; BufferedReader over jolt's own StringReader is the StringReader, so it has
   ;; to answer .lines and .ready itself.
-  {:suite "ioreader / user Reader" :expr "(let [r (java.io.BufferedReader. (java.io.StringReader. \"l1\\r\\nl2\\r\\n\"))] [(.ready r) (vec (.lines r))])" :expected "[true [\"l1\" \"l2\"]]"}
+  {:suite "ioreader / user Reader" :expr "(let [r (java.io.BufferedReader. (java.io.StringReader. \"l1\\r\\nl2\\r\\n\"))] [(.ready r) (vec (.toList (.lines r)))])" :expected "[true [\"l1\" \"l2\"]]"}
 
   ;; --- java.text.Normalizer (gh-953) ------------------------------------------
   ;; The class symbol resolved while every member threw "no dependency provides".
@@ -4660,7 +4660,7 @@
   ;; reference's shape, minus the trace frame it names); the source reads are
   ;; the syntax errors
   {:suite "clojure.main" :expr "(do (require 'clojure.main) (clojure.main/err->msg (try (read-string \"(\") (catch Throwable e e))))" :expected "\"Execution error at (REPL:1).\\nEOF while reading\\n\""}
-  {:suite "clojure.main" :expr "(do (require 'clojure.main) (clojure.main/err->msg (try (load-string \"(\") (catch Throwable e e))))" :expected "\"Syntax error reading source at (REPL:1:2).\\nEOF while reading\\n\""}
+  {:suite "clojure.main" :expr "(do (require 'clojure.main) (clojure.main/err->msg (try (load-string \"(\") (catch Throwable e e))))" :expected "\"Syntax error reading source at (REPL:1:2).\\nEOF while reading, starting at line 1\\n\""}
   ;; ...and repl files what ITS read raised under :read-source, as the
   ;; reference's does around LispReader$ReaderException: the hook sees the
   ;; phase on a wrapper whose cause is that ReaderException, with its position
@@ -6147,4 +6147,56 @@
  {:suite "host / java api inventory" :label "java.io.Reader API inventory includes markSupported and transferTo"
   :expr "(do (require '[jolt.host :as host]) (let [inv (host/java-api-inventory) cls (first (filter #(= \"java.io.Reader\" (:name %)) (:classes inv))) ms (set (map (juxt :name :arities) (:methods cls)))] [(contains? ms [\"markSupported\" [0]]) (contains? ms [\"transferTo\" [1]])]))"
   :expected "[true true]"}
+ ;; A go block parks inside a write to the program's own stream. In this suite and not
+ ;; the corpus because the corpus harness loads no core.async source; true on the JVM too.
+ {:suite "io / a stream several threads use" :label "a stream over a channel lets in one write or read at a time, and closes beside it"
+  :expr "(do (import '(java.nio ByteBuffer) '(java.nio.channels Channels ReadableByteChannel WritableByteChannel))
+    (let [ask (fn [ms f g] ; G while F waits in the channel: whether G waited too, what the channel was asked by then, and after
+                (let [log (atom []) in (promise) gate (promise)
+                      waits (fn [op] (swap! log conj op) (deliver in 1) (deref gate 8000 nil))
+                      s {:out (Channels/newOutputStream
+                                (reify WritableByteChannel
+                                  (isOpen [_] true)
+                                  (close [_] (swap! log conj :close))
+                                  (write [_ bb] (waits :write) (.position ^ByteBuffer bb (.limit ^ByteBuffer bb)) (int 1))))
+                         :in (Channels/newInputStream
+                               (reify ReadableByteChannel
+                                 (isOpen [_] true)
+                                 (close [_] (swap! log conj :close))
+                                 (read [_ bb] (waits :read) (.put ^ByteBuffer bb (byte 7)) (int 1))))}
+                      a (future (f s))
+                      _ (deref in 8000 nil)
+                      b (future (g s))
+                      r (deref b ms :waits)
+                      before @log]
+                  (deliver gate 1)
+                  @a @b
+                  [(if (= r :waits) :waits :at-once) before (subvec @log (count before))]))]
+      {:write (ask 150 #(.write (:out %) 1) #(.write (:out %) (byte-array 3)))
+       :write-close (ask 8000 #(.write (:out %) 1) #(.close (:out %)))
+       :read (ask 150 #(.read (:in %)) #(.read (:in %) (byte-array 3)))
+       :read-close (ask 8000 #(.read (:in %)) #(.close (:in %)))}))"
+  :expected "{:write [:waits [:write] [:write]] :write-close [:at-once [:write :close] []] :read [:waits [:read] [:read]] :read-close [:at-once [:read :close] []]}"}
+ {:suite "io / a stream several threads use" :label "go blocks share a writer over a stream of the program's whose write waits"
+   :expected "true"
+   :expr "(do (require '[clojure.core.async :as a])
+    (import '(java.io BufferedOutputStream BufferedWriter OutputStream OutputStreamWriter))
+    (let [sb (StringBuilder.)
+          out (proxy [OutputStream] []
+                (write ([b] (.append sb (char b)))
+                       ([b off len]
+                        (let [s (String. ^bytes b (int off) (int len))]
+                          (doseq [half [(subs s 0 (quot (count s) 2)) (subs s (quot (count s) 2))]]
+                            (a/<!! (a/timeout 1))
+                            (.append sb ^String half)))))
+                (flush [])
+                (close []))
+          w (BufferedWriter. (OutputStreamWriter. (BufferedOutputStream. out 32)) 16)
+          piece (fn [t k] (str \"<\" t \":\" k \">\"))
+          done (doall (for [t (range 6)]
+                        (a/go (dotimes [k 40] (.write w (str (piece t k) \"\\n\")) (when (zero? (mod k 10)) (.flush w))) :done)))
+          _ (run! a/<!! done)
+          _ (.close w)]
+      (= (frequencies (for [t (range 6) k (range 40)] (piece t k)))
+         (frequencies (.split (str sb) \"\\n\")))))"}
 ]

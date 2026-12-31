@@ -13,7 +13,8 @@
             [clojure.core.async.flow.impl.graph :as graph]
             [clojure.core.async.impl.dispatch :as disp]
             [clojure.walk :as walk]
-            [clojure.datafy :as datafy])
+            [clojure.datafy :as datafy]
+            [jolt.scope :as scope])
   (:import [java.util.concurrent Future Executor TimeUnit FutureTask]
            [java.util.concurrent.locks ReentrantLock]))
 
@@ -148,28 +149,31 @@
                              (get-exec [_ context] (or (execs context) (disp/executor-for context))))
                   start-proc
                   (fn [{:keys [pid proc args ins outs]}]
-                    (try
-                      (let [chan-map (fn [ks coll] (zipmap (keys ks) (map #(coll [pid %]) (keys ks))))
-                            control-tap (async/chan 10)]
-                        (async/tap control-mult control-tap)
-                        (spi/start proc {:pid pid :args (assoc args ::flow/pid pid)
-                                         :resolver resolver :cast cast
-                                         :ins (assoc (chan-map ins in-chans)
-                                                     ::flow/control control-tap
-                                                     ::flow/casts (-> pid castees :chan))
-                                         :outs (assoc (chan-map outs out-chans)
-                                                      ::flow/error error-chan
-                                                      ::flow/report report-chan)}))
-                      (catch Throwable ex
-                        (async/>!! control-chan #::flow{:command ::flow/stop :to ::flow/all})
-                        (throw ex))))]
-              (doseq [p (vals pdescs)]
-                (start-proc p))
-              ;;the only connection to a running flow is via channels
-              (reset! chans {:control control-chan :resolver resolver :cast cast
-                             :report report-chan, :error error-chan
-                             :ins in-chans, :outs out-chans})
-              {:report-chan report-chan :error-chan error-chan}))
+                    (let [chan-map (fn [ks coll] (zipmap (keys ks) (map #(coll [pid %]) (keys ks))))
+                          control-tap (async/chan 10)]
+                      (async/tap control-mult control-tap)
+                      (spi/start proc {:pid pid :args (assoc args ::flow/pid pid)
+                                       :resolver resolver :cast cast
+                                       :ins (assoc (chan-map ins in-chans)
+                                                   ::flow/control control-tap
+                                                   ::flow/casts (-> pid castees :chan))
+                                       :outs (assoc (chan-map outs out-chans)
+                                                    ::flow/error error-chan
+                                                    ::flow/report report-chan)})))]
+              ;; upstream catches what a process throws as it starts; no catch
+              ;; clause runs when the fiber starting them is killed
+              (scope/unless-answered
+               (fn []
+                 (async/>!! control-chan #::flow{:command ::flow/stop :to ::flow/all})
+                 (reset! chans nil))
+               (fn []
+                 (doseq [p (vals pdescs)]
+                   (start-proc p))
+                 ;;the only connection to a running flow is via channels
+                 (reset! chans {:control control-chan :resolver resolver :cast cast
+                                :report report-chan, :error error-chan
+                                :ins in-chans, :outs out-chans})
+                 {:report-chan report-chan :error-chan error-chan}))))
           (finally (.unlock lock))))
       (stop [_]
         (.lock lock)

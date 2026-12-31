@@ -130,18 +130,25 @@
   (lambda (self) (call-with-stream-soon self (lambda () (f self)) (lambda () (late self)))))
 
 ;; Guard TAG. FREE names the methods that run without the lock: they touch neither port
-;; nor buffer, or take it themselves. SOON is an alist from a name to what the method
-;; answers when another call holds the stream, #t for the method itself (a close, which
-;; is how a program ends that call). BUFFERED is an alist from a name to stream-method's
-;; question.
-(define (guard-stream-methods! tag free soon buffered)
+;; nor buffer, or take it themselves. FREE-ON is an alist from a name of one argument to a
+;; question: the method is free on the streams the question is true of. SOON is an alist
+;; from a name to what the method answers when another call holds the stream, #t for the
+;; method itself (a close, which is how a program ends that call). BUFFERED is an alist
+;; from a name to stream-method's question.
+(define (guard-stream-methods! tag free free-on soon buffered)
   (guard-host-methods! tag
     (lambda (row f mask)
       (define name (overload-method-name row))
+      (define (under-lock)
+        (stream-method f mask (cond ((assoc name buffered) => cdr) (else #f))))
       (cond ((or (member name free) (member name stream-free-methods)) f)
+            ((assoc name free-on)
+             => (lambda (e)
+                  (let ((free? (cdr e)) (locked (under-lock)))
+                    (lambda (self) (if (free? self) (f self) (locked self))))))
             ((assoc name soon)
              => (lambda (e) (stream-soon-method f (if (eq? (cdr e) #t) f (cdr e)))))
-            (else (stream-method f mask (cond ((assoc name buffered) => cdr) (else #f))))))))
+            (else (under-lock))))))
 ;; print for the row of one overload, print(Object): it takes the lock as its method does.
 (define (overload-method-name row)
   (let loop ((i 0))
@@ -153,22 +160,27 @@
 
 ;; io-streams.ss has the questions about a port, host-static-classes.ss those about a
 ;; string and a pushback reader.
-(guard-stream-methods! "in-stream" '("transferTo")
+(guard-stream-methods! "in-stream" '("transferTo") '()
   (list (cons "close" #t) (cons "available" (lambda (self) (in-stream-available-late self))))
   (list (cons "read" (case-lambda ((self) (in-stream-holds-byte? self)) ((self . args) #f)))))
-(guard-stream-methods! "out-stream" '() '()
+;; A close waits for a write in the stream, as the JDK's does: what a slow reader has not
+;; taken yet still reaches it. A DataOutputStream is the exception. Only its write is
+;; synchronized, so its close ends a write that a socket under it is blocked in.
+(guard-stream-methods! "out-stream" '()
+  (map (lambda (name) (cons name (lambda (self) (data-out-stream? self)))) '("flush" "close" "size"))
+  '()
   (list (cons "write" (case-lambda ((self x) (out-stream-holds-room? self x)) ((self . args) #f)))))
 (define reader-soon (list (cons "close" #t) (cons "ready" (lambda (self) #f))))
-(guard-stream-methods! "char-reader" '("transferTo") reader-soon
+(guard-stream-methods! "char-reader" '("transferTo") '() reader-soon
   (list (cons "read" (case-lambda ((self) (char-reader-holds-char? self)) ((self . args) #f)))))
-(guard-stream-methods! "reader-adapter" '("transferTo") reader-soon
+(guard-stream-methods! "reader-adapter" '("transferTo") '() reader-soon
   (list (cons "read" (case-lambda ((self) (reader-adapter-holds-char? self)) ((self . args) #f)))))
-(guard-stream-methods! "string-reader" '("transferTo") reader-soon '())
-(guard-stream-methods! "pushback-reader" '("transferTo") reader-soon
+(guard-stream-methods! "string-reader" '("transferTo") '() reader-soon '())
+(guard-stream-methods! "pushback-reader" '("transferTo") '() reader-soon
   (list (cons "read" (case-lambda ((self) (pushback-reader-holds-char? self)) ((self . args) #f)))
         (cons "unread" (lambda args #t))))
-(guard-stream-methods! "char-writer" '("write" "append") '() '())
-(guard-stream-methods! "print-writer" '("print" "println" "append") '() '())
-(guard-stream-methods! "print-writer-on" '("append") '() (list (cons "write" (lambda args #t))))
-(guard-stream-methods! "print-stream" '("print" "println" "append") '() '())
-(guard-stream-methods! "random-access-file" '() '() '())
+(guard-stream-methods! "char-writer" '("write" "append") '() '() '())
+(guard-stream-methods! "print-writer" '("print" "println" "append") '() '() '())
+(guard-stream-methods! "print-writer-on" '("append") '() '() (list (cons "write" (lambda args #t))))
+(guard-stream-methods! "print-stream" '("print" "println" "append") '() '() '())
+(guard-stream-methods! "random-access-file" '() '() '() '())

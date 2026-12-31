@@ -1,0 +1,8 @@
+error[analyze/invalid-type-body]: only interfaces are supported, had: java.lang.String
+  --> ./test/errors/analyze/type-body-class-head/input.clj:3:1
+   |
+ 1 | (ns input)
+ 2 | 
+ 3 | (deftype Name [s]
+   | ^
+exit: 1

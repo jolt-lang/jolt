@@ -1456,12 +1456,14 @@ nativejitbuild: testbin
 nativecrossbuild: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/native-cross-smoke.sh
 
-# GPU kernels (stdlib/jolt/gpu): what must not compile, valid SPIR-V (where
-# spirv-val is installed), and, on a machine with Metal or a Vulkan 1.2 driver,
-# every kernel's answers against native regions and plain Clojure, then random
-# kernels over random views against a model of the buffer's cells. Without a
+# GPU kernels (stdlib/jolt/gpu): that a check the compiler leaves out is one that
+# passes, in kernels interpreted with exact integers; what must not compile; valid
+# SPIR-V (where spirv-val is installed); and, on a machine with Metal or a Vulkan
+# 1.2 driver, every kernel's answers against native regions and plain Clojure, then
+# random kernels over random views against a model of the buffer's cells. Without a
 # device the rows that need one are skipped; GPU_REQUIRE=1 makes that a failure.
 gpu: mirlib
+	@bin/jolt run test/chez/gpu-facts-test.clj
 	@bin/jolt run test/chez/gpu-test.clj
 	@bin/jolt run test/chez/gpu-views-test.clj
 	@bin/jolt run test/chez/gpu-backprop-test.clj
@@ -2265,8 +2267,9 @@ winpath:
 winplatform:
 	@$(CHEZ) --script test/chez/win-platform-test.ss
 
-# Every name the runtime's Scheme refers to is defined by something it loads,
-# including in the branches only Windows or macOS takes, which no gate runs here.
+# Every name the runtime's Scheme refers to is defined by something it loads, and
+# every procedure it calls by name takes that many arguments, including in the
+# branches only Windows or macOS takes, which no gate runs here.
 unboundnames:
 	@$(CHEZ) --script test/chez/unbound-names-test.ss
 

@@ -30,6 +30,8 @@
    [:by-value [:struct [[:x :size_t] [:y :size_t] [:z :size_t]]]]]
   :void)
 
+;; a lookup takes longer than most of the messages sent, so what runs often looks
+;; its selectors up beforehand
 (def ^:private sel (memoize (fn [s] (c-sel s))))
 (defn- ns-string [s] (send-str (c-class "NSString") (sel "stringWithUTF8String:") s))
 
@@ -92,15 +94,17 @@
               (let [cb (send0 (send0 queue (sel "commandBuffer")) (sel "retain"))
                     ;; a serial encoder: each dispatch sees what those before it wrote
                     enc (send0 cb (sel "computeCommandEncoder"))
-                    set-buffer (sel "setBuffer:offset:atIndex:")]
+                    set-state (sel "setComputePipelineState:")
+                    set-buffer (sel "setBuffer:offset:atIndex:")
+                    dispatch (sel "dispatchThreads:threadsPerThreadgroup:")]
                 (ffi/with-alloc [sizes 48]
                   (doseq [{:keys [pipeline offset buffers grid ndims]} items]
-                    (send1 enc (sel "setComputePipelineState:") (:state pipeline))
+                    (send1 enc set-state (:state pipeline))
                     (send-set-buffer enc set-buffer (:handle block) offset 0)
                     (dorun (map-indexed (fn [i b] (send-set-buffer enc set-buffer (:handle b) (:offset b 0) (inc i))) buffers))
                     (write-size! sizes grid)
                     (write-size! (+ sizes 24) (group-size pipeline grid ndims))
-                    (send-dispatch enc (sel "dispatchThreads:threadsPerThreadgroup:") sizes (+ sizes 24))))
+                    (send-dispatch enc dispatch sizes (+ sizes 24))))
                 (send0 enc (sel "endEncoding"))
                 (send0 cb (sel "commit"))
                 cb)))]
@@ -121,14 +125,15 @@
     (ffi/load-library "/System/Library/Frameworks/Metal.framework/Metal")
     (let [dev (pooled c-device)]
       (when-not (ffi/null? dev)
-        (let [queue (pooled #(send0 dev (sel "newCommandQueue")))]
+        (let [queue (pooled #(send0 dev (sel "newCommandQueue")))
+              new-buffer (sel "newBufferWithLength:options:") contents (sel "contents") release (sel "release")]
           {:name (pooled #(get-str (send0 dev (sel "name")) (sel "UTF8String")))
            :backend :metal
            :alloc (fn [size]
                     ;; options 0: storage the CPU and the GPU share
                     (pooled
-                     #(let [b (send-new-buffer dev (sel "newBufferWithLength:options:") size 0)]
-                        (when-not (ffi/null? b) {:handle b :ptr (send0 b (sel "contents")) :address 0}))))
-           :free (fn [{:keys [handle]}] (pooled #(send0 handle (sel "release"))))
+                     #(let [b (send-new-buffer dev new-buffer size 0)]
+                        (when-not (ffi/null? b) {:handle b :ptr (send0 b contents) :address 0}))))
+           :free (fn [{:keys [handle]}] (pooled #(send0 handle release)))
            :pipeline (fn [code] (pipeline dev code))
            :submit (fn [block items] (submit queue block items))})))))

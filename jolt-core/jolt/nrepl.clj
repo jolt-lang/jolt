@@ -723,15 +723,54 @@
   (let [n (get-in @sessions [sid :ns])]
     (if (and n (find-ns (symbol n))) n (user-ns-name))))
 
+(defn- clone-session!
+  "The id of a new session, which starts in the namespace and with the vars of session
+  `sid`."
+  [sid]
+  (let [id (new-session)
+        vars (get-in @sessions [sid :vars])]
+    (swap! sessions assoc id {:ns (session-ns-name sid)
+                              :vars (atom (if vars @vars {}))})
+    id))
+
+(defn- respond-to-eval
+  "Run the code of an eval or a load-file request and answer it."
+  [request load?]
+  (let [sid (get request "session")
+        code (wire-> (get request (if load? "file" "code")))
+        ;; output goes out as it is printed, each flush its own `out` (or
+        ;; `err`) message, ahead of the value
+        req-ns (explicit-ns request)
+        {:keys [value ns err err-msg ex-class root-ex-class]}
+        (evaluate code (or req-ns (session-ns-name sid))
+                  {:out #(respond request {"out" %})
+                   :err #(respond request {"err" %})
+                   :vars (get-in @sessions [sid :vars])
+                   :load load?
+                   ;; the file's path, which load-file sends, as JVM nREPL
+                   ;; compiles it under
+                   :file (when load? (some-> (get request "file-path") wire->))
+                   ;; and *source-path* is its file-name, nil when it sends none
+                   :file-name (some-> (get request "file-name") wire->)})]
+    ;; a known session keeps where the eval left it (a load-file's ns form
+    ;; does not move it: evaluate reports the starting ns for a load). An
+    ;; eval that named its ns leaves the session where it was, as JVM
+    ;; nREPL restores the session's *ns* after one.
+    (when (nil? req-ns)
+      (swap! sessions (fn [m] (if (contains? m sid) (assoc-in m [sid :ns] ns) m))))
+    ;; an error goes out as JVM nREPL sends it: the err->msg text, then the
+    ;; classes with eval-error, then done on its own
+    (if err
+      (do (respond request {"err" err-msg})
+          (respond request {"ex" ex-class "root-ex" root-ex-class "status" ["eval-error"]})
+          (respond request {"status" ["done"]}))
+      (respond request {"value" value "ns" ns "status" ["done"]}))))
+
 (defn- built-in-handler [request]
   (let [op (get request "op")
         sid (get request "session")]
     (cond
-      (= op "clone")    (let [id (new-session)
-                              vars (get-in @sessions [sid :vars])]
-                          (swap! sessions assoc id {:ns (session-ns-name sid)
-                                                    :vars (atom (if vars @vars {}))})
-                          (respond request {"new-session" id "status" ["done"]}))
+      (= op "clone")    (respond request {"new-session" (clone-session! sid) "status" ["done"]})
       (= op "close")    (do (swap! sessions dissoc sid)
                             (respond request {"status" ["session-closed" "done"]}))
       (= op "describe") (respond request {"status" ["done"]
@@ -755,34 +794,7 @@
       (respond request {"ns" (explicit-ns request)
                         "status" ["error" "namespace-not-found" "done"]})
       (or (= op "eval") (= op "load-file"))
-      (let [code (wire-> (if (= op "load-file") (get request "file") (get request "code")))
-            ;; output goes out as it is printed, each flush its own `out` (or
-            ;; `err`) message, ahead of the value
-            req-ns (explicit-ns request)
-            {:keys [value ns err err-msg ex-class root-ex-class]}
-            (evaluate code (or req-ns (session-ns-name sid))
-                      {:out #(respond request {"out" %})
-                       :err #(respond request {"err" %})
-                       :vars (get-in @sessions [sid :vars])
-                       :load (= op "load-file")
-                       ;; the file's path, which load-file sends, as JVM nREPL
-                       ;; compiles it under
-                       :file (when (= op "load-file") (some-> (get request "file-path") wire->))
-                       ;; and *source-path* is its file-name, nil when it sends none
-                       :file-name (some-> (get request "file-name") wire->)})]
-        ;; a known session keeps where the eval left it (a load-file's ns form
-        ;; does not move it: evaluate reports the starting ns for a load). An
-        ;; eval that named its ns leaves the session where it was, as JVM
-        ;; nREPL restores the session's *ns* after one.
-        (when (nil? req-ns)
-          (swap! sessions (fn [m] (if (contains? m sid) (assoc-in m [sid :ns] ns) m))))
-        ;; an error goes out as JVM nREPL sends it: the err->msg text, then the
-        ;; classes with eval-error, then done on its own
-        (if err
-          (do (respond request {"err" err-msg})
-              (respond request {"ex" ex-class "root-ex" root-ex-class "status" ["eval-error"]})
-              (respond request {"status" ["done"]}))
-          (respond request {"value" value "ns" ns "status" ["done"]})))
+      (respond-to-eval request (= op "load-file"))
       :else (respond request {"status" ["done" "unknown-op"]}))))
 
 ;; --- middleware composition ------------------------------------------------

@@ -283,6 +283,9 @@
 (define (embedded-res-bytes r)
   (let ((c (embedded-res-content r)))
     (cond ((bytevector? c) c) ((string? c) (string->utf8 c)) (else (make-bytevector 0)))))
+;; …and what a lookup by NM on the roots finds there (resource-name-under).
+(define (embedded-resource-lookup nm)
+  (let ((nm (resource-name-under (lambda () "") nm))) (and nm (embedded-resource-url nm))))
 (define (embedded-resource-url name)
   (cond
     ((fx=? (string-length name) 0) #f)
@@ -2441,12 +2444,10 @@
         ;; URL.toURI: the URI its text parses to
         (cons "toURI"          (lambda (self) (uri-ctor (url-spec self))))))
 ;; openStream hands back an InputStream, like the JVM (a file: URL there is a
-;; FileInputStream behind a BufferedInputStream). It used to answer a StringReader
-;; -- content-correct, but the wrong half of the io hierarchy, so the documented
-;; composition (InputStreamReader. (.openStream u)) could not work: an ISR drives
-;; its argument's read(byte[],int,int), and a Reader answers that by writing
-;; CHARACTERS into the byte array. typedclojure reads its config through exactly
-;; that chain and the failure surfaced from tools.reader as "#\{ is not a number".
+;; FileInputStream behind a BufferedInputStream, a jar's entry the entry's own
+;; stream). (InputStreamReader. (.openStream u)) needs one: an ISR drives its
+;; argument's read(byte[],int,int), and a Reader answers that by writing
+;; CHARACTERS into the byte array.
 (define (url-open-stream u)
   (let ((spec (url-spec u)))
     (cond
@@ -2456,7 +2457,7 @@
       ;; FileInputStream resolves a relative path against user.dir and raises
       ;; java.io.FileNotFoundException for a missing one, both like the JVM.
       ((string=? (url-protocol spec) "file")
-       (host-new "FileInputStream" (file-url->path spec)))
+       (host-new "BufferedInputStream" (host-new "FileInputStream" (file-url->path spec))))
       ;; an entry of a jar on the roots streams out of the archive
       ((jar-path? spec) (jar-path-stream spec))
       (else (throw-jvm (quote java.io.IOException)
@@ -3601,11 +3602,8 @@
 ;; flush has to reach THAT, mirroring how jolt-write routes a write (printing.ss).
 ;; Flushing only the Chez port left a buffered writer unflushed, so text printed
 ;; through an OutputStreamWriter never reached the stream underneath it.
-(define flush-out-cell #f)
 (define (jolt-flush)
-  (let ((w (begin (unless flush-out-cell
-                    (set! flush-out-cell (jolt-var "clojure.core" "*out*")))
-                  (var-cell-deref flush-out-cell))))
+  (let ((w (out-writer)))
     (if (and (or (iface-method w "flush" #f)
                  (and (jhost? w) (not (out-port-writer? w))))
              w)
@@ -3833,14 +3831,46 @@
 ;; entry's jar path, so the cache keys on the entry's content and re-validates
 ;; when the jar changes.
 (define (resource-candidate root nm)
-  (let ((d (root-jar-index root)))
-    (if d
-        (let ((p (make-jar-path (root-path-abs root) nm)))
-          ;; a directory's entry answers to its name without the "/", as the
-          ;; JDK's JarLoader finds it through JarFile.getJarEntry
-          (cons p (and (zipdir-lookup d nm) (lambda () (resource-jar-url root nm)))))
-        (let ((cand (string-append root "/" nm)))
-          (cons cand (and (file-exists? cand) (lambda () (resource-file-url root nm))))))))
+  (cond
+    ((root-jar-index root)
+     => (lambda (d)
+          (let ((p (make-jar-path (root-path-abs root) nm)))
+            ;; a directory's entry answers to its name without the "/", as the
+            ;; JDK's JarLoader finds it through JarFile.getJarEntry
+            (cons p (and (zipdir-lookup d nm) (lambda () (resource-jar-url root nm)))))))
+    ((directory-root-name root nm)
+     => (lambda (nm)
+          (let ((cand (jolt-path-normalize (string-append root "/" nm))))
+            (cons cand (and (file-exists? cand) (lambda () (resource-file-url root nm)))))))
+    (else (cons #f #f))))
+;; NM under the directory ROOT, and the file it is there, or #f (resource-name-under)
+(define (directory-root-name root nm)
+  (resource-name-under (lambda () (file-uri-path (root-path-abs root))) nm))
+(define (directory-root-file root nm)
+  (let ((nm (directory-root-name root nm))) (and nm (string-append root "/" nm))))
+(define (note-resource-candidate! cand) (when (car cand) (io-note-file-read! (car cand))))
+;; NM as a path under a directory root, "." and ".." segments taken out, or #f when it
+;; is not under it: the JDK's class loader resolves a name against the root's URL and
+;; answers nothing for one that starts with "/" or whose ".." leads out. A program that
+;; serves (io/resource (str "public/" path)) relies on it. ROOT is a thunk, asked for the
+;; absolute path only when NM needs it.
+(define (resource-name-under root nm0)
+  (let* ((nm (if (win32?) (path-backslashes->slashes nm0) nm0))
+         (n (string-length nm)))
+    (define (dots?)
+      (let loop ((i 0) (start? #t))
+        (and (fx<? i n)
+             (let ((c (string-ref nm i)))
+               (or (and start? (char=? c #\.)) (loop (fx+ i 1) (char=? c #\/)))))))
+    (cond ((and (fx>? n 0) (char=? (string-ref nm 0) #\/)) #f)
+          ((not (dots?)) nm)
+          (else
+           (let* ((base (url-normalize-path (string-append (root) "/")))
+                  (path (url-normalize-path (string-append base nm)))
+                  (k (string-length base)))
+             (and (fx>=? (string-length path) k)
+                  (string=? (substring path 0 k) base)
+                  (substring path k (string-length path))))))))
 
 ;; The name argument, or an NPE. The JVM throws NullPointerException for a null
 ;; resource name from ClassLoader.getResource / getResources /
@@ -3874,13 +3904,13 @@
 ;; contributes nothing here.
 (define (resolve-resource name)
   (let* ((nm (resource-name-arg name))
-         (emb (embedded-resource-url nm)))
+         (emb (embedded-resource-lookup nm)))
     (if emb emb
         (let loop ((roots (get-source-roots)))
           (if (null? roots)
               jolt-nil
               (let ((cand (resource-candidate (car roots) nm)))
-                (io-note-file-read! (car cand))
+                (note-resource-candidate! cand)
                 (if (cdr cand)
                     ((cdr cand))
                     (loop (cdr roots)))))))))
@@ -3981,13 +4011,13 @@
 ;; and every candidate is announced for the reason resolve-resource announces.
 (define (cl-get-resources self name)
   (let* ((nm (resource-name-arg name))
-         (emb (embedded-resource-url nm)))
+         (emb (embedded-resource-lookup nm)))
     (let loop ((roots (get-source-roots))
                (acc (if emb (list emb) '())))
       (cond ((null? roots) (list->cseq (reverse acc)))
             (else
              (let ((cand (resource-candidate (car roots) nm)))
-               (io-note-file-read! (car cand))
+               (note-resource-candidate! cand)
                (if (cdr cand)
                    (loop (cdr roots) (cons ((cdr cand)) acc))
                    (loop (cdr roots) acc))))))))

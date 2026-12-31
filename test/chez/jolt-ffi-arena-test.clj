@@ -736,6 +736,19 @@
          (ffi/write p :int64 42)
          (= [42 true] [(ffi/read p :int64) (ffi/arena-open? held)])))
 
+;; The collector hands a reclaimed arena back once, so one that fails to release
+;; must not take the others with it.
+(check "a cleanup that raises in one automatic arena does not strand the others"
+       (let [cleaned (atom 0) views (vec (repeatedly 8 #(ffi/alloc 8)))
+             drain (fn [] (System/gc) (try (ffi/drain-auto-arenas!) (catch Throwable e (ex-message e))))]
+         (ffi/drain-auto-arenas!)
+         ((fn [] (doseq [v views]
+                   (ffi/reinterpret (ffi/auto-arena) v 8
+                                    (fn [_] (swap! cleaned inc) (throw (ex-info "cleanup failed" {})))))))
+         (let [answers (vec (repeatedly 3 drain))]
+           (run! ffi/free views)
+           (= ["cleanup failed" 8] [(some #{"cleanup failed"} answers) @cleaned]))))
+
 ;; -- a closing arena releases everything it holds -----------------------------
 
 (check "close releases blocks, strings and callbacks in one pass"
@@ -775,6 +788,49 @@
            (rejects? #(ffi/close-arena a))
            (real-free view))
          (= 1 @frees)))
+
+;; -- a killed fiber -----------------------------------------------------------
+;; jolt.fibers/kill! lands where the fiber waits and runs no catch clause.
+
+(defn- killed-in
+  "Run f on a fiber which is killed in the first call of the function f is given."
+  [f]
+  (let [waiting (promise) go (promise)
+        fib (jolt.fibers/spawn (fn [] (f (fn [] (deliver waiting true) @go))))]
+    (deref waiting 5000 nil)
+    (jolt.fibers/kill! fib (ex-info "killed" {}))
+    (deliver go true)
+    (try (jolt.fibers/join fib) (catch Throwable e (ex-message e)))))
+
+(check "a kill in a cleanup function strands nothing of its group"
+       (let [real-free ffi/__free
+             frees (atom 0)
+             cleaned (atom #{})
+             views (vec (repeatedly 2 #(ffi/alloc 8)))
+             ended (with-redefs [ffi/__free (fn [p] (swap! frees inc) (real-free p))]
+                     (killed-in
+                      (fn [wait]
+                        (ffi/with-arena [a]
+                          (ffi/alloc a 8)
+                          (doseq [v views]
+                            (ffi/reinterpret a v 8 (fn [p] (wait) (swap! cleaned conj p))))))))]
+         (run! ffi/free views)
+         (= ["killed" (set views) 1] [ended @cleaned @frees])))
+;; What an arena is to own is added to it after it is made; the fiber waits
+;; between the two here.
+(doseq [[what release make]
+        [["a block" #'ffi/__free #(ffi/alloc % 8)]
+         ["a string" #'ffi/__free #(ffi/string->ptr % "x")]
+         ["a callback" #'ffi/free-callable #(ffi/callback % compare-int32 [:pointer :pointer] :int)]]]
+  (check (str "a kill does not strand " what " no arena has yet")
+         (let [add! @#'ffi/arena-add! real @release released (atom 0)]
+           (= ["killed" 1]
+              [(with-redefs-fn {release (fn [p] (swap! released inc) (real p))}
+                 (fn []
+                   (killed-in (fn [wait]
+                                (with-redefs [ffi/arena-add! (fn [& args] (wait) (apply add! args))]
+                                  (ffi/with-arena [a] (make a)))))))
+               @released]))))
 
 ;; -- errno --------------------------------------------------------------------
 

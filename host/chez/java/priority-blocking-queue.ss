@@ -141,7 +141,7 @@
         ((and (null? (cdr args)) (number? (car args))) (make-jx-pbq jolt-nil (cap! (car args))))
         ((null? (cdr args))
          (let ((x (car args)))
-           (when (jolt-nil? x) (jx-npe))
+           (when (jolt-nil? x) (tm-ctor-npe "java.util.Collection.toArray()" "c"))
            (cond ((pbq? x)
                   (let ((p (make-jx-pbq (pq-cmp-obj x) 1))) (pq-fill! p (pbq-snapshot x)) p))
                  ((jx-isa? x "java.util.SortedSet")
