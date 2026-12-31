@@ -2511,19 +2511,23 @@ fi
 # A data reader that returns a CODE form (deps.edn data_readers.clj -> reader fn)
 # must have its result spliced in and COMPILED, like Clojure — #code [:x] becomes
 # (+ 40 2) and evaluates to 42, not the literal list. A project run so the source
-# root's data_readers.clj is picked up. The last two lines cover a *data-readers*
-# entry that holds the reader FUNCTION rather than a symbol naming it (the JVM's
-# own table shape): a form result compiles, a value result is spliced.
+# root's data_readers files are picked up, .clj and .cljc. The #fnr lines cover a
+# *data-readers* entry that holds the reader FUNCTION rather than a file's var: a form
+# result compiles, a value result is spliced. The last ones cover the table as the
+# program sees it, which has vars and serves clojure.edn as its :readers.
 dr_out="$(JOLT_PWD="$root/test/chez/datareader-app" $jolt run -m drtest.main 2>/dev/null)"
 dr_want="42
 olleh!
 3
 shout-value
-[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]"
+[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]
+[[:private 1] [:cljc 2] [:clj 3]]
+clojure.lang.Var
+[olleh! [:private 1] [:cljc 2] [:clj 3]]"
 if [ "$dr_out" = "$dr_want" ]; then
   pass=$((pass + 1))
 else
-  echo "  FAIL: data readers — got \`$dr_out\`, want \`$dr_want\` (#code compiled; transitive reader-ns require; fn-valued table entries; reader fns get values)"
+  echo "  FAIL: data readers — got \`$dr_out\`, want \`$dr_want\` (#code compiled; transitive reader-ns require; fn-valued table entries; reader fns get values; a private reader; data_readers.cljc; the table as edn's :readers)"
   fails=$((fails + 1))
 fi
 
@@ -2897,6 +2901,13 @@ check '(do (require (quote jolt.nrepl)) (let [stop (with-out-str (def st (jolt.n
 # takes the metadata before the tag, or refuses it (JVM). Not a corpus row: that
 # harness runs without the loader, which applies the readers.
 check '(binding [*data-readers* {(quote my/v) (fn [x] [x]) (quote my/m) (fn [x] (with-meta [x] {:own 1})) (quote my/i) inc}] (mapv (fn [s] (try (load-string s) (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) (ex-message e)))))) ["(meta ^:a #my/v 1)" "(meta (quote ^:a #my/m 1))" "^:a #my/i 1" "^:a #inst \"2020\"" "(meta (quote ^{:b #my/v 2} [1]))"]))' '[{:a true} {:own 1, :a true} "Metadata can only be applied to IMetas" "Metadata can only be applied to IMetas" {:b [2]}]'
+# ...whatever IFn the reader is, and *default-data-reader-fn* gets the tags that have
+# none, but for the built-in ones. What either makes is code.
+check "(binding [*data-readers* (sorted-map 'a/kw :k 'a/map {1 :one} 'a/obj (reify clojure.lang.IFn (invoke [_ x] [:obj x])) 'a/set #{1} 'a/sym 'k 'a/var #'inc 'a/vec [10 20])] (load-string \"[#a/var 1 #a/map 1 #a/set 1 #a/kw {:k 2} #a/sym {k 3} #a/vec 1 #a/obj (+ 1 2) '#a/obj (+ 1 2)]\"))" '[2 :one 1 2 3 20 [:obj 3] [:obj (+ 1 2)]]'
+check "(let [t (fn [s] (try (load-string s) (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) [(.getSimpleName (class e)) (subs (ex-message e) 0 30)])))))] (conj (mapv (fn [r] (binding [*data-readers* {'n r}] (t \"#n 1\"))) [5 \"s\"]) (binding [*default-data-reader-fn* 5] (t \"#zz/a 1\"))))" '[["ClassCastException" "class java.lang.Long cannot be "] ["ClassCastException" "class java.lang.String cannot b"] ["ClassCastException" "class java.lang.Long cannot be "]]'
+check "(binding [*default-data-reader-fn* (fn [t v] [:dflt (str t) (class t) v]) *data-readers* {'my/id identity}] (load-string \"[#zz/a 1 '#zz/b x #zz/c #{1} #my/id 7 (inst? #inst \\\"2020\\\") (uuid? #uuid \\\"00000000-0000-0000-0000-000000000001\\\")]\"))" '[[:dflt "zz/a" clojure.lang.Symbol 1] [:dflt "zz/b" clojure.lang.Symbol x] [:dflt "zz/c" clojure.lang.Symbol #{1}] 7 true true]'
+check "(binding [*default-data-reader-fn* (fn [t v] (list 'inc v))] [(load-string \"#zz/a 1\") (load-string \"'#zz/a 1\") (binding [*default-data-reader-fn* {'zz/a :found}] (load-string \"[#zz/a 1 #zz/q 1]\"))])" '[2 (inc 1) [:found 1]]'
+check "(binding [*default-data-reader-fn* (fn [t v] (throw (ex-info \"no\" {:tag t})))] (try (load-string \"#zz/a 1\") (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) [(ex-message e) (ex-data e)])))))" '["no" {:tag zz/a}]'
 # A diagnostic in text evaluated under a source path shows that text in its
 # snippet, not what the file on disk holds (an editor's unsaved buffer).
 check_loc '(let [f (java.io.File/createTempFile "esnip" ".clj")] (spit f "(ns es)\n\n(defn old-content [] 1)\n") (jolt.host/eval-string "(ns es)\n\n(defn h [] (zqx-snip 1))" (.getPath f)))' ' 3 | (defn h \[\] (zqx-snip 1))'

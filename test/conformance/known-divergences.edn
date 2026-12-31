@@ -1263,6 +1263,23 @@
            :jvm "throws RuntimeException"
            :jolt "\"#foo/bar 5\""}
    :note "The default data-reader tags rather than throwing. clojure.edn still throws on an unknown tag."}
+  ;; a data reader's nil is a nil, where LispReader takes it for a missing macro (CLJ-1138)
+  {:category :reader-model
+   :behavior "(read-string \"[#my/nothing 1]\") when the reader of my/nothing answers nil"
+   :jvm "throws: No dispatch macro for: m"
+   :jolt "[nil]"
+   :check {:expr "(binding [*data-readers* {'my/nothing (constantly nil)}] (pr-str (read-string \"[#my/nothing 1]\")))"
+           :jvm "throws RuntimeException"
+           :jolt "\"[nil]\""}
+   :note "The same for *default-data-reader-fn*, and in source."}
+  ;; the namespaces of a project's data readers are loaded when the project starts
+  {:category :permissive
+   :behavior "a #my/tag whose reader, named by a data_readers file, is in a namespace nothing has required"
+   :jvm "throws: Attempting to call unbound fn: #'my.ns/reader"
+   :jolt "reads: the namespace was loaded with the project"
+   :check :prose
+   :why "it takes a data_readers file on the source path"
+   :note "A built binary carries those namespaces for the same reason. A data_readers file that gives a tag to a symbol of no namespace is refused as an invalid form, with the file, where the JVM raises IllegalArgumentException: no conversion to symbol."}
   ;; resolve of a class name jolt does not model answers nil. The JVM answers the
   ;; CLASS — resolve never throws for an absent class there either, it answers nil
   ;; (this entry used to claim ClassNotFoundException, which no run ever produced).

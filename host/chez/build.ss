@@ -2683,23 +2683,6 @@
 (define (bld-library-suffix)
   (cond ((bld-tgt-nt?) ".dll") ((bld-tgt-osx?) ".dylib") (else ".so")))
 ;; --- derive namespace roots from the require graph ---------------------------
-;; Data-reader namespaces load during project setup, before build-binary arms its
-;; ns-loaded hook, so the entry walk records nothing for them. Collect their ns
-;; names (symbol ns parts) from *data-readers*; build-binary runs the require
-;; closure over them to pull in their transitive deps too.
-(define (bld-data-reader-ns-names)
-  (let ((tbl (var-deref "clojure.core" "*data-readers*")) (acc '()))
-    (when (pmap? tbl)
-      (pmap-fold tbl
-        (lambda (k v a)
-          (when (and (symbol-t? v) (symbol-t-ns v) (not (jolt-nil? (symbol-t-ns v))))
-            (let ((nm (symbol-t-ns v)))
-              (unless (member nm acc)
-                (set! acc (cons nm acc)))))
-          a)
-        #f))
-    (reverse acc)))
-
 ;; Walk top-level forms in a source file and return the list of namespace name
 ;; STRINGS that this file requires (via ns :require/:use clauses and top-level
 ;; require/use forms). Only top-level forms are inspected — no recursion into
@@ -3050,14 +3033,11 @@
     (reverse order)))
 
 ;; Bake the *data-readers* table into the binary so a runtime (read-string
-;; "#my/tag …") resolves its reader fn like it does under jolt run. A reader is
-;; written as the SYMBOL naming its var (a var value is written as its own name);
-;; the reader path var-derefs the fn at use time.
+;; "#my/tag …") resolves its reader fn like it does under jolt run.
 (define (bld-sym-lit s)
   (let ((ns (symbol-t-ns s)))
-    (if (and ns (not (jolt-nil? ns)))
-        (string-append "(jolt-symbol " (ei-str-lit ns) " " (ei-str-lit (symbol-t-name s)) ")")
-        (string-append "(jolt-symbol #f " (ei-str-lit (symbol-t-name s)) ")"))))
+    (string-append "(jolt-symbol " (if (string? ns) (ei-str-lit ns) "#f") " "
+                   (ei-str-lit (symbol-t-name s)) ")")))
 ;; A table entry's source text, or #f for one that cannot be written as a literal.
 ;; A FUNCTION value — the shape (alter-var-root #'*data-readers* assoc 'my/tag
 ;; (fn …)) leaves — is skipped rather than emitted: a closure has no literal form,
@@ -3067,11 +3047,11 @@
 ;; died in symbol-t-ns.
 (define (bld-data-reader-lit v)
   (cond ((symbol-t? v) (bld-sym-lit v))
-        ((var-cell? v) (bld-sym-lit (jolt-symbol (var-cell-ns v) (var-cell-name v))))
+        ((var-cell? v)
+         (string-append "(jolt-var " (ei-str-lit (var-cell-ns v)) " " (ei-str-lit (var-cell-name v)) ")"))
         (else #f)))
 (define (bld-emit-data-readers out)
-  ;; the root: a build started from a program runs under its entry's binding
-  (let ((tbl (var-cell-root (jolt-var "clojure.core" "*data-readers*"))))
+  (let ((tbl (data-readers-root)))
     (when (pmap? tbl)
       (let ((pairs (pmap-fold tbl
                      (lambda (k v a)
@@ -3460,8 +3440,10 @@
                                      (list entry-ns))))))
            (graph0 (graph-from app-order))
            (_prof-graph (ei-mark! "require-graph DFS"))
-           ;; reader namespaces with transitive closure
-           (reader-ns-names (bld-data-reader-ns-names))
+           ;; reader namespaces with transitive closure: they load during project
+           ;; setup, before the ns-loaded hook is armed, so the entry walk records
+           ;; nothing for them
+           (reader-ns-names (ldr-reader-namespaces (data-readers-root)))
            (reader-pairs (bld-require-closure reader-ns-names))
            ;; Namespaces the CLASS scan pulled in (lib providers like jolt.time)
            ;; and the data-reader namespaces are in the closure without ever

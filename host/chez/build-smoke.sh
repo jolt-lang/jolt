@@ -1447,7 +1447,10 @@ dr_want='42
 olleh!
 3
 shout-value
-[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]'
+[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]
+[[:private 1] [:cljc 2] [:clj 3]]
+clojure.lang.Var
+[olleh! [:private 1] [:cljc 2] [:clj 3]]'
 if [ "$got_dr" != "$dr_want" ]; then
   echo "  FAIL: built data-reader output mismatch"
   echo "--- want ---"; echo "$dr_want"

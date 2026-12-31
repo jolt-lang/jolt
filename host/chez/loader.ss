@@ -130,14 +130,13 @@
              (char=? (string-ref rel bn) #\/)))))
 
 ;; --- data readers (#tag literals) -------------------------------------------
-;; A project's data_readers.{jolt,clj,cljc} at a source root maps a tag symbol to a
-;; qualified reader fn (e.g. {time/date time-literals.data-readers/date}). We
-;; merge those into clojure.core/*data-readers* and require each reader's
-;; namespace, then while loading source rewrite a registered #tag form into a
-;; call (reader-fn 'inner-form) so the value is built at runtime. #inst/#uuid and
-;; #"regex" stay built-in (the analyzer lowers them); only tags present in
-;; *data-readers* are rewritten. ldr-data-readers? gates the per-form walk so
-;; projects without data readers (the common case) pay nothing for it.
+;; A project's data_readers files map a tag symbol to the name of a reader fn (e.g.
+;; {time/date time-literals.data-readers/date}). load-data-readers! puts the vars of
+;; those names into clojure.core/*data-readers* and loads their namespaces; while source
+;; loads, a #tag form becomes what its reader makes of it (ldr-apply-readers). #inst,
+;; #uuid and #"regex" stay built in (the analyzer lowers them) unless the table has them.
+;; ldr-data-readers? gates the per-form walk, so projects without data readers (the
+;; common case) pay nothing for it.
 ;; The table the project's files made, #f with none: any other one is the program's.
 (define data-readers-project-table #f)
 ;; The AOT key folds the digest of every registered reader fn's namespace (see
@@ -145,70 +144,44 @@
 ;; memo — declared here, before the first merge can run.
 (define aot-readers-digest-memo 'unset)
 (define (data-readers-table) (var-deref "clojure.core" "*data-readers*"))
+;; …and the root, which a build bakes: one started from a program runs under its binding
+(define (data-readers-root) (var-cell-root (jolt-var "clojure.core" "*data-readers*")))
+(define (ldr-table-empty? t) (or (jolt-nil? t) (and (pmap? t) (fx=? (pmap-cnt t) 0))))
 ;; whether a text read now has readers to consult: a project's, or what the program
-;; bound or set *data-readers* to
+;; bound or set *data-readers* or *default-data-reader-fn* to
 (define (ldr-data-readers?)
-  (let ((t (data-readers-table))) (and (pmap? t) (fx>? (pmap-cnt t) 0))))
+  (or (not (ldr-table-empty? (data-readers-table)))
+      (and (rdr-default-data-reader-fn) #t)))
 ;; whether they are the program's own, which no cache key covers
 (define (ldr-program-readers?)
-  (and (ldr-data-readers?) (not (eq? (data-readers-table) data-readers-project-table))))
-;; tag keyword (:#time/date) -> its registered reader symbol, or #f.
-(define (data-reader-symbol tag)
-  (and (keyword? tag)
-       (let ((nm (keyword-t-name tag)))
-         (and (> (string-length nm) 0) (char=? (string-ref nm 0) #\#)
-              (let* ((bare (substring nm 1 (string-length nm)))
-                     (slash (let loop ((i 0))
-                              (cond ((>= i (string-length bare)) #f)
-                                    ((char=? (string-ref bare i) #\/) i)
-                                    (else (loop (+ i 1))))))
-                     (sym (if slash
-                              (jolt-symbol (substring bare 0 slash) (substring bare (+ slash 1) (string-length bare)))
-                              (jolt-symbol #f bare)))
-                     (t (data-readers-table))
-                     (v (and (pmap? t) (jolt-get t sym))))
-                 (and v (not (jolt-nil? v)) v))))))
-;; Invoke a resolved data-reader fn at load time, letting a throw surface as an
-;; ex-info naming the tag (with the reader's own error as the cause) instead of
-;; silently degrading to the runtime-call fallback.
-(define (ldr-invoke-reader tag-kw rfn inner)
-  (guard (e (else
-              (let* ((orig (jolt-unwrap-throw e))
-                     (orig-msg (guard (_ (#t #f))
-                                 (let ((m ((var-deref "jolt.host" "condition-message") e)))
-                                   (and (string? m) m))))
-                     (msg (string-append "data reader " (keyword-t-name tag-kw) " threw"
-                                         (if orig-msg (string-append ": " orig-msg) ""))))
-                (jolt-throw
-                  (jolt-ex-info msg (jolt-hash-map (keyword #f "tag") tag-kw) orig)))))
-    (note-compile-input! #f)
-    (jolt-invoke rfn inner)))
+  (let ((t (data-readers-table)))
+    (or (not (or (ldr-table-empty? t) (eq? t data-readers-project-table)))
+        (and (rdr-default-data-reader-fn) #t))))
+;; What a data reader makes of FORM: MAKE is given the value of the form, as the JVM's
+;; reader hands it: a set, a BigDecimal, a Date -- not the set-form and tagged forms the
+;; compiler spine keeps. A throw is an ex-info naming the tag, with the reader's own
+;; error as the cause. A lazy seq is code too, so it is made a list.
+(define (ldr-run-reader tag-kw form make)
+  (note-compile-input! #f)
+  (let* ((v (rdr-form->data form))
+         (made (guard (e (else (ldr-reader-throw tag-kw e))) (make v))))
+    (if (jolt-lazyseq? made)
+        (let ((s (jolt-seq made))) (if (jolt-nil? s) jolt-empty-list s))
+        made)))
+(define (ldr-reader-throw tag-kw e)
+  (let ((msg (guard (_ (#t #f))
+               (let ((m ((var-deref "jolt.host" "condition-message") e))) (and (string? m) m)))))
+    (jolt-throw
+      (jolt-ex-info (string-append "data reader " (keyword-t-name tag-kw) " threw"
+                                   (if msg (string-append ": " msg) ""))
+                    (jolt-hash-map (keyword #f "tag") tag-kw)
+                    (jolt-unwrap-throw e)))))
 
-;; The reader FUNCTION for a *data-readers* value: a fn as-is, a var's root, or a
-;; qualified symbol's var — the same three shapes the read-string path accepts
-;; (reader.ss rdr-data-reader-fn). The load path took symbols only, so an entry
-;; added with (alter-var-root #'*data-readers* assoc 'my/tag (fn …)) reached the
-;; analyzer as (#<procedure> 'form) and died there as "unsupported form".
-(define (ldr-reader-fn rdr)
-  (cond
-    ((procedure? rdr) rdr)
-    ((var-cell? rdr) (let ((f (var-cell-root rdr))) (and (procedure? f) f)))
-    ((and (symbol-t? rdr) (not (jolt-nil? (symbol-t-ns rdr))))
-     (guard (e (#t #f))
-       (let ((v (var-deref (symbol-t-ns rdr) (symbol-t-name rdr))))
-         (and (procedure? v) v))))
-    (else #f)))
-
-;; The deferred shape, (reader-fn 'inner) evaluated at runtime. Only a SYMBOL
-;; reader can be written as a call; anything else that reaches here is a table
-;; entry that is not a reader at all, and saying so beats emitting a form the
-;; analyzer can only report as "unsupported form".
-(define (ldr-reader-call tag-kw rdr inner)
-  (if (symbol-t? rdr)
-      (jolt-list rdr (jolt-list (jolt-symbol #f "quote") inner))
-      (jolt-throw (jolt-ex-info
-                    (string-append "data reader " (keyword-t-name tag-kw) " is not a function")
-                    (jolt-hash-map (keyword #f "tag") tag-kw)))))
+;; The call of the reader var RDR on FORM, (#'reader 'form), evaluated with the code. A
+;; reader may be private.
+(define (ldr-reader-call rdr form)
+  (jolt-list (jolt-list (jolt-symbol #f "var") (jolt-symbol (var-cell-ns rdr) (var-cell-name rdr)))
+             (jolt-list (jolt-symbol #f "quote") form)))
 
 ;; Whether the compiler can write X itself: a literal, or a collection of them. A
 ;; class, var or namespace is one object for the whole process, so carrying a call
@@ -248,47 +221,38 @@
                  (else y)))
           ((eq? m2 m) y)
           (else (jolt-with-meta y m2)))))
+;; Clojure applies a data reader at read time and substitutes its result as code. A
+;; reader that returns a FORM (a list — e.g. borkdude.html's #html expands to
+;; (->Html (str …))) must be compiled, so splice it in. So is a VALUE, which a quote or
+;; a macro then sees, as on the JVM. A tag with no reader is *default-data-reader-fn*'s,
+;; unless it is a built-in one.
+(define (ldr-read-tagged x)
+  (let* ((tag (jolt-get x rdr-kw-tag)) (form (jolt-get x rdr-kw-form))
+         (inner (ldr-apply-readers form)))
+    (cond
+      ((rdr-data-reader tag) => (lambda (rdr) (ldr-read-with rdr tag inner)))
+      ((and (rdr-data-tag? tag) (not (memq tag ldr-built-in-tags)) (rdr-default-data-reader-fn))
+       => (lambda (f)
+            (ldr-run-reader tag inner (lambda (v) (jolt-invoke f (rdr-tag->symbol tag) v)))))
+      ((eq? inner form) x)
+      (else (rdr-make-tagged tag inner)))))
+(define ldr-built-in-tags (list (keyword #f "#inst") (keyword #f "#uuid")))
+;; One value with no code of its own (time-literals #time/date -> a Date) carries the
+;; call that makes it again (host-contract.ss hc-carry-reader-value!): the emitter
+;; writes that call, which rebuilds it at startup. A collection holding such a value
+;; is that call, since only the whole can be made again. Only a var has a name to call.
+;; One declared and not defined yet, in its own namespace's file, is called when the
+;; code runs.
+(define (ldr-read-with rdr tag inner)
+  (if (and (var-cell? rdr) (var-cell-defined? rdr) (not (jolt-var-bound-one? rdr)))
+      (ldr-reader-call rdr inner)
+      (let ((made (ldr-run-reader tag inner (lambda (v) (jolt-invoke rdr v)))))
+        (cond ((or (not (var-cell? rdr)) (ldr-code-value? made)) made)
+              ((or (pvec? made) (pmap? made) (pset? made)) (ldr-reader-call rdr inner))
+              (else (hc-carry-reader-value! made rdr inner) made)))))
 (define (ldr-apply-readers* x)
   (cond
-    ((and (pmap? x) (eq? (jolt-get x rdr-kw-jolt-type) rdr-kw-jolt-tagged))
-     (let ((rdr (data-reader-symbol (jolt-get x rdr-kw-tag)))
-           (inner (ldr-apply-readers (jolt-get x rdr-kw-form))))
-       (cond
-          (rdr
-           ;; Clojure applies a data reader at read time and substitutes its result
-           ;; as code. A reader that returns a FORM (a list — e.g. borkdude.html's
-           ;; #html expands to (->Html (str …))) must be compiled, so splice it in.
-           ;; So is a VALUE, which a quote or a macro then sees, as on the JVM.
-           ;; One with no code of its own (time-literals #time/date -> a Date)
-           ;; carries the call that makes it again (host-contract.ss
-           ;; hc-carry-reader-value!): the emitter writes that call, which
-           ;; rebuilds it at startup. The reader runs at load time only when
-           ;; it RESOLVES — a reader whose ns isn't loaded yet falls back to the
-           ;; runtime call. A resolved reader that throws surfaces (the prior
-           ;; catch-all guard silently downgraded every reader bug to a call).
-           (let ((rfn (ldr-reader-fn rdr)))
-             (if rfn
-                 ;; the fn gets DATA, as the JVM's reader hands it: a set, a
-                 ;; BigDecimal, a Date -- not the set-form and tagged forms the
-                 ;; compiler spine keeps (the same conversion read-string's
-                 ;; rdr-construct-tag gives its reader fns)
-                 (let* ((made (ldr-invoke-reader (jolt-get x rdr-kw-tag) rfn (rdr-form->data inner)))
-                        ;; a lazy seq is code too
-                        (result (if (jolt-lazyseq? made)
-                                    (let ((s (jolt-seq made))) (if (jolt-nil? s) jolt-empty-list s))
-                                    made)))
-                   (cond
-                     ;; a fn/var reader has no name to call again
-                     ((or (not (symbol-t? rdr)) (ldr-code-value? result)) result)
-                     ;; a collection holding a value of that kind: the call itself,
-                     ;; since only the whole can be made again
-                     ((or (pvec? result) (pmap? result) (pset? result))
-                      (ldr-reader-call (jolt-get x rdr-kw-tag) rdr inner))
-                     (else (hc-carry-reader-value! result rdr inner) result)))
-                 ;; unresolved reader (ns not loaded yet): runtime-call fallback
-                 (ldr-reader-call (jolt-get x rdr-kw-tag) rdr inner))))
-         ((eq? inner (jolt-get x rdr-kw-form)) x)
-         (else (rdr-make-tagged (jolt-get x rdr-kw-tag) inner)))))
+    ((and (pmap? x) (eq? (jolt-get x rdr-kw-jolt-type) rdr-kw-jolt-tagged)) (ldr-read-tagged x))
     ((rdr-set-form? x)
      (let-values (((items changed) (ldr-conv-each (seq->list (jolt-get x rdr-kw-value)))))
        (if changed (rdr-carry-meta x (rdr-make-set items)) x)))
@@ -307,46 +271,103 @@
        (if changed (rdr-carry-meta x (apply jolt-list items)) x)))
     (else x)))
 
-;; read+merge one data_readers file: a literal {tag-sym reader-sym …} map.
-(define (merge-data-readers-file path)
-  (let* ((src (read-file-string path)))
-    (let-values (((m j) (rdr-read-form src 0 (string-length src))))
-    (when (and (not (rdr-eof? m)) (pmap? m))
-      (let* ((add (lambda (cur)
-                    ;; a file of no entries adds none
-                    (pmap-fold m (lambda (k v a) (jolt-assoc3 a k v))
-                               (if (pmap? cur) cur empty-pmap))))
-             (cell (var-cell-lookup "clojure.core" "*data-readers*"))
-             (old (var-cell-root cell))
-             (new (add old))
-             (frame (dyn-find-binding-frame cell)))
-        ;; readers the program put in OLD stay the program's
-        (when (or (eq? old data-readers-project-table) (not (pmap? old)) (fx=? (pmap-cnt old) 0))
-          (set! data-readers-project-table new))
-        (def-dynvar! "clojure.core" "*data-readers*" new)
-        ;; a dep added while the program runs, under its entry's binding: that one
-        ;; is reloaded too, as clojure.repl.deps/add-libs does
-        (when frame
-          (let ((bound (assq cell (dyn-frame-alist frame))))
-            (set-cdr! bound (if (eq? (cdr bound) old) new (add (cdr bound)))))))
-      (set! aot-readers-digest-memo 'unset)
-      ;; eagerly load each reader fn's namespace so the rewritten call resolves.
-      ;; Tolerant — a data_readers entry must not kill the project load — but a
-      ;; failure is reported in full (ldr-warn-reader-ns-failed!), or the miss
-      ;; surfaces later as an unrelated unresolved-var error at first #tag read.
-      (pmap-fold m (lambda (k v a)
-                     (when (and (symbol-t? v) (symbol-t-ns v) (not (jolt-nil? (symbol-t-ns v))))
-                       (guard (e (#t (ldr-warn-reader-ns-failed! (symbol-t-ns v) e m)))
-                         (load-namespace (symbol-t-ns v))))
-                     a)
-                 #f)))))
+;; A data_readers file is a map {tag-symbol reader-symbol ...}. The table gets the var of
+;; each reader's name. What clojure.core/load-data-readers refuses is refused: no map, a
+;; tag that is no symbol, a reader of no namespace, a tag the files disagree about.
+(define (ldr-read-data-readers path)
+  (let ((src (ldr-read-source path)))
+    (let-values (((form _) (parameterize ((rdr-source-file path)) (rdr-read-top src 0 (string-length src)))))
+      (let ((m (if (rdr-eof? form) jolt-nil (rdr-form->data form))))
+        (unless (pmap? m) (ldr-bad-data-readers path "Not a valid data-reader map"))
+        (cons path m)))))
+(define (ldr-bad-data-readers path msg . kvs)
+  (jolt-throw
+    (jolt-ex-info msg (apply jolt-hash-map (keyword #f "url")
+                             (jolt-make-url (if (jar-path? path) path (jfile->url-spec (root-path-abs path))))
+                             kvs))))
+(define (ldr-add-data-readers table file)     ; FILE is (path . its map)
+  (define (bad msg . kvs) (apply ldr-bad-data-readers (car file) msg kvs))
+  (pmap-fold-fwd (cdr file)
+    (lambda (tag reader table)
+      (unless (symbol-t? tag) (bad "Invalid form in data-reader file" (keyword #f "form") tag))
+      (unless (and (symbol-t? reader) (string? (symbol-t-ns reader)))
+        (bad "Invalid form in data-reader file" (keyword #f "form") reader))
+      (let ((var (jolt-var (symbol-t-ns reader) (symbol-t-name reader))))
+        (unless (eq? var (jolt-get table tag var))
+          (bad "Conflicting data-reader mapping"
+               (keyword #f "conflict") tag (keyword #f "mappings") table))
+        (jolt-assoc1 table tag var)))
+    table))
+;; The files of ROOT: its data_readers.jolt alone, which stands in for the others as a
+;; namespace's .jolt does, else both the .clj and the .cljc, as the JVM reads both.
+(define (ldr-data-readers-files root)
+  (define (file ext) (ldr-root-file root (string-append "data_readers" ext)))
+  (cond ((file ".jolt") => list)
+        (else (filter values (map file '(".clj" ".cljc"))))))
+
+;; Scan the roots. The table is whole before a reader's namespace loads, since that may
+;; use the tags of another file. An earlier scan's mappings go, and what the program put
+;; into the table stays.
+(define (load-data-readers!)
+  (let* ((files (map ldr-read-data-readers (apply append (map ldr-data-readers-files source-roots))))
+         (project (fold-left ldr-add-data-readers empty-pmap files))
+         (cell (var-cell-lookup "clojure.core" "*data-readers*"))
+         (old (var-cell-root cell))
+         (own (ldr-program-entries old))
+         (new (if (ldr-table-empty? own) project (fold-left ldr-add-data-readers own files))))
+    (unless (eq? new old)
+      (set! data-readers-project-table project)
+      (ldr-set-data-readers! cell old new)
+      ;; one settle point for the whole scan: see aot-call-with-readers-batch
+      (aot-call-with-readers-batch
+        (lambda ()
+          (for-each
+            ;; Tolerant — a data_readers entry must not kill the project load — but a
+            ;; failure is reported in full, or the miss surfaces later as an unrelated
+            ;; error at the first #tag read.
+            (lambda (ns)
+              (guard (e (#t (ldr-warn-reader-ns-failed! ns e project)))
+                (load-namespace ns)))
+            (ldr-reader-namespaces project)))))))
+;; What TABLE has beside the last scan's mappings.
+(define (ldr-program-entries table)
+  (define project data-readers-project-table)
+  (cond ((or (ldr-table-empty? table) (eq? table project)) empty-pmap)
+        ((and (pmap? table) project)
+         (pmap-fold-fwd table
+           (lambda (tag reader own)
+             (if (eq? reader (jolt-get project tag jolt-nil)) own (jolt-assoc1 own tag reader)))
+           empty-pmap))
+        (else table)))
+(define (ldr-set-data-readers! cell old new)
+  (def-dynvar! "clojure.core" "*data-readers*" new)
+  (set! aot-readers-digest-memo 'unset)
+  ;; a dep added while the program runs, under its entry's binding: that one is reloaded
+  ;; too, as clojure.repl.deps/add-libs does
+  (let ((frame (dyn-find-binding-frame cell)))
+    (when frame
+      (let ((bound (assq cell (dyn-frame-alist frame))))
+        (set-cdr! bound (if (eq? (cdr bound) old)
+                            new
+                            (pmap-fold-fwd new (lambda (k v t) (jolt-assoc1 t k v)) (cdr bound))))))))
+;; The namespaces the vars of the data-reader table T live in, in its order.
+(define (ldr-reader-namespaces t)
+  (if (pmap? t)
+      (reverse
+        (pmap-fold-fwd t
+          (lambda (tag reader acc)
+            (if (and (var-cell? reader) (not (member (var-cell-ns reader) acc)))
+                (cons (var-cell-ns reader) acc)
+                acc))
+          '()))
+      '()))
 
 ;; The warning (under JOLT_WARNINGS, rt.ss jolt-warnings?) for a data_readers
-;; namespace that failed to load — everything the reader needs to act on it: which namespace, why, WHERE it failed (the throw's
-;; own position, in the shape the uncaught report uses), and which tags of the
-;; file now have no reader. The load's position does not outlive the warning:
-;; load-jolt-file* unwinds it, so the next error in the process is not reported
-;; "at" this namespace's failing form.
+;; namespace that failed to load — everything the reader needs to act on it: which
+;; namespace, why, WHERE it failed (the throw's own position, in the shape the uncaught
+;; report uses), and which tags of the table READERS now have no reader. The load's
+;; position does not outlive the warning: load-jolt-file* unwinds it, so the next error
+;; in the process is not reported "at" this namespace's failing form.
 (define (ldr-warn-reader-ns-failed! ns-name e0 readers)
   ;; the throw the load's CompilerException wraps, as the uncaught report names it
   (define e (jolt-load-wrap-origin e0))
@@ -358,7 +379,7 @@
           (tags (sort string<?
                       (pmap-fold readers
                                  (lambda (k v a)
-                                   (if (and (symbol-t? v) (equal? (symbol-t-ns v) ns-name))
+                                   (if (and (var-cell? v) (string=? (var-cell-ns v) ns-name))
                                        (cons (string-append "#" (jolt-pr-str k)) a)
                                        a))
                                  '()))))
@@ -368,19 +389,6 @@
       (when where (display (string-append "  at " where "\n") port))
       (unless (null? tags)
         (display (string-append "  tags " (jolt-str-join tags) " will not read\n") port)))))
-(define (load-data-readers!)
-  ;; one settle point for the whole scan: see aot-call-with-readers-batch
-  (aot-call-with-readers-batch
-   (lambda ()
-    (for-each
-    (lambda (root)
-      ;; data_readers.{jolt,clj,cljc}, in the same precedence as a namespace's
-      ;; source (ldr-source-exts below) — first one found on this root wins,
-      ;; inside a jar root as on disk.
-      (let ((f (ldr-root-source root "data_readers")))
-        (when f (merge-data-readers-file f))))
-    source-roots))))
-
 ;; --- namespace -> file path -------------------------------------------------
 ;; "app.commonmark-test" -> "app/commonmark_test": split on '.', munge '-'->'_'
 ;; per segment, join with '/'. Matches Clojure's ns->file munging.
@@ -2013,20 +2021,21 @@
   (if full? (string-append (aot-memo-key name) "\x0;full") (aot-memo-key name)))
 (define (aot-inflight-key name)
   (string-append (number->string (get-thread-id)) "\x0;" name))
-;; The digest of every namespace a registered data reader lives in, folded into
-;; every key: a reader runs while READING a source, so its code, and whatever it
-;; calls, is baked into the forms the read produced. The registry is
-;; small and changes rarely, so noticing WHICH tags a source used is not worth a
-;; read-time hook; folding all of them over-invalidates on a reader edit, never
-;; under-invalidates. Memoized per process (a merge resets it), with 'computing
-;; cutting a recursive walk — a reader namespace that requires the namespace
+;; The digest of the registered data readers, folded into every key: which var reads
+;; each tag, and every namespace those vars live in, since a reader runs while READING a
+;; source, so its code, and whatever it calls, is baked into the forms the read
+;; produced. The registry is small and changes rarely, so noticing WHICH tags a source
+;; used is not worth a read-time hook; folding all of them over-invalidates on a reader
+;; edit, never under-invalidates. Memoized per process (a scan resets it), with
+;; 'computing cutting a recursive walk — a reader namespace that requires the namespace
 ;; being keyed — at the same constant an empty registry folds to.
 (define (aot-readers-digest)
   (cond
     ((eq? aot-readers-digest-memo 'unset)
      (set! aot-readers-digest-memo 'computing)
-     (let* ((names (sort string<? (aot-reader-namespaces)))
-            (d (fold-left (lambda (h ns) (aot-hash-mix h (aot-ns-digest ns #t))) 17 names)))
+     (let ((d (fold-left (lambda (h ns) (aot-hash-mix h (aot-ns-digest ns #t)))
+                         17
+                         (sort string<? (aot-reader-namespaces)))))
        (set! aot-readers-digest-memo d)
        d))
     ((eq? aot-readers-digest-memo 'computing) 17)
@@ -2248,18 +2257,7 @@
     (for-each (lambda (w) (aot-publish-when-readers-settle! (car w) (cdr w)))
               (reverse waiting))))
 ;; The namespaces the registered data readers live in.
-(define (aot-reader-namespaces)
-  (let ((tbl (guard (e (#t #f)) (data-readers-table))))
-    (if (not (pmap? tbl))
-        '()
-        (pmap-fold tbl
-                   (lambda (k v acc)
-                     (let ((ns (cond ((and (symbol-t? v) (string? (symbol-t-ns v)))
-                                      (symbol-t-ns v))
-                                     ((var-cell? v) (var-cell-ns v))
-                                     (else #f))))
-                       (if (and ns (not (member ns acc))) (cons ns acc) acc)))
-                   '()))))
+(define (aot-reader-namespaces) (ldr-reader-namespaces (data-readers-table)))
 ;; Publish now, or queue it on the reader batch or the open compile of a reader
 ;; namespace other than NAME. A namespace a data reader's namespace requires
 ;; compiles inside that namespace's compile, so a base computed then folds a
