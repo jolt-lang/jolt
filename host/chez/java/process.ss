@@ -618,7 +618,7 @@
   (let ((m (make-jhost "jolt-env-map" (hm-state (make-hashtable hm-hash hm-key=?) '()))))
     (for-each (lambda (p) (proc-env-hm-put! m (car p) (cdr p))) pairs)
     m))
-(define proc-env-hm-put! (cdr (assoc "put" hashmap-methods)))
+(define (proc-env-hm-put! m k v) ((cdr (assoc "put" hashmap-methods)) m k v))
 ;; (name . value) as the text a child gets, or the JDK's refusal: a name with a "=" in
 ;; it is another name to whoever reads it, and a NUL ends the string there. Windows
 ;; keeps a drive's directory in a variable whose name starts with "=".
