@@ -5360,11 +5360,11 @@
        (for-all (lambda (c) (or (char<=? #\a c #\z) (char<=? #\A c #\Z) (char<=? #\0 c #\9) (char=? c #\_)))
                 (string->list s))))
 
-;; The global functions the archive FILE defines: nm's T, and i, an ELF function
-;; the loader picks by the CPU.
+;; The global functions the archive FILE defines: nm's T; W, a weak one (T on macOS);
+;; and i, an ELF function the loader picks by the CPU.
 (define (bld-defined-functions file)
   (let* ((cmd (string-append "nm -g " (bld-sh-quote file) " 2>/dev/null"
-                             " | awk 'NF == 3 && ($2 == \"T\" || $2 == \"i\") { print $3 }'"))
+                             " | awk 'NF == 3 && $2 ~ /^[TWi]$/ { print $3 }'"))
          (out (open-input-string (bld-sh-capture cmd))))
     (let loop ((acc '()))
       (let ((l (get-line out)))
