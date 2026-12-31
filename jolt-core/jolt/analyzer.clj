@@ -1876,7 +1876,9 @@
        ;; carries its own :ns). Invisible to emission unless read.
        (let [dn (baked-def-name form)]
          (assoc (analyze ctx (form-syntax-quote-expand ctx form)
-                         (cond-> (assoc (empty-env) :top? true :cx :return) dn (assoc :def-name dn)))
+                         (if dn
+                           (assoc (empty-env) :cx :eval :def-name dn)
+                           (assoc (empty-env) :top? true :cx :return)))
                 :fnsrc-ns (compile-ns ctx)))
        (catch Throwable e (throw (as-analysis-diagnostic e))))))
   ([ctx form env]
