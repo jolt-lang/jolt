@@ -3172,7 +3172,7 @@
                 (when (eq? other jolt-nil) (throw-jvm 'NullPointerException jolt-nil))
                 (if (fx>? (sj-count other) 0) (sj-add! self (sj-body other)) self)))))
 
-;; ---- String / BigInteger / MapEntry constructors ----------------------------
+;; ---- String / MapEntry constructors -----------------------------------------
 ;; (String. bytes [charset]) decodes bytes (a bytevector OR a jolt byte-array)
 ;; with the named charset (UTF-8 default; ISO-8859-1/latin1/ascii = one byte per
 ;; char); else stringify. clj-http-lite's body coercion is (String. ^[B body cs).
@@ -3481,104 +3481,6 @@
     ((x . rest) (string-no-ctor))))
 ;; new String() is the empty string
 (register-class-ctor! "String" jolt-new-string)
-;; (BigInteger. s) | (BigInteger. s radix) — parse a string in the given radix
-;; (default 10). tools.reader's integer parser builds (BigInteger. digits radix).
-;; (BigInteger. signum magnitude-bytes) is another JVM constructor: an unsigned
-;; big-endian magnitude with an explicit sign, which is how a digest is turned into
-;; a number before hex-formatting it (Selmer's {{ x|hash:"md5" }} filter does
-;; (format "%032x" (BigInteger. 1 bs))). Each byte contributes its UNSIGNED value,
-;; so the sign of jolt's signed byte array does not leak into the result.
-(define (bigint-magnitude bytes off len)
-  (check-from-index-size off len (ja-len bytes) #f)
-  ;; by halves: a byte at a time copies the whole number for each
-  (let convert ((off off) (len len))
-    (if (fx<=? len 64)
-        (let ((end (fx+ off len)))
-          (let loop ((i off) (acc 0))
-            (if (fx>=? i end)
-                acc
-                (loop (fx+ i 1)
-                      (+ (* acc 256) (bitwise-and (jnum->exact (ja-ref bytes i)) #xFF))))))
-        (let ((lo (fxsrl len 1)))
-          (bitwise-ior (bitwise-arithmetic-shift-left (convert off (fx- len lo)) (fx* 8 lo))
-                       (convert (fx+ off (fx- len lo)) lo))))))
-(define (bigint-nfe msg) (throw-jvm 'NumberFormatException msg))
-(define (bigint-from-magnitude signum bytes off len)
-  (let ((mag (bigint-magnitude bytes off len)) (signum (sr-int-arg signum)))
-    (unless (<= -1 signum 1) (bigint-nfe "Invalid signum value"))
-    (when (and (eqv? signum 0) (not (eqv? mag 0))) (bigint-nfe "signum-magnitude mismatch"))
-    (* signum mag)))
-;; the bytes as a big-endian two's-complement number
-(define (bigint-from-bytes bytes off len)
-  (when (eqv? (ja-len bytes) 0) (bigint-nfe "Zero length BigInteger"))
-  (let ((mag (bigint-magnitude bytes off len)))
-    (if (and (> len 0) (logbit? (- (* 8 len) 1) mag)) (- mag (expt 256 len)) mag)))
-;; BigInteger.randomBits: NBITS bits out of rnd.nextBytes
-(define (bigint-random nbits rnd)
-  (when (< nbits 0) (throw-jvm 'IllegalArgumentException "numBits must be non-negative"))
-  (let* ((n (quotient (+ nbits 7) 8)) (ba (na-byte-array (make-bytevector n 0))))
-    (record-method-dispatch rnd "nextBytes" (jolt-list ba))
-    (bitwise-and (bigint-magnitude ba 0 n) (- (expt 2 nbits) 1))))
-;; A prime of exactly NBITS bits, by Miller-Rabin over the first 40 primes
-;; whatever certainty was asked for.
-(define bigint-small-primes
-  '(2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59 61 67 71 73 79 83 89 97 101 103 107 109 113
-    127 131 137 139 149 151 157 163 167 173))
-(define (bigint-mod-expt b e m)
-  (let loop ((b (modulo b m)) (e e) (r 1))
-    (if (eqv? e 0)
-        r
-        (loop (modulo (* b b) m) (bitwise-arithmetic-shift-right e 1)
-              (if (odd? e) (modulo (* r b) m) r)))))
-(define (bigint-prime? n)
-  (cond ((memv n bigint-small-primes) #t)
-        ((or (< n 2) (exists (lambda (p) (eqv? 0 (modulo n p))) bigint-small-primes)) #f)
-        (else
-         (let split ((d (- n 1)) (s 0))
-           (if (even? d)
-               (split (quotient d 2) (+ s 1))
-               (for-all (lambda (a)
-                          (let ((x (bigint-mod-expt a d n)))
-                            (or (eqv? x 1)
-                                (let loop ((x x) (i 1))
-                                  (or (eqv? x (- n 1))
-                                      (and (< i s) (loop (modulo (* x x) n) (+ i 1))))))))
-                        bigint-small-primes))))))
-(define (bigint-random-prime nbits rnd)
-  (when (< nbits 2) (throw-jvm 'ArithmeticException "bitLength < 2"))
-  (let ((top (expt 2 (- nbits 1))))
-    (let loop ()
-      (let* ((x (bitwise-ior top (bigint-random nbits rnd)))
-             (x (if (> nbits 2) (bitwise-ior x 1) x)))
-        (if (bigint-prime? x) x (loop))))))
-;; The overload the arguments' classes pick, as the reflector does.
-(define bigint-ctor
-  (let* ((none (lambda () (throw-no-ctor "java.math.BigInteger")))
-         (text? (lambda (x) (or (string? x) (jolt-nil? x))))
-         (random-sym (jolt-symbol #f "java.util.Random"))
-         (random? (lambda (x) (jolt-truthy? (instance-check random-sym x)))))
-    (case-lambda
-      ((a)
-       (cond ((text? a) (parse-int-or-throw a 10 "big"))
-             ((byte-array-arg? a) (bigint-from-bytes a 0 (ja-len a)))
-             (else (none))))
-      ((a b)
-       (cond ((and (text? a) (ctor-int-arg? b)) (parse-int-or-throw a (sr-int-arg b) "big"))
-             ((and (ctor-int-arg? a) (byte-array-arg? b)) (bigint-from-magnitude a b 0 (ja-len b)))
-             ((and (ctor-int-arg? a) (random? b)) (bigint-random (sr-int-arg a) b))
-             (else (none))))
-      ((a b c)
-       (cond ((and (byte-array-arg? a) (ctor-int-arg? b) (ctor-int-arg? c))
-              (bigint-from-bytes a (sr-int-arg b) (sr-int-arg c)))
-             ((and (ctor-int-arg? a) (ctor-int-arg? b) (random? c)) (bigint-random-prime (sr-int-arg a) c))
-             (else (none))))
-      ((a b c d)
-       (if (and (ctor-int-arg? a) (byte-array-arg? b) (ctor-int-arg? c) (ctor-int-arg? d))
-           (bigint-from-magnitude a b (sr-int-arg c) (sr-int-arg d))
-           (none)))
-      (_ (none)))))
-(register-class-ctor! "BigInteger" bigint-ctor)
-(register-class-ctor! "java.math.BigInteger" bigint-ctor)
 (register-class-ctor! "MapEntry" (lambda (k v) (make-map-entry k v)))
 ;; clojure.lang.APersistentVector$RSeq: the reverse seq of an Indexed value from
 ;; index i down to 0, as an IPersistentVector deftype's rseq builds it

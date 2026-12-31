@@ -5197,6 +5197,7 @@
 (load "host/chez/java/math-context.ss")  ; MathContext + RoundingMode constants (shared with gambit)
 (load "host/chez/java/bigdec.ss")
 (load "host/chez/java/number-objects.ss")         ; atomics and proxies of Number as numbers
+(load "host/chez/java/biginteger.ss")             ; java.math.BigInteger over the exact integers
 (load "host/chez/float.ss")                       ; java.lang.Float as a value (jfloat)
 (load "host/chez/surrogates.ss")                  ; a UTF-16 surrogate unit as a Character (jsurr)
 (lazy-load "host/chez/json.ss")                   ; native JSON parser/generator (jolt.host/json-*)
