@@ -7481,6 +7481,26 @@
        (let [p (PrintStream. (ZipOutputStream. (ByteArrayOutputStream.)))]
          [(said (fn [] (.write p (byte-array 3)))) (do (.print p \"abc\") (.checkError p))])]))"
    :portability :jvm}
+  {:suite "interop / java.io streams" :label "a ByteArrayInputStream reads the program's own array, as io/input-stream and io/reader over one do, and takes a range that runs past its end"
+   :expected "[[1 2 3] \"llo\" [[3 67 2 0] [8 67 7 0] [0 -1 0 0] [0 -1 0 0] [1 74 0 0]] [2 3 70 70] :before [5 90] [\"Stream closed\" 7]]"
+   :actual "(let [ten (.getBytes \"ABCDEFGHIJ\")
+      in (fn [o n] (java.io.ByteArrayInputStream. ten o n))]
+  [(let [buf (byte-array 4) i (java.io.ByteArrayInputStream. buf)]
+     (vec (for [k [1 2 3]] (do (java.util.Arrays/fill buf (byte k)) (.reset i) (.read i)))))
+   (slurp (java.io.ByteArrayInputStream. (.getBytes \"hello\") 2 8192))
+   (vec (for [[o n] [[2 3] [2 100] [0 0] [10 1] [9 5]]]
+          (let [i (in o n)] [(.available i) (.read i) (count (.readAllBytes i)) (.available i)])))
+   (let [i (in 3 6)] [(.skip i 2) (do (.mark i 0) (.skip i 3)) (do (.reset i) (.read i)) (do (.reset i) (.read i))])
+   (try (.read (in -1 3)) (catch ArrayIndexOutOfBoundsException _ :before))
+   (let [a (byte-array 3) i (clojure.java.io/input-stream a) t (.getBytes \"abc\") r (clojure.java.io/reader t)]
+     (aset a 0 (byte 5))
+     (aset t 0 (byte 90))
+     [(.read i) (.read r)])
+   (let [a (byte-array [7 8]) buffered (clojure.java.io/input-stream a) bare (java.io.ByteArrayInputStream. a)]
+     (.close buffered)
+     (.close bare)
+     [(try (.read buffered) (catch java.io.IOException e (.getMessage e))) (.read bare)])])"
+   :portability :jvm}
   {:suite "clojure.edn / unknown tags" :label "unknown tag throws naming the tag" :expected "\"No reader function for tag foobar\"" :actual "(do (require (quote [clojure.edn :as e1])) (try (e1/read-string \"#foobar 1\") (catch Exception e (ex-message e))))" :portability :common}
   {:suite "clojure.edn / unknown tags" :label "object tag throws naming the tag" :expected "\"No reader function for tag object\"" :actual "(do (require (quote [clojure.edn :as e2])) (try (e2/read-string \"#object [1 2 3]\") (catch Exception e (ex-message e))))" :portability :common}
   {:suite "clojure.edn / unknown tags" :label ":default opt handles an unknown tag" :expected "[\"foobar\" 9]" :actual "(do (require (quote [clojure.edn :as e3])) (e3/read-string {:default (fn [t v] [(name t) v])} \"#foobar 9\"))" :portability :common}
@@ -8953,6 +8973,52 @@
    (= (seq (byte-array (take 16384 bs))) (seq (.readNBytes big 16384)))
    (= (seq (byte-array (drop 16384 bs))) (seq (.readAllBytes big)))
    (try (.readNBytes big -1) (catch IllegalArgumentException e (.getMessage e)))])"
+   :portability :jvm}
+  {:suite "interop / java.io streams" :label "a program's InputStream that answers 0 is not at its end: readAllBytes and its like read on, and a decoder refuses it"
+   :expected "[[\"hello\\nworld\\n\" \"hello\\nworld\\n\" \"hello\\nworld\\n\" \"hello\\nworld\\n\" [12 \"hello\\nworld\\n\"] [12 \"hello\\nworld\\n\"] [5 5 2 0]] [[0 0 3 0 0 3] [0 0 3 0 0 3] [-1 -1 3 -1 -1 3] [-1 -1 104 101 108 -1]] [\"a\" \"hello\\nworld\\n\"] [:refused :refused :refused :refused :refused :refused]]"
+   :actual "(let [text (.getBytes \"hello\\nworld\\n\")
+      ;; at most three bytes at a time, and 0 twice before each
+      stream (fn [^bytes data]
+               (let [pos (atom 0) empty (atom 2)]
+                 (proxy [java.io.InputStream] []
+                   (read ([] (if (< @pos (alength data))
+                               (int (aget data (dec (swap! pos inc))))
+                               (int -1)))
+                         ([b off len]
+                          (cond (>= @pos (alength data)) (int -1)
+                                (pos? @empty) (do (swap! empty dec) (int 0))
+                                :else (let [n (min len 3 (- (alength data) @pos))]
+                                        (System/arraycopy data @pos b off n)
+                                        (swap! pos + n)
+                                        (reset! empty 2)
+                                        (int n))))))))
+      s (fn [] (stream text))
+      buffered (fn [] (java.io.BufferedInputStream. (s)))
+      pushback (fn [] (java.io.PushbackInputStream. (s)))
+      six (fn [f] (vec (doall (repeatedly 6 f))))
+      transfer (fn [in] (let [o (java.io.ByteArrayOutputStream.)] [(.transferTo in o) (str o)]))
+      refused (fn [f] (try (f) (catch java.io.IOException e
+                                 (if (= \"Underlying input stream returned zero bytes\" (.getMessage e)) :refused e))))]
+  [[(String. (.readAllBytes (buffered))) (String. (.readAllBytes (clojure.java.io/input-stream (s))))
+    (String. (.readAllBytes (pushback))) (String. (.readAllBytes (java.io.DataInputStream. (s))))
+    (transfer (buffered)) (transfer (pushback))
+    (let [b (buffered)] (vec (doall (repeatedly 4 #(.skip b 5)))))]
+   [(let [b (buffered) a (byte-array 9000)] (six #(.read b a)))
+    (let [b (pushback) a (byte-array 4)] (six #(.read b a)))
+    (let [b (buffered) a (byte-array 4)] (six #(.read b a)))
+    (let [b (buffered)] (six #(.read b)))]
+   (let [o (java.io.ByteArrayOutputStream.)]
+     (with-open [z (java.util.zip.ZipOutputStream. o)]
+       (.putNextEntry z (java.util.zip.ZipEntry. \"a\"))
+       (.write z text))
+     (let [z (java.util.zip.ZipInputStream. (stream (.toByteArray o)))]
+       [(.getName (.getNextEntry z)) (String. (.readAllBytes z))]))
+   [(refused #(slurp (s)))
+    (refused #(slurp (buffered)))
+    (refused #(.read (java.io.InputStreamReader. (s))))
+    (refused #(.read (java.io.InputStreamReader. (pushback) \"ISO-8859-1\")))
+    (refused #(.readLine (clojure.java.io/reader (s))))
+    (refused #(clojure.java.io/copy (s) (java.io.StringWriter.)))]])"
    :portability :jvm}
   {:suite "io / PushbackInputStream" :label "a reader over a pushback stream decodes the pushed-back bytes in place" :expected "[\"hello\" \"hello\"]" :actual "[(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"ello\")))] (.unread p 104) (.readLine (java.io.BufferedReader. (java.io.InputStreamReader. p \"UTF-8\")))) (let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"ello\")))] (.unread p 104) (slurp (clojure.java.io/reader p)))]" :portability :jvm}
   {:suite "io / PushbackInputStream" :label "io/copy carries the pushed-back bytes into the target" :expected "\"xyz\"" :actual "(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"yz\"))) out (java.io.ByteArrayOutputStream.)] (.unread p 120) (clojure.java.io/copy p out) (.toString out \"UTF-8\"))" :portability :jvm}
@@ -11375,6 +11441,23 @@
   {:suite "host-interop / java.util.Scanner", :label "hasNext(pattern) and next(pattern) take a full match, not the leftmost search hit", :expected "[true \"ab\"]", :actual "[(.hasNext (java.util.Scanner. \"ab cd\") \"a|ab\") (.next (java.util.Scanner. \"ab cd\") \"a|ab\")]", :portability :jvm}
   {:suite "host-interop / java.util.Scanner", :label "tokens() reads as the stream is consumed: limit 2 over an endless InputStream answers after a few reads", :expected "[2 true [\"a\" \"b\" \"c\"]]", :actual "(let [n (atom 0) in (proxy [java.io.InputStream] [] (read ([] (if (> (swap! n inc) 2000) -1 (int \\x))) ([b] (.read this b 0 (alength b))) ([b off len] (if (> (swap! n inc) 1000) -1 (do (aset b off (byte 120)) (aset b (inc off) (byte 32)) 2))))) sc (java.util.Scanner. in)] [(.count (.limit (.tokens sc) 2)) (< @n 50) (vec (iterator-seq (.iterator (.tokens (java.util.Scanner. \"a b c\")))))])", :portability :jvm}
   {:suite "host-interop / java.util.Scanner", :label "skip reads more only when the match hit the end (an interactive stdin loop's skip does not wait), nextFloat is a Float, a grouped numeral starts non-zero, findInLine at a line separator is nil", :expected "[[5 :skipped] \"c\" \"NoSuchElementException:\" \"+y\" \"java.lang.Float\" \"0.1\" [false true 12345 false] [nil \"\" \"b\"]]", :actual "(let [chunks (fn [cs] (let [q (atom cs)] (proxy [java.io.InputStream] [] (read ([] (throw (UnsupportedOperationException.))) ([b] (.read this b 0 (alength b))) ([b off len] (let [c (first @q)] (cond (nil? c) -1 (= c :block) (throw (java.io.IOException. \"BLOCKED\")) :else (do (swap! q rest) (let [bs (.getBytes ^String c)] (System/arraycopy bs 0 b off (alength bs)) (alength bs))))))))))       try* (fn [f] (try (f) (catch Throwable t (str (.getSimpleName (class t)) \":\" (.getMessage t)))))]   [(try* #(let [s (java.util.Scanner. (chunks [\"5\\n\" :block]))] [(.nextInt s) (do (.skip s \"(\\r\\n|[\\n\\r\u2028\u2029\\u0085])?\") :skipped)]))    (try* #(let [s (java.util.Scanner. (chunks [\"a\" \"b\" \"c\"]))] (.skip s \"ab\") (.next s)))    (try* #(let [s (java.util.Scanner. (chunks [\"xy\"]))] (.skip s \"ab\")))    (try* #(let [s (java.util.Scanner. \"x+y\")] (.skip s \"x\") (.next s)))    (.getName (class (.nextFloat (java.util.Scanner. \"1.5\"))))    (str (.nextFloat (java.util.Scanner. \"0.1\")))    [(.hasNextInt (java.util.Scanner. \"0,123\")) (.hasNextInt (java.util.Scanner. \"1,234\")) (.nextInt (java.util.Scanner. \"12,345\")) (.hasNextDouble (java.util.Scanner. \"0,123.5\"))]    (let [s (java.util.Scanner. \"\\nab\")] [(.findInLine s \"a\") (.nextLine s) (.findInLine s \"b\")])])", :portability :jvm}
+  {:suite "host-interop / java.util.Scanner" :label "an IOException from the source ends the input, and ioException answers it"
+   :expected "[[\"1\" \"2\" false \"gone\"] [false nil] [false \"Underlying input stream returned zero bytes\"]]"
+   :actual "(let [told (fn [s] (some-> (.ioException s) .getMessage))
+      parts (atom [\"1 2 \" :fail])
+      failing (proxy [java.io.Reader] []
+                (read ([^chars b off len]
+                       (let [p (first @parts)]
+                         (swap! parts rest)
+                         (if (= p :fail)
+                           (throw (java.io.IOException. \"gone\"))
+                           (do (.getChars ^String p 0 (count p) b (int off)) (int (count p)))))))
+                (close []))]
+  [(let [s (java.util.Scanner. (java.io.BufferedReader. failing))] [(.next s) (.next s) (.hasNext s) (told s)])
+   (let [s (java.util.Scanner. \"\")] [(.hasNext s) (told s)])
+   (let [s (java.util.Scanner. (proxy [java.io.InputStream] [] (read ([] (int 0)) ([b] (int 0)) ([b off len] (int 0)))))]
+     [(.hasNext s) (told s)])])"
+   :portability :jvm}
   {:suite "core / nth on a Matcher" :label "nth reads the last match's groups; notFound past the last group" :expected "[\"ab\" \"b\" :nf]" :actual "(let [m (re-matcher #\"(a)(b)\" \"xaby\")] (re-find m) [(nth m 0) (nth m 2) (nth m 3 :nf)])" :portability :common}
   {:suite "core / nth on a Matcher" :label "nth past the last group is .group's IndexOutOfBoundsException" :expected "\"No group 3\"" :actual "(let [m (re-matcher #\"(a)(b)\" \"xaby\")] (re-find m) (try (nth m 3) (catch IndexOutOfBoundsException e (ex-message e))))" :portability :jvm}
   {:suite "core / nth on a Matcher" :label "nth before a match is .group's IllegalStateException" :expected "\"No match found\"" :actual "(try (nth (re-matcher #\"ab\" \"xaby\") 0) (catch IllegalStateException e (ex-message e)))" :portability :jvm}

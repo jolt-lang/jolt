@@ -944,14 +944,13 @@
        (guard (e (#t #f))
          (exists (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "fvo")))
                  (seq->list (jolt-seq opts))))))
-;; Is E a raised java.io.IOException, or a subclass of it?
-(define (nio-io-exception? e)
-  (and (jolt-throw-condition? e)
-       (let ((v (jolt-throw-condition-value e)))
-         (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException")))))
+;; The java.io.IOException that E was raised as, thrown or a port's own failure, or #f.
+(define (raised-io-exception e)
+  (let ((v (jolt-unwrap-throw e)))
+    (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException") v)))
 ;; What THUNK answers, or the IOException it throws, as a value.
-(define (nio-or-io-exception thunk)
-  (jolt-catch-when (e ((nio-io-exception? e) (jolt-throw-condition-value e)))
+(define (or-io-exception thunk)
+  (jolt-catch-when (e ((raised-io-exception e) (raised-io-exception e)))
     (thunk)))
 ;; The attributes the walk visits PATH-OBJ with, as FileTreeWalker.getAttributes
 ;; reads them: one snapshot, through links when following and of the link itself
@@ -960,7 +959,7 @@
 ;; deleted between its listing and its visit is NoSuchFileException there.
 (define (nio-walk-attrs fp shown follow?)
   (define (read follow?)
-    (nio-or-io-exception (lambda () (make-basic-attrs (nio-snapshot fp follow? shown #t)))))
+    (or-io-exception (lambda () (make-basic-attrs (nio-snapshot fp follow? shown #t)))))
   (let ((a (read follow?)))
     (if (and follow? (not (jhost? a)))
         (let ((b (read #f))) (if (jhost? b) b a))
@@ -5639,9 +5638,9 @@
 ;; are on the JDK: an IOException met then is UncheckedIOException, its cause the
 ;; IOException and its message the cause's toString, and any other throwable
 ;; passes as it is.
-(define (nio-unchecked-io thunk)
-  (jolt-catch-when (e ((nio-io-exception? e)
-                       (throw-exc "java.io.UncheckedIOException" (jolt-throw-condition-value e))))
+(define (unchecked-io thunk)
+  (jolt-catch-when (e ((raised-io-exception e)
+                       (throw-exc "java.io.UncheckedIOException" (raised-io-exception e))))
     (thunk)))
 ;; Files.lines: the file opened now -- a missing one is NoSuchFileException at
 ;; the call -- and decoded through the charset's reporting decoder as the stream
@@ -5690,7 +5689,7 @@
     (st-lazy
      (lambda ()
        (let loop ((pending pending) (skip-lf? skip-lf?))
-         (let ((chunk (nio-unchecked-io read-chunk)))
+         (let ((chunk (unchecked-io read-chunk)))
            (if (eof-object? chunk)
                (if (string=? pending "") jolt-nil (st-cell pending jolt-nil))
                (let* ((text (if (string=? pending "") chunk (string-append pending chunk)))
@@ -5738,7 +5737,7 @@
 ;; order; a link is followed only under FOLLOW_LINKS. Lazy, as the JDK's
 ;; FileTreeIterator is: the start is checked and, being a directory, listed at
 ;; the call, and every directory below it is listed when the walk reaches it, an
-;; IOException there arriving as UncheckedIOException (nio-unchecked-io).
+;; IOException there arriving as UncheckedIOException (unchecked-io).
 (define (nio-walk-seq start depth opts)
   (let* ((follow? (nio-opts-follow? (list->cseq (npath-spread-args opts))))
          (link-opts (if follow? '() (list fvo-nofollow))))
@@ -5766,11 +5765,11 @@
                (if (eq? (vector-ref it 2) 'loop)
                    ;; what comes before it is delivered first
                    (st-lazy (lambda ()
-                              (nio-unchecked-io
+                              (unchecked-io
                                 (lambda () (jolt-throw (nio-walk-loop-exception (vector-ref it 0)))))))
                    (st-cell (vector-ref it 0)
                             (if (vector-ref it 2)
-                                (st-lazy (lambda () (walk (cons (nio-unchecked-io (lambda () (children it))) rest))))
+                                (st-lazy (lambda () (walk (cons (unchecked-io (lambda () (children it))) rest))))
                                 (walk rest))))))))
     (unless (apply nio-files-call "exists" start link-opts)
       (nio-no-such-file (nio-shown start)))
@@ -5790,10 +5789,10 @@
         (follow? (nio-opts-follow? (list->cseq (npath-spread-args opts)))))
     (make-stream 'ref
       (st-filter (lambda (path)
-                   (let ((attrs (nio-unchecked-io
+                   (let ((attrs (unchecked-io
                                  (lambda ()
                                    (if follow?
-                                       (jolt-catch-when (e ((nio-io-exception? e)
+                                       (jolt-catch-when (e ((raised-io-exception e)
                                                             (nio-files-call "readAttributes" path attrs-class fvo-nofollow)))
                                          (nio-files-call "readAttributes" path attrs-class))
                                        (nio-files-call "readAttributes" path attrs-class fvo-nofollow))))))

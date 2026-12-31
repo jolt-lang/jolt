@@ -161,10 +161,16 @@
 ;; (catch java.io.IOException …) can see and which prints with no class on it.
 ;; A piped stream does not close its port (it marks the shared pipe), so this
 ;; leaves those to pipe-read!'s own "Pipe closed".
-;; ByteArrayInputStream.close does nothing: the array reads on.
+;; A ByteArrayInputStream's port reads BV itself, from OFF up to END: what the program
+;; writes into its array later is what the next read finds. Its close does nothing: the
+;; array reads on.
 (define byte-array-port-name "java.io.ByteArrayInputStream")
-(define (open-byte-array-port bv)
-  (let ((p (open-bytevector-input-port bv))) (set-port-name! p byte-array-port-name) p))
+(define (open-byte-array-port bv off end)
+  (let ((p (open-bytevector-input-port bv)))
+    (set-port-name! p byte-array-port-name)
+    (set-port-input-size! p end)
+    (set-port-input-index! p off)
+    p))
 (define (byte-array-port? p) (eq? (port-name p) byte-array-port-name))
 ;; Slot 12: the stream a BufferedInputStream or a DataInputStream was made over, where
 ;; it reads that stream's port. Closing goes on to that stream's own close, which does
@@ -283,6 +289,47 @@
 (define (port-probe port question)
   (let ((e (assq question (jolt-with-mutex port-probes-mu (hashtable-ref port-probes port '())))))
     (and e (cdr e))))
+;; A read may answer 0 without the stream being at its end: it has nothing just now. A
+;; Chez port can only say that it is at its end, so what is made over a program's stream
+;; tells the two apart when asked 'again. A decoder refuses a read of nothing, as the
+;; JDK's does; readAllBytes and its like read on.
+(define (port-again? port)
+  (let ((again? (port-probe port 'again))) (and again? (again?))))
+(define (in-stream-again? self)
+  (and (or (in-stream-wrapped self) (in-stream-pushback self) (in-stream-data-inner self))
+       (port-again? (in-stream-port self))))
+;; Whether N, which a read on IN answered, is such a 0. jolt's own streams may say -1 for it.
+(define (read-gave-none? in n)
+  (or (eqv? n 0) (and (< n 0) (in-stream? in) (in-stream-again? in))))
+;; What a read of up to LEN bytes answers when SELF's port gave none. A
+;; BufferedInputStream says -1 for a 0 too, unless the read is so long that it goes past
+;; the buffer.
+(define (in-stream-none self len)
+  (if (and (in-stream-again? self)
+           (not (and (fx<? len buffered-block-size) (equal? (stream-class self) "java.io.BufferedInputStream"))))
+      0 -1))
+;; What is left of SELF, up to N bytes or all for #f, as a bytevector.
+(define (in-stream-bytes self n)
+  (let ((port (in-stream-live-port (in-stream-reading-on self))))
+    (let loop ((left n) (chunks '()) (total 0))
+      (let* ((bv (if left (get-bytevector-n port left) (get-bytevector-all port)))
+             (got (if (eof-object? bv) 0 (bytevector-length bv)))
+             (chunks (if (fx=? got 0) chunks (cons bv chunks)))
+             (total (fx+ total got)) (left (and left (fx- left got))))
+        (if (and (not (eqv? left 0)) (in-stream-again? self))
+            (loop left chunks total)
+            (join-bytevectors chunks total))))))
+;; CHUNKS, newest first and TOTAL bytes long, as one bytevector.
+(define (join-bytevectors chunks total)
+  (if (and (pair? chunks) (null? (cdr chunks)))
+      (car chunks)
+      (let ((all (make-bytevector total)))
+        (let loop ((chunks chunks) (end total))
+          (if (null? chunks)
+              all
+              (let ((start (fx- end (bytevector-length (car chunks)))))
+                (bytevector-copy! (car chunks) 0 all start (fx- end start))
+                (loop (cdr chunks) start)))))))
 ;; What the kernel holds for PORT, or #f when nothing can say.
 (define (port-fionread port)
   (cond ((port-probe port 'waiting) => (lambda (waiting) (waiting)))
@@ -336,6 +383,7 @@
 ;; The same count for a bare byte port, whatever stream (if any) owns it.
 (define (port-available port)
   (cond
+    ((byte-array-port? port) (port-buffered port))
     ((port-remaining port) => values)
     ;; the kernel's count plus whatever was already pulled out of it into the
     ;; port's buffer — the bytes live in two places, as they do for a pipe
@@ -414,9 +462,9 @@
           (if (zero? left)
               done
               (let ((k (get-bytevector-n! port buf 0 (min left 8192))))
-                (if (eof-object? k)
-                    done
-                    (loop (- left k) (+ done k)))))))))
+                (cond ((not (eof-object? k)) (loop (- left k) (+ done k)))
+                      ((port-again? port) (loop left done))
+                      (else done))))))))
 
 ;; read(byte[]) and read(byte[],int,int)'s array, refused as the JDK refuses a
 ;; nil one: InputStream.read(byte[]) and most read(byte[],int,int)s take its
@@ -469,12 +517,12 @@
                 ;; copied the whole input a second time on its way through a decoder.
                 (if (bytevector? v)
                     (let ((n (in-stream-read-some! self port v off len)))
-                      (if (eof-object? n) -1 n))
+                      (if (eof-object? n) (in-stream-none self len) n))
                     ;; a boxed backing: a promoted array, or an older image
                     (let* ((tmp (make-bytevector len))
                            (n (in-stream-read-some! self port tmp 0 len)))
                       (if (eof-object? n)
-                          -1
+                          (in-stream-none self len)
                           (begin (ja-bv->bytes! tmp 0 buf off n) n))))))))))
 (register-host-methods! "in-stream"
   (list
@@ -504,8 +552,7 @@
             (->num (if (in-stream-ops self)
                        (in-stream-ops-read self (in-stream-ops self) rest)
                        (in-stream-read-into self rest))))))
-   (cons "readAllBytes" (lambda (self) (let ((bv (get-bytevector-all (in-stream-live-port (in-stream-reading-on self)))))
-                                         (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv)))))
+   (cons "readAllBytes" (lambda (self) (make-jolt-array (in-stream-bytes self #f) 'byte)))
    (cons "skip" (lambda (self n)
                   (let ((port (in-stream-live-port (in-stream-reading-on self))) (n (jolt-box-long n)))
                     (or (in-stream-skip-on-channel! self port n)
@@ -549,19 +596,16 @@
            (if (= 1 (length args))
                (let ((len (jolt-box-int (car args))))
                  (when (< len 0) (throw-jvm (quote IllegalArgumentException) "len < 0"))
-                 (let ((bv (get-bytevector-n (in-stream-live-port (in-stream-reading-on self)) len)))
-                   (na-byte-array (if (eof-object? bv) (make-bytevector 0) bv))))
+                 (make-jolt-array (in-stream-bytes self len) 'byte))
                ;; (b off len) -> the count actually read, 0 at EOF (never -1)
                (let* ((buf (car args))
                       (off (jolt-box-int (cadr args)))
                       (len (jolt-box-int (caddr args))))
                  (check-from-index-size off len (ja-len buf) #f)
                  (if (eqv? len 0) (->num 0)
-                     (let ((bv (get-bytevector-n (in-stream-live-port (in-stream-reading-on self)) len)))
-                       (if (eof-object? bv) (->num 0)
-                           (let ((n (bytevector-length bv)))
-                             (ja-bv->bytes! bv 0 buf off n)
-                             (->num n)))))))))
+                     (let* ((bv (in-stream-bytes self len)) (n (bytevector-length bv)))
+                       (ja-bv->bytes! bv 0 buf off n)
+                       (->num n)))))))
    ;; transferTo writes to an OutputStream a chunk at a time, so a pipe's bytes move
    ;; as they arrive, and answers the byte count. A nil one is refused before any
    ;; read, except by a ByteArrayInputStream, which finds out at its one write.
@@ -576,14 +620,15 @@
                   (buf (jolt-array-vec arr)))
              (let loop ((total 0))
                (let ((n (stream-call self #f (in-stream-read-some! src port buf 0 8192))))
-                 (if (eof-object? n)
-                     (->num total)
-                     (begin
-                       (when (jolt-nil? out)
-                         (throw-jvm 'NullPointerException
-                                    (jolt-null-invoke "java.io.OutputStream.write(byte[], int, int)" "out")))
-                       (record-method-dispatch out "write" (list->cseq (list arr (->num 0) (->num n))))
-                       (loop (+ total n)))))))))
+                 (cond
+                   ((not (eof-object? n))
+                    (when (jolt-nil? out)
+                      (throw-jvm 'NullPointerException
+                                 (jolt-null-invoke "java.io.OutputStream.write(byte[], int, int)" "out")))
+                    (record-method-dispatch out "write" (list->cseq (list arr (->num 0) (->num n))))
+                    (loop (+ total n)))
+                   ((in-stream-again? src) (loop total))
+                   (else (->num total))))))))
    ;; mark/reset only where the source declares support (make-in-stream). The
    ;; JVM throws from reset() on a stream that does not support it; answering a
    ;; silent no-op there let a caller believe it had rewound.
@@ -2069,10 +2114,13 @@
 (define (ctor-charset? x)
   (or (string? x) (and (jhost? x) (string=? (jhost-tag x) "charset"))))
 (define (path-of x) (project-relative (file-path-of x)))
-(define (src-bytevector x)   ; a byte[] or Chez bytevector -> bytevector
+;; The bytes of a byte[] or Chez bytevector, where they are. An array whose elements are
+;; boxed has them nowhere, and gives a copy.
+(define (src-bytevector x)
   (cond ((bytevector? x) x)
         ((jolt-nil? x) (throw-null-array "buf"))
-        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (na-bytearray->bv x))
+        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
+         (let ((v (jolt-array-vec x))) (if (bytevector? v) v (na-bytearray->bv x))))
         (else (throw-jvm (quote ClassCastException) "expected a byte array"))))
 
 (define (reg-ctor! names ctor) (for-each (lambda (n) (register-class-ctor! n ctor)) names))
@@ -2175,16 +2223,25 @@
                 (if (equal? (stream-class self) "java.io.FileOutputStream")
                     (file-stream-channel self (out-stream-port self) #f #t)
                     (dispatch-miss self "getChannel" '()))))))
-(reg-ctor! '("ByteArrayInputStream" "java.io.ByteArrayInputStream")
-  (lambda (bytes . rest)
-    (let ((bv (src-bytevector bytes)))
-      (stream-classed!
-        (make-in-stream-markable (open-byte-array-port
-                         (if (>= (length rest) 2)
-                             (let ((off (jnum->exact (car rest))) (len (jnum->exact (cadr rest))))
-                               (let ((sub (make-bytevector len))) (bytevector-copy! bv off sub 0 len) sub))
-                             bv)))
-        "java.io.ByteArrayInputStream"))))
+;; (buf) | (buf off len): LEN bytes, or as many as there are. The JDK takes a range that
+;; lies outside the array too: one that starts past its end reads as empty, and one that
+;; starts before it fails at the first read, which jolt refuses here.
+(define make-byte-array-in-stream
+  (case-lambda
+    ((bytes) (let ((bv (src-bytevector bytes))) (byte-array-in-stream bv 0 (bytevector-length bv))))
+    ((bytes off len)
+     (let* ((bv (src-bytevector bytes)) (n (bytevector-length bv))
+            (off (jolt-box-int off)) (len (jolt-box-int len)))
+       (when (< off 0)
+         (throw-jvm 'ArrayIndexOutOfBoundsException
+                    (string-append "Index " (number->string off) " out of bounds for length " (number->string n))))
+       (let ((from (min off n)))
+         (byte-array-in-stream bv from (max from (min (+ off len) n))))))))
+(define (byte-array-in-stream bv from end)
+  (let ((s (make-in-stream-markable (open-byte-array-port bv from end))))
+    (vector-set! (jhost-state s) 2 from)      ; reset goes back to the first byte
+    (stream-classed! s "java.io.ByteArrayInputStream")))
+(reg-ctor! '("ByteArrayInputStream" "java.io.ByteArrayInputStream") make-byte-array-in-stream)
 ;; --- java.io.DataInput / DataOutput --------------------------------------------
 ;; DataInputStream, DataOutputStream and RandomAccessFile share one set of
 ;; members, written once over two small functions: how to reach a binary input
@@ -2541,17 +2598,19 @@
              (not (in-stream-sequence inner)))
         (let ((st (jhost-state inner)))
           (make-in-stream-over inner (vector-ref st 0) (vector-ref st 1) (vector-ref st 2)))
-        (let* ((self #f)
-               (port (make-custom-binary-input-port
+        (let* ((self #f) (again? #f)
+               (port (port-probe! (make-custom-binary-input-port
                        "data-source"
                        (lambda (bv start count)
-                         (let* ((arr (na-bv->bytearray (make-bytevector count)))
+                         (let* ((arr (make-jolt-array (make-bytevector count 0) 'byte))
                                 (n (dis-d-fill self arr 0 count)))
+                           (set! again? (and (<= n 0) (read-gave-none? inner n)))
                            (if (<= n 0)
                                0
                                (begin (ja-bytes->bv! arr 0 bv start n) n))))
                        #f #f
-                       (lambda () #f))))
+                       (lambda () #f))
+                       'again (lambda () again?))))
           (set! self (make-jstream "in-stream" (vector port #f 0 #f #f #f #f inner #f) (stream-lock-over inner)))
           self))
     "java.io.DataInputStream"))
@@ -3648,15 +3707,20 @@
 (define stream-source-block 65536)
 (define stream-source-initial 4096)
 ;; Also answers a thunk for the bytes held in the block, for a caller that has to
-;; say how many are readable.
+;; say how many are readable. NONE! is called when a read gave nothing though the stream
+;; is not at its end; the port says it is, and 'again (port-again?) that it is not.
 (define (in-stream-source-port in)
-  (let-values (((port held) (in-stream-source-port+held in))) port))
-(define (in-stream-source-port+held in)
-  (let ((arr #f) (cap 0) (pos 0) (lim 0))
+  (let-values (((port held) (in-stream-source-port+held in void))) port))
+;; The port of a decoder.
+(define (in-stream-text-port in)
+  (let-values (((port held) (in-stream-source-port+held in refuse-empty-read))) port))
+(define (refuse-empty-read) (io-throw "Underlying input stream returned zero bytes"))
+(define (in-stream-source-port+held in none!)
+  (let ((arr #f) (cap 0) (pos 0) (lim 0) (again? #f))
    ;; ready when a block is still here, or when the stream's own available says
    ;; more is — a PipedInputStream's queue, a socket's kernel count
    (values
-   (port-probe!
+   (port-probe! (port-probe!
     (make-custom-binary-input-port
      "stream-source"
      (lambda (bv start count)
@@ -3671,7 +3735,9 @@
          (let ((n (jnum->exact (record-method-dispatch in "read"
                                  (list->cseq (list arr (->num 0) (->num cap)))))))
            (set! pos 0)
-           (set! lim (if (and (fixnum? n) (fx>? n 0)) n 0))))
+           (set! lim (if (fx>? n 0) n 0))
+           (set! again? (and (fx<=? n 0) (read-gave-none? in n)))
+           (when again? (none!))))
        (if (fx=? pos lim)
            0                                   ; the custom-port way of saying EOF
            (let ((n (fxmin count (fx- lim pos))))
@@ -3687,20 +3753,21 @@
     'ready (lambda ()
       (or (fx<? pos lim)
           (> (jnum->exact (record-method-dispatch in "available" jolt-nil)) 0))))
+    'again (lambda () again?))
    (lambda () (fx- lim pos)))))
 ;; …and one dispatch that fills a caller-supplied range, for the pushback
 ;; port below, which asks the wrapped stream for exactly what its own buffer
-;; wants rather than reading ahead of it.
+;; wants rather than reading ahead of it. The count, or -1 at the end.
 (define (stream-read-into! in bv start count)
-  (let* ((arr (na-byte-array (make-bytevector count)))
+  (let* ((arr (make-jolt-array (make-bytevector count 0) 'byte))
          (n (jnum->exact (record-method-dispatch in "read"
                            (list->cseq (list arr (->num 0) (->num count)))))))
-    (if (<= n 0)
-        0                                   ; the custom-port way of saying EOF
-        (begin (bytevector-copy! (na-bytearray->bv arr) 0 bv start n) n))))
-;; the rest of a reify/proxy InputStream, through its own read
-(define (user-in-stream-bytes in)
-  (let ((bv (get-bytevector-all (in-stream-source-port in))))
+    (cond ((fx>? n 0) (ja-bytes->bv! arr 0 bv start n) n)
+          ((read-gave-none? in n) 0)
+          (else -1))))
+;; what is left of a port
+(define (port-all-bytes port)
+  (let ((bv (get-bytevector-all port)))
     (if (eof-object? bv) (make-bytevector 0) bv)))
 ;; BV into a reify/proxy OutputStream, through its write(byte[],int,int)
 (define (user-out-stream-write! out bv)
@@ -3726,7 +3793,7 @@
                      (else "UTF-8"))))
       (stream-with-encoding!
         (stream-classed!
-          (make-char-reader (charset-input-port (in-stream-source-port in) cs "InputStreamReader"
+          (make-char-reader (charset-input-port (in-stream-text-port in) cs "InputStreamReader"
                                                 (and decoder (decoder-reports-malformed? decoder)))
                             in)
           "java.io.InputStreamReader")
@@ -3870,9 +3937,10 @@
   ;; by trying: a port over a socket answers #t to both predicates and then raises
   ;; ESPIPE from port-position (port-remaining)
   (and (port? p)
-       (port-has-port-position? p)
-       (port-has-set-port-position!? p)
-       (guard (_ (#t #f)) (port-position p) #t)))
+       (or (byte-array-port? p)
+           (and (port-has-port-position? p)
+                (port-has-set-port-position!? p)
+                (guard (_ (#t #f)) (port-position p) #t)))))
 ;; WRAPPED is the stream closed with this one, SOURCE-SLOT the port slot it is read
 ;; through; SOURCE-AVAILABLE counts what the source's port holds and what is behind it.
 (define (make-replay-in-stream wrapped source-slot source-available)
@@ -3894,7 +3962,7 @@
           (unless (eof-object? n) (set! end (+ end n))))))
     (define (open-replay-port! src)
       (set! replay-port
-        (port-probe!
+        (port-probe! (port-probe!
          (make-custom-binary-input-port
           "buffered-stream"
           (lambda (bv start count)
@@ -3906,7 +3974,8 @@
           (lambda () pos)
           (lambda (at) (set! pos at))
           #f)
-         'ready (lambda () (or (< pos end) (> (source-available) 0)))))
+         'ready (lambda () (or (< pos end) (> (source-available) 0))))
+         'again (lambda () (port-again? src))))
       (vector-set! (jhost-state self) 0 replay-port))
     (set! self
       (make-in-stream-over wrapped source-slot
@@ -3928,28 +3997,26 @@
         0))
     self))
 ;; Over a port that seeks, that port is marked and rewound where it is.
-(for-each (lambda (n)
-            (register-class-ctor! n
-              (lambda (inner . _)
-                (define (inner-available)
-                  (jnum->exact (record-method-dispatch inner "available" jolt-nil)))
-                (cond
-                  ((in-stream? inner)
-                   (let ((p (vector-ref (jhost-state inner) 0)))
-                     (stream-classed!
-                       (if (port-seeks? p)
-                           (make-in-stream-over inner p #t #f)
-                           (make-replay-in-stream inner p inner-available))
-                       "java.io.BufferedInputStream")))
-                  ((user-in-stream? inner)
-                   (let-values (((src block-held) (in-stream-source-port+held inner)))
-                     (stream-classed!
-                       (make-replay-in-stream inner src
-                         (lambda () (+ (port-buffered src) (block-held) (inner-available))))
-                       "java.io.BufferedInputStream")))
-                  ((jolt-nil? inner) (make-null-buffered-in-stream))
-                  (else inner)))))
-          '("BufferedInputStream" "java.io.BufferedInputStream"))
+(define (make-buffered-in-stream inner . _)
+  (define (inner-available)
+    (jnum->exact (record-method-dispatch inner "available" jolt-nil)))
+  (cond
+    ((in-stream? inner)
+     (let ((p (vector-ref (jhost-state inner) 0)))
+       (stream-classed!
+         (if (port-seeks? p)
+             (make-in-stream-over inner p #t #f)
+             (make-replay-in-stream inner p inner-available))
+         "java.io.BufferedInputStream")))
+    ((user-in-stream? inner)
+     (let-values (((src block-held) (in-stream-source-port+held inner void)))
+       (stream-classed!
+         (make-replay-in-stream inner src
+           (lambda () (+ (port-buffered src) (block-held) (inner-available))))
+         "java.io.BufferedInputStream")))
+    ((jolt-nil? inner) (make-null-buffered-in-stream))
+    (else inner)))
+(reg-ctor! '("BufferedInputStream" "java.io.BufferedInputStream") make-buffered-in-stream)
 ;; A BufferedInputStream over nil has a buffer and nothing to fill it from: a read
 ;; looks at its arguments, then says "Stream closed", as each call that would reach
 ;; the wrapped stream does.
@@ -4012,15 +4079,19 @@
   (let ((capacity (if (pair? rest) (jnum->exact (car rest)) 1)))
     (when (<= capacity 0) (throw-jvm (quote IllegalArgumentException) "size <= 0"))
     (let* ((pb (vector inner capacity 0))
+           (again? #f)
            ;; one over nil is closed already, as the JDK's ensureOpen has it
-           (port (if (jolt-nil? inner) closed-byte-port (make-custom-binary-input-port
+           (port (if (jolt-nil? inner) closed-byte-port (port-probe! (make-custom-binary-input-port
                   "pushback-source"
                   (lambda (bv start count)
                     (vector-set! pb 2 0)        ; drained: nothing pushed back is pending
-                    (stream-read-into! inner bv start count))
+                    (let ((n (stream-read-into! inner bv start count)))
+                      (set! again? (fx=? n 0))
+                      (fxmax n 0)))
                   #f #f
                   ;; close reaches the wrapped stream, as FilterInputStream's does
-                  (lambda () (record-method-dispatch inner "close" jolt-nil))))))
+                  (lambda () (record-method-dispatch inner "close" jolt-nil)))
+                  'again (lambda () again?)))))
       (stream-classed! (make-jstream "in-stream" (vector port #f 0 #f pb) (stream-lock-over inner))
                        "java.io.PushbackInputStream"))))
 (reg-ctor! '("PushbackInputStream" "java.io.PushbackInputStream") make-pushback-in-stream)
@@ -4255,8 +4326,7 @@
 
 ;; What is left of a byte stream.
 (define (in-stream-drain self)
-  (let ((bv (stream-call self #f (get-bytevector-all (in-stream-live-port (in-stream-reading-on self))))))
-    (if (eof-object? bv) (make-bytevector 0) bv)))
+  (stream-call self #f (port-all-bytes (in-stream-live-port (in-stream-reading-on self)))))
 ;; slurp a char-reader (drain chars) or a byte in-stream (drain bytes -> decode).
 ;; slurp is a with-open over a reader on the JVM, so a stream or reader handed
 ;; to it is closed once read, or when reading it throws.
@@ -4272,11 +4342,14 @@
             ((piped-reader? src) (drain-reader src))
             ;; IOFactory's char[]: a CharArrayReader over it
             ((and (jolt-array? src) (eq? (jolt-array-kind src) 'char)) (char-array->string src))
-            ((in-stream? src) (decode-bytevector (in-stream-drain src) (slurp-encoding opts)))
+            ((in-stream? src)
+             (let ((bv (in-stream-drain src)))
+               (when (in-stream-again? src) (refuse-empty-read))
+               (decode-bytevector bv (slurp-encoding opts))))
             ;; a reify/proxy InputStream: its bytes through its own read, as the
             ;; JVM's InputStreamReader reads it; a reify/proxy Reader: through
             ;; the same adapter io/reader hands back for one
-            ((user-in-stream? src) (decode-bytevector (user-in-stream-bytes src) (slurp-encoding opts)))
+            ((user-in-stream? src) (decode-bytevector (port-all-bytes (in-stream-text-port src)) (slurp-encoding opts)))
             ((user-reader? src) (drain-reader (make-reader-adapter src)))
             ;; a type extended with IOFactory: slurp is a drain of io/reader on
             ;; the JVM, so it reads through the extension's reader (closed by
@@ -4399,10 +4472,10 @@
 (define (jio-input-stream x . opts)
   (io-opts-check! opts)
   (cond ((or (in-stream? x) (user-in-stream? x))
-         (if (jolt-truthy? (instance-check buffered-in-sym x)) x (host-new "java.io.BufferedInputStream" x)))
+         (if (jolt-truthy? (instance-check buffered-in-sym x)) x (make-buffered-in-stream x)))
         ((jfile? x) (jio-open-in-file-buffered (jfile-fs x) (jfile-path x)))
-        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (jio-buffered-in (make-in-stream-markable (open-bytevector-input-port (na-bytearray->bv x)))))
-        ((bytevector? x) (jio-buffered-in (make-in-stream-markable (open-bytevector-input-port x))))
+        ((or (bytevector? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
+         (jio-buffered-in (make-in-stream-markable (open-bytevector-input-port (src-bytevector x)))))
         ((uri-jhost? x) (apply jio-input-stream (uri->url x) opts))
         ((and (jhost? x) (string=? (jhost-tag x) "url"))
          (if (jar-path? (url-spec x))
@@ -4482,16 +4555,16 @@
             ((and (reader-jhost? x)
                   (not (and (string=? (jhost-tag x) "string-reader") (string-reader-buffered? x))))
              (make-reader-adapter x))
-            ((in-stream? x) (make-char-reader (charset-input-port (in-stream-source-port x) enc "reader") x))
+            ((in-stream? x) (make-char-reader (charset-input-port (in-stream-text-port x) enc "reader") x))
             ;; a byte[] is a ByteArrayInputStream decoded as UTF-8 on the JVM.
             ;; It used to fall through to the seq arm in io.ss and read as the
             ;; TEXT of its element values, so (line-seq (io/reader (.getBytes
             ;; "a\nb"))) answered ("971098").
             ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte))
-             (make-char-reader (charset-input-port (open-bytevector-input-port (na-bytearray->bv x)) enc "reader")))
+             (make-char-reader (charset-input-port (open-bytevector-input-port (src-bytevector x)) enc "reader")))
             ;; a java.io.InputStream the caller wrote: decoded through its own
             ;; read, the way the in-stream arm above decodes jolt's
-            ((user-in-stream? x) (make-char-reader (charset-input-port (in-stream-source-port x) enc "reader") x))
+            ((user-in-stream? x) (make-char-reader (charset-input-port (in-stream-text-port x) enc "reader") x))
             ;; a java.io.Reader the caller wrote: io/reader wraps a non-buffered
             ;; Reader in a BufferedReader on the JVM, and that is what the adapter
             ;; is. Without this arm io/reader refused every reify/proxy Reader.
@@ -4604,7 +4677,7 @@
 ;; round-trip); otherwise the content is read as text. UTF-8 bridges byte<->char.
 (define (input-bytes input)   ; bytevector for a byte source, else #f
   (cond ((in-stream? input) (in-stream-drain input))
-        ((user-in-stream? input) (user-in-stream-bytes input))
+        ((user-in-stream? input) (port-all-bytes (in-stream-source-port input)))
         ((bytevector? input) input)
         ((and (jolt-array? input) (eq? (jolt-array-kind input) 'byte)) (na-bytearray->bv input))
         ;; a File source is a BYTE source for every byte destination, not just for

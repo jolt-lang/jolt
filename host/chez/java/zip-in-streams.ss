@@ -304,23 +304,16 @@
 (define (zin-read-up-to port count)
   (let loop ((chunks '()) (total 0))
     (if (>= total count)
-        (zin-join chunks total)
+        (join-bytevectors chunks total)
         (let* ((bv (make-bytevector (min 16384 (- count total))))
                (n (get-bytevector-some! port bv 0 (bytevector-length bv))))
           (if (eof-object? n)
-              (zin-join chunks total)
+              (join-bytevectors chunks total)
               (loop (cons (if (fx= n (bytevector-length bv))
                               bv
                               (let ((c (make-bytevector n))) (bytevector-copy! bv 0 c 0 n) c))
                           chunks)
                     (+ total n)))))))
-(define (zin-join chunks total)
-  (let ((out (make-bytevector total)))
-    (let loop ((cs (reverse chunks)) (off 0))
-      (if (null? cs)
-          out
-          (begin (bytevector-copy! (car cs) 0 out off (bytevector-length (car cs)))
-                 (loop (cdr cs) (+ off (bytevector-length (car cs)))))))))
 
 ;; readNBytes(len) | readNBytes(byte[], off, len) (InputStream.java).
 (define (zin-read-n self z . args)
