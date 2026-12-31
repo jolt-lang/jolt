@@ -1364,8 +1364,8 @@
   (when (some (fn [sig] (some #{\-} (name (strip-with-meta-form (first sig))))) sigs)
     (throw (IllegalArgumentException. "Interface methods must not contain '-'")))
   `(make-interface-class ~(name (strip-with-meta-form name-sym))
-                         ~(reduce (fn [row sig] (str row (name (strip-with-meta-form (first sig))) "/" (count (second sig)) " "))
-                                  " " sigs)))
+                         ~(apply str " " (mapcat (fn [sig] [(name (strip-with-meta-form (first sig))) "/" (count (second sig)) " "])
+                                                 sigs))))
 
 ;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
 ;; String methods: the macro runs on every host.
