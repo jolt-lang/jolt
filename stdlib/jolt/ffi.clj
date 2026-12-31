@@ -708,54 +708,63 @@
     (catch Throwable e
       (when-not @failure (vreset! failure e)))))
 
+(def ^:private empty-group {:open? true :blocks [] :callables [] :views []})
+(def ^:private closed-group (assoc empty-group :open? false))
+
+(defn- take-group!
+  "Close the arena of this state and answer what it held."
+  [state exclusive?]
+  ;; A confined arena has one legal owner, so its exchange is a
+  ;; compare-and-set! rather than the CAS LOOP reset-vals! runs — one
+  ;; mutex acquisition and no [old new] pair allocated. Not a bare
+  ;; reset!: one owner thread is not one mutator, because fibers share
+  ;; their carrier's thread-id and a sibling fiber can allocate into the
+  ;; arena between the read and the publish, which a reset! would drop on
+  ;; the floor unfreed. The state stays an atom either way: arena-open?
+  ;; is public and may be observed from another thread.
+  (if exclusive?
+    (let [before @state]
+      (if (compare-and-set! state before closed-group)
+        before
+        (first (reset-vals! state closed-group))))
+    (first (reset-vals! state closed-group))))
+
 (defn- release-group!
   ([state] (release-group! state false))
   ([state exclusive?]
-   (let [closed {:open? false :blocks [] :callables [] :views []}
-         ;; A confined arena has one legal owner, so its exchange is a
-         ;; compare-and-set! rather than the CAS LOOP reset-vals! runs — one
-         ;; mutex acquisition and no [old new] pair allocated. Not a bare
-         ;; reset!: one owner thread is not one mutator, because fibers share
-         ;; their carrier's thread-id and a sibling fiber can allocate into the
-         ;; arena between the read and the publish, which a reset! would drop on
-         ;; the floor unfreed. The state stays an atom either way: arena-open?
-         ;; is public and may be observed from another thread.
-         group (if exclusive?
-                 (let [before @state]
-                   (if (compare-and-set! state before closed)
-                     before
-                     (first (reset-vals! state closed))))
-                 (first (reset-vals! state closed)))]
-     (when (:open? group)
-       ;; The overwhelmingly common empty arena needs only the atomic close
-       ;; above. For a populated group, one local volatile records the first
-       ;; failure; pass cleanup arguments directly instead of allocating one
-       ;; closure per release.
-       (let [views (:views group)
-             callables (:callables group)
-             blocks (:blocks group)]
-         (cond
-           ;; One ordinary allocation is the other dominant lexical-arena shape.
-           ;; There is no later cleanup to preserve after a failure, so finally
-           ;; can forget its size directly without failure aggregation or seq
-           ;; traversal. The allocator's raw/usable distinction is retained.
-           (and (empty? views) (empty? callables) (= 1 (count blocks)))
-           (let [[usable raw] (first blocks)]
-             (try (jolt.ffi/__free raw)
-                  (finally (forget-size! usable))))
-
-           (or (seq views) (seq callables) (seq blocks))
-           (let [failure (volatile! nil)]
-             (doseq [view views]
-               (when (second view)
-                 (attempt-release! failure (second view) (first view))))
-             (doseq [addr callables]
-               (attempt-release! failure jolt.ffi/free-callable addr))
-             (doseq [block (reverse blocks)]
-               (attempt-release! failure jolt.ffi/__free (second block)))
-             (forget-sizes! (concat (map first blocks) (map first views)))
-             (when @failure (throw @failure))))))
-     nil)))
+   ;; The overwhelmingly common empty arena needs only an atomic close.
+   (when-not (and (identical? @state empty-group) (compare-and-set! state empty-group closed-group))
+     ;; Masked from the exchange to the last release (jolt.fibers/masked). In
+     ;; between only this has the group, and a cleanup function can wait: a kill
+     ;; of the fiber there would leave the rest of it to nobody.
+     (jolt.host/fiber-masked
+      (fn []
+        (let [group (take-group! state exclusive?)]
+          (when (:open? group)
+            (let [views (:views group)
+                  callables (:callables group)
+                  blocks (:blocks group)]
+              (if (and (empty? views) (empty? callables) (= 1 (count blocks)))
+                ;; One ordinary allocation is the other dominant lexical-arena shape.
+                ;; There is no later cleanup to preserve after a failure, so finally
+                ;; can forget its size directly without failure aggregation or seq
+                ;; traversal. The allocator's raw/usable distinction is retained.
+                (let [[usable raw] (first blocks)]
+                  (try (jolt.ffi/__free raw)
+                       (finally (forget-size! usable))))
+                ;; one local volatile records the first failure; pass cleanup
+                ;; arguments directly instead of allocating one closure per release
+                (let [failure (volatile! nil)]
+                  (doseq [view views]
+                    (when (second view)
+                      (attempt-release! failure (second view) (first view))))
+                  (doseq [addr callables]
+                    (attempt-release! failure jolt.ffi/free-callable addr))
+                  (doseq [block (reverse blocks)]
+                    (attempt-release! failure jolt.ffi/__free (second block)))
+                  (forget-sizes! (concat (map first blocks) (map first views)))
+                  (when @failure (throw @failure))))))
+          nil))))))
 
 ;; Draining is what makes an automatic arena's release observable: the collector
 ;; hands back the state atoms it has reclaimed, and each one still names the
@@ -768,15 +777,24 @@
 (defn drain-auto-arenas!
   "Release every automatic arena the collector has reclaimed since the last
   drain. Returns the number released. jolt calls this when arenas are created or
-  allocated into; call it directly to force a release at a chosen point."
+  allocated into; call it directly to force a release at a chosen point.
+
+  When a cleanup function raises, the rest are released all the same and the
+  first failure is raised after them."
   []
-  (let [reclaimed (jolt.ffi/__auto-reclaimed)]
-    (doseq [state reclaimed] (release-group! state))
-    (count reclaimed)))
+  (if (jolt.ffi/__auto-live?)
+    ;; masked as release-group! is: the collector hands an arena back once
+    (jolt.host/fiber-masked
+     (fn []
+       (let [reclaimed (jolt.ffi/__auto-reclaimed) failure (volatile! nil)]
+         (doseq [state reclaimed] (attempt-release! failure release-group! state))
+         (when @failure (throw @failure))
+         (count reclaimed))))
+    0))
 
 (defn- new-arena [kind thread]
   (drain-auto-arenas!)
-  (let [state (atom {:open? true :blocks [] :callables [] :views []})
+  (let [state (atom empty-group)
         arena {:jolt.ffi/arena true
                :jolt.ffi/kind kind
                :jolt.ffi/thread thread
@@ -917,13 +935,19 @@
 ;; align-1 bytes longer and rounded up inside itself, so the pointer the caller
 ;; holds is not the pointer that gets freed. That is the whole reason a block is
 ;; recorded as a [usable raw] pair.
+;;
+;; Whatever an arena is to own is made and added to it in one masked step
+;; (jolt.fibers/masked), here and in string->ptr and callback: a fiber killed
+;; between the two would leave it to nobody.
 (defn- arena-alloc [a byte-count alignment]
-  (let [over? (> alignment 16)
-        raw (jolt.ffi/__calloc (if over? (+ byte-count alignment -1) byte-count))
-        remainder (if over? (rem raw alignment) 0)
-        usable (if (zero? remainder) raw (+ raw (- alignment remainder)))]
-    (arena-add! a :blocks [usable raw] (fn [] (jolt.ffi/__free raw)))
-    (remember-size! usable byte-count)))
+  (jolt.host/fiber-masked
+   (fn []
+     (let [over? (> alignment 16)
+           raw (jolt.ffi/__calloc (if over? (+ byte-count alignment -1) byte-count))
+           remainder (if over? (rem raw alignment) 0)
+           usable (if (zero? remainder) raw (+ raw (- alignment remainder)))]
+       (arena-add! a :blocks [usable raw] (fn [] (jolt.ffi/__free raw)))
+       (remember-size! usable byte-count)))))
 
 (defn alloc
   "Allocate ZEROED native memory and answer its pointer. `n` is a byte count, a
@@ -966,12 +990,14 @@
   value goes through the `str` coercion, because this copies a VALUE."
   ([s] (jolt.ffi/__string->ptr s))
   ([arena s]
-   (let [arena (arena-usable! arena "string->ptr")
-         p (jolt.ffi/__string->ptr s)]
-     (if (jolt.ffi/null? p)
-       p                                        ; nil: nothing was allocated
-       (do (arena-add! arena :blocks [p p] (fn [] (jolt.ffi/__free p)))
-           (remember-size! p (+ 1 (jolt.ffi/__utf8-length s))))))))
+   (let [arena (arena-usable! arena "string->ptr")]
+     (jolt.host/fiber-masked
+      (fn []
+        (let [p (jolt.ffi/__string->ptr s)]
+          (if (jolt.ffi/null? p)
+            p                                   ; nil: nothing was allocated
+            (do (arena-add! arena :blocks [p p] (fn [] (jolt.ffi/__free p)))
+                (remember-size! p (+ 1 (jolt.ffi/__utf8-length s)))))))))))
 
 (defn free
   "Release a caller-owned block from `alloc` and answer nil, and forget the size
@@ -2123,13 +2149,14 @@
    (boolean (jolt.ffi/__gc-stall-reporter! f seconds))))
 
 (defn __arena-callback
-  "Internal. Record an already-built callable entry point as arena-owned, so the
-  arena releases it. `callback` expands to this around __ccallable."
-  [arena addr]
-  (let [arena (try (arena-usable! arena "callback")
-                   ;; no arena took the pointer, so nothing else would release it
-                   (catch Throwable t (jolt.ffi/free-callable addr) (throw t)))]
-    (arena-add! arena :callables addr (fn [] (jolt.ffi/free-callable addr)))))
+  "Internal. The callable entry point make answers, owned by the arena, which
+  releases it. `callback` expands to this around __ccallable."
+  [arena make]
+  (let [arena (arena-usable! arena "callback")]
+    (jolt.host/fiber-masked
+     (fn []
+       (let [addr (make)]
+         (arena-add! arena :callables addr (fn [] (jolt.ffi/free-callable addr))))))))
 
 ;; A macro for the same reason cfn is.
 (defmacro callback
@@ -2147,7 +2174,8 @@
   CAUTION: C can call the pointer until its arena releases it and not one
   instruction longer. Unregister the callback with the C library first."
   [arena f argtypes rettype & [opt]]
-  (list 'jolt.ffi/__arena-callback arena (callable-form f argtypes rettype opt)))
+  (list 'jolt.ffi/__arena-callback arena
+        (list 'clojure.core/fn [] (callable-form f argtypes rettype opt))))
 
 ;; Expands to a register-export of a __ccallable, so the callable is built with
 ;; compile-time-typed argtypes and registered by name.
