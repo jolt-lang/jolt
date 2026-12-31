@@ -814,7 +814,7 @@
           ;; args. Not where a stamped return type links the call to a procedure
           ;; (dl-link), whose type is that procedure's.
           sm (when-not (or maybe-dbl dl-link) (callee-summary tenv env fnode))
-          rt (if sm (summary/call-result sm (mapv ty ares) env (get node :pos) fnode rt0) rt0)
+          rt (if sm (summary/call-result sm (mapv ty ares) env node rt0) rt0)
           base* (if maybe-dbl (assoc-ir base :args (dbl-operand-nodes base ares args)) base)
           base* (if dl-link (ann-ir base* :dl-link dl-link) base*)
           ;; a devirt site whose contagion clone returns :double types its
@@ -985,6 +985,8 @@
         ;; under a summary an arm is conditional (summary/collect-requirements!)
         ;; unless the test settled it live
         cenv (if (get env :summary?) (assoc env :summary-conditional? true) env)
+        ;; ...and may not run at all, which is why the test is asked (check asked-about?)
+        cenv (if (get env :checking?) (update cenv :tests conj [test tenv]) cenv)
         ;; an arm narrowing proves dead (if-narrow's nil) is typed as one a
         ;; settled test leaves: its diagnostics dropped, its type not joined
         then-dead? (or falsey? (nil? (nth nr 0)))
@@ -1034,7 +1036,8 @@
 ;; each direct call of the local instantiates it. A letfn's fns see each other
 ;; before they are typed, so they stay :any.
 (defn- infer-let [node tenv env]
-  (let [rec? (letrec? node)
+  (let [env (if (get env :checking?) (update env :tests conj node) env)
+        rec? (letrec? node)
         res (thread-bindings node tenv identity
                              (fn [te nm _ t] (assoc te nm (if (nil? t) :any t)))
                              (fn [te init]
