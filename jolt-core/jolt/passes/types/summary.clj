@@ -5,7 +5,7 @@
   provably places on them. The inference walk calls in here; nothing here
   recurses into it except through the infer fn it is handed."
   (:require [jolt.op-registry :as op-registry]
-            [jolt.passes.types.check :refer [type-name not-number?]]
+            [jolt.passes.types.check :refer [type-name not-number? proven-level]]
             [jolt.passes.types.constraint :as c]
             [jolt.passes.types.lattice :refer [join erase-decl]]))
 
@@ -29,13 +29,14 @@
                   :type {:arrow (:params summary) :ret (:ret summary)
                          :requires (:requires summary)}}))
 
-(defn- report-rejection! [env pos argpos t fnode]
+(defn- report-rejection! [env call argpos t]
   (when (get env :checking?)
-    (let [var? (= :var (get fnode :op))
+    (let [fnode (get call :fn)
+          var? (= :var (get fnode :op))
           fname (str (get fnode :ns) "/" (get fnode :name))]
       (swap! (get env :diags) conj
              {:op (if var? :user-call :local-call) :argpos argpos :type (type-name t)
-              :level (if (get env :caught?) :warn :error) :pos pos
+              :level (proven-level env (nth (get call :args) argpos) t) :pos (get call :pos)
               :msg (if var?
                      (str "argument " (inc argpos) " to `" fname "` is "
                           (type-name t) ", which its body provably rejects")
@@ -49,11 +50,11 @@
     (if (= joined summary) fallback summary)))
 
 (defn call-result
-  "The type of a direct call to a fn with SUMMARY given its ARG-TYPES, no less
+  "The type of the direct CALL of a fn with SUMMARY given its ARG-TYPES, no less
   precise than FALLBACK (what the call types as without the summary). An
   argument the body provably rejects is reported, and the call keeps FALLBACK:
   the diagnostic is the finding, not a type for code past it."
-  [summary arg-types env pos fnode fallback]
+  [summary arg-types env call fallback]
   ;; a caller's ^String is its own contract, and no proof for the callee
   (let [arg-types (mapv erase-decl arg-types)
         state (get env :cstate)
@@ -71,7 +72,7 @@
                                    [argpos actual])))
                              (:requires instantiated)))]
         (if rejected
-          (do (report-rejection! env pos (nth rejected 0) (nth rejected 1) fnode) fallback)
+          (do (report-rejection! env call (nth rejected 0) (nth rejected 1)) fallback)
           (precise-result (c/ground state (:ret instantiated)) fallback))))))
 
 ;; One fixed arity, no rest param and no hint of any kind: a hint is a contract
