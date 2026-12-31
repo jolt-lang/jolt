@@ -4201,7 +4201,7 @@
       (->num (dynamic-wind
                jolt-finally-in
                (lambda ()
-                 (copy-port-chunks! port
+                 (copy-port-chunks! src port
                    (lambda (bv)
                      (record-method-dispatch out "write"
                        (list->cseq (list (na-byte-array bv) (->num 0) (->num (bytevector-length bv))))))))
