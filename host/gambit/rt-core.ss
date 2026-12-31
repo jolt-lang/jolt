@@ -748,8 +748,9 @@
 (define var-linked-tbl (make-eq-hashtable))
 (define var-linked-mu (make-mutex))      ; ns.ss's remove-ns sweep takes it
 (define (var-linked-row c)
-  (or (hashtable-ref var-linked-tbl c #f)
-      (and jolt-mt? (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f)))))
+  (if jolt-mt?
+      (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f))
+      (hashtable-ref var-linked-tbl c #f)))
 ;; the root-write hook host-contract.ss installs (chez rt.ss var-root-write-hook)
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))

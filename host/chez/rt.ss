@@ -2935,12 +2935,13 @@
 ;; into a strong hashtable lose each other — see var-table above).
 (define var-linked-tbl (make-eq-hashtable))
 (define var-linked-mu (make-mutex))
-;; C's row, or #f. The table is keyed by address, so a reader can walk past a cell that
-;; an insert on another thread is moving to a larger one: a miss is settled under the
-;; lock. A row missed here would move the root and leave the binding behind.
+;; C's row, or #f. The table is keyed by address, so an insert on another thread can move
+;; the cells under a reader, and a remove-ns there makes it fault. A row missed here would
+;; move the root and leave the binding behind.
 (define (var-linked-row c)
-  (or (hashtable-ref var-linked-tbl c #f)
-      (and jolt-mt? (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f)))))
+  (if jolt-mt?
+      (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f))
+      (hashtable-ref var-linked-tbl c #f)))
 ;; Called with the cell on every root write once something installs it: the
 ;; inline stash (host-contract.ss) drops a body stashed by a direct-linked REPL
 ;; form when its var is written again, since a caller compiled after that must

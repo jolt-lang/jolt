@@ -1206,7 +1206,7 @@
     (cond ((vtable? x) (with-meta-cast-throw x))   ; a java.time value is no IObj
           ((htable? x)
            (let ((c (meta-copy x)))
-             (if (jolt-nil? m) (meta-table-del! c) (meta-table-set! c m))
+             (unless (jolt-nil? m) (meta-table-set! c m))
              c))
           (else (%ht-with-meta x m)))))
 ;; the clojure.core var was def-var!'d in natives-meta.ss to the prior closure; user

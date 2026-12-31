@@ -27,12 +27,20 @@
 ;; file that loads on first use (lazy-load) under lazy-shims-mu.
 ;;
 ;; A table whose writes share no lock is reported, and so is a read outside that lock of
-;; a table keyed by identity: a resize relinks the cells the reader is walking. (A read
-;; of a table with a hash function of its own answers stale or missing, never wrong,
-;; so those are often made without the lock on purpose.)
+;; a table keyed by identity: a resize relinks the cells the reader is walking, so it
+;; misses a key that is there. A miss that is looked up again under the lock is safe,
+;; unless something is deleted from the table: that clears the link of the deleted cell,
+;; and a reader standing on the cell faults. (A read of a table with a hash function of
+;; its own answers stale or missing, never wrong, so those are often made without the
+;; lock on purpose.)
 ;;
-;; What it cannot see: a table kept in a record, a box, a vector or a list, or chosen by
-;; an expression.
+;; The arm of an if that runs while jolt-mt? is false has the process to itself, as boot has.
+;;
+;; A top-level vector of tables is one table by the vector's name, and a vector of
+;; mutexes one lock: that both are taken at the same index is not checked.
+;;
+;; What it cannot see: a table kept in a record, a box, a list or another vector, or
+;; chosen by an expression.
 ;;
 ;; A line of the allowlist excuses one definition's use of one table, with the reason:
 ;;   <table> <definition> <reason>
@@ -53,12 +61,14 @@
 (define compiler-root (or fixture "jolt-core/jolt"))    ; what emits calls of the runtime
 
 (define writers
-  '(hashtable-set! hashtable-update! hashtable-delete! hashtable-clear! hashtable-cell
-    eq-hashtable-set! eq-hashtable-update! eq-hashtable-delete! eq-hashtable-cell
-    symbol-hashtable-set! symbol-hashtable-update! symbol-hashtable-delete! symbol-hashtable-cell))
-(define readers
+  '(hashtable-set! hashtable-update! hashtable-cell
+    eq-hashtable-set! eq-hashtable-update! eq-hashtable-cell
+    symbol-hashtable-set! symbol-hashtable-update! symbol-hashtable-cell))
+(define deleters
+  '(hashtable-delete! hashtable-clear! eq-hashtable-delete! symbol-hashtable-delete!))
+(define readers                                 ; hashtable-size reads a field, no cells
   '(hashtable-ref hashtable-contains? hashtable-ref-cell hashtable-keys hashtable-values
-    hashtable-entries hashtable-cells hashtable-copy hashtable-size
+    hashtable-entries hashtable-cells hashtable-copy
     eq-hashtable-ref eq-hashtable-contains? eq-hashtable-try-atomic-cell))
 (define identity-makers
   '(make-eq-hashtable make-eqv-hashtable make-weak-eq-hashtable make-weak-eqv-hashtable
@@ -94,6 +104,8 @@
 
 (define (maker? x)
   (and (pair? x) (memq (car x) makers) #t))
+(define (shard? x)                              ; (vector-ref NAME i)
+  (and (pair? x) (eq? (car x) 'vector-ref) (list? x) (= 3 (length x)) (symbol? (cadr x))))
 
 (define (gather-symbols x)
   (cond ((symbol? x) (list x))
@@ -101,9 +113,16 @@
         (else '())))
 
 ;; --- definitions -----------------------------------------------------------
-;; name -> its file, for procedures and for tables; a table also keeps its maker
+;; name -> its file, for procedures, vectors and tables; a table also keeps its maker
 (define procs (make-eq-hashtable))
+(define vectors (make-eq-hashtable))
 (define tables (make-eq-hashtable))
+(define (note-shards! x path)                   ; (vector-set! VECTOR i (MAKER …)) in X
+  (when (and (pair? x) (list? x))
+    (if (and (eq? (car x) 'vector-set!) (= 4 (length x)) (maker? (cadddr x))
+             (symbol? (cadr x)) (hashtable-ref vectors (cadr x) #f))
+        (hashtable-set! tables (cadr x) (cons path (car (cadddr x))))
+        (for-each (lambda (y) (note-shards! y path)) x))))
 (define (procedure-form? x)
   (and (pair? x)
        (or (memq (car x) '(lambda case-lambda))
@@ -127,6 +146,8 @@
          (cond ((pair? (cadr f)) (hashtable-set! procs (car (cadr f)) path))
                ((and (pair? (cddr f)) (maker? (caddr f)))
                 (hashtable-set! tables (cadr f) (cons path (car (caddr f)))))
+               ((and (pair? (cddr f)) (pair? (caddr f)) (eq? 'make-vector (car (caddr f))))
+                (hashtable-set! vectors (cadr f) path))
                ((and (pair? (cddr f)) (procedure-form? (caddr f))) (hashtable-set! procs (cadr f) path))))
         ((define-syntax)
          ;; (syntax-rules () ((_ body …) (LOCK-FORM lock body …)))
@@ -135,7 +156,8 @@
              (let ((template (cadr (caddr r))))
                (when (and (pair? template) (memq (car template) lock-forms) (symbol? (cadr template))
                           (not (memq (cadr template) (gather-symbols (cdr (car (caddr r)))))))
-                 (hashtable-set! lock-macros (cadr f) (cadr template)))))))))))
+                 (hashtable-set! lock-macros (cadr f) (cadr template)))))))
+        (else (note-shards! f path))))))
 
 ;; --- the walk --------------------------------------------------------------
 ;; calls: (callee . (caller . locks)); touches: (table caller path locks op)
@@ -149,11 +171,14 @@
 ;; A lock is a top-level name, or (param . i) for the I-th parameter of the definition
 ;; being read; one held in a record or a local names no lock a table's writers share.
 (define (lock-named l env)
-  (and (symbol? l)
-       (let ((b (assq l env)))
-         (cond ((not b) l)
-               ((and (pair? (cdr b)) (eq? 'param (cadr b))) (cons 'param (cdddr b)))
-               (else #f)))))
+  (if (shard? l)
+      (lock-named (cadr l) env)
+      (and (symbol? l)
+           (let ((b (assq l env)))
+             (cond ((not b) l)
+                   ((and (pair? (cdr b)) (eq? 'param (cadr b))) (cons 'param (cdddr b)))
+                   ((and (pair? (cdr b)) (eq? 'lock (cadr b))) (cddr b))
+                   (else #f))))))
 (define (holding locks l env)
   (let ((l (lock-named l env)))
     (if (or (eq? locks 'boot) (not l) (member l locks)) locks (cons l locks))))
@@ -162,7 +187,8 @@
     (if (or (eq? locks 'boot) (not l)) locks (remove l locks))))
 
 ;; ENV: names bound locally, which hide a global. (name) is any value; (name table . t)
-;; stands for the table T; (name param p . i) is the I-th parameter of the definition P,
+;; stands for the table T, (name lock . m) for a lock of the vector M;
+;; (name param p . i) is the I-th parameter of the definition P,
 ;; and (name kept p . i) the same inside a closure P makes, which runs after P is done;
 ;; (name local formals body env) is a procedure of the body's own, read where it is
 ;; called, with the locks held there.
@@ -170,9 +196,11 @@
 (define (formals->names f)
   (cond ((null? f) '()) ((symbol? f) (list f)) ((pair? f) (append (formals->names (car f)) (formals->names (cdr f)))) (else '())))
 (define (kind-of x env)                         ; what a name stands for, as an env entry has it
-  (and (symbol? x)
-       (let ((b (assq x env)))
-         (if b (cdr b) (and (hashtable-ref tables x #f) (cons 'table x))))))
+  (if (shard? x)
+      (kind-of (cadr x) env)
+      (and (symbol? x)
+           (let ((b (assq x env)))
+             (if b (cdr b) (and (hashtable-ref tables x #f) (cons 'table x)))))))
 (define (table-kind? k) (and (pair? k) (memq (car k) '(table param kept)) #t))
 (define (keep-params env)
   (map (lambda (b) (if (and (pair? (cdr b)) (eq? 'param (cadr b))) (cons* (car b) 'kept (cddr b)) b)) env))
@@ -312,6 +340,9 @@
                            (loop (cdr bs) (cons (cons* name 'table full) inner))))
                         ((and (symbol? name) (table-kind? (kind-of init (if sequential? inner env))))
                          (loop (cdr bs) (cons (cons name (kind-of init (if sequential? inner env))) inner)))
+                        ((and (symbol? name) (shard? init) (hashtable-ref vectors (cadr init) #f)
+                              (not (assq (cadr init) (if sequential? inner env))))
+                         (loop (cdr bs) (cons (cons* name 'lock (cadr init)) inner)))
                         ((and (symbol? name) (pair? init) (eq? (car init) 'lambda) (list? init))
                          (let ((b (list name 'local (cadr init) (cddr init) (if sequential? inner env))))
                            (when (memq (car x) '(letrec letrec*)) (set-car! (cddddr b) (cons b inner)))
@@ -348,8 +379,9 @@
         (walk-body (cddr x) env (if (eq? (car x) 'when) (hold-all locks (tried-locks (cadr x)) env) locks) caller proc?))
        ((if)
         (walk (cadr x) env locks caller proc?)
-        (walk (caddr x) env (hold-all locks (tried-locks (cadr x)) env) caller proc?)
-        (walk-all (cdddr x) env locks caller proc?))
+        (walk (caddr x) env (if (equal? '(not jolt-mt?) (cadr x)) 'boot (hold-all locks (tried-locks (cadr x)) env))
+              caller proc?)
+        (walk-all (cdddr x) env (if (eq? 'jolt-mt? (cadr x)) 'boot locks) caller proc?))
        ((dynamic-wind)
         (let ((held (locks-taken-by (cadr x))))
           (walk-now (cadr x) 0 env locks caller proc?)
@@ -374,7 +406,7 @@
       ((and (symbol? head) (hashtable-ref lock-macros head #f))
        => (lambda (l) (walk-body (cdr x) env (holding locks l env) caller proc?)))
       (else
-       (let ((op (cond ((memq head writers) 'write) ((memq head readers) 'read) (else #f)))
+       (let ((op (cond ((memq head writers) 'write) ((memq head deleters) 'delete) ((memq head readers) 'read) (else #f)))
              (k (and (pair? (cdr x)) (kind-of (cadr x) env))))
          (when (and op (table-kind? k)) (touch! k caller locks op)))
        (let ((known? (and (symbol? head) (hashtable-ref procs head #f) #t)) (args (cdr x)))
@@ -496,6 +528,8 @@
   (let ((caller (cadr t)) (locks (cadddr t)))
     (cond ((eq? locks 'boot) 'boot) (caller (join locks (entry-of caller))) (else locks))))
 (define (op-of t) (car (cddddr t)))
+(define (at-boot? t) (eq? 'boot (held t)))
+(define (writes? t) (and (memq (op-of t) '(write delete)) (not (at-boot? t))))
 (define by-table (make-eq-hashtable))
 (for-each (lambda (t) (hashtable-update! by-table (car t) (lambda (l) (cons t l)) '())) touches)
 (define (common ts) (fold-left (lambda (acc t) (meet acc (held t))) 'any ts))
@@ -532,14 +566,15 @@
 (define (findings-of name allowed)
   (define (excused? t) (member (cons name (definition-of t)) allowed))
   (let* ((ts (filter (lambda (t) (not (excused? t))) (reverse (hashtable-ref by-table name '()))))
-         (ws (filter (lambda (t) (and (eq? 'write (op-of t)) (not (eq? 'boot (held t))))) ts))
+         (ws (filter writes? ts))
+         (deletes? (exists (lambda (t) (eq? 'delete (op-of t))) ws))
          (lock (common ws)))
     (cond ((null? ws) '())
           ((null? lock)
            (list (cons 'write (distinct (map (lambda (t) (format "~a holds ~a" (where t) (lock-text (held t)))) ws)))))
           ((memq (cdr (hashtable-ref tables name #f)) identity-makers)
-           (let ((rs (filter (lambda (t) (and (eq? 'read (op-of t)) (not (eq? 'boot (held t))) (null? (meet (held t) lock))
-                                              (not (looks-again? t ts lock)))) ts)))
+           (let ((rs (filter (lambda (t) (and (eq? 'read (op-of t)) (not (at-boot? t)) (null? (meet (held t) lock))
+                                              (or deletes? (not (looks-again? t ts lock))))) ts)))
              (if (null? rs) '()
                  (list (cons 'read (distinct (map (lambda (t) (format "~a holds ~a, the writes ~a" (where t) (lock-text (held t)) lock)) rs)))))))
           (else '()))))
@@ -547,7 +582,8 @@
 (when fixture
   (let* ((reported? (lambda (nm) (pair? (findings-of nm '()))))
          (bad? (lambda (nm) (char=? #\b (string-ref (symbol->string nm) 0))))
-         (wrong (filter (lambda (nm) (not (eq? (bad? nm) (reported? nm)))) names)))
+         (wrong (filter (lambda (nm) (not (eq? (bad? nm) (reported? nm)))) names))
+         (unseen (filter (lambda (nm) (not (hashtable-ref tables nm #f))) (vector->list (hashtable-keys vectors)))))
     (for-each (lambda (nm)
                 (printf (if (bad? nm)
                             "FAIL: table-lock-check.ss no longer reports ~a (~a)\n"
@@ -555,11 +591,13 @@
                         nm fixture))
               wrong)
     (when (null? names) (printf "FAIL: no tables read from ~a\n" fixture))
-    (exit (if (and (pair? names) (null? wrong)) 0 1))))
+    (unless (equal? unseen '(shard-mutexes))
+      (printf "FAIL: table-lock-check.ss does not see the tables in the vectors of ~a: ~a\n" fixture unseen))
+    (exit (if (and (pair? names) (null? wrong) (equal? unseen '(shard-mutexes))) 0 1))))
 (when (member "--all" args)
   (for-each
     (lambda (name)
-      (let ((ws (filter (lambda (t) (and (eq? 'write (op-of t)) (not (eq? 'boot (held t))))) (hashtable-ref by-table name '()))))
+      (let ((ws (filter writes? (hashtable-ref by-table name '()))))
         (printf "~a (~a): ~a\n" name (gs-base (car (hashtable-ref tables name #f)))
                 (cond ((null? ws) "no write seen outside boot") ((null? (common ws)) "no lock of its own") (else (common ws))))))
     names))
