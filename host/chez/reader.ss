@@ -1570,33 +1570,37 @@
         (else #f)))
 (define (rdr-record-literal-value cls form)
   (and (not (rdr-scan-mode)) (not (rdr-edn-mode))
-       (or (pmap? form) (pvec? form))
        (not (rdr-holds-ctor-call? form))
        (host-class-known? cls)
-       (list (rdr-construct cls (if (pmap? form)
-                                    (rdr-form->data form)
-                                    (map-flat rdr-form->data (vector->list (pvec-v form))))))))
-;; The instance of the class CLS that a literal's values make, as CtorReader does:
-;; a list of them goes through the constructor of that many arguments, any class's
-;; (#java.util.Date[0] is a Date), and a map through the static create, which only
-;; a record has.
-(define (rdr-construct cls vals)
+       (begin
+         (when (rdr-map-form? form) (rdr-record-check-keys form))
+         (list (rdr-construct cls (rdr-form->data form))))))
+;; The instance of the class CLS that the value V of a literal makes, as CtorReader does:
+;; a vector goes through the constructor of that many arguments, any class's
+;; (#java.util.Date[0] is a Date), and a map, a record too, through the static create,
+;; which only a record has.
+(define (rdr-construct cls v)
+  (define (refuse class msg) (jolt-throw (jolt-host-throwable class msg)))
   (cond
-    ((not (host-class-known? cls)) (jolt-throw (jolt-host-throwable "java.lang.ClassNotFoundException" cls)))
-    ((pmap? vals)
+    ((not (host-class-known? cls)) (refuse "java.lang.ClassNotFoundException" cls))
+    ((pvec? v)
+     (let* ((vals (vector->list (pvec-v v))) (n (length vals)) (ctor (host-ctor-for cls n)))
+       (if ctor
+           (rdr-call-program (lambda () (apply ctor vals)))
+           (refuse "java.lang.RuntimeException"
+                   (string-append "Unexpected number of constructor arguments to class "
+                                  (jch-jvm-spelling cls) ": got " (number->string n))))))
+    ((jolt-map? v)
      (let-values (((ns simple) (rdr-class-parts cls)))
        (let ((mapf (rdr-bound-fn ns (string-append "map->" simple))))
          (if mapf
-             (rdr-call-program (lambda () (mapf vals)))
-             (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                              "No matching method create found taking 1 args"))))))
-    (else
-     (let* ((n (length vals)) (ctor (host-ctor-for cls n)))
-       (if ctor
-           (rdr-call-program (lambda () (apply ctor vals)))
-           (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
-                         (string-append "Unexpected number of constructor arguments to class "
-                                        (jch-jvm-spelling cls) ": got " (number->string n)))))))))
+             (rdr-call-program (lambda () (mapf v)))
+             (refuse "java.lang.IllegalArgumentException"
+                     "No matching method create found taking 1 args")))))
+    (else (rdr-unreadable-record cls))))
+(define (rdr-unreadable-record cls)
+  (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
+                (string-append "Unreadable constructor form starting with \"#" (jch-jvm-spelling cls) "\""))))
 (define (rdr-class-parts cls)
   (let ((di (rdr-string-rindex-char cls #\.)))
     (values (substring cls 0 di) (substring cls (fx+ di 1) (string-length cls)))))
@@ -1622,12 +1626,12 @@
   ;; whose namespace holds the factory; a name it does not know (the type's ns
   ;; not loaded yet) is taken as written.
   (let* ((cls (or (jch-registered-name tok) tok))
-         (value (begin (when (and (pmap? form) (not (rdr-scan-mode))) (rdr-record-check-keys form))
-                       (rdr-record-literal-value cls form))))
+         (value (rdr-record-literal-value cls form)))
     (let-values (((ns simple) (rdr-class-parts cls)))
       (cond
         (value (car value))
-        ((pmap? form)
+        ((rdr-map-form? form)
+         (unless (rdr-scan-mode) (rdr-record-check-keys form))
          (rdr-mark-ctor-form
           (jolt-list (jolt-symbol ns (string-append "map->" simple))
                      (rdr-datafy form))))
@@ -1635,9 +1639,8 @@
          (rdr-mark-ctor-form
           (apply jolt-list (jolt-symbol ns (string-append "->" simple))
                  (map-flat rdr-datafy (vector->list (pvec-v form))))))
-        (else (jolt-throw (jolt-ex-info
-                           (string-append "Unreadable constructor form: #" tok)
-                           empty-pmap)))))))
+        ((or (rdr-scan-mode) (host-class-known? cls)) (rdr-unreadable-record cls))
+        (else (rdr-class-named cls))))))
 
 ;; #:ns{…} namespaced map literal: a bare keyword/symbol key gets `ns`, a `:_/x`
 ;; key is un-namespaced, an already-qualified key stays. #::{…} uses the current
@@ -1775,11 +1778,61 @@
 ;; after this file loads) and the value read per use, so a
 ;; (binding [*read-eval* false] (read-string ...)) holds.
 (define rdr-read-eval-cell #f)
-(define (rdr-read-eval?)
+(define (rdr-read-eval)
   (unless rdr-read-eval-cell
     (set! rdr-read-eval-cell (jolt-var "clojure.core" "*read-eval*")))
-  (let ((v (jolt-var-get rdr-read-eval-cell)))
-    (and v (not (jolt-nil? v)))))
+  (jolt-var-get rdr-read-eval-cell))
+(define (rdr-read-eval?) (jolt-truthy? (rdr-read-eval)))
+;; Asked by read and read-string before they take anything: :unknown refuses every read.
+;; A load and a REPL's reads bind the var to true over it, and clojure.edn never asks.
+(define rdr-kw-unknown (keyword #f "unknown"))
+(define (rdr-check-read-eval)
+  (when (eq? (rdr-read-eval) rdr-kw-unknown)
+    (rdr-error-here* "java.lang.RuntimeException" (keyword "read" "invalid-syntax")
+                     "Reading disallowed - *read-eval* bound to :unknown")))
+;; What #=FORM reads as, as LispReader's EvalReader has it, I the index of the =. A symbol
+;; is the class of that name. A list calls what its head names with the forms after it as
+;; they were read, which are not evaluated: a static method (pkg.Class/member …), a
+;; constructor (pkg.Class. …) or a var; (var ns/name) is the var itself.
+(define (rdr-eval-value s i form)
+  (define (symbol x) (unless (symbol-t? x)
+                       (jolt-cast-throw x "clojure.lang.Symbol"
+                                        (jolt-null-invoke "clojure.lang.Symbol.equals(Object)" "fs")))
+                     x)
+  (define (refuse class msg) (rdr-raise s i class (keyword "read" "invalid-syntax") msg))
+  (cond
+    ((symbol-t? form) (rdr-class-named (jolt-str-piece form)))
+    ((or (cseq? form) (empty-list-t? form))
+     (let* ((items (seq->list form))
+            (head (symbol (if (null? items) jolt-nil (car items))))
+            (ns (and (string? (symbol-t-ns head)) (symbol-t-ns head)))
+            (name (symbol-t-name head)) (end (fx- (string-length name) 1))
+            (args (map-flat rdr-form->data (cdr items))))
+       (cond
+         ((and (not ns) (string=? name "var"))
+          (let ((v (symbol (if (null? args) jolt-nil (car args)))))
+            (unless (string? (symbol-t-ns v))
+              (throw-jvm 'NullPointerException (jolt-null-invoke "String.hashCode()" "this.name")))
+            (jolt-var (symbol-t-ns v) (symbol-t-name v))))
+         ((char=? (string-ref name end) #\.)
+          (let ((cls (substring name 0 end)))
+            ;; a fn's own class, which *print-dup* writes, is one host-new alone knows
+            (unless (rdr-string-rindex-char cls #\$) (rdr-class-named cls))
+            (rdr-call-program (lambda () (apply host-new cls args)))))
+         ((and ns (not (chez-resolve-alias (chez-current-ns) ns)) (not (chez-ns-exists? ns)))
+          (rdr-class-named ns)
+          (rdr-call-program (lambda () (apply host-static-call ns name args))))
+         (else
+          (let ((v (jolt-resolve-1 head)))
+            (when (or (jolt-nil? v) (ns-cell-class-mapping? v))
+              (refuse "java.lang.RuntimeException" (string-append "Can't resolve " (jolt-str-piece head))))
+            (rdr-call-program (lambda () (apply jolt-invoke v args))))))))
+    (else (refuse "java.lang.IllegalArgumentException" "Unsupported #= form"))))
+;; The class of the name NM, as Class.forName has it: a full name, of a class there is.
+(define (rdr-class-named nm)
+  (if (and (rdr-string-rindex-char nm #\.) (or (host-class-known? nm) (jch-registered-name nm)))
+      (jolt-class-for nm)
+      (jolt-throw (jolt-host-throwable "java.lang.ClassNotFoundException" nm))))
 
 ;; *suppress-read*: LispReader's CtorReader answers a TaggedLiteral for every
 ;; #sym form while it is set, a record literal included, so a tool that reads
@@ -2062,11 +2115,7 @@
                           (rdr-error-at s (+ i 1) j 'token (string-append "Invalid token: ##"
                                                               (jolt-str-piece o)))))
                    j))))
-      ((char=? c #\=)                    ; #=form read-eval: evaluate at READ time
-       ;; The clojure reader's EvalReader, gated by *read-eval* (clj-uuid
-       ;; computes its bit masks with #=). EDN has no = dispatch. The var cell
-       ;; and the eval entry point live in later-loaded files; both resolve at
-       ;; call time, and by the time user source is read the runtime is up.
+      ((char=? c #\=)                    ; #=form, for its value (rdr-eval-value)
        ;; EDN has no = dispatch; the gate above rejects it there.
        (unless (rdr-read-eval?)
          (rdr-error-at s i (+ i 1) #f "EvalReader not allowed when *read-eval* is false."))
@@ -2075,10 +2124,8 @@
          (values (or (rdr-put-off)
                      (begin
                        (note-compile-input! #f)
-                       (rdr-stop-at! s j 'token)       ; the form is run here, and may throw
-                       (rdr-mark-eval-result
-                        (rdr-call-program
-                         (lambda () (jolt-compile-eval-form form (chez-current-ns)))))))
+                       (rdr-stop-at! s j 'token)       ; what it calls may throw
+                       (rdr-mark-eval-result (rdr-eval-value s i form))))
                  j)))
       ;; #?(...) / #?@(...) reader conditional. One with no branch for this
       ;; platform reads as nothing, so the read goes on to the next form, as #_
@@ -2297,6 +2344,8 @@
 (define (rdr-set-form? x)
   (and (pmap? x) (eq? (jolt-get x rdr-kw-jolt-type) rdr-kw-jolt-set)
        (not (jolt-nil? (jolt-get x rdr-kw-value)))))
+(define (rdr-map-form? x)
+  (and (pmap? x) (not (rdr-set-form? x)) (not (rdr-tagged-form? x))))
 
 (define (rdr-conv-each xs)         ; (values converted-list changed?)
   (let loop ((xs xs) (acc '()) (changed #f))
@@ -2764,7 +2813,7 @@
                  (ns (symbol-t-ns (car lst))) (factory (symbol-t-name (car lst)))
                  (map? (char=? (string-ref factory 0) #\m)))
             (rdr-construct (string-append ns "." (substring factory (if map? 5 2) (string-length factory)))
-                           (if map? (car args) args)))
+                           (if map? (car args) (apply jolt-vector args))))
           (let-values (((items changed) (rdr-conv-each (seq->list x))))
             (if changed (apply jolt-list items) x))))
      (else x)))
@@ -2863,11 +2912,13 @@
 (define rdr-kw-eof (keyword #f "eof"))
 (define jolt-read-string
   (case-lambda
-    ((s) (let ((form (jolt-read-form-raw
+    ((s) (rdr-check-read-eval)
+         (let ((form (jolt-read-form-raw
                        (if (string? s) s
                            (jolt-cast-throw s "java.lang.String" (jolt-null-invoke "String.length()" "s"))))))
            (if (jolt-nil? form) form (rdr-form->data form))))
     ((opts s)
+     (rdr-check-read-eval)
      (let ((form (if (jolt-nil? s) rdr-eof
                      (rdr-call-with-read-opts opts (lambda () (rdr-read-top-data s))))))
        (cond ((not (rdr-eof? form)) (rdr-form->data form))
@@ -3205,6 +3256,7 @@
 ;; rdr-under's; EOF-ERROR? makes the end of the input an error. RESULT is called with the
 ;; value, whether there was one, and the origin and index that rdr-taken answers the text for.
 (define (rdr-read-off locked start edn eof-error? result)
+  (unless edn (rdr-check-read-eval))
   (let* ((found (locked (lambda () (rdr-look-off start edn eof-error?))))
          (form (vector-ref found 0)) (o (vector-ref found 1)) (k (vector-ref found 2)))
     (cond
