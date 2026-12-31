@@ -328,7 +328,9 @@
         dn (:def-name env)
         env (dissoc env :def-name)]
     (cond
-      (and (map? pm) (string? (get pm :jolt/objx))) (assoc env :objx [{:class (get pm :jolt/objx)}] :deferred? true)
+      (and (map? pm) (string? (get pm :jolt/objx)))
+      (let [cls (get pm :jolt/objx)]
+        (assoc env :objx [{:class cls}] :deferred? true :fn-class cls :fn-method (get pm :jolt/method)))
       (same-objx-fn? items rest-items)
       (let [cx (or (:up-here env) :expression)]
         (assoc env :body-cx cx :fn-class (same-objx-class ctx env rest-items cx)))
@@ -370,7 +372,8 @@
         rest-items (if named (drop 2 items) (drop 1 items))
         env (fn-objx-env ctx form items env named fn-name rest-items)
         fn-class (:fn-class env)
-        env (dissoc env :fn-class)
+        fn-method (:fn-method env)
+        env (dissoc env :fn-class :fn-method)
         first* (strip-arglist-meta (first rest-items))
         node (cond
                (form-vec? first*)
@@ -416,7 +419,10 @@
                (assoc node
                       :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
                       :free-names free-names))
-        node (cond-> node fn-class (assoc :class fn-class) defn-var (assoc :defn-var defn-var))
+        node (cond-> node
+               fn-class (assoc :class fn-class)
+               fn-method (assoc :method fn-method)
+               defn-var (assoc :defn-var defn-var))
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
         ;; (backend_scheme.clj emit-fn)

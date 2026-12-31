@@ -131,7 +131,9 @@
 ;; maker has to fill the fifth argument to reach the sixth.
 ;; CLASS is the optional seventh: the JVM class the literal compiles into, as
 ;; the analyzer names it (ns$f$fn__N), which (class f) and the trace report for
-;; the closures the site makes (slot 6; fn-literal-class).
+;; the closures the site makes (slot 6; fn-literal-class). A type's method is no
+;; class of its own: its is (class . method), which only the trace reads
+;; (fn-literal-method).
 (define (image-register-fn-form! name form ns free-names . rest)
   (let* ((lv (if (null? rest) #f (car rest)))
          (mk (if (or (null? rest) (null? (cdr rest))) #f (cadr rest)))
@@ -202,6 +204,16 @@
                    (l (string->number (substring tok 0 k)))
                    (c (string->number (substring tok (fx+ k 1) (string-length tok)))))
               (loop (cons (cons l c) acc))))))))
+;; The line literal positions POS (fn-pos-lookup) place its source at, or #f: that of the
+;; first list the reader placed, for a macro's own lists, a deftype's around a method,
+;; have none.
+(define (fn-pos-first-line pos)
+  (and pos
+       (let ((t (cdr pos)))
+         (let loop ((i 0))
+           (cond ((fx=? i (vector-length t)) #f)
+                 ((fx>? (car (vector-ref t i)) 0) (car (vector-ref t i)))
+                 (else (loop (fx+ i 1))))))))
 ;; (file . #((line . column) ...)) or #f
 (define (fn-pos-lookup name)
   (let ((e (fn-reg-ref fn-pos-tbl fn-pos-tbl/w name)))
@@ -266,14 +278,22 @@
                 ((fx>? (hashtable-size t) 0) (hashtable-delete! t k))))))))
 (define (fn-flags-of name)
   (or (fn-reg-ref fn-flags-tbl fn-flags-tbl/w name) fn-flags-default))
-;; The class a registered literal's closures report, from the name its code
-;; object carries (the literal's unique letrec name), or #f.
-(define (fn-literal-class-of-name nm)
+;; What the literal of that name registered as its class.
+(define (fn-literal-class-row nm)
   (and nm
        (let ((reg (fn-form-ref nm)))
          (if reg
              (and (fx>? (vector-length reg) 6) (vector-ref reg 6))
              (fn-reg-ref fn-class-only-tbl fn-class-only-tbl/w nm)))))
+;; The class a registered literal's closures report, from the name its code
+;; object carries (the literal's unique letrec name), or #f.
+(define (fn-literal-class-of-name nm)
+  (let ((c (fn-literal-class-row nm)))
+    (and (string? c) c)))
+;; (class . method) for the literal of a type's method, else #f.
+(define (fn-literal-method nm)
+  (let ((c (fn-literal-class-row nm)))
+    (and (pair? c) c)))
 (define (fn-literal-class p)
   (and (procedure? p) (fn-literal-class-of-name (sa-procedure-code-name p))))
 (set! procedure-class-name-hook fn-literal-class)

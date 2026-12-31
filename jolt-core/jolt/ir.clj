@@ -330,6 +330,9 @@
 ;;                           replaced the param (a spliced body has no arity).
 ;;   :src-form :free-names   a :fn literal's source and captured names, the pair
 ;;                           the state image rebuilds a closure from (analyzer).
+;;   :class :method          a :fn literal's class as Compiler names it; with :method,
+;;                           the type it is a method of and the method's name, which
+;;                           a stack trace names its frame by (analyzer).
 ;;   :prim-captures          on a ^:once :fn, the captures the JVM holds as a
 ;;                           primitive long/double. It never nulls those, so a
 ;;                           rerun still reads them (jolt.passes.numeric an-fn ->

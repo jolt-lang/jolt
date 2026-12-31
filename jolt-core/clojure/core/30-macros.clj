@@ -939,28 +939,25 @@
 (defn- deftype-method-clause [tname fields spec]
   (field-method-clause fields (fn [inst] (this-typed inst tname)) deftype-field-bind spec))
 
-;; A type's inline method clause, its arglist marked so the analyzer knows it is
-;; a method of the class rather than a fn: the reference's NewInstanceMethod has
-;; no 20-param limit (jolt.analyzer.hints/arglist-type-method?).
-(defn- type-method-clause [clause]
-  (cons (vary-meta (first clause) assoc :jolt/type-method true
-                   ;; the class it is a method of, which names a reify inside it
-                   ;; (jolt.analyzer.objx)
-                   :jolt/objx (str (munge (str *ns*)) "." (name (:jolt/type-name (meta (first clause))))))
-        (rest clause)))
+;; A method's arglist, marked so the analyzer knows the fn is a method of class CLS
+;; rather than a fn: the reference's NewInstanceMethod has no 20-param limit
+;; (jolt.analyzer.hints/arglist-type-method?), a reify inside it is named by CLS
+;; (jolt.analyzer.objx), and a stack trace names its frame CLS and NM.
+(defn- method-arglist [argv cls nm]
+  (vary-meta argv assoc :jolt/type-method true :jolt/objx cls :jolt/method nm))
 
 ;; inline impls register for dispatch but are NOT extenders of the
 ;; protocol (the JVM compiles them into the class) — register-inline-method,
 ;; not extend-type. One registration per head, then one per method name filed under it,
 ;; each the merged fn BY-NAME has for that name, its clauses made by CLAUSE from the specs.
 (defn- inline-impl-registrations [tname clause heads by-name]
-  (let [clauses (reduce-kv (fn [m nm specs] (assoc m nm (mapv clause specs))) {} by-name)]
+  (let [cls (type-class-name tname)
+        method-clause (fn [nm spec] (let [c (clause spec)] (cons (method-arglist (first c) cls nm) (rest c))))
+        clauses (reduce-kv (fn [m nm specs] (assoc m nm (mapv (fn [spec] (method-clause nm spec)) specs))) {} by-name)]
     (mapcat (fn [[key names]]
               (cons `(register-inline-protocol! ~(name tname) ~key)
                     (map (fn [[nm written]]
-                           `(register-inline-method ~(name tname) ~key ~nm
-                                                    (fn ~@(map (fn [c] (type-method-clause (cons (vary-meta (first c) assoc :jolt/type-name (name tname)) (rest c))))
-                                                               (get clauses written)))))
+                           `(register-inline-method ~(name tname) ~key ~nm (fn ~@(get clauses written))))
                          names)))
             heads)))
 
@@ -1403,7 +1400,7 @@
         body (drop 2 spec)
         used (body-sym-names (concat dlets body))
         body (if (seq dlets) (list (list* 'clojure.core/let dlets body)) body)]
-    (cons (with-meta argv (assoc (meta params) :jolt/type-method true :jolt/objx cls))
+    (cons (method-arglist (with-meta argv (meta params)) cls (name (first spec)))
           (method-recur-body argv used body))))
 
 ;; make-reified-at is a fn (clojure.core). The site's SHAPE — its method names and
