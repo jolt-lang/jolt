@@ -1229,7 +1229,7 @@
 ;; file as a FileOutputStream (truncating it, FileNotFoundException when it
 ;; cannot), with no autoFlush: their second argument is the charset.
 (define (make-print-writer args)
-  (let* ((t0 (if (pair? args) (car args) jolt-nil))
+  (let* ((t0 (wrapped-stream (if (pair? args) (car args) jolt-nil) "writer"))
          (rest (if (pair? args) (cdr args) '()))
          (file? (or (string? t0) (jolt-file? t0)))
          (auto? (and (not file?) (pair? rest) (jolt-truthy? (car rest))))
@@ -2648,12 +2648,20 @@
 (register-contains-arm! jhost-hashmap?
   (lambda (c k) (if (hashtable-contains? (hm-tbl c) k) #t #f)))
 
+;; What a Reader or a Writer is made over, NAME in the JDK's constructor, which reads its
+;; class or its length and so refuses nil there and not at the first use.
+(define (wrapped-stream x name)
+  (if (jolt-nil? x)
+      (throw-jvm 'NullPointerException (jolt-null-invoke "Object.getClass()" name))
+      x))
+
 ;; ---- StringReader -----------------------------------------------------------
-;; state: a vector #(string pos marked).
+;; state: a vector #(string pos marked), marked at the start until mark is called.
 (register-class-ctor! "StringReader"
   ;; src is a String or a char[] ((StringReader. (char-array s)) — selmer's parser
   ;; reads templates this way); a char-array becomes the string of its chars.
   (lambda (src . _)
+    (when (jolt-nil? src) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "s")))
     (make-jstream "string-reader"
       (vector (cond ((string? src) src)
                     ((jolt-array? src) (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq src)))))
@@ -2662,9 +2670,14 @@
       (new-stream-lock))))
 ;; Slot 3 is set on the string-reader io/reader hands back over an in-memory
 ;; source (a jar entry, a baked resource): that one is a BufferedReader on the
-;; JVM, to class and instance? alike, where a constructed StringReader is not.
+;; JVM, to class and instance? alike, where a constructed StringReader is not. It has
+;; no mark until mark is called.
 (define (string-reader-buffered? x)
   (let ((st (jhost-state x))) (and (fx>? (vector-length st) 3) (vector-ref st 3))))
+(define (string-reader-buffered! x)
+  (let ((st (jhost-state x)))
+    (when (fx>? (vector-length st) 3) (vector-set! st 2 #f) (vector-set! st 3 #t))
+    x))
 (define (buffered-string-reader? x)
   (and (jhost? x) (string=? (jhost-tag x) "string-reader") (string-reader-buffered? x)))
 ;; Objects.checkFromIndexSize over an array of N elements, before anything is
@@ -2737,6 +2750,11 @@
          (reader-read-charbuffer self x)
          (apply read self x rest)))))
 
+;; How far a reader may be read past its mark, checked before anything else is.
+(define (read-ahead-limit n0)
+  (let ((n (jolt-box-int n0)))
+    (when (< n 0) (throw-jvm 'IllegalArgumentException "Read-ahead limit < 0"))
+    n))
 ;; close drops the string; every read reaches it through sr-s, which then
 ;; raises what a closed java.io.StringReader does.
 (define (sr-s self)
@@ -2744,6 +2762,13 @@
       (throw-jvm 'java.io.IOException "Stream closed")))
 (define (sr-pos self) (vector-ref (jhost-state self) 1))
 (define (sr-pos! self p) (vector-set! (jhost-state self) 1 p))
+;; The next line, or #f at the end.
+(define (string-reader-line self)
+  (let* ((s (sr-s self)) (p (sr-pos self)) (len (string-length s)))
+    (and (< p len)
+         (let ((stop (line-end-in s p len)))
+           (sr-pos! self (cond ((not stop) len) ((crlf-at? s stop) (+ stop 2)) (else (+ stop 1))))
+           (substring s p (or stop len))))))
 (register-host-methods! "string-reader"
   (list (cons "read" (with-charbuffer-read (lambda (self . rest)
                        (let ((s (sr-s self)) (p (sr-pos self)))
@@ -2768,8 +2793,17 @@
                                           (sa-string-copy-range! v off s p (+ p n))
                                           (let loop ((i 0)) (when (< i n) (ja-set! cbuf (+ off i) (string-ref s (+ p i))) (loop (+ i 1)))))
                                       (sr-pos! self (+ p n)) (->num n))))))))))))
-        (cons "mark" (lambda (self . _) (sr-s self) (vector-set! (jhost-state self) 2 (sr-pos self)) jolt-nil))
-        (cons "reset" (lambda (self) (sr-s self) (sr-pos! self (vector-ref (jhost-state self) 2)) jolt-nil))
+        (cons "markSupported" (lambda (self) #t))
+        (cons "mark" (lambda (self limit)
+                       (read-ahead-limit limit)
+                       (sr-s self)
+                       (vector-set! (jhost-state self) 2 (sr-pos self))
+                       jolt-nil))
+        (cons "reset" (lambda (self)
+                        (sr-s self)
+                        (sr-pos! self (or (vector-ref (jhost-state self) 2)
+                                          (throw-jvm 'java.io.IOException "Stream not marked")))
+                        jolt-nil))
         ;; skip moves within the string, back as well as on, and answers how far;
         ;; at the end it answers 0 and stays there
         (cons "skip" (lambda (self n)
@@ -2784,29 +2818,12 @@
         ;; which is java.io.BufferedReader's rule; a LONE \r used to be carried
         ;; into the line, so text written by a classic-Mac-era tool read as one
         ;; enormous line.
-        (cons "readLine"
-          (lambda (self)
-            (let ((s (sr-s self)) (p (sr-pos self)) (len (string-length (sr-s self))))
-              (if (>= p len) jolt-nil
-                  (let scan ((i p))
-                    (cond
-                      ((>= i len) (sr-pos! self len) (substring s p len))
-                      ((char=? (string-ref s i) #\newline)
-                       (sr-pos! self (+ i 1))
-                       (substring s p i))
-                      ((char=? (string-ref s i) #\return)
-                       (sr-pos! self (if (and (< (+ i 1) len) (char=? (string-ref s (+ i 1)) #\newline))
-                                         (+ i 2)
-                                         (+ i 1)))
-                       (substring s p i))
-                      (else (scan (+ i 1)))))))))
-        ;; lines: the rest of the input one readLine at a time — what
-        ;; (BufferedReader. (StringReader. s)) hands back on the JVM, and
-        ;; BufferedReader over jolt's own readers IS the wrapped reader.
+        (cons "readLine" (lambda (self) (or (string-reader-line self) jolt-nil)))
+        ;; lines: BufferedReader over jolt's own readers IS the wrapped reader
         (cons "lines" (lambda (self)
-                        (let loop ((acc '()))
-                          (let ((l (record-method-dispatch self "readLine" jolt-nil)))
-                            (if (jolt-nil? l) (make-stream 'ref (list->cseq (reverse acc))) (loop (cons l acc)))))))
+                        (reader-line-stream self
+                          (lambda (self) (and (vector-ref (jhost-state self) 0) (string-reader-line self)))
+                          string-reader-line)))
         (cons "ready" (lambda (self) (sr-s self) #t))
         (cons "close" (lambda (self) (vector-set! (jhost-state self) 0 #f) jolt-nil))))
 
@@ -2863,6 +2880,7 @@
             ((pair? l) (loop (- left 1) (cdr l)))))))
 (register-class-ctor! "PushbackReader"
   (lambda (rdr . size)
+    (wrapped-stream rdr "in")
     (make-jstream "pushback-reader" (make-pbr-state rdr #f size) (stream-lock-over rdr))))
 ;; Fully-qualified aliases so (java.io.PushbackReader. …) / (java.io.StringReader. …)
 ;; resolve to these built-ins even when a library defines a deftype of the same
@@ -2879,6 +2897,7 @@
 ;; (extend LineNumberingPushbackReader IndexingReader …) to dispatch. The methods
 ;; are shared with the plain reader below, so the two cannot drift.
 (define (make-lnpbr rdr . size)
+  (wrapped-stream rdr "in")
   ;; the size is its LineNumberReader's buffer; the pushback stays one character
   (when (and (pair? size) (<= (jnum->exact (car size)) 0))
     (throw-jvm 'IllegalArgumentException "Buffer size <= 0"))
@@ -2963,6 +2982,7 @@
   (let ((st (jhost-state self)))
     (pbr-open! st)
     (or (pair? (vector-ref st 1)) (reader-ready? (vector-ref st 0)))))
+(define (pbr-no-mark) (throw-jvm 'java.io.IOException "mark/reset not supported"))
 (define (reader-skip-check! n)
   (when (< n 0) (throw-jvm 'IllegalArgumentException "skip value is negative")))
 ;; skip: what is pushed back first, then the wrapped reader's own skip. A
@@ -3029,6 +3049,9 @@
                       (lambda ()
                         (or (pair? (vector-ref st 1)) (not asked?)
                             (reader-ready? (vector-ref st 0)))))))))))
+        (cons "markSupported" (lambda (self) #f))
+        (cons "mark" (lambda (self limit) (pbr-no-mark)))
+        (cons "reset" (lambda (self) (pbr-no-mark)))
         ;; PushbackReader.ready: something pushed back, or the wrapped reader ready
         (cons "ready" pbr-ready?)
         (cons "skip" pbr-skip)
@@ -3224,7 +3247,7 @@
                 (when (eq? other jolt-nil) (throw-jvm 'NullPointerException jolt-nil))
                 (if (fx>? (sj-count other) 0) (sj-add! self (sj-body other)) self)))))
 
-;; ---- String / BigInteger / MapEntry constructors ----------------------------
+;; ---- String / MapEntry constructors -----------------------------------------
 ;; (String. bytes [charset]) decodes bytes (a bytevector OR a jolt byte-array)
 ;; with the named charset (UTF-8 default; ISO-8859-1/latin1/ascii = one byte per
 ;; char); else stringify. clj-http-lite's body coercion is (String. ^[B body cs).
@@ -3533,104 +3556,6 @@
     ((x . rest) (string-no-ctor))))
 ;; new String() is the empty string
 (register-class-ctor! "String" jolt-new-string)
-;; (BigInteger. s) | (BigInteger. s radix) — parse a string in the given radix
-;; (default 10). tools.reader's integer parser builds (BigInteger. digits radix).
-;; (BigInteger. signum magnitude-bytes) is another JVM constructor: an unsigned
-;; big-endian magnitude with an explicit sign, which is how a digest is turned into
-;; a number before hex-formatting it (Selmer's {{ x|hash:"md5" }} filter does
-;; (format "%032x" (BigInteger. 1 bs))). Each byte contributes its UNSIGNED value,
-;; so the sign of jolt's signed byte array does not leak into the result.
-(define (bigint-magnitude bytes off len)
-  (check-from-index-size off len (ja-len bytes) #f)
-  ;; by halves: a byte at a time copies the whole number for each
-  (let convert ((off off) (len len))
-    (if (fx<=? len 64)
-        (let ((end (fx+ off len)))
-          (let loop ((i off) (acc 0))
-            (if (fx>=? i end)
-                acc
-                (loop (fx+ i 1)
-                      (+ (* acc 256) (bitwise-and (jnum->exact (ja-ref bytes i)) #xFF))))))
-        (let ((lo (fxsrl len 1)))
-          (bitwise-ior (bitwise-arithmetic-shift-left (convert off (fx- len lo)) (fx* 8 lo))
-                       (convert (fx+ off (fx- len lo)) lo))))))
-(define (bigint-nfe msg) (throw-jvm 'NumberFormatException msg))
-(define (bigint-from-magnitude signum bytes off len)
-  (let ((mag (bigint-magnitude bytes off len)) (signum (sr-int-arg signum)))
-    (unless (<= -1 signum 1) (bigint-nfe "Invalid signum value"))
-    (when (and (eqv? signum 0) (not (eqv? mag 0))) (bigint-nfe "signum-magnitude mismatch"))
-    (* signum mag)))
-;; the bytes as a big-endian two's-complement number
-(define (bigint-from-bytes bytes off len)
-  (when (eqv? (ja-len bytes) 0) (bigint-nfe "Zero length BigInteger"))
-  (let ((mag (bigint-magnitude bytes off len)))
-    (if (and (> len 0) (logbit? (- (* 8 len) 1) mag)) (- mag (expt 256 len)) mag)))
-;; BigInteger.randomBits: NBITS bits out of rnd.nextBytes
-(define (bigint-random nbits rnd)
-  (when (< nbits 0) (throw-jvm 'IllegalArgumentException "numBits must be non-negative"))
-  (let* ((n (quotient (+ nbits 7) 8)) (ba (na-byte-array (make-bytevector n 0))))
-    (record-method-dispatch rnd "nextBytes" (jolt-list ba))
-    (bitwise-and (bigint-magnitude ba 0 n) (- (expt 2 nbits) 1))))
-;; A prime of exactly NBITS bits, by Miller-Rabin over the first 40 primes
-;; whatever certainty was asked for.
-(define bigint-small-primes
-  '(2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59 61 67 71 73 79 83 89 97 101 103 107 109 113
-    127 131 137 139 149 151 157 163 167 173))
-(define (bigint-mod-expt b e m)
-  (let loop ((b (modulo b m)) (e e) (r 1))
-    (if (eqv? e 0)
-        r
-        (loop (modulo (* b b) m) (bitwise-arithmetic-shift-right e 1)
-              (if (odd? e) (modulo (* r b) m) r)))))
-(define (bigint-prime? n)
-  (cond ((memv n bigint-small-primes) #t)
-        ((or (< n 2) (exists (lambda (p) (eqv? 0 (modulo n p))) bigint-small-primes)) #f)
-        (else
-         (let split ((d (- n 1)) (s 0))
-           (if (even? d)
-               (split (quotient d 2) (+ s 1))
-               (for-all (lambda (a)
-                          (let ((x (bigint-mod-expt a d n)))
-                            (or (eqv? x 1)
-                                (let loop ((x x) (i 1))
-                                  (or (eqv? x (- n 1))
-                                      (and (< i s) (loop (modulo (* x x) n) (+ i 1))))))))
-                        bigint-small-primes))))))
-(define (bigint-random-prime nbits rnd)
-  (when (< nbits 2) (throw-jvm 'ArithmeticException "bitLength < 2"))
-  (let ((top (expt 2 (- nbits 1))))
-    (let loop ()
-      (let* ((x (bitwise-ior top (bigint-random nbits rnd)))
-             (x (if (> nbits 2) (bitwise-ior x 1) x)))
-        (if (bigint-prime? x) x (loop))))))
-;; The overload the arguments' classes pick, as the reflector does.
-(define bigint-ctor
-  (let* ((none (lambda () (throw-no-ctor "java.math.BigInteger")))
-         (text? (lambda (x) (or (string? x) (jolt-nil? x))))
-         (random-sym (jolt-symbol #f "java.util.Random"))
-         (random? (lambda (x) (jolt-truthy? (instance-check random-sym x)))))
-    (case-lambda
-      ((a)
-       (cond ((text? a) (parse-int-or-throw a 10 "big"))
-             ((byte-array-arg? a) (bigint-from-bytes a 0 (ja-len a)))
-             (else (none))))
-      ((a b)
-       (cond ((and (text? a) (ctor-int-arg? b)) (parse-int-or-throw a (sr-int-arg b) "big"))
-             ((and (ctor-int-arg? a) (byte-array-arg? b)) (bigint-from-magnitude a b 0 (ja-len b)))
-             ((and (ctor-int-arg? a) (random? b)) (bigint-random (sr-int-arg a) b))
-             (else (none))))
-      ((a b c)
-       (cond ((and (byte-array-arg? a) (ctor-int-arg? b) (ctor-int-arg? c))
-              (bigint-from-bytes a (sr-int-arg b) (sr-int-arg c)))
-             ((and (ctor-int-arg? a) (ctor-int-arg? b) (random? c)) (bigint-random-prime (sr-int-arg a) c))
-             (else (none))))
-      ((a b c d)
-       (if (and (ctor-int-arg? a) (byte-array-arg? b) (ctor-int-arg? c) (ctor-int-arg? d))
-           (bigint-from-magnitude a b (sr-int-arg c) (sr-int-arg d))
-           (none)))
-      (_ (none)))))
-(register-class-ctor! "BigInteger" bigint-ctor)
-(register-class-ctor! "java.math.BigInteger" bigint-ctor)
 (register-class-ctor! "MapEntry" (lambda (k v) (make-map-entry k v)))
 ;; clojure.lang.APersistentVector$RSeq: the reverse seq of an Indexed value from
 ;; index i down to 0, as an IPersistentVector deftype's rseq builds it

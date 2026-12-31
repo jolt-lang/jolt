@@ -2894,13 +2894,16 @@
   (lnpr-advance (vector-ref o 0) (vector-ref o 1) (fxmax k (vector-ref o 1))
                 (vector-ref o 2) (vector-ref o 3) (vector-ref o 4) (vector-ref o 5)))
 
-;; The stream's line at index K of s, when this read numbers lines — the line
-;; the reference's reader stood on after reading the character before K. #f for
-;; any other read, and for a nested read of some other string.
+;; The line the reference's reader stood on after reading the character before
+;; index K of s, when it is one that numbers lines: the stream's, or for source
+;; (Compiler.load reads it through such a reader) the text's own. #f for any other
+;; read, and for a nested read of some other string.
 (define (rdr-numbered-line s k)
-  (let ((o (rdr-numbering)))
-    (and o (eq? (vector-ref o 0) s)
-         (let-values (((line col skip-lf pending) (rdr-origin-advance o k))) line))))
+  (if (rdr-data-read)
+      (let ((o (rdr-numbering)))
+        (and o (eq? (vector-ref o 0) s)
+             (let-values (((line col skip-lf pending) (rdr-origin-advance o k))) line)))
+      (let-values (((line col) (rdr-line-col-at s k))) line)))
 
 ;; The :line/:column a form read at index I carries. From a line-numbering
 ;; reader that is the STREAM's position, as LispReader takes it from the reader's

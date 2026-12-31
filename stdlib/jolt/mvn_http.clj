@@ -12,6 +12,7 @@
   certificate is verified (default verify paths + VERIFY_PEER + hostname check).
   On Windows the sockets are ws2_32 + WSAStartup + closesocket."
   (:require [jolt.ffi :as ffi]
+            [jolt.scope :as scope]
             [jolt.winsock :as winsock]
             [jolt.socket.native :as native]
             [clojure.string :as str]))
@@ -319,18 +320,23 @@
     (loop []
       (let [p (bio-pending wbio)]
         (when (pos? p)
-          (let [buf (ffi/alloc p) n (c-BIO-read wbio buf p)]
-            (when (pos? n) (send-bytes sock (ffi/read-array buf n)))
-            (ffi/free buf) (recur)))))))
+          (let [buf (ffi/alloc p)]
+            (try
+              (let [n (c-BIO-read wbio buf p)]
+                (when (pos? n) (send-bytes sock (ffi/read-array buf n))))
+              (finally (ffi/free buf))))
+          (recur))))))
 
 ;; Pull one ciphertext chunk off the socket into rbio; false at EOF.
 (defn- feed-in [st]
   (let [data (recv-bytes (:sock st))]
     (if (and data (pos? (alength data)))
       (let [n (alength data) buf (ffi/alloc n)]
-        (ffi/write-array buf data)
-        (c-BIO-write (:rbio st) buf n)
-        (ffi/free buf) true)
+        (try
+          (ffi/write-array buf data)
+          (c-BIO-write (:rbio st) buf n)
+          (finally (ffi/free buf)))
+        true)
       false)))
 
 (defn- handshake! [st]
@@ -348,8 +354,8 @@
 (defn- tls-write [st data]
   (let [n (alength data)
         buf (ffi/alloc (max 1 n))]
-    (ffi/write-array buf data)
     (try
+      (ffi/write-array buf data)
       (loop [off 0]
         (when (< off n)
           (let [wrote (c-SSL-write (:ssl st) (+ buf off) (- n off))]
@@ -386,38 +392,31 @@
 (defn- tls-connect
   "Open a verified TLS client connection to host:port."
   [host port]
-  ;; Open the socket FIRST: connect throws on DNS/refused (the common failure),
-  ;; and doing it before any OpenSSL allocation means that path leaks nothing.
-  (let [sock (connect host port)
-        ctx  (c-SSL-CTX-new (c-TLS-client-method))]
-    (when (ffi/null? ctx)
-      (close-sock sock)
-      (throw (ex-info "SSL_CTX_new failed" {})))
-    (let [ssl  (c-SSL-new ctx)]
-      (when (ffi/null? ssl)
-        (c-SSL-CTX-free ctx) (close-sock sock)
-        (throw (ex-info "SSL_new failed" {})))
-      (let [rbio (c-BIO-new (c-BIO-s-mem))
-            wbio (c-BIO-new (c-BIO-s-mem))
-            st   {:sock sock :ssl ssl :ctx ctx :rbio rbio :wbio wbio}]
-        ;; Hand the BIOs to the SSL up front — SSL_free then owns and frees them,
-        ;; so tls-close in the catch below reclaims everything.
-        (c-SSL-set-bio ssl rbio wbio)
-        (try
-          (when (zero? (c-SSL-CTX-default-verify ctx))
-            (throw (ex-info "no CA trust store (SSL_CTX_set_default_verify_paths)" {})))
-          (c-SSL-CTX-set-verify ctx VERIFY-PEER ffi/null)
-          (c-SSL-CTX-ctrl ctx SET-MIN-PROTO-VERSION TLS1_2-VERSION ffi/null) ; TLS >= 1.2
-          (c-SSL-set-connect ssl)
-          (let [host-buf (cstr host)]
-            (try
-              (c-SSL-ctrl ssl SET-TLSEXT-HOSTNAME NAMETYPE-host-name host-buf) ; SNI
-              (when-not (= 1 (c-SSL-set1-host ssl host-buf))                   ; hostname check
-                (throw (ex-info "SSL_set1_host failed" {})))
-              (finally (ffi/free host-buf))))
-          (handshake! st)
-          st
-          (catch :default e (tls-close st) (throw e)))))))
+  (scope/keeping
+   (fn [hold]
+     (let [non-null (fn [what p] (if (ffi/null? p) (throw (ex-info (str what " failed") {})) p))
+           sock (hold #(connect host port) close-sock)
+           ctx  (hold #(non-null "SSL_CTX_new" (c-SSL-CTX-new (c-TLS-client-method))) c-SSL-CTX-free)
+           ssl  (hold #(non-null "SSL_new" (c-SSL-new ctx)) c-SSL-free)
+           ;; the SSL owns its BIOs, and SSL_free frees them
+           [rbio wbio] (scope/masked
+                         (let [rbio (c-BIO-new (c-BIO-s-mem)) wbio (c-BIO-new (c-BIO-s-mem))]
+                           (c-SSL-set-bio ssl rbio wbio)
+                           [rbio wbio]))
+           st {:sock sock :ssl ssl :ctx ctx :rbio rbio :wbio wbio}]
+       (when (zero? (c-SSL-CTX-default-verify ctx))
+         (throw (ex-info "no CA trust store (SSL_CTX_set_default_verify_paths)" {})))
+       (c-SSL-CTX-set-verify ctx VERIFY-PEER ffi/null)
+       (c-SSL-CTX-ctrl ctx SET-MIN-PROTO-VERSION TLS1_2-VERSION ffi/null) ; TLS >= 1.2
+       (c-SSL-set-connect ssl)
+       (let [host-buf (cstr host)]
+         (try
+           (c-SSL-ctrl ssl SET-TLSEXT-HOSTNAME NAMETYPE-host-name host-buf) ; SNI
+           (when-not (= 1 (c-SSL-set1-host ssl host-buf))                   ; hostname check
+             (throw (ex-info "SSL_set1_host failed" {})))
+           (finally (ffi/free host-buf))))
+       (handshake! st)
+       st))))
 
 ;; --- HTTP/1.1 request/response ---
 (defn- jolt-version []

@@ -1181,7 +1181,7 @@
 ;; the compiled path. The analyzer's other classes (a try or loop wrapped in a
 ;; fn of its own, a type's methods) are not tracked: a fn inside one names
 ;; itself after the fn around it.
-(define od-kw-form-hash (keyword "jolt.analyzer" "form-hash"))
+(define od-kw-form-hash (keyword "jolt.analyzer.objx" "form-hash"))
 (define od-kw-jolt-defn (keyword "jolt" "defn"))
 (define od-pos-id-cell #f)
 
@@ -1203,7 +1203,7 @@
 
 (define (od-pos-id cenv form hash?)
   (unless od-pos-id-cell
-    (set! od-pos-id-cell (var-cell-lookup "jolt.analyzer" "objx-pos-id")))
+    (set! od-pos-id-cell (var-cell-lookup "jolt.analyzer.objx" "objx-pos-id")))
   (let* ((pos (hc-form-position form))
          (pos (if (and hash? (pmap? pos) (od-compile-env-line-base cenv))
                   (jolt-assoc1 pos od-kw-form-hash

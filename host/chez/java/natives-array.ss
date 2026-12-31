@@ -804,6 +804,7 @@
     ((byte) (if (and (fixnum? v) (fx<=? -128 v 127)) v (na-byte-of v)))
     ((double) (if (flonum? v) v (na-double-of kind v)))
     ((float) (cond ((flonum? v) (flsingle v))
+                   ((fixnum? v) (exact->single v))
                    ((na-number? v) (jolt-unchecked-float->flonum v))
                    (else (na-elem-refuse kind v))))
     ((boolean) (if (boolean? v) v (na-elem-refuse kind v)))
@@ -1666,10 +1667,8 @@
         (begin
           (io-opts-check! opts)
           ;; a BufferedReader over the chars on the JVM
-          (let ((r (host-new "StringReader"
-                             (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq x)))))))
-            (vector-set! (jhost-state r) 3 #t)
-            r))
+          (string-reader-buffered!
+            (host-new "StringReader" (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq x)))))))
         (apply jolt-io-reader x opts))))
 
 ;; --- bind into clojure.core -------------------------------------------------

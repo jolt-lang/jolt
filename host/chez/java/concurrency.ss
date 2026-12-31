@@ -3062,7 +3062,7 @@
 ;; Thread.ofVirtual(): a builder. name(String) names every thread it makes;
 ;; name(prefix, start) numbers them from start; inheritInheritableThreadLocals(false)
 ;; has them start with none. unstarted/start/factory as on the JVM. State
-;; #(name counter mutex inherit?). A factory is a SNAPSHOT of its builder,
+;; #(name counter mutex inherit? uncaught-handler). A factory is a SNAPSHOT of its builder,
 ;; counting on its own from there, and is thread-safe as the JDK's is (the mutex); a
 ;; builder is not, and has none.
 (define (vbuilder-next-name! st)
@@ -3075,8 +3075,10 @@
   (let ((mu (vector-ref st 2)))
     (if mu (jolt-with-mutex mu (next!)) (next!))))
 (define (vbuilder-unstarted st r)
+  (when (jolt-nil? r) (throw-jvm 'NullPointerException jolt-nil))
   (let ((t (unstarted-virtual-thread r (vbuilder-next-name! st))))
     (unless (vector-ref st 3) (jthread-locals-take! (jhost-state t)))
+    (vector-set! (jhost-state t) 11 (vector-ref st 4))
     t))
 (register-host-methods! "vthread-builder"
   (list (cons "name" (lambda (self nm . start)
@@ -3087,6 +3089,10 @@
         (cons "inheritInheritableThreadLocals" (lambda (self inherit)
           (vector-set! (jhost-state self) 3 (jolt-truthy? inherit))
           self))
+        (cons "uncaughtExceptionHandler" (lambda (self h)
+          (when (jolt-nil? h) (throw-jvm 'NullPointerException jolt-nil))
+          (vector-set! (jhost-state self) 4 h)
+          self))
         (cons "unstarted" (lambda (self r) (vbuilder-unstarted (jhost-state self) r)))
         (cons "start" (lambda (self r)
           (let ((t (vbuilder-unstarted (jhost-state self) r)))
@@ -3095,10 +3101,10 @@
         (cons "factory" (lambda (self)
           (let ((st (jhost-state self)))
             (make-jhost "vthread-factory"
-                        (vector (vector-ref st 0) (vector-ref st 1) (make-mutex) (vector-ref st 3))))))))
+                        (vector (vector-ref st 0) (vector-ref st 1) (make-mutex) (vector-ref st 3) (vector-ref st 4))))))))
 (register-host-methods! "vthread-factory"
   (list (cons "newThread" (lambda (self r) (vbuilder-unstarted (jhost-state self) r)))))
-(let ((statics (list (cons "ofVirtual" (lambda () (make-jhost "vthread-builder" (vector "" #f #f #t))))
+(let ((statics (list (cons "ofVirtual" (lambda () (make-jhost "vthread-builder" (vector "" #f #f #t #f))))
                      (cons "startVirtualThread"
                            (lambda (r)
                              (let ((t (unstarted-virtual-thread r "")))
@@ -3805,7 +3811,10 @@
 ;; earlier head demoted the leader (executor-delayed-add!) and signalled a
 ;; replacement, and that replacement's claim must not be cleared by the stale
 ;; leader waking on the deadline it was timing.
-(define (executor-idle-wait! st dl)
+;;
+;; enter! and leave! are the two ends of the wait, for the worker that parks between
+;; them (executor-park-for-job!); enter! answers (claim . deadline), either #f.
+(define (executor-idle-enter! st dl)
   (let* ((head (executor-delayed-head st))
          (token (and head (not (vector-ref st 14)) (list 'lead)))
          (wake (cond ((not token) dl)
@@ -3813,11 +3822,16 @@
                      (else (sf-due head)))))
     (when token (vector-set! st 14 token))
     (vector-set! st 9 (fx+ (vector-ref st 9) 1))
-    (if wake
-        (jolt-condition-wait (vector-ref st 3) (vector-ref st 2) (jolt-deadline->timeout wake))
+    (cons token wake)))
+(define (executor-idle-leave! st idle)
+  (vector-set! st 9 (fx- (vector-ref st 9) 1))
+  (when (and (car idle) (eq? (vector-ref st 14) (car idle))) (vector-set! st 14 #f)))
+(define (executor-idle-wait! st dl)
+  (let ((idle (executor-idle-enter! st dl)))
+    (if (cdr idle)
+        (jolt-condition-wait (vector-ref st 3) (vector-ref st 2) (jolt-deadline->timeout (cdr idle)))
         (jolt-condition-wait (vector-ref st 3) (vector-ref st 2)))
-    (vector-set! st 9 (fx- (vector-ref st 9) 1))
-    (when (and token (eq? (vector-ref st 14) token)) (vector-set! st 14 #f))))
+    (executor-idle-leave! st idle)))
 ;; With the mutex held, by a worker leaving the idle set for a job or for good: if
 ;; delayed tasks remain with nobody timing the head, hand the timed wait to one
 ;; parked worker. The signalled worker re-polls, finds the head unclaimed and
@@ -3866,8 +3880,16 @@
 ;; woke every idle worker for one task resumes the losers waiting for what is LEFT
 ;; of their keep-alive rather than restarting it — the same reason Thread.join and
 ;; the waits above carry deadlines rather than durations.
-(define (executor-take-job! st)
-  (let poll ((deadline #f))
+;;
+;; A thread waits in here and looks again. A fiber cannot, with the mutex held: its
+;; PARK! takes the deadline to wait until and the keep-alive one to come back with
+;; (KEEP), and answers for it.
+(define (executor-take-job! st keep park!)
+  (let poll ((deadline keep))
+    (define (wait until keep)
+      (if park!
+          (park! until keep)
+          (begin (executor-idle-wait! st until) (poll keep))))
     (cond ((executor-stopping? st) (executor-worker-exit! st))    ; shutdownNow: take nothing
           ((fx>? (executor-queued st) 0)
            (if (executor-own-queue st)
@@ -3887,12 +3909,53 @@
              (cond ((and (mono-due? dl)                    ; idle past keep-alive
                          (or (null? (vector-ref st 13)) (fx>? (vector-ref st 4) 1)))
                     (executor-worker-exit! st))
-                   ((mono-due? dl) (executor-idle-wait! st #f) (poll dl))
+                   ((mono-due? dl) (wait #f dl))
                    ((executor-idle-spin! st) (poll dl))
-                   (else (executor-idle-wait! st dl) (poll dl)))))
+                   (else (wait dl dl)))))
           ;; the spin gives the mutex up, and the core size may have gone down then
           ((or (executor-idle-spin! st) (executor-worker-timed? st)) (poll deadline))
-          (else (executor-idle-wait! st #f) (poll deadline)))))
+          (else (wait #f deadline)))))
+;; executor-take-job! for a worker that is a virtual thread, as a ThreadFactory's may
+;; be. It parks as any fiber does (locks.ss jolt-lock-wait): registered and counted
+;; idle under the mutex, switched out once that is released, and looking again when it
+;; is resumed, by a signal, by the shutdown, or at its own deadline.
+;;
+;; A fiber parks in no hold either (rt.ss jolt-held), so the worker's is let go for the
+;; wait, and taken back under the same mutex hold that takes the job.
+(define (executor-park-for-job! st arrived!)
+  (let ((f (jolt-current-fiber)) (mu (vector-ref st 2)) (cv (vector-ref st 3))
+        (held (jolt-locks-held)) (idle #f) (timer #f) (keep #f))
+    (define (back!)
+      (when timer (jolt-timer-cancel! timer) (set! timer #f))
+      (when idle (executor-idle-leave! st idle) (set! idle #f)))
+    (define (park! until keep-alive)
+      (set! keep keep-alive)
+      (set! idle (executor-idle-enter! st until))
+      (when (cdr idle)
+        (jolt-fiber-wstate-set! f 'TIMED_WAITING)
+        (set! timer (jolt-timer-at! (cdr idle)
+                                    (lambda () (jolt-with-mutex mu (jolt-cv-wake-fiber! cv f))))))
+      (jolt-cv-register! cv f)
+      (jolt-fiber-state-set! f 'parked)
+      jolt-lock-parked)
+    (set-virtual-register! 7 (jolt-count-unheld held))
+    (let ((job (jolt-lock-wait/abandon mu
+                 (case-lambda
+                   ;; abandoned: a signal this worker has had is another's now
+                   ((_) (jolt-with-mutex mu
+                          (if (memq f (jolt-cv-fibers cv))
+                              (jolt-cv-unregister! cv f)
+                              (jolt-cv-signal-one! cv))
+                          (back!)))
+                   (()
+                    (arrived!)
+                    (back!)
+                    (let ((r (executor-take-job! st keep park!)))
+                      (unless (eq? r jolt-lock-parked) (set-virtual-register! 7 (fx+ held 1)))
+                      r)))
+                 #t)))
+      (set-virtual-register! 7 held)
+      job)))
 ;; Before an untimed park, a short spin with the mutex RELEASED, watching the queue
 ;; depth and the shutdown flag: a burst of tasks (a fan-out, a submit/get loop)
 ;; refills the queue within microseconds, and a worker that is still spinning takes
@@ -3918,6 +3981,7 @@
 ;; shutdown (the corpus's scheduleAtFixedRate rows).
 (define (executor-idle-spin! st)
   (and (null? (vector-ref st 13))
+       (not (jolt-current-fiber))
        (let ((mu (vector-ref st 2))
              (ready? (lambda () (or (fx>? (executor-queued st) 0) (vector-ref st 0)
                                     (pair? (vector-ref st 13))))))
@@ -3948,12 +4012,13 @@
   ;; is never coming and decline to grow for good — a pool that strands the task
   ;; instead of one that runs it on a thread too many.
   ;; Slot 18 lists the live workers' interrupt boxes, so shutdownNow can
-  ;; interrupt the tasks they are running, as the JVM's does.
+  ;; interrupt the tasks they are running, as the JVM's does. A virtual thread's park
+  ;; in one of them is not the worker's end (values.ss jolt-finally-in).
   (let ((box (current-interrupt-box)))
     (jolt-held
       (jolt-with-mutex (vector-ref st 2) (vector-set! st 18 (cons box (vector-ref st 18))))
       (dynamic-wind
-        void
+        jolt-finally-in
         (lambda () (executor-worker-loop* st first))
         (lambda ()
           (jolt-with-mutex (vector-ref st 2) (vector-set! st 18 (remq box (vector-ref st 18)))))))))
@@ -3974,13 +4039,15 @@
         (first)
         (executor-task-done! st))
       (let loop ()
-        (let* ((next (jolt-with-mutex (vector-ref st 2)
-                             ;; Out of STARTING and into whatever executor-take-job! decides,
-                             ;; under that ONE hold: this worker leaves it either running the
-                             ;; job it dequeues or counted in idle-workers by
-                             ;; executor-idle-wait!, and is never absent from all three.
-                             (arrived!)
-                             (executor-take-job! st)))
+        ;; Out of STARTING and into whatever executor-take-job! decides,
+        ;; under that ONE hold: this worker leaves it either running the
+        ;; job it dequeues or counted in idle-workers by
+        ;; executor-idle-enter!, and is never absent from all three.
+        (let* ((next (if (jolt-current-fiber)
+                         (executor-park-for-job! st arrived!)
+                         (jolt-with-mutex (vector-ref st 2)
+                           (arrived!)
+                           (executor-take-job! st #f #f))))
                (own? (eq? next executor-poll-outside))
                (job (if own? (executor-poll-own! st) next)))
           ;; the JVM's runWorker clears the worker's interrupt before each task

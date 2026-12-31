@@ -631,6 +631,18 @@
 ;; redirect, not *out*, defines where text goes (pr-str / print-str rely on it).
 (define jolt-pprint-hook-suppressed (sa-make-fresh-parameter #f))
 (define out-cell #f)
+;; *out*'s value. The cell is resolved once (pr-readably-cell, rt.ss); its value is read
+;; each time, as with-out-str and binding rebind it.
+(define (out-writer)
+  (unless out-cell (set! out-cell (jolt-var "clojure.core" "*out*")))
+  (var-cell-deref out-cell))
+;; Did the hook take S? clojure.pprint's pretty writer is a deftype, so no other *out* is
+;; worth the call: once the namespace is loaded this is asked for every string printed.
+(define (pprint-takes? s)
+  (and (not (jolt-nil? jolt-pprint-write-hook))
+       (not (jolt-pprint-hook-suppressed))
+       (jrec? (out-writer))
+       (jolt-truthy? (jolt-invoke jolt-pprint-write-hook s))))
 ;; What a write to the plain output port puts out. A surrogate unit (values.ss
 ;; jsurr) printed on its own is half a character ((print (char 0xD83D)), or
 ;; print over the elements of a char[] of units). The port has nowhere to hold
@@ -710,23 +722,14 @@
                               (fx> (vector-length st) 1)
                               (begin (capture-drain! (vector-ref st 1) p) #t)))))))))
 (define (jolt-write s)
-  (cond ((and (not (jolt-nil? jolt-pprint-write-hook))
-              (not (jolt-pprint-hook-suppressed))
-              (jolt-truthy? (jolt-invoke jolt-pprint-write-hook s)))
-         jolt-nil)
+  (cond ((pprint-takes? s) jolt-nil)
         ;; *out* rebound to a real writer: write through it, like the JVM's
         ;; (.write *out* s). Any value that carries a write method qualifies — a
         ;; host writer (StringWriter, PrintWriter) OR a deftype/reify/proxy one,
         ;; which is why this tests for a write METHOD rather than for jhost:
         ;; keying on the representation silently skipped every reify Writer.
         ;; The default port-writer over stdout keeps the fast port path below.
-        ;; resolved once — see pr-readably-cell (rt.ss). var-cell-deref, NOT
-        ;; var-cell-root: *out* is what with-out-str rebinds, so the read has to
-        ;; stay on the binding stack.
-        ((let ((w (begin
-                    (unless out-cell
-                      (set! out-cell (jolt-var "clojure.core" "*out*")))
-                    (var-cell-deref out-cell))))
+        ((let ((w (out-writer)))
            (and (or (iface-method w "write" #f)
                     (and (jhost? w) (not (out-port-writer? w))))
                 w))
@@ -743,15 +746,8 @@
 ;; so the capture of a with-out-str and stdout never pair with each other.
 (define (jolt-append x)
   (let ((s (if (char? x) (string x) x)))
-    (cond ((and (not (jolt-nil? jolt-pprint-write-hook))
-                (not (jolt-pprint-hook-suppressed))
-                (jolt-truthy? (jolt-invoke jolt-pprint-write-hook
-                                           (if (jsurr? s) jolt-replacement-string s))))
-           jolt-nil)
-          ((let ((w (begin
-                      (unless out-cell
-                        (set! out-cell (jolt-var "clojure.core" "*out*")))
-                      (var-cell-deref out-cell))))
+    (cond ((pprint-takes? (if (jsurr? s) jolt-replacement-string s)) jolt-nil)
+          ((let ((w (out-writer)))
              (and (or (iface-method w "write" #f)
                       (and (jhost? w) (not (out-port-writer? w))))
                   w))

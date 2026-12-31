@@ -4189,7 +4189,7 @@
     (let ((out (vector-ref (nio-native-port d shown '(write create-new) 'output) 0)))
       (->num (dynamic-wind
                jolt-finally-in
-               (lambda () (copy-bytes-into! in (lambda (bv) (put-bytevector out bv))))
+               (lambda () (copy-bytes-into! in out "UTF-8" (lambda (bv) (put-bytevector out bv))))
                (lambda () (close-port out)))))))
 ;; copy(Path, OutputStream): the file's bytes into the stream a chunk at a time; the
 ;; count is answered.
@@ -4201,7 +4201,7 @@
       (->num (dynamic-wind
                jolt-finally-in
                (lambda ()
-                 (copy-port-chunks! port
+                 (copy-port-chunks! src port
                    (lambda (bv)
                      (record-method-dispatch out "write"
                        (list->cseq (list (na-byte-array bv) (->num 0) (->num (bytevector-length bv))))))))
@@ -5669,22 +5669,11 @@
 ;; MalformedInputException rather than decoding to U+FFFD, and a character the
 ;; charset cannot hold UnmappableCharacterException rather than writing "?".
 (define (nio-decode-strict bv cs-name) (charset-decode-report bv cs-name))
-;; BufferedReader.readLine's terminators: "\n", "\r" and "\r\n".
-(define (nio-split-lines s)
-  (let ((n (string-length s)))
-    (let loop ((i 0) (start 0) (acc '()))
-      (cond
-        ((= i n) (reverse (if (> i start) (cons (substring s start i) acc) acc)))
-        ((char=? (string-ref s i) #\newline) (loop (+ i 1) (+ i 1) (cons (substring s start i) acc)))
-        ((char=? (string-ref s i) #\return)
-         (let ((next (if (and (< (+ i 1) n) (char=? (string-ref s (+ i 1)) #\newline)) (+ i 2) (+ i 1))))
-           (loop next next (cons (substring s start i) acc))))
-        (else (loop (+ i 1) start acc))))))
 (define (nio-read-text p args) (nio-decode-strict (nio-path-bytes p) (nio-charset-name args)))
 
 (define (nio-files-read-string p . args) (nio-read-text p args))
 (define (nio-files-read-all-lines p . args)
-  (make-pvec (list->vector (nio-split-lines (nio-read-text p args)))))
+  (make-pvec (list->vector (string-lines (nio-read-text p args)))))
 ;; A stream whose elements are read as they are pulled, as Files.lines and walk
 ;; are on the JDK: an IOException met then is UncheckedIOException, its cause the
 ;; IOException and its message the cause's toString, and any other throwable

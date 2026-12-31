@@ -954,7 +954,7 @@
 ;; (hc-probe-expansions): a non-do form still goes to the analyzer unchanged,
 ;; keeping def position stamping and the rest of its macro arm, but each
 ;; expander runs once, as in Compiler.eval. They run through the analyzer's own
-;; jolt.analyzer/expand-1-top (looked up once the analyzer is loaded), so in the
+;; jolt.analyzer.objx/expand-1-top (looked up once the analyzer is loaded), so in the
 ;; context it would run them in. An expander that throws ends the chain short,
 ;; and the analyzer runs it again to report the error with its source position.
 ;; The expansion runs in a name frame of its own, seeded from the form: what it
@@ -966,7 +966,7 @@
 (define ce-expand-failed (list 'expand-failed))
 (define (ce-expand-1-top ctx f)
   (unless ce-expand-1-top-cell
-    (set! ce-expand-1-top-cell (var-cell-lookup "jolt.analyzer" "expand-1-top")))
+    (set! ce-expand-1-top-cell (var-cell-lookup "jolt.analyzer.objx" "expand-1-top")))
   (guard (e (#t ce-expand-failed))
     (if ce-expand-1-top-cell
         (jolt-invoke (var-cell-root ce-expand-1-top-cell) ctx f)

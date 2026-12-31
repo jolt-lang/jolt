@@ -467,6 +467,9 @@
       ((and (symbol-t? ts) (own-type-declares? (symbol-t-name ts) val)) #t)
       ((and (symbol-t? ts) (instance-kind-key val))
        => (lambda (key) (instance-check-kind key (symbol-t-name ts) ts val)))
+      ;; What is left is a host object, and no deftype's: that is a final class, whose
+      ;; instances are records and had a key. Every arm would be asked to say so.
+      ((and (symbol-t? ts) (deftype-tag-of-name (symbol-t-name ts))) #f)
       (else (instance-check-walk ts val)))))
 (define (case-string tname val)
   (cond

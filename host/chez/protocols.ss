@@ -1530,7 +1530,7 @@
         (else #f)))
 ;; COUNTS in order, each once: an interface has the methods of those it extends.
 (define (distinct-counts counts)
-  (let loop ((cs (list-sort fx<? counts)))
+  (let loop ((cs (list-sort < counts)))
     (cond ((or (null? cs) (null? (cdr cs))) cs)
           ((fx=? (car cs) (cadr cs)) (loop (cdr cs)))
           (else (cons (car cs) (loop (cdr cs)))))))

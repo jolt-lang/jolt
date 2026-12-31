@@ -628,9 +628,18 @@
   (sealed #t))
 (define (jolt-make-cv) (make-jolt-cv (make-condition) '() 0))
 
-;; Called by the fiber about to park, inside decide, with mu held.
+;; Called by the fiber about to park, inside decide, with mu held; and for one whose
+;; wait ended without a wake, which cv would otherwise keep reachable until the next.
 (define (jolt-cv-register! cv f)
   (jolt-cv-fibers-set! cv (cons f (jolt-cv-fibers cv))))
+(define (jolt-cv-unregister! cv f)
+  (jolt-cv-fibers-set! cv (remq f (jolt-cv-fibers cv))))
+;; (jolt-cv-wake-fiber! cv f) — resume F if it still waits on cv, with mu held: for a
+;; deadline that is F's own, and no news to the others.
+(define (jolt-cv-wake-fiber! cv f)
+  (when (memq f (jolt-cv-fibers cv))
+    (jolt-cv-unregister! cv f)
+    (sa-fiber-resume f)))
 
 ;; (jolt-cv-wake! cv) — call with mu HELD, after changing the state decide reads.
 ;; The replacement for a bare condition-broadcast on any condition a fiber can wait
@@ -657,7 +666,7 @@
       (jolt-cv-fibers-set! cv '())
       (for-each sa-fiber-resume fs))))
 
-;; (jolt-cv-signal-one! cv) — wake exactly ONE thread waiting on cv, with mu held.
+;; (jolt-cv-signal-one! cv) — wake exactly ONE waiter of cv, with mu held.
 ;;
 ;; The narrow counterpart of jolt-cv-wake!, for a condition that carries a QUEUE of
 ;; interchangeable items to a crowd of interchangeable waiters: one item arrives,
@@ -665,20 +674,17 @@
 ;; that (java/concurrency.ss), plus the object monitor's entry condition
 ;; (monitor-claim-slow! there makes each new owner signal the next).
 ;;
-;; The two preconditions, both of which that condition meets and neither of which
-;; the caller can be trusted to remember, so they are stated where the call is:
-;;
-;;   NO FIBER MAY WAIT ON cv. There is no fiber half here — a parked fiber is on
-;;   the fiber list, which this does not read, so signalling would leave it parked. The executor's
-;;   workers are threads, and jolt-condition-wait REFUSES on a fiber, so the pool
-;;   cannot acquire a fiber waiter by accident; the pool's other waiters (its
-;;   awaitTermination, which a fiber can reach) wait on a second condition of their
-;;   own and are woken with jolt-cv-wake!.
+;; The precondition, which both conditions meet and no caller can be trusted to
+;; remember, so it is stated where the call is:
 ;;
 ;;   EVERY WAITER MUST WANT THE SAME THING. Broadcast is the default for the reason
 ;;   given above — when the state is true for only one waiter, the waker cannot pick
 ;;   which — and a signal here is right only because they are all waiting for "a
 ;;   task, any task", so the one that wakes can always use what arrived.
+;;
+;; A parked fiber is as good a taker as a blocked thread (a pool's workers are fibers
+;; when its ThreadFactory makes virtual threads), and is resumed when there is one:
+;; the one that parked last, which the list gives without a walk.
 ;;
 ;; What it buys, measured on the pool it was written for: an enqueue used to
 ;; broadcast, so a pool with 130 idle workers woke all 130 for one task, 129 of
@@ -687,7 +693,9 @@
 ;; needs for the same work from 134 threads to 7. Reference JVM Clojure dispatches
 ;; the same task in 5.2us.
 (define (jolt-cv-signal-one! cv)
-  (unless (fx=? 0 (jolt-cv-threads cv)) (condition-signal (jolt-cv-cond cv))))
+  (let ((fs (jolt-cv-fibers cv)))
+    (cond ((pair? fs) (jolt-cv-fibers-set! cv (cdr fs)) (sa-fiber-resume (car fs)))
+          ((fx>? (jolt-cv-threads cv) 0) (condition-signal (jolt-cv-cond cv))))))
 
 ;; A mono-millis deadline -> the time left until it, as the time-duration Chez's
 ;; condition-wait takes for a relative timeout. Relative and not an absolute
@@ -804,7 +812,7 @@
         ;; next wake.
         (let ((f (jolt-current-fiber)))
           (jolt-with-mutex mu
-            (jolt-cv-fibers-set! cv (remq f (jolt-cv-fibers cv)))
+            (jolt-cv-unregister! cv f)
             (when entry (jolt-interrupt-wait-remove! ibox entry))))
         (set! entry #f))
        (()

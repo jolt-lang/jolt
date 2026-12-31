@@ -414,8 +414,13 @@
           (step? [[op x y]] (or (= op :load)
                                 (and (= op :iadd) (or (and (v? x) (fixed? y)) (and (v? y) (fixed? x))))
                                 (and (= op :isub) (v? x) (fixed? y))))
-          (reaches? [x] (and (vector? x) (or (v? x) (and (not (fixed? x)) (boolean (some reaches? (rest (temp x))))))))]
-    (if (or (fixed? a) (step? (temp a)) (not (reaches? a)))
+          ;; each value once: one that is used twice by each step of a long chain
+          ;; would be come to 2^steps times
+          (reaches? [seen x]
+            (and (vector? x) (not (@seen x))
+                 (do (vswap! seen conj x)
+                     (or (v? x) (and (not (fixed? x)) (boolean (some #(reaches? seen %) (rest (temp x)))))))))]
+    (if (or (fixed? a) (step? (temp a)) (not (reaches? (volatile! #{}) a)))
       a
       (def! :i64 :ixor a @*veil*))))
 

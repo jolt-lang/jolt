@@ -30,6 +30,14 @@
 (def ^:dynamic *tuples* false)
 (defn- next-id [] (swap! *ids* inc))
 
+(defn hidden
+  "A fresh name for what a macro or the analyzer binds around a program's code. It
+  has a space in it, which a name in source text cannot, so the program has no
+  name it could take the place of: outside a file being compiled gensym counts
+  from 1, and a v12 may be the program's own."
+  [what]
+  (gensym (str what " ")))
+
 (def error-data
   "The ex-data every native region compile error carries. The kind marks it as
   the program's mistake, so the analyzer reports it under its own name rather
@@ -167,7 +175,7 @@
     (letfn [(pair [[n init]]
               (if-not (vector? n)
                 [n init]
-                (let [v (gensym "v")]
+                (let [v (hidden "v")]
                   (when (some #(or (keyword? %) (= '& %)) n)
                     (fail form (str "a pattern in a kernel's let names elements only, got " (pr-str n))))
                   (into [v init]
@@ -311,7 +319,7 @@
   (when-not (and (vector? bv) (= 2 (count bv)) (local-sym? (first bv)))
     (fail form "dotimes takes [name count]"))
   (let [[i n] bv
-        lim (gensym "lim")
+        lim (hidden "lim")
         ;; plain lists, not syntax-quote, so i and lim keep their names; the heads
         ;; are clojure.core's, as the dispatch reads them, so a local named let or
         ;; inc does not shadow them (it would not in clojure.core/dotimes either)
@@ -553,7 +561,7 @@
     (when-let [v (resolve f)] (:jolt.native/expand (meta v)))))
 
 (defn- analyze-expanded [env expand f args form]
-  (let [names (mapv (fn [_] (gensym "a")) args)
+  (let [names (mapv (fn [_] (hidden "a")) args)
         bs (mapv (fn [n a] {:name n :id (next-id) :init a}) names args)
         out (if (some (comp array-type? :type) args)
               "in a kernel it takes numbers and vectors, not a buffer"

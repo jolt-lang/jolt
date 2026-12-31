@@ -265,7 +265,7 @@ check_loc '(throw (ex-info "boom" {}))' '  at 1:'
 # ex-info :message, not Chez's "attempt to apply non-procedure" noise from
 # re-wrapping a raw value raised through `eval`.
 check '(try (eval (read-string "(throw (ex-info \"boom\" {}))")) (catch :default e (ex-message e)))' '"boom"'
-check '(try (load-string "(+") (catch :default e (ex-message e)))' '"EOF while reading"'
+check '(try (load-string "(+") (catch :default e (ex-message e)))' '"EOF while reading, starting at line 1"'
 # An uncaught throw prints the ex-info message alongside its source location.
 check_loc '(throw (ex-info "boom" {}))' 'boom'
 check_loc '(do (+ 1 1) (/ 1 0))' '  at 1:'
@@ -2829,7 +2829,7 @@ check '(do (require (quote jolt.nrepl)) (let [r (jolt.nrepl/evaluate "(map (fn [
 # used to show whatever the thread had last called (the chunk writer, or an
 # unrelated middleware fn). A runtime error keeps the user frames, without
 # jolt.nrepl's or the CLI's below them, and last-error-backtrace agrees.
-check '(do (require (quote jolt.nrepl)) (jolt.host/enable-trace!) (jolt.nrepl/evaluate "(defn bt-f [x] (/ x 0)) (defn bt-g [x] (inc (bt-f x)))" "user" {:out (fn [_])}) (let [r1 (jolt.nrepl/evaluate "(bt-g 1)" "user" {:out (fn [_])}) bt1 (jolt.nrepl/last-error-backtrace) r2 (jolt.nrepl/evaluate "(defn broken [x]" "user" {:out (fn [_])})] [(boolean (re-find #"user/bt-f" (:err r1))) (boolean (re-find #"user/bt-g" (:err r1))) (boolean (re-find #"jolt\.nrepl/|jolt\.main/" (:err r1))) (= (:err r1) (str "Divide by zero\n" bt1)) (:err r2) (jolt.nrepl/last-error-backtrace)]))' '[true true false true "EOF while reading" nil]'
+check '(do (require (quote jolt.nrepl)) (jolt.host/enable-trace!) (jolt.nrepl/evaluate "(defn bt-f [x] (/ x 0)) (defn bt-g [x] (inc (bt-f x)))" "user" {:out (fn [_])}) (let [r1 (jolt.nrepl/evaluate "(bt-g 1)" "user" {:out (fn [_])}) bt1 (jolt.nrepl/last-error-backtrace) r2 (jolt.nrepl/evaluate "(defn broken [x]" "user" {:out (fn [_])})] [(boolean (re-find #"user/bt-f" (:err r1))) (boolean (re-find #"user/bt-g" (:err r1))) (boolean (re-find #"jolt\.nrepl/|jolt\.main/" (:err r1))) (= (:err r1) (str "Divide by zero\n" bt1)) (:err r2) (jolt.nrepl/last-error-backtrace)]))' '[true true false true "EOF while reading, starting at line 1" nil]'
 # A fn eval'd over the connection that fails in a tail call is named the way
 # clojure.main names it, from the frames the trace recovers.
 check '(do (require (quote jolt.nrepl)) (jolt.host/enable-trace!) (jolt.nrepl/evaluate "(defn nf [x] (/ x 0))" "user") (:err-msg (jolt.nrepl/evaluate "(nf 1)" "user")))' '"Execution error (ArithmeticException) at user/nf (REPL:1).\nDivide by zero\n"'
@@ -2842,7 +2842,7 @@ check '(do (require (quote jolt.nrepl)) (boolean (some #(= "pr-str" (clojure.str
 # with eval-error, then done on its own. A read error is wrapped in an
 # ExceptionInfo there, so that is what ex names.
 check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(throw (ex-info \"outer\" {} (ArithmeticException. \"inner\")))" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Execution error (ArithmeticException) at (REPL:1).\ninner\n"} {"ex" "class clojure.lang.ExceptionInfo", "root-ex" "class java.lang.ArithmeticException", "status" ["eval-error"]} {"status" ["done"]}]'
-check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(defn broken [x]" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Syntax error reading source at (REPL:1:17).\nEOF while reading\n"} {"ex" "class clojure.lang.ExceptionInfo", "root-ex" "class java.lang.RuntimeException", "status" ["eval-error"]} {"status" ["done"]}]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(defn broken [x]" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Syntax error reading source at (REPL:1:17).\nEOF while reading, starting at line 1\n"} {"ex" "class clojure.lang.ExceptionInfo", "root-ex" "class java.lang.RuntimeException", "status" ["eval-error"]} {"status" ["done"]}]'
 check '(do (require (quote jolt.nrepl)) (let [r (jolt.nrepl/evaluate "1\n\n(/ 1 0)" "user")] [(:err r) (:err-msg r) (:ex-class r) (:root-ex-class r)]))' '["Divide by zero" "Execution error (ArithmeticException) at (REPL:3).\nDivide by zero\n" "class java.lang.ArithmeticException" "class java.lang.ArithmeticException"]'
 # Called from a fn that keeps its frame, as an nREPL server's session worker
 # does. evaluate's own frames don't always make it into the trace, so a cut at
@@ -2904,7 +2904,7 @@ check '(binding [*data-readers* {(quote my/v) (fn [x] [x]) (quote my/m) (fn [x] 
 # ...whatever IFn the reader is, and *default-data-reader-fn* gets the tags that have
 # none, but for the built-in ones. What either makes is code.
 check "(binding [*data-readers* (sorted-map 'a/kw :k 'a/map {1 :one} 'a/obj (reify clojure.lang.IFn (invoke [_ x] [:obj x])) 'a/set #{1} 'a/sym 'k 'a/var #'inc 'a/vec [10 20])] (load-string \"[#a/var 1 #a/map 1 #a/set 1 #a/kw {:k 2} #a/sym {k 3} #a/vec 1 #a/obj (+ 1 2) '#a/obj (+ 1 2)]\"))" '[2 :one 1 2 3 20 [:obj 3] [:obj (+ 1 2)]]'
-check "(let [t (fn [s] (try (load-string s) (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) [(.getSimpleName (class e)) (subs (ex-message e) 0 30)])))))] (conj (mapv (fn [r] (binding [*data-readers* {'n r}] (t \"#n 1\"))) [5 \"s\"]) (binding [*default-data-reader-fn* 5] (t \"#zz/a 1\"))))" '[["ClassCastException" "class java.lang.Long cannot be "] ["ClassCastException" "class java.lang.String cannot b"] ["ClassCastException" "class java.lang.Long cannot be "]]'
+check "(let [t (fn [s] (try (load-string s) (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) [(.getSimpleName (class e)) (subs (ex-message e) 0 30)])))))] (conj (mapv (fn [r] (binding [*data-readers* {'n r}] (t \"#n 1\"))) [5 \"s\"]) (binding [*default-data-reader-fn* 5] (t \"#zz/a 1\"))))" '[["ClassCastException" "class java.lang.Long cannot be"] ["ClassCastException" "class java.lang.String cannot "] ["ClassCastException" "class java.lang.Long cannot be"]]'
 check "(binding [*default-data-reader-fn* (fn [t v] [:dflt (str t) (class t) v]) *data-readers* {'my/id identity}] (load-string \"[#zz/a 1 '#zz/b x #zz/c #{1} #my/id 7 (inst? #inst \\\"2020\\\") (uuid? #uuid \\\"00000000-0000-0000-0000-000000000001\\\")]\"))" '[[:dflt "zz/a" clojure.lang.Symbol 1] [:dflt "zz/b" clojure.lang.Symbol x] [:dflt "zz/c" clojure.lang.Symbol #{1}] 7 true true]'
 check "(binding [*default-data-reader-fn* (fn [t v] (list 'inc v))] [(load-string \"#zz/a 1\") (load-string \"'#zz/a 1\") (binding [*default-data-reader-fn* {'zz/a :found}] (load-string \"[#zz/a 1 #zz/q 1]\"))])" '[2 (inc 1) [:found 1]]'
 check "(binding [*default-data-reader-fn* (fn [t v] (throw (ex-info \"no\" {:tag t})))] (try (load-string \"#zz/a 1\") (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) [(ex-message e) (ex-data e)])))))" '["no" {:tag zz/a}]'
