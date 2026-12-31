@@ -3692,15 +3692,12 @@
 (register-type-arm! jfile? (lambda (x) io-kw-file))
 
 ;; (instance? java.io.File f): the instance? macro passes the class-name symbol;
-;; match "File" / "java.io.File" (and any *.File) against a jfile.
+;; match "File" / "java.io.File" against a jfile.
 (register-instance-check-arm!
   (lambda (type-sym val)
-    (let ((tname (symbol-t-name type-sym)))
-      (if (and (jfile? val)
-               (or (string=? tname "File") (string=? tname "java.io.File")
-                   (string=? (path-last-segment tname) "File")))
-          #t
-          'pass))))
+    (if (and (jfile? val) (member (symbol-t-name type-sym) '("File" "java.io.File")))
+        #t
+        'pass)))
 
 ;; --- def-var! the native names the overlay file-seq + str/slurp use ----
 (def-var! "clojure.core" "__make-file" jolt-make-file)

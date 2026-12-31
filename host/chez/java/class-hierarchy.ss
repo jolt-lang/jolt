@@ -81,9 +81,10 @@
 ;; What one class row puts in each table is defined ONCE, by the three
 ;; jch-*-add! below: the builders (jch-known-table and the rest) fold them over
 ;; the whole graph and a register applies them to its own row. The simple-name
-;; table is the one whose answer depends on order (first registered wins), and a
-;; fold over the graph runs in bucket order, so a rebuild after a dropped super
-;; starts from the old table's winners that are still in the graph
+;; table is the one whose answer depends on order: a register's names go in only
+;; where the segment is free (first registered wins), the graph's all at once by
+;; jch-simple->fqn-of-graph's rule. So a rebuild after a dropped super starts
+;; from the old table's winners that are still in the graph
 ;; (jch-rebuild-simple->fqn/locked): without that, whether a drop happened
 ;; between two registers decided which of two same-named classes answered.
 (define (jch-known-add! t name supers)
@@ -102,9 +103,56 @@
 (define (jch-simple->fqn-add! t name supers)
   (for-each (lambda (n)
               (let ((seg (jch-last-segment n)))
-                (unless (hashtable-ref t seg #f)
+                (unless (or (hashtable-ref t seg #f) (jch-program-class? n))
                   (hashtable-set! t seg n))))
             (cons name supers)))
+;; The simple-name table of a whole graph, whose rows come in bucket order: of two
+;; classes with one simple name the one jch-likelier-class? picks, so the answer
+;; is a function of the names and not of how the table hashed.
+(define (jch-simple->fqn-of-graph names supers)
+  (let ((t (make-hashtable string-hash string=?)))
+    (define (add! n)
+      (let* ((seg (jch-last-segment n)) (cur (hashtable-ref t seg #f)))
+        (when (and (not (and cur (string=? cur n)))
+                   (or (not cur) (jch-likelier-class? n cur))
+                   (not (jch-program-class? n)))
+          (hashtable-set! t seg n))))
+    (vector-for-each (lambda (n ss) (add! n) (for-each add! ss)) names supers)
+    t))
+;; Is A the class their shared simple name more likely means? A top-level class
+;; before a nested one (ArrayList is java.util.ArrayList, not
+;; java.util.Arrays$ArrayList), then java.lang's, clojure.lang's and java.util's
+;; before the rest (Date is java.util.Date, not java.sql.Date), then the shorter
+;; name, then the one that sorts first.
+(define (jch-likelier-class? a b)
+  (define (package-rank n)
+    (cond ((jch-in-package? n "java.lang.") 0)
+          ((jch-in-package? n "clojure.lang.") 1)
+          ((jch-in-package? n "java.util.") 2)
+          (else 3)))
+  (define (rank n) (fx+ (if (str-has-dollar? n) 4 0) (package-rank n)))
+  (let ((ra (rank a)) (rb (rank b)) (la (string-length a)) (lb (string-length b)))
+    (cond ((not (fx=? ra rb)) (fx<? ra rb))
+          ((not (fx=? la lb)) (fx<? la lb))
+          (else (string<? a b)))))
+;; Is NAME a class of PREFIX's own package, "java.util." for one, and of no
+;; package below it?
+(define (jch-in-package? name prefix)
+  (let ((n (string-length name)) (p (string-length prefix)))
+    (and (fx>? n p)
+         (string=? (substring name 0 p) prefix)
+         (let loop ((i p)) (or (fx=? i n) (and (not (char=? (string-ref name i) #\.)) (loop (fx+ i 1))))))))
+;; The classes a program makes: its deftypes and defrecords (records.ss
+;; chez-deftype-tag-set, read at call time) and the interfaces of its
+;; definterfaces and defprotocols. Each belongs to one namespace, and another
+;; namespace may have one of the same simple name, so a simple name on its own
+;; says nothing of them: they are in no simple-name table and carry no simple
+;; tag, and the namespace a name is written in says which one it means
+;; (protocols.ss ns-class-name).
+(define jch-program-ifaces (make-hashtable string-hash string=?))
+(define (jch-program-class? name)
+  (or (hashtable-ref chez-deftype-tag-set name #f)
+      (hashtable-ref jch-program-ifaces name #f)))
 ;; The seqlock's writer half: THUNK changes the published tables between two
 ;; bumps, each fenced so a reader that sees the even value after its probe saw
 ;; every store that came before it.
@@ -156,20 +204,13 @@
 (define (jch-rebuild-simple->fqn/locked)
   (let ((old jch-simple->fqn-cache))
     (and old
-         (let ((live (make-hashtable string-hash string=?))
-               (t (make-hashtable string-hash string=?)))
-           (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-             (vector-for-each
-               (lambda (k supers)
-                 (hashtable-set! live k #t)
-                 (for-each (lambda (n) (hashtable-set! live n #t)) supers))
-               keys vals)
+         (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
+           (let ((t (jch-simple->fqn-of-graph keys vals)))
              (let-values (((segs fqns) (hashtable-entries old)))
                (vector-for-each
-                 (lambda (seg fqn) (when (hashtable-ref live fqn #f) (hashtable-set! t seg fqn)))
+                 (lambda (seg fqn) (when (jch-name-live?/locked fqn) (hashtable-set! t seg fqn)))
                  segs fqns))
-             (vector-for-each (lambda (k supers) (jch-simple->fqn-add! t k supers)) keys vals))
-           t))))
+             t)))))
 
 ;; Merge direct supers for a class (union with any already registered). Public so
 ;; libraries can graft their own classes onto the modeled hierarchy.
@@ -258,17 +299,31 @@
     (jch-invalidate!/locked))
   (jch-class-registered-hook name))
 
-;; transitive supers of NAME (canonical), excluding NAME and Object; Object is the
-;; universal root supplied by callers. Breadth-first, deduped, stable order.
+;; What a class whose direct supers are SUPERS inherits from, itself and Object left
+;; out, in the order a protocol looks for an impl (Clojure's find-protocol-impl): the
+;; classes, nearest first, then the interfaces, each before any it extends, so that
+;; a java.util.List is asked for before the java.util.Collection it also is. Of two
+;; unrelated ones the first listed leads.
+(define (jch-linearize supers)
+  ;; A name is consed on after everything it extends, so it ends up in front of it.
+  (define (walk names seen order)
+    (if (null? names)
+        (values seen order)
+        (let-values (((seen order) (walk (cdr names) seen order)))
+          (let ((n (car names)))
+            (if (or (string=? n "java.lang.Object") (string=? n "Object") (member n seen))
+                (values seen order)
+                (let-values (((seen order) (walk (jch-direct-supers n) (cons n seen) order)))
+                  (values seen (cons n order))))))))
+  (let-values (((seen order) (walk supers '() '())))
+    (append (remp jch-interface? order) (filter jch-interface? order))))
+
+;; Transitive supers of NAME (canonical), excluding NAME and Object; Object is the
+;; universal root supplied by callers. In jch-linearize's order.
 (define (jch-closure name)
   (or (hashtable-ref jch-closure-cache name #f)
       (let* ((epoch jch-graph-epoch)      ; read BEFORE the walk — see jch-graph-epoch
-             (result
-              (let loop ((pending (jch-direct-supers name)) (seen '()))
-                (cond ((null? pending) (reverse seen))
-                      ((member (car pending) seen) (loop (cdr pending) seen))
-                      (else (loop (append (jch-direct-supers (car pending)) (cdr pending))
-                                  (cons (car pending) seen)))))))
+             (result (remp (lambda (n) (string=? n name)) (jch-linearize (jch-direct-supers name)))))
         (jolt-with-mutex jch-cache-mutex
           (when (fx= epoch jch-graph-epoch) (hashtable-set! jch-closure-cache name result)))
         result)))
@@ -291,13 +346,18 @@
            (string-append (jch-munge-segments (substring s 0 i)) (substring s i (string-length s))))
           (else (loop (fx- i 1))))))
 ;; The spelling a registered class name PRESENTS (getName, print, syntax-quote):
-;; a deftype tag keeps its type name (jch-munge-ns-part), every other class is
-;; munged throughout. chez-deftype-tag-set is records.ss's, read at call time.
+;; a deftype tag keeps its type name (jch-munge-ns-part), an interface of the
+;; program's is registered as it presents, every other class is munged
+;; throughout.
 (define (jch-jvm-spelling name)
-  (if (hashtable-ref chez-deftype-tag-set name #f)
-      (jch-munge-ns-part name)
-      (jch-munge-segments name)))
+  (cond ((hashtable-ref chez-deftype-tag-set name #f) (jch-munge-ns-part name))
+        ((hashtable-ref jch-program-ifaces name #f) name)
+        (else (jch-munge-segments name))))
 
+(define (dotted-name? s)
+  (let ((n (string-length s)))
+    (let loop ((i 0))
+      (and (fx<? i n) (or (char=? (string-ref s i) #\.) (loop (fx+ i 1)))))))
 (define (jch-last-segment s)
   (let loop ((i (- (string-length s) 1)))
     (cond ((< i 0) s)
@@ -316,41 +376,48 @@
           (else (loop (- i 1))))))
 
 ;; The protocol-dispatch / instance? tag list for a value of class NAME: the class
-;; and its whole ancestry, each in BOTH canonical and simple spelling (extend-protocol
-;; and instance? accept either "Associative" or "clojure.lang.Associative"), plus
-;; "Object". Memoized — this is on the hot protocol-dispatch path.
+;; and its whole ancestry, each in full, plus "Object". An impl is filed under a
+;; class's full name (protocols.ss canonical-host-tag). A class the host or a
+;; library models is also there by its simple name ("Associative" beside
+;; "clojure.lang.Associative"), which is how instance? answers a bare name no
+;; namespace maps; a class of the program's is not (jch-program-class?).
+;; Memoized — this is on the hot protocol-dispatch path.
 (define (jch-tags name)
   (or (hashtable-ref jch-tags-cache name #f)
       (let* ((epoch jch-graph-epoch)      ; read BEFORE the walk — see jch-graph-epoch
-             (chain (cons name (jch-closure name)))
-             (result
-              (let build ((cs chain) (acc '()))
-                (if (null? cs)
-                    (reverse (cons "Object" acc))
-                    (let* ((fqn (car cs))
-                           (simple (jch-last-segment fqn))
-                           (acc1 (if (member fqn acc) acc (cons fqn acc)))
-                           (acc2 (if (or (string=? simple fqn) (member simple acc1))
-                                     acc1 (cons simple acc1))))
-                      (build (cdr cs) acc2))))))
+             (result (jch-spell-tags (cons name (jch-closure name)))))
         (jolt-with-mutex jch-cache-mutex
           (when (fx= epoch jch-graph-epoch) (hashtable-set! jch-tags-cache name result)))
         result)))
+;; The tags of a chain of classes given by full name.
+(define (jch-spell-tags chain)
+  (let build ((cs chain) (acc '()))
+    (if (null? cs)
+        (reverse (cons "Object" acc))
+        (let* ((fqn (car cs))
+               (simple (jch-last-segment fqn))
+               (acc1 (if (member fqn acc) acc (cons fqn acc)))
+               (acc2 (if (or (string=? simple fqn) (jch-program-class? fqn)
+                             (member simple acc1))
+                         acc1 (cons simple acc1))))
+          (build (cdr cs) acc2)))))
 
 ;; Is WANTED (canonical or simple) the class CHILD (canonical) or one of its
 ;; ancestors? Object is every class's root. Matched by full name or last segment so
-;; "IOException" and "java.io.IOException" both hit.
+;; "IOException" and "java.io.IOException" both hit, but by last segment only when
+;; one side is a simple name: two dotted names are two classes unless they are the
+;; same name (a.R is not b.R).
 (define (jch-isa? child wanted)
-  ;; by simple name only when one side is a simple name: two dotted names are
-  ;; two classes unless they are the same name (a.R is not b.R)
-  (let ((wseg (jch-last-segment wanted)) (wdot? (memv #\. (string->list wanted))))
-    (or (string=? wanted "java.lang.Object") (string=? wanted "Object")
-        (let loop ((names (cons child (jch-closure child))))
-          (cond ((null? names) #f)
-                ((or (string=? wanted (car names))
-                     (and (not (and wdot? (memv #\. (string->list (car names)))))
-                          (string=? wseg (jch-last-segment (car names))))) #t)
-                (else (loop (cdr names))))))))
+  (or (string=? wanted "java.lang.Object") (string=? wanted "Object")
+      (string=? wanted child)
+      (let ((supers (jch-closure child)))
+        (or (and (member wanted supers) #t)
+            (let ((dotted? (dotted-name? wanted)) (seg (jch-last-segment wanted)))
+              (let loop ((names (cons child supers)))
+                (and (pair? names)
+                     (or (and (not (and dotted? (dotted-name? (car names))))
+                              (string=? seg (jch-last-segment (car names))))
+                         (loop (cdr names))))))))))
 
 ;; Does the graph model WANTED at all (as a class or as any class's ancestor)? Used
 ;; by instance? to decide between a definitive #f and 'pass (defer to other arms).
@@ -435,9 +502,67 @@
          ((hashtable-ref (jch-jvm-name-table) nm #f))
          (else #f))))
 
-;; simple last-segment -> canonical FQN for a modeled class (first registered
-;; wins). Lets a simple exception name (from chez-condition-exc-class) resolve to
-;; its graph key so the exception hierarchy answers through the one graph.
+;; ---- the class tables --------------------------------------------------------
+;; A class's statics and its constructor are each kept in a table by class name
+;; (java/host-static.ss, host/gambit/prelude-shims.ss). Many host classes register
+;; under their simple name alone, so that name has an entry of its own beside the
+;; full one; these two rules say whose it is, on both hosts.
+
+;; Simple name -> the first full name either class table got with it, which is the
+;; class the simple name's own entry is for (class-statics-write!, lookup-class). A
+;; program's type has no part in it: its entries go by its full name alone.
+(define short-class-owners (make-hashtable string-hash string=?))
+(define (short-class-owner! name)
+  (let ((short (short-class-name name)))
+    (or (hashtable-ref short-class-owners short #f)
+        (begin
+          (unless (or (string=? short name) (hashtable-ref chez-deftype-tag-set name #f))
+            (hashtable-set! short-class-owners short name))
+          name))))
+
+;; The entry H-TBL holds for the class NAME, or #f.
+;;
+;; A dotted name is one class's, whatever other class has its last segment: its
+;; own entry; one a host shim registers when it loads (lazy-shims.ss); a program
+;; type's, by the JVM's spelling of its namespace (my_app.core.Rec); or the entry
+;; of its simple name, which is all many host classes register ("StringWriter",
+;; "HashMap"), where that name stands for this class.
+;;
+;; A bare name is one the namespace it is written in maps to nothing -- the
+;; analyzer passes a mapped one's full name (host-contract.ss
+;; hc-deftype-ctor-class) -- so it is the host's class, or else the type of that
+;; name defined last. A default import (Math) is never a program's type there.
+(define (lookup-class h-tbl name)
+  (or (hashtable-ref h-tbl name #f)
+      (and (lazy-shims-provides? name) (lazy-shims-class! name)
+           (hashtable-ref h-tbl name #f))
+      (let ((tag (if (dotted-name? name)
+                     (deftype-tag-of-name name)
+                     (and (not (jolt-default-import-fqn name))
+                          (hashtable-ref chez-simple-name-tag name #f)))))
+        (cond (tag (hashtable-ref h-tbl tag #f))
+              ((dotted-name? name)
+               (let ((short (short-class-name name)))
+                 (and (short-name-stands-for? short name)
+                      (hashtable-ref h-tbl short #f))))
+              (else #f)))))
+;; Is SHORT, as the class tables key it, the class NAME's? The class graph knows
+;; whose name it is, else the first full name registered with it does (a nested
+;; class goes by its outer one's name too: WatchEvent$Modifier is no Modifier).
+;; One neither knows was registered by its simple name alone, for a class the
+;; runtime does not model, and any package may be the right one.
+(define (short-name-stands-for? short name)
+  (let* ((g (jch-fqn-of-simple short))
+         (owner (if (and (not (string=? g short)) (string=? (jch-import-name g) short))
+                    g
+                    (hashtable-ref short-class-owners short #f))))
+    (or (not owner) (string=? owner name))))
+
+;; simple last-segment -> canonical FQN for a host's or library's modeled class
+;; (a program's own are not in it, jch-program-class?), as jch-simple->fqn-add!
+;; and jch-simple->fqn-of-graph file them. Lets a simple exception name (from
+;; chez-condition-exc-class) resolve to its graph key so the exception hierarchy
+;; answers through the one graph.
 ;; Same publish-when-complete rule as jch-known-table above, and for the same
 ;; reason: a half-filled table here resolves a simple exception name to itself
 ;; instead of its FQN.
@@ -446,13 +571,24 @@
   (or jch-simple->fqn-cache
       (jolt-with-mutex jch-cache-mutex
         (or jch-simple->fqn-cache
-            (let ((t (make-hashtable string-hash string=?)))
-              (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-                (vector-for-each (lambda (k supers) (jch-simple->fqn-add! t k supers)) keys vals))
+            (let ((t (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
+                       (jch-simple->fqn-of-graph keys vals))))
               (set! jch-simple->fqn-cache t)
               t)))))
 (define (jch-fqn-of-simple name)
   (or (jch-probe-names (hashtable-ref (jch-simple->fqn-table) name #f)) name))
+
+;; The simple name NAME may be taken by: its last segment, or "" when that is
+;; another class's -- my.app.Reader is not java.io.Reader. What an instance? arm
+;; that knows its classes by simple name compares with, so the bare and the full
+;; name of its class both answer and no other class's does.
+(define (jch-simple-name-for name)
+  (let* ((s (jch-last-segment name)) (fqn (jch-fqn-of-simple s)))
+    (if (or (string=? s name)
+            (string=? fqn name)
+            (and (string=? fqn s) (not (jch-program-class? name))))
+        s
+        "")))
 
 ;; A register runs the class-registered hook once the mutex is released.
 (define jch-register-supers!-inner jch-register-supers!)
@@ -483,6 +619,12 @@
 (define (jch-mark-interface! name)
   (unless (or (string=? name "java.lang.Object") (string=? name "Object"))
     (jolt-with-mutex jch-cache-mutex (hashtable-set! jch-interface-set name #t))))
+;; An interface a definterface or defprotocol makes, by its JVM name: it has no
+;; super, and no class of its own has it yet, so it goes in as a leaf.
+(define (jch-register-program-iface! name)
+  (jolt-with-mutex jch-cache-mutex (hashtable-set! jch-program-ifaces name #t))
+  (jch-mark-interface! name)
+  (unless (jch-known-exact? name) (jch-register-leaf! name '())))
 ;; A name a type's body lists is an interface, so one nothing else marked is
 ;; marked here. The JVM refuses a class in that place; jolt takes it, as what this
 ;; type implements, and it stays a class to everybody else.

@@ -101,7 +101,7 @@
     (if (jolt-queue? val)
         (let ((tn (cond ((string? type-sym) type-sym)
                         ((symbol-t? type-sym) (symbol-t-name type-sym)) (else ""))))
-          (and (member (last-dot tn)
+          (and (member (jch-simple-name-for tn)
                        '("PersistentQueue" "IPersistentCollection" "Sequential" "Collection" "Object"))
                #t))
         'pass)))
@@ -139,11 +139,7 @@
 (register-instance-check-arm!
   (lambda (type-sym val)
     (if (and (jolt-queue? val) (symbol-t? type-sym))
-        (let* ((tn (symbol-t-name type-sym))
-               (short (let loop ((i (- (string-length tn) 1)))
-                        (cond ((< i 0) tn)
-                              ((char=? (string-ref tn i) #\.) (substring tn (+ i 1) (string-length tn)))
-                              (else (loop (- i 1)))))))
+        (let ((short (jch-simple-name-for (symbol-t-name type-sym))))
           (if (member short '("IPersistentStack" "IPersistentCollection" "IPersistentList"
                               "Collection" "Seqable" "Sequential" "Counted" "IObj" "IMeta"
                               "Iterable"))

@@ -1799,10 +1799,12 @@
 ;; deftype/defrecord registration calls: recorded in minimal tables (nothing on
 ;; this boot reads them back — no host interop), so definitions succeed.
 (define class-ctors-tbl (make-hashtable string-hash string=?))
-(define (register-class-ctor! tag ctor) (hashtable-set! class-ctors-tbl tag ctor))
+(define (register-class-ctor! tag ctor)
+  (short-class-owner! tag)
+  (hashtable-set! class-ctors-tbl tag ctor))
 ;; The analyzer's two class questions (host-contract.ss): a bare Capitalized
-;; name is a host class when a constructor is registered under it (a deftype,
-;; or the throwable ctors host-vars.ss derives); nothing here has statics.
+;; name is a host class when a constructor is registered under it (the throwable
+;; ctors host-statics.ss derives); nothing here has statics.
 (define (host-class-registered? nm) (and (hashtable-ref class-ctors-tbl nm #f) #t))
 (define (host-class-has-statics? nm) #f)
 ;; The Chez host autoloads a lazy class shim or library provider here

@@ -2630,13 +2630,17 @@
 (def-var! "clojure.core" "protocol-resolve-meta" (lambda (pn mn msym obj) (protocol-resolve-meta pn mn msym obj)))
 (def-var! "clojure.core" "satisfies?" jolt-satisfies?)
 (def-var! "clojure.core" "extenders" extenders)
-;; extends? asks with the name a class token PRESENTS (.getName: the JVM spelling,
-;; my_app.core.Foo), and the registry is keyed by the tag (my-app.core.Foo). Map
-;; it back here, at the jolt-visible entry only — the Scheme callers above hand
-;; over tags already, and this keeps the satisfies? path at its measured cost.
+;; extends?'s question of the class NAME: an extension to exactly that class, or
+;; the protocol's interface among its ancestors. It asks with the name a class token
+;; PRESENTS (.getName: the JVM spelling, my_app.core.Foo), and the registry is
+;; keyed by the tag (my-app.core.Foo). Map it back here, at the jolt-visible entry
+;; only — the Scheme callers above hand over tags already, and this keeps the
+;; satisfies? path at its measured cost.
 (def-var! "jolt.host" "type-satisfies?"
-  (lambda (type-tag proto)
-    (type-satisfies? (or (deftype-tag-for-jvm-name type-tag) type-tag) proto)))
+  (lambda (name proto)
+    (let ((tag (or (class-tag-in (chez-current-ns) name) name)))
+      (or (type-satisfies? tag proto)
+          (jch-isa? tag (proto-iface-name proto))))))
 ;; The test the optimizing passes put around a body whose param carries a
 ;; ^Record hint the program wrote (jolt.passes.types guard-declared-records):
 ;; args are value/record-tag pairs, true when every value is a record of that
@@ -2649,37 +2653,46 @@
           (let ((d (jrec-pic-desc (car as))))
             (and d (string=? (jrdesc-rtag d) (cadr as)) (loop (cddr as))))))))
 ;; The dispatch key for the protocol SYM names — resolved the way any other
-;; reference resolves, through :refer and :as — or nil when the symbol names no
-;; protocol (a host class or interface, which keeps its bare name). deftype /
-;; defrecord / reify / extend-type call this at macroexpansion so an impl is
-;; filed under the protocol's own identity rather than the name it was spelled
-;; with at the use site.
-(def-var! "jolt.host" "protocol-key-of"
-  (lambda (sym)
-    (or (and (symbol-t? sym)
-             (let ((v (jolt-resolve sym)))
-               (and (var-cell? v) (protocol-value-key (var-cell-root v)))))
-        ;; the dotted CLASS spelling of a protocol: a deftype/reify may name it
-        ;; by its class — mulog's ConsolePublisher implements
-        ;; com.brunobonacci.mulog.publisher.PPublisher — where the last segment
-        ;; is the protocol name and the demunged prefix its namespace. Without
-        ;; this the methods filed as interface methods and protocol dispatch
-        ;; answered "No method ...".
-        (and (symbol-t? sym) (not (symbol-t-ns sym))
-             (let* ((nm (symbol-t-name sym))
-                    (n (string-length nm))
-                    (i (let loop ((k (- n 1)))
-                         (cond ((< k 1) #f)
-                               ((char=? (string-ref nm k) #\.) k)
-                               (else (loop (- k 1)))))))
-               (and i (< (+ i 1) n)
-                    (let* ((ns-part (list->string
-                                     (map (lambda (c) (if (char=? c #\_) #\- c))
-                                          (string->list (substring nm 0 i)))))
-                           (name-part (substring nm (+ i 1) n))
-                           (cell (var-cell-lookup ns-part name-part)))
-                      (and cell (protocol-value-key (var-cell-root cell)))))))
-        jolt-nil)))
+;; reference resolves, through :refer and :as, or by the name of the protocol's
+;; interface — or nil when the symbol names no protocol.
+(define (protocol-key-of sym)
+  (or (and (symbol-t? sym)
+           (or (let ((v (jolt-resolve sym)))
+                 (and (var-cell? v) (protocol-value-key (var-cell-root v))))
+               ;; mulog's ConsolePublisher implements
+               ;; com.brunobonacci.mulog.publisher.PPublisher
+               (and (not (symbol-t-ns sym))
+                    (dotted-name? (symbol-t-name sym))
+                    (protocol-key-of-iface (symbol-t-name sym)))))
+      jolt-nil))
+(def-var! "jolt.host" "protocol-key-of" protocol-key-of)
+;; The registry tag of the class SYM names where it is written (protocols.ss
+;; class-tag-in): what extend-type files a type's impls under. deftype, defrecord,
+;; reify and extend-type ask as they expand, so a form that runs later, called
+;; from another namespace, still means the class its own namespace mapped the name
+;; to. A name nothing knows yet is answered as written, and read again when the
+;; form runs (extend-tag, impl-head-key).
+(define (class-tag-of sym)
+  (or (if (symbol-t-ns sym)
+          ;; lib/Rec: the class a type's var holds
+          (let* ((v (jolt-resolve sym))
+                 (c (and (var-cell? v) (class-value-name (var-cell-root v)))))
+            (and c (canonical-host-tag c)))
+          (class-tag-in (chez-current-ns) (symbol-t-name sym)))
+      (symbol-t-name sym)))
+(def-var! "jolt.host" "class-tag-of" class-tag-of)
+;; definterface: the interface NAME-SYM of the current namespace, METHODS its
+;; [name argument-count] pairs. The name holds the class, as an import's does.
+(define (make-interface-class name-sym methods)
+  (let* ((nm (symbol-t-name name-sym))
+         (iface (string-append (jch-munge-segments (chez-current-ns)) "." nm)))
+    (jch-register-program-iface! iface)
+    (declare-iface-methods! iface
+      (map (lambda (m) (cons (jolt-nth m 0) (jolt-nth m 1))) (seq->list methods)))
+    (let ((c (jolt-class-for iface)))
+      (def-var! (chez-current-ns) nm c)
+      c)))
+(def-var! "clojure.core" "make-interface-class" make-interface-class)
 (def-var! "clojure.core" "make-reified" (lambda (mm . rest) (apply make-reified mm rest)))
 (def-var! "clojure.core" "make-reified-at" make-reified-at)
 (def-var! "clojure.core" "record-method-dispatch" (lambda (obj m rest) (record-method-dispatch obj m rest)))

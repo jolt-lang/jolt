@@ -83,13 +83,13 @@
 
 (def-var! "clojure.core" "make-proxy" jolt-make-proxy)
 
-;; a reify form's class in the class graph: the interfaces it implements by their
-;; full names (a protocol's key is ns/Name, not a class) and IObj
+;; a reify form's class in the class graph: the interfaces it implements, a
+;; protocol's among them, and IObj
 (set! reify-class-graph-hook
-  (lambda (name ifaces)
-    (jch-register-leaf! name (append (map (lambda (i) (if (memv #\. (string->list i)) i (jch-fqn-of-simple i)))
-                                            (filter (lambda (i) (not (memv #\/ (string->list i)))) ifaces))
-                                       '("clojure.lang.IObj")))))
+  (lambda (name keys)
+    (jch-register-leaf! name
+      (append (map proto-iface-name (filter (lambda (k) (not (string=? k "Object"))) keys))
+              '("clojure.lang.IObj")))))
 
 ;; The class the JVM generates for a proxy, named as clojure.core/proxy-name
 ;; names it: the defining ns ('-' as '_'), "proxy", the superclass, each
@@ -100,7 +100,7 @@
 ;; memoized; its place in the class graph is the super, the interfaces and IProxy.
 (define proxy-class-names (make-hashtable equal-hash equal?))
 (define proxy-class-names-mu (make-mutex))
-(define (proxy-fqn n) (if (memv #\. (string->list n)) n (jch-fqn-of-simple n)))
+(define proxy-fqn proto-iface-name)
 ;; CLASS? is whether the first name is the superclass: one jolt could construct
 ;; (the proxy got a base), or one the class graph knows that is no interface (an
 ;; abstract class such as java.util.AbstractList). Decided when the proxy is

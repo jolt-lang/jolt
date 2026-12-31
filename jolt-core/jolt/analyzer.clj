@@ -42,7 +42,7 @@
                                form-sym-meta form-coll-meta form-replayed-const host-intern! form-syntax-quote-lower
                                form-syntax-quote-expand
                                deftype-ctor-class form-position form-line
-                               resolve-class-hint host-class-name?
+                               host-class-name?
                                embed-plan ctx-for-ns]]
             [jolt.analyzer.diagnostics :refer [*positioned-form-box* *expansion-box*
                                                *macro-run-box* analysis-error
@@ -51,7 +51,7 @@
                                                deny-macro-value check-def-form]]
             [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
-                                         sym-tag-class init-jclass add-jclass
+                                         tag-class sym-tag-class init-jclass add-jclass
                                          binding-jlocal binding-pcast loop-boolean-prims set-field-node add-jlocal loop-body note-recur! *jmemo* jmemo
                                          host-call-resolution field-read-member static-invoke host-call-target-class stamp-prim-ret
                                          with-ret-nhint drop-shadowed
@@ -842,18 +842,14 @@
             has-doc (and (> (count items) 3) (string? (nth items 2)))
             val-form (nth items (if has-doc 3 2))
             base0 (or (form-sym-meta name-sym) {})
-            ;; resolve a ^Type hint to its canonical class name at def time, as the
-            ;; JVM compiler does (^String -> java.lang.String); unknown hints pass.
+            ;; resolve a ^Type hint to the name of the class it means in this
+            ;; namespace at def time, as the JVM compiler does (^String ->
+            ;; java.lang.String, ^Rec -> the ns's own); unknown hints pass.
             ;; def-meta-expr turns the resolved name into the Class object at
             ;; runtime (the JVM stores the Class itself in var meta).
             tag (get base0 :tag)
-            tag-name (cond (form-sym? tag) (form-sym-name tag)
-                           (string? tag) tag
-                           :else nil)
-            base-meta (if tag-name
-                        (let [c (resolve-class-hint tag-name)]
-                          (if c (assoc base0 :tag c) base0))
-                        base0)
+            tag-cls (when tag (tag-class ctx tag))
+            base-meta (if tag-cls (assoc base0 :tag tag-cls) base0)
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
         (let [init (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic))))
@@ -1213,10 +1209,10 @@
 ;; token and the analyzed args. The Chez back end lowers it to a runtime
 ;; constructor dispatch.
 (defn- analyze-ctor [ctx class form args env]
-  ;; Qualify a bare (Name. …) to its deftype's FQN when THIS ns defined the deftype,
-  ;; so a deftype named like a built-in host class (tools.reader's PushbackReader)
-  ;; resolves to the deftype here while an unrelated ns's bare (PushbackReader. …)
-  ;; still reaches java.io.PushbackReader.
+  ;; Qualify a bare (Name. …) to the class this ns maps the name to, a type it
+  ;; defines or an import, so a deftype named like a built-in host class
+  ;; (tools.reader's PushbackReader) resolves to the deftype here while an unrelated
+  ;; ns's bare (PushbackReader. …) still reaches java.io.PushbackReader.
   ;; A throwable is captured where it is constructed, so the node takes the
   ;; form's position as a call's does.
   (assoc (host-new (or (deftype-ctor-class ctx class) class) (mapv #(analyze ctx % env) args))
@@ -1269,17 +1265,22 @@
         member (nth items 2)
         ;; (. Class method args*) with a class target is a static call —
         ;; equivalent to (Class/method args*). resolve-global tags a class
-        ;; symbol :kind :class; a local of the same name shadows it. The value
-        ;; classes (Long/Integer/String) self-evaluate through a clojure.core var,
-        ;; so they resolve :var, not :class — host-class-name? catches those, so
-        ;; (. Long parseLong x) dispatches statically like (Long/parseLong x).
+        ;; symbol :kind :class; a local of the same name shadows it. A type of this
+        ;; ns and an import are vars holding the class, which deftype-ctor-class
+        ;; answers. The value classes (Long/Integer/String) self-evaluate through a
+        ;; clojure.core var, so they resolve :var, not :class — host-class-name?
+        ;; catches those, so (. Long parseLong x) dispatches statically like
+        ;; (Long/parseLong x). Any other var of the name is a value, and the form a
+        ;; call on it.
         class-target (when (and (form-sym? target)
                                 (not (local? env (form-sym-name target))))
                        (let [nm (form-sym-name target)
-                             r (resolve-global ctx target)]
+                             own (when-not (form-sym-ns target) (deftype-ctor-class ctx nm))
+                             r (when-not own (resolve-global ctx target))]
                          (cond
+                           own own
                            (= :class (:kind r)) (:name r)
-                           (host-class-name? nm) nm)))]
+                           (host-class-name? ctx nm) nm)))]
     (cond
       ;; (. Class -MEMBER) is an EXPLICIT static field read — the leading dash is
       ;; the field spelling, so drop it and take the value without invoking.

@@ -1474,28 +1474,38 @@
                               #f))
         ((cseq? v) (exists rdr-holds-ctor-call? (seq->list v)))
         (else #f)))
-;; A deftype has only the positional form, #ns.T[...], built through its ->T:
-;; the JVM's CtorReader calls the class's constructor for a vector and the static
-;; create(IPersistentMap) for a map, which only a record has.
-(define (rdr-record-literal-value ns simple form)
+(define (rdr-record-literal-value cls form)
   (and (not (rdr-scan-mode)) (not (rdr-edn-mode))
        (or (pmap? form) (pvec? form))
        (not (rdr-holds-ctor-call? form))
-       (let ((ctor (rdr-bound-fn ns (string-append "->" simple))))
-         (cond ((rdr-bound-fn ns (string-append "map->" simple))
-                => (lambda (mapf)
-                     (if (pmap? form)
-                         (list (mapf (rdr-form->data form)))
-                         (and ctor (list (apply ctor (map-flat rdr-form->data (vector->list (pvec-v form)))))))))
-               ((and ctor (pvec? form)
-                     (hashtable-ref chez-deftype-tag-set (string-append ns "." simple) #f))
-                (list (apply ctor (map-flat rdr-form->data (vector->list (pvec-v form))))))
-               ;; No record or deftype by that name, but a host class: CtorReader
-               ;; calls any class's constructor, so #java.util.Date[0] is a Date.
-               ((and (not ctor) (pvec? form) (host-class-known? (string-append ns "." simple)))
-                (list (apply host-new (string-append ns "." simple)
-                             (map-flat rdr-form->data (vector->list (pvec-v form))))))
-               (else #f)))))
+       (host-class-known? cls)
+       (list (rdr-construct cls (if (pmap? form)
+                                    (rdr-form->data form)
+                                    (map-flat rdr-form->data (vector->list (pvec-v form))))))))
+;; The instance of the class CLS that a literal's values make, as CtorReader does:
+;; a list of them goes through the constructor of that many arguments, any class's
+;; (#java.util.Date[0] is a Date), and a map through the static create, which only
+;; a record has.
+(define (rdr-construct cls vals)
+  (cond
+    ((not (host-class-known? cls)) (jolt-throw (jolt-host-throwable "java.lang.ClassNotFoundException" cls)))
+    ((pmap? vals)
+     (let-values (((ns simple) (rdr-class-parts cls)))
+       (let ((mapf (rdr-bound-fn ns (string-append "map->" simple))))
+         (if mapf
+             (mapf vals)
+             (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
+                                              "No matching method create found taking 1 args"))))))
+    (else
+     (let* ((n (length vals)) (ctor (host-ctor-for cls n)))
+       (if ctor
+           (apply ctor vals)
+           (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
+                         (string-append "Unexpected number of constructor arguments to class "
+                                        (jch-jvm-spelling cls) ": got " (number->string n)))))))))
+(define (rdr-class-parts cls)
+  (let ((di (rdr-string-rindex-char cls #\.)))
+    (values (substring cls 0 di) (substring cls (fx+ di 1) (string-length cls)))))
 
 ;; A record literal's keys are keywords: CtorReader refuses any other key
 ;; before it builds anything, where map->T would take "a" as an extra key.
@@ -1516,26 +1526,24 @@
   ;; of a type in a dashed namespace is munged (#my_app.core.Foo{…} — what the
   ;; JVM printed it as). The class graph maps that back to the registered name,
   ;; whose namespace holds the factory; a name it does not know (the type's ns
-  ;; not loaded yet) is taken as written, as before.
-  (let* ((tok (or (jch-registered-name tok) tok))
-         (di (rdr-string-rindex-char tok #\.))
-         (ns (substring tok 0 di))
-         (simple (substring tok (+ di 1) (string-length tok)))
+  ;; not loaded yet) is taken as written.
+  (let* ((cls (or (jch-registered-name tok) tok))
          (value (begin (when (and (pmap? form) (not (rdr-scan-mode))) (rdr-record-check-keys form))
-                       (rdr-record-literal-value ns simple form))))
-    (cond
-      (value (car value))
-      ((pmap? form)
-       (rdr-mark-ctor-form
-        (jolt-list (jolt-symbol ns (string-append "map->" simple))
-                   (rdr-datafy form))))
-      ((pvec? form)
-       (rdr-mark-ctor-form
-        (apply jolt-list (jolt-symbol ns (string-append "->" simple))
-               (map-flat rdr-datafy (vector->list (pvec-v form))))))
-      (else (jolt-throw (jolt-ex-info
-                         (string-append "Unreadable constructor form: #" tok)
-                         empty-pmap))))))
+                       (rdr-record-literal-value cls form))))
+    (let-values (((ns simple) (rdr-class-parts cls)))
+      (cond
+        (value (car value))
+        ((pmap? form)
+         (rdr-mark-ctor-form
+          (jolt-list (jolt-symbol ns (string-append "map->" simple))
+                     (rdr-datafy form))))
+        ((pvec? form)
+         (rdr-mark-ctor-form
+          (apply jolt-list (jolt-symbol ns (string-append "->" simple))
+                 (map-flat rdr-datafy (vector->list (pvec-v form))))))
+        (else (jolt-throw (jolt-ex-info
+                           (string-append "Unreadable constructor form: #" tok)
+                           empty-pmap)))))))
 
 ;; #:ns{…} namespaced map literal: a bare keyword/symbol key gets `ns`, a `:_/x`
 ;; key is un-namespaced, an already-qualified key stays. #::{…} uses the current
@@ -2632,12 +2640,14 @@
               (if changed (apply jolt-hash-map kvs) x)))))
      ((cseq? x)
       (if (rdr-ctor-call? x)
-          ;; Record/type literal: resolve constructor and apply to data-converted args
+          ;; a record literal kept as its call, (ns/->T x ...) or (ns/map->T m),
+          ;; that is now read as data
           (let* ((lst (seq->list x))
-                 (ctor-sym (car lst))
-                 (ctor (var-deref (symbol-t-ns ctor-sym) (symbol-t-name ctor-sym)))
-                 (args (map rdr-un-datafy (cdr lst))))
-            (apply ctor args))
+                 (args (map rdr-un-datafy (cdr lst)))
+                 (ns (symbol-t-ns (car lst))) (factory (symbol-t-name (car lst)))
+                 (map? (char=? (string-ref factory 0) #\m)))
+            (rdr-construct (string-append ns "." (substring factory (if map? 5 2) (string-length factory)))
+                           (if map? (car args) args)))
           (let-values (((items changed) (rdr-conv-each (seq->list x))))
             (if changed (apply jolt-list items) x))))
      (else x)))

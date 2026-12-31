@@ -4483,19 +4483,18 @@
                     (list (cons p (lambda (x) (jt-jolt-strs->list (seam-invoke1 tags-fn x))))))))
     jolt-nil))
 
-;; Does a value tagged TAGS answer instance? for TNAME (its last segment IFACE)?
-;; By full name, or by simple name, but a qualified TNAME takes a simple tag only
-;; when no qualified tag in the list has that segment. jch-tags spells every class
-;; both ways, so demo.Process is not java.lang.Process (whose list holds "Process"
-;; only as java.lang.Process's short form), as jch-isa? has it. A library's
-;; simple-only tags (__register-class!) still match either spelling.
-(define (hsc-tags-name-class? tname iface tags)
-  (or (and (member tname tags) #t)
-      (and (member iface tags)
-           (or (string=? tname iface)
-               (not (exists (lambda (t) (and (not (string=? t iface))
-                                             (string=? (hsc-last-segment t) iface)))
-                            tags))))))
+;; Does a value tagged TAGS, which has no tag TNAME, answer instance? for it by its
+;; simple name IFACE? A qualified TNAME takes a simple tag only when no qualified
+;; tag in the list has that segment. jch-tags spells every class both ways, so
+;; demo.Process is not java.lang.Process (whose list holds "Process" only as
+;; java.lang.Process's short form), as jch-isa? has it. A library's simple-only
+;; tags (__register-class!) still match either spelling.
+(define (hsc-simple-name-in-tags? tname iface tags)
+  (and (member iface tags)
+       (or (string=? tname iface)
+           (not (exists (lambda (t) (and (not (string=? t iface))
+                                         (string=? (hsc-last-segment t) iface)))
+                        tags)))))
 
 ;; values that carry metadata (mirrors jolt-with-meta's set in natives-meta.ss).
 ;; A deftype is one only by declaring the interface, which its tags answer for.
@@ -4505,13 +4504,15 @@
       (procedure? x) (symbol-t? x)))
 (register-instance-check-arm!
   (lambda (type-sym val)
-    (let ((iface (hsc-last-segment (symbol-t-name type-sym))))
-      ;; the value's own class-graph tags (value-host-tags) are authoritative — the
-      ;; SAME source protocol dispatch reads, so instance? and extend-protocol can't
-      ;; disagree about the interfaces a builtin implements.
-      (if (hsc-tags-name-class? (symbol-t-name type-sym) iface (value-host-tags val))
+    ;; the value's own class-graph tags (value-host-tags) are authoritative — the
+    ;; SAME source protocol dispatch reads, so instance? and extend-protocol can't
+    ;; disagree about the interfaces a builtin implements.
+    (let ((tname (symbol-t-name type-sym)) (tags (value-host-tags val)))
+      (if (member tname tags)
           #t
-      (let ((hit (cond
+      (let* ((iface (jch-simple-name-for tname))
+             (hit (cond
+                   ((hsc-simple-name-in-tags? tname iface tags) #t)
                    ;; IObj/IMeta — metadata-bearing values not tagged via jch-tags
                    ;; (cseq, empty-list, procedure, sorted-map/set)
                    ((or (string=? iface "IObj") (string=? iface "IMeta")) (hsc-imeta? val))
@@ -5873,12 +5874,9 @@
 ;; kind's interfaces. Widening only — anything else passes to the other arms.
 (register-instance-check-arm!
   (lambda (type-sym val)
-    (if (symbol-t? type-sym)
-        (let* ((tn (symbol-t-name type-sym))
-               (short (let loop ((i (- (string-length tn) 1)))
-                        (cond ((< i 0) tn)
-                              ((char=? (string-ref tn i) #\.) (substring tn (+ i 1) (string-length tn)))
-                              (else (loop (- i 1)))))))
+    (if (and (symbol-t? type-sym)
+             (or (pvec? val) (pset? val) (pmap? val) (jolt-transient? val)))
+        (let ((short (jch-simple-name-for (symbol-t-name type-sym))))
           (cond
              ((string=? short "IEditableCollection")
               ;; a MapEntry is pvec-backed but not editable on the JVM
@@ -6217,7 +6215,7 @@
   ;; a deftype/defrecord by any dotted spelling, a lowercase type name included
   ;; (my_ns.t.exception-record): the case of the last segment says nothing there.
   (cond
-   ((hc-deftype-dotted-tag nm) => jolt-class-for)
+   ((deftype-tag-of-name nm) => jolt-class-for)
    (else
   (and (hc-fq-class-name? nm)
        (let ((c (if (or (jch-known-exact? nm) (host-class-registered? nm))

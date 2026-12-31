@@ -28,6 +28,14 @@
         (when (and (const-str tc) (const-str pc) (const-str mc) (= :fn (get fc :op)))
           [(const-str tc) (const-str pc) (const-str mc) fc])))))
 
+;; The type a registration names: a type's own body by its simple name, in the
+;; namespace the form runs in, extend-type by its tag, "ns.Name".
+(defn tag? [type-name] (>= (.indexOf ^String type-name ".") 0))
+(defn impl-tag
+  "The tag the impl of a registration that names TYPE-NAME in namespace NS is filed under."
+  [ns type-name]
+  (if (tag? type-name) type-name (str ns "." type-name)))
+
 ;; ACC is {:impls {"Proto/method" [[type-name fn-node] ...]}, :unknown #{proto or
 ;; "Proto/method" ...}, :all-unknown? bool, :declared #{proto ...}}.
 (defn- all-unknown [acc] (assoc acc :all-unknown? true))
