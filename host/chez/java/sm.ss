@@ -320,9 +320,10 @@
 (define (jolt-sm-fiber-spawn body-fn)
   (let ((w (ac-make 1 'fixed #f)))
     (go-chan-register! w)
-    (sa-fiber-spawn
+    (jolt-fiber-spawn/chan
      (lambda ()
-       (jolt-sm-drive w body-fn)))
+       (jolt-sm-drive w body-fn))
+     w)
     (jolt-fiber-ensure-carrier!)
     w))
 

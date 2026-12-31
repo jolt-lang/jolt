@@ -1395,6 +1395,8 @@
     (go-chan-register! w)
     (async-exec! kw
      (lambda ()
+       ;; an io-thread's body runs on a fiber: if that dies, this closes with it
+       (let ((f (jolt-current-fiber))) (when f (jolt-fiber-chan-set! f w)))
        (dyn-binding-stack snap)
        (chez-current-ns-param ns)
        (let ((r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))

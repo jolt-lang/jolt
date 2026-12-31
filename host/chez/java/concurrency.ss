@@ -2383,6 +2383,7 @@
          ;; popped: the escape then jumped back into an extent that had already
          ;; returned.
          (lv (jolt-locks-held))
+         (chain (jolt-foreign-call-chain))
          (r (call/cc
               (lambda (k)
                 (jolt-locks-enter!)
@@ -2393,18 +2394,27 @@
                              (cond
                                ((not (and (box? token) (unbox token)))
                                 (jolt-tick-set! jolt-tick-slot-poll interrupt-check-ticks))
-                               ;; Not while this thread holds a counted lock. The
-                               ;; escape skips any cleanup that has not started, and
-                               ;; jolt-with-mutex's edges are the place that costs: an
-                               ;; escape between the count and the wind left the count
-                               ;; up for good (no preemption on that carrier again,
-                               ;; every park refused), and one at the after-thunk's
-                               ;; entry — the winder already popped — left the mutex
-                               ;; held. The count goes up first and comes down last
-                               ;; (host/chez/locks.ss), so a zero count is outside
-                               ;; both edges. The preempt handler refuses on the same
-                               ;; test and retries the same way.
-                               ((fx=? 0 (jolt-locks-held)) (k interrupt-sentinel))
+                               ;; Not while this thread holds a counted lock taken in
+                               ;; here. The escape skips any cleanup that has not
+                               ;; started, and jolt-with-mutex's edges are the place
+                               ;; that costs: an escape between the count and the wind
+                               ;; left the count up for good (no preemption on that
+                               ;; carrier again, every park refused), and one at the
+                               ;; after-thunk's entry — the winder already popped —
+                               ;; left the mutex held. The count goes up first and
+                               ;; comes down last (host/chez/locks.ss), so the count
+                               ;; this borrow began at is outside both edges. Nor in a
+                               ;; foreign callback entered in here, since the escape would
+                               ;; jump over C's frames; one this borrow began inside is
+                               ;; no bar, or an eval run from a GUI's callback could never
+                               ;; be interrupted. The count covers a callback's body and
+                               ;; the chain its entry too (jolt-carrier-base-cchain). The
+                               ;; preempt handler refuses and retries in the same way, and
+                               ;; for a park committed to as well (jolt-park-committed?).
+                               ((and (fx=? lv (jolt-locks-held))
+                                     (eq? chain (jolt-foreign-call-chain))
+                                     (not (jolt-park-committed?)))
+                                (k interrupt-sentinel))
                                (else (jolt-tick-set! jolt-tick-slot-poll
                                                      (jolt-fiber-preempt-retry-ticks)))))))
                       ;; Push is the poll-ownership linearization point.
