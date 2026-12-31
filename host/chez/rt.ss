@@ -891,7 +891,7 @@
     (set! jolt-heap-ceiling-bytes ceiling)
     (set! gc-heap-limit (and ceiling (+ ceiling gc-boot-bytes)))
     (set! gc-oom-deferred?
-      (and ceiling (sa-gc-install-after-rendezvous! jolt-after-collection!)))
+      (and ceiling (sa-gc-install-after-rendezvous! jolt-check-limits!)))
     (gc-nursery-setup! ceiling)
     (gc-overhead-setup!)
     ;; The hook itself is target-specific, so it goes through the adapter
@@ -1003,7 +1003,7 @@
 (define (jolt-stack-limit-set! n)
   (set! jolt-stack-limit-defaulted? #f)
   (set! jolt-stack-limit-bytes
-    (and n (sa-gc-install-after-rendezvous! jolt-after-collection!) n)))
+    (and n (sa-gc-install-after-rendezvous! jolt-check-limits!) n)))
 ;; "-1", "0", "off", "none" (any case) -> 'off; digits with an optional k/m/g suffix -> bytes; anything else #f.
 (define (jolt-stack-limit-parse v)
   (let* ((t (string-downcase v))
@@ -1086,33 +1086,27 @@
 (define (jolt-stack-limit-heap-ceiling-changed!)
   (when jolt-stack-limit-defaulted?
     (jolt-stack-limit-install-default!)))
-;; After each collection, on each thread. Not while the thread holds a counted
-;; lock: the runtime's winds are masked at their edges by that count
-;; (locks.ss), and a raise landing in one skipped its cleanup. A runaway
-;; recursion is still allocating, so the next collection asks again.
-;; Nor while this thread is building an overflow's trace: the stack is still
-;; over the limit, and a collection during the walk would raise a second
-;; StackOverflowError inside it, which the walk's guard swallows, leaving the
-;; first with no trace.
-(define jolt-stack-overflowing (sa-make-fresh-parameter #f))
-;; An overflow unwinds through every handler and finally on the way out, and that
-;; allocates, so collections come while the stack is still over the limit. The
-;; thread keeps the depth it threw at, and is left alone until it comes back under
-;; the limit or grows past that depth again (a finally or a catch that recurses).
-(define jolt-stack-thrown-at (sa-make-fresh-parameter #f))
-(define (jolt-stack-check!)
+;; The bytes of stack this thread holds when that is over the limit and has to be
+;; reported, else #f. An overflow unwinds through every handler and finally on the way
+;; out, and that allocates, so collections come while the stack is still over the
+;; limit. The thread, or the fiber, keeps the depth it threw at (its throw state's
+;; overflow), and is left alone until it comes back under the limit or grows past that
+;; depth again (a finally or a catch that recurses).
+(define (jolt-stack-over)
   (let ((limit jolt-stack-limit-bytes))
-    (when (and limit (fx=? 0 (jolt-locks-held)) (not (jolt-stack-overflowing)))
-      (let ((n (sa-current-stack-bytes)) (at (jolt-stack-thrown-at)))
-        (when (and n (> n (quotient limit 4))) (gc-hold-nursery-for-stack! limit))
-        (cond ((or (not n) (<= n limit)) (when at (jolt-stack-thrown-at #f)))
-              ((or (not at) (> n (+ at (quotient limit 8))))
-               (jolt-stack-thrown-at n)
-               (jolt-stack-overflow! limit)))))))
-(define (jolt-stack-overflow! limit)
+    (and limit
+         (let* ((n (sa-current-stack-bytes))
+                (s (virtual-register jolt-vreg-throw-state))
+                (at (and (not (eq? s 0)) (jolt-throw-state-overflow s))))
+           (when (and n (> n (quotient limit 4))) (gc-hold-nursery-for-stack! limit))
+           (cond ((or (not n) (<= n limit)) (when at (jolt-throw-state-overflow-set! s #f)) #f)
+                 ((or (not at) (> n (+ at (quotient limit 8)))) n)
+                 (else #f))))))
+(define (jolt-throw-stack-overflow! n)
+  (jolt-throw-state-overflow-set! (jolt-current-throw-state) n)
   (jolt-throw-exhausted! "java.lang.StackOverflowError"
     (string-append
-      "the stack limit of " (number->string limit)
+      "the stack limit of " (number->string jolt-stack-limit-bytes)
       " bytes was exceeded. Raise or disable it with"
       " JOLT_STACK_LIMIT=<n>[k|m|g] or JOLT_STACK_LIMIT=-1.")))
 ;; Throw the Error CLASS-NAME for memory that ran out. Its trace is resolved here,
@@ -1123,21 +1117,24 @@
 ;; alive. A caught OutOfMemoryError did, and the handler's next allocation ran out
 ;; again. The per-thread throw slots still take the k for the uncaught report,
 ;; and those are cleared when a catch completes.
+;; The walk allocates and can be long, with the limit still passed: the depth is
+;; raised for it (locks.ss), so no collection throws a second error inside the first,
+;; and no preemption, kill or interrupt lands there.
 (define (jolt-throw-exhausted! class-name message)
   (let ((t (make-jolt-ex-info-record class-name message jolt-nil jolt-nil 0))
         (site (jolt-site-snapshot)))
-    (jolt-stack-overflowing #t)
+    (jolt-locks-enter!)
     (call/cc
       (lambda (k)
         (let ((recs (guard (e (#t '())) (jolt-continuation-recs/site k #f site))))
           (jolt-ex-info-record-capture-set! t (cons 'resolved recs)))))
-    (jolt-stack-overflowing #f)
     (set! gc-oom-pending #f)
+    (jolt-locks-exit!)
     (jolt-throw t)))
 ;; Out of heap, found by the collector policy (gc-enforce-ceiling!,
 ;; gc-check-overhead!) with the world stopped: the message, tagged with the
 ;; thread that ran the collection. That thread throws it once the others are
-;; running again, from jolt-after-collection!, since resolving a trace may take a
+;; running again, from jolt-check-limits!, since resolving a trace may take a
 ;; lock that a stopped thread holds. Each collection decides afresh.
 (define gc-oom-pending #f)
 (define gc-oom-deferred? #f)             ; the after-collection hook is installed
@@ -1147,11 +1144,29 @@
       (error 'jolt message)))
 ;; After each collection, on each thread. The stack first: a recursion over its
 ;; limit is a StackOverflowError even when it took the heap with it.
-(define (jolt-after-collection!)
-  (jolt-stack-check!)
-  (let ((p gc-oom-pending))
-    (when (and p (eqv? (car p) (get-thread-id)) (not (jolt-stack-overflowing)))
-      (jolt-throw-exhausted! "java.lang.OutOfMemoryError" (cdr p)))))
+;;
+;; This runs at whatever event check the thread happened to be at, and that can be in
+;; the middle of the runtime's own work (fibers.ss jolt-may-throw-here?). Then it asks
+;; again a few ticks on, and not at the next collection: a loop that allocates inside
+;; the runtime, a recursion through `finally` or `binding` say, is there at nearly
+;; every collection, and passed its limit twenty times over. A fiber carrier between two
+;; fibers asks again too: the stack it has here is the scheduler's, and a fiber that is
+;; switched out often is seldom the one running when a collection comes.
+(define (jolt-check-limits!)
+  (let* ((over (jolt-stack-over))
+         (oom (and (not over)
+                   (let ((p gc-oom-pending))
+                     (and p (eqv? (car p) (get-thread-id)) (cdr p))))))
+    (cond ((not (or over oom (jolt-between-fibers?))) (void))
+          ((not (jolt-may-throw-here?))
+           (jolt-tick-set! jolt-tick-slot-limit (jolt-fiber-preempt-retry-ticks)))
+          (over (jolt-throw-stack-overflow! over))
+          (else (jolt-throw-exhausted! "java.lang.OutOfMemoryError" oom)))))
+;; The demand is cancelled first, which leaves the thread's timer as it was found.
+(jolt-tick-client-set! jolt-tick-slot-limit
+  (lambda ()
+    (jolt-tick-set! jolt-tick-slot-limit 0)
+    (jolt-check-limits!)))
 
 ;; The ceiling bounds the heap's TOTAL size, as -Xmx does on the JVM: the live
 ;; data, the nursery and the free memory the collector keeps
@@ -1396,7 +1411,7 @@
 ;; The nursery's bound while some thread's stack is deep, #f otherwise. Copying a
 ;; deep stack reads as time spent collecting, which grows the nursery, and the
 ;; stack grows unseen by a nursery between two checks: a 256MB limit was passed
-;; with 1.3GB held. Set by the threads after each collection (jolt-stack-check!)
+;; with 1.3GB held. Set by the threads after each collection (jolt-stack-over)
 ;; and dropped at the next once it has been applied.
 (define gc-deep-stack-trip #f)
 (define (gc-hold-nursery-for-stack! limit)
@@ -1904,14 +1919,16 @@
 ;; together in the catch-line register. Thread parameters cost a write to save
 ;; each slot and another to clear it, and a fork would inherit the parent's
 ;; pending throw. A fresh thread starts with 0 and allocates once on demand.
+;; overflow: the stack it last threw a StackOverflowError at, until it is back under
+;; the limit (jolt-stack-over), or #f.
 (define jolt-vreg-throw-state 3)
 (define-record-type jolt-throw-state
-  (fields (mutable cont) (mutable site) (mutable line))
-  (nongenerative jolt-throw-state-v1) (sealed #t))
+  (fields (mutable cont) (mutable site) (mutable line) (mutable overflow))
+  (nongenerative jolt-throw-state-v2) (sealed #t))
 (define (jolt-current-throw-state)
   (let ((s (virtual-register jolt-vreg-throw-state)))
     (if (eq? s 0)
-        (let ((s (make-jolt-throw-state #f #f #f)))
+        (let ((s (make-jolt-throw-state #f #f #f #f)))
           (set-virtual-register! jolt-vreg-throw-state s)
           s)
         s)))

@@ -1966,7 +1966,8 @@
 ;;   'regions  no C compiler: it compiles the regions the program was built with
 ;;   'off      --no-jit
 ;;   'auto     neither flag; 'regions when it comes to that
-(define bld-jit (make-parameter 'auto))
+(define bld-jit
+  (sa-make-process-parameter 'auto "a build takes over the process, and its compile workers read it"))
 (define (bld-link-mir?) (and (memq (bld-jit) '(on regions)) #t))
 ;; What makes a region at run time, baked into a --jit binary (native.clj).
 (define bld-jit-namespace "jolt.native.make")

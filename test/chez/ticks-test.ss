@@ -29,9 +29,11 @@
         (jolt-tick-set! slot (if (fx<? n limit) period 0))))
     (lambda () n)))
 
+(define limit-client (vector-ref jolt-tick-clients jolt-tick-slot-limit))
 (define (restore-clients!)
   (jolt-tick-client-set! jolt-tick-slot-sample (lambda () (void)))
-  (jolt-tick-client-set! jolt-tick-slot-poll (lambda () (void))))
+  (jolt-tick-client-set! jolt-tick-slot-poll (lambda () (void)))
+  (jolt-tick-client-set! jolt-tick-slot-limit limit-client))
 
 (printf "== tick scheduler ==\n")
 
@@ -175,6 +177,29 @@
   (spin 2000000)
   (ok "8. demands still fire after a client escaped" (fx=? polls 20))
   (ok "8. and the thread settles back to solo" (eq? 0 (jolt-tick-state))))
+(restore-clients!)
+
+;; --- 8b. a limit that throws ------------------------------------------------
+;; The limit client runs before the poll and the preemption and may throw (rt.ss
+;; jolt-check-limits!). What it kept from running is due again at once, not lost, and
+;; that holds for a poll a few ticks ahead of it too.
+(let ((ran '()))
+  (jolt-tick-client-set! jolt-tick-slot-limit
+    (lambda ()
+      (set! ran (cons 'limit ran))
+      (jolt-tick-set! jolt-tick-slot-limit 0)
+      (error 'limit "over the limit")))
+  (jolt-tick-client-set! jolt-tick-slot-poll
+    (lambda () (set! ran (cons 'poll ran)) (jolt-tick-set! jolt-tick-slot-poll 0)))
+  (let ((caught (guard (e (#t #t))
+                  (jolt-tick-set! jolt-tick-slot-poll 1000)
+                  (jolt-tick-set! jolt-tick-slot-limit 1000)
+                  (spin 1000000)
+                  #f)))
+    (ok "8b. the limit's error gets out" caught)
+    (spin 1000000)
+    (ok "8b. the limit ran first, and the poll it skipped after it" (equal? ran '(poll limit)))
+    (ok "8b. and the thread settles back to solo" (eq? 0 (jolt-tick-state)))))
 (restore-clients!)
 
 ;; --- 9. the sampler's demand ------------------------------------------------
