@@ -374,7 +374,9 @@ static int jolt_exe_stream_taken(void) {
 /* The thread that took the shutdown signals (concurrency.ss jolt-arm-shutdown!)
    is held with the rest, so they get their default action back, on this thread:
    a teardown that hangs can still be interrupted. An ignored one, nohup's
-   SIGHUP, stays ignored. */
+   SIGHUP, stays ignored. One that came while the shutdown hooks ran is pending,
+   and at its default action it would end the process the moment it is unblocked,
+   with its own status in place of the program's. Ignoring it first discards it. */
 static void jolt_exe_default_signals(void) {
   static const int sigs[] = { SIGINT, SIGTERM, SIGHUP };
   struct sigaction act;
@@ -384,8 +386,10 @@ static void jolt_exe_default_signals(void) {
   for (i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
     sigaddset(&set, sigs[i]);
     if (sigaction(sigs[i], NULL, &act) == 0
-        && ((act.sa_flags & SA_SIGINFO) || act.sa_handler != SIG_IGN))
+        && ((act.sa_flags & SA_SIGINFO) || act.sa_handler != SIG_IGN)) {
+      signal(sigs[i], SIG_IGN);
       signal(sigs[i], SIG_DFL);
+    }
   }
   pthread_sigmask(SIG_UNBLOCK, &set, NULL);
 }

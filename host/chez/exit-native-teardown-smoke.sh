@@ -276,6 +276,26 @@ printf '%s\n%s\n' "$prelude" '(fx-stuck) (println (.pid (java.lang.ProcessHandle
   verdict "SIGTERM during a teardown that hangs" "$rc" 143 ""
 ) &
 
+# Shutdown signals that come while the hooks run don't replace the status, and the
+# library's teardown still runs. The hook waits for a file, so all three have been sent
+# before it returns.
+case_begin
+printf '%s\n%s\n' "$prelude" "(.addShutdownHook (Runtime/getRuntime)
+  (Thread. (fn [] (println (.pid (java.lang.ProcessHandle/current))) (flush)
+                  (while (not (.exists (java.io.File. \"$d/go\"))) (Thread/sleep 10)))))
+(System/exit 7)" > "$d/case.clj"
+(
+  run "$jolt" "$d/case.clj" > "$d/out.txt" 2> "$d/err.txt" &
+  pid=$!
+  i=0
+  while [ ! -s "$d/out.txt" ] && [ $i -lt 300 ]; do i=$((i + 1)); sleep 0.2; done
+  for sig in TERM INT HUP; do kill -s "$sig" "$(head -1 "$d/out.txt")" || true; done
+  : > "$d/go"
+  rc=0
+  wait "$pid" || rc=$?
+  verdict "signals while the shutdown hooks run" "$rc" 7 torn-down
+) &
+
 # A reader that has gone away doesn't replace the status: SIGPIPE has its default
 # action back by the time the flush writes.
 case_begin
