@@ -131,6 +131,8 @@
                 "call-with-values" "call/cc" "call-with-current-continuation"
                 "raise" "raise-continuable" "with-exception-handler" "guard"
                 "eval" "compile" "interpret" "expand" "read" "load"
+                ;; Scheme's; clojure.core's map runs as map-seq
+                "map" "for-each"
                 ;; host dispatch/coercion helpers (not `jolt-` prefixed) that carry
                 ;; no Clojure meaning in a trace
                 "record-method-dispatch" "protocol-resolve" "devirt-resolve"
@@ -141,9 +143,10 @@
                 ;; FILE`, an alias's :main-opts), so it sits directly under the
                 ;; program's own frames on every script trace.
                 "cmd-run" "run-script!" "load-jolt-file*" "jolt-cli-run"
+                "run-command" "apply-project!" "load-data-readers!"
                 ;; the namespace cache's, between a namespace and its requirer
                 "aot-compile-namespace" "aot-safe-load-or-recompile"
-                "aot-load-compiled" "aot-replay-forms" "ldr-load-body"
+                "aot-load-compiled" "aot-replay-forms"
                 "ns-require+use" "do-load-binary"))
     h))
 ;; The `jolt-` prefix rule is also what BOUNDS A FIBER BACKTRACE, which is not
@@ -165,12 +168,13 @@
 ;; rdr-read-seq, rdr-read-form … — above the one line that said what was wrong;
 ;; they name the parser's shape, never anything in the program being read. A
 ;; list of them went stale the first time a raise moved out of tail position in
-;; a helper nobody had listed.
+;; a helper nobody had listed. The loader's (loader.ss, ldr-) are the same.
 (define (srcreg-plumbing-name? nm)
-  (or (hashtable-ref srcreg-plumbing-names nm #f)
-      (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\$))
-      (and (fx>=? (string-length nm) 5) (string=? (substring nm 0 5) "jolt-"))
-      (and (fx>=? (string-length nm) 4) (string=? (substring nm 0 4) "rdr-"))))
+  (let ((named? (lambda (prefix)
+                  (let ((n (string-length prefix)))
+                    (and (fx>=? (string-length nm) n) (string=? (substring nm 0 n) prefix))))))
+    (or (hashtable-ref srcreg-plumbing-names nm #f)
+        (named? "$") (named? "jolt-") (named? "rdr-") (named? "ldr-"))))
 
 ;; An inspector message that may return ZERO values (e.g. 'source-path when a
 ;; frame carries no source) — read it as one value or #f. `guard` alone cannot
