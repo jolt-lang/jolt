@@ -1503,19 +1503,25 @@
 
 ;; ---- a type's body against what its heads declare ----------------------------
 ;; The class a body makes has the methods of its interfaces and of Object, by name and
-;; argument count and whatever head one is written beneath, and no others. deftype,
-;; defrecord and reify ask (type-body-plan heads methods record?) as they expand: HEADS is
-;; [[key name ...] ...], each head as protocol-key files it with the methods beneath it,
-;; METHODS [[name count ...] ...], what the body gives, counted without `this`. The answer
-;; is [error missing extra]:
+;; argument count and whatever head one is written beneath. The reference refuses any
+;; other. Here one is refused beneath a protocol or a definterface, where it is a
+;; misspelling. Written beneath Object or a host interface alone it is a method of the
+;; type's own, which a dot call reaches: libraries written for jolt have such methods.
+;; deftype, defrecord and reify ask (type-body-plan heads methods record?) as they expand:
+;; HEADS is [[key name ...] ...], each head as protocol-key files it with the methods
+;; beneath it, METHODS [[name count ...] ...], what the body gives, counted without `this`.
+;; The answer is [error missing extra]:
 ;;
-;;   error    the reference's message for a body it refuses, or nil. A head whose methods
-;;            jolt does not know could have any, and with one there no method is refused
+;;   error    the reference's message for a body that is refused, or nil. A head whose
+;;            methods jolt does not know could have any, and with one there no method is
+;;            refused
 ;;   missing  [name count ...] rows: a method given at some of the counts the interfaces
 ;;            declare, and the counts left out, which the class has, abstract
 ;;   extra    [key name written] rows: a method that the protocol KEY declares as NAME,
 ;;            written beneath another head or in another spelling of the munged name
 (define object-overridables " clone/0 equals/1 finalize/0 hashCode/0 toString/0 ")
+;; Object's final methods, which no class has one of its own of.
+(define object-finals " getClass/0 notify/0 notifyAll/0 wait/0 wait/1 wait/2 ")
 ;; The argument counts KEY has the munged NAME at, as (abstract . defaults), or #f for
 ;; an interface whose methods jolt does not know.
 (define (key-method-counts key name)
@@ -1532,6 +1538,12 @@
     (cond ((or (null? cs) (null? (cdr cs))) cs)
           ((fx=? (car cs) (cadr cs)) (loop (cdr cs)))
           (else (cons (car cs) (loop (cdr cs)))))))
+;; Is the method NAME written beneath a protocol or a definterface, among the HEADS?
+(define (beneath-program-iface? heads name)
+  (exists (lambda (h)
+            (and (or (proto-key-qualified? (car h)) (hashtable-ref jch-program-ifaces (car h) #f))
+                 (member name (cdr h))))
+          heads))
 (define (type-body-plan heads methods record?)
   (define (rows v) (map (lambda (r) (seq->list (jolt-seq r))) (seq->list (jolt-seq v))))
   (define (without xs ys) (remp (lambda (x) (memv x ys)) xs))
@@ -1547,8 +1559,12 @@
                 (counts (map (lambda (k) (key-method-counts k name)) keys))
                 (known (filter values counts))
                 (abstract (apply append (map car known)))
-                (defaults (apply append (map cdr known))))
-           (if (and (for-all values counts) (pair? (without given (append abstract defaults))))
+                (defaults (apply append (map cdr known)))
+                (undeclared (without given (append abstract defaults))))
+           (if (and (pair? undeclared)
+                    (for-all values counts)
+                    (or (beneath-program-iface? heads (caar ms))
+                        (exists (lambda (n) (memv n (row-arities object-finals name))) undeclared)))
                (jolt-vector (string-append "Can't define method not in interfaces: " name)
                             (jolt-vector) (jolt-vector))
                (let ((left (without (without (distinct-counts abstract) (append given defaults))
