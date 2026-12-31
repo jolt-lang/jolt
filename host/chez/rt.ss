@@ -2869,9 +2869,12 @@
 ;; never reaches that point, so core's own double definitions stay marked
 ;; while core compiles, which is what the mint's inline pass needs.
 (define var-redefined-set (make-hashtable string-hash string=?))
+;; The type checker asks for every call of a library fn, so a program that redefines
+;; nothing gets its answer without the lock or the key.
 (define (var-redefined? ns name)
-  (jolt-with-mutex var-table-mu
-    (hashtable-contains? var-redefined-set (string-append ns "/" name))))
+  (and (fx> (hashtable-size var-redefined-set) 0)
+       (jolt-with-mutex var-table-mu
+         (hashtable-contains? var-redefined-set (string-append ns "/" name)))))
 (define (var-redefined-clear!)
   (jolt-with-mutex var-table-mu (hashtable-clear! var-redefined-set)))
 ;; --- one object per literal site, however many copies of it run ------------------

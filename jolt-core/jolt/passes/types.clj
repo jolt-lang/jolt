@@ -177,7 +177,7 @@
 (defn reset-clone-double-ret! [unit] (reset! (:clone-double-ret unit) #{}))
 (defn add-clone-double-ret! [unit type-tag proto method]
   (swap! (:clone-double-ret unit) conj (str type-tag "|" proto "|" method)))
-(defn- clone-double-ret? [unit type-tag proto method]
+(defn- clone-double-ret? [unit [type-tag proto method]]
   (contains? @(:clone-double-ret unit) (str type-tag "|" proto "|" method)))
 
 ;; Predicate folding lives in jolt.passes.types.narrow; the host's run-infer gate
@@ -292,17 +292,19 @@
 (defn- said
   ([rs] (said nil rs))
   ([facts rs]
-   (reduce (fn [facts r]
-             (let [f (fs r)
-                   facts (cond (nil? f) facts (nil? facts) f :else (or (both facts f) facts))]
-               (if (bottom? (ty r)) (reduced facts) facts)))
-           facts rs)))
+   (let [n (count rs)]
+     (loop [i 0 facts facts]
+       (if (= i n)
+         facts
+         (let [r (nth rs i) f (fs r)
+               facts (cond (nil? f) facts (nil? facts) f :else (or (both facts f) facts))]
+           (if (bottom? (ty r)) facts (recur (inc i) facts))))))))
 ;; FACTS where the names NMS have gone out of scope
 (defn- outside-of [facts nms] (if (empty? facts) facts (reduce dissoc facts nms)))
 ;; TENV for what runs once R has answered
 (defn- learned [tenv r env]
   (let [f (fs r)]
-    (if (empty? f) tenv (or (refined tenv f (get env :record-shapes)) tenv))))
+    (if (nil? f) tenv (or (refined tenv f (get env :record-shapes)) tenv))))
 ;; NODES, each inferred by F, all evaluated before what they are parts of. A walk whose
 ;; node nobody compiles (check-form) types each knowing what those before it said, since
 ;; the whole throws whichever goes first. Specialized code must not count on the order.
@@ -652,8 +654,8 @@
         iscall-var (= :var (get fnode :op))
         args (get node :args)]
     {:node node :fnode fnode :var? iscall-var
-     :cn (core-fn fnode)
-     :sig (signature fnode) :args args :n (count args)}))
+     :cn (core-fn fnode) :sig (signature fnode)
+     :args args :n (count args)}))
 
 ;; The var-key of the fn a call names, or nil: through its var, or through the own
 ;; name of the def being typed, from inside a nested closure too.
@@ -727,7 +729,11 @@
   (if (or (get env :linked?)
           (not (or (contains? fl-ops (:cn c)) (= "Math" (get (:fnode c) :class)))))
     ares
-    (mapv (fn [r] (if (= :double (ty r)) (assoc r 1 (as-flonum (nd r))) r)) ares)))
+    (mapv (fn [r]
+            (if (and (= :double (ty r)) (not (contains? #{:const :coerce} (get (nd r) :op))))
+              (assoc r 1 (as-flonum (nd r)))
+              r))
+          ares)))
 
 ;; When dbl-arith? proves :double, wrap non-double operands in coerce
 ;; :double nodes so the numeric pass sees :double and emits fl-ops.
@@ -752,16 +758,23 @@
                                      :args (mapv nd (subvec ares 0 k))))]
         (coerce-dbl-args (into [[:num inner]] (subvec ares k)) (into [inner] (subvec args k)))))))
 
-;; stamp the rewritten call with what the back end reads: a :double read, the
-;; devirt target, and the string primitive a proven-string call lowers to.
-(defn- annotate-call-node [c ares node rt maybe-dbl devirt env]
-  (let [rt1 (if maybe-dbl node (flonum-read node rt env))   ; that pass types arithmetic itself
-        rt2 (if devirt
-              (ann-ir rt1 :devirt-type (nth devirt 0) :devirt-proto (nth devirt 1)
-                        :devirt-method (nth devirt 2))
-              rt1)
-        prim (when (:var? c) (str-prim-op (:cn c) (:n c) ares))]
-    (if prim (ann-ir rt2 :prim-op prim) rt2)))
+;; stamp the rewritten call with what the back end reads: the def a stamped return type
+;; links it to, a :double read (the numeric pass types arithmetic itself), the protocol
+;; method it calls, the devirt target, and the string primitive a proven-string call
+;; lowers to.
+;; Annotate EVERY recognized protocol call with :proto/:method so the back
+;; end can build a per-site inline cache even at a megamorphic site (where
+;; the receiver joins to :any and devirt doesn't fire). A monomorphic
+;; site additionally carries :devirt-type and takes the faster devirt path.
+(defn- annotate-call-node [c ares node rt {:keys [dbl pm devirt dl-link]} env]
+  (let [prim (when (:var? c) (str-prim-op (:cn c) (:n c) ares))]
+    (cond-> node
+      pm (ann-ir :proto (nth pm 0) :method (nth pm 1))
+      dl-link (ann-ir :dl-link dl-link)
+      (not dbl) (flonum-read rt env)
+      devirt (ann-ir :devirt-type (nth devirt 0) :devirt-proto (nth devirt 1)
+                     :devirt-method (nth devirt 2))
+      prim (ann-ir :prim-op prim))))
 
 ;; What a call that happens leaves on record: its argument types for whole-program
 ;; inference, the fields it writes, what is wrong with it. What leaves the walk carries
@@ -772,6 +785,23 @@
     (note-call-writes! (:node c) args oares env)
     (check-call! c ats callee-t tenv env)))
 
+;; The callee of the call C: [r type], r its inference, nil for a var. A var's type is its
+;; value's from vtypes: a fn is :truthy, a def carries its inferred type.
+(defn- infer-callee [c tenv env]
+  (let [fnode (:fnode c)
+        r (cond (:var? c) nil
+                (own-name? fnode env) [:any fnode]   ; collected as a call, not an escape
+                :else (infer fnode tenv env))]
+    [r (if r (ty r) (var-entry (get env :vtypes) fnode))]))
+
+;; How the call C is arithmetic that answers a flonum, given operands of the types ATS:
+;; :fl when it can be an fl op (dbl-arith?), :generic when the generic op does
+;; (dbl-beside?), or nil.
+(defn- dbl-result [c ats]
+  (when (contains? dbl-arith-ops (:cn c))
+    (cond (dbl-arith? ats (:args c)) :fl
+          (dbl-beside? ats (:args c)) :generic)))
+
 (defn- infer-call
   "Everything else: type the args, collect the call (var callee) for whole-program
   inference, run the success-type check, and use the declared/estimated return type.
@@ -780,15 +810,8 @@
   end looks up the impl at emit time and calls it directly, skipping the registry
   dispatch (~19x cheaper). `c` is the call-shape of the node."
   [c tenv env]
-  (let [node (:node c) fnode (:fnode c) iscall-var (:var? c) args (:args c)
-        fr (cond iscall-var nil
-                 ;; a call by the fn's own name is collected, not an escape
-                 (own-name? fnode env) [:any fnode]
-                 :else (infer fnode tenv env))
-        fnode' (if iscall-var fnode (nd fr))
-        ;; the callee's value type: a var's from vtypes (a fn is :truthy, a def
-        ;; carries its inferred type), else the inferred type of the callee expr
-        callee-t (if iscall-var (var-entry (get env :vtypes) fnode) (ty fr))
+  (let [node (:node c) fnode (:fnode c) args (:args c)
+        [fr callee-t] (infer-callee c tenv env)
         ares (cast-claims c (infer-parts infer-arg args tenv env) env)
         ats (mapv ty ares)
         ;; the empty type of a callee or argument that never answers: the call never
@@ -796,34 +819,26 @@
         rs (if fr (into [fr] ares) ares)
         dead (after rs nil)]
     (when-not dead (note-call! c args ares ats callee-t tenv env))
-    (let [pm (and iscall-var (protocol-method-of env fnode))
+    (let [pm (when (:var? c) (protocol-method-of env fnode))
           devirt (devirt-target pm (:n c) ats)
-          ;; Annotate EVERY recognized protocol call with :proto/:method so the back
-          ;; end can build a per-site inline cache even at a megamorphic site (where
-          ;; the receiver joins to :any and devirt below doesn't fire). A monomorphic
-          ;; site additionally carries :devirt-type and takes the faster devirt path.
-          base (assoc-ir node :fn fnode' :args (nds args ares))
-          base (if pm (ann-ir base :proto (nth pm 0) :method (nth pm 1)) base)
-          cn (:cn c)
-          arith? (and cn (contains? dbl-arith-ops cn))
-          maybe-dbl (and arith? (dbl-arith? ats args))
-          dbl? (or maybe-dbl (and arith? (dbl-beside? ats args)))
-          [rt0 dl-link] (call-result-type c ats dbl? env)
+          dbl (dbl-result c ats)
+          [rt0 dl-link] (call-result-type c ats dbl env)
           ;; a direct call to a summarized fn: its summary instantiated at these
           ;; args. Not where a stamped return type links the call to a procedure
           ;; (dl-link), whose type is that procedure's.
-          sm (when-not (or dead dbl? dl-link) (callee-summary tenv env fnode))
-          rt (if sm (summary/call-result sm ats env node rt0) rt0)
-          base* (if maybe-dbl (assoc-ir base :args (dbl-operand-nodes base ares args)) base)
-          base* (if dl-link (ann-ir base* :dl-link dl-link) base*)
-          ;; a devirt site whose contagion clone returns :double types its
-          ;; return :double per-site — so a caller accumulator add over it
-          ;; fires dbl-arith? and lowers to fl+. global pm-rets is untouched;
-          ;; PIC/megamorphic sites (no rtype) never reach here.
-          devirt-double? (and devirt
-                              (clone-double-ret? (:unit env) (nth devirt 0) (nth devirt 1) (nth devirt 2)))
-          rt* (if devirt-double? :double rt)]
-      [(or dead rt*) (annotate-call-node c ares base* rt* dbl? devirt env)
+          sm (when-not (or dead dbl dl-link) (callee-summary tenv env fnode))
+          rt (cond
+               ;; a devirt site whose contagion clone returns :double types its
+               ;; return :double per-site — so a caller accumulator add over it
+               ;; fires dbl-arith? and lowers to fl+. global pm-rets is untouched;
+               ;; PIC/megamorphic sites (no rtype) never reach here.
+               (and devirt (clone-double-ret? (:unit env) devirt)) :double
+               sm (summary/call-result sm ats env node rt0)
+               :else rt0)
+          call (assoc-ir node :fn (if fr (nd fr) fnode)
+                              :args (if (= :fl dbl) (dbl-operand-nodes node ares args) (nds args ares)))]
+      [(or dead rt)
+       (annotate-call-node c ares call rt {:dbl dbl :pm pm :devirt devirt :dl-link dl-link} env)
        (if dead (said rs) (call-says c sm rs tenv))])))
 
 (defn- pred-fold-call? [c]
@@ -924,15 +939,17 @@
 (defn- infer-map [node tenv env]
   (let [pairs (get node :pairs) env-of (part-env env)
         rs (infer-parts (fn [x te _] (infer x te (env-of x))) (reduce into [] pairs) tenv env)
-        ks (take-nth 2 rs) vs (take-nth 2 (rest rs))
+        ;; F folded over each pair and what its key and its value came to
+        over (fn [f init]
+               (reduce (fn [acc i] (f acc (nth pairs i) (nth rs (* 2 i)) (nth rs (inc (* 2 i)))))
+                       init (range (count pairs))))
         ;; a map whose keys the program spells has those and no others
         t (if (every? (fn [pr] (scalar-const? (nth pr 0))) pairs)
-            (cap (mk-map (zipmap (map (fn [pr] (get (nth pr 0) :val)) pairs)
-                                 (map (fn [r] (erase-decl (ty r))) vs)))
+            (cap (mk-map (over (fn [m pr _ v] (assoc m (get (nth pr 0) :val) (erase-decl (ty v)))) {}))
                  type-depth)
             map-t)]
     [(after rs t)
-     (assoc-ir node :pairs (keep-mapped pairs (mapv (fn [pr k v] (keep-pair pr (nd k) (nd v))) pairs ks vs)))
+     (assoc-ir node :pairs (keep-mapped pairs (over (fn [out pr k v] (conj out (keep-pair pr (nd k) (nd v)))) [])))
      (said rs)]))
 
 ;; a vector or set literal: its element type is the join of its items' types. An
@@ -950,21 +967,22 @@
 (defn- dead-arm-env [env] (assoc env :diags (atom [])))
 
 ;; What holds once an `if` has answered, or its test did and an arm goes on for ever:
-;; what the arm that ran said, and the outcome that chose it. SAYS has what each outcome
-;; says and ARMS the arms' [type node' facts], nil for one that never runs. One that
-;; throws goes no further, so says nothing here: after (when-not (string? x) (throw e))
-;; x is a string.
-(defn- if-says [says arms]
-  (reduce either nil
-          (map (fn [facts r] (when-not (or (nil? r) (= :throws (ty r))) (both facts (or (fs r) {}))))
-               says arms)))
+;; what the arm that ran said, and the outcome that chose it. ON-TRUE and ON-FALSE are
+;; what each outcome says and THN and ELS the arms' [type node' facts], nil for one that
+;; never runs. One that throws goes no further, so says nothing here: after
+;; (when-not (string? x) (throw e)) x is a string.
+(defn- if-says [on-true on-false thn els]
+  (let [arm (fn [facts r] (when-not (or (nil? r) (= :throws (ty r))) (both facts (or (fs r) {}))))]
+    (either (arm on-true thn) (arm on-false els))))
 
 (defn- infer-if [node tenv env]
   (let [test (get node :test) shapes (get env :record-shapes)
         tr (infer test tenv env)
         tenv (learned tenv tr env)
-        says (branches tenv test)
-        nr (mapv (fn [facts] (refined tenv facts shapes)) says)   ; narrow a local in the proven branch
+        [on-true on-false] (branches tenv test)
+        ;; narrow a local in the proven branch
+        then-tenv (refined tenv on-true shapes)
+        else-tenv (refined tenv on-false shapes)
         ;; a test whose type says how it comes out picks its branch now: the
         ;; const-fold after inference drops the other one where the test has no
         ;; effect, so its type must not widen the if's. (if (seq? r) (… hash-map …) r)
@@ -976,19 +994,19 @@
              (nd tr))
         ;; an arm narrowing proves dead (refined's nil) is typed as one a
         ;; settled test leaves: its diagnostics dropped, its type not joined
-        then-dead? (or (false? settled) (nil? (nth nr 0)))
-        else-dead? (or (true? settled) (nil? (nth nr 1)))
+        then-dead? (or (false? settled) (nil? then-tenv))
+        else-dead? (or (true? settled) (nil? else-tenv))
         ;; an `if` a macro made, and nothing settles, chooses at run time (check level-at)
         env (if (and (get env :checking?) (get node :by-macro) (not (or then-dead? else-dead?)))
               (assoc env :chosen-by (get node :by-macro))
               env)
-        thn (infer (get node :then) (or (nth nr 0) tenv) (if then-dead? (dead-arm-env env) env))
-        els (infer (get node :else) (or (nth nr 1) tenv) (if else-dead? (dead-arm-env env) env))
+        thn (infer (get node :then) (or then-tenv tenv) (if then-dead? (dead-arm-env env) env))
+        els (infer (get node :else) (or else-tenv tenv) (if else-dead? (dead-arm-env env) env))
         t (cond then-dead? (nth els 0)
                 else-dead? (nth thn 0)
                 :else (join (nth thn 0) (nth els 0)))]
     [(after [tr] t) (assoc-ir node :test tn :then (nth thn 1) :else (nth els 1))
-     (said (if-says says [(when-not then-dead? thn) (when-not else-dead? els)]) [tr])]))
+     (said (if-says on-true on-false (when-not then-dead? thn) (when-not else-dead? els)) [tr])]))
 
 (defn- infer-do [node tenv env]
   (let [ss (get node :statements)
@@ -1065,9 +1083,9 @@
   (let [ptypes (param-types a seeds rebound (get env :record-shapes))
         ;; a (fn f [] …) self-reference shadows a same-named outer local; a fn's
         ;; own type is opaque to the lattice
-        opaque (filter some? [(get node :name) (get a :rest)])
-        pe (-> (into tenv (map (fn [nm] [nm :any])) opaque) (into ptypes)
-               (unbind (concat opaque (get a :params))))
+        opaque (fn [te nm] (if nm (bind (assoc te nm :any) nm nil) te))
+        pe (-> tenv (opaque (get node :name)) (opaque (get a :rest))
+               (into ptypes) (unbind (get a :params)))
         _ (when (get env :checking?) (report-dead-hints! a node env))
         br (infer (get a :body) pe env)
         ret (arity-ret a (ty br))]
@@ -1143,7 +1161,7 @@
         n (if cr (assoc-ir n :catch-body (nd cr)) n)
         n (if fr (assoc-ir n :finally (nd fr)) n)]
     [(after (if fr [fr] []) (if cr (join (ty br) (ty cr)) (ty br))) n
-     (outside-of (said (if-says [{} {}] [br cr]) (if fr [fr] [])) [(get node :catch-sym)])]))
+     (outside-of (said (if-says {} {} br cr) (if fr [fr] [])) [(get node :catch-sym)])]))
 
 ;; interop: infer the children (the default arm skips whole subtrees), and
 ;; stamp :target-type :str when the target PROVES a string — a local typed
@@ -1229,6 +1247,9 @@
     (note-field-writes! env node (fn [shapes] (new-writes (get node :class) (arg-tys ares) shapes)))
     [(after ares :any) (assoc-ir node :args (nds (get node :args) ares)) (said ares)]))
 
+(defn- infer-interop [node tenv env]
+  (if (= :host-new (get node :op)) (infer-host-new node tenv env) (infer-host-call node tenv env)))
+
 ;; A node with no arm in infer: its children walked, its own type :any. No rule here
 ;; says which of them run, so what they say of the locals is dropped.
 (defn- infer-children [node tenv env]
@@ -1263,9 +1284,8 @@
     :fn (infer-fn node tenv env)
     :def (infer-def node tenv env)
     :try (infer-try node tenv env)
-    :host-call (infer-host-call node tenv env)
+    (:host-call :host-new) (infer-interop node tenv env)
     :coerce (infer-coerce node tenv env)
-    :host-new (infer-host-new node tenv env)
     ;; Anything with no arm above. Answering :any is right — this pass has no
     ;; opinion on the node's own type — but the node must still be WALKED, or
     ;; nothing inside it is annotated and every record read and every numeric op

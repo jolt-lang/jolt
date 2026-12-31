@@ -153,8 +153,8 @@
     (loop [i 0]
       (when (< i n)
         (let [domain (domain-at sig i n)
-              [level t is] (when domain (finding c domain arg-types i tenv))]
-          (when level
+              [level t is :as found] (when domain (finding c domain arg-types i tenv))]
+          (when found
             (emit-diag! env level node
                         {:op (get fnode :name) :argpos i :type (type-name t)
                          :msg (str "`" (fn-name fnode) "` requires " (get domain :need) ", but "

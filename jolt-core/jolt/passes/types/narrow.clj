@@ -73,13 +73,15 @@
   "TENV where FACTS (jolt.passes.outcomes) hold of its locals, or nil when they cannot, so
   that a branch under them never runs."
   [tenv facts shapes]
-  (when facts
-    (reduce-kv (fn [te nm fact]
-                 (let [cur (get te nm :any) t (narrowed cur fact shapes)]
-                   (cond (nil? t) (reduced nil)
-                         (= t cur) te
-                         :else (typed-by (assoc te nm t) nm (get fact :by)))))
-               tenv (spread tenv facts))))
+  (cond
+    (nil? facts) nil
+    (zero? (count facts)) tenv
+    :else (reduce-kv (fn [te nm fact]
+                       (let [cur (get te nm :any) t (narrowed cur fact shapes)]
+                         (cond (nil? t) (reduced nil)
+                               (= t cur) te
+                               :else (typed-by (assoc te nm t) nm (get fact :by)))))
+                     tenv (spread tenv facts))))
 
 ;; --- declared ^Record params ------------------------------------------------
 ;; A ^Record hint the program wrote (:uphints) is a declaration, not a proof:

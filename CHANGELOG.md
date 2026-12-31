@@ -113,6 +113,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   much of `x` as `(if (string? x) ..)` does, and of another local bound to the same value.
   An optimized build reads a record's fields under `(instance? Point p)` without a check,
   and arithmetic under `(instance? Double x)` runs on floats.
+- **A local is typed by the calls that took it.** Once `(inc x)` has returned `x` is a
+  number, so `(do (println (inc x)) (count x))` is an error, and its message names the
+  line of the call that settled it.
+- **Code that never returns no longer hides a type.** The value of `(if ok 1.5 (throw e))`
+  is a float, as is that of a `case` with no default whose arms are floats and of a `try`
+  whose handler throws, so an optimized build runs what uses it on floats, and
+  `(count (if ok (inc x) (throw e)))` is an error. The variables of a loop keep the types
+  they settle at.
 - **`gpu/read` and `gpu/read-into!` are up to 22x faster on Vulkan** where the
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into
@@ -159,6 +167,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`with-redefs` could crash a `--no-direct-link` build.** Where a fn always answered a
+  float, the code around its call took whatever `with-redefs` had put in its place to
+  answer one too: a record read as a meaningless number, and an integer killed the
+  process. The answer is checked there now.
 - **`map?` and `coll?` were true of a deftype with a method named `without`, `cons` or
   `first`**, whatever protocol or interface it belonged to. They ask what the type
   implements, as `associative?` and `find` do now.

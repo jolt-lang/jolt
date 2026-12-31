@@ -47,7 +47,7 @@
             [jolt.analyzer.diagnostics :refer [*positioned-form-box* *expansion-box*
                                                *macro-run-box* analysis-error
                                                resolve-error as-analysis-diagnostic
-                                               current-form-position deny-private
+                                               current-form-position made-from made-call deny-private
                                                deny-macro-value check-def-form]]
             [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
                                          init-proves-hint add-hint tag->nkind ahint-of
@@ -851,19 +851,6 @@
 ;; gives the case the type its other arms share.
 (defn- case-arm [form node]
   (if (and (= :throw (get node :op)) (not= "do" (head-name form))) (assoc node :case-arm true) node))
-
-;; What a macro made has no position of its own, but for the expansion itself, which has
-;; the call's (:made in env, analyze-macro-call). Its node says which written form it is
-;; made from. The checker holds a program to the calls it wrote, and which of a macro's
-;; own a run gets to is the macro's to say (jolt.passes.types.check level-at).
-(defn- made-from [env form node]
-  (if (and (form-line form) (not (identical? form (:made env))))
-    node
-    (assoc node :by-macro (or (get node :pos) (current-form-position) true))))
-;; A call of a fn the macro names, (clojure.core/format x). In the (inc x) that -> makes
-;; of inc the program names the fn, and the call is as good as written.
-(defn- made-call [env head form node]
-  (if (and (form-sym? head) (form-sym-ns head)) (made-from env form node) node))
 
 ;; 2 or 3 argument forms only (spec 03-special-forms X1)
 (defn- analyze-if [ctx form items env]
