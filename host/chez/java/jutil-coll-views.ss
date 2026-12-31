@@ -379,7 +379,12 @@
                         (jolt-with-mutex hmv-seq-mu (set! hmv-seq-seen (cons (cons t e) hmv-seq-seen))))
                       e)))))))
 (define (hmv-view-mc v) (hm-mc (hmv-map v)))
-(register-seq-arm! hmv-view-elems (lambda (v) (jutil-ff-seq/mc v ((hmv-view-elems v) v) hmv-view-mc)))
+;; a view that has a seq of its own: TAG's is (PART view), a pair in the table
+(define (register-view-seq! tag part) (hashtable-set! hmv-seq-elems tag (cons 'seq part)))
+(register-seq-arm! hmv-view-elems
+  (lambda (v)
+    (let ((e (hmv-view-elems v)))
+      (if (pair? e) ((cdr e) v) (jutil-ff-seq/mc v (e v) hmv-view-mc)))))
 ;; IdentityHashMap compares by reference wherever the JDK's uses ==: replace's
 ;; old value, and equals, which holds a map whose mappings are the same objects
 ;; (an IdentityHashMap's, or any map's entries matched by identity on both key

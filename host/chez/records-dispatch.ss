@@ -515,7 +515,7 @@
              (let ((el (pvec-nth-in-range v i)))
                (set-car! c (fx+ i 1))
                el)
-             (throw-jvm (quote NoSuchElementException) "iterator exhausted"))))
+             (throw-jvm (quote NoSuchElementException) jolt-nil))))
       ((cseq? c)
        (let ((v (cseq-first c))
              (t (cseq-tail c)))
@@ -532,12 +532,12 @@
              (else (jolt-rest c))))
          v))
       ((or (jolt-nil? c) (empty-list-t? c))
-       (throw-jvm (quote NoSuchElementException) "iterator exhausted"))
+       (throw-jvm (quote NoSuchElementException) jolt-nil))
       (else
        (let ((s (jolt-seq c)))
          (if (jolt-nil? s)
              (begin (jiterator-cur-set! obj jolt-nil)
-                    (throw-jvm (quote NoSuchElementException) "iterator exhausted"))
+                    (throw-jvm (quote NoSuchElementException) jolt-nil))
              (let ((v (jolt-first s)))
                (jiterator-cur-set! obj (jolt-rest s))
                v)))))))
@@ -1487,17 +1487,8 @@
      (list (jolt-nth obj 0)))
     ((and (jolt-map-entry? obj) (or (string=? name "val") (string=? name "getValue")))
      (list (jolt-nth obj 1)))
-    ;; java.util.Map views: keySet (a Set), values (a Collection), entrySet.
-    ((and (jolt-map? obj) (string=? name "keySet"))
-     (list (apply jolt-hash-set (seq->list (jolt-keys obj)))))
-    ((and (jolt-map? obj) (string=? name "values"))
-     (list (apply jolt-vector (seq->list (jolt-vals obj)))))
-    ;; A defrecord's entrySet is (set this) on the JVM, a PersistentHashSet in
-    ;; hash order; any other map's iterates in the map's own order. Jackson walks
-    ;; a record through it, so jsonista writes record fields in this order.
-    ((and (jolt-map? obj) (string=? name "entrySet") (jrec-record? obj))
-     (list (apply jolt-hash-set (seq->list (jolt-seq obj)))))
-    ((and (jolt-map? obj) (string=? name "entrySet")) (list (jolt-seq obj)))
+    ((and (jolt-map? obj) (member name '("keySet" "values" "entrySet")))
+     (list (if (jrec-record? obj) (rd-record-view obj name) (persistent-map-view obj name))))
     ;; (.spliterator coll): the host builds it (jutil-coll-views.ss on Chez)
     ((and (string=? name "spliterator") persistent-spliterator-hook) (list (persistent-spliterator-hook obj)))
     ;; (.reduce coll f) is clojure.lang.IReduce's, (.reduce coll f init)
@@ -1517,6 +1508,7 @@
     ;; methods jolt had no interop for, after every older clause so this
     ;; string=? chain costs the earlier methods what it always did
     ((string=? name "entryAt") (dot-coll-has! obj name args dck-assoc) (list (dot-coll-core "find" obj (car args))))
+    ((and (string=? name "setValue") (jolt-map-entry? obj)) (throw-jvm (quote UnsupportedOperationException) jolt-nil))
     ((or (string=? name "indexOf") (string=? name "lastIndexOf"))
      (and (dot-coll-builtin! obj name args dck-list)
           (list (or (dot-coll-index-of obj (car args) (string=? name "lastIndexOf")) -1))))
@@ -2138,6 +2130,21 @@
          (cond ((string? c) c) ((vector? c) (proxy-class-name-hook x)) (else #f)))))
 ;; A persistent collection's java.util.Spliterator, or #f on a host that models none.
 (define persistent-spliterator-hook #f)
+;; java.util.Map's keySet, values and entrySet. A defrecord writes (set (keys this)),
+;; (vals this) and (set this): Jackson walks a record through entrySet, so jsonista
+;; writes its fields in hash order.
+(define (rd-record-view r name)
+  (cond ((string=? name "keySet") (apply jolt-hash-set (seq->list (jolt-keys r))))
+        ((string=? name "values") (jolt-vals r))
+        (else (apply jolt-hash-set (seq->list (jolt-seq r))))))
+;; Any other persistent map's are views over it (java/apersistent-map.ss on Chez);
+;; without them, collections of the same elements in the map's own order.
+(define persistent-map-view
+  (lambda (m name)
+    (cond ((string=? name "keySet") (apply jolt-hash-set (seq->list (jolt-keys m))))
+          ((string=? name "values") (apply jolt-vector (seq->list (jolt-vals m))))
+          ((jolt-nil? (jolt-seq m)) jolt-empty-list)
+          (else (jolt-seq m)))))
 ;; Placing a reify form's class in the class graph is the host's (the Chez half
 ;; installs it with the graph, proxy.ss); a host without one keeps just the name.
 (define reify-class-graph-hook (lambda (name ifaces) #f))
