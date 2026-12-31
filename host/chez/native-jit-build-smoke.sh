@@ -57,12 +57,19 @@ if [ $have_cc = 1 ]; then
   case "$got" in "jit false
 known 14.0
 made UnsupportedOperationException: "*--jit*) ;; *) fail "a binary without --jit says how to get one" "$got" ;; esac
-  # a compiler with flags after it, as JN_NO_CPU_CLONES is turned on
-  (JOLT_CC="cc -DJN_NO_CPU_CLONES"; export JOLT_CC; build known app.regions) ||
-    fail "JOLT_CC with flags" "$(tail -20 "$work/known.log")"
-  same "JOLT_CC may carry flags" "15.0 49 integer overflow
+  # JOLT_CC goes into shell commands: flags after the compiler, as JN_NO_CPU_CLONES
+  # is turned on, and a path with a space in it, quoted or as it is
+  mkdir "$work/c c"
+  printf '#!/bin/sh\nexec cc "$@"\n' >"$work/c c/cc"
+  chmod +x "$work/c c/cc"
+  (JOLT_CC="'$work/c c/cc' -DJN_NO_CPU_CLONES"; export JOLT_CC; build known app.regions) ||
+    fail "JOLT_CC quoted, with flags" "$(tail -20 "$work/known.log")"
+  same "JOLT_CC may be a quoted path with flags after it" "15.0 49 integer overflow
 regions (:linked)" "$(run known)"
-  built spec app.spec
+  (JOLT_CC="$work/c c/cc"; export JOLT_CC; build spec app.spec) ||
+    fail "JOLT_CC with a space in its path" "$(tail -20 "$work/spec.log")"
+  grep -q 'compiled 1 native region' "$work/spec.log" ||
+    fail "JOLT_CC may be a path with a space in it" "$(cat "$work/spec.log")"
   same "a specialized region without a JIT runs as written" "3.0 variants 0" "$(run spec)"
   [ "$(size spec)" -lt $(($(size known) + 2000000)) ] ||
     fail "a :specialize region keeps the compiler in a binary with no JIT ($(size spec) bytes, $(size known) without it)"
@@ -86,6 +93,12 @@ built noccmake app.main --jit
 same "--jit needs no C compiler" "$(printf '%s\n' "$answers" | sed 's/^how .*/how (:jit)/')" "$(run noccmake)"
 if build refused app.regions --no-jit; then fail "--no-jit without a C compiler still built"
 else grep -q 'C compiler' "$work/refused.log" || fail "--no-jit names what is missing" "$(cat "$work/refused.log")"; fi
+if build library app.regions --library; then fail "--library without a C compiler still built"
+else
+  grep -q -e '--library links' "$work/library.log" || fail "--library names what is missing" "$(cat "$work/library.log")"
+  # said before anything is compiled, not after
+  grep -q 'compiling' "$work/library.log" && fail "--library finds out late" "$(cat "$work/library.log")"
+fi
 unset JOLT_CC
 
 [ $fails = 0 ] || { echo "native-jit-build smoke: $fails failure(s)"; exit 1; }

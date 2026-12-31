@@ -190,10 +190,15 @@
 ;; had the problem: provision-chez.sh builds it with the absolute CC=$(GCC), and
 ;; the Makefile now exports JOLT_CC with that same GCC. Same shape as JOLT_CHEZ,
 ;; which hands down the Chez make selected rather than whatever is on PATH.
+;;
+;; The value is spliced into shell commands as it stands, so it may be a program and
+;; its flags ("cc -DJN_NO_CPU_CLONES", "zig cc -target ..."). One that as a whole
+;; names a program is that program, spaces and all ("C:/Program Files/LLVM/bin/clang").
 (define (bld-cc)
-  (if (bld-cross?)
-      (or (bld-env-override "JOLT_TARGET_CC") "cc")
-      (or (bld-env-override "JOLT_CC") "cc")))
+  (let ((cc (or (bld-env-override (if (bld-cross?) "JOLT_TARGET_CC" "JOLT_CC")) "cc")))
+    (if (and (exists char-whitespace? (string->list cc)) (jolt-which cc))
+        (bld-sh-quote cc)
+        cc)))
 (define (bld-arch-flag) (if (bld-cross?) (or (getenv "JOLT_TARGET_ARCH_FLAG") "") ""))
 
 ;; Is the host's libc bionic (Android)? No Chez tag says it — Android builds as
@@ -423,16 +428,15 @@
             ""))
       ""))
 
-;; Whether the compiler (bld-cc) names is there. It is spliced into commands as it
-;; stands, so it may be a program and flags ("cc -DJN_NO_CPU_CLONES", "zig cc
-;; -target ..."): the program is what to look for.
+;; Whether the compiler (bld-cc) names is there: the first word of the command, as the
+;; shell reads it. No shell, no compiler: nothing could run it.
 ;; macOS has /usr/bin/cc whether or not the command line tools it runs are there;
 ;; without them, running it only opens the installer.
 (define (bld-have-cc?)
-  (let ((path (or (jolt-which (bld-cc)) (jolt-which (bld-first-field (bld-cc))))))
-    (and path
+  (let ((path (bld-capture (list "sh" "-c" (string-append "set -- " (bld-cc) "; command -v \"$1\"")))))
+    (and (not (string=? path ""))
          (or (not bld-osx?)
-             (not (string=? (path-parent path) "/usr/bin"))
+             (not (equal? (path-parent path) "/usr/bin"))
              (let-values (((status out) (jolt-run-capture '("xcode-select" "-p"))))
                (eqv? status 0))))))
 
@@ -3142,10 +3146,11 @@
            (and (bld-signable) (not (bld-embedded-kernel?)))
            (not (jolt-embedded-bytes "stub/launcher")))
     (bld-check-toolchain))
-  (when (and (bld-signable) (not library?) (not (bld-cross?)) (bld-embedded-kernel?)
-             (not (bld-have-cc?)))
+  (when (and (or library? (and (bld-signable) (bld-embedded-kernel?)))
+             (not (bld-cross?)) (not (bld-have-cc?)))
     (error 'jolt-build
-      "--signable links the executable with a C compiler (JOLT_CC, or cc on PATH); install one (on macOS: xcode-select --install)."))
+      (string-append (if library? "--library links the shared object" "--signable links the executable")
+                     " with a C compiler (JOLT_CC, or cc on PATH); install one (on macOS: xcode-select --install).")))
   ;; Static natives have to be loaded into this HOST process while the app is
   ;; emitted, so a target-architecture archive cannot be supported merely by
   ;; handing it to the target linker. Refuse before bld-preload-static-natives!
