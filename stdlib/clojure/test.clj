@@ -73,7 +73,8 @@
   (reset! ctx-stack [])
   (reset! registry [])
   (doseq [n (all-ns)
-          :when (some (meta n) [::once-fixtures ::each-fixtures])]
+          :let [m (meta n)]
+          :when (or (::once-fixtures m) (::each-fixtures m))]
     (alter-meta! n dissoc ::once-fixtures ::each-fixtures)))
 
 (defn- ctx-str []
