@@ -2518,19 +2518,18 @@
    :check :prose
    :why "the jolt side is the host libm's answer, which differs between macOS, glibc, musl and Windows; the JVM side differs between CPUs for the intrinsics"
    :note "Chosen for speed: an fdlibm port in Scheme made Math calls 1.3x to 20x slower. sqrt, cbrt, log10, hypot, expm1, log1p, IEEEremainder, toRadians and toDegrees match JDK 21 bit for bit. java.util.Random.nextGaussian takes StrictMath.log, so a seeded Random's gaussians can differ in the last digit the same way; the draws it consumes, and so every later value, are the JVM's."}
-  ;; double? is a native op (op_registry.clj), so a direct call compiles to the
-  ;; flonum test rather than a load of the var: the numeric pass reads it as a
-  ;; type test that narrows its operand to :double, which is what lets a
-  ;; (if (double? x) …) branch take the fl ops. Clojure's double? is a plain defn
-  ;; with no :inline, so rebinding the var reaches every caller there.
+  ;; A native op (op_registry.clj): the name compiles to the op, not to a load of the
+  ;; var, which makes these calls cheap and lets the numeric pass take
+  ;; (if (double? x) ...) as a type test. The JVM inlines its arithmetic the same way,
+  ;; and calls every other fn through the var.
   {:category :impl-detail
-   :behavior "(with-redefs [double? f] (double? x)), a rebinding of double? seen by a direct call"
+   :behavior "(with-redefs [first f] (first x)), a rebinding of a clojure.core fn that jolt compiles to a native op"
    :jvm "the call goes through the var, so it answers what f does"
-   :jolt "the call is compiled to the native flonum test, so it answers whether x is a double"
-   :check {:expr "(with-redefs [double? (constantly true)] (double? \"x\"))"
-           :jvm "true"
-           :jolt "false"}
-   :note "A higher-order use, (mapv double? xs), answers the same way."}
+   :jolt "the call is the op, so it answers what first does"
+   :check {:expr "(let [f (constantly :f)] [(with-redefs [first f] (first [1])) (with-redefs [conj f] (conj [1] 2)) (with-redefs [double? f] (double? 1)) (with-redefs [identity f] (mapv identity [1 2]))])"
+           :jvm "[:f :f :f [:f :f]]"
+           :jolt "[1 [1 2] false [1 2]]"}
+   :note "These are apply, assoc, chunked-seq?, concat, conj, cons, contains?, dissoc, double?, drop, empty?, even?, ex-info, filter, first, hash-map, hash-set, identity, into, keys, last, list, map, mod, next, not, odd?, peek, pop, range, reduce, reduce-kv, remove, rest, reverse, seq, some?, take, vals and vector, distinct?, find and not= of two arguments, and the calls of the arithmetic, comparison and bit fns, get, identical? and nth that the JVM does not inline. A name passed as a value is the op too."}
   ;; A fn used as a Comparator: AFunction.compare takes the intValue of a
   ;; numeric result, so a long difference past the int range wraps (4294967296
   ;; is 0 as an int) and a fraction truncates to 0, "equal". jolt orders by the
