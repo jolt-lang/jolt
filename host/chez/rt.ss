@@ -1781,8 +1781,6 @@
       "dev"))
 
 ;; --- rt arithmetic / logic shims (named in the emitter's native-ops) ----------
-(define (jolt-inc x) (+ (jolt-need-num x) 1))
-(define (jolt-dec x) (- (jolt-need-num x) 1))
 ;; longCast/doubleCast coerce a primitive-hinted parameter or return: ^long
 ;; truncates a flonum toward zero and passes an exact integer through, ^double
 ;; widens any number. The hint is a promise the body's fx*/fl* ops rely on, so a

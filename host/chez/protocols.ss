@@ -808,6 +808,19 @@
   (lambda args
     (throw-jvm 'ClassCastException
                (string-append "class java.lang.Class cannot be cast to class clojure.lang.IFn (" tag ")"))))
+;; fn? is (instance? clojure.lang.Fn x) on the JVM, so a deftype or reify that
+;; declares the Fn marker answers true too, as instance? already does here
+;; (own-type-declares? is records-interop.ss's, loaded later), and a type's token is
+;; no fn. Every token runs the one code object of the lambda above, so a procedure
+;; that runs another is a fn without a look in the table. Where procedures answer no
+;; code (Gambit) each is looked up.
+(define jolt-fn?
+  (let ((token-code (sa-procedure-code (make-type-token ""))))
+    (lambda (x)
+      (if (procedure? x)
+          (not (and (eq? (sa-procedure-code x) token-code) (deftype-ctor-tag x)))
+          (own-type-declares? "clojure.lang.Fn" x)))))
+(def-var! "clojure.core" "fn?" jolt-fn?)
 ;; the constructor of the type TOKEN names: what (Name. ...) calls and ->Name holds
 (define (deftype-factory token)
   (hashtable-ref class-ctors-tbl (deftype-ctor-tag token) #f))

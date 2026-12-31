@@ -299,6 +299,14 @@
 (define (sa-bignum-s64? x)
   (and (>= x -9223372036854775808) (<= x 9223372036854775807)))
 (define (sa-hi32->flonum h) (##ieee754-64->flonum (* h 4294967296)))
+;; (sa-record-rtd x): x's exact record type, the same object for every record of
+;; it, or #f when x is no record. A record is #(type-id field ...) here
+;; (prelude-shims.ss).
+(define (sa-record-rtd x)
+  (and (vector? x)
+       (fx> (vector-length x) 0)
+       (let ((id (vector-ref x 0)))
+         (and (fixnum? id) (table-ref jolt-record-id-table id #f)))))
 ;; (sa-define-sourced-syntax name transformer): define-syntax. Gambit's frames
 ;; carry no return-point source a sampler reads, so there is nothing to carry.
 (define-syntax sa-define-sourced-syntax

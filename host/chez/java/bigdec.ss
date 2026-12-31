@@ -445,13 +445,13 @@
 ;; with a bigdec arm. Every arithmetic position (call, value, higher-order)
 ;; funnels through these, so contagion and *math-context* rounding apply
 ;; uniformly. min/max need no arm: the generic jolt-min2 compares through
-;; jolt-num-cmp-slow and returns the original operand.
+;; jolt-num-cmp and returns the original operand.
 ;; Slow-hook arms are registered through the core's register-num-arm! (seq.ss) —
 ;; bigdec never mutates a core var directly. jbd-num-arm registers a binary arm:
 ;; handler runs when either operand is a BigDecimal, otherwise the chain
-;; declines to prev.
-(register-num-arm! 'num-slow?
-  (lambda (prev) (lambda (x) (or (jbigdec? x) (prev x)))))
+;; declines to prev. The other operand is one too, or a number of Chez's: the ops
+;; take a Float, an atomic or a proxy as the number it stands for first.
+(register-num-kind! (record-type-descriptor jbigdec) #t #f)
 (define (jbd-num-arm op handler)
   (register-num-arm! op
     (lambda (prev)
@@ -485,31 +485,18 @@
         (let* ((bb (jbd-coerce b))
                (m (jbd-int-rem (jbd-coerce a) bb)))
           (if (or (jbd-zero? m) (eq? (jbd-neg? m) (jbd-neg? bb))) m (jbd-mc-round (jbd2+ m bb)))))))
+;; the one-operand ops
+(define jbd-one (make-jbigdec 1 0))
+(define (jbd-num-arm1 op handler)
+  (register-num-arm! op (lambda (prev) (lambda (x) (if (jbigdec? x) (handler x) (prev x))))))
 ;; unary minus is Numbers.negate, so a BigDecimal keeps its scale and rounds
 ;; under *math-context*
-(register-num-arm! 'negate-slow
-  (lambda (prev) (lambda (x) (if (jbigdec? x) (jbd-mc-round (jbd-negate x)) (prev x)))))
-;; unary shims: inc/dec and the sign predicates take a bigdec arm. Registration
-;; updates call-position references; the re-def-var! updates the var cell AND
-;; claims the wrapped proc's class name before the prelude's inc'/dec' aliases
-;; are defined ((type inc) stays clojure.core$inc — first def wins in the class
-;; registry).
-(define jbd-one (make-jbigdec 1 0))
-(register-num-arm! 'inc (lambda (prev) (lambda (x) (if (jbigdec? x) (jbd-mc-round (jbd2+ x jbd-one)) (prev x)))))
-(register-num-arm! 'dec (lambda (prev) (lambda (x) (if (jbigdec? x) (jbd-mc-round (jbd2- x jbd-one)) (prev x)))))
-(register-num-arm! 'zero? (lambda (prev) (lambda (x) (if (jbigdec? x) (jbd-zero? x) (prev x)))))
-(register-num-arm! 'pos? (lambda (prev) (lambda (x) (if (jbigdec? x) (jbd-pos? x) (prev x)))))
-(register-num-arm! 'neg? (lambda (prev) (lambda (x) (if (jbigdec? x) (jbd-neg? x) (prev x)))))
-;; a BigDecimal IS a number (java.lang.Number): extend the number? native so the
-;; predicate — and everything defined over it (num, =='s guard) — accepts it.
-;; The compiled fast paths test Chez number? directly and are unaffected.
-(register-num-arm! 'number? (lambda (prev) (lambda (x) (if (jbigdec? x) #t (prev x)))))
-(def-var! "clojure.core" "number?" jolt-number?)
-(def-var! "clojure.core" "inc" jolt-inc)
-(def-var! "clojure.core" "dec" jolt-dec)
-(def-var! "clojure.core" "zero?" jolt-zero?)
-(def-var! "clojure.core" "pos?" jolt-pos?)
-(def-var! "clojure.core" "neg?" jolt-neg?)
+(jbd-num-arm1 'negate-slow (lambda (x) (jbd-mc-round (jbd-negate x))))
+(jbd-num-arm1 'inc-slow (lambda (x) (jbd-mc-round (jbd2+ x jbd-one))))
+(jbd-num-arm1 'dec-slow (lambda (x) (jbd-mc-round (jbd2- x jbd-one))))
+(jbd-num-arm1 'zero?-slow (lambda (x) (jbd-zero? x)))
+(jbd-num-arm1 'pos?-slow (lambda (x) (jbd-pos? x)))
+(jbd-num-arm1 'neg?-slow (lambda (x) (jbd-neg? x)))
 
 ;; rationalize: reference Clojure goes through BigDecimal.valueOf(double) — the
 ;; SHORTEST decimal print of the double, not its exact binary value — so

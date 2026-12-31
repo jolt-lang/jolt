@@ -369,6 +369,14 @@
 ;;                      reduce resolved its own source's class against the protocol,
 ;;                      3.5x a small list's whole reduce.
 ;;
+;;   inc-value          a number fn called as a value (map inc, every? pos?) asked
+;;   pos-value          of its operand whether it is a Float, a BigDecimal, an
+;;   number-value       atomic or a proxy of Number, one call per kind, before it
+;;   fn-value           looked at the fixnum. The kinds are one table now, read
+;;                      only for what is no Scheme number (seq.ss jolt-num-kind).
+;;                      Each row's reference is a fn as cheap called the same way:
+;;                      1.0, 1.0, 1.7 and 1.1 after, 1.8, 1.9, 3.4 and 2.7 before.
+;;
 ;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
 ;;                      class name and walked the class graph on every call,
 ;;                      ~4x a String hit. The site reads a primitive array's kind
@@ -768,6 +776,29 @@
 (def ^:private gate-inst-s "x")
 (def ^:private gate-inst-n 1)
 (def ^:private gate-inst-bytes (byte-array 1))
+
+;; Number fns called the way library code calls them, as values, so no site of the
+;; compiler's own can answer. In a fn of its own, as judge-library-steps! is.
+(def ^:private gate-longs (vec (range 1 101)))
+(def ^:private gate-a-fn (fn [x] x))
+(defn- judge-number-steps! []
+  (judge! "inc-value"
+          #(dotimes [_ 6000] (mapv identity gate-longs))
+          #(dotimes [_ 6000] (mapv inc gate-longs))
+          1.5)
+  (judge! "pos-value"
+          #(dotimes [_ 6000] (every? some? gate-longs))
+          #(dotimes [_ 6000] (every? pos? gate-longs))
+          1.5)
+  (let [f gate-a-fn string? string? fn? fn? number? number?]
+    (judge! "number-value"
+            #(dotimes [_ 600000] (string? nil))
+            #(dotimes [_ 600000] (number? nil))
+            2.4)
+    (judge! "fn-value"
+            #(dotimes [_ 600000] (string? f))
+            #(dotimes [_ 600000] (fn? f))
+            1.8)))
 
 ;; In a fn of its own: try-deep's reading depends on how much stack -main's frame
 ;; takes above it (1.74 -> 2.95 on x86 CI with these rows written there).
@@ -1398,6 +1429,7 @@
             8.0))
 
   (judge-library-steps!)
+  (judge-number-steps!)
 
   (judge! "aget-untyped"
           #(dotimes [_ 2000] (gate-scan-hinted gate-scan-bytes))

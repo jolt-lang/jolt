@@ -16,8 +16,7 @@
 ;; JVM too: an array map takes two atomics holding 5 for one key, a hash map for two,
 ;; but for the 1 time in 32 that their hashes share a slot.
 ;;
-;; Every operation reads the object once. Before float.ss, whose arms are asked
-;; first then: a Float is the one with arithmetic worth hurrying.
+;; Every operation reads the object once.
 
 ;; ---- an atomic --------------------------------------------------------------------
 (define (atomic-number-value x) (unbox (atomic-box x)))
@@ -56,15 +55,19 @@
         ((number-proxy-big-integer? x) (reify-delegate x))
         ((and (not (integer? other)) (number-proxy-big-decimal? x)) (jolt-rationalize (reify-delegate x)))
         (else #f)))
-;; the number X does arithmetic as, beside OTHER; X itself when it is no such object
-(define (number-object-operand x other)
-  (cond ((atomic-number? x) (atomic-number-value x))
-        ((not (number-proxy? x)) x)
-        ((jolt-floating? other) (number-proxy-double x))
+;; the number a proxy does arithmetic as, beside OTHER
+(define (number-proxy-operand x other)
+  (cond ((jolt-floating? other) (number-proxy-double x))
         ((number-proxy-exact x other))
         (else (number-proxy-long x))))
+;; ...and either of them; X itself when it is no such object
+(define (number-object-operand x other)
+  (cond ((atomic-number? x) (atomic-number-value x))
+        ((number-proxy? x) (number-proxy-operand x other))
+        (else x)))
 
-(register-boxed-number-arms! number-object? number-object-operand)
+(register-num-kind! (record-type-descriptor jhost) atomic-number? (lambda (x other) (atomic-number-value x)))
+(register-num-kind! (record-type-descriptor jreify) number-proxy? number-proxy-operand)
 
 ;; RT.longCast reads a Number it does not know through doubleValue, so past 2^53 the
 ;; JVM's (long an-atomic) rounds; the exact value is answered here, as
