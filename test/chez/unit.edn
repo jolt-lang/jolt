@@ -6178,7 +6178,7 @@
        :write-close (ask 8000 #(.write (:out %) 1) #(.close (:out %)))
        :read (ask 150 #(.read (:in %)) #(.read (:in %) (byte-array 3)))
        :read-close (ask 8000 #(.read (:in %)) #(.close (:in %)))}))"
-  :expected "{:write [:waits [:write] [:write]] :write-close [:at-once [:write :close] []] :read [:waits [:read] [:read]] :read-close [:at-once [:read :close] []]}"}
+  :expected "{:write [:waits [:write] [:write]], :write-close [:at-once [:write :close] []], :read [:waits [:read] [:read]], :read-close [:at-once [:read :close] []]}"}
  {:suite "io / a stream several threads use" :label "go blocks share a writer over a stream of the program's whose write waits"
    :expected "true"
    :expr "(do (require '[clojure.core.async :as a])

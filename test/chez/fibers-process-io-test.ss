@@ -571,7 +571,7 @@
   ;; --- 9. a shut under a PARKED write short-circuits on the closed? flag ---
   ;; The stream's own close waits for the write, as the JVM's does (corpus "io / a
   ;; stream several threads use"). What shuts the port under it is the child's exit
-  ;; (proc-shut-stdin!), called here while the child lives.
+  ;; (proc-status-look), whose steps are taken here while the child lives.
   (at! "9. shut-while-parked-write (closed short-circuit)")
   (printf "\n== 9. shutting a pipe-write port while a fiber is parked on it takes the closed short-circuit ==\n")
   ;; Check 8's fill-the-pipe setup, minus the drain: cat's own stdout is never
@@ -604,7 +604,8 @@
     (wait-until (lambda () (eq? (jolt-fiber-state f9) 'parked)) 15.0
                 "9. the pipe-write fiber parked (the pipe filled)"))
   (ok "9. the oversized write parked the fiber once the pipe filled" f9-parked)
-  (proc-shut-stdin! (ev "(:proc p9)"))
+  (proc-streams-at-exit! (ev "(:proc p9)") #t)
+  (proc-fd-settle!)
   (set! f9-done
     (wait-until (lambda () (eq? (jolt-fiber-state f9) 'done)) 10.0
                 "9. the parked write left 'parked after the port was shut"))
