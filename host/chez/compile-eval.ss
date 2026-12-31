@@ -955,19 +955,18 @@
 ;; keeping def position stamping and the rest of its macro arm, but each
 ;; expander runs once, as in Compiler.eval. They run through the analyzer's own
 ;; jolt.analyzer.objx/expand-1-top (looked up once the analyzer is loaded), so in the
-;; context it would run them in. An expander that throws ends the chain short,
-;; and the analyzer runs it again to report the error with its source position.
+;; context it would run them in. An expander that throws ends the chain, with what
+;; it raised for its expansion (hc-raised): the analyzer raises that in turn, to
+;; report the error with its source position.
 ;; The expansion runs in a name frame of its own, seeded from the form: what it
 ;; mints (defrecord's gensyms) ends up in the children's text, which must not
 ;; depend on what ran before. Only the expansion: the children compile in frames
 ;; of their own and run outside any.
 (define ce-expand-1-top-cell #f)
-;; Returned for an expander that threw: a macro may expand to #f itself.
-(define ce-expand-failed (list 'expand-failed))
 (define (ce-expand-1-top ctx f)
   (unless ce-expand-1-top-cell
     (set! ce-expand-1-top-cell (var-cell-lookup "jolt.analyzer.objx" "expand-1-top")))
-  (guard (e (#t ce-expand-failed))
+  (guard (e (#t (make-hc-raised e)))
     (if ce-expand-1-top-cell
         (jolt-invoke (var-cell-root ce-expand-1-top-cell) ctx f)
         (hc-expand-1 ctx f))))
@@ -987,10 +986,8 @@
                 (and (symbol-t? h)
                      (not (hc-special? (symbol-t-name h)))
                      (hc-macro? ctx h))))
-         (let ((x (ce-expand-1-top ctx f)))
-           (if (eq? x ce-expand-failed)
-               chain
-               (loop x (+ n 1) (cons (cons f x) chain)))))
+         (let* ((x (ce-expand-1-top ctx f)) (chain (cons (cons f x) chain)))
+           (if (hc-raised? x) chain (loop x (+ n 1) chain))))
         (else chain)))))
 
 ;; Compile + eval ONE already-read form in ns `ns`; returns the value.
