@@ -10966,6 +10966,21 @@
   {:suite "io / SequenceInputStream" :label "two streams read in turn, and a read after close is the end" :expected "[\"java.io.SequenceInputStream\" true \"abcd\" -1]" :actual "(let [s (java.io.SequenceInputStream. (java.io.ByteArrayInputStream. (.getBytes \"ab\")) (java.io.ByteArrayInputStream. (.getBytes \"cd\")))] [(.getName (class s)) (instance? java.io.SequenceInputStream s) (slurp s) (.read s)])" :portability :common}
   {:suite "io / SequenceInputStream" :label "an Enumeration of streams skips an empty one" :expected "[120 \"yz\"]" :actual "(let [s (java.io.SequenceInputStream. (java.util.Collections/enumeration (map #(java.io.ByteArrayInputStream. (.getBytes %)) [\"x\" \"\" \"yz\"])))] [(.read s) (slurp s)])" :portability :common}
   {:suite "io / SequenceInputStream" :label "close closes every stream not yet read" :expected "[65 [:a :b] -1]" :actual "(let [closed (atom []) mk (fn [k] (proxy [java.io.InputStream] [] (read ([] 65) ([b off len] (aset b off (byte 65)) 1)) (close [] (swap! closed conj k)))) s (java.io.SequenceInputStream. (mk :a) (mk :b))] [(.read s) (do (.close s) @closed) (.read s)])" :portability :common}
+  {:suite "io / SequenceInputStream" :label "close goes on past a stream whose close throws, and raises the first IOException with the others in it"
+   :expected "[[[:a :b :c] nil [] nil] [[:a :b :c] \"a\" [] nil] [[:a :b :c] \"b\" [] nil] [[:a :b :c] \"a\" [\"b\" \"c\"] nil] [[:a :b] \"a\" [\"b\"] nil]]"
+   :actual "(let [run (fn [bad join]
+            (let [log (atom [])
+                  in (fn [n] (proxy [java.io.InputStream] []
+                               (read ([] 1) ([b] 1) ([b off len] 1))
+                               (close [] (swap! log conj n) (when (bad n) (throw (java.io.IOException. (name n)))))))
+                  s (join in)
+                  e (try (.close ^java.io.InputStream s) nil (catch java.io.IOException e e))]
+              [@log (some-> e ex-message) (mapv ex-message (some-> ^Throwable e .getSuppressed))
+               (.close ^java.io.InputStream s)]))
+      three (fn [in] (java.io.SequenceInputStream. (.elements (java.util.Vector. [(in :a) (in :b) (in :c)]))))
+      two (fn [in] (java.io.SequenceInputStream. (in :a) (in :b)))]
+  [(run #{} three) (run #{:a} three) (run #{:b} three) (run #{:a :b :c} three) (run #{:a :b} two)])"
+   :portability :jvm}
   {:suite "io / SequenceInputStream" :label "reading a SequenceInputStream into nil is a NullPointerException at its end too"
    :expected "[-1 :npe]"
    :actual "(let [s (java.io.SequenceInputStream. (java.io.ByteArrayInputStream. (byte-array 0))
