@@ -1860,31 +1860,31 @@
 ;; ffi-auto-live counts the state cells registered with the guardian and not yet
 ;; handed back. Every arena creation drains, so the common program that never
 ;; makes an automatic arena must not pay the guardian's lock and an empty vector
-;; per creation: at zero there is nothing the guardian could return. Read
-;; without the lock: a stale zero only defers a release to the next drain, and
-;; registration bumps the count before the guardian holds the cell, so a nonzero
-;; count is never missed for a cell the guardian could already return.
+;; per creation: at zero there is nothing the guardian could return, and
+;; drain-auto-arenas! asks no further. Read without the lock: a stale zero only
+;; defers a release to the next drain, and registration bumps the count before the
+;; guardian holds the cell, so a nonzero count is never missed for a cell the
+;; guardian could already return.
 (define ffi-auto-mu (make-mutex))
 (define ffi-auto-guardian (make-guardian))
 (define ffi-auto-live 0)
-(define ffi-auto-none (make-pvec (vector)))
 (define (jolt-ffi-auto-guard! token)
   (jolt-with-mutex ffi-auto-mu
     (set! ffi-auto-live (fx+ ffi-auto-live 1))
     (ffi-auto-guardian token))
   token)
+(define (jolt-ffi-auto-live?) (fx>? ffi-auto-live 0))
 ;; Every state cell the collector has reclaimed since the last drain, as a jolt
 ;; vector. Resurrected by the guardian, so reading each one is safe.
 (define (jolt-ffi-auto-reclaimed)
-  (if (fx=? ffi-auto-live 0)
-      ffi-auto-none
-      (let ((got (jolt-with-mutex ffi-auto-mu
-                   (let loop ((acc '()) (k 0))
-                     (let ((t (ffi-auto-guardian)))
-                       (if t
-                           (loop (cons t acc) (fx+ k 1))
-                           (begin (set! ffi-auto-live (fx- ffi-auto-live k)) acc)))))))
-        (if (null? got) ffi-auto-none (make-pvec (list->vector got))))))
+  (make-pvec
+    (list->vector
+      (jolt-with-mutex ffi-auto-mu
+        (let loop ((acc '()) (k 0))
+          (let ((t (ffi-auto-guardian)))
+            (if t
+                (loop (cons t acc) (fx+ k 1))
+                (begin (set! ffi-auto-live (fx- ffi-auto-live k)) acc))))))))
 
 ;; --- expose under jolt.ffi ---------------------------------------------------
 (def-var! "jolt.ffi" "free-callable" ffi-free-callable)
@@ -1948,6 +1948,7 @@
 (def-var! "jolt.ffi" "__sizeof" ffi-sizeof)
 (def-var! "jolt.ffi" "__copy" ffi-copy)
 (def-var! "jolt.ffi" "__auto-guard!" jolt-ffi-auto-guard!)
+(def-var! "jolt.ffi" "__auto-live?" jolt-ffi-auto-live?)
 (def-var! "jolt.ffi" "__auto-reclaimed" jolt-ffi-auto-reclaimed)
 (def-var! "jolt.ffi" "null?" (lambda (p) (if (ffi-null? p) #t #f)))
 (def-var! "jolt.ffi" "null" ffi-null)

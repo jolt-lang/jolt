@@ -221,6 +221,18 @@
                   (catch Throwable e (ex-message e)))
              @released])
           ["b" [:c :b :a]])
+;; What a catch clause releases before it throws again, a kill leaks.
+(check-eq "no catch-all clause under stdlib/jolt releases and rethrows"
+          (for [file (file-seq (java.io.File. "stdlib/jolt"))
+                :when (re-find #"\.cljc?$" (str file))
+                :let [forms (with-open [r (java.io.PushbackReader. (java.io.FileReader. file))]
+                              (doall (take-while #(not= % ::end)
+                                                 (repeatedly #(read {:read-cond :allow :eof ::end} r)))))]
+                x (tree-seq coll? seq forms)
+                :when (and (seq? x) (= 'catch (first x)) (#{'Throwable 'Exception :default} (second x))
+                           (< 4 (count x)) (= (last x) (list 'throw (nth x 2))))]
+            [(str file) x])
+          [])
 
 ;; the knobs
 (check-eq "carrier-count is positive" (pos? (fib/carrier-count)) true)
