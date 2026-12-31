@@ -4189,7 +4189,7 @@
     (let ((out (vector-ref (nio-native-port d shown '(write create-new) 'output) 0)))
       (->num (dynamic-wind
                jolt-finally-in
-               (lambda () (copy-bytes-into! in (lambda (bv) (put-bytevector out bv))))
+               (lambda () (copy-bytes-into! in out "UTF-8" (lambda (bv) (put-bytevector out bv))))
                (lambda () (close-port out)))))))
 ;; copy(Path, OutputStream): the file's bytes into the stream a chunk at a time; the
 ;; count is answered.

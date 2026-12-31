@@ -2259,6 +2259,14 @@
            :jvm "[1 1]"
            :jolt "[2 1]"}
    :note "Declaring the var ^:dynamic, as portable code has to for the binding to mean anything, agrees on both: [2 1]."}
+  {:category :permissive
+   :behavior "clojure.java.io/copy to a String"
+   :jvm "IllegalArgumentException: do-copy has no method for a String target"
+   :jolt "the String is the path of the file to write"
+   :check {:expr "(let [f (doto (java.io.File/createTempFile \"jolt\" \"\") .deleteOnExit)] (clojure.java.io/copy \"ab\" (.getPath f)) (slurp f))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "\"ab\""}
+   :note "io/output-stream and io/writer take a path too. A String source is its characters on both."}
   ;; io/copy puts bytes into the port directly, not through write(), so after
   ;; finish() a copy of a few bytes waits in the port's buffer and is refused when
   ;; it reaches the finished Deflater, at close, where the JDK refuses the write.

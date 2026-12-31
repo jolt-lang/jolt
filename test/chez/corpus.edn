@@ -7619,6 +7619,23 @@
   {:suite "interop / java.io streams" :label "ByteArrayInputStream read to EOF" :expected "[65 66 -1]" :actual "(let [in (java.io.ByteArrayInputStream. (.getBytes \"AB\"))] [(.read in) (.read in) (.read in)])" :portability :jvm}
   {:suite "interop / java.io streams" :label "BufferedReader over StringReader readLine" :expected "[\"a\" \"b\" nil]" :actual "(let [r (java.io.BufferedReader. (java.io.StringReader. \"a\\nb\\n\"))] [(.readLine r) (.readLine r) (.readLine r)])" :portability :jvm}
   {:suite "interop / java.io streams" :label "instance? InputStream" :expected "true" :actual "(instance? java.io.InputStream (java.io.ByteArrayInputStream. (.getBytes \"x\")))" :portability :jvm}
+  {:suite "interop / java.io streams" :label "a Reader or a Writer over nil, and a file stream of a nil path, are refused by the constructor"
+   :expected "(repeat 17 :npe)"
+   :actual "(let [e (fn [f] (try (f) :made (catch NullPointerException _ :npe)))
+      ^String s nil ^java.io.File f nil ^java.io.InputStream in nil ^java.io.OutputStream out nil ^java.io.Writer w nil]
+  (map e [#(java.io.StringReader. s) #(java.io.BufferedReader. nil) #(java.io.InputStreamReader. in) #(java.io.InputStreamReader. in \"UTF-8\")
+          #(java.io.PushbackReader. nil) #(clojure.lang.LineNumberingPushbackReader. nil) #(java.io.BufferedWriter. nil)
+          #(java.io.OutputStreamWriter. out) #(java.io.PrintWriter. w) #(java.io.PrintWriter. out true) #(java.io.PrintWriter. s)
+          #(java.io.FileReader. s) #(java.io.FileReader. f) #(java.io.FileWriter. s) #(java.io.FileInputStream. s) #(java.io.FileInputStream. f)
+          #(java.io.FileOutputStream. s)]))"
+   :portability :jvm}
+  {:suite "interop / java.io streams" :label "a filter stream over nil is made, as the JDK makes it, but not with an empty buffer"
+   :expected "[:made :made :made :made :made \"Buffer size <= 0\" \"Buffer size <= 0\"]"
+   :actual "(let [e (fn [f] (try (f) :made (catch NullPointerException _ :npe) (catch IllegalArgumentException t (.getMessage t))))]
+  (mapv e [#(java.io.DataInputStream. nil) #(java.io.DataOutputStream. nil) #(java.io.BufferedInputStream. nil)
+           #(java.io.BufferedOutputStream. nil) #(java.io.PushbackInputStream. nil)
+           #(java.io.BufferedInputStream. nil 0) #(java.io.BufferedOutputStream. nil 0)]))"
+   :portability :jvm}
   {:suite "interop / java.io streams" :label "FileOutputStream then FileInputStream round-trip" :expected "90" :actual "(let [f (java.io.File/createTempFile \"jcat\" \".t\") o (java.io.FileOutputStream. f)] (.write o (byte-array [90])) (.close o) (let [in (java.io.FileInputStream. f) b (.read in)] (.close in) (.delete f) b))" :portability :jvm}
   {:suite "interop / java.io streams" :label "transferTo and a PrintStream write to a stream as any caller does, so its count and its refusals hold"
    :expected "[[3 6 6] \"Stream Closed\" \"no current ZIP entry\" \"write beyond end of stream\" [:taken true]]"
@@ -8700,6 +8717,13 @@
   ;; file: (io/copy f stream) used to slurp the file as UTF-8 and replace each
   ;; non-UTF-8 byte with U+FFFD (ef bf bd), so binary bodies came out corrupt.
   {:suite "io / binary copy File→File" :label "io/copy File→OutputStream stays byte-exact" :expected "[-1 -128 0 65]" :actual "(do (require '[clojure.java.io :as io]) (let [f (java.io.File/createTempFile \"jcps\" \".bin\") _ (io/copy (byte-array [255 128 0 65]) f) baos (java.io.ByteArrayOutputStream.)] (io/copy f baos) (.delete f) (vec (.toByteArray baos))))" :portability :jvm}
+  {:suite "io / binary copy File→File" :label "a source or a target with no copy method is refused, and no file is made for it"
+   :expected "[\"No method in multimethod 'do-copy' for dispatch value: [nil java.io.StringWriter]\" \"No method in multimethod 'do-copy' for dispatch value: [java.lang.Long java.io.ByteArrayOutputStream]\" \"No method in multimethod 'do-copy' for dispatch value: [java.net.URL java.io.File]\" \"No method in multimethod 'do-copy' for dispatch value: [java.lang.String nil]\" false]"
+   :actual "(do (require '[clojure.java.io :as io])
+(let [f (doto (java.io.File/createTempFile \"jolt-copy\" \"\") .delete)
+      e (fn [from to] (try (io/copy from to) :copied (catch IllegalArgumentException e (.getMessage e))))]
+  [(e nil (java.io.StringWriter.)) (e 42 (java.io.ByteArrayOutputStream.)) (e (io/as-url f) f) (e \"a\" nil) (.exists f)]))"
+   :portability :jvm}
   {:suite "io / binary copy File→File" :label "a byte round-trip through Base64 survives" :expected "\"sõme\"" :actual "(String. (.decode (java.util.Base64/getDecoder) (.encodeToString (java.util.Base64/getEncoder) (.getBytes \"sõme\" \"UTF-8\"))) \"UTF-8\")" :portability :jvm}
   {:suite "io / File.delete non-empty dir" :label "File.delete returns false for non-empty directory" :expected "false" :actual "(do (require '[clojure.java.io :as io]) (let [d (doto (java.io.File/createTempFile \"jtd\" \".d\") (.delete) (.mkdir)) child (java.io.File. d \"child.txt\")] (spit child \"x\") (let [deleted (.delete d)] (.delete child) (.delete d) deleted)))" :portability :jvm}
   {:suite "async / transducer backpressure" :label "fixed-buffer transducer put blocks when full" :expected "[true 2 3 4 :done]" :actual "(do (require '[clojure.core.async :as a]) (let [c (a/chan 1 (map inc)) p (future (a/>!! c 1) (a/>!! c 2) (a/>!! c 3) :done)] (Thread/sleep 100) (let [parked (not (realized? p)) v1 (a/<!! c) v2 (a/<!! c) v3 (a/<!! c) result @p] [parked v1 v2 v3 result])))" :portability :jvm}
@@ -10457,6 +10481,33 @@
   {:suite "io / reader mark and reset" :label "a block read after a reset delivers the replayed chars first" :expected "[5 \"bcdef\"]" :actual "(let [f (java.io.File/createTempFile \"markblock\" \".txt\")] (spit f \"abcdef\") (with-open [r (clojure.java.io/reader f)] (.read r) (.mark r 1) (.read r) (.reset r) (let [buf (char-array 6) n (.read r buf 0 6)] [n (String. buf 0 n)])))" :portability :common}
   {:suite "io / reader mark and reset" :label "reset with no mark is the JVM's IOException" :expected "\"Stream not marked\"" :actual "(let [f (java.io.File/createTempFile \"marknone\" \".txt\")] (spit f \"abc\") (try (with-open [r (clojure.java.io/reader f)] (.reset r)) (catch java.io.IOException e (.getMessage e))))" :portability :common}
   {:suite "io / reader mark and reset" :label "markSupported on the file reader" :expected "true" :actual "(let [f (java.io.File/createTempFile \"marksup\" \".txt\")] (spit f \"abc\") (with-open [r (clojure.java.io/reader f)] (.markSupported r)))" :portability :common}
+  {:suite "io / reader mark and reset" :label "which readers have a mark, and what mark and reset raise on the ones that do not"
+   :expected "'{:string [true :ok \"Read-ahead limit < 0\" \"Stream closed\"] :buffered [true :ok \"Read-ahead limit < 0\" \"Stream closed\" \"Stream not marked\"] :file [true :ok \"Read-ahead limit < 0\" \"Stream closed\" \"Stream not marked\"] :chars [true :ok \"Read-ahead limit < 0\" \"Stream closed\" \"Stream not marked\"] :input-stream-reader [false \"mark() not supported\" \"reset() not supported\"] :file-reader [false \"mark() not supported\" \"reset() not supported\"] :pushback [false \"mark/reset not supported\" \"mark/reset not supported\"] :line-numbering [false \"mark/reset not supported\" \"mark/reset not supported\"]}"
+   :actual "(let [f (doto (java.io.File/createTempFile \"jolt-marks\" \"\") .deleteOnExit)
+      _ (spit f \"abc\")
+      sr #(java.io.StringReader. \"abc\")
+      isr #(java.io.InputStreamReader. (java.io.ByteArrayInputStream. (.getBytes \"abc\")))
+      e (fn [f] (try (f) :ok (catch IllegalArgumentException t (.getMessage t)) (catch java.io.IOException t (.getMessage t))))
+      marks (fn [mk]
+              (with-open [^java.io.Reader r (mk)]
+                (.read r) (.mark r 2) (.read r) (.reset r)
+                [(.markSupported r)
+                 (if (= \\b (char (.read r))) :ok :other-char)
+                 (e #(.mark r -1))
+                 (do (.close r) (e #(.reset r)))]))
+      unmarked (fn [mk] (conj (marks mk) (with-open [^java.io.Reader r (mk)] (e #(.reset r)))))
+      none (fn [mk]
+             (with-open [^java.io.Reader r (mk)]
+               [(.markSupported r) (e #(.mark r 2)) (e #(.reset r))]))]
+  {:string (marks sr)
+   :buffered (unmarked #(java.io.BufferedReader. (isr)))
+   :file (unmarked #(clojure.java.io/reader f))
+   :chars (unmarked #(clojure.java.io/reader (char-array \"abc\")))
+   :input-stream-reader (none isr)
+   :file-reader (none #(java.io.FileReader. f))
+   :pushback (none #(java.io.PushbackReader. (sr)))
+   :line-numbering (none #(clojure.lang.LineNumberingPushbackReader. (sr)))})"
+   :portability :jvm}
   ;; ...and a mark the reader has read past. The JVM keeps a mark only while its
   ;; buffer still holds the marked position (8192, the default size), then DROPS
   ;; it and goes on delivering characters — only reset() raises, with "Mark
