@@ -2409,6 +2409,8 @@
     ("remove" 1) ("replace" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("compute" 2) ("merge" 3))
    ("java.util.Map$Entry" "java.lang.Object" ("getKey" 0) ("getValue" 0) ("setValue" 1))
    ("java.util.concurrent.atomic.AtomicReference" "java.lang.Object" ("get" 0) ("getAndSet" 1)
+    ("getPlain" 0) ("getOpaque" 0) ("getAcquire" 0) ("compareAndExchange" 2)
+    ("compareAndExchangeAcquire" 2) ("compareAndExchangeRelease" 2)
     ("getAndUpdate" 1) ("updateAndGet" 1) ("getAndAccumulate" 2) ("accumulateAndGet" 2))
    ("java.lang.ref.Reference" "java.lang.Object" ("get" 0))
    ("java.lang.ThreadLocal" "java.lang.Object" ("get" 0))

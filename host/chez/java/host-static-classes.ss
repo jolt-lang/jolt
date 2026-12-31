@@ -2209,12 +2209,11 @@
     ((long) "atomic-long")
     ((boolean) "atomic-boolean")
     (else "atomic-reference")))
-(define atomic-tags '("atomic-integer" "atomic-long" "atomic-boolean" "atomic-reference"))
 ;; A jhost is a nongenerative record, so an atomic written into a jolt image
 ;; travels with its tag STRING, and this build still reads image formats 2 to 7.
 ;; Every atomic dumped before the tag split carries the old shared "atomic", and
 ;; a tag with no method table answers no method at all — the restored cell would
-;; be inert. Registering the same table under it keeps those images working
+;; be inert. Registering every method under it keeps those images working
 ;; exactly as they did: the methods read the kind out of the state, and an old
 ;; atomic reports :object to (class x) there, as it always has (there is one FQN
 ;; per tag, and the old tag names four classes).
@@ -2254,22 +2253,42 @@
            (next (atomic-wrap self (+ old delta))))
       (set-box! (atomic-box self) next)
       (if return-old? old next))))
+;; Whether compareAndSet finds the value it expects.
+(define (atomic-same? self current expected)
+  (case (atomic-kind self)
+    ((reference boolean) (eq? current expected))
+    ((integer long) (= current expected))
+    (else #f)))
 ;; CAS under the atomic's mutex. updateAndGet/getAndUpdate run the user fn
 ;; LOCK-FREE in a CAS retry loop (JVM parity), so the fn may re-enter the same
 ;; atomic; a mutex-held fn deadlocked on the non-recursive Chez mutex there
 ;; (PSL R4 cluster 4).
 (define (atomic-cas! self o n)
-  (let* ((kind (atomic-kind self))
-         (expected (atomic-convert self o))
-         (next (atomic-convert self n)))
+  (let ((expected (atomic-convert self o))
+        (next (atomic-convert self n)))
+    (jolt-with-mutex (atomic-lock self)
+      (if (atomic-same? self (unbox (atomic-box self)) expected)
+          (begin (set-box! (atomic-box self) next) #t)
+          #f))))
+;; compareAndExchange: the value that was there, EXPECTED itself when N replaced it.
+(define (atomic-exchange! self o n)
+  (let ((expected (atomic-convert self o))
+        (next (atomic-convert self n)))
     (jolt-with-mutex (atomic-lock self)
       (let ((current (unbox (atomic-box self))))
-        (if (case kind
-              ((reference boolean) (eq? current expected))
-              ((integer long) (= current expected))
-              (else #f))
-            (begin (set-box! (atomic-box self) next) #t)
-            #f)))))
+        (when (atomic-same? self current expected) (set-box! (atomic-box self) next))
+        current))))
+;; The members that read, write and compare-and-set, with the JDK's memory-order
+;; variants of each. The variants are the strong operation here: every access is
+;; ordered by the mutex or by the release barrier of a plain set, which is more
+;; than any of them promises. The atomic arrays take them too (atomic-arrays.ss).
+(define (atomic-access-methods get set cas exchange)
+  (define (named f . names) (map (lambda (nm) (cons nm f)) names))
+  (append (named get "get" "getPlain" "getOpaque" "getAcquire")
+          (named set "set" "lazySet" "setPlain" "setOpaque" "setRelease")
+          (named cas "compareAndSet" "weakCompareAndSet" "weakCompareAndSetPlain"
+                 "weakCompareAndSetVolatile" "weakCompareAndSetAcquire" "weakCompareAndSetRelease")
+          (named exchange "compareAndExchange" "compareAndExchangeAcquire" "compareAndExchangeRelease")))
 ;; updateAndGet / getAndUpdate / accumulateAndGet / getAndAccumulate: F runs
 ;; LOCK-FREE in a CAS retry loop (JVM parity), so it may re-enter the same atomic.
 ;; atomic-cas! re-normalizes V and N, which keeps every CAS caller behind one
@@ -2303,28 +2322,35 @@
             '("AtomicLong" "java.util.concurrent.atomic.AtomicLong"))
   (for-each (lambda (n) (register-class-ctor! n bool-ctor))
             '("AtomicBoolean" "java.util.concurrent.atomic.AtomicBoolean")))
-;; The four tags share ONE method table — the methods read the kind out of the
-;; state, so nothing here is per-class.
-(let ((atomic-methods
-  (list (cons "get" (lambda (self) (unbox (atomic-box self))))
-        ;; Serialization of the plain set method against read-modify-write
-        ;; methods is a separate concern. Preserve its current write boundary
-        ;; here while ensuring conversion completes before state changes.
-        (cons "set" (lambda (self v)
-          (let ((next (atomic-convert self v)))
-            ;; set is a volatile write: what was built before it is visible to
-            ;; a get on another thread
-            (memory-order-release)
-            (set-box! (atomic-box self) next)
-            jolt-nil)))
+;; The methods read the kind out of the state, so the four tags share them, and
+;; each tag takes the ones its class has: AtomicBoolean has no update members and
+;; only the two numbers have arithmetic.
+(let* ((access
+  (append
+   (atomic-access-methods
+     (lambda (self) (unbox (atomic-box self)))
+     ;; Serialization of the plain set method against read-modify-write
+     ;; methods is a separate concern. Preserve its current write boundary
+     ;; here while ensuring conversion completes before state changes.
+     (lambda (self v)
+       (let ((next (atomic-convert self v)))
+         ;; set is a volatile write: what was built before it is visible to
+         ;; a get on another thread
+         (memory-order-release)
+         (set-box! (atomic-box self) next)
+         jolt-nil))
+     (lambda (self o n) (atomic-cas! self o n))
+     (lambda (self o n) (atomic-exchange! self o n)))
+   (list
         (cons "getAndSet" (lambda (self v)
           (let ((next (atomic-convert self v)))
             (jolt-with-mutex (atomic-lock self)
               (let ((o (unbox (atomic-box self))))
                 (set-box! (atomic-box self) next)
                 o)))))
-        (cons "compareAndSet" (lambda (self o n) (atomic-cas! self o n)))
-        (cons "updateAndGet" (lambda (self f)
+        (cons "toString" (lambda (self) (java-string-of (unbox (atomic-box self))))))))
+       (update
+  (list (cons "updateAndGet" (lambda (self f)
           (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v)) #f)))
         (cons "getAndUpdate" (lambda (self f)
           (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v)) #t)))
@@ -2333,8 +2359,9 @@
             (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v x)) #f))))
         (cons "getAndAccumulate" (lambda (self x f)
           (let ((x (atomic-convert self x)))
-            (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v x)) #t))))
-        (cons "incrementAndGet"
+            (atomic-update! self (lambda (v) (jolt-fi-call f (atomic-fi-method self) v x)) #t))))))
+       (arithmetic
+  (list (cons "incrementAndGet"
           (lambda (self) (atomic-numeric-transition! self 1 #f)))
         (cons "decrementAndGet"
           (lambda (self) (atomic-numeric-transition! self -1 #f)))
@@ -2352,10 +2379,11 @@
           (if (eq? (atomic-kind self) 'long)
               (jolt-unchecked-int (unbox (atomic-box self)))
               (jnum->exact (unbox (atomic-box self))))))
-        (cons "longValue" (lambda (self) (jnum->exact (unbox (atomic-box self)))))
-        (cons "toString" (lambda (self) (java-string-of (unbox (atomic-box self))))))))
-  (for-each (lambda (t) (register-host-methods! t atomic-methods))
-            (cons atomic-legacy-tag atomic-tags)))
+        (cons "longValue" (lambda (self) (jnum->exact (unbox (atomic-box self))))))))
+  (register-host-methods! "atomic-boolean" access)
+  (register-host-methods! "atomic-reference" (append access update))
+  (for-each (lambda (t) (register-host-methods! t (append access update arithmetic)))
+            (list "atomic-integer" "atomic-long" atomic-legacy-tag)))
 ;; java.util.Collections/unmodifiable* and synchronized*, and the empty and
 ;; fixed collections, are in jutil-views.ss.
 
