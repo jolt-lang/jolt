@@ -65,10 +65,12 @@
 (define jch-class-registered-hook (lambda (name) (void)))
 (define jch-closure-cache (make-hashtable string-hash string=?))
 (define jch-tags-cache (make-hashtable string-hash string=?))
+(define jch-ancestor-cache (make-hashtable string-hash string=?))
 ;; call with jch-cache-mutex HELD
 (define (jch-invalidate!/locked)
   (hashtable-clear! jch-closure-cache)
   (hashtable-clear! jch-tags-cache)
+  (hashtable-clear! jch-ancestor-cache)
   (epoch-bump-fence)
   (set! jch-graph-epoch (fx+ jch-graph-epoch 1)))
 
@@ -253,6 +255,7 @@
                        (jch-row-set!/locked name supers)
                        (hashtable-delete! jch-closure-cache name)
                        (hashtable-delete! jch-tags-cache name)
+                       (hashtable-delete! jch-ancestor-cache name)
                        (jch-update-name-caches!/locked name supers)
                        #t)))))
     (if new?
@@ -440,14 +443,33 @@
 (define (jch-isa? child wanted)
   (or (string=? wanted "java.lang.Object") (string=? wanted "Object")
       (string=? wanted child)
-      (let ((supers (jch-closure child)))
-        (or (and (member wanted supers) #t)
-            (let ((dotted? (dotted-name? wanted)) (seg (jch-last-segment wanted)))
-              (let loop ((names (cons child supers)))
-                (and (pair? names)
-                     (or (and (not (and dotted? (dotted-name? (car names))))
-                              (string=? seg (jch-last-segment (car names))))
-                         (loop (cdr names))))))))))
+      (jch-ancestor? child wanted)))
+(define (jch-find-ancestor? child wanted)
+  (let ((supers (jch-closure child)))
+    (or (and (member wanted supers) #t)
+        (let ((dotted? (dotted-name? wanted)) (seg (jch-last-segment wanted)))
+          (let loop ((names (cons child supers)))
+            (and (pair? names)
+                 (or (and (not (and dotted? (dotted-name? (car names))))
+                          (string=? seg (jch-last-segment (car names))))
+                     (loop (cdr names)))))))))
+;; Its answer, kept per CHILD in a table by WANTED: isa? of two classes, which a
+;; multimethod on class asks of every method it has, is two probes.
+(define (jch-ancestor? child wanted)
+  (let* ((row (hashtable-ref jch-ancestor-cache child #f))
+         (known (if row (hashtable-ref row wanted 'ask) 'ask)))
+    (if (boolean? known)
+        known
+        (let* ((epoch (jch-epoch))          ; read BEFORE the walk — see jch-graph-epoch
+               (answer (jch-find-ancestor? child wanted)))
+          (jolt-with-mutex jch-cache-mutex
+            (when (fx= epoch jch-graph-epoch)
+              (hashtable-set! (or (hashtable-ref jch-ancestor-cache child #f)
+                                  (let ((row (make-hashtable string-hash string=?)))
+                                    (hashtable-set! jch-ancestor-cache child row)
+                                    row))
+                              wanted answer)))
+          answer))))
 
 ;; Does the graph model WANTED at all (as a class or as any class's ancestor)? Used
 ;; by instance? to decide between a definitive #f and 'pass (defer to other arms).
