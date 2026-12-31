@@ -2125,10 +2125,16 @@
                 (n (assoc name props-non-null)))
            (cons name (if n (props-refusing-null (cdr n) f) f))))
        props-methods))
-(register-class-ctor! "Properties"
-  (lambda args (apply make-properties-jhost args)))
-(register-class-ctor! "java.util.Properties"
-  (lambda args (apply make-properties-jhost args)))
+;; (), (initialCapacity), (Properties defaults)
+(define properties-ctor
+  (case-lambda
+    (() (make-properties-jhost))
+    ((x) (cond ((jolt-nil? x) (make-properties-jhost))
+               ((ctor-int-arg? x) (ctor-capacity x "initial capacity") (make-properties-jhost))
+               ((rd-instance-of? "java.util.Properties" x) (make-properties-jhost x))
+               (else (throw-no-ctor "java.util.Properties"))))))
+(register-class-ctor! "Properties" properties-ctor)
+(register-class-ctor! "java.util.Properties" properties-ctor)
 ;; System/getProperties: real entries, so get/count/seq see them as on the JVM,
 ;; recomputed per call so user.dir and java.class.path stay current, with writes
 ;; going through to the override store.

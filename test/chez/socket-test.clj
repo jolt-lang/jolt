@@ -1257,7 +1257,8 @@
 ;; A Properties built by hand carries its own defaults. The JVM is precise about
 ;; which operations span that chain — getProperty and the two name enumerations
 ;; do, the inherited Hashtable surface does not — and these pin that split.
-(def defaulted (java.util.Properties. {"only-default" "from-defaults"}))
+(defn props [m] (doto (java.util.Properties.) (.putAll m)))
+(def defaulted (java.util.Properties. (props {"only-default" "from-defaults"})))
 (check-eq "getProperty spans the defaults"
           (.getProperty defaulted "only-default") "from-defaults")
 (check-eq "propertyNames spans the defaults"
@@ -1269,7 +1270,7 @@
 (check-eq "keySet does NOT span the defaults" (vec (.keySet defaulted)) [])
 (check-eq "isEmpty does NOT span the defaults" (.isEmpty defaulted) true)
 (check-eq "an own value wins over the defaults"
-          (let [p (java.util.Properties. {"k" "default"})]
+          (let [p (java.util.Properties. (props {"k" "default"}))]
             (.setProperty p "k" "own")
             (.getProperty p "k"))
           "own")
@@ -1277,17 +1278,17 @@
 ;; value — nil when the key was only ever in the defaults, not the value it is
 ;; now shadowing.
 (check-eq "setProperty reports the own previous value, not the shadowed default"
-          (.setProperty (java.util.Properties. {"k" "default"}) "k" "own") nil)
+          (.setProperty (java.util.Properties. (props {"k" "default"})) "k" "own") nil)
 ;; the chain is walked recursively: a Properties whose defaults is a Properties.
 (check-eq "nested defaults are searched through"
-          (.getProperty (java.util.Properties. (java.util.Properties. {"deep" "found"})) "deep")
+          (.getProperty (java.util.Properties. (java.util.Properties. (props {"deep" "found"}))) "deep")
           "found")
 (check-eq "propertyNames enumerates the whole chain"
           (vec (enumeration-seq
-                 (.propertyNames (java.util.Properties. (java.util.Properties. {"deep" "found"})))))
+                 (.propertyNames (java.util.Properties. (java.util.Properties. (props {"deep" "found"}))))))
           ["deep"])
 (check-eq "removing an own value uncovers the default"
-          (let [p (java.util.Properties. {"k" "default"})]
+          (let [p (java.util.Properties. (props {"k" "default"}))]
             (.setProperty p "k" "own")
             (.remove p "k")
             (.getProperty p "k"))

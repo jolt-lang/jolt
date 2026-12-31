@@ -4773,11 +4773,10 @@
             ;; (cap) / (cap fair) / (cap fair coll): fairness is accepted and
             ;; ignored; a collection that does not fit is IllegalArgumentException
             (case-lambda
-              ((cap) (make-abq (jnum->exact cap)))
-              ((cap fair) (make-abq (jnum->exact cap)))
+              ((cap) (make-abq (sr-int-arg cap)))
+              ((cap fair) (make-abq (sr-int-arg cap)))
               ((cap fair c)
-               (bq-null-check c)
-               (let ((q (make-abq (jnum->exact cap))) (xs (seq->list (jolt-seq c))))
+               (let ((q (make-abq (sr-int-arg cap))) (xs (jutil-arg-elems c)))
                  (abq-fill! q xs)
                  (when (> (length xs) (vector-ref (jhost-state q) 0))
                    (throw-jvm (quote IllegalArgumentException) jolt-nil))
@@ -4832,7 +4831,7 @@
 (for-each (lambda (nm) (register-class-ctor! nm
             (lambda args
               (cond ((null? args) (make-abq* "lbq" lbq-unbounded-capacity))
-                    ((number? (car args)) (make-abq* "lbq" (jnum->exact (car args))))
+                    ((ctor-int-arg? (car args)) (make-abq* "lbq" (sr-int-arg (car args))))
                     ;; (LinkedBlockingQueue. coll) — seeded and unbounded
                     (else (abq-fill! (make-abq* "lbq" lbq-unbounded-capacity)
                                      (ctor-collection-elems nm (car args) "iterator")))))))
