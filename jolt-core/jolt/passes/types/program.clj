@@ -3,7 +3,8 @@
   defs it types, the param slots their callers fill, the memo that skips a node
   whose inputs did not move, and the seeds picked from the result. No inference
   walk here; the driver folds each walk's outputs in."
-  (:require [jolt.ir :refer [reduce-ir-children]]
+  (:require [jolt.ir :refer [reduce-ir-children map-ir-children]]
+            [jolt.op-registry :as op-registry]
             [jolt.host :refer [dl-mark]]
             [jolt.passes.types.lattice :refer [join]]
             [jolt.passes.types.params :refer [bound-in]]))
@@ -12,6 +13,42 @@
   "\"ns/name\" of a :var, :the-var or :def node."
   [node]
   (str (get node :ns) "/" (get node :name)))
+
+;; --- the vars a program holds ----------------------------------------------------
+;; A program that holds a var, #'f, can give it another value while it runs: with-redefs
+;; and alter-var-root do. A call of f is then a call of whatever the var holds, so nothing
+;; may be concluded from the definition of f, nor a copy of its body stand in for the call.
+;; mark-held marks each node naming such a var :held, for whatever would to ask.
+(def ^:private var-readers
+  "Core fns that only read the var they are handed, or change its metadata."
+  #{"deref" "var-get" "bound?" "thread-bound?" "meta" "alter-meta!" "reset-meta!"})
+(defn- reads-var? [node]
+  (let [f (get node :fn)]
+    (and (= :invoke (get node :op)) (= "clojure.core" (get f :ns))
+         (contains? var-readers (get f :name))
+         (= :the-var (get (first (get node :args)) :op)))))
+
+(defn held-vars
+  "The keys of the vars NODES take as values, for more than to read them."
+  [nodes]
+  (letfn [(walk [acc n]
+            (cond (= :the-var (get n :op)) (conj acc (var-key n))
+                  (reads-var? n) (reduce walk acc (rest (get n :args)))
+                  :else (reduce-ir-children walk acc n)))]
+    (reduce walk #{} nodes)))
+
+(defn mark-held
+  "NODE with each :var and :def node in it that names one of the vars HELD, a set of keys,
+  marked :held. A native op's is not: it is compiled in place and never reads its var."
+  [held node]
+  (letfn [(held? [n]
+            (and (contains? held (var-key n))
+                 (not (and (= "clojure.core" (get n :ns))
+                           (contains? op-registry/native-ops (get n :name))))))
+          (walk [n]
+            (let [op (get n :op) n (map-ir-children walk n)]
+              (if (and (or (= :var op) (= :def op)) (held? n)) (assoc n :held true) n)))]
+    (walk node)))
 
 ;; the keys more than one def gives a value, wherever the def sits: which
 ;; definition a call reaches depends on when it runs, so no one body types them.
@@ -65,9 +102,9 @@
 ;; var-key -> {:params [names] :body ir} for each fn def typed from its callers.
 ;; :own-name is the name the fn literal binds to itself, if it has one.
 ;; :self-params is :params with nil for one the body rebinds, whose name in a
-;; self-call may be another value. :rebindable? marks a ^:redef/^:dynamic def: its
-;; params are typed by its callers as any fn's are, but a call to it can reach
-;; another fn, so its return type says nothing about the call's.
+;; self-call may be another value. :rebindable? marks a ^:redef/^:dynamic def and one
+;; whose var the program holds: its params are typed by its callers as any fn's are, but
+;; a call to it can reach another fn, so its return type says nothing about the call's.
 (defn wp-specializable [nodes]
   (reduce (fn [m [d reason]]
             (if reason
@@ -78,7 +115,7 @@
                        {:name (get d :name) :own-name (get f :name)
                         :params (get a :params) :body (get a :body)
                         :self-params (mapv (fn [p] (when-not (contains? bound p) p)) (get a :params))
-                        :rebindable? (jolt.ir/closed-world-opt-out? (get d :meta))}))))
+                        :rebindable? (or (get d :held) (jolt.ir/closed-world-opt-out? (get d :meta)))}))))
           {} (fn-defs nodes)))
 
 (defn wp-empty-ptypes [spec ks]

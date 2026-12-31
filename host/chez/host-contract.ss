@@ -1482,6 +1482,15 @@
                                 (and (pmap? p)
                                      (jolt-truthy? (jolt-get p hc-kw-extend-via-metadata jolt-nil)))))))))
         #t jolt-nil)))
+;; Is the var the factory a deftype or defrecord made, so that a call of it makes one?
+;; Any later def of the name, (defn ->P ..), is a fn like another.
+(define (hc-type-factory? ctx ns-name nm)
+  (let ((c (var-cell-lookup ns-name nm)))
+    (if (or (not c) (not (var-cell-defined? c))
+            (let ((shape (hashtable-ref chez-record-shapes-tbl (string-append ns-name "/" nm) #f)))
+              (or (not shape)
+                  (eq? (var-cell-root c) (hashtable-ref class-ctors-tbl (vector-ref shape 2) #f)))))
+        #t jolt-nil)))
 ;; Is the var dynamic NOW? A direct-linked def can be made dynamic after it ran
 ;; (.setDynamic), and a form compiled after that must read it through the var
 ;; so a binding reaches it -- the JVM asks the Var the same question when it
@@ -1841,6 +1850,7 @@
   (def-var! "jolt.host" "site-const-salt" hc-site-const-salt)
   (def-var! "jolt.host" "dl-mark" hc-dl-mark)
   (def-var! "jolt.host" "protocol-method-var?" hc-protocol-method-var?)
+  (def-var! "jolt.host" "type-factory?" hc-type-factory?)
   (def-var! "jolt.host" "var-linked?" hc-var-linked?)
   (def-var! "jolt.host" "var-root-callable?" hc-var-root-callable?)
   (def-var! "jolt.host" "inline-ir" hc-inline-ir)

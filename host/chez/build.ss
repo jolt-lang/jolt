@@ -1278,6 +1278,8 @@
 (define jolt-wp-infer!             (var-deref "jolt.passes.types.whole" "wp-infer!"))
 (define jolt-wp-explain!           (var-deref "jolt.passes.types.whole" "wp-explain!"))
 (define jolt-wp-converged?         (var-deref "jolt.passes.types.whole" "wp-converged?"))
+(define jolt-wp-held-vars          (var-deref "jolt.passes.types.program" "held-vars"))
+(define jolt-wp-mark-held          (var-deref "jolt.passes.types.program" "mark-held"))
 (define jolt-wp-set-record-shapes! (var-deref "jolt.passes.types" "set-record-shapes!"))
 (define jolt-wp-set-proto-methods! (var-deref "jolt.passes.types" "set-protocol-methods!"))
 (define jolt-wp-host-record-shapes (var-deref "jolt.host" "record-shapes"))
@@ -1360,6 +1362,25 @@
            (if (and n (exact? n) (integer? n) (>= n 0))
                n
                (error 'jolt-build "JOLT_WP_MAX_ROUNDS must be a non-negative integer" s))))))
+
+;; A procedure that answers a node of the program with the vars the program holds marked
+;; in it (jolt.passes.types.program mark-held): the ones ALL, its nodes, take, and the
+;; defs it reaches by a literal name, NAMED. A program that is OPEN can reach any def, and
+;; one that calls through vars then any record's factory too. A linked call of a factory
+;; makes the record in place.
+(define (bld-held-marker all named open?)
+  (let* ((factories (if (and open? (not hc-direct-link?))
+                        (seq->list (jolt-keys (jolt-wp-host-record-shapes #f)))
+                        '()))
+         (held (fold-left jolt-conj1 (jolt-wp-held-vars (apply jolt-vector all)) (append named factories)))
+         (marked (make-eq-hashtable)))
+    (if (jolt-truthy? (jolt-empty? held))
+        (lambda (node) node)
+        (lambda (node)
+          (or (hashtable-ref marked node #f)
+              (let ((m (jolt-wp-mark-held held node)))
+                (hashtable-set! marked node m)
+                m))))))
 
 ;; SELECT, given every analyzed node, answers (values NODES ESCAPES): the ones to
 ;; type the program from, all of them or what a tree-shaken binary keeps, and the
@@ -1444,22 +1465,24 @@
     ;; has not seen can pass anything anywhere: then nothing is seeded, and the
     ;; emit falls back to per-form inference.
     ;; So too when SELECT says the program can call a def it cannot see called.
-    (unless skipped?
-      (let*-values (((all) (reverse nodes)) ((selected escapes) (select all)))
+    (let*-values (((all) (reverse nodes))
+                  ((selected escapes) (if skipped? (values #f '()) (select all)))
+                  ((mark) (bld-held-marker all escapes (not selected))))
+       (set! ns-nodes (map (lambda (p) (cons (car p) (map (lambda (n) (and n (mark n))) (cdr p)))) ns-nodes))
        (when selected
         (when (getenv "JOLT_WP_TRACE")
           (display (string-append "[wp] typing from " (number->string (length selected))
                                   " of " (number->string (length all)) " forms\n")))
         (ei-timed "wp: fixpoint"
           (lambda ()
-            (let* ((program (apply jolt-vector selected))
+            (let* ((program (apply jolt-vector (map mark selected)))
                    (cap (bld-wp-max-rounds))
                    (opts (jolt-hash-map (keyword #f "max-rounds") (or cap jolt-nil)
                                         (keyword #f "escapes") (apply jolt-vector escapes))))
               (if report!
                   (report! (jolt-wp-explain! (ei-unit) program opts))
                   (jolt-wp-infer! (ei-unit) program opts))
-              (done! (jolt-truthy? (jolt-wp-converged? (ei-unit))))))))))
+              (done! (jolt-truthy? (jolt-wp-converged? (ei-unit)))))))))
     ;; contagion clone-site pre-pass: an impl worth a specialized clone is one that is
     ;; BOTH contagion-eligible (:num field beside a proven :double) AND reached by a
     ;; devirtualized call site. Run per-ns after wp-infer! (rich field types must be
@@ -3645,12 +3668,12 @@
                 ((var-deref "jolt.backend-scheme" "set-var-cache!") #t)
                 ;; whole-program param-type fixpoint before per-form emit — runs in
                 ;; release and optimized (the inference modes). JOLT_NO_WP_INFER=1
-                ;; skips it: a documented escape for very large apps where the
-                ;; fixpoint's cost matters; emit then falls back to per-ns inference
+                ;; types nothing by it: a documented escape for very large apps where
+                ;; the fixpoint's cost matters; emit then falls back to per-ns inference
                 ;; (run-passes still annotates from explicit ^double/^long hints).
-                (when (and (not (getenv "JOLT_NO_WP_INFER"))
-                           (or (string=? mode "release") (string=? mode "optimized")))
-                  (let ((wp-cached (bld-wp-infer! ordered select
+                (when (or (string=? mode "release") (string=? mode "optimized"))
+                  (let ((wp-cached (bld-wp-infer! ordered
+                                     (if (getenv "JOLT_NO_WP_INFER") (lambda (nodes) (values #f '())) select)
                                      (and wp-explain? (lambda (s) (set! wp-report s)))
                                      (lambda (ok?) (set! wp-converged ok?)))))
                     (for-each (lambda (p) (ei-set-cached! (car p) (cdr p))) wp-cached)))

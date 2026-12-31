@@ -10,6 +10,7 @@
             [jolt.host :refer [seed-callable? record-field-kw?]]
             [jolt.ir :as ir]
             [jolt.op-registry :as op-registry]
+            [jolt.passes.types.records :refer [factory-shape]]
             [jolt.backend-scheme.names :refer [chez-str-lit munge-name]]
             [jolt.backend-scheme.session :as session
              :refer [*array-vecs* *self-wrap* *site-call* *trace-self* *trace-site* site-entry with-site akind-lit
@@ -847,16 +848,21 @@
 ;; var-root-set!), so the site follows a redefinition. A seed var the runtime
 ;; defined itself (a Scheme def-var!) has no binding to name; its root is
 ;; hoisted once at load, and a redefinition is invisible to that site, as under
-;; the JVM's direct linking. `jolt run` never direct-links. Off while MINTING
+;; the JVM's direct linking, unless the program itself holds the var (ir :held):
+;; that call reads it. `jolt run` never direct-links. Off while MINTING
 ;; the seed: the vars this arm would bind are the ones being emitted.
 (defn emit-seed-callable-invoke [fnode args tail? tl ich order-args]
   (when (and (direct-link?) (not (seed-mint?)))
-    (when-let [sc (seed-callable? nil (:ns fnode) (:name fnode) (count args))]
-      (let [head (if (string? sc) sc (hoist-seed-root (:ns fnode) (:name fnode)))]
+    (let [sc (seed-callable? nil (:ns fnode) (:name fnode) (count args))
+          head (cond (string? sc) sc
+                     (and sc (not (:held fnode))) (hoist-seed-root (:ns fnode) (:name fnode))
+                     :else nil)]
+      (when head
         (order-args (fn [as] (emit-call tail? head as tl ich)))))))
 
-(defn record-ctor-shape [fnode n]
-  (when-let [shape (get (ctor-shapes) (str (:ns fnode) "/" (:name fnode)))]
-    (when (and (= (count (get shape :fields)) n) (<= n 6))
-      shape)))
+(defn record-ctor-shape
+  "The shape of the type that a call of FNODE, a :var node, with N arguments makes in
+  place, or nil."
+  [fnode n]
+  (factory-shape (ctor-shapes) fnode n))
 

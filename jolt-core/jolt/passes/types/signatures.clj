@@ -27,6 +27,7 @@
     :unless the protocol by which a program can make the call accept some other kind
     :upto   the most arguments it holds for"
   (:require [jolt.host :refer [var-redefined?]]
+            [jolt.ir :refer [core-callee]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer
@@ -366,16 +367,17 @@
    "jolt-unchecked-float" "unchecked-float"})
 
 ;; --- reading them --------------------------------------------------------------
-;; A program can def a library fn anew, and what that one takes is its own business.
+;; A program can def a library fn anew, or give its var another while it runs (ir :held),
+;; and what that one takes and answers is its own business.
 (defn core-fn
   "The name of the clojure.core fn that FNODE, a call's callee, is, or nil."
   [fnode]
-  (when (and (= :var (get fnode :op)) (= "clojure.core" (get fnode :ns)))
-    (let [nm (get fnode :name)] (when-not (var-redefined? nil "clojure.core" nm) nm))))
+  (when-let [nm (core-callee fnode)]
+    (when-not (var-redefined? nil "clojure.core" nm) nm)))
 (defn signature
   "The signature of the fn that FNODE, a call's callee, is, or nil."
   [fnode]
-  (when (= :var (get fnode :op))
+  (when (and (= :var (get fnode :op)) (not (get fnode :held)))
     (let [ns (get fnode :ns) nm (get fnode :name)
           row (case ns
                 "clojure.core" (get core nm)

@@ -8,7 +8,7 @@
   shares the const-shape predicates (jolt.passes.fold)."
   (:require [jolt.ir :refer [once-captures reduce-ir-children map-ir-children coerce-node thread-bindings letrec?
                               assoc-ir ann-ir keep-mapped keep-bindings keep-pair]]
-            [jolt.host :refer [inline-enabled? protocol-method-var? form-sym? form-list? form-vec?
+            [jolt.host :refer [protocol-method-var? form-sym? form-list? form-vec?
                                form-map? form-set?]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.op-registry :as op-registry]
@@ -29,7 +29,7 @@
             [jolt.passes.types.signatures :refer [signature core-fn core answer items-of cast-names callable]]
             [jolt.passes.types.colls :refer [edited]]
             [jolt.passes.types.records :refer
-             [*field-type-box* record-type-from-entry record-t? map->-self-for-record?]]
+             [*field-type-box* factory-shape record-type-from-entry record-t? map->-self-for-record?]]
             [jolt.passes.types.fields :refer [call-writes new-writes method-writes every-record]]
             [jolt.passes.types.program :refer [var-key dl-call-mark]]
             [jolt.passes.types.params :refer [rebound-params param-types arity-ret nhint-seeded-doubles]]
@@ -157,15 +157,12 @@
 ;; fresh accumulator/guard cells. escapes/user-sigs reference the unit's sweep-level
 ;; cells (their lifecycle spans calls); diags/calls/checking-set/diag-memo are this
 ;; run's own. :unit carries the whole context so the walk can reach the other cells.
-;; :linked? is that a call will reach the fn its type was read from. In a build with
-;; --no-direct-link a var can be given another, and the type is a claim, which an fl op
-;; takes through a cast (flonum-read, cast-claims).
 (defn- mk-env [unit checking? strict?]
   (let [c @(:config unit)]
     {:rtenv (get c :rtenv) :vtypes (get c :vtypes)
      :record-shapes (get c :record-shapes) :protocol-methods (get c :protocol-methods)
      :cstate (c/new-state)
-     :checking? checking? :strict? strict? :linked? (inline-enabled? nil)
+     :checking? checking? :strict? strict?
      :diags (atom []) :calls (atom []) :checking-set (atom #{}) :diag-memo (atom {})
      :escapes (:escapes unit) :user-sigs (:user-sigs unit) :unit unit}))
 
@@ -203,9 +200,10 @@
 ;; The protocol-method registry entry for a call through fnode's var, or nil.
 ;; The registry records what defprotocol declared, but the var can since have
 ;; been redefined -- a defmulti or defn over the name, or a fresh var after
-;; ns-unmap -- and a call through it is then no protocol call at all.
+;; ns-unmap -- and a call through it is then no protocol call at all. Nor need it be one
+;; when the program holds the var.
 (defn- protocol-method-of [env fnode]
-  (let [pm (var-entry (get env :protocol-methods) fnode)]
+  (let [pm (when-not (get fnode :held) (var-entry (get env :protocol-methods) fnode))]
     (when (and pm (some? (protocol-method-var? nil (get fnode :ns) (get fnode :name))))
       pm)))
 
@@ -221,7 +219,7 @@
 (defn- var-call-ret-type [c ats env]
   (let [fnode (:fnode c) n (:n c)
         shapes (get env :record-shapes)
-        rs (var-entry shapes fnode)
+        rs (factory-shape shapes fnode n)
         r (when-not rs (var-entry (get env :rtenv) fnode))]
     (cond
       ;; record ctor -> struct of declared shape; :shape
@@ -492,10 +490,6 @@
       (get t :closed) dt
       :else (join ft dt))))
 
-;; NODE, of type RT, marked for the numeric pass when it is a flonum. That pass hands it
-;; to an fl op as it is, so not where the type is a claim (mk-env :linked?).
-(defn- flonum-read [node rt env] (if (get env :linked?) (annotate-numeric-read node rt) node))
-
 (defn- infer-lookup
   "(:k m), (get m :k) and either with a default: the result is m's field type, and if m
   is a struct the subject is tagged so the back end drops the guard — this types
@@ -513,7 +507,7 @@
     ;; its kind up so (* (:x v) (:x v)) over a ^double-fielded record unboxes.
     ;; A nilable flonum read carries :num-nilable too: the numeric pass propagates
     ;; it as maybe-double and only unboxes after a non-nil guard narrows it.
-    [(after rs rt) (flonum-read node' rt env) (said rs)]))
+    [(after rs rt) (annotate-numeric-read node' rt) (said rs)]))
 
 ;; success-type check of a call's arguments, whose types the walk just gave (jolt
 ;; audit), against the domains of the fn it names.
@@ -721,19 +715,6 @@
       (if m [(nth m 1) (nth m 0)] [t nil]))))
 
 (defn- as-flonum [node] (assoc (coerce-node :double node) :dbl-widened true))
-;; ARES, the arguments of the call C as inferred, with a cast on each that is only
-;; claimed to be a flonum (mk-env :linked?), where the numeric pass may hand it to an fl
-;; op: arithmetic, a comparison, a Math member. = min and max take any value as it is.
-(def ^:private fl-ops (into #{"<" ">" "<=" ">=" "=="} dbl-arith-ops))
-(defn- cast-claims [c ares env]
-  (if (or (get env :linked?)
-          (not (or (contains? fl-ops (:cn c)) (= "Math" (get (:fnode c) :class)))))
-    ares
-    (mapv (fn [r]
-            (if (and (= :double (ty r)) (not (contains? #{:const :coerce} (get (nd r) :op))))
-              (assoc r 1 (as-flonum (nd r)))
-              r))
-          ares)))
 
 ;; When dbl-arith? proves :double, wrap non-double operands in coerce
 ;; :double nodes so the numeric pass sees :double and emits fl-ops.
@@ -766,12 +747,12 @@
 ;; end can build a per-site inline cache even at a megamorphic site (where
 ;; the receiver joins to :any and devirt doesn't fire). A monomorphic
 ;; site additionally carries :devirt-type and takes the faster devirt path.
-(defn- annotate-call-node [c ares node rt {:keys [dbl pm devirt dl-link]} env]
+(defn- annotate-call-node [c ares node rt {:keys [dbl pm devirt dl-link]}]
   (let [prim (when (:var? c) (str-prim-op (:cn c) (:n c) ares))]
     (cond-> node
       pm (ann-ir :proto (nth pm 0) :method (nth pm 1))
       dl-link (ann-ir :dl-link dl-link)
-      (not dbl) (flonum-read rt env)
+      (not dbl) (annotate-numeric-read rt)
       devirt (ann-ir :devirt-type (nth devirt 0) :devirt-proto (nth devirt 1)
                      :devirt-method (nth devirt 2))
       prim (ann-ir :prim-op prim))))
@@ -812,7 +793,7 @@
   [c tenv env]
   (let [node (:node c) fnode (:fnode c) args (:args c)
         [fr callee-t] (infer-callee c tenv env)
-        ares (cast-claims c (infer-parts infer-arg args tenv env) env)
+        ares (infer-parts infer-arg args tenv env)
         ats (mapv ty ares)
         ;; the empty type of a callee or argument that never answers: the call never
         ;; happens, so it says nothing of its callee and nothing is wrong with it
@@ -838,7 +819,7 @@
           call (assoc-ir node :fn (if fr (nd fr) fnode)
                               :args (if (= :fl dbl) (dbl-operand-nodes node ares args) (nds args ares)))]
       [(or dead rt)
-       (annotate-call-node c ares call rt {:dbl dbl :pm pm :devirt devirt :dl-link dl-link} env)
+       (annotate-call-node c ares call rt {:dbl dbl :pm pm :devirt devirt :dl-link dl-link})
        (if dead (said rs) (call-says c sm rs tenv))])))
 
 (defn- pred-fold-call? [c]
@@ -934,7 +915,7 @@
        ;; re-marks its own subject, so this annotation is superseded there — but
        ;; the two must not be able to drift.
        (struct-safe? t) (mark-struct node t)
-       :else (flonum-read node t env))]))
+       :else (annotate-numeric-read node t))]))
 
 (defn- infer-map [node tenv env]
   (let [pairs (get node :pairs) env-of (part-env env)
@@ -1355,7 +1336,7 @@
    ;; only reached under wp-infer!'s binding) so an untagged record field reads its
    ;; inferred type, not :any.
    (binding [*field-type-box* (:field-types unit)]
-     (let [env (assoc (mk-env unit true strict?) :report-only? true :linked? true)]
+     (let [env (assoc (mk-env unit true strict?) :report-only? true)]
        (infer node {} env)
        (vec @(get env :diags))))))
 

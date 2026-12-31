@@ -1456,7 +1456,7 @@
                 ;; first, as on the JVM.
                 (ordered-call arg-nodes (mapv emit arg-nodes)
                  (fn [args]
-                (if (and s (= (count (get s :fields)) (count arg-nodes)) (<= (count arg-nodes) 6))
+                (if (and s (= (count (get s :fields)) (count arg-nodes)))
                   (emit-record-ctor s arg-nodes args)
                   (let [tail (if (empty? args) "" (str " " (str/join " " args)))]
                     ;; a per-site cache of the resolved ctor on Chez, in a pool

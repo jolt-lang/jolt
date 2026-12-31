@@ -153,6 +153,13 @@
 ;; set has one home.
 (defn closed-world-opt-out? [m] (boolean (or (get m :dynamic) (get m :redef))))
 
+(defn core-callee
+  "The name of the clojure.core fn that F, the callee of a call, names, or nil: nil too
+  when the program holds the var (:held), and so may have given it another fn by then."
+  [f]
+  (when (and (= :var (get f :op)) (= "clojure.core" (get f :ns)) (not (get f :held)))
+    (get f :name)))
+
 ;; ---------------------------------------------------------------------------
 ;; IR schema.
 ;;
@@ -234,6 +241,11 @@
 ;;
 ;; Annotation keys — optional, attached to any node by a later pass; a back end or
 ;; pass reads them but a node is valid without them. WHO attaches / reads each:
+;;   :held                   on a :var or a :def, when the program holds the var and so
+;;                           can give it another value as it runs: a call reads it
+;;                           then, and nothing believes or copies its definition
+;;                           (jolt.passes.types.program mark-held, before a build
+;;                           types anything).
 ;;   :hint :shape :nilable   collection-type inference (jolt.passes.types) — the
 ;;                           inferred type / struct shape / nilable flag on a node.
 ;;   :num-kind :num-read     numeric pass (jolt.passes.numeric) — an :invoke's

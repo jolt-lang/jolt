@@ -213,8 +213,8 @@
 ;; The positive row confirms record typing outside the shadow is unchanged.
 (set-record-shapes! U
   (jolt-hash-map "user/->P"
-                 (jolt-hash-map (keyword #f "fields") (jolt-vector (keyword #f "x"))
-                                (keyword #f "tags")   (jolt-vector jolt-nil)
+                 (jolt-hash-map (keyword #f "fields") (jolt-vector (keyword #f "x") (keyword #f "y"))
+                                (keyword #f "tags")   (jolt-vector jolt-nil jolt-nil)
                                 (keyword #f "type")   "user.P"
                                 (keyword #f "record") #t)))
 (gate-check "record local still num-op diag (unshadowed)"

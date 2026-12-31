@@ -29,7 +29,7 @@
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer [kinds-of strip-nilable struct-type?
                                                vec-type? set-type? velem selem]]
-            [jolt.passes.types.records :refer [record-t? join-ctor-args class-ctor-key]]))
+            [jolt.passes.types.records :refer [record-t? join-ctor-args class-ctor-key factory-entry]]))
 
 ;; In the demoted set beside the ctor-keys and field keywords: every record.
 (def every-record ::every-record)
@@ -302,7 +302,7 @@
       ("assoc" "conj") [[:demote every-record]]
       nil)
     (let [nm (get fnode :name)
-          entry (get shapes (str (get fnode :ns) "/" nm))
+          entry (when (= :var (get fnode :op)) (factory-entry shapes fnode))
           cn (core-name fnode)]
       (cond
         entry (ctor-writes (str (get fnode :ns) "/" nm) entry types)

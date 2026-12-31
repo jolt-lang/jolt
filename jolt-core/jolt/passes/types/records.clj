@@ -5,7 +5,8 @@
   whole-program fixpoint folds into per-record field types. Pure over the
   lattice — no inference walk — so jolt.passes.types and the narrowing rules
   (jolt.passes.types.narrow) both build on it."
-  (:require [jolt.passes.types.kinds :as k]
+  (:require [jolt.host :refer [type-factory?]]
+            [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer
              [struct-type? mk-struct vec-type? mk-vec velem set-type? mk-set selem
               join nilable? strip-nilable decl kinds-of]]))
@@ -36,6 +37,21 @@
 (defn map-ctor-key [ctor-key]
   (let [i (.indexOf ^String ctor-key "/->")]
     (str (.substring ^String ctor-key 0 (inc i)) "map" (.substring ^String ctor-key (inc i)))))
+(defn factory-entry
+  "The entry in SHAPES of the type whose factory the var FNODE names was given, or nil. A
+  program can def ->T anew, and what that one makes is its own business."
+  [shapes fnode]
+  ;; the key is a fresh string, so it is built only for a table that has entries
+  (when (pos? (count shapes))
+    (let [shape (get shapes (str (get fnode :ns) "/" (get fnode :name)))]
+      (when (and shape (type-factory? nil (get fnode :ns) (get fnode :name))) shape))))
+(defn factory-shape
+  "The entry in SHAPES of the type that a call of FNODE, a :var node, with N arguments is
+  sure to make one of, or nil."
+  [shapes fnode n]
+  (when-not (get fnode :held)
+    (let [shape (factory-entry shapes fnode)]
+      (when (and shape (= n (count (get shape :fields)))) shape))))
 (defn- munged [s] (apply str (map (fn [c] (if (= c \-) \_ c)) s)))
 (defn class-ctor-key
   "The ctor-key of the record or deftype in SHAPES whose class is named CLASS, or nil. A

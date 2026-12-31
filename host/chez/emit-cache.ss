@@ -316,6 +316,7 @@
     (ec-flag! d (hc-seed-ns? ns))
     (ec-flag! d (var-redefined? ns nm))
     (ec-datum! d (hc-protocol-method-var? #f ns nm))
+    (ec-datum! d (hc-type-factory? #f ns nm))
     (ec-datum! d (hc-protocol-call-key #f ns nm 1))
     (for-each (lambda (t) (ec-datum! d (jolt-get (ec-unit-ref s t) fqn jolt-nil))) ec-unit-rows)
     (let ((config (ec-unit-ref s "config")))

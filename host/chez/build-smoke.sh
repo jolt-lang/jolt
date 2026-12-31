@@ -1107,6 +1107,25 @@ if ! printf '%s' "$boom_err" | tr '\n' '|' \
   exit 1
 fi
 
+# A program that replaces its own defs, with with-redefs or alter-var-root, answers as it
+# does under `jolt run`: no call keeps the type, the copied body or the constructor of
+# the first definition.
+echo "build smoke: with-redefs in a release build"
+redefs_app="$root/test/chez/redefs-app"
+redefs_want="$(cat "$redefs_app/expected.txt")"
+for mode in "" --no-direct-link; do
+  redefs_out="$(dirname "$out")/redefs-bin$mode"
+  if ! JOLT_PWD="$redefs_app" "$jolt" build -m app.core -o "$redefs_out" $mode >/dev/null 2>&1; then
+    echo "  FAIL: redefs-app build $mode exited non-zero"; exit 1
+  fi
+  redefs_got="$(cd "$redefs_app" && "$redefs_out" 2>&1)"
+  if [ "$redefs_got" != "$redefs_want" ]; then
+    echo "  FAIL: a build $mode does not follow a redefinition"
+    echo "--- want ---"; echo "$redefs_want"; echo "--- got ----"; echo "$redefs_got"
+    exit 1
+  fi
+done
+
 # A pure-fn fold must not discard a throwing op. scalar-replace folds
 # (:a {:a 1 :b (/ 1 0)}) -> 1 under --opt --direct-link, dropping the sibling;
 # / (and quot/rem/mod/even?/odd?) are NOT pure, so the divisor still evaluates,

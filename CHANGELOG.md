@@ -167,10 +167,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`with-redefs` could crash a `--no-direct-link` build.** Where a fn always answered a
-  float, the code around its call took whatever `with-redefs` had put in its place to
-  answer one too: a record read as a meaningless number, and an integer killed the
-  process. The answer is checked there now.
+- **`with-redefs` and `alter-var-root` reach every call in a built binary.** The code
+  around a call kept what it knew of the first definition: `(nil? (f x))` stayed false of
+  a fn replaced by one that answers nil, and a value read as a float was memory that held
+  something else, which could crash the process. A small fn copied into its callers, a
+  record's `->Name`, a protocol method and core fns such as `slurp` were not replaced at
+  all. A fn whose var the program holds, `#'f`, is now called as it is under `jolt run`.
+- `(defn ->Name ..)` after a `defrecord` or `deftype` of that name is what a built binary
+  calls. It still called the type's own constructor.
 - A program that calls a protocol method with no arguments builds, and the call throws an
   ArityException. The build stopped with `invalid syntax (let* ((_r$294) ..`.
 - **`map?` and `coll?` were true of a deftype with a method named `without`, `cons` or
