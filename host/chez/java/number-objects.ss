@@ -116,7 +116,7 @@
   (number-object-operand x (if (and (number? other) (exact? other) (integer? other)) other 0)))
 (define (number-object-pair? a b)
   (and (or (number-object? a) (number-object? b)) (jolt-number? a) (jolt-number? b)))
-(register-eq-arm! number-object-pair?
+(register-eq-arm-last! number-object-pair?
   (lambda (a b) (or (eq? a b) (jolt=2 (number-object-integer a b) (number-object-integer b a)))))
 ;; hash is the object's hashCode: a proxy's own, that of the value a proxy of BigInteger
 ;; or BigDecimal was built with, else Object's, so a hash map finds an atomic it holds
