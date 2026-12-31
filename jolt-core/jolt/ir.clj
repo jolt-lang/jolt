@@ -134,6 +134,16 @@
   (when-let [names (or (:live-names node) (:free-names node))]
     (vec (distinct (filter string? names)))))
 
+(defn site-names
+  "The names a :fn literal NODE's site reads from the scope around it, whether or
+  not its body still does: the image's maker is called with them and a ^:once
+  literal boxes them (backend_scheme/lambda.clj register-fn-literal, fn-once-box).
+  A pass that drops or moves a binding counts them as reads of it (reads-local?),
+  or the site is left naming nothing. A spliced copy has no maker and boxes only
+  what its body reads, so it adds none."
+  [node]
+  (when-not (:live-names node) (:free-names node)))
+
 ;; A :def whose init is a single-fixed-arity :fn.
 (defn single-fixed-arity-fn-def? [node]
   (and (= :def (get node :op))
@@ -571,6 +581,15 @@
                  (if (and (identical? shape :opt) (not v))
                    acc
                    (reduce-ir-child f acc shape v))))))))
+
+(defn reads-local?
+  "Does this tree read a local whose name matches? A fn literal's site-names are
+  reads. Includes reads under binders, so a scope change may conservatively refuse
+  a shadowed read."
+  [node matches?]
+  (or (and (= :local (get node :op)) (boolean (matches? (get node :name))))
+      (and (= :fn (get node :op)) (boolean (some matches? (site-names node))))
+      (reduce-ir-children (fn [hit child] (or hit (reads-local? child matches?))) false node)))
 
 (defn reduce-ir-children-with-path
   "Fold f (acc child path) over the same children as reduce-ir-children.
