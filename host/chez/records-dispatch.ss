@@ -1128,6 +1128,19 @@
         ((string=? method-name "getClass")
          (of-arity 0 (lambda (o) (jolt-class o))))
         (else #f)))
+;; A class's method has the munged name, th_foo for (th-foo [this]), and jolt files a
+;; type's as written. The method of OBJ's type that takes NARGS arguments and has NAME
+;; in another spelling, or #f.
+(define (respelled-method obj name nargs)
+  (let* ((munged (class-munge-name name))
+         (nm (find (lambda (n) (and (not (string=? n name)) (string=? (class-munge-name n) munged)))
+                   (cond ((jrec? obj) (type-method-names (jrec-rtag obj)))
+                         ((jreify? obj) (reify-method-names obj))
+                         (else '()))))
+         (f (and nm (if (jrec? obj)
+                        (find-method-any-protocol-arity (jrec-rtag obj) nm (fx+ nargs 1))
+                        (reify-method-ref obj nm)))))
+    (and f (proc-accepts? f (fx+ nargs 1)) f)))
 (define (dispatch-miss obj method-name args)
   (let ((d (or (and enum-method-hook (enum-method-hook obj method-name (length args)))
                (and iface-default-hook (iface-default-hook obj method-name (length args))))))
@@ -1148,6 +1161,7 @@
                     (record-method-dispatch obj method-name (apply jolt-vector args)))))
             ((and (not (jolt-nil? obj)) (object-method-fallback method-name))
              => (lambda (m) (apply m obj args)))
+            ((respelled-method obj method-name (length args)) => (lambda (m) (apply jolt-invoke m obj args)))
             ((abstract-method? obj method-name (length args)) (abstract-method-throw obj method-name))
             (else (no-method-throw method-name obj (length args))))))))
 
@@ -1842,6 +1856,9 @@
                ;; only a proxy extends a class
                (site? #f)
                (else (reify-inherited-hook obj name))))))
+(define (reify-method-names obj)
+  (let ((slots (car (jreify-methods obj))))
+    (vector->list (hashtable-keys (if (vector? slots) (vector-ref slots 0) slots)))))
 ;; What a core fn finds on a reify or proxy under NAME, or #f: the method above when X
 ;; implements an interface core fns call the name through (records-coll.ss
 ;; core-method-ifaces). A protocol of the program's with a method called count makes X

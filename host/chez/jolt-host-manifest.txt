@@ -120,6 +120,7 @@ field-read?
 file-exists?
 file-mtime
 files-digest
+final-class-name
 final-field?
 find-var
 fn-form-parse
@@ -395,6 +396,7 @@ timer-at!
 timer-cancel!
 transient-associative?
 try-set-difference
+type-body-plan
 type-satisfies?
 tz-backend
 tz-offset-seconds

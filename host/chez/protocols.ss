@@ -202,6 +202,9 @@
 (define (tmi-entries type-tag method)
   (let ((mi (hashtable-ref type-method-index type-tag #f)))
     (if mi (hashtable-ref mi method '()) '())))
+(define (type-method-names type-tag)
+  (let ((mi (hashtable-ref type-method-index type-tag #f)))
+    (if mi (vector->list (jolt-with-mutex rec-tbl-mu (hashtable-keys mi))) '())))
 ;; Prune both tables together. The per-case harnesses (run-corpus.ss/run-unit.ss)
 ;; drop every type a case defined; pruning the tree alone would leave this index
 ;; answering for types that no longer exist, so the two are pruned through one
@@ -1380,11 +1383,28 @@
 (define (object-member? name argc)
   (or (and (fx=? argc 0) (member name '("hashCode" "toString" "getClass" "notify" "notifyAll" "wait")) #t)
       (and (fx=? argc 1) (string=? name "equals"))))
-(define (string-contains? s sub)
-  (let ((n (string-length s)) (m (string-length sub)))
+;; A row of the interface tables (java/iface-methods.ss) is " name/count name/count ".
+;; Where SUB starts in ROW, at or after I, or #f.
+(define (row-index row sub i)
+  (let* ((m (string-length sub)) (end (fx- (string-length row) m)))
+    (let loop ((i i))
+      (and (fx<=? i end)
+           (if (let same? ((j 0))
+                 (or (fx=? j m)
+                     (and (char=? (string-ref row (fx+ i j)) (string-ref sub j)) (same? (fx+ j 1)))))
+               i
+               (loop (fx+ i 1)))))))
+(define (row-has? row name argc)
+  (and row (row-index row (string-append " " name "/" (number->string argc) " ") 0) #t))
+;; The argument counts ROW has the method NAME at.
+(define (row-arities row name)
+  (let ((head (string-append " " name "/")))
     (let loop ((i 0))
-      (and (fx<=? (fx+ i m) n)
-           (or (string=? (substring s i (fx+ i m)) sub) (loop (fx+ i 1)))))))
+      (let ((at (row-index row head i)))
+        (if at
+            (let* ((from (fx+ at (string-length head))) (to (row-index row " " from)))
+              (cons (string->number (substring row from to)) (loop to)))
+            '())))))
 ;; definterface's row in that table: METHODS is a list of (name . argument-count).
 (define (declare-iface-methods! iface methods)
   (let ((row (fold-left (lambda (row m)
@@ -1393,10 +1413,11 @@
     (jolt-with-mutex rec-tbl-mu (hashtable-set! iface-abstract-methods iface row))))
 ;; Does the interface IFACE leave NAME abstract at ARGC arguments (java/iface-methods.ss)?
 (define (iface-abstract-method? iface name argc)
-  (let ((row (hashtable-ref iface-abstract-methods iface #f)))
-    (and row (string-contains? row (string-append " " name "/" (number->string argc) " ")))))
-;; The same of a jolt protocol, whose every method is abstract, by its var's :sigs.
-(define (protocol-abstract-method? key name argc)
+  (row-has? (hashtable-ref iface-abstract-methods iface #f) name argc))
+;; The method of the jolt protocol KEY that NAME calls, as its name there and the
+;; argument counts its var's :sigs give it, or #f. Two spellings of one munged name are
+;; one method.
+(define (protocol-method key name)
   (let* ((i (proto-str-index key #\/))
          (cell (var-cell-lookup (substring key 0 i) (substring key (fx+ i 1) (string-length key))))
          (v (and cell (var-cell-root cell))))
@@ -1404,10 +1425,14 @@
          (let ((m (class-munge-name name)))
            (let loop ((es (seq->list (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))))
              (and (pair? es)
-                  (or (and (string=? m (class-munge-name (keyword-t-name (jolt-nth (car es) 0))))
-                           (exists (lambda (args) (fx=? (jolt-count args) (fx+ argc 1)))
-                                   (seq->list (jolt-seq (jolt-get (jolt-nth (car es) 1) (keyword #f "arglists") jolt-nil)))))
-                      (loop (cdr es)))))))))
+                  (let ((nm (keyword-t-name (jolt-nth (car es) 0))))
+                    (if (string=? m (class-munge-name nm))
+                        (cons nm (map (lambda (args) (fx- (jolt-count args) 1))
+                                      (seq->list (jolt-seq (jolt-get (jolt-nth (car es) 1) (keyword #f "arglists") jolt-nil)))))
+                        (loop (cdr es))))))))))
+;; Every method of a protocol is abstract.
+(define (protocol-abstract-method? key name argc)
+  (let ((m (protocol-method key name))) (and m (memv argc (cdr m)) #t)))
 (define (abstract-in-any? keys name argc)
   (and (not (object-member? name argc))
        (exists (lambda (k)
@@ -1452,6 +1477,77 @@
         ((jreify? obj) (and (member key (jreify-protos obj))
                             (not (reify-proto-retired? obj key))))
         (else #f)))
+
+;; ---- a type's body against what its heads declare ----------------------------
+;; The class a body makes has the methods of its interfaces and of Object, by name and
+;; argument count and whatever head one is written beneath, and no others. deftype,
+;; defrecord and reify ask (type-body-plan heads methods record?) as they expand: HEADS is
+;; [[key name ...] ...], each head as protocol-key files it with the methods beneath it,
+;; METHODS [[name count ...] ...], what the body gives, counted without `this`. The answer
+;; is [error missing extra]:
+;;
+;;   error    the reference's message for a body it refuses, or nil. A head whose methods
+;;            jolt does not know could have any, and with one there no method is refused
+;;   missing  [name count ...] rows: a method given at some of the counts the interfaces
+;;            declare, and the counts left out, which the class has, abstract
+;;   extra    [key name written] rows: a method that the protocol KEY declares as NAME,
+;;            written beneath another head or in another spelling of the munged name
+(define object-overridables " clone/0 equals/1 finalize/0 hashCode/0 toString/0 ")
+;; The argument counts KEY has the munged NAME at, as (abstract . defaults), or #f for
+;; an interface whose methods jolt does not know.
+(define (key-method-counts key name)
+  (cond ((string=? key "Object") (cons '() (row-arities object-overridables name)))
+        ((proto-key-qualified? key) (list (cond ((protocol-method key name) => cdr) (else '()))))
+        ((hashtable-ref iface-abstract-methods key #f)
+         => (lambda (row)
+              (cons (row-arities row name)
+                    (row-arities (hashtable-ref iface-default-methods key " ") name))))
+        (else #f)))
+;; COUNTS in order, each once: an interface has the methods of those it extends.
+(define (distinct-counts counts)
+  (let loop ((cs (list-sort fx<? counts)))
+    (cond ((or (null? cs) (null? (cdr cs))) cs)
+          ((fx=? (car cs) (cadr cs)) (loop (cdr cs)))
+          (else (cons (car cs) (loop (cdr cs)))))))
+(define (type-body-plan heads methods record?)
+  (define (rows v) (map (lambda (r) (seq->list (jolt-seq r))) (seq->list (jolt-seq v))))
+  (define (without xs ys) (remp (lambda (x) (memv x ys)) xs))
+  (let* ((heads (rows heads))
+         (own (if (jolt-truthy? record?) record-ifaces '()))
+         (keys (cons "Object" (append own (map car heads)))))
+    (let loop ((ms (rows methods)) (missing '()) (extra '()))
+      (cond
+        ((null? ms) (jolt-vector jolt-nil (apply jolt-vector missing) (apply jolt-vector extra)))
+        (else
+         (let* ((name (class-munge-name (caar ms)))
+                (given (cdar ms))
+                (counts (map (lambda (k) (key-method-counts k name)) keys))
+                (known (filter values counts))
+                (abstract (apply append (map car known)))
+                (defaults (apply append (map cdr known))))
+           (if (and (for-all values counts) (pair? (without given (append abstract defaults))))
+               (jolt-vector (string-append "Can't define method not in interfaces: " name)
+                            (jolt-vector) (jolt-vector))
+               (let ((left (without (without (distinct-counts abstract) (append given defaults))
+                                    (apply append (map (lambda (k) (car (key-method-counts k name))) own)))))
+                 (loop (cdr ms)
+                       (if (null? left) missing (cons (apply jolt-vector (caar ms) left) missing))
+                       (append (extra-filings heads (caar ms)) extra))))))))))
+(define (extra-filings heads written)
+  (fold-left (lambda (acc h)
+               (let ((m (and (proto-key-qualified? (car h)) (protocol-method (car h) written))))
+                 (if (and m (not (member (car m) (cdr h))))
+                     (cons (jolt-vector (car h) (car m) written) acc)
+                     acc)))
+             '() heads))
+(def-var! "jolt.host" "type-body-plan" type-body-plan)
+;; The name of the class a head's KEY files, when it is a final one, as the program's own
+;; types are, or nil. No type has it for a super. An open class a type may name, to be an
+;; instance of it (pprint's writers are java.io.Writer), which the reference leaves to proxy.
+(def-var! "jolt.host" "final-class-name"
+  (lambda (key) (if (jch-final? key) (jch-jvm-spelling key) jolt-nil)))
+;; What stands for a method the body leaves out at a count it gives others at.
+(def-var! "clojure.core" "__abstract-method" abstract-method-throw)
 
 ;; A dispatch miss is worded as the reference's emit-method-builder words it —
 ;; the method as a keyword, the protocol as its var, the receiver's class by

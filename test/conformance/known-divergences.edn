@@ -176,6 +176,30 @@
            :jvm "[false :index]"
            :jolt "[false false]"}
    :note "Verified against Clojure 1.12.6 on JDK 27."}
+  ;; A class file has one superclass, and the reference makes every type's Object, so a
+  ;; class in a type body is refused there and proxy is the way to extend one. A jolt
+  ;; type's class graph has no such limit: a type that names an open class is an instance
+  ;; of it (clojure.pprint's writers are java.io.Writer) and inherits nothing from it. A
+  ;; final class is refused, as on the JVM.
+  {:category :permissive
+   :behavior "deftype, defrecord or reify over a class that is not an interface"
+   :jvm "throws IllegalArgumentException: only interfaces are supported"
+   :jolt "the type is an instance of the class"
+   :check {:expr "(do (eval '(deftype KdWr [] java.io.Writer (toString [_] \"w\"))) (eval '(instance? java.io.Writer (KdWr.))))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "true"}
+   :note "Use proxy for code that has to run on both."}
+  ;; extend adds to a protocol's own table, which an interface of clojure.lang has none
+  ;; of. jolt's core fns ask the type's registry, and code written for jolt extends an
+  ;; interface to a type it does not own through it.
+  {:category :permissive
+   :behavior "extend-type and extend-protocol of an interface that is no protocol"
+   :jvm "throws IllegalArgumentException: interface clojure.lang.Counted is not a protocol"
+   :jolt "the type answers the interface's methods"
+   :check {:expr "(do (eval '(do (deftype KdEx []) (extend-type KdEx clojure.lang.Counted (count [_] 3)))) (eval '(count (KdEx.))))"
+           :jvm "throws IllegalArgumentException"
+           :jolt "3"}
+   :note "Name the interface in the type's own body for code that has to run on both."}
   ;; (.remove l x) is remove(int) or remove(Object) by what the JVM's compiler knows
   ;; of l and x. jolt knows what the common JDK methods return (records-interop.ss
   ;; register-call-classes!); where the target or the argument comes from any other

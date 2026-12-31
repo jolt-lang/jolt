@@ -2448,6 +2448,13 @@
   (let ((mi (hashtable-ref type-method-index type-tag #f)))
     (if mi (hashtable-ref mi method '()) '())))
 
+(define (type-method-names type-tag)
+  (let ((mi (hashtable-ref type-method-index type-tag #f)))
+    (if mi
+        (vector->list
+          (jolt-with-mutex rec-tbl-mu (hashtable-keys mi)))
+        '())))
+
 (define retire-class-token-hook (lambda (tag old-desc) #f))
 
 (define (retire-class-token! tag old-desc)
@@ -3514,12 +3521,37 @@
            #t)
       (and (fx=? argc 1) (string=? name "equals"))))
 
-(define (string-contains? s sub)
-  (let ((n (string-length s)) (m (string-length sub)))
-    (let loop ((i 0))
-      (and (fx<=? (fx+ i m) n)
-           (or (string=? (substring s i (fx+ i m)) sub)
+(define (row-index row sub i)
+  (let* ((m (string-length sub))
+         (end (fx- (string-length row) m)))
+    (let loop ((i i))
+      (and (fx<=? i end)
+           (if (let same? ((j 0))
+                 (or (fx=? j m)
+                     (and (char=?
+                            (string-ref row (fx+ i j))
+                            (string-ref sub j))
+                          (same? (fx+ j 1)))))
+               i
                (loop (fx+ i 1)))))))
+
+(define (row-has? row name argc)
+  (and row
+       (row-index
+         row
+         (string-append " " name "/" (number->string argc) " ")
+         0)
+       #t))
+
+(define (row-arities row name)
+  (let ((head (string-append " " name "/")))
+    (let loop ((i 0))
+      (let ((at (row-index row head i)))
+        (if at
+            (let* ((from (fx+ at (string-length head)))
+                   (to (row-index row " " from)))
+              (cons (string->number (substring row from to)) (loop to)))
+            '())))))
 
 (define (declare-iface-methods! iface methods)
   (let ((row (fold-left
@@ -3533,13 +3565,12 @@
       (hashtable-set! iface-abstract-methods iface row))))
 
 (define (iface-abstract-method? iface name argc)
-  (let ((row (hashtable-ref iface-abstract-methods iface #f)))
-    (and row
-         (string-contains?
-           row
-           (string-append " " name "/" (number->string argc) " ")))))
+  (row-has?
+    (hashtable-ref iface-abstract-methods iface #f)
+    name
+    argc))
 
-(define (protocol-abstract-method? key name argc)
+(define (protocol-method key name)
   (let* ((i (proto-str-index key #\/))
          (cell (var-cell-lookup
                  (substring key 0 i)
@@ -3552,20 +3583,22 @@
                             (jolt-seq
                               (jolt-get v (keyword #f "sigs") jolt-nil)))))
              (and (pair? es)
-                  (or (and (string=?
-                             m
-                             (class-munge-name
-                               (keyword-t-name (jolt-nth (car es) 0))))
-                           (exists
-                             (lambda (args)
-                               (fx=? (jolt-count args) (fx+ argc 1)))
-                             (seq->list
-                               (jolt-seq
-                                 (jolt-get
-                                   (jolt-nth (car es) 1)
-                                   (keyword #f "arglists")
-                                   jolt-nil)))))
-                      (loop (cdr es)))))))))
+                  (let ((nm (keyword-t-name (jolt-nth (car es) 0))))
+                    (if (string=? m (class-munge-name nm))
+                        (cons
+                          nm
+                          (map (lambda (args) (fx- (jolt-count args) 1))
+                               (seq->list
+                                 (jolt-seq
+                                   (jolt-get
+                                     (jolt-nth (car es) 1)
+                                     (keyword #f "arglists")
+                                     jolt-nil)))))
+                        (loop (cdr es))))))))))
+
+(define (protocol-abstract-method? key name argc)
+  (let ((m (protocol-method key name)))
+    (and m (memv argc (cdr m)) #t)))
 
 (define (abstract-in-any? keys name argc)
   (and (not (object-member? name argc))
@@ -3628,6 +3661,102 @@
      (and (member key (jreify-protos obj))
           (not (reify-proto-retired? obj key))))
     (else #f)))
+
+(define object-overridables
+  " clone/0 equals/1 finalize/0 hashCode/0 toString/0 ")
+
+(define (key-method-counts key name)
+  (cond
+    ((string=? key "Object")
+     (cons '() (row-arities object-overridables name)))
+    ((proto-key-qualified? key)
+     (list
+       (cond ((protocol-method key name) => cdr) (else '()))))
+    ((hashtable-ref iface-abstract-methods key #f) =>
+     (lambda (row)
+       (cons
+         (row-arities row name)
+         (row-arities
+           (hashtable-ref iface-default-methods key " ")
+           name))))
+    (else #f)))
+
+(define (distinct-counts counts)
+  (let loop ((cs (list-sort fx<? counts)))
+    (cond
+      ((or (null? cs) (null? (cdr cs))) cs)
+      ((fx=? (car cs) (cadr cs)) (loop (cdr cs)))
+      (else (cons (car cs) (loop (cdr cs)))))))
+
+(define (type-body-plan heads methods record?)
+  (define (rows v)
+    (map (lambda (r) (seq->list (jolt-seq r)))
+         (seq->list (jolt-seq v))))
+  (define (without xs ys) (remp (lambda (x) (memv x ys)) xs))
+  (let* ((heads (rows heads))
+         (own (if (jolt-truthy? record?) record-ifaces '()))
+         (keys (cons "Object" (append own (map car heads)))))
+    (let loop ((ms (rows methods)) (missing '()) (extra '()))
+      (cond
+        ((null? ms)
+         (jolt-vector
+           jolt-nil
+           (apply jolt-vector missing)
+           (apply jolt-vector extra)))
+        (else
+         (let* ((name (class-munge-name (caar ms)))
+                (given (cdar ms))
+                (counts (map (lambda (k) (key-method-counts k name)) keys))
+                (known (filter values counts))
+                (abstract (apply append (map car known)))
+                (defaults (apply append (map cdr known))))
+           (if (and (for-all values counts)
+                    (pair? (without given (append abstract defaults))))
+               (jolt-vector
+                 (string-append
+                   "Can't define method not in interfaces: "
+                   name)
+                 (jolt-vector)
+                 (jolt-vector))
+               (let ((left (without
+                             (without
+                               (distinct-counts abstract)
+                               (append given defaults))
+                             (apply
+                               append
+                               (map (lambda (k)
+                                      (car (key-method-counts k name)))
+                                    own)))))
+                 (loop
+                   (cdr ms)
+                   (if (null? left)
+                       missing
+                       (cons (apply jolt-vector (caar ms) left) missing))
+                   (append (extra-filings heads (caar ms)) extra))))))))))
+
+(define (extra-filings heads written)
+  (fold-left
+    (lambda (acc h)
+      (let ((m (and (proto-key-qualified? (car h))
+                    (protocol-method (car h) written))))
+        (if (and m (not (member (car m) (cdr h))))
+            (cons (jolt-vector (car h) (car m) written) acc)
+            acc)))
+    '()
+    heads))
+
+(def-var! "jolt.host" "type-body-plan" type-body-plan)
+
+(def-var!
+  "jolt.host"
+  "final-class-name"
+  (lambda (key)
+    (if (jch-final? key) (jch-jvm-spelling key) jolt-nil)))
+
+(def-var!
+  "clojure.core"
+  "__abstract-method"
+  abstract-method-throw)
 
 (define (protocol-miss-throw proto-name method-name obj)
   (when (declares-protocol? obj proto-name)
@@ -5164,6 +5293,25 @@
      (of-arity 0 (lambda (o) (jolt-class o))))
     (else #f)))
 
+(define (respelled-method obj name nargs)
+  (let* ((munged (class-munge-name name))
+         (nm (find
+               (lambda (n)
+                 (and (not (string=? n name))
+                      (string=? (class-munge-name n) munged)))
+               (cond
+                 ((jrec? obj) (type-method-names (jrec-rtag obj)))
+                 ((jreify? obj) (reify-method-names obj))
+                 (else '()))))
+         (f (and nm
+                 (if (jrec? obj)
+                     (find-method-any-protocol-arity
+                       (jrec-rtag obj)
+                       nm
+                       (fx+ nargs 1))
+                     (reify-method-ref obj nm)))))
+    (and f (proc-accepts? f (fx+ nargs 1)) f)))
+
 (define (dispatch-miss obj method-name args)
   (let ((d (or (and enum-method-hook
                     (enum-method-hook obj method-name (length args)))
@@ -5190,6 +5338,8 @@
             ((and (not (jolt-nil? obj))
                   (object-method-fallback method-name)) =>
              (lambda (m) (apply m obj args)))
+            ((respelled-method obj method-name (length args)) =>
+             (lambda (m) (apply jolt-invoke m obj args)))
             ((abstract-method? obj method-name (length args))
              (abstract-method-throw obj method-name))
             (else (no-method-throw method-name obj (length args))))))))
@@ -5864,6 +6014,12 @@
            (i (vector-ref (cdr m) i))
            (site? #f)
            (else (reify-inherited-hook obj name))))))
+
+(define (reify-method-names obj)
+  (let ((slots (car (jreify-methods obj))))
+    (vector->list
+      (hashtable-keys
+        (if (vector? slots) (vector-ref slots 0) slots)))))
 
 (define (reify-core-method x name)
   (let* ((m (jreify-methods x)) (slots (car m)))
