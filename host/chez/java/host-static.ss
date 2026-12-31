@@ -3211,7 +3211,8 @@
   (if (deftype-tag-of-name class)
       #f
       (let ((row (and (eq? ctor (lookup-class host-class-ctors-tbl class))
-                      (hashtable-ref host-ctor-arities (short-class-name class) #f))))
+                      (or (hashtable-ref host-ctor-arities class #f)
+                          (hashtable-ref host-ctor-arities (short-class-name class) #f)))))
         (if (and row (not (eq? (car row) 'varargs)))
             (host-arities->mask row #f)
             (procedure-arity-mask ctor)))))

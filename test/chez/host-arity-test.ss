@@ -84,7 +84,8 @@
     (lambda (k f)
       (when (open? f)
         (ok (format "constructor ~a takes any count: add its JVM arities to host-static.ss" k)
-            (hashtable-ref host-ctor-arities (short-class-name k) #f))))
+            (or (hashtable-ref host-ctor-arities k #f)
+                (hashtable-ref host-ctor-arities (short-class-name k) #f)))))
     ks fs))
 (for-each
   (lambda (r)

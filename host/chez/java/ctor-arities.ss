@@ -1,11 +1,12 @@
 ;; ctor-arities.ss — the argument counts of the host classes' constructors, which
 ;; host-static.ss checks a (Name. args) against.
 ;;
-;; (class count ...) by the class's simple name, `varargs` where any count goes: a
-;; program's own type of the name has its fields instead, and a library's constructor its
-;; procedure. Date is java.util's and java.sql's, and the one constructor of a
-;; FilterInputStream is protected, which a proxy calls. A file of its own: it names
-;; classes whose files load on first use (tools/lazy-shims-gen.ss, eager-name).
+;; (class count ...) by the class's simple name, or by its full name where two classes
+;; share the simple one, and `varargs` where any count goes: a program's own type of the
+;; name has its fields instead, and a library's constructor its procedure. The one
+;; constructor of a FilterInputStream is protected, which a proxy calls. A file of its
+;; own: it names classes whose files load on first use (tools/lazy-shims-gen.ss,
+;; eager-name).
 (define host-ctor-arity-rows
   '(
     ("ArrayDeque" 0 1)
@@ -106,4 +107,5 @@
     ("ZipEntry" 1)
     ("ZipFile" 1 2 3)
     ("ZipInputStream" 1 2)
-    ("ZipOutputStream" 1 2)))
+    ("ZipOutputStream" 1 2)
+    ("java.sql.Date" 1 3)))
