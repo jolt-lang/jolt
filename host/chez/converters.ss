@@ -521,10 +521,10 @@
 
 ;; a numeric type outside Chez's tower converts through this hook (bigdec).
 (define (jolt-double-slow x) (jolt-num-cast-throw x))
+;; RT.doubleCast(Object), ((Number) x).doubleValue(): a char is no Number, so
+;; double and float refuse it where the integer casts take its code point.
 (define (jolt-double x)
-  (cond ((char? x) (exact->inexact (char->integer x)))
-        ((number? x) (exact->inexact x))
-        ((jsurr? x) (exact->inexact (jsurr-unit x)))
+  (cond ((number? x) (exact->inexact x))
         ((jfloat? x) (jfloat-fl x))
         ((jolt-nil? x)
          (jolt-cast-throw x "java.lang.Number" (jolt-null-invoke "java.lang.Number.doubleValue()" "x")))

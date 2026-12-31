@@ -2035,6 +2035,11 @@
         (cons "byteCast" jolt-byte-cast) (cons "shortCast" jolt-short-cast)
         (cons "intCast" jolt-int-cast) (cons "longCast" jolt-long-cast)
         (cons "floatCast" jolt-float) (cons "doubleCast" jolt-double)
+        (cons "uncheckedByteCast" (rt-core-var "unchecked-byte"))
+        (cons "uncheckedShortCast" (rt-core-var "unchecked-short"))
+        (cons "uncheckedCharCast" (rt-core-var "unchecked-char"))
+        (cons "uncheckedIntCast" jolt-unchecked-int) (cons "uncheckedLongCast" jolt-unchecked-long)
+        (cons "uncheckedFloatCast" jolt-unchecked-float) (cons "uncheckedDoubleCast" jolt-double)
         (cons "isReduced" jolt-reduced-pred)
         ;; list has fixed-arity overloads, so it takes the elements; vector and
         ;; set are Object... only, an ARRAY to a reflective caller (which is what

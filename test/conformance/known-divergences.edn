@@ -895,19 +895,6 @@
            :jvm "throws IllegalArgumentException"
            :jolt "41"}
    :note "A key the map does not have throws on both. jolt's own values (deftype/defrecord slots) follow the JVM exactly: an undeclared slot is an error, not nil."}
-  ;; A char reaches the reference's INTEGER casts through RT.intCast/longCast's
-  ;; char overload — (int \\a) and (long \\a) are 97 on both — but `double` and
-  ;; `float` are declared ^Number, so a Character is a ClassCastException there.
-  ;; jolt's casts share one coercion that accepts a char at every width, so the
-  ;; float pair answers 97.0 where the reference throws. A superset in the same
-  ;; direction the reference already goes for the integer widths, and the code
-  ;; point is the only reasonable reading; narrowing it would mean a second
-  ;; coercion existing solely to reject. NOT the ^long/^double HINT path, which
-  ;; does reject a char (RT.longCast(Object)) — see jolt->fx / jolt->fx-ret.
-  ;; Corpus row "numbers / char in a numeric cast" carries the JVM's answer and
-  ;; is allowlisted in run-corpus.ss, so this is prose here rather than a keyed
-  ;; entry: keyed entries are rows whose :expected departs from the JVM, and this
-  ;; row's does not.
   ;; System.in is a BufferedInputStream on the JVM, so it marks. Here it is the
   ;; one port on fd 0 that *in* and read-line share, and a replay buffer in front
   ;; of it would take bytes they expect to see. Wrapping it in a
@@ -978,13 +965,13 @@
    :why "the JVM's answer depends on how much the pipe holds at the read, which the gate does not control"
    :note "A Reader.read may return fewer chars than asked, so (.read *in* buf) returning one line is within contract."}
   {:category :permissive
-   :behavior "(double \\a) / (float \\a)"
-   :jvm "throws ClassCastException — double/float are declared ^Number"
-   :jolt "97.0 — the char's code point, as the integer casts already give"
-   :check {:expr "(double \\a)"
-           :jvm "throws ClassCastException"
-           :jolt "97.0"}
-   :note "(int \\a) / (long \\a) / (short \\a) / (byte \\a) are 97 on BOTH runtimes; only the float widths differ, unchecked-float and unchecked-double with them."}
+   :behavior "(Double. 1), (Long. 1.5), (Integer. \\a), (Boolean. :k) — a boxed type's constructor handed a value of another type"
+   :jvm "throws IllegalArgumentException, No matching ctor found for class java.lang.Double"
+   :jolt "converts it as the cast of that name does; Boolean answers false"
+   :check {:expr "(try (Double. 1) (catch IllegalArgumentException e :iae))"
+           :jvm ":iae"
+           :jolt "1.0"}
+   :note "The two constructors each class has, from its primitive and from a String, answer alike on both."}
   ;; jolt's strings are indexed by Unicode CODE POINT where the JVM's are indexed
   ;; by UTF-16 code unit, and (char n) follows the string model rather than the
   ;; JVM's 16-bit char: it has to accept the whole scalar-value range or it could
