@@ -183,9 +183,18 @@
   (let ((r (npath-parent-for (nio-fs-windows? fs) s)))
     (if (string? r) (make-nio-path-on fs r) r)))
 
+;; A path's names, its root left out. The empty path has one name, which is empty;
+;; a root alone has none.
+(define (npath-names self)
+  (let ((s (nio-path-str self)))
+    (if (string=? s "") '("") (npath-segs-for (nio-path-windows? self) s))))
+;; The last name. The default filesystem's empty path is its own; an empty path in a
+;; zip, like a root, has none.
 (define (npath-file-name-on fs s)
   (let ((segs (npath-segs-for (nio-fs-windows? fs) s)))
-    (if (null? segs) jolt-nil (make-nio-path-on fs (car (reverse segs))))))
+    (cond ((pair? segs) (make-nio-path-on fs (car (reverse segs))))
+          ((and (string=? s "") (eq? fs default-nio-filesystem)) (make-nio-path-on fs ""))
+          (else jolt-nil))))
 (define (npath-file-name s) (npath-file-name-on default-nio-filesystem s))
 
 ;; ---- the Path jhost ---------------------------------------------------------
@@ -374,9 +383,10 @@
    (cons "getFileName"    (lambda (self) (npath-file-name-on (nio-path-filesystem self) (nio-path-str self))))
    (cons "getParent"      (lambda (self) (npath-parent-on (nio-path-filesystem self) (nio-path-str self))))
    (cons "getName"        (lambda (self i)
-                            (npath-like self (list-ref (npath-segs-for (npath-w self) (nio-path-str self))
-                                                       (exact (truncate i))))))
-   (cons "getNameCount"   (lambda (self) (length (npath-segs-for (npath-w self) (nio-path-str self)))))
+                            (let ((names (npath-names self)) (i (exact (truncate i))))
+                              (unless (< -1 i (length names)) (throw-jvm 'IllegalArgumentException jolt-nil))
+                              (npath-like self (list-ref names i)))))
+   (cons "getNameCount"   (lambda (self) (length (npath-names self))))
    (cons "getRoot"        (lambda (self)
                             (let ((r (npath-root-for (npath-w self) (nio-path-str self))))
                               (if (string=? r "") jolt-nil (npath-like self r)))))
@@ -402,9 +412,11 @@
    (cons "endsWith"       (lambda (self other) (npath-ends-with self other)))
    (cons "isAbsolute"     (lambda (self) (npath-absolute-for? (npath-w self) (nio-path-str self))))
    (cons "subpath"        (lambda (self b0 e0)
-                            (let ((segs (npath-segs-for (npath-w self) (nio-path-str self)))
+                            (let ((names (npath-names self))
                                   (b (exact (truncate b0))) (e (exact (truncate e0))))
-                              (npath-like self (npath-rebuild "" (list-head (list-tail segs b) (- e b)))))))
+                              (unless (and (<= 0 b) (< b e) (<= e (length names)))
+                                (throw-jvm 'IllegalArgumentException jolt-nil))
+                              (npath-like self (npath-rebuild "" (list-head (list-tail names b) (- e b)))))))
    (cons "compareTo"      (lambda (self other)
                             (npath-same-provider! self other)
                             (npath-compare-for (npath-w self) (nio-path-str self) (nio-path-str other))))
@@ -414,8 +426,7 @@
                                  (string=? (nio-path-str self) (nio-path-str other)))))
    (cons "hashCode"       (lambda (self) (equal-hash (jhost-state self))))
    (cons "iterator"       (lambda (self)
-                            (list->cseq (map (lambda (segment) (npath-like self segment))
-                                             (npath-segs-for (npath-w self) (nio-path-str self))))))))
+                            (list->cseq (map (lambda (name) (npath-like self name)) (npath-names self)))))))
 
 ;; The host filesystem's answers to the Path members a provider owns.
 (for-each
@@ -1098,10 +1109,10 @@
     (list->cseq (vector-ref (jhost-state x) 0))))
 (register-seq-arm! nio-path?
   (lambda (x)
-    (let ((segs (npath-segs-for (nio-path-windows? x) (nio-path-str x))))
-      ;; the empty path iterates as one empty component (java parity)
-      (list->cseq (map (lambda (segment) (npath-like x segment))
-                       (if (null? segs) '("") segs))))))
+    (let ((names (npath-names x)))
+      (if (null? names)
+          jolt-nil
+          (list->cseq (map (lambda (name) (npath-like x name)) names))))))
 (let ((prev jolt-close))
   (set! jolt-close (lambda (x) (if (dir-stream? x) (begin (vector-set! (jhost-state x) 2 #t) jolt-nil) (prev x))))
   (def-var! "clojure.core" "__close" jolt-close))
@@ -1288,14 +1299,26 @@
 ;; (.add perms OWNER_WRITE) before setPosixFilePermissions.
 (define (make-perm-set elems)
   (make-hs "hashset" elems))
-(define (posix-set->mode s)                    ; a jolt set of PosixFilePermission -> mode int
-  (fold-left (lambda (acc p)
-               (let ((nm (if (pfp? p) (jhost-state p) (npath-string-of p))))
-                 (let loop ((os posix-order) (bs posix-bits))
-                   (cond ((null? os) acc)
-                         ((string=? (car os) nm) (+ acc (car bs)))
-                         (else (loop (cdr os) (cdr bs)))))))
-             0 (seq->list (jolt-seq s))))
+;; the mode bit of a PosixFilePermission
+(define (pfp-bit p)
+  (let loop ((os posix-order) (bs posix-bits))
+    (if (string=? (car os) (jhost-state p)) (car bs) (loop (cdr os) (cdr bs)))))
+;; The mode the permissions in S stand for, whatever else S holds: toString asks
+;; the set for each of the nine.
+(define (posix-set->mode s)
+  (fold-left (lambda (mode p) (if (pfp? p) (bitwise-ior mode (pfp-bit p)) mode)) 0 (seq->list (jolt-seq s))))
+;; The permissions of a call that sets a mode, every one of them cast before
+;; anything is changed: a nil among them is a NullPointerException, and any other
+;; value a ClassCastException. NIL-MESSAGE is what the JDK says of a nil set.
+(define (posix-perm-set-arg s nil-message)
+  (when (jolt-nil? s) (throw-jvm 'NullPointerException nil-message))
+  (jolt-checkcast "java.util.Set" s)
+  (let ((xs (seq->list (jolt-seq s))))
+    (for-each (lambda (p)
+                (when (jolt-nil? p) (throw-jvm 'NullPointerException jolt-nil))
+                (jolt-checkcast "java.nio.file.attribute.PosixFilePermission" p))
+              xs)
+    xs))
 (define (posix-set->str s)
   (let ((mode (posix-set->mode s)))
     (list->string
@@ -1304,7 +1327,11 @@
            (loop (cdr bs) (cdr ch) (cons (if (> (bitwise-and mode (car bs)) 0) (car ch) #\-) acc)))))))
 ;; PosixFilePermissions.fromString lives in enum-colls.ss: it answers an
 ;; EnumSet, and EnumSet is a lazy shim the runtime may not name.
-(let ((pfp-statics (list (cons "toString" (lambda (s) (posix-set->str s))))))
+(let ((pfp-statics (list (cons "toString" (lambda (s)
+                                            (when (jolt-nil? s)
+                                              (throw-jvm 'NullPointerException
+                                                         "Cannot invoke \"java.util.Set.contains(Object)\" because \"perms\" is null"))
+                                            (posix-set->str s))))))
   (register-class-statics! "PosixFilePermissions" pfp-statics)
   (register-class-statics! "java.nio.file.attribute.PosixFilePermissions" pfp-statics))
 
@@ -1457,6 +1484,11 @@
         (else
          (throw-jvm 'UnsupportedOperationException
                     "Symbolic links not supported on this operating system"))))
+;; chmod(2) of the path P; its failure is the errno's exception, naming the path.
+(define (nio-chmod! p mode)
+  (when c-chmod
+    (let-values (((r err) (io-call+errno (c-chmod (nfp p) mode))))
+      (unless (= r 0) (nio-errno-throw (nio-shown p) #f err)))))
 (define fvo-nofollow (make-jhost "link-option" 'nofollow-links))
 (let ((files-attr
        (list (cons "readAttributes" nio-read-attributes)
@@ -1479,7 +1511,11 @@
                                                           (else (nio-fs-throw "java.nio.file.NotLinkException" (nio-shown p)))))))
              (cons "setPosixFilePermissions" (lambda (p perms . _)
                                                (nio-posix-view!)
-                                               (when c-chmod (c-chmod (nfp p) (posix-set->mode perms))) (->path p))))))
+                                               (nio-chmod! p (posix-set->mode
+                                                              (list->cseq
+                                                               (posix-perm-set-arg perms
+                                                                "Cannot invoke \"java.util.Set.iterator()\" because \"perms\" is null"))))
+                                               (->path p))))))
   (set! files-accum-chunks (cons files-attr files-accum-chunks)))
 (register-enum-class! "java.nio.file.LinkOption" (list (cons "NOFOLLOW_LINKS" fvo-nofollow)))
 
@@ -1852,9 +1888,10 @@
 (register-class-statics! "java.nio.file.attribute.PosixFilePermissions"
   (list (cons "asFileAttribute"
               (lambda (perms)
-                (let ((xs (seq->list (jolt-seq perms))))
-                  (when (memq jolt-nil xs) (throw-jvm 'NullPointerException jolt-nil))
-                  (make-jhost "file-attribute" (apply jolt-hash-set xs)))))))
+                (make-jhost "file-attribute"
+                            (apply jolt-hash-set
+                                   (posix-perm-set-arg perms
+                                    "Cannot invoke \"java.util.Collection.size()\" because \"c\" is null")))))))
 (register-host-methods! "file-attribute"
   (list (cons "name" (lambda (self) "posix:permissions"))
         (cons "value" (lambda (self) (jhost-state self)))))
@@ -5424,9 +5461,7 @@
       ((and (member view '("posix" "unix")) (string=? nm "group"))
        (nio-host-set-group path value))
       ((and (string=? view "unix") (string=? nm "mode"))
-       (let ((fp (nfp path)) (mode (jnum->exact value)))
-         (let-values (((r err) (io-call+errno (c-chmod fp mode))))
-           (unless (= r 0) (nio-errno-throw (nio-shown path) #f err)))))
+       (nio-chmod! path (jnum->exact value)))
       ((and (string=? view "unix") (member nm '("uid" "gid")))
        (nio-chown-ids! path (if (string=? nm "uid") (jnum->exact value) #xFFFFFFFF)
                        (if (string=? nm "gid") (jnum->exact value) #xFFFFFFFF)))
