@@ -4764,9 +4764,9 @@
         ((jfile? input) (let ((p (open-file-guarded input (lambda (p) (open-file-input-port p)))))
                           (values p (lambda () (close-port p)))))
         (else (values #f #f))))
-;; Read PORT, which is INPUT's, to its end, handing each bytevector to SINK!; the byte
-;; count. A read takes what is there, so what a live process or socket has sent goes on
-;; at once.
+;; Read PORT, which is INPUT's (a stream, or the file or path it was opened from), to
+;; its end, handing each bytevector to SINK!; the byte count. A read takes what is
+;; there, so what a live process or socket has sent goes on at once.
 (define (copy-port-chunks! input port sink!)
   (let loop ((total 0))
     (let* ((bv (make-bytevector copy-chunk-bytes))

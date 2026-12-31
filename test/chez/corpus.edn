@@ -2679,6 +2679,32 @@
   {:suite "host-interop / java.nio.file.Files" :label "write then size" :expected "5" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) f (.resolve d (Paths/get \"x\" (into-array String [])))] (Files/write f (.getBytes \"hello\") (into-array java.nio.file.OpenOption [])) (let [n (Files/size f)] (Files/delete f) (Files/deleteIfExists d) n)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "createFile exists then delete" :expected "[true false]" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) f (.resolve d (Paths/get \"x\" (into-array String [])))] (Files/createFile f (into-array FileAttribute [])) (let [e1 (Files/exists f (into-array java.nio.file.LinkOption []))] (Files/delete f) (let [e2 (Files/exists f (into-array java.nio.file.LinkOption []))] (Files/deleteIfExists d) [e1 e2]))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "copy preserves content" :expected "\"hello\"" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) a (.resolve d (Paths/get \"a\" (into-array String []))) b (.resolve d (Paths/get \"b\" (into-array String [])))] (Files/write a (.getBytes \"hello\") (into-array java.nio.file.OpenOption [])) (Files/copy a b (into-array java.nio.file.CopyOption [])) (let [r (apply str (map char (Files/readAllBytes b)))] (Files/delete a) (Files/delete b) (Files/deleteIfExists d) r)))" :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "copy of a file to a stream answers the byte count and gives the stream each byte, whoever made the stream"
+   :expected "{:bytes [20000 true] :buffered [20000 true] :program [20000 true] :zip [3 \"zip\"] :missing :none}"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"copy\" fa)
+      f (.resolve d \"in\")
+      z (.resolve d \"a.zip\")
+      data (byte-array (map unchecked-byte (range 20000)))
+      copy (fn [p out] (java.nio.file.Files/copy ^java.nio.file.Path p ^java.io.OutputStream out))
+      same (fn [n b] [n (java.util.Arrays/equals data (.toByteArray ^java.io.ByteArrayOutputStream b))])
+      sink (fn [] (java.io.ByteArrayOutputStream.))]
+  (try
+    (java.nio.file.Files/write f data (make-array java.nio.file.OpenOption 0))
+    (with-open [o (java.util.zip.ZipOutputStream. (java.io.FileOutputStream. (.toFile z)))]
+      (.putNextEntry o (java.util.zip.ZipEntry. \"e\"))
+      (.write o (.getBytes \"zip\")))
+    {:bytes (let [b (sink)] (same (copy f b) b))
+     :buffered (let [b (sink) o (java.io.BufferedOutputStream. b) n (copy f o)] (.flush o) (same n b))
+     :program (let [b (sink)]
+                (same (copy f (proxy [java.io.OutputStream] []
+                                (write ([x] (.write b x)) ([x off len] (.write b x off len)))))
+                      b))
+     :zip (with-open [fs (java.nio.file.FileSystems/newFileSystem z)]
+            (let [b (sink)] [(copy (.getPath fs \"/e\" (make-array String 0)) b) (str b)]))
+     :missing (try (copy (.resolve d \"none\") (sink)) (catch java.nio.file.NoSuchFileException _ :none))}
+    (finally (run! #(java.nio.file.Files/deleteIfExists %) [f z d]))))"
+   :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "isDirectory + isRegularFile" :expected "[true true]" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) f (.resolve d (Paths/get \"x\" (into-array String [])))] (Files/createFile f (into-array FileAttribute [])) (let [r [(Files/isDirectory d (into-array java.nio.file.LinkOption [])) (Files/isRegularFile f (into-array java.nio.file.LinkOption []))]] (Files/delete f) (Files/deleteIfExists d) r)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "newDirectoryStream lists children" :expected "2" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute []))] (Files/createFile (.resolve d (Paths/get \"a\" (into-array String []))) (into-array FileAttribute [])) (Files/createFile (.resolve d (Paths/get \"b\" (into-array String []))) (into-array FileAttribute [])) (let [n (count (with-open [s (Files/newDirectoryStream d)] (vec s)))] (Files/delete (.resolve d (Paths/get \"a\" (into-array String [])))) (Files/delete (.resolve d (Paths/get \"b\" (into-array String [])))) (Files/deleteIfExists d) n)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "a directory that may not be read is AccessDeniedException, listed or streamed"
