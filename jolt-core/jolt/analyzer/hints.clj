@@ -834,7 +834,11 @@
           jt (when (and (some? t) (not (boxed-hinted-local? init env))) (jvm-type ctx init env))]
       (when (contains? jvm-prims jt)
         (let [k (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))]
-          (if (and k (= k (get prim-tag-kinds jt))) k :refuse))))))
+          (cond (and k (= k (get prim-tag-kinds jt))) k
+                ;; a ^boolean or ^char field of the type whose method this is, bound
+                ;; by the type macro: the class file reads it with no local between
+                (true? (get (form-sym-meta bsym) :jolt/prim-field)) nil
+                :else :refuse))))))
 
 ;; (long v) / (double v) of a primitive init: the cast's own value when the init
 ;; is a literal it accepts, else the cast, to run (and raise) as (long v) does.
