@@ -4960,14 +4960,10 @@
   (call/cc (lambda (k)
              (apply uri-parse-1 s (lambda (reason idx) (k (list 'uri-error reason idx))) opt))))
 (define (uri-error? r) (and (pair? r) (eq? (car r) 'uri-error)))
-(define (uri-error-message s r)
-  (let ((idx (caddr r)))
-    (string-append (cadr r) (if (< idx 0) "" (string-append " at index " (number->string idx))) ": " s)))
 (define (uri-parse s . opt)
   (let ((r (apply uri-parse-either s opt)))
     (if (uri-error? r)
-        (jolt-throw (jolt-host-throwable/detail "java.net.URISyntaxException" (uri-error-message s r)
-                                                (vector s (cadr r) (caddr r))))
+        (throw-exc "java.net.URISyntaxException" s (cadr r) (caddr r))
         r)))
 ;; Percent-encode what is illegal in a URI path. File.toURI is new URI(scheme,
 ;; host, path, fragment) on the JVM, which QUOTES rather than rejects, so a file
@@ -5056,9 +5052,7 @@
 ;; the parser turns the missing "/" into a nonsense authority.
 (define (uri-check-path! composed scheme path)
   (when (and scheme path (> (string-length path) 0) (not (char=? (string-ref path 0) #\/)))
-    (jolt-throw (jolt-host-throwable/detail "java.net.URISyntaxException"
-                  (string-append "Relative path in absolute URI: " composed)
-                  (vector composed "Relative path in absolute URI" -1)))))
+    (throw-exc "java.net.URISyntaxException" composed "Relative path in absolute URI")))
 ;; a nil component is absent, not the string "nil"
 (define (uri-arg x) (if (or (jolt-nil? x) (not x)) #f (jolt-str-piece x)))
 (define (uri-port-arg x) (if (jolt-nil? x) -1 (jnum->exact x)))
@@ -5096,7 +5090,8 @@
 (define (uri-create s)
   (let ((r (uri-parse-either s)))
     (if (uri-error? r)
-        (throw-jvm (quote IllegalArgumentException) (uri-error-message s r))
+        (let ((x (exc-new "java.net.URISyntaxException" s (cadr r) (caddr r))))
+          (throw-exc "java.lang.IllegalArgumentException" (jolt-ex-info-record-message x) x))
         r)))
 (register-class-statics! "java.net.URI"
   (list (cons "create" (lambda (s)

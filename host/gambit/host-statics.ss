@@ -157,16 +157,16 @@
 ;; whose type name is a var holding its ctor — the same two arms Chez's host-new
 ;; (host-static.ss) takes. The throwable ctors are derived from the ONE
 ;; hierarchy in class-hierarchy.ss with the ctor host-static-classes.ss uses
-;; (records-interop.ss make-exc-ctor), so (E. msg), (E. msg cause), (E. cause)
-;; and (E.) build the same typed throwable, a nil cause given included. Anything else names a class this target has no shim for, and says so.
+;; (records-interop.ss make-exc-ctor), so each builds the same typed throwable.
+;; Anything else names a class this target has no shim for, and says so.
 (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
   (vector-for-each
     (lambda (canonical supers)
       (when (jch-isa? canonical "Throwable")
-        (let ((short (jch-last-segment canonical)))
-          (register-class-ctor! short (make-exc-ctor canonical))
-          (unless (string=? short canonical)
-            (register-class-ctor! canonical (make-exc-ctor canonical))))))
+        (let ((ctor (make-exc-ctor canonical)))
+          (when ctor
+            (register-class-ctor! (jch-last-segment canonical) ctor)
+            (register-class-ctor! canonical ctor)))))
     keys vals))
 (define (host-new class . args)
   (let ((ctor (lookup-class class-ctors-tbl class)))

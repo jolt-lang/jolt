@@ -395,7 +395,7 @@
                     (else (jolt-cast-throw ns "java.lang.String")))
               (if (string? name) name
                   (jolt-cast-throw name "java.lang.String" (jolt-null-invoke "String.hashCode()" "this.name")))))
-    (args (throw-jvm (quote ArityException) "Wrong number of args passed to: keyword"))))
+    (args (jolt-arity-error-name "clojure.core/keyword" (length args)))))
 
 ;; A case-lambda, not (. args): symbol is called per token by tools.reader and
 ;; rewrite-clj, and the rest list plus two length calls were most of a call.
@@ -432,7 +432,7 @@
        (unless (or (jolt-nil? ns) (string? ns)) (jolt-cast-throw ns "java.lang.String"))
        (unless (string? nm) (jolt-cast-throw nm "java.lang.String"))
        (jolt-symbol/unpooled (if (jolt-nil? ns) #f ns) nm)))
-    (args (throw-jvm (quote ArityException) "Wrong number of args passed to: symbol"))))
+    (args (jolt-arity-error-name "clojure.core/symbol" (length args)))))
 
 ;; A 60-bit hash of every character of S, two 30-bit lanes in one pass: FNV-1a
 ;; and a multiply-add. The traced path asks twice for the same text (the marker

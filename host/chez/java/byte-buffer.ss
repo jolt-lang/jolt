@@ -398,8 +398,6 @@
 (jch-register-supers! "java.nio.DirectByteBufferR" '("java.nio.DirectByteBuffer"))
 (jch-register-supers! "java.nio.ByteOrder" '())
 (jch-register-supers! "java.nio.StringCharBuffer" '("java.nio.CharBuffer"))
-(jch-register-supers! "java.nio.InvalidMarkException" '("java.lang.IllegalStateException"))
-(jch-register-supers! "java.nio.ReadOnlyBufferException" '("java.lang.UnsupportedOperationException"))
 (for-each
   (lambda (kind)
     (let* ((t (nb-kind-name kind)) (abs (nb-abstract-class kind)))

@@ -274,14 +274,13 @@
 ;; at the NUL, acting on another file. The normalizing scan finds it, so a
 ;; well-formed path pays no second pass.
 (define (npath-refuse-nul windows? s)
-  (throw-jvm 'java.nio.file.InvalidPathException
-             (if windows?
-                 (let loop ((i 0))
-                   (if (char=? (string-ref s i) #\nul)
-                       (string-append "Illegal char <" (string #\nul) "> at index "
-                                      (number->string i) ": " s)
-                       (loop (fx+ i 1))))
-                 (string-append "Nul character not allowed: " s))))
+  (if windows?
+      (let loop ((i 0))
+        (if (char=? (string-ref s i) #\nul)
+            (throw-exc "java.nio.file.InvalidPathException"
+                       s (string-append "Illegal char <" (string #\nul) ">") i)
+            (loop (fx+ i 1))))
+      (throw-exc "java.nio.file.InvalidPathException" s "Nul character not allowed")))
 (define (make-nio-path-on fs s)
   (make-jhost "nio-path"
               (cons fs (let ((w? (nio-fs-windows? fs)) (str (if (string? s) s (npath-string-of s))))
@@ -468,10 +467,7 @@
 ;; A glob the JDK's Globs refuses is its PatternSyntaxException, with the glob
 ;; itself as the pattern and the index the JDK names.
 (define (nio-bad-glob desc idx pattern)
-  (jolt-throw
-   (jolt-host-throwable/detail "java.util.regex.PatternSyntaxException"
-     (pattern-syntax-message desc idx pattern)
-     (vector desc idx pattern))))
+  (throw-exc "java.util.regex.PatternSyntaxException" desc pattern idx))
 (define (npath-glob->regex-for windows? pattern)
   (define n (string-length pattern))
   (define (at i) (and (< i n) (string-ref pattern i)))
@@ -5476,9 +5472,7 @@
                   (let ((v (jolt-throw-condition-value e)))
                     (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException"))))
              (let ((cause (jolt-throw-condition-value e)))
-               (jolt-throw (jolt-host-throwable "java.io.UncheckedIOException"
-                                                (record-method-dispatch cause "toString" jolt-nil)
-                                                cause)))))
+               (throw-exc "java.io.UncheckedIOException" cause))))
     (thunk)))
 ;; Files.lines: the file opened now -- a missing one is NoSuchFileException at
 ;; the call -- and decoded through the charset's reporting decoder as the stream

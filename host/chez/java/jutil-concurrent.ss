@@ -81,7 +81,7 @@
             ((objects-equals? x (vector-ref v i)) i)
             (else (loop (fx+ i step)))))))
 (define (vec-index! v i)
-  (cond ((fx>=? i (vec-size v)) (throw-jvm 'ArrayIndexOutOfBoundsException (string-append "Array index out of range: " (number->string i))))
+  (cond ((fx>=? i (vec-size v)) (throw-exc "java.lang.ArrayIndexOutOfBoundsException" i))
         ((fx<? i 0) (throw-jvm 'ArrayIndexOutOfBoundsException
                                (string-append "Index " (number->string i) " out of bounds for length " (number->string (vec-cap v)))))))
 (define (vec-enumeration v) (make-jhost "jx-vector-enum" (vector v 0)))
@@ -245,7 +245,6 @@
 (register-range-remover! "jx-stack" vec-remove-range!)
 (for-each (lambda (t) (jx-register! t 'ralist vec-list (lambda (v) (with-vec v (vec-size v))) #f #f))
           '("jx-vector" "jx-stack"))
-(jch-register-supers! "java.util.EmptyStackException" '("java.lang.RuntimeException"))
 (define (vec-ctor tag)
   (case-lambda
     (() (make-jx-vector tag '() 10 0))

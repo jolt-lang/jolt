@@ -1199,13 +1199,7 @@
 ;; commas but not comments (Compiler.load's consumeWhitespaces then
 ;; LINE_BEFORE). A compile diagnostic (it carries :clojure.error/phase) and a
 ;; CompilerException a nested load raised go through as they are.
-(define ce-kw-ref-phase (keyword "clojure.error" "phase"))
-(define ce-kw-ref-line (keyword "clojure.error" "line"))
-(define ce-kw-ref-column (keyword "clojure.error" "column"))
-(define ce-kw-ref-source (keyword "clojure.error" "source"))
-(define ce-kw-ref-symbol (keyword "clojure.error" "symbol"))
 (define ce-kw-execution (keyword #f "execution"))
-(define ce-compiler-exception "clojure.lang.Compiler$CompilerException")
 ;; Reader position bookkeeping, incremental so a load stays linear: the
 ;; (line . col) at offset TO, given LINE/COL at FROM. \r\n and a lone \r end a
 ;; line, as LineNumberingPushbackReader counts them.
@@ -1258,21 +1252,14 @@
   (and (or (jolt-throw-condition? raw) (serious-condition? raw))
        (let ((v (jolt-unwrap-throw raw)))
          (not (and (jolt-ex-info-record? v)
-                   (or (equal? (jolt-ex-info-record-class-name v) ce-compiler-exception)
+                   (or (equal? (jolt-ex-info-record-class-name v) compiler-exception-class)
                        (let ((d (jolt-ex-info-record-data v)))
                          (and (pmap? d)
-                              (not (jolt-nil? (jolt-get d ce-kw-ref-phase jolt-nil)))))))))))
+                              (not (jolt-nil? (jolt-get d exc-kw-phase jolt-nil)))))))))))
 (define (ce-load-exception raw source line col . sym)
-  (let* ((v (jolt-unwrap-throw raw))
-         (sym (and (pair? sym) (car sym)))
-         (msg (string-append "Syntax error macroexpanding " (if sym (string-append sym " ") "") "at ("
-                             (if source (string-append source ":") "")
-                             (number->string line) ":" (number->string col) ")."))
-         (data (let ((m (jolt-hash-map ce-kw-ref-phase ce-kw-execution
-                                       ce-kw-ref-line line ce-kw-ref-column col)))
-                 (let ((m (if source (jolt-assoc m ce-kw-ref-source source) m)))
-                   (if sym (jolt-assoc m ce-kw-ref-symbol (jolt-symbol #f sym)) m))))
-         (t (jolt-capture-throwable! (make-jolt-ex-info-record ce-compiler-exception msg v data 0))))
+  (let ((t (compiler-exception (or source jolt-nil) line col
+                               (if (and (pair? sym) (car sym)) (jolt-symbol #f (car sym)) jolt-nil)
+                               ce-kw-execution (jolt-unwrap-throw raw))))
     (jolt-with-mutex jolt-load-wrap-mutex
       (hashtable-set! jolt-load-wrap-origins t raw))
     t))

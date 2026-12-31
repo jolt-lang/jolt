@@ -145,18 +145,20 @@
               (list? irr) (= (length irr) 2) (port? (car irr)) (string? (cadr irr))
               (cadr irr)))))
 ;; A wrong-arity application, which Chez refuses at the callee's entry: the
-;; irritants are the argument count and the procedure. The fixed-arity invoke
-;; helpers (seq.ss jolt-invoke-tN) leave the check to Chez, so this is the
-;; ArityException a wrong-arity call to a Clojure fn throws, and it gets the
-;; JVM's message, naming the fn the way jolt-proc-arity-error does.
-(define (arity-fault-message c)
+;; irritants, the argument count and the procedure, or #f for another fault. The
+;; fixed-arity invoke helpers (seq.ss jolt-invoke-tN) leave the check to Chez, so
+;; this is the ArityException a wrong-arity call to a Clojure fn throws, and it
+;; gets the message and the fields jolt-proc-arity-error gives it.
+(define (arity-fault c)
   (and (message-condition? c) (irritants-condition? c)
        (let ((m (condition-message c)) (irr (condition-irritants c)))
          (and (string? m) (fault-template-has? m "incorrect number of arguments")
               (list? irr) (= (length irr) 2)
               (fixnum? (car irr)) (procedure? (cadr irr))
-              (string-append "Wrong number of args (" (jvm-arity-count (car irr))
-                             ") passed to: " (jolt-proc-arity-name (cadr irr)))))))
+              irr))))
+(define (arity-fault-message c)
+  (let ((a (arity-fault c)))
+    (and a (jolt-arity-message (jolt-proc-arity-name (cadr a)) (car a)))))
 ;; A value of the wrong type reaching a host primitive. Chez raises "~s is not a
 ;; fixnum" (a string, a real number, of type ~s) with the value and, for a record
 ;; accessor, the record type; the class that stands for what was wanted makes it
@@ -286,7 +288,10 @@
             (jolt-throw-sitep (jolt-live-site)))
           (let* ((m (fault-meant c))
                  (t (jolt-host-throwable (fault-class m) (fault-message m)))
+                 (arity (arity-fault m))
                  (saved (jolt-fault-saved-frames c)))
+            (when arity
+              (jolt-ex-info-record-error-offset-set! t (jolt-arity-detail (cadr arity) (car arity))))
             ;; A memory fault's own frames (chez-patches/0016) are its stack
             ;; trace, not the catch's: the construction above captured the
             ;; stack as the catch sees it, after the fault's frames are gone.

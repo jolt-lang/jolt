@@ -79,12 +79,10 @@
 ;; a caller catching CharacterCodingException expects to catch both.
 (define (coder-result-throw r)
   (case (coder-result-kind r)
-    ((malformed) (throw-jvm (quote java.nio.charset.MalformedInputException)
-                            (string-append "Input length = " (number->string (coder-result-length r)))))
-    ((unmappable) (throw-jvm (quote java.nio.charset.UnmappableCharacterException)
-                             (string-append "Input length = " (number->string (coder-result-length r)))))
-    ((overflow) (throw-jvm (quote java.nio.BufferOverflowException) "OVERFLOW"))
-    (else (throw-jvm (quote java.nio.BufferUnderflowException) "UNDERFLOW"))))
+    ((malformed) (throw-exc "java.nio.charset.MalformedInputException" (coder-result-length r)))
+    ((unmappable) (throw-exc "java.nio.charset.UnmappableCharacterException" (coder-result-length r)))
+    ((overflow) (throw-exc "java.nio.BufferOverflowException"))
+    (else (throw-exc "java.nio.BufferUnderflowException"))))
 
 ;; --- the decode loop ---------------------------------------------------------
 ;; A decoder reads bytes out of a ByteBuffer through the byte-buffer accessors,

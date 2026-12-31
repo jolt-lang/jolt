@@ -3543,125 +3543,88 @@
 ;; clojure.lang.MapEntry/create — the static factory clojure.walk and kin use
 ;; when rebuilding map entries.
 (register-class-statics! "MapEntry" (list (cons "create" (lambda (k v) (make-map-entry k v)))))
-;; JVM exception ctors: make-exc-ctor (records-interop.ss, shared with Gambit),
-;; derived from the ONE exception hierarchy in class-hierarchy.ss: every
-;; jch-isa? -> Throwable gets a ctor with no second list to maintain.
+;; FileSystemException(file) and (file, other, reason): the strings are kept as
+;; given (no native path rendering: the caller wrote them) and the message is built
+;; from them as getMessage builds it. A class under it has one or the other or both.
+(define (exc-of-file c file other reason)
+  (let* ((given (lambda (x) (if (jolt-nil? (exc-string x)) #f x)))
+         (file (given file)) (other (given other)) (reason (given reason)))
+    (jolt-host-throwable/detail c
+      (or (fs-exception-message-for #f file other reason) jolt-nil)
+      (vector file other reason))))
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda ((file) (exc-of-file c file jolt-nil jolt-nil))
+                 ((file other reason) (exc-of-file c file other reason))))
+  "java.nio.file.FileSystemException" "java.nio.file.AccessDeniedException"
+  "java.nio.file.FileAlreadyExistsException" "java.nio.file.NoSuchFileException"
+  "java.nio.file.NotLinkException")
+(register-exc-ctor!
+  (lambda (c) (lambda (file) (exc-of-file c file jolt-nil jolt-nil)))
+  "java.nio.file.DirectoryNotEmptyException" "java.nio.file.FileSystemLoopException"
+  "java.nio.file.NotDirectoryException")
+(register-exc-ctor!
+  (lambda (c) (lambda (file other reason) (exc-of-file c file other reason)))
+  "java.nio.file.AtomicMoveNotSupportedException")
+
+;; java.sql.SQLException(reason, SQLState, vendorCode), every prefix of it, and a
+;; cause after any of those or alone. BatchUpdateException puts its int[] update
+;; counts before the cause, and keeps a copy of them. The parameter lists are
+;; spelled s, n, a and c: a String, an int, the counts, a Throwable; the arguments
+;; pick the first they fit. The detail vector is what throwable-detail-accessors
+;; (records-interop.ss) reads: SQLState, vendor code, counts; then the next
+;; exception setNextException chains on.
+(define (sql-exc-ctor . shapes)
+  (define (fits? shape args)
+    (and (fx=? (string-length shape) (length args))
+         (for-all (lambda (k x)
+                    (case k
+                      ((#\n) (and (integer? x) (exact? x)))
+                      ((#\s) (or (jolt-nil? x) (string? x)))
+                      ((#\a) (or (jolt-nil? x) (jolt-array? x)))
+                      (else (or (jolt-nil? x) (exc-throwable? x)))))
+                  (string->list shape) args)))
+  (lambda (c)
+    (host-arity-of (map string-length shapes) #f
+      (lambda args
+        (let* ((shape (or (find (lambda (s) (fits? s args)) shapes) (throw-no-ctor c)))
+               (given (map cons (string->list shape) args))
+               (value (lambda (k default) (let ((p (assv k given))) (if p (cdr p) default))))
+               (strings (map cdr (filter (lambda (p) (char=? (car p) #\s)) given)))
+               (counts (value #\a jolt-nil))
+               (cause (value #\c jolt-nil))
+               (msg (cond ((pair? strings) (car strings))
+                          ((jolt-nil? cause) jolt-nil)
+                          (else (jolt-str-piece cause))))
+               (detail (vector (if (and (pair? strings) (pair? (cdr strings))) (cadr strings) jolt-nil)
+                               (value #\n 0)
+                               (if (jolt-nil? counts)
+                                   jolt-nil
+                                   (make-jolt-array (ja-copy counts) (jolt-array-kind counts)))
+                               jolt-nil)))
+          (if (assv #\c given)
+              (throwable-given/detail c msg cause detail)
+              (jolt-host-throwable/detail c msg detail)))))))
+(let-values (((keys vals) (hashtable-entries jvm-class-parents)))
+  (vector-for-each
+    (lambda (c supers)
+      (when (jch-isa? c "java.sql.SQLException")
+        (register-exc-ctor! (sql-exc-ctor "" "s" "c" "sc" "ss" "ssn" "ssc" "ssnc") c)))
+    keys vals))
+(register-exc-ctor! (sql-exc-ctor "" "c" "a" "sa" "ac" "ssa" "sac" "ssna" "ssac" "ssnac")
+  "java.sql.BatchUpdateException")
+;; JVM exception ctors, derived from the ONE exception hierarchy in
+;; class-hierarchy.ss: every class under Throwable gets what make-exc-ctor
+;; (records-interop.ss, shared with Gambit) answers for it.
 (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
   (vector-for-each
     (lambda (canonical supers)
       (when (jch-isa? canonical "Throwable")
-        (let ((short (jch-last-segment canonical)))
-          (register-class-ctor! short (make-exc-ctor canonical))
-          (unless (string=? short canonical)
-            (register-class-ctor! canonical (make-exc-ctor canonical))))))
+        (let ((ctor (make-exc-ctor canonical)))
+          (when ctor
+            (register-class-ctor! (jch-last-segment canonical) ctor)
+            (register-class-ctor! canonical ctor)))))
     keys vals))
-
-;; clojure.lang.ArityException(int actual, String name) builds the JVM message.
-(register-class-ctor! "ArityException"
-  (lambda (actual name . _)
-    (jolt-host-throwable "clojure.lang.ArityException"
-      (string-append "Wrong number of args (" (jvm-arity-count actual)
-                     ") passed to: " (jolt-str-piece name)))))
-(register-class-ctor! "clojure.lang.ArityException"
-  (lambda (actual name . _)
-    (jolt-host-throwable "clojure.lang.ArityException"
-      (string-append "Wrong number of args (" (jvm-arity-count actual)
-                     ") passed to: " (jolt-str-piece name)))))
-
-;; java.text.ParseException(String s, int errorOffset): unlike the exceptions
-;; above, its second ctor arg is an int offset (getErrorOffset), not a cause.
-;; Store the offset in the record's error-offset field (invisible to ex-data).
-;; FileSystemException(file) and (file, other, reason), which every class under it
-;; takes as well. The strings are kept as given (no native path rendering: the
-;; caller wrote them) and the message is built from them as getMessage builds it.
-(define (make-fs-exc-ctor canonical)
-  (lambda args
-    (let* ((str-arg (lambda (x) (and (not (jolt-nil? x)) (jolt-str-piece x))))
-           (nth-arg (lambda (n) (and (> (length args) n) (str-arg (list-ref args n)))))
-           (file (nth-arg 0)) (other (nth-arg 1)) (reason (nth-arg 2)))
-      (jolt-host-throwable/detail canonical
-        (or (fs-exception-message-for #f file other reason) jolt-nil)
-        (vector file other reason)))))
-(let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-  (vector-for-each
-    (lambda (canonical supers)
-      (when (jch-isa? canonical "java.nio.file.FileSystemException")
-        (register-class-ctor! (jch-last-segment canonical) (make-fs-exc-ctor canonical))
-        (register-class-ctor! canonical (make-fs-exc-ctor canonical))))
-    keys vals))
-
-;; URISyntaxException(input, reason[, index]) and PatternSyntaxException(description,
-;; regex, index): the arguments are not a message and a cause.
-(let ((uri-exc-ctor
-       (lambda (input reason . more)
-         (when (or (jolt-nil? input) (jolt-nil? reason))
-           (jolt-throw (jolt-host-throwable "java.lang.NullPointerException" jolt-nil)))
-         (let ((idx (if (pair? more) (car more) -1)))
-           (when (< idx -1)
-             (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException" jolt-nil)))
-           (jolt-host-throwable/detail "java.net.URISyntaxException"
-             (uri-error-message input (list 'uri-error reason idx))
-             (vector input reason idx)))))
-      (pattern-exc-ctor
-       (lambda (desc regex index)
-         (jolt-host-throwable/detail "java.util.regex.PatternSyntaxException"
-           (pattern-syntax-message desc index (if (jolt-nil? regex) "null" regex))
-           (vector desc index regex)))))
-  (register-class-ctor! "URISyntaxException" uri-exc-ctor)
-  (register-class-ctor! "java.net.URISyntaxException" uri-exc-ctor)
-  (register-class-ctor! "PatternSyntaxException" pattern-exc-ctor)
-  (register-class-ctor! "java.util.regex.PatternSyntaxException" pattern-exc-ctor))
-
-(let ((parse-exc-ctor
-       (lambda args
-         (let* ((a0 (if (pair? args) (car args) jolt-nil))
-                (off (if (and (pair? args) (pair? (cdr args))) (cadr args) 0))
-                (msg (jolt-str-piece a0))
-                (rec (jolt-host-throwable "java.text.ParseException" msg)))
-           (jolt-ex-info-record-error-offset-set! rec off)
-           rec))))
-  (register-class-ctor! "ParseException" parse-exc-ctor)
-  (register-class-ctor! "java.text.ParseException" parse-exc-ctor))
-
-;; java.sql.SQLException(reason, SQLState, vendorCode, cause), every prefix of
-;; it, and (cause) alone: the second string is the SQLState, not a cause, which
-;; the generic ctor above took it for. BatchUpdateException puts its int[]
-;; update counts after the vendor code ((counts) and (counts, cause) too) and
-;; keeps a copy of them, as the JDK does. A ctor given only a cause takes the
-;; cause's toString as its message. The detail vector is what
-;; throwable-detail-accessors (records-interop.ss) reads: SQLState, vendor
-;; code, counts; then the next exception setNextException chains on.
-(define (make-sql-exc-ctor canonical)
-  (let ((batch? (jch-isa? canonical "java.sql.BatchUpdateException")))
-    (lambda args
-      (let*-values (((head counts tail)
-                     (let split ((as args) (acc '()))
-                       (cond ((null? as) (values (reverse acc) #f '()))
-                             ((and batch? (jolt-array? (car as)))
-                              (values (reverse acc) (car as) (cdr as)))
-                             (else (split (cdr as) (cons (car as) acc))))))
-                    ((head cause)
-                     (let ((all (if counts (append head tail) head)))
-                       (if (and (pair? all) (ex-info-map? (list-ref all (fx- (length all) 1))))
-                           (values (list-head all (fx- (length all) 1)) (list-ref all (fx- (length all) 1)))
-                           (values all jolt-nil))))
-                    ((given? reason)
-                     (if (pair? head) (values #t (car head)) (values #f jolt-nil))))
-        (let* ((rest (if given? (cdr head) '()))
-               (state (if (pair? rest) (car rest) jolt-nil))
-               (code (if (and (pair? rest) (pair? (cdr rest))) (cadr rest) 0))
-               (msg (cond (given? (if (or (string? reason) (jolt-nil? reason))
-                                      reason
-                                      (jolt-str-piece reason)))
-                          ((jolt-nil? cause) jolt-nil)
-                          (else (jolt-str-piece cause))))
-               (t (jolt-host-throwable canonical msg cause)))
-          (jolt-ex-info-record-error-offset-set! t
-            (vector state code (if counts
-                                   (make-jolt-array (ja-copy counts) (jolt-array-kind counts))
-                                   jolt-nil)
-                    jolt-nil))
-          t)))))
 ;; getUpdateCounts hands out a copy of the stored counts each call, and
 ;; getLargeUpdateCounts the same counts widened to a long[].
 (set! throwable-detail-value
@@ -3687,15 +3650,10 @@
   '("getPath" "getName" "getParent" "getParentFile" "getAbsolutePath" "getAbsoluteFile"
     "getCanonicalPath" "getCanonicalFile"
     "isAbsolute" "isDirectory" "isFile" "isHidden"))
-(for-each (lambda (row) (register-bean-getters! (car row) (map car (cdr row))))
+(for-each (lambda (row)
+            (register-bean-getters! (car row)
+              (filter (lambda (n) (not (throwable-detail-field? n))) (map car (cdr row)))))
           throwable-detail-accessors)
-(let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-  (vector-for-each
-    (lambda (canonical supers)
-      (when (jch-isa? canonical "java.sql.SQLException")
-        (register-class-ctor! (jch-last-segment canonical) (make-sql-exc-ctor canonical))
-        (register-class-ctor! canonical (make-sql-exc-ctor canonical))))
-    keys vals))
 
 ;; ---- URLEncoder / URLDecoder (www-form-urlencoded) --------------------------
 ;; Both honour the charset argument, which they used to ignore and always encode
@@ -4925,9 +4883,7 @@
     (when (and (string? kind) (< f t)) (na-ref-store-check! a f kind v))
     (do ((i f (fx+ i 1))) ((fx>=? i t) jolt-nil) (ja-set! a i v))))
 ;; Arrays.rangeCheck's out-of-range index.
-(define (arrays-range-throw i)
-  (throw-jvm 'ArrayIndexOutOfBoundsException
-             (string-append "Array index out of range: " (number->string i))))
+(define (arrays-range-throw i) (throw-exc "java.lang.ArrayIndexOutOfBoundsException" i))
 (define arrays-sort
   (case-lambda
     ((a) (arrays-sort! a 0 #f jolt-nil))
@@ -6106,7 +6062,7 @@
 (define (charset-for-name s)
   (let ((s (jolt-str-piece s)))
     (if (not (charset-legal-name? s))
-        (throw-jvm 'java.nio.charset.IllegalCharsetNameException s)
+        (throw-exc "java.nio.charset.IllegalCharsetNameException" s)
         (let ((hit (charset-lookup s)))
           (cond
             (hit (make-jhost "charset" (vector (car hit) (cdr hit))))
@@ -6114,7 +6070,7 @@
             ;; from the system iconv, so forName must accept whatever encoding
             ;; through it will accept or the two disagree about the same name.
             ((iconv-known? s) (make-jhost "charset" (vector s #x10FFFF)))
-            (else (throw-jvm 'java.nio.charset.UnsupportedCharsetException s)))))))
+            (else (throw-exc "java.nio.charset.UnsupportedCharsetException" s)))))))
 (define (charset-name c) (vector-ref (jhost-state c) 0))
 (define (charset-encode-max c) (vector-ref (jhost-state c) 1))
 ;; does jolt encode NAME itself, not through iconv?

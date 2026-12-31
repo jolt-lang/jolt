@@ -864,9 +864,7 @@
                                (r (if (jolt-nil? ext) r (jrec-assoc-entries r ext))))
                           (if (jolt-nil? m) r (jolt-with-meta r m))))
                        (else
-                        (throw-jvm (quote ArityException)
-                          (string-append "Wrong number of args (" (jvm-arity-count n)
-                                         ") passed to: " ctor-name)))))))
+                        (jolt-arity-error-name ctor-name n))))))
            ;; the positional arity, straight to the native per-field-count ctor —
            ;; see jrec-fixed-ctor
            (co (and (exists (lambda (x) x) (vector->list prim-flags))
