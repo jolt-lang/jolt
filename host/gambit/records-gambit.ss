@@ -1820,8 +1820,6 @@
                   m
                   (%r-jolt-assoc1 m fk (jrec-field-ref r i)))))))))
 
-(define %r-jolt-dissoc jolt-dissoc)
-
 (define %r-jolt-dissoc2 jolt-dissoc2)
 
 (define-syntax jrec-dissoc-rec
@@ -1860,12 +1858,14 @@
     ((jrec-plain? coll) (jrec-dissoc-fold coll ks))
     ((jrec-cl coll "without") =>
      (lambda (m)
-       (fold-left (lambda (c k) (jolt-invoke m c k)) coll ks)))
+       (fold-left
+         jolt-dissoc2
+         (jolt-invoke m coll (car ks))
+         (cdr ks))))
     ((jrec-record? coll) (jrec-dissoc-fold coll ks))
     (else (jolt-dissoc-throw coll))))
 
-(set! jolt-dissoc
-  (dissoc-override jrec? jrec-dissoc-many %r-jolt-dissoc))
+(register-dissoc-arm! jrec? jrec-dissoc-many)
 
 (set! jolt-dissoc2
   (lambda (coll k)
@@ -2824,6 +2824,16 @@
         "class java.lang.Class cannot be cast to class clojure.lang.IFn ("
         tag
         ")"))))
+
+(define jolt-fn?
+  (let ((token-code (sa-procedure-code (make-type-token ""))))
+    (lambda (x)
+      (if (procedure? x)
+          (not (and (eq? (sa-procedure-code x) token-code)
+                    (deftype-ctor-tag x)))
+          (own-type-declares? "clojure.lang.Fn" x)))))
+
+(def-var! "clojure.core" "fn?" jolt-fn?)
 
 (define (deftype-factory token)
   (hashtable-ref class-ctors-tbl (deftype-ctor-tag token) #f))
@@ -6242,9 +6252,11 @@
          (else (to-array-refuse x)))))
 
 (define (seq-walk-source coll)
-  (if (or (jrec? coll) (jreify? coll) (user-coll-reduce coll))
-      (jolt-seq coll)
-      coll))
+  (cond
+    ((and (pvec? coll) (not jolt-reduce-ext)) coll)
+    ((or (jrec? coll) (jreify? coll) (user-coll-reduce coll))
+     (jolt-seq coll))
+    (else coll)))
 
 (def-var! "jolt.host" "seq-walk-source" seq-walk-source)
 
