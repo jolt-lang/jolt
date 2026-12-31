@@ -953,17 +953,18 @@
       ;; jrec-wide-ctor), the variadic path past its bound
       (else (or (jrec-wide-ctor nf desc co slow)
                 (lambda args (slow args)))))))
-;; The JVM ArityException names the positional ctor: "… passed to: ns/->Name".
-(define (type-factory-arity-error tag args)
+;; The JVM ArityException names the factory, "… passed to: ns/->Name", PREFIX its "->"
+;; or "map->".
+(define (type-factory-arity-error tag prefix args)
   (let ((nm (jch-import-name tag)))
     (jolt-arity-error-name
-      (string-append (substring tag 0 (fx- (string-length tag) (string-length nm) 1)) "/->" nm)
+      (string-append (substring tag 0 (fx- (string-length tag) (string-length nm) 1)) "/" prefix nm)
       (length args))))
 ;; ->Name of the type whose class is C: it takes the fields and nothing else.
 (define (deftype-factory c)
   (let ((tag (jclass-name c)))
     (type-ctor (hashtable-ref chez-tag-desc tag #f) (hashtable-ref chez-record-prim-tbl tag #f)
-               (lambda (args) (type-factory-arity-error tag args)))))
+               (lambda (args) (type-factory-arity-error tag "->" args)))))
 ;; make-deftype-class is what the deftype macro calls: the type's class, which its name
 ;; holds. make-deftype-ctor makes the same type and answers its constructor, which is
 ;; what the macro called when the name held that: a seed minted then, as stage0 may be,
@@ -992,7 +993,7 @@
                               (ext (list-ref args (+ nf 1)))
                               (r (if (jolt-nil? ext) r (jrec-assoc-entries r ext))))
                          (if (jolt-nil? m) r (jolt-with-meta r m)))
-                       (type-factory-arity-error tag args))))))
+                       (type-factory-arity-error tag "->" args))))))
     ;; index the descriptor so file-impls! can mirror impls
     ;; onto its ptable (protocol-resolve's record fast path). A re-def of
     ;; the same type tag installs a fresh desc here, and the new definition

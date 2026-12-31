@@ -3176,7 +3176,7 @@
        (or (jrec-wide-ctor nf desc co slow)
            (lambda args (slow args)))))))
 
-(define (type-factory-arity-error tag args)
+(define (type-factory-arity-error tag prefix args)
   (let ((nm (jch-import-name tag)))
     (jolt-arity-error-name
       (string-append
@@ -3184,7 +3184,8 @@
           tag
           0
           (fx- (string-length tag) (string-length nm) 1))
-        "/->"
+        "/"
+        prefix
         nm)
       (length args))))
 
@@ -3193,7 +3194,7 @@
     (type-ctor
       (hashtable-ref chez-tag-desc tag #f)
       (hashtable-ref chez-record-prim-tbl tag #f)
-      (lambda (args) (type-factory-arity-error tag args)))))
+      (lambda (args) (type-factory-arity-error tag "->" args)))))
 
 (define (make-deftype-class . args)
   (jolt-class-for (apply define-deftype! args)))
@@ -3229,7 +3230,7 @@
                                      r
                                      (jrec-assoc-entries r ext))))
                          (if (jolt-nil? m) r (jolt-with-meta r m)))
-                       (type-factory-arity-error tag args))))))
+                       (type-factory-arity-error tag "->" args))))))
     (let ((old-desc (hashtable-ref chez-tag-desc tag #f)))
       (when old-desc (retire-type-desc! tag old-desc)))
     (jolt-with-mutex
@@ -7204,37 +7205,86 @@
                     (throw-jvm
                       'NullPointerException
                       "Cannot invoke \"clojure.lang.IPersistentMap.valAt(Object, Object)\" because \"<parameter1>\" is null")))
-                (record-from-map ctor (vector-ref shape 0) m))))))))
+                (make m))))))))
   jolt-nil)
 
-(define (record-from-map ctor kws m)
-  (let loop ((ks kws) (vals '()) (found 0))
-    (if (pair? ks)
-        (let ((v (jolt-get m (car ks) jrec-absent)))
-          (if (eq? v jrec-absent)
-              (loop (cdr ks) (cons jolt-nil vals) found)
-              (loop (cdr ks) (cons v vals) (fx+ found 1))))
-        (let ((rec (apply ctor (reverse vals))))
-          (if (eqv? found (jolt-count m))
-              rec
-              (fold-left
-                (lambda (rec k)
-                  (if (and (keyword-t? k) (jrec-field-index rec k))
-                      rec
-                      (jolt-assoc rec k (jolt-get m k))))
-                rec
-                (seq->list (jolt-seq (jolt-keys m)))))))))
+(define (record-with-rest rec m found)
+  (if (eqv? found (jolt-count m))
+      rec
+      (let* ((keep (lambda (k v ext)
+                     (if (and (keyword-t? k) (jrec-field-index rec k))
+                         ext
+                         (jolt-assoc ext k v))))
+             (ext (if (pmap? m)
+                      (pmap-fold-fwd m keep empty-pmap)
+                      (fold-left
+                        (lambda (ext k) (keep k (jolt-get m k) ext))
+                        empty-pmap
+                        (seq->list (jolt-seq (jolt-keys m)))))))
+        (if (eqv? 0 (jolt-count ext))
+            rec
+            (make-jrec-from-existing rec #f #f ext)))))
+
+(define-syntax record-of-map
+  (syntax-rules ()
+    ((_ ctor kws (v i) ...)
+     (lambda (m)
+       (let* ((v (jolt-get m (vector-ref kws i) jrec-absent)) ...)
+         (record-with-rest
+           (ctor (if (eq? v jrec-absent) jolt-nil v) ...)
+           m
+           (fx+ (if (eq? v jrec-absent) 0 1) ...)))))))
+
+(define (record-map-maker tag)
+  (let* ((ctor (hashtable-ref class-ctors-tbl tag #f))
+         (kws (list->vector
+                (hashtable-ref chez-record-fields-tbl tag '())))
+         (n (vector-length kws)))
+    (case n
+      ((1) (record-of-map ctor kws (a 0)))
+      ((2) (record-of-map ctor kws (a 0) (b 1)))
+      ((3) (record-of-map ctor kws (a 0) (b 1) (c 2)))
+      ((4) (record-of-map ctor kws (a 0) (b 1) (c 2) (d 3)))
+      ((5) (record-of-map ctor kws (a 0) (b 1) (c 2) (d 3) (e 4)))
+      ((6)
+       (record-of-map ctor kws (a 0) (b 1) (c 2) (d 3) (e 4)
+         (f 5)))
+      ((7)
+       (record-of-map ctor kws (a 0) (b 1) (c 2) (d 3) (e 4) (f 5)
+         (g 6)))
+      ((8)
+       (record-of-map ctor kws (a 0) (b 1) (c 2) (d 3) (e 4) (f 5)
+         (g 6) (h 7)))
+      (else
+       (lambda (m)
+         (let loop ((i 0) (vals '()) (found 0))
+           (if (fx<? i n)
+               (let ((v (jolt-get m (vector-ref kws i) jrec-absent)))
+                 (if (eq? v jrec-absent)
+                     (loop (fx+ i 1) (cons jolt-nil vals) found)
+                     (loop (fx+ i 1) (cons v vals) (fx+ found 1))))
+               (record-with-rest
+                 (apply ctor (reverse vals))
+                 m
+                 found))))))))
+
+(define (record-map-factory c)
+  (let* ((tag (jclass-name c)) (make (record-map-maker tag)))
+    (case-lambda
+      ((m)
+       (make
+         (if (or (pmap? m) (jolt-map? m))
+             m
+             (jolt-invoke2
+               (var-deref "clojure.core" "into")
+               empty-pmap
+               m))))
+      (args (type-factory-arity-error tag "map->" args)))))
 
 (def-var!
   "clojure.core"
-  "__map-source"
-  (lambda (m)
-    (if (or (pmap? m) (jolt-map? m))
-        m
-        (jolt-invoke2
-          (var-deref "clojure.core" "into")
-          empty-pmap
-          m))))
+  "record-map-factory"
+  record-map-factory)
 
 (def-var!
   "clojure.core"
