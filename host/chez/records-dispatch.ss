@@ -300,6 +300,13 @@
         (rd-extra-deref-hook (rd-extra-deref-hook x))
         (else #f)))
 (define (rd-derefable? x) (and (rd-deref-kind x) #t))
+;; clojure.lang.IPending's isRealized, boxed, or #f for what is none. realized? asks the
+;; same question (post-prelude.ss), and tells this file how.
+(define rd-realized-hook #f)
+(define (set-rd-realized-hook! f) (set! rd-realized-hook f))
+(define (rd-realized x)
+  (and rd-realized-hook
+       (let ((r (rd-realized-hook x))) (and (boolean? r) (list r)))))
 (define (rd-blocking-derefable? x) (eq? (quote iblocking) (rd-deref-kind x)))
 (define (rd-ideref-method x name argc)
   (cond ((string=? name "deref")
@@ -801,7 +808,12 @@
   (or (pvec? x) (cseq? x) (empty-list-t? x) (jolt-lazyseq? x)
       (rd-instance-of? "clojure.lang.Sequential" x)))
 (define (rd-java-list? x)
-  (or (rd-java-sequential? x) (rd-instance-of? "java.util.List" x)))
+  (or (jutil-list? x) (rd-java-sequential? x) (rd-java-kind? x '(ralist list) "java.util.List")))
+;; Is X a java.util CNAME? A host value is one when its tag is registered as one of KINDS
+;; (jutil-colls.ss), which host-registry-test.ss checks against the class graph; asking
+;; the graph walks every class arm.
+(define (rd-java-kind? x kinds cname)
+  (if (jhost? x) (and (memq (jutil-any-kind x) kinds) #t) (rd-instance-of? cname x)))
 (define (jolt-dot-equals obj o)
   (if (htable-sorted? obj)
       (sc-cce-false (lambda () (rd-coll-equals? obj o)))
@@ -810,23 +822,29 @@
 ;; and the set the other one's members in itself, and either takes a key that is refused,
 ;; for its class or as null, for a missing one. A hash map or set of jolt's refuses none.
 (define (abstract-coll-equals? obj o)
-  (if (let ((asked (if (rd-java-map? obj) o obj))) (or (pmap? asked) (pset? asked)))
-      (jolt-dot-equals obj o)
-      (false-on-throw '("java.lang.ClassCastException" "java.lang.NullPointerException")
-                      (lambda () (jolt-dot-equals obj o)))))
+  (let* ((map? (rd-java-map? obj)) (asked (if map? o obj)))
+    (define (same?)
+      ;; Two sorted ones list equal keys alike, so they are compared in step first, as
+      ;; ConcurrentSkipListMap.equals does: a lookup calls the comparator at every level.
+      (or (and (jutil-sorted? obj) (jutil-sorted? o) (jutil-listed-alike? obj o))
+          (if map? (rd-same-entries? obj o rd-util-equals?) (rd-same-members? obj o))))
+    (and (if map? (rd-java-map? o) (rd-java-set? o))
+         (let ((n (jutil-size obj)))
+           (and (= n (jutil-size o))
+                (or (eqv? n 0)
+                    (if (or (pmap? asked) (pset? asked))
+                        (same?)
+                        (false-on-throw '("java.lang.ClassCastException" "java.lang.NullPointerException") same?))))))))
 ;; AbstractList.equals, V being the list's elements as a vector: a List equals only a
 ;; List, which a Sequential need not be (PersistentQueue is none).
 (define (abstract-list-equals? v o)
-  (and (or (pvec? o) (rd-instance-of? "java.util.List" o)) (jolt-dot-equals v o)))
+  (and (or (pvec? o) (rd-java-kind? o '(ralist list) "java.util.List")) (jolt-dot-equals v o)))
 (define (rd-coll-equals? obj o)
   (cond ((or (jrec-record? obj) (pmap? obj) (htable-sorted-map? obj)
              (and (jhost? obj) (rd-java-map? obj)))
-         (and (rd-java-map? o) (rd-map-equals? obj o)))
+         (and (rd-java-map? o) (= (jolt-count obj) (jolt-count o)) (rd-same-entries? obj o rd-util-equals?)))
         ((or (pset? obj) (htable-sorted-set? obj) (and (jhost? obj) (rd-java-set? obj)))
-         (and (rd-java-set? o) (= (jolt-count obj) (jolt-count o))
-              (let loop ((s (jolt-seq o)))
-                (or (jolt-nil? s)
-                    (and (rd-set-has? obj (jolt-first s)) (loop (jolt-next s)))))))
+         (and (rd-java-set? o) (= (jolt-count obj) (jolt-count o)) (rd-same-members? obj o)))
         ;; two vectors by index, without a seq over either
         ((and (pvec? obj) (pvec? o))
          (let ((n (jolt-count obj)))
@@ -836,7 +854,7 @@
                       (and (rd-util-equals? (jolt-nth obj i) (jolt-nth o i))
                            (loop (+ i 1))))))))
         ((or (pvec? obj) (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj)
-             (jolt-queue? obj) (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
+             (jolt-queue? obj) (and (jhost? obj) (rd-java-kind? obj '(ralist list) "java.util.List")))
          (and (if (jolt-queue? obj) (rd-java-sequential? o) (rd-java-list? o))
               (let loop ((a (jolt-seq obj)) (b (jolt-seq o)))
                 (cond ((jolt-nil? a) (jolt-nil? b))
@@ -845,26 +863,46 @@
                                  (loop (jolt-next a) (jolt-next b))))))))
         (else (if (jolt= obj o) #t #f))))
 (define (rd-java-map? x)
-  (jolt-truthy? (instance-check (jolt-symbol #f "java.util.Map") x)))
+  (or (pmap? x) (htable-sorted-map? x) (rd-java-kind? x '(map) "java.util.Map")))
 (define (rd-java-set? x)
-  (or (pset? x) (htable-sorted-set? x) (jolt-truthy? (instance-check (jolt-symbol #f "java.util.Set") x))))
+  (or (pset? x) (htable-sorted-set? x) (rd-java-kind? x '(set entries) "java.util.Set")))
 ;; Set.contains as a persistent set answers it: Util.equiv, identity first, so a
 ;; NaN member is found by itself (contains? tests = alone). A NaN is the one
 ;; value = calls unequal to itself, so only a NaN probe that = missed pays the
-;; walk.
-(define (rd-set-has? set x)
-  (or (jolt-truthy? (jolt-contains? set x))
+;; walk. HAS? is jolt-contains?, or what it does for SET.
+(define (rd-set-has? set x) (rd-set-holds? jolt-contains? set x))
+(define (rd-set-holds? has? set x)
+  (or (jolt-truthy? (has? set x))
       (and (flonum? x) (not (= x x))
            (let loop ((s (jolt-seq set)))
              (and (not (jolt-nil? s)) (or (eq? (jolt-first s) x) (loop (jolt-next s))))))))
-(define (rd-map-equals? m o)
-  (and (= (jolt-count m) (jolt-count o))
-       (let loop ((s (jolt-seq m)))
-         (or (jolt-nil? s)
-             (let* ((e (jolt-first s)) (k (jolt-nth e 0 jolt-nil)))
-               (and (jolt-truthy? (jolt-contains? o k))
-                    (rd-util-equals? (jolt-nth e 1 jolt-nil) (jolt-get o k jolt-nil))
-                    (loop (jolt-next s))))))))
+;; the members of two sets of one size, and the entries of two maps of one size, whose
+;; values SAME? compares
+(define (rd-same-members? set o)
+  (let ((has? (rd-op-for set jolt-contains-arms jolt-contains?)))
+    (rd-every? (lambda (x) (rd-set-holds? has? set x)) o)))
+(define (rd-same-entries? m o same?)
+  (let ((ref (rd-op-for o jolt-get-arms jolt-get)))
+    (rd-every? (lambda (e) (rd-maps-to? ref o (jolt-nth e 0 jolt-nil) (jolt-nth e 1 jolt-nil) same?)) m)))
+;; what OP does for COLL: a host value's arm, found once for all the keys
+(define (rd-op-for coll arms op)
+  (let ((arm (and (jhost? coll) (find (lambda (arm) ((car arm) coll)) arms))))
+    (if arm (cdr arm) op)))
+;; Does PRED hold for all of C? A java.util shim lists its elements (jutil-colls.ss) for
+;; less than the seq over its live entries costs.
+(define (rd-every? pred c)
+  (if (jutil-any-kind c)
+      (for-all pred (jutil-coll-elems c))
+      (let loop ((s (jolt-seq c)))
+        (or (jolt-nil? s) (and (pred (jolt-first s)) (loop (jolt-next s)))))))
+;; Has the map O, which REF reads, the key K with a value SAME? as V? Looked up once, but
+;; for a type of a program's own, which is asked containsKey and then get.
+(define rd-no-value (list 'no-value))
+(define (rd-maps-to? ref o k v same?)
+  (if (or (jrec? o) (jreify? o))
+      (and (jolt-truthy? (jolt-contains? o k)) (same? v (jolt-get o k jolt-nil)))
+      (let ((w (ref o k rd-no-value)))
+        (and (not (eq? w rd-no-value)) (same? v w)))))
 ;; The declared field (.NAME obj) with no arguments reads when the type declares no
 ;; such method, as its keyword, or #f. Declared slots only, under either spelling
 ;; (jrec-member-field): a key assoc'd onto a record is in its extension map, not a
@@ -1050,6 +1088,7 @@
            (jolt-java-hashcode obj)
            (jolt-hash obj)))
       ((string=? method-name "equals") (and (pair? rest) (jolt-dot-equals obj (car rest))))
+      ((and (null? rest) (string=? method-name "isRealized") (rd-realized obj)) => car)
       ;; __methodImplCache is the JVM's per-fn protocol-method cache. jolt does not
       ;; cache protocol dispatch, so a read is nil (and the paired set! is a no-op):
       ;; libraries that wrap protocol methods sync this cache (schema's fn
@@ -1960,19 +1999,19 @@
                      (jolt-truthy? (jolt-invoke (reify-coll-method coll "clojure.lang.IPersistentSet" "contains") coll k)))
                  (jolt-invoke (reify-method-ref coll "get") coll k)
                  d))
-            ;; a reify of java.util.Map: RT.get reads it through its get, the
-            ;; default when containsKey says the key is absent
+            ;; a reify of java.util.Map: RT.get reads it through its get, and the
+            ;; default, if there is one, when containsKey says the key is absent
             ((and (reify-method-ref coll "get") (reify-declares-class? (jreify-protos coll) "java.util.Map"))
              (let ((g (reify-method-ref coll "get"))
                    (ck (or (reify-method-ref coll "containsKey")
                            (and abstract-class-method-hook (abstract-class-method-hook coll "containsKey")))))
-               (if ck
-                   (if (jolt-truthy? (jolt-invoke ck coll k)) (jolt-invoke g coll k) d)
-                   (let ((v (jolt-invoke g coll k))) (if (jolt-nil? v) d v)))))
+               (cond ((jolt-nil? d) (jolt-invoke g coll k))
+                     (ck (if (jolt-truthy? (jolt-invoke ck coll k)) (jolt-invoke g coll k) d))
+                     (else (let ((v (jolt-invoke g coll k))) (if (jolt-nil? v) d v))))))
             ;; a java.util.Map by an abstract class it declares (a proxy over
             ;; AbstractMap): RT.get reads it through Map.get
             ((and abstract-class-method-hook (abstract-class-method-hook coll "containsKey"))
-             => (lambda (ck) (if (jolt-truthy? (ck coll k))
+             => (lambda (ck) (if (or (jolt-nil? d) (jolt-truthy? (ck coll k)))
                                  (record-method-dispatch coll "get" (list->cseq (list k)))
                                  d)))
             ((declares-iface? coll "clojure.lang.ILookup") (abstract-method-throw coll "valAt"))
@@ -2455,9 +2494,7 @@
 ;; Keyed by the tag list OBJECT (eq?): the lists the class graph hands out are
 ;; its cached ones, one per class, so a value of a class seen before finds its
 ;; answer without hashing a string. Only such a list is ever STORED — a list
-;; built per call (a number's through jch-tags-plus, a record's or deftype's
-;; cons onto its ancestry, a reify's, a __register-class! type's — whose tags
-;; come from a user fn in set order, so the FIRST tag is no identity) could
+;; built per call (a record's or deftype's cons onto its ancestry, a reify's) could
 ;; never hit again and never answer for another value, and storing one per call
 ;; was worse than the walk it saved: an entry the collector scans and a table
 ;; that grows between collections (a record miss went 1921 ns with those

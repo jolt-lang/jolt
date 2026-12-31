@@ -2651,7 +2651,9 @@
              (let ((e (hashtable-ref jch-tags-plus-cache head #f)))
                (and e (eq? tags (cdr e))))
              (let ((e (hashtable-ref fn-class-tags-tbl head #f)))
-               (and e (eq? tags (cdr e))))))))
+               (and e (eq? tags (cdr e))))
+             (let ((e (hashtable-ref lib-class-tags-tbl head #f)))
+               (and e (eq? tags (vector-ref e 2))))))))
 
 (define fn-class-tags-tbl
   (make-hashtable string-hash string=?))
@@ -2666,6 +2668,47 @@
             jch-cache-mutex
             (hashtable-set! fn-class-tags-tbl cls (cons ge tags)))
           tags))))
+
+(define lib-class-tags-tbl
+  (make-hashtable string-hash string=?))
+
+(define (lib-class-tags cls names)
+  (let ((e (hashtable-ref lib-class-tags-tbl cls #f)))
+    (if (and e
+             (fx= (vector-ref e 0) jch-graph-epoch)
+             (let ((had (vector-ref e 1)))
+               (or (eq? had names) (jolt=2 had names))))
+        (vector-ref e 2)
+        (let* ((ge jch-graph-epoch)
+               (tags (lib-class-tags-of cls (seq->list (jolt-seq names)))))
+          (jolt-with-mutex
+            jch-cache-mutex
+            (hashtable-set!
+              lib-class-tags-tbl
+              cls
+              (vector ge names tags)))
+          tags))))
+
+(define (lib-class-tags-of cls names)
+  (define (lacking tags)
+    (remp (lambda (n) (member n tags)) names))
+  (if (null? (lacking (jch-tags cls)))
+      (jch-tags cls)
+      (let* ((supers (jch-linearize
+                       (append
+                         (jch-direct-supers cls)
+                         (filter dotted-name? names))))
+             (tags (jch-spell-tags
+                     (if (string=? cls "java.lang.Object")
+                         supers
+                         (cons cls (remove-name cls supers)))))
+             (bare (lacking tags)))
+        (if (null? bare)
+            tags
+            (append (remove-name "Object" tags) bare '("Object"))))))
+
+(define (remove-name name names)
+  (remp (lambda (n) (string=? n name)) names))
 
 (define vht-cache (cons -1 #f))
 
@@ -4243,6 +4286,15 @@
 
 (define (rd-derefable? x) (and (rd-deref-kind x) #t))
 
+(define rd-realized-hook #f)
+
+(define (set-rd-realized-hook! f) (set! rd-realized-hook f))
+
+(define (rd-realized x)
+  (and rd-realized-hook
+       (let ((r (rd-realized-hook x)))
+         (and (boolean? r) (list r)))))
+
 (define (rd-blocking-derefable? x)
   (eq? 'iblocking (rd-deref-kind x)))
 
@@ -4797,8 +4849,14 @@
       (rd-instance-of? "clojure.lang.Sequential" x)))
 
 (define (rd-java-list? x)
-  (or (rd-java-sequential? x)
-      (rd-instance-of? "java.util.List" x)))
+  (or (jutil-list? x)
+      (rd-java-sequential? x)
+      (rd-java-kind? x '(ralist list) "java.util.List")))
+
+(define (rd-java-kind? x kinds cname)
+  (if (jhost? x)
+      (and (memq (jutil-any-kind x) kinds) #t)
+      (rd-instance-of? cname x)))
 
 (define (jolt-dot-equals obj o)
   (if (htable-sorted? obj)
@@ -4806,16 +4864,28 @@
       (rd-coll-equals? obj o)))
 
 (define (abstract-coll-equals? obj o)
-  (if (let ((asked (if (rd-java-map? obj) o obj)))
-        (or (pmap? asked) (pset? asked)))
-      (jolt-dot-equals obj o)
-      (false-on-throw
-        '("java.lang.ClassCastException"
-           "java.lang.NullPointerException")
-        (lambda () (jolt-dot-equals obj o)))))
+  (let* ((map? (rd-java-map? obj)) (asked (if map? o obj)))
+    (define (same?)
+      (or (and (jutil-sorted? obj)
+               (jutil-sorted? o)
+               (jutil-listed-alike? obj o))
+          (if map?
+              (rd-same-entries? obj o rd-util-equals?)
+              (rd-same-members? obj o))))
+    (and (if map? (rd-java-map? o) (rd-java-set? o))
+         (let ((n (jutil-size obj)))
+           (and (= n (jutil-size o))
+                (or (eqv? n 0)
+                    (if (or (pmap? asked) (pset? asked))
+                        (same?)
+                        (false-on-throw
+                          '("java.lang.ClassCastException"
+                             "java.lang.NullPointerException")
+                          same?))))))))
 
 (define (abstract-list-equals? v o)
-  (and (or (pvec? o) (rd-instance-of? "java.util.List" o))
+  (and (or (pvec? o)
+           (rd-java-kind? o '(ralist list) "java.util.List"))
        (jolt-dot-equals v o)))
 
 (define (rd-coll-equals? obj o)
@@ -4824,16 +4894,15 @@
          (pmap? obj)
          (htable-sorted-map? obj)
          (and (jhost? obj) (rd-java-map? obj)))
-     (and (rd-java-map? o) (rd-map-equals? obj o)))
+     (and (rd-java-map? o)
+          (= (jolt-count obj) (jolt-count o))
+          (rd-same-entries? obj o rd-util-equals?)))
     ((or (pset? obj)
          (htable-sorted-set? obj)
          (and (jhost? obj) (rd-java-set? obj)))
      (and (rd-java-set? o)
           (= (jolt-count obj) (jolt-count o))
-          (let loop ((s (jolt-seq o)))
-            (or (jolt-nil? s)
-                (and (rd-set-has? obj (jolt-first s))
-                     (loop (jolt-next s)))))))
+          (rd-same-members? obj o)))
     ((and (pvec? obj) (pvec? o))
      (let ((n (jolt-count obj)))
        (and (= n (jolt-count o))
@@ -4846,7 +4915,8 @@
          (empty-list-t? obj)
          (jolt-lazyseq? obj)
          (jolt-queue? obj)
-         (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
+         (and (jhost? obj)
+              (rd-java-kind? obj '(ralist list) "java.util.List")))
      (and (if (jolt-queue? obj)
               (rd-java-sequential? o)
               (rd-java-list? o))
@@ -4860,33 +4930,61 @@
     (else (if (jolt= obj o) #t #f))))
 
 (define (rd-java-map? x)
-  (jolt-truthy?
-    (instance-check (jolt-symbol #f "java.util.Map") x)))
+  (or (pmap? x)
+      (htable-sorted-map? x)
+      (rd-java-kind? x '(map) "java.util.Map")))
 
 (define (rd-java-set? x)
   (or (pset? x)
       (htable-sorted-set? x)
-      (jolt-truthy?
-        (instance-check (jolt-symbol #f "java.util.Set") x))))
+      (rd-java-kind? x '(set entries) "java.util.Set")))
 
 (define (rd-set-has? set x)
-  (or (jolt-truthy? (jolt-contains? set x))
+  (rd-set-holds? jolt-contains? set x))
+
+(define (rd-set-holds? has? set x)
+  (or (jolt-truthy? (has? set x))
       (and (flonum? x)
            (not (= x x))
            (let loop ((s (jolt-seq set)))
              (and (not (jolt-nil? s))
                   (or (eq? (jolt-first s) x) (loop (jolt-next s))))))))
 
-(define (rd-map-equals? m o)
-  (and (= (jolt-count m) (jolt-count o))
-       (let loop ((s (jolt-seq m)))
-         (or (jolt-nil? s)
-             (let* ((e (jolt-first s)) (k (jolt-nth e 0 jolt-nil)))
-               (and (jolt-truthy? (jolt-contains? o k))
-                    (rd-util-equals?
-                      (jolt-nth e 1 jolt-nil)
-                      (jolt-get o k jolt-nil))
-                    (loop (jolt-next s))))))))
+(define (rd-same-members? set o)
+  (let ((has? (rd-op-for
+                set
+                jolt-contains-arms
+                jolt-contains?)))
+    (rd-every? (lambda (x) (rd-set-holds? has? set x)) o)))
+
+(define (rd-same-entries? m o same?)
+  (let ((ref (rd-op-for o jolt-get-arms jolt-get)))
+    (rd-every?
+      (lambda (e)
+        (rd-maps-to? ref o (jolt-nth e 0 jolt-nil)
+          (jolt-nth e 1 jolt-nil) same?))
+      m)))
+
+(define (rd-op-for coll arms op)
+  (let ((arm (and (jhost? coll)
+                  (find (lambda (arm) ((car arm) coll)) arms))))
+    (if arm (cdr arm) op)))
+
+(define (rd-every? pred c)
+  (if (jutil-any-kind c)
+      (for-all pred (jutil-coll-elems c))
+      (let loop ((s (jolt-seq c)))
+        (or (jolt-nil? s)
+            (and (pred (jolt-first s)) (loop (jolt-next s)))))))
+
+(define rd-no-value (list 'no-value))
+
+(define (rd-maps-to? ref o k v same?)
+  (if (or (jrec? o) (jreify? o))
+      (and (jolt-truthy? (jolt-contains? o k))
+           (same? v (jolt-get o k jolt-nil)))
+      (let ((w (ref o k rd-no-value)))
+        (and (not (eq? w rd-no-value)) (same? v w)))))
 
 (define (jrec-bare-field obj name)
   (let ((k (jrec-member-field obj (keyword #f name))))
@@ -4981,6 +5079,10 @@
            (jolt-hash obj)))
       ((string=? method-name "equals")
        (and (pair? rest) (jolt-dot-equals obj (car rest))))
+      ((and (null? rest)
+            (string=? method-name "isRealized")
+            (rd-realized obj)) =>
+       car)
       ((string=? method-name "__methodImplCache") jolt-nil)
       ((jrec? obj)
        (let ((boxed (and (not (abstract-method?
@@ -5886,15 +5988,19 @@
                             (abstract-class-method-hook
                               coll
                               "containsKey")))))
-           (if ck
-               (if (jolt-truthy? (jolt-invoke ck coll k))
-                   (jolt-invoke g coll k)
-                   d)
-               (let ((v (jolt-invoke g coll k))) (if (jolt-nil? v) d v)))))
+           (cond
+             ((jolt-nil? d) (jolt-invoke g coll k))
+             (ck
+              (if (jolt-truthy? (jolt-invoke ck coll k))
+                  (jolt-invoke g coll k)
+                  d))
+             (else
+              (let ((v (jolt-invoke g coll k)))
+                (if (jolt-nil? v) d v))))))
         ((and abstract-class-method-hook
               (abstract-class-method-hook coll "containsKey")) =>
          (lambda (ck)
-           (if (jolt-truthy? (ck coll k))
+           (if (or (jolt-nil? d) (jolt-truthy? (ck coll k)))
                (record-method-dispatch coll "get" (list->cseq (list k)))
                d)))
         ((declares-iface? coll "clojure.lang.ILookup")

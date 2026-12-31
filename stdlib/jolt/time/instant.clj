@@ -81,9 +81,10 @@
                                                       ", MilliOfSecond=" (quot nano 1000000))))
         nanos))))
 
+(defn- inst-hash [x] (let [n (inst-nanos x)] (u/secs-nanos-hash (u/floor-div n nps) (u/floor-mod n nps))))
 (impl/register-type! :jolt.time/instant
   {:eq   (fn [a b] (= (inst-nanos a) (inst-nanos b)))
-   :hash (fn [x] (inst-nanos x))
+   :hash inst-hash
    :str  (fn [x] (iso-instant-str (inst-nanos x)))
    :cmp  (fn [a b] (impl/secs-nanos-cmp (inst-nanos a) (inst-nanos b)))
    :classes #{"java.time.Instant" "Instant"
@@ -96,7 +97,7 @@
 ;; java.time.Instant exists: inst? and inst-ms answer for an Instant from here.
 (extend-protocol Inst
   java.time.Instant
-  (inst-ms* [i] (u/floor-div (inst-nanos i) 1000000)))
+  (inst-ms* [i] (epoch-millis i)))
 
 (__register-class-methods! :jolt.time/instant
   (merge t/generic-methods
@@ -113,7 +114,7 @@
      "isAfter"     (fn [x o] (> (inst-nanos x) (inst-nanos (impl/peer inst? x o))))
      "compareTo"   impl/compare-to
      "equals"      (fn [x o] (and (inst? o) (= (inst-nanos x) (inst-nanos o))))
-     "hashCode"    (fn [x] (inst-nanos x))
+     "hashCode"    inst-hash
      "truncatedTo" (fn [x unit] (let [d (l/truncation-nanos unit)] (instant (* (u/floor-div (inst-nanos x) d) d))))
      "toString"    (fn [x] (iso-instant-str (inst-nanos x)))}))
 
@@ -123,7 +124,7 @@
    "ofEpochMilli" (fn [ms] (instant (* (u/->long ms) 1000000)))
    "ofEpochSecond" (fn ([s] (bounded (* (u/->long s) nps)))
                        ([s nano] (bounded (+ (* (u/->long s) nps) (u/->long nano)))))
-   "parse"        (fn [s & _] (instant (parse-iso-instant (str s))))
+   "parse"        (fn [s & _] (instant (parse-iso-instant (u/text-arg s))))
    ;; the JDK reads INSTANT_SECONDS and NANO_OF_SECOND: a local date/time has
    ;; no instant, so it is the DateTimeException with get's miss as the cause
    "from"         (fn [t] (cond

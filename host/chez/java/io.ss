@@ -2342,11 +2342,12 @@
 (define (url-or-resource spec handler)
   (or (and (not handler) (embedded-jar-path-res spec))
       (make-url spec handler)))
+(define (url-string-param x) (if (string? x) x (jolt-checkcast "java.lang.String" x)))
 (define (url-handler-of x)
   (let ((h (jolt-checkcast "java.net.URLStreamHandler" x))) (and (not (jolt-nil? h)) h)))
 (define (url-of-spec context spec handler)
   (let ((context (jolt-checkcast "java.net.URL" context))
-        (spec (jolt-checkcast "java.lang.String" spec))
+        (spec (url-string-param spec))
         (handler (url-handler-of handler)))
     ;; the JDK's constructor makes any failure of its parser a MalformedURLException
     (when (jolt-nil? spec)
@@ -2360,10 +2361,10 @@
 ;; an IPv6 literal, and one no URL can have, which is refused unless the URL is for a
 ;; handler of the caller's. A nil or empty host leaves no authority, and -1 no port.
 (define (url-of-parts protocol host port file handler)
-  (let* ((protocol (jolt-checkcast "java.lang.String" protocol))
-         (host (jolt-checkcast "java.lang.String" host))
+  (let* ((protocol (url-string-param protocol))
+         (host (url-string-param host))
          (port (jolt-unbox-int port))
-         (file (jolt-checkcast "java.lang.String" file))
+         (file (url-string-param file))
          (handler (url-handler-of handler))
          (absent (lambda (method name)
                    (throw-jvm 'NullPointerException
@@ -3496,9 +3497,8 @@
 ;; UnsupportedEncodingException -- the same check Charset/forName makes, minus
 ;; the IllegalCharsetNameException split, which an OutputStreamWriter does not
 ;; draw.
-(define (io-encoding-known? name) (or (charset-lookup name) (iconv-known? name)))
 (define (io-check-encoding! name)
-  (unless (io-encoding-known? name)
+  (unless (charset-known? name)
     (unsupported-encoding-throw name)))
 ;; (slurp src :encoding "...") as the rest list decode-bytevector takes.
 (define (slurp-encoding opts) (list (io-encoding opts)))
@@ -3630,7 +3630,7 @@
                   ;; The JVM's spit opens the target and THEN builds the writer
                   ;; that refuses the charset, so a charset it does not know
                   ;; still truncates the file (or creates it) before raising.
-                  (unless (io-encoding-known? enc)
+                  (unless (charset-known? enc)
                     (close-port (open-path-guarded given p
                                   (lambda (rp)
                                     (open-file-output-port rp

@@ -39,8 +39,6 @@
   (lambda (a b)
     (and (jfloat-floating? a) (jfloat-floating? b)
          (= (jfloat-unbox a) (jfloat-unbox b)))))
-(register-compare-arm! jfloat-either?
-  (lambda (a b) (jolt-compare (jfloat-unbox a) (jfloat-unbox b))))
 (define (jfloat-hasheq x)
   (let ((d (jfloat-fl x)))
     (if (= d 0.0) 0 (unsigned->signed (flt->bits d) 32))))

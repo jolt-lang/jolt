@@ -142,21 +142,37 @@
     ((set entries) (fold-left pset-conj empty-pset (jutil-coll-elems x)))
     ((ralist list) (apply jolt-vector (jutil-coll-elems x)))
     (else x)))
-(define (jutil-plain x) (if (jutil-equiv-coll? x) (jutil-coll->persistent x) x))
+;; A Collections/unmodifiable* or synchronized* one leaves hashCode, toString and, but for
+;; an entry set, equals to the collection it wraps. (ask X F) calls F with that one, holding
+;; the wrapper's lock if it has one; the hook, which jutil-views.ss sets, answers the ASK of
+;; such an X and #f for any other value.
+(define jutil-wrapper-ask (lambda (x) #f))
 ;; An IdentityHashMap compares by reference, which the plain copies below would
 ;; lose: its own rule answers (jutil-coll-views.ss sets this).
 (define jutil-identity-map? (lambda (x) #f))
 ;; Util.equiv: a shim is no IPersistentCollection, so a persistent collection on either
 ;; side is asked for its equiv, and only two shims compare by the left one's equals.
 (define (jutil-equals? a b)
-  (cond ((or (jutil-identity-map? a) (jutil-identity-map? b)) (jolt=2 a b))
-        ((or (eq? (jutil-any-kind a) 'entry) (eq? (jutil-any-kind b) 'entry))
-         (jutil-entry-equals? a b))
-        ((not (jutil-equiv-coll? a)) (persistent-equiv-contents? a (lambda () (jutil-coll->persistent b))))
-        ((jutil-persistent? b) (persistent-equiv-contents? b (lambda () (jutil-coll->persistent a))))
-        (else (jutil-java-equals? a b))))
+  (let ((kind (jutil-any-kind a)))
+    (cond ((or (jutil-identity-map? a) (jutil-identity-map? b)) (jolt=2 a b))
+          ((or (eq? kind 'entry) (eq? (jutil-any-kind b) 'entry)) (jutil-entry-equals? a b))
+          ((memq kind '(#f coll)) (persistent-equiv-shim? a b))
+          ((jutil-persistent? b) (persistent-equiv-shim? b a))
+          (else (jutil-java-equals? a b)))))
 (define (jutil-persistent? x)
-  (or (jolt-coll? x) (jolt-sequential? x) (jolt-lazyseq? x) (jolt-queue? x)))
+  (and (not (jhost? x)) (or (jolt-coll? x) (jolt-sequential? x) (jolt-lazyseq? x) (jolt-queue? x))))
+;; P.equiv of the shim X, for any P that is none. A map of jolt's looks its keys up in X
+;; and a set of jolt's X's members in itself. A tree may refuse one with a throw, which
+;; answers no when P is sorted, as it does for .equals.
+(define (persistent-equiv-shim? p x)
+  (let ((kind (jutil-coll-kind x)))
+    (define (same?)
+      (and (= (jolt-count p) (jolt-count x))
+           (if (eq? kind 'map) (rd-same-entries? p x jolt=2) (rd-same-members? p x))))
+    (cond ((case kind ((map) (pmap? p)) ((set entries) (pset? p)) (else #f)) (same?))
+          ((case kind ((map) (htable-sorted-map? p)) ((set entries) (htable-sorted-set? p)) (else #f))
+           (sc-cce-false same?))
+          (else (persistent-equiv-contents? p (lambda () (jutil-coll->persistent x)))))))
 ;; P.equiv of a java.util value, for any P that is none. A persistent one asks it for just
 ;; what the persistent collection with its CONTENTS holds: a Map's entries, a Set's
 ;; members, a List's elements in order. That collection is no java.util value, so the
@@ -169,12 +185,33 @@
 ;; another by bits (abstract-list-equals? and its neighbours, records-dispatch.ss).
 ;; ConcurrentHashMap.equals lets a refused lookup throw.
 (define (jutil-java-equals? a b)
-  (cond ((jutil-identity-map? a) (jolt=2 a b))
-        ((eq? (jutil-any-kind a) 'entry) (jutil-entry-java-equals? a b))
-        ((memq (jutil-coll-kind a) '(ralist list))
-         (abstract-list-equals? (jutil-coll->persistent a) (jutil-plain b)))
-        ((string=? (jhost-tag a) "chm") (jolt-dot-equals a b))
-        (else (abstract-coll-equals? a b))))
+  (let ((kind (jutil-any-kind a)))
+    (cond ((eq? kind 'entry) (jutil-entry-java-equals? a b))
+          ((jutil-identity-map? a) (jolt=2 a b))
+          ((and (not (eq? kind 'entries)) (jutil-wrapper-ask a))
+           => (lambda (ask) (or (eq? a b) (ask a (lambda (c) (rd-util-equals? c b))))))
+          ((memq kind '(ralist list))
+           (if (jutil-list? b)
+               (jutil-listed-alike? a b)
+               (abstract-list-equals? (jutil-coll->persistent a) b)))
+          ((and (eq? kind 'map) (string=? (jhost-tag a) "chm")) (jolt-dot-equals a b))
+          (else (abstract-coll-equals? a b)))))
+(define (jutil-list? x) (and (memq (jutil-any-kind x) '(ralist list)) #t))
+(define-jhost-tag-pred (jutil-sorted? t)
+  (let ((c (jhost-fqn t)))
+    (and c (or (jch-isa? c "java.util.SortedMap") (jch-isa? c "java.util.SortedSet")) #t)))
+;; jolt-count, which asks a dozen other arms before a tree's
+(define (jutil-size x) (if (tm-view? x) (v-size x) (jolt-count x)))
+;; Do A and B, two maps, two sets or two lists, list Objects.equals elements in one order?
+(define (jutil-listed-alike? a b)
+  (let ((same? (if (eq? (jutil-any-kind a) 'map)
+                   (lambda (x y) (and (rd-util-equals? (jutil-ek x) (jutil-ek y))
+                                      (rd-util-equals? (jutil-ev x) (jutil-ev y))))
+                   rd-util-equals?)))
+    (let loop ((as (jutil-coll-elems a)) (bs (jutil-coll-elems b)))
+      (cond ((null? as) (null? bs))
+            ((null? bs) #f)
+            (else (and (same? (car as) (car bs)) (loop (cdr as) (cdr bs))))))))
 ;; A shim is no IPersistentCollection, so Util.equiv asks a record, deftype or
 ;; reify opposite one for its answer when it is on the left (its equiv when it is
 ;; a collection, else its equals), and when it is a collection on the right
@@ -190,6 +227,9 @@
 
 ;; ---- hashCode -----------------------------------------------------------------
 (define (jutil-hash-code x)
+  (cond ((jutil-wrapper-ask x) => (lambda (ask) (ask x jolt-java-hashcode)))
+        (else (jutil-contents-hash x))))
+(define (jutil-contents-hash x)
   (case (jutil-any-kind x)
     ((entry) (jutil-entry-hash x))
     ((map entries) (fold-left (lambda (h e)
@@ -216,6 +256,9 @@
 (define (jutil-entry-string self e)
   (string-append (jutil-elem-string self (jutil-ek e)) "=" (jutil-elem-string self (jutil-ev e))))
 (define (jutil-to-string x)
+  (cond ((jutil-wrapper-ask x) => (lambda (ask) (ask x jolt-str-one)))
+        (else (jutil-contents-string x))))
+(define (jutil-contents-string x)
   (let* ((te (jutil-tag-entry x)) (kind (vector-ref te 0)))
     (case kind
       ((entry) (jutil-entry-string-of x))
@@ -332,8 +375,10 @@
 (define (proxy-call x m . args) (record-method-dispatch x m (if (null? args) jolt-nil (list->cseq args))))
 (register-count-arm! proxy-coll-kind (lambda (x) (jnum->exact (proxy-call x "size"))))
 (register-seq-arm! proxy-coll-kind (lambda (x) (jolt-seq (jreify-delegate x))))
+;; RT.get asks containsKey only where there is a default to give
 (register-get-arm! (lambda (x) (eq? (proxy-coll-kind x) 'map))
-  (lambda (x k d) (if (jolt-truthy? (proxy-call x "containsKey" k)) (proxy-call x "get" k) d)))
+  (lambda (x k d)
+    (if (or (jolt-nil? d) (jolt-truthy? (proxy-call x "containsKey" k))) (proxy-call x "get" k) d)))
 (register-contains-arm! (lambda (x) (memq (proxy-coll-kind x) '(map set)))
   (lambda (x k) (jolt-truthy? (proxy-call x (if (eq? (proxy-coll-kind x) 'map) "containsKey" "contains") k))))
 ;; …and to =, hash, str and pr, which on the JVM reach it through the

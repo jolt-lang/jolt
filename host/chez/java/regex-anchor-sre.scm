@@ -393,8 +393,9 @@
 ;; dormant until the attempt has made %memo-threshold loop decisions: an ordinary
 ;; match never gets there, so it pays a counter and no table, while a search that
 ;; is going exponential passes it almost at once. Remembering only some failures
-;; is as sound as remembering all of them. The state is #(chunk decisions table),
-;; made fresh for each attempt in the match vector's memo slot (%memo-slot).
+;; is as sound as remembering all of them. The state is #(chunk decisions table hard),
+;; fresh for each attempt, in the match vector's memo slot (%memo-slot); HARD is
+;; %memo-root's.
 ;; Answers #f when no loop qualifies, else
 ;;   #(loop-node->id  number-of-ids).
 (define (%loop-memo-plan sre)
@@ -503,11 +504,47 @@
                               (hashtable-set! t key #t))
                             (fail))))))))))
 
-;; The compiled pattern, behind a fresh memo for each attempt.
-(define (%memo-root plan root)
+;; The compiled pattern, behind a fresh memo for each attempt. The memo bounds what one
+;; start takes, and a search that fails tries them all: (\w+\s?)+! was a second on 400
+;; letters. So once an attempt has failed past the threshold, the rest of the search asks
+;; CAN-START? at each position first. An attempt that matches or fails early costs what
+;; it did.
+(define (%memo-root root can-start?)
   (lambda (cnk init src str i end matches fail)
-    (vector-set! matches (%memo-slot matches) (vector src 0 #f))
-    (root cnk init src str i end matches fail)))
+    (let* ((slot (%memo-slot matches)) (st (vector-ref matches slot)))
+      (when (and st (fx>= (vector-ref st 1) %memo-threshold))
+        (vector-set! st 3 #t))
+      (cond
+        ((not st)
+         (vector-set! matches slot (vector src 0 #f #f))
+         (root cnk init src str i end matches fail))
+        ((and (vector-ref st 3) (not (can-start? cnk src i)))
+         (fail))
+        (else
+         (vector-set! st 0 src)
+         (vector-set! st 1 0)
+         (vector-set! st 2 #f)
+         (root cnk init src str i end matches fail))))))
+
+;; An SRE without its groups: it matches the same texts, and its DFA has no tags to keep.
+(define (%ungrouped x)
+  (cond ((or (not (list? x)) (null? x) (string? (car x)) (memq (car x) '(/ ~ & -))) x)
+        ((memq (car x) '(submatch $)) (cons 'seq (map %ungrouped (cdr x))))
+        ((memq (car x) '(submatch-named =>)) (cons 'seq (map %ungrouped (cddr x))))
+        (else (cons (car x) (map %ungrouped (cdr x))))))
+
+;; For %memo-root: can a match of SRE start at I? Its DFA says so in one pass. It is
+;; built the first time it is asked, within the limits a pattern without groups has; an
+;; SRE that has none (an anchor, a look-around, too many states) may always match.
+(define (%can-start sre flags)
+  (define dfa 'unbuilt)
+  (define (build)
+    (let ((nfa (sre->nfa (%ungrouped sre) flags)))
+      (and nfa (nfa->dfa nfa (* 10 (nfa-num-states nfa))))))
+  (lambda (cnk src i)
+    (when (eq? dfa 'unbuilt) (set! dfa (jolt-published (build))))
+    (or (not dfa)
+        (jolt-dfa-viable? dfa (dfa-next-state dfa (cadr (dfa-init-state dfa))) cnk src i))))
 
 (define (sre->procedure sre . o)
   (define names
@@ -1204,7 +1241,7 @@
       )
      (else
       (error "unknown regexp" sre)))))
-  (if plan (%memo-root plan root) root))
+  (if plan (%memo-root root (%can-start sre (if (pair? o) (car o) ~none))) root))
 
 ;; jolt-t16: irregex's cset-union, with its merge fixed. Two char sets are sorted
 ;; range lists, walked in step; when the heads overlap (or touch) they are merged.

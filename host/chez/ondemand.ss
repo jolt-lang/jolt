@@ -606,7 +606,8 @@
 ;; jolt.passes.numeric might type the local, double, long or both, or is (boolean)
 ;; for one a loop's primitive recur check reads (od-init-kind), else #f. tag is the class the
 ;; compiler knows the local by -- its ^Tag, the class its init constructs or its
-;; catch names, as written -- else #f. place is #f, or what makes the name stand for a
+;; catch names, as written -- else #f, or 'array or 'class for one whose init has a
+;; type only the compiler can say (od-init-class). place is #f, or what makes the name stand for a
 ;; mutable field of the instance a deftype method runs on (jolt.analyzer add-place): a
 ;; list of the instance's own local, the field's binder and its (key index count). Such
 ;; a local's slot is only what a closure captures the field's value by (od-compile-fn).
@@ -633,11 +634,16 @@
   (if (exists od-local-place locals)
       (filter (lambda (l) (not (od-local-place l))) locals)
       locals))
-;; LOCAL as a parameter of the fn a fallback compiles around its code, with its tag.
+;; LOCAL as a parameter of the fn a fallback compiles around its code, with its tag, or
+;; marked as one the code around it gives a type (hints.clj add-param).
+(define od-kw-unknown-type (keyword "jolt" "unknown-type"))
 (define (od-local->param l)
   (let ((tag (od-local-tag l)))
     (if tag
-        (jolt-symbol/meta #f (od-local-name l) (jolt-assoc1 empty-pmap od-kw-tag tag))
+        (jolt-symbol/meta #f (od-local-name l)
+                          (if (symbol? tag)
+                              (jolt-assoc1 empty-pmap od-kw-unknown-type #t)
+                              (jolt-assoc1 empty-pmap od-kw-tag tag)))
         (jolt-symbol #f (od-local-name l)))))
 ;; BODY as a fn of LOCALS, and the call of one on their values in FRAME. A fn takes
 ;; at most 20 params, so more captures than that nest. A place is bound in the fn as
@@ -726,9 +732,13 @@
                  (if (null? (cdr sp)) (apply p vs) (loop (apply p (car sp)) (cdr sp)))))))))))
 (define (od-has-letfn-local? locals)
   (exists (lambda (l) (pair? (od-local-slot l))) locals))
-(define (od-sym-tag sym)
-  (let* ((m (hc-sym-meta sym)) (t (if (pmap? m) (jolt-get m od-kw-tag jolt-nil) jolt-nil)))
-    (and (or (symbol-t? t) (string? t)) t)))
+(define (od-sym-tag sym) (od-meta-tag (hc-sym-meta sym)))
+;; The :tag in the metadata M as a symbol or a string, or #f. A var's may be the Class.
+(define (od-meta-tag m)
+  (let ((t (if (pmap? m) (jolt-get m od-kw-tag jolt-nil) jolt-nil)))
+    (cond ((or (symbol-t? t) (string? t)) t)
+          ((jclass? t) (jclass-name t))
+          (else #f))))
 
 ;; The value LOCAL holds in FRAME.
 (define (od-local-value local frame)
@@ -2538,7 +2548,8 @@
               (od-punt! cctx 'prim-hint))
             (vector-set! inits (fx- slot next-slot) init-fn)
             (loop (fx+ i 1) (fx+ slot 1) pslot
-                  (cons (make-od-local nm slot kind (or (od-sym-tag bsym) (od-ctor-class-form init-form))) e))))))))
+                  (cons (make-od-local nm slot kind (or (od-sym-tag bsym) (od-init-class cctx e init-form)))
+                        e))))))))
 
 ;; The class form of a constructor call, (Foo. x) or (new Foo x), else #f.
 (define (od-ctor-class-form form)
@@ -2551,6 +2562,94 @@
                       ((string=? nm "new")
                        (let ((c (jolt-first (jolt-next form)))) (and (symbol-t? c) c)))
                       (else #f)))))))
+
+;; What the compiler knows a local bound to INIT by (hints.clj jvm-type): the class a
+;; constructor names, the array a maker makes, what another local has; #f for an Object;
+;; and where INIT has a type that only the compiler can say, 'array when that may be an
+;; array or a nil's, and 'class when it is another. A call that gets its overload by such
+;; a type is the compiler's (records-interop.ss method-picked-by-type?).
+(define (od-init-class cctx env init)
+  (cond ((jolt-nil? init) 'array)
+        ((od-ctor-class-form init))
+        ((od-array-maker-class cctx env init))
+        ((and (symbol-t? init) (not (od-sym-tag init)) (od-bare-local env init)) => od-local-tag)
+        (else (od-form-type cctx env init))))
+(define od-array-makers
+  '(("char-array" . "[C") ("chars" . "[C") ("byte-array" . "[B") ("bytes" . "[B")
+    ("short-array" . "[S") ("shorts" . "[S") ("int-array" . "[I") ("ints" . "[I")
+    ("long-array" . "[J") ("longs" . "[J") ("float-array" . "[F") ("floats" . "[F")
+    ("double-array" . "[D") ("doubles" . "[D") ("boolean-array" . "[Z") ("booleans" . "[Z")
+    ("object-array" . "[Ljava.lang.Object;")))
+(define (od-array-maker-class cctx env init)
+  (and (cseq? init) (not (empty-list-t? init)) (not (od-list-tag init))
+       (let* ((h (seq-first init)) (p (and (symbol-t? h) (assoc (symbol-t-name h) od-array-makers))))
+         (and p (not (od-bare-local env h)) (od-core-sym? (od-cctx-actx cctx) h (car p)) (cdr p)))))
+;; The members, static ones among them, that may answer an array.
+(define od-array-members
+  '("toCharArray" "toChars" "array" "clone" "copyOf" "copyOfRange" "getChars" "toArray"))
+;; The local the symbol SYM names in ENV, or #f.
+(define (od-bare-local env sym)
+  (and (jolt-nil? (hc-sym-ns sym)) (od-env-local env (symbol-t-name sym))))
+;; The tag the list FORM is written with, or #f.
+(define (od-list-tag form) (od-meta-tag (hc-coll-meta form)))
+;; What a call of the var CELL may be tagged with: its own :tag and its arglists'.
+(define (od-cell-tags cell)
+  (let* ((m (var-cell-meta cell))
+         (arglists (if (pmap? m) (jolt-get m od-kw-arglists jolt-nil) jolt-nil)))
+    (filter values (cons (od-meta-tag m)
+                         (map (lambda (a) (od-meta-tag (jolt-meta a))) (seq->list (jolt-seq arglists)))))))
+(define (od-tag-type t)
+  (cond ((or (not t) (symbol? t)) t) ((od-strict-tag? t) 'array) (else 'class)))
+;; 'array, 'class or #f for FORM, asked of it as it is written, so it errs towards a
+;; type: a special form or a macro has any that something in it has.
+(define (od-form-type cctx env form)
+  (define actx (od-cctx-actx cctx))
+  (define (wider a b) (if (or (eq? a 'array) (eq? b 'array)) 'array (or a b)))
+  (define (any-of f xs) (fold-left (lambda (t x) (wider t (f x))) #f xs))
+  (define (cell-type c) (any-of od-tag-type (od-cell-tags c)))
+  (define (dotted? nm) (and (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\.)))
+  (define (member-type nm)
+    (if (member (if (dotted? nm) (substring nm 1 (string-length nm)) nm) od-array-members) 'array 'class))
+  (define (symbol-type sym)
+    (let ((nm (symbol-t-name sym)))
+      (cond ((od-sym-tag sym) => od-tag-type)
+            ((od-bare-local env sym) => (lambda (l) (od-tag-type (od-local-tag l))))
+            ((hc-resolve-cell actx sym) => cell-type)
+            ;; a static field, or a member that a macro calls, (-> s .toCharArray)
+            ((or (not (jolt-nil? (hc-sym-ns sym))) (dotted? nm) (member nm od-array-members))
+             (member-type nm))
+            (else #f))))
+  (define (var-call-type c nm args form)
+    (let ((core? (string=? (var-cell-ns c) "clojure.core")))
+      (cond ((and core? (or (string=? nm "aclone") (assoc nm od-array-makers))) 'array)
+            ((and core? (member nm '("proxy" "reify"))) 'class)
+            ((not (macro-var? c)) (cell-type c))
+            (core? (any-of type args))
+            ((od-recorded-expansion cctx form) => type)
+            (else 'array))))
+  (define (call-type h args form)
+    (let ((nm (symbol-t-name h)) (ns (hc-sym-ns h)))
+      (cond
+        ((or (od-bare-local env h) (member nm '("quote" "fn" "fn*"))) #f)
+        ((od-special-name h nm ns) (any-of type args))
+        ((hc-resolve-cell actx h) => (lambda (c) (var-call-type c nm args form)))
+        ((not (jolt-nil? ns)) (member-type nm))
+        ((string=? nm ".") (wider 'class (any-of type args)))
+        ;; a call on a target with no type is reflective, and an Object
+        ((dotted? nm) (and (pair? args) (or (string? (car args)) (type (car args))) (member-type nm)))
+        ((or (string=? nm "new") (od-ctor-head? nm)) 'class)
+        (else #f))))
+  (define (type form)
+    (cond
+      ((symbol-t? form) (symbol-type form))
+      ((pvec? form) (any-of type (seq->list form)))         ; a let's bindings
+      ((or (jolt-lazyseq? form) (and (cseq? form) (not (empty-list-t? form))))
+       (let ((h (jolt-first form)))
+         (cond ((od-list-tag form) => od-tag-type)
+               ((symbol-t? h) (call-type h (cdr (seq->list form)) form))
+               (else #f))))
+      (else #f)))
+  (type form))
 
 (define (od-wrap-bindings base inits body-fn)
   (let ((k (vector-length inits)))
@@ -2998,6 +3097,12 @@
   (let ((q (ce-quoted-datum v)))
     (if q q v)))
 
+;; Does the :tag V of a def name a class? A string is a constant and a call,
+;; ^{:tag 'String}, is evaluated. The compiler names the class of an array symbol,
+;; ^String/1.
+(define (od-tag-class? cctx v)
+  (when (and (symbol-t? v) (not (jolt-nil? (hc-sym-ns v)))) (od-punt! cctx 'array-tag))
+  (not (or (cseq? v) (string? v))))
 ;; Build runtime metadata evaluator thunk for a def/defn/defmacro metadata pmap.
 (define (od-compile-meta-map base-meta form cctx env next-slot max-box)
   (let* ((pos (hc-form-position form))
@@ -3021,7 +3126,7 @@
                     (cond
                       ((eq? k od-kw-arglists)
                        (jolt-assoc1 acc k (od-quoted cctx (od-unquote-arglists v))))
-                      ((eq? k od-kw-tag)
+                      ((and (eq? k od-kw-tag) (od-tag-class? cctx v))
                        (let ((c (od-tag->fqn cctx v)))
                          (jolt-assoc1 acc k (if (string? c) (jolt-class-for c) (od-quoted cctx v)))))
                       ((ce-static-datum? v)
@@ -3036,7 +3141,8 @@
               (let ((dyn-entries '()))
                 (pmap-fold m1
                   (lambda (k v _)
-                    (unless (or (eq? k od-kw-arglists) (eq? k od-kw-tag) (ce-static-datum? v))
+                    (unless (or (eq? k od-kw-arglists) (and (eq? k od-kw-tag) (od-tag-class? cctx v))
+                                (ce-static-datum? v))
                       (set! dyn-entries
                             (cons (cons k (od-compile v cctx env next-slot max-box #f #f))
                                   dyn-entries)))
@@ -3256,8 +3362,15 @@
                   (else #f))))
     (or (and nm (or (ns-class-name (od-cctx-ns cctx) nm) (resolve-class-hint nm)))
         'unknown)))
+;; The class of the static field SYM names, System/out, as the compiler types it, or #f.
+(define (od-static-field-class cctx sym)
+  (and (not (jolt-nil? (hc-sym-ns sym)))
+       (let* ((c (od-tag->fqn cctx (hc-sym-ns sym)))
+              (r (and (string? c) (method-call-class c (symbol-t-name sym) #t 0))))
+         (and (string? r) r))))
 ;; The receiver's known class FQN string, 'unknown when the compiler might know
-;; its class from a complex expression, or #f when the receiver is untyped Object.
+;; its class from a complex expression, 'maybe for a local bound to one (od-init-class),
+;; or #f when the receiver is untyped Object.
 (define (od-receiver-class cctx env target)
   (cond
     ((string? target) "java.lang.String")
@@ -3266,13 +3379,16 @@
                   (let ((l (and (jolt-nil? (hc-sym-ns target)) (od-env-local env (symbol-t-name target)))))
                     (if l
                         (od-local-tag l)
-                        (let* ((c (hc-resolve-cell (od-cctx-actx cctx) target)) (m (and c (var-cell-meta c))))
-                          (and (pmap? m)
-                               (let ((vt (jolt-get m od-kw-tag jolt-nil)))
-                                 (and (not (jolt-nil? vt)) vt)))))))))
-       (and t (od-tag->fqn cctx t))))
+                        (let ((c (hc-resolve-cell (od-cctx-actx cctx) target)))
+                          (if c
+                              (od-meta-tag (var-cell-meta c))
+                              (od-static-field-class cctx target))))))))
+       (and t (if (symbol? t) 'maybe (od-tag->fqn cctx t)))))
     ((od-ctor-class-form target) => (lambda (c) (od-tag->fqn cctx c)))
     (else 'unknown)))
+;; Has CELL no :tag, on the var or an arglist? What it holds and what a call of it
+;; answers are Objects to the compiler then.
+(define (od-untagged-cell? cell) (null? (od-cell-tags cell)))
 ;; True when FORM is guaranteed to have JVM static type Object or String (never
 ;; nil, primitive, array, or a narrowed tag), so StringBuilder.append(Object/String)
 ;; and String.valueOf(Object/String) cannot be ambiguous or unbox/cast.
@@ -3283,13 +3399,12 @@
      (and (not (od-sym-tag a))
           (if (and (jolt-nil? (hc-sym-ns a)) (od-env-local env (symbol-t-name a)))
               (let ((l (od-env-local env (symbol-t-name a))))
-                (and l (not (od-local-tag l)) (not (od-local-kind-of l))))
+                (and l (memq (od-local-tag l) '(#f class)) (not (od-local-kind-of l))))
               (let ((c (hc-resolve-cell (od-cctx-actx cctx) a)))
                 (and c (var-cell-defined? c) (not (macro-var? c))
                      (not (hc-cell-inline-const? c))
-                     (let ((m (var-cell-meta c)))
-                       (or (not (pmap? m)) (jolt-nil? (jolt-get m od-kw-tag jolt-nil)))))))))
-    ((and (cseq? a) (not (empty-list-t? a)))
+                     (od-untagged-cell? c))))))
+    ((and (cseq? a) (not (empty-list-t? a)) (not (od-list-tag a)))
      (let ((h (seq-first a)))
        (and (symbol-t? h)
             (not (od-sym-tag h))
@@ -3306,8 +3421,7 @@
                  (and c (var-cell-defined? c) (not (macro-var? c))
                       (not (string=? (var-cell-ns c) "clojure.core"))
                       (not (hc-cell-num-ret c))
-                      (let ((m (var-cell-meta c)))
-                        (or (not (pmap? m)) (jolt-nil? (jolt-get m od-kw-tag jolt-nil)))))))))))
+                      (od-untagged-cell? c))))))))
     (else #f)))
 ;; The one-argument member the compiler emits for a receiver it knows to be a CLS
 ;; (jolt.backend-scheme.interop), as a procedure of receiver and argument, when
@@ -3318,8 +3432,15 @@
                 (member cls '("java.lang.StringBuilder" "java.lang.StringBuffer"))
                 (od-plain-ref-or-str? cctx env (car arg-forms))
                 (if (string=? cls "java.lang.StringBuilder")
-                    (lambda (t x) (sb-append! t (sb-piece x)) t)
-                    (lambda (t x) (sb-append*! t (sb-piece x)) t)))
+                    (lambda (t x) (sb-append! t (sb-object-piece x)) t)
+                    (lambda (t x) (sb-append*! t (sb-object-piece x)) t)))
+           ;; System/out and System/err
+           (and (equal? cls "java.io.PrintStream")
+                (member m '("print" "println"))
+                (od-plain-ref-or-str? cctx env (car arg-forms))
+                (let ((entry (string-append m "(Object)")))
+                  (lambda (t x)
+                    (record-method-dispatch t (host-overload-name t entry m 1) (jolt-vector x)))))
            (and (equal? cls "java.lang.String")
                 (string=? m "concat")
                 (let ((a (car arg-forms)))
@@ -3330,11 +3451,10 @@
                                   (not (and (jolt-nil? (hc-sym-ns h)) (od-env-local env (symbol-t-name h))))
                                   (od-core-sym? (od-cctx-actx cctx) h "str"))))))
                 string-append))))
-;; The member the compiler emits for a receiver of class CLS, a String, Keyword or
-;; string builder, or #f; KNOWN is od-known-member's. The receiver may still be nil, or
-;; anything a hint is wrong about, so it is tested as in compiled code (rt.ss
-;; jolt-hinted-call/i), where a call by name would read a map's key. LOCAL is what the
-;; program calls it.
+;; The member the compiler emits for a receiver of class CLS, or #f; KNOWN is
+;; od-known-member's. The receiver may still be nil, or anything a hint is wrong
+;; about, so it is tested as in compiled code (rt.ss jolt-hinted-call/i), where a
+;; call by name would read a map's key. LOCAL is what the program calls it.
 (define (od-hinted-member cls m n local known)
   (define (checked ok? cls direct)
     (let ((class (string->symbol cls)) (method (string->symbol m)))
@@ -3360,7 +3480,7 @@
                   (and (fxzero? n)
                        (string=? cls "java.lang.StringBuilder")
                        (cond ((string=? m "toString") sb-str) ((string=? m "length") sb-length) (else #f))))))
-    (else #f)))
+    (else (checked jolt-some?-fn cls known))))
 (define (od-compile-host-call m target-form arg-forms cctx env next-slot max-box)
   (let* ((rcls (od-receiver-class cctx env target-form))
          (argc (length arg-forms))
@@ -3372,9 +3492,9 @@
     (when (and rcls
                (not known)
                (or (string=? m "sym")
-                   (if (string? rcls)
-                       (and (fx>? argc 0) (method-sig-registered? rcls m #f argc))
-                       (od-instance-sig? m argc))))
+                   (cond ((string? rcls) (and (fx>? argc 0) (method-sig-registered? rcls m #f argc)))
+                         ((eq? rcls 'maybe) (method-picked-by-type? m argc))
+                         (else (od-instance-sig? m argc)))))
       (od-punt! cctx 'resolved-method))
     (od-compile-member m (od-hinted-member rcls m argc local known) target-form arg-forms cctx env next-slot max-box)))
 ;; KNOWN is the member itself (od-hinted-member), or #f to find it by name.
@@ -3458,14 +3578,16 @@
            (else (or target sns))))))))
 
 (define (od-compile-host-static-call cls mem arg-forms cctx env next-slot max-box)
-  (let ((c (and (string? cls) (let ((r (resolve-class-hint cls))) (if (string? r) r cls)))))
-    (when (and (od-static-sig? cls mem (length arg-forms))
-               (not (and (equal? c "java.lang.String")
-                         (string=? mem "valueOf")
-                         (fx=? (length arg-forms) 1)
-                         (od-plain-ref-or-str? cctx env (car arg-forms)))))
-      (od-punt! cctx 'resolved-static)))
-  (let* ((avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
+  (let* ((c (and (string? cls) (let ((r (resolve-class-hint cls))) (if (string? r) r cls))))
+         ;; the overload the compiler picks for such an argument
+         (mem (cond ((and (equal? c "java.lang.String")
+                          (string=? mem "valueOf")
+                          (fx=? (length arg-forms) 1)
+                          (od-plain-ref-or-str? cctx env (car arg-forms)))
+                     "valueOf(Object)")
+                    ((od-static-sig? cls mem (length arg-forms)) (od-punt! cctx 'resolved-static))
+                    (else mem)))
+         (avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
          (n (vector-length avec))
          (hsite (host-static-site-make)))
     (od-apply-proc

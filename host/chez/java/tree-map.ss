@@ -62,10 +62,10 @@
 ;; a.compareTo(b): a must be Comparable, b must be castable to a's class. A
 ;; Ratio compares against any Number (Ratio.compareTo goes through Numbers).
 (define (tm-natural-compare a b)
-  (cond ;; the common keys first: two Longs, two Strings, two Doubles are each
-        ;; Comparable to their own class, so none of the checks below can fire
+  (cond ;; the common keys first: two Longs, two Strings, two Keywords, two Doubles are
+        ;; each Comparable to their own class, so none of the checks below can fire
         ((and (fixnum? a) (fixnum? b)) (cond ((fx<? a b) -1) ((fx=? a b) 0) (else 1)))
-        ((and (string? a) (string? b)) (jolt-compare a b))
+        ((or (and (string? a) (string? b)) (and (keyword? a) (keyword? b))) (jolt-compare a b))
         ;; Double.compareTo is Double.compare, not clojure.core/compare: NaN after
         ;; everything and equal to itself, -0.0 before 0.0. compare answers 0 for
         ;; a NaN on either side, which is no order to sort or key a tree by.

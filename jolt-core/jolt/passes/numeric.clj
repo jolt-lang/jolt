@@ -124,7 +124,8 @@
 (def ^:private array-ctor-kinds
   {"double-array" [:doubles #{1 2}] "float-array" [:floats #{1 2}]
    "long-array" [:longs #{1 2}] "int-array" [:ints #{1 2}]
-   "byte-array" [:bytes #{1 2}] "object-array" [:objects #{1}]})
+   "byte-array" [:bytes #{1 2}] "short-array" [:shorts #{1 2}] "char-array" [:chars #{1 2}]
+   "boolean-array" [:booleans #{1 2}] "object-array" [:objects #{1}]})
 
 ;; --- operand classification -------------------------------------------------
 (defn- int-lit? [n]

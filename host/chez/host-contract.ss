@@ -202,8 +202,33 @@
           (if (null? ks) (apply jolt-vector (reverse acc))
               (loop (cdr ks) (cons (jolt-vector (car ks) (jolt-get x (car ks))) acc)))))))
 (define (hc-regex-source x) (regex-t-source x))
-(define (hc-inst-source x) (jolt-get x hc-kw-form))
-(define (hc-uuid-source x) (jolt-get x hc-kw-form))
+;; READ, which reads the text of X, an #inst or #uuid literal in source. The JVM's reader
+;; refuses a text that is no instant or no UUID; here the compiler does, where it first
+;; asks for the literal, and it is a read error at the literal all the same. By its type
+;; it is raised while analyzing, so a report leaves out the analyzer's own frames.
+(define (hc-read-literal x read)
+  (guard (e (#t (let ((v (jolt-unwrap-throw e)))
+                  (if (jolt-ex-info-record? v)
+                      (hc-literal-error (rdr-literal-pos-ref x) (jolt-ex-info-record-class-name v)
+                                        (jolt-ex-info-record-message v))
+                      (jolt-throw v)))))
+    (read)))
+(define (hc-literal-error pos class msg)
+  (let ((kind (keyword "read" "invalid-tagged-literal")))
+    (if pos
+        (jolt-throw (make-jolt-ex-info-record class msg jolt-nil
+                      (jolt-assoc (rdr-diagnostic-data kind (car pos) (cdr pos))
+                                  (keyword "jolt.error" "type") (keyword #f "analysis-error"))
+                      0))
+        (rdr-error-here* class kind msg))))
+(define (hc-inst-source x)
+  (let ((s (jolt-get x hc-kw-form)))
+    (when (string? s) (hc-read-literal x (lambda () (rdr-validate-inst! s))))
+    s))
+(define (hc-uuid-source x)
+  (let ((s (jolt-get x hc-kw-form)))
+    (when (string? s) (hc-read-literal x (lambda () (jolt-uuid-from-string s))))
+    s))
 
 ;; A live bigdec / inst / uuid VALUE embedded in a form (read via read-string, or
 ;; produced by evaluating a literal and spliced into a form handed to eval) — as
@@ -609,7 +634,7 @@
               (or (eq? tag hc-kw-uuid)
                   (and (eq? tag hc-kw-bigdec) jolt-host-bigdec?)
                   (and (eq? tag hc-kw-inst) jolt-host-inst?))
-              (jolt-read-tagged tag f)))))
+              (hc-read-literal x (lambda () (jolt-read-tagged tag f)))))))
 (define (hc-macro-visit x) (or (hc-set-form->set x) (hc-literal-form->value x)))
 ;; Rewrite X, remembering the collections found unchanged in CTX's table, which
 ;; lives as long as the top-level form's analysis.
@@ -1047,12 +1072,20 @@
 ;; (no loader cache) the warning is only printed.
 (define hc-replacement-recorder #f)
 (define (set-hc-replacement-recorder! f) (set! hc-replacement-recorder f))
-(define (hc-intern! ctx ns-name nm)
-  (let ((msg (ns-check-replacement! ns-name nm)))
-    (when (and msg hc-replacement-recorder) (hc-replacement-recorder msg)))
-  (hc-mint-walked! ns-name nm)
-  (declare-var! ns-name nm)
-  jolt-nil)
+;; The arglists on the name of a def are the var's from its analysis on, so that a call
+;; of itself in the def's fn has the type they declare.
+(define hc-intern!
+  (case-lambda
+    ((ctx ns-name nm) (hc-intern! ctx ns-name nm jolt-nil))
+    ((ctx ns-name nm arglists)
+     (let ((msg (ns-check-replacement! ns-name nm)))
+       (when (and msg hc-replacement-recorder) (hc-replacement-recorder msg)))
+     (hc-mint-walked! ns-name nm)
+     (let ((cell (declare-var! ns-name nm)))
+       (unless (jolt-nil? arglists)
+         (let ((m (var-cell-meta cell)))
+           (var-cell-meta-set! cell (jolt-assoc1 (if (pmap? m) m empty-pmap) hc-kw-arglists arglists)))))
+     jolt-nil)))
 
 ;; --- syntax-quote lowering ---------------------------------------------------
 ;; Lowers a `form

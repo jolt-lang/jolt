@@ -668,6 +668,8 @@
     ((and (boolean? a) (boolean? b)) (if (eq? a #f) -1 1))
     ;; Character.compareTo is the difference of the two chars
     ((and (char? a) (char? b)) (sa-ufx- (char->integer a) (char->integer b)))
+    ;; Numbers.compare, for a number of any kind (seq.ss register-num-kind!)
+    ((and (jolt-number? a) (jolt-number? b)) (jolt-num-cmp a b))
     (else (let loop ((as jolt-compare-arms))
             (cond ((null? as) (jolt-compare-miss a b))
                   (((caar as) a b) ((cdar as) a b))
@@ -859,7 +861,7 @@
                     ((and (number? x) (exact? x)) (truncate x))
                     ;; a number outside the tower has the hook; anything else is cast
                     ;; to Character
-                    ((jolt-num-slow? x) (jolt-long-cast-slow x))
+                    ((jolt-num-kind x) (jolt-long-cast-slow x))
                     (else (jolt-int-cast-throw x)))))
        ;; RT.intCast(Object) narrows through longCast first, so a value past
        ;; the long range (a BigInt, a ratio truncating past it) is longCast's
@@ -1037,10 +1039,10 @@
 ;; U+0085 (NEL) has White_Space but is a control character to Java, so it's out.
 ;; Character/isWhitespace uses this too.
 (define (java-whitespace? c)
-  (let ((cp (char->integer c)))
-    (cond ((or (fx=? cp #xA0) (fx=? cp #x2007) (fx=? cp #x202F) (fx=? cp #x85)) #f)
-          ((and (fx>=? cp #x1C) (fx<=? cp #x1F)) #t)
-          (else (char-whitespace? c)))))
+  (cond ((char<=? c #\space)
+         (or (char=? c #\space) (char<=? #\tab c #\return) (char>=? c #\x1C)))
+        ((char<? c #\x85) #f)
+        (else (and (not (memv c '(#\x85 #\xA0 #\x2007 #\x202F))) (char-whitespace? c)))))
 ;; String.strip / stripLeading / stripTrailing: Java whitespace off either end.
 (define (str-strip s left? right?)
   (let ((len (string-length s)))

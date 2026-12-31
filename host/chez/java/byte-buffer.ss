@@ -636,11 +636,20 @@
 ;; --- bulk transfers ---------------------------------------------------------
 ;; Between a buffer and a host array of its kind. A ByteBuffer moves octets in
 ;; one block; anything else moves element by element.
-(define (nb-check-array b arr)
-  (unless (nb-host-array? arr (nb-kind b))
-    (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                                     (string-append (nb-abstract-class (nb-kind b)) ": expected a "
-                                                    (symbol->string (nb-kind b)) "[]")))))
+;; Only that kind has an overload of WHO, a call with ARGC arguments. Where the array's
+;; is the one overload with as many, the argument is cast.
+(define (nb-array-class kind)
+  (cdr (assq kind '((byte . "[B") (char . "[C") (short . "[S") (int . "[I") (long . "[J")
+                    (float . "[F") (double . "[D")))))
+(define (nb-check-array b arr who argc)
+  (let ((kind (nb-kind b)) (get? (string=? who "get")))
+    (unless (nb-host-array? arr kind)
+      (cond
+        ((jolt-nil? arr) (throw-null-array (if get? "dst" "src")))
+        ((if get? (fx>? argc 1) (and (fx=? argc 3) (not (eq? kind 'char))))
+         (jolt-reflect-cast-fail arr (nb-array-class kind)))
+        (else (nb-iae (string-append "No matching method " who " found taking " (nb-n argc)
+                                     " args for class " (nb-class-name b))))))))
 (define (nb-array-len arr) (nb-host-array-len arr))
 ;; elements [idx, idx+n) of B -> ARR at off
 (define (nb-get-into! b idx arr off n)
@@ -667,9 +676,7 @@
 (define (nb-put-buffer! b src)
   (when (eq? src b) (nb-iae "The source buffer is this buffer"))
   (nb-check-writable b)
-  (unless (nb-same-kind? b src)
-    (jolt-throw (jolt-host-throwable "java.lang.ClassCastException"
-                                     (string-append (nb-abstract-class (nb-kind b)) "/put: argument kind"))))
+  (unless (nb-same-kind? b src) (nb-check-array b src "put" 1))
   (let ((n (nb-remaining src)))
     (when (fx>? n (nb-remaining b)) (nb-overflow))
     (nb-copy-between! src (bb-pos src) b (bb-pos b) n)
@@ -687,7 +694,7 @@
      (let ((i (nb-int (car args))))
        (if (null? (cdr args))
            (nb-ref b (nb-check-index b i 1))
-           (let* ((arr (cadr args)) (_ (nb-check-array b arr))
+           (let* ((arr (cadr args)) (_ (nb-check-array b arr "get" (length args)))
                   (off (if (pair? (cddr args)) (nb-int (caddr args)) 0))
                   (len (if (pair? (cddr args)) (nb-int (cadddr args)) (nb-array-len arr))))
              (nb-check-range i len (bb-limit b))
@@ -695,7 +702,7 @@
              (nb-get-into! b i arr off len)
              b))))
     (else
-     (let* ((arr (car args)) (_ (nb-check-array b arr))
+     (let* ((arr (car args)) (_ (nb-check-array b arr "get" (length args)))
             (off (if (pair? (cdr args)) (nb-int (cadr args)) 0))
             (len (if (pair? (cdr args)) (nb-int (caddr args)) (nb-array-len arr))))
        (nb-check-range off len (nb-array-len arr))
@@ -721,6 +728,7 @@
     (bb-pos! b (fx+ (bb-pos b) n))
     b))
 (define (nb-put b x . rest)
+  (define (check-array arr) (nb-check-array b arr "put" (fx+ 1 (length rest))))
   (cond
     ((and (null? rest) (nb-elem-arg? b x))
      (nb-check-writable b)
@@ -733,7 +741,7 @@
          ((null? (cdr rest))
           (if (nb-elem-arg? b y)
               (begin (nb-set! b (nb-check-index b i 1) y) b)
-              (begin (nb-check-array b y)
+              (begin (check-array y)
                      (let ((len (nb-array-len y)))
                        (nb-check-range i len (bb-limit b))
                        (nb-put-from! b i y 0 len)
@@ -742,11 +750,11 @@
           (let ((off (nb-int (cadr rest))) (len (nb-int (caddr rest))))
             (nb-check-range i len (bb-limit b))
             (nb-check-range off len (bb-limit y))
-            (unless (nb-same-kind? b y) (nb-check-array b y))
+            (unless (nb-same-kind? b y) (check-array y))
             (nb-copy-between! y off b i len)
             b))
          (else                             ; (index T[] src off len)
-          (nb-check-array b y)
+          (check-array y)
           (let ((off (nb-int (cadr rest))) (len (nb-int (caddr rest))))
             (nb-check-range i len (bb-limit b))
             (nb-check-range off len (nb-array-len y))
@@ -760,8 +768,8 @@
            (nb-put-string! b x start end))
          (nb-put-string! b x 0 (string-length x))))
     (else
+     (check-array x)
      (nb-check-writable b)
-     (nb-check-array b x)
      (let ((off (if (pair? rest) (nb-int (car rest)) 0))
            (len (if (pair? rest) (nb-int (cadr rest)) (nb-array-len x))))
        (nb-check-range off len (nb-array-len x))

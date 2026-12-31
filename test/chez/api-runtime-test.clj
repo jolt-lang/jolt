@@ -36,6 +36,20 @@
     (is (not (gen-runtime-api/public-var? {:jolt.api/var-policy :opt-in}
                                           (with-meta 'scheme-eval-string {}))))))
 
+;; enrich_api_manifest.clj compares the docs of the other namespaces with Clojure's
+;; own; core.async is not on its class path. These are the vars that core.async has
+;; no docs for either.
+(deftest core-async-documents-its-vars
+  (require 'clojure.core.async)
+  (is (= '[Mix Mult Mux Pub admix* do-alt fn-handler muxch* solo-mode* sub* tap* toggle*
+           unmix* unmix-all* unsub* unsub-all* untap* untap-all*]
+         (sort (for [[var-name v] (ns-publics 'clojure.core.async)
+                     :when (and (gen-runtime-api/public-var? {} v) (not (:doc (meta v))))]
+                 var-name))))
+  (is (= '([port]) (:arglists (meta #'clojure.core.async/<!))))
+  (is (= '([] [buf-or-n] [buf-or-n xform] [buf-or-n xform ex-handler])
+         (:arglists (meta #'clojure.core.async/chan)))))
+
 (deftest source-paths-are-spelled-as-in-the-repository
   (is (= "jolt-core/clojure/core/00-kernel.clj"
          (gen-runtime-api/repo-path "jolt-core\\clojure\\core\\00-kernel.clj")))

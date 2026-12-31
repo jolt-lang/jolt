@@ -925,7 +925,10 @@
          (split (ce-macro-trail-attr a2))
          (after-meta (car split))
          (trail (cdr split))
-         (fn-sym (jolt-symbol "clojure.core" "fn")))
+         ;; the head carries the macro's name, which the analyzer gives the fn's
+         ;; class (analyzer.clj baked-def-name), as a runtime defmacro's fn has it
+         (fn-sym (jolt-with-meta (jolt-symbol "clojure.core" "fn")
+                                 (jolt-hash-map (keyword "jolt" "def-name") (symbol-t-name name-sym)))))
     (values (symbol-t-name name-sym)
             (apply jolt-list (cons fn-sym (ce-macro-arities after-meta)))
             (ce-with-form-position (ce-defmacro-meta name-sym after-meta attr doc trail) f))))

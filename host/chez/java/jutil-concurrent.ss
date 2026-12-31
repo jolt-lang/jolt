@@ -891,14 +891,25 @@
 (register-class-statics! "java.util.BitSet"
   (list (cons "valueOf"
               (lambda (a)
-                (case (jolt-array-kind a)
-                  ((long) (let* ((n (ja-len a)) (bv (make-bytevector (fx* 8 n))))
-                            (do ((i 0 (fx+ i 1))) ((fx=? i n) (bs-from-octets bv))
-                              (bytevector-s64-set! bv (fx* 8 i) (jnum->exact (ja-ref a i)) 'little))))
+                (define (of-longs n long-at)
+                  (let ((bv (make-bytevector (fx* 8 n))))
+                    (do ((i 0 (fx+ i 1))) ((fx=? i n) (bs-from-octets bv))
+                      (bytevector-s64-set! bv (fx* 8 i) (jnum->exact (long-at i)) 'little))))
+                (case (cond ((jolt-array? a) (jolt-array-kind a))
+                            ((bb? a) 'byte-buffer)
+                            ((nb? a) (and (eq? (nb-kind a) 'long) 'long-buffer))
+                            (else a))
+                  ((long) (of-longs (ja-len a) (lambda (i) (ja-ref a i))))
                   ((byte) (let* ((n (ja-len a)) (bv (make-bytevector n)))
                             (do ((i 0 (fx+ i 1))) ((fx=? i n) (bs-from-octets bv))
                               (bytevector-s8-set! bv i (jnum->exact (ja-ref a i))))))
-                  (else (throw-jvm 'IllegalArgumentException "BitSet.valueOf takes a long[] or a byte[]")))))))
+                  ;; a buffer gives its elements from position to limit and stays where it is
+                  ((byte-buffer) (bs-from-octets (bb-remaining-bytes a)))
+                  ((long-buffer) (let ((from (bb-pos a)))
+                                   (of-longs (nb-remaining a) (lambda (i) (nb-ref a (fx+ from i))))))
+                  (else
+                   (when (jolt-nil? a) (throw-null-array "longs"))
+                   (throw-jvm 'IllegalArgumentException "No matching method valueOf found taking 1 args")))))))
 
 ;; ======================================================================================
 ;; PriorityQueue
@@ -1634,6 +1645,7 @@
           (if (eq? kind 'root) (list (cons "clone" (lambda (self) (cs-clone self)))) '())))))
   cs-tag-table)
 ;; what the rest of the runtime sees: = / hash / str / seq / count / get / contains?
+;; (v-size reads the state vector alone, so it needs no tree-map.ss tag)
 (define (cs-base-call f) (lambda (x . args) (apply f (cs-base x) args)))
 (for-each
   (lambda (r)
@@ -1643,15 +1655,15 @@
          (jx-register! tag 'iter (lambda (it) (map cs-out (map (tmi-ref it 3) (tmi-ref it 1)))) #f #f #f))
         ((member base tm-map-tags)
          ;; seq / first / reduce hand out the JDK's SimpleImmutableEntry snapshots
-         (jx-register! tag 'map (lambda (m) (map tm-snapshot-entry (v-entries (cs-base m)))) (cs-base-call v-size) (cs-base-call v-contains?)
+         (jx-register! tag 'map (lambda (m) (map tm-snapshot-entry (v-entries (cs-base m)))) v-size (cs-base-call v-contains?)
                        (lambda (m k d) (let ((x (v-ref (cs-base m) k))) (if (eq? x tm-absent) d x)))))
         ((member base tm-set-tags)
-         (jx-register! tag 'set (cs-base-call v-keys) (cs-base-call v-size) (cs-base-call v-contains?) #f))
+         (jx-register! tag 'set (cs-base-call v-keys) v-size (cs-base-call v-contains?) #f))
         ((member base tm-entryset-tags)
          (jx-register! tag 'entries (lambda (v) (map tm-snapshot-entry (v-entries (cs-base v))))
-                       (cs-base-call v-size) (cs-base-call tm-entry-in?) #f))
+                       v-size (cs-base-call tm-entry-in?) #f))
         (else
-         (jx-register! tag 'coll (lambda (v) (map e-val (v-entries (cs-base v)))) (cs-base-call v-size) #f #f)))))
+         (jx-register! tag 'coll (lambda (v) (map e-val (v-entries (cs-base v)))) v-size #f #f)))))
   cs-tag-table)
 (jch-register-supers! "java.util.concurrent.ConcurrentMap" '("java.util.Map"))
 (jch-register-supers! "java.util.concurrent.ConcurrentNavigableMap" '("java.util.concurrent.ConcurrentMap" "java.util.NavigableMap"))

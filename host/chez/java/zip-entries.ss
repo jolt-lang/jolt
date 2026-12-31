@@ -170,6 +170,16 @@
 (define (zentry-member name f) (cons name (zip-method name '(0) f)))
 ;; A setter takes one argument (zip-base.ss for how it is cast).
 (define (zentry-setter name f) (cons name (zip-method name '(1) (lambda (self x) (f (zentry-of self) x) jolt-nil))))
+;; The three setters of a FileTime answer the entry, so that they chain, and refuse
+;; nil by their parameter's name, PARAM.
+(define (zentry-time-setter name param store!)
+  (cons name
+        (zip-method name '(1)
+                    (lambda (self t)
+                      (cond ((jolt-nil? t) (zip-throw "java.lang.NullPointerException" param))
+                            ((file-time? t) (store! (zentry-of self) t))
+                            (else (zip-class-cast t "java.nio.file.attribute.FileTime")))
+                      self))))
 ;; A long argument: the reflector's Number.longValue (zip-base.ss).
 (define (zentry-long-arg x) (zip-long-arg x))
 ;; getTime(): the mtime when one was set, else the DOS time, else -1 (lines
@@ -253,18 +263,12 @@
    (zentry-setter "setTimeLocal" zentry-set-local-time!)
    (zentry-member "getLastAccessTime"
                   (lambda (self) (or (zentry-side-ref zentry-access-times (zentry-of self)) jolt-nil)))
-   (zentry-setter "setLastAccessTime"
-                  (lambda (e value)
-                    (if (file-time? value)
-                        (zentry-side-set! zentry-access-times e value)
-                        (zip-class-cast value "java.nio.file.attribute.FileTime"))))
+   (zentry-time-setter "setLastAccessTime" "lastAccessTime"
+                       (lambda (e t) (zentry-side-set! zentry-access-times e t)))
    (zentry-member "getCreationTime"
                   (lambda (self) (or (zentry-side-ref zentry-creation-times (zentry-of self)) jolt-nil)))
-   (zentry-setter "setCreationTime"
-                  (lambda (e value)
-                    (if (file-time? value)
-                        (zentry-side-set! zentry-creation-times e value)
-                        (zip-class-cast value "java.nio.file.attribute.FileTime"))))
+   (zentry-time-setter "setCreationTime" "creationTime"
+                       (lambda (e t) (zentry-side-set! zentry-creation-times e t)))
    ;; getLastModifiedTime / setLastModifiedTime (lines 211-240): a FileTime, or
    ;; null when no time is set
    (zentry-member "getLastModifiedTime"
@@ -273,19 +277,10 @@
                       (cond ((zentry-mtime e) => (lambda (t) t))
                             ((= (zentry-xdostime e) -1) jolt-nil)
                             (else (make-file-time (zentry-time e)))))))
-   ;; setLastModifiedTime answers the entry (public ZipEntry setLastModifiedTime),
-   ;; so (-> e (.setLastModifiedTime t) ...) chains as on the JVM; the other
-   ;; setters are void
-   (cons "setLastModifiedTime"
-         (zip-method "setLastModifiedTime" '(1)
-                     (lambda (self t)
-                       (let ((e (zentry-of self)))
-                         (cond ((jolt-nil? t) (zip-throw "java.lang.NullPointerException" "lastModifiedTime"))
-                               ((file-time? t)
-                                (zentry-xdostime-set! e (zip-java->xdostime (file-time-ms t)))
-                                (zentry-mtime-set! e t))
-                               (else (zip-class-cast t "java.nio.file.attribute.FileTime"))))
-                       self)))
+   (zentry-time-setter "setLastModifiedTime" "lastModifiedTime"
+                       (lambda (e t)
+                         (zentry-xdostime-set! e (zip-java->xdostime (file-time-ms t)))
+                         (zentry-mtime-set! e t)))
    ;; the size, compressed size and CRC-32 setters check as lines 262-330 do
    (zentry-setter "setSize"
                   (lambda (e x)

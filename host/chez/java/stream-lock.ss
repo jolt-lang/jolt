@@ -136,11 +136,18 @@
 ;; question.
 (define (guard-stream-methods! tag free soon buffered)
   (guard-host-methods! tag
-    (lambda (name f mask)
+    (lambda (row f mask)
+      (define name (overload-method-name row))
       (cond ((or (member name free) (member name stream-free-methods)) f)
             ((assoc name soon)
              => (lambda (e) (stream-soon-method f (if (eq? (cdr e) #t) f (cdr e)))))
             (else (stream-method f mask (cond ((assoc name buffered) => cdr) (else #f))))))))
+;; print for the row of one overload, print(Object): it takes the lock as its method does.
+(define (overload-method-name row)
+  (let loop ((i 0))
+    (cond ((fx=? i (string-length row)) row)
+          ((char=? (string-ref row i) #\() (substring row 0 i))
+          (else (loop (fx+ i 1))))))
 (define stream-free-methods
   '("markSupported" "toString" "hashCode" "equals" "getClass" "getEncoding" "getChannel" "getFD"))
 

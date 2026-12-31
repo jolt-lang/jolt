@@ -413,8 +413,11 @@
 
 ;; BigInteger.hashCode — java.math.BigInteger.hashCode() for exact integers
 ;; that don't fit in 64-bit. Iterates 32-bit magnitude limbs (big-endian),
-;; accumulating h = 31*h + limb with int32 wrapping, then multiplies by signum.
+;; accumulating h = 31*h + limb with int32 wrapping, then multiplies by signum: an int
+;; is its own.
 (define (big-integer-hashcode x)
+  (if (and (fixnum? x) (<= -2147483647 x 2147483647)) x (big-integer-hashcode/limbs x)))
+(define (big-integer-hashcode/limbs x)
   (let* ((signum (cond ((< x 0) -1) ((= x 0) 0) (else 1)))
          (mag (abs x)))
     (if (= mag 0)

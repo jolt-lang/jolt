@@ -15,6 +15,8 @@
 ;;   - every List shim has a row for each of List's two removes
 ;;   - a stream's methods run under its lock (stream-lock.ss), one a library adds
 ;;     included, and it keeps half of a surrogate pair itself
+;;   - a java.util collection's kind is the one its class says, and = and equals find
+;;     the arm that looks a Map's keys and a Set's members up
 ;;
 ;; It also checks the arms the class and print walks narrow by type (class-arms-for
 ;; and print-arms-for, host-static.ss): each answers from the type alone or is
@@ -291,6 +293,25 @@
   (record-method-dispatch w "write" (jolt-list #xD83D))
   (ok "stream: half a surrogate pair waits in its own writer"
       (and (sink-holds-half? w) (fx=? sink-pending-live 0))))
+
+;; What a java.util collection is, equality asks the kind its tag is registered under
+;; (jutil-colls.ss), so each kind has to say what the class graph says. And it reads a
+;; Map through a get arm and a Set through a contains arm, so each has to have one.
+(define (kinds-of-class c)
+  (cond ((jch-isa? c "java.util.Map") '(map))
+        ((jch-isa? c "java.util.Set") '(set entries))
+        ((jch-isa? c "java.util.List") '(ralist list))
+        (else '(#f coll entry))))
+(define (claimed? arms x) (exists (lambda (arm) (guard (e (#t #f)) ((car arm) x))) arms))
+(let-values (((tags classes) (hashtable-entries jhost-tag->fqn)))
+  (vector-for-each
+    (lambda (tag c)
+      (let* ((x (make-jhost tag (make-vector 12 0))) (kind (jutil-any-kind x)))
+        (ok (format "runtime: ~a, a ~a, is registered as ~a" tag c kind) (memq kind (kinds-of-class c)))
+        (when (eq? kind 'map) (ok (format "runtime: ~a has a get arm" tag) (claimed? jolt-get-arms x)))
+        (when (memq kind '(set entries))
+          (ok (format "runtime: ~a has a contains arm" tag) (claimed? jolt-contains-arms x)))))
+    tags classes))
 
 (printf "host-registry: ~a checks, ~a failures\n" total fails)
 (when (> fails 0) (exit 1))
