@@ -2034,12 +2034,24 @@
     ((eq? aot-readers-digest-memo 'unset)
      (set! aot-readers-digest-memo 'computing)
      (let ((d (fold-left (lambda (h ns) (aot-hash-mix h (aot-ns-digest ns #t)))
-                         17
+                         (fold-left (lambda (h entry) (aot-hash-mix h (aot-content-hash entry)))
+                                    17 (sort string<? (aot-reader-entries)))
                          (sort string<? (aot-reader-namespaces)))))
        (set! aot-readers-digest-memo d)
        d))
     ((eq? aot-readers-digest-memo 'computing) 17)
     (else aot-readers-digest-memo)))
+;; "tag ns/name" for each reader the table has a var for
+(define (aot-reader-entries)
+  (let ((t (data-readers-table)))
+    (if (pmap? t)
+        (pmap-fold t
+          (lambda (tag reader acc)
+            (if (var-cell? reader)
+                (cons (string-append (jolt-pr-str tag) " " (var-cell-ns reader) "/" (var-cell-name reader)) acc)
+                acc))
+          '())
+        '())))
 (define (aot-ns-digest name full?)
   ;; a namespace's whole contribution: its own hash, the files its compile read,
   ;; its deps', and the project's data readers. All four so a change anywhere
