@@ -2919,14 +2919,21 @@
       (and (fx>? (string-length nm) 1) (char=? (string-ref nm 0) #\.)))
     (define (undotted nm)
       (if (dotted? nm) (substring nm 1 (string-length nm)) nm))
-    ;; (Class/forName "java.net.Socket"). A class name in any other string may be
-    ;; just text, so only this call counts.
-    (define (for-name? items)
-      (and (pair? items) (pair? (cdr items)) (string? (cadr items))
-           (symbol-t? (car items))
-           (equal? (symbol-t-name (car items)) "forName")
-           (member (symbol-t-ns (car items)) '("Class" "java.lang.Class"))
-           #t))
+    ;; The class ITEMS, a call's, load by name: (Class/forName "java.net.Socket"), or
+    ;; the same with a dot, (. Class forName "..") and (. Class (forName "..")). A class
+    ;; name in any other string may be just text, so only this call counts.
+    (define class-names '("Class" "java.lang.Class"))
+    (define (named? x names) (and (symbol-t? x) (member (symbol-t-name x) names) #t))
+    (define (leading-string xs) (and (pair? xs) (string? (car xs)) (car xs)))
+    (define (for-name items)
+      (cond ((not (pair? items)) #f)
+            ((named? (car items) '("forName"))
+             (and (member (symbol-t-ns (car items)) class-names) (leading-string (cdr items))))
+            ((and (named? (car items) '(".")) (pair? (cdr items)) (named? (cadr items) class-names)
+                  (pair? (cddr items)))
+             (let ((call (if (cseq? (caddr items)) (seq->list (caddr items)) (cddr items))))
+               (and (named? (car call) '("forName")) (leading-string (cdr call)))))
+            (else #f)))
     (bld-walk-code forms
       (lambda (x)
         (let ((ns (symbol-t-ns x)) (nm (symbol-t-name x)))
@@ -2940,7 +2947,7 @@
             ((dotted? nm) (add! ns) (add-members! #f (undotted nm)))
             ;; a static a library claims on a runtime class
             (else (add! ns) (add-members! ns nm)))))
-      (lambda (items) (when (for-name? items) (add! (cadr items)))))
+      (lambda (items) (cond ((for-name items) => add!))))
     (filter (lambda (c) (find-ns-file c)) cands)))
 
 ;; jolt.io-poller, which nothing requires but jolt.socket. A fiber reading a child
@@ -3392,13 +3399,23 @@
 (define (bld-note-jit)
   (display "jolt build: note: --jit keeps jolt's compiler in the binary, so --closed-world (--tree-shake) and whole-program inference do not apply\n"
            (current-error-port)))
+;; Emit code as a run does (compile-eval.ss), with frames and source registrations, which
+;; emit-image.ss turns off as this subsystem loads, or as the mint does, without.
+(define (bld-emit-as-run! on?)
+  ((var-deref "jolt.backend-scheme" "set-source-reg!") on?)
+  ((var-deref "jolt.backend-scheme" "set-trace-frames!") (and on? jolt-trace-on?)))
 ;; Load one of the program's namespaces into the building process: from source, never a
 ;; compiled artifact, the AOT cache aside, which loads the same program and replays its
 ;; def-ordinal stamps (loader.ss). In an entry frame, as the binary runs it, and one that
-;; closes here: a *print-length* the program set!s is not the emitter's.
+;; closes here: a *print-length* the program set!s is not the emitter's. Compiled as a run
+;; compiles it, since `jolt run` loads what this leaves in the cache.
 (define (bld-load-app-namespace name)
-  (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
-    (jolt-with-entry-vars (lambda () (load-namespace name)))))
+  (dynamic-wind
+    (lambda () (bld-emit-as-run! #t))
+    (lambda ()
+      (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
+        (jolt-with-entry-vars (lambda () (load-namespace name)))))
+    (lambda () (bld-emit-as-run! #f))))
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (ei-profile-init!)
   (bld-check-includes! includes)
@@ -3702,11 +3719,10 @@
                 (set-guarded-inline-flag! bld-guarded-inline-was)
                 (set-direct-link-flag! #f)
                 ((var-deref "jolt.backend-scheme" "set-direct-link!") #f)
-                ((var-deref "jolt.backend-scheme" "set-source-reg!") #f)
                 ;; restore the DEV-mode emission state, not #f — an in-process
                 ;; build (nREPL, cmd-build without exec) must not turn off tracing
                 ;; for code the session compiles afterwards.
-                ((var-deref "jolt.backend-scheme" "set-trace-frames!") jolt-trace-on?)
+                (bld-emit-as-run! #t)
                 ;; drop the accumulated direct-link fqn set too — a later
                 ;; in-process build would otherwise bind calls against defs
                 ;; recorded for THIS one. (bld-wp-infer!'s record/protocol

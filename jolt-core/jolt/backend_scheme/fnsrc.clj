@@ -263,6 +263,13 @@
               :else nil))]
     (walk form)))
 
+;; A row's class: the name of the class the literal compiles into, or [class method]
+;; for a type's method, which is no class of its own.
+(defn- fnsrc-class [cls]
+  (if (vector? cls)
+    (str "'(" (chez-str-lit (nth cls 0)) " . " (chez-str-lit (nth cls 1)) ")")
+    (chez-str-lit cls)))
+
 (defn- fnsrc-reg-call [nm f ns frees lives cls]
   (str "(image-register-fn-form! " (chez-str-lit nm) " " f " " (chez-str-lit ns) " "
        (emit-quoted frees)
@@ -270,7 +277,7 @@
        ;; from the source names -- so every un-spliced registration stays
        ;; byte-identical; the 7th is the JVM class the literal compiles into (the
        ;; analyzer's :class), which (class f) reports
-       (cond cls (str " " (if lives (emit-quoted lives) "#f") " #f " (chez-str-lit cls))
+       (cond cls (str " " (if lives (emit-quoted lives) "#f") " #f " (fnsrc-class cls))
              lives (str " " (emit-quoted lives))
              :else "")
        ")"))
@@ -291,18 +298,18 @@
                    (str "(image-register-fn-pos! " (chez-str-lit nm) " "
                         (if (nth pos 0) (chez-str-lit (nth pos 0)) "#f")
                         " (image-fn-form-src " (chez-str-lit (nth pos 1)) "))"))
-        src (fnsrc-row-src form)
-        q (if src
-            [nil (binding [*quote-pool* nil] (fnsrc-reg-call nm src ns frees lives cls))]
-            (try
-              (binding [*quote-shared* (:shared acc)]
-                (let [f (emit-quoted form)] [f (fnsrc-reg-call nm f ns frees lives cls)]))
-              (catch Exception _ nil)))]
+        src (when form (fnsrc-row-src form))
+        q (cond
+            src [nil (binding [*quote-pool* nil] (fnsrc-reg-call nm src ns frees lives cls))]
+            form (try
+                   (binding [*quote-shared* (:shared acc)]
+                     (let [f (emit-quoted form)] [f (fnsrc-reg-call nm f ns frees lives cls)]))
+                   (catch Exception _ nil)))]
     (cond
       ;; no form to register, but the class still names the fn
       (and (nil? q) cls)
       (update acc :calls conj (str "(image-register-fn-class! " (chez-str-lit nm) " "
-                                   (chez-str-lit cls) ")"))
+                                   (fnsrc-class cls) ")"))
       (nil? q) acc
       (nil? (nth q 0)) (update acc :calls into (remove nil? [(nth q 1) pos-call]))
       :else (-> acc

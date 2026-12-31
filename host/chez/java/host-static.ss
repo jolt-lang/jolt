@@ -2146,10 +2146,18 @@
                 c))))
       (let ((h (hashtable-ref mutable-statics-tbl class #f)))
         (and h (hashtable-ref h member #f)))))
-(def-var! "jolt.host" "set-static-field!"
-  (lambda (class member val)
-    (vector-set! (mutable-static-cell class member #t) 0 val)
+;; What has no cell is no field to write: the read says so when there is none by that
+;; name, and any other is a constant.
+(define (host-static-set! class member val)
+  (let ((cell (mutable-static-cell class member #f)))
+    (unless cell
+      (host-static-ref class member)
+      (throw-jvm 'IllegalAccessError
+                 (string-append "Update to static final field " class "." member
+                                " attempted from a different class than the field's declaring class")))
+    (vector-set! cell 0 val)
     val))
+(def-var! "jolt.host" "set-static-field!" host-static-set!)
 ;; clojure.lang.RT.checkSpecAsserts — a JVM-internal flag clojure.spec.alpha reads
 ;; and writes; default false. Pre-seed the cell so a read before any write works.
 (vector-set! (mutable-static-cell "clojure.lang.RT" "checkSpecAsserts" #t) 0 #f)

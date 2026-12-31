@@ -5,8 +5,9 @@
   unresolved-symbol report, and the wrapper that turns any throw out of analysis
   into a positioned diagnostic. No analysis of its own — jolt.analyzer and its
   helper namespaces raise through it."
-  (:require [jolt.host :refer [form-position form-sym? form-sym-name form-sym-ns form-macro?
-                               compile-ns resolvable-names]]))
+  (:require [jolt.host :refer [form-position form-sym? form-sym-name form-sym-ns form-elements
+                               form-vec? form-vec-items form-macro?
+                               compile-ns namespace-for resolvable-names resolve-global]]))
 
 ;; The innermost list form currently being analyzed that carries reader position
 ;; metadata — what a diagnostic raised anywhere below it should name. Without it
@@ -354,8 +355,60 @@
     (analysis-error :analyze/invalid-macro-value
            (str "Can't take value of a macro: #'" (:ns r) "/" (:name r)))))
 
-;; The shape of a (def name docstring? value?) form, checked.
-(defn check-def-form [items]
+;; The binding vector of a (let*|loop*|letfn* [...] body*) form, as a Clojure vector,
+;; checked before a walk reads it in pairs (Compiler.LetExpr, LetFnExpr).
+(defn binding-vector [items]
+  (let [bvec (nth items 1 nil)]
+    (when-not (form-vec? bvec)
+      (analysis-error :analyze/invalid-binding "Bad binding form, expected vector"))
+    (let [v (vec (form-vec-items bvec))]
+      (when (odd? (count v))
+        (analysis-error :analyze/invalid-binding
+                        "Bad binding form, expected matched symbol expression pairs"))
+      v)))
+
+;; The name one of them gives a local.
+(defn binding-name [bsym]
+  (when-not (form-sym? bsym)
+    (analysis-error :analyze/invalid-binding
+                    (str "Bad binding form, expected symbol, got: " (pr-str bsym))))
+  (when (form-sym-ns bsym)
+    (analysis-error :analyze/invalid-binding
+                    (str "Can't let qualified name: " (form-sym-ns bsym) "/" (form-sym-name bsym))))
+  (form-sym-name bsym))
+
+;; The class, binding and body of a (catch class binding body*) clause, checked.
+(defn check-catch-clause [clause]
+  (let [cl (vec (form-elements clause))]
+    (when (or (< (count cl) 3) (not (form-sym? (nth cl 2))))
+      (analysis-error :analyze/invalid-try
+                      "Unable to parse catch clause; expected (catch class binding body*)"))
+    (when (form-sym-ns (nth cl 2))
+      (analysis-error :analyze/invalid-try
+                      (str "Can't bind qualified name:" (form-sym-ns (nth cl 2)) "/" (form-sym-name (nth cl 2)))))
+    cl))
+
+;; A def makes a var of the namespace being compiled, so that is the namespace a
+;; qualified name has to name (Compiler.lookupVar, DefExpr).
+(defn- check-def-name [ctx name-sym]
+  (when-let [qualifier (form-sym-ns name-sym)]
+    (let [target (namespace-for ctx qualifier)]
+      (when-not (= target (compile-ns ctx))
+        (analysis-error :analyze/invalid-def
+                        (if (and target (= :var (:kind (resolve-global ctx name-sym))))
+                          "Can't create defs outside of current ns"
+                          "Can't refer to qualified var that doesn't exist"))))))
+
+;; A defmacro is a defn there, so its name is checked with defn's words.
+(defn check-macro-name [ctx items]
+  (when (< (count items) 2)
+    (analysis-error :analyze/invalid-arity "Wrong number of args (0) passed to: clojure.core/defmacro"))
+  (when-not (form-sym? (nth items 1))
+    (analysis-error :analyze/invalid-def "First argument to defn must be a symbol"))
+  (check-def-name ctx (nth items 1)))
+
+;; A (def name docstring? value?) form's shape and name, checked.
+(defn check-def-form [ctx items]
   ;; The reference's arity rule: a docstring may sit between name and value, so
   ;; four elements are allowed only when the third is a string.
   (let [n (count items)]
@@ -373,4 +426,5 @@
     (analysis-error :analyze/invalid-def
                     "First argument to def must be a Symbol"
                     {:jolt.error/arg 1
-                     :jolt.error/note "the name must be a symbol"})))
+                     :jolt.error/note "the name must be a symbol"}))
+  (check-def-name ctx (nth items 1)))

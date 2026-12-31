@@ -220,11 +220,14 @@
 ;; needed: each closes a lazy-seq thunk over a letfn-bound fn, and that
 ;; captured fn had no source to rebuild from however well the thunk itself
 ;; travelled.
+;;
+;; A literal with no source of its own to rebuild it from (one that reads a deftype's
+;; mutable fields) registers its class alone, for its frame in a stack trace.
 (defn- fn-registry-name [node def-init? src-ns]
   (when (and (not def-init?)
              (not (fnsrc-system-ns? *fnsrc-ns*))
              (not (fnsrc-system-ns? src-ns))
-             (:src-form node))
+             (or (:src-form node) (:class node)))
     (if (:name node)
       (str (fnsrc-name) "/" (munge-chars (:name node)))
       (fnsrc-name))))
@@ -488,6 +491,7 @@
 (defn- register-fn-literal [node nm src-ns inner]
   (let [frees (:free-names node)
         lives (:live-names node)
+        cls (if (:method node) [(:class node) (:method node)] (:class node))
         ;; a top-level literal that closes over nothing is what the runtime
         ;; specializer recompiles and inlines (#1861), from text that reads
         ;; back with no positions: its positions ride alongside
@@ -497,7 +501,7 @@
                 [(or (fnsrc-pos-file (:src-form node))
                      (let [p (:pos node)] (when (map? p) (:file p))))
                  t]))]
-    (swap! *fnsrc-regs* conj [nm (:src-form node) src-ns frees lives (:class node) pos])
+    (swap! *fnsrc-regs* conj [nm (:src-form node) src-ns frees lives cls pos])
     (if (maker-site? node) (fnsrc-maker-site nm (ir/site-names node) inner) inner)))
 
 ;; A named fn references itself by name — the analyzer binds that name as a
