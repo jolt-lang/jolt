@@ -16,6 +16,12 @@
       (cond ((> (+ i nsub) ns) #f)
             ((string=? (substring s i (+ i nsub)) sub) #t)
             (else (loop (+ i 1)))))))
+(define (count-occ s sub)
+  (let ((ns (string-length s)) (nsub (string-length sub)))
+    (let loop ((i 0) (c 0))
+      (cond ((> (+ i nsub) ns) c)
+            ((string=? (substring s i (+ i nsub)) sub) (loop (+ i nsub) (+ c 1)))
+            (else (loop (+ i 1) c))))))
 (define (emitf ns str)            ; analyze + run-passes (optimize on) + emit
   (let-values (((f j) (rdr-read-form str 0 (string-length str))))
     (let ((ctx (make-analyze-ctx ns)))
@@ -398,6 +404,16 @@
   (ok "the sq call is inlined away" (not (has? (code-part e) "sq"))))
 (ok "accumulator over inlined ^double call: 3*4.0 = 12" (= 12 (jnum->exact (ev "((fn* ([] (loop [acc 0.0 i 0] (if (< i 3) (recur (+ acc (sq 2.0)) (inc i)) acc)))))"))))
 
+;; --- identity literals ---------------------------------------------------------
+;; A quoted list is one object per site on the JVM, so a stashed body reads it from a
+;; table every spliced copy shares. A load-time value's expression runs once and is
+;; never spliced, so what it holds stays out of the table.
+(define (site-consts src) (count-occ (code-part (emitf "u" src)) "(jolt-site-const "))
+(ok "a quoted list in a stashed body is read from the shared table"
+    (= 1 (site-consts "(def ident1 (fn* ([] (vec '(1 2)))))")))
+(ok "one in a load-time value is not"
+    (= 0 (site-consts "(def ident2 (fn* ([] (jolt.host/load-time-value (vec '(1 2))))))")))
+
 ;; --- recursion cycles are never inlined (jolt-682) ---------------------------
 ;; A fn whose stashed body can reach itself through other stashes (mutual
 ;; recursion) must not be spliced: the spliced body re-exposes a call into the
@@ -405,12 +421,6 @@
 ;; by the cycle's branching factor per round until the cap. Ruuter's 4-way
 ;; matcher cycle unrolled to 4^5 copies — a 3.4MB match-trie and +73MiB idle RSS.
 ;; The cycle member keeps its real call, exactly as it compiles without --opt.
-(define (count-occ s sub)
-  (let ((ns (string-length s)) (nsub (string-length sub)))
-    (let loop ((i 0) (c 0))
-      (cond ((> (+ i nsub) ns) c)
-            ((string=? (substring s i (+ i nsub)) sub) (loop (+ i nsub) (+ c 1)))
-            (else (loop (+ i 1) c))))))
 
 ;; two-fn cycle, branching 1
 (ev "(declare pongf)")
@@ -863,6 +873,13 @@
       (and (confined? f map-site) (confined? f box-site)
            (clj= (observations-at f map-site) (jolt-hash-set (fact-kw 'identity)))
            (clj= (observations-at f box-site) (jolt-hash-set)))))
+
+(let ((f (facts-for "(fn [x] (let [m (jolt.host/load-time-value (let [t [(rand)]] t))] (:k m)))"))
+      (value '(arities 0 body bindings 0 1)))
+  (ok "a load-time value is one object, which every run of the body reads"
+      (apply origin? f value 'literal value))
+  (ok "...so what its expression builds is never the body's own"
+      (may-publish? f (in-body 'bindings 0 1 'expr 'bindings 0 1))))
 
 (let ((f (facts-for "(fn [x] (let [m {:k x}] (class m)))")))
   (ok "representation and opaque uses are reported separately"

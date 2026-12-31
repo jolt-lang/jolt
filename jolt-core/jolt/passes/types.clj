@@ -1136,6 +1136,15 @@
                       :else (nth r 0)))
      (assoc-ir node :expr (nth r 1))]))
 
+;; A load-time value's expression runs once, as the unit loads, outside the fn,
+;; loop and try it is written in and with none of their locals: it is inferred as a
+;; form of its own, so what it calls and builds counts as any caller's does, and an
+;; error in it is not one the try around the site catches.
+(defn- infer-load-time-value [node env]
+  (let [env (assoc env :self-name nil :self-key nil :self-params nil :own-name nil :own-key nil
+                       :in-loop? false :loop-recurs nil :caught? false :summary-conditional? true)]
+    [:any (assoc-ir node :expr (nd (infer (get node :expr) {} env)))]))
+
 ;; (T. args...) constructs a record as (->T args...) does.
 (defn- infer-host-new [node tenv env]
   (let [ares (mapv (fn [a] (infer a tenv env)) (get node :args))]
@@ -1162,6 +1171,7 @@
     :do (infer-do node tenv env)
     :throw (let [r (infer (get node :expr) tenv env)]
              [(after [r] :throws) (assoc-ir node :expr (nd r))])
+    :load-time-value (infer-load-time-value node env)
     (:var :the-var :quote) (infer-name node env)
     :invoke (infer-invoke node tenv env)
     :let (infer-let node tenv env)

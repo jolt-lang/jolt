@@ -339,6 +339,12 @@
             (lv "(fn [t] [(fn [] (inc \"s\"))])") "1/0/0")
 (gate-check "...or of a fn called where it stands"
             (lv "(fn [t] (t [((fn [] (inc \"s\")))]))") "1/0/0")
+;; A load-time value's expression runs as the unit loads, so the try around the site
+;; does not catch what it throws; one inside the expression does.
+(gate-check "a load-time value is outside the try around it"
+            (lv "(fn [] (try (jolt.host/load-time-value (count :a)) (catch Exception e :x)))") "1/0/0")
+(gate-check "...and inside a try of its own"
+            (lv "(fn [] (jolt.host/load-time-value (try (count :a) (catch Exception e :x))))") "0/1/0")
 (gate-check "a ^String hint only warns"           (lv "(fn [^String s] (+ s 1))") "0/1/0")
 (gate-check "min beside a maybe-NaN number warns" (lv "(fn [x] (min x \"s\"))") "0/1/0")
 (gate-check "min beside a literal number errors"  (lv "(min \"s\" 1)") "1/0/0")

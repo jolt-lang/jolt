@@ -1020,11 +1020,13 @@
 ;; up, and it is how code captures something that holds while it LOADS — the
 ;; context a jolt.loader namespace is loaded into — without baking in what held
 ;; when it was compiled. EXPR sees no locals: it runs before any of them exist.
+;; :site names this occurrence, so that code a pass copies still evaluates it once
+;; (backend_scheme emit-load-time-value).
 (defn- analyze-load-time-value [ctx items]
   (when-not (= 2 (count items))
     (analysis-error :analyze/invalid-load-time-value
                     (str "load-time-value takes one expression, got " (dec (count items)))))
-  {:op :load-time-value :expr (analyze ctx (second items) (empty-env))})
+  {:op :load-time-value :site (gen-name "ltv") :expr (analyze ctx (second items) (empty-env))})
 
 (defn- analyze-do [ctx items env]
   (analyze-body ctx (rest items) env

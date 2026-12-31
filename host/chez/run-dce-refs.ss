@@ -555,7 +555,22 @@
   (gate-check "verdict: ...reached from -main, it does"
               (needs? (list (dce-rec #f "gate.app/-main" '("gate.app/helper") "" #f)
                             (dce-rec #f "gate.app/helper" '("clojure.core/eval") "" #f)))
-              #t))
+              #t)
+  ;; the load-time values of such a defn do run
+  (gate-check "verdict: an unreached defn whose load-time value evals keeps it"
+              (needs? (list (dce-rec #f "gate.app/-main" '() "" #f)
+                            (dce-rec #f "gate.app/helper" '("clojure.core/eval") "" '("clojure.core/eval"))))
+              #t)
+  (gate-check "verdict: ...so does one that calls a defn that evals"
+              (needs? (list (dce-rec #f "gate.app/-main" '() "" #f)
+                            (dce-rec #f "gate.app/made" '("gate.app/helper") "" '("gate.app/helper"))
+                            (dce-rec #f "gate.app/helper" '("clojure.core/eval") "" #f)))
+              #t)
+  (gate-check "verdict: ...but not one that evals only beside it"
+              (needs? (list (dce-rec #f "gate.app/-main" '() "" #f)
+                            (dce-rec #f "gate.app/helper" '("clojure.core/eval" "gate.app/table") "" '("gate.app/table"))
+                            (dce-rec #f "gate.app/table" '() "" #f)))
+              #f))
 
 ;; --- namespace-gated top-level forms ------------------------------------------
 ;; The prelude carries clojure.pprint, clojure.set, clojure.main ... beside
@@ -626,6 +641,15 @@
   (gate-check "init-runs: a call nested in it" (runs? "(def ^{:v [1 {:k (eval '(+ 1 2))}]} y 1)") #t)
   (gate-check "init-runs: a fn in it only binds" (runs? "(def ^{:test (fn [] (eval 1))} y 1)") #f)
   (gate-check "init-runs: nor does a type tag" (runs? "(def ^String y (fn [] 1))") #f))
+
+;; What a def runs at load: #t for all of it, else what its fns' load-time values name.
+(let ((loads (lambda (src) (dce-def-load-refs (analyze (make-analyze-ctx "app.core") (jolt-ce-read src))))))
+  (gate-check "load-refs: a fn literal runs nothing" (loads "(def f (fn [x] (eval x)))") #f)
+  (gate-check "load-refs: an init that runs is all of it"
+              (loads "(def f (map (fn [] (jolt.host/load-time-value (rand))) nil))") #t)
+  (gate-check "load-refs: a load-time value's refs, not its fn's"
+              (loads "(def f (fn [x] (eval x) (fn [] (jolt.host/load-time-value (rand)))))")
+              '("clojure.core/rand")))
 
 ;; --- dce-runtime-gated-roots ----------------------------------------------------
 ;; The dce-runtime-core-roots guard, for every other namespace: a shim reference

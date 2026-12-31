@@ -203,8 +203,14 @@
 ;; :uuid         :source                          —
 ;; :bigdec       :source                          —
 ;; :the-ns       :name                            —
-;; :load-time-value :expr                          —  (:expr is evaluated once at
-;;                                                     load, outside any pass)
+;; :load-time-value :expr :site                   :expr  (evaluated once, as the
+;;                                                     top-level form around it
+;;                                                     loads: outside the fn, loop
+;;                                                     and try it is written in,
+;;                                                     with none of their locals.
+;;                                                     :site names the occurrence,
+;;                                                     which every copy a pass
+;;                                                     makes of the code shares)
 ;; :inline-guard :fn :ns :name :token             :fn  (a guarded splice's test:
 ;;                                                     the fn read off the var is
 ;;                                                     the root :token stamped)
@@ -349,7 +355,7 @@
    :ffi-layout [:layout]
    :ffi-fn [:csym :argtypes :rettype] :ffi-callable [:fn :argtypes :rettype]
    :regex [:source] :inst [:source] :uuid [:source] :bigdec [:source]
-   :the-ns [:name] :load-time-value [:expr] :inline-guard [:fn :ns :name :token]
+   :the-ns [:name] :load-time-value [:expr :site] :inline-guard [:fn :ns :name :token]
    :proto-guard [:fn :recv :ns :name :proto :method :desc :k]
    :native-region [:sym :src :kinds :result :mode :args :raise]})
 
@@ -482,6 +488,7 @@
    :do [[:statements :nodes] [:ret :node]]
    :throw [[:expr :node]]
    :coerce [[:expr :node]]
+   :load-time-value [[:expr :node]]
    :set-var [[:val :node]]
    :set-field [[:obj :node] [:val :node]]
    :defmacro [[:fn :node]]

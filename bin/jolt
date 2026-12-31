@@ -91,19 +91,17 @@ export JOLT_VERSION="${JOLT_VERSION:-$("$root/tools/version.sh")}"
 # volatile here (a "dev" version tag wouldn't invalidate the cache across edits),
 # and devboot already covers startup. A built jolt binary defaults the cache ON.
 export JOLT_AOT_CACHE="${JOLT_AOT_CACHE:-0}"
-# The native-region JIT for source mode (make mirlib); a release jolt links it in.
-case "$(uname -s)" in Darwin) mir_ext=dylib ;; *) mir_ext=so ;; esac
-if [ -z "${JOLT_MIR_LIB:-}" ]; then
-  export JOLT_MIR_LIB="$root/target/mir/libjoltmir.$mir_ext"
-  # one built before a patch of MIR's was added compiles regions that answer wrong
-  if [ -f "$JOLT_MIR_LIB" ]; then
-    for f in "$root/host/chez/stub/jolt_mir.c" "$root"/host/chez/mir-patches/*.patch; do
-      if [ "$f" -nt "$JOLT_MIR_LIB" ]; then
-        echo "bin/jolt: target/mir/libjoltmir.$mir_ext is older than ${f#"$root"/}; run make mirlib" >&2
-        break
-      fi
-    done
-  fi
+# The native-region JIT for source mode (make mirlib, loaded by cli-tail.ss); a
+# release jolt links it in. One built before a patch of MIR's was added compiles
+# regions that answer wrong.
+case "$(uname -s)" in Darwin) mir_lib=target/mir/libjoltmir.dylib ;; *) mir_lib=target/mir/libjoltmir.so ;; esac
+if [ -f "$root/$mir_lib" ]; then
+  for f in "$root/host/chez/stub/jolt_mir.c" "$root"/host/chez/mir-patches/*.patch; do
+    if [ "$f" -nt "$root/$mir_lib" ]; then
+      echo "bin/jolt: $mir_lib is older than ${f#"$root"/}; run make mirlib" >&2
+      break
+    fi
+  done
 fi
 cd "$root" || exit 1
 
