@@ -24,7 +24,7 @@
               interop-ret-type decl decl-of erase-decl]]
             [jolt.passes.types.records :refer
              [*field-type-box* *field-type-reads* record-type-from-entry record-t? map->-self-for-record?
-              derive-field-types shallow-field-type shallow-field-type-rich]]
+              derive-field-types hinted-field-types shallow-field-type shallow-field-type-rich]]
             [jolt.passes.types.fields :refer [call-writes new-writes method-writes literal-field-keys fold-writes every-record]]
             [jolt.passes.types.explain :as explain]
             [jolt.passes.types.program :refer
@@ -1807,7 +1807,8 @@
     (let [spec (wp-specializable nodes)
           ks (keys spec)
           shapes (get @(:config unit) :record-shapes)
-          written (literal-field-keys nodes shapes)]
+          written (literal-field-keys nodes shapes)
+          hinted (hinted-field-types shapes)]
       (summary/collect-defs! mk-env infer-fn-seeded unit nodes spec)
       ;; OUTER loop over field types: run the (converging) param fixpoint with the
       ;; current field types installed, derive field types from the converged pass's
@@ -1818,12 +1819,14 @@
       ;; types. Only when BOTH the param fixpoint AND field types have converged do we
       ;; trust the result — otherwise we widen every param to :any and drop field
       ;; types (a pre-fixpoint is more specific than the truth, so unsound to seed).
-      (loop [ft-iter 0 ftypes {} hist (vec (repeat (count nodes) nil))]
+      ;; The first round takes the program's ^Record field hints for true. A hint the
+      ;; writes refute can take another down with it, a record more per round.
+      (loop [ft-iter 0 ftypes hinted hist (vec (repeat (count nodes) nil))]
         (let [round (wp-field-round unit nodes spec ks written ftypes hist)]
           (when wp-trace?
             (println (str "[wp] field round " ft-iter " params-converged? " (:param-converged? round)
                           " fields-stable? " (:ft-stable? round) " field-types " (count (:ftypes round)))))
-          (if (or (:sound? round) (>= ft-iter 8))
+          (if (or (:sound? round) (>= ft-iter (+ 8 (count hinted))))
             (do (wp-install-result! unit nodes spec ks round)
                 (reset! (:wp-converged? unit) (boolean (:sound? round)))
                 ;; summaries stand only beside a converged result, and only for
