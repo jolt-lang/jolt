@@ -95,6 +95,13 @@
 ;; List.reversed(): ReverseOrderListView, a live view through the list's own get /
 ;; set / add / remove at mirrored indexes. State #(list). An ArrayList's, an
 ;; unmodifiable list's (jutil-views.ss) and a Vector's all answer through it.
+(define (rev-remove-index self i)
+  (let ((i (if (fixnum? i) i (jnum->exact i))))
+    (cd-index-check! i (rev-n self))
+    (jolt-list-remove-index (rev-list self) (->num (fx- (fx- (rev-n self) 1) i)))))
+(define (rev-remove-object self x)
+  (let ((k (cd-last-index-of (rev-list self) x)))
+    (if (fx<? k 0) #f (begin (jolt-list-remove-index (rev-list self) (->num k)) #t))))
 (jx-class! "jx-reverse-list" "java.util.ReverseOrderListView$Rand" '("java.util.ReverseOrderListView" "java.util.RandomAccess"))
 (jch-register-supers! "java.util.ReverseOrderListView" '("java.util.List"))
 (register-host-methods! "jx-reverse-list"
@@ -106,17 +113,13 @@
         (cons "add" (case-lambda
                       ((self x) (cd-call (rev-list self) "add" (->num 0) x) #t)
                       ((self i x) (cd-call (rev-list self) "add" (->num (fx- (rev-n self) (jnum->exact i))) x) jolt-nil)))
-        (cons "remove" (lambda (self i)
-                         (if (and (fixnum? i))
-                             (begin (cd-index-check! i (rev-n self))
-                                    (cd-call (rev-list self) "remove" (->num (fx- (fx- (rev-n self) 1) i))))
-                             (let ((k (cd-last-index-of (rev-list self) i)))
-                               (if (fx<? k 0) #f (begin (cd-call (rev-list self) "remove" (->num k)) #t))))))
+        (cons "remove" rev-remove-object)
         (cons "iterator" (lambda (self) (make-jutil-iterator "jx-reverse-list-itr" (rev-elems self) (lambda (x) (jx-uoe)))))
         (cons "reversed" (lambda (self) (rev-list self)))))
 (jx-class! "jx-reverse-list-itr" "java.util.ReverseOrderListView$DescendingIterator" '("java.util.Iterator"))
 (register-jutil-iterator! "jx-reverse-list-itr")
 (jx-register! "jx-reverse-list" 'ralist rev-elems rev-n #f #f)
+(register-list-removers! "jx-reverse-list" rev-remove-object rev-remove-index)
 ;; Deque.reversed(): ReverseOrderDequeView, each end swapped for the other.
 (define (rvd-d r) (vector-ref (jhost-state r) 0))
 (define rvd-swaps
@@ -149,6 +152,7 @@
 (for-each (lambda (r)
             (jx-class! (car r) (cadr r) (caddr r))
             (register-host-methods! (car r) (host-method-entries "jx-reverse-list"))
+            (register-list-removers! (car r) rev-remove-object rev-remove-index)
             (jx-register! (car r) (cadddr r) rev-elems rev-n #f #f))
           '(("jx-reverse-linkedlist" "java.util.LinkedList$ReverseOrderLinkedListView" ("java.util.LinkedList") list)
             ("jx-cow-reversed" "java.util.concurrent.CopyOnWriteArrayList$Reversed" ("java.util.List" "java.util.RandomAccess") ralist)))

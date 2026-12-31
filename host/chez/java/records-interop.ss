@@ -1605,7 +1605,9 @@
    (for-each (lambda (ps) (register-method-params! cls "append" ps cls))
              '(("java.lang.Object") ("java.lang.String") ("java.lang.StringBuffer")
                ("java.lang.CharSequence") ("java.lang.CharSequence" "int" "int") ("[C")
-               ("[C" "int" "int") ("boolean") ("char") ("int") ("long") ("float") ("double"))))
+               ("[C" "int" "int") ("boolean") ("char") ("int") ("long") ("float") ("double")))
+   (hashtable-set! method-overload-entries (sig-entry-key cls "append" '("java.lang.Object")) "sb-append-object")
+   (hashtable-set! method-overload-entries (sig-entry-key cls "append" '("[C")) "sb-append-chars"))
  '("java.lang.StringBuilder" "java.lang.StringBuffer"))
 ;; compareTo on the Comparables whose parameter is their own class
 (for-each (lambda (c) (register-method-params! c "compareTo" (list c)))
@@ -1644,9 +1646,11 @@
 (register-method-params! "java.lang.String" "length" '() "int")
 (register-method-params! "java.lang.String" "isEmpty" '() "boolean")
 (register-method-params! "java.lang.String" "isBlank" '() "boolean")
+(register-method-params! "java.lang.String" "toCharArray" '() "[C")
 (register-method-params! "java.lang.Object" "hashCode" '() "int")
+(register-static-method! "java.lang.String" "valueOf" '("java.lang.Object") "java.lang.String" "valueOf(Object)")
 (for-each (lambda (p) (register-static-method! "java.lang.String" "valueOf" (list p) "java.lang.String"))
-          '("java.lang.Object" "boolean" "char" "int" "long" "float" "double"))
+          '("boolean" "char" "int" "long" "float" "double"))
 (register-static-method! "java.lang.String" "valueOf" '("[C") "java.lang.String" "valueOf([C)")
 (register-static-method! "java.lang.String" "copyValueOf" '("[C") "java.lang.String")
 (register-static-method! "java.lang.String" "copyValueOf" '("[C" "int" "int") "java.lang.String")
@@ -1863,6 +1867,28 @@
 (hashtable-set! method-overload-entries
                 (sig-entry-key "java.util.Collection" "toArray" '("java.util.function.IntFunction"))
                 "collection-to-array")
+;; Collection.remove(Object) vs List.remove(int): a call on a statically known
+;; List with an unhinted or boxed argument resolves to remove(Object), while a
+;; primitive integer argument resolves to remove(int).
+(register-method-sig! "java.util.Collection" "size" #f '() "int")
+(register-method-sig! "java.util.Collection" "remove" #f '("java.lang.Object") "boolean")
+(register-method-sig! "java.util.List" "remove" #f '("int") "java.lang.Object")
+(register-method-sig! "java.util.List" "indexOf" #f '("java.lang.Object") "int")
+(register-method-sig! "java.util.List" "lastIndexOf" #f '("java.lang.Object") "int")
+(register-method-sig! "java.util.List" "subList" #f '("int" "int") "java.util.List")
+(register-method-sig! "java.util.List" "reversed" #f '() "java.util.List")
+(register-static-method! "java.util.Collections" "synchronizedList" '("java.util.List") "java.util.List")
+(register-static-method! "java.util.Collections" "unmodifiableList" '("java.util.List") "java.util.List")
+(register-static-method! "java.util.Collections" "checkedList" '("java.util.List" "java.lang.Class") "java.util.List")
+(register-static-method! "java.util.Collections" "synchronizedCollection" '("java.util.Collection") "java.util.Collection")
+(register-static-method! "java.util.Collections" "unmodifiableCollection" '("java.util.Collection") "java.util.Collection")
+(register-static-method! "java.util.Collections" "checkedCollection" '("java.util.Collection" "java.lang.Class") "java.util.Collection")
+(hashtable-set! method-overload-entries
+                (sig-entry-key "java.util.Collection" "remove" '("java.lang.Object"))
+                "coll-remove-object")
+(hashtable-set! method-overload-entries
+                (sig-entry-key "java.util.List" "remove" '("int"))
+                "list-remove-index")
 ;; Objects.checkIndex, checkFromToIndex and checkFromIndexSize: the long
 ;; overloads behave differently (no wrap), so a call resolved to one takes its
 ;; own member

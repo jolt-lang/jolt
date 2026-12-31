@@ -223,17 +223,52 @@
 ;; tagged with a class), a catch binding's class. A tag naming no class jolt
 ;; knows, or a primitive, gives nil (never resolve-class-hint's false, which
 ;; reads as a type to a caller that asks nil?).
+(def ^:private array-tag-classes
+  {"chars" "[C" "bytes" "[B" "shorts" "[S" "ints" "[I"
+   "longs" "[J" "floats" "[F" "doubles" "[D" "booleans" "[Z"
+   "objects" "[Ljava.lang.Object;"})
+(def ^:private array-prim-letters
+  {"boolean" "Z" "byte" "B" "char" "C" "short" "S" "int" "I" "long" "J"
+   "float" "F" "double" "D"})
+(def ^:private array-desc-prims #{"B" "C" "D" "F" "I" "J" "S" "Z"})
+(defn- array-descriptor? [s]
+  (let [n (count s)]
+    (when (and (> n 1) (= "[" (subs s 0 1)))
+      (loop [i 1]
+        (if (and (< i n) (= "[" (subs s i (inc i))))
+          (recur (inc i))
+          (and (< i n)
+               (or (and (= i (dec n)) (contains? array-desc-prims (subs s i n)))
+                   (and (>= (- n i) 3)
+                        (= "L" (subs s i (inc i)))
+                        (= ";" (subs s (dec n) n))))))))))
+(declare tag-class)
+(defn- array-class-tag [ctx cname nm]
+  (when (and (= 1 (count nm)) (contains? #{"1" "2" "3" "4" "5" "6" "7" "8" "9"} nm))
+    (let [prefix (apply str (repeat (parse-long nm) "["))
+          letter (get array-prim-letters cname)]
+      (if letter
+        (str prefix letter)
+        (when-let [fqn (tag-class ctx cname)]
+          (str prefix "L" fqn ";"))))))
 (defn tag-class [ctx tag]
-  (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
+  (let [sym-ns (cond (form-sym? tag) (form-sym-ns tag)
+                     (symbol? tag) (namespace tag)
+                     :else nil)
+        nm (cond (form-sym? tag) (form-sym-name tag)
+                 (symbol? tag) (name tag)
                  (string? tag) tag
                  :else nil)]
-    (when nm
-      (let [r (resolve-global ctx (symbol nm))]
-        (cond (= :class (:kind r)) (:name r)
-              ;; a deftype's name is a var here, and so is an import of it
-              (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
-                                     (resolve-class-hint nm) nil)
-              :else (or (resolve-class-hint nm) nil))))))
+    (cond
+      sym-ns (when nm (array-class-tag ctx sym-ns nm))
+      nm (or (get array-tag-classes nm)
+             (when (array-descriptor? nm) nm)
+             (let [r (resolve-global ctx (symbol nm))]
+               (cond (= :class (:kind r)) (:name r)
+                     ;; a deftype's name is a var here, and so is an import of it
+                     (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
+                                            (resolve-class-hint nm) nil)
+                     :else (or (resolve-class-hint nm) nil)))))))
 (defn sym-tag-class [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
 (declare node-jclass reflect-arg-classes var-ref-jtype tag-jtype)
@@ -398,26 +433,28 @@
                "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
              "clojure.lang.IPersistentMap"))))
 (defn node-jclass [ctx node env]
-  (case (:op node)
-    :local (get (:jclasses env) (:name node))
-    :host-new (tag-class ctx (:class node))
-    :var (let [t (var-ref-jtype ctx node)] (when (string? t) t))
-    :const (if (nil? (:val node)) "null" (const-jclass (:val node)))
-    ;; LetExpr is its body's class; the let's own locals are left untyped
-    ;; rather than read from the outer env, where the same names may mean others
-    :let (node-jclass ctx (:body node)
-                      (update env :jclasses #(apply dissoc % (map first (:bindings node)))))
-    :if (if-jclass (arg-jclass ctx (:then node) env) (arg-jclass ctx (:else node) env))
-    (:vector :set :map) (coll-literal-jclass node)
-    ;; a fn is its AFunction, which 1.12 adapts to a functional interface
-    :fn "clojure.lang.AFunction"
-    :quote (when (form-list? (:form node)) "clojure.lang.PersistentList")
-    :bigdec "java.math.BigDecimal"
-    :do (node-jclass ctx (:ret node) env)
-    :host-call (memo :nj node #(call-return-class ctx (:target-class node) (:method node) false
-                                                (:args node) env))
-    :invoke (memo :nj node #(invoke-jclass ctx node env))
-    nil))
+  (or (:jtag-class node)
+      (case (:op node)
+        :local (get (:jclasses env) (:name node))
+        :host-new (tag-class ctx (:class node))
+        :var (let [t (var-ref-jtype ctx node)] (when (string? t) t))
+        :const (if (nil? (:val node)) "null" (const-jclass (:val node)))
+        ;; LetExpr is its body's class; analyze-let* stamps :let-jclass under the
+        ;; let's own binding env so hinted or ctor-typed locals stay visible.
+        :let (or (:let-jclass node)
+                 (node-jclass ctx (:body node)
+                              (update env :jclasses #(apply dissoc % (map first (:bindings node))))))
+        :if (if-jclass (arg-jclass ctx (:then node) env) (arg-jclass ctx (:else node) env))
+        (:vector :set :map) (coll-literal-jclass node)
+        ;; a fn is its AFunction, which 1.12 adapts to a functional interface
+        :fn "clojure.lang.AFunction"
+        :quote (when (form-list? (:form node)) "clojure.lang.PersistentList")
+        :bigdec "java.math.BigDecimal"
+        :do (node-jclass ctx (:ret node) env)
+        :host-call (memo :nj node #(call-return-class ctx (:target-class node) (:method node) false
+                                                    (:args node) env))
+        :invoke (memo :nj node #(invoke-jclass ctx node env))
+        nil)))
 ;; The class a (.method target ...) call's target has: its ^Tag, else what the
 ;; analyzed target node is known to be.
 (defn host-call-target-class [ctx raw target env]
@@ -622,8 +659,10 @@
   (let [c (const-jvm-class v)]
     (cond (= :null c) "null" (string? c) c :else (const-jclass v))))
 (defn jvm-type [ctx node env]
-  (if (:jtag node)
-    :unknown
+  (cond
+    (:jtag-class node) (:jtag-class node)
+    (:jtag node) :unknown
+    :else
     (case (:op node)
       :local (or (get (:jclasses env) (:name node)) (local-jtype ctx (:name node) env))
       ;; VarExpr: an Object, or the var's class :tag. Never a primitive: a var
@@ -632,11 +671,12 @@
       :const (const-jtype (:val node))
       :if (if-jtype (jvm-type ctx (:then node) env) (jvm-type ctx (:else node) env))
       :do (jvm-type ctx (:ret node) env)
-      :let (jvm-type ctx (:body node)
-                     (reduce (fn [e [nm init]]
-                               (add-jlocal (update e :jclasses dissoc nm) nm
-                                           {:init init :env e :memo (volatile! nil)}))
-                             env (:bindings node)))
+      :let (or (:let-jtype node)
+               (jvm-type ctx (:body node)
+                         (reduce (fn [e [nm init]]
+                                   (add-jlocal (update e :jclasses dissoc nm) nm
+                                               {:init init :env e :memo (volatile! nil)}))
+                                 env (:bindings node))))
       :coerce (if-let [c (:cast-fn node)] (get cast-jtypes c :unknown) (jvm-type ctx (:expr node) env))
       ;; an inline to a primitive boolean ahead of its var's ^Boolean tag
       :invoke (memo :jt node #(if (jvm-boolean-prim? node env)
@@ -1162,13 +1202,17 @@
     (str "-" member)
     member))
 ;; The :host-call node for (.m target args*), before stamp-prim-ret types it.
-(defn host-call-node [hname raw target cls args casts]
-  (cond-> {:op :host-call
-           :method (subs hname 1)
-           :target target
-           :args args}
-    (str-target-type raw target) (assoc :target-type :str)
-    (kw-target-type raw target) (assoc :target-type :kw)
-    (sb-target-type raw target) (assoc :target-type (sb-target-type raw target))
-    cls (assoc :target-class cls)
-    casts (assoc :arg-casts casts)))
+(defn host-call-node
+  ([hname raw target cls args casts]
+   (host-call-node hname raw target cls args casts nil))
+  ([hname raw target cls args casts entry]
+   (cond-> {:op :host-call
+            :method (subs hname 1)
+            :target target
+            :args args}
+     (str-target-type raw target) (assoc :target-type :str)
+     (kw-target-type raw target) (assoc :target-type :kw)
+     (sb-target-type raw target) (assoc :target-type (sb-target-type raw target))
+     cls (assoc :target-class cls)
+     casts (assoc :arg-casts casts)
+     entry (assoc :entry entry))))

@@ -44,6 +44,7 @@ class-names
 class-object?
 class-supers
 class-value?
+coll-remove-object
 collection-to-array
 comparator->cmp
 compare-refuse
@@ -225,6 +226,7 @@ json-parse-string
 late-bind?
 late-bound-namespace?
 list-dir
+list-remove-index
 list?
 load-loader-artifact!
 load-namespace
@@ -328,6 +330,8 @@ sample-read
 sample-start!
 sample-stop!
 sampling?
+sb-append-chars
+sb-append-object
 scheme-eval-string
 scheme-proc
 scheme-version
