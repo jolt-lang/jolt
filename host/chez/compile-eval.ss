@@ -267,18 +267,20 @@
 ;; is only for the bare -e subset with no prelude. Turn prelude mode on once, here,
 ;; so every analyze->emit on this spine sees the full core.
 (jolt-ce-configure! "jolt.backend-scheme" "set-prelude-mode!" #t)
-;; Cache resolved var cells per reference site in runtime-compiled code (the big
-;; win for libraries / REPL code). emit-image.ss turns this back off so the seed
-;; mint and AOT build stay byte-deterministic. Guarded: the flag is absent in an
-;; older seed during the first re-mint pass.
-(jolt-ce-configure! "jolt.backend-scheme" "set-var-cache!" #t)
-;; Register each fn def's source, so an uncaught error's backtrace names frames
-;; "ns/name (file:line)" the way an AOT build's does instead of falling back to
-;; bare Chez procedure names. One hashtable insert per def at definition time, no
-;; per-call cost — unlike the tail-frame history (JOLT_TRACE), which pays a push
-;; per call and stays opt-in. emit-image.ss turns this back off for the seed mint,
-;; whose emitted prelude must not carry this machine's absolute paths.
-(jolt-ce-set-source-reg! #t)
+;; How code is compiled as the program runs. emit-image.ss sets the compiler up for the
+;; mint, tracing and the source registration off, so what loads it and then compiles for
+;; the running program calls this again: a build before it loads the app (build.ss), whose
+;; code goes to the cache `jolt run` reads, and the dev image (make-devboot.ss).
+;; - Resolved var cells are cached per reference site (the big win for libraries / REPL
+;;   code).
+;; - Each fn def registers its source, so an uncaught error's backtrace names frames
+;;   "ns/name (file:line)" the way an AOT build's does instead of falling back to bare
+;;   Chez procedure names. One hashtable insert per def at definition time.
+(define (jolt-ce-runtime-settings!)
+  (jolt-ce-configure! "jolt.backend-scheme" "set-var-cache!" #t)
+  (jolt-ce-set-source-reg! #t)
+  (jolt-ce-set-trace-frames! jolt-trace-on?))
+(jolt-ce-runtime-settings!)
 ;; JOLT_TRACE is a falsey value (case-insensitive) — the single predicate both the
 ;; dev-mode enable and the whole-run enable consult, so "off" never accidentally
 ;; means "on". An empty / unset value is NOT falsey here — it carries no signal, so

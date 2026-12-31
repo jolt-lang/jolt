@@ -676,9 +676,13 @@ static 53
 digit 58
 ctor 62
 proto 66"
-( cd "$work" && "$joltabs" build -m app.callline -o calllinebin >/dev/null 2>&1 )
+# The build comes first: it loads the app, and what it caches is what `jolt run` loads.
+( cd "$work" && JOLT_CACHE_DIR="$work/callcache" "$joltabs" build -m app.callline -o calllinebin >/dev/null 2>&1 )
 for how in run built; do
-  case "$how" in run) out_cl="$(run_app app.callline)" ;; built) out_cl="$("$work/calllinebin" 2>&1)" ;; esac
+  case "$how" in
+    run) out_cl="$(run_app app.callline "JOLT_CACHE_DIR=$work/callcache")" ;;
+    built) out_cl="$("$work/calllinebin" 2>&1)" ;;
+  esac
   if [ "$out_cl" = "$callline_want" ]; then pass=$((pass + 1)); else
     echo "  FAIL: callline ($how)"; echo "--- want ---"; echo "$callline_want"
     echo "--- got ---"; echo "$out_cl"; fails=$((fails + 1))

@@ -3449,6 +3449,7 @@
     (ei-mark! "startup")
     ;; emit from source, never a compiled artifact — the AOT cache aside, which
     ;; loads the same program and replays its def-ordinal stamps (loader.ss)
+    (jolt-ce-runtime-settings!)
     (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
       (load-namespace entry-ns))
     (ei-mark! "load app from source")
