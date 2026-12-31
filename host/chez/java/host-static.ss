@@ -696,6 +696,112 @@
     ("writer" "write" 1 3)
     ("zip-adler32" "update" 1 3)
     ("zip-crc32" "update" 1 3)))
+;; A constructor's, (class count ...), by the class's simple name: a program's own
+;; type of the name has its fields instead, and a library's constructor its procedure.
+;; Date is java.util's and java.sql's, and the one constructor of a FilterInputStream is
+;; protected, which a proxy calls.
+(define host-ctor-arity-rows
+  '(
+    ("ArrayDeque" 0 1)
+    ("AtomicBoolean" 0 1)
+    ("AtomicInteger" 0 1)
+    ("AtomicIntegerArray" 1)
+    ("AtomicLong" 0 1)
+    ("AtomicLongArray" 1)
+    ("AtomicReference" 0 1)
+    ("AtomicReferenceArray" 1)
+    ("Attributes" 0 1)
+    ("BigDecimal" 1 2 3 4)
+    ("BigInteger" 1 2 3 4)
+    ("BufferedInputStream" 1 2)
+    ("BufferedOutputStream" 1 2)
+    ("BufferedReader" 1 2)
+    ("BufferedWriter" 1 2)
+    ("ByteArrayInputStream" 1 3)
+    ("ByteArrayOutputStream" 0 1)
+    ("ConcurrentHashMap" 0 1 2 3)
+    ("CountDownLatch" 1)
+    ("CyclicBarrier" 1 2)
+    ("Date" 0 1 3 5 6)
+    ("Deflater" 0 1 2)
+    ("DeflaterInputStream" 1 2 3)
+    ("DeflaterOutputStream" 1 2 3 4)
+    ("File" 1 2)
+    ("FileInputStream" 1)
+    ("FileOutputStream" 1 2)
+    ("FileReader" 1 2)
+    ("FileWriter" 1 2 3)
+    ("FilterInputStream" 1)
+    ("FilterOutputStream" 1)
+    ("FutureTask" 1 2)
+    ("GZIPInputStream" 1 2)
+    ("GZIPOutputStream" 1 2 3)
+    ("GregorianCalendar" 0 1 2 3 5 6)
+    ("HashMap" 0 1 2)
+    ("HashSet" 0 1 2)
+    ("IdentityHashMap" 0 1)
+    ("Inflater" 0 1)
+    ("InflaterInputStream" 1 2 3)
+    ("InheritableThreadLocal" 0)
+    ("InputStreamReader" 1 2)
+    ("JarEntry" 1)
+    ("JarFile" 1 2 3 4)
+    ("JarInputStream" 1 2)
+    ("JarOutputStream" 1 2)
+    ("LineNumberingPushbackReader" 1 2)
+    ("LinkedBlockingQueue" 0 1)
+    ("LinkedList" 0 1)
+    ("LispReader$StringReader" 0)
+    ("Manifest" 0 1)
+    ("MathContext" 1 2)
+    ("Object" 0)
+    ("OutputStreamWriter" 1 2)
+    ("PipedInputStream" 0 1 2)
+    ("PipedOutputStream" 0 1)
+    ("PipedReader" 0 1 2)
+    ("PipedWriter" 0 1)
+    ("PrintStream" 1 2 3)
+    ("PrintWriter" 1 2 3)
+    ("ProcessBuilder" varargs)
+    ("Properties" 0 1)
+    ("PushbackInputStream" 1 2)
+    ("PushbackReader" 1 2)
+    ("Random" 0 1)
+    ("RandomAccessFile" 2)
+    ("ReentrantLock" 0 1)
+    ("ReentrantReadWriteLock" 0 1)
+    ("ReferenceQueue" 0)
+    ("Scanner" 1 2)
+    ("ScheduledThreadPoolExecutor" 1 2 3)
+    ("SecureRandom" 0 1)
+    ("Semaphore" 1 2)
+    ("SequenceInputStream" 1 2)
+    ("SimpleDateFormat" 0 1 2)
+    ("SoftReference" 1 2)
+    ("SplittableRandom" 0 1)
+    ("String" 0 1 2 3 4)
+    ("StringBuffer" 0 1)
+    ("StringBuilder" 0 1)
+    ("StringReader" 1)
+    ("StringTokenizer" 1 2 3)
+    ("StringWriter" 0 1)
+    ("SynchronousQueue" 0 1)
+    ("Thread" 0 1 2 3 4 5)
+    ("ThreadLocal" 0)
+    ("ThreadPoolExecutor" 5 6 7)
+    ("Timer" 0 1 2)
+    ("Timestamp" 1 7)
+    ("URI" 1 3 4 5 7)
+    ("WeakHashMap" 0 1 2)
+    ("WeakReference" 1 2)
+    ("ZipEntry" 1)
+    ("ZipFile" 1 2 3)
+    ("ZipInputStream" 1 2)
+    ("ZipOutputStream" 1 2)))
+(define host-ctor-arities
+  (let ((t (make-hashtable string-hash string=?)))
+    (for-each (lambda (r) (hashtable-set! t (car r) (cdr r))) host-ctor-arity-rows)
+    t))
 (define (host-arity-rows->table rows)
   (let ((t (make-hashtable string-hash string=?)))
     (for-each (lambda (r) (hashtable-set! t (string-append (car r) "/" (cadr r)) (cddr r))) rows)
@@ -1058,14 +1164,14 @@
       ;; cache must see: the bump (a release, then a CAS) comes after the writes
       (host-static-epoch-bump!))))
 
-;; Names the HOST registered (io.ss, io-streams.ss, …), as opposed to a library
-;; registering a class jolt does not model. Only the host's own boot-time calls
+;; Name -> the ctor the HOST registered (io.ss, io-streams.ss, …), as opposed to a
+;; library registering a class jolt does not model. Only the host's own boot-time calls
 ;; land here — the Clojure-visible hook goes through register-class-ctor-user!.
 (define host-class-ctors-tbl (make-hashtable string-hash string=?))
 
 (define (register-class-ctor! name proc)
   (jolt-with-mutex host-registry-mu
-    (hashtable-set! host-class-ctors-tbl name #t)
+    (hashtable-set! host-class-ctors-tbl name proc)
     (class-ctor-set! name proc)))
 
 ;; The plain table write, for a ctor that is NOT the runtime coming to provide a
@@ -3151,51 +3257,63 @@
     (let ((v (host-static-ref class member)))
       (if (procedure? v) (v) v))))
 
-;; The ctor for CLASS, cached eq? on the name object: (Name. …) compiles to
-;; (host-new "ns.Name" …) with the name as a literal, so every construction at a
-;; site passes the same string, and lookup-class hashed it — twice on a miss of
-;; the qualified spelling — per object built. core.logic builds a Substitutions
-;; per binding step. Stamped with class-ctor-epoch, read BEFORE the lookup so a
-;; racing registration can only understamp; a miss is not cached, so the
-;; autoload and var paths below still run every time they are needed.
+;; What constructs CLASS, as #(epoch ctor mask) with the argument counts it takes (#f for
+;; a program's own type, whose fields say), or #f. Cached eq? on the name object:
+;; (Name. …) compiles to (host-new "ns.Name" …) with the name as a literal, so every
+;; construction at a site passes the same string, and lookup-class hashed it — twice on
+;; a miss of the qualified spelling — per object built. core.logic builds a
+;; Substitutions per binding step. Stamped with class-ctor-epoch, read BEFORE the lookup
+;; so a racing registration can only understamp; a miss is not cached, so the autoload
+;; and var paths below still run every time they are needed.
 (define host-new-cache (make-weak-eq-hashtable))
 (define host-new-cache-mu (make-mutex))
-(define (host-new-ctor class)
+(define (host-ctor-entry class)
   (let ((e (hashtable-ref host-new-cache class #f)))
-    (if (and e (fx= (car e) class-ctor-epoch))
-        (cdr e)
+    (if (and e (fx= (vector-ref e 0) class-ctor-epoch))
+        e
         (let* ((epoch class-ctor-epoch)
                (ctor (lookup-class class-ctors-tbl class)))
-          (when ctor
-            (jolt-with-mutex host-new-cache-mu
-              (hashtable-set! host-new-cache class (cons epoch ctor))))
-          ctor))))
+          (and ctor
+               (let ((e (vector epoch ctor (ctor-arity-mask class ctor))))
+                 (jolt-with-mutex host-new-cache-mu (hashtable-set! host-new-cache class e))
+                 e))))))
+(define (ctor-arity-mask class ctor)
+  (if (deftype-tag-of-name class)
+      #f
+      (let ((row (and (eq? ctor (lookup-class host-class-ctors-tbl class))
+                      (hashtable-ref host-ctor-arities (short-class-name class) #f))))
+        (if (and row (not (eq? (car row) 'varargs)))
+            (host-arities->mask row #f)
+            (procedure-arity-mask ctor)))))
+(define (host-new-ctor class) (let ((e (host-ctor-entry class))) (and e (vector-ref e 1))))
+;; The ctor of E, CLASS's entry, when it takes N arguments, else #f.
+(define (ctor-taking e class n)
+  (let ((mask (vector-ref e 2)))
+    (and (if mask (bitwise-bit-set? mask n) (type-ctor-takes? (deftype-tag-of-name class) n))
+         (vector-ref e 1))))
+(define (no-matching-ctor class)
+  (throw-jvm 'IllegalArgumentException
+             (string-append "No matching ctor found for " (jclass-tostring (jolt-class-for (static-class-fqn class))))))
 ;; The ctor of CLASS that takes N arguments, or #f: one the runtime or a loaded
-;; library has. A program type's is one procedure of any arity, so its fields say
-;; what it takes.
+;; library has.
 (define (host-ctor-for class n)
-  (let ((ctor (or (host-new-ctor class)
-                  (and (lazy-shims-class! class) (host-new-ctor class))))
-        (tag (deftype-tag-of-name class)))
-    (and ctor
-         (if tag (type-ctor-takes? tag n) (host-arity-ok? ctor n #f))
-         ctor)))
+  (let ((e (or (host-ctor-entry class) (and (lazy-shims-class! class) (host-ctor-entry class)))))
+    (and e (ctor-taking e class n))))
 (define (host-new class . args) (host-new* class args #t))
 (define (host-new* class args autoload?)
-  (let ((ctor (host-new-ctor class)))
+  (let ((e (host-ctor-entry class)))
     (cond
-      (ctor (apply ctor args))
+      (e (apply (or (ctor-taking e class (length args)) (no-matching-ctor class)) args))
       ;; the constructor may live in a provider that has not loaded yet — autoload
       ;; and retry once before falling through to the var / no-ctor paths.
       ((and autoload? (lib-try-autoload! class)) (host-new* class args #f))
       (else
-       (let* ((mapped (ns-class-name (chez-current-ns) class))
-              (ctor (and mapped (host-new-ctor mapped))))
+       (let ((mapped (ns-class-name (chez-current-ns) class)))
          (cond
            ;; a simple name the current namespace maps to a class: one that code
            ;; built at run time hands over, since the analyzer passes a mapped
            ;; name's class in full
-           (ctor (apply ctor args))
+           ((and mapped (host-ctor-entry mapped)) (host-new* mapped args #f))
            ;; (clojure.core$inc.): a named fn's class, which print-dup writes
            ;; for a fn as #=(clojure.core$inc. ). The JVM makes a fresh instance
            ;; of the class; a fn here is its own only instance.
@@ -3208,11 +3326,9 @@
            ;; arity mismatch on a class that exists (#1683). Only a class jolt
            ;; does have — statics, or a place in the class graph — is a
            ;; genuinely missing ctor.
-           (else
-            (throw-jvm (quote IllegalArgumentException)
-              (if (or (lib-provider-for class) (not (host-class-known? class)))
-                  (unknown-class-message class)
-                  (string-append "No matching ctor found for class " (static-class-fqn class)))))))))))
+           ((or (lib-provider-for class) (not (host-class-known? class)))
+            (throw-jvm (quote IllegalArgumentException) (unknown-class-message class)))
+           (else (no-matching-ctor class))))))))
 
 ;; The fn a var holds whose class is CLASS (ns$name, munged), or #f. Only a
 ;; top-level fn's class names a var: one with a further $ (ns$f$fn__12) is a
@@ -3241,13 +3357,7 @@
 ;; kept; the autoload and var paths stay host-new's, every time.
 (define (host-new-site-make) (box #f))
 (define (host-new-site-miss site class . args)
-  (let* ((epoch class-ctor-epoch) (ctor (host-new-ctor class)))
-    (if ctor
-        (let ((new (cons epoch ctor)))
-          (memory-order-release)
-          (set-box! site new)
-          (apply ctor args))
-        (apply host-new class args))))
+  (apply (host-new-site-resolve site class (length args)) args))
 (define-syntax host-new-site/i
   (syntax-rules ()
     ((_ site0 class arg ...)
@@ -3257,22 +3367,25 @@
            (host-new-site-miss site class arg ...))))))
 
 ;; The constructor alone, for a caller that writes the call out itself: a call a
-;; macro makes has no source position, so a throwable built by it had no line.
-(define (host-new-site-resolve site class)
-  (let* ((epoch class-ctor-epoch) (ctor (host-new-ctor class)))
-    (if ctor
-        (let ((new (cons epoch ctor)))
+;; macro makes has no source position, so a throwable built by it had no line. The site
+;; always passes N arguments, so the constructor it keeps is one that takes them.
+(define (host-new-site-resolve site class n)
+  (let ((e (host-ctor-entry class)))
+    (if e
+        (let ((ctor (or (ctor-taking e class n) (no-matching-ctor class))))
           (memory-order-release)
-          (set-box! site new)
+          (set-box! site (cons (vector-ref e 0) ctor))
           ctor)
         (lambda args (apply host-new class args)))))
 (define-syntax host-new-site-ctor/i
   (syntax-rules ()
-    ((_ site0 class)
+    ((_ site0 class n)
      (let* ((site site0) (c (unbox site)))
        (if (and c (fx= (car c) class-ctor-epoch))
            (cdr c)
-           (host-new-site-resolve site class))))))
+           (host-new-site-resolve site class n))))
+    ;; a seed minted before the site gave its count passes none
+    ((_ site class) (lambda args (apply host-new class args)))))
 
 ;; Does jolt know CLASS — a simple, imported or qualified name — as a class, ctor
 ;; or no ctor: the runtime registers statics or a ctor for it, or the class graph

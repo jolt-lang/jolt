@@ -380,9 +380,7 @@
 ;; registering bumps instance-arms-epoch (host-static-classes.ss), retiring an
 ;; answer cached before it existed. Anything else takes the full path.
 (define (instance-type-arg t)
-  (let ((t (cond ((jclass? t) (jclass-name t))
-                 ((and (procedure? t) (deftype-ctor-tag t)))
-                 (else t))))
+  (let ((t (if (jclass? t) (jclass-name t) t)))
     (if (and (string? t)
              (or (fx= 0 (string-length t)) (not (char=? (string-ref t 0) #\[))))
         (jolt-symbol #f t)
@@ -450,13 +448,7 @@
 
 ;; The plain walk, which the memo must always agree with (the dispatch-caches
 ;; unit rows compare the two).
-;; a deftype's name is asked about as the Class it stands for, whose arms know what a
-;; Class is, and not as the procedure it is
 (define (instance-check-walk ts val)
-  (if (and (procedure? val) (deftype-ctor-tag val))
-      (instance-check-walk1 ts (jolt-class-for (deftype-ctor-tag val)))
-      (instance-check-walk1 ts val)))
-(define (instance-check-walk1 ts val)
   (let loop ((rs instance-check-registry))
     (if (or (null? rs) (and (symbol-t? ts) (retired-own-class? (symbol-t-name ts) val)))
         (instance-check-base ts val)
@@ -464,10 +456,7 @@
           (if (eq? r 'pass) (loop (cdr rs)) r)))))
 
 (define (instance-check type-sym0 val)
-  ;; a Class value as the type arg (instance? (class x) y) -> use its name string.
-  ;; A deftype/defrecord type token is a procedure (protocols.ss make-type-token); use the tag
-  ;; ("ns.Name") it carries so (instance? Bar x) works when Bar is passed by value
-  ;; (schema's record*/class-schema hold the type as a value, not a literal symbol).
+  ;; a Class value as the type arg (instance? (class x) y) -> use its name string
   (let ((ts (instance-type-arg type-sym0)))
     (cond
       ;; a redefined type's OLD class (class-model.ss jolt-retired-class-token)
@@ -529,7 +518,6 @@
 ;; Class token, and a deftype/defrecord's type token.
 (define (jolt-class-arg t)
   (cond ((jclass? t) t)
-        ((and (procedure? t) (deftype-ctor-tag t)) t)
         ((jolt-nil? t)
          (throw-jvm 'NullPointerException
                     "Cannot invoke \"java.lang.Class.isInstance(Object)\" because \"c\" is null"))

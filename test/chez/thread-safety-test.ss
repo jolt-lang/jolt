@@ -171,67 +171,71 @@
                  90.0 "4. concurrent map-literal reads"))
 (ok "4. every map kept its own source order" (= rdr-bad 0))
 
-;; --- 5. the deftype ctor -> tag table ----------------------------------------
-;; Also weak-eq, but the opposite profile: read on multimethod dispatch and the
-;; class-tag chain, written only at deftype/defrecord DEFINITION. A mutex would
-;; sit on dispatch to protect a write that happens a few hundred times in a
-;; process, so it is COPY-ON-WRITE instead — the writer copies under a lock and
-;; swaps the box, and a reader unboxes once and walks a table nobody will mutate
-;; again.
+;; --- 5. the retired types ----------------------------------------------------
+;; records.ss retired-desc-box: weak-eq, read wherever an instance's type is asked
+;; about and written only when a type is REDEFINED. A mutex would sit on dispatch to
+;; protect a write that happens a few times in a process, so it is COPY-ON-WRITE
+;; instead — the writer copies and swaps the box, and a reader unboxes once and
+;; walks a table nobody will mutate again.
 ;;
-;; No hammer here. A rare-writer table cannot be made to fault on demand, and a
-;; synthetic one would pass unfixed (this scenario did, at 200 ctors and again at
-;; 20000). What IS exact is the mechanism: a snapshot taken before a write must
-;; still be the table it was. Revert the writer to mutating in place and the first
-;; two checks fail immediately, with no timing involved.
-(printf "\n== 5. the ctor-tag table is copy-on-write ==\n")
-(define tag-ctor-a (lambda () 'a))
-(define tag-ctor-b (lambda () 'b))
-(deftype-ctor-tag-set! tag-ctor-a "t.A")
-(define tag-snapshot (unbox chez-deftype-ctor-tag-box))
-(define tag-snapshot-size (hashtable-size tag-snapshot))
-(deftype-ctor-tag-set! tag-ctor-b "t.B")
+;; No hammer that waits for a crash. A rare-writer table cannot be made to fault on
+;; demand, and a synthetic one would pass unfixed. What IS exact is the mechanism: a
+;; snapshot taken before a write must still be the table it was. Revert the writer to
+;; mutating in place and the first two checks fail immediately, with no timing
+;; involved.
+(printf "\n== 5. the table of retired types is copy-on-write ==\n")
+(define (retire! d) (with-mutex rec-tbl-mu (retire-desc! d)))
+(define (retired-under? d tag) (string=? (jrdesc-rtag d) tag))
+(define desc-a (make-jrdesc "t.A" '()))
+(define desc-b (make-jrdesc "t.B" '()))
+(define rtag-a (retire! desc-a))
+(define retired-snapshot (unbox retired-desc-box))
+(define retired-snapshot-size (hashtable-size retired-snapshot))
+(define rtag-b (retire! desc-b))
 (ok "5. a write swaps the box instead of mutating in place"
-    (not (eq? tag-snapshot (unbox chez-deftype-ctor-tag-box))))
+    (not (eq? retired-snapshot (unbox retired-desc-box))))
 (ok "5. a reader's snapshot is unaffected by the write"
-    (and (= tag-snapshot-size (hashtable-size tag-snapshot))
-         (not (hashtable-ref tag-snapshot tag-ctor-b #f))))
+    (and (= retired-snapshot-size (hashtable-size retired-snapshot))
+         (not (hashtable-ref retired-snapshot desc-b #f))))
 (ok "5. the new table carries both entries"
-    (and (equal? (deftype-ctor-tag tag-ctor-a) "t.A")
-         (equal? (deftype-ctor-tag tag-ctor-b) "t.B")))
-;; the copy has to stay WEAK, or every ctor ever defined would be pinned
-(ok "5. the copy is still a weak table" (hashtable-weak? (unbox chez-deftype-ctor-tag-box)))
-;; and concurrent readers must still see a consistent table while types register
-(define tag-bad 0)
-(define tag-bad-mu (make-mutex))
-(define tag-n 4000)
-(define tag-ctors
+    (and (retired-under? desc-a rtag-a) (retired-under? desc-b rtag-b)
+         (not (string=? rtag-a "t.A")) (not (string=? rtag-a rtag-b))))
+;; the copy has to stay WEAK, or every type ever redefined would be pinned
+(ok "5. the copy is still a weak table" (hashtable-weak? (unbox retired-desc-box)))
+;; and concurrent readers must still see a consistent table while types are redefined
+(define retired-bad 0)
+(define retired-bad-mu (make-mutex))
+(define retired-n 2000)
+(define (desc-tag i) (string-append "t.T" (number->string i)))
+(define descs
   (let loop ((i 0) (acc '()))
-    (if (fx=? i tag-n) (list->vector (reverse acc)) (loop (fx+ i 1) (cons (lambda () i) acc)))))
-(define (tag-want i) (string-append "t.T" (number->string i)))
+    (if (fx=? i retired-n) (list->vector (reverse acc)) (loop (fx+ i 1) (cons (make-jrdesc (desc-tag i) '()) acc)))))
+(define rtags (make-vector retired-n #f))
+(define (rtag-of? i got)
+  (let ((want (desc-tag i)) (n (string-length got)))
+    (and (fx>=? n (string-length want)) (string=? (substring got 0 (string-length want)) want))))
 (ok "5. definers and dispatchers all finished"
     (run-threads 9
                  (lambda (t)
                    (if (fx=? t 0)
                        (let loop ((i 0))
-                         (when (fx<? i tag-n)
-                           (deftype-ctor-tag-set! (vector-ref tag-ctors i) (tag-want i))
+                         (when (fx<? i retired-n)
+                           (vector-set! rtags i (retire! (vector-ref descs i)))
                            (loop (fx+ i 1))))
                        (let loop ((r 0))
-                         (when (fx<? r 40)
+                         (when (fx<? r 80)
                            (let inner ((i 0))
-                             (when (fx<? i tag-n)
-                               (let ((got (deftype-ctor-tag (vector-ref tag-ctors i))))
-                                 (when (and got (not (string=? got (tag-want i))))
-                                   (with-mutex tag-bad-mu (set! tag-bad (+ tag-bad 1)))))
+                             (when (fx<? i retired-n)
+                               (unless (rtag-of? i (jrdesc-rtag (vector-ref descs i)))
+                                 (with-mutex retired-bad-mu (set! retired-bad (+ retired-bad 1))))
                                (inner (fx+ i 1))))
                            (loop (fx+ r 1))))))
-                 120.0 "5. ctor-tag churn"))
-(ok "5. no read ever returned another type's tag" (= tag-bad 0))
-(ok "5. every ctor is registered at the end"
+                 120.0 "5. redefinition churn"))
+(ok "5. no read ever returned another type's tag" (= retired-bad 0))
+(ok "5. every descriptor has its own registry tag at the end"
     (let loop ((i 0))
-      (cond ((fx=? i tag-n) #t)
-            ((equal? (deftype-ctor-tag (vector-ref tag-ctors i)) (tag-want i)) (loop (fx+ i 1)))
+      (cond ((fx=? i retired-n) #t)
+            ((retired-under? (vector-ref descs i) (vector-ref rtags i)) (loop (fx+ i 1)))
             (else #f))))
 
 ;; --- 6. the multimethod tables ------------------------------------------------

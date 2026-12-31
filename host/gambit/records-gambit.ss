@@ -451,28 +451,6 @@
 (define chez-deftype-tag-set
   (make-hashtable string-hash string=?))
 
-(define chez-deftype-ctor-tag-box
-  (box (make-weak-eq-hashtable)))
-
-(define chez-deftype-ctor-tag-mu (make-mutex))
-
-(define (deftype-ctor-tag p)
-  (hashtable-ref (unbox chez-deftype-ctor-tag-box) p #f))
-
-(define (deftype-ctor-tag-set! ctor tag)
-  (jolt-identity-hasheq-seed! ctor (jolt-hash tag))
-  (jolt-with-mutex
-    chez-deftype-ctor-tag-mu
-    (let ((t (hashtable-copy
-               (unbox chez-deftype-ctor-tag-box)
-               #t)))
-      (hashtable-set! t ctor tag)
-      (set-box! chez-deftype-ctor-tag-box t))))
-
-(define (mm-dispatch-val-canon dval)
-  (let ((tag (and (procedure? dval) (deftype-ctor-tag dval))))
-    (if tag (jolt-class-for tag) dval)))
-
 (define chez-simple-name-tag
   (make-hashtable string-hash string=?))
 
@@ -2414,10 +2392,7 @@
              (string=? (jch-last-segment ki) (jch-last-segment qi))))))
 
 (define (class-value-name v)
-  (cond
-    ((jclass? v) (jclass-name v))
-    ((procedure? v) (deftype-ctor-tag v))
-    (else #f)))
+  (and (jclass? v) (jclass-name v)))
 
 (define (ns-mapped-var ns name)
   (let* ((own (var-cell-lookup ns name))
@@ -2982,8 +2957,7 @@
        (vht-slot bv 18 (jch-tags "clojure.lang.LazySeq")))
       ((var-cell? obj)
        (vht-slot bv 19 (jch-tags "clojure.lang.Var")))
-      ((or (jclass? obj)
-           (and (procedure? obj) (deftype-ctor-tag obj)))
+      ((jclass? obj)
        (vht-slot bv 21 (jch-tags "java.lang.Class")))
       ((and (procedure? obj)
             (or (procedure-class-name-hook obj)
@@ -3056,27 +3030,11 @@
                 (jrec-prim-coerce (vector-ref co i) a) ...)))
        (args (slow args))))))
 
-(define (make-type-token tag)
-  (lambda args
-    (throw-jvm
-      'ClassCastException
-      (string-append
-        "class java.lang.Class cannot be cast to class clojure.lang.IFn ("
-        tag
-        ")"))))
-
-(define jolt-fn?
-  (let ((token-code (sa-procedure-code (make-type-token ""))))
-    (lambda (x)
-      (if (procedure? x)
-          (not (and (eq? (sa-procedure-code x) token-code)
-                    (deftype-ctor-tag x)))
-          (own-type-declares? "clojure.lang.Fn" x)))))
+(define (jolt-fn? x)
+  (or (procedure? x)
+      (own-type-declares? "clojure.lang.Fn" x)))
 
 (def-var! "clojure.core" "fn?" jolt-fn?)
-
-(define (deftype-factory token)
-  (hashtable-ref class-ctors-tbl (deftype-ctor-tag token) #f))
 
 (define (type-ctor-takes? tag n)
   (let* ((d (hashtable-ref chez-tag-desc tag #f))
@@ -3086,14 +3044,87 @@
              (hashtable-ref chez-record-type-tbl tag #f)
              #t))))
 
+(define (jrec-of-args desc flags args)
+  (let* ((nf (jrdesc-nfields desc))
+         (v (make-vector nf jolt-nil)))
+    (let loop ((as args) (i 0))
+      (if (or (null? as) (fx=? i nf))
+          (make-jrec desc v jolt-nil)
+          (let ((a (car as)))
+            (vector-set! v i (jrec-flag-coerce flags i a))
+            (loop (cdr as) (+ i 1)))))))
+
+(define (type-ctor desc flags other)
+  (let* ((nf (jrdesc-nfields desc))
+         (slow (lambda (args)
+                 (if (fx=? (length args) nf)
+                     (jrec-of-args desc flags args)
+                     (other args))))
+         (co (and (exists (lambda (x) x) (vector->list flags))
+                  (let ((v (make-vector nf #f)))
+                    (do ((i 0 (fx+ i 1)))
+                        ((fx=? i (fxmin nf (vector-length flags))) v)
+                      (vector-set! v i (vector-ref flags i)))))))
+    (case nf
+      ((0)
+       (lambda args
+         (if (null? args)
+             (make-jrec0 desc jolt-nil 0 jolt-nil)
+             (slow args))))
+      ((1) (jrec-fixed-ctor make-jrec1 desc co slow (a0) (0)))
+      ((2)
+       (jrec-fixed-ctor make-jrec2 desc co slow (a0 a1) (0 1)))
+      ((3)
+       (jrec-fixed-ctor make-jrec3 desc co slow (a0 a1 a2)
+         (0 1 2)))
+      ((4)
+       (jrec-fixed-ctor make-jrec4 desc co slow (a0 a1 a2 a3)
+         (0 1 2 3)))
+      ((5)
+       (jrec-fixed-ctor make-jrec5 desc co slow (a0 a1 a2 a3 a4)
+         (0 1 2 3 4)))
+      ((6)
+       (jrec-fixed-ctor make-jrec6 desc co slow (a0 a1 a2 a3 a4 a5)
+         (0 1 2 3 4 5)))
+      ((7)
+       (jrec-fixed-ctor make-jrec7 desc co slow
+         (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
+      ((8)
+       (jrec-fixed-ctor make-jrec8 desc co slow
+         (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
+      (else
+       (or (jrec-wide-ctor nf desc co slow)
+           (lambda args (slow args)))))))
+
+(define (type-factory-arity-error tag args)
+  (let ((nm (jch-import-name tag)))
+    (jolt-arity-error-name
+      (string-append
+        (substring
+          tag
+          0
+          (fx- (string-length tag) (string-length nm) 1))
+        "/->"
+        nm)
+      (length args))))
+
+(define (deftype-factory c)
+  (let ((tag (jclass-name c)))
+    (type-ctor
+      (hashtable-ref chez-tag-desc tag #f)
+      (hashtable-ref chez-record-prim-tbl tag #f)
+      (lambda (args) (type-factory-arity-error tag args)))))
+
 (define (make-deftype-class . args)
-  (apply define-deftype! #t args))
+  (jolt-class-for (apply define-deftype! args)))
 
 (define (make-deftype-ctor . args)
-  (apply define-deftype! #f args))
+  (hashtable-ref
+    class-ctors-tbl
+    (apply define-deftype! args)
+    #f))
 
-(define (define-deftype! token? name-sym field-kws .
-         rest-args)
+(define (define-deftype! name-sym field-kws . rest-args)
   (let* ((tag (string-append
                 (chez-current-ns)
                 "."
@@ -3104,78 +3135,26 @@
                          '()))
          (prim-flags (list->vector
                        (map chez-field-prim-kind field-tags)))
-         (nprim (vector-length prim-flags))
          (desc (make-jrdesc tag kws))
-         (_ (let ((old-desc (hashtable-ref chez-tag-desc tag #f)))
-              (when old-desc (retire-type-desc! tag old-desc))))
-         (_ (jolt-with-mutex
-              rec-tbl-mu
-              (hashtable-set! chez-tag-desc tag desc)))
          (nf (length kws))
-         (ctor-name (string-append
-                      (chez-current-ns)
-                      "/->"
-                      (symbol-t-name name-sym)))
-         (build (lambda (args)
-                  (let ((v (make-vector nf jolt-nil)))
-                    (let loop ((as args) (i 0))
-                      (if (or (null? as) (fx=? i nf))
-                          (make-jrec desc v jolt-nil)
-                          (let ((a (car as)))
-                            (vector-set!
-                              v
-                              i
-                              (jrec-flag-coerce prim-flags i a))
-                            (loop (cdr as) (+ i 1))))))))
-         (slow (lambda (args)
-                 (let ((n (length args)))
-                   (cond
-                     ((= n nf) (build args))
-                     ((type-ctor-takes? tag n)
-                      (let* ((r (build args))
-                             (m (list-ref args nf))
-                             (ext (list-ref args (+ nf 1)))
-                             (r (if (jolt-nil? ext)
-                                    r
-                                    (jrec-assoc-entries r ext))))
-                        (if (jolt-nil? m) r (jolt-with-meta r m))))
-                     (else (jolt-arity-error-name ctor-name n))))))
-         (co (and (exists (lambda (x) x) (vector->list prim-flags))
-                  (let ((v (make-vector nf #f)))
-                    (do ((i 0 (fx+ i 1)))
-                        ((fx=? i (fxmin nf nprim)) v)
-                      (vector-set! v i (vector-ref prim-flags i))))))
-         (ctor (case nf
-                 ((0)
-                  (lambda args
-                    (if (null? args)
-                        (make-jrec0 desc jolt-nil 0 jolt-nil)
-                        (slow args))))
-                 ((1) (jrec-fixed-ctor make-jrec1 desc co slow (a0) (0)))
-                 ((2)
-                  (jrec-fixed-ctor make-jrec2 desc co slow (a0 a1) (0 1)))
-                 ((3)
-                  (jrec-fixed-ctor make-jrec3 desc co slow (a0 a1 a2)
-                    (0 1 2)))
-                 ((4)
-                  (jrec-fixed-ctor make-jrec4 desc co slow (a0 a1 a2 a3)
-                    (0 1 2 3)))
-                 ((5)
-                  (jrec-fixed-ctor make-jrec5 desc co slow (a0 a1 a2 a3 a4)
-                    (0 1 2 3 4)))
-                 ((6)
-                  (jrec-fixed-ctor make-jrec6 desc co slow
-                    (a0 a1 a2 a3 a4 a5) (0 1 2 3 4 5)))
-                 ((7)
-                  (jrec-fixed-ctor make-jrec7 desc co slow
-                    (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
-                 ((8)
-                  (jrec-fixed-ctor make-jrec8 desc co slow
-                    (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
-                 (else
-                  (or (jrec-wide-ctor nf desc co slow)
-                      (lambda args (slow args))))))
-         (token (if token? (make-type-token tag) ctor)))
+         (ctor (type-ctor
+                 desc
+                 prim-flags
+                 (lambda (args)
+                   (if (type-ctor-takes? tag (length args))
+                       (let* ((r (jrec-of-args desc prim-flags args))
+                              (m (list-ref args nf))
+                              (ext (list-ref args (+ nf 1)))
+                              (r (if (jolt-nil? ext)
+                                     r
+                                     (jrec-assoc-entries r ext))))
+                         (if (jolt-nil? m) r (jolt-with-meta r m)))
+                       (type-factory-arity-error tag args))))))
+    (let ((old-desc (hashtable-ref chez-tag-desc tag #f)))
+      (when old-desc (retire-type-desc! tag old-desc)))
+    (jolt-with-mutex
+      rec-tbl-mu
+      (hashtable-set! chez-tag-desc tag desc))
     (jolt-with-mutex
       rec-tbl-mu
       (hashtable-set! chez-deftype-tag-set tag #t)
@@ -3185,7 +3164,6 @@
         tag))
     (class-ctor-set! tag ctor)
     (jch-set-supers! tag '("clojure.lang.IType"))
-    (deftype-ctor-tag-set! token tag)
     (let* ((metas (if (and (pair? rest-args)
                            (pair? (cdr rest-args))
                            (pair? (cddr rest-args)))
@@ -3228,7 +3206,7 @@
                      (else (cons (car xs) (loop (cdr ks) (cdr xs)))))))))
       (declare-type-fields! tag kws (pad field-tags jolt-nil)
         (pad (arg 1) #t) (arg 3)))
-    token))
+    tag))
 
 (define (make-protocol name-str methods . rest)
   (let* ((sigs (if (null? rest) (jolt-hash-map) (car rest)))
@@ -4445,11 +4423,6 @@
   (lambda (c)
     (if (condition? c) (condition->message-string c) jolt-nil)))
 
-(define rd-class-method-hook #f)
-
-(define (set-rd-class-method-hook! f)
-  (set! rd-class-method-hook f))
-
 (define (rd-persistent-list? obj)
   (or (pvec? obj)
       (cseq? obj)
@@ -4663,22 +4636,6 @@
 (define (rd-ref-touch r) (jolt-ensure r) jolt-nil)
 
 (define (rd-ref-trim-history r) jolt-nil)
-
-(define (rd-type-token-method obj tag method-name rest)
-  (let ((hit (and rd-class-method-hook
-                  (rd-class-method-hook tag method-name rest))))
-    (if (pair? hit)
-        (car hit)
-        (let ((jvm (jch-jvm-spelling tag)))
-          (cond
-            ((or (string=? method-name "getName")
-                 (string=? method-name "getCanonicalName")
-                 (string=? method-name "getTypeName"))
-             jvm)
-            ((string=? method-name "getSimpleName") (last-dot jvm))
-            ((string=? method-name "toString")
-             (string-append "class " jvm))
-            (else (dispatch-miss obj method-name rest)))))))
 
 (define (rd-multifn-method obj method-name rest)
   (cond
@@ -5204,9 +5161,6 @@
          rest-args)
   (let ((rest (method-rest-args->list rest-args)))
     (cond
-      ((and (procedure? obj) (deftype-ctor-tag obj)) =>
-       (lambda (tag)
-         (rd-type-token-method obj tag method-name rest)))
       ((jolt-multifn? obj)
        (rd-multifn-method obj method-name rest))
       ((and (jrec? obj)

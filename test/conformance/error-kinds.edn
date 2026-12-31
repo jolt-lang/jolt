@@ -168,6 +168,13 @@
   `:import`-ed class short name whose provider has not autoloaded yet. Carries
   :symbol, :namespace and :ns alongside the position."
 
+ :analyze/class-called
+ "A class in call position: `(String 1)`, or `(Rec 1)` for a `defrecord` or
+  `deftype` `Rec`, where `(Rec. 1)` or `(->Rec 1)` was meant. The name is mapped to a
+  class in the namespace, so it is no function: `Expecting var, but Rec is mapped to
+  class user.Rec`, as the JVM's Compiler.lookupVar reports it. `macroexpand` of such
+  a form says the same."
+
  :analyze/no-such-var
  "A qualified symbol whose namespace half, an alias or a namespace name, names a
   loaded namespace that has no such var: `No such var: s/nope`, as the JVM's

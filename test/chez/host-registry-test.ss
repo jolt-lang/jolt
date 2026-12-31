@@ -189,11 +189,8 @@
 (define (unkeyed? r) (or (extends? r 'jrec) (extends? r 'jreify)))
 (define (table? r) (extends? r 'htable))
 ;; values of those that an arm claims for what is in them
-(define type-token (lambda () 'a-deftype-name))
-(deftype-ctor-tag-set! type-token "reg.test.T")
 (define unkeyed-samples
-  (list type-token
-        (var-deref "clojure.core" "identity")
+  (list (var-deref "clojure.core" "identity")
         (jolt-make-proxy-in "reg.test" (jolt-hash-map) jolt-nil "java.util.ArrayList")
         (make-scoll scoll-map-tag #f 0 #f #f #f)
         (make-scoll kw-sorted-set #f 0 #f #f #f)))

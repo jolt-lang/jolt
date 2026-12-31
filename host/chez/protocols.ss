@@ -91,12 +91,8 @@
 ;; hc-deftype-ctor-class), hints, the heads of type bodies and extend forms
 ;; (records-dispatch.ss class-tag-of), resolve.
 ;;
-;; The registered name of the class a value stands for, or #f: a Class, or the
-;; token a deftype's name holds.
-(define (class-value-name v)
-  (cond ((jclass? v) (jclass-name v))
-        ((procedure? v) (deftype-ctor-tag v))
-        (else #f)))
+;; The registered name of a Class, or #f for any other value.
+(define (class-value-name v) (and (jclass? v) (jclass-name v)))
 ;; The var NS maps NAME to, its own or one it refers, or #f.
 (define (ns-mapped-var ns name)
   (let* ((own (var-cell-lookup ns name))
@@ -750,11 +746,9 @@
       ;; a var is clojure.lang.Var (also IDeref / IFn) — reitit's Expand protocol
       ;; extends to Var so a #'handler route dispatches.
       ((var-cell? obj) (vht-slot bv 19 (jch-tags "clojure.lang.Var")))
-        ;; a Class VALUE — a modeled host Class (jhost "class") or a deftype/record
-        ;; type token (make-type-token). Both are java.lang.Class on the JVM, so a
-        ;; protocol extended to Class dispatches on them (schema extends its Schema
-        ;; protocol to Class, then calls (spec SomeClass)).
-        ((or (jclass? obj) (and (procedure? obj) (deftype-ctor-tag obj)))
+        ;; a Class: a protocol extended to Class dispatches on one (schema extends
+        ;; its Schema protocol to Class, then calls (spec SomeClass)).
+        ((jclass? obj)
          (vht-slot bv 21 (jch-tags "java.lang.Class")))
         ;; a named fn reports its own JVM-style class "ns$munged-name" (the same
         ;; (class the-fn) yields) ahead of AFunction's ancestry from the class
@@ -881,113 +875,105 @@
             (mk desc jolt-nil 0 jolt-nil a ...)
             (mk desc jolt-nil 0 jolt-nil (jrec-prim-coerce (vector-ref co i) a) ...)))
        (args (slow args))))))
-;; The value a deftype's name holds stands for its class (deftype-ctor-tag), so it
-;; constructs nothing: called, it is the ClassCastException a Class is. A closure
-;; of its own per type, being keyed by identity.
-(define (make-type-token tag)
-  (lambda args
-    (throw-jvm 'ClassCastException
-               (string-append "class java.lang.Class cannot be cast to class clojure.lang.IFn (" tag ")"))))
 ;; fn? is (instance? clojure.lang.Fn x) on the JVM, so a deftype or reify that
 ;; declares the Fn marker answers true too, as instance? already does here
-;; (own-type-declares? is records-interop.ss's, loaded later), and a type's token is
-;; no fn. Every token runs the one code object of the lambda above, so a procedure
-;; that runs another is a fn without a look in the table. Where procedures answer no
-;; code (Gambit) each is looked up.
-(define jolt-fn?
-  (let ((token-code (sa-procedure-code (make-type-token ""))))
-    (lambda (x)
-      (if (procedure? x)
-          (not (and (eq? (sa-procedure-code x) token-code) (deftype-ctor-tag x)))
-          (own-type-declares? "clojure.lang.Fn" x)))))
+;; (own-type-declares? is records-interop.ss's, loaded later).
+(define (jolt-fn? x) (or (procedure? x) (own-type-declares? "clojure.lang.Fn" x)))
 (def-var! "clojure.core" "fn?" jolt-fn?)
-;; the constructor of the type TOKEN names: what (Name. ...) calls and ->Name holds
-(define (deftype-factory token)
-  (hashtable-ref class-ctors-tbl (deftype-ctor-tag token) #f))
 ;; Does the constructor of the program type TAG take N arguments? Its fields, and for
 ;; a record also its metadata and the map of its other keys after them.
 (define (type-ctor-takes? tag n)
   (let* ((d (hashtable-ref chez-tag-desc tag #f)) (nf (if d (jrdesc-nfields d) -1)))
     (or (fx=? n nf)
         (and (fx=? n (fx+ nf 2)) (hashtable-ref chez-record-type-tbl tag #f) #t))))
-;; make-deftype-class is what the deftype macro calls: the type, as the token its name
-;; holds. make-deftype-ctor makes the same type and answers its constructor, standing
-;; for the class too, which is what the macro called before Name and ->Name were two
-;; values: a seed minted then, as stage0 may be, still boots on this runtime.
-(define (make-deftype-class . args) (apply define-deftype! #t args))
-(define (make-deftype-ctor . args) (apply define-deftype! #f args))
-(define (define-deftype! token? name-sym field-kws . rest-args)
+;; An instance of DESC's type from the first of ARGS, a value for each field, each cast
+;; as FLAGS says (chez-field-prim-kind).
+(define (jrec-of-args desc flags args)
+  (let* ((nf (jrdesc-nfields desc)) (v (make-vector nf jolt-nil)))
+    (let loop ((as args) (i 0))
+      (if (or (null? as) (fx=? i nf))
+          (make-jrec desc v jolt-nil)
+          (let ((a (car as)))
+            (vector-set! v i (jrec-flag-coerce flags i a))
+            (loop (cdr as) (+ i 1)))))))
+;; What constructs DESC's type from a value for each field, by the native ctor of its
+;; field count (jrec-fixed-ctor). OTHER is applied to a list of any other length.
+(define (type-ctor desc flags other)
+  (let* ((nf (jrdesc-nfields desc))
+         (slow (lambda (args)
+                 (if (fx=? (length args) nf) (jrec-of-args desc flags args) (other args))))
+         (co (and (exists (lambda (x) x) (vector->list flags))
+                  (let ((v (make-vector nf #f)))
+                    (do ((i 0 (fx+ i 1))) ((fx=? i (fxmin nf (vector-length flags))) v)
+                      (vector-set! v i (vector-ref flags i)))))))
+    (case nf
+      ;; not a case-lambda: a 0-arity clause beside a bare rest clause is the
+      ;; pair Gambit's expander drops the rest parameter of
+      ;; (backend_scheme.clj emit-fn)
+      ((0) (lambda args (if (null? args) (make-jrec0 desc jolt-nil 0 jolt-nil) (slow args))))
+      ((1) (jrec-fixed-ctor make-jrec1 desc co slow (a0) (0)))
+      ((2) (jrec-fixed-ctor make-jrec2 desc co slow (a0 a1) (0 1)))
+      ((3) (jrec-fixed-ctor make-jrec3 desc co slow (a0 a1 a2) (0 1 2)))
+      ((4) (jrec-fixed-ctor make-jrec4 desc co slow (a0 a1 a2 a3) (0 1 2 3)))
+      ((5) (jrec-fixed-ctor make-jrec5 desc co slow (a0 a1 a2 a3 a4) (0 1 2 3 4)))
+      ((6) (jrec-fixed-ctor make-jrec6 desc co slow (a0 a1 a2 a3 a4 a5) (0 1 2 3 4 5)))
+      ((7) (jrec-fixed-ctor make-jrec7 desc co slow (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
+      ((8) (jrec-fixed-ctor make-jrec8 desc co slow (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
+      ;; wider: the generated per-width positional ctor (records.ss
+      ;; jrec-wide-ctor), the variadic path past its bound
+      (else (or (jrec-wide-ctor nf desc co slow)
+                (lambda args (slow args)))))))
+;; The JVM ArityException names the positional ctor: "… passed to: ns/->Name".
+(define (type-factory-arity-error tag args)
+  (let ((nm (jch-import-name tag)))
+    (jolt-arity-error-name
+      (string-append (substring tag 0 (fx- (string-length tag) (string-length nm) 1)) "/->" nm)
+      (length args))))
+;; ->Name of the type whose class is C: it takes the fields and nothing else.
+(define (deftype-factory c)
+  (let ((tag (jclass-name c)))
+    (type-ctor (hashtable-ref chez-tag-desc tag #f) (hashtable-ref chez-record-prim-tbl tag #f)
+               (lambda (args) (type-factory-arity-error tag args)))))
+;; make-deftype-class is what the deftype macro calls: the type's class, which its name
+;; holds. make-deftype-ctor makes the same type and answers its constructor, which is
+;; what the macro called when the name held that: a seed minted then, as stage0 may be,
+;; still boots on this runtime.
+(define (make-deftype-class . args) (jolt-class-for (apply define-deftype! args)))
+(define (make-deftype-ctor . args) (hashtable-ref class-ctors-tbl (apply define-deftype! args) #f))
+;; Define the type; its tag.
+(define (define-deftype! name-sym field-kws . rest-args)
   (let* ((tag (string-append (chez-current-ns) "." (symbol-t-name name-sym)))
          (kws (seq->list field-kws))
          (field-tags (if (pair? rest-args) (seq->list (car rest-args)) '()))
          ;; the cast each ^double or ^long field gives a value on construction
          ;; (JVM primitive-field parity), so reading it back is that primitive.
          (prim-flags (list->vector (map chez-field-prim-kind field-tags)))
-         (nprim (vector-length prim-flags))
-          (desc (make-jrdesc tag kws))
-          ;; index the descriptor so file-impls! can mirror impls
-          ;; onto its ptable (protocol-resolve's record fast path). A re-def of
-          ;; the same type tag installs a fresh desc here, and the new definition
-          ;; starts from nothing. The old descriptor is retired, not invalidated:
-          ;; instances built before keep the old class's impls (its dispatch
-          ;; vector stays) and stop being instances of the new class -- see
-          ;; retire-type-desc!.
-          (_ (let ((old-desc (hashtable-ref chez-tag-desc tag #f)))
-               (when old-desc (retire-type-desc! tag old-desc))))
-          (_ (jolt-with-mutex rec-tbl-mu
-               (hashtable-set! chez-tag-desc tag desc)))
+         (desc (make-jrdesc tag kws))
          (nf (length kws))
-         ;; the ctor var's name, baked at definition (the JVM ArityException
-         ;; names the positional ctor: "… passed to: ns/->Name").
-         (ctor-name (string-append (chez-current-ns) "/->" (symbol-t-name name-sym)))
-           (build (lambda (args)
-                    (let ((v (make-vector nf jolt-nil)))
-                      (let loop ((as args) (i 0))
-                        (if (or (null? as) (fx=? i nf)) (make-jrec desc v jolt-nil)
-                            (let ((a (car as)))
-                             (vector-set! v i (jrec-flag-coerce prim-flags i a))
-                             (loop (cdr as) (+ i 1))))))))
-           (slow (lambda (args)
-                   (let ((n (length args)))
-                     (cond
-                       ((= n nf) (build args))
-                       ;; A record class has a second constructor on the JVM:
-                       ;; the fields, then __meta and __extmap. (R. f1 .. fn m
-                       ;; ext) is what a macro building records without the
-                       ;; positional factory emits (typed.clojure's create-expr
-                       ;; expands to `new` with all eight).
-                       ((type-ctor-takes? tag n)
-                        (let* ((r (build args))
-                               (m (list-ref args nf))
-                               (ext (list-ref args (+ nf 1)))
-                               (r (if (jolt-nil? ext) r (jrec-assoc-entries r ext))))
-                          (if (jolt-nil? m) r (jolt-with-meta r m))))
-                       (else
-                        (jolt-arity-error-name ctor-name n))))))
-           ;; the positional arity, straight to the native per-field-count ctor —
-           ;; see jrec-fixed-ctor
-           (co (and (exists (lambda (x) x) (vector->list prim-flags))
-                    (let ((v (make-vector nf #f)))
-                      (do ((i 0 (fx+ i 1))) ((fx=? i (fxmin nf nprim)) v)
-                        (vector-set! v i (vector-ref prim-flags i))))))
-           (ctor (case nf
-                   ;; not a case-lambda: a 0-arity clause beside a bare rest clause is the
-                   ;; pair Gambit's expander drops the rest parameter of
-                   ;; (backend_scheme.clj emit-fn)
-                   ((0) (lambda args (if (null? args) (make-jrec0 desc jolt-nil 0 jolt-nil) (slow args))))
-                   ((1) (jrec-fixed-ctor make-jrec1 desc co slow (a0) (0)))
-                   ((2) (jrec-fixed-ctor make-jrec2 desc co slow (a0 a1) (0 1)))
-                   ((3) (jrec-fixed-ctor make-jrec3 desc co slow (a0 a1 a2) (0 1 2)))
-                   ((4) (jrec-fixed-ctor make-jrec4 desc co slow (a0 a1 a2 a3) (0 1 2 3)))
-                   ((5) (jrec-fixed-ctor make-jrec5 desc co slow (a0 a1 a2 a3 a4) (0 1 2 3 4)))
-                   ((6) (jrec-fixed-ctor make-jrec6 desc co slow (a0 a1 a2 a3 a4 a5) (0 1 2 3 4 5)))
-                   ((7) (jrec-fixed-ctor make-jrec7 desc co slow (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
-                   ((8) (jrec-fixed-ctor make-jrec8 desc co slow (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
-                   ;; wider: the generated per-width positional ctor (records.ss
-                   ;; jrec-wide-ctor), the variadic path past its bound
-                   (else (or (jrec-wide-ctor nf desc co slow)
-                             (lambda args (slow args))))))
-           (token (if token? (make-type-token tag) ctor)))
+         ;; what (Name. ...) calls. A record class has a second constructor on the JVM:
+         ;; the fields, then __meta and __extmap. (R. f1 .. fn m ext) is what a macro
+         ;; building records without the positional factory emits (typed.clojure's
+         ;; create-expr expands to `new` with all eight).
+         (ctor (type-ctor desc prim-flags
+                 (lambda (args)
+                   (if (type-ctor-takes? tag (length args))
+                       (let* ((r (jrec-of-args desc prim-flags args))
+                              (m (list-ref args nf))
+                              (ext (list-ref args (+ nf 1)))
+                              (r (if (jolt-nil? ext) r (jrec-assoc-entries r ext))))
+                         (if (jolt-nil? m) r (jolt-with-meta r m)))
+                       (type-factory-arity-error tag args))))))
+    ;; index the descriptor so file-impls! can mirror impls
+    ;; onto its ptable (protocol-resolve's record fast path). A re-def of
+    ;; the same type tag installs a fresh desc here, and the new definition
+    ;; starts from nothing. The old descriptor is retired, not invalidated:
+    ;; instances built before keep the old class's impls (its dispatch
+    ;; vector stays) and stop being instances of the new class -- see
+    ;; retire-type-desc!.
+    (let ((old-desc (hashtable-ref chez-tag-desc tag #f)))
+      (when old-desc (retire-type-desc! tag old-desc)))
+    (jolt-with-mutex rec-tbl-mu
+      (hashtable-set! chez-tag-desc tag desc))
     ;; index the tag first: from here on the bare name answers this type wherever a
     ;; namespace maps it to nothing (host-static.ss lookup-class).
     (jolt-with-mutex rec-tbl-mu
@@ -1002,7 +988,6 @@
     ;; bare deftype is an IType; defrecord (which runs register-record-type!
     ;; right after) replaces the row with the record interface set.
     (jch-set-supers! tag '("clojure.lang.IType"))
-    (deftype-ctor-tag-set! token tag)
     ;; every deftype and defrecord class has a static getBasis on the JVM: its
     ;; field symbols, each carrying the metadata it was declared with (hints,
     ;; mutability). The macro hands that meta over as a 4th argument.
@@ -1028,7 +1013,7 @@
                                       ((null? xs) (cons d (loop (cdr ks) '())))
                                       (else (cons (car xs) (loop (cdr ks) (cdr xs)))))))))
       (declare-type-fields! tag kws (pad field-tags jolt-nil) (pad (arg 1) #t) (arg 3)))
-    token))
+    tag))
 
 ;; make-protocol: a protocol value the overlay reads via (get p :name)/(get p :methods),
 ;; carrying the keys Clojure's protocol map carries for everyone else — :sigs,

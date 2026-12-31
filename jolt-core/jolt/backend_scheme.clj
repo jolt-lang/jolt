@@ -1458,7 +1458,7 @@
                     (with-site node
                      (if (and (not= :gambit (session/target)) *const-pool* (var-cache?))
                       (str "((host-new-site-ctor/i " (hoist-const-per-site "(host-new-site-make)") " "
-                           (chez-str-lit (:class node)) ")" tail ")")
+                           (chez-str-lit (:class node)) " " (count args) ")" tail ")")
                       (str "(host-new " (chez-str-lit (:class node)) tail ")"))))))))))
 
 ;; if: the test is non-tail; then/else inherit the if's tail position.

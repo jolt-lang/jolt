@@ -1296,6 +1296,13 @@
                      ;; (image-encode-external); restored, it is the live one
                      ((enum-constant? x)
                       (if rebuild? (begin (hashtable-set! memo x x) x) #t))
+                     ;; a class is written as it is, and the copy read back stands for
+                     ;; the one Class of that name. The name of a class that a
+                     ;; redefinition retired finds another, so that copy stays.
+                     ((and restore? (jclass? x) (not (jclass-retired? x)))
+                      (let ((c (jolt-class-for (jclass-name x))))
+                        (hashtable-set! memo x c)
+                        c))
                      ;; R3 read side: image-owned records rebuild first, before
                      ;; user handlers could claim them. A stored fn source record
                      ;; becomes a live closure; a stored handler payload is handed

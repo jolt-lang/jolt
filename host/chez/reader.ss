@@ -2357,23 +2357,12 @@
 ;; implicit clojure.core, so an explicit :refer shadows core; then clojure.core
 ;; unless the name is :refer-clojure-excluded or ns-unmapped; else qualify to cns.
 (define (jsq-class-symbol cell)
-  ;; A var holding a Class object is jolt's model of an import — syntax-quote
-  ;; renders it as the class's FQN (ns=nil), like the JVM. A deftype/defrecord
-  ;; name is the var of that name holding the type's class token, which
-  ;; renders as its class name (munged, as (class x) reports it): the JVM maps
-  ;; the name to the class itself.
+  ;; A var holding a Class object is jolt's model of an import, and of the name of
+  ;; a type its namespace defines — syntax-quote renders it as the class's FQN
+  ;; (ns=nil), like the JVM.
   (and (var-cell? cell)
        (let ((v (var-cell-root cell)))
-         (cond ((jclass? v) (jolt-symbol #f (jclass-jvm-name v)))
-               ((and (procedure? v) (deftype-ctor-tag v))
-                => (lambda (tag)
-                     (let ((i (rdr-string-rindex-char tag #\.)))
-                       (and i
-                            (string=? (substring tag (fx+ i 1) (string-length tag))
-                                      (var-cell-name cell))
-                            (let ((c (jolt-class-for tag)))
-                              (and (jclass? c) (jolt-symbol #f (jclass-jvm-name c))))))))
-               (else #f)))))
+         (and (jclass? v) (jolt-symbol #f (jclass-jvm-name v))))))
 
 ;; The symbol `Base. reads as: Base's class FQN plus the dot when Base names a
 ;; class (jsq-class-symbol, a deftype included), else SYM unchanged.

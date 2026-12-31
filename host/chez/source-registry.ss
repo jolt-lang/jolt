@@ -267,7 +267,6 @@
                          (old (hashtable-ref seen code #f)))
                     (cond
                       ((not code))
-                      ((deftype-ctor-tag v) (hashtable-set! seen code 'shared))
                       ((not old) (hashtable-set! seen code (cons v nm)))
                       ((eq? old 'shared))
                       ((not (eq? (car old) v)) (hashtable-set! seen code 'shared))

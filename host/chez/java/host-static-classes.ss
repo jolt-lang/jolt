@@ -4754,16 +4754,6 @@
         ;; state to open, and its classes are public, so the member stands.
         (cons "prepRet" (lambda (c ret) ret))
         (cons "getAsMethodOfAccessibleBase" (lambda (c m target) m))))
-;; A deftype/defrecord type token answers every java.lang.Class method, through
-;; the SAME table (class inst) uses — records-dispatch.ss owns the token arm and
-;; loads before this file, so it calls back through here. Returns a one-element
-;; list holding the result (so a nil/#f answer is still a hit) or #f for "no such
-;; method", which is what lets that arm fall through to its own error.
-(set-rd-class-method-hook!
-  (lambda (tag method-name args)
-    (let ((f (host-method-ref "class" method-name)))
-      (and f (list (apply f (jolt-class-for tag) args))))))
-
 ;; (class x) on a jclass value returns java.lang.Class, so (instance? Class
 ;; (class y)) and class-based dispatch see the correct JVM class.
 (register-class-arm! jclass? (lambda (x) "java.lang.Class"))
@@ -5950,13 +5940,12 @@
                (cn (jolt-class-name val)))
           (if (and (string? cn) (string=? cn q)) #t 'pass))
         'pass)))
-;; (instance? Class x) / (instance? java.lang.Class x): a jclass value IS a Class, and
-;; so is a deftype's or defrecord's name, which evaluates to its constructor.
+;; (instance? Class x) / (instance? java.lang.Class x): a jclass value IS a Class
 (register-instance-check-arm!
   (lambda (type-sym val)
     (let ((tn (symbol-t-name type-sym)))
       (if (member tn '("Class" "java.lang.Class"))
-          (if (or (jclass? val) (and (procedure? val) (deftype-ctor-tag val))) #t #f)
+          (jclass? val)
           'pass))))
 ;; nth over the java.util List shims and a StringBuilder, as RT.nthFrom reads
 ;; them once the index is cast to an int: a CharSequence by charAt, a RandomAccess
@@ -6169,14 +6158,8 @@
 ;; java.nio.file.Path. typedclojure's (u/def-object Path ...) guards on exactly
 ;; that resolve before emitting its deftype, so the guard fired, the deftype was
 ;; skipped, and the Path-maker it also emits never existed (jolt-17w2).
-(define (rsv-registration-class-name c)
-  (let ((root (var-cell-root c)))
-    (cond ((jclass? root) (jclass-name root))
-          ;; a deftype/defrecord NAME var holds its class token, which carries the tag
-          ((procedure? root) (deftype-ctor-tag root))
-          (else #f))))
 (define (rsv-registration-class c)
-  (let ((cn (rsv-registration-class-name c)))
+  (let ((cn (class-value-name (var-cell-root c))))
     (and cn
          (let ((nm (var-cell-name c)))
            (and (or (string=? nm cn) (string=? nm (hsc-last-segment cn)))
@@ -6293,7 +6276,7 @@
   ;; the cell is the ns's mapping FOR a class only when it is bound under that
   ;; class's own simple name, so Foo counts and ->Foo / map->Foo do not.
   (and (var-cell-defined? c)
-       (let ((cn (rsv-registration-class-name c)))
+       (let ((cn (class-value-name (var-cell-root c))))
          (and cn (string=? (var-cell-name c) (hsc-last-segment cn))
               (jolt-class-for cn)))))
 (define (hsc-ns-imports . desig)

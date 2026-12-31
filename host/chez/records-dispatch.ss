@@ -174,11 +174,6 @@
 ;; "#<compound condition>".
 (def-var! "jolt.host" "condition-message"
   (lambda (c) (if (condition? c) (condition->message-string c) jolt-nil)))
-;; Set by the java layer once java.lang.Class has a method table (this file loads
-;; first). Takes (tag method-name args) and returns a wrapped result, or #f when
-;; the table has no such method so the caller can fall through.
-(define rd-class-method-hook #f)
-(define (set-rd-class-method-hook! f) (set! rd-class-method-hook f))
 
 ;; jolt's own immutable collections that are a java.util.List / Set on the JVM:
 ;; the receivers of the SequencedCollection accessors and the mutator refusal in
@@ -290,7 +285,7 @@
 ;; rd-deref-kind knows the deref-able types THIS file can see. future / promise /
 ;; agent / delay live in java/concurrency.ss, which loads long after this file and
 ;; is no part of the Gambit host at all, so it classifies its own four through the
-;; hook — the same shape as rd-class-method-hook above. A var is deliberately
+;; hook. A var is deliberately
 ;; absent: the Var arm below answers deref/get off var-cell-deref, which hands
 ;; back the Unbound object where jolt-deref would throw, and it keeps that.
 (define rd-extra-deref-hook #f)
@@ -382,20 +377,6 @@
         (else (jolt-cast-throw x "clojure.lang.Ref"))))
 (define (rd-ref-touch r) (jolt-ensure r) jolt-nil)
 (define (rd-ref-trim-history r) jolt-nil)
-
-;; A deftype/defrecord type token answers the java.lang.Class methods for its tag.
-(define (rd-type-token-method obj tag method-name rest)
-  (let ((hit (and rd-class-method-hook (rd-class-method-hook tag method-name rest))))
-    (if (pair? hit)
-        (car hit)                       ; the hook wraps, so a nil/#f answer is still a hit
-        ;; presented in the JVM spelling of the tag (my_app.core.Foo for
-        ;; a type in my-app.core), as the class token's own methods are
-        (let ((jvm (jch-jvm-spelling tag)))
-          (cond ((or (string=? method-name "getName") (string=? method-name "getCanonicalName")
-                     (string=? method-name "getTypeName")) jvm)
-                ((string=? method-name "getSimpleName") (last-dot jvm))
-                ((string=? method-name "toString") (string-append "class " jvm))
-                (else (dispatch-miss obj method-name rest)))))))
 
 ;; clojure.lang.MultiFn interop on a defmulti value.
 (define (rd-multifn-method obj method-name rest)
@@ -877,19 +858,6 @@
 (define (record-method-dispatch-base obj method-name rest-args)
   (let ((rest (method-rest-args->list rest-args)))
     (cond
-      ;; a deftype/defrecord TYPE token (protocols.ss make-type-token) answers the
-      ;; java.lang.Class reflection methods off the "ns.Name" tag it carries, so
-      ;; (.getName Bar)/(.getSimpleName Bar) work when the type is held by value —
-      ;; schema resolves class schemas by calling these on the record class.
-      ((and (procedure? obj) (deftype-ctor-tag obj))
-       => (lambda (tag)
-            ;; Delegate to the java.lang.Class method table for the tag rather
-            ;; than re-listing a subset here: the two spellings of "the class" —
-            ;; the type token and (class inst) — must answer the same questions,
-            ;; and a hand-kept list here silently answered fewer. Every Class
-            ;; method the table grows is reachable through the token from the
-            ;; moment it is added.
-            (rd-type-token-method obj tag method-name rest)))
       ;; clojure.lang.MultiFn interop on a defmulti value: addMethod/removeMethod/
       ;; getMethod/getMethodTable, the same table (defmethod) fills — schema's
       ;; abstract-map registers dispatch methods by calling .addMethod directly.

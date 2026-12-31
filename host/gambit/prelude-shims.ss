@@ -399,8 +399,8 @@
   (list->vector (map cdr (hashtable-cells t))))
 
 ;; R6RS (hashtable-copy t [mutable?]) over table-copy, which keeps the source's
-;; test and weakness — records.ss copies the weak deftype-ctor-tag table on
-;; every deftype and expects the copy to stay weak. A jht's buckets are copied
+;; test and weakness — records.ss copies its weak table of retired types when a
+;; type is redefined and expects the copy to stay weak. A jht's buckets are copied
 ;; pair by pair: they are mutated in place.
 (define (hashtable-copy t . mutable?)
   (if (jht? t)

@@ -420,45 +420,6 @@
 ;; resolves "Raw" to its real tag "a.util.Raw" here instead of prepending the
 ;; calling ns. The local ns is preferred, so a same-named local type still wins.
 (define chez-deftype-tag-set (make-hashtable string-hash string=?))
-;; ctor procedure -> its class tag: the type NAME var holds the ctor (a jolt-ism;
-;; the JVM resolves it to the class), so class-key maps the ctor back to the
-;; class for (ancestors TypeName) / (isa? x TypeName) / derive on the type.
-;; COPY-ON-WRITE, because this one is read-mostly and write-almost-never: it is
-;; written once per deftype/defrecord DEFINITION and read on multimethod dispatch
-;; (mm-dispatch-val-canon), the class-tag chain and the interop path. A weak-eq
-;; table cannot be read unlocked while another thread writes it — Chez's eq
-;; adjust! relinks live cells in place with $set-tlc-next! (s/library.ss) and the
-;; reader is unsafe primitive code, so a resize concurrent with a lookup hangs or
-;; faults. But a mutex on THIS read path would sit on dispatch.
-;;
-;; So the writer copies under the lock and swaps the box; a reader unboxes once
-;; and walks a table nobody will ever mutate again. The copy is O(number of
-;; deftypes) and happens only at definition time. The GC's own rehash of a weak
-;; table is not a factor: it stops the world.
-(define chez-deftype-ctor-tag-box (box (make-weak-eq-hashtable)))
-(define chez-deftype-ctor-tag-mu (make-mutex))
-(define (deftype-ctor-tag p) (hashtable-ref (unbox chez-deftype-ctor-tag-box) p #f))
-(define (deftype-ctor-tag-set! ctor tag)
-  ;; The token is = to its Class (host-static-classes.ss), so pin its identity
-  ;; hash to the class NAME's hash before anything can ask — =/hash have to agree
-  ;; or a map keyed by one spelling answers nil for the other.
-  (jolt-identity-hasheq-seed! ctor (jolt-hash tag))
-  (jolt-with-mutex chez-deftype-ctor-tag-mu
-    (let ((t (hashtable-copy (unbox chez-deftype-ctor-tag-box) #t)))  ; copy is weak too
-      (hashtable-set! t ctor tag)
-      (set-box! chez-deftype-ctor-tag-box t))))
-;; A deftype/defrecord name used as a multimethod DISPATCH VALUE evaluates to its
-;; class token (a procedure). A table files it under the type's Class, as the JVM
-;; does: the class is = to the token with the same hash, so (get (methods f)
-;; SomeType) finds it, and it stays apart from a string dispatch value spelled
-;; like the class name. A (class x) or __type-tag dispatch value reaches it as an
-;; exact key or through isa?, which takes the tag string for its class. Any
-;; non-deftype dispatch value passes through unchanged. Called from
-;; multimethods.ss (forward-referenced; records.ss loads after it but before any
-;; user defmethod runs; jolt-class-for is the java layer's, loaded by then too).
-(define (mm-dispatch-val-canon dval)
-  (let ((tag (and (procedure? dval) (deftype-ctor-tag dval))))
-    (if tag (jolt-class-for tag) dval)))
 (define chez-simple-name-tag (make-hashtable string-hash string=?))
 ;; simple deftype/defrecord name -> its "ns.Name" tag, or #f. Used by the analyzer
 ;; (host-contract.ss) to resolve a bare class name to its class-name string.
@@ -486,9 +447,14 @@
 ;; under jrec-rtag; what presents the type (its name, its print form, its hash)
 ;; still reads the real tag.
 ;;
-;; Copy-on-write, like chez-deftype-ctor-tag-box: read on dispatch paths, written
-;; only by a redefinition. #f until the first one, so a program that never
-;; redefines a type pays one unbox per question.
+;; Copy-on-write: read on dispatch paths, written only by a redefinition. A weak-eq
+;; table cannot be read unlocked while another thread writes it — Chez's eq adjust!
+;; relinks live cells in place with $set-tlc-next! (s/library.ss) and the reader is
+;; unsafe primitive code, so a resize concurrent with a lookup hangs or faults — and a
+;; mutex would sit on dispatch. So the writer copies under rec-tbl-mu and swaps the
+;; box; a reader unboxes once and walks a table nobody mutates again. #f until the
+;; first redefinition, so a program that never redefines a type pays one unbox per
+;; question.
 (define retired-tag-marker "$jolt-retired$")
 (define retired-desc-box (box #f))
 (define retired-tag-next 0)

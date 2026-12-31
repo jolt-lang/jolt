@@ -38,7 +38,7 @@
                                form-class-value? form-class-value-name
                                form-tagged? form-tag-name
                                unchecked-math? allow-unresolved-vars?
-                               form-macro? form-expand-1 resolve-global
+                               form-macro? form-expand-1 class-head-refusal resolve-global
                                form-sym-meta form-coll-meta form-replayed-const host-intern! form-syntax-quote-lower
                                form-syntax-quote-expand
                                deftype-ctor-class form-position form-line
@@ -1562,6 +1562,11 @@
         p (form-position form)]
     (if p (assoc node :pos p) node)))
 
+;; A name mapped to a class is no function to call.
+(defn- deny-class [ctx head]
+  (when-let [why (class-head-refusal ctx head)]
+    (analysis-error :analyze/class-called why)))
+
 ;; :inline metadata on a var (alter-meta!/definline/defn attr-map): a direct
 ;; call through the var is replaced by the form its inline fn returns for the
 ;; argument forms, as the JVM compiler's Compiler.isInline does. Applies in
@@ -1569,6 +1574,7 @@
 ;; :inline-arities, when present, is an IFn over the argument count (a set or
 ;; predicate fn) gating which arities inline.
 (defn- analyze-invoke [ctx head form items env shadowed]
+  (when (and (form-sym? head) (not shadowed)) (deny-class ctx head))
   ;; a call through a var the compile-time hook rewrites (jolt.host/
   ;; *invoke-rewrite*, bound by jolt.loader around a context's
   ;; source): the head is a symbol, not a local, and resolves to a

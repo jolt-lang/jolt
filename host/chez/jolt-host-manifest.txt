@@ -39,6 +39,7 @@ chez-number-literal
 class-ancestors
 class-arg
 class-bases
+class-head-refusal
 class-isa?
 class-names
 class-object?

@@ -2330,14 +2330,8 @@
      ;; the represented class name via jclass-name (defined in host-static-classes.ss,
      ;; loaded after us — resolved at call time). For other values (number, string,
      ;; etc.), jolt-class-name gives their JVM class name (java.lang.Long, etc.).
-     ;; A deftype/defrecord TYPE TOKEN is its class, not a function: without this
-     ;; (bases Rec) walked the ctor PROCEDURE's ancestry and answered
-     ;; clojure.lang.AFunction, while (bases (class inst)) gave the record's real
-     ;; interfaces. supers/ancestors already routed through the same question via
-     ;; class-key; this was the one spelling that did not.
      (let ((name (cond ((and (jhost? c) (string=? (jhost-tag c) "class"))
                         (vector-ref (jhost-state c) 0))
-                       ((and (procedure? c) (deftype-ctor-tag c)) => values)
                        (else (jolt-class-name c)))))
        (let ((supers (jch-direct-supers name)))
          (if (null? supers) jolt-nil (list->cseq supers)))))))
