@@ -242,7 +242,7 @@
 ;; been scheduled, and the go result channel carries the alts! [val port].
 (define w4b (jolt-vector (jolt-async-chan) (jolt-async-chan)))
 (define tick (vector 0))
-(define g4b (jolt-fiber-go-spawn (lambda () (jolt-async-do-alts w4b #f))))
+(define g4b (jolt-fiber-go-spawn (lambda () (jolt-async-do-alts w4b #f)) #t))
 (define g4b-sib
   (jolt-fiber-go-spawn
    (lambda ()
@@ -250,7 +250,8 @@
        (when (fx< n 2000)
          (vector-set! tick 0 (+ 1 (vector-ref tick 0)))
          (loop (fx+ n 1))))
-     #t)))
+     #t)
+   #t))
 (wait-until (lambda () (and (pair? (async-chan-alt-takers (jv-nth w4b 0)))
                             (pair? (async-chan-alt-takers (jv-nth w4b 1)))))
             5.0 "4b. fiber registered on both ports")

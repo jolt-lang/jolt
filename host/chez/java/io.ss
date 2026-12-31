@@ -4176,7 +4176,8 @@
 ;; own box, it is a daemon, its name is the empty string a virtual thread gets when
 ;; none is given, and it has no runtime thread id (slot 7 #f), since the OS thread
 ;; under it changes nothing about it. It is started, and done once the fiber
-;; finishes, which is what isAlive and join read; the fiber's monitor marks it.
+;; finishes, which is what isAlive and join read; the fiber's monitor marks it, unless
+;; a go block already has (concurrency.ss jthread-task-over!).
 ;; The fiber slot's index, named: the thread object's slots are shared with
 ;; concurrency.ss and grow.
 (define jthread-fiber-slot 13)
@@ -4195,7 +4196,7 @@
     (jolt-fiber-monitor! f
       (lambda (_err)
         (jolt-with-mutex (vector-ref st 2)
-          (vector-set! st 1 #t)
+          (unless (vector-ref st 1) (vector-set! st 1 #t))
           (jolt-cv-wake! (vector-ref st 3)))))))
 ;; The fiber's object, made once. Only the fiber's own code and whoever it hands
 ;; the object to can ask, and the fiber runs on one thread at a time, so the
@@ -4301,7 +4302,7 @@
       (when obj
         (let ((st (jhost-state obj)))
           (jolt-with-mutex (vector-ref st 2)
-            (jthread-finish! st id))))
+            (jthread-finish! st id #t))))
       (jolt-with-mutex thread-handles-mutex
         (hashtable-delete! thread-names-by-id id)
         (hashtable-delete! thread-priorities-by-id id)))))
