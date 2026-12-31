@@ -908,6 +908,17 @@
       (else (throw-jvm 'NullPointerException
                        (jolt-null-invoke "String.getChars(int, int, char[], int)"
                                          (if (eq? family 'buffered) "s" "str")))))))
+;; The LEN characters of a String or char[] from OFF on, or #f when they are not all
+;; there or none are asked for, which each kind of writer answers in its own way.
+(define (writer-range-piece x off len)
+  (and (fixnum? off) (fixnum? len) (fx<=? 0 off) (fx<? 0 len)
+       (cond ((string? x)
+              (let ((n (string-length x)))
+                (cond ((fx=? len n) (and (fx=? off 0) x))
+                      ((fx<=? len (fx- n off)) (substring x off (fx+ off len)))
+                      (else #f))))
+             ((char-array-arg? x) (and (fx<=? len (fx- (ja-len x) off)) (char-array-piece x off len)))
+             (else #f))))
 (define (writer-piece-range sink x rest)
   (define (refuse) (no-method-throw "write" sink (fx+ 1 (length rest))))
   (define (bytes?) (and (byte-array-arg? x) (string=? (jhost-tag sink) "port-writer")))
@@ -921,6 +932,7 @@
            (else (refuse))))
     ((not (and (pair? (cdr rest)) (null? (cddr rest)) (writer-int? (car rest)) (writer-int? (cadr rest))))
      (refuse))
+    ((writer-range-piece x (car rest) (cadr rest)))
     ((string? x) (string-write-range sink x (jnum->exact (car rest)) (jnum->exact (cadr rest))))
     ;; a char[] region is (off, len) over the array's own units
     ((char-array-arg? x)

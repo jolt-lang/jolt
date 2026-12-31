@@ -2032,10 +2032,14 @@
                           (else (char-writer-put! self (writer-piece-range self x '()) (if (number? x) 'unit 'array))))
                     jolt-nil)
                    ((self x off len)
-                    ;; A closed writer says so before it looks at the range, but that an
-                    ;; encoder cuts a String first.
-                    (when (or (buffered-char-writer? self) (not (string? x))) (char-writer-live-port self))
-                    (char-writer-put! self (writer-piece-range self x (list off len)) (if (string? x) 'text 'array))
+                    (let ((how (if (string? x) 'text 'array)))
+                      (cond
+                        ((writer-range-piece x off len) => (lambda (s) (char-writer-put! self s how)))
+                        (else
+                         ;; A closed writer says so before it looks at the range, but that an
+                         ;; encoder cuts a String first.
+                         (when (or (buffered-char-writer? self) (not (string? x))) (char-writer-live-port self))
+                         (char-writer-put! self (writer-piece-range self x (list off len)) how))))
                     jolt-nil)))
    (cons "append" (case-lambda
                     ((self x)
@@ -2046,7 +2050,7 @@
                     ((self x start end)
                      (char-writer-put! self (writer-append-text self x (list start end)) 'text)
                      self)))
-   (cons "newLine" (lambda (self) (char-writer-put! self "\n" 'text) jolt-nil))
+   (cons "newLine" (lambda (self) (char-writer-put! self #\newline 'text) jolt-nil))
    (cons "flush" (lambda (self)
                    (char-writer-own-prints! self)
                    (flush-output-port (char-writer-live-port self))
