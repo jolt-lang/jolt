@@ -62,6 +62,29 @@
    ["-Srepro"    "ignore the user deps.edn"]
    ["-Sverbose"  "print where deps are read from"]])
 
+;; `jolt build`'s flags: the name, what it does, and for one that takes a value, how
+;; zsh asks for it. completions-smoke.sh holds them against the command's usage text.
+(def ^:private build-flags
+  [["-m" "entry namespace" ":namespace:"]
+   ["-o" "output path" ":output:_files"]
+   ["--opt" "optimized build"]
+   ["--dev" "development build"]
+   ["--no-direct-link" "disable direct linking"]
+   ["--closed-world" "drop unreachable code"]
+   ["--tree-shake" "the same as --closed-world"]
+   ["--dynamic" "link dynamically"]
+   ["--boot" "boot image: startup vs binary size" ":mode:(fast small plain)"]
+   ["--library" "build a shared object"]
+   ["--signable" "a binary a strict signature check accepts"]
+   ["--no-trace" "leave out Clojure backtraces"]
+   ["--jit" "compile native regions as the binary runs"]
+   ["--no-jit" "fail when native regions have no C compiler"]
+   ["--include" "bake in a namespace required at run time" ":namespace:"]
+   ["--target" "cross-compile for a Chez machine" ":machine:"]
+   ["--target-pack" "support directory" ":dir:_files -/"]
+   ["--profile-gen" "a binary that records what runs"]
+   ["--profile-use" "build with recorded profiles" ":profile:_files"]])
+
 ;; --- the dynamic half --------------------------------------------------------
 
 ;; The commands a task can take the name of. jolt.main dispatches a built-in
@@ -291,13 +314,10 @@
        "        '(zsh:a\\ zsh\\ completion\\ function bash:a\\ bash\\ completion\\ function"
        " fish:a\\ fish\\ completion tasks:name/doc\\ lines\\ for\\ a\\ snippet)' ;;\n"
        "    build)\n"
-       "      _arguments '-m[entry namespace]:namespace:' '-o[output path]:output:_files' \\\n"
-       "        '--opt[optimized build]' '--dev[development build]' \\\n"
-       "        '--no-direct-link[disable direct linking]' '--dynamic[link dynamically]' \\\n"
-       "        '--tree-shake[drop unreachable code]' '--library[build a shared object]' \\\n"
-       "        '--boot[boot image: startup vs binary size]:mode:(fast small plain)' \\\n"
-       "        '--target[cross-compile for a Chez machine]:machine:' \\\n"
-       "        '--target-pack[support directory]:dir:_files -/' ;;\n"
+       "      _arguments"
+       (apply str (for [[flag doc value] build-flags]
+                    (str " \\\n        '" flag "[" doc "]" value "'")))
+       " ;;\n"
        "    tasks|path|version|help|repl) ;;\n"
        "    nrepl-server) (( CURRENT == 3 )) && _message 'port' ;;\n"
        "    *)\n"
@@ -411,8 +431,8 @@
        "  commands=\"" (->> cmds (map first) (interpose " ") (apply str)) "\"\n"
        "  options=\"" (->> opts (map first) (interpose " ") (apply str)) "\"\n"
        "  case \"$prev\" in\n"
-       "    -f|--file|-o|--target-pack) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;\n"
-       "    -e|-m|-Sdeps|-Scp|--target) return 0 ;;\n"
+       "    -f|--file|-o|--target-pack|--profile-use) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;\n"
+       "    -e|-m|-Sdeps|-Scp|--target|--include) return 0 ;;\n"
        "  esac\n"
        "  if [ \"$COMP_CWORD\" -eq 1 ]; then\n"
        "    if [ \"${cur#-}\" != \"$cur\" ]; then\n"
@@ -433,8 +453,8 @@
        "           COMPREPLY=( $(compgen -W \"-m -f --file --parallel $tasks\" -- \"$cur\") )\n"
        "         fi ;;\n"
        "    completions) COMPREPLY=( $(compgen -W \"zsh bash fish tasks\" -- \"$cur\") ) ;;\n"
-       "    build) COMPREPLY=( $(compgen -W \"-m -o --opt --dev --no-direct-link --dynamic\n"
-       "                                     --tree-shake --boot --library --target --target-pack\" -- \"$cur\") ) ;;\n"
+       "    build) COMPREPLY=( $(compgen -W \"" (->> build-flags (map first) (interpose " ") (apply str))
+       "\" -- \"$cur\") ) ;;\n"
        "    tasks|path|version|help|repl) ;;\n"
        "    *) if _jolt_is_cli_task \"${COMP_WORDS[1]}\"; then\n"
        "         _jolt_task_complete 1\n"
