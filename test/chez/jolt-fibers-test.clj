@@ -181,6 +181,47 @@
   (a/close! gate)
   (fib/join parked))
 
+;; jolt.scope, which the standard library's own code holds foreign memory, fds and
+;; buffers with. Whatever ends the body, each thing is released once, the last
+;; made first, and a release that waits is not cut short.
+(require '[jolt.scope :as scope])
+(defn scoped
+  "What a fiber ends with that holds :a, :b and :c in the scope under and ends as
+  how says, and the order they were released in."
+  [under how]
+  (let [released (atom [])
+        waiting  (promise)
+        go       (promise)
+        release  (fn [x] (Thread/sleep 1) (swap! released conj x))
+        fiber    (fib/spawn (fn []
+                              (under (fn [hold]
+                                       (doseq [x [:a :b]] (hold (constantly x) release))
+                                       ;; stopped as it is made: held all the same
+                                       (hold (fn [] (deliver waiting true) @go :c) release)
+                                       (when (= how :raise) (throw (ex-info "raised" {})))
+                                       :answer))))]
+    @waiting
+    (case how
+      :kill      (fib/kill! fiber (ex-info "killed" {}))
+      :interrupt (fib/interrupt! fiber (ex-info "interrupted" {}))
+      nil)
+    (deliver go true)
+    [(try (fib/join fiber) (catch Throwable e (ex-message e))) @released]))
+(doseq [[how ending] [[:answer :answer] [:raise "raised"] [:kill "killed"] [:interrupt "interrupted"]]]
+  (check-eq (str "scope/holding releases what it holds, on " (name how))
+            (scoped scope/holding how) [ending [:c :b :a]])
+  (check-eq (str "scope/keeping releases what it holds only without an answer, on " (name how))
+            (scoped scope/keeping how) [ending (if (= how :answer) [] [:c :b :a])]))
+(check-eq "a release that raises does not keep the others from theirs"
+          (let [released (atom [])]
+            [(try (scope/holding (fn [hold]
+                                   (doseq [x [:a :b :c]]
+                                     (hold (constantly x) (fn [x] (swap! released conj x)
+                                                            (when (= x :b) (throw (ex-info "b" {}))))))))
+                  (catch Throwable e (ex-message e)))
+             @released])
+          ["b" [:c :b :a]])
+
 ;; the knobs
 (check-eq "carrier-count is positive" (pos? (fib/carrier-count)) true)
 (check-eq "preempt-ticks is positive" (pos? (fib/preempt-ticks)) true)
