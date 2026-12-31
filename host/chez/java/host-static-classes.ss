@@ -749,7 +749,7 @@
 ;; to render as "#object[[C …]" straight into the stream. A byte[] is NOT handled
 ;; here: print/println have no byte[] overload on the JVM and fall to
 ;; print(Object), so it renders as an object, and only write puts its bytes out.
-;; char-array-arg? is string-builder.ss's, char-array->string natives-array.ss's.
+;; char-array-arg? is string-builder.ss's, char-array-piece natives-array.ss's.
 (define (byte-array-arg? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
 ;; What print(x) and println(x) put out: String.valueOf, so a number is its
 ;; digits where write(int)'s is a character. A char[] is its characters, by name and

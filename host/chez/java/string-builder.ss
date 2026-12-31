@@ -300,7 +300,7 @@
 ;; the ones csq-range cannot serve: their 3-arg form is (offset, len) over the
 ;; ARRAY, where the CharSequence one is (start, end) over the rendering. WHO is
 ;; the char[] form's exception class, the one that differs between the two.
-;; char-array->string / char-array-chunk are natives-array.ss's (the char[]
+;; char-array-piece / char-array-chunk are natives-array.ss's (the char[]
 ;; backing lives there); the predicate is here because every target answers it —
 ;; one with no arrays answers #f from its jolt-array? and never enters the other
 ;; two.
