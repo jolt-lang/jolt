@@ -3874,8 +3874,7 @@
           (else (txr-unread-char! t c)))))
 ;; The next form off T as text for the compiler to read, or nil when there is no other:
 ;; [text line column error], where LINE and COLUMN are the text's in the stream and ERROR
-;; nil or the read error the look for the form ended in, which reading the text raises again.
-;; T is left where a read of the form leaves it, past the blank text after it when BLANK?.
+;; is nil or the exception of a form that does not read. T is left where a read of the form leaves it, past the blank text after it when BLANK?.
 ;; WAITING is nil or a function called each time the rest of a form has to be waited for.
 (define (txr-read-source t blank? waiting)
   (define text "")
@@ -3888,17 +3887,29 @@
               waits?
               (lambda (o k peek?) (set! text (rdr-taken o k)) (stand! o k peek?))
               unmoved?)))
-  (txr-locked t
-    (txr-skip-blank! t)
-    (let* ((at (txr-origin t))
-           (found #f)
-           (error (jolt-catch-when (e ((rdr-error-data e) e))
-                    (set! found (rdr-look-off start #f #f))
-                    jolt-nil)))
-      (when (jolt-truthy? blank?) (txr-skip-blank! t))
-      (if (and found (rdr-eof? (vector-ref found 0)))
-          jolt-nil
-          (jolt-vector text (vector-ref at 2) (vector-ref at 3) error)))))
+  (define at #f)
+  (define found #f)
+  (define error
+    (txr-locked t
+      (txr-skip-blank! t)
+      (set! at (txr-origin t))
+      (let ((e (jolt-catch-when (e ((rdr-error-data e) e))
+                 (set! found (rdr-look-off start #f #f))
+                 #f)))
+        (when (jolt-truthy? blank?) (txr-skip-blank! t))
+        e)))
+  (cond ((and found (rdr-eof? (vector-ref found 0))) jolt-nil)
+        (else (jolt-vector text (vector-ref at 2) (vector-ref at 3)
+                           (if error (txr-source-error error text at) jolt-nil)))))
+;; The exception that TEXT raises when it is read as source, its positions counted on from
+;; the origin AT. E is what the look for its form raised.
+(define (txr-source-error e text at)
+  (jolt-unwrap-throw
+    (guard (again (#t again))
+      (parameterize ((rdr-piece (vector text 0 (vector-ref at 2) (vector-ref at 3)))
+                     (rdr-source-file #f))       ; it is no file's
+        (rdr-read-top text 0 (string-length text)))
+      e)))
 
 (define (txr-read-form t eof-error? eof-value)
   (txr-read t #f (jolt-truthy? eof-error?) #f (lambda (v found? text) (if found? v eof-value))))

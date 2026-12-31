@@ -636,12 +636,11 @@
 
 (defn- repl-eval-print!
   "Evaluate the text of a form and print its value, or report what it throws. ERROR is the
-  read error that ended the text, which evaluating it raises again."
+  exception of a form that does not read, or nil."
   [text error]
   (let [token (jolt.host/make-interrupt)]
-    (try (let [v (repl-eval text token)]
-           (when error (throw error))
-           (repl-print-value! v token))
+    (try (when error (throw error))
+         (repl-print-value! (repl-eval text token) token)
          (catch :default e
            (repl-print-error! e token)))))
 

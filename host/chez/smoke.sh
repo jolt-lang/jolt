@@ -626,7 +626,7 @@ cla_check "$jolt - < \"$use_prog\"" ':a'
 mkdir -p "$use_dir/proj"; printf '{:paths ["."]}\n' > "$use_dir/proj/deps.edn"
 printf '%s\n' '(println "line" (read-line))' 'second line' \
   '(println (read) *file* *command-line-args*) :z' '(set! *read-eval* false)' '(println :w' ' (.getLineNumber *in*))' '' ' (foo' > "$use_prog"
-dash_want="$(printf 'line second line\n:z nil (a b)\n:w 8\nerror[read/eof]: EOF while reading, starting at line 8\n  --> 8:6')"
+dash_want="$(printf 'line second line\n:z nil (a b)\n:w 8\nerror[read/eof]: EOF while reading, starting at line 8\n  --> 9:1')"
 for how in "-" "-M -" "run -" "-f -"; do
   for dir in "$use_dir" "$use_dir/proj"; do
     got="$(JOLT_PWD="$dir" $jolt $how a b < "$use_prog" 2>&1)"
@@ -2616,7 +2616,7 @@ repl_check "the forms after one that throws" '(/ 1 0) 5\n(+ 1 ] (class *e)\n6\n'
 repl_check "a form reads the rest of its line" '(read-line) :z\n"abc" (read-line)\nrest\n' \
   'user=> " :z"\nuser=> "abc"\n"rest"\nuser=> '
 repl_check "the names a session has for itself" '[*file* *source-path* (:file (meta (def x 1)))]\n(doc x)\n(+ 1' \
-  'user=> ["NO_SOURCE_PATH" "NO_SOURCE_FILE" "NO_SOURCE_PATH"]\nuser=> -------------------------\nuser/x\n  nil\nnil\nuser=> error: EOF while reading, starting at line 3\nuser=> '
+  'user=> ["NO_SOURCE_PATH" "NO_SOURCE_FILE" "NO_SOURCE_PATH"]\nuser=> -------------------------\nuser/x\nnil\nuser=> error: EOF while reading, starting at line 3\nuser=> '
 
 # REPL must exit on :repl/quit / :exit — a reliable exit that works in any
 # terminal, unlike ^D (which some terminals/editors don't deliver as EOF).
@@ -2837,7 +2837,7 @@ check '(do (require (quote jolt.nrepl)) (def seen (atom [])) (let [r (jolt.nrepl
 check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(print \"a\") (println \"b\") (print \"c\") :v" :reply #(swap! sent conj %)}) (mapv #(or (get % "out") (get % "value") (get % "status")) @sent)))' '["a" "nil" "b\n" "nil" "c" "nil" ":v" ["done"]]'
 # Each form of the code answers by itself, one that throws too, and *1 is the one before;
 # after text that does not read there is nothing more to evaluate.
-check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "1 (/ 1 0)\n (inc *1) ; c\n ) 5" :reply #(swap! sent conj %)}) (mapv #(or (get % "value") (get % "err") (get % "status")) @sent)))' '["1" "Execution error (ArithmeticException) at (REPL:1).\nDivide by zero\n" ["eval-error"] "2" "Syntax error reading source at (REPL:3:3).\nUnmatched delimiter: )\n" ["eval-error"] ["done"]]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "1 (/ 1 0)\n (inc *1) ; c\n ) 5" :reply #(swap! sent conj %)}) (mapv #(or (get % "value") (get % "err") (get % "status")) @sent)))' '["1" "Execution error (ArithmeticException) at (REPL:1).\nDivide by zero\n" ["eval-error"] "2" "Syntax error reading source at (REPL:3:2).\nUnmatched delimiter: )\n" ["eval-error"] ["done"]]'
 check '(do (require (quote jolt.nrepl)) (:value (jolt.nrepl/evaluate "1 2 3" "user")))' '"3"'
 check '(do (require (quote jolt.nrepl)) (:out (jolt.nrepl/evaluate "(println 1) 2" "user")))' '"1\n"'
 # A lazy result is realized while it is printed, and what it prints along the
@@ -2895,10 +2895,10 @@ check '(do (require (quote jolt.nrepl)) (def seen (atom nil)) (let [r (binding [
 check '(do (require (quote jolt.nrepl)) (nil? jolt.nrepl/*eval-wrapper*))' 'true'
 # eval-string / load-string with a source path, as Compiler.load takes one: the
 # forms carry it as :file and *file* / *source-path* are the path and its name;
-# without one nothing changes. clojure.core/load-string still takes the string
+# without one they are the session's. clojure.core/load-string still takes the string
 # alone. evaluate's :file and the load-file op's file-path go the same way.
 check '(do (jolt.host/eval-string "(defn nes-f [] 1)" "/tmp/nes/a.clj") [(:file (meta (var user/nes-f))) (:line (meta (var user/nes-f))) (jolt.host/eval-string "*file*" "/tmp/nes/a.clj") (jolt.host/eval-string "*source-path*" "/tmp/nes/a.clj")])' '["/tmp/nes/a.clj" 1 "/tmp/nes/a.clj" "a.clj"]'
-check '(do (jolt.host/eval-string "(defn nes-g [] 1)") [(:file (meta (var user/nes-g))) (nil? (jolt.host/eval-string "*file*"))])' '["NO_SOURCE_FILE" true]'
+check '(do (jolt.host/eval-string "(defn nes-g [] 1)") [(:file (meta (var user/nes-g))) (jolt.host/eval-string "*file*")])' '["NO_SOURCE_PATH" "NO_SOURCE_PATH"]'
 check '(do (jolt.host/load-string "(ns nes.b) (defn h [] 2)" "/tmp/nes/b.clj") [(:file (meta (resolve (quote nes.b/h)))) (str *ns*)])' '["/tmp/nes/b.clj" "user"]'
 check '(try (load-string "1" "/tmp/nes/c.clj") :no-throw (catch Throwable _ :arity))' ':arity'
 check '(do (require (quote jolt.nrepl)) (jolt.nrepl/evaluate "(ns nes.d) (defn k [] 3)" "user" {:load true :file "/tmp/nes/d.clj"}) (:file (meta (resolve (quote nes.d/k)))))' '"/tmp/nes/d.clj"'

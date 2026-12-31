@@ -1243,14 +1243,11 @@
       (set! at k)
       pos)))
 ;; PROC of the text of SOURCE, an answer of -read-source, the positions in it counted on
-;; from where the text began in its stream. A text whose read failed is read again here,
-;; where the error comes out as a compile's.
+;; from where the text began in its stream. One that does not read raises its error.
 (define (ce-with-source source proc)
   (let ((text (jolt-nth source 0)) (error (jolt-nth source 3)))
+    (unless (jolt-nil? error) (jolt-throw error))
     (parameterize ((rdr-piece (vector text 0 (jolt-nth source 1) (jolt-nth source 2))))
-      (unless (jolt-nil? error)
-        (rdr-read-top text 0 (string-length text))
-        (raise error))
       (proc text))))
 (define (ce-enter-unpositioned! form locate s i end path)
   (unless (pmap? (hc-form-position form))
