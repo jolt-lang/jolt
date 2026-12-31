@@ -276,11 +276,7 @@
           '("SoftReference" "java.lang.ref.SoftReference"))
 (for-each (lambda (nm) (register-class-ctor! nm (lambda (v . rest) (make-reference "weak-ref" v rest))))
           '("WeakReference" "java.lang.ref.WeakReference"))
-(for-each (lambda (nm)
-            (register-class-ctor! nm
-              (case-lambda
-                ((v rq) (make-reference "phantom-ref" v (list rq)))
-                (_ (throw-no-ctor "java.lang.ref.PhantomReference")))))
+(for-each (lambda (nm) (register-class-ctor! nm (lambda (v rq) (make-reference "phantom-ref" v (list rq)))))
           '("PhantomReference" "java.lang.ref.PhantomReference"))
 (define reference-tags '("weak-ref" "soft-ref" "phantom-ref"))
 (for-each (lambda (tag)
