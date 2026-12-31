@@ -308,6 +308,17 @@
   (cond ((or (string? x) (char? x) (jsurr? x)) x)
         ((char-array-arg? x) (char-array->string x))
         (else (render-piece x))))
+;; The two overloads a char[] fits, for a call the compiler has resolved to one of
+;; them: append(Object) puts the array's toString there, and append(char[]) its
+;; characters, refusing a nil.
+(define (sb-object-piece x)
+  (if (or (string? x) (char? x) (jsurr? x)) x (render-piece x)))
+(define (sb-chars-piece x)
+  (cond ((char-array-arg? x) (char-array->string x))
+        ((jolt-nil? x) (throw-null-array "str"))
+        (else (sb-piece x))))
+(define (sb-chars-range x offset len who)
+  (if (jolt-nil? x) (throw-null-array "str") (sb-piece-range x offset len who)))
 (define (sb-piece-range x a b who)
   (if (and (not (string? x)) (char-array-arg? x))
       (char-array-chunk x (jnum->exact a) (jnum->exact b) who)
@@ -361,6 +372,19 @@
             ((char=? (string-ref a i) (string-ref b i)) (loop (fx+ i 1)))
             (else (fx- (char->integer (string-ref a i)) (char->integer (string-ref b i))))))))
 
+;; Inserts PIECE, an expression evaluated only once the offset has passed: the JDK
+;; reports a bad offset ahead of a nil array or a bad region of it.
+(define-syntax sb-insert
+  (syntax-rules ()
+    ((_ guard self* offset* piece)
+     (let ((self self*) (o (jnum->exact offset*)))
+       (guard (st self) (sb-check-offset o (vector-ref st 1)))
+       (let* ((p piece)
+              (p (cond ((char? p) (string p)) ((jsurr? p) jolt-replacement-string) (else p))))
+         (guard (st self)
+           (sb-check-offset o (vector-ref st 1))
+           (%sb-splice! st o o p)))
+       self))))
 ;; The method table, once. GUARD is sb-unguarded (StringBuilder) or sb-guarded
 ;; (StringBuffer): each method body runs inside it with st bound to the store.
 ;; A piece to append is rendered BEFORE the guard, so a user toString never runs
@@ -380,6 +404,17 @@
               ((self x) (let ((p (sb-piece x))) (guard (st self) (%sb-append! st p))) self)
               ((self x a b)
                (let ((p (sb-piece-range x a b (quote IndexOutOfBoundsException))))
+                 (guard (st self) (%sb-append-range! st p)))
+               self)))
+      (cons "append(Object)"
+            (lambda (self x)
+              (let ((p (sb-object-piece x))) (guard (st self) (%sb-append! st p)))
+              self))
+      (cons "append([C)"
+            (case-lambda
+              ((self x) (let ((p (sb-chars-piece x))) (guard (st self) (%sb-append! st p))) self)
+              ((self x offset len)
+               (let ((p (sb-chars-range x offset len (quote IndexOutOfBoundsException))))
                  (guard (st self) (%sb-append-range! st p)))
                self)))
       (cons "appendCodePoint"
@@ -513,19 +548,18 @@
                               (%sb-splice! st s e p))))
                         self))
       (cons "insert"
-            (let ((ins (lambda (self offset p)
-                         (guard (st self)
-                           (let ((o (jnum->exact offset)))
-                             (sb-check-offset o (vector-ref st 1))
-                             (%sb-splice! st o o p)))
-                         self)))
-              (case-lambda
-                ((self offset x) (ins self offset (let ((p (sb-piece x)))
-                                                    (cond ((char? p) (string p))
-                                                          ((jsurr? p) jolt-replacement-string)
-                                                          (else p)))))
-                ((self offset x a b)
-                 (ins self offset (sb-piece-range x a b (quote StringIndexOutOfBoundsException)))))))
+            (case-lambda
+              ;; the value's toString runs ahead of the offset check
+              ((self offset x) (let ((p (sb-piece x))) (sb-insert guard self offset p)))
+              ((self offset x a b)
+               (sb-insert guard self offset (sb-piece-range x a b (quote StringIndexOutOfBoundsException))))))
+      (cons "insert(Object)"
+            (lambda (self offset x) (let ((p (sb-object-piece x))) (sb-insert guard self offset p))))
+      (cons "insert([C)"
+            (case-lambda
+              ((self offset x) (sb-insert guard self offset (sb-chars-piece x)))
+              ((self offset x a b)
+               (sb-insert guard self offset (sb-chars-range x a b (quote StringIndexOutOfBoundsException))))))
       ;; .getChars srcBegin srcEnd dst dstBegin — the CharSequence copy-out the
       ;; String method already had (natives-str.ss). Both ends are checked before
       ;; anything is written, so a bad request does not leave the destination half

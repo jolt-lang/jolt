@@ -1047,12 +1047,20 @@
 ;; (no loader cache) the warning is only printed.
 (define hc-replacement-recorder #f)
 (define (set-hc-replacement-recorder! f) (set! hc-replacement-recorder f))
-(define (hc-intern! ctx ns-name nm)
-  (let ((msg (ns-check-replacement! ns-name nm)))
-    (when (and msg hc-replacement-recorder) (hc-replacement-recorder msg)))
-  (hc-mint-walked! ns-name nm)
-  (declare-var! ns-name nm)
-  jolt-nil)
+;; The arglists on the name of a def are the var's from its analysis on, so that a call
+;; of itself in the def's fn has the type they declare.
+(define hc-intern!
+  (case-lambda
+    ((ctx ns-name nm) (hc-intern! ctx ns-name nm jolt-nil))
+    ((ctx ns-name nm arglists)
+     (let ((msg (ns-check-replacement! ns-name nm)))
+       (when (and msg hc-replacement-recorder) (hc-replacement-recorder msg)))
+     (hc-mint-walked! ns-name nm)
+     (let ((cell (declare-var! ns-name nm)))
+       (unless (jolt-nil? arglists)
+         (let ((m (var-cell-meta cell)))
+           (var-cell-meta-set! cell (jolt-assoc1 (if (pmap? m) m empty-pmap) hc-kw-arglists arglists)))))
+     jolt-nil)))
 
 ;; --- syntax-quote lowering ---------------------------------------------------
 ;; Lowers a `form

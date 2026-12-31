@@ -321,7 +321,8 @@
         (cons "isEnqueued" reference-enqueued?)
         (cons "enqueue" reference-enqueue!)))
 (alias-host-methods! "soft-ref" "weak-ref")
-(for-each (lambda (nm) (register-class-ctor! nm (lambda _ (make-jhost "ref-queue" (vector (make-guardian) '() '() (make-mutex) (jolt-make-cv))))))
+(define (make-ref-queue . _) (make-jhost "ref-queue" (vector (make-guardian) '() '() (make-mutex) (jolt-make-cv))))
+(for-each (lambda (nm) (register-class-ctor! nm make-ref-queue))
           '("ReferenceQueue" "java.lang.ref.ReferenceQueue"))
 (register-host-methods! "ref-queue"
   (list (cons "poll" (lambda (self) (rq-poll self)))

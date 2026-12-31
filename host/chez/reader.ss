@@ -1239,7 +1239,8 @@
 ;; #() therefore stripped ^meta from every vector/map/set in its body at any
 ;; depth, which is how #((fn ^long [x] x) v) lost its return hint: the ^long
 ;; lives on the arglist VECTOR, and that vector got rebuilt. (meta ^{:a 1} [1 2])
-;; read nil inside #() and {:a 1} outside it.
+;; read nil inside #() and {:a 1} outside it. The name a % becomes is no copy of it
+;; either, and takes its ^String the same way.
 ;;
 ;; Carry the metadata across as a FORM — unlike rdr-carry-meta, which converts it
 ;; to data for a value position; here the body is still code to be analyzed. A
@@ -1266,8 +1267,8 @@
   (cond
     ((symbol-t? f)
      (let ((idx (and (not (symbol-t-ns f)) (rdr-pct-index (symbol-t-name f)))))
-       (cond ((eq? idx 'rest) rest-sym)
-             (idx (vector-ref slots (- idx 1)))
+       (cond ((eq? idx 'rest) (rdr-anon-keep-meta f rest-sym slots rest-sym))
+             (idx (rdr-anon-keep-meta f (vector-ref slots (- idx 1)) slots rest-sym))
              (else
               (let* ((m (symbol-t-meta f)) (m2 (rdr-anon-replace-meta m slots rest-sym)))
                 (if (eq? m m2) f (symbol-t-with-meta f m2)))))))

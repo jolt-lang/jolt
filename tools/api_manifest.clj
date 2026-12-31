@@ -834,6 +834,36 @@
                   :targets targets}]
     (validate-manifest! manifest)))
 
+(defn- reference-metadata
+  "The metadata of each public var of a namespace this JVM's Clojure has, by name;
+  nil for a namespace it has not."
+  [namespace-name]
+  (let [path (-> namespace-name (str/replace "-" "_") (str/replace "." "/"))]
+    (when (some #(io/resource (str path %)) [".clj" ".cljc"])
+      (require (symbol namespace-name))
+      (into {} (map (fn [[var-name v]] [(name var-name) (meta v)]))
+            (ns-publics (symbol namespace-name))))))
+
+(defn reference-gaps
+  "What Clojure documents of the manifest's vars and the manifest does not: one line
+  for each :doc or :arglists that is missing."
+  [manifest]
+  (vec (for [namespace (:namespaces manifest)
+             :let [reference (reference-metadata (:name namespace))]
+             v (:vars namespace)
+             k [:doc :arglists]
+             :when (and (get-in reference [(:name v) k]) (not (get v k)))]
+         (str (:name namespace) "/" (:name v) " has no " k))))
+
+(defn check-documented!
+  "Refuse a manifest with a var that Clojure documents and jolt does not. The docs of
+  clojure.core are generated (tools/gen-core-docs.sh), and the generated file goes
+  out of date when a var is added."
+  [manifest]
+  (when-let [gaps (seq (reference-gaps manifest))]
+    (fail! (str "Clojure documents what jolt does not: " (str/join ", " gaps))
+           {:gaps (vec gaps)})))
+
 (defn undocumented-report [manifest]
   {:schema 1
    :vars (vec

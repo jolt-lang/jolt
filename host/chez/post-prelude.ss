@@ -98,12 +98,12 @@
 ;; bound?: the overlay reads (get v :root) — nil on a Chez var-cell record, so it
 ;; would wrongly report every var unbound. Native version (defined in vars.ss).
 (def-var! "clojure.core" "bound?" jolt-bound?)
-;; uuid?/random-uuid/parse-uuid/tagged-literal? are overlay (read :jolt/type or
-;; build tagged tables) — re-assert the native versions (natives-misc.ss).
+;; uuid? and tagged-literal? are overlay (they read a table's :jolt/type) — re-assert
+;; the native versions (natives-misc.ss). random-uuid and parse-uuid have no other.
 (def-var! "clojure.core" "uuid?" jolt-uuid-pred?)
+(def-var! "clojure.core" "tagged-literal?" jolt-tagged-literal-pred?)
 (def-var! "clojure.core" "random-uuid" jolt-random-uuid)
 (def-var! "clojure.core" "parse-uuid" jolt-parse-uuid)
-(def-var! "clojure.core" "tagged-literal?" jolt-tagged-literal-pred?)
 ;; ns-name: the overlay reads (get ns :name) — nil on a jns namespace record.
 ;; Native version (defined in ns.ss) returns the namespace's name symbol.
 (def-var! "clojure.core" "ns-name" jolt-ns-name)
@@ -218,6 +218,20 @@
           (or (jch-isa? "clojure.lang.Ref" tname)
               (and (member tname '("Ref" "ARef" "IRef" "IDeref" "IFn")) #t)))
         'pass)))
+;; instance? is a function on the JVM and a macro here, so that it can quote a
+;; class name, which leaves the expander in its var. Called through the var --
+;; (resolve 'instance?), #'instance? -- it takes a class and a value, as the
+;; function does. The expander takes &form and &env before those two, so a macro
+;; call with no arguments passes two as well: the first is then the form. A shaken
+;; build drops the expander, and has nothing that expands.
+(let ((expander (capture-optional-guard-procedure "clojure.core" "instance?")))
+  (define instance-fn
+    (case-lambda
+      ((t x) (if (cseq? t)
+                 (jolt-arity-error-name (jolt-proc-arity-name instance-fn) 0)
+                 (jolt-instance-of t x)))
+      ((form env t x) (expander form env t x))))
+  (def-var! "clojure.core" "instance?" instance-fn))
 ;; compare orders refs by creation, and a ref is called as the fn it holds, read
 ;; as deref reads it (Ref.fn)
 (register-compare-arm! (lambda (a b) (and (jolt-ref? a) (jolt-ref? b))) jolt-ref-compare)

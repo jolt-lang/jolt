@@ -1588,8 +1588,15 @@
         'pass)))
 ;; java.sql.Date has the day accessors and refuses the time ones, so it lists its
 ;; own.
+(define (sql-date-no-time self . _) (throw-jvm 'IllegalArgumentException jolt-nil))
 (register-host-methods! "sql-date"
-  (list (cons "getTime" date-value-ms)
+  (list (cons "getHours" sql-date-no-time)
+        (cons "getMinutes" sql-date-no-time)
+        (cons "getSeconds" sql-date-no-time)
+        (cons "setHours" sql-date-no-time)
+        (cons "setMinutes" sql-date-no-time)
+        (cons "setSeconds" sql-date-no-time)
+        (cons "getTime" date-value-ms)
         (cons "hashCode" date-hashcode-of)
         (cons "equals" date-values=?)
         (cons "before" date-before?)
@@ -1600,7 +1607,7 @@
         (cons "getDate" date-get-date)
         (cons "getDay" date-get-day)
         (cons "getTimezoneOffset" date-get-timezone-offset)
-        (cons "toInstant" date-to-instant)
+        (cons "toInstant" (lambda (self) (throw-jvm 'UnsupportedOperationException jolt-nil)))
         (cons "toLocalDate" (lambda (self)
                               (let ((f (date-local-fields (date-value-ms self))))
                                 (host-static-call "java.time.LocalDate" "of" (list-ref f 0) (list-ref f 1) (list-ref f 2)))))

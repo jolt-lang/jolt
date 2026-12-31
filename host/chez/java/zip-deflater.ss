@@ -96,16 +96,15 @@
             (zdeflater-input-buffer-set! st #f)))
         jolt-nil)))
 
-;; setDictionary(byte[]) | setDictionary(byte[], off, len); the result check is
-;; Deflater.c checkSetDictionaryResult.
+;; setDictionary (zip-dictionary-args); the result check is Deflater.c
+;; checkSetDictionaryResult.
 (define (deflater-set-dictionary! self . args)
-  (let-values (((bv off len more) (zip-array-args "setDictionary" self args "dictionary" "Cannot read the array length because \"dictionary\" is null")))
+  (let-values (((dict taken!) (zip-dictionary-args self args "Cannot read the array length because \"dictionary\" is null")))
     (deflater-open self
       (lambda (st)
         (let* ((zs (zdeflater-zs st))
-               (dict (let ((d (make-bytevector len))) (bytevector-copy! bv off d 0 len) d))
                (code (zstream-set-dictionary! zs dict)))
-          (cond ((= code z-ok) #t)
+          (cond ((= code z-ok) (taken!))
                 ((= code z-stream-error) (zip-throw "java.lang.IllegalArgumentException" #f))
                 (else (zip-throw "java.lang.InternalError"
                                  (or (zstream-message zs) "unknown error in checkSetDictionaryResult")))))))

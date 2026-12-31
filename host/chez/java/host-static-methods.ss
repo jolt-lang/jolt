@@ -134,19 +134,40 @@
     (when (negative? ms)
       (throw-jvm (quote IllegalArgumentException) "timeout value is negative"))
     ms))
-(define (jolt-thread-sleep-ms+ns ms ns)
+(define (thread-timeout-ms ms ns)
   (let ((ms (thread-sleep-millis-arg ms)) (ns (jnum->exact ns)))
     (when (or (negative? ns) (> ns 999999))
       (throw-jvm (quote IllegalArgumentException) "nanosecond timeout value out of range"))
-    (jolt-thread-sleep-ms (+ ms (/ ns 1000000)))))
+    (+ ms (/ ns 1000000))))
+
+;; A java.time.Duration argument in nanoseconds: what TimeUnit.convert(Duration),
+;; Thread.sleep and Thread.join read of one. #f for a value that is neither one nor
+;; nil, which is the JDK's NullPointerException.
+(define (duration-arg-nanos d)
+  (cond ((jolt-nil? d)
+         (throw-jvm (quote NullPointerException)
+                    "Cannot invoke \"java.time.Duration.getSeconds()\" because \"duration\" is null"))
+        ((and (not (number? d)) (rd-instance-of? "java.time.Duration" d))
+         (+ (* 1000000000 (jnum->exact (record-method-dispatch d "getSeconds" jolt-nil)))
+            (jnum->exact (record-method-dispatch d "getNano" jolt-nil))))
+        (else #f)))
+;; Thread.sleep(Duration) of a negative one does nothing, not even the check for an
+;; interrupt that a sleep of no time makes.
+(define (jolt-thread-sleep-duration d)
+  (let ((ns (duration-arg-nanos d)))
+    (cond ((not ns) (throw-jvm (quote IllegalArgumentException) "No matching method sleep found taking 1 args"))
+          ((negative? ns) jolt-nil)
+          (else (jolt-thread-sleep-ms (/ ns 1000000))))))
 
 (define thread-statics
   (list (cons "MIN_PRIORITY" 1)
         (cons "NORM_PRIORITY" 5)
         (cons "MAX_PRIORITY" 10)
         (cons "sleep" (case-lambda
-                        ((ms) (jolt-thread-sleep-ms (thread-sleep-millis-arg ms)))
-                        ((ms ns) (jolt-thread-sleep-ms+ns ms ns))))
+                        ((ms) (if (number? ms)
+                                  (jolt-thread-sleep-ms (thread-sleep-millis-arg ms))
+                                  (jolt-thread-sleep-duration ms)))
+                        ((ms ns) (jolt-thread-sleep-ms (thread-timeout-ms ms ns)))))
         ;; a fiber yields to the other fibers on its carrier, as a virtual
         ;; thread yields its carrier; not while it holds a counted lock
         (cons "yield" (lambda _ (unless (jolt-fiber-wait-turn! 0) (thread-yield!)) jolt-nil))
@@ -1681,15 +1702,13 @@
 (register-host-methods! "string-ci-comparator"
   (list (cons "compare" (lambda (self a b) (jvm-string-ci-compare a b)))))
 (define string-ci-comparator (make-jhost "string-ci-comparator" #f))
-;; String.valueOf(char[]) is the chars as a string, not the array's own rendering —
-;; it answered "#object[[C]" where (String. ca) already gave "hi". The three-arg
-;; overload is valueOf(char[], offset, count) and nothing else: it USED to be the
-;; one-arg arm with the offset and count dropped on the floor, so (String/valueOf
-;; ca 1 2) answered the whole array. A case-lambda states the two arities, which is
-;; what lets the invocation layer reject any other (host-static.ss host-arity-ok?).
-;;
-;; copyValueOf IS valueOf — the JDK defines the two as the same value at both
-;; arities, and it was simply missing.
+;; String.valueOf(char[]) is the chars as a string, and valueOf(Object) the value's
+;; own toString. By name the value picks the one of the two; a call the compiler
+;; resolved takes that one's row (records-interop.ss, the JDK signatures). The
+;; three-arg overload is valueOf(char[], offset, count) and nothing else. A
+;; case-lambda states the two arities, which is what lets the invocation layer
+;; reject any other (host-static.ss host-arity-ok?). copyValueOf is valueOf over
+;; the char[] overloads alone.
 ;; char-array-arg? / char-array-chunk are host-static-classes.ss, loaded after this
 ;; file and resolved at call time.
 (define string-value-of
@@ -1724,6 +1743,7 @@
 (register-class-statics! "String"
   (list (cons "CASE_INSENSITIVE_ORDER" string-ci-comparator)
         (cons "valueOf" string-value-of)
+        (cons "valueOf(Object)" java-string-of)
         (cons "valueOf([C)" string-value-of-chars)
         (cons "copyValueOf" string-copy-value-of)
         ;; String.join(delim, elems) — elems as a collection or spread as varargs,

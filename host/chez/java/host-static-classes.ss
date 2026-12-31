@@ -745,11 +745,21 @@
 ;; char-array-arg? is string-builder.ss's, char-array->string natives-array.ss's.
 (define (byte-array-arg? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
 ;; What print(x) and println(x) put out: String.valueOf, so a number is its
-;; digits where write(int)'s is a character.
+;; digits where write(int)'s is a character. A char[] is its characters, by name and
+;; from print(char[]), and its toString from print(Object).
 (define (print-piece x)
-  (cond ((char-array-arg? x) (char-array->string x))
-        ((jsurr? x) x)
-        (else (render-piece x))))
+  (if (char-array-arg? x) (char-array->string x) (print-object-piece x)))
+(define (print-object-piece x) (if (jsurr? x) x (render-piece x)))
+;; BUF is the name of the parameter whose length the JDK reads of a nil
+(define (print-chars-piece buf)
+  (lambda (x) (if (jolt-nil? x) (throw-null-array buf) (print-piece x))))
+;; The members of a sink that prints. PUT takes the sink, the piece, #f for none, and
+;; whether a newline follows it.
+(define (print-row put piece) (lambda (self x) (put self (piece x) #f) jolt-nil))
+(define (println-row put piece) (lambda (self x) (put self (piece x) #t) jolt-nil))
+(define (println-by-name put)
+  (case-lambda ((self) (put self #f #t) jolt-nil)
+               ((self x) (put self (print-piece x) #t) jolt-nil)))
 ;; write(int) writes one UTF-16 unit: a char's one-char string, or for a
 ;; surrogate the unit value, which the sink pairs with its partner (#1455).
 ;; The JDK keeps only the low 16 bits of the int. A supplementary code point
@@ -924,6 +934,13 @@
         (make-jhost "writer" st)))))
 (register-host-methods! "writer"
   (list (cons "write" (lambda (self x . rest) (sb-append*! self (writer-piece-range self x rest)) jolt-nil))
+        ;; a nil String is written as "null", whole or in part; a nil char[] is refused
+        (cons "write([C)" (lambda (self x . rest)
+                            (when (jolt-nil? x) (throw-null-array "cbuf"))
+                            (sb-append*! self (writer-piece-range self x rest)) jolt-nil))
+        (cons "write(String)" (lambda (self s off len)
+                                (sb-append*! self (writer-piece-range self (if (jolt-nil? s) "null" s) (list off len)))
+                                jolt-nil))
         (cons "append" (lambda (self x . rest) (sb-append*! self (writer-append-text self x rest)) self))
         (cons "flush" (lambda (self) jolt-nil))
         (cons "close" (lambda (self) jolt-nil))
@@ -1002,6 +1019,10 @@
 ;; print / println / printf are PrintStream's, and System/out is a port-writer, so
 ;; ported code writing (.println System/out …) lands here. println with no argument
 ;; is the bare newline, as on the JVM.
+(define (port-writer-print! self piece newline?)
+  (let ((p (port-writer-port self)))
+    (display (sink-text p (or piece "")) p)
+    (when newline? (display "\n" p))))
 (register-host-methods! "port-writer"
   (list (cons "write" (lambda (self x . rest)
                         (unless (and (byte-array-arg? x)
@@ -1010,12 +1031,12 @@
                         jolt-nil))
         (cons "append" (lambda (self x . rest)
                          (let ((p (port-writer-port self))) (display (sink-text p (writer-append-text self x rest)) p)) self))
-        (cons "print" (lambda (self x) (let ((p (port-writer-port self))) (display (sink-text p (print-piece x)) p)) jolt-nil))
-        (cons "println" (lambda (self . xs)
-                          (let ((p (port-writer-port self)))
-                            (display (sink-text p (if (null? xs) "" (print-piece (car xs)))) p)
-                            (display "\n" p))
-                          jolt-nil))
+        (cons "print" (print-row port-writer-print! print-piece))
+        (cons "print(Object)" (print-row port-writer-print! print-object-piece))
+        (cons "print([C)" (print-row port-writer-print! (print-chars-piece "cbuf")))
+        (cons "println" (println-by-name port-writer-print!))
+        (cons "println(Object)" (println-row port-writer-print! print-object-piece))
+        (cons "println([C)" (println-row port-writer-print! (print-chars-piece "cbuf")))
         (cons "flush" (lambda (self) (flush-output-port (port-writer-port self)) jolt-nil))
         (cons "close" (lambda (self) jolt-nil))
         ;; PrintStream/PrintWriter.checkError: flush, then whether the stream has
@@ -1115,8 +1136,6 @@
     (if (pw-writer? self)
         (record-method-dispatch t "write" (jolt-list "\n"))
         (pw-emit-text t "\n"))))
-(define (pw-print! self x)              ; print(char) too is text: write(s, 0, 1)
-  (pw-text! self (print-piece x)))
 (define (pw-pass! self name)              ; flush / close, when the target has one
   (let ((t (pw-target self)))
     (when (or (and (jhost? t) (host-method-ref (jhost-tag t) name))
@@ -1203,6 +1222,12 @@
       (pw-guarded self (lambda () (pw-pass! self "flush"))))))
 (register-class-ctor! "PrintWriter" (lambda args (make-print-writer args)))
 (register-class-ctor! "java.io.PrintWriter" (lambda args (make-print-writer args)))
+(define (pw-print! self piece newline?)   ; print(char) too is text: write(s, 0, 1)
+  (pw-guarded self
+    (lambda ()
+      (when piece (pw-text! self piece))
+      (when newline? (pw-newline! self))))
+  (when newline? (pw-auto-flush! self)))
 (register-host-methods! "print-writer"
   ;; write takes (buf off len) and renders an int as its character; append takes
   ;; (csq start end) and renders everything as text. Sharing append-text between
@@ -1215,14 +1240,12 @@
                                 (pw-char! self (jnum->exact x))
                                 (pw-text! self (writer-piece-range self x rest)))))
                         jolt-nil))
-        (cons "print" (lambda (self x) (pw-guarded self (lambda () (pw-print! self x))) jolt-nil))
-        (cons "println" (lambda (self . xs)
-                          (pw-guarded self
-                            (lambda ()
-                              (unless (null? xs) (pw-print! self (car xs)))
-                              (pw-newline! self)))
-                          (pw-auto-flush! self)
-                          jolt-nil))
+        (cons "print" (print-row pw-print! print-piece))
+        (cons "print(Object)" (print-row pw-print! print-object-piece))
+        (cons "print([C)" (print-row pw-print! (print-chars-piece "buf")))
+        (cons "println" (println-by-name pw-print!))
+        (cons "println(Object)" (println-row pw-print! print-object-piece))
+        (cons "println([C)" (println-row pw-print! (print-chars-piece "buf")))
         (cons "append" (lambda (self x . rest)
                          (pw-guarded self
                            (lambda ()
@@ -1255,9 +1278,9 @@
                                         (jolt-truthy? (record-method-dispatch t "checkError" jolt-nil)))))))
         (cons "toString" host-object-tostring)))
 
-;; PrintWriter-on — a writer that accumulates writes and, on flush, hands the
-;; accumulated string to flush-fn and clears it, unless there is none. close
-;; flushes, then calls close-fn if given; a second close does nothing.
+;; PrintWriter-on — a PrintWriter over a writer that accumulates writes and, on
+;; flush, hands the accumulated string to flush-fn and clears it, unless there is
+;; none. close flushes, then calls close-fn if given; a second close does nothing.
 ;; (binding [*out* (PrintWriter-on f nil)] …) routes print/pr through it because
 ;; they write via the jhost's "write" method.
 ;; State is #(buffer flush-fn close-fn closed?).
@@ -1274,7 +1297,7 @@
       (set-box! b ""))
     jolt-nil))
 (define (jolt-print-writer-on flush-fn close-fn)
-  (make-jhost "print-writer-on" (vector (box "") flush-fn close-fn #f)))
+  (make-print-writer (list (make-jhost "print-writer-on" (vector (box "") flush-fn close-fn #f)))))
 (register-host-methods! "print-writer-on"
   (list (cons "write" (lambda (self x . rest)
                         (pwo-add! self (sink-text self (writer-piece-range self x rest)))
@@ -5731,22 +5754,58 @@
 
 ;; (SecureRandom. seed) is accepted and the seed ignored: the JVM's seeded ctor
 ;; SUPPLEMENTS entropy rather than replacing it, so ignoring it cannot make the
-;; output weaker than the caller asked for. There is no state either way, so one
-;; procedure serves the constructor and both getInstance forms — and both
-;; spellings, which share one member table: a fresh closure per spelling
+;; output weaker than the caller asked for. Every algorithm the JDK has reads the
+;; OS source here; a SecureRandom's state is the name it was asked for.
+(define (sr-make algorithm) (make-jhost "securerandom" algorithm))
+(define (sr-windows?) (eq? (sa-os-family) 'windows))
+(define (sr-new . args) (sr-make (if (sr-windows?) "DRBG" "NativePRNG")))
+(define (sr-strong) (sr-make (if (sr-windows?) "Windows-PRNG" "NativePRNGBlocking")))
+;; (algorithm provider toString), in the JDK of this OS
+(define (sr-algorithms)
+  (append '(("DRBG" "SUN" "Hash_DRBG,SHA-256,128,reseed_only") ("SHA1PRNG" "SUN" "SecureRandom"))
+          (if (sr-windows?)
+              '(("Windows-PRNG" "SunMSCAPI" "PRNG"))
+              '(("NativePRNG" "SUN" "NativePRNG") ("NativePRNGBlocking" "SUN" "Blocking")
+                ("NativePRNGNonBlocking" "SUN" "NonBlocking")))))
+(define (sr-algorithm name)                    ; its row, or #f: a name has no case
+  (find (lambda (a) (string-ci=? (car a) name)) (sr-algorithms)))
+;; getInstance(algorithm [, provider]); a provider's name does have a case
+(define sr-get-instance
+  (let ((no-algorithm (lambda msg (throw-exc "java.security.NoSuchAlgorithmException" (apply string-append msg))))
+        (check-name (lambda (name)
+                      (when (jolt-nil? name) (throw-jvm 'NullPointerException "null algorithm name"))
+                      (jolt-checkcast "java.lang.String" name))))
+    (case-lambda
+      ((name)
+       (check-name name)
+       (unless (sr-algorithm name) (no-algorithm name " SecureRandom not available"))
+       (sr-make name))
+      ((name provider)
+       (check-name name)
+       (when (or (jolt-nil? provider) (equal? provider ""))
+         (throw-jvm 'IllegalArgumentException "missing provider"))
+       (jolt-checkcast "java.lang.String" provider)
+       (unless (exists (lambda (a) (string=? (cadr a) provider)) (sr-algorithms))
+         (throw-exc "java.security.NoSuchProviderException" (string-append "no such provider: " provider)))
+       (let ((a (sr-algorithm name)))
+         (unless (and a (string=? (cadr a) provider))
+           (no-algorithm "no such algorithm: " name " for provider " provider)))
+       (sr-make name)))))
+;; Both spellings share one member table: a fresh closure per spelling
 ;; re-registers the member with a different value, and JOLT_DEBUG then reports the
 ;; runtime's own boot as registry drift.
-(define (sr-new . args) (make-jhost "securerandom" #f))
 (for-each
   (lambda (nm)
     (register-class-ctor! nm sr-new)
     (register-class-statics! nm
-      (list (cons "getInstance" sr-new)
-            (cons "getInstanceStrong" sr-new))))
+      (list (cons "getInstance" sr-get-instance)
+            (cons "getInstanceStrong" sr-strong))))
   '("SecureRandom" "java.security.SecureRandom"))
 
 (register-host-methods! "securerandom"
   (list
+    (cons "getAlgorithm" (lambda (self) (jhost-state self)))
+    (cons "toString" (lambda (self) (caddr (sr-algorithm (jhost-state self)))))
     (cons "nextBytes" (lambda (self ba)
                         (let ((n (ja-len ba)))
                           (ja-bv->bytes! (jolt-random-bytes n) 0 ba 0 n)
@@ -6231,9 +6290,13 @@
                   (rsv-class-for-name (symbol-t-name sym)))
              jolt-nil))
         ;; a class registration the ns does not map is NOT the var either — the
-        ;; JVM has no such var to hand back, so the answer is nil.
+        ;; JVM has no such var to hand back, so the answer is nil. Nor has it one
+        ;; under a qualified name, my.ns/Rec, which names a var and nothing else.
         ((rsv-registration-class v)
-         => (lambda (root) (if (rsv-mapping-visible? v ns) root jolt-nil)))
+         => (lambda (root)
+              (if (and (symbol-t? sym) (not (string? (symbol-t-ns sym))) (rsv-mapping-visible? v ns))
+                  root
+                  jolt-nil)))
         (else v)))
 ;; An array class symbol — Component/N, N one digit 1-9 (Clojure 1.12) — resolves
 ;; to that array's Class when the component does, and raises the reference's
@@ -6310,5 +6373,6 @@
 ;; report it as a var. Without this the class tokens above are public vars of
 ;; clojure.core, every namespace refers them, and the refer shadows the very
 ;; ns-imports entry this section just built ((ns-map 'user) answered the token var
-;; for String where the JVM answers the class).
-(set! ns-cell-class-mapping? (lambda (c) (and (hsc-ns-import-class c) #t)))
+;; for String where the JVM answers the class). A token is there under its class's
+;; full name as well, "java.lang.String", which is no mapping of any namespace.
+(set! ns-cell-class-mapping? (lambda (c) (and (var-cell-defined? c) (rsv-registration-class c) #t)))

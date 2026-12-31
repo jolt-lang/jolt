@@ -738,11 +738,11 @@
   (list (cons "jolt.op-registry" "jolt-core/jolt/op_registry.clj")
         (cons "jolt.ir" "jolt-core/jolt/ir.clj")
         (cons "jolt.analyzer.diagnostics" "jolt-core/jolt/analyzer/diagnostics.clj")
+        (cons "jolt.analyzer.interop" "jolt-core/jolt/analyzer/interop.clj")
         (cons "jolt.analyzer.hints" "jolt-core/jolt/analyzer/hints.clj")
         (cons "jolt.analyzer.tree" "jolt-core/jolt/analyzer/tree.clj")
         (cons "jolt.analyzer.locals" "jolt-core/jolt/analyzer/locals.clj")
         (cons "jolt.analyzer.ffi" "jolt-core/jolt/analyzer/ffi.clj")
-        (cons "jolt.analyzer.interop" "jolt-core/jolt/analyzer/interop.clj")
         (cons "jolt.analyzer.native" "jolt-core/jolt/analyzer/native.clj")
         (cons "jolt.analyzer.load-eval" "jolt-core/jolt/analyzer/load_eval.clj")
         (cons "jolt.analyzer" "jolt-core/jolt/analyzer.clj")
@@ -812,7 +812,8 @@
           (cons "clojure.core" "jolt-core/clojure/core/90-docs.clj")
           (cons "clojure.core" "jolt-core/clojure/core/91-docs.clj")
           (cons "clojure.core" "jolt-core/clojure/core/92-docs.clj")
-          (cons "clojure.core" "jolt-core/clojure/core/93-docs.clj"))))
+          (cons "clojure.core" "jolt-core/clojure/core/93-docs.clj")
+          (cons "clojure.core" "jolt-core/clojure/core/94-docs.clj"))))
 
 ;; Join a list of form strings with "\n", no trailing newline.
 (define (ei-join forms)

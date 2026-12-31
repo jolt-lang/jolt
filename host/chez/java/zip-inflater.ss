@@ -107,16 +107,15 @@
             (zinflater-input-buffer-set! st #f)))
         jolt-nil)))
 
-;; setDictionary(byte[]) | setDictionary(byte[], off, len); the result check is
-;; Inflater.c checkSetDictionaryResult.
+;; setDictionary (zip-dictionary-args); the result check is Inflater.c
+;; checkSetDictionaryResult.
 (define (inflater-set-dictionary! self . args)
-  (let-values (((bv off len more) (zip-array-args "setDictionary" self args "dictionary" "Cannot invoke \"java.nio.ByteBuffer.position()\" because \"dictionary\" is null")))
+  (let-values (((dict taken!) (zip-dictionary-args self args "Cannot invoke \"java.nio.ByteBuffer.position()\" because \"dictionary\" is null")))
     (inflater-open self
       (lambda (st)
         (let* ((zs (zinflater-zs st))
-               (dict (let ((d (make-bytevector len))) (bytevector-copy! bv off d 0 len) d))
                (code (zstream-set-dictionary! zs dict)))
-          (cond ((= code z-ok) (zinflater-need-dict-set! st #f))
+          (cond ((= code z-ok) (taken!) (zinflater-need-dict-set! st #f))
                 ((or (= code z-stream-error) (= code z-data-error))
                  (zip-throw "java.lang.IllegalArgumentException" (zstream-message zs)))
                 (else (zip-throw "java.lang.InternalError" (zstream-message zs)))))))

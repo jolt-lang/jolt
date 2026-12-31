@@ -1,7 +1,13 @@
 ;; java.lang.ref.Cleaner on Chez. A guardian tracks a registration token
-;; that an ephemeron keeps alive while the referent is reachable. A shared
-;; daemon runs callbacks outside the collector, in an ordinary thread context,
-;; woken after each collection by a make-gc-wakeup (references.ss).
+;; that an ephemeron keeps alive while the referent is reachable, and a thread
+;; runs the actions outside the collector, in an ordinary thread context. The
+;; Cleaners of Cleaner.create() share a guardian and a daemon, woken after each
+;; collection by a make-gc-wakeup (references.ss). A Cleaner made with a
+;; ThreadFactory has a guardian of its own, a ReferenceQueue's, drained by the
+;; thread the factory answers, which is woken as a remove() on that queue is.
+;;
+;; A Cleaner's state is #f, or #(queue live) for one with a thread of its own:
+;; LIVE is how many of its registrations have not run.
 
 (define cleaner-guardian (make-guardian))
 (define cleaner-start-mutex (make-mutex))
@@ -11,7 +17,19 @@
 ;; tokens died. Keep the ephemerons rooted independently while registered so a
 ;; live referent protects its token even when the caller discards the Cleanable.
 (define cleaner-registrations (make-eq-hashtable))
-(define cleaner-registrations-mutex (make-mutex))
+(define cleaner-registrations-mutex (make-mutex))   ; a Cleaner's LIVE as well
+
+;; Register THUNK for REFERENT with the Cleaner of state OWN: the cell holding
+;; #(ephemeron thunk own) until the thunk runs.
+(define (cleaner-watch! own referent thunk)
+  (let* ((token (box #f))
+         (cell (box (vector (ephemeron-cons referent token) thunk own))))
+    (jolt-with-mutex cleaner-registrations-mutex
+      (when own (vector-set! own 1 (fx+ (vector-ref own 1) 1)))
+      (hashtable-set! cleaner-registrations cell #t))
+    ((if own (rq-guardian-of (vector-ref own 0)) cleaner-guardian) token cell)
+    (keep-live referent)
+    cell))
 
 (define (cleaner-run-once! cell)
   (let ((registration
@@ -19,12 +37,22 @@
             (let ((registration (unbox cell)))
               (when registration
                 (set-box! cell #f)
-                (hashtable-delete! cleaner-registrations cell))
+                (hashtable-delete! cleaner-registrations cell)
+                (let ((own (vector-ref registration 2)))
+                  (when own (vector-set! own 1 (fx- (vector-ref own 1) 1)))))
               registration))))
     ;; The action is outside the lock and the registration is already detached.
     ;; Explicit clean releases the ephemeron even if the referent lives.
-    (when registration ((cdr registration)))
+    (when registration ((vector-ref registration 1)))
     jolt-nil))
+
+;; Run the action of a cell the collector gave back: one that raises must not end
+;; the thread it runs on. No interrupt of that thread reaches an action, neither one
+;; that came while it waited, which the wait takes no notice of, nor an earlier
+;; action's own.
+(define (cleaner-run-found! cell)
+  (set-box! (current-interrupt-box) #f)
+  (guard (e (#t jolt-nil)) (cleaner-run-once! cell)))
 
 ;; The daemon is a thread of its own, as the JDK's is: an action sees the roots,
 ;; and one that interrupts itself does not interrupt the next one.
@@ -34,9 +62,7 @@
     (let drain ()
       (let ((cell (cleaner-guardian)))
         (when cell
-          ;; An action that raises must not kill the shared daemon.
-          (guard (e (#t jolt-nil)) (cleaner-run-once! cell))
-          (set-box! (current-interrupt-box) #f)
+          (cleaner-run-found! cell)
           (drain))))
     (loop)))
 
@@ -53,6 +79,44 @@
         (set! cleaner-started? #t))))
   (make-jhost "cleaner" #f))
 
+;; The Runnable of a Cleaner's own thread: the actions of its registrations as
+;; their referents go, until none is left. The Cleaner is its own first
+;; registration, as CleanerImpl has it, so the thread runs for as long as there is
+;; the Cleaner or anything it still watches.
+(define (cleaner-own-worker own)
+  (let ((queue (vector-ref own 0)))
+    (lambda ()
+      (rq-handler-ensure-started!)
+      (rq-waiting-update! queue 1)
+      (let loop ()
+        ;; the guardian is read with the queue's mutex held, so a collection's
+        ;; wake cannot fall between the read and the wait
+        (let ((cell (jolt-cv-wait (rq-mutex-of queue) (rq-cv-of queue) #f
+                      (lambda (timed-out?)
+                        (or ((rq-guardian-of queue))
+                            (if (fx=? 0 (vector-ref own 1)) 'done jolt-cv-again))))))
+          (unless (eq? cell 'done)
+            (cleaner-run-found! cell)
+            (loop))))
+      (rq-waiting-update! queue -1)
+      jolt-nil)))
+
+(define (cleaner-create-own factory)
+  (when (jolt-nil? factory) (throw-jvm 'NullPointerException "threadFactory"))
+  (jolt-checkcast "java.util.concurrent.ThreadFactory" factory)
+  ;; its thread is a second mutator from the start
+  (jolt-mark-mt!)
+  (let* ((own (vector (make-ref-queue) 0))
+         (self (make-jhost "cleaner" own))
+         (thread (record-method-dispatch factory "newThread" (jolt-list (cleaner-own-worker own)))))
+    (when (jolt-nil? thread)
+      (throw-jvm 'NullPointerException
+                 "Cannot invoke \"java.lang.Thread.setDaemon(boolean)\" because \"thread\" is null"))
+    (record-method-dispatch thread "setDaemon" (jolt-list #t))
+    (cleaner-watch! own self void)
+    (record-method-dispatch thread "start" jolt-nil)
+    self))
+
 (define (cleaner-register self referent action)
   (when (or (jolt-nil? referent) (jolt-nil? action))
     (throw-jvm 'NullPointerException jolt-nil))
@@ -62,23 +126,11 @@
   ;; jolt-register-shutdown-hook! does (concurrency.ss): flipping as the daemon
   ;; wakes would let it force a cell published without a release fence.
   (jolt-mark-mt!)
-  (let* ((token (box #f))
-         (cell (box (cons (ephemeron-cons referent token) (runnable->thunk action)))))
-    (jolt-with-mutex cleaner-registrations-mutex
-      (hashtable-set! cleaner-registrations cell #t))
-    (cleaner-guardian token cell)
-    (keep-live referent)
-    (make-jhost "cleanable" cell)))
+  (make-jhost "cleanable" (cleaner-watch! (jhost-state self) referent (runnable->thunk action))))
 
-;; Cleaner.create(ThreadFactory) would give each Cleaner its own thread; every
-;; Cleaner here shares the one daemon, so that overload says so rather than
-;; ignoring the factory.
 (register-class-statics! "java.lang.ref.Cleaner"
-  (list (cons "create"
-              (case-lambda
-                (() (cleaner-create))
-                ((factory)
-                 (throw-jvm 'UnsupportedOperationException
-                            "Cleaner.create(ThreadFactory) is not supported; use Cleaner.create()"))))))
+  (list (cons "create" (case-lambda
+                         (() (cleaner-create))
+                         ((factory) (cleaner-create-own factory))))))
 (register-host-methods! "cleaner" (list (cons "register" cleaner-register)))
 (register-host-methods! "cleanable" (list (cons "clean" (lambda (self) (cleaner-run-once! (jhost-state self))))))
