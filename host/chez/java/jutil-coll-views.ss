@@ -413,6 +413,9 @@
                           ((self k old v) (if (ihm-contains-mapping? self k old) (begin (hashtable-set! (hm-tbl self) k v) #t) #f))))
         (cons "equals" ihm-equals?)
         (cons "hashCode" (lambda (self) (->num (int32-low (ihm-hash self)))))))
+;; the arm of every other java.util collection right behind this one: the files loaded
+;; since jutil-colls.ss add a score of them
+(eq-arm-first! jutil-equals?)
 (register-eq-arm! (lambda (a b) (or (ihm? a) (ihm? b)))
   (lambda (a b)
     (cond ((ihm? a) (ihm-equals? a b))

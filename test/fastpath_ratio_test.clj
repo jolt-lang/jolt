@@ -381,6 +381,18 @@
 ;;                      a seq of the path. It is a loop over the vector: 1.9x the
 ;;                      nested gets after, 5.3x before.
 ;;
+;;   jutil-map-eq       = of two java.util maps or sets asked the class graph whether
+;;   jutil-set-eq       each is one, and once more for every key it looked up. What a
+;;                      host collection is comes from the kind its tag is registered
+;;                      under. Against = of two persistent ones that hold the same: 20
+;;                      and 5.3 after, 124 and 52 before.
+;;
+;;   bigdec-abs         a BigDecimal's abs subtracted it from 0, int and long divided a
+;;   bigdec-int         Ratio, and each op multiplied out 10^n to bring two values to
+;;   bigdec-add         one scale and looked *math-context* up by its name. Against the
+;;                      same op on doubles: 1.6, 1.3 and 2.1 after, 5.8, 3.0 and 6.9
+;;                      before.
+;;
 ;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
 ;;                      class name and walked the class graph on every call,
 ;;                      ~4x a String hit. The site reads a primitive array's kind
@@ -803,6 +815,8 @@
 (def ^:private gate-a-fn (fn [x] x))
 (def ^:private gate-nested {:a {:b {:c 1}}})
 (def ^:private gate-path [:a :b :c])
+(def ^:private gate-decimals [1.5M 2.25M 123456789.123456789M 42M])
+(def ^:private gate-doubles [1.5 2.25 123456789.123456789 42.0])
 (defn- judge-number-steps! []
   (judge! "inc-value"
           #(dotimes [_ 6000] (mapv identity gate-longs))
@@ -824,7 +838,24 @@
   (judge! "get-in-path"
           #(let [m gate-nested] (dotimes [_ 200000] (get (get (get m :a) :b) :c)))
           #(let [m gate-nested p gate-path] (dotimes [_ 200000] (get-in m p)))
-          3.0))
+          3.0)
+  (let [ds gate-decimals fs gate-doubles]
+    (judge! "bigdec-abs" #(dotimes [_ 60000] (mapv abs fs)) #(dotimes [_ 60000] (mapv abs ds)) 3.2)
+    (judge! "bigdec-int" #(dotimes [_ 60000] (mapv int fs)) #(dotimes [_ 60000] (mapv int ds)) 2.2)
+    (judge! "bigdec-add" #(dotimes [_ 60000] (reduce + fs)) #(dotimes [_ 60000] (reduce + ds)) 4.0)))
+
+;; = of two java.util collections against = of two persistent ones holding the same.
+(defn- judge-java-equality! []
+  (let [equal (fn [a b] #(dotimes [_ 60000] (= a b)))
+        m {:a 1 :b 2} s #{1 2 3}]
+    (judge! "jutil-map-eq"
+            (equal m (into {} [[:b 2] [:a 1]]))
+            (equal (java.util.HashMap. ^java.util.Map m) (java.util.HashMap. ^java.util.Map m))
+            45.0)
+    (judge! "jutil-set-eq"
+            (equal s (into #{} [3 2 1]))
+            (equal (java.util.HashSet. ^java.util.Collection s) (java.util.HashSet. ^java.util.Collection s))
+            16.0)))
 
 ;; In a fn of its own: try-deep's reading depends on how much stack -main's frame
 ;; takes above it (1.74 -> 2.95 on x86 CI with these rows written there).
@@ -1456,6 +1487,7 @@
 
   (judge-library-steps!)
   (judge-number-steps!)
+  (judge-java-equality!)
 
   (judge! "aget-untyped"
           #(dotimes [_ 2000] (gate-scan-hinted gate-scan-bytes))

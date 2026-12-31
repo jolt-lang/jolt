@@ -30,10 +30,18 @@
 (define (jx-tag? t)
   (and (fx>? (string-length t) 3)
        (char=? (string-ref t 0) #\j) (char=? (string-ref t 1) #\x) (char=? (string-ref t 2) #\-)))
+;; An arm's test and its handler ask for the same row, so the last one found is kept, in
+;; one (tag-object . row) pair as jutil-tag-entry keeps its own (jutil-colls.ss).
+(define jx-ops-cache (cons #f #f))
 (define (jx-ops x)
   (and (jhost? x)
-       (let ((t (jhost-tag x)))
-         (and (jx-tag? t) (hashtable-ref jx-ops-tbl t #f)))))
+       (let ((t (jhost-tag x)) (c jx-ops-cache))
+         (cond ((eq? (car c) t) (cdr c))
+               ((jx-tag? t)
+                (let ((ops (hashtable-ref jx-ops-tbl t #f)))
+                  (set! jx-ops-cache (cons t ops))
+                  ops))
+               (else #f)))))
 (define (jx-kind x) (let ((o (jx-ops x))) (and o (vector-ref o 0))))
 ;; jx-ops only looks a tag up when it starts "jx-", so a tag without the prefix
 ;; would register and then never answer (ArrayDeque's iterators did, and
@@ -41,6 +49,7 @@
 (define (jx-register! tag kind elems count contains get)
   (unless (jx-tag? tag) (error 'jx-register! "a jx tag must start \"jx-\"" tag))
   (hashtable-set! jx-ops-tbl tag (vector kind count elems contains get))
+  (set! jx-ops-cache (cons #f #f))
   (unless (eq? kind 'iter) (register-jutil-coll! tag kind elems)))
 (define (jx-class! tag fqn . supers)
   (hashtable-set! jhost-tag->fqn tag fqn)
@@ -161,6 +170,17 @@
   (let ((w (make-jhost (jx-sync-tag family) (vector x lock))))
     (unless lock (vector-set! (jhost-state w) 1 (object-monitor w)))
     w))
+;; what jutil-colls.ss asks for a wrapper's equals, hashCode and toString
+(define (jxw-unmod-ask w f) (f (jxw-inner w)))
+(define (jxw-sync-ask w f) (jolt-call-with-monitor (jxw-lock w) (lambda () (f (jxw-inner w)))))
+(set! jutil-wrapper-ask
+  (jhost-tag-memo
+    (lambda (t)
+      (exists (lambda (fam)
+                (cond ((equal? t (list-ref fam 1)) jxw-unmod-ask)
+                      ((equal? t (list-ref fam 2)) jxw-sync-ask)
+                      (else #f)))
+              jx-families))))
 (define (jx-random-access? x)
   (let ((c (guard (e (#t #f)) (jolt-class-name x))))
     (and (string? c) (jch-isa? c "java.util.RandomAccess"))))
