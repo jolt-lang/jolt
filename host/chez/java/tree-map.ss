@@ -546,12 +546,12 @@
     (cons "get" (lambda (self k) (v-get self k)))
     (cons "containsKey" (lambda (self k) (v-contains? self k)))
     (cons "containsValue" (lambda (self x)
-                            (and (tm-find (lambda (e) (jolt=2 x (e-val e))) (v-entries self)) #t)))
+                            (and (tm-find (lambda (e) (objects-equals? x (e-val e))) (v-entries self)) #t)))
     (cons "put" (lambda (self k val) (v-put! self k val)))
     (cons "remove" (case-lambda
                      ((self k) (v-remove! self k))
                      ;; Map.remove(key, value): only when mapped to exactly that
-                     ((self k val) (if (and (v-contains? self k) (jolt=2 val (v-get self k)))
+                     ((self k val) (if (and (v-contains? self k) (objects-equals? (v-get self k) val))
                                        (begin (v-remove! self k) #t)
                                        #f))))
     (cons "clear" (lambda (self) (v-clear! self)))
@@ -602,7 +602,7 @@
                           (begin (v-put! self k nv) nv)))))
     (cons "replace" (case-lambda
                       ((self k val) (if (v-contains? self k) (v-put! self k val) jolt-nil))
-                      ((self k old val) (if (and (v-contains? self k) (jolt=2 old (v-get self k)))
+                      ((self k old val) (if (and (v-contains? self k) (objects-equals? old (v-get self k)))
                                             (begin (v-put! self k val) #t)
                                             #f))))
     ;; TreeMap's forEach and replaceAll check the modCount after every entry
@@ -838,15 +838,15 @@
 (define (tm-entry-in? v e)
   (let ((kv (map-entry-kv e)))
     (and kv
-         (let ((x (v-ref v (car kv)))) (and (not (eq? x tm-absent)) (jolt=2 x (cdr kv)))))))
+         (let ((x (v-ref v (car kv)))) (and (not (eq? x tm-absent)) (objects-equals? x (cdr kv)))))))
 (define treemap-values-methods
   (list (cons "size" (lambda (self) (v-size self)))
         (cons "isEmpty" (lambda (self) (v-empty? self)))
         (cons "contains" (lambda (self x)
-                           (and (tm-find (lambda (e) (jolt=2 x (e-val e))) (v-entries self)) #t)))
+                           (and (tm-find (lambda (e) (objects-equals? x (e-val e))) (v-entries self)) #t)))
         ;; Collection.remove on the values: the first entry holding it, in key order
         (cons "remove" (lambda (self x)
-                         (let ((e (tm-find (lambda (e) (jolt=2 x (e-val e))) (v-entries self))))
+                         (let ((e (tm-find (lambda (e) (objects-equals? x (e-val e))) (v-entries self))))
                            (if e (begin (tmr-remove! (v-root self) (e-key e)) #t) #f))))
         (cons "clear" (lambda (self) (v-clear! self)))
         (cons "iterator" (lambda (self) (tm-iterator self #f)))

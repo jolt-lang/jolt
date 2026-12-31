@@ -1267,6 +1267,18 @@
           (do (.setProperty sys-props "jolt.socket.test.wt" "through")
               (System/getProperty "jolt.socket.test.wt"))
           "through")
+(check-eq "and so is a change by any other method of the object"
+          (do (doto (System/getProperties)
+                (.putAll {"jolt.wt.a" "1" "jolt.wt.b" "2" "jolt.wt.c" "3"})
+                (.putIfAbsent "jolt.wt.d" "4")
+                (.replace "jolt.wt.a" "10") (.replace "jolt.wt.b" "2" "20") (.replace "jolt.wt.b" "2" "21")
+                (.merge "jolt.wt.c" "0" (fn [a b] (str a b)))
+                (.computeIfAbsent "jolt.wt.e" (fn [_] "5")) (.computeIfPresent "jolt.wt.d" (fn [_ v] (str v v)))
+                (.compute "jolt.wt.f" (fn [_ v] (if v "?" "6"))))
+              (.computeIfPresent (System/getProperties) "jolt.wt.e" (fn [_ _] nil))
+              (.replaceAll (System/getProperties) (fn [k v] (if (= k "jolt.wt.f") "60" v)))
+              (mapv #(System/getProperty (str "jolt.wt." %)) "abcdef"))
+          ["10" "20" "30" "44" nil "60"])
 ;; the computed values are recomputed per call, not frozen at the first one.
 (check-eq "user.dir is current, not a frozen entry"
           (.getProperty (System/getProperties) "user.dir") (System/getProperty "user.dir"))
@@ -1274,7 +1286,8 @@
 ;; A Properties built by hand carries its own defaults. The JVM is precise about
 ;; which operations span that chain — getProperty and the two name enumerations
 ;; do, the inherited Hashtable surface does not — and these pin that split.
-(def defaulted (java.util.Properties. {"only-default" "from-defaults"}))
+(defn props [m] (doto (java.util.Properties.) (.putAll m)))
+(def defaulted (java.util.Properties. (props {"only-default" "from-defaults"})))
 (check-eq "getProperty spans the defaults"
           (.getProperty defaulted "only-default") "from-defaults")
 (check-eq "propertyNames spans the defaults"
@@ -1286,7 +1299,7 @@
 (check-eq "keySet does NOT span the defaults" (vec (.keySet defaulted)) [])
 (check-eq "isEmpty does NOT span the defaults" (.isEmpty defaulted) true)
 (check-eq "an own value wins over the defaults"
-          (let [p (java.util.Properties. {"k" "default"})]
+          (let [p (java.util.Properties. (props {"k" "default"}))]
             (.setProperty p "k" "own")
             (.getProperty p "k"))
           "own")
@@ -1294,17 +1307,17 @@
 ;; value — nil when the key was only ever in the defaults, not the value it is
 ;; now shadowing.
 (check-eq "setProperty reports the own previous value, not the shadowed default"
-          (.setProperty (java.util.Properties. {"k" "default"}) "k" "own") nil)
+          (.setProperty (java.util.Properties. (props {"k" "default"})) "k" "own") nil)
 ;; the chain is walked recursively: a Properties whose defaults is a Properties.
 (check-eq "nested defaults are searched through"
-          (.getProperty (java.util.Properties. (java.util.Properties. {"deep" "found"})) "deep")
+          (.getProperty (java.util.Properties. (java.util.Properties. (props {"deep" "found"}))) "deep")
           "found")
 (check-eq "propertyNames enumerates the whole chain"
           (vec (enumeration-seq
-                 (.propertyNames (java.util.Properties. (java.util.Properties. {"deep" "found"})))))
+                 (.propertyNames (java.util.Properties. (java.util.Properties. (props {"deep" "found"}))))))
           ["deep"])
 (check-eq "removing an own value uncovers the default"
-          (let [p (java.util.Properties. {"k" "default"})]
+          (let [p (java.util.Properties. (props {"k" "default"}))]
             (.setProperty p "k" "own")
             (.remove p "k")
             (.getProperty p "k"))

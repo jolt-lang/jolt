@@ -390,6 +390,7 @@
     (unless (string=? (jhost-tag (ali-l it)) "arrays-aslist") (throw-jvm 'UnsupportedOperationException "set")))
   (when (fx<? (ali-lr it) 0) (throw-jvm 'IllegalStateException jolt-nil))
   (ali-check! it)
+  (when (eq? (ali-kind it) 'fixed) (aslist-store-check! (ali-l it) x))
   (al-gap-set! (jhost-state (ali-l it)) (ali-lr it) x)
   jolt-nil)
 (define (ali-add it x)
@@ -1763,11 +1764,16 @@
         ;; replace only touches a key that is already mapped — including one
         ;; mapped to nil, which is why this asks containsKey rather than reading
         ;; the value like putIfAbsent does.
-        (cons "replace" (lambda (self k v)
-          (if (hashtable-contains? (hm-tbl self) k)
-              (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
-                (hashtable-set! (hm-tbl self) k v) old)
-              jolt-nil)))
+        (cons "replace" (case-lambda
+          ((self k v)
+           (if (hashtable-contains? (hm-tbl self) k)
+               (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
+                 (hashtable-set! (hm-tbl self) k v) old)
+               jolt-nil))
+          ((self k old v)
+           (let ((cur (hashtable-ref (hm-tbl self) k hm-absent)))
+             (and (not (eq? cur hm-absent)) (objects-equals? cur old)
+                  (begin (hashtable-set! (hm-tbl self) k v) #t))))))
         (cons "forEach" (lambda (self f)
           (hm-walk self (lambda (k v) (jolt-fi-call f "accept" k v)))))
         ;; Map.replaceAll(BiFunction): every value becomes f(key, value); a key
@@ -2011,6 +2017,39 @@
         (drain-reader x)))
   jolt-nil)
 
+;; The mappings are in a ConcurrentHashMap on the JDK, which takes no null: how many of
+;; a method's leading arguments may not be one. remove(key, null) removes nothing.
+(define props-non-null
+  '(("get" . 1) ("getOrDefault" . 1) ("containsKey" . 1) ("containsValue" . 1) ("contains" . 1)
+    ("getProperty" . 1) ("remove" . 1) ("put" . 2) ("putIfAbsent" . 2) ("setProperty" . 2)
+    ("replace" . 3) ("computeIfAbsent" . 2) ("computeIfPresent" . 2) ("compute" . 2) ("merge" . 3)))
+(define (props-refusing-null n proc)
+  (make-arity-wrapper-procedure
+    (case-lambda
+      ((self a) (jutil-need-arg a) (proc self a))
+      ((self a b)
+       (jutil-need-arg a)
+       (when (fx>? n 1) (jutil-need-arg b))
+       (proc self a b))
+      ((self a b c)
+       (jutil-need-arg a)
+       (when (fx>? n 1) (jutil-need-arg b))
+       (when (fx>? n 2) (jutil-need-arg c))
+       (proc self a b c))
+      ((self . r) (apply proc self r)))
+    (procedure-arity-mask proc)
+    #f))
+;; What else changes a map does so in a System/getProperties through its own put and
+;; remove (Map's default methods, coll-defaults.ss), which send the change on.
+(define props-by-put
+  '("putIfAbsent" "replace" "replaceAll" "computeIfAbsent" "computeIfPresent" "compute" "merge"))
+(define (props-sending-on name proc)
+  (make-arity-wrapper-procedure
+    (lambda (self . args)
+      (apply (if (props-writethrough self) (cd-map-default name (length args)) proc) self args))
+    (procedure-arity-mask proc)
+    #f))
+
 ;; the System properties' writethrough table (host-static-methods.ss) is shared
 ;; with System/setProperty, so its writes take that table's mutex
 (define props-methods
@@ -2018,8 +2057,8 @@
     hashmap-methods
     (list
       (cons "load" props-load)
-      (cons "getProperty" (lambda (self k . dflt)
-                            (props-string-ref self k (if (pair? dflt) (car dflt) jolt-nil))))
+      (cons "getProperty" (case-lambda ((self k) (props-string-ref self k jolt-nil))
+                                       ((self k dflt) (props-string-ref self k dflt))))
       ;; setProperty delegates to put on the JVM, so it returns THIS object's
       ;; previous value and never the one it was shadowing in the defaults.
       (cons "setProperty" (lambda (self k v)
@@ -2029,6 +2068,14 @@
       (cons "put" (lambda (self k v)
                     (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
                       (props-put! self k v) old)))
+      (cons "putAll" (lambda (self m)
+                       (for-each (lambda (e)
+                                   (let ((k (jolt-nth e 0)) (v (jolt-nth e 1)))
+                                     (jutil-need-arg k)
+                                     (jutil-need-arg v)
+                                     (props-put! self k v)))
+                                 (jutil-map-arg-elems m))
+                       jolt-nil))
       (cons "remove" (letrec ((rm (case-lambda
                                     ((self k)
                                      (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
@@ -2055,7 +2102,11 @@
             (lambda (self) (apply jolt-hash-set
                              (filter (lambda (k) (string? (props-string-ref self k #f)))
                                      (props-names self)))))
-      (cons "propertyNames" (lambda (self) (list->cseq (props-names self))))
+      (cons "propertyNames" (lambda (self) (seq-enumeration (list->cseq (props-names self)))))
+      ;; Hashtable's, over the object's own mappings
+      (cons "keys" (lambda (self) (seq-enumeration (list->cseq (hm-keys-ordered self)))))
+      (cons "elements" (lambda (self) (seq-enumeration (list->cseq (map-flat cdr (hm-pairs-ordered self))))))
+      (cons "contains" (cdr (assoc "containsValue" hashmap-methods)))
       (cons "clone" (lambda (self)
                       (let ((c (if (props-defaults self) (make-properties-jhost (props-defaults self)) (make-properties-jhost))))
                         (hm-copy-into-ordered! c self)
@@ -2076,12 +2127,23 @@
     (procedure-arity-mask proc)
     #f))
 (register-host-methods! "properties"
-  (map (lambda (m) (if (member (car m) props-synchronized) (cons (car m) (props-locked (cdr m))) m))
+  (map (lambda (m)
+         (let* ((name (car m))
+                (f (if (member name props-by-put) (props-sending-on name (cdr m)) (cdr m)))
+                (f (if (member name props-synchronized) (props-locked f) f))
+                (n (assoc name props-non-null)))
+           (cons name (if n (props-refusing-null (cdr n) f) f))))
        props-methods))
-(register-class-ctor! "Properties"
-  (lambda args (apply make-properties-jhost args)))
-(register-class-ctor! "java.util.Properties"
-  (lambda args (apply make-properties-jhost args)))
+;; (), (initialCapacity), (Properties defaults)
+(define properties-ctor
+  (case-lambda
+    (() (make-properties-jhost))
+    ((x) (cond ((jolt-nil? x) (make-properties-jhost))
+               ((ctor-int-arg? x) (ctor-capacity x "initial capacity") (make-properties-jhost))
+               ((rd-instance-of? "java.util.Properties" x) (make-properties-jhost x))
+               (else (throw-no-ctor "java.util.Properties"))))))
+(register-class-ctor! "Properties" properties-ctor)
+(register-class-ctor! "java.util.Properties" properties-ctor)
 ;; System/getProperties: real entries, so get/count/seq see them as on the JVM,
 ;; recomputed per call so user.dir and java.class.path stay current, with writes
 ;; going through to the override store.
@@ -2198,6 +2260,9 @@
             (if (hm-hashmap? m)
                 (map-flat (lambda (kv) (make-map-entry (car kv) (cdr kv))) (hm-pairs-ordered m))
                 (jutil-map-arg-elems m))))
+(define (chm-has-value? self v)
+  (when (jolt-nil? v) (chm-npe!))
+  (and (exists (lambda (kv) (objects-equals? v (cdr kv))) (hm-pairs-ordered self)) #t))
 ;; hashmap's methods, refusing a null key or value as ConcurrentHashMap does;
 ;; fixed arities, so a call allocates nothing for the check
 (register-host-methods! "chm"
@@ -2213,9 +2278,8 @@
                   (cons "get" (lambda (self k) (when (jolt-nil? k) (chm-npe!)) (hashtable-ref (hm-tbl self) k jolt-nil)))
                   (cons "getOrDefault" (lambda (self k d) (when (jolt-nil? k) (chm-npe!)) (hashtable-ref (hm-tbl self) k d)))
                   (cons "containsKey" (lambda (self k) (when (jolt-nil? k) (chm-npe!)) (if (hashtable-contains? (hm-tbl self) k) #t #f)))
-                  (cons "containsValue" (lambda (self v)
-                                          (when (jolt-nil? v) (chm-npe!))
-                                          (if (exists (lambda (kv) (objects-equals? v (cdr kv))) (hm-pairs-ordered self)) #t #f)))
+                  (cons "containsValue" chm-has-value?)
+                  (cons "contains" chm-has-value?)
                   (cons "mappingCount" (lambda (self) (hashtable-size (hm-tbl self))))
                   (cons "remove" (case-lambda
                                    ((self k) (when (jolt-nil? k) (chm-npe!))
@@ -2482,6 +2546,7 @@
 ;; Enumeration (a StringTokenizer, a reify) into a fresh ArrayList. Running
 ;; past the end is NoSuchElementException with no message, as the JDK's.
 (define (seq-enum-rest self) (vector-ref (jhost-state self) 0))
+(define (seq-enumeration c) (make-jhost "seq-enumeration" (vector (jolt-seq c))))
 (register-host-methods! "seq-enumeration"
   (list (cons "hasMoreElements" (lambda (self) (not (jolt-nil? (seq-enum-rest self)))))
         (cons "nextElement"
@@ -2491,10 +2556,10 @@
                   (vector-set! (jhost-state self) 0 (jolt-next s))
                   (jolt-first s))))))
 (register-class-statics! "java.util.Collections"
-  (list (cons "enumeration"
-              (lambda (c) (make-jhost "seq-enumeration" (vector (jolt-seq c)))))
+  (list (cons "enumeration" (lambda (c) (jutil-need-coll c) (seq-enumeration c)))
         (cons "list"
               (lambda (e)
+                (jutil-need-instance e "java.util.Enumeration")
                 (let loop ((acc '()))
                   (if (jolt-truthy? (record-method-dispatch e "hasMoreElements" jolt-nil))
                       (loop (cons (record-method-dispatch e "nextElement" jolt-nil) acc))
@@ -3171,33 +3236,76 @@
 (alias-host-methods! "line-numbering-pushback-reader" "pushback-reader")
 
 ;; ---- StringTokenizer --------------------------------------------------------
-;; state: a vector #(tokens-list pos)
-(define (tokenize s delims)
-  (let ((dset (string->list delims)))
-    (let loop ((chars (string->list s)) (cur '()) (toks '()))
-      (cond ((null? chars) (reverse (if (null? cur) toks (cons (list->string (reverse cur)) toks))))
-            ((memv (car chars) dset)
-             (loop (cdr chars) '() (if (null? cur) toks (cons (list->string (reverse cur)) toks))))
-            (else (loop (cdr chars) (cons (car chars) cur) toks))))))
-;; state: #(token-VECTOR pos) — length/list-ref per token made a full drain
-;; O(tokens^2); a vector makes every method O(1).
-(define (st-toks self) (vector-ref (jhost-state self) 0))
-(define (st-pos self) (vector-ref (jhost-state self) 1))
+;; State #(string position delimiters return-delims?). A token is looked for when it is
+;; asked for, by the delimiters as they are then: nextToken(delims) changes them for good.
+(define (st-delim? st c)
+  (let* ((ds (vector-ref st 2)) (n (string-length ds)))
+    (let loop ((i 0)) (and (fx<? i n) (or (char=? c (string-ref ds i)) (loop (fx+ i 1)))))))
+;; where the first token at or after I starts
+(define (st-token-start st i)
+  (jutil-need-arg (vector-ref st 2))
+  (if (vector-ref st 3)
+      i
+      (let* ((s (vector-ref st 0)) (n (string-length s)))
+        (let loop ((i i)) (if (and (fx<? i n) (st-delim? st (string-ref s i))) (loop (fx+ i 1)) i)))))
+;; and the end of the one that starts at I. Only a delimiter that is handed out too can
+;; start one, and it is one by itself.
+(define (st-token-end st i)
+  (let* ((s (vector-ref st 0)) (n (string-length s)))
+    (let loop ((j i))
+      (cond ((fx=? j n) j)
+            ((not (st-delim? st (string-ref s j))) (loop (fx+ j 1)))
+            ((fx=? i j) (fx+ j 1))
+            (else j)))))
+;; A tokenizer in an image written before the scan has #(token-vector position): the
+;; tokens left become a string again, about a character none of them has.
+(define (st-state self)
+  (let ((st (jhost-state self)))
+    (if (vector? (vector-ref st 0))
+        (let* ((toks (list-tail (vector->list (vector-ref st 0)) (vector-ref st 1)))
+               (sep (let loop ((c 0))
+                      (let ((c1 (integer->char c)))
+                        (if (exists (lambda (t) (memv c1 (string->list t))) toks) (loop (fx+ c 1)) (string c1)))))
+               (new (vector (fold-left (lambda (s t) (string-append s sep t)) "" toks) 0 sep #f)))
+          (jhost-state-set! self new)
+          new)
+        st)))
 (define (st-next! self)
-  (let ((toks (st-toks self)) (p (st-pos self)))
-    (if (fx<? p (vector-length toks))
-        (begin (vector-set! (jhost-state self) 1 (fx+ p 1)) (vector-ref toks p))
-        (jolt-throw (jolt-host-throwable "java.util.NoSuchElementException" "no more tokens")))))
-(define (st-more? self) (fx<? (st-pos self) (vector-length (st-toks self))))
-(register-class-ctor! "StringTokenizer"
-  (lambda (s . delims) (make-jhost "string-tokenizer"
-    (vector (list->vector
-             (tokenize (jolt-str-piece s)
-                       (if (null? delims) " \t\n\r\f" (car delims)))) 0))))
+  (let* ((st (st-state self)) (s (vector-ref st 0)) (i (st-token-start st (vector-ref st 1))))
+    (vector-set! st 1 i)
+    (unless (fx<? i (string-length s)) (throw-jvm 'NoSuchElementException jolt-nil))
+    (let ((e (st-token-end st i)))
+      (vector-set! st 1 e)
+      (substring s i e))))
+(define (st-more? self)
+  (let ((st (st-state self)))
+    (fx<? (st-token-start st (vector-ref st 1)) (string-length (vector-ref st 0)))))
+(define (st-count self)
+  (let* ((st (st-state self)) (n (string-length (vector-ref st 0))))
+    (let loop ((i (vector-ref st 1)) (count 0))
+      (if (fx>=? i n)
+          count
+          (let ((i (st-token-start st i)))
+            (if (fx>=? i n) count (loop (st-token-end st i) (fx+ count 1))))))))
+(define string-tokenizer-ctor
+  (case-lambda
+    ((s) (string-tokenizer-ctor s " \t\n\r\f" #f))
+    ((s delims) (string-tokenizer-ctor s delims #f))
+    ((s delims return?)
+     (when (jolt-nil? s) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")))
+     (jolt-checkcast "java.lang.String" s)
+     (jolt-checkcast "java.lang.String" delims)
+     (make-jhost "string-tokenizer" (vector s 0 delims (jolt-truthy? return?))))))
+(register-class-ctor! "StringTokenizer" string-tokenizer-ctor)
 (register-host-methods! "string-tokenizer"
   (list (cons "hasMoreTokens" st-more?)
-        (cons "countTokens" (lambda (self) (->num (fx- (vector-length (st-toks self)) (st-pos self)))))
-        (cons "nextToken" st-next!)
+        (cons "countTokens" (lambda (self) (->num (st-count self))))
+        (cons "nextToken" (case-lambda
+                            ((self) (st-next! self))
+                            ((self delims)
+                             (jolt-checkcast "java.lang.String" delims)
+                             (vector-set! (st-state self) 2 delims)
+                             (st-next! self))))
         ;; StringTokenizer implements java.util.Enumeration — enumeration-seq drives
         ;; it through these, so alias them onto the token methods.
         (cons "hasMoreElements" st-more?)
@@ -4795,7 +4903,9 @@
 ;; in ArrayList's state layout — #(backing count head) — so the ArrayList
 ;; accessors read it unchanged. A reference array's backing is a plain vector
 ;; and is never replaced (only fxvector and string backings promote), so the
-;; view cannot detach from its array.
+;; view cannot detach from its array. The view of a String[], or of any array of one
+;; class, has two slots more, ArrayList's modCount and the array's kind: what is set
+;; through it is checked as the array's own store is.
 ;;
 ;; asList is varargs: an Object[] is the list's array, and loose elements get a
 ;; fresh one, the looseness String/format already has.
@@ -4808,14 +4918,27 @@
                       (na-ref-kind? (jolt-array-kind (car args))))
                  (car args)
                  (make-jolt-array (list->vector args) 'object))))
-    (make-jhost "arrays-aslist" (vector (jolt-array-vec arr) (ja-len arr) 0))))
+    (make-jhost "arrays-aslist"
+                (if (string? (jolt-array-kind arr))
+                    (vector (jolt-array-vec arr) (ja-len arr) 0 0 (jolt-array-kind arr))
+                    (vector (jolt-array-vec arr) (ja-len arr) 0)))))
+(define (aslist-store-check! self x)
+  (let ((st (jhost-state self)))
+    (when (fx>? (vector-length st) 4)
+      (unless (na-ref-storable? (vector-ref st 4) x)
+        (throw-jvm 'ArrayStoreException (jolt-class-label x))))))
 (define (aslist-unsupported . _) (throw-jvm 'UnsupportedOperationException jolt-nil))
+(define (aslist-set! self i x)
+  (let* ((i (jnum->exact i)) (old (begin (al-check-index! self i) (al-ref self i))))
+    (aslist-store-check! self x)
+    (al-set! self i x)
+    old))
 (define arrays-aslist-methods
   (let ((read-only (lambda (name) (cdr (assoc name arraylist-methods)))))
     (append
       (map (lambda (n) (cons n (read-only n)))
-           '("get" "set" "size" "isEmpty" "contains" "toArray" "iterator"))
-      (list (cons "getFirst" al-first) (cons "getLast" al-last))
+           '("get" "size" "isEmpty" "contains" "toArray" "iterator"))
+      (list (cons "set" aslist-set!) (cons "getFirst" al-first) (cons "getLast" al-last))
       (map (lambda (e) (cons (car e) (host-arity-of (cdr e) #t aslist-unsupported)))
            ;; addAll and the two removes are AbstractList's (coll-defaults.ss):
            ;; addAll and remove(Object) refuse only when there is an element to add
@@ -5034,16 +5157,27 @@
 ;; a primitive one as toString, and an array already being rendered (one that
 ;; contains itself) as "[...]".
 (define (arrays-deep-to-string a)
-  (let walk ((a a) (seen '()))
+  (let walk ((a a) (outer '()))
     (if (jolt-nil? a) "null"
-        (arrays-join-strings
-         (map-flat (lambda (x)
-                (cond ((jolt-nil? x) "null")
-                      ((not (jolt-array? x)) (jolt-str-piece x))
-                      ((not (na-ref-kind? (jolt-array-kind x))) (arrays-to-string x))
-                      ((memq x seen) "[...]")
-                      (else (walk x (cons a seen)))))
-              (ja->list a))))))
+        (let ((rendering (cons a outer)))
+          (arrays-join-strings
+           (map-flat (lambda (x)
+                       (cond ((jolt-nil? x) "null")
+                             ((not (jolt-array? x)) (jolt-str-piece x))
+                             ((not (na-ref-kind? (jolt-array-kind x))) (arrays-to-string x))
+                             ((memq x rendering) "[...]")
+                             (else (walk x rendering))))
+                     (ja->list a)))))))
+;; hashCode's sum, an array inside by its own
+(define (arrays-deep-hash-code a)
+  (if (jolt-nil? a)
+      0
+      (fold-left (lambda (h x)
+                   (i32 (+ (* 31 h)
+                           (cond ((not (jolt-array? x)) (jolt-java-hashcode x))
+                                 ((na-ref-kind? (jolt-array-kind x)) (arrays-deep-hash-code x))
+                                 (else (arrays-hash-code x))))))
+                 1 (ja->list a))))
 
 ;; --- Arrays.binarySearch ----------------------------------------------------
 ;; The JDK's binarySearch0 over [from, to): the index of KEY, else -(insertion
@@ -5090,16 +5224,92 @@
        (arrays-range-check! a f t "a")
        (arrays-binary-search a f t key cmp)))))
 
+;; Arrays.equals: of two arrays, or a range of each, by a comparator where one is given
+(define arrays-equals
+  (let ((same? (lambda (a af at b bf bt cmp)
+                 (let ((c (jolt-comparator->cmp cmp)))
+                   (and (= (- at af) (- bt bf))
+                        (let loop ((i 0))
+                          (or (= (+ af i) at)
+                              (and (eqv? 0 (jnum->exact (c (ja-ref a (+ af i)) (ja-ref b (+ bf i)))))
+                                   (loop (+ i 1))))))))))
+    (case-lambda
+      ((a b)
+       (cond ((and (jolt-nil? a) (jolt-nil? b)) #t)
+             ((or (jolt-nil? a) (jolt-nil? b)) #f)
+             (else (ja-equal? a b))))
+      ((a b cmp)
+       (jutil-need-arg cmp)
+       (cond ((eq? a b) #t)
+             ((or (jolt-nil? a) (jolt-nil? b)) #f)
+             (else (same? a 0 (ja-len a) b 0 (ja-len b) cmp))))
+      ((a af at b bf bt)
+       (let ((af (jnum->exact af)) (at (jnum->exact at)) (bf (jnum->exact bf)) (bt (jnum->exact bt)))
+         (arrays-range-check! a af at "a")
+         (arrays-range-check! b bf bt "b")
+         (eqv? -1 (arrays-mismatch-range a af at b bf bt))))
+      ((a af at b bf bt cmp)
+       (jutil-need-arg cmp)
+       (let ((af (jnum->exact af)) (at (jnum->exact at)) (bf (jnum->exact bf)) (bt (jnum->exact bt)))
+         (arrays-range-check! a af at "a")
+         (arrays-range-check! b bf bt "b")
+         (same? a af at b bf bt cmp))))))
+
+;; What stands where a static takes an array. The overloads by element type take nothing
+;; but one, and two arrays of one element type. A form with a comparator, and a deep one,
+;; is the only one of its count and takes an Object[], to which the argument is cast.
+(define arrays-object-forms
+  '(("sort" 2) ("sort" 4) ("parallelSort" 2) ("parallelSort" 4) ("binarySearch" 3) ("binarySearch" 5)
+    ("equals" 3) ("equals" 7) ("deepEquals" 2) ("deepToString" 1) ("deepHashCode" 1)))
+(define (arrays-no-overload name argc)
+  (throw-jvm 'IllegalArgumentException
+             (string-append "No matching method " name " found taking " (number->string argc) " args")))
+(define (arrays-one-check name argc)
+  (if (member (list name argc) arrays-object-forms)
+      (lambda (a)
+        (unless (or (jolt-nil? a) (and (jolt-array? a) (na-ref-kind? (jolt-array-kind a))))
+          (jolt-checkcast-fail a "[Ljava.lang.Object;")))
+      (lambda (a) (unless (or (jolt-array? a) (jolt-nil? a)) (arrays-no-overload name argc)))))
+(define (arrays-two-check name argc)
+  (let ((one! (arrays-one-check name argc)))
+    (if (member (list name argc) arrays-object-forms)
+        (lambda (a b) (one! a) (one! b))
+        (lambda (a b)
+          (one! a) (one! b)
+          (unless (or (jolt-nil? a) (jolt-nil? b))
+            (let ((ka (jolt-array-kind a)) (kb (jolt-array-kind b)))
+              (unless (or (eq? ka kb) (and (na-ref-kind? ka) (na-ref-kind? kb)))
+                (arrays-no-overload name argc))))))))
+;; F, the static NAME, of an array and what else it takes; TWO? it takes two arrays, the
+;; second after the first or after the first's range
+(define (arrays-static name two? f)
+  (let ((c1 (arrays-one-check name 1))
+        (c2 (if two? (arrays-two-check name 2) (let ((c (arrays-one-check name 2))) (lambda (a b) (c a)))))
+        (c3 (if two? (arrays-two-check name 3) (let ((c (arrays-one-check name 3))) (lambda (a b) (c a)))))
+        (c4 (arrays-one-check name 4))
+        (c5 (arrays-one-check name 5))
+        (c6 (arrays-two-check name 6))
+        (c7 (arrays-two-check name 7)))
+    (make-arity-wrapper-procedure
+      (case-lambda
+        ((a) (c1 a) (f a))
+        ((a b) (c2 a b) (f a b))
+        ((a b c) (c3 a b) (f a b c))
+        ((a b c d) (c4 a) (f a b c d))
+        ((a b c d e) (c5 a) (f a b c d e))
+        ((a b c d e g) (c6 a d) (f a b c d e g))
+        ((a b c d e g h) (c7 a d) (f a b c d e g h)))
+      (procedure-arity-mask f)
+      #f)))
 (let ((arrays-statics
        (list
-         (cons "equals" (lambda (a b)
-                          (cond ((and (jolt-nil? a) (jolt-nil? b)) #t)
-                                ((or (jolt-nil? a) (jolt-nil? b)) #f)
-                                (else (ja-equal? a b)))))
+         (cons "equals" arrays-equals)
          (cons "fill" (case-lambda
-                        ((a v) (arrays-elem-arg-check! a v "fill" 2)
+                        ((a v) (when (jolt-nil? a) (arrays-null-array "a"))
+                               (arrays-elem-arg-check! a v "fill" 2)
                                (arrays-fill! a 0 (ja-len a) v))
                         ((a from to v)
+                         (when (jolt-nil? a) (arrays-null-array "a"))
                          (arrays-elem-arg-check! a v "fill" 4)
                          (let ((f (jnum->exact from)) (t (jnum->exact to)))
                            (cond ((> f t)
@@ -5116,6 +5326,7 @@
          ;; block copy behind System/arraycopy: element by element through
          ;; ja-ref/ja-set! a 64 KB byte[] took ~1.2 ms, the block move ~10 us.
          (cons "copyOf" (lambda (a n)
+                          (when (jolt-nil? a) (arrays-null-array "original"))
                           (let* ((len (jnum->exact n)) (kind (jolt-array-kind a))
                                  (out (make-jolt-array (na-make-backing len kind (na-zero-of kind)) kind)))
                             (ja-copy-range! a 0 out 0 (min len (ja-len a)))
@@ -5125,6 +5336,7 @@
          ;; source has, so a from outside [0, length] raises what arraycopy raises,
          ;; and a `to` past the end leaves the kind's zero.
          (cons "copyOfRange" (lambda (a from to)
+                               (when (jolt-nil? a) (arrays-null-array "original"))
                                (let* ((f (jnum->exact from)) (tt (jnum->exact to))
                                       (alen (ja-len a)) (kind (jolt-array-kind a)))
                                  (when (> f tt)
@@ -5151,10 +5363,18 @@
          ;; renders "[a b]" (no commas) and pr-quotes a string element.
          (cons "toString" arrays-to-string)
          (cons "deepToString" arrays-deep-to-string)
-         (cons "binarySearch" arrays-binary-search-static)
-         (cons "asList" arrays-as-list))))
-  (register-class-statics! "Arrays" arrays-statics)
-  (register-class-statics! "java.util.Arrays" arrays-statics))
+         (cons "deepHashCode" (lambda (a) (->num (arrays-deep-hash-code a))))
+         (cons "binarySearch" arrays-binary-search-static))))
+  (let ((statics
+         (cons (cons "asList" arrays-as-list)
+               (map (lambda (r)
+                      (cons (car r)
+                            (arrays-static (car r)
+                                           (member (car r) '("equals" "deepEquals" "compare" "compareUnsigned" "mismatch"))
+                                           (cdr r))))
+                    arrays-statics))))
+    (register-class-statics! "Arrays" statics)
+    (register-class-statics! "java.util.Arrays" statics)))
 
 ;; --- java.util.Objects ------------------------------------------------------
 ;; The null-safe forms of equals/hashCode/toString, over the same seams a value's

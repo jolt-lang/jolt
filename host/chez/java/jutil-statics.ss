@@ -19,6 +19,7 @@
 
 (define (jxa-add-all! c xs)
   (jxa-non-nil! xs "Collection.add(Object)\" because \"elements")
+  (jolt-checkcast "java.util.Collection" c)
   (fold-left (lambda (changed x) (or (jolt-truthy? (jx-call c "add" (list x))) changed)) #f (jx-seq-list xs)))
 (define (jxa-fill! l x)
   (let ((n (jxa-size l)))
@@ -68,6 +69,8 @@
         ((fx>? (jxa-size a) (jxa-size b)) (none? b a))
         (else (none? a b))))
 (define (jxa-index-of-sublist source target from-end?)
+  (jutil-need-instance source "java.util.List")
+  (jutil-need-instance target "java.util.List")
   (let* ((s (list->vector (jx-seq-list source))) (t (list->vector (jx-seq-list target)))
          (n (vector-length t)) (last (fx- (vector-length s) n)))
     (define (at? i)
@@ -207,15 +210,18 @@
 ;; ---- the statics ---------------------------------------------------------------------------
 (register-class-statics! "java.util.Collections"
   (list (cons "addAll" jxa-add-all!)
-        (cons "fill" jxa-fill!)
+        (cons "fill" (jx-static-of jx-list-param jxa-fill!))
         (cons "copy" jxa-copy!)
-        (cons "swap" (lambda (l i j) (jxa-swap! l (jnum->exact i) (jnum->exact j)) jolt-nil))
-        (cons "rotate" jxa-rotate!)
-        (cons "shuffle" (case-lambda ((l) (jxa-shuffle! l (host-new "java.util.Random")))
-                                     ((l rnd) (jxa-shuffle! l rnd))))
-        (cons "replaceAll" jxa-replace-all!)
-        (cons "binarySearch" (case-lambda ((l key) (jxa-binary-search l key jolt-nil))
-                                          ((l key cmp) (jxa-binary-search l key cmp))))
+        (cons "swap" (jx-static-of jx-list-param
+                       (lambda (l i j) (jxa-swap! l (jnum->exact i) (jnum->exact j)) jolt-nil)))
+        (cons "rotate" (jx-static-of jx-list-param jxa-rotate!))
+        (cons "shuffle" (jx-static-of jx-list-param
+                          (case-lambda ((l) (jxa-shuffle! l (host-new "java.util.Random")))
+                                       ((l rnd) (jxa-shuffle! l rnd)))))
+        (cons "replaceAll" (jx-static-of jx-list-param jxa-replace-all!))
+        (cons "binarySearch" (jx-static-of jx-list-param
+                               (case-lambda ((l key) (jxa-binary-search l key jolt-nil))
+                                            ((l key cmp) (jxa-binary-search l key cmp)))))
         (cons "disjoint" jxa-disjoint)
         (cons "indexOfSubList" (lambda (s t) (jxa-index-of-sublist s t #f)))
         (cons "lastIndexOfSubList" (lambda (s t) (jxa-index-of-sublist s t #t)))

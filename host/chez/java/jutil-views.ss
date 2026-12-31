@@ -506,7 +506,10 @@
             (jx-class! (car p) (cdr p) '("java.util.AbstractList" "java.util.RandomAccess" "java.io.Serializable"))
             (register-host-methods! (car p) jx-copies-methods)
             (jx-register! (car p) 'ralist jx-copies-elems jx-copies-n
-                          #f #f))
+                          #f #f)
+            ;; nCopies(Integer.MAX_VALUE, x) is a list like any other: read as asked for
+            (register-jutil-walk! (car p)
+              (lambda (l) (let ((x (jx-copies-x l))) (walk-index (lambda (i) x) 0 (jx-copies-n l))))))
           '(("jx-empty-list" . "java.util.Collections$EmptyList")
             ("jx-singleton-list" . "java.util.Collections$SingletonList")
             ("jx-copies-list" . "java.util.Collections$CopiesList")))
@@ -551,7 +554,9 @@
         (cons "entrySet" (lambda (self) jx-the-empty-set))
         (cons "put" (lambda (self k v) (jx-uoe)))
         (cons "putAll" (lambda (self m) (if (null? (jutil-map-arg-elems m)) jolt-nil (jx-uoe))))
-        (cons "remove" (lambda (self k) jolt-nil))
+        ;; what a Map's default would do for one key is refused, there or not
+        (cons "remove" (case-lambda ((self k) jolt-nil) ((self k v) (jx-uoe))))
+        (cons "replace" (case-lambda ((self k v) (jx-uoe)) ((self k old v) (jx-uoe))))
         (cons "clear" (lambda (self) jolt-nil))
         (cons "forEach" (lambda (self f) (jx-empty-npe-check f) jolt-nil))
         (cons "replaceAll" (lambda (self f) (jx-empty-npe-check f) jolt-nil))
@@ -563,6 +568,20 @@
 (jx-register! "jx-empty-map" 'map (lambda (m) '()) (lambda (m) 0) (lambda (m k) #f) (lambda (m k d) d))
 (define jx-the-empty-map (make-jhost "jx-empty-map" (vector)))
 
+;; A static whose first parameters are collections: CLASSES names their classes, and an
+;; argument of another is a ClassCastException before anything reads it. A null goes on
+;; to F, whose NullPointerException it is.
+(define (jx-static-of classes f)
+  (make-arity-wrapper-procedure
+    (lambda args
+      (let loop ((cs classes) (as args))
+        (unless (or (null? cs) (null? as))
+          (jolt-checkcast (car cs) (car as))
+          (loop (cdr cs) (cdr as))))
+      (apply f args))
+    (procedure-arity-mask f)
+    #f))
+(define jx-list-param '("java.util.List"))
 ;; Collections.sort and reverse change the list in place (sort through the
 ;; list's own sort, as the JDK's does); max and min walk the collection, by its
 ;; natural order or a Comparator (a Clojure fn is one, as on the JVM).
@@ -618,6 +637,7 @@
   (when (jolt-nil? m)
     (throw-jvm 'NullPointerException
                "Cannot invoke \"java.util.Map.isEmpty()\" because \"map\" is null"))
+  (jolt-checkcast "java.util.Map" m)
   (unless (jolt-truthy? (jx-call m "isEmpty" '()))
     (throw-jvm 'IllegalArgumentException "Map is non-empty"))
   (make-jhost "jx-set-from-map" (vector m)))
@@ -635,9 +655,10 @@
                           (let ((n (jnum->exact n)))
                             (when (fx<? n 0) (throw-jvm 'IllegalArgumentException (string-append "List length = " (number->string n))))
                             (make-jhost "jx-copies-list" (vector n x)))))
-        (cons "sort" (case-lambda ((l) (jx-call l "sort" (list jolt-nil)) jolt-nil)
-                                  ((l c) (jx-call l "sort" (list c)) jolt-nil)))
-        (cons "reverse" jx-collections-reverse!)
+        (cons "sort" (jx-static-of jx-list-param
+                       (case-lambda ((l) (jx-call l "sort" (list jolt-nil)) jolt-nil)
+                                    ((l c) (jx-call l "sort" (list c)) jolt-nil))))
+        (cons "reverse" (jx-static-of jx-list-param jx-collections-reverse!))
         ;; how many elements equal o (nil counts the nils), as o.equals(e) asks
         (cons "frequency" (lambda (c o)
                             (when (jolt-nil? c)
@@ -875,15 +896,16 @@
 ;; the three views over an immutable map: AbstractMap's key set and values, and
 ;; MapN's entry set. Read-only, like the map; state #(map).
 (define (jxv-map v) (vector-ref (jhost-state v) 0))
+;; An AbstractCollection over an iterator that removes nothing: AbstractCollection's own
+;; methods (coll-defaults.ss) refuse once they reach an element to add or remove.
 (define (jx-view-methods elems iter-tag has?)
-  (append
-    (map (lambda (m) (cons m (host-arity-of '(0 1) #t (jutil-refusal m))))
-         '("add" "addAll" "clear" "remove" "removeAll" "removeIf" "retainAll"))
-    (list (cons "size" (lambda (self) (->num (length (elems self)))))
-          (cons "isEmpty" (lambda (self) (null? (elems self))))
-          (cons "contains" (lambda (self x) (has? self x)))
-          (cons "iterator" (lambda (self) (jx-iter-from-list iter-tag (elems self))))
-          (cons "toArray" (case-lambda ((self) (cd-to-array (elems self) '())) ((self a) (cd-to-array (elems self) (list a))))))))
+  (list (cons "size" (lambda (self) (->num (length (elems self)))))
+        (cons "isEmpty" (lambda (self) (null? (elems self))))
+        (cons "contains" (lambda (self x) (has? self x)))
+        (cons "iterator" (lambda (self) (jx-iter-from-list iter-tag (elems self))))
+        (cons "toArray" (case-lambda ((self) (cd-to-array (elems self) '())) ((self a) (cd-to-array (elems self) (list a)))))))
+;; keySet's and values' clear is the map's
+(define jx-view-clear (cons "clear" (host-arity-of '(0) #t (jutil-refusal "clear"))))
 (define (jxv-keys v) (jxm-keys (jxv-map v)))
 (define (jxv-vals v) (jxm-vals (jxv-map v)))
 (define (jxv-entries v) (jxm-entries (jxv-map v)))
@@ -894,10 +916,10 @@
     (and kv (not (jolt-nil? (car kv)))
          (let ((x (jxm-ref (jxv-map v) (car kv)))) (and (not (eq? x cd-absent)) (objects-equals? x (cdr kv)))))))
 (jx-class! "jx-absmap-keyset" "java.util.AbstractMap$1" '("java.util.AbstractSet"))
-(register-host-methods! "jx-absmap-keyset" (jx-view-methods jxv-keys "jx-absmap-keys-iter" jxv-has-key?))
+(register-host-methods! "jx-absmap-keyset" (cons jx-view-clear (jx-view-methods jxv-keys "jx-absmap-keys-iter" jxv-has-key?)))
 (jx-register! "jx-absmap-keyset" 'set jxv-keys (lambda (v) (length (jxv-keys v))) jxv-has-key? #f)
 (jx-class! "jx-absmap-values" "java.util.AbstractMap$2" '("java.util.AbstractCollection"))
-(register-host-methods! "jx-absmap-values" (jx-view-methods jxv-vals "jx-absmap-values-iter" jxv-has-val?))
+(register-host-methods! "jx-absmap-values" (cons jx-view-clear (jx-view-methods jxv-vals "jx-absmap-values-iter" jxv-has-val?)))
 (jx-register! "jx-absmap-values" 'coll jxv-vals (lambda (v) (length (jxv-vals v))) #f #f)
 (jx-class! "jx-imm-mapn-entryset" "java.util.ImmutableCollections$MapN$1" '("java.util.AbstractSet"))
 (register-host-methods! "jx-imm-mapn-entryset" (jx-view-methods jxv-entries "jx-imm-mapn-iter" jxv-has-entry?))
@@ -918,20 +940,17 @@
 (register-class-statics! "java.util.List"
   (list (cons "of" (lambda args (make-jx-imm-list (jx-no-nulls! (jx-varargs args)))))
         (cons "copyOf" (lambda (c)
-                         (cond ((jolt-nil? c) (jx-npe))
-                               ((jx-imm-list? c) c)
-                               (else (make-jx-imm-list (jx-no-nulls! (jx-seq-list c)))))))))
+                         (cond ((jx-imm-list? c) c)
+                               (else (make-jx-imm-list (jx-no-nulls! (jutil-arg-elems c)))))))))
 (register-class-statics! "java.util.Set"
   (list (cons "of" (lambda args (make-jx-imm-set (jx-varargs args) #t)))
         (cons "copyOf" (lambda (c)
-                         (cond ((jolt-nil? c) (jx-npe))
-                               ((jx-imm-set? c) c)
-                               (else (make-jx-imm-set (jx-seq-list c) #f)))))))
+                         (cond ((jx-imm-set? c) c)
+                               (else (make-jx-imm-set (jutil-arg-elems c) #f)))))))
 (register-class-statics! "java.util.Map"
   (list (cons "of" (lambda args (jx-map-of args)))
         (cons "entry" (lambda (k v) (make-jx-kv k v)))
         (cons "ofEntries" (lambda args (make-jx-imm-map (map jx-entry-kv (jx-varargs args)))))
         (cons "copyOf" (lambda (m)
-                         (cond ((jolt-nil? m) (jx-npe))
-                               ((jx-imm-map? m) m)
-                               (else (make-jx-imm-map (map jx-entry-kv (jx-seq-list m)))))))))
+                         (cond ((jx-imm-map? m) m)
+                               (else (make-jx-imm-map (map jx-entry-kv (jutil-map-arg-elems m)))))))))
