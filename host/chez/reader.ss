@@ -2367,9 +2367,9 @@
             ;; — edamame names its own resolver that and :refers it in.
             ((char=? c #\`)
              (let-values (((form j pending) (rdr-take-form s i (+ i 1) end '())))
-               (rdr-made (if (rdr-self-eval-literal? form)
-                             form
-                             (jolt-list (jolt-symbol "clojure.core" "syntax-quote") form))
+               (rdr-made (cond ((rdr-sq-literal? form) form)
+                               ((or (jolt-nil? form) (boolean? form)) (jolt-list (jolt-symbol #f "quote") form))
+                               (else (jolt-list (jolt-symbol "clojure.core" "syntax-quote") form)))
                          j pending)))
             ((char=? c #\@) (rdr-wrap s (+ i 1) end (jolt-symbol "clojure.core" "deref")))
             ;; ~ / ~@ read as clojure.core/unquote(-splicing), like the JVM reader —
@@ -2389,11 +2389,6 @@
                (values (rdr-token->value tok s i) j))))))))
 
 ;; wrap the next form in a 2-element list (READER-MACRO form)
-;; self-evaluating literals (NOT symbols/collections) — syntax-quote passes these
-;; through unchanged, collapsed at read time.
-(define (rdr-self-eval-literal? x)
-  (or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x) (char? x)))
-
 (define (rdr-wrap s i end head)
   (let-values (((form j pending) (rdr-take-form s i i end '())))
     (rdr-made (jolt-list head form) j pending)))
@@ -2583,14 +2578,14 @@
 
 ;; special forms / interop heads stay bare in backquote, like the JVM reader
 ;; The one list of names a syntax-quote leaves BARE (not namespace-qualified):
-;; the special-form heads plus the reader-macro markers. Shared by the data path
-;; (rdr-sq-symbol) and the compile path (host-contract.ss hc-sq-symbol), so a
-;; special added here is honored by both `read-string and a compiled `.
-;; NOT here: "syntax-quote". It names no Clojure special form, so `syntax-quote
-;; qualifies to the current ns like any other symbol; jolt's own ` marker is
-;; already clojure.core-qualified and so is never a candidate for qualification.
+;; the special-form heads. Shared by the data path (rdr-sq-symbol) and the compile
+;; path (host-contract.ss hc-sq-symbol), so a special added here is honored by both
+;; `read-string and a compiled `.
+;; NOT here: the names of the reader's markers, syntax-quote, unquote and
+;; unquote-splicing. They are no special forms, so each qualifies like any other
+;; symbol; a marker is written with its namespace already.
 (define jsq-specials
-  '("quote" "unquote" "unquote-splicing" "do" "if" "def"
+  '("quote" "do" "if" "def"
     "fn*" "let*" "loop*" "recur" "throw" "try" "set!" "var" "new" "."
     "&" "catch" "finally" "case*" "letfn*" "monitor-enter" "monitor-exit"
     "reify*" "deftype*"))
@@ -2706,13 +2701,18 @@
                         (else #f))))
          (and sym (symbol-t-name sym)))))
 
-(define (rdr-sq-head-is? x nm)
-  (and (cseq? x)
-       (let ((h (seq-first x)))
+;; Is FORM a list headed by clojure.core's NM, which is how the reader writes a `, a ~ and
+;; a ~@? One a macro made of a template with map or for, a lazy seq, is too. The bare names
+;; are the program's: `(unquote x) is a list of two symbols, as on the JVM.
+(define (rdr-marker? form nm)
+  (and (or (cseq? form) (jolt-lazyseq? form))
+       (let ((h (jolt-first form)))
          (and (symbol-t? h) (string=? (symbol-t-name h) nm)
-              (let ((ns (symbol-t-ns h)))
-                (or (jolt-nil? ns) (null? ns) (not ns)
-                    (and (string? ns) (string=? ns "clojure.core"))))))))
+              (equal? (symbol-t-ns h) "clojure.core")))))
+;; What the marker stands before, nil when a typed one has nothing.
+(define (rdr-marked form) (jolt-first (jolt-next form)))
+(define (rdr-splice-outside-list)
+  (throw-jvm 'IllegalStateException "splice not in list"))
 
 ;; What syntaxQuote passes through bare: keywords, numbers, characters and
 ;; strings. nil, true and false are quoted, as LispReader quotes them.
@@ -2731,7 +2731,7 @@
   (let* ((form (if (rdr-tagged-form? form0) (rdr-form->data form0) form0))   ; 1.5M, #tag: its value
          (out (rdr-sq-lower-bare form gsmap))
          (m (if (and (or (symbol-t? form) (cseq? form) (pvec? form) (pmap? form))
-                     (not (rdr-sq-head-is? form "unquote")))
+                     (not (rdr-marker? form "unquote")))
                 (jolt-meta form) jolt-nil))
          (m (if (jolt-nil? m) m (jolt-dissoc m rdr-kw-file))))
     (if (or (jolt-nil? m)
@@ -2741,11 +2741,8 @@
 
 (define (rdr-sq-lower-bare form gsmap)
   (cond
-    ((rdr-sq-head-is? form "unquote")
-     (seq-first (seq-more form)))
-    ((rdr-sq-head-is? form "unquote-splicing")
-     (jolt-throw (jolt-ex-info "~@ used outside of a list or vector in syntax-quote"
-                               empty-pmap)))
+    ((rdr-marker? form "unquote") (rdr-marked form))
+    ((rdr-marker? form "unquote-splicing") (rdr-splice-outside-list))
     ((rdr-sq-literal? form) form)
     ((symbol-t? form)
      (jolt-list (jolt-symbol #f "quote")
@@ -2755,11 +2752,11 @@
     ((empty-list-t? form)
      (jolt-list (jolt-symbol "clojure.core" "list")))
     ((cseq? form)
-     (if (rdr-syntax-quote-form? form)
+     (if (rdr-marker? form "syntax-quote")
          ;; nested backquote: lower it first (with a fresh gsmap — auto-gensyms in
          ;; the nested backquote are independent), then reprocess the result through
          ;; the outer lowering.
-         (rdr-sq-lower (rdr-syntax-quote-lower (seq-first (seq-more form))) gsmap)
+         (rdr-sq-lower (rdr-syntax-quote-lower (rdr-marked form)) gsmap)
          (jolt-list (jolt-symbol "clojure.core" "seq")
                     (apply jolt-list (jolt-symbol "clojure.core" "concat")
                            (map (lambda (it) (rdr-sq-lower-part it gsmap))
@@ -2803,23 +2800,13 @@
      (jolt-list (jolt-symbol #f "quote") form))))
 
 (define (rdr-sq-lower-part item gsmap)
-  (if (rdr-sq-head-is? item "unquote-splicing")
-      (seq-first (seq-more item))
+  (if (rdr-marker? item "unquote-splicing")
+      (rdr-marked item)
       (jolt-list (jolt-symbol "clojure.core" "list")
                  (rdr-sq-lower item gsmap))))
 
 (define (rdr-syntax-quote-lower form)
   (rdr-sq-lower form (make-hashtable string-hash string=?)))
-
-;; Check if a cseq form is (clojure.core/syntax-quote ...) — the raw form the
-;; reader emits for `. The qualification is the point: a BARE (syntax-quote x) is
-;; an ordinary call to whatever the program means by that name, not a marker.
-(define (rdr-syntax-quote-form? x)
-  (and (cseq? x)
-       (let ((h (seq-first x)))
-         (and (symbol-t? h) (string=? (symbol-t-name h) "syntax-quote")
-              (let ((ns (symbol-t-ns h)))
-                (and (string? ns) (string=? ns "clojure.core")))))))
 
 ;; rdr-un-datafy: reverse rdr-datafy. (quote x) → x, (clojure.core/vector ...)
 ;; → vector, (clojure.core/list ...) → list. pmap args (from jolt-hash-map) are
@@ -2850,9 +2837,9 @@
 ;; wrapper below adds the metadata, so the unchanged branches return x bare.
 (define (rdr-form->data* x)
   (cond
-    ((and (rdr-syntax-quote-form? x) (not (rdr-edn-mode)))
+    ((and (cseq? x) (rdr-marker? x "syntax-quote") (not (rdr-edn-mode)))
      ;; Lower (syntax-quote FORM) to JVM-compatible data and convert the result.
-     (rdr-form->data (rdr-syntax-quote-lower (seq-first (seq-more x)))))
+     (rdr-form->data (rdr-syntax-quote-lower (rdr-marked x))))
     ((rdr-tagged-form? x)
      (let ((inner (rdr-form->data (jolt-get x rdr-kw-form))))
        (rdr-tagged-value x

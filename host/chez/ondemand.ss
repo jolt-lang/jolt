@@ -2397,15 +2397,12 @@
                                                 (and (string? hns) (string=? hns "clojure.core"))))))
              (cond
                ;; (clojure.core/syntax-quote x) enters/deepens template data
-               ((and hname (string=? hname "syntax-quote")
-                     (string? hns) (string=? hns "clojure.core"))
+               ((rdr-marker? f "syntax-quote")
                 (when (pair? (cdr items))
                   (walk (cadr items) (fx+ sq-depth 1))))
                ;; Inside syntax-quote template: only unquote(-splicing) exits a level
                ((fx>? sq-depth 0)
-                (if (and core-or-bare?
-                         (or (string=? hname "unquote")
-                             (string=? hname "unquote-splicing")))
+                (if (or (rdr-marker? f "unquote") (rdr-marker? f "unquote-splicing"))
                     (when (pair? (cdr items))
                       (walk (cadr items) (fx- sq-depth 1)))
                     (for-each (lambda (x) (walk x sq-depth)) items)))
