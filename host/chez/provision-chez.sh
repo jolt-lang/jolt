@@ -118,7 +118,10 @@ EOF
 if "$cc" -o "$probe" "$probe.c" -lncurses >/dev/null 2>&1; then
   curses=
 else
-  echo "provision-chez: $cc cannot build against ncurses, so jolt repl will have no line editor"
+  # the hash above names what a kernel gets where it can, so this one is not
+  # rebuilt when the headers turn up
+  echo "provision-chez: $cc cannot build against ncurses, so jolt repl will have no line editor;"
+  echo "  to add it, install the ncurses development headers, delete $prefix and run make again"
 fi
 
 jobs=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
