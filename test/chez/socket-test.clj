@@ -683,6 +683,59 @@
               (.read (.getInputStream b)) (int \B))
     (finally (.close b-peer) (.close b) (.close a-peer) (.close server))))
 
+;; A fiber stopped while it makes a socket leaves no fd open. A kill runs no
+;; catch clause, and an interrupt raises no IOException.
+(require '[jolt.socket.native :as native])
+(defn fds-left
+  "Run f on a fiber that stop! stops in its first call of the function var v holds:
+  what the fiber ended with, and how many of the fds it made are open."
+  [stop! v f]
+  (let [open     (atom #{})
+        waiting  (promise)
+        go       (promise)
+        counted  {#'native/new-socket (fn [real] (fn [family] (let [fd (real family)] (swap! open conj fd) fd)))
+                  #'native/c-accept   (fn [real] (fn [& args] (let [[fd :as r] (apply real args)]
+                                                                (when-not (neg? fd) (swap! open conj fd))
+                                                                r)))
+                  #'native/c-close    (fn [real] (fn [fd] (swap! open disj fd) (real fd)))}
+        stopping (fn [real] (fn [& args] (deliver waiting true) @go (apply real args)))]
+    (with-redefs-fn (into {v (stopping @v)} (map (fn [[v wrap]] [v (wrap @v)])) counted)
+      (fn []
+        (let [fiber (fib/spawn f)]
+          (deref waiting 5000 nil)
+          (stop! fiber (ex-info "stopped" {}))
+          (deliver go true)
+          [(try (fib/join fiber) (catch Throwable e (ex-message e))) (count @open)])))))
+
+(let [loopback (java.net.InetAddress/getLoopbackAddress)
+      at       (fn [host port] (java.net.InetSocketAddress. host port))
+      v6?      (try (.close (java.net.ServerSocket. 0 50 (java.net.InetAddress/getByName "::1"))) true
+                    (catch java.io.IOException _ false))
+      connect! #'jolt.socket/connect-fd!]
+  (with-open [server  (java.net.ServerSocket. 0 50 loopback)
+              channel (.bind (java.nio.channels.ServerSocketChannel/open) (at "127.0.0.1" 0))]
+    (doseq [[what v f]
+            (cond-> [["connects a Socket" connect! #(with-open [_ (java.net.Socket. "127.0.0.1" 9)])]
+                     ["connects a SocketChannel" connect!
+                      #(with-open [_ (java.nio.channels.SocketChannel/open (at "127.0.0.1" 9))])]
+                     ["opens a ServerSocket" #'native/c-listen
+                      #(with-open [_ (java.net.ServerSocket. 0 50 loopback)])]
+                     ["binds a ServerSocket" #'native/c-listen
+                      #(with-open [s (java.net.ServerSocket.)] (.bind s (at "127.0.0.1" 0)))]
+                     ["binds a ServerSocketChannel" #'native/c-listen
+                      #(with-open [s (java.nio.channels.ServerSocketChannel/open)] (.bind s (at "127.0.0.1" 0)))]
+                     ["accepts a Socket" #'native/guard-accepted!
+                      #(with-open [_ (.accept server)])]
+                     ["accepts a SocketChannel" #'native/guard-accepted!
+                      #(with-open [_ (.accept channel)])]]
+              v6? (conj ["moves a Socket to IPv6" #'jolt.socket/replay-options!
+                         #(with-open [s (java.net.Socket.)] (.connect s (at "::1" 9)))]))
+            [how stop!] [["killed" fib/kill!] ["interrupted" fib/interrupt!]]]
+      (with-open [_ (java.net.Socket. "127.0.0.1" (.getLocalPort server))
+                  _ (java.nio.channels.SocketChannel/open (.getLocalAddress channel))]
+        (check-eq (str "a fiber " how " while it " what " leaves no fd open")
+                  (fds-left stop! v f) ["stopped" 0])))))
+
 ;; Half-close (jolt-lang/jolt#1208): shutdownOutput sends FIN and keeps the read
 ;; direction, shutdownInput reads EOF and keeps the write direction, and the two
 ;; is*Shutdown predicates report it. Every expected value below is what JDK 21

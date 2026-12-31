@@ -27,6 +27,7 @@
   GetAdaptersAddresses walk; that is a recorded entry (jolt-lang/jolt#1107)."
   (:require [jolt.ffi :as ffi]
             [jolt.io-poller :as poller]
+            [jolt.scope :as scope]
             [jolt.socket.native :as native]
             [clojure.string :as str]))
 
@@ -328,6 +329,28 @@
      (op-enter! o#)
      (try ~@body (finally (op-leave! o#)))))
 
+(defn- put-fd! [owner fd family]
+  (jolt.host/ref-put! owner :fd fd)
+  (jolt.host/ref-put! owner :family family))
+
+;; A socket trades its fd when an address decides its family, or a listener takes
+;; its place. make answers the new one, [fd family], put! records it, under the
+;; lock a close takes, and the old one is closed. If the owner closed meanwhile
+;; closed! raises instead, and the new one is closed. Masked whole
+;; (jolt.fibers/masked): a fiber killed on the way would leave one of the two to
+;; nobody.
+(defn- trade-fd! [owner make put! closed!]
+  (scope/masked
+   (fd-release!
+    (scope/keeping
+     (fn [hold]
+       (let [[fd family] (hold make (fn [[fd]] (native/c-close fd)))]
+         (locking owner
+           (when (jolt.host/ref-get owner :closed?) (closed!))
+           (let [old (jolt.host/ref-get owner :fd)]
+             (put! owner fd family)
+             old))))))))
+
 (declare drop-recv-buf!)
 
 ;; The cancel counts as an operation: without it, the last operation out could
@@ -453,21 +476,17 @@
   (when-not (or (= family (jolt.host/ref-get self :family))
                 (and (jolt.host/ref-get self :bound?)
                      (not (jolt.host/ref-get self :wildcard-bound?))))
-    (let [nfd (new-fd! family)
-          _   (replay-options! self nfd family)
-          _   (when (jolt.host/ref-get self :bound?)
-                (try (bind-fd! nfd family (any-local) (jolt.host/ref-get self :local-port))
-                     (catch :default e (native/c-close nfd) (throw e))))
-          old (locking self
-                (when-not (jolt.host/ref-get self :closed?)
-                  (let [o (jolt.host/ref-get self :fd)]
-                    (jolt.host/ref-put! self :fd nfd)
-                    (jolt.host/ref-put! self :family family)
-                    o)))]
-      (if old
-        (fd-release! old)
-        (do (native/c-close nfd)
-            (throw (java.net.SocketException. "Socket is closed")))))))
+    (trade-fd! self
+               (fn []
+                 (scope/keeping
+                  (fn [hold]
+                    (let [fd (hold #(new-fd! family) native/c-close)]
+                      (replay-options! self fd family)
+                      (when (jolt.host/ref-get self :bound?)
+                        (bind-fd! fd family (any-local) (jolt.host/ref-get self :local-port)))
+                      [fd family]))))
+               put-fd!
+               #(throw (java.net.SocketException. "Socket is closed")))))
 
 (defn- socket-ctor [& args]
   (let [inst (tt :socket "java.net.Socket")]
@@ -476,15 +495,14 @@
     (if (= 2 (count args))
       (let [inet (host-arg->inet (first args))
             p    (int (second args))
-            fam  (inet-family inet)
-            fd   (new-fd! fam)]
-        (jolt.host/ref-put! inst :fd fd)
-        (jolt.host/ref-put! inst :family fam)
-        (try (connect-fd! inst fd inet p nil)
-             (catch java.io.IOException e (fd-release! fd) (throw e)))
-        (mark-connected! inst fd inet p))
-      (do (jolt.host/ref-put! inst :fd (new-fd! native/af-inet))
-          (jolt.host/ref-put! inst :family native/af-inet)))
+            fam  (inet-family inet)]
+        (scope/keeping
+         (fn [hold]
+           (let [fd (hold #(new-fd! fam) fd-release!)]
+             (put-fd! inst fd fam)
+             (connect-fd! inst fd inet p nil)
+             (mark-connected! inst fd inet p)))))
+      (put-fd! inst (new-fd! native/af-inet) native/af-inet))
     inst))
 
 (defn- socket-close! [self] (close-owner! self))
@@ -1119,23 +1137,21 @@
    "close" (fn [self] (socket-close! (jolt.host/ref-get self :socket)))})
 
 ;; -- ServerSocket ------------------------------------------------------------
-;; A new fd of family bound to ip:port and listening, or throw having closed it.
+;; A new fd of family bound to ip:port and listening, or closed when that fails.
 ;; A listener gets SO_REUSEADDR unless options say otherwise, as the JDK's does on
 ;; POSIX, so a port in TIME_WAIT can be rebound; every other option set on the
 ;; ServerSocket before bind reaches this fd here.
 (defn- open-listener! [family sa len backlog options]
-  (let [fd (new-fd! family)]
-    (try
-      (doseq [[k v] (merge {:reuse-address true} options)]
-        (write-option! fd family k v))
-      (let [[r e] (native/c-bind fd sa len)]
-        (when (neg? r) (throw (socket-failure e))))
-      (let [[r e] (native/c-listen fd backlog)]
-        (when (neg? r) (throw (socket-failure e))))
-      fd
-      (catch :default e
-        (native/c-close fd)
-        (throw e)))))
+  (scope/keeping
+   (fn [hold]
+     (let [fd (hold #(new-fd! family) native/c-close)]
+       (doseq [[k v] (merge {:reuse-address true} options)]
+         (write-option! fd family k v))
+       (let [[r e] (native/c-bind fd sa len)]
+         (when (neg? r) (throw (socket-failure e))))
+       (let [[r e] (native/c-listen fd backlog)]
+         (when (neg? r) (throw (socket-failure e))))
+       fd))))
 
 (defn- listen-on! [family ip port backlog options]
   (let [[sa len] (native/make-sockaddr family ip port)]
@@ -1163,8 +1179,7 @@
            (finally (ffi/free sa))))))
 
 (defn- mark-bound! [self fd family inet port]
-  (jolt.host/ref-put! self :fd fd)
-  (jolt.host/ref-put! self :family family)
+  (put-fd! self fd family)
   (jolt.host/ref-put! self :bound? true)
   ;; the address as given, name and all: getInetAddress and toString answer it
   (jolt.host/ref-put! self :bind-inet inet)
@@ -1189,19 +1204,20 @@
   ;; port the caller never asked for.
   (if (zero? (count args))
     (doto (tt :server-socket "java.net.ServerSocket")
-      (jolt.host/ref-put! :fd (new-fd! native/af-inet))
-      (jolt.host/ref-put! :family native/af-inet)
+      (put-fd! (new-fd! native/af-inet) native/af-inet)
       (jolt.host/ref-put! :closed? false)
       (jolt.host/ref-put! :bound? false))
     (let [port    (int (first args))
           backlog (if (>= (count args) 2) (int (second args)) 50)
           inet    (if (and (>= (count args) 3) (some? (nth args 2)))
                     (host-arg->inet (nth args 2))
-                    (any-local))
-          [fd fam] (bind-listen! inet port backlog nil)]
-      (doto (tt :server-socket "java.net.ServerSocket")
-        (jolt.host/ref-put! :closed? false)
-        (mark-bound! fd fam inet port)))))
+                    (any-local))]
+      (scope/keeping
+       (fn [hold]
+         (let [[fd fam] (hold #(bind-listen! inet port backlog nil) (fn [[fd]] (native/c-close fd)))]
+           (doto (tt :server-socket "java.net.ServerSocket")
+             (jolt.host/ref-put! :closed? false)
+             (mark-bound! fd fam inet port))))))))
 
 ;; (.bind ss endpoint) / (.bind ss endpoint backlog), the two overloads
 ;; ServerSocket declares. Java's default backlog is 50, the same one the
@@ -1219,17 +1235,11 @@
   (when (and endpoint (nil? (jolt.host/ref-get endpoint :addr)))
     (throw (java.net.SocketException. "Unresolved address")))
   (let [inet (if endpoint (jolt.host/ref-get endpoint :addr) (any-local))
-        p    (int (if endpoint (jolt.host/ref-get endpoint :port) 0))
-        [fd fam] (bind-listen! inet p backlog (jolt.host/ref-get self :options))
-        old  (locking self
-               (when-not (jolt.host/ref-get self :closed?)
-                 (let [o (jolt.host/ref-get self :fd)]
-                   (mark-bound! self fd fam inet p)
-                   o)))]
-    (if old
-      (fd-release! old)
-      (do (native/c-close fd)
-          (throw (java.net.SocketException. "Socket is closed")))))
+        p    (int (if endpoint (jolt.host/ref-get endpoint :port) 0))]
+    (trade-fd! self
+               #(bind-listen! inet p backlog (jolt.host/ref-get self :options))
+               (fn [self fd fam] (mark-bound! self fd fam inet p))
+               #(throw (java.net.SocketException. "Socket is closed"))))
   nil)
 
 (defn- server->str [self]
@@ -1237,6 +1247,13 @@
     (str "ServerSocket[addr=" (inet-address->str (jolt.host/ref-get self :bind-inet))
          ",localport=" (or (jolt.host/ref-get self :port) 0) "]")
     "ServerSocket[unbound]"))
+
+;; accept(2) as io-call runs it, more than once when nobody has called yet: the
+;; accepted fd is hold's (jolt.scope/keeping) from the moment there is one.
+(defn- accepting [hold fd sa lenp]
+  (fn []
+    (hold #(native/c-accept fd sa lenp)
+          (fn [[cfd]] (when-not (neg? cfd) (native/c-close cfd))))))
 
 (def ^:private server-socket-methods
   {"accept"
@@ -1247,30 +1264,31 @@
      ;; block or fail obscurely. Java names the case.
      (when-not (jolt.host/ref-get self :bound?)
        (throw (java.net.SocketException. "Socket is not bound yet")))
-     (let [[sa lenp] (native/alloc-sockaddr)]
-       (try
-         (let [cfd (io-call self #(native/c-accept (jolt.host/ref-get self :fd) sa lenp)
-                            (jolt.host/ref-get self :fd) :read
-                            (so-timeout self) "Accept timed out")]
-           (when (neg? cfd) (throw (java.io.IOException. "accept() failed")))
-           (guard-fd! cfd)
-           ;; a dual-stack listener's IPv4 peer arrives as ::ffff:a.b.c.d,
-           ;; which sockaddr->inet reads back as the Inet4Address it is
-           (let [accepted-local-inet (jolt.host/ref-get self :accepted-local-inet)]
-             (doto (tt :socket "java.net.Socket")
-               (jolt.host/ref-put! :fd cfd)
-               (jolt.host/ref-put! :family (jolt.host/ref-get self :family))
-               (jolt.host/ref-put! :closed? false)
-               ;; An explicitly bound listener and every socket it accepts have
-               ;; the same local endpoint. A wildcard listener still has to ask
-               ;; the accepted fd which local address the client reached.
-               (mark-connected-with-local!
-                 (sockaddr->inet sa) (native/sockaddr-port sa)
-                 (if accepted-local-inet
-                   (copy-inet accepted-local-inet)
-                   (local-inet cfd))
-                 (jolt.host/ref-get self :port)))))
-         (finally (ffi/free sa) (ffi/free lenp)))))
+     (scope/keeping
+      (fn [hold]
+        (let [[sa lenp] (native/alloc-sockaddr)
+              fd (jolt.host/ref-get self :fd)]
+          (try
+            (let [cfd (io-call self (accepting hold fd sa lenp) fd :read
+                               (so-timeout self) "Accept timed out")]
+              (when (neg? cfd) (throw (java.io.IOException. "accept() failed")))
+              (guard-fd! cfd)
+              ;; a dual-stack listener's IPv4 peer arrives as ::ffff:a.b.c.d,
+              ;; which sockaddr->inet reads back as the Inet4Address it is
+              (let [accepted-local-inet (jolt.host/ref-get self :accepted-local-inet)]
+                (doto (tt :socket "java.net.Socket")
+                  (put-fd! cfd (jolt.host/ref-get self :family))
+                  (jolt.host/ref-put! :closed? false)
+                  ;; An explicitly bound listener and every socket it accepts have
+                  ;; the same local endpoint. A wildcard listener still has to ask
+                  ;; the accepted fd which local address the client reached.
+                  (mark-connected-with-local!
+                    (sockaddr->inet sa) (native/sockaddr-port sa)
+                    (if accepted-local-inet
+                      (copy-inet accepted-local-inet)
+                      (local-inet cfd))
+                    (jolt.host/ref-get self :port)))))
+            (finally (ffi/free sa) (ffi/free lenp)))))))
 
    "close"
    (fn [self]
@@ -1730,8 +1748,7 @@
 ;; -- SocketChannel --
 (defn- new-socket-channel [family fd any-family?]
   (doto (tt :socket-channel "sun.nio.ch.SocketChannelImpl")
-    (jolt.host/ref-put! :fd fd)
-    (jolt.host/ref-put! :family family)
+    (put-fd! fd family)
     (jolt.host/ref-put! :any-family? any-family?)
     (jolt.host/ref-put! :closed? false)
     (jolt.host/ref-put! :connected? false)))
@@ -1747,16 +1764,7 @@
                (= have native/af-inet)))
       (throw (java.nio.channels.UnsupportedAddressTypeException.))
       :else
-      (let [nfd (new-fd! family)
-            old (locking ch
-                  (when-not (jolt.host/ref-get ch :closed?)
-                    (let [o (jolt.host/ref-get ch :fd)]
-                      (jolt.host/ref-put! ch :fd nfd)
-                      (jolt.host/ref-put! ch :family family)
-                      o)))]
-        (if old
-          (fd-release! old)
-          (do (native/c-close nfd) (closed-channel!)))))))
+      (trade-fd! ch (fn [] [(new-fd! family) family]) put-fd! closed-channel!))))
 
 (defn- unix-connect-fd! [owner fd path]
   (let [[sa len] (unix-sockaddr path)]
@@ -2028,20 +2036,20 @@
   ([x]
    (when (nil? x) (throw (NullPointerException.)))
    (if (#{:unix-address :inet-socket-address} (jolt.host/ref-get x :jolt/type))
-     (let [ch (if (unix-address? x)
-                (new-socket-channel native/af-unix (new-fd! native/af-unix) false)
-                (open-socket-channel))]
-       (try (channel-connect! ch x)
-            (catch Throwable e (close-owner! ch) (throw e)))
-       ch)
+     (scope/keeping
+      (fn [hold]
+        (doto (hold #(if (unix-address? x)
+                       (new-socket-channel native/af-unix (new-fd! native/af-unix) false)
+                       (open-socket-channel))
+                    close-owner!)
+          (channel-connect! x))))
      (let [fam (protocol-family x)]
        (new-socket-channel fam (new-fd! fam) false)))))
 
 ;; -- ServerSocketChannel --
 (defn- new-server-channel [family fd any-family?]
   (doto (tt :server-socket-channel "sun.nio.ch.ServerSocketChannelImpl")
-    (jolt.host/ref-put! :fd fd)
-    (jolt.host/ref-put! :family family)
+    (put-fd! fd family)
     (jolt.host/ref-put! :any-family? any-family?)
     (jolt.host/ref-put! :closed? false)
     (jolt.host/ref-put! :bound? false)))
@@ -2081,17 +2089,12 @@
         have (jolt.host/ref-get ch :family)]
     (when (and (inet6? inet) (= have native/af-inet) (not (jolt.host/ref-get ch :any-family?)))
       (throw (java.nio.channels.UnsupportedAddressTypeException.)))
-    (let [[fd fam] (bind-listen! inet port backlog nil)
-          old (locking ch
-                (when-not (jolt.host/ref-get ch :closed?)
-                  (let [o (jolt.host/ref-get ch :fd)]
-                    (jolt.host/ref-put! ch :fd fd)
-                    (jolt.host/ref-put! ch :family fam)
-                    o)))]
-      (if old
-        (fd-release! old)
-        (do (native/c-close fd) (closed-channel!)))
-      (jolt.host/ref-put! ch :local-addr (make-isa nil inet (if (zero? port) (local-port fd) port))))))
+    (trade-fd! ch
+               #(bind-listen! inet port backlog nil)
+               (fn [ch fd fam]
+                 (put-fd! ch fd fam)
+                 (jolt.host/ref-put! ch :local-addr (make-isa nil inet (if (zero? port) (local-port fd) port))))
+               closed-channel!)))
 
 (defn- server-channel-bind! [ch addr backlog]
   (ensure-channel-open! ch)
@@ -2113,20 +2116,22 @@
   (ensure-channel-open! ch)
   (when-not (jolt.host/ref-get ch :bound?)
     (throw (java.nio.channels.NotYetBoundException.)))
-  (let [[sa lenp] (native/alloc-sockaddr)
-        fd  (jolt.host/ref-get ch :fd)
-        fam (jolt.host/ref-get ch :family)]
-    (try
-      (let [cfd (channel-io ch (io-call ch #(native/c-accept fd sa lenp) fd :read))]
-        (when (neg? cfd) (throw (java.io.IOException. "accept() failed")))
-        (guard-fd! cfd)
-        (doto (new-socket-channel fam cfd false)
-          (jolt.host/ref-put! :connected? true)
-          (jolt.host/ref-put! :remote-addr
-                              (if (= fam native/af-unix)
-                                (unix-address (native/sockaddr-un-path sa (ffi/read lenp :int 0)))
-                                (make-isa nil (sockaddr->inet sa) (native/sockaddr-port sa))))))
-      (finally (ffi/free sa) (ffi/free lenp)))))
+  (scope/keeping
+   (fn [hold]
+     (let [[sa lenp] (native/alloc-sockaddr)
+           fd  (jolt.host/ref-get ch :fd)
+           fam (jolt.host/ref-get ch :family)]
+       (try
+         (let [cfd (channel-io ch (io-call ch (accepting hold fd sa lenp) fd :read))]
+           (when (neg? cfd) (throw (java.io.IOException. "accept() failed")))
+           (guard-fd! cfd)
+           (doto (new-socket-channel fam cfd false)
+             (jolt.host/ref-put! :connected? true)
+             (jolt.host/ref-put! :remote-addr
+                                 (if (= fam native/af-unix)
+                                   (unix-address (native/sockaddr-un-path sa (ffi/read lenp :int 0)))
+                                   (make-isa nil (sockaddr->inet sa) (native/sockaddr-port sa))))))
+         (finally (ffi/free sa) (ffi/free lenp)))))))
 
 (defn- server-channel->str [ch]
   (str "sun.nio.ch.ServerSocketChannelImpl["
