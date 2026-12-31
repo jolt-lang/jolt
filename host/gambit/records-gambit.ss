@@ -7098,9 +7098,10 @@
                              (else (loop (cdr rs)))))))
                   (set! out
                     (cons
-                      (if r
-                          (jolt-retired-class-token r)
-                          (jolt-symbol jolt-nil tag))
+                      (cond
+                        (r (jolt-retired-class-token r))
+                        ((string=? tag "nil") jolt-nil)
+                        (else (jolt-class-for (proto-iface-name tag))))
                       out))))))))
       (jolt-with-mutex rec-tbl-mu (hashtable-keys type-registry)))
     (if (null? out) jolt-nil (list->cseq out))))

@@ -2598,8 +2598,8 @@
     (cond ((< i 0) s) ((char=? (string-ref s i) #\.) (substring s (+ i 1) (string-length s))) (else (loop (- i 1))))))
 (define (memp pred lst) (cond ((null? lst) #f) ((pred (car lst)) lst) (else (memp pred (cdr lst)))))
 
-;; extenders: type-tags that extend a protocol via extend/extend-type/extend-
-;; protocol, as symbols (extends? reads this). Inline deftype/defrecord impls are
+;; extenders: the classes that extend a protocol via extend/extend-type/extend-
+;; protocol, nil for nil (extends? reads this). Inline deftype/defrecord impls are
 ;; excluded — only tags carrying the extend mark count, matching the JVM.
 ;; A redefined type's OLD class that was extended answers as that class (its
 ;; retired class token, class-model.ss), named as the JVM names it; extends?
@@ -2618,7 +2618,9 @@
                                   (cond ((null? rs) #f)
                                         ((string=? (cdar rs) tag) (caar rs))
                                         (else (loop (cdr rs)))))))
-                         (set! out (cons (if r (jolt-retired-class-token r) (jolt-symbol jolt-nil tag))
+                         (set! out (cons (cond (r (jolt-retired-class-token r))
+                                               ((string=? tag "nil") jolt-nil)
+                                               (else (jolt-class-for (proto-iface-name tag))))
                                          out))))))))
       (jolt-with-mutex rec-tbl-mu (hashtable-keys type-registry)))
     (if (null? out) jolt-nil (list->cseq out))))
