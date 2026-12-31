@@ -107,15 +107,16 @@
                         (if (and (fx=? i 0) (fx=? j (fx- len 1)))
                             s
                             (substring s i (fx+ j 1))))))))))
-(define (str-triml s)
-  (let ((len (string-length (jolt-need-str s))))
+;; clojure.string's own fns take any CharSequence (regex.ss rx-charseq->string).
+(define (str-triml cs)
+  (let* ((s (rx-charseq->string cs)) (len (string-length s)))
     (let loop ((i 0))
       (cond ((fx=? i len) "")
             ((java-whitespace? (string-ref s i)) (loop (fx+ i 1)))
             ((fx=? i 0) s)
             (else (substring s i len))))))
-(define (str-trimr s)
-  (let ((len (string-length (jolt-need-str s))))
+(define (str-trimr cs)
+  (let* ((s (rx-charseq->string cs)) (len (string-length s)))
     (let loop ((j (fx- len 1)))
       (cond ((fx<? j 0) "")
             ((java-whitespace? (string-ref s j)) (loop (fx- j 1)))
@@ -128,8 +129,8 @@
 ;; a string that needed no trimming at all. Trimming short strings measured
 ;; ~15x babashka (183 ms vs 12 ms for 100k calls) almost entirely on those
 ;; copies, which is why the fix is the allocation and not the scan.
-(define (str-trim* s)
-  (let ((len (string-length (jolt-need-str s))))
+(define (str-trim* cs)
+  (let* ((s (rx-charseq->string cs)) (len (string-length s)))
     (let scan-l ((i 0))
       (cond ((fx=? i len) "")
             ((java-whitespace? (string-ref s i)) (scan-l (fx+ i 1)))
@@ -1468,7 +1469,7 @@
 ;; charset name, a header key) and must not fold a non-ASCII character.
 (define (str-upper s) (string-upcase s))
 (define (str-lower s) (string-downcase s))
-(define (str-reverse-b s) (list->string (reverse (string->list (jolt-need-str s)))))
+(define (str-reverse-b s) (list->string (reverse (string->list (rx-charseq->string s)))))
 
 ;; (str-find needle haystack) -> exact int index of first occurrence, or nil.
 ;; optional third arg: search from that index (the IReader cursors use it so a

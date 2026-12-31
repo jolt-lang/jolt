@@ -246,10 +246,11 @@
   string.  Similar to Perl's chomp."
   [s]
   (when-not (nil? s)
-    (loop [index (count s)]
-      (if (zero? index)
-        ""
-        (let [c (subs s (dec index) index)]
-          (if (or (= c "\n") (= c "\r"))
-            (recur (dec index))
-            (subs s 0 index)))))))
+    (let [s (to-str s)]
+      (loop [index (count s)]
+        (if (zero? index)
+          ""
+          (let [c (subs s (dec index) index)]
+            (if (or (= c "\n") (= c "\r"))
+              (recur (dec index))
+              (subs s 0 index))))))))

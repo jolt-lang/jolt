@@ -154,7 +154,8 @@
         ;; are IPending: a cell's first element is computed with the cell, so
         ;; each answers true, as the JVM's do once their first is known.
         ((and (cseq? x) (let ((k (cseq-kind x))) (or (fx=? k sk-iterate) (fx=? k sk-cycle)))) #t)
-        ((or (cseq? x) (empty-list-t? x) (jolt-java-future? x))
+        ;; ...nor a type or reify that is none
+        ((or (cseq? x) (empty-list-t? x) (jrec? x) (jreify? x) (jolt-java-future? x))
          (jolt-throw (jolt-host-throwable
                       "java.lang.ClassCastException"
                       (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
@@ -193,7 +194,7 @@
 (def-var! "clojure.core" "==" jolt-num-equiv)
 ;; chunked-seq? is true for a vector's seq (a real chunked-seq); the overlay's
 ;; always-false stub loaded over the host fn, so re-assert it.
-(def-var! "clojure.core" "chunked-seq?" na-chunked-seq?)
+(def-var! "clojure.core" "chunked-seq?" jolt-chunked-seq?)
 ;; refs: native record (jolt-ref) not a :jolt/type-tagged map. The overlay has
 ;; no Clojure-level ref?/ref-set/alter/commute/ensure/loaded-libs, but establish
 ;; the priority so a future overlay tier can't clobber the host fns. sync/io!
@@ -325,6 +326,7 @@
   (lambda (e)
     (cond ((jolt-ex-info-record? e) (jolt-ex-info-record-data e))
           ((exception-info-proxy? e) (record-method-dispatch e "getData" jolt-nil))
+          ((iface-method e "getData" 1) => (lambda (m) (jolt-invoke m e)))
           (else jolt-nil))))
 (def-var! "clojure.core" "ex-message"
   (lambda (e) (cond ((jolt-ex-info-record? e) (jolt-ex-info-record-message e))
@@ -418,13 +420,11 @@
 ;; seq: even the iterator arms defer to that method (iface-prefers-seq?).
 ;; A later seq arm still has the usual precedence.
 (register-seq-arm! jrec-seq-method self-seq-arm)
-;; count of a reify collection with no count of its own walks its seq, as
-;; RT.countFrom does for an IPersistentCollection that is not Counted. Last in
+;; count of a reify that is no Counted (records-coll.ss count-from). Last in
 ;; the arm walk, so no host collection's count passes through it first.
 (register-count-arm-last!
-  (lambda (c) (and (jreify? c) (not (reify-core-method c "count"))
-                   (reify-iface-pred? c "clojure.lang.IPersistentCollection")))
-  (lambda (c) (jolt-count (if (self-iseq? c) (jrec-iseq->cseq c) (jolt-seq c)))))
+  (lambda (c) (and (jreify? c) (not (reify-core-method c "count")) (count-from c) #t))
+  (lambda (c) (jnum->exact (jolt-invoke (count-from c) c))))
 ;; coll? of a reify too: a reify seq is a collection (ISeq extends
 ;; IPersistentCollection), as seq? below says it is a seq
 (let ((prev (var-deref "clojure.core" "coll?")))

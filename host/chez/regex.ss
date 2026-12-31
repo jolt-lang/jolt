@@ -512,7 +512,7 @@
 ;; a library matching over a WINDOW of a larger string passes its own
 ;; implementation rather than copying — instaparse's Segment is a deftype with
 ;; length/charAt/subSequence/toString. irregex works on Scheme strings, so realize
-;; one: a deftype through jrec-charseq->string (records.ss), a host CharSequence
+;; one: a deftype or reify through own-charseq->string (records-coll.ss), a host CharSequence
 ;; (StringBuilder) through the str registry that already renders its content for
 ;; (str sb). The class graph is what decides, so a host type that is NOT a
 ;; CharSequence — a StringWriter is a Writer — still gets the cast error it would
@@ -524,7 +524,7 @@
            (and (string? content) content)))))
 (define (rx-charseq->string s)
   (cond ((string? s) s)
-        ((and (jrec? s) (jrec-charseq->string s)))
+        ((own-charseq->string s))
         ((rx-host-charseq->string s))
         (else (jolt-cast-throw s "java.lang.CharSequence"
                                (jolt-null-invoke "java.lang.CharSequence.length()" "this.text")))))

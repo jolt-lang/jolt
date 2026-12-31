@@ -1870,12 +1870,16 @@
         (let* ((memo (vector-ref slots 2))
                (i (if (eqv? (car memo) jch-graph-epoch) (hashtable-ref (cdr memo) name 'uncached) 'uncached))
                (i (if (eq? i 'uncached) (reify-core-slot-miss x slots name) i)))
-          (and i (vector-ref (cdr m) i)))
+          (if (fixnum? i) (vector-ref (cdr m) i) i))
         (and (proxy-core-name? x name) (reify-method-ref x name)))))
+;; The slot of the method, #f, or what raises for one the reify leaves out of an
+;; interface it implements.
 (define (reify-core-slot-miss x slots name)
   (let* ((epoch (jch-epoch))
          (i (hashtable-ref (vector-ref slots 0) name #f))
-         (i (and i (reify-implements-core? x name) i)))
+         (i (if i
+                (and (reify-implements-core? x name) i)
+                (abstract-core-method name #f (lambda (i) (reify-isa? x i))))))
     (jolt-with-mutex reify-shape-mu
       (when (not (eqv? (car (vector-ref slots 2)) epoch))
         (let ((fresh (cons epoch (make-weak-eq-hashtable))))
@@ -1942,7 +1946,7 @@
 ;; neither is does the LEFT operand's equals decide, else identity. So
 ;; (= r [1]) is the vector's answer, false, whatever r's equals says, while
 ;; (= r (java.util.ArrayList.)) is r's equals. A jolt vector or seq compares
-;; element by element with a reify that is Sequential, as APersistentVector.equiv
+;; element by element with a reify that is Sequential or a List, as APersistentVector.equiv
 ;; and ASeq.equiv do; any other jolt collection compares false against a reify. A
 ;; record or deftype answers through its own arm's rules (records-coll.ss
 ;; jrec-equiv=?). (= 1 r) is Long.equals, false.
@@ -1951,9 +1955,11 @@
 (define (coll-equiv-reify=? c r)
   (if (jrec? c)
       (jrec-equiv=? c r)
-      (if (self-sequential? r)
+      (if (reify-in-order? r)
           (and (or (jolt-sequential? c) (jolt-lazyseq? c)) (seq=? c r))
           (reify-has-elements? c r))))
+;; A Sequential or a java.util.List.
+(define (reify-in-order? x) (or (self-sequential? x) (reify-isa? x "java.util.List")))
 ;; APersistentSet.equiv and APersistentMap.equiv ask a java.util.Set or Map for its
 ;; size and each of their own elements; a map takes an IPersistentMap only when it
 ;; is a MapEquivalence.
@@ -1996,7 +2002,7 @@
 ;; overrides neither, and is no Sequential, java.util.Set or Map, is = only to itself, and leaving it unclaimed keeps it on
 ;; the identity hash (jolt-identity-hashed?) instead of the record catch-all.
 (define (reify-declares-eq? x)
-  (and (jreify? x) (or (reify-method-ref x "equals") (own-equiv x) (self-sequential? x)
+  (and (jreify? x) (or (reify-method-ref x "equals") (own-equiv x) (reify-in-order? x)
                         (reify-isa? x "java.util.Set") (reify-isa? x "java.util.Map"))
        #t))
 (register-eq-arm! (lambda (a b) (or (reify-declares-eq? a) (reify-declares-eq? b))) reify-equiv=?)
@@ -2019,35 +2025,21 @@
 ;; reifies fspec/regex specs as clojure.lang.ILookup and reads (:args spec) off them.
 (register-get-arm! jreify?
   (lambda (coll k d)
-    (let ((m (reify-core-method coll "valAt")))
-      (cond ;; RT.get calls valAt(k) for (get x k): a nil default takes the
-            ;; 2-arity when there is one (records.ss jrec-call-valat, same rule)
-            (m (if (and (jolt-nil? d) (proc-accepts? m 2)) (jolt-invoke m coll k) (jolt-invoke m coll k d)))
-            ;; a reify of IPersistentSet: RT.get asks its contains, when there is
-            ;; a default to give, and its get
-            ((and (reify-method-ref coll "get")
-                  (reify-isa? coll "clojure.lang.IPersistentSet"))
-             (if (or (jolt-nil? d)
-                     (jolt-truthy? (jolt-invoke (reify-coll-method coll "clojure.lang.IPersistentSet" "contains") coll k)))
-                 (jolt-invoke (reify-method-ref coll "get") coll k)
-                 d))
-            ;; a reify of java.util.Map: RT.get reads it through its get, the
-            ;; default when containsKey says the key is absent
-            ((and (reify-method-ref coll "get") (reify-isa? coll "java.util.Map"))
-             (let ((g (reify-method-ref coll "get"))
-                   (ck (or (reify-method-ref coll "containsKey")
-                           (and abstract-class-method-hook (abstract-class-method-hook coll "containsKey")))))
-               (if ck
-                   (if (jolt-truthy? (jolt-invoke ck coll k)) (jolt-invoke g coll k) d)
-                   (let ((v (jolt-invoke g coll k))) (if (jolt-nil? v) d v)))))
-            ;; a java.util.Map by an abstract class it declares (a proxy over
-            ;; AbstractMap): RT.get reads it through Map.get
-            ((and abstract-class-method-hook (abstract-class-method-hook coll "containsKey"))
-             => (lambda (ck) (if (jolt-truthy? (ck coll k))
-                                 (record-method-dispatch coll "get" (list->cseq (list k)))
-                                 d)))
-            ((declares-iface? coll "clojure.lang.ILookup") (abstract-method-throw coll "valAt"))
-            (else d)))))
+    (cond ((reify-core-method coll "valAt")
+           ;; RT.get calls valAt(k) for (get x k): a nil default takes the
+           ;; 2-arity when there is one (records.ss jrec-call-valat, same rule)
+           => (lambda (m) (if (and (jolt-nil? d) (proc-accepts? m 2)) (jolt-invoke m coll k) (jolt-invoke m coll k d))))
+          ((reify-lookup coll) => (lambda (f) (f coll k d)))
+          ((declares-iface? coll "clojure.lang.ILookup") (abstract-method-throw coll "valAt"))
+          (else d))))
+;; ...or to its get, as a java.util.Map or a set (records-coll.ss lookup-from), which a
+;; proxy may have from an abstract class it extends.
+(define (reify-lookup x)
+  (define (own name argc)
+    (or (reify-method-ref x name)
+        (and abstract-class-method-hook (abstract-class-method-hook x name))))
+  (and (or (not (jreify-proxy? x)) (own "get" 2))
+       (lookup-from (lambda (iface) (reify-isa? x iface)) own)))
 ;; (get x k nil) is valAt(k, nil), where (get x k) is valAt(k). A get arm is
 ;; handed nil for both, so jolt-get asks here for the explicit one.
 ;; (:k x nil), from its site (collections.ss jolt-kw-get-site)
@@ -2294,16 +2286,9 @@
 (register-seq-arm! (lambda (x) (and (jreify? x) (reify-core-method x "seq") #t)) self-seq-arm)
 ;; A reify that IS a seq, vector, set or map prints as one through its own seq,
 ;; as print-method does on the JVM, in its order of preference (records-coll.ss
-;; jrdesc-derive-ifc); str still routes through its own arm. One that is a
-;; java.util collection has its arm in java/jutil-coll-views.ss.
+;; coll-print-shape); str still routes through its own arm.
 (define (reify-print-shape x)
-  (define (isa? c) (reify-isa? x c))
-  (and (jreify? x)
-       (cond ((self-iseq? x) 'seq)
-             ((isa? "clojure.lang.IPersistentVector") 'vec)
-             ((isa? "clojure.lang.IPersistentSet") 'set)
-             ((isa? "clojure.lang.IPersistentMap") 'map)
-             (else #f))))
+  (and (jreify? x) (coll-print-shape (lambda (iface) (reify-isa? x iface)))))
 (register-pr-str-arm! reify-print-shape (lambda (x) (jrec-coll-pr x (reify-print-shape x) #f)))
 (register-pr-readable-arm! reify-print-shape (lambda (x) (jrec-coll-pr x (reify-print-shape x) #t)))
 ;; RT.count asks a Counted for its count, and a reify or proxy that is one answers
@@ -2409,7 +2394,8 @@
 ;; and the predicate answers the JVM's question.
 (define (iface-seqable? v)
   (and (or (jrec? v) (jreify? v))
-       (or (and (iface-method v "seq" #f) #t)
+       (or (own-charseq? v)
+           (and (iface-method v "seq" #f) #t)
            (and (iface-method v "iterator" #f) #t)
            (iface-map-entries? v))))
 

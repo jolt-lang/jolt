@@ -1354,7 +1354,10 @@
         (("nth") "clojure.lang.Indexed")
         (("peek" "pop") "clojure.lang.IPersistentStack")
         (("rseq") "clojure.lang.Reversible")
-        (("assoc" "entryAt") "clojure.lang.Associative")
+        (("assoc") "clojure.lang.Associative")
+        (("entryAt")
+          "clojure.lang.Associative"
+          "clojure.lang.ITransientAssociative2")
         (("assocEx" "without") "clojure.lang.IPersistentMap")
         (("disjoin") "clojure.lang.IPersistentSet")
         (("contains")
@@ -1382,8 +1385,25 @@
           "java.util.Map")
         (("length" "charAt") "java.lang.CharSequence")
         (("compareTo") "java.lang.Comparable")
-        (("compare") "java.util.Comparator")))
+        (("compare") "java.util.Comparator")
+        (("getName" "getNamespace") "clojure.lang.Named")
+        (("chunkedFirst" "chunkedMore" "chunkedNext")
+          "clojure.lang.IChunkedSeq")
+        (("getData") "clojure.lang.IExceptionInfo")))
     t))
+
+(define (abstract-core-method name argc isa?)
+  (and (exists
+         (lambda (i)
+           (and (if argc
+                    (iface-abstract-method? i name (fx- argc 1))
+                    (pair?
+                      (row-arities
+                        (hashtable-ref iface-abstract-methods i " ")
+                        name)))
+                (isa? i)))
+         (hashtable-ref core-method-ifaces name '()))
+       (lambda (x . _) (abstract-method-throw x name))))
 
 (define (rtag-method rtag name argc)
   (let ((es (tmi-entries rtag name)))
@@ -1407,12 +1427,33 @@
        (or (exists (lambda (i) (jch-isa? head i)) ifaces)
            (not (jch-known? head)))))
 
+(define (rtag-core-method rtag name argc)
+  (or (rtag-method rtag name argc)
+      (abstract-core-method
+        name
+        argc
+        (lambda (i)
+          (and (tag-declares-iface? rtag (list i))
+               (not (and (hashtable-ref chez-record-type-tbl rtag #f)
+                         (exists
+                           (lambda (r) (jch-isa? r i))
+                           record-ifaces))))))))
+
 (define (tag-lookup rtag)
   (define (is? iface)
     (or (jch-isa? rtag iface)
         (tag-declares-iface? rtag (list iface))))
   (define (own name argc)
     (find-method-any-protocol-arity rtag name argc))
+  (let ((m3 (rtag-method rtag "valAt" 3))
+        (m2 (rtag-method rtag "valAt" 2)))
+    (cond
+      ((or m3 m2) (cons m3 m2))
+      ((is? "clojure.lang.ILookup")
+       (lambda (x k d) (abstract-method-throw x "valAt")))
+      (else (lookup-from is? own)))))
+
+(define (lookup-from is? own)
   (define (through member)
     (let ((get (own "get" 2)) (has? (own member 2)))
       (lambda (x k d)
@@ -1425,17 +1466,24 @@
            d)
           (get (jolt-invoke get x k))
           (else (abstract-method-throw x "get"))))))
-  (let ((m3 (rtag-method rtag "valAt" 3))
-        (m2 (rtag-method rtag "valAt" 2)))
-    (cond
-      ((or m3 m2) (cons m3 m2))
-      ((is? "clojure.lang.ILookup")
-       (lambda (x k d) (abstract-method-throw x "valAt")))
-      ((is? "java.util.Map") (through "containsKey"))
-      ((or (is? "clojure.lang.IPersistentSet")
-           (is? "clojure.lang.ITransientSet"))
-       (through "contains"))
-      (else #f))))
+  (cond
+    ((is? "java.util.Map") (through "containsKey"))
+    ((or (is? "clojure.lang.IPersistentSet")
+         (is? "clojure.lang.ITransientSet"))
+     (through "contains"))
+    (else #f)))
+
+(define (coll-print-shape is?)
+  (cond
+    ((is? "clojure.lang.ISeq") 'seq)
+    ((is? "clojure.lang.IPersistentVector") 'vec)
+    ((is? "clojure.lang.IPersistentSet") 'set)
+    ((is? "clojure.lang.IPersistentMap") 'map)
+    ((is? "java.util.Map") 'jmap)
+    ((is? "java.util.RandomAccess") 'jvec)
+    ((is? "java.util.List") 'jlist)
+    ((is? "java.util.Set") 'jset)
+    (else #f)))
 
 (define (jrdesc-derive-ifc d record?)
   (let ((tag (jrdesc-tag d))
@@ -1443,16 +1491,7 @@
         (epoch (let ((e (jrdesc-ifc-epoch))) (epoch-read-fence) e)))
     (vector epoch
       (and (not record?)
-           (cond
-             ((jch-isa? rtag "clojure.lang.ISeq") 'seq)
-             ((jch-isa? rtag "clojure.lang.IPersistentVector") 'vec)
-             ((jch-isa? rtag "clojure.lang.IPersistentSet") 'set)
-             ((jch-isa? rtag "clojure.lang.IPersistentMap") 'map)
-             ((jch-isa? rtag "java.util.Map") 'jmap)
-             ((jch-isa? rtag "java.util.RandomAccess") 'jvec)
-             ((jch-isa? rtag "java.util.List") 'jlist)
-             ((jch-isa? rtag "java.util.Set") 'jset)
-             (else #f)))
+           (coll-print-shape (lambda (iface) (jch-isa? rtag iface))))
       (jch-isa? rtag "java.lang.CharSequence") record?
       (and (not record?)
            (tag-declares-iface? rtag jrec-coll-ifaces))
@@ -1465,7 +1504,7 @@
       (make-weak-eq-hashtable) (make-weak-eq-hashtable)
       (make-weak-eq-hashtable) (make-weak-eq-hashtable)
       (make-weak-eq-hashtable)
-      (let ((equiv (rtag-method rtag "equiv" 2)))
+      (let ((equiv (rtag-core-method rtag "equiv" 2)))
         (vector equiv (rtag-method rtag "equals" 2)
           (and (or record?
                    equiv
@@ -1480,7 +1519,7 @@
                    (jch-isa? rtag "clojure.lang.MapEquivalence"))
                #t)
           (and (jch-isa? rtag "java.util.Set") #t)
-          (or (rtag-method rtag "hasheq" 1)
+          (or (rtag-core-method rtag "hasheq" 1)
               (rtag-method rtag "hashCode" 1))
           (rtag-method rtag "seq" 1) (rtag-method rtag "peek" 1)
           (rtag-method rtag "pop" 1) (rtag-method rtag "assoc" 3)
@@ -1495,8 +1534,8 @@
                   (lambda (p) (find-protocol-method rtag (car p) (cdr p)))
                   jrec-reduce-protocols)))
       (hashtable-ref chez-record-prim-tbl tag #f)
-      (let ((m (rtag-method rtag "meta" 1))
-            (w (rtag-method rtag "withMeta" 2)))
+      (let ((m (rtag-core-method rtag "meta" 1))
+            (w (rtag-core-method rtag "withMeta" 2)))
         (and (or m w) (cons m w)))
       (or record?
           (not (hashtable-ref chez-deftype-tag-set tag #f))))))
@@ -1555,7 +1594,7 @@
   (let* ((t (vector-ref (jrdesc-ifc-of x) 7))
          (hit (hashtable-ref t method 'none)))
     (if (eq? hit 'none)
-        (let ((m (rtag-method (jrec-rtag x) method #f)))
+        (let ((m (rtag-core-method (jrec-rtag x) method #f)))
           (jolt-with-mutex
             jrdesc-ifc-mutex
             (hashtable-set! t method m))
@@ -1569,7 +1608,8 @@
         (cdr hit)
         (let ((m (or (rtag-method (jrec-rtag x) method nargs)
                      (and iface-default-hook
-                          (iface-default-hook x method (fx- nargs 1))))))
+                          (iface-default-hook x method (fx- nargs 1)))
+                     (rtag-core-method (jrec-rtag x) method nargs))))
           (jolt-with-mutex
             jrdesc-ifc-mutex
             (hashtable-set!
@@ -1644,18 +1684,19 @@
               (cons (cons nargs m) (hashtable-ref t method '()))))
           m))))
 
-(define (jrec-charseq? x)
-  (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 2)))
+(define (own-charseq? x)
+  (cond
+    ((jrec? x) (vector-ref (jrdesc-ifc-of x) 2))
+    ((jreify? x) (reify-isa? x "java.lang.CharSequence"))
+    (else #f)))
 
-(define (jrec-charseq-method x name)
-  (and (jrec-charseq? x) (jrec-cl x name)))
+(define (own-charseq-method x name)
+  (and (own-charseq? x) (iface-method x name #f)))
 
-(define (jrec-charseq-length-method x)
-  (or (jrec-cl x "length")
-      (abstract-method-throw x "length")))
-
-(define (jrec-charseq->seq x len charat)
-  (let ((n (->idx (jolt-invoke len x))))
+(define (own-charseq->seq x)
+  (let ((n (->idx
+             (jolt-invoke (own-charseq-method x "length") x)))
+        (charat (own-charseq-method x "charAt")))
     (let build ((i 0))
       (if (fx>=? i n)
           jolt-nil
@@ -1663,15 +1704,12 @@
             (jolt-invoke charat x i)
             (lambda () (build (fx+ i 1))))))))
 
-(define (jrec-charseq->string x)
+(define (own-charseq->string x)
   (cond
-    ((jrec-charseq-method x "toString") =>
+    ((own-charseq-method x "toString") =>
      (lambda (m) (jolt-need-str (jolt-invoke m x))))
-    ((jrec-charseq-method x "charAt") =>
-     (lambda (m)
-       (list->string
-         (seq->list
-           (jrec-charseq->seq x (jrec-charseq-length-method x) m)))))
+    ((own-charseq? x)
+     (list->string (seq->list (own-charseq->seq x))))
     (else #f)))
 
 (define jrec-coll-ifaces
@@ -1718,6 +1756,26 @@
     (fx+ (jrdesc-nfields (jrec-desc r))
          (if (jolt-nil? ext) 0 (jolt-count ext)))))
 
+(define (count-from x)
+  (define (is? iface)
+    (if (jrec? x)
+        (jrec-type-isa? x iface)
+        (reify-isa? x iface)))
+  (cond
+    ((is? "clojure.lang.IPersistentCollection") count-by-seq)
+    ((is? "java.lang.CharSequence")
+     (iface-method x "length" #f))
+    ((or (is? "java.util.Collection") (is? "java.util.Map"))
+     (iface-method x "size" #f))
+    ((is? "java.util.Map$Entry") count-of-entry)
+    (else #f)))
+
+(define (count-by-seq x)
+  (jolt-count
+    (if (self-iseq? x) (jrec-iseq->cseq x) (jolt-seq x))))
+
+(define (count-of-entry x) 2)
+
 (register-count-arm!
   (lambda (coll)
     (or (and (jrec? coll) (not (jrec-plain? coll)))
@@ -1731,26 +1789,7 @@
        (let ((ifc (jrdesc-ifc-of coll)))
          (cond
            ((vector-ref ifc 17) (jrec-field-count coll))
-           ((and (vector-ref ifc 4)
-                 (jrec-type-isa? coll "clojure.lang.Counted"))
-            (abstract-method-throw coll "count"))
-           ((and (vector-ref ifc 4)
-                 (jrec-type-isa?
-                   coll
-                   "clojure.lang.IPersistentCollection"))
-            (jolt-count
-              (if (self-iseq? coll)
-                  (jrec-iseq->cseq coll)
-                  (jolt-seq coll))))
-           ((vector-ref ifc 2)
-            (jolt-invoke (jrec-charseq-length-method coll) coll))
-           ((or (jrec-type-isa? coll "java.util.Collection")
-                (jrec-type-isa? coll "java.util.Map"))
-            (let ((m (jrec-cl coll "size")))
-              (if m
-                  (jolt-invoke m coll)
-                  (abstract-method-throw coll "size"))))
-           ((jrec-type-isa? coll "java.util.Map$Entry") 2)
+           ((count-from coll) => (lambda (m) (jolt-invoke m coll)))
            (else
             (throw-jvm
               'UnsupportedOperationException
@@ -2108,13 +2147,7 @@
          (jrec-type-isa? x "clojure.lang.Seqable")))
   (lambda (x) (abstract-method-throw x "seq")))
 
-(register-seq-arm!
-  (lambda (x) (jrec-charseq-method x "charAt"))
-  (lambda (x)
-    (jrec-charseq->seq
-      x
-      (jrec-charseq-length-method x)
-      (jrec-cl x "charAt"))))
+(register-seq-arm! own-charseq? own-charseq->seq)
 
 (register-seq-arm!
   (lambda (x) (and (jrec-record? x) (not (jrec-plain? x))))
@@ -2122,8 +2155,8 @@
 
 (define (self-iseq-method x name)
   (cond
-    ((jrec? x) (jrec-cl x name))
-    ((jreify? x) (reify-core-method x name))
+    ((jrec? x) (jrec-method-arity x name 1))
+    ((jreify? x) (reify-method-ref x name))
     (else #f)))
 
 (define (self-iseq? x)
@@ -2158,6 +2191,13 @@
                  (throw-jvm 'UnsupportedOperationException name)
                  (abstract-method-throw self name))))))
 
+(define (own-iface-method x iface name nargs)
+  (if (jrec? x)
+      (and (jrec-type-isa? x iface)
+           (or (jrec-method-arity x name nargs)
+               (lambda (self . _) (abstract-method-throw self name))))
+      (reify-coll-method x iface name)))
+
 (define (reify-contains-method x)
   (and (jreify? x)
        (or (reify-coll-method
@@ -2168,8 +2208,16 @@
              x
              "clojure.lang.IPersistentSet"
              "contains")
+           (reify-coll-method x "java.util.Map" "containsKey")
            (reify-coll-method x "java.util.Set" "contains")
-           (reify-coll-method x "java.util.Map" "containsKey"))))
+           (reify-coll-method
+             x
+             "clojure.lang.ITransientSet"
+             "contains")
+           (reify-coll-method
+             x
+             "clojure.lang.ITransientAssociative2"
+             "containsKey"))))
 
 (define (self-iseq-first x)
   (let ((m (self-iseq-method x "first")))
@@ -2183,7 +2231,7 @@
      (lambda (m)
        (let ((n (jolt-invoke m x)))
          (if (jolt-nil? n) jolt-empty-list n))))
-    (else jolt-empty-list)))
+    (else (abstract-method-throw x "more"))))
 
 (define (self-iseq-next x)
   (cond
@@ -2196,7 +2244,7 @@
            (else (jolt-seq n))))))
     ((self-iseq-method x "more") =>
      (lambda (m) (jolt-seq (jolt-invoke m x))))
-    (else jolt-nil)))
+    (else (abstract-method-throw x "next"))))
 
 (define (jrec-iseq->cseq x)
   (define (step s first-m next-m more-m)
@@ -6031,13 +6079,18 @@
                (i (if (eq? i 'uncached)
                       (reify-core-slot-miss x slots name)
                       i)))
-          (and i (vector-ref (cdr m) i)))
+          (if (fixnum? i) (vector-ref (cdr m) i) i))
         (and (proxy-core-name? x name) (reify-method-ref x name)))))
 
 (define (reify-core-slot-miss x slots name)
   (let* ((epoch (jch-epoch))
          (i (hashtable-ref (vector-ref slots 0) name #f))
-         (i (and i (reify-implements-core? x name) i)))
+         (i (if i
+                (and (reify-implements-core? x name) i)
+                (abstract-core-method
+                  name
+                  #f
+                  (lambda (i) (reify-isa? x i))))))
     (jolt-with-mutex
       reify-shape-mu
       (when (not (eqv? (car (vector-ref slots 2)) epoch))
@@ -6124,10 +6177,13 @@
 (define (coll-equiv-reify=? c r)
   (if (jrec? c)
       (jrec-equiv=? c r)
-      (if (self-sequential? r)
+      (if (reify-in-order? r)
           (and (or (jolt-sequential? c) (jolt-lazyseq? c))
                (seq=? c r))
           (reify-has-elements? c r))))
+
+(define (reify-in-order? x)
+  (or (self-sequential? x) (reify-isa? x "java.util.List")))
 
 (define (reify-has-elements? c r)
   (let ((isa? (lambda (iface) (reify-isa? r iface)))
@@ -6188,7 +6244,7 @@
   (and (jreify? x)
        (or (reify-method-ref x "equals")
            (own-equiv x)
-           (self-sequential? x)
+           (reify-in-order? x)
            (reify-isa? x "java.util.Set")
            (reify-isa? x "java.util.Map"))
        #t))
@@ -6216,47 +6272,24 @@
 (register-get-arm!
   jreify?
   (lambda (coll k d)
-    (let ((m (reify-core-method coll "valAt")))
-      (cond
-        (m
+    (cond
+      ((reify-core-method coll "valAt") =>
+       (lambda (m)
          (if (and (jolt-nil? d) (proc-accepts? m 2))
              (jolt-invoke m coll k)
-             (jolt-invoke m coll k d)))
-        ((and (reify-method-ref coll "get")
-              (reify-isa? coll "clojure.lang.IPersistentSet"))
-         (if (or (jolt-nil? d)
-                 (jolt-truthy?
-                   (jolt-invoke
-                     (reify-coll-method
-                       coll
-                       "clojure.lang.IPersistentSet"
-                       "contains")
-                     coll
-                     k)))
-             (jolt-invoke (reify-method-ref coll "get") coll k)
-             d))
-        ((and (reify-method-ref coll "get")
-              (reify-isa? coll "java.util.Map"))
-         (let ((g (reify-method-ref coll "get"))
-               (ck (or (reify-method-ref coll "containsKey")
-                       (and abstract-class-method-hook
-                            (abstract-class-method-hook
-                              coll
-                              "containsKey")))))
-           (if ck
-               (if (jolt-truthy? (jolt-invoke ck coll k))
-                   (jolt-invoke g coll k)
-                   d)
-               (let ((v (jolt-invoke g coll k))) (if (jolt-nil? v) d v)))))
-        ((and abstract-class-method-hook
-              (abstract-class-method-hook coll "containsKey")) =>
-         (lambda (ck)
-           (if (jolt-truthy? (ck coll k))
-               (record-method-dispatch coll "get" (list->cseq (list k)))
-               d)))
-        ((declares-iface? coll "clojure.lang.ILookup")
-         (abstract-method-throw coll "valAt"))
-        (else d)))))
+             (jolt-invoke m coll k d))))
+      ((reify-lookup coll) => (lambda (f) (f coll k d)))
+      ((declares-iface? coll "clojure.lang.ILookup")
+       (abstract-method-throw coll "valAt"))
+      (else d))))
+
+(define (reify-lookup x)
+  (define (own name argc)
+    (or (reify-method-ref x name)
+        (and abstract-class-method-hook
+             (abstract-class-method-hook x name))))
+  (and (or (not (jreify-proxy? x)) (own "get" 2))
+       (lookup-from (lambda (iface) (reify-isa? x iface)) own)))
 
 (define (jolt-kw-get-nil-default m k site)
   (if (or (jreify? m) (and (jrec? m) (not (jrec-record? m))))
@@ -6528,14 +6561,8 @@
   self-seq-arm)
 
 (define (reify-print-shape x)
-  (define (isa? c) (reify-isa? x c))
   (and (jreify? x)
-       (cond
-         ((self-iseq? x) 'seq)
-         ((isa? "clojure.lang.IPersistentVector") 'vec)
-         ((isa? "clojure.lang.IPersistentSet") 'set)
-         ((isa? "clojure.lang.IPersistentMap") 'map)
-         (else #f))))
+       (coll-print-shape (lambda (iface) (reify-isa? x iface)))))
 
 (register-pr-str-arm!
   reify-print-shape
@@ -6663,7 +6690,8 @@
 
 (define (iface-seqable? v)
   (and (or (jrec? v) (jreify? v))
-       (or (and (iface-method v "seq" #f) #t)
+       (or (own-charseq? v)
+           (and (iface-method v "seq" #f) #t)
            (and (iface-method v "iterator" #f) #t)
            (iface-map-entries? v))))
 

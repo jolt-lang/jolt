@@ -1375,6 +1375,16 @@
       ;; java.util.concurrent.Future.
       ((own-deref-method x (if (null? opts) 1 3))
        => (lambda (m) (apply jolt-invoke m x opts)))
+      ;; and a type or reify that is a java.util.concurrent.Future answers its get, the
+      ;; timeout value for a TimeoutException of the timed one
+      ((and (or (jrec? x) (jreify? x)) (rd-instance-of? "java.util.concurrent.Future" x))
+       (if (null? opts)
+           (record-method-dispatch x "get" jolt-nil)
+           (let ((r (false-on-throw '("java.util.concurrent.TimeoutException")
+                      (lambda ()
+                        (list (record-method-dispatch x "get"
+                                (jolt-list (car opts) (host-static-ref "java.util.concurrent.TimeUnit" "MILLISECONDS"))))))))
+             (if r (car r) (cadr opts)))))
       ;; Everything else (atom, ref, var, …) is IDeref at most: the timed arity
       ;; is the same failed cast. Without this it reached %pre-conc-deref, which
       ;; raised a host error whose (class e) was the opaque :object sentinel.

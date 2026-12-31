@@ -234,7 +234,7 @@
    ;; chunked (keep, keep-indexed, ...); through the var it cost a deref and a
    ;; generic invoke each time. The overlay's placeholder (21-coll.clj) still binds
    ;; the var until post-prelude.ss re-asserts it.
-   "chunked-seq?"  {:call "na-chunked-seq?" :arity #(= % 1) :bool? true :pure? true}
+   "chunked-seq?"  {:call "jolt-chunked-seq?" :arity #(= % 1) :bool? true :pure? true}
    ;; doseq's chunk walk (00-syntax.clj, natives-transduce.ss): its expansion is
    ;; their only caller, so nothing rebinds them, and through their vars each
    ;; step would pay a deref and a generic invoke

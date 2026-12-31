@@ -2347,6 +2347,10 @@
 ;; The flavor test is first: it is a fixnum compare, na-vblock allocates a pair.
 (define (na-chunked-seq? x)
   (and (cseq? x) (sk-chunked? (cseq-kind x)) (na-vblock x) #t))
+;; clojure.core/chunked-seq?: that, or a type or reify that is an IChunkedSeq, whose
+;; own methods the three accessors below call.
+(define (jolt-chunked-seq? x)
+  (or (na-chunked-seq? x) (and (iface-method x "chunkedFirst" 1) #t)))
 ;; Copy the block [i, end) straight out of the pvec trie's 32-element leaf node
 ;; (pv-chunk-for is O(log n)). seq-chunk-size == pv-width and vector-seq blocks are
 ;; 32-aligned, so a block is exactly one leaf; the rare non-aligned window crossing
@@ -2365,7 +2369,8 @@
                   (if (fx<? j len)
                       (begin (vector-set! out j (pvec-nth-d pv (fx+ i j) jolt-nil)) (loop (fx+ j 1)))
                       (make-pvec out))))))
-        (jolt-first s))))               ; eager-buffer fallback
+        (cond ((iface-method s "chunkedFirst" 1) => (lambda (m) (jolt-invoke m s)))
+              (else (jolt-first s))))))               ; eager-buffer fallback
 ;; chunk-rest / chunk-next: drop the whole current chunk. For a ChunkedCons that is
 ;; crest (the after-chunk seq); for a vector seq it is the seq at the next block.
 (define (na-chunk-rest s)
@@ -2378,6 +2383,7 @@
     ((na-vblock s) => (lambda (vb)
        (if (fx>=? (cdr vb) (pvec-count (car vb))) jolt-empty-list
            (vec->seq/k (car vb) (cdr vb) (cseq-kind s)))))
+    ((iface-method s "chunkedMore" 1) => (lambda (m) (jolt-invoke m s)))
     (else (jolt-rest s))))
 (define (na-chunk-next s)
   (cond
@@ -2385,6 +2391,7 @@
     ((na-vblock s) => (lambda (vb)
        (if (fx>=? (cdr vb) (pvec-count (car vb))) jolt-nil
            (vec->seq/k (car vb) (cdr vb) (cseq-kind s)))))
+    ((iface-method s "chunkedNext" 1) => (lambda (m) (jolt-invoke m s)))
     (else (jolt-next s))))
 
 ;; na-chunk-map-first / na-chunk-filter-first: transform a chunked seq's current
@@ -3361,7 +3368,7 @@
     ;; walks its nodes, stopping at a reduced step (host-table.ss)
     ((htable-sorted-map? coll)
      (reduce-finish (fx=? 0 (jolt-count coll)) init (sc-reduce-kv coll (kv-step f) init)))
-    ((jolt-map? coll)
+    ((and (jolt-map? coll) (not (jrec? coll)) (not (jreify? coll)))
      (let ((step (kv-step f)))
        (reduce-seq (lambda (acc k) (step acc k (jolt-get coll k))) init (jolt-seq (jolt-keys coll)))))
     ;; anything else takes the reference's slow-path default for

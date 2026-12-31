@@ -2665,8 +2665,8 @@
               ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #f jolt-nil))
               ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i)))
               ;; RT.nth reads a CharSequence by charAt once Indexed has missed —
-              ;; jrec-charseq-method (records.ss) resolves at call time.
-              ((jrec-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
+              ;; own-charseq-method (records-coll.ss) resolves at call time.
+              ((own-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
               ((self-random-access? coll) (list-get (random-access-list! coll) i))
               ;; RT.nthFrom reads a Map.Entry: 0 is the key, 1 the value
               ((jolt-host-entry? coll)
@@ -2689,7 +2689,7 @@
              ((string? coll) (if (and (fx>=? i 0) (fx<? i (string-length coll))) (string-ref coll i) d))
              ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #t d))
              ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i d)))
-             ((jrec-charseq-method coll "charAt")
+             ((own-charseq-method coll "charAt")
               => (lambda (m) (let ((n (jolt-count coll)))
                                (if (and (fx>=? i 0) (fx<? i n)) (jolt-invoke m coll i) d))))
              ((self-random-access? coll)
