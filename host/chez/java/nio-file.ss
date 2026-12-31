@@ -653,7 +653,13 @@
                                        (apply nio-new-file-system-from-path uri env)
                                        (apply (nio-provider-new-file-system (nio-uri-provider uri)) uri env))))
                            (cons "getFileSystem"
-                                 (lambda (uri) ((nio-provider-get-file-system (nio-uri-provider uri)) uri))))))
+                                 (lambda (uri)
+                                   (when (jolt-nil? uri)
+                                     (throw-jvm 'NullPointerException
+                                                (jolt-null-invoke "java.net.URI.getScheme()" "uri")))
+                                   (when (and (uri-jhost? uri) (jolt-nil? (uri-field uri 'scheme)))
+                                     (throw-jvm 'IllegalArgumentException (jolt-str-piece uri)))
+                                   ((nio-provider-get-file-system (nio-uri-provider uri)) uri))))))
   (register-class-statics! "Paths" paths-statics)
   (register-class-statics! "java.nio.file.Paths" paths-statics)
   (register-class-statics! "Path" path-statics)
@@ -5709,15 +5715,23 @@
   (if (and (pair? args) (nio-charset-arg? (car args))) (string-charset-name args) "UTF-8"))
 (define (nio-after-charset args)
   (if (and (pair? args) (nio-charset-arg? (car args))) (cdr args) args))
-(define (nio-path-bytes p)
-  ((nio-provider-read-bytes (if (nio-path? p) (nio-path-provider p) default-nio-provider)) p))
+;; The provider of path P: the host's for what is no Path, but nil is refused, as the JDK's
+;; provider(path) refuses it.
+(define (nio-provider-of p)
+  (cond ((nio-path? p) (nio-path-provider p))
+        ((jolt-nil? p)
+         (throw-jvm 'NullPointerException (jolt-null-invoke "java.nio.file.Path.getFileSystem()" "path")))
+        (else default-nio-provider)))
+(define (nio-path-bytes p) ((nio-provider-read-bytes (nio-provider-of p)) p))
 ;; The JDK reads and writes text with a REPORTING coder: malformed input raises
 ;; MalformedInputException rather than decoding to U+FFFD, and a character the
 ;; charset cannot hold UnmappableCharacterException rather than writing "?".
 (define (nio-decode-strict bv cs-name) (charset-decode-report bv cs-name))
 (define (nio-read-text p args) (nio-decode-strict (nio-path-bytes p) (nio-charset-name args)))
 
-(define (nio-files-read-string p . args) (nio-read-text p args))
+(define (nio-files-read-string p . args)
+  (when (jolt-nil? p) (throw-jvm 'NullPointerException jolt-nil))
+  (nio-read-text p args))
 (define (nio-files-read-all-lines p . args)
   (make-pvec (list->vector (string-lines (nio-read-text p args)))))
 ;; A stream whose elements are read as they are pulled, as Files.lines and walk
@@ -5809,6 +5823,7 @@
                       (apply nio-files-call "newOutputStream" p (nio-after-charset args))
                       (record-method-dispatch (charset-for-name (nio-charset-name args)) "newEncoder" jolt-nil))))
 (define (nio-files-write-string p text . args)
+  (when (or (jolt-nil? p) (jolt-nil? text)) (throw-jvm 'NullPointerException jolt-nil))
   (let ((bytes (charset-encode-report (jolt-str-piece text) (nio-charset-name args))))
     (apply nio-files-call "write" p (na-bv->bytearray bytes) (nio-after-charset args))))
 (define (nio-files-mismatch a b)
@@ -6107,6 +6122,7 @@
     (if raw (or (nio-mime-parse raw) jolt-nil) jolt-nil)))
 
 (define (nio-files-probe-content-type p)
+  (when (jolt-nil? p) (throw-jvm 'NullPointerException "'file' is null"))
   (let ((fname (npath-file-name (npath-string-of p))))
     (if (jolt-nil? fname)
         jolt-nil
@@ -6199,9 +6215,12 @@
 ;; ---- Files: dispatch to the path's provider ---------------------------------------
 ;; Files.x(path, ...) asks the provider of its path argument, as the JDK's
 ;; provider(path) does; copy(InputStream, Path) has its path second.
-(define (nio-args-provider args)
+(define (nio-args-provider name args)
   (cond ((null? args) default-nio-provider)
-        ((nio-path? (car args)) (nio-path-provider (car args)))
+        ;; these two take a nil prefix there
+        ((and (jolt-nil? (car args)) (member name '("createTempFile" "createTempDirectory")))
+         default-nio-provider)
+        ((or (nio-path? (car args)) (jolt-nil? (car args))) (nio-provider-of (car args)))
         ((and (pair? (cdr args)) (nio-path? (cadr args))) (nio-path-provider (cadr args)))
         (else default-nio-provider)))
 (define (nio-provider-op provider name)
@@ -6211,11 +6230,11 @@
                    (string-append "Files." name " is not supported by the "
                                   (nio-provider-name provider) " filesystem provider")))))
 (define (nio-files-provider-call name . args)
-  (apply (nio-provider-op (nio-args-provider args) name) args))
+  (apply (nio-provider-op (nio-args-provider name args) name) args))
 (define (nio-files-dispatcher name)
   (let ((host-op (nio-provider-op default-nio-provider name)))
     (lambda args
-      (let ((provider (nio-args-provider args)))
+      (let ((provider (nio-args-provider name args)))
         (if (eq? provider default-nio-provider)
             (apply host-op args)
             (apply (nio-provider-op provider name) args))))))
