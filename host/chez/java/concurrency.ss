@@ -1225,7 +1225,7 @@
   (tapq-offer! (if (jolt-nil? x) tapq-sentinel x)))
 
 ;; --- delay (lazy once-forced computation) -----------------------------------
-;; (delay body) -> (make-delay (fn [] body)) (overlay macro); force/deref run the
+;; (delay body) -> (make-delay (^:once fn* [] body)) (overlay macro); force/deref run the
 ;; thunk once under a lock and cache the value (JVM delays are thread-safe). force
 ;; (overlay) is (if (delay? x) (deref x) x), so it works once delay?/deref do.
 ;;

@@ -25,7 +25,7 @@
 ;; (loop [] (with-out-str (recur))) spun forever. The thunk is no fn of the
 ;; reference's either, whose body can set! a field of the type it is in.
 (defmacro with-out-str [& body]
-  `(__with-out-str (~(with-meta 'fn* {:jolt/same-objx true}) [] (try ~@body))))
+  `(__with-out-str (~(with-meta 'fn* {:jolt/same-objx true :once true}) [] (try ~@body))))
 
 ;; defmulti/defmethod are sugar over defmulti-setup/defmethod-setup (ctx-capturing
 ;; clojure.core fns) so they compile as plain invokes. defmulti's name is passed
@@ -269,17 +269,18 @@
 ;; being refused.
 (defmacro locking [x & body]
   ;; the thunk is no class of the reference's (it has a let and a try), so it
-  ;; names nothing (jolt.analyzer.objx)
-  `(jolt.host/with-monitor ~x (~(with-meta 'fn* {:jolt/same-objx true}) [] (try ~@body))))
+  ;; names nothing (jolt.analyzer.objx). ^:once: it runs once, and its frame lets
+  ;; go of a local where the reference's inline body would.
+  `(jolt.host/with-monitor ~x (~(with-meta 'fn* {:jolt/same-objx true :once true}) [] (try ~@body))))
 
 ;; STM macros over the host transaction seams (refs.ss). sync keeps the
 ;; reference's (sync flags & body) shape — flags are ignored, like the JVM.
 (defmacro sync [flags & body]
-  `(clojure.core/__sync-call (fn* [] ~@body)))
+  `(clojure.core/__sync-call (fn [] ~@body)))
 
 ;; dosync: run body in a serialized transaction (single global mutex).
 (defmacro dosync [& body]
-  `(clojure.core/__sync-call (fn* [] ~@body)))
+  `(sync nil ~@body))
 
 ;; io!: inside a transaction, throws WITHOUT evaluating body; an optional
 ;; leading literal string is the exception message.
@@ -509,11 +510,14 @@
 (defmacro pvalues [& exprs]
   `(pcalls ~@(map (fn [e] `(fn [] ~e)) exprs)))
 
+;; fn* and ^:once, as the reference writes both: a map that leads the body is code
+;; there, not fn's conditions, and what the body captures is let go of at its last
+;; use, though the delay or the running task holds the thunk.
 (defmacro delay [& body]
-  `(make-delay (fn [] ~@body)))
+  `(make-delay (~(with-meta 'fn* {:once true}) [] ~@body)))
 
 (defmacro future [& body]
-  `(future-call (fn [] ~@body)))
+  `(future-call (~(with-meta 'fn* {:once true}) [] ~@body)))
 
 ;; Build the fn* form via a template (a reader-list array): cons/list in a macro
 ;; body produce a plist the evaluator can't call as a form.
@@ -760,8 +764,8 @@
 ;; that is not a symbol becomes a gensym, destructured in a let the caller wraps
 ;; the body in. Returns [param-vector let-bindings]. core.logic's Substitutions
 ;; has (cons [this [k v]] …), and the JVM accepts it — deftype's own params are
-;; not the fn macro's, so each definer desugars them itself. (reify and
-;; extend-type reach fn directly and get this for free.)
+;; not the fn macro's, so each definer desugars them itself. (extend-type reaches fn
+;; directly and gets this for free.)
 (defn- destructured-params [argv]
   (loop [ps (seq argv) nps [] lets []]
     (if ps
@@ -1387,6 +1391,19 @@
            "$reify__" (id (if (vector? o) pos (unit pos))))
       (str nsm "$reify__" (name (gensym ""))))))
 
+;; One clause of a reify method, from its spec. fn*'s, not fn's: a map that leads a
+;; method's body is code, not conditions.
+(defn- reify-method-clause [cls spec]
+  (let [params (nth spec 1)
+        dp (destructured-params params)
+        argv (nth dp 0)
+        dlets (nth dp 1)
+        body (drop 2 spec)
+        used (body-sym-names (concat dlets body))
+        body (if (seq dlets) (list (list* 'clojure.core/let dlets body)) body)]
+    (cons (with-meta argv (assoc (meta params) :jolt/type-method true :jolt/objx cls))
+          (method-recur-body argv used body))))
+
 ;; make-reified-at is a fn (clojure.core). The site's SHAPE — its method names and
 ;; protocol keys, as a literal [[name …] [proto …]] of strings — is a constant, so
 ;; the compiled site binds it once and every instance hands the runtime the same
@@ -1416,8 +1433,7 @@
         ;; implements can be redefined (records-dispatch.ss reify-site-shape).
         instance `(make-reified-at
                     (jolt.host/load-time-value (jolt.host/reify-site-shape [[~@(map first order)] [~@(map first heads)] ~cls]))
-                    ~@(map (fn [k] `(fn ~@(map (fn [x] `(~(vary-meta (nth x 1) assoc :jolt/type-method true :jolt/objx cls) ~@(method-recur-body (nth x 1) (body-sym-names (drop 2 x)) (drop 2 x))))
-                                               (get methods k))))
+                    ~@(map (fn [k] `(fn* ~@(map (fn [spec] (reify-method-clause cls spec)) (get methods k))))
                            (map second order)))]
     ;; The JVM drops source positions and evaluates the remaining metadata
     ;; values in the enclosing scope when the instance is constructed.
