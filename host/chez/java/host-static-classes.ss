@@ -116,10 +116,12 @@
 ;; spare slot.
 (define (al-check-index! self i)
   (unless (and (fixnum? i) (fx>=? i 0) (fx<? i (al-cnt self)))
-    ;; Arrays.asList reads its array, whose refusal is the narrower class
-    (throw-jvm (if (string=? (jhost-tag self) "arrays-aslist") 'ArrayIndexOutOfBoundsException 'IndexOutOfBoundsException)
-               (string-append "Index " (number->string i) " out of bounds for length "
-                              (number->string (al-cnt self))))))
+    (let ((is (number->string i)) (n (number->string (al-cnt self))))
+      (if (al-linked? self)
+          (throw-jvm 'IndexOutOfBoundsException (string-append "Index: " is ", Size: " n))
+          ;; Arrays.asList reads its array, whose refusal is the narrower class
+          (throw-jvm (if (string=? (jhost-tag self) "arrays-aslist") 'ArrayIndexOutOfBoundsException 'IndexOutOfBoundsException)
+                     (string-append "Index " is " out of bounds for length " n))))))
 (define (al-set! self i x) (vector-set! (al-vec self) (fx+ (al-head self) i) x))
 (define (make-arraylist xs)               ; xs: a Scheme list of initial elements
   (let* ((n (length xs)) (cap (fxmax al-min-cap n)) (v (make-vector cap jolt-nil)))
@@ -523,6 +525,12 @@
              (loop (fx+ i 1) (if (eq? (and (cd-has? c (al-ref self i)) #t) drop-held?) (cons i dead) dead)))
             ((null? dead) #f)
             (else (al-remove-all-at! self (reverse dead)) #t)))))
+;; the first element equal to X, or the last one, and whether there was one
+(define (al-remove-occurrence self x last?)
+  (let loop ((k (if last? (fx- (al-cnt self) 1) 0)))
+    (cond ((or (fx<? k 0) (fx>=? k (al-cnt self))) #f)
+          ((objects-equals? x (al-ref self k)) (al-remove-at! self k) #t)
+          (else (loop (if last? (fx- k 1) (fx+ k 1)))))))
 (define (al-replace-all self f)
   (when (jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
   (if (al-linked? self)
@@ -585,7 +593,6 @@
                           (throw-jvm 'IndexOutOfBoundsException
                                      (string-append "Index: " (number->string i) ", Size: " (number->string (al-cnt self)))))
                         (al-insert-at! self i (cadr a)) jolt-nil))))
-    (cons "add!" (lambda (self x) (al-push! self x) #t))
     (cons "addAll" al-add-all)
     (cons "get" (lambda (self i) (let ((idx (jnum->exact i))) (al-check-index! self idx) (al-ref self idx))))
     (cons "set" (lambda (self i x)
@@ -593,18 +600,13 @@
                     (al-set! self idx x) old)))
     (cons "size" (lambda (self) (->num (al-cnt self))))
     (cons "isEmpty" (lambda (self) (fx=? 0 (al-cnt self))))
-    ;; remove(int) for an integer, remove(Object) — the first equal element,
-    ;; answering whether there was one — for anything else, the overload
-    ;; Clojure's reflector picks for a long and for any other argument
-    (cons "remove" (lambda (self i)
-                     (if (or (fixnum? i) (and (number? i) (exact? i) (integer? i)))
-                         (let* ((idx (if (fixnum? i) i (jnum->exact i)))
-                                (old (begin (al-check-index! self idx) (al-ref self idx))))
-                           (al-remove-at! self idx) old)
-                         (let loop ((k 0))
-                           (cond ((fx=? k (al-cnt self)) #f)
-                                 ((objects-equals? i (al-ref self k)) (al-remove-at! self k) #t)
-                                 (else (loop (fx+ k 1))))))))
+    ;; remove(Object): the first equal element, answering whether there was one. An
+    ;; integer is an element too; a call resolved to remove(int) takes the row below
+    ;; (host-static.ss host-overload-name).
+    (cons "remove" (lambda (self x) (al-remove-occurrence self x #f)))
+    (cons "remove(int)" (lambda (self i)
+                          (al-check-index! self i)
+                          (let ((old (al-ref self i))) (al-remove-at! self i) old)))
     (cons "clear" (lambda (self) (al-clear! self) jolt-nil))
     (cons "contains" (lambda (self x) (and (memp (lambda (e) (objects-equals? x e)) (al->list self)) #t)))
     (cons "toArray" (lambda (self . args) (jcoll-to-array (al->list self) args)))
@@ -647,11 +649,6 @@
 ;; tools.reader holds pending splice forms in one and (seq)s / .remove(0)s it.
 (define (ll-poll-first self) (if (fx=? 0 (al-cnt self)) jolt-nil (let ((o (al-first self))) (al-remove-at! self 0) o)))
 (define (ll-poll-last self) (if (fx=? 0 (al-cnt self)) jolt-nil (let ((o (al-last self))) (al-remove-at! self (fx- (al-cnt self) 1)) o)))
-(define (ll-remove-occurrence self x last?)
-  (let loop ((k (if last? (fx- (al-cnt self) 1) 0)))
-    (cond ((or (fx<? k 0) (fx>=? k (al-cnt self))) #f)
-          ((objects-equals? x (al-ref self k)) (al-remove-at! self k) #t)
-          (else (loop (if last? (fx- k 1) (fx+ k 1)))))))
 ;; LinkedList$DescendingIterator: a ListItr walked backward from the end
 (define (make-ll-desc-iterator self)
   (make-jhost "linkedlist-desc-iterator" (al-list-iterator self (al-cnt self))))
@@ -676,13 +673,12 @@
       (cons "pollLast" ll-poll-last)
       (cons "push" (lambda (self x) (al-insert-at! self 0 x) jolt-nil))
       (cons "pop" (lambda (self) (let ((o (al-first self))) (al-remove-at! self 0) o)))
-      (cons "removeFirstOccurrence" (lambda (self x) (ll-remove-occurrence self x #f)))
-      (cons "removeLastOccurrence" (lambda (self x) (ll-remove-occurrence self x #t)))
+      (cons "removeFirstOccurrence" (lambda (self x) (al-remove-occurrence self x #f)))
+      (cons "removeLastOccurrence" (lambda (self x) (al-remove-occurrence self x #t)))
       (cons "descendingIterator" make-ll-desc-iterator)
-      ;; remove() is removeFirst; remove(int) / remove(Object) as the list's
-      (cons "remove" (let ((rm (cdr (assoc "remove" arraylist-methods))))
-                       (case-lambda ((self) (let ((o (al-first self))) (al-remove-at! self 0) o))
-                                    ((self x) (rm self x))))))))
+      ;; remove() is removeFirst; remove(Object) as the list's
+      (cons "remove" (case-lambda ((self) (let ((o (al-first self))) (al-remove-at! self 0) o))
+                                  ((self x) (al-remove-occurrence self x #f)))))))
 (define (make-linkedlist xs)
   (let ((al (make-arraylist xs))) (make-jhost "linkedlist" (jhost-state al))))
 (register-host-methods! "linkedlist" linkedlist-methods)
@@ -4844,8 +4840,9 @@
            '("get" "set" "size" "isEmpty" "contains" "toArray" "iterator"))
       (list (cons "getFirst" al-first) (cons "getLast" al-last))
       (map (lambda (e) (cons (car e) (host-arity-of (cdr e) #t aslist-unsupported)))
-           ;; addAll and remove are AbstractList's (coll-defaults.ss), which refuse
-           ;; only when there is an element to add or remove
+           ;; addAll and the two removes are AbstractList's (coll-defaults.ss):
+           ;; addAll and remove(Object) refuse only when there is an element to add
+           ;; or remove
            '(("add" 1 2) ("clear" 0)
              ("addFirst" 1) ("addLast" 1) ("removeFirst" 0) ("removeLast" 0))))))
 (register-host-methods! "arrays-aslist" arrays-aslist-methods)
@@ -4863,7 +4860,7 @@
          '("get" "size" "isEmpty" "contains" "toArray" "iterator" "forEach"))
     (list (cons "getFirst" al-first) (cons "getLast" al-last))
     (map (lambda (e) (cons (car e) (host-arity-of (cdr e) #t aslist-unsupported)))
-         '(("set" 2) ("add" 1 2) ("addAll" 1 2) ("remove" 1) ("clear" 0) ("removeIf" 1)
+         '(("set" 2) ("add" 1 2) ("addAll" 1 2) ("remove" 1) ("remove(int)" 1) ("clear" 0) ("removeIf" 1)
            ("replaceAll" 1) ("sort" 1) ("addFirst" 1) ("addLast" 1)
            ("removeFirst" 0) ("removeLast" 0)))))
 (register-jutil-coll! "immutable-list" 'ralist al->list)

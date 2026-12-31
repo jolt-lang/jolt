@@ -2018,8 +2018,11 @@
          (ti (or (hashtable-ref type-registry nm #f)
                  (hashtable-ref type-registry fqn #f)))
          (acc '()))
+    ;; not a row of another overload, NAME(parameters) (host-static.ss
+    ;; host-overload-name): NAME has one of its own
     (define (add! owner name f static?)
-      (set! acc (cons (make-jhost "reflect-method" (vector owner name f static?)) acc)))
+      (unless (overload-row-name? name)
+        (set! acc (cons (make-jhost "reflect-method" (vector owner name f static?)) acc))))
     ;; The protocol registry's methods — but only the ones the type DECLARES.
     ;; An extend/extend-type/extend-protocol implementation is filed in the same
     ;; registry and is not a member of the class: the JVM's extend writes the

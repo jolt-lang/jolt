@@ -53,7 +53,7 @@
                                          init-proves-hint add-hint tag->nkind ahint-of
                                          sym-tag-class init-jclass add-jclass
                                          binding-jlocal binding-pcast loop-boolean-prims set-field-node add-jlocal loop-body note-recur! *jmemo* jmemo
-                                         host-call-arg-casts host-call-entry field-read-member static-invoke host-call-target-class stamp-prim-ret
+                                         host-call-resolution field-read-member static-invoke host-call-target-class stamp-prim-ret
                                          with-ret-nhint drop-shadowed
                                          fi-tag-class fi-adapt-form
                                          parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
@@ -1076,26 +1076,29 @@
     (if p (assoc node :pos p) node)))
 
 ;; The class the JVM compiler would resolve (.m target …) against (hints.clj
-;; node-jclass): a tag written on the target form wins, ^Object included, which
-;; names a class with no such method and so leaves the call reflective.
-(defn- analyze-host-call [ctx hname items env]
+;; host-call-resolution): a tag written on the target form wins, ^Object included,
+;; which names a class with no such method and so leaves the call reflective. HEAD
+;; is the symbol of a qualified call, (List/.remove l 0), nil for the others: its
+;; class part wins over all of them, and its :param-tags type the arguments.
+(defn- analyze-host-call [ctx hname items env head]
   (when (< (count items) 2)
     (analysis-error :analyze/invalid-member-access
       (str "Malformed member expression, expecting (.method target ...): " hname)))
   (let [raw (nth items 1)
         target (analyze ctx raw env)
-        cls (host-call-target-class ctx raw target env)
         args (mapv #(analyze ctx % env) (drop 2 items))
-        casts (host-call-arg-casts ctx cls (subs hname 1) args env)
-        entry (when casts (host-call-entry ctx cls (subs hname 1) args env))]
-    (if entry
+        {:keys [cls host-fn] :as resolution}
+        (host-call-resolution ctx raw target (subs hname 1) args env
+                              (when head (form-sym-ns head))
+                              (when head (get (form-sym-meta head) :param-tags)))]
+    (if host-fn
       ;; an overload that answers differently from the method of that name on
       ;; some receiver (Map.forEach on a jolt map, an Iterable too)
-      (invoke (var-ref "jolt.host" entry) (into [target] args))
+      (invoke (var-ref "jolt.host" host-fn) (into [target] args))
       ;; a receiver of a known class resolves the method, and its primitive
       ;; double or float result types the call: (.doubleValue ^Long x)
       (let [hname (str "." (field-read-member cls (subs hname 1) args))
-            node (host-call-node hname raw target cls args casts)]
+            node (host-call-node hname raw target args resolution)]
         (if cls (stamp-prim-ret ctx node env) node)))))
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
@@ -1191,7 +1194,7 @@
       ;; whose class is known resolves the same overload either way
       (form-sym? member)
         (analyze-host-call ctx (str "." (form-sym-name member))
-                           (into [(nth items 0) target] (drop 3 items)) env)
+                           (into [(nth items 0) target] (drop 3 items)) env nil)
       ;; (. obj :kw) is a keyword lookup — invoke the keyword on the target.
       (form-keyword? member)
         (invoke (analyze ctx member env) [(analyze ctx (nth items 1) env)])
@@ -1502,7 +1505,7 @@
 (defn- analyze-bare-interop [ctx hname form items env]
   (cond
     (method-head? hname)
-      (stamp-pos (analyze-host-call ctx hname items env) form)
+      (stamp-pos (analyze-host-call ctx hname items env nil) form)
     ;; (Class. args*) — trailing-dot constructor sugar.
     (ctor-head? hname)
       (analyze-ctor ctx (subs hname 0 (dec (count hname))) form (rest items) env)
@@ -1543,9 +1546,9 @@
               (static-class-ns ctx cns "new"))
             (analyze-ctor ctx cns form (rest items) env))
       ;; (Class/.method target arg*) — qualified instance method call (Clojure 1.12).
-      ;; The class part is a type hint; dispatch on the first arg's runtime type.
+      ;; The class part resolves the call; dispatch is on the target's runtime type.
       (and (> (count n) 1) (= "." (subs n 0 1)))
-        (stamp-pos (analyze-host-call ctx n items env) form)
+        (stamp-pos (analyze-host-call ctx n items env head) form)
       ;; (Class/MEMBER) with no arguments carries the same ambiguity that
       ;; (. Class MEMBER) does, and Clojure reads it as a static field when one
       ;; exists: (Math/PI), (Integer/MAX_VALUE) and (Locale/US) all evaluate to

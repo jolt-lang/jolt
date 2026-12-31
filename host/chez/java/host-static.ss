@@ -1269,6 +1269,28 @@
                             (walk (fx+ i 1) (cons n seen)
                                   (cons (cons n (vector-ref procs i)) acc))))))))))))
 
+;; An overload that behaves differently from the method its name reaches has a row
+;; of its own, NAME(parameters), which a call the compiler resolved to it takes
+;; (records-interop.ss method-overload-entries). The one of the two that OBJ answers
+;; such a call of ARGC arguments by: its own row for ENTRY, its class's default for
+;; it when the shim has neither, or, when a proxy writes no NAME, that of the class
+;; under it. A type defined in Clojure has one method of the name for every
+;; overload, and so may a library's shim.
+(define (host-overload-name obj entry name argc)
+  (cond ((jhost? obj)
+         (let ((tag (jhost-tag obj)))
+           (cond ((host-method-ref tag entry) entry)
+                 ((host-method-ref tag name) name)
+                 ((and iface-default-hook (iface-default-hook obj entry argc)) entry)
+                 (else name))))
+        ((or (not (jreify? obj)) (reify-method-ref obj name)) name)
+        ((jreify-delegate obj) => (lambda (d) (host-overload-name d entry name argc)))
+        ((and abstract-class-method-hook (abstract-class-method-hook obj entry)) entry)
+        (else name)))
+(define (overload-row-name? name)
+  (let loop ((i (fx- (string-length name) 1)))
+    (and (fx>=? i 0) (or (char=? (string-ref name i) #\() (loop (fx- i 1))))))
+
 ;; ---- bean properties ---------------------------------------------------------
 ;; clojure.core/bean reads a value's JavaBean properties: each no-arg getX/isX
 ;; method, keyed by the decapitalized rest (getStackTrace -> :stackTrace), plus
@@ -1983,6 +2005,18 @@
 (define (jolt-host-site-call1 site obj name a) (host-site-call site obj name (a)))
 (define (jolt-host-site-call2 site obj name a b) (host-site-call site obj name (a b)))
 (define (jolt-host-site-call3 site obj name a b c) (host-site-call site obj name (a b c)))
+;; A call resolved to the overload ENTRY of NAME (host-overload-name). The site
+;; keeps the row it took under the receiver's tag, which decides between the two.
+(define-syntax host-overload-site-call
+  (syntax-rules ()
+    ((_ site obj entry name (a ...))
+     (let ((f (and (jhost? obj) (host-site-hit site obj))))
+       (if f
+           (f obj a ...)
+           (host-site-call site obj (host-overload-name obj entry name (length '(a ...))) (a ...)))))))
+(define (jolt-host-overload-site-call1 site obj entry name a) (host-overload-site-call site obj entry name (a)))
+(define (jolt-host-overload-site-call2 site obj entry name a b) (host-overload-site-call site obj entry name (a b)))
+(define (jolt-host-overload-site-call3 site obj entry name a b c) (host-overload-site-call site obj entry name (a b c)))
 
 ;; java.lang.Number method surface (the boxed-number methods cljc code calls). The
 ;; integer projections wrap modulo their width (ring-codec relies on byteValue

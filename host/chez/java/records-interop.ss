@@ -767,10 +767,10 @@
 (define method-overload-entries (make-hashtable string-hash string=?))
 (define (sig-entry-key cls method params)
   (apply string-append cls "/" method (map (lambda (p) (string-append " " p)) params)))
-;; ...and of an instance call whose receiver class the compiler knows: the
-;; jolt.host procedure a resolved overload is called through, receiver first,
-;; or nil (Map.forEach on a jolt map, which would otherwise take Iterable's by
-;; name).
+;; ...and of an instance call whose receiver class the compiler knows, or nil: the
+;; receiver's own row for the overload, remove(int) (host-static.ss
+;; host-overload-name), or the jolt.host procedure the call goes through, receiver
+;; first (Map.forEach on a jolt map, which would otherwise take Iterable's by name).
 (define (method-instance-overload-entry cls method arg-classes)
   (let ((m (method-sig-pick cls method #f arg-classes)))
     (if (vector? m)
@@ -778,6 +778,43 @@
                        (sig-entry-key (vector-ref m 0) method (vector-ref m 2)) jolt-nil)
         jolt-nil)))
 (def-var! "jolt.host" "method-instance-overload-entry" method-instance-overload-entry)
+;; A call jolt cannot type may be one the JVM compiler resolves to an overload with
+;; a row of its own, List.remove(int). When jolt cannot rule that out, the call
+;; takes the row for an integer, which the JVM may have typed a primitive, and the
+;; method by name for any other value. By method: a list of #(declaring-class
+;; parameter-classes entry).
+(define undecided-entries (make-hashtable string-hash string=?))
+(define (register-undecided-entry! cls method params entry)
+  (hashtable-set! undecided-entries method
+                  (cons (vector cls params entry) (hashtable-ref undecided-entries method '()))))
+;; Whether the compiler has to ask, before it types anything.
+(define (method-undecided? method argc)
+  (let loop ((rows (hashtable-ref undecided-entries method '())))
+    (and (pair? rows)
+         (or (fx=? argc (length (vector-ref (car rows) 1))) (loop (cdr rows))))))
+(def-var! "jolt.host" "method-undecided?" method-undecided?)
+;; CLS is the target's class, nil for one certain to be an Object, a keyword for
+;; one jolt cannot type; ARG-TYPES are the arguments' the same way, a primitive
+;; by its name. A boxed argument is left to the method by name: getMatchingParams
+;; prefers a class parameter to a primitive one.
+(define (method-undecided-entry cls method arg-types)
+  (let ((as (seq->list (jolt-seq arg-types))))
+    (define (possible? row)
+      (and (or (keyword? cls) (and (string? cls) (jch-isa? cls (vector-ref row 0))))
+           (let loop ((ps (vector-ref row 1)) (as as))
+             (if (or (null? ps) (null? as))
+                 (and (null? ps) (null? as))
+                 (and (or (keyword? (car as))
+                          (and (string? (car as)) (not (sig-ref-class? (car as)))
+                               (sig-arg-fits? (car ps) (car as))))
+                      (loop (cdr ps) (cdr as)))))))
+    (let loop ((rows (if (or (keyword? cls) (exists keyword? as))
+                         (hashtable-ref undecided-entries method '())
+                         '())))
+      (cond ((null? rows) jolt-nil)
+            ((possible? (car rows)) (vector-ref (car rows) 2))
+            (else (loop (cdr rows)))))))
+(def-var! "jolt.host" "method-undecided-entry" method-undecided-entry)
 (define (method-overload-entry cls method arg-classes)
   (let ((m (method-sig-pick cls method #t arg-classes)))
     (cond ((vector? m)
@@ -1064,6 +1101,30 @@
   (let ((m (method-sig-pick cls method (jolt-truthy? static?) arg-classes)))
     (if (and (vector? m) (vector-ref m 3)) (vector-ref m 3) jolt-nil)))
 (def-var! "jolt.host" "method-return-class" method-return-class)
+;; The class a call returns where the table above does not have the method, so
+;; its arguments are neither matched nor cast: only what encloses the call asks,
+;; to pick an overload of its own ((.remove l (.get m k)) removes the value, a
+;; subList is a List). By method: a list of #(declaring-class static? argument-count
+;; return-class), a count of #f for any. A method with a primitive result has no
+;; row and stays unknown.
+(define call-class-rows (make-hashtable string-hash string=?))
+(define (register-call-class! cls method static? argc ret)
+  (hashtable-set! call-class-rows method
+                  (append (hashtable-ref call-class-rows method '())
+                          (list (vector cls static? argc ret)))))
+;; nil when there is no row; the first one that covers CLS wins, so a class that
+;; narrows its interface's result is registered ahead of it
+(define (method-call-class cls method static? argc)
+  (let ((static? (jolt-truthy? static?)))
+    (let loop ((rows (hashtable-ref call-class-rows method '())))
+      (cond ((null? rows) jolt-nil)
+            ((let ((row (car rows)))
+               (and (eq? static? (vector-ref row 1))
+                    (or (not (vector-ref row 2)) (fx=? argc (vector-ref row 2)))
+                    (if static? (string=? cls (vector-ref row 0)) (jch-isa? cls (vector-ref row 0)))))
+             (vector-ref (car rows) 3))
+            (else (loop (cdr rows)))))))
+(def-var! "jolt.host" "method-call-class" method-call-class)
 ;; The universal Object surface, including the monitor overloads. The inventory
 ;; adapter reads this table rather than treating Object methods as class-specific
 ;; native registrations.
@@ -1863,6 +1924,93 @@
 (hashtable-set! method-overload-entries
                 (sig-entry-key "java.util.Collection" "toArray" '("java.util.function.IntFunction"))
                 "collection-to-array")
+;; List.remove(int) takes the element at an index out, and Collection.remove(Object),
+;; which a List has too, the first equal element. "remove" by name is the second,
+;; the one the Reflector picks for a boxed number and for a target the compiler
+;; cannot type; a call whose target is a List and whose argument is a primitive
+;; integer takes the list's "remove(int)".
+(register-method-sig! "java.util.List" "remove" #f '("int") "java.lang.Object")
+(register-method-sig! "java.util.Collection" "remove" #f '("java.lang.Object") "boolean")
+(hashtable-set! method-overload-entries (sig-entry-key "java.util.List" "remove" '("int")) "remove(int)")
+(register-undecided-entry! "java.util.List" "remove" '("int") "remove(int)")
+;; What the methods a list or its element usually comes from return, a type variable
+;; as its erasure: (declaring-class return-class (method argument-count ...) ...).
+;; A call missing here stays unknown, which leaves an integer to the index overload.
+(define (register-call-classes! static? rows)
+  (for-each
+   (lambda (row)
+     (for-each
+      (lambda (m)
+        (for-each (lambda (argc) (register-call-class! (car row) (car m) static? argc (cadr row)))
+                  (cdr m)))
+      (cddr row)))
+   rows))
+(register-call-classes! #f
+ '(("java.util.LinkedList" "java.util.LinkedList" ("reversed" 0))
+   ("java.util.List" "java.util.List" ("subList" 2) ("reversed" 0))
+   ("java.util.List" "java.util.ListIterator" ("listIterator" 0 1))
+   ("java.util.List" "java.lang.Object" ("get" 1) ("set" 2) ("getFirst" 0) ("getLast" 0)
+    ("removeFirst" 0) ("removeLast" 0))
+   ("java.util.Deque" "java.util.Deque" ("reversed" 0))
+   ("java.util.Deque" "java.util.Iterator" ("descendingIterator" 0))
+   ("java.util.Deque" "java.lang.Object" ("getFirst" 0) ("getLast" 0) ("removeFirst" 0)
+    ("removeLast" 0) ("pollFirst" 0) ("pollLast" 0) ("peekFirst" 0) ("peekLast" 0) ("pop" 0))
+   ("java.util.Queue" "java.lang.Object" ("poll" 0) ("peek" 0) ("element" 0) ("remove" 0))
+   ("java.util.concurrent.BlockingQueue" "java.lang.Object" ("take" 0) ("poll" 2))
+   ("java.util.Stack" "java.lang.Object" ("push" 1) ("pop" 0) ("peek" 0))
+   ("java.util.Vector" "java.lang.Object" ("elementAt" 1) ("firstElement" 0) ("lastElement" 0))
+   ("java.util.Collection" "java.util.Iterator" ("iterator" 0))
+   ("java.util.Collection" "java.util.stream.Stream" ("stream" 0))
+   ("java.util.Iterator" "java.lang.Object" ("next" 0))
+   ("java.util.ListIterator" "java.lang.Object" ("previous" 0))
+   ("java.util.Enumeration" "java.lang.Object" ("nextElement" 0))
+   ("java.util.SortedSet" "java.lang.Object" ("first" 0) ("last" 0))
+   ("java.util.NavigableSet" "java.lang.Object" ("lower" 1) ("floor" 1) ("ceiling" 1) ("higher" 1)
+    ("pollFirst" 0) ("pollLast" 0))
+   ("java.util.SortedMap" "java.lang.Object" ("firstKey" 0) ("lastKey" 0))
+   ("java.util.NavigableMap" "java.lang.Object" ("lowerKey" 1) ("floorKey" 1) ("ceilingKey" 1)
+    ("higherKey" 1))
+   ("java.util.Map" "java.util.Set" ("keySet" 0) ("entrySet" 0))
+   ("java.util.Map" "java.util.Collection" ("values" 0))
+   ("java.util.Map" "java.lang.Object" ("get" 1) ("getOrDefault" 2) ("put" 2) ("putIfAbsent" 2)
+    ("remove" 1) ("replace" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("compute" 2) ("merge" 3))
+   ("java.util.Map$Entry" "java.lang.Object" ("getKey" 0) ("getValue" 0) ("setValue" 1))
+   ("java.util.concurrent.atomic.AtomicReference" "java.lang.Object" ("get" 0) ("getAndSet" 1)
+    ("getAndUpdate" 1) ("updateAndGet" 1) ("getAndAccumulate" 2) ("accumulateAndGet" 2))
+   ("java.lang.ref.Reference" "java.lang.Object" ("get" 0))
+   ("java.lang.ThreadLocal" "java.lang.Object" ("get" 0))
+   ("java.util.Optional" "java.lang.Object" ("get" 0) ("orElse" 1) ("orElseGet" 1) ("orElseThrow" 0 1))
+   ("java.util.concurrent.Future" "java.lang.Object" ("get" 0 2) ("resultNow" 0))
+   ("java.util.concurrent.CompletableFuture" "java.lang.Object" ("join" 0) ("getNow" 1))
+   ("java.util.concurrent.Callable" "java.lang.Object" ("call" 0))
+   ("java.util.function.Supplier" "java.lang.Object" ("get" 0))
+   ("java.util.function.Function" "java.lang.Object" ("apply" 1))
+   ("java.util.function.BiFunction" "java.lang.Object" ("apply" 2))
+   ("java.util.stream.Stream" "java.util.stream.Stream" ("map" 1) ("filter" 1) ("sorted" 0 1)
+    ("distinct" 0) ("limit" 1) ("skip" 1))
+   ("java.util.stream.Stream" "java.util.Optional" ("findFirst" 0) ("findAny" 0) ("reduce" 1))
+   ("java.util.stream.Stream" "java.lang.Object" ("collect" 1 3) ("reduce" 2 3))
+   ("java.util.ArrayList" "java.lang.Object" ("clone" 0))
+   ("clojure.lang.IFn" "java.lang.Object" ("invoke" #f) ("applyTo" 1))
+   ("clojure.lang.ISeq" "java.lang.Object" ("first" 0))
+   ("clojure.lang.IPersistentStack" "java.lang.Object" ("peek" 0))
+   ("clojure.lang.ILookup" "java.lang.Object" ("valAt" 1 2))
+   ("clojure.lang.Indexed" "java.lang.Object" ("nth" 1 2))
+   ("clojure.lang.IDeref" "java.lang.Object" ("deref" 0))))
+(register-call-classes! #t
+ '(("java.util.Collections" "java.util.List" ("synchronizedList" 1) ("unmodifiableList" 1)
+    ("checkedList" 2) ("singletonList" 1) ("nCopies" 2) ("emptyList" 0))
+   ("java.util.Collections" "java.util.ArrayList" ("list" 1))
+   ("java.util.Collections" "java.lang.Object" ("max" 1 2) ("min" 1 2))
+   ("java.util.Objects" "java.lang.Object" ("requireNonNull" 1 2) ("requireNonNullElse" 2)
+    ("requireNonNullElseGet" 2))
+   ("java.util.Optional" "java.util.Optional" ("of" 1) ("ofNullable" 1))
+   ("java.util.concurrent.CompletableFuture" "java.util.concurrent.CompletableFuture"
+    ("completedFuture" 1) ("supplyAsync" 1 2))
+   ("java.lang.ThreadLocal" "java.lang.ThreadLocal" ("withInitial" 1))
+   ("java.util.Arrays" "java.util.List" ("asList" #f))
+   ("java.util.List" "java.util.List" ("of" #f) ("copyOf" 1))
+   ("java.nio.file.Files" "java.util.List" ("readAllLines" 1 2))))
 ;; Objects.checkIndex, checkFromToIndex and checkFromIndexSize: the long
 ;; overloads behave differently (no wrap), so a call resolved to one takes its
 ;; own member

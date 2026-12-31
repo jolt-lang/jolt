@@ -243,11 +243,14 @@ mapv
 mark-loaded!
 mark-spliced!
 maximum-memory-bytes
+method-call-class
 method-instance-overload-entry
 method-overload-entry
 method-param-classes
 method-return-class
 method-sig-registered?
+method-undecided-entry
+method-undecided?
 mkdirs!
 monitor-enter
 monitor-exit

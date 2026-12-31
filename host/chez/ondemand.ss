@@ -3129,7 +3129,7 @@
 
 ;; A call whose receiver class or static overload the compiler resolves casts and
 ;; unboxes its arguments, or calls the overload's own member
-;; (jolt.analyzer.hints host-call-arg-casts, static-invoke). This evaluator
+;; (jolt.analyzer.hints host-call-resolution, static-invoke). This evaluator
 ;; reaches a member by name alone, so a call the signature table
 ;; (records-interop.ss register-method-sig!) has an entry for goes to the compiler.
 (define (od-instance-sig? m argc)
