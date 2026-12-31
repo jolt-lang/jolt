@@ -129,6 +129,10 @@
         (if k
             (not (eq? k 'map))
             (jolt-truthy? (instance-check ctor-collection-sym x))))))
+;; a java.util.Map, as the map constructors take one
+(define ctor-map-sym (jolt-symbol #f "java.util.Map"))
+(define (ctor-map? x)
+  (or (pmap? x) (eq? (jutil-coll-kind x) 'map) (jolt-truthy? (instance-check ctor-map-sym x))))
 (define (jutil-coll-elems x) ((vector-ref (jutil-tag-entry x) 1) x))
 ;; Map.merge refuses a nil value and a nil function before it looks at the map
 (define (check-merge-args! v f)

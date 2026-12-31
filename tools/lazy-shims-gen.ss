@@ -60,6 +60,10 @@
     ("host/chez/spawn.ss" "java.lang.ProcessBuilder") ; loads process.ss (see ref-allow)
     ("host/chez/java/host-static.ss" "EnumSet")        ; an arity row: EnumSet/of
     ("host/chez/java/host-static.ss" "HexFormat")      ; arity rows: HexFormat/fromHexDigits*
+    ;; the signatures of the constructors that take a comparator
+    ("host/chez/java/records-interop.ss" "java.util.PriorityQueue")
+    ("host/chez/java/records-interop.ss" "java.util.concurrent.ConcurrentSkipListMap")
+    ("host/chez/java/records-interop.ss" "java.util.concurrent.ConcurrentSkipListSet")
     ;; the class a method returns, which the compiler reads
     ("host/chez/java/records-interop.ss" "java.util.Vector")
     ("host/chez/java/records-interop.ss" "java.util.Stack")
