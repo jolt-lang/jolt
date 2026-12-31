@@ -376,6 +376,7 @@
   ;; a second thread is what can call sample! while this one runs
   (jolt-tick-watch!)
   (let* ((d (if (eq? daemon 'inherit) (jolt-thread-daemon? (get-thread-id)) (and daemon #t)))
+         (locals (jolt-thread-locals-inherited))
          (_ (unless d (exit-nondaemon-enter!)))
          (t (guard (e (#t (unless d (exit-nondaemon-leave!)) (raise e)))
              (jolt-fork-sigmask-guard
@@ -383,6 +384,7 @@
                (%ls-orig-fork-thread
                 (lambda ()
                   (jolt-hold-enter!)
+                  (when locals (jolt-thread-locals-set! locals))
                   (jolt-thread-start-hook)
                   ;; with nothing of what its creator was in the middle of
                   ;; (scheme-adapter-runtime.ss sa-adopt-thread!)

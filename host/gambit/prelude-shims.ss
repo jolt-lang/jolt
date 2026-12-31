@@ -935,6 +935,9 @@
 ;; checks. This host raises none, so there is nothing to hold off.
 (define (jolt-hold-enter!) (if #f #f))
 (define (jolt-hold-exit!) (if #f #f))
+;; This host has no java.lang.ThreadLocal, so a new thread inherits none.
+(define (jolt-thread-locals-inherited) #f)
+(define (jolt-thread-locals-set! p) (if #f #f))
 ;; locks.ss's masked winds. Nothing escapes asynchronously here, but shared files
 ;; raise and drop the count by hand around these, so they keep it balanced the
 ;; same way Chez's do.

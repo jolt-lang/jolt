@@ -107,8 +107,10 @@
           (mutable edge-k)
           ;; the channel a go block's fiber answers through, or #f: closed by
           ;; jolt-fiber-dead! when the fiber ends without its body having done it.
-          (mutable chan))
-  (nongenerative jolt-fiber-v9))
+          (mutable chan)
+          ;; its ThreadLocals (jolt-thread-locals), or #f
+          (mutable locals))
+  (nongenerative jolt-fiber-v10))
 
 ;; --- the per-fiber dynamic slice ---------------------------------------------
 ;; R2 (jolt-nvpr.3). jolt's `binding` macro pushes by calling the
@@ -608,6 +610,32 @@
   (let ((r (virtual-register jolt-vreg-current-fiber)))
     (if (eq? r 0) #f r)))
 
+;; --- ThreadLocals ------------------------------------------------------------
+;; The values of java.lang.ThreadLocal (java/host-static-classes.ss) are the running
+;; thread's own, and a fiber is a thread: they are in its record, where a switch has
+;; nothing to swap. Any other thread has them in virtual register 10, and not in a thread
+;; parameter, whose value a new thread would share.
+;;
+;; #(own inheritable last), or #f until it is needed. The first two are eq hashtables from
+;; the ThreadLocal to its value, each #f until its first; last is the entry used last, the
+;; (key . value) pair in its table, so the one a program reads over and over needs no lookup.
+(define jolt-vreg-threadlocals 10)
+(define-syntax jolt-thread-locals
+  (syntax-rules ()
+    ((_) (let ((f (virtual-register jolt-vreg-current-fiber)))
+           (if (eq? f 0)
+               (let ((p (virtual-register jolt-vreg-threadlocals))) (if (eq? p 0) #f p))
+               (jolt-fiber-locals f))))))
+(define (jolt-thread-locals-set! p)
+  (let ((f (virtual-register jolt-vreg-current-fiber)))
+    (if (eq? f 0)
+        (set-virtual-register! jolt-vreg-threadlocals p)
+        (jolt-fiber-locals-set! f p))))
+;; What a thread made by this one starts with: a copy of the inheritable values it has.
+(define (jolt-thread-locals-inherited)
+  (let* ((p (jolt-thread-locals)) (t (and p (vector-ref p 1))))
+    (and t (fx>? (hashtable-size t) 0) (vector #f (hashtable-copy t #t) '(#f . #f)))))
+
 ;; --- the switch -------------------------------------------------------------
 ;; Symmetric two-party switch over call/1cc. Each side captures a fresh
 ;; continuation per park; the parked continuation is invoked exactly once by
@@ -766,7 +794,7 @@
                               (jolt-slice-ns-param)
                               #f
                               0)
-            c #f '() 0 #f #f 0 #f ibox #f #f #f #f #f)))
+            c #f '() 0 #f #f 0 #f ibox #f #f #f #f #f (jolt-thread-locals-inherited))))
     (when ibox (jolt-fiber-own-ibox! f ibox))
     (when before-run (before-run f))
     ;; listed before it can run, so it can't finish (and be unlisted) first
@@ -1701,6 +1729,7 @@
   (jolt-fiber-k-set! f #f)
   (jolt-fiber-sm-set! f #f)
   (jolt-fiber-slice-set! f #f)
+  (jolt-fiber-locals-set! f #f)
   ((jolt-carrier-sched-k (jolt-fiber-carrier f))))
 
 ;; The channel first, and with the count still down: the close runs the callbacks of
@@ -1714,6 +1743,7 @@
   (jolt-fiber-k-set! f #f)
   (jolt-fiber-sm-set! f #f)
   (jolt-fiber-slice-set! f #f)
+  (jolt-fiber-locals-set! f #f)
   ((jolt-carrier-sched-k (jolt-fiber-carrier f))))
 
 ;; Close the channel F answers through, with E as the outcome. A limit's error can land

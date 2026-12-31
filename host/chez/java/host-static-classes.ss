@@ -4270,56 +4270,32 @@
 
 ;; java.lang.ThreadLocal / java.lang.InheritableThreadLocal.
 ;;
-;; The two classes differ in exactly one thing — what a FORKED thread sees — and
-;; that one thing is the contract, so each gets the storage that expresses it:
+;; Both keep their values with the running thread or fiber (fibers.ss jolt-thread-locals).
+;; They differ in one thing, what a thread made by another starts with: nothing, so it runs
+;; its own initialValue, or a copy of its creator's values (childValue(parentValue), which
+;; answers the parent's). Hence two tables: the inheritable one is copied for a new thread.
 ;;
-;;   ThreadLocal             a per-thread table in a virtual register. A freshly
-;;                           forked thread starts every vreg at fixnum 0, so it
-;;                           builds its own table and re-runs initialValue: the
-;;                           JVM's "each thread has its own, independently
-;;                           initialized copy".
-;;   InheritableThreadLocal  one thread parameter per instance. Chez hands a
-;;                           forked thread the creating thread's parameter
-;;                           values, which IS childValue(parentValue) — including
-;;                           the case where the parent never read it, since the
-;;                           parameter then still holds tl-unset and the child
-;;                           runs its own initialValue like the JVM.
-;;
-;; A thread parameter for BOTH is what this was, which made the plain class the
-;; inheritable one and left jolt unable to tell them apart at all (the proxy macro
-;; lowered both to one call). It is not a cosmetic divergence: three workers
-;; sharing a ThreadLocal<Process> each got the parent's already-drained subprocess
-;; instead of spawning one, and test.check's per-thread RNG handed a forked thread
-;; the parent's generator (jolt-uecg). CONTRACT.txt recorded it as accepted; it
-;; isn't — "each thread has its own" is the entire content of the class.
-;;
-;; The table holds its entries for the life of the THREAD, where the JVM's
-;; ThreadLocalMap holds weak keys and drops an unreachable ThreadLocal early. The
-;; usual shape (a top-level defonce) is live for the process either way, and
-;; .remove — the JVM's own answer for releasing a value — deletes the entry here
-;; too. A weak table would cost every collection a scan of entries whose keys are
-;; long-lived by construction (the per-thread-cache reasoning in hasheq.ss).
+;; A table holds its entries for the life of the thread, where the JVM's ThreadLocalMap
+;; holds weak keys and drops an unreachable ThreadLocal early. The usual shape (a top-level
+;; defonce) is live for the process either way, and .remove, the JVM's own answer for
+;; releasing a value, deletes the entry here too. A weak table would cost every collection
+;; a scan of entries whose keys are long-lived by construction (the per-thread-cache
+;; reasoning in hasheq.ss).
 (define tl-unset (list 'tl-unset))
+;; The running thread's (KEY . value), which is its table's own entry, so that setting the
+;; cdr sets the value. The value is tl-unset until there is one.
+(define (tl-entry inheritable? key)
+  (let* ((p (or (jolt-thread-locals)
+                (let ((p (vector #f #f '(#f . #f)))) (jolt-thread-locals-set! p) p)))
+         (i (if inheritable? 1 0))
+         (t (or (vector-ref p i) (let ((t (make-eq-hashtable))) (vector-set! p i t) t)))
+         (e (hashtable-cell t key tl-unset)))
+    (vector-set! p 2 e)
+    e))
 
-;; slot 10: see the vreg registry in rt.ss. Per-thread, and NOT a thread
-;; parameter, for the same reason as slot 9's interrupt box: a parameter is
-;; inherited by a forked thread and this table must not be — a shared table would
-;; also be two threads mutating one hashtable, which faults inside the collector.
-(define jolt-vreg-threadlocals 10)
-(define (tl-table)
-  (let ((t (virtual-register jolt-vreg-threadlocals)))
-    (if (eq? t 0)
-        (let ((nt (make-eq-hashtable)))
-          (set-virtual-register! jolt-vreg-threadlocals nt)
-          nt)
-        t)))
-
-;; state: #(param init) — param is the instance's thread parameter for an
-;; InheritableThreadLocal and #f for a plain one, which is also the discriminator
-;; the three accessors branch on. init is the initialValue source: a thunk (the
-;; proxy lowering), a java.util.function.Supplier (withInitial), or nil (the bare
-;; constructor, whose initialValue returns null).
-(define (tl-param self) (vector-ref (jhost-state self) 0))
+;; state: #(inheritable? init) — init is the initialValue source: a thunk (the proxy
+;; lowering), a java.util.function.Supplier (withInitial), or nil (the bare constructor,
+;; whose initialValue returns null).
 (define (tl-initial self)
   (let ((f (vector-ref (jhost-state self) 1)))
     (cond ((jolt-nil? f) jolt-nil)
@@ -4329,15 +4305,15 @@
           ;; the class it models.
           ((iface-method f "get" 1) (record-method-dispatch f "get" jolt-nil))
           (else (jolt-invoke f)))))
-(define (tl-ref self)
-  (let ((p (tl-param self)))
-    (if p (p) (hashtable-ref (tl-table) self tl-unset))))
-(define (tl-set! self v)
-  (let ((p (tl-param self)))
-    (if p (p v) (hashtable-set! (tl-table) self v))))
+(define (tl-entry-of self)
+  (let* ((p (jolt-thread-locals)) (e (and p (vector-ref p 2))))
+    (if (and e (eq? (car e) self)) e (tl-entry (vector-ref (jhost-state self) 0) self))))
 (define (tl-clear! self)
-  (let ((p (tl-param self)))
-    (if p (p tl-unset) (hashtable-delete! (tl-table) self))))
+  (let* ((p (jolt-thread-locals))
+         (t (and p (vector-ref p (if (vector-ref (jhost-state self) 0) 1 0)))))
+    (when t
+      (hashtable-delete! t self)
+      (vector-set! p 2 '(#f . #f)))))
 
 ;; init: a thunk / Supplier / nil. inheritable?: build the InheritableThreadLocal.
 (define jolt-make-thread-local
@@ -4348,8 +4324,7 @@
     ((init) (jolt-make-thread-local init jolt-nil))
     ((init inheritable?)
      (if (jolt-truthy? inheritable?)
-         (make-jhost "inheritable-threadlocal"
-                     (vector (sa-make-inherited-parameter tl-unset "it is what the class is for") init))
+         (make-jhost "inheritable-threadlocal" (vector #t init))
          (make-jhost "threadlocal" (vector #f init))))))
 
 ;; .get computes initialValue on the first read and REMEMBERS it, so a fn with a
@@ -4357,14 +4332,14 @@
 ;; not once per read.
 (register-host-methods! "threadlocal"
   (list (cons "get" (lambda (self)
-                      (let ((v (tl-ref self)))
+                      (let ((v (cdr (tl-entry-of self))))
                         (if (eq? v tl-unset)
-                            (let ((nv (tl-initial self))) (tl-set! self nv) nv)
+                            (let ((nv (tl-initial self))) (set-cdr! (tl-entry-of self) nv) nv)
                             v))))
-        (cons "set" (lambda (self v) (tl-set! self v) jolt-nil))
+        (cons "set" (lambda (self v) (set-cdr! (tl-entry-of self) v) jolt-nil))
         (cons "remove" (lambda (self) (tl-clear! self) jolt-nil))))
 ;; ALIAS, not a second registration: the two tags differ only in the class they
-;; report and in the storage the state vector selects, so they must never grow
+;; report and in the table the state vector selects, so they must never grow
 ;; separate method tables that can drift.
 (alias-host-methods! "inheritable-threadlocal" "threadlocal")
 
@@ -5576,18 +5551,17 @@
 ;; Bounded draws go through the same RandomSupport rejection sampling as
 ;; SplittableRandom, in exact integers, so a nextLong range past 2^53 is drawn
 ;; exactly. setSeed is UnsupportedOperationException, as on the JDK.
-;; The state lives in this thread's ThreadLocal table (tl-table, vreg slot 10)
-;; under a key of its own, NOT in a thread parameter: a forked thread inherits a
-;; parameter's value, so a thread started after its parent drew would share the
-;; parent's state vector and both would advance it unsynchronized.
+;; The state is among the running thread's or fiber's ThreadLocals (tl-entry), under a key
+;; of its own, NOT in a thread parameter: a forked thread inherits a parameter's value, so
+;; a thread started after its parent drew would share the parent's state vector and both
+;; would advance it unsynchronized.
 (define tlr-state-key (list 'tlr-state))
 (define (tlr-st)
-  (let ((tbl (tl-table)))
-    (or (hashtable-ref tbl tlr-state-key #f)
-        (let* ((s (jolt-random #x10000000000000000))
-               (st (vector (sr-u64 (sr-mix64 s)) (sr-mix-gamma (sr-u64 (+ s sr-golden))))))
-          (hashtable-set! tbl tlr-state-key st)
-          st))))
+  (let ((e (tl-entry #f tlr-state-key)))
+    (when (eq? (cdr e) tl-unset)
+      (let ((s (jolt-random #x10000000000000000)))
+        (set-cdr! e (vector (sr-u64 (sr-mix64 s)) (sr-mix-gamma (sr-u64 (+ s sr-golden)))))))
+    (cdr e)))
 (define tlr-instance (make-jhost "thread-local-random" #f))
 ;; Math.nextDown for a float
 (define (tlr-float-next-down f)

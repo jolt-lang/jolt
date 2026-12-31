@@ -2473,7 +2473,7 @@
                                  (jolt-thread-daemon? me) (jolt-thread-priority me) (box #f))))
       ;; its creator's group, as on the JVM
       (vector-set! (jhost-state t) 12 (thread-group-of (current-thread-handle)))
-      t)))
+      (jthread-inherit! t))))
 ;; slot 7: the id of the thread the start forked, #f until then. A rename needs
 ;; it to reach the id-keyed name table the handles read.
 (define (jthread-id st) (vector-ref st 7))
@@ -2558,9 +2558,9 @@
               (jthread-finish! st (get-thread-id) 'pooled)))))))
 ;; JVM Thread() is legal: the target is null and run/start are no-ops.
 ;; The rest take [group] [target] [name] in that order, and a stack size and
-;; inheritThreadLocals after all three. The count and the arguments' classes pick
-;; the overload: a nil in the group's place is no group, not the target.
-(define (thread-ctor-args args)            ; -> (group target name)
+;; inheritInheritableThreadLocals after all three. The count and the arguments' classes
+;; pick the overload: a nil in the group's place is no group, not the target.
+(define (thread-ctor-args args)            ; -> (group target name . inherit?)
   (let ((no-ctor (lambda () (throw-no-ctor "java.lang.Thread"))))
     (define (group x) (cond ((jolt-nil? x) #f) ((thread-group? x) x) (else (no-ctor))))
     (define (target x) (cond ((jolt-nil? x) #f) ((thread-runnable? x) x) (else (no-ctor))))
@@ -2569,17 +2569,18 @@
             ((jolt-nil? x) (throw-jvm 'NullPointerException "'name' is null"))
             (else (no-ctor))))
     (define (target-or-name g x)
-      (if (string? x) (list g #f x) (list g (target x) #f)))
-    (define (full g t n) (let* ((g (group g)) (t (target t))) (list g t (name n))))
+      (if (string? x) (cons* g #f x #t) (cons* g (target x) #f #t)))
+    (define (full g t n i) (let* ((g (group g)) (t (target t))) (cons* g t (name n) i)))
     (apply (case-lambda
-             (() (list #f #f #f))
+             (() (cons* #f #f #f #t))
              ((x) (target-or-name #f x))
              ((x y) (if (or (jolt-nil? x) (thread-group? x))
                         (target-or-name (group x) y)
-                        (list #f (target x) (name y))))
-             ((g t n) (full g t n))
-             ((g t n size) (if (number? size) (full g t n) (no-ctor)))
-             ((g t n size inherit) (if (and (number? size) (boolean? inherit)) (full g t n) (no-ctor)))
+                        (cons* #f (target x) (name y) #t)))
+             ((g t n) (full g t n #t))
+             ((g t n size) (if (number? size) (full g t n #t) (no-ctor)))
+             ((g t n size inherit)
+              (if (and (number? size) (boolean? inherit)) (full g t n inherit) (no-ctor)))
              (_ (no-ctor)))
            args)))
 ;; Does X fit Thread's Runnable parameter? A fn and any other IFn object do.
@@ -2606,6 +2607,7 @@
                 (let* ((a (thread-ctor-args args))
                        (t (make-jthread (cadr a) (caddr a))))
                   (when (car a) (vector-set! (jhost-state t) 12 (car a)))
+                  (unless (cdddr a) (jthread-locals-take! (jhost-state t)))
                   t))))
           '("Thread" "java.lang.Thread"))
 (register-host-methods! "user-thread"
@@ -2642,6 +2644,8 @@
                ;; Adopt the Thread object's own interrupt flag, so .interrupt from
                ;; outside and this thread's Thread/currentThread view are ONE flag.
                (adopt-interrupt-box! (vector-ref st 4))
+               ;; what it inherits is from the thread that made it, not this start's
+               (jolt-thread-locals-set! (jthread-locals-take! st))
                ;; publish the name under this thread's id, so .getName agrees
                ;; whether it is asked of the Thread object or of the handle
                ;; Thread/currentThread (and getAllStackTraces) hands out.
@@ -2992,19 +2996,23 @@
                   (guard (e (#t (jolt-thread-uncaught! obj e "Exception in virtual thread:\n")))
                     (when r (jolt-invoke (runnable->thunk r))))
                   jolt-nil)))
-    (jolt-fiber-spawn* thunk (vector-ref st 4) (lambda (f) (bind-virtual-thread! obj f)))
+    (jolt-fiber-spawn* thunk (vector-ref st 4)
+      (lambda (f)
+        (bind-virtual-thread! obj f)
+        (jolt-fiber-locals-set! f (jthread-locals-take! st))))
     (jolt-fiber-ensure-carrier!)
     obj))
 (define (unstarted-virtual-thread r name)
   (let ((obj (make-thread-object r name #f #f #t 5 (box #f))))
     (jthread-fiber-set! (jhost-state obj) 'virtual)
     (vector-set! (jhost-state obj) 12 virtual-thread-group)
-    obj))
+    (jthread-inherit! obj)))
 ;; Thread.ofVirtual(): a builder. name(String) names every thread it makes;
-;; name(prefix, start) numbers them from start. unstarted/start/factory as on the
-;; JVM. State #(name counter mutex). A factory is a SNAPSHOT of its builder's name
-;; and counter, counting on its own from there, and is thread-safe as the JDK's
-;; is (the mutex); a builder is not, and has none.
+;; name(prefix, start) numbers them from start; inheritInheritableThreadLocals(false)
+;; has them start with none. unstarted/start/factory as on the JVM. State
+;; #(name counter mutex inherit?). A factory is a SNAPSHOT of its builder,
+;; counting on its own from there, and is thread-safe as the JDK's is (the mutex); a
+;; builder is not, and has none.
 (define (vbuilder-next-name! st)
   (define (next!)
     (let ((n (vector-ref st 1)))
@@ -3014,12 +3022,18 @@
           (vector-ref st 0))))
   (let ((mu (vector-ref st 2)))
     (if mu (jolt-with-mutex mu (next!)) (next!))))
-(define (vbuilder-unstarted st r) (unstarted-virtual-thread r (vbuilder-next-name! st)))
+(define (vbuilder-unstarted st r)
+  (let ((t (unstarted-virtual-thread r (vbuilder-next-name! st))))
+    (unless (vector-ref st 3) (jthread-locals-take! (jhost-state t)))
+    t))
 (register-host-methods! "vthread-builder"
   (list (cons "name" (lambda (self nm . start)
           (let ((st (jhost-state self)))
             (vector-set! st 0 (jolt-final-str nm))
             (vector-set! st 1 (if (pair? start) (jnum->exact (car start)) #f)))
+          self))
+        (cons "inheritInheritableThreadLocals" (lambda (self inherit)
+          (vector-set! (jhost-state self) 3 (jolt-truthy? inherit))
           self))
         (cons "unstarted" (lambda (self r) (vbuilder-unstarted (jhost-state self) r)))
         (cons "start" (lambda (self r)
@@ -3028,10 +3042,11 @@
             (start-virtual-thread! t))))
         (cons "factory" (lambda (self)
           (let ((st (jhost-state self)))
-            (make-jhost "vthread-factory" (vector (vector-ref st 0) (vector-ref st 1) (make-mutex))))))))
+            (make-jhost "vthread-factory"
+                        (vector (vector-ref st 0) (vector-ref st 1) (make-mutex) (vector-ref st 3))))))))
 (register-host-methods! "vthread-factory"
   (list (cons "newThread" (lambda (self r) (vbuilder-unstarted (jhost-state self) r)))))
-(let ((statics (list (cons "ofVirtual" (lambda () (make-jhost "vthread-builder" (vector "" #f #f))))
+(let ((statics (list (cons "ofVirtual" (lambda () (make-jhost "vthread-builder" (vector "" #f #f #t))))
                      (cons "startVirtualThread"
                            (lambda (r)
                              (let ((t (unstarted-virtual-thread r "")))

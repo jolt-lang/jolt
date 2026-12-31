@@ -1999,12 +1999,8 @@
 ;;   front cache over the symbol-string pool (intern-symbol-cell)
 ;; slot 9: java/host-static-methods.ss jolt-vreg-interrupt-box — this thread's
 ;;   interrupt flag
-;; slot 10: java/host-static-classes.ss jolt-vreg-threadlocals — this thread's
-;;   java.lang.ThreadLocal -> value table. Same reason as slot 9, and one step
-;;   stronger: a thread parameter here does not merely leak a flag, it hands a
-;;   child the parent's stored VALUE, which is the one thing ThreadLocal promises
-;;   it will not do (jolt-uecg). InheritableThreadLocal, whose contract is the
-;;   opposite, keeps a per-instance thread parameter and its inheritance.
+;; slot 10: fibers.ss jolt-vreg-threadlocals — this thread's ThreadLocal values.
+;;   Same reason as slot 9. A fiber's are in its record.
 ;; slot 11: java/async.ss jolt-vreg-chan-wait — (box . cell): the cell a thread
 ;;   blocked in <!! / >!! / alts!! points at the channel it waits on, so the one
 ;;   interrupt wake registered for its box can find it
