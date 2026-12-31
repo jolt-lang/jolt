@@ -66,6 +66,12 @@ regions (:linked)" "$(run known)"
   same "a specialized region without a JIT runs as written" "3.0 variants 0" "$(run spec)"
   [ "$(size spec)" -lt $(($(size known) + 2000000)) ] ||
     fail "a :specialize region keeps the compiler in a binary with no JIT ($(size spec) bytes, $(size known) without it)"
+  # the build runs this one's region itself, and makes a variant of it; the binary
+  # has no more use for the compiler than spec has, so there is less to keep
+  built table app.table --tree-shake
+  same "a specialized region that runs as the program loads" "[0.0 0.5 1.0 1.5] variants 0" "$(run table)"
+  [ "$(size table)" -lt "$(size spec)" ] ||
+    fail "a region that runs as the program loads keeps the compiler ($(size table) bytes shaken, $(size spec) for app.spec)"
   built specjit app.spec --jit
   same "--jit compiles a specialized region's variants" "3.0 variants 1" "$(run specjit)"
 fi

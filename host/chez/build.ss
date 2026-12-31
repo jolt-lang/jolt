@@ -3403,7 +3403,12 @@
    ;; 1. record app namespaces in dependency order as they finish loading.
    (let ((app-order '()) (app-ns-sizes #f))
      (set-ns-loaded-hook!
-      (lambda (name file) (set! app-order (cons (cons name file) app-order))))
+      (lambda (name file)
+        ;; A program that makes a region while it loads has this process load
+        ;; bld-jit-namespace (natives-array.ss jolt-native-get-maker). The binary
+        ;; has no use for it without --jit, and would keep jolt's compiler for it.
+        (unless (and (string=? name bld-jit-namespace) (not (eq? (bld-jit) 'on)))
+          (set! app-order (cons (cons name file) app-order)))))
     (ei-mark! "startup")
     ;; emit from source, never a compiled artifact — the AOT cache aside, which
     ;; loads the same program and replays its def-ordinal stamps (loader.ss)
