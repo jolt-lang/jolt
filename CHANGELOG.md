@@ -128,6 +128,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`map?` and `coll?` were true of a deftype with a method named `without`, `cons` or
+  `first`**, whatever protocol or interface it belonged to. They ask what the type
+  implements, as `associative?` and `find` do now.
+- `conj!`, `assoc!`, `dissoc!`, `disj!`, `pop!` and `persistent!` take a deftype or a
+  `reify` that implements the transient interface they cast to. They took any deftype
+  with a method of the right name, a persistent map's `assoc` included, and no `reify`.
 - **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
   `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
   nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`

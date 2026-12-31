@@ -258,11 +258,15 @@
                   (string-append who ": transient used after persistent!")))))
 
 ;; --- persistent! : snapshot back to the immutable collection -----------------
-;; A deftype implementing the clojure.lang.ITransient* interfaces (flatland's
-;; TransientOrderedMap/Set) is a plain jrec, not a jolt-transient — the transient
-;; ops route to its declared methods. jrec?/find-method-any-protocol/jolt-invoke
-;; are forward refs bound by call time.
-(define (jrec-trans-method t name) (and (jrec? t) (find-method-any-protocol (jrec-rtag t) name)))
+;; A deftype or reify implementing the clojure.lang.ITransient* interfaces (flatland's
+;; TransientOrderedMap/Set) is no jolt-transient: a transient op takes it when it
+;; declares IFACE, the interface the op casts to on the JVM, and runs its method NAME.
+;; A persistent collection type has methods of the same names (assoc, without, pop) and
+;; is refused. jrec?, jreify? and what follows them are forward refs bound by call time.
+(define (user-trans-method t iface name)
+  (cond ((jrec? t) (and (jrec-type-isa? t iface) (jrec-method t name)))
+        ((jreify? t) (and (reify-isa? t iface) (reify-method-ref t name)))
+        (else #f)))
 
 (define (jolt-persistent! t)
   (cond
@@ -307,7 +311,7 @@
           (let ((buf (jolt-transient-buf t)))
             (make-proved-pset (make-pmap (if (enode? buf) (enode-freeze buf) buf) (jolt-transient-n t))
                               (eq? active stable-set-marker)))))))
-    ((jrec-trans-method t "persistent") => (lambda (m) (jolt-invoke m t)))
+    ((user-trans-method t "clojure.lang.ITransientCollection" "persistent") => (lambda (m) (jolt-invoke m t)))
     (else (jolt-trans-check t "persistent!"))))
 
 ;; --- in-place mutation -------------------------------------------------------
@@ -448,7 +452,7 @@
        ((set) (tset-put! t x) t)
        ((map) (tmap-conj-entry! t x) t)
        ((fun) (fun-conj t x))))
-    ((jrec-trans-method t "conj") => (lambda (m) (jolt-invoke m t x)))
+    ((user-trans-method t "clojure.lang.ITransientCollection" "conj") => (lambda (m) (jolt-invoke m t x)))
     (else (jolt-trans-check t "conj!") t)))
 (define jolt-conj!
   (case-lambda
@@ -473,7 +477,7 @@
        ((vec) (tvec-assoc1! t k v) t)
        ((fun) (fun-shape-check t "assoc!" 'map 'vec) (make-fun-transient (jolt-assoc (fun-coll! t) k v)))
        (else (jolt-trans-cast-throw t "assoc!"))))
-    ((jrec-trans-method t "assoc") => (lambda (m) (jolt-invoke m t k v)))
+    ((user-trans-method t "clojure.lang.ITransientAssociative" "assoc") => (lambda (m) (jolt-invoke m t k v)))
     (else (jolt-trans-check t "assoc!") t)))
 (define jolt-assoc!
   (case-lambda
@@ -483,7 +487,7 @@
     ((t k1 v1 k2 v2) (jolt-assoc-one! (jolt-assoc-one! t k1 v1) k2 v2))
     ((t . kvs0)
      (cond
-       ((jrec-trans-method t "assoc")
+       ((user-trans-method t "clojure.lang.ITransientAssociative" "assoc")
         => (lambda (m)
              (let ((kvs (assoc-pad kvs0)))
                (when (odd? (length kvs))
@@ -510,7 +514,7 @@
   (cond
     ((null? ks)
      (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/dissoc!"))
-    ((jrec-trans-method t "without")
+    ((user-trans-method t "clojure.lang.ITransientMap" "without")
      => (lambda (m) (fold-left (lambda (acc k) (jolt-invoke m acc k)) t ks)))
     (else
   (jolt-trans-check t "dissoc!")
@@ -520,7 +524,7 @@
     (else (jolt-trans-cast-throw t "dissoc!"))))))
 (define (jolt-disj! t . xs)
   (cond
-    ((jrec-trans-method t "disjoin")
+    ((user-trans-method t "clojure.lang.ITransientSet" "disjoin")
      => (lambda (m) (fold-left (lambda (acc x) (jolt-invoke m acc x)) t xs)))
     (else
   (jolt-trans-check t "disj!")
@@ -530,7 +534,7 @@
     (else (jolt-trans-cast-throw t "disj!"))))))
 (define (jolt-pop! t)
   (cond
-    ((jrec-trans-method t "pop") => (lambda (m) (jolt-invoke m t)))
+    ((user-trans-method t "clojure.lang.ITransientVector" "pop") => (lambda (m) (jolt-invoke m t)))
     (else
   (jolt-trans-check t "pop!")
   (case (jolt-transient-kind t)
