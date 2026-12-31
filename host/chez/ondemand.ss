@@ -4330,6 +4330,23 @@
                                   (jolt-truthy? (jolt-invoke iar (->num (length args)))))
                               (list (apply jolt-invoke inl args)))))))))))
 
+;; (HEAD . ARGS), a call of more than two arguments to an op clojure.core inlines as
+;; left-nested pairs, as those pairs, or #f when one call answers the same: no argument
+;; from the third on is a form whose evaluation could show that it comes after the
+;; first pair's (jolt.op-registry :paired?, calls.clj paired-call).
+(define od-op-registry (var-deref "jolt.op-registry" "op-registry"))
+(define od-kw-paired? (keyword #f "paired?"))
+(define (od-paired-form actx head args)
+  (and (pair? args) (pair? (cdr args)) (pair? (cddr args))
+       (exists (lambda (a) (or (cseq? a) (jolt-lazyseq? a) (pvec? a) (hc-map? a) (hc-set? a))) (cddr args))
+       (let ((cell (hc-resolve-cell actx head)))
+         (and cell (string=? (var-cell-ns cell) "clojure.core")
+              (jolt-truthy? (jolt-get (jolt-get od-op-registry (var-cell-name cell) jolt-nil)
+                                      od-kw-paired? jolt-nil))
+              (fold-left (lambda (acc a) (jolt-list head acc a))
+                         (jolt-list head (car args) (cadr args))
+                         (cddr args))))))
+
 ;; F, FORM's code, recording FORM's position as the current site as it runs, as
 ;; the back end brackets it (backend_scheme.clj emit): a throw leaves the innermost
 ;; unfinished one there for the CompilerException the load or eval raises
@@ -4595,6 +4612,10 @@
             ((and is-sym? (not shadowed?) (od-var-inline actx cctx head args))
              => (lambda (hit)
                   (od-compile (car hit) cctx env next-slot max-box recur-target tail?)))
+
+            ((and is-sym? (not shadowed?) (od-paired-form actx head args))
+             => (lambda (pairs)
+                  (od-compile pairs cctx env next-slot max-box recur-target tail?)))
 
             ;; 8. Direct symbol call (native core op, protocol call, var call, or Class/static)
             ((and is-sym? (not shadowed?))

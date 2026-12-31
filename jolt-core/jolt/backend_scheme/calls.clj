@@ -191,6 +191,24 @@
       (and arity-ok (not (arity-ok nargs))) nil
       :else op)))
 
+;; NODE, a call of more than two arguments to an op clojure.core inlines as
+;; left-nested pairs (op-registry :paired?), as those pairs: in (op a b c), c is
+;; evaluated once (op a b) has answered, and not at all if that raises. nil when one
+;; call answers the same: it has a native form, which folds its operands in pairs, and
+;; no operand from the third on has an effect. Nor does the order show over flonums,
+;; whose ops raise nothing. A division's :div-prim has a flag for each pair.
+;; The registry map itself is read, and not a table derived from it, since the stage0
+;; seed's op-registry has no such table to resolve.
+(defn paired-call [node]
+  (let [f (:fn node) args (:args node) n (count args)]
+    (when (and (> n 2) (= :var (:op f)) (= "clojure.core" (:ns f)) (not= :double (:num-kind node))
+               (:paired? (get op-registry/op-registry (:name f)))
+               (not (and (native-op f n) (every? side-effect-free? (drop 2 args)))))
+      (reduce (fn [acc i]
+                (cond-> (assoc node :args [acc (nth args i)])
+                  (:div-prim node) (assoc :div-prim [(nth (:div-prim node) (dec i))])))
+              (first args) (range 1 n)))))
+
 ;; IFn dispatch for a LITERAL callee (Clojure's "value as fn"): a keyword looks
 ;; itself up in its arg; a map/set/vector literal looks up its arg. Only at an
 ;; arity the callee's invoke has — Keyword and APersistentMap take one or two
