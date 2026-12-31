@@ -1153,41 +1153,50 @@
 (define (jolt-str-last-index-of s needle)
   (if (str-unmatchable-code? needle) -1 (str-last-index-of s (str-needle needle))))
 (define (jolt-str-strip s left? right?) (str-strip s left? right?))
-(define (jolt-str-to-char-array s)
-  ;; na-char-array reads nil as an empty seq, but the JVM throws NPE here.
-  (if (jolt-nil? s)
-      (throw-jvm 'NullPointerException "Cannot invoke \"toCharArray\" because the target is null")
-      (na-char-array (jolt-str-self s))))
-;; T, the receiver of a String method the compiler calls directly from a hint. For
-;; the methods whose code would answer something for a value that is no string.
-(define (jolt-str-self t)
-  (if (string? t) t (jolt-cast-throw t "java.lang.String" (jolt-null-invoke "String.toString()" "s"))))
-;; A String method with no direct form of its own (backend_scheme/interop.clj), on
-;; a receiver the compiler takes for a String: it casts the receiver, as the
-;; JVM's compiled call does, where a call by name would look M up on whatever the
-;; hint lied about.
-(define (jolt-str-call t m . args)
-  (if (string? t)
-      (jolt-string-method m t args)
-      (jolt-cast-throw t "java.lang.String" (jolt-null-invoke (string-append "String." (jolt-str-call-sig m (length args))) "s"))))
-(define (jolt-str-call-sig m n)
-  (string-append m
-    (cond ((fx=? n 0) "()")
-          ((and (fx=? n 1) (member m '("substring" "codePointBefore"))) "(int)")
-          ((and (fx=? n 2) (member m '("codePointCount" "offsetByCodePoints"))) "(int, int)")
-          ((and (fx=? n 2) (string=? m "startsWith")) "(String, int)")
-          ((and (fx=? n 2) (string=? m "lastIndexOf")) "(String, int)")
-          ((string=? m "contentEquals") "(java.lang.CharSequence)")
-          (else "()"))))
-(define (jolt-str-substring-from t start)
-  (if (string? t)
-      (jolt-substr t (jolt->idx start) (string-length t))
-      (jolt-str-call t "substring" start)))
-;; .equals on a receiver hinted ^Keyword: Object's, so any receiver but nil has it
-(define (jolt-kw-equals? t a)
-  (if (jolt-nil? t)
-      (throw-jvm 'NullPointerException (jolt-null-invoke "Object.equals(Object)" "k"))
-      (eq? t a)))
+(define (jolt-str-to-char-array s) (na-char-array s))
+(define (jolt-str-substring-from s start) (jolt-substr s (jolt->idx start) (string-length s)))
+;; T, the receiver of a compiled call of METHOD of CLASS (symbols) with ARGS, is none:
+;; the JVM's cast of the receiver refuses a value of another class, and the call nil.
+;; LOCAL is what the program calls T.
+(define (jolt-receiver-fail t class method local . args)
+  (let ((local (class-munge-name (srcreg-strip-il local))))
+    (jolt-cast-throw t (symbol->string class)
+      (if (eq? method 'sym)   ; Keyword's field
+          (string-append "Cannot read field \"sym\" because \"" local "\" is null")
+          (jolt-null-invoke (jvm-method-text (symbol->string class) (symbol->string method) args) local)))))
+;; A method as such a message has it, "String.indexOf(String, int)": the JDK leaves out
+;; the package of String and Object. The parameters are the signature table's, or below.
+(define (jvm-method-text cls m args)
+  (define (short c)
+    (cond ((string=? c "java.lang.String") "String") ((string=? c "java.lang.Object") "Object") (else c)))
+  (let* ((sig (method-sig-pick cls m #f (apply jolt-vector (map jolt-class-name args))))
+         (ps (if (vector? sig) (map short (vector-ref sig 2)) (string-method-params m args))))
+    (string-append (short cls) "." m "("
+                   (if (null? ps) "" (fold-left (lambda (s p) (string-append s ", " p)) (car ps) (cdr ps)))
+                   ")")))
+;; The methods called directly that the signature table does not list, since a call of
+;; one casts no argument, each with its parameters.
+(define string-methods-params
+  '(("charAt" "int") ("codePointAt" "int") ("codePointBefore" "int") ("codePointCount" "int" "int")
+    ("compareToIgnoreCase" "String") ("contains" "java.lang.CharSequence")
+    ("contentEquals" "java.lang.CharSequence") ("endsWith" "String") ("equals" "Object")
+    ("equalsIgnoreCase" "String") ("formatted" "Object[]") ("getBytes" "String")
+    ("getChars" "int" "int" "char[]" "int") ("indexOf" "String") ("indexOf" "String" "int")
+    ("lastIndexOf" "String") ("lastIndexOf" "String" "int") ("matches" "String")
+    ("offsetByCodePoints" "int" "int") ("regionMatches" "int" "String" "int" "int")
+    ("regionMatches" "boolean" "int" "String" "int" "int") ("repeat" "int")
+    ("replace" "java.lang.CharSequence" "java.lang.CharSequence") ("replaceAll" "String" "String")
+    ("replaceFirst" "String" "String") ("split" "String") ("split" "String" "int")
+    ("startsWith" "String") ("startsWith" "String" "int") ("subSequence" "int" "int")
+    ("substring" "int") ("substring" "int" "int") ("toLowerCase" "java.util.Locale")
+    ("toUpperCase" "java.util.Locale")))
+(define (string-method-params m args)
+  (let ((row (find (lambda (row) (and (string=? (car row) m) (fx=? (length (cdr row)) (length args))))
+                   string-methods-params)))
+    (cond ((not row) '())
+          ;; indexOf and lastIndexOf take a code point too
+          ((and (pair? args) (number? (car args)) (string=? (cadr row) "String")) (cons "int" (cddr row)))
+          (else (cdr row)))))
 ;; String.intern: one canonical object per content, the JVM's string pool. An
 ;; ephemeron table, because the entry's value is its own key and an ordinary
 ;; weak table would keep every interned string alive through that value. Lookup
@@ -1201,14 +1210,13 @@
 (define (str-intern=? a b) (and (string? a) (string? b) (string=? a b)))
 (define jolt-str-intern-pool (make-ephemeron-hashtable str-intern-hash str-intern=?))
 (define jolt-str-intern-mu (make-mutex))
-(define (jolt-str-intern s0)
-  (define s (jolt-str-self s0))
+(define (jolt-str-intern s)
   (or (hashtable-ref jolt-str-intern-pool s #f)
       (jolt-with-mutex jolt-str-intern-mu
         (or (hashtable-ref jolt-str-intern-pool s #f)
             (begin (hashtable-set! jolt-str-intern-pool s s) s)))))
 (define (jolt-str-get-bytes s cs) (na-byte-array (charset-encode-bv s cs)))
-(define (jolt-str-matches? s pat) (if (irregex-match (str-irx pat) (jolt-str-self s)) #t #f))
+(define (jolt-str-matches? s pat) (if (irregex-match (str-irx pat) s) #t #f))
 (define (jolt-str-replace-all s pat repl) (re-replace (str-irx pat) s repl #t))
 (define (jolt-str-replace-first s pat repl) (re-replace (str-irx pat) s repl #f))
 ;; re-split, not irregex-split: irregex-split collapses an empty field, so

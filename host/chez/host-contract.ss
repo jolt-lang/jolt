@@ -642,7 +642,7 @@
 ;; Compiler.eval never does (a macro with an effect saw it twice). Bound by
 ;; jolt-compile-eval-form* around one form's analysis, so a nested compile
 ;; shadows it; only a top-level expansion (no locals in &env) is ever in it.
-(define hc-probe-expansions (make-thread-parameter '()))
+(define hc-probe-expansions (sa-make-fresh-parameter '()))
 ;; Expansions recorded by an aborted on-demand compile attempt (ondemand.ss)
 ;; so its fallback compilation replays them once (in FIFO order, matched by eq?
 ;; on `form`, or by normalized form+meta when an enclosing core macro
@@ -650,12 +650,12 @@
 ;; side-effecting macro expanders a second time. Holds #f outside an on-demand
 ;; fallback (zero cost when JOLT_ON_DEMAND is unset) or a box containing a list
 ;; of #(raw-form norm-form-or-#f expansion) entries.
-(define hc-replay-expansions (make-thread-parameter #f))
+(define hc-replay-expansions (sa-make-fresh-parameter #f))
 ;; The constants an on-demand fn already made, while the compiler takes it over
 ;; (ondemand.ss od-tier-compile): #(form local used?) for each, where LOCAL names a
 ;; parameter the constant is passed in. The analyzer reads FORM, by eq?, as that
 ;; local, so compiled code answers the object on-demand code did. '() otherwise.
-(define hc-replay-consts (make-thread-parameter '()))
+(define hc-replay-consts (sa-make-fresh-parameter '()))
 (define (hc-replayed-const form)
   (let loop ((bs (hc-replay-consts)))
     (cond ((null? bs) jolt-nil)
@@ -822,9 +822,21 @@
 ;; a clojure.core var, so resolve-global tags them :var — this predicate lets the
 ;; analyzer still treat `(. Long parseLong x)` as a static call, mirroring the
 ;; `(Long/parseLong x)` slash form.
-(define (hc-host-class-name? nm)
-  (or (hc-fq-class-name? nm)
-      (host-class-registered? nm)))
+;;
+;; So does the name of a type the namespace neither defines nor imports, which
+;; lookup-class (java/host-static.ss) answers with the type of that name defined
+;; last.
+;;
+;; Asked with a ctx, whether NM names a class THERE: a name the namespace maps to a
+;; var is the var's value, as in the JVM's HostExpr.maybeClass.
+(define hc-host-class-name?
+  (case-lambda
+    ((nm)
+     (or (hc-fq-class-name? nm)
+         (host-class-registered? nm)
+         (and (chez-deftype-simple->tag nm) #t)))
+    ((ctx nm)
+     (and (hc-host-class-name? nm) (not (ns-value-name? (hc-current-ns ctx) nm))))))
 
 ;; The other side of that line, for a DOTTED name: dotted, with a LOWERCASE
 ;; segment after the last dot — jolt.host, clojure.string. That is what a
@@ -886,18 +898,10 @@
 ;; late binding the miss then reports at the call. So does jolt.host in every
 ;; walk: which of its vars exist depends on the host files a boot loaded, and its
 ;; guard is the static one (jolt-host-manifest.txt).
-(define hc-compiling-to-run (make-thread-parameter #f))
+(define hc-compiling-to-run (sa-make-fresh-parameter #f))
 (define (hc-late-bound-namespace? ctx target)
   (or (not (hc-compiling-to-run))
       (string=? target "jolt.host")))
-
-;; The deftype tag a dotted name spells -- the tag itself (my-ns.t.rec-x), the
-;; JVM's class name (my_ns.t.rec-x) or the fully munged one -- else #f.
-(define (hc-deftype-dotted-tag nm)
-  (and (let loop ((i (fx- (string-length nm) 1)))
-         (and (fx>=? i 0) (or (char=? (string-ref nm i) #\.) (loop (fx- i 1)))))
-       (let ((c (if (hashtable-ref chez-deftype-tag-set nm #f) nm (jch-registered-name nm))))
-         (and c (hashtable-ref chez-deftype-tag-set c #f) c))))
 
 ;; An array class token (including a JVM descriptor such as [Ljava.lang.String;
 ;; or [I) is supplied when its component class is, primitives always being
@@ -928,7 +932,7 @@
   (let* ((reg (jch-registered-name nm))
          (reg (and reg (not (string=? reg nm)) reg)))
     (define (known? n)
-      (or (hc-deftype-dotted-tag n)
+      (or (deftype-tag-of-name n)
           (jch-known-exact? n)
           (jch-interface? n)
           (jch-jdk-class? n)
@@ -995,7 +999,7 @@
           ;; a dotted name that names a deftype/defrecord whatever its case: a
           ;; lowercase type name has no Capitalized last segment to go by, and
           ;; `exception-record in a macro is clj_commons.slingshot_test.exception-record
-          ((hc-deftype-dotted-tag nm)
+          ((deftype-tag-of-name nm)
            => (lambda (dtag) (jolt-hash-map hc-kw-kind hc-kw-class hc-kw-name dtag)))
           ;; a bare Capitalized name that names a registered host class — an
           ;; imported short name (`(:import [java.time ZonedDateTime])` then
@@ -1286,44 +1290,39 @@
 (define (hc-record-ctor-key ctx name)
   (let ((nm (hc-record-tag-name name)))
     (or (and nm (chez-find-ctor-key nm (hc-current-ns ctx))) jolt-nil)))
-;; The fully-qualified deftype tag ("ns.Name") IFF `class` names a deftype DEFINED
-;; in the ctx's compile ns — the analyzer qualifies a bare (Name. …) to it, so a
-;; deftype doesn't shadow a same-named built-in host class in an unrelated ns
-;; (rewrite-clj imports java.io.PushbackReader; tools.reader defines its own). Strict:
-;; only this ns's own def (the preferred shape key) counts, not the global
-;; simple-name fallback, so a ns that merely uses the built-in resolves nil.
+;; The class the compile namespace maps CLASS to, by its registered name, or nil when
+;; it maps the name to none -- what a constructor, a static, a dot form or an array
+;; symbol means by it, as Compiler.maybeResolveIn does. A type the namespace
+;; defines and one it imports are two ways to have the mapping (protocols.ss
+;; ns-class-name): tools.reader's PushbackReader is its own, rewrite-clj's is
+;; java.io's, whichever loaded last. A name with a dot is a class in full, and
+;; alias/Name the type of the namespace the alias names (SCI builds
+;; sci.impl.types/Reified this way).
+;;
+;; A default import (Math, String) answers nil unless the namespace has another
+;; class by the name: every namespace has it, imported again or not, and the
+;; compiler's tables know it by its simple name.
+(define (hc-type-of-factory ns name)
+  ;; a type whose definition is analyzed and has not run has its shape alone
+  (and (hashtable-ref chez-record-shapes-tbl (string-append ns "/->" name) #f)
+       (string-append ns "." name)))
 (define (hc-deftype-ctor-class ctx class)
   (let* ((nm (jolt-str-render-one class))
          (cns (hc-current-ns ctx))
-         ;; a QUALIFIED ctor (ns/Name. or alias/Name., a cross-ns deftype — SCI
-         ;; builds sci.impl.types/Reified this way) resolves the ns segment (an
-         ;; alias -> its real ns) and looks the factory up there; a bare Name.
-         ;; resolves against THIS ns (a deftype named like a host class stays local).
-         (slash (let loop ((i 0))
-                  (cond ((fx>=? i (string-length nm)) #f)
-                        ((char=? (string-ref nm i) #\/) i)
-                        (else (loop (fx+ i 1))))))
-         (rns (if slash
-                  (let ((seg (substring nm 0 slash)))
-                    (or (chez-resolve-alias cns seg) seg))
-                  cns))
-         (base (if slash (substring nm (fx+ slash 1) (string-length nm)) nm))
-         (key (string-append rns "/->" base)))
-    (if (hashtable-ref chez-record-shapes-tbl key #f)
-        (string-append rns "." base)
+         (slash (proto-str-index nm #\/)))
+    (or (if slash
+            (let ((seg (substring nm 0 slash)))
+              (hc-type-of-factory (or (chez-resolve-alias cns seg) seg)
+                                  (substring nm (fx+ slash 1) (string-length nm))))
+            (or (deftype-tag-of-name nm)
+                (let ((c (ns-class-name cns nm)))
+                  (and c (not (equal? c (jolt-default-import-fqn nm))) c))
+                (hc-type-of-factory cns nm)))
         jolt-nil)))
-;; The deftype tag NS's var NAME names: the type's own var (its constructor), or an
-;; import of it (its class); anything else is nil. How a hint written with the
-;; type's simple name finds its class.
+;; The class NS's var NAME names: a type of NS's, or what an import holds; nil for
+;; any other var. How a hint written with a simple name finds its class.
 (define (hc-deftype-var-class ns name)
-  (cond
-    ((hashtable-ref chez-record-shapes-tbl (string-append ns "/->" name) #f)
-     (string-append ns "." name))
-    ((var-cell-lookup ns name)
-     => (lambda (cell)
-          (let ((v (var-cell-root cell)))
-            (or (and (jclass? v) (hc-deftype-dotted-tag (jclass-name v))) jolt-nil))))
-    (else jolt-nil)))
+  (or (ns-class-name ns name) (hc-type-of-factory ns name) jolt-nil))
 ;; record + protocol-method shapes for the inference, from the runtime registries
 ;; (records.ss) populated as deftype/defprotocol forms load.
 (define (hc-record-field-kw? kw) (chez-record-field-kw? kw))
@@ -1344,7 +1343,7 @@
 ;; to the same closed-world commitment (#1377). A thread parameter, not a global:
 ;; *compiler-options* is a dynamic var, so two threads loading code can ask for
 ;; different linkage, and the build flags above must not leak into either.
-(define hc-form-direct-link (make-thread-parameter #f))
+(define hc-form-direct-link (sa-make-fresh-parameter #f))
 ;; Does the current thread's *compiler-options* ask for direct linking?
 (define hc-kw-direct-linking (keyword #f "direct-linking"))
 (define hc-read-compiler-options (hc-var-reader "clojure.core" "*compiler-options*"))
@@ -1383,7 +1382,7 @@
 ;; under the default trace names every fn as it ran.
 (define hc-guarded-inline-on #f)
 (define (set-guarded-inline-flag! on) (set! hc-guarded-inline-on on))
-(define hc-form-guarded (make-thread-parameter #f))
+(define hc-form-guarded (sa-make-fresh-parameter #f))
 (define (hc-guarded-inline? ctx)
   (and (hc-form-guarded) (not (hc-inline-enabled? ctx))))
 ;; Either kind of runtime-spine splicing: direct-linked forms, or guarded ones.

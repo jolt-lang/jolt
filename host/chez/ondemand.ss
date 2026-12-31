@@ -276,7 +276,7 @@
                    ((2) '("startsWith" "lastIndexOf" "codePointCount" "offsetByCodePoints"))
                    ((4) '("getChars"))
                    (else '())))
-       (lambda (t . as) (apply jolt-str-call t m as))))
+       (lambda (t . as) (jolt-string-method m t as))))
 (define (od-keyword-direct-proc m n)
   (case n
     ((0)
@@ -3058,10 +3058,7 @@
                       ((eq? k od-kw-arglists)
                        (jolt-assoc1 acc k (od-quoted cctx (od-unquote-arglists v))))
                       ((eq? k od-kw-tag)
-                       (let* ((tn (cond ((symbol-t? v) (symbol-t-name v))
-                                        ((string? v) v)
-                                        (else #f)))
-                              (c (and tn (resolve-class-hint tn))))
+                       (let ((c (od-tag->fqn cctx v)))
                          (jolt-assoc1 acc k (if (string? c) (jolt-class-for c) (od-quoted cctx v)))))
                       ((ce-static-datum? v)
                        (jolt-assoc1 acc k v))
@@ -3286,17 +3283,19 @@
   (and (fx>? argc 0) (string? cls)
        (let ((c (resolve-class-hint cls)))
          (method-sig-registered? (if (string? c) c cls) m #t argc))))
-;; Resolve a class tag symbol/string to its canonical FQN string, or 'unknown.
-(define (od-tag->fqn tag)
-  (let* ((nm (cond ((string? tag) tag)
-                   ((symbol-t? tag) (and (jolt-nil? (hc-sym-ns tag)) (symbol-t-name tag)))
-                   (else #f)))
-         (c (and nm (resolve-class-hint nm))))
-    (if (string? c) c 'unknown)))
+;; Resolve a class tag symbol/string to its canonical FQN string, or 'unknown: the
+;; class the namespace maps it to, else the host's of that name, as
+;; jolt.analyzer.hints/tag-class does.
+(define (od-tag->fqn cctx tag)
+  (let ((nm (cond ((string? tag) tag)
+                  ((symbol-t? tag) (and (jolt-nil? (hc-sym-ns tag)) (symbol-t-name tag)))
+                  (else #f))))
+    (or (and nm (or (ns-class-name (od-cctx-ns cctx) nm) (resolve-class-hint nm)))
+        'unknown)))
 ;; The class of the static field SYM names, System/out, as the compiler types it, or #f.
-(define (od-static-field-class sym)
+(define (od-static-field-class cctx sym)
   (and (not (jolt-nil? (hc-sym-ns sym)))
-       (let* ((c (resolve-class-hint (hc-sym-ns sym)))
+       (let* ((c (od-tag->fqn cctx (hc-sym-ns sym)))
               (r (and (string? c) (method-call-class c (symbol-t-name sym) #t 0))))
          (and (string? r) r))))
 ;; The receiver's known class FQN string, 'unknown when the compiler might know
@@ -3313,9 +3312,9 @@
                           (if (pmap? m)
                               (let ((vt (jolt-get m od-kw-tag jolt-nil)))
                                 (and (not (jolt-nil? vt)) vt))
-                              (and (not c) (od-static-field-class target)))))))))
-       (and t (od-tag->fqn t))))
-    ((od-ctor-class-form target) => od-tag->fqn)
+                              (and (not c) (od-static-field-class cctx target)))))))))
+       (and t (od-tag->fqn cctx t))))
+    ((od-ctor-class-form target) => (lambda (c) (od-tag->fqn cctx c)))
     (else 'unknown)))
 ;; Has CELL no :tag, on the var or an arglist? What it holds and what a call of it
 ;; answers are Objects to the compiler then.
@@ -3362,9 +3361,7 @@
     (else #f)))
 ;; The one-argument member the compiler emits for a receiver it knows to be a CLS
 ;; (jolt.backend-scheme.interop), as a procedure of receiver and argument, when
-;; the argument needs no cast; else #f. The receiver may still be anything a hint
-;; lied about, or nil: these refuse it as compiled code does, where a call by name
-;; would read a map's key.
+;; the argument needs no cast; else #f.
 (define (od-known-member cls m arg-forms cctx env)
   (and (fx=? (length arg-forms) 1)
        (or (and (string=? m "append")
@@ -3390,34 +3387,45 @@
                                   (not (and (jolt-nil? (hc-sym-ns h)) (od-env-local env (symbol-t-name h))))
                                   (od-core-sym? (od-cctx-actx cctx) h "str"))))))
                 string-append))))
-;; The member the compiler emits, from a hint alone, for a receiver of class CLS, or
-;; #f. It casts the receiver, so one the hint lied about is refused, as there.
-(define (od-hinted-member cls m n)
-  (define (checked direct ok? name)
-    (define (recv t)
-      (if (ok? t)
-          t
-          (jolt-cast-throw t cls (jolt-null-invoke (string-append name "." (jolt-str-call-sig m n)) "target"))))
-    (and direct
-         (case n
-           ((0) (lambda (t) (direct (recv t))))
-           ((1) (lambda (t a) (direct (recv t) a)))
-           ((2) (lambda (t a b) (direct (recv t) a b)))
-           (else (lambda (t . as) (apply direct (recv t) as))))))
+;; The member the compiler emits for a receiver of class CLS, a String, Keyword or
+;; string builder, or #f; KNOWN is od-known-member's. The receiver may still be nil, or
+;; anything a hint is wrong about, so it is tested as in compiled code (rt.ss
+;; jolt-hinted-call/i), where a call by name would read a map's key. LOCAL is what the
+;; program calls it.
+(define (od-hinted-member cls m n local known)
+  (define (checked ok? cls direct)
+    (let ((class (string->symbol cls)) (method (string->symbol m)))
+      (and direct
+           (case n
+             ((0) (lambda (t) (if (ok? t) (direct t) (jolt-receiver-fail t class method local))))
+             ((1) (lambda (t a) (if (ok? t) (direct t a) (jolt-receiver-fail t class method local a))))
+             ((2) (lambda (t a b) (if (ok? t) (direct t a b) (jolt-receiver-fail t class method local a b))))
+             (else (lambda (t . as)
+                     (if (ok? t) (apply direct t as) (apply jolt-receiver-fail t class method local as))))))))
   (cond
     ((not (string? cls)) #f)
     ((string=? cls "java.lang.String")
-     (or (checked (od-string-direct-proc m n) string? "String") (od-string-named-proc m n)))
-    ((and (string=? cls "clojure.lang.Keyword") (string=? m "equals")) (and (fx=? n 1) jolt-kw-equals?))
-    ((string=? cls "clojure.lang.Keyword") (checked (od-keyword-direct-proc m n) keyword-t? "Keyword"))
-    ((string=? cls "java.lang.StringBuilder")
-     (and (fxzero? n)
-          (cond ((string=? m "toString") sb-str) ((string=? m "length") sb-length) (else #f))))
+     (checked string? cls (or known (od-string-direct-proc m n) (od-string-named-proc m n))))
+    ;; Object's, so a value that is no keyword has it too
+    ((and (string=? cls "clojure.lang.Keyword") (string=? m "equals") (fx=? n 1))
+     (checked jolt-some?-fn "java.lang.Object"
+              (lambda (t a) (if (keyword-t? t) (eq? t a) (record-method-dispatch t m (jolt-vector a))))))
+    ((string=? cls "clojure.lang.Keyword") (checked keyword-t? cls (od-keyword-direct-proc m n)))
+    ((member cls '("java.lang.StringBuilder" "java.lang.StringBuffer"))
+     (checked jolt-some?-fn cls
+              (or known
+                  (and (fxzero? n)
+                       (string=? cls "java.lang.StringBuilder")
+                       (cond ((string=? m "toString") sb-str) ((string=? m "length") sb-length) (else #f))))))
     (else #f)))
 (define (od-compile-host-call m target-form arg-forms cctx env next-slot max-box)
   (let* ((rcls (od-receiver-class cctx env target-form))
          (argc (length arg-forms))
-         (known (od-known-member rcls m arg-forms cctx env)))
+         (known (od-known-member rcls m arg-forms cctx env))
+         (local (if (and (symbol-t? target-form) (jolt-nil? (hc-sym-ns target-form))
+                         (od-env-local env (symbol-t-name target-form)))
+                    (symbol-t-name target-form)
+                    "target")))
     (when (and rcls
                (not known)
                (or (string=? m "sym")
@@ -3425,8 +3433,8 @@
                        (and (fx>? argc 0) (method-sig-registered? rcls m #f argc))
                        (od-instance-sig? m argc))))
       (od-punt! cctx 'resolved-method))
-    (od-compile-member m (or known (od-hinted-member rcls m argc)) target-form arg-forms cctx env next-slot max-box)))
-;; KNOWN is the member itself (od-known-member), or #f to find it by name.
+    (od-compile-member m (od-hinted-member rcls m argc local known) target-form arg-forms cctx env next-slot max-box)))
+;; KNOWN is the member itself (od-hinted-member), or #f to find it by name.
 (define (od-compile-member m known target-form arg-forms cctx env next-slot max-box)
   (let* ((target-fn (od-compile target-form cctx env next-slot max-box #f #f))
          (avec (od-compile-arg-list arg-forms cctx env next-slot max-box))
@@ -3495,7 +3503,7 @@
   (let ((own (hc-deftype-ctor-class actx sns)))
     (cond
       ((string? own) own)
-      ((hc-host-class-name? sns) sns)
+      ((hc-host-class-name? actx sns) sns)
       (else
        (let ((target (hc-namespace-for actx sns)))
          (cond
@@ -3534,13 +3542,7 @@
        (let ((nm (symbol-t-name target)))
          (cond
            ((let ((own (hc-deftype-ctor-class actx nm))) (and (string? own) own)))
-           ((hc-host-class-name? nm) nm)
-           ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
-                 (host-class-has-statics? nm))
-            nm)
-           ((and (fx>? (string-length nm) 0) (char-upper-case? (string-ref nm 0))
-                 (chez-deftype-simple->tag nm))
-            => (lambda (dtag) dtag))
+           ((hc-host-class-name? actx nm) nm)
            (else #f)))))
 
 (define (od-compile-dot items cctx env next-slot max-box)
@@ -3898,7 +3900,7 @@
       ;; Only the compiler knows a host member's actual return type.
       ((eq? kind 'boolean)
        (or (and bare? (fx>? (string-length nm) 0) (char=? (string-ref nm 0) #\.))
-           (and (not bare?) (hc-host-class-name? ns))
+           (and (not bare?) (hc-host-class-name? actx ns))
            (member nm '("boolean" "nil?" "zero?" "pos?" "neg?" "NaN?" "infinite?" "reduced?"
                         "instance?" "instance-check" "identical?" "=" "==" "<" "<=" ">" ">="))
            (and (string=? nm "if") (fx=? (length args) 3)

@@ -26,6 +26,78 @@
 ;; (the bare-directory smoke caught it). Runtime files never import; the
 ;; top level already sees (chezscheme), including under chez --script.
 
+;; ---- parameters: what a new thread starts with -------------------------------
+;; A Chez thread starts with a copy of its creator's thread parameters, and most
+;; of the runtime's hold what is true only while some call runs (the bindings, the
+;; transaction, the file being loaded, a reader's options) or what one thread owns
+;; (a cache, a scratch buffer). A pool's worker or a fiber carrier created in the
+;; middle of that call would keep the copy for the life of the process. So a
+;; parameter says, where it is made, which threads its value is for, and
+;; host/chez/thread-param-check.sh fails on one that does not:
+;;
+;; (sa-make-fresh-parameter v) or (sa-make-fresh-parameter v start)
+;;   a value per thread; a new thread starts at START, which is V unless given.
+;; (sa-make-inherited-parameter v "why")
+;;   a value per thread; a new thread starts at its creator's. WHY says what
+;;   needs that.
+;; (sa-make-process-parameter v "why")
+;;   one value for all threads, so a parameterize on one is seen by the others.
+;;   WHY says why that is right.
+;;
+;; sa-fresh-parameters holds (parameter . start) for the first kind, newest first.
+;; It only ever grows, by a CAS: a host file that loads on first use makes its
+;; parameters on whatever thread that is.
+(define sa-fresh-parameters (box '()))
+(define sa-make-fresh-parameter
+  (case-lambda
+    ((v) (sa-make-fresh-parameter v v))
+    ((v start)
+     (let ((p (make-thread-parameter v)))
+       (let retry ()
+         (let ((old (unbox sa-fresh-parameters)))
+           (unless (box-cas! sa-fresh-parameters old (cons (cons p start) old)) (retry))))
+       p))))
+(define-syntax sa-make-inherited-parameter
+  (lambda (x)
+    (syntax-case x ()
+      ((_ v why) (string? (syntax->datum #'why)) #'(make-thread-parameter v)))))
+(define-syntax sa-make-process-parameter
+  (lambda (x)
+    (syntax-case x ()
+      ((_ v why) (string? (syntax->datum #'why)) #'(make-parameter v)))))
+
+;; (sa-adopt-thread!) -> void
+;; Give this thread its own starting values, the first time it is called on it:
+;; every fresh parameter at its start, and the current ports at the console (a
+;; thread inherits no output redirect; a with-out-str reaches one only through a
+;; conveyed *out* binding). A thread is known by its id, which Chez never uses
+;; twice, against the id kept in sa-thread-owner: the copy a new thread has of it
+;; is some other thread's. Contract: every thread that runs host code calls it
+;; before anything that reads a parameter -- the fork seam (lazy-bridge.ss) for a
+;; thread jolt starts, the body of a foreign callable (java/ffi.ss) for one C
+;; started, which has the boot thread's values. Degradation: none.
+(define sa-thread-owner (sa-make-inherited-parameter (get-thread-id)
+                          "a copy names another thread, which is how a new one is told apart"))
+(define (sa-adopt-thread!)
+  (let ((id (get-thread-id)))
+    (unless (eq? id (sa-thread-owner))
+      (sa-thread-owner id)
+      (let loop ((l (unbox sa-fresh-parameters)))
+        (unless (null? l)
+          (let ((p (caar l)) (start (cdar l)))
+            ;; a write is several times a read, and most were never touched
+            (unless (eq? (p) start) (p start)))
+          (loop (cdr l))))
+      (current-output-port (console-output-port))
+      (current-error-port (console-error-port)))))
+;; (sa-call-with-adopted-thread thunk) -> thunk's values
+;; Run THUNK, the whole of a thread's work, with the thread adopted. Its own entry
+;; point because a target whose threads share their creator's parameter cells has
+;; to bind them around THUNK rather than assign them.
+(define (sa-call-with-adopted-thread thunk)
+  (sa-adopt-thread!)
+  (thunk))
+
 ;; (sa-run-process cmd transcoder) -> (values stdin stdout stderr pid)
 ;; Spawn CMD (a shell string) with block buffering and the given transcoder
 ;; (#f = binary), returning the four process ports and the pid. Contract: a
@@ -530,7 +602,8 @@
 ;; backtrace gate flips it to #f to prove that throw surfaces still carry
 ;; type+message while every introspect entry point returns empty/#f and the
 ;; backtrace renders without continuation frames.
-(define sa-introspect-enabled? (make-parameter #t))
+(define sa-introspect-enabled?
+  (sa-make-process-parameter #t "the gate that turns it off means the whole program"))
 
 ;; (sa-host-tag) -> string
 ;; The runtime's host tag (here Chez's machine type, e.g. "tarm64osx"). NAMING
@@ -891,17 +964,13 @@
           (else (loop (fx- d 1))))))
 (define sa-flonum-disp (sa-flonum-payload-disp 2.5))
 ;; Per-thread 8-byte scratch buffer for bit-cast writes (sa-bits->flonum,
-;; sa-s64->flonum, sa-flonum->f32-bits, sa-f32-bits->flonum). Keyed by
-;; get-thread-id in a thread parameter so a forked child allocates its own
-;; buffer on first use rather than sharing its parent's across OS threads.
-(define sa-bitcast-scratch (make-thread-parameter #f))
+;; sa-s64->flonum, sa-flonum->f32-bits, sa-f32-bits->flonum), made on first use.
+(define sa-bitcast-scratch (sa-make-fresh-parameter #f))
 (define (sa-bitcast-scratch-bv)
-  (let ((c (sa-bitcast-scratch)) (tid (get-thread-id)))
-    (if (and c (fx=? (car c) tid))
-        (cdr c)
-        (let ((bv (make-bytevector 8)))
-          (sa-bitcast-scratch (cons tid bv))
-          bv))))
+  (or (sa-bitcast-scratch)
+      (let ((bv (make-bytevector 8)))
+        (sa-bitcast-scratch bv)
+        bv)))
 ;; (sa-flonum->bits x) / (sa-bits->flonum b): binary64 pattern as an unsigned
 ;; 64-bit integer and back, with no per-call bytevector allocation. Reads pull
 ;; the 64-bit payload straight out of the flonum; writes go through this
@@ -2232,7 +2301,7 @@
 ;; Contract: the memory the calling thread's stack holds in bytes, monotone in depth,
 ;; within a few segments. Degradation: #f (cannot measure); the caller then
 ;; enforces nothing.
-(define sa-stack-memo (make-thread-parameter #f))   ; weak (segment . #(words link-box clength size))
+(define sa-stack-memo (sa-make-fresh-parameter #f))   ; weak (segment . #(words link-box clength size))
 (define sa-ptr-bytes (foreign-sizeof 'ptr))
 ;; the memory segment K holds, in words
 (define sa-segment-overhead-words (quotient 192 sa-ptr-bytes))

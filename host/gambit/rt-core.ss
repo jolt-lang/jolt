@@ -162,12 +162,12 @@
 ;; thrown value) so an uncaught error can walk the native frames back to a Clojure
 ;; stack trace (source-registry.ss). call/cc is paid only on a throw, never per
 ;; call; the captured k is walked, never invoked.
-(define jolt-throw-cont (make-thread-parameter #f))
+(define jolt-throw-cont (sa-make-fresh-parameter #f))
 ;; The site vreg's ('ns/fn' . line) pair as it stood AT the raise (R2, bead
 ;; jolt-knn8). Only tail sites write the vreg, so its live value can be a
 ;; returned call's residue — the reporter must see the throw-time snapshot,
 ;; validated against the callsite tables, never the live slot.
-(define jolt-throw-sitep (make-thread-parameter #f))
+(define jolt-throw-sitep (sa-make-fresh-parameter #f))
 
 ;; Cleared after a catch handler completes normally so the parked continuation
 ;; (and its captured frames) does not root live data until the next throw.
@@ -437,7 +437,7 @@
 ;; Mirrors of rt.ss's Compiler.load wrap state (compile-eval.ss
 ;; jolt-load-run-form): the load about to start, and wrapper -> the raise it
 ;; wraps, which the uncaught report and the position record follow.
-(define jolt-load-wrap (make-thread-parameter #f))
+(define jolt-load-wrap (sa-make-fresh-parameter #f))
 (define jolt-load-wrap-origins (make-weak-eq-hashtable))
 (define jolt-load-wrap-mutex (make-mutex))
 (define (jolt-load-wrap-origin raw)
@@ -639,7 +639,7 @@
   (set! var-table-unbound-miss-hook f))
 ;; Chez binds this to suppress lazy host-shim autoloading while attaching
 ;; declaration metadata. Gambit has no lazy host shims, but keeps the same seam.
-(define var-table-lazy-shim-autoload? (make-parameter #t))
+(define var-table-lazy-shim-autoload? (sa-make-process-parameter #t "nothing binds it on this target"))
 ;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
 ;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
 ;; Hooks chain, newest first: a miss stops at the first that loads, a listing
@@ -690,15 +690,6 @@
 ;; (class a-fn) — both shared files, both unbound here until this mirror.
 (define proc-name-mu (make-mutex))
 (define (proc-name-of v) (jolt-with-mutex proc-name-mu (hashtable-ref proc-name-tbl v #f)))
-;; Chez's console ports are the process streams, whatever current-output-port
-;; has been rebound to. lazy-bridge.ss resets a forked thread's current ports to
-;; them, so a thread forked inside a with-out-str does not keep the capture's
-;; port. Gambit has no such builtins: the ports current when the boot loads are
-;; the process's stdout and stderr, and they stand in for them.
-(define jolt-boot-output-port (current-output-port))
-(define jolt-boot-error-port (current-error-port))
-(define (console-output-port) jolt-boot-output-port)
-(define (console-error-port) jolt-boot-error-port)
 (define var-redefined-set (make-hashtable string-hash string=?))
 (define (var-redefined? ns name)
   (hashtable-contains? var-redefined-set (string-append ns "/" name)))
@@ -1002,7 +993,7 @@
   (unless plength-cell (set! plength-cell (jolt-var "clojure.core" "*print-length*")))
   (let ((v (jolt-var-get plength-cell)))
     (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
-(define jolt-print-depth (make-thread-parameter 0))
+(define jolt-print-depth (sa-make-fresh-parameter 0))
 ;; A collection at depth >= *print-level* renders as "#". The top-level collection
 ;; is depth 0, so *print-level* 0 collapses any collection, 1 keeps the outermost.
 (define (jolt-print-hash?)
@@ -1645,7 +1636,7 @@
 ;; gate stays #f and every var reads the unstamped 0, which is what Chez
 ;; answers outside a walk too. The parameter exists so the shared file's read
 ;; is a read, not an unbound global on the first `defn`.
-(define jolt-form-ordinal (make-parameter #f))
+(define jolt-form-ordinal (sa-make-process-parameter #f "nothing binds it on this target"))
 (define (var-def-ordinal ns name) 0)
 (define (var-def-visible-in-outer-frames? ns name) #t)
 ;; The macro half (host/chez/rt.ss jolt-macro-log): no build walk, so a macro's
@@ -1718,7 +1709,7 @@
 ;; by on this target, so fns keep the AFunction stand-in)
 (define (image-register-fn-class! . _) #f)
 ;; ...so whether an eval's literals register weakly is no question here
-(define fn-forms-transient? (make-thread-parameter #f))
+(define fn-forms-transient? (sa-make-fresh-parameter #f))
 (define (jolt-with-fn-forms-transient on? thunk) (thunk))
 ;; the source text a registration carries is (image-fn-form-src "..."): a
 ;; bytevector constant on chez, an inert argument here
@@ -1808,10 +1799,12 @@
 ;; deftype/defrecord registration calls: recorded in minimal tables (nothing on
 ;; this boot reads them back — no host interop), so definitions succeed.
 (define class-ctors-tbl (make-hashtable string-hash string=?))
-(define (register-class-ctor! tag ctor) (hashtable-set! class-ctors-tbl tag ctor))
+(define (register-class-ctor! tag ctor)
+  (short-class-owner! tag)
+  (hashtable-set! class-ctors-tbl tag ctor))
 ;; The analyzer's two class questions (host-contract.ss): a bare Capitalized
-;; name is a host class when a constructor is registered under it (a deftype,
-;; or the throwable ctors host-vars.ss derives); nothing here has statics.
+;; name is a host class when a constructor is registered under it (the throwable
+;; ctors host-statics.ss derives); nothing here has statics.
 (define (host-class-registered? nm) (and (hashtable-ref class-ctors-tbl nm #f) #t))
 (define (host-class-has-statics? nm) #f)
 ;; The Chez host autoloads a lazy class shim or library provider here
@@ -1821,7 +1814,7 @@
 ;; ...and a library's claim on a member of a runtime class (records-gambit.ss
 ;; dispatch-miss), so a missing member stays missing.
 (define (lib-method-autoload-key obj method-name) #f)
-(define lib-member-retrying (make-parameter #f))
+(define lib-member-retrying (sa-make-process-parameter #f "nothing binds it on this target"))
 ;; On Chez the two differ in whether the class is also recorded as one the host
 ;; provides (java/host-static.ss); there is no such registry here, so a deftype's
 ;; ctor takes the same write under the name protocols.ss calls.

@@ -85,9 +85,12 @@
 ;; Answered from the HOST tables and not the live ones: a class ANOTHER library
 ;; registered is still free to be declared — nothing has claimed it — and a
 ;; registration that just landed must not make itself the reason.
+;; Another package's class of the same simple name is not this one.
 (define (runtime-provides-class? name)
   (or (runtime-provides-spelling? name)
-      (runtime-provides-spelling? (short-class-name name))))
+      (let ((short (short-class-name name)))
+        (and (short-name-stands-for? short name)
+             (runtime-provides-spelling? short)))))
 ;; The same for one spelling exactly — what register-class-provider! asks of each
 ;; spelling of a claim.
 (define (runtime-provides-spelling? c)
@@ -1009,26 +1012,14 @@
 ;; members: list of (str . val/proc)
 (define (class-statics-merge! name members)
   (class-statics-write! name members #t))
-;; A deftype's or defrecord's own statics (create, getBasis), under its
-;; "ns.Name" tag in a table of its own. class-statics-merge! looks the tag up,
-;; misses, and merges into whatever the SIMPLE name already holds: a second
-;; ns's R took the first's table and replaced its create, so (a1.R/create m)
-;; built an a2.R, and a type named like a host class added its members to that
-;; class. The simple name follows the ctor table's rule (protocols.ss): it
-;; points at the newest user type's table, never over a host class's statics.
-(define user-type-statics-tables (make-weak-eq-hashtable))
+;; A deftype's or defrecord's own statics (create, getBasis), under its "ns.Name"
+;; tag alone: neither another namespace's type of that simple name nor a host class
+;; has them (lookup-class).
 (define (user-type-statics-merge! tag members)
   (jolt-with-mutex host-registry-mu
-    (let* ((short (short-class-name tag))
-           (h (or (hashtable-ref class-statics-tbl tag #f)
-                  (let ((h (make-hashtable string-hash string=?)))
-                    (hashtable-set! user-type-statics-tables h #t)
-                    h)))
-           (sh (hashtable-ref class-statics-tbl short #f)))
+    (let ((h (or (hashtable-ref class-statics-tbl tag #f)
+                 (make-hashtable string-hash string=?))))
       (hashtable-set! class-statics-tbl tag h)
-      (when (and (not (string=? short tag))
-                 (or (not sh) (hashtable-ref user-type-statics-tables sh #f)))
-        (hashtable-set! class-statics-tbl short h))
       (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members)
       (host-static-epoch-bump!))))
 ;; Replace members as they are (class-model.ss promotes Long/TYPE from a name to
@@ -1038,14 +1029,17 @@
 (define (class-statics-write! name members report?)
   (jolt-with-mutex host-registry-mu
     (let* ((short (short-class-name name))
+           ;; is the simple name's entry this class's, or another one's of that name
+           ;; (java.util.Date's, for java.sql.Date), which has a table of its own?
+           (shared? (or (string=? name short) (string=? (short-class-owner! name) name)))
            (h (or (hashtable-ref class-statics-tbl name #f)
-                  (hashtable-ref class-statics-tbl short #f)
+                  (and shared? (hashtable-ref class-statics-tbl short #f))
                   (make-hashtable string-hash string=?))))
       ;; Both the FQN and short name share the same member table — registration
       ;; under either name lands in the merged table, so re-registrations under
       ;; one name are visible through the other.
       (hashtable-set! class-statics-tbl name h)
-      (unless (string=? name short)
+      (when (and shared? (not (string=? name short)))
         (hashtable-set! class-statics-tbl short h))
       (for-each (lambda (p)
                   (let ((v (host-nil-prim-declared
@@ -1071,10 +1065,9 @@
 
 ;; The plain table write, for a ctor that is NOT the runtime coming to provide a
 ;; host class: every deftype and defrecord binds (Name. …) through this table
-;; (protocols.ss), under its "ns.Name" tag AND its simple name. Recording those
-;; as the host's would make host-class-ctors-tbl — which is what
-;; runtime-provides-class? and the constructor-override warning read — answer
-;; yes for any class whose simple name a user type happens to share.
+;; (protocols.ss), under its "ns.Name" tag. host-class-ctors-tbl, which is what
+;; runtime-provides-class? and the constructor-override warning read, does not
+;; have those.
 ;; Bumped by every write to class-ctors-tbl, so host-new's front cache below can
 ;; tell a ctor it resolved from one a redefinition replaced. The bump comes AFTER
 ;; the table write, and under the writers' lock: a reader stamps what
@@ -1084,6 +1077,7 @@
 (define class-ctor-epoch 0)
 (define (class-ctor-set! name proc)
   (jolt-with-mutex host-registry-mu
+    (short-class-owner! name)
     (hashtable-set! class-ctors-tbl name proc)
     (memory-order-release)
     (set! class-ctor-epoch (fx+ class-ctor-epoch 1))))
@@ -1346,39 +1340,6 @@
         (if (fx=? i (vector-length ks)) m
             (loop (fx+ i 1) (jolt-assoc m (keyword #f (vector-ref ks i)) (vector-ref vs i))))))))
 (def-var! "jolt.host" "bean-getters" jolt-bean-getters)
-
-(define (lookup-class h-tbl name)
-  (or (hashtable-ref h-tbl name #f)
-      ;; the exact name of a class a host shim registers when it loads
-      ;; (lazy-shims.ss) comes before the short-name fallback, as it did when the
-      ;; shim was part of the boot: java.lang.ProcessBuilder must not answer
-      ;; babashka.process's ProcessBuilder record, registered by its short name
-      (and (lazy-shims-provides? name) (lazy-shims-class! name)
-           (hashtable-ref h-tbl name #f))
-      ;; The short-name fallback answers a qualified name with what its simple
-      ;; name is registered as — but a deftype registers its bare name too
-      ;; (protocols.ss), so java.io.Reader, which has no constructor of its own,
-      ;; got the ctor of any user type called Reader, and a proxy over it built
-      ;; that type with no args. A JVM platform name (java.*, javax.*) is never
-      ;; a user type, so it does not take one's bare name. Only those: the seed
-      ;; defines clojure.core's own types while the current ns is still user,
-      ;; so clojure.core.VecNode reaches its ctor through this fallback.
-      ;; Refused only when the bare-name entry IS the user type's (the one its
-      ;; "ns.Name" tag holds): many host classes register only their short name
-      ;; ("StringWriter", "HashMap"), a deftype never replaces those, and
-      ;; java.io.StringWriter still has to reach it after (deftype StringWriter …).
-      (let* ((short (short-class-name name))
-             (v (hashtable-ref h-tbl short #f)))
-        (and v
-             (not (and (platform-class-name? name)
-                       (let ((tag (hashtable-ref chez-simple-name-tag short #f)))
-                         (and tag (eq? v (hashtable-ref h-tbl tag #f))))))
-             v))))
-
-(define (platform-class-name? name)
-  (let ((n (string-length name)))
-    (or (and (> n 5) (string=? (substring name 0 5) "java."))
-        (and (> n 6) (string=? (substring name 0 6) "javax.")))))
 
 ;; ---- the concrete methods of an abstract host class -------------------------
 ;; (proxy [java.io.InputStream] [] (read …)) extends the class on the JVM and
@@ -2336,21 +2297,11 @@
 ;; instead of dropped — jolt#914 one level down — and JOLT_DEBUG named the wrong
 ;; namespace (jolt#926).
 ;;
-;; The mark is (provider . context) and answers only for the context that set it:
-;; the fiber when one is running, else the OS thread (as the loader keys its own
-;; claims, loader.ss ldr-load-ctx). A Chez thread parameter is copied into every
-;; thread forked under it, so a pool worker that a future inside an install
-;; namespace started kept that provider's mark for its whole life: every later
-;; registration on it read as the provider's own, and a class miss on it read as
-;; the provider's loading thread missing mid-load. And fibers on one carrier
-;; share the carrier's parameters. Work an install namespace starts is not
-;; the load: it waits for the load like any other context, and the loader raises
-;; if the load is itself blocked on that work (loader.ss ldr-wait-walk).
-(define lib-loading-mark (make-thread-parameter #f))
-(define (lib-ctx) (or (jolt-current-fiber) (get-thread-id)))
-(define (lib-loading-provider)
-  (let ((m (lib-loading-mark)))
-    (and m (eqv? (cdr m) (lib-ctx)) (car m))))
+;; Work an install namespace starts on another thread or fiber does not have the
+;; mark, since it is not the load: it waits for the load like any other context, and
+;; the loader raises if the load is itself blocked on that work (loader.ss
+;; ldr-wait-walk).
+(define lib-loading-provider (sa-make-fresh-parameter #f))
 
 (define (lib-provider-by-install-ns ns)
   (let loop ((ps lib-class-providers))
@@ -2366,7 +2317,7 @@
 (define (lib-with-install-ns-mark ns thunk)
   (let ((p (lib-provider-by-install-ns ns)))
     (if p
-        (let ((r (parameterize ((lib-loading-mark (cons p (lib-ctx))))
+        (let ((r (parameterize ((lib-loading-provider p))
                    (guard (c (#t (lib-note-provider-failed! p c) (raise c)))
                      (thunk)))))
           ;; Replay the registrations held against an autoloaded provider HERE,
@@ -2585,7 +2536,7 @@
 ;; looked at again, or #f. A miss on the same key during that look is final, so
 ;; a provider that declares a method and never registers it ends in the ordinary
 ;; message instead of a loop.
-(define lib-member-retrying (make-thread-parameter #f))
+(define lib-member-retrying (sa-make-fresh-parameter #f))
 (define (lib-method-autoload-key obj method-name)
   (and (fx>? (hashtable-size lib-member-claims-tbl) 0)
        (let ((cn (jolt-class-name obj)))
@@ -2920,27 +2871,24 @@
       ;; as often as java.time.ZoneOffset. The hierarchy answers it: reaching this
       ;; message means the class has no implementation, so a name the hierarchy
       ;; models is one jolt describes but nothing supplies. jch-known? matches the
-      ;; last segment, which is exactly the simple-name case.
-      (jch-known? class)))
+      ;; last segment, which is exactly the simple-name case; a dotted name is
+      ;; that class or none (nope.ArrayList).
+      (if (dotted-name? class) (jch-known-exact? class) (jch-known? class))))
 
-;; A simple name the current namespace IMPORTED names the class its import
-;; bound — (:import (java.security.cert CertificateFactory)) binds
-;; CertificateFactory to that class token — so the message is about
+;; The class the current namespace maps a simple name to -- (:import
+;; (java.security.cert CertificateFactory)) -- so that a message is about
 ;; java.security.cert.CertificateFactory and says a library provides it, not
 ;; "Unknown class CertificateFactory", which reads as a typo.
 (define (imported-class-fqn class)
-  (let ((c (var-cell-lookup (chez-current-ns) class)))
-    (and c (var-cell-defined? c)
-         (let ((root (var-cell-root c)))
-           (and (jhost? root) (string=? (jhost-tag root) "class")
-                (vector-ref (jhost-state root) 0))))))
+  (ns-class-name (chez-current-ns) class))
 
 ;; The class a static call names, spelled as the JVM reports it: a qualified
 ;; name as written, an imported simple name through its import, and one of the
 ;; default java.lang imports (Math, String, Thread) through ns.ss's canonical
 ;; table.
 (define (static-class-fqn class)
-  (cond ((memv #\. (string->list class)) class)
+  (cond ((hashtable-ref chez-deftype-tag-set class #f) (jch-jvm-spelling class))
+        ((dotted-name? class) class)
         ((imported-class-fqn class))
         ((member class jolt-default-import-names) (jolt-default-import-canonical class))
         (else class)))
@@ -3218,6 +3166,16 @@
             (jolt-with-mutex host-new-cache-mu
               (hashtable-set! host-new-cache class (cons epoch ctor))))
           ctor))))
+;; The ctor of CLASS that takes N arguments, or #f: one the runtime or a loaded
+;; library has. A program type's is one procedure of any arity, so its fields say
+;; what it takes.
+(define (host-ctor-for class n)
+  (let ((ctor (or (host-new-ctor class)
+                  (and (lazy-shims-class! class) (host-new-ctor class))))
+        (tag (deftype-tag-of-name class)))
+    (and ctor
+         (if tag (type-ctor-takes? tag n) (host-arity-ok? ctor n #f))
+         ctor)))
 (define (host-new class . args) (host-new* class args #t))
 (define (host-new* class args autoload?)
   (let ((ctor (host-new-ctor class)))
@@ -3226,17 +3184,14 @@
       ;; the constructor may live in a provider that has not loaded yet — autoload
       ;; and retry once before falling through to the var / no-ctor paths.
       ((and autoload? (lib-try-autoload! class)) (host-new* class args #f))
-      ;; deftype/defrecord: the type name is bound as a VAR (the
-      ;; class token) in its defining ns, not a registered host class.
-      ;; Resolve it in the current ns / clojure.core and invoke it — so (P. args)
-      ;; works the same as the ->P factory.
       (else
-       (let ((cell (or (var-cell-lookup (chez-current-ns) class)
-                       (var-cell-lookup "clojure.core" class))))
+       (let* ((mapped (ns-class-name (chez-current-ns) class))
+              (ctor (and mapped (host-new-ctor mapped))))
          (cond
-           ((and cell (var-cell-defined? cell) (procedure? (var-cell-root cell)))
-            (let ((f (var-cell-root cell)))
-              (apply (if (deftype-ctor-tag f) (deftype-factory f) f) args)))
+           ;; a simple name the current namespace maps to a class: one that code
+           ;; built at run time hands over, since the analyzer passes a mapped
+           ;; name's class in full
+           (ctor (apply ctor args))
            ;; (clojure.core$inc.): a named fn's class, which print-dup writes
            ;; for a fn as #=(clojure.core$inc. ). The JVM makes a fresh instance
            ;; of the class; a fn here is its own only instance.
@@ -3253,7 +3208,7 @@
             (throw-jvm (quote IllegalArgumentException)
               (if (or (lib-provider-for class) (not (host-class-known? class)))
                   (unknown-class-message class)
-                  (string-append "No matching ctor found for class " class))))))))))
+                  (string-append "No matching ctor found for class " (static-class-fqn class)))))))))))
 
 ;; The fn a var holds whose class is CLASS (ns$name, munged), or #f. Only a
 ;; top-level fn's class names a var: one with a further $ (ns$f$fn__12) is a
@@ -3322,5 +3277,5 @@
   (let ((fqn (static-class-fqn class)))
     (or (runtime-provides-class? fqn)
         (lookup-class class-statics-tbl fqn)
-        (jch-known-exact? fqn)
+        (and (jch-registered-name fqn) #t)
         (jch-interface? fqn))))

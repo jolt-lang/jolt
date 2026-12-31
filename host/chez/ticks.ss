@@ -35,9 +35,8 @@
 ;; vector and takes the preempt demand out of the timer (jolt-tick-go-multi!);
 ;; when the last other client leaves it goes back (jolt-tick-arm!).
 ;;
-;; The state is per thread through a virtual register, never a thread parameter:
-;; a forked thread inherits parameters, so a child would share its parent's
-;; vector. A fresh thread's register is fixnum 0, which reads as solo.
+;; The state is per thread through a virtual register: a write to one costs a tenth
+;; of a thread parameter's, and a fresh thread's is fixnum 0, which reads as solo.
 ;;
 ;; Every change to the state runs with interrupts disabled. The timer cannot fire
 ;; inside, and a fire that fell due inside is delivered after the region, where

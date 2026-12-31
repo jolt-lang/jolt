@@ -551,9 +551,9 @@
 ;; chez-current-ns-param, refs.ss's *txn*), all loaded after this one. A
 ;; standalone load (the R1 gate) runs on the private parameters here, which
 ;; behave the same for the R1 semantics; rt.ss hands over the real ones.
-(define jolt-slice-stack-param (make-thread-parameter '()))
-(define jolt-slice-ns-param (make-thread-parameter "user"))
-(define jolt-slice-txn-param (make-thread-parameter #f))
+(define jolt-slice-stack-param (sa-make-fresh-parameter '()))
+(define jolt-slice-ns-param (sa-make-fresh-parameter "user"))
+(define jolt-slice-txn-param (sa-make-fresh-parameter #f))
 ;; Called once by rt.ss, before anything can run a fiber.
 (define (jolt-fibers-bind-runtime! finally-marker stack-param ns-param txn-param)
   (set! jolt-finally-marker finally-marker)
@@ -748,10 +748,13 @@
 (define (jolt-fiber-spawn* thunk ibox before-run)
   (jolt-fiber-spawn-on* (jolt-fiber-pick!) thunk ibox before-run))
 
+;; What a spawned fiber runs THUNK as: rt.ss installs io.ss's carry-load-record,
+;; which hands it the record of the load it is spawned in.
+(define jolt-fiber-carry-hook (lambda (thunk) thunk))
 ;; The same, onto carrier c: the default pool's pick or a pool's.
 (define (jolt-fiber-spawn-on* c thunk ibox before-run)
   (let ((f (make-jolt-fiber
-            'ready thunk #f #f #f #f
+            'ready (jolt-fiber-carry-hook thunk) #f #f #f #f
             (make-jolt-dslice (jolt-slice-stack-param)
                               (jolt-slice-ns-param)
                               #f
@@ -916,7 +919,7 @@
 ;; the same C caller -- 45 of 50 fibers sorting through a qsort comparator lost
 ;; themselves there once calls got cheaper (#1713). The chain covers every point
 ;; of the callback, entry included.
-(define jolt-carrier-base-cchain (make-thread-parameter #f))
+(define jolt-carrier-base-cchain (sa-make-fresh-parameter #f))
 ;; Through the adapter, like the winder chain above; without it every chain
 ;; reads #f, the base included, so the arm below never defers.
 (define jolt-foreign-call-chain
@@ -1710,9 +1713,7 @@
             (loop)))))
 
 ;; Start the pool exactly once, on the first :fiber go spawn. Double-start is
-;; guarded by its own mutex (the started? flag); each carrier thread inherits
-;; the spawner's thread parameters at fork, which is irrelevant here — every
-;; drain re-captures the scheduler slice at entry.
+;; guarded by its own mutex (the started? flag).
 (define (jolt-fiber-ensure-carrier!)
   (jolt-lock! jolt-fiber-pool-mu)
   (unless jolt-fiber-pool-started?
@@ -1724,7 +1725,7 @@
         (let ((c (vector-ref v i)))
           (jolt-carrier-thread-set! c
             ;; daemon, as the JVM's go dispatch threads are
-            (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-carrier-run c jolt-fiber-carrier-loop))))))
+            (fork-thread/daemon #t (lambda () (jolt-carrier-run c jolt-fiber-carrier-loop))))))
       (jolt-fiber-watchdog-start!)))
   (jolt-unlock! jolt-fiber-pool-mu))
 
@@ -1961,7 +1962,7 @@
     (do ((i 0 (fx+ i 1))) ((fx=? i n))
       (let ((c (vector-ref v i)))
         (jolt-carrier-thread-set! c
-          (fork-thread/daemon #t (lambda () (rdr-default-modes!) (jolt-carrier-run c jolt-fiber-pool-carrier-loop))))))
+          (fork-thread/daemon #t (lambda () (jolt-carrier-run c jolt-fiber-pool-carrier-loop))))))
     p))
 
 (define (jolt-fiber-pool-size p) (vector-length (jolt-pool-carriers p)))

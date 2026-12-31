@@ -1265,7 +1265,7 @@
 
 ;; (go-spawn thunk) — run thunk on a thread; return a buffered(1) channel that
 ;; conveys its value once then closes (a nil result just closes). Dynamic bindings
-;; are conveyed (Chez inherits the thread-parameter at fork; we install explicitly).
+;; are conveyed.
 
 ;; A throw nothing caught, in a go block, a thread body, a callback or a channel's
 ;; transducer: to the thread's uncaught-exception handler, as core.async leaves it
@@ -1554,7 +1554,7 @@
 ;; mutexes and condition. Threads only: a fiber can park in the await, and its
 ;; carrier's other fibers would share it. A refused alts leaves its handler
 ;; registered, so it drops it from the cache.
-(define ac-default-cache (make-thread-parameter #f))
+(define ac-default-cache (sa-make-fresh-parameter #f))
 (define (ac-default-handler!)
   (let ((h (ac-default-cache)))
     (if h

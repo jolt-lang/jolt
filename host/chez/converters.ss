@@ -468,28 +468,27 @@
 ;; text however many names the process minted before it, which is what lets a
 ;; compile be cached on its text. The frame lives in a thread parameter bound by
 ;; parameterize, so concurrent compiles each keep their own, and a fiber's is
-;; rebound when it resumes. A thread forked during the compile inherits the
-;; parameter but not the frame: the owner slot sends it to the process counters.
+;; rebound when it resumes. A thread started during the compile has none and draws
+;; from the process counters.
 ;;
 ;; Slots: 0 gensym, 1 #() params, 2 read-time syntax-quote, 3 compile-time
 ;; syntax-quote, 4 analyzer locals, 5 a namespace's anon fn literals (registered
 ;; names, so unique per form), 6 back-end labels, 7 inline renames (both lexical,
-;; so from 0). Slot 8 is the owning thread.
-(define jolt-name-frame (make-thread-parameter #f))
+;; so from 0).
+(define jolt-name-frame (sa-make-fresh-parameter #f))
 (define (make-jolt-name-frame base)
-  (let ((v (make-vector 9 0)) (q (expt 2 18)))
+  (let ((v (make-vector 8 0)) (q (expt 2 18)))
     (vector-set! v 0 base)
     (vector-set! v 1 (+ base q))
     (vector-set! v 2 (+ base (* 2 q)))
     (vector-set! v 3 (+ base (* 3 q)))
     (vector-set! v 4 base)
     (vector-set! v 5 base)
-    (vector-set! v 8 (get-thread-id))
     v))
 ;; The next number from SLOT of this thread's frame, or #f outside one.
 (define (jolt-name-frame-next! slot)
   (let ((f (jolt-name-frame)))
-    (and f (eqv? (vector-ref f 8) (get-thread-id))
+    (and f
          (let ((n (+ (vector-ref f slot) 1)))
            (vector-set! f slot n)
            n))))
@@ -700,8 +699,7 @@
 (define (jolt-cast-truncate-slow x) (jolt-num-cast-throw x))
 ;; Number.longValue (BITS 64) or intValue (32) of a number outside the tower, which
 ;; the unchecked casts, an array element and a string's key read; the caller keeps
-;; the low BITS. The checked casts are RT.longCast's, through doubleValue: the same
-;; number unless a proxy of Number answers the two apart.
+;; the low BITS.
 (define (jolt-integral-value-slow x bits) (jolt-cast-truncate-slow x))
 ;; The number a case of int constants looks X up by (00-syntax.clj case-ints?): the
 ;; intValue of an object that is a Number, where X is = to it, and nil where it is
@@ -712,13 +710,10 @@
       (let ((i (jolt-unchecked-int x)))
         (if (jolt=2 x i) i jolt-nil))))
 (def-var! "jolt.host" "case-int" jolt-case-int)
-;; RT.longCast of such a number: past the long range it is its double's answer, the
-;; refusal that names the double or, at 2^63, Long/MAX_VALUE.
-(define (jolt-long-cast-slow x)
-  (let ((n (jolt-cast-truncate-slow x)))
-    (if (and (>= n -9223372036854775808) (<= n 9223372036854775807))
-        n
-        (jolt-long-of-double (jolt-double x)))))
+;; RT.longCast of such a number, which the checked casts and an index go through, reads
+;; its doubleValue: past 2^53 a BigDecimal rounds, and past the long range the refusal
+;; names the double or, at 2^63, the answer is Long/MAX_VALUE.
+(define (jolt-long-cast-slow x) (jolt-long-of-double (jolt-double x)))
 ;; A double that has passed its cast's own checks (not NaN, inside the type's
 ;; range) still has to become an exact integer, and `exact` of `truncate` is two
 ;; generic calls on a flonum: 23 of the 27 us a (long d) still cost on a 32-bit

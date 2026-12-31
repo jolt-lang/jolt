@@ -43,15 +43,15 @@
 ;; Thread-local: a future/agent worker tracks its own form. Holds #f or a
 ;; {:line :column :file?} position map (jolt.host/form-position's shape).
 ;; Top-level granularity — one set per top-level form, nothing per call.
-(define jolt-current-source (make-thread-parameter #f))
+(define jolt-current-source (sa-make-fresh-parameter #f))
 ;; A namespace load can capture emitted text for a build (an output port),
 ;; or compile each form once for both execution and caching (a procedure).
-(define jolt-aot-capture (make-thread-parameter #f))
+(define jolt-aot-capture (sa-make-fresh-parameter #f))
 ;; The file that capture port was opened FOR. load-jolt-file* tees only while
 ;; loading that file: a nested load must not append its forms to the requiring
 ;; namespace's artifact, because the artifact already re-runs the require that
 ;; pulls it in. See load-jolt-file* for what leaked before this existed.
-(define jolt-aot-capture-file (make-thread-parameter #f))
+(define jolt-aot-capture-file (sa-make-fresh-parameter #f))
 ;; A def that replaces a refer warns at analysis (host-contract.ss hc-intern!);
 ;; the captured Scheme carries the same line so a cached load prints it too.
 (set-hc-replacement-recorder!
@@ -186,7 +186,7 @@
 ;; position simply stayed put on a throw, a data_readers namespace that failed
 ;; on a Joda class put "at .../clj_time/core.clj:254:1" under every later,
 ;; unrelated error in the process, the CLI's own argument errors included.
-(define jolt-throw-source (make-thread-parameter #f))
+(define jolt-throw-source (sa-make-fresh-parameter #f))
 (define (jolt-note-throw-source! raw)
   (let ((cur (jolt-throw-source)))
     ;; a load's CompilerException wrapper keeps the position of the throw it
@@ -526,7 +526,8 @@
 ;; through jolt-check-node! but prints nothing (a namespace the AOT cache
 ;; supplies is not compiled at all, so warnings there would come and go); the
 ;; emit walk (ei-emit-ns-records) checks every app form and prints them, once each.
-(define jolt-check-in-build (make-parameter #f))
+(define jolt-check-in-build
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 (define jolt-check-printed (make-hashtable string-hash string=?))
 
 (define (jolt-print-diags! diags warn?)
@@ -581,7 +582,7 @@
 ;; A top-level def's own site (its DefExpr wrap), which its run's box starts at
 ;; instead of the back end recording it: negated, as a def's site is (backend
 ;; emit). 0 for anything else. Set as a sited form compiles, read as it runs.
-(define ce-form-site (make-thread-parameter 0))
+(define ce-form-site (sa-make-fresh-parameter 0))
 (define ce-kw-op (keyword #f "op"))
 (define ce-kw-def (keyword #f "def"))
 (define ce-kw-eval-site (keyword #f "eval-site"))
@@ -625,7 +626,7 @@
 ;; many distinct forms holds nothing per form; the same program run again still
 ;; draws the same numbers in the same order. A compile with nothing bound (the
 ;; compiler's own callers) counts 0.
-(define jolt-form-occurrences (make-thread-parameter #f))
+(define jolt-form-occurrences (sa-make-fresh-parameter #f))
 (define jolt-form-eval-count 0)
 (define jolt-form-eval-count-mutex (make-mutex))
 (define (jolt-form-name-base h ns tag)
@@ -1145,7 +1146,7 @@
 ;; names (reify) is told apart like the rest. ce-punted-unit is the unit of a form
 ;; the on-demand compiler started and handed over (ondemand.ss od-fallback-eval).
 (define (ce-new-form-unit form) (cons form (jolt-form-occurrences)))
-(define ce-punted-unit (make-thread-parameter #f))
+(define ce-punted-unit (sa-make-fresh-parameter #f))
 (define (ce-with-form-unit unit thunk)
   (parameterize ((jolt-emit-line-base (ce-unit-line-base (car unit))) (jolt-emit-form unit))
     (thunk)))
@@ -1281,8 +1282,8 @@
 ;; and not what that form runs: analysis and the run see it off, so a macro's
 ;; eval compiles as it would anywhere. An eval the run makes is sited on its own
 ;; (ce-eval-sited), with a box of its own, as Compiler.eval is re-entered.
-(define jolt-eval-site-armed (make-thread-parameter #f))
-(define jolt-eval-site-cell (make-thread-parameter #f))
+(define jolt-eval-site-armed (sa-make-fresh-parameter #f))
+(define jolt-eval-site-cell (sa-make-fresh-parameter #f))
 (define (jolt-eval-site-in k)
   (let ((c (jolt-eval-site-cell))) (when c (set-box! c k))))
 (define (jolt-eval-site-out k v)

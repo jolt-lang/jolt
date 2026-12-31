@@ -1,0 +1,10 @@
+(ns two.my-lib)
+
+(definterface Ifc (im [x]))
+(defprotocol P (pm [x]))
+(defrecord Rec [z y b] P (pm [_] [:two z]) Ifc (im [_ x] [:two x]))
+(deftype Typ [z] P (pm [_] [:two-typ z]))
+(defrecord Holder [^Rec r])
+(defn rec [] (Rec. 1 2 3))
+(defn reified [] (reify Ifc (im [_ x] [:two-reify x])))
+(defn held [^Holder h] (:b (:r h)))

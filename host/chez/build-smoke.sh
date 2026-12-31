@@ -1195,6 +1195,26 @@ if [ "$rec_hint_got" != "$rec_hint_want" ]; then
   echo "  FAIL: a ^Record hint taken as proof of the value — got \`$rec_hint_got\`, want \`$rec_hint_want\`"; exit 1
 fi
 
+# A class name means what its namespace maps it to: constructors, statics,
+# instance?, extend, hints and a macro's own names pick the imported type where
+# another namespace has one of the same simple name. The names are resolved as the
+# app is compiled, so the binary is checked beside `jolt run`; the lines are what
+# reference Clojure prints.
+sn_app="$root/test/chez/same-name-app"
+sn_out="$(dirname "$out")/same-name-bin"
+sn_want="$(cat "$sn_app/expected.txt")"
+sn_run="$(cd "$sn_app" && JOLT_PWD="$sn_app" "$joltabs" run -m app.core 2>&1)"
+if [ "$sn_run" != "$sn_want" ]; then
+  echo "  FAIL: same-named types under jolt run"; echo "$sn_run" | diff "$sn_app/expected.txt" -; exit 1
+fi
+if ! JOLT_PWD="$sn_app" "$jolt" build -m app.core -o "$sn_out" --opt >/dev/null 2>&1; then
+  echo "  FAIL: same-name --opt build exited non-zero"; exit 1
+fi
+sn_got="$(cd / && "$sn_out" 2>&1)"
+if [ "$sn_got" != "$sn_want" ]; then
+  echo "  FAIL: same-named types in a binary"; echo "$sn_got" | diff "$sn_app/expected.txt" -; exit 1
+fi
+
 # A body the inline pass splices into its callers keeps what the fn it came
 # from does: one object per literal site (a quoted form, a regex, a constant
 # collection), a ^long return that truncates rather than raises, a lazy-seq

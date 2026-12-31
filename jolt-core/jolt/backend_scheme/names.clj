@@ -242,9 +242,9 @@
                   "str-index-of" "str-index-of-any" "str-replace-literal"
                   "java-string-hash" "java-symbol-hash"
                   "keyword-t-ns" "keyword-t-name"
-                  "sb-append!" "sb-str" "sb-length" "sb-piece" "sb-object-piece" "sb-chars-piece"
+                  "sb-append!" "sb-str" "sb-length/i" "sb-piece" "sb-object-piece" "sb-chars-piece"
                   "sb-char-at" "->num"
-                  "sb-append*!" "sb-str*" "sb-length*" "sb-char-at*"
+                  "sb-append*!" "sb-str*" "sb-length*" "sb-char-at*" "jhost?" "list"
                   ;; cell-cached var deref (the whole-program var-cache? path).
                   "var-cell-deref" "var-cell-root"
                   ;; devirt cached-desc lookup (emit-invoke ctor inlining).

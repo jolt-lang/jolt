@@ -56,7 +56,7 @@
 ;; effect to lose when it is dropped.
 (define hdce-pure-heads
   '(lambda case-lambda quote quasiquote
-    make-parameter make-hashtable make-eq-hashtable make-eqv-hashtable
+    sa-make-process-parameter make-hashtable make-eq-hashtable make-eqv-hashtable
     make-weak-eq-hashtable make-mutex make-condition make-record-type-descriptor
     make-record-constructor-descriptor record-constructor record-predicate
     record-accessor record-mutator

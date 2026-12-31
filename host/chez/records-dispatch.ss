@@ -740,6 +740,26 @@
                  (else (jolt-compare-to-fail o "java.lang.Character")))))
         (else (dispatch-miss obj method-name rest))))
 
+;; java.lang.Boolean interop
+(define (rd-boolean-method obj method-name rest)
+  (cond ((and (string=? method-name "booleanValue") (null? rest)) obj)
+        ((string=? method-name "toString") (jolt-str-one obj))
+        ((string=? method-name "hashCode") (jolt-hash obj))
+        ((string=? method-name "equals") (and (pair? rest) (eq? obj (car rest))))
+        ((and (string=? method-name "compareTo") (pair? rest) (null? (cdr rest)))
+         (if (boolean? (car rest))
+             (jolt-compare obj (car rest))
+             (jolt-compare-to-fail (car rest) "java.lang.Boolean")))
+        (else (dispatch-miss obj method-name rest))))
+;; APersistentVector.compareTo(Object) casts its argument inside the method.
+(define (rd-vector-compare-to v o)
+  (cond ((pvec? o) (jolt-compare v o))
+        ((user-vector? o) (pvec-compare-to v o))
+        ((jolt-nil? o)
+         (throw-jvm 'NullPointerException
+                    (jolt-null-invoke "clojure.lang.IPersistentVector.count()" "v")))
+        (else (jolt-cast-throw o "clojure.lang.IPersistentVector"))))
+
 ;; A java.util collection mutator on an immutable collection (see the arm in
 ;; record-method-dispatch-base).
 (define (rd-coll-mutator-call obj method-name rest)
@@ -768,13 +788,14 @@
 ;;  - a vector, seq or list (Sequential), or a java.util list such as an
 ;;    ArrayList, equals any Sequential or java.util.List with Util.equals
 ;;    elements, in order (APersistentVector.doEquals, ASeq.equals,
-;;    AbstractList.equals)
+;;    AbstractList.equals); a queue, any Sequential
 ;;  - a map, a defrecord or a java.util map equals any java.util.Map with the
 ;;    same keys whose values are Util.equals (APersistentMap.mapEquals,
 ;;    AbstractMap.equals); a record's type is not compared, where ='s is
 ;;  - a set, or a java.util set, equals any java.util.Set of its size all of
 ;;    whose members it holds (APersistentSet.setEquals, AbstractSet.equals)
-;; Anything else is =.
+;; Anything else is =. A sorted map or set takes a key its comparator refuses for one it
+;; does not have.
 (define (rd-util-equals? a b) (or (eq? a b) (objects-equals? a b)))
 (define (rd-java-sequential? x)
   (or (pvec? x) (cseq? x) (empty-list-t? x) (jolt-lazyseq? x)
@@ -782,6 +803,22 @@
 (define (rd-java-list? x)
   (or (rd-java-sequential? x) (rd-instance-of? "java.util.List" x)))
 (define (jolt-dot-equals obj o)
+  (if (htable-sorted? obj)
+      (sc-cce-false (lambda () (rd-coll-equals? obj o)))
+      (rd-coll-equals? obj o)))
+;; AbstractMap.equals and AbstractSet.equals: the map looks its keys up in the other one
+;; and the set the other one's members in itself, and either takes a key that is refused,
+;; for its class or as null, for a missing one. A hash map or set of jolt's refuses none.
+(define (abstract-coll-equals? obj o)
+  (if (let ((asked (if (rd-java-map? obj) o obj))) (or (pmap? asked) (pset? asked)))
+      (jolt-dot-equals obj o)
+      (false-on-throw '("java.lang.ClassCastException" "java.lang.NullPointerException")
+                      (lambda () (jolt-dot-equals obj o)))))
+;; AbstractList.equals, V being the list's elements as a vector: a List equals only a
+;; List, which a Sequential need not be (PersistentQueue is none).
+(define (abstract-list-equals? v o)
+  (and (or (pvec? o) (rd-instance-of? "java.util.List" o)) (jolt-dot-equals v o)))
+(define (rd-coll-equals? obj o)
   (cond ((or (jrec-record? obj) (pmap? obj) (htable-sorted-map? obj)
              (and (jhost? obj) (rd-java-map? obj)))
          (and (rd-java-map? o) (rd-map-equals? obj o)))
@@ -799,8 +836,8 @@
                       (and (rd-util-equals? (jolt-nth obj i) (jolt-nth o i))
                            (loop (+ i 1))))))))
         ((or (pvec? obj) (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj)
-             (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
-         (and (rd-java-list? o)
+             (jolt-queue? obj) (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
+         (and (if (jolt-queue? obj) (rd-java-sequential? o) (rd-java-list? o))
               (let loop ((a (jolt-seq obj)) (b (jolt-seq o)))
                 (cond ((jolt-nil? a) (jolt-nil? b))
                       ((jolt-nil? b) #f)
@@ -965,6 +1002,8 @@
       ;; java.lang.Character interop: (.toString \+) -> "+", etc.
       ((char? obj)
        (rd-char-method obj method-name rest))
+      ((boolean? obj)
+       (rd-boolean-method obj method-name rest))
       ;; java.util.SequencedCollection (JDK 21) over jolt's own persistent
       ;; collections — a vector / list / seq is a java.util.List, which is one.
       ;; A SET is not, sorted or otherwise (see rd-persistent-list? above), so these
@@ -1471,6 +1510,8 @@
     ((and (string=? name "listIterator") rd-list-iterator-hook (fx<=? (length args) 1))
      (and (dot-coll-builtin! obj name args dck-list)
           (list (rd-list-iterator-hook obj (dot-coll-kind-fast obj) args))))
+    ((and (string=? name "compareTo") (fx=? 1 (length args)))
+     (and (dot-coll-builtin! obj name args '(vec)) (list (rd-vector-compare-to obj (car args)))))
     (else #f)))
 ;; index of the first (or, last?, the last) element Util.equiv to x in coll's
 ;; seq order, or #f: identity first, then =, as APersistentVector.indexOf and
@@ -1876,6 +1917,9 @@
         ((and (not (jreify? b)) (eq-ipc? b)) (coll-equiv-reify=? b a))
         ((reify-method-ref a "equals") => (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
         ((jrec? a) (jrec-equiv=? a b))
+        ;; a proxy of an abstract class has that one's
+        ((and (jreify? a) abstract-class-method-hook (abstract-class-method-hook a "equals"))
+         => (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
         (else #f)))
 ;; Claimed only when a side declares something that can answer: a reify that
 ;; overrides neither, and is no Sequential, java.util.Set or Map, is = only to itself, and leaving it unclaimed keeps it on
@@ -1885,6 +1929,21 @@
                         (reify-isa? x "java.util.Set") (reify-isa? x "java.util.Map"))
        #t))
 (register-eq-arm! (lambda (a b) (or (reify-declares-eq? a) (reify-declares-eq? b))) reify-equiv=?)
+;; Is it a reify's own rule that answers A and B, whatever arm claims the other one's
+;; type? One that declares its equality, on the left; on the right against a jrec, whose
+;; rules reify-equiv=? knows, or when it has an equiv and the left side is no collection.
+(define (reify-decides-eq? a b)
+  (or (reify-declares-eq? a)
+      (and (reify-declares-eq? b)
+           (or (jrec? a) (and (reify-method-ref b "equiv") (not (eq-ipc? a)))))))
+
+;; compare of a vector and a deftype or reify that declares IPersistentVector
+;; (records-coll.ss pvec-compare-to).
+(define (user-vector? x)
+  (or (and (jrec? x) (jrec-type-isa? x "clojure.lang.IPersistentVector"))
+      (and (jreify? x) (reify-isa? x "clojure.lang.IPersistentVector"))))
+(register-compare-arm! (lambda (a b) (and (pvec? a) (user-vector? b))) pvec-compare-to)
+
 ;; (get reify k) / (:k reify) routes to a reify's ILookup valAt — clojure.spec.alpha
 ;; reifies fspec/regex specs as clojure.lang.ILookup and reads (:args spec) off them.
 (register-get-arm! jreify?
@@ -2571,13 +2630,17 @@
 (def-var! "clojure.core" "protocol-resolve-meta" (lambda (pn mn msym obj) (protocol-resolve-meta pn mn msym obj)))
 (def-var! "clojure.core" "satisfies?" jolt-satisfies?)
 (def-var! "clojure.core" "extenders" extenders)
-;; extends? asks with the name a class token PRESENTS (.getName: the JVM spelling,
-;; my_app.core.Foo), and the registry is keyed by the tag (my-app.core.Foo). Map
-;; it back here, at the jolt-visible entry only — the Scheme callers above hand
-;; over tags already, and this keeps the satisfies? path at its measured cost.
+;; extends?'s question of the class NAME: an extension to exactly that class, or
+;; the protocol's interface among its ancestors. It asks with the name a class token
+;; PRESENTS (.getName: the JVM spelling, my_app.core.Foo), and the registry is
+;; keyed by the tag (my-app.core.Foo). Map it back here, at the jolt-visible entry
+;; only — the Scheme callers above hand over tags already, and this keeps the
+;; satisfies? path at its measured cost.
 (def-var! "jolt.host" "type-satisfies?"
-  (lambda (type-tag proto)
-    (type-satisfies? (or (deftype-tag-for-jvm-name type-tag) type-tag) proto)))
+  (lambda (name proto)
+    (let ((tag (or (class-tag-in (chez-current-ns) name) name)))
+      (or (type-satisfies? tag proto)
+          (jch-isa? tag (proto-iface-name proto))))))
 ;; The test the optimizing passes put around a body whose param carries a
 ;; ^Record hint the program wrote (jolt.passes.types guard-declared-records):
 ;; args are value/record-tag pairs, true when every value is a record of that
@@ -2590,37 +2653,46 @@
           (let ((d (jrec-pic-desc (car as))))
             (and d (string=? (jrdesc-rtag d) (cadr as)) (loop (cddr as))))))))
 ;; The dispatch key for the protocol SYM names — resolved the way any other
-;; reference resolves, through :refer and :as — or nil when the symbol names no
-;; protocol (a host class or interface, which keeps its bare name). deftype /
-;; defrecord / reify / extend-type call this at macroexpansion so an impl is
-;; filed under the protocol's own identity rather than the name it was spelled
-;; with at the use site.
-(def-var! "jolt.host" "protocol-key-of"
-  (lambda (sym)
-    (or (and (symbol-t? sym)
-             (let ((v (jolt-resolve sym)))
-               (and (var-cell? v) (protocol-value-key (var-cell-root v)))))
-        ;; the dotted CLASS spelling of a protocol: a deftype/reify may name it
-        ;; by its class — mulog's ConsolePublisher implements
-        ;; com.brunobonacci.mulog.publisher.PPublisher — where the last segment
-        ;; is the protocol name and the demunged prefix its namespace. Without
-        ;; this the methods filed as interface methods and protocol dispatch
-        ;; answered "No method ...".
-        (and (symbol-t? sym) (not (symbol-t-ns sym))
-             (let* ((nm (symbol-t-name sym))
-                    (n (string-length nm))
-                    (i (let loop ((k (- n 1)))
-                         (cond ((< k 1) #f)
-                               ((char=? (string-ref nm k) #\.) k)
-                               (else (loop (- k 1)))))))
-               (and i (< (+ i 1) n)
-                    (let* ((ns-part (list->string
-                                     (map (lambda (c) (if (char=? c #\_) #\- c))
-                                          (string->list (substring nm 0 i)))))
-                           (name-part (substring nm (+ i 1) n))
-                           (cell (var-cell-lookup ns-part name-part)))
-                      (and cell (protocol-value-key (var-cell-root cell)))))))
-        jolt-nil)))
+;; reference resolves, through :refer and :as, or by the name of the protocol's
+;; interface — or nil when the symbol names no protocol.
+(define (protocol-key-of sym)
+  (or (and (symbol-t? sym)
+           (or (let ((v (jolt-resolve sym)))
+                 (and (var-cell? v) (protocol-value-key (var-cell-root v))))
+               ;; mulog's ConsolePublisher implements
+               ;; com.brunobonacci.mulog.publisher.PPublisher
+               (and (not (symbol-t-ns sym))
+                    (dotted-name? (symbol-t-name sym))
+                    (protocol-key-of-iface (symbol-t-name sym)))))
+      jolt-nil))
+(def-var! "jolt.host" "protocol-key-of" protocol-key-of)
+;; The registry tag of the class SYM names where it is written (protocols.ss
+;; class-tag-in): what extend-type files a type's impls under. deftype, defrecord,
+;; reify and extend-type ask as they expand, so a form that runs later, called
+;; from another namespace, still means the class its own namespace mapped the name
+;; to. A name nothing knows yet is answered as written, and read again when the
+;; form runs (extend-tag, impl-head-key).
+(define (class-tag-of sym)
+  (or (if (symbol-t-ns sym)
+          ;; lib/Rec: the class a type's var holds
+          (let* ((v (jolt-resolve sym))
+                 (c (and (var-cell? v) (class-value-name (var-cell-root v)))))
+            (and c (canonical-host-tag c)))
+          (class-tag-in (chez-current-ns) (symbol-t-name sym)))
+      (symbol-t-name sym)))
+(def-var! "jolt.host" "class-tag-of" class-tag-of)
+;; definterface: the interface NAME-SYM of the current namespace, METHODS its
+;; [name argument-count] pairs. The name holds the class, as an import's does.
+(define (make-interface-class name-sym methods)
+  (let* ((nm (symbol-t-name name-sym))
+         (iface (string-append (jch-munge-segments (chez-current-ns)) "." nm)))
+    (jch-register-program-iface! iface)
+    (declare-iface-methods! iface
+      (map (lambda (m) (cons (jolt-nth m 0) (jolt-nth m 1))) (seq->list methods)))
+    (let ((c (jolt-class-for iface)))
+      (def-var! (chez-current-ns) nm c)
+      c)))
+(def-var! "clojure.core" "make-interface-class" make-interface-class)
 (def-var! "clojure.core" "make-reified" (lambda (mm . rest) (apply make-reified mm rest)))
 (def-var! "clojure.core" "make-reified-at" make-reified-at)
 (def-var! "clojure.core" "record-method-dispatch" (lambda (obj m rest) (record-method-dispatch obj m rest)))

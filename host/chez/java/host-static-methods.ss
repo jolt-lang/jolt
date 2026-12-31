@@ -835,7 +835,7 @@
                          (arraycopy-label a) "[" (number->string (ja-len a)) "]"))
 ;; The int arguments are cast first, in order, and then the arrays are looked at.
 (define (arraycopy-int i)
-  (let ((n (na-number-idx i))) (index-int-check! n) n))
+  (let ((n (->idx i))) (index-int-check! n) n))
 (define (sys-arraycopy src src-pos dst dst-pos len)
   (let* ((sp (arraycopy-int src-pos)) (dp (arraycopy-int dst-pos)) (n (arraycopy-int len)))
     (sys-arraycopy-ints src sp dst dp n)))
@@ -2028,7 +2028,7 @@
         ;; One representation covers the typed overloads. A two-argument aget
         ;; is a single read, without the core var's variadic index walk.
         (cons "aget" (lambda (arr i) (jolt-aget arr i)))
-        (cons "aset" (lambda (arr i v) (jolt-ref-put! arr (jnum->exact i) v) v))
+        (cons "aset" (lambda (arr i v) (jolt-aset3 arr i v)))
         (cons "alength" (lambda (arr) (jolt-alength arr)))
         (cons "booleanCast" jolt-boolean) (cons "charCast" jolt-char)
         (cons "byteCast" jolt-byte-cast) (cons "shortCast" jolt-short-cast)

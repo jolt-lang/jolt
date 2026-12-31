@@ -84,14 +84,14 @@
 ;; shared by every thread, so an edn read on one thread put every other
 ;; thread's reader into edn mode for its duration, and a #$ interpolation
 ;; dropped the positions off the lists another thread was loading just then.
-(define rdr-edn-mode (make-thread-parameter #f))
-(define rdr-discard-cb (make-thread-parameter #f))
+(define rdr-edn-mode (sa-make-fresh-parameter #f))
+(define rdr-discard-cb (sa-make-fresh-parameter #f))
 ;; Scan mode: reading source BEFORE any namespace is loaded (the build's
 ;; require scanner). An auto keyword whose alias isn't registered yet can't
 ;; resolve — in scan mode keep the alias text as the keyword's ns instead of
 ;; erroring; the scanner only extracts require clauses and discards every
 ;; other form, so the placeholder value is never observed.
-(define rdr-scan-mode (make-thread-parameter #f))
+(define rdr-scan-mode (sa-make-fresh-parameter #f))
 ;; Suppress the :line/:column/:file metadata a list form carries. Set while
 ;; reading a form out of a string that is NOT the source being read — the
 ;; ~(…) inside a #$ interpolation, whose offsets are into the string literal.
@@ -99,15 +99,7 @@
 ;; interpolated form, and would thrash rdr-line-col-at's per-string cursor back
 ;; and forth between the two strings. With no position of its own the form
 ;; inherits the enclosing form's, which is the right answer.
-(define rdr-suppress-pos (make-thread-parameter #f))
-;; Chez copies thread parameters at fork, so a thread forked from inside a read
-;; -- an edn :readers fn that sends to an agent, spawns the first fiber, starts
-;; a future -- inherits the switches of a read it is not part of, and a pooled
-;; thread (an agent worker, a fiber carrier) keeps them for the rest of its
-;; life. Every thread jolt forks resets them first (java/concurrency.ss,
-;; fibers.ss): the switches describe the read in progress on the FORKING thread.
-(define (rdr-default-modes!)
-  (rdr-edn-mode #f) (rdr-discard-cb #f) (rdr-scan-mode #f) (rdr-suppress-pos #f))
+(define rdr-suppress-pos (sa-make-fresh-parameter #f))
 
 (define (rdr-skip-ws s i end)
   (let loop ((i i))
@@ -920,7 +912,7 @@
 ;; bound rdr-source-file. read-string leaves the file unset. The analyzer reads
 ;; this back via jolt.host/form-position to stamp :pos on call nodes; macros and
 ;; (meta (read-string "(…)")) see it too.
-(define rdr-source-file (make-thread-parameter #f))
+(define rdr-source-file (sa-make-fresh-parameter #f))
 ;; The NAME a position carries for the file being read, which is not always its
 ;; path. A namespace a require found on a root is named by its classpath name
 ;; ("mylib/where.clj"), as on the JVM, whatever the root's spelling ("./src",
@@ -947,7 +939,7 @@
 ;; Forms are read left-to-right, so the indices queried are non-decreasing within
 ;; one source string — keep a cursor and count newlines only over the delta
 ;; (O(n) total, not O(n^2)). A different string or a backward index resets it.
-(define rdr-pos-cursor (make-thread-parameter #f))   ; #f | (vector s i line col)
+(define rdr-pos-cursor (sa-make-fresh-parameter #f))   ; #f | (vector s i line col)
 (define (rdr-line-col-at s i)
   (let* ((n (string-length s))
          (cur (rdr-pos-cursor))
@@ -1015,7 +1007,7 @@
 ;; files under :execution — the program's own error — and only Compiler.load
 ;; and clojure.main/repl, reading source, wrap one under :read-source. The
 ;; position keys stay on either kind of read.
-(define rdr-data-read (make-thread-parameter #f))
+(define rdr-data-read (sa-make-fresh-parameter #f))
 ;; Whether a list form carries :line/:column. The reference's LispReader stamps
 ;; them only when its reader counts lines: a LineNumberingPushbackReader (a REPL,
 ;; Compiler.load over a file or a string, with-in-str) does, and read-string,
@@ -1025,7 +1017,7 @@
 ;; caller is reading source text through the data seam (rdr-data-pos, the
 ;; compile-eval spine's jolt-ce-read) and wants the positions a Compiler.load of
 ;; that text would give.
-(define rdr-data-pos (make-thread-parameter #f))
+(define rdr-data-pos (sa-make-fresh-parameter #f))
 (define (rdr-stamps-pos?)
   (and (not (rdr-suppress-pos))
        ;; clojure.edn's reader stamps none, off a line-numbering reader too
@@ -1296,7 +1288,7 @@
 ;; The forms #_ discards inside the #() body being read, newest first, or #f
 ;; outside one. A discarded % still counts, as on the JVM: #(vector %1 #_%&)
 ;; takes any number of args.
-(define rdr-anon-discards (make-thread-parameter #f))
+(define rdr-anon-discards (sa-make-fresh-parameter #f))
 (define (rdr-read-anon-fn s i end)       ; i at the '(' after '#'
   (let*-values (((discards) (box '()))
                 ((form j) (parameterize ((rdr-anon-discards discards)) (rdr-read-form s i end))))
@@ -1344,8 +1336,8 @@
 ;; reads 2, as it does on the JVM, since the first branch whose feature is on
 ;; wins. :read-cond :preserve hands each #? and #?@ back unresolved, as a
 ;; reader-conditional of its list.
-(define rdr-read-features (make-thread-parameter '()))
-(define rdr-read-cond-preserve (make-thread-parameter #f))
+(define rdr-read-features (sa-make-fresh-parameter '()))
+(define rdr-read-cond-preserve (sa-make-fresh-parameter #f))
 (define (rdr-feature? kw)
   (and (keyword? kw) (jolt-nil? (let ((n (keyword-t-ns kw))) (if n n jolt-nil)))
        (let ((name (keyword-t-name kw)))
@@ -1482,28 +1474,38 @@
                               #f))
         ((cseq? v) (exists rdr-holds-ctor-call? (seq->list v)))
         (else #f)))
-;; A deftype has only the positional form, #ns.T[...], built through its ->T:
-;; the JVM's CtorReader calls the class's constructor for a vector and the static
-;; create(IPersistentMap) for a map, which only a record has.
-(define (rdr-record-literal-value ns simple form)
+(define (rdr-record-literal-value cls form)
   (and (not (rdr-scan-mode)) (not (rdr-edn-mode))
        (or (pmap? form) (pvec? form))
        (not (rdr-holds-ctor-call? form))
-       (let ((ctor (rdr-bound-fn ns (string-append "->" simple))))
-         (cond ((rdr-bound-fn ns (string-append "map->" simple))
-                => (lambda (mapf)
-                     (if (pmap? form)
-                         (list (mapf (rdr-form->data form)))
-                         (and ctor (list (apply ctor (map-flat rdr-form->data (vector->list (pvec-v form)))))))))
-               ((and ctor (pvec? form)
-                     (hashtable-ref chez-deftype-tag-set (string-append ns "." simple) #f))
-                (list (apply ctor (map-flat rdr-form->data (vector->list (pvec-v form))))))
-               ;; No record or deftype by that name, but a host class: CtorReader
-               ;; calls any class's constructor, so #java.util.Date[0] is a Date.
-               ((and (not ctor) (pvec? form) (host-class-known? (string-append ns "." simple)))
-                (list (apply host-new (string-append ns "." simple)
-                             (map-flat rdr-form->data (vector->list (pvec-v form))))))
-               (else #f)))))
+       (host-class-known? cls)
+       (list (rdr-construct cls (if (pmap? form)
+                                    (rdr-form->data form)
+                                    (map-flat rdr-form->data (vector->list (pvec-v form))))))))
+;; The instance of the class CLS that a literal's values make, as CtorReader does:
+;; a list of them goes through the constructor of that many arguments, any class's
+;; (#java.util.Date[0] is a Date), and a map through the static create, which only
+;; a record has.
+(define (rdr-construct cls vals)
+  (cond
+    ((not (host-class-known? cls)) (jolt-throw (jolt-host-throwable "java.lang.ClassNotFoundException" cls)))
+    ((pmap? vals)
+     (let-values (((ns simple) (rdr-class-parts cls)))
+       (let ((mapf (rdr-bound-fn ns (string-append "map->" simple))))
+         (if mapf
+             (mapf vals)
+             (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
+                                              "No matching method create found taking 1 args"))))))
+    (else
+     (let* ((n (length vals)) (ctor (host-ctor-for cls n)))
+       (if ctor
+           (apply ctor vals)
+           (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
+                         (string-append "Unexpected number of constructor arguments to class "
+                                        (jch-jvm-spelling cls) ": got " (number->string n)))))))))
+(define (rdr-class-parts cls)
+  (let ((di (rdr-string-rindex-char cls #\.)))
+    (values (substring cls 0 di) (substring cls (fx+ di 1) (string-length cls)))))
 
 ;; A record literal's keys are keywords: CtorReader refuses any other key
 ;; before it builds anything, where map->T would take "a" as an extra key.
@@ -1524,26 +1526,24 @@
   ;; of a type in a dashed namespace is munged (#my_app.core.Foo{…} — what the
   ;; JVM printed it as). The class graph maps that back to the registered name,
   ;; whose namespace holds the factory; a name it does not know (the type's ns
-  ;; not loaded yet) is taken as written, as before.
-  (let* ((tok (or (jch-registered-name tok) tok))
-         (di (rdr-string-rindex-char tok #\.))
-         (ns (substring tok 0 di))
-         (simple (substring tok (+ di 1) (string-length tok)))
+  ;; not loaded yet) is taken as written.
+  (let* ((cls (or (jch-registered-name tok) tok))
          (value (begin (when (and (pmap? form) (not (rdr-scan-mode))) (rdr-record-check-keys form))
-                       (rdr-record-literal-value ns simple form))))
-    (cond
-      (value (car value))
-      ((pmap? form)
-       (rdr-mark-ctor-form
-        (jolt-list (jolt-symbol ns (string-append "map->" simple))
-                   (rdr-datafy form))))
-      ((pvec? form)
-       (rdr-mark-ctor-form
-        (apply jolt-list (jolt-symbol ns (string-append "->" simple))
-               (map-flat rdr-datafy (vector->list (pvec-v form))))))
-      (else (jolt-throw (jolt-ex-info
-                         (string-append "Unreadable constructor form: #" tok)
-                         empty-pmap))))))
+                       (rdr-record-literal-value cls form))))
+    (let-values (((ns simple) (rdr-class-parts cls)))
+      (cond
+        (value (car value))
+        ((pmap? form)
+         (rdr-mark-ctor-form
+          (jolt-list (jolt-symbol ns (string-append "map->" simple))
+                     (rdr-datafy form))))
+        ((pvec? form)
+         (rdr-mark-ctor-form
+          (apply jolt-list (jolt-symbol ns (string-append "->" simple))
+                 (map-flat rdr-datafy (vector->list (pvec-v form))))))
+        (else (jolt-throw (jolt-ex-info
+                           (string-append "Unreadable constructor form: #" tok)
+                           empty-pmap)))))))
 
 ;; #:ns{…} namespaced map literal: a bare keyword/symbol key gets `ns`, a `:_/x`
 ;; key is un-namespaced, an already-qualified key stays. #::{…} uses the current
@@ -2640,12 +2640,14 @@
               (if changed (apply jolt-hash-map kvs) x)))))
      ((cseq? x)
       (if (rdr-ctor-call? x)
-          ;; Record/type literal: resolve constructor and apply to data-converted args
+          ;; a record literal kept as its call, (ns/->T x ...) or (ns/map->T m),
+          ;; that is now read as data
           (let* ((lst (seq->list x))
-                 (ctor-sym (car lst))
-                 (ctor (var-deref (symbol-t-ns ctor-sym) (symbol-t-name ctor-sym)))
-                 (args (map rdr-un-datafy (cdr lst))))
-            (apply ctor args))
+                 (args (map rdr-un-datafy (cdr lst)))
+                 (ns (symbol-t-ns (car lst))) (factory (symbol-t-name (car lst)))
+                 (map? (char=? (string-ref factory 0) #\m)))
+            (rdr-construct (string-append ns "." (substring factory (if map? 5 2) (string-length factory)))
+                           (if map? (car args) args)))
           (let-values (((items changed) (rdr-conv-each (seq->list x))))
             (if changed (apply jolt-list items) x))))
      (else x)))

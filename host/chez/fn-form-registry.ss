@@ -64,7 +64,7 @@
 ;; before: jolt-with-fn-forms-transient #f is in force around every load.
 ;; Lookups by name are unchanged (string=?), they only try both tables
 ;; (fn-reg-ref).
-(define fn-forms-transient? (make-thread-parameter #f))
+(define fn-forms-transient? (sa-make-fresh-parameter #f))
 (define (jolt-with-fn-forms-transient on? thunk)
   (if (eq? (fn-forms-transient?) on?)
       (thunk)

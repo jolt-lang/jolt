@@ -678,45 +678,39 @@
 (define variadic-tbl-mu (box #f))
 (define-syntax with-variadic-tbl
   (syntax-rules () ((_ e) (sa-with-spin-lock variadic-tbl-mu e))))
-(define (jolt-register-variadic! v proc)
-  (with-variadic-tbl (hashtable-set! variadic-fixed-arity-tbl proc v))
-  proc)
-;; A compiled variadic literal always binds the same number of fixed
-;; parameters. All its closures share one code object, even when they
-;; capture different values. Keep just that weak key, not a weak entry per
-;; closure. Interpreter wrappers and native procedures can share code but
-;; differ in arity or how they consume rest arguments: those keep using
-;; jolt-register-variadic! above.
+;; Every variadic lambda whose closures all bind the same number of fixed parameters is
+;; registered by its code object, which they share: one weak key, whatever they capture
+;; and however many are made. That is a compiled literal and a lambda of the runtime's
+;; own. An apply asks for the code first, so one look also answers for a native that is
+;; not registered. Where a target answers no code, the closure is the key.
 (define (jolt-register-variadic-literal! v proc)
   (let ((key (or (sa-procedure-code proc) proc)))
     (with-variadic-tbl
-      (unless (eqv? (hashtable-ref variadic-fixed-arity-tbl key #f) v)
-        (hashtable-set! variadic-fixed-arity-tbl key v))))
+      (let ((c (hashtable-ref variadic-fixed-arity-tbl key #f)))
+        (unless (eqv? c v)
+          (hashtable-set! variadic-fixed-arity-tbl key (if (pair? c) (list v) v))))))
   proc)
-;; A native factory that mints variadic closures in a hot loop (natives-seq.ss
-;; jolt-fnil) registers its lambdas once at boot instead of each closure, by the
-;; code-name string OBJECT a sample closure answers: every closure of one lambda
-;; answers that same object, so the probe below is an assq on it. Keyed by the
-;; string's contents it was a string hash on every apply of an unregistered fn
-;; (~20ns on (apply vector x v)). Written only at boot, so read unlocked. A
-;; back end whose closures answer no stable name (Gambit) never matches here,
-;; and the factory registers each closure instead.
-(define variadic-code-names '())
-(define (jolt-register-variadic-code! v proc)
-  (let ((nm (sa-procedure-code-name proc)))
-    ;; lambdas bound under one name share its string, so a miss scans each once
-    (when (and nm (not (assq nm variadic-code-names)))
-      (set! variadic-code-names (cons (cons nm v) variadic-code-names)))))
+;; For a closure whose code is another's with another count, an interpreter's wrapper:
+;; it has its own entry, and the code's becomes a pair that says so, of the count of the
+;; code's other closures or #f.
+(define (jolt-register-variadic! v proc)
+  (let ((code (sa-procedure-code proc)))
+    (with-variadic-tbl
+      (let ((c (and code (hashtable-ref variadic-fixed-arity-tbl code #f))))
+        (when (and code (not (pair? c)))
+          (hashtable-set! variadic-fixed-arity-tbl code (list c)))
+        (hashtable-set! variadic-fixed-arity-tbl proc v))))
+  proc)
 (define (variadic-fixed-arity-of proc)
   ;; A finite arity mask rules out a rest parameter. Its negative counterpart
-  ;; does not tell us the fixed count, so consult the registration as before.
+  ;; does not tell us the fixed count.
   (and (negative? (procedure-arity-mask proc))
-       (or (with-variadic-tbl
-             (or (hashtable-ref variadic-fixed-arity-tbl proc #f)
-                 (let ((code (sa-procedure-code proc)))
-                   (and code (hashtable-ref variadic-fixed-arity-tbl code #f)))))
-           (let ((e (assq (sa-procedure-code-name proc) variadic-code-names)))
-             (and e (cdr e))))))
+       (let ((key (or (sa-procedure-code proc) proc)))
+         (with-variadic-tbl
+           (let ((c (hashtable-ref variadic-fixed-arity-tbl key #f)))
+             (if (pair? c)
+                 (or (hashtable-ref variadic-fixed-arity-tbl proc #f) (car c))
+                 c))))))
 ;; The rest binding emitted for every variadic arity. A boxed rest is the seq
 ;; itself; anything else is the ordinary Chez rest list.
 (define (jolt-rest-seq xs)
@@ -1576,6 +1570,7 @@
     ((float-slow)    (set! jolt-float-slow    (extend jolt-float-slow)))
     ((cast-truncate-slow) (set! jolt-cast-truncate-slow (extend jolt-cast-truncate-slow)))
     ((integral-value-slow) (set! jolt-integral-value-slow (extend jolt-integral-value-slow)))
+    ((long-cast-slow) (set! jolt-long-cast-slow (extend jolt-long-cast-slow)))
     (else (error 'register-num-arm!
                  "unknown numeric extension point (an op is its jolt- var minus the prefix)"
                  op))))
@@ -1584,7 +1579,7 @@
 (define (jolt-num-check1 x)
   (if (or (number? x) (jolt-nil? x) (jolt-num-slow? x)) x (jolt-num-cast-throw x)))
 (define jolt-add
-  (jolt-register-variadic! 0
+  (jolt-register-variadic-literal! 0
     (lambda xs
       (let ((bs (boxed-rest-seq xs)))
         (if bs
@@ -1598,7 +1593,7 @@
 (define (jolt-arity0-throw name)
   (jolt-arity-error-name (string-append "clojure.core/" name) 0))
 (define jolt-sub
-  (jolt-register-variadic! 0
+  (jolt-register-variadic-literal! 0
     (lambda xs
       (let ((bs (boxed-rest-seq xs)))
         (if bs
@@ -1610,7 +1605,7 @@
                   ((null? (cdr xs)) (jolt-negate (car xs)))
                   (else (fold-left jolt-sub2 (car xs) (cdr xs)))))))))
 (define jolt-mul
-  (jolt-register-variadic! 0
+  (jolt-register-variadic-literal! 0
     (lambda xs
       (let ((bs (boxed-rest-seq xs)))
         (if bs
@@ -1622,7 +1617,7 @@
                   ((null? (cdr xs)) (jolt-num-check1 (car xs)))
                   (else (fold-left jolt-mul2 (car xs) (cdr xs)))))))))
 (define jolt-div
-  (jolt-register-variadic! 0
+  (jolt-register-variadic-literal! 0
     (lambda xs
       (let ((bs (boxed-rest-seq xs)))
         (if bs
@@ -1634,18 +1629,18 @@
                   ((null? (cdr xs)) (jolt-div2 1 (car xs)))
                   (else (fold-left jolt-div2 (car xs) (cdr xs)))))))))
 (define jolt-min
-  (jolt-register-variadic! 1
+  (jolt-register-variadic-literal! 1
     (lambda (x . xs)
       (let ((bs (boxed-rest-seq xs)))
         (if bs (fold-rest-seq jolt-min2 x bs) (fold-left jolt-min2 x xs))))))
 (define jolt-max
-  (jolt-register-variadic! 1
+  (jolt-register-variadic-literal! 1
     (lambda (x . xs)
       (let ((bs (boxed-rest-seq xs)))
         (if bs (fold-rest-seq jolt-max2 x bs) (fold-left jolt-max2 x xs))))))
 ;; variadic comparison chains for value position ((apply < xs)).
 (define (jolt-cmp-chain op2)
-  (jolt-register-variadic! 1
+  (jolt-register-variadic-literal! 1
     (lambda (x . xs)
       (let ((bs (boxed-rest-seq xs)))
         (if bs
@@ -4058,7 +4053,7 @@
   (syntax-rules () ((_ f) (if (jolt-nil? f) update-in-nil-fn f))))
 
 (define jolt-update-in
-  (jolt-register-variadic! 6
+  (jolt-register-variadic-literal! 6
     (case-lambda
       ((m ks f)
        (let ((f (update-in-fn f)))

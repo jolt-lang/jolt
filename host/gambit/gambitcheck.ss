@@ -12,7 +12,7 @@
 ;;   (b) unit-tests every shim group: record round-trip incl. the parent
 ;;       clause family, hashtable CRUD + entries + weak-eq, fx + bitwise
 ;;       aliases, condition accessors on a caught error, condvar wait/signal,
-;;       parameter fork-inheritance, with-mutex, hasheq known-answer rows
+;;       what a new thread starts with, with-mutex, hasheq known-answer rows
 ;;       (captured from the Chez build via bin/jolt), and the sa-* raise
 ;;       surface (message-carrying conditions).
 ;;
@@ -157,7 +157,9 @@
     sa-ubytevector-ieee-single-ref sa-ubytevector-ieee-single-set!
     sa-ubytevector-ieee-double-ref sa-ubytevector-ieee-double-set!
     ;; define-syntax here: only Chez's annotations carry source positions
-    sa-define-sourced-syntax))
+    sa-define-sourced-syntax
+    ;; syntax, to demand the reason
+    sa-make-inherited-parameter sa-make-process-parameter))
 
 ;; a macro defined through the seam behaves as define-syntax's would
 (sa-define-sourced-syntax gc-sourced-probe
@@ -403,13 +405,23 @@
   ;; with-mutex macro: body value + no deadlock
   (check "with-mutex returns body value"
          (with-mutex (make-mutex) 42) 42)
-  ;; parameter fork-inheritance (the G0 pin)
-  (let ((p (make-thread-parameter 1))
-        (result (make-thread-parameter #f)))
-    (p 2)
-    (let ((t (fork-thread (lambda () (result (p))))))
+  ;; what a new thread starts with, and that it has cells of its own
+  (let ((fresh (sa-make-fresh-parameter 'start))
+        (other (sa-make-fresh-parameter 'here 'there))
+        (inherited (sa-make-inherited-parameter 'made "the row is about it"))
+        (seen #f))
+    (fresh 'parent)
+    (inherited 'parent)
+    (let ((t (fork-thread
+               (lambda ()
+                 (sa-call-with-adopted-thread
+                   (lambda ()
+                     (set! seen (list (fresh) (other) (inherited)))
+                     (fresh 'child)))))))
       (thread-join! t)
-      (check "parameter fork-inheritance: child sees parent's current value" (result) 2)))
+      (check "an adopted thread's parameters: fresh, fresh with a start, inherited"
+             seen '(start there parent))
+      (check "a child's assignment does not reach its creator" (fresh) 'parent)))
   ;; virtual registers are PER THREAD and a fresh thread starts every slot at
   ;; fixnum 0 -- Chez's contract, which the runtime leans on for anything a
   ;; child must not inherit (an interrupt box, a per-thread cache). Probed on

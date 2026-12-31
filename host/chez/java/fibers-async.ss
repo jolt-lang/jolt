@@ -176,15 +176,14 @@
 ;; jolt-fiber-ensure-carrier! starts it at the first :fiber go spawn.
 
 ;; (jolt-fiber-go-spawn thunk) -> buffered(1) channel. Conveys the parent's
-;; dynamic slice (sa-fiber-spawn reads the spawner's bindings; *txn* is never
-;; conveyed — a child spawned inside a dosync cannot join the parent's txn,
-;; the same rule async-go-spawn-thread enforces for threads).
+;; dynamic slice (sa-fiber-spawn reads the spawner's bindings, and starts the
+;; child with no *txn*: one spawned inside a dosync cannot join the parent's txn,
+;; as a thread cannot).
 (define (jolt-fiber-go-spawn thunk)
   (let ((w (ac-make 1 'fixed #f)))
     (go-chan-register! w)                     ; before the spawn — see async.ss
     (sa-fiber-spawn
      (lambda ()
-       (*txn* #f)
        (let ((r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))
          (if (car r)
              (when (not (jolt-nil? (cdr r))) (jolt-async-give w (cdr r)))
@@ -332,7 +331,6 @@
   (let ((thunk (runnable->thunk r)))
     (sa-fiber-spawn
      (lambda ()
-       (*txn* #f)
        (guard (e (#t (async-report-uncaught! "fiber-execute task" e)))
          (jolt-invoke thunk))))
     ;; a carrier may not exist yet on the very first spawn (fiber-spawn's own
@@ -422,7 +420,7 @@
 ;; namespace — its commit/switch discipline belongs to the poller.
 (def-var! "jolt.host" "fiber-spawn"
   (lambda (f)
-    (let ((fib (sa-fiber-spawn (lambda () (*txn* #f) (jolt-invoke f)))))
+    (let ((fib (sa-fiber-spawn (lambda () (jolt-invoke f)))))
       (jolt-fiber-ensure-carrier!)
       fib)))
 ;; Pools besides the default (fibers.ss, jolt-fiber-pool-make). A spawn into a
@@ -441,7 +439,7 @@
   (lambda (fib) (or (jolt-fiber-pool-of fib) jolt-nil)))
 (def-var! "jolt.host" "fiber-pool-spawn"
   (lambda (p f)
-    (or (jolt-fiber-pool-spawn p (lambda () (*txn* #f) (jolt-invoke f)))
+    (or (jolt-fiber-pool-spawn p (lambda () (jolt-invoke f)))
         jolt-nil)))
 (def-var! "jolt.host" "fiber-pool-shutdown!"
   (lambda (p) (jolt-fiber-pool-shutdown! p) jolt-nil))

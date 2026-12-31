@@ -51,9 +51,9 @@
 ;; String.format(Locale, …) call, which binds this to the locale's separator —
 ;; the JVM formats 123.045 as "123,045" under de. Bound rather than passed so
 ;; every directive path picks it up without threading an argument through.
-(define format-decimal-sep (make-parameter "."))
+(define format-decimal-sep (sa-make-fresh-parameter "."))
 ;; …and the , flag's grouping separator, "," but for the locale's ("1.234,5" under de)
-(define format-grouping-sep (make-parameter ","))
+(define format-grouping-sep (sa-make-fresh-parameter ","))
 ;; --- the decimal digits of a number ---------------------------------------------
 ;; (num-digits x) -> (values digits expo) for a finite x >= 0: digits are the
 ;; significant decimal digits with no leading or trailing zeros ("0" for zero),

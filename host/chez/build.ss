@@ -127,13 +127,15 @@
 
 ;; The target machine: #f = build for the host; a Chez machine string
 ;; ("ta6osx", "tarm64le", "ta6nt", …) = cross-compile. Set by jolt build --target.
-(define bld-target (make-parameter #f))
+(define bld-target
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 ;; A prepared target pack: a directory holding the target's petite.boot,
 ;; scheme.boot, libkernel.a and scheme.h (the csv layout), the cross xpatch, a
 ;; `link-libs` file with the target link flags, and static lz4/zlib under lib/.
 ;; Required when bld-target is set. Produced by the one-time ChezScheme cross
 ;; setup — see tools/cross-compile/README.md.
-(define bld-target-pack (make-parameter #f))
+(define bld-target-pack
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 ;; --signable: force the spawned-cc build path (build-with-cc) for a
 ;; same-machine executable even when this process carries an embedded
 ;; launcher stub. A self-contained build appends the boot image as raw
@@ -148,7 +150,8 @@
 ;; kernel files (bld-embedded-kernel?) takes build-self-contained-cc instead:
 ;; the in-process compile, then the same cc link against its own kernel, so
 ;; it needs a C compiler but no Chez install (jolt#1255).
-(define bld-signable (make-parameter #f))
+(define bld-signable
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 ;; Does this process carry everything a cc link needs in place of a Chez install
 ;; — the boots, scheme.h and libkernel.a (the self-contained jolt does)? Then a
 ;; --signable build compiles in process and needs only the C compiler.
@@ -157,7 +160,8 @@
            '("stub/launcher" "csv/petite.boot" "csv/scheme.boot" "csv/scheme.h" "csv/libkernel.a")))
 ;; deps.edn :jolt/build {:exclude-resources [glob …]}: dependency-root files
 ;; NOT to bake into the binary (bld-dep-resources), as a list of glob strings.
-(define bld-exclude-resources (make-parameter '()))
+(define bld-exclude-resources
+  (sa-make-process-parameter '() "a build takes over the process, and its compile workers read it"))
 ;; The effective target machine, and whether this is a cross build.
 (define (bld-eff-machine) (or (bld-target) bld-machine))
 (define (bld-cross?) (and (bld-target) (not (string=? (bld-target) bld-machine)) #t))
@@ -468,7 +472,8 @@
 ;; They outrank the search below: the self-contained jolt has no Chez install to
 ;; look in, so it carries the archives its own kernel was linked against and
 ;; spills them for the one link it still performs (bld-relink-stub).
-(define bld-bundled-archives (make-parameter '()))
+(define bld-bundled-archives
+  (sa-make-process-parameter '() "a build takes over the process, and its compile workers read it"))
 
 ;; lib name -> (Homebrew keg, pkg-config module), for the macOS fallbacks.
 (define bld-archive-sources '(("lz4" "lz4" "liblz4") ("z" "zlib" "zlib")))
@@ -1461,11 +1466,10 @@
     (reverse ns-nodes)))
 
 ;; Strings emitted before each app ns's forms, replaying what the source loader
-;; does per file: (1) set chez-current-ns so runtime ns-sensitive setup forms
-;; (defmulti/defmethod resolve their target var through it) land in the right ns;
-;; (2) register the ns's :as aliases so a quoted alias resolves at runtime — a
-;; (defmethod ig/foo …) passes 'ig/foo to defmethod-setup, which needs ig -> the
-;; real ns, but the build strips the (ns …) form that would register it.
+;; does per file: (1) set chez-current-ns so what reads the current ns at runtime
+;; (*ns*, a resolve, an intern) sees the right one; (2) register the ns's :as aliases
+;; so a quoted alias resolves at runtime — (resolve 'ig/foo) needs ig -> the real ns,
+;; but the build strips the (ns …) form that would register it.
 (define (bld-scan-spec! ns-name spec emit!)
   (let ((items (cond ((pvec? spec) (seq->list spec))
                      ((cseq? spec) (seq->list spec))
@@ -1503,9 +1507,9 @@
                    (emit! (string-append "(chez-register-alias! " (ei-str-lit ns-name)
                                          " " (ei-str-lit (symbol-t-name v))
                                          " " (ei-str-lit target) ")")))
-                  ;; :refer [a b] / :refer :all — a defmethod on a referred multifn
-                  ;; resolves the bare name through the refer table at runtime, under
-                  ;; the name :rename gives it, as the loader registers it (ns.ss).
+                  ;; :refer [a b] / :refer :all — a resolve of the bare name goes
+                  ;; through the refer table at runtime, under the name :rename gives
+                  ;; it, as the loader registers it (ns.ss).
                   ((or (string=? (keyword-t-name k) "refer") (string=? (keyword-t-name k) "only"))
                    (cond
                      ((and (keyword? v) (string=? (keyword-t-name v) "all"))
@@ -3964,7 +3968,8 @@
 ;; bld-block-profile: #f, 'gen, or (paths . digest) for --profile-use, the
 ;; digest of the files' bytes. A pair of strings, so it travels to the compile
 ;; workers inside their job vectors.
-(define bld-block-profile (make-parameter #f))
+(define bld-block-profile
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 (define (bld-profile-gen?) (eq? (bld-block-profile) 'gen))
 (define (bld-profile-use) (let ((p (bld-block-profile))) (and (pair? p) p)))
 (define (bld-profile-tag)
@@ -4228,7 +4233,8 @@
 ;; The mode is resolved once, in jolt.main (CLI flag > deps.edn > JOLT_BOOT /
 ;; JOLT_NO_VFASL > default) and passed down; nothing here re-reads the
 ;; environment, so there is one precedence rule rather than two.
-(define bld-boot-mode (make-parameter 'fast))
+(define bld-boot-mode
+  (sa-make-process-parameter 'fast "a build takes over the process, and its compile workers read it"))
 
 (define (bld-vfasl-disabled?) (eq? (bld-boot-mode) 'plain))
 
@@ -4274,7 +4280,8 @@
 ;; code that rots. test/chez/vfasl-ceiling-test.ss lowers the ceiling and drives
 ;; the whole path against a boot it can build in a second. Nothing in a build
 ;; moves it.
-(define bld-lz4-image-ceiling (make-parameter (expt 2 28)))
+(define bld-lz4-image-ceiling
+  (sa-make-process-parameter (expt 2 28) "a build takes over the process, and its compile workers read it"))
 
 ;; The largest uncompressed size any LZ4 entry of the boot file PATH declares, or
 ;; 0 when it has none. #f when the bytes do not parse as the framing below, which

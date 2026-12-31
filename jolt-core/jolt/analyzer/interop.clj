@@ -54,10 +54,12 @@
         letter (get array-prim-letters cname)]
     (if letter
       (str prefix letter)
-      (let [r (resolve-global ctx (symbol cname))
-            fqn (cond (= :class (:kind r)) (:name r)
+      (let [own (deftype-ctor-class ctx cname)
+            r (when-not own (resolve-global ctx (symbol cname)))
+            fqn (cond own own
+                      (= :class (:kind r)) (:name r)
                       (resolve-class-hint cname) (resolve-class-hint cname)
-                      (host-class-name? cname) cname
+                      (host-class-name? ctx cname) cname
                       :else nil)]
         (when fqn (str prefix "L" fqn ";"))))))
 
@@ -103,16 +105,16 @@
 ;; A registered class wins over the shape: (defrecord point [x]) makes
 ;; `point/create` a static call however lowercase the name, as the JVM's
 ;; macroexpand1 finds the class before resolveIn ever runs.
-;; A bare name a deftype or defrecord of THIS namespace defines is that type,
-;; its "ns.Name" tag, as a bare (Name. …) is (analyze-ctor): R/create in the
-;; ns that defined R is that R's, whichever other R was defined since, and a
-;; record named like a host class (Date) keeps its statics apart from it.
+;; A bare name THIS namespace maps to a class, a type it defines or an import, is
+;; that class in full, as a bare (Name. …) is (analyze-ctor): R/create in the
+;; ns that defined or imported R is that R's, whichever other R was defined since,
+;; and a record named like a host class (Date) keeps its statics apart from it.
 (defn static-class-ns [ctx ns nm]
   (let [target (namespace-for ctx ns)
         own (deftype-ctor-class ctx ns)]
     (cond
       own own
-      (host-class-name? ns) ns
+      (host-class-name? ctx ns) ns
       (and (ns-shaped-name? ns) (not target))
         (analysis-error :analyze/unknown-namespace
          (str "No such namespace: " ns)

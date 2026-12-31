@@ -528,9 +528,13 @@
 ;; a condition with no jolt class and no message at all, printing as
 ;; #object[:object]. (ns-name nil) is a plausible slip in any macro that reads a
 ;; :ns out of metadata, and it said nothing whatsoever about what went wrong.
+;; A namespace is found by the whole symbol, so 'x/user names one called x/user and
+;; never user.
 (define (ns-desig->name d)
   (cond ((jns? d) (jns-name d))
-        ((symbol-t? d) (symbol-t-name d))
+        ((symbol-t? d)
+         (let ((ns (jolt-namespace d)))
+           (if (jolt-nil? ns) (symbol-t-name d) (string-append ns "/" (symbol-t-name d)))))
         ((jolt-nil? d)
          (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
                                           (jolt-null-invoke "Object.hashCode()" "key"))))
@@ -1294,7 +1298,7 @@
     (chez-register-alias! cns alias target)
     jolt-nil))
 (define (jolt-ns-unalias ns-desig alias-sym)
-  (let ((cns (ns-desig->name ns-desig)))
+  (let ((cns (jns-name (jolt-the-ns ns-desig))))
     (jolt-with-mutex ns-map-mu
       (let ((t (hashtable-ref ns-alias-table cns #f)))
         (when t (hashtable-delete! t (symbol-t-name alias-sym))))))
@@ -1306,6 +1310,8 @@
 (define (jolt-refer ns-sym . filters)
   (let ((target (ns-desig->name ns-sym)) (cns (chez-current-ns))
         (only #f) (excl '()) (rename #f))
+    (unless (ns-lookup target)
+      (throw-jvm (quote Exception) (string-append "No namespace: " target)))
     ;; parse :only / :exclude name lists and the :rename map
     (let loop ((a filters))
       (when (and (pair? a) (pair? (cdr a)))

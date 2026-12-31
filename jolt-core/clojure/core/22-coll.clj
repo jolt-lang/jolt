@@ -317,13 +317,6 @@
           (reduced (hash-map ::halt (if retf (retf (rf result) input) input)))
           (rf result input)))))))
 
-;; parse-boolean: exact "true"/"false" only; nil on anything else, throw on a
-;; non-string (Clojure 1.11).
-(defn parse-boolean [s]
-  (if (string? s)
-    (cond (= s "true") true (= s "false") false :else nil)
-    (throw (IllegalArgumentException. (str "parse-boolean requires a string, got: " s)))))
-
 (defn newline [] (__append "\n") nil)
 
 ;; seque: jolt is single-threaded eager here — the queue is a no-op and the

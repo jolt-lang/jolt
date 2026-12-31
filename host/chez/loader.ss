@@ -504,7 +504,7 @@
               (loop (cdr es)))))))
 ;; load-file names the file by its absolute path, as Compiler.loadFile does, even
 ;; when a root also resolves that location.
-(define ldr-file-load-path (make-thread-parameter #f))
+(define ldr-file-load-path (sa-make-fresh-parameter #f))
 ;; The reader asks once per form, so the last answer is kept: one pair, replaced
 ;; whole, so a racing reader sees an old answer or a new one, never half of each.
 (define ldr-last-name (cons "" ""))
@@ -1440,7 +1440,7 @@
         (aot-ns-digest dep (eq? assumed 'full)))))
 ;; The (dep . surface) pairs the loading artifact's key rests on and that are
 ;; still to be checked, in a box; #f outside a cached load.
-(define aot-loading-assumed (make-thread-parameter #f))
+(define aot-loading-assumed (sa-make-fresh-parameter #f))
 (define (aot-assumption-holds? a) (equal? (aot-ct-state (car a)) (cdr a)))
 ;; Between two forms of the artifact: every dep that has finished loading must
 ;; read inert with the surface folded for it.
@@ -1475,14 +1475,14 @@
                      (let ((f (find-ns-file ns))) (and f (ldr-install-file? f) #t)))))
           (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-runtime-ns-memo ns v))
           v))))
-;; rt.ss note-compile-input!. Slot 3 of the sink says the compile ran user code,
-;; slot 4 that it ran code of a namespace edited by hand.
+;; rt.ss note-compile-input!: the compile ran user code, or code of a namespace
+;; edited by hand.
 (define (aot-note-user-code! ns)
-  (let ((sink (aot-dep-sink)))
-    (when (vector? sink)
+  (let ((rec (current-load-record)))
+    (when (and rec (load-record-open? rec))
       (unless (and ns (aot-runtime-ns? ns))
-        (vector-set! sink 3 #t)
-        (when (and ns (hashtable-ref aot-live-edits ns #f)) (vector-set! sink 4 #t))))))
+        (load-record-user-code?-set! rec #t)
+        (when (and ns (hashtable-ref aot-live-edits ns #f)) (load-record-live-edit?-set! rec #t))))))
 
 ;; --- namespaces edited by hand ------------------------------------------------
 ;; NS -> 'root (only var roots were replaced, by alter-var-root) or 'def (a def, a
@@ -1490,15 +1490,14 @@
 ;; a load does is described by the sources loaded. Removing the namespace clears
 ;; it: what comes back is what its source says.
 (define aot-live-edits (make-hashtable string-hash string=?))
-;; The context (ldr-load-ctx) running a namespace load. A thread started inside
-;; one inherits the value and is not it.
-(define ldr-loading-ctx (make-thread-parameter #f))
+;; Is a namespace load running here?
+(define ldr-in-load? (sa-make-fresh-parameter #f))
 ;; The last (namespace . mark): a loop of alter-var-roots or defs asks only this.
 (define aot-last-edit '(#f . #f))
 (define (aot-note-edit! ns kind)
   (unless (and (not (eq? kind 'removed))
                (or (let ((l aot-last-edit)) (and (eq? ns (car l)) (or (eq? (cdr l) 'def) (eq? (cdr l) kind))))
-                   (let ((ctx (ldr-loading-ctx))) (and ctx (eqv? ctx (ldr-load-ctx))))))
+                   (ldr-in-load?)))
     (jolt-with-mutex ldr-tbl-mu
       (let ((was (hashtable-ref aot-live-edits ns #f)))
         (set! aot-last-edit '(#f . #f))
@@ -1591,20 +1590,21 @@
 ;; ns-load+register (ns.ss), so the record covers a top-level (require …) and a
 ;; :require clause alike. They are written beside the fasl, in a sidecar named by
 ;; the namespace's own hash alone — the one key derivable before its deps are known.
-(define aot-dep-sink (make-thread-parameter #f))
-;; A namespace's sidecars describe a graph compiled with one set of
-;; options. Record edges that cross a binding here, even on a deduped require.
-;; Slots 3 and 4: aot-note-user-code!.
-(define (aot-new-dep-sink) (vector '() (aot-linkage-tag) '() #f #f))
+;;
+;; The record is io.ss's load-record. A namespace's sidecars describe a graph
+;; compiled with one set of options, so it notes the edges that cross a binding of
+;; them too (mixed), even on a deduped require.
+(define (aot-new-record) (new-load-record (aot-linkage-tag)))
 ;; Called from the require/use load step for every target, whether or not the
 ;; target was already loaded — a dedup'd require is still a dependency.
 (define (aot-record-dep! name)
-  (let ((sink (aot-dep-sink)))
-    (when (vector? sink)
-      (unless (member name (vector-ref sink 0))
-        (vector-set! sink 0 (cons name (vector-ref sink 0))))
-      (unless (equal? (vector-ref sink 1) (aot-linkage-tag))
-        (vector-set! sink 2 (cons name (vector-ref sink 2)))))))
+  (let ((rec (current-load-record)))
+    (when (and rec (load-record-open? rec))
+      (jolt-with-mutex (load-record-mu rec)
+        (unless (member name (load-record-deps rec))
+          (load-record-deps-set! rec (cons name (load-record-deps rec))))
+        (unless (equal? (load-record-linkage rec) (aot-linkage-tag))
+          (load-record-mixed-set! rec (cons name (load-record-mixed rec))))))))
 
 (define (aot-dep-sidecar base) (string-append base ".deps"))
 ;; Through a temp file and a rename, like every other sidecar: written in place,
@@ -1627,7 +1627,7 @@
 ;; untouched, so its hash still matches (jolt#576).
 ;;
 ;; The reads are RECORDED during the compile, the way the requires are: io.ss's
-;; io-file-read-sink is bound around the capture load and every user-facing read
+;; load-record is bound around the capture load and every user-facing read
 ;; (slurp, io/reader, io/input-stream, io/resource, Files/read*) announces its
 ;; path. That covers a path spelled any of the ways a program can spell one,
 ;; without the loader having to know which.
@@ -2280,11 +2280,7 @@
         (aot-info (string-append "deferred " name " until " open " settles"))
         (publish!))))
 (define (aot-compile-and-cache name file src own)
-  (let ((sink (aot-new-dep-sink))
-        ;; the files this compile reads, collected the same way and for the same
-        ;; reason (io.ss io-file-read-sink). A nested require binds its own, so a
-        ;; dependency's reads are recorded against the dependency.
-        (res-sink (vector '()))
+  (let ((rec (aot-new-record))
         (stamps (vector file '())))
     ;; open until the sidecars are written; an unwind drops whatever was queued
     ;; on it, which then only misses next run
@@ -2292,21 +2288,25 @@
       (lambda () (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-open-compiles name '())))
       #f
       (lambda ()
-        (let* ((captured (parameterize ((aot-dep-sink sink) (io-file-read-sink res-sink)
-                                        (jolt-def-ordinal-sink stamps))
-                           (aot-compile-namespace file src)))
-               (deps (filter aot-cacheable-file (vector-ref sink 0)))
-               (res (vector-ref res-sink 0)))
+        ;; a nested require binds a record of its own, so a dependency's reads are
+        ;; recorded against the dependency
+        (let* ((captured (call-with-load-record rec
+                           (lambda ()
+                             (parameterize ((jolt-def-ordinal-sink stamps))
+                               (aot-compile-namespace file src)))))
+               (deps (filter aot-cacheable-file (load-record-deps rec)))
+               (res (load-record-files rec))
+               (user-code? (load-record-user-code? rec)))
           (if (and (aot-compatible-deps? deps)
-                   (not (exists (lambda (d) (member d deps)) (vector-ref sink 2)))
-                   (not (vector-ref sink 4))
-                   (aot-live-matches? name deps (or (vector-ref sink 3) (not (aot-narrow?)))))
+                   (not (exists (lambda (d) (member d deps)) (load-record-mixed rec)))
+                   (not (load-record-live-edit? rec))
+                   (aot-live-matches? name deps (or user-code? (not (aot-narrow?)))))
               (begin
-                (aot-write-sidecars! name own (aot-base-for-own name own) deps res (vector-ref sink 3))
+                (aot-write-sidecars! name own (aot-base-for-own name own) deps res user-code?)
                 (aot-publish-when-readers-settle!
                   name (lambda ()
                          ;; A data reader can settle outside the binding.
-                         (when (equal? (vector-ref sink 1) (aot-linkage-tag))
+                         (when (equal? (load-record-linkage rec) (aot-linkage-tag))
                            (aot-publish-artifact! name own deps res captured stamps)))))
               (begin
                 (jolt-with-mutex ldr-tbl-mu (hashtable-set! aot-own-loaded name 'mixed))
@@ -2430,7 +2430,7 @@
     (if m (string-append " (" m ")") "")))
 
 ;; The file a cached artifact is being loaded for, while it loads.
-(define aot-loading-file (make-thread-parameter #f))
+(define aot-loading-file (sa-make-fresh-parameter #f))
 ;; Replay the first-def stamps a source load of the artifact's file made (rt.ss
 ;; var-def-ordinals): a cached load runs compiled defs outside the reader walk
 ;; that stamps them, and a build's pass 1 loading from the cache would otherwise
@@ -2603,14 +2603,14 @@
 (define (aot-load-or-compile name file force?)
   (cond
     ;; install-owned + an embedded fasl baked in: load the compiled code.
-    ;; Sinks are #f like a cache hit: the fasl re-runs its own requires and
+    ;; No record, like a cache hit: the fasl re-runs its own requires and
     ;; reads, which the bytes already describe, so there is nothing to capture.
     ;; Not for a build driver's source-only load, which jolt-load-embedded-fasl!
     ;; refuses: that falls through to the cache below.
     ((and (not force?) (not (ldr-reload-all?)) (not (ldr-source-only?))
           (ldr-install-file? file)
           (jolt-embedded-fasl name))
-     (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
+     (parameterize ((current-load-record #f))
        (unless (jolt-load-embedded-fasl! name file)
          ;; embedded fasl registered but failed to load: fall back to source.
          (ldr-wrapping (lambda () (load-jolt-file file))))))
@@ -2642,8 +2642,8 @@
           ;; and a cache directory this process could not create is no cache
           (aot-cache-usable?))
      ;; the deps and reads this ns's own load records belong to IT, not to
-     ;; whoever is requiring it — bind fresh sinks so a nested load can't append
-     ;; to the enclosing one. A hit binds #f on both: the fasl it loads re-runs
+     ;; whoever is requiring it — bind a fresh record so a nested load can't append
+     ;; to the enclosing one. A hit binds #f: the fasl it loads re-runs
      ;; the requires and re-does the reads, and those are already described by
      ;; this namespace's own sidecars.
      (let*-values (((own source) (aot-load-key name file)))
@@ -2662,13 +2662,12 @@
          ((and (aot-compatible-deps? deps) (file-exists? so)
                (aot-live-matches? name deps (aot-sees-all? assumed)))
           (aot-info (string-append "hit " name))
-          (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
+          (parameterize ((current-load-record #f))
             (aot-safe-load-or-recompile name file source base assumed-now)))
          ((not (aot-cache-writable?))
           (aot-info (string-append "miss-readonly " name))
           (let ((ks (force source)))
-            (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
-                           (jolt-aot-capture #f))
+            (parameterize ((current-load-record #f) (jolt-aot-capture #f))
               (ldr-wrapping (lambda () (load-jolt-file* file (cdr ks)))))))
          (else
           (aot-info (string-append "miss " name))
@@ -2678,7 +2677,7 @@
      ;; a reload bypasses the cache, and whatever key this process read for the
      ;; namespace before may no longer describe its source
      (when force? (aot-forget-own-key! name))
-     (parameterize ((aot-dep-sink #f) (io-file-read-sink #f))
+     (parameterize ((current-load-record #f))
        (ldr-wrapping (lambda () (load-jolt-file file)))))))
 
 ;; Mark a namespace as loaded in both the host hashtable and the *loaded-libs* ref.
@@ -2819,14 +2818,16 @@
 ;; from) through ns-loaded-hook — so a compiled artifact standing in for the source
 ;; would hand it a path with no source behind it. Compiled output is a load
 ;; shortcut; a build wants the real thing.
-(define ldr-source-only? (make-thread-parameter #f))
+(define ldr-source-only?
+  (sa-make-process-parameter #f "a namespace the app loads on a thread of its own is part of the build"))
 ;; ...except the AOT cache, when the build's pass 1 asks for it: a cached
 ;; namespace loads the same program its source would (the cache's contract for
 ;; `jolt run`), replays its def-ordinal stamps (aot-replay-def-ordinals!), and
 ;; the emit walk reads the source file the ns-loaded hook names either way. The
 ;; build otherwise recompiled every namespace from source on every build just
 ;; to load it — 16s of a 46s rebuild of a 231-namespace app (#1059).
-(define ldr-build-aot-cache? (make-thread-parameter #f))
+(define ldr-build-aot-cache?
+  (sa-make-process-parameter #f "a namespace the app loads on a thread of its own is part of the build"))
 
 ;; The base path of the first usable artifact for `name` on the source roots, or
 ;; #f. This is the load side: the JVM finds compiled output through the classpath,
@@ -2908,10 +2909,10 @@
 ;; requires, and those would find nothing.
 (define (cpath-compile-load name file dir)
   (let* ((src (ldr-read-source file))
-         (sink (aot-new-dep-sink))
-         (captured (parameterize ((aot-dep-sink sink)) (aot-capture-load file src))))
+         (rec (aot-new-record))
+         (captured (call-with-load-record rec (lambda () (aot-capture-load file src)))))
     (and (string? captured) (fx>? (string-length captured) 0)
-         (cpath-publish! name dir captured (filter aot-cacheable-file (vector-ref sink 0))))))
+         (cpath-publish! name dir captured (filter aot-cacheable-file (load-record-deps rec))))))
 
 ;; Is a compile in progress and pointed somewhere? Install-owned source is exempt:
 ;; it is part of the runtime (already covered by the runtime fingerprint), and
@@ -2943,7 +2944,7 @@
          (base (guard (e (else (set-chez-ns! saved) (raise e)))
                  (cpath-with-compile-files
                    (lambda ()
-                     (parameterize ((ldr-loading-ctx (ldr-load-ctx))) (cpath-compile-load name file dir)))))))
+                     (parameterize ((ldr-in-load? #t)) (cpath-compile-load name file dir)))))))
     (set-chez-ns! saved)
     (unless (or (ns-has-vars? name) (hashtable-ref ns-registry name #f))
       (throw-jvm 'java.lang.Exception
@@ -2963,11 +2964,11 @@
 ;; extent has already claimed. A bare "dedup off" flag reloaded a shared
 ;; dependency at every require site, so the work doubled with each level of a
 ;; diamond. Mutated only under ldr-load-mu. :verbose prints each load to stderr.
-(define ldr-reload-all? (make-thread-parameter #f))
+(define ldr-reload-all? (sa-make-fresh-parameter #f))
 (define (ldr-reloaded-in-extent? name)
   (let ((seen (ldr-reload-all?)))
     (and seen (hashtable-contains? seen name))))
-(define ldr-verbose? (make-thread-parameter #f))
+(define ldr-verbose? (sa-make-fresh-parameter #f))
 
 ;; --- the load protocol (concurrent require) ---------------------------------
 ;; Two threads requiring one namespace at once both used to pass the loaded-ns
@@ -3517,7 +3518,7 @@
             (when (or (not run?) (run?))
               (call-with-zipdir-read-scope
                 (lambda ()
-                  (parameterize ((ldr-loading-ctx (ldr-load-ctx)))
+                  (parameterize ((ldr-in-load? #t))
                     (lib-with-install-ns-mark name (lambda () (ldr-load-body name force? was-loaded?)))))))
             (set! finished? #t)))
         (jolt-masked-cleanup lv
@@ -4027,22 +4028,20 @@
 (def-var! "jolt.host" "call-with-capture"
   (lambda (capture? thunk)
     (if (not (jolt-truthy? capture?))
-        (parameterize ((jolt-aot-capture #f) (aot-dep-sink #f) (io-file-read-sink #f))
+        (parameterize ((jolt-aot-capture #f) (current-load-record #f))
           (jolt-invoke0 thunk)
           (jolt-list jolt-nil (jolt-list) (jolt-list)))
-        (let ((cap (open-output-string))
-              (sink (aot-new-dep-sink))
-              (reads (vector '())))
-          (parameterize ((jolt-aot-capture cap)
-                         ;; a host file loaded while this compiles tees nothing
-                         (jolt-aot-capture-file #f)
-                         (aot-dep-sink sink)
-                         (io-file-read-sink reads))
-            (jolt-invoke0 thunk))
+        (let ((cap (open-output-string)) (rec (aot-new-record)))
+          (call-with-load-record rec
+            (lambda ()
+              (parameterize ((jolt-aot-capture cap)
+                             ;; a host file loaded while this compiles tees nothing
+                             (jolt-aot-capture-file #f))
+                (jolt-invoke0 thunk))))
           (let ((s (get-output-string cap)))
             (jolt-list (if (fx=? 0 (string-length s)) jolt-nil s)
-                       (apply jolt-list (vector-ref sink 0))
-                       (apply jolt-list (vector-ref reads 0))))))))
+                       (apply jolt-list (load-record-deps rec))
+                       (apply jolt-list (load-record-files rec))))))))
 ;; Publish CAPTURED as BASE.so (with BASE.scm beside it), the way the host cache
 ;; publishes: a temp file renamed into place, so a reader sees a whole artifact
 ;; or none. TOKEN is the
@@ -4077,7 +4076,7 @@
     (let ((token (jolt-str-render-one token)))
       (aot-complete-reset! token)
       ;; the artifact sets each unit's line base as it replays them
-      (parameterize ((aot-dep-sink #f) (io-file-read-sink #f)
+      (parameterize ((current-load-record #f)
                      (jolt-aot-capture #f) (fn-forms-transient? #f))
         (with-unit-line-base-frame (load (jolt-str-render-one so))))
       (let ((ok (aot-complete? token)))

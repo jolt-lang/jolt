@@ -57,8 +57,8 @@
               (else (jolt-condition-wait (vector-ref w 1) (async-pool-mu p) (mono-duration-until deadline))
                     (wait)))))))
 
-;; A worker starts each task as a pool thread does: no transaction, no bindings
-;; (a go or thread body installs its own), and no interrupt left by the last one.
+;; A worker starts each task with no bindings, since a go or thread body installs a
+;; snapshot and leaves it (async.ss), and with no interrupt left by the last one.
 ;; A new thread's Scheme stack (about 84KB, Chez's default-stack-size) comes out
 ;; of the heap and counts toward the collect trip like any allocation, so a
 ;; burst of growth requests collections that cannot reclaim it: the stacks are
@@ -76,7 +76,6 @@
       (let ((w (vector #f (jolt-make-cv))))
         (let loop ((task first))
           (when task
-            (*txn* #f)
             (dyn-binding-stack '())
             (chez-current-ns-param thread-root-ns)
             (jolt-interrupt-take! (current-interrupt-box))
@@ -132,8 +131,8 @@
             ((eq? kw kw-compute) compute-pool)
             (else 'io))))
 ;; Run THUNK on WORKLOAD's executor.
-(define (async-exec! kw thunk)
-  (let ((e (workload-executor kw)))
+(define (async-exec! kw thunk*)
+  (let ((e (workload-executor kw)) (thunk (carry-load-record thunk*)))
     (cond ((async-pool? e) (async-pool-execute! e thunk))
           ((eq? e 'io) (async-fiber-execute thunk))
           (else (record-method-dispatch e "execute" (jolt-list thunk))))))

@@ -20,6 +20,8 @@
 ;;              what ns-publics of a tiny ns costs.
 ;;   set-shape  intersection walked its FIRST argument — big ∩ small must cost
 ;;              what small ∩ big costs (the reference's smaller-side swap).
+;;   exponent   converting, comparing or dividing a BigDecimal made 10^scale first,
+;;              so 1E-1000000000M out of a data file never answered.
 ;;   rethrow    a catch walked every try open on the stack, not only the ones
 ;;              the throw left, so an exception rethrown through n trys, or out
 ;;              of n nested delays, cost O(n^2) (#2408).
@@ -245,6 +247,33 @@
         probe (fn [r] #(dotimes [_ reps] (count r) (contains? r :x) (seq r)))]
     (judge-thunks "proto-shape" (probe one) (probe many) 3.0
            "record collection ops are re-walking the type's protocol table (find-method-any-protocol, protocols.ss) — 8 protocols cost more than 1"))
+
+  ;; exponent independence: what is asked of a BigDecimal here is settled by its
+  ;; digits and its exponent, so 1E-4000M must cost what 1E-1000M does. Only a build
+  ;; that passes is asked about a billion: 10^1000000000 never ends.
+  (let [reps 40
+        probe (fn [e]
+                (let [lo (bigdec (str "1E-" e)) hi (bigdec (str "1E+" e)) low (- hi)]
+                  #(dotimes [_ reps]
+                     (double lo) (double hi) (unchecked-float lo) (long lo) (unchecked-long hi)
+                     (.longValue ^java.math.BigDecimal lo) (== 1.0 lo) (< 1.0 hi) (compare 1M lo)
+                     (compare low hi) (= lo hi) (== 1 hi) (nth [1] lo) (/ lo 2M) (quot lo 2M))))
+        before @failures]
+    (judge-thunks "exponent" (probe 1000) (probe 4000) 4.0
+                  "a BigDecimal is multiplied out to its scale to be converted, compared or divided (jbd-exponent, java/bigdec.ss)")
+    (when (= before @failures)
+      (let [hi 1E+1000000000M lo 1E-1000000000M
+            got [(str (double hi)) (str (double (- hi))) (str (double lo)) (str (double (- lo))) (str (unchecked-float hi)) (str (float (- lo)))
+                 (long lo) (unchecked-long hi) (.longValue ^java.math.BigDecimal hi) (try (long hi) (catch IllegalArgumentException e (.getMessage e)))
+                 (== lo 0.0) (== hi 1.0) (< lo 1) (< 1.0 hi) (compare hi 1M) (compare lo 1M) (compare 1M hi) (compare (- hi) (- lo)) (compare lo (- lo))
+                 (= hi 10E+999999999M) (= hi lo) (compare lo 0) (mapv str (sort [hi lo 0M (- hi) 1 (- lo)])) (str (/ lo 4M)) (str (rem lo 7M))]
+            want ["Infinity" "-Infinity" "0.0" "-0.0" "Infinity" "-0.0"
+                  0 0 0 "Value out of range for long: Infinity"
+                  true false true true 1 -1 -1 -1 1
+                  true false 1 ["-1E+1000000000" "-1E-1000000000" "0" "1E-1000000000" "1" "1E+1000000000"] "2.5E-1000000001" "1E-1000000000"]]
+        (when-not (= want got)
+          (println "FAIL hotpath exponent: a BigDecimal with an exponent of a billion answered" (pr-str got))
+          (swap! failures inc)))))
 
   (if (pos? @failures)
     (do (println (str "hotpath-scaling: " @failures " section(s) failed"))

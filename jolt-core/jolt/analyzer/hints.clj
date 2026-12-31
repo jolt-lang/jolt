@@ -231,6 +231,9 @@
 (def ^:private array-tags
   {"doubles" "[D" "floats" "[F" "longs" "[J" "ints" "[I" "shorts" "[S" "bytes" "[B"
    "chars" "[C" "booleans" "[Z" "objects" "[Ljava.lang.Object;"})
+;; A def keeps such a word as the symbol it is.
+(defn array-word-tag? [tag]
+  (and (form-sym? tag) (nil? (form-sym-ns tag)) (contains? array-tags (form-sym-name tag))))
 (defn- array-tag-class [ctx tag]
   (cond (string? tag) (get array-tags tag)
         (not (form-sym? tag)) nil
@@ -238,17 +241,19 @@
         :else (when-let [dims (array-class-dims (form-sym-name tag))]
                 (array-class-name ctx (form-sym-ns tag) dims))))
 (defn tag-class [ctx tag]
-  (or (array-tag-class ctx tag)
-      (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
-                     (string? tag) tag
-                     :else nil)]
-        (when nm
-          (let [r (resolve-global ctx (symbol nm))]
-            (cond (= :class (:kind r)) (:name r)
-                  ;; a deftype's name is a var here, and so is an import of it
-                  (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
-                                         (resolve-class-hint nm) nil)
-                  :else (or (resolve-class-hint nm) nil)))))))
+  ;; a var's :tag, which def evaluates, may be the Class
+  (let [tag (if (class? tag) (.getName tag) tag)]
+    (or (array-tag-class ctx tag)
+        (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
+                       (string? tag) tag
+                       :else nil)]
+          (when nm
+            (let [r (resolve-global ctx (symbol nm))]
+              (cond (= :class (:kind r)) (:name r)
+                    ;; a deftype's name is a var here, and so is an import of it
+                    (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
+                                           (resolve-class-hint nm) nil)
+                    :else (or (resolve-class-hint nm) nil))))))))
 (defn sym-tag-class [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
 (declare node-jclass reflect-arg-classes var-ref-jtype hint-jtype)
