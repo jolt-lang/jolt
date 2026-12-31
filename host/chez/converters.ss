@@ -1039,10 +1039,10 @@
 ;; U+0085 (NEL) has White_Space but is a control character to Java, so it's out.
 ;; Character/isWhitespace uses this too.
 (define (java-whitespace? c)
-  (let ((cp (char->integer c)))
-    (cond ((or (fx=? cp #xA0) (fx=? cp #x2007) (fx=? cp #x202F) (fx=? cp #x85)) #f)
-          ((and (fx>=? cp #x1C) (fx<=? cp #x1F)) #t)
-          (else (char-whitespace? c)))))
+  (cond ((char<=? c #\space)
+         (or (char=? c #\space) (char<=? #\tab c #\return) (char>=? c #\x1C)))
+        ((char<? c #\x85) #f)
+        (else (and (not (memv c '(#\x85 #\xA0 #\x2007 #\x202F))) (char-whitespace? c)))))
 ;; String.strip / stripLeading / stripTrailing: Java whitespace off either end.
 (define (str-strip s left? right?)
   (let ((len (string-length s)))

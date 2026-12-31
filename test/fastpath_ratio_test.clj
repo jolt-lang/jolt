@@ -34,6 +34,8 @@
 ;;                      always took the index scan. If the literal recognizer
 ;;                      stops recognising, the regex arm falls back to the engine
 ;;                      and the ratio jumps.
+;;   class-replace      The same for a literal written as a class or in a group:
+;;                      #"[a]", and #"[.]" for a dot.
 ;;
 ;;   small-file-drain   the regression that ACTUALLY SHIPPED during this work.
 ;;                      A block-reading drain that sizes its scratch to the BLOCK
@@ -966,6 +968,10 @@
   (judge! "literal-replace"
           #(count (str/replace payload "abc" "xyz"))
           #(count (str/replace payload #"abc" "xyz"))
+          3.0)
+  (judge! "class-replace"
+          #(count (str/replace payload "a" "x"))
+          #(count (str/replace payload #"[a]" "x"))
           3.0)
 
   ;; Reading N small files must not cost wildly more than reading their bytes

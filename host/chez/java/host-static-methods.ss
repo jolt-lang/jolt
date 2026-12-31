@@ -1749,7 +1749,8 @@
         ;; String.join(delim, elems) — elems as a collection or spread as varargs,
         ;; the two shapes the JVM overloads on.
         (cons "join" (lambda (delim . parts)
-                       (when (jolt-nil? delim) (throw-jvm (quote NullPointerException) jolt-nil))
+                       (when (or (jolt-nil? delim) (and (fx=? (length parts) 1) (jolt-nil? (car parts))))
+                         (throw-jvm (quote NullPointerException) jolt-nil))
                        (let ((items (if (and (fx=? (length parts) 1)
                                              (not (string? (car parts))))
                                         (or (iterable->list (car parts)) (seq->list (jolt-seq (car parts))))

@@ -1907,7 +1907,7 @@
           ((string=? name "matches") (and (fx=? n 0) jolt-matcher-matches))
           ((string=? name "lookingAt") (and (fx=? n 0) jolt-matcher-looking-at))
           ((string=? name "groupCount") (and (fx=? n 0) jolt-matcher-group-count))
-          ((string=? name "find") (and (fx=? n 0) (lambda (m) (not (jolt-nil? (jolt-re-find m))))))
+          ((string=? name "find") (and (fx=? n 0) jolt-matcher-find))
           (else #f))))
 (register-record-method-resolver! (record-type-descriptor regex-t)
   (lambda (name n)

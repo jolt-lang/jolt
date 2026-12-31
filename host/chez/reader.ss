@@ -769,6 +769,12 @@
 (define rdr-map-order (make-weak-eq-hashtable))
 (define (rdr-map-order-ref m) (jolt-with-mutex rdr-side-mu (hashtable-ref rdr-map-order m #f)))
 (define (rdr-map-order-set! m es) (jolt-with-mutex rdr-side-mu (hashtable-set! rdr-map-order m es)))
+;; Where an #inst or #uuid literal of source stands: its tagged form -> (line . column).
+;; The compiler judges the text (host-contract.ss hc-read-literal), once it is known that
+;; no data reader of the program's own takes it, and reports a bad one there.
+(define rdr-literal-pos (make-weak-eq-hashtable))
+(define (rdr-literal-pos-ref x) (jolt-with-mutex rdr-side-mu (hashtable-ref rdr-literal-pos x #f)))
+(define (rdr-literal-pos-set! x pos) (jolt-with-mutex rdr-side-mu (hashtable-set! rdr-literal-pos x pos)))
 (define (rdr-make-map es)
   ;; An odd literal is the READER's error, reported here rather than left to the
   ;; map constructor. Deferring to it gave "odd number of map literal entries"
@@ -1975,7 +1981,10 @@
       ((and (not (rdr-edn-mode)) (rdr-dispatch-macro-ref c))
        => (lambda (entry) (rdr-apply-dispatch-macro entry s i end)))
       (else                              ; #tag form -> tagged {:tag :#tag :form ...}
-       (let-values (((tok j) (rdr-read-token s i end)))
+       (let*-values (((tok j) (rdr-read-token s i end))
+                     ((pos) (and (member tok '("inst" "uuid")) (rdr-stamps-pos?)
+                                 (let-values (((line col) (rdr-form-line-col s (- i 1))))
+                                   (cons line col)))))
          (let-values (((form k) (rdr-read-form s j end)))
            (when (rdr-eof? form) (rdr-missing-form s j k))
            ;; A record literal runs the type's factory, so it is code execution
@@ -1991,7 +2000,9 @@
                (begin
                  (rdr-stop-at! s k 'token)
                  (values (rdr-record-ctor-form tok form) k))
-               (values (rdr-note-tag! s (rdr-make-tagged (keyword #f (string-append "#" tok)) form) k) k))))))))
+               (let ((x (rdr-make-tagged (keyword #f (string-append "#" tok)) form)))
+                 (when pos (rdr-literal-pos-set! x pos))
+                 (values (rdr-note-tag! s x k) k)))))))))
 
 ;; regex literal source: raw chars to the closing quote; \" is an escaped quote,
 ;; every other backslash sequence is kept verbatim (regex engine semantics).
@@ -2231,20 +2242,18 @@
     (let ((v (var-deref "clojure.core" "*default-data-reader-fn*")))
       (and (not (jolt-nil? v)) (procedure? v) v))))
 
-;; strict #inst validation: RFC-3339 calendar fields must be real (month 1-12,
-;; day valid for the month incl. leap years, hour < 24, minute/second < 60).
+;; --- the text of an #inst ----------------------------------------------------
+;; What clojure.instant reads: yyyy[-MM[-dd[Thh[:mm[:ss[.f+]]]]]] with Z, ±hh:mm or
+;; nothing after whichever field is the last.
 (define (rdr-2dig s i)
   (and (< (+ i 1) (string-length s))
        (rdr-digit? (string-ref s i)) (rdr-digit? (string-ref s (+ i 1)))
        (+ (* 10 (- (char->integer (string-ref s i)) 48))
           (- (char->integer (string-ref s (+ i 1))) 48))))
 (define (rdr-leap? y) (and (= 0 (modulo y 4)) (or (not (= 0 (modulo y 100))) (= 0 (modulo y 400)))))
-(define (rdr-inst-throw s)
-  (jolt-throw (jolt-host-throwable "java.lang.RuntimeException"
-                                   (string-append "Unrecognized date/time syntax: " s))))
-;; An offset (Z or ±hh:mm) starts at I. clojure.instant's regex lets one follow
-;; ANY prefix, so "2020Z", "2020-01-01-05:00" and even "2020-05:00" (2020 at
-;; -05:00, not May) read; the ':' is what tells "-05:00" from a "-05" field.
+;; An offset (Z or ±hh:mm) starts at I. One may follow ANY field, so "2020Z",
+;; "2020-01-01-05:00" and even "2020-05:00" (2020 at -05:00, not May) read; the ':'
+;; is what tells "-05:00" from a "-05" field.
 (define (rdr-inst-offset-at? s i)
   (let ((len (string-length s)))
     (and (< i len)
@@ -2253,35 +2262,53 @@
                (and (or (char=? c #\+) (char=? c #\-))
                     (rdr-2dig s (+ i 1))
                     (< (+ i 3) len) (char=? (string-ref s (+ i 3)) #\:)))))))
+;; Throws what clojure.instant does for a text of another shape and, once the shape is
+;; right, for a field out of its range.
 (define (rdr-validate-inst! s)
-  ;; progressive RFC-3339 like clojure.instant: yyyy[-MM[-dd[Thh[:mm[:ss[.f]]]]]]
-  ;; with an optional Z/±hh:mm offset after any of them; each present field must
-  ;; be in range (months 1-12, day valid for the month incl. leap years, hour <
-  ;; 24, min < 60).
-  (let* ((len (string-length s))
-         (y (and (>= len 4) (rdr-all-digits? s 0 4) (string->number (substring s 0 4)))))
-    (unless y (rdr-inst-throw s))
-    (when (and (>= len 5) (not (rdr-inst-offset-at? s 4)))
-      (unless (char=? (string-ref s 4) #\-) (rdr-inst-throw s))
-      (let ((mo (rdr-2dig s 5)))
-        (unless (and mo (>= mo 1) (<= mo 12)) (rdr-inst-throw s))
-        (when (and (>= len 8) (not (rdr-inst-offset-at? s 7)))
-          (unless (char=? (string-ref s 7) #\-) (rdr-inst-throw s))
-          (let ((d (rdr-2dig s 8)))
-            (unless (and d (>= d 1)
-                         (<= d (vector-ref (if (rdr-leap? y)
-                                               '#(31 29 31 30 31 30 31 31 30 31 30 31)
-                                               '#(31 28 31 30 31 30 31 31 30 31 30 31))
-                                           (- mo 1))))
-              (rdr-inst-throw s))
-            (when (and (>= len 11) (not (rdr-inst-offset-at? s 10)))
-              (unless (char=? (string-ref s 10) #\T) (rdr-inst-throw s))
-              (let ((h (rdr-2dig s 11)))
-                (unless (and h (<= h 23)) (rdr-inst-throw s))
-                (when (>= len 14)
-                  (when (char=? (string-ref s 13) #\:)
-                    (let ((mi (rdr-2dig s 14)))
-                      (unless (and mi (<= mi 59)) (rdr-inst-throw s)))))))))))))
+  (define len (string-length s))
+  (define (fail msg) (jolt-throw (jolt-host-throwable "java.lang.RuntimeException" msg)))
+  (define (syntax) (fail (string-append "Unrecognized date/time syntax: " s)))
+  (define (verify ok? test) (unless ok? (fail (string-append "failed: " test))))
+  ;; the two digits after SEP at I, or #f when the fields stop before it
+  (define (field i sep)
+    (and (< i len) (not (rdr-inst-offset-at? s i))
+         (or (and (char=? (string-ref s i) sep) (rdr-2dig s (+ i 1))) (syntax))))
+  ;; past the digits at I, of which there has to be one
+  (define (digits-end i)
+    (let loop ((j i))
+      (cond ((and (< j len) (rdr-digit? (string-ref s j))) (loop (+ j 1)))
+            ((= j i) (syntax))
+            (else j))))
+  (unless (and (>= len 4) (rdr-all-digits? s 0 4)) (syntax))
+  (let* ((y (string->number (substring s 0 4)))
+         (mo (field 4 #\-))
+         (d (and mo (field 7 #\-)))
+         (h (and d (field 10 #\T)))
+         (mi (and h (field 13 #\:)))
+         (se (and mi (field 16 #\:)))
+         (i (cond (se (if (and (< 19 len) (char=? (string-ref s 19) #\.)) (digits-end 20) 19))
+                  (mi 16) (h 13) (d 10) (mo 7) (else 4)))
+         (signed? (and (< i len) (memv (string-ref s i) '(#\+ #\-)) #t))
+         (oh (and signed? (rdr-2dig s (+ i 1))))
+         (om (and signed? (rdr-2dig s (+ i 4)))))
+    (unless (or (= i len)
+                (if signed?
+                    (and oh om (char=? (string-ref s (+ i 3)) #\:) (= (+ i 6) len))
+                    (and (char=? (string-ref s i) #\Z) (= (+ i 1) len))))
+      (syntax))
+    (when mo (verify (<= 1 mo 12) "(<= 1 months 12)"))
+    (when d
+      (verify (<= 1 d (vector-ref (if (rdr-leap? y)
+                                      '#(31 29 31 30 31 30 31 31 30 31 30 31)
+                                      '#(31 28 31 30 31 30 31 31 30 31 30 31))
+                                  (- mo 1)))
+              "(<= 1 days (days-in-month months (leap-year? years)))"))
+    (when h (verify (<= h 23) "(<= 0 hours 23)"))
+    (when mi (verify (<= mi 59) "(<= 0 minutes 59)"))
+    (when se (verify (<= se (if (= mi 59) 60 59)) "(<= 0 seconds (if (= minutes 59) 60 59))"))
+    (when oh (verify (<= oh 23) "(<= 0 offset-hours 23)"))
+    (when om (verify (<= om 59) "(<= 0 offset-minutes 59)"))))
+
 ;; read-string / read data seam: construct the value for a #tag literal. #inst,
 ;; #uuid and #"regex" are built in; any other tag is applied from *data-readers*,
 ;; then *default-data-reader-fn*. An unregistered tag with no default handler stays

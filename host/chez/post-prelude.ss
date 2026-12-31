@@ -128,40 +128,49 @@
 (def-var! "clojure.core" "agent-error" jolt-agent-error)
 (def-var! "clojure.core" "restart-agent" jolt-agent-restart)
 (def-var! "clojure.core" "deref" jolt-deref)
+;; Is x, a variable, realized, if it is one of jolt's own values that are an IPending;
+;; else OTHER.
+(define-syntax pending-realized
+  (syntax-rules ()
+    ((_ x other)
+     (cond
+       ((or (jolt-future? x) (jolt-promise? x) (jolt-delay? x)) (jolt-conc-realized? x))
+       ;; a lazy-seq carries its own realized? flag (lazy-bridge.ss). The overlay
+       ;; realized? reads :jolt/type and throws on a jolt-lazyseq record.
+       ((jolt-lazyseq? x) (jolt-lazyseq-realized? x))
+       ;; an Iterate (iterate, the unbounded range) or a Cycle: a cell's first element is
+       ;; computed with the cell, so each answers true, as the JVM's do once their first
+       ;; is known.
+       ((and (cseq? x) (let ((k (cseq-kind x))) (or (fx=? k sk-iterate) (fx=? k sk-cycle)))) #t)
+       (else other)))))
+(set-rd-realized-hook! (lambda (x) (pending-realized x 'none)))
 (let ((overlay-realized? (var-deref "clojure.core" "realized?")))
   (def-var! "clojure.core" "realized?"
     (lambda (x)
-      (cond
-        ((or (jolt-future? x) (jolt-promise? x) (jolt-delay? x)) (jolt-conc-realized? x))
-        ;; a lazy-seq carries its own realized? flag (lazy-bridge.ss). The overlay
-        ;; realized? reads :jolt/type and throws on a jolt-lazyseq record.
-        ((jolt-lazyseq? x) (jolt-lazyseq-realized? x))
-        ;; a record/reify implementing clojure.lang.IPending answers via its
-        ;; isRealized method (the JVM casts to IPending and calls it); the
-        ;; result is boolean-cast like any interface-boolean return.
-        ((and (jrec? x) (find-method-any-protocol (jrec-rtag x) "isRealized"))
-         => (lambda (m) (if (jolt-truthy? (jolt-invoke m x)) #t #f)))
-        ((reify-method-ref x "isRealized")
-         => (lambda (m) (if (jolt-truthy? (jolt-invoke m x)) #t #f)))
-        ;; a seq cell answers by its forced flag: the rest of a realized lazy
-        ;; chain is a cseq under jolt's seq model, and (realized? (rest s)) after
-        ;; a next must be true like the JVM's realized LazySeq — never a throw
-        ;; whose message renders the (possibly infinite) seq.
-        ;; a PLAIN seq (list/cons/range — not a lazy-seq wrapper) is not an
-        ;; IPending on the JVM: realized? throws.
-        ;; ...and neither is a java.util.concurrent.Future that is not a clojure
-        ;; future (a FutureTask, a CompletableFuture): the overlay would read it
-        ;; through its own future? test and answer false.
-        ;; ...except an Iterate (iterate, the unbounded range) or a Cycle, which
-        ;; are IPending: a cell's first element is computed with the cell, so
-        ;; each answers true, as the JVM's do once their first is known.
-        ((and (cseq? x) (let ((k (cseq-kind x))) (or (fx=? k sk-iterate) (fx=? k sk-cycle)))) #t)
-        ((or (cseq? x) (empty-list-t? x) (jolt-java-future? x))
-         (jolt-throw (jolt-host-throwable
-                      "java.lang.ClassCastException"
-                      (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
-                                     " cannot be cast to class clojure.lang.IPending"))))
-        (else (jolt-invoke overlay-realized? x))))))
+      (pending-realized x
+        (cond
+          ;; a record/reify implementing clojure.lang.IPending answers via its
+          ;; isRealized method (the JVM casts to IPending and calls it); the
+          ;; result is boolean-cast like any interface-boolean return.
+          ((and (jrec? x) (find-method-any-protocol (jrec-rtag x) "isRealized"))
+           => (lambda (m) (if (jolt-truthy? (jolt-invoke m x)) #t #f)))
+          ((reify-method-ref x "isRealized")
+           => (lambda (m) (if (jolt-truthy? (jolt-invoke m x)) #t #f)))
+          ;; a seq cell answers by its forced flag: the rest of a realized lazy
+          ;; chain is a cseq under jolt's seq model, and (realized? (rest s)) after
+          ;; a next must be true like the JVM's realized LazySeq — never a throw
+          ;; whose message renders the (possibly infinite) seq.
+          ;; a PLAIN seq (list/cons/range — not a lazy-seq wrapper) is not an
+          ;; IPending on the JVM: realized? throws.
+          ;; ...and neither is a java.util.concurrent.Future that is not a clojure
+          ;; future (a FutureTask, a CompletableFuture): the overlay would read it
+          ;; through its own future? test and answer false.
+          ((or (cseq? x) (empty-list-t? x) (jolt-java-future? x))
+           (jolt-throw (jolt-host-throwable
+                        "java.lang.ClassCastException"
+                        (string-append "class " (guard (e (#t "?")) (jolt-class-label x))
+                                       " cannot be cast to class clojure.lang.IPending"))))
+          (else (jolt-invoke overlay-realized? x)))))))
 ;; clojure.edn/read over a reader: one form off a jhost reader (io.ss
 ;; chez-edn-read), with the opts map (:readers/:default/:eof) honored.
 (def-var! "clojure.edn" "read"

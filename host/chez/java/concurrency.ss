@@ -203,7 +203,8 @@
   (jolt-with-mutex (jolt-future-mu f)
     (unless (jolt-future-done? f)            ; not already cancelled
       (jolt-future-ok?-set! f (car r))
-      (jolt-future-payload-set! f (cdr r))
+      ;; a failure is kept as the throwable, which any build reads back from an image
+      (jolt-future-payload-set! f (if (car r) (cdr r) (jolt-unwrap-throw (cdr r))))
       (jolt-future-done?-set! f #t))
     (jolt-cv-wake! (jolt-future-cv f))))
 ;; On the program's own executor. Cancelling interrupts through the task its
@@ -1224,30 +1225,53 @@
 ;; (delay body) -> (make-delay (fn [] body)) (overlay macro); force/deref run the
 ;; thunk once under a lock and cache the value (JVM delays are thread-safe). force
 ;; (overlay) is (if (delay? x) (deref x) x), so it works once delay?/deref do.
-;; No `mu` field: the delay's lock is its own object monitor, for the reason set out
-;; at jolt-delay-force. A per-delay mutex nothing takes would be worse than none.
+;;
+;; jolt-delay is what an image holds, and nothing in memory is a plain one: a live-delay
+;; keeps the thunk in a field it can empty, so what the body captured can be collected
+;; once there is an answer (Delay.realize clears fn). state-image.ss walk-delay turns
+;; the one into the other. The monitor is the delay's own and no program can reach it,
+;; as Delay's lock is private: a thread in (locking d …) does not hold up another's @d.
 (define-record-type jolt-delay (fields thunk (mutable realized?) (mutable value) (mutable exn))
   (nongenerative jolt-delay-v2))
-;; Keep the original type readable for previously dumped delays. A fresh delay
-;; carries its own thin monitor so the first force avoids the shared weak table.
-;; The image walk gives the restored object a fresh unlocked monitor.
-(define-record-type monitored-delay (parent jolt-delay)
-  (fields monitor) (nongenerative jolt-monitored-delay-v1))
-(define (jolt-make-delay thunk)
-  (make-monitored-delay thunk #f jolt-nil #f (make-lazy-monitor)))
-;; realized? is the one word a reader needs: #f, or the answer, (value) or #(exn). The
-;; loads of two fields can reorder on arm64, so a reader that went by a flag could see
-;; it set with exn still unset and answer nil for a failed delay. value and exn are
-;; still filled in for the record's layout, which an image holds; #t in this word is a
-;; delay realized by a build older than this one.
+(define-record-type live-delay (parent jolt-delay)
+  (fields (mutable body) (mutable monitor)) (nongenerative jolt-live-delay-v1))
+(define (new-live-delay body word value exn) (make-live-delay #f word value exn body #f))
+(define (jolt-make-delay thunk) (new-live-delay thunk #f jolt-nil #f))
+;; The first forcer makes the monitor, so a delay nobody forces pays nothing for one.
+;; Two at once: the swap decides whose both take.
+(define live-delay-monitor-slot 5)
+(let ((d (new-live-delay 'b 'w 'v 'e)))
+  (unless (and (sa-record-cas! d live-delay-monitor-slot #f 'probe)
+               (eq? (live-delay-monitor d) 'probe) (eq? (live-delay-body d) 'b))
+    (error 'concurrency.ss "live-delay-monitor-slot does not address the monitor field")))
+(define (jolt-delay-monitor d)
+  (or (live-delay-monitor d)
+      (let ((m (make-lazy-monitor)))
+        (when jolt-mt? (memory-order-release)) ; its slots before the pointer to it
+        (if (sa-record-cas! d live-delay-monitor-slot #f m) m (live-delay-monitor d)))))
+;; realized? is the one word a reader needs: #f, or the answer, (value) or #(exn), exn
+;; the throwable itself. The loads of two fields can reorder on arm64, so a reader that
+;; went by a flag could see it set with exn still unset and answer nil for a failed
+;; delay. value and exn are still filled in for the record's layout, which an image
+;; holds; #t in this word is a delay realized by a build older than this one.
 (define (jolt-delay-publish! d word)
   (when jolt-mt? (memory-order-release))
-  (jolt-delay-realized?-set! d word))
+  (jolt-delay-realized?-set! d word)
+  (live-delay-body-set! d #f))
 (define (jolt-delay-answer d w)
   (cond ((pair? w) (car w))
-        ((vector? w) (raise (vector-ref w 0)))
-        ((jolt-delay-exn d) => raise)
+        ((vector? w) (jolt-delay-rethrow (vector-ref w 0)))
+        ((jolt-delay-exn d) => jolt-delay-rethrow)
         (else (jolt-delay-value d))))
+;; Every deref of a failed delay is a rethrow of what its body threw: with the slot
+;; holding e, jolt-throw keeps the stack e was thrown with, so the report of one that
+;; nothing catches names the call that failed, as the JVM's does.
+(define (jolt-delay-rethrow e)
+  (let ((c (jolt-thrown-cont e)))
+    (when c
+      (jolt-throw-cont (cons e (car c)))
+      (jolt-throw-sitep (cdr c)))
+    (jolt-throw e)))
 
 ;; How futures, promises, delays and agents print (printing.ss register-deref-print!):
 ;; pending until realized, failed with the throwable a deref would raise, else
@@ -1266,7 +1290,7 @@
     (let ((w (jolt-delay-realized? d)))
       (cond ((not w) (cons "pending" jolt-nil))
             ((if (vector? w) (vector-ref w 0) (and (not (pair? w)) (jolt-delay-exn d)))
-             => (lambda (e) (cons "failed" (jolt-unwrap-throw e))))
+             => (lambda (e) (cons "failed" e)))
             (else (cons "ready" (if (pair? w) (car w) (jolt-delay-value d))))))))
 (register-deref-print! jolt-agent?
   (lambda (a) (cons (if (jolt-nil? (jolt-agent-err a)) "ready" "failed") (jolt-agent-state a))))
@@ -1287,7 +1311,7 @@
 ;; forcers got 2 and 1. Delay.deref is `synchronized` on the JVM, so the second one
 ;; waits — the same reason jolt-3a87 made ownership a field for `locking`.
 ;;
-;; So the unrealized path takes the delay's own object monitor. Ownership is a field
+;; So the unrealized path takes the delay's own monitor. Ownership is a field
 ;; and survives the park, so the second forcer waits; a fiber contender PARKS rather
 ;; than blocking the carrier the holder may need to finish; and no COUNTED lock is
 ;; held while the body runs, so a long delay body is preemptible instead of pinning
@@ -1304,7 +1328,7 @@
 ;; too (synchronized is reentrant and fn is still non-null).
 (define (jolt-delay-force-slow d w)
   (unless w
-    (jolt-with-monitor d
+    (jolt-call-with-monitor (jolt-delay-monitor d)
       (lambda ()
         (unless (jolt-delay-realized? d)
           ;; A try's handler (rt.ss jolt-guard-body), not guard: a delay whose
@@ -1314,17 +1338,20 @@
           (let ((gr (call/1cc
                       (lambda (k)
                         (jolt-guard-body k
-                          (let ((v (jolt-invoke0 (jolt-delay-thunk d))))
+                          (let ((v (jolt-invoke0 (live-delay-body d))))
                             (jolt-delay-value-set! d v)
                             (jolt-delay-publish! d (list v))))))))
             (when (jolt-caught? gr)
-              (let ((e (jolt-caught-val gr)))
+              (let ((e (jolt-unwrap-throw (jolt-caught-val gr))))
                 (jolt-delay-exn-set! d e)
                 (jolt-delay-publish! d (vector e)))))))))
   (jolt-delay-answer d (jolt-delay-realized? d)))
 (define (jolt-delay-force d)
   (let ((w (jolt-delay-realized? d)))
     (if (pair? w) (car w) (jolt-delay-force-slow d w))))
+;; Delay.force, what clojure.core/force calls
+(register-class-statics! "clojure.lang.Delay"
+  (list (cons "force" (lambda (x) (if (jolt-delay? x) (jolt-delay-force x) x)))))
 
 ;; --- deref extension --------------------------------------------------------
 ;; Chain the fully-built jolt-deref (atoms/vars/volatiles/reduced) with futures,
@@ -1702,7 +1729,6 @@
 
 (define (object-monitor obj)
   (cond
-    ((monitored-delay? obj) (monitored-delay-monitor obj))
     ;; nil is one immediate, so every (locking nil ...) would share a monitor
     ((jolt-nil? obj)
      (throw-jvm 'NullPointerException "Cannot enter synchronized block because the value is null"))
@@ -1896,10 +1922,8 @@
 ;; never been locked has no monitor entry and answers false without creating one.
 (define (jolt-holds-lock obj)
   (when (jolt-nil? obj) (throw-jvm 'NullPointerException jolt-nil))
-  (let ((m (if (monitored-delay? obj)
-               (monitored-delay-monitor obj)
-               (jolt-with-mutex monitor-table-lock
-                 (hashtable-ref monitor-table obj #f)))))
+  (let ((m (jolt-with-mutex monitor-table-lock
+             (hashtable-ref monitor-table obj #f))))
     (and m (monitor-held-by-self? m) #t)))
 ;; getHoldCount is "holds by the CURRENT thread" on the JVM — 0 for anyone else,
 ;; not the raw depth.

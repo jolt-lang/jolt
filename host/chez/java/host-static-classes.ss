@@ -3698,7 +3698,7 @@
 ;; would have run.
 (define (url-charset cs)
   (let ((name (charset-arg-name cs)))
-    (if (or (charset-lookup name) (iconv-known? name)) cs (unsupported-encoding-throw name))))
+    (if (charset-known? name) cs (unsupported-encoding-throw name))))
 (define (url-encode s . rest)
   (let* ((str (jolt-str-piece s))
          (cs (url-charset (if (null? rest) "UTF-8" (car rest))))
@@ -3731,6 +3731,8 @@
         ((and (char<=? #\a c) (char<=? c #\f)) (- (char->integer c) 87))
          (else (throw-jvm 'IllegalArgumentException "URLDecoder: illegal hex escape"))))
 (define (url-decode s . rest)
+  (when (and (pair? rest) (equal? (car rest) ""))
+    (unsupported-encoding-throw "URLDecoder: empty string enc parameter"))
   (let* ((str (jolt-str-piece s))
          (cs (list (url-charset (if (null? rest) "UTF-8" (car rest)))))
          (n (string-length str))
@@ -4083,14 +4085,16 @@
 ;; ---- java.util.regex.Pattern ------------------------------------------------
 ;; Pattern/compile returns a jolt-regex value (regex-t), so str/replace, re-find,
 ;; .split etc. accept it transparently.
+;; Pattern.quote: \Q…\E around s. A \E inside s would end the quote early, so it is
+;; spelled \E (end) \\E (a literal backslash-E) \Q (resume).
 (define (pattern-quote s)
-  (let ((meta "\\.[]{}()*+-?^$|&") (s (jolt-str-piece s)) (out '()))
-    (let loop ((i 0))
-      (if (= i (string-length s)) (list->string (reverse out))
-          (let ((c (string-ref s i)))
-            (when (memv c (string->list meta)) (set! out (cons #\\ out)))
-            (set! out (cons c out))
-            (loop (+ i 1)))))))
+  (let loop ((i 0) (start 0) (parts (list "\\Q")))
+    (cond ((>= (+ i 1) (string-length s))
+           (apply string-append
+                  (reverse (cons "\\E" (cons (substring s start (string-length s)) parts)))))
+          ((and (char=? (string-ref s i) #\\) (char=? (string-ref s (+ i 1)) #\E))
+           (loop (+ i 2) (+ i 2) (cons "\\E\\\\E\\Q" (cons (substring s start i) parts))))
+          (else (loop (+ i 1) start parts)))))
 ;; The flag constants, as the JVM ints (java.util.regex.Pattern). They are exact
 ;; integers: a library builds a flags word with bit-or, which a flonum refused.
 (define pattern-flag-bits
@@ -4100,44 +4104,54 @@
 ;; A regex-t carries its source and nothing else (the layout travels raw in
 ;; images, so it is frozen), so a flags word compiles as the equivalent inline
 ;; (?…) group, which the translator reads and .flags reads back. LITERAL has no
-;; inline spelling: the source is \Q-quoted instead, the way Pattern.quote
-;; spells a literal (a \E inside it is closed and reopened around). CANON_EQ
+;; inline spelling: the source is quoted instead, as Pattern.quote does. CANON_EQ
 ;; has no effect here.
 (define pattern-flag-letters
   '((1 . #\d) (2 . #\i) (4 . #\x) (8 . #\m) (32 . #\s) (64 . #\u) (256 . #\U)))
+(define (pattern-check-flags flags)
+  (unless (<= 0 flags 511)
+    (throw-jvm 'IllegalArgumentException
+               (string-append "Unknown flag 0x"
+                              (string-downcase (number->string (bitwise-and flags #xffffffff) 16)))))
+  flags)
 (define (pattern-flags-source s flags)
-  (let* ((flags (jnum->exact flags))
+  (let* ((flags (pattern-check-flags (jnum->exact flags)))
          (on? (lambda (bit) (= (bitwise-and flags bit) bit)))
          (letters (apply string-append
                          (map (lambda (e) (if (on? (car e)) (string (cdr e)) ""))
                               pattern-flag-letters)))
-         (body (if (on? 16) (pattern-literal-quote s) s)))
+         (body (if (on? 16) (pattern-quote s) s)))
     (if (string=? letters "")
         body
         (string-append "(?" letters ")" body))))
-(define (pattern-literal-quote s)
-  ;; \Q…\E around s. A \E inside s would end the quote early, so it is spelled
-  ;; \E (end) \\E (a literal backslash-E) \Q (resume), as Pattern.quote does.
-  (let loop ((i 0) (start 0) (parts (list "\\Q")))
-    (cond ((>= (+ i 1) (string-length s))
-           (apply string-append
-                  (reverse (cons "\\E" (cons (substring s start (string-length s)) parts)))))
-          ((and (char=? (string-ref s i) #\\) (char=? (string-ref s (+ i 1)) #\E))
-           (loop (+ i 2) (+ i 2) (cons "\\E\\\\E\\Q" (cons (substring s start i) parts))))
-          (else (loop (+ i 1) start parts)))))
-;; the one Pattern statics block (compile / quote / the flag constants). nio-file
-;; and host-static-methods used to register competing compile/quote members that
-;; last-wins clobbered; this is now the single source.
-(let ((pattern-statics
-       (append
-        (list (cons "compile" (lambda (s . flags)
-                                (if (pair? flags)
-                                    (jolt-regex (pattern-flags-source s (car flags)))
-                                    (jolt-regex s))))
-              (cons "quote" (lambda (s) (pattern-quote s))))
-        pattern-flag-bits)))
-  (register-class-statics! "Pattern" pattern-statics)
-  (register-class-statics! "java.util.regex.Pattern" pattern-statics))
+;; A String parameter of the Pattern and Matcher statics; METHOD on VAR is what a
+;; null fails at.
+(define (regex-string-arg s method var)
+  (if (string? s) s (jolt-cast-throw s "java.lang.String" (jolt-null-invoke method var))))
+(define pattern-compile
+  (case-lambda
+    ((s) (jolt-regex (regex-string-arg s "String.isEmpty()" "this.pattern")))
+    ((s flags) (jolt-regex (pattern-flags-source (regex-string-arg s "String.isEmpty()" "this.pattern")
+                                                 flags)))))
+;; Matcher.quoteReplacement: s with a backslash before each \ and $
+(define (matcher-quote-replacement s)
+  (if (or (string-has-char? s #\\) (string-has-char? s #\$))
+      (let ((out (open-output-string)))
+        (string-for-each (lambda (c)
+                           (when (memv c '(#\\ #\$)) (write-char #\\ out))
+                           (write-char c out))
+                         s)
+        (get-output-string out))
+      s))
+(register-class-statics! "java.util.regex.Pattern"
+  (append
+    (list (cons "compile" pattern-compile)
+          (cons "quote" (lambda (s) (pattern-quote (regex-string-arg s "String.indexOf(String)" "s"))))
+          (cons "matches" (lambda (re s) (jolt-matcher-matches (jolt-re-matcher (pattern-compile re) s)))))
+    pattern-flag-bits))
+(register-class-statics! "java.util.regex.Matcher"
+  (list (cons "quoteReplacement"
+              (lambda (s) (matcher-quote-replacement (regex-string-arg s "String.indexOf(int)" "s"))))))
 ;; record-method-dispatch already routes string? -> jolt-string-method. Add a
 ;; regex-t arm (Pattern .split / .matcher-less surface used by corpus) by wrapping
 ;; once more — a regex-t isn't a jhost.
@@ -4154,16 +4168,14 @@
                 ;; String.split answers with. The optional second argument is the
                 ;; JVM's limit; it used to be dropped, so
                 ;; (.split COLON "user:pass:word" 2) split three ways.
-                (jvm-split-array (regex-t-irx obj) (car rest) (split-limit-arg rest 1)))
+                (jvm-split-array (regex-t-irx obj) (rx-charseq->string (car rest)) (split-limit-arg rest 1)))
                ((string=? method-name "pattern") (regex-t-source obj))
                ((or (string=? method-name "toString")) (regex-t-source obj))
                ;; (.matcher pattern s) -> a Matcher (matcher-t) for stepping matches.
                ((string=? method-name "matcher") (jolt-re-matcher obj (car rest)))
-               ;; .flags — the int Pattern was compiled with. jolt has no compile-time
-               ;; flag argument, so the only flags a pattern can carry are the inline
-               ;; ones it opens with; read those. Callers use it to decide whether a
-               ;; pattern is one they can handle (test.chuck's string-from-regex).
-               ((string=? method-name "flags") (rx-inline-flags (regex-t-source obj)))
+               ;; callers use it to decide whether a pattern is one they can handle
+               ;; (test.chuck's string-from-regex)
+               ((string=? method-name "flags") (rx-flags obj))
                (else (dispatch-miss obj method-name rest))))
         ;; java.util.regex.Matcher: .matches (anchored whole-region), .find
         ;; (next match, or the next at-or-after an index), .group [n],
@@ -4182,16 +4194,13 @@
                ((string=? method-name "find")
                 (if (pair? rest)
                     (jolt-matcher-find-from obj (jnum->exact (car rest)))
-                    (not (jolt-nil? (jolt-re-find obj)))))
+                    (jolt-matcher-find obj)))
                ((string=? method-name "group") (apply jolt-matcher-group obj rest))
                ((string=? method-name "groupCount") (jolt-matcher-group-count obj))
-               ;; .replaceAll/.replaceFirst reset the matcher, substitute every
-               ;; match in the region (or the first), expand $N in the replacement,
-               ;; and leave the matcher with no match.
-               ((string=? method-name "replaceAll")
-                (jolt-matcher-replace obj (car rest) #t))
-               ((string=? method-name "replaceFirst")
-                (jolt-matcher-replace obj (car rest) #f))
+               ;; a String, or a Function of the match
+               ((and (member method-name '("replaceAll" "replaceFirst"))
+                     (matcher-replacement-arg? (car rest)))
+                (jolt-matcher-replace obj (car rest) (string=? method-name "replaceAll")))
                ((string=? method-name "region")
                 (jolt-matcher-region obj (jnum->exact (car rest)) (jnum->exact (cadr rest))))
                ((string=? method-name "regionStart") (matcher-t-rstart obj))
@@ -4208,6 +4217,8 @@
                (else (dispatch-miss obj method-name rest))))
         (else 'pass))))))
 
+(define (matcher-replacement-arg? r)
+  (or (string? r) (jolt-nil? r) (rd-ifn? r) (rd-instance-of? "java.util.function.Function" r)))
 ;; Matcher's overloads by argument count; a name not here is unchecked.
 (define matcher-method-arities
   '(("matches" 0) ("lookingAt" 0) ("find" 0 1) ("group" 0 1) ("groupCount" 0)
@@ -4490,20 +4501,13 @@
         (cond ((null? as) (prev obj))
               (((caar as) obj) ((cdar as) obj))
               (else (loop (cdr as))))))))
-;; The list ends in "Object", as every other value's tags do, so a protocol
-;; extended to Object reaches a value whose tags-fn doesn't name it.
-(define (jt-jolt-strs->list v)
-  (let loop ((s (jolt-seq v)) (acc '()))
-    (if (jolt-nil? s)
-        (reverse (if (member "Object" acc) acc (cons "Object" acc)))
-        (loop (jolt-seq (jolt-rest s)) (cons (jolt-first s) acc)))))
 (def-var! "clojure.core" "__register-class!"
   (lambda (pred class-fn tags-fn)
     (let ((p (lambda (x) (jolt-truthy? (seam-invoke1 pred x)))))
       (register-class-arm-checked! p (lambda (x) (seam-invoke1 class-fn x)))
       (set! jt-user-value-tags-arms
             (append jt-user-value-tags-arms
-                    (list (cons p (lambda (x) (jt-jolt-strs->list (seam-invoke1 tags-fn x))))))))
+                    (list (cons p (lambda (x) (lib-class-tags (seam-invoke1 class-fn x) (seam-invoke1 tags-fn x))))))))
     jolt-nil))
 
 ;; Does a value tagged TAGS, which has no tag TNAME, answer instance? for it by its
@@ -6064,15 +6068,16 @@
 ;; UnsupportedCharsetException, malformed ones IllegalCharsetNameException (the
 ;; JVM's distinction: IllegalCharsetNameException for names that can't be a
 ;; charset name, UnsupportedCharsetException for well-formed but unknown).
+;; Charset.checkName: ASCII letters and digits, and after the first character - + : _ .
 (define (charset-legal-name? s)
-  (and (> (string-length s) 0)
-       (let loop ((i 0))
-         (cond ((= i (string-length s)) #t)
-               ((let ((c (string-ref s i)))
-                  (or (char-alphabetic? c) (char-numeric? c)
-                      (memv c '(#\- #\_ #\. #\:))))
-                (loop (+ i 1)))
-               (else #f)))))
+  (let ((n (string-length s)))
+    (and (fx>? n 0)
+         (let loop ((i 0))
+           (or (fx=? i n)
+               (and (let ((c (string-ref s i)))
+                      (or (char<=? #\a c #\z) (char<=? #\A c #\Z) (char<=? #\0 c #\9)
+                          (and (fx>? i 0) (memv c '(#\- #\+ #\: #\_ #\.)))))
+                    (loop (fx+ i 1))))))))
 ;; (canonical-name encode-max alias …). The alias lists are the JVM's own —
 ;; java.nio.charset.Charset/aliases, read off OpenJDK 21 — because that is what
 ;; libraries pass: clj-http-lite hands (Charset/forName body-encoding) whatever
@@ -6117,18 +6122,22 @@
 (define (charset-canonical-down s)
   (let ((hit (charset-lookup s)))
     (ascii-string-down (if hit (car hit) s))))
-(define (charset-for-name s)
+;; the name forName and isSupported are given, checked as both check it first
+(define (charset-checked-name s)
+  (when (jolt-nil? s) (throw-jvm 'IllegalArgumentException "Null charset name"))
   (let ((s (jolt-str-piece s)))
-    (if (not (charset-legal-name? s))
-        (throw-exc "java.nio.charset.IllegalCharsetNameException" s)
-        (let ((hit (charset-lookup s)))
-          (cond
-            (hit (make-jhost "charset" (vector (car hit) (cdr hit))))
-            ;; the table lists the charsets Chez encodes natively; the rest come
-            ;; from the system iconv, so forName must accept whatever encoding
-            ;; through it will accept or the two disagree about the same name.
-            ((iconv-known? s) (make-jhost "charset" (vector s #x10FFFF)))
-            (else (throw-exc "java.nio.charset.UnsupportedCharsetException" s)))))))
+    (unless (charset-legal-name? s)
+      (throw-exc "java.nio.charset.IllegalCharsetNameException" s))
+    s))
+;; The table lists the charsets Chez encodes natively; the rest come from the
+;; system iconv. Every caller that takes a charset by name takes what either has.
+(define (charset-known? name) (or (charset-lookup name) (iconv-known? name)))
+(define (charset-for-name s)
+  (let* ((s (charset-checked-name s)) (hit (charset-lookup s)))
+    (cond
+      (hit (make-jhost "charset" (vector (car hit) (cdr hit))))
+      ((iconv-known? s) (make-jhost "charset" (vector s #x10FFFF)))
+      (else (throw-exc "java.nio.charset.UnsupportedCharsetException" s)))))
 (define (charset-name c) (vector-ref (jhost-state c) 0))
 (define (charset-encode-max c) (vector-ref (jhost-state c) 1))
 ;; does jolt encode NAME itself, not through iconv?
@@ -6145,6 +6154,7 @@
 (define (charset-arg-name c)
   (cond ((string? c) c)
         ((and (jhost? c) (string=? (jhost-tag c) "charset")) (charset-name c))
+        ((jolt-nil? c) (throw-jvm 'NullPointerException jolt-nil))
         (else (jolt-str-piece c))))
 ;; Charset.availableCharsets: a SortedMap from each charset's canonical name to
 ;; the Charset, over the table above. muuntaja reads its keySet at load to know
@@ -6160,7 +6170,7 @@
   (list (cons "forName" charset-for-name)
         (cons "availableCharsets" charset-available)
         (cons "defaultCharset" (lambda () (make-jhost "charset" (vector "UTF-8" #x10FFFF))))
-        (cons "isSupported" (lambda (s) (if (charset-lookup (jolt-str-piece s)) #t #f)))))
+        (cons "isSupported" (lambda (s) (if (charset-known? (charset-checked-name s)) #t #f)))))
 (register-host-methods! "charset"
   (list (cons "name" (lambda (c) (charset-name c)))
         (cons "displayName" (lambda (c) (charset-name c)))

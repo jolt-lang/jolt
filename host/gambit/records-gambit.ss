@@ -2651,7 +2651,9 @@
              (let ((e (hashtable-ref jch-tags-plus-cache head #f)))
                (and e (eq? tags (cdr e))))
              (let ((e (hashtable-ref fn-class-tags-tbl head #f)))
-               (and e (eq? tags (cdr e))))))))
+               (and e (eq? tags (cdr e))))
+             (let ((e (hashtable-ref lib-class-tags-tbl head #f)))
+               (and e (eq? tags (vector-ref e 2))))))))
 
 (define fn-class-tags-tbl
   (make-hashtable string-hash string=?))
@@ -2666,6 +2668,47 @@
             jch-cache-mutex
             (hashtable-set! fn-class-tags-tbl cls (cons ge tags)))
           tags))))
+
+(define lib-class-tags-tbl
+  (make-hashtable string-hash string=?))
+
+(define (lib-class-tags cls names)
+  (let ((e (hashtable-ref lib-class-tags-tbl cls #f)))
+    (if (and e
+             (fx= (vector-ref e 0) jch-graph-epoch)
+             (let ((had (vector-ref e 1)))
+               (or (eq? had names) (jolt=2 had names))))
+        (vector-ref e 2)
+        (let* ((ge jch-graph-epoch)
+               (tags (lib-class-tags-of cls (seq->list (jolt-seq names)))))
+          (jolt-with-mutex
+            jch-cache-mutex
+            (hashtable-set!
+              lib-class-tags-tbl
+              cls
+              (vector ge names tags)))
+          tags))))
+
+(define (lib-class-tags-of cls names)
+  (define (lacking tags)
+    (remp (lambda (n) (member n tags)) names))
+  (if (null? (lacking (jch-tags cls)))
+      (jch-tags cls)
+      (let* ((supers (jch-linearize
+                       (append
+                         (jch-direct-supers cls)
+                         (filter dotted-name? names))))
+             (tags (jch-spell-tags
+                     (if (string=? cls "java.lang.Object")
+                         supers
+                         (cons cls (remove-name cls supers)))))
+             (bare (lacking tags)))
+        (if (null? bare)
+            tags
+            (append (remove-name "Object" tags) bare '("Object"))))))
+
+(define (remove-name name names)
+  (remp (lambda (n) (string=? n name)) names))
 
 (define vht-cache (cons -1 #f))
 
@@ -4243,6 +4286,15 @@
 
 (define (rd-derefable? x) (and (rd-deref-kind x) #t))
 
+(define rd-realized-hook #f)
+
+(define (set-rd-realized-hook! f) (set! rd-realized-hook f))
+
+(define (rd-realized x)
+  (and rd-realized-hook
+       (let ((r (rd-realized-hook x)))
+         (and (boolean? r) (list r)))))
+
 (define (rd-blocking-derefable? x)
   (eq? 'iblocking (rd-deref-kind x)))
 
@@ -5027,6 +5079,10 @@
            (jolt-hash obj)))
       ((string=? method-name "equals")
        (and (pair? rest) (jolt-dot-equals obj (car rest))))
+      ((and (null? rest)
+            (string=? method-name "isRealized")
+            (rd-realized obj)) =>
+       car)
       ((string=? method-name "__methodImplCache") jolt-nil)
       ((jrec? obj)
        (let ((boxed (and (not (abstract-method?

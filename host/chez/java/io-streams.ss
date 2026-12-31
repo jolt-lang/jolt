@@ -1973,8 +1973,8 @@
 (define (stream-byte-port s)
   (if (in-stream? s) (in-stream-port s) (in-stream-source-port s)))
 ;; A charset argument to one of the constructors below: a name or a Charset.
-(define (ctor-charset? x)
-  (or (string? x) (and (jhost? x) (string=? (jhost-tag x) "charset"))))
+(define (ctor-charset? x)          ; a nil one finds the constructor and is refused inside it
+  (or (string? x) (jolt-nil? x) (and (jhost? x) (string=? (jhost-tag x) "charset"))))
 (define (path-of x) (project-relative (file-path-of x)))
 (define (src-bytevector x)   ; a byte[] or Chez bytevector -> bytevector
   (cond ((bytevector? x) x)

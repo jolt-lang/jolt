@@ -1,0 +1,8 @@
+error[read/invalid-tagged-literal]: failed: (<= 1 days (days-in-month months (leap-year? years)))
+  --> ./test/errors/read/invalid-instant/input.clj:6:8
+   |
+ 4 | (defn renewal []
+ 5 |   {:id 7
+ 6 |    :on #inst "2024-02-30"})
+   |        ^^^^^
+exit: 1

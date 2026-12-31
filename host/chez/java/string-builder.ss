@@ -343,11 +343,28 @@
 (define (sb-check-index i n)
   (unless (and (fixnum? i) (fx>=? i 0) (fx<? i n)) (char-index-oob i n)))
 
+;; A code point argument as its character.
+(define (sb-code-point cp)
+  (let ((c (jnum->exact cp)))
+    (unless (and (integer? c) (<= 0 c #x10FFFF) (not (<= #xD800 c #xDFFF)))
+      (throw-jvm 'IllegalArgumentException
+                 (string-append "Not a valid Unicode code point: 0x"
+                                (string-upcase (number->string (bitwise-and c #xFFFFFFFF) 16)))))
+    (integer->char c)))
+
+;; A String argument that is null, where the JDK first reads it: a String to put in, to
+;; look for, to look for from the end. Only append and insert write "null" for one.
+(define sb-str-npe (jolt-null-invoke "String.length()" "str"))
+(define sb-index-npe (jolt-null-invoke "String.length()" "tgtStr"))
+(define sb-last-index-npe "Cannot read field \"value\" because \"tgtStr\" is null")
+(define (sb-needle x npe)
+  (if (jolt-nil? x) (throw-jvm 'NullPointerException npe) (render-piece x)))
+
 ;; A capacity argument that is negative is the array allocation's failure, as on
 ;; the JDK; content starts with room for 16 more.
 (define (sb-new-state args class)
   (cond ((null? args) (make-sb-state "" 16))
-        ((jolt-nil? (car args)) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")))
+        ((jolt-nil? (car args)) (throw-jvm 'NullPointerException sb-str-npe))
         ((and (integer? (car args)) (exact? (car args)) (not (jolt-bigint-print? (car args))))
          (let ((cap (jolt-unchecked-int (car args))))
            (when (< cap 0) (throw-jvm 'NegativeArraySizeException (number->string cap)))
@@ -419,12 +436,13 @@
                self)))
       (cons "appendCodePoint"
             (lambda (self cp)
-              (let ((c (jnum->exact cp)))
-                (unless (and (integer? c) (<= 0 c #x10FFFF) (not (<= #xD800 c #xDFFF)))
-                  (throw-jvm 'IllegalArgumentException
-                             (string-append "Not a valid Unicode code point: 0x"
-                                            (string-upcase (number->string (bitwise-and c #xFFFFFFFF) 16)))))
-                (let ((p (integer->char c))) (guard (st self) (%sb-append! st p)))
+              (let ((p (sb-code-point cp))) (guard (st self) (%sb-append! st p)))
+              self))
+      ;; repeat(code point, n) and repeat(CharSequence, n)
+      (cons "repeat"
+            (lambda (self x n)
+              (let ((p (jolt-str-repeat (if (number? x) (string (sb-code-point x)) (sb-piece x)) n)))
+                (guard (st self) (%sb-append! st p))
                 self)))
       (cons "toString" (lambda (self) (guard (st self) (%sb-str st))))
       (cons "length" (lambda (self) (guard (st self) (->num (vector-ref st 1)))))
@@ -479,16 +497,17 @@
       (cons "indexOf"
             (case-lambda
               ((self needle)
-               (->num (str-index-of (guard (st self) (%sb-str st)) (render-piece needle) 0)))
+               (->num (str-index-of (guard (st self) (%sb-str st)) (sb-needle needle sb-index-npe) 0)))
               ((self needle from)
-               (->num (str-index-of (guard (st self) (%sb-str st)) (render-piece needle)
+               (->num (str-index-of (guard (st self) (%sb-str st)) (sb-needle needle sb-index-npe)
                                     (max 0 (jnum->exact from)))))))
       (cons "lastIndexOf"
             (case-lambda
-              ((self needle) (->num (str-last-index-of (guard (st self) (%sb-str st)) (render-piece needle))))
+              ((self needle)
+               (->num (str-last-index-of (guard (st self) (%sb-str st)) (sb-needle needle sb-last-index-npe))))
               ((self needle from)
                (let* ((cur (guard (st self) (%sb-str st)))
-                      (i (str-last-find (render-piece needle) cur
+                      (i (str-last-find (sb-needle needle sb-last-index-npe) cur
                                         (max -1 (min (jnum->exact from) (string-length cur))))))
                  (->num (if (jolt-nil? i) -1 i))))))
       (cons "codePointAt" (lambda (self i)
@@ -545,6 +564,7 @@
                           (guard (st self)
                             (let* ((n (vector-ref st 1)) (s (jnum->exact start)) (e (min n (jnum->exact end))))
                               (jvm-range-check 'StringIndexOutOfBoundsException n s e)
+                              (when (jolt-nil? txt) (throw-jvm 'NullPointerException sb-str-npe))
                               (%sb-splice! st s e p))))
                         self))
       (cons "insert"
