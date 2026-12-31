@@ -1740,6 +1740,9 @@
         (else (throw-jvm 'ClassCastException
                          (string-append "class " (jolt-class-name x)
                                         " cannot be cast to class java.lang.CharSequence")))))
+(let ((statics (list (cons "compare" (lambda (a b) (jolt-str-compare (rx-charseq->string a) (rx-charseq->string b)))))))
+  (register-class-statics! "CharSequence" statics)
+  (register-class-statics! "java.lang.CharSequence" statics))
 (register-class-statics! "String"
   (list (cons "CASE_INSENSITIVE_ORDER" string-ci-comparator)
         (cons "valueOf" string-value-of)

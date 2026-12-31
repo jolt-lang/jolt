@@ -2040,14 +2040,6 @@
             (else (jolt-dissoc-throw coll))))
         (%r-jolt-dissoc2 coll k))))
 
-(define (jrec-seq-col m which)
-  (let loop ((s (jolt-seq m)) (acc '()))
-    (if (jolt-nil? s)
-        (list->cseq (reverse acc))
-        (loop
-          (seq-step s)
-          (cons (jolt-nth (seq-first s) which) acc)))))
-
 (define %r-jolt-keys jolt-keys)
 
 (set! jolt-keys
@@ -2056,7 +2048,7 @@
       ((jrec-plain? m)
        (list->cseq
          (jrec-plain-fold m (lambda (k v acc) (cons k acc)))))
-      ((jrec? m) (jrec-seq-col m 0))
+      ((jrec? m) (entry-seq-part m 0 sk-key-seq))
       (else (%r-jolt-keys m)))))
 
 (define %r-jolt-vals jolt-vals)
@@ -2067,7 +2059,7 @@
       ((jrec-plain? m)
        (list->cseq
          (jrec-plain-fold m (lambda (k v acc) (cons v acc)))))
-      ((jrec? m) (jrec-seq-col m 1))
+      ((jrec? m) (entry-seq-part m 1 sk-val-seq))
       (else (%r-jolt-vals m)))))
 
 (define (jrec-plain-fold r step)
@@ -5220,8 +5212,7 @@
      (jolt-set-var! obj (car rest)))
     ((and (string=? method-name "fn") (null? rest))
      (let ((v (var-cell-deref obj)))
-       (if (jolt-truthy?
-             (jolt-invoke1 (var-deref "clojure.core" "ifn?") v))
+       (if (jolt-ifn-value? v)
            v
            (jolt-throw
              (jolt-host-throwable
