@@ -75,6 +75,29 @@
   x)
 (define (jolt-mark-mt!) (set! jolt-mt? #t))
 
+;; (jolt-catch-when (e (test result ...) ...) body ...) is guard for clauses that
+;; may all decline. Each test runs where the exception was raised, before
+;; anything has unwound; the first that holds unwinds to here and runs its
+;; results in this expression's own context, and an exception no test takes goes
+;; on from where it was raised to the next handler out. guard unwinds before it
+;; tests, and goes back into the raise to hand on what it declines: every
+;; dynamic-wind on the way is entered and left once more, so a program's finally
+;; runs twice, a namespace load finds itself entered again, and a lock taken
+;; outside its wind is released by a thread that no longer holds it. A test only
+;; looks: what the body had set up still stands around it. A clause that takes
+;; everything is guard's (make guardcheck).
+(define-syntax jolt-catch-when
+  (syntax-rules ()
+    ((_ (e (test result ...) ...) body ...)
+     ((sa-call-with-escape-continuation
+        (lambda (jcw-k)
+          (with-exception-handler
+            (lambda (e)
+              (cond (test (jcw-k (lambda () result ...))) ...
+                    (else (raise-continuable e))))
+            (lambda ()
+              (let ((jcw-v (let () body ...))) (lambda () jcw-v))))))))))
+
 ;; A fixnum's decimal text. Chez's number->string is (format "~d" x): the
 ;; general formatter, ~230 ns for a fixnum, and its control-string cache sits
 ;; under one process-wide mutex, so eight threads rendering integers ran 17x

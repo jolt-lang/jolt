@@ -9,8 +9,8 @@
 ;; buffer; a single-byte read fills the port's buffer first. After read!
 ;; answers 0 (the end), a later read calls read! again (Chez s/io.ss
 ;; binary-custom-port-get-some). Slot 5 of the in-stream state holds the zin
-;; record, which marks the stream for class, instance? and the method overrides
-;; at the end of this file. Those take arguments as zip-base.ss does, and a
+;; record, which marks the stream for instance? and the method overrides at the
+;; end of this file. Those take arguments as zip-base.ss does, and a
 ;; single-byte read() with nothing in the port's buffer reads one byte through
 ;; the class's own read, as the JDK's read() does, not a buffer's worth.
 
@@ -34,16 +34,18 @@
   (let ((st (and (in-stream? x) (jhost-state x))))
     (and (vector? st) (fx>? (vector-length st) 5) (vector-ref st 5))))
 
-;; An in-stream over Z. State #(port markable? mark-pos piped pushback zin):
-;; not markable, not piped, no pushback.
+;; An in-stream over Z, of Z's class. State #(port markable? mark-pos piped
+;; pushback zin): not markable, not piped, no pushback.
 (define (make-zin-stream z)
-  (make-jhost "in-stream"
-              (vector (make-custom-binary-input-port
-                       (zin-fqn z)
-                       (lambda (bv start count) ((zin-read-proc z) z bv start count))
-                       #f #f
-                       (lambda () ((zin-close-proc z) z)))
-                      #f 0 #f #f z)))
+  (stream-classed!
+   (make-jhost "in-stream"
+               (vector (make-custom-binary-input-port
+                        (zin-fqn z)
+                        (lambda (bv start count) ((zin-read-proc z) z bv start count))
+                        #f #f
+                        (lambda () ((zin-close-proc z) z)))
+                       #f 0 #f #f z))
+   (zin-fqn z)))
 
 ;; in.read(buf, 0, buf.length) on the wrapped stream; -1 at its end.
 (define (zin-read-inner z)
@@ -76,9 +78,9 @@
 (define (zin-inflate-read z bv start count)
   (if (fx= count 0)
       0
-      (guard (e ((zip-thrown? e "DataFormatException")
-                 (zip-throw "java.util.zip.ZipException"
-                            (or (zip-thrown-message e) "Invalid ZLIB data format"))))
+      (jolt-catch-when (e ((zip-thrown? e "DataFormatException")
+                           (zip-throw "java.util.zip.ZipException"
+                                      (or (zip-thrown-message e) "Invalid ZLIB data format"))))
         (let ((inf (zin-codec z)))
           (let loop ()
             (if (or (inflater-finished? inf) (inflater-needs-dictionary? inf))
@@ -358,11 +360,8 @@
                                           (lambda (self z) (zin-prior-mark-supported self))))
         (cons "close" (zin-method "close" '(0) zin-prior-close zin-close))))
 
-;; class and instance? answer from the record's class name and the hierarchy: a
-;; known class the stream's class does not extend is #f, not the in-stream's
-;; general answer.
-(register-class-arm! (lambda (x) (and (zin-of x) #t))
-                     (lambda (x) (zin-fqn (zin-of x))))
+;; instance? answers from the record's class name and the hierarchy: a known class
+;; the stream's class does not extend is #f, not the in-stream's general answer.
 (register-instance-check-arm!
   (lambda (type-sym val)
     (let ((z (and (symbol-t? type-sym) (zin-of val))))

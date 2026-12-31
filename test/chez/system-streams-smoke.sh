@@ -72,6 +72,12 @@ check rd2 "$(run '(println (pr-str (try (read) (catch Exception e (ex-message e)
 b')" '"java.lang.RuntimeException: EOF while reading, starting at line 1"'
 check rd3 "$({ echo '['; i=0; while [ $i -lt 400 ]; do printf '%s\n' '{:a "x)" :b [1 2] :c \]} ; ]'; i=$((i+1)); done; echo '] :z'; } \
   | JOLT_QUIET=1 "$jolt" -e '(println [(count (read)) (read)])' 2>/dev/null | tail -1)" "[400 :z]"
+# an error inside a form goes past the read once: the lock a pattern compiles under
+# is let go once, and so runs what a data reader has in a finally
+check rd4 "$(run '(println (pr-str (try (read) (catch Throwable e (.getSimpleName (class (ex-cause e)))))))' '#"(b"
+')" '"PatternSyntaxException"'
+check rd5 "$(run '(let [n (atom 0) bad (fn [_] (try (throw (IllegalStateException. "no")) (finally (swap! n inc))))] (println (pr-str [(try (binding [*data-readers* {(quote my/bad) bad}] (read)) (catch Throwable e (ex-message (ex-cause e)))) @n])))' '#my/bad 1
+')" '["no" 1]'
 # a slurp is the bytes, and a character read folds each line end
 cr="$(printf 'a\rb\r\nc')"
 check cr1 "$(run '(println (pr-str (slurp *in*)))' "$cr")" '"a\rb\r\nc"'

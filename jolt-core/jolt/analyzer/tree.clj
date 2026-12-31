@@ -2,7 +2,7 @@
   "Walks the analyzer makes over its own analyzed IR: the recur tail-position
   check, a fn literal's free names, and the multi-arity clause rules; and a
   defmacro's arity lowering (its clauses with &form/&env in front)."
-  (:require [jolt.ir :refer [reduce-ir-children]]
+  (:require [jolt.ir :refer [map-ir-children reduce-ir-children site-names]]
             [jolt.host :refer [form-position form-list? form-map? form-elements
                                form-coll-meta form-vec-items]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data current-form-position]]))
@@ -163,6 +163,22 @@
                                 (when fn-name [fn-name])))]
     (doseq [a arities] (walk-free-names refs (:body a) (arity-own a)))
     (vec (sort @refs))))
+
+;; NODE with every fn literal's :free-names as the passes left them: what it reads
+;; now, a spliced body's names among them, and what its site reads though its body
+;; no longer does (ir/site-names). Bottom-up, so each literal reads its inner ones'.
+(defn- refresh-free-names [node]
+  (let [node (map-ir-children refresh-free-names node)]
+    (if (= :fn (:op node))
+      (assoc node :free-names (into (fn-free-names (:arities node) (:name node))
+                                    (site-names node)))
+      node)))
+
+(defn emitted-free-names
+  "fn-free-names of ARITIES the passes have been over: every name the code emitted
+  for them reads from the scope around it."
+  [arities fn-name]
+  (fn-free-names (mapv (fn [a] (update a :body refresh-free-names)) arities) fn-name))
 
 ;; A multi-arity fn's clauses must be distinguishable by argument count, as the
 ;; JVM's FnExpr.parse requires: one variadic clause at most, no two fixed clauses

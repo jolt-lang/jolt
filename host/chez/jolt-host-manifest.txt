@@ -60,6 +60,7 @@ debug-call-with-break
 debug-frames
 declare-type-fields!
 def-literal-next!
+default-zone-offset
 defer-natives!
 deftype-ctor-class
 deftype-value-fields

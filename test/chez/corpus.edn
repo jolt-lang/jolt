@@ -2221,6 +2221,7 @@
   ;; these are the observable consequences of doing that right.)
   {:suite "interop / read over a host reader" :label "successive reads walk the forms in order" :expected "(quote [(a 1) [b 2] {:c 3} :d])" :actual "(let [r (java.io.PushbackReader. (java.io.StringReader. \"(a 1) [b 2] {:c 3} :d\"))] (vec (take-while (fn [x] (not= :E x)) (repeatedly (fn [] (read {:eof :E} r))))))" :portability :jvm}
   {:suite "interop / read over a host reader" :label "what a read did not consume is still there to slurp" :expected "[(quote (a 1)) \" tail text\"]" :actual "(let [r (java.io.PushbackReader. (java.io.StringReader. \"(a 1) tail text\"))] [(read r) (slurp r)])" :portability :jvm}
+  {:suite "interop / read over a host reader" :label "a data reader's finally runs once when it throws, off a Reader of the program's own" :expected "[[\"no\" 1] [\"no\" 1]]" :actual "(do (require (quote clojure.edn)) (let [n (atom 0) bad (fn [_] (try (throw (IllegalStateException. \"no\")) (finally (swap! n inc)))) in (fn [] (let [s (java.io.StringReader. \"#my/bad 1 \")] (java.io.PushbackReader. (proxy [java.io.Reader] [] (read ([] (.read s)) ([b] (.read s ^chars b)) ([b o l] (.read s ^chars b (int o) (int l)))) (close [] nil))))) runs (fn [f] (reset! n 0) [(try (f) :none (catch IllegalStateException e (ex-message e))) @n])] [(runs #(binding [*data-readers* {(quote my/bad) bad}] (read (in)))) (runs #(clojure.edn/read {:readers {(quote my/bad) bad}} (in)))]))" :portability :jvm}
   {:suite "interop / read over a host reader" :label "a line-numbering reader counts the lines a read consumed, not the whole source" :expected "[1 (quote (a)) 1 (quote (b)) 2]" :actual "(let [r (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"(a)\\n(b)\\n(c)\"))] [(.getLineNumber r) (read r) (.getLineNumber r) (read r) (.getLineNumber r)])" :portability :jvm}
   ;; ...and each form is stamped with ITS OWN line, not the first. (Reading at an
   ;; index rather than off a freshly-substringed tail is what makes that possible:
@@ -2426,6 +2427,10 @@
   {:suite "core / reify" :label "eval keeps user metadata supplied on the form"
    :actual "(let [r (eval (with-meta '(reify Object) {:type :original :label \"eval\"}))] [(select-keys (meta r) [:type :label]) (type r)])"
    :expected "[{:type :original :label \"eval\"} :original]" :portability :jvm}
+  ;; A name only folded code still mentions belongs to the closure, as the JVM's
+  ;; closed-over names do: the code around the literal keeps it in scope.
+  {:suite "core / reify" :label "a method's closure over a name its folded code alone mentions" :expected "[[1 2] [1 2] 1 [1 2] :d [1 2] [1 2] [1 2]]" :actual "(do (def ^:const rfoff false) (defprotocol RfP (rfm [_])) (defn rfk [x] [(reify RfP (rfm [_] (mapv (fn [y] (when rfoff (println x)) y) [1 2]))) (reify RfP (rfm [_] (mapv #(if (= 1 1) % x) [1 2]))) (reify RfP (rfm [_] (first (lazy-seq (list (if rfoff x 1)))))) (reify RfP (rfm [_] (mapv (fn [y] (cond rfoff x :else y)) [1 2]))) (reify RfP (rfm [_] @(delay (when rfoff x) :d))) (reify RfP (rfm [_] (mapv (fn [y] (or y x)) [1 2]))) (reify RfP (rfm [_] (mapv #(try % (finally (when rfoff x))) [1 2]))) (reify RfP (rfm [_] (mapv (fn [y] (assert (some? x)) y) [1 2])))]) (mapv rfm (rfk 7)))" :portability :common}
+  {:suite "core / reify" :label "a folded name in a reify inside a method, under a binder of the same name, and as a parameter" :expected "[[1 2] [[7 1] [7 2]] [1 2] [[3 1] [3 2]]]" :actual "(do (def ^:const rfoff2 false) (defprotocol RfQ (rfq [_]) (rfx [_ x])) (defn rfn [x] [(rfq (rfq (reify RfQ (rfq [_] (reify RfQ (rfq [_] (mapv (fn [y] (when rfoff2 x) y) [1 2]))))))) (rfq (reify RfQ (rfq [_] (mapv (fn [y] [x (let [x y] (when rfoff2 x) x)]) [1 2])))) (rfq (reify RfQ (rfq [_] (let [x 1] (mapv (fn [y] (when rfoff2 x) y) [1 2]))))) (rfx (reify RfQ (rfx [_ x] (mapv (fn [y] (when rfoff2 x) [x y]) [1 2]))) 3)]) (rfn 7))" :portability :common}
   {:suite "host-interop / class tokens & readers" :label "class name evaluates to canonical string" :expected "String" :actual "String" :portability :common}
   {:suite "host-interop / class tokens & readers" :label "dispatch-only class name" :expected "InputStream" :actual "InputStream" :portability :common}
   {:suite "host-interop / class tokens & readers" :label "(class x) matches the token" :expected "true" :actual "(= String (class \"abc\"))" :portability :common}
@@ -2525,6 +2530,24 @@
   {:suite "host-interop / java.nio.file.Files" :label "copy preserves content" :expected "\"hello\"" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) a (.resolve d (Paths/get \"a\" (into-array String []))) b (.resolve d (Paths/get \"b\" (into-array String [])))] (Files/write a (.getBytes \"hello\") (into-array java.nio.file.OpenOption [])) (Files/copy a b (into-array java.nio.file.CopyOption [])) (let [r (apply str (map char (Files/readAllBytes b)))] (Files/delete a) (Files/delete b) (Files/deleteIfExists d) r)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "isDirectory + isRegularFile" :expected "[true true]" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) f (.resolve d (Paths/get \"x\" (into-array String [])))] (Files/createFile f (into-array FileAttribute [])) (let [r [(Files/isDirectory d (into-array java.nio.file.LinkOption [])) (Files/isRegularFile f (into-array java.nio.file.LinkOption []))]] (Files/delete f) (Files/deleteIfExists d) r)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "newDirectoryStream lists children" :expected "2" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute []))] (Files/createFile (.resolve d (Paths/get \"a\" (into-array String []))) (into-array FileAttribute [])) (Files/createFile (.resolve d (Paths/get \"b\" (into-array String []))) (into-array FileAttribute [])) (let [n (count (with-open [s (Files/newDirectoryStream d)] (vec s)))] (Files/delete (.resolve d (Paths/get \"a\" (into-array String [])))) (Files/delete (.resolve d (Paths/get \"b\" (into-array String [])))) (Files/deleteIfExists d) n)))" :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a directory that may not be read is AccessDeniedException, listed or streamed"
+   :expected "[true true]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"shut\" fa)
+      dir (.resolve d \"in\")
+      run (fn [f]
+            ;; root reads it all the same
+            (contains? #{[\"AccessDeniedException\" \"D/in\"] :done}
+                       (try (f) :done
+                            (catch java.nio.file.FileSystemException e
+                              [(.getSimpleName (class e)) (clojure.string/replace (.getMessage e) (str d) \"D\")]))))]
+  (java.nio.file.Files/createDirectory dir fa)
+  (.setReadable (.toFile dir) false false)
+  (let [r [(run #(.close (java.nio.file.Files/newDirectoryStream dir))) (run #(.close (java.nio.file.Files/list dir)))]]
+    (.delete (.toFile dir))
+    (.delete (.toFile d))
+    r))"
+   :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "a DirectoryStream.Filter is a reify, a deftype, a record or a fn" :expected "[[\"a.clj\"] [\"a.clj\"] [\"a.clj\"] [\"a.clj\"]]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (deftype JtFilterT [] DirectoryStream$Filter (accept [_ p] (.endsWith (str p) \".clj\"))) (defrecord JtFilterR [] DirectoryStream$Filter (accept [_ p] (.endsWith (str p) \".clj\"))) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) ] (doseq [n [\"a.clj\" \"b.txt\"]] (Files/createFile (.resolve d n) (make-array FileAttribute 0))) (try (mapv (fn [f] (with-open [s (Files/newDirectoryStream d f)] (mapv (fn [p] (str (.getFileName p))) s))) [(reify DirectoryStream$Filter (accept [_ p] (.endsWith (str p) \".clj\"))) (->JtFilterT) (->JtFilterR) (fn [p] (.endsWith (str p) \".clj\"))]) (finally (doseq [n [\"a.clj\" \"b.txt\"]] (Files/deleteIfExists (.resolve d n))) (Files/delete d)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "newDirectoryStream reads its filter before the directory, and refuses nil and what is no filter" :expected "[\"java.util.regex.PatternSyntaxException\" \"java.nio.file.NoSuchFileException\" \"java.lang.NullPointerException\" \"java.lang.IllegalArgumentException\"]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) gone (.resolve d \"gone\")] (try (mapv (fn [[p f]] (try (Files/newDirectoryStream p f) (catch Exception e (.getName (class e))))) [[gone \"[a\"] [gone \"*.a\"] [d nil] [d 5]]) (finally (Files/delete d)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "a FileVisitor is a reify, a deftype or a proxy inheriting SimpleFileVisitor" :expected "[[[:file \"a.clj\"] [:file \"b.txt\"] [:post \"\"] [:pre \"\"]] [[:file \"a.clj\"] [:file \"b.txt\"]]]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (deftype JtVisitor [note] FileVisitor (preVisitDirectory [_ p a] (note :pre p)) (visitFile [_ p a] (note :file p)) (visitFileFailed [_ p e] (note :failed p)) (postVisitDirectory [_ p e] (note :post p))) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) log (atom []) note (fn [k p] (swap! log conj [k (str (.relativize d p))]) FileVisitResult/CONTINUE)] (doseq [n [\"a.clj\" \"b.txt\"]] (Files/createFile (.resolve d n) (make-array FileAttribute 0))) (try (mapv (fn [v] (reset! log []) (Files/walkFileTree d v) (vec (sort-by str @log))) [(new JtVisitor note) (proxy [SimpleFileVisitor] [] (visitFile [p a] (note :file p)))]) (finally (doseq [n [\"a.clj\" \"b.txt\"]] (Files/deleteIfExists (.resolve d n))) (Files/delete d)))))" :portability :jvm}
@@ -2539,6 +2562,190 @@
   {:suite "host-interop / java.nio.file.Files" :label "symlink create/read/isSymbolicLink" :expected "[true \"t\"]" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) tgt (.resolve d (Paths/get \"t\" (into-array String []))) lnk (.resolve d (Paths/get \"l\" (into-array String [])))] (Files/createFile tgt (into-array FileAttribute [])) (Files/createSymbolicLink lnk tgt (into-array FileAttribute [])) (let [r [(Files/isSymbolicLink lnk) (str (.getFileName (Files/readSymbolicLink lnk)))]] (Files/delete lnk) (Files/delete tgt) (Files/deleteIfExists d) r)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "copy REPLACE_EXISTING then write APPEND" :expected "\"xz\"" :actual "(do (import [java.nio.file Files Paths StandardCopyOption StandardOpenOption] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) a (.resolve d (Paths/get \"a\" (into-array String []))) b (.resolve d (Paths/get \"b\" (into-array String [])))] (Files/write a (.getBytes \"x\") (into-array java.nio.file.OpenOption [])) (Files/write b (.getBytes \"y\") (into-array java.nio.file.OpenOption [])) (Files/copy a b (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING])) (Files/write b (.getBytes \"z\") (into-array java.nio.file.OpenOption [StandardOpenOption/APPEND])) (let [r (apply str (map char (Files/readAllBytes b)))] (Files/delete a) (Files/delete b) (Files/deleteIfExists d) r)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "copy without REPLACE_EXISTING throws" :expected "true" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) a (.resolve d (Paths/get \"a\" (into-array String []))) b (.resolve d (Paths/get \"b\" (into-array String [])))] (Files/write a (.getBytes \"x\") (into-array java.nio.file.OpenOption [])) (Files/write b (.getBytes \"y\") (into-array java.nio.file.OpenOption [])) (let [threw (try (Files/copy a b (into-array java.nio.file.CopyOption [])) false (catch Exception _ true))] (Files/delete a) (Files/delete b) (Files/deleteIfExists d) threw)))" :portability :jvm}
+  ;; Files.copy and Files.move first ask whether source and target are one file, by
+  ;; device and inode, and answer the target with nothing done when they are: under
+  ;; REPLACE_EXISTING the target is deleted before the source is moved over it.
+  {:suite "host-interop / java.nio.file.Files" :label "copy and move of a file onto itself under another path leave it alone"
+   :expected "#{[true \"precious\"]}"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      none (make-array java.nio.file.CopyOption 0)
+      rep (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING])
+      copy (fn [a b o] (java.nio.file.Files/copy ^java.nio.file.Path a ^java.nio.file.Path b ^\"[Ljava.nio.file.CopyOption;\" o))
+      move (fn [a b o] (java.nio.file.Files/move a b o))
+      run (fn [op a b o]
+            (let [d (java.nio.file.Files/createTempDirectory \"same\" fa)
+                  p (fn [s] (.resolve d ^String s))
+                  f (.toFile (p \"f\"))]
+              (spit f \"precious\")
+              (java.nio.file.Files/createDirectory (p \"sub\") fa)
+              (java.nio.file.Files/createLink (p \"hard\") (p \"f\"))
+              (java.nio.file.Files/createSymbolicLink (p \"here\") d fa)
+              (java.nio.file.Files/createSymbolicLink (p \"link\") (p \"f\") fa)
+              (try [(= (p b) (op (p a) (p b) o)) (if (.exists f) (slurp f) :gone)]
+                   (catch java.io.IOException e [(str a \" \" b) (.getName (class e)) (if (.exists f) (slurp f) :gone)])
+                   (finally (run! #(.delete (.toFile (p %))) [\"link\" \"here\" \"hard\" \"sub\" \"f\" \"\"])))))]
+  (set (for [[a b ops] [[\"./f\" \"f\" [copy move]] [\"f\" \"./f\" [copy move]] [\"sub/../f\" \"f\" [copy move]]
+                        [\"here/f\" \"f\" [copy move]] [\"f\" \"here/f\" [copy move]]
+                        [\"hard\" \"f\" [copy move]] [\"link\" \"f\" [copy]]]
+             op ops, o [none rep]]
+         (run op a b o))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a copy or move that cannot read its source leaves the target as it was"
+   :expected "[[\"NoSuchFileException\" \"D/dead\" \"kept\"] [\"NoSuchFileException\" \"D/none\" \"kept\"] [\"NoSuchFileException\" \"D/none\" \"kept\"] true]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      rep (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING])
+      d (java.nio.file.Files/createTempDirectory \"src\" fa)
+      p (fn [s] (.resolve d ^String s))
+      t (.toFile (p \"t\"))
+      copy (fn [a] (java.nio.file.Files/copy ^java.nio.file.Path (p a) ^java.nio.file.Path (p \"t\") ^\"[Ljava.nio.file.CopyOption;\" rep))
+      move (fn [a] (java.nio.file.Files/move (p a) (p \"t\") rep))
+      run (fn [op a]
+            (spit t \"kept\")
+            (try (op a) [:done (slurp t)]
+                 (catch java.nio.file.FileSystemException e
+                   [(.getSimpleName (class e)) (clojure.string/replace (.getMessage e) (str d) \"D\")
+                    (if (.exists t) (slurp t) :gone)])))]
+  (java.nio.file.Files/createSymbolicLink (p \"dead\") (p \"none\") fa)
+  (spit (.toFile (p \"shut\")) \"x\")
+  (.setReadable (.toFile (p \"shut\")) false false)
+  (let [r [(run copy \"dead\") (run copy \"none\") (run move \"none\")
+           ;; root reads it all the same
+           (contains? #{[\"AccessDeniedException\" \"D/shut\" \"kept\"] [:done \"x\"]} (run copy \"shut\"))]]
+    (run! #(.delete (.toFile (p %))) [\"dead\" \"shut\" \"t\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a failed copy or move is the errno's exception, a move's naming both paths"
+   :expected "[[\"NoSuchFileException\" \"D/no/x\"] [\"NoSuchFileException\" \"D/no/x\"] [\"NoSuchFileException\" \"D/no/x\"] [\"NoSuchFileException\" \"D/f -> D/no/x\"] [\"FileSystemException\" \"D/sub -> D/sub/in: Invalid argument\"] [\"DirectoryNotEmptyException\" \"D/sub\"] [\"DirectoryNotEmptyException\" \"D/sub\"] [\"FileAlreadyExistsException\" \"D/sub\"] [\"FileAlreadyExistsException\" \"D/sub\"] true true true]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      none (make-array java.nio.file.CopyOption 0)
+      rep (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING])
+      d (java.nio.file.Files/createTempDirectory \"err\" fa)
+      p (fn [s] (.resolve d ^String s))
+      f (fn [s] (.toFile (p s)))
+      run (fn [g] (try (g) :done
+                       (catch java.nio.file.FileSystemException e
+                         [(.getSimpleName (class e)) (clojure.string/replace (.getMessage e) (str d) \"D\")])))
+      copy (fn [a b o] (run #(java.nio.file.Files/copy ^java.nio.file.Path (p a) ^java.nio.file.Path (p b) ^\"[Ljava.nio.file.CopyOption;\" o)))
+      in (fn [b o] (run #(java.nio.file.Files/copy ^java.io.InputStream (java.io.ByteArrayInputStream. (byte-array 3)) ^java.nio.file.Path (p b) ^\"[Ljava.nio.file.CopyOption;\" o)))
+      move (fn [a b o] (run #(java.nio.file.Files/move (p a) (p b) o)))]
+  (spit (f \"f\") \"f\")
+  (run! #(.mkdir (f %)) [\"sub\" \"ro\"])
+  (spit (f \"sub/x\") \"x\")
+  (.setWritable (f \"ro\") false false)
+  (let [r [(copy \"f\" \"no/x\" none) (copy \"sub\" \"no/x\" none) (in \"no/x\" none) (move \"f\" \"no/x\" none)
+           (move \"sub\" \"sub/in\" none) (copy \"f\" \"sub\" rep) (in \"sub\" rep) (copy \"f\" \"sub\" none) (in \"sub\" none)
+           ;; root writes there all the same
+           (contains? #{[\"AccessDeniedException\" \"D/ro/x\"] :done} (copy \"f\" \"ro/x\" none))
+           (contains? #{[\"AccessDeniedException\" \"D/ro/y\"] :done} (copy \"sub\" \"ro/y\" none))
+           (contains? #{[\"AccessDeniedException\" \"D/f -> D/ro/z\"] :done} (move \"f\" \"ro/z\" none))]]
+    (.setWritable (f \"ro\") true false)
+    (run! #(.delete (f %)) [\"f\" \"sub/x\" \"sub\" \"ro/x\" \"ro/y\" \"ro/z\" \"ro\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a copy is made with the source's permissions under the umask, and with exactly them under COPY_ATTRIBUTES"
+   :expected "[[true true] [true true] [true true] [true true]]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"mode\" fa)
+      p (fn [s] (.resolve d ^String s))
+      mode (fn [s] (java.nio.file.attribute.PosixFilePermissions/toString (java.nio.file.Files/getPosixFilePermissions (p s) (make-array java.nio.file.LinkOption 0))))
+      chmod (fn [s m] (java.nio.file.Files/setPosixFilePermissions (p s) (java.nio.file.attribute.PosixFilePermissions/fromString m)))
+      copy (fn [a b & o] (java.nio.file.Files/copy ^java.nio.file.Path (p a) ^java.nio.file.Path (p b) ^\"[Ljava.nio.file.CopyOption;\" (into-array java.nio.file.CopyOption o)))
+      attrs java.nio.file.StandardCopyOption/COPY_ATTRIBUTES]
+  (java.nio.file.Files/createFile (p \"newf\") fa)
+  (java.nio.file.Files/createDirectory (p \"newd\") fa)
+  (java.nio.file.Files/createFile (p \"f\") fa)
+  (java.nio.file.Files/createDirectory (p \"d\") fa)
+  (let [r (vec (for [[src fresh open shut] [[\"f\" \"newf\" \"rw-rw-rw-\" \"rw-------\"] [\"d\" \"newd\" \"rwxrwxrwx\" \"rwx------\"]]
+                     m [open shut]]
+                 (do (chmod src m) (copy src \"c\") (copy src \"a\" attrs)
+                     (let [r [(= (mode \"c\") (if (= m open) (mode fresh) shut)) (= m (mode \"a\"))]]
+                       (run! #(.delete (.toFile (p %))) [\"a\" \"c\"])
+                       r))))]
+    (run! #(.delete (.toFile (p %))) [\"newf\" \"newd\" \"f\" \"d\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "copy refuses ATOMIC_MOVE, move refuses COPY_ATTRIBUTES, and both a null option"
+   :expected "[[\"UnsupportedOperationException\" \"Unsupported copy option: ATOMIC_MOVE\"] [\"UnsupportedOperationException\" \"Unsupported option: COPY_ATTRIBUTES\"] [\"NullPointerException\" nil] [\"NullPointerException\" nil] [\"UnsupportedOperationException\" \"COPY_ATTRIBUTES not supported\"] [\"a\" \"b\"]]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"opt\" fa)
+      p (fn [s] (.resolve d ^String s))
+      f (fn [s] (.toFile (p s)))
+      os (fn [& o] (into-array java.nio.file.CopyOption o))
+      run (fn [g] (try (g) :done (catch Exception e [(.getSimpleName (class e)) (.getMessage e)])))
+      copy (fn [o] (run #(java.nio.file.Files/copy ^java.nio.file.Path (p \"a\") ^java.nio.file.Path (p \"b\") ^\"[Ljava.nio.file.CopyOption;\" o)))
+      move (fn [o] (run #(java.nio.file.Files/move (p \"a\") (p \"b\") o)))
+      rep java.nio.file.StandardCopyOption/REPLACE_EXISTING]
+  (spit (f \"a\") \"a\")
+  (spit (f \"b\") \"b\")
+  (let [r [(copy (os rep java.nio.file.StandardCopyOption/ATOMIC_MOVE))
+           (move (os rep java.nio.file.StandardCopyOption/COPY_ATTRIBUTES))
+           (copy (os rep nil)) (move (os rep nil))
+           (run #(java.nio.file.Files/copy ^java.io.InputStream (java.io.ByteArrayInputStream. (byte-array 3)) ^java.nio.file.Path (p \"b\") ^\"[Ljava.nio.file.CopyOption;\" (os rep java.nio.file.StandardCopyOption/COPY_ATTRIBUTES)))
+           (mapv #(slurp (f %)) [\"a\" \"b\"])]]
+    (run! #(.delete (f %)) [\"a\" \"b\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a copy with NOFOLLOW_LINKS copies the link, and moving one moves it"
+   :expected "[[true \"none\"] [true \"none\"] false \"NoSuchFileException\"]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"lnk\" fa)
+      p (fn [s] (.resolve d ^String s))
+      look (fn [s] [(java.nio.file.Files/isSymbolicLink (p s)) (str (java.nio.file.Files/readSymbolicLink (p s)))])
+      os (fn [& o] (into-array java.nio.file.CopyOption o))
+      copy (fn [a b o] (java.nio.file.Files/copy ^java.nio.file.Path (p a) ^java.nio.file.Path (p b) ^\"[Ljava.nio.file.CopyOption;\" o))]
+  (java.nio.file.Files/createSymbolicLink (p \"l\") (.getPath (java.nio.file.FileSystems/getDefault) \"none\" (make-array String 0)) fa)
+  (spit (.toFile (p \"t\")) \"t\")
+  (copy \"l\" \"t\" (os java.nio.file.LinkOption/NOFOLLOW_LINKS java.nio.file.StandardCopyOption/REPLACE_EXISTING))
+  (java.nio.file.Files/move (p \"l\") (p \"m\") (os))
+  (let [r [(look \"t\") (look \"m\") (java.nio.file.Files/isSymbolicLink (p \"l\"))
+           (try (copy \"m\" \"c\" (os)) (catch java.nio.file.FileSystemException e (.getSimpleName (class e))))]]
+    (run! #(.delete (.toFile (p %))) [\"l\" \"m\" \"t\" \"c\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "isSameFile of a missing file is NoSuchFileException naming it, unless the two paths are equal"
+   :expected "[true true true false [\"NoSuchFileException\" \"D/none\"] [\"NoSuchFileException\" \"D/none\"]]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"sf\" fa)
+      p (fn [s] (.resolve d ^String s))
+      same (fn [a b] (try (java.nio.file.Files/isSameFile (p a) (p b))
+                          (catch java.nio.file.FileSystemException e
+                            [(.getSimpleName (class e)) (clojure.string/replace (.getMessage e) (str d) \"D\")])))]
+  (spit (.toFile (p \"f\")) \"f\")
+  (spit (.toFile (p \"g\")) \"f\")
+  (java.nio.file.Files/createSymbolicLink (p \"l\") (p \"f\") fa)
+  (let [r [(same \"none\" \"none\") (same \"l\" \"f\") (same \"./f\" \"f\") (same \"f\" \"g\") (same \"none\" \"f\") (same \"f\" \"none\")]]
+    (run! #(.delete (.toFile (p %))) [\"l\" \"f\" \"g\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a copy between two file systems reads its source before it deletes the target"
+   :expected "[[\"NoSuchFileException\" \"/none\" \"kept\"] [\"NoSuchFileException\" \"D/none\" \"in\"] [\"b\" 1000000000000] [false \"b\" 1000000000000]]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      no (make-array java.nio.file.LinkOption 0)
+      d (java.nio.file.Files/createTempDirectory \"two\" fa)
+      p (fn [s] (.resolve d ^String s))
+      os (fn [& o] (into-array java.nio.file.CopyOption o))
+      rep java.nio.file.StandardCopyOption/REPLACE_EXISTING
+      attrs java.nio.file.StandardCopyOption/COPY_ATTRIBUTES
+      copy (fn [a b o] (java.nio.file.Files/copy ^java.nio.file.Path a ^java.nio.file.Path b ^\"[Ljava.nio.file.CopyOption;\" o))
+      text (fn [x] (String. (java.nio.file.Files/readAllBytes x)))
+      left (fn [x] (if (java.nio.file.Files/exists x no) (text x) :gone))
+      mtime (fn [x] (.toMillis (java.nio.file.Files/getLastModifiedTime x no)))
+      fails (fn [a b] (try (copy a b (os rep)) :done
+                           (catch java.nio.file.FileSystemException e
+                             [(.getSimpleName (class e)) (clojure.string/replace (.getMessage e) (str d) \"D\") (left b)])))
+      r (with-open [fs (java.nio.file.FileSystems/newFileSystem (p \"z.zip\") {\"create\" \"true\"})]
+          (let [z (fn [s] (.getPath fs s (make-array String 0)))
+                put (fn [x s] (java.nio.file.Files/write x (.getBytes ^String s) (make-array java.nio.file.OpenOption 0)))
+                stamp (fn [x] (java.nio.file.Files/setLastModifiedTime x (java.nio.file.attribute.FileTime/fromMillis 1000000000000)))]
+            (put (p \"t\") \"kept\") (put (z \"/in\") \"in\") (put (z \"/b\") \"b\") (stamp (z \"/b\"))
+            [(fails (z \"/none\") (p \"t\"))
+             (fails (p \"none\") (z \"/in\"))
+             (do (copy (z \"/b\") (p \"t\") (os rep attrs)) [(text (p \"t\")) (mtime (p \"t\"))])
+             (do (java.nio.file.Files/move (z \"/b\") (p \"m\") (os))
+                 [(java.nio.file.Files/exists (z \"/b\") no) (text (p \"m\")) (mtime (p \"m\"))])]))]
+  (run! #(.delete (.toFile (p %))) [\"z.zip\" \"t\" \"m\" \"\"])
+  r)"
+   :portability :jvm}
   ;; A REPLACE_EXISTING move whose target cannot be removed is the JDK's AccessDeniedException
   ;; naming the TARGET (jolt-lang/jolt#1263). Where a read-only directory does not block the
   ;; delete (root, Windows) the move simply succeeds, which also answers true.
@@ -4855,6 +5062,13 @@
   {:suite "seq / overlay-migrated fns" :label "some none -> nil" :expected "nil" :actual "(some even? [1 3 5])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "some keyword pred" :expected "7" :actual "(some :a [{:b 1} {:a 7}])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "some returns value" :expected "4" :actual "(some (fn [x] (when (even? x) x)) [1 3 4 5])" :portability :common}
+  {:suite "seq / some over each source" :label "finds the first match in any seqable, wherever it stands, and answers nil without one" :expected "[[0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil] [0 31 32 33 1023 1024 1055 1099 nil]]" :actual "(let [n 1100 r (range n)] (mapv (fn [c] (mapv (fn [x] (some #(when (= x %) %) c)) [0 31 32 33 1023 1024 1055 1099 -1])) [r (vec r) (seq (vec r)) (subvec (vec (range -3 n)) 3) (map identity r) (doall (map identity r)) (take n (iterate inc 0)) (apply list r) (set r) (into (sorted-set) r) (long-array r) (object-array r) (java.util.ArrayList. r) (keys (zipmap r r)) (rseq (vec (reverse r)))]))" :portability :common}
+  {:suite "seq / some over each source" :label "a map gives entries, a string chars, nil and empty sources nil, and any IFn is a predicate" :expected "[[:b 2] \\c nil nil nil nil 2 :y :hit [1 2] false]" :actual "[(some (fn [[k v]] (when (= v 2) [k v])) {:a 1 :b 2 :c 3}) (some #{\\c} \"abc\") (some odd? nil) (some odd? []) (some odd? (range 0)) (some odd? (long-array 0)) (some #{2 3} (range 1 5)) (some {1 nil 2 :y} (range 5)) (some :k (list {} {:k nil} {:k :hit})) (some #(when (vector? %) %) (tree-seq coll? seq '(0 ([1 2])))) (nil? (some #(if (= % 3) :x false) (range 10)))]" :portability :common}
+  {:suite "seq / some over each source" :label "a predicate that answers a Reduced gets it back as it is" :expected "[true 3 true 3 true 3]" :actual "(vec (mapcat (fn [c] (let [r (some #(when (= 3 %) (reduced %)) c)] [(reduced? r) @r])) [[1 2 3 4] (range 1 5) (long-array [1 2 3 4])]))" :portability :common}
+  {:suite "seq / some over each source" :label "stops at the match: no later element is tested, and none past its chunk is realized" :expected "[[[0 1 2 3] 32] [[0 1 2 3] 4] [[0 1 2 3] nil]]" :actual "(let [go (fn [mk] (let [seen (atom []) made (atom 0) r (some #(do (swap! seen conj %) (= 3 %)) (mk made))] [@seen (when (pos? @made) @made)]))] [(go (fn [made] (map #(do (swap! made inc) %) (range 100)))) (go (fn [made] (map #(do (swap! made inc) %) (iterate inc 0)))) (go (fn [_] (range 100)))])" :portability :common}
+  {:suite "seq / some over each source" :label "reads an array as it goes, so a write ahead of it is seen" :expected "[:late nil]" :actual "(let [a (object-array [1 2 3])] [(some (fn [x] (if (= x 1) (do (aset a 2 :late) nil) (when (keyword? x) x))) a) (some keyword? (int-array 3))])" :portability :jvm}
+  {:suite "seq / some over each source" :label "walks a type's seq, not its reduce" :expected "[:seq :seq]" :actual "(do (deftype SomeSrc [] clojure.lang.Seqable (seq [_] (seq [:seq])) clojure.lang.IReduceInit (reduce [_ f init] (f init :reduce))) (let [r (reify clojure.lang.Seqable (seq [_] (seq [:seq])) clojure.lang.IReduceInit (reduce [_ f init] (f init :reduce)))] [(some identity (SomeSrc.)) (some identity r)]))" :portability :jvm}
+  {:suite "seq / some over each source" :label "refuses a collection that has no seq" :expected "\"Don't know how to create ISeq from: java.lang.Long\"" :actual "(try (some odd? 5) (catch IllegalArgumentException e (ex-message e)))" :portability :jvm}
   {:suite "seq / overlay-migrated fns" :label "flatten nested" :expected "[1 2 3 4 5]" :actual "(flatten [1 [2 [3 4]] 5])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "flatten lists too" :expected "[1 2 3]" :actual "(flatten [1 (list 2 3)])" :portability :common}
   {:suite "seq / overlay-migrated fns" :label "flatten scalar -> empty" :expected "[]" :actual "(flatten 5)" :portability :common}
@@ -5189,6 +5403,7 @@
   {:suite "refs / validators" :label "a ref's commit wraps a validator's checked exception" :expected "[\"Invalid reference state\" \"x\"]" :actual "(let [ok (atom true) r (ref 1 :validator (fn [_] (or @ok (throw (Exception. \"x\")))))] (reset! ok false) (try (dosync (ref-set r 2)) :no-throw (catch IllegalStateException e [(ex-message e) (ex-message (ex-cause e))])))" :portability :common}
   {:suite "refs / validators" :label "a var's validator wraps a checked exception" :expected "[\"Invalid reference state\" \"x\"]" :actual "(do (def vvx 1) (set-validator! #'vvx (fn [v] (or (= v 1) (throw (Exception. \"x\"))))) (try (alter-var-root #'vvx inc) :no-throw (catch IllegalStateException e [(ex-message e) (ex-message (ex-cause e))])))" :portability :common}
   {:suite "refs / validators" :label "an agent's validator wraps a checked exception as the agent error" :expected "[\"Invalid reference state\" \"x\"]" :actual "(let [a (agent 1 :validator (fn [v] (or (= v 1) (throw (Exception. \"x\")))))] (send a inc) (try (await-for 2000 a) (catch Throwable _)) (let [e (agent-error a)] [(ex-message e) (ex-message (ex-cause e))]))" :portability :common}
+  {:suite "refs / validators" :label "a validator's finally runs once when it throws" :expected "[[\"no\" 1] [\"no\" 1] [\"no\" 1] [\"no\" 1]]" :actual "(let [n (atom 0) bad (fn [_] (try (throw (IllegalStateException. \"no\")) (finally (swap! n inc)))) runs (fn [f] (reset! n 0) [(try (f) :none (catch IllegalStateException e (ex-message e))) @n])] (def vfin 1) [(runs #(atom 0 :validator bad)) (runs #(ref 0 :validator bad)) (runs #(agent 0 :validator bad)) (runs #(set-validator! #'vfin bad))])" :portability :common}
   {:suite "state / volatiles & delays" :label "volatile! deref" :expected "0" :actual "(let [v (volatile! 0)] @v)" :portability :common}
   {:suite "state / volatiles & delays" :label "vreset!" :expected "5" :actual "(let [v (volatile! 0)] (vreset! v 5) @v)" :portability :common}
   {:suite "state / volatiles & delays" :label "vswap!" :expected "1" :actual "(let [v (volatile! 0)] (vswap! v inc) @v)" :portability :common}
@@ -7610,6 +7825,14 @@
   {:suite "conformance / numeric pass" :label "literal-init loop var + bignum-literal stays generic (exact)" :expected "9223372036854775812" :actual "((fn* ([] (loop [i 5] (+ i 9223372036854775807)))))" :portability :jvm}
   {:suite "conformance / eval order" :label "call arg var read after a mutating sibling sees the mutation" :expected "[0 2]" :actual "(do (def eo-y 1) (defn eo-f [a b] [a b]) (eo-f (do (def eo-y 2) 0) eo-y))" :portability :common}
   {:suite "conformance / eval order" :label "vector literal var read after a mutating sibling sees the mutation" :expected "[0 2]" :actual "(do (def eo-x 1) [(do (def eo-x 2) 0) eo-x])" :portability :common}
+  ;; a chain compares pairs and stops at the first that fails; every operand is
+  ;; evaluated first, once, whichever pair decides
+  {:suite "conformance / eval order" :label "a chain over ^long operands evaluates each once, whichever pair decides" :expected "[[false [:a :b :c]] [true [:a :b :c]] [false [:c]] [true [:b]] [false [:b]] [false [:a]]]" :actual "(let [o (atom []) e (fn [k v] (swap! o conj k) v) run (fn [f & xs] (reset! o []) (let [r (apply f xs)] [r @o])) all (fn [^long x ^long y ^long z] (< (long (e :a x)) (long (e :b y)) (long (e :c z)))) lst (fn [^long x] (< x 1 (long (e :c 5)))) mid (fn [^long x] (< x (long (e :b 1)) 3)) fst (fn [^long x] (< (long (e :a x)) 1 3))] [(run all 9 1 5) (run all 0 1 5) (run lst 9) (run mid 0) (run mid 9) (run fst 9)])" :portability :common}
+  {:suite "conformance / eval order" :label "a chain over ^double operands evaluates each once, whichever pair decides" :expected "[[false [:a :b :c]] [true [:a :b :c]] [false [:c]] [true [:b]] [false [:b]] [false [:a]]]" :actual "(let [o (atom []) e (fn [k v] (swap! o conj k) v) run (fn [f & xs] (reset! o []) (let [r (apply f xs)] [r @o])) all (fn [^double x ^double y ^double z] (<= (double (e :a x)) (double (e :b y)) (double (e :c z)))) lst (fn [^double x] (<= x 1.0 (double (e :c 5)))) mid (fn [^double x] (<= x (double (e :b 1)) 3.0)) fst (fn [^double x] (<= (double (e :a x)) 1.0 3.0))] [(run all 9.0 1.0 5.0) (run all 0.0 1.0 5.0) (run lst 9.0) (run mid 0.0) (run mid 9.0) (run fst 9.0)])" :portability :common}
+  {:suite "conformance / eval order" :label "a chain over BigDecimal operands evaluates each once, whichever pair decides" :expected "[[false [:a :b :c]] [true [:a :b :c]] [false [:c]] [true [:b]] [false [:b]]]" :actual "(let [o (atom []) e (fn [k v] (swap! o conj k) v) run (fn [f & xs] (reset! o []) (let [r (apply f xs)] [r @o])) all (fn [x y z] (> (bigdec (e :a x)) (bigdec (e :b y)) (bigdec (e :c z)))) lst (fn [x] (let [x (bigdec x)] (> x 1M (bigdec (e :c -5))))) mid (fn [x] (let [x (bigdec x)] (> x (bigdec (e :b 1)) 0M)))] [(run all 0 1 -5) (run all 9 1 -5) (run lst 0) (run mid 9) (run mid 0)])" :portability :common}
+  {:suite "conformance / eval order" :label "every chained comparison evaluates a last operand its first pair makes moot" :expected "[[false 1] [false 1] [false 1] [false 1] [false 1] [false 1]]" :actual "(let [n (atom 0) e (fn [v] (swap! n inc) v) run (fn [f] (reset! n 0) [(f 5) @n])] [(run (fn [^long x] (< x 1 (long (e 9))))) (run (fn [^long x] (<= x 1 (long (e 9))))) (run (fn [^long x] (> x 9 (long (e 1))))) (run (fn [^long x] (>= x 9 (long (e 1))))) (run (fn [^long x] (= x 1 (long (e 1))))) (run (fn [^long x] (== x 1 (long (e 1)))))])" :portability :common}
+  {:suite "conformance / eval order" :label "a chain over unhinted operands evaluates each once, in an if, a literal and a let" :expected "[[:no 1] [[false] 1] [[false 1] 1] [[true] 1] [false 1]]" :actual "(let [n (atom 0) e (fn [v] (swap! n inc) v) run (fn [f x] (reset! n 0) (let [r (f x)] [r @n]))] [(run (fn [x] (if (< x 1 (e 9)) :yes :no)) 5) (run (fn [x] [(<= x 1 (e 9))]) 5) (run (fn [x] (let [r (> x 9 (e 1))] [r @n])) 5) (run (fn [x] [(>= x (e 3) 1)]) 5) (run (fn [x] (let [r (< x 1 2 (e 9))] r)) 5)])" :portability :common}
+  {:suite "conformance / eval order" :label "a chain's throwing operand throws though an earlier pair has failed" :expected "[:t :t :t]" :actual "(let [e (fn [] (throw (ex-info \"t\" {}))) c (fn [f] (try (f 5) (catch clojure.lang.ExceptionInfo _ :t)))] [(c (fn [^long x] (if (< x 1 (long (e))) 1 2))) (c (fn [^double x] (if (< x 1.0 (double (e))) 1 2))) (c (fn [x] (if (< x 1 (e)) 1 2)))])" :portability :common}
   {:suite "conformance / defn self-call" :label "with-redefs reaches a defn's self-call" :expected ":redef" :actual "(do (defn sc-g [n] (if (pos? n) (sc-g (dec n)) :orig)) (let [g0 sc-g] (with-redefs [sc-g (fn [_] :redef)] (g0 1))))" :portability :common}
   {:suite "conformance / defn self-call" :label "alter-var-root memoize reaches the recursion" :expected "2880067194370816120" :actual "(do (defn sc-fib [n] (if (< n 2) n (+ (sc-fib (- n 1)) (sc-fib (- n 2))))) (alter-var-root (var sc-fib) memoize) (sc-fib 90))" :portability :common}
   {:suite "conformance / defn self-call" :label "a re-def is seen by the old fn's self-call" :expected ":new" :actual "(do (defn sc-h [n] (if (pos? n) (sc-h (dec n)) :old)) (def sc-h0 sc-h) (defn sc-h [n] :new) (sc-h0 1))" :portability :common}
@@ -9242,6 +9465,7 @@
   {:suite "java.util.zip / DeflaterInputStream" :label "read() asks the wrapped stream for one read, as the JDK's read() does" :expected "[120 1]" :actual "(let [calls (atom 0) inner (proxy [java.io.InputStream] [] (read ([] (throw (java.io.IOException. \"single\"))) ([b off len] (if (= 1 (swap! calls inc)) (min len 600) (throw (java.io.IOException. \"second inner read\")))))) s (java.util.zip.DeflaterInputStream. inner)] [(.read s) @calls])" :portability :jvm}
   {:suite "java.util.zip / DeflaterInputStream" :label "a failed wrapped close still closes the stream, and a second close does nothing" :expected "[\"close failed\" \"Stream closed\" :ok 1]" :actual "(let [n (atom 0) inner (proxy [java.io.InputStream] [] (read ([] -1) ([b off len] -1)) (close [] (swap! n inc) (throw (java.io.IOException. \"close failed\")))) s (java.util.zip.DeflaterInputStream. inner)] [(try (.close s) :ok (catch java.io.IOException e (.getMessage e))) (try (.read s) (catch java.io.IOException e (.getMessage e))) (try (.close s) :ok (catch java.io.IOException e (.getMessage e))) @n])" :portability :jvm}
   {:suite "java.util.zip / InflaterInputStream" :label "a failed wrapped close leaves the stream open" :expected "[\"close failed\" 1]" :actual "(let [inner (proxy [java.io.InputStream] [] (read ([] -1) ([b off len] -1)) (close [] (throw (java.io.IOException. \"close failed\")))) s (java.util.zip.InflaterInputStream. inner)] [(try (.close s) :ok (catch java.io.IOException e (.getMessage e))) (try (.available s) (catch java.io.IOException e (.getMessage e)))])" :portability :jvm}
+  {:suite "java.util.zip / InflaterInputStream" :label "an exception of the wrapped stream's own passes a zip stream once" :expected "[[\"boom\" 1] [\"boom\" 1] [\"boom\" 1] [\"boom\" 1]]" :actual "(let [n (atom 0) boom (fn [] (try (throw (IllegalStateException. \"boom\")) (finally (swap! n inc)))) in (fn [bytes] (let [src (java.io.ByteArrayInputStream. bytes) or-boom (fn [c] (if (neg? c) (boom) c))] (proxy [java.io.InputStream] [] (available [] 1) (read ([] (or-boom (.read src))) ([b] (or-boom (.read src b 0 (alength ^bytes b)))) ([b o l] (or-boom (.read src b o l))))))) none (byte-array 0) gz (let [b (java.io.ByteArrayOutputStream.)] (with-open [z (java.util.zip.GZIPOutputStream. b)] (.write z (.getBytes \"hello\"))) (.toByteArray b)) runs (fn [f] (reset! n 0) [(try (f) :none (catch IllegalStateException e (ex-message e))) @n])] [(runs #(.read (java.util.zip.InflaterInputStream. (in none)))) (runs #(java.util.zip.GZIPInputStream. (in none))) (runs #(.getNextEntry (java.util.zip.ZipInputStream. (in none)))) (runs #(let [z (java.util.zip.GZIPInputStream. (in gz)) b (byte-array 64)] (while (nat-int? (.read z b 0 64)))))])" :portability :jvm}
   {:suite "java.util.zip / InflaterInputStream" :label "instance? answers for the stream's own class and supertypes only" :expected "[false false true false false true true]" :actual "(let [s (java.util.zip.InflaterInputStream. (java.io.ByteArrayInputStream. (byte-array [120 -100 75 -54 73 -52 72 -126 98 0 31 2 4 -58])))] [(instance? java.util.zip.DeflaterInputStream s) (instance? java.io.ByteArrayInputStream s) (instance? java.io.Closeable s) (instance? java.util.zip.GZIPInputStream s) (instance? java.io.PushbackInputStream s) (instance? java.io.FilterInputStream s) (instance? Object s)])" :portability :jvm}
   {:suite "java.util.zip / InflaterInputStream" :label "after a short readNBytes, a reset Inflater reads the next member" :expected "[[12 98] [12 -1 12] [12 98] [12 12]]" :actual "(let [one [120 -100 75 -54 73 -52 72 -126 98 0 31 2 4 -58] mk (fn [] (let [inf (java.util.zip.Inflater.)] [inf (java.util.zip.InflaterInputStream. (java.io.ByteArrayInputStream. (byte-array (concat one one))) inf 14)]))] [(let [[inf s] (mk)] [(count (.readNBytes s 100)) (do (.reset inf) (.read s))]) (let [[inf s] (mk) b (byte-array 100)] [(.read s b 0 100) (.read s b 0 100) (do (.reset inf) (.read s b 0 100))]) (let [[inf s] (mk)] [(.skip s 100) (do (.reset inf) (.read s))]) (let [[inf s] (mk)] [(count (.readAllBytes s)) (do (.reset inf) (count (.readAllBytes s)))])])" :portability :jvm}
   {:suite "java.util.zip / InflaterInputStream" :label "constructor arguments are cast before the null checks, and a fourth has no constructor" :expected "[\"class java.util.zip.Deflater cannot be cast to class java.util.zip.Inflater (java.util.zip.Deflater and java.util.zip.Inflater are in module java.base of loader 'bootstrap')\" \"class java.lang.String cannot be cast to class java.util.zip.Inflater (java.lang.String and java.util.zip.Inflater are in module java.base of loader 'bootstrap')\" \"class clojure.lang.Keyword cannot be cast to class java.io.InputStream (clojure.lang.Keyword is in unnamed module of loader 'app'; java.io.InputStream is in module java.base of loader 'bootstrap')\" \"integer overflow\" \"No matching ctor found for class java.util.zip.InflaterInputStream\"]" :actual "(let [msg (fn [f] (try (f) :no-error (catch Exception e (.getMessage (or (.getCause e) e)))))] [(msg #(java.util.zip.InflaterInputStream. (java.io.ByteArrayInputStream. (byte-array 1)) (java.util.zip.Deflater.))) (msg #(java.util.zip.InflaterInputStream. nil \"x\")) (msg #(java.util.zip.InflaterInputStream. :k)) (msg #(java.util.zip.InflaterInputStream. (java.io.ByteArrayInputStream. (byte-array 1)) (java.util.zip.Inflater.) 2147483648)) (msg #(eval (quote (java.util.zip.InflaterInputStream. (java.io.ByteArrayInputStream. (byte-array 1)) (java.util.zip.Inflater.) 512 1))))])" :portability :jvm}
@@ -9301,6 +9525,7 @@
   {:suite "java.util.zip / GZIPOutputStream" :label "an empty stream is 20 bytes and gunzips to nothing" :expected "[20 \"\"]" :actual "(let [baos (java.io.ByteArrayOutputStream.) o (java.util.zip.GZIPOutputStream. baos)] (.close o) (let [b (.toByteArray baos)] [(alength b) (slurp (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. b)))]))" :portability :jvm}
   {:suite "java.util.zip / GZIPOutputStream" :label "with syncFlush, flush makes what was written readable" :expected "\"part\"" :actual "(let [baos (java.io.ByteArrayOutputStream.) o (java.util.zip.GZIPOutputStream. baos true)] (.write o (.getBytes \"part\" \"UTF-8\")) (.flush o) (String. (.readNBytes (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. (.toByteArray baos))) 4) \"UTF-8\"))" :portability :jvm}
   {:suite "java.util.zip / GZIPOutputStream" :label "finish writes the trailer; a later write is IOException" :expected "[\"write beyond end of stream\" \"done\"]" :actual "(let [baos (java.io.ByteArrayOutputStream.) o (java.util.zip.GZIPOutputStream. baos)] (.write o (.getBytes \"done\" \"UTF-8\")) (.finish o) [(try (.write o 1) :no-error (catch java.io.IOException e (.getMessage e))) (slurp (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. (.toByteArray baos))))])" :portability :jvm}
+  {:suite "java.util.zip / GZIPOutputStream" :label "an exception of the wrapped stream's own passes finish once" :expected "[[\"boom\" 1] [\"boom\" 1]]" :actual "(let [n (atom 0) bad (atom false) w (fn [] (when @bad (try (throw (IllegalStateException. \"boom\")) (finally (swap! n inc))))) out (fn [] (proxy [java.io.OutputStream] [] (write ([b] (w)) ([b o l] (w))))) runs (fn [z] (reset! bad false) (.write ^java.io.OutputStream z (byte-array 10)) (reset! n 0) (reset! bad true) [(try (.finish ^java.util.zip.DeflaterOutputStream z) :none (catch IllegalStateException e (ex-message e))) @n])] [(runs (java.util.zip.GZIPOutputStream. (out))) (runs (java.util.zip.DeflaterOutputStream. (out)))])" :portability :jvm}
   {:suite "java.util.zip / GZIPOutputStream" :label "a nil stream and a buffer size of 0 are refused" :expected "[:npe \"buffer size <= 0\"]" :actual "[(try (java.util.zip.GZIPOutputStream. nil) :no-error (catch NullPointerException _ :npe)) (try (java.util.zip.GZIPOutputStream. (java.io.ByteArrayOutputStream.) 0) :no-error (catch IllegalArgumentException e (.getMessage e)))]" :portability :jvm}
   {:suite "java.util.zip / GZIPOutputStream" :label "200,000 bytes round trip through with-open" :expected "[200000 true]" :actual "(let [in (byte-array (map (fn [i] (unchecked-byte (mod (* i i) 251))) (range 200000))) baos (java.io.ByteArrayOutputStream.)] (with-open [o (java.util.zip.GZIPOutputStream. baos 1024)] (.write o in)) (let [out (.readAllBytes (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. (.toByteArray baos))))] [(alength out) (= (seq in) (seq out))]))" :portability :jvm}
   {:suite "java.util.zip / GZIPOutputStream" :label "an eight-byte buffer writes the trailer on its own" :expected "[true true]" :actual "(let [text (apply str (repeat 20 \"trailer apart \")) small (java.io.ByteArrayOutputStream.) o (java.util.zip.GZIPOutputStream. small 8)] (.write o (.getBytes text \"UTF-8\")) (.close o) (let [b (.toByteArray small)] [(= text (slurp (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. b)))) (= [31 -117] (vec (take 2 b)))]))" :portability :jvm}
@@ -9403,6 +9628,11 @@
   {:suite "java.util.zip / ZipOutputStream" :label "the archive comment, an entry comment and a set time all read back through ZipFile; a FileTime keeps its milliseconds as an extended-timestamp block" :expected "[\"an archive\" 3 [[\"a.txt\" 1600000000000 nil 1600000000000] [\"b.txt\" 1600000000000 \"the b\" 1600000000000] [\"c.txt\" 1600000001000 nil 1600000001000]] [85 84 5 0 1 1 16 94 95]]" :actual "(let [f (java.io.File/createTempFile \"jolt-zo\" \".zip\")] (try (with-open [z (java.util.zip.ZipOutputStream. (java.io.FileOutputStream. f))] (.setComment z \"an archive\") (.putNextEntry z (doto (java.util.zip.ZipEntry. \"a.txt\") (.setTime 1600000000000))) (.write z (.getBytes \"a\" \"UTF-8\")) (.putNextEntry z (doto (java.util.zip.ZipEntry. \"b.txt\") (.setTime 1600000000000) (.setComment \"the b\"))) (.write z (.getBytes \"b\" \"UTF-8\")) (.putNextEntry z (doto (java.util.zip.ZipEntry. \"c.txt\") (.setLastModifiedTime (java.nio.file.attribute.FileTime/fromMillis 1600000001234)))) (.write z (.getBytes \"c\" \"UTF-8\"))) (with-open [zf (java.util.zip.ZipFile. f)] [(.getComment zf) (.size zf) (mapv (fn [e] [(.getName e) (.getTime e) (.getComment e) (.toMillis (.getLastModifiedTime e))]) (enumeration-seq (.entries zf))) (vec (.getExtra (.getEntry zf \"c.txt\")))]) (finally (.delete f))))" :portability :jvm}
   {:suite "java.util.zip / ZipOutputStream" :label "a STORED entry needs its size and CRC-32, a duplicate name and a write with no entry are refused, and a STORED entry's size and CRC-32 are checked" :expected "[[\"java.util.zip.ZipException\" \"STORED entry missing size, compressed size, or crc-32\"] [\"java.util.zip.ZipException\" \"duplicate entry: a\"] [\"java.util.zip.ZipException\" \"no current ZIP entry\"] [\"java.util.zip.ZipException\" \"attempt to write past end of STORED entry\"] [\"java.util.zip.ZipException\" \"invalid entry crc-32 (expected 0x1 but got 0x8cdc1683)\"] [\"java.util.zip.ZipException\" \"invalid entry size (expected 1 but got 3 bytes)\"] [\"java.util.zip.ZipException\" \"STORED entry where compressed != uncompressed size\"]]" :actual "(let [ex (fn [f] (try (f) nil (catch Exception e [(.getName (class e)) (.getMessage e)]))) zos (fn [] (java.util.zip.ZipOutputStream. (java.io.ByteArrayOutputStream.)))] [(ex #(.putNextEntry (zos) (doto (java.util.zip.ZipEntry. \"s\") (.setMethod 0)))) (ex #(let [z (zos)] (.putNextEntry z (java.util.zip.ZipEntry. \"a\")) (.putNextEntry z (java.util.zip.ZipEntry. \"a\")))) (ex #(.write (zos) (.getBytes \"x\" \"UTF-8\"))) (ex #(let [z (zos)] (.putNextEntry z (doto (java.util.zip.ZipEntry. \"s\") (.setMethod 0) (.setSize 1) (.setCrc 1))) (.write z (.getBytes \"xy\" \"UTF-8\")))) (ex #(let [z (zos)] (.putNextEntry z (doto (java.util.zip.ZipEntry. \"s\") (.setMethod 0) (.setSize 1) (.setCrc 1))) (.write z (.getBytes \"x\" \"UTF-8\")) (.closeEntry z))) (ex #(let [z (zos)] (.putNextEntry z (doto (java.util.zip.ZipEntry. \"d\") (.setSize 1) (.setCompressedSize 1) (.setCrc 1))) (.write z (.getBytes \"xyz\" \"UTF-8\")) (.closeEntry z))) (ex #(.putNextEntry (zos) (doto (java.util.zip.ZipEntry. \"s\") (.setMethod 0) (.setSize 1) (.setCompressedSize 2) (.setCrc 1))))])" :portability :jvm}
   {:suite "java.util.zip / ZipOutputStream" :label "setMethod, setComment, a null stream or charset, and use after close refuse as JDK 21 does; a finished stream takes no more entries" :expected "[[\"java.lang.IllegalArgumentException\" \"invalid compression method\"] [\"java.lang.IllegalArgumentException\" \"ZIP file comment too long\"] [\"java.lang.NullPointerException\" nil] [\"java.lang.NullPointerException\" \"charset is null\"] [\"java.io.IOException\" \"Stream closed\"] [\"java.util.zip.ZipException\" \"no current ZIP entry\"] true]" :actual "(let [ex (fn [f] (try (f) nil (catch Exception e [(.getName (class e)) (.getMessage e)]))) b (java.io.ByteArrayOutputStream.) zos (fn [] (java.util.zip.ZipOutputStream. b))] [(ex #(.setMethod (zos) 5)) (ex #(.setComment (zos) (apply str (repeat 65536 \"c\")))) (ex #(java.util.zip.ZipOutputStream. nil)) (ex #(java.util.zip.ZipOutputStream. b nil)) (ex #(let [z (zos)] (.close z) (.putNextEntry z (java.util.zip.ZipEntry. \"a\")))) (ex #(let [z (zos)] (.finish z) (.write z (.getBytes \"x\" \"UTF-8\")))) (let [o (java.io.ByteArrayOutputStream.)] (with-open [z (java.util.zip.ZipOutputStream. o)] (.putNextEntry z (java.util.zip.ZipEntry. \"e\"))) (let [bs (.toByteArray o) n (alength bs)] (= [80 75 5 6] (mapv #(aget bs %) (range (- n 22) (- n 18))))))])" :portability :jvm}
+  {:suite "java.util.zip / ZipOutputStream" :label "a write outside the array names the range, where DeflaterOutputStream's own check says nothing" :expected "[[\"IndexOutOfBoundsException\" \"Range [1, 1 + 5) out of bounds for length 2\"] [\"IndexOutOfBoundsException\" \"Range [-1, -1 + 1) out of bounds for length 2\"] [\"IndexOutOfBoundsException\" \"Range [0, 0 + -1) out of bounds for length 2\"] [\"IndexOutOfBoundsException\" \"Range [1, 1 + 5) out of bounds for length 2\"] [\"IndexOutOfBoundsException\" nil] [\"IndexOutOfBoundsException\" nil]]" :actual "(let [b (byte-array 2)
+      f (fn [^java.io.OutputStream s off len] (try (.write s b (int off) (int len)) :wrote (catch Exception e [(.getSimpleName (class e)) (.getMessage e)])))
+      o #(java.io.ByteArrayOutputStream.)]
+  [(f (java.util.zip.ZipOutputStream. (o)) 1 5) (f (java.util.zip.ZipOutputStream. (o)) -1 1) (f (java.util.zip.ZipOutputStream. (o)) 0 -1)
+   (f (java.util.jar.JarOutputStream. (o)) 1 5) (f (java.util.zip.GZIPOutputStream. (o)) 1 5) (f (java.util.zip.DeflaterOutputStream. (o)) 1 5)])"}
   {:suite "java.util.zip / ZipEntry" :label "setTime keeps the milliseconds, setLastModifiedTime answers the FileTime, an unset time is -1 and null, and the size, CRC-32 and method setters check their arguments" :expected "[1600000000123 1600000000123 [-1 nil] 1600000001234 1600000001234 [\"java.lang.IllegalArgumentException\" \"invalid entry size\"] [\"java.lang.IllegalArgumentException\" \"invalid entry crc-32\"] [\"java.lang.IllegalArgumentException\" \"invalid compression method\"] 1600000001000 0 8]" :actual "(let [ex (fn [f] (try (f) nil (catch Exception e [(.getName (class e)) (.getMessage e)]))) e (doto (java.util.zip.ZipEntry. \"t\") (.setTime 1600000000123)) u (java.util.zip.ZipEntry. \"u\") f (doto (java.util.zip.ZipEntry. \"f\") (.setLastModifiedTime (java.nio.file.attribute.FileTime/fromMillis 1600000001234))) x (doto (java.util.zip.ZipEntry. \"x\") (.setExtra (byte-array [85 84 5 0 1 1 16 94 95])))] [(.getTime e) (.toMillis (.getLastModifiedTime e)) [(.getTime u) (.getLastModifiedTime u)] (.getTime f) (.toMillis (.getLastModifiedTime f)) (ex #(.setSize u -1)) (ex #(.setCrc u -1)) (ex #(.setMethod u 3)) (.getTime x) java.util.zip.ZipEntry/STORED java.util.zip.ZipEntry/DEFLATED])" :portability :jvm}
   {:suite "java.util.zip / ZipEntry" :label "setLastModifiedTime answers the entry, so a call chains; setTime, setSize, setCrc, setMethod, setExtra and setComment answer nothing" :expected "[\"x\" 1600000001234 [nil nil nil nil nil nil]]" :actual "(let [e (java.util.zip.ZipEntry. \"x\") r (.setLastModifiedTime e (java.nio.file.attribute.FileTime/fromMillis 1600000001234))] [(.getName r) (.getTime r) [(.setTime e 1600000000000) (.setSize e 1) (.setCrc e 1) (.setMethod e 8) (.setExtra e (byte-array 0)) (.setComment e \"c\")]])" :portability :jvm}
   {:suite "java.util.zip / Deflater" :label "the ByteBuffer overloads: setInput takes the buffer's remaining bytes and advances its position as they are consumed, deflate and inflate fill the buffer's remaining room and advance its position by what came out" :expected "[true true 0 true 480 25 true true 8]" :actual "(let [data (.getBytes (apply str (repeat 40 \"byte buffer \")) \"UTF-8\") d (java.util.zip.Deflater.) in (java.nio.ByteBuffer/wrap data) out (java.nio.ByteBuffer/allocate 1024)] (.setInput d in) (.finish d) (let [n (.deflate d out) rem-in (.remaining in) fin (.finished d) _ (.end d) i (java.util.zip.Inflater.) back (java.nio.ByteBuffer/allocate 1024)] (.flip out) (.setInput i out) (let [m (.inflate i back) consumed (.position out) done (.finished i)] (.end i) [(pos? n) (= n (.position out)) rem-in fin m consumed done (= (seq data) (take m (seq (.array back)))) (.deflate (doto (java.util.zip.Deflater.) (.setInput (byte-array 0)) .finish) (java.nio.ByteBuffer/allocate 8) java.util.zip.Deflater/NO_FLUSH)])))" :portability :jvm}
@@ -10293,6 +10523,7 @@
   {:suite "map / conj of a bad entry", :label "a plain [k v] vector inside a seq of entries is not a map entry; real entries, maps and records still conj", :expected "[:cce :cce {1 2} {1 2} {3 4} {5 6} {:a 1, :b 2} {:a 1, :b 2} {7 8} {7 8}]", :actual "(do (defrecord ConjR [a b]) (mapv (fn [[m x]] (try (conj m x) (catch ClassCastException _ :cce))) [[{} '([1 2])] [(sorted-map) '([1 2])] [{} (list (first {1 2}))] [(sorted-map) (list (first {1 2}))] [{} (seq (sorted-map 3 4))] [(sorted-map) (seq {5 6})] [{} (->ConjR 1 2)] [(sorted-map) (->ConjR 1 2)] [{} [7 8]] [(sorted-map) [7 8]]]))", :portability :common}
   {:suite "map / conj of a bad entry", :label "into and merge take a vector element as one pair, so only a seq of pairs refuses", :expected "[{1 2, 3 4} {1 2, 3 4} {1 2} :cce :cce]", :actual "[(into {} [[1 2] [3 4]]) (into (sorted-map) [[1 2] [3 4]]) (merge {} [1 2]) (try (merge {} '([1 2])) (catch ClassCastException _ :cce)) (try (into {} ['([1 2])]) (catch ClassCastException _ :cce))]", :portability :common}
   {:suite "loop / an init sees the loop vars bound before it", :label "an earlier loop var shadows an outer local of its name, so its kind is the init's, not the outer local's", :expected "[3.0 3.5]", :actual "[(let [x 1.5] (loop [x 1 y x i 0] (if (< i 2) (recur x (+ y 1.0) (inc i)) y))) (let [x 1] (loop [x 1.5 y x i 0] (if (< i 2) (recur x (+ y 1) (inc i)) y)))]", :portability :common}
+  {:suite "loop / a string accumulator" :label "a closure that names it in code that folds away" :expected "[\"123\" \"123\" [\"123\" [1 1 1]]]" :actual "(do (def ^:const saoff false) (defn sa1 [xs] (loop [s \"\" xs xs] (if (seq xs) (recur (str s (first (mapv (fn [y] (when saoff (println s)) y) [(first xs)]))) (rest xs)) s))) (defn sa2 [xs] (loop [s \"\" xs xs] (if (seq xs) (recur (str s (first (lazy-seq (when saoff s) [(first xs)]))) (rest xs)) s))) (defn sa3 [xs] (let [fs (atom [])] (loop [s \"\" xs xs] (if (seq xs) (recur (str s (do (swap! fs conj (fn [] (when saoff s) 1)) (first xs))) (rest xs)) [s (mapv #(%) @fs)])))) [(sa1 [1 2 3]) (sa2 [1 2 3]) (sa3 [1 2 3])])" :portability :common}
   {:suite "letfn / every fn sees every sibling", :label "a sibling's name inside a fn is the sibling, not an outer local or param of that name; a letfn as a let init keeps its mutual recursion", :expected "[:other :other 42 :done]", :actual "[(let [g 1.5] (letfn [(f [] (if (number? g) :num :other)) (g [] 0)] (f))) (let [g nil] (letfn [(f [] (if (nil? g) :nil :other)) (g [] 0)] (f))) ((fn [g] (letfn [(f [] (g)) (g [] 42)] (f))) 7) (let [r (letfn [(a [k] (if (zero? k) :done (b (dec k)))) (b [k] (a k))] (a 3))] r)]", :portability :common}
   ;; Invoking nil is a NullPointerException on the JVM (the IFn the call goes
   ;; through is null), never a ClassCastException: every path that calls a fn

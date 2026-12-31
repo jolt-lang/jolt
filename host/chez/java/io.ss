@@ -545,16 +545,15 @@
   (let-values (((d ent) (jar-path-entry p)))
     (if (not ent)
         (let ((r (embedded-jar-path-res p))) (and r (embedded-res-bytes r)))
-         (guard (e ((jolt-throw-condition? e)
-                    (let ((v (jolt-throw-condition-value e)))
-                      (if (ex-info-map? v)
-                          (jolt-throw (jolt-host-throwable
-                                       (ex-info-class v)
-                                       (string-append p ": "
-                                                      (let ((m (jolt-ex-info-record-message v)))
-                                                        (if (string? m) m "unreadable entry")))))
-                          (raise e)))))
-           (zipdir-entry-bytes d ent)))))
+        (jolt-catch-when
+            (e ((and (jolt-throw-condition? e) (ex-info-map? (jolt-throw-condition-value e)))
+                (let ((v (jolt-throw-condition-value e)))
+                  (jolt-throw (jolt-host-throwable
+                               (ex-info-class v)
+                               (string-append p ": "
+                                              (let ((m (jolt-ex-info-record-message v)))
+                                                (if (string? m) m "unreadable entry"))))))))
+          (zipdir-entry-bytes d ent)))))
 ;; A java.io.FileNotFoundException for a jar path with no such entry, the class
 ;; a missing file raises.
 (define (jar-path-missing p)
@@ -1072,7 +1071,7 @@
   (if c-mkdir
       (let-values (((r err) (io-call+errno (c-mkdir p mode))))
         (if (= r 0) 0 err))
-      (guard (e ((file-exists? p) io-EEXIST))
+      (jolt-catch-when (e ((file-exists? p) io-EEXIST))
         (mkdir p mode)
         0)))
 ;; O_WRONLY|O_CREAT|O_EXCL. macOS from <sys/fcntl.h>; Linux from
@@ -1093,7 +1092,7 @@
         (if (< fd 0)
             err
             (begin (c-close-fd fd) 0)))
-      (guard (e ((i/o-file-already-exists-error? e) io-EEXIST))
+      (jolt-catch-when (e ((i/o-file-already-exists-error? e) io-EEXIST))
         (close-port (open-file-output-port p (file-options)))
         0)))
 
@@ -2018,9 +2017,9 @@
   (let loop ((delays fs-retry-delays-ms))
     (if (null? delays)
         (thunk)
-        (guard (e ((retry? e)
-                   (sleep (make-time 'time-duration (* (car delays) 1000000) 0))
-                   (loop (cdr delays))))
+        (jolt-catch-when (e ((retry? e)
+                             (sleep (make-time 'time-duration (* (car delays) 1000000) 0))
+                             (loop (cdr delays))))
           (thunk)))))
 (define (rename-replace! from to)
   (if (eq? (sa-os-family) 'windows)
@@ -2675,7 +2674,7 @@
        ;; false: any other failure (a missing parent, no permission, a parent
        ;; that is a file) is the IOException UnixFileSystem.createFileExclusively
        ;; throws, with strerror's text as its message.
-       (list (let ((err (guard (e ((i/o-error? e) e)) (io-create-exclusive fp #o666))))
+       (list (let ((err (jolt-catch-when (e ((i/o-error? e) e)) (io-create-exclusive fp #o666))))
                (cond ((eqv? err 0) #t)
                      ((eqv? err io-EEXIST) #f)
                      (else
@@ -2877,7 +2876,7 @@
   (when (jfile-nul? resolved)
     (throw-jvm (quote java.io.FileNotFoundException) "Invalid file path"))
   (when (file-directory? resolved) (file-open-error given resolved))
-  (guard (e ((i/o-error? e) (file-open-error given resolved e)))
+  (jolt-catch-when (e ((i/o-error? e) (file-open-error given resolved e)))
     (thunk resolved)))
 
 ;; The text of a file: read the bytes, then decode them with the one decoder
@@ -3296,10 +3295,13 @@
       (let* ((s (buffer-text))
              (stop (string-length s))
              (stop-peek? #f)
-             (pr (guard (e ((rdr-eof-error? e) #f)
-                           ;; no clause: any other error goes on, S put back
-                           ((begin (put-back! s stop stop-peek?) #f) #f))
-                   (read-buffer s #t (lambda (k peek?) (set! stop k) (set! stop-peek? peek?))))))
+             (pr (jolt-catch-when (e ((rdr-eof-error? e) #f))
+                   (with-exception-handler
+                     (lambda (e)
+                       (unless (rdr-eof-error? e) (put-back! s stop stop-peek?))
+                       (raise-continuable e))
+                     (lambda ()
+                       (read-buffer s #t (lambda (k peek?) (set! stop k) (set! stop-peek? peek?))))))))
         (and pr
              (begin (unread-tail! s (cdr pr))
                     (cons (car pr) (substring s 0 (cdr pr)))))))

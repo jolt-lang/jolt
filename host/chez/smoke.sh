@@ -2156,6 +2156,19 @@ else
   fails=$((fails + 1))
 fi
 
+# A TZ the JDK has no zone for is POSIX's spelling, which counts the hours behind
+# UTC, and its id is the offset it comes to; GMT+3 is an id of the JDK's own, which
+# counts them ahead.
+tzspell_expr='[(.getID (java.util.TimeZone/getDefault)) (.format (java.text.SimpleDateFormat. "HH:mm Z") (java.util.Date. 0)) (str (java.time.LocalDateTime/ofInstant (java.time.Instant/ofEpochSecond 0) (java.time.ZoneId/systemDefault)))]'
+tzposix_out="$(TZ=UTC+3 $jolt -e "$tzspell_expr" 2>&1 | tail -1)"
+tzgmt_out="$(TZ=GMT+3 $jolt -e "$tzspell_expr" 2>&1 | tail -1)"
+if [ "$tzposix_out" = '["GMT-03:00" "21:00 -0300" "1969-12-31T21:00"]' ] && [ "$tzgmt_out" = '["GMT+03:00" "03:00 +0300" "1970-01-01T03:00"]' ]; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: TZ=UTC+3 is three hours behind UTC, TZ=GMT+3 three ahead: $tzposix_out / $tzgmt_out"
+  fails=$((fails + 1))
+fi
+
 # The same file's OTHER libc probe: LC_TIME is process global just like TZ, and
 # both the boot capability check and locale-name itself write it. An unrestored
 # write left every jolt process in en_US.UTF-8 and moved to "C" on the first

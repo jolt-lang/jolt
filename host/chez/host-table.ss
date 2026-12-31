@@ -1281,12 +1281,12 @@
   (syntax-rules () ((_ n m body) (if (eqv? n m) (if body 'eq 'ne) 'ne))))
 ;; the receiver's catch: a ClassCastException thrown by THUNK answers false
 (define (sc-cce-false thunk)
-  (guard (c ((and (jolt-throw-condition? c)
-                  (let ((v (jolt-throw-condition-value c)))
-                    (and (jolt-ex-info-record? v)
-                         (equal? (jolt-ex-info-record-class-name v) "java.lang.ClassCastException"))))
-             (jolt-catch-complete!)
-             #f))
+  (jolt-catch-when (c ((and (jolt-throw-condition? c)
+                            (let ((v (jolt-throw-condition-value c)))
+                              (and (jolt-ex-info-record? v)
+                                   (equal? (jolt-ex-info-record-class-name v) "java.lang.ClassCastException"))))
+                       (jolt-catch-complete!)
+                       #f))
     (thunk)))
 ;; The equal answer comes first and builds nothing: counts, then one walk that
 ;; matches entries by jolt= -- a probe of the hash side, or the two trees in
