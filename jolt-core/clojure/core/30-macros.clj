@@ -54,9 +54,9 @@
     ;; (def ~name) declares at ANALYSIS time (analyze-def interns the cell), so
     ;; a reference later in the same top-level form resolves under strict
     ;; analysis — the JVM's defmulti interns the same way by expanding through
-    ;; def. defmulti-setup then fills the root; declare never resets one.
-    ;; defmulti returns the var (JVM), not the multifn value defmulti-setup returns.
-    `(do (def ~name) (defmulti-setup (quote ~qname) ~dispatch ~@opts) (var ~name))))
+    ;; def. defmulti-setup then fills the root; declare never resets one. It answers
+    ;; nil for a multimethod that is there already, and so does the form, as on the JVM.
+    `(do (def ~name) (when (defmulti-setup (quote ~qname) ~dispatch ~@opts) (var ~name)))))
 
 ;; The multimethod is an expression, as in the reference's (. mm addMethod …): a name
 ;; that resolves to nothing does not compile, and a value that is no multimethod is

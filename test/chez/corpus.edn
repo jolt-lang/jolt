@@ -6537,6 +6537,7 @@
   {:suite "vars / value position is the root" :label "max in value position is identical to its var root" :expected "true" :actual "(identical? max (var-get (var clojure.core/max)))" :portability :common}
   ;; defmulti has defonce semantics: a reload keeps the registered methods.
   {:suite "multimethods / defmulti is defonce" :label "re-evaluating a defmulti keeps its methods" :expected ":hit" :actual "(do (defmulti dmx2 identity) (defmethod dmx2 :a [_] :hit) (defmulti dmx2 identity) (dmx2 :a))" :portability :common}
+  {:suite "multimethods / defmulti is defonce" :label "the first answers the var, and one that finds the multimethod there nil" :expected "[true nil nil :hit]" :actual "(do (def dmx3-first (defmulti dmx3 identity)) (defmethod dmx3 :a [_] :hit) [(= (var dmx3) dmx3-first) (defmulti dmx3 identity) (load-string \"(defmulti dmx3 (constantly :b))\") (dmx3 :a)])" :portability :jvm}
   ;; %e and %g, java.util.Formatter's rules: %e is d.dddddde+xx with the
   ;; precision as fraction digits (6 by default); %g is precision significant
   ;; digits, fixed when the rounded value is in [10^-4, 10^precision), else %e
