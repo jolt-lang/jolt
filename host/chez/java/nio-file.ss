@@ -5611,7 +5611,7 @@
     (cons "newFileChannel" (lambda (self path . opts) (apply nio-host-file-channel path opts)))
     (cons "readAttributesIfExists"
           (lambda (self path what . opts)
-            (guard (e ((rd-instance-of? "java.nio.file.NoSuchFileException" (jolt-unwrap-throw e)) jolt-nil))
+            (jolt-catch-when (e ((rd-instance-of? "java.nio.file.NoSuchFileException" (jolt-unwrap-throw e)) jolt-nil))
               (apply nio-files-call "readAttributes" path what opts))))
     (cons "checkAccess" nio-host-check-access))
    (map (lambda (op) (cons op (nio-host-provider-files op)))

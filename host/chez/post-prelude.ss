@@ -222,14 +222,15 @@
 ;; class name, which leaves the expander in its var. Called through the var --
 ;; (resolve 'instance?), #'instance? -- it takes a class and a value, as the
 ;; function does. The expander takes &form and &env before those two, so a macro
-;; call with no arguments passes two as well: the first is then the form.
-(let ((expand (var-cell-root (jolt-var "clojure.core" "instance?"))))
+;; call with no arguments passes two as well: the first is then the form. A shaken
+;; build drops the expander, and has nothing that expands.
+(let ((expander (capture-optional-guard-procedure "clojure.core" "instance?")))
   (define instance-fn
     (case-lambda
       ((t x) (if (cseq? t)
                  (jolt-arity-error-name (jolt-proc-arity-name instance-fn) 0)
                  (jolt-instance-of t x)))
-      ((form env t x) (expand form env t x))))
+      ((form env t x) (expander form env t x))))
   (def-var! "clojure.core" "instance?" instance-fn))
 ;; compare orders refs by creation, and a ref is called as the fn it holds, read
 ;; as deref reads it (Ref.fn)
