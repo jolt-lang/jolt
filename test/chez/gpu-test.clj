@@ -481,6 +481,17 @@
     (check= (str "pieces of " grid) [true (set (for [i (range (whole 0)) j (range (whole 1)) k (range (whole 2))] [i j k])) (apply * whole)]
             [(every? (fn [[_ gs]] (every? true? (map <= gs limits))) pieces) (set cells) (count cells)])))
 
+;; a device with no room now for the copy that slow memory is read through may have
+;; it at the next read; one with no cached memory is not asked
+(let [left (atom [nil {:ptr 64 :handle 2}]) asked (atom 0) got (atom [])]
+  (with-redefs [vulkan/alloc (fn [_ types _] (when (seq types) (swap! asked inc) (ffirst (swap-vals! left rest))))
+                vulkan/run-commands (fn [_ _])]
+    (let [reads (fn [cached] (let [state {:staging (atom nil) :cached cached}]
+                               (mapv (fn [_] (#'vulkan/fetch state {:handle 1} 0 10 (fn [p at n] (swap! got conj [p at n])))) (range 3))))]
+      (check= "slow memory is read through a copy as soon as there is one" [[false true true] [[64 0 10] [64 0 10]] 2]
+              [(reads [{:index 0 :cached? true}]) @got @asked])
+      (check= "without cached memory it never is" [[false false false] 2] [(reads nil) @asked]))))
+
 ;; --- the macros, batches and lifetimes ------------------------------------------------------
 
 (defn add-one! [^long unused xs] (gpu/kernel [^longs xs] [i (alength xs)] (aset xs i (inc (aget xs i)))))

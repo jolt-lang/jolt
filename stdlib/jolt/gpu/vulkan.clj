@@ -378,18 +378,13 @@
 (defn- fetch
   "Call (f address offset n) with the address of a cached copy of each piece in turn
   of m's size bytes starting from byte from: n bytes, offset after the first.
-  Answers false, having called nothing, where there is no cached memory to be had.
-  staging: an atom, nil until the first call, then the buffer or :none once it
-  is known the device has no cached memory type (no retry every read)."
-  [{:keys [dev types staging] :as state} m from size f]
+  Answers false, having called nothing, when there is no cached memory to be had.
+  cached: the memory types the CPU caches. staging: an atom with the buffer copied
+  to, nil until there was memory for one."
+  [{:keys [dev cached staging] :as state} m from size f]
   ;; one staging buffer, so one read at a time
   (locking staging
-    (if-let [s (let [v @staging]
-                 (if (nil? v)
-                   (let [a (alloc dev (filter :cached? types) staging-size)]
-                     (reset! staging (or a :none))
-                     a)
-                   (when-not (= :none v) v)))]
+    (if-let [s (or @staging (when cached (reset! staging (alloc dev cached staging-size))))]
       (loop [offset 0]
         (if (< offset size)
           (let [n (min staging-size (- size offset))]
@@ -420,7 +415,7 @@
                                                          :ptr (struct! a :u32 0x20 :u32 0 :u32 spirv/push-size))
                                             0 %)))
           types (memory-types pd)
-          state {:dev dev :types types :staging (atom nil) :family family :layout layout :max-groups (:max-groups chosen)
+          state {:dev dev :cached (seq (filter :cached? types)) :staging (atom nil) :family family :layout layout :max-groups (:max-groups chosen)
                  :lock (Object.) :idle (atom []) :running (atom 0) :waiting (atom [])
                  :portability? (extension? pd portability)
                  :queue (ffi/with-out [q :pointer] (vk-get-queue dev family 0 q) (ffi/read q :pointer))}]
