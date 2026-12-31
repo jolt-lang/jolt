@@ -144,8 +144,8 @@
 ;; Canonical Clojure fnil with fixed arities matching JVM clojure.core/fnil:
 ;; avoids rest-list / jolt-apply on 1..3 args and checks (procedure? f) once at
 ;; creation. Its variadic arity is registered for jolt-apply (seq.ss
-;; jolt-register-variadic-code!) once per lambda, below, so making an fnil
-;; inside a loop takes no mutex.
+;; jolt-register-variadic-literal!) once per lambda, below, so making an fnil
+;; inside a loop takes no lock.
 (define fnil-closure
   (case-lambda
     ((f x)
@@ -188,14 +188,13 @@
              ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c) (jolt-rest-seq ds)))))))))
 
 ;; One sample closure of each of fnil-closure's six lambdas registers that
-;; lambda. Where a fresh closure is not then found (Gambit names no inner
-;; lambda), every closure is registered as it is made, as an emitted variadic
-;; fn is.
+;; lambda. Where a fresh closure is not then found (Gambit answers no code), every
+;; closure is registered as it is made, as an emitted variadic fn is.
 (define fnil-samples
   (lambda () (list (fnil-closure values 0) (fnil-closure jolt-nil 0)
                    (fnil-closure values 0 0) (fnil-closure jolt-nil 0 0)
                    (fnil-closure values 0 0 0) (fnil-closure jolt-nil 0 0 0))))
-(for-each (lambda (p) (jolt-register-variadic-code! 3 p)) (fnil-samples))
+(for-each (lambda (p) (jolt-register-variadic-literal! 3 p)) (fnil-samples))
 (define jolt-fnil
   (let loop ((ps (fnil-samples)))
     (cond ((null? ps) fnil-closure)
