@@ -250,7 +250,7 @@
    "java.io.StringReader"
    [["markSupported" 0]]
    "java.lang.Boolean"
-   [["booleanValue" 0] ["compareTo" 1] ["describeConstable" 0]]
+   [["describeConstable" 0]]
    "java.lang.Byte"
    [["describeConstable" 0]]
    "java.lang.Character"

@@ -119,6 +119,8 @@
    :why "fixture: a loop binding that shadows a record local; a recur would feed the loop var's inferred type, which is what the test pins"}
   {:path "test/chez/scalar-capture-app/src/app/core.clj" :rule :redundant-let :count 1
    :why "fixture: a let that rebinds a local the scalar-replaced ctor args read"}
+  {:path "test/chez/ondemand/mutable-fields.clj" :rule :redundant-let :count 2
+   :why "the evaluator runs the outer let and hands the inner one, with its hint, to the compiler"}
   {:path "test/errors/macro/synthetic-expansion/input.clj" :rule :redundant-let :count 2
    :why "error-report fixture; its golden output pins these lines"}
   {:path "test/print_method_overhead_test.clj" :rule :inline-def :count 2

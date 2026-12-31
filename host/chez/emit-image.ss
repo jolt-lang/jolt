@@ -741,6 +741,7 @@
         (cons "jolt.analyzer.interop" "jolt-core/jolt/analyzer/interop.clj")
         (cons "jolt.analyzer.hints" "jolt-core/jolt/analyzer/hints.clj")
         (cons "jolt.analyzer.tree" "jolt-core/jolt/analyzer/tree.clj")
+        (cons "jolt.analyzer.locals" "jolt-core/jolt/analyzer/locals.clj")
         (cons "jolt.analyzer.ffi" "jolt-core/jolt/analyzer/ffi.clj")
         (cons "jolt.analyzer.native" "jolt-core/jolt/analyzer/native.clj")
         (cons "jolt.analyzer.load-eval" "jolt-core/jolt/analyzer/load_eval.clj")

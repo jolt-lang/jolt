@@ -54,23 +54,22 @@
   (let [vs (map (fn [m] (pred-on pname m defrec?)) (umembers t))]
     (if (and (seq vs) (not (nil? (first vs))) (apply = vs)) (first vs) nil)))
 (defn- defrec-t? [t defrec?] (and (record-t? t) (defrec? (get t :type))))
+(defn- num-t? [t] (or (= t :num) (= t :double)))
+(defn- scalar-t? [t] (or (num-t? t) (= t :str) (= t :kw)))
 ;; the case table for a concrete, provably non-nil type
 (defn- pred-on-concrete [pname t defrec?]
   (case pname
-    "number?"  (or (= t :num) (= t :double))
+    "number?"  (num-t? t)
     "string?"  (= t :str)
     "keyword?" (= t :kw)
     "record?"  (defrec-t? t defrec?)
     ;; a defrecord or a scalar is never a seq; anything else may be one
-    "seq?"     (when (or (= t :num) (= t :double) (= t :str) (= t :kw)
-                         (defrec-t? t defrec?))
-                 false)
+    "seq?"     (when (or (scalar-t? t) (defrec-t? t defrec?)) false)
     "nil?"     false
     "some?"    true
     (cond
       (contains? number-kind-preds pname) (when (not-number? t) false)
-      (or (= t :num) (= t :double) (= t :str) (= t :kw))
-      (when-let [true-of (get scalar-preds pname)] (contains? true-of t))
+      (scalar-t? t) (when-let [true-of (get scalar-preds pname)] (contains? true-of t))
       :else nil)))
 (defn pred-on [pname t defrec?]
   (cond

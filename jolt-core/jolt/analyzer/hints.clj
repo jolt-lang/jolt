@@ -256,7 +256,7 @@
                     :else (or (resolve-class-hint nm) nil))))))))
 (defn sym-tag-class [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
-(declare node-jclass reflect-arg-classes var-ref-jtype hint-jtype)
+(declare node-jclass reflect-arg-classes var-ref-jtype tag-jtype)
 ;; A call's types, memoized by the node's identity for one top-level analysis
 ;; (analyzer.clj binds it): a call is typed from its arguments' types, asked
 ;; once per enclosing call each way (node-jclass, jvm-type, the reflect check),
@@ -376,7 +376,7 @@
       :else
       ;; the arglist's tag at this arity, else the var's
       (if-let [t (arglist-tag f (count (:args node)))]
-        (let [j (hint-jtype ctx t)] (when (and (string? j) (not (jvm-prims j))) j))
+        (let [j (tag-jtype ctx t)] (when (and (string? j) (not (jvm-prims j))) j))
         (let [c (invoke-jvm-class f)]
           (when (and (string? c) (not= c "Object")) (tag-class ctx c)))))))
 ;; IfExpr: both branches typed, and the same class, or one null and the other
@@ -449,19 +449,28 @@
     (vec (map-indexed (fn [i a]
                         (let [t (get ptags i)]
                           (if (and t (not= "_" (str t)))
-                            (hint-jtype ctx t)
+                            (tag-jtype ctx t)
                             (arg-jtype ctx a env))))
                       args))))
+;; A resolution goes to ENTRY, an overload that is not the method by name
+;; (records-interop.ss method-instance-overload-entry): the receiver's own row for it,
+;; "remove(int)", or the jolt.host procedure the call goes through.
+(defn- with-overload [resolution method entry]
+  (if (string? entry)
+    (let [row (str method "(") n (count row)
+          own? (and (> (count entry) n) (= row (subs entry 0 n)))]
+      (assoc resolution (if own? :entry :host-fn) entry))
+    resolution))
 ;; How a (.method target args*) call resolves, as the JVM compiler resolves it from
 ;; the classes it knows. :cls is the target's class; :casts the parameter classes
-;; the arguments are cast to. When the overload it resolves to is not the method by
-;; name (records-interop.ss method-instance-overload-entry), :entry is the
-;; receiver's own row for it, "remove(int)", or :host-fn the jolt.host procedure the
-;; call goes through; :int-entry is the row an integer takes when jolt cannot say
-;; which overload that is (method-undecided-entry). QCLS and PTAGS are the class and
-;; the parameter tags of the qualified form, (^[ptags] QCLS/.method target args*).
-(defn host-call-resolution [ctx raw target method args env qcls ptags]
-  (let [cls (or (when qcls (tag-class ctx (symbol qcls)))
+;; the arguments are cast to; :entry or :host-fn the overload, when the call has one to
+;; go to (with-overload). :int-entry is the row an integer takes when jolt cannot say
+;; which overload that is (method-undecided-entry). HEAD is the symbol of the qualified
+;; form, (^[param-tags] Class/.method target args*), else nil.
+(defn host-call-resolution [ctx raw target method args env head]
+  (let [qcls (when head (form-sym-ns head))
+        ptags (when head (get (form-sym-meta head) :param-tags))
+        cls (or (when qcls (tag-class ctx (symbol qcls)))
                 (host-call-target-class ctx raw target env))
         undecided? (method-undecided? method (count args))
         types (when (or cls undecided?) (host-call-arg-types ctx args ptags env))
@@ -474,15 +483,11 @@
     (let [t (cond cls cls
                   (or qcls (target-tag raw)) :unknown
                   undecided? (jvm-type ctx target env))
-          maybe (when undecided? (method-undecided-entry t method types))
-          entry (when casts (method-instance-overload-entry cls method types))
-          row (str method "(")
-          n (count row)]
+          maybe (when undecided? (method-undecided-entry t method types))]
       (if (string? maybe)
         {:cls cls :int-entry maybe}
-        (cond-> {:cls cls :casts (when casts (vec casts))}
-          (string? entry)
-          (assoc (if (and (> (count entry) n) (= row (subs entry 0 n))) :entry :host-fn) entry))))))
+        (with-overload {:cls cls :casts (when casts (vec casts))} method
+          (when casts (method-instance-overload-entry cls method types)))))))
 ;; (set! (.f obj) v), RAW the target's form and OBJ its node, MEMBER "f" or "-f". A
 ;; field the target's class declares without a mutability hint is final, and
 ;; assigning it fails whenever it runs, so it is refused here.
@@ -564,11 +569,15 @@
 ;; A ^tag: a primitive's name, a class jolt resolves, or :unknown. A list is no tag,
 ;; nil: the compiler evaluates no metadata but a def's, so ^{:tag 'String} x is (quote
 ;; String).
-(defn hint-jtype [ctx tag]
+(defn- tag-jtype [ctx tag]
   (let [s (cond (form-sym? tag) (form-sym-name tag) (symbol? tag) (name tag) (string? tag) tag)]
     (cond (jvm-prims s) s
           (form-list? tag) nil
           :else (or (tag-class ctx tag) :unknown))))
+;; The node of a form, or of a local's init, written with the metadata M: a ^tag in it
+;; is what the JVM compiler types that as.
+(defn jtag-node [ctx node m]
+  (let [t (when (map? m) (get m :tag))] (if t (assoc node :jtag (tag-jtype ctx t)) node)))
 ;; Numbers.<m> at these argument types, as getMatchingParams picks it; no
 ;; overload fitting is a reflective call, an Object.
 (defn- numbers-jtype [m ts]
@@ -591,6 +600,19 @@
                         (method-sig-registered? cls method static? (count ts)) nil
                         :else :unknown)))))
 (defn- args-jtypes [ctx args env] (mapv #(jvm-type ctx % env) args))
+;; A helper jolt's own macros expand to has no JVM expansion to compare, but for two: a
+;; field read in its type's own method body is its primitive, or an Object, and doseq's
+;; element is IChunk.nth's result in the reference's expansion.
+(defn- core-helper-jtype [ctx nm args env]
+  (cond
+    (or (= nm "__deftype-slot") (= nm "__deftype-mutable-slot"))
+    (let [cls (node-jclass ctx (first args) env) k (:val (second args))]
+      (if (and cls (keyword? k)) (field-read-prim cls (str "-" (name k))) :unknown))
+    (= nm "__chunk-nth") nil
+    (or (= "__" (subs nm 0 (min 2 (count nm))))
+        (:private (meta (find-var (symbol "clojure.core" nm)))))
+    :unknown
+    :else nil))
 (defn- core-invoke-jtype [ctx node nm args env]
   (let [n (count args)
         ts #(args-jtypes ctx args env)]
@@ -613,17 +635,7 @@
         (cond (keyword? a) :unknown
               (get array-components a) a
               (and a (= "[" (subs a 0 1))) "[Ljava.lang.Object;"))
-      ;; a field in its type's own method body: its primitive, or an Object
-      (or (= nm "__deftype-slot") (= nm "__deftype-mutable-slot"))
-      (let [cls (node-jclass ctx (first args) env) k (:val (second args))]
-        (if (and cls (keyword? k)) (field-read-prim cls (str "-" (name k))) :unknown))
-      ;; doseq's element, IChunk.nth's result in the reference's expansion
-      (= nm "__chunk-nth") nil
-      ;; another helper jolt's own macros expand to has no JVM expansion to compare
-      (or (= "__" (subs nm 0 (min 2 (count nm))))
-          (:private (meta (find-var (symbol "clojure.core" nm)))))
-      :unknown
-      :else nil)))
+      :else (core-helper-jtype ctx nm args env))))
 ;; InvokeExpr of a var: the arglist's :tag at this arity (a ^double arglist is
 ;; a primitive invoke), else the var's :tag (node-jclass has the class ones).
 (defn- var-invoke-jtype [ctx f n]
@@ -631,7 +643,7 @@
     (if (= "jolt." (subs ns 0 (min 5 (count ns))))
       :unknown
       (let [st (arglist-tag f n)
-            t (when st (hint-jtype ctx st))
+            t (when st (tag-jtype ctx st))
             vt (invoke-jvm-class f)]
         (cond t t
               (or (nil? vt) (= vt "Object")) nil
@@ -676,7 +688,7 @@
 ;; tag's type, or its init to type when asked, memoized.
 (defn binding-jlocal [ctx bsym init env]
   (let [m (form-sym-meta bsym) tag (when m (get m :tag))]
-    (or (when tag (hint-jtype ctx tag)) {:init init :env env :memo (volatile! nil)})))
+    (or (when tag (tag-jtype ctx tag)) {:init init :env env :memo (volatile! nil)})))
 (defn add-jlocal [env nm j] (assoc env :jlocals (assoc (:jlocals env) nm j)))
 (defn- local-jtype [ctx nm env]
   (let [j (get (:jlocals env) nm)
@@ -692,7 +704,7 @@
         tag (:tag (meta v))]
     (cond (nil? v) :unknown
           (nil? tag) nil
-          :else (let [t (hint-jtype ctx tag)] (when-not (jvm-prims t) t)))))
+          :else (let [t (tag-jtype ctx tag)] (when-not (jvm-prims t) t)))))
 (defn- const-jtype [v]
   (let [c (const-jvm-class v)]
     (cond (= :null c) "null" (string? c) c :else (const-jclass v))))
@@ -876,7 +888,11 @@
           jt (when (and (some? t) (not (boxed-hinted-local? init env))) (jvm-type ctx init env))]
       (when (contains? jvm-prims jt)
         (let [k (get prim-tag-kinds (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil))]
-          (if (and k (= k (get prim-tag-kinds jt))) k :refuse))))))
+          (cond (and k (= k (get prim-tag-kinds jt))) k
+                ;; a ^boolean or ^char field of the type whose method this is, bound
+                ;; by the type macro: the class file reads it with no local between
+                (true? (get (form-sym-meta bsym) :jolt/prim-field)) nil
+                :else :refuse))))))
 
 ;; (long v) / (double v) of a primitive init: the cast's own value when the init
 ;; is a literal it accepts, else the cast, to run (and raise) as (long v) does.
@@ -1086,7 +1102,7 @@
         (conj-hint :dhints nm dh)
         (conj-hint :jclasses nm (or (:jolt/this-type (form-sym-meta p)) (sym-tag-class ctx p)))
         (conj-hint :jlocals nm (let [m (form-sym-meta p) t (when m (get m :tag))]
-                                 (when t (hint-jtype ctx t)))))))
+                                 (when t (tag-jtype ctx t)))))))
 
 (defn- rest-param-name [r]
   (when-not (form-sym? r)

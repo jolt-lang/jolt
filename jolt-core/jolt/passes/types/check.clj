@@ -111,6 +111,21 @@
 (defn- read-keys [acc node]
   (reduce-ir-children read-keys (if-let [k (arg-key node)] (conj acc k) acc) node))
 
+;; ASKED and what TEST reads, for an arm of it around a call whose argument NODE, known as
+;; ARG, had the type T before the test, under the types TENV.
+(defn- asked-by-test [asked [test tenv] node t arg]
+  (if (and (or (= :const (get node :op)) (some (fn [k] (= t (get tenv k))) arg))
+           (not (contains? arg (arg-key test))))
+    (read-keys asked test)
+    asked))
+;; ARG and ASKED as the code around the let N knows them: a binding that only renames the
+;; argument adds its other name, and one a test reads is asked about with its init.
+(defn- outside-let [n arg asked]
+  (reduce (fn [[arg asked] [nm init]]
+            [(if (and (contains? arg nm) (arg-key init)) (conj arg (arg-key init)) arg)
+             (if (contains? asked nm) (read-keys asked init) asked)])
+          [arg asked] (rseq (get n :bindings))))
+
 (defn- asked-about?
   "Does a test around the call ask about NODE, its argument, whose type T was known
   before the test? (if (instance? C x) (count x) 0) is no mistake for an x known to be a
@@ -125,19 +140,10 @@
       (cond
         (some asked arg) true
         (empty? around) false
-        :else
-        (let [n (first around)]
-          (if (vector? n)
-            (let [[test tenv] n
-                  known? (or (= :const (get node :op)) (some (fn [k] (= t (get tenv k))) arg))]
-              (recur (rest around) arg
-                     (if (and known? (not (contains? arg (arg-key test)))) (read-keys asked test) asked)))
-            (let [[arg asked]
-                  (reduce (fn [[arg asked] [nm init]]
-                            [(if (and (contains? arg nm) (arg-key init)) (conj arg (arg-key init)) arg)
-                             (if (contains? asked nm) (read-keys asked init) asked)])
-                          [arg asked] (rseq (get n :bindings)))]
-              (recur (rest around) arg asked))))))))
+        (vector? (first around))
+        (recur (rest around) arg (asked-by-test asked (first around) node t arg))
+        :else (let [[arg asked] (outside-let (first around) arg asked)]
+                (recur (rest around) arg asked))))))
 
 (defn proven-level
   "The level of a proven violation by argument NODE of type T: an error, unless a catching

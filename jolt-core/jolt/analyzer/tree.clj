@@ -4,7 +4,8 @@
   defmacro's arity lowering (its clauses with &form/&env in front)."
   (:require [jolt.ir :refer [map-ir-children reduce-ir-children site-names]]
             [jolt.host :refer [form-position form-list? form-map? form-elements
-                               form-coll-meta form-vec-items]]
+                               form-coll-meta form-vec-items form-sym? form-sym-name
+                               form-sym-meta]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data current-form-position]]))
 
 ;; `recur` rebinds and jumps, so it may only appear where its value IS the value
@@ -233,6 +234,23 @@
                            :else (recur (inc j))))]
           (recur (inc i) (conj out (if dup? (gen-name (str nm "_")) nm))))
         out))))
+
+;; (loop* [a 1 a (inc a)] ..): the body sees the last a, and recur feeds both. A Scheme
+;; loop has no two variables of one name, so each earlier one is carried under a name
+;; from GEN-NAME, and the inits are bound first, in order, where a later one can read an
+;; earlier one. The form to analyze in its place, or nil when no name repeats: BVEC is
+;; its binding vector and ITEMS the whole form's.
+(defn loop-with-distinct-names [items bvec gen-name]
+  (let [binders (mapv first (partition 2 bvec))]
+    (when (and (every? form-sym? binders)
+               (not= (count binders) (count (distinct (map form-sym-name binders)))))
+      (let [names (uniquify-params (mapv form-sym-name binders) gen-name)
+            vars (mapv (fn [b nm] (if (= nm (form-sym-name b)) b (with-meta (symbol nm) (form-sym-meta b))))
+                       binders names)]
+        (list 'let*
+              (vec (mapcat (fn [b v [_ init]] (if (identical? b v) [b init] [v init b v]))
+                           binders vars (partition 2 bvec)))
+              (list* (first items) (vec (mapcat (fn [v] [v v]) vars)) (drop 2 items)))))))
 
 ;; ---- defmacro arities (analyzer analyze-defmacro, defmacro-expansion) -------
 ;; The JVM's macro calling convention: an expander fn's parameters are
