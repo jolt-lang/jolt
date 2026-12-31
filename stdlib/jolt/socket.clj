@@ -243,6 +243,12 @@
 
 (defn- inet-by-name [host] (first (all-inets host)))
 
+(defn- inet-address-of
+  "The InetAddress host names, or nil when it does not resolve."
+  [host]
+  (try (inet-by-name host)
+       (catch java.io.IOException _ nil)))
+
 (defn- host-arg->inet
   "An InetAddress argument as it is, anything else resolved as a host name."
   [h]
@@ -487,13 +493,24 @@
                put-fd!
                #(throw (java.net.SocketException. "Socket is closed")))))
 
+(defn- check-port!
+  ([p] (check-port! p "port out of range:"))
+  ([p message]
+   (when-not (<= 0 p 65535)
+     (throw (IllegalArgumentException. (str message p))))
+   p))
+
 (defn- socket-ctor [& args]
   (let [inst (tt :socket "java.net.Socket")]
     (jolt.host/ref-put! inst :closed? false)
     (jolt.host/ref-put! inst :connected? false)
     (if (= 2 (count args))
-      (let [inet (host-arg->inet (first args))
-            p    (int (second args))
+      (let [host (first args)
+            ;; the JDK looks the name up, then checks the port, and connecting to a host
+            ;; it does not know fails with the name alone
+            inet (if (inet? host) host (inet-address-of host))
+            p    (check-port! (int (second args)))
+            _    (when-not inet (throw (java.net.UnknownHostException. (str host))))
             fam  (inet-family inet)]
         (scope/keeping
          (fn [hold]
@@ -1205,7 +1222,7 @@
       (put-fd! (new-fd! native/af-inet) native/af-inet)
       (jolt.host/ref-put! :closed? false)
       (jolt.host/ref-put! :bound? false))
-    (let [port    (int (first args))
+    (let [port    (check-port! (int (first args)) "Port value out of range: ")
           backlog (if (>= (count args) 2) (int (second args)) 50)
           inet    (if (and (>= (count args) 3) (some? (nth args 2)))
                     (host-arg->inet (nth args 2))
@@ -1486,17 +1503,6 @@
     (jolt.host/ref-put! :host host)
     (jolt.host/ref-put! :addr addr)
     (jolt.host/ref-put! :port (int port))))
-
-(defn- check-port! [p]
-  (when-not (<= 0 p 65535)
-    (throw (IllegalArgumentException. (str "port out of range:" p))))
-  p)
-
-(defn- inet-address-of
-  "The InetAddress host names, or nil when it does not resolve."
-  [host]
-  (try (inet-by-name host)
-       (catch java.io.IOException _ nil)))
 
 (defn- isa-ctor [& args]
   (case (count args)
