@@ -1029,6 +1029,35 @@
         (doseq [file (reverse (file-seq directory))]
           (.delete file))))))
 
+(deftest a-var-clojure-documents-has-its-docs
+  (let [namespaces (fn [join]
+                     [{:name "clojure.string"
+                       :vars [join {:name "own-helper"} {:name "split" :doc "D" :arglists '([s re])}]}
+                      ;; not one of Clojure's, so it has nothing to be compared with
+                      {:name "example.core" :vars [{:name "join"}]}])
+        gaps #(api/reference-gaps {:namespaces (namespaces %)})]
+    (is (= ["clojure.string/join has no :doc" "clojure.string/join has no :arglists"]
+           (gaps {:name "join"})))
+    (is (= ["clojure.string/join has no :arglists"] (gaps {:name "join" :doc "D"})))
+    (is (= [] (gaps {:name "join" :doc "D" :arglists '([coll])})))
+    (testing "the command refuses a manifest without them"
+      (let [parent (doto (io/file "target" "api-manifest-tests") .mkdirs)
+            directory (.toFile (java.nio.file.Files/createTempDirectory
+                                 (.toPath parent) "undocumented-core-"
+                                 (make-array java.nio.file.attribute.FileAttribute 0)))
+            fragment-file (io/file directory "runtime.edn")
+            output (io/file directory "jolt-api.edn")]
+        (try
+          (spit fragment-file
+                (pr-str (target-fragment "test" [(runtime-class "java.lang.String" [])]
+                                         (namespaces {:name "join" :doc "D"}))))
+          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"clojure.string/join has no :arglists"
+                                (enrich/-main (.getPath output) (.getPath fragment-file))))
+          (is (not (.exists output)))
+          (finally
+            (doseq [file (reverse (file-seq directory))]
+              (.delete file))))))))
+
 (let [{:keys [fail error]} (run-tests 'api-manifest-test)]
   (when (pos? (+ fail error))
     (System/exit 1)))

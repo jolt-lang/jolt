@@ -821,6 +821,10 @@
   nil
   '([alis])
   nil)
+(attach-core-doc-meta! "clojure.pprint" "pprint-ideref"
+  nil
+  '([o])
+  nil)
 (attach-core-doc-meta! "clojure.pprint" "pprint-indent"
   "Create an indent at this point in the pretty printing stream. This defines how \nfollowing lines are indented. relative-to can be either :block or :current depending \nwhether the indent should be computed relative to the start of the logical block or\nthe current column position. n is an offset. \n\nThis function is intended for use when writing custom dispatch functions.\n\nOutput is sent to *out* which must be a pretty printing writer."
   '([relative-to n])
@@ -896,8 +900,4 @@
 (attach-core-doc-meta! "clojure.pprint" "pretty-writer"
   nil
   '([writer max-columns miser-width])
-  nil)
-(attach-core-doc-meta! "clojure.pprint" "pretty-writer?"
-  "Return true iff x is a PrettyWriter"
-  '([x])
   nil)

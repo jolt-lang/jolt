@@ -98,12 +98,12 @@
 ;; bound?: the overlay reads (get v :root) — nil on a Chez var-cell record, so it
 ;; would wrongly report every var unbound. Native version (defined in vars.ss).
 (def-var! "clojure.core" "bound?" jolt-bound?)
-;; uuid?/random-uuid/parse-uuid/tagged-literal? are overlay (read :jolt/type or
-;; build tagged tables) — re-assert the native versions (natives-misc.ss).
+;; uuid? and tagged-literal? are overlay (they read a table's :jolt/type) — re-assert
+;; the native versions (natives-misc.ss). random-uuid and parse-uuid have no other.
 (def-var! "clojure.core" "uuid?" jolt-uuid-pred?)
+(def-var! "clojure.core" "tagged-literal?" jolt-tagged-literal-pred?)
 (def-var! "clojure.core" "random-uuid" jolt-random-uuid)
 (def-var! "clojure.core" "parse-uuid" jolt-parse-uuid)
-(def-var! "clojure.core" "tagged-literal?" jolt-tagged-literal-pred?)
 ;; ns-name: the overlay reads (get ns :name) — nil on a jns namespace record.
 ;; Native version (defined in ns.ss) returns the namespace's name symbol.
 (def-var! "clojure.core" "ns-name" jolt-ns-name)
