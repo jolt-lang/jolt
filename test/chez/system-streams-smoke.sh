@@ -70,7 +70,7 @@ c" ;)
 2]')" '[(a "b\nc") d " e" [1 2] :eof]'
 check rd2 "$(run '(println (pr-str (try (read) (catch Exception e (ex-message e)))))' '(a
 b')" '"java.lang.RuntimeException: EOF while reading, starting at line 1"'
-check rd3 "$({ echo '['; i=0; while [ $i -lt 400 ]; do echo '{:a "x)" :b [1 2] :c \\]} ; ]'; i=$((i+1)); done; echo '] :z'; } \
+check rd3 "$({ echo '['; i=0; while [ $i -lt 400 ]; do printf '%s\n' '{:a "x)" :b [1 2] :c \]} ; ]'; i=$((i+1)); done; echo '] :z'; } \
   | JOLT_QUIET=1 "$jolt" -e '(println [(count (read)) (read)])' 2>/dev/null | tail -1)" "[400 :z]"
 # an error inside a form goes past the read once: the lock a pattern compiles under
 # is let go once, and so runs what a data reader has in a finally

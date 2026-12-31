@@ -145,12 +145,16 @@
 (define (kind-unary-method k)
   (case k ((int) "applyAsInt") ((long) "applyAsLong") ((double) "applyAsDouble") (else "apply")))
 (define (kind-binary-method k) (kind-unary-method k))
-;; A primitive stream's element as the JVM holds it: an int/long stream's are
-;; integers, a double stream's doubles.
+(define (kind-supplier-method k)
+  (case k ((int) "getAsInt") ((long) "getAsLong") ((double) "getAsDouble") (else "get")))
+;; What a function gave a primitive stream, as the JVM's applyAsInt, applyAsLong
+;; or applyAsDouble returns it: RT.intCast, longCast or doubleCast of the value,
+;; so a Float is a number and a nil or a keyword is refused there and then.
 (define (kind-coerce k v)
   (case k
-    ((int long) (if (and (number? v) (not (exact? v))) (exact (truncate v)) v))
-    ((double) (if (number? v) (inexact v) v))
+    ((int) (jolt-int-cast v))
+    ((long) (jolt-long-cast v))
+    ((double) (jolt-unbox-double v))
     (else v)))
 (define (clj f) (var-deref "clojure.core" f))
 
@@ -160,9 +164,36 @@
       (lambda (xs) (st-map (lambda (x) (kind-coerce kind (jolt-fi-call f method x))) xs))
       'map)))
 
-(define (stream-sum k s)
-  (let ((t (stream-fold s 0 +)))
-    (if (eq? k 'double) (inexact t) t)))
+;; ---- sums and extremes ----------------------------------------------------------
+;; A primitive stream's running total, as sum, average and summaryStatistics keep
+;; it. Integers total in a long, which wraps; IntStream.sum, whose answer is an
+;; int, wraps that again. Doubles total as the JDK's Collectors.sumWithCompensation
+;; does, in #vfl(sum, compensation, plain sum): Kahan's sum, whose error does not
+;; grow with the count. It starts at 0.0, so nothing and -0.0 both total 0.0.
+(define (make-total k) (if (eq? k 'double) (flvector 0.0 0.0 0.0) (box 0)))
+(define (total-add! t x)
+  (if (box? t)
+      (set-box! t (+ (unbox t) x))
+      (let* ((sum (flvector-ref t 0)) (y (fl- x (flvector-ref t 1))) (v (fl+ sum y)))
+        (flvector-set! t 1 (fl- (fl- v sum) y))
+        (flvector-set! t 0 v)
+        (flvector-set! t 2 (fl+ (flvector-ref t 2) x)))))
+;; computeFinalSum: the plain sum answers where compensating an infinity gave NaN
+(define (total-value t)
+  (if (box? t)
+      (jolt-wrap64 (unbox t))
+      (let ((v (fl- (flvector-ref t 0) (flvector-ref t 1))) (plain (flvector-ref t 2)))
+        (if (and (nan? v) (infinite? plain)) plain v))))
+(define (total-average t n) (fl/ (inexact (total-value t)) (fixnum->flonum n)))
+
+(define (stream-sum s)
+  (let* ((k (stream-kind s)) (t (make-total k)))
+    (stream-fold s jolt-nil (lambda (_ x) (total-add! t x) jolt-nil))
+    (if (eq? k 'int) (jvm-wrap (total-value t) 32) (total-value t))))
+(define (stream-average s)
+  (let* ((t (make-total (stream-kind s)))
+         (n (stream-fold s 0 (lambda (n x) (total-add! t x) (fx+ n 1)))))
+    (if (fx=? n 0) jt-optional-empty (jt-optional #t (total-average t n)))))
 
 (define (stream-reduce s args)
   (let ((k (stream-kind s)))
@@ -171,13 +202,14 @@
       ((null? (cdr args))
        (let ((r (stream-fold s #f (lambda (acc x)
                                     (if acc
-                                        (list (jolt-fi-call (car args) (kind-binary-method k) (car acc) x))
+                                        (list (kind-coerce k (jolt-fi-call (car args) (kind-binary-method k) (car acc) x)))
                                         (list x))))))
          (if r (jt-optional #t (car r)) jt-optional-empty)))
       ;; reduce(identity, accumulator [, combiner]) — sequential, so the
       ;; combiner never runs
       (else
-       (stream-fold s (car args) (lambda (a x) (jolt-fi-call (cadr args) (kind-binary-method k) a x)))))))
+       (stream-fold s (kind-coerce k (car args))
+         (lambda (a x) (kind-coerce k (jolt-fi-call (cadr args) (kind-binary-method k) a x))))))))
 
 ;; ---- Collectors ---------------------------------------------------------------
 ;; A Collector is a finisher over the element list; collect(Collector) applies it.
@@ -294,34 +326,38 @@
           arr)
         (make-jolt-array (list->vector xs) (case k ((int) 'int) ((long) 'long) ((double) 'double) (else 'object))))))
 
-(define (stream-min-max s args pick)
-  (let ((less? (cmp->less (if (pair? args) (car args) jolt-compare))))
-    (let ((r (stream-fold s #f (lambda (best x) (if best (list (pick less? (car best) x)) (list x))))))
-      (if r (jt-optional #t (car r)) jt-optional-empty))))
+;; The extreme element by PICK, of two elements the one to keep
+(define (stream-best s pick)
+  (let ((r (stream-fold s #f (lambda (best x) (if best (list (pick (car best) x)) (list x))))))
+    (if r (jt-optional #t (car r)) jt-optional-empty)))
 
 ;; ---- IntSummaryStatistics & co ---------------------------------------------------
-;; state #(count sum min max); an empty one's min/max are the type's extremes.
+;; state #(count total min max), total as make-total keeps it; an empty one's
+;; min and max are the type's extremes.
 (define (summary-tag k)
   (case k ((int) "int-summary-stats") ((long) "long-summary-stats") (else "double-summary-stats")))
-(define (summary-of k xs)
-  (let ((st (case k
-              ((int) (vector 0 0 2147483647 -2147483648))
-              ((long) (vector 0 0 9223372036854775807 -9223372036854775808))
-              (else (vector 0 0.0 +inf.0 -inf.0)))))
-    (for-each (lambda (x)
-                (vector-set! st 0 (+ 1 (vector-ref st 0)))
-                (vector-set! st 1 (+ x (vector-ref st 1)))
-                (vector-set! st 2 (if (< x (vector-ref st 2)) x (vector-ref st 2)))
-                (vector-set! st 3 (if (> x (vector-ref st 3)) x (vector-ref st 3))))
-              xs)
+(define (summary-of s)
+  (let* ((k (stream-kind s))
+         (st (case k
+               ((int) (vector 0 (make-total k) 2147483647 -2147483648))
+               ((long) (vector 0 (make-total k) 9223372036854775807 -9223372036854775808))
+               (else (vector 0 (make-total k) +inf.0 -inf.0)))))
+    (stream-fold s jolt-nil
+      (lambda (_ x)
+        (vector-set! st 0 (fx+ 1 (vector-ref st 0)))
+        (total-add! (vector-ref st 1) x)
+        (vector-set! st 2 (jolt-math-min (vector-ref st 2) x))
+        (vector-set! st 3 (jolt-math-max (vector-ref st 3) x))
+        jolt-nil))
     (make-jhost (summary-tag k) st)))
+(define (summary-sum self) (total-value (vector-ref (jhost-state self) 1)))
 (define (summary-average self)
   (let ((st (jhost-state self)))
-    (if (fx=? 0 (vector-ref st 0)) 0.0 (inexact (/ (vector-ref st 1) (vector-ref st 0))))))
+    (if (fx=? 0 (vector-ref st 0)) 0.0 (total-average (vector-ref st 1) (vector-ref st 0)))))
 (define (summary-methods name int?)
   (let ((fmt (lambda (x) (jolt-invoke (clj "format") "%f" (inexact x)))))
     (list (cons "getCount" (lambda (self) (vector-ref (jhost-state self) 0)))
-          (cons "getSum" (lambda (self) (vector-ref (jhost-state self) 1)))
+          (cons "getSum" summary-sum)
           (cons "getMin" (lambda (self) (vector-ref (jhost-state self) 2)))
           (cons "getMax" (lambda (self) (vector-ref (jhost-state self) 3)))
           (cons "getAverage" summary-average)
@@ -330,7 +366,7 @@
                   (let* ((st (jhost-state self))
                          (num (lambda (x) (if int? (number->string x) (fmt x)))))
                     (string-append name "{count=" (number->string (vector-ref st 0))
-                                   ", sum=" (num (vector-ref st 1))
+                                   ", sum=" (num (summary-sum self))
                                    ", min=" (num (vector-ref st 2))
                                    ", average=" (fmt (summary-average self))
                                    ", max=" (num (vector-ref st 3)) "}")))))))
@@ -356,18 +392,55 @@
     jolt-nil))
 
 (define (st-test p) (lambda (x) (jolt-truthy? (jolt-fi-call p "test" x))))
+(define (stream-sort s cmp op)
+  (stream-derive s (stream-kind s)
+    (lambda (xs) (list->cseq (jcoll-sorted (seq->list (jolt-seq xs)) cmp)))
+    op))
+;; The methods that Stream and its primitive kinds do not share: K's own.
+(define (stream-own-methods k)
+  (define (mapping name method kind) (cons name (lambda (s f) ((stream-map s method kind) f))))
+  ;; a widening keeps every flag (the JDK's asDoubleStream / asLongStream)
+  (define as-long (cons "asLongStream" (lambda (s) (stream-derive s 'long (lambda (xs) xs)))))
+  (define as-double
+    (cons "asDoubleStream" (lambda (s) (stream-derive s 'double (lambda (xs) (st-map inexact xs)) 'same))))
+  (define map-to-int (mapping "mapToInt" "applyAsInt" 'int))
+  (define map-to-long (mapping "mapToLong" "applyAsLong" 'long))
+  (define map-to-double (mapping "mapToDouble" "applyAsDouble" 'double))
+  (if (eq? k 'ref)
+      (list map-to-int map-to-long map-to-double
+            (cons "sorted"
+                  (case-lambda
+                    ((s) (stream-sort s jolt-nil 'sorted))
+                    ((s cmp)
+                     (when (jolt-nil? cmp) (throw-jvm 'NullPointerException jolt-nil))
+                     (stream-sort s cmp 'sorted-by))))
+            ;; Stream.toList is an unmodifiable List (ImmutableCollections$ListN)
+            (cons "toList" (lambda (s) (make-immutable-list (stream-list! s))))
+            (cons "min" (lambda (s cmp)
+                          (let ((less? (cmp->less cmp)))
+                            (stream-best s (lambda (best x) (if (less? x best) x best))))))
+            (cons "max" (lambda (s cmp)
+                          (let ((less? (cmp->less cmp)))
+                            (stream-best s (lambda (best x) (if (less? best x) x best)))))))
+      (append
+        (case k
+          ((int) (list map-to-long map-to-double as-long as-double))
+          ((long) (list map-to-int map-to-double as-double))
+          (else (list map-to-int map-to-long)))
+        (list
+          (mapping "mapToObj" "apply" 'ref)
+          (cons "boxed" (lambda (s) (stream-derive s 'ref (lambda (xs) xs))))
+          (cons "sorted" (lambda (s) (stream-sort s jolt-nil 'sorted)))
+          (cons "sum" stream-sum)
+          (cons "average" stream-average)
+          (cons "summaryStatistics" summary-of)
+          ;; by Math.min and Math.max: -0.0 is below 0.0, and a NaN wins
+          (cons "min" (lambda (s) (stream-best s jolt-math-min)))
+          (cons "max" (lambda (s) (stream-best s jolt-math-max)))))))
 (define (stream-methods)
   (list
    ;; --- intermediate ------------------------------------------------------
    (cons "map" (lambda (s f) ((stream-map s (kind-unary-method (stream-kind s)) (stream-kind s)) f)))
-   (cons "mapToObj" (lambda (s f) ((stream-map s "apply" 'ref) f)))
-   (cons "mapToInt" (lambda (s f) ((stream-map s "applyAsInt" 'int) f)))
-   (cons "mapToLong" (lambda (s f) ((stream-map s "applyAsLong" 'long) f)))
-   (cons "mapToDouble" (lambda (s f) ((stream-map s "applyAsDouble" 'double) f)))
-   (cons "boxed" (lambda (s) (stream-derive s 'ref (lambda (xs) xs))))
-   (cons "asLongStream" (lambda (s) (stream-derive s 'long (lambda (xs) xs))))
-   ;; a widening keeps every flag (the JDK's asDoubleStream / asLongStream)
-   (cons "asDoubleStream" (lambda (s) (stream-derive s 'double (lambda (xs) (st-map inexact xs)) 'same)))
    (cons "filter" (lambda (s p) (stream-derive s (stream-kind s) (lambda (xs) (st-filter (st-test p) xs)) 'filter)))
    (cons "flatMap" (lambda (s f)
                      (stream-derive s (stream-kind s)
@@ -393,12 +466,6 @@
    (cons "limit" (lambda (s n) (stream-derive s (stream-kind s) (lambda (xs) (st-take (jnum->exact n) xs)) (cons 'limit (jnum->exact n)))))
    (cons "skip" (lambda (s n) (stream-derive s (stream-kind s) (lambda (xs) (st-drop (jnum->exact n) xs)) (cons 'skip (jnum->exact n)))))
    (cons "distinct" (lambda (s) (stream-derive s (stream-kind s) st-distinct 'distinct)))
-   (cons "sorted" (lambda (s . cmp)
-                    (when (and (pair? cmp) (jolt-nil? (car cmp))) (throw-jvm 'NullPointerException jolt-nil))
-                    (stream-derive s (stream-kind s)
-                      (lambda (xs) (list->cseq (jcoll-sorted (seq->list (jolt-seq xs))
-                                                             (if (pair? cmp) (car cmp) jolt-nil))))
-                      (if (pair? cmp) 'sorted-by 'sorted))))
    (cons "takeWhile" (lambda (s p) (stream-derive s (stream-kind s) (lambda (xs) (st-take-while (st-test p) xs)) 'filter)))
    (cons "dropWhile" (lambda (s p) (stream-derive s (stream-kind s) (lambda (xs) (st-drop-while (st-test p) xs)) 'filter)))
    ;; sequential execution is all there is, so these are the stream itself
@@ -413,20 +480,10 @@
    (cons "iterator" (lambda (s) (make-jiterator (jolt-seq (stream-take! s)))))
    (cons "forEach" (lambda (s f) (stream-fold s jolt-nil (lambda (_ x) (jolt-fi-call f "accept" x) jolt-nil))))
    (cons "forEachOrdered" (lambda (s f) (stream-fold s jolt-nil (lambda (_ x) (jolt-fi-call f "accept" x) jolt-nil))))
-   ;; Stream.toList is an unmodifiable List (ImmutableCollections$ListN)
-   (cons "toList" (lambda (s) (make-immutable-list (stream-list! s))))
    (cons "toArray" (lambda (s . gen) (stream-to-array s gen)))
    (cons "collect" (lambda (s . args) (stream-collect s args)))
    (cons "reduce" (lambda (s . args) (stream-reduce s args)))
    (cons "count" (lambda (s) (stream-fold s 0 (lambda (n _) (+ n 1)))))
-   (cons "sum" (lambda (s) (stream-sum (stream-kind s) s)))
-   (cons "average" (lambda (s)
-                     (let ((r (stream-fold s (cons 0 0) (lambda (a x) (cons (+ (car a) x) (+ (cdr a) 1))))))
-                       (if (eqv? 0 (cdr r)) jt-optional-empty
-                           (jt-optional #t (inexact (/ (car r) (cdr r))))))))
-   (cons "summaryStatistics" (lambda (s) (summary-of (stream-kind s) (stream-list! s))))
-   (cons "min" (lambda (s . c) (stream-min-max s c (lambda (less? b x) (if (less? x b) x b)))))
-   (cons "max" (lambda (s . c) (stream-min-max s c (lambda (less? b x) (if (less? b x) x b)))))
    ;; the short-circuiting terminals stop at the first deciding element
    (cons "anyMatch" (lambda (s p) (and (stream-find s (st-test p)) #t)))
    (cons "allMatch" (lambda (s p) (not (stream-find s (lambda (x) (not ((st-test p) x)))))))
@@ -437,7 +494,8 @@
    (cons "findAny" (lambda (s)
                      (let ((r (stream-find s (lambda (x) #t))))
                        (if r (jt-optional #t (car r)) jt-optional-empty))))))
-(for-each (lambda (p) (register-host-methods! (car p) (stream-methods))) stream-tags)
+(for-each (lambda (p) (register-host-methods! (car p) (append (stream-own-methods (cdr p)) (stream-methods))))
+          stream-tags)
 
 ;; CharSequence.chars / codePoints: an IntStream of the characters. jolt's
 ;; strings hold code points, so the two answer the same. String's arms
@@ -483,13 +541,15 @@
     (let ((xs (if (and (pair? args) (null? (cdr args)) (jolt-array? (car args))) (ja->list (car args)) args)))
       (make-stream-from kind (list->cseq xs) (cons 'array (length xs))))))
 (define (stream-iterate kind)
+  (define (values-from seed f)
+    (jolt-iterate (lambda (x) (kind-coerce kind (jolt-fi-call f (kind-unary-method kind) x)))
+                  (kind-coerce kind seed)))
   (case-lambda
-    ((seed f) (make-stream-from kind (jolt-iterate (lambda (x) (jolt-fi-call f (kind-unary-method kind) x)) seed) '(iterate)))
+    ((seed f) (make-stream-from kind (values-from seed f) '(iterate)))
     ;; iterate(seed, hasNext, next) — the for-loop form (JDK 9)
     ((seed has-next f)
      (make-stream-from kind
-       (st-take-while (lambda (x) (jolt-truthy? (jolt-fi-call has-next "test" x)))
-                      (jolt-iterate (lambda (x) (jolt-fi-call f (kind-unary-method kind) x)) seed))
+       (st-take-while (lambda (x) (jolt-truthy? (jolt-fi-call has-next "test" x))) (values-from seed f))
        '(iterate)))))
 (define (stream-concat kind)
   (lambda (a b) (make-stream kind (jolt-concat (stream-take! a) (stream-take! b)))))
@@ -506,7 +566,8 @@
          (cons "iterate" (stream-iterate kind))
          (cons "generate" (lambda (f)
                             (make-stream-from kind (jolt-invoke1 (clj "repeatedly")
-                                                                 (lambda () (jolt-fi-call f "get")))
+                                                                 (lambda ()
+                                                                   (kind-coerce kind (jolt-fi-call f (kind-supplier-method kind)))))
                                               '(generate))))
          (cons "concat" (stream-concat kind)))
    (if (eq? kind 'ref)

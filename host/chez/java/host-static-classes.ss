@@ -5444,9 +5444,10 @@
                                 (lo (random-next 27 st)))
                            (* (+ (* hi (expt 2 27)) lo)
                               (/ 1.0 (expt 2 53))))))
+    ;; 24 bits over 2^24, which a float holds exactly
     (cons "nextFloat" (lambda (self)
                         (let ((st (jhost-state self)))
-                          (/ (random-next 24 st) (exact->inexact (expt 2 24))))))
+                          (make-jfloat (/ (random-next 24 st) (exact->inexact (expt 2 24)))))))
     (cons "nextBoolean" (lambda (self) (fx=? 1 (random-next 1 (jhost-state self)))))))
 
 ;; --- java.util.SplittableRandom ------------------------------------------------
@@ -5594,7 +5595,7 @@
                            (cond
                              ((null? a) (sr-next-double st))
                              ((null? (cdr a))
-                              (let ((b (inexact (car a))))
+                              (let ((b (jolt-unbox-double (car a))))
                                 (unless (and (> b 0.0) (< b +inf.0))
                                   (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
                                 (let ((r (* (sr-next-double st) b)))
@@ -5603,7 +5604,7 @@
                               ;; RandomSupport.checkRange + boundedNextDouble: both
                               ;; ends finite, and a span that overflows to Infinity
                               ;; is drawn at half scale and doubled back
-                              (let ((o (inexact (car a))) (b (inexact (cadr a))))
+                              (let ((o (jolt-unbox-double (car a))) (b (jolt-unbox-double (cadr a))))
                                 (unless (and (finite? o) (finite? b) (< o b))
                                   (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
                                 (let* ((d (sr-next-double st))
@@ -5686,12 +5687,12 @@
     (cond
       ((null? a) (sr-next-double st))
       ((null? (cdr a))
-       (let ((b (inexact (car a))))
+       (let ((b (jolt-unbox-double (car a))))
          (unless (and (> b 0.0) (< b +inf.0))
            (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
          (let ((r (* (sr-next-double st) b))) (if (>= r b) (sr-next-down b) r))))
       (else
-       (let ((o (inexact (car a))) (b (inexact (cadr a))))
+       (let ((o (jolt-unbox-double (car a))) (b (jolt-unbox-double (cadr a))))
          (unless (and (finite? o) (finite? b) (< o b))
            (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
          (let* ((d (sr-next-double st))
@@ -5714,14 +5715,14 @@
                 (cond
                   ((null? a) (tlr-next-float st))
                   ((null? (cdr a))
-                   (let ((b (flsingle (inexact (jfloat-unbox (car a))))))
+                   (let ((b (flsingle (jolt-unbox-double (car a)))))
                      (unless (and (> b 0.0) (< b +inf.0))
                        (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
                      (let ((r (flsingle (* (tlr-next-float st) b))))
                        (if (>= r b) (tlr-float-next-down b) r))))
                   (else
-                   (let ((o (flsingle (inexact (jfloat-unbox (car a)))))
-                         (b (flsingle (inexact (jfloat-unbox (cadr a))))))
+                   (let ((o (flsingle (jolt-unbox-double (car a))))
+                         (b (flsingle (jolt-unbox-double (cadr a)))))
                      (unless (and (finite? o) (finite? b) (< o b))
                        (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
                      (let ((r (flsingle (+ (flsingle (* (tlr-next-float st) (flsingle (- b o)))) o))))
@@ -5731,7 +5732,7 @@
             (let ((g (tlr-next-gaussian (tlr-st))))
               (if (null? a)
                   g
-                  (let ((mean (inexact (jfloat-unbox (car a)))) (sd (inexact (jfloat-unbox (cadr a)))))
+                  (let ((mean (jolt-unbox-double (car a))) (sd (jolt-unbox-double (cadr a))))
                     (when (< sd 0.0)
                       (throw-jvm 'IllegalArgumentException "standard deviation must be non-negative"))
                     (+ mean (* sd g)))))))
@@ -5805,8 +5806,8 @@
     (cons "nextDouble" (lambda (self)
                          (* (bitwise-and (sr-uint 7) (- (expt 2 53) 1)) (/ 1.0 (expt 2 53)))))
     (cons "nextFloat" (lambda (self)
-                        (/ (bitwise-and (sr-uint 3) (- (expt 2 24) 1))
-                           (exact->inexact (expt 2 24)))))
+                        (make-jfloat (/ (bitwise-and (sr-uint 3) (- (expt 2 24) 1))
+                                        (exact->inexact (expt 2 24))))))
     (cons "nextBoolean" (lambda (self) (fx=? 1 (bitwise-and (sr-uint 1) 1))))
     (cons "generateSeed" (lambda (self n)
                            (na-bv->bytearray (jolt-random-bytes (exact (truncate n))))))

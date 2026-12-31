@@ -1497,6 +1497,7 @@
     ((num-equiv-slow) (set! jolt-num-equiv-slow (extend jolt-num-equiv-slow)))
     ;; converters.ss
     ((double-slow)   (set! jolt-double-slow   (extend jolt-double-slow)))
+    ((float-slow)    (set! jolt-float-slow    (extend jolt-float-slow)))
     ((cast-truncate-slow) (set! jolt-cast-truncate-slow (extend jolt-cast-truncate-slow)))
     ((integral-value-slow) (set! jolt-integral-value-slow (extend jolt-integral-value-slow)))
     (else (error 'register-num-arm!
