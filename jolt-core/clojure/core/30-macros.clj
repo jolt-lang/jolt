@@ -1354,12 +1354,14 @@
                  (if (contains? clauses k) order (conj order k))))))))
 ;; The interface is a class of this namespace, mapped by its name and answered, with
 ;; no type behind it: what is kept of its methods is their names and argument
-;; counts, for the AbstractMethodError of a type that leaves one out.
+;; counts, " name/count name/count ", for the AbstractMethodError of a type that
+;; leaves one out.
 (defmacro definterface [name-sym & sigs]
   (when (some (fn [sig] (some #{\-} (name (strip-with-meta-form (first sig))))) sigs)
     (throw (IllegalArgumentException. "Interface methods must not contain '-'")))
-  `(make-interface-class (quote ~(strip-with-meta-form name-sym))
-                         ~(mapv (fn [sig] [(name (strip-with-meta-form (first sig))) (count (second sig))]) sigs)))
+  `(make-interface-class ~(name (strip-with-meta-form name-sym))
+                         ~(reduce (fn [row sig] (str row (name (strip-with-meta-form (first sig))) "/" (count (second sig)) " "))
+                                  " " sigs)))
 
 ;; Compiler.trimGenID: s up to its last "__", if it has one. Plain seq fns, not
 ;; String methods: the macro runs on every host.

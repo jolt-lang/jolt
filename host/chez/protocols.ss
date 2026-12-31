@@ -1430,12 +1430,9 @@
             (let* ((from (fx+ at (string-length head))) (to (row-index row " " from)))
               (cons (string->number (substring row from to)) (loop to)))
             '())))))
-;; definterface's row in that table: METHODS is a list of (name . argument-count).
-(define (declare-iface-methods! iface methods)
-  (let ((row (fold-left (lambda (row m)
-                          (string-append row (car m) "/" (number->string (cdr m)) " "))
-                        " " methods)))
-    (jolt-with-mutex rec-tbl-mu (hashtable-set! iface-abstract-methods iface row))))
+;; definterface's row in that table
+(define (declare-iface-methods! iface row)
+  (jolt-with-mutex rec-tbl-mu (hashtable-set! iface-abstract-methods iface row)))
 ;; Does the interface IFACE leave NAME abstract at ARGC arguments (java/iface-methods.ss)?
 (define (iface-abstract-method? iface name argc)
   (row-has? (hashtable-ref iface-abstract-methods iface #f) name argc))

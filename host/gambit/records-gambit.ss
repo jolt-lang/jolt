@@ -3673,16 +3673,10 @@
               (cons (string->number (substring row from to)) (loop to)))
             '())))))
 
-(define (declare-iface-methods! iface methods)
-  (let ((row (fold-left
-               (lambda (row m)
-                 (string-append row (car m) "/" (number->string (cdr m))
-                   " "))
-               " "
-               methods)))
-    (jolt-with-mutex
-      rec-tbl-mu
-      (hashtable-set! iface-abstract-methods iface row))))
+(define (declare-iface-methods! iface row)
+  (jolt-with-mutex
+    rec-tbl-mu
+    (hashtable-set! iface-abstract-methods iface row)))
 
 (define (iface-abstract-method? iface name argc)
   (row-has?
@@ -7414,17 +7408,13 @@
 
 (def-var! "jolt.host" "class-tag-of" class-tag-of)
 
-(define (make-interface-class name-sym methods)
-  (let* ((nm (symbol-t-name name-sym))
-         (iface (string-append
-                  (jch-munge-segments (chez-current-ns))
-                  "."
-                  nm)))
+(define (make-interface-class nm row)
+  (let ((iface (string-append
+                 (jch-munge-segments (chez-current-ns))
+                 "."
+                 nm)))
     (jch-register-program-iface! iface)
-    (declare-iface-methods!
-      iface
-      (map (lambda (m) (cons (jolt-nth m 0) (jolt-nth m 1)))
-           (seq->list methods)))
+    (declare-iface-methods! iface row)
     (let ((c (jolt-class-for iface)))
       (def-var! (chez-current-ns) nm c)
       c)))
