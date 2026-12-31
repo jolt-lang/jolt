@@ -3421,7 +3421,10 @@
   (and (fixnum? ha) (fixnum? hb)
        (not (fx=? ha 0)) (not (fx=? hb 0))
        (not (fx=? ha hb))
-       hasheq-agrees?))
+       ;; The flag as it was once the two hashes were cached: without the acquire
+       ;; (hasheq-may-disagree! has its release) a thread could load both hashes and a
+       ;; flag from before them.
+       (begin (when jolt-mt? (memory-order-acquire)) hasheq-agrees?)))
 
 ;; Compare tail-only vectors without two leaf lookups. Relaxed trees can
 ;; have partial leaves, so test the storage, not a count threshold.

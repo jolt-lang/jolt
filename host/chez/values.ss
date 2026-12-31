@@ -1056,20 +1056,24 @@
 ;; rt.ss loads after this file. Every arm registers later still.
 ;;
 ;; Do two = values always hash alike? Among Chez's numbers, strings, keywords,
-;; symbols, chars, jolt's collections and plain defrecords they do. Elsewhere the
-;; JVM does not promise it: a Float and the Double it equals, an ArrayList and the
-;; vector it equals, an AtomicLong and its value, a deftype whose equals says more
-;; than its hashCode all hash apart. hasheq-agrees? is #t until a value of such a
-;; type is hashed; from then on = may not infer inequality from two hashes
-;; (hasheq-rejects?, collections.ss). A collection's cached hash was made by hashing
-;; its elements, so the flag is down before any cache it matters to is filled.
+;; symbols, chars, plain defrecords and jolt's vectors, seqs, hash maps and hash sets
+;; they do. Elsewhere the JVM does not promise it: a Float and the Double it equals,
+;; an ArrayList and the vector it equals, an AtomicLong and its value, a deftype whose
+;; equals says more than its hashCode all hash apart, and so may a sorted map or set,
+;; whose = asks its comparator, and the hash set it equals ((sorted-set 1) and #{1.0},
+;; host-table.ss sorted-hash). hasheq-agrees? is #t until a value of such a type is
+;; hashed; from then on = may not infer inequality from two hashes (hasheq-rejects?,
+;; collections.ss). A collection's cached hash was made by hashing its elements, so the
+;; flag is down before any cache it matters to is filled.
 (define hasheq-agrees? #t)
 (define (hasheq-may-disagree!)
   (when hasheq-agrees?
     (set! hasheq-agrees? #f)
-    ;; neither this store nor that of a cached hash, a fixnum, has a fence of its own
+    ;; neither this store nor that of a cached hash, a fixnum, has a fence of its own;
+    ;; hasheq-rejects? has the acquire this one goes with
     (memory-order-release)))
-;; what the arm walks of jolt-hash and jolt-hasheq are about to hash
+;; what the arm walks of jolt-hash and jolt-hasheq are about to hash (sorted-hash,
+;; host-table.ss, speaks for a sorted collection)
 (define (note-hashed! x)
   (unless (or (number? x) (jolt-symbol? x) (jolt-sequential? x) (jolt-coll? x) (jrec? x))
     (hasheq-may-disagree!)))

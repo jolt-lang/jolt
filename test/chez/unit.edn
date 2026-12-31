@@ -2899,6 +2899,9 @@
  {:suite "hasheq-cache" :expr "(let [s #{:a :b} h1 (hash s) h2 (hash s)] (= h1 h2))" :expected "true"}
   {:suite "hasheq-cache" :expr "(let [v [1 2 3] h1 (hash v) h2 (hash v)] (= h1 h2))" :expected "true"}
   {:suite "hasheq-cache" :expr "(let [s \"hello\" h1 (hash s) h2 (hash s)] (= h1 h2))" :expected "true"}
+  ;; Hashing a sorted collection takes hasheq-agrees? down unless every key of it is
+  ;; equivalent to another just when = says so (host-table.ss sorted-hash).
+  {:suite "hasheq-cache" :expr "(do (require 'jolt.scheme) (let [ev jolt.scheme/eval-string was (ev \"hasheq-agrees?\") after (fn [x] (ev \"(set! hasheq-agrees? #t)\") (hash x) (ev \"hasheq-agrees?\"))] (try [(after [1 \"a\" :b 'c {:d #{2}}]) (after (sorted-map :b 1 :a 2)) (after (sorted-set \"x\")) (after (sorted-set)) (after (sorted-set 1 2)) (after (sorted-map [1] 2)) (after (sorted-set nil)) (after (sorted-map-by String/CASE_INSENSITIVE_ORDER \"a\" 1))] (finally (when-not was (ev \"(set! hasheq-agrees? #f)\"))))))" :expected "[true true true true false false false false]"}
   ;; Stage C — positional ctor throws on wrong arity
  ;; the CLASS, not merely that something was thrown: a raw host error carries no
  ;; class and (catch Exception ...) matches one anyway, so a bare :arity-throw

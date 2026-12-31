@@ -1362,10 +1362,13 @@
 ;; A sorted coll hashes as its plain equivalent — Murmur3.hashUnordered over its
 ;; entries (each the ordered hash of [k v]) or its elements, exactly the folds
 ;; jolt-coll-hash runs over a pmap / pset — computed by folding the tree and cached
-;; on the wrapper, as APersistentMap caches _hasheq.
+;; on the wrapper, as APersistentMap caches _hasheq. The comparator decides =, so only a
+;; collection whose keys are equivalent just when they are = surely hashes as what it
+;; equals (values.ss hasheq-agrees?).
 (define (sorted-hash x)
   (or (htable-hc x)
-      (let* ((t (scoll-tree x))
+      (let* ((_ (unless (or (eqv? 0 (sc-count x)) (sc-plain-keyed? x)) (hasheq-may-disagree!)))
+             (t (scoll-tree x))
              (sum (if (htable-sorted-map? x)
                       (sc-tree-fold-kv t (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
                       (sc-tree-fold-kv t (lambda (k v acc) (+ acc (jolt-hasheq k))) 0)))
