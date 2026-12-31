@@ -2020,9 +2020,10 @@
   (list
    (cons "write" (case-lambda
                    ((self x)
-                    (if (string? x)
-                        (char-writer-put! self x 'text)
-                        (char-writer-put! self (writer-piece-range self x '()) (if (number? x) 'unit 'array)))
+                    (cond ((string? x) (char-writer-put! self x 'text))
+                          ;; an int that is a character by itself
+                          ((and (fixnum? x) (fx<=? 0 x #xD7FF)) (char-writer-put! self (string (integer->char x)) 'unit))
+                          (else (char-writer-put! self (writer-piece-range self x '()) (if (number? x) 'unit 'array))))
                     jolt-nil)
                    ((self x off len)
                     ;; A closed writer says so before it looks at the range, but that an
