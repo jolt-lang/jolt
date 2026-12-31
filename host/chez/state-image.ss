@@ -179,13 +179,20 @@
 ;; A field read that answers #f rather than escaping: an opaque or uninitialized
 ;; field must not abort a dump that is only trying to find what is in it.
 (define (image-record-field-ref f x)
-  ;; A delay's lock belongs to the current process. An image taken inside
-  ;; locking must not capture the owner's thread or the wait queue.
-  (if (and (eq? (car f) 'monitor) (eq? (record-type-uid (record-rtd x)) 'jolt-monitored-delay-v1))
-      (make-lazy-monitor)
-      (call/cc (lambda (k)
-                 (with-exception-handler (lambda (e) (k #f))
-                   (lambda () ((cdr f) x)))))))
+  (call/cc (lambda (k)
+             (with-exception-handler (lambda (e) (k #f))
+               (lambda () ((cdr f) x))))))
+;; The throwable in a &jolt-throw condition another build wrote, or #f. A delay or future
+;; that failed before v0.8.38 is saved with the condition its throw raised, whose type
+;; was a new one in every build.
+(define (image-foreign-throw x)
+  (and (condition? x)
+       (let loop ((cs (simple-conditions x)))
+         (and (pair? cs)
+              (if (eq? (record-type-name (record-rtd (car cs))) '&jolt-throw)
+                  (let ((fs (image-record-fields (record-rtd (car cs)))))
+                    (box ((cdr (vector-ref fs (fx- (vector-length fs) 1))) (car cs))))
+                  (loop (cdr cs)))))))
 ;; A jrec's descriptor is its TYPE, not its value: every instance of the type
 ;; shares one, and it rides raw in the fasl (which is why its layout is frozen —
 ;; see make-jrdesc). Walking it would copy it per instance, giving each restored
@@ -1318,6 +1325,9 @@
                         (else (make-mutex))))
                      ((and restore? (image-ref? x))
                       (walk-ref-restore (image-ref-val x) x path))
+                     ((jolt-delay? x) (walk-delay x path))
+                     ((and restore? (image-foreign-throw x))
+                      => (lambda (b) (walk (unbox b) path)))
                      ((and restore? (image-legacy-ref? x))
                       (walk-ref-restore (legacy-ref-val x) x path))
                      ((and restore? (image-legacy-jrec? x))
@@ -2125,6 +2135,32 @@
                                      (else (walk-record c path)))))
                       (hashtable-set! memo x nx)
                       nx))))
+             ;; A delay travels as a plain jolt-delay, which every release reads: the
+             ;; body it has yet to run, or its answer. A forcer stores the answer and then
+             ;; lets go of the body, so where neither is to be seen the answer is on its way.
+             (walk-delay
+              (lambda (x path)
+                (define (part v name) (walk v (cons name path)))
+                (define (body)
+                  (and (not (jolt-delay-realized? x))
+                       (or (if (live-delay? x) (live-delay-body x) (jolt-delay-thunk x)) (body))))
+                (or (hashtable-ref memo x #f)
+                    (let ((thunk (part (body) "thunk")))
+                      ;; the body can lead back to this delay, through an atom it closes over
+                      (or (hashtable-ref memo x #f)
+                          (let ((nx (cond ((not rebuild?) #t)
+                                          (restore? (new-live-delay thunk #f jolt-nil #f))
+                                          (else (make-jolt-delay thunk #f jolt-nil #f)))))
+                            (hashtable-set! memo x nx)      ; the answer can hold this delay
+                            (unless thunk
+                              (let ((word (part (jolt-delay-realized? x) "realized?"))
+                                    (value (part (jolt-delay-value x) "value"))
+                                    (exn (part (jolt-delay-exn x) "exn")))
+                                (when rebuild?
+                                  (jolt-delay-value-set! nx value)
+                                  (jolt-delay-exn-set! nx exn)
+                                  (jolt-delay-realized?-set! nx word))))
+                            nx))))))
              (walk-record
               (lambda (x path)
                 (let* ((rtd (record-rtd x))

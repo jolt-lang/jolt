@@ -1,0 +1,7 @@
+Unhandled exception: not a port
+  ex-data: {:port x}
+  at ./test/errors/runtime/failed-delay-forced-again/input.clj:13:1
+  trace:
+    user/parse-port (./test/errors/runtime/failed-delay-forced-again/input.clj:4)
+    user/read-config (./test/errors/runtime/failed-delay-forced-again/input.clj:7)
+exit: 1
