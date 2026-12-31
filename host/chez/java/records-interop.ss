@@ -1877,6 +1877,7 @@
 (register-method-sig! "java.util.List" "lastIndexOf" #f '("java.lang.Object") "int")
 (register-method-sig! "java.util.List" "subList" #f '("int" "int") "java.util.List")
 (register-method-sig! "java.util.List" "reversed" #f '() "java.util.List")
+(register-method-sig! "java.util.LinkedList" "reversed" #f '() "java.util.LinkedList")
 (register-static-method! "java.util.Collections" "synchronizedList" '("java.util.List") "java.util.List")
 (register-static-method! "java.util.Collections" "unmodifiableList" '("java.util.List") "java.util.List")
 (register-static-method! "java.util.Collections" "checkedList" '("java.util.List" "java.lang.Class") "java.util.List")
