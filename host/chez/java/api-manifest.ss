@@ -225,6 +225,8 @@
      ("skip" 1) ("transferTo" 1))
     (("java.io.Writer")
      ("append" 1 3) ("close" 0) ("flush" 0) ("write" 1 3))
+    (("java.lang.Boolean")
+     ("booleanValue" 0) ("compareTo" 1))
     (("java.lang.Character")
      ("charValue" 0) ("compareTo" 1))
     (("java.lang.Double" "java.lang.Float")
