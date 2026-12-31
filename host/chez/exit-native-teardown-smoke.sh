@@ -83,6 +83,13 @@ void fx_stuck(void) { atexit(stuck); }
 void fx_atexit(void (*f)(void)) { atexit(f); }
 /* C stdio the program never flushes itself */
 void fx_say(void) { printf("from-c\n"); }
+/* has stdout's lock nearly all the time, as a thread that prints a lot does */
+void fx_print(void) {
+  for (;;) {
+    flockfile(stdout); use(); usleep(20000); use(); funlockfile(stdout);
+    usleep(1000);
+  }
+}
 /* waits for input that never comes, holding its stream's lock as fgets does */
 void fx_read(void) {
   int fds[2];
@@ -147,6 +154,7 @@ setup="(require '[jolt.ffi :as ffi])
 (ffi/defcfn fx-atexit \"fx_atexit\" [:pointer] :void)
 (ffi/defcfn fx-say \"fx_say\" [] :void)
 (ffi/defcfn fx-read \"fx_read\" [] :void :blocking)
+(ffi/defcfn fx-print \"fx_print\" [] :void :blocking)
 (ffi/defcfn fx-dprintf \"fx_dprintf\" [] :void :blocking)
 (ffi/defcfn fx-log \"fx_log\" [] :void)
 (defn daemon [f] (doto (Thread. f) (.setDaemon true) (.start)))
@@ -241,6 +249,8 @@ check "a thread waiting on a C stream, off the main thread" 5 "from-c" \
   "$reader (.start (Thread. (fn [] (System/exit 5)))) (Thread/sleep 30000)"
 check "several threads, each waiting on a C stream" 7 "from-c" \
   '(dotimes [_ 6] (daemon (fn [] (fx-read)))) (fx-log) (Thread/sleep 200) (fx-say) (System/exit 7)'
+# The teardown prints too: no thread is stopped with stdout's lock.
+check "a thread busy with stdout" 7 "" '(daemon (fn [] (fx-print))) (Thread/sleep 200) (System/exit 7)'
 check "a thread waiting in dprintf" 7 "" '(daemon (fn [] (fx-dprintf))) (Thread/sleep 200) (System/exit 7)'
 check "a library's own threads busy with one C stream" 7 "log-ended" \
   '(fx-log) (Thread/sleep 200) (System/exit 7)'

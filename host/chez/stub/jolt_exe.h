@@ -269,8 +269,9 @@ static void jolt_exe_stop_threads(void) {
   struct jolt_exe_thread *t;
   struct sigaction act;
   struct timespec end;
+  FILE *std[2];
   long nap = 50;
-  int sent = 0;
+  int i, sent = 0;
   /* This thread takes part in no collection from here on, while staying active
      so the request keeps the other threads parked at their safe points. Then
      ask for one and hurry the others at their next trap check; no Scheme call.
@@ -298,6 +299,14 @@ static void jolt_exe_stop_threads(void) {
      Only now: a thread in the middle of an fclose has had its time to finish. */
   if (jolt_exe_io_list_lock) jolt_exe_io_list_lock();
 #endif
+  /* Nor with stdout's or stderr's, which a library's handler that prints takes. A
+     thread keeps one for as long as its reader makes it wait, so this gives up too. */
+  std[0] = stdout; std[1] = stderr;
+  end = jolt_exe_ms_from_now(JOLT_EXE_SETTLE_MS);
+  for (i = 0; i < 2; i++)
+    while (std[i] != NULL && ftrylockfile(std[i]) != 0)
+      if (jolt_exe_ms_until(&end) > 0) jolt_exe_nap(50);
+      else std[i] = NULL;
 
   jolt_exe_hold_end = jolt_exe_ms_from_now(JOLT_EXE_HOLD_MS);
   memset(&act, 0, sizeof act);
@@ -313,6 +322,9 @@ static void jolt_exe_stop_threads(void) {
   while (__atomic_load_n(&jolt_exe_held, __ATOMIC_SEQ_CST) < sent
          && jolt_exe_ms_until(&end) > 0)
     jolt_exe_nap(50);
+  /* back for the library's own threads, which a handler may join */
+  for (i = 0; i < 2; i++)
+    if (std[i] != NULL) funlockfile(std[i]);
   pthread_mutex_unlock(&exe_threads_mu);
 }
 
