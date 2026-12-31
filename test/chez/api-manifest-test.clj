@@ -247,10 +247,6 @@
    [["charset" 0] ["writeBytes" 1]]
    "java.io.PushbackInputStream"
    [["skipNBytes" 1]]
-   "java.io.PushbackReader"
-   [["mark" 1] ["markSupported" 0] ["reset" 0]]
-   "java.io.StringReader"
-   [["markSupported" 0]]
    "java.lang.Boolean"
    [["describeConstable" 0]]
    "java.lang.Byte"
