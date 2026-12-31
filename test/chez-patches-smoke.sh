@@ -38,6 +38,10 @@ check "a patched tree passes --check" 0 "" sh "$apply" --check "$src"
 check "a second run changes nothing" 0 "already patched" sh "$apply" "$src"
 [ "$(sed -n 2p "$src/c/thread.c")" = 2 ] || { echo "  FAIL: the patched line"; fails=$((fails + 1)); }
 
+mv "$src/jolt-chez-patches" "$work/list"
+check "a patched tree without the list needs a fresh one" 1 "start from a fresh checkout" sh "$apply" "$src"
+mv "$work/list" "$src/jolt-chez-patches"
+
 # a pack: the files make-pack.sh collects, built after the patches
 export CHEZ_SRC="$src"
 pack=$jolt/tools/cross-compile/make-pack.sh

@@ -176,7 +176,7 @@
                   "var-deref" "list->cseq" "cseq->list"
                   "jolt-rest-seq" "jolt-register-variadic!" "jolt-register-variadic-literal!"
                   "make-jrec" "jrec-field-at" "jrec-field-set!"
-                  "devirt-resolve" "devirt-resolve-fl"
+                  "devirt-resolve" "devirt-resolve-fl" "devirt-cell"
                   "register-clone*" "protocol-resolve"
                   "protocol-dispatch1" "protocol-dispatch2" "protocol-dispatch3"
                   "protocol-dispatch4" "protocol-dispatch5"
@@ -196,7 +196,7 @@
                   "jolt-cast-lo-char" "jolt-cast-hi-char"
                   ;; the trace site-restore around a non-tail call (site-restore,
                   ;; lookup-restore) and a fn clause's read of the site slot at
-                  ;; entry (lambda.clj site-entry): they read and write the slot and
+                  ;; entry (session.clj site-entry): they read and write the slot and
                   ;; test and unbox its value (unbox is listed below). honeysql's (let [pair? ...]) turned
                   ;; such a test into a call to its boolean. Gambit's two-slot
                   ;; restore still tests pair?.

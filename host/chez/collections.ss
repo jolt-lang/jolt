@@ -2632,10 +2632,10 @@
 (define jolt-host-list-get (lambda (d i) (jolt-nth d i)))
 ;; A proxy that leaves get to the List it extends is read through its delegate.
 (define (list-get coll i)
-  (cond ((iface-method coll "get" #f) => (lambda (m) (jolt-invoke m coll i)))
+  (cond ((iface-method coll "get" 2) => (lambda (m) (jolt-invoke m coll i)))
         ((reify-delegate coll)
          => (lambda (d)
-              (cond ((iface-method d "get" #f) => (lambda (m) (jolt-invoke m d i)))
+              (cond ((iface-method d "get" 2) => (lambda (m) (jolt-invoke m d i)))
                     (else (jolt-host-list-get d i)))))
         (else (abstract-method-throw coll "get"))))
 ;; RT.nthFrom casts a RandomAccess to List: a RandomAccess that does not also
@@ -2665,8 +2665,8 @@
               ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #f jolt-nil))
               ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i)))
               ;; RT.nth reads a CharSequence by charAt once Indexed has missed —
-              ;; jrec-charseq-method (records.ss) resolves at call time.
-              ((jrec-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
+              ;; own-charseq-method (records-coll.ss) resolves at call time.
+              ((own-charseq-method coll "charAt") => (lambda (m) (jolt-invoke m coll i)))
               ((self-random-access? coll) (list-get (random-access-list! coll) i))
               ;; RT.nthFrom reads a Map.Entry: 0 is the key, 1 the value
               ((jolt-host-entry? coll)
@@ -2689,7 +2689,7 @@
              ((string? coll) (if (and (fx>=? i 0) (fx<? i (string-length coll))) (string-ref coll i) d))
              ((or (cseq? coll) (empty-list-t? coll)) (seq-nth coll i #t d))
              ((iface-method coll "nth" #f) => (lambda (m) (jolt-invoke m coll i d)))
-             ((jrec-charseq-method coll "charAt")
+             ((own-charseq-method coll "charAt")
               => (lambda (m) (let ((n (jolt-count coll)))
                                (if (and (fx>=? i 0) (fx<? i n)) (jolt-invoke m coll i) d))))
              ((self-random-access? coll)
@@ -3418,13 +3418,16 @@
 ;; so nothing ever computes a hash just to compare. Equal hashes prove nothing and
 ;; fall through.
 (define (hasheq-rejects? ha hb)
-  (and (fixnum? ha) (fixnum? hb)
-       (not (fx=? ha 0)) (not (fx=? hb 0))
-       (not (fx=? ha hb))
-       ;; The flag as it was once the two hashes were cached: without the acquire
-       ;; (hasheq-may-disagree! has its release) a thread could load both hashes and a
-       ;; flag from before them.
-       (begin (when jolt-mt? (memory-order-acquire)) hasheq-agrees?)))
+  (if (and (fixnum? ha) (fixnum? hb))
+      (and (not (fx=? ha 0)) (not (fx=? hb 0))
+           (not (fx=? ha hb))
+           ;; The flag as it was once the two hashes were cached: without the acquire
+           ;; (hasheq-may-disagree! has its release) a thread could load both hashes and a
+           ;; flag from before them.
+           (begin (when jolt-mt? (memory-order-acquire)) hasheq-agrees?))
+      ;; a slot that holds the hashCode too (values.ss hash-slot-hasheq)
+      (and (or (pair? ha) (pair? hb))
+           (hasheq-rejects? (hash-slot-hasheq ha) (hash-slot-hasheq hb)))))
 
 ;; Compare tail-only vectors without two leaf lookups. Relaxed trees can
 ;; have partial leaves, so test the storage, not a count threshold.
@@ -3486,10 +3489,10 @@
             (loop (fx- i 2) (add32 acc (entry-hasheq (sa-uvector-ref root i)
                                                       (sa-uvector-ref root (sa-ufx+ i 1)))))))))
 (define (pmap-hasheq-cached x)
-  (let ((c (pmap-hasheq x)))
+  (let ((c (hash-slot-hasheq (pmap-hasheq x))))
     (if (not (= 0 c)) c
         (let ((h (mix-coll-hash (pmap-entry-hash-sum (pmap-root x)) (pmap-cnt x))))
-          (pmap-hasheq-set! x h)
+          (pmap-hasheq-set! x (hash-slot-with-hasheq (pmap-hasheq x) h))
           h))))
 
 (define (jolt-coll-hash x)
@@ -3501,10 +3504,11 @@
     ((pmap? x) (pmap-hasheq-cached x))
     ;; sets hash as hashUnordered of elements
     ((pset? x)
-     (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
-         (let ((h (mix-coll-hash
-                   (pset-fold x (lambda (e acc) (add32 acc (jolt-hasheq e))) 0)
-                   (pset-count x))))
-           (pset-hasheq-set! x h)
-           h)))
+     (let ((c (hash-slot-hasheq (pset-hasheq x))))
+       (if (not (= 0 c)) c
+           (let ((h (mix-coll-hash
+                     (pset-fold x (lambda (e acc) (add32 acc (jolt-hasheq e))) 0)
+                     (pset-count x))))
+             (pset-hasheq-set! x (hash-slot-with-hasheq (pset-hasheq x) h))
+             h))))
     (else (equal-hash x))))

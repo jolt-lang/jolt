@@ -661,8 +661,8 @@
   (let ((ns (dce-fqn-ns ref)))
     (or (not ns)
         (and (member ns '("clojure.core" "jolt.host" "clojure.java.io" "jolt.profile" "jolt.main"
-                          "jolt.analyzer" "jolt.ir" "jolt.op-registry")) #t)
-        (exists (lambda (pre) (bld-prefix-of? pre ns)) '("jolt.backend-scheme" "jolt.passes"))
+                          "jolt.ir" "jolt.op-registry")) #t)
+        (exists (lambda (pre) (bld-prefix-of? pre ns)) '("jolt.analyzer" "jolt.backend-scheme" "jolt.passes"))
         (char=? (string-ref ref (+ (string-length ns) 1)) #\*))))
 (define (bld-prefix-of? pre s)
   (and (>= (string-length s) (string-length pre))

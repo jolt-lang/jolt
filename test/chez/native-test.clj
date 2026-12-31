@@ -21,6 +21,7 @@
             [clojure.set :as set]
             [clojure.edn :as edn]
             [jolt.scheme :as scm]
+            [jolt.fibers :as fibers]
             [jolt.native.ast :as ast]
             [jolt.native.memory :as mem]
             [jolt.native.emit :as emit]
@@ -90,6 +91,7 @@
            "double jn_ext_sum(double *xs, int64_t n) { double s = 0; for (int64_t i = 0; i < n; i++) s += xs[i]; return s; }\n"
            "void jn_ext_scale(double *xs, int64_t n, double k) { for (int64_t i = 0; i < n; i++) xs[i] *= k; }\n"
            "void jn_ext_fill(int64_t *xs, int64_t n, int64_t v) { for (int64_t i = 0; i < n; i++) xs[i] = v + i; }\n"
+           "void jn_ext_add(double *xs, int64_t n, double *ys, int64_t m) { for (int64_t i = 0; i < n && i < m; i++) xs[i] += ys[i]; }\n"
            "int64_t jn_ext_lsum(int64_t *xs, int64_t n) { int64_t s = 0; for (int64_t i = 0; i < n; i++) s += xs[i]; return s; }\n"
            ;; a SIMD kernel a region's (on \"defined(__AVX2__)\" ...) body calls:
            ;; AVX2 code by its own target attribute on x86-64, a plain loop elsewhere
@@ -1493,6 +1495,15 @@
 ;; outside a region each array is copied into foreign memory; one that cannot be
 ;; copied (not an array) must not leak the buffers already made for the others
 (defextern ^double ext-dot2 [^doubles xs ^doubles ys] {:c "jn_ext_dot_avx2"})
+(defn stopped-in
+  "Run f on a fiber that stop! stops in the first call of the function f is given."
+  [stop! f]
+  (let [waiting (promise) go (promise)
+        fib (fibers/spawn (fn [] (f (fn [] (deliver waiting true) @go))))]
+    (deref waiting 5000 nil)
+    (stop! fib (ex-info "stopped" {}))
+    (deliver go true)
+    (try (fibers/join fib) (catch Throwable e (.getMessage e)))))
 (let [live (atom 0)
       alloc jolt.ffi/alloc
       free jolt.ffi/free]
@@ -1503,7 +1514,23 @@
               ["java.lang.NullPointerException" 0])
     (check-eq "outside a region, a C call frees its buffers on success"
               [(ext-dot2 (da 1 2) (da 3 4)) @live]
-              [11.0 0])))
+              [11.0 0])
+    (check-eq "outside a region, a C call frees its buffers when its fiber is killed as it makes one"
+              [(stopped-in fibers/kill!
+                           (fn [wait]
+                             (with-redefs [jolt.ffi/alloc (fn [n] (swap! live inc) (let [p (alloc n)] (wait) p))]
+                               (ext-dot2 (da 1 2) (da 3 4)))))
+               @live]
+              ["stopped" 0])))
+;; in a region both parameters are the one array's storage
+(defextern ext-add [^doubles xs ^doubles ys] {:c "jn_ext_add"})
+(check-eq "outside a region, a C function given one array twice sees one array"
+          (let [a (da 1 2) b (da 1 2) none (da)]
+            (ext-add a a)
+            (jolt.native/native [^doubles b] (ext-add b b))
+            (ext-add none none)
+            [(vec a) (vec b)])
+          [[2.0 4.0] [2.0 4.0]])
 
 ;; --- platform bodies: defnative's (on guard ...), chosen by the C compiler ------
 
@@ -1788,6 +1815,17 @@
           [(spec-pos-1 10 1) (spec-pos-2 1 10) (spec-pos-2 1 10) (spec-pos-1 10 1) (spec-pos-1 1 10)]
           [9 -9 -9 9 -9])
 
+;; parameters named as gensym is about to name what the expansion binds are still
+;; the parameters
+(let [at (inc (parse-long (subs (name (gensym "x")) 1)))
+      names (mapv #(symbol (str "variant" (+ at %))) (range 12))
+      params (into ['n] names)
+      site (list 'jolt.native/native (with-meta (mapv #(with-meta % {:tag 'long}) params) {:specialize '[n]})
+                 (list* '- params))
+      f (eval (list 'fn* params (macroexpand-1 site)))]
+  (check-eq "a specialized region's parameters keep their values whatever their names"
+            (outcome (fn [_] (apply f 1000 (range 12))) nil) {:value 934}))
+
 ;; a site whose budget is spent looks its values up and runs the region as
 ;; written for the rest, with no lock and no compile
 (defn spec-budget [n x] (jolt.native/native ^{:specialize [n] :max-variants 2} [^long n ^long x] (+ (* n 100) x)))
@@ -1798,6 +1836,18 @@
           (some (fn [[k v]] (when (re-find #"\$2\$" (str k)) (when (some #{[1]} v) (count v))))
                 (jolt.native/specializations))
           2)
+
+;; an interrupt says nothing about the values: they still get their variant
+(defn spec-late [n x] (jolt.native/native ^{:specialize [n]} [^long n ^long x] (- (* n 1000) x)))
+(let [compile jolt.native/native-fn]
+  (check-eq "a variant whose compile is interrupted is not given up"
+            [(stopped-in fibers/interrupt!
+                         (fn [wait]
+                           (with-redefs [jolt.native/native-fn (fn [& args] (wait) (apply compile args))]
+                             (spec-late 7 1))))
+             (spec-late 7 1)
+             (boolean (some (fn [vs] (some #{[7]} vs)) (vals (jolt.native/specializations))))]
+            ["stopped" 6999 true]))
 
 (doseq [[label params msg] [["an array" '^{:specialize [xs]} [^doubles xs] #"is an array"]
                             ["a non-parameter" '^{:specialize [q]} [^long n] #"not a parameter"]

@@ -3,13 +3,16 @@
 ;; With one: every kernel's answers against an oracle that is not the GPU's code
 ;; (the body as a native region per index, or plain Clojure), the copy with
 ;; checks left out against the one with all of them, the exceptions, batches and
-;; the buffers' lifetimes, and random long programs against native regions.
+;; the buffers' lifetimes, and random long programs against native regions. What a
+;; killed fiber held is freed, on a device that only allocates too.
 ;; GPU_REQUIRE=1 makes a machine without a device a failure rather than a skip.
 ;; Run: bin/jolt run test/chez/gpu-test.clj   (JOLT_GPU=vulkan picks the backend)
 (ns gpu-test
   (:require [clojure.string :as str]
             [clojure.java.shell :as sh]
+            [jolt.fibers :as fibers]
             [jolt.gpu :as gpu]
+            [jolt.gpu.backprop :as bp]
             [jolt.gpu.linalg :as la]
             [jolt.gpu.matrix :as m]
             [jolt.ffi]
@@ -260,6 +263,60 @@
 (runs "a shape and a long of one name" (compile! "tied" '[^longs [a n] ^long n] '[i n] '(aset a i n)) [[:long [0 0 0]] 2]
       (refused? 'IllegalArgumentException #"n is 2 and 3 in a"))
 
+;; a program may have a v12 of its own when that is what gensym makes next, for the
+;; names the macros and the analyzer put around its code: it is the kernel that any
+;; other names give
+(defn upcoming
+  "The names gensym makes next with these prefixes."
+  [prefixes]
+  (let [at (inc (parse-long (subs (name (gensym "x")) 1)))]
+    (vec (for [p prefixes k (range 40)] (symbol (str p (+ at k)))))))
+(defn any-names
+  "f makes a kernel of names and the ^long parameters of those names: its code for
+  the names gensym is about to make with prefixes is its code for others."
+  [what prefixes f]
+  (let [code (fn [names]
+               (try (hash (keep :msl (tree-seq coll? seq (binding [*ns* (the-ns 'gpu-test)]
+                                                           (f names (mapv #(with-meta % {:tag 'long}) names))))))
+                    (catch Throwable t (ex-message t))))
+        want (code (mapv #(symbol (str "q" %)) (range (* 40 (count prefixes)))))]
+    (check= (str "the names in " what) [true want] [(integer? want) (code (upcoming prefixes))])))
+(any-names "a kernel" ["v" "a" "lim" "_"]
+           (fn [names longs]
+             (gpu/compile-kernel (into '[^longs [o n] ^longs [a _]] longs) '[i n]
+                                 [(list 'let '[[x [y z]] [i [1 2]] w (m/mv [[1 2] [3 4]] [5 6])]
+                                        (list 'dotimes '[j 2] (list 'aset 'o 'i (list* 'bit-xor 'x 'y 'z 'j '(nth w 0) '(nth w 1) '(aget a j) names))))])))
+(any-names "a fold" ["n" "size" "out" "chunk" "acc" "end"]
+           (fn [names longs] (macroexpand-1 (list 'gpu/fold '+ longs '[i 3] (list* 'bit-xor 'i names)))))
+(doseq [options [[] [:inclusive true]]]
+  (any-names (str "a scan " options) '[n w parts from start chunk end j l m acc a b out z init]
+             (fn [names longs] (macroexpand-1 (list* 'gpu/scan! '+ 0 longs '[i 3] (list* 'bit-xor 'i names) 'o options)))))
+(any-names "keep-indices!" '[n start counts found m w chunk end k]
+           (fn [names longs] (macroexpand-1 (list 'gpu/keep-indices! longs '[i 3] (list '= 5 (list* 'bit-xor 'i names)) 'o))))
+
+;; every step of this hash uses the one before it twice
+(let [compile-ms (fn [steps]
+                   (let [hash (vec (mapcat identity (repeat steps '[h (bit-xor h (unsigned-bit-shift-right h 7))])))
+                         body [(list 'aset 'o 'i (list 'loop '[j 0 h 1 before 0]
+                                                       (list 'if '(< j 4)
+                                                             (list 'let hash '(recur (inc j) (bit-xor h i) h))
+                                                             '(bit-xor h before))))]]
+                     (reduce min (repeatedly 3 (fn []
+                                                 (let [t (System/nanoTime)]
+                                                   (gpu/compile-kernel '[^longs o] '[i (alength o)] body)
+                                                   (- (System/nanoTime) t)))))))
+      short (compile-ms 9) long (compile-ms 18)]
+  (check= "a body twice as long takes no more than 10 times as long to compile" true (< long (* 10 short))))
+
+;; of a matrix this large there is no going through the elements to see whether two
+;; views meet; nothing is allocated for it here
+(let [n 20000 half (quot n 2)
+      m (gpu/->Buffer :float [n n] [n 1] true (* n n) {:ptr 0 :address 0} (atom {:uses 0 :closed false}) false)
+      diagonal (gpu/diagonal m)]
+  (check= "a diagonal meets no column below it, nor a block beside it" [false false true]
+          (map #(boolean (gpu/__overlap? diagonal %))
+               [(gpu/rows (gpu/col m 0) 1 n) (gpu/submatrix m half 0 half half) (gpu/submatrix m half 1 half half)])))
+
 ;; vectors in the body
 (defnative rotate [v] (let [x (nth v 0) y (nth v 1)] [(- y) x]))
 (runs "vectors" (compile! "vectors" '[^longs [a n 2]] '[i n]
@@ -433,6 +490,17 @@
     (check= (str "pieces of " grid) [true (set (for [i (range (whole 0)) j (range (whole 1)) k (range (whole 2))] [i j k])) (apply * whole)]
             [(every? (fn [[_ gs]] (every? true? (map <= gs limits))) pieces) (set cells) (count cells)])))
 
+;; a device with no room now for the copy that slow memory is read through may have
+;; it at the next read; one with no cached memory is not asked
+(let [left (atom [nil {:ptr 64 :handle 2}]) asked (atom 0) got (atom [])]
+  (with-redefs [vulkan/alloc (fn [_ types _] (when (seq types) (swap! asked inc) (ffirst (swap-vals! left rest))))
+                vulkan/run-commands (fn [_ _])]
+    (let [reads (fn [cached] (let [state {:staging (atom nil) :cached cached}]
+                               (mapv (fn [_] (#'vulkan/fetch state {:handle 1} 0 10 (fn [p at n] (swap! got conj [p at n])))) (range 3))))]
+      (check= "slow memory is read through a copy as soon as there is one" [[false true true] [[64 0 10] [64 0 10]] 2]
+              [(reads [{:index 0 :cached? true}]) @got @asked])
+      (check= "without cached memory it never is" [[false false false] 2] [(reads nil) @asked]))))
+
 ;; --- the macros, batches and lifetimes ------------------------------------------------------
 
 (defn add-one! [^long unused xs] (gpu/kernel [^longs xs] [i (alength xs)] (aset xs i (inc (aget xs i)))))
@@ -497,6 +565,10 @@
              (let [v (gpu/rows b 1 5)] (gpu/kernel [^bytes v ^bytes o] [i 4] (aset o i (aget v i))) (vec (gpu/read o)))
              (gpu/fold + [^bytes b] [i (alength b)] (aget b i))])
     (check= "written as byte-array makes them" -56 (do (gpu/write! b [200]) (first (gpu/read b))))
+    (check= "nil is no elements" [[] [7 8]]
+            (with-open [none (gpu/buffer :float nil) c (gpu/buffer :int [7 8])]
+              (gpu/write! c nil)
+              [(vec (gpu/read none)) (vec (gpu/read c))]))
     (let [k (gpu/compile-kernel '[^bytes b ^bytes o] '[i 4] '[(aset o i (aget b i))]) d (gpu/device)]
       (with-redefs [gpu/the-device (delay (assoc d :lacks-bytes "storageBuffer8BitAccess"))]
         (check= "a device without bytes says so" '[UnsupportedOperationException "lacks storageBuffer8BitAccess"]
@@ -574,12 +646,105 @@
     (check= "fold overflow" 'ArithmeticException (first (thrown #(gpu/fold * [^longs ls] [i (alength ls)] (* 100 (aget ls i))))))
     (check= "fold in a batch" 230 (gpu/batch (add-one! 0 ls) (gpu/fold + [^longs ls] [i (alength ls)] (aget ls i))))))
 
+;; --- what a stopped fiber held ------------------------------------------------------------------
+;; A fiber is stopped in its first call to the device, in its second, and so on: by
+;; kill!, which runs no catch clause, and by interrupt!. What is allocated then is
+;; what was before, and no buffer is still in use. First with a device that does
+;; nothing but allocate, which every machine has.
+
+(def live (atom #{}))
+(def stop-at (atom nil))
+(defn passing
+  "x, once the fiber to be stopped in this call to the device has been told to."
+  [x]
+  (when-let [{:keys [left reached go]} @stop-at]
+    (when (zero? (swap! left dec)) (deliver reached true) @go))
+  x)
+(defn watched
+  "Device d, with its memory in live, whose calls are passing's."
+  [{:keys [alloc free pipeline submit] :as d}]
+  (assoc d
+         :alloc (fn [n] (let [m (alloc n)] (swap! live conj (:ptr m)) (passing m)))
+         :free (fn [m] (passing nil) (swap! live disj (:ptr m)) (free m))
+         :pipeline (fn [code] (passing (pipeline code)))
+         :submit (fn [block items] (passing nil) (submit block items))))
+(def idle {:name "idle" :backend :idle :alloc (fn [n] {:ptr (jolt.ffi/alloc n) :address 0}) :free #(jolt.ffi/free (:ptr %))
+           :pipeline (fn [_] {}) :submit (fn [_ _] nil)})
+
+(defn close-all! [x]
+  (cond (instance? java.io.Closeable x) (.close ^java.io.Closeable x)
+        (vector? x) (run! close-all! x)))
+(defn stopped
+  "Run f on a fiber that stop! stops in its nth call to the device, and close what it
+  answers: :stopped, nil when it makes fewer calls, or what it threw then."
+  [stop! nth-call f]
+  (let [reached (promise) go (promise) ended (promise)]
+    (reset! stop-at {:left (atom nth-call) :reached reached :go go})
+    (let [fib (fibers/spawn (fn [] (try (f) (finally (deliver reached false) (deliver ended true)))))]
+      (when @reached (stop! fib (ex-info "stop" {})))
+      (deliver go true)
+      (when (= :hangs (deref ended 20000 :hangs)) (throw (ex-info "a stopped fiber hangs" {:call nth-call})))
+      (let [threw (try (close-all! (fibers/join fib)) (catch Throwable t t))]
+        (reset! stop-at nil)
+        (if @reached :stopped threw)))))
+
+(defn stop-everywhere [device]
+  (with-redefs [gpu/the-device (delay (watched device)) gpu/pipelines (atom {}) gpu/blocks (atom [])]
+    (let [square (vec (for [i (range 35)] (vec (for [j (range 35)] (if (= i j) 40.0 (/ 1.0 (+ 1 i j)))))))]
+      (with-open [a (gpu/buffer :float square) b (gpu/buffer :float (mapv #(subvec % 0 2) square)) y (gpu/buffer :float 35)
+                  xs (gpu/buffer :long (range 1000)) out (gpu/buffer :long 1000) gain (gpu/buffer :float (repeat 35 1.0))]
+        (let [held (fn [] [(- (count @live) (count @@#'gpu/blocks)) (mapv #(:uses @(.-state ^jolt.gpu.Buffer %)) [a b y xs out gain])])]
+          (doseq [[what f]
+                  [["a buffer of data" #(gpu/buffer :float [[1 2] [3 4]])]
+                   ["a buffer of zeroes" #(gpu/buffer :float 3 4)]
+                   ["closing" #(.close ^java.io.Closeable (gpu/buffer :float 3))]
+                   ["a kernel given a vector" #(let [v (vec (range 35))] (gpu/kernel [^floats v ^floats y] [i (alength y)] (aset y i (aget v i))))]
+                   ["a batch" #(gpu/batch (m/scal! 1 a) (passing nil) (m/scal! 1 a) nil)]
+                   ["a batch in another" #(gpu/batch (m/scal! 1 a) (gpu/batch (m/scal! 1 b) (passing nil)) (passing nil))]
+                   ["a batch of buffers" #(gpu/batch (with-open [c (m/copy b) _ (m/mm a c)] nil))]
+                   ["fold" #(gpu/fold + [^longs xs] [i (alength xs)] (aget xs i))]
+                   ["scan!" #(gpu/scan! + 0 [^longs xs] [i (alength xs)] (aget xs i) out)]
+                   ["keep-indices!" #(gpu/keep-indices! [^longs xs] [i (alength xs)] (pos? (aget xs i)) out)]
+                   ["mm" #(m/mm a b)]
+                   ["mm of vectors" #(m/mm square b)]
+                   ["mm of four" #(m/mm a square a b)]
+                   ["sum of a view" #(m/sum (gpu/col a 1))]
+                   ["random numbers in a view" #(m/rand-uniform! 1 (gpu/col b 1))]
+                   ["trf" #(la/trf a)] ["ptrf" #(la/ptrf a)] ["det" #(la/det a)] ["tri" #(la/tri a)]
+                   ["sv" #(la/sv a b)] ["sv of vectors" #(la/sv square b)] ["psv" #(la/psv a b)] ["trsv" #(la/trsv :lower a b)]
+                   ["ls" #(la/ls (gpu/submatrix a 0 0 35 33) b)]
+                   ["rmsnorm-forward" #(bp/rmsnorm-forward a gain)] ["rmsnorm-backward" #(bp/rmsnorm-backward a gain a y)]]
+                  [how stop!] [["killed" fibers/kill!] ["interrupted" fibers/interrupt!]]]
+            (check= (str what " on " (:name device) ", " how " in a call to the device") []
+                    (loop [n 1 before (held) wrong []]
+                      (let [r (stopped stop! n f) after (held) wrong (cond-> wrong (not= before after) (conj [n before after]))]
+                        (cond (= :stopped r) (recur (inc n) after wrong)
+                              ;; the idle device leaves its matrices zero, which are singular
+                              (or (nil? r) (and (= device idle) (instance? ArithmeticException r))) wrong
+                              :else (conj wrong r)))))))))
+    (check= (str "all memory of " (:name device) " is freed") (count @@#'gpu/blocks) (count @live))
+    (reset! live #{})))
+
+(stop-everywhere idle)
+(when device? (stop-everywhere @@#'gpu/the-device))
+
+;; the device opens at its first use, in a delay, which keeps what its body throws
+(doseq [[what f] [["device" gpu/device] ["available?" gpu/available?] ["buffer" #(gpu/buffer :float 1)]]]
+  (let [opening (promise)]
+    (with-redefs [gpu/the-device (delay (deliver opening true) (Thread/sleep 20) idle)]
+      (let [fib (fibers/spawn f)]
+        @opening
+        (fibers/interrupt! fib (ex-info "stop" {}))
+        (check= (str "an interrupt while " what " opens the device ends the fiber") "stop" (peek (thrown #(fibers/join fib))))
+        (check= (str "an interrupt while " what " opens the device is not the device's") :no-throw (thrown gpu/device))))))
+
 ;; --- scans and packing ----------------------------------------------------------------------------
 
 (defn refuses [what re form]
   (swap! checks inc)
   (let [m (try (binding [*ns* (the-ns 'gpu-test)] (macroexpand-1 form)) nil (catch Throwable t (str (ex-message t))))]
     (cond (nil? m) (fail! what "compiled") (not (re-find re m)) (fail! what "raised" (pr-str m)))))
+(refuses "fold with a literal fn" #"takes one of \+ \* max min, got \(fn" '(gpu/fold (fn [a b] (+ a b)) [^long n] [i n] i))
 (refuses "scan! of a boolean" #"must be a number" '(gpu/scan! + 0 [^longs a] [i 3] (pos? (aget a i)) o))
 (refuses "scan! that writes" #"only read" '(gpu/scan! + 0 [^longs a] [i 3] (aset a i 1) o))
 (refuses "scan! of two ranges" #"one index range" '(gpu/scan! + 0 [^long n] [i n j n] i o))
@@ -726,6 +891,13 @@
 (check= "mm of vectors" [[7 8] [16 17]] (m/mm pa pb))
 (check= "mm of vectors, three" [[15 15] [33 33]] (m/mm pa pb [[1 1] [1 1]]))
 (check= "mm that does not fit" '[IllegalArgumentException "jolt.gpu.matrix: mm cannot take 2x3 and 2x3"] (thrown #(m/mm pa pa)))
+(check= "copy of a number" '[IllegalArgumentException "jolt.gpu.matrix: copy cannot take a number"] (thrown #(m/copy 5.0)))
+(doseq [[x shown] [[nil "nil"] [:k "class clojure.lang.Keyword"] ["12" "class java.lang.String"] [(double-array [1 2]) "class [D"]]
+        operand [x [x x]]]
+  (check= (str "no operand: " shown (when (vector? operand) " in a vector"))
+          (repeat 3 ['IllegalArgumentException (str "an operand is a number, a vector, a vector of vectors, or a buffer, and has no " shown " in it")])
+          (for [f [#(m/copy operand) #(m/dot operand [3 4]) #(la/det operand)]]
+            (update (thrown f) 1 str/replace #"^jolt\.gpu\.\w+: " ""))))
 ;; jolt.gpu.linalg on vectors, in doubles
 (check= "sv" [0.8 1.4] (mapv #(/ (Math/round (* 1e12 %)) 1e12) (la/sv [[2 1] [1 3]] [3 5])))
 (check= "sv that must exchange rows" [[3.0 1.0] [2.0 5.0]] (la/sv [[0 1] [1 0]] [[2 5] [3 1]]))
@@ -734,6 +906,10 @@
 (check= "tri of Cholesky factors" [[0.25 0.0] [0.0 1.0]] (la/tri (la/ptrf [[4 0] [0 1]])))
 (check= "trsv" [[1.0 1.0] [1.0 1.0]] [(la/trsv :lower [[2 9] [1 3]] [2 4]) (la/trsv :upper [[2 1] [9 3]] [3 3])])
 (check= "ls" true (near? [1.0 2.0] (la/ls [[1 0] [1 1] [1 2]] [1 3 5]) 1e-12))
+;; no telling whether its columns depend on each other: the arithmetic says nothing
+(def unknown (fn [x] (every? #(Double/isNaN %) (flatten x))))
+(check= "ls of a NaN or an infinity" [true true true]
+        [(unknown (la/ls [[##NaN]] [1])) (unknown (la/ls [[##Inf]] [1])) (unknown (la/ls [[1 0] [1 ##NaN] [1 2]] [1 3 5]))])
 (check= "linalg refuses" '[ArithmeticException ArithmeticException ArithmeticException IllegalArgumentException IllegalArgumentException IllegalArgumentException IllegalArgumentException]
         (mapv (comp first thrown) [#(la/sv [[1 2] [2 4]] [1 2]) #(la/ptrf [[1 2] [2 1]]) #(la/ls [[1 2] [2 4] [3 6]] [1 2 3])
                                    #(la/sv [[1 2]] [1]) #(la/sv [[1 2] [3 4]] [1 2 3]) #(la/ls [[1 2 3]] [1]) #(la/trsv :left [[1]] [1])]))
@@ -747,7 +923,10 @@
       (check= "nested zeroes" [[0 0 0] [0 0 0]] (v (gpu/buffer :int 2 3)))
       (check= "no columns" [[] []] (v (gpu/buffer :int 2 0)))
       (check= "ragged" 'IllegalArgumentException (first (thrown #(gpu/buffer :float [[1 2] [3]]))))
-      (check= "half nested" 'IllegalArgumentException (first (thrown #(gpu/buffer :float [[1 2] 3]))))
+      (check= "half nested" (repeat 2 '[IllegalArgumentException "jolt.gpu: the rows of a matrix must have the same length"])
+              [(thrown #(gpu/buffer :float [[1 2] 3])) (thrown #(gpu/buffer :long [1 [2]]))])
+      (check= "copy of a list" [[1.0 2.0] [[1.0] [2.0]] [[] []]] (mapv #(v (m/copy %)) ['(1 2) '((1) (2)) [[] []]]))
+      (check= "ls of a NaN on the GPU" true (unknown (v (la/ls (m/copy [[1 0] [1 ##NaN] [1 2]]) [1 3 5]))))
       (check= "write! the wrong shape" 'IllegalArgumentException (first (thrown #(gpu/write! a pb))))
       (check= "views" [[[1.0 2.0] [3.0 4.0] [5.0 6.0]] [4.0 5.0 6.0] [[4.0 5.0 6.0]] []]
               [(gpu/->vec (gpu/reshape a 3 2)) (gpu/->vec (gpu/row a 1)) (gpu/->vec (gpu/rows a 1 2)) (gpu/->vec (gpu/rows a 2 2))])

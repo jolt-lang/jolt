@@ -78,7 +78,7 @@
    :why "var-deref from host/chez/build.ss"}
   {:path "jolt-core/jolt/analyzer.clj" :name "defmacro-expansion"
    :why "var-deref from host/chez/ns.ss"}
-  {:path "jolt-core/jolt/analyzer.clj" :name "expand-1-top"
+  {:path "jolt-core/jolt/analyzer/objx.clj" :name "expand-1-top"
    :why "var-cell-lookup from host/chez/compile-eval.ss (the top-level do probe)"}
   {:path "jolt-core/jolt/backend_scheme.clj" :name "current-unit"
    :why "var-deref from host/chez (build.ss, emit-image.ss)"}

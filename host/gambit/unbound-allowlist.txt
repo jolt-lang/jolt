@@ -43,8 +43,8 @@ ldr-apply-readers
 # StringBuilder's append/insert/getChars behind char-array-arg?, the reader
 # protocols in post-prelude.ss and clojure.edn/read) are never entered.
 inst-rfc3339
-char-array->string
 char-array-chunk
+char-array-piece
 ja-len
 ja-set!
 jolt-array-vec
@@ -53,7 +53,6 @@ jbigdec-scale
 jbigdec-unscaled
 jolt-bigdec-from-string
 jolt-inst-from-string
-chez-edn-read
 chez-line-seq
 host-reader-read
 #

@@ -265,7 +265,7 @@ check_loc '(throw (ex-info "boom" {}))' '  at 1:'
 # ex-info :message, not Chez's "attempt to apply non-procedure" noise from
 # re-wrapping a raw value raised through `eval`.
 check '(try (eval (read-string "(throw (ex-info \"boom\" {}))")) (catch :default e (ex-message e)))' '"boom"'
-check '(try (load-string "(+") (catch :default e (ex-message e)))' '"EOF while reading"'
+check '(try (load-string "(+") (catch :default e (ex-message e)))' '"EOF while reading, starting at line 1"'
 # An uncaught throw prints the ex-info message alongside its source location.
 check_loc '(throw (ex-info "boom" {}))' 'boom'
 check_loc '(do (+ 1 1) (/ 1 0))' '  at 1:'
@@ -615,6 +615,28 @@ printf '%s\n' \
   '(use [clojure.set :only [union]])' \
   '(prn (union #{1} #{2}))' > "$use_prog"
 cla_check "$jolt - < \"$use_prog\"" '#{1 2}'
+# The last value of a stdin program is not echoed, and so not looked at: a lazy seq there
+# does not run (and an endless one hung).
+printf '%s\n' \
+  '(println :a)' \
+  '(map (fn [x] (println :realized x)) [1 2])' > "$use_prog"
+cla_check "$jolt - < \"$use_prog\"" ':a'
+# The program reads on in the stdin it came from: a form runs once it and the blank text
+# after it are read, whichever way standard input is named, in a project and outside one.
+mkdir -p "$use_dir/proj"; printf '{:paths ["."]}\n' > "$use_dir/proj/deps.edn"
+printf '%s\n' '(println "line" (read-line))' 'second line' \
+  '(println (read) *file* *command-line-args*) :z' '(set! *read-eval* false)' '(println :w' ' (.getLineNumber *in*))' '' ' (foo' > "$use_prog"
+dash_want="$(printf 'line second line\n:z nil (a b)\n:w 8\nerror[read/eof]: EOF while reading, starting at line 8\n  --> 9:1')"
+for how in "-" "-M -" "run -" "-f -"; do
+  for dir in "$use_dir" "$use_dir/proj"; do
+    got="$(JOLT_PWD="$dir" $jolt $how a b < "$use_prog" 2>&1)"
+    if [ "$got" = "$dash_want" ]; then pass=$((pass + 1)); else
+      echo "  FAIL: a program on stdin that reads it too (jolt $how in $dir)"
+      echo "    want \`$dash_want\` got \`$got\`"; fails=$((fails + 1)); fi
+  done
+done
+printf '%s\n' '(println :init *command-line-args*) (ns dash.i)' > "$use_prog"
+cla_check "$jolt -M -i - -e '(println :main (str *ns*))' a < \"$use_prog\"" ':main user'
 rm -rf "$use_dir"
 
 # help prints usage (bare `help` and --help/-h are synonyms) and lists the
@@ -813,7 +835,7 @@ else
   fails=$((fails + 1))
 fi
 check '(do (require (quote jolt.nrepl)) (let [r1 (jolt.nrepl/evaluate "(ns nr-sw.a)" "user") r2 (jolt.nrepl/evaluate "(str *ns*)" (:ns r1)) r3 (jolt.nrepl/evaluate "(in-ns (quote nr-sw.b))" (:ns r2)) r4 (jolt.nrepl/evaluate "(str *ns*)" (:ns r3))] [(:ns r1) (:value r2) (:ns r3) (:value r4) (str *ns*)]))' '["nr-sw.a" "\"nr-sw.a\"" "nr-sw.b" "\"nr-sw.b\"" "user"]'
-check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "load-file" "file" "(ns nr-lf.a) (def z 3)" "ns" "user" :reply #(swap! sent conj %)}) [(get (last @sent) "ns") @(resolve (quote nr-lf.a/z))]))' '["user" 3]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "load-file" "file" "(ns nr-lf.a) (def z 3)" "ns" "user" :reply #(swap! sent conj %)}) [(some #(get % "ns") @sent) @(resolve (quote nr-lf.a/z))]))' '["user" 3]'
 # completions decode prefix and ns from the wire's latin1 as UTF-8 when no
 # middleware has (jolt-lang/nrepl#27's wrap-utf8 marks a request it decoded,
 # and that one is taken as it is)
@@ -2505,19 +2527,23 @@ fi
 # A data reader that returns a CODE form (deps.edn data_readers.clj -> reader fn)
 # must have its result spliced in and COMPILED, like Clojure — #code [:x] becomes
 # (+ 40 2) and evaluates to 42, not the literal list. A project run so the source
-# root's data_readers.clj is picked up. The last two lines cover a *data-readers*
-# entry that holds the reader FUNCTION rather than a symbol naming it (the JVM's
-# own table shape): a form result compiles, a value result is spliced.
+# root's data_readers files are picked up, .clj and .cljc. The #fnr lines cover a
+# *data-readers* entry that holds the reader FUNCTION rather than a file's var: a form
+# result compiles, a value result is spliced. The last ones cover the table as the
+# program sees it, which has vars and serves clojure.edn as its :readers.
 dr_out="$(JOLT_PWD="$root/test/chez/datareader-app" $jolt run -m drtest.main 2>/dev/null)"
 dr_want="42
 olleh!
 3
 shout-value
-[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]"
+[java.math.BigDecimal clojure.lang.PersistentHashSet java.util.Date]
+[[:private 1] [:cljc 2] [:clj 3]]
+clojure.lang.Var
+[olleh! [:private 1] [:cljc 2] [:clj 3]]"
 if [ "$dr_out" = "$dr_want" ]; then
   pass=$((pass + 1))
 else
-  echo "  FAIL: data readers — got \`$dr_out\`, want \`$dr_want\` (#code compiled; transitive reader-ns require; fn-valued table entries; reader fns get values)"
+  echo "  FAIL: data readers — got \`$dr_out\`, want \`$dr_want\` (#code compiled; transitive reader-ns require; fn-valued table entries; reader fns get values; a private reader; data_readers.cljc; the table as edn's :readers)"
   fails=$((fails + 1))
 fi
 
@@ -2576,17 +2602,21 @@ else
   fails=$((fails + 1))
 fi
 
-# Unit-checks the REPL read-until-complete predicate over balanced/unbalanced,
-# string, comment and regex-literal inputs. A multi-form `jolt run` so jolt.main
-# is loaded and its private var resolves; the file self-checks and prints a sentinel.
-rr_out="$($jolt run test/chez/repl-reader-test.clj 2>/dev/null)"
-if printf '%s' "$rr_out" | grep -q 'REPL-READER OK'; then
-  pass=$((pass + 1))
-else
-  echo "  FAIL: repl-form-complete? predicate"
-  echo "    $(printf '%s' "$rr_out" | grep REPL-READER | tail -1)"
-  fails=$((fails + 1))
-fi
+# The REPL evaluates and prints a form at a time, as clojure.main's does, and what is
+# left of the input is for the form it runs to read.
+repl_check() { # label input expected, both for printf, the banner left out
+  jx_check "repl: $1" "$(printf "$3")" "$(printf "$2" | JOLT_TRACE=0 $jolt repl 2>&1 | sed 1d)"
+}
+repl_check "each form of a line" '1 2 3\n' 'user=> 1\n2\n3\nuser=> '
+repl_check "a comment and a discarded form are none" '42\n; hi\n*1\n#_ 6\n*1\n' \
+  'user=> 42\nuser=> user=> 42\nuser=> 42\nuser=> '
+repl_check "a form goes on over lines" "'\\nx\\n\\n[1\\n 2] 3 ; c\\n" 'user=> x\nuser=> user=> [1 2]\n3\nuser=> '
+repl_check "the forms after one that throws" '(/ 1 0) 5\n(+ 1 ] (class *e)\n6\n' \
+  'user=> error: Divide by zero\n5\nuser=> error: Unmatched delimiter: ]\njava.lang.RuntimeException\nuser=> 6\nuser=> '
+repl_check "a form reads the rest of its line" '(read-line) :z\n"abc" (read-line)\nrest\n' \
+  'user=> " :z"\nuser=> "abc"\n"rest"\nuser=> '
+repl_check "the names a session has for itself" '[*file* *source-path* (:file (meta (def x 1)))]\n(doc x)\n(+ 1' \
+  'user=> ["NO_SOURCE_PATH" "NO_SOURCE_FILE" "NO_SOURCE_PATH"]\nuser=> -------------------------\nuser/x\nnil\nuser=> error: EOF while reading, starting at line 3\nuser=> '
 
 # REPL must exit on :repl/quit / :exit — a reliable exit that works in any
 # terminal, unlike ^D (which some terminals/editors don't deliver as EOF).
@@ -2804,14 +2834,18 @@ check '(let [u (str (random-uuid))] [(count u) (nth u 14) (contains? #{\8 \9 \a 
 # flushed still goes out before `done`. The two-argument evaluate still
 # captures and returns :out whole, for middleware written against it.
 check '(do (require (quote jolt.nrepl)) (def seen (atom [])) (let [r (jolt.nrepl/evaluate "(println :a) (let [n (count @user/seen)] (println :b) n)" "user" {:out #(swap! seen conj %)})] [(:value r) (:out r) @seen]))' '["1" "" [":a\n" ":b\n"]]'
-check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(print \"a\") (println \"b\") (print \"c\") :v" :reply #(swap! sent conj %)}) (mapv #(or (get % "out") (get % "value")) @sent)))' '["ab\n" "c" ":v"]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(print \"a\") (println \"b\") (print \"c\") :v" :reply #(swap! sent conj %)}) (mapv #(or (get % "out") (get % "value") (get % "status")) @sent)))' '["a" "nil" "b\n" "nil" "c" "nil" ":v" ["done"]]'
+# Each form of the code answers by itself, one that throws too, and *1 is the one before;
+# after text that does not read there is nothing more to evaluate.
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "1 (/ 1 0)\n (inc *1) ; c\n ) 5" :reply #(swap! sent conj %)}) (mapv #(or (get % "value") (get % "err") (get % "status")) @sent)))' '["1" "Execution error (ArithmeticException) at (REPL:1).\nDivide by zero\n" ["eval-error"] "2" "Syntax error reading source at (REPL:3:2).\nUnmatched delimiter: )\n" ["eval-error"] ["done"]]'
+check '(do (require (quote jolt.nrepl)) (:value (jolt.nrepl/evaluate "1 2 3" "user")))' '"3"'
 check '(do (require (quote jolt.nrepl)) (:out (jolt.nrepl/evaluate "(println 1) 2" "user")))' '"1\n"'
 # A lazy result is realized while it is printed, and what it prints along the
 # way is the eval's output: it used to be printed after the *out* capture had
 # ended, so it went to the server's own stdout and the client never saw it. An
 # error while printing is the eval's error (JVM nREPL's :print-eval-result),
 # not a crash of the handler; *1 still holds the value, as on the JVM.
-check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(map (fn [x] (println \"side\" x) x) [1 2])" :reply #(swap! sent conj %)}) (mapv #(or (get % "out") (get % "value")) @sent)))' '["side 1\n" "side 2\n" "(1 2)"]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(map (fn [x] (println \"side\" x) x) [1 2])" :reply #(swap! sent conj %)}) (mapv #(or (get % "out") (get % "value")) @sent)))' '["side 1\n" "side 2\n" "(1 2)" nil]'
 check '(do (require (quote jolt.nrepl)) ((juxt :value :out) (jolt.nrepl/evaluate "(map (fn [x] (println \"side\" x) x) [1 2])" "user")))' '["(1 2)" "side 1\nside 2\n"]'
 check '(do (require (quote jolt.nrepl)) (let [r (jolt.nrepl/evaluate "(map (fn [x] (/ 1 x)) [0])" "user")] [(:value r) (first (clojure.string/split-lines (:err r))) (identical? (:ex r) *e) (class *e) (seq? *1) (:err-msg r)]))' '[nil "Divide by zero" true java.lang.ArithmeticException true "Error printing return value (ArithmeticException) at (REPL:1).\nDivide by zero\n"]'
 # The trace on an eval error is the error's own, cut where the eval began: a
@@ -2819,7 +2853,7 @@ check '(do (require (quote jolt.nrepl)) (let [r (jolt.nrepl/evaluate "(map (fn [
 # used to show whatever the thread had last called (the chunk writer, or an
 # unrelated middleware fn). A runtime error keeps the user frames, without
 # jolt.nrepl's or the CLI's below them, and last-error-backtrace agrees.
-check '(do (require (quote jolt.nrepl)) (jolt.host/enable-trace!) (jolt.nrepl/evaluate "(defn bt-f [x] (/ x 0)) (defn bt-g [x] (inc (bt-f x)))" "user" {:out (fn [_])}) (let [r1 (jolt.nrepl/evaluate "(bt-g 1)" "user" {:out (fn [_])}) bt1 (jolt.nrepl/last-error-backtrace) r2 (jolt.nrepl/evaluate "(defn broken [x]" "user" {:out (fn [_])})] [(boolean (re-find #"user/bt-f" (:err r1))) (boolean (re-find #"user/bt-g" (:err r1))) (boolean (re-find #"jolt\.nrepl/|jolt\.main/" (:err r1))) (= (:err r1) (str "Divide by zero\n" bt1)) (:err r2) (jolt.nrepl/last-error-backtrace)]))' '[true true false true "EOF while reading" nil]'
+check '(do (require (quote jolt.nrepl)) (jolt.host/enable-trace!) (jolt.nrepl/evaluate "(defn bt-f [x] (/ x 0)) (defn bt-g [x] (inc (bt-f x)))" "user" {:out (fn [_])}) (let [r1 (jolt.nrepl/evaluate "(bt-g 1)" "user" {:out (fn [_])}) bt1 (jolt.nrepl/last-error-backtrace) r2 (jolt.nrepl/evaluate "(defn broken [x]" "user" {:out (fn [_])})] [(boolean (re-find #"user/bt-f" (:err r1))) (boolean (re-find #"user/bt-g" (:err r1))) (boolean (re-find #"jolt\.nrepl/|jolt\.main/" (:err r1))) (= (:err r1) (str "Divide by zero\n" bt1)) (:err r2) (jolt.nrepl/last-error-backtrace)]))' '[true true false true "EOF while reading, starting at line 1" nil]'
 # A fn eval'd over the connection that fails in a tail call is named the way
 # clojure.main names it, from the frames the trace recovers.
 check '(do (require (quote jolt.nrepl)) (jolt.host/enable-trace!) (jolt.nrepl/evaluate "(defn nf [x] (/ x 0))" "user") (:err-msg (jolt.nrepl/evaluate "(nf 1)" "user")))' '"Execution error (ArithmeticException) at user/nf (REPL:1).\nDivide by zero\n"'
@@ -2832,7 +2866,7 @@ check '(do (require (quote jolt.nrepl)) (boolean (some #(= "pr-str" (clojure.str
 # with eval-error, then done on its own. A read error is wrapped in an
 # ExceptionInfo there, so that is what ex names.
 check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(throw (ex-info \"outer\" {} (ArithmeticException. \"inner\")))" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Execution error (ArithmeticException) at (REPL:1).\ninner\n"} {"ex" "class clojure.lang.ExceptionInfo", "root-ex" "class java.lang.ArithmeticException", "status" ["eval-error"]} {"status" ["done"]}]'
-check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(defn broken [x]" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Syntax error reading source at (REPL:1:17).\nEOF while reading\n"} {"ex" "class clojure.lang.ExceptionInfo", "root-ex" "class java.lang.RuntimeException", "status" ["eval-error"]} {"status" ["done"]}]'
+check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) {"op" "eval" "code" "(defn broken [x]" :reply #(swap! sent conj %)}) (mapv #(into (sorted-map) %) @sent)))' '[{"err" "Syntax error reading source at (REPL:1:17).\nEOF while reading, starting at line 1\n"} {"ex" "class clojure.lang.ExceptionInfo", "root-ex" "class java.lang.RuntimeException", "status" ["eval-error"]} {"status" ["done"]}]'
 check '(do (require (quote jolt.nrepl)) (let [r (jolt.nrepl/evaluate "1\n\n(/ 1 0)" "user")] [(:err r) (:err-msg r) (:ex-class r) (:root-ex-class r)]))' '["Divide by zero" "Execution error (ArithmeticException) at (REPL:3).\nDivide by zero\n" "class java.lang.ArithmeticException" "class java.lang.ArithmeticException"]'
 # Called from a fn that keeps its frame, as an nREPL server's session worker
 # does. evaluate's own frames don't always make it into the trace, so a cut at
@@ -2861,10 +2895,10 @@ check '(do (require (quote jolt.nrepl)) (def seen (atom nil)) (let [r (binding [
 check '(do (require (quote jolt.nrepl)) (nil? jolt.nrepl/*eval-wrapper*))' 'true'
 # eval-string / load-string with a source path, as Compiler.load takes one: the
 # forms carry it as :file and *file* / *source-path* are the path and its name;
-# without one nothing changes. clojure.core/load-string still takes the string
+# without one they are the session's. clojure.core/load-string still takes the string
 # alone. evaluate's :file and the load-file op's file-path go the same way.
 check '(do (jolt.host/eval-string "(defn nes-f [] 1)" "/tmp/nes/a.clj") [(:file (meta (var user/nes-f))) (:line (meta (var user/nes-f))) (jolt.host/eval-string "*file*" "/tmp/nes/a.clj") (jolt.host/eval-string "*source-path*" "/tmp/nes/a.clj")])' '["/tmp/nes/a.clj" 1 "/tmp/nes/a.clj" "a.clj"]'
-check '(do (jolt.host/eval-string "(defn nes-g [] 1)") [(:file (meta (var user/nes-g))) (nil? (jolt.host/eval-string "*file*"))])' '["NO_SOURCE_FILE" true]'
+check '(do (jolt.host/eval-string "(defn nes-g [] 1)") [(:file (meta (var user/nes-g))) (jolt.host/eval-string "*file*")])' '["NO_SOURCE_PATH" "NO_SOURCE_PATH"]'
 check '(do (jolt.host/load-string "(ns nes.b) (defn h [] 2)" "/tmp/nes/b.clj") [(:file (meta (resolve (quote nes.b/h)))) (str *ns*)])' '["/tmp/nes/b.clj" "user"]'
 check '(try (load-string "1" "/tmp/nes/c.clj") :no-throw (catch Throwable _ :arity))' ':arity'
 check '(do (require (quote jolt.nrepl)) (jolt.nrepl/evaluate "(ns nes.d) (defn k [] 3)" "user" {:load true :file "/tmp/nes/d.clj"}) (:file (meta (resolve (quote nes.d/k)))))' '"/tmp/nes/d.clj"'
@@ -2891,6 +2925,13 @@ check '(do (require (quote jolt.nrepl)) (let [stop (with-out-str (def st (jolt.n
 # takes the metadata before the tag, or refuses it (JVM). Not a corpus row: that
 # harness runs without the loader, which applies the readers.
 check '(binding [*data-readers* {(quote my/v) (fn [x] [x]) (quote my/m) (fn [x] (with-meta [x] {:own 1})) (quote my/i) inc}] (mapv (fn [s] (try (load-string s) (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) (ex-message e)))))) ["(meta ^:a #my/v 1)" "(meta (quote ^:a #my/m 1))" "^:a #my/i 1" "^:a #inst \"2020\"" "(meta (quote ^{:b #my/v 2} [1]))"]))' '[{:a true} {:own 1, :a true} "Metadata can only be applied to IMetas" "Metadata can only be applied to IMetas" {:b [2]}]'
+# ...whatever IFn the reader is, and *default-data-reader-fn* gets the tags that have
+# none, but for the built-in ones. What either makes is code.
+check "(binding [*data-readers* (sorted-map 'a/kw :k 'a/map {1 :one} 'a/obj (reify clojure.lang.IFn (invoke [_ x] [:obj x])) 'a/set #{1} 'a/sym 'k 'a/var #'inc 'a/vec [10 20])] (load-string \"[#a/var 1 #a/map 1 #a/set 1 #a/kw {:k 2} #a/sym {k 3} #a/vec 1 #a/obj (+ 1 2) '#a/obj (+ 1 2)]\"))" '[2 :one 1 2 3 20 [:obj 3] [:obj (+ 1 2)]]'
+check "(let [t (fn [s] (try (load-string s) (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) [(.getSimpleName (class e)) (subs (ex-message e) 0 30)])))))] (conj (mapv (fn [r] (binding [*data-readers* {'n r}] (t \"#n 1\"))) [5 \"s\"]) (binding [*default-data-reader-fn* 5] (t \"#zz/a 1\"))))" '[["ClassCastException" "class java.lang.Long cannot be"] ["ClassCastException" "class java.lang.String cannot "] ["ClassCastException" "class java.lang.Long cannot be"]]'
+check "(binding [*default-data-reader-fn* (fn [t v] [:dflt (str t) (class t) v]) *data-readers* {'my/id identity}] (load-string \"[#zz/a 1 '#zz/b x #zz/c #{1} #my/id 7 (inst? #inst \\\"2020\\\") (uuid? #uuid \\\"00000000-0000-0000-0000-000000000001\\\")]\"))" '[[:dflt "zz/a" clojure.lang.Symbol 1] [:dflt "zz/b" clojure.lang.Symbol x] [:dflt "zz/c" clojure.lang.Symbol #{1}] 7 true true]'
+check "(binding [*default-data-reader-fn* (fn [t v] (list 'inc v))] [(load-string \"#zz/a 1\") (load-string \"'#zz/a 1\") (binding [*default-data-reader-fn* {'zz/a :found}] (load-string \"[#zz/a 1 #zz/q 1]\"))])" '[2 (inc 1) [:found 1]]'
+check "(binding [*default-data-reader-fn* (fn [t v] (throw (ex-info \"no\" {:tag t})))] (try (load-string \"#zz/a 1\") (catch Throwable e (loop [e e] (if-let [c (.getCause e)] (recur c) [(ex-message e) (ex-data e)])))))" '["no" {:tag zz/a}]'
 # A diagnostic in text evaluated under a source path shows that text in its
 # snippet, not what the file on disk holds (an editor's unsaved buffer).
 check_loc '(let [f (java.io.File/createTempFile "esnip" ".clj")] (spit f "(ns es)\n\n(defn old-content [] 1)\n") (jolt.host/eval-string "(ns es)\n\n(defn h [] (zqx-snip 1))" (.getPath f)))' ' 3 | (defn h \[\] (zqx-snip 1))'
@@ -2985,6 +3026,70 @@ for how in file stdin; do
     echo "  FAIL: the vars a script may set! ($how)"; echo "    want \`$entry_want\` got \`$got\`"; fails=$((fails + 1)); fi
 done
 rm -rf "$entry_dir"
+# ...and binds them once: for all of a command line's options, and for a REPL's whole
+# session, so what is set! is there for whatever runs after it. *ns* is one of them.
+ev="$(mktemp -d)"; mkdir -p "$ev/src/clojure/spec"
+printf '{:paths ["src"]}\n' > "$ev/deps.edn"
+printf '(set! *print-length* 2)\n' > "$ev/init.clj"
+printf '(println *print-length* (range 5))\n' > "$ev/s.clj"
+cat > "$ev/src/evm.clj" <<'CLJ'
+(ns evm)
+(defn -main [& _]
+  (println *print-length* (range 5))
+  (set! *ns* (create-ns 'zark))
+  (println (str *ns*)))
+CLJ
+cat > "$ev/src/evset.clj" <<'CLJ'
+(ns evset)
+(set! *print-length* 3)
+(alter-var-root #'*data-readers* assoc 'ev/tag (fn [x] [:ev x]))
+(defn -main [& _]
+  (println *print-length* (range 9)))
+CLJ
+printf '%s\n' '(set! *print-length* 2)' '(range 10)' '(set! *warn-on-reflection* true)' '*warn-on-reflection*' \
+  '(set! *unchecked-math* true)' '*unchecked-math*' '(set! *read-eval* false)' '*read-eval*' \
+  "(do (set! *ns* (create-ns 'y.z)) nil)" '(clojure.core/str clojure.core/*ns*)' > "$ev/repl.txt"
+# clojure.spec.alpha is a library: its *explain-out* is bound with the others
+cat > "$ev/src/clojure/spec/alpha.clj" <<'CLJ'
+(ns clojure.spec.alpha)
+(def ^:dynamic *explain-out* println)
+(defn explain [x] (*explain-out* x))
+CLJ
+cat > "$ev/spec.clj" <<'CLJ'
+(require '[clojure.spec.alpha :as s])
+(defn custom [x] (println "custom" x))
+(set! s/*explain-out* custom)
+(s/explain 1)
+(binding [s/*explain-out* prn] (s/explain "b") (set! s/*explain-out* pr) (s/explain "c") (newline))
+@(future (s/explain 2))
+(.join (doto (Thread. #(s/explain 3)) (.start)))
+CLJ
+ev_run() { (cd "$ev" && JOLT_PWD="$ev" "$nr_jolt" "$@" 2>&1); }
+jx_check "an init file's set! reaches the script" '2 (0 1 ...)' "$(ev_run -M -i init.clj s.clj)"
+jx_check "an -e's set! reaches the next" "$(printf '2\n(0 1 ...)')" \
+         "$(ev_run -M -e '(set! *print-length* 2)' -e '(range 5)')"
+jx_check "...and -m, whose -main may set! *ns*" "$(printf '2\n2 (0 1 ...)\nzark')" \
+         "$(ev_run -M -e '(set! *print-length* 2)' -m evm)"
+jx_check "...and -r" "$(printf 'user=> (0 1 ...)\nuser=> ')" \
+         "$(printf '(range 5)\n' | ev_run -M -i init.clj -r | sed 1d)"
+jx_check "set! *ns* in one -e, read in the next" 'zork' \
+         "$(ev_run -M -e "(set! *ns* (create-ns 'zork))" -e '(clojure.core/ns-name clojure.core/*ns*)' | tail -1)"
+jx_check "a set! at a REPL holds for the next entry" \
+         "$(printf 'user=> 2\nuser=> (0 1 ...)\nuser=> true\nuser=> true\nuser=> true\nuser=> true\nuser=> false\nuser=> true\nuser=> nil\ny.z=> "y.z"\ny.z=> ')" \
+         "$(ev_run repl < "$ev/repl.txt" | sed 1d)"
+jx_check "a namespace's top-level set! reaches -main" '3 (0 1 2 ...)' "$(ev_run run -m evset)"
+jx_check "set! of clojure.spec.alpha/*explain-out*" "$(printf 'custom 1\n"b"\n"c"\ncustom 2\n3')" "$(ev_run spec.clj)"
+# a program on stdin is a load in a project too
+ev_stdin="(set! *read-eval* false) (set! *ns* (create-ns 'y.z)) (clojure.core/println (clojure.core/str clojure.core/*ns*) clojure.core/*read-eval*)"
+jx_check "set! *read-eval* and *ns* on stdin, in a project" 'y.z false' "$(printf '%s' "$ev_stdin" | ev_run -)"
+jx_check "...and outside one" 'y.z false' "$(cd "$ev/src" && printf '%s' "$ev_stdin" | "$nr_jolt" - 2>&1)"
+rm -rf "$ev"
+# *ns* is the entry thread's: another may not set it, and one that starts with no
+# bindings has the root of each, *print-namespace-maps*' too
+check "(try @(future (in-ns 'zz)) (catch Exception e (.getMessage (.getCause e))))" '"Can'"'"'t set!: *ns* from non-binding thread"'
+check '(let [p (promise)] (.start (Thread. (fn [] (deliver p (pr-str {:a/b 1 :a/c 2}))))) [@p (pr-str {:a/b 1 :a/c 2})])' '["{:a/b 1, :a/c 2}" "#:a{:b 1, :c 2}"]'
+# an nREPL session keeps what its evals set!, and hands it to a clone
+check '(do (require (quote jolt.nrepl)) (let [sent (atom []) h (var jolt.nrepl/built-in-handler) op (fn [m] (reset! sent []) (h (assoc m :reply #(swap! sent conj %))) @sent) clone (fn [sid] (get (first (op {"op" "clone" "session" sid})) "new-session")) ev (fn [sid code] (some #(get % "value") (op {"op" "eval" "code" code "session" sid}))) a (clone nil)] [(ev a "(set! *print-length* 2)") (ev a "(range 5)") (ev a "(set! *warn-on-reflection* true)") (ev a "*warn-on-reflection*") (ev nil "(range 5)") (let [b (clone a)] [(ev b "(range 5)") (ev b "(set! *print-length* nil)") (ev a "*print-length*")]) *print-length*]))' '["2" "(0 1 ...)" "true" "true" "(0 1 2 3 4)" ["(0 1 ...)" "nil" "2"] nil]'
 check '(do (set! *print-length* 3) [(try (set! *read-eval* false) (catch IllegalStateException _ :no)) (count (get (read-string "{:a [1 2 3 4]}") :a))])' '[:no 4]'
 check "(load-string \"(set! *data-readers* {'e/t (fn [x] [:e x])}) #e/t 5\")" '[:e 5]'
 check "(set! *data-readers* {'e/t (fn [x] [:e x])}) #e/t 5" '[:e 5]'

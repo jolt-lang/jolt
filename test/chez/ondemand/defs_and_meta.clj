@@ -42,3 +42,8 @@
   (println "add-one" (:doc m-add) (:tag-a m-add) (:arglists m-add))
   (println "multi-meta" (:doc m-multi) (:pre-attr m-multi) (:post-attr m-multi) (:arglists m-multi))
   (println "helper" (:private m-priv) (:doc m-priv) (:arglists m-priv)))
+
+;; a literal's metadata is evaluated, and a quoted one's is not
+(let [x 5]
+  (println "literals" (map #(:a (meta %)) [^{:a (inc x)} [] ^{:a (inc x)} {} ^{:a (inc x)} #{} ^{:a (inc x)} ()])
+           (:a (meta '^{:a (inc x)} ())) (identical? () ())))

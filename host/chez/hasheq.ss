@@ -413,8 +413,11 @@
 
 ;; BigInteger.hashCode — java.math.BigInteger.hashCode() for exact integers
 ;; that don't fit in 64-bit. Iterates 32-bit magnitude limbs (big-endian),
-;; accumulating h = 31*h + limb with int32 wrapping, then multiplies by signum.
+;; accumulating h = 31*h + limb with int32 wrapping, then multiplies by signum: an int
+;; is its own.
 (define (big-integer-hashcode x)
+  (if (and (fixnum? x) (<= -2147483647 x 2147483647)) x (big-integer-hashcode/limbs x)))
+(define (big-integer-hashcode/limbs x)
   (let* ((signum (cond ((< x 0) -1) ((= x 0) 0) (else 1)))
          (mag (abs x)))
     (if (= mag 0)
@@ -768,25 +771,6 @@
         h)
       (begin (enable-interrupts) (jolt-identity-hasheq/locked p))))
 (define (procedure-hasheq p) (jolt-identity-hasheq p))
-;; Pin a procedure's identity hash to a value chosen by the caller, before
-;; anything asks for one. A deftype/defrecord type token is = to its Class (they
-;; are one object on the JVM), so it has to HASH like it too, and the fast path
-;; above may not grow a probe for that — procedures are in hash-fast-probes
-;; precisely so no arm can claim one, and adding a second weak-table lookup to
-;; every procedure hash would tax the fn-keyed-map path to fix a rare case.
-;; Seeding the table the fast path already reads costs the hot path nothing.
-;; A content-derived seed also travels better than the counter: it is the same
-;; number in the next process, where a counter-assigned id is not.
-(define (jolt-identity-hasheq-seed! p h)
-  (disable-interrupts)
-  (if (proc-hasheq-claim!)
-      (begin
-        (unless (hashtable-ref proc-hasheq-tbl p #f)
-          (hashtable-set! proc-hasheq-tbl p h))
-        (proc-hasheq-release!)
-        (enable-interrupts))
-      (begin (enable-interrupts) (jolt-identity-hasheq-seed! p h))))
-
 ;; pvec hasheq, cached in the field the record has carried since chez-pvec-v3
 ;; (mk-pvec inits it 0 = unset; pvec-with-ent already forwards it) but nothing
 ;; ever FILLED: every (hash v) re-walked the vector through a freshly allocated
@@ -795,7 +779,7 @@
 ;; The 0-means-unset convention shares pmap's one-in-2^32 flaw: a content whose
 ;; hash IS 0 recomputes per call, harmlessly.
 (define (pvec-hasheq-cached p)
-  (let ((c (pvec-hasheq p)))
+  (let ((c (hash-slot-hasheq (pvec-hasheq p))))
     (if (and (fixnum? c) (not (fx=? c 0)))
         c
         (let* ((n (pvec-cnt p)) (tail (pvec-tail p))
@@ -804,7 +788,7 @@
                (h (if (and (fx=? n 2) (fx=? (vector-length tail) 2))
                       (entry-hasheq (vector-ref tail 0) (vector-ref tail 1))
                       (pvec-hasheq-leaves p n))))
-          (pvec-hasheq-set! p h)
+          (pvec-hasheq-set! p (hash-slot-with-hasheq (pvec-hasheq p) h))
           h))))
 
 (define (pvec-hasheq-leaves p n)
@@ -831,15 +815,25 @@
 ;; hash-ordered recurses into elements, and a seq of seqs re-enters.
 (define seq-hasheq-tbl (make-weak-eq-hashtable))
 (define seq-hasheq-mu (make-mutex))
+;; Its values are what a collection's hasheq slot holds (values.ss hash-slot-hasheq).
+(define (seq-hash-slot x) (jolt-with-mutex seq-hasheq-mu (hashtable-ref seq-hasheq-tbl x 0)))
+(define (seq-hash-slot! x with h)
+  (jolt-with-mutex seq-hasheq-mu
+    (hashtable-set! seq-hasheq-tbl x (with (hashtable-ref seq-hasheq-tbl x 0) h)))
+  h)
 (define (seq-hasheq-cached x)
   (if (or (cseq? x) (jolt-lazyseq? x))
-      (or (jolt-with-mutex seq-hasheq-mu (hashtable-ref seq-hasheq-tbl x #f))
-          (let ((h (let ((s (jolt-seq x)))
-                     (seq-hash-refuse-unbounded! s)
-                     (hash-ordered s))))
-            (jolt-with-mutex seq-hasheq-mu (hashtable-set! seq-hasheq-tbl x h))
-            h))
+      (let ((c (hash-slot-hasheq (seq-hash-slot x))))
+        (if (not (eqv? c 0)) c
+            (seq-hash-slot! x hash-slot-with-hasheq
+                            (let ((s (jolt-seq x)))
+                              (seq-hash-refuse-unbounded! s)
+                              (hash-ordered s)))))
       (hash-ordered (jolt-seq x))))
+;; Its hashCode, which COMPUTE answers when it is not known.
+(define (seq-hashcode-cached x compute)
+  (or (hash-slot-hashcode (seq-hash-slot x))
+      (seq-hash-slot! x hash-slot-with-hashcode (compute))))
 
 (define (jolt-hasheq x)
   ;; Fast path for the most common types (matching Util.hasheq order).
@@ -931,12 +925,13 @@
     ;; Collections (map/set) → hashUnordered (Murmur3.hashUnordered)
     ((pmap? x) (pmap-hasheq-cached x))
     ((pset? x)
-     (or (and (not (= 0 (pset-hasheq x))) (pset-hasheq x))
-         (let ((h (mix-coll-hash
-                   (pset-fold x (lambda (e acc) (add32 acc (hasheq/inline e))) 0)
-                   (pset-count x))))
-           (pset-hasheq-set! x h)
-           h)))
+     (let ((c (hash-slot-hasheq (pset-hasheq x))))
+       (if (not (= 0 c)) c
+           (let ((h (mix-coll-hash
+                     (pset-fold x (lambda (e acc) (add32 acc (hasheq/inline e))) 0)
+                     (pset-count x))))
+             (pset-hasheq-set! x (hash-slot-with-hasheq (pset-hasheq x) h))
+             h))))
     ((procedure? x) (procedure-hasheq x))   ; direct fallback callers too
     ;; every earlier route and both arm registries have already passed on x
     ((and (record? x) (not (eq-arm-claims? x))) (jolt-identity-hasheq x))

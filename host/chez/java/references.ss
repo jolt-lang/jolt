@@ -1,6 +1,6 @@
-;; java.lang.ref on Chez: SoftReference, WeakReference, ReferenceQueue, and the
-;; collection wakeup they share with java.lang.ref.Cleaner (cleaner.ss, loaded
-;; after this file).
+;; java.lang.ref on Chez: SoftReference, WeakReference, PhantomReference,
+;; ReferenceQueue, and the collection wakeup they share with java.lang.ref.Cleaner
+;; (cleaner.ss, loaded after this file).
 ;;
 ;; Real GC reclamation via Chez's generational collector: the referent is held
 ;; through a weak pair (collected once otherwise unreachable, leaving the bwp
@@ -109,8 +109,10 @@
 ;; refs as a front/rear two-list queue (rq-add! is one cons; the old single list
 ;; was re-copied per append, O(n^2) across a mass eviction's pump), and the
 ;; condition a blocked remove() waits on.
-;; reference state: #(weak-pair queue status). The status is where the reference
-;; is on its one trip through its queue, the JVM's Reference.queue states:
+;; reference state: #(weak-pair queue status proxy). PROXY is the proxy that stands
+;; over the reference, which is then what the queue hands out, or #f. The status is
+;; where the reference is on its one trip through its queue, the JVM's Reference.queue
+;; states:
 ;;   #f        not enqueued yet: the collector enqueues it when its referent goes
 ;;   cleared   cleared by the program (.clear) before that: the collector no
 ;;             longer enqueues it, as on the JVM, where a cleared reference has no
@@ -163,7 +165,7 @@
           (let ((r (car l)))
             (vector-set! st 1 (cdr l))
             (reference-status-set! r 'dequeued)
-            r)))))
+            (or (vector-ref (jhost-state r) 3) r))))))
 (define (rq-poll q) (jolt-with-mutex (rq-mutex-of q) (rq-take! q)))
 ;; ---- the reference handler ----
 ;; The JVM's Reference Handler thread, cut down to what a blocked remove() needs.
@@ -201,7 +203,7 @@
         ;; and never touches a jolt value, so it is no second mutator and must
         ;; not put the process on the multi-threaded paths (lazy-bridge.ss
         ;; fork-thread-dormant; the Cleaner daemon is forked the same way).
-        (fork-thread-dormant
+        (fork-runtime-thread-dormant
           (lambda ()
             (let loop ()
               (wait)
@@ -263,18 +265,27 @@
 ;; same contract: the compiler may not drop obj before this point.
 (register-class-statics! "java.lang.ref.Reference"
   (list (cons "reachabilityFence" (lambda (obj) (keep-live obj) jolt-nil))))
-;; Each reference class has its own tag (class-hierarchy.ss maps the tag to the
-;; class), sharing one method table: the two differ only in the class they
-;; report, and a WeakReference used to report as a SoftReference.
+;; Each reference class has its own tag (class-hierarchy.ss maps the tag to the class).
+;; They have one set of methods, but for a PhantomReference's get.
 (define (make-reference tag v rest)
   (let* ((rq (if (pair? rest) (car rest) jolt-nil))
-         (ref (make-jhost tag (vector (weak-cons v #f) rq #f))))
+         (ref (make-jhost tag (vector (weak-cons v #f) rq #f #f))))
     (when (a-ref-queue? rq) ((rq-guardian-of rq) v ref))   ; fire on the referent's collection
     ref))
 (for-each (lambda (nm) (register-class-ctor! nm (lambda (v . rest) (make-reference "soft-ref" v rest))))
           '("SoftReference" "java.lang.ref.SoftReference"))
 (for-each (lambda (nm) (register-class-ctor! nm (lambda (v . rest) (make-reference "weak-ref" v rest))))
           '("WeakReference" "java.lang.ref.WeakReference"))
+(for-each (lambda (nm)
+            (register-class-ctor! nm
+              (case-lambda
+                ((v rq) (make-reference "phantom-ref" v (list rq)))
+                (_ (throw-no-ctor "java.lang.ref.PhantomReference")))))
+          '("PhantomReference" "java.lang.ref.PhantomReference"))
+(define reference-tags '("weak-ref" "soft-ref" "phantom-ref"))
+(for-each (lambda (tag)
+            (proxy-attach-hook! tag (lambda (base proxy) (vector-set! (jhost-state base) 3 proxy))))
+          reference-tags)
 ;; the referent, or nil once cleared — by the program or by the collector
 (define (reference-referent self)
   (let ((r (car (vector-ref (jhost-state self) 0))))
@@ -311,16 +322,18 @@
          (jolt-with-mutex (rq-mutex-of rq)
            (rq-pump! rq)
            (eq? (reference-status self) 'enqueued)))))
-(register-host-methods! "weak-ref"
-  (list (cons "get" reference-referent)
-        (cons "clear" reference-clear!)
-        ;; Reference.refersTo(obj): identity against the referent, so a cleared
-        ;; reference refers to null — the JDK 16 spelling of "is it still x"
-        ;; that avoids strengthening the referent the way get() does.
-        (cons "refersTo" (lambda (self x) (eq? (reference-referent self) x)))
-        (cons "isEnqueued" reference-enqueued?)
-        (cons "enqueue" reference-enqueue!)))
-(alias-host-methods! "soft-ref" "weak-ref")
+(for-each
+  (lambda (tag)
+    (register-host-methods! tag
+      (list (cons "get" (if (string=? tag "phantom-ref") (lambda (self) jolt-nil) reference-referent))
+            (cons "clear" reference-clear!)
+            ;; Reference.refersTo(obj): identity against the referent, so a cleared
+            ;; reference refers to null — the JDK 16 spelling of "is it still x"
+            ;; that avoids strengthening the referent the way get() does.
+            (cons "refersTo" (lambda (self x) (eq? (reference-referent self) x)))
+            (cons "isEnqueued" reference-enqueued?)
+            (cons "enqueue" reference-enqueue!))))
+  reference-tags)
 (define (make-ref-queue . _) (make-jhost "ref-queue" (vector (make-guardian) '() '() (make-mutex) (jolt-make-cv))))
 (for-each (lambda (nm) (register-class-ctor! nm make-ref-queue))
           '("ReferenceQueue" "java.lang.ref.ReferenceQueue"))

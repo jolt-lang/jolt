@@ -56,12 +56,15 @@
 (define (kd-render expr)
   (let ((sink (open-output-string)))
     (guard (e (#t (string-append "throws " (kd-simple-name e))))
+      ;; under the vars clojure.main binds, as certify.clj's half runs.
       ;; jolt-pr-str1 is pr-str: readable, and "nil" for nil. NOT jolt-repl-str
       ;; (the -e printer), which renders nil as the empty string and would make
       ;; every nil-valued entry disagree with the JVM half for no real reason.
-      (jolt-pr-str1
-        (parameterize ((current-output-port sink))
-          (jolt-compile-eval (string-append "(do " expr ")") "user"))))))
+      (jolt-with-entry-vars
+        (lambda ()
+          (jolt-pr-str1
+            (parameterize ((current-output-port sink))
+              (jolt-compile-eval (string-append "(do " expr ")") "user"))))))))
 
 ;; Every :category in use must have a :legend line. A category is how a reader
 ;; decides whether a divergence is deliberate, and one with no legend entry says

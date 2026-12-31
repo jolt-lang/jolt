@@ -11,8 +11,8 @@
        (cond
          ((not k) v)
          ((eq? k #t) (jolt-rec-dbl v))
-         ((fixnum? v) v)
-         (else (jolt->fx v)))))))
+         ((eq? k 'long) (if (fixnum? v) v (jolt->fx v)))
+         (else (k v)))))))
 
 (define-syntax jrec-prim-fits?
   (syntax-rules ()
@@ -21,7 +21,8 @@
        (cond
          ((not k) #t)
          ((eq? k #t) (flonum? v))
-         (else (fixnum? v)))))))
+         ((eq? k 'long) (fixnum? v))
+         (else #f))))))
 
 (define-syntax jrec-flag-coerce
   (syntax-rules ()
@@ -451,28 +452,6 @@
 (define chez-deftype-tag-set
   (make-hashtable string-hash string=?))
 
-(define chez-deftype-ctor-tag-box
-  (box (make-weak-eq-hashtable)))
-
-(define chez-deftype-ctor-tag-mu (make-mutex))
-
-(define (deftype-ctor-tag p)
-  (hashtable-ref (unbox chez-deftype-ctor-tag-box) p #f))
-
-(define (deftype-ctor-tag-set! ctor tag)
-  (jolt-identity-hasheq-seed! ctor (jolt-hash tag))
-  (jolt-with-mutex
-    chez-deftype-ctor-tag-mu
-    (let ((t (hashtable-copy
-               (unbox chez-deftype-ctor-tag-box)
-               #t)))
-      (hashtable-set! t ctor tag)
-      (set-box! chez-deftype-ctor-tag-box t))))
-
-(define (mm-dispatch-val-canon dval)
-  (let ((tag (and (procedure? dval) (deftype-ctor-tag dval))))
-    (if tag (jolt-class-for tag) dval)))
-
 (define chez-simple-name-tag
   (make-hashtable string-hash string=?))
 
@@ -528,15 +507,13 @@
 (define (jrec-collection? x)
   (and (jrec? x)
        (or (jrec-record? x)
-           (let ((tag (jrec-rtag x)))
-             (or (find-method-any-protocol tag "cons")
-                 (find-method-any-protocol tag "first"))))
+           (jrec-type-isa? x "clojure.lang.IPersistentCollection"))
        #t))
 
 (define (jrec-maplike? x)
   (and (jrec? x)
        (or (jrec-record? x)
-           (find-method-any-protocol (jrec-rtag x) "without"))
+           (jrec-type-isa? x "clojure.lang.IPersistentMap"))
        #t))
 
 (define jolt-deftype-kw (keyword "jolt" "deftype"))
@@ -557,15 +534,53 @@
        (cond
          ((string=? t "double") #t)
          ((string=? t "long") 'long)
+         ((assoc t jolt-field-casts) => cdr)
          (else #f))))
+
+(define (field-number v)
+  (if (or (char? v) (jsurr? v)) (jolt-num-cast-throw v) v))
+
+(define (jolt-rec-int v) (jolt-int-cast (field-number v)))
+
+(define (jolt-rec-short v)
+  (jolt-short-cast (field-number v)))
+
+(define (jolt-rec-byte v) (jolt-byte-cast (field-number v)))
+
+(define (jolt-rec-float v) (jolt-float (field-number v)))
+
+(define (jolt-rec-char v)
+  (if (jolt-char-pred? v)
+      v
+      (jolt-cast-throw
+        v
+        "java.lang.Character"
+        (jolt-null-invoke "java.lang.Character.charValue()" "x"))))
+
+(define (jolt-rec-boolean v)
+  (if (boolean? v)
+      v
+      (jolt-cast-throw
+        v
+        "java.lang.Boolean"
+        (jolt-null-invoke "java.lang.Boolean.booleanValue()" "x"))))
+
+(define jolt-field-casts
+  (list (cons "int" jolt-rec-int) (cons "short" jolt-rec-short)
+    (cons "byte" jolt-rec-byte) (cons "float" jolt-rec-float)
+    (cons "char" jolt-rec-char)
+    (cons "boolean" jolt-rec-boolean)))
 
 (define chez-type-fields-tbl
   (make-hashtable string-hash string=?))
 
+(define (chez-type-fields cls)
+  (jolt-with-mutex
+    rec-tbl-mu
+    (hashtable-ref chez-type-fields-tbl cls '())))
+
 (define (chez-type-field cls nm)
-  (let ((es (jolt-with-mutex
-              rec-tbl-mu
-              (hashtable-ref chez-type-fields-tbl cls '()))))
+  (let ((es (chez-type-fields cls)))
     (or (assoc nm es)
         (and (pair? es)
              (let ((m (class-munge-name nm)))
@@ -709,8 +724,7 @@
   (cond
     ((or (not tag) (jolt-nil-t? tag)) jolt-nil)
     ((string=? tag "num") "num")
-    ((string=? tag "double") "double")
-    ((string=? tag "long") "long")
+    ((chez-prim-tag? tag) tag)
     ((or (string=? tag "String")
          (string=? tag "java.lang.String"))
      "str")
@@ -916,19 +930,11 @@
                 jrec-absent
                 (jolt-get ext k jrec-absent))))
     (if (eq? v jrec-absent)
-        (let ((ifc (jrdesc-ifc/i coll)))
+        (let ((lookup (vector-ref (jrdesc-ifc/i coll) 6)))
           (cond
-            ((vector-ref ifc 14) d)
-            ((vector-ref ifc 6) =>
-             (lambda (va) (jrec-call-valat va coll k d)))
-            ((find-method-any-protocol (jrec-rtag coll) "valAt") =>
-             (lambda (m) (jolt-invoke m coll k d)))
-            ((find-method-any-protocol (jrec-rtag coll) "get") =>
-             (lambda (m)
-               (let ((r (jolt-invoke m coll k))) (if (jolt-nil? r) d r))))
-            ((declares-iface? coll "clojure.lang.ILookup")
-             (abstract-method-throw coll "valAt"))
-            (else d)))
+            ((not lookup) d)
+            ((pair? lookup) (jrec-call-valat lookup coll k d))
+            (else (lookup coll k d))))
         v)))
 
 (define (jrec-field r k) (jrec-lookup r k jolt-nil))
@@ -1173,6 +1179,13 @@
       (jolt-str-join-comma (jolt-limited-list-strs entry-strs))
       "}")))
 
+(define-record-type jreify
+  (fields methods protos delegate (mutable cname) meta layout
+    env)
+  (nongenerative chez-jreify-v5))
+
+(register-code-value! jreify?)
+
 (define-syntax jrec-methods
   (syntax-rules () ((_ x) (vector-ref (jrdesc-ifc/i x) 12))))
 
@@ -1320,17 +1333,19 @@
        (let ((h (if (vector-ref ifc 3)
                     (jrec-hash x)
                     (jolt-identity-hasheq x))))
-         (jrec-hasheq-set! x h)
+         (jrec-hasheq-set!
+           x
+           (hash-slot-with-hasheq (jrec-hasheq x) h))
          h)))))
 
 (define (jrec-hasheq-fast x)
-  (let ((h (jrec-hasheq x)))
+  (let ((h (hash-slot-hasheq (jrec-hasheq x))))
     (if (eqv? h 0) (jrec-hasheq-slow x) h)))
 
 (define jrec-cl rec-coll-method)
 
 (define (jrec-declares? x interface)
-  (and (jrec? x) (jch-isa? (jrec-tag x) interface)))
+  (and (jrec? x) (jch-isa? (jrec-rtag x) interface)))
 
 (define jrdesc-ifc-tbl (make-weak-eq-hashtable))
 
@@ -1347,68 +1362,205 @@
   (syntax-rules ()
     ((_) (fx+ jch-graph-epoch jolt-proto-epoch))))
 
+(define core-method-ifaces
+  (let ((t (make-hashtable string-hash string=?)))
+    (for-each
+      (lambda (row)
+        (for-each
+          (lambda (name) (hashtable-set! t name (cdr row)))
+          (car row)))
+      '((("count") "clojure.lang.Counted")
+        (("seq") "clojure.lang.Seqable")
+        (("first" "next" "more") "clojure.lang.ISeq")
+        (("cons" "empty" "equiv")
+          "clojure.lang.IPersistentCollection")
+        (("hasheq") "clojure.lang.IHashEq")
+        (("valAt") "clojure.lang.ILookup")
+        (("nth") "clojure.lang.Indexed")
+        (("peek" "pop") "clojure.lang.IPersistentStack")
+        (("rseq") "clojure.lang.Reversible")
+        (("assoc") "clojure.lang.Associative")
+        (("entryAt")
+          "clojure.lang.Associative"
+          "clojure.lang.ITransientAssociative2")
+        (("assocEx" "without") "clojure.lang.IPersistentMap")
+        (("disjoin") "clojure.lang.IPersistentSet")
+        (("contains")
+          "clojure.lang.IPersistentSet"
+          "java.util.Set"
+          "clojure.lang.ITransientSet")
+        (("containsKey")
+          "clojure.lang.Associative"
+          "java.util.Map"
+          "clojure.lang.ITransientAssociative2")
+        (("asTransient") "clojure.lang.IEditableCollection")
+        (("reduce") "clojure.lang.IReduceInit")
+        (("kvreduce") "clojure.lang.IKVReduce")
+        (("invoke" "applyTo") "clojure.lang.IFn")
+        (("deref")
+          "clojure.lang.IDeref"
+          "clojure.lang.IBlockingDeref")
+        (("isRealized") "clojure.lang.IPending")
+        (("meta") "clojure.lang.IMeta")
+        (("withMeta") "clojure.lang.IObj")
+        (("iterator") "java.lang.Iterable")
+        (("hasNext") "java.util.Iterator")
+        (("size") "java.util.Collection" "java.util.Map")
+        (("isEmpty" "containsValue" "keySet" "values" "entrySet")
+          "java.util.Map")
+        (("length" "charAt") "java.lang.CharSequence")
+        (("compareTo") "java.lang.Comparable")
+        (("compare") "java.util.Comparator")
+        (("getName" "getNamespace") "clojure.lang.Named")
+        (("chunkedFirst" "chunkedMore" "chunkedNext")
+          "clojure.lang.IChunkedSeq")
+        (("getData") "clojure.lang.IExceptionInfo")))
+    t))
+
+(define (abstract-core-method name argc isa?)
+  (and (exists
+         (lambda (i)
+           (and (if argc
+                    (iface-abstract-method? i name (fx- argc 1))
+                    (pair?
+                      (row-arities
+                        (hashtable-ref iface-abstract-methods i " ")
+                        name)))
+                (isa? i)))
+         (hashtable-ref core-method-ifaces name '()))
+       (lambda (x . _) (abstract-method-throw x name))))
+
 (define (rtag-method rtag name argc)
-  (find-method-any-protocol-arity rtag name argc))
+  (let ((es (tmi-entries rtag name)))
+    (and (pair? es)
+         (let ((ifaces (hashtable-ref core-method-ifaces name #f)))
+           (define (pick ok?)
+             (let ((e (find
+                        (lambda (e)
+                          (and (or (not argc) (proc-accepts? (cdr e) argc))
+                               (ok? (car e))))
+                        es)))
+               (and e (cdr e))))
+           (if ifaces
+               (or (pick (lambda (head) (head-in-ifaces? head ifaces)))
+                   (and (tag-declares-iface? rtag ifaces)
+                        (pick (lambda (head) #t))))
+               (pick (lambda (head) #t)))))))
+
+(define (head-in-ifaces? head ifaces)
+  (and (not (proto-key-qualified? head))
+       (or (exists (lambda (i) (jch-isa? head i)) ifaces)
+           (not (jch-known? head)))))
+
+(define (rtag-core-method rtag name argc)
+  (or (rtag-method rtag name argc)
+      (abstract-core-method
+        name
+        argc
+        (lambda (i)
+          (and (tag-declares-iface? rtag (list i))
+               (not (and (hashtable-ref chez-record-type-tbl rtag #f)
+                         (exists
+                           (lambda (r) (jch-isa? r i))
+                           record-ifaces))))))))
+
+(define (tag-lookup rtag)
+  (define (is? iface)
+    (or (jch-isa? rtag iface)
+        (tag-declares-iface? rtag (list iface))))
+  (define (own name argc)
+    (find-method-any-protocol-arity rtag name argc))
+  (let ((m3 (rtag-method rtag "valAt" 3))
+        (m2 (rtag-method rtag "valAt" 2)))
+    (cond
+      ((or m3 m2) (cons m3 m2))
+      ((is? "clojure.lang.ILookup")
+       (lambda (x k d) (abstract-method-throw x "valAt")))
+      (else (lookup-from is? own)))))
+
+(define (lookup-from is? own)
+  (define (through member)
+    (let ((get (own "get" 2)) (has? (own member 2)))
+      (lambda (x k d)
+        (cond
+          ((and (not (jolt-nil? d))
+                (not (jolt-truthy?
+                       (if has?
+                           (jolt-invoke has? x k)
+                           (abstract-method-throw x member)))))
+           d)
+          (get (jolt-invoke get x k))
+          (else (abstract-method-throw x "get"))))))
+  (cond
+    ((is? "java.util.Map") (through "containsKey"))
+    ((or (is? "clojure.lang.IPersistentSet")
+         (is? "clojure.lang.ITransientSet"))
+     (through "contains"))
+    (else #f)))
+
+(define (coll-print-shape is?)
+  (cond
+    ((is? "clojure.lang.ISeq") 'seq)
+    ((is? "clojure.lang.IPersistentVector") 'vec)
+    ((is? "clojure.lang.IPersistentSet") 'set)
+    ((is? "clojure.lang.IPersistentMap") 'map)
+    ((is? "java.util.Map") 'jmap)
+    ((is? "java.util.RandomAccess") 'jvec)
+    ((is? "java.util.List") 'jlist)
+    ((is? "java.util.Set") 'jset)
+    (else #f)))
 
 (define (jrdesc-derive-ifc d record?)
   (let ((tag (jrdesc-tag d))
         (rtag (jrdesc-rtag d))
-        (epoch (jrdesc-ifc-epoch)))
+        (epoch (let ((e (jrdesc-ifc-epoch))) (epoch-read-fence) e)))
     (vector epoch
       (and (not record?)
-           (cond
-             ((jch-isa? tag "clojure.lang.ISeq") 'seq)
-             ((jch-isa? tag "clojure.lang.IPersistentVector") 'vec)
-             ((jch-isa? tag "clojure.lang.IPersistentSet") 'set)
-             ((jch-isa? tag "clojure.lang.IPersistentMap") 'map)
-             ((jch-isa? tag "java.util.Map") 'jmap)
-             ((jch-isa? tag "java.util.RandomAccess") 'jvec)
-             ((jch-isa? tag "java.util.List") 'jlist)
-             ((jch-isa? tag "java.util.Set") 'jset)
-             (else #f)))
-      (jch-isa? tag "java.lang.CharSequence") record?
+           (coll-print-shape (lambda (iface) (jch-isa? rtag iface))))
+      (jch-isa? rtag "java.lang.CharSequence") record?
       (and (not record?)
            (tag-declares-iface? rtag jrec-coll-ifaces))
-      #f
-      (and (not record?)
-           (let ((m3 (rtag-method rtag "valAt" 3))
-                 (m2 (rtag-method rtag "valAt" 2)))
-             (and (or m3 m2) (cons m3 m2))))
+      (make-weak-eq-hashtable)
+      (if record?
+          (let ((m3 (rtag-method rtag "valAt" 3))
+                (m2 (rtag-method rtag "valAt" 2)))
+            (and (or m3 m2) (cons m3 m2)))
+          (tag-lookup rtag))
       (make-weak-eq-hashtable) (make-weak-eq-hashtable)
       (make-weak-eq-hashtable) (make-weak-eq-hashtable)
       (make-weak-eq-hashtable)
-      (let ((equiv (rtag-method rtag "equiv" 2)))
+      (let ((equiv (rtag-core-method rtag "equiv" 2)))
         (vector equiv (rtag-method rtag "equals" 2)
           (and (or record?
                    equiv
-                   (jch-isa? tag "clojure.lang.IPersistentCollection"))
+                   (jch-isa? rtag "clojure.lang.IPersistentCollection"))
                #t)
           (and (not record?)
-               (or (jch-isa? tag "clojure.lang.Sequential")
-                   (jch-isa? tag "java.util.List"))
+               (or (jch-isa? rtag "clojure.lang.Sequential")
+                   (jch-isa? rtag "java.util.List"))
                #t)
-          (and (jch-isa? tag "java.util.Map")
-               (or (not (jch-isa? tag "clojure.lang.IPersistentMap"))
-                   (jch-isa? tag "clojure.lang.MapEquivalence"))
+          (and (jch-isa? rtag "java.util.Map")
+               (or (not (jch-isa? rtag "clojure.lang.IPersistentMap"))
+                   (jch-isa? rtag "clojure.lang.MapEquivalence"))
                #t)
-          (and (jch-isa? tag "java.util.Set") #t)
-          (or (rtag-method rtag "hasheq" 1)
+          (and (jch-isa? rtag "java.util.Set") #t)
+          (or (rtag-core-method rtag "hasheq" 1)
               (rtag-method rtag "hashCode" 1))
           (rtag-method rtag "seq" 1) (rtag-method rtag "peek" 1)
           (rtag-method rtag "pop" 1) (rtag-method rtag "assoc" 3)
           (rtag-method rtag "toString" 1)))
       (make-weak-eq-hashtable)
       (and record?
-           (not (jch-isa? tag "java.lang.CharSequence"))
+           (not (jch-isa? rtag "java.lang.CharSequence"))
            (not (exists
-                  (lambda (nm) (find-method-any-protocol rtag nm))
+                  (lambda (nm) (rtag-method rtag nm #f))
                   jrec-map-method-names))
            (not (exists
                   (lambda (p) (find-protocol-method rtag (car p) (cdr p)))
                   jrec-reduce-protocols)))
       (hashtable-ref chez-record-prim-tbl tag #f)
-      (let ((m (find-method-any-protocol rtag "meta"))
-            (w (find-method-any-protocol rtag "withMeta")))
+      (let ((m (rtag-core-method rtag "meta" 1))
+            (w (rtag-core-method rtag "withMeta" 2)))
         (and (or m w) (cons m w)))
       (or record?
           (not (hashtable-ref chez-deftype-tag-set tag #f))))))
@@ -1467,12 +1619,29 @@
   (let* ((t (vector-ref (jrdesc-ifc-of x) 7))
          (hit (hashtable-ref t method 'none)))
     (if (eq? hit 'none)
-        (let ((m (find-method-any-protocol (jrec-rtag x) method)))
+        (let ((m (rtag-core-method (jrec-rtag x) method #f)))
           (jolt-with-mutex
             jrdesc-ifc-mutex
             (hashtable-set! t method m))
           m)
         hit)))
+
+(define (jrec-method/args x method nargs)
+  (let* ((t (vector-ref (jrdesc-ifc-of x) 5))
+         (hit (assv nargs (hashtable-ref t method '()))))
+    (if hit
+        (cdr hit)
+        (let ((m (or (rtag-method (jrec-rtag x) method nargs)
+                     (and iface-default-hook
+                          (iface-default-hook x method (fx- nargs 1)))
+                     (rtag-core-method (jrec-rtag x) method nargs))))
+          (jolt-with-mutex
+            jrdesc-ifc-mutex
+            (hashtable-set!
+              t
+              method
+              (cons (cons nargs m) (hashtable-ref t method '()))))
+          m))))
 
 (define (jrec-proto-method x proto method)
   (let* ((t (vector-ref (jrdesc-ifc-of x) 7))
@@ -1494,10 +1663,9 @@
   (let* ((t (vector-ref (jrdesc-ifc-of x) 11))
          (hit (hashtable-ref t iface 'none)))
     (if (eq? hit 'none)
-        (let* ((tag (jrec-tag x))
-               (ans (or (jrec-declares-class? (jrec-rtag x) iface)
-                        (and (not (retired-own-class? iface x))
-                             (jch-isa? tag iface)))))
+        (let* ((rtag (jrec-rtag x))
+               (ans (or (jrec-declares-class? rtag iface)
+                        (jch-isa? rtag iface))))
           (jolt-with-mutex
             jrdesc-ifc-mutex
             (hashtable-set! t iface ans))
@@ -1541,18 +1709,19 @@
               (cons (cons nargs m) (hashtable-ref t method '()))))
           m))))
 
-(define (jrec-charseq? x)
-  (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 2)))
+(define (own-charseq? x)
+  (cond
+    ((jrec? x) (vector-ref (jrdesc-ifc-of x) 2))
+    ((jreify? x) (reify-isa? x "java.lang.CharSequence"))
+    (else #f)))
 
-(define (jrec-charseq-method x name)
-  (and (jrec-charseq? x) (jrec-cl x name)))
+(define (own-charseq-method x name)
+  (and (own-charseq? x) (iface-method x name #f)))
 
-(define (jrec-charseq-length-method x)
-  (or (jrec-cl x "length")
-      (abstract-method-throw x "length")))
-
-(define (jrec-charseq->seq x len charat)
-  (let ((n (->idx (jolt-invoke len x))))
+(define (own-charseq->seq x)
+  (let ((n (->idx
+             (jolt-invoke (own-charseq-method x "length") x)))
+        (charat (own-charseq-method x "charAt")))
     (let build ((i 0))
       (if (fx>=? i n)
           jolt-nil
@@ -1560,15 +1729,12 @@
             (jolt-invoke charat x i)
             (lambda () (build (fx+ i 1))))))))
 
-(define (jrec-charseq->string x)
+(define (own-charseq->string x)
   (cond
-    ((jrec-charseq-method x "toString") =>
+    ((own-charseq-method x "toString") =>
      (lambda (m) (jolt-need-str (jolt-invoke m x))))
-    ((jrec-charseq-method x "charAt") =>
-     (lambda (m)
-       (list->string
-         (seq->list
-           (jrec-charseq->seq x (jrec-charseq-length-method x) m)))))
+    ((own-charseq? x)
+     (list->string (seq->list (own-charseq->seq x))))
     (else #f)))
 
 (define jrec-coll-ifaces
@@ -1596,10 +1762,10 @@
   (cond
     ((jrec? v)
      (if nargs
-         (jrec-method-arity v method nargs)
+         (jrec-method/args v method nargs)
          (jrec-method v method)))
     ((jreify? v)
-     (or (reify-method-ref v method)
+     (or (reify-core-method v method)
          (and abstract-class-method-hook
               (string=? method "iterator")
               (abstract-class-method-hook v method))))
@@ -1615,6 +1781,26 @@
     (fx+ (jrdesc-nfields (jrec-desc r))
          (if (jolt-nil? ext) 0 (jolt-count ext)))))
 
+(define (count-from x)
+  (define (is? iface)
+    (if (jrec? x)
+        (jrec-type-isa? x iface)
+        (reify-isa? x iface)))
+  (cond
+    ((is? "clojure.lang.IPersistentCollection") count-by-seq)
+    ((is? "java.lang.CharSequence")
+     (iface-method x "length" #f))
+    ((or (is? "java.util.Collection") (is? "java.util.Map"))
+     (iface-method x "size" #f))
+    ((is? "java.util.Map$Entry") count-of-entry)
+    (else #f)))
+
+(define (count-by-seq x)
+  (jolt-count
+    (if (self-iseq? x) (jrec-iseq->cseq x) (jolt-seq x))))
+
+(define (count-of-entry x) 2)
+
 (register-count-arm!
   (lambda (coll)
     (or (and (jrec? coll) (not (jrec-plain? coll)))
@@ -1628,32 +1814,13 @@
        (let ((ifc (jrdesc-ifc-of coll)))
          (cond
            ((vector-ref ifc 17) (jrec-field-count coll))
-           ((and (vector-ref ifc 4)
-                 (jrec-type-isa? coll "clojure.lang.Counted"))
-            (abstract-method-throw coll "count"))
-           ((and (vector-ref ifc 4)
-                 (jrec-type-isa?
-                   coll
-                   "clojure.lang.IPersistentCollection"))
-            (jolt-count
-              (if (self-iseq? coll)
-                  (jrec-iseq->cseq coll)
-                  (jolt-seq coll))))
-           ((vector-ref ifc 2)
-            (jolt-invoke (jrec-charseq-length-method coll) coll))
-           ((or (jrec-type-isa? coll "java.util.Collection")
-                (jrec-type-isa? coll "java.util.Map"))
-            (let ((m (jrec-cl coll "size")))
-              (if m
-                  (jolt-invoke m coll)
-                  (abstract-method-throw coll "size"))))
-           ((jrec-type-isa? coll "java.util.Map$Entry") 2)
+           ((count-from coll) => (lambda (m) (jolt-invoke m coll)))
            (else
             (throw-jvm
               'UnsupportedOperationException
               (string-append
                 "count not supported on this type: "
-                (chez-shape-simple-name (jrec-rtag coll)))))))))))
+                (chez-shape-simple-name (jrec-tag coll)))))))))))
 
 (register-contains-arm!
   (lambda (coll) (jrec-cl coll "containsKey"))
@@ -1875,14 +2042,6 @@
             (else (jolt-dissoc-throw coll))))
         (%r-jolt-dissoc2 coll k))))
 
-(define (jrec-seq-col m which)
-  (let loop ((s (jolt-seq m)) (acc '()))
-    (if (jolt-nil? s)
-        (list->cseq (reverse acc))
-        (loop
-          (seq-step s)
-          (cons (jolt-nth (seq-first s) which) acc)))))
-
 (define %r-jolt-keys jolt-keys)
 
 (set! jolt-keys
@@ -1891,7 +2050,7 @@
       ((jrec-plain? m)
        (list->cseq
          (jrec-plain-fold m (lambda (k v acc) (cons k acc)))))
-      ((jrec? m) (jrec-seq-col m 0))
+      ((jrec? m) (entry-seq-part m 0 sk-key-seq))
       (else (%r-jolt-keys m)))))
 
 (define %r-jolt-vals jolt-vals)
@@ -1902,7 +2061,7 @@
       ((jrec-plain? m)
        (list->cseq
          (jrec-plain-fold m (lambda (k v acc) (cons v acc)))))
-      ((jrec? m) (jrec-seq-col m 1))
+      ((jrec? m) (entry-seq-part m 1 sk-val-seq))
       (else (%r-jolt-vals m)))))
 
 (define (jrec-plain-fold r step)
@@ -2005,13 +2164,7 @@
          (jrec-type-isa? x "clojure.lang.Seqable")))
   (lambda (x) (abstract-method-throw x "seq")))
 
-(register-seq-arm!
-  (lambda (x) (jrec-charseq-method x "charAt"))
-  (lambda (x)
-    (jrec-charseq->seq
-      x
-      (jrec-charseq-length-method x)
-      (jrec-cl x "charAt"))))
+(register-seq-arm! own-charseq? own-charseq->seq)
 
 (register-seq-arm!
   (lambda (x) (and (jrec-record? x) (not (jrec-plain? x))))
@@ -2019,7 +2172,7 @@
 
 (define (self-iseq-method x name)
   (cond
-    ((jrec? x) (jrec-cl x name))
+    ((jrec? x) (jrec-method-arity x name 1))
     ((jreify? x) (reify-method-ref x name))
     (else #f)))
 
@@ -2055,6 +2208,13 @@
                  (throw-jvm 'UnsupportedOperationException name)
                  (abstract-method-throw self name))))))
 
+(define (own-iface-method x iface name nargs)
+  (if (jrec? x)
+      (and (jrec-type-isa? x iface)
+           (or (jrec-method-arity x name nargs)
+               (lambda (self . _) (abstract-method-throw self name))))
+      (reify-coll-method x iface name)))
+
 (define (reify-contains-method x)
   (and (jreify? x)
        (or (reify-coll-method
@@ -2065,8 +2225,16 @@
              x
              "clojure.lang.IPersistentSet"
              "contains")
+           (reify-coll-method x "java.util.Map" "containsKey")
            (reify-coll-method x "java.util.Set" "contains")
-           (reify-coll-method x "java.util.Map" "containsKey"))))
+           (reify-coll-method
+             x
+             "clojure.lang.ITransientSet"
+             "contains")
+           (reify-coll-method
+             x
+             "clojure.lang.ITransientAssociative2"
+             "containsKey"))))
 
 (define (self-iseq-first x)
   (let ((m (self-iseq-method x "first")))
@@ -2080,7 +2248,7 @@
      (lambda (m)
        (let ((n (jolt-invoke m x)))
          (if (jolt-nil? n) jolt-empty-list n))))
-    (else jolt-empty-list)))
+    (else (abstract-method-throw x "more"))))
 
 (define (self-iseq-next x)
   (cond
@@ -2093,7 +2261,7 @@
            (else (jolt-seq n))))))
     ((self-iseq-method x "more") =>
      (lambda (m) (jolt-seq (jolt-invoke m x))))
-    (else jolt-nil)))
+    (else (abstract-method-throw x "next"))))
 
 (define (jrec-iseq->cseq x)
   (define (step s first-m next-m more-m)
@@ -2263,10 +2431,7 @@
              (string=? (jch-last-segment ki) (jch-last-segment qi))))))
 
 (define (class-value-name v)
-  (cond
-    ((jclass? v) (jclass-name v))
-    ((procedure? v) (deftype-ctor-tag v))
-    (else #f)))
+  (and (jclass? v) (jclass-name v)))
 
 (define (ns-mapped-var ns name)
   (let* ((own (var-cell-lookup ns name))
@@ -2345,6 +2510,13 @@
   (let ((mi (hashtable-ref type-method-index type-tag #f)))
     (if mi (hashtable-ref mi method '()) '())))
 
+(define (type-method-names type-tag)
+  (let ((mi (hashtable-ref type-method-index type-tag #f)))
+    (if mi
+        (vector->list
+          (jolt-with-mutex rec-tbl-mu (hashtable-keys mi)))
+        '())))
+
 (define retire-class-token-hook (lambda (tag old-desc) #f))
 
 (define (retire-class-token! tag old-desc)
@@ -2368,12 +2540,13 @@
       type-class-memo-mu
       (hashtable-delete! type-class-memo tag))
     (hashtable-delete! clone-registry tag)
-    (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1)))
+    (registry-changed!/locked))
+  (jch-set-supers!
+    (jrdesc-rtag old-desc)
+    (jch-direct-supers tag))
   (chez-infer-registry-bump!))
 
 (define (prune-type-registry! keep?)
-  (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
-  (chez-infer-registry-bump!)
   (vector-for-each
     (lambda (k)
       (unless (keep? k)
@@ -2387,9 +2560,19 @@
   (vector-for-each
     (lambda (k)
       (unless (keep? k) (hashtable-delete! type-class-memo k)))
-    (hashtable-keys type-class-memo)))
+    (hashtable-keys type-class-memo))
+  (jolt-with-mutex rec-tbl-mu (registry-changed!/locked))
+  (chez-infer-registry-bump!))
 
 (define jolt-proto-epoch 0)
+
+(define (registry-changed!/locked)
+  (epoch-bump-fence)
+  (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1)))
+
+(define-syntax registry-epoch
+  (syntax-rules ()
+    ((_) (let ((e jolt-proto-epoch)) (epoch-read-fence) e))))
 
 (define proto-method-keys
   (make-hashtable string-hash string=?))
@@ -2412,11 +2595,11 @@
               (hashtable-set! t method k)))
           k))))
 
+(define (pm-key-name proto method)
+  (string-append proto (string (integer->char 0)) method))
+
 (define (intern-pm-key-by-name proto method)
-  (let* ((s (string-append
-              proto
-              (string (integer->char 0))
-              method))
+  (let* ((s (pm-key-name proto method))
          (k (hashtable-ref proto-method-keys s #f)))
     (or k
         (jolt-with-mutex
@@ -2471,57 +2654,112 @@
 
 (define (register-protocol-method type-tag proto method
          impl)
-  (register-impl! type-tag proto method impl #t))
+  (file-impls! type-tag proto (list (cons method impl)) #f
+    #f))
 
-(define (register-impl! type-tag proto method impl
-         class-method?)
-  (protocol-impl-hook proto method impl)
-  (let ((fn (protocol-impl-procedure proto method impl)))
-    (note-reduce-impl! type-tag proto fn)
-    (register-protocol-procedure type-tag proto method fn
-      (and class-method? (not (jolt-nil? impl))))))
+(define (file-impls! type-tag proto impls extend? whole?)
+  (for-each
+    (lambda (p) (protocol-impl-hook proto (car p) (cdr p)))
+    impls)
+  (let ((fns (map (lambda (p)
+                    (protocol-impl-procedure proto (car p) (cdr p)))
+                  impls))
+        (ids (map (lambda (p) (intern-pm-key proto (car p)))
+                  impls)))
+    (for-each
+      (lambda (f) (note-reduce-impl! type-tag proto f))
+      fns)
+    (jolt-with-mutex
+      rec-tbl-mu
+      (let* ((ti (or (hashtable-ref type-registry type-tag #f)
+                     (let ((h (make-hashtable string-hash string=?)))
+                       (hashtable-set! type-registry type-tag h)
+                       h)))
+             (old (hashtable-ref ti proto #f))
+             (own? (or (not extend?)
+                       (not (proto-key-qualified? proto))
+                       (and old (hashtable-ref old inline-mark #f) #t)))
+             (gone (if (and whole? old (not own?))
+                       (impl-table-methods old)
+                       '()))
+             (pi (if (and old (null? gone))
+                     old
+                     (make-hashtable string-hash string=?))))
+        (for-each
+          (lambda (p f) (hashtable-set! pi (car p) f))
+          impls
+          fns)
+        (when extend? (hashtable-set! pi extend-mark #t))
+        (unless (eq? pi old) (hashtable-set! ti proto pi))
+        (forget-impls!/locked type-tag proto gone)
+        (for-each
+          (lambda (p f)
+            (if (and own? (not (jolt-nil? (cdr p))))
+                (tmi-add! type-tag proto (car p) f)
+                (tmi-drop! type-tag proto (list (car p)))))
+          impls
+          fns)
+        (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
+          (when desc
+            (jrdesc-ptable-write!/locked desc (map cons ids fns))))
+        (drop-clones!/locked type-tag proto (map car impls))
+        (registry-changed!/locked)))
+    (chez-infer-registry-bump!)))
 
-(define (register-protocol-procedure type-tag proto method
-         fn method?)
-  (jolt-with-mutex
-    rec-tbl-mu
-    (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
-    (let* ((ti (or (hashtable-ref type-registry type-tag #f)
-                   (let ((h (make-hashtable string-hash string=?)))
-                     (hashtable-set! type-registry type-tag h)
-                     h)))
-           (pi (or (hashtable-ref ti proto #f)
-                   (let ((h (make-hashtable string-hash string=?)))
-                     (hashtable-set! ti proto h)
-                     h))))
-      (hashtable-set! pi method fn)
-      (if method?
-          (tmi-add! type-tag proto method fn)
-          (tmi-drop! type-tag proto (list method)))))
-  (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
-    (when desc
-      (let ((k (intern-pm-key proto method)))
-        (jolt-with-mutex
-          rec-tbl-mu
-          (let* ((old (or (jrdesc-ptable desc) '#()))
-                 (n (fxmax (vector-length old) (fx+ k 1)))
-                 (new (make-vector n #f)))
-            (vector-for-each
-              (let ((i 0))
-                (lambda (x) (vector-set! new i x) (set! i (fx+ i 1))))
-              old)
-            (vector-set! new k fn)
-            (when jolt-mt? (memory-order-release))
-            (jrdesc-ptable-set! desc new))))))
-  (remove-clone! type-tag proto method)
-  (chez-infer-registry-bump!)
-  (if #f #f))
+(define (known-pm-key proto method)
+  (hashtable-ref
+    proto-method-keys
+    (pm-key-name proto method)
+    #f))
+
+(define (forget-impls!/locked type-tag proto methods)
+  (when (pair? methods)
+    (tmi-drop! type-tag proto methods)
+    (let ((desc (hashtable-ref chez-tag-desc type-tag #f)))
+      (when desc
+        (jrdesc-ptable-write!/locked
+          desc
+          (map (lambda (m) (cons (known-pm-key proto m) #f))
+               methods))))
+    (drop-clones!/locked type-tag proto methods)))
+
+(define (jrdesc-ptable-write!/locked desc slots)
+  (let* ((old (or (jrdesc-ptable desc) '#()))
+         (new (make-vector
+                (fold-left
+                  (lambda (n s) (fxmax n (fx+ (car s) 1)))
+                  (vector-length old)
+                  slots)
+                #f)))
+    (let loop ((i 0))
+      (when (fx<? i (vector-length old))
+        (vector-set! new i (vector-ref old i))
+        (loop (fx+ i 1))))
+    (for-each
+      (lambda (s) (vector-set! new (car s) (cdr s)))
+      slots)
+    (when jolt-mt? (memory-order-release))
+    (jrdesc-ptable-set! desc new)))
+
+(define (impl-table type-tag proto)
+  (let ((ti (hashtable-ref type-registry type-tag #f)))
+    (and ti (hashtable-ref ti proto #f))))
+
+(define (impl-table-methods pi)
+  (remp
+    (lambda (k)
+      (or (string=? k extend-mark) (string=? k inline-mark)))
+    (vector->list (hashtable-keys pi))))
 
 (define (find-protocol-method type-tag proto method)
-  (let ((ti (hashtable-ref type-registry type-tag #f)))
-    (and ti
-         (let ((pi (hashtable-ref ti proto #f)))
-           (and pi (hashtable-ref pi method #f))))))
+  (let ((pi (impl-table type-tag proto)))
+    (and pi (hashtable-ref pi method #f))))
+
+(define (find-tags-method tags proto method)
+  (let loop ((ts tags))
+    (and (pair? ts)
+         (let ((pi (impl-table (car ts) proto)))
+           (if pi (hashtable-ref pi method #f) (loop (cdr ts)))))))
 
 (define extend-mark "__jolt_extend__")
 
@@ -2550,8 +2788,7 @@
       (else (loop (cdr es))))))
 
 (define (type-satisfies? type-tag proto)
-  (let ((ti (hashtable-ref type-registry type-tag #f)))
-    (and ti (hashtable-ref ti proto #f) #t)))
+  (and (impl-table type-tag proto) #t))
 
 (define (type-implements-class?-uncached type-tag qname)
   (let ((ti (hashtable-ref type-registry type-tag #f)))
@@ -2593,32 +2830,34 @@
 (def-var!
   "jolt.host"
   "jrec-method?"
-  (lambda (v name)
-    (cond
-      ((jrec? v)
-       (if (find-method-any-protocol (jrec-rtag v) name) #t #f))
-      ((jreify? v) (if (reify-method-ref v name) #t #f))
-      (else #f))))
+  (lambda (v name) (if (iface-method v name #f) #t #f)))
 
 (define jreify-tags-memo (make-weak-eq-hashtable))
 
 (define (jreify-host-tags obj)
-  (let ((tags (jreify-protos-host-tags obj))
-        (c (reify-class-name obj)))
-    (if c (cons c tags) tags)))
-
-(define (jreify-protos-host-tags obj)
-  (let* ((ps (jreify-protos obj))
-         (e (hashtable-ref jreify-tags-memo ps #f)))
+  (let* ((c (reify-class-name obj))
+         (key (or c (jreify-protos obj)))
+         (e (hashtable-ref jreify-tags-memo key #f)))
     (if (and e (fx= (car e) jch-graph-epoch))
         (cdr e)
         (let* ((epoch jch-graph-epoch)
+               (own (if (and c (jreify-proxy? obj))
+                        "clojure.lang.IProxy"
+                        "clojure.lang.IObj"))
+               (base (jreify-delegate obj))
                (tags (jch-spell-tags
-                       (jch-linearize (map proto-iface-name ps)))))
+                       (jch-linearize
+                         (append
+                           (map proto-iface-name (jreify-protos obj))
+                           (if base
+                               (filter dotted-name? (value-host-tags base))
+                               '())
+                           (list own)))))
+               (tags (if c (cons c tags) tags)))
           (jolt-with-mutex
             jch-cache-mutex
             (when (fx= epoch jch-graph-epoch)
-              (hashtable-set! jreify-tags-memo ps (cons epoch tags))))
+              (hashtable-set! jreify-tags-memo key (cons epoch tags))))
           tags))))
 
 (define jch-tags-plus-cache
@@ -2651,7 +2890,13 @@
              (let ((e (hashtable-ref jch-tags-plus-cache head #f)))
                (and e (eq? tags (cdr e))))
              (let ((e (hashtable-ref fn-class-tags-tbl head #f)))
-               (and e (eq? tags (cdr e))))))))
+               (and e (eq? tags (cdr e))))
+             (let ((e (hashtable-ref lib-class-tags-tbl head #f)))
+               (and e (eq? tags (vector-ref e 2))))
+             (jolt-with-mutex
+               jch-cache-mutex
+               (let ((e (hashtable-ref jreify-tags-memo head #f)))
+                 (and e (eq? tags (cdr e)))))))))
 
 (define fn-class-tags-tbl
   (make-hashtable string-hash string=?))
@@ -2660,12 +2905,53 @@
   (let ((e (hashtable-ref fn-class-tags-tbl cls #f)))
     (if (and e (fx= (car e) jch-graph-epoch))
         (cdr e)
-        (let* ((ge jch-graph-epoch)
+        (let* ((ge (jch-epoch))
                (tags (cons cls (jch-tags "clojure.lang.AFunction"))))
           (jolt-with-mutex
             jch-cache-mutex
             (hashtable-set! fn-class-tags-tbl cls (cons ge tags)))
           tags))))
+
+(define lib-class-tags-tbl
+  (make-hashtable string-hash string=?))
+
+(define (lib-class-tags cls names)
+  (let ((e (hashtable-ref lib-class-tags-tbl cls #f)))
+    (if (and e
+             (fx= (vector-ref e 0) jch-graph-epoch)
+             (let ((had (vector-ref e 1)))
+               (or (eq? had names) (jolt=2 had names))))
+        (vector-ref e 2)
+        (let* ((ge jch-graph-epoch)
+               (tags (lib-class-tags-of cls (seq->list (jolt-seq names)))))
+          (jolt-with-mutex
+            jch-cache-mutex
+            (hashtable-set!
+              lib-class-tags-tbl
+              cls
+              (vector ge names tags)))
+          tags))))
+
+(define (lib-class-tags-of cls names)
+  (define (lacking tags)
+    (remp (lambda (n) (member n tags)) names))
+  (if (null? (lacking (jch-tags cls)))
+      (jch-tags cls)
+      (let* ((supers (jch-linearize
+                       (append
+                         (jch-direct-supers cls)
+                         (filter dotted-name? names))))
+             (tags (jch-spell-tags
+                     (if (string=? cls "java.lang.Object")
+                         supers
+                         (cons cls (remove-name cls supers)))))
+             (bare (lacking tags)))
+        (if (null? bare)
+            tags
+            (append (remove-name "Object" tags) bare '("Object"))))))
+
+(define (remove-name name names)
+  (remp (lambda (n) (string=? n name)) names))
 
 (define vht-cache (cons -1 #f))
 
@@ -2764,8 +3050,7 @@
        (vht-slot bv 18 (jch-tags "clojure.lang.LazySeq")))
       ((var-cell? obj)
        (vht-slot bv 19 (jch-tags "clojure.lang.Var")))
-      ((or (jclass? obj)
-           (and (procedure? obj) (deftype-ctor-tag obj)))
+      ((jclass? obj)
        (vht-slot bv 21 (jch-tags "java.lang.Class")))
       ((and (procedure? obj)
             (or (procedure-class-name-hook obj)
@@ -2775,28 +3060,12 @@
        fn-class-tags)
       ((and (jhost? obj) (jhost-value-tags (jhost-tag obj))) =>
        (lambda (tags) tags))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'byte))
-       '("[B" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'char))
-       '("[C" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'int))
-       '("[I" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'long))
-       '("[J" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'double))
-       '("[D" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'short))
-       '("[S" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'float))
-       '("[F" "Object"))
-      ((and (jolt-array? obj)
-            (eq? (jolt-array-kind obj) 'boolean))
-       '("[Z" "Object"))
       ((jolt-array? obj)
-       (let ((k (jolt-array-kind obj)))
+       (let* ((k (jolt-array-kind obj))
+              (name (na-kind-class-name k)))
          (if (string? k)
-             (list (na-kind-class-name k) "[Ljava.lang.Object;" "Object")
-             '("[Ljava.lang.Object;" "Object"))))
+             (jch-tags-plus name '("[Ljava.lang.Object;"))
+             (jch-tags name))))
       ((regex-t? obj) (jch-tags "java.util.regex.Pattern"))
       ((matcher-t? obj) (jch-tags "java.util.regex.Matcher"))
       ((juuid? obj) (jch-tags "java.util.UUID"))
@@ -2807,11 +3076,7 @@
       ((procedure? obj) (jch-tags "clojure.lang.AFunction"))
       ((jolt-nil? obj) '("nil"))
       ((jreify? obj) (jreify-host-tags obj))
-      ((jrec? obj)
-       (let ((ts (jch-tags (jrec-tag obj))))
-         (if (jrec-retired? obj)
-             (cons (jrec-rtag obj) (cdr ts))
-             ts)))
+      ((jrec? obj) (jch-tags (jrec-rtag obj)))
       ((jolt-ex-info-record? obj)
        (jch-tags (jolt-ex-info-record-class-name obj)))
       ((jolt-atom? obj) (jch-tags "clojure.lang.Atom"))
@@ -2842,27 +3107,11 @@
                 (jrec-prim-coerce (vector-ref co i) a) ...)))
        (args (slow args))))))
 
-(define (make-type-token tag)
-  (lambda args
-    (throw-jvm
-      'ClassCastException
-      (string-append
-        "class java.lang.Class cannot be cast to class clojure.lang.IFn ("
-        tag
-        ")"))))
-
-(define jolt-fn?
-  (let ((token-code (sa-procedure-code (make-type-token ""))))
-    (lambda (x)
-      (if (procedure? x)
-          (not (and (eq? (sa-procedure-code x) token-code)
-                    (deftype-ctor-tag x)))
-          (own-type-declares? "clojure.lang.Fn" x)))))
+(define (jolt-fn? x)
+  (or (procedure? x)
+      (own-type-declares? "clojure.lang.Fn" x)))
 
 (def-var! "clojure.core" "fn?" jolt-fn?)
-
-(define (deftype-factory token)
-  (hashtable-ref class-ctors-tbl (deftype-ctor-tag token) #f))
 
 (define (type-ctor-takes? tag n)
   (let* ((d (hashtable-ref chez-tag-desc tag #f))
@@ -2872,14 +3121,88 @@
              (hashtable-ref chez-record-type-tbl tag #f)
              #t))))
 
+(define (jrec-of-args desc flags args)
+  (let* ((nf (jrdesc-nfields desc))
+         (v (make-vector nf jolt-nil)))
+    (let loop ((as args) (i 0))
+      (if (or (null? as) (fx=? i nf))
+          (make-jrec desc v jolt-nil)
+          (let ((a (car as)))
+            (vector-set! v i (jrec-flag-coerce flags i a))
+            (loop (cdr as) (+ i 1)))))))
+
+(define (type-ctor desc flags other)
+  (let* ((nf (jrdesc-nfields desc))
+         (slow (lambda (args)
+                 (if (fx=? (length args) nf)
+                     (jrec-of-args desc flags args)
+                     (other args))))
+         (co (and (exists (lambda (x) x) (vector->list flags))
+                  (let ((v (make-vector nf #f)))
+                    (do ((i 0 (fx+ i 1)))
+                        ((fx=? i (fxmin nf (vector-length flags))) v)
+                      (vector-set! v i (vector-ref flags i)))))))
+    (case nf
+      ((0)
+       (lambda args
+         (if (null? args)
+             (make-jrec0 desc jolt-nil 0 jolt-nil)
+             (slow args))))
+      ((1) (jrec-fixed-ctor make-jrec1 desc co slow (a0) (0)))
+      ((2)
+       (jrec-fixed-ctor make-jrec2 desc co slow (a0 a1) (0 1)))
+      ((3)
+       (jrec-fixed-ctor make-jrec3 desc co slow (a0 a1 a2)
+         (0 1 2)))
+      ((4)
+       (jrec-fixed-ctor make-jrec4 desc co slow (a0 a1 a2 a3)
+         (0 1 2 3)))
+      ((5)
+       (jrec-fixed-ctor make-jrec5 desc co slow (a0 a1 a2 a3 a4)
+         (0 1 2 3 4)))
+      ((6)
+       (jrec-fixed-ctor make-jrec6 desc co slow (a0 a1 a2 a3 a4 a5)
+         (0 1 2 3 4 5)))
+      ((7)
+       (jrec-fixed-ctor make-jrec7 desc co slow
+         (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
+      ((8)
+       (jrec-fixed-ctor make-jrec8 desc co slow
+         (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
+      (else
+       (or (jrec-wide-ctor nf desc co slow)
+           (lambda args (slow args)))))))
+
+(define (type-factory-arity-error tag prefix args)
+  (let ((nm (jch-import-name tag)))
+    (jolt-arity-error-name
+      (string-append
+        (substring
+          tag
+          0
+          (fx- (string-length tag) (string-length nm) 1))
+        "/"
+        prefix
+        nm)
+      (length args))))
+
+(define (deftype-factory c)
+  (let ((tag (jclass-name c)))
+    (type-ctor
+      (hashtable-ref chez-tag-desc tag #f)
+      (hashtable-ref chez-record-prim-tbl tag #f)
+      (lambda (args) (type-factory-arity-error tag "->" args)))))
+
 (define (make-deftype-class . args)
-  (apply define-deftype! #t args))
+  (jolt-class-for (apply define-deftype! args)))
 
 (define (make-deftype-ctor . args)
-  (apply define-deftype! #f args))
+  (hashtable-ref
+    class-ctors-tbl
+    (apply define-deftype! args)
+    #f))
 
-(define (define-deftype! token? name-sym field-kws .
-         rest-args)
+(define (define-deftype! name-sym field-kws . rest-args)
   (let* ((tag (string-append
                 (chez-current-ns)
                 "."
@@ -2890,78 +3213,26 @@
                          '()))
          (prim-flags (list->vector
                        (map chez-field-prim-kind field-tags)))
-         (nprim (vector-length prim-flags))
          (desc (make-jrdesc tag kws))
-         (_ (let ((old-desc (hashtable-ref chez-tag-desc tag #f)))
-              (when old-desc (retire-type-desc! tag old-desc))))
-         (_ (jolt-with-mutex
-              rec-tbl-mu
-              (hashtable-set! chez-tag-desc tag desc)))
          (nf (length kws))
-         (ctor-name (string-append
-                      (chez-current-ns)
-                      "/->"
-                      (symbol-t-name name-sym)))
-         (build (lambda (args)
-                  (let ((v (make-vector nf jolt-nil)))
-                    (let loop ((as args) (i 0))
-                      (if (or (null? as) (fx=? i nf))
-                          (make-jrec desc v jolt-nil)
-                          (let ((a (car as)))
-                            (vector-set!
-                              v
-                              i
-                              (jrec-flag-coerce prim-flags i a))
-                            (loop (cdr as) (+ i 1))))))))
-         (slow (lambda (args)
-                 (let ((n (length args)))
-                   (cond
-                     ((= n nf) (build args))
-                     ((type-ctor-takes? tag n)
-                      (let* ((r (build args))
-                             (m (list-ref args nf))
-                             (ext (list-ref args (+ nf 1)))
-                             (r (if (jolt-nil? ext)
-                                    r
-                                    (jrec-assoc-entries r ext))))
-                        (if (jolt-nil? m) r (jolt-with-meta r m))))
-                     (else (jolt-arity-error-name ctor-name n))))))
-         (co (and (exists (lambda (x) x) (vector->list prim-flags))
-                  (let ((v (make-vector nf #f)))
-                    (do ((i 0 (fx+ i 1)))
-                        ((fx=? i (fxmin nf nprim)) v)
-                      (vector-set! v i (vector-ref prim-flags i))))))
-         (ctor (case nf
-                 ((0)
-                  (lambda args
-                    (if (null? args)
-                        (make-jrec0 desc jolt-nil 0 jolt-nil)
-                        (slow args))))
-                 ((1) (jrec-fixed-ctor make-jrec1 desc co slow (a0) (0)))
-                 ((2)
-                  (jrec-fixed-ctor make-jrec2 desc co slow (a0 a1) (0 1)))
-                 ((3)
-                  (jrec-fixed-ctor make-jrec3 desc co slow (a0 a1 a2)
-                    (0 1 2)))
-                 ((4)
-                  (jrec-fixed-ctor make-jrec4 desc co slow (a0 a1 a2 a3)
-                    (0 1 2 3)))
-                 ((5)
-                  (jrec-fixed-ctor make-jrec5 desc co slow (a0 a1 a2 a3 a4)
-                    (0 1 2 3 4)))
-                 ((6)
-                  (jrec-fixed-ctor make-jrec6 desc co slow
-                    (a0 a1 a2 a3 a4 a5) (0 1 2 3 4 5)))
-                 ((7)
-                  (jrec-fixed-ctor make-jrec7 desc co slow
-                    (a0 a1 a2 a3 a4 a5 a6) (0 1 2 3 4 5 6)))
-                 ((8)
-                  (jrec-fixed-ctor make-jrec8 desc co slow
-                    (a0 a1 a2 a3 a4 a5 a6 a7) (0 1 2 3 4 5 6 7)))
-                 (else
-                  (or (jrec-wide-ctor nf desc co slow)
-                      (lambda args (slow args))))))
-         (token (if token? (make-type-token tag) ctor)))
+         (ctor (type-ctor
+                 desc
+                 prim-flags
+                 (lambda (args)
+                   (if (type-ctor-takes? tag (length args))
+                       (let* ((r (jrec-of-args desc prim-flags args))
+                              (m (list-ref args nf))
+                              (ext (list-ref args (+ nf 1)))
+                              (r (if (jolt-nil? ext)
+                                     r
+                                     (jrec-assoc-entries r ext))))
+                         (if (jolt-nil? m) r (jolt-with-meta r m)))
+                       (type-factory-arity-error tag "->" args))))))
+    (let ((old-desc (hashtable-ref chez-tag-desc tag #f)))
+      (when old-desc (retire-type-desc! tag old-desc)))
+    (jolt-with-mutex
+      rec-tbl-mu
+      (hashtable-set! chez-tag-desc tag desc))
     (jolt-with-mutex
       rec-tbl-mu
       (hashtable-set! chez-deftype-tag-set tag #t)
@@ -2971,7 +3242,6 @@
         tag))
     (class-ctor-set! tag ctor)
     (jch-set-supers! tag '("clojure.lang.IType"))
-    (deftype-ctor-tag-set! token tag)
     (let* ((metas (if (and (pair? rest-args)
                            (pair? (cdr rest-args))
                            (pair? (cddr rest-args)))
@@ -3014,7 +3284,7 @@
                      (else (cons (car xs) (loop (cdr ks) (cdr xs)))))))))
       (declare-type-fields! tag kws (pad field-tags jolt-nil)
         (pad (arg 1) #t) (arg 3)))
-    token))
+    tag))
 
 (define (make-protocol name-str methods . rest)
   (let* ((sigs (if (null? rest) (jolt-hash-map) (car rest)))
@@ -3068,15 +3338,6 @@
   (chez-infer-registry-bump!)
   jolt-nil)
 
-(define (vector-copy/jolt v)
-  (let* ((n (vector-length v)) (new (make-vector n #f)))
-    (let loop ((i 0))
-      (if (fx=? i n)
-          new
-          (begin
-            (vector-set! new i (vector-ref v i))
-            (loop (fx+ i 1)))))))
-
 (define (forget-protocol-declarations! proto gen)
   (forget-protocol-tables!
     proto
@@ -3087,27 +3348,19 @@
   (let ((dropped '()))
     (jolt-with-mutex
       rec-tbl-mu
-      (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
       (vector-for-each
         (lambda (tag)
-          (let* ((ti (hashtable-ref type-registry tag #f))
-                 (pi (and ti (hashtable-ref ti proto #f))))
+          (let ((pi (impl-table tag proto)))
             (when (and pi (drop? pi))
-              (let ((methods (let loop ((ks (vector->list
-                                              (hashtable-keys pi)))
-                                        (acc '()))
-                               (cond
-                                 ((null? ks) acc)
-                                 ((or (string=? (car ks) extend-mark)
-                                      (string=? (car ks) inline-mark))
-                                  (loop (cdr ks) acc))
-                                 (else
-                                  (loop (cdr ks) (cons (car ks) acc)))))))
-                (hashtable-delete! ti proto)
+              (let ((methods (impl-table-methods pi)))
+                (hashtable-delete!
+                  (hashtable-ref type-registry tag #f)
+                  proto)
                 (tmi-drop! tag proto methods)
                 (jolt-with-mutex
                   type-class-memo-mu
                   (hashtable-delete! type-class-memo tag))
+                (drop-clones!/locked tag proto methods)
                 (set! dropped
                   (cons (cons tag (cons pi methods)) dropped))))))
         (hashtable-keys type-registry)))
@@ -3123,26 +3376,17 @@
                              (cond
                                ((null? rs) #f)
                                ((string=? (cdar rs) tag) (caar rs))
-                               (else (loop (cdr rs)))))))
-                 (ids (map (lambda (m) (intern-pm-key-by-name proto m))
-                           methods)))
+                               (else (loop (cdr rs))))))))
             (when (and desc (hashtable-ref table inline-mark #f))
               (save-declared-impls! desc proto gen table))
-            (when desc
+            (when (and desc (jrdesc-ptable desc))
               (jolt-with-mutex
                 rec-tbl-mu
-                (let ((pt (jrdesc-ptable desc)))
-                  (when pt
-                    (let ((new (vector-copy/jolt pt)))
-                      (for-each
-                        (lambda (id)
-                          (when (fx< id (vector-length new))
-                            (vector-set! new id #f)))
-                        ids)
-                      (when jolt-mt? (memory-order-release))
-                      (jrdesc-ptable-set! desc new))))))
-            (for-each (lambda (m) (remove-clone! tag proto m)) methods)
-            (when (hashtable-ref chez-tag-desc tag #f)
+                (jrdesc-ptable-write!/locked
+                  desc
+                  (map (lambda (m) (cons (known-pm-key proto m) #f))
+                       methods))))
+            (when desc
               (let ((supers (jch-direct-supers tag)))
                 (when (member iface supers)
                   (jch-set-supers!
@@ -3154,6 +3398,7 @@
                         (else (loop (cdr ss) (cons (car ss) acc)))))))))))
         dropped))
     (forget-reify-protocol! proto gen)
+    (jolt-with-mutex rec-tbl-mu (registry-changed!/locked))
     (chez-infer-registry-bump!)))
 
 (define (protocol-fresh-def! pkey pname)
@@ -3180,6 +3425,19 @@
       (cons
         (cons (cons proto gen) table)
         (hashtable-ref declared-impls-by-gen desc '())))))
+
+(define (dropped-method desc name nargs)
+  (jolt-with-mutex
+    rec-tbl-mu
+    (let loop ((es (hashtable-ref
+                     declared-impls-by-gen
+                     desc
+                     '())))
+      (cond
+        ((null? es) #f)
+        ((let ((f (hashtable-ref (cdar es) name #f)))
+           (and (proc-accepts? f nargs) f)))
+        (else (loop (cdr es)))))))
 
 (define protocol-fn-gens (make-weak-eq-hashtable))
 
@@ -3276,14 +3534,6 @@
         (and (not (dotted-name? name)) (ns-name-class ns name))
         name)))
 
-(define (mark-extend! tag proto-name)
-  (jolt-with-mutex
-    rec-tbl-mu
-    (let ((ti (hashtable-ref type-registry tag #f)))
-      (when ti
-        (let ((pi (hashtable-ref ti proto-name #f)))
-          (when pi (hashtable-set! pi extend-mark #t)))))))
-
 (define (extend-tag type-name)
   (or (class-tag-in (chez-current-ns) type-name)
       (hashtable-ref chez-simple-name-tag type-name #f)
@@ -3291,16 +3541,37 @@
         'IllegalArgumentException
         (string-append "Unable to resolve classname: " type-name))))
 
+(define (register-extension! type-name proto-name . methods)
+  (file-impls! (extend-tag type-name) proto-name
+    (let loop ((ms methods))
+      (if (null? ms)
+          '()
+          (cons (cons (car ms) (cadr ms)) (loop (cddr ms)))))
+    #t #t)
+  jolt-nil)
+
+(define (drop-extension! type-name proto-name)
+  (let ((tag (extend-tag type-name)))
+    (jolt-with-mutex
+      rec-tbl-mu
+      (let ((old (impl-table tag proto-name)))
+        (when (extend-impl-table? old)
+          (hashtable-delete!
+            (hashtable-ref type-registry tag #f)
+            proto-name)
+          (forget-impls!/locked
+            tag
+            proto-name
+            (impl-table-methods old))
+          (registry-changed!/locked)))))
+  (chez-infer-registry-bump!)
+  jolt-nil)
+
 (define (register-method type-name proto-name method-name
          fn)
-  (let ((tag (extend-tag type-name)))
-    (register-impl! tag proto-name method-name fn
-      (or (not (proto-key-qualified? proto-name))
-          (let* ((ti (hashtable-ref type-registry tag #f))
-                 (pi (and ti (hashtable-ref ti proto-name #f))))
-            (and pi (hashtable-ref pi inline-mark #f) #t))))
-    (mark-extend! tag proto-name)
-    jolt-nil))
+  (file-impls! (extend-tag type-name) proto-name
+    (list (cons method-name fn)) #t #f)
+  jolt-nil)
 
 (define (impl-head-key name)
   (cond
@@ -3331,7 +3602,6 @@
         (key (impl-head-key proto-name)))
     (jolt-with-mutex
       rec-tbl-mu
-      (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1))
       (let ((ti (or (hashtable-ref type-registry tag #f)
                     (let ((h (make-hashtable string-hash string=?)))
                       (hashtable-set! type-registry tag h)
@@ -3341,7 +3611,8 @@
             ti
             key
             (make-hashtable string-hash string=?)))
-        (hashtable-set! (hashtable-ref ti key #f) inline-mark #t)))
+        (hashtable-set! (hashtable-ref ti key #f) inline-mark #t)
+        (registry-changed!/locked)))
     (let ((iface (proto-iface-name key)))
       (jch-declare-interface! iface)
       (jch-register-supers! tag (list iface))))
@@ -3349,10 +3620,14 @@
 
 (define (abstract-method-throw obj method-name)
   (jolt-throw
-    (jolt-host-throwable
-      "java.lang.AbstractMethodError"
-      (string-append "Method " (jolt-class-label obj) "/"
-        (class-munge-name method-name) "() is abstract"))))
+    (if (jreify-proxy? obj)
+        (jolt-host-throwable
+          "java.lang.UnsupportedOperationException"
+          method-name)
+        (jolt-host-throwable
+          "java.lang.AbstractMethodError"
+          (string-append "Method " (jolt-class-label obj) "/"
+            (class-munge-name method-name) "() is abstract")))))
 
 (define (object-member? name argc)
   (or (and (fx=? argc 0)
@@ -3363,58 +3638,112 @@
            #t)
       (and (fx=? argc 1) (string=? name "equals"))))
 
-(define (string-contains? s sub)
-  (let ((n (string-length s)) (m (string-length sub)))
-    (let loop ((i 0))
-      (and (fx<=? (fx+ i m) n)
-           (or (string=? (substring s i (fx+ i m)) sub)
+(define (row-index row sub i)
+  (let* ((m (string-length sub))
+         (end (fx- (string-length row) m)))
+    (let loop ((i i))
+      (and (fx<=? i end)
+           (if (let same? ((j 0))
+                 (or (fx=? j m)
+                     (and (char=?
+                            (string-ref row (fx+ i j))
+                            (string-ref sub j))
+                          (same? (fx+ j 1)))))
+               i
                (loop (fx+ i 1)))))))
 
-(define (declare-iface-methods! iface methods)
-  (let ((row (fold-left
-               (lambda (row m)
-                 (string-append row (car m) "/" (number->string (cdr m))
-                   " "))
-               " "
-               methods)))
-    (jolt-with-mutex
-      rec-tbl-mu
-      (hashtable-set! iface-abstract-methods iface row))))
+(define (row-has? row name argc)
+  (and row
+       (row-index
+         row
+         (string-append " " name "/" (number->string argc) " ")
+         0)
+       #t))
+
+(define (row-arities row name)
+  (let ((head (string-append " " name "/")))
+    (let loop ((i 0))
+      (let ((at (row-index row head i)))
+        (if at
+            (let* ((from (fx+ at (string-length head)))
+                   (to (row-index row " " from)))
+              (cons (string->number (substring row from to)) (loop to)))
+            '())))))
+
+(define (row-methods row)
+  (let loop ((i 1) (acc '()))
+    (let ((end (and (fx<? i (string-length row))
+                    (row-index row " " i))))
+      (if end
+          (let ((slash (row-index row "/" i)))
+            (loop
+              (fx+ end 1)
+              (cons
+                (cons
+                  (substring row i slash)
+                  (string->number (substring row (fx+ slash 1) end)))
+                acc)))
+          (reverse acc)))))
+
+(define (declare-iface-methods! iface row)
+  (jolt-with-mutex
+    rec-tbl-mu
+    (hashtable-set! iface-abstract-methods iface row)))
 
 (define (iface-abstract-method? iface name argc)
-  (let ((row (hashtable-ref iface-abstract-methods iface #f)))
-    (and row
-         (string-contains?
-           row
-           (string-append " " name "/" (number->string argc) " ")))))
+  (row-has?
+    (hashtable-ref iface-abstract-methods iface #f)
+    name
+    argc))
 
-(define (protocol-abstract-method? key name argc)
+(define (protocol-sigs key)
   (let* ((i (proto-str-index key #\/))
          (cell (var-cell-lookup
                  (substring key 0 i)
                  (substring key (fx+ i 1) (string-length key))))
          (v (and cell (var-cell-root cell))))
-    (and v
-         (jolt-protocol-value? v)
-         (let ((m (class-munge-name name)))
-           (let loop ((es (seq->list
-                            (jolt-seq
-                              (jolt-get v (keyword #f "sigs") jolt-nil)))))
-             (and (pair? es)
-                  (or (and (string=?
-                             m
-                             (class-munge-name
-                               (keyword-t-name (jolt-nth (car es) 0))))
-                           (exists
-                             (lambda (args)
-                               (fx=? (jolt-count args) (fx+ argc 1)))
-                             (seq->list
-                               (jolt-seq
-                                 (jolt-get
-                                   (jolt-nth (car es) 1)
-                                   (keyword #f "arglists")
-                                   jolt-nil)))))
-                      (loop (cdr es)))))))))
+    (if (and v (jolt-protocol-value? v))
+        (seq->list
+          (jolt-seq (jolt-get v (keyword #f "sigs") jolt-nil)))
+        '())))
+
+(define (sig-name sig) (keyword-t-name (jolt-nth sig 0)))
+
+(define (sig-counts sig)
+  (map (lambda (args) (fx- (jolt-count args) 1))
+       (seq->list
+         (jolt-seq
+           (jolt-get
+             (jolt-nth sig 1)
+             (keyword #f "arglists")
+             jolt-nil)))))
+
+(define (protocol-method key name)
+  (let* ((m (class-munge-name name))
+         (sig (find
+                (lambda (sig)
+                  (string=? m (class-munge-name (sig-name sig))))
+                (protocol-sigs key))))
+    (and sig (cons (sig-name sig) (sig-counts sig)))))
+
+(define (program-iface-methods iface)
+  (cond
+    ((protocol-key-of-iface iface) =>
+     (lambda (key)
+       (apply
+         append
+         (map (lambda (sig)
+                (let ((nm (class-munge-name (sig-name sig))))
+                  (map (lambda (n) (cons nm n)) (sig-counts sig))))
+              (protocol-sigs key)))))
+    ((hashtable-ref jch-program-ifaces iface #f)
+     (row-methods
+       (hashtable-ref iface-abstract-methods iface " ")))
+    (else '())))
+
+(define (protocol-abstract-method? key name argc)
+  (let ((m (protocol-method key name)))
+    (and m (memv argc (cdr m)) #t)))
 
 (define (abstract-in-any? keys name argc)
   (and (not (object-member? name argc))
@@ -3444,44 +3773,157 @@
         '())))
 
 (define (tag-abstract-method? tag name argc)
-  (and (abstract-in-any? (tag-declared-ifaces tag) name argc)
-       (not (and (hashtable-ref chez-record-type-tbl tag #f)
-                 (abstract-in-any? record-ifaces name argc)))))
+  (let ((record? (hashtable-ref chez-record-type-tbl tag #f)))
+    (and (not (and record? (record-class-method name argc)))
+         (abstract-in-any?
+           (if record?
+               (append record-ifaces (tag-declared-ifaces tag))
+               (tag-declared-ifaces tag))
+           name
+           argc))))
 
 (define (abstract-method? obj name argc)
   (cond
     ((jrec? obj)
      (tag-abstract-method? (jrec-rtag obj) name argc))
     ((jreify? obj)
-     (and (not (jreify-proxy? obj))
-          (abstract-in-any?
-            (filter
-              (lambda (p) (not (reify-proto-retired? obj p)))
-              (jreify-protos obj))
-            name
-            argc)))
+     (abstract-in-any?
+       (filter
+         (lambda (p) (not (reify-proto-retired? obj p)))
+         (jreify-protos obj))
+       name
+       argc))
     (else #f)))
 
 (define (declares-iface? obj iface)
   (cond
     ((jrec? obj)
-     (and (not (jrec-record? obj))
-          (if (jrec-retired? obj)
-              (jrec-declares-class? (jrec-rtag obj) iface)
-              (jrec-type-isa? obj iface))))
-    ((jreify? obj)
-     (and (reify-isa? obj iface) (not (jreify-proxy? obj))))
+     (and (not (jrec-record? obj)) (jrec-type-isa? obj iface)))
+    ((jreify? obj) (reify-isa? obj iface))
     (else #f)))
 
 (define (declares-protocol? obj key)
   (cond
     ((jrec? obj)
-     (and (member key (tag-declared-ifaces (jrec-rtag obj))) #t))
+     (let ((pi (impl-table (jrec-rtag obj) key)))
+       (and pi (hashtable-ref pi inline-mark #f) #t)))
     ((jreify? obj)
-     (and (not (jreify-proxy? obj))
-          (member key (jreify-protos obj))
+     (and (member key (jreify-protos obj))
           (not (reify-proto-retired? obj key))))
     (else #f)))
+
+(define object-overridables
+  " clone/0 equals/1 finalize/0 hashCode/0 toString/0 ")
+
+(define object-finals
+  " getClass/0 notify/0 notifyAll/0 wait/0 wait/1 wait/2 ")
+
+(define (key-method-counts key name)
+  (cond
+    ((string=? key "Object")
+     (cons '() (row-arities object-overridables name)))
+    ((proto-key-qualified? key)
+     (list
+       (cond ((protocol-method key name) => cdr) (else '()))))
+    ((hashtable-ref iface-abstract-methods key #f) =>
+     (lambda (row)
+       (cons
+         (row-arities row name)
+         (row-arities
+           (hashtable-ref iface-default-methods key " ")
+           name))))
+    (else #f)))
+
+(define (distinct-counts counts)
+  (let loop ((cs (list-sort < counts)))
+    (cond
+      ((or (null? cs) (null? (cdr cs))) cs)
+      ((fx=? (car cs) (cadr cs)) (loop (cdr cs)))
+      (else (cons (car cs) (loop (cdr cs)))))))
+
+(define (beneath-program-iface? heads name)
+  (exists
+    (lambda (h)
+      (and (or (proto-key-qualified? (car h))
+               (hashtable-ref jch-program-ifaces (car h) #f))
+           (member name (cdr h))))
+    heads))
+
+(define (type-body-plan heads methods record?)
+  (define (rows v)
+    (map (lambda (r) (seq->list (jolt-seq r)))
+         (seq->list (jolt-seq v))))
+  (define (without xs ys) (remp (lambda (x) (memv x ys)) xs))
+  (let* ((heads (rows heads))
+         (own (if (jolt-truthy? record?) record-ifaces '()))
+         (keys (cons "Object" (append own (map car heads)))))
+    (let loop ((ms (rows methods)) (missing '()) (extra '()))
+      (cond
+        ((null? ms)
+         (jolt-vector
+           jolt-nil
+           (apply jolt-vector missing)
+           (apply jolt-vector extra)))
+        (else
+         (let* ((name (class-munge-name (caar ms)))
+                (given (cdar ms))
+                (counts (map (lambda (k) (key-method-counts k name)) keys))
+                (known (filter values counts))
+                (abstract (apply append (map car known)))
+                (defaults (apply append (map cdr known)))
+                (undeclared (without given (append abstract defaults))))
+           (if (and (pair? undeclared)
+                    (for-all values counts)
+                    (or (beneath-program-iface? heads (caar ms))
+                        (exists
+                          (lambda (n)
+                            (memv n (row-arities object-finals name)))
+                          undeclared)))
+               (jolt-vector
+                 (string-append
+                   "Can't define method not in interfaces: "
+                   name)
+                 (jolt-vector)
+                 (jolt-vector))
+               (let ((left (without
+                             (without
+                               (distinct-counts abstract)
+                               (append given defaults))
+                             (apply
+                               append
+                               (map (lambda (k)
+                                      (car (key-method-counts k name)))
+                                    own)))))
+                 (loop
+                   (cdr ms)
+                   (if (null? left)
+                       missing
+                       (cons (apply jolt-vector (caar ms) left) missing))
+                   (append (extra-filings heads (caar ms)) extra))))))))))
+
+(define (extra-filings heads written)
+  (fold-left
+    (lambda (acc h)
+      (let ((m (and (proto-key-qualified? (car h))
+                    (protocol-method (car h) written))))
+        (if (and m (not (member (car m) (cdr h))))
+            (cons (jolt-vector (car h) (car m) written) acc)
+            acc)))
+    '()
+    heads))
+
+(def-var! "jolt.host" "type-body-plan" type-body-plan)
+
+(def-var!
+  "jolt.host"
+  "final-class-name"
+  (lambda (key)
+    (if (jch-final? key) (jch-jvm-spelling key) jolt-nil)))
+
+(def-var!
+  "clojure.core"
+  "__abstract-method"
+  abstract-method-throw)
 
 (define (protocol-miss-throw proto-name method-name obj)
   (when (declares-protocol? obj proto-name)
@@ -3582,16 +4024,9 @@
             (proto-host-vtable-set! k hk (vector-ref e 0)
               (vector-ref e 1) f))
           f)
-        (let* ((pe jolt-proto-epoch)
-               (ge jch-graph-epoch)
-               (f (let loop ((ts tags))
-                    (cond
-                      ((null? ts) #f)
-                      ((find-protocol-method
-                         (car ts)
-                         proto-name
-                         method-name))
-                      (else (loop (cdr ts)))))))
+        (let* ((ge jch-graph-epoch)
+               (pe (registry-epoch))
+               (f (find-tags-method tags proto-name method-name)))
           (unless f (protocol-miss-throw proto-name method-name obj))
           (let ((hk (proto-host-kind obj)))
             (when hk (proto-host-vtable-set! k hk pe ge f)))
@@ -3610,34 +4045,24 @@
 (define (protocol-resolve proto-name method-name obj)
   (cond
     ((and (jrec? obj)
-          (let* ((desc (jrec-desc obj))
-                 (f (find-protocol-method-desc
-                      desc
-                      proto-name
-                      method-name)))
-            (or f
-                (find-protocol-method
-                  (jrdesc-rtag desc)
-                  proto-name
-                  method-name)))))
-    ((jreify? obj) =>
-     (lambda (_)
-       (or (and (not (reify-proto-retired? obj proto-name))
-                (let ((f (reify-method-ref obj method-name)))
-                  (when (and f
-                             (jreify-layout obj)
-                             (member proto-name (jreify-protos obj)))
-                    (reify-vtable-set!
-                      (jreify-layout obj)
-                      (intern-pm-key proto-name method-name)
-                      f))
-                  f))
-           (let loop ((tags (value-host-tags obj)))
-             (cond
-               ((null? tags)
-                (protocol-miss-throw proto-name method-name obj))
-               ((find-protocol-method (car tags) proto-name method-name))
-               (else (loop (cdr tags))))))))
+          (find-protocol-method-desc
+            (jrec-desc obj)
+            proto-name
+            method-name)))
+    ((jreify? obj)
+     (or (if (declares-protocol? obj proto-name)
+             (let ((f (reify-method-ref obj method-name)))
+               (when (and f (jreify-layout obj))
+                 (reify-vtable-set!
+                   (jreify-layout obj)
+                   (intern-pm-key proto-name method-name)
+                   f))
+               f)
+             (find-tags-method
+               (value-host-tags obj)
+               proto-name
+               method-name))
+         (protocol-miss-throw proto-name method-name obj)))
     (else
      (let ((k (intern-pm-key proto-name method-name)))
        (or (proto-host-vtable-ref k obj)
@@ -3738,7 +4163,9 @@
            (let ((e (vector-ref vs k)))
              (if (and e (fx=? (car e) epochs))
                  (cdr e)
-                 (reduce-verdict-add! vs k epochs (resolve coll)))))))))
+                 (begin
+                   (epoch-read-fence)
+                   (reduce-verdict-add! vs k epochs (resolve coll))))))))))
 
 (define (reduce-verdict-add! vs k epochs m)
   (let ((e (cons epochs m)))
@@ -3857,19 +4284,15 @@
       rest)))
 
 (define (protocol-direct-impl proto-name method-name obj)
-  (cond
-    ((jrec? obj)
-     (let* ((tag (jrdesc-rtag (jrec-desc obj)))
-            (ti (hashtable-ref type-registry tag #f))
-            (pi (and ti (hashtable-ref ti proto-name #f))))
-       (and pi
-            (not (extend-impl-table? pi))
-            (hashtable-ref pi method-name #f))))
-    ((jreify? obj)
-     (and (member proto-name (jreify-protos obj))
-          (not (reify-proto-retired? obj proto-name))
-          (reify-method-ref obj method-name)))
-    (else #f)))
+  (and (declares-protocol? obj proto-name)
+       (or (if (jrec? obj)
+               (find-protocol-method
+                 (jrec-rtag obj)
+                 proto-name
+                 method-name)
+               (reify-method-ref obj method-name))
+           (lambda (self . args)
+             (protocol-miss-throw proto-name method-name self)))))
 
 (define (protocol-resolve-meta proto-name method-name
          meta-sym obj)
@@ -3888,7 +4311,7 @@
     v))
 
 (define (jolt-pic-add v d proto method obj)
-  (let* ((e jolt-proto-epoch)
+  (let* ((e (registry-epoch))
          (top (* jolt-pic-n 2))
          (current? (eqv? (vector-ref v top) e)))
     (if (and current? (vector-ref v (fx- top 2)))
@@ -3909,6 +4332,13 @@
 (define (devirt-resolve type-tag proto-name method-name obj)
   (or (find-protocol-method type-tag proto-name method-name)
       (protocol-resolve proto-name method-name obj)))
+
+(define (devirt-cell resolve type-tag proto-name method-name
+         obj)
+  (let* ((e (registry-epoch))
+         (c (cons e (resolve type-tag proto-name method-name obj))))
+    (when jolt-mt? (memory-order-release))
+    c))
 
 (define clone-registry
   (make-hashtable string-hash string=?))
@@ -3936,13 +4366,11 @@
          (let ((pi (hashtable-ref ti proto #f)))
            (and pi (hashtable-ref pi method #f))))))
 
-(define (remove-clone! type-tag proto method)
-  (jolt-with-mutex
-    rec-tbl-mu
-    (let ((ti (hashtable-ref clone-registry type-tag #f)))
-      (when ti
-        (let ((pi (hashtable-ref ti proto #f)))
-          (when pi (hashtable-delete! pi method)))))))
+(define (drop-clones!/locked type-tag proto methods)
+  (let* ((ti (hashtable-ref clone-registry type-tag #f))
+         (pi (and ti (hashtable-ref ti proto #f))))
+    (when pi
+      (for-each (lambda (m) (hashtable-delete! pi m)) methods))))
 
 (define (devirt-resolve-fl type-tag proto-name method-name
          obj)
@@ -3950,8 +4378,7 @@
       (devirt-resolve type-tag proto-name method-name obj)))
 
 (define (jrec-comparable-method v)
-  (and (jrec? v)
-       (find-method-any-protocol (jrec-rtag v) "compareTo")))
+  (and (jrec? v) (jrec-method v "compareTo")))
 
 (register-compare-arm!
   (lambda (a b) (and (jrec-comparable-method a) #t))
@@ -4137,11 +4564,6 @@
   (lambda (c)
     (if (condition? c) (condition->message-string c) jolt-nil)))
 
-(define rd-class-method-hook #f)
-
-(define (set-rd-class-method-hook! f)
-  (set! rd-class-method-hook f))
-
 (define (rd-persistent-list? obj)
   (or (pvec? obj)
       (cseq? obj)
@@ -4243,6 +4665,15 @@
 
 (define (rd-derefable? x) (and (rd-deref-kind x) #t))
 
+(define rd-realized-hook #f)
+
+(define (set-rd-realized-hook! f) (set! rd-realized-hook f))
+
+(define (rd-realized x)
+  (and rd-realized-hook
+       (let ((r (rd-realized-hook x)))
+         (and (boolean? r) (list r)))))
+
 (define (rd-blocking-derefable? x)
   (eq? 'iblocking (rd-deref-kind x)))
 
@@ -4274,9 +4705,7 @@
 (define (rd-deref-as-double x) (jolt-double (jolt-deref x)))
 
 (define (own-deref-method x argc)
-  (let ((m (if (jrec? x)
-               (jrec-method-arity x "deref" argc)
-               (reify-method-ref x "deref"))))
+  (let ((m (iface-method x "deref" argc)))
     (and m
          (or (not (procedure? m))
              (bitwise-bit-set? (procedure-arity-mask m) argc))
@@ -4358,22 +4787,6 @@
 
 (define (rd-ref-trim-history r) jolt-nil)
 
-(define (rd-type-token-method obj tag method-name rest)
-  (let ((hit (and rd-class-method-hook
-                  (rd-class-method-hook tag method-name rest))))
-    (if (pair? hit)
-        (car hit)
-        (let ((jvm (jch-jvm-spelling tag)))
-          (cond
-            ((or (string=? method-name "getName")
-                 (string=? method-name "getCanonicalName")
-                 (string=? method-name "getTypeName"))
-             jvm)
-            ((string=? method-name "getSimpleName") (last-dot jvm))
-            ((string=? method-name "toString")
-             (string-append "class " jvm))
-            (else (dispatch-miss obj method-name rest)))))))
-
 (define (rd-multifn-method obj method-name rest)
   (cond
     ((string=? method-name "addMethod")
@@ -4394,7 +4807,7 @@
     ((string=? method-name "getMethod")
      (or (hashtable-ref (jolt-multifn-methods obj) (car rest) #f)
          jolt-nil))
-    ((string=? method-name "getMethodTable")
+    ((and (null? rest) (string=? method-name "getMethodTable"))
      (let* ((tbl (jolt-multifn-methods obj))
             (kv (jolt-with-mutex
                   mm-tbl-mu
@@ -4408,45 +4821,142 @@
              (loop
                (fx+ i 1)
                (jolt-assoc1 m (vector-ref ks i) (vector-ref vs i)))))))
-    ((string=? method-name "toString")
+    ((and (null? rest) (string=? method-name "toString"))
      (jolt-str-render-one obj))
     (else (dispatch-miss obj method-name rest))))
 
-(define (rd-record-map-method obj method-name rest)
+(define record-class-methods
+  (make-hashtable string-hash string=?))
+
+(for-each
+  (lambda (e)
+    (hashtable-set!
+      record-class-methods
+      (car e)
+      (cons
+        (cdr e)
+        (hashtable-ref record-class-methods (car e) '()))))
+  (let ((value-at (lambda (r k) (jolt-get r k jolt-nil)))
+        (count (lambda (r) (jolt-count r)))
+        (refuse (lambda (r . _)
+                  (throw-jvm 'UnsupportedOperationException jolt-nil))))
+    (list (cons* "valAt" 1 value-at)
+     (cons* "valAt" 2 (lambda (r k d) (jolt-get r k d)))
+     (cons* "assoc" 2 (lambda (r k v) (jolt-assoc1 r k v)))
+     (cons* "without" 1 (lambda (r k) (jolt-dissoc r k)))
+     (cons*
+       "containsKey"
+       1
+       (lambda (r k) (jolt-truthy? (jolt-contains? r k))))
+     (cons*
+       "entryAt"
+       1
+       (lambda (r k)
+         (if (jolt-truthy? (jolt-contains? r k))
+             (make-map-entry k (value-at r k))
+             jolt-nil)))
+     (cons* "cons" 1 (lambda (r x) (jolt-conj1 r x)))
+     (cons* "equiv" 1 (lambda (r x) (jolt= r x)))
+     (cons* "count" 0 count)
+     (cons* "seq" 0 (lambda (r) (jolt-seq r)))
+     (cons*
+       "empty"
+       0
+       (lambda (r)
+         (throw-jvm
+           'UnsupportedOperationException
+           (string-append
+             "Can't create empty: "
+             (jolt-class-label r)))))
+     (cons* "iterator" 0 (lambda (r) (rd-collection-iterator r)))
+     (cons* "hasheq" 0 (lambda (r) (jolt-hasheq r)))
+     (cons* "meta" 0 (lambda (r) (jolt-meta r)))
+     (cons* "withMeta" 1 (lambda (r m) (jolt-with-meta r m)))
+     (cons* "size" 0 count)
+     (cons* "isEmpty" 0 (lambda (r) (eqv? 0 (jolt-count r))))
+     (cons* "get" 1 value-at)
+     (cons*
+       "containsValue"
+       1
+       (lambda (r v)
+         (and (jolt-truthy? v)
+              (exists
+                (lambda (x) (jolt= v x))
+                (seq->list (jolt-vals r))))))
+     (cons*
+       "keySet"
+       0
+       (lambda (r)
+         (apply jolt-hash-set (seq->list (jolt-keys r)))))
+     (cons* "values" 0 (lambda (r) (jolt-vals r)))
+     (cons*
+       "entrySet"
+       0
+       (lambda (r) (apply jolt-hash-set (seq->list (jolt-seq r)))))
+     (cons* "getLookupThunk" 1 (lambda (r k) jolt-nil))
+     (cons* "put" 2 refuse) (cons* "remove" 1 refuse)
+     (cons* "putAll" 1 refuse) (cons* "clear" 0 refuse))))
+
+(define (record-class-method name argc)
   (cond
-    ((string=? method-name "valAt")
-     (if (null? (cdr rest))
-         (jolt-get obj (car rest) jolt-nil)
-         (jolt-get obj (car rest) (cadr rest))))
-    ((string=? method-name "assoc")
-     (jolt-assoc1 obj (car rest) (cadr rest)))
-    ((string=? method-name "without")
-     (jolt-dissoc obj (car rest)))
-    ((string=? method-name "containsKey")
-     (if (jolt-truthy? (jolt-contains? obj (car rest))) #t #f))
-    ((string=? method-name "cons") (jolt-conj1 obj (car rest)))
-    ((string=? method-name "count") (jolt-count obj))
-    ((string=? method-name "seq") (jolt-seq obj))
-    ((string=? method-name "equiv")
-     (if (jolt= obj (car rest)) #t #f))
-    ((string=? method-name "entryAt")
-     (if (jolt-truthy? (jolt-contains? obj (car rest)))
-         (make-map-entry
-           (car rest)
-           (jolt-get obj (car rest) jolt-nil))
-         jolt-nil))
-    (else jolt-nil)))
+    ((assv argc (hashtable-ref record-class-methods name '())) =>
+     cdr)
+    (else #f)))
+
+(define (jrec-dot-method x name nargs)
+  (or (jrec-method-arity x name nargs)
+      (and (jrec-record? x)
+           (record-class-method name (fx- nargs 1)))))
+
+(define (rd-jrec-method obj name rest)
+  (let ((nargs (fx+ 1 (length rest))))
+    (cond
+      ((jrec-dot-method obj name nargs) =>
+       (lambda (f) (invoke-declared-method f obj name rest)))
+      ((and (null? rest) (jrec-bare-field obj name)) =>
+       (lambda (k) (jrec-lookup obj k jolt-nil)))
+      ((and (null? rest) (string=? name "toString"))
+       (jolt-str-one obj))
+      ((and (null? rest) (string=? name "hashCode"))
+       (jolt-java-hashcode obj))
+      ((and (fx=? nargs 2) (string=? name "equals"))
+       (if (jrec-record? obj)
+           (jolt-dot-equals obj (car rest))
+           (eq? obj (car rest))))
+      ((dropped-method (jrec-desc obj) name nargs) =>
+       (lambda (f) (apply jolt-invoke f obj rest)))
+      (else (dispatch-miss obj name rest)))))
+
+(define (proxy-class-method? obj name argc)
+  (or (jreify-delegate obj)
+      (let ((name (class-munge-name name)))
+        (exists
+          (lambda (key)
+            (let ((counts (key-method-counts key name)))
+              (or (not counts)
+                  (memv argc (car counts))
+                  (memv argc (cdr counts)))))
+          (jreify-protos obj)))))
 
 (define (rd-reify-method obj method-name rest rest-args)
   (let ((f (reify-method-ref obj method-name))
-        (d (jreify-delegate obj)))
+        (d (jreify-delegate obj))
+        (proxy? (jreify-proxy? obj)))
     (cond
       ((and f
-            iface-default-hook
-            (not (proc-accepts? f (fx+ 1 (length rest))))
-            (iface-default-hook obj method-name (length rest))) =>
-       (lambda (m) (apply m obj rest)))
-      (f (invoke-declared-method f obj method-name rest))
+            (or (proc-accepts? f (fx+ 1 (length rest)))
+                (and proxy?
+                     (proxy-class-method? obj method-name (length rest)))))
+       (invoke-declared-method f obj method-name rest))
+      ((and (not proxy?)
+            (null? rest)
+            (string=? method-name "meta"))
+       (jolt-meta obj))
+      ((and (not proxy?)
+            (pair? rest)
+            (null? (cdr rest))
+            (string=? method-name "withMeta"))
+       (jolt-with-meta obj (car rest)))
       ((and d (null? rest) (string=? method-name "toString"))
        (let* ((s (record-method-dispatch d method-name rest-args))
               (cn (jolt-class-label d))
@@ -4533,26 +5043,27 @@
 
 (define (rd-keyword-method obj method-name rest)
   (cond
-    ((string=? method-name "sym")
+    ((and (null? rest)
+          (or (string=? method-name "sym")
+              (string=? method-name "-sym")))
      (jolt-symbol (keyword-t-ns obj) (keyword-t-name obj)))
-    ((string=? method-name "getName") (keyword-t-name obj))
-    ((string=? method-name "getNamespace")
+    ((and (null? rest) (string=? method-name "getName"))
+     (keyword-t-name obj))
+    ((and (null? rest) (string=? method-name "getNamespace"))
      (or (keyword-t-ns obj) jolt-nil))
-    ((string=? method-name "toString")
+    ((and (null? rest) (string=? method-name "toString"))
      (string-append
        ":"
        (if (keyword-t-ns obj)
            (string-append (keyword-t-ns obj) "/")
            "")
        (keyword-t-name obj)))
-    ((string=? method-name "hashCode")
-     (jolt-s32
-       (+ (java-symbol-hash
-            (keyword-t-name obj)
-            (keyword-t-ns obj))
-          2654435769)))
-    ((string=? method-name "equals")
-     (and (pair? rest) (eq? obj (car rest))))
+    ((and (null? rest) (string=? method-name "hashCode"))
+     (java-keyword-hash obj))
+    ((and (pair? rest)
+          (null? (cdr rest))
+          (string=? method-name "equals"))
+     (eq? obj (car rest)))
     ((and (string=? method-name "compareTo")
           (pair? rest)
           (null? (cdr rest)))
@@ -4581,18 +5092,21 @@
 
 (define (rd-symbol-method obj method-name rest)
   (cond
-    ((string=? method-name "getName") (symbol-t-name obj))
-    ((string=? method-name "getNamespace")
+    ((and (null? rest) (string=? method-name "getName"))
+     (symbol-t-name obj))
+    ((and (null? rest) (string=? method-name "getNamespace"))
      (or (symbol-t-ns obj) jolt-nil))
-    ((string=? method-name "toString")
+    ((and (null? rest) (string=? method-name "toString"))
      (string-append
        (if (symbol-t-ns obj)
            (string-append (symbol-t-ns obj) "/")
            "")
        (symbol-t-name obj)))
-    ((string=? method-name "equals")
-     (and (pair? rest) (jolt=2 obj (car rest))))
-    ((string=? method-name "hashCode")
+    ((and (pair? rest)
+          (null? (cdr rest))
+          (string=? method-name "equals"))
+     (jolt=2 obj (car rest)))
+    ((and (null? rest) (string=? method-name "hashCode"))
      (java-symbol-hash (symbol-t-name obj) (symbol-t-ns obj)))
     ((and (string=? method-name "compareTo")
           (pair? rest)
@@ -4612,10 +5126,11 @@
 
 (define (rd-namespace-method obj method-name rest)
   (cond
-    ((or (string=? method-name "name")
-         (string=? method-name "getName"))
+    ((and (null? rest)
+          (member method-name '("name" "-name" "getName")))
      (jolt-symbol #f (jns-name obj)))
-    ((string=? method-name "toString") (jns-name obj))
+    ((and (null? rest) (string=? method-name "toString"))
+     (jns-name obj))
     ((and (string=? method-name "findInternedVar")
           (pair? rest)
           (null? (cdr rest)))
@@ -4632,57 +5147,68 @@
 
 (define (rd-var-method obj method-name rest)
   (cond
-    ((or (string=? method-name "ns")
-         (string=? method-name "-ns"))
+    ((and (null? rest)
+          (or (string=? method-name "ns")
+              (string=? method-name "-ns")))
      (intern-ns! (var-cell-ns obj)))
-    ((or (string=? method-name "sym")
-         (string=? method-name "-sym"))
+    ((and (null? rest)
+          (or (string=? method-name "sym")
+              (string=? method-name "-sym")))
      (jolt-symbol #f (var-cell-name obj)))
-    ((string=? method-name "toSymbol")
+    ((and (null? rest) (string=? method-name "toSymbol"))
      (jolt-symbol (var-cell-ns obj) (var-cell-name obj)))
-    ((string=? method-name "toString")
+    ((and (null? rest) (string=? method-name "toString"))
      (string-append
        "#'"
        (var-cell-ns obj)
        "/"
        (var-cell-name obj)))
-    ((string=? method-name "getRawRoot") (var-cell-root obj))
+    ((and (null? rest) (string=? method-name "getRawRoot"))
+     (var-cell-root obj))
     ((string=? method-name "invoke")
      (apply jolt-invoke obj rest))
     ((and (string=? method-name "applyTo")
           (pair? rest)
           (null? (cdr rest)))
      (apply jolt-invoke obj (seq->list (jolt-seq (car rest)))))
-    ((string=? method-name "isMacro") (var-cell-macro? obj))
-    ((string=? method-name "isBound") (jolt-var-bound-one? obj))
-    ((string=? method-name "hasRoot")
+    ((and (null? rest) (string=? method-name "isMacro"))
+     (var-cell-macro? obj))
+    ((and (null? rest) (string=? method-name "isBound"))
+     (jolt-var-bound-one? obj))
+    ((and (null? rest) (string=? method-name "hasRoot"))
      (not (jolt-var-unbound? (var-cell-root obj))))
-    ((string=? method-name "isDynamic") (var-cell-dynamic? obj))
-    ((string=? method-name "isPublic")
+    ((and (null? rest) (string=? method-name "isDynamic"))
+     (var-cell-dynamic? obj))
+    ((and (null? rest) (string=? method-name "isPublic"))
      (not (rd-var-meta-flag? obj "private")))
-    ((string=? method-name "getTag")
+    ((and (null? rest) (string=? method-name "getTag"))
      (rd-var-meta-get obj "tag"))
-    ((or (string=? method-name "deref")
-         (string=? method-name "get"))
+    ((and (null? rest)
+          (or (string=? method-name "deref")
+              (string=? method-name "get")))
      (var-cell-deref obj))
     ((and (string=? method-name "getThreadBinding")
           (null? rest))
      (jolt-var-thread-binding obj))
-    ((string=? method-name "setDynamic")
+    ((and (string=? method-name "setDynamic")
+          (or (null? rest) (null? (cdr rest))))
      (var-cell-dynamic?-set!
        obj
        (if (pair? rest) (jolt-truthy? (car rest)) #t))
      obj)
-    ((string=? method-name "setMacro")
+    ((and (null? rest) (string=? method-name "setMacro"))
      (jolt-alter-meta! obj jolt-assoc jolt-kw-var-macro #t)
      jolt-nil)
-    ((string=? method-name "bindRoot")
+    ((and (string=? method-name "bindRoot")
+          (pair? rest)
+          (null? (cdr rest)))
      (jolt-alter-var-root obj (lambda (_) (car rest)))
      (var-cell-macro-flag! obj #f)
      (when (rd-var-meta obj)
        (jolt-alter-meta! obj jolt-dissoc2 jolt-kw-var-macro))
      jolt-nil)
-    ((string=? method-name "alterRoot")
+    ((and (string=? method-name "alterRoot")
+          (fx=? (length rest) 2))
      (apply
        jolt-alter-var-root
        obj
@@ -4695,12 +5221,13 @@
          (var-cell-ns obj)
          (var-cell-name obj)))
      jolt-nil)
-    ((and (string=? method-name "set") (pair? rest))
+    ((and (string=? method-name "set")
+          (pair? rest)
+          (null? (cdr rest)))
      (jolt-set-var! obj (car rest)))
     ((and (string=? method-name "fn") (null? rest))
      (let ((v (var-cell-deref obj)))
-       (if (jolt-truthy?
-             (jolt-invoke1 (var-deref "clojure.core" "ifn?") v))
+       (if (jolt-ifn-value? v)
            v
            (jolt-throw
              (jolt-host-throwable
@@ -4713,13 +5240,15 @@
 
 (define (rd-char-method obj method-name rest)
   (cond
-    ((string=? method-name "toString") (string obj))
-    ((string=? method-name "charValue") obj)
-    ((string=? method-name "hashCode") (char->integer obj))
-    ((string=? method-name "equals")
-     (and (pair? rest)
-          (char? (car rest))
-          (char=? obj (car rest))))
+    ((and (null? rest) (string=? method-name "toString"))
+     (string obj))
+    ((and (null? rest) (string=? method-name "charValue")) obj)
+    ((and (null? rest) (string=? method-name "hashCode"))
+     (char->integer obj))
+    ((and (pair? rest)
+          (null? (cdr rest))
+          (string=? method-name "equals"))
+     (and (char? (car rest)) (char=? obj (car rest))))
     ((and (string=? method-name "compareTo")
           (pair? rest)
           (null? (cdr rest)))
@@ -4734,10 +5263,14 @@
   (cond
     ((and (string=? method-name "booleanValue") (null? rest))
      obj)
-    ((string=? method-name "toString") (jolt-str-one obj))
-    ((string=? method-name "hashCode") (jolt-hash obj))
-    ((string=? method-name "equals")
-     (and (pair? rest) (eq? obj (car rest))))
+    ((and (null? rest) (string=? method-name "toString"))
+     (jolt-str-one obj))
+    ((and (null? rest) (string=? method-name "hashCode"))
+     (jolt-hash obj))
+    ((and (pair? rest)
+          (null? (cdr rest))
+          (string=? method-name "equals"))
+     (eq? obj (car rest)))
     ((and (string=? method-name "compareTo")
           (pair? rest)
           (null? (cdr rest)))
@@ -4764,6 +5297,7 @@
   (let ((empty? (jolt-nil? (jolt-seq obj))))
     (cond
       ((string=? method-name "removeIf")
+       (jutil-need-arg (car rest))
        (if (and (not empty?)
                 (let loop ((s (jolt-seq obj)))
                   (and (not (jolt-nil? s))
@@ -4775,14 +5309,17 @@
                            (loop (seq-step s))))))
            (throw-jvm 'UnsupportedOperationException jolt-nil)
            #f))
+      ((string=? method-name "replaceAll")
+       (jutil-need-arg (car rest))
+       (if empty?
+           jolt-nil
+           (throw-jvm 'UnsupportedOperationException jolt-nil)))
       ((not empty?)
        (throw-jvm 'UnsupportedOperationException jolt-nil))
       ((or (string=? method-name "removeFirst")
            (string=? method-name "removeLast"))
        (throw-jvm 'NoSuchElementException jolt-nil))
-      ((or (string=? method-name "replaceAll")
-           (string=? method-name "sort"))
-       jolt-nil)
+      ((string=? method-name "sort") jolt-nil)
       (else
        (throw-jvm 'UnsupportedOperationException jolt-nil)))))
 
@@ -4797,26 +5334,51 @@
       (rd-instance-of? "clojure.lang.Sequential" x)))
 
 (define (rd-java-list? x)
-  (or (rd-java-sequential? x)
-      (rd-instance-of? "java.util.List" x)))
+  (or (jutil-list? x)
+      (rd-java-sequential? x)
+      (rd-java-kind? x '(ralist list) "java.util.List")))
+
+(define (rd-java-kind? x kinds cname)
+  (if (jhost? x)
+      (and (memq (jutil-any-kind x) kinds) #t)
+      (rd-instance-of? cname x)))
 
 (define (jolt-dot-equals obj o)
-  (if (htable-sorted? obj)
-      (sc-cce-false (lambda () (rd-coll-equals? obj o)))
-      (rd-coll-equals? obj o)))
+  (cond
+    ((htable-sorted? obj)
+     (sc-cce-false (lambda () (rd-coll-equals? obj o))))
+    ((and (pvec? obj)
+          (or (jrec? o) (jreify? o))
+          (not (user-vector? o))
+          (rd-instance-of? "java.util.List" o))
+     (and (eqv? (jolt-java-hashcode o) (jolt-java-hashcode obj))
+          (rd-coll-equals? obj o)))
+    (else (rd-coll-equals? obj o))))
 
 (define (abstract-coll-equals? obj o)
-  (if (let ((asked (if (rd-java-map? obj) o obj)))
-        (or (pmap? asked) (pset? asked)))
-      (jolt-dot-equals obj o)
-      (false-on-throw
-        '("java.lang.ClassCastException"
-           "java.lang.NullPointerException")
-        (lambda () (jolt-dot-equals obj o)))))
+  (let* ((map? (rd-java-map? obj)) (asked (if map? o obj)))
+    (define (same?)
+      (or (and (jutil-sorted? obj)
+               (jutil-sorted? o)
+               (jutil-listed-alike? obj o))
+          (if map?
+              (rd-same-entries? obj o rd-util-equals?)
+              (rd-same-members? obj o))))
+    (and (if map? (rd-java-map? o) (rd-java-set? o))
+         (let ((n (jutil-size obj)))
+           (and (= n (jutil-size o))
+                (or (eqv? n 0)
+                    (if (or (pmap? asked) (pset? asked))
+                        (same?)
+                        (false-on-throw
+                          '("java.lang.ClassCastException"
+                             "java.lang.NullPointerException")
+                          same?))))))))
 
 (define (abstract-list-equals? v o)
-  (and (or (pvec? o) (rd-instance-of? "java.util.List" o))
-       (jolt-dot-equals v o)))
+  (and (or (pvec? o)
+           (rd-java-kind? o '(ralist list) "java.util.List"))
+       (rd-coll-equals? v o)))
 
 (define (rd-coll-equals? obj o)
   (cond
@@ -4824,16 +5386,15 @@
          (pmap? obj)
          (htable-sorted-map? obj)
          (and (jhost? obj) (rd-java-map? obj)))
-     (and (rd-java-map? o) (rd-map-equals? obj o)))
+     (and (rd-java-map? o)
+          (= (jolt-count obj) (jolt-count o))
+          (rd-same-entries? obj o rd-util-equals?)))
     ((or (pset? obj)
          (htable-sorted-set? obj)
          (and (jhost? obj) (rd-java-set? obj)))
      (and (rd-java-set? o)
           (= (jolt-count obj) (jolt-count o))
-          (let loop ((s (jolt-seq o)))
-            (or (jolt-nil? s)
-                (and (rd-set-has? obj (jolt-first s))
-                     (loop (jolt-next s)))))))
+          (rd-same-members? obj o)))
     ((and (pvec? obj) (pvec? o))
      (let ((n (jolt-count obj)))
        (and (= n (jolt-count o))
@@ -4846,7 +5407,8 @@
          (empty-list-t? obj)
          (jolt-lazyseq? obj)
          (jolt-queue? obj)
-         (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
+         (and (jhost? obj)
+              (rd-java-kind? obj '(ralist list) "java.util.List")))
      (and (if (jolt-queue? obj)
               (rd-java-sequential? o)
               (rd-java-list? o))
@@ -4860,33 +5422,61 @@
     (else (if (jolt= obj o) #t #f))))
 
 (define (rd-java-map? x)
-  (jolt-truthy?
-    (instance-check (jolt-symbol #f "java.util.Map") x)))
+  (or (pmap? x)
+      (htable-sorted-map? x)
+      (rd-java-kind? x '(map) "java.util.Map")))
 
 (define (rd-java-set? x)
   (or (pset? x)
       (htable-sorted-set? x)
-      (jolt-truthy?
-        (instance-check (jolt-symbol #f "java.util.Set") x))))
+      (rd-java-kind? x '(set entries) "java.util.Set")))
 
 (define (rd-set-has? set x)
-  (or (jolt-truthy? (jolt-contains? set x))
+  (rd-set-holds? jolt-contains? set x))
+
+(define (rd-set-holds? has? set x)
+  (or (jolt-truthy? (has? set x))
       (and (flonum? x)
            (not (= x x))
            (let loop ((s (jolt-seq set)))
              (and (not (jolt-nil? s))
                   (or (eq? (jolt-first s) x) (loop (jolt-next s))))))))
 
-(define (rd-map-equals? m o)
-  (and (= (jolt-count m) (jolt-count o))
-       (let loop ((s (jolt-seq m)))
-         (or (jolt-nil? s)
-             (let* ((e (jolt-first s)) (k (jolt-nth e 0 jolt-nil)))
-               (and (jolt-truthy? (jolt-contains? o k))
-                    (rd-util-equals?
-                      (jolt-nth e 1 jolt-nil)
-                      (jolt-get o k jolt-nil))
-                    (loop (jolt-next s))))))))
+(define (rd-same-members? set o)
+  (let ((has? (rd-op-for
+                set
+                jolt-contains-arms
+                jolt-contains?)))
+    (rd-every? (lambda (x) (rd-set-holds? has? set x)) o)))
+
+(define (rd-same-entries? m o same?)
+  (let ((ref (rd-op-for o jolt-get-arms jolt-get)))
+    (rd-every?
+      (lambda (e)
+        (rd-maps-to? ref o (jolt-nth e 0 jolt-nil)
+          (jolt-nth e 1 jolt-nil) same?))
+      m)))
+
+(define (rd-op-for coll arms op)
+  (let ((arm (and (jhost? coll)
+                  (find (lambda (arm) ((car arm) coll)) arms))))
+    (if arm (cdr arm) op)))
+
+(define (rd-every? pred c)
+  (if (jutil-any-kind c)
+      (for-all pred (jutil-coll-elems c))
+      (let loop ((s (jolt-seq c)))
+        (or (jolt-nil? s)
+            (and (pred (jolt-first s)) (loop (jolt-next s)))))))
+
+(define rd-no-value (list 'no-value))
+
+(define (rd-maps-to? ref o k v same?)
+  (if (or (jrec? o) (jreify? o))
+      (and (jolt-truthy? (jolt-contains? o k))
+           (same? v (jolt-get o k jolt-nil)))
+      (let ((w (ref o k rd-no-value)))
+        (and (not (eq? w rd-no-value)) (same? v w)))))
 
 (define (jrec-bare-field obj name)
   (let ((k (jrec-member-field obj (keyword #f name))))
@@ -4898,32 +5488,15 @@
          rest-args)
   (let ((rest (method-rest-args->list rest-args)))
     (cond
-      ((and (procedure? obj) (deftype-ctor-tag obj)) =>
-       (lambda (tag)
-         (rd-type-token-method obj tag method-name rest)))
       ((jolt-multifn? obj)
        (rd-multifn-method obj method-name rest))
-      ((and (jrec? obj)
-            (jrec-method-arity obj method-name (+ 1 (length rest)))) =>
-       (lambda (f)
-         (invoke-declared-method f obj method-name rest)))
-      ((and (jrec? obj)
-            (null? rest)
-            (jrec-bare-field obj method-name)) =>
-       (lambda (k) (jrec-lookup obj k jolt-nil)))
-      ((and (jrec-record? obj)
-            (member
-              method-name
-              '("valAt" "assoc" "without" "containsKey" "cons" "count"
-                 "seq" "equiv" "entryAt" "empty")))
-       (rd-record-map-method obj method-name rest))
+      ((jrec? obj) (rd-jrec-method obj method-name rest))
       ((jreify? obj) =>
        (lambda (_)
          (rd-reify-method obj method-name rest rest-args)))
       ((string? obj) (jolt-string-method method-name obj rest))
       ((jiterator? obj) (rd-iterator-method obj method-name rest))
-      ((and (string=? method-name "iterator")
-            (not (abstract-method? obj method-name (length rest))))
+      ((and (null? rest) (string=? method-name "iterator"))
        (rd-collection-iterator obj))
       ((keyword-t? obj) (rd-keyword-method obj method-name rest))
       ((symbol-t? obj) (rd-symbol-method obj method-name rest))
@@ -4974,23 +5547,21 @@
            (else (list->cseq items)))))
       ((rd-coll-mutator? obj method-name (length rest))
        (rd-coll-mutator-call obj method-name rest))
-      ((string=? method-name "toString") (jolt-str-one obj))
-      ((string=? method-name "hashCode")
+      ((and (null? rest) (string=? method-name "toString"))
+       (jolt-str-one obj))
+      ((and (null? rest) (string=? method-name "hashCode"))
        (if (or (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj))
            (jolt-java-hashcode obj)
            (jolt-hash obj)))
-      ((string=? method-name "equals")
-       (and (pair? rest) (jolt-dot-equals obj (car rest))))
+      ((and (pair? rest)
+            (null? (cdr rest))
+            (string=? method-name "equals"))
+       (jolt-dot-equals obj (car rest)))
+      ((and (null? rest)
+            (string=? method-name "isRealized")
+            (rd-realized obj)) =>
+       car)
       ((string=? method-name "__methodImplCache") jolt-nil)
-      ((jrec? obj)
-       (let ((boxed (and (not (abstract-method?
-                                obj
-                                method-name
-                                (length rest)))
-                         (dot-coll-method obj method-name rest))))
-         (if boxed
-             (car boxed)
-             (dispatch-miss obj method-name rest))))
       (else (dispatch-miss obj method-name rest)))))
 
 (define class-ext-fallback-hook #f)
@@ -5035,6 +5606,88 @@
      (of-arity 0 (lambda (o) (jolt-class o))))
     (else #f)))
 
+(define (respelled-method obj name nargs)
+  (let* ((munged (class-munge-name name))
+         (nm (find
+               (lambda (n)
+                 (and (not (string=? n name))
+                      (string=? (class-munge-name n) munged)))
+               (cond
+                 ((jrec? obj) (type-method-names (jrec-rtag obj)))
+                 ((jreify? obj) (reify-method-names obj))
+                 (else '()))))
+         (f (and nm
+                 (if (jrec? obj)
+                     (find-method-any-protocol-arity
+                       (jrec-rtag obj)
+                       nm
+                       (fx+ nargs 1))
+                     (reify-method-ref obj nm)))))
+    (and f (proc-accepts? f (fx+ nargs 1)) f)))
+
+(define value-class-methods
+  (list
+    (list
+      "meta"
+      0
+      "clojure.lang.IMeta"
+      (lambda (o) (jolt-meta o)))
+    (list
+      "withMeta"
+      1
+      "clojure.lang.IObj"
+      (lambda (o m) (jolt-with-meta o m)))
+    (list
+      "alterMeta"
+      2
+      "clojure.lang.IReference"
+      (lambda (o f args)
+        (apply jolt-alter-meta! o f (rd-args->list args))))
+    (list
+      "resetMeta"
+      1
+      "clojure.lang.IReference"
+      (lambda (o m) (jolt-reset-meta! o m)))
+    (list
+      "hasheq"
+      0
+      "clojure.lang.IHashEq"
+      (lambda (o) (jolt-hasheq o)))
+    (list
+      "drop"
+      1
+      "clojure.lang.IDrop"
+      (lambda (o n) (jolt-nthnext o n)))
+    (list
+      "keyIterator"
+      0
+      "clojure.lang.IMapIterable"
+      (lambda (o) (rd-collection-iterator (jolt-keys o))))
+    (list
+      "valIterator"
+      0
+      "clojure.lang.IMapIterable"
+      (lambda (o) (rd-collection-iterator (jolt-vals o))))
+    (list
+      "call"
+      0
+      "clojure.lang.AFn"
+      (lambda (o) (jolt-invoke o)))
+    (list
+      "run"
+      0
+      "clojure.lang.AFn"
+      (lambda (o) (jolt-invoke o) jolt-nil))))
+
+(define (value-class-method obj name argc)
+  (let ((row (assoc name value-class-methods)))
+    (and row
+         (fx=? argc (cadr row))
+         (not (jrec? obj))
+         (not (jreify? obj))
+         (jolt-truthy? (instance-check (caddr row) obj))
+         (cadddr row))))
+
 (define (dispatch-miss obj method-name args)
   (let ((d (or (and enum-method-hook
                     (enum-method-hook obj method-name (length args)))
@@ -5058,9 +5711,13 @@
                    obj
                    method-name
                    (apply jolt-vector args)))))
+            ((value-class-method obj method-name (length args)) =>
+             (lambda (m) (apply m obj args)))
             ((and (not (jolt-nil? obj))
                   (object-method-fallback method-name)) =>
              (lambda (m) (apply m obj args)))
+            ((respelled-method obj method-name (length args)) =>
+             (lambda (m) (apply jolt-invoke m obj args)))
             ((abstract-method? obj method-name (length args))
              (abstract-method-throw obj method-name))
             (else (no-method-throw method-name obj (length args))))))))
@@ -5280,40 +5937,45 @@
 (define (dot-coll-core name . args)
   (apply jolt-invoke (var-deref "clojure.core" name) args))
 
+(define-syntax dot-is?
+  (syntax-rules ()
+    ((_ name n s c ...)
+     (and (or (fx=? n c) ...) (string=? name s)))))
+
 (define (dot-coll-method obj name args)
+  (dot-coll-method/n obj name args (length args)))
+
+(define (dot-coll-method/n obj name args n)
   (cond
-    ((string=? name "count") (list (jolt-count obj)))
-    ((and (string=? name "seq") (null? args))
-     (list (jolt-seq obj)))
-    ((string=? name "iterator")
+    ((dot-is? name n "count" 0) (list (jolt-count obj)))
+    ((dot-is? name n "seq" 0) (list (jolt-seq obj)))
+    ((dot-is? name n "iterator" 0)
      (list (rd-collection-iterator obj)))
-    ((string=? name "nth")
+    ((dot-is? name n "nth" 1 2)
      (dot-coll-has! obj name args '(vec))
      (list (apply jolt-nth obj args)))
-    ((string=? name "get")
+    ((dot-is? name n "get" 1)
      (let ((k (dot-coll-kind-fast obj)))
        (cond
          ((eq? k 'queue) (no-method-throw name obj (length args)))
          ((memq k dck-list) (list (jolt-nth obj (car args))))
          (else (list (apply jolt-get obj args))))))
-    ((string=? name "valAt")
+    ((dot-is? name n "valAt" 1 2)
      (dot-coll-has! obj name args dck-assoc)
      (list (apply jolt-get obj args)))
-    ((string=? name "containsKey")
+    ((dot-is? name n "containsKey" 1)
      (dot-coll-has! obj name args dck-assoc)
      (list (jolt-contains? obj (car args))))
-    ((and (string=? name "contains")
-          (or (dot-coll-kind-fast obj)
-              (rd-instance-of? "java.util.Collection" obj)))
+    ((dot-is? name n "contains" 1)
      (dot-coll-has! obj name args dck-coll)
      (list
        (cond
          ((pset? obj) (rd-set-has? obj (car args)))
          ((htable-sorted-set? obj) (jolt-contains? obj (car args)))
          (else (if (dot-coll-index-of obj (car args) #f) #t #f)))))
-    ((string=? name "size") (list (jolt-count obj)))
-    ((string=? name "isEmpty") (list (jolt-empty? obj)))
-    ((string=? name "forEach")
+    ((dot-is? name n "size" 0) (list (jolt-count obj)))
+    ((dot-is? name n "isEmpty" 0) (list (jolt-empty? obj)))
+    ((dot-is? name n "forEach" 1)
      (let ((f (car args)))
        (cond
          ((jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
@@ -5324,75 +5986,75 @@
          ((jolt-map? obj) (no-method-throw name obj 1))
          (else
           (jolt-reflect-cast-fail f "java.util.function.Consumer")))))
-    ((string=? name "hashCode") (list (jolt-java-hashcode obj)))
-    ((string=? name "cons") (list (jolt-conj obj (car args))))
-    ((or (string=? name "assoc") (string=? name "assocN"))
+    ((dot-is? name n "hashCode" 0)
+     (list (jolt-java-hashcode obj)))
+    ((dot-is? name n "cons" 1)
+     (list (jolt-conj obj (car args))))
+    ((or (dot-is? name n "assoc" 2) (dot-is? name n "assocN" 2))
      (dot-coll-has!
        obj
        name
        args
        (if (string=? name "assoc") dck-assoc '(vec)))
      (list (jolt-assoc obj (car args) (cadr args))))
-    ((and (string=? name "assocEx") (fx=? (length args) 2))
+    ((dot-is? name n "assocEx" 2)
      (dot-coll-has! obj name args '(map smap))
      (if (jolt-truthy? (jolt-contains? obj (car args)))
          (throw-jvm 'RuntimeException "Key already present")
          (list (jolt-assoc obj (car args) (cadr args)))))
-    ((string=? name "without")
+    ((dot-is? name n "without" 1)
      (dot-coll-has! obj name args '(map smap))
      (list (jolt-dissoc obj (car args))))
-    ((string=? name "disjoin")
+    ((dot-is? name n "disjoin" 1)
      (dot-coll-has! obj name args '(set sset))
      (list (jolt-disj obj (car args))))
-    ((string=? name "pop")
+    ((dot-is? name n "pop" 0)
      (dot-coll-has! obj name args dck-stack)
      (list (jolt-pop obj)))
-    ((string=? name "peek")
+    ((dot-is? name n "peek" 0)
      (dot-coll-has! obj name args dck-stack)
      (list (jolt-peek obj)))
-    ((string=? name "equiv")
+    ((dot-is? name n "equiv" 1)
      (list (if (jolt= obj (car args)) #t #f)))
-    ((string=? name "asTransient")
+    ((dot-is? name n "asTransient" 0)
+     (dot-coll-has! obj name args '(vec map set))
      (list (jolt-transient-new obj)))
-    ((string=? name "meta") (list (jolt-meta obj)))
-    ((string=? name "withMeta")
+    ((dot-is? name n "meta" 0) (list (jolt-meta obj)))
+    ((dot-is? name n "withMeta" 1)
      (list (jolt-with-meta obj (car args))))
-    ((and (jolt-map-entry? obj)
+    ((and (fx=? n 0)
+          (jolt-map-entry? obj)
           (or (string=? name "key") (string=? name "getKey")))
      (list (jolt-nth obj 0)))
-    ((and (jolt-map-entry? obj)
+    ((and (fx=? n 0)
+          (jolt-map-entry? obj)
           (or (string=? name "val") (string=? name "getValue")))
      (list (jolt-nth obj 1)))
-    ((and (jolt-map? obj) (string=? name "keySet"))
+    ((and (dot-is? name n "keySet" 0) (jolt-map? obj))
      (list (apply jolt-hash-set (seq->list (jolt-keys obj)))))
-    ((and (jolt-map? obj) (string=? name "values"))
+    ((and (dot-is? name n "values" 0) (jolt-map? obj))
      (list (apply jolt-vector (seq->list (jolt-vals obj)))))
-    ((and (jolt-map? obj)
-          (string=? name "entrySet")
-          (jrec-record? obj))
-     (list (apply jolt-hash-set (seq->list (jolt-seq obj)))))
-    ((and (jolt-map? obj) (string=? name "entrySet"))
+    ((and (dot-is? name n "entrySet" 0) (jolt-map? obj))
      (list (jolt-seq obj)))
-    ((and (string=? name "spliterator")
+    ((and (dot-is? name n "spliterator" 0)
           persistent-spliterator-hook)
      (list (persistent-spliterator-hook obj)))
-    ((string=? name "reduce")
-     (when (and (dot-coll-kind-fast obj)
-                (not (rd-instance-of?
-                       (if (pair? (cdr args))
-                           "clojure.lang.IReduceInit"
-                           "clojure.lang.IReduce")
-                       obj)))
-       (no-method-throw name obj (length args)))
+    ((dot-is? name n "reduce" 1 2)
+     (unless (rd-instance-of?
+               (if (pair? (cdr args))
+                   "clojure.lang.IReduceInit"
+                   "clojure.lang.IReduce")
+               obj)
+       (no-method-throw name obj n))
      (list
        (if (pair? (cdr args))
            (jolt-reduce (car args) (cadr args) obj)
            (jolt-reduce (car args) obj))))
-    ((string=? name "entryAt")
+    ((dot-is? name n "entryAt" 1)
      (dot-coll-has! obj name args dck-assoc)
      (list (dot-coll-core "find" obj (car args))))
-    ((or (string=? name "indexOf")
-         (string=? name "lastIndexOf"))
+    ((or (dot-is? name n "indexOf" 1)
+         (dot-is? name n "lastIndexOf" 1))
      (and (dot-coll-builtin! obj name args dck-list)
           (list
             (or (dot-coll-index-of
@@ -5400,7 +6062,7 @@
                   (car args)
                   (string=? name "lastIndexOf"))
                 -1))))
-    ((string=? name "subList")
+    ((dot-is? name n "subList" 2)
      (and (dot-coll-builtin! obj name args dck-list)
           (list
             (dot-coll-core
@@ -5408,49 +6070,47 @@
               (if (pvec? obj) obj (dot-coll-core "vec" obj))
               (car args)
               (cadr args)))))
-    ((string=? name "toArray")
+    ((dot-is? name n "toArray" 0 1)
      (and (dot-coll-builtin! obj name args dck-coll)
           (list
             (if (or (null? args) (not rd-to-array-into-hook))
                 (dot-coll-core "to-array" obj)
                 (rd-to-array-into-hook obj (car args))))))
     ((and (jolt-map? obj)
-          (rd-mutator-in? rd-map-mutators name (length args)))
+          (rd-mutator-in? rd-map-mutators name n))
      (throw-jvm 'UnsupportedOperationException jolt-nil))
     ((and rd-map-default-hook
           (jolt-map? obj)
-          (rd-mutator-in? rd-map-default-names name (length args)))
-     (list
-       (apply (rd-map-default-hook name (length args)) obj args)))
-    ((string=? name "empty")
+          (rd-mutator-in? rd-map-default-names name n))
+     (list (apply (rd-map-default-hook name n) obj args)))
+    ((dot-is? name n "empty" 0)
      (and (dot-coll-builtin! obj name args dck-all)
           (list (dot-coll-core "empty" obj))))
-    ((string=? name "hasheq") (list (jolt-hasheq obj)))
-    ((string=? name "kvreduce")
+    ((dot-is? name n "hasheq" 0) (list (jolt-hasheq obj)))
+    ((dot-is? name n "kvreduce" 2)
      (and (dot-coll-builtin! obj name args dck-assoc)
           (list (jolt-reduce-kv (car args) (cadr args) obj))))
-    ((string=? name "first")
+    ((dot-is? name n "first" 0)
      (and (dot-coll-builtin! obj name args dck-seq)
           (list (jolt-first obj))))
-    ((string=? name "next")
+    ((dot-is? name n "next" 0)
      (and (dot-coll-builtin! obj name args dck-seq)
           (list (jolt-next obj))))
-    ((string=? name "more")
+    ((dot-is? name n "more" 0)
      (and (dot-coll-builtin! obj name args dck-seq)
           (list (jolt-rest obj))))
-    ((string=? name "rseq")
+    ((dot-is? name n "rseq" 0)
      (and (dot-coll-builtin! obj name args '(vec sset smap))
           (list (jolt-rseq obj))))
-    ((and (string=? name "containsAll") (fx=? 1 (length args)))
+    ((dot-is? name n "containsAll" 1)
      (and (dot-coll-builtin! obj name args dck-coll)
           (list (dot-coll-contains-all? obj (car args)))))
-    ((and (string=? name "listIterator")
-          rd-list-iterator-hook
-          (fx<=? (length args) 1))
+    ((and (dot-is? name n "listIterator" 0 1)
+          rd-list-iterator-hook)
      (and (dot-coll-builtin! obj name args dck-list)
           (list
             (rd-list-iterator-hook obj (dot-coll-kind-fast obj) args))))
-    ((and (string=? name "compareTo") (fx=? 1 (length args)))
+    ((dot-is? name n "compareTo" 1)
      (and (dot-coll-builtin! obj name args '(vec))
           (list (rd-vector-compare-to obj (car args)))))
     (else #f)))
@@ -5673,7 +6333,8 @@
 (register-method-arm!
   arm-priority-getclass
   (lambda (obj method-name rest-args)
-    (if (string=? method-name "getClass")
+    (if (and (string=? method-name "getClass")
+             (method-rest-args-empty? rest-args))
         (jolt-class obj)
         'pass)))
 
@@ -5697,39 +6358,86 @@
              (f v))))
       (else #f))))
 
-(define-record-type jreify
-  (fields methods protos delegate (mutable cname) meta layout
-    env)
-  (nongenerative chez-jreify-v5))
-
-(register-code-value! jreify?)
-
 (define reify-method-slot-memo-cap 32)
 
 (define (reify-method-slot-miss slots name)
-  (let ((i (hashtable-ref (car slots) name #f)))
+  (let ((i (hashtable-ref (vector-ref slots 0) name #f))
+        (memo (vector-ref slots 1)))
     (jolt-with-mutex
       reify-shape-mu
       (when (fx<?
-              (hashtable-size (cdr slots))
+              (hashtable-size memo)
               reify-method-slot-memo-cap)
-        (hashtable-set! (cdr slots) name i)))
+        (hashtable-set! memo name i)))
     i))
 
 (define (reify-method-ref obj name)
   (and (jreify? obj)
        (let* ((m (jreify-methods obj))
-              (slots (car m))
-              (i (if (pair? slots)
-                     (let ((i (hashtable-ref (cdr slots) name 'uncached)))
-                       (if (eq? i 'uncached)
-                           (reify-method-slot-miss slots name)
-                           i))
-                     (hashtable-ref slots name #f))))
+              (site? (vector? (car m)))
+              (slots (if site? (car m) (jreify-env obj)))
+              (i (hashtable-ref (vector-ref slots 1) name 'uncached))
+              (i (if (eq? i 'uncached)
+                     (reify-method-slot-miss slots name)
+                     i)))
          (cond
            (i (vector-ref (cdr m) i))
-           ((pair? slots) #f)
+           (site? #f)
            (else (reify-inherited-hook obj name))))))
+
+(define (reify-method-names obj)
+  (let ((slots (car (jreify-methods obj))))
+    (vector->list
+      (hashtable-keys
+        (if (vector? slots) (vector-ref slots 0) slots)))))
+
+(define (reify-core-method x name)
+  (let* ((m (jreify-methods x))
+         (slots (if (vector? (car m)) (car m) (jreify-env x)))
+         (memo (vector-ref slots 2))
+         (i (if (eqv? (car memo) jch-graph-epoch)
+                (hashtable-ref (cdr memo) name 'uncached)
+                'uncached))
+         (i (if (eq? i 'uncached)
+                (reify-core-slot-miss x slots name)
+                i)))
+    (cond
+      ((fixnum? i) (vector-ref (cdr m) i))
+      ((eq? i 'inherited) (reify-inherited-hook x name))
+      (else i))))
+
+(define (reify-core-slot-miss x slots name)
+  (let* ((epoch (jch-epoch))
+         (i (hashtable-ref (vector-ref slots 0) name #f))
+         (i (cond
+              ((or i (not (vector? (car (jreify-methods x)))))
+               (and (reify-implements-core? x name) (or i 'inherited)))
+              (else
+               (abstract-core-method
+                 name
+                 #f
+                 (lambda (i) (reify-isa? x i)))))))
+    (jolt-with-mutex
+      reify-shape-mu
+      (when (not (eqv? (car (vector-ref slots 2)) epoch))
+        (let ((fresh (cons epoch (make-weak-eq-hashtable))))
+          (memory-order-release)
+          (vector-set! slots 2 fresh)))
+      (let ((memo (cdr (vector-ref slots 2))))
+        (when (fx<?
+                (hashtable-size memo)
+                reify-method-slot-memo-cap)
+          (hashtable-set! memo name i))))
+    i))
+
+(define (reify-implements-core? x name)
+  (let ((ifaces (hashtable-ref core-method-ifaces name #f)))
+    (or (not ifaces)
+        (exists (lambda (i) (reify-isa? x i)) ifaces)
+        (exists
+          (lambda (p)
+            (and (not (proto-key-qualified? p)) (not (jch-known? p))))
+          (jreify-protos x)))))
 
 (define reify-inherited-hook (lambda (obj name) #f))
 
@@ -5749,11 +6457,11 @@
 (define (jreify-proxy? x)
   (and (jreify? x)
        (or (and (jreify-delegate x) #t)
-           (and (not (pair? (car (jreify-methods x))))
+           (and (not (vector? (car (jreify-methods x))))
                 (reify-class-isa? x "clojure.lang.IProxy")))))
 
 (define (reify-declared-hash x)
-  (or (reify-method-ref x "hasheq")
+  (or (reify-core-method x "hasheq")
       (reify-method-ref x "hashCode")))
 
 (register-hash-arm!
@@ -5767,10 +6475,13 @@
 (define (coll-equiv-reify=? c r)
   (if (jrec? c)
       (jrec-equiv=? c r)
-      (if (self-sequential? r)
+      (if (reify-in-order? r)
           (and (or (jolt-sequential? c) (jolt-lazyseq? c))
                (seq=? c r))
           (reify-has-elements? c r))))
+
+(define (reify-in-order? x)
+  (or (self-sequential? x) (reify-isa? x "java.util.List")))
 
 (define (reify-has-elements? c r)
   (let ((isa? (lambda (iface) (reify-isa? r iface)))
@@ -5803,15 +6514,18 @@
                         (ask "get" jolt-get (jolt-nth e 0))))))
            (seq->list (jolt-seq c))))))
 
+(define (own-equiv x)
+  (and (jreify? x) (reify-core-method x "equiv")))
+
 (define (reify-equiv=? a b)
   (cond
     ((eq? a b) #t)
     ((jolt-nil? a) #f)
-    ((reify-method-ref a "equiv") =>
+    ((own-equiv a) =>
      (lambda (ea) (jolt-truthy? (jolt-invoke ea a b))))
     ((and (not (jreify? a)) (eq-ipc? a))
      (coll-equiv-reify=? a b))
-    ((reify-method-ref b "equiv") =>
+    ((own-equiv b) =>
      (lambda (eb) (jolt-truthy? (jolt-invoke eb b a))))
     ((and (not (jreify? b)) (eq-ipc? b))
      (coll-equiv-reify=? b a))
@@ -5827,8 +6541,8 @@
 (define (reify-declares-eq? x)
   (and (jreify? x)
        (or (reify-method-ref x "equals")
-           (reify-method-ref x "equiv")
-           (self-sequential? x)
+           (own-equiv x)
+           (reify-in-order? x)
            (reify-isa? x "java.util.Set")
            (reify-isa? x "java.util.Map"))
        #t))
@@ -5841,8 +6555,7 @@
 (define (reify-decides-eq? a b)
   (or (reify-declares-eq? a)
       (and (reify-declares-eq? b)
-           (or (jrec? a)
-               (and (reify-method-ref b "equiv") (not (eq-ipc? a)))))))
+           (or (jrec? a) (and (own-equiv b) (not (eq-ipc? a)))))))
 
 (define (user-vector? x)
   (or (and (jrec? x)
@@ -5857,53 +6570,24 @@
 (register-get-arm!
   jreify?
   (lambda (coll k d)
-    (let ((m (reify-method-ref coll "valAt")))
-      (cond
-        (m
+    (cond
+      ((reify-core-method coll "valAt") =>
+       (lambda (m)
          (if (and (jolt-nil? d) (proc-accepts? m 2))
              (jolt-invoke m coll k)
-             (jolt-invoke m coll k d)))
-        ((and (reify-method-ref coll "get")
-              (reify-isa? coll "clojure.lang.IPersistentSet"))
-         (if (or (jolt-nil? d)
-                 (jolt-truthy?
-                   (jolt-invoke
-                     (reify-coll-method
-                       coll
-                       "clojure.lang.IPersistentSet"
-                       "contains")
-                     coll
-                     k)))
-             (jolt-invoke (reify-method-ref coll "get") coll k)
-             d))
-        ((and (reify-method-ref coll "get")
-              (reify-declares-class?
-                (jreify-protos coll)
-                "java.util.Map"))
-         (let ((g (reify-method-ref coll "get"))
-               (ck (or (reify-method-ref coll "containsKey")
-                       (and abstract-class-method-hook
-                            (abstract-class-method-hook
-                              coll
-                              "containsKey")))))
-           (cond
-             ((jolt-nil? d) (jolt-invoke g coll k))
-             (ck
-              (if (jolt-truthy? (jolt-invoke ck coll k))
-                  (jolt-invoke g coll k)
-                  d))
-             (else
-              (let ((v (jolt-invoke g coll k)))
-                (if (jolt-nil? v) d v))))))
-        ((and abstract-class-method-hook
-              (abstract-class-method-hook coll "containsKey")) =>
-         (lambda (ck)
-           (if (or (jolt-nil? d) (jolt-truthy? (ck coll k)))
-               (record-method-dispatch coll "get" (list->cseq (list k)))
-               d)))
-        ((declares-iface? coll "clojure.lang.ILookup")
-         (abstract-method-throw coll "valAt"))
-        (else d)))))
+             (jolt-invoke m coll k d))))
+      ((reify-lookup coll) => (lambda (f) (f coll k d)))
+      ((declares-iface? coll "clojure.lang.ILookup")
+       (abstract-method-throw coll "valAt"))
+      (else d))))
+
+(define (reify-lookup x)
+  (define (own name argc)
+    (or (reify-method-ref x name)
+        (and abstract-class-method-hook
+             (abstract-class-method-hook x name))))
+  (and (or (not (jreify-proxy? x)) (own "get" 2))
+       (lookup-from (lambda (iface) (reify-isa? x iface)) own)))
 
 (define (jolt-kw-get-nil-default m k site)
   (if (or (jreify? m) (and (jrec? m) (not (jrec-record? m))))
@@ -5913,10 +6597,10 @@
 (define (jolt-get-nil-default coll k)
   (let ((m (cond
              ((jrec? coll)
-              (let ((va (vector-ref (jrdesc-ifc-of coll) 6)))
-                (and va (car va))))
+              (let* ((ifc (jrdesc-ifc-of coll)) (va (vector-ref ifc 6)))
+                (and (pair? va) (not (vector-ref ifc 3)) (car va))))
              ((jreify? coll)
-              (let ((m (reify-method-ref coll "valAt")))
+              (let ((m (reify-core-method coll "valAt")))
                 (and m (proc-accepts? m 3) m)))
              (else #f))))
     (if m
@@ -5942,19 +6626,53 @@
 (define (make-reified-delegating/protos methods-map delegate
          protos)
   (let* ((ks (seq->list (jolt-keys methods-map)))
-         (slots (make-hashtable string-hash string=?))
-         (fns (make-vector (length ks))))
-    (let loop ((ks ks) (i 0))
-      (unless (null? ks)
-        (let ((p (car ks)))
-          (hashtable-set!
-            slots
-            (if (keyword? p) (keyword-t-name p) p)
-            i)
-          (vector-set! fns i (jolt-get methods-map p jolt-nil))
-          (loop (cdr ks) (fx+ i 1)))))
-    (make-jreify (cons slots fns) protos delegate #f jolt-nil #f
-      #f)))
+         (slots (proxy-slots protos ks))
+         (named (vector-ref slots 0)))
+    (make-jreify
+      (cons
+        (if delegate (hashtable-copy named) named)
+        (list->vector
+          (map (lambda (k) (jolt-get methods-map k jolt-nil)) ks)))
+      protos delegate #f jolt-nil #f slots)))
+
+(define proxy-slots-memo (make-weak-eq-hashtable))
+
+(define proxy-slots-memo-cap 8)
+
+(define (proxy-slots protos ks)
+  (define (same? as bs)
+    (cond
+      ((null? as) (null? bs))
+      ((null? bs) #f)
+      (else
+       (and (or (eq? (car as) (car bs)) (equal? (car as) (car bs)))
+            (same? (cdr as) (cdr bs))))))
+  (let loop ((es (hashtable-ref proxy-slots-memo protos '())))
+    (cond
+      ((null? es)
+       (let ((slots (make-reify-slots
+                      (map (lambda (k)
+                             (if (keyword? k) (keyword-t-name k) k))
+                           ks))))
+         (jolt-with-mutex
+           reify-shape-mu
+           (let ((es (hashtable-ref proxy-slots-memo protos '())))
+             (when (fx<? (length es) proxy-slots-memo-cap)
+               (hashtable-set!
+                 proxy-slots-memo
+                 protos
+                 (cons (cons ks slots) es)))))
+         slots))
+      ((same? (caar es) ks) (cdar es))
+      (else (loop (cdr es))))))
+
+(define (make-reify-slots names)
+  (let ((named (make-hashtable string-hash string=?)))
+    (let loop ((ns names) (i 0))
+      (unless (null? ns)
+        (hashtable-set! named (car ns) i)
+        (loop (cdr ns) (fx+ i 1))))
+    (vector named (make-weak-eq-hashtable) (cons #f #f))))
 
 (define reify-shape-memo (make-weak-eq-hashtable))
 
@@ -5963,16 +6681,11 @@
 (define (reify-shape-layout shape)
   (or (hashtable-ref reify-shape-memo shape #f)
       (let* ((names (seq->list (jolt-nth shape 0)))
-             (named-slots (make-hashtable string-hash string=?))
-             (slots (cons named-slots (make-weak-eq-hashtable)))
+             (slots (make-reify-slots names))
              (protos (reify-proto-names (seq->list (jolt-nth shape 1))))
              (layout (vector slots protos
                        (and (fx>? (jolt-count shape) 2) (jolt-nth shape 2))
                        #f names)))
-        (let loop ((ns names) (i 0))
-          (unless (null? ns)
-            (hashtable-set! named-slots (car ns) i)
-            (loop (cdr ns) (fx+ i 1))))
         (when (vector-ref layout 2)
           (reify-class-graph-hook (vector-ref layout 2) protos))
         (jolt-with-mutex
@@ -6167,18 +6880,13 @@
           jolt-nil))))
 
 (register-seq-arm!
-  (lambda (x) (and (jreify? x) (reify-method-ref x "seq") #t))
+  (lambda (x)
+    (and (jreify? x) (reify-core-method x "seq") #t))
   self-seq-arm)
 
 (define (reify-print-shape x)
-  (define (isa? c) (reify-isa? x c))
   (and (jreify? x)
-       (cond
-         ((self-iseq? x) 'seq)
-         ((isa? "clojure.lang.IPersistentVector") 'vec)
-         ((isa? "clojure.lang.IPersistentSet") 'set)
-         ((isa? "clojure.lang.IPersistentMap") 'map)
-         (else #f))))
+       (coll-print-shape (lambda (iface) (reify-isa? x iface)))))
 
 (register-pr-str-arm!
   reify-print-shape
@@ -6190,9 +6898,10 @@
 
 (register-count-arm!
   (lambda (x)
-    (and (jreify? x) (reify-method-ref x "count") #t))
+    (and (jreify? x) (reify-core-method x "count") #t))
   (lambda (x)
-    (jnum->exact (jolt-invoke (reify-method-ref x "count") x))))
+    (jnum->exact
+      (jolt-invoke (reify-core-method x "count") x))))
 
 (register-seq-arm!
   iface-iterator-cursor
@@ -6305,7 +7014,8 @@
 
 (define (iface-seqable? v)
   (and (or (jrec? v) (jreify? v))
-       (or (and (iface-method v "seq" #f) #t)
+       (or (own-charseq? v)
+           (and (iface-method v "seq" #f) #t)
            (and (iface-method v "iterator" #f) #t)
            (iface-map-entries? v))))
 
@@ -6370,6 +7080,7 @@
        (and (jolt-satisfies-walk obj pn-str) #t))
       ((and e (fx= (car e) epoch)) (cdr e))
       (else
+       (epoch-read-fence)
        (let ((ans (and (jolt-satisfies-walk obj pn-str) #t)))
          (jolt-with-mutex
            reify-satisfies-mu
@@ -6396,8 +7107,8 @@
              (memo (satisfies-memo-ref pn-str tags)))
         (if memo
             (vector-ref memo 2)
-            (let* ((pe jolt-proto-epoch)
-                   (ge jch-graph-epoch)
+            (let* ((ge jch-graph-epoch)
+                   (pe (registry-epoch))
                    (ans (let loop ((tags tags))
                           (cond
                             ((null? tags) #f)
@@ -6462,9 +7173,10 @@
                              (else (loop (cdr rs)))))))
                   (set! out
                     (cons
-                      (if r
-                          (jolt-retired-class-token r)
-                          (jolt-symbol jolt-nil tag))
+                      (cond
+                        (r (jolt-retired-class-token r))
+                        ((string=? tag "nil") jolt-nil)
+                        (else (jolt-class-for (proto-iface-name tag))))
                       out))))))))
       (jolt-with-mutex rec-tbl-mu (hashtable-keys type-registry)))
     (if (null? out) jolt-nil (list->cseq out))))
@@ -6504,71 +7216,116 @@
     (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
       (when fks (chez-record-field-kws-add! fks))))
   (chez-infer-registry-bump!)
-  (let ((protos (filter
-                  (lambda (s) (not (string=? s "clojure.lang.IType")))
-                  (jch-direct-supers tag))))
-    (jch-set-supers!
-      tag
-      (append
-        protos
-        '("clojure.lang.IRecord" "clojure.lang.IObj" "clojure.lang.IPersistentMap"
-           "java.util.Map" "clojure.lang.IHashEq"
-           "java.io.Serializable")))))
+  (jch-set-supers!
+    tag
+    (append
+      (filter
+        (lambda (s) (not (string=? s "clojure.lang.IType")))
+        (jch-direct-supers tag))
+      '("clojure.lang.IRecord" "clojure.lang.IObj" "clojure.lang.IPersistentMap"
+         "java.util.Map" "clojure.lang.IHashEq"
+         "clojure.lang.IKeywordLookup" "java.io.Serializable"))))
 
 (define (register-record-type! name-sym)
   (let ((tag (string-append
                (chez-current-ns)
                "."
                (symbol-t-name name-sym))))
-    (jolt-with-mutex
-      rec-tbl-mu
-      (hashtable-set! chez-record-type-tbl tag #t)
-      (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
-        (when fks (chez-record-field-kws-add! fks))))
-    (chez-infer-registry-bump!)
-    (let ((protos (filter
-                    (lambda (s) (not (string=? s "clojure.lang.IType")))
-                    (jch-direct-supers tag))))
-      (jch-set-supers!
-        tag
-        (append
-          protos
-          '("clojure.lang.IRecord" "clojure.lang.IObj" "clojure.lang.IPersistentMap"
-             "java.util.Map" "clojure.lang.IHashEq"
-             "java.io.Serializable"))))
-    (let ((ctor (hashtable-ref class-ctors-tbl tag #f))
-          (shape (hashtable-ref
-                   chez-record-shapes-tbl
-                   (string-append
-                     (chez-current-ns)
-                     "/->"
-                     (symbol-t-name name-sym))
-                   #f)))
-      (when (and ctor shape)
+    (register-record-tag! tag)
+    (when (hashtable-ref class-ctors-tbl tag #f)
+      (let ((make (record-map-maker tag)))
         (user-type-statics-merge!
           tag
           (list
             (cons
               "create"
               (lambda (m)
-                (jolt-checkcast "clojure.lang.IPersistentMap" m)
-                (when (jolt-nil? m)
-                  (throw-jvm
-                    'NullPointerException
-                    "Cannot invoke \"clojure.lang.IPersistentMap.valAt(Object, Object)\" because \"<parameter1>\" is null"))
-                (let ((kws (vector-ref shape 0)))
-                  (let loop ((rec (apply
-                                    ctor
-                                    (map (lambda (k) (jolt-get m k)) kws)))
-                             (ks (seq->list (jolt-seq (jolt-keys m)))))
-                    (cond
-                      ((null? ks) rec)
-                      ((member (car ks) kws) (loop rec (cdr ks)))
-                      (else
-                       (loop
-                         (jolt-assoc rec (car ks) (jolt-get m (car ks)))
-                         (cdr ks)))))))))))))
+                (unless (pmap? m)
+                  (jolt-checkcast "clojure.lang.IPersistentMap" m)
+                  (when (jolt-nil? m)
+                    (throw-jvm
+                      'NullPointerException
+                      "Cannot invoke \"clojure.lang.IPersistentMap.valAt(Object, Object)\" because \"<parameter1>\" is null")))
+                (make m))))))))
   jolt-nil)
+
+(define (record-with-rest rec m found)
+  (if (eqv? found (jolt-count m))
+      rec
+      (let* ((keep (lambda (k v ext)
+                     (if (and (keyword-t? k) (jrec-field-index rec k))
+                         ext
+                         (jolt-assoc ext k v))))
+             (ext (if (pmap? m)
+                      (pmap-fold-fwd m keep empty-pmap)
+                      (fold-left
+                        (lambda (ext k) (keep k (jolt-get m k) ext))
+                        empty-pmap
+                        (seq->list (jolt-seq (jolt-keys m)))))))
+        (if (eqv? 0 (jolt-count ext))
+            rec
+            (make-jrec-from-existing rec #f #f ext)))))
+
+(define-syntax record-of-map
+  (syntax-rules ()
+    ((_ ctor kws (v i) ...)
+     (lambda (m)
+       (let* ((v (jolt-get m (vector-ref kws i) jrec-absent)) ...)
+         (record-with-rest
+           (ctor (if (eq? v jrec-absent) jolt-nil v) ...)
+           m
+           (fx+ (if (eq? v jrec-absent) 0 1) ...)))))))
+
+(define (record-map-maker tag)
+  (let* ((ctor (hashtable-ref class-ctors-tbl tag #f))
+         (kws (list->vector
+                (hashtable-ref chez-record-fields-tbl tag '())))
+         (n (vector-length kws)))
+    (case n
+      ((1) (record-of-map ctor kws (a 0)))
+      ((2) (record-of-map ctor kws (a 0) (b 1)))
+      ((3) (record-of-map ctor kws (a 0) (b 1) (c 2)))
+      ((4) (record-of-map ctor kws (a 0) (b 1) (c 2) (d 3)))
+      ((5) (record-of-map ctor kws (a 0) (b 1) (c 2) (d 3) (e 4)))
+      ((6)
+       (record-of-map ctor kws (a 0) (b 1) (c 2) (d 3) (e 4)
+         (f 5)))
+      ((7)
+       (record-of-map ctor kws (a 0) (b 1) (c 2) (d 3) (e 4) (f 5)
+         (g 6)))
+      ((8)
+       (record-of-map ctor kws (a 0) (b 1) (c 2) (d 3) (e 4) (f 5)
+         (g 6) (h 7)))
+      (else
+       (lambda (m)
+         (let loop ((i 0) (vals '()) (found 0))
+           (if (fx<? i n)
+               (let ((v (jolt-get m (vector-ref kws i) jrec-absent)))
+                 (if (eq? v jrec-absent)
+                     (loop (fx+ i 1) (cons jolt-nil vals) found)
+                     (loop (fx+ i 1) (cons v vals) (fx+ found 1))))
+               (record-with-rest
+                 (apply ctor (reverse vals))
+                 m
+                 found))))))))
+
+(define (record-map-factory c)
+  (let* ((tag (jclass-name c)) (make (record-map-maker tag)))
+    (case-lambda
+      ((m)
+       (make
+         (if (or (pmap? m) (jolt-map? m))
+             m
+             (jolt-invoke2
+               (var-deref "clojure.core" "into")
+               empty-pmap
+               m))))
+      (args (type-factory-arity-error tag "map->" args)))))
+
+(def-var!
+  "clojure.core"
+  "record-map-factory"
+  record-map-factory)
 
 (def-var!
   "clojure.core"
@@ -6593,6 +7350,13 @@
   register-protocol-fn!)
 
 (def-var! "clojure.core" "register-method" register-method)
+
+(def-var!
+  "clojure.core"
+  "register-extension!"
+  register-extension!)
+
+(def-var! "clojure.core" "drop-extension!" drop-extension!)
 
 (def-var!
   "clojure.core"
@@ -6691,17 +7455,13 @@
 
 (def-var! "jolt.host" "class-tag-of" class-tag-of)
 
-(define (make-interface-class name-sym methods)
-  (let* ((nm (symbol-t-name name-sym))
-         (iface (string-append
-                  (jch-munge-segments (chez-current-ns))
-                  "."
-                  nm)))
+(define (make-interface-class nm row)
+  (let ((iface (string-append
+                 (jch-munge-segments (chez-current-ns))
+                 "."
+                 nm)))
     (jch-register-program-iface! iface)
-    (declare-iface-methods!
-      iface
-      (map (lambda (m) (cons (jolt-nth m 0) (jolt-nth m 1)))
-           (seq->list methods)))
+    (declare-iface-methods! iface row)
     (let ((c (jolt-class-for iface)))
       (def-var! (chez-current-ns) nm c)
       c)))

@@ -44,6 +44,9 @@
       (lambda (k) (unless (hashtable-contains? before k)
                     (hashtable-set! bs-seed-defined k #t)))
       (hashtable-keys (bs-defined-keys)))))
+;; What an older seed calls as it loads and the sources call no more: the pinned stage0's
+;; *in* keeps counters it makes here. Nothing reads *in* while the seed is minted.
+(def-var! "clojure.core" "__numbering" (lambda () jolt-nil))
 (bs-load-seed! bs-seed-prelude)
 (load "host/chez/post-prelude.ss")
 (load "host/chez/post-prelude-str.ss")

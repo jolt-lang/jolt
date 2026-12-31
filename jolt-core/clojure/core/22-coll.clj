@@ -155,11 +155,30 @@
             (swap! mem assoc args ret)
             ret))))))
 
+;; the reference's arities: up to three more arguments are a plain call
 (defn partial
   ([f] f)
-  ([f a] (fn [& args] (apply f a args)))
-  ([f a b] (fn [& args] (apply f a b args)))
-  ([f a b c] (fn [& args] (apply f a b c args)))
+  ([f a]
+   (fn
+     ([] (f a))
+     ([x] (f a x))
+     ([x y] (f a x y))
+     ([x y z] (f a x y z))
+     ([x y z & args] (apply f a x y z args))))
+  ([f a b]
+   (fn
+     ([] (f a b))
+     ([x] (f a b x))
+     ([x y] (f a b x y))
+     ([x y z] (f a b x y z))
+     ([x y z & args] (apply f a b x y z args))))
+  ([f a b c]
+   (fn
+     ([] (f a b c))
+     ([x] (f a b c x))
+     ([x y] (f a b c x y))
+     ([x y z] (f a b c x y z))
+     ([x y z & args] (apply f a b c x y z args))))
   ([f a b c & more] (fn [& args] (apply f a b c (concat more args)))))
 
 (defn trampoline
@@ -187,7 +206,7 @@
     ;; a defrecord without its own empty can't have one (RT: UnsupportedOperation)
     (record? coll) (throw (new UnsupportedOperationException
                                (str "Can't create empty: " (.getName (class coll)))))
-    (sorted? coll) (with-meta ((get (jolt.host/ref-get coll :ops) :empty) coll) (meta coll))
+    (jolt.host/sorted-kind coll) (with-meta ((get (jolt.host/ref-get coll :ops) :empty) coll) (meta coll))
     ;; a hash map empties to an empty hash map (the arm), an array map to {}
     (map? coll) (or (jolt.host/empty-coll-arm coll) (with-meta {} (meta coll)))
     (set? coll) (with-meta #{} (meta coll))

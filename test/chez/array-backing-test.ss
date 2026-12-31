@@ -257,7 +257,7 @@
 ;; Long literal falls to its seq branch) — the :permissive divergence already on
 ;; record for the byte store, recorded again for this door in known-divergences.
 (is "a scalar byte init narrows"          "(vec (byte-array 3 200))"             "[-56 -56 -56]")
-;; The seq form must not box a typed backing: it packs through na-list->backing,
+;; The seq form must not box a typed backing: it packs through na-fill,
 ;; the same door (T-array coll) uses, so the representation is the kind's own.
 (backing "char-array with a scalar init"  "(char-array 3 \\.)"       'string)
 (backing "char-array with a seq init"     "(char-array 3 [\\a \\b])" 'string)

@@ -8,7 +8,7 @@
 ;; :doc or :arglists the jolt source itself declares always wins — this file
 ;; only fills what the source did not carry: native primitives (map/reduce/+
 ;; are def-var!'d in Scheme with no meta) and ported sources whose docstrings
-;; were dropped. Lookup goes through jolt.host/intern-var, NOT clojure.core
+;; were dropped. Lookup goes through jolt.host/documented-var, NOT clojure.core
 ;; find-var/resolve, so a tree-shaken build neither bails nor roots the
 ;; documented vars, and a var the files after the prelude define (eval, load)
 ;; has its docs waiting for it.
@@ -20,7 +20,7 @@
 (defn- attach-core-doc-meta!
   ([ns-name var-name doc args tag] (attach-core-doc-meta! ns-name var-name doc args tag nil))
   ([ns-name var-name doc args tag deprecated]
-   (alter-meta! (jolt.host/intern-var ns-name var-name)
+   (alter-meta! (jolt.host/documented-var ns-name var-name)
      (fn [m]
        (let [m (if (and doc (nil? (get m :doc))) (assoc m :doc doc) m)
              m (if (and tag (nil? (get m :tag))) (assoc m :tag tag) m)

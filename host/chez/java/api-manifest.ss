@@ -178,7 +178,8 @@
 (define api-dispatch-method-rows
   '((("java.io.BufferedInputStream" "java.io.ByteArrayInputStream" "java.io.InputStream")
      ("available" 0) ("close" 0) ("mark" 1) ("markSupported" 0) ("read" 0 1 3)
-     ("readAllBytes" 0) ("readNBytes" 1 3) ("reset" 0) ("skip" 1) ("transferTo" 1))
+     ("readAllBytes" 0) ("readNBytes" 1 3) ("reset" 0) ("skip" 1) ("skipNBytes" 1)
+     ("transferTo" 1))
     (("java.io.BufferedWriter")
      ("append" 1 3) ("close" 0) ("flush" 0) ("newLine" 0) ("write" 1 3))
     (("java.io.ByteArrayOutputStream")
@@ -189,7 +190,8 @@
      ("readAllBytes" 0) ("readBoolean" 0) ("readByte" 0) ("readChar" 0) ("readDouble" 0)
      ("readFloat" 0) ("readFully" 1 3) ("readInt" 0) ("readLine" 0) ("readLong" 0)
      ("readNBytes" 1 3) ("readShort" 0) ("readUTF" 0) ("readUnsignedByte" 0)
-     ("readUnsignedShort" 0) ("reset" 0) ("skip" 1) ("skipBytes" 1) ("transferTo" 1))
+     ("readUnsignedShort" 0) ("reset" 0) ("skip" 1) ("skipBytes" 1) ("skipNBytes" 1)
+     ("transferTo" 1))
     (("java.io.DataOutputStream")
      ("close" 0) ("flush" 0) ("size" 0) ("write" 1 3) ("writeBoolean" 1) ("writeByte" 1)
      ("writeBytes" 1) ("writeChar" 1) ("writeChars" 1) ("writeDouble" 1)
@@ -206,7 +208,7 @@
     (("java.io.FileInputStream")
      ("available" 0) ("close" 0) ("getChannel" 0) ("mark" 1) ("markSupported" 0)
      ("read" 0 1 3) ("readAllBytes" 0) ("readNBytes" 1 3) ("reset" 0) ("skip" 1)
-     ("transferTo" 1))
+     ("skipNBytes" 1) ("transferTo" 1))
     (("java.io.FileOutputStream")
      ("close" 0) ("flush" 0) ("getChannel" 0) ("write" 1 3))
     (("java.io.FileReader")
@@ -218,8 +220,8 @@
      ("close" 0) ("flush" 0) ("write" 1 3))
     (("java.io.PushbackInputStream")
      ("available" 0) ("close" 0) ("mark" 1) ("markSupported" 0) ("read" 0 1 3)
-     ("readAllBytes" 0) ("readNBytes" 1 3) ("reset" 0) ("skip" 1) ("transferTo" 1)
-     ("unread" 1 3))
+     ("readAllBytes" 0) ("readNBytes" 1 3) ("reset" 0) ("skip" 1) ("skipNBytes" 1)
+     ("transferTo" 1) ("unread" 1 3))
     (("java.io.Reader")
      ("close" 0) ("mark" 1) ("markSupported" 0) ("read" 0 1 3) ("ready" 0) ("reset" 0)
      ("skip" 1) ("transferTo" 1))
@@ -239,9 +241,16 @@
      ("byteValue" 0) ("compareTo" 1) ("doubleValue" 0) ("floatValue" 0) ("intValue" 0)
      ("longValue" 0) ("shortValue" 0))
     (("java.math.BigInteger")
-     ("abs" 0) ("bitLength" 0) ("byteValue" 0) ("compareTo" 1) ("doubleValue" 0)
-     ("floatValue" 0) ("intValue" 0) ("longValue" 0) ("negate" 0) ("shiftLeft" 1)
-     ("shiftRight" 1) ("shortValue" 0) ("signum" 0) ("toString" 1))
+     ("abs" 0) ("add" 1) ("and" 1) ("andNot" 1) ("bitCount" 0) ("bitLength" 0)
+     ("byteValue" 0) ("byteValueExact" 0) ("clearBit" 1) ("compareTo" 1) ("divide" 1)
+     ("divideAndRemainder" 1) ("doubleValue" 0) ("flipBit" 1) ("floatValue" 0) ("gcd" 1)
+     ("getLowestSetBit" 0) ("intValue" 0) ("intValueExact" 0) ("isProbablePrime" 1)
+     ("longValue" 0) ("longValueExact" 0) ("max" 1) ("min" 1) ("mod" 1) ("modInverse" 1)
+     ("modPow" 2) ("multiply" 1) ("negate" 0) ("nextProbablePrime" 0) ("not" 0) ("or" 1)
+     ("parallelMultiply" 1) ("pow" 1) ("remainder" 1) ("setBit" 1) ("shiftLeft" 1)
+     ("shiftRight" 1) ("shortValue" 0) ("shortValueExact" 0) ("signum" 0) ("sqrt" 0)
+     ("sqrtAndRemainder" 0) ("subtract" 1) ("testBit" 1) ("toByteArray" 0) ("toString" 1)
+     ("xor" 1))
     (("java.net.URL")
      ("getAuthority" 0) ("getDefaultPort" 0) ("getFile" 0) ("getHost" 0) ("getPath" 0)
      ("getPort" 0) ("getProtocol" 0) ("getQuery" 0) ("getRef" 0) ("getUserInfo" 0)
@@ -372,8 +381,7 @@
     (api-add-throwable-methods! methods class)
     (api-add-static-members! methods class)
     (api-add-host-methods! methods class)
-    (api-add-default-table! methods class cd-default-tbl)
-    (api-add-default-table! methods class fi-default-tbl)
+    (api-add-default-table! methods class iface-default-tbl)
     (api-add-native-methods! methods class)
     (api-add-dispatch-methods! methods class)
     (api-add-tagged-methods! methods class)
@@ -435,8 +443,8 @@
 ;; (register-method-arm!) that nothing here lists, so there a method with no row is
 ;; unlisted, which is weaker. The java.time classes that the jolt-lang/time library adds
 ;; methods to (format, atZone, atOffset) stay out for that reason.
-;; test/chez/api-manifest-test.clj checks both halves for each of these but String and
-;; BigDecimal, whose own dispatch tables are read above.
+;; test/chez/api-manifest-test.clj checks both halves for each of these but BigDecimal,
+;; whose own dispatch table is read above.
 (define api-complete-instance-dispatch
   '("java.io.BufferedInputStream" "java.io.BufferedOutputStream"
     "java.io.BufferedReader" "java.io.BufferedWriter" "java.io.ByteArrayInputStream"
@@ -452,7 +460,7 @@
     "java.time.DayOfWeek" "java.time.Duration" "java.time.Month" "java.time.Period"
     "java.time.temporal.ChronoField" "java.time.temporal.ChronoUnit"
     "java.time.temporal.ValueRange"
-    "java.util.Date" "java.util.Random" "java.util.UUID"
+    "java.util.Date" "java.util.GregorianCalendar" "java.util.Random" "java.util.UUID"
     "java.util.concurrent.atomic.AtomicBoolean"
     "java.util.concurrent.atomic.AtomicInteger" "java.util.concurrent.atomic.AtomicLong"
     "java.util.concurrent.atomic.AtomicReference" "java.util.regex.Matcher"

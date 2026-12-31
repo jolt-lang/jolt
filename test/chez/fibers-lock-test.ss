@@ -937,6 +937,43 @@
 
 (jolt-fiber-pool-reset!)
 
+;; --- 11. a hold, and the program's code called out of it (locks.ss jolt-held) ---
+;; The count tells three things apart: locks, foreign callbacks and holds. The runtime's
+;; own errors keep off for a lock and a hold; the program's code is called with the holds
+;; let go and the rest as it was.
+(define (h11-throws?) (jolt-may-throw-here?))
+(ok "11. an error may be thrown with nothing held" (h11-throws?))
+(jolt-callback-enter!)
+(ok "11. and in a foreign callback" (h11-throws?))
+(ok "11. not in a hold" (not (jolt-held (h11-throws?))))
+(ok "11. but in the program's code called out of it" (equal? '(#t . #t) (jolt-held (jolt-call-program h11-throws?))))
+(ok "11. however deep the holds" (equal? '(#t . #t) (jolt-held (jolt-held (jolt-call-program h11-throws?)))))
+(ok "11. the callback stays counted there"
+    (equal? (cons #t (jolt-locks-held)) (jolt-held (jolt-call-program (lambda () (jolt-locks-held))))))
+(jolt-callback-exit!)
+(jolt-locks-enter!)
+(ok "11. and so does a lock" (equal? '(#t . #f) (jolt-held (jolt-call-program h11-throws?))))
+(jolt-locks-exit!)
+(ok "11. an error of the program's comes back as a value, into the hold"
+    (equal? '(#f boom #f)
+            (jolt-held (let ((r (jolt-call-program (lambda () (raise 'boom)))))
+                         (list (car r) (cdr r) (h11-throws?))))))
+(ok "11. a raise out of a hold leaves nothing counted"
+    (eq? 'boom (guard (e (#t e)) (jolt-held (raise 'boom)))))
+(ok "11. nothing is counted after all that" (= 0 (jolt-locks-held)))
+(define h11-seen #f)
+(sa-fiber-spawn
+ (lambda ()
+   (set! h11-seen
+     (jolt-held
+       (let ((r (jolt-call-program (lambda () (sa-fiber-yield) (jolt-locks-held)))))
+         (list r (h11-throws?)))))))
+(sa-fiber-spawn (lambda () (sa-fiber-yield)))
+(sa-fiber-run-all)
+(ok "11. a fiber may park in the program's code and comes back into its hold"
+    (equal? '((#t . 0) #f) h11-seen))
+(ok "11. and leaves its carrier with nothing counted" (= 0 (jolt-locks-held)))
+
 (printf "\nfibers-lock-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)
     (begin (printf "fibers-lock-test: PASS — monitors across a fiber switch\n") (exit 0))

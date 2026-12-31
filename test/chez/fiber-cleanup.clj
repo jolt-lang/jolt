@@ -7,10 +7,13 @@
 ;; with "not permitted on closed port", and decoding a long string in a charset
 ;; iconv handles freed the buffers mid-decode and aborted the process.
 ;;
+;; And one that is killed or interrupted inside an operation that makes something
+;; outside the program, a child process with its pipes, leaves nothing of it behind.
+;;
 ;; Run: jolt run test/chez/fiber-cleanup.clj  (wired into smoke.sh)
 
 (ns fiber-cleanup
-  (:require [clojure.core.async :as a] [clojure.java.io :as io])
+  (:require [clojure.core.async :as a] [clojure.java.io :as io] [jolt.fibers :as fibers])
   (:import [java.nio.file CopyOption Files]
            [java.nio.file.attribute FileAttribute]
            [java.util.zip ZipEntry ZipOutputStream]))
@@ -65,7 +68,74 @@
 (check "inflating a zip entry across time slices" [true true true true]
        (on-fibers 4 #(= text (slurp (str "jar:file:" zip-file "!/a.txt")))))
 
+(defn open-fds [] (count (.list (io/file "/dev/fd"))))
+(defn kill-soon!
+  "Kills the fiber f some microseconds from now, another number of them for each i."
+  [i f]
+  (Thread/sleep 0 (int (* 10000 (mod (* i 37) 100))))
+  (fibers/kill! f (Exception. "stop"))
+  (try (fibers/join f 10000 :stuck) (catch Throwable _)))
+(defn killed-in-read
+  "Whether a stream was closed whose reader, the function f of it, was killed as it
+  waited for the stream."
+  [f]
+  (let [reading (promise) closed (atom false)
+        in (proxy [java.io.InputStream] []
+             (read ([] -1) ([b] -1) ([b off len] (deliver reading true) (a/<!! (a/chan)) -1))
+             (close [] (reset! closed true)))
+        fiber (fibers/spawn #(f in))]
+    (deref reading 10000 nil)
+    (kill-soon! 0 fiber)
+    @closed))
+(check "a slurp that is killed closes its stream" [true true]
+       [(killed-in-read slurp) (killed-in-read #(slurp % :encoding "ISO-8859-1"))])
+(spit in-file (apply str (repeat 2000000 "x")))
+(doseq [encoding ["ISO-8859-1" "Shift_JIS"]]
+  ;; a kill between the open and the read is the collector's to clean up after
+  (check (str "a slurp from " encoding " that is killed closes its file") true
+         (let [before (open-fds)]
+           (dotimes [i 60] (kill-soon! i (fibers/spawn #(slurp in-file :encoding encoding))))
+           (< (- (open-fds) before) 10))))
+
 (doseq [f (.listFiles (io/file (str dir)))] (.delete f))
 (Files/delete dir)
+
+(defn child [& cmd] (.start (ProcessBuilder. (vec cmd))))
+(defn zombies
+  "How many of this process's children have ended and wait for it to say so."
+  []
+  (let [me (str (.pid (java.lang.ProcessHandle/current)))]
+    (->> (slurp (.getInputStream (child "ps" "-axo" "ppid=,stat=")))
+         (re-seq #"(\d+)\s+(\S+)")
+         (filter (fn [[_ parent stat]] (and (= parent me) (.startsWith ^String stat "Z"))))
+         count)))
+(defn run-child []
+  (let [p (child "true")]
+    (try (.waitFor p)
+         (finally (.close (.getOutputStream p)) (.close (.getInputStream p)) (.close (.getErrorStream p))))))
+(defn left-behind
+  "The descriptors and the zombies that n fibers leave, each stopped somewhere on its
+  way through a run-child. A pipe that nobody closed is given back by a collection and
+  the next start."
+  [n stop!]
+  (run-child)
+  (let [before (open-fds)]
+    (dotimes [i n]
+      (let [f (fibers/spawn run-child)]
+        (Thread/sleep 0 (int (* 10000 (mod (* i 37) 100))))
+        (when (even? i) (Thread/sleep (long (mod i 5))))
+        (stop! f (Exception. "stop"))
+        (try (fibers/join f 10000 :stuck) (catch Throwable _))))
+    (loop [tries 0]
+      (System/gc)
+      (run-child)
+      (let [left {:descriptors (max 0 (- (open-fds) before 4)) :zombies (zombies)}]
+        (if (or (= left {:descriptors 0 :zombies 0}) (= tries 100))
+          left
+          (do (Thread/sleep 20) (recur (inc tries))))))))
+(check "a fiber killed while it runs a process leaves no pipe and no zombie"
+       {:descriptors 0 :zombies 0} (left-behind 200 fibers/kill!))
+(check "a fiber interrupted while it runs a process leaves no pipe and no zombie"
+       {:descriptors 0 :zombies 0} (left-behind 200 fibers/interrupt!))
 (println (if (zero? @failures) "FIBER-CLEANUP OK" "FIBER-CLEANUP FAILED"))
 (System/exit (if (zero? @failures) 0 1))

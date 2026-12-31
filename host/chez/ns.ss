@@ -595,14 +595,12 @@
                         (display n (current-error-port))
                         (newline (current-error-port)))
                       (frames))))))
-    (let ((saved (chez-current-ns)))
-      (dynamic-wind
-        (lambda () (set-chez-ns! (vector-ref u 3)))
+    (jolt-with-ns-bound
+      (lambda ()
+        (set-chez-ns! (vector-ref u 3))
         ;; compiled code: its literals register strongly (fn-form-registry.ss)
-        (lambda ()
-          (jolt-with-fn-forms-transient #f
-            (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv)))))
-        (lambda () (set-chez-ns! saved))))))
+        (jolt-with-fn-forms-transient #f
+          (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv))))))))
 ;; Load U's code if it is not in. Another thread's load holds the mutex until it
 ;; is done, so taking it waits for that load; this thread's own (a trigger from
 ;; inside the unit's top level) re-enters the recursive mutex, finds it loading
@@ -998,12 +996,19 @@
            (let ((c (var-cell-lookup sns nm)))
              (if (and c (ns-cell-class-mapping? c)) jolt-nil (ns-answer-var c)))))))
 
+;; The name of a symbol a namespace is to VERB (intern, unintern): its own, so one with
+;; a namespace is refused, as Namespace.intern and Namespace.unmap refuse it.
+(define (ns-own-name sym verb)
+  (when (string? (symbol-t-ns sym))
+    (throw-jvm 'IllegalArgumentException
+               (string-append "Can't " verb " namespace-qualified symbol")))
+  (symbol-t-name sym))
 ;; ns-unmap: clear the mapping — drop defined? and reset the root to unbound, so a
 ;; later resolve returns nil. Also records an 'unmapped tombstone in the refer table
 ;; so the name won't resolve through a refer/all mapping.
 (define (jolt-ns-unmap ns-desig sym)
   (let* ((cns (jns-name (jolt-the-ns ns-desig)))   ; the-ns throws if the ns is missing (JVM parity)
-         (nm  (symbol-t-name sym))
+         (nm  (ns-own-name sym "unintern"))
          (c   (var-cell-lookup cns nm)))
     (when c (var-cell-defined?-set! c #f)
             (var-root-set! c (make-jolt-var-unbound (var-cell-ns c) (var-cell-name c))))
@@ -1272,17 +1277,18 @@
 ;; The symbol's metadata becomes the var's metadata (Var.setMeta), and a truthy
 ;; :macro marks the var as a macro so later-compiled forms expand it.
 (define (jolt-intern ns-desig sym . vopt)
-  (let ((nm (ns-desig->name ns-desig)) (s (symbol-t-name sym)))
+  (let ((nm (ns-desig->name ns-desig)))
     ;; the namespace must exist (the-ns), like the JVM's intern -- found the way
     ;; find-ns finds it, so a required image namespace counts before anything
     ;; has materialized its jns. The JVM's throw is a plain Exception.
     (unless (ns-lookup nm)
       (throw-jvm (quote Exception) (string-append "No namespace: " nm " found")))
-    (ns-check-replacement! nm s)
-    (let ((cell (if (pair? vopt) (def-var! nm s (car vopt)) (declare-var! nm s)))
-          (m (jolt-meta sym)))
-      (unless (jolt-nil? m) (jolt-reset-meta! cell m))
-      cell)))
+    (let ((s (ns-own-name sym "intern")))
+      (ns-check-replacement! nm s)
+      (let ((cell (if (pair? vopt) (def-var! nm s (car vopt)) (declare-var! nm s)))
+            (m (jolt-meta sym)))
+        (unless (jolt-nil? m) (jolt-reset-meta! cell m))
+        cell))))
 
 ;; alias / ns-unalias: register/drop an :as alias under the current (or given) ns.
 ;; A runtime alias is registered into the SAME table the analyzer consults, so a
@@ -1499,8 +1505,9 @@
                                (append excl (map (lambda (p) (symbol-t-name (car p))) renames))
                                only)
     ;; the JVM's refer maps core's publics OVER what the ns referred before, so a
-    ;; name an earlier :require or use referred is core's now (with a WARNING);
-    ;; an interned var keeps its name (refer-replacement-ok?)
+    ;; name an earlier :require or use referred is core's now (with a WARNING), and
+    ;; so is one an ns-unmap took out; an interned var keeps its name
+    ;; (refer-replacement-ok?)
     (let ((core-public? (lambda (nm)
                           (let ((c (var-cell-lookup "clojure.core" nm)))
                             (and c (var-cell-defined? c) (not (var-private? c))))))
@@ -1512,7 +1519,8 @@
                                acc
                                (let ((v (vector-ref (cdr e) i)))
                                  (loop (fx+ i 1)
-                                       (if (and (pair? v) (not (string=? (car v) "clojure.core")))
+                                       (if (or (eq? v 'unmapped)
+                                               (and (pair? v) (not (string=? (car v) "clojure.core"))))
                                            (cons (vector-ref (car e) i) acc)
                                            acc)))))
                          '())
@@ -1709,11 +1717,7 @@
       (if (and c (var-cell-defined? c)
                (not (jolt-var-unbound? (var-cell-root c))))
           c jolt-nil))))
-;; The var under a name, interned when there is none yet. It does not count as
-;; defined until a def, which keeps the metadata it finds: clojure.core's docs
-;; (9N-docs.clj) reach eval, load and the others that only the files after the
-;; prelude define.
-(def-var! "jolt.host" "intern-var" (lambda (ns name) (jolt-var ns name)))
+(def-var! "jolt.host" "documented-var" documented-var)
 ;; The analyzer's lookup: the var, bound or not, else nil.
 (def-var! "jolt.host" "var-of"
   (lambda (ns name)

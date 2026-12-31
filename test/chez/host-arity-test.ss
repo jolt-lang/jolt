@@ -13,6 +13,7 @@
 ;;     rot into rows for members that moved or were renamed
 ;;   - a fixed row took effect: the stored procedure answers no count the row
 ;;     leaves out
+;;   - the same of the constructors, whose rows are asked for and not wrapped
 ;;
 ;; Loads the runtime through compile-eval.ss (gate-boot.ss), which registers
 ;; the last of the host classes (clojure.lang.Compiler).
@@ -75,6 +76,25 @@
 (check-rows "static" host-static-arity-rows)
 (check-rows "method" host-method-arity-rows)
 
+;; A constructor is asked where a site resolves it (host-static.ss ctor-arity-mask), so
+;; its row narrows no procedure. The same two ways: one that takes any count has a row,
+;; and a row names a constructor of the host's and is what the site asks.
+(let-values (((ks fs) (hashtable-entries host-class-ctors-tbl)))
+  (vector-for-each
+    (lambda (k f)
+      (when (open? f)
+        (ok (format "constructor ~a takes any count: add its JVM arities to host-static.ss" k)
+            (hashtable-ref host-ctor-arities (short-class-name k) #f))))
+    ks fs))
+(for-each
+  (lambda (r)
+    (let ((ctor (lookup-class host-class-ctors-tbl (car r))))
+      (ok (format "constructor row ~a names nothing registered" (car r)) ctor)
+      (when (and ctor (not (eq? (cadr r) 'varargs)))
+        (ok (format "constructor row ~a is not what a site asks" (car r))
+            (= (ctor-arity-mask (car r) ctor) (host-arities->mask (cdr r) #f))))))
+  host-ctor-arity-rows)
+
 ;; the rows the report named, read back as the invocation layer reads them
 (define (static-ok? class member n)
   (host-arity-ok? (host-static-ref class member) n #f))
@@ -84,6 +104,8 @@
 (ok "System/getProperty has no 3-argument overload" (not (static-ok? "System" "getProperty" 3)))
 (ok "Math/abs has no 2-argument overload" (not (static-ok? "Math" "abs" 2)))
 (ok "a varargs member stays open" (static-ok? "String" "format" 5))
+(ok "Random has no 2-argument constructor" (not (host-ctor-for "java.util.Random" 2)))
+(ok "Random keeps its seeded constructor" (procedure? (host-ctor-for "java.util.Random" 1)))
 
 (printf "host arity gate: ~a/~a passed\n" (- total fails) total)
 (exit (if (zero? fails) 0 1))

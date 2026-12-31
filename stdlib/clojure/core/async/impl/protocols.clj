@@ -23,9 +23,8 @@
   (close! [chan])
   (closed? [chan]))
 
-;; Upstream's buffer protocols, so a buffer of your own written against them
-;; loads and its own callers work. A native channel does not take one: chan
-;; accepts only the native buffer, dropping-buffer and sliding-buffer.
+;; Upstream's buffer protocols. chan keeps its values in a buffer of your own written
+;; against them; it is asked for its count too.
 (defprotocol Buffer
   (full? [b] "returns true if buffer cannot accept put")
   (remove! [b] "remove and return next item from buffer, called under chan mutex")

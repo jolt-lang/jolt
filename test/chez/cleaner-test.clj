@@ -129,6 +129,12 @@
             (System/gc)
             (.join thread 50)
             (or (not (.isAlive thread)) (and (pos? attempts) (recur (dec attempts)))))))
+;; a virtual one as well, where the wait for a referent parks
+(let [cleaner (Cleaner/create (.factory (Thread/ofVirtual)))
+      cleaned (promise)]
+  (discard-referent! cleaner #(throw (ex-info "own" {})))
+  (discard-referent! cleaner #(deliver cleaned (.isVirtual (Thread/currentThread))))
+  (assert (= true (await-collection cleaned))))
 (assert (= "threadFactory" (try (Cleaner/create nil) (catch NullPointerException e (ex-message e)))))
 (assert (= "Cannot invoke \"java.lang.Thread.setDaemon(boolean)\" because \"thread\" is null"
            (try (Cleaner/create (reify java.util.concurrent.ThreadFactory (newThread [_ _] nil)))

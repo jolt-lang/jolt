@@ -313,6 +313,22 @@
   (outcome w))"))
 (ok "21. a kill waits for a masked region, then the fiber dies" (died? r21 "after mask"))
 
+(define r21b (ev "
+(let [c (a/chan)
+      seen (atom [])
+      w (f/spawn (fn []
+                   (f/masked (fn []
+                               (f/masked (fn [] (a/<!! c)))
+                               (a/<!! (a/timeout 20))
+                               (swap! seen conj :masked)))
+                   (swap! seen conj :past)))]
+  (a/<!! (a/timeout 20))
+  (f/kill! w (ex-info \"after both\" {}))
+  (a/>!! c 1)
+  [(outcome w) @seen])"))
+(ok "21. and for the one around it" (died? (jv-nth r21b 0) "after both"))
+(ok "21. whose rest runs" (jolt=2 (jv-nth r21b 1) (jolt-vector (keyword #f "masked"))))
+
 ;; --- 22. a go block whose fiber is killed closes its channel --------------------
 ;; Whatever its body was at: a cheap park, a park in a fn it called, computing, or an
 ;; io-thread's body. A reader of the channel would wait for ever otherwise.

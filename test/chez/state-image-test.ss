@@ -116,6 +116,13 @@
 (ok "a restored enum constant is the live one"
     (equal? (ev (string-append "(let [[u o] (jolt.host/image-read \"" tmp "\")] (pr-str [(identical? u java.util.concurrent.TimeUnit/DAYS) (identical? o java.nio.file.StandardOpenOption/SYNC) (str u)]))"))
             "[true true \"DAYS\"]"))
+;; so does a class, the host's or a program's own type, and an instance is still of it
+(cleanup!)
+(ev "(defrecord ImgCls [a]) (deftype ImgClsT [a])")
+(ev (string-append "(jolt.host/image-write! \"" tmp "\" {:s String :r ImgCls :t [ImgClsT] :by {ImgCls 1 String 2} :i (->ImgCls 1)})"))
+(ok "a restored class is the live one"
+    (equal? (ev (string-append "(let [m (jolt.host/image-read \"" tmp "\")] (pr-str [(identical? String (:s m)) (identical? ImgCls (:r m)) (identical? ImgClsT (first (:t m))) (identical? ImgCls (class (:i m))) (map (:by m) [ImgCls String]) (.get (java.util.HashMap. (:by m)) ImgCls)]))"))
+            "[true true true true (1 2) 1]"))
 
 (define (str-has? s sub)
   (let ((n (string-length s)) (m (string-length sub)))
@@ -184,6 +191,23 @@
      "[(realized? $rt) (deref $rt) (realized? $rt)]"         "[false 3 true]")
 (rtu "delay forced"   "(let [d (delay (+ 1 2))] @d d)"
      "[(realized? $rt) (deref $rt)]"                         "[true 3]")
+(rtu "delay failed"   "(let [d (delay (throw (ex-info \"no\" {:a 1})))] (try @d (catch Throwable _)) [d d])"
+     "(let [seen (fn [d] (try @d (catch clojure.lang.ExceptionInfo e e))) [a b] $rt] [(realized? a) (ex-data (seen a)) (identical? a b) (identical? (seen a) (seen b))])"
+     "[true {:a 1} true true]")
+(rtu "delay whose answer holds it"
+     "(let [h (atom nil) d (delay [h @h])] (reset! h d) @d {:h h :d d})"
+     "(let [{:keys [h d]} $rt [h2 d2] @d] [(identical? d @h) (identical? h h2) (identical? d d2)])"
+     "[true true true]")
+(rtu "delay whose body holds it"
+     "(let [h (atom nil) d (delay [h @h])] (reset! h d) {:h h :d d})"
+     "(let [{:keys [h d]} $rt was (realized? d) [h2 d2] @d] [was (realized? @h) (identical? d @h) (identical? h h2) (identical? d d2)])"
+     "[false true true true true]")
+;; A body run once keeps its captures in a box, which nothing but the box itself
+;; describes where the literal has no maker: outside any def, and over a letfn's fn.
+(rtu "lazy seq made outside a def" "(let [h (atom 5)] (lazy-seq [h @h]))"
+     "(let [[h v] $rt] [(realized? $rt) @h v])"              "[true 5 5]")
+(rtu "lazy seq over a letfn's fn" "(letfn [(g [x] (if x x (g 1)))] [(lazy-seq [(g nil)]) (delay (g 2))])"
+     "(let [[s d] $rt] [(realized? s) (first s) @d])"        "[false 1 2]")
 
 (cleanup!)
 (ev (string-append "(let [d (delay 42)] (locking d (jolt.host/image-write! \"" tmp "\" d)))"))
@@ -936,6 +960,8 @@
      "[(realized? $rt) (do (deliver $rt 42) (deref $rt))]"   "[false 42]")
 (rtu "promise kept"   "(let [p (promise)] (deliver p 5) p)"  "(deref $rt)" "5")
 (rtu "future"         "(let [f (future 5)] @f f)"            "(deref $rt)" "5")
+(rtu "future failed"  "(let [f (future (throw (ex-info \"no\" {:a 1})))] (try @f (catch Throwable _)) f)"
+     "(try @$rt (catch java.util.concurrent.ExecutionException e (ex-data (ex-cause e))))" "{:a 1}")
 (rtu "agent"          "(agent 1)"
      "(do (send $rt inc) (await-for 5000 $rt) (deref $rt))"  "2")
 (rtu "lazy realized"  "(doall (map inc [1 2 3]))"
@@ -1942,6 +1968,20 @@
                    "  (identical? (:s9 g) (first (:shared g))) (:i (assoc (:s9 g) :a 0)) (.-j (:dt g))"
                    "  (= (:s9 g) (second (:shared g))) (meta (assoc (:s9 g) :b 0))])")
     "[{:m :s9} 9 1 20 99 22 true 9 10 true {:m :s9}]")
+;; A delay or a future that failed was saved with the condition its throw raised, whose
+;; record type was a new one in every build, through v0.8.37. Fixture written by that
+;; release: a delay not yet run, two realized, two failed, a failed future and a finished
+;; one, with one vector shared between three of them; permanent.
+(ok "v0.8.37 delay fixture present" (file-exists? "test/chez/fixtures/image-v0.8.37-delay.image"))
+(is "v0.8.37 fixture: what a delay or future failed with comes back as the throwable"
+    (string-append "(let [g (jolt.host/image-read \"test/chez/fixtures/image-v0.8.37-delay.image\")"
+                   "      seen (fn [x] (try @x (catch Throwable e (let [e (if (ex-data e) e (or (ex-cause e) e))]"
+                   "                                                [(.getSimpleName (class e)) (ex-data e)]))))]"
+                   "  [(realized? (:todo g)) (seen (:todo g)) (seen (:todo g))"
+                   "   (mapv #(when (realized? (g %)) (seen (g %))) [:done :nil :bad :fault :future :ok])"
+                   "   (identical? (:a @(:done g)) (peek @(:todo g)))])")
+    (string-append "[false [:ran 1 [0 1]] [:ran 1 [0 1]] [{:a [0 1]} nil [ExceptionInfo {:x 1}]"
+                   " [ArithmeticException nil] [ExceptionInfo {:x 2}] [0 1]] true]"))
 (ev "(defrecord ImgW9 [a b c d e f g h i])")
 (ev "(defrecord ImgW33 [f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 f26 f27 f28 f29 f30 f31 f32])")
 (is "wide records round-trip inline (format 19), past the fixed-arity bound too"

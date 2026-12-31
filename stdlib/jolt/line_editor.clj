@@ -303,19 +303,44 @@
                   :else (del cursor (inc cursor)))
           (del cursor (inc cursor)))))))
 
+(defn- space-start
+  "Where the spaces before index i begin, on its line."
+  [^String text i]
+  (loop [j i]
+    (if (and (pos? j) (= \space (.charAt text (dec j)))) (recur (dec j)) j)))
+
+(defn- closed-before-comment
+  "The index of the closers parinfer wrote before the comment the cursor is in, for the
+  ones after the cursor, which a comment typed in front of them made a part of itself:
+  the forms they close are still being typed. nil where there are none."
+  [^String text ctx cursor]
+  (when (in-comment? ctx cursor)
+    (let [closers (str/trimr (subs text cursor (line-end text cursor)))
+          comment-start (loop [j cursor]
+                          (if (and (pos? j) (= :comment (nth ctx (dec j)))) (recur (dec j)) j))
+          end (space-start text comment-start)
+          start (- end (count closers))]
+      (when (and (seq closers) (every? close->open closers)
+                 (not (neg? start)) (= closers (subs text start end)))
+        start))))
+
 (defn- newline-indent [st]
   (let [{:keys [^String text cursor]} st
-        ctx (scan text)]
+        ctx (scan text)
+        line-at (fn [i] (str "\n" (apply str (repeat (indent-for text ctx i) \space))))]
     (if (in-string? ctx cursor)
       (insert st "\n")
-      (let [n (count text)
-            ls (line-start text cursor)
-            start (loop [j cursor]
-                    (if (and (> j ls) (= \space (.charAt text (dec j)))) (recur (dec j)) j))
-            end (loop [j cursor]
-                  (if (and (< j n) (= \space (.charAt text j))) (recur (inc j)) j))
-            s (str "\n" (apply str (repeat (indent-for text ctx start) \space)))]
-        (splice st start end s (+ start (count s)))))))
+      (if-let [i (closed-before-comment text ctx cursor)]
+        ;; they go to the new line instead
+        (let [closers (count (str/trimr (subs text cursor (line-end text cursor))))
+              s (str (subs text (+ i closers) cursor) (line-at i))]
+          (splice st i cursor s (+ i (count s))))
+        (let [n (count text)
+              start (space-start text cursor)
+              end (loop [j cursor]
+                    (if (and (< j n) (= \space (.charAt text j))) (recur (inc j)) j))
+              s (line-at start)]
+          (splice st start end s (+ start (count s))))))))
 
 (defn- home [st]
   (let [{:keys [^String text cursor]} st

@@ -180,7 +180,7 @@
 ;; entry's key is the key the MAP holds, which is jolt= to the one probed with but
 ;; is the only one carrying the element's metadata; clojure.core/find reads it.
 ;;
-;; A reify answers its own entryAt.
+;; A type or reify that is an Associative answers its own entryAt.
 ;; Anything that is not a native map answers `not-mine`, which find distinguishes
 ;; from a real nil (an absent key). That is what keeps find at one traversal for
 ;; the overwhelmingly common case: without the sentinel a miss on a native map
@@ -190,7 +190,7 @@
     (cond ((pmap? m)
            (let ((p (pmap-entry-at m k)))
              (if p (make-map-entry (car p) (cdr p)) jolt-nil)))
-          ((reify-coll-method m "clojure.lang.Associative" "entryAt") => (lambda (f) (jolt-invoke f m k)))
+          ((iface-method m "entryAt" 2) => (lambda (f) (jolt-invoke f m k)))
           (else not-mine))))
 (def-var! "jolt.host" "try-set-difference" jolt-try-set-difference)
 ;; clojure.core/find's 2-arity call sites lower here (op-registry "find"), so the
@@ -211,7 +211,7 @@
      ;; One lookup, even for a hit. A stored nil or false is still an entry.
      (let ((v (t-lookup m k t-absent "contains?")))
        (if (eq? v t-absent) jolt-nil (make-map-entry k v))))
-    ((reify-coll-method m "clojure.lang.Associative" "entryAt") => (lambda (f) (jolt-invoke f m k)))
+    ((iface-method m "entryAt" 2) => (lambda (f) (jolt-invoke f m k)))
     (else
      (let ((cell (or find-other-cell (var-cell-lookup "clojure.core" "find-other"))))
        (unless find-other-cell (set! find-other-cell cell))
@@ -1043,22 +1043,38 @@
     (and (not (jolt-nil? tree))
          (let* ((l (if asc? (bt-first-leaf tree) (bt-last-leaf tree))) (i (bt-near l asc?)))
            (make-map-entry (bt-key l i) (bt-val l i))))))
-;; (f k v acc) over the entries from START (or the end the walk begins at, with
-;; START? #f; past an equal key unless INCL?) in direction ASC?, while (keep? k)
+;; where a walk of the entries from START begins (or from the end it begins at, with
+;; START? #f; past an equal key unless INCL?) in direction ASC?
+(define (sc-walk-start sc start? start incl? asc?)
+  (let ((tree (scoll-tree sc)))
+    (cond ((jolt-nil? tree) '())
+          ((not start?) (bt-settle (bt-push-down tree asc? '()) asc?))
+          (else (let-values (((st hit) (bt-seek tree (scoll-cmp sc) start asc?)))
+                  (if (and hit (not incl?)) (bt-advance st asc?) st))))))
+;; (f k v acc) over the entries of that walk, while (keep? k)
 (define (sc-walk sc start? start incl? asc? keep? f acc)
-  (let* ((tree (scoll-tree sc))
-         (st (cond ((jolt-nil? tree) '())
-                   ((not start?) (bt-settle (bt-push-down tree asc? '()) asc?))
-                   (else (let-values (((st hit) (bt-seek tree (scoll-cmp sc) start asc?)))
-                           (if (and hit (not incl?)) (bt-advance st asc?) st))))))
-    (let loop ((st st) (acc acc))
-      (if (null? st)
-          acc
+  (let loop ((st (sc-walk-start sc start? start incl? asc?)) (acc acc))
+    (if (null? st)
+        acc
+        (let* ((n (caar st)) (sz (bt-size n)))
+          (let run ((i (cdar st)) (acc acc))
+            (cond ((or (fx<? i 0) (fx>=? i sz)) (loop (bt-settle (cdr st) asc?) acc))
+                  ((keep? (bt-key n i)) (run (bt-step i asc?) (f (bt-key n i) (bt-val n i) acc)))
+                  (else acc)))))))
+;; (f k v) of each of them, a leaf at a time: a list whose tail, where a leaf ends and
+;; more follows, is a procedure answering the rest (java/jutil-colls.ss walk-on)
+(define (sc-walk-by-leaf sc start? start incl? asc? keep? f)
+  (define (at st) ; the walk from the entry on top of ST
+    (if (and (pair? st) (keep? (bt-key (caar st) (cdar st))))
+        (lambda ()
           (let* ((n (caar st)) (sz (bt-size n)))
-            (let run ((i (cdar st)) (acc acc))
-              (cond ((or (fx<? i 0) (fx>=? i sz)) (loop (bt-settle (cdr st) asc?) acc))
-                    ((keep? (bt-key n i)) (run (bt-step i asc?) (f (bt-key n i) (bt-val n i) acc)))
-                    (else acc))))))))
+            (let run ((i (cdar st)))
+              (let ((x (f (bt-key n i) (bt-val n i))) (j (bt-step i asc?)))
+                (cons x (cond ((or (fx<? j 0) (fx>=? j sz)) (at (bt-settle (cdr st) asc?)))
+                              ((keep? (bt-key n j)) (run j))
+                              (else '())))))))
+        '()))
+  (at (sc-walk-start sc start? start incl? asc?)))
 
 ;; (f k v acc) over every entry, in order
 (define (sc-tree-fold-kv t f acc)
@@ -1178,7 +1194,6 @@
   (lambda (x)
     (cond
       ((scoll? x) (scoll-copy x))
-      ((vtable? x) (make-vtable (vtable-tag-key x) (vtable-tag x) (vtable-m x)))
       ((htable? x)
         (let ((h (make-hashtable string-hash string=?)))
           (vector-for-each (lambda (k) (hashtable-set! h k (hashtable-ref (htable-h x) k #f)))
@@ -1188,11 +1203,12 @@
 (define %ht-with-meta jolt-with-meta)
 (set! jolt-with-meta
   (lambda (x m)
-    (if (htable? x)
-        (let ((c (meta-copy x)))
-          (if (jolt-nil? m) (meta-table-del! c) (meta-table-set! c m))
-          c)
-        (%ht-with-meta x m))))
+    (cond ((vtable? x) (with-meta-cast-throw x))   ; a java.time value is no IObj
+          ((htable? x)
+           (let ((c (meta-copy x)))
+             (unless (jolt-nil? m) (meta-table-set! c m))
+             c))
+          (else (%ht-with-meta x m)))))
 ;; the clojure.core var was def-var!'d in natives-meta.ss to the prior closure; user
 ;; with-meta resolves the var, so re-bind it after the set! (cf. disj above).
 (def-var! "clojure.core" "with-meta" jolt-with-meta)

@@ -27,7 +27,7 @@
 ;; "," grouping, then Integer.parseInt & co. on the separator-free digits, whose
 ;; NumberFormatException message becomes the InputMismatchException's.
 
-;; state #(buf pos source eof? delim radix closed? last-match)
+;; state #(buf pos source eof? delim radix closed? last-match io-exception)
 ;;   buf     the text read so far that is still reachable (consumed text is
 ;;           dropped from the front now and then; see sc-compact!)
 ;;   source  a Reader, or #f once EOF is reached or for a String source
@@ -60,15 +60,18 @@
         (begin (sc-set! self 3 #t) #f)
         (let* ((want (fxmax scanner-chunk (fx- (string-length (sc-buf self)) (sc-pos self))))
                (arr (make-jolt-array (make-string want) 'char))
-               (n (jnum->exact (record-method-dispatch src "read"
-                                 (list->cseq (list arr 0 want))))))
+               (n (or-io-exception
+                   (lambda () (jnum->exact (record-method-dispatch src "read" (list->cseq (list arr 0 want))))))))
           (cond
             ((and (fixnum? n) (fx>? n 0))
              (sc-compact! self)
              (sc-set! self 0 (string-append (sc-buf self) (char-array-region arr 0 n)))
              #t)
             ((eqv? n 0) #t)                ; a Reader may answer 0; ask again
-            (else (sc-set! self 2 #f) (sc-set! self 3 #t) #f))))))
+            (else
+             ;; an IOException ends the input too, and ioException answers it
+             (unless (fixnum? n) (sc-set! self 8 n))
+             (sc-set! self 2 #f) (sc-set! self 3 #t) #f))))))
 
 ;; Drop the consumed front once it is most of the buffer, so a long scan keeps
 ;; the buffer near the size of what is still unread.
@@ -364,7 +367,7 @@
 (define (make-scanner x . rest)
   (make-jhost "scanner"
               (vector (if (string? x) (string-copy x) "") 0 (sc-source x rest) (string? x)
-                      'ws 10 #f #f)))
+                      'ws 10 #f #f jolt-nil)))
 
 (define (sc-set-delim! self d)
   (sc-set! self 4 (cond ((regex-t? d) (if (string=? (regex-t-source d) scanner-default-delimiter) 'ws d))
@@ -449,7 +452,7 @@
     (cons "reset" (lambda (self) (sc-set! self 4 'ws) (sc-set! self 5 10) self))
     (cons "tokens" sc-tokens)
     (cons "close" sc-close!)
-    (cons "ioException" (lambda (self) jolt-nil))
+    (cons "ioException" (lambda (self) (sc-st self 8)))
     (cons "remove" (lambda (self) (throw-jvm 'UnsupportedOperationException jolt-nil))))
    (sc-int-methods "Int" "int")
    (sc-int-methods "Long" "long")

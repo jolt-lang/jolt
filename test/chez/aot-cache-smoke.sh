@@ -1878,6 +1878,18 @@ ls_want='[[:two 5] [:two 5] [a [:two x]] [true [:two 5]] 42 [3 7] [(+ 1 2) 7] 5 
 ls_1="$(ls_run "$ls_p")"; ls_2="$(ls_run "$ls_p")"
 ls_check "(ls-m) a tagged literal is its reader's value under a quote, in a macro and as code" \
   "$(ls_out "$ls_1") / $(ls_out "$ls_2") $(ls_hits "$ls_2")" "$ls_want $ls_want2 / $ls_want $ls_want2 rc rd"
+# (ls-n) a tag that a data_readers file gives to another var of the same namespace
+ls_new n
+echo '{my/t rd/ra}' | ls_src data_readers.clj
+echo '(ns rd) (defn ra [x] [:a x]) (defn rb [x] [:b x])' | ls_src rd.clj
+echo '(ns rc) (defn v [] #my/t 1)' | ls_src rc.clj
+ls_p="(require 'rc) (prn (rc/v))"
+ls_run "$ls_p" >/dev/null
+ls_1="$(ls_run "$ls_p")"
+echo '{my/t rd/rb}' | ls_src data_readers.clj
+ls_2="$(ls_run "$ls_p")"
+ls_check "(ls-n) a tag given to another reader is read again" \
+  "$(ls_out "$ls_1") $(ls_hits "$ls_1") / $(ls_out "$ls_2")" "[:a 1] rc rd / [:b 1]"
 rm -rf "$ls_root"
 
 echo ""

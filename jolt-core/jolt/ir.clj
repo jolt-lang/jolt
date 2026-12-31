@@ -112,9 +112,14 @@
   ([kind expr] {:op :coerce :kind kind :expr expr})
   ([kind expr cast-fn] {:op :coerce :kind kind :expr expr :cast-fn cast-fn}))
 
-;; The kind a record field's declared tag (the shape registry's :tags) casts what
-;; is stored in it to, or nil: records.ss jrec-prim-coerce's compile-time twin.
-(def field-cast-kinds {"double" :double "long" :long})
+;; What a record field's declared tag (the shape registry's :tags) casts a value
+;; stored in it with, by the tag: the numeric kind the value then has, and the runtime's
+;; cast where the kind's own coercion is not it. records.ss jrec-prim-coerce's
+;; compile-time twin.
+(def field-casts
+  {"double" [:double] "long" [:long]
+   "int" [:long "jolt-rec-int"] "short" [:long "jolt-rec-short"] "byte" [:long "jolt-rec-byte"]
+   "float" [nil "jolt-rec-float"] "char" [nil "jolt-rec-char"] "boolean" [nil "jolt-rec-boolean"]})
 
 ;; A :fn node with exactly one fixed (non-variadic) arity — the shape several
 ;; passes gate on (inline eligibility, whole-program param specialization, the
@@ -325,6 +330,9 @@
 ;;                           replaced the param (a spliced body has no arity).
 ;;   :src-form :free-names   a :fn literal's source and captured names, the pair
 ;;                           the state image rebuilds a closure from (analyzer).
+;;   :class :method          a :fn literal's class as Compiler names it; with :method,
+;;                           the type it is a method of and the method's name, which
+;;                           a stack trace names its frame by (analyzer).
 ;;   :prim-captures          on a ^:once :fn, the captures the JVM holds as a
 ;;                           primitive long/double. It never nulls those, so a
 ;;                           rerun still reads them (jolt.passes.numeric an-fn ->

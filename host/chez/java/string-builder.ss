@@ -193,8 +193,8 @@
                (vector-set! st 5 (cons piece (vector-ref st 5))))
            (vector-set! st 1 nn)
            (sb-wrote! st)))))))
-;; A piece is a string, a character, or a surrogate unit (values.ss jsurr)
-;; that can pair with the next unit.
+;; A piece is a string, a character, a surrogate unit (values.ss jsurr) that can pair
+;; with the next unit, or a torn-text with such a unit at its start or end.
 (define-syntax %sb-append!
   (syntax-rules ()
     ((_ st* piece*)
@@ -211,6 +211,10 @@
 (define (%sb-append-unit! st u)
   (let ((h (vector-ref st 8)) (n (vector-ref st 1)))
     (cond
+      ((torn-text? u)
+       (when (torn-text-lead u) (%sb-append-unit! st (jolt-surrogate (torn-text-lead u))))
+       (let ((text (torn-text-text u))) (%sb-push! st text (string-length text)))
+       (when (torn-text-trail u) (%sb-append-unit! st (jolt-surrogate (torn-text-trail u)))))
       ((jsurr-high? u)
        (%sb-push! st jolt-replacement-char 1)
        (vector-set! st 8 (cons n (jsurr-unit u))))
@@ -296,7 +300,7 @@
 ;; the ones csq-range cannot serve: their 3-arg form is (offset, len) over the
 ;; ARRAY, where the CharSequence one is (start, end) over the rendering. WHO is
 ;; the char[] form's exception class, the one that differs between the two.
-;; char-array->string / char-array-chunk are natives-array.ss's (the char[]
+;; char-array-piece / char-array-chunk are natives-array.ss's (the char[]
 ;; backing lives there); the predicate is here because every target answers it —
 ;; one with no arrays answers #f from its jolt-array? and never enters the other
 ;; two.
@@ -306,17 +310,23 @@
   ;; a string is nearly every argument and a char the next most common, and
   ;; render-piece would reach its own arms for them only after failed tests.
   (cond ((or (string? x) (char? x) (jsurr? x)) x)
-        ((char-array-arg? x) (char-array->string x))
+        ((char-array-arg? x) (char-array-piece x 0 (ja-len x)))
         (else (render-piece x))))
+;; …and what .insert does: the units next to it are not joined to it.
+(define (sb-insert-text p)
+  (cond ((string? p) p)
+        ((char? p) (string p))
+        ((jsurr? p) jolt-replacement-string)
+        (else (string-append (if (torn-text-lead p) jolt-replacement-string "")
+                             (torn-text-text p)
+                             (if (torn-text-trail p) jolt-replacement-string "")))))
 ;; The two overloads a char[] fits, for a call the compiler has resolved to one of
 ;; them: append(Object) puts the array's toString there, and append(char[]) its
 ;; characters, refusing a nil.
 (define (sb-object-piece x)
   (if (or (string? x) (char? x) (jsurr? x)) x (render-piece x)))
 (define (sb-chars-piece x)
-  (cond ((char-array-arg? x) (char-array->string x))
-        ((jolt-nil? x) (throw-null-array "str"))
-        (else (sb-piece x))))
+  (if (jolt-nil? x) (throw-null-array "str") (sb-piece x)))
 (define (sb-chars-range x offset len who)
   (if (jolt-nil? x) (throw-null-array "str") (sb-piece-range x offset len who)))
 (define (sb-piece-range x a b who)
@@ -327,10 +337,12 @@
 ;; Ranged append owns its piece. When it is the whole builder, toString can
 ;; hand out that copy without allocating and copying the same range again.
 (define (%sb-append-range! st piece)
-  (let ((empty? (fx=? (vector-ref st 1) 0)))
-    (%sb-push! st piece (string-length piece))
-    (when (and empty? (fx>? (vector-ref st 1) 0))
-      (vector-set! st 3 piece))))
+  (if (string? piece)
+      (let ((empty? (fx=? (vector-ref st 1) 0)))
+        (%sb-push! st piece (string-length piece))
+        (when (and empty? (fx>? (vector-ref st 1) 0))
+          (vector-set! st 3 piece)))
+      (%sb-append-unit! st piece)))
 
 ;; The JDK's checks, with its messages: an index is checkIndex's, a span is
 ;; checkRangeSIOOBE's (jvm-range-check above), and an insert offset reports the
@@ -343,11 +355,28 @@
 (define (sb-check-index i n)
   (unless (and (fixnum? i) (fx>=? i 0) (fx<? i n)) (char-index-oob i n)))
 
+;; A code point argument as its character.
+(define (sb-code-point cp)
+  (let ((c (jnum->exact cp)))
+    (unless (and (integer? c) (<= 0 c #x10FFFF) (not (<= #xD800 c #xDFFF)))
+      (throw-jvm 'IllegalArgumentException
+                 (string-append "Not a valid Unicode code point: 0x"
+                                (string-upcase (number->string (bitwise-and c #xFFFFFFFF) 16)))))
+    (integer->char c)))
+
+;; A String argument that is null, where the JDK first reads it: a String to put in, to
+;; look for, to look for from the end. Only append and insert write "null" for one.
+(define sb-str-npe (jolt-null-invoke "String.length()" "str"))
+(define sb-index-npe (jolt-null-invoke "String.length()" "tgtStr"))
+(define sb-last-index-npe "Cannot read field \"value\" because \"tgtStr\" is null")
+(define (sb-needle x npe)
+  (if (jolt-nil? x) (throw-jvm 'NullPointerException npe) (render-piece x)))
+
 ;; A capacity argument that is negative is the array allocation's failure, as on
 ;; the JDK; content starts with room for 16 more.
 (define (sb-new-state args class)
   (cond ((null? args) (make-sb-state "" 16))
-        ((jolt-nil? (car args)) (throw-jvm 'NullPointerException (jolt-null-invoke "String.length()" "str")))
+        ((jolt-nil? (car args)) (throw-jvm 'NullPointerException sb-str-npe))
         ((and (integer? (car args)) (exact? (car args)) (not (jolt-bigint-print? (car args))))
          (let ((cap (jolt-unchecked-int (car args))))
            (when (< cap 0) (throw-jvm 'NegativeArraySizeException (number->string cap)))
@@ -379,8 +408,7 @@
     ((_ guard self* offset* piece)
      (let ((self self*) (o (jnum->exact offset*)))
        (guard (st self) (sb-check-offset o (vector-ref st 1)))
-       (let* ((p piece)
-              (p (cond ((char? p) (string p)) ((jsurr? p) jolt-replacement-string) (else p))))
+       (let ((p (sb-insert-text piece)))
          (guard (st self)
            (sb-check-offset o (vector-ref st 1))
            (%sb-splice! st o o p)))
@@ -419,12 +447,13 @@
                self)))
       (cons "appendCodePoint"
             (lambda (self cp)
-              (let ((c (jnum->exact cp)))
-                (unless (and (integer? c) (<= 0 c #x10FFFF) (not (<= #xD800 c #xDFFF)))
-                  (throw-jvm 'IllegalArgumentException
-                             (string-append "Not a valid Unicode code point: 0x"
-                                            (string-upcase (number->string (bitwise-and c #xFFFFFFFF) 16)))))
-                (let ((p (integer->char c))) (guard (st self) (%sb-append! st p)))
+              (let ((p (sb-code-point cp))) (guard (st self) (%sb-append! st p)))
+              self))
+      ;; repeat(code point, n) and repeat(CharSequence, n)
+      (cons "repeat"
+            (lambda (self x n)
+              (let ((p (jolt-str-repeat (if (number? x) (string (sb-code-point x)) (sb-piece x)) n)))
+                (guard (st self) (%sb-append! st p))
                 self)))
       (cons "toString" (lambda (self) (guard (st self) (%sb-str st))))
       (cons "length" (lambda (self) (guard (st self) (->num (vector-ref st 1)))))
@@ -479,16 +508,17 @@
       (cons "indexOf"
             (case-lambda
               ((self needle)
-               (->num (str-index-of (guard (st self) (%sb-str st)) (render-piece needle) 0)))
+               (->num (str-index-of (guard (st self) (%sb-str st)) (sb-needle needle sb-index-npe) 0)))
               ((self needle from)
-               (->num (str-index-of (guard (st self) (%sb-str st)) (render-piece needle)
+               (->num (str-index-of (guard (st self) (%sb-str st)) (sb-needle needle sb-index-npe)
                                     (max 0 (jnum->exact from)))))))
       (cons "lastIndexOf"
             (case-lambda
-              ((self needle) (->num (str-last-index-of (guard (st self) (%sb-str st)) (render-piece needle))))
+              ((self needle)
+               (->num (str-last-index-of (guard (st self) (%sb-str st)) (sb-needle needle sb-last-index-npe))))
               ((self needle from)
                (let* ((cur (guard (st self) (%sb-str st)))
-                      (i (str-last-find (render-piece needle) cur
+                      (i (str-last-find (sb-needle needle sb-last-index-npe) cur
                                         (max -1 (min (jnum->exact from) (string-length cur))))))
                  (->num (if (jolt-nil? i) -1 i))))))
       (cons "codePointAt" (lambda (self i)
@@ -545,6 +575,7 @@
                           (guard (st self)
                             (let* ((n (vector-ref st 1)) (s (jnum->exact start)) (e (min n (jnum->exact end))))
                               (jvm-range-check 'StringIndexOutOfBoundsException n s e)
+                              (when (jolt-nil? txt) (throw-jvm 'NullPointerException sb-str-npe))
                               (%sb-splice! st s e p))))
                         self))
       (cons "insert"

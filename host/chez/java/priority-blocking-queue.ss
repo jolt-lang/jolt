@@ -136,21 +136,20 @@
 ;; From a SortedSet or another PriorityBlockingQueue the comparator carries over
 ;; (the JDK's rule: a plain PriorityQueue is any other collection).
 (define (pbq-ctor . args)
-  (define (cap! c) (let ((c (jnum->exact c))) (when (< c 1) (throw-jvm 'IllegalArgumentException jolt-nil)) c))
   (cond ((null? args) (make-jx-pbq jolt-nil 11))
-        ((and (null? (cdr args)) (number? (car args))) (make-jx-pbq jolt-nil (cap! (car args))))
-        ((null? (cdr args))
+        ((or (pair? (cdr args)) (ctor-int-arg? (car args)))
+         (pq-of-sizes "java.util.concurrent.PriorityBlockingQueue" make-jx-pbq args))
+        (else
          (let ((x (car args)))
-           (when (jolt-nil? x) (jx-npe))
+           (when (jolt-nil? x) (tm-ctor-npe "java.util.Collection.toArray()" "c"))
            (cond ((pbq? x)
                   (let ((p (make-jx-pbq (pq-cmp-obj x) 1))) (pq-fill! p (pbq-snapshot x)) p))
                  ((jx-isa? x "java.util.SortedSet")
                   (let ((p (make-jx-pbq (jx-call x "comparator" '()) 1))) (pq-fill! p (jxc-elems x)) p))
                  (else (let ((p (make-jx-pbq jolt-nil 1)))
-                         (pq-fill! p (jxc-elems x))
+                         (pq-fill! p (ctor-collection-elems "java.util.concurrent.PriorityBlockingQueue" x "toArray"))
                          (pq-heapify! p)
-                         p)))))
-        (else (make-jx-pbq (cadr args) (cap! (car args))))))
+                         p)))))))
 (register-class-ctor! "java.util.concurrent.PriorityBlockingQueue"
   (case-lambda (() (pbq-ctor)) ((a) (pbq-ctor a)) ((a b) (pbq-ctor a b))))
 (register-class-ctor! "PriorityBlockingQueue"

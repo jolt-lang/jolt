@@ -22,15 +22,15 @@
               str-ret-fns string-ns-ret-fns nilable?
               interop-ret-type decl decl-of erase-decl]]
             [jolt.passes.types.records :refer
-             [*field-type-box* *field-type-reads* record-type-from-entry record-t? map->-self-for-record?
-              derive-field-types shallow-field-type shallow-field-type-rich]]
+             [*field-type-box* *field-type-reads* record-type-from-entry record-t?
+              derive-field-types hinted-field-types shallow-field-type shallow-field-type-rich]]
             [jolt.passes.types.fields :refer [call-writes new-writes method-writes literal-field-keys fold-writes every-record]]
             [jolt.passes.types.explain :as explain]
             [jolt.passes.types.program :refer
              [var-key wp-specializable wp-empty-ptypes wp-find-entry self-env dl-call-mark
               wp-contribute wp-memo-entry wp-pick-seeds]]
             [jolt.passes.types.params :refer [rebound-params param-types arity-ret nhint-seeded-doubles]]
-            [jolt.passes.types.impls :refer [method-impls register-impl-invoke? tag?]]
+            [jolt.passes.types.impls :refer [method-impls registered-impls tag?]]
             [jolt.passes.types.narrow :refer
              [fold-preds defrec-tag-fn pure-node? if-narrow]]
             [jolt.passes.types.constraint :as c]
@@ -598,18 +598,7 @@
 (defn- arg-tys [ares] (mapv (fn [r] (erase-decl (ty r))) ares))
 (defn- note-call-writes! [node args ares env]
   (note-field-writes! env node
-    ;; what a map->T body does to its own T is T's caller's doing: calling
-    ;; map->T, or passing it, demotes the record. Its assoc of a computed key is
-    ;; behind a case that takes the field keys out, so it writes no record's field
-    (fn [shapes]
-      (remove (fn [w]
-                (let [x (nth w 1)]
-                  (if (= every-record x)
-                    (some? (get env :map->-ctor-key))
-                    (and (string? x)
-                       (or (= (get env :map->-ctor-key) x)
-                           (map->-self-for-record? (get env :self-name) x))))))
-              (call-writes (get node :fn) args (arg-tys ares) shapes)))))
+    (fn [shapes] (call-writes (get node :fn) args (arg-tys ares) shapes))))
 
 (defn- infer-conj-into
   "conj/into: track the element type of a vector being grown."
@@ -1084,7 +1073,7 @@
   ;; a nested closure resets the self/loop context: its own recur/self-call
   ;; targets IT, not the enclosing whole-program def, so it must not collect
   ;; into that def's param key.
-  (let [fenv (cond-> (assoc env :self-name nil :self-key nil :self-params nil :in-loop? false
+  (let [fenv (cond-> (assoc env :self-key nil :self-params nil :in-loop? false
                                   :loop-recurs nil)
                ;; a closure's body runs when it is called, if ever
                (and (get env :summary?) (not runs?)) (assoc :summary-conditional? true))
@@ -1112,18 +1101,7 @@
 ;; registering every def would keep each fn body's IR for the process lifetime.
 (defn- infer-def [node tenv env]
   (when (get env :strict?) (register-user-fn! node env))
-  (let [nm (get node :name)
-        ;; a defrecord emits (def map->Name (fn [m] (->Name (get m :f) ...)))
-        ;; whose body is the untyped-map ctor path. Mark it so note-call-writes!
-        ;; skips that template site (a CALLED/escaped map->Name demotes the
-        ;; record separately — see jolt.passes.types.fields/derive-field-types), else a
-        ;; never-called map-> would poison every field to :any.
-        env' (if (and nm (.startsWith ^String nm "map->"))
-               (let [ck (str (get node :ns) "/->" (.substring ^String nm 5))
-                     shapes (get env :record-shapes)]
-                 (if (contains? shapes ck) (assoc env :map->-ctor-key ck) env))
-               env)
-        env' (assoc env' :defining (var-key node))]
+  (let [env' (assoc env :defining (var-key node))]
     [:any (let [n (assoc-ir node :init (nth (infer (get node :init) tenv env') 1))]
             ;; evaluated metadata is code too (a :test fn): infer it like the init
             (if-let [me (get node :meta-expr)]
@@ -1200,6 +1178,7 @@
   (let [r (infer (get node :expr) tenv env)
         k (get node :kind)]
     [(cond (= :double k) :double (= :long k) :num (= :float k) :num
+           (= "jolt-rec-boolean" (get node :cast-fn)) :any
            (get node :cast-fn) :truthy
            :else (nth r 0))
      (assoc-ir node :expr (nth r 1))]))
@@ -1209,7 +1188,7 @@
 ;; form of its own, so what it calls and builds counts as any caller's does, and an
 ;; error in it is not one the try around the site catches.
 (defn- load-time-env [env]
-  (assoc env :self-name nil :self-key nil :self-params nil :own-name nil :own-key nil
+  (assoc env :self-key nil :self-params nil :own-name nil :own-key nil
              :in-loop? false :loop-recurs nil :caught? false :summary-conditional? true))
 
 ;; A throw and a load-time value: their :expr walked, no type of their own.
@@ -1391,7 +1370,7 @@
 ;; A defrecord/deftype inline method body reads its fields via (get this :field).
 ;; With the receiver param seeded as the record type, those reads resolve to
 ;; jrec-field-at (bare index) instead of jolt-get. The receiver-typed node is
-;; spliced into the register-inline-method's fn arg so the backend emits the
+;; spliced into the registration's fn arg so the backend emits the
 ;; fast-path body. See also collect-pm-rets! (return-type inference only).
 
 (defn- inline-impl-receiver-type
@@ -1413,30 +1392,36 @@
         (let [ctor-key (key (first matches))]
           (record-type-from-entry (get shapes ctor-key) ctor-key type-depth shapes))))))
 
+(defn- reinfer-impl
+  "The impl `fnn` of the type `type-name` with every arity re-inferred under param 0
+  (the receiver) seeded as the record type, or nil when the type is no known record."
+  [unit type-name fnn]
+  (when (seq (get fnn :arities))
+    (let [rtype (inline-impl-receiver-type unit type-name
+                   (get (first (get fnn :arities)) :params))
+          rebound (rebound-params fnn)
+          env (mk-env unit false false)]
+      (when rtype
+        (assoc fnn :arities
+               (vec (map-indexed
+                      (fn [i arity]
+                        (assoc arity :body
+                               (nth (infer (get arity :body) (impl-param-types fnn i rtype rebound) env) 1)))
+                      (get fnn :arities))))))))
+
 (defn- reinfer-impl-registration
-  "The register-(inline-)method invoke `n` with every arity of its fn re-inferred
-  under param 0 (the receiver) seeded as the record type, or nil when `n` is no
-  such registration or its type name is no known record."
+  "The registration invoke `n` (registered-impls) with each impl re-inferred, or nil
+  when `n` is no such registration or its type name is no known record."
   [unit n]
-  (when-some [[type-name _ _ fnn] (register-impl-invoke? n)]
-    (when (seq (get fnn :arities))
-      (let [rtype (inline-impl-receiver-type unit type-name
-                     (get (first (get fnn :arities)) :params))
-            rebound (rebound-params fnn)
-            env (mk-env unit false false)
-            args (:args n)]
-        (when rtype
-          ;; re-infer every arity with param 0 seeded as record type
-          (let [annotated (vec (map-indexed
-                                 (fn [i arity]
-                                   (assoc arity :body
-                                          (nth (infer (get arity :body) (impl-param-types fnn i rtype rebound) env) 1)))
-                                 (get fnn :arities)))]
-            (assoc n :args (assoc args 3 (assoc fnn :arities annotated)))))))))
+  (reduce (fn [r [type-name _ _ fnn i]]
+            (if-some [f (reinfer-impl unit type-name fnn)]
+              (assoc-in (or r n) [:args i] f)
+              r))
+          nil (registered-impls n)))
 
 (defn reinfer-inline-method-bodies
   "Walk node and re-infer the fn bodies of register-inline-method and
-  register-method invocations with param 0 (the receiver) seeded as the
+  register-extension! invocations with param 0 (the receiver) seeded as the
   record type. This lets field reads in inline method bodies emit
   jrec-field-at (bare index) instead of jolt-get + keyword.
   Must be called after record-shapes are installed (set-record-shapes!).
@@ -1796,7 +1781,8 @@
     (let [spec (wp-specializable nodes)
           ks (keys spec)
           shapes (get @(:config unit) :record-shapes)
-          written (literal-field-keys nodes shapes)]
+          written (literal-field-keys nodes shapes)
+          hinted (hinted-field-types shapes)]
       (summary/collect-defs! mk-env infer-fn-seeded unit nodes spec)
       ;; OUTER loop over field types: run the (converging) param fixpoint with the
       ;; current field types installed, derive field types from the converged pass's
@@ -1807,12 +1793,14 @@
       ;; types. Only when BOTH the param fixpoint AND field types have converged do we
       ;; trust the result — otherwise we widen every param to :any and drop field
       ;; types (a pre-fixpoint is more specific than the truth, so unsound to seed).
-      (loop [ft-iter 0 ftypes {} hist (vec (repeat (count nodes) nil))]
+      ;; The first round takes the program's ^Record field hints for true. A hint the
+      ;; writes refute can take another down with it, a record more per round.
+      (loop [ft-iter 0 ftypes hinted hist (vec (repeat (count nodes) nil))]
         (let [round (wp-field-round unit nodes spec ks written ftypes hist)]
           (when wp-trace?
             (println (str "[wp] field round " ft-iter " params-converged? " (:param-converged? round)
                           " fields-stable? " (:ft-stable? round) " field-types " (count (:ftypes round)))))
-          (if (or (:sound? round) (>= ft-iter 8))
+          (if (or (:sound? round) (>= ft-iter (+ 8 (count hinted))))
             (do (wp-install-result! unit nodes spec ks round)
                 (reset! (:wp-converged? unit) (boolean (:sound? round)))
                 ;; summaries stand only beside a converged result, and only for

@@ -566,6 +566,27 @@
 (check "[(Integer/parseInt \"42\") (Integer/parseInt \"ff\" 16) (Integer/valueOf \"-7\")]" "[42 255 -7]")
 (check "(try (Integer/parseInt \"3000000000\") (catch NumberFormatException e :nfe))" ":nfe")
 
+;; the vars a session binds once (repl-main.ss): what one text set!s the next finds,
+;; *ns* included, and it is over with the session
+(jolt-with-entry-vars
+  (lambda ()
+    (check "(set! *print-length* 2)" "2")
+    (check "(range 5)" "(0 1 ...)")
+    (check "(set! *print-length* nil)" "nil")
+    (check "{:a/b 1 :a/c 2}" "#:a{:b 1, :c 2}")
+    (check "(do (set! *ns* (create-ns 'zork)) (clojure.core/str clojure.core/*ns*))" "\"zork\"")))
+(check "[*print-length* {:a/b 1 :a/c 2} (str *ns*)]" "[nil {:a/b 1, :a/c 2} \"user\"]")
+(check "(try (set! *print-length* 2) (catch IllegalStateException e (ex-message e)))"
+       "\"Can't change/establish root binding of: *print-length* with set\"")
+
+;; String.repeat, and StringBuilder's
+(check "[(.repeat \"ab\" 3) (.repeat \"\" 5) (str (.repeat (StringBuilder. \"x\") \"ab\" 2))]" "[\"ababab\" \"\" \"xabab\"]")
+(check "(try (.repeat \"ab\" -1) (catch IllegalArgumentException e (ex-message e)))" "\"count is negative: -1\"")
+
+;; clojure.core's docs reach a var that is defined after them, and make none of a
+;; name this target does not have
+(check "[(mapv (fn [v] (string? (:doc (meta v)))) [#'eval #'load-string #'parse-uuid]) (resolve 'load-file) (resolve 'clojure.java.io/reader)]" "[[true true true] nil nil]")
+
 (printf "eval-test: ~a failure(s)\n" failures)
 (if (= failures 0)
     (begin (display "eval-test: PASS — jolt compiles and evaluates on native gsi\n") (exit 0))

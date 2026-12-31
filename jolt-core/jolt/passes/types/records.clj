@@ -27,21 +27,10 @@
 ;; the same (jolt.passes.types.program wp-entry-matches?).
 (def ^:dynamic *field-type-reads* nil)
 
-;; simple record name from a ctor-key "ns/->Name".
-(defn- ctor-simple-name [ctor-key]
-  (let [i (.indexOf ^String ctor-key "/->")]
-    (if (>= i 0) (.substring ^String ctor-key (+ i 3)) ctor-key)))
 ;; "ns/->Name" -> "ns/map->Name", the record's other constructor fn.
 (defn map-ctor-key [ctor-key]
   (let [i (.indexOf ^String ctor-key "/->")]
     (str (.substring ^String ctor-key 0 (inc i)) "map" (.substring ^String ctor-key (inc i)))))
-;; defrecord emits a map->Name fn whose body is the (->Name (get m :f) ...) site —
-;; the untyped-map ctor path. Its positional ->Name call is excluded from the direct
-;; join (a map->Name call demotes the record instead, see jolt.passes.types.fields), so a
-;; never-called map->Name can't poison every field to :any.
-(defn map->-self-for-record? [self-name ctor-key]
-  (and self-name (.startsWith ^String self-name "map->")
-       (= (.substring ^String self-name 5) (ctor-simple-name ctor-key))))
 ;; join one ctor site's positional arg types into the per-pass accumulator.
 (defn join-ctor-args [joins ctor-key fields argtypes]
   (let [cur (or (get joins ctor-key) (vec (repeat (count fields) nil)))]
@@ -51,19 +40,26 @@
                     (cond (nil? c) a (nil? a) c :else (join c a))))))))
 
 ;; build a record's struct TYPE from its registry entry, resolving each field's
-;; declared type hint against `shapes` ("ns/->Name" -> entry). A field tagged with
-;; a record type (its ctor-key) recurses, so a Vec3 stored in a Ray field reads
-;; back as Vec3 — not :any — which is what lets nested-record code prove its reads.
-;; Depth-bounded so a self/cyclic-referencing record type can't loop.
+;; declared type hint against `shapes` ("ns/->Name" -> entry).
 (declare record-type-from-entry)
-;; the type a field reads back as. A declared ^double or ^long hint always wins
-;; (the ctor casts the arg). A declared ^Record hint recurses. An
-;; UNTAGGED field takes the inferred ctor-arg join from the unit lean field types (or :any).
+;; the type inference gave a field, or nil
+(defn- inferred-field-type [ctor-key field-kw]
+  (when-let [box *field-type-box*]
+    (let [t (get-in @box [ctor-key field-kw])]
+      (when-let [rd *field-type-reads*] (swap! rd assoc [ctor-key field-kw] t))
+      t)))
+;; the type a field reads back as. A declared primitive hint always wins
+;; (the ctor casts the arg). An UNTAGGED field takes the inferred join of every write
+;; from the unit lean field types (or :any), and so does one tagged with a record type (its
+;; ctor-key): the constructor stores whatever it is given, so the hint proves nothing. Where
+;; the join is that record, the hint has what the join leaves out (shallow-struct), the
+;; types of the record's own fields, so a Vec3 stored in a Ray field reads back as Vec3 and
+;; nested-record code proves its reads. Depth-bounded so a self/cyclic-referencing record
+;; type can't loop.
 ;;
 ;; The scalar tags arrive already normalized by chez-resolve-field-tag
-;; (host/chez/records.ss): "double", "long" (:num, the lattice having no long),
-;; "num", "str" and "kw". A tag that is none of those is a record type name to recurse
-;; into. The point of "str"/"kw" is that a field read now carries its declared
+;; (host/chez/records.ss): "double", the other primitives (a number is :num, the
+;; lattice having no long), "num", "str" and "kw". The point of "str"/"kw" is that a field read now carries its declared
 ;; type to the interop path — (.length (:nm p)) on a ^String field emits the
 ;; string native with no runtime string? test. Declared, not proven: the
 ;; constructor doesn't check the value, so nothing else trusts it (lattice decl).
@@ -71,16 +67,17 @@
   (cond
     (<= depth 0) :any
     (= tag "double") :double
-    (or (= tag "num") (= tag "long")) :num
+    (contains? #{"num" "long" "int" "short" "byte" "float"} tag) :num
     (= tag "str") (decl :str)
     (= tag "kw") (decl :kw)
-    (some? tag) (let [e (get shapes tag)]
-                  (if e (record-type-from-entry e tag depth shapes) :any))
-    :else (let [box *field-type-box*
-                inf (when box (get-in @box [ctor-key field-kw]))]
-            (when-let [rd (when box *field-type-reads*)]
-              (swap! rd assoc [ctor-key field-kw] inf))
-            (if inf inf :any))))
+    (nil? tag) (or (inferred-field-type ctor-key field-kw) :any)
+    (get shapes tag) (let [e (get shapes tag)
+                           t (or (inferred-field-type ctor-key field-kw) :any)]
+                       (if (= (get e :type) (get (strip-nilable t) :type))
+                         (cond-> (record-type-from-entry e tag depth shapes)
+                           (nilable? t) (assoc :nilable true))
+                         t))
+    :else :any))
 ;;
 ;; A deftype's entry (no :record) types its value by tag alone: :type still
 ;; drives devirtualization and instance? narrowing, but a deftype has no key
@@ -133,6 +130,19 @@
             :else t))
     :else :any))
 (defn shallow-field-type [t] (shallow-field-type* t false))
+;; The field types that SHAPES' ^Record hints declare, as derive-field-types would answer
+;; them: what the whole-program fixpoint starts from. A field written from another of the
+;; same hint, (->Ray (:origin r) d), reads :any in a round that knows neither, and keeps
+;; that. A hint stays only while every write bears it out, as any other field type does.
+(defn hinted-field-types [shapes]
+  (reduce-kv
+    (fn [m ctor-key e]
+      (reduce (fn [m [field-kw tag]]
+                (if-let [te (get shapes tag)]
+                  (assoc-in m [ctor-key field-kw] (shallow-field-type (record-type-from-entry te tag 1 shapes)))
+                  m))
+              m (when (get e :record) (map vector (get e :fields) (get e :tags)))))
+    {} shapes))
 ;; the rich variant keeps :num, so a specialized clone's :num field reads type :num
 ;; and dbl-arith? contagions them beside a proven :double operand (the invariant).
 ;; Feeds the rich field types only; never the shared path.

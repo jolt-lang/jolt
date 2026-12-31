@@ -68,9 +68,9 @@
    "jolt-bit-xor" ["fxxor" 2]
    "jolt-bit-not" ["fxnot" 1]})
 ;; An operand whose evaluation has no observable effect: constants, locals,
-;; var/the-var reads, quoted literals.
+;; var/the-var reads, quoted literals, and a fn literal, which makes a closure.
 (defn- side-effect-free? [n]
-  (or (contains? #{:const :local :var :the-var :quote} (:op n))
+  (or (contains? #{:const :local :var :the-var :quote :fn} (:op n))
       ;; ...and a CONSTANT collection literal, whose value is fully determined at
       ;; emit time and which is hoisted rather than built here. Without this every
       ;; nested constant map/vector/set read as effectful, so needs-order? wrapped
@@ -190,6 +190,24 @@
       (nil? op) nil
       (and arity-ok (not (arity-ok nargs))) nil
       :else op)))
+
+;; NODE, a call of more than two arguments to an op clojure.core inlines as
+;; left-nested pairs (op-registry :paired?), as those pairs: in (op a b c), c is
+;; evaluated once (op a b) has answered, and not at all if that raises. nil when one
+;; call answers the same: it has a native form, which folds its operands in pairs, and
+;; no operand from the third on has an effect. Nor does the order show over flonums,
+;; whose ops raise nothing. A division's :div-prim has a flag for each pair.
+;; The registry map itself is read, and not a table derived from it, since the stage0
+;; seed's op-registry has no such table to resolve.
+(defn paired-call [node]
+  (let [f (:fn node) args (:args node) n (count args)]
+    (when (and (> n 2) (= :var (:op f)) (= "clojure.core" (:ns f)) (not= :double (:num-kind node))
+               (:paired? (get op-registry/op-registry (:name f)))
+               (not (and (native-op f n) (every? side-effect-free? (drop 2 args)))))
+      (reduce (fn [acc i]
+                (cond-> (assoc node :args [acc (nth args i)])
+                  (:div-prim node) (assoc :div-prim [(nth (:div-prim node) (dec i))])))
+              (first args) (range 1 n)))))
 
 ;; IFn dispatch for a LITERAL callee (Clojure's "value as fn"): a keyword looks
 ;; itself up in its arg; a map/set/vector literal looks up its arg. Only at an
@@ -387,7 +405,7 @@
 ;; contain: this is the path the continuation walk cannot cover, because the
 ;; tail call erased the frame.
 ;; On Chez the pair is boxed, #&(fn . line): a box in the slot is the innermost
-;; erased frame, and a fn clause unboxes it at entry (lambda.clj site-entry). The
+;; erased frame, and a fn clause unboxes it at entry (session.clj site-entry). The
 ;; constant is built once, when the code loads, so a tail site still stores
 ;; without allocating.
 ;; The line is relative where the site's registrations are (calls.clj
@@ -432,7 +450,7 @@
 ;; load and a store.
 ;;
 ;; On Chez, inside a fn clause, a site is ONE store after the call: of the value
-;; the clause read at entry (lambda.clj site-entry), bound to _sw$. The clause
+;; the clause read at entry (session.clj site-entry), bound to _sw$. The clause
 ;; unboxed the slot there, so a call it makes never runs with an innermost pair
 ;; in the slot: nothing the call runs is the tail call that pair describes, and
 ;; a pair a callback left behind when it returned to untraced code (a core HOF)
@@ -582,8 +600,8 @@
 ;; same record.
 (defn emit-record-ctor [s arg-nodes args]
   (let [tag (:type s)
-        ;; A ^double or ^long field is cast on the way in, exactly as the dispatched
-        ;; ctor does it (records.ss jrec-prim-coerce).
+        ;; A field with a primitive hint is cast on the way in, exactly as the
+        ;; dispatched ctor does it (records.ss jrec-prim-coerce).
         ;; This used to disqualify the whole inline path — which meant a
         ;; coordinate record, the shape the ^double machinery exists for, always
         ;; paid the slow ctor: jolt-invoke, var-deref, rest-list, ctor call,
@@ -609,13 +627,15 @@
         ;; question about the value. Named field-tag, not tag, because `tag`
         ;; in this scope is the record's TYPE tag, bound above.
         coerce-arg (fn [field-tag nd a]
-                     (case (ir/field-cast-kinds field-tag)
-                       :double (if (flonum-node? nd) a (str "(jolt-rec-dbl " a ")"))
-                       :long (if (long-node? nd)
-                               a
-                               (let [t (fresh-label "_rl$")]
-                                 (str "(let ((" t " " a ")) (if (fixnum? " t ") " t " (jolt->fx " t ")))")))
-                       a))
+                     (let [[kind cast-fn] (ir/field-casts field-tag)]
+                       (cond
+                         cast-fn (str "(" cast-fn " " a ")")
+                         (= :double kind) (if (flonum-node? nd) a (str "(jolt-rec-dbl " a ")"))
+                         (= :long kind) (if (long-node? nd)
+                                          a
+                                          (let [t (fresh-label "_rl$")]
+                                            (str "(let ((" t " " a ")) (if (fixnum? " t ") " t " (jolt->fx " t ")))")))
+                         :else a)))
         cached-desc (cached-tag-desc tag)]
     (ordered-call arg-nodes args (fn [as]
                   (let [n (count as)
@@ -644,23 +664,23 @@
                      ;; outside a whole-program build).
                      resolver-name (if (clone-site? (:devirt-type node) (:devirt-proto node) (:devirt-method node))
                                       "devirt-resolve-fl" "devirt-resolve")
-                     dv (str "(" resolver-name " " (chez-str-lit (:devirt-type node)) " "
+                     dv (str resolver-name " " (chez-str-lit (:devirt-type node)) " "
                              (chez-str-lit (:devirt-proto node)) " " (chez-str-lit (:devirt-method node))
-                             " " r ")")
+                             " " r)
                      cells *cache-cells*
                      ;; cache the resolved impl in a per-site cell when inside a
-                     ;; def; else resolve per call. The cell carries (epoch . fn):
-                     ;; each call compares its epoch against jolt-proto-epoch and
-                     ;; re-resolves on mismatch, so an extend-type after warmup
-                     ;; (a register-protocol-method epoch bump) invalidates this
-                     ;; site like every other dispatch path, mirroring the PIC.
+                     ;; def; else resolve per call. The cell carries (epoch . fn)
+                     ;; (protocols.ss devirt-cell): each call compares its epoch
+                     ;; against jolt-proto-epoch and re-resolves on mismatch, so an
+                     ;; extend-type after warmup invalidates this site like every
+                     ;; other dispatch path, mirroring the PIC.
                      resolver (if cells
                                  (let [c (fresh-label "_dvc$")]
                                    (swap! cells conj c)
                                    (str "(if (and (pair? " c ") (fx= (car " c ") jolt-proto-epoch))"
                                         " (cdr " c ")"
-                                        " (let ((_f " dv ")) (set! " c " (cons jolt-proto-epoch _f)) _f))"))
-                                 dv)]
+                                        " (begin (set! " c " (devirt-cell " dv ")) (cdr " c ")))"))
+                                 (str "(" dv ")"))]
                  (str "(let* ((" r " " (first as) ")) ("
                       resolver " " (str/join " " (cons r (rest as))) "))")))))
 

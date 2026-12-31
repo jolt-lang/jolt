@@ -230,7 +230,7 @@
        (char=? (string-ref line 4) #\:)
        (char=? (string-ref line 5) #\space)))
 (define (manifest-read! self in)
-  (let* ((bv (get-bytevector-all (in-stream-source-port in)))
+  (let* ((bv (call-with-stream in (lambda () (get-bytevector-all (in-stream-source-port in)))))
          (text (utf8->string (if (eof-object? bv) (make-bytevector 0) bv)))
          (text (if (and (> (string-length text) 0) (char=? (string-ref text 0) (integer->char #xFEFF)))
                    (substring text 1 (string-length text)) text))

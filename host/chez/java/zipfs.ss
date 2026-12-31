@@ -21,19 +21,30 @@
 (define-record-type zipfs
   (fields fp            ; the archive's host path, absolute
           key           ; the URI table's key, or #f when opened by Path
+          read-only?    ; the process may not write to the archive
           mu
           (mutable open?)
           (mutable dirty?)
           entries       ; name -> zent
           children      ; directory name -> its children: child name -> stamp
-          (mutable order) ; names in the order they were made, newest first
           reader        ; the open archive its entries are read from, (read-at! . close!), or #f for a new one
           default-time  ; the archive's mtime at open: a pseudo directory's times
           (mutable stamp)) ; the last stamp handed out; a later one lists first
-  (nongenerative jolt-zipfs-v3))
+  (nongenerative jolt-zipfs-v4))
+;; An entry. BYTES is its content once the program has written it; until then it is what
+;; the archive has at DIRENT (zip-file.ss), #f for a new entry. DIRENT also stands for the
+;; rest of what the archive says about the file, its comment, mode and extra field, which
+;; stay with the entry when its content is written again and go with a copy of it.
 (define-record-type zent
-  (fields kind (mutable bytes) dirent (mutable mtime))
-  (nongenerative jolt-zent-v1))
+  (fields kind bytes dirent
+          mtime         ; epoch millis, or #f for the archive's own
+          mode          ; the Unix mode it was given, or #f for the archive's own
+          stamp)        ; from the filesystem's: the archive is written in this order
+  (nongenerative jolt-zent-v2))
+(define (zent-millis ent)
+  (or (zent-mtime ent) (zentry-time (zentry-of (zdirent->entry (zent-dirent ent))))))
+(define (zent-unix-mode ent)
+  (or (zent-mode ent) (let ((de (zent-dirent ent))) (and de (zdirent-mode de)))))
 (define-jhost-tag-pred (zipfs-filesystem? t) (string=? t "zip-nio-filesystem"))
 (define (zfs-of fs) (jhost-state fs))
 (define (zpath-zfs path) (zfs-of (nio-path-filesystem path)))
@@ -43,6 +54,8 @@
                       (+ (* 1000 (time-second t)) (quotient (time-nanosecond t) 1000000))))
 (define (zipfs-ensure-open! z)
   (unless (zipfs-open? z) (zip-throw "java.nio.file.ClosedFileSystemException" jolt-nil)))
+(define (zipfs-ensure-writable! z)
+  (when (zipfs-read-only? z) (zip-throw "java.nio.file.ReadOnlyFileSystemException" jolt-nil)))
 
 (define (zname-parent name)
   (let loop ((i (- (string-length name) 1)))
@@ -54,6 +67,41 @@
           ((char=? (string-ref s 0) #\/) (substring s 1 (string-length s)))
           (else s))))
 (define (zname-shown name) (string-append "/" name))
+;; What zipfs's exceptions call PATH: its absolute path. Its attribute readers and
+;; directory streams give it as the caller spelled it.
+(define (zpath-shown path) (zname-shown (zpath-name path)))
+
+;; The name the filesystem has for the archive's entry RAW: its path from the root,
+;; without the empty steps of "/a" or "a//b". An entry with a "." or ".." step is not
+;; where its name says, and one such as "../x" is outside the directory an archive is
+;; unpacked into: the archive does not open, as on the JDK.
+(define (zfs-archive-name raw)
+  (define end (let ((n (string-length raw))) (if (zname-directory? raw) (- n 1) n)))
+  (define (step-kind start i)
+    (case (- i start)
+      ((0) 'empty)
+      ((1) (and (char=? (string-ref raw start) #\.) 'dots))
+      ((2) (and (char=? (string-ref raw start) #\.) (char=? (string-ref raw (+ start 1)) #\.) 'dots))
+      (else #f)))
+  (let loop ((i 0) (start 0) (dots? #f) (empty? #f))
+    (if (and (< i end) (not (char=? (string-ref raw i) #\/)))
+        (loop (+ i 1) start dots? empty?)
+        (let* ((kind (step-kind start i)) (dots? (or dots? (eq? kind 'dots))) (empty? (or empty? (eq? kind 'empty))))
+          (if (< i end)
+              (loop (+ i 1) (+ i 1) dots? empty?)
+              (let ((name (if empty? (zname-without-empty-steps raw) (substring raw 0 end))))
+                (when dots?
+                  (zip-zerror (string-append "ZIP file can't be opened as a file system because entry \""
+                                             (zname-shown name) "\" has a '.' or '..' element in its name")))
+                name))))))
+(define (zname-directory? raw)
+  (let ((n (string-length raw))) (and (> n 0) (char=? (string-ref raw (- n 1)) #\/))))
+(define (zname-without-empty-steps raw)
+  (let loop ((cs (string->list raw)) (acc '()))
+    (cond ((null? cs)
+           (list->string (reverse (if (and (pair? acc) (char=? (car acc) #\/)) (cdr acc) acc))))
+          ((and (char=? (car cs) #\/) (or (null? acc) (char=? (car acc) #\/))) (loop (cdr cs) acc))
+          (else (loop (cdr cs) (cons (car cs) acc))))))
 
 ;; A directory's children are a table of child name -> stamp, so adding,
 ;; moving and dropping one is constant time; listing sorts by stamp, newest
@@ -79,25 +127,36 @@
   (unless (string=? name "")
     (let* ((parent (zname-parent name)) (kids (zfs-kids z parent)))
       (unless (hashtable-contains? kids name)
-        (zipfs-stamp-set! z (+ 1 (zipfs-stamp z)))
-        (hashtable-set! kids name (zipfs-stamp z))
+        (hashtable-set! kids name (zfs-next-stamp! z))
         (zfs-link! z parent)))))
+(define (zfs-next-stamp! z)
+  (zipfs-stamp-set! z (+ 1 (zipfs-stamp z)))
+  (zipfs-stamp z))
 (define (zfs-drop-child! z name)
   (let ((t (hashtable-ref (zipfs-children z) (zname-parent name) #f)))
     (when t (hashtable-delete! t name))))
-;; mu held: ZipFileSystem.update: the entry replaces any old one and moves to
-;; the front of its parent's children, the way a new one goes in
-(define (zfs-put! z name ent)
-  (unless (hashtable-ref (zipfs-entries z) name #f)
-    (zipfs-order-set! z (cons name (zipfs-order z))))
-  (hashtable-set! (zipfs-entries z) name ent)
+;; mu held: ZipFileSystem.update: the entry replaces any old one, whose place in the
+;; archive it takes, and moves to the front of its parent's children, the way a new
+;; one goes in
+(define (zfs-enter! z name kind bytes dirent mtime mode)
+  (let ((old (hashtable-ref (zipfs-entries z) name #f)))
+    (hashtable-set! (zipfs-entries z) name
+      (make-zent kind bytes dirent mtime mode (if old (zent-stamp old) (zfs-next-stamp! z)))))
   (zfs-drop-child! z name)
   (zfs-link! z name)
-  (when (eq? (zent-kind ent) 'directory)
+  (when (eq? kind 'directory)
     (zfs-kids z name)))
-;; mu held: the entry leaves the tree; a directory it was the last child of stays
+;; mu held: every change to an open filesystem is one of these two.
+(define (zfs-changing! z)
+  (zipfs-ensure-writable! z)
+  (zipfs-dirty?-set! z #t))
+(define (zfs-put! z name kind bytes dirent mtime mode)
+  (zfs-changing! z)
+  (zfs-enter! z name kind bytes dirent mtime mode))
+;; the entry leaves the tree; a directory it was the last child of stays
 ;; until the archive is opened again, as zipfs's pseudo directories do
 (define (zfs-remove! z name)
+  (zfs-changing! z)
   (hashtable-delete! (zipfs-entries z) name)
   (zfs-drop-child! z name)
   (hashtable-delete! (zipfs-children z) name))
@@ -135,36 +194,44 @@
     (lambda () (call-with-port (open-file-output-port fp) (lambda (out) (put-bytevector out zipfs-empty-archive))))
     fp))
 (define (zipfs-make fp key create?)
-  (let* ((exists? (file-exists? fp))
-         ;; an empty file is an empty archive, as zipfs takes it
-         (d (cond (exists? (if (and (file-regular? fp) (= 0 (file-length-of fp))) #f (zipdir-read fp #f)))
+  (let* ((new? (not (file-exists? fp)))
+         (d (cond ((not new?) (zipfs-read-directory fp))
                   (create? (zipfs-create-archive! fp) #f)
                   (else (nio-no-such-file fp))))
-         (z (make-zipfs fp key (make-mutex) #t #f
+         (names (if d (vector-map (lambda (ent) (zfs-archive-name (zdirent-name ent))) (zipdir-order d)) (vector)))
+         (z (make-zipfs fp key (not (file-accessible? fp access-w-ok)) (make-mutex) #t #f
                         (make-hashtable string-hash string=?) (make-hashtable string-hash string=?)
-                        '() (and d (let-values (((read-at! close!) (zipdir-file-reader fp))) (cons read-at! close!)))
-                        (if exists? (* 1000 (quotient (sa-file-mtime-ms fp) 1000)) (zipfs-now)) 0)))
+                        (and d (let-values (((read-at! close!) (zipdir-file-reader fp))) (cons read-at! close!)))
+                        (if new? (zipfs-now) (* 1000 (quotient (sa-file-mtime-ms fp) 1000))) 0)))
     (when d
       (vector-for-each
-       (lambda (ent)
-         (let* ((raw (zdirent-name ent)) (n (string-length raw))
-                (dir? (and (> n 0) (char=? (string-ref raw (- n 1)) #\/)))
-                (name (if dir? (substring raw 0 (- n 1)) raw)))
-           (unless (string=? name "")
-             (zfs-put! z name (make-zent (if dir? 'directory 'file) #f ent
-                                         (zip-xdostime->java (zdirent-xdostime ent)))))))
-       (zipdir-order d)))
+       (lambda (name ent)
+         (unless (string=? name "")
+           (zfs-enter! z name (if (zname-directory? (zdirent-name ent)) 'directory 'file) #f ent #f #f)))
+       names (zipdir-order d)))
     (make-jhost "zip-nio-filesystem" z)))
-(define (file-length-of fp) (guard (e (#t 0)) (let ((p (open-file-input-port fp))) (let ((n (port-length p))) (close-port p) n))))
+(define (zipfs-read-directory fp)
+  (cond ((not (file-regular? fp)) (throw-jvm 'UnsupportedOperationException jolt-nil))
+        ((not (file-accessible? fp access-r-ok))
+         (nio-fs-throw "java.nio.file.AccessDeniedException" fp))
+        ;; zip-file.ss has a message of its own for this one, which is ZipFile's
+        ((= 0 (file-stat-size fp)) (zip-zerror "zip END header not found"))
+        (else (zipdir-read fp #f))))
 (define (zipfs-host-path p) (jfile-abs (nfp p)))
 ;; newFileSystem(Path[, env]): its own filesystem every time, never in the URI
-;; table. A file that is not a zip is the providers' "Provider not found".
+;; table. What is not a zip archive is the providers' "Provider not found", unless its
+;; name says it is one: then it is told what is wrong with it.
 (define (zipfs-new-from-path p . env)
-  (unless (eq? (nio-path-filesystem p) default-nio-filesystem)
-    (zip-throw "java.nio.file.ProviderNotFoundException" "Provider not found"))
-  (jolt-catch-when (e ((zip-thrown? e "ZipException")
-                       (zip-throw "java.nio.file.ProviderNotFoundException" "Provider not found")))
-    (zipfs-make (zipfs-host-path p) #f (zipfs-env-create? env))))
+  (define (not-found) (zip-throw "java.nio.file.ProviderNotFoundException" "Provider not found"))
+  (unless (eq? (nio-path-filesystem p) default-nio-filesystem) (not-found))
+  (let ((fp (zipfs-host-path p)))
+    (jolt-catch-when (e ((or (zip-thrown? e "UnsupportedOperationException")
+                             (and (zip-thrown? e "ZipException") (not (zipfs-archive-name? fp))))
+                         (not-found)))
+      (zipfs-make fp #f (zipfs-env-create? env)))))
+(define (zipfs-archive-name? fp)
+  (let ((n (string-length fp)))
+    (and (>= n 4) (member (substring fp (- n 4) n) '(".zip" ".jar")) #t)))
 
 ;; "jar:<file uri>[!/entry]": the archive's host path, and the entry ("/" if none)
 (define (zipfs-uri-parts uri)
@@ -201,49 +268,65 @@
       (let-values (((fp entry) (zipfs-uri-parts uri)))
         (make-nio-path-on (zipfs-get-by-uri uri) entry))))
 
-;; ZipFileSystem.sync: every entry in the order it was made, to a temporary file
-;; beside the archive, moved over it as Files.move REPLACE_EXISTING does.
+;; ZipFileSystem.sync: every entry to a temporary file beside the archive, which only
+;; its owner can open and which is given the archive's own mode before it is moved over
+;; it.
 (define (zipfs-sync! z)
   (let* ((fp (zipfs-fp z))
-         (tmp (string-append fp ".tmp" (number->string (random 1000000000))))
-         (out (host-new "ZipOutputStream"
-                        (host-new "BufferedOutputStream" (host-new "FileOutputStream" tmp))))
-         (seen (make-hashtable string-hash string=?)))
-    (guard (e (#t (guard (_ (#t #f)) (record-method-dispatch out "close" jolt-nil))
+         (mode (and (not (nio-windows?)) c-chmod (bitwise-and (get-mode fp) #o777)))
+         (dir (let ((d (zname-parent fp))) (if (string=? d "") "/" d)))
+         (tmp (nio-path-str (nio-files-create-temp (list (make-nio-path dir) "zipfstmp" jolt-nil) #f)))
+         (out #f))
+    (guard (e (#t (when out (guard (_ (#t #f)) (record-method-dispatch out "close" jolt-nil)))
                   (guard (_ (#t #f)) (delete-file tmp))
                   (raise e)))
-      (for-each
-       (lambda (name)
-         (let ((ent (hashtable-ref (zipfs-entries z) name #f)))
-           (when (and ent (not (hashtable-ref seen name #f)))
-             (hashtable-set! seen name #t)
-             (let ((ze (host-new "ZipEntry" (if (eq? (zent-kind ent) 'directory) (string-append name "/") name))))
-               (record-method-dispatch ze "setTime" (list->cseq (list (zent-mtime ent))))
-               ;; an entry nobody rewrote is copied as the archive holds it, its
-               ;; compressed bytes under its own method, sizes and CRC, as the
-               ;; JDK's zipfs copies it: no inflate and deflate per entry, and a
-               ;; STORED one (an EPUB's or ODF's mimetype must be) stays STORED
-               (let ((de (and (eq? (zent-kind ent) 'file) (not (zent-bytes ent)) (zent-dirent ent))))
-                 (if de
-                     (begin
-                       (record-method-dispatch ze "setMethod" (list->cseq (list (zdirent-method de))))
-                       (record-method-dispatch ze "setSize" (list->cseq (list (zdirent-size de))))
-                       (record-method-dispatch ze "setCompressedSize" (list->cseq (list (zdirent-csize de))))
-                       (record-method-dispatch ze "setCrc" (list->cseq (list (zdirent-crc de))))
-                       (zipout-put-raw-entry! out (zout-of out) ze (zfs-raw-bytes z de)
-                                             (zdirent-flag de)))
-                     (begin
-                       (record-method-dispatch out "putNextEntry" (list->cseq (list ze)))
-                       (when (eq? (zent-kind ent) 'file)
-                         (record-method-dispatch out "write" (list->cseq (list (na-bv->bytearray (zfs-bytes z ent))))))
-                       (record-method-dispatch out "closeEntry" jolt-nil))))))))
-       (reverse (zipfs-order z)))
+      (set! out (host-new "ZipOutputStream"
+                          (host-new "BufferedOutputStream" (host-new "FileOutputStream" tmp))))
+      (for-each (lambda (name) (zfs-write-entry! z out name (hashtable-ref (zipfs-entries z) name #f)))
+                (zfs-write-order z))
       (record-method-dispatch out "close" jolt-nil)
       ;; Windows does not replace a file that is open
       (zfs-close-reader! z)
+      (when mode (c-chmod tmp mode))
       ;; replacing the archive in one step: rename(2), or MoveFileExW on Windows,
       ;; where Chez's rename-file refuses a target that exists
       (nio-atomic-move! tmp fp tmp fp))))
+;; The names in the order they were made, but a jar's manifest first, where
+;; JarInputStream looks for it.
+(define zfs-manifest "META-INF/MANIFEST.MF")
+(define (zfs-write-order z)
+  (let-values (((names ents) (hashtable-entries (zipfs-entries z))))
+    (map car (list-sort (lambda (a b) (< (cdr a) (cdr b)))
+                        (vector->list
+                          (vector-map (lambda (name ent)
+                                        (cons name (if (string=? name zfs-manifest) 0 (zent-stamp ent))))
+                                      names ents))))))
+;; An entry nobody rewrote is copied as the archive holds it, its compressed bytes under
+;; its own method, sizes and CRC, as the JDK's zipfs copies it: no inflate and deflate per
+;; entry, and a STORED one (an EPUB's or ODF's mimetype must be) stays STORED.
+(define (zfs-write-entry! z out name ent)
+  (let* ((de (zent-dirent ent)) (bytes (zent-bytes ent))
+         (dir? (eq? (zent-kind ent) 'directory))
+         (e (if de (zdirent->entry de) (make-zip-entry-named name)))
+         (ze (zentry-of e))
+         (sizes! (lambda (method size crc)
+                   (zentry-method-set! ze method)
+                   (zentry-size-set! ze size)
+                   (zentry-csize-set! ze size)
+                   (zentry-crc-set! ze crc))))
+    (zentry-name-set! ze (if dir? (string-append name "/") name))
+    (zentry-mode-set! ze (zent-unix-mode ent))
+    (when (zent-mtime ent)
+      (record-method-dispatch e "setLastModifiedTime" (list->cseq (list (make-file-time (zent-mtime ent))))))
+    (cond (bytes
+           (sizes! zip-deflated -1 -1)
+           (record-method-dispatch out "putNextEntry" (list->cseq (list e)))
+           (record-method-dispatch out "write" (list->cseq (list (na-bv->bytearray bytes))))
+           (record-method-dispatch out "closeEntry" jolt-nil))
+          (de (zipout-put-raw-entry! out (zout-of out) e (zfs-raw-bytes z de)))
+          (else
+           (sizes! zip-stored 0 0)
+           (zipout-put-raw-entry! out (zout-of out) e (make-bytevector 0))))))
 ;; The filesystem is closed and out of the URI table whatever happens next. An
 ;; archive deleted while it was open is a NoSuchFileException, changed or not, and
 ;; is not written anew.
@@ -271,22 +354,34 @@
     ((_ (z path) body ...)
      (let ((z (zpath-zfs path)))
        (jolt-with-mutex (zipfs-mu z) (zipfs-ensure-open! z) body ...)))))
+;; The same around a call that changes the archive.
+(define-syntax with-zfs-write
+  (syntax-rules ()
+    ((_ (z path) body ...)
+     (with-zfs (z path) (zipfs-ensure-writable! z) body ...))))
 (define (zpath-kind path) (with-zfs (z path) (zfs-kind z (zpath-name path))))
 (define (zpath-require path)
   (or (zpath-kind path) (nio-no-such-file (nio-path-str path))))
+;; isSameFile, toRealPath and checkAccess call the archive missing when the entry is.
+(define (zpath-check-access path)
+  (or (zpath-kind path) (nio-no-such-file (zipfs-fp (zpath-zfs path)))))
+;; The content, for a stream. A read of the whole file goes by a channel on the JDK, which
+;; says of a directory that there is no such file.
 (define (zpath-bytes path)
+  (if (eq? (zpath-kind path) 'directory)
+      (nio-fs-detail (zpath-shown path) "is a directory")
+      (zpath-all-bytes path)))
+(define (zpath-all-bytes path)
   (with-zfs (z path)
-    (let* ((name (zpath-name path)) (kind (zfs-kind z name)))
-      (cond ((not kind) (nio-no-such-file (nio-path-str path)))
-            ((eq? kind 'directory) (nio-fs-detail (nio-path-str path) "is a directory"))
-            (else (zfs-bytes z (hashtable-ref (zipfs-entries z) name #f)))))))
+    (let ((name (zpath-name path)))
+      (if (eq? (zfs-kind z name) 'file)
+          (zfs-bytes z (hashtable-ref (zipfs-entries z) name #f))
+          (nio-no-such-file (zname-shown name))))))
 (define (zpath-children path)
   (with-zfs (z path)
     (let ((name (zpath-name path)))
       (unless (eq? (zfs-kind z name) 'directory)
-        (if (zfs-kind z name)
-            (nio-fs-throw "java.nio.file.NotDirectoryException" (nio-path-str path))
-            (nio-no-such-file (nio-path-str path))))
+        (nio-fs-throw "java.nio.file.NotDirectoryException" (nio-path-str path)))
       (let* ((raw (npath-normalize-for #f (nio-path-str path)))
              (base (cond ((string=? raw "") "") ((string=? raw "/") "/") (else (string-append raw "/")))))
         (map (lambda (child)
@@ -300,7 +395,7 @@
            (ent (hashtable-ref (zipfs-entries z) name #f)))
       (unless kind (nio-no-such-file (nio-path-str path)))
       (cond ((member attr '("lastModifiedTime" "lastAccessTime" "creationTime"))
-             (make-file-time (if ent (zent-mtime ent) (zipfs-default-time z))))
+             (make-file-time (if ent (zent-millis ent) (zipfs-default-time z))))
             ((string=? attr "size") (if (and ent (eq? kind 'file))
                                         (if (zent-bytes ent)
                                             (bytevector-length (zent-bytes ent))
@@ -362,14 +457,23 @@
                      ((string=? id "compressedSize") (zfs-compressed-size (zent-bytes ent)))
                      ((string=? id "crc") (zlib-crc32 0 (zent-bytes ent) 0 (bytevector-length (zent-bytes ent))))
                      (else 8)))))
-      (if (member id '("owner" "group" "permissions")) jolt-nil (zpath-attribute path id))))
+      (cond ((and zip? (string=? id "permissions")) (zpath-permissions path))
+            ((member id '("owner" "group" "permissions")) jolt-nil)
+            (else (zpath-attribute path id)))))
+;; null for an entry the archive has no mode for
+(define (zpath-permissions path)
+  (with-zfs (z path)
+    (let* ((ent (hashtable-ref (zipfs-entries z) (zpath-name path) #f))
+           (mode (and ent (zent-unix-mode ent))))
+      (if mode (nio-mode->perm-set mode) jolt-nil))))
 (define (zpath-read-attributes path what . opts)
-  (zpath-require path)
   (if (jclass? what)
-      (if (member (jclass-name what) '("java.nio.file.attribute.BasicFileAttributes"))
+      (if (member (jclass-name what) '("java.nio.file.attribute.BasicFileAttributes" "jdk.nio.zipfs.ZipFileAttributes"))
           (make-zip-basic-attrs path)
-          (throw-jvm 'UnsupportedOperationException jolt-nil))
+          (throw-jvm 'UnsupportedOperationException
+                     (string-append "Attributes of type " (jclass-name what) " not supported")))
       (let-values (((zip? names) (zfs-view-split what)))
+        (zpath-require path)
         (fold-left (lambda (m id)
                      (if (member id zfs-attr-ids)
                          (jolt-assoc m id (zpath-zip-attribute path id zip?))
@@ -383,20 +487,28 @@
         (zpath-zip-attribute path name zip?)
         jolt-nil)))
 (define (zpath-set-mtime! path ms)
-  (with-zfs (z path)
+  (zpath-re-enter! path (lambda (ent) (values ms (zent-mode ent)))))
+(define (zpath-set-permissions! path perms)
+  (zpath-re-enter! path
+    (lambda (ent)
+      (values (zent-mtime ent)
+              (bitwise-ior (bitwise-and (or (zent-unix-mode ent) 0) #xf000) (posix-set->mode perms))))))
+;; The entry at PATH with the time and mode that WITH gives for it. A directory only
+;; implied by the entries under it has neither.
+(define (zpath-re-enter! path with)
+  (with-zfs-write (z path)
     (let* ((name (zpath-name path)) (ent (hashtable-ref (zipfs-entries z) name #f)))
-      (unless (zfs-kind z name) (nio-no-such-file (nio-path-str path)))
-      (when ent
-        (zent-mtime-set! ent ms)
-        (zfs-put! z name ent)
-        (zipfs-dirty?-set! z #t)))))
+      (unless ent (nio-no-such-file (zname-shown name)))
+      (let-values (((mtime mode) (with ent)))
+        (zfs-put! z name (zent-kind ent) (zent-bytes ent) (zent-dirent ent) mtime mode)))))
 (define (zpath-set-attribute path what value . opts)
   (let-values (((zip? name) (zfs-view-split what)))
     (unless (member name zfs-attr-ids)
       (throw-jvm 'UnsupportedOperationException (string-append "'" name "' is unknown or read-only attribute")))
-    (zpath-require path)
-    (when (string=? name "lastModifiedTime")
-      (zpath-set-mtime! path (record-method-dispatch value "toMillis" jolt-nil)))
+    (cond ((string=? name "lastModifiedTime")
+           (zpath-set-mtime! path (record-method-dispatch value "toMillis" jolt-nil)))
+          ((string=? name "permissions") (zpath-set-permissions! path value))
+          (else (zpath-require path)))
     path))
 
 ;; ---- writing -----------------------------------------------------------------------
@@ -404,17 +516,22 @@
   (let ((parent (zname-parent name)))
     (unless (eq? (zfs-kind z parent) 'directory)
       (nio-no-such-file (zname-shown parent)))))
-;; mu held: NAME's content is BV from now on
-(define (zfs-store! z name bv)
-  (zfs-put! z name (make-zent 'file bv #f (zipfs-now)))
-  (zipfs-dirty?-set! z #t))
+;; mu held: NAME's content is BV from now on. An entry that was there keeps its time,
+;; mode and comment, as on the JDK; MODE is a new one's, #f for none.
+(define (zfs-store! z name bv mode)
+  (let ((old (hashtable-ref (zipfs-entries z) name #f)))
+    (if old
+        (zfs-put! z name 'file bv (zent-dirent old) (zent-mtime old) (zent-mode old))
+        (zfs-put! z name 'file bv #f (zipfs-now) mode))))
+(define (zfs-put-directory! z name mode) (zfs-put! z name 'directory #f #f (zipfs-now) mode))
 ;; The open options a write honours, as zipfs's newOutputStream checks them: the
 ;; bytes to start from (#f for none), after creating or refusing as asked.
 (define (zfs-open-for-write! z path syms)
-  (let* ((name (zpath-name path)) (kind (zfs-kind z name)) (shown (nio-path-str path)))
+  (let* ((name (zpath-name path)) (kind (zfs-kind z name)) (shown (zname-shown name)))
     (when (memq 'read syms) (throw-jvm 'IllegalArgumentException "READ not allowed"))
-    (cond ((eq? kind 'directory) (nio-fs-detail shown "is a directory"))
-          ((and kind (memq 'create-new syms)) (nio-already-exists shown))
+    (when (and (memq 'append syms) (memq 'truncate-existing syms))
+      (throw-jvm 'IllegalArgumentException "APPEND + TRUNCATE_EXISTING not allowed"))
+    (cond ((and kind (or (eq? kind 'directory) (memq 'create-new syms))) (nio-already-exists shown))
           ((and (not kind) (not (memq 'create syms)) (not (memq 'create-new syms)))
            (nio-no-such-file shown))
           ((not kind) (zfs-check-writable-parent! z path name) #f)
@@ -423,10 +540,16 @@
 (define (zfs-write-syms opts)
   (let ((syms (filter symbol? (map oopt-sym (npath-spread-args opts)))))
     (if (null? syms) '(create truncate-existing write) syms)))
+(define (zpath-input-stream path . opts)
+  (for-each (lambda (opt)
+              (unless (eq? (oopt-sym opt) 'read)
+                (throw-jvm 'UnsupportedOperationException (string-append "'" (jolt-str-piece opt) "' not allowed"))))
+            (npath-spread-args opts))
+  (make-in-stream (open-bytevector-input-port (zpath-bytes path))))
 ;; An OutputStream whose bytes become the entry when it closes.
 (define (zpath-output-stream path . opts)
   (let ((syms (zfs-write-syms opts)) (z (zpath-zfs path)) (name (zpath-name path)))
-    (let ((start (with-zfs (z path) (zfs-open-for-write! z path syms))))
+    (let ((start (with-zfs-write (z path) (zfs-open-for-write! z path syms))))
       (let-values (((acc extract) (open-bytevector-output-port)))
         (when start (put-bytevector acc start))
         (let ((closed? #f))
@@ -440,7 +563,7 @@
                 (set! closed? #t)
                 (let ((bv (extract)))
                   (zipfs-ensure-open! z)
-                  (jolt-with-mutex (zipfs-mu z) (zfs-store! z name bv))))))))))))
+                  (jolt-with-mutex (zipfs-mu z) (zfs-store! z name bv #f))))))))))))
 (define (zpath-write path data . rest)
   (let* ((lines? (not (jolt-array? data)))
          (opts (if lines? (nio-after-charset rest) rest))
@@ -452,50 +575,49 @@
                     (nio-charset-name rest)))
                  (na-bytearray->bv data)))
          (syms (zfs-write-syms opts)))
-    (with-zfs (z path)
+    (with-zfs-write (z path)
       (let ((start (zfs-open-for-write! z path syms)))
         (zfs-store! z (zpath-name path)
                     (if start (let ((b (make-bytevector (+ (bytevector-length start) (bytevector-length bv)))))
                                 (bytevector-copy! start 0 b 0 (bytevector-length start))
                                 (bytevector-copy! bv 0 b (bytevector-length start) (bytevector-length bv))
                                 b)
-                        bv))))
+                        bv)
+                    #f)))
     path))
 (define (zpath-create-directory path . attrs)
-  (with-zfs (z path)
+  (with-zfs-write (z path)
     (let ((name (zpath-name path)))
-      (when (zfs-kind z name) (nio-already-exists (nio-path-str path)))
+      (when (zfs-kind z name) (nio-already-exists (zname-shown name)))
       (zfs-check-writable-parent! z path name)
-      (zfs-put! z name (make-zent 'directory #f #f (zipfs-now)))
-      (zipfs-dirty?-set! z #t)))
+      (zfs-put-directory! z name (nio-attrs-mode attrs #f))))
   path)
 (define (zpath-create-directories path . attrs)
-  (with-zfs (z path)
+  (with-zfs-write (z path)
     (let loop ((name (zpath-name path)))
       (let ((kind (zfs-kind z name)))
         (cond ((eq? kind 'directory) #t)
               (kind (nio-already-exists (zname-shown name)))
               (else (loop (zname-parent name))
-                    (zfs-put! z name (make-zent 'directory #f #f (zipfs-now)))
-                    (zipfs-dirty?-set! z #t))))))
+                    (zfs-put-directory! z name (nio-attrs-mode attrs #f)))))))
   path)
 (define (zpath-create-file path . attrs)
-  (with-zfs (z path)
+  (with-zfs-write (z path)
     (let ((name (zpath-name path)))
-      (when (zfs-kind z name) (nio-already-exists (nio-path-str path)))
+      (when (zfs-kind z name) (nio-already-exists (zname-shown name)))
       (zfs-check-writable-parent! z path name)
-      (zfs-store! z name (make-bytevector 0))))
+      (zfs-store! z name (make-bytevector 0) (nio-attrs-mode attrs #f))))
   path)
 ;; mu held
 (define (zfs-delete! z path)
   (let* ((name (zpath-name path)) (kind (zfs-kind z name)))
-    (cond ((not kind) (nio-no-such-file (nio-path-str path)))
+    (cond ((not kind) (nio-no-such-file (zname-shown name)))
           ((zfs-has-kids? z name)
-           (nio-fs-throw "java.nio.file.DirectoryNotEmptyException" (nio-path-str path)))
-          (else (zfs-remove! z name) (zipfs-dirty?-set! z #t)))))
-(define (zpath-delete path) (with-zfs (z path) (zfs-delete! z path)) jolt-nil)
+           (nio-fs-throw "java.nio.file.DirectoryNotEmptyException" (zname-shown name)))
+          (else (zfs-remove! z name)))))
+(define (zpath-delete path) (with-zfs-write (z path) (zfs-delete! z path)) jolt-nil)
 (define (zpath-delete-if-exists path)
-  (with-zfs (z path)
+  (with-zfs-write (z path)
     (and (zfs-kind z (zpath-name path)) (begin (zfs-delete! z path) #t))))
 ;; copy(Path, Path), copy(InputStream, Path), copy(Path, OutputStream), within a
 ;; zip filesystem or between two of them.
@@ -506,113 +628,134 @@
        (record-method-dispatch dst "write" (list->cseq (list (na-bv->bytearray bytes))))
        (bytevector-length bytes)))
     ((not (nio-path? src))
+     (zipfs-ensure-writable! (zpath-zfs dst))
      (let ((bv (na-bytearray->bv (record-method-dispatch src "readAllBytes" jolt-nil))))
-       (zfs-copy-in! dst bv #f opts)
+       (zfs-copy-in! dst opts (lambda (z name) (zfs-store! z name bv #f)))
        (bytevector-length bv)))
     (else (zfs-copy-path! src dst opts #f) dst)))
-(define (zfs-copy-in! dst bv dir? opts)
-  (with-zfs (z dst)
+;; ENTER! puts the new entry in, once the way is clear for it.
+(define (zfs-copy-in! dst opts enter!)
+  (with-zfs-write (z dst)
     (let* ((name (zpath-name dst)) (kind (zfs-kind z name)))
       (when kind
-        (unless (nio-opts-have? opts copt-sym 'replace-existing) (nio-already-exists (nio-path-str dst)))
+        (unless (nio-opts-have? opts copt-sym 'replace-existing) (nio-already-exists (zname-shown name)))
         (zfs-delete! z dst))
       (zfs-check-writable-parent! z dst name)
-      (if dir?
-          (begin (zfs-put! z name (make-zent 'directory #f #f (zipfs-now))) (zipfs-dirty?-set! z #t))
-          (zfs-store! z name bv)))))
+      (enter! z name))))
 (define (zfs-copy-path! src dst opts move?)
-  (let* ((kind (zpath-require src))
-         (same? (and (eq? (nio-path-filesystem src) (nio-path-filesystem dst))
-                     (string=? (zpath-name src) (zpath-name dst)))))
-    (unless same?
+  (zipfs-ensure-writable! (zpath-zfs dst))
+  (let* ((kind (or (zpath-kind src) (nio-no-such-file (zpath-shown src))))
+         (same-fs? (eq? (nio-path-filesystem src) (nio-path-filesystem dst))))
+    (unless (and same-fs? (string=? (zpath-name src) (zpath-name dst)))
       (when (and move? (eq? kind 'directory)
                  (with-zfs (z src) (zfs-has-kids? z (zpath-name src))))
-        (nio-fs-throw "java.nio.file.DirectoryNotEmptyException" (nio-path-str src)))
-      (zfs-copy-in! dst (and (eq? kind 'file) (zpath-bytes src)) (eq? kind 'directory) opts)
+        (nio-fs-throw "java.nio.file.DirectoryNotEmptyException" (zpath-shown src)))
+      (zfs-copy-in! dst opts
+        (cond ((eq? kind 'directory) (lambda (z name) (zfs-put-directory! z name #f)))
+              (same-fs? (zfs-copy-of src opts))
+              (else (let ((bv (zpath-bytes src))) (lambda (z name) (zfs-store! z name bv #f))))))
       (when move? (zpath-delete src)))))
+;; A copy within one archive has all the first entry has, but its time: that is now,
+;; unless COPY_ATTRIBUTES asks for it too.
+(define (zfs-copy-of src opts)
+  (let ((ent (with-zfs (z src) (hashtable-ref (zipfs-entries z) (zpath-name src) #f))))
+    (lambda (z name)
+      (zfs-put! z name 'file (zent-bytes ent) (zent-dirent ent)
+                (if (nio-opts-have? opts copt-sym 'copy-attributes) (zent-mtime ent) (zipfs-now))
+                (zent-mode ent)))))
 (define (zpath-move src dst . opts)
   (if (nio-path? src) (zfs-copy-path! src dst opts #t) (apply zpath-copy src dst opts))
   dst)
 
 ;; ---- byte channels -------------------------------------------------------------------
-;; #(bytes size position open? readable? writable? path append?): written back on close
-(define (zch-st c) (jhost-state c))
-(define (zch-open! c)
-  (unless (vector-ref (zch-st c) 3) (throw-jvm 'java.nio.channels.ClosedChannelException jolt-nil)))
+;; #(bytes size position open? store! mutex), the JDK's ByteArrayChannel. One that writes has
+;; bytes of its own, none at first unless it appends, and can read them back; STORE! makes
+;; them the entry's when it closes, and is #f for one that only reads.
+(define (zch-bytes st) (vector-ref st 0))
+(define (zch-size st) (vector-ref st 1))
+(define (zch-position st) (vector-ref st 2))
+(define-syntax with-open-zch
+  (syntax-rules ()
+    ((_ (st c) body ...)
+     (let ((st (jhost-state c)))
+       (jolt-with-mutex (vector-ref st 5)
+         (unless (vector-ref st 3) (throw-jvm 'java.nio.channels.ClosedChannelException jolt-nil))
+         body ...)))))
+(define (zch-check-writable! c)
+  (unless (vector-ref (jhost-state c) 4) (throw-jvm 'java.nio.channels.NonWritableChannelException jolt-nil)))
 (define (zch-grow! st need)
-  (let ((bv (vector-ref st 0)))
+  (let ((bv (zch-bytes st)))
     (when (> need (bytevector-length bv))
       (let ((nb (make-bytevector (max need (* 2 (bytevector-length bv))) 0)))
-        (bytevector-copy! bv 0 nb 0 (vector-ref st 1))
+        (bytevector-copy! bv 0 nb 0 (zch-size st))
         (vector-set! st 0 nb)))))
+;; zipfs's checkOptions
+(define (zfs-open-option o)
+  (cond ((oopt-sym o))
+        ((jolt-nil? o) (throw-jvm 'NullPointerException jolt-nil))
+        (else (throw-jvm 'IllegalArgumentException jolt-nil))))
 (define (zpath-byte-channel path . opts)
-  (let* ((raw (filter symbol? (map oopt-sym (npath-spread-args opts))))
-         (write? (or (memq 'write raw) (memq 'append raw)))
-         (start (if write?
-                    (with-zfs (z path) (zfs-open-for-write! z path (remq 'read raw)))
-                    (zpath-bytes path)))
-         (bytes (or (and start (bytevector-copy start)) (make-bytevector 0))))
-    (when (and (memq 'append raw) (memq 'read raw))
-      (throw-jvm 'IllegalArgumentException "READ + APPEND not allowed"))
-    (when write?
-      ;; created now, as the JDK's channel creates the entry at open
-      (with-zfs (z path)
-        (unless (and start (zfs-kind z (zpath-name path))) (zfs-store! z (zpath-name path) bytes))))
-    (make-jhost "zip-byte-channel"
-                (vector bytes (bytevector-length bytes)
-                        (if (memq 'append raw) (bytevector-length bytes) 0)
-                        #t (or (not write?) (and (memq 'read raw) #t)) (and write? #t) path
-                        (and (memq 'append raw) #t)))))
+  (let-values (((options attrs) (fc-split-args opts)))
+    (let ((syms (map zfs-open-option options)))
+      (if (or (memq 'write syms) (memq 'append syms))
+          (let ((start (with-zfs-write (z path) (zfs-open-for-write! z path (remq 'read syms)))))
+            (zfs-make-channel (if start (bytevector-copy start) (make-bytevector 0))
+                              (and start (bytevector-length start))
+                              (lambda (bv)
+                                (with-zfs (z path)
+                                  (zfs-store! z (zpath-name path) bv (nio-attrs-mode attrs #f))))))
+          (zfs-make-channel (zpath-all-bytes path) #f #f)))))
+(define (zfs-make-channel bytes position store!)
+  (make-jhost "zip-byte-channel"
+              (vector bytes (bytevector-length bytes) (or position 0) #t store! (make-mutex))))
 (register-host-methods! "zip-byte-channel"
   (list
    (cons "read" (lambda (c buffer)
-                  (zch-open! c)
-                  (let* ((st (zch-st c)) (pos (vector-ref st 2))
-                         (n (min (- (vector-ref st 1) pos) (nb-remaining buffer))))
-                    (unless (vector-ref st 4) (throw-jvm 'java.nio.channels.NonReadableChannelException jolt-nil))
-                    (cond ((= (nb-remaining buffer) 0) 0)
-                          ((<= n 0) -1)
-                          (else (let ((slice (make-bytevector n)))
-                                  (bytevector-copy! (vector-ref st 0) pos slice 0 n)
-                                  (nb-put buffer (na-byte-array slice) 0 n)
-                                  (vector-set! st 2 (+ pos n))
-                                  n))))))
+                  (with-open-zch (st c)
+                    (let* ((pos (zch-position st)) (n (min (- (zch-size st) pos) (nb-remaining buffer))))
+                      (if (= pos (zch-size st))
+                          -1
+                          (let ((slice (make-bytevector n)))
+                            (bytevector-copy! (zch-bytes st) pos slice 0 n)
+                            (nb-put buffer (na-byte-array slice) 0 n)
+                            (vector-set! st 2 (+ pos n))
+                            n))))))
    (cons "write" (lambda (c buffer)
-                   (zch-open! c)
-                   (let* ((st (zch-st c)) (n (nb-remaining buffer))
-                          (pos (if (vector-ref st 7) (vector-ref st 1) (vector-ref st 2)))
-                          (arr (make-jolt-array (make-bytevector n) 'byte)))
-                     (unless (vector-ref st 5) (throw-jvm 'java.nio.channels.NonWritableChannelException jolt-nil))
-                     (nb-get buffer arr 0 n)
-                     (zch-grow! st (+ pos n))
-                     (bytevector-copy! (na-bytearray->bv arr) 0 (vector-ref st 0) pos n)
-                     (vector-set! st 1 (max (vector-ref st 1) (+ pos n)))
-                     (vector-set! st 2 (+ pos n))
-                     n)))
+                   (zch-check-writable! c)
+                   (with-open-zch (st c)
+                     (let* ((n (nb-remaining buffer)) (pos (zch-position st))
+                            (arr (make-jolt-array (make-bytevector n) 'byte)))
+                       (nb-get buffer arr 0 n)
+                       (zch-grow! st (+ pos n))
+                       (bytevector-copy! (na-bytearray->bv arr) 0 (zch-bytes st) pos n)
+                       (vector-set! st 1 (max (zch-size st) (+ pos n)))
+                       (vector-set! st 2 (+ pos n))
+                       n))))
+   ;; a position past the end is the end
    (cons "position" (case-lambda
-                      ((c) (zch-open! c) (vector-ref (zch-st c) 2))
-                      ((c p) (zch-open! c)
-                       (when (< (jnum->exact p) 0) (throw-jvm 'IllegalArgumentException jolt-nil))
-                       (vector-set! (zch-st c) 2 (jnum->exact p)) c)))
-   (cons "size" (lambda (c) (zch-open! c) (vector-ref (zch-st c) 1)))
+                      ((c) (with-open-zch (st c) (zch-position st)))
+                      ((c p) (with-open-zch (st c)
+                               (let ((p (jnum->exact p)))
+                                 (unless (<= 0 p 2147483646)
+                                   (throw-jvm 'IllegalArgumentException
+                                              (string-append "Illegal position " (number->string p))))
+                                 (vector-set! st 2 (min p (zch-size st)))))
+                             c)))
+   (cons "size" (lambda (c) (with-open-zch (st c) (zch-size st))))
    (cons "truncate" (lambda (c size)
-                      (zch-open! c)
-                      (let ((st (zch-st c)) (size (jnum->exact size)))
-                        (unless (vector-ref st 5) (throw-jvm 'java.nio.channels.NonWritableChannelException jolt-nil))
-                        (when (< size (vector-ref st 1)) (vector-set! st 1 size))
-                        (when (> (vector-ref st 2) size) (vector-set! st 2 size))
-                        c)))
-   (cons "isOpen" (lambda (c) (vector-ref (zch-st c) 3)))
+                      (zch-check-writable! c)
+                      (with-open-zch (st c) (throw-jvm 'UnsupportedOperationException jolt-nil))))
+   (cons "isOpen" (lambda (c) (vector-ref (jhost-state c) 3)))
    (cons "close" (lambda (c)
-                   (let ((st (zch-st c)))
-                     (when (vector-ref st 3)
-                       (vector-set! st 3 #f)
-                       (when (vector-ref st 5)
-                         (let ((path (vector-ref st 6)))
-                           (with-zfs (z path)
-                             (zfs-store! z (zpath-name path) (bytevector-truncate-copy (vector-ref st 0) (vector-ref st 1))))))))
+                   (let* ((st (jhost-state c))
+                          (written (jolt-with-mutex (vector-ref st 5)
+                                     (and (vector-ref st 3)
+                                          (begin (vector-set! st 3 #f)
+                                                 (and (vector-ref st 4)
+                                                      (bytevector-head (zch-bytes st) (zch-size st))))))))
+                     (when written ((vector-ref st 4) written)))
                    jolt-nil))))
-(define (bytevector-truncate-copy bv n)
+(define (bytevector-head bv n)
   (let ((b (make-bytevector n))) (bytevector-copy! bv 0 b 0 n) b))
 (hashtable-set! jhost-tag->fqn "zip-byte-channel" "java.nio.channels.SeekableByteChannel")
 
@@ -621,7 +764,7 @@
 (register-host-methods! "zip-file-store"
   (list (cons "name" (lambda (s) (zipfs-fp (zfs-of (jhost-state s)))))
         (cons "type" (lambda (s) "zipfs"))
-        (cons "isReadOnly" (lambda (s) #f))
+        (cons "isReadOnly" (lambda (s) (zipfs-read-only? (zfs-of (jhost-state s)))))
         (cons "supportsFileAttributeView" (lambda (s view) (and (member (nio-view-name view) '("basic" "zip")) #t)))
         (cons "getTotalSpace" (lambda (s) 0))
         (cons "getUsableSpace" (lambda (s) 0))
@@ -632,7 +775,7 @@
   (and (nio-path? b)
        (eq? (nio-path-filesystem a) (nio-path-filesystem b))
        (or (string=? (zpath-name a) (zpath-name b))
-           (begin (zpath-require a) (zpath-require b) #f))))
+           (begin (zpath-check-access a) (zpath-check-access b) #f))))
 (define zipfs-files-ops
   (list
    (cons "exists" (lambda (path . opts) (and (zpath-kind path) #t)))
@@ -641,18 +784,18 @@
    (cons "isRegularFile" (lambda (path . opts) (eq? (zpath-kind path) 'file)))
    (cons "isSymbolicLink" (lambda (path) #f))
    (cons "isReadable" (lambda (path) (and (zpath-kind path) #t)))
-   (cons "isWritable" (lambda (path) (and (zpath-kind path) #t)))
-   (cons "isExecutable" (lambda (path) (and (zpath-kind path) #t)))
+   (cons "isWritable" (lambda (path) (and (zpath-kind path) (not (zipfs-read-only? (zpath-zfs path))))))
+   (cons "isExecutable" (lambda (path) #f))
    (cons "isHidden" (lambda (path) #f))
    (cons "size" (lambda (path) (zpath-require path) (zpath-attribute path "size")))
-   (cons "readAllBytes" (lambda (path) (na-bv->bytearray (zpath-bytes path))))
-   (cons "newInputStream" (lambda (path . opts) (make-in-stream (open-bytevector-input-port (zpath-bytes path)))))
+   (cons "readAllBytes" (lambda (path) (na-bv->bytearray (zpath-all-bytes path))))
+   (cons "newInputStream" zpath-input-stream)
    (cons "newOutputStream" zpath-output-stream)
    (cons "write" zpath-write)
    (cons "newByteChannel" zpath-byte-channel)
    (cons "newDirectoryStream" (lambda (path . filter-arg)
                                 (let ((keep? (nio-child-filter #f filter-arg)))
-                                  (make-dir-stream (filter keep? (zpath-children path))))))
+                                  (make-dir-stream (zpath-children path) keep?))))
    (cons "readAttributes" zpath-read-attributes)
    (cons "getAttribute" zpath-get-attribute)
    (cons "setAttribute" zpath-set-attribute)
@@ -678,7 +821,7 @@
    (nio-alist->table
     (list
      (cons "toAbsolutePath" (lambda (path) (npath-like path (zname-shown (zpath-name path)))))
-     (cons "toRealPath" (lambda (path . opts) (zpath-require path) (npath-like path (zname-shown (zpath-name path)))))
+     (cons "toRealPath" (lambda (path . opts) (zpath-check-access path) (npath-like path (zpath-shown path))))
      (cons "toFile" (lambda (path) (throw-jvm 'UnsupportedOperationException jolt-nil)))
      (cons "toUri" (lambda (path)
                      (let ((z (zpath-zfs path)))
@@ -689,7 +832,7 @@
    zipfs-uri->path
    zipfs-new-from-uri
    zipfs-get-by-uri
-   zpath-bytes))
+   zpath-all-bytes))
 (register-nio-provider! "zip-nio-filesystem" zip-nio-provider)
 (set! nio-new-file-system-from-path zipfs-new-from-path)
 
@@ -702,7 +845,7 @@
                                      (apply zipfs-new-from-uri first env))))
          (cons "getFileSystem" (lambda (self uri) (zipfs-get-by-uri uri)))
          (cons "getPath" (lambda (self uri) (zipfs-uri->path uri)))
-         (cons "checkAccess" (lambda (self path . modes) (zpath-require path) jolt-nil)))
+         (cons "checkAccess" (lambda (self path . modes) (zpath-check-access path) jolt-nil)))
    (map (lambda (op) (cons op (lambda (self . args) (apply nio-files-call op args))))
         '("newInputStream" "newOutputStream" "newByteChannel" "newDirectoryStream" "createDirectory"
           "delete" "deleteIfExists" "copy" "move" "isSameFile" "isHidden" "getFileStore"
@@ -714,18 +857,17 @@
 ;; One provider for every zip filesystem, as FileSystemProvider.installedProviders
 ;; holds one ZipFileSystemProvider.
 (define zip-file-system-provider (make-jhost "zip-file-system-provider" #f))
-(define (zfs-open-fs fs) (zipfs-ensure-open! (zfs-of fs)) fs)
 (register-host-methods! "zip-nio-filesystem"
   (list
    (cons "provider" (lambda (fs) zip-file-system-provider))
-   (cons "getPath" (lambda (fs first . more) (zfs-open-fs fs) (npath-get-strings-on fs first more)))
-   (cons "getPathMatcher" (lambda (fs spec) (zfs-open-fs fs) (npath-make-matcher-on #f spec)))
+   (cons "getPath" (lambda (fs first . more) (npath-get-strings-on fs first more)))
+   (cons "getPathMatcher" (lambda (fs spec) (npath-make-matcher-on #f spec)))
    (cons "getSeparator" (lambda (fs) "/"))
-   (cons "getRootDirectories" (lambda (fs) (zfs-open-fs fs) (list->cseq (list (make-nio-path-on fs "/")))))
-   (cons "getFileStores" (lambda (fs) (zfs-open-fs fs) (list->cseq (list (zipfs-file-store fs)))))
+   (cons "getRootDirectories" (lambda (fs) (list->cseq (list (make-nio-path-on fs "/")))))
+   (cons "getFileStores" (lambda (fs) (list->cseq (list (zipfs-file-store fs)))))
    (cons "supportedFileAttributeViews" (lambda (fs) (jolt-hash-set "basic" "zip")))
    (cons "newWatchService" (lambda (fs) (throw-jvm 'UnsupportedOperationException jolt-nil)))
-   (cons "isReadOnly" (lambda (fs) #f))
+   (cons "isReadOnly" (lambda (fs) (zipfs-read-only? (zfs-of fs))))
    (cons "isOpen" (lambda (fs) (zipfs-open? (zfs-of fs))))
    (cons "close" zipfs-close)
    (cons "toString" (lambda (fs) (zipfs-fp (zfs-of fs))))))

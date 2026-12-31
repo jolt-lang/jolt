@@ -39,6 +39,7 @@ chez-number-literal
 class-ancestors
 class-arg
 class-bases
+class-head-refusal
 class-isa?
 class-names
 class-object?
@@ -47,6 +48,7 @@ class-tag-of
 class-value?
 collection-to-array
 comparator->cmp
+comparator-then-by-key
 compare-refuse
 compile-ns
 condition-message
@@ -72,6 +74,7 @@ delete-tree!
 directory?
 dispatch-macros
 dl-mark
+documented-var
 embed-plan
 embedded-resource-names
 embedded-resource?
@@ -80,7 +83,9 @@ emit-line-base
 empty-coll-arm
 enable-trace!
 entry-at
+entry-vars
 escape-fn?
+eval-forms
 eval-string
 exact?
 extend-class!
@@ -120,9 +125,9 @@ field-read?
 file-exists?
 file-mtime
 files-digest
+final-class-name
 final-field?
 find-var
-intern-var
 fn-form-parse
 form-bigdec-source
 form-bigdec-value-source
@@ -203,6 +208,7 @@ image-scan
 image-scan-world
 image-stubs
 image-write!
+in-entry-vars
 inference-enabled?
 inline-enabled?
 inline-ir
@@ -231,6 +237,7 @@ list-dir
 list?
 load-loader-artifact!
 load-namespace
+load-stdin
 load-string
 loader-cache-dir
 loader-cache-salt
@@ -396,6 +403,7 @@ timer-at!
 timer-cancel!
 transient-associative?
 try-set-difference
+type-body-plan
 type-satisfies?
 tz-backend
 tz-offset-seconds

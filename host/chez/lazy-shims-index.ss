@@ -137,11 +137,10 @@
      (classes "BitSet" "ConcurrentLinkedDeque" "ConcurrentLinkedQueue" "ConcurrentSkipListMap" "ConcurrentSkipListSet" "CopyOnWriteArrayList" "CopyOnWriteArraySet" "Hashtable" "PriorityQueue" "Stack" "Vector" "java.util.BitSet" "java.util.Hashtable" "java.util.PriorityQueue" "java.util.Stack" "java.util.Vector" "java.util.concurrent.ConcurrentLinkedDeque" "java.util.concurrent.ConcurrentLinkedQueue" "java.util.concurrent.ConcurrentSkipListMap" "java.util.concurrent.ConcurrentSkipListSet" "java.util.concurrent.CopyOnWriteArrayList" "java.util.concurrent.CopyOnWriteArraySet")
      (statics)
      (methods)
-     (tags "cd-vector-listitr" "jx-bitset" "jx-cld" "jx-cld-desc-itr" "jx-cld-itr" "jx-clq" "jx-clq-itr" "jx-cow-itr" "jx-cow-list" "jx-cow-reversed" "jx-cow-set" "jx-cow-sublist" "jx-cow-sublist-itr" "jx-cslm" "jx-cslm-dsub" "jx-cslm-dsub-entry-itr" "jx-cslm-dsub-key-itr" "jx-cslm-dsubentryset" "jx-cslm-entry-itr" "jx-cslm-entryset" "jx-cslm-key-itr" "jx-cslm-keyset" "jx-cslm-sub" "jx-cslm-sub-entry-itr" "jx-cslm-sub-key-itr" "jx-cslm-sub-value-itr" "jx-cslm-subentryset" "jx-cslm-subvalues" "jx-cslm-value-itr" "jx-cslm-values" "jx-csls" "jx-enum-iterator" "jx-hashtable" "jx-hashtable-entry" "jx-hashtable-entryset" "jx-hashtable-enumerator" "jx-hashtable-keyset" "jx-hashtable-values" "jx-pq-itr" "jx-priority-queue" "jx-reverse-deque" "jx-spl:java.util.PriorityQueue$PriorityQueueSpliterator" "jx-spl:java.util.Vector$VectorSpliterator" "jx-spl:java.util.concurrent.ConcurrentLinkedDeque$CLDSpliterator" "jx-spl:java.util.concurrent.ConcurrentLinkedQueue$CLQSpliterator" "jx-spl:java.util.concurrent.ConcurrentSkipListMap$EntrySpliterator" "jx-spl:java.util.concurrent.ConcurrentSkipListMap$KeySpliterator" "jx-spl:java.util.concurrent.ConcurrentSkipListMap$ValueSpliterator" "jx-stack" "jx-vector" "jx-vector-enum" "jx-vector-itr")
+     (tags "cd-vector-listitr" "jx-bitset" "jx-cld" "jx-cld-desc-itr" "jx-cld-itr" "jx-clq" "jx-clq-itr" "jx-cow-itr" "jx-cow-list" "jx-cow-reversed" "jx-cow-reversed-itr" "jx-cow-reversed-listitr" "jx-cow-set" "jx-cow-sublist" "jx-cow-sublist-itr" "jx-cslm" "jx-cslm-dsub" "jx-cslm-dsub-entry-itr" "jx-cslm-dsub-key-itr" "jx-cslm-dsubentryset" "jx-cslm-entry-itr" "jx-cslm-entryset" "jx-cslm-key-itr" "jx-cslm-keyset" "jx-cslm-sub" "jx-cslm-sub-entry-itr" "jx-cslm-sub-key-itr" "jx-cslm-sub-value-itr" "jx-cslm-subentryset" "jx-cslm-subvalues" "jx-cslm-value-itr" "jx-cslm-values" "jx-csls" "jx-hashtable" "jx-hashtable-entry" "jx-hashtable-entryset" "jx-hashtable-enumerator" "jx-hashtable-keyset" "jx-hashtable-values" "jx-pq-itr" "jx-priority-queue" "jx-spl:java.util.PriorityQueue$PriorityQueueSpliterator" "jx-spl:java.util.Vector$VectorSpliterator" "jx-spl:java.util.concurrent.ConcurrentLinkedDeque$CLDSpliterator" "jx-spl:java.util.concurrent.ConcurrentLinkedQueue$CLQSpliterator" "jx-spl:java.util.concurrent.ConcurrentSkipListMap$EntrySpliterator" "jx-spl:java.util.concurrent.ConcurrentSkipListMap$KeySpliterator" "jx-spl:java.util.concurrent.ConcurrentSkipListMap$ValueSpliterator" "jx-stack" "jx-vector" "jx-vector-enum" "jx-vector-itr")
      (vars)
      (supers
        ("java.util.BitSet" "java.lang.Cloneable" "java.io.Serializable")
-       ("java.util.Enumeration$1" "java.util.Iterator")
        ("java.util.Hashtable" "java.util.Dictionary" "java.lang.Cloneable" "java.io.Serializable")
        ("java.util.Hashtable$Entry" "java.util.Map$Entry")
        ("java.util.Hashtable$EntrySet" "java.util.AbstractSet")
@@ -228,10 +227,10 @@
      (supers))
     ("host/chez/java/references.ss"
      (deps)
-     (classes "Reference" "ReferenceQueue" "SoftReference" "WeakReference" "java.lang.ref.Reference" "java.lang.ref.ReferenceQueue" "java.lang.ref.SoftReference" "java.lang.ref.WeakReference")
+     (classes "PhantomReference" "Reference" "ReferenceQueue" "SoftReference" "WeakReference" "java.lang.ref.PhantomReference" "java.lang.ref.Reference" "java.lang.ref.ReferenceQueue" "java.lang.ref.SoftReference" "java.lang.ref.WeakReference")
      (statics)
      (methods)
-     (tags "ref-queue" "soft-ref" "weak-ref")
+     (tags "phantom-ref" "ref-queue" "soft-ref" "weak-ref")
      (vars)
      (supers))
     ("host/chez/java/scanner.ss"
