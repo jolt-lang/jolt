@@ -1594,10 +1594,9 @@
                      (jrec-field-ref obj slot))
               (jrec-field obj k))))))
 ;; A deftype method's field read and write, with the field's place in the type
-;; known: the deftype macro writes (__deftype-slot this :f I N) (or
-;; __deftype-mutable-slot, for a mutable field) and (__deftype-slot-set! this :f
-;; I N v), I the field's index and N the type's
-;; field count, so the back end can open-code the read as the per-arity slot
+;; known: a read is (__deftype-slot this :f I N) (or __deftype-mutable-slot, for a
+;; mutable field) and a set! (__deftype-slot-set! this :f I N v), I the field's index
+;; and N the type's field count, so the back end can open-code the read as the per-arity slot
 ;; accessor (jrecN-fI) -- the getfield the reference compiles a field reference
 ;; to -- behind one test: that the receiver's descriptor is the one the site
 ;; cached. These are the misses. A site caches a descriptor only after checking

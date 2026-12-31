@@ -891,7 +891,7 @@
               (if (and m (some (fn [n] (contains? m n)) names))
                 (assoc e k (reduce dissoc m names))
                 e)))
-          env [:hints :dcasts :pcasts :jclasses :jlocals :jprims]))
+          env [:hints :dcasts :pcasts :jclasses :jlocals :jprims :places]))
 
 ;; ---- functional-interface coercion of a hinted let binding (Clojure 1.12) ---
 ;; (let [^java.util.function.Predicate p even?] (.test p 2)): a binding hinted

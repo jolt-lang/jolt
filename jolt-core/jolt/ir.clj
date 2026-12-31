@@ -326,6 +326,10 @@
 ;;   :runtime-ref            internal :host value reference emitted as the named
 ;;                           runtime procedure (the string-loop canonical str).
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).
+;;   :captures-places        a :let the analyzer put around what makes a closure in
+;;                           a deftype's method, of the mutable fields the closure
+;;                           captures: its inits only read them (analyzer
+;;                           capture-places).
 ;;   :unread                 a :local standing as a statement (analyzer): the
 ;;                           reference compiles it to nothing.
 ;;   :own-fn                 a :loop or :try the reference compiles as a call of a
