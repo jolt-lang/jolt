@@ -1261,6 +1261,12 @@
              (jrec=? a b))
         (jrec-equiv=?-walk a ia b))))
 
+(define (jrec-decides-eq? a b)
+  (or (jrec? a)
+      (and (jrec? b)
+           (methods-ipc? (jrec-methods b))
+           (not (jrec-eq-other-coll? a)))))
+
 (define (jrec-equiv=?-walk a ia b)
   (let* ((ib (and (jrec? b)
                   (if (and ia (eq? (jrec-desc a) (jrec-desc b)))
@@ -1381,8 +1387,7 @@
              ((jch-isa? tag "java.util.Set") 'jset)
              (else #f)))
       (jch-isa? tag "java.lang.CharSequence") record?
-      (and (not record?) (tag-declares-coll-iface? rtag))
-      (and (not record?) (tag-declares-sequential? rtag))
+      (and (not record?) (tag-declares-coll-iface? rtag)) #f
       (and (not record?)
            (let ((m3 (rtag-method rtag "valAt" 3))
                  (m2 (rtag-method rtag "valAt" 2)))
@@ -1397,7 +1402,7 @@
                    (jch-isa? tag "clojure.lang.IPersistentCollection"))
                #t)
           (and (not record?)
-               (or (tag-declares-sequential? rtag)
+               (or (jch-isa? tag "clojure.lang.Sequential")
                    (jch-isa? tag "java.util.List"))
                #t)
           (and (jch-isa? tag "java.util.Map")
@@ -1606,18 +1611,6 @@
 (define (jrec-declares-coll-iface? x)
   (and (jrec? x) (vector-ref (jrdesc-ifc-of x) 4)))
 
-(define (tag-declares-sequential? tag)
-  (let ((ti (hashtable-ref type-registry tag #f)))
-    (and ti
-         (let loop ((ps (vector->list
-                          (jolt-with-mutex
-                            rec-tbl-mu
-                            (hashtable-keys ti)))))
-           (cond
-             ((null? ps) #f)
-             ((string=? (jch-last-segment (car ps)) "Sequential") #t)
-             (else (loop (cdr ps))))))))
-
 (define (iface-method v method nargs)
   (cond
     ((jrec? v)
@@ -1690,7 +1683,10 @@
         #f)))
 
 (register-contains-arm!
-  (lambda (coll) (and (jrec? coll) (jrec-cl coll "contains")))
+  (lambda (coll)
+    (and (jrec? coll)
+         (jrec-cl coll "contains")
+         (not (jrec-cl coll "containsKey"))))
   (lambda (coll k)
     (if (jolt-truthy?
           (jolt-invoke (jrec-cl coll "contains") coll k))
@@ -1707,6 +1703,24 @@
   (lambda (coll k) (jrec-has? coll k)))
 
 (register-contains-arm! jolt-transient? t-contains?)
+
+(define (vector-compare-to n ith o)
+  (let ((m (jnum->exact (jolt-count o))))
+    (cond
+      ((< n m) -1)
+      ((> n m) 1)
+      (else
+       (let loop ((i 0))
+         (if (fx=? i n)
+             0
+             (let ((c (jolt-compare (ith i) (jolt-nth o i))))
+               (if (eqv? c 0) (loop (fx+ i 1)) c))))))))
+
+(define (pvec-compare-to v o)
+  (vector-compare-to
+    (pvec-cnt v)
+    (lambda (i) (pvec-nth-in-range v i))
+    o))
 
 (register-empty-arm!
   jolt-transient?
@@ -4773,6 +4787,35 @@
          (else (jolt-compare-to-fail o "java.lang.Character")))))
     (else (dispatch-miss obj method-name rest))))
 
+(define (rd-boolean-method obj method-name rest)
+  (cond
+    ((and (string=? method-name "booleanValue") (null? rest))
+     obj)
+    ((string=? method-name "toString") (jolt-str-one obj))
+    ((string=? method-name "hashCode") (jolt-hash obj))
+    ((string=? method-name "equals")
+     (and (pair? rest) (eq? obj (car rest))))
+    ((and (string=? method-name "compareTo")
+          (pair? rest)
+          (null? (cdr rest)))
+     (if (boolean? (car rest))
+         (jolt-compare obj (car rest))
+         (jolt-compare-to-fail (car rest) "java.lang.Boolean")))
+    (else (dispatch-miss obj method-name rest))))
+
+(define (rd-vector-compare-to v o)
+  (cond
+    ((pvec? o) (jolt-compare v o))
+    ((user-vector? o) (pvec-compare-to v o))
+    ((jolt-nil? o)
+     (throw-jvm
+       'NullPointerException
+       (jolt-null-invoke
+         "clojure.lang.IPersistentVector.count()"
+         "v")))
+    (else
+     (jolt-cast-throw o "clojure.lang.IPersistentVector"))))
+
 (define (rd-coll-mutator-call obj method-name rest)
   (jutil-check-bulk-arg! method-name rest)
   (let ((empty? (jolt-nil? (jolt-seq obj))))
@@ -4815,6 +4858,24 @@
       (rd-instance-of? "java.util.List" x)))
 
 (define (jolt-dot-equals obj o)
+  (if (htable-sorted? obj)
+      (sc-cce-false (lambda () (rd-coll-equals? obj o)))
+      (rd-coll-equals? obj o)))
+
+(define (abstract-coll-equals? obj o)
+  (if (let ((asked (if (rd-java-map? obj) o obj)))
+        (or (pmap? asked) (pset? asked)))
+      (jolt-dot-equals obj o)
+      (false-on-throw
+        '("java.lang.ClassCastException"
+           "java.lang.NullPointerException")
+        (lambda () (jolt-dot-equals obj o)))))
+
+(define (abstract-list-equals? v o)
+  (and (or (pvec? o) (rd-instance-of? "java.util.List" o))
+       (jolt-dot-equals v o)))
+
+(define (rd-coll-equals? obj o)
   (cond
     ((or (jrec-record? obj)
          (pmap? obj)
@@ -4841,8 +4902,11 @@
          (cseq? obj)
          (empty-list-t? obj)
          (jolt-lazyseq? obj)
+         (jolt-queue? obj)
          (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
-     (and (rd-java-list? o)
+     (and (if (jolt-queue? obj)
+              (rd-java-sequential? o)
+              (rd-java-list? o))
           (let loop ((a (jolt-seq obj)) (b (jolt-seq o)))
             (cond
               ((jolt-nil? a) (jolt-nil? b))
@@ -4946,6 +5010,7 @@
          ((throwable-method obj method-name rest) => car)
          (else (dispatch-miss obj method-name rest))))
       ((char? obj) (rd-char-method obj method-name rest))
+      ((boolean? obj) (rd-boolean-method obj method-name rest))
       ((and (string=? method-name "getFirst")
             (rd-persistent-list? obj))
        (let ((s (jolt-seq obj)))
@@ -5442,6 +5507,9 @@
      (and (dot-coll-builtin! obj name args dck-list)
           (list
             (rd-list-iterator-hook obj (dot-coll-kind-fast obj) args))))
+    ((and (string=? name "compareTo") (fx=? 1 (length args)))
+     (and (dot-coll-builtin! obj name args '(vec))
+          (list (rd-vector-compare-to obj (car args)))))
     (else #f)))
 
 (define (dot-coll-index-of coll x last?)
@@ -5807,6 +5875,10 @@
     ((reify-method-ref a "equals") =>
      (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
     ((jrec? a) (jrec-equiv=? a b))
+    ((and (jreify? a)
+          abstract-class-method-hook
+          (abstract-class-method-hook a "equals")) =>
+     (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
     (else #f)))
 
 (define (reify-declares-eq? x)
@@ -5822,6 +5894,22 @@
   (lambda (a b)
     (or (reify-declares-eq? a) (reify-declares-eq? b)))
   reify-equiv=?)
+
+(define (reify-decides-eq? a b)
+  (or (reify-declares-eq? a)
+      (and (reify-declares-eq? b)
+           (or (jrec? a)
+               (and (reify-method-ref b "equiv") (not (eq-ipc? a)))))))
+
+(define (user-vector? x)
+  (or (and (jrec? x)
+           (jrec-type-isa? x "clojure.lang.IPersistentVector"))
+      (and (jreify? x)
+           (reify-isa? x "clojure.lang.IPersistentVector"))))
+
+(register-compare-arm!
+  (lambda (a b) (and (pvec? a) (user-vector? b)))
+  pvec-compare-to)
 
 (register-get-arm!
   jreify?
