@@ -91,7 +91,7 @@
                (not (colon-at? (+ i 3))))
       (set! day (digits-at ts (+ i 1) 2)) (set! i (+ i 3)))
     ;; Thh
-    (when (and (< i len) (or (char=? (string-ref ts i) #\T) (char=? (string-ref ts i) #\t))
+    (when (and (< i len) (char=? (string-ref ts i) #\T)
                (digits-at ts (+ i 1) 2))
       (set! hh (digits-at ts (+ i 1) 2)) (set! i (+ i 3))
       ;; :mm
@@ -112,7 +112,7 @@
     (when (< i len)
       (let ((c (string-ref ts i)))
         (cond
-          ((or (char=? c #\Z) (char=? c #\z)) (set! i (+ i 1)))
+          ((char=? c #\Z) (set! i (+ i 1)))
           ((or (char=? c #\+) (char=? c #\-))
            (let ((oh (digits-at ts (+ i 1) 2)) (om (digits-at ts (+ i 4) 2)))
              (unless (and oh om (char=? (string-ref ts (+ i 3)) #\:)) (fail))
