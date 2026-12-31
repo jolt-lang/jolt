@@ -644,6 +644,8 @@
   (list (cons "add" (lambda (self e) (unless (jolt-nil? e) (jx-entry-kv e)) (jx-uoe)))))
 (jx-register! "jx-hashtable-entryset" 'entries (lambda (v) (htv-elems 'entry v)) (lambda (v) (ht-count (htv-table v)))
               (lambda (v x) (ht-has-entry? (htv-table v) x)) #f)
+(for-each (lambda (t) (register-modcount! t (lambda (v) (ht-mod (htv-table v)))))
+          '("jx-hashtable-keyset" "jx-hashtable-values" "jx-hashtable-entryset"))
 
 ;; ======================================================================================
 ;; BitSet

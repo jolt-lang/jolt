@@ -85,9 +85,16 @@
     changed))
 
 ;; Iterable's defaults: forEach here, spliterator in jutil-coll-views.ss
+;; F may change the collection, which its count of changes, if it keeps one, tells
 (define (cd-for-each self f)
   (jutil-need-arg f)
-  (cd-some (lambda (x) (jolt-fi-call f "accept" x) #f) self)
+  (if (jutil-coll-kind self)
+      (let* ((count (jutil-modcount-reader self)) (e (and count (count self))))
+        (for-each (lambda (x)
+                    (when (and e (not (eqv? e (count self)))) (jutil-cme!))
+                    (jolt-fi-call f "accept" x))
+                  (jutil-coll-elems self)))
+      (cd-some (lambda (x) (jolt-fi-call f "accept" x) #f) self))
   jolt-nil)
 
 ;; ---- AbstractCollection -------------------------------------------------------------

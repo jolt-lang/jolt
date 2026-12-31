@@ -338,7 +338,7 @@
 (register-host-methods! "jx-unmod-entryset"
   (list (cons "toArray" (case-lambda ((self) (cd-to-array (jxw-entry-elems self) '()))
                                      ((self a) (cd-to-array (jxw-entry-elems self) (list a)))))
-        (cons "forEach" (lambda (self f) (for-each (lambda (e) (jolt-fi-call f "accept" e)) (jxw-entry-elems self)) jolt-nil))))
+        (cons "forEach" (lambda (self f) (cd-for-each self f)))))
 (for-each (lambda (r) (jch-register-supers! (string-append "java.util." (car r))
                                             (map (lambda (s) (if (string=? s "java.io.Serializable") s
                                                                  (if (char=? (string-ref s 0) #\C) (string-append "java.util." s) s)))
@@ -633,6 +633,8 @@
               (lambda (self x)
                 (jolt-truthy? (jx-call (jx-set-from-map-m self) "containsKey" (list x))))
               #f)
+(define (jx-set-from-map-modcount self) (jutil-modcount (jx-set-from-map-m self)))
+(register-modcount! "jx-set-from-map" jx-set-from-map-modcount)
 (define (jx-new-set-from-map m)
   (when (jolt-nil? m)
     (throw-jvm 'NullPointerException

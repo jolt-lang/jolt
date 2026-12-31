@@ -481,9 +481,20 @@
 ;; way. A view registers its backing map's count. jutil-modcount answers the
 ;; count, or #f for a collection that keeps none.
 (define jutil-modcount-tbl (make-hashtable string-hash string=?))
-(define (register-modcount! tag f) (hashtable-set! jutil-modcount-tbl tag f))
+(define (register-modcount! tag f)
+  (hashtable-set! jutil-modcount-tbl tag f)
+  (set! jutil-modcount-cache (cons #f #f)))
+;; the last tag looked up and its reader, as jutil-tag-cache keeps an entry: a walk asks
+;; after each element
+(define jutil-modcount-cache (cons #f #f))
 (define (jutil-modcount-reader x)
-  (and (jhost? x) (hashtable-ref jutil-modcount-tbl (jhost-tag x) #f)))
+  (and (jhost? x)
+       (let ((tag (jhost-tag x)) (c jutil-modcount-cache))
+         (if (eq? (car c) tag)
+             (cdr c)
+             (let ((f (hashtable-ref jutil-modcount-tbl tag #f)))
+               (set! jutil-modcount-cache (cons tag f))
+               f)))))
 (define (jutil-modcount x)
   (let ((f (jutil-modcount-reader x))) (and f (f x))))
 (define (jutil-cme!) (throw-jvm 'ConcurrentModificationException jolt-nil))
