@@ -1278,15 +1278,19 @@
 ;; 'ne on a count mismatch without running BODY, else BODY's verdict
 (define-syntax and-count=
   (syntax-rules () ((_ n m body) (if (eqv? n m) (if body 'eq 'ne) 'ne))))
-;; the receiver's catch: a ClassCastException thrown by THUNK answers false
-(define (sc-cce-false thunk)
+;; What THUNK answers, or #f when it throws a class of CAUGHT: the catch an equals has
+;; around its lookups, where a key that cannot be compared is one that is not there.
+(define (false-on-throw caught thunk)
   (guard (c ((and (jolt-throw-condition? c)
                   (let ((v (jolt-throw-condition-value c)))
                     (and (jolt-ex-info-record? v)
-                         (equal? (jolt-ex-info-record-class-name v) "java.lang.ClassCastException"))))
+                         (member (jolt-ex-info-record-class-name v) caught)
+                         #t)))
              (jolt-catch-complete!)
              #f))
     (thunk)))
+;; the receiver's catch
+(define (sc-cce-false thunk) (false-on-throw '("java.lang.ClassCastException") thunk))
 ;; The equal answer comes first and builds nothing: counts, then one walk that
 ;; matches entries by jolt= -- a probe of the hash side, or the two trees in
 ;; lockstep when they share a comparator (O(n), no comparator calls). Entries

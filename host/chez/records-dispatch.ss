@@ -779,13 +779,14 @@
 ;;  - a vector, seq or list (Sequential), or a java.util list such as an
 ;;    ArrayList, equals any Sequential or java.util.List with Util.equals
 ;;    elements, in order (APersistentVector.doEquals, ASeq.equals,
-;;    AbstractList.equals)
+;;    AbstractList.equals); a queue, any Sequential
 ;;  - a map, a defrecord or a java.util map equals any java.util.Map with the
 ;;    same keys whose values are Util.equals (APersistentMap.mapEquals,
 ;;    AbstractMap.equals); a record's type is not compared, where ='s is
 ;;  - a set, or a java.util set, equals any java.util.Set of its size all of
 ;;    whose members it holds (APersistentSet.setEquals, AbstractSet.equals)
-;; Anything else is =.
+;; Anything else is =. A sorted map or set takes a key its comparator refuses for one it
+;; does not have.
 (define (rd-util-equals? a b) (or (eq? a b) (objects-equals? a b)))
 (define (rd-java-sequential? x)
   (or (pvec? x) (cseq? x) (empty-list-t? x) (jolt-lazyseq? x)
@@ -793,6 +794,22 @@
 (define (rd-java-list? x)
   (or (rd-java-sequential? x) (rd-instance-of? "java.util.List" x)))
 (define (jolt-dot-equals obj o)
+  (if (htable-sorted? obj)
+      (sc-cce-false (lambda () (rd-coll-equals? obj o)))
+      (rd-coll-equals? obj o)))
+;; AbstractMap.equals and AbstractSet.equals: the map looks its keys up in the other one
+;; and the set the other one's members in itself, and either takes a key that is refused,
+;; for its class or as null, for a missing one. A hash map or set of jolt's refuses none.
+(define (abstract-coll-equals? obj o)
+  (if (let ((asked (if (rd-java-map? obj) o obj))) (or (pmap? asked) (pset? asked)))
+      (jolt-dot-equals obj o)
+      (false-on-throw '("java.lang.ClassCastException" "java.lang.NullPointerException")
+                      (lambda () (jolt-dot-equals obj o)))))
+;; AbstractList.equals, V being the list's elements as a vector: a List equals only a
+;; List, which a Sequential need not be (PersistentQueue is none).
+(define (abstract-list-equals? v o)
+  (and (or (pvec? o) (rd-instance-of? "java.util.List" o)) (jolt-dot-equals v o)))
+(define (rd-coll-equals? obj o)
   (cond ((or (jrec-record? obj) (pmap? obj) (htable-sorted-map? obj)
              (and (jhost? obj) (rd-java-map? obj)))
          (and (rd-java-map? o) (rd-map-equals? obj o)))
@@ -810,8 +827,8 @@
                       (and (rd-util-equals? (jolt-nth obj i) (jolt-nth o i))
                            (loop (+ i 1))))))))
         ((or (pvec? obj) (cseq? obj) (empty-list-t? obj) (jolt-lazyseq? obj)
-             (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
-         (and (rd-java-list? o)
+             (jolt-queue? obj) (and (jhost? obj) (rd-instance-of? "java.util.List" obj)))
+         (and (if (jolt-queue? obj) (rd-java-sequential? o) (rd-java-list? o))
               (let loop ((a (jolt-seq obj)) (b (jolt-seq o)))
                 (cond ((jolt-nil? a) (jolt-nil? b))
                       ((jolt-nil? b) #f)
@@ -1892,6 +1909,9 @@
         ((and (not (jreify? b)) (eq-ipc? b)) (coll-equiv-reify=? b a))
         ((reify-method-ref a "equals") => (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
         ((jrec? a) (jrec-equiv=? a b))
+        ;; a proxy of an abstract class has that one's
+        ((and (jreify? a) abstract-class-method-hook (abstract-class-method-hook a "equals"))
+         => (lambda (m) (jolt-truthy? (jolt-invoke m a b))))
         (else #f)))
 ;; Claimed only when a side declares something that can answer: a reify that
 ;; overrides neither, and is no Sequential, java.util.Set or Map, is = only to itself, and leaving it unclaimed keeps it on
