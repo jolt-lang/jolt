@@ -7,7 +7,8 @@
   who is the name of the namespace that raises."
   (:require [clojure.walk :as walk]
             [jolt.gpu :as gpu]
-            [jolt.native.ast :as ast]))
+            [jolt.native.ast :as ast]
+            [jolt.scope :as scope]))
 
 (defn- illegal! [who & msg]
   (throw (IllegalArgumentException. (apply str who ": " msg))))
@@ -44,21 +45,26 @@
 
 (defn on-gpu? [& xs] (boolean (some gpu/buffer? xs)))
 
-(defn close! [b] (.close ^java.io.Closeable b))
+(defn fresh-all
+  "A new :float buffer for each of shapes, all of them given to f, which fills them."
+  [shapes f]
+  (scope/keeping
+   (fn [hold]
+     (let [bs (mapv (fn [extents] (hold #(apply gpu/buffer :float extents))) shapes)]
+       (apply f bs)
+       bs))))
 
 (defn fresh
   "A new :float buffer of these extents, given to f, which fills it."
   [extents f]
-  (let [b (apply gpu/buffer :float extents)]
-    (try (f b) b (catch Throwable t (close! b) (throw t)))))
+  (peek (fresh-all [extents] f)))
 
 (defn with-buffers
   "f of xs with the vectors among them made buffers, which are closed after it: a
   batch keeps their memory until its kernels are done."
   [xs f]
-  (let [made (volatile! [])]
-    (try (apply f (mapv #(if (gpu/buffer? %) % (let [b (gpu/buffer :float %)] (vswap! made conj b) b)) xs))
-         (finally (run! close! @made)))))
+  (scope/holding
+   (fn [hold] (apply f (mapv (fn [x] (if (gpu/buffer? x) x (hold #(gpu/buffer :float x)))) xs)))))
 
 ;; --- elementwise -----------------------------------------------------------------
 

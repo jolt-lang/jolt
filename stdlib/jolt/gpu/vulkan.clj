@@ -8,7 +8,8 @@
   such memory (integrated GPUs, and discrete ones with resizable BAR)."
   (:require [clojure.string :as str]
             [jolt.ffi :as ffi]
-            [jolt.gpu.spirv :as spirv]))
+            [jolt.gpu.spirv :as spirv]
+            [jolt.scope :as scope]))
 
 (defmacro ^:private defvk [name cname args & more]
   `(ffi/defcfn ~(vary-meta name assoc :private true) ~cname ~args :int32 ~@more))
@@ -270,12 +271,13 @@
                                types)]
       (if (nil? mem)
         (do (vk-destroy-buffer dev buf 0) nil)
-        (try
-          (check! "vkBindBufferMemory" (vk-bind dev buf mem 0))
-          (check! "vkMapMemory" (vk-map dev mem 0 0xffffffffffffffff 0 out))
-          {:handle buf :memory mem :ptr (ffi/read out :pointer) :slow? (slow-to-read? mem-type)
-           :address (vk-buffer-address dev (struct! a :u32 1000244001 :ptr 0 :u64 buf))}
-          (catch Throwable t (free dev {:handle buf :memory mem}) (throw t)))))))
+        (scope/unless-answered
+         #(free dev {:handle buf :memory mem})
+         (fn []
+           (check! "vkBindBufferMemory" (vk-bind dev buf mem 0))
+           (check! "vkMapMemory" (vk-map dev mem 0 0xffffffffffffffff 0 out))
+           {:handle buf :memory mem :ptr (ffi/read out :pointer) :slow? (slow-to-read? mem-type)
+            :address (vk-buffer-address dev (struct! a :u32 1000244001 :ptr 0 :u64 buf))}))))))
 
 ;; --- kernels ---------------------------------------------------------------------------
 

@@ -29,7 +29,8 @@
   is large and meaningless, and det is close to 0.0 and not 0.0 itself."
   (:require [jolt.gpu :as gpu]
             [jolt.gpu.matrix :as m]
-            [jolt.gpu.operand :as operand :refer [close! on-gpu? shown]]))
+            [jolt.gpu.operand :as operand :refer [fresh on-gpu? shown with-buffers]]
+            [jolt.scope :as scope :refer [close! with-held]]))
 
 ;; how many columns the CPU factors at a time
 (def ^:private block 32)
@@ -190,8 +191,7 @@
 (defn- matrix-buffer
   "A new buffer of n x m with the elements of a double-array."
   [xs n m]
-  (let [b (gpu/buffer :float n m)]
-    (try (gpu/write! b xs) (catch Throwable t (close! b) (throw t)))))
+  (fresh [n m] #(gpu/write! % xs)))
 
 (defn- keep-rows!
   "Put row (perm i) of matrix x in row i."
@@ -199,13 +199,13 @@
   (when-not (= perm (range (count perm)))
     (let [[n k] (gpu/shape x)]
       (when (pos? k)
-        (with-open [p (gpu/buffer :long perm) was (m/copy x)]
+        (with-held [p (gpu/buffer :long perm) was (m/copy x)]
           (gpu/kernel [^longs [p n] ^floats [was n k] ^floats [x n k]] [i n j k] (aset x i j (aget was (aget p i) j))))))))
 
 (defn- times!
   "x := t x, for a small square matrix t."
   [t x]
-  (with-open [was (m/copy x)] (m/mm! t was x)))
+  (with-held [was (m/copy x)] (m/mm! t was x)))
 
 (defn- blocks [n] (for [k (range 0 n block)] [k (min block (- n k))]))
 
@@ -213,76 +213,86 @@
   "solve! on the GPU: x := t^-1 x for matrix buffers. Each block of the diagonal is
   inverted on the CPU, and the rest is products."
   [t lower? unit? x]
-  (let [[n m] (gpu/shape x)
-        made (volatile! [])]
-    (try
-      ;; read before the batch: a read inside it would send what it has so far
-      (let [steps (mapv (fn [[k w]]
-                          (let [b (matrix-buffer (inverse (->doubles (gpu/submatrix t k k w w)) w lower? unit?) w w)]
-                            (vswap! made conj b)
-                            [k w b]))
-                        (blocks n))]
-        (gpu/batch
-         (doseq [[k w inv] (if lower? steps (rseq steps))]
-           (let [xk (gpu/rows x k (+ k w)) [from to] (if lower? [(+ k w) n] [0 k])]
-             (times! inv xk)
-             (when (and (< from to) (pos? m))
-               (m/mm! -1 (gpu/submatrix t from k (- to from) w) xk 1 (gpu/rows x from to)))))))
-      (finally (run! close! @made)))))
+  (let [[n m] (gpu/shape x)]
+    (scope/holding
+     (fn [hold]
+       ;; read before the batch: a read inside it would send what it has so far
+       (let [steps (mapv (fn [[k w]]
+                           (let [inv (inverse (->doubles (gpu/submatrix t k k w w)) w lower? unit?)]
+                             [k w (hold #(matrix-buffer inv w w))]))
+                         (blocks n))]
+         (gpu/batch
+          (doseq [[k w inv] (if lower? steps (rseq steps))]
+            (let [xk (gpu/rows x k (+ k w)) [from to] (if lower? [(+ k w) n] [0 k])]
+              (times! inv xk)
+              (when (and (< from to) (pos? m))
+                (m/mm! -1 (gpu/submatrix t from k (- to from) w) xk 1 (gpu/rows x from to)))))))))))
 
 (defn- lu-buffer
-  "The factors of an n x n buffer, a block of columns at a time."
+  "The factors of an n x n matrix in a buffer of their own, a block of columns at a
+  time."
   [a n]
-  (let [lu (m/copy a)]
-    (try
-      (loop [[[k w] & more] (blocks n) perm (vec (range n)) sign 1.0]
-        (if-not k
-          (->LU lu perm sign)
-          (let [h (- n k) end (+ k w) right (- n end)
-                panel (gpu/submatrix lu k k h w) xs (->doubles panel)
-                [p s] (lu! xs h w)]
-            (gpu/write! panel xs)
-            (gpu/batch
-             (keep-rows! p (gpu/submatrix lu k 0 h k))
-             (when (pos? right)
-               (keep-rows! p (gpu/submatrix lu k end h right))
-               (with-open [inv (matrix-buffer (inverse (double-array (take (* w w) xs)) w true true) w w)]
-                 (times! inv (gpu/submatrix lu k end w right))
-                 (m/mm! -1 (gpu/submatrix lu end k right w) (gpu/submatrix lu k end w right)
-                        1 (gpu/submatrix lu end end right right)))))
-            (recur more (into (subvec perm 0 k) (map #(perm (+ k %))) p) (* sign s)))))
-      (catch Throwable t (close! lu) (throw t)))))
+  (scope/keeping
+   (fn [hold]
+     (let [lu (hold #(m/copy a))]
+       (loop [[[k w] & more] (blocks n) perm (vec (range n)) sign 1.0]
+         (if-not k
+           (->LU lu perm sign)
+           (let [h (- n k) end (+ k w) right (- n end)
+                 panel (gpu/submatrix lu k k h w) xs (->doubles panel)
+                 [p s] (lu! xs h w)]
+             (gpu/write! panel xs)
+             (gpu/batch
+              (keep-rows! p (gpu/submatrix lu k 0 h k))
+              (when (pos? right)
+                (keep-rows! p (gpu/submatrix lu k end h right))
+                (with-held [inv (matrix-buffer (inverse (double-array (take (* w w) xs)) w true true) w w)]
+                  (times! inv (gpu/submatrix lu k end w right))
+                  (m/mm! -1 (gpu/submatrix lu end k right w) (gpu/submatrix lu k end w right)
+                         1 (gpu/submatrix lu end end right right)))))
+             (recur more (into (subvec perm 0 k) (map #(perm (+ k %))) p) (* sign s)))))))))
 
-(defn- cholesky-buffer [a n]
-  (let [l (m/copy a)]
-    (try
-      (doseq [[k w] (blocks n)]
-        (let [end (+ k w) below (- n end) corner (gpu/submatrix l k k w w) xs (->doubles corner)]
-          (cholesky! xs w)
-          (gpu/write! corner xs)
-          (when (pos? below)
-            (with-open [inv (matrix-buffer (inverse xs w true false) w w)
-                        was (m/copy (gpu/submatrix l end k below w))]
-              (let [side (gpu/submatrix l end k below w)]
-                (gpu/batch
-                 (m/mm! was (gpu/trans inv) side)
-                 (m/mm! -1 side (gpu/trans side) 1 (gpu/submatrix l end end below below))
-                 (m/fill! 0 (gpu/submatrix l k end w below))))))))
-      (->Cholesky l)
-      (catch Throwable t (close! l) (throw t)))))
+(defn- cholesky-buffer
+  "The factor of an n x n matrix in a buffer of its own."
+  [a n]
+  (scope/keeping
+   (fn [hold]
+     (let [l (hold #(m/copy a))]
+       (doseq [[k w] (blocks n)]
+         (let [end (+ k w) below (- n end) corner (gpu/submatrix l k k w w) xs (->doubles corner)]
+           (cholesky! xs w)
+           (gpu/write! corner xs)
+           (when (pos? below)
+             (with-held [inv (matrix-buffer (inverse xs w true false) w w)
+                         was (m/copy (gpu/submatrix l end k below w))]
+               (let [side (gpu/submatrix l end k below w)]
+                 (gpu/batch
+                  (m/mm! was (gpu/trans inv) side)
+                  (m/mm! -1 side (gpu/trans side) 1 (gpu/submatrix l end end below below))
+                  (m/fill! 0 (gpu/submatrix l k end w below))))))))
+       (->Cholesky l)))))
 
 (defn- as-matrix [x n m] (if (gpu/contiguous? x) (gpu/reshape x n m) x))
 
-(defn- on-buffer
-  "The matrix buffer x, or a new one with its elements for the time of f."
-  [x f]
-  (if (gpu/buffer? x) (f x) (with-open [b (gpu/buffer :float x)] (f b))))
-
-(defn- fresh-solution
-  "A copy of b, worked on by f as a matrix of n x m."
+(defn- solution
+  "A copy of b that f, given it as a matrix of n x m, makes the answer of. What f
+  holds it lets go of before the copy is answered with, so a kill then must still
+  find the copy held."
   [b n m f]
-  (let [x (on-buffer b m/copy)]
-    (try (f (as-matrix x n m)) x (catch Throwable t (close! x) (throw t)))))
+  (scope/keeping
+   (fn [hold]
+     (let [x (hold #(m/copy b))]
+       (f (as-matrix x n m))
+       x))))
+
+(defn- solve-factored!
+  "x := a^-1 x for a matrix buffer x, from a's factors."
+  [{:keys [lu l perm]} x]
+  (with-buffers [(or lu l)]
+    (fn [t]
+      (when perm (keep-rows! perm x))
+      (solve-buffer! t true (boolean lu) x)
+      (solve-buffer! (if lu t (gpu/trans t)) false false x))))
 
 ;; --- the functions --------------------------------------------------------------------------
 
@@ -310,12 +320,7 @@
   (let [{:keys [lu l perm]} factors t (or lu l)
         n (square! "trs" t) m (right-side! "trs" n b)]
     (if (on-gpu? t b)
-      (on-buffer t (fn [t]
-                     (fresh-solution b n m
-                                     (fn [x]
-                                       (when perm (keep-rows! perm x))
-                                       (solve-buffer! t true (boolean lu) x)
-                                       (solve-buffer! (if lu t (gpu/trans t)) false false x)))))
+      (solution b n m #(solve-factored! factors %))
       (let [xs (->doubles b) ts (->doubles t)
             xs (if perm (double-array (mapcat (fn [i] (map #(aget xs (+ % (* i m))) (range m))) perm)) xs)]
         (solve! ts n true (boolean lu) xs m)
@@ -330,30 +335,30 @@
     (throw (IllegalArgumentException. (str "jolt.gpu.linalg: trsv takes :lower or :upper, got " (pr-str half)))))
   (let [n (square! "trsv" a) m (right-side! "trsv" n b) lower? (= half :lower)]
     (if (on-gpu? a b)
-      (on-buffer a (fn [a] (fresh-solution b n m #(solve-buffer! a lower? false %))))
+      (solution b n m (fn [x] (with-buffers [a] #(solve-buffer! % lower? false x))))
       (let [xs (->doubles b)] (solve! (->doubles a) n lower? false xs m) (->nested xs (shape-of b))))))
 
 (defn sv
   "The x with a x = b, for a square matrix a."
   [a b]
-  (right-side! "sv" (square! "sv" a) b)
-  (if (on-gpu? a b)
-    (on-buffer a (fn [a] (with-open [f (trf a)] (trs f b))))
-    (trs (trf a) b)))
+  (let [n (square! "sv" a) m (right-side! "sv" n b)]
+    (if (on-gpu? a b)
+      (solution b n m #(with-held [f (lu-buffer a n)] (solve-factored! f %)))
+      (trs (trf a) b))))
 
 (defn psv
   "The x with a x = b, for a symmetric positive definite matrix a."
   [a b]
-  (right-side! "psv" (square! "psv" a) b)
-  (if (on-gpu? a b)
-    (on-buffer a (fn [a] (with-open [f (ptrf a)] (trs f b))))
-    (trs (ptrf a) b)))
+  (let [n (square! "psv" a) m (right-side! "psv" n b)]
+    (if (on-gpu? a b)
+      (solution b n m #(with-held [f (cholesky-buffer a n)] (solve-factored! f %)))
+      (trs (ptrf a) b))))
 
 (defn- factored
   "f of the factors of a, which may be factors already."
   [a f]
   (cond (or (:lu a) (:l a)) (f a)
-        (gpu/buffer? a) (with-open [lu (trf a)] (f lu))
+        (gpu/buffer? a) (with-held [lu (trf a)] (f lu))
         :else (f (trf a))))
 
 (defn det
@@ -372,9 +377,10 @@
   "The inverse of a square matrix, or of the matrix factors were made from. To
   solve equations sv is faster and more exact."
   [a]
-  (factored a (fn [{:keys [lu l] :as f}]
-                (let [t (or lu l) n (first (shape-of t)) e (mapv vec (partition n (identity-doubles n)))]
-                  (trs f e)))))
+  (let [t (or (:lu a) (:l a) a) n (square! "tri" t) e (mapv vec (partition n (identity-doubles n)))]
+    (if (on-gpu? t)
+      (solution e n n (fn [x] (factored a #(solve-factored! % x))))
+      (factored a #(trs % e)))))
 
 (defn- dependent!
   "Raise if r, whose diagonal is ds, has a column that depends on others, to the
@@ -385,27 +391,30 @@
       (throw (ArithmeticException. "jolt.gpu.linalg: the matrix has columns that depend on each other")))))
 
 (defn- ls-buffer [a n k b m]
-  (with-open [r (m/copy a) y (on-buffer b m/copy)]
-    (let [ym (as-matrix y n m)
-          ;; c := (I - v t v^T)^T c
-          turn! (fn [v t c]
-                  (let [[_ w] (gpu/shape v) [_ q] (gpu/shape c)]
-                    (when (pos? q)
-                      (with-open [s (gpu/buffer :float w q) ts (gpu/buffer :float w q)]
-                        (m/mm! (gpu/trans v) c s)
-                        (m/mm! (gpu/trans t) s ts)
-                        (m/mm! -1 v ts 1 c)))))]
-      (doseq [[j w] (blocks k)]
-        (let [h (- n j) panel (gpu/submatrix r j j h w) xs (->doubles panel) [v t] (reflect! xs h w)]
-          (gpu/write! panel xs)
-          (with-open [v (matrix-buffer v h w) t (matrix-buffer t w w)]
-            (gpu/batch
-             (turn! v t (gpu/submatrix r j (+ j w) h (- k j w)))
-             (turn! v t (gpu/rows ym j n))))))
-      (dependent! (gpu/read (gpu/diagonal r)) n 1.1920929e-7)
-      (let [x (m/copy (gpu/rows y 0 k))]
-        (try (solve-buffer! (gpu/rows r 0 k) false false (as-matrix x k m)) x
-             (catch Throwable t (close! x) (throw t)))))))
+  (scope/keeping
+   (fn [hold]
+     (with-held [r (m/copy a) y (m/copy b)]
+       (let [ym (as-matrix y n m)
+             ;; c := (I - v t v^T)^T c
+             turn! (fn [v t c]
+                     (let [[_ w] (gpu/shape v) [_ q] (gpu/shape c)]
+                       (when (pos? q)
+                         (with-held [s (gpu/buffer :float w q) ts (gpu/buffer :float w q)]
+                           (m/mm! (gpu/trans v) c s)
+                           (m/mm! (gpu/trans t) s ts)
+                           (m/mm! -1 v ts 1 c)))))]
+         (doseq [[j w] (blocks k)]
+           (let [h (- n j) panel (gpu/submatrix r j j h w) xs (->doubles panel) [v t] (reflect! xs h w)]
+             (gpu/write! panel xs)
+             (with-held [v (matrix-buffer v h w) t (matrix-buffer t w w)]
+               (gpu/batch
+                (turn! v t (gpu/submatrix r j (+ j w) h (- k j w)))
+                (turn! v t (gpu/rows ym j n))))))
+         (dependent! (gpu/read (gpu/diagonal r)) n 1.1920929e-7)
+         ;; y is let go of first, so x is held from outside
+         (let [x (hold #(m/copy (gpu/rows y 0 k)))]
+           (solve-buffer! (gpu/rows r 0 k) false false (as-matrix x k m))
+           x))))))
 
 (defn ls
   "The x that makes the sum of the squares of a x - b least, for a matrix a with at
@@ -417,7 +426,7 @@
       (throw (IllegalArgumentException. (str "jolt.gpu.linalg: ls takes a matrix with at least as many rows as columns, got " (shown ds)))))
     (let [m (right-side! "ls" n b)]
       (if (on-gpu? a b)
-        (on-buffer a #(ls-buffer % n k b m))
+        (ls-buffer a n k b m)
         (let [r (->doubles a) ys (->doubles b) [v t] (reflect! r n k)
               row (fn [xs w] (mapv vec (partition w xs)))
               v (row v k)
