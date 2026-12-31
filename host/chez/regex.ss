@@ -2145,12 +2145,24 @@
         (regex-t-split-cell-set! r plan)
         plan)))
 
+;; The one text R can match, or #f when there are several. The split plan has it for a
+;; pattern written as its text; a class of one member and a group around a literal
+;; ([.], (ab)) show it once parsed, in the search plan.
 (define (regex-t-literal-text r)
   (let ((plan (regex-t-split-plan r)))
     (cond
       ((vector? plan) (vector-ref plan 2))
       ((and (pair? plan) (eq? (car plan) 'lit)) (cdr plan))
-      (else #f))))
+      (else (rx-plan-literal-text (regex-t-search-plan r))))))
+(define (rx-plan-literal-text plan)
+  (case (vector-ref plan 0)
+    ((lit-char) (vector-ref plan 2))
+    ((lit-str) (vector-ref plan 1))
+    ((flat-lit)                          ; its op vectors hold group bounds alone
+     (and (for-all (lambda (op) (memq (vector-ref op 0) '(gstart gend)))
+                   (append (vector->list (vector-ref plan 5)) (vector->list (vector-ref plan 6))))
+          (vector-ref plan 1)))
+    (else #f)))
 
 ;; (re-split-rev irx s limit) -> (values rev-parts nout), splitting at each match.
 ;; Reuses one match vector, one source triple, and one init pair across every
