@@ -1745,6 +1745,9 @@
 (jch-register-supers! "java.util.Random"
                       '("java.util.random.RandomGenerator" "java.io.Serializable"))
 (jch-register-supers! "java.security.SecureRandom" '("java.util.Random"))
+(jch-register-supers! "java.security.GeneralSecurityException" '("java.lang.Exception"))
+(jch-register-supers! "java.security.NoSuchAlgorithmException" '("java.security.GeneralSecurityException"))
+(jch-register-supers! "java.security.NoSuchProviderException" '("java.security.GeneralSecurityException"))
 (jch-register-supers! "java.util.SplittableRandom" '("java.util.random.RandomGenerator"))
 (jch-register-supers! "java.util.concurrent.ThreadLocalRandom" '("java.util.Random"))
 (jch-register-supers! "java.util.Enumeration" '())

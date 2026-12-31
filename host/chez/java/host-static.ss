@@ -298,8 +298,6 @@
     ("RT" "find" 2)
     ("RT" "list" 0 1 2 3 4 5)
     ("RT" "subvec" 3)
-    ("SecureRandom" "getInstance" 1 2 3)
-    ("SecureRandom" "getInstanceStrong" 0)
     ("Short" "parseShort" 1 2)
     ("Short" "toString" 1)
     ("Short" "valueOf" 1 2)
@@ -707,8 +705,7 @@
 ;; (Thread and java.lang.Thread) hands the same procedure over twice, and the
 ;; second registration must store the SAME value, or registry-collision!
 ;; reports the boot as drifting. The mask is part of the key because one
-;; procedure can serve two members with different overloads (SecureRandom's
-;; getInstance and getInstanceStrong).
+;; procedure can serve two members with different overloads.
 (define host-arity-wrappers (make-weak-eq-hashtable))   ; f -> ((mask . wrapper) ...)
 (define (host-arity-declared table key member f self?)
   (if (and (procedure? f) (< (procedure-arity-mask f) 0))

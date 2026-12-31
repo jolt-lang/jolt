@@ -1309,6 +1309,7 @@
   "java.net.SocketTimeoutException" "java.net.UnknownHostException"
   "java.nio.file.FileSystemAlreadyExistsException" "java.nio.file.FileSystemNotFoundException"
   "java.nio.file.ProviderMismatchException" "java.nio.file.ProviderNotFoundException"
+  "java.security.NoSuchProviderException"
   "java.util.InputMismatchException" "java.util.concurrent.BrokenBarrierException"
   "java.util.concurrent.CancellationException" "java.util.concurrent.TimeoutException"
   "java.util.zip.DataFormatException" "java.util.zip.ZipException")

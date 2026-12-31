@@ -5729,22 +5729,58 @@
 
 ;; (SecureRandom. seed) is accepted and the seed ignored: the JVM's seeded ctor
 ;; SUPPLEMENTS entropy rather than replacing it, so ignoring it cannot make the
-;; output weaker than the caller asked for. There is no state either way, so one
-;; procedure serves the constructor and both getInstance forms — and both
-;; spellings, which share one member table: a fresh closure per spelling
+;; output weaker than the caller asked for. Every algorithm the JDK has reads the
+;; OS source here; a SecureRandom's state is the name it was asked for.
+(define (sr-make algorithm) (make-jhost "securerandom" algorithm))
+(define (sr-windows?) (eq? (sa-os-family) 'windows))
+(define (sr-new . args) (sr-make (if (sr-windows?) "DRBG" "NativePRNG")))
+(define (sr-strong) (sr-make (if (sr-windows?) "Windows-PRNG" "NativePRNGBlocking")))
+;; (algorithm provider toString), in the JDK of this OS
+(define (sr-algorithms)
+  (append '(("DRBG" "SUN" "Hash_DRBG,SHA-256,128,reseed_only") ("SHA1PRNG" "SUN" "SecureRandom"))
+          (if (sr-windows?)
+              '(("Windows-PRNG" "SunMSCAPI" "PRNG"))
+              '(("NativePRNG" "SUN" "NativePRNG") ("NativePRNGBlocking" "SUN" "Blocking")
+                ("NativePRNGNonBlocking" "SUN" "NonBlocking")))))
+(define (sr-algorithm name)                    ; its row, or #f: a name has no case
+  (find (lambda (a) (string-ci=? (car a) name)) (sr-algorithms)))
+;; getInstance(algorithm [, provider]); a provider's name does have a case
+(define sr-get-instance
+  (let ((no-algorithm (lambda msg (throw-exc "java.security.NoSuchAlgorithmException" (apply string-append msg))))
+        (check-name (lambda (name)
+                      (when (jolt-nil? name) (throw-jvm 'NullPointerException "null algorithm name"))
+                      (jolt-checkcast "java.lang.String" name))))
+    (case-lambda
+      ((name)
+       (check-name name)
+       (unless (sr-algorithm name) (no-algorithm name " SecureRandom not available"))
+       (sr-make name))
+      ((name provider)
+       (check-name name)
+       (when (or (jolt-nil? provider) (equal? provider ""))
+         (throw-jvm 'IllegalArgumentException "missing provider"))
+       (jolt-checkcast "java.lang.String" provider)
+       (unless (exists (lambda (a) (string=? (cadr a) provider)) (sr-algorithms))
+         (throw-exc "java.security.NoSuchProviderException" (string-append "no such provider: " provider)))
+       (let ((a (sr-algorithm name)))
+         (unless (and a (string=? (cadr a) provider))
+           (no-algorithm "no such algorithm: " name " for provider " provider)))
+       (sr-make name)))))
+;; Both spellings share one member table: a fresh closure per spelling
 ;; re-registers the member with a different value, and JOLT_DEBUG then reports the
 ;; runtime's own boot as registry drift.
-(define (sr-new . args) (make-jhost "securerandom" #f))
 (for-each
   (lambda (nm)
     (register-class-ctor! nm sr-new)
     (register-class-statics! nm
-      (list (cons "getInstance" sr-new)
-            (cons "getInstanceStrong" sr-new))))
+      (list (cons "getInstance" sr-get-instance)
+            (cons "getInstanceStrong" sr-strong))))
   '("SecureRandom" "java.security.SecureRandom"))
 
 (register-host-methods! "securerandom"
   (list
+    (cons "getAlgorithm" (lambda (self) (jhost-state self)))
+    (cons "toString" (lambda (self) (caddr (sr-algorithm (jhost-state self)))))
     (cons "nextBytes" (lambda (self ba)
                         (let ((n (ja-len ba)))
                           (ja-bv->bytes! (jolt-random-bytes n) 0 ba 0 n)
