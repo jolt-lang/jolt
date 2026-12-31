@@ -597,7 +597,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "chunk-buffer"
   nil
-  '([capacity])
+  '(^clojure.lang.ChunkBuffer [capacity])
   (jolt.host/jolt-class-for "clojure.lang.ChunkBuffer"))
 (attach-core-doc-meta! "clojure.core" "chunk-cons"
   nil
@@ -605,15 +605,15 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "chunk-first"
   nil
-  '([s])
+  '(^clojure.lang.IChunk [s])
   (jolt.host/jolt-class-for "clojure.lang.IChunk"))
 (attach-core-doc-meta! "clojure.core" "chunk-next"
   nil
-  '([s])
+  '(^clojure.lang.ISeq [s])
   (jolt.host/jolt-class-for "clojure.lang.ISeq"))
 (attach-core-doc-meta! "clojure.core" "chunk-rest"
   nil
-  '([s])
+  '(^clojure.lang.ISeq [s])
   (jolt.host/jolt-class-for "clojure.lang.ISeq"))
 (attach-core-doc-meta! "clojure.core" "chunked-seq?"
   nil
@@ -621,7 +621,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "class"
   "Returns the Class of x"
-  '([x])
+  '(^java.lang.Class [x])
   nil)
 (attach-core-doc-meta! "clojure.core" "class?"
   "Returns true if x is an instance of Class"

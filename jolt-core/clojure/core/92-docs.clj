@@ -75,7 +75,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "random-uuid"
   "Returns a pseudo-randomly generated java.util.UUID instance (i.e. type 4).\n\n  See: https://docs.oracle.com/javase/8/docs/api/java/util/UUID.html#randomUUID--"
-  '([])
+  '(^java.util.UUID [])
   nil)
 (attach-core-doc-meta! "clojure.core" "range"
   "Returns a lazy seq of nums from start (inclusive) to end\n  (exclusive), by step, where start defaults to 0, step to 1, and end to\n  infinity. When step is equal to 0, returns an infinite sequence of\n  start. When start is equal to end, returns empty list."
@@ -267,7 +267,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "reset-vals!"
   "Sets the value of atom to newval. Returns [old new], the value of the\n   atom before and after the reset."
-  '([atom newval])
+  '(^clojure.lang.IPersistentVector [atom newval])
   nil)
 (attach-core-doc-meta! "clojure.core" "resolve"
   "same as (ns-resolve *ns* symbol) or (ns-resolve *ns* &env symbol)"
@@ -331,7 +331,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "seq"
   "Returns a seq on the collection. If the collection is\n    empty, returns nil.  (seq nil) returns nil. seq also works on\n    Strings, native Java arrays (of reference types) and any objects\n    that implement Iterable. Note that seqs cache values, thus seq\n    should not be used on any Iterable whose iterator repeatedly\n    returns the same mutable object."
-  '([coll])
+  '(^clojure.lang.ISeq [coll])
   (jolt.host/jolt-class-for "clojure.lang.ISeq"))
 (attach-core-doc-meta! "clojure.core" "seq-to-map-for-destructuring"
   "Builds a map from a seq as described in\n  https://clojure.org/reference/special_forms#keyword-arguments"
@@ -499,7 +499,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "str"
   "With no args, returns the empty string. With one arg x, returns\n  x.toString().  (str nil) returns the empty string. With more than\n  one arg, returns the concatenation of the str values of the args."
-  '([] [x] [x & ys])
+  '(^java.lang.String [] ^java.lang.String [x] ^java.lang.String [x & ys])
   (jolt.host/jolt-class-for "java.lang.String"))
 (attach-core-doc-meta! "clojure.core" "stream-into!"
   "Returns a new coll consisting of coll with all of the items of the\n  stream conjoined. This is a terminal operation on the stream."
@@ -535,7 +535,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "subs"
   "Returns the substring of s beginning at start inclusive, and ending\n  at end (defaults to length of string), exclusive."
-  '([s start] [s start end])
+  '(^java.lang.String [s start] ^java.lang.String [s start end])
   nil)
 (attach-core-doc-meta! "clojure.core" "subseq"
   "sc must be a sorted collection, test(s) one of <, <=, > or\n  >=. Returns a seq of those entries with keys ek for\n  which (test (.. sc comparator (compare ek key)) 0) is true"
@@ -555,7 +555,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "swap-vals!"
   "Atomically swaps the value of atom to be:\n  (apply f current-value-of-atom args). Note that f may be called\n  multiple times, and thus should be free of side effects.\n  Returns [old new], the value of the atom before and after the swap."
-  '([atom f] [atom f x] [atom f x y] [atom f x y & args])
+  '(^clojure.lang.IPersistentVector [atom f] ^clojure.lang.IPersistentVector [atom f x] ^clojure.lang.IPersistentVector [atom f x y] ^clojure.lang.IPersistentVector [atom f x y & args])
   nil)
 (attach-core-doc-meta! "clojure.core" "symbol"
   "Returns a Symbol with the given namespace and name. Arity-1 works\n  on strings, keywords, and vars."
@@ -607,7 +607,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "the-ns"
   "If passed a namespace, returns it. Else, when passed a symbol,\n  returns the namespace named by it, throwing an exception if not\n  found."
-  '([x])
+  '(^clojure.lang.Namespace [x])
   nil)
 (attach-core-doc-meta! "clojure.core" "thread-bound?"
   "Returns true if all of the vars provided as arguments have thread-local bindings.\n   Implies that set!'ing the provided vars will succeed.  Returns true if no vars are provided."

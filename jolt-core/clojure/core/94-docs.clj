@@ -87,7 +87,7 @@
   nil)
 (attach-core-doc-meta! "clojure.pprint" "simple-dispatch"
   "The pretty print dispatch function for simple data structure format."
-  '[[object]]
+  '([object])
   nil)
 (attach-core-doc-meta! "clojure.pprint" "single-defn"
   nil

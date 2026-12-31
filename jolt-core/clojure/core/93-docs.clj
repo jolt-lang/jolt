@@ -143,7 +143,7 @@
   'double)
 (attach-core-doc-meta! "clojure.math" "IEEE-remainder"
   "Returns the remainder per IEEE 754 such that\n    remainder = dividend - divisor * n\n  where n is the integer closest to the exact value of dividend / divisor.\n  If two integers are equally close, then n is the even one.\n  If the remainder is zero, sign will match dividend.\n  If dividend or divisor is ##NaN, or dividend is ##Inf or ##-Inf, or divisor is zero => ##NaN\n  If dividend is finite and divisor is infinite => dividend\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#IEEEremainder-double-double-"
-  '([dividend divisor])
+  '(^double [dividend divisor])
   nil)
 (attach-core-doc-meta! "clojure.math" "PI"
   "Constant for pi, the ratio of the circumference of a circle to its diameter.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#PI"
@@ -151,67 +151,67 @@
   'double)
 (attach-core-doc-meta! "clojure.math" "acos"
   "Returns the arc cosine of a, in the range 0.0 to pi.\n  If a is ##NaN or |a|>1 => ##NaN\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#acos-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "add-exact"
   "Returns the sum of x and y, throws ArithmeticException on overflow.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#addExact-long-long-"
-  '([x y])
+  '(^long [x y])
   nil)
 (attach-core-doc-meta! "clojure.math" "asin"
   "Returns the arc sine of an angle, in the range -pi/2 to pi/2.\n  If a is ##NaN or |a|>1 => ##NaN\n  If a is zero => zero with the same sign as a\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#asin-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "atan"
   "Returns the arc tangent of a, in the range of -pi/2 to pi/2.\n  If a is ##NaN => ##NaN\n  If a is zero => zero with the same sign as a\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#atan-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "atan2"
   "Returns the angle theta from the conversion of rectangular coordinates (x, y) to polar coordinates (r, theta).\n  Computes the phase theta by computing an arc tangent of y/x in the range of -pi to pi.\n  For more details on special cases, see:\n  https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#atan2-double-double-"
-  '([y x])
+  '(^double [y x])
   nil)
 (attach-core-doc-meta! "clojure.math" "cbrt"
   "Returns the cube root of a.\n  If a is ##NaN => ##NaN\n  If a is ##Inf or ##-Inf => a\n  If a is zero => zero with sign matching a\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#cbrt-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "ceil"
   "Returns the smallest double greater than or equal to a, and equal to a\n  mathematical integer.\n  If a is ##NaN or ##Inf or ##-Inf or already equal to an integer => a\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#ceil-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "copy-sign"
   "Returns a double with the magnitude of the first argument and the sign of\n  the second.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#copySign-double-double-"
-  '([magnitude sign])
+  '(^double [magnitude sign])
   nil)
 (attach-core-doc-meta! "clojure.math" "cos"
   "Returns the cosine of an angle.\n  If a is ##NaN, ##-Inf, ##Inf => ##NaN\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#cos-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "cosh"
   "Returns the hyperbolic cosine of x, (e^x + e^-x)/2.\n  If x is ##NaN => ##NaN\n  If x is ##Inf or ##-Inf => ##Inf\n  If x is zero => 1.0\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#cosh-double-"
-  '([x])
+  '(^double [x])
   nil)
 (attach-core-doc-meta! "clojure.math" "decrement-exact"
   "Returns a decremented by 1, throws ArithmeticException on overflow.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#decrementExact-long-"
-  '([a])
+  '(^long [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "exp"
   "Returns Euler's number e raised to the power of a.\n  If a is ##NaN => ##NaN\n  If a is ##Inf => ##Inf\n  If a is ##-Inf => +0.0\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#exp-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "expm1"
   "Returns e^x - 1. Near 0, expm1(x)+1 is more accurate to e^x than exp(x).\n  If x is ##NaN => ##NaN\n  If x is ##Inf => #Inf\n  If x is ##-Inf => -1.0\n  If x is zero => x\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#expm1-double-"
-  '([x])
+  '(^double [x])
   nil)
 (attach-core-doc-meta! "clojure.math" "floor"
   "Returns the largest double less than or equal to a, and equal to a\n  mathematical integer.\n  If a is ##NaN or ##Inf or ##-Inf or already equal to an integer => a\n  If a is less than zero but greater than -1.0 => -0.0\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#floor-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "floor-div"
   "Integer division that rounds to negative infinity (as opposed to zero).\n  The special case (floorDiv Long/MIN_VALUE -1) overflows and returns Long/MIN_VALUE.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#floorDiv-long-long-"
-  '([x y])
+  '(^long [x y])
   nil)
 (attach-core-doc-meta! "clojure.math" "floor-mod"
   "Integer modulus x - (floorDiv(x, y) * y). Sign matches y and is in the\n  range -|y| < r < |y|.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#floorMod-long-long-"
-  '([x y])
+  '(^long [x y])
   nil)
 (attach-core-doc-meta! "clojure.math" "get-exponent"
   "Returns the exponent of d.\n  If d is ##NaN, ##Inf, ##-Inf => Double/MAX_EXPONENT + 1\n  If d is zero or subnormal => Double/MIN_EXPONENT - 1\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#getExponent-double-"
@@ -219,103 +219,103 @@
   nil)
 (attach-core-doc-meta! "clojure.math" "hypot"
   "Returns sqrt(x^2 + y^2) without intermediate underflow or overflow.\n  If x or y is ##Inf or ##-Inf => ##Inf\n  If x or y is ##NaN and neither is ##Inf or ##-Inf => ##NaN\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#hypot-double-double-"
-  '([x y])
+  '(^double [x y])
   nil)
 (attach-core-doc-meta! "clojure.math" "increment-exact"
   "Returns a incremented by 1, throws ArithmeticException on overflow.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#incrementExact-long-"
-  '([a])
+  '(^long [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "log"
   "Returns the natural logarithm (base e) of a.\n  If a is ##NaN or negative => ##NaN\n  If a is ##Inf => ##Inf\n  If a is zero => ##-Inf\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#log-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "log10"
   "Returns the logarithm (base 10) of a.\n  If a is ##NaN or negative => ##NaN\n  If a is ##Inf => ##Inf\n  If a is zero => ##-Inf\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#log10-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "log1p"
   "Returns ln(1+x). For small values of x, log1p(x) is more accurate than\n  log(1.0+x).\n  If x is ##NaN or < -1 => ##NaN\n  If x is ##Inf => ##Inf\n  If x is -1 => ##-Inf\n  If x is 0 => 0 with sign matching x\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#log1p-double-"
-  '([x])
+  '(^double [x])
   nil)
 (attach-core-doc-meta! "clojure.math" "multiply-exact"
   "Returns the product of x and y, throws ArithmeticException on overflow.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#multiplyExact-long-long-"
-  '([x y])
+  '(^long [x y])
   nil)
 (attach-core-doc-meta! "clojure.math" "negate-exact"
   "Returns the negation of a, throws ArithmeticException on overflow.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#negateExact-long-"
-  '([a])
+  '(^long [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "next-after"
   "Returns the adjacent floating point number to start in the direction of\n  the second argument. If the arguments are equal, the second is returned.\n  If either arg is #NaN => #NaN\n  If both arguments are signed zeros => direction\n  If start is +-Double/MIN_VALUE and direction would cause a smaller magnitude\n    => zero with sign matching start\n  If start is ##Inf or ##-Inf and direction would cause a smaller magnitude\n    => Double/MAX_VALUE with same sign as start\n  If start is equal to +=Double/MAX_VALUE and direction would cause a larger magnitude\n    => ##Inf or ##-Inf with sign matching start\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#nextAfter-double-double-"
-  '([start direction])
+  '(^double [start direction])
   nil)
 (attach-core-doc-meta! "clojure.math" "next-down"
   "Returns the adjacent double of d in the direction of ##-Inf.\n  If d is ##NaN => ##NaN\n  If d is ##-Inf => ##-Inf\n  If d is zero => -Double/MIN_VALUE\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#nextDown-double-"
-  '([d])
+  '(^double [d])
   nil)
 (attach-core-doc-meta! "clojure.math" "next-up"
   "Returns the adjacent double of d in the direction of ##Inf.\n  If d is ##NaN => ##NaN\n  If d is ##Inf => ##Inf\n  If d is zero => Double/MIN_VALUE\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#nextUp-double-"
-  '([d])
+  '(^double [d])
   nil)
 (attach-core-doc-meta! "clojure.math" "pow"
   "Returns the value of a raised to the power of b.\n  For more details on special cases, see:\n  https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#pow-double-double-"
-  '([a b])
+  '(^double [a b])
   nil)
 (attach-core-doc-meta! "clojure.math" "random"
   "Returns a positive double between 0.0 and 1.0, chosen pseudorandomly with\n  approximately random distribution.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#random--"
-  '([])
+  '(^double [])
   nil)
 (attach-core-doc-meta! "clojure.math" "rint"
   "Returns the double closest to a and equal to a mathematical integer.\n  If two values are equally close, return the even one.\n  If a is ##NaN or ##Inf or ##-Inf or zero => a\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#rint-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "round"
   "Returns the closest long to a. If equally close to two values, return the one\n  closer to ##Inf.\n  If a is ##NaN => 0\n  If a is ##-Inf or < Long/MIN_VALUE => Long/MIN_VALUE\n  If a is ##Inf or > Long/MAX_VALUE => Long/MAX_VALUE\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#round-double-"
-  '([a])
+  '(^long [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "scalb"
   "Returns d * 2^scaleFactor, scaling by a factor of 2. If the exponent\n  is between Double/MIN_EXPONENT and Double/MAX_EXPONENT, the answer is exact.\n  If d is ##NaN => ##NaN\n  If d is ##Inf or ##-Inf => ##Inf or ##-Inf respectively\n  If d is zero => zero of same sign as d\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#nextDown-double-"
-  '([d scaleFactor])
+  '(^double [d scaleFactor])
   nil)
 (attach-core-doc-meta! "clojure.math" "signum"
   "Returns the signum function of d - zero for zero, 1.0 if >0, -1.0 if <0.\n  If d is ##NaN => ##NaN\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#signum-double-"
-  '([d])
+  '(^double [d])
   nil)
 (attach-core-doc-meta! "clojure.math" "sin"
   "Returns the sine of an angle.\n  If a is ##NaN, ##-Inf, ##Inf => ##NaN\n  If a is zero => zero with the same sign as a\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#sin-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "sinh"
   "Returns the hyperbolic sine of x, (e^x - e^-x)/2.\n  If x is ##NaN => ##NaN\n  If x is ##Inf or ##-Inf or zero => x\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#sinh-double-"
-  '([x])
+  '(^double [x])
   nil)
 (attach-core-doc-meta! "clojure.math" "sqrt"
   "Returns the positive square root of a.\n  If a is ##NaN or negative => ##NaN\n  If a is ##Inf => ##Inf\n  If a is zero => a\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#sqrt-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "subtract-exact"
   "Returns the difference of x and y, throws ArithmeticException on overflow.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#subtractExact-long-long-"
-  '([x y])
+  '(^long [x y])
   nil)
 (attach-core-doc-meta! "clojure.math" "tan"
   "Returns the tangent of an angle.\n  If a is ##NaN, ##-Inf, ##Inf => ##NaN\n  If a is zero => zero with the same sign as a\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#tan-double-"
-  '([a])
+  '(^double [a])
   nil)
 (attach-core-doc-meta! "clojure.math" "tanh"
   "Returns the hyperbolic tangent of x, sinh(x)/cosh(x).\n  If x is ##NaN => ##NaN\n  If x is zero => zero, with same sign\n  If x is ##Inf => +1.0\n  If x is ##-Inf => -1.0\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#tanh-double-"
-  '([x])
+  '(^double [x])
   nil)
 (attach-core-doc-meta! "clojure.math" "to-degrees"
   "Converts an angle in radians to an approximate equivalent angle in degrees.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#toDegrees-double-"
-  '([r])
+  '(^double [r])
   nil)
 (attach-core-doc-meta! "clojure.math" "to-radians"
   "Converts an angle in degrees to an approximate equivalent angle in radians.\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#toRadians-double-"
-  '([deg])
+  '(^double [deg])
   nil)
 (attach-core-doc-meta! "clojure.math" "ulp"
   "Returns the size of an ulp (unit in last place) for d.\n  If d is ##NaN => ##NaN\n  If d is ##Inf or ##-Inf => ##Inf\n  If d is zero => Double/MIN_VALUE\n  If d is +/- Double/MAX_VALUE => 2^971\n  See: https://docs.oracle.com/javase/8/docs/api/java/lang/Math.html#ulp-double-"
-  '([d])
+  '(^double [d])
   nil)
 (attach-core-doc-meta! "clojure.pprint" "*print-base*"
   "The base to use for printing integers and rationals."
@@ -431,7 +431,7 @@
   nil)
 (attach-core-doc-meta! "clojure.pprint" "code-dispatch"
   "The pretty print dispatch function for pretty printing Clojure code."
-  '[[object]]
+  '([object])
   nil)
 (attach-core-doc-meta! "clojure.pprint" "collect-clauses"
   nil
@@ -839,7 +839,7 @@
   nil)
 (attach-core-doc-meta! "clojure.pprint" "pprint-logical-block"
   "Execute the body as a pretty printing logical block with output to *out* which \nmust be a pretty printing writer. When used from pprint or cl-format, this can be \nassumed. \n\nThis function is intended for use when writing custom dispatch functions.\n\nBefore the body, the caller can optionally specify options: :prefix, :per-line-prefix, \nand :suffix."
-  '[[options* body]]
+  '([options* body])
   nil)
 (attach-core-doc-meta! "clojure.pprint" "pprint-map"
   nil

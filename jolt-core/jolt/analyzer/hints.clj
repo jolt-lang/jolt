@@ -369,11 +369,17 @@
 (defn- static-member-call? [f args]
   (and (= :var (:op f)) (= "jolt.host" (str (:ns f))) (= "static-member" (str (:name f)))
        (every? #(= :const (:op %)) args)))
-;; The :tag of the arglist a call of the var F with N arguments picks, or nil.
+;; The :tag of the arglist a call of the var F with N arguments picks, or nil: the
+;; first one that fits, a variadic one once its fixed parameters are given
+;; (Compiler.sigTag).
 (defn- arglist-tag [f n]
   (when (= :var (:op f))
-    (some #(when (and (vector? %) (= n (count %)) (not (some #{'&} %))) (:tag (meta %)))
-          (:arglists (var-meta f)))))
+    (let [fits? (fn [sig]
+                  (when (vector? sig)
+                    (or (= n (count sig))
+                        (let [fixed (count (take-while #(not= '& %) sig))]
+                          (<= fixed (min n (dec (count sig))))))))]
+      (:tag (meta (first (filter fits? (:arglists (var-meta f)))))))))
 (defn- invoke-jclass [ctx node env]
   (let [f (:fn node)]
     (cond
@@ -416,18 +422,26 @@
              (if (<= (count (:pairs node)) 8)
                "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
              "clojure.lang.IPersistentMap"))))
+;; LetExpr is its body's class, so ENV has the let's own locals as their inits make them:
+;; a local's ^tag is on its init (locals.clj bind-local), and the same names may mean
+;; other locals in ENV.
+(defn- let-jclasses [ctx node env]
+  (reduce (fn [e [nm init]]
+            (let [c (node-jclass ctx init e)]
+              (update e :jclasses #(if c (assoc % nm c) (dissoc % nm)))))
+          env (:bindings node)))
+;; A var's class :tag; a primitive one leaves the value the box it was.
+(defn- var-jclass [ctx node]
+  (let [t (var-ref-jtype ctx node)] (when (string? t) t)))
 (defn node-jclass [ctx node env]
   (if-let [t (:jtag node)]
     (when-not (or (keyword? t) (jvm-prims t)) t)
     (case (:op node)
       :local (get (:jclasses env) (:name node))
       :host-new (tag-class ctx (:class node))
-      :var (let [t (var-ref-jtype ctx node)] (when (string? t) t))
+      :var (var-jclass ctx node)
       :const (if (nil? (:val node)) "null" (const-jclass (:val node)))
-      ;; LetExpr is its body's class; the let's own locals are left untyped
-      ;; rather than read from the outer env, where the same names may mean others
-      :let (node-jclass ctx (:body node)
-                        (update env :jclasses #(apply dissoc % (map first (:bindings node)))))
+      :let (memo :nj node #(node-jclass ctx (:body node) (let-jclasses ctx node env)))
       :if (if-jclass (arg-jclass ctx (:then node) env) (arg-jclass ctx (:else node) env))
       (:vector :set :map) (coll-literal-jclass node)
       ;; a fn is its AFunction, which 1.12 adapts to a functional interface
@@ -1116,8 +1130,11 @@
         (conj-hint :ahints nm ah)
         (conj-hint :dhints nm dh)
         (conj-hint :jclasses nm (or (:jolt/this-type (form-sym-meta p)) (sym-tag-class ctx p)))
+        ;; a local of code on demand, passed in, that has a type here only when the
+        ;; code is compiled whole (ondemand.ss od-local->param)
         (conj-hint :jlocals nm (let [m (form-sym-meta p) t (when m (get m :tag))]
-                                 (when t (tag-jtype ctx t)))))))
+                                 (cond t (tag-jtype ctx t)
+                                       (get m :jolt/unknown-type) :unknown))))))
 
 (defn- rest-param-name [r]
   (when-not (form-sym? r)

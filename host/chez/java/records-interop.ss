@@ -769,8 +769,14 @@
 (define method-overload-entries (make-hashtable string-hash string=?))
 (define (sig-entry-key cls method params)
   (apply string-append cls "/" method (map (lambda (p) (string-append " " p)) params)))
+;; By method name, the argument counts at which one such overload takes an Object, and
+;; so whatever another of them takes.
+(define object-overload-arities (make-hashtable string-hash string=?))
 (define (register-overload-entry! cls method params entry)
-  (hashtable-set! method-overload-entries (sig-entry-key cls method params) entry))
+  (hashtable-set! method-overload-entries (sig-entry-key cls method params) entry)
+  (when (member "java.lang.Object" params)
+    (hashtable-set! object-overload-arities method
+                    (cons (length params) (hashtable-ref object-overload-arities method '())))))
 ;; ...and of an instance call whose receiver class the compiler knows, or nil: the
 ;; receiver's own row for the overload, remove(int) (host-static.ss
 ;; host-overload-name), or the jolt.host procedure the call goes through, receiver
@@ -808,6 +814,10 @@
     (and (pair? rows)
          (or (fx=? argc (length (vector-ref (car rows) 1))) (loop (cdr rows))))))
 (def-var! "jolt.host" "method-undecided?" method-undecided?)
+;; Whether the values of a call do not say which overload the compiler gives it.
+(define (method-picked-by-type? method argc)
+  (or (method-undecided? method argc)
+      (and (memv argc (hashtable-ref object-overload-arities method '())) #t)))
 ;; CLS is the target's class, nil for one certain to be an Object, a keyword for
 ;; one jolt cannot type; ARG-TYPES are the arguments' the same way, a primitive
 ;; by its name. A boxed argument is left to the method by name: getMatchingParams

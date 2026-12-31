@@ -171,7 +171,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "format"
   "Formats a string using java.lang.String.format, see java.util.Formatter for format\n  string syntax"
-  '([fmt & args])
+  '(^java.lang.String [fmt & args])
   nil)
 (attach-core-doc-meta! "clojure.core" "frequencies"
   "Returns a map from distinct items in coll to the number of times\n  they appear."
@@ -259,7 +259,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "hash-ordered-coll"
   "Returns the hash code, consistent with =, for an external ordered\n   collection implementing Iterable.\n   See http://clojure.org/data_structures#hash for full algorithms."
-  '([coll])
+  '(^long [coll])
   nil)
 (attach-core-doc-meta! "clojure.core" "hash-set"
   "Returns a new hash set with supplied keys.  Any equal keys are\n  handled as if by repeated uses of conj."
@@ -267,7 +267,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "hash-unordered-coll"
   "Returns the hash code, consistent with =, for an external unordered\n   collection implementing Iterable. For maps, the iterator should\n   return map entries whose hash is computed as\n     (hash-ordered-coll [k v]).\n   See http://clojure.org/data_structures#hash for full algorithms."
-  '([coll])
+  '(^long [coll])
   nil)
 (attach-core-doc-meta! "clojure.core" "ident?"
   "Return true if x is a symbol or keyword"
@@ -599,7 +599,7 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "mix-collection-hash"
   "Mix final collection hash for ordered or unordered collections.\n   hash-basis is the combined collection hash, count is the number\n   of elements included in the basis. Note this is the hash code\n   consistent with =, different from .hashCode.\n   See http://clojure.org/data_structures#hash for full algorithms."
-  '([hash-basis count])
+  '(^long [hash-basis count])
   nil)
 (attach-core-doc-meta! "clojure.core" "mk-am"
   nil
@@ -771,15 +771,15 @@
   nil)
 (attach-core-doc-meta! "clojure.core" "parse-double"
   "Parse string with floating point components and return a Double value,\n  or nil if parse fails.\n\n  Grammar: https://docs.oracle.com/javase/8/docs/api/java/lang/Double.html#valueOf-java.lang.String-"
-  '([s])
+  '(^java.lang.Double [s])
   nil)
 (attach-core-doc-meta! "clojure.core" "parse-long"
   "Parse string of decimal digits with optional leading -/+ and return a\n  Long value, or nil if parse fails"
-  '([s])
+  '(^java.lang.Long [s])
   nil)
 (attach-core-doc-meta! "clojure.core" "parse-uuid"
   "Parse a string representing a UUID and return a java.util.UUID instance,\n  or nil if parse fails.\n\n  Grammar: https://docs.oracle.com/javase/8/docs/api/java/util/UUID.html#toString--"
-  '([s])
+  '(^java.util.UUID [s])
   nil)
 (attach-core-doc-meta! "clojure.core" "partial"
   "Takes a function f and fewer than the normal arguments to f, and\n  returns a fn that takes a variable number of additional args. When\n  called, the returned function calls f with args + additional args."
