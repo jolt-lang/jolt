@@ -43,7 +43,7 @@ ldr-apply-readers
 # StringBuilder's append/insert/getChars behind char-array-arg?, the reader
 # protocols in post-prelude.ss and clojure.edn/read) are never entered.
 inst-rfc3339
-char-array->string
+char-array-piece
 char-array-chunk
 ja-len
 ja-set!
