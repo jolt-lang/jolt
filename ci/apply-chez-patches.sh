@@ -98,7 +98,11 @@ for p in "$here"/host/chez/chez-patches/*.patch; do
   if printf '%s\n' "$have" | grep -qxF -- "$entry"; then
     echo "apply-chez-patches: $name already applied"
   else
-    apply "$p"
+    # a jolt that kept no list may have patched the tree
+    apply "$p" || {
+      echo "apply-chez-patches: $name does not apply to $src, which is another Chez, or patched already and without a list of what went in; start from a fresh checkout" >&2
+      exit 1
+    }
     echo "$entry" >> "$stamp"
     echo "apply-chez-patches: applied $name"
   fi
