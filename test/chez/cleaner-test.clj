@@ -89,6 +89,36 @@
   (reset! referents nil)
   (assert (= true (await-collection all-cleaned))))
 
+;; A Cleaner made with a ThreadFactory runs its actions on the thread the factory
+;; answers, made a daemon, which ends once the Cleaner and what it watches are gone.
+(let [made (atom nil)
+      cleaner (atom (Cleaner/create
+                      (reify java.util.concurrent.ThreadFactory
+                        (newThread [_ r] (reset! made (Thread. ^Runnable r "own-cleaner"))))))
+      ^Thread thread @made
+      threw (promise)
+      cleaned (promise)
+      held (atom (Object.))
+      by-hand (promise)]
+  (assert (and (.isAlive thread) (.isDaemon thread)))
+  (discard-referent! @cleaner #(do (deliver threw (.getName (Thread/currentThread))) (throw (ex-info "own" {}))))
+  (assert (= "own-cleaner" (await-collection threw)))
+  (discard-referent! @cleaner #(deliver cleaned (Thread/currentThread)))
+  (assert (identical? thread (await-collection cleaned)))
+  (.clean (.register @cleaner @held (runnable #(deliver by-hand (Thread/currentThread)))))
+  (assert (identical? (Thread/currentThread) (deref by-hand 0 :timeout)))
+  (dotimes [_ 3] (System/gc))
+  (assert (.isAlive thread))
+  (reset! cleaner nil)
+  (assert (loop [attempts 40]
+            (System/gc)
+            (.join thread 50)
+            (or (not (.isAlive thread)) (and (pos? attempts) (recur (dec attempts)))))))
+(assert (= "threadFactory" (try (Cleaner/create nil) (catch NullPointerException e (ex-message e)))))
+(assert (= "Cannot invoke \"java.lang.Thread.setDaemon(boolean)\" because \"thread\" is null"
+           (try (Cleaner/create (reify java.util.concurrent.ThreadFactory (newThread [_ _] nil)))
+                (catch NullPointerException e (ex-message e)))))
+
 ;; A blocked cleaning action must not stop the mutators or a later collection.
 (let [cleaner (Cleaner/create)
       entered (promise)
