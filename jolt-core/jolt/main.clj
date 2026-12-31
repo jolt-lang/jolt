@@ -242,25 +242,22 @@
 ;; Evaluate a string of forms through the launcher's evaluator (cli-core.ss), the
 ;; same primitive a bare `jolt -e` runs — so the fast path and the project-aware
 ;; path share their read/compile/eval loop, their require auto-quoting, and their
-;; final-value printing. EXPR of "-" reads the expression from stdin. Assumes the
-;; project has already been resolved by the caller.
-(defn- eval-expr-string [expr app-args print?]
+;; final-value printing. EXPR of "-" is all of stdin. Assumes the project has already
+;; been resolved by the caller.
+(defn- eval-expr-string [expr app-args]
   (when (nil? expr)
     (throw (ex-info "-e needs an expression (or - to read it from stdin)" {})))
   (jolt.host/run-expr-string (if (= "-" expr) (jolt.host/read-all-stdin) expr)
-                             (vec (drop-end-of-options app-args))
-                             print?))
+                             (vec (drop-end-of-options app-args))))
 
-;; A FILE argument of "-" means stdin, like bb/ys and most CLIs; map it to
-;; /dev/stdin, which load-file reads. Relative paths belong to the project
-;; directory. This differs from the process directory for the development
+;; The path load-file is to read for a FILE argument. Relative paths belong to the
+;; project directory. This differs from the process directory for the development
 ;; launcher: bin/jolt cd's to its checkout and carries the caller's directory in
 ;; JOLT_PWD so its host Scheme files remain findable.
 ;; The platform is a parameter so the Windows rows are reachable from a POSIX
 ;; host (test/chez/file-arg-test.clj); file-arg below binds it to this one.
 (defn- file-arg-for [kind windows? dir x]
   (cond
-    (= "-" x) "/dev/stdin"
     ;; Only a RELATIVE path belongs to the project directory. POSIX spells an
     ;; absolute path one way; Windows has drive-absolute (C:/x, C:\x) and UNC
     ;; (//server/share) as well, plus two rooted-but-not-absolute forms — /x,
@@ -282,6 +279,10 @@
 
 (defn- file-arg [x]
   (file-arg-for (dpath/path-kind x) (= :windows (natives/current-platform)) (project-dir) x))
+
+;; Load the FILE argument X. "-" is standard input, as for bb, ys and most CLIs.
+(defn- load-file-arg [x]
+  (if (= "-" x) (jolt.host/load-stdin) (load-file (file-arg x))))
 
 ;; main-opts is a vector like ["-m" "app.core"] or ["-e" "(prn :hi)"] (optionally
 ;; with trailing args). The user-supplied extra args are appended, so an alias's
@@ -309,7 +310,7 @@
 ;; One init option, as clojure.main's init-opt / eval-opt run it.
 (defn- run-init-opt [[kind arg] app-args]
   (case kind
-    :eval (eval-expr-string arg app-args true)
+    :eval (eval-expr-string arg app-args)
     :init (do (when (nil? arg)
                 (throw (ex-info "-i needs a path" {})))
               (if (str/starts-with? arg "@")
@@ -319,7 +320,7 @@
                     (throw (java.io.FileNotFoundException.
                             (str "Could not locate " r " on classpath."))))
                   (load-string (slurp url)))
-                (load-file (file-arg arg))))))
+                (load-file-arg arg)))))
 
 (defn- run-inits [inits app-args]
   (binding [*command-line-args* (seq (drop-end-of-options app-args))]
@@ -373,10 +374,9 @@
 (defn- run-script! [path args named?]
   (push-thread-bindings
     {#'clojure.core/*command-line-args* (seq (drop-end-of-options args))})
-  (let [f (file-arg path)]
-    (when (and named? (not= "-" path))
-      (System/setProperty "jolt.file" (.getAbsolutePath (java.io.File. f))))
-    (with-entry-bindings #(load-file f)))
+  (when (and named? (not= "-" path))
+    (System/setProperty "jolt.file" (.getAbsolutePath (java.io.File. (file-arg path)))))
+  (with-entry-bindings #(load-file-arg path))
   nil)
 
 ;; Does a bare argv token name a file to run (rather than a deps.edn task)? A "-"
@@ -546,85 +546,32 @@
   (binding [*cli-tool?* true]
     (cmd-X arg more)))
 
-(defn- repl-literal-step
-  "One character inside a string or regex literal (STATE says which): a
-  backslash skips the character it escapes, a quote returns to code."
-  [i depth c state]
-  (cond
-    (= c \\) [(+ i 2) depth state]            ; escaped char
-    (= c \") [(inc i) depth :code]
-    :else    [(inc i) depth state]))
+(defn- repl-prompt []
+  (print (str (ns-name *ns*) "=> "))
+  (flush))
 
-(defn- repl-code-step
-  "One character of code in `s` at `i`: answers the next [i depth state]."
-  [s i depth c]
-  (cond
-    (= c \;)        [(inc i) depth :comment]
-    (= c \\)        [(+ i 2) depth :code]     ; char literal: \(
-    (= c \")        [(inc i) depth :string]
-    (= c \#)        (if (= (get s (inc i)) \")
-                      [(+ i 2) depth :regex]   ; consume the #" together
-                      [(inc i) depth :code])
-    (#{\( \[ \{} c) [(inc i) (inc depth) :code]
-    (#{\) \] \}} c) [(inc i) (dec depth) :code]
-    :else           [(inc i) depth :code]))
-
-(defn- repl-form-complete?
-  "True when `s` has balanced ()/[]/{}, no open string/char/regex, and at most
-  a trailing comment past the last form. Drives the REPL's read-until-complete
-  decision so a form split across lines is accumulated, not evaluated half-read."
-  [s]
-  (let [n (count s)]
-    (loop [i 0 depth 0 state :code]               ; state: :code :string :regex :comment
-      (if (>= i n)
-        (and (<= depth 0) (#{:code :comment} state))
-        (let [c (get s i)
-              [i depth state]
-              (case state
-                :code    (repl-code-step s i depth c)
-                (:string :regex) (repl-literal-step i depth c state)
-                :comment [(inc i) depth (if (#{\newline \return} c) :code :comment)])]
-          (recur i depth state))))))
-
-(defn- repl-read-form []
-  ;; Read lines — printing a secondary prompt for continuations — until the
-  ;; accumulated buffer is a complete form. Returns the (possibly multi-line)
-  ;; buffer, or nil on EOF at the primary prompt.
-  (loop [buf nil]
-    (print (if buf "... " (str (ns-name *ns*) "=> "))) (flush)
-    (let [line (read-line)]
-      (cond
-        (nil? line) buf                                 ; EOF: nil at primary, partial mid-form
-        (nil? buf)  (cond
-                      (str/blank? line)        (recur nil)      ; skip a blank first line
-                      (repl-form-complete? line) line
-                      :else                    (recur line))
-        :else       (let [nb (str buf "\n" line)]
-                      (if (repl-form-complete? nb) nb (recur nb)))))))
-
-(defn- repl-entry-reader
-  "How the session reads an entry. A terminal gets jolt.line-editor (multi-line
-  editing with parinfer keeping the parens balanced, docs, history); anything
-  else, a pipe or a script or TERM=dumb, keeps repl-read-form, so input that is
-  not typed is read exactly as written. The editor ns loads only when used."
+(defn- repl-editor
+  "A function that answers the next entry typed at a terminal, nil at ^D: multi-line
+  editing with parinfer keeping the parens balanced, docs, history. nil where there is no
+  terminal to edit on (a pipe, a script, TERM=dumb) and the session reads *in*. The editor
+  ns loads only when used."
   []
-  (or (when (jolt.host/term-open?)
-        (when-let [ed ((requiring-resolve 'jolt.line-editor/editor))]
-          (let [read-entry (requiring-resolve 'jolt.line-editor/read-entry)]
-            (fn [] (read-entry ed (str (ns-name *ns*) "=> "))))))
-      repl-read-form))
+  (when (jolt.host/term-open?)
+    (when-let [ed ((requiring-resolve 'jolt.line-editor/editor))]
+      (let [read-entry (requiring-resolve 'jolt.line-editor/read-entry)]
+        (fn [] (read-entry ed (str (ns-name *ns*) "=> ")))))))
 
 (defn- repl-eval
-  "Evaluate an entry so that ^C interrupts it: while it runs, SIGINT trips token
+  "Evaluate the text of a form so that ^C interrupts it: while it runs, SIGINT trips token
   instead of ending the process, stopping a computation and throwing a sleep or
-  a deref out with InterruptedException. Between entries ^C is the exit it
+  a deref out with InterruptedException. Between forms ^C is the exit it
   always was."
-  [form token]
+  [text token]
   (jolt.host/interrupt-on-sigint! token)
   ;; eval-string, not load-string: load-string binds *ns* for its load, as
-  ;; Compiler.load does, and an entry's (ns foo) must switch the session. The
+  ;; Compiler.load does, and a form's (ns foo) must switch the session. The
   ;; session binds *ns* itself (repl-session), as clojure.main's REPL does.
-  (try (jolt.host/run-interruptible token (fn [] (jolt.host/eval-string form)))
+  (try (jolt.host/run-interruptible token (fn [] (jolt.host/eval-string text)))
        (finally (jolt.host/interrupt-on-sigint! nil))))
 
 ;; `jolt repl`: resolve the project so deps (git libs) are on the roots and
@@ -662,13 +609,6 @@
            (:clojure.error/line d) ":" (:clojure.error/column d) ").\n"
            (or (ex-message c) (pr-str c))))))
 
-(defn- repl-quit?
-  "Is the entry :repl/quit or :exit? Either ends the session — a reliable
-  gesture that works in any terminal, unlike ^D (some terminals/editors don't
-  deliver it as EOF)."
-  [form]
-  (#{:repl/quit :exit} (try (read-string form) (catch :default _ nil))))
-
 (defn- repl-print-value!
   "Shift the result history (*1 *2 *3) and print V."
   [v token]
@@ -694,25 +634,49 @@
     (when-let [bt (and (not interrupted?) (jolt.host/backtrace-string))]
       (print bt))))
 
-(defn- repl-eval-entry! [form]
+(defn- repl-eval-print!
+  "Evaluate the text of a form and print its value, or report what it throws. ERROR is the
+  read error that ended the text, which evaluating it raises again."
+  [text error]
   (let [token (jolt.host/make-interrupt)]
-    (try (repl-print-value! (repl-eval form token) token)
+    (try (let [v (repl-eval text token)]
+           (when error (throw error))
+           (repl-print-value! v token))
          (catch :default e
            (repl-print-error! e token)))))
 
+(defn- repl-run-forms!
+  "Evaluate and print the forms of READER, one that *in* may be, each before the next is
+  read, as clojure.main's REPL does. PROMPT is called where one is due, at the start of a
+  line, and WAITING when the rest of a form has to be waited for. Returns :quit at a
+  :repl/quit or :exit, which ends the session: a reliable gesture that works in any
+  terminal, unlike ^D (some terminals/editors don't deliver it as EOF)."
+  [reader prompt waiting]
+  ;; by name: clojure.main loads on first use (ns.ss), and this namespace is always there
+  (let [skip-whitespace (requiring-resolve 'clojure.main/skip-whitespace)
+        skip-if-eol (requiring-resolve 'clojure.main/skip-if-eol)]
+    (loop []
+      (case (skip-whitespace reader)
+        :stream-end nil
+        :line-start (do (prompt) (recur))
+        (let [[text _ _ error] (-read-source reader false waiting)]
+          (if (#{":repl/quit" ":exit"} text)
+            :quit
+            (do (skip-if-eol reader)
+                (repl-eval-print! text error)
+                (when (.atLineStart reader) (prompt))
+                (recur))))))))
+
 (defn- repl-loop []
-  (loop [read-entry (repl-entry-reader)]
-    (let [form (read-entry)]
-      (when form
-        (cond
-          (repl-quit? form)
-          nil
-          ;; an entry the editor submitted blank, or abandoned with ^C
-          (str/blank? form)
-          (recur read-entry)
-          :else
-          (do (repl-eval-entry! form)
-              (recur read-entry)))))))
+  (if-let [read-entry (repl-editor)]
+    (loop []
+      (when-let [entry (read-entry)]
+        (when-not (repl-run-forms! (__string-reader entry) (fn []) nil)
+          (recur))))
+    (do (repl-prompt)
+        ;; someone is typing: show that the form goes on
+        (repl-run-forms! *in* repl-prompt
+                         (when (System/console) (fn [] (print "... ") (flush)))))))
 
 (defn- repl-session []
   ;; REPL-driven development: trace by default so an uncaught error in evaluated
@@ -728,6 +692,7 @@
       (with-bindings {#'clojure.core/*repl* true
                       #'clojure.core/*1 nil #'clojure.core/*2 nil
                       #'clojure.core/*3 nil #'clojure.core/*e nil}
+        (apply require @(requiring-resolve 'clojure.main/repl-requires))
         (repl-loop)))))
 
 ;; `jolt watch` (#1968): run a program, or a REPL, and reload the namespaces
@@ -1581,10 +1546,10 @@
     ;; same jolt.host/run-expr-string.
     "-e"
     (do (apply-project! (resolve-current))
-        (eval-expr-string (first more) (rest more) true))
+        (eval-expr-string (first more) (rest more)))
     "-"
     (do (apply-project! (resolve-current))
-        (eval-expr-string "-" more false))
+        (jolt.host/run-expr-string nil (vec (drop-end-of-options more))))
     "-m"           (cmd-run (cons "-m" more))
     ("-f" "--file") (cmd-run (cons cmd more))
     (run-other cmd more)))

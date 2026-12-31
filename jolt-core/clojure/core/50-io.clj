@@ -27,6 +27,10 @@
   (-read-edn [rdr make eof-error? eof-value]
     "Next form of EDN, as clojure.edn/read has it: make is called with the tag and the
     element of each tagged one, for its value.")
+  (-read-source [rdr blank? waiting]
+    "Next form as text for the host to compile, [text line column error], nil at end of input.
+    BLANK? takes the blank text after the form too; WAITING, a function or nil, is called
+    each time the rest of the form has to be waited for.")
   (-read+string [rdr eof-error? eof-value]
     "As -read-form, plus the text consumed, trimmed as String.trim does: [form text]."))
 
@@ -42,6 +46,7 @@
     (-read-form [_ eof-error? eof-value] (__text-read-form t eof-error? eof-value))
     (-read-edn [_ make eof-error? eof-value]
       (__text-read-edn t make eof-error? eof-value))
+    (-read-source [_ blank? waiting] (__text-read-source t blank? waiting))
     (-read+string [_ eof-error? eof-value] (__text-read+string t eof-error? eof-value))
     clojure.lang.LineNumberingPushbackReader
     (read [_] (__text-read-char t))

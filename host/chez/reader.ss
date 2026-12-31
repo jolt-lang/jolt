@@ -1009,15 +1009,19 @@
 ;; one source string — keep a cursor and count newlines only over the delta
 ;; (O(n) total, not O(n^2)). A different string or a backward index resets it.
 (define rdr-pos-cursor (sa-make-fresh-parameter #f))   ; #f | (vector s i line col)
+;; The cursor at the start of S: line 1, column 1, unless S is a piece of a longer text,
+;; which rdr-piece then holds the start of in the same way.
+(define rdr-piece (sa-make-fresh-parameter #f))
+(define (rdr-text-start s)
+  (let ((p (rdr-piece)))
+    (if (and p (eq? (vector-ref p 0) s)) p (vector s 0 1 1))))
 (define (rdr-line-col-at s i)
   (let* ((n (string-length s))
          (cur (rdr-pos-cursor))
-         (reuse (and (vector? cur) (eq? (vector-ref cur 0) s)
-                     (fx<=? (vector-ref cur 1) i)))
-         (k0 (if reuse (vector-ref cur 1) 0))
-         (l0 (if reuse (vector-ref cur 2) 1))
-         (c0 (if reuse (vector-ref cur 3) 1)))
-    (let loop ((k k0) (line l0) (col c0))
+         (from (if (and (vector? cur) (eq? (vector-ref cur 0) s) (fx<=? (vector-ref cur 1) i))
+                   cur
+                   (rdr-text-start s))))
+    (let loop ((k (vector-ref from 1)) (line (vector-ref from 2)) (col (vector-ref from 3)))
       (if (fx>=? k i)
           (begin (rdr-pos-cursor (vector s k line col)) (values line col))
           (if (rdr-line-end-at? s k n)
@@ -3064,16 +3068,18 @@
        (if edn? jolt-nil (jolt-hash-map rdr-kw-clj-line line rdr-kw-clj-column col))
        0))))
 
-;; Is E an EOF read error — bare, or the cause of a ReaderException?
+;; The data of the read error E is — bare, or the cause of a ReaderException — or #f.
+(define (rdr-error-data e)
+  (let ((v (jolt-unwrap-throw e)))
+    (rdr-read-error-of
+      (if (and (jolt-ex-info-record? v)
+               (member (jolt-ex-info-record-class-name v)
+                       '("clojure.lang.LispReader$ReaderException"
+                         "clojure.lang.EdnReader$ReaderException")))
+          (jolt-ex-info-record-cause v)
+          v))))
 (define (rdr-eof-error? e)
-  (let* ((v (jolt-unwrap-throw e))
-         (v (if (and (jolt-ex-info-record? v)
-                     (member (jolt-ex-info-record-class-name v)
-                             '("clojure.lang.LispReader$ReaderException"
-                               "clojure.lang.EdnReader$ReaderException")))
-                (jolt-ex-info-record-cause v)
-                v))
-         (d (rdr-read-error-of v)))
+  (let ((d (rdr-error-data e)))
     (and d (eq? (jolt-get d rdr-kw-err-kind jolt-nil) rdr-kw-eof-kind))))
 
 ;; THUNK as a read of data under the origin O; as clojure.edn's when EDN is rdr-edn-mode's
@@ -3174,6 +3180,20 @@
                       form))))))
     (else (value o (lambda () form)))))
 
+;; The look for a form off a stream, which is left standing past it: START is rdr-read-off's.
+;; -> #(form o k stand! unmoved?), FORM as rdr-look has it.
+(define (rdr-look-off start edn eof-error?)
+  (let-values (((o more! waits? stand! unmoved?) (start)))
+    (let*-values (((form o)
+                   (if more!
+                       (rdr-arrive o more! waits? stand! edn eof-error?)
+                       (rdr-call-standing (lambda () o) stand! edn
+                         (lambda () (values (rdr-look o #f edn eof-error?) o)))))
+                  ((k peek?) (if (rdr-eof? form)
+                                 (values (string-length (vector-ref o 0)) #t)
+                                 (rdr-stop o))))
+      (stand! o k peek?)
+      (vector form o k stand! unmoved?))))
 ;; ONE form off a stream, as data. LOCKED runs a thunk with the stream to itself: START,
 ;; the look for the form, and what leaves the stream standing past it. The value is made
 ;; after that, as the program's code may well wait for another thread that reads.
@@ -3185,19 +3205,7 @@
 ;; rdr-under's; EOF-ERROR? makes the end of the input an error. RESULT is called with the
 ;; value, whether there was one, and the origin and index that rdr-taken answers the text for.
 (define (rdr-read-off locked start edn eof-error? result)
-  (define (look)
-    (let-values (((o more! waits? stand! unmoved?) (start)))
-      (let*-values (((form o)
-                     (if more!
-                         (rdr-arrive o more! waits? stand! edn eof-error?)
-                         (rdr-call-standing (lambda () o) stand! edn
-                           (lambda () (values (rdr-look o #f edn eof-error?) o)))))
-                    ((k peek?) (if (rdr-eof? form)
-                                   (values (string-length (vector-ref o 0)) #t)
-                                   (rdr-stop o))))
-        (stand! o k peek?)
-        (vector form o k stand! unmoved?))))
-  (let* ((found (locked look))
+  (let* ((found (locked (lambda () (rdr-look-off start edn eof-error?))))
          (form (vector-ref found 0)) (o (vector-ref found 1)) (k (vector-ref found 2)))
     (cond
       ((rdr-eof? form) (result jolt-nil #f o k))
@@ -3758,23 +3766,60 @@
 ;; what the read took, as read+string has it: with captureString before the read, and
 ;; getString after it. EDN and EOF-ERROR? are rdr-read-off's.
 (define (txr-read t edn eof-error? text? result)
-  (define (start)
-    (let ((captured (if text? '() (txr-capture t))) (stood '()))
-      (when (txr-closed? t)
-        (jolt-throw (rdr-reader-exception (txr-origin t)
-                                          (jolt-host-throwable "java.io.IOException" "Stream closed") edn)))
-      (values (txr-origin t) (txr-more! t) (lambda () (not (txr-seam txr-seam-ready)))
-              (lambda (o k peek?)
-                (txr-capture-set! t captured)
-                (txr-stand! t o k peek?)
-                (set! stood (txr-place t)))
-              (lambda () (for-all eqv? stood (txr-place t))))))
-  (rdr-read-off (lambda (thunk) (txr-locked t (thunk))) start edn eof-error?
+  (rdr-read-off (lambda (thunk) (txr-locked t (thunk)))
+                (lambda () (txr-start-look t edn (if text? '() (txr-capture t))))
+                edn eof-error?
     (lambda (v found? o k)
       (when text? (txr-capture-set! t #f))
       (result v found? (if text? (jstring-trim (fold-line-endings (rdr-taken o k))) "")))))
+;; What rdr-read-off's START answers for a look at T, CAPTURED being what captureString has
+;; kept before it.
+(define (txr-start-look t edn captured)
+  (define stood '())
+  (when (txr-closed? t)
+    (jolt-throw (rdr-reader-exception (txr-origin t)
+                                      (jolt-host-throwable "java.io.IOException" "Stream closed") edn)))
+  (values (txr-origin t) (txr-more! t) (lambda () (not (txr-seam txr-seam-ready)))
+          (lambda (o k peek?)
+            (txr-capture-set! t captured)
+            (txr-stand! t o k peek?)
+            (set! stood (txr-place t)))
+          (lambda () (for-all eqv? stood (txr-place t)))))
 ;; What moves when T is read.
 (define (txr-place t) (list (txr-text t) (txr-at t) (txr-pos t) (txr-ahead t) (txr-pushed t)))
+;; Take the blank text T stands before. An owed \n is part of it.
+(define (txr-skip-blank! t)
+  (let ((c (txr-read-char t)))
+    (cond ((eqv? c -1) (void))
+          ((rdr-ws? (integer->char c)) (txr-skip-blank! t))
+          (else (txr-unread-char! t c)))))
+;; The next form off T as text for the compiler to read, or nil when there is no other:
+;; [text line column error], where LINE and COLUMN are the text's in the stream and ERROR
+;; nil or the read error the look for the form ended in, which reading the text raises again.
+;; T is left where a read of the form leaves it, past the blank text after it when BLANK?.
+;; WAITING is nil or a function called each time the rest of a form has to be waited for.
+(define (txr-read-source t blank? waiting)
+  (define text "")
+  (define (start)
+    (let-values (((o more! waits? stand! unmoved?) (txr-start-look t #f (txr-capture t))))
+      (values o
+              (and more! (lambda ()
+                           (when (and (not (jolt-nil? waiting)) (waits?)) (jolt-invoke waiting))
+                           (more!)))
+              waits?
+              (lambda (o k peek?) (set! text (rdr-taken o k)) (stand! o k peek?))
+              unmoved?)))
+  (txr-locked t
+    (txr-skip-blank! t)
+    (let* ((at (txr-origin t))
+           (found #f)
+           (error (jolt-catch-when (e ((rdr-error-data e) e))
+                    (set! found (rdr-look-off start #f #f))
+                    jolt-nil)))
+      (when (jolt-truthy? blank?) (txr-skip-blank! t))
+      (if (and found (rdr-eof? (vector-ref found 0)))
+          jolt-nil
+          (jolt-vector text (vector-ref at 2) (vector-ref at 3) error)))))
 
 (define (txr-read-form t eof-error? eof-value)
   (txr-read t #f (jolt-truthy? eof-error?) #f (lambda (v found? text) (if found? v eof-value))))
@@ -3789,11 +3834,19 @@
       (let ((s (txr-captured t))) (txr-capture-set! t #f) s)
       jolt-nil))
 
-(def-var! "clojure.core" "__stdin-reader" (lambda () (make-text-reader "" #t)))
+;; A reader of standard input that has read nothing yet. *in* is over the first one made
+;; (50-io.clj), which is txr-of-stdin.
+(define txr-of-stdin #f)
+(def-var! "clojure.core" "__stdin-reader"
+  (lambda ()
+    (let ((t (make-text-reader "" #t)))
+      (unless txr-of-stdin (set! txr-of-stdin t))
+      t)))
 (def-var! "clojure.core" "__text-reader"
   (lambda (s)
     (make-text-reader (if (string? s) s (jolt-cast-throw s "java.lang.String" (jolt-null-invoke "String.length()" "s")))
                       #f)))
+(def-var! "clojure.core" "__text-read-source" txr-read-source)
 (def-var! "clojure.core" "__text-read-char" txr-read-char)
 (def-var! "clojure.core" "__text-unread"
   (lambda (t c)

@@ -385,6 +385,9 @@
     "clojure.core/__print1"
     ;; load-reader (compile-eval.ss) drains its reader through slurp
     "clojure.core/slurp"
+    ;; *in* reads standard input through these (reader.ss), which the host defines
+    "clojure.core/__stdin-read-line" "clojure.core/__stdin-read-chunk"
+    "clojure.core/__stdin-ready?"
     ;; the multimethod dispatch cache resolves the hierarchy value per call
     ;; (mm-current-hierarchy, multimethods.ss); mm-prefers? walks parents
     "clojure.core/global-hierarchy" "clojure.core/parents"
