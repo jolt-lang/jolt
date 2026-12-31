@@ -912,8 +912,9 @@
        (= :const (:op (second arg-nodes))) (keyword? (:val (second arg-nodes)))))
 
 ;; A deftype method's own field, by its place in the type: (__deftype-slot this
-;; :f I N) (__deftype-mutable-slot for a mutable field) and (__deftype-slot-set!
-;; this :f I N v), as the deftype macro writes them (30-macros.clj deftype-method-clause). The read is the per-arity slot
+;; :f I N) (__deftype-mutable-slot for a mutable field), as the deftype macro writes
+;; the reads (30-macros.clj deftype-field-bind), and (__deftype-slot-set! this :f I N
+;; v), a set! of one (jolt.analyzer write-place). The read is the per-arity slot
 ;; accessor itself, guarded by the descriptor the site cached once it checked the
 ;; layout (records-dispatch.ss jrec-own-slot-miss) -- a field reference in a
 ;; method body is a getfield on the JVM, and through jrec-own-field it was three

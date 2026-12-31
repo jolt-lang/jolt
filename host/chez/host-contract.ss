@@ -1077,17 +1077,13 @@
 ;; is `x` a non-empty list FORM whose head is the unqualified symbol `nm`?
 ;; Detect a (unquote …) / (unquote-splicing …) form in a syntax-quote template.
 ;; Any seq counts, not just a proper list: a macro that builds the template with
-;; map/for (e.g. deftype's rewrite-set) yields a LAZY seq, and its ~unquotes must
-;; still be recognized.
+;; map/for yields a LAZY seq, and its ~unquotes must still be recognized.
 ;; head symbol matches name nm, bare or clojure.core-qualified — the reader
 ;; produces clojure.core/unquote(-splicing) for ~/~@ (JVM parity), and this is
 ;; only used to spot those heads in syntax-quote templates.
-;; hc-list?, not cseq?: a macro that REBUILDS a template — deftype's rewrite-body
-;; maps over the method body to rewrite mutable-field reads — hands back a lazy
-;; seq, and a ~ inside it must still read as an unquote. Testing cseq? only meant
-;; those templates lowered their (unquote x) as an ordinary list call, so a
-;; deftype method's `(= ~a ~b) came out as (clojure.core/= (clojure.core/unquote
-;; a) …) — which is what broke core.match, whose pattern types are deftypes. The
+;; hc-list?, not cseq?: a macro that REBUILDS a template, mapping over the body it
+;; is given, hands back a lazy seq, and a ~ inside it must still read as an unquote:
+;; testing cseq? only would lower its (unquote x) as an ordinary list call. The
 ;; JVM's isUnquote is likewise a plain ISeq + head check.
 (define (hc-head-is? x nm)
   (and (hc-list? x)
