@@ -7,17 +7,19 @@
 ;; (vendor/irregex/irregex.scm), redefined globally so it wins over the vendored
 ;; one at load time.  The changes are marked "jolt #1062" and are these: the
 ;; `look-behind` arm gains an O(1) fast path for single-character bodies and a
-;; width-bounded rescan for wider ones; the symbol arm gains the zero-width
-;; `%look-behind-end` assertion that bounded rescan needs, and a direct compilation
+;; width-bounded rescan for wider ones, with the zero-width `%look-behind-end`
+;; assertion that bounded rescan needs; the symbol arm gains a direct compilation
 ;; of the java.util.regex line anchors (host/chez/java/regex-anchors.ss).  The
 ;; repetition arms (`*`, `*?`, `+`, `**`, `**?`) are marked "jolt-0e5k": a body
 ;; that can match empty no longer raises "invalid sre: empty *" or loops forever,
 ;; it runs under java.util.regex's zero-length-iteration rule (see %iterate below).
 ;; Those arms also memoize failed loop decisions, as the JVM's Loop does, so
 ;; nested quantifiers stop taking exponential time (jolt-yqr, %loop-memo-plan),
-;; and compile a counted body once rather than on every iteration. The file
-;; ends with a copy of irregex's `cset-union` whose merge keeps a char set
-;; sorted (jolt-t16).
+;; and compile a counted body once rather than on every iteration. The `backref`
+;; and `submatch` arms are marked "jolt:": references that ignore case as
+;; java.util.regex does, and a group a reference inside it reads. The file ends
+;; with a copy of irregex's `cset-union` whose merge keeps a char set sorted
+;; (jolt-t16), and a `sre-length-ranges` that measures nothing.
 ;;
 ;; Why: the vendored `look-behind` compiles its body as `(* any) X eos` against a
 ;; chunk wrapped to end at the current position, so it rescans from the chunk
@@ -55,12 +57,6 @@
 ;; window is the body's own width and never grows with the input.  Never read by
 ;; matching code.
 (define %look-behind-window 0)
-
-;; jolt #1062 / drg-bba2: the target end position for the innermost look-behind
-;; currently evaluating its body.  Bound around the body's evaluation so the
-;; zero-width `%look-behind-end` assertion can pin the body's end back to i even
-;; when the wrapped chunk was widened past i to let a nested look-around read.
-(define %look-behind-target 0)
 
 ;; An UPPER BOUND, in code units, on how many units an SRE body can consume — or
 ;; #f when the body is unbounded or its width is not statically known.  A
@@ -274,9 +270,9 @@
 (define (%memo-slot matches) (fx- (vector-length matches) 4))
 (define (%cells-slot matches) (fx- (vector-length matches) 3))
 
-;; A cell is an index into the attempt's cell vector, numbered when the pattern
-;; is compiled (%new-cell!); the vector grows to take a cell compiled later (a
-;; counted body is compiled on first use).
+;; A cell is an index into the attempt's cell vector, numbered from 0 within its
+;; pattern as that is compiled (new-cell! in sre->procedure); the vector grows to
+;; take a cell compiled later (a counted body is compiled on first use).
 (define (%cell-ref matches k)
   (let ((v (vector-ref matches (%cells-slot matches))))
     (and (vector? v) (fx< k (vector-length v)) (vector-ref v k))))
@@ -291,11 +287,9 @@
           (vector-set! w k x)
           (vector-set! matches slot w)))))
 
-(define %cell-counter 0)
+;; Held to number a cell: two threads can compile one pattern's counted bodies at
+;; the same time.
 (define %cell-mutex (make-mutex))
-(define (%new-cell!)
-  (with-mutex %cell-mutex
-    (let ((k %cell-counter)) (set! %cell-counter (fx+ k 1)) k)))
 
 (define (%iterate cell body cnk init src str i end matches fail)
   (let ((old (%cell-ref matches cell)))
@@ -435,6 +429,57 @@
   (and (not backref?) (> count 0)
        (vector ids count)))
 
+;; What a reference compares characters with. java.util.regex takes two for the same
+;; under CASE_INSENSITIVE when their fold keys are one (regex-translate.ss), or,
+;; without UNICODE_CASE, which the translator marks `ascii`, when both are the same
+;; ASCII letter.
+(define (%ref-char=? sre ci?)
+  (define (ascii-letter-case c) (if (char<=? #\A c #\Z) (char-downcase c) c))
+  (define (same-by key) (lambda (a b) (or (char=? a b) (char=? (key a) (key b)))))
+  (cond ((not (or ci? (eq? (car sre) 'backref-ci))) char=?)
+        ((pair? (cddr sre)) (same-by ascii-letter-case))
+        (else (same-by jr-fold-key))))
+(define (%same-text? same? s j str i n)
+  (or (eqv? n 0)
+      (and (same? (string-ref s j) (string-ref str i))
+           (%same-text? same? s (+ j 1) str (+ i 1) (- n 1)))))
+
+;; The number of the group a backref names: by number, or by name in NAMES.
+(define (%ref-group sre names)
+  (cond ((number? (cadr sre)) (cadr sre))
+        ((assq (cadr sre) names) => cdr)
+        (else (error "unknown backreference" (cadr sre)))))
+;; Does an SRE of SRES refer to group n?
+(define (%refers-to? n names sres)
+  (exists (lambda (x)
+            (and (pair? x)
+                 (if (memq (car x) '(backref backref-ci))
+                     (eqv? n (%ref-group x names))
+                     (and (list? x) (%refers-to? n names (cdr x))))))
+          sres))
+
+;; java.util.regex records a group's start together with its end, as the group closes,
+;; so a reference inside the group reads what it last matched: (a|b\1)+ takes all of
+;; "aba". irregex records the start as the group opens. A group read from inside keeps
+;; its start in the cell START until this, the step that closes it.
+(define (%close-group n start next)
+  (define (record! matches start-source start end-source end)
+    (irregex-match-start-chunk-set! matches n start-source)
+    (irregex-match-start-index-set! matches n start)
+    (irregex-match-end-chunk-set! matches n end-source)
+    (irregex-match-end-index-set! matches n end))
+  (lambda (cnk init src str i end matches fail)
+    (let ((opened (%cell-ref matches start))
+          (old-start-source (%irregex-match-start-chunk matches n))
+          (old-start (%irregex-match-start-index matches n))
+          (old-end-source (%irregex-match-end-chunk matches n))
+          (old-end (%irregex-match-end-index matches n)))
+      (record! matches (car opened) (cdr opened) src i)
+      (next cnk init src str i end matches
+            (lambda ()
+              (record! matches old-start-source old-start old-end-source old-end)
+              (fail))))))
+
 (define %memo-threshold 512)
 
 (define (%memo-wrap plan id decide)
@@ -473,6 +518,11 @@
   (define (memoize node decide)
     (let ((id (and plan (hashtable-ref (vector-ref plan 0) node #f))))
       (if id (%memo-wrap plan id decide) decide)))
+  (define cells 0)
+  (define (new-cell!)
+    (with-mutex %cell-mutex
+      (let ((k cells)) (set! cells (fx+ k 1)) k)))
+  (define backref? (sre-has-backref? sre))
   (define root
   (let lp ((sre sre)
            (n 1)
@@ -565,7 +615,7 @@
                ;; memoized when %loop-memo-plan says it may be.
                (let* ((x (sre-sequence (cdr sre)))
                       (nullable? (%sre-nullable? x))
-                      (cell (%new-cell!)))
+                      (cell (new-cell!)))
                  (letrec*
                      ((more
                        (memoize sre
@@ -579,7 +629,7 @@
             ((*?)
              (let* ((x (sre-sequence (cdr sre)))
                     (nullable? (%sre-nullable? x))
-                    (cell (%new-cell!)))
+                    (cell (new-cell!)))
                ;; lazy: what follows first, then one more iteration.
                (letrec*
                    ((try
@@ -595,7 +645,7 @@
             ((+)
              (let* ((x (sre-sequence (cdr sre)))
                     (nullable? (%sre-nullable? x))
-                    (cell (%new-cell!)))
+                    (cell (new-cell!)))
                ;; the first iteration is required; after it, `more` as for `*`.
                (letrec*
                    ((more
@@ -633,7 +683,7 @@
                       (to (caddr sre))
                       (x (sre-sequence (cdddr sre)))
                       (nullable? (%sre-nullable? x))
-                      (cell (%new-cell!)))
+                      (cell (new-cell!)))
                  (define (enter b cnk init src str i end matches fail)
                    (if nullable?
                        (%iterate cell b cnk init src str i end matches fail)
@@ -687,7 +737,7 @@
                       (to (caddr sre))
                       (x (sre-sequence (cdddr sre)))
                       (nullable? (%sre-nullable? x))
-                      (cell (%new-cell!)))
+                      (cell (new-cell!)))
                  (define (enter b cnk init src str i end matches fail)
                    (if nullable?
                        (%iterate cell b cnk init src str i end matches fail)
@@ -784,15 +834,16 @@
                   ;; legitimately read PAST i, so widen the wrapped chunk to
                   ;; i + EXT and terminate the body with the zero-width
                   ;; `%look-behind-end` assertion instead of `eos`: it pins the
-                  ;; body's end back to i without consuming, so it never demands
-                  ;; characters that need not exist.  EXT is #f when the inner
-                  ;; reach is unbounded, in which case the body gets the whole
-                  ;; chunk (correct, but O(position) to rescan).
+                  ;; body's end back to i, which its cell holds, without
+                  ;; consuming, so it never demands characters that need not
+                  ;; exist.  EXT is #f when the inner reach is unbounded, in
+                  ;; which case the body gets the whole chunk (correct, but
+                  ;; O(position) to rescan).
                   (let* ((ext (%sre-lookbehind-ext (cadr sre)))
                          (maxlen (%sre-max-length (cadr sre)))
-                         (pin? (not (and (number? ext) (= ext 0))))
-                         (suffix (if pin?
-                                     (append (cdr sre) (list '%look-behind-end))
+                         (end-cell (and (not (eqv? ext 0)) (new-cell!)))
+                         (suffix (if end-cell
+                                     (append (cdr sre) `((%look-behind-end ,end-cell)))
                                      (append (cdr sre) '(eos))))
                          (check
                           (lp (sre-sequence (cons '(* any) suffix))
@@ -819,17 +870,23 @@
                                            (else (wrap-end-chunker cnk src i))))
                                (str* ((chunker-get-str cnk*) (car init)))
                                (end* ((chunker-get-end cnk*) (car init)))
-                               (saved %look-behind-target)
                                (ok (begin
-                                     (set! %look-behind-target i)
+                                     (when end-cell (%cell-set! matches end-cell i))
                                      ((if (eq? (car sre) 'look-behind)
                                           (lambda (x) x) not)
                                       (check cnk* init (car init) str* i* end*
                                              matches (lambda () #f))))))
-                          (set! %look-behind-target saved)
                           (if ok
                               (next cnk init src str i end matches fail)
                               (fail)))))))))
+            ((%look-behind-end)
+             ;; jolt #1062 / drg-bba2: true where the look-behind it ends is
+             ;; standing, the position in its cell.
+             (let ((end-cell (cadr sre)))
+               (lambda (cnk init src str i end matches fail)
+                 (if (eqv? i (%cell-ref matches end-cell))
+                     (next cnk init src str i end matches fail)
+                     (fail)))))
             ((atomic)
              (let ((once
                     (lp (sre-sequence (cdr sre))
@@ -872,13 +929,10 @@
                            (lambda () (fail cnk init src str i end matches fail2)))
                      ))))))
             ((backref backref-ci)
-             (let ((n (cond ((number? (cadr sre)) (cadr sre))
-                            ((assq (cadr sre) names) => cdr)
-                            (else (error "unknown backreference" (cadr sre)))))
-                   (compare (if (or (eq? (car sre) 'backref-ci)
-                                    (flag-set? flags ~case-insensitive?))
-                                string-ci=?
-                                string=?)))
+             ;; jolt: %ref-char=? for irregex's string-ci=?, and no copy of
+             ;; either text to compare.
+             (let ((n (%ref-group sre names))
+                   (same? (%ref-char=? sre (flag-set? flags ~case-insensitive?))))
                (lambda (cnk init src str i end matches fail)
                  (let ((s (irregex-match-substring matches n)))
                    (if (not s)
@@ -893,15 +947,13 @@
                          (cond
                           ((<= len (- end i))
                            (cond
-                            ((compare (substring s j (string-length s))
-                                      (substring str i (+ i len)))
+                            ((%same-text? same? s j str i len)
                              (next cnk init src str (+ i len) end matches fail))
                             (else
                              (fail))))
                           (else
                            (cond
-                            ((compare (substring s j (+ j (- end i)))
-                                      (substring str i end))
+                            ((%same-text? same? s j str i (- end i))
                              (let ((src2 ((chunker-get-next cnk) src)))
                                (if src2
                                    (lp src2
@@ -916,6 +968,13 @@
             ((dsm)
              (lp (sre-sequence (cdddr sre)) (+ n (cadr sre)) flags next))
             (($ submatch)
+             (if (and backref? (%refers-to? n names (cdr sre)))
+                 ;; jolt: a group a reference inside it reads; see %close-group.
+                 (let* ((start (new-cell!))
+                        (body (lp (sre-sequence (cdr sre)) (+ n 1) flags
+                                  (%close-group n start next))))
+                   (lambda (cnk init src str i end matches fail)
+                     (%iterate start body cnk init src str i end matches fail)))
              (let ((body
                     (lp (sre-sequence (cdr sre))
                         (+ n 1)
@@ -945,7 +1004,7 @@
                             matches n old-source)
                            (irregex-match-start-index-set!
                             matches n old-index)
-                           (fail)))))))
+                           (fail))))))))
             ((=> submatch-named)
              (rec `(submatch ,@(cddr sre))))
             (else
@@ -1067,16 +1126,6 @@
                    (fail))))))
         ((epsilon)
          next)
-        ((%look-behind-end)
-         ;; jolt #1062 / drg-bba2: zero-width assertion that succeeds only when the
-         ;; current position equals the look-behind's target end.  The target is
-         ;; set around the body's evaluation (%look-behind-target), letting a
-         ;; look-behind body's end be pinned to i while its chunk is widened past i
-         ;; so a nested look-around can read there.
-         (lambda (cnk init src str i end matches fail)
-           (if (= i %look-behind-target)
-               (next cnk init src str i end matches fail)
-               (fail))))
         (else
          ;; jolt #1062: java.util.regex's line anchors (host/chez/java/
          ;; regex-anchors.ss).  Each is decidable from the unit before the position
@@ -1195,3 +1244,10 @@
          (else (union-range (cdr a)
                             (cons (char-ranges-union a-range b-range) (cdr b))
                             res))))))))
+
+;; irregex measures each SRE it compiles, for `irregex-lengths`, and will not measure a
+;; reference to a group that has not closed before it: \1 inside group 1, ahead of it,
+;; or after the look-ahead that holds it. java.util.regex takes them all. Nothing here
+;; wants the lengths, so none are kept, and asking for one is an error.
+(define (sre-length-ranges sre . names) #f)
+(define (irregex-lengths irx) (error 'irregex-lengths "irregex's lengths are not kept"))

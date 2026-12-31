@@ -172,6 +172,7 @@
 ;; then the bytes go into the port, and the port is flushed.
 (define (zout-write self z . args)
   (define (finished-check)
+    (when (zipout? (zout-extra z)) (zipout-ensure-open z))
     (when (deflater-finished? (zout-codec z))
       (zip-throw "java.io.IOException" "write beyond end of stream")))
   (define (put . xs)

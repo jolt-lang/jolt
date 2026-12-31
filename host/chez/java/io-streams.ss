@@ -155,36 +155,54 @@
 ;; (catch java.io.IOException …) can see and which prints with no class on it.
 ;; A piped stream does not close its port (it marks the shared pipe), so this
 ;; leaves those to pipe-read!'s own "Pipe closed".
-;; ByteArrayInputStream.close does nothing: the array reads on. A BufferedInputStream
-;; over one works its port, so closing that leaves the port open and gives the
-;; wrapper alone a closed one. A DataInputStream closes the stream it was made over
-;; and is as readable as that then is; what it refuses it refuses as that stream does.
+;; ByteArrayInputStream.close does nothing: the array reads on.
 (define byte-array-port-name "java.io.ByteArrayInputStream")
-(define data-source-slot 12)
 (define (open-byte-array-port bv)
   (let ((p (open-bytevector-input-port bv))) (set-port-name! p byte-array-port-name) p))
 (define (byte-array-port? p) (eq? (port-name p) byte-array-port-name))
+;; Slot 12: the stream a BufferedInputStream or a DataInputStream was made over, where
+;; it reads that stream's port. Closing goes on to that stream's own close, which does
+;; what closing the port would not: it tells a pipe's writer, closes a file's channel,
+;; runs a program's method. A BufferedInputStream does that once and is closed itself,
+;; whatever the wrapped stream does; a DataInputStream is as readable as the wrapped
+;; one is after it.
+(define wrapped-slot 12)
+(define (in-stream-wrapped self)
+  (let ((st (jhost-state self))) (and (fx>? (vector-length st) wrapped-slot) (vector-ref st wrapped-slot))))
+;; An in-stream over WRAPPED that reads PORT: slots 0 to 2 as make-in-stream has them.
+(define (make-in-stream-over wrapped port markable mark-at)
+  (let ((st (make-vector (fx+ wrapped-slot 1) #f)))
+    (vector-set! st 0 port)
+    (vector-set! st 1 markable)
+    (vector-set! st 2 mark-at)
+    (vector-set! st wrapped-slot wrapped)
+    (make-jhost "in-stream" st)))
 (define closed-byte-port (let ((p (open-bytevector-input-port (bytevector)))) (close-port p) p))
-(define (close-over-byte-array! self)
-  (let* ((st (jhost-state self))
-         (source (and (fx>? (vector-length st) data-source-slot) (vector-ref st data-source-slot))))
-    (cond (source (record-method-dispatch source "close" jolt-nil)
-                  (vector-set! st 0 (vector-ref (jhost-state source) 0)))
-          ((not (equal? (stream-class self) "java.io.ByteArrayInputStream"))
-           (vector-set! st 0 closed-byte-port)))))
+(define (in-stream-close-wrapped! self wrapped)
+  (let ((st (jhost-state self)))
+    (cond ((data-in-stream? self)
+           (record-method-dispatch wrapped "close" jolt-nil)
+           (vector-set! st 0 (vector-ref (jhost-state wrapped) 0)))
+          (else
+           (vector-set! st wrapped-slot #f)
+           (vector-set! st 0 closed-byte-port)
+           (record-method-dispatch wrapped "close" jolt-nil)))))
+;; Whose checks a call meets: a DataInputStream hands its arguments on.
 (define (in-stream-origin-class self)
-  (let* ((st (jhost-state self))
-         (source (and (fx>? (vector-length st) data-source-slot) (vector-ref st data-source-slot))))
-    (if source (in-stream-origin-class source) (stream-class self))))
+  (let ((wrapped (and (data-in-stream? self) (in-stream-wrapped self))))
+    (if wrapped (in-stream-origin-class wrapped) (stream-class self))))
 (define (in-stream-live-port self)
   (let ((port (in-stream-port self)))
-    (when (port-closed? port)
-      (let ((cls (in-stream-origin-class self)))
-        (cond ((equal? cls "java.io.FileInputStream") (io-throw "Stream Closed"))
-              ((equal? cls "sun.nio.ch.ChannelInputStream")
-               (throw-jvm 'java.nio.channels.ClosedChannelException jolt-nil))
-              (else (io-throw "Stream closed")))))
+    (when (port-closed? port) (in-stream-closed-throw self))
     port))
+;; What a closed stream says, or the closed stream under an open wrapper.
+(define (in-stream-closed-throw self)
+  (let ((wrapped (in-stream-wrapped self)) (cls (stream-class self)))
+    (when (and wrapped (in-stream? wrapped)) (in-stream-live-port wrapped))
+    (cond ((equal? cls "java.io.FileInputStream") (io-throw "Stream Closed"))
+          ((equal? cls "sun.nio.ch.ChannelInputStream")
+           (throw-jvm 'java.nio.channels.ClosedChannelException jolt-nil))
+          (else (io-throw "Stream closed")))))
 
 ;; InputStream.available: how many bytes can be read without blocking. jolt
 ;; answered 0, which the JVM's contract permits ("an estimate") but which leaves
@@ -427,7 +445,9 @@
   (define (args-first?)
     (member (in-stream-origin-class self) '("java.io.FileInputStream" "sun.nio.ch.ChannelInputStream")))
   (if (and (in-stream-sequence self) (not ((in-stream-sequence self) 'current))
-           (fx=? (port-buffered (in-stream-port self)) 0))
+           (fx=? (port-buffered (in-stream-port self)) 0)
+           ;; read(null) asks the array its length before it is about the stream
+           (not (and (null? (cdr rest)) (jolt-nil? (car rest)))))
       -1
       (begin
         (when (port-closed? (in-stream-port self))
@@ -497,7 +517,9 @@
    ;; a read after close is the end of input on the JVM, not an IOException.
    (cons "close" (lambda (self)
                    (let ((p (piped-pipe self)) (sq (in-stream-sequence self)))
-                     (cond ((in-stream-ops self)
+                     (cond ((in-stream-wrapped self)
+                            => (lambda (wrapped) (in-stream-close-wrapped! self wrapped)))
+                           ((in-stream-ops self)
                             ;; the class closes; the port stays open and empty, so
                             ;; every later read reaches fill and its IOException
                             => (lambda (ops)
@@ -507,7 +529,7 @@
                               (set-port-input-size! (in-stream-port self) 0))
                            (sq (sq 'close)
                                (set-port-input-size! (in-stream-port self) 0))
-                           ((byte-array-port? (in-stream-port self)) (close-over-byte-array! self))
+                           ((byte-array-port? (in-stream-port self)) (void))
                            (else (close-port (in-stream-port self)))))
                    jolt-nil))
    (cons "connect" (lambda (self other) (pipe-connect-method self other)))
@@ -563,10 +585,12 @@
    ;; JVM throws from reset() on a stream that does not support it; answering a
    ;; silent no-op there let a caller believe it had rewound.
    (cons "mark" (lambda (self . args)
-                  (cond ((in-stream-replay self)
+                  (cond ((not (in-stream-markable? self)) (void))
+                        ((port-closed? (in-stream-port self)) (void))
+                        ((in-stream-replay self)
                          => (lambda (replay)
                               (replay 'mark (if (pair? args) (jolt-box-int (car args)) 0))))
-                        ((in-stream-markable? self)
+                        (else
                          (vector-set! (jhost-state self) 2 (port-position (in-stream-port self)))))
                   jolt-nil))
    (cons "reset" (lambda (self)
@@ -659,8 +683,10 @@
       ;; straight to the pipe: the port would hold the bytes back
       ((piped-pipe self) => (lambda (p) (pipe-write! p bv off len)))
       ((out-stream-buffer-size self) => (lambda (size) (out-stream-buffer! self size bv off len)))
-      ;; none is not written, and a closed stream is not asked for it
-      ((fx>? len 0) (put-bytevector (out-stream-live-port self) bv off len)))))
+      ;; none is not written, and only the null stream says it is closed for it
+      ((fx>? len 0) (put-bytevector (out-stream-live-port self) bv off len))
+      ((equal? (stream-class self) null-out-stream-class) (out-stream-live-port self)))))
+(define null-out-stream-class "java.io.OutputStream$1")
 ;; BufferedOutputStream.write(byte[], int, int) over a stream: what fits in the
 ;; buffer goes there, after what is in it has gone on when there is no room for
 ;; both; an array as long as the buffer or longer goes straight on, as it came.
@@ -1182,19 +1208,26 @@
                (vector-set! v (fx+ off i) (string-ref s i))))))
       (else (char-reader-read-elementwise! self buf off len)))))
 
-;; A closed Reader's JVM IOException, where the port would raise a classless error
+;; A closed Reader's IOException, for a call that may answer without asking the port.
+;; One that reads it needs none: the closed port raises the same (host-faults.ss
+;; closed-port-fault?), and close leaves nothing to hand out above it.
 (define (char-reader-live! self)
   (when (port-closed? (char-reader-port self)) (io-throw "Stream closed")))
+(define (char-reader-close! self)
+  (char-reader-mark! self #f)
+  (char-reader-replay! self '())
+  (close-port (char-reader-port self)))
 (register-host-methods! "char-reader"
   (list
    (cons "read"
          (with-charbuffer-read
          (lambda (self . rest)
-           (char-reader-live! self)
            (if (null? rest)
                (let ((c (char-reader-get-char self))) (if (eof-object? c) -1 (->num (char->integer c))))
-               (let-values (((buf off len) (reader-read-buf-args rest)))
-                 (char-reader-read-block! self buf off len))))))
+               (begin
+                 (char-reader-live! self)
+                 (let-values (((buf off len) (reader-read-buf-args rest)))
+                   (char-reader-read-block! self buf off len)))))))
    (cons "readLine" (lambda (self) (let ((l (char-reader-line self))) (if (eof-object? l) jolt-nil l))))
    (cons "lines" (lambda (self)
                    (let loop ((acc '()))
@@ -1203,16 +1236,16 @@
    (cons "ready" char-reader-ready?)
    (cons "skip" (lambda (self n)
                                  (reader-skip-check! n)
-                                 (when (> n 0) (char-reader-live! self))
                                  (let loop ((i 0) (k (jnum->exact n)))
                                    (if (or (>= i k) (eof-object? (char-reader-get-char self))) (->num i)
                                        (loop (+ i 1) k)))))
-   (cons "close" (lambda (self) (close-port (char-reader-port self)) jolt-nil))
+   (cons "close" (lambda (self) (char-reader-close! self) jolt-nil))
    (cons "markSupported" (lambda (self) #t))
    (cons "mark" (lambda (self . rest)
+                  (char-reader-live! self)
                   (char-reader-mark-set! self (if (pair? rest) (jnum->exact (car rest)) 0))
                   jolt-nil))
-   (cons "reset" (lambda (self) (char-reader-reset! self) jolt-nil))
+   (cons "reset" (lambda (self) (char-reader-live! self) (char-reader-reset! self) jolt-nil))
    (cons "toString" host-object-tostring)))
 
 ;; --- java.io.BufferedReader -------------------------------------------------
@@ -2413,12 +2446,8 @@
              (not (in-stream-replay inner))
              (not (piped-pipe inner))
              (not (in-stream-sequence inner)))
-        (let ((v (make-vector (fx+ data-source-slot 1) #f)))
-          (vector-set! v data-source-slot inner)
-          (vector-set! v 0 (vector-ref (jhost-state inner) 0))
-          (vector-set! v 1 (vector-ref (jhost-state inner) 1))
-          (vector-set! v 2 (vector-ref (jhost-state inner) 2))
-          (make-jhost "in-stream" v))
+        (let ((st (jhost-state inner)))
+          (make-in-stream-over inner (vector-ref st 0) (vector-ref st 1) (vector-ref st 2)))
         (let* ((self #f)
                (port (make-custom-binary-input-port
                        "data-source"
@@ -3719,8 +3748,9 @@
        (port-has-port-position? p)
        (port-has-set-port-position!? p)
        (guard (_ (#t #f)) (port-position p) #t)))
-;; SOURCE-AVAILABLE counts what the source's port holds and what is behind it.
-(define (make-replay-in-stream source-slot source-available)
+;; WRAPPED is the stream closed with this one, SOURCE-SLOT the port slot it is read
+;; through; SOURCE-AVAILABLE counts what the source's port holds and what is behind it.
+(define (make-replay-in-stream wrapped source-slot source-available)
   (let ((log (make-bytevector 0)) (base 0) (end 0) (pos 0) (mark-at #f) (limit 0)
         (replay-port #f) (self #f))
     (define (refill! src)
@@ -3750,49 +3780,47 @@
               n))
           (lambda () pos)
           (lambda (at) (set! pos at))
-          (lambda () (close-port src)))
+          #f)
          (lambda () (or (< pos end) (> (source-available) 0)))))
       (vector-set! (jhost-state self) 0 replay-port))
     (set! self
-      (make-jhost "in-stream"
-        (vector source-slot
-                (lambda (op arg)
-                  (case op
-                    ((mark)
-                     (unless replay-port (open-replay-port! (in-stream-port self)))
-                     (let ((at (port-position replay-port)))
-                       (bytevector-copy! log (- at base) log 0 (- end at))
-                       (set! base at)
-                       (set! mark-at at)
-                       (set! limit (max arg buffered-block-size))))
-                    ((reset)
-                     (unless mark-at (io-throw "Resetting to invalid mark"))
-                     (set-port-position! replay-port mark-at))
-                    ((available)
-                     (+ (if replay-port (+ (port-buffered replay-port) (- end pos)) 0)
-                        (source-available)))))
-                0)))
+      (make-in-stream-over wrapped source-slot
+        (lambda (op arg)
+          (case op
+            ((mark)
+             (unless replay-port (open-replay-port! (in-stream-port self)))
+             (let ((at (port-position replay-port)))
+               (bytevector-copy! log (- at base) log 0 (- end at))
+               (set! base at)
+               (set! mark-at at)
+               (set! limit (max arg buffered-block-size))))
+            ((reset)
+             (unless mark-at (io-throw "Resetting to invalid mark"))
+             (set-port-position! replay-port mark-at))
+            ((available)
+             (+ (if replay-port (+ (port-buffered replay-port) (- end pos)) 0)
+                (source-available)))))
+        0))
     self))
-;; Over a port that seeks, a fresh markable stream over the SAME port, so close
-;; reaches both like the JVM's.
+;; Over a port that seeks, that port is marked and rewound where it is.
 (for-each (lambda (n)
             (register-class-ctor! n
               (lambda (inner . _)
+                (define (inner-available)
+                  (jnum->exact (record-method-dispatch inner "available" jolt-nil)))
                 (cond
                   ((in-stream? inner)
                    (let ((p (vector-ref (jhost-state inner) 0)))
                      (stream-classed!
                        (if (port-seeks? p)
-                           (no-mark-yet! (make-in-stream-markable p))
-                           (make-replay-in-stream p (lambda () (in-stream-available inner))))
+                           (make-in-stream-over inner p #t #f)
+                           (make-replay-in-stream inner p inner-available))
                        "java.io.BufferedInputStream")))
                   ((user-in-stream? inner)
                    (let-values (((src block-held) (in-stream-source-port+held inner)))
                      (stream-classed!
-                       (make-replay-in-stream src
-                         (lambda ()
-                           (+ (port-buffered src) (block-held)
-                              (jnum->exact (record-method-dispatch inner "available" jolt-nil)))))
+                       (make-replay-in-stream inner src
+                         (lambda () (+ (port-buffered src) (block-held) (inner-available))))
                        "java.io.BufferedInputStream")))
                   ((jolt-nil? inner) (make-null-buffered-in-stream))
                   (else inner)))))
@@ -3820,7 +3848,7 @@
 (define (make-null-out-stream)
   (stream-classed!
     (make-out-stream (make-custom-binary-output-port "null" (lambda (bv start n) n) #f #f #f))
-    "java.io.OutputStream$1"))
+    null-out-stream-class))
 (register-class-statics! "java.io.InputStream" (list (cons "nullInputStream" make-null-in-stream)))
 (register-class-statics! "java.io.OutputStream" (list (cons "nullOutputStream" make-null-out-stream)))
 
@@ -5294,7 +5322,7 @@
 ;; whether the caller has already found nothing to do and waited.
 (define (pipe-check-connected! p)
   (unless (jpipe-connected? p) (io-throw "Pipe not connected")))
-(define (pipe-thread-ended? t) (and t (not (jthread-alive? (jhost-state t)))))
+(define (pipe-thread-ended? t) (and t (jthread-gone? (jhost-state t))))
 (define (pipe-check-readable! p waited?)
   (pipe-check-connected! p)
   (when (jpipe-rclosed? p) (io-throw "Pipe closed"))

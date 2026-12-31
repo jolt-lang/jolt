@@ -266,6 +266,22 @@
        (not (jch-name-in? name jch-jdk-packages))
        (not (jch-name-in? name '("clojure.lang." "sun.")))))
 
+;; The interface a fn with primitive hints implements: clojure.lang.IFn$ and a letter
+;; for each argument, four at the most, and one for the result, O, L or D and not all
+;; of them O. There are 358, so the table has no rows for them.
+(define jch-prim-fn-prefix "clojure.lang.IFn$")
+(define (jch-prim-fn-interface? name)
+  (let ((n (string-length name)) (k (string-length jch-prim-fn-prefix)))
+    (and (fx<? k n (fx+ k 6))
+         (string=? (substring name 0 k) jch-prim-fn-prefix)
+         (let loop ((i k) (prim? #f))
+           (if (fx=? i n)
+               prim?
+               (case (string-ref name i)
+                 ((#\L #\D) (loop (fx+ i 1) #t))
+                 ((#\O) (loop (fx+ i 1) prim?))
+                 (else #f)))))))
+
 ;; A row registered with NO supers (java.util.Map$Entry, a marker interface) is
 ;; still a row: only a name the table has never seen falls to the fn rule. It
 ;; used to read an empty row as absent, and a $ in the name then made the
@@ -463,7 +479,8 @@
      ;; the second one #f instead of a table
      (let ((t (jch-known-table)))
        (or (hashtable-ref t wanted #f)
-           (hashtable-ref t seg #f))))))
+           (hashtable-ref t seg #f)
+           (jch-prim-fn-interface? wanted))))))
 
 ;; Exact membership, no last-segment fallback. The fallback above is there so a
 ;; SIMPLE name answers (chez-condition-exc-class hands over "ArityException"),
@@ -471,7 +488,7 @@
 ;; fake.pkg.String, no.such.Class — read as known. A caller asking "does the host
 ;; back THIS class" rather than "have I seen this name" wants this one.
 (define (jch-known-exact? wanted)
-  (and (jch-probe-names (hashtable-ref (jch-known-table) wanted #f)) #t))
+  (and (jch-probe-names (or (hashtable-ref (jch-known-table) wanted #f) (jch-prim-fn-interface? wanted))) #t))
 
 ;; JVM spelling -> registered name, for every class the graph registers under a
 ;; name that is not its JVM spelling. A deftype/defrecord in ns rf.def-two is
@@ -500,6 +517,7 @@
   (jch-probe-names
    (cond ((hashtable-ref (jch-known-table) nm #f) nm)
          ((hashtable-ref (jch-jvm-name-table) nm #f))
+         ((jch-prim-fn-interface? nm) nm)
          (else #f))))
 
 ;; ---- the class tables --------------------------------------------------------
@@ -634,9 +652,11 @@
               (and (jch-name-in? name '("clojure.lang."))
                    (hashtable-contains? jvm-class-parents name)))
     (jch-mark-interface! name)))
-;; an interface the graph marked, or one of java.base's (jdk-interfaces.ss)
+;; an interface the graph marked, one of java.base's (jdk-interfaces.ss), or a
+;; primitive fn's
 (define (jch-interface? name)
-  (or (hashtable-ref jch-interface-set name #f) (hashtable-ref jdk-public-interfaces name #f)))
+  (or (hashtable-ref jch-interface-set name #f) (hashtable-ref jdk-public-interfaces name #f)
+      (jch-prim-fn-interface? name)))
 ;; a java.* / javax.* / com.sun.* / jdk.* name that is not an interface: a JDK
 ;; class, whether or not the graph models it (a proxy over java.util.TimerTask
 ;; extends it). The interface table covers the com.sun.* and jdk.* packages
