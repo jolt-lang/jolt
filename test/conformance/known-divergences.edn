@@ -187,7 +187,7 @@
    :check {:expr "(load-string \"(def KdRm 0) (let [l (java.util.ArrayList. [5 1 0])] (.remove l (.getRawRoot #'KdRm)) (vec l))\")"
            :jvm "[5 1]"
            :jolt "[1 0]"}
-   :note "Pass the value through a Clojure fn, (identity x), or bind it to a ^Object local, and both take the element; cast it, (int x), and both take the index. A list that such a method returned is the same case from the other side: the JVM removes the element for any argument."}
+   :note "Pass the value through a Clojure fn, (identity x), or tag it ^Object, and both take the element; cast it, (int x), and both take the index. A list that such a method returned is the same case from the other side: the JVM removes the element for any argument."}
   ;; A persistent map's entrySet is a set built from its entries (apersistent-map.ss),
   ;; so it is asked by hash; APersistentMap's own looks the key up in the map.
   {:category :host-model
@@ -1704,17 +1704,6 @@
            :jvm "55357"
            :jolt "65533"}
    :note "A pair is read whole, split across the Reader's answers or not. Pinned by the \"io / Reader and Writer ends\" rows in test/chez/corpus.edn."}
-  ;; StringWriter.write(String) appends "null" for a nil and write(char[]) throws. The
-  ;; compiler does not type ^chars and the other array hints, so the call does not say
-  ;; which of the two a nil is, and jolt takes it for the String.
-  {:category :type-hint-model
-   :behavior "(let [^chars s nil] (.write a-StringWriter s))"
-   :jvm "throws NullPointerException"
-   :jolt "writes null, as for a nil String or an unhinted nil"
-   :check {:expr "(let [w (java.io.StringWriter.) ^chars s nil] (try (.write w s) (str w) (catch NullPointerException e :npe)))"
-           :jvm ":npe"
-           :jolt "\"null\""}
-   :note "Every other java.io Writer throws NullPointerException for a nil on both."}
   ;; A FilterOutputStream made directly IS the stream it wraps (reg-ctor! in
   ;; host/chez/java/io-streams.ss), which is what lets a proxy over one inherit every
   ;; method it does not define. So an array goes on whole, where the JVM's hands its

@@ -2538,7 +2538,9 @@
               (od-punt! cctx 'prim-hint))
             (vector-set! inits (fx- slot next-slot) init-fn)
             (loop (fx+ i 1) (fx+ slot 1) pslot
-                  (cons (make-od-local nm slot kind (or (od-sym-tag bsym) (od-ctor-class-form init-form))) e))))))))
+                  (cons (make-od-local nm slot kind (or (od-sym-tag bsym) (od-ctor-class-form init-form)
+                                                        (od-array-init-class cctx e init-form)))
+                        e))))))))
 
 ;; The class form of a constructor call, (Foo. x) or (new Foo x), else #f.
 (define (od-ctor-class-form form)
@@ -2551,6 +2553,40 @@
                       ((string=? nm "new")
                        (let ((c (jolt-first (jolt-next form)))) (and (symbol-t? c) c)))
                       (else #f)))))))
+
+;; The class of the array an init makes, as the compiler types it (hints.clj
+;; core-invoke-jtype), else #f: append puts a char[]'s characters in where it puts an
+;; Object's toString. Where that hangs on the type of an expression, the compiler
+;; decides.
+(define od-array-makers
+  '(("char-array" . "[C") ("chars" . "[C") ("byte-array" . "[B") ("bytes" . "[B")
+    ("short-array" . "[S") ("shorts" . "[S") ("int-array" . "[I") ("ints" . "[I")
+    ("long-array" . "[J") ("longs" . "[J") ("float-array" . "[F") ("floats" . "[F")
+    ("double-array" . "[D") ("doubles" . "[D") ("boolean-array" . "[Z") ("booleans" . "[Z")
+    ("object-array" . "[Ljava.lang.Object;")))
+(define (od-array-init-class cctx env init)
+  (and (cseq? init) (not (empty-list-t? init))
+       (let ((h (seq-first init)) (args (cdr (seq->list init))))
+         (and (symbol-t? h)
+              (not (and (jolt-nil? (hc-sym-ns h)) (od-env-local env (symbol-t-name h))))
+              (let ((nm (symbol-t-name h)))
+                (define (of-first right?)
+                  (and (pair? args) (null? (cdr args))
+                       (let ((c (od-receiver-class cctx env (car args))))
+                         (cond ((not c) #f)
+                               ((string? c) (right? c))
+                               (else (od-punt! cctx 'array-typed))))))
+                (cond
+                  ((assoc nm od-array-makers)
+                   => (lambda (p) (and (od-core-sym? (od-cctx-actx cctx) h nm) (cdr p))))
+                  ((string=? nm "aclone")
+                   (and (od-core-sym? (od-cctx-actx cctx) h nm)
+                        (of-first (lambda (c) (and (char=? (string-ref c 0) #\[) c)))))
+                  ((string=? nm ".toCharArray")
+                   (of-first (lambda (c) (and (string=? c "java.lang.String") "[C"))))
+                  ((string=? nm "toChars")
+                   (and (member (hc-sym-ns h) '("Character" "java.lang.Character")) "[C"))
+                  (else #f)))))))
 
 (define (od-wrap-bindings base inits body-fn)
   (let ((k (vector-length inits)))
@@ -3257,6 +3293,12 @@
                    (else #f)))
          (c (and nm (resolve-class-hint nm))))
     (if (string? c) c 'unknown)))
+;; The class of the static field SYM names, System/out, as the compiler types it, or #f.
+(define (od-static-field-class sym)
+  (and (not (jolt-nil? (hc-sym-ns sym)))
+       (let* ((c (resolve-class-hint (hc-sym-ns sym)))
+              (r (and (string? c) (method-call-class c (symbol-t-name sym) #t 0))))
+         (and (string? r) r))))
 ;; The receiver's known class FQN string, 'unknown when the compiler might know
 ;; its class from a complex expression, or #f when the receiver is untyped Object.
 (define (od-receiver-class cctx env target)
@@ -3268,12 +3310,22 @@
                     (if l
                         (od-local-tag l)
                         (let* ((c (hc-resolve-cell (od-cctx-actx cctx) target)) (m (and c (var-cell-meta c))))
-                          (and (pmap? m)
-                               (let ((vt (jolt-get m od-kw-tag jolt-nil)))
-                                 (and (not (jolt-nil? vt)) vt)))))))))
+                          (if (pmap? m)
+                              (let ((vt (jolt-get m od-kw-tag jolt-nil)))
+                                (and (not (jolt-nil? vt)) vt))
+                              (and (not c) (od-static-field-class target)))))))))
        (and t (od-tag->fqn t))))
     ((od-ctor-class-form target) => od-tag->fqn)
     (else 'unknown)))
+;; Has CELL no :tag, on the var or an arglist? What it holds and what a call of it
+;; answers are Objects to the compiler then.
+(define (od-untagged-cell? cell)
+  (define (tagged? m) (and (pmap? m) (not (jolt-nil? (jolt-get m od-kw-tag jolt-nil)))))
+  (let ((m (var-cell-meta cell)))
+    (and (not (tagged? m))
+         (not (and (pmap? m)
+                   (exists (lambda (arglist) (tagged? (jolt-meta arglist)))
+                           (seq->list (jolt-seq (jolt-get m (keyword #f "arglists") jolt-nil)))))))))
 ;; True when FORM is guaranteed to have JVM static type Object or String (never
 ;; nil, primitive, array, or a narrowed tag), so StringBuilder.append(Object/String)
 ;; and String.valueOf(Object/String) cannot be ambiguous or unbox/cast.
@@ -3288,8 +3340,7 @@
               (let ((c (hc-resolve-cell (od-cctx-actx cctx) a)))
                 (and c (var-cell-defined? c) (not (macro-var? c))
                      (not (hc-cell-inline-const? c))
-                     (let ((m (var-cell-meta c)))
-                       (or (not (pmap? m)) (jolt-nil? (jolt-get m od-kw-tag jolt-nil)))))))))
+                     (od-untagged-cell? c))))))
     ((and (cseq? a) (not (empty-list-t? a)))
      (let ((h (seq-first a)))
        (and (symbol-t? h)
@@ -3307,8 +3358,7 @@
                  (and c (var-cell-defined? c) (not (macro-var? c))
                       (not (string=? (var-cell-ns c) "clojure.core"))
                       (not (hc-cell-num-ret c))
-                      (let ((m (var-cell-meta c)))
-                        (or (not (pmap? m)) (jolt-nil? (jolt-get m od-kw-tag jolt-nil)))))))))))
+                      (od-untagged-cell? c))))))))
     (else #f)))
 ;; The one-argument member the compiler emits for a receiver it knows to be a CLS
 ;; (jolt.backend-scheme.interop), as a procedure of receiver and argument, when
@@ -3321,8 +3371,15 @@
                 (member cls '("java.lang.StringBuilder" "java.lang.StringBuffer"))
                 (od-plain-ref-or-str? cctx env (car arg-forms))
                 (if (string=? cls "java.lang.StringBuilder")
-                    (lambda (t x) (sb-append! t (sb-piece x)) t)
-                    (lambda (t x) (sb-append*! t (sb-piece x)) t)))
+                    (lambda (t x) (sb-append! t (sb-object-piece x)) t)
+                    (lambda (t x) (sb-append*! t (sb-object-piece x)) t)))
+           ;; System/out and System/err
+           (and (equal? cls "java.io.PrintStream")
+                (member m '("print" "println"))
+                (od-plain-ref-or-str? cctx env (car arg-forms))
+                (let ((entry (string-append m "(Object)")))
+                  (lambda (t x)
+                    (record-method-dispatch t (host-overload-name t entry m 1) (jolt-vector x)))))
            (and (equal? cls "java.lang.String")
                 (string=? m "concat")
                 (let ((a (car arg-forms)))

@@ -760,24 +760,37 @@
   (register-method-sig! cls method #f params (if (pair? ret) (car ret) #f)))
 (define (register-static-method! cls method params ret . entry)
   (register-method-sig! cls method #t params ret)
-  (when (pair? entry) (hashtable-set! method-overload-entries (sig-entry-key cls method params) (car entry))))
+  (when (pair? entry) (register-overload-entry! cls method params (car entry))))
 ;; A static overload that behaves differently from the shim its name reaches
 ;; (String.valueOf(char[]) refusing nil) registers its own member; a call the
 ;; compiler resolves to that overload calls it (analyzer hints.clj).
 (define method-overload-entries (make-hashtable string-hash string=?))
 (define (sig-entry-key cls method params)
   (apply string-append cls "/" method (map (lambda (p) (string-append " " p)) params)))
+(define (register-overload-entry! cls method params entry)
+  (hashtable-set! method-overload-entries (sig-entry-key cls method params) entry))
 ;; ...and of an instance call whose receiver class the compiler knows, or nil: the
 ;; receiver's own row for the overload, remove(int) (host-static.ss
 ;; host-overload-name), or the jolt.host procedure the call goes through, receiver
 ;; first (Map.forEach on a jolt map, which would otherwise take Iterable's by name).
-(define (method-instance-overload-entry cls method arg-classes)
-  (let ((m (method-sig-pick cls method #f arg-classes)))
+(define (method-instance-overload-entry cls method arg-types)
+  (let* ((as (sig-entry-args cls method #f arg-types))
+         (m (and as (method-sig-pick cls method #f as))))
     (if (vector? m)
         (hashtable-ref method-overload-entries
                        (sig-entry-key (vector-ref m 0) method (vector-ref m 2)) jolt-nil)
         jolt-nil)))
 (def-var! "jolt.host" "method-instance-overload-entry" method-instance-overload-entry)
+;; The arguments' classes to pick an entry by. An argument jolt cannot type, a
+;; keyword, is an Object where the method has one overload; where it has several it
+;; may be what decides, and the call keeps the method by name, #f here.
+(define (sig-entry-args cls method static? arg-types)
+  (let ((as (seq->list (jolt-seq arg-types))))
+    (cond ((not (exists keyword? as)) arg-types)
+          ((let ((cs (method-sig-candidates cls method static? (length as))))
+             (and (pair? cs) (null? (cdr cs))))
+           (apply jolt-vector (map (lambda (a) (if (keyword? a) jolt-nil a)) as)))
+          (else #f))))
 ;; A call jolt cannot type may be one the JVM compiler resolves to an overload with
 ;; a row of its own, List.remove(int). When jolt cannot rule that out, the call
 ;; takes the row for an integer, which the JVM may have typed a primitive, and the
@@ -815,9 +828,11 @@
             ((possible? (car rows)) (vector-ref (car rows) 2))
             (else (loop (cdr rows)))))))
 (def-var! "jolt.host" "method-undecided-entry" method-undecided-entry)
-(define (method-overload-entry cls method arg-classes)
-  (let ((m (method-sig-pick cls method #t arg-classes)))
-    (cond ((vector? m)
+(define (method-overload-entry cls method arg-types)
+  (let* ((arg-classes (sig-entry-args cls method #t arg-types))
+         (m (and arg-classes (method-sig-pick cls method #t arg-classes))))
+    (cond ((not arg-classes) jolt-nil)
+          ((vector? m)
            (let ((key (sig-entry-key cls method (vector-ref m 2)))
                  (d2f (sig-d2f-suffix (vector-ref m 2) (seq->list (jolt-seq arg-classes)))))
              (or (and d2f (hashtable-ref method-overload-entries (string-append key d2f) #f))
@@ -1041,9 +1056,11 @@
           ((string=? p "boolean") (string=? a "java.lang.Boolean"))
           ((string=? a "null") #t)
           ((member a '("long" "int" "double" "float" "short" "byte" "char" "boolean")) #f)
-          (else (or (string=? p "java.lang.Object") (jch-isa? a p)
+          (else (or (string=? p "java.lang.Object") (sig-class-under? a p)
                     ;; an IFn fits a functional interface (1.12's adaptation)
                     (and (sig-fi-interface? p) (jch-isa? a "clojure.lang.IFn")))))))
+;; Is class A, one of the compiler's, P or under it?
+(define (sig-class-under? a p) (or (jch-isa? a p) (jvm-array-assignable? a p)))
 ;; The compiler's result-class question: the class (cls).method (or the static
 ;; cls/method) returns, given the compiler's classes for the arguments, or nil.
 ;; One method of that arity is the one the JVM compiles against whatever the
@@ -1069,7 +1086,7 @@
     (cond ((null? ps) better)
           ((string=? (car ps) (car qs)) (loop (cdr ps) (cdr qs) better))
           ((or (and (sig-ref-class? (car ps)) (not (sig-ref-class? (car qs))))
-               (and (sig-ref-class? (car ps)) (sig-ref-class? (car qs)) (jch-isa? (car ps) (car qs))))
+               (and (sig-ref-class? (car ps)) (sig-ref-class? (car qs)) (sig-class-under? (car ps) (car qs))))
            (loop (cdr ps) (cdr qs) #t))
           (else #f))))
 ;; The one method a call compiles against, Compiler.getMatchingParams' way: of
@@ -2047,6 +2064,35 @@
                ("java.lang.CharSequence") ("java.lang.CharSequence" "int" "int") ("[C")
                ("[C" "int" "int") ("boolean") ("char") ("int") ("long") ("float") ("double"))))
  '("java.lang.StringBuilder" "java.lang.StringBuffer"))
+;; The members with an Object overload and a char[] one: an array the compiler types
+;; as an Object is its toString, one it types as a char[] is its characters, and a
+;; nil there is refused. Each of the two has a row, NAME(Object) and NAME([C); by
+;; NAME the value decides, as it does for the Reflector.
+(define (register-object-and-chars-entries! cls method before)
+  (register-overload-entry! cls method (append before '("java.lang.Object")) (string-append method "(Object)"))
+  (register-overload-entry! cls method (append before '("[C")) (string-append method "([C)")))
+(for-each
+ (lambda (cls)
+   (register-object-and-chars-entries! cls "append" '())
+   (register-overload-entry! cls "append" '("[C" "int" "int") "append([C)")
+   (register-object-and-chars-entries! cls "insert" '("int"))
+   (register-overload-entry! cls "insert" '("int" "[C" "int" "int") "insert([C)")
+   (for-each (lambda (ps) (register-method-params! cls "insert" (cons "int" ps) cls))
+             '(("java.lang.Object") ("java.lang.String") ("java.lang.CharSequence")
+               ("java.lang.CharSequence" "int" "int") ("[C") ("[C" "int" "int")
+               ("boolean") ("char") ("int") ("long") ("float") ("double"))))
+ '("java.lang.StringBuilder" "java.lang.StringBuffer"))
+(register-object-and-chars-entries! "java.lang.String" "valueOf" '())
+(for-each
+ (lambda (cls)
+   (register-method-params! cls "println" '())
+   (for-each (lambda (m)
+               (register-object-and-chars-entries! cls m '())
+               (for-each (lambda (p) (register-method-params! cls m (list p)))
+                         '("java.lang.Object" "java.lang.String" "[C" "boolean" "char" "int"
+                           "long" "float" "double")))
+             '("print" "println")))
+ '("java.io.PrintStream" "java.io.PrintWriter"))
 ;; compareTo on the Comparables whose parameter is their own class
 (for-each (lambda (c) (register-method-params! c "compareTo" (list c)))
           '("java.lang.Long" "java.lang.Double" "java.lang.Float" "java.lang.String"
@@ -2087,7 +2133,7 @@
 (register-method-params! "java.lang.Object" "hashCode" '() "int")
 (for-each (lambda (p) (register-static-method! "java.lang.String" "valueOf" (list p) "java.lang.String"))
           '("java.lang.Object" "boolean" "char" "int" "long" "float" "double"))
-(register-static-method! "java.lang.String" "valueOf" '("[C") "java.lang.String" "valueOf([C)")
+(register-static-method! "java.lang.String" "valueOf" '("[C") "java.lang.String")
 (register-static-method! "java.lang.String" "copyValueOf" '("[C") "java.lang.String")
 (register-static-method! "java.lang.String" "copyValueOf" '("[C" "int" "int") "java.lang.String")
 (register-static-method! "java.lang.String" "valueOf" '("[C" "int" "int") "java.lang.String")
@@ -2200,8 +2246,7 @@
  (lambda (cls)
    (for-each
     (lambda (m)
-      (hashtable-set! method-overload-entries
-                      (sig-entry-key cls (car m) (cadr m)) (string-append (car m) "(int)")))
+      (register-overload-entry! cls (car m) (cadr m) (string-append (car m) "(int)")))
     '(("abs" ("int")) ("absExact" ("int")) ("addExact" ("int" "int"))
       ("subtractExact" ("int" "int")) ("multiplyExact" ("int" "int"))
       ("incrementExact" ("int")) ("decrementExact" ("int")) ("negateExact" ("int"))
@@ -2294,15 +2339,11 @@
 ;; Object[] or an IntFunction, so a nil to one whose class is known fits both.
 (register-method-sig! "java.lang.Iterable" "forEach" #f '("java.util.function.Consumer") #f)
 (register-method-sig! "java.util.Map" "forEach" #f '("java.util.function.BiConsumer") #f)
-(hashtable-set! method-overload-entries
-                (sig-entry-key "java.util.Map" "forEach" '("java.util.function.BiConsumer"))
-                "map-for-each")
+(register-overload-entry! "java.util.Map" "forEach" '("java.util.function.BiConsumer") "map-for-each")
 (register-method-sig! "java.util.Collection" "toArray" #f '() "[Ljava.lang.Object;")
 (register-method-sig! "java.util.Collection" "toArray" #f '("[Ljava.lang.Object;") "[Ljava.lang.Object;")
 (register-method-sig! "java.util.Collection" "toArray" #f '("java.util.function.IntFunction") "[Ljava.lang.Object;")
-(hashtable-set! method-overload-entries
-                (sig-entry-key "java.util.Collection" "toArray" '("java.util.function.IntFunction"))
-                "collection-to-array")
+(register-overload-entry! "java.util.Collection" "toArray" '("java.util.function.IntFunction") "collection-to-array")
 ;; List.remove(int) takes the element at an index out, and Collection.remove(Object),
 ;; which a List has too, the first equal element. "remove" by name is the second,
 ;; the one the Reflector picks for a boxed number and for a target the compiler
@@ -2310,7 +2351,7 @@
 ;; integer takes the list's "remove(int)".
 (register-method-sig! "java.util.List" "remove" #f '("int") "java.lang.Object")
 (register-method-sig! "java.util.Collection" "remove" #f '("java.lang.Object") "boolean")
-(hashtable-set! method-overload-entries (sig-entry-key "java.util.List" "remove" '("int")) "remove(int)")
+(register-overload-entry! "java.util.List" "remove" '("int") "remove(int)")
 (register-undecided-entry! "java.util.List" "remove" '("int") "remove(int)")
 ;; What the methods a list or its element usually comes from return, a type variable
 ;; as its erasure: (declaring-class return-class (method argument-count ...) ...).
@@ -2331,6 +2372,7 @@
    ("java.util.List" "java.lang.Object" ("get" 1) ("set" 2) ("getFirst" 0) ("getLast" 0)
     ("removeFirst" 0) ("removeLast" 0))
    ("java.util.Deque" "java.util.Deque" ("reversed" 0))
+   ("java.lang.String" "[C" ("toCharArray" 0))
    ("java.util.Deque" "java.util.Iterator" ("descendingIterator" 0))
    ("java.util.Deque" "java.lang.Object" ("getFirst" 0) ("getLast" 0) ("removeFirst" 0)
     ("removeLast" 0) ("pollFirst" 0) ("pollLast" 0) ("peekFirst" 0) ("peekLast" 0) ("pop" 0))
@@ -2377,7 +2419,10 @@
    ("clojure.lang.Indexed" "java.lang.Object" ("nth" 1 2))
    ("clojure.lang.IDeref" "java.lang.Object" ("deref" 0))))
 (register-call-classes! #t
- '(("java.util.Collections" "java.util.List" ("synchronizedList" 1) ("unmodifiableList" 1)
+ '(("java.lang.System" "java.io.PrintStream" ("out" 0) ("err" 0))
+   ("java.lang.System" "java.io.InputStream" ("in" 0))
+   ("java.lang.Character" "[C" ("toChars" 1))
+   ("java.util.Collections" "java.util.List" ("synchronizedList" 1) ("unmodifiableList" 1)
     ("checkedList" 2) ("singletonList" 1) ("nCopies" 2) ("emptyList" 0))
    ("java.util.Collections" "java.util.ArrayList" ("list" 1))
    ("java.util.Collections" "java.lang.Object" ("max" 1 2) ("min" 1 2))
@@ -2615,5 +2660,9 @@
 (register-method-sig! "java.io.Writer" "write" #f '("java.lang.String") #f)
 (register-method-sig! "java.io.Writer" "write" #f '("[C" "int" "int") #f)
 (register-method-sig! "java.io.Writer" "write" #f '("java.lang.String" "int" "int") #f)
+;; StringWriter writes a nil String as "null" and refuses a nil char[]; the other
+;; writers refuse both, and have no such row
+(register-overload-entry! "java.io.Writer" "write" '("[C") "write([C)")
+(register-overload-entry! "java.io.Writer" "write" '("[C" "int" "int") "write([C)")
 ;; the boot's registrations are done (register-method-sig!)
 (set! method-sigs-frozen? #t)

@@ -2093,11 +2093,11 @@
   {:suite "sbdirect" :expr "(let [sb (StringBuilder.)] (.append sb \"abcd\") (.substring sb 1 3))" :expected "\"bc\""}
   ;; the emitted heads are shadow-proof (rt-emitted-names): a local named after one
   ;; of them must not be what the inline emission calls
-  {:suite "sbdirect" :expr "(let [sb-piece (fn [_] \"SHADOWED\") sb (StringBuilder.)] (.append sb \"ok\") (.toString sb))" :expected "\"ok\""}
+  {:suite "sbdirect" :expr "(let [sb-piece (fn [_] \"SHADOWED\") sb-object-piece sb-piece sb-chars-piece sb-piece sb (StringBuilder.)] (.append sb \"ok\") (.append sb (identity 1)) (.append sb (char-array \"c\")) (.toString sb))" :expected "\"ok1c\""}
   ;; a char[] is its characters on the PROVEN-target path too: the inline body
-  ;; calls sb-piece, the same converter the method table's append arm calls, so a
-  ;; ^StringBuilder tag cannot get the array's rendering where an untyped target
-  ;; gets its characters.
+  ;; calls the converter of the overload the call resolves to, the one the method
+  ;; table's append row for it calls, so a ^StringBuilder tag cannot get the array's
+  ;; rendering where an untyped target gets its characters.
   {:suite "sbdirect" :expr "(let [sb (StringBuilder.)] (.append sb (char-array [\\a \\b \\c])) (.toString sb))" :expected "\"abc\""}
   {:suite "sbdirect" :expr "((fn [^StringBuilder b] (.append b (char-array \"xy\")) (.toString b)) (StringBuilder.))" :expected "\"xy\""}
   {:suite "sbdirect" :expr "(let [sb-append! (fn [_ _] nil) sb (StringBuilder.)] (.append sb \"ok\") (.toString sb))" :expected "\"ok\""}

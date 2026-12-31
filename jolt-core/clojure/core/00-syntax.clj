@@ -915,7 +915,8 @@
 ;; no clause matched and no default — Clojure throws
 ;; IllegalArgumentException here (catchable by class).
 (defn- case-no-match [g]
-  `(throw (new IllegalArgumentException (str "No matching clause: " ~g))))
+  (with-meta `(throw (new IllegalArgumentException (str "No matching clause: " ~g)))
+    {:jolt/case true}))
 
 ;; [constant->index map, bodies]: clause i's constants map to i; the
 ;; default (or the no-match throw) is the last body, the lookup's

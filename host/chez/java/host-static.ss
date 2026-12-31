@@ -616,17 +616,14 @@
     ("out-stream" "toString" 0 1)
     ("out-stream" "write" 1 3)
     ("port-writer" "append" 1 3)
-    ("port-writer" "println" 0 1)
     ("port-writer" "write" 1 3)
     ("print-stream" "append" 1 3)
     ("print-stream" "format" varargs)
     ("print-stream" "printf" varargs)
-    ("print-stream" "println" 0 1)
     ("print-stream" "write" 1 3)
     ("print-writer" "append" 1 3)
     ("print-writer" "format" varargs)
     ("print-writer" "printf" varargs)
-    ("print-writer" "println" 0 1)
     ("print-writer" "write" 1 3)
     ("console" "format" varargs)
     ("console" "printf" varargs)
@@ -689,6 +686,7 @@
     ("user-thread" "join" 0 1 2)
     ("writer" "append" 1 3)
     ("writer" "write" 1 3)
+    ("writer" "write([C)" 1 3)
     ("zip-adler32" "update" 1 3)
     ("zip-crc32" "update" 1 3)))
 (define (host-arity-rows->table rows)
@@ -2016,6 +2014,7 @@
 (define (jolt-host-overload-site-call1 site obj entry name a) (host-overload-site-call site obj entry name (a)))
 (define (jolt-host-overload-site-call2 site obj entry name a b) (host-overload-site-call site obj entry name (a b)))
 (define (jolt-host-overload-site-call3 site obj entry name a b c) (host-overload-site-call site obj entry name (a b c)))
+(define (jolt-host-overload-site-call4 site obj entry name a b c d) (host-overload-site-call site obj entry name (a b c d)))
 
 ;; java.lang.Number method surface (the boxed-number methods cljc code calls). The
 ;; integer projections wrap modulo their width (ring-codec relies on byteValue

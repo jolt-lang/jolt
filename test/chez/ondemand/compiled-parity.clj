@@ -52,6 +52,18 @@
   (println "adapted fns" (.test (.negate p) 2) (.test (.and p q) -2)))
 (println "array hints" (e ((fn [^ints a] (alength a)) nil)) (e (let [^longs a nil] (aget a 0))))
 
+;; an argument's type picks the overload
+(defn shown [x] (let [s (str x)] (if (re-find #"^\[C@" s) :object s)))
+(defn append-any [x] (shown (.append (StringBuilder.) x)))
+(defn append-chars [^chars x] (shown (.append (StringBuffer.) x)))
+(defn remove-any [^java.util.List l x] [(.remove l x) (vec l)])
+(println "overloads" (append-any (char-array "ok")) (append-chars (char-array "ok")) (append-any nil) (e (append-chars nil))
+         (shown (.append (StringBuilder.) ^Object (identity (char-array "ok"))))
+         (shown (String/valueOf (identity (char-array "ok")))) (shown (String/valueOf (char-array "ok")))
+         (e (String/valueOf ^chars (identity nil))) (e (String/valueOf nil))
+         (e (.write (java.io.StringWriter.) ^chars (identity nil)))
+         (remove-any (java.util.ArrayList. [1 8]) 1) (let [l (java.util.ArrayList. [1 8])] (.remove l 1) (vec l)))
+
 ;; a macro may return a fn
 (defn maker [] (fn [x] (+ x 100)))
 (defmacro live [] (maker))

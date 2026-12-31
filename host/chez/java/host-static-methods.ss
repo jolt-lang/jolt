@@ -1702,15 +1702,13 @@
 (register-host-methods! "string-ci-comparator"
   (list (cons "compare" (lambda (self a b) (jvm-string-ci-compare a b)))))
 (define string-ci-comparator (make-jhost "string-ci-comparator" #f))
-;; String.valueOf(char[]) is the chars as a string, not the array's own rendering —
-;; it answered "#object[[C]" where (String. ca) already gave "hi". The three-arg
-;; overload is valueOf(char[], offset, count) and nothing else: it USED to be the
-;; one-arg arm with the offset and count dropped on the floor, so (String/valueOf
-;; ca 1 2) answered the whole array. A case-lambda states the two arities, which is
-;; what lets the invocation layer reject any other (host-static.ss host-arity-ok?).
-;;
-;; copyValueOf IS valueOf — the JDK defines the two as the same value at both
-;; arities, and it was simply missing.
+;; String.valueOf(char[]) is the chars as a string, and valueOf(Object) the value's
+;; own toString. By name the value picks the one of the two; a call the compiler
+;; resolved takes that one's row (records-interop.ss, the JDK signatures). The
+;; three-arg overload is valueOf(char[], offset, count) and nothing else. A
+;; case-lambda states the two arities, which is what lets the invocation layer
+;; reject any other (host-static.ss host-arity-ok?). copyValueOf is valueOf over
+;; the char[] overloads alone.
 ;; char-array-arg? / char-array-chunk are host-static-classes.ss, loaded after this
 ;; file and resolved at call time.
 (define string-value-of
@@ -1745,6 +1743,7 @@
 (register-class-statics! "String"
   (list (cons "CASE_INSENSITIVE_ORDER" string-ci-comparator)
         (cons "valueOf" string-value-of)
+        (cons "valueOf(Object)" java-string-of)
         (cons "valueOf([C)" string-value-of-chars)
         (cons "copyValueOf" string-copy-value-of)
         ;; String.join(delim, elems) — elems as a collection or spread as varargs,
