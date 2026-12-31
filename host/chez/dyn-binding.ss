@@ -20,11 +20,10 @@
 ;; the stack before falling back to the cell root. Loaded LAST (after vars.ss and
 ;; ns.ss) so it chains the fully-extended jolt-var-get and overrides rt.ss var-deref.
 
-;; THREAD-LOCAL: a Chez thread parameter, so each OS thread (a future / go block)
-;; has its own binding stack. Chez initializes a new thread's parameter
-;; to the spawning thread's value at fork time, giving Clojure binding conveyance
-;; for free (the future shim also installs an explicit snapshot, belt-and-suspenders).
-(define dyn-binding-stack (make-thread-parameter '()))
+;; THREAD-LOCAL: a Chez thread parameter, so each OS thread has its own binding
+;; stack. A new thread starts with an empty one, as on the JVM; what conveys the
+;; creator's bindings (future, send, go, a/thread) installs a snapshot of them.
+(define dyn-binding-stack (sa-make-fresh-parameter '()))
 
 ;; --- pushing a frame ---------------------------------------------------------
 ;; THE one place a frame reaches the stack. Everything else — the loader's
@@ -177,7 +176,7 @@
 ;; nothing can un-flag a cell that is still bound somewhere.
 ;;
 ;; That is also why it needs no synchronisation. A binding is visible only to the
-;; thread that pushed it and to threads that inherited that stack at fork, and in
+;; thread that pushed it and to threads the stack was conveyed to, and in
 ;; both cases the flag write happened before the stack the reader can see. Cells
 ;; flagged by an unrelated thread only cost this one a fruitless walk, which is
 ;; the direction that is safe. A field write is a whole-value write — the same

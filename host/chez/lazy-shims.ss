@@ -74,10 +74,9 @@
 ;; first time a thread finds one loaded, the trigger fences (acquire, against the
 ;; release before the status store) and answers "look again"; from then on this
 ;; thread's lookups see everything the load wrote, so a later miss is a real one
-;; and the trigger answers #f. Bits only accumulate, and a thread forked later
-;; inherits its parent's, which is sound: the fork orders the parent's reads before
-;; the child's. When every declared unit's bit is set, a miss costs one compare.
-(define lazy-shims-seen (make-thread-parameter 0))
+;; and the trigger answers #f. Bits only accumulate. When every declared unit's bit
+;; is set, a miss costs one compare.
+(define lazy-shims-seen (sa-make-fresh-parameter 0))
 (define lazy-shims-all 0)      ; the bits of every declared unit
 (define lazy-shims-next-bit 0)
 (define (lazy-shim-new-unit! status deps abs)

@@ -67,6 +67,20 @@
 (reset! reloads 0)
 (require 'dmd.top :reload-all)
 (chk ":reload-all once: a second :reload-all reloads base again" (= @reloads 1))
+;; The extent is the loading thread's. A thread that a namespace started while it
+;; loaded requires as any other does, however long after.
+(def go-on (promise))
+(def required (promise))
+(spit (str root "/dmd/starter.clj")
+      (str "(ns dmd.starter)"
+           "(.start (doto (Thread. (fn [] @loader-test/go-on"
+           "                              (deliver loader-test/required (try (require 'dmd.base) (catch Throwable t t)))))"
+           "          (.setDaemon true)))"))
+(require 'dmd.starter :reload-all)
+(reset! reloads 0)
+(deliver go-on true)
+(chk ":reload-all: a thread started inside it does not reload what is loaded"
+     (and (nil? (deref required 60000 :hung)) (= @reloads 0)))
 
 ;; --- (4) a data-reader fn that resolves but throws surfaces ---------------
 ;; useboom's #boom sits inside an uncalled fn body, so a silent fallback to a

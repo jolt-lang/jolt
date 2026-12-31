@@ -845,6 +845,17 @@ else
   fails=$((fails + 1))
 fi
 
+# A thread starts with nothing of what its creator was in the middle of (Chez copies
+# every thread parameter into it), and a pool's worker lives as long as the process.
+ts_out="$($jolt run test/chez/thread-start-test.clj 2>&1)"
+if printf '%s' "$ts_out" | grep -q 'THREAD START OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: what a new thread starts with"
+  printf '%s\n' "$ts_out" | tail -20 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # System/exit ends the PROCESS from whichever thread calls it, with that thread's
 # status, the way System.exit does on the JVM (checked against Clojure 1.12.3).
 # Chez's exit unwinds only the calling thread, so this used to be a silent no-op

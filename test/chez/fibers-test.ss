@@ -24,6 +24,8 @@
 ;; timed region so segment churn (3.5KB per park) does not pollute the number.
 
 (import (chezscheme))
+;; the adapter's constructor, which these files make their parameters with
+(define (sa-make-fresh-parameter v) (make-thread-parameter v))
 (load "host/chez/locks.ss")   ; fibers.ss locks through it; jolt-with-mutex is a macro
 (load "host/chez/ticks.ss")   ; fibers.ss arms the timer through it
 (load "host/chez/fibers.ss")

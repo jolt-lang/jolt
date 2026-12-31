@@ -587,13 +587,10 @@
 ;; nothing for the collector to scan. The hot population (keyword-name
 ;; objects, ~100 per workload) never reaches the cap.
 ;;
-;; The per-thread slot is a VIRTUAL REGISTER, not a thread parameter: a forked
-;; thread INHERITS a thread parameter's value, so workers would share the
-;; creating thread's table object and corrupt it (vector-ref crash in the
-;; thread-safety gate, section 9); a fresh thread starts every vreg at fixnum
-;; 0, so each thread builds its own table — the same reason the hasheq caches
-;; live in a vreg (hasheq.ss slot 5). Slot 8 is registered in rt.ss's slot
-;; table.
+;; The per-thread slot is a VIRTUAL REGISTER, as the hasheq caches' is (hasheq.ss
+;; slot 5): a fresh thread starts every one at fixnum 0, so each thread builds a
+;; table of its own. Two threads on one would corrupt it. Slot 8 is registered in
+;; rt.ss's slot table.
 (define symcell-front-cap 2048)
 (define jolt-vreg-symcell-cache 8)
 (define (intern-symbol-cell-slow s)
@@ -1164,12 +1161,12 @@
 ;; reads jolt-unit-line-base back as it runs, which the load binds around the
 ;; unit (compile-eval.ss) or, in a namespace cache file that replays the units,
 ;; sets with a statement written ahead of each one.
-(define jolt-emit-line-base (make-thread-parameter #f))
-(define jolt-unit-line-base (make-thread-parameter #f))
+(define jolt-emit-line-base (sa-make-fresh-parameter #f))
+(define jolt-unit-line-base (sa-make-fresh-parameter #f))
 ;; (top-level form . its number, or until that is asked for the load's count) beside jolt-emit-line-base: what
 ;; tells apart the generated classes of two forms that lines counted from their
 ;; own first line do not (jolt.host/emit-form-hash; jolt.analyzer objx-pos-id).
-(define jolt-emit-form (make-thread-parameter #f))
+(define jolt-emit-form (sa-make-fresh-parameter #f))
 ;; The form's hash and which of the load's equal forms it is, in one number: two
 ;; (reify P …) entries alike to the letter are two classes. compile-eval.ss, which
 ;; counts them, installs it.
@@ -1187,7 +1184,7 @@
 ;; in, or the base outlives the file and the caller's own relative lines resolve
 ;; against it. with-unit-line-base-frame is that frame, and a set outside one
 ;; raises instead of leaking.
-(define jolt-unit-line-frame (make-thread-parameter #f))
+(define jolt-unit-line-frame (sa-make-fresh-parameter #f))
 (define-syntax with-unit-line-base-frame
   (syntax-rules ()
     ((_ body ...) (parameterize ((jolt-unit-line-base (jolt-unit-line-base))

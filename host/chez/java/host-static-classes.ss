@@ -4343,7 +4343,8 @@
     ((init) (jolt-make-thread-local init jolt-nil))
     ((init inheritable?)
      (if (jolt-truthy? inheritable?)
-         (make-jhost "inheritable-threadlocal" (vector (make-thread-parameter tl-unset) init))
+         (make-jhost "inheritable-threadlocal"
+                     (vector (sa-make-inherited-parameter tl-unset "it is what the class is for") init))
          (make-jhost "threadlocal" (vector #f init))))))
 
 ;; .get computes initialValue on the first read and REMEMBERS it, so a fn with a

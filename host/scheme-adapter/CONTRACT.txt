@@ -33,49 +33,26 @@
 # re-checks its predicate in a loop (each site recorded in the R4 table);
 # targets need not suppress spurious wakeups.
 #
-# THREAD-PARAMETER FORK-INHERITANCE (PSL R4, pinned): a thread created with
-# fork-thread starts with the CREATING thread's CURRENT values of every
-# thread parameter (the SRFI-18 semantic, and Chez's). The host depends on
-# this in two directions and a target adapter must reproduce it:
-#   - dyn-binding-stack (dyn-binding.ss): binding conveyance into futures,
-#     agents, go blocks, and async callbacks. future/go/Thread.start/
-#     executor forks ALSO re-install an explicit snapshot, but the
-#     agent-worker forks (concurrency.ss:305, 467), the tap delivery thread
-#     (concurrency.ss:530), and the async put!/take! callback forks
-#     (async.ss:480-482, 490, 492) rely on inheritance ALONE — fresh-default
-#     fork semantics would silently drop the creating thread's dynamic
-#     bindings there.
-#   - *txn* (refs.ss): the STM transaction record. Twelve fork bodies clear
-#     it with an explicit (*txn* #f) because a child would otherwise inherit
-#     the parent's in-flight transaction; the clears are written under (and
-#     document) the inheritance model. R4 added the executor-worker clear
-#     (concurrency.ss:902): a pool created inside a dosync forked workers
-#     holding the stale txn record, so a job calling ref-set outside a txn
-#     silently wrote into the dead log (never committed) instead of throwing
-#     IllegalStateException like the JVM.
-#   - current-output-port / current-error-port: the lazy-bridge.ss fork resets
-#     both to the console ports, the same explicit-clear shape as *txn*. A
-#     thread forked inside a with-out-str would otherwise keep the capture's
-#     port for good; a capture reaches another thread only through the *out*
-#     binding conveyed to it.
-# A parameter used with the OPPOSITE assumption (fresh default per thread,
-# worked around the inheritance — thread-interrupt-cell in
-# host-static-methods.ss, random-seeded? in rt.ss, *agent-nested* in
-# concurrency.ss) defends itself with an owner-identity check or an explicit
-# reset at use, so those work under either model; they are noted per file in
-# the R4 table, not re-pinned here.
-#
-# java.lang.ThreadLocal (host-static-classes.ss) used to be the one opposite-
-# direction parameter that did NOT defend: under fork-inheritance a child
-# inherited the parent's SET value instead of running its own initialValue. That
-# was recorded here as an accepted divergence and it was not one — it is the only
-# thing the class promises, and it silently gave every worker in a pool one
-# shared ThreadLocal<Process> / RNG / SimpleDateFormat (jolt-uecg). It no longer
-# uses a thread parameter: the value lives in a per-thread virtual-register
-# table, so "fresh per thread" holds under either fork model.
-# java.lang.InheritableThreadLocal, whose contract IS inheritance, keeps a
-# per-instance thread parameter and so joins the load-bearing list above — an
-# adapter whose threads do not inherit must arrange it explicitly there too.
+# WHAT A NEW THREAD STARTS WITH (pinned). The host makes a parameter with one of
+# three constructors, by which threads its value is for, and never with
+# make-thread-parameter or make-parameter directly (host/chez/thread-param-check.sh):
+#   (sa-make-fresh-parameter v [start])
+#     a value per thread; a new thread starts at START, V unless given. The
+#     binding stack, *ns*, the transaction, a reader's options, per-thread
+#     caches: nothing a call is in the middle of reaches the threads it starts.
+#     Conveyance (future, send, go, a/thread) installs a snapshot on top.
+#   (sa-make-inherited-parameter v "why")
+#     a value per thread; a new thread starts at its creator's current value.
+#   (sa-make-process-parameter v "why")
+#     one value for all threads.
+# (sa-call-with-adopted-thread thunk) runs the whole of a forked thread's work
+# (lazy-bridge.ss): every fresh parameter at its start, and the current output and
+# error ports at the console, since a capture reaches another thread only through a
+# conveyed *out*. (sa-adopt-thread!) does the same for a thread that C started, as it
+# enters a foreign callable (java/ffi.ss), and nothing on a target where C starts
+# none. How a target keeps the three apart is its own: Chez copies every thread
+# parameter at a fork and assigns the fresh ones in the child, a Gambit thread
+# shares its creator's cells and binds them.
 #
 # SA-THREAD-ID-OF answers a thread OBJECT's numeric id (the value get-thread-id
 # returns inside it) from OUTSIDE it, or #f once the thread has exited. The
@@ -110,6 +87,11 @@ condition-broadcast
 make-thread-parameter
 get-thread-id
 sa-thread-id-of
+sa-make-fresh-parameter
+sa-make-inherited-parameter
+sa-make-process-parameter
+sa-call-with-adopted-thread
+sa-adopt-thread!
 # Fences. seq.ss publishes a forced tail behind memory-order-release so the
 # seq's own fields are visible before the word that points to it on a weakly
 # ordered machine; a target whose threads share no memory (green threads on

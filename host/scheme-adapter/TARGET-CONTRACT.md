@@ -36,9 +36,10 @@ These are load-bearing. Each was audited against real call sites (the R4
 threads table covered 280 of them); getting one wrong produces silent
 misbehavior, not a crash.
 
-- **Thread-parameters fork-inherit.** A child thread starts with the parent's
-  current bindings for every `make-thread-parameter`. jolt's dynamic-binding
-  conveyance into agent/async/future workers relies on this ALONE.
+- **A new thread starts with nothing of its creator's calls.** A parameter made
+  by `sa-make-fresh-parameter` is at its start in a child, whatever the parent
+  has bound, and one made by `sa-make-inherited-parameter` at the parent's
+  current value. `sa-call-with-adopted-thread` is where an adapter does it.
 - **Mutexes are non-recursive.** jolt implements reentrancy itself (monitors
   are (mutex, owner, count) with IllegalMonitorStateException on non-owner
   exit). If your locks are recursive, that must not become load-bearing.

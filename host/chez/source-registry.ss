@@ -363,7 +363,7 @@
 ;; jolt-frame-records puts each frame's locals in it, keyed by the logical frame
 ;; vector the trace pipeline then carries through (gap fills add frames of their
 ;; own, which have none). #f the rest of the time, so a trace pays nothing.
-(define jolt-debug-locals-sink (make-thread-parameter #f))
+(define jolt-debug-locals-sink (sa-make-fresh-parameter #f))
 
 ;; The Clojure name back-end munge-name made IDENT from, or #f when munge-name
 ;; cannot have made it: one of the back end's own temporaries (_ss$12, _dr$3),

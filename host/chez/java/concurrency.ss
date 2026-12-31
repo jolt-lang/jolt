@@ -181,9 +181,6 @@
 ;; FutureTask cancelled before run() never runs.
 ;; A future runs on the agent system's cached pool on the JVM, so after
 ;; shutdown-agents it is refused.
-;; *ns*'s root, what a thread that conveys nothing reads (RT's CURRENT_NS is
-;; interned with clojure.core as its root; clojure.main binds user over it)
-(define thread-root-ns "clojure.core")
 ;; The executors send and send-off (a future too) hand work to: 'send and 'send-off
 ;; are jolt's own pools, anything else is what set-agent-send-executor! or
 ;; set-agent-send-off-executor! was given.
@@ -222,8 +219,6 @@
         (jolt-list
           (lambda ()
             (unless (jolt-future-settled? f)
-              (*txn* #f)
-              (rdr-default-modes!)
               (jolt-future-settle! f (call-conveyed snap ns (lambda () (jolt-invoke thunk)))))
             jolt-nil))))
     f))
@@ -237,8 +232,6 @@
     (solo-pool-run!
      (lambda ()
        (unless (jolt-future-settled? f)              ; cancelled before it started
-         (*txn* #f)                          ; the task must not inherit a txn
-         (rdr-default-modes!)                ; and not the reader modes of a read it forked from
          ;; The worker's flag is the future's flag while the body runs:
          ;; future-cancel sets it, and (Thread/currentThread) inside the body
          ;; hands back a handle onto the same box, so .isInterrupted /
@@ -660,7 +653,7 @@
 ;; running on this thread (#f outside an action). Holds nested sends until the
 ;; action completes, like the JVM's ThreadLocal `nested`. Its box-ness is also
 ;; the signal that *agent* is bound (an action is in flight on this thread).
-(define *agent-nested* (make-thread-parameter #f))
+(define *agent-nested* (sa-make-fresh-parameter #f))
 (define (jolt-in-agent-action?) (box? (*agent-nested*)))
 
 ;; (agent state :meta m :validator f :error-handler h :error-mode e): the ARef
@@ -766,8 +759,7 @@
   (let ((next (jolt-agent-next! a #f)))
     (cond ((not next) (void))
           ((vector? next) (jolt-agent-execute! a (vector-ref next 0)))
-          (else (fork-agent-thread
-                 (lambda () (*txn* #f) (rdr-default-modes!) (jolt-agent-worker a)))))))
+          (else (fork-agent-thread (lambda () (jolt-agent-worker a)))))))
 
 ;; An executor that refuses the action (or is nil) has the error handler told, and
 ;; the action is dropped; the send itself answers the agent. The JVM leaves the
@@ -778,8 +770,6 @@
            (record-method-dispatch exec "execute"
              (jolt-list
                (lambda ()
-                 (*txn* #f)
-                 (rdr-default-modes!)
                  (let ((own (dyn-binding-stack)) (own-ns (chez-current-ns-param)))
                    (jolt-agent-run-action! a (jolt-with-mutex (jolt-agent-mu a) (jagent-q-pop! a)))
                    (dyn-binding-stack own)
@@ -904,7 +894,8 @@
                      (jolt-null-invoke (string-append "clojure.lang.Agent." method) "a"))))
 (define agent-dispatch-method
   "dispatch(clojure.lang.IFn, clojure.lang.ISeq, java.util.concurrent.Executor)")
-(define (jolt-agent-dispatch pool a env f args)
+(define (jolt-agent-dispatch pool a env f* args)
+  (define f (carry-load-record f*))
   (agent-op-check a agent-dispatch-method)
   (cond
     ((and (symbol? pool) (jolt-agents-shutdown?))
@@ -1208,8 +1199,6 @@
     (set-box! tap-thread-started? #t)
     (fork-thread/daemon #t                 ; clojure.core's tap-loop thread is a daemon
      (lambda ()
-       (*txn* #f)
-       (rdr-default-modes!)                ; and not the reader modes of a read it forked from
        (let loop ()
          (let* ((t (tapq-take!))
                 (x (if (eq? t tapq-sentinel) jolt-nil t))
@@ -1621,9 +1610,9 @@
 ;; #(bk owner count cv fibers box wcv waiters)
 ;;   bk     the bookkeeping mutex — held across a decision, never across a body
 ;;   owner  the OWNER WORD: the FIBER when a fiber holds it, else the thread's
-;;          interrupt box (current-interrupt-box, an identity that is safe under
-;;          fork-inheritance), or #f when free — or that identity wrapped in a
-;;          monitor-contended record once some contender is waiting for it. The
+;;          interrupt box (current-interrupt-box), or #f when free — or that
+;;          identity wrapped in a monitor-contended record once some contender is
+;;          waiting for it. The
 ;;          uncontended enter and exit are one compare-and-swap on this word and
 ;;          never take bk; see "the owner word" below
 ;;   count  reentrancy depth for the owner
@@ -1825,7 +1814,7 @@
           #f))))
 ;; What a thread waiting in monitor-wait! is: BLOCKED for a monitor (locking), and
 ;; WAITING for a ReentrantLock, which parks on the JVM rather than blocking.
-(define thread-enter-state (make-thread-parameter 'BLOCKED))
+(define thread-enter-state (sa-make-fresh-parameter 'BLOCKED))
 
 ;; The decision is made under bk; a fiber's SWITCH is made outside it, and then the
 ;; whole decision is retaken, because a resume says only that something changed. All
@@ -2389,26 +2378,20 @@
 (define (jolt-make-interrupt) (box #f))
 (define (jolt-interrupt! token) (when (box? token) (set-box! token #t)) jolt-nil)
 (define (jolt-interrupted? token) (and (box? token) (unbox token) #t))
-;; Active borrows form a dynamic stack per application thread. Chez child
-;; threads inherit thread-parameter values, so owner-tag it: an inherited stack
-;; is empty in the child and cannot make the child poll a parent's token.
-(define interrupt-poll-stack (make-thread-parameter (cons #f '())))
-(define (current-interrupt-poll-stack)
-  (let ((state (interrupt-poll-stack)) (owner (get-thread-id)))
-    (if (and (pair? state) (eqv? (car state) owner)) (cdr state) '())))
+;; The checks of the borrows live on this thread, innermost first.
+(define interrupt-poll-stack (sa-make-fresh-parameter '()))
 ;; The poll client: the innermost borrow's check. With no borrow live (one that
 ;; exited between the fire and this read) there is nothing to poll, and the
 ;; demand stays cancelled.
 (jolt-tick-client-set! jolt-tick-slot-poll
   (lambda ()
-    (let ((st (current-interrupt-poll-stack)))
+    (let ((st (interrupt-poll-stack)))
       (when (pair? st) ((car st))))))
 (define (jolt-run-interruptible token thunk)
   (let* ((outer-bindings (dyn-binding-stack))
          ;; Captured once, outside the wind: the stack this borrow sits on, the
          ;; same on the way in after a resume as on the first entry.
-         (owner (get-thread-id))
-         (outer-stack (current-interrupt-poll-stack))
+         (outer-stack (interrupt-poll-stack))
          ;; This wind's own edges are masked (jolt-wind*, locks.ss). A deferred
          ;; interrupt re-arms a short retry, and when the body returned normally
          ;; that retry could land at this after-thunk's entry, the winder already
@@ -2440,7 +2423,7 @@
                                (else (jolt-tick-set! jolt-tick-slot-poll
                                                      (jolt-fiber-preempt-retry-ticks)))))))
                       ;; Push is the poll-ownership linearization point.
-                      (interrupt-poll-stack (cons owner (cons check outer-stack)))
+                      (interrupt-poll-stack (cons check outer-stack))
                       (jolt-tick-set! jolt-tick-slot-poll interrupt-check-ticks)))
                   (jolt-masked-body thunk)
                   ;; Runs on every way out of the body, the park included. Pop,
@@ -2449,7 +2432,7 @@
                   ;; is the right one either way. On a park the enclosing
                   ;; borrow's own after-thunk runs next and cancels it.
                   (lambda ()
-                    (interrupt-poll-stack (cons owner outer-stack))
+                    (interrupt-poll-stack outer-stack)
                     (jolt-tick-set! jolt-tick-slot-poll
                                     (if (pair? outer-stack) interrupt-check-ticks 0))
                     (when (fx>? (jolt-locks-held) lv) (jolt-locks-exit!))))))))
@@ -2630,8 +2613,6 @@
             ;; the thread's by the parent once the fork returns (below) and by the
             ;; child as its first act, so it is what every way of asking finds
             (let ((t (fork-thread/daemon (jthread-daemon? st) (lambda ()
-               (*txn* #f)                          ; child thread must not inherit parent's txn
-               (rdr-default-modes!)                ; and not the reader modes of a read it forked from
                ;; Adopt the Thread object's own interrupt flag, so .interrupt from
                ;; outside and this thread's Thread/currentThread view are ONE flag.
                (adopt-interrupt-box! (vector-ref st 4))
@@ -2647,16 +2628,11 @@
                  (jolt-thread-name-set! (get-thread-id) (unbox (vector-ref st 6)))
                  (jolt-thread-priority-set! (get-thread-id) (vector-ref st 9)))
                (register-thread-object! (get-thread-id) self)
-               (thread-handle-cell (cons (get-thread-id) self))
-               ;; Thread.start conveys NOTHING: the new thread begins with no
-               ;; thread bindings on the JVM, and bound-fn is how a body carries
-               ;; the caller's in. Chez hands a forked thread the forking thread's
-               ;; parameter values, so the empty stack is installed explicitly —
-               ;; a snapshot restored here used to make a body read the caller's
-               ;; binding where the JVM reads the root.
-               (dyn-binding-stack '())
-               ;; and *ns* is its root, clojure.core, not the forking thread's
-               (chez-current-ns-param thread-root-ns)
+               (thread-handle-cell self)
+               ;; Thread.start conveys nothing: the body starts with no bindings
+               ;; and *ns* at its root, as every new thread does
+               ;; (scheme-adapter-runtime.ss sa-adopt-thread!), and bound-fn is how
+               ;; it carries the caller's in.
                ;; surface a thread body's throw like the JVM's default uncaught-
               ;; exception handler; the thread still completes (isAlive/join
               ;; semantics unchanged). Reporting failures are swallowed.
@@ -2979,7 +2955,6 @@
   (let* ((st (jhost-state obj))
          (r (vector-ref st 0))
          (thunk (lambda ()
-                  (*txn* #f)
                   ;; a fiber starts with its spawner's slice; a Thread starts with
                   ;; none, virtual or not: no bindings, *ns* at its root
                   (dyn-binding-stack '())
@@ -3608,10 +3583,6 @@
     ;; worker is a thread of the pool's own daemon status (a factory answering
     ;; nil gets the same).
     (let* ((worker (lambda ()
-                     (*txn* #f)                ; not the creating thread's txn
-                     (dyn-binding-stack '())   ; nor its bindings: a pool thread
-                     (chez-current-ns-param thread-root-ns) ; starts at the roots
-                     (rdr-default-modes!)      ; nor the reader modes of a read it forked from
                      (executor-worker-loop st (and (pair? first) (car (car first))))
                      jolt-nil))
            (factory (vector-ref st 17))
@@ -3674,7 +3645,7 @@
 ;; The job a task from that queue stands for: the one a submit's Future was given
 ;; as it was queued, or the Runnable itself.
 (define (executor-task-job task)
-  (lambda () (dyn-binding-stack '()) (jolt-invoke (runnable->thunk task))))
+  (lambda () (jolt-invoke (runnable->thunk task))))
 (define (executor-poll-own! st)
   (let ((t (cd-call (executor-own-queue st) "poll")))
     (and (not (jolt-nil? t)) (executor-task-job t))))
@@ -3773,8 +3744,7 @@
           ((executor-delayed-due? st)                      ; the head's time has come
            (let ((sf (executor-delayed-pop! st)))
              (executor-lead-handoff! st)
-             (lambda () (dyn-binding-stack '())          ; no conveyance, as submit
-                        (scheduled-future-run! sf st))))
+             (lambda () (scheduled-future-run! sf st))))
           ((and (vector-ref st 0) (null? (vector-ref st 13)))
            (executor-worker-exit! st))                     ; shutdown + drained
           ;; above core, or any worker once allowCoreThreadTimeOut is on
@@ -4139,8 +4109,9 @@
 ;; ORIG, when given, is the caller's task JOB runs (the Runnable execute took,
 ;; or the Future submit answers): slot 25 maps the queued job to it, so remove
 ;; and getQueue see the caller's object rather than jolt's wrapper.
-(define (executor-enqueue! self job . orig)
+(define (executor-enqueue! self job* . orig)
   (let* ((st (jhost-state self))
+         (job (carry-load-record job*))
          (entry (executor-entry job (if (pair? orig) (car orig) job)))
          (factory (and (vector-ref st 22) (vector-ref st 17)))
          (vt (and (vector-ref st 22) (not factory) (unstarted-virtual-thread job "")))
@@ -4231,14 +4202,14 @@
             '("Executors" "java.util.concurrent.Executors")))
 ;; submit, as a named procedure: invokeAll and invokeAny below are defined in
 ;; terms of it, exactly as the JVM's AbstractExecutorService defines them.
-;; A task runs with NO thread bindings, as on the JVM: ExecutorService conveys
-;; nothing (future, send, pmap and core.async do, each through
-;; binding-conveyor-fn, and each of those shims restores a snapshot). The empty
-;; stack is installed per task rather than left to the worker's own, which Chez
-;; seeded from whoever forked the worker.
+;; A task runs under the bindings of the thread that runs it, as on the JVM:
+;; ExecutorService conveys nothing (future, send, pmap and core.async do, each
+;; restoring a snapshot). A worker starts with none, but a ThreadFactory's thread
+;; may have bound some around the worker, and a task its caller runs
+;; (CallerRunsPolicy) sees the caller's.
 (define (executor-submit self thunk*)
   (let ((fut (make-j-future)) (thunk (runnable->thunk thunk*)))
-    (executor-enqueue! self (lambda () (dyn-binding-stack '()) (j-future-complete! fut thunk)) fut)
+    (executor-enqueue! self (lambda () (j-future-complete! fut thunk)) fut)
     fut))
 (define (executor-task-list tasks)
   (let ((s (jolt-seq tasks))) (if (jolt-nil? s) '() (seq->list s))))
@@ -4262,9 +4233,7 @@
             ;; A task's throw is NOT caught here: on the JVM it ends the worker
             ;; running it, goes to that thread's uncaught-exception handler, and
             ;; the pool starts a replacement (executor-worker-loop*).
-            (executor-enqueue! self (lambda () (dyn-binding-stack '())   ; no conveyance, as submit
-              (jolt-invoke thunk))
-              thunk*)
+            (executor-enqueue! self (lambda () (jolt-invoke thunk)) thunk*)
           jolt-nil)))
         ;; Shutdown wakes BOTH conditions, and every waiter on each: task-cond so
         ;; that all the idle workers see the flag and leave (the one place a
@@ -5339,7 +5308,7 @@
 (define (executor-schedule! self task delay unit period-ms)
   (when (jolt-nil? task) (throw-jvm (quote NullPointerException) jolt-nil))
   (let* ((st (jhost-state self))
-         (thunk (runnable->thunk task))
+         (thunk (carry-load-record (runnable->thunk task)))
          (due (mono-deadline (max 0 (tu->ms delay unit))))
          (spawn? #f)
          (sf (jolt-with-mutex (vector-ref st 2)
@@ -6389,7 +6358,7 @@
 (define jolt-main-pump-active (box #f)) ; #t while run-main-pump owns this thread
 (define jolt-main-pump-stop (box #f))   ; set by stop-main-pump to drain + exit
 ;; thread-local: this thread is the pump, mid-thunk → nested calls run inline.
-(define jolt-in-main-pump? (make-thread-parameter #f))
+(define jolt-in-main-pump? (sa-make-fresh-parameter #f))
 
 (define-record-type jolt-main-job
   (fields thunk (mutable done?) (mutable ok?) (mutable val) mu cv)
@@ -6949,7 +6918,9 @@
 ;; entry point installs it on the main thread (jolt-cli-run, and the launcher a
 ;; `jolt build` emits), and arming installs it on whatever thread registered the
 ;; hook — which is the thread most likely to be the one that later exits.
-(define jolt-exit-handler-installed (make-thread-parameter #f))
+(define jolt-exit-handler-installed
+  (sa-make-inherited-parameter #f
+    "it says whether exit-handler holds jolt's, and a new thread copies that parameter of Chez's too"))
 (define (jolt-install-exit-handler!)
   (unless (jolt-exit-handler-installed)
     (jolt-exit-handler-installed #t)

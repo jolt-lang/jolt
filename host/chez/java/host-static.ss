@@ -2317,21 +2317,11 @@
 ;; instead of dropped — jolt#914 one level down — and JOLT_DEBUG named the wrong
 ;; namespace (jolt#926).
 ;;
-;; The mark is (provider . context) and answers only for the context that set it:
-;; the fiber when one is running, else the OS thread (as the loader keys its own
-;; claims, loader.ss ldr-load-ctx). A Chez thread parameter is copied into every
-;; thread forked under it, so a pool worker that a future inside an install
-;; namespace started kept that provider's mark for its whole life: every later
-;; registration on it read as the provider's own, and a class miss on it read as
-;; the provider's loading thread missing mid-load. And fibers on one carrier
-;; share the carrier's parameters. Work an install namespace starts is not
-;; the load: it waits for the load like any other context, and the loader raises
-;; if the load is itself blocked on that work (loader.ss ldr-wait-walk).
-(define lib-loading-mark (make-thread-parameter #f))
-(define (lib-ctx) (or (jolt-current-fiber) (get-thread-id)))
-(define (lib-loading-provider)
-  (let ((m (lib-loading-mark)))
-    (and m (eqv? (cdr m) (lib-ctx)) (car m))))
+;; Work an install namespace starts on another thread or fiber does not have the
+;; mark, since it is not the load: it waits for the load like any other context, and
+;; the loader raises if the load is itself blocked on that work (loader.ss
+;; ldr-wait-walk).
+(define lib-loading-provider (sa-make-fresh-parameter #f))
 
 (define (lib-provider-by-install-ns ns)
   (let loop ((ps lib-class-providers))
@@ -2347,7 +2337,7 @@
 (define (lib-with-install-ns-mark ns thunk)
   (let ((p (lib-provider-by-install-ns ns)))
     (if p
-        (let ((r (parameterize ((lib-loading-mark (cons p (lib-ctx))))
+        (let ((r (parameterize ((lib-loading-provider p))
                    (guard (c (#t (lib-note-provider-failed! p c) (raise c)))
                      (thunk)))))
           ;; Replay the registrations held against an autoloaded provider HERE,
@@ -2566,7 +2556,7 @@
 ;; looked at again, or #f. A miss on the same key during that look is final, so
 ;; a provider that declares a method and never registers it ends in the ordinary
 ;; message instead of a loop.
-(define lib-member-retrying (make-thread-parameter #f))
+(define lib-member-retrying (sa-make-fresh-parameter #f))
 (define (lib-method-autoload-key obj method-name)
   (and (fx>? (hashtable-size lib-member-claims-tbl) 0)
        (let ((cn (jolt-class-name obj)))

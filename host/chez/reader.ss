@@ -84,14 +84,14 @@
 ;; shared by every thread, so an edn read on one thread put every other
 ;; thread's reader into edn mode for its duration, and a #$ interpolation
 ;; dropped the positions off the lists another thread was loading just then.
-(define rdr-edn-mode (make-thread-parameter #f))
-(define rdr-discard-cb (make-thread-parameter #f))
+(define rdr-edn-mode (sa-make-fresh-parameter #f))
+(define rdr-discard-cb (sa-make-fresh-parameter #f))
 ;; Scan mode: reading source BEFORE any namespace is loaded (the build's
 ;; require scanner). An auto keyword whose alias isn't registered yet can't
 ;; resolve — in scan mode keep the alias text as the keyword's ns instead of
 ;; erroring; the scanner only extracts require clauses and discards every
 ;; other form, so the placeholder value is never observed.
-(define rdr-scan-mode (make-thread-parameter #f))
+(define rdr-scan-mode (sa-make-fresh-parameter #f))
 ;; Suppress the :line/:column/:file metadata a list form carries. Set while
 ;; reading a form out of a string that is NOT the source being read — the
 ;; ~(…) inside a #$ interpolation, whose offsets are into the string literal.
@@ -99,15 +99,7 @@
 ;; interpolated form, and would thrash rdr-line-col-at's per-string cursor back
 ;; and forth between the two strings. With no position of its own the form
 ;; inherits the enclosing form's, which is the right answer.
-(define rdr-suppress-pos (make-thread-parameter #f))
-;; Chez copies thread parameters at fork, so a thread forked from inside a read
-;; -- an edn :readers fn that sends to an agent, spawns the first fiber, starts
-;; a future -- inherits the switches of a read it is not part of, and a pooled
-;; thread (an agent worker, a fiber carrier) keeps them for the rest of its
-;; life. Every thread jolt forks resets them first (java/concurrency.ss,
-;; fibers.ss): the switches describe the read in progress on the FORKING thread.
-(define (rdr-default-modes!)
-  (rdr-edn-mode #f) (rdr-discard-cb #f) (rdr-scan-mode #f) (rdr-suppress-pos #f))
+(define rdr-suppress-pos (sa-make-fresh-parameter #f))
 
 (define (rdr-skip-ws s i end)
   (let loop ((i i))
@@ -920,7 +912,7 @@
 ;; bound rdr-source-file. read-string leaves the file unset. The analyzer reads
 ;; this back via jolt.host/form-position to stamp :pos on call nodes; macros and
 ;; (meta (read-string "(…)")) see it too.
-(define rdr-source-file (make-thread-parameter #f))
+(define rdr-source-file (sa-make-fresh-parameter #f))
 ;; The NAME a position carries for the file being read, which is not always its
 ;; path. A namespace a require found on a root is named by its classpath name
 ;; ("mylib/where.clj"), as on the JVM, whatever the root's spelling ("./src",
@@ -947,7 +939,7 @@
 ;; Forms are read left-to-right, so the indices queried are non-decreasing within
 ;; one source string — keep a cursor and count newlines only over the delta
 ;; (O(n) total, not O(n^2)). A different string or a backward index resets it.
-(define rdr-pos-cursor (make-thread-parameter #f))   ; #f | (vector s i line col)
+(define rdr-pos-cursor (sa-make-fresh-parameter #f))   ; #f | (vector s i line col)
 (define (rdr-line-col-at s i)
   (let* ((n (string-length s))
          (cur (rdr-pos-cursor))
@@ -1015,7 +1007,7 @@
 ;; files under :execution — the program's own error — and only Compiler.load
 ;; and clojure.main/repl, reading source, wrap one under :read-source. The
 ;; position keys stay on either kind of read.
-(define rdr-data-read (make-thread-parameter #f))
+(define rdr-data-read (sa-make-fresh-parameter #f))
 ;; Whether a list form carries :line/:column. The reference's LispReader stamps
 ;; them only when its reader counts lines: a LineNumberingPushbackReader (a REPL,
 ;; Compiler.load over a file or a string, with-in-str) does, and read-string,
@@ -1025,7 +1017,7 @@
 ;; caller is reading source text through the data seam (rdr-data-pos, the
 ;; compile-eval spine's jolt-ce-read) and wants the positions a Compiler.load of
 ;; that text would give.
-(define rdr-data-pos (make-thread-parameter #f))
+(define rdr-data-pos (sa-make-fresh-parameter #f))
 (define (rdr-stamps-pos?)
   (and (not (rdr-suppress-pos))
        ;; clojure.edn's reader stamps none, off a line-numbering reader too
@@ -1296,7 +1288,7 @@
 ;; The forms #_ discards inside the #() body being read, newest first, or #f
 ;; outside one. A discarded % still counts, as on the JVM: #(vector %1 #_%&)
 ;; takes any number of args.
-(define rdr-anon-discards (make-thread-parameter #f))
+(define rdr-anon-discards (sa-make-fresh-parameter #f))
 (define (rdr-read-anon-fn s i end)       ; i at the '(' after '#'
   (let*-values (((discards) (box '()))
                 ((form j) (parameterize ((rdr-anon-discards discards)) (rdr-read-form s i end))))
@@ -1344,8 +1336,8 @@
 ;; reads 2, as it does on the JVM, since the first branch whose feature is on
 ;; wins. :read-cond :preserve hands each #? and #?@ back unresolved, as a
 ;; reader-conditional of its list.
-(define rdr-read-features (make-thread-parameter '()))
-(define rdr-read-cond-preserve (make-thread-parameter #f))
+(define rdr-read-features (sa-make-fresh-parameter '()))
+(define rdr-read-cond-preserve (sa-make-fresh-parameter #f))
 (define (rdr-feature? kw)
   (and (keyword? kw) (jolt-nil? (let ((n (keyword-t-ns kw))) (if n n jolt-nil)))
        (let ((name (keyword-t-name kw)))

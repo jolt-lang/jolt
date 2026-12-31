@@ -21,14 +21,17 @@
 ;; so they agree with defmulti. Loaded from rt.ss after seq.ss (jolt-invoke),
 ;; collections.ss (jolt=/key-hash/jolt-hash-map) and the var-cell machinery.
 
+;; *ns*'s root, what a thread that conveys nothing reads (RT's CURRENT_NS is
+;; interned with clojure.core as its root; clojure.main binds user over it).
+(define thread-root-ns "clojure.core")
 ;; THREAD-LOCAL: a Chez thread-parameter, so each OS thread (an nREPL
 ;; session worker / future) has its own current ns — vars stay global, only the
 ;; "current ns" pointer is per-thread, matching Clojure's thread-local *ns*. A new
-;; thread inherits the forking thread's value. `star-ns-cell` (the *ns* var cell,
+;; thread starts at the root. `star-ns-cell` (the *ns* var cell,
 ;; captured by dyn-binding.ss once *ns* exists) lets chez-current-ns DERIVE from a
 ;; thread-local (binding [*ns* ..]) so a bound *ns* drives load-string/analyzer
 ;; resolution; bootstrap-safe (it's #f until then, so we just read the parameter).
-(define chez-current-ns-param (make-thread-parameter "user"))
+(define chez-current-ns-param (sa-make-fresh-parameter "user" thread-root-ns))
 (define star-ns-cell #f)
 (define (chez-current-ns)
   (if star-ns-cell

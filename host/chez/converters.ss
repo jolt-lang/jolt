@@ -468,28 +468,27 @@
 ;; text however many names the process minted before it, which is what lets a
 ;; compile be cached on its text. The frame lives in a thread parameter bound by
 ;; parameterize, so concurrent compiles each keep their own, and a fiber's is
-;; rebound when it resumes. A thread forked during the compile inherits the
-;; parameter but not the frame: the owner slot sends it to the process counters.
+;; rebound when it resumes. A thread started during the compile has none and draws
+;; from the process counters.
 ;;
 ;; Slots: 0 gensym, 1 #() params, 2 read-time syntax-quote, 3 compile-time
 ;; syntax-quote, 4 analyzer locals, 5 a namespace's anon fn literals (registered
 ;; names, so unique per form), 6 back-end labels, 7 inline renames (both lexical,
-;; so from 0). Slot 8 is the owning thread.
-(define jolt-name-frame (make-thread-parameter #f))
+;; so from 0).
+(define jolt-name-frame (sa-make-fresh-parameter #f))
 (define (make-jolt-name-frame base)
-  (let ((v (make-vector 9 0)) (q (expt 2 18)))
+  (let ((v (make-vector 8 0)) (q (expt 2 18)))
     (vector-set! v 0 base)
     (vector-set! v 1 (+ base q))
     (vector-set! v 2 (+ base (* 2 q)))
     (vector-set! v 3 (+ base (* 3 q)))
     (vector-set! v 4 base)
     (vector-set! v 5 base)
-    (vector-set! v 8 (get-thread-id))
     v))
 ;; The next number from SLOT of this thread's frame, or #f outside one.
 (define (jolt-name-frame-next! slot)
   (let ((f (jolt-name-frame)))
-    (and f (eqv? (vector-ref f 8) (get-thread-id))
+    (and f
          (let ((n (+ (vector-ref f slot) 1)))
            (vector-set! f slot n)
            n))))

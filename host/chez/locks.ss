@@ -433,21 +433,19 @@
 ;; TIMED_WAITING while it is in a condition wait (below), BLOCKED while it waits to
 ;; enter a monitor (java/concurrency.ss), nothing — RUNNABLE — otherwise. Another
 ;; thread reads it by the thread's id. The box is made on a thread's first wait and
-;; found again through a thread parameter; the parameter carries the owning id
-;; because a forked thread inherits it. Writing it costs a box store on a wait that
+;; found again through a thread parameter. Writing it costs a box store on a wait that
 ;; is about to block anyway. A fiber never waits here; its state is the fiber
 ;; layer's to report (jolt-thread-state-hook, java/concurrency.ss).
 (define thread-state-boxes (make-eqv-hashtable))          ; thread id -> box
 (define thread-state-mu (make-mutex))
-(define thread-state-cell (make-thread-parameter #f))     ; (thread id . box)
+(define thread-state-cell (sa-make-fresh-parameter #f))
 (define (thread-state-box)
-  (let ((c (thread-state-cell)) (id (get-thread-id)))
-    (if (and (pair? c) (eqv? (car c) id))
-        (cdr c)
-        (let ((b (box #f)))
-          (jolt-with-mutex thread-state-mu (hashtable-set! thread-state-boxes id b))
-          (thread-state-cell (cons id b))
-          b))))
+  (or (thread-state-cell)
+      (let ((b (box #f)))
+        (jolt-with-mutex thread-state-mu
+          (hashtable-set! thread-state-boxes (get-thread-id) b))
+        (thread-state-cell b)
+        b)))
 ;; The recorded state of thread ID — WAITING, TIMED_WAITING or BLOCKED — or #f.
 (define (thread-wait-state id)
   (let ((b (jolt-with-mutex thread-state-mu (hashtable-ref thread-state-boxes id #f))))

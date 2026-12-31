@@ -1632,6 +1632,10 @@
 ;; The count is per thread, so a callback on a foreign or plain thread costs one
 ;; register write each way and changes nothing else. The dynamic-wind drops it
 ;; again if the body escapes by a raise.
+;; A thread C started gets its starting values first (scheme-adapter-runtime.ss
+;; sa-adopt-thread!): Chez attaches it with a copy of the boot thread's parameters
+;; as they are then, its bindings and its with-out-str among them. On any other
+;; thread that is one compare.
 ;; SYNTAX: (jolt-ffi-callable-body proc (argtype ...)) -> a procedure of as
 ;; many arguments, one per argtype.
 (define-syntax jolt-ffi-callable-body
@@ -1640,6 +1644,7 @@
     ((_ proc () (p ...))
      (let ((f proc))
        (lambda (p ...)
+         (sa-adopt-thread!)
          (dynamic-wind
            (lambda () (jolt-locks-enter!))
            (lambda () (f p ...))

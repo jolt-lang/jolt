@@ -642,7 +642,7 @@
 ;; Compiler.eval never does (a macro with an effect saw it twice). Bound by
 ;; jolt-compile-eval-form* around one form's analysis, so a nested compile
 ;; shadows it; only a top-level expansion (no locals in &env) is ever in it.
-(define hc-probe-expansions (make-thread-parameter '()))
+(define hc-probe-expansions (sa-make-fresh-parameter '()))
 ;; Expansions recorded by an aborted on-demand compile attempt (ondemand.ss)
 ;; so its fallback compilation replays them once (in FIFO order, matched by eq?
 ;; on `form`, or by normalized form+meta when an enclosing core macro
@@ -650,12 +650,12 @@
 ;; side-effecting macro expanders a second time. Holds #f outside an on-demand
 ;; fallback (zero cost when JOLT_ON_DEMAND is unset) or a box containing a list
 ;; of #(raw-form norm-form-or-#f expansion) entries.
-(define hc-replay-expansions (make-thread-parameter #f))
+(define hc-replay-expansions (sa-make-fresh-parameter #f))
 ;; The constants an on-demand fn already made, while the compiler takes it over
 ;; (ondemand.ss od-tier-compile): #(form local used?) for each, where LOCAL names a
 ;; parameter the constant is passed in. The analyzer reads FORM, by eq?, as that
 ;; local, so compiled code answers the object on-demand code did. '() otherwise.
-(define hc-replay-consts (make-thread-parameter '()))
+(define hc-replay-consts (sa-make-fresh-parameter '()))
 (define (hc-replayed-const form)
   (let loop ((bs (hc-replay-consts)))
     (cond ((null? bs) jolt-nil)
@@ -886,7 +886,7 @@
 ;; late binding the miss then reports at the call. So does jolt.host in every
 ;; walk: which of its vars exist depends on the host files a boot loaded, and its
 ;; guard is the static one (jolt-host-manifest.txt).
-(define hc-compiling-to-run (make-thread-parameter #f))
+(define hc-compiling-to-run (sa-make-fresh-parameter #f))
 (define (hc-late-bound-namespace? ctx target)
   (or (not (hc-compiling-to-run))
       (string=? target "jolt.host")))
@@ -1348,7 +1348,7 @@
 ;; to the same closed-world commitment (#1377). A thread parameter, not a global:
 ;; *compiler-options* is a dynamic var, so two threads loading code can ask for
 ;; different linkage, and the build flags above must not leak into either.
-(define hc-form-direct-link (make-thread-parameter #f))
+(define hc-form-direct-link (sa-make-fresh-parameter #f))
 ;; Does the current thread's *compiler-options* ask for direct linking?
 (define hc-kw-direct-linking (keyword #f "direct-linking"))
 (define hc-read-compiler-options (hc-var-reader "clojure.core" "*compiler-options*"))
@@ -1387,7 +1387,7 @@
 ;; under the default trace names every fn as it ran.
 (define hc-guarded-inline-on #f)
 (define (set-guarded-inline-flag! on) (set! hc-guarded-inline-on on))
-(define hc-form-guarded (make-thread-parameter #f))
+(define hc-form-guarded (sa-make-fresh-parameter #f))
 (define (hc-guarded-inline? ctx)
   (and (hc-form-guarded) (not (hc-inline-enabled? ctx))))
 ;; Either kind of runtime-spine splicing: direct-linked forms, or guarded ones.

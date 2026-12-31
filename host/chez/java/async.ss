@@ -1257,7 +1257,7 @@
 
 ;; (go-spawn thunk) — run thunk on a thread; return a buffered(1) channel that
 ;; conveys its value once then closes (a nil result just closes). Dynamic bindings
-;; are conveyed (Chez inherits the thread-parameter at fork; we install explicitly).
+;; are conveyed.
 
 ;; Print an uncaught-exception report to stderr — the JVM routes a thread body's
 ;; throw to the default uncaught-exception handler; silence here made a throwing
@@ -1547,7 +1547,7 @@
 ;; mutexes and condition. Threads only: a fiber can park in the await, and its
 ;; carrier's other fibers would share it. A refused alts leaves its handler
 ;; registered, so it drops it from the cache.
-(define ac-default-cache (make-thread-parameter #f))
+(define ac-default-cache (sa-make-fresh-parameter #f))
 (define (ac-default-handler!)
   (let ((h (ac-default-cache)))
     (if h

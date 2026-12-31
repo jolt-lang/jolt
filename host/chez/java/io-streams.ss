@@ -4734,7 +4734,7 @@
 ;; While a print is under way, pr-sink holds (port . writer): a user print-method
 ;; reached mid-stream is handed that Writer, as on the JVM, with the port flushed
 ;; first when the port is the Writer's own buffer, so its writes land in order.
-(define pr-sink (make-thread-parameter #f))
+(define pr-sink (sa-make-fresh-parameter #f))
 (define (writer-direct-port w)
   (and (jhost? w) (fx=? sink-pending-live 0)
        (let ((tag (jhost-tag w)))

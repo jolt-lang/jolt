@@ -109,7 +109,7 @@
 ;; never across user code or a wait — so it is a leaf.
 (define stm-clock 0)
 (define stm-mu (make-mutex))
-(define *txn* (make-thread-parameter #f))
+(define *txn* (sa-make-fresh-parameter #f))
 (define stm-retry-limit 10000)
 (define stm-barge-ms 10)        ; how long a transaction runs before it may barge
 (define stm-wait-ms 100)        ; how long a blocked transaction waits before retrying

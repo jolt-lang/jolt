@@ -629,7 +629,7 @@
 (define jolt-pprint-write-hook jolt-nil)
 ;; suppressed while __with-out-str captures output to a string port: there the
 ;; redirect, not *out*, defines where text goes (pr-str / print-str rely on it).
-(define jolt-pprint-hook-suppressed (make-thread-parameter #f))
+(define jolt-pprint-hook-suppressed (sa-make-fresh-parameter #f))
 (define out-cell #f)
 ;; What a write to the plain output port puts out. A surrogate unit (values.ss
 ;; jsurr) printed on its own is half a character ((print (char 0xD83D)), or

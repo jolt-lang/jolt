@@ -2665,10 +2665,11 @@
         (record-method-dispatch target method (apply jolt-vector args))
         (apply %io-host-call method target args))))
 
-;; --- the files a load READ ---------------------------------------------------
-;; Every file the io layer opens on behalf of USER code announces itself here.
+;; --- what a load read and required ---------------------------------------------
+;; The record of the load in progress, #f outside one: the AOT cache (loader.ss)
+;; binds it while it compiles a namespace, and keys the artifact on what it lists.
 ;;
-;; The AOT cache (loader.ss) binds the sink while it compiles a namespace: a
+;; Every file the io layer opens on behalf of USER code announces itself here: a
 ;; macro that slurps an external file bakes that file's CONTENTS into the
 ;; artifact exactly the way it bakes a macro expansion, so the file belongs in the
 ;; cache key. Keying on the .clj alone left an edited SQL migration serving the
@@ -2679,16 +2680,43 @@
 ;; answering nil is a compile-time answer like any other, and it stops being the
 ;; right one the moment someone adds the file.
 ;;
+;; The namespaces required (deps), and the rest the loader keeps beside them, are
+;; loader.ss's (aot-record-dep!).
+;;
 ;; It lives here rather than beside the cache because rt.ss is loaded in contexts
 ;; that never load loader.ss (bootstrap, devboot, the .ss unit tests), and the io
 ;; layer must not reference a name those don't have. Unbound (#f) in every
 ;; ordinary run — the cost off the compile path is one thread-parameter read.
-(define io-file-read-sink (make-thread-parameter #f))
+;;
+;; A load may hand part of its work to other threads, @(future (require 'dep)) at a
+;; top level. One it starts has its record; a task for a thread already running
+;; takes the record along (carry-load-record). What outlives the load does not go on
+;; writing to it: the record is closed as the load ends.
+(define-record-type load-record
+  (fields mu linkage (mutable open?) (mutable files) (mutable deps) (mutable mixed)
+          (mutable user-code?) (mutable live-edit?))
+  (nongenerative jolt-load-record-v1))
+(define (new-load-record linkage)
+  (make-load-record (make-mutex) linkage #t '() '() '() #f #f))
+(define current-load-record
+  (sa-make-inherited-parameter #f "a thread a load starts does part of the load"))
+;; Run THUNK as the load REC records. jolt-finally-in: a park inside it is not its end.
+(define (call-with-load-record rec thunk)
+  (jolt-wind* jolt-finally-in #f
+    (lambda () (parameterize ((current-load-record rec)) (thunk)))
+    (load-record-open?-set! rec #f)))
+;; F as another thread runs it: F itself outside a load, else F under the load's record.
+(define (carry-load-record f)
+  (let ((rec (current-load-record)))
+    (if (and rec (load-record-open? rec))
+        (lambda args (parameterize ((current-load-record rec)) (apply jolt-invoke f args)))
+        f)))
 (define (io-note-file-read! path)
-  (let ((sink (io-file-read-sink)))
-    (when (and (vector? sink) (string? path)
-               (not (member path (vector-ref sink 0))))
-      (vector-set! sink 0 (cons path (vector-ref sink 0))))))
+  (let ((rec (current-load-record)))
+    (when (and rec (load-record-open? rec) (string? path))
+      (jolt-with-mutex (load-record-mu rec)
+        (unless (member path (load-record-files rec))
+          (load-record-files-set! rec (cons path (load-record-files rec))))))))
 ;; An environment variable read is a compile-time answer the same way (#2178): a
 ;; macro that expands (System/getenv "MODE") bakes the value in, and the next run
 ;; with MODE set otherwise loaded the old expansion. It goes into the same list,
@@ -2697,7 +2725,7 @@
 ;; #f stands for the whole environment, (System/getenv) with no argument.
 (define io-env-read-prefix "\x0;env:")
 (define (io-note-env-read! name)
-  (when (vector? (io-file-read-sink))
+  (when (current-load-record)
     (io-note-file-read! (if name (string-append io-env-read-prefix name)
                             (string-append io-env-read-prefix "\x0;*")))))
 
@@ -4156,10 +4184,8 @@
   (let ((cl (current-base-loader)))
     (if (and cl (or (jhost? cl) (htable? cl))) cl the-classloader)))
 ;; The object for each running thread, by id, so another thread finds the same
-;; one; and this thread's own, cached in a thread parameter. The cell carries the
-;; owning thread's id because a Chez thread parameter is inherited by a forked
-;; thread, and a child must not report the parent's object as its own.
-(define thread-handle-cell (make-thread-parameter #f))      ; (thread-id . object)
+;; one; and this thread's own, cached in a thread parameter.
+(define thread-handle-cell (sa-make-fresh-parameter #f))
 (define thread-handles-by-id (make-eqv-hashtable))
 (define thread-handles-mutex (make-mutex))
 ;; Thread.start: the started thread IS its object. Registered by the parent right
@@ -4187,13 +4213,10 @@
   (let ((f (jolt-current-fiber)))
     (if f
         (fiber-thread-object f)
-        (let ((c (thread-handle-cell))
-              (id (get-thread-id)))
-          (if (and (pair? c) (eqv? (car c) id))
-              (cdr c)
-              (let ((h (thread-object-for-id! id)))
-                (thread-handle-cell (cons id h))
-                h))))))
+        (or (thread-handle-cell)
+            (let ((h (thread-object-for-id! (get-thread-id))))
+              (thread-handle-cell h)
+              h)))))
 (define (thread-handle-for-id id)
   (if (and (eqv? id (get-thread-id)) (not (jolt-current-fiber)))
       (current-thread-handle)

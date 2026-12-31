@@ -12,7 +12,7 @@
 ;;
 ;; Structure mirrors host/scheme-adapter/chez.ss: one section per CONTRACT.txt
 ;; tier, in contract order, with every name of that tier. Chez semantics PINNED
-;; in CONTRACT.txt (thread-parameter fork-inheritance, non-recursive mutexes,
+;; in CONTRACT.txt (what a new thread starts with, non-recursive mutexes,
 ;; numeric thread ids, spurious-wakeup conditions) are noted "must verify" — a
 ;; candidate is never asserted as matching without checking the target.
 ;;
@@ -23,11 +23,9 @@
 ;; tier: threads (SRFI-18 / (rnrs) threads)
 ;; ---------------------------------------------------------------------------
 ;;   fork-thread            UNIMPLEMENTED  Guile: SRFI-18 fork-thread.
-;;                                        must verify: contract pins THREAD-PARAMETER
-;;                                        FORK-INHERITANCE (child starts with creator's
-;;                                        current values); Guile's SRFI-39 parameters
-;;                                        default fresh per thread — inheritance must be
-;;                                        reproduced explicitly, like the host relies on.
+;;                                        must verify: what a child sees of its
+;;                                        creator's parameters, which decides how
+;;                                        sa-call-with-adopted-thread is written.
 ;;   memory-order-acquire   UNIMPLEMENTED  Guile: no-op when threads share no memory,
 ;;                                        else a fence; seq.ss publishes a forced
 ;;                                        tail behind memory-order-release.
@@ -45,9 +43,8 @@
 ;;   condition-signal       UNIMPLEMENTED  Guile: (rnrs) condition-signal.
 ;;   condition-broadcast    UNIMPLEMENTED  Guile: (rnrs) condition-broadcast.
 ;;   make-thread-parameter  UNIMPLEMENTED  Guile: make-thread-parameter (SRFI-18 style).
-;;                                        must verify: fork-inheritance, same note as
-;;                                        fork-thread (host conveys dyn-binding-stack and
-;;                                        *txn* through these).
+;;                                        must verify: same note as fork-thread (the host
+;;                                        makes its own through sa-make-*-parameter).
 ;;   get-thread-id          UNIMPLEMENTED  ?? Guile has no numeric per-thread id;
 ;;                                        current-thread returns an object.
 ;;                                        must verify: contract pins a NUMBER distinct per
