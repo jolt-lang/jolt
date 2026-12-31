@@ -558,7 +558,7 @@
              (let ((el (pvec-nth-in-range v i)))
                (set-car! c (fx+ i 1))
                el)
-             (throw-jvm (quote NoSuchElementException) "iterator exhausted"))))
+             (throw-jvm (quote NoSuchElementException) jolt-nil))))
       ((cseq? c)
        (let ((v (cseq-first c))
              (t (cseq-tail c)))
@@ -575,12 +575,12 @@
              (else (jolt-rest c))))
          v))
       ((or (jolt-nil? c) (empty-list-t? c))
-       (throw-jvm (quote NoSuchElementException) "iterator exhausted"))
+       (throw-jvm (quote NoSuchElementException) jolt-nil))
       (else
        (let ((s (jolt-seq c)))
          (if (jolt-nil? s)
              (begin (jiterator-cur-set! obj jolt-nil)
-                    (throw-jvm (quote NoSuchElementException) "iterator exhausted"))
+                    (throw-jvm (quote NoSuchElementException) jolt-nil))
              (let ((v (jolt-first s)))
                (jiterator-cur-set! obj (jolt-rest s))
                v)))))))
@@ -1532,12 +1532,9 @@
      (list (jolt-nth obj 0)))
     ((and (fx=? n 0) (jolt-map-entry? obj) (or (string=? name "val") (string=? name "getValue")))
      (list (jolt-nth obj 1)))
-    ;; java.util.Map views: keySet (a Set), values (a Collection), entrySet.
-    ((and (dot-is? name n "keySet" 0) (jolt-map? obj))
-     (list (apply jolt-hash-set (seq->list (jolt-keys obj)))))
-    ((and (dot-is? name n "values" 0) (jolt-map? obj))
-     (list (apply jolt-vector (seq->list (jolt-vals obj)))))
-    ((and (dot-is? name n "entrySet" 0) (jolt-map? obj)) (list (jolt-seq obj)))
+    ;; java.util.Map's views; a record has its own (record-class-methods)
+    ((and (jolt-map? obj) (or (dot-is? name n "keySet" 0) (dot-is? name n "values" 0) (dot-is? name n "entrySet" 0)))
+     (list (persistent-map-view obj name)))
     ;; (.spliterator coll): the host builds it (jutil-coll-views.ss on Chez)
     ((and (dot-is? name n "spliterator" 0) persistent-spliterator-hook) (list (persistent-spliterator-hook obj)))
     ;; (.reduce coll f) is clojure.lang.IReduce's, (.reduce coll f init)
@@ -1555,6 +1552,7 @@
     ;; methods jolt had no interop for, after every older clause so this
     ;; string=? chain costs the earlier methods what it always did
     ((dot-is? name n "entryAt" 1) (dot-coll-has! obj name args dck-assoc) (list (dot-coll-core "find" obj (car args))))
+    ((and (dot-is? name n "setValue" 1) (jolt-map-entry? obj)) (throw-jvm (quote UnsupportedOperationException) jolt-nil))
     ((or (dot-is? name n "indexOf" 1) (dot-is? name n "lastIndexOf" 1))
      (and (dot-coll-builtin! obj name args dck-list)
           (list (or (dot-coll-index-of obj (car args) (string=? name "lastIndexOf")) -1))))
@@ -2215,6 +2213,15 @@
          (cond ((string? c) c) ((vector? c) (proxy-class-name-hook x)) (else #f)))))
 ;; A persistent collection's java.util.Spliterator, or #f on a host that models none.
 (define persistent-spliterator-hook #f)
+;; A persistent map's keySet, values and entrySet are views over it
+;; (java/apersistent-map.ss on Chez); on a host without them, collections of the same
+;; elements in the map's own order.
+(define persistent-map-view
+  (lambda (m name)
+    (cond ((string=? name "keySet") (apply jolt-hash-set (seq->list (jolt-keys m))))
+          ((string=? name "values") (apply jolt-vector (seq->list (jolt-vals m))))
+          ((jolt-nil? (jolt-seq m)) jolt-empty-list)
+          (else (jolt-seq m)))))
 ;; Placing a reify form's class in the class graph is the host's (the Chez half
 ;; installs it with the graph, proxy.ss); a host without one keeps just the name.
 (define reify-class-graph-hook (lambda (name ifaces) #f))

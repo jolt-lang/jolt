@@ -4998,7 +4998,7 @@
              (let ((el (pvec-nth-in-range v i)))
                (set-car! c (fx+ i 1))
                el)
-             (throw-jvm 'NoSuchElementException "iterator exhausted"))))
+             (throw-jvm 'NoSuchElementException jolt-nil))))
       ((cseq? c)
        (let ((v (cseq-first c)) (t (cseq-tail c)))
          (jiterator-cur-set!
@@ -5012,13 +5012,13 @@
              (else (jolt-rest c))))
          v))
       ((or (jolt-nil? c) (empty-list-t? c))
-       (throw-jvm 'NoSuchElementException "iterator exhausted"))
+       (throw-jvm 'NoSuchElementException jolt-nil))
       (else
        (let ((s (jolt-seq c)))
          (if (jolt-nil? s)
              (begin
                (jiterator-cur-set! obj jolt-nil)
-               (throw-jvm 'NoSuchElementException "iterator exhausted"))
+               (throw-jvm 'NoSuchElementException jolt-nil))
              (let ((v (jolt-first s)))
                (jiterator-cur-set! obj (jolt-rest s))
                v)))))))
@@ -6030,12 +6030,11 @@
           (jolt-map-entry? obj)
           (or (string=? name "val") (string=? name "getValue")))
      (list (jolt-nth obj 1)))
-    ((and (dot-is? name n "keySet" 0) (jolt-map? obj))
-     (list (apply jolt-hash-set (seq->list (jolt-keys obj)))))
-    ((and (dot-is? name n "values" 0) (jolt-map? obj))
-     (list (apply jolt-vector (seq->list (jolt-vals obj)))))
-    ((and (dot-is? name n "entrySet" 0) (jolt-map? obj))
-     (list (jolt-seq obj)))
+    ((and (jolt-map? obj)
+          (or (dot-is? name n "keySet" 0)
+              (dot-is? name n "values" 0)
+              (dot-is? name n "entrySet" 0)))
+     (list (persistent-map-view obj name)))
     ((and (dot-is? name n "spliterator" 0)
           persistent-spliterator-hook)
      (list (persistent-spliterator-hook obj)))
@@ -6053,6 +6052,8 @@
     ((dot-is? name n "entryAt" 1)
      (dot-coll-has! obj name args dck-assoc)
      (list (dot-coll-core "find" obj (car args))))
+    ((and (dot-is? name n "setValue" 1) (jolt-map-entry? obj))
+     (throw-jvm 'UnsupportedOperationException jolt-nil))
     ((or (dot-is? name n "indexOf" 1)
          (dot-is? name n "lastIndexOf" 1))
      (and (dot-coll-builtin! obj name args dck-list)
@@ -6759,6 +6760,16 @@
            (else #f)))))
 
 (define persistent-spliterator-hook #f)
+
+(define persistent-map-view
+  (lambda (m name)
+    (cond
+      ((string=? name "keySet")
+       (apply jolt-hash-set (seq->list (jolt-keys m))))
+      ((string=? name "values")
+       (apply jolt-vector (seq->list (jolt-vals m))))
+      ((jolt-nil? (jolt-seq m)) jolt-empty-list)
+      (else (jolt-seq m)))))
 
 (define reify-class-graph-hook (lambda (name ifaces) #f))
 

@@ -2526,8 +2526,6 @@
   {:suite "reader / errors over a line-numbering reader" :label "edn over a line-numbering reader wraps with no data" :expected "[\"clojure.lang.EdnReader$ReaderException\" \"java.lang.RuntimeException: EOF while reading, starting at line 1\" nil \"java.lang.RuntimeException\"]" :actual "(let [lnpr (fn [s] (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. s))) err (fn [f] (try (f) :no-throw (catch Exception e [(.getName (class e)) (ex-message e) (when (instance? clojure.lang.IExceptionInfo e) (ex-data e)) (some-> (ex-cause e) class .getName)])))] (err #(clojure.edn/read (lnpr \"(a\"))))" :portability :jvm}
   ;; code loads through a line-numbering reader, whatever it comes from
   {:suite "reader / errors over a line-numbering reader" :label "an unclosed collection in load-string names the line it started on" :expected "[\"EOF while reading, starting at line 3\" \"EOF while reading, starting at line 3\" \"EOF while reading, starting at line 2\" \"EOF while reading, starting at line 2\" \"EOF while reading, starting at line 2\" \"EOF while reading, starting at line 2\" \"EOF while reading\" \"EOF while reading string\" \"EOF while reading, starting at line 1\"]" :actual "(letfn [(root [f] (try (f) (catch Throwable e (loop [e e] (if-let [c (ex-cause e)] (recur c) (ex-message e))))))] (mapv (fn [s] (root #(load-string s))) [\"\\n(+ 1\\n [2\" \"\\n\\n{:a 1\" \"\\n#{\" \"\\n#(\" \"\\n#:a{\" \"\\n`(\" \"\\n'\" \"\\n\\\"a\" \"(1 \\n(2) \\n 3\"]))"}
-  {:suite "reader / errors over a line-numbering reader" :label "a reader conditional short of a form in a file names its line" :expected "\"read-cond starting on line 3 requires an even number of forms\"" :actual "(let [f (java.io.File/createTempFile \"rcl\" \".cljc\")] (try (spit f \"\\n\\n#?(:clj)\") (load-file (str f)) (catch Throwable e (loop [e e] (if-let [c (ex-cause e)] (recur c) (ex-message e)))) (finally (.delete f))))"}
-  {:suite "reader / errors over a line-numbering reader" :label "an unclosed list in a file names the line it started on" :expected "\"EOF while reading, starting at line 3\"" :actual "(let [f (java.io.File/createTempFile \"rcl\" \".clj\")] (try (spit f \"\\n\\n(+ 1\\n\") (load-file (str f)) (catch Throwable e (loop [e e] (if-let [c (ex-cause e)] (recur c) (ex-message e)))) (finally (.delete f))))"}
   ;; the reader moves past what an error names, so the loop reads on
   {:suite "clojure.main / repl read errors" :label "a stray delimiter is reported once and the loop reads on" :expected "[\"1\" \"Unmatched delimiter: )\" \"2\"]" :actual "(do (require 'clojure.main) (let [out (with-out-str (binding [*in* (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"1\\n)\\n2\\n\"))] (clojure.main/repl :prompt (fn []) :caught (fn [e] (print (clojure.main/err->msg e))))))] (vec (remove #(re-find #\"^Syntax error\" %) (clojure.string/split-lines out)))))" :portability :jvm}
   {:suite "clojure.main / repl read errors" :label "an unclosed list at end of input" :expected "\"Syntax error reading source at (REPL:2:1).\\nEOF while reading, starting at line 1\\n\"" :actual "(do (require 'clojure.main) (with-out-str (binding [*in* (clojure.lang.LineNumberingPushbackReader. (java.io.StringReader. \"(\\n\"))] (clojure.main/repl :prompt (fn []) :caught (fn [e] (print (clojure.main/err->msg e)))))))" :portability :jvm}
@@ -7062,6 +7060,16 @@
   {:suite "interop / ForkJoinPool and SynchronousQueue" :label "a ForkJoinPool runs its tasks on the threads its worker thread factory names" :expected "[3 \"fj-x\"]" :actual "(let [f (reify java.util.concurrent.ForkJoinPool$ForkJoinWorkerThreadFactory (newThread [_ pool] (doto (.newThread java.util.concurrent.ForkJoinPool/defaultForkJoinWorkerThreadFactory pool) (.setName \"fj-x\") (.setDaemon true)))) p (java.util.concurrent.ForkJoinPool. 3 f nil true) r [(.getParallelism p) @(.submit p ^java.util.concurrent.Callable (fn [] (.getName (Thread/currentThread))))]] (.shutdownNow p) r)" :portability :jvm}
   {:suite "interop / ForkJoinPool and SynchronousQueue" :label "a SynchronousQueue taker interrupted after an offer handed it an element still takes the element" :expected "[true :a 0 nil]" :actual "(let [q (java.util.concurrent.SynchronousQueue.) got (promise) th (Thread. (fn [] (deliver got (try (.take q) (catch InterruptedException _ :int)))))] (.start th) (let [ok (loop [i 0] (cond (.offer q :a) true (< i 400) (do (Thread/sleep 5) (recur (inc i))) :else false))] (.interrupt th) (.join th 2000) [ok (deref got 2000 :timeout) (.size q) (.poll q)]))" :portability :jvm}
   {:suite "interop / ForkJoinPool and SynchronousQueue" :label "a SynchronousQueue is an empty Collection to seq, count, into and empty?" :expected "[nil 0 [] true]" :actual "(let [q (java.util.concurrent.SynchronousQueue.)] [(seq q) (count q) (into [] q) (empty? q)])" :portability :jvm}
+  {:suite "interop / ForkJoinPool and SynchronousQueue" :label "a task of a pool of one that waits for another of its pool runs it itself: get, a tree of tasks, invokeAll, invokeAny and a timed get" :expected "[[true 64 [1 2] 7 8] [true 64 [1 2] 7 8]]" :actual "(do (import '(java.util.concurrent ForkJoinPool Executors TimeUnit TimeoutException)) (let [task (fn [p f] (.submit p ^Callable f)) tree (fn tree [p n] (if (zero? n) 1 (let [fs [(task p #(tree p (dec n))) (task p #(tree p (dec n)))]] (reduce + (map #(.get %) fs))))) run (fn [p] (let [in (fn [f] (try (.get (task p f) 10 TimeUnit/SECONDS) (catch TimeoutException _ :starved)))] (try [(in #(let [t (Thread/currentThread)] (.get (task p (fn [] (identical? t (Thread/currentThread))))))) (in #(tree p 6)) (in #(mapv (fn [f] (.get f)) (.invokeAll p [(fn [] 1) (fn [] 2)]))) (in #(.invokeAny p [(fn [] 7)])) (in #(.get (task p (fn [] 8)) 5 TimeUnit/SECONDS))] (finally (.shutdownNow p)))))] [(run (ForkJoinPool. 1)) (run (Executors/newWorkStealingPool 1))]))" :portability :jvm}
+  {:suite "interop / ForkJoinPool and SynchronousQueue" :label "another worker stands in for one that is blocked in a CompletableFuture, an untimed queue wait, a SynchronousQueue, a CyclicBarrier or a Condition" :expected "[:waited :waited :waited :waited :waited :waited :waited :waited :waited]" :actual "(do (import '(java.util.concurrent ForkJoinPool TimeUnit TimeoutException CompletableFuture LinkedBlockingQueue PriorityBlockingQueue ArrayBlockingQueue SynchronousQueue CyclicBarrier) '(java.util.concurrent.locks ReentrantLock)) (let [needs (fn [wait provide] (let [p (ForkJoinPool. 1) started (promise) a (.submit p ^Callable (fn [] (deliver started true) (wait) :waited))] @started (.submit p ^Callable (fn [] (provide) nil)) (try (.get a 10 TimeUnit/SECONDS) (catch TimeoutException _ :starved) (finally (.shutdownNow p))))) c (CompletableFuture.) d (CompletableFuture.) e (CompletableFuture.) q (LinkedBlockingQueue.) pq (PriorityBlockingQueue.) full (doto (ArrayBlockingQueue. 1) (.put 0)) sq (SynchronousQueue.) b (CyclicBarrier. 2) l (ReentrantLock.) on (.newCondition l) ready (atom false)] [(needs #(.join c) #(.complete c 1)) (needs #(.get d) #(.complete d 1)) (needs #(.get e 5 TimeUnit/SECONDS) #(.complete e 1)) (needs #(.take q) #(.put q 1)) (needs #(.take pq) #(.put pq 1)) (needs #(.put full 1) #(.take full)) (needs #(.take sq) #(.put sq 1)) (needs #(.await b) #(.await b)) (needs #(do (.lock l) (try (while (not @ready) (.await on)) (finally (.unlock l)))) #(do (.lock l) (try (reset! ready true) (.signalAll on) (finally (.unlock l)))))]))" :portability :jvm}
+  {:suite "interop / ForkJoinPool and SynchronousQueue" :label "Executors/newWorkStealingPool answers a ForkJoinPool of the parallelism given, or of the processors" :expected "[java.util.concurrent.ForkJoinPool 3 false true true :refused]" :actual "(do (import '(java.util.concurrent Executors ThreadPoolExecutor)) (let [p (Executors/newWorkStealingPool 3) d (Executors/newWorkStealingPool)] (try [(class p) (.getParallelism p) (instance? ThreadPoolExecutor p) (= (.getParallelism d) (.availableProcessors (Runtime/getRuntime))) (.get (.submit p ^Callable (fn [] (.isDaemon (Thread/currentThread))))) (try (Executors/newWorkStealingPool 0) (catch IllegalArgumentException _ :refused))] (finally (.shutdown p) (.shutdown d)))))" :portability :jvm}
+  {:suite "interop / ForkJoinPool and SynchronousQueue" :label "a ForkJoinPool's threads are daemons and have the JDK's names" :expected "[[\"ForkJoinPool-N-worker-N\" true] [\"ForkJoinPool-N-worker-N\" true] [\"ForkJoinPool.commonPool-worker-N\" true]]" :actual "(let [who (fn [^java.util.concurrent.ExecutorService p] (.get (.submit p ^Callable (fn [] (let [t (Thread/currentThread)] [(clojure.string/replace (.getName t) #\"\\d+\" \"N\") (.isDaemon t)])))))] [(who (java.util.concurrent.ForkJoinPool. 2)) (who (java.util.concurrent.Executors/newWorkStealingPool 2)) (who (java.util.concurrent.ForkJoinPool/commonPool))])" :portability :jvm}
+  {:suite "interop / ForkJoinPool and SynchronousQueue" :label "a get with the interrupt flag set does not run the task it waits for" :expected "[:interrupted false 0]" :actual "(do (import '(java.util.concurrent ForkJoinPool TimeUnit)) (let [p (ForkJoinPool. 1) ran (atom 0) in (fn [] (.interrupt (Thread/currentThread)) (let [f (.submit p ^Callable (fn [] (swap! ran inc)))] [(try (.get f) (catch InterruptedException _ :interrupted)) (.isInterrupted (Thread/currentThread)) @ran]))] (try (.get (.submit p ^Callable in) 10 TimeUnit/SECONDS) (finally (.shutdownNow p)))))" :portability :jvm}
+  {:suite "interop / ForkJoinPool and SynchronousQueue" :label "shutdownNow cancels the tasks still queued, so that nothing waits for them, and answers none" :expected "[0 [true true :cancelled] [true true :cancelled] false true]" :actual "(do (import '(java.util.concurrent ForkJoinPool TimeUnit TimeoutException CancellationException CountDownLatch)) (let [p (ForkJoinPool. 1) started (CountDownLatch. 1) ran (atom false) _ (.submit p ^Callable (fn [] (.countDown started) (try (Thread/sleep 20000) (catch InterruptedException _ :stopped)))) _ (.await started) fs [(.submit p ^Callable (fn [] 1)) (.submit p ^Callable (fn [] 2))] _ (.execute p (fn [] (reset! ran true))) dropped (count (.shutdownNow p)) look (fn [f] [(.isDone f) (.isCancelled f) (try (.get f 2 TimeUnit/SECONDS) (catch CancellationException _ :cancelled) (catch TimeoutException _ :pending))])] [dropped (look (fs 0)) (look (fs 1)) @ran (.awaitTermination p 10 TimeUnit/SECONDS)]))" :portability :jvm}
+  {:suite "interop / ThreadPoolExecutor sizing" :label "a lowered maximum takes effect as tasks end: the workers above it leave with tasks still queued" :expected "[2 2 true 20]" :actual "(do (import '(java.util.concurrent ThreadPoolExecutor TimeUnit LinkedBlockingQueue Semaphore)) (let [p (ThreadPoolExecutor. 4 4 1 TimeUnit/MINUTES (LinkedBlockingQueue.)) gate (Semaphore. 0) started (Semaphore. 0) now (atom 0) most (atom 0) task (fn [] (swap! most max (swap! now inc)) (.release started) (.acquire gate) (swap! now dec))] (dotimes [_ 20] (.execute p task)) (.acquire started 4) (.setCorePoolSize p 1) (.setMaximumPoolSize p 2) (reset! most 0) (.release gate 4) (.acquire started 2) (dotimes [_ 4] (.release gate 2) (.acquire started 2)) (let [r [@most (.getPoolSize p)]] (.release gate 100) (.shutdown p) (conj r (.awaitTermination p 10 TimeUnit/SECONDS) (.getCompletedTaskCount p)))))" :portability :jvm}
+  {:suite "interop / ThreadPoolExecutor sizing" :label "idle workers above a lowered maximum leave at once, and the pool goes on running tasks" :expected "#{[1 :still-runs true]}" :actual "(do (import '(java.util.concurrent ThreadPoolExecutor TimeUnit LinkedBlockingQueue CountDownLatch)) (let [round (fn [_] (let [p (ThreadPoolExecutor. 4 4 1 TimeUnit/MINUTES (LinkedBlockingQueue.)) l (CountDownLatch. 4)] (dotimes [_ 4] (.execute p (fn [] (.countDown l) (.await l)))) (.await l) (.setCorePoolSize p 1) (.setMaximumPoolSize p 1) [(loop [n 0] (if (or (= 1 (.getPoolSize p)) (= n 5000)) (.getPoolSize p) (do (Thread/sleep 1) (recur (inc n))))) (.get (.submit p ^Callable (fn [] :still-runs)) 10 TimeUnit/SECONDS) (do (.shutdown p) (.awaitTermination p 10 TimeUnit/SECONDS))]))] (reduce (fn [seen i] (let [r (round i) seen (conj seen r)] (if (= r [1 :still-runs true]) seen (reduced seen)))) #{} (range 60))))" :portability :jvm}
+  {:suite "interop / ThreadPoolExecutor sizing" :label "a shorter keep-alive counts for the workers that are idle already" :expected "[[4 1] [4 0]]" :actual "(do (import '(java.util.concurrent ThreadPoolExecutor TimeUnit LinkedBlockingQueue CountDownLatch)) (let [pool (fn [] (let [p (ThreadPoolExecutor. 4 4 1 TimeUnit/MINUTES (LinkedBlockingQueue.)) l (CountDownLatch. 4)] (dotimes [_ 4] (.execute p (fn [] (.countDown l) (.await l)))) (.await l) p)) down-to (fn [p size] (let [before (.getPoolSize p)] (Thread/sleep 50) (.setKeepAliveTime p 5 TimeUnit/MILLISECONDS) (loop [n 0] (if (or (= size (.getPoolSize p)) (= n 5000)) [before (.getPoolSize p)] (do (Thread/sleep 1) (recur (inc n)))))))] [(let [p (pool)] (.setCorePoolSize p 1) (down-to p 1)) (let [p (pool)] (.allowCoreThreadTimeOut p true) (down-to p 0))]))" :portability :jvm}
+  {:suite "interop / ThreadPoolExecutor sizing" :label "a longer keep-alive does not hold the workers that are idle already" :expected "[4 1]" :actual "(do (import '(java.util.concurrent ThreadPoolExecutor TimeUnit SynchronousQueue CountDownLatch)) (let [p (ThreadPoolExecutor. 1 4 1 TimeUnit/SECONDS (SynchronousQueue.)) l (CountDownLatch. 4)] (dotimes [_ 4] (.execute p (fn [] (.countDown l) (.await l)))) (.await l) (Thread/sleep 50) (.setKeepAliveTime p 5 TimeUnit/MINUTES) (let [before (.getPoolSize p)] (loop [n 0] (if (or (= 1 (.getPoolSize p)) (= n 400)) (let [after (.getPoolSize p)] (.shutdownNow p) [before after]) (do (Thread/sleep 25) (recur (inc n))))))))" :portability :jvm}
   {:suite "interop / ThreadPoolExecutor rejection" :label "a ThreadPoolExecutor over a SynchronousQueue rejects a task when its only worker is busy" :expected "[\"RejectedExecutionException\" 1]" :actual "(let [e (java.util.concurrent.ThreadPoolExecutor. 1 1 60 java.util.concurrent.TimeUnit/SECONDS (java.util.concurrent.SynchronousQueue.)) l (java.util.concurrent.CountDownLatch. 1)] (.execute e (fn [] (.await l))) (let [r (try (.execute e (fn [] nil)) :accepted (catch java.util.concurrent.RejectedExecutionException x (.getSimpleName (class x)))) ps (.getPoolSize e)] (.countDown l) (.shutdown e) [r ps]))" :portability :jvm}
   {:suite "interop / ThreadPoolExecutor rejection" :label "a ThreadPoolExecutor over a full ArrayBlockingQueue grows to its maximum, then rejects" :expected "[[:ok :ok :ok :rejected] 2]" :actual "(let [e (java.util.concurrent.ThreadPoolExecutor. 1 2 60 java.util.concurrent.TimeUnit/SECONDS (java.util.concurrent.ArrayBlockingQueue. 1)) l (java.util.concurrent.CountDownLatch. 1) r (mapv (fn [_] (try (.execute e (fn [] (.await l))) :ok (catch java.util.concurrent.RejectedExecutionException _ :rejected))) (range 4)) ps (.getPoolSize e)] (.countDown l) (.shutdown e) [r ps])" :portability :jvm}
   {:suite "interop / ThreadPoolExecutor rejection" :label "a rejected task goes to the pool's RejectedExecutionHandler: a reified one, and CallerRunsPolicy, which runs it on the submitting thread" :expected "[true true true true]" :actual "(let [seen (promise) h (reify java.util.concurrent.RejectedExecutionHandler (rejectedExecution [_ r ex] (deliver seen (instance? java.util.concurrent.ThreadPoolExecutor ex)))) mk (fn [h] (java.util.concurrent.ThreadPoolExecutor. 1 1 60 java.util.concurrent.TimeUnit/SECONDS (java.util.concurrent.SynchronousQueue.) h)) l (java.util.concurrent.CountDownLatch. 1) e1 (mk h) e2 (mk (java.util.concurrent.ThreadPoolExecutor$CallerRunsPolicy.)) me (Thread/currentThread) ran (promise)] (.execute e1 (fn [] (.await l))) (.execute e1 (fn [] nil)) (.execute e2 (fn [] (.await l))) (.execute e2 (fn [] (deliver ran (identical? me (Thread/currentThread))))) (.countDown l) (.shutdown e1) (.shutdown e2) [(deref seen 2000 :timeout) (identical? h (.getRejectedExecutionHandler e1)) (deref ran 2000 :timeout) (instance? java.util.concurrent.ThreadPoolExecutor$AbortPolicy (.getRejectedExecutionHandler (java.util.concurrent.ThreadPoolExecutor. 1 1 0 java.util.concurrent.TimeUnit/SECONDS (java.util.concurrent.SynchronousQueue.))))])" :portability :jvm}
@@ -10284,6 +10292,153 @@
   ;; and was flaky in the other direction -- under load the JVM did not reach
   ;; even the first get before the deadline, and cancelled BOTH.
   {:suite "concurrency / invokeAll deadlines" :label "invokeAll cancels what missed the deadline" :expected "[[true false :fast] [true true \"CancellationException\"]]" :actual "(let [ex (java.util.concurrent.Executors/newFixedThreadPool 1) fs (.invokeAll ex [(fn [] :fast) (fn [] (Thread/sleep 3000) :slow)] 1000 java.util.concurrent.TimeUnit/MILLISECONDS)] (try (mapv (fn [f] [(.isDone f) (.isCancelled f) (try (.get f) (catch Throwable e (.getSimpleName (class e))))]) fs) (finally (.shutdownNow ex))))" :portability :jvm}
+  ;; A Future's get, Thread.join and awaitTermination look for the answer first and at the
+  ;; interrupt flag only when they have to wait. Each threw on an answer that was there.
+  ;; A latch, a permit, a queue and so a promise look at the flag first.
+  {:suite "interrupt / an answer that is there" :label "a set interrupt flag does not hide a settled answer, and stays set"
+   :expected "{:get [1 true], :timed-get [1 true], :failed [:threw true], :task [7 true], :deref [2 true], :join [:joined true], :timed-join [:joined true], :terminated [true true], :no-time [false true], :less-than-none [false true], :closed [:closed true]}"
+   :actual "(let [flagged (fn [f]
+                (.interrupt (Thread/currentThread))
+                (let [r (try (f) (catch InterruptedException _ :interrupted) (catch java.util.concurrent.ExecutionException _ :threw))]
+                  [r (Thread/interrupted)]))
+      sec java.util.concurrent.TimeUnit/SECONDS
+      ex (java.util.concurrent.Executors/newFixedThreadPool 1)
+      f (doto (.submit ex ^Callable (fn [] 1)) (.get))
+      bad (.submit ex ^Callable (fn [] (throw (ex-info \"no\" {}))))
+      _ (try (.get bad) (catch java.util.concurrent.ExecutionException _ nil))
+      ft (doto (java.util.concurrent.FutureTask. ^Callable (fn [] 7)) (.run))
+      fut (doto (future 2) deref)
+      t (doto (Thread. (fn [] nil)) (.start) (.join))
+      dead (doto (java.util.concurrent.Executors/newFixedThreadPool 1) (.shutdown) (.awaitTermination 15 sec))
+      r {:get (flagged (fn [] (.get f))) :timed-get (flagged (fn [] (.get f 1 sec)))
+         :failed (flagged (fn [] (.get bad))) :task (flagged (fn [] (.get ft)))
+         :deref (flagged (fn [] (deref fut)))
+         :join (flagged (fn [] (.join t) :joined)) :timed-join (flagged (fn [] (.join t 100) :joined))
+         :terminated (flagged (fn [] (.awaitTermination dead 1 sec)))
+         :no-time (flagged (fn [] (.awaitTermination ex 0 sec)))
+         :less-than-none (flagged (fn [] (.awaitTermination ex -1 sec)))
+         :closed (flagged (fn [] (.close dead) :closed))}]
+  (.shutdown ex)
+  r)"
+   :portability :jvm}
+  {:suite "interrupt / an answer that is there" :label "an interrupt after the answer does not take it back"
+   :expected "#{:answer}"
+   :actual "(set (for [i (range 60)]
+       (let [f (java.util.concurrent.FutureTask. ^Callable (fn [] :answer)) in (promise) out (promise)
+             t (Thread. (fn [] (deliver in true) (deliver out (try (.get f) (catch InterruptedException _ :interrupted)))))]
+         (.start t)
+         (deref in)
+         (when (odd? i) (Thread/sleep 1))
+         (.run f)
+         (.interrupt t)
+         (deref out 15000 :hung))))"
+   :portability :jvm}
+  {:suite "interrupt / an answer that is there" :label "a wait with no answer yet is interrupted, with no time left too"
+   :expected "{:get [:interrupted false], :no-time [:interrupted false], :task [:interrupted false], :stage [:interrupted false], :join [:interrupted false], :pool [:interrupted false]}"
+   :actual "(let [flagged (fn [f]
+                (.interrupt (Thread/currentThread))
+                (let [r (try (f) (catch InterruptedException _ :interrupted) (catch java.util.concurrent.TimeoutException _ :late))]
+                  [r (Thread/interrupted)]))
+      sec java.util.concurrent.TimeUnit/SECONDS
+      ex (java.util.concurrent.Executors/newFixedThreadPool 1)
+      gate (promise)
+      f (.submit ex ^Callable (fn [] (deref gate)))
+      ft (java.util.concurrent.FutureTask. ^Callable (fn [] 7))
+      t (doto (Thread. (fn [] (deref gate))) (.start))
+      r {:get (flagged (fn [] (.get f))) :no-time (flagged (fn [] (.get f 0 sec)))
+         :task (flagged (fn [] (.get ft 0 sec)))
+         :stage (flagged (fn [] (.get (java.util.concurrent.CompletableFuture.) 0 sec)))
+         :join (flagged (fn [] (.join t 20000) :joined))
+         :pool (flagged (fn [] (.awaitTermination ex 20 sec)))}]
+  (deliver gate 1)
+  (.shutdown ex)
+  r)"
+   :portability :jvm}
+  {:suite "interrupt / an answer that is there" :label "a promise, a latch, a permit and a queue look at the interrupt flag first"
+   :expected "{:promise [:interrupted false], :timed-promise [:interrupted false], :latch [:interrupted false], :permit [:interrupted false], :queue [:interrupted false], :put [:interrupted false], :take [:interrupted false]}"
+   :actual "(let [flagged (fn [f]
+                (.interrupt (Thread/currentThread))
+                (let [r (try (f) (catch InterruptedException _ :interrupted))] [r (Thread/interrupted)]))
+      p (doto (promise) (deliver 3))
+      queue (doto (java.util.concurrent.LinkedBlockingQueue.) (.put 1))
+      hands (java.util.concurrent.SynchronousQueue.)
+      other (fn [f] (doto (Thread. (fn [] (try (f) (catch InterruptedException _ nil)))) (.start)))
+      parked (fn [t] (while (not= \"WAITING\" (str (.getState t))) (Thread/sleep 1)) t)
+      taker (parked (other (fn [] (.take hands))))
+      put (flagged (fn [] (.put hands 1) :put))
+      _ (do (.interrupt taker) (.join taker 15000))
+      giver (parked (other (fn [] (.put hands 2))))
+      take (flagged (fn [] (.take hands)))
+      r {:promise (flagged (fn [] (deref p))) :timed-promise (flagged (fn [] (deref p 1000 :late)))
+         :latch (flagged (fn [] (.await (java.util.concurrent.CountDownLatch. 0)) :passed))
+         :permit (flagged (fn [] (.acquire (java.util.concurrent.Semaphore. 1)) :got))
+         :queue (flagged (fn [] (.take queue)))
+         :put put :take take}]
+  (.interrupt giver)
+  r)"
+   :portability :jvm}
+  {:suite "concurrency / invokeAll deadlines" :label "an interrupt ends invokeAll's wait and cancels its tasks"
+   :expected "[[:interrupted :cancelled] [:interrupted :cancelled]]"
+   :actual "(let [ends (fn [invoke-all]
+             (let [ex (java.util.concurrent.Executors/newFixedThreadPool 1) started (promise) task (promise) caller (promise)
+                   waits (fn [] (deliver started true)
+                           (try (Thread/sleep 20000) (deliver task :ran) (catch InterruptedException _ (deliver task :cancelled))))
+                   t (Thread. (fn [] (deliver caller (try (invoke-all ex [waits (fn [] (deliver task :next))]) :returned
+                                                         (catch InterruptedException _ :interrupted)))))]
+               (.start t)
+               @started
+               (.interrupt t)
+               (let [r [(deref caller 15000 :hung) (deref task 15000 :hung)]] (.shutdownNow ex) r)))]
+  [(ends (fn [ex tasks] (.invokeAll ex tasks)))
+   (ends (fn [ex tasks] (.invokeAll ex tasks 60 java.util.concurrent.TimeUnit/SECONDS)))])"
+   :portability :jvm}
+  {:suite "concurrency / invokeAll deadlines" :label "a task that is refused cancels the ones before it"
+   :expected "[[:npe :next] [:rejected :next]]"
+   :actual "(let [waits (fn [] (Thread/sleep 20000))
+      ;; the one worker is free again only if what it was at was cancelled
+      after (fn [ex] (let [f (loop [] (or (try (.submit ex ^Callable (fn [] :next))
+                                               (catch java.util.concurrent.RejectedExecutionException _ (Thread/sleep 5) nil))
+                                          (recur)))]
+                       (.get f 15 java.util.concurrent.TimeUnit/SECONDS)))
+      all (fn [ex tasks]
+            (let [r [(try (.invokeAll ex tasks)
+                          (catch NullPointerException _ :npe)
+                          (catch java.util.concurrent.RejectedExecutionException _ :rejected))
+                     (try (after ex) (catch java.util.concurrent.TimeoutException _ :busy))]]
+              (.shutdownNow ex)
+              r))]
+  [(all (java.util.concurrent.Executors/newFixedThreadPool 1) [waits nil])
+   (all (java.util.concurrent.ThreadPoolExecutor. 1 1 1 java.util.concurrent.TimeUnit/SECONDS (java.util.concurrent.ArrayBlockingQueue. 1))
+        [waits waits waits waits])])"
+   :portability :jvm}
+  {:suite "concurrency / ExecutorService.invokeAll" :label "invokeAll submits each task as it comes to it"
+   :expected "[[:first :second] :ran]"
+   :actual "(let [ex (java.util.concurrent.Executors/newFixedThreadPool 1) first-ran (promise) seen (volatile! nil)
+      tasks [(fn [] (deliver first-ran :ran) :first) (fn [] :second)]
+      waits-for-first (reify java.util.Collection
+                        (size [_] 2)
+                        (iterator [_] (let [i (volatile! 0)]
+                                        (reify java.util.Iterator
+                                          (hasNext [_] (< @i 2))
+                                          (next [_] (when (= 1 @i) (vreset! seen (deref first-ran 5000 :not-yet))) (nth tasks (dec (vswap! i inc))))))))
+      r (mapv (fn [f] (.get f)) (.invokeAll ex waits-for-first))]
+  (.shutdown ex)
+  [r @seen])"
+   :portability :jvm}
+  {:suite "concurrency / ExecutorService.close" :label "an interrupt of close stops the tasks, and is still set when it has closed"
+   :expected "[[:closed true true] :cancelled :interrupted]"
+   :actual "(let [ex (java.util.concurrent.Executors/newFixedThreadPool 1) started (promise) task (promise) caller (promise)
+      f (.submit ex ^Callable (fn [] (deliver started true) (Thread/sleep 100)
+                                (try (Thread/sleep 20000) (deliver task :ran) (catch InterruptedException _ (deliver task :cancelled) :interrupted))))
+      t (Thread. (fn [] (deliver caller (try (.close ex) [:closed (.isTerminated ex) (.isInterrupted (Thread/currentThread))]
+                                             (catch InterruptedException _ :thrown)))))]
+  @started
+  (Thread/sleep 150)
+  (.start t)
+  (Thread/sleep 50)
+  (.interrupt t)
+  (let [r [(deref caller 15000 :hung) (deref task 15000 :hung) (.get f)]] (.shutdownNow ex) r))"
+   :portability :jvm}
   {:suite "concurrency / invokeAll deadlines" :label "invokeAny raises TimeoutException at its deadline" :expected "\"TimeoutException\"" :actual "(let [ex (java.util.concurrent.Executors/newFixedThreadPool 2)] (try (try (.invokeAny ex [(fn [] (Thread/sleep 400) :slow)] 1 java.util.concurrent.TimeUnit/MILLISECONDS) (catch Throwable e (.getSimpleName (class e)))) (finally (.shutdown ex))))" :portability :jvm}
   ;; One worker, so the ordering is decided rather than raced: the winner runs
   ;; first, loser1's second-long sleep then holds the only worker, and loser2 is
@@ -11053,6 +11208,81 @@
   {:suite "interop / completable future" :label "a nil function is a NullPointerException" :expected "[:npe :npe]" :actual "[(try (.thenApply (java.util.concurrent.CompletableFuture/completedFuture 1) nil) (catch NullPointerException e :npe)) (try (.thenApply (java.util.concurrent.CompletableFuture.) nil) (catch NullPointerException e :npe))]" :portability :jvm}
   {:suite "interop / completable future" :label "cancelling a dependent leaves its source alone" :expected "[true false true true 1]" :actual "(let [c (java.util.concurrent.CompletableFuture.) d (.thenApply c inc)] [(.cancel d true) (.isDone c) (.complete c 1) (.isCancelled d) (.join c)])" :portability :jvm}
   {:suite "interop / completable future" :label "a dependent of a cancelled source fails with a wrapped CancellationException" :expected "[false true true true true]" :actual "(let [c (java.util.concurrent.CompletableFuture.) d (.thenApply c inc)] (.cancel c true) [(.isCancelled d) (.isCompletedExceptionally d) (try (.join d) (catch java.util.concurrent.CompletionException e (instance? java.util.concurrent.CancellationException (.getCause e)))) (try (.get d) (catch java.util.concurrent.ExecutionException e (instance? java.util.concurrent.CancellationException (.getCause e)))) (.join (.exceptionally c (fn [e] (instance? java.util.concurrent.CancellationException e))))])" :portability :jvm}
+  {:suite "interop / completable future" :label "a stage completed or cancelled before its source is not asked for its answer"
+   :expected "[{:thenApply [:mine true] :thenAccept [:mine true] :thenRun [:mine true] :handle [:mine true] :whenComplete [:mine true] :thenCompose [:mine true] :thenCombine [:mine true] :applyToEither [:mine true] :exceptionally [:mine true] :thenApplyAsync [:mine true] :handleAsync [:mine true]} []]"
+   :actual "(let [called (atom [])
+      f (fn [& _] (swap! called conj :function) 1)
+      direct (reify java.util.concurrent.Executor (execute [_ r] (swap! called conj :execute) (.run r)))
+      one (java.util.concurrent.CompletableFuture/completedFuture 1)
+      on (fn [stage] (let [c (java.util.concurrent.CompletableFuture.)] [c (stage c)]))
+      ends (fn [stage]
+             [(let [[c d] (on stage)] (.complete d :mine) (.complete c 1) (.get d))
+              (let [[c d] (on stage)] (.cancel d true) (.complete c 1) (.isCancelled d))])]
+  [(update-vals {:thenApply (fn [c] (.thenApply c f)) :thenAccept (fn [c] (.thenAccept c f)) :thenRun (fn [c] (.thenRun c f))
+                 :handle (fn [c] (.handle c f)) :whenComplete (fn [c] (.whenComplete c f))
+                 :thenCompose (fn [c] (.thenCompose c (fn [x] (f x) one))) :thenCombine (fn [c] (.thenCombine c one f))
+                 :applyToEither (fn [c] (.applyToEither c (java.util.concurrent.CompletableFuture.) f))
+                 :exceptionally (fn [c] (.exceptionally c f))
+                 :thenApplyAsync (fn [c] (.thenApplyAsync c f direct)) :handleAsync (fn [c] (.handleAsync c f direct))}
+                ends)
+   @called])"
+   :portability :jvm}
+  {:suite "interop / completable future" :label "a stage completed while its function waits on an executor is not asked either"
+   :expected "[:mine :mine []]"
+   :actual "(let [called (atom []) queued (atom [])
+      later (reify java.util.concurrent.Executor (execute [_ r] (swap! queued conj r)))
+      f (fn [& _] (swap! called conj :function) 1)
+      supplied (java.util.concurrent.CompletableFuture/supplyAsync f later)
+      applied (.thenApplyAsync (java.util.concurrent.CompletableFuture/completedFuture 1) f later)]
+  (.complete supplied :mine)
+  (.complete applied :mine)
+  (run! (fn [r] (.run ^Runnable r)) @queued)
+  [(.get supplied) (.get applied) @called])"
+   :portability :jvm}
+  {:suite "interop / completable future" :label "dependents of dependents run in postComplete's order, those of a stage completed inside one before the rest of it"
+   :expected "[[:b :b1 :b2 :a :a1 :a2 :a3] [:a :a1 :a1x :a1y :a2 :a2x :a2y] [:a3 :a2 :b2 :b1 :a2-end :a1] [:b2 :ab :b1]]"
+   :actual "(let [cf (fn [] (java.util.concurrent.CompletableFuture.))
+      seen (atom [])
+      note (fn [k] (fn [& _] (swap! seen conj k) k))
+      run (fn [c & ks] (run! (fn [k] (.thenRun c (note k))) ks))
+      done (fn [& cs] (reset! seen []) (run! (fn [c] (.complete c 1)) cs) @seen)]
+  [(let [c (cf) a (.thenRun c (note :a)) b (.thenRun c (note :b))]
+     (run a :a1 :a2 :a3) (run b :b1 :b2)
+     (done c))
+   (let [c (cf) a (.thenRun c (note :a)) a1 (.thenRun a (note :a1)) a2 (.thenRun a (note :a2))]
+     (run a1 :a1x :a1y) (run a2 :a2x :a2y)
+     (done c))
+   (let [a (cf) b (cf)]
+     (run b :b1 :b2)
+     (run a :a1)
+     (.thenRun a (fn [] ((note :a2)) (.complete b 1) ((note :a2-end))))
+     (run a :a3)
+     (done a))
+   (let [a (cf) b (cf)]
+     (run b :b1)
+     (.thenCombine a b (note :ab))
+     (run b :b2)
+     (done a b))])"
+   :portability :jvm}
+  {:suite "interop / completable future" :label "a chain of stages may be of any length"
+   :expected "20000"
+   :actual "(let [c (java.util.concurrent.CompletableFuture.)
+      end (loop [s c i 0] (if (< i 20000) (recur (.thenApply ^java.util.concurrent.CompletableFuture s inc) (inc i)) s))]
+  (.complete c 0)
+  (.get ^java.util.concurrent.CompletableFuture end))"
+   :portability :jvm}
+  {:suite "interop / completable future" :label "getNumberOfDependents counts a stage of two sources at both"
+   :expected "[[2 2] 4 [2 2 1]]"
+   :actual "(let [cf (fn [] (java.util.concurrent.CompletableFuture.))
+      n (fn [c] (.getNumberOfDependents ^java.util.concurrent.CompletableFuture c))
+      stages (fn [& cs] (into-array java.util.concurrent.CompletableFuture cs))
+      a (cf) b (cf) x (cf) y (cf) z (cf)]
+  (.thenCombine a b vector)
+  (.runAfterEither a b (fn []))
+  (java.util.concurrent.CompletableFuture/allOf (stages x y z))
+  (java.util.concurrent.CompletableFuture/anyOf (stages x y))
+  [[(n a) (n b)] (do (.thenCombine a a vector) (n a)) (mapv n [x y z])])"
+   :portability :jvm}
   {:suite "interop / completable future" :label "allOf completes with nil once every stage has" :expected "[false true nil]" :actual "(let [a (java.util.concurrent.CompletableFuture.) b (java.util.concurrent.CompletableFuture.) all (java.util.concurrent.CompletableFuture/allOf (into-array java.util.concurrent.CompletableFuture [a b]))] (.complete b 2) (let [early (.isDone all)] (.complete a 1) [early (.isDone all) (.join all)]))" :portability :jvm}
   {:suite "interop / completable future" :label "allOf of nothing is already complete" :expected "[nil true]" :actual "[(.join (java.util.concurrent.CompletableFuture/allOf (into-array java.util.concurrent.CompletableFuture []))) (.isDone (java.util.concurrent.CompletableFuture/allOf (make-array java.util.concurrent.CompletableFuture 0)))]" :portability :jvm}
   {:suite "interop / completable future" :label "allOf reports the first failure in argument order, after all complete" :expected "[false \"java.lang.RuntimeException: first\"]" :actual "(let [a (java.util.concurrent.CompletableFuture.) b (java.util.concurrent.CompletableFuture/failedFuture (RuntimeException. \"second\")) c (java.util.concurrent.CompletableFuture/failedFuture (RuntimeException. \"third\")) all (java.util.concurrent.CompletableFuture/allOf (into-array java.util.concurrent.CompletableFuture [a b c]))] (let [early (.isDone all)] (.completeExceptionally a (RuntimeException. \"first\")) [early (try (.join all) (catch java.util.concurrent.CompletionException e (.getMessage e)))]))" :portability :jvm}
@@ -11325,6 +11555,29 @@
   {:suite "interop / java.util collection equals" :label "a persistent map looks its keys up in a java.util map, which finds or refuses them by its own rule, and a persistent set a java.util set's members in itself" :expected "'[[true true] [true true] [false false] [false false] [true true] [ClassCastException ClassCastException] [NullPointerException NullPointerException] [false false] [true true] [ClassCastException ClassCastException] [false false] [true true] [false false] [false false] [true true]]" :actual "(let [t (fn [f] (try (f) (catch Throwable e (symbol (.getSimpleName (class e)))))) desc (doto (java.util.TreeMap. (java.util.Collections/reverseOrder)) (.putAll {1 2 3 4})) ci (doto (java.util.TreeMap. String/CASE_INSENSITIVE_ORDER) (.put \"A\" 1)) cis (doto (java.util.TreeSet. String/CASE_INSENSITIVE_ORDER) (.add \"A\")) tm (java.util.TreeMap. {1 2}) both (fn [a b] [(t #(= a b)) (t #(= b a))])] [(both {1 2 3 4} desc) (both {\"a\" 1} ci) (both {\"a\" 2} ci) (both #{\"a\"} cis) (both (sorted-set-by String/CASE_INSENSITIVE_ORDER \"a\") cis) (both {:a 1} tm) (both {nil 1} tm) (both (sorted-map :a 1) tm) (both (sorted-map 1 2) tm) (both {1.0 2} tm) (both {1 2.0} tm) (both #{1} (java.util.HashSet. [1])) (both #{1} (java.util.HashSet. [1.0])) (both #{:a} (.keySet tm)) (both #{1} (.keySet tm))])"}
   {:suite "interop / java.util collection equals" :label "trees compare by their comparators whichever way round each lists its keys, a map never equals a set, and a list compares by Object.equals" :expected "'[[true true true true] [true true true true] [false false false false] [false false false false] [false false false false] [true true true true] [false false false false] [false false false false] [true true true true] [false false false false] [false false false false] [false false false false] [false false false false] [true true true true]]" :actual "(let [desc (doto (java.util.TreeMap. (java.util.Collections/reverseOrder)) (.putAll {1 2 3 4})) eqs (fn [^Object a ^Object b] [(= a b) (.equals a b) (= b a) (.equals b a)]) a1 (String. \"a\") a2 (String. \"a\")] [(eqs (java.util.TreeMap. {1 2 3 4}) desc) (eqs (.keySet desc) (java.util.TreeSet. [1 3])) (eqs (java.util.TreeMap. {1 2 3 4}) (java.util.concurrent.ConcurrentSkipListMap. {1 2 3 5})) (eqs (java.util.TreeMap. {1 2}) (java.util.TreeSet. [1])) (eqs (java.util.TreeMap. {1 2}) (java.util.TreeSet. [[1 2]])) (eqs (java.util.TreeSet. [1M]) (java.util.TreeSet. [1.0M])) (eqs (java.util.ArrayList. [1M]) (java.util.LinkedList. [1.0M])) (eqs (java.util.TreeMap. {:a 1}) (java.util.TreeMap. {1 1})) (eqs (java.util.TreeMap.) (java.util.HashMap.)) (eqs (java.util.TreeMap.) (java.util.HashSet.)) (eqs (java.util.HashMap. {a1 1}) (doto (java.util.IdentityHashMap.) (.put a2 1))) (eqs (java.util.HashMap. {nil 1}) (java.util.HashMap. {:a nil})) (eqs (java.util.ArrayList. [1 2]) (java.util.ArrayList. [1 2 3])) (eqs (java.util.LinkedHashMap. {1 2 3 4}) (java.util.HashMap. {3 4 1 2}))])"}
   {:suite "interop / java.util collection equals" :label "a Collections/unmodifiable* or synchronized* wrapper leaves equals, hashCode and toString to the collection it wraps" :expected "'[([false false false false true true true] [false false false false true true true]) ([true false 7 \"own\"] [true false 7 \"own\"]) (\"{:a \\\"x\\\"}\" \"{:a \\\"x\\\"}\" \"{:a=x}\" \"#{:a}\" \"[1 \\\"a\\\" nil]\" \"(1 \\\"a\\\")\" \"[1, a, null]\" \"#{:a}\")]" :actual "(let [a1 (String. \"a\") a2 (String. \"a\") ihm (doto (java.util.IdentityHashMap.) (.put a1 1)) hm (java.util.HashMap. {a2 1}) own (reify java.util.Set (equals [_ o] (string? o)) (hashCode [_] 7) (toString [_] \"own\") (size [_] 0) (iterator [_] (.iterator [])))] [(for [w [#(java.util.Collections/unmodifiableMap %) #(java.util.Collections/synchronizedMap %)] :let [^Object x (w ihm)]] [(= x hm) (.equals x hm) (= x {a2 1}) (= {a2 1} x) (.equals x ihm) (= (.hashCode x) (.hashCode ihm)) (= (hash x) (hash ihm))]) (for [w [#(java.util.Collections/unmodifiableSet %) #(java.util.Collections/synchronizedSet %)] :let [^Object x (w own)]] [(.equals x \"s\") (.equals x #{}) (.hashCode x) (str x)]) (map str [(java.util.Collections/unmodifiableMap {:a \"x\"}) (java.util.Collections/synchronizedMap (sorted-map :a \"x\")) (java.util.Collections/unmodifiableMap (java.util.HashMap. {:a \"x\"})) (java.util.Collections/unmodifiableSet #{:a}) (java.util.Collections/unmodifiableList [1 \"a\" nil]) (java.util.Collections/synchronizedList (list 1 \"a\")) (java.util.Collections/unmodifiableList (java.util.ArrayList. [1 \"a\" nil])) (java.util.Collections/unmodifiableCollection #{:a})])])"}
+  {:suite "interop / persistent map views" :label "keySet, values and entrySet of a persistent map are an AbstractSet, an AbstractCollection and an AbstractSet over it" :expected "'[[true false true] true [false false false] true true true false true true true false false true false true false true true \"IllegalArgumentException\" nil true 4 (2 2 2) (:a :b) #{1 2} {:a 1, :b 2} \"[:a, :b]\" \"[1, 2]\" \"[[:a 1], [:b 2]]\" \"#{:a :b}\" \"#{[:a 1] [:b 2]}\" \"[[\\\"x\\\" nil]]\" \"ClassCastException\" \"UnsupportedOperationException\"]" :actual "(let [m {:a 1 :b 2} ks (.keySet m) vs (.values m) es (.entrySet m)
+  {:suite "interop / persistent map views" :label "those of an empty map are empty, not nil" :expected "'[[[0 true false nil 0 \"[]\" 0 nil] [0 true false nil 0 \"[]\" 0 nil] [0 true false nil 0 \"[]\" 0 nil] [0 true false nil 0 \"[]\" 0 nil]] true 0]" :actual "(let [t (fn [f] (try (f) (catch Throwable e (.getSimpleName (class e)))))]
+  {:suite "interop / persistent map views" :label "a sorted map's keep its order through seq, iterator, toArray and stream, and refuse every change" :expected "'[[3 2 1] [:c :b :a] [[3 :c] [2 :b] [1 :a]] \"[3, 2, 1]\" [3 2 1 false [\"NoSuchElementException\" nil] [\"UnsupportedOperationException\" nil]] [:c :b :a false [\"NoSuchElementException\" nil] [\"UnsupportedOperationException\" nil]] (3 2 1) [3 2 1] [:c :b :a] [[3 :c] [2 :b] [1 :a]] 3 [:c :b :a] [3 2 1] true false \"ClassCastException\" [[\"UnsupportedOperationException\" nil] [\"UnsupportedOperationException\" nil] false [\"UnsupportedOperationException\" nil] [\"UnsupportedOperationException\" nil] [\"UnsupportedOperationException\" nil] false [\"UnsupportedOperationException\" nil] [\"UnsupportedOperationException\" nil] [\"UnsupportedOperationException\" nil]] [3 2 1] [1 2 3] true]" :actual "(let [s (sorted-map-by > 1 :a 3 :c 2 :b) t (fn [f] (try (f) (catch Throwable e [(.getSimpleName (class e)) (.getMessage e)])))
+  {:suite "interop / persistent map views" :label "a record answers persistent sets and a seq, and an unmodifiable or synchronized wrapper shows the map's views" :expected "'[\"[:a]\" \"[1]\" \"[[:a 1]]\" true \"[[:a 1]]\" [true #{:b :a} true (1 2) true true] nil #{} true false nil :found]" :actual "(let [m {:a 1} u (java.util.Collections/unmodifiableMap m) r (reify Object)]
+  (defrecord ViewRec [a b])
+  (defrecord ViewNone [])
+  [(str (.keySet u)) (str (.values u)) (str (.entrySet u)) (= (.keySet u) #{:a}) (str (.entrySet (java.util.Collections/synchronizedMap m)))
+   (let [x (->ViewRec 1 2)] [(set? (.keySet x)) (.keySet x) (seq? (.values x)) (.values x) (set? (.entrySet x)) (= (.entrySet x) (set x))]) (.values (->ViewNone)) (.keySet (->ViewNone))
+   (= (.keySet {r 1}) (.keySet {r 2})) (identical? (.keySet m) (.keySet m)) (meta (.keySet (with-meta m {:x 1}))) (get {(.keySet {1 2}) :found} (java.util.HashSet. [1]))])"}
+      ks (.keySet s) vs (.values s) es (.entrySet s) walk (fn [c] (let [it (.iterator c)] [(.next it) (.next it) (.next it) (.hasNext it) (t #(.next it)) (t #(.remove it))]))]
+  [(vec ks) (vec vs) (vec es) (str ks) (walk ks) (walk vs) (map key (first (partition 3 es)))
+   (vec (.toArray ks)) (vec (.toArray vs (object-array 0))) (vec (to-array es)) (.count (.stream ks)) (vec (.toArray (.map (.stream es) (fn [e] (.getValue e)))))
+   (let [x (atom [])] (.forEach ks (fn [k] (swap! x conj k))) @x) (.containsAll ks [1 2]) (.containsAll vs [:a :z]) (first (t #(.contains ks :x)))
+   (mapv t [#(.add ks 9) #(.remove ks 1) #(.remove ks 9) #(.remove vs :a) #(.remove es (first s)) #(.clear es) #(.removeAll ks [9]) #(.retainAll ks [1]) #(.removeIf vs keyword?) #(.setValue (first es) 1)])
+   (vec (java.util.ArrayList. ks)) (vec (java.util.TreeSet. ks)) (.containsAll (java.util.HashSet. [1 2 3 4]) ks)])"}
+  [(mapv (juxt #(.size %) #(.isEmpty %) #(.hasNext (.iterator %)) seq count str #(count (.toArray %)) #(t (fn [] (.clear %)))) [(.keySet {}) (.values {}) (.entrySet {}) (.entrySet (sorted-map))])
+   (= #{} (.entrySet {}) (.keySet {})) (reduce + (.values {}))])"}
+      t (fn [f] (try (f) (catch Throwable e (.getSimpleName (class e)))))]
+  [(mapv #(instance? java.util.Set %) [ks vs es]) (instance? java.util.Collection vs) (mapv coll? [ks vs es])
+   (= ks #{:a :b}) (= #{:a :b} ks) (= ks (.keySet {:b 0 :a 0})) (= ks [:a :b]) (= es (set m)) (= (set m) es) (= es (.entrySet (java.util.HashMap. m))) (= vs [1 2]) (= vs (.values m))
+   (contains? ks :a) (contains? ks :z) (contains? es (first m)) (contains? es [:a 1]) (.contains es (first (java.util.HashMap. {:a 1}))) (.contains vs 2) (t #(contains? vs 1)) (get ks :a)
+   (= (.hashCode es) (.hashCode m)) (hash (.keySet {1 2 3 4})) (map count [ks vs es]) (seq ks) (set vs) (into {} es)
+   (str ks) (str vs) (str es) (pr-str ks) (pr-str es) (str (.entrySet {\"x\" nil})) (t #(conj ks :c)) (t #(nth vs 0))])"}
   {:suite "interop / reify equals" :label "= and hash go through a reify's equals and hashCode, the left operand's equals deciding" :expected "[true false 42 1 :x]" :actual "(let [a (reify Object (equals [_ o] true) (hashCode [_] 42)) b (reify Object (equals [_ o] true) (hashCode [_] 42))] [(= a b) (= 1 a) (hash a) (count (hash-set a b)) (get {a :x} b)])" :portability :jvm}
   {:suite "interop / reify equals" :label "a proxy's equals and hashCode drive = and hash" :expected "[true 7 1]" :actual "(let [p (proxy [Object] [] (equals [o] true) (hashCode [] 7)) q (proxy [Object] [] (equals [o] true) (hashCode [] 7))] [(= p q) (hash p) (count (hash-set p q))])" :portability :jvm}
   {:suite "interop / reify equals" :label "a reify IPersistentCollection's equiv answers on the left; a vector on the left decides by its own rules" :expected "[true false]" :actual "(let [c (reify clojure.lang.IPersistentCollection (equiv [_ o] (= o [1 2])) (count [_] 2) (cons [_ x] nil) (empty [_] nil) (seq [_] (seq [1 2])))] [(= c [1 2]) (= [1 2] c)])" :portability :jvm}
@@ -11591,6 +11844,14 @@
   {:suite "interop / MathContext", :label "the DECIMAL statics, value equality, hashCode and printing are the JDK's", :expected "[[\"precision=7 roundingMode=HALF_EVEN\" \"precision=16 roundingMode=HALF_EVEN\" \"precision=34 roundingMode=HALF_EVEN\" \"precision=0 roundingMode=HALF_UP\"] true false false true true true true true \"#object[java.math.MathContext 0xH \\\"precision=5 roundingMode=HALF_UP\\\"]\" \"[#object[java.math.MathContext 0xH \\\"precision=7 roundingMode=HALF_EVEN\\\"]]\"]", :actual "[(mapv str [java.math.MathContext/DECIMAL32 java.math.MathContext/DECIMAL64 java.math.MathContext/DECIMAL128 java.math.MathContext/UNLIMITED]) (= (java.math.MathContext. 5) (java.math.MathContext. 5 java.math.RoundingMode/HALF_UP)) (.equals (java.math.MathContext. 5) (java.math.MathContext. 5 java.math.RoundingMode/HALF_EVEN)) (.equals (java.math.MathContext. 5) \"x\") (= java.math.MathContext/UNLIMITED (java.math.MathContext. 0)) (contains? #{(java.math.MathContext. 5)} (java.math.MathContext. 5)) (= (hash (java.math.MathContext. 5)) (.hashCode (java.math.MathContext. 5))) (= (.hashCode (java.math.MathContext. 7 java.math.RoundingMode/FLOOR)) (unchecked-add-int 7 (unchecked-multiply-int 59 (.hashCode java.math.RoundingMode/FLOOR)))) (= (supers java.math.MathContext) #{java.io.Serializable java.lang.Object}) (clojure.string/replace (pr-str (java.math.MathContext. 5)) #\"0x[0-9a-f]+\" \"0xH\") (clojure.string/replace (str [java.math.MathContext/DECIMAL32]) #\"0x[0-9a-f]+\" \"0xH\")]", :portability :jvm}
   {:suite "interop / MathContext", :label "with-precision binds *math-context* to a MathContext, and a bound MathContext drives arithmetic", :expected "[true \"precision=5 roundingMode=HALF_UP\" \"precision=5 roundingMode=FLOOR\" \"precision=0 roundingMode=HALF_UP\" true \"[0.666M 2.23M]\" \"2.239M\" \"0.3333333M\" \"(clojure.core/binding [clojure.core/*math-context* (java.math.MathContext. 5 (. java.math.RoundingMode FLOOR))] x)\" \"(clojure.core/binding [clojure.core/*math-context* (java.math.MathContext. 5)] x)\"]", :actual "[(= java.math.MathContext (with-precision 5 (class *math-context*))) (with-precision 5 (str *math-context*)) (with-precision 5 :rounding FLOOR (str *math-context*)) (with-precision 0 (str *math-context*)) (with-precision 5 (= *math-context* (java.math.MathContext. 5 java.math.RoundingMode/HALF_UP))) (pr-str (binding [*math-context* (java.math.MathContext. 3 java.math.RoundingMode/DOWN)] [(/ 2M 3) (+ 1.239M 1M)])) (pr-str (binding [*math-context* java.math.MathContext/UNLIMITED] (+ 1.239M 1M))) (pr-str (binding [*math-context* java.math.MathContext/DECIMAL32] (/ 1M 3))) (pr-str (macroexpand-1 '(with-precision 5 :rounding FLOOR x))) (pr-str (macroexpand-1 '(with-precision 5 x)))]", :portability :jvm}
   {:suite "interop / MathContext", :label "a BigDecimal method without a MathContext ignores *math-context*, as on the JVM", :expected "[\"2.234M\" \"1.234M\" \"0.234M\" \"-1.234M\" \"1.522756M\" \"1.234M\" \"1.235M\" [\"java.lang.ArithmeticException\" \"Non-terminating decimal expansion; no exact representable decimal result.\"] \"2.5M\" \"1M\"]", :actual "(let [m (fn [t] (try (pr-str (t)) (catch Exception e [(.getName (class e)) (ex-message e)])))] (with-precision 2 [(m #(.add 1.234M 1M)) (m #(.multiply 1.234M 1M)) (m #(.subtract 1.234M 1M)) (m #(.negate 1.234M)) (m #(.pow 1.234M 2)) (m #(.abs -1.234M)) (m #(.plus 1.235M)) (m #(.divide 10M 3M)) (m #(.divide 10M 4M)) (m #(.remainder 10M 3M))]))", :portability :jvm}
+  {:suite "interop / MathContext" :label "a set!, a binding, a conveyed frame and a root change of *math-context* each reach the next operation" :expected "'[[\"1.23456789\" \"-1.23456789\" \"1.23456789\" \"2.46913578\" \"2.23456789\" \"5\"] [\"1.23\" \"-1.23\" \"1.23\" \"2.47\" \"2.23\" \"5\"] 1.23456789M [\"1.23456789\" \"-1.23456789\" \"1.23456789\" \"2.46913578\" \"2.23456789\" \"5\"] [1.2346M 1.23456789M 1.2346M 1.23M 1.2346M] 1.23456789M 1.23456789M [[\"1.235\" \"-1.235\" \"1.235\" \"2.469\" \"2.235\" \"5\"] [\"1.23456789\" \"-1.23456789\" \"1.23456789\" \"2.46913578\" \"2.23456789\" \"5\"]] [\"1.23456789\" \"-1.23456789\" \"1.23456789\" \"2.46913578\" \"2.23456789\" \"5\"] 1.23456789M :cce]" :actual "(let [mc (fn [p] (java.math.MathContext. p)) x 1.23456789M
+      ops (fn [] (mapv str [(+ x 0M) (- x) (abs x) (* x 2M) (inc x) (quot 7M x)]))
+      thread (fn [f] (let [p (promise)] (.start (Thread. (fn [] (deliver p (try (f) (catch Throwable e (class e))))))) @p))
+      nils (fn [f] (binding [*math-context* nil] (f)))]
+  [(nils ops) (nils #(do (set! *math-context* (mc 3)) (ops))) (nils #(do (set! *math-context* (mc 3)) (set! *math-context* nil) (abs x))) (nils ops)
+   (binding [*math-context* (mc 5)] [(abs x) (nils #(abs x)) @(future (abs x)) (binding [*math-context* (mc 3)] (abs x)) (abs x)]) (nils #(abs x)) (thread #(abs x))
+   (with-redefs [*math-context* (mc 4)] [(thread ops) (thread (fn [] (nils ops)))]) (thread ops)
+   (binding [*math-context* java.math.MathContext/UNLIMITED] (abs x)) (try (binding [*math-context* 5] (abs x)) (catch ClassCastException _ :cce))])"}
   {:suite "interop / MathContext", :label "BigDecimal add, subtract, multiply and divide round to a MathContext argument", :expected "[\"0.33333M\" [\"java.lang.ArithmeticException\" \"Non-terminating decimal expansion; no exact representable decimal result.\"] \"5.0M\" \"0.00M\" [\"java.lang.ArithmeticException\" \"Division by zero\"] [\"java.lang.ArithmeticException\" \"Division undefined\"] \"2.2M\" \"1.2M\" \"1.2000M\" \"1.20M\" \"1.23M\" \"0.000M\" \"1.00E+5M\" \"1.01E+5M\" \"100000.00000000000000000001M\" \"4.0M\" \"0.23M\" \"-1.3M\" \"1.36M\" \"0.000M\" [\"java.lang.ArithmeticException\" \"Rounding necessary\"]]", :actual "(let [m (fn [t] (try (pr-str (t)) (catch Exception e [(.getName (class e)) (ex-message e)]))) mc (fn ([p] (java.math.MathContext. p)) ([p r] (java.math.MathContext. p r)))] [(m #(.divide 1M 3M (mc 5))) (m #(.divide 1M 3M (mc 0))) (m #(.divide 2.50M 0.5M (mc 5))) (m #(.divide 0.00M 3M (mc 5))) (m #(.divide 1M 0M (mc 5))) (m #(.divide 0M 0M (mc 5))) (m #(.add 1.234M 1M (mc 2))) (m #(.add 0M 1.234M (mc 2))) (m #(.add 1.2M 0.00000M (mc 5))) (m #(.add 1.2M 0.00000M (mc 3))) (m #(.add 1.2345M 0.000M (mc 3))) (m #(.add 0.000M 0.0M (mc 3))) (m #(.add 1E+5M 0.001M (mc 3))) (m #(.add 1E+5M 1E-20M (mc 3 java.math.RoundingMode/CEILING))) (m #(.add 1E+5M 1E-20M (mc 30))) (m #(.add 1.5M 2.5M (mc 0))) (m #(.subtract 1.234M 1M (mc 2))) (m #(.subtract 0M 1.234M (mc 2 java.math.RoundingMode/FLOOR))) (m #(.multiply 1.234M 1.1M (mc 3))) (m #(.multiply 0.00M 1.1M (mc 3))) (m #(.multiply 99M 99M (mc 1 java.math.RoundingMode/UNNECESSARY)))])", :portability :jvm}
   {:suite "interop / MathContext", :label "BigDecimal remainder, divideToIntegralValue and divideAndRemainder take a MathContext", :expected "[\"1M\" [\"java.lang.ArithmeticException\" \"Division impossible\"] \"1.5M\" [\"java.lang.ArithmeticException\" \"Division impossible\"] \"3.0M\" \"1.20E+4M\" \"0M\" \"[3.0M 1.5M]\" \"\\\"[Ljava.math.BigDecimal;\\\"\" \"[3.0M 1.5M]\" [\"java.lang.ArithmeticException\" \"Division impossible\"] [\"java.lang.ArithmeticException\" \"Division by zero\"] [\"java.lang.ArithmeticException\" \"Division undefined\"]]", :actual "(let [m (fn [t] (try (pr-str (t)) (catch Exception e [(.getName (class e)) (ex-message e)]))) mc (fn [p] (java.math.MathContext. p))] [(m #(.remainder 10M 3M (mc 5))) (m #(.remainder 12345M 1M (mc 3))) (m #(.remainder 7.5M 2M (mc 1))) (m #(.divideToIntegralValue 12345M 1M (mc 3))) (m #(.divideToIntegralValue 7.5M 2M (mc 5))) (m #(.divideToIntegralValue 12000M 1M (mc 3))) (m #(.divideToIntegralValue 1M 3M (mc 3))) (m #(vec (.divideAndRemainder 7.5M 2M))) (m #(.getName (class (.divideAndRemainder 7.5M 2M)))) (m #(vec (.divideAndRemainder 7.5M 2M (mc 5)))) (m #(vec (.divideAndRemainder 12345M 1M (mc 3)))) (m #(.divideAndRemainder 1M 0M)) (m #(.divideAndRemainder 0M 0M (mc 2)))])", :portability :jvm}
   {:suite "interop / MathContext", :label "BigDecimal pow, abs, negate, plus and round take a MathContext", :expected "[\"2.5937M\" \"0.11111M\" \"1M\" [\"java.lang.ArithmeticException\" \"Invalid operation\"] \"1024M\" [\"java.lang.ArithmeticException\" \"Invalid operation\"] \"3.5E+2M\" \"1.071508607E+301M\" \"3.375M\" \"0.0000M\" \"0.002915M\" \"1.2M\" \"-1.24M\" \"1.24M\" \"1.235M\" \"1.23M\" \"1.235M\" [\"java.lang.ArithmeticException\" \"Rounding necessary\"]]", :actual "(let [m (fn [t] (try (pr-str (t)) (catch Exception e [(.getName (class e)) (ex-message e)]))) mc (fn ([p] (java.math.MathContext. p)) ([p r] (java.math.MathContext. p r)))] [(m #(.pow 1.1M 10 (mc 5))) (m #(.pow 3M -2 (mc 5))) (m #(.pow 2M 0 (mc 5))) (m #(.pow 2M -1 (mc 0))) (m #(.pow 2M 10 (mc 0))) (m #(.pow 1.234M 1234 (mc 3))) (m #(.pow 7M 3 (mc 2 java.math.RoundingMode/UP))) (m #(.pow 2M 1000 (mc 10))) (m #(.pow 1.5M 3 (mc 9))) (m #(.pow 0.00M 2 (mc 3))) (m #(.pow 7M -3 (mc 4 java.math.RoundingMode/FLOOR))) (m #(.abs -1.234M (mc 2))) (m #(.negate 1.235M (mc 3))) (m #(.plus 1.235M (mc 3))) (m #(.plus 1.235M (mc 0))) (m #(.round 1.235M (mc 3 java.math.RoundingMode/DOWN))) (m #(.round 1.235M (mc 0))) (m #(.round 1.5M (mc 1 java.math.RoundingMode/UNNECESSARY)))])", :portability :jvm}

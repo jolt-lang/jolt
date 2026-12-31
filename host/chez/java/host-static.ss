@@ -2055,11 +2055,6 @@
   (syntax-rules ()
     ((_ (n args) (name expr) ...)
      (begin (hashtable-set! number-method-tbl name (lambda (n args) expr)) ...))))
-;; ...and one row with its argument counts (biginteger.ss)
-(define (register-number-method! name arities f)
-  (jolt-with-mutex host-registry-mu
-    (hashtable-set! number-method-arities name (number-arity-mask arities))
-    (hashtable-set! number-method-tbl name f)))
 ;; The Number projections as the JVM computes them. An integer truncates and
 ;; keeps the low bits of its width (BigInteger.intValue, the narrowing casts); a
 ;; double saturates at the width's range with NaN as 0, the JLS (int)/(long)

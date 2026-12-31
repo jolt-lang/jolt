@@ -51,10 +51,26 @@
 (define-record-type dyn-entry-frame (parent dyn-frame) (fields) (nongenerative dyn-entry-frame-v1))
 (define dyn-cache-none (list 'dyn-cache-none))
 (define dyn-cache-empty (vector dyn-cache-none #f dyn-cache-none #f dyn-cache-none #f dyn-cache-none #f))
+;; What a binding of CELL to V leaves in the gate's flag (THE GATE below): #t, or 'nil
+;; as long as the var was only ever bound to nil. Every value a frame gets goes through
+;; here first: a push's, and one written into a frame that is there (dyn-binding-set!).
+;; 'nil is swapped in, so it cannot take back the #t another thread writes meanwhile.
+(define var-cell-dyn-bound-slot 6)
+(define-syntax dyn-note-bound!
+  (syntax-rules ()
+    ((_ cell-expr v)
+     (let ((cell cell-expr))
+       (if (jolt-nil? v)
+           (unless (var-cell-dyn-bound? cell) (sa-record-cas! cell var-cell-dyn-bound-slot #f 'nil))
+           (unless (eq? (var-cell-dyn-bound? cell) #t) (var-cell-dyn-bound?-set! cell #t)))))))
+;; P is the (cell . value) pair of a frame
+(define (dyn-binding-set! p v)
+  (dyn-note-bound! (car p) v)
+  (set-cdr! p v))
 (define (dyn-push-frame! pairs)
   (let loop ((p pairs))
     (when (pair? p)
-      (var-cell-dyn-bound?-set! (caar p) #t)
+      (dyn-note-bound! (caar p) (cdar p))
       (loop (cdr p))))
   (dyn-binding-stack (cons (make-dyn-frame (dyn-owner) pairs dyn-cache-empty) (dyn-binding-stack))))
 
@@ -261,6 +277,12 @@
             dyn-no-binding))
       dyn-no-binding))
 
+;; Does CELL read as nil on every thread? Its root is, and so was every binding it
+;; ever had: a var that a program rarely sets (*math-context*) is asked in two reads.
+(define-syntax var-cell-nil?
+  (syntax-rules ()
+    ((_ cell) (and (jolt-nil? (var-cell-root cell)) (not (eq? (var-cell-dyn-bound? cell) #t))))))
+
 ;; push-thread-bindings: frame is a jolt map of var-cell -> value. Validate each
 ;; var is ^:dynamic (matching JVM — non-dynamic vars throw), then fold into an
 ;; identity-keyed alist of mutable pairs and push. Vars without metadata yet
@@ -416,7 +438,7 @@
         (for-each (lambda (p b)
                     (let ((root (var-cell-root (car p))))
                       (when (and (eq? (cdr p) (car b)) (not (eq? root (cdr b))))
-                        (set-cdr! p root))))
+                        (dyn-binding-set! p root))))
                   pairs before)
         (main)))))
 ;; What a REPL evaluates an entry under. clojure.main/repl binds *read-eval* for each and
@@ -440,7 +462,7 @@
   (let ((entry (own-entry-frame)))
     (and entry
          (begin
-           (var-cell-dyn-bound?-set! v #t)
+           (dyn-note-bound! v val)
            (let ((pairs (dyn-frame-alist entry)))
              (set-cdr! (list-tail pairs (fx- (length pairs) 1)) (list (cons v val))))
            (let loop ((fs (dyn-binding-stack)))
@@ -565,7 +587,7 @@
                               (string-append "Can't change/establish root binding of: "
                                              (var-cell-name v) " with set")))
                  val)
-                (else (dyn-check-owner f v) (set-cdr! (assq v (dyn-frame-alist f)) val) val))))
+                (else (dyn-check-owner f v) (dyn-binding-set! (assq v (dyn-frame-alist f)) val) val))))
       (jolt-cast-throw v "clojure.lang.Var" (jolt-null-invoke "clojure.lang.Var.set(Object)" "x"))))
 
 ;; alter-var-root: apply f to the current root plus args, atomically.

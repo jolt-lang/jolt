@@ -382,6 +382,8 @@
 ;; up by its name each time.
 (define jbd-mc-cell (jolt-var "clojure.core" "*math-context*"))
 (define (jbd-math-context)
+  (if (var-cell-nil? jbd-mc-cell) #f (jbd-bound-math-context)))
+(define (jbd-bound-math-context)
   (let* ((bound (dyn-binding-value jbd-mc-cell))
          (mc (if (eq? bound dyn-no-binding) (var-cell-root jbd-mc-cell) bound)))
     (cond ((jolt-nil? mc) #f)

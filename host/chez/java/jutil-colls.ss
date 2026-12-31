@@ -333,8 +333,9 @@
                "}"))
       (else (string-append "["
               (jolt-str-join-comma
+                ;; a persistent map's entry is a vector and prints as one
                 (map-flat (if (eq? kind 'entries)
-                              (lambda (e) (jutil-entry-string x e))
+                              (lambda (e) (if (pvec? e) (jutil-elem-string x e) (jutil-entry-string x e)))
                               (lambda (e) (jutil-elem-string x e)))
                           ((vector-ref te 1) x)))
               "]")))))

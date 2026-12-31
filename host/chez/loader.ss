@@ -347,9 +347,9 @@
   (let ((frame (dyn-find-binding-frame cell)))
     (when frame
       (let ((bound (assq cell (dyn-frame-alist frame))))
-        (set-cdr! bound (if (eq? (cdr bound) old)
-                            new
-                            (pmap-fold-fwd new (lambda (k v t) (jolt-assoc1 t k v)) (cdr bound))))))))
+        (dyn-binding-set! bound (if (eq? (cdr bound) old)
+                                    new
+                                    (pmap-fold-fwd new (lambda (k v t) (jolt-assoc1 t k v)) (cdr bound))))))))
 ;; The namespaces the vars of the data-reader table T live in, in its order.
 (define (ldr-reader-namespaces t)
   (if (pmap? t)
