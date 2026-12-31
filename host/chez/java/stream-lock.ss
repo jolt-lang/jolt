@@ -141,7 +141,7 @@
       (define name (overload-method-name row))
       (define (under-lock)
         (stream-method f mask (cond ((assoc name buffered) => cdr) (else #f))))
-      (cond ((or (member name free) (member name stream-free-methods)) f)
+      (cond ((or (member name free) (member name stream-free-methods)) #f)
             ((assoc name free-on)
              => (lambda (e)
                   (let ((free? (cdr e)) (locked (under-lock)))
