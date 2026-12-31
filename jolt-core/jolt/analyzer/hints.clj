@@ -231,8 +231,7 @@
 (def ^:private array-tags
   {"doubles" "[D" "floats" "[F" "longs" "[J" "ints" "[I" "shorts" "[S" "bytes" "[B"
    "chars" "[C" "booleans" "[Z" "objects" "[Ljava.lang.Object;"})
-;; A def keeps such a word as the symbol it is.
-(defn array-word-tag? [tag]
+(defn- array-word-tag? [tag]
   (and (form-sym? tag) (nil? (form-sym-ns tag)) (contains? array-tags (form-sym-name tag))))
 (defn- array-tag-class [ctx tag]
   (cond (string? tag) (get array-tags tag)
@@ -254,6 +253,18 @@
                     (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
                                            (resolve-class-hint nm) nil)
                     :else (or (resolve-class-hint nm) nil))))))))
+;; A def's metadata M with its ^Type tag as the name of the class it means in this
+;; namespace at def time, as the JVM compiler reads it (^String -> java.lang.String,
+;; ^Rec -> the ns's own); a hint that names none, and an array's word, pass as the
+;; symbol they are. The analyzer (def-meta-expr) turns a name into the Class at run
+;; time, since the JVM stores the Class itself in var meta. A tag written as a string
+;; is a constant like any other: it is quoted, to tell it from a name.
+(defn def-tag-meta [ctx m]
+  (let [tag (get m :tag)
+        cls (when (and tag (not (array-word-tag? tag))) (tag-class ctx tag))]
+    (cond (string? tag) (assoc m :tag (list 'quote tag))
+          cls (assoc m :tag cls)
+          :else m)))
 (defn sym-tag-class [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
 (declare node-jclass reflect-arg-classes var-ref-jtype tag-jtype)
@@ -705,6 +716,13 @@
     (cond (nil? v) :unknown
           (nil? tag) nil
           :else (let [t (tag-jtype ctx tag)] (when-not (jvm-prims t) t)))))
+;; A call's type: its class where jolt knows one, else what its var or method says, a
+;; primitive included. An inline to a primitive boolean comes ahead of its var's
+;; ^Boolean tag.
+(defn- invoke-type [ctx node env]
+  (if (jvm-boolean-prim? node env)
+    "boolean"
+    (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
 (defn- const-jtype [v]
   (let [c (const-jvm-class v)]
     (cond (= :null c) "null" (string? c) c :else (const-jclass v))))
@@ -728,10 +746,7 @@
                                            {:init init :env e :memo (volatile! nil)}))
                              env (:bindings node)))
       :coerce (if-let [c (:cast-fn node)] (get cast-jtypes c :unknown) (jvm-type ctx (:expr node) env))
-      ;; an inline to a primitive boolean ahead of its var's ^Boolean tag
-      :invoke (memo :jt node #(if (jvm-boolean-prim? node env)
-                                "boolean"
-                                (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
+      :invoke (memo :jt node #(invoke-type ctx node env))
       :host-call (memo :jt node #(host-call-jtype ctx node env))
       ;; a static field, System/out
       :host-static (static-jtype ctx (:class node) (:member node) [])
@@ -1169,6 +1184,13 @@
         m (when named (form-sym-meta s))
         dv (when (and (map? m) (get m :jolt/defn)) [ns nm (boolean dynamic?)])]
     [nm dv (when-not dv nm)]))
+
+;; The name of the var a top-level fn form is for, on the head symbol of the fn a
+;; build makes of a defmacro (compile-eval.ss ce-defmacro->fn); nil on any other.
+(defn baked-def-name [form]
+  (when (form-list? form)
+    (let [h (first (form-elements form))]
+      (when (form-sym? h) (:jolt/def-name (form-sym-meta h))))))
 
 ;; An arglist's own metadata, written directly or as the (with-meta [...] m)
 ;; form a macro leaves when it attaches it.
