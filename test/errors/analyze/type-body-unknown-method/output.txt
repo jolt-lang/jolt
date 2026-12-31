@@ -1,0 +1,8 @@
+error[analyze/invalid-type-body]: Can't define method not in interfaces: scale
+  --> ./test/errors/analyze/type-body-unknown-method/input.clj:7:1
+   |
+ 5 |   (scale [this k]))
+ 6 | 
+ 7 | (defrecord Square [side]
+   | ^
+exit: 1

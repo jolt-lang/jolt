@@ -249,19 +249,22 @@
 ;; SortedSet.reversed and SortedMap.reversed answer a ReverseOrderSortedSetView or
 ;; SortedMapView: here TAG, a wrapper of FROM's own behaviour under that class, over
 ;; the wrapped collection reversed (through its own reversed, for it may be another
-;; wrapper), and FROM again when that is reversed.
-(define (jx-reversed-under tag)
+;; wrapper), and FROM again when that is reversed. A synchronized wrapper reverses what
+;; it wraps under its lock, as it does everything else, and the view keeps that lock.
+(define (jx-reversed-under tag locked?)
   (list (cons "reversed" (lambda (self)
-                           (let ((st (vector-copy (jhost-state self))))
-                             (vector-set! st 0 (jx-call (jxw-inner self) "reversed" '()))
+                           (let ((st (vector-copy (jhost-state self)))
+                                 (inner (lambda () (jx-call (jxw-inner self) "reversed" '()))))
+                             (vector-set! st 0 (if locked? (jolt-call-with-monitor (jxw-lock self) inner) (inner)))
                              (make-jhost tag st))))))
 (define (jx-register-reversed! from tag fqn iface)
-  (let ((o (hashtable-ref jx-ops-tbl from #f)))
+  (let ((o (hashtable-ref jx-ops-tbl from #f))
+        (sync? (exists (lambda (fam) (equal? from (list-ref fam 2))) jx-families)))
     (jx-class! tag fqn (list iface))
     (jx-register! tag (vector-ref o 0) (vector-ref o 2) (vector-ref o 1) (vector-ref o 3) (vector-ref o 4))
     (register-host-methods! tag (host-method-entries from))
-    (register-host-methods! tag (jx-reversed-under from))
-    (register-host-methods! from (jx-reversed-under tag))))
+    (register-host-methods! tag (jx-reversed-under from sync?))
+    (register-host-methods! from (jx-reversed-under tag sync?))))
 
 ;; SortedMap has SequencedMap's defaults for its first and last entries, and so do the
 ;; wrappers that are no NavigableMap: a jdk.internal.util.NullableKeyValueHolder, a
@@ -704,7 +707,7 @@
       (cons "getLast" (lambda (self) (let ((n (vector-length (jxl-vec self))))
                                        (if (fx=? 0 n) (throw-jvm 'NoSuchElementException jolt-nil) (vector-ref (jxl-vec self) (fx- n 1))))))
       ;; List.reversed: ReverseOrderListView over it, whose writes the list refuses
-      (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self)))))))
+      (cons "reversed" (lambda (self) (make-jhost "jx-reverse-list" (vector self #f)))))))
 (for-each (lambda (p)
             (jx-class! (car p) (cdr p))
             (register-host-methods! (car p) jx-imm-list-methods)
@@ -746,15 +749,20 @@
                                          (loop))))
                                    jolt-nil))))
 (define (jx-iter-from-list tag xs) (make-jhost tag (vector (list->vector xs) 0)))
+(define jx-imm-iter-tags '("jx-imm-listitr"))
 (register-seq-arm-last! (lambda (x) (and (jhost? x) (member (jhost-tag x) jx-imm-iter-tags) #t))
   (lambda (it) (let ((rest (list-tail (vector->list (jxi-v it)) (jxi-i it))))
                  (if (null? rest) jolt-nil (list->cseq rest)))))
-;; sets and maps iterate the same way, read-only, each its JDK iterator class
-(define jx-imm-iter-tags '("jx-imm-listitr" "jx-imm-setn-iter" "jx-imm-set12-iter" "jx-imm-mapn-iter"
-                           "jx-absmap-keys-iter" "jx-absmap-values-iter"))
-(for-each (lambda (p)
-            (jx-class! (car p) (cdr p) '("java.util.Iterator"))
-            (alias-host-methods! (car p) "jx-imm-listitr"))
+;; Sets and maps iterate the same way, read-only, each through its own JDK class,
+;; which has Iterator's methods only. TAG is all jx-iter-from-list needs then.
+(define jx-imm-itr-methods
+  (map (lambda (m) (cons m (host-method-ref "jx-imm-listitr" m))) '("hasNext" "next" "remove" "forEachRemaining")))
+(define (jx-register-imm-iter! tag fqn)
+  (jx-class! tag fqn '("java.util.Iterator"))
+  (register-host-methods! tag jx-imm-itr-methods)
+  (register-image-refusal! (list tag) "an iterator is a position in a walk this process is making; write the collection instead")
+  (set! jx-imm-iter-tags (cons tag jx-imm-iter-tags)))
+(for-each (lambda (p) (jx-register-imm-iter! (car p) (cdr p)))
           '(("jx-imm-setn-iter" . "java.util.ImmutableCollections$SetN$SetNIterator")
             ("jx-imm-set12-iter" . "java.util.ImmutableCollections$Set12$1")
             ("jx-imm-mapn-iter" . "java.util.ImmutableCollections$MapN$MapNIterator")

@@ -110,9 +110,8 @@
 
   (device) says what runs the kernels, (available?) whether anything can.
   JOLT_GPU=metal or vulkan picks the backend, JOLT_GPU_DEVICE a Vulkan device by
-  part of its name. Vulkan on macOS, through MoltenVK, is for trying a kernel's
-  SPIR-V: it can lose the device when buffers are freed while kernels run, and
-  fail to compile a long loop. Metal is what to use there."
+  part of its name. Vulkan on macOS goes through MoltenVK and is there to try a
+  kernel's SPIR-V on: Metal is what to use."
   (:refer-clojure :exclude [read])
   (:require [clojure.string :as str]
             [jolt.ffi :as ffi]
@@ -123,7 +122,8 @@
             [jolt.gpu.spirv :as spirv]
             [jolt.gpu.vulkan :as vulkan]
             [jolt.native.ast :as ast]
-            [jolt.native.rt :as rt]))
+            [jolt.native.rt :as rt]
+            [jolt.scope :as scope]))
 
 ;; --- the device ---------------------------------------------------------------------
 ;; A backend is a map:
@@ -140,7 +140,11 @@
 ;;             has where it starts in the whole buffer's memory under :offset
 ;;   :lacks-bytes what the device would need to run a kernel with a byte buffer, where
 ;;             it cannot
+;; Each of its functions is called masked (jolt.fibers/masked), so a kill of the
+;; fiber it runs on does not leave it between two calls to the driver.
 
+;; deref it masked: a delay keeps what its body throws, and an interrupt! that
+;; landed while the device opens would be its answer for good
 (def ^:private the-device
   (delay
     (let [want (System/getenv "JOLT_GPU")
@@ -155,12 +159,12 @@
 (defn device
   "The device kernels run on: {:backend :metal or :vulkan, :name string}."
   []
-  (select-keys @the-device [:backend :name]))
+  (select-keys (scope/masked @the-device) [:backend :name]))
 
 (defn available?
   "Whether this process can run kernels."
   []
-  (try (boolean @the-device) (catch Throwable _ false)))
+  (scope/masked (try (boolean @the-device) (catch Throwable _ false))))
 
 ;; --- buffers --------------------------------------------------------------------------
 
@@ -177,17 +181,19 @@
   "Take back one use of a buffer's memory, freeing it at the last one after a
   close. state: {:uses n :closed bool}."
   [state alloc closing?]
-  (let [[old new] (swap-vals! state (fn [s] (if closing?
-                                              (assoc s :closed true)
-                                              (update s :uses dec))))]
-    (when (and (:closed new) (zero? (:uses new)) (not= old new))
-      ((:free @the-device) (:root alloc alloc)))))
+  (scope/masked
+   (let [[old new] (swap-vals! state (fn [s] (if closing?
+                                               (assoc s :closed true)
+                                               (update s :uses dec))))]
+     (when (and (:closed new) (zero? (:uses new)) (not= old new))
+       ((:free @the-device) (:root alloc alloc))))))
 
 ;; shape: the extents, slowest first, whose product is length. strides: how many
-;; elements apart neighbours along each dimension are. A view (view?) is a
-;; Buffer over part or all of another's memory, sharing its state: its alloc is
-;; the other's moved along by :offset bytes, with the whole one under :root
-(deftype Buffer [kind shape strides length alloc state view?]
+;; elements apart neighbours along each dimension are, and packed? whether that
+;; puts the elements one after another. A view (view?) is a Buffer over part or
+;; all of another's memory, sharing its state: its alloc is the other's moved
+;; along by :offset bytes, with the whole one under :root
+(deftype Buffer [kind shape strides packed? length alloc state view?]
   java.io.Closeable
   (close [_] (when (and alloc (not view?)) (release! state alloc true)) nil)
   clojure.lang.Counted
@@ -199,17 +205,31 @@
 
 (defn buffer? [x] (instance? Buffer x))
 
-(defn- acquire! [^Buffer b]
-  (let [s (swap! (.-state b) (fn [s] (if (:closed s) s (update s :uses inc))))]
-    (when (:closed s) (throw (IllegalStateException. "jolt.gpu: this buffer is closed")))
-    b))
+(defn- closed! [] (throw (IllegalStateException. "jolt.gpu: this buffer is closed")))
+(defn- use!
+  "Count one more use of buffer b's memory; false when it is closed."
+  [^Buffer b]
+  (not (:closed (swap! (.-state b) (fn [s] (if (:closed s) s (update s :uses inc)))))))
 (defn- let-go! [^Buffer b] (when (.-alloc b) (release! (.-state b) (.-alloc b) false)))
+(defn- acquire! [b] (if (use! b) b (closed!)))
+(defn- acquire-all!
+  "Acquire every one of bufs, or none when one is closed. Called masked."
+  [bufs]
+  (let [n (count bufs)
+        used (loop [k 0] (if (and (< k n) (use! (nth bufs k))) (recur (inc k)) k))]
+    (when (< used n)
+      (dotimes [k used] (let-go! (nth bufs k)))
+      (closed!))))
 
 (defn- using
   "f's answer, with the memory of buffer b kept while it runs."
   [^Buffer b f]
-  (acquire! b)
-  (try (f (:ptr (.-alloc b))) (finally (let-go! b))))
+  ;; what jolt.scope/holding does, for one thing and at a third of its cost, which
+  ;; a small read or write! is mostly made of
+  (let [held (volatile! false)]
+    (try (scope/masked (acquire! b) (vreset! held true))
+         (f (:ptr (.-alloc b)))
+         (finally (when @held (let-go! b))))))
 
 (defn length
   "How many elements buffer b holds."
@@ -224,19 +244,28 @@
 (defn- row-major
   "The strides of a buffer of these extents with its rows one after another."
   [shape]
-  (vec (reverse (reductions * 1 (reverse (rest shape))))))
+  (if (= 1 (count shape)) [1] (vec (reverse (reductions * 1 (reverse (rest shape)))))))
 
 (defn contiguous?
   "Whether buffer b's elements lie one after another, as all but some views' do."
   [^Buffer b]
-  (or (<= (.-length b) 1)
-      (every? true? (map (fn [n s want] (or (= 1 n) (= s want))) (.-shape b) (.-strides b) (row-major (.-shape b))))))
+  (.-packed? b))
+
+(defn- one-after-another?
+  "Whether length elements of these extents and strides are."
+  [length shape strides]
+  (or (<= length 1)
+      (loop [k (dec (count shape)) want 1]
+        (or (neg? k)
+            (let [n (nth shape k)]
+              (and (or (= 1 n) (= want (nth strides k)))
+                   (recur (dec k) (* want n))))))))
 
 (defn- view [^Buffer b shape strides offset]
   (let [a (.-alloc b) length (reduce * shape)
         ;; an empty view at the end would start past the memory
         off (if (zero? length) 0 (* offset (widths (.-kind b))))]
-    (Buffer. (.-kind b) shape strides length
+    (Buffer. (.-kind b) shape strides (one-after-another? length shape strides) length
              (assoc a :root (:root a a) :offset (+ off (:offset a 0))
                     :ptr (+ off (:ptr a)) :address (+ off (:address a)))
              (.-state b) true)))
@@ -339,35 +368,52 @@
   [^Buffer b]
   (if (zero? (.-length b)) 0 (inc (reduce + (map #(* (dec %1) %2) (.-shape b) (.-strides b))))))
 
+(defn- div-up [a b] (- (Math/floorDiv (long (- a)) (long b))))
+
+(defn- pair-meets?
+  "Whether s x + t y = d for some x in x0..x1 and some y in y0..y1."
+  [d [s x0 x1] [t y0 y1]]
+  ;; Euclid's algorithm, with u s = g (mod t) for the common divisor g
+  (let [[g u] (loop [g t r s u 0 v 1]
+                (if (zero? r) [g u] (let [q (quot g r)] (recur r (- g (* q r)) v (- u (* q v))))))]
+    (and (zero? (mod d g))
+         (let [s (quot s g) t (quot t g) d (quot d g)
+               ;; t divides d - s x for x, x + t, x + 2 t and so on, from this one
+               x (mod (* (mod d t) (mod u t)) t)
+               ;; and y is in its range for x from here to there
+               from (max x0 (div-up (- d (* t y1)) s))
+               to (min x1 (Math/floorDiv (long (- d (* t y0))) (long s)))]
+           (<= (+ from (mod (- x from) t)) to)))))
+
 (defn- meet?
   "Whether some choice of a number in each [stride lo hi] makes the sum of
-  stride times number d; true, too, once deciding costs too much. The strides of
-  a buffer's dimensions are far apart, so few choices are left at each."
+  stride times number d. The two with the most to choose from are settled
+  together for each choice of the others; true, too, after many choices."
   [d terms]
-  (let [budget (volatile! 10000)
-        terms (vec (sort-by (comp - first) terms))
+  (let [terms (into (vec (repeat (- 2 (count terms)) [1 0 0])) (sort-by (fn [[_ lo hi]] (- hi lo)) terms))
+        pair (- (count terms) 2)
+        budget (volatile! 10000)
         ;; what the terms from the k-th on can add up to
         rests (vec (reverse (reductions (fn [[a b] [s lo hi]] [(+ a (* s lo)) (+ b (* s hi))]) [0 0] (rseq terms))))]
     ((fn go [k d]
-       (if (= k (count terms))
-         (zero? d)
+       (if (= k pair)
+         (pair-meets? d (terms k) (terms (inc k)))
          (let [[s lo hi] (terms k) [a b] (rests (inc k))]
-           (loop [v (max lo (long (Math/ceil (/ (- d b) (double s)))))]
-             (cond (neg? (vswap! budget dec)) true
-                   (or (> v hi) (< (- d (* s v)) a)) false
+           (loop [v (max lo (div-up (- d b) s))]
+             (cond (or (> v hi) (< (- d (* s v)) a)) false
+                   (neg? (vswap! budget dec)) true
                    (go (inc k) (- d (* s v))) true
                    :else (recur (inc v)))))))
      0 d)))
 
-(defn __overlap?
-  "Whether two buffers have an element in common."
+(defn- share-cells?
+  "Whether two buffers over one memory, neither of them empty, have an element in
+  common."
   [^Buffer a ^Buffer b]
   (let [at (fn [^Buffer x] (:ptr (.-alloc x)))
         end (fn [^Buffer x] (+ (at x) (* (widths (.-kind x)) (span x))))
         terms (fn [^Buffer x side] (keep (fn [[n s]] (when (< 1 n) (side s (dec n)))) (map vector (.-shape x) (.-strides x))))]
-    (and (identical? (.-state a) (.-state b))
-         (pos? (.-length a)) (pos? (.-length b))
-         (< (at a) (end b)) (< (at b) (end a))
+    (and (< (at a) (end b)) (< (at b) (end a))
          (or (and (contiguous? a) (contiguous? b))
              ;; rows and columns of one matrix interleave without meeting: is a
              ;; cell of a's one of b's? dimensions of one stride act as one
@@ -375,7 +421,17 @@
                     (map (fn [[s ts]] [s (reduce + (map second ts)) (reduce + (map peek ts))])
                          (group-by first (concat (terms a (fn [s n] [s 0 n])) (terms b (fn [s n] [s (- n) 0]))))))))))
 
+(defn __overlap?
+  "Whether two buffers have an element in common."
+  [^Buffer a ^Buffer b]
+  (and (identical? (.-state a) (.-state b))
+       (pos? (.-length a)) (pos? (.-length b))
+       (share-cells? a b)))
+
 (defn- nested? [x] (or (sequential? x) (and (some? x) (.isArray (class x)))))
+
+(defn- uneven! []
+  (throw (IllegalArgumentException. "jolt.gpu: the rows of a matrix must have the same length")))
 
 (defn- data-shape
   "The extents of nested collections, which must be a full grid."
@@ -384,30 +440,42 @@
     (if-not (and (pos? n) (nested? (first xs)))
       [n]
       (let [shapes (map #(if (nested? %) (data-shape %) :number) xs)]
-        (when-not (apply = shapes)
-          (throw (IllegalArgumentException. "jolt.gpu: the rows of a matrix must have the same length")))
+        (when-not (apply = shapes) (uneven!))
         (into [n] (first shapes))))))
 
-(defn- flat-data
-  "[shape elements] of an array or a collection, nested or not."
-  [xs]
-  (if (.isArray (class xs))
-    (if (nested? (first xs)) (flat-data (vec xs)) [[(count xs)] xs])
-    (let [xs (vec xs) shape (data-shape xs)]
-      [shape (nth (iterate #(into [] cat %) xs) (dec (count shape)))])))
+;; the kind of buffer that an array of a class is copied into as it is
+(def ^:private array-kind
+  {(class (float-array 0)) :float (class (double-array 0)) :float
+   (class (byte-array 0)) :byte (class (int-array 0)) :int (class (long-array 0)) :long})
 
-(defn- allocate [kind shape]
+(defn- elements
+  "[extents array] of what a buffer of this kind is given to hold: an array or a
+  collection, or a nested one, whose extents are nil otherwise."
+  [kind xs]
+  (cond
+    (= kind (array-kind (class xs))) [nil xs]
+    (nested? (first xs)) (let [xs (vec xs) dims (data-shape xs)]
+                           [dims (array-of kind (nth (iterate #(into [] cat %) xs) (dec (count dims))))])
+    :else [nil (try (array-of kind xs)
+                    (catch ClassCastException e (if (some nested? xs) (uneven!) (throw e))))]))
+
+(defn- check-kind [kind]
   (when-not (widths kind)
-    (throw (IllegalArgumentException. (str "jolt.gpu: a buffer is :float, :byte, :int or :long, got " (pr-str kind)))))
+    (throw (IllegalArgumentException. (str "jolt.gpu: a buffer is :float, :byte, :int or :long, got " (pr-str kind))))))
+
+(defn- allocate
+  "A buffer holding anything, for a hold function of jolt.scope to call: nothing
+  else would free it if the fiber were killed as it is made."
+  [kind shape]
   (let [n (reduce *' shape)
-        _ (when-not (every? #(<= 0 % Integer/MAX_VALUE) (conj shape n))
+        _ (when-not (<= n Integer/MAX_VALUE)
             (throw (IllegalArgumentException. (str "jolt.gpu: a buffer's length is 0 to Integer/MAX_VALUE, got " (str/join "x" shape)))))
         ;; whole longs, which is how buffer zeroes it. A driver may refuse an
         ;; empty buffer; the length says it is one
         bytes (* 8 (quot (+ 7 (* (widths kind) (max 1 n))) 8))
         a (or ((:alloc @the-device) bytes)
               (throw (OutOfMemoryError. (str "jolt.gpu: no memory for a buffer of " bytes " bytes"))))]
-    (Buffer. kind shape (row-major shape) n a (atom {:uses 0 :closed false}) false)))
+    (Buffer. kind shape (row-major shape) true n a (atom {:uses 0 :closed false}) false)))
 
 (defn- each-run
   "Call f with where each stretch of neighbouring elements of buffer b starts, in
@@ -424,33 +492,27 @@
       (dorun (map-indexed (fn [k at] (f at (* k run) run))
                           (reduce (fn [os [n s]] (for [o os i (range n)] (+ o (* i s)))) [0] dims))))))
 
-(defn- fill-from!
-  "Copy xs into b, which no kernel still to run may be using."
-  [^Buffer b xs]
-  (let [kind (.-kind b)
-        [dims xs] (flat-data xs)
-        _ (when (and (next dims) (not= dims (shape b)))
-            (throw (IllegalArgumentException. (str "jolt.gpu: a matrix of " (str/join "x" dims) " does not fit a buffer of "
-                                                   (str/join "x" (shape b))))))
-        arr (cond (and (= kind :float) (or (instance? (Class/forName "[F") xs) (instance? (Class/forName "[D") xs))) xs
-                  (and (= kind :byte) (instance? (Class/forName "[B") xs)) xs
-                  (and (= kind :int) (instance? (Class/forName "[I") xs)) xs
-                  (and (= kind :long) (instance? (Class/forName "[J") xs)) xs
-                  :else (array-of kind xs))]
-    (when (< (.-length b) (count arr))
-      (throw (IllegalArgumentException. (str "jolt.gpu: " (count arr) " elements do not fit a buffer of " (.-length b)))))
-    (using b (fn [p]
-               (each-run b (fn [at k n]
-                             (let [n (min n (- (count arr) k))]
-                               (when (pos? n) (ffi/write-array p (ctypes kind) arr (* (widths kind) at) k n)))))))
-    b))
+(defn- copy-in!
+  "Copy array arr, b's length at most, to p, where b's memory is."
+  [^Buffer b p arr]
+  (let [kind (.-kind b) total (count arr)]
+    (each-run b (fn [at k n]
+                  (let [n (min n (- total k))]
+                    (when (pos? n) (ffi/write-array p (ctypes kind) arr (* (widths kind) at) k n)))))))
 
 (defn write!
   "Copy array (or collection) xs into buffer b from its start; nested collections
   must have b's shape. Inside a batch, the kernels before it run first."
   [^Buffer b xs]
   (flush!)
-  (fill-from! b xs))
+  (let [[dims arr] (elements (.-kind b) xs)]
+    (when (and dims (not= dims (shape b)))
+      (throw (IllegalArgumentException. (str "jolt.gpu: a matrix of " (str/join "x" dims) " does not fit a buffer of "
+                                             (str/join "x" (shape b))))))
+    (when (< (.-length b) (count arr))
+      (throw (IllegalArgumentException. (str "jolt.gpu: " (count arr) " elements do not fit a buffer of " (.-length b)))))
+    (using b (fn [p] (copy-in! b p arr)))
+    b))
 
 ;; below this many bytes, reading slow memory costs less than a trip to the device
 (def ^:private fetch-min 16384)
@@ -461,8 +523,9 @@
                (each-run b (fn [at k n]
                              (let [from (* width at) bytes (* width n)]
                                (when-not (and slow? (>= bytes fetch-min)
-                                              ((:fetch @the-device) alloc from bytes
-                                               (fn [q offset size] (ffi/read-into! q type arr 0 (+ k (quot offset width)) (quot size width)))))
+                                              (scope/masked
+                                               ((:fetch @the-device) alloc from bytes
+                                                (fn [q offset size] (ffi/read-into! q type arr 0 (+ k (quot offset width)) (quot size width))))))
                                  (ffi/read-into! p type arr from k n))))))))
   arr)
 
@@ -497,24 +560,25 @@
   (:float 2 3), or holding an array's or collection's elements, whose nesting
   gives it its shape. Close it when done."
   [kind n-or-data & more]
+  (check-kind kind)
   (let [n? (integer? n-or-data)
         _ (when (and more (not n?))
             (throw (IllegalArgumentException. "jolt.gpu: a buffer takes its extents, or its elements")))
-        [dims data] (if n? [(check-shape (cons n-or-data more)) nil] (flat-data n-or-data))
-        b (allocate kind dims)
-        data (if n? (length b) data)]
-    (try
-      (if n?
-        (using b (fn [p]
-                   (let [longs (quot (+ 7 (* (widths kind) data)) 8) z (long-array (min 8192 longs))]
-                     (loop [at 0]
-                       (when (< at longs)
-                         (let [k (min (count z) (- longs at))]
-                           (ffi/write-array p :int64 z (* 8 at) 0 k)
-                           (recur (+ at k))))))))
-        (fill-from! b data))
-      b
-      (catch Throwable t (.close ^java.io.Closeable b) (throw t)))))
+        [dims arr] (if n? [(check-shape (cons n-or-data more)) nil] (elements kind n-or-data))
+        dims (or dims [(count arr)])]
+    (scope/keeping
+     (fn [hold]
+       ;; nobody else has b yet, so nothing can close it meanwhile
+       (let [^Buffer b (hold #(allocate kind dims)) p (:ptr (.-alloc b))]
+         (if n?
+           (let [longs (quot (+ 7 (* (widths kind) (.-length b))) 8) z (long-array (min 8192 longs))]
+             (loop [at 0]
+               (when (< at longs)
+                 (let [k (min (count z) (- longs at))]
+                   (ffi/write-array p :int64 z (* 8 at) 0 k)
+                   (recur (+ at k))))))
+           (copy-in! b p arr))
+         b)))))
 
 ;; --- running kernels ----------------------------------------------------------------------
 
@@ -538,16 +602,18 @@
   [kernel variant]
   (let [k [(:id kernel) variant]
         {:keys [msl] :as code} (variant kernel)
-        _ (when-let [feature (and (some #{:byte} (:kinds kernel)) (:lacks-bytes @the-device))]
-            (throw (UnsupportedOperationException.
-                    (str "jolt.gpu: this kernel has a byte buffer, and " (:name @the-device) " lacks " feature))))
+        _ (when-let [feature (:lacks-bytes @the-device)]
+            (when (some #{:byte} (:kinds kernel))
+              (throw (UnsupportedOperationException.
+                      (str "jolt.gpu: this kernel has a byte buffer, and " (:name @the-device) " lacks " feature)))))
         cached (fn [] (let [e (@pipelines k)] (when (and e (= msl (:msl e))) (:pipeline e))))]
     (or (cached)
         (locking pipeline-lock
           (or (cached)
-              (let [p ((:pipeline @the-device) code)]
-                (swap! pipelines assoc k {:msl msl :pipeline p})
-                p))))))
+              (scope/masked
+               (let [p ((:pipeline @the-device) code)]
+                 (swap! pipelines assoc k {:msl msl :pipeline p})
+                 p)))))))
 
 ;; parameter blocks: one allocation holds a submission's, and is kept for the next
 (def ^:private blocks (atom []))
@@ -619,9 +685,14 @@
 (defn- drop-items! [items]
   (doseq [it items a (:args it) :when (buffer? a)] (let-go! a)))
 
-(defn- finish! [items]
-  (when (seq items)
-    (try (run-items! items) (finally (drop-items! items)))))
+(defn- finish!
+  "Run the dispatches that take! answers, and let go of their buffers. It is all
+  masked: once they are taken, only this would."
+  [take!]
+  (scope/masked
+   (let [items (take!)]
+     (when (seq items)
+       (try (run-items! items) (finally (drop-items! items)))))))
 
 (defn- take-items! [items] (first (swap-vals! items #(when % []))))
 (defn- end-batch! [items] (first (reset-vals! items nil)))
@@ -631,7 +702,7 @@
   what another thread of the batch is running."
   []
   (when-let [{:keys [items lock]} *batch*]
-    (locking lock (finish! (take-items! items))))
+    (locking lock (finish! #(take-items! items))))
   nil)
 
 (defn- drop-scope!
@@ -645,13 +716,15 @@
   (let [token (Object.)]
     (if (some-> *batch* :items deref)
       (let [{:keys [items] :as outer} *batch*]
-        (try (binding [*batch* (update outer :scopes conj token)] (f))
-             (catch Throwable t (drop-scope! items token) (throw t))))
-      (let [items (atom []) lock (Object.)
-            r (try (binding [*batch* {:items items :lock lock :scopes #{token}}] (f))
-                   (catch Throwable t (drop-items! (end-batch! items)) (throw t)))]
-        (locking lock (finish! (end-batch! items)))
-        r))))
+        (scope/unless-answered
+         #(drop-scope! items token)
+         #(binding [*batch* (update outer :scopes conj token)] (f))))
+      (let [items (atom []) lock (Object.) end! #(end-batch! items)]
+        (scope/unless-answered
+         #(drop-items! (end!))
+         #(let [r (binding [*batch* {:items items :lock lock :scopes #{token}}] (f))]
+            (locking lock (finish! end!))
+            r))))))
 
 (defmacro batch
   "Run body, collecting its kernels and sending them to the device together, in
@@ -667,7 +740,7 @@
 
 (defn- param-value
   "Argument x as the kernel takes it. A vector for a buffer the kernel only reads
-  becomes one, which temp! is told of."
+  becomes one, which temp! makes."
   [kind name written? temp! x]
   (case kind
     :i64 (long x)
@@ -675,45 +748,52 @@
     :bool (if (boolean? x) x (throw (IllegalArgumentException. (str "jolt.gpu: " name " must be a boolean, got " (pr-str x)))))
     (cond
       (and (buffer? x) (= kind (.-kind ^Buffer x))) x
-      (and (vector? x) (not written?)) (temp! (buffer kind x))
+      (and (vector? x) (not written?)) (temp! #(buffer kind x))
       :else
       (throw (IllegalArgumentException.
               (str "jolt.gpu: " name " must be a " kind " buffer, got "
                    (if (or (nil? x) (buffer? x)) (pr-str x) (class x))
                    (when (vector? x) ": the kernel writes it")))))))
 
+(defn- refuse [& msg] (throw (IllegalArgumentException. (apply str "jolt.gpu: " msg))))
+
+(defn- bind-extents
+  "The caller's arguments, given, with the extents after them that their buffers'
+  shapes give."
+  [{:keys [kinds names shapes nargs]} given]
+  (first
+   (reduce (fn [[args from] [k ext d want]]
+             (cond
+               (integer? ext) (if (= ext want) [args from]
+                                  (refuse "dimension " d " of " (names k) " must be " ext ", got " want))
+               (nil? (args (second ext))) [(assoc args (second ext) want) (assoc from ext k)]
+               (= want (args (second ext))) [args from]
+               :else (let [nm (names (second ext))]
+                       (refuse nm " is " (args (second ext)) (when-let [f (from ext)] (str " in " (names f)))
+                               " and " want " in " (names k)))))
+           [(into given (repeat (- (count kinds) nargs) nil)) {}]
+           (for [[k exts] shapes
+                 :let [dims (shape (given k))
+                       _ (when-not (= (count dims) (count exts))
+                           (refuse (names k) " must have " (count exts) " dimension(s), got a buffer of " (str/join "x" dims)))]
+                 [d [ext want]] (map-indexed vector (map vector exts dims))]
+             [k ext d want]))))
+
 (defn- bind-args
   "The kernel's parameters for these arguments: the caller's, then the extents its
   buffers' shapes give. first-param: the index of args' first."
-  [{:keys [kinds names shapes nargs writes]} first-param args temp!]
-  (let [written (set writes)
-        given (into (vec (repeat first-param nil))
-                    (map-indexed (fn [i x] (let [k (+ first-param i)]
-                                             (param-value (kinds k) (names k) (written k) temp! x))))
-                    args)
-        start [(into given (repeat (- (count kinds) nargs) nil)) {}]
-        refuse (fn [& msg] (throw (IllegalArgumentException. (apply str "jolt.gpu: " msg))))]
-    (doseq [k (remove (set (map first shapes)) (range (count given)))]
-      (when (and (buffer? (given k)) (not (contiguous? (given k))))
-        (refuse (names k) " is flat, and this view's elements are not next to each other; name its shape in the kernel, ^floats ["
-                (names k) " ...], or copy it")))
-    (first
-     (reduce (fn [[args from] [k ext d want]]
-               (cond
-                 (integer? ext) (if (= ext want) [args from]
-                                    (refuse "dimension " d " of " (names k) " must be " ext ", got " want))
-                 (nil? (args (second ext))) [(assoc args (second ext) want) (assoc from ext k)]
-                 (= want (args (second ext))) [args from]
-                 :else (let [nm (names (second ext))]
-                         (refuse nm " is " (args (second ext)) (when-let [f (from ext)] (str " in " (names f)))
-                                 " and " want " in " (names k)))))
-             start
-             (for [[k exts] shapes
-                   :let [dims (shape (given k))
-                         _ (when-not (= (count dims) (count exts))
-                             (refuse (names k) " must have " (count exts) " dimension(s), got a buffer of " (str/join "x" dims)))]
-                   [d [ext want]] (map-indexed vector (map vector exts dims))]
-               [k ext d want])))))
+  [{:keys [kinds names shapes written flat] :as sig} first-param args temp!]
+  (let [given (reduce (fn [given x]
+                        (let [k (count given)]
+                          (conj given (param-value (kinds k) (names k) (written k) temp! x))))
+                      (if (zero? first-param) [] (vec (repeat first-param nil)))
+                      args)]
+    (dotimes [i (count flat)]
+      (let [k (flat i) b (given k)]
+        (when-not (or (nil? b) (contiguous? b))
+          (refuse (names k) " is flat, and this view's elements are not next to each other; name its shape in the kernel, ^floats ["
+                  (names k) " ...], or copy it"))))
+    (if (seq shapes) (bind-extents sig given) given)))
 
 (defn- eval-extent [code args]
   (if-not (vector? code)
@@ -746,45 +826,37 @@
                      :cell (<= (*' a (nth extents b)) (ext e))))
                  axes))))
 
-(defn- with-temps
-  "f's answer, given a function that registers a buffer to close after it: the
-  kernels that use one keep its memory until they are done."
-  [f]
-  (let [temps (volatile! [])]
-    (try (f (fn [b] (vswap! temps conj b) b))
-         (finally (run! #(.close ^java.io.Closeable %) @temps)))))
-
 (defn- dispatch!
   "Send a kernel with all its parameters, or give it to the enclosing batch."
   [kernel args]
   (let [extents (mapv #(eval-extent % args) (:extents kernel))]
-    (doseq [w (:writes kernel) j (range (count args))]
-      (when (and (not= w j) (buffer? (nth args j)) (__overlap? (nth args w) (nth args j)))
-        (throw (IllegalArgumentException.
-                (str "jolt.gpu: this kernel writes " (nth (:names kernel) w) ", so it cannot "
-                     (if (some #(.-view? ^Buffer (nth args %)) [w j]) "share memory with " "be the same buffer as ")
-                     (nth (:names kernel) j))))))
+    (doseq [w (:writes kernel)]
+      (dotimes [j (count args)]
+        (when (and (not= w j) (buffer? (nth args j)) (__overlap? (nth args w) (nth args j)))
+          (refuse "this kernel writes " (nth (:names kernel) w) ", so it cannot "
+                  (if (some #(.-view? ^Buffer (nth args %)) [w j]) "share memory with " "be the same buffer as ")
+                  (nth (:names kernel) j)))))
     (when-not (some #(<= % 0) extents)
       (doseq [e extents]
         (when (> e Integer/MAX_VALUE)
           (throw (IllegalArgumentException. (str "jolt.gpu: an extent is at most Integer/MAX_VALUE, got " e)))))
       (let [variant (if (or (nil? (:checked kernel)) (admitted? (:guard kernel) args extents)) :fast :checked)
             item {:kernel kernel :pipeline (pipeline-for kernel variant) :args args :extents extents}
-            held (volatile! [])]
-        (try (doseq [a args :when (buffer? a)] (acquire! a) (vswap! held conj a))
-             (catch Throwable t (run! let-go! @held) (throw t)))
-        (let [{:keys [items lock scopes]} *batch*
-              collected (when items (swap! items #(when % (conj % (assoc item :scopes scopes)))))]
-          (cond collected (when (>= (count collected) max-batch) (flush!))
-                ;; the batch has ended, though its last kernels may be running
-                lock (locking lock (finish! [item]))
-                :else (finish! [item])))))
+            {:keys [items lock scopes]} *batch*
+            ;; the uses of the buffers go to the batch, or to finish!, in one step
+            ;; with their taking
+            collected (scope/masked
+                       (acquire-all! (filterv buffer? args))
+                       (or (when items (swap! items #(when % (conj % (assoc item :scopes scopes)))))
+                           ;; the batch has ended, though its last kernels may be running
+                           (if lock (locking lock (finish! #(vector item))) (finish! #(vector item)))))]
+        (when (>= (count collected) max-batch) (flush!))))
     nil))
 
 (defn __run
   "Dispatch a compiled kernel (what the kernel macro calls)."
   [kernel args]
-  (with-temps
+  (scope/holding
    (fn [temp!] (dispatch! kernel (bind-args kernel 0 args temp!)))))
 
 ;; --- the macros -------------------------------------------------------------------------------
@@ -794,17 +866,21 @@
     {:msl (msl/emit code) :spirv (spirv/words->hex (spirv/emit code))}))
 
 (defn- signature
-  "What bind-args wants to know of a checked kernel's parameters."
-  [ck]
-  {:names (mapv (comp str :name) (:params ck))
-   :kinds
-   (mapv (fn [{:keys [type]}]
-          (case type :long :i64 :double :f32 :bool :bool
-                ({:float :float :int8 :byte :int :int :int64 :long} (ast/elem-type type))))
-         (:params ck))
-   :nargs (:nargs ck)
-   :shapes (:shapes ck)
-   :writes (vec (:writes ck))})
+  "What bind-args wants to know of a checked kernel's parameters. By a parameter's
+  place: its :names and :kinds, and whether it is :written; :flat has the places
+  of the buffers that name no shape."
+  [{:keys [params nargs shapes writes]}]
+  (let [kinds (mapv (fn [{:keys [type]}]
+                      (case type :long :i64 :double :f32 :bool :bool
+                            ({:float :float :int8 :byte :int :int :int64 :long} (ast/elem-type type))))
+                    params)]
+    {:names (mapv (comp str :name) params)
+     :kinds kinds
+     :nargs nargs
+     :shapes shapes
+     :writes (vec writes)
+     :written (mapv #(contains? writes %) (range (count params)))
+     :flat (into [] (comp (remove (set (map first shapes))) (filter #(widths (kinds %)))) (range nargs))}))
 
 (defn compile-kernel
   "Check and compile a kernel given as data: what the kernel macro embeds in the
@@ -844,7 +920,7 @@
 ;; how many partial results the device leaves for the CPU to combine
 (def ^:private max-chunks 8192)
 
-(defn- fold! [op extent kernel args]
+(defn- fold! [op extent kernel args temp!]
   (let [n (eval-extent extent args)
         long? (= :long (nth (:kinds kernel) 2))]
     (cond
@@ -852,16 +928,16 @@
       (throw (IllegalArgumentException. (str "jolt.gpu: an extent is at most Integer/MAX_VALUE, got " n)))
       (pos? n)
       (let [chunks (min n max-chunks)
-            size (quot (+ n chunks -1) chunks)]
-        (with-open [out (allocate (if long? :long :float) [(quot (+ n size -1) size)])]
-          ;; what an enclosing batch collected goes first, in read
-          (dispatch! kernel (into [n size out] (drop 3) args))
-          (let [parts (read out)]
-            (reduce (case op
-                      + (if long? #(Math/addExact (long %1) (long %2)) +)
-                      * (if long? #(Math/multiplyExact (long %1) (long %2)) *)
-                      max max min min)
-                    (map (if long? long double) parts)))))
+            size (quot (+ n chunks -1) chunks)
+            out (temp! #(allocate (if long? :long :float) [(quot (+ n size -1) size)]))]
+        ;; what an enclosing batch collected goes first, in read
+        (dispatch! kernel (into [n size out] (drop 3) args))
+        (let [parts (read out)]
+          (reduce (case op
+                    + (if long? #(Math/addExact (long %1) (long %2)) +)
+                    * (if long? #(Math/multiplyExact (long %1) (long %2)) *)
+                    max max min min)
+                  (map (if long? long double) parts))))
       (= op '+) (if long? 0 0.0)
       (= op '*) (if long? 1 1.0)
       :else (throw (IllegalArgumentException. (str "jolt.gpu: fold with " op " over no indexes"))))))
@@ -870,7 +946,7 @@
   "Run a fold's kernel (what the fold macro calls): each chunk of the range into
   a partial result, and those combined here."
   [op extent kernel args]
-  (with-temps (fn [temp!] (fold! op extent kernel (bind-args kernel 3 args temp!)))))
+  (scope/holding (fn [temp!] (fold! op extent kernel (bind-args kernel 3 args temp!) temp!))))
 
 (defn- shift-params
   "Extent code whose parameters come k places later."
@@ -907,12 +983,12 @@
   partial result overflows, which can be one the ordered reduce does not reach."
   [op params ranges expr]
   (binding [ast/*line* (:line (meta &form))]
-    (let [op' (if (= "clojure.core" (namespace op)) (symbol (name op)) op)
+    (let [op' (if (and (symbol? op) (= "clojure.core" (namespace op))) (symbol (name op)) op)
           f (or (folds op') (ast/fail &form (str "gpu/fold takes one of + * max min, got " op)))
           [t sig] (read-only "fold" params ranges expr #{:long :double} "expression must be a number" &form)
           extent (shift-params (:extent sig) 3)
           i (first ranges)
-          [n size out c acc end] (map gensym ["n" "size" "out" "chunk" "acc" "end"])
+          [n size out c acc end] (map ast/hidden '[n size out chunk acc end])
           k (compile-kernel
              (into [(bounded n 1) (bounded size 1) (hinted out (if (= t :long) 'longs 'floats))] params)
              [c (list 'clojure.core/alength out)]
@@ -964,9 +1040,10 @@
 
 (defn- reading
   "f's answer, given what an expression's kernels take: how many indexes there
-  are, its arguments with vectors made buffers, and with-temps' function."
+  are, its arguments with vectors made buffers, and the hold function for buffers
+  of its own."
   [sig args f]
-  (with-temps
+  (scope/holding
     (fn [temp!]
       (let [bound (bind-args sig 0 args temp!)
             n (max 0 (eval-extent (:extent sig) bound))]
@@ -992,7 +1069,7 @@
           (let [w (chunk-width n) chunks (chunk-count n w) full (quot n w)
                 send! (fn [kernel & given] (dispatch! kernel (bind-args kernel 0 (vec given) temp!)))
                 ;; what a chunk that failed leaves unwritten is init, which f takes
-                filled (fn [k] (temp! (buffer kind (vec (repeat k init)))))
+                filled (fn [k] (temp! #(buffer kind (vec (repeat k init)))))
                 from (filled chunks)
                 write! (fn [chunk m w at]
                          (apply send! write-chunks n at (rows from chunk (+ chunk m)) (in-rows out at m w) args))]
@@ -1035,7 +1112,7 @@
           tag (or (:tag (meta out)) array)
           _ (when-not (contains? (if (= t :long) '#{longs ints bytes} '#{floats}) tag)
               (ast/fail &form (str "gpu/scan! cannot store " (name number) "s in a buffer hinted ^" tag)))
-          [n w parts from start c end j l m acc a b o z begin] (map gensym '[n w parts from start chunk end j l m acc a b out z init])
+          [n w parts from start c end j l m acc a b o z begin] (map ast/hidden '[n w parts from start chunk end j l m acc a b out z init])
           i (first ranges)
           f-type (when (symbol? f)
                    (:type (:body (check/check-kernel [(hinted a number) (hinted b number)] [z 1] [(list f a b)] &form))))
@@ -1101,7 +1178,7 @@
   bounds-checks the flat index. Every index is checked, so starts and found that
   disagree raise."
   [starts width found out tag]
-  (let [[s w f o m n total k c lo hi mid at] (map gensym '[starts w found out m n total k chunk lo hi mid at])]
+  (let [[s w f o m n total k c lo hi mid at] (map ast/hidden '[starts w found out m n total k chunk lo hi mid at])]
     `(let [~s ~starts ~w ~width ~f ~found ~o ~out]
        (kernel [~(hinted [s m] 'longs) ~(bounded w 1) ~(hinted [f n] 'ints) ~(hinted [o total] tag)]
                [~k ~total]
@@ -1125,11 +1202,11 @@
           (let [[w chunks] (chunk-plan n)
                 full (quot n w)
                 rem (- n (* full w))
-                counts (temp! (buffer :long chunks))
+                counts (temp! #(buffer :long chunks))
                 ;; found is n cells; the full rows are a [full w] view and the
                 ;; last, when short, a [1 rem] view from full*w, so no view
                 ;; advertises more cells than the buffer holds.
-                found-root (temp! (allocate :int [n]))]
+                found-root (temp! #(allocate :int [n]))]
             (when (pos? full)
               (dispatch! find-kept (bind-args find-kept 0
                                  (into [n 0 (rows counts 0 full) (in-rows found-root 0 full w)] args) temp!)))
@@ -1141,7 +1218,7 @@
             (let [starts (vec (reductions + 0 (read counts))) total (peek starts)]
               (room! "keep-indices!" total out)
               (when (pos? total)
-                (let [starts (temp! (buffer :long (pop starts))) out (rows out 0 total)]
+                (let [starts (temp! #(buffer :long (pop starts))) out (rows out 0 total)]
                   (if (= :int (.-kind ^Buffer out))
                     (pack! starts w found-root out ints)
                     (pack! starts w found-root out longs))))
@@ -1157,7 +1234,7 @@
   [params ranges test out]
   (binding [ast/*line* (:line (meta &form))]
     (let [[_ sig] (read-only "keep-indices!" params ranges test #{:bool} "test must be true or false" &form)
-          [n start counts found m w c end k] (map gensym '[n start counts found m w chunk end k])
+          [n start counts found m w c end k] (map ast/hidden '[n start counts found m w chunk end k])
           i (first ranges)
           find-kept (compile-kernel
                      (into [(bounded n 1) (bounded start 0) (hinted [counts m] 'longs) (hinted [found m w] 'ints)] params)

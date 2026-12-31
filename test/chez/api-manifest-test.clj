@@ -269,14 +269,6 @@
    [["describeConstable" 0]]
    "java.lang.String"
    [["describeConstable" 0] ["resolveConstantDesc" 1] ["splitWithDelimiters" 2]]
-   "java.math.BigInteger"
-   [["add" 1] ["and" 1] ["andNot" 1] ["bitCount" 0] ["byteValueExact" 0] ["clearBit" 1]
-    ["divide" 1] ["divideAndRemainder" 1] ["flipBit" 1] ["gcd" 1] ["getLowestSetBit" 0]
-    ["intValueExact" 0] ["isProbablePrime" 1] ["longValueExact" 0] ["max" 1] ["min" 1]
-    ["mod" 1] ["modInverse" 1] ["modPow" 2] ["multiply" 1] ["nextProbablePrime" 0]
-    ["not" 0] ["or" 1] ["parallelMultiply" 1] ["pow" 1] ["remainder" 1] ["setBit" 1]
-    ["shortValueExact" 0] ["sqrt" 0] ["sqrtAndRemainder" 0] ["subtract" 1] ["testBit" 1]
-    ["toByteArray" 0] ["xor" 1]]
    "java.net.URI"
    [["parseServerAuthority" 0]]
    "java.net.URL"

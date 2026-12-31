@@ -860,14 +860,18 @@
 ;; FilterOutputStream.close: CLOSE runs whatever FLUSH did, once only, and here it is
 ;; CLOSE's error that gets out, with FLUSH's suppressed.
 (define (filter-out-close! self flush close)
-  (let ((st (jhost-state self)))
-    (unless (eq? (vector-ref st 7) 'closed)
-      (vector-set! st 7 'closed)
-      (guard (e (#t (guard (e2 (#t (suppress-in! e2 e) (raise e2))) (close))
-                    (raise e)))
-        (flush))
-      (close))
-    jolt-nil))
+  (when (filter-out-closing! (jhost-state self))
+    (guard (e (#t (guard (e2 (#t (suppress-in! e2 e) (raise e2))) (close))
+                  (raise e)))
+      (flush))
+    (close))
+  jolt-nil)
+;; Is this the first close? A DataOutputStream's runs under no lock (stream-lock.ss).
+(define filter-close-mu (make-mutex))
+(define (filter-out-closing! st)
+  (jolt-with-mutex filter-close-mu
+    (and (not (eq? (vector-ref st 7) 'closed))
+         (begin (vector-set! st 7 'closed) #t))))
 (define (out-stream-close! self)
   (let ((port (out-stream-port self)))
     (cond
@@ -2719,9 +2723,12 @@
 ;; the wrapped stream through its own write, with the call the JDK makes, and is
 ;; counted once that call has returned, so a write that fails leaves neither
 ;; bytes nor count behind. State slot 6 is the count size() answers, slot 5 the
-;; wrapped stream flush and close go on to, and slot 7 whether close has run. The
-;; port in slot 0 is only for the code that writes to a stream's port directly
-;; (transferTo); it is emptied before each write here so the order holds.
+;; wrapped stream flush and close go on to, and slot 7 whether close has run. It
+;; has no port of its own, so slot 0 holds one that takes nothing.
+(define no-out-port
+  (let ((p (make-custom-binary-output-port "none" (lambda (bv start n) n) #f #f #f)))
+    (close-port p)
+    p))
 (define (out-stream-data-count self)
   (let ((st (jhost-state self)))
     (and (fx>? (vector-length st) 6) (vector-ref st 6))))
@@ -2738,10 +2745,9 @@
                                   "\" because \"this.out\" is null"))
         inner)))
 (define (data-out-call! self args)
-  (data-out-inner self (if (null? (cdr args)) "write(int)" "write(byte[], int, int)"))
-  (let ((port (out-stream-port self)))
-    (unless (port-closed? port) (flush-output-port port))
-    (record-method-dispatch (out-stream-filter-inner self) "write" (list->cseq args))))
+  (record-method-dispatch
+    (data-out-inner self (if (null? (cdr args)) "write(int)" "write(byte[], int, int)"))
+    "write" (list->cseq args)))
 (define (data-out-emit! self bv)
   (data-out-call! self (list (na-bv->bytearray bv) (->num 0) (->num (bytevector-length bv))))
   (data-out-count! self (bytevector-length bv)))
@@ -2764,12 +2770,12 @@
        (data-out-call! self (list x (->num 0) (->num len)))
        (data-out-count! self len))))
   jolt-nil)
+(define (data-out-flush! self)
+  (record-method-dispatch (data-out-inner self "flush()") "flush" jolt-nil)
+  jolt-nil)
 (define (data-out-close! self)
   (filter-out-close! self
-    (lambda ()
-      (let ((port (out-stream-port self)))
-        (unless (port-closed? port) (flush-output-port port)))
-      (record-method-dispatch (data-out-inner self "flush()") "flush" jolt-nil))
+    (lambda () (data-out-flush! self))
     (lambda () (record-method-dispatch (data-out-inner self "close()") "close" jolt-nil))))
 (define (make-data-out-stream inner)
   (when (writer-jhost? inner)
@@ -2777,7 +2783,7 @@
                "DataOutputStream wraps an OutputStream, not a Writer (it takes characters)"))
   (stream-classed!
     (make-jstream "out-stream"
-                  (vector (out-stream-sink-port inner) #f #f #f #f inner (box 0) 'open)
+                  (vector no-out-port #f #f #f #f inner (box 0) 'open)
                   (stream-lock-over inner))
     "java.io.DataOutputStream"))
 (reg-ctor! '("DataOutputStream" "java.io.DataOutputStream") make-data-out-stream)
@@ -2808,8 +2814,7 @@
 (wrap-host-method! "out-stream" "flush"
   (lambda (old)
     (lambda (self)
-      (when (data-out-stream? self) (data-out-inner self "flush()"))
-      (old self))))
+      (if (data-out-stream? self) (data-out-flush! self) (old self)))))
 
 ;; Closing a file stream closes its cached channel too, releasing the channel's
 ;; locks and closing the shared port; a stream with no channel yet keeps its

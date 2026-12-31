@@ -2267,17 +2267,6 @@
            :jvm "throws IllegalArgumentException"
            :jolt "\"ab\""}
    :note "io/output-stream and io/writer take a path too. A String source is its characters on both."}
-  ;; io/copy puts bytes into the port directly, not through write(), so after
-  ;; finish() a copy of a few bytes waits in the port's buffer and is refused when
-  ;; it reaches the finished Deflater, at close, where the JDK refuses the write.
-  {:category :host-model
-   :behavior "clojure.java.io/copy of one byte into a DeflaterOutputStream after finish(), then close()"
-   :jvm "the copy throws IOException; close succeeds"
-   :jolt "the copy succeeds; close throws IOException \"write beyond end of stream\""
-   :check {:expr "(let [o (java.util.zip.DeflaterOutputStream. (java.io.ByteArrayOutputStream.))] (.finish o) [(try (clojure.java.io/copy (byte-array 1) o) :no-error (catch java.io.IOException e :refused)) (try (.close o) :closed (catch java.io.IOException e :refused-at-close))])"
-           :jvm "[:refused :closed]"
-           :jolt "[:no-error :refused-at-close]"}
-   :note "write() after finish() throws at the call on both; only a copy that bypasses write() is refused late, and only while it fits the port's buffer: a copy of 128 bytes or more (Chez 10.4.1) fills the buffer during the copy and is refused there, as on the JVM (measured 2026-09-15)."}
   ;; ZipInputStream refuses a Zip64 entry: a local header size of 0xFFFFFFFF, or a
   ;; Zip64 block (header ID 0x0001) in the extra field (zip-entries.ss
   ;; zipin-read-loc; PKWARE APPNOTE 6.3.10 sections 4.4.8-4.4.9, 4.5.3). In the literal, the 20 bytes

@@ -13,6 +13,7 @@
 ;; says so, and a case going red fails it always.
 (ns loaderconf-test
   (:require [jolt.loader :as l]
+            [jolt.fibers :as fibers]
             [jolt.fs :as fs]
             [jolt.host :as host]
             [clojure.java.io :as io]
@@ -342,7 +343,26 @@
 ;; --- 15. a failed load installs nothing -------------------------------------
 ;; A private load that throws must not leave a partial namespace registered: the
 ;; next load of the name must behave as if it never ran.
+(def wait-in-load "Called by the namespaces of case 15 as they load." nil)
+
 (defcase 15 "a failed private load leaves nothing installed"
+  ;; a killed fiber runs no catch clause of the load
+  (let [d (root-dir "killed")
+        source "(ns libkill) (def half :defined) ((deref (ns-resolve 'loaderconf-test 'wait-in-load)))"
+        _ (write! d "libkill.clj" source)
+        ctx (l/classpath [d] {:parent (l/root)})]
+    (doseq [[what load] [["load" #(l/load ctx {:kind :ns :name "libkill"})]
+                         ["eval-in" #(l/eval-in ctx "libkill" source)]]]
+      (let [waiting (promise) go (promise)]
+        (with-redefs [wait-in-load (fn [] (deliver waiting true) @go)]
+          (let [fib (fibers/spawn load)]
+            (deref waiting 5000 nil)
+            (chk (str what ": the namespace was half made") (some? (find-ns 'libkill)))
+            (fibers/kill! fib (ex-info "killed" {}))
+            (deliver go true)
+            (chk (str what ": the load was killed")
+                 (= "killed" (try (fibers/join fib) (catch :default e (ex-message e))))))))
+      (chk (str what ": a killed load left no partial namespace") (nil? (find-ns 'libkill)))))
   (let [d (root-dir "failed")
         _ (write! d "libfail.clj"
                   "(ns libfail) (def half :defined) (throw (ex-info \"boom\" {}))")

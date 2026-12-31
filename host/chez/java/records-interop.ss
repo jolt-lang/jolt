@@ -754,6 +754,15 @@
 (define (register-static-method! cls method params ret . entry)
   (register-method-sig! cls method #t params ret)
   (when (pair? entry) (register-overload-entry! cls method params (car entry))))
+;; A constructor, as the static method "<init>" of its class. One with an ENTRY
+;; is called through the static member ctor-member names, which the class's shim
+;; registers; the class's constructor function serves every other call.
+(define (register-ctor-sig! cls params entry?)
+  (if entry?
+      (register-static-method! cls "<init>" params cls (ctor-member params))
+      (register-static-method! cls "<init>" params cls)))
+(define (ctor-member params)
+  (string-append "<init>(" (apply string-append (map (lambda (p) (string-append p ";")) params)) ")"))
 ;; A static overload that behaves differently from the shim its name reaches
 ;; (String.valueOf(char[]) refusing nil) registers its own member; a call the
 ;; compiler resolves to that overload calls it (analyzer hints.clj).
@@ -1001,7 +1010,9 @@
 ;; host sets it (lazy-shims.ss), the Gambit host has no such shims.
 (define method-sigs-load-class! (lambda (cls) #f))
 (define (method-sig-candidates cls method static? argc)
-  (method-sigs-load-class! cls)
+  ;; a constructor's rows are all in this file: asking for one, which every
+  ;; (Class. ...) does, loads nothing
+  (unless (string=? method "<init>") (method-sigs-load-class! cls))
   (sig-collapse-overrides
    (sig-keep (lambda (e)
              (and (eq? static? (vector-ref e 1))
@@ -2363,6 +2374,12 @@
 (register-method-sig! "java.util.Collection" "remove" #f '("java.lang.Object") "boolean")
 (register-overload-entry! "java.util.List" "remove" '("int") "remove(int)")
 (register-undecided-entry! "java.util.List" "remove" '("int") "remove(int)")
+;; Comparator.thenComparing takes a Comparator or a key Function. By name an fn is the
+;; first, which the Reflector picks for it; an argument typed a Function is the second.
+(for-each
+ (lambda (ps) (register-method-sig! "java.util.Comparator" "thenComparing" #f ps "java.util.Comparator"))
+ '(("java.util.Comparator") ("java.util.function.Function") ("java.util.function.Function" "java.util.Comparator")))
+(register-overload-entry! "java.util.Comparator" "thenComparing" '("java.util.function.Function") "comparator-then-by-key")
 ;; What the methods a list or its element usually comes from return, a type variable
 ;; as its erasure: (declaring-class return-class (method argument-count ...) ...).
 ;; A call missing here stays unknown, which leaves an integer to the index overload.
@@ -2463,6 +2480,19 @@
           '("getAbsoluteFile" "getCanonicalFile" "getParentFile"))
 (register-static-method! "java.io.File" "createTempFile" '("java.lang.String" "java.lang.String") "java.io.File")
 (register-static-method! "java.io.File" "createTempFile" '("java.lang.String" "java.lang.String" "java.io.File") "java.io.File")
+;; The constructors that take a comparator, a sorted collection or any other: which
+;; of them a nil goes to, and whether a sorted argument's comparator is kept, is
+;; the argument's type to say.
+(for-each
+ (lambda (row)
+   (for-each (lambda (p) (register-ctor-sig! (car row) (list p) #t)) (cdr row)))
+ '(("java.util.TreeMap" "java.util.Comparator" "java.util.Map" "java.util.SortedMap")
+   ("java.util.TreeSet" "java.util.Comparator" "java.util.Collection" "java.util.SortedSet")
+   ("java.util.concurrent.ConcurrentSkipListMap" "java.util.Comparator" "java.util.Map" "java.util.SortedMap")
+   ("java.util.concurrent.ConcurrentSkipListSet" "java.util.Comparator" "java.util.Collection" "java.util.SortedSet")
+   ("java.util.PriorityQueue" "java.util.Comparator" "java.util.Collection" "java.util.PriorityQueue"
+                              "java.util.SortedSet")))
+(register-ctor-sig! "java.util.PriorityQueue" '("int") #f)
 ;; java.util.zip and the java.io stream bases, every public method each class
 ;; answers (its inherited ones included, Object's left out), as JDK 21's
 ;; reflection lists them. A stream class not listed gets the complete sets of
