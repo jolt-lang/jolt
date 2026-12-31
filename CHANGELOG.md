@@ -134,6 +134,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `conj!`, `assoc!`, `dissoc!`, `disj!`, `pop!` and `persistent!` take a deftype or a
   `reify` that implements the transient interface they cast to. They took any deftype
   with a method of the right name, a persistent map's `assoc` included, and no `reify`.
+- `into-array` and `make-array` take a class for the element type and throw a
+  ClassCastException for anything else: `(into-array "int" [1])` made an `int[]` and
+  `(into-array :a [1])` an `Object[]`. The name of a deftype or a defrecord makes an
+  array of that type, which refuses other values.
 - **`retainAll` of nil emptied a `java.util` collection.** `addAll`, `containsAll`,
   `removeAll`, `retainAll` and `putAll` of nil throw a `NullPointerException` and change
   nothing. A `Hashtable`'s key set and values refuse nil, and `Collections/emptyList`
