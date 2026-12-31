@@ -1109,6 +1109,7 @@
 (jch-register-supers! "java.lang.ClassCastException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.lang.IndexOutOfBoundsException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.ConcurrentModificationException" '("java.lang.RuntimeException"))
+(jch-register-supers! "java.nio.file.DirectoryIteratorException" '("java.util.ConcurrentModificationException"))
 (jch-register-supers! "java.util.NoSuchElementException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.InputMismatchException" '("java.util.NoSuchElementException"))
 (jch-register-supers! "java.util.EmptyStackException" '("java.lang.RuntimeException"))

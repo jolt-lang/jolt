@@ -2655,6 +2655,24 @@
   {:suite "host-interop / java.nio.file.Path" :label "subpath" :expected "\"b/c\"" :actual "(do (import [java.nio.file Paths]) (str (.subpath (Paths/get \"a/b/c/d\" (into-array String [])) 1 3)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Path" :label "subpath and getName refuse a range or an index the path does not have" :expected "[\"a\" \"a/b/c\" \"b/c\" \"c\" :iae :iae :iae :iae :iae \"b\" :iae :iae]" :actual "(let [p (java.nio.file.Paths/get \"a/b/c\" (into-array String [])) t (fn [f] (try (str (f)) (catch IllegalArgumentException e (if (nil? (ex-message e)) :iae e)))) s (fn [b e] (t #(.subpath p b e))) n (fn [i] (t #(.getName p i)))] [(s 0 1) (s 0 3) (s 1 3) (s 2 3) (s 1 1) (s 3 1) (s 0 9) (s -1 2) (s 3 4) (n 1) (n 3) (n -1)])" :portability :jvm}
   {:suite "host-interop / java.nio.file.Path" :label "the empty path is one empty name, and a root none" :expected "[[1 \"\" \"\" [\"\"] [\"\"]] [0 nil :iae [] []]]" :actual "(let [t (fn [f] (try (some-> (f) str) (catch IllegalArgumentException _ :iae)))] (mapv (fn [s] (let [p (java.nio.file.Paths/get s (into-array String []))] [(.getNameCount p) (t #(.getFileName p)) (t #(.getName p 0)) (mapv str p) (mapv str (iterator-seq (.iterator p)))])) [\"\" \"/\"]))" :portability :jvm}
+  {:suite "host-interop / java.nio.file.Path" :label "toRealPath with NOFOLLOW_LINKS keeps the links, and a .. after one; resolve names the string it refuses"
+   :expected "'{:kept [\"link/x\" \"real/x\" \"link/../real/x\" \"real\" \"real/x\"] :missing [NoSuchFileException NoSuchFileException] :followed \"real/x\" :nul [\"Nul character not allowed: a\\u0000b\" \"a\\u0000b\"]}"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      keep-links (into-array java.nio.file.LinkOption [java.nio.file.LinkOption/NOFOLLOW_LINKS])
+      follow (make-array java.nio.file.LinkOption 0)
+      d (.toRealPath (java.nio.file.Files/createTempDirectory \"real\" fa) follow)
+      real (java.nio.file.Files/createDirectory (.resolve d \"real\") fa)
+      x (java.nio.file.Files/createFile (.resolve real \"x\") fa)
+      link (java.nio.file.Files/createSymbolicLink (.resolve d \"link\") real fa)
+      at (fn [s o] (subs (str (.toRealPath (java.nio.file.Paths/get (str d \"/\" s) (make-array String 0)) o)) (inc (count (str d)))))
+      t (fn [s] (try (at s keep-links) (catch java.nio.file.NoSuchFileException _ 'NoSuchFileException)))]
+  (try
+    {:kept (mapv t [\"link/x\" \"./real/./x\" \"link/../real/x\" \"real/x/..\" \"real/../real/x\"])
+     :missing [(t \"none\") (t \"none/../real\")]
+     :followed (at \"link/x\" follow)
+     :nul (try (.resolve d \"a\\u0000b\") (catch java.nio.file.InvalidPathException e [(.getMessage e) (.getInput e)]))}
+    (finally (run! #(java.nio.file.Files/delete %) [link x real d]))))"
+   :portability :jvm}
   {:suite "host-interop / java.nio.file.Path" :label "instance? Path" :expected "true" :actual "(do (import [java.nio.file Paths]) (instance? java.nio.file.Path (Paths/get \"x\" (into-array String []))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Path" :label "path equality" :expected "true" :actual "(do (import [java.nio.file Paths]) (= (Paths/get \"a/b\" (into-array String [])) (Paths/get \"a/b\" (into-array String []))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Path" :label "glob PathMatcher matches" :expected "true" :actual "(do (import [java.nio.file Paths FileSystems]) (.matches (.getPathMatcher (FileSystems/getDefault) \"glob:**/*.clj\") (Paths/get \"src/foo/bar.clj\" (into-array String []))))" :portability :jvm}
@@ -2723,6 +2741,35 @@
    :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "a DirectoryStream.Filter is a reify, a deftype, a record or a fn" :expected "[[\"a.clj\"] [\"a.clj\"] [\"a.clj\"] [\"a.clj\"]]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (deftype JtFilterT [] DirectoryStream$Filter (accept [_ p] (.endsWith (str p) \".clj\"))) (defrecord JtFilterR [] DirectoryStream$Filter (accept [_ p] (.endsWith (str p) \".clj\"))) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) ] (doseq [n [\"a.clj\" \"b.txt\"]] (Files/createFile (.resolve d n) (make-array FileAttribute 0))) (try (mapv (fn [f] (with-open [s (Files/newDirectoryStream d f)] (mapv (fn [p] (str (.getFileName p))) s))) [(reify DirectoryStream$Filter (accept [_ p] (.endsWith (str p) \".clj\"))) (->JtFilterT) (->JtFilterR) (fn [p] (.endsWith (str p) \".clj\"))]) (finally (doseq [n [\"a.clj\" \"b.txt\"]] (Files/deleteIfExists (.resolve d n))) (Files/delete d)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "newDirectoryStream reads its filter before the directory, and refuses nil and what is no filter" :expected "[\"java.util.regex.PatternSyntaxException\" \"java.nio.file.NoSuchFileException\" \"java.lang.NullPointerException\" \"java.lang.IllegalArgumentException\"]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) gone (.resolve d \"gone\")] (try (mapv (fn [[p f]] (try (Files/newDirectoryStream p f) (catch Exception e (.getName (class e))))) [[gone \"[a\"] [gone \"*.a\"] [d nil] [d 5]]) (finally (Files/delete d)))))" :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a directory stream asks its filter as the iterator goes, and an IOException of the filter's comes from there"
+   :expected "'{:open 0 :failed [DirectoryIteratorException \"java.io.IOException: no\" \"no\"] :other [IllegalStateException \"mine\"] :kept [true \"b\" false 2] :seq [\"b\"] :made [IOException \"x\"]}"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"dirs\" fa)
+      files (mapv (fn [n] (java.nio.file.Files/createFile (.resolve d ^String n) fa)) [\"a\" \"b\"])
+      asked (atom 0)
+      open (fn ^java.nio.file.DirectoryStream [f]
+             (java.nio.file.Files/newDirectoryStream d
+               ^java.nio.file.DirectoryStream$Filter
+               (reify java.nio.file.DirectoryStream$Filter (accept [_ p] (swap! asked inc) (f p)))))
+      b? (fn [p] (.endsWith ^java.nio.file.Path p \"b\"))
+      more (fn [f] (with-open [s (open f)]
+                     (try (.hasNext (.iterator ^java.nio.file.DirectoryStream s))
+                          (catch java.nio.file.DirectoryIteratorException e
+                            ['DirectoryIteratorException (.getMessage e) (.getMessage (.getCause e))])
+                          (catch IllegalStateException e ['IllegalStateException (.getMessage e)]))))]
+  (try
+    {:open (with-open [s (open (fn [_] (throw (java.io.IOException. \"no\"))))] @asked)
+     :failed (more (fn [_] (throw (java.io.IOException. \"no\"))))
+     :other (more (fn [_] (throw (IllegalStateException. \"mine\"))))
+     :kept (with-open [s (open b?)]
+             (reset! asked 0)
+             (let [i (.iterator ^java.nio.file.DirectoryStream s)]
+               [(.hasNext i) (str (.getFileName ^java.nio.file.Path (.next i))) (.hasNext i) @asked]))
+     :seq (with-open [s (open b?)] (mapv (fn [p] (str (.getFileName ^java.nio.file.Path p))) (seq s)))
+     :made (let [c (.getCause (java.nio.file.DirectoryIteratorException. (java.io.IOException. \"x\")))]
+             [(symbol (.getSimpleName (class c))) (.getMessage c)])}
+    (finally (run! #(java.nio.file.Files/delete %) (conj files d)))))"
+   :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "a FileVisitor is a reify, a deftype or a proxy inheriting SimpleFileVisitor" :expected "[[[:file \"a.clj\"] [:file \"b.txt\"] [:post \"\"] [:pre \"\"]] [[:file \"a.clj\"] [:file \"b.txt\"]]]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (deftype JtVisitor [note] FileVisitor (preVisitDirectory [_ p a] (note :pre p)) (visitFile [_ p a] (note :file p)) (visitFileFailed [_ p e] (note :failed p)) (postVisitDirectory [_ p e] (note :post p))) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) log (atom []) note (fn [k p] (swap! log conj [k (str (.relativize d p))]) FileVisitResult/CONTINUE)] (doseq [n [\"a.clj\" \"b.txt\"]] (Files/createFile (.resolve d n) (make-array FileAttribute 0))) (try (mapv (fn [v] (reset! log []) (Files/walkFileTree d v) (vec (sort-by str @log))) [(new JtVisitor note) (proxy [SimpleFileVisitor] [] (visitFile [p a] (note :file p)))]) (finally (doseq [n [\"a.clj\" \"b.txt\"]] (Files/deleteIfExists (.resolve d n))) (Files/delete d)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "SimpleFileVisitor rethrows a failed visit, and a nil result is a NullPointerException" :expected "[\"java.nio.file.NoSuchFileException\" \"java.lang.NullPointerException\" true]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) try-walk (fn [p v] (try (Files/walkFileTree p v) (catch Exception e (.getName (class e)))))] (try [(try-walk (.resolve d \"gone\") (proxy [SimpleFileVisitor] [])) (try-walk d (reify FileVisitor (preVisitDirectory [_ p a] nil))) (instance? FileVisitor (proxy [SimpleFileVisitor] []))] (finally (Files/delete d)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "PathMatcher.matches refuses nil and a String" :expected "[\"java.lang.NullPointerException\" \"java.lang.ClassCastException\"]" :actual "(let [m (.getPathMatcher (java.nio.file.FileSystems/getDefault) \"glob:*\")] (mapv (fn [x] (try (.matches m x) (catch Exception e (.getName (class e))))) [nil \"a\"]))" :portability :jvm}
@@ -2995,6 +3042,29 @@
                   (paths (Files/walk e follow))]]
       (run! #(Files/delete %) [up sub d b f a e])
       answer))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a walk to a negative depth is refused, and notExists is true only of what is known to be missing"
+   :expected "'{:depth [\"'maxDepth' is negative\" \"'maxDepth' is negative\" \"'maxDepth' is negative\"] :missing true :there false :under-a-file false :shut false :dangling [true false]}"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      lo (fn [& o] (into-array java.nio.file.LinkOption o))
+      d (java.nio.file.Files/createTempDirectory \"dirs\" fa)
+      f (java.nio.file.Files/createFile (.resolve d \"f\") fa)
+      shut (java.nio.file.Files/createDirectory (.resolve d \"shut\") fa)
+      in (java.nio.file.Files/createFile (.resolve shut \"in\") fa)
+      link (java.nio.file.Files/createSymbolicLink (.resolve d \"link\") (.resolve d \"gone\") fa)
+      not? (fn [p & o] (java.nio.file.Files/notExists ^java.nio.file.Path p (apply lo o)))
+      msg (fn [g] (try (g) (catch IllegalArgumentException e (.getMessage e))))
+      visitor (proxy [java.nio.file.SimpleFileVisitor] [])
+      mode (fn [s] (java.nio.file.Files/setPosixFilePermissions shut (java.nio.file.attribute.PosixFilePermissions/fromString s)))]
+  (try
+    {:depth [(msg #(java.nio.file.Files/walkFileTree d (java.util.HashSet.) -1 visitor))
+             (msg #(java.nio.file.Files/walk d -1 (make-array java.nio.file.FileVisitOption 0)))
+             (msg #(java.nio.file.Files/find d -1 (reify java.util.function.BiPredicate (test [_ _ _] true))
+                                             (make-array java.nio.file.FileVisitOption 0)))]
+     :missing (not? (.resolve d \"none\")) :there (not? f) :under-a-file (not? (.resolve f \"x\"))
+     :shut (do (mode \"rw-------\") (try (not? in) (finally (mode \"rwx------\"))))
+     :dangling [(not? link) (not? link java.nio.file.LinkOption/NOFOLLOW_LINKS)]}
+    (finally (run! #(java.nio.file.Files/delete %) [link in shut f d]))))"
    :portability :jvm}
   {:suite "host-interop / java.nio.file.attribute" :label "PosixFilePermissions round-trip" :expected "[\"rwxr-x---\" 5]" :actual "(do (import [java.nio.file.attribute PosixFilePermissions]) [(PosixFilePermissions/toString (PosixFilePermissions/fromString \"rwxr-x---\")) (count (PosixFilePermissions/fromString \"rwxr-x---\"))])" :portability :jvm}
   {:suite "host-interop / java.nio.file.attribute" :label "setPosixFilePermissions takes a Set of PosixFilePermissions, and one that holds anything else changes nothing" :expected "[\"r--------\" :cce :cce :npe :cce :cce \"Cannot invoke \\\"java.util.Set.iterator()\\\" because \\\"perms\\\" is null\" \"r--------\" \"---------\"]" :actual "(do (import [java.nio.file Files LinkOption] [java.nio.file.attribute PosixFilePermission PosixFilePermissions]) (let [f (java.io.File/createTempFile \"perm\" \".t\") p (.toPath f) mode #(PosixFilePermissions/toString (Files/getPosixFilePermissions p (into-array LinkOption []))) r PosixFilePermission/OWNER_READ t (fn [s] (try (Files/setPosixFilePermissions p s) (mode) (catch ClassCastException _ :cce) (catch NullPointerException e (or (ex-message e) :npe))))] (try [(t #{r}) (t #{\"rwx\"}) (t #{r \"rwx\"}) (t #{r nil}) (t \"rwx------\") (t [r PosixFilePermission/OWNER_WRITE]) (t nil) (mode) (t #{})] (finally (.delete f)))))" :portability :jvm}
