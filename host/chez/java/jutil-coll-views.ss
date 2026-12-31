@@ -307,7 +307,7 @@
 ;; the map, a later put shows through, and an entry is a HashMap$Node whose
 ;; getValue reads the map and whose setValue writes it. Their iterators are
 ;; fail-fast: the map replaces its key-order list on every structural change
-;; (host-static-classes.ss hm-note-key! / hm-drop-key!), so an iterator holds the
+;; (host-static-classes.ss hm-put-new! / hm-drop-key!), so an iterator holds the
 ;; list it started from and throws ConcurrentModificationException when the
 ;; map's is another. State #(map); an iterator's #(map remaining last kind expected).
 (define (hmv-map v) (vector-ref (jhost-state v) 0))
