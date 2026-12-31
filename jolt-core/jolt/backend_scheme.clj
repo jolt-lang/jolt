@@ -41,7 +41,7 @@
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor flonum-node? emit-seed-callable-invoke
-                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
+                     call-orderer ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
                      plain-call protocol-shim-call? record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
@@ -1112,6 +1112,7 @@
       (let [fnode (:fn node)
             arg-nodes (:args node)
             args (mapv emit arg-nodes)
+            nop (native-op fnode (count args))
             tl (or (node-line node) 0)]
       ;; R2: record this site's static callee for the callsite table. Runs after
       ;; the args are emitted, so when a line carries both a call and its
@@ -1127,9 +1128,9 @@
         ;; the site pair instead, because the call erases the frame the marker
         ;; would have been read against (source-registry jolt-site-frame*)
         :ich (node-inline-chain node)
-        :nop (native-op fnode (count args))
+        :nop nop
         :kind (ifn-kind fnode (count args))
-        :order-args (fn [build] (ordered-call arg-nodes args build))}))))))
+        :order-args (call-orderer nop fnode arg-nodes args)}))))))
 
 ;; try/catch/finally emission and lexical sentinel-throw lowering live in
 ;; jolt.backend-scheme.sentinel.
