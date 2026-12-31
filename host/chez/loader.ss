@@ -2940,12 +2940,11 @@
                    (throw-jvm 'java.io.FileNotFoundException
                               (string-append "Could not locate " (ns-name->rel name)
                                              ".jolt (or .clj/.cljc) on the source roots"))))
-         (saved (chez-current-ns))
-         (base (guard (e (else (set-chez-ns! saved) (raise e)))
-                 (cpath-with-compile-files
-                   (lambda ()
-                     (parameterize ((ldr-in-load? #t)) (cpath-compile-load name file dir)))))))
-    (set-chez-ns! saved)
+         (base (jolt-with-ns-bound
+                 (lambda ()
+                   (cpath-with-compile-files
+                     (lambda ()
+                       (parameterize ((ldr-in-load? #t)) (cpath-compile-load name file dir))))))))
     (unless (or (ns-has-vars? name) (hashtable-ref ns-registry name #f))
       (throw-jvm 'java.lang.Exception
                  (string-append "namespace '" name "' not found after loading '" file "'")))
@@ -3743,8 +3742,7 @@
 ;; *ns* back afterwards however the load exits: Compiler.load binds *ns* for the
 ;; duration, so an `ns` form in the loaded file never leaks into the caller.
 (define (load-jolt-file/restoring-ns path)
-  (let ((saved (chez-current-ns)))
-    (jolt-wind* (lambda () #f) #f (lambda () (load-jolt-file path)) (set-chez-ns! saved))))
+  (jolt-with-ns-bound (lambda () (load-jolt-file path))))
 
 ;; load-file: load an explicit path, in the current ns.
 ;; The path is absolute, as Compiler.loadFile's is (File.getAbsolutePath), and is

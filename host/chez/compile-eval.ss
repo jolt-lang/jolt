@@ -1383,7 +1383,8 @@
     ;; than a hand-rolled (dynamic-wind push! body pop!): a throw mid-load must
     ;; still unwind the frame, and so must a PARK — dyn-binding.ss documents why
     ;; the winder shape pushes a second frame when a fiber resumes inside it.
-    (jolt-with-ns-load-vars
+    ;; A REPL's entry is no load, and what it set!s stays for the next one.
+    ((if w jolt-with-ns-load-vars jolt-with-repl-vars)
       (lambda ()
         (dyn-with-frame (cond ((not ls-file-cells) '())
                               (path (list (cons (car (car ls-file-cells)) path)

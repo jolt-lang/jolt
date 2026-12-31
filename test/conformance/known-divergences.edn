@@ -1208,6 +1208,16 @@
    :check :prose
    :why "*allow-unresolved-vars* is a jolt-only var, so the JVM cannot evaluate the form at all"
    :note "Deliberate. The JVM's UnresolvedVarExpr is unusable in every position; jolt implements the flag's intent."}
+  ;; A namespace made by create-ns or a bare in-ns refers to nothing on the JVM. Here
+  ;; clojure.core's names are found from every namespace.
+  {:category :namespace-model
+   :behavior "clojure.core's names, unqualified, in a namespace made by create-ns or a bare in-ns"
+   :jvm "throws RuntimeException, Unable to resolve symbol: str in this context"
+   :jolt "they mean clojure.core's vars"
+   :check {:expr "(binding [*ns* (create-ns 'kd.refers-nothing)] (eval '(str 1)))"
+           :jvm "throws RuntimeException"
+           :jolt "\"1\""}
+   :note "A special form may be written qualified too, (clojure.core/def x 1), which the JVM looks for as a var."}
   ;; A qualified name whose ns half is a bare Capitalized word naming no alias,
   ;; namespace or registered class — (Nope/foo 1) — is a compile-time "No such
   ;; namespace" on the JVM (Compiler.macroexpand1 finds no class, resolveIn no

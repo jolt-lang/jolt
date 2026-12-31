@@ -615,6 +615,12 @@ printf '%s\n' \
   '(use [clojure.set :only [union]])' \
   '(prn (union #{1} #{2}))' > "$use_prog"
 cla_check "$jolt - < \"$use_prog\"" '#{1 2}'
+# The last value of a stdin program is not echoed, and so not looked at: a lazy seq there
+# does not run (and an endless one hung).
+printf '%s\n' \
+  '(println :a)' \
+  '(map (fn [x] (println :realized x)) [1 2])' > "$use_prog"
+cla_check "$jolt - < \"$use_prog\"" ':a'
 rm -rf "$use_dir"
 
 # help prints usage (bare `help` and --help/-h are synonyms) and lists the
@@ -2985,6 +2991,70 @@ for how in file stdin; do
     echo "  FAIL: the vars a script may set! ($how)"; echo "    want \`$entry_want\` got \`$got\`"; fails=$((fails + 1)); fi
 done
 rm -rf "$entry_dir"
+# ...and binds them once: for all of a command line's options, and for a REPL's whole
+# session, so what is set! is there for whatever runs after it. *ns* is one of them.
+ev="$(mktemp -d)"; mkdir -p "$ev/src/clojure/spec"
+printf '{:paths ["src"]}\n' > "$ev/deps.edn"
+printf '(set! *print-length* 2)\n' > "$ev/init.clj"
+printf '(println *print-length* (range 5))\n' > "$ev/s.clj"
+cat > "$ev/src/evm.clj" <<'CLJ'
+(ns evm)
+(defn -main [& _]
+  (println *print-length* (range 5))
+  (set! *ns* (create-ns 'zark))
+  (println (str *ns*)))
+CLJ
+cat > "$ev/src/evset.clj" <<'CLJ'
+(ns evset)
+(set! *print-length* 3)
+(alter-var-root #'*data-readers* assoc 'ev/tag (fn [x] [:ev x]))
+(defn -main [& _]
+  (println *print-length* (range 9)))
+CLJ
+printf '%s\n' '(set! *print-length* 2)' '(range 10)' '(set! *warn-on-reflection* true)' '*warn-on-reflection*' \
+  '(set! *unchecked-math* true)' '*unchecked-math*' '(set! *read-eval* false)' '*read-eval*' \
+  "(do (set! *ns* (create-ns 'y.z)) nil)" '(clojure.core/str clojure.core/*ns*)' > "$ev/repl.txt"
+# clojure.spec.alpha is a library: its *explain-out* is bound with the others
+cat > "$ev/src/clojure/spec/alpha.clj" <<'CLJ'
+(ns clojure.spec.alpha)
+(def ^:dynamic *explain-out* println)
+(defn explain [x] (*explain-out* x))
+CLJ
+cat > "$ev/spec.clj" <<'CLJ'
+(require '[clojure.spec.alpha :as s])
+(defn custom [x] (println "custom" x))
+(set! s/*explain-out* custom)
+(s/explain 1)
+(binding [s/*explain-out* prn] (s/explain "b") (set! s/*explain-out* pr) (s/explain "c") (newline))
+@(future (s/explain 2))
+(.join (doto (Thread. #(s/explain 3)) (.start)))
+CLJ
+ev_run() { (cd "$ev" && JOLT_PWD="$ev" "$nr_jolt" "$@" 2>&1); }
+jx_check "an init file's set! reaches the script" '2 (0 1 ...)' "$(ev_run -M -i init.clj s.clj)"
+jx_check "an -e's set! reaches the next" "$(printf '2\n(0 1 ...)')" \
+         "$(ev_run -M -e '(set! *print-length* 2)' -e '(range 5)')"
+jx_check "...and -m, whose -main may set! *ns*" "$(printf '2\n2 (0 1 ...)\nzark')" \
+         "$(ev_run -M -e '(set! *print-length* 2)' -m evm)"
+jx_check "...and -r" "$(printf 'user=> (0 1 ...)\nuser=> ')" \
+         "$(printf '(range 5)\n' | ev_run -M -i init.clj -r | sed 1d)"
+jx_check "set! *ns* in one -e, read in the next" 'zork' \
+         "$(ev_run -M -e "(set! *ns* (create-ns 'zork))" -e '(clojure.core/ns-name clojure.core/*ns*)' | tail -1)"
+jx_check "a set! at a REPL holds for the next entry" \
+         "$(printf 'user=> 2\nuser=> (0 1 ...)\nuser=> true\nuser=> true\nuser=> true\nuser=> true\nuser=> false\nuser=> true\nuser=> nil\ny.z=> "y.z"\ny.z=> ')" \
+         "$(ev_run repl < "$ev/repl.txt" | sed 1d)"
+jx_check "a namespace's top-level set! reaches -main" '3 (0 1 2 ...)' "$(ev_run run -m evset)"
+jx_check "set! of clojure.spec.alpha/*explain-out*" "$(printf 'custom 1\n"b"\n"c"\ncustom 2\n3')" "$(ev_run spec.clj)"
+# a program on stdin is a load in a project too
+ev_stdin="(set! *read-eval* false) (set! *ns* (create-ns 'y.z)) (clojure.core/println (clojure.core/str clojure.core/*ns*) clojure.core/*read-eval*)"
+jx_check "set! *read-eval* and *ns* on stdin, in a project" 'y.z false' "$(printf '%s' "$ev_stdin" | ev_run -)"
+jx_check "...and outside one" 'y.z false' "$(cd "$ev/src" && printf '%s' "$ev_stdin" | "$nr_jolt" - 2>&1)"
+rm -rf "$ev"
+# *ns* is the entry thread's: another may not set it, and one that starts with no
+# bindings has the root of each, *print-namespace-maps*' too
+check "(try @(future (in-ns 'zz)) (catch Exception e (.getMessage (.getCause e))))" '"Can'"'"'t set!: *ns* from non-binding thread"'
+check '(let [p (promise)] (.start (Thread. (fn [] (deliver p (pr-str {:a/b 1 :a/c 2}))))) [@p (pr-str {:a/b 1 :a/c 2})])' '["{:a/b 1, :a/c 2}" "#:a{:b 1, :c 2}"]'
+# an nREPL session keeps what its evals set!, and hands it to a clone
+check '(do (require (quote jolt.nrepl)) (let [sent (atom []) h (var jolt.nrepl/built-in-handler) op (fn [m] (reset! sent []) (h (assoc m :reply #(swap! sent conj %))) @sent) clone (fn [sid] (get (first (op {"op" "clone" "session" sid})) "new-session")) ev (fn [sid code] (some #(get % "value") (op {"op" "eval" "code" code "session" sid}))) a (clone nil)] [(ev a "(set! *print-length* 2)") (ev a "(range 5)") (ev a "(set! *warn-on-reflection* true)") (ev a "*warn-on-reflection*") (ev nil "(range 5)") (let [b (clone a)] [(ev b "(range 5)") (ev b "(set! *print-length* nil)") (ev a "*print-length*")]) *print-length*]))' '["2" "(0 1 ...)" "true" "true" "(0 1 2 3 4)" ["(0 1 ...)" "nil" "2"] nil]'
 check '(do (set! *print-length* 3) [(try (set! *read-eval* false) (catch IllegalStateException _ :no)) (count (get (read-string "{:a [1 2 3 4]}") :a))])' '[:no 4]'
 check "(load-string \"(set! *data-readers* {'e/t (fn [x] [:e x])}) #e/t 5\")" '[:e 5]'
 check "(set! *data-readers* {'e/t (fn [x] [:e x])}) #e/t 5" '[:e 5]'

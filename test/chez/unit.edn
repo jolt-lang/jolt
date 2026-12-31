@@ -471,7 +471,8 @@
   {:suite "threads / id" :expr "(let [t (Thread/currentThread) a (.getId t) b (.getId t)] (and (integer? a) (= a b)))" :expected "true"}
 ;; A pooled worker runs many futures: each gets the caller's namespace, and an
 ;; in-ns inside one does not reach the next.
-  {:suite "threads / future ns" :expr "(let [before (str *ns*) _ (deref (future (in-ns (quote unit-future-zz)) nil)) after (deref (future (str *ns*)))] [(= before after) (= before (str *ns*))])" :expected "[true true]"}
+  {:suite "threads / future ns" :expr "(let [before (str *ns*) _ (deref (future (binding [*ns* *ns*] (in-ns (quote unit-future-zz)) nil))) after (deref (future (str *ns*)))] [(= before after) (= before (str *ns*))])" :expected "[true true]"}
+  {:suite "threads / future ns" :label "a future has the binding of *ns* it was started under, which is another thread's to set" :expr "(try (deref (future (in-ns (quote unit-future-zz)))) (catch java.util.concurrent.ExecutionException e (.getMessage (.getCause e))))" :expected "\"Can't set!: *ns* from non-binding thread\""}
 ;; A task enqueued while the solo pool's only worker is between its spin and its
 ;; park must still be taken: back-to-back futures with uneven gaps between them.
   {:suite "threads / future handoff" :expr "(loop [i 0] (cond (= i 20000) :ok (= :stall (deref (future i) 2000 :stall)) [:stall i] :else (do (loop [j (rand-int 3000)] (when (pos? j) (recur (dec j)))) (recur (inc i)))))" :expected ":ok"}
@@ -895,7 +896,7 @@
   {:suite "ns-tl" :expr "(do (in-ns (quote app.core)) (def sekret 42) (in-ns (quote user)) (binding [*ns* (find-ns (quote app.core))] (load-string \"sekret\")))" :expected "42"}
   ;; eval under a rebound *file* inside a loaded file takes the binding, as on the JVM (#2240)
   {:suite "ns-tl" :expr "(let [f (java.io.File/createTempFile \"f2240\" \".clj\")] (spit f \"(binding [*file* \\\"/x/y.clj\\\"] (eval (quote (defn f2240 []))))\") (load-file (str f)) (.delete f) (:file (meta (resolve (quote f2240)))))" :expected "\"/x/y.clj\""}
-  {:suite "ns-tl" :expr "(do (create-ns (quote a.x)) (create-ns (quote b.y)) (let [fa (future (in-ns (quote a.x)) (Thread/sleep 80) (str *ns*)) fb (future (in-ns (quote b.y)) (Thread/sleep 80) (str *ns*))] [(deref fa) (deref fb) (str *ns*)]))" :expected "[\"a.x\" \"b.y\" \"user\"]"}
+  {:suite "ns-tl" :expr "(do (create-ns (quote a.x)) (create-ns (quote b.y)) (let [fa (future (binding [*ns* *ns*] (in-ns (quote a.x)) (Thread/sleep 80) (str *ns*))) fb (future (binding [*ns* *ns*] (in-ns (quote b.y)) (Thread/sleep 80) (str *ns*)))] [(deref fa) (deref fb) (str *ns*)]))" :expected "[\"a.x\" \"b.y\" \"user\"]"}
   {:suite "dotform" :expr "(.equals \"a\" \"a\")" :expected "true"}
   {:suite "dotform" :expr "(.equals \"a\" \"b\")" :expected "false"}
   {:suite "dotform" :expr "(. {:value 41 :describe (fn [self] (str \"v=\" (:value self)))} describe)" :expected "\"v=41\""}
