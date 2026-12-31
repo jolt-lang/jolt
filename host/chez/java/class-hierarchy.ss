@@ -1138,6 +1138,7 @@
 (jch-register-supers! "java.lang.ClassCastException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.lang.IndexOutOfBoundsException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.ConcurrentModificationException" '("java.lang.RuntimeException"))
+(jch-register-supers! "java.nio.file.DirectoryIteratorException" '("java.util.ConcurrentModificationException"))
 (jch-register-supers! "java.util.NoSuchElementException" '("java.lang.RuntimeException"))
 (jch-register-supers! "java.util.InputMismatchException" '("java.util.NoSuchElementException"))
 (jch-register-supers! "java.util.EmptyStackException" '("java.lang.RuntimeException"))
@@ -1744,6 +1745,7 @@
 (jch-register-supers! "java.lang.Runtime$Version" '("java.lang.Comparable"))
 (jch-register-supers! "java.nio.file.attribute.FileTime" '("java.lang.Comparable"))
 (jch-register-supers! "java.lang.ProcessBuilder" '())
+(jch-register-supers! "java.lang.ProcessEnvironment$StringEnvironment" '("java.util.AbstractMap"))
 ;; the redirect shim's class had a tag row but no graph row, so it was not a
 ;; known class: no token, no nested-static modifier bit
 (jch-register-supers! "java.lang.ProcessBuilder$Redirect" '())
@@ -2262,6 +2264,7 @@
     ("process-redirect" . "java.lang.ProcessBuilder$Redirect")
     ("process-handle" . "java.lang.ProcessHandle")
     ("process-handle-info" . "java.lang.ProcessHandle$Info")
+    ("jolt-env-map" . "java.lang.ProcessEnvironment$StringEnvironment")
     ;; java.lang.reflect member objects (java/natives-array.ss,
     ;; java/host-static-classes.ss). Two field tags share one FQN: a deftype's
     ;; declared field and a registered host static are both a java.lang.reflect.Field

@@ -1405,6 +1405,9 @@
                  ((m cause) (exc-message-cause c (exc-string m) (exc-io-cause cause)))))
   "java.io.UncheckedIOException")
 (register-exc-ctor!
+  (lambda (c) (lambda (cause) (exc-of-cause c (exc-io-cause cause))))
+  "java.nio.file.DirectoryIteratorException")
+(register-exc-ctor!
   (lambda (c)
     (lambda (name cause)
       (let ((name (exc-string name)))

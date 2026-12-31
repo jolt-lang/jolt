@@ -4150,7 +4150,9 @@
 ;; SequenceInputStream over two streams or an Enumeration of them: each is read
 ;; to its end, then closed and the next one taken, as the JDK's nextStream
 ;; does, so an empty stream in the middle is skipped rather than ending the
-;; whole. close closes the current stream and every one not reached yet.
+;; whole. close closes the current stream and every one not reached yet, past one
+;; whose close throws an IOException: the first of those is raised at the end, with
+;; the others suppressed in it.
 (define (make-sequence-in-stream . args)
   (let* ((two? (fx=? (length args) 2))
          (next (lambda ()
@@ -4165,7 +4167,17 @@
     (define (advance!)
       (record-method-dispatch cur "close" jolt-nil)
       (set! cur (next)))
-    (define (close-all!) (let loop () (when cur (advance!) (loop))))
+    (define (close-all!)
+      (let loop ((failed #f))
+        (if cur
+            (let ((failed (jolt-catch-when (e ((raised-io-exception e)
+                                               (when failed (suppress-in! failed e))
+                                               (or failed e)))
+                            (record-method-dispatch cur "close" jolt-nil)
+                            failed)))
+              (set! cur (next))
+              (loop failed))
+            (when failed (raise failed)))))
     (make-jstream "in-stream"
       (vector (make-custom-binary-input-port
                "sequence-source"
@@ -4410,10 +4422,7 @@
   (set! jolt-slurp
         (lambda (src . opts)
           (if (slurp-closes? src)
-              (let ((text (guard (e (#t (jolt-close src) (raise e)))
-                            (apply slurp-source src opts))))
-                (jolt-close src)
-                text)
+              (with-closeable src (lambda (src) (apply slurp-source src opts)))
               (apply slurp-source src opts))))
   (def-var! "clojure.core" "slurp" jolt-slurp))
 
