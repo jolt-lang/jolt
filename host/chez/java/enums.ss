@@ -261,7 +261,9 @@
                   tags))
       (for-each
         (lambda (tag)
-          (host-registry-write! (lambda () (hashtable-set! jhost-tag->fqn tag fqn)))
+          ;; under the lock a file that loads on first use writes its own rows with
+          (jolt-with-mutex lazy-shims-mu
+            (host-registry-write! (lambda () (hashtable-set! jhost-tag->fqn tag fqn))))
           (register-host-methods! tag
             (filter (lambda (p) (not (host-method-ref tag (car p)))) enum-instance-methods)))
         tags))

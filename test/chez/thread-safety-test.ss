@@ -1012,6 +1012,32 @@
       120 "18. 8 threads x 20000 skips"))
 (ok "18. each skip matched by its own pattern" (= ts18-right (* 8 ts18-n)))
 
+;; --- 19. the times of ZipEntry objects (java/zip-entries.ss) ------------------
+;; A ZipEntry's access and creation times are kept beside its record, in weak tables
+;; every entry shares. Threads that only touch entries of their own still write those
+;; tables together: without a lock the same collector fault and the same cycle follow.
+(printf "\n== 19. ZipEntry times set on several threads ==\n")
+(define ts19-n 40000)
+(define ts19-right 0)
+(define ts19-mu (make-mutex))
+(define (ts19-call x name . args) (record-method-dispatch x name (list->jolt-list args)))
+(define (ts19-times-kept? t i)
+  (let ((e (host-new "java.util.zip.ZipEntry" "a"))
+        (at (make-file-time (+ (* t 1000000) i))))
+    (ts19-call e "setLastAccessTime" at)
+    (ts19-call e "setCreationTime" at)
+    (and (jolt= at (ts19-call e "getLastAccessTime"))
+         (jolt= at (ts19-call e "getCreationTime")))))
+(ok "19. every thread finished its rounds"
+    (run-threads 8
+      (lambda (t)
+        (let loop ((i 0) (right 0))
+          (if (fx<? i ts19-n)
+              (loop (fx+ i 1) (if (ts19-times-kept? t i) (fx+ right 1) right))
+              (with-mutex ts19-mu (set! ts19-right (+ ts19-right right))))))
+      120 "19. 8 threads x 40000 entries"))
+(ok "19. each entry kept the times it was given" (= ts19-right (* 8 ts19-n)))
+
 (printf "\nthread-safety-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)
     (begin (printf "thread-safety-test: PASS — shared side-tables under concurrency\n") (exit 0))

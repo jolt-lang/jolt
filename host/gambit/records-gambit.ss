@@ -2305,7 +2305,9 @@
         (hashtable-delete! chez-record-type-tbl tag)))
     (hashtable-delete! type-registry tag)
     (hashtable-delete! type-method-index tag)
-    (hashtable-delete! type-class-memo tag)
+    (jolt-with-mutex
+      type-class-memo-mu
+      (hashtable-delete! type-class-memo tag))
     (hashtable-delete! clone-registry tag)
     (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1)))
   (chez-infer-registry-bump!))
@@ -2734,7 +2736,8 @@
        (vht-slot bv 21 (jch-tags "java.lang.Class")))
       ((and (procedure? obj)
             (or (procedure-class-name-hook obj)
-                (let ((p (hashtable-ref proc-name-tbl obj #f)))
+                (let ((p (or (hashtable-ref proc-name-tbl obj #f)
+                             (and jolt-mt? (proc-name-of obj)))))
                   (and p (var-fn-class-name (car p) (cdr p)))))) =>
        fn-class-tags)
       ((and (jhost? obj) (jhost-value-tags (jhost-tag obj))) =>
@@ -3083,7 +3086,9 @@
                                   (loop (cdr ks) (cons (car ks) acc)))))))
                 (hashtable-delete! ti proto)
                 (tmi-drop! tag proto methods)
-                (hashtable-delete! type-class-memo tag)
+                (jolt-with-mutex
+                  type-class-memo-mu
+                  (hashtable-delete! type-class-memo tag))
                 (set! dropped
                   (cons (cons tag (cons pi methods)) dropped))))))
         (hashtable-keys type-registry)))

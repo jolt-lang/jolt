@@ -200,6 +200,7 @@ loadercache 2
 noexecsmoke 2
 nsaudit 2
 readscaling 2
+tablelockcheck 2
 winpath 2
 adaptercheck 1
 chunkscaling 1

@@ -1,0 +1,23 @@
+; host/chez/table-lock-allowlist.txt -- uses of a runtime hashtable that table-lock-check.ss
+; cannot see a lock for, each with the reason it is safe: <table> <definition> <reason>
+; The rows that say "boot" are calls the build writes into a program's or a binary's
+; start-up code, before there is a second thread.
+embedded-fasl-index jolt-stdlib-fasls-attach! boot
+embedded-resources register-embedded-bytes! boot
+embedded-resources register-embedded-resource! boot
+embedded-source-index jolt-source-blob-attach! boot
+lazy-ns-unit-by-ns register-lazy-ns-unit! boot
+lazy-shim-units lazy-shim-inlined! boot
+ldr-cli-aot-ns ldr-mark-cli-aot! boot
+public-embedded-resources register-public-embedded-resource! boot
+jolt-check-printed jolt-print-diags! written by a build only, which has one thread
+jolt-signal-raise-sets jolt-signal-default! the signal watcher's own, and there is one watcher
+jrdesc-ifc-tbl jrdesc-ifc a memo: a miss is worked out again and stored under the lock
+meta-table meta-table-empty? reads the size and walks no cells
+pm-builtins make-pm-builtin runs once, when the prelude defines print-method
+proc-hasheq-tbl jolt-identity-hasheq-seed! holds proc-hasheq-lock, a word both writers claim by hand
+proc-hasheq-tbl jolt-identity-hasheq/locked holds proc-hasheq-lock, a word both writers claim by hand
+sa-block-profile-cache sa-block-profile-file read by a build only, which has one thread
+type-class-memo prune-type-registry! the corpus runners', between rows, on one thread
+type-method-index prune-type-registry! the corpus runners', between rows, on one thread
+type-registry prune-type-registry! the corpus runners', between rows, on one thread

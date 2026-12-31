@@ -74,7 +74,8 @@
 ;; (pr-str (resolve 'clojure.core.async/chan)) used to publish the
 ;; three-quarters-empty namespace into all-ns, which is exactly the snapshot
 ;; this is meant to prevent. Materializing the object is not a declaration.
-(define (ns-undefer! nm) (hashtable-delete! ns-deferred nm))
+(define (ns-undefer! nm)
+  (when (ns-deferred? nm) (jolt-with-mutex ns-registry-mu (hashtable-delete! ns-deferred nm))))
 ;; The lock covers only the snapshot; callers walk the returned vector outside it.
 (define (ns-registry-names)
   (jolt-with-mutex ns-registry-mu (hashtable-keys ns-registry)))
