@@ -267,7 +267,8 @@
 (defn copy
   "A new :float buffer with x's elements and shape."
   [x]
-  (fresh (dims x) #(copy! x %)))
+  (fit! (seq (dims x)) "copy" x)
+  (if (gpu/buffer? x) (fresh (dims x) #(copy! x %)) (gpu/buffer :float x)))
 
 (defn scal
   "alpha x."
