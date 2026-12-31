@@ -301,8 +301,6 @@
     ("RT" "find" 2)
     ("RT" "list" 0 1 2 3 4 5)
     ("RT" "subvec" 3)
-    ("SecureRandom" "getInstance" 1 2 3)
-    ("SecureRandom" "getInstanceStrong" 0)
     ("Short" "parseShort" 1 2)
     ("Short" "toString" 1)
     ("Short" "valueOf" 1 2)
@@ -621,17 +619,14 @@
     ("out-stream" "toString" 0 1)
     ("out-stream" "write" 1 3)
     ("port-writer" "append" 1 3)
-    ("port-writer" "println" 0 1)
     ("port-writer" "write" 1 3)
     ("print-stream" "append" 1 3)
     ("print-stream" "format" varargs)
     ("print-stream" "printf" varargs)
-    ("print-stream" "println" 0 1)
     ("print-stream" "write" 1 3)
     ("print-writer" "append" 1 3)
     ("print-writer" "format" varargs)
     ("print-writer" "printf" varargs)
-    ("print-writer" "println" 0 1)
     ("print-writer" "write" 1 3)
     ("console" "format" varargs)
     ("console" "printf" varargs)
@@ -694,6 +689,7 @@
     ("user-thread" "join" 0 1 2)
     ("writer" "append" 1 3)
     ("writer" "write" 1 3)
+    ("writer" "write([C)" 1 3)
     ("zip-adler32" "update" 1 3)
     ("zip-crc32" "update" 1 3)))
 (define (host-arity-rows->table rows)
@@ -710,8 +706,7 @@
 ;; (Thread and java.lang.Thread) hands the same procedure over twice, and the
 ;; second registration must store the SAME value, or registry-collision!
 ;; reports the boot as drifting. The mask is part of the key because one
-;; procedure can serve two members with different overloads (SecureRandom's
-;; getInstance and getInstanceStrong).
+;; procedure can serve two members with different overloads.
 (define host-arity-wrappers (make-weak-eq-hashtable))   ; f -> ((mask . wrapper) ...)
 (define (host-arity-declared table key member f self?)
   (if (and (procedure? f) (< (procedure-arity-mask f) 0))
@@ -1912,7 +1907,7 @@
           ((string=? name "matches") (and (fx=? n 0) jolt-matcher-matches))
           ((string=? name "lookingAt") (and (fx=? n 0) jolt-matcher-looking-at))
           ((string=? name "groupCount") (and (fx=? n 0) jolt-matcher-group-count))
-          ((string=? name "find") (and (fx=? n 0) (lambda (m) (not (jolt-nil? (jolt-re-find m))))))
+          ((string=? name "find") (and (fx=? n 0) jolt-matcher-find))
           (else #f))))
 (register-record-method-resolver! (record-type-descriptor regex-t)
   (lambda (name n)
@@ -1980,6 +1975,7 @@
 (define (jolt-host-overload-site-call1 site obj entry name a) (host-overload-site-call site obj entry name (a)))
 (define (jolt-host-overload-site-call2 site obj entry name a b) (host-overload-site-call site obj entry name (a b)))
 (define (jolt-host-overload-site-call3 site obj entry name a b c) (host-overload-site-call site obj entry name (a b c)))
+(define (jolt-host-overload-site-call4 site obj entry name a b c d) (host-overload-site-call site obj entry name (a b c d)))
 
 ;; java.lang.Number method surface (the boxed-number methods cljc code calls). The
 ;; integer projections wrap modulo their width (ring-codec relies on byteValue
@@ -2027,9 +2023,11 @@
 ;; float, a jfloat. A fixnum is in range for 64 bits, and tools.reader reads
 ;; every integer through .longValue (#1713), so it returns before any bignum.
 (define (num-wrap e bits)
-  (let* ((m (bitwise-arithmetic-shift-left 1 bits))
-         (b (modulo e m)))
-    (if (>= b (bitwise-arithmetic-shift-right m 1)) (- b m) b)))
+  (if (and (fixnum? e) (or (fx=? bits 64) (let ((h (fxsll 1 (fx- bits 1)))) (and (fx<? e h) (fx<=? (fx- h) e)))))
+      e
+      (let* ((m (bitwise-arithmetic-shift-left 1 bits))
+             (b (modulo e m)))
+        (if (>= b (bitwise-arithmetic-shift-right m 1)) (- b m) b))))
 (define (num-flo-sat d bits)
   (let ((hi (- (bitwise-arithmetic-shift-left 1 (- bits 1)) 1)))
     (cond ((nan? d) 0)

@@ -49,7 +49,7 @@
 ;; a root.
 (define hdce-gated-heads
   '(jch-register-supers! jch-mark-interface! jch-mark-abstract!
-    register-method-sig! register-method-params!))
+    register-method-sig! register-method-params! register-overload-entry!))
 
 ;; Calls whose result is a fresh value and that do nothing else: a define whose
 ;; init is built only from these (and literals, lambdas, references) has no

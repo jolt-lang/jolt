@@ -644,7 +644,8 @@
 
 (defn- default-candidates
   "Names visible from *ns* for a completion prefix: its mappings, aliases and
-  namespaces, or an alias or namespace's publics after a slash."
+  namespaces, or an alias or namespace's publics after a slash. A prefix with a
+  dot in it may start a class's full name too."
   [prefix]
   (let [ns *ns*]
     (if-let [i (str/index-of prefix "/")]
@@ -653,6 +654,7 @@
         (when target
           (map #(str qual "/" %) (keys (ns-publics target)))))
       (concat (map str (keys (ns-map ns)))
+              (when (str/includes? prefix ".") (jolt.host/class-names))
               (map #(str % "/") (keys (ns-aliases ns)))
               (map #(str (ns-name %)) (all-ns))))))
 

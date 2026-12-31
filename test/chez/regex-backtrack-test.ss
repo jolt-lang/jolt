@@ -2,7 +2,7 @@
 ;; refuse, hang on, or take exponential time over.
 ;;
 ;; host/chez/java/regex-anchor-sre.scm is jolt's copy of irregex's sre->procedure
-;; and cset-union, and three of its changes are gated here:
+;; and cset-union, and four of its changes are gated here:
 ;;
 ;;   jolt-0e5k  a repetition over a body that can match empty — (?:c?)*, (x?)*y,
 ;;              (?:.*?|a)+ — runs under java.util.regex's rule (an empty
@@ -13,6 +13,9 @@
 ;;              quantifiers the JVM runs in linear time no longer take time
 ;;              exponential in the input: one fuzzed pattern took 15 s on 32
 ;;              characters. Counted bodies are compiled once, not per iteration.
+;;   TA-30      once a start has failed after many steps, the rest of the search
+;;              tries only those where a match can start, so a search that finds
+;;              nothing is no longer cubic in the text.
 ;;   jolt-t16   cset-union keeps a char set sorted, so [^a]|\s matches "A".
 ;;
 ;; Every expected answer is java.util.regex's (JDK 21): each row is a pattern,
@@ -88,6 +91,18 @@
       (ok (format "~s over ~s: ~s, the JVM's ~s" (car row) (cadr row) got (caddr row))
           (equal? got (caddr row)))))
   vectors)
+
+;; Every start of a long text fails here. With the memo alone each one takes time
+;; quadratic in what is left, and the budget runs out.
+(for-each
+  (lambda (row)
+    (let* ((s (string-append (make-string 1000 #\a) (cadr row))) (got (budgeted-finds (car row) s)))
+      (ok (format "~s over 1000 a and ~s: ~s, the JVM's ~s" (car row) (cadr row) got (caddr row))
+          (equal? got (caddr row)))))
+  '(("(\\w+\\s?)+!" "#" ())
+    ("(a+)+!" "#a!" ((1001 1003 (1001 1002))))
+    ("(?:(\\w+)[ .]*)+;" "#b.a;" ((1001 1005 (1003 1004))))
+    ("(?i)(?:(A)|B|(ab))*(!|c)" "#abc" ((1001 1004 (1001 1002) #f (1003 1004))))))
 
 ;; The memo is per match attempt: a pattern that failed from one start must still
 ;; match from a later one, and a second string must not see the first's memo.

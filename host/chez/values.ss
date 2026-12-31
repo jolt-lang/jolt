@@ -845,6 +845,11 @@
 (define (register-eq-arm-last! pred handler)
   (eq-arm-reject-fast-type! 'register-eq-arm-last! pred)
   (set! jolt-eq-arms (append jolt-eq-arms (list (cons pred handler)))))
+;; To the FRONT, the registered arm of HANDLER, for a family whose arm would else be asked
+;; after those of rarer kinds that load later.
+(define (eq-arm-first! handler)
+  (let ((arm (find (lambda (arm) (eq? (cdr arm) handler)) jolt-eq-arms)))
+    (set! jolt-eq-arms (cons arm (remq arm jolt-eq-arms)))))
 ;; Is x a java.lang.Class value? #f until class-model.ss, which loads after
 ;; this file, installs its jclass? here (jolt-class-value-install!). jolt=2 and
 ;; jolt-hash answer a class ahead of their arm walks through it.
@@ -1076,8 +1081,8 @@
 ;; rt.ss loads after this file. Every arm registers later still.
 ;;
 ;; Do two = values always hash alike? Among Chez's numbers, strings, keywords,
-;; symbols, chars, plain defrecords and jolt's vectors, seqs, hash maps and hash sets
-;; they do. Elsewhere the JVM does not promise it: a Float and the Double it equals,
+;; symbols, chars, BigDecimals, plain defrecords and jolt's vectors, seqs, hash maps and
+;; hash sets they do. Elsewhere the JVM does not promise it: a Float and the Double it equals,
 ;; an ArrayList and the vector it equals, an AtomicLong and its value, a deftype whose
 ;; equals says more than its hashCode all hash apart, and so may a sorted map or set,
 ;; whose = asks its comparator, and the hash set it equals ((sorted-set 1) and #{1.0},
@@ -1092,11 +1097,19 @@
     ;; neither this store nor that of a cached hash, a fixnum, has a fence of its own;
     ;; hasheq-rejects? has the acquire this one goes with
     (memory-order-release)))
+;; a type of a later file whose = values all hash alike says so here (java/bigdec.ss)
+(define hash-follows-equality? (lambda (x) #f))
+(define (register-hash-follows-equality! pred)
+  (let ((others hash-follows-equality?))
+    (set! hash-follows-equality? (lambda (x) (or (pred x) (others x))))))
 ;; what the arm walks of jolt-hash and jolt-hasheq are about to hash (sorted-hash,
-;; host-table.ss, speaks for a sorted collection)
+;; host-table.ss, speaks for a sorted collection). The flag comes first: once it is down
+;; there is nothing to ask of X.
 (define (note-hashed! x)
-  (unless (or (number? x) (jolt-symbol? x) (jolt-sequential? x) (jolt-coll? x) (jrec? x))
-    (hasheq-may-disagree!)))
+  (when hasheq-agrees?
+    (unless (or (number? x) (hash-follows-equality? x) (jolt-symbol? x) (jolt-sequential? x)
+                (jolt-coll? x) (jrec? x))
+      (hasheq-may-disagree!))))
 (define (hash-fast-probes)
   (append
    (list jolt-nil (keyword #f "k") (jolt-symbol #f "s") 0 "s" #\c #t #f

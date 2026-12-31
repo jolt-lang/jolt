@@ -372,12 +372,14 @@
          ((#\G #\E #\a #\z #\Z #\X) #f)
          (else #t))))
 (define (sdf-parse st text)
+  (sdf-parse-from st text 0 (lambda (at) (sdf-unparseable text at)) (lambda (date end) date)))
+;; From the index FROM: (DONE date end), or (FAIL at), which does not return.
+(define (sdf-parse-from st text from fail done)
   (let* ((elts (sdf-elements st)) (n (vector-length elts)) (len (string-length text))
          (names (sdf-names st)) (lenient? (sdf-lenient st))
          (v (make-vector 18 #f)) (t (make-vector 18 0)) (stamp 0)
          ;; what the text said of the zone: #f, an offset in seconds, or (id . kind)
          (spec #f) (two-digit? #f))
-    (define (fail at) (sdf-unparseable text at))
     (define (put! fld x) (set! stamp (+ stamp 1)) (vector-set! v fld x) (vector-set! t fld stamp))
     ;; blanks before a number or a zone are skipped, but before a name they are an error
     (define (named start i alist use)     ; -> end
@@ -467,7 +469,7 @@
                 ((and (< (+ at j) len) (char=? (string-ref s j) (string-ref text (+ at j)))) (loop (+ j 1)))
                 (else (fail (+ at j)))))))
     (define end
-      (let loop ((i 0) (at 0))
+      (let loop ((i 0) (at from))
         (if (= i n)
             at
             (let ((e (vector-ref elts i)))
@@ -489,7 +491,46 @@
             (unless (sdf-fields-hold? v shown names extra-years) (fail end))))
         ms))
     (let ((ms (instant 0)))
-      (make-jinst (if (and two-digit? (< ms (century))) (instant 100) ms)))))
+      (done (make-jinst (if (and two-digit? (< ms (century))) (instant 100) ms)) end))))
+
+;; java.text.ParsePosition: where to start reading, and after it where the reading
+;; stopped or what could not be read. #(index error-index).
+(define-jhost-tag-pred (parse-position? x) (string=? x "parse-position"))
+(define (parse-position-ctor i) (make-jhost "parse-position" (vector (jnum->exact i) -1)))
+(register-class-ctor! "ParsePosition" parse-position-ctor)
+(register-class-ctor! "java.text.ParsePosition" parse-position-ctor)
+(define (parse-position=? a b)
+  (and (parse-position? a) (parse-position? b) (equal? (jhost-state a) (jhost-state b))))
+(define (parse-position-hash p)
+  (int32-low (bitwise-ior (ash (vector-ref (jhost-state p) 1) 16) (vector-ref (jhost-state p) 0))))
+(define (parse-position-string p)
+  (string-append "java.text.ParsePosition[index=" (number->string (vector-ref (jhost-state p) 0))
+                 ",errorIndex=" (number->string (vector-ref (jhost-state p) 1)) "]"))
+(register-eq-arm! (lambda (a b) (or (parse-position? a) (parse-position? b))) parse-position=?)
+(register-hash-arm! parse-position? parse-position-hash)
+(register-str-render! parse-position? parse-position-string)
+(register-host-methods! "parse-position"
+  (let ((getter (lambda (i) (lambda (self) (vector-ref (jhost-state self) i))))
+        (setter (lambda (i) (lambda (self x) (vector-set! (jhost-state self) i (jnum->exact x)) jolt-nil))))
+    (list (cons "getIndex" (getter 0)) (cons "setIndex" (setter 0))
+          (cons "getErrorIndex" (getter 1)) (cons "setErrorIndex" (setter 1))
+          (cons "equals" parse-position=?) (cons "hashCode" parse-position-hash)
+          (cons "toString" parse-position-string))))
+;; parse(text, position): nil and the error's index in the position, where the
+;; one-argument parse raises.
+(define (sdf-parse-at st text pos)
+  (unless (parse-position? pos)
+    (if (jolt-nil? pos)
+        (throw-jvm 'NullPointerException "Cannot read field \"index\" because \"pos\" is null")
+        (jolt-cast-throw pos "java.text.ParsePosition")))
+  (let* ((ps (jhost-state pos)) (from (vector-ref ps 0)))
+    (when (< from 0)
+      (throw-jvm 'StringIndexOutOfBoundsException (string-append "Index " (number->string from) " out of bounds for length " (number->string (string-length text)))))
+    (call/1cc
+      (lambda (return)
+        (sdf-parse-from st text from
+          (lambda (at) (vector-set! ps 1 at) (return jolt-nil))
+          (lambda (date end) (vector-set! ps 0 end) date))))))
 
 (define (sdf-date-arg d)
   (cond ((jolt-nil? d) (jolt-throw (jolt-host-throwable "java.lang.NullPointerException" "date must not be null")))
@@ -530,5 +571,7 @@
           (cons "clone" (lambda (self) (make-jhost "sdf" (vector-copy (jhost-state self)))))
           (cons "equals" (lambda (self o) (sdf=? self o)))
           (cons "hashCode" (lambda (self) (java-string-hashcode (sdf-pattern (jhost-state self)))))
-          (cons "parse" (lambda (self s) (sdf-parse (jhost-state self) (sdf-text-arg s))))
+          (cons "parse" (case-lambda
+                          ((self s) (sdf-parse (jhost-state self) (sdf-text-arg s)))
+                          ((self s pos) (sdf-parse-at (jhost-state self) (sdf-text-arg s) pos))))
           (cons "format" (lambda (self d) (sdf-format (jhost-state self) (sdf-date-arg d)))))))

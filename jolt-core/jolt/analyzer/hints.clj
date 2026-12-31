@@ -13,6 +13,7 @@
                                method-call-class method-undecided? method-undecided-entry
                                field-read-prim field-read? final-field? deftype-var-class]]
             [jolt.analyzer.diagnostics :refer [analysis-error analysis-error-iae]]
+            [jolt.analyzer.interop :refer [array-class-dims array-class-name]]
             [jolt.ir :refer [invoke const coerce-node]]))
 
 ;; --- the JVM's primitive boolean loop locals --------------------------------
@@ -224,19 +225,46 @@
 ;; tagged with a class), a catch binding's class. A tag naming no class jolt
 ;; knows, or a primitive, gives nil (never resolve-class-hint's false, which
 ;; reads as a type to a caller that asks nil?).
+;; An array's tag, ^chars or ^char/1, is its JVM class name, "[C" (^"[C" is that
+;; name already). The reference reads the one-word tags ahead of any class of that
+;; name (Compiler.maybeSpecialTag).
+(def ^:private array-tags
+  {"doubles" "[D" "floats" "[F" "longs" "[J" "ints" "[I" "shorts" "[S" "bytes" "[B"
+   "chars" "[C" "booleans" "[Z" "objects" "[Ljava.lang.Object;"})
+(defn- array-word-tag? [tag]
+  (and (form-sym? tag) (nil? (form-sym-ns tag)) (contains? array-tags (form-sym-name tag))))
+(defn- array-tag-class [ctx tag]
+  (cond (string? tag) (get array-tags tag)
+        (not (form-sym? tag)) nil
+        (nil? (form-sym-ns tag)) (get array-tags (form-sym-name tag))
+        :else (when-let [dims (array-class-dims (form-sym-name tag))]
+                (array-class-name ctx (form-sym-ns tag) dims))))
 (defn tag-class [ctx tag]
-  (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
-                 (string? tag) tag
-                 ;; a var's :tag, which def evaluates
-                 (class? tag) (.getName tag)
-                 :else nil)]
-    (when nm
-      (let [r (resolve-global ctx (symbol nm))]
-        (cond (= :class (:kind r)) (:name r)
-              ;; a deftype's name is a var here, and so is an import of it
-              (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
-                                     (resolve-class-hint nm) nil)
-              :else (or (resolve-class-hint nm) nil))))))
+  ;; a var's :tag, which def evaluates, may be the Class
+  (let [tag (if (class? tag) (.getName tag) tag)]
+    (or (array-tag-class ctx tag)
+        (let [nm (cond (form-sym? tag) (if (form-sym-ns tag) nil (form-sym-name tag))
+                       (string? tag) tag
+                       :else nil)]
+          (when nm
+            (let [r (resolve-global ctx (symbol nm))]
+              (cond (= :class (:kind r)) (:name r)
+                    ;; a deftype's name is a var here, and so is an import of it
+                    (= :var (:kind r)) (or (deftype-var-class (:ns r) (:name r))
+                                           (resolve-class-hint nm) nil)
+                    :else (or (resolve-class-hint nm) nil))))))))
+;; A def's metadata M with its ^Type tag as the name of the class it means in this
+;; namespace at def time, as the JVM compiler reads it (^String -> java.lang.String,
+;; ^Rec -> the ns's own); a hint that names none, and an array's word, pass as the
+;; symbol they are. The analyzer (def-meta-expr) turns a name into the Class at run
+;; time, since the JVM stores the Class itself in var meta. A tag written as a string
+;; is a constant like any other: it is quoted, to tell it from a name.
+(defn def-tag-meta [ctx m]
+  (let [tag (get m :tag)
+        cls (when (and tag (not (array-word-tag? tag))) (tag-class ctx tag))]
+    (cond (string? tag) (assoc m :tag (list 'quote tag))
+          cls (assoc m :tag cls)
+          :else m)))
 (defn sym-tag-class [ctx sym]
   (let [m (form-sym-meta sym)] (when m (tag-class ctx (get m :tag)))))
 (declare node-jclass reflect-arg-classes var-ref-jtype tag-jtype)
@@ -258,10 +286,12 @@
 (def ^:private jvm-prims #{"long" "double" "boolean" "int" "float" "char" "short" "byte"})
 ;; An argument's type as the JVM compiler matches it against a method's
 ;; parameters: node-jclass's, else the one jvm-type gives it ("long" for 1,
-;; "double" for (* x 2.0), "null" for nil). arg-jclass is that where jolt can say
-;; it, and nil, an Object to the compiler, where it cannot.
+;; "double" for (* x 2.0), "null" for nil). A primitive's ^tag counts as well:
+;; (.remove l ^long x) is the overload that takes an int, and the call unboxes x.
+;; arg-jclass is that where jolt can say it, and nil, an Object to the compiler,
+;; where it cannot.
 (defn- arg-jtype [ctx node env]
-  (or (node-jclass ctx node env) (jvm-type ctx node env)))
+  (or (:jtag node) (node-jclass ctx node env) (jvm-type ctx node env)))
 (defn- arg-jclass [ctx node env]
   (let [t (arg-jtype ctx node env)] (when (string? t) t)))
 ;; The class a host method's result has: the runtime's signature table
@@ -301,6 +331,8 @@
 ;; immutable field's read is bound to a local carrying the hint instead.
 (defn- mutable-slot-read? [f]
   (and (= :var (:op f)) (= "__deftype-mutable-slot" (:name f)) (= "clojure.core" (:ns f))))
+;; Argument types as classes, nil for one jolt cannot say
+(defn- known-classes [types] (mapv #(when (string? %) %) types))
 ;; A static call resolves as an instance call does (host-call-resolution): the
 ;; runtime's signature table picks the method as the JVM compiler does, and refuses
 ;; as it does when the arguments fit two overloads equally well (String/join ","
@@ -310,14 +342,14 @@
 ;; print). HEAD is the call's head form (or "."), named by a refusal.
 (defn static-invoke [ctx f args env head]
   (let [cls (when (= :host-static (:op f)) (tag-class ctx (:class f)))
-        acs (when cls (mapv #(arg-jclass ctx % env) args))
-        ps (when cls (method-param-classes cls (:member f) acs true))]
+        ts (when cls (mapv #(arg-jtype ctx % env) args))
+        ps (when cls (method-param-classes cls (:member f) (known-classes ts) true))]
     (when (true? ps)
       (analysis-error-iae :analyze/ambiguous-method
                           (str "More than one matching method found: " (:member f))
                           (refusal-symbol head)))
     (if (some? ps)
-      (let [entry (method-overload-entry cls (:member f) acs)]
+      (let [entry (method-overload-entry cls (:member f) ts)]
         (stamp-prim-ret ctx (assoc (invoke (if (string? entry) (assoc f :entry entry) f) args)
                                    :arg-casts (vec ps))
                         env))
@@ -337,11 +369,17 @@
 (defn- static-member-call? [f args]
   (and (= :var (:op f)) (= "jolt.host" (str (:ns f))) (= "static-member" (str (:name f)))
        (every? #(= :const (:op %)) args)))
-;; The :tag of the arglist a call of the var F with N arguments picks, or nil.
+;; The :tag of the arglist a call of the var F with N arguments picks, or nil: the
+;; first one that fits, a variadic one once its fixed parameters are given
+;; (Compiler.sigTag).
 (defn- arglist-tag [f n]
   (when (= :var (:op f))
-    (some #(when (and (vector? %) (= n (count %)) (not (some #{'&} %))) (:tag (meta %)))
-          (:arglists (var-meta f)))))
+    (let [fits? (fn [sig]
+                  (when (vector? sig)
+                    (or (= n (count sig))
+                        (let [fixed (count (take-while #(not= '& %) sig))]
+                          (<= fixed (min n (dec (count sig))))))))]
+      (:tag (meta (first (filter fits? (:arglists (var-meta f)))))))))
 (defn- invoke-jclass [ctx node env]
   (let [f (:fn node)]
     (cond
@@ -384,27 +422,38 @@
              (if (<= (count (:pairs node)) 8)
                "clojure.lang.PersistentArrayMap" "clojure.lang.PersistentHashMap")
              "clojure.lang.IPersistentMap"))))
+;; LetExpr is its body's class, so ENV has the let's own locals as their inits make them:
+;; a local's ^tag is on its init (locals.clj bind-local), and the same names may mean
+;; other locals in ENV.
+(defn- let-jclasses [ctx node env]
+  (reduce (fn [e [nm init]]
+            (let [c (node-jclass ctx init e)]
+              (update e :jclasses #(if c (assoc % nm c) (dissoc % nm)))))
+          env (:bindings node)))
+;; A var's class :tag; a primitive one leaves the value the box it was.
+(defn- var-jclass [ctx node]
+  (let [t (var-ref-jtype ctx node)] (when (string? t) t)))
 (defn node-jclass [ctx node env]
-  (case (:op node)
-    :local (get (:jclasses env) (:name node))
-    :host-new (tag-class ctx (:class node))
-    :var (let [t (var-ref-jtype ctx node)] (when (string? t) t))
-    :const (if (nil? (:val node)) "null" (const-jclass (:val node)))
-    ;; LetExpr is its body's class; the let's own locals are left untyped
-    ;; rather than read from the outer env, where the same names may mean others
-    :let (node-jclass ctx (:body node)
-                      (update env :jclasses #(apply dissoc % (map first (:bindings node)))))
-    :if (if-jclass (arg-jclass ctx (:then node) env) (arg-jclass ctx (:else node) env))
-    (:vector :set :map) (coll-literal-jclass node)
-    ;; a fn is its AFunction, which 1.12 adapts to a functional interface
-    :fn "clojure.lang.AFunction"
-    :quote (when (form-list? (:form node)) "clojure.lang.PersistentList")
-    :bigdec "java.math.BigDecimal"
-    :do (node-jclass ctx (:ret node) env)
-    :host-call (memo :nj node #(call-return-class ctx (:target-class node) (:method node) false
-                                                (:args node) env))
-    :invoke (memo :nj node #(invoke-jclass ctx node env))
-    nil))
+  (if-let [t (:jtag node)]
+    (when-not (or (keyword? t) (jvm-prims t)) t)
+    (case (:op node)
+      :local (get (:jclasses env) (:name node))
+      :host-new (tag-class ctx (:class node))
+      :var (var-jclass ctx node)
+      :const (if (nil? (:val node)) "null" (const-jclass (:val node)))
+      :let (memo :nj node #(node-jclass ctx (:body node) (let-jclasses ctx node env)))
+      :if (if-jclass (arg-jclass ctx (:then node) env) (arg-jclass ctx (:else node) env))
+      (:vector :set :map) (coll-literal-jclass node)
+      ;; a fn is its AFunction, which 1.12 adapts to a functional interface
+      :fn "clojure.lang.AFunction"
+      :quote (when (form-list? (:form node)) "clojure.lang.PersistentList")
+      :bigdec "java.math.BigDecimal"
+      :do (node-jclass ctx (:ret node) env)
+      :host-call (memo :nj node #(call-return-class ctx (:target-class node) (:method node) false
+                                                  (:args node) env))
+      :host-static (call-return-class ctx (tag-class ctx (:class node)) (:member node) true [] env)
+      :invoke (memo :nj node #(invoke-jclass ctx node env))
+      nil)))
 ;; The :tag written on a call's target form, or nil.
 (defn- target-tag [raw]
   (let [m (cond (form-sym? raw) (form-sym-meta raw)
@@ -450,8 +499,7 @@
                 (host-call-target-class ctx raw target env))
         undecided? (method-undecided? method (count args))
         types (when (or cls undecided?) (host-call-arg-types ctx args ptags env))
-        classes (when cls (mapv #(when (string? %) %) types))
-        casts (when cls (method-param-classes cls method classes))]
+        casts (when cls (method-param-classes cls method (known-classes types)))]
     ;; (.m x ...) is (. x m ...) to the reference, which names the dot
     (when (true? casts)
       (analysis-error-iae :analyze/ambiguous-method
@@ -464,7 +512,7 @@
       (if (string? maybe)
         {:cls cls :int-entry maybe}
         (with-overload {:cls cls :casts (when casts (vec casts))} method
-          (when casts (method-instance-overload-entry cls method classes)))))))
+          (when casts (method-instance-overload-entry cls method types)))))))
 ;; (set! (.f obj) v), RAW the target's form and OBJ its node, MEMBER "f" or "-f". A
 ;; field the target's class declares without a mutability hint is final, and
 ;; assigning it fails whenever it runs, so it is refused here.
@@ -532,7 +580,10 @@
    (into {} (map (fn [[nm c]] [nm {1 c 2 c}])
                  [["double-array" "[D"] ["float-array" "[F"] ["long-array" "[J"]
                   ["int-array" "[I"] ["short-array" "[S"] ["byte-array" "[B"]
-                  ["char-array" "[C"] ["boolean-array" "[Z"]]))))
+                  ["char-array" "[C"] ["boolean-array" "[Z"]]))
+   ;; ...as do object-array and the casts, (chars x)
+   {"object-array" {1 "[Ljava.lang.Object;"}}
+   (into {} (map (fn [[nm c]] [nm {1 c}]) (dissoc array-tags "objects")))))
 (def ^:private bit-nary #{"bit-and" "bit-or" "bit-xor" "bit-and-not"})
 (def ^:private array-components
   {"[D" "double" "[F" "float" "[J" "long" "[I" "int" "[S" "short" "[B" "byte"
@@ -540,11 +591,18 @@
 
 ;; any keyword: :unknown or a recur
 (defn- some-unknown? [ts] (some keyword? ts))
-;; A ^tag: a primitive's name, a class jolt resolves, or :unknown.
+;; A ^tag: a primitive's name, a class jolt resolves, or :unknown. A list is no tag,
+;; nil: the compiler evaluates no metadata but a def's, so ^{:tag 'String} x is (quote
+;; String).
 (defn- tag-jtype [ctx tag]
   (let [s (cond (form-sym? tag) (form-sym-name tag) (symbol? tag) (name tag) (string? tag) tag)]
     (cond (jvm-prims s) s
+          (form-list? tag) nil
           :else (or (tag-class ctx tag) :unknown))))
+;; The node of a form, or of a local's init, written with the metadata M: a ^tag in it
+;; is what the JVM compiler types that as.
+(defn jtag-node [ctx node m]
+  (let [t (when (map? m) (get m :tag))] (if t (assoc node :jtag (tag-jtype ctx t)) node)))
 ;; Numbers.<m> at these argument types, as getMatchingParams picks it; no
 ;; overload fitting is a reflective call, an Object.
 (defn- numbers-jtype [m ts]
@@ -596,6 +654,12 @@
       (and (= nm "aget") (= n 2))
       (let [a (jvm-type ctx (first args) env)]
         (if (keyword? a) :unknown (get array-components a)))
+      ;; RT.aclone: the array type the compiler knows it copies
+      (and (= nm "aclone") (= n 1))
+      (let [a (jvm-type ctx (first args) env)]
+        (cond (keyword? a) :unknown
+              (get array-components a) a
+              (and a (= "[" (subs a 0 1))) "[Ljava.lang.Object;"))
       :else (core-helper-jtype ctx nm args env))))
 ;; InvokeExpr of a var: the arglist's :tag at this arity (a ^double arglist is
 ;; a primitive invoke), else the var's :tag (node-jclass has the class ones).
@@ -604,23 +668,25 @@
     (if (= "jolt." (subs ns 0 (min 5 (count ns))))
       :unknown
       (let [st (arglist-tag f n)
+            t (when st (tag-jtype ctx st))
             vt (invoke-jvm-class f)]
-        (cond st (tag-jtype ctx st)
+        (cond t t
               (or (nil? vt) (= vt "Object")) nil
               :else :unknown)))))
 ;; (Class/member) with no arguments: the field's or no-arg method's type, a
 ;; primitive included ((System/currentTimeMillis) is a long)
+(defn- static-jtype [ctx c m arg-types]
+  (let [cls (when (and (string? c) (string? m)) (tag-class ctx c))]
+    (if cls (method-jtype cls m true arg-types) :unknown)))
 (defn- static-member-jtype [ctx args]
-  (let [[c m] (map :val args) cls (when (and (string? c) (string? m)) (tag-class ctx c))]
-    (if cls (method-jtype cls m true []) :unknown)))
+  (let [[c m] (map :val args)] (static-jtype ctx c m [])))
 (defn- invoke-jtype [ctx node env]
   (let [f (:fn node) args (:args node)]
     (case (:op f)
       :var (cond (static-member-call? f args) (static-member-jtype ctx args)
                  (= "clojure.core" (str (:ns f))) (core-invoke-jtype ctx node (str (:name f)) args env)
                  :else (var-invoke-jtype ctx f (count args)))
-      :host-static (let [cls (tag-class ctx (:class f))]
-                     (if cls (method-jtype cls (:member f) true (args-jtypes ctx args env)) :unknown))
+      :host-static (static-jtype ctx (:class f) (:member f) (args-jtypes ctx args env))
       ;; a local, a keyword, a fn: an InvokeExpr with no tag
       nil)))
 (defn- host-call-jtype [ctx node env]
@@ -647,7 +713,7 @@
 ;; tag's type, or its init to type when asked, memoized.
 (defn binding-jlocal [ctx bsym init env]
   (let [m (form-sym-meta bsym) tag (when m (get m :tag))]
-    (if tag (tag-jtype ctx tag) {:init init :env env :memo (volatile! nil)})))
+    (or (when tag (tag-jtype ctx tag)) {:init init :env env :memo (volatile! nil)})))
 (defn add-jlocal [env nm j] (assoc env :jlocals (assoc (:jlocals env) nm j)))
 (defn- local-jtype [ctx nm env]
   (let [j (get (:jlocals env) nm)
@@ -664,12 +730,22 @@
     (cond (nil? v) :unknown
           (nil? tag) nil
           :else (let [t (tag-jtype ctx tag)] (when-not (jvm-prims t) t)))))
+;; A call's type: its class where jolt knows one, else what its var or method says, a
+;; primitive included. An inline to a primitive boolean comes ahead of its var's
+;; ^Boolean tag.
+(defn- invoke-type [ctx node env]
+  (if (jvm-boolean-prim? node env)
+    "boolean"
+    (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
 (defn- const-jtype [v]
   (let [c (const-jvm-class v)]
     (cond (= :null c) "null" (string? c) c :else (const-jclass v))))
+;; A form written with a ^tag has the tag's type, :jtag on its node (analyzer.clj
+;; jtag-node). A primitive's leaves the value the box it was, so it types the form
+;; as an argument only (arg-jtype).
 (defn jvm-type [ctx node env]
-  (if (:jtag node)
-    :unknown
+  (if-let [t (:jtag node)]
+    (if (jvm-prims t) :unknown t)
     (case (:op node)
       :local (or (get (:jclasses env) (:name node)) (local-jtype ctx (:name node) env))
       ;; VarExpr: an Object, or the var's class :tag. Never a primitive: a var
@@ -684,11 +760,10 @@
                                            {:init init :env e :memo (volatile! nil)}))
                              env (:bindings node)))
       :coerce (if-let [c (:cast-fn node)] (get cast-jtypes c :unknown) (jvm-type ctx (:expr node) env))
-      ;; an inline to a primitive boolean ahead of its var's ^Boolean tag
-      :invoke (memo :jt node #(if (jvm-boolean-prim? node env)
-                                "boolean"
-                                (or (node-jclass ctx node env) (invoke-jtype ctx node env))))
+      :invoke (memo :jt node #(invoke-type ctx node env))
       :host-call (memo :jt node #(host-call-jtype ctx node env))
+      ;; a static field, System/out
+      :host-static (static-jtype ctx (:class node) (:member node) [])
       :recur :recur
       ;; a loop or try as an argument compiles as a call to a fn: an Object
       (:loop :try :fn :throw) nil
@@ -890,33 +965,26 @@
 ;;   :longs :ints :bytes :objects :chars :shorts :booleans
 ;;             the kind's own backing (fxvector/bytevector/vector/string) read direct, but
 ;;             no result type (it can widen past a fixnum) and no jolt-nth walk.
-;; the JVM's own class-name spellings too: ^"[Ljava.lang.Object;" is how
-;; tools.reader hints its pushback buffer, ^"[D" a double array
-(def ^:private akind-of-tag
-  {"doubles" :doubles "[D" :doubles "floats" :floats "[F" :floats
-   "longs" :longs "[J" :longs "ints" :ints "[I" :ints
-   "bytes" :bytes "[B" :bytes "objects" :objects "[Ljava.lang.Object;" :objects
-   "chars" :chars "[C" :chars "shorts" :shorts "[S" :shorts
-   "booleans" :booleans "[Z" :booleans})
-(defn- tag->akind [t]
-  (let [s (cond (form-sym? t) (form-sym-name t) (string? t) t :else nil)]
-    (when s (get akind-of-tag s))))
+;; Every spelling of the tag counts: ^"[Ljava.lang.Object;" is how tools.reader hints
+;; its pushback buffer.
+(def ^:private akind-of-class
+  {"[D" :doubles "[F" :floats "[J" :longs "[I" :ints "[B" :bytes
+   "[Ljava.lang.Object;" :objects "[C" :chars "[S" :shorts "[Z" :booleans})
 (defn ahint-of [ctx sym]
-  (let [m (form-sym-meta sym)] (when m (tag->akind (get m :tag)))))
+  (when-let [t (get (form-sym-meta sym) :tag)]
+    (get akind-of-class (or (array-tag-class ctx t) t))))
 
 ;; A PRIMITIVE tag jolt parses and then acts on nowhere. The hint surface is
 ;; invisible from the source — ^double is a load-bearing contract and ^float is
 ;; decoration, and the two look identical — so the JOLT_CHECK lint reports these,
 ;; and jolt.passes.types turns each into a located warning.
 ;;
-;; Only primitives and primitive arrays. A tag like ^Object, ^java.util.List or
+;; Only primitives. A tag like ^Object, ^java.util.List or
 ;; ^clojure.lang.IFn is inert on the JVM too — it is documentation, the programmer
 ;; knows it, and reporting it would bury the real finding in noise. A ^Foo naming a
 ;; record that is not registered is excluded for a different reason: the record can
 ;; be defined later or in another namespace, so "unknown here" is not "wrong".
-(def ^:private inert-prim-tags
-  #{"float" "boolean" "char" "byte" "short"
-    "chars" "booleans" "shorts"})
+(def ^:private inert-prim-tags #{"float" "boolean" "char" "byte" "short"})
 (defn- dead-hint-of [ctx sym]
   (let [m (form-sym-meta sym)
         t (when m (get m :tag))
@@ -1062,8 +1130,11 @@
         (conj-hint :ahints nm ah)
         (conj-hint :dhints nm dh)
         (conj-hint :jclasses nm (or (:jolt/this-type (form-sym-meta p)) (sym-tag-class ctx p)))
+        ;; a local of code on demand, passed in, that has a type here only when the
+        ;; code is compiled whole (ondemand.ss od-local->param)
         (conj-hint :jlocals nm (let [m (form-sym-meta p) t (when m (get m :tag))]
-                                 (when t (tag-jtype ctx t)))))))
+                                 (cond t (tag-jtype ctx t)
+                                       (get m :jolt/unknown-type) :unknown))))))
 
 (defn- rest-param-name [r]
   (when-not (form-sym? r)
@@ -1130,6 +1201,13 @@
         m (when named (form-sym-meta s))
         dv (when (and (map? m) (get m :jolt/defn)) [ns nm (boolean dynamic?)])]
     [nm dv (when-not dv nm)]))
+
+;; The name of the var a top-level fn form is for, on the head symbol of the fn a
+;; build makes of a defmacro (compile-eval.ss ce-defmacro->fn); nil on any other.
+(defn baked-def-name [form]
+  (when (form-list? form)
+    (let [h (first (form-elements form))]
+      (when (form-sym? h) (:jolt/def-name (form-sym-meta h))))))
 
 ;; An arglist's own metadata, written directly or as the (with-meta [...] m)
 ;; form a macro leaves when it attaches it.

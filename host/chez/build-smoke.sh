@@ -265,7 +265,7 @@ fi
 # that local and route no "append"/"toString" on it through the jhost method table.
 # The negative grep anchors the method name right after the target so unrelated
 # record-method-dispatch lines elsewhere in the closure cannot false-positive.
-if ! appsrc "$out.build" | grep -qF '(sb-append! sb (sb-piece'; then
+if ! appsrc "$out.build" | grep -qF '(sb-append! sb (sb-object-piece'; then
   echo "  FAIL: sb-target .append did not lower to the inline sb-append!"; exit 1
 fi
 if ! appsrc "$out.build" | grep -qF '(sb-str sb)'; then

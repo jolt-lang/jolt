@@ -30,6 +30,111 @@
   ;; it the same way. It requires nothing back, so there is no cycle.
   (:require [clojure.core.async.impl.protocols :as impl]))
 
+;; --- the host's operations ---------------------------------------------------
+;; host/chez/java/async.ss defines these. A def with no value leaves what the var
+;; holds alone, so each one here gives its var the arglists and the docs only.
+
+(def ^{:arglists '([] [buf-or-n] [buf-or-n xform] [buf-or-n xform ex-handler])
+       :doc "Returns a channel. Without a buffer, a put waits for a take. buf-or-n is a
+  buffer, or the size of one whose puts wait only while it is full.
+
+  xform is a transducer the values go through on their way into the buffer, which it
+  needs. What it throws goes to ex-handler, whose result goes into the buffer unless
+  it is nil; without an ex-handler, to the thread's uncaught-exception handler."}
+  chan)
+(def ^{:arglists '([] [xform] [xform ex-handler])
+       :doc "Returns a channel that keeps the first value put into it and gives every take
+  that value. Later puts are accepted and dropped. Closed before it has a value, it
+  gives nil. xform and ex-handler are as for chan."}
+  promise-chan)
+(def ^{:arglists '([n])
+       :doc "Returns a buffer of n values. A put into a full one waits for room."}
+  buffer)
+(def ^{:arglists '([n])
+       :doc "Returns a buffer of n values. A put into a full one does not wait, and its
+  value is dropped."}
+  dropping-buffer)
+(def ^{:arglists '([n])
+       :doc "Returns a buffer of n values. A put into a full one does not wait, and pushes
+  the oldest value out."}
+  sliding-buffer)
+(def ^{:arglists '([buff])
+       :doc "Is buff a buffer that a put never has to wait for?"}
+  unblocking-buffer?)
+
+(def ^{:arglists '([port])
+       :doc "Takes a value from port, waiting until there is one; nil once port is closed
+  and empty. A go block parks while it waits, also in a function it calls. Outside of
+  one the calling thread blocks."}
+  <!)
+(def ^{:arglists '([port])
+       :doc "As <!, but an interrupt of the waiting thread ends the wait."}
+  <!!)
+(def ^{:arglists '([port val])
+       :doc "Puts val, which cannot be nil, into port, waiting until it is taken or there is
+  room for it in the buffer. True, or false when port was closed already. A go block
+  parks while it waits, also in a function it calls. Outside of one the calling thread
+  blocks."}
+  >!)
+(def ^{:arglists '([port val])
+       :doc "As >!, but an interrupt of the waiting thread ends the wait."}
+  >!!)
+(def ^{:arglists '([port val])
+       :doc "Puts val, which cannot be nil, into port if that takes no waiting. True when it
+  did, nil when the put would have had to wait, false when port is closed."}
+  offer!)
+(def ^{:arglists '([port val] [port val fn1] [port val fn1 on-caller?])
+       :doc "Puts val, which cannot be nil, into port without waiting for that to happen.
+  fn1 is called with true once val is in, or with false when port is closed. If that is
+  known at once, the calling thread makes the call, unless on-caller? is false. Returns
+  true, or false when port was closed already."}
+  put!)
+(def ^{:arglists '([port fn1] [port fn1 on-caller?])
+       :doc "Takes a value from port without waiting for one: fn1 is called with it, or with
+  nil when port is closed and empty. If there is a value already, the calling thread
+  makes the call, unless on-caller? is false. Returns nil."}
+  take!)
+(def ^{:arglists '([chan])
+       :doc "Closes chan, which takes no more puts. The values in its buffer, and those of
+  puts that wait, can still be taken; after them every take gives nil, as do the takes
+  that wait now. Closing a closed channel does nothing. Returns nil."}
+  close!)
+(def ^{:arglists '([msecs])
+       :doc "Returns a channel that closes after msecs milliseconds."}
+  timeout)
+(def ^{:arglists '([& body])
+       :doc "Runs body on a thread of its own, with the bindings of the caller. Returns a
+  channel that gets the value of body, unless it is nil, and then closes."}
+  thread)
+
+(def ^{:arglists '([x]) :doc "Is x a channel that chan made?"} chan?)
+(def ^{:arglists '([thunk])
+       :doc "Runs thunk, a function of no arguments, where *go-backend* says. Returns a
+  channel that gets its value, unless that is nil, and then closes."}
+  go-spawn)
+(def ^{:arglists '([thunk]) :doc "As go-spawn, always on a thread of its own."} thread-spawn)
+(def ^{:arglists '([thunk]) :doc "As go-spawn, always on a fiber."} fiber-spawn)
+(def ^{:arglists '([task])
+       :doc "Runs task, a function of no arguments, on a fiber. Returns nil."}
+  fiber-execute)
+(def ^{:arglists '([ch])
+       :doc "Returns a channel that gets the Throwable that ended the go block whose channel
+  is ch, or closes empty once that block has ended without one."}
+  go-monitor)
+(def ^{:dynamic true
+       :doc "What a go block runs on: :fiber, or :thread for a thread of its own. :fiber,
+  unless JOLT_GO_BACKEND=thread is in the environment."}
+  *go-backend*)
+;; No def for these two: their names are those of dynamic vars, which they are not.
+(alter-meta! #'*fiber-carrier-count* assoc
+             :doc "How many threads run the fibers. nil, the default, is the value of the system
+  property clojure.core.async.pool-size, or else the number of processors and at least 8.
+  Read when the first fiber starts.")
+(alter-meta! #'*fiber-preempt-ticks* assoc
+             :doc "How long a fiber runs before another one gets the thread, in ticks of the Chez
+  engine. nil, the default, is about 0.45 ms. A number that is too small is ignored, so
+  that no fiber can keep the thread. Read when the first fiber starts.")
+
 ;; --- go, and the cheap park -------------------------------------------------
 ;; go spawns its body on the backend *go-backend* names, read at spawn time.
 ;;
@@ -967,11 +1072,13 @@
 
 (defn onto-chan
   "Deprecated - use onto-chan! or onto-chan!!"
+  {:deprecated "1.2"}
   ([ch coll] (onto-chan! ch coll true))
   ([ch coll close?] (onto-chan! ch coll close?)))
 
 (defn to-chan
   "Deprecated - use to-chan! or to-chan!!"
+  {:deprecated "1.2"}
   [coll]
   (to-chan! coll))
 
@@ -1247,6 +1354,7 @@
 
 (defn map<
   "Deprecated - use a transducer. Returns a read-side channel mapping f over ch."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   [f ch]
   (let [out (chan)]
     (go-loop []
@@ -1256,6 +1364,7 @@
 
 (defn map>
   "Deprecated - use a transducer. Returns a write-side channel mapping f into out."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   [f out]
   (let [in (chan)]
     (go-loop []
@@ -1265,6 +1374,7 @@
 
 (defn filter<
   "Deprecated - use a transducer."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   ([p ch] (filter< p ch nil))
   ([p ch buf-or-n]
    (let [out (chan buf-or-n)]
@@ -1278,11 +1388,13 @@
 
 (defn remove<
   "Deprecated - use a transducer."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   ([p ch] (remove< p ch nil))
   ([p ch buf-or-n] (filter< (complement p) ch buf-or-n)))
 
 (defn filter>
   "Deprecated - use a transducer."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   [p out]
   (let [in (chan)]
     (go-loop []
@@ -1295,6 +1407,7 @@
 
 (defn remove>
   "Deprecated - use a transducer."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   [p out]
   (filter> (complement p) out))
 
@@ -1309,6 +1422,7 @@
 
 (defn mapcat<
   "Deprecated - use a transducer."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   ([f in] (mapcat< f in nil))
   ([f in buf-or-n]
    (let [out (chan buf-or-n)]
@@ -1317,6 +1431,7 @@
 
 (defn mapcat>
   "Deprecated - use a transducer."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   ([f out] (mapcat> f out nil))
   ([f out buf-or-n]
    (let [in (chan buf-or-n)]
@@ -1325,6 +1440,7 @@
 
 (defn unique
   "Deprecated - use a transducer. Drops consecutive duplicates."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   ([ch] (unique ch nil))
   ([ch buf-or-n]
    (let [out (chan buf-or-n)]
@@ -1340,6 +1456,7 @@
 
 (defn partition
   "Deprecated - use a transducer. Partitions ch into vectors of n."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   ([n ch] (partition n ch nil))
   ([n ch buf-or-n]
    (let [out (chan buf-or-n)]
@@ -1356,6 +1473,7 @@
 
 (defn partition-by
   "Deprecated - use a transducer. Partitions ch by runs of (f v)."
+  {:deprecated "0.1.319.0-6b1aca-alpha"}
   ([f ch] (partition-by f ch nil))
   ([f ch buf-or-n]
    (let [out (chan buf-or-n)]

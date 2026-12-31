@@ -129,9 +129,8 @@
         (cons "convert"
               (case-lambda
                 ((self d)
-                 (let ((secs (jnum->exact (record-method-dispatch d "getSeconds" jolt-nil)))
-                       (nano (jnum->exact (record-method-dispatch d "getNano" jolt-nil))))
-                   (tu-from-nanos self (+ (* secs 1000000000) nano))))
+                 (tu-from-nanos self (or (duration-arg-nanos d)
+                                         (jolt-checkcast "java.time.Duration" d))))
                 ((self n unit)
                  (tu-from-nanos self (* (jnum->exact n) (time-unit-scale unit))))))
         ;; timedJoin / timedWait: Thread.join / Object.wait for a timeout in
@@ -204,7 +203,8 @@
   (jolt-with-mutex (jolt-future-mu f)
     (unless (jolt-future-done? f)            ; not already cancelled
       (jolt-future-ok?-set! f (car r))
-      (jolt-future-payload-set! f (cdr r))
+      ;; a failure is kept as the throwable, which any build reads back from an image
+      (jolt-future-payload-set! f (if (car r) (cdr r) (jolt-unwrap-throw (cdr r))))
       (jolt-future-done?-set! f #t))
     (jolt-cv-wake! (jolt-future-cv f))))
 ;; On the program's own executor. Cancelling interrupts through the task its
@@ -1228,30 +1228,53 @@
 ;; (delay body) -> (make-delay (fn [] body)) (overlay macro); force/deref run the
 ;; thunk once under a lock and cache the value (JVM delays are thread-safe). force
 ;; (overlay) is (if (delay? x) (deref x) x), so it works once delay?/deref do.
-;; No `mu` field: the delay's lock is its own object monitor, for the reason set out
-;; at jolt-delay-force. A per-delay mutex nothing takes would be worse than none.
+;;
+;; jolt-delay is what an image holds, and nothing in memory is a plain one: a live-delay
+;; keeps the thunk in a field it can empty, so what the body captured can be collected
+;; once there is an answer (Delay.realize clears fn). state-image.ss walk-delay turns
+;; the one into the other. The monitor is the delay's own and no program can reach it,
+;; as Delay's lock is private: a thread in (locking d …) does not hold up another's @d.
 (define-record-type jolt-delay (fields thunk (mutable realized?) (mutable value) (mutable exn))
   (nongenerative jolt-delay-v2))
-;; Keep the original type readable for previously dumped delays. A fresh delay
-;; carries its own thin monitor so the first force avoids the shared weak table.
-;; The image walk gives the restored object a fresh unlocked monitor.
-(define-record-type monitored-delay (parent jolt-delay)
-  (fields monitor) (nongenerative jolt-monitored-delay-v1))
-(define (jolt-make-delay thunk)
-  (make-monitored-delay thunk #f jolt-nil #f (make-lazy-monitor)))
-;; realized? is the one word a reader needs: #f, or the answer, (value) or #(exn). The
-;; loads of two fields can reorder on arm64, so a reader that went by a flag could see
-;; it set with exn still unset and answer nil for a failed delay. value and exn are
-;; still filled in for the record's layout, which an image holds; #t in this word is a
-;; delay realized by a build older than this one.
+(define-record-type live-delay (parent jolt-delay)
+  (fields (mutable body) (mutable monitor)) (nongenerative jolt-live-delay-v1))
+(define (new-live-delay body word value exn) (make-live-delay #f word value exn body #f))
+(define (jolt-make-delay thunk) (new-live-delay thunk #f jolt-nil #f))
+;; The first forcer makes the monitor, so a delay nobody forces pays nothing for one.
+;; Two at once: the swap decides whose both take.
+(define live-delay-monitor-slot 5)
+(let ((d (new-live-delay 'b 'w 'v 'e)))
+  (unless (and (sa-record-cas! d live-delay-monitor-slot #f 'probe)
+               (eq? (live-delay-monitor d) 'probe) (eq? (live-delay-body d) 'b))
+    (error 'concurrency.ss "live-delay-monitor-slot does not address the monitor field")))
+(define (jolt-delay-monitor d)
+  (or (live-delay-monitor d)
+      (let ((m (make-lazy-monitor)))
+        (when jolt-mt? (memory-order-release)) ; its slots before the pointer to it
+        (if (sa-record-cas! d live-delay-monitor-slot #f m) m (live-delay-monitor d)))))
+;; realized? is the one word a reader needs: #f, or the answer, (value) or #(exn), exn
+;; the throwable itself. The loads of two fields can reorder on arm64, so a reader that
+;; went by a flag could see it set with exn still unset and answer nil for a failed
+;; delay. value and exn are still filled in for the record's layout, which an image
+;; holds; #t in this word is a delay realized by a build older than this one.
 (define (jolt-delay-publish! d word)
   (when jolt-mt? (memory-order-release))
-  (jolt-delay-realized?-set! d word))
+  (jolt-delay-realized?-set! d word)
+  (live-delay-body-set! d #f))
 (define (jolt-delay-answer d w)
   (cond ((pair? w) (car w))
-        ((vector? w) (raise (vector-ref w 0)))
-        ((jolt-delay-exn d) => raise)
+        ((vector? w) (jolt-delay-rethrow (vector-ref w 0)))
+        ((jolt-delay-exn d) => jolt-delay-rethrow)
         (else (jolt-delay-value d))))
+;; Every deref of a failed delay is a rethrow of what its body threw: with the slot
+;; holding e, jolt-throw keeps the stack e was thrown with, so the report of one that
+;; nothing catches names the call that failed, as the JVM's does.
+(define (jolt-delay-rethrow e)
+  (let ((c (jolt-thrown-cont e)))
+    (when c
+      (jolt-throw-cont (cons e (car c)))
+      (jolt-throw-sitep (cdr c)))
+    (jolt-throw e)))
 
 ;; How futures, promises, delays and agents print (printing.ss register-deref-print!):
 ;; pending until realized, failed with the throwable a deref would raise, else
@@ -1270,7 +1293,7 @@
     (let ((w (jolt-delay-realized? d)))
       (cond ((not w) (cons "pending" jolt-nil))
             ((if (vector? w) (vector-ref w 0) (and (not (pair? w)) (jolt-delay-exn d)))
-             => (lambda (e) (cons "failed" (jolt-unwrap-throw e))))
+             => (lambda (e) (cons "failed" e)))
             (else (cons "ready" (if (pair? w) (car w) (jolt-delay-value d))))))))
 (register-deref-print! jolt-agent?
   (lambda (a) (cons (if (jolt-nil? (jolt-agent-err a)) "ready" "failed") (jolt-agent-state a))))
@@ -1291,7 +1314,7 @@
 ;; forcers got 2 and 1. Delay.deref is `synchronized` on the JVM, so the second one
 ;; waits — the same reason jolt-3a87 made ownership a field for `locking`.
 ;;
-;; So the unrealized path takes the delay's own object monitor. Ownership is a field
+;; So the unrealized path takes the delay's own monitor. Ownership is a field
 ;; and survives the park, so the second forcer waits; a fiber contender PARKS rather
 ;; than blocking the carrier the holder may need to finish; and no COUNTED lock is
 ;; held while the body runs, so a long delay body is preemptible instead of pinning
@@ -1308,7 +1331,7 @@
 ;; too (synchronized is reentrant and fn is still non-null).
 (define (jolt-delay-force-slow d w)
   (unless w
-    (jolt-with-monitor d
+    (jolt-call-with-monitor (jolt-delay-monitor d)
       (lambda ()
         (unless (jolt-delay-realized? d)
           ;; A try's handler (rt.ss jolt-guard-body), not guard: a delay whose
@@ -1318,17 +1341,20 @@
           (let ((gr (call/1cc
                       (lambda (k)
                         (jolt-guard-body k
-                          (let ((v (jolt-invoke0 (jolt-delay-thunk d))))
+                          (let ((v (jolt-invoke0 (live-delay-body d))))
                             (jolt-delay-value-set! d v)
                             (jolt-delay-publish! d (list v))))))))
             (when (jolt-caught? gr)
-              (let ((e (jolt-caught-val gr)))
+              (let ((e (jolt-unwrap-throw (jolt-caught-val gr))))
                 (jolt-delay-exn-set! d e)
                 (jolt-delay-publish! d (vector e)))))))))
   (jolt-delay-answer d (jolt-delay-realized? d)))
 (define (jolt-delay-force d)
   (let ((w (jolt-delay-realized? d)))
     (if (pair? w) (car w) (jolt-delay-force-slow d w))))
+;; Delay.force, what clojure.core/force calls
+(register-class-statics! "clojure.lang.Delay"
+  (list (cons "force" (lambda (x) (if (jolt-delay? x) (jolt-delay-force x) x)))))
 
 ;; --- deref extension --------------------------------------------------------
 ;; Chain the fully-built jolt-deref (atoms/vars/volatiles/reduced) with futures,
@@ -1706,7 +1732,6 @@
 
 (define (object-monitor obj)
   (cond
-    ((monitored-delay? obj) (monitored-delay-monitor obj))
     ;; nil is one immediate, so every (locking nil ...) would share a monitor
     ((jolt-nil? obj)
      (throw-jvm 'NullPointerException "Cannot enter synchronized block because the value is null"))
@@ -1900,10 +1925,8 @@
 ;; never been locked has no monitor entry and answers false without creating one.
 (define (jolt-holds-lock obj)
   (when (jolt-nil? obj) (throw-jvm 'NullPointerException jolt-nil))
-  (let ((m (if (monitored-delay? obj)
-               (monitored-delay-monitor obj)
-               (jolt-with-mutex monitor-table-lock
-                 (hashtable-ref monitor-table obj #f)))))
+  (let ((m (jolt-with-mutex monitor-table-lock
+             (hashtable-ref monitor-table obj #f))))
     (and m (monitor-held-by-self? m) #t)))
 ;; getHoldCount is "holds by the CURRENT thread" on the JVM — 0 for anyone else,
 ;; not the raw depth.
@@ -2526,6 +2549,19 @@
       (cond ((not (jthread-joinable? st)) #t)
             (timed-out? #f)
             (else jolt-cv-again)))))
+;; Wait for the thread, at most MS (exact, in milliseconds) unless that is #f or 0.
+(define (jthread-join self ms)
+  (let ((st (jhost-state self)))
+    ;; An absolute deadline, so a spurious wakeup resumes waiting for what
+    ;; is LEFT of the timeout rather than restarting it. A joining FIBER
+    ;; parks: blocking its carrier would stop every other fiber on it until
+    ;; the thread it joins exits.
+    ;; a thread that has finished is joined without being recorded as a
+    ;; wait (the read is a hint; the wait's decide is the answer)
+    (if (jthread-joinable? st)
+        (jolt-call-blocked-on self (lambda () (jthread-join-wait st ms)))
+        (jthread-join-wait st ms))
+    jolt-nil))
 ;; Under st's mutex: the thread is done. The object takes the name, priority and
 ;; daemon status the id-keyed tables held, is marked done and its joiners woken,
 ;; in that order (jthread-attr relies on it) — ONCE. The body's end and the exit
@@ -2696,29 +2732,23 @@
             jolt-nil)))
         (cons "run" (lambda (self)
           (let ((body (jthread-target (jhost-state self)))) (when body (jolt-invoke body))) jolt-nil))
-        ;; join() and join(0) wait indefinitely; join(ms) waits at most ms and
-        ;; returns whether or not the thread finished. The timeout used to be
-        ;; discarded, which turned every bounded join into an unbounded one — a
-        ;; caller that joined a long-lived worker with a timeout deadlocked instead
-        ;; of giving up, with nothing in the code to suggest why. A negative timeout
-        ;; is an IllegalArgumentException on the JVM, not an unbounded wait.
-        (cons "join" (lambda (self . args)
-          (let* ((st (jhost-state self))
-                 (a (if (null? args) #f (car args)))
-                 (ms (if (or (not a) (jolt-nil? a)) #f (jnum->exact a))))
-            (when (and ms (negative? ms))
-              (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                               "timeout value is negative")))
-            ;; An absolute deadline, so a spurious wakeup resumes waiting for what
-            ;; is LEFT of the timeout rather than restarting it. A joining FIBER
-            ;; parks: blocking its carrier would stop every other fiber on it until
-            ;; the thread it joins exits.
-            ;; a thread that has finished is joined without being recorded as a
-            ;; wait (the read is a hint; the wait's decide is the answer)
-            (if (jthread-joinable? st)
-                (jolt-call-blocked-on self (lambda () (jthread-join-wait st ms)))
-                (jthread-join-wait st ms)))
-          jolt-nil))
+        ;; join() and join(0) wait indefinitely; join(ms) and join(ms, nanos) wait
+        ;; at most that long and return whether or not the thread finished, and
+        ;; join(Duration) answers whether it did. A negative timeout is an
+        ;; IllegalArgumentException, a negative Duration no wait at all.
+        (cons "join" (case-lambda
+          ((self) (jthread-join self #f))
+          ((self t)
+           (if (number? t)
+               (jthread-join self (thread-sleep-millis-arg t))
+               (let ((ns (duration-arg-nanos t)))
+                 (unless ns (no-method-throw "join" self 1))
+                 (let ((st (jhost-state self)))
+                   (unless (vector-ref st 5)
+                     (jolt-throw (jolt-host-throwable "java.lang.IllegalThreadStateException" "Thread not started")))
+                   (when (positive? ns) (jthread-join self (/ ns 1000000)))
+                   (not (jthread-alive? st))))))
+          ((self ms ns) (jthread-join self (thread-timeout-ms ms ns)))))
         (cons "isAlive" (lambda (self) (jthread-alive? (jhost-state self))))
         ;; flag then poke, so a wait already parked on a condition this thread
         ;; registered is thrown out of it rather than merely told afterwards. A
@@ -3536,12 +3566,28 @@
               (vector-set! ts 4 ibox))))
         (guard (e (#t (finish!) (raise e)))
           (record-method-dispatch t "start" jolt-nil))))))
-;; newScheduledThreadPool / newSingleThreadScheduledExecutor / the
-;; ScheduledThreadPoolExecutor ctor: a fixed pool (the JVM's grows to
-;; Integer.MAX_VALUE on paper and never does in practice, its queue being
-;; unbounded) whose tag adds the three schedule methods.
-(define (make-scheduled-executor n-workers . spec)
-  (apply make-executor* "scheduled-executor" n-workers n-workers #f #f spec))
+;; The checks ThreadPoolExecutor's constructor makes of the sizes it is given.
+(define (executor-check-sizes! core-n max-n keep-alive-ms)
+  (when (or (< core-n 0) (<= max-n 0) (< max-n core-n) (< keep-alive-ms 0))
+    (throw-jvm 'IllegalArgumentException jolt-nil)))
+;; newFixedThreadPool and newSingleThreadExecutor: N workers over a queue without
+;; a bound, and a keep-alive of 0, so a worker above a lowered core leaves as soon
+;; as it is idle.
+(define (make-fixed-executor n args)
+  (executor-check-sizes! n n 0)
+  (make-executor* "executor-service" n n 0 lbq-unbounded-capacity #f (pool-thread-factory args)))
+;; newScheduledThreadPool, newSingleThreadScheduledExecutor and the
+;; ScheduledThreadPoolExecutor constructor: N core workers, with the maximum and
+;; the keep-alive that constructor passes. The queue has no bound, so the pool
+;; stays at core whatever its maximum (executor-admit). The tag adds the three
+;; schedule methods.
+(define scheduled-pool-keep-alive-ms 10)   ; DEFAULT_KEEPALIVE_MILLIS
+(define (make-scheduled-executor n args)
+  (executor-check-sizes! n executor-unbounded-workers scheduled-pool-keep-alive-ms)
+  (let ((ex (make-executor* "scheduled-executor" n executor-unbounded-workers scheduled-pool-keep-alive-ms
+                            lbq-unbounded-capacity #f (pool-thread-factory args))))
+    (vector-set! (jhost-state ex) 23 (rejection-handler-in args))
+    ex))
 
 ;; The ThreadFactory argument of an Executors factory or a pool constructor, or
 ;; #f: anything answering newThread. (A RejectedExecutionHandler in the same
@@ -3577,9 +3623,11 @@
             (vector-set! (jhost-state t) 8 #f)     ; daemon off
             (vector-set! (jhost-state t) 9 5)      ; NORM_PRIORITY
             t)))))
-;; The ThreadFactory of a JDK pool built with FACTORY-ARGS: the one passed, or
-;; a fresh defaultThreadFactory.
+;; The ThreadFactory of a JDK pool built with ARGS after its sizes and queue: the
+;; one passed, or a fresh defaultThreadFactory. A nil there, factory or handler, is
+;; the JVM's NullPointerException.
 (define (pool-thread-factory args)
+  (when (memq jolt-nil args) (throw-jvm 'NullPointerException jolt-nil))
   (or (thread-factory-in args) (make-default-thread-factory)))
 
 ;; Claim a worker slot, or answer #f because the pool is at max. Called with the
@@ -3781,6 +3829,10 @@
   (when (or (vector-ref st 0) (fx=? 0 (vector-ref st 4)))
     (jolt-cv-wake! (vector-ref st 11)))
   #f)
+;; Does an idle worker's keep-alive count: is the pool above core, or
+;; allowCoreThreadTimeOut on?
+(define (executor-worker-timed? st)
+  (and (vector-ref st 8) (or (vector-ref st 19) (fx>? (vector-ref st 4) (vector-ref st 6)))))
 ;; The next task for this worker, or #f meaning it has exited — because the pool
 ;; is shut down and drained, or because this worker is above core and has been
 ;; idle for keep-alive. Runs with the mutex held, and only ever exits with the
@@ -3807,13 +3859,19 @@
              (lambda () (scheduled-future-run! sf st))))
           ((and (vector-ref st 0) (null? (vector-ref st 13)))
            (executor-worker-exit! st))                     ; shutdown + drained
-          ;; above core, or any worker once allowCoreThreadTimeOut is on
-          ((and (vector-ref st 8) (or (vector-ref st 19) (fx>? (vector-ref st 4) (vector-ref st 6))))
+          ;; The last worker stays past its keep-alive while a delayed task waits,
+          ;; since no other is there to time it (the JVM's getTask: wc > 1 || the
+          ;; queue is empty).
+          ((executor-worker-timed? st)
            (let ((dl (or deadline (mono-deadline (vector-ref st 8)))))
-             (cond ((mono-due? dl) (executor-worker-exit! st))   ; idle past keep-alive
+             (cond ((and (mono-due? dl)                    ; idle past keep-alive
+                         (or (null? (vector-ref st 13)) (fx>? (vector-ref st 4) 1)))
+                    (executor-worker-exit! st))
+                   ((mono-due? dl) (executor-idle-wait! st #f) (poll dl))
                    ((executor-idle-spin! st) (poll dl))
                    (else (executor-idle-wait! st dl) (poll dl)))))
-          ((executor-idle-spin! st) (poll deadline))
+          ;; the spin gives the mutex up, and the core size may have gone down then
+          ((or (executor-idle-spin! st) (executor-worker-timed? st)) (poll deadline))
           (else (executor-idle-wait! st #f) (poll deadline)))))
 ;; Before an untimed park, a short spin with the mutex RELEASED, watching the queue
 ;; depth and the shutdown flag: a burst of tasks (a fan-out, a submit/get loop)
@@ -4052,13 +4110,15 @@
   (jolt-throw (jolt-host-throwable
                "java.util.concurrent.RejectedExecutionException"
                "task rejected from executor: it is shut down")))
-;; A BOUNDED work queue (slot 5: a ThreadPoolExecutor built over an
-;; ArrayBlockingQueue or a bounded LinkedBlockingQueue, its capacity, or over a
-;; SynchronousQueue, 0) admits a task the way the JVM's execute does: into the
-;; queue while it has room, else onto a new thread while the pool is below its
-;; maximum, else to the rejection handler. Called under the queue mutex, before
-;; the task is queued. Answers queue, spawn (the slot is already claimed), full,
-;; or default for an unbounded queue, which keeps the growth rule below.
+;; A pool whose work queue has a capacity (slot 5: what an ArrayBlockingQueue or a
+;; LinkedBlockingQueue holds, 0 for a SynchronousQueue) admits a task the way the
+;; JVM's execute does: into the queue while it has room, else onto a new thread
+;; while the pool is below its maximum, else to the rejection handler. So over a
+;; queue without a bound the pool never grows past core, whatever its maximum.
+;; Called under the queue mutex, before the task is queued. Answers queue, spawn
+;; (the slot is already claimed), full, or default: for a pool that hands its tasks
+;; over (slot 5 #f: a cached pool, a ForkJoinPool), which grows by the rule in
+;; executor-queue-job!, and for the caller's own queue (executor-add-own!).
 ;;
 ;; "Room" counts only the tasks no taker is on its way to: a queued task an idle
 ;; or starting worker will take is the JVM's handoff, not an occupied slot. So a
@@ -4071,7 +4131,7 @@
       ;; below core: a task starts a core worker whoever is idle, as execute()
       ;; does on the JVM
       ((and (fx<? (vector-ref st 4) (vector-ref st 6)) (executor-claim-worker! st)) 'direct)
-      ((or (not cap) (>= cap executor-unbounded-workers)) 'default)
+      ((or (not cap) (executor-own-queue st)) 'default)
       (else
         (let ((waiting (fx- (fx+ (vector-ref st 10) 1) (fx+ (vector-ref st 9) (vector-ref st 12)))))
           (cond ((fx<=? waiting cap)
@@ -4090,6 +4150,11 @@
     (if h
         (record-method-dispatch h "rejectedExecution" (list->cseq (list job self)))
         (executor-rejected-throw self))))
+;; A task given to a pool that has shut down: its handler's, or refused.
+(define (executor-reject-shut! self job)
+  (if (vector-ref (jhost-state self) 23)
+      (executor-reject-to-handler! self job)
+      (executor-reject-task! (jhost-state self))))
 ;; Queue ENTRY (executor-entry), under the queue mutex, and answer spawn when a
 ;; worker has to be forked for it (outside the mutex) or #f. ADMIT is
 ;; executor-admit's answer.
@@ -4210,22 +4275,16 @@
       ((own) (executor-enqueue-own! self st entry))
       ((thread) (executor-start-task-thread! st vt))
       ((factory-thread) (executor-start-factory-task! st factory ibox job))
-      ((reject) (if (vector-ref st 23)
-                    (executor-reject-to-handler! self (executor-entry-rejected entry))
-                    (executor-reject-task! st)))
+      ((reject) (executor-reject-shut! self (executor-entry-rejected entry)))
       ((full) (executor-reject-to-handler! self (executor-entry-rejected entry)))
       (else (void)))))
-(let ((single (lambda args (make-executor* "executor-service" 1 1 #f #f #f (pool-thread-factory args))))
-      (fixed  (lambda (n . args)
-                (let ((n (max 1 (jnum->exact n))))
-                  (make-executor* "executor-service" n n #f #f #f (pool-thread-factory args)))))
-      ;; the two scheduled factories: the same fixed pools under the tag that
-      ;; answers schedule (jolt-hgjo). newSingleThreadScheduledExecutor's class
-      ;; is a private delegating wrapper on the JVM, which jolt does not model —
-      ;; it reports the pool it wraps, as newSingleThreadExecutor already does.
-      (scheduled-single (lambda args (make-scheduled-executor 1 #f (pool-thread-factory args))))
-      (scheduled-fixed  (lambda (n . args)
-                          (make-scheduled-executor (max 1 (jnum->exact n)) #f (pool-thread-factory args))))
+(let ((single (lambda args (make-fixed-executor 1 args)))
+      (fixed  (lambda (n . args) (make-fixed-executor (jnum->exact n) args)))
+      ;; newSingleThreadScheduledExecutor's class is a private delegating wrapper
+      ;; on the JVM, which jolt does not model: it reports the pool it wraps, as
+      ;; newSingleThreadExecutor does.
+      (scheduled-single (lambda args (make-scheduled-executor 1 args)))
+      (scheduled-fixed  (lambda (n . args) (make-scheduled-executor (jnum->exact n) args)))
       ;; cached: UNBOUNDED on the JVM, (0, Integer.MAX_VALUE, 60s,
       ;; SynchronousQueue), so a burst of n concurrent tasks gets n threads. This
       ;; was one fixed 32-worker pool, which meant task 33 of a burst did not start
@@ -4271,8 +4330,20 @@
 ;; restoring a snapshot). A worker starts with none, but a ThreadFactory's thread
 ;; may have bound some around the worker, and a task its caller runs
 ;; (CallerRunsPolicy) sees the caller's.
-(define (executor-submit self thunk*)
-  (let ((fut (make-j-future)) (thunk (runnable->thunk thunk*)))
+;;
+;; submit(task), and submit(runnable, result), whose Future answers RESULT once
+;; the task has run.
+(define executor-submit
+  (case-lambda
+    ((self task) (executor-submit-thunk self (executor-task-thunk task)))
+    ((self task result)
+     (let ((run (executor-task-thunk (jolt-checkcast "java.lang.Runnable" task))))
+       (executor-submit-thunk self (lambda () (jolt-invoke run) result))))))
+(define (executor-task-thunk task)
+  (when (jolt-nil? task) (throw-jvm 'NullPointerException jolt-nil))
+  (runnable->thunk task))
+(define (executor-submit-thunk self thunk)
+  (let ((fut (make-j-future)))
     (executor-enqueue! self (lambda () (j-future-complete! fut thunk)) fut)
     fut))
 (define (executor-task-list tasks)
@@ -4293,7 +4364,7 @@
 (register-host-methods! "executor-service"
   (list (cons "submit" executor-submit)
         (cons "execute" (lambda (self thunk*)
-          (let ((thunk (runnable->thunk thunk*)))
+          (let ((thunk (executor-task-thunk thunk*)))
             ;; A task's throw is NOT caught here: on the JVM it ends the worker
             ;; running it, goes to that thread's uncaught-exception handler, and
             ;; the pool starts a replacement (executor-worker-loop*).
@@ -4455,10 +4526,8 @@
 ;; (ThreadPoolExecutor. 1 1 keepAlive unit (ArrayBlockingQueue. n)) plus
 ;; FutureTask. ArrayBlockingQueue is a real bounded blocking queue (fiber-aware
 ;; through jolt-cv-wait); FutureTask a run-once future; the ThreadPoolExecutor
-;; ctor builds on make-executor* above, sized by maximumPoolSize, its queue
-;; argument contributing capacity to .getQueue's view. Tasks flow through the
-;; executor's own unbounded queue — the JVM REJECTS a submit when the bounded
-;; queue is full, jolt queues it; that is the deliberate divergence here.
+;; ctor builds on make-executor* above, its queue argument giving the kind and the
+;; capacity of the pool's work queue (executor-admit).
 ;;
 ;; abq state: #(capacity mutex cond queue-pair count); queue-pair is (out . in)
 ;; like the executor's. One condition serves takers and putters (broadcast). The
@@ -4968,52 +5037,46 @@
         (else x)))
 
 ;; ThreadPoolExecutor ctor: (core max keepAlive unit [queue] [factory]
-;; [handler]) — core, max and keepAlive all reach the pool now that the pool can
-;; grow and retire; a factory decides each worker's daemon flag and name
+;; [handler]). A factory decides each worker's daemon flag and name
 ;; (executor-spawn-worker!), and a handler is where a rejected task goes
-;; (executor-reject-to-handler!). The workers up to core are eager, the rest
-;; appear as tasks arrive, and an above-core worker retires after keepAlive.
+;; (executor-reject-to-handler!). An above-core worker retires after keepAlive.
 ;;
-;; The work queue's CAPACITY is honoured: over an ArrayBlockingQueue, a bounded
-;; LinkedBlockingQueue or a SynchronousQueue (capacity 0, a direct handoff) the
-;; pool grows only once the queue is full and rejects past its maximum, as the
-;; JVM's does (executor-admit). Those queues' objects are not the one the pool
-;; uses; .getQueue answers a view of the pool's own. A PriorityBlockingQueue is
-;; used itself, since its order is the point (executor-own-queue).
-;;
-;; WHEN a thread past core appears over an UNBOUNDED queue is the one place this
-;; still diverges, and it diverges in the direction of the caller's stated
-;; maximum: the JVM grows only once the work queue is FULL, so a TPE with an
-;; unbounded queue never passes core at all. Growing on the handoff test instead
-;; means max means what it says. (Over a PriorityBlockingQueue the pool stays at
-;; core, as the JVM's does.) The pool is at least 1 for the same reason as
-;; newFixedThreadPool: a pool with no worker runs nothing.
+;; The pool grows past core only once the work queue is full, and rejects past its
+;; maximum, as the JVM's does (executor-admit): over a SynchronousQueue (capacity
+;; 0, a direct handoff) at once, over an unbounded LinkedBlockingQueue never. The
+;; queue's object is not the one the pool uses; .getQueue answers a view of the
+;; pool's own. A PriorityBlockingQueue is used itself, since its order is the
+;; point (executor-own-queue). Without a queue, which the JVM has no constructor
+;; for, the pool grows as a cached one does.
 (define (rejection-handler-arg x)
   (and (not (jolt-nil? x)) (not (procedure? x))
        (or (iface-method x "rejectedExecution" 3)
            (and (jhost? x) (host-method-ref (jhost-tag x) "rejectedExecution")))
        x))
+(define (rejection-handler-in args)
+  (let loop ((as args))
+    (cond ((null? as) #f)
+          ((rejection-handler-arg (car as)) => values)
+          (else (loop (cdr as))))))
 (for-each (lambda (nm) (register-class-ctor! nm
             (lambda (core-n max-n . rest)
-              (let* ((q (and (>= (length rest) 3) (list-ref rest 2)))
-                     (cap (cond ((not q) #f)
-                                ((abq? q) (vector-ref (jhost-state q) 0))
-                                ((sync-queue? q) 0)
-                                (else #f)))
-                     (opts (if (>= (length rest) 3) (cdddr rest) '()))
-                     (handler (let loop ((as opts))
-                                (cond ((null? as) #f)
-                                      ((rejection-handler-arg (car as)) => values)
-                                      (else (loop (cdr as))))))
-                     (max-n (max 1 (jnum->exact max-n)))
-                     (core-n (min max-n (max 0 (jnum->exact core-n))))
+              (let* ((core-n (jnum->exact core-n))
+                     (max-n (jnum->exact max-n))
                      ;; #f only when the ctor was called without them at all; a
                      ;; keepAlive of 0 is the JVM's "retire the moment you are
                      ;; idle" and stays 0.
                      (keep (and (>= (length rest) 2) (tu->ms (car rest) (cadr rest))))
+                     (q (begin (executor-check-sizes! core-n max-n (or keep 0))
+                               (and (>= (length rest) 3) (list-ref rest 2))))
+                     (cap (cond ((not q) #f)
+                                ((jolt-nil? q) (throw-jvm 'NullPointerException jolt-nil))
+                                ((abq? q) (vector-ref (jhost-state q) 0))
+                                ((sync-queue? q) 0)
+                                (else lbq-unbounded-capacity)))
+                     (opts (if (>= (length rest) 3) (cdddr rest) '()))
                      (ex (make-executor* "executor-service" core-n max-n keep cap
                                          #f (pool-thread-factory opts))))
-                (vector-set! (jhost-state ex) 23 handler)
+                (vector-set! (jhost-state ex) 23 (rejection-handler-in opts))
                 ;; getQueue answers as the class of the queue the caller passed
                 (vector-set! (jhost-state ex) 25
                   (cond ((not q) "executor-queue-view")
@@ -5112,9 +5175,10 @@
         (cons "isEmpty" (lambda (self) (fx=? 0 (executor-queue-depth (vector-ref (jhost-state self) 0)))))
         (cons "remainingCapacity" (lambda (self)
           (let* ((ex (vector-ref (jhost-state self) 0))
-                 (cap (if (string=? (jhost-tag self) "executor-queue-view-sync")
-                          0
-                          (vector-ref (jhost-state ex) 5))))
+                 (cap (cond ((string=? (jhost-tag self) "executor-queue-view-sync") 0)
+                            ;; a DelayedWorkQueue has room whatever it holds
+                            ((string=? (jhost-tag self) "executor-queue-view-delayed") #f)
+                            (else (vector-ref (jhost-state ex) 5)))))
             (if cap (max 0 (- cap (executor-queue-depth ex))) 2147483647))))
         ;; the work queue's tasks, head first, as the caller handed them over
         ;; (executor-queued-tasks): a snapshot, as the JVM's weakly consistent
@@ -5189,7 +5253,7 @@
                     (let ((old (vector-ref st 6)))
                       (vector-set! st 6 n)
                       (jolt-cv-wake! (vector-ref st 3))
-                      (let loop ((k (min (max 0 (- n old)) (max 0 (- n (vector-ref st 4))) (executor-queued st))) (got 0))
+                      (let loop ((k (min (max 0 (- n old)) (max 0 (- n (vector-ref st 4))) (executor-queue-depth self))) (got 0))
                         (if (and (> k 0) (executor-claim-worker! st))
                             (loop (- k 1) (+ got 1))
                             got))))))
@@ -5366,29 +5430,33 @@
                   ;; place, which would break the list's order
                   ((memq sf (vector-ref pool-st 13)) (void))
                   (else (sf-advance! sf) (executor-delayed-add! pool-st sf))))))))))
-;; The three methods' shared entry: reject after shutdown (the JVM's delayedExecute
-;; does, with the same AbortPolicy exception submit gets), else build the future
-;; under the mutex — its sequence number is the pool's counter — and queue it. A
-;; negative delay is now, as on the JVM; a nil task is its NullPointerException.
+;; The three methods' shared entry: build the future under the mutex — its
+;; sequence number is the pool's counter — and queue it, or after shutdown reject
+;; it as the JVM's delayedExecute does; a handler that does not throw leaves the
+;; caller a future nothing runs. A negative delay is now, as on the JVM; a nil task
+;; is its NullPointerException.
 (define (executor-schedule! self task delay unit period-ms)
   (when (jolt-nil? task) (throw-jvm (quote NullPointerException) jolt-nil))
   (let* ((st (jhost-state self))
          (thunk (carry-load-record (runnable->thunk task)))
          (due (mono-deadline (max 0 (tu->ms delay unit))))
          (spawn? #f)
+         (open? #f)
          (sf (jolt-with-mutex (vector-ref st 2)
-               (and (not (vector-ref st 0))
-                    (let ((sf (make-scheduled-future thunk due period-ms (vector-ref st 15) st)))
-                      (vector-set! st 15 (fx+ (vector-ref st 15) 1))
-                      (executor-delayed-add! st sf)
-                      ;; the JVM's ensurePrestart: a core worker to time it, or
-                      ;; one worker for a pool of core 0
-                      (set! spawn? (and (or (fx<? (vector-ref st 4) (vector-ref st 6))
-                                            (fx=? 0 (vector-ref st 4)))
-                                        (executor-claim-worker! st)))
-                      sf)))))
+               (let ((sf (make-scheduled-future thunk due period-ms (vector-ref st 15) st)))
+                 (vector-set! st 15 (fx+ (vector-ref st 15) 1))
+                 (unless (vector-ref st 0)
+                   (set! open? #t)
+                   (executor-delayed-add! st sf)
+                   ;; the JVM's ensurePrestart: a core worker to time it, or
+                   ;; one worker for a pool of core 0
+                   (set! spawn? (and (or (fx<? (vector-ref st 4) (vector-ref st 6))
+                                         (fx=? 0 (vector-ref st 4)))
+                                     (executor-claim-worker! st))))
+                 sf))))
     (when spawn? (executor-spawn-worker! st))
-    (or sf (executor-reject-task! st))))
+    (unless open? (executor-reject-shut! self sf))
+    sf))
 ;; The period, validated on the amount as GIVEN (the JVM throws a bare
 ;; IllegalArgumentException for period <= 0) and floored at the clock's 1ms after
 ;; conversion; SIGN is +1 for fixed-rate and -1 for fixed-delay.
@@ -5538,12 +5606,9 @@
                      (cons "defaultForkJoinWorkerThreadFactory" fj-default-factory))))
   (for-each (lambda (nm) (register-class-statics! nm statics))
             '("ForkJoinPool" "java.util.concurrent.ForkJoinPool")))
-;; ScheduledThreadPoolExecutor ctor: (corePoolSize [factory] [handler]) — at least
-;; one worker, as every pool here (a pool with no worker runs nothing; the JVM's
-;; ensurePrestart starts one on demand for core 0).
+;; ScheduledThreadPoolExecutor ctor: (corePoolSize [factory] [handler]).
 (for-each (lambda (nm) (register-class-ctor! nm
-            (lambda (core-n . rest)
-              (make-scheduled-executor (max 1 (jnum->exact core-n)) #f (pool-thread-factory rest)))))
+            (lambda (core-n . rest) (make-scheduled-executor (jnum->exact core-n) rest))))
           '("ScheduledThreadPoolExecutor" "java.util.concurrent.ScheduledThreadPoolExecutor"))
 ;; The future's own members over the j-future's: Delayed's getDelay (remaining
 ;; time in UNIT, negative once overdue, truncated toward zero as TimeUnit.convert

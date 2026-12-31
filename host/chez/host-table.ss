@@ -1178,7 +1178,6 @@
   (lambda (x)
     (cond
       ((scoll? x) (scoll-copy x))
-      ((vtable? x) (make-vtable (vtable-tag-key x) (vtable-tag x) (vtable-m x)))
       ((htable? x)
         (let ((h (make-hashtable string-hash string=?)))
           (vector-for-each (lambda (k) (hashtable-set! h k (hashtable-ref (htable-h x) k #f)))
@@ -1188,11 +1187,12 @@
 (define %ht-with-meta jolt-with-meta)
 (set! jolt-with-meta
   (lambda (x m)
-    (if (htable? x)
-        (let ((c (meta-copy x)))
-          (if (jolt-nil? m) (meta-table-del! c) (meta-table-set! c m))
-          c)
-        (%ht-with-meta x m))))
+    (cond ((vtable? x) (with-meta-cast-throw x))   ; a java.time value is no IObj
+          ((htable? x)
+           (let ((c (meta-copy x)))
+             (if (jolt-nil? m) (meta-table-del! c) (meta-table-set! c m))
+             c))
+          (else (%ht-with-meta x m)))))
 ;; the clojure.core var was def-var!'d in natives-meta.ss to the prior closure; user
 ;; with-meta resolves the var, so re-bind it after the set! (cf. disj above).
 (def-var! "clojure.core" "with-meta" jolt-with-meta)

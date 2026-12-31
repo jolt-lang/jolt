@@ -818,6 +818,8 @@ check '(do (require (quote jolt.nrepl)) (let [sent (atom [])] ((var jolt.nrepl/b
 # middleware has (jolt-lang/nrepl#27's wrap-utf8 marks a request it decoded,
 # and that one is taken as it is)
 check '(do (require (quote jolt.nrepl)) (create-ns (quote nr-ütf)) (intern (quote nr-ütf) (quote café-x) 1) (let [w (fn [s] (String. (.getBytes s "UTF-8") "ISO-8859-1")) c (fn [req] (let [sent (atom [])] ((var jolt.nrepl/built-in-handler) (assoc req "op" "completions" :reply #(swap! sent conj %))) (mapv #(get % "candidate") (get (first @sent) "completions"))))] [(c {"prefix" (w "café") "ns" (w "nr-ütf")}) (c {"prefix" "café" "ns" "nr-ütf" :nrepl.middleware.utf8/decoded true})]))' '[["café-x"] ["café-x"]]'
+# a prefix with a dot in it completes to a class's full name, once
+check '(do (require (quote jolt.nrepl)) (jolt.nrepl/completions "java.io.FileR" "user"))' '[{"candidate" "java.io.FileReader", "type" "class"}]'
 nsm="$(mktemp -d)"
 mkdir -p "$nsm/src/nsm"
 printf '{:paths ["src"]}\n' > "$nsm/deps.edn"

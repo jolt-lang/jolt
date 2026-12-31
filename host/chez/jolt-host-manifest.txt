@@ -122,6 +122,7 @@ file-mtime
 files-digest
 final-field?
 find-var
+intern-var
 fn-form-parse
 form-bigdec-source
 form-bigdec-value-source

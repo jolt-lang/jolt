@@ -10,7 +10,7 @@
 ;
 ; Also exposes the counter/registry API the internal clojure-test-suite harness
 ; uses (reset-report!, run-registered, n-pass/n-fail/n-error, failures), so this
-; is a drop-in superset.
+; is a drop-in superset. That API is ^:no-doc, which keeps it out of the reference.
 
 (ns clojure.test
   (:require [clojure.string :as str]
@@ -19,10 +19,10 @@
 
 ;; --- state -----------------------------------------------------------------
 
-(def counters (atom {:test 0 :pass 0 :fail 0 :error 0 :fails []}))
-(def jolt-report counters)                ;; alias used by the suite harness
-(def ctx-stack (atom []))
-(def registry (atom []))                ;; [{:name sym :fn thunk}]
+(def ^:no-doc counters (atom {:test 0 :pass 0 :fail 0 :error 0 :fails []}))
+(def ^:no-doc jolt-report counters)                ;; alias used by the suite harness
+(def ^:no-doc ctx-stack (atom []))
+(def ^:no-doc registry (atom []))                ;; [{:name sym :fn thunk}]
 
 ;; clojure.test/*testing-vars* — the stack of vars under test. Real clojure.test
 ;; binds it around each test var; test.check's default reporter reads it, so a
@@ -42,7 +42,7 @@
 ;; The reference computes :file/:line with a stack walk in do-report; jolt has no
 ;; walk, so `is` reads the reader metadata (line/column always, :file when the
 ;; form came from a required file) and do-report merges it into :fail/:error maps.
-(def ^:dynamic *report-pos* nil)
+(def ^:dynamic ^:no-doc *report-pos* nil)
 
 ;; Where test reporting goes. A library that captures test output binds this and
 ;; wraps its printing in with-test-out — test.check's clojure-test integration
@@ -68,7 +68,7 @@
    :added "1.1"}
  *stack-trace-depth* nil)
 
-(defn reset-report! []
+(defn ^:no-doc reset-report! []
   (reset! counters {:test 0 :pass 0 :fail 0 :error 0 :fails []})
   (reset! ctx-stack [])
   (reset! registry [])
@@ -85,7 +85,7 @@
 ;; Message of a thrown value: ex-info's message, else a raw host condition's text
 ;; (ex-message is nil for those), else its printed form — so a crash is never
 ;; reported with a blank message.
-(defn err-text [e]
+(defn ^:no-doc err-text [e]
   (or (ex-message e)
       (jolt.host/condition-message e)
       (str e)))
@@ -166,8 +166,8 @@
   (when (global-tally?)
     (swap! counters update k (fnil inc 0))))
 
-(defn inc-pass! [] (when (global-tally?) (swap! counters update :pass inc)))
-(defn fail! [m]
+(defn ^:no-doc inc-pass! [] (when (global-tally?) (swap! counters update :pass inc)))
+(defn ^:no-doc fail! [m]
   (let [line (str (ctx-str) (when (or (seq *testing-contexts*) (seq @ctx-stack)) " ") "FAIL: " (report-line m))]
     (when (global-tally?)
       (swap! counters (fn [r] (-> r (update :fail inc) (update :fails conj line)))))
@@ -177,7 +177,7 @@
       (when-let [message (:message m)] (println message))
       (println "expected:" (pr-str (:expected m)))
       (println "  actual:" (pr-str (:actual m))))))
-(defn err! [m]
+(defn ^:no-doc err! [m]
   (let [line (str (ctx-str) (when (or (seq *testing-contexts*) (seq @ctx-stack)) " ") "ERROR: " (report-line m))]
     (when (global-tally?)
       (swap! counters (fn [r] (-> r (update :error inc) (update :fails conj line)))))
@@ -192,10 +192,10 @@
           (stack/print-cause-trace actual *stack-trace-depth*)
           (prn actual))))))
 
-(defn n-pass [] (:pass @counters))
-(defn n-fail [] (:fail @counters))
-(defn n-error [] (:error @counters))
-(defn failures [] (:fails @counters))
+(defn ^:no-doc n-pass [] (:pass @counters))
+(defn ^:no-doc n-fail [] (:fail @counters))
+(defn ^:no-doc n-error [] (:error @counters))
+(defn ^:no-doc failures [] (:fails @counters))
 
 
 ;; clojure.test/report multimethod. Every line the runner prints goes through
@@ -604,7 +604,7 @@
         (fn [] (doseq [t (get by-ns n)] (run-one t))))))
   nil)
 
-(defn run-registered [] (run-selected nil))
+(defn ^:no-doc run-registered [] (run-selected nil))
 
 ;; A namespace's test-ns-hook, which test-ns calls instead of testing its vars.
 (defn- ns-hook [ns-sym]

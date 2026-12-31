@@ -237,7 +237,12 @@
 
 ;; ── Flags in force ────────────────────────────────────────────────────────────
 
-;; The parser carries the flags in force as a list of these symbols.
+;; The parser carries the flags in force as a list of these symbols, whose bits are
+;; the constants of java.util.regex.Pattern.
+(define flag-symbol-bits
+  '((unix-lines . 1) (case-insensitive . 2) (comments . 4) (multi-line . 8) (single-line . 32)
+    (unicode-case . 64) (canon-eq . 128) (unicode-class . 256)))
+(define (flags->bits flags) (apply + (map (lambda (f) (cdr (assq f flag-symbol-bits))) flags)))
 (define (flag-letter-symbols c)
   (case c
     ((#\i) '(case-insensitive))
@@ -250,8 +255,9 @@
     ;; \B so far; \w \d \s and the POSIX names stay ASCII under it
     ;; (known-divergences.edn)
     ((#\U) '(unicode-class unicode-case))
-    ;; x is x-strip's, and has been applied; c (CANON_EQ) has no effect here
-    (else '())))
+    ;; x is x-strip's, and has been applied; c has no effect here
+    ((#\x) '(comments))
+    (else '(canon-eq))))
 
 ;; The flags in force after a flag group: the letters before its "-" are added
 ;; and then those after it taken out (Pattern.addFlag, then subFlag), so a letter
@@ -1287,13 +1293,18 @@
 ;; "Unclosed group" — \c having eaten the backslash that opened the quote.  A
 ;; parser that reads a different string from the one that was checked can always
 ;; be talked into contradicting it, so it no longer reads a different string.
-(define (java-pattern->sre source)
+;;
+;; → (values sre flags), the flags in force at its end, which is what
+;; Pattern.flags answers.
+(define (java-pattern-parse source)
   (let*-values (((qe) (jsc-qe-rewrite source))
                 ((source index-map) (x-strip qe)))
     (java-syntax-check-stripped qe source index-map)
     (let ((refs (make-group-refs)))
-      (let-values (((sre _end) (parse-expr source 0 (string-length source) '() refs)))
-        (drop-missing-refs sre refs)))))
+      (let-values (((sre _end flags) (parse-expr source 0 (string-length source) '() refs)))
+        (values (drop-missing-refs sre refs) flags)))))
+(define (java-pattern->sre source)
+  (let-values (((sre _) (java-pattern-parse source))) sre))
 
 ;; ── Capturing groups and the references to them ───────────────────────────────
 
@@ -1336,13 +1347,13 @@
 
 ;; An unscoped flag group sets the flags for the rest of the group it stands in,
 ;; the alternatives after its own included, so they are carried from one to the
-;; next; the caller's flags are what they were.
+;; next; the caller's flags are what they were. → (values sre next flags)
 (define (parse-expr src i end flags refs)
   (let loop ((i i) (flags flags) (alts '()))
     (let-values (((sre i flags) (parse-seq src i end flags refs)))
       (if (and (< i end) (char=? (string-ref src i) #\|))
           (loop (+ i 1) flags (cons sre alts))
-          (values (if (null? alts) sre `(or ,@(reverse (cons sre alts)))) i)))))
+          (values (if (null? alts) sre `(or ,@(reverse (cons sre alts)))) i flags)))))
 
 ;; ── parse-seq: concatenation ──────────────────────────────────────────────────
 
@@ -1896,7 +1907,7 @@
 
 ;; The body from i to the group's ), as WRAP makes it → (values sre next).
 (define (parse-group-body src i end flags refs wrap)
-  (let-values (((sre i2) (parse-expr src i end flags refs)))
+  (let-values (((sre i2 _) (parse-expr src i end flags refs)))
     (if (and (< i2 end) (char=? (string-ref src i2) #\)))
         (values (wrap sre) (+ i2 1))
         (java-re-error "Unclosed group" end))))

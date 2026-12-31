@@ -52,7 +52,11 @@
       (doto (java.text.SimpleDateFormat. "yyyy-MM-dd'T'HH:mm:ss")
         (.setTimeZone (java.util.TimeZone/getTimeZone "GMT"))))))
 
-(def parse-timestamp
+;; the RFC3339 shape, each part after the year with those before it
+(def ^:private timestamp
+  #"(\d\d\d\d)(?:-(\d\d)(?:-(\d\d)(?:[T](\d\d)(?::(\d\d)(?::(\d\d)(?:[.](\d+))?)?)?)?)?)?(?:[Z]|([-+])(\d\d):(\d\d))?")
+
+(defn parse-timestamp
   "Parse a string containing an RFC3339-like timestamp.
 
   The function new-instant is called with the following arguments.
@@ -75,25 +79,24 @@
 
   Unlike RFC3339: only the timestamp format is parsed, trailing components may be
   elided, and a missing time-offset is treated as +00:00."
-  (let [timestamp #"(\d\d\d\d)(?:-(\d\d)(?:-(\d\d)(?:[T](\d\d)(?::(\d\d)(?::(\d\d)(?:[.](\d+))?)?)?)?)?)?(?:[Z]|([-+])(\d\d):(\d\d))?"]
-    (fn [new-instant cs]
-      (if-let [[_ years months days hours minutes seconds fraction
-                offset-sign offset-hours offset-minutes]
-               (re-matches timestamp cs)]
-        (new-instant
-         (parse-int years)
-         (if-not months 1 (parse-int months))
-         (if-not days 1 (parse-int days))
-         (if-not hours 0 (parse-int hours))
-         (if-not minutes 0 (parse-int minutes))
-         (if-not seconds 0 (parse-int seconds))
-         (if-not fraction 0 (parse-int (zero-fill-right fraction 9)))
-         (cond (= "-" offset-sign) -1
-               (= "+" offset-sign) 1
-               :else 0)
-         (if-not offset-hours 0 (parse-int offset-hours))
-         (if-not offset-minutes 0 (parse-int offset-minutes)))
-        (fail (str "Unrecognized date/time syntax: " cs))))))
+  [new-instant cs]
+  (if-let [[_ years months days hours minutes seconds fraction
+            offset-sign offset-hours offset-minutes]
+           (re-matches timestamp cs)]
+    (new-instant
+     (parse-int years)
+     (if-not months 1 (parse-int months))
+     (if-not days 1 (parse-int days))
+     (if-not hours 0 (parse-int hours))
+     (if-not minutes 0 (parse-int minutes))
+     (if-not seconds 0 (parse-int seconds))
+     (if-not fraction 0 (parse-int (zero-fill-right fraction 9)))
+     (cond (= "-" offset-sign) -1
+           (= "+" offset-sign) 1
+           :else 0)
+     (if-not offset-hours 0 (parse-int offset-hours))
+     (if-not offset-minutes 0 (parse-int offset-minutes)))
+    (fail (str "Unrecognized date/time syntax: " cs))))
 
 ;;; Verification of the extra-grammatical restrictions from RFC3339.
 
@@ -189,19 +192,22 @@
        (instant-ms years months days hours minutes seconds (quot nanoseconds 1000000)
                    offset-sign offset-hours offset-minutes)))
 
-(def read-instant-date
+(defn read-instant-date
   "To read an instant as a java.util.Date, bind *data-readers* to a map with this
   var as the value for the 'inst key. The timezone offset will be used to convert
   into UTC."
-  (partial parse-timestamp (validated construct-date)))
+  [cs]
+  (parse-timestamp (validated construct-date) cs))
 
-(def read-instant-calendar
+(defn read-instant-calendar
   "To read an instant as a java.util.Calendar, bind *data-readers* to a map with
   this var as the value for the 'inst key."
-  (partial parse-timestamp (validated construct-calendar)))
+  [cs]
+  (parse-timestamp (validated construct-calendar) cs))
 
-(def read-instant-timestamp
+(defn read-instant-timestamp
   "To read an instant as a java.sql.Timestamp, bind *data-readers* to a map with
   this var as the value for the 'inst key. The timezone offset will be used to
   convert into UTC."
-  (partial parse-timestamp (validated construct-timestamp)))
+  [cs]
+  (parse-timestamp (validated construct-timestamp) cs))

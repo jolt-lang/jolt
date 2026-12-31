@@ -227,6 +227,7 @@
   (list (cons "valueOf" (lambda (ch) (if (or (char? ch) (jsurr? ch)) ch (jolt-char ch))))))
 (register-class-statics! "String"
   (list (cons "valueOf" java-string-of)
+        (cons "valueOf(Object)" java-string-of)
         ;; the char[] overload a nil literal resolves to (records-interop.ss)
         (cons "valueOf([C)" (lambda (x)
                               (if (jolt-nil? x)
