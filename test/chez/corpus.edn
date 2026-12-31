@@ -1943,6 +1943,7 @@
   {:suite "clojure.core / leaf batch 2" :label "get-in missing" :expected ":nf" :actual "(get-in {:a 1} [:z :y] :nf)" :portability :common}
   {:suite "clojure.core / leaf batch 2" :label "get-in nil value present" :expected "nil" :actual "(get-in {:a {:b nil}} [:a :b] :nf)" :portability :common}
   {:suite "clojure.core / leaf batch 2" :label "get-in empty path" :expected "{:a 1}" :actual "(get-in {:a 1} [])" :portability :common}
+  {:suite "clojure.core / leaf batch 2" :label "a Reduced on a vector path ends the walk; the path can be any seq" :expected "[true nil 6 6 {:a 1}]" :actual "[(reduced? (get-in {:a (reduced {:b 1})} [:a :b])) (get-in {:a (reduced {:b 1})} '(:a :b)) (get-in {:a [5 {:b 6}]} [:a 1 :b]) (get-in {:a [5 {:b 6}]} (map identity [:a 1 :b])) (get-in {:a 1} nil)]"}
   {:suite "clojure.core / leaf batch 2" :label "memoize" :expected "2" :actual "(do (def c (atom 0)) (def f (memoize (fn [x] (swap! c inc) x))) (f 1) (f 1) (f 2) (deref c))" :portability :common}
   {:suite "clojure.core / leaf batch 2" :label "memoize caches nil" :expected "1" :actual "(do (def c (atom 0)) (def f (memoize (fn [x] (swap! c inc) nil))) (f 1) (f 1) (deref c))" :portability :common}
   {:suite "clojure.core / leaf batch 2" :label "partial" :expected "6" :actual "((partial + 1 2) 3)" :portability :common}

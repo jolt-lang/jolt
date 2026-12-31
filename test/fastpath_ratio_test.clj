@@ -377,6 +377,10 @@
 ;;                      Each row's reference is a fn as cheap called the same way:
 ;;                      1.0, 1.0, 1.7 and 1.1 after, 1.8, 1.9, 3.4 and 2.7 before.
 ;;
+;;   get-in-path        get-in of a vector path went through reduce, a closure and
+;;                      a seq of the path. It is a loop over the vector: 1.9x the
+;;                      nested gets after, 5.3x before.
+;;
 ;;   array-instance-hit (instance? java.io.Serializable bytes) built the array's
 ;;                      class name and walked the class graph on every call,
 ;;                      ~4x a String hit. The site reads a primitive array's kind
@@ -777,10 +781,13 @@
 (def ^:private gate-inst-n 1)
 (def ^:private gate-inst-bytes (byte-array 1))
 
-;; Number fns called the way library code calls them, as values, so no site of the
-;; compiler's own can answer. In a fn of its own, as judge-library-steps! is.
+;; Numbers and maps keyed by them, called the way library code calls them: as values,
+;; so no site of the compiler's own can answer. In a fn of its own, as
+;; judge-library-steps! is.
 (def ^:private gate-longs (vec (range 1 101)))
 (def ^:private gate-a-fn (fn [x] x))
+(def ^:private gate-nested {:a {:b {:c 1}}})
+(def ^:private gate-path [:a :b :c])
 (defn- judge-number-steps! []
   (judge! "inc-value"
           #(dotimes [_ 6000] (mapv identity gate-longs))
@@ -798,7 +805,11 @@
     (judge! "fn-value"
             #(dotimes [_ 600000] (string? f))
             #(dotimes [_ 600000] (fn? f))
-            1.8)))
+            1.8))
+  (judge! "get-in-path"
+          #(let [m gate-nested] (dotimes [_ 200000] (get (get (get m :a) :b) :c)))
+          #(let [m gate-nested p gate-path] (dotimes [_ 200000] (get-in m p)))
+          3.0))
 
 ;; In a fn of its own: try-deep's reading depends on how much stack -main's frame
 ;; takes above it (1.74 -> 2.95 on x86 CI with these rows written there).

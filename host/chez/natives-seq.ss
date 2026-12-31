@@ -815,6 +815,7 @@
 (def-var! "clojure.core" "partition" jolt-partition)
 (def-var! "clojure.core" "sort" jolt-sort)
 (def-var! "clojure.core" "identical?" jolt-identical?-fn)
+(def-var! "clojure.core" "get-in" jolt-get-in)            ; seq.ss
 
 ;; rseq: vectors + sorted colls only (Clojure), the reverse of the ascending seq.
 ;; Clojure's contract is explicit that this is CONSTANT time ("Returns, in

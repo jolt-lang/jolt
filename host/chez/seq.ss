@@ -3933,6 +3933,34 @@
        (jolt-apply* f (reverse (cdr r)) (car r))))))
 
 ;; ============================================================================
+;; get-in — a path of keys without a reduce's dispatch on what the path is
+;; ============================================================================
+;; The reference reduces get over KS, so a Reduced found on the way ends the walk of
+;; a vector's chunk and is the answer; a list is walked a key at a time, and so is any
+;; KS given a not-found value.
+(define get-in-absent (list 'absent))
+(define jolt-get-in
+  (case-lambda
+    ((m ks)
+     (if (pvec? ks)
+         (let ((n (pvec-cnt ks)))
+           (let walk ((m m) (idx 0))
+             (if (fx=? idx n)
+                 m
+                 (let ((v (jolt-get m (pvec-nth-in-range ks idx) jolt-nil)))
+                   (if (jolt-reduced? v) v (walk v (fx+ idx 1)))))))
+         (let walk ((m m) (s (jolt-seq ks)))
+           (if (jolt-nil? s)
+               m
+               (walk (jolt-get m (seq-first s) jolt-nil) (seq-step s))))))
+    ((m ks not-found)
+     (let walk ((m m) (s (jolt-seq ks)))
+       (if (jolt-nil? s)
+           m
+           (let ((v (jolt-get m (seq-first s) get-in-absent)))
+             (if (eq? v get-in-absent) not-found (walk v (seq-step s)))))))))
+
+;; ============================================================================
 ;; assoc-in / update-in — direct pvec index walk + single-descent pmap update
 ;; ============================================================================
 ;; Avoids per-call closure allocation, cseq destructuring of vector paths,
