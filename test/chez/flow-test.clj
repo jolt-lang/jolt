@@ -7,6 +7,7 @@
 (ns flow-test
   (:require [clojure.core.async :as async]
             [clojure.core.async.flow :as flow]
+            [clojure.core.async.flow.spi :as spi]
             [clojure.core.async.impl.dispatch :as dispatch]
             [jolt.fibers :as fib])
   (:import [java.util.concurrent Executor ExecutorService Future FutureTask
@@ -171,6 +172,30 @@
 
 (check-eq "the flow datafies" (map? (clojure.datafy/datafy g)) true)
 (check-eq "stop takes" (do (flow/stop g) true) true)
+
+;; A flow that does not get to start stops the processes it had started, whether a
+;; process throws as it starts or the fiber starting them is killed meanwhile.
+(doseq [how [:raise :kill]]
+  (let [told (promise) waiting (promise) go (promise)
+        launcher (fn [start] (reify spi/ProcLauncher
+                               (describe [_] {:ins {:in "x"}})
+                               (start [_ args] (start args))))
+        half (flow/create-flow
+              {:procs (array-map
+                       :first {:proc (launcher (fn [{:keys [ins]}]
+                                                 (future (deliver told (::flow/command (async/<!! (::flow/control ins)))))))}
+                       :second {:proc (launcher (fn [_]
+                                                  (deliver waiting true)
+                                                  @go
+                                                  (when (= how :raise) (throw (ex-info "no" {})))))})
+               :conns []})
+        fiber (fib/spawn #(flow/start half))]
+    @waiting
+    (when (= how :kill) (fib/kill! fiber (ex-info "killed" {})))
+    (deliver go true)
+    (check-eq (str "a flow that does not get to start is stopped, on " (name how))
+              [(try (fib/join fiber) (catch Throwable e (ex-message e))) (deref told 10000 :never)]
+              [(if (= how :raise) "no" "killed") ::flow/stop])))
 
 ;; --- scale: more :io processes than there are carriers or pool workers ------
 ;; The point of putting :io on fibers. Each process holds its carrier only while
