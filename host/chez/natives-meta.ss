@@ -45,10 +45,14 @@
 ;; every thread (the collections used to read this table on every op too — eight
 ;; threads doing assoc on their own maps ran 32x slower per thread than one).
 ;;
-;; A lock-free read of an eq-hashtable racing a locked writer is memory-safe (a
-;; resize re-threads the existing cells; a walker mid-chain lands in a valid
-;; chain and terminates) but it can MISS the key it is looking for while the
-;; buckets are being rebuilt, and a missed entry here is metadata silently
+;; A lock-free read of an eq-hashtable racing a locked writer is memory-safe as
+;; long as nothing is deleted (a resize re-threads the existing cells, so a walker
+;; mid-chain lands in a valid chain and terminates; a delete clears the link of the
+;; cell it takes out, and a walker on that cell faults). Nothing is deleted here: an
+;; entry goes with its key, and a copy that is to have no metadata has no entry.
+;;
+;; It can MISS the key it is looking for while the buckets are being rebuilt, though,
+;; and a missed entry here is metadata silently
 ;; dropped from a conj. So the read is a seqlock: meta-gen is odd while a writer
 ;; is inside and even otherwise, and a reader whose generation changed across
 ;; its lookup, or that saw an odd one, repeats the lookup under the mutex. The
@@ -69,11 +73,6 @@
   (jolt-with-mutex meta-table-mu
     (meta-gen-bump!) (memory-order-release)
     (hashtable-set! meta-table k v)
-    (memory-order-release) (meta-gen-bump!)))
-(define (meta-table-del! k)
-  (jolt-with-mutex meta-table-mu
-    (meta-gen-bump!) (memory-order-release)
-    (hashtable-delete! meta-table k)
     (memory-order-release) (meta-gen-bump!)))
 ;; Single-threaded (jolt-mt? #f, values.ss) there is no writer to race and the
 ;; plain lookup is the whole read; the fences and the generation check are for
@@ -330,7 +329,7 @@
      (if (eq? (jolt-meta x) m)
          x
          (let ((c (meta-copy x)))
-           (if (jolt-nil? m) (meta-table-del! c) (meta-table-set! c m))
+           (unless (jolt-nil? m) (meta-table-set! c m))
            c)))
     (else (with-meta-cast-throw x))))
 (define (with-meta-cast-throw x)
