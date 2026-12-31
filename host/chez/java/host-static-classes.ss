@@ -1755,11 +1755,16 @@
         ;; replace only touches a key that is already mapped — including one
         ;; mapped to nil, which is why this asks containsKey rather than reading
         ;; the value like putIfAbsent does.
-        (cons "replace" (lambda (self k v)
-          (if (hashtable-contains? (hm-tbl self) k)
-              (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
-                (hashtable-set! (hm-tbl self) k v) old)
-              jolt-nil)))
+        (cons "replace" (case-lambda
+          ((self k v)
+           (if (hashtable-contains? (hm-tbl self) k)
+               (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
+                 (hashtable-set! (hm-tbl self) k v) old)
+               jolt-nil))
+          ((self k old v)
+           (let ((cur (hashtable-ref (hm-tbl self) k hm-absent)))
+             (and (not (eq? cur hm-absent)) (objects-equals? cur old)
+                  (begin (hashtable-set! (hm-tbl self) k v) #t))))))
         (cons "forEach" (lambda (self f)
           (hm-walk self (lambda (k v) (jolt-fi-call f "accept" k v)))))
         ;; Map.replaceAll(BiFunction): every value becomes f(key, value); a key
@@ -2003,6 +2008,39 @@
         (drain-reader x)))
   jolt-nil)
 
+;; The mappings are in a ConcurrentHashMap on the JDK, which takes no null: how many of
+;; a method's leading arguments may not be one. remove(key, null) removes nothing.
+(define props-non-null
+  '(("get" . 1) ("getOrDefault" . 1) ("containsKey" . 1) ("containsValue" . 1) ("contains" . 1)
+    ("getProperty" . 1) ("remove" . 1) ("put" . 2) ("putIfAbsent" . 2) ("setProperty" . 2)
+    ("replace" . 3) ("computeIfAbsent" . 2) ("computeIfPresent" . 2) ("compute" . 2) ("merge" . 3)))
+(define (props-refusing-null n proc)
+  (make-arity-wrapper-procedure
+    (case-lambda
+      ((self a) (jutil-need-arg a) (proc self a))
+      ((self a b)
+       (jutil-need-arg a)
+       (when (fx>? n 1) (jutil-need-arg b))
+       (proc self a b))
+      ((self a b c)
+       (jutil-need-arg a)
+       (when (fx>? n 1) (jutil-need-arg b))
+       (when (fx>? n 2) (jutil-need-arg c))
+       (proc self a b c))
+      ((self . r) (apply proc self r)))
+    (procedure-arity-mask proc)
+    #f))
+;; What else changes a map does so in a System/getProperties through its own put and
+;; remove (Map's default methods, coll-defaults.ss), which send the change on.
+(define props-by-put
+  '("putIfAbsent" "replace" "replaceAll" "computeIfAbsent" "computeIfPresent" "compute" "merge"))
+(define (props-sending-on name proc)
+  (make-arity-wrapper-procedure
+    (lambda (self . args)
+      (apply (if (props-writethrough self) (cd-map-default name (length args)) proc) self args))
+    (procedure-arity-mask proc)
+    #f))
+
 ;; the System properties' writethrough table (host-static-methods.ss) is shared
 ;; with System/setProperty, so its writes take that table's mutex
 (define props-methods
@@ -2010,8 +2048,8 @@
     hashmap-methods
     (list
       (cons "load" props-load)
-      (cons "getProperty" (lambda (self k . dflt)
-                            (props-string-ref self k (if (pair? dflt) (car dflt) jolt-nil))))
+      (cons "getProperty" (case-lambda ((self k) (props-string-ref self k jolt-nil))
+                                       ((self k dflt) (props-string-ref self k dflt))))
       ;; setProperty delegates to put on the JVM, so it returns THIS object's
       ;; previous value and never the one it was shadowing in the defaults.
       (cons "setProperty" (lambda (self k v)
@@ -2021,6 +2059,14 @@
       (cons "put" (lambda (self k v)
                     (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
                       (props-put! self k v) old)))
+      (cons "putAll" (lambda (self m)
+                       (for-each (lambda (e)
+                                   (let ((k (jolt-nth e 0)) (v (jolt-nth e 1)))
+                                     (jutil-need-arg k)
+                                     (jutil-need-arg v)
+                                     (props-put! self k v)))
+                                 (jutil-map-arg-elems m))
+                       jolt-nil))
       (cons "remove" (letrec ((rm (case-lambda
                                     ((self k)
                                      (let ((old (hashtable-ref (hm-tbl self) k jolt-nil)))
@@ -2047,7 +2093,11 @@
             (lambda (self) (apply jolt-hash-set
                              (filter (lambda (k) (string? (props-string-ref self k #f)))
                                      (props-names self)))))
-      (cons "propertyNames" (lambda (self) (list->cseq (props-names self))))
+      (cons "propertyNames" (lambda (self) (seq-enumeration (list->cseq (props-names self)))))
+      ;; Hashtable's, over the object's own mappings
+      (cons "keys" (lambda (self) (seq-enumeration (list->cseq (hm-keys-ordered self)))))
+      (cons "elements" (lambda (self) (seq-enumeration (list->cseq (map-flat cdr (hm-pairs-ordered self))))))
+      (cons "contains" (cdr (assoc "containsValue" hashmap-methods)))
       (cons "clone" (lambda (self)
                       (let ((c (if (props-defaults self) (make-properties-jhost (props-defaults self)) (make-properties-jhost))))
                         (hm-copy-into-ordered! c self)
@@ -2068,7 +2118,12 @@
     (procedure-arity-mask proc)
     #f))
 (register-host-methods! "properties"
-  (map (lambda (m) (if (member (car m) props-synchronized) (cons (car m) (props-locked (cdr m))) m))
+  (map (lambda (m)
+         (let* ((name (car m))
+                (f (if (member name props-by-put) (props-sending-on name (cdr m)) (cdr m)))
+                (f (if (member name props-synchronized) (props-locked f) f))
+                (n (assoc name props-non-null)))
+           (cons name (if n (props-refusing-null (cdr n) f) f))))
        props-methods))
 (register-class-ctor! "Properties"
   (lambda args (apply make-properties-jhost args)))
@@ -2190,6 +2245,9 @@
             (if (hm-hashmap? m)
                 (map-flat (lambda (kv) (make-map-entry (car kv) (cdr kv))) (hm-pairs-ordered m))
                 (jutil-map-arg-elems m))))
+(define (chm-has-value? self v)
+  (when (jolt-nil? v) (chm-npe!))
+  (and (exists (lambda (kv) (objects-equals? v (cdr kv))) (hm-pairs-ordered self)) #t))
 ;; hashmap's methods, refusing a null key or value as ConcurrentHashMap does;
 ;; fixed arities, so a call allocates nothing for the check
 (register-host-methods! "chm"
@@ -2205,9 +2263,8 @@
                   (cons "get" (lambda (self k) (when (jolt-nil? k) (chm-npe!)) (hashtable-ref (hm-tbl self) k jolt-nil)))
                   (cons "getOrDefault" (lambda (self k d) (when (jolt-nil? k) (chm-npe!)) (hashtable-ref (hm-tbl self) k d)))
                   (cons "containsKey" (lambda (self k) (when (jolt-nil? k) (chm-npe!)) (if (hashtable-contains? (hm-tbl self) k) #t #f)))
-                  (cons "containsValue" (lambda (self v)
-                                          (when (jolt-nil? v) (chm-npe!))
-                                          (if (exists (lambda (kv) (objects-equals? v (cdr kv))) (hm-pairs-ordered self)) #t #f)))
+                  (cons "containsValue" chm-has-value?)
+                  (cons "contains" chm-has-value?)
                   (cons "mappingCount" (lambda (self) (hashtable-size (hm-tbl self))))
                   (cons "remove" (case-lambda
                                    ((self k) (when (jolt-nil? k) (chm-npe!))
@@ -2474,6 +2531,7 @@
 ;; Enumeration (a StringTokenizer, a reify) into a fresh ArrayList. Running
 ;; past the end is NoSuchElementException with no message, as the JDK's.
 (define (seq-enum-rest self) (vector-ref (jhost-state self) 0))
+(define (seq-enumeration c) (make-jhost "seq-enumeration" (vector (jolt-seq c))))
 (register-host-methods! "seq-enumeration"
   (list (cons "hasMoreElements" (lambda (self) (not (jolt-nil? (seq-enum-rest self)))))
         (cons "nextElement"

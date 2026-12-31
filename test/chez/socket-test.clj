@@ -1238,6 +1238,18 @@
           (do (.setProperty sys-props "jolt.socket.test.wt" "through")
               (System/getProperty "jolt.socket.test.wt"))
           "through")
+(check-eq "and so is a change by any other method of the object"
+          (do (doto (System/getProperties)
+                (.putAll {"jolt.wt.a" "1" "jolt.wt.b" "2" "jolt.wt.c" "3"})
+                (.putIfAbsent "jolt.wt.d" "4")
+                (.replace "jolt.wt.a" "10") (.replace "jolt.wt.b" "2" "20") (.replace "jolt.wt.b" "2" "21")
+                (.merge "jolt.wt.c" "0" (fn [a b] (str a b)))
+                (.computeIfAbsent "jolt.wt.e" (fn [_] "5")) (.computeIfPresent "jolt.wt.d" (fn [_ v] (str v v)))
+                (.compute "jolt.wt.f" (fn [_ v] (if v "?" "6"))))
+              (.computeIfPresent (System/getProperties) "jolt.wt.e" (fn [_ _] nil))
+              (.replaceAll (System/getProperties) (fn [k v] (if (= k "jolt.wt.f") "60" v)))
+              (mapv #(System/getProperty (str "jolt.wt." %)) "abcdef"))
+          ["10" "20" "30" "44" nil "60"])
 ;; the computed values are recomputed per call, not frozen at the first one.
 (check-eq "user.dir is current, not a frozen entry"
           (.getProperty (System/getProperties) "user.dir") (System/getProperty "user.dir"))

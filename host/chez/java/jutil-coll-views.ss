@@ -660,8 +660,13 @@
                                                   (jolt-fi-call f "accept" (jx-call self "next" '())) (loop)))
                                    jolt-nil))))
 (for-each (lambda (r)
-            (jx-class! (car r) (cadr r) '("java.util.Iterator"))
+            (jx-class! (car r) (cadr r) (cons "java.util.Iterator" (cddr r)))
             (register-host-methods! (car r) wv-iterator-methods)
+            ;; keys() and elements() answer the keys' and the values' iterator
+            (when (pair? (cddr r))
+              (register-host-methods! (car r)
+                (list (cons "hasMoreElements" (host-method-ref (car r) "hasNext"))
+                      (cons "nextElement" (host-method-ref (car r) "next")))))
             (jx-register! (car r) 'iter
                           ;; what is left: the pending entry, then the rest as they stand now
                           (lambda (it) (let* ((st (jhost-state it)) (t (hm-tbl (vector-ref st 0)))
@@ -673,8 +678,8 @@
                                                                  '() (walk->list (vector-ref st 1)))))
                                            (map project (if pending (cons pending rest) rest)))))
                           #f #f #f))
-          '(("jx-chm-key-itr" "java.util.concurrent.ConcurrentHashMap$KeyIterator")
-            ("jx-chm-value-itr" "java.util.concurrent.ConcurrentHashMap$ValueIterator")
+          '(("jx-chm-key-itr" "java.util.concurrent.ConcurrentHashMap$KeyIterator" "java.util.Enumeration")
+            ("jx-chm-value-itr" "java.util.concurrent.ConcurrentHashMap$ValueIterator" "java.util.Enumeration")
             ("jx-chm-entry-itr" "java.util.concurrent.ConcurrentHashMap$EntryIterator")))
 (jx-class! "jx-chm-entry" "java.util.concurrent.ConcurrentHashMap$MapEntry" '("java.util.Map$Entry"))
 ;; a ConcurrentHashMap$MapEntry holds the value it was read with (setValue
@@ -785,7 +790,9 @@
                          ((self d) (when (jolt-nil? d) (throw-jvm 'NullPointerException jolt-nil))
                                    (make-jhost "jx-chm-keyset" (vector self d)))))
         (cons "values" (lambda (self) (make-jhost "jx-chm-values" (vector self))))
-        (cons "entrySet" (lambda (self) (make-jhost "jx-chm-entryset" (vector self))))))
+        (cons "entrySet" (lambda (self) (make-jhost "jx-chm-entryset" (vector self))))
+        (cons "keys" (lambda (self) (jx-call (jx-call self "keySet" '()) "iterator" '())))
+        (cons "elements" (lambda (self) (jx-call (jx-call self "values" '()) "iterator" '())))))
 (register-host-methods! "jx-chm-keyset" (list (cons "getMap" hmv-map)))
 ;; EntrySetView's add puts the entry in the map, and answers whether its key is new
 (define (wv-entryset-add self e)
