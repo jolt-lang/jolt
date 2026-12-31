@@ -37,12 +37,16 @@
 (define rdr-eof (list 'reader-eof))
 (define (rdr-eof? x) (eq? x rdr-eof))
 
-;; A splicing reader conditional #?@(...) yields this wrapper; the enclosing
-;; sequence reader splices its items in place (never a legal jolt value).
-(define-record-type rdr-splice-t (fields items) (nongenerative rdr-splice-v1))
+;; What a read of one form answers when it has forms left over, which whatever reads next
+;; takes before the text (LispReader's pendingForms). A #?@(...) is its ITEMS alone, OWN #f.
+;; A reader macro that took its form from one answers the form it made as OWN and the rest
+;; as ITEMS; #_ makes none, rdr-eof. Never a legal jolt value.
+(define-record-type rdr-splice-t (fields own items) (nongenerative rdr-splice-v2))
 
+;; The JVM's reader asks Character/isWhitespace, and takes a comma for blank.
 (define (rdr-ws? c)
-  (or (char-whitespace? c) (char=? c #\,)))
+  (or (char=? c #\space) (char=? c #\,)
+      (and (not (char<=? #\- c #\~)) (java-whitespace? c))))
 
 ;; `'` (apostrophe) is a NON-terminating macro char in Clojure (isTerminatingMacro
 ;; is false for it), so it's a valid symbol constituent after the first char:
@@ -742,7 +746,16 @@
                              (not (and (> len 2) (char=? (string-ref tok (- len 2)) #\/))))))
            (rdr-invalid-token s i tok))
          (when (rdr-colon-invalid? tok) (rdr-invalid-token s i tok))
-         (let-values (((ns name) (rdr-sym-parts tok))) (jolt-symbol ns name)))))))
+         (let-values (((ns name) (rdr-sym-parts tok)))
+           (when (and ns (rdr-digit-name? tok) (not (rdr-array-name? tok)))
+             (rdr-invalid-token s i tok))
+           (jolt-symbol ns name)))))))
+;; Component/N, one digit from 1, is the class of an array to every reader but edn's.
+(define (rdr-array-name? t)
+  (let ((n (string-length t)))
+    (and (not (rdr-edn-mode))
+         (char=? (string-ref t (- n 2)) #\/)
+         (char<=? #\1 (string-ref t (- n 1)) #\9))))
 
 ;; --- collections ------------------------------------------------------------
 ;; Read forms until the close delimiter; returns (values reversed?-no list j).
@@ -765,9 +778,26 @@
              ((and (rdr-eof? form) (= j i))
               (rdr-unmatched-error s i))
              ((rdr-eof? form) (loop j acc))   ; a #_ discard or no-match #? — re-check at j
-             ((rdr-splice-t? form)            ; #?@ — splice the matched collection's items
-              (loop j (append (reverse (rdr-splice-t-items form)) acc)))
+             ((rdr-splice-t? form)
+              (let ((own (rdr-splice-t-own form)))
+                (loop j (append (reverse (rdr-splice-t-items form))
+                                (if (or (not own) (rdr-eof? own)) acc (cons own acc))))))
              (else (loop j (cons form acc))))))))))
+;; The form that a reader macro at AT takes: the first of PENDING, the forms left over by the
+;; one before it, or the next in S from K. -> (values form j pending)
+(define (rdr-take-form s at k end pending)
+  (if (pair? pending)
+      (values (car pending) k (cdr pending))
+      (let-values (((form j) (rdr-read-form s k end)))
+        (cond
+          ((rdr-eof? form) (rdr-missing-form s at j))
+          ((not (rdr-splice-t? form)) (values form j '()))
+          ((let ((own (rdr-splice-t-own form))) (and own (not (rdr-eof? own)) own))
+           => (lambda (own) (values own j (rdr-splice-t-items form))))
+          (else (rdr-take-form s at j end (rdr-splice-t-items form)))))))
+;; What a reader macro answers for the FORM it made: OWN of a splice when PENDING are left.
+(define (rdr-made form j pending)
+  (values (if (null? pending) form (make-rdr-splice-t form pending)) j))
 
 ;; Map literals must preserve SOURCE key order so the analyzer emits the value
 ;; expressions in source order (Clojure guarantees left-to-right map-literal eval).
@@ -1108,12 +1138,12 @@
   (let ((data? (rdr-data-read)))
     (cond
       ((or (rdr-scan-mode) (rdr-suppress-pos) (rdr-data-pos)
-           (rdr-anon-discards) (rdr-read-cond-preserve) (pair? (rdr-read-features))
+           (rdr-anon-discards) (rdr-keep-tags) (rdr-read-cond-preserve) (pair? (rdr-read-features))
            (and data? (rdr-source-file)))
        (parameterize ((rdr-data-read #f)
                       (rdr-source-file (if data? #f (rdr-source-file)))
                       (rdr-scan-mode #f) (rdr-suppress-pos #f)
-                      (rdr-data-pos #f) (rdr-anon-discards #f)
+                      (rdr-data-pos #f) (rdr-anon-discards #f) (rdr-keep-tags #f)
                       (rdr-read-cond-preserve #f) (rdr-read-features '()))
          (thunk)))
       (data? (parameterize ((rdr-data-read #f)) (thunk)))
@@ -1323,6 +1353,8 @@
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (seq->list f)))
     ((rdr-anon-set? f)
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (seq->list (jolt-get f rdr-kw-value))))
+    ((rdr-tagged-form? f) (rdr-anon-scan (jolt-get f rdr-kw-form) max-box rest-box))
+    ((jtagged? f) (rdr-anon-scan (jtagged-form f) max-box rest-box))
     ((pmap? f)
      (for-each (lambda (x) (rdr-anon-scan x max-box rest-box)) (or (rdr-map-order-ref f) '())))
     ((jolt-reader-conditional-record? f)
@@ -1346,7 +1378,7 @@
         (let ((c (jolt-with-meta dst m)))
           (let ((order (and (pmap? dst) (rdr-map-order-ref dst))))
             (when order (rdr-map-order-set! c order)))
-          c))))
+          (if (rdr-tagged-form? dst) (rdr-copied-tag dst c) c)))))
 
 ;; The metadata with its values replaced; the same map when none held a %.
 (define (rdr-anon-replace-meta m slots rest-sym)
@@ -1371,6 +1403,10 @@
      (rdr-anon-keep-meta f (apply jolt-list (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list f))) slots rest-sym))
     ((rdr-anon-set? f)
      (rdr-anon-keep-meta f (rdr-make-set (map (lambda (x) (rdr-anon-replace x slots rest-sym)) (seq->list (jolt-get f rdr-kw-value)))) slots rest-sym))
+    ((rdr-tagged-form? f)
+     (rdr-anon-keep-meta f (rdr-copied-tag f (jolt-assoc1 f rdr-kw-form (rdr-anon-replace (jolt-get f rdr-kw-form) slots rest-sym)))
+                         slots rest-sym))
+    ((jtagged? f) (jolt-tagged-literal (jtagged-tag f) (rdr-anon-replace (jtagged-form f) slots rest-sym)))
     ((pmap? f)
      (let ((kv (rdr-map-order-ref f)))
        (rdr-anon-keep-meta f (if kv (rdr-make-map (map (lambda (x) (rdr-anon-replace x slots rest-sym)) kv)) f) slots rest-sym)))
@@ -1379,10 +1415,13 @@
       (rdr-anon-replace (jolt-reader-conditional-record-form f) slots rest-sym)
       (jolt-reader-conditional-record-splicing? f)))
     (else f)))
-;; The forms #_ discards inside the #() body being read, newest first, or #f
-;; outside one. A discarded % still counts, as on the JVM: #(vector %1 #_%&)
-;; takes any number of args.
+;; The forms #_ and the branches of a #? not taken discard inside the #() body being
+;; read, newest first, or #f outside one. A discarded % still counts, as on the JVM:
+;; #(vector %1 #_%&) takes any number of args.
 (define rdr-anon-discards (sa-make-fresh-parameter #f))
+(define (rdr-note-discard! form)
+  (let ((ds (rdr-anon-discards)))
+    (when ds (set-box! ds (cons form (unbox ds))))))
 (define (rdr-read-anon-fn s i end)       ; i at the '(' after '#'
   (let*-values (((discards) (box '()))
                 ((form j) (parameterize ((rdr-anon-discards discards)) (rdr-read-form s i end))))
@@ -1449,43 +1488,81 @@
     (when (>= start end) (rdr-eof-error s start "EOF while reading character"))
     (unless (char=? (string-ref s start) #\()
       (rdr-error-at s start (+ start 1) #f "read-cond body must be a list"))
-    (let-values (((form j) (rdr-read-form s start end)))
-      (if (rdr-read-cond-preserve)
-          (values (make-jolt-reader-conditional-record (rdr-form->data form) splice) j)
-      (let ((items (seq->list form)))
-        (let loop ((xs items))
-          (cond ((null? xs) (values rdr-eof j))  ; no match -> discard
-                ((memq (car xs) rdr-reserved-features)
-                 (rdr-error-at s start j #f (string-append "Feature name " (jolt-pr-str (car xs))
-                                                   " is reserved.")))
-                ((and (null? (cdr xs)) (rdr-feature? (car xs)))
-                 (let ((line (rdr-numbered-line s (+ start 1))))
-                   (rdr-error-at s start j #f
-                              (if line
-                                  (string-append "read-cond starting on line " (number->string line)
-                                                 " requires an even number of forms")
-                                  "read-cond requires an even number of forms."))))
-                ((null? (cdr xs)) (values rdr-eof j))
-                ((rdr-feature? (car xs))
-                 (if splice
-                     ;; #?@ — the matched value is a collection whose ITEMS splice
-                     ;; into the enclosing sequence (read-seq expands the wrapper).
-                     (let ((v (cadr xs)))
-                       (values (make-rdr-splice-t
-                                 (cond ((pvec? v) (seq->list v))
-                                       ((or (cseq? v) (empty-list-t? v)) (seq->list v))
-                                       (else (list v))))
-                               j))
-                     (values (cadr xs) j)))
-                (else (loop (cddr xs))))))))))
+    (if (rdr-read-cond-preserve)
+        (let-values (((form j) (parameterize ((rdr-keep-tags #t)) (rdr-read-form s start end))))
+          (values (make-jolt-reader-conditional-record (rdr-form->data form) splice) j))
+        (rdr-read-branches s start end splice))))
+;; The form of the first branch whose feature is on, in the list at START, or rdr-eof when
+;; there is none. Each feature is checked up to that one. The form of a feature that is off,
+;; and all there is after the form taken, is read for its end alone.
+(define (rdr-read-branches s start end splice)
+  (define open (+ start 1))
+  (define (skip i pending)
+    (let-values (((form j pending) (parameterize ((rdr-keep-tags #t)) (rdr-next-in s open i end #\) pending))))
+      (unless (rdr-eof? form) (rdr-note-discard! form))
+      (values form j pending)))
+  (let features ((i open) (pending '()))
+    (let-values (((feature j pending) (rdr-next-in s open i end #\) pending)))
+      (define (refuse msg) (rdr-error-at s start j 'token msg))
+      (cond
+        ((rdr-eof? feature) (values rdr-eof j))
+        ((memq feature rdr-reserved-features)
+         (refuse (string-append "Feature name " (jolt-pr-str feature) " is reserved.")))
+        ((not (keyword? feature))
+         (refuse (string-append "Feature should be a keyword: " (java-string-of (rdr-form->data feature)))))
+        ((not (rdr-feature? feature))
+         (let-values (((form k pending) (skip j pending)))
+           (if (rdr-eof? form) (values rdr-eof k) (features k pending))))
+        (else
+         (let-values (((form k pending) (rdr-next-in s open j end #\) pending)))
+           (when (rdr-eof? form)
+             (let ((line (rdr-numbered-line s open)))
+               (rdr-error-at s start k #f
+                             (if line
+                                 (string-append "read-cond starting on line " (number->string line)
+                                                " requires an even number of forms")
+                                 "read-cond requires an even number of forms."))))
+           (let finish ((k k) (pending pending))
+             (let-values (((extra k pending) (skip k pending)))
+               (cond ((not (rdr-eof? extra)) (finish k pending))
+                     (splice (values (rdr-splice-of s start k form) k))
+                     (else (values form k)))))))))))
+;; The next form of the list at OPEN that CLOSE ends, from I, or rdr-eof at its end
+;; -> (values form j pending), PENDING as rdr-take-form has it.
+(define (rdr-next-in s open i end close pending)
+  (let ((i (if (pair? pending) i (rdr-skip-ws s i end))))
+    (cond
+      ((pair? pending) (values (car pending) i (cdr pending)))
+      ((>= i end) (rdr-eof-error s i (rdr-starting-at s open "EOF while reading")))
+      ((char=? (string-ref s i) close) (values rdr-eof (+ i 1) '()))
+      (else
+       (let-values (((form j) (rdr-read-form s i end)))
+         (cond
+           ((and (rdr-eof? form) (= j i)) (rdr-unmatched-error s i))
+           ((rdr-eof? form) (rdr-next-in s open j end close '()))   ; what was left out was the last
+           ((not (rdr-splice-t? form)) (values form j '()))
+           ((let ((own (rdr-splice-t-own form))) (and own (not (rdr-eof? own)) own))
+            => (lambda (own) (values own j (rdr-splice-t-items form))))
+           (else (rdr-next-in s open j end close (rdr-splice-t-items form)))))))))
+;; The splice of V, what a #?@ has for this platform, which has to be a list.
+(define (rdr-splice-of s start j v)
+  (let ((v (if (rdr-tagged-form? v) (or (rdr-put-off) (rdr-form->data v)) v)))
+    (if (or (pvec? v) (cseq? v) (empty-list-t? v) (jolt-lazyseq? v))
+        (make-rdr-splice-t #f (seq->list v))
+        (rdr-error-at s start j #f "Spliced form list in read-cond-splicing must implement java.util.List"))))
+;; Set over a branch that is not taken, where LispReader binds *suppress-read*, and over a
+;; conditional that is preserved: a tag there reads as a tagged literal, and neither its
+;; reader nor a record's constructor runs.
+(define rdr-keep-tags (sa-make-fresh-parameter #f))
 
 (define (rdr-string-rindex-char str c)
   (let loop ((i (- (string-length str) 1)))
     (cond ((< i 0) #f) ((char=? (string-ref str i) c) i) (else (loop (- i 1))))))
 
-;; A record/type literal tag (#ns.Type{..} / #ns.Type[..]) is any tag containing
-;; a dot — Clojure routes those to a constructor instead of a data reader.
-(define (rdr-record-tag? tok) (and (rdr-string-rindex-char tok #\.) #t))
+;; A record/type literal tag (#ns.Type{..} / #ns.Type[..]) is any tag SYM whose name has
+;; a dot: Clojure routes those to a constructor instead of a data reader. One in the
+;; namespace (#my.app/tag) makes none.
+(define (rdr-record-tag? sym) (and (rdr-string-rindex-char (symbol-t-name sym) #\.) #t))
 
 ;; Is v a factory-call form the reader itself built for a #ns.Type{...}/[...]
 ;; literal? Recorded by identity in a weak side-table, NOT recognized by the head
@@ -1966,12 +2043,11 @@
                                             " returned an out-of-range end-index: "
                                             (jolt-pr-str j))))
             (values (vector-ref (pvec-v res) 0) j)))
-        (let-values (((form j) (rdr-read-form s (+ i 1) end)))
-          (when (rdr-eof? form) (rdr-missing-form s i j))
-          (values (if (eq? fn rdr-interpolate) ; this reader's own, under the read's options
-                      (rdr-interpolate form)
-                      (or (rdr-put-off) (rdr-call-program (lambda () (jolt-invoke fn form)))))
-                  j)))))
+        (let-values (((form j pending) (rdr-take-form s i (+ i 1) end '())))
+          (rdr-made (if (eq? fn rdr-interpolate) ; this reader's own, under the read's options
+                        (rdr-interpolate form)
+                        (or (rdr-put-off) (rdr-call-program (lambda () (jolt-invoke fn form)))))
+                    j pending)))))
 
 ;; --- #$"…" — string interpolation -------------------------------------------
 ;; clojure.core.strint's ~{form} / ~(form) markers, applied to a string LITERAL
@@ -2004,6 +2080,8 @@
                                       (rdr-read-form str (if brace? (+ i 2) (+ i 1)) n))))
                (when (rdr-eof? form)
                  (rdr-interp-error "EOF in an interpolated form" str))
+               (when (rdr-splice-t? form)
+                 (rdr-interp-error "a #?@ in an interpolated form" str))
                (let ((k (if brace?
                             (let ((k (rdr-skip-ws str j n)))
                               (unless (and (< k n) (char=? (string-ref str k) #\}))
@@ -2068,15 +2146,14 @@
          (rdr-stop-at! s j #f)           ; the pattern may not compile
          (values (jolt-re-pattern src) j)))
       ((char=? c #\_)                    ; #_ discard the next form
-        (let-values (((d j) (rdr-read-form s (+ i 1) end)))
-          (when (rdr-eof? d) (rdr-missing-form s i j))
+        (let-values (((d j pending) (rdr-take-form s i (+ i 1) end '())))
           ;; what is discarded is read like the rest: its tags' readers run, and what they
           ;; refuse throws
           (when (and (rdr-data-read) (not (rdr-settled? d)) (not (rdr-put-off))) (rdr-form->data d))
-          (let ((ds (rdr-anon-discards)))
-            (when ds (set-box! ds (cons d (unbox ds)))))
-          (rdr-pass! s (- i 1) j)
-          (rdr-read-form s j end)))
+          (rdr-note-discard! d)
+          (cond ((pair? pending) (rdr-made rdr-eof j pending))
+                (else (rdr-pass! s (- i 1) j)
+                      (rdr-read-form s j end)))))
        ((char=? c #\!)                    ; #! shebang line comment — skip to EOL
         ;; a clojure-reader extension only; the edn gate above rejects it there
         (let eol ((j (+ i 1)))
@@ -2091,21 +2168,13 @@
       ((char=? c #\')                    ; #'x var-quote -> (var x)
        (rdr-wrap s (+ i 1) end (jolt-symbol #f "var")))
       ((char=? c #\^)                    ; #^meta — deprecated metadata syntax = ^meta
-       (let ((start (fx- i 1))
-             (pos (rdr-caret-pos s i)))
-         (let-values (((mform j) (rdr-read-form s (+ i 1) end)))
-           (when (rdr-eof? mform) (rdr-missing-form s start j))
-           (let ((meta (rdr-meta-read s start mform j)))
-             (let-values (((target k) (rdr-read-form s j end)))
-               (when (rdr-eof? target) (rdr-missing-form s j k))
-               (values (rdr-meta-form s start pos meta target k) k))))))
+       (rdr-read-caret s (fx- i 1) (rdr-caret-pos s i) (+ i 1) end))
       ((char=? c #\#)                    ; ## symbolic value: ##Inf / ##-Inf / ##NaN
        ;; the reference reads a whole FORM here, so what follows ## may be any
        ;; form, and only a symbol can name a symbolic value
-       (let-values (((o j) (rdr-read-form s (+ i 1) end)))
-         (when (rdr-eof? o) (rdr-missing-form s (- i 1) j))
+       (let-values (((o j pending) (rdr-take-form s (- i 1) (+ i 1) end '())))
          (let ((name (and (symbol-t? o) (not (symbol-t-ns o)) (symbol-t-name o))))
-           (values (cond ((equal? name "Inf") +inf.0)
+           (rdr-made (cond ((equal? name "Inf") +inf.0)
                          ((equal? name "-Inf") -inf.0)
                          ((equal? name "NaN") +nan.0)
                          ((symbol-t? o)
@@ -2114,19 +2183,18 @@
                          (else
                           (rdr-error-at s (+ i 1) j 'token (string-append "Invalid token: ##"
                                                               (jolt-str-piece o)))))
-                   j))))
+                   j pending))))
       ((char=? c #\=)                    ; #=form, for its value (rdr-eval-value)
        ;; EDN has no = dispatch; the gate above rejects it there.
        (unless (rdr-read-eval?)
          (rdr-error-at s i (+ i 1) #f "EvalReader not allowed when *read-eval* is false."))
-       (let-values (((form j) (rdr-read-form s (+ i 1) end)))
-         (when (rdr-eof? form) (rdr-missing-form s i j))
-         (values (or (rdr-put-off)
+       (let-values (((form j pending) (rdr-take-form s i (+ i 1) end '())))
+         (rdr-made (or (rdr-put-off)
                      (begin
                        (note-compile-input! #f)
                        (rdr-stop-at! s j 'token)       ; what it calls may throw
                        (rdr-mark-eval-result (rdr-eval-value s i form))))
-                 j)))
+                 j pending)))
       ;; #?(...) / #?@(...) reader conditional. One with no branch for this
       ;; platform reads as nothing, so the read goes on to the next form, as #_
       ;; does above: LispReader's ConditionalReader answers its no-op marker and
@@ -2148,30 +2216,34 @@
       ((and (not (rdr-edn-mode)) (rdr-dispatch-macro-ref c))
        => (lambda (entry) (rdr-apply-dispatch-macro entry s i end)))
       (else                              ; #tag form -> tagged {:tag :#tag :form ...}
-       (let*-values (((tok j) (rdr-read-token s i end))
-                     ((pos) (and (member tok '("inst" "uuid")) (rdr-stamps-pos?)
+       ;; the tag is a form like any other, which has to be a symbol
+       (let*-values (((pos) (and (rdr-stamps-pos?)
                                  (let-values (((line col) (rdr-form-line-col s (- i 1))))
-                                   (cons line col)))))
-         (let-values (((form k) (rdr-read-form s j end)))
-           (when (rdr-eof? form) (rdr-missing-form s j k))
-           ;; A record literal runs the type's factory, so it is code execution
-           ;; at read time and the JVM's CtorReader refuses it under
-           ;; *read-eval* false, as #= is refused above. Without this, a read
-           ;; that promised not to run the source called a loaded ns/map->T.
-           (when (and (rdr-record-tag? tok) (not (rdr-edn-mode)) (not (rdr-read-eval?))
-                      (not (rdr-suppress-read?)))
-             (rdr-error-at s i k 'token "Record construction syntax can only be used when *read-eval* == true"))
-           (if (and (rdr-record-tag? tok) (not (rdr-edn-mode)) (not (rdr-suppress-read?)))
-               ;; #ns.Type{..}/[..] source record literal. EDN passes dotted
-               ;; tags to its data readers just like any other tag.
-               (values (or (rdr-put-off)
-                           (begin
-                             (rdr-stop-at! s k 'token)
-                             (rdr-record-ctor-form tok form)))
-                       k)
-               (let ((x (rdr-make-tagged (keyword #f (string-append "#" tok)) form)))
-                 (when pos (rdr-literal-pos-set! x pos))
-                 (values (rdr-note-tag! s x k) k)))))))))
+                                   (cons line col))))
+                     ((tag j pending) (rdr-take-form s i i end '())))
+         (unless (symbol-t? tag) (rdr-error-at s i j 'token "Reader tag must be a symbol"))
+         (let-values (((form k pending) (rdr-take-form s j j end pending)))
+           (rdr-made (rdr-tagged s i k pos tag form) k pending)))))))
+;; The FORM ending at K under TAG, whose # stood at POS and before I.
+(define (rdr-tagged s i k pos tag form)
+  (cond
+    ((rdr-keep-tags) (jolt-tagged-literal tag (rdr-form->data form)))
+    ;; #ns.Type{..}/[..], a record literal. EDN passes dotted tags to its data readers
+    ;; just like any other tag.
+    ((and (rdr-record-tag? tag) (not (rdr-edn-mode)) (not (rdr-suppress-read?)))
+     ;; It runs the type's factory, so it is code execution at read time and the JVM's
+     ;; CtorReader refuses it under *read-eval* false, as #= is.
+     (unless (rdr-read-eval?)
+       (rdr-error-at s i k 'token "Record construction syntax can only be used when *read-eval* == true"))
+     (or (rdr-put-off)
+         (begin
+           (rdr-stop-at! s k 'token)
+           (rdr-record-ctor-form (jolt-str-piece tag) form))))
+    (else
+     (let* ((name (jolt-str-piece tag))
+            (x (rdr-make-tagged (keyword #f (string-append "#" name)) form)))
+       (when (and pos (member name '("inst" "uuid"))) (rdr-literal-pos-set! x pos))
+       (rdr-note-tag! s x k)))))
 
 ;; regex literal source: raw chars to the closing quote; \" is an escaped quote,
 ;; every other backslash sequence is kept verbatim (regex engine semantics).
@@ -2294,12 +2366,11 @@
             ;; or local called syntax-quote is legal there and must stay legal here
             ;; — edamame names its own resolver that and :refers it in.
             ((char=? c #\`)
-             (let-values (((form j) (rdr-read-form s (+ i 1) end)))
-               (when (rdr-eof? form) (rdr-missing-form s i j))
-               (values (if (rdr-self-eval-literal? form)
-                           form
-                           (jolt-list (jolt-symbol "clojure.core" "syntax-quote") form))
-                       j)))
+             (let-values (((form j pending) (rdr-take-form s i (+ i 1) end '())))
+               (rdr-made (if (rdr-self-eval-literal? form)
+                             form
+                             (jolt-list (jolt-symbol "clojure.core" "syntax-quote") form))
+                         j pending)))
             ((char=? c #\@) (rdr-wrap s (+ i 1) end (jolt-symbol "clojure.core" "deref")))
             ;; ~ / ~@ read as clojure.core/unquote(-splicing), like the JVM reader —
             ;; so code that inspects pattern/template data (core.logic's defne) sees
@@ -2312,14 +2383,7 @@
              (if (and (< (+ i 1) end) (char=? (string-ref s (+ i 1)) #\@))
                  (rdr-wrap s (+ i 2) end (jolt-symbol "clojure.core" "unquote-splicing"))
                  (rdr-wrap s (+ i 1) end (jolt-symbol "clojure.core" "unquote"))))
-            ((char=? c #\^)
-             (let ((pos (rdr-caret-pos s i)))
-               (let-values (((mform j) (rdr-read-form s (+ i 1) end)))
-                 (when (rdr-eof? mform) (rdr-missing-form s i j))
-                 (let ((meta (rdr-meta-read s i mform j)))
-                   (let-values (((target k) (rdr-read-form s j end)))
-                     (when (rdr-eof? target) (rdr-missing-form s i k))
-                     (values (rdr-meta-form s i pos meta target k) k))))))
+            ((char=? c #\^) (rdr-read-caret s i (rdr-caret-pos s i) (+ i 1) end))
             (else
              (let-values (((tok j) (rdr-read-token-lead s i end)))
                (values (rdr-token->value tok s i) j))))))))
@@ -2331,9 +2395,14 @@
   (or (jolt-nil? x) (boolean? x) (number? x) (string? x) (keyword? x) (char? x)))
 
 (define (rdr-wrap s i end head)
-  (let-values (((form j) (rdr-read-form s i end)))
-    (when (rdr-eof? form) (rdr-missing-form s i j))
-    (values (jolt-list head form) j)))
+  (let-values (((form j pending) (rdr-take-form s i i end '())))
+    (rdr-made (jolt-list head form) j pending)))
+;; ^meta target, from K past the ^; AT is where it starts, POS its position.
+(define (rdr-read-caret s at pos k end)
+  (let*-values (((mform j pending) (rdr-take-form s at k end '()))
+                ((meta) (rdr-meta-read s at mform j))
+                ((target k pending) (rdr-take-form s at j end pending)))
+    (rdr-made (rdr-meta-form s at pos meta target k) k pending)))
 
 ;; --- form -> data -----------------------------------------------------------
 ;; read-string/read return DATA, so set literal FORMS ({:jolt/type :jolt/set
@@ -2845,9 +2914,15 @@
     ;; the file is unbalanced somewhere. Tested after the read: what comes before
     ;; the delimiter can be a #_ discard or a #? with no branch taken.
     (when (and (rdr-eof? form) (< j end)) (rdr-unmatched-error s j))
-    (when (rdr-splice-t? form)
-      (rdr-error-at s (rdr-skip-ws s i end) j #f "Reader conditional splicing not allowed at the top level."))
-    (values form j)))
+    (if (rdr-splice-t? form)
+        ;; there is nothing here for the forms left over to go into
+        (let ((own (rdr-splice-t-own form)))
+          (cond ((not own)
+                 (rdr-error-at s (rdr-skip-ws s i end) j #f
+                               "Reader conditional splicing not allowed at the top level."))
+                ((rdr-eof? own) (rdr-read-top s j end))
+                (else (values own j))))
+        (values form j))))
 
 ;; clojure.core/read-string: first form, or nil for blank / comment-only input
 ;; (parse-string wart, matched deliberately). jolt-read-form-raw keeps set FORMS
