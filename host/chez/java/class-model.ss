@@ -322,12 +322,9 @@
         (and (fx=? (vector-length sa) 1) (fx=? (vector-length sb) 1)   ; neither retired
              (string=? (vector-ref sa 0) (vector-ref sb 0))))))
 (register-eq-arm! (lambda (a b) (and (jclass? a) (jclass? b))) jclass-equiv=?)
-;; A retired token is = only to itself, so it need not hash with its name; it
-;; hashes apart from it, as the JVM's two Class objects do.
-(define (jclass-hash x)
-  (if (jclass-retired? x)
-      (jolt-hash (string-append (jclass-name x) retired-tag-marker))
-      (jolt-hash (jclass-name x))))
+;; A class hashes as its name, a retired one too: a set or map made before the type
+;; was redefined has it under that hash.
+(define (jclass-hash x) (string-hasheq (jclass-name x)))
 (register-hash-arm! jclass? jclass-hash)
 ;; (jclass-compare c x) — c a class, x anything not eq? to it: what the eq arm
 ;; above answers for the pair, or 'walk when it does not claim it and the walk

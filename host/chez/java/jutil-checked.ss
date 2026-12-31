@@ -222,6 +222,7 @@
       (jx-class! tag (jxk-fqn (caddr c)) (map jxk-fqn (cadddr c)))
       (jx-register! tag kind (if (eq? kind 'map) jxk-map-elems jxw-elems) jxw-count
                     (and (memq kind '(map set)) jxw-contains) (and (eq? kind 'map) jxw-get))
+      (unless (eq? kind 'map) (register-jutil-walk! tag jxw-walk))
       ;; after the registry's own toString / equals / hashCode, which these replace
       (for-each (lambda (ms) (register-host-methods! tag ms)) (cddddr c))))
   jxk-classes)

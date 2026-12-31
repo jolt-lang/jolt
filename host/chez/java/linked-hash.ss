@@ -89,6 +89,9 @@
 (define (lh-nodes c rev?)
   (let loop ((n (if rev? (lh-head c) (lh-tail c))) (acc '()))
     (if n (loop (if rev? (n-next n) (n-prev n)) (cons n acc)) acc)))
+;; what OF answers of each, as a walk (jutil-colls.ss walk-on)
+(define (lh-nodes-walk c rev? of)
+  (if rev? (walk-nodes of n-prev (lh-tail c)) (walk-nodes of n-next (lh-head c))))
 
 ;; a NEW key at the tail (or the head), then the eviction question
 (define (lh-insert! c owner k v first?)
@@ -322,7 +325,7 @@
               (cons "iterator"
                     (lambda (self)
                       (let ((c (lhv-chain self)))
-                        (make-jutil-ff-iterator it-tag (lhv-nodes self)
+                        (make-jutil-ff-iterator it-tag (lh-nodes-walk c (lhv-rev? self) jutil-identity)
                                                 (lambda (n) (when (eq? (lh-node c (n-key n)) n) (lh-remove-node! c n)))
                                                 (lh-project tag) c 5))))
               ;; LinkedKeySet / LinkedValues / LinkedEntrySet walk the chain
@@ -425,7 +428,7 @@
                           ((self a) (jcoll-to-array (lhs-elems self) (list a)))))))
 (define (lhs-iterator self)
   (let ((c (lhs-chain-of self)))
-    (make-jutil-ff-iterator "lhs-iterator" (lh-nodes c (lhs-rev? self))
+    (make-jutil-ff-iterator "lhs-iterator" (lh-nodes-walk c (lhs-rev? self) jutil-identity)
                             (lambda (n) (when (eq? (lh-node c (n-key n)) n) (lh-remove-node! c n)))
                             n-key c 5)))
 (register-host-methods! "linkedhashset"
@@ -466,12 +469,12 @@
         ((string=? t "lhs-reversed") 'set)
         ((member t '("lhm-keyset" "lhm-values" "lhm-entryset")) 'view)
         (else #f)))
-(define (lh-seq-elems x)
+(define (lh-walk-of x)
   (case (lh-kind x)
-    ((map) (lhm-entries x))
-    ((rmap) (map lh-entry (lh-nodes (lhm-chain (lhm-reversed-base x)) #t)))
-    ((set) (lhs-elems x))
-    (else (lhv-elems x))))
+    ((map) (lh-nodes-walk (lhm-chain x) #f lh-entry))
+    ((rmap) (lh-nodes-walk (lhm-chain (lhm-reversed-base x)) #t lh-entry))
+    ((set) (lh-nodes-walk (lhs-chain-of x) (lhs-rev? x) n-key))
+    (else (lh-nodes-walk (lhv-chain x) (lhv-rev? x) (lh-project (jhost-tag x))))))
 (define (lh-chain-of x)
   (case (lh-kind x)
     ((map) (lhm-chain x))
@@ -479,7 +482,9 @@
     ((set) (lhs-chain-of x))
     (else (lhv-chain x))))
 ;; chunk by chunk, as RT.seq walks the fail-fast iterator (jutil-ff-seq)
-(register-seq-arm! lh-kind (lambda (x) (jutil-ff-seq x (lh-seq-elems x))))
+(register-seq-arm! lh-kind (lambda (x) (jutil-ff-seq x (lh-walk-of x))))
+(for-each (lambda (t) (register-jutil-walk! t lh-walk-of))
+          '("linkedhashmap" "lhm-reversed" "lhm-keyset" "lhm-values" "lhm-entryset" "linkedhashset" "lhs-reversed"))
 (register-count-arm! lh-kind (lambda (x) (lh-size (lh-chain-of x))))
 ;; contains? takes a Map or a Set, which values() is not
 (register-contains-arm! (lambda (x) (and (lh-kind x) (not (string=? (jhost-tag x) "lhm-values"))))

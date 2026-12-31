@@ -795,7 +795,7 @@
    (cons "newByteChannel" zpath-byte-channel)
    (cons "newDirectoryStream" (lambda (path . filter-arg)
                                 (let ((keep? (nio-child-filter #f filter-arg)))
-                                  (make-dir-stream (filter keep? (zpath-children path))))))
+                                  (make-dir-stream (zpath-children path) keep?))))
    (cons "readAttributes" zpath-read-attributes)
    (cons "getAttribute" zpath-get-attribute)
    (cons "setAttribute" zpath-set-attribute)

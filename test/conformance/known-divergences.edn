@@ -1992,6 +1992,16 @@
    :check {:expr "(instance? clojure.lang.IChunk (chunk (chunk-buffer 1)))"
            :jvm "true"
            :jolt "false"}}
+  ;; The seq of a string, of an array and of a subvec is an IndexedSeq on the JVM: it
+  ;; keeps what it walks and where it is. A jolt seq cell keeps its first element and
+  ;; the rest, so it has no index to answer.
+  {:category :seq-type-model
+   :behavior "(instance? clojure.lang.IndexedSeq (seq \"ab\")), (.index (seq \"ab\"))"
+   :jvm "true, 0"
+   :jolt "false, no such method"
+   :check {:expr "(mapv (fn [x] (instance? clojure.lang.IndexedSeq (seq x))) [\"ab\" (object-array 1) (subvec [1 2] 1)])"
+           :jvm "[true true true]"
+           :jolt "[false false false]"}}
   ;; A call's rest arguments are Chez's own list, seen as conses; the JVM hands the fn
   ;; the array it packed them into. Counting them is linear here, so counted? says no.
   ;; What apply passes on is the caller's own seq, on both.

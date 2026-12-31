@@ -4123,7 +4123,9 @@
 ;; SequenceInputStream over two streams or an Enumeration of them: each is read
 ;; to its end, then closed and the next one taken, as the JDK's nextStream
 ;; does, so an empty stream in the middle is skipped rather than ending the
-;; whole. close closes the current stream and every one not reached yet.
+;; whole. close closes the current stream and every one not reached yet, past one
+;; whose close throws an IOException: the first of those is raised at the end, with
+;; the others suppressed in it.
 (define (make-sequence-in-stream . args)
   (let* ((two? (fx=? (length args) 2))
          (next (lambda ()
@@ -4138,7 +4140,17 @@
     (define (advance!)
       (record-method-dispatch cur "close" jolt-nil)
       (set! cur (next)))
-    (define (close-all!) (let loop () (when cur (advance!) (loop))))
+    (define (close-all!)
+      (let loop ((failed #f))
+        (if cur
+            (let ((failed (jolt-catch-when (e ((raised-io-exception e)
+                                               (when failed (suppress-in! failed e))
+                                               (or failed e)))
+                            (record-method-dispatch cur "close" jolt-nil)
+                            failed)))
+              (set! cur (next))
+              (loop failed))
+            (when failed (raise failed)))))
     (make-jstream "in-stream"
       (vector (make-custom-binary-input-port
                "sequence-source"
@@ -4378,10 +4390,7 @@
   (set! jolt-slurp
         (lambda (src . opts)
           (if (slurp-closes? src)
-              (let ((text (guard (e (#t (jolt-close src) (raise e)))
-                            (apply slurp-source src opts))))
-                (jolt-close src)
-                text)
+              (with-closeable src (lambda (src) (apply slurp-source src opts)))
               (apply slurp-source src opts))))
   (def-var! "clojure.core" "slurp" jolt-slurp))
 
@@ -4430,15 +4439,17 @@
 
 ;; with-open closes a host object through its .close method: any jhost whose
 ;; class registers one (the streams and readers here, a ZipFile, a socket) is
-;; Closeable. This used to name five tags, and each class added since had to
-;; add its own arm or fail with-open, as ZipFile did.
+;; Closeable.
+(define (host-closeable? x)
+  (cond ((jhost? x) (host-method-ref (jhost-tag x) "close"))
+        ;; a reify/proxy whose close is the one its class supplies
+        ;; (InputStream's and OutputStream's do nothing)
+        ((jreify? x) (or (abstract-class-method x "close") (host-closeable? (jreify-delegate x))))
+        (else #f)))
 (let ((prev jolt-close))
   (set! jolt-close
         (lambda (x)
-          (if (or (and (jhost? x) (host-method-ref (jhost-tag x) "close"))
-                  ;; a reify/proxy whose close is the one its class supplies
-                  ;; (InputStream's and OutputStream's do nothing)
-                  (and (jreify? x) (abstract-class-method x "close")))
+          (if (host-closeable? x)
               (begin (record-method-dispatch x "close" jolt-nil) jolt-nil)
               (prev x))))
   (def-var! "clojure.core" "__close" jolt-close))

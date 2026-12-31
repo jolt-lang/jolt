@@ -68,9 +68,9 @@
    "jolt-bit-xor" ["fxxor" 2]
    "jolt-bit-not" ["fxnot" 1]})
 ;; An operand whose evaluation has no observable effect: constants, locals,
-;; var/the-var reads, quoted literals.
+;; var/the-var reads, quoted literals, and a fn literal, which makes a closure.
 (defn- side-effect-free? [n]
-  (or (contains? #{:const :local :var :the-var :quote} (:op n))
+  (or (contains? #{:const :local :var :the-var :quote :fn} (:op n))
       ;; ...and a CONSTANT collection literal, whose value is fully determined at
       ;; emit time and which is hoisted rather than built here. Without this every
       ;; nested constant map/vector/set read as effectful, so needs-order? wrapped
@@ -387,7 +387,7 @@
 ;; contain: this is the path the continuation walk cannot cover, because the
 ;; tail call erased the frame.
 ;; On Chez the pair is boxed, #&(fn . line): a box in the slot is the innermost
-;; erased frame, and a fn clause unboxes it at entry (lambda.clj site-entry). The
+;; erased frame, and a fn clause unboxes it at entry (session.clj site-entry). The
 ;; constant is built once, when the code loads, so a tail site still stores
 ;; without allocating.
 ;; The line is relative where the site's registrations are (calls.clj
@@ -432,7 +432,7 @@
 ;; load and a store.
 ;;
 ;; On Chez, inside a fn clause, a site is ONE store after the call: of the value
-;; the clause read at entry (lambda.clj site-entry), bound to _sw$. The clause
+;; the clause read at entry (session.clj site-entry), bound to _sw$. The clause
 ;; unboxed the slot there, so a call it makes never runs with an innermost pair
 ;; in the slot: nothing the call runs is the tail call that pair describes, and
 ;; a pair a callback left behind when it returned to untraced code (a core HOF)

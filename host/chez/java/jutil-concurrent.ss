@@ -242,7 +242,16 @@
 (register-host-methods! "jx-stack" (append vector-methods stack-methods))
 (register-range-remover! "jx-vector" vec-remove-range!)
 (register-range-remover! "jx-stack" vec-remove-range!)
-(for-each (lambda (t) (jx-register! t 'ralist vec-list (lambda (v) (with-vec v (vec-size v))) #f #f))
+;; a run of the elements at a time (jutil-colls.ss walk-on), read under the lock
+(define (vec-walk v)
+  (let run ((i 0))
+    (with-vec v
+      (let* ((al (vec-al v)) (n (al-cnt al)) (e (fxmin n (fx+ i walk-run))))
+        (let loop ((j (fx- e 1)) (acc (if (fx=? e n) '() (lambda () (run e)))))
+          (if (fx<? j i) acc (loop (fx- j 1) (cons (al-ref al j) acc))))))))
+(for-each (lambda (t)
+            (jx-register! t 'ralist vec-list (lambda (v) (with-vec v (vec-size v))) #f #f)
+            (register-jutil-walk! t vec-walk))
           '("jx-vector" "jx-stack"))
 (define (vec-ctor tag)
   (case-lambda
@@ -1047,6 +1056,11 @@
 (jch-register-supers! "java.util.AbstractQueue" '("java.util.AbstractCollection" "java.util.Queue"))
 (register-host-methods! "jx-priority-queue" priority-queue-methods)
 (jx-register! "jx-priority-queue" 'coll pq-list (lambda (p) (pq-n p)) #f #f)
+;; what an iterator hands out, a run at a time (jutil-colls.ss walk-on)
+(register-jutil-walk! "jx-priority-queue"
+  (lambda (p)
+    (let ((q (pq-q p)) (m (pq-mod p)))
+      (walk-index (lambda (i) (unless (fx=? m (pq-mod p)) (jutil-cme!)) (vector-ref q i)) 0 (pq-n p)))))
 (define (pq-copy x cmp) (let ((p (make-jx-pq cmp 1))) (pq-fill! p (jxc-elems x)) p))
 (define (pq-of-collection x)
   (cond ((and (jhost? x) (string=? (jhost-tag x) "jx-priority-queue")) (pq-copy x (pq-cmp-obj x)))
@@ -1181,6 +1195,17 @@
   (with-cl q
     (let loop ((n (cln-prev (cl-tail q))) (acc '()))
       (if (eq? n (cl-head q)) acc (loop (cln-prev n) (cons (cln-item n) acc))))))
+;; the same a run at a time (jutil-colls.ss walk-on), each read under the monitor: the
+;; walk goes on from the last node it read, removed since or not
+(define (cl-walk q)
+  (let run ((at (cl-head q)))
+    (with-cl q
+      (let loop ((at at) (room walk-run))
+        (let ((n (cln-next at)))
+          (cond ((or (not n) (eq? n (cl-tail q))) '())
+                ((eq? (cln-item n) cl-dead) (loop n room))
+                ((fx=? room 0) (lambda () (run at)))
+                (else (let ((x (cln-item n))) (cons x (loop n (fx- room 1)))))))))))
 (define (cl-count q) (with-cl q (let loop ((n (cln-next (cl-head q))) (k 0)) (if (eq? n (cl-tail q)) k (loop (cln-next n) (fx+ k 1))))))
 (define (cl-find q x forward?)
   (let ((end (if forward? (cl-tail q) (cl-head q))))
@@ -1319,6 +1344,8 @@
 (register-host-methods! "jx-cld" cld-methods)
 (jx-register! "jx-clq" 'coll cl-list cl-count #f #f)
 (jx-register! "jx-cld" 'coll cl-list cl-count #f #f)
+(register-jutil-walk! "jx-clq" cl-walk)
+(register-jutil-walk! "jx-cld" cl-walk)
 (for-each (lambda (p)
             (register-class-ctor! (car p) (case-lambda (() (make-jx-clq (cdr p) '())) ((c) (make-jx-clq (cdr p) (ctor-only-collection-elems (car p) c)))))
             (register-class-ctor! (substring (car p) 21 (string-length (car p))) (lookup-class class-ctors-tbl (car p))))
@@ -1467,6 +1494,8 @@
 (jx-class! "jx-cow-list" "java.util.concurrent.CopyOnWriteArrayList" '("java.util.List" "java.util.RandomAccess" "java.lang.Cloneable" "java.io.Serializable"))
 (register-host-methods! "jx-cow-list" cow-list-methods)
 (jx-register! "jx-cow-list" 'ralist cow-list cow-n #f #f)
+(define (cow-walk self) (let ((v (cow-vec self))) (walk-index (lambda (i) (vector-ref v i)) 0 (vector-length v))))
+(register-jutil-walk! "jx-cow-list" cow-walk)
 (register-class-ctor! "java.util.concurrent.CopyOnWriteArrayList"
   (case-lambda (() (make-jx-cow "jx-cow-list" '()))
                ((c) (make-jx-cow "jx-cow-list"
@@ -1571,13 +1600,15 @@
 ;; ======================================================================================
 ;; tree-map.ss's TreeMap with a monitor in its root (tmr-concurrent?): the same
 ;; persistent tree, views and navigation, under the JDK's classes. A write — a
-;; put, a remove, an iterator's remove, and every compound method whole
-;; (putIfAbsent, compute, merge, pollFirstEntry, …) — holds the root's monitor and
-;; publishes the new tree with one store behind a release fence; a read takes the
-;; published tree with no lock (tools/cow-publish-model.pl). Iteration walks a
-;; snapshot, which the JDK's weak consistency allows, and hands out
-;; AbstractMap$SimpleImmutableEntry snapshots, as the JDK's iterators do. Nil
-;; keys, values and arguments are NullPointerException.
+;; put, a remove, an iterator's remove, and the read and write of a putIfAbsent or a
+;; pollFirstEntry together — holds the root's monitor and publishes the new tree with
+;; one store behind a release fence; a read takes the published tree with no lock
+;; (tools/cow-publish-model.pl). A function the caller passes (compute, merge,
+;; removeIf, …) runs with no lock held, for it may wait for a thread that writes the
+;; map: its answer goes in only while the mapping it was made from is still there, and
+;; else it is asked again. Iteration walks a snapshot, which the JDK's weak consistency
+;; allows, and hands out AbstractMap$SimpleImmutableEntry snapshots, as the JDK's
+;; iterators do. Nil keys, values and arguments are NullPointerException.
 ;;
 ;; Each tree-map.ss tag has a tag here; a call strips it back to the tree-map.ss
 ;; tag (same state vector), runs that method, and gives what comes back — a view,
@@ -1615,10 +1646,80 @@
               (else r)))
       r))
 (define (cs-root x) (vector-ref (jhost-state x) 0))
-(define cs-writers
-  '("put" "putAll" "putIfAbsent" "remove" "clear" "compute" "computeIfAbsent" "computeIfPresent" "merge"
-    "replace" "replaceAll" "pollFirstEntry" "pollLastEntry" "pollFirst" "pollLast" "removeFirst" "removeLast" "add" "addAll"
-    "removeAll" "retainAll" "removeIf"))
+;; the methods that read the tree and then write it in one step
+(define cs-atomic '("putIfAbsent" "pollFirstEntry" "pollLastEntry" "pollFirst" "pollLast" "removeFirst" "removeLast"))
+(define (cs-atomically v thunk) (jolt-call-with-monitor (vector-ref (v-root v) 4) thunk))
+;; K's mapping from OLD, the value a read answered (tm-absent for none), to NEW, or
+;; out of the map when NEW is tm-absent. #f when it is another by now.
+(define (cs-swap! v k old new)
+  (cs-atomically v
+    (lambda ()
+      (and (eq? (v-ref v k) old)
+           (begin (if (eq? new tm-absent) (v-remove! v k) (v-put! v k new)) #t)))))
+;; the same while the value there equals OLD
+(define (cs-swap-equal! v k old new)
+  (let loop ()
+    (let ((cur (v-ref v k)))
+      (and (not (eq? cur tm-absent))
+           (objects-equals? old cur)
+           (or (cs-swap! v k cur new) (loop))))))
+;; what (ASK value) answers in place of the value, nil for no mapping on both sides
+(define (cs-recompute! v k ask)
+  (let loop ()
+    (let* ((old (v-ref v k)) (none? (eq? old tm-absent)) (new (ask (if none? jolt-nil old))))
+      (cond ((and none? (jolt-nil? new)) new)
+            ((cs-swap! v k old (if (jolt-nil? new) tm-absent new)) new)
+            (else (loop))))))
+(define (cs-of-value f) (lambda (old) (if (jolt-nil? old) old (f old))))
+(define cs-map-methods
+  (list
+    (cons "computeIfAbsent" (lambda (v k f)
+                              (let ((old (v-get v k)))
+                                (if (jolt-nil? old)
+                                    (let ((new (jolt-fi-call f "apply" k)))
+                                      (if (or (jolt-nil? new) (cs-swap! v k tm-absent new)) new (v-get v k)))
+                                    old))))
+    (cons "computeIfPresent" (lambda (v k f) (cs-recompute! v k (cs-of-value (lambda (old) (jolt-fi-call f "apply" k old))))))
+    (cons "compute" (lambda (v k f) (cs-recompute! v k (lambda (old) (jolt-fi-call f "apply" k old)))))
+    (cons "merge" (lambda (v k val f)
+                    (cs-recompute! v k (lambda (old) (if (jolt-nil? old) val (jolt-fi-call f "apply" old val))))))
+    (cons "replaceAll" (lambda (v f)
+                         (for-each (lambda (k)
+                                     (cs-recompute! v k (cs-of-value (lambda (old)
+                                                                       (let ((new (jolt-fi-call f "apply" k old)))
+                                                                         (if (jolt-nil? new) (jx-npe) new))))))
+                                   (v-keys v))
+                         jolt-nil))
+    (cons "remove" (case-lambda
+                     ((v k) (v-remove! v k))
+                     ((v k old) (cs-swap-equal! v k old tm-absent))))
+    ;; a sub-map refuses a key outside its range, as its put does
+    (cons "replace" (case-lambda
+                      ((v k new)
+                       (cs-check-range v k)
+                       (cs-atomically v (lambda () (if (v-contains? v k) (v-put! v k new) jolt-nil))))
+                      ((v k old new) (cs-check-range v k) (cs-swap-equal! v k old new))))))
+(define (cs-check-range v k)
+  (unless (v-in-range? v k) (throw-jvm 'IllegalArgumentException "key out of range")))
+;; removeIf over the values or the entries, each taken out if its value is still the
+;; one the predicate saw
+(define (cs-remove-if of-entry)
+  (cons "removeIf"
+        (lambda (v p)
+          (fold-left (lambda (gone? k)
+                       (let ((x (v-ref v k)))
+                         (or (and (not (eq? x tm-absent))
+                                  (jolt-truthy? (jolt-fi-call p "test" (of-entry k x)))
+                                  (cs-swap-equal! v k x tm-absent))
+                             gone?)))
+                     #f (v-keys v)))))
+(define (cs-entry-of k x) (make-jhost "immutable-entry" (vector k x)))
+;; the methods written here in place of the BASE tag's own
+(define (cs-own-methods base)
+  (cond ((member base tm-map-tags) cs-map-methods)
+        ((member base tm-values-tags) (list (cs-remove-if (lambda (k x) x))))
+        ((member base tm-entryset-tags) (list (cs-remove-if cs-entry-of)))
+        (else '())))
 (define (cs-check-args! name args)
   (cond ((string=? name "equals") #f)
         ;; remove(key, value): a nil value matches nothing, and is not an error
@@ -1632,15 +1733,19 @@
         (lambda (self . args) (cs-out (apply proc (cs-base self) args)))
         (lambda (self . args)
           (cs-check-args! name args)
-          (cs-out (if (member name cs-writers)
-                      (jolt-call-with-monitor (vector-ref (cs-root self) 4) (lambda () (apply proc (cs-base self) args)))
-                      (apply proc (cs-base self) args)))))))
+          (let ((v (cs-base self)))
+            (cs-out (if (member name cs-atomic)
+                        (cs-atomically v (lambda () (apply proc v args)))
+                        (apply proc v args))))))))
 (define (cs-new-root cmp)
   ;; a TreeMap root with the lock in a fifth slot (tmr-concurrent?)
   (let ((r (tm-make-root cmp))) (vector (vector-ref r 0) (vector-ref r 1) (vector-ref r 2) 0 (make-monitor))))
 (define (make-cs tag root) (make-jhost tag (vector root tm-unbounded #f tm-unbounded #f #f #f)))
-(define (cs-clone x) ; the same persistent tree under a root of its own
-  (let ((r (cs-root x))) (make-cs (jhost-tag x) (vector (tmr-sm r) (tmr-cmp-obj r) (tmr-cmpf r) 0 (make-monitor)))))
+;; the same persistent tree under a root of its own, or a copy of a part of one
+(define (cs-clone x)
+  (if (tm-whole? (cs-base x))
+      (let ((r (cs-root x))) (make-cs (jhost-tag x) (vector (tmr-sm r) (tmr-cmp-obj r) (tmr-cmpf r) 0 (make-monitor))))
+      (csls-of-sorted-set x)))
 (for-each
   (lambda (r)
     (let ((base (car r)) (tag (cadr r)) (kind (cadddr r)))
@@ -1648,29 +1753,37 @@
       (register-host-methods! tag
         (append
           (map (lambda (m) (cons (car m) (cs-wrap kind (car m) (cdr m))))
-               (filter (lambda (m) (not (string=? (car m) "clone"))) (host-method-entries base)))
-          (if (eq? kind 'root) (list (cons "clone" (lambda (self) (cs-clone self)))) '())))))
+               (let ((own (cs-own-methods base)))
+                 (append own (filter (lambda (m) (not (or (string=? (car m) "clone") (assoc (car m) own))))
+                                     (host-method-entries base)))))
+          (if (eq? kind 'root) (list (cons "clone" cs-clone)) '())))))
   cs-tag-table)
 ;; what the rest of the runtime sees: = / hash / str / seq / count / get / contains?
 ;; (v-size reads the state vector alone, so it needs no tree-map.ss tag)
 (define (cs-base-call f) (lambda (x . args) (apply f (cs-base x) args)))
+;; (seq x) walks the tree it was made from, handing out (of key value)
+(define (cs-walks! tag of) (register-jutil-walk! tag (lambda (x) (v-walk (cs-base x) of))))
 (for-each
   (lambda (r)
     (let* ((base (car r)) (tag (cadr r)) (kind (cadddr r)))
       (cond
         ((eq? kind 'iter)
-         (jx-register! tag 'iter (lambda (it) (map cs-out (map (tmi-ref it 3) (tmi-ref it 1)))) #f #f #f))
+         (jx-register! tag 'iter (lambda (it) (map cs-out (tmi-left it))) #f #f #f))
         ((member base tm-map-tags)
          ;; seq / first / reduce hand out the JDK's SimpleImmutableEntry snapshots
          (jx-register! tag 'map (lambda (m) (map tm-snapshot-entry (v-entries (cs-base m)))) v-size (cs-base-call v-contains?)
-                       (lambda (m k d) (let ((x (v-ref (cs-base m) k))) (if (eq? x tm-absent) d x)))))
+                       (lambda (m k d) (let ((x (v-ref (cs-base m) k))) (if (eq? x tm-absent) d x))))
+         (cs-walks! tag cs-entry-of))
         ((member base tm-set-tags)
-         (jx-register! tag 'set (cs-base-call v-keys) v-size (cs-base-call v-contains?) #f))
+         (jx-register! tag 'set (cs-base-call v-keys) v-size (cs-base-call v-contains?) #f)
+         (cs-walks! tag (lambda (k x) k)))
         ((member base tm-entryset-tags)
          (jx-register! tag 'entries (lambda (v) (map tm-snapshot-entry (v-entries (cs-base v))))
-                       v-size (cs-base-call tm-entry-in?) #f))
+                       v-size (cs-base-call tm-entry-in?) #f)
+         (cs-walks! tag cs-entry-of))
         (else
-         (jx-register! tag 'coll (lambda (v) (map e-val (v-entries (cs-base v)))) v-size #f #f)))))
+         (jx-register! tag 'coll (lambda (v) (map e-val (v-entries (cs-base v)))) v-size #f #f)
+         (cs-walks! tag (lambda (k x) x))))))
   cs-tag-table)
 (jch-register-supers! "java.util.concurrent.ConcurrentMap" '("java.util.Map"))
 (jch-register-supers! "java.util.concurrent.ConcurrentNavigableMap" '("java.util.concurrent.ConcurrentMap" "java.util.NavigableMap"))

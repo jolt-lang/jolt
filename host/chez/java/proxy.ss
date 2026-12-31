@@ -196,10 +196,9 @@
                           " has no superclass to call - this proxy's first super"
                           " names an interface, not a constructible class")))))))
 
-;; A proxy IS an instance of its base and reports the base's class and host tags,
-;; so instance?, class and extend-protocol all see through the delegation. The JVM
-;; names the generated subclass here; jolt has none, so the base's own name is the
-;; closest honest answer.
+;; A proxy IS an instance of its base, whose class its own extends: instance? asks the
+;; base what the class graph can't tell, and a protocol reads the base's tags
+;; (protocols.ss jreify-host-tags).
 (define (proxy-value? v) (and (jreify? v) (reify-delegate v) #t))
 (register-instance-check-arm!
   (lambda (type-sym val)
@@ -210,7 +209,3 @@
               (if (jolt-truthy? (instance-check type-sym (reify-delegate val))) #t #f)))
         (quote pass))))
 (register-class-arm! proxy-value? (lambda (v) (or (reify-class-name v) (jolt-class-name (reify-delegate v)))))
-(let ((prev value-host-tags))
-  (set! value-host-tags
-    (lambda (obj)
-      (if (proxy-value? obj) (value-host-tags (reify-delegate obj)) (prev obj)))))
