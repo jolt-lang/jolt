@@ -306,14 +306,7 @@
                                 (with-vec v
                                   (unless (fx<? i (vec-size v)) (throw-jvm 'NoSuchElementException "Vector Enumeration"))
                                   (vector-set! (jhost-state self) 1 (fx+ i 1))
-                                  (al-ref (vec-al v) i)))))
-        (cons "asIterator" (lambda (self) (make-jhost "jx-enum-iterator" (vector self))))))
-(jch-register-supers! "java.util.Enumeration" '())
-;; Enumeration.asIterator(): an Iterator that asks the enumeration
-(jx-class! "jx-enum-iterator" "java.util.Enumeration$1" '("java.util.Iterator"))
-(register-host-methods! "jx-enum-iterator"
-  (list (cons "hasNext" (lambda (self) (jx-call (vit-vec self) "hasMoreElements" '())))
-        (cons "next" (lambda (self) (jx-call (vit-vec self) "nextElement" '())))))
+                                  (al-ref (vec-al v) i)))))))
 
 ;; ======================================================================================
 ;; Hashtable

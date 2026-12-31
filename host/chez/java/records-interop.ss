@@ -2368,6 +2368,12 @@
 (register-method-sig! "java.util.Collection" "remove" #f '("java.lang.Object") "boolean")
 (register-overload-entry! "java.util.List" "remove" '("int") "remove(int)")
 (register-undecided-entry! "java.util.List" "remove" '("int") "remove(int)")
+;; Comparator.thenComparing takes a Comparator or a key Function. By name an fn is the
+;; first, which the Reflector picks for it; an argument typed a Function is the second.
+(for-each
+ (lambda (ps) (register-method-sig! "java.util.Comparator" "thenComparing" #f ps "java.util.Comparator"))
+ '(("java.util.Comparator") ("java.util.function.Function") ("java.util.function.Function" "java.util.Comparator")))
+(register-overload-entry! "java.util.Comparator" "thenComparing" '("java.util.function.Function") "comparator-then-by-key")
 ;; What the methods a list or its element usually comes from return, a type variable
 ;; as its erasure: (declaring-class return-class (method argument-count ...) ...).
 ;; A call missing here stays unknown, which leaves an integer to the index overload.

@@ -48,6 +48,7 @@ class-tag-of
 class-value?
 collection-to-array
 comparator->cmp
+comparator-then-by-key
 compare-refuse
 compile-ns
 condition-message

@@ -122,7 +122,7 @@
 
 (define (snapshot)
   (vector (members-of 'class-statics-tbl) (flat-of 'class-ctors-tbl) (flat-of 'enum-class-tbl)
-          (members-of 'host-methods-tbl) (flat-of 'jhost-tag->fqn) (flat-of 'cd-default-tbl)
+          (members-of 'host-methods-tbl) (flat-of 'jhost-tag->fqn) (flat-of 'iface-default-tbl)
           (flat-of 'jvm-class-parents) (chains) (bound-syms)
           (keys-of 'class-statics-tbl) (keys-of 'host-methods-tbl)
           (var-roots) (untracked-keys)))
@@ -221,7 +221,7 @@
     (for-each (lambda (p) (emit! "var " (car p) " " (value-sig (cdr p)))) (var-roots))
     (for-each (lambda (k) (emit! "registry " k)) (untracked-keys))
     (for-each (lambda (p) (emit! "fqn " (car p) " " (value-sig (cdr p)))) (flat-of 'jhost-tag->fqn))
-    (for-each (lambda (p) (emit! "iface " (car p) " " (value-sig (cdr p)))) (flat-of 'cd-default-tbl))
+    (for-each (lambda (p) (emit! "iface " (car p) " " (value-sig (cdr p)))) (flat-of 'iface-default-tbl))
     (for-each (lambda (p) (emit! "supers " (car p) (apply string-append (map (lambda (x) (string-append " " x)) (cdr p)))))
               (flat-of 'jvm-class-parents))
     ;; a chain as a multiset: its ORDER is the arm-order rule's
