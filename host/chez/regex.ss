@@ -2326,8 +2326,12 @@
 (define (replacement-text replacement m)
   (cond
     ((string? replacement) (expand-dollar replacement m))
-    ((procedure? replacement) (jolt-str-render-one (jolt-invoke replacement (irx-result m))))
+    ((procedure? replacement) (fn-replacement (jolt-invoke replacement (irx-result m))))
     (else (jolt-str-render-one replacement))))
+
+;; clojure.string/replace quotes what a fn answers, which takes a String alone.
+(define (fn-replacement v)
+  (if (string? v) v (jolt-cast-throw v "java.lang.String" (jolt-null-invoke "String.indexOf(int)" "s"))))
 
 ;; A flat scan always fills every group. Supply those spans to the same
 ;; replacement parser as the engine, sharing one match vector across the scan.
