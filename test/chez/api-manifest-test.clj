@@ -231,26 +231,14 @@
 ;; JDK 21's instance methods these classes do not answer. One that jolt gains moves
 ;; from here to api-dispatch-method-rows, unless a registry table lists it already.
 (def unanswered
-  {"java.io.BufferedInputStream"
-   [["skipNBytes" 1]]
-   "java.io.ByteArrayInputStream"
-   [["skipNBytes" 1]]
-   "java.io.DataInputStream"
-   [["skipNBytes" 1]]
-   "java.io.File"
+  {"java.io.File"
    [["getFreeSpace" 0] ["getTotalSpace" 0] ["getUsableSpace" 0]]
    "java.io.FileInputStream"
-   [["getFD" 0] ["skipNBytes" 1]]
+   [["getFD" 0]]
    "java.io.FileOutputStream"
    [["getFD" 0]]
    "java.io.PrintStream"
-   [["charset" 0] ["writeBytes" 1]]
-   "java.io.PushbackInputStream"
-   [["skipNBytes" 1]]
-   "java.io.PushbackReader"
-   [["mark" 1] ["markSupported" 0] ["reset" 0]]
-   "java.io.StringReader"
-   [["markSupported" 0]]
+   [["charset" 0]]
    "java.lang.Boolean"
    [["describeConstable" 0]]
    "java.lang.Byte"

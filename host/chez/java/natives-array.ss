@@ -1653,24 +1653,6 @@
   ;; (host-class.ss ref-kind-probes)
   (lambda () (list (make-jolt-array (make-bytevector 1 0) 'byte) (make-jhost "object" (vector)))))
 
-;; clojure.java.io/reader over a char-array reads its chars (the JVM char[] branch).
-;; Only a CHAR array: this used to take every array, so a byte[] — a
-;; ByteArrayInputStream decoded as UTF-8 on the JVM — read as the text of its
-;; element values ((line-seq (io/reader (.getBytes "a\nb"))) was ("971098")).
-;; Every other array kind goes to jolt-io-reader, whose byte[] arm decodes it and
-;; which refuses the rest the way the JVM does.
-;; A char[] is characters already, so :encoding has nothing to decode -- but the
-;; options are still checked, as io/reader checks them for any source.
-(def-var! "clojure.java.io" "reader"
-  (lambda (x . opts)
-    (if (and (jolt-array? x) (eq? (jolt-array-kind x) 'char))
-        (begin
-          (io-opts-check! opts)
-          ;; a BufferedReader over the chars on the JVM
-          (string-reader-buffered!
-            (host-new "StringReader" (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq x)))))))
-        (apply jolt-io-reader x opts))))
-
 ;; --- bind into clojure.core -------------------------------------------------
 (for-each (lambda (p) (def-var! "clojure.core" (car p) (cdr p)))
   (list

@@ -423,6 +423,24 @@
                (catch java.net.SocketException e (.getMessage e)))
           "Unresolved address")
 
+;; the constructors look the host up, then check the port, then connect
+(let [refusal (fn [f] (try (.close ^java.io.Closeable (f)) :opened
+                           (catch Exception e [(.getSimpleName (class e)) (.getMessage e)])))]
+  (check-eq "Socket refuses a port that is none"
+            [(refusal #(java.net.Socket. "127.0.0.1" 70000))
+             (refusal #(java.net.Socket. (java.net.InetAddress/getByName "127.0.0.1") -1))]
+            [["IllegalArgumentException" "port out of range:70000"]
+             ["IllegalArgumentException" "port out of range:-1"]])
+  (check-eq "ServerSocket refuses one too"
+            [(refusal #(java.net.ServerSocket. 131072)) (refusal #(java.net.ServerSocket. -1 5))]
+            [["IllegalArgumentException" "Port value out of range: 131072"]
+             ["IllegalArgumentException" "Port value out of range: -1"]])
+  (check-eq "a Socket to a host nobody knows says its name, once the port is one"
+            [(refusal #(java.net.Socket. "no-such-host.invalid" 80))
+             (refusal #(java.net.Socket. "no-such-host.invalid" 70000))]
+            [["UnknownHostException" "no-such-host.invalid"]
+             ["IllegalArgumentException" "port out of range:70000"]]))
+
 ;; java.net.StandardSocketOptions and the three calls that take one.
 (let [o java.net.StandardSocketOptions/SO_RCVBUF s (java.net.Socket.)]
   (check-eq "an option's name, str and type" [(.name o) (str o) (.type o)] ["SO_RCVBUF" "SO_RCVBUF" Integer])
