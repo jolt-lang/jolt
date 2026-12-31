@@ -718,7 +718,7 @@
         tag-cls (when (and tag (not (array-word-tag? tag))) (tag-class ctx tag))
         base-meta (if tag-cls (assoc base0 :tag tag-cls) base0)
         node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
-    (host-intern! ctx cur nm)
+    (host-intern! ctx cur nm (some-> (:arglists base0) le/unquote-form))
     (if (< (count items) 3)
       ;; (def name) with no init (declare): the cell is reserved, so a forward
       ;; reference resolves; the back end keys on :no-init, and emits set-var-meta!
