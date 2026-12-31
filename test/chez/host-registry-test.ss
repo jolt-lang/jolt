@@ -13,6 +13,8 @@
 ;;     inherits the link; reflection's entries list a shadowed member once
 ;;   - the runtime's own derivations agree with the graph and with each other
 ;;   - every List shim has a row for each of List's two removes
+;;   - a stream's methods run under its lock (stream-lock.ss), one a library adds
+;;     included, and it keeps half of a surrogate pair itself
 ;;   - a java.util collection's kind is the one its class says, and = and equals find
 ;;     the arm that looks a Map's keys and a Set's members up
 ;;
@@ -142,10 +144,12 @@
 ;; host objects they make
 (define record-names '())
 (define object-tags (make-hashtable string-hash string=?))
+(define made-stream-tags '())
 (define (scan-datum! d)
   (when (pair? d)
-    (when (and (memq (car d) '(make-jhost make-jhost*)) (pair? (cdr d)) (string? (cadr d)))
-      (hashtable-set! object-tags (cadr d) #t))
+    (when (and (memq (car d) '(make-jhost make-jhost* make-jstream)) (pair? (cdr d)) (string? (cadr d)))
+      (hashtable-set! object-tags (cadr d) #t)
+      (when (eq? (car d) 'make-jstream) (set! made-stream-tags (cons (cadr d) made-stream-tags))))
     (let loop ((d d))
       (when (pair? d) (scan-datum! (car d)) (loop (cdr d))))))
 (for-each
@@ -180,10 +184,11 @@
           (map (lambda (r) (record-of r #f)) record-types)))
 ;; the values of one type: for a tag, state X itself and a state holding X
 (define (objects-of tag)
-  (append (map (lambda (x) (make-jhost tag x)) contents)
-          (map (lambda (x) (make-jhost tag (make-vector 16 x))) contents)))
+  (define (make state) (if (member tag made-stream-tags) (make-jstream tag state #f) (make-jhost tag state)))
+  (append (map make contents)
+          (map (lambda (x) (make (make-vector 16 x))) contents)))
 (define (records-of rtd) (map (lambda (x) (record-of rtd x)) contents))
-(define jhost-rtd (record-rtd (make-jhost "x" #f)))
+(define host-object-rtds (map record-rtd (list (make-jhost "x" #f) (make-jstream "x" #f #f))))
 ;; The walks are not keyed on a deftype instance, a reify or a procedure, nor the
 ;; class walk on a host table, so there an arm may look inside.
 (define (extends? r name)
@@ -210,7 +215,7 @@
       (map (lambda (t) (cons t (objects-of t)))
            (list-sort string<? (vector->list (hashtable-keys object-tags))))
       (map (lambda (r) (cons (record-type-name r) (records-of r)))
-           (filter (lambda (r) (not (or (eq? r jhost-rtd) (unkeyed? r) (and (table? r) (not tables-keyed?)))))
+           (filter (lambda (r) (not (or (memq r host-object-rtds) (unkeyed? r) (and (table? r) (not tables-keyed?)))))
                    record-types))))
   (define others
     (append unkeyed-samples
@@ -250,6 +255,44 @@
     (ok (format "runtime: ~a tells remove(int) from remove(Object)" tag)
         (string=? (host-overload-name (make-jhost tag (vector)) "remove(int)" "remove" 1) "remove(int)")))
   list-tags)
+
+;; --- a stream's lock -----------------------------------------------------------
+;; What another thread does while this one is in a stream. No stream takes its lock
+;; before the process has started a second thread.
+(fork-thread void)
+(define (while-held s thunk)
+  (let ((answer 'waits))
+    (call-with-stream s
+      (lambda ()
+        (fork-thread (lambda () (set! answer (thunk))))
+        (let wait ((n 40))
+          (when (and (eq? answer 'waits) (fx> n 0)) (sleep (make-time 'time-duration 5000000 0)) (wait (fx- n 1))))
+        answer))))
+(define (method-waits? s name . args)
+  (eq? 'waits (while-held s (lambda () (apply (host-method-ref (jhost-tag s) name) s args) 'over))))
+(define (bytes-in) (make-in-stream (open-bytevector-input-port (bytevector 1 2 3))))
+(define (text-in) (make-char-reader (open-string-input-port "abc")))
+(define (text-out) (make-char-writer (let-values (((port text) (open-string-output-port))) port)))
+(ok "stream: every tag a stream is made with has a guard"
+    (for-all (lambda (tag) (hashtable-contains? host-method-guards (hashtable-ref host-methods-tbl tag #f)))
+             (remp (lambda (tag) (member tag '("piped-reader" "piped-writer"))) made-stream-tags)))
+(ok "stream: a read waits for the call another thread is in" (method-waits? (bytes-in) "read"))
+(ok "stream: a write waits for the call another thread is in" (method-waits? (text-out) "write" "x"))
+(ok "stream: a close does not" (not (method-waits? (bytes-in) "close")))
+(ok "stream: a stream made over another has its lock"
+    (let ((in (text-in)))
+      (eq? 'waits (while-held in (lambda () (record-method-dispatch (make-reader-adapter in) "read" jolt-nil) 'over)))))
+(register-host-methods! "in-stream" (list (cons "regTest" (lambda (self) 'late))))
+(ok "stream: a method registered later runs under the lock too"
+    (and (eq? ((host-method-ref "in-stream" "regTest") (bytes-in)) 'late) (method-waits? (bytes-in) "regTest")))
+(ok "stream: a tag with methods is too late to guard"
+    (raises? (lambda () (guard-host-methods! "in-stream" (lambda (name f mask) f)))))
+;; half a surrogate pair waits in the stream it was written to, so it costs no other
+;; writer anything and goes when the stream does
+(let ((w (text-out)))
+  (record-method-dispatch w "write" (jolt-list #xD83D))
+  (ok "stream: half a surrogate pair waits in its own writer"
+      (and (sink-holds-half? w) (fx=? sink-pending-live 0))))
 
 ;; What a java.util collection is, equality asks the kind its tag is registered under
 ;; (jutil-colls.ss), so each kind has to say what the class graph says. And it reads a

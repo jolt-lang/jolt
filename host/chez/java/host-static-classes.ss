@@ -748,13 +748,14 @@
 ;; digits where write(int)'s is a character. A char[] is its characters, by name and
 ;; from print(char[]), and its toString from print(Object).
 (define (print-piece x)
-  (if (char-array-arg? x) (char-array->string x) (print-object-piece x)))
+  (if (char-array-arg? x) (char-array-piece x 0 (ja-len x)) (print-object-piece x)))
 (define (print-object-piece x) (if (jsurr? x) x (render-piece x)))
 ;; BUF is the name of the parameter whose length the JDK reads of a nil
 (define (print-chars-piece buf)
   (lambda (x) (if (jolt-nil? x) (throw-null-array buf) (print-piece x))))
 ;; The members of a sink that prints. PUT takes the sink, the piece, #f for none, and
-;; whether a newline follows it.
+;; whether a newline follows it. The piece is made before PUT takes the sink's lock
+;; (stream-lock.ss).
 (define (print-row put piece) (lambda (self x) (put self (piece x) #f) jolt-nil))
 (define (println-row put piece) (lambda (self x) (put self (piece x) #t) jolt-nil))
 (define (println-by-name put)
@@ -776,34 +777,53 @@
 ;; --- surrogate units written one at a time to a sink with no builder -----------
 ;; A StringWriter pairs units in its StringBuffer (string-builder.ss). A sink
 ;; that goes straight to a port has nowhere to hold a high unit while it waits
-;; for its low one, so it waits here, keyed by the sink. sink-text is what a
-;; piece puts out now: a string as it is; a high unit nothing yet; a low one
-;; after its high unit the character the two spell; a unit with no partner
+;; for its low one. A stream keeps it itself (stream-lock.ss jstream-half); the
+;; half of any other sink, a port-writer's port, waits in a table. sink-text is
+;; what a piece puts out now: a string as it is; a high unit nothing yet; a low
+;; one after its high unit the character the two spell; a unit with no partner
 ;; U+FFFD. Closing a sink writes (sink-text sink ""), so a high unit that came
-;; last is not dropped with it. The count is read unlocked as the "nothing waits anywhere" test,
-;; so a plain string write takes no lock.
+;; last is not dropped with it. The table's count is read unlocked as the "no
+;; port waits" test, so a plain string write takes no lock.
 (define sink-pending (make-weak-eq-hashtable))
 (define sink-pending-mu (make-mutex))
 (define (sink-text sink p)
+  (if (jstream? sink)
+      (let ((hi (jstream-half sink)))
+        (if (and (not hi) (string? p))
+            p
+            (paired-text hi p (lambda (half) (jstream-half-set! sink half)))))
+      (if (and (string? p) (fx=? sink-pending-live 0))
+          p
+          (jolt-with-mutex sink-pending-mu
+            (let ((hi (hashtable-ref sink-pending sink #f)))
+              (paired-text hi p
+                (lambda (half)
+                  (set! sink-pending-live
+                        (fx+ sink-pending-live (fx- (if half 1 0) (if hi 1 0))))
+                  (if half
+                      (hashtable-set! sink-pending sink half)
+                      (hashtable-delete! sink-pending sink)))))))))
+;; What P puts out after HI, the half that waits or #f. KEEP! takes the half that
+;; waits from then on, or #f, when that changes.
+(define (paired-text hi p keep!)
   (cond
-    ((and (string? p) (fx=? sink-pending-live 0)) p)
-    (else (sink-text-1 sink p))))
-(define (sink-text-1 sink p)
-  (if (and (string? p) (fx=? sink-pending-live 0))
-      p
-      (jolt-with-mutex sink-pending-mu
-        (let ((hi (hashtable-ref sink-pending sink #f)))
-          (when hi
-            (hashtable-delete! sink-pending sink)
-            (set! sink-pending-live (fx- sink-pending-live 1)))
-          (cond
-            ((string? p) (if hi (string-append jolt-replacement-string p) p))
-            ((jsurr-high? p)
-             (hashtable-set! sink-pending sink (jsurr-unit p))
-             (set! sink-pending-live (fx+ sink-pending-live 1))
-             (if hi jolt-replacement-string ""))
-            (hi (string (surrogates->char hi (jsurr-unit p))))
-            (else jolt-replacement-string))))))
+    ((string? p) (when hi (keep! #f)) (if hi (string-append jolt-replacement-string p) p))
+    ((jsurr-high? p) (keep! (jsurr-unit p)) (if hi jolt-replacement-string ""))
+    ((torn-text? p)
+     (let ((lead (torn-text-lead p)) (trail (torn-text-trail p)))
+       (when (or hi trail) (keep! trail))
+       (string-append (cond ((and hi lead) (string (surrogates->char hi lead)))
+                            ((or hi lead) jolt-replacement-string)
+                            (else ""))
+                      (torn-text-text p))))
+    (hi (keep! #f) (string (surrogates->char hi (jsurr-unit p))))
+    (else jolt-replacement-string)))
+;; Does a half wait in SINK?
+(define (sink-holds-half? sink)
+  (if (jstream? sink)
+      (and (jstream-half sink) #t)
+      (and (not (fx=? sink-pending-live 0))
+           (jolt-with-mutex sink-pending-mu (hashtable-contains? sink-pending sink)))))
 ;; A port-writer's sink is its live port, so stdout and a with-out-str capture
 ;; never pair with each other; core print's own writes to the port (printing.ss)
 ;; key by it too, so print of each half of a pair puts out the character.
@@ -896,7 +916,7 @@
     ((null? rest)
      (cond ((string? x) x)
            ((writer-int? x) (unit-piece (jnum->exact x)))
-           ((char-array-arg? x) (char-array->string x))
+           ((char-array-arg? x) (char-array-piece x 0 (ja-len x)))
            ((jolt-nil? x) (writer-nil sink rest))
            ((bytes?) (utf8-bytes->string (byte-array-range x rest)))
            (else (refuse))))
@@ -1099,7 +1119,7 @@
     (if (fx> (vector-length st) 2) (vector-ref st 2) (pw-writer-target? (vector-ref st 0)))))
 ;; A PrintStream answers 'print-stream: it takes bytes, so a char goes to it as text.
 (define (pw-writer-target? t)
-  (or (and (jhost? t) (string=? (jhost-tag t) "print-stream") 'print-stream)
+  (or (and (print-stream? t) 'print-stream)
       (and (jhost? t)
            (not (string=? (jhost-tag t) "port-writer"))
            (not (string=? (jhost-tag t) "writer"))
@@ -1107,35 +1127,39 @@
       (and (not (jhost? t)) (iface-method t "write" #f) #t)))
 ;; Text into a target that is not a Writer of its own: stdout/stderr, a
 ;; StringWriter/StringBuilder, or clojure.pprint's pretty-writer.
-(define (pw-emit-text t s)
+(define (pw-emit-text self t s)
   (cond
     ;; through port-writer-port, not the raw slot: a port-writer holds the SYMBOL
     ;; 'out / 'err and resolves it per call, so a (PrintWriter. *out*) built inside
     ;; a with-out-str writes to the capture rather than past it.
-    ;; S may be a surrogate unit (#1455): a builder pairs it itself, and the
-    ;; other two through sink-text.
+    ;; S may be a surrogate unit (#1455): a builder pairs it itself, the other
+    ;; two through sink-text, a port with what else is written to it.
     ((and (jhost? t) (string=? (jhost-tag t) "port-writer"))
      (let ((p (port-writer-port t))) (display (sink-text p s) p)))
     ((jhost? t) (sb-append*! t s))
-    (else (jolt-invoke (var-deref "clojure.pprint" "-write") t (sink-text t s)))))
+    (else (jolt-invoke (var-deref "clojure.pprint" "-write") t (sink-text self s)))))
 (define (pw-text! self s)
   (let ((t (pw-target self)) (w (pw-writer? self)))
     (cond
-      ((not w) (pw-emit-text t s))
+      ((not w) (pw-emit-text self t s))
+      ((torn-text? s)
+       (when (torn-text-lead s) (pw-char! self (torn-text-lead s)))
+       (pw-text! self (torn-text-text s))
+       (when (torn-text-trail s) (pw-char! self (torn-text-trail s))))
       ((eq? w 'print-stream) (record-method-dispatch t "append" (jolt-list s)))
       ((jsurr? s) (record-method-dispatch t "write" (jolt-list (->num (jsurr-unit s)))))
       (else (record-method-dispatch t "write" (jolt-list s (->num 0) (->num (string-length s))))))))
 (define (pw-char! self c)                 ; c: the char's code
   (let ((t (pw-target self)) (w (pw-writer? self)))
     (cond
-      ((not w) (pw-emit-text t (unit-piece c)))
+      ((not w) (pw-emit-text self t (unit-piece c)))
       ((eq? w 'print-stream) (record-method-dispatch t "append" (jolt-list (unit-piece c))))
       (else (record-method-dispatch t "write" (jolt-list (->num c)))))))
 (define (pw-newline! self)
   (let ((t (pw-target self)))
     (if (pw-writer? self)
         (record-method-dispatch t "write" (jolt-list "\n"))
-        (pw-emit-text t "\n"))))
+        (pw-emit-text self t "\n"))))
 (define (pw-pass! self name)              ; flush / close, when the target has one
   (let ((t (pw-target self)))
     (when (or (and (jhost? t) (host-method-ref (jhost-tag t) name))
@@ -1199,9 +1223,7 @@
 ;; after println, printf and format, as the JDK's does.
 (define pw-output-stream (jolt-symbol #f "java.io.OutputStream"))
 (define (pw-wrap-output-stream t cs-args)
-  (if (and (jhost? t)
-           (not (string=? (jhost-tag t) "print-stream"))
-           (jolt-truthy? (instance-check pw-output-stream t)))
+  (if (and (not (print-stream? t)) (jolt-truthy? (instance-check pw-output-stream t)))
       (host-new "java.io.BufferedWriter" (apply host-new "java.io.OutputStreamWriter" t cs-args))
       t))
 ;; PrintWriter(fileName[, csn | charset]) and PrintWriter(File[, ...]) open the
@@ -1215,7 +1237,7 @@
          (t (if file?
                 (pw-wrap-output-stream (host-new "java.io.FileOutputStream" t0) rest)
                 (pw-wrap-output-stream t0 (if (pair? rest) (cdr rest) '())))))
-    (make-jhost "print-writer" (vector t #f (pw-writer-target? t) auto? #f))))
+    (make-jstream "print-writer" (vector t #f (pw-writer-target? t) auto? #f) (stream-lock-over t))))
 (define (pw-auto-flush! self)
   (let ((st (jhost-state self)))
     (when (and (fx> (vector-length st) 3) (vector-ref st 3))
@@ -1223,11 +1245,13 @@
 (register-class-ctor! "PrintWriter" (lambda args (make-print-writer args)))
 (register-class-ctor! "java.io.PrintWriter" (lambda args (make-print-writer args)))
 (define (pw-print! self piece newline?)   ; print(char) too is text: write(s, 0, 1)
-  (pw-guarded self
-    (lambda ()
-      (when piece (pw-text! self piece))
-      (when newline? (pw-newline! self))))
-  (when newline? (pw-auto-flush! self)))
+  (stream-call self #f
+    (begin
+      (pw-guarded self
+        (lambda ()
+          (when piece (pw-text! self piece))
+          (when newline? (pw-newline! self))))
+      (when newline? (pw-auto-flush! self)))))
 (register-host-methods! "print-writer"
   ;; write takes (buf off len) and renders an int as its character; append takes
   ;; (csq start end) and renders everything as text. Sharing append-text between
@@ -1247,12 +1271,13 @@
         (cons "println(Object)" (println-row pw-print! print-object-piece))
         (cons "println([C)" (println-row pw-print! (print-chars-piece "buf")))
         (cons "append" (lambda (self x . rest)
-                         (pw-guarded self
-                           (lambda ()
-                             (cond
-                               ((and (null? rest) (char? x)) (pw-char! self (char->integer x)))
-                               ((and (null? rest) (jsurr? x)) (pw-char! self (jsurr-unit x)))
-                               (else (pw-text! self (writer-append-text self x rest))))))
+                         (cond
+                           ((and (null? rest) (or (char? x) (jsurr? x)))
+                            (let ((c (if (char? x) (char->integer x) (jsurr-unit x))))
+                              (stream-call self #f (pw-guarded self (lambda () (pw-char! self c))))))
+                           (else
+                            (let ((s (writer-append-text self x rest)))
+                              (stream-call self #f (pw-guarded self (lambda () (pw-text! self s)))))))
                          self))
         (cons "printf" (lambda (self a . rest)
                          (jvm-format-pieces a rest
@@ -1289,7 +1314,7 @@
 (define (pwo-close-fn self) (vector-ref (jhost-state self) 2))
 (define (pwo-closed? self) (vector-ref (jhost-state self) 3))
 (define (pwo-add! self s)
-  (set-box! (pwo-buf self) (string-append (unbox (pwo-buf self)) s)))
+  (stream-call self #t (set-box! (pwo-buf self) (string-append (unbox (pwo-buf self)) s))))
 (define (pwo-flush! self)
   (let ((b (pwo-buf self)) (ff (pwo-flush-fn self)))
     (unless (or (pwo-closed? self) (string=? (unbox b) ""))
@@ -1297,7 +1322,8 @@
       (set-box! b ""))
     jolt-nil))
 (define (jolt-print-writer-on flush-fn close-fn)
-  (make-print-writer (list (make-jhost "print-writer-on" (vector (box "") flush-fn close-fn #f)))))
+  (make-print-writer
+    (list (make-jstream "print-writer-on" (vector (box "") flush-fn close-fn #f) (new-program-lock)))))
 (register-host-methods! "print-writer-on"
   (list (cons "write" (lambda (self x . rest)
                         (pwo-add! self (sink-text self (writer-piece-range self x rest)))
@@ -2576,11 +2602,12 @@
   ;; src is a String or a char[] ((StringReader. (char-array s)) — selmer's parser
   ;; reads templates this way); a char-array becomes the string of its chars.
   (lambda (src . _)
-    (make-jhost "string-reader"
+    (make-jstream "string-reader"
       (vector (cond ((string? src) src)
                     ((jolt-array? src) (strings-append (map-flat jolt-str-piece (seq->list (jolt-seq src)))))
                     (else (jolt-str-piece src)))
-              0 0 #f))))
+              0 0 #f)
+      (new-stream-lock))))
 ;; Slot 3 is set on the string-reader io/reader hands back over an in-memory
 ;; source (a jar entry, a baked resource): that one is a BufferedReader on the
 ;; JVM, to class and instance? alike, where a constructed StringReader is not.
@@ -2773,6 +2800,8 @@
 (define (pbr-open! st)
   (when (and (fx>? (vector-length st) 11) (vector-ref st 11))
     (throw-jvm 'java.io.IOException "Stream closed")))
+;; Can a read be answered from what was pushed back (stream-lock.ss)?
+(define (pushback-reader-holds-char? self) (pair? (vector-ref (jhost-state self) 1)))
 ;; Room for N more characters above what is pushed back, or the JDK's IOException.
 (define (pbr-room! st n)
   (when (fx>? (vector-length st) 11)
@@ -2781,7 +2810,8 @@
       (cond ((< left 0) (throw-jvm 'java.io.IOException "Pushback buffer overflow"))
             ((pair? l) (loop (- left 1) (cdr l)))))))
 (register-class-ctor! "PushbackReader"
-  (lambda (rdr . size) (make-jhost "pushback-reader" (make-pbr-state rdr #f size))))
+  (lambda (rdr . size)
+    (make-jstream "pushback-reader" (make-pbr-state rdr #f size) (stream-lock-over rdr))))
 ;; Fully-qualified aliases so (java.io.PushbackReader. …) / (java.io.StringReader. …)
 ;; resolve to these built-ins even when a library defines a deftype of the same
 ;; simple name (tools.reader), which would otherwise take the bare-name slot.
@@ -2800,7 +2830,7 @@
   ;; the size is its LineNumberReader's buffer; the pushback stays one character
   (when (and (pair? size) (<= (jnum->exact (car size)) 0))
     (throw-jvm 'IllegalArgumentException "Buffer size <= 0"))
-  (make-jhost "line-numbering-pushback-reader" (make-pbr-state rdr #t '())))
+  (make-jstream "line-numbering-pushback-reader" (make-pbr-state rdr #t '()) (stream-lock-over rdr)))
 (register-class-ctor! "LineNumberingPushbackReader" make-lnpbr)
 (register-class-ctor! "clojure.lang.LineNumberingPushbackReader" make-lnpbr)
 ;; One code unit from any reader, -1 at EOF. A PushbackReader asks for every
@@ -4028,7 +4058,7 @@
                            pos)))
              (if (fx=? pos limit) len (decode bv off pos limit)))))))
     (make-ops-in-stream
-     fill 3
+     src fill 3
      (lambda () (check) (jnum->exact (record-method-dispatch src "available" jolt-nil)))
      (lambda () (unless closed? (set! closed? #t) (record-method-dispatch src "close" jolt-nil)))
      check
@@ -4551,7 +4581,7 @@
                    ;; char-reader classed BufferedReader); a StringReader, a
                    ;; FileReader or an InputStreamReader is not
                    ((string=? iface "BufferedReader")
-                    (cond ((and (jhost? val) (string=? (jhost-tag val) "char-reader") (stream-class val))
+                    (cond ((and (char-reader? val) (stream-class val))
                            => (lambda (c) (jch-isa? c "java.io.BufferedReader")))
                           ((not (reader-jhost? val)) #f)
                           ((pushback-reader-tag? (jhost-tag val)) #f)

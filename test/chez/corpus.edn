@@ -2623,7 +2623,270 @@
   {:suite "host-interop / java.nio.file.Files" :label "getFileSystem and newFileSystem take file:/// for the default filesystem and no other file URI" :expected "[true true true \"Path component should be '/'\" \"Authority component present\" \"Query component present\" \"Fragment component present\" \"Provider \\\"http\\\" not found\" :exists \"Path component should be '/'\" \"URI does not match this provider\"]" :actual "(let [d (java.nio.file.FileSystems/getDefault) u (fn [s] (java.net.URI. s)) t (fn [f] (try (= d (f)) (catch java.nio.file.FileSystemAlreadyExistsException _ :exists) (catch RuntimeException e (ex-message e))))] (conj (mapv (fn [s] (t #(java.nio.file.FileSystems/getFileSystem (u s)))) [\"file:///\" \"file:/\" \"FILE:///\" \"file:///tmp\" \"file://host/\" \"file:///?q\" \"file:///#f\" \"http://x/\"]) (t #(java.nio.file.FileSystems/newFileSystem (u \"file:///\") {})) (t #(.newFileSystem (.provider d) (u \"file:///tmp\") {})) (t #(.getFileSystem (.provider d) (u \"http:///\")))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "the default provider's exists, readAttributesIfExists and newFileChannel" :expected "[true false 5 nil :uoe [5 \"java.nio.channels.NonWritableChannelException\"] \"/nonexistent-x\"]" :actual "(do (import [java.nio.file FileSystems LinkOption Paths StandardOpenOption] [java.nio.file.attribute BasicFileAttributes FileAttribute]) (let [d (.provider (FileSystems/getDefault)) f (java.io.File/createTempFile \"prov\" \".t\") p (.toPath f) q (Paths/get \"/nonexistent-x\" (into-array String [])) no (into-array LinkOption []) fa (into-array FileAttribute [])] (spit f \"hello\") (try [(.exists d p no) (.exists d q no) (.size ^BasicFileAttributes (.readAttributesIfExists d p BasicFileAttributes no)) (.readAttributesIfExists d q BasicFileAttributes no) (try (.readAttributesIfExists d p String no) (catch UnsupportedOperationException _ :uoe)) (with-open [c (.newFileChannel d p #{StandardOpenOption/READ} fa)] [(.size c) (try (.write c (java.nio.ByteBuffer/allocate 1)) (catch java.nio.channels.NonWritableChannelException e (.getName (class e))))]) (try (.newFileChannel d q #{StandardOpenOption/READ} fa) (catch java.nio.file.NoSuchFileException e (ex-message e)))] (finally (.delete f)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "a zip filesystem keeps its entries when another file replaces the archive, and writes them back" :expected "[\"old\" \"old\" \"new\"]" :actual "(do (import [java.nio.file Files FileSystems OpenOption CopyOption StandardCopyOption] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) zip (.resolve d \"a.zip\") junk (.resolve d \"junk\") open (fn [] (FileSystems/newFileSystem (java.net.URI/create (str \"jar:\" (.toUri zip))) {\"create\" \"true\"})) put (fn [z n s] (Files/write (.getPath z n (make-array String 0)) (.getBytes s) (make-array OpenOption 0))) read-entry (fn [z n] (String. (Files/readAllBytes (.getPath z n (make-array String 0)))))] (try (with-open [z (open)] (put z \"/old\" \"old\")) (let [z (open)] (spit (str junk) \"junk\") (Files/move junk zip (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING])) (let [seen (read-entry z \"/old\")] (put z \"/new\" \"new\") (.close z) (with-open [z (open)] [seen (read-entry z \"/old\") (read-entry z \"/new\")]))) (finally (Files/deleteIfExists zip) (Files/deleteIfExists junk) (Files/delete d)))))" :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "changing one file through a zip filesystem leaves the others' permissions, comment, extra field and time alone"
+   :expected "[[\"OWNER_EXECUTE\" \"OWNER_READ\" \"OWNER_WRITE\"] nil \"a comment\" [7 0 2 0 1 2] \"2020-01-02T03:04:07Z\" \"2020-01-02T03:04:07Z\" \"one\" \"two\"]"
+   :actual "(do (import '(java.nio.file Files FileSystems OpenOption Path LinkOption) '(java.nio.file.attribute FileAttribute FileTime PosixFilePermissions)
+            '(java.util.zip ZipEntry ZipFile ZipOutputStream))
+    (let [none (make-array OpenOption 0)
+          at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+          t (FileTime/from (java.time.Instant/parse \"2020-01-02T03:04:07Z\"))
+          zip (Files/createTempFile \"zipfs\" \".zip\" (make-array FileAttribute 0))]
+      (try
+        (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+          (.putNextEntry out (doto (ZipEntry. \"run\") (.setComment \"a comment\") (.setExtra (byte-array [7 0 2 0 1 2])) (.setLastModifiedTime t)))
+          (.write out (.getBytes \"one\"))
+          (.putNextEntry out (ZipEntry. \"plain\"))
+          (.write out (.getBytes \"two\")))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (Files/setAttribute (at fs \"/run\") \"zip:permissions\" (PosixFilePermissions/fromString \"rwx------\") (make-array LinkOption 0)))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (Files/writeString (at fs \"/new\") \"x\" none))
+        (let [seen (with-open [fs (FileSystems/newFileSystem zip)]
+                     [(sort (map str (Files/getAttribute (at fs \"/run\") \"zip:permissions\" (make-array LinkOption 0))))
+                      (Files/getAttribute (at fs \"/plain\") \"zip:permissions\" (make-array LinkOption 0))
+                      (str (Files/getLastModifiedTime (at fs \"/run\") (make-array LinkOption 0)))])]
+          (with-open [z (ZipFile. (.toFile zip))]
+            (let [e (.getEntry z \"run\")
+                  extra (vec (.getExtra e))]
+              [(first seen) (second seen) (.getComment e)
+               (some #(when (= [7 0 2 0 1 2] %) %) (partition 6 1 extra))
+               (str (.getLastModifiedTime e)) (nth seen 2)
+               (slurp (.getInputStream z e)) (slurp (.getInputStream z (.getEntry z \"plain\")))])))
+        (finally (Files/deleteIfExists zip)))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "an entry written again, or copied, in a zip filesystem keeps its permissions and comment, and so does one copied from a ZipFile to a ZipOutputStream"
+   :expected "[[\"rwxr-x---\" \"c\" \"again\"] [\"rwxr-x---\" \"c\" \"again\"] [\"rwxr-x---\" \"c\" \"again\"] [\"rwxr-x---\" \"c\" \"again\"]]"
+   :actual "(do (import '(java.nio.file CopyOption Files FileSystems OpenOption LinkOption) '(java.nio.file.attribute FileAttribute PosixFilePermissions)
+            '(java.util.zip ZipEntry ZipFile ZipOutputStream))
+    (let [none (make-array OpenOption 0)
+          at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+          temp #(Files/createTempFile \"zipfs\" \".zip\" (make-array FileAttribute 0))
+          zip (temp) again (temp)
+          shown (fn [archive n]
+                  [(with-open [fs (FileSystems/newFileSystem archive)]
+                     (some-> (Files/getAttribute (at fs n) \"zip:permissions\" (make-array LinkOption 0)) PosixFilePermissions/toString))
+                   (with-open [z (ZipFile. (.toFile archive))] (.getComment (.getEntry z n)))
+                   (with-open [z (ZipFile. (.toFile archive))] (slurp (.getInputStream z (.getEntry z n))))])]
+      (try
+        (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+          (.putNextEntry out (doto (ZipEntry. \"run\") (.setComment \"c\")))
+          (.write out (.getBytes \"one\")))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (Files/setAttribute (at fs \"run\") \"zip:permissions\" (PosixFilePermissions/fromString \"rwxr-x---\") (make-array LinkOption 0)))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (Files/writeString (at fs \"run\") \"again\" none)
+          (Files/copy (at fs \"run\") (at fs \"copy\") (make-array CopyOption 0)))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (Files/move (at fs \"copy\") (at fs \"moved\") (make-array CopyOption 0))
+          (Files/copy (at fs \"run\") (at fs \"copy\") (make-array CopyOption 0)))
+        (with-open [in (ZipFile. (.toFile zip)) out (ZipOutputStream. (Files/newOutputStream again none))]
+          (doseq [e (enumeration-seq (.entries in))]
+            (.putNextEntry out (ZipEntry. ^ZipEntry e))
+            (.transferTo (.getInputStream in e) out)))
+        [(shown zip \"run\") (shown zip \"copy\") (shown zip \"moved\") (shown again \"run\")]
+        (finally (Files/deleteIfExists zip) (Files/deleteIfExists again)))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a zip filesystem gives the archive it writes the permissions it had, and changes none it may not write to"
+   :expected "[\"rw-r-----\" [true true false [:refused :refused :refused :refused :refused :refused] \"one\"]]"
+   :actual "(do (import '(java.nio.file CopyOption Files FileSystems OpenOption LinkOption ReadOnlyFileSystemException) '(java.nio.file.attribute FileAttribute FileTime PosixFilePermissions)
+            '(java.util.zip ZipEntry ZipOutputStream))
+    (if-not (.contains (.supportedFileAttributeViews (FileSystems/getDefault)) \"posix\")
+      [\"rw-r-----\" [true true false [:refused :refused :refused :refused :refused :refused] \"one\"]]
+      (let [none (make-array OpenOption 0)
+            links (make-array LinkOption 0)
+            at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+            zip (Files/createTempFile \"zipfs\" \".zip\" (make-array FileAttribute 0))
+            mode! #(Files/setPosixFilePermissions zip (PosixFilePermissions/fromString %))]
+        (try
+          (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+            (.putNextEntry out (ZipEntry. \"a\"))
+            (.write out (.getBytes \"one\")))
+          (mode! \"rw-r-----\")
+          (with-open [fs (FileSystems/newFileSystem zip)]
+            (Files/writeString (at fs \"b\") \"two\" none))
+          (let [kept (PosixFilePermissions/toString (Files/getPosixFilePermissions zip links))]
+            (mode! \"r--r-----\")
+            [kept
+             (if (Files/isWritable zip)   ; root may write to it anyway
+               [true true false [:refused :refused :refused :refused :refused :refused] \"one\"]
+               (let [answer (with-open [fs (FileSystems/newFileSystem zip)]
+                              (let [m #(try (%) :taken (catch ReadOnlyFileSystemException _ :refused))]
+                                [(.isReadOnly fs) (.isReadOnly (first (.getFileStores fs))) (Files/isWritable (at fs \"a\"))
+                                 [(m #(Files/writeString (at fs \"c\") \"x\" none))
+                                  (m #(Files/delete (at fs \"nope\")))
+                                  (m #(Files/createDirectory (at fs \"d\") (make-array FileAttribute 0)))
+                                  (m #(Files/copy (at fs \"a\") (at fs \"e\") (make-array CopyOption 0)))
+                                  (m #(Files/setLastModifiedTime (at fs \"a\") (FileTime/fromMillis 0)))
+                                  (m #(Files/newByteChannel (at fs \"a\") #{java.nio.file.StandardOpenOption/WRITE} (make-array FileAttribute 0)))]
+                                 (Files/readString (at fs \"a\"))]))]
+                 answer))])
+          (finally (mode! \"rw-------\") (Files/deleteIfExists zip))))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a zip filesystem refuses an archive with a . or .. step in a name, and knows other names by their path"
+   :expected "[{\"../evil\" \"ZIP file can't be opened as a file system because entry \\\"/../evil\\\" has a '.' or '..' element in its name\", \"a/./c\" \"ZIP file can't be opened as a file system because entry \\\"/a/./c\\\" has a '.' or '..' element in its name\", \"a//..\" \"ZIP file can't be opened as a file system because entry \\\"/a/..\\\" has a '.' or '..' element in its name\", \"./\" \"ZIP file can't be opened as a file system because entry \\\"/.\\\" has a '.' or '..' element in its name\"} [[\"/\" \"/...\" \"/a\" \"/a/..b\" \"/a/b\" \"/abs\" \"/d\" \"/d/e\"] [\"/abs\" \"a//b\" \"/abs2\"]] [\"/abs\" \"a//b\" \"a/..b\" \"x\" \"x\" \"x\"]]"
+   :actual "(do (import '(java.nio.file Files FileSystems FileVisitOption OpenOption) '(java.nio.file.attribute FileAttribute) '(java.util.zip ZipEntry ZipOutputStream ZipFile))
+    (let [none (make-array OpenOption 0)
+          zip (Files/createTempFile \"zipfs\" \".zip\" (make-array FileAttribute 0))
+          at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+          write! (fn [names]
+                   (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+                     (doseq [n names]
+                       (.putNextEntry out (ZipEntry. ^String n))
+                       (when-not (.endsWith ^String n \"/\") (.write out (.getBytes ^String n))))))]
+      (try
+        [(into {} (for [n [\"../evil\" \"a/./c\" \"a//..\" \"./\"]]
+                    (do (write! [\"ok\" n])
+                        [n (try (.close (FileSystems/newFileSystem zip)) :opened
+                                (catch java.util.zip.ZipException e (.getMessage e)))])))
+         (do (write! [\"/abs\" \"a//b\" \"...\" \"a/..b\" \"d//e/\"])
+             (with-open [fs (FileSystems/newFileSystem zip)]
+               [(sort (map str (take 50 (iterator-seq (.iterator (Files/walk (at fs \"/\") 9 (make-array FileVisitOption 0)))))))
+                [(Files/readString (at fs \"/abs\")) (Files/readString (at fs \"a/b\"))
+                 (do (Files/writeString (at fs \"abs2\") \"/abs2\" none) (Files/readString (at fs \"/abs2\")))]]))
+         (do (write! [\"/abs\" \"a//b\" \"a/..b\"])
+             (with-open [fs (FileSystems/newFileSystem zip)] (Files/writeString (at fs \"x\") \"x\" none))
+             (with-open [z (ZipFile. (.toFile zip))]
+               (let [read #(some->> (.getEntry z %) (.getInputStream z) slurp)]
+                 [(read \"abs\") (read \"a/b\") (read \"a/..b\") (read \"x\")
+                  (with-open [fs (FileSystems/newFileSystem zip)] (Files/readString (at fs \"/x\")))
+                  (with-open [fs (FileSystems/newFileSystem zip)] (Files/readString (at fs \"x\")))])))]
+        (finally (Files/deleteIfExists zip)))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a file that is no zip archive is told what is wrong with it when its name says it is one"
+   :expected "[[\"java.util.zip.ZipException\" \"zip END header not found\"] [\"java.util.zip.ZipException\" \"zip END header not found\"] [\"java.nio.file.ProviderNotFoundException\" \"Provider not found\"] [\"java.nio.file.ProviderNotFoundException\" \"Provider not found\"] [\"java.util.zip.ZipException\" \"zip END header not found\"]]"
+   :actual "(do (import '(java.nio.file Files FileSystems) '(java.nio.file.attribute FileAttribute))
+    (let [d (Files/createTempDirectory \"zipfs\" (make-array FileAttribute 0))
+          file (fn [n s] (let [p (.resolve d ^String n)] (spit (.toFile p) s) p))
+          opened (fn [f] (try (.close ^java.io.Closeable (f)) :opened (catch Exception e [(.getName (class e)) (.getMessage e)])))
+          junk (file \"junk.zip\" \"junk\") empty-jar (file \"empty.jar\" \"\") other (file \"junk.bin\" \"junk\")]
+      (try
+        [(opened #(FileSystems/newFileSystem junk)) (opened #(FileSystems/newFileSystem empty-jar {\"create\" \"true\"}))
+         (opened #(FileSystems/newFileSystem other)) (opened #(FileSystems/newFileSystem d))
+         (opened #(FileSystems/newFileSystem (java.net.URI. (str \"jar:\" (.toUri junk))) {}))]
+        (finally (run! #(Files/delete %) [junk empty-jar other d])))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "what a zip filesystem answers for a directory that is written to, for options that do not go together and once it is closed"
+   :expected "[[\"java.nio.file.FileAlreadyExistsException\" \"/d\"] [\"java.nio.file.NoSuchFileException\" \"/d\"] [\"java.lang.IllegalArgumentException\" \"APPEND + TRUNCATE_EXISTING not allowed\"] [\"java.lang.UnsupportedOperationException\" \"'WRITE' not allowed\"] false [\"META-INF/MANIFEST.MF\" \"a\" \"d/\" \"META-INF/\"] [\"/a\" false [\"java.nio.file.ClosedFileSystemException\" nil]]]"
+   :actual "(do (import '(java.nio.file Files FileSystems LinkOption OpenOption StandardOpenOption) '(java.nio.file.attribute FileAttribute) '(java.util.zip ZipFile))
+    (let [d (Files/createTempDirectory \"zipfs\" (make-array FileAttribute 0))
+          zip (.resolve d \"z.zip\")
+          none (make-array OpenOption 0) fas (make-array FileAttribute 0)
+          at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+          m (fn [f] (try (f) :ok (catch Exception e [(.getName (class e)) (.getMessage e)])))
+          fs (FileSystems/newFileSystem zip {\"create\" \"true\"})]
+      (try
+        (Files/writeString (at fs \"a\") \"one\" none)
+        (Files/createDirectory (at fs \"d\") fas)
+        (Files/createDirectory (at fs \"META-INF\") fas)
+        (Files/writeString (at fs \"META-INF/MANIFEST.MF\") \"Manifest-Version: 1.0\\n\" none)
+        (let [answers [(m #(Files/writeString (at fs \"/d\") \"x\" none))
+                       (m #(Files/newByteChannel (at fs \"/d\") #{StandardOpenOption/READ} fas))
+                       (m #(Files/writeString (at fs \"a\") \"x\" (into-array OpenOption [StandardOpenOption/APPEND StandardOpenOption/TRUNCATE_EXISTING])))
+                       (m #(Files/newInputStream (at fs \"a\") (into-array OpenOption [StandardOpenOption/WRITE])))
+                       (Files/isExecutable (at fs \"a\"))]]
+          (.close fs)
+          (conj answers
+                (with-open [z (ZipFile. (.toFile zip))] (mapv str (enumeration-seq (.entries z))))
+                [(str (at fs \"/a\")) (.isReadOnly fs) (m #(Files/exists (at fs \"a\") (make-array LinkOption 0)))]))
+        (finally (Files/deleteIfExists zip) (Files/delete d)))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a channel on an entry of a zip filesystem reads back what it wrote, and is the entry's content once it closes"
+   :expected "[[false 3 false \"abc\"] [\"one\" 6 [6 \"Illegal position -1\"] 2 4 [6 0 2 -1] :unsupported \"abZZef\"] [3 1 \"XbZZef\"] [:not-writable :not-writable :closed] [:null :illegal] [\"rwx------\" \"rwx------\" \"rwx------\" \"rwx------\"]]"
+   :actual "(do (import '(java.nio ByteBuffer) '(java.nio.channels ClosedChannelException NonWritableChannelException) '(java.nio.file Files FileSystems LinkOption OpenOption StandardOpenOption) '(java.nio.file.attribute FileAttribute PosixFilePermissions) '(java.util.zip ZipEntry ZipOutputStream))
+    (let [none (make-array OpenOption 0) fa (make-array FileAttribute 0) lo (make-array LinkOption 0)
+          w StandardOpenOption/WRITE c StandardOpenOption/CREATE
+          zip (Files/createTempFile \"zipfs\" \".zip\" fa)
+          at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+          options (fn [& os] (into-array OpenOption os))
+          bytes-of (fn [s] (ByteBuffer/wrap (.getBytes ^String s)))
+          refused (fn [f] (try (f) :taken
+                            (catch IllegalArgumentException e (or (ex-message e) :illegal)) (catch NullPointerException _ :null)
+                            (catch UnsupportedOperationException _ :unsupported)
+                            (catch NonWritableChannelException _ :not-writable) (catch ClosedChannelException _ :closed)))
+          owner (into-array FileAttribute [(PosixFilePermissions/asFileAttribute (PosixFilePermissions/fromString \"rwx------\"))])]
+      (try
+        (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+          (.putNextEntry out (ZipEntry. \"run\")) (.write out (.getBytes \"one\")))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (let [run (at fs \"run\") mode (fn [s] (PosixFilePermissions/toString (Files/getAttribute (at fs s) \"zip:permissions\" lo)))]
+            [(with-open [ch (Files/newByteChannel (at fs \"new\") (options w c))]
+               (let [before (Files/exists (at fs \"new\") lo) n (.write ch (bytes-of \"abc\")) during (Files/exists (at fs \"new\") lo)]
+                 (.close ch)
+                 [before n during (Files/readString (at fs \"new\"))]))
+             (let [ch (Files/newByteChannel run (options w))
+                   n (.write ch (bytes-of \"abcdef\"))
+                   seen (Files/readString run)
+                   past [(.position (.position ch 99)) (refused #(.position ch -1))]
+                   n2 (do (.position ch 2) (.write ch (bytes-of \"ZZ\")))
+                   at4 (.position ch)
+                   reads [(.size ch) (.read ch (ByteBuffer/allocate 0)) (.read ch (ByteBuffer/allocate 9)) (.read ch (ByteBuffer/allocate 0))]
+                   cut (refused #(.truncate ch 1))]
+               (.close ch)
+               [seen n past n2 at4 reads cut (Files/readString run)])
+             (with-open [ch (Files/newByteChannel run (options StandardOpenOption/APPEND))]
+               (let [end (- (.position ch) 3) n (do (.position ch 0) (.write ch (bytes-of \"X\")))]
+                 (.close ch)
+                 [end n (Files/readString run)]))
+             (let [ch (Files/newByteChannel run none)]
+               [(refused #(.write ch (bytes-of \"x\"))) (do (.close ch) (refused #(.truncate ch 0))) (refused #(.size ch))])
+             [(refused #(Files/newByteChannel run #{nil} fa)) (refused #(Files/newByteChannel run #{LinkOption/NOFOLLOW_LINKS} fa))]
+             (do (Files/createDirectories (at fs \"x/y\") owner) (Files/createFile (at fs \"x/f\") owner)
+                 (.close (Files/newByteChannel (at fs \"x/c\") #{w c} owner))
+                 (mapv mode [\"x\" \"x/y\" \"x/f\" \"x/c\"]))]))
+        (finally (Files/deleteIfExists zip)))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "what a zip filesystem calls the file that an operation missed or found in the way"
+   :expected "[[\"/nope\" \"/nope\" \"/nope\" \"/d/x\" \"/q\" \"/nope\" \"/nope\" \"/nope\" \"nope\" \"nope\"] [\"/d\" \"/d\" \"/d\"] [\"nope\" \"run\"] [\"/d\" \"/d: is a directory\"] [:archive :archive]]"
+   :actual "(do (import '(java.nio.file CopyOption FileAlreadyExistsException Files FileSystemException FileSystems LinkOption NoSuchFileException NotDirectoryException OpenOption StandardOpenOption) '(java.nio.file.attribute FileAttribute) '(java.util.zip ZipEntry ZipOutputStream))
+    (let [none (make-array OpenOption 0) fa (make-array FileAttribute 0) lo (make-array LinkOption 0) cs (make-array CopyOption 0)
+          zip (Files/createTempFile \"zipfs\" \".zip\" fa)
+          write (into-array OpenOption [StandardOpenOption/WRITE])
+          named (fn [c f] (try (f) :done (catch FileSystemException e (if (instance? c e) (ex-message e) (class e)))))]
+      (try
+        (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+          (.putNextEntry out (ZipEntry. \"run\")) (.write out (.getBytes \"one\")) (.putNextEntry out (ZipEntry. \"d/\")))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (let [at (fn [s] (.getPath fs s (make-array String 0))) nope (at \"nope\") run (at \"run\") d (at \"d\")]
+            [(mapv #(named NoSuchFileException %)
+                   [#(Files/readString nope) #(Files/delete nope) #(Files/newByteChannel nope write) #(Files/delete (at \"d/x\"))
+                    #(Files/createDirectory (at \"q/r\") fa) #(Files/copy nope d cs) #(Files/move nope d cs)
+                    #(Files/setAttribute nope \"lastModifiedTime\" (java.nio.file.attribute.FileTime/fromMillis 0) lo)
+                    #(Files/size nope) #(Files/getLastModifiedTime nope lo)])
+             (mapv #(named FileAlreadyExistsException %)
+                   [#(Files/createDirectory d fa) #(Files/newByteChannel d write) #(Files/copy run d cs)])
+             (mapv #(named NotDirectoryException %) [#(Files/newDirectoryStream nope) #(Files/newDirectoryStream run)])
+             [(named NoSuchFileException #(Files/readAllBytes d)) (named FileSystemException #(Files/newInputStream d none))]
+             (mapv #(let [m (named NoSuchFileException %)] (if (= m (str zip)) :archive m))
+                   [#(.toRealPath nope lo) #(Files/isSameFile nope run)])]))
+        (finally (Files/deleteIfExists zip)))))"
+   :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "walkFileTree visits files recursively" :expected "2" :actual "(do (import [java.nio.file Files Paths FileVisitResult] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) sub (Files/createDirectory (.resolve d (Paths/get \"s\" (into-array String []))) (into-array FileAttribute [])) cnt (atom 0)] (Files/createFile (.resolve d (Paths/get \"a\" (into-array String []))) (into-array FileAttribute [])) (Files/createFile (.resolve sub (Paths/get \"b\" (into-array String []))) (into-array FileAttribute [])) (Files/walkFileTree d #{} 2147483647 (reify java.nio.file.FileVisitor (preVisitDirectory [_ dir at] FileVisitResult/CONTINUE) (postVisitDirectory [_ dir e] FileVisitResult/CONTINUE) (visitFile [_ f at] (swap! cnt inc) FileVisitResult/CONTINUE) (visitFileFailed [_ f e] FileVisitResult/CONTINUE))) (let [n @cnt] (Files/delete (.resolve sub (Paths/get \"b\" (into-array String [])))) (Files/delete sub) (Files/delete (.resolve d (Paths/get \"a\" (into-array String [])))) (Files/deleteIfExists d) n)))" :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "walk and find that follow links report one that leads back to a directory they are in"
+   :expected "[[\"java.nio.file.FileSystemLoopException\" true] [\"java.nio.file.FileSystemLoopException\" true] 2 3 5]"
+   :actual "(do (import '(java.nio.file FileVisitOption Files LinkOption Path) 'java.nio.file.attribute.FileAttribute)
+    (let [fas (make-array FileAttribute 0)
+          follow (into-array FileVisitOption [FileVisitOption/FOLLOW_LINKS])
+          stay (make-array FileVisitOption 0)
+          d (Files/createTempDirectory \"walk-loop\" fas)
+          sub (Files/createDirectory (.resolve d \"sub\") fas)
+          up (Files/createSymbolicLink (.resolve sub \"up\") d fas)
+          e (Files/createTempDirectory \"walk-link\" fas)
+          a (Files/createDirectory (.resolve e \"a\") fas)
+          f (Files/createFile (.resolve a \"f\") fas)
+          b (Files/createSymbolicLink (.resolve e \"b\") a fas)
+          paths (fn [s] (deref (future (try (count (iterator-seq (.iterator ^java.util.stream.Stream s)))
+                                            (catch java.io.UncheckedIOException e
+                                              [(.getName (class (.getCause e))) (= (str up) (.getMessage (.getCause e)))])))
+                               20000 :endless))
+          any (reify java.util.function.BiPredicate (test [_ _ _] true))
+          answer [(paths (Files/walk d follow))
+                  (paths (Files/find d 100 any follow))
+                  (paths (Files/walk d 1 follow))
+                  (paths (Files/walk d stay))
+                  (paths (Files/walk e follow))]]
+      (run! #(Files/delete %) [up sub d b f a e])
+      answer))"
+   :portability :jvm}
   {:suite "host-interop / java.nio.file.attribute" :label "PosixFilePermissions round-trip" :expected "[\"rwxr-x---\" 5]" :actual "(do (import [java.nio.file.attribute PosixFilePermissions]) [(PosixFilePermissions/toString (PosixFilePermissions/fromString \"rwxr-x---\")) (count (PosixFilePermissions/fromString \"rwxr-x---\"))])" :portability :jvm}
   {:suite "host-interop / java.nio.file.attribute" :label "setPosixFilePermissions takes a Set of PosixFilePermissions, and one that holds anything else changes nothing" :expected "[\"r--------\" :cce :cce :npe :cce :cce \"Cannot invoke \\\"java.util.Set.iterator()\\\" because \\\"perms\\\" is null\" \"r--------\" \"---------\"]" :actual "(do (import [java.nio.file Files LinkOption] [java.nio.file.attribute PosixFilePermission PosixFilePermissions]) (let [f (java.io.File/createTempFile \"perm\" \".t\") p (.toPath f) mode #(PosixFilePermissions/toString (Files/getPosixFilePermissions p (into-array LinkOption []))) r PosixFilePermission/OWNER_READ t (fn [s] (try (Files/setPosixFilePermissions p s) (mode) (catch ClassCastException _ :cce) (catch NullPointerException e (or (ex-message e) :npe))))] (try [(t #{r}) (t #{\"rwx\"}) (t #{r \"rwx\"}) (t #{r nil}) (t \"rwx------\") (t [r PosixFilePermission/OWNER_WRITE]) (t nil) (mode) (t #{})] (finally (.delete f)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.attribute" :label "the permissions of a missing file cannot be set, and asFileAttribute refuses what is no permission" :expected "[\"/nonexistent-x\" :cce :cce :npe \"posix:permissions\" 1]" :actual "(do (import [java.nio.file Files Paths NoSuchFileException] [java.nio.file.attribute PosixFilePermission PosixFilePermissions]) (let [p (Paths/get \"/nonexistent-x\" (into-array String [])) r PosixFilePermission/OWNER_READ s (java.util.HashSet. [r]) t (fn [f] (try (f) (catch NoSuchFileException e (ex-message e)) (catch ClassCastException _ :cce) (catch NullPointerException e (if (nil? (ex-message e)) :npe e)))) a (PosixFilePermissions/asFileAttribute s)] (.add s PosixFilePermission/OWNER_WRITE) [(t #(Files/setPosixFilePermissions p #{r})) (t #(Files/setPosixFilePermissions p #{\"x\"})) (t #(PosixFilePermissions/asFileAttribute #{\"rwx\"})) (t #(PosixFilePermissions/asFileAttribute #{nil})) (.name a) (count (.value a))]))" :portability :jvm}
@@ -2889,6 +3152,22 @@
   {:suite "io / java.net.URL" :label "no protocol throws" :expected "\"no protocol: /some/path/\"" :actual "(try (java.net.URL. \"/some/path/\") (catch java.net.MalformedURLException e (.getMessage e)))" :portability :jvm}
   {:suite "io / java.net.URL" :label "unknown protocol throws" :expected "\"unknown protocol: bogus\"" :actual "(try (java.net.URL. \"bogus://x\") (catch java.net.MalformedURLException e (.getMessage e)))" :portability :jvm}
   {:suite "io / java.net.URL" :label "jar spec is left alone" :expected "\"jar:file:/x!/y\"" :actual "(str (java.net.URL. \"jar:file:/x!/y\"))" :portability :jvm}
+  {:suite "io / java.net.URL" :label "a jar URL that cannot be read says what is wrong with the archive, or which entry it lacks"
+   :expected "[[\"java.util.zip.ZipException\" \"zip END header not found\"] [\"java.util.zip.ZipException\" \"zip file is empty\"] [\"java.io.FileNotFoundException\" \"D/dir.zip (Is a directory)\"] [\"java.nio.file.NoSuchFileException\" \"D/none.zip\"] [\"java.io.FileNotFoundException\" \"JAR entry x y not found in D/ok.zip\"] [\"java.io.IOException\" \"no entry name specified\"] \"ok\"]"
+   :actual "(do (require '[clojure.java.io :as io])
+    (import '(java.net URL) '(java.util.zip ZipEntry ZipOutputStream))
+    (let [d (.toFile (java.nio.file.Files/createTempDirectory \"jar url\" (make-array java.nio.file.attribute.FileAttribute 0)))
+          file #(io/file d %)]
+      (try
+        (spit (file \"junk.zip\") \"junk\") (spit (file \"empty.zip\") \"\") (.mkdir (file \"dir.zip\"))
+        (with-open [out (ZipOutputStream. (io/output-stream (file \"ok.zip\")))]
+          (.putNextEntry out (ZipEntry. \"a b\")) (.write out (.getBytes \"ok\")))
+        (mapv (fn [[f entry]]
+                (try (slurp (URL. (str \"jar:\" (.toURI (file f)) \"!/\" entry)))
+                  (catch java.io.IOException e [(.getName (class e)) (.replace (ex-message e) (str d) \"D\")])))
+              [[\"junk.zip\" \"a\"] [\"empty.zip\" \"a\"] [\"dir.zip\" \"a\"] [\"none.zip\" \"a\"] [\"ok.zip\" \"x%20y\"] [\"ok.zip\" \"\"] [\"ok.zip\" \"a%20b\"]])
+        (finally (run! #(.delete %) (reverse (file-seq d)))))))"
+   :portability :jvm}
   ;; openStream hands back an InputStream — the BYTE half of the io hierarchy —
   ;; so (InputStreamReader. (.openStream u)) is the documented composition and
   ;; works. jolt used to answer a StringReader: content-correct on its own, but an
@@ -7258,6 +7537,42 @@
   {:suite "interop / java.io streams" :label "BufferedReader over StringReader readLine" :expected "[\"a\" \"b\" nil]" :actual "(let [r (java.io.BufferedReader. (java.io.StringReader. \"a\\nb\\n\"))] [(.readLine r) (.readLine r) (.readLine r)])" :portability :jvm}
   {:suite "interop / java.io streams" :label "instance? InputStream" :expected "true" :actual "(instance? java.io.InputStream (java.io.ByteArrayInputStream. (.getBytes \"x\")))" :portability :jvm}
   {:suite "interop / java.io streams" :label "FileOutputStream then FileInputStream round-trip" :expected "90" :actual "(let [f (java.io.File/createTempFile \"jcat\" \".t\") o (java.io.FileOutputStream. f)] (.write o (byte-array [90])) (.close o) (let [in (java.io.FileInputStream. f) b (.read in)] (.close in) (.delete f) b))" :portability :jvm}
+  {:suite "interop / java.io streams" :label "transferTo and a PrintStream write to a stream as any caller does, so its count and its refusals hold"
+   :expected "[[3 6 6] \"Stream Closed\" \"no current ZIP entry\" \"write beyond end of stream\" [:taken true]]"
+   :actual "(do (import (quote (java.io ByteArrayInputStream ByteArrayOutputStream DataOutputStream File FileOutputStream IOException PrintStream)) (quote (java.util.zip GZIPOutputStream ZipOutputStream)))
+    (let [three (fn [] (ByteArrayInputStream. (byte-array 3)))
+          said (fn [f] (try (f) :taken (catch IOException e (ex-message e))))]
+      [(let [b (ByteArrayOutputStream.) d (DataOutputStream. b)]
+         (.transferTo (three) d)
+         (let [n (.size d)] (.print (PrintStream. d true) \"abc\") [n (.size d) (.size b)]))
+       (let [f (File/createTempFile \"closed\" \".bin\")]
+         (try (let [d (DataOutputStream. (FileOutputStream. f))] (.close d) (said (fn [] (.transferTo (three) d))))
+           (finally (.delete f))))
+       (said (fn [] (.transferTo (three) (ZipOutputStream. (ByteArrayOutputStream.)))))
+       (said (fn [] (let [g (GZIPOutputStream. (ByteArrayOutputStream.))] (.finish g) (.transferTo (three) g))))
+       (let [p (PrintStream. (ZipOutputStream. (ByteArrayOutputStream.)))]
+         [(said (fn [] (.write p (byte-array 3)))) (do (.print p \"abc\") (.checkError p))])]))"
+   :portability :jvm}
+  {:suite "interop / java.io streams" :label "a ByteArrayInputStream reads the program's own array, as io/input-stream and io/reader over one do, and takes a range that runs past its end"
+   :expected "[[1 2 3] \"llo\" [[3 67 2 0] [8 67 7 0] [0 -1 0 0] [0 -1 0 0] [1 74 0 0]] [2 3 70 70] :before [5 90] [\"Stream closed\" 7]]"
+   :actual "(let [ten (.getBytes \"ABCDEFGHIJ\")
+      in (fn [o n] (java.io.ByteArrayInputStream. ten o n))]
+  [(let [buf (byte-array 4) i (java.io.ByteArrayInputStream. buf)]
+     (vec (for [k [1 2 3]] (do (java.util.Arrays/fill buf (byte k)) (.reset i) (.read i)))))
+   (slurp (java.io.ByteArrayInputStream. (.getBytes \"hello\") 2 8192))
+   (vec (for [[o n] [[2 3] [2 100] [0 0] [10 1] [9 5]]]
+          (let [i (in o n)] [(.available i) (.read i) (count (.readAllBytes i)) (.available i)])))
+   (let [i (in 3 6)] [(.skip i 2) (do (.mark i 0) (.skip i 3)) (do (.reset i) (.read i)) (do (.reset i) (.read i))])
+   (try (.read (in -1 3)) (catch ArrayIndexOutOfBoundsException _ :before))
+   (let [a (byte-array 3) i (clojure.java.io/input-stream a) t (.getBytes \"abc\") r (clojure.java.io/reader t)]
+     (aset a 0 (byte 5))
+     (aset t 0 (byte 90))
+     [(.read i) (.read r)])
+   (let [a (byte-array [7 8]) buffered (clojure.java.io/input-stream a) bare (java.io.ByteArrayInputStream. a)]
+     (.close buffered)
+     (.close bare)
+     [(try (.read buffered) (catch java.io.IOException e (.getMessage e))) (.read bare)])])"
+   :portability :jvm}
   {:suite "clojure.edn / unknown tags" :label "unknown tag throws naming the tag" :expected "\"No reader function for tag foobar\"" :actual "(do (require (quote [clojure.edn :as e1])) (try (e1/read-string \"#foobar 1\") (catch Exception e (ex-message e))))" :portability :common}
   {:suite "clojure.edn / unknown tags" :label "object tag throws naming the tag" :expected "\"No reader function for tag object\"" :actual "(do (require (quote [clojure.edn :as e2])) (try (e2/read-string \"#object [1 2 3]\") (catch Exception e (ex-message e))))" :portability :common}
   {:suite "clojure.edn / unknown tags" :label ":default opt handles an unknown tag" :expected "[\"foobar\" 9]" :actual "(do (require (quote [clojure.edn :as e3])) (e3/read-string {:default (fn [t v] [(name t) v])} \"#foobar 9\"))" :portability :common}
@@ -8520,6 +8835,19 @@
   {:suite "io / PrintWriter" :label "autoFlush over a Writer flushes on println" :expected "[\"\" \"w\\n\"]" :actual "(let [o (java.io.ByteArrayOutputStream.) w (java.io.PrintWriter. (java.io.OutputStreamWriter. o) true)] [(do (.write w \"w\") (str o)) (do (.println w) (str o))])" :portability :jvm}
   {:suite "io / PrintWriter" :label "a PrintWriter over an OutputStream encodes with the charset it is given" :expected "[-61 -87 10]" :actual "(let [o (java.io.ByteArrayOutputStream.) w (java.io.PrintWriter. o true java.nio.charset.StandardCharsets/UTF_8)] (.println w \"\\u00e9\") (vec (.toByteArray o)))" :portability :jvm}
   {:suite "io / PrintWriter" :label "a PrintWriter on a file name or File truncates and writes it, takes a charset second, and has no autoFlush" :expected "[[\"\" \"a\\n\"] \"b\" [0 99] [-61 -87] :fnf]" :actual "(let [f (java.io.File/createTempFile \"pwfile\" \".txt\") p (.getPath f) rd (fn [] (vec (java.nio.file.Files/readAllBytes (.toPath f))))] (spit f \"old content\") [(let [w (java.io.PrintWriter. p)] (.println w \"a\") [(slurp p) (do (.close w) (slurp p))]) (let [w (java.io.PrintWriter. f)] (.print w \"b\") (.close w) (slurp p)) (let [w (java.io.PrintWriter. p \"UTF-16BE\")] (.print w \"c\") (.close w) (rd)) (let [w (java.io.PrintWriter. f java.nio.charset.StandardCharsets/UTF_8)] (.print w \"\u00e9\") (.close w) (rd)) (try (java.io.PrintWriter. (str p \"/no/x\")) (catch java.io.FileNotFoundException e :fnf))])" :portability :jvm}
+  {:suite "io / PrintWriter" :label "a PrintWriter over a program's OutputStream encodes its text, also as *out*"
+   :expected "[[104 195 169 49 10] [58 107 32 195 169 10] true]"
+   :actual "(do (import (quote (java.io ByteArrayOutputStream OutputStream PrintWriter)))
+    (let [bytes-of (fn [f] (let [b (ByteArrayOutputStream.)
+                                 fwd (proxy [OutputStream] [] (write ([x] (.write b (int x))) ([bs o l] (.write b bs o l))))]
+                             (f fwd)
+                             (mapv (fn [x] (bit-and x 255)) (.toByteArray b))))]
+      [(bytes-of (fn [out] (doto (PrintWriter. ^OutputStream out) (.print \"h\\u00e9\") (.println 1) (.flush))))
+       (bytes-of (fn [out] (binding [*out* (PrintWriter. ^OutputStream out)] (println :k \"\\u00e9\") (flush))))
+       (let [closed (atom 0) out (proxy [OutputStream] [] (write ([x]) ([bs o l])) (close [] (swap! closed inc)))]
+         (.close (PrintWriter. ^OutputStream out))
+         (= 1 @closed))]))"
+   :portability :jvm}
   {:suite "io / Reader charsets" :label "ready on a UTF-16 reader is false on an empty pipe and true with a character there" :expected "[false true 97 true 98 false]" :actual "(let [in (java.io.PipedInputStream.) out (java.io.PipedOutputStream. in) r (java.io.InputStreamReader. in \"UTF-16BE\")] [(.ready r) (do (.write out (byte-array [0 97 0 98])) (.flush out) (.ready r)) (.read r) (.ready r) (.read r) (.ready r)])" :portability :jvm}
   {:suite "io / Reader charsets" :label "UTF-16BE and UTF-16LE keep a leading byte-order mark as a character" :expected "[[65279 97] [65279 97] [65534 97] [97] [65279 97]]" :actual "[(mapv int (String. (byte-array [-2 -1 0 97]) \"UTF-16BE\")) (mapv int (String. (byte-array [-1 -2 97 0]) \"UTF-16LE\")) (mapv int (String. (byte-array [-1 -2 0 97]) \"UTF-16BE\")) (mapv int (String. (byte-array [-1 -2 97 0]) \"UTF-16\")) (mapv int (slurp (java.io.ByteArrayInputStream. (byte-array [-2 -1 0 97])) :encoding \"UTF-16BE\"))]" :portability :jvm}
   {:suite "io / Reader charsets" :label "malformed UTF-16 and UTF-32 decode to U+FFFD the JDK's way" :expected "[[97 65533] [65533] [65533 97] [65533 97] [97] [65533]]" :actual "[(mapv int (String. (byte-array [0 97 0]) \"UTF-16BE\")) (mapv int (String. (byte-array [-40 0 0 97]) \"UTF-16BE\")) (mapv int (String. (byte-array [-36 0 0 97]) \"UTF-16BE\")) (mapv int (String. (byte-array [0 17 0 0 0 0 0 97]) \"UTF-32BE\")) (mapv int (String. (byte-array [0 0 -2 -1 0 0 0 97]) \"UTF-32BE\")) (mapv int (String. (byte-array [0 0 97]) \"UTF-32\"))]" :portability :jvm}
@@ -8705,6 +9033,70 @@
   {:suite "io / PushbackInputStream" :label "mark is not supported" :expected "[false \"mark/reset not supported\"]" :actual "(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"x\")))] [(.markSupported p) (try (.reset p) :no-error (catch java.io.IOException e (.getMessage e)))])" :portability :jvm}
   {:suite "io / PushbackInputStream" :label "close reaches the wrapped stream, and the stream is closed after" :expected "[[:closed] \"Stream closed\" \"Stream closed\"]" :actual "(let [log (atom []) inner (proxy [java.io.InputStream] [] (read ([] 65) ([^bytes b off len] (aset b off (byte 65)) 1)) (close [] (swap! log conj :closed))) p (java.io.PushbackInputStream. inner)] (.read p) (.close p) [@log (try (.read p) (catch java.io.IOException e (.getMessage e))) (try (.unread p 65) (catch java.io.IOException e (.getMessage e)))])" :portability :jvm}
   {:suite "io / PushbackInputStream" :label "a stream jolt did not build is read through its own read" :expected "[[7 8 9] 7 [1 [8 0]]]" :actual "(let [src (atom [7 8 9 10]) inner (proxy [java.io.InputStream] [] (read ([] (if-let [b (first @src)] (do (swap! src rest) b) -1)) ([^bytes b off len] (if-let [x (first @src)] (do (swap! src rest) (aset b off (byte x)) 1) -1)))) p (java.io.PushbackInputStream. inner 3)] (.unread p 9) (.unread p 8) (.unread p 7) [(let [b (byte-array 3)] (.read p b) (vec b)) (.read p) (let [b (byte-array 2)] [(.read p b) (vec b)])])" :portability :jvm}
+  {:suite "io / InputStream proxies" :label "readNBytes and readAllBytes of a program's stream read what is there, in short reads and across blocks"
+   :expected "[[1 2] [3 4 5] [] 0 true true true \"len < 0\"]"
+   :actual "(let [stream (fn [bs step]
+               (let [in (java.io.ByteArrayInputStream. bs)]
+                 (proxy [java.io.InputStream] []
+                   (read ([] (.read in))
+                         ([b] (.read in b 0 (alength ^bytes b)))
+                         ([b off len] (.read in b off (int (min len step))))))))
+      small (stream (byte-array [1 2 3 4 5]) 2)
+      bs (byte-array (map unchecked-byte (range 40000)))
+      big (stream bs 3001)]
+  [(vec (.readNBytes small 2)) (vec (.readNBytes small Integer/MAX_VALUE)) (vec (.readNBytes small 3))
+   (alength (.readNBytes (stream bs 100) 0))
+   (= (seq bs) (seq (.readAllBytes (stream bs 3001))))
+   (= (seq (byte-array (take 16384 bs))) (seq (.readNBytes big 16384)))
+   (= (seq (byte-array (drop 16384 bs))) (seq (.readAllBytes big)))
+   (try (.readNBytes big -1) (catch IllegalArgumentException e (.getMessage e)))])"
+   :portability :jvm}
+  {:suite "interop / java.io streams" :label "a program's InputStream that answers 0 is not at its end: readAllBytes and its like read on, and a decoder refuses it"
+   :expected "[[\"hello\\nworld\\n\" \"hello\\nworld\\n\" \"hello\\nworld\\n\" \"hello\\nworld\\n\" [12 \"hello\\nworld\\n\"] [12 \"hello\\nworld\\n\"] [5 5 2 0]] [[0 0 3 0 0 3] [0 0 3 0 0 3] [-1 -1 3 -1 -1 3] [-1 -1 104 101 108 -1]] [\"a\" \"hello\\nworld\\n\"] [:refused :refused :refused :refused :refused :refused]]"
+   :actual "(let [text (.getBytes \"hello\\nworld\\n\")
+      ;; at most three bytes at a time, and 0 twice before each
+      stream (fn [^bytes data]
+               (let [pos (atom 0) empty (atom 2)]
+                 (proxy [java.io.InputStream] []
+                   (read ([] (if (< @pos (alength data))
+                               (int (aget data (dec (swap! pos inc))))
+                               (int -1)))
+                         ([b off len]
+                          (cond (>= @pos (alength data)) (int -1)
+                                (pos? @empty) (do (swap! empty dec) (int 0))
+                                :else (let [n (min len 3 (- (alength data) @pos))]
+                                        (System/arraycopy data @pos b off n)
+                                        (swap! pos + n)
+                                        (reset! empty 2)
+                                        (int n))))))))
+      s (fn [] (stream text))
+      buffered (fn [] (java.io.BufferedInputStream. (s)))
+      pushback (fn [] (java.io.PushbackInputStream. (s)))
+      six (fn [f] (vec (doall (repeatedly 6 f))))
+      transfer (fn [in] (let [o (java.io.ByteArrayOutputStream.)] [(.transferTo in o) (str o)]))
+      refused (fn [f] (try (f) (catch java.io.IOException e
+                                 (if (= \"Underlying input stream returned zero bytes\" (.getMessage e)) :refused e))))]
+  [[(String. (.readAllBytes (buffered))) (String. (.readAllBytes (clojure.java.io/input-stream (s))))
+    (String. (.readAllBytes (pushback))) (String. (.readAllBytes (java.io.DataInputStream. (s))))
+    (transfer (buffered)) (transfer (pushback))
+    (let [b (buffered)] (vec (doall (repeatedly 4 #(.skip b 5)))))]
+   [(let [b (buffered) a (byte-array 9000)] (six #(.read b a)))
+    (let [b (pushback) a (byte-array 4)] (six #(.read b a)))
+    (let [b (buffered) a (byte-array 4)] (six #(.read b a)))
+    (let [b (buffered)] (six #(.read b)))]
+   (let [o (java.io.ByteArrayOutputStream.)]
+     (with-open [z (java.util.zip.ZipOutputStream. o)]
+       (.putNextEntry z (java.util.zip.ZipEntry. \"a\"))
+       (.write z text))
+     (let [z (java.util.zip.ZipInputStream. (stream (.toByteArray o)))]
+       [(.getName (.getNextEntry z)) (String. (.readAllBytes z))]))
+   [(refused #(slurp (s)))
+    (refused #(slurp (buffered)))
+    (refused #(.read (java.io.InputStreamReader. (s))))
+    (refused #(.read (java.io.InputStreamReader. (pushback) \"ISO-8859-1\")))
+    (refused #(.readLine (clojure.java.io/reader (s))))
+    (refused #(clojure.java.io/copy (s) (java.io.StringWriter.)))]])"
+   :portability :jvm}
   {:suite "io / PushbackInputStream" :label "a reader over a pushback stream decodes the pushed-back bytes in place" :expected "[\"hello\" \"hello\"]" :actual "[(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"ello\")))] (.unread p 104) (.readLine (java.io.BufferedReader. (java.io.InputStreamReader. p \"UTF-8\")))) (let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"ello\")))] (.unread p 104) (slurp (clojure.java.io/reader p)))]" :portability :jvm}
   {:suite "io / PushbackInputStream" :label "io/copy carries the pushed-back bytes into the target" :expected "\"xyz\"" :actual "(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"yz\"))) out (java.io.ByteArrayOutputStream.)] (.unread p 120) (clojure.java.io/copy p out) (.toString out \"UTF-8\"))" :portability :jvm}
   {:suite "io / PushbackInputStream" :label "the bencode shape: classify a byte, put it back, read the netstring" :expected "\"hello\"" :actual "(let [p (java.io.PushbackInputStream. (java.io.ByteArrayInputStream. (.getBytes \"5:hello\"))) c (.read p)] (when-not (= c (int \\i)) (.unread p c)) (let [n (loop [n 0] (let [b (.read p)] (if (= b (int \\:)) n (recur (+ (* n 10) (- b 48)))))) buf (byte-array n)] (loop [off 0] (when (< off n) (recur (+ off (.read p buf off (- n off)))))) (String. buf \"UTF-8\")))" :portability :jvm}
@@ -9856,6 +10248,48 @@
   {:suite "java.util.zip / ZipFile" :label "the central directory lists every entry with its sizes, CRC and method; getEntry finds a directory by its bare name and answers nil for an absent one" :expected "[6 [[\"hello.txt\" false 8 11 13 3413260315] [\"docs/\" true 8 0 2 0] [\"docs/notes.txt\" false 8 2640 56 1070004331] [\"data/random.bin\" false 8 6000 6005 347092634] [\"empty.txt\" false 8 0 2 0] [\"empty-dir/\" true 8 0 2 0]] \"docs/\" nil \"name\"]" :actual "(with-open [z (java.util.zip.ZipFile. \"test/chez/fixtures/zip/deflated.zip\")] [(.size z) (mapv (fn [e] [(.getName e) (.isDirectory e) (.getMethod e) (.getSize e) (.getCompressedSize e) (.getCrc e)]) (enumeration-seq (.entries z))) (.getName (.getEntry z \"docs\")) (.getEntry z \"nope\") (try (.getEntry z nil) (catch NullPointerException e (.getMessage e)))])" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "getInputStream reads a deflated entry and a stored one; available counts what is left; the entry's stream class is the JDK's" :expected "[[\"hello, zip\\n\" 2640 1070004331] [\"stored\\n\" 3000 367249989] [1020 115 1019 1019 0 -1] [\"java.util.zip.ZipFile$ZipFileInputStream\" 14 102 13 13 0 -1 true false] \"java.util.zip.ZipFile$ZipFileInflaterInputStream\"]" :actual "(let [crc (fn [b] (let [c (java.util.zip.CRC32.)] (.update c b) (.getValue c)))] (with-open [d (java.util.zip.ZipFile. \"test/chez/fixtures/zip/deflated.zip\") s (java.util.zip.ZipFile. (java.io.File. \"test/chez/fixtures/zip/stored.zip\")) m (java.util.zip.ZipFile. \"test/chez/fixtures/zip/mixed.zip\")] [(let [b (.readAllBytes (.getInputStream d (.getEntry d \"docs/notes.txt\")))] [(slurp (.getInputStream d (.getEntry d \"hello.txt\"))) (alength b) (crc b)]) (let [b (.readAllBytes (.getInputStream s (.getEntry s \"b/random.bin\")))] [(slurp (.getInputStream s (.getEntry s \"a.txt\"))) (alength b) (crc b)]) (let [in (.getInputStream m (.getEntry m \"two.txt\"))] [(.available in) (.read in) (.available in) (alength (.readAllBytes in)) (.available in) (.read in)]) (let [in (.getInputStream m (.getEntry m \"one.txt\"))] [(.getName (class in)) (.available in) (.read in) (.available in) (alength (.readAllBytes in)) (.available in) (.read in) (instance? java.io.InputStream in) (instance? java.util.zip.InflaterInputStream in)]) (.getName (class (.getInputStream m (.getEntry m \"two.txt\"))))]))" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "a missing file, a file that is not an archive, a directory, a bad mode and a closed ZipFile each refuse as JDK 21 does; close is idempotent" :expected "[[\"java.nio.file.NoSuchFileException\" \"nope.zip\"] [\"java.util.zip.ZipException\" \"zip END header not found\"] [\"java.io.FileNotFoundException\" \"test (Is a directory)\"] [\"java.lang.IllegalArgumentException\" \"Illegal mode: 0x3\"] [\"java.lang.IllegalStateException\" \"zip file closed\"] [\"java.lang.NullPointerException\" \"charset\"]]" :actual "(let [ex (fn [f] (try (f) (catch Exception e [(.getName (class e)) (.getMessage e)])))] [(ex #(java.util.zip.ZipFile. \"nope.zip\")) (ex #(java.util.zip.ZipFile. \"README.md\")) (ex #(java.util.zip.ZipFile. \"test\")) (ex #(java.util.zip.ZipFile. (java.io.File. \"test/chez/fixtures/zip/stored.zip\") 3)) (let [z (java.util.zip.ZipFile. \"test/chez/fixtures/zip/stored.zip\")] (.close z) (.close z) (ex #(.entries z))) (ex #(java.util.zip.ZipFile. \"test/chez/fixtures/zip/stored.zip\" nil))])" :portability :jvm}
+  {:suite "java.util.zip / ZipFile" :label "entries is an Enumeration and its own Iterator, which gives nothing once the archive is closed"
+   :expected "[[true true [\"a\" \"b\"] [\"a\" \"b\"] false \"java.util.NoSuchElementException\" [] [\"a\" true \"java.lang.IllegalStateException\" \"zip file closed\"]] [true true [\"a\" \"b\"] [\"a\" \"b\"] false \"java.util.NoSuchElementException\" [] [\"a\" true \"java.lang.IllegalStateException\" \"zip file closed\"]]]"
+   :actual "(do (import '(java.util.zip ZipEntry ZipFile ZipOutputStream) '(java.util.jar JarFile) '(java.util Collections Enumeration Iterator))
+    (let [f (java.io.File/createTempFile \"entries\" \".jar\")
+          threw (fn [g] (try (g) (catch Exception e e)))]
+      (try
+        (with-open [out (ZipOutputStream. (java.io.FileOutputStream. f))]
+          (doseq [n [\"a\" \"b\"]] (.putNextEntry out (ZipEntry. ^String n))))
+        (vec (for [open [#(ZipFile. f) #(JarFile. f)]]
+               (let [z ^ZipFile (open) es (.entries z) all (mapv str (enumeration-seq es))]
+                 [(instance? Enumeration es) (instance? Iterator es) all
+                  (mapv str (Collections/list (.entries z)))
+                  (.hasMoreElements es) (.getName (class (threw #(.nextElement es)))) (vec (enumeration-seq es))
+                  (let [es (.entries z) one (str (.next ^Iterator (.asIterator es)))]
+                    (.close z)
+                    (let [e (threw #(.nextElement es))]
+                      [one (.hasMoreElements es) (.getName (class e)) (.getMessage e)]))])))
+        (finally (.delete f)))))"
+   :portability :jvm}
+  {:suite "java.util.zip / ZipFile" :label "of several entries with one name a lookup finds the last, and an entry reads its own bytes"
+   :expected "[[6 \"second\"] [[5 \"first\"] [6 \"second\"]] [6 \"second\"] [[5 \"first\"] [6 \"second\"]] \"second\" \"second\"]"
+   :actual "(do (import '(java.util.zip ZipEntry ZipFile ZipOutputStream) '(java.util.jar JarFile) '(java.nio.file FileSystems Files))
+    (let [f (java.io.File/createTempFile \"dup\" \".jar\")
+          bos (java.io.ByteArrayOutputStream.)]
+      (try
+        (with-open [out (ZipOutputStream. bos)]
+          (doseq [[n s] [[\"dup/1\" \"first\"] [\"dup/2\" \"second\"]]]
+            (.putNextEntry out (ZipEntry. ^String n))
+            (.write out (.getBytes ^String s))))
+        ;; ZipOutputStream writes no name twice, so the second entry is given the first's here
+        (with-open [out (java.io.FileOutputStream. f)]
+          (.write out (.getBytes (.replace (.toString bos \"ISO-8859-1\") \"dup/2\" \"dup/1\") \"ISO-8859-1\")))
+        (letfn [(shown [z e] [(.getSize ^ZipEntry e) (slurp (.getInputStream ^ZipFile z e))])
+                (all [z] (loop [es (.entries ^ZipFile z) acc []]
+                           (if (.hasMoreElements es) (let [e (.nextElement es)] (recur es (conj acc (shown z e)))) acc)))]
+          (conj (into (with-open [z (ZipFile. f)] [(shown z (.getEntry z \"dup/1\")) (all z)])
+                      (with-open [z (JarFile. f)] [(shown z (.getEntry z \"dup/1\")) (all z)]))
+                (slurp (java.net.URL. (str \"jar:\" (.toURI f) \"!/dup/1\")))
+                (with-open [fs (FileSystems/newFileSystem (.toPath f))]
+                  (Files/readString (.getPath fs \"dup/1\" (make-array String 0))))))
+        (finally (.delete f)))))"
+   :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "names decode as UTF-8 through a charset argument; getName and the OPEN_ constants" :expected "[[\"名前/ファイル.txt\" \"plain.txt\"] \"test/chez/fixtures/zip/utf8-name.zip\" 1 4 true true]" :actual "(with-open [z (java.util.zip.ZipFile. \"test/chez/fixtures/zip/utf8-name.zip\" java.nio.charset.StandardCharsets/UTF_8)] [(mapv #(.getName %) (enumeration-seq (.entries z))) (.getName z) java.util.zip.ZipFile/OPEN_READ java.util.zip.ZipFile/OPEN_DELETE (instance? java.io.Closeable z) (instance? java.util.zip.ZipFile z)])" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "getInputStream of an entry from another archive is nil, of nil is NullPointerException, and a closed ZipFile's streams are closed" :expected "[nil \"entry\" \"Stream closed\"]" :actual "(with-open [a (java.util.zip.ZipFile. \"test/chez/fixtures/zip/stored.zip\") b (java.util.zip.ZipFile. \"test/chez/fixtures/zip/mixed.zip\")] [(.getInputStream a (.getEntry b \"two.txt\")) (try (.getInputStream a nil) (catch NullPointerException e (.getMessage e))) (let [z (java.util.zip.ZipFile. \"test/chez/fixtures/zip/mixed.zip\") in (.getInputStream z (.getEntry z \"two.txt\"))] (.close z) (try (.read in) (catch java.io.IOException e (.getMessage e))))])" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "an archive with a launcher stub before it or padding after it opens as on the JDK: the central directory is found from the END record, not at the offset it states, and the stub's length is added to every local header" :expected "[[4 [\"a.txt\" \"b/\" \"b/random.bin\" \"empty.txt\"] \"stored\\n\" 3000] [4 \"first, stored\\n\" \"fourth, deflated\\n\" 700]]" :actual "(with-open [p (java.util.zip.ZipFile. \"test/chez/fixtures/zip/prefixed.zip\") q (java.util.zip.ZipFile. \"test/chez/fixtures/zip/padded.zip\")] [[(.size p) (mapv #(.getName %) (enumeration-seq (.entries p))) (slurp (.getInputStream p (.getEntry p \"a.txt\"))) (alength (.readAllBytes (.getInputStream p (.getEntry p \"b/random.bin\"))))] [(.size q) (slurp (.getInputStream q (.getEntry q \"one.txt\"))) (slurp (.getInputStream q (.getEntry q \"four.txt\"))) (.getCompressedSize (.getEntry q \"three.bin\"))]])" :portability :jvm}
@@ -9886,6 +10320,41 @@
       o #(java.io.ByteArrayOutputStream.)]
   [(f (java.util.zip.ZipOutputStream. (o)) 1 5) (f (java.util.zip.ZipOutputStream. (o)) -1 1) (f (java.util.zip.ZipOutputStream. (o)) 0 -1)
    (f (java.util.jar.JarOutputStream. (o)) 1 5) (f (java.util.zip.GZIPOutputStream. (o)) 1 5) (f (java.util.zip.DeflaterOutputStream. (o)) 1 5)])"}
+  {:suite "java.util.zip / ZipOutputStream" :label "ZipOutputStream has the two methods' numbers, as ZipEntry does"
+   :expected "[0 8 0 8 [[\"a\" 0 0]]]"
+   :actual "(do (import (quote (java.util.zip ZipEntry ZipInputStream ZipOutputStream)) (quote (java.util.jar JarEntry JarOutputStream)) (quote (java.io ByteArrayInputStream ByteArrayOutputStream)))
+    (let [b (ByteArrayOutputStream.)]
+      (with-open [out (ZipOutputStream. b)]
+        (.setMethod out ZipOutputStream/STORED)
+        (.putNextEntry out (doto (ZipEntry. \"a\") (.setSize 0) (.setCrc 0))))
+      [ZipOutputStream/STORED ZipOutputStream/DEFLATED JarOutputStream/STORED JarEntry/DEFLATED
+       (with-open [in (ZipInputStream. (ByteArrayInputStream. (.toByteArray b)))]
+         (vec (for [e (take-while some? (repeatedly #(.getNextEntry in)))] [(.getName e) (.getMethod e) (.getSize e)])))]))"
+   :portability :jvm}
+  {:suite "java.util.zip / ZipOutputStream" :label "a name or comment that the archive's charset does not have is refused, not written with a question mark"
+   :expected "[[:illegal true] [:illegal true] \"é\"]"
+   :actual "(do (import '(java.util.zip ZipEntry ZipInputStream ZipOutputStream) '(java.io ByteArrayInputStream ByteArrayOutputStream) '(java.nio.charset Charset UnmappableCharacterException))
+    (let [latin1 (Charset/forName \"ISO-8859-1\")
+          refused (fn [f] (try (f) :taken (catch IllegalArgumentException e [:illegal (instance? UnmappableCharacterException (ex-cause e))])))
+          b (ByteArrayOutputStream.)]
+      [(let [out (ZipOutputStream. (ByteArrayOutputStream.) latin1)] (refused #(.putNextEntry out (ZipEntry. \"日本\"))))
+       (let [out (ZipOutputStream. (ByteArrayOutputStream.) latin1)] (refused #(.setComment out \"日本\")))
+       (do (with-open [out (ZipOutputStream. b latin1)] (.putNextEntry out (ZipEntry. \"é\")))
+           (with-open [in (ZipInputStream. (ByteArrayInputStream. (.toByteArray b)) latin1)] (.getName (.getNextEntry in))))]))"
+   :portability :jvm}
+  {:suite "java.util.zip / ZipOutputStream" :label "an entry's extra bytes are written as they are, but for a Zip64 or a timestamp block"
+   :expected "[[1 2 3] [9 9 1 0 7 1 2] [9 9 1 0 7] [10 0 1 0 5]]"
+   :actual "(do (import '(java.util.zip ZipEntry ZipFile ZipOutputStream) '(java.io File FileOutputStream))
+    (let [f (File/createTempFile \"extra\" \".zip\")
+          given [[1 2 3] [9 9 1 0 7 1 2] [9 9 1 0 7 1 0 2 0 5 5 85 84 1 0 0] [10 0 1 0 5]]]
+      (try
+        (with-open [out (ZipOutputStream. (FileOutputStream. f))]
+          (doseq [[i x] (map-indexed vector given)]
+            (.putNextEntry out (doto (ZipEntry. (str i)) (.setTime 1700000000000) (.setExtra (byte-array x))))))
+        (with-open [z (ZipFile. f)]
+          (mapv (fn [i] (mapv #(bit-and % 255) (.getExtra (.getEntry z (str i))))) (range (count given))))
+        (finally (.delete f)))))"
+   :portability :jvm}
   {:suite "java.util.zip / ZipEntry" :label "setTime keeps the milliseconds, setLastModifiedTime answers the FileTime, an unset time is -1 and null, and the size, CRC-32 and method setters check their arguments" :expected "[1600000000123 1600000000123 [-1 nil] 1600000001234 1600000001234 [\"java.lang.IllegalArgumentException\" \"invalid entry size\"] [\"java.lang.IllegalArgumentException\" \"invalid entry crc-32\"] [\"java.lang.IllegalArgumentException\" \"invalid compression method\"] 1600000001000 0 8]" :actual "(let [ex (fn [f] (try (f) nil (catch Exception e [(.getName (class e)) (.getMessage e)]))) e (doto (java.util.zip.ZipEntry. \"t\") (.setTime 1600000000123)) u (java.util.zip.ZipEntry. \"u\") f (doto (java.util.zip.ZipEntry. \"f\") (.setLastModifiedTime (java.nio.file.attribute.FileTime/fromMillis 1600000001234))) x (doto (java.util.zip.ZipEntry. \"x\") (.setExtra (byte-array [85 84 5 0 1 1 16 94 95])))] [(.getTime e) (.toMillis (.getLastModifiedTime e)) [(.getTime u) (.getLastModifiedTime u)] (.getTime f) (.toMillis (.getLastModifiedTime f)) (ex #(.setSize u -1)) (ex #(.setCrc u -1)) (ex #(.setMethod u 3)) (.getTime x) java.util.zip.ZipEntry/STORED java.util.zip.ZipEntry/DEFLATED])" :portability :jvm}
   {:suite "java.util.zip / ZipEntry" :label "setLastModifiedTime answers the entry, so a call chains; setTime, setSize, setCrc, setMethod, setExtra and setComment answer nothing" :expected "[\"x\" 1600000001234 [nil nil nil nil nil nil]]" :actual "(let [e (java.util.zip.ZipEntry. \"x\") r (.setLastModifiedTime e (java.nio.file.attribute.FileTime/fromMillis 1600000001234))] [(.getName r) (.getTime r) [(.setTime e 1600000000000) (.setSize e 1) (.setCrc e 1) (.setMethod e 8) (.setExtra e (byte-array 0)) (.setComment e \"c\")]])" :portability :jvm}
   {:suite "java.util.zip / Deflater" :label "the ByteBuffer overloads: setInput takes the buffer's remaining bytes and advances its position as they are consumed, deflate and inflate fill the buffer's remaining room and advance its position by what came out" :expected "[true true 0 true 480 25 true true 8]" :actual "(let [data (.getBytes (apply str (repeat 40 \"byte buffer \")) \"UTF-8\") d (java.util.zip.Deflater.) in (java.nio.ByteBuffer/wrap data) out (java.nio.ByteBuffer/allocate 1024)] (.setInput d in) (.finish d) (let [n (.deflate d out) rem-in (.remaining in) fin (.finished d) _ (.end d) i (java.util.zip.Inflater.) back (java.nio.ByteBuffer/allocate 1024)] (.flip out) (.setInput i out) (let [m (.inflate i back) consumed (.position out) done (.finished i)] (.end i) [(pos? n) (= n (.position out)) rem-in fin m consumed done (= (seq data) (take m (seq (.array back)))) (.deflate (doto (java.util.zip.Deflater.) (.setInput (byte-array 0)) .finish) (java.nio.ByteBuffer/allocate 8) java.util.zip.Deflater/NO_FLUSH)])))" :portability :jvm}
@@ -10274,6 +10743,47 @@
   {:suite "interop / value equality" :label "Charset compares, hashes and orders by canonical name, compare answering compareToIgnoreCase's difference" :expected "[true 81070450 true 12 1]" :actual "(let [a (java.nio.charset.Charset/forName \"UTF-8\") b (java.nio.charset.Charset/forName \"utf8\")] [(= a b) (hash a) (= (hash a) (.hashCode a)) (compare a (java.nio.charset.Charset/forName \"ISO-8859-1\")) (count (hash-set a b))])" :portability :jvm}
   {:suite "io / BufferedWriter" :label "io/writer over a StringWriter is a BufferedWriter that reaches it on flush" :expected "[\"\" \"hi\" \"java.io.BufferedWriter\" true true false]" :actual "(let [sw (java.io.StringWriter.) w (clojure.java.io/writer sw)] (.write w \"hi\") [(str sw) (do (.flush w) (str sw)) (.getName (class w)) (identical? w (clojure.java.io/writer w)) (instance? java.io.BufferedWriter w) (instance? java.io.FileWriter w)])" :portability :jvm}
   {:suite "io / BufferedWriter" :label "io/writer of a file is a BufferedWriter; closing a BufferedWriter closes the FileWriter it wraps" :expected "[\"java.io.BufferedWriter\" \"java.io.FileWriter\" \"java.io.BufferedWriter\" \"ab\" \"Stream closed\"]" :actual "(let [f (java.io.File/createTempFile \"bufw\" \".txt\") c (fn [w] (.getName (class w)))] (with-open [w (clojure.java.io/writer f)] (.write w \"a\")) (let [fw (java.io.FileWriter. f true) bw (java.io.BufferedWriter. fw)] (.write bw \"b\") (.close bw) [(c (clojure.java.io/writer (java.io.File/createTempFile \"bufw\" \".txt\"))) (c fw) (c bw) (slurp f) (try (.write fw \"x\") :no-throw (catch java.io.IOException e (ex-message e)))]))" :portability :jvm}
+  {:suite "io / BufferedWriter" :label "a program's Writer that has only write(char[], int, int) gets its text through that, from BufferedWriter, PrintWriter, spit and io/copy"
+   :expected "[\"ab\" \"cd1\" \"ef\" \"gh\" \"ij\" \"kl\" \"\\u00e9\\n\"]"
+   :actual "(do (require (quote [clojure.java.io :as io]))
+    (let [text-of (fn [f] (let [sb (StringBuilder.)]
+                            (f (proxy [java.io.Writer] [] (write [b o l] (.append sb (String. ^chars b (int o) (int l)))) (flush []) (close [])))
+                            (str sb)))]
+      [(text-of (fn [w] (doto (java.io.BufferedWriter. w) (.write \"ab\") (.flush))))
+       (text-of (fn [w] (doto (java.io.PrintWriter. ^java.io.Writer (java.io.BufferedWriter. w)) (.print \"cd\") (.print 1) (.flush))))
+       (text-of (fn [w] (spit w \"ef\")))
+       (text-of (fn [w] (io/copy \"gh\" w)))
+       (text-of (fn [w] (io/copy (java.io.StringReader. \"ij\") w)))
+       (text-of (fn [w] (.transferTo (java.io.StringReader. \"kl\") w)))
+       (text-of (fn [w] (with-open [o (io/writer w)] (binding [*out* o] (println \"\\u00e9\")))))]))"
+   :portability :jvm}
+  {:suite "io / BufferedWriter" :label "a BufferedWriter gives its writer char arrays of its own size, whether text, a char or an array came in"
+   :expected "[[[:chars 0 4 \"abcd\"] [:chars 0 4 \"efgh\"]] [[:chars 0 4 \"abcd\"] [:chars 0 4 \"efgh\"] [:chars 0 1 \"i\"]] [[:chars 0 2 \"ab\"] [:chars 0 6 \"cdefgh\"]] [[:chars 0 3 \"abc\"] [:chars 0 4 \"defg\"]] [[:chars 0 4 \"abcd\"] [:chars 0 1 \"e\"]] [[:chars 0 4 \"abc\\n\"] [:chars 0 1 \"d\"]]]"
+   :actual "(do (import (quote (java.io BufferedWriter Writer)))
+    (let [calls (fn [f] (let [log (atom [])
+                              piece (fn [x o l] (if (string? x) (subs x o (+ o l)) (String. ^chars x (int o) (int l))))
+                              w (proxy [Writer] []
+                                  (write ([x] (swap! log conj [:one (if (number? x) x (str x))]))
+                                    ([x o l] (swap! log conj [(if (string? x) :string :chars) o l (piece x o l)])))
+                                  (flush []) (close []))]
+                          (f (BufferedWriter. w 4))
+                          @log))]
+      [(calls (fn [w] (.write w \"abcdefgh\")))
+       (calls (fn [w] (.write w \"abcdefghi\") (.flush w)))
+       (calls (fn [w] (.write w \"ab\") (.write w (.toCharArray \"cdefgh\"))))
+       (calls (fn [w] (.write w \"abc\") (.write w (.toCharArray \"defg\"))))
+       (calls (fn [w] (run! (fn [c] (.write w (int c))) \"abcde\") (.flush w)))
+       (calls (fn [w] (.write w \"abc\") (.newLine w) (.write w (int \\d)) (.flush w)))]))"
+   :portability :jvm}
+  {:suite "io / BufferedWriter" :label "a BufferedWriter hands on what does not fit its size and holds the rest until it is flushed"
+   :expected "[\"abcd\" \"abcdef\" \"abcdefg\" \"abcdefg\" \"abcdefgh\"]"
+   :actual "(let [out (java.io.StringWriter.) w (java.io.BufferedWriter. out 4)]
+  [(do (.write w \"abcdef\") (str out))
+   (do (.flush w) (str out))
+   (do (.write w \"g\") (.flush w) (str out))
+   (do (.write w \"h\") (str out))
+   (do (.close w) (str out))])"
+   :portability :jvm}
   {:suite "collections / literal keys" :label "a map or set literal whose computed keys collide throws, as createWithCheck does" :expected "[\"Duplicate key: 1\" \"Duplicate key: a\" \"Duplicate key: :k\" [#{1 2} {1 1, 2 2}]]" :actual "(let [m (fn [f] (try (f) (catch IllegalArgumentException e (ex-message e))))] [(let [x 1 y 1] (m #(do #{x y}))) (let [x \"a\" y \"a\"] (m #(do {x 1 y 2}))) (let [k :k] (m #(do {:a 1 k 2 :b 3 :k 4}))) (let [x 1 y 2] [#{x y} {x 1 y 2}])])" :portability :common}
   {:suite "numbers / predicates" :label "int? is an integer in long range and a distinct fn from integer?" :expected "[false true true false false true false 2]" :actual "[(identical? int? integer?) (int? 9223372036854775807) (int? -9223372036854775808) (int? 9223372036854775808) (pos-int? 100000000000000000000) (integer? 100000000000000000000) (int? 1.0) (count #{int? integer?})]" :portability :common}
   {:suite "numbers / predicates" :label "zero? through its var answers true for a double zero" :expected "[true true true]" :actual "(mapv (deref (var zero?)) [0.0 -0.0 0.0M])" :portability :common}
@@ -11030,6 +11540,23 @@
   {:suite "host-interop / java.util.Scanner", :label "hasNext(pattern) and next(pattern) take a full match, not the leftmost search hit", :expected "[true \"ab\"]", :actual "[(.hasNext (java.util.Scanner. \"ab cd\") \"a|ab\") (.next (java.util.Scanner. \"ab cd\") \"a|ab\")]", :portability :jvm}
   {:suite "host-interop / java.util.Scanner", :label "tokens() reads as the stream is consumed: limit 2 over an endless InputStream answers after a few reads", :expected "[2 true [\"a\" \"b\" \"c\"]]", :actual "(let [n (atom 0) in (proxy [java.io.InputStream] [] (read ([] (if (> (swap! n inc) 2000) -1 (int \\x))) ([b] (.read this b 0 (alength b))) ([b off len] (if (> (swap! n inc) 1000) -1 (do (aset b off (byte 120)) (aset b (inc off) (byte 32)) 2))))) sc (java.util.Scanner. in)] [(.count (.limit (.tokens sc) 2)) (< @n 50) (vec (iterator-seq (.iterator (.tokens (java.util.Scanner. \"a b c\")))))])", :portability :jvm}
   {:suite "host-interop / java.util.Scanner", :label "skip reads more only when the match hit the end (an interactive stdin loop's skip does not wait), nextFloat is a Float, a grouped numeral starts non-zero, findInLine at a line separator is nil", :expected "[[5 :skipped] \"c\" \"NoSuchElementException:\" \"+y\" \"java.lang.Float\" \"0.1\" [false true 12345 false] [nil \"\" \"b\"]]", :actual "(let [chunks (fn [cs] (let [q (atom cs)] (proxy [java.io.InputStream] [] (read ([] (throw (UnsupportedOperationException.))) ([b] (.read this b 0 (alength b))) ([b off len] (let [c (first @q)] (cond (nil? c) -1 (= c :block) (throw (java.io.IOException. \"BLOCKED\")) :else (do (swap! q rest) (let [bs (.getBytes ^String c)] (System/arraycopy bs 0 b off (alength bs)) (alength bs))))))))))       try* (fn [f] (try (f) (catch Throwable t (str (.getSimpleName (class t)) \":\" (.getMessage t)))))]   [(try* #(let [s (java.util.Scanner. (chunks [\"5\\n\" :block]))] [(.nextInt s) (do (.skip s \"(\\r\\n|[\\n\\r\u2028\u2029\\u0085])?\") :skipped)]))    (try* #(let [s (java.util.Scanner. (chunks [\"a\" \"b\" \"c\"]))] (.skip s \"ab\") (.next s)))    (try* #(let [s (java.util.Scanner. (chunks [\"xy\"]))] (.skip s \"ab\")))    (try* #(let [s (java.util.Scanner. \"x+y\")] (.skip s \"x\") (.next s)))    (.getName (class (.nextFloat (java.util.Scanner. \"1.5\"))))    (str (.nextFloat (java.util.Scanner. \"0.1\")))    [(.hasNextInt (java.util.Scanner. \"0,123\")) (.hasNextInt (java.util.Scanner. \"1,234\")) (.nextInt (java.util.Scanner. \"12,345\")) (.hasNextDouble (java.util.Scanner. \"0,123.5\"))]    (let [s (java.util.Scanner. \"\\nab\")] [(.findInLine s \"a\") (.nextLine s) (.findInLine s \"b\")])])", :portability :jvm}
+  {:suite "host-interop / java.util.Scanner" :label "an IOException from the source ends the input, and ioException answers it"
+   :expected "[[\"1\" \"2\" false \"gone\"] [false nil] [false \"Underlying input stream returned zero bytes\"]]"
+   :actual "(let [told (fn [s] (some-> (.ioException s) .getMessage))
+      parts (atom [\"1 2 \" :fail])
+      failing (proxy [java.io.Reader] []
+                (read ([^chars b off len]
+                       (let [p (first @parts)]
+                         (swap! parts rest)
+                         (if (= p :fail)
+                           (throw (java.io.IOException. \"gone\"))
+                           (do (.getChars ^String p 0 (count p) b (int off)) (int (count p)))))))
+                (close []))]
+  [(let [s (java.util.Scanner. (java.io.BufferedReader. failing))] [(.next s) (.next s) (.hasNext s) (told s)])
+   (let [s (java.util.Scanner. \"\")] [(.hasNext s) (told s)])
+   (let [s (java.util.Scanner. (proxy [java.io.InputStream] [] (read ([] (int 0)) ([b] (int 0)) ([b off len] (int 0)))))]
+     [(.hasNext s) (told s)])])"
+   :portability :jvm}
   {:suite "core / nth on a Matcher" :label "nth reads the last match's groups; notFound past the last group" :expected "[\"ab\" \"b\" :nf]" :actual "(let [m (re-matcher #\"(a)(b)\" \"xaby\")] (re-find m) [(nth m 0) (nth m 2) (nth m 3 :nf)])" :portability :common}
   {:suite "core / nth on a Matcher" :label "nth past the last group is .group's IndexOutOfBoundsException" :expected "\"No group 3\"" :actual "(let [m (re-matcher #\"(a)(b)\" \"xaby\")] (re-find m) (try (nth m 3) (catch IndexOutOfBoundsException e (ex-message e))))" :portability :jvm}
   {:suite "core / nth on a Matcher" :label "nth before a match is .group's IllegalStateException" :expected "\"No match found\"" :actual "(try (nth (re-matcher #\"ab\" \"xaby\") 0) (catch IllegalStateException e (ex-message e)))" :portability :jvm}
@@ -11199,6 +11726,239 @@
   {:suite "interop / constructors refuse" :label "every collection class takes a Collection, a Map or a capacity and nothing else" :expected "[[\"IllegalArgumentException\" \"No matching ctor found for class java.util.HashSet\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.LinkedHashSet\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.HashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.LinkedHashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.ArrayDeque\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.TreeSet\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.Vector\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.PriorityQueue\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.concurrent.ConcurrentHashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.concurrent.CopyOnWriteArrayList\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.WeakHashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.IdentityHashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.Hashtable\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.ArrayList\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.HashMap\"] [\"IllegalArgumentException\" \"No matching ctor found for class java.util.ArrayDeque\"] [\"IllegalArgumentException\" \"Illegal Initial Capacity: -1\"] [\"IllegalArgumentException\" \"expectedMaxSize is negative: -1\"] [\"IllegalArgumentException\" nil] [\"IllegalArgumentException\" \"Illegal load factor: 0.0\"] [\"IllegalArgumentException\" \"Illegal load factor: -1.0\"] [\"IllegalArgumentException\" \"Illegal initial capacity: -5\"] \"[1]\" \"{1=2}\" \"[1]\" \"[2]\" \"[1]\" \"{}\" \"[]\"]" :actual "(let [i identity t (fn [f] (try (f) (catch Throwable e [(.getSimpleName (class e)) (.getMessage e)]))) m (i {1 2}) v (i [1])] (mapv t [#(java.util.HashSet. m) #(java.util.LinkedHashSet. m) #(java.util.HashMap. v) #(java.util.LinkedHashMap. v) #(java.util.ArrayDeque. m) #(java.util.TreeSet. m) #(java.util.Vector. m) #(java.util.PriorityQueue. m) #(java.util.concurrent.ConcurrentHashMap. v) #(java.util.concurrent.CopyOnWriteArrayList. m) #(java.util.WeakHashMap. v) #(java.util.IdentityHashMap. v) #(java.util.Hashtable. v) #(java.util.ArrayList. (i 1.5)) #(java.util.HashMap. (i 1.5)) #(java.util.ArrayDeque. (i 1.5)) #(java.util.WeakHashMap. -1) #(java.util.IdentityHashMap. -1) #(java.util.concurrent.ConcurrentHashMap. -1) #(java.util.HashMap. 5 0.0) #(java.util.HashSet. 5 -1.0) #(java.util.LinkedHashMap. -5 0.5) #(str (java.util.HashSet. v)) #(str (java.util.LinkedHashMap. m)) #(str (java.util.ArrayList. (.keySet (java.util.HashMap. m)))) #(str (java.util.ArrayList. (.values (java.util.TreeMap. m)))) #(str (java.util.ArrayList. (java.util.ArrayDeque. v))) #(str (java.util.HashMap. 5 0.5)) #(str (java.util.ArrayList. ()))]))"}
   {:suite "interop / ExecutorService" :label "an interrupt a ThreadFactory makes before the start reaches the task" :expected "[false true]" :actual "(let [go (fn [mk] (with-open [ex (java.util.concurrent.Executors/newThreadPerTaskExecutor (reify java.util.concurrent.ThreadFactory (newThread [_ r] (mk r))))] (deref (.submit ex ^Callable (fn [] (Thread/interrupted))) 10000 :timeout)))] [(go (fn [r] (Thread. ^Runnable r))) (go (fn [r] (doto (Thread. ^Runnable r) (.interrupt))))])"}
   {:suite "interop / ByteArrayOutputStream" :label "writers racing a reader lose nothing and tear nothing" :expected "[6000 :ok true 1]" :actual "(let [b (java.io.ByteArrayOutputStream.) stop (volatile! false) reader (future (loop [] (let [s (.size b) l (alength (.toByteArray b))] (if (and (<= s l) (zero? (rem l 3))) (if @stop :ok (recur)) [s l])))) fs (doall (for [k (range 1 5)] (future (let [a (byte-array 5 (byte k))] (dotimes [_ 500] (.write b a 1 3))))))] (run! deref fs) (vreset! stop true) [(.size b) @reader (every? (fn [t] (apply = t)) (partition 3 (.toByteArray b))) (.size (doto b (.reset) (.write 1)))])"}
+  {:suite "io / a stream several threads use" :label "a writer takes each piece whole from every thread, whatever it writes to"
+   :expected "{:file-writer true, :io-writer true, :charset true, :buffered true, :program true, :print-writer true, :string true}"
+   :actual "(do (require '[clojure.java.io :as io])
+    (import '(java.io BufferedWriter File FileWriter OutputStreamWriter PrintWriter StringWriter))
+    (let [f (File/createTempFile \"io-shared\" \".txt\")
+          piece (fn [t k] (str \"<\" t \":\" k \">\\n\"))
+          want (frequencies (for [t (range 4) k (range 1500)] (str \"<\" t \":\" k \">\")))
+          sound? (fn [[^java.io.Writer w text]]
+                   (run! deref (doall (for [t (range 4)] (future (dotimes [k 1500] (.write w ^String (piece t k)))))))
+                   (.close w)
+                   (= want (frequencies (.split ^String (text) \"\\n\"))))
+          on-file (fn [mk] [(mk) #(slurp f)])
+          program (fn [^StringBuilder sb]
+                    (proxy [java.io.OutputStream] []
+                      (write ([b] (.append sb (char b)))
+                             ([b off len] (.append sb (String. ^bytes b (int off) (int len)))))
+                      (flush [])
+                      (close [])))
+          sb (StringBuilder.)
+          sw (StringWriter.)
+          answer {:file-writer (sound? (on-file #(FileWriter. f)))
+                  :io-writer (sound? (on-file #(io/writer f)))
+                  :charset (sound? (on-file #(io/writer f :encoding \"ISO-8859-1\")))
+                  :buffered (sound? (on-file #(BufferedWriter. (FileWriter. f))))
+                  :program (sound? [(OutputStreamWriter. (program sb)) #(str sb)])
+                  :print-writer (sound? (on-file #(PrintWriter. (FileWriter. f))))
+                  :string (sound? [(PrintWriter. sw) #(str sw)])}]
+      (.delete f)
+      answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "println on one PrintWriter or PrintStream puts the line and its end out together"
+   :expected "[true true true]"
+   :actual "(do (import '(java.io ByteArrayOutputStream File FileOutputStream FileWriter PrintStream PrintWriter))
+    (let [f (File/createTempFile \"io-shared\" \".txt\")
+          b (ByteArrayOutputStream.)
+          want (frequencies (for [t (range 4) k (range 1500)] (str \"<\" t \":\" k \">\")))
+          lines (fn [put! close! text]
+                  (run! deref (doall (for [t (range 4)] (future (dotimes [k 1500] (put! (str \"<\" t \":\" k \">\")))))))
+                  (close!)
+                  (= want (frequencies (.split ^String (text) \"\\n\"))))
+          answer [(let [w (PrintWriter. (FileWriter. f))] (lines #(.println w ^String %) #(.close w) #(slurp f)))
+                  (let [w (PrintStream. (FileOutputStream. f))] (lines #(.println w ^String %) #(.close w) #(slurp f)))
+                  (let [w (PrintStream. b)] (lines #(.println w ^String %) #(.close w) #(str b)))]]
+      (.delete f)
+      answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a byte stream takes each array whole from every thread, whatever it writes to"
+   :expected "{:file true, :buffered true, :small-buffer true, :data true, :program true, :child true}"
+   :actual "(do (require '[clojure.java.io :as io])
+    (import '(java.io BufferedOutputStream ByteArrayOutputStream DataOutputStream File FileOutputStream))
+    (let [f (File/createTempFile \"io-shared\" \".txt\")
+          want (frequencies (for [t (range 4) k (range 1500)] (str \"<\" t \":\" k \">\")))
+          sound? (fn [[^java.io.OutputStream o text]]
+                   (run! deref (doall (for [t (range 4)]
+                                        (future (dotimes [k 1500] (.write o (.getBytes (str \"<\" t \":\" k \">\\n\"))))))))
+                   (.close o)
+                   (= want (frequencies (.split ^String (text) \"\\n\"))))
+          on-file (fn [mk] [(mk) #(slurp f)])
+          b (ByteArrayOutputStream.)
+          sb (StringBuilder.)
+          program (proxy [java.io.OutputStream] []
+                    (write ([b] (.append sb (char b)))
+                           ([b off len] (.append sb (String. ^bytes b (int off) (int len)))))
+                    (flush [])
+                    (close []))
+          answer {:file (sound? (on-file #(FileOutputStream. f)))
+                  :buffered (sound? (on-file #(io/output-stream f)))
+                  :small-buffer (sound? [(BufferedOutputStream. b 64) #(str b)])
+                  :data (sound? (on-file #(DataOutputStream. (BufferedOutputStream. (FileOutputStream. f)))))
+                  :program (sound? [(BufferedOutputStream. program 64) #(str sb)])
+                  :child (let [p (.start (ProcessBuilder. ^java.util.List [\"cat\"]))
+                               text (future (slurp (.getInputStream p)))]
+                           (sound? [(.getOutputStream p) #(deref text)]))}]
+      (.delete f)
+      answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a byte stream gives each byte to one of the threads that read it"
+   :expected "{:bytes true, :file true, :buffered true, :pipe true, :pushback true, :program true, :child true}"
+   :actual "(do (import '(java.io BufferedInputStream ByteArrayInputStream File FileInputStream InputStream PipedInputStream
+                      PipedOutputStream PushbackInputStream))
+    (let [n 20000
+          bs (byte-array (map #(unchecked-byte (mod % 251)) (range n)))
+          want [n (reduce + (map #(mod % 251) (range n)))]
+          f (File/createTempFile \"io-shared\" \".bin\")
+          _ (with-open [o (java.io.FileOutputStream. f)] (.write o bs))
+          sound? (fn [^InputStream in]
+                   (= want (apply mapv +
+                                  (map deref
+                                       (doall (for [t (range 4)]
+                                                (future
+                                                  (if (even? t)
+                                                    (loop [k 0 s 0]
+                                                      (let [b (.read in)] (if (neg? b) [k s] (recur (inc k) (+ s b)))))
+                                                    (let [buf (byte-array 7)]
+                                                      (loop [k 0 s 0]
+                                                        (let [r (.read in buf)]
+                                                          (if (neg? r)
+                                                            [k s]
+                                                            (recur (+ k r)
+                                                                   (long (reduce + s (map #(bit-and 255 (aget buf %)) (range r))))))))))))))))) 
+          program (let [in (ByteArrayInputStream. bs)]
+                    (proxy [InputStream] []
+                      (read ([] (.read in)) ([b] (.read in ^bytes b)) ([b off len] (.read in ^bytes b (int off) (int len))))))
+          answer {:bytes (sound? (ByteArrayInputStream. bs))
+                  :file (sound? (FileInputStream. f))
+                  :buffered (sound? (BufferedInputStream. (FileInputStream. f)))
+                  :pipe (let [o (PipedOutputStream.) in (PipedInputStream. o)
+                              w (future (with-open [o o] (.write o bs)))
+                              r (sound? in)]
+                          @w
+                          r)
+                  :pushback (sound? (PushbackInputStream. (FileInputStream. f)))
+                  :program (sound? (BufferedInputStream. program 64))
+                  :child (sound? (.getInputStream (.start (ProcessBuilder. ^java.util.List [\"cat\" (str f)]))))}]
+      (.delete f)
+      answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a reader gives each line, and each character, to one of the threads that read it"
+   :expected "{:lines true, :io-reader true, :string true, :lined true, :chars true, :decoder true}"
+   :actual "(do (require '[clojure.java.io :as io])
+    (import '(java.io BufferedReader File FileInputStream FileReader InputStreamReader PushbackReader Reader StringReader))
+    (let [f (File/createTempFile \"io-shared\" \".txt\")
+          text (apply str (map #(str \"line\" % \"\\n\") (range 4000)))
+          want (frequencies (map #(str \"line\" %) (range 4000)))
+          _ (spit f text)
+          lines? (fn [^BufferedReader r]
+                   (= want (frequencies (mapcat deref (doall (for [_ (range 4)]
+                                                               (future (doall (take-while some? (repeatedly #(.readLine r)))))))))))
+          chars? (fn [^Reader r]
+                   (= (frequencies text)
+                      (frequencies (map char (mapcat deref (doall (for [_ (range 4)]
+                                                                    (future (doall (take-while nat-int? (repeatedly #(.read r))))))))))))
+          answer {:lines (lines? (BufferedReader. (FileReader. f)))
+                  :io-reader (lines? (io/reader f))
+                  :string (lines? (BufferedReader. (StringReader. text)))
+                  :lined (chars? (clojure.lang.LineNumberingPushbackReader. (FileReader. f)))
+                  :chars (chars? (PushbackReader. (StringReader. text)))
+                  :decoder (chars? (InputStreamReader. (FileInputStream. f)))}]
+      (.delete f)
+      answer))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "print, pr and println to one writer from several threads lose and repeat nothing"
+   :expected "[true true]"
+   :actual "(do (require '[clojure.java.io :as io])
+    (let [f (java.io.File/createTempFile \"io-shared\" \".txt\")
+          value (fn [t k] {:t t :k [k (str k)] :s (list 'a t)})
+          put (fn [t k] (print (str \"<\" t \":\" k \">\\n\")) (pr (value t k)) (println (value t k)))
+          alone (with-out-str (dotimes [t 4] (dotimes [k 500] (put t k))))
+          w (io/writer f)
+          _ (binding [*out* w] (run! deref (doall (for [t (range 4)] (future (dotimes [k 500] (put t k)))))))
+          _ (.close w)
+          text (slurp f)]
+      (.delete f)
+      [(= (count alone) (count text)) (= (frequencies alone) (frequencies text))]))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "a value being printed to a writer may wait for threads that print to it too"
+   :expected "[\"(01234)\" true]"
+   :actual "(do (require '[clojure.java.io :as io])
+    (let [f (java.io.File/createTempFile \"io-shared\" \".txt\")
+          w (io/writer f)
+          done (future (binding [*out* w]
+                         (println (map (fn [i] @(future (print (str \"<\" i \">\"))) i) (range 5)))
+                         :done))
+          r (deref done 20000 :stuck)
+          _ (.close w)
+          text (slurp f)]
+      (.delete f)
+      [(apply str (re-seq #\"[()\\d]\" (clojure.string/replace text #\"<\\d>\" \"\"))) (= :done r)]))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "spit, slurp and io/copy keep to a stream that other threads use"
+   :expected "[true true]"
+   :actual "(do (require '[clojure.java.io :as io])
+    (import '(java.io ByteArrayInputStream File FileOutputStream BufferedOutputStream BufferedInputStream FileInputStream StringReader))
+    (let [f (File/createTempFile \"io-shared\" \".txt\")
+          want (frequencies (for [t (range 4) k (range 1000)] (str \"<\" t \":\" k \">\")))
+          o (BufferedOutputStream. (FileOutputStream. f))
+          _ (run! deref (doall (for [t (range 4)]
+                                 (future (dotimes [k 1000]
+                                           (let [bs (.getBytes (str \"<\" t \":\" k \">\\n\"))]
+                                             (if (even? t) (io/copy (ByteArrayInputStream. bs) o) (.write o bs))))))))
+          _ (.close o)
+          written (= want (frequencies (.split ^String (slurp f) \"\\n\")))
+          in (BufferedInputStream. (FileInputStream. f))
+          total (.length f)
+          read-by (doall (for [t (range 4)]
+                           (future (let [b (java.io.ByteArrayOutputStream.)]
+                                     (if (even? t)
+                                       (io/copy in b)
+                                       (loop [] (let [x (.read in)] (when-not (neg? x) (.write b x) (recur)))))
+                                     (.size b)))))
+          got (reduce + (map deref read-by))]
+      (.delete f)
+      [written (= total got)]))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "go blocks share a writer over a stream of the program's whose write waits"
+   :expected "true"
+   :actual "(do (require '[clojure.core.async :as a])
+    (import '(java.io BufferedOutputStream BufferedWriter OutputStream OutputStreamWriter))
+    (let [sb (StringBuilder.)
+          out (proxy [OutputStream] []
+                (write ([b] (.append sb (char b)))
+                       ([b off len]
+                        (let [s (String. ^bytes b (int off) (int len))]
+                          (doseq [half [(subs s 0 (quot (count s) 2)) (subs s (quot (count s) 2))]]
+                            (a/<!! (a/timeout 1))
+                            (.append sb ^String half)))))
+                (flush [])
+                (close []))
+          w (BufferedWriter. (OutputStreamWriter. (BufferedOutputStream. out 32)) 16)
+          piece (fn [t k] (str \"<\" t \":\" k \">\"))
+          done (doall (for [t (range 6)]
+                        (a/go (dotimes [k 40] (.write w (str (piece t k) \"\\n\")) (when (zero? (mod k 10)) (.flush w))) :done)))
+          _ (run! a/<!! done)
+          _ (.close w)]
+      (= (frequencies (for [t (range 6) k (range 40)] (piece t k)))
+         (frequencies (.split (str sb) \"\\n\")))))"
+   :portability :jvm}
+  {:suite "io / a stream several threads use" :label "available answers while another thread waits in a read"
+   :expected "[0 0 [7 8]]"
+   :actual "(do (import '(java.io BufferedInputStream PipedInputStream PipedOutputStream))
+    (let [one (fn [wrap]
+                (let [o (PipedOutputStream.)
+                      in (PipedInputStream. o)
+                      in2 (wrap in)
+                      first-byte (future (.read in2))
+                      _ (Thread/sleep 100)
+                      n (deref (future (.available in)) 10000 :stuck)]
+                  [n first-byte o]))
+          [a fa oa] (one identity)
+          [b fb ob] (one #(BufferedInputStream. %))]
+      (.write oa 7) (.write ob 8) (.close oa) (.close ob)
+      [a b [(deref fa 10000 :stuck) (deref fb 10000 :stuck)]]))"
+   :portability :jvm}
   {:suite "defrecord / primitive fields" :label "a ^long field holds what a long cast makes of the value, however it is stored" :expected "[1 2 3 4 2 1 true java.lang.Long [9 10.0 1 \"NullPointerException\"] [-1 3 2 0 \"IllegalArgumentException\" \"NullPointerException\" \"ClassCastException\" \"ClassCastException\"] \"NullPointerException\"]" :actual "(do (defrecord LfR [^long a b]) (deftype LfT [^long a]) (defrecord LfW [a b c d e f g h ^long i ^double j]) (let [t (fn [f] (try (f) (catch Throwable e (.getSimpleName (class e))))) r (->LfR 1.5 2) f (fn [v] (t (fn [] (:a (->LfR v 2)))))] [(:a r) (:a (LfR. 2.5 2)) (:a (assoc r :a 7/2)) (:a (into r {:a 4.5})) (:a (update r :a + 1.5)) (.-a (LfT. 1.5)) (= r (->LfR 1 2)) (class (:a r)) (let [w (->LfW 1 2 3 4 5 6 7 8 9.5 10)] [(:i w) (:j w) (:i (assoc w :i 1.5)) (t (fn [] (->LfW 1 2 3 4 5 6 7 8 nil 10)))]) (mapv f [-1.5 3N 2.7M ##NaN 1e30 nil \"s\" \\a]) (t (fn [] (assoc r :a nil)))]))" :portability :jvm}
   {:suite "deftype / mutable fields" :label "a ^long mutable field is set to a long" :expected "[1 2]" :actual "(do (defprotocol LmP (lm-put [t v]) (lm-get [t])) (deftype LmT [^:unsynchronized-mutable ^long c] LmP (lm-put [this v] (set! c (long v)) this) (lm-get [_] c)) [(lm-get (->LmT 1.5)) (lm-get (lm-put (->LmT 1) 2.7))])" :portability :jvm}
   {:suite "deftype / mutable fields" :label "a field is read wherever its name is an expression, in a map, a set, a key or metadata" :expected "[{:a 11} #{20} {11 1} {:b [11 {:c 20}]} {:k 11}]" :actual "(do (definterface MfA (go [])) (deftype MfA1 [^:unsynchronized-mutable x ^:volatile-mutable y] MfA (go [_] (set! x 11) [{:a x} #{y} {x 1} {:b [x {:c y}]} (meta ^{:k x} [])])) (.go (MfA1. 10 20)))" :portability :jvm}
@@ -11380,12 +12140,64 @@
   {:suite "io / Reader and Writer ends" :label "spit closes its target when the write fails, and flushes it when it does not" :expected "[[nil [:w :f :c]] [[\"W\"] [:w :c]] [[\"C\"] [:w :f :c]] [[\"W\" \"C\"] [:w :c]]]" :actual "(let [m (fn [f] (try (f) (catch Throwable t (into [(.getMessage t)] (map ex-message (.getSuppressed t)))))) os (fn [log w c] (proxy [java.io.OutputStream] [] (write ([b] (swap! log conj :w) (when w (throw (java.io.IOException. w)))) ([b o l] (swap! log conj :w) (when w (throw (java.io.IOException. w))))) (flush [] (swap! log conj :f)) (close [] (swap! log conj :c) (when c (throw (java.io.IOException. c)))))) ] (vec (for [ [w c] [[nil nil] [\"W\" nil] [nil \"C\"] [\"W\" \"C\"]]] (let [log (atom [])] [(m (fn [] (spit (os log w c) \"x\"))) @log]))))" :portability :jvm}
   {:suite "io / Reader and Writer ends" :label "every Reader has transferTo" :expected "[[3 \"abc\"] [3 \"abc\"] [3 \"abc\"] [3 \"abc\"]]" :actual "(let [t (fn [r] (let [w (java.io.StringWriter.)] [(.transferTo r w) (str w)])) b (fn [] (java.io.ByteArrayInputStream. (.getBytes \"abc\")))] [(t (java.io.StringReader. \"abc\")) (t (java.io.InputStreamReader. (b))) (t (java.io.BufferedReader. (java.io.StringReader. \"abc\"))) (t (java.io.PushbackReader. (java.io.StringReader. \"abc\")))])" :portability :jvm}
   {:suite "io / Reader and Writer ends" :label "a Reader proxy that answers surrogate pairs as two chars is read, buffered and copied, across a buffer's end too" :expected "[true true true 8196]" :actual "(let [rd (fn [cs] (let [q (atom cs)] (proxy [java.io.Reader] [] (read ([b] (.read ^java.io.Reader this b 0 (alength b))) ([b o l] (if (seq @q) (let [n (min l (count (take l @q)))] (doseq [[k c] (map-indexed vector (take n @q))] (aset b (+ o k) c)) (swap! q (fn [s] (drop n s))) n) -1))) (close [])))) pair [(char 0xd83d) (char 0xde00)] face (String. (Character/toChars 0x1f600)) long-run (concat (repeat 8191 \\x) pair [\\y])] [(= (str \"a\" face \"b\") (.readLine (java.io.BufferedReader. (rd (concat [\\a] pair [\\b \\newline])) 2))) (= (str \"a\" face) (slurp (rd (cons \\a pair)))) (= (apply str (concat (repeat 8191 \\x) [face \\y])) (let [w (java.io.StringWriter.)] (clojure.java.io/copy (rd long-run) w) (str w))) (let [o (java.io.ByteArrayOutputStream.)] (clojure.java.io/copy (rd long-run) o) (.size o))])" :portability :jvm}
+  {:suite "io / Reader and Writer ends" :label "a BufferedReader's full buffer may end in half a surrogate pair that has no other half"
+   :expected "[[2 \\a] [8193 8192 \\a] [128512 98] 1]"
+   :actual "(do (import (quote (java.io BufferedReader Reader)))
+    (let [units-of (fn [us] (let [q (atom (vec us))]
+                              (proxy [Reader] []
+                                (read ([b o l] (let [n (min l (count @q))]
+                                                 (if (zero? n) -1
+                                                   (do (dotimes [i n] (aset b (+ o i) (char (nth @q i)))) (swap! q subvec n) n)))))
+                                (close []))))
+          code-points (fn [s] (vec (.toArray (.codePoints ^String s))))]
+      [((juxt count last) (.readLine (BufferedReader. (units-of [0xD83D 97]) 1)))
+       (let [s (.readLine (BufferedReader. (units-of (concat (repeat 8191 120) [0xD83D 97]))))] [(count s) (.indexOf s \"a\") (last s)])
+       (subvec (code-points (.readLine (BufferedReader. (units-of [0xD83D 0xD83D 0xDE00 98]) 1))) 1)
+       (count (.readLine (BufferedReader. (units-of [0xD83D]) 1)))]))"
+   :portability :jvm}
   {:suite "io / Reader and Writer ends" :label "a Reader's skip refuses a negative count" :expected "\"skip value is negative\"" :actual "(try (.skip (proxy [java.io.Reader] [] (read ([b o l] -1)) (close [])) -1) (catch IllegalArgumentException e (ex-message e)))" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "a FileOutputStream and Files/newOutputStream hold nothing back: each write is in the file before the next, appended or not" :expected "[[1 4 6] [3 6 8] [1 4 6] [3 6 8] [3 6 8] [2 4 6]]" :actual "(let [oo (fn [& xs] (into-array java.nio.file.OpenOption xs)) t (fn [mk & ws] (let [f (doto (java.io.File/createTempFile \"unbuf\" \".bin\") .deleteOnExit)] (spit f \"xx\") (let [s (mk f)] (try (mapv (fn [w] (w s) (.length f)) ws) (finally (.close s)))))) ws [(fn [s] (.write s 65)) (fn [s] (.write s (byte-array 3))) (fn [s] (.write s (byte-array 3) 1 2))] p (fn [f] (.toPath f)) nof java.nio.file.LinkOption/NOFOLLOW_LINKS app java.nio.file.StandardOpenOption/APPEND] [(apply t (fn [f] (java.io.FileOutputStream. f)) ws) (apply t (fn [f] (java.io.FileOutputStream. (str f) true)) ws) (apply t (fn [f] (java.nio.file.Files/newOutputStream (p f) (oo))) ws) (apply t (fn [f] (java.nio.file.Files/newOutputStream (p f) (oo app))) ws) (apply t (fn [f] (java.nio.file.Files/newOutputStream (p f) (oo app nof))) ws) (apply t (fn [f] (java.io.RandomAccessFile. f \"rw\")) ws)])" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "what is buffered over a FileOutputStream stays out of the file until a flush, and what is not does not" :expected "[[0 1] [0 1] [0 1] [0 3] [0 3] [0 3] [0 3] [3 3] [4 4] [3 3]]" :actual "(let [t (fn [mk w] (let [f (doto (java.io.File/createTempFile \"unbuf\" \".bin\") .deleteOnExit)] (with-open [s (mk f)] (w s) (let [n (.length f)] (.flush s) [n (.length f)])))) fos (fn [f] (java.io.FileOutputStream. f)) b (fn [s] (.write s 65)) c (fn [s] (.write s \"abc\"))] [(t (fn [f] (java.io.BufferedOutputStream. (fos f))) b) (t clojure.java.io/output-stream b) (t (fn [f] (clojure.java.io/output-stream (fos f))) b) (t (fn [f] (java.io.FileWriter. f)) c) (t (fn [f] (java.io.OutputStreamWriter. (fos f) \"ISO-8859-1\")) c) (t (fn [f] (clojure.java.io/writer (fos f))) c) (t (fn [f] (java.io.PrintWriter. f)) c) (t (fn [f] (java.io.PrintStream. f)) (fn [s] (.print s \"abc\"))) (t (fn [f] (java.io.DataOutputStream. (fos f))) (fn [s] (.writeInt s 5))) (t fos (fn [s] (clojure.java.io/copy (byte-array 3) s)))])" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "another process reads what a FileOutputStream was given before it is closed" :expected "\"A\"" :actual "(let [f (doto (java.io.File/createTempFile \"unbuf\" \".bin\") .deleteOnExit)] (with-open [s (java.io.FileOutputStream. f)] (.write s 65) (let [p (.start (ProcessBuilder. [\"cat\" (str f)])) r (slurp (.getInputStream p))] (.waitFor p) r)))" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "io/output-stream wraps any OutputStream but a BufferedOutputStream, whose bytes wait for a flush" :expected "[[false true] [true true] [false true] [false true] [false true] 0 1]" :actual "(let [w (fn [s] (let [o (clojure.java.io/output-stream s)] [(identical? o s) (instance? java.io.BufferedOutputStream o)])) b (java.io.ByteArrayOutputStream.) o (clojure.java.io/output-stream b)] (.write o 65) [(w b) (w (java.io.BufferedOutputStream. b)) (w (java.io.PrintStream. b)) (w (java.io.DataOutputStream. b)) (w (proxy [java.io.OutputStream] [] (write [_]))) (.size b) (do (.flush o) (.size b))])" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "io/copy flushes the OutputStream it gave text, and only writes to one it gave bytes" :expected "[3 3 3 0 0 3]" :actual "(let [n (fn [src mk] (let [b (java.io.ByteArrayOutputStream.)] (clojure.java.io/copy src (mk b)) (.size b))) bos (fn [b] (java.io.BufferedOutputStream. b)) dos (fn [b] (java.io.DataOutputStream. b))] [(n \"abc\" bos) (n (java.io.StringReader. \"abc\") bos) (n (char-array \"abc\") bos) (n (byte-array 3) bos) (n (java.io.ByteArrayInputStream. (byte-array 3)) bos) (n (byte-array 3) dos)])" :portability :jvm}
+  {:suite "io / output streams and their buffers" :label "io/copy and transferTo hand on what a stream has before they read again, so a live source is seen as it comes"
+   :expected "{:stream [0 3 5] :writer [0 3 5] :file [0 3 5] :transfer [0 3 5]}"
+   :actual "(do (require (quote [clojure.java.io :as io])) (import (quote (java.io ByteArrayOutputStream File InputStream StringWriter)))
+    (let [seen-by (fn [size copy]
+                    (let [seen (atom []) pieces (atom [\"abc\" \"de\"])
+                          read-into (fn [b o l]
+                                      (swap! seen conj (size))
+                                      (if-let [p (first @pieces)]
+                                        (do (swap! pieces rest) (System/arraycopy (.getBytes ^String p) 0 b o (count p)) (count p))
+                                        -1))]
+                      (copy (proxy [InputStream] []
+                              (read ([] (throw (IllegalStateException. \"one byte\")))
+                                ([b] (read-into b 0 (alength ^bytes b)))
+                                ([b o l] (read-into b o l)))
+                              (available [] 0) (close [])))
+                      (vec (dedupe @seen))))]
+      {:stream (let [o (ByteArrayOutputStream.)] (seen-by (fn [] (.size o)) (fn [in] (io/copy in o))))
+       :writer (let [w (StringWriter.)] (seen-by (fn [] (count (str w))) (fn [in] (io/copy in w))))
+       :file (let [f (File/createTempFile \"live\" \".txt\")]
+               (try (seen-by (fn [] (.length f)) (fn [in] (io/copy in f))) (finally (.delete f))))
+       :transfer (let [o (ByteArrayOutputStream.)] (seen-by (fn [] (.size o)) (fn [in] (.transferTo in o))))}))"
+   :portability :jvm}
+  {:suite "io / output streams and their buffers" :label "a File that io/copy cannot open is a FileNotFoundException that names it, on either side"
+   :expected "[[\"D/no/x (No such file or directory)\" \"D (Is a directory)\" \"D/no (No such file or directory)\" \"D (Is a directory)\"] [\"D/no/x (No such file or directory)\" \"D (Is a directory)\" \"D/no (No such file or directory)\" \"D (Is a directory)\"] false]"
+   :actual "(do (require (quote [clojure.java.io :as io])) (import (quote (java.io ByteArrayInputStream ByteArrayOutputStream FileNotFoundException StringReader)))
+    (let [d (.toFile (java.nio.file.Files/createTempDirectory \"copy\" (make-array java.nio.file.attribute.FileAttribute 0)))
+          said (fn [f] (try (f) :done (catch FileNotFoundException e (.replace (ex-message e) (str d) \"D\"))))
+          out (io/file d \"out\")]
+      (try
+        [(mapv said [(fn [] (io/copy (ByteArrayInputStream. (byte-array 3)) (io/file d \"no/x\"))) (fn [] (io/copy (byte-array 3) d))
+                     (fn [] (io/copy (io/file d \"no\") (ByteArrayOutputStream.))) (fn [] (io/copy d (ByteArrayOutputStream.)))])
+         (mapv said [(fn [] (io/copy (StringReader. \"abc\") (io/file d \"no/x\"))) (fn [] (io/copy \"abc\" d))
+                     (fn [] (io/copy (io/file d \"no\") out)) (fn [] (io/copy d out))])
+         (.exists out)]
+        (finally (run! (fn [f] (.delete f)) (reverse (file-seq d))))))
+)"
+   :portability :jvm}
   {:suite "io / output streams and their buffers" :label "a closed BufferedOutputStream takes a write in silence and hands it over at a flush, which is where a closed file refuses it" :expected "[[:ok :ok \"Stream Closed\" \"Stream Closed\"] [:ok :ok \"Stream Closed\" \"Stream Closed\"] [:ok :ok :ok :ok] 9001]" :actual "(let [m (fn [f] (try (f) :ok (catch java.io.IOException e (.getMessage e)))) f (doto (java.io.File/createTempFile \"unbuf\" \".bin\") .deleteOnExit) t (fn [s] (.close s) [(m (fn [] (.write s 65))) (m (fn [] (.close s))) (m (fn [] (.flush s))) (m (fn [] (.write s (byte-array 9000))))]) b (java.io.ByteArrayOutputStream.)] [(t (java.io.BufferedOutputStream. (java.io.FileOutputStream. f))) (t (clojure.java.io/output-stream f)) (t (java.io.BufferedOutputStream. b)) (.size b)])" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "a closed file stream refuses a write by the class it is, and takes one of no bytes" :expected "[[[java.io.IOException \"Stream Closed\"] :ok :ok :ok] [[java.nio.channels.ClosedChannelException nil] :ok :ok :ok] [java.io.IOException \"Stream Closed\"]]" :actual "(let [m (fn [f] (try (f) :ok (catch java.io.IOException e [(class e) (.getMessage e)]))) f (doto (java.io.File/createTempFile \"unbuf\" \".bin\") .deleteOnExit) t (fn [s] (.close s) [(m (fn [] (.write s 65))) (m (fn [] (.write s (byte-array 0)))) (m (fn [] (.flush s))) (m (fn [] (.close s)))])] [(t (java.io.FileOutputStream. f)) (t (java.nio.file.Files/newOutputStream (.toPath f) (into-array java.nio.file.OpenOption []))) (let [i (java.io.FileInputStream. f)] (.close i) (m (fn [] (.read i))))])" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "when a filter stream's flush and close both fail, the close's error is thrown with the flush's suppressed" :expected "[[:ok :ok [:w :f :c]] [[\"W\"] :ok [:w :c]] [[\"C\"] :ok [:w :f :c]] [[\"C\" \"W\"] :ok [:w :c]] [:ok :ok [:w :f :f :c]] [[\"W\" \"W\"] :ok [:w :w :c]] [[\"C\"] :ok [:w :f :f :c]] [[\"C\" \"W\" \"W\"] :ok [:w :w :c]]]" :actual "(let [m (fn [f] (try (f) :ok (catch Throwable t (into [(.getMessage t)] (map ex-message (.getSuppressed t)))))) os (fn [log w c] (proxy [java.io.OutputStream] [] (write ([b] (swap! log conj :w) (when w (throw (java.io.IOException. ^String w)))) ([b o l] (swap! log conj :w) (when w (throw (java.io.IOException. ^String w))))) (flush [] (swap! log conj :f)) (close [] (swap! log conj :c) (when c (throw (java.io.IOException. ^String c)))))) bos (fn [s] (java.io.BufferedOutputStream. s)) dos (fn [s] (java.io.DataOutputStream. (java.io.BufferedOutputStream. s)))] (vec (for [mk [bos dos] [w c] [[nil nil] [\"W\" nil] [nil \"C\"] [\"W\" \"C\"]]] (let [log (atom []) s (mk (os log w c))] (.write s 65) [(m (fn [] (.close s))) (m (fn [] (.close s))) @log]))))" :portability :jvm}
@@ -11480,7 +12292,63 @@
   {:suite "io / Writer arguments" :label "write takes an int, a String or a char[], and append a char or a CharSequence" :expected "'[[[IllegalArgumentException \"No matching method write found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method write found taking 3 args for class java.io.StringWriter\"] [IndexOutOfBoundsException \"Range [2, 2 + 5) out of bounds for length 3\"] :ok [NullPointerException \"Cannot read the array length because \\\"cbuf\\\" is null\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.StringWriter\"] [IllegalArgumentException \"No matching method append found taking 3 args for class java.io.StringWriter\"] :ok :ok] [[IllegalArgumentException \"No matching method write found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method write found taking 3 args for class java.io.BufferedWriter\"] [IndexOutOfBoundsException \"Range [2, 2 + 5) out of bounds for length 3\"] [NullPointerException \"Cannot invoke \\\"String.length()\\\" because \\\"str\\\" is null\"] [NullPointerException \"Cannot invoke \\\"String.getChars(int, int, char[], int)\\\" because \\\"s\\\" is null\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.BufferedWriter\"] [IllegalArgumentException \"No matching method append found taking 3 args for class java.io.BufferedWriter\"] :ok :ok] [[IllegalArgumentException \"No matching method write found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method write found taking 3 args for class java.io.PrintWriter\"] [IndexOutOfBoundsException \"Range [2, 2 + 5) out of bounds for length 3\"] [NullPointerException \"Cannot read the array length because \\\"buf\\\" is null\"] [NullPointerException \"Cannot read the array length because \\\"cbuf\\\" is null\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.PrintWriter\"] [IllegalArgumentException \"No matching method append found taking 3 args for class java.io.PrintWriter\"] :ok :ok] [[IllegalArgumentException \"No matching method write found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method write found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method write found taking 3 args for class java.io.OutputStreamWriter\"] [IndexOutOfBoundsException nil] [NullPointerException \"Cannot invoke \\\"String.length()\\\" because \\\"str\\\" is null\"] [NullPointerException \"Cannot invoke \\\"String.getChars(int, int, char[], int)\\\" because \\\"str\\\" is null\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method append found taking 1 args for class java.io.OutputStreamWriter\"] [IllegalArgumentException \"No matching method append found taking 3 args for class java.io.OutputStreamWriter\"] :ok :ok]]" :actual "(let [t (fn [f] (try (f) :ok (catch Exception e [(symbol (.getSimpleName (class e))) (.getMessage e)])))] (vec (for [mk [(fn [] (java.io.StringWriter.)) (fn [] (java.io.BufferedWriter. (java.io.StringWriter.))) (fn [] (java.io.PrintWriter. (java.io.StringWriter.))) (fn [] (java.io.OutputStreamWriter. (java.io.ByteArrayOutputStream.)))]] [(t (fn [] (.write (mk) \\a))) (t (fn [] (.write (mk) 1.5))) (t (fn [] (.write (mk) :k))) (t (fn [] (.write (mk) (StringBuilder. \"x\")))) (t (fn [] (.write (mk) (byte-array 1)))) (t (fn [] (.write (mk) 65 0 1))) (t (fn [] (.write (mk) (char-array \"abc\") 2 5))) (t (fn [] (.write (mk) nil))) (t (fn [] (.write (mk) nil 0 1))) (t (fn [] (.append (mk) 65))) (t (fn [] (.append (mk) 'x))) (t (fn [] (.append (mk) \\a 0 1))) (t (fn [] (.append (mk) nil))) (t (fn [] (.append (mk) (StringBuilder. \"x\"))))])))" :portability :jvm}
   {:suite "clojure.java.io / coercions" :label "input-stream wraps a stream that is not buffered, and reader reads a char[] buffered" :expected "'[\"java.io.BufferedInputStream\" true \"java.io.BufferedInputStream\" \"java.io.BufferedReader\" true]" :actual "(let [i (java.io.ByteArrayInputStream. (byte-array 3)) b (java.io.BufferedInputStream. i)] [(.getName (class (clojure.java.io/input-stream i))) (identical? b (clojure.java.io/input-stream b)) (.getName (class (clojure.java.io/input-stream (java.io.InputStream/nullInputStream)))) (.getName (class (clojure.java.io/reader (char-array \"ab\")))) (.markSupported (clojure.java.io/input-stream (java.io.DataInputStream. i)))])" :portability :jvm}
   {:suite "java.lang / Process" :label "a write to a child's stdin once nothing can read it is an IOException" :expected "'[\"Stream closed\" \"Stream closed\"]" :actual "(let [t (fn [f] (try (f) :ok (catch java.io.IOException e (.getMessage e)))) p (.start (ProcessBuilder. [\"true\"])) o (.getOutputStream p) settle (fn [f] (loop [n 100] (let [r (t f)] (if (or (= r \"Stream closed\") (zero? n)) r (do (Thread/sleep 50) (recur (dec n)))))))] (.waitFor p) [(settle (fn [] (.write o 65) (.flush o))) (settle (fn [] (.write o (byte-array 10000))))])" :portability :jvm}
+  {:suite "io / a child's output" :label "available and ready answer for what the child has written, before the first read and after it"
+   :expected "{:before 6, :first 108, :after 5, :ready true, :line \"ine1\", :polled \"line1\\nline2\\nline3\\n\", :end 0, :eof -1}"
+   :actual "(let [start (fn [script] (.start (ProcessBuilder. ^java.util.List [\"sh\" \"-c\" script])))
+      until (fn [f] (loop [n 500] (when (and (pos? n) (not (f))) (Thread/sleep 10) (recur (dec n)))))
+      p (start \"echo line1; sleep 20\")
+      in (.getInputStream p)
+      _ (until #(pos? (.available in)))
+      before (.available in)
+      b (.read in)
+      after (.available in)
+      r (java.io.BufferedReader. (java.io.InputStreamReader. in))
+      ready (.ready r)
+      line (.readLine r)
+      _ (.destroy p)
+      q (start \"for i in 1 2 3; do echo line$i; sleep 0.1; done\")
+      out (.getInputStream q)
+      polled (let [sb (StringBuilder.)]
+               (while (or (.isAlive q) (pos? (.available out)))
+                 (if (pos? (.available out)) (.append sb (char (.read out))) (Thread/sleep 5)))
+               (str sb))]
+  {:before before :first b :after after :ready ready :line line :polled polled
+   :end (.available out) :eof (.read out)})"
+   :portability :jvm}
   {:suite "io / Writer arguments" :label "a StringWriter writes null for a nil String" :expected "[\"null\" \"null\"]" :actual "(let [^String s nil u (identity nil)] [(let [w (java.io.StringWriter.)] (.write w s) (str w)) (let [w (java.io.StringWriter.)] (.write w u) (str w))])" :portability :jvm}
   {:suite "io / Writer arguments" :label "append of a char is write(int), for half a surrogate pair too" :expected "[97 55357 56832]" :actual "(let [l (atom []) w (proxy [java.io.Writer] [] (write [x] (swap! l conj x)) (flush []) (close []))] (.append w \\a) (.append w (char 0xD83D)) (.append w (char 0xDE00)) @l)" :portability :jvm}
+  {:suite "io / Writer arguments" :label "a surrogate pair whose halves end one write and begin the next is one character on every writer"
+   :expected "{:string-writer \"a😀b\" :buffered \"a😀b\" :stream \"a😀b\" :file \"a😀b\" :print-writer \"a😀b\" :print \"a😀b\" :print-stream \"a😀b\" :piped \"a😀b\" :builder \"a😀b\"}"
+   :actual "(do (import (quote (java.io BufferedWriter ByteArrayOutputStream File FileWriter OutputStreamWriter PipedReader PipedWriter PrintStream PrintWriter StringWriter)))
+    (let [high (char 0xD83D) low (char 0xDE00)
+          one (char-array [\\a high]) two (char-array [low \\b])
+          both (fn [w] (.write w one) (.write w two) (.flush w))
+          utf8 (fn [f] (let [b (ByteArrayOutputStream.)] (f b) (.toString b \"UTF-8\")))]
+      {:string-writer (str (doto (StringWriter.) both))
+       :buffered (let [s (StringWriter.)] (both (BufferedWriter. s)) (str s))
+       :stream (utf8 (fn [b] (both (OutputStreamWriter. b \"UTF-8\"))))
+       :file (let [f (File/createTempFile \"pair\" \".txt\")]
+               (try (with-open [w (FileWriter. f java.nio.charset.StandardCharsets/UTF_8)] (both w)) (slurp f) (finally (.delete f))))
+       :print-writer (let [s (StringWriter.)] (both (PrintWriter. s)) (str s))
+       :print (let [s (StringWriter.)] (doto (PrintWriter. s) (.print one) (.print two) (.flush)) (str s))
+       :print-stream (utf8 (fn [b] (doto (PrintStream. b true \"UTF-8\") (.print one) (.print two) (.flush))))
+       :piped (let [r (PipedReader.) w (PipedWriter. r)] (both w) (.close w) (slurp r))
+       :builder (str (doto (StringBuilder.) (.append one) (.append two)))}))"
+   :portability :jvm}
+  {:suite "io / Writer arguments" :label "a surrogate pair passes from a Reader that gives one unit at a time through transferTo and io/copy"
+   :expected "[\"x😀y\" \"x😀y\" \"x😀y\" \"x😀y\"]"
+   :actual "(do (require (quote [clojure.java.io :as io])) (import (quote (java.io BufferedReader Reader StringWriter)))
+    (let [units (fn [] (let [q (atom [120 0xD83D 0xDE00 121])]
+                         (proxy [Reader] []
+                           (read ([] (if-let [u (first @q)] (do (swap! q subvec 1) u) -1))
+                             ([b] (if-let [u (first @q)] (do (swap! q subvec 1) (aset b 0 (char u)) 1) -1))
+                             ([b o l] (if-let [u (first @q)] (do (swap! q subvec 1) (aset b o (char u)) 1) -1)))
+                           (close []))))
+          text (fn [f] (let [w (StringWriter.)] (f w) (str w)))]
+      [(text (fn [w] (.transferTo (BufferedReader. (units)) w)))
+       (text (fn [w] (.transferTo (units) w)))
+       (text (fn [w] (io/copy (units) w)))
+       (slurp (units))]))"
+   :portability :jvm}
   {:suite "java.util / bulk methods" :label "a TreeSet's removeAll goes by its own order for a smaller argument, and by the argument's for one as large" :expected "[[true [\"b\"]] [false [\"a\" \"b\"]] [true [\"a\"]] [true [\"b\"]] [true []]]" :actual "(let [ci String/CASE_INSENSITIVE_ORDER t (fn [s c] (.addAll s [\"a\" \"b\"]) [(.removeAll s c) (vec s)])] [(t (java.util.TreeSet. ^java.util.Comparator ci) [\"A\"]) (t (java.util.TreeSet. ^java.util.Comparator ci) [\"A\" \"B\"]) (t (java.util.TreeSet. ^java.util.Comparator ci) #{\"A\" \"b\"}) (t (java.util.TreeSet. ^java.util.Comparator ci) [\"a\" nil \"z\"]) (t (java.util.concurrent.ConcurrentSkipListSet. ^java.util.Comparator ci) [\"A\" \"B\"])])" :portability :jvm}
 ]

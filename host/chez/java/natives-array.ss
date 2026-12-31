@@ -386,9 +386,22 @@
         (else (let ((n (jnum->exact c)))
                 (if (and (fixnum? n) (fx>=? n #xD800) (fx<=? n #xDFFF)) n (integer->char n))))))
 (define (char-array->string x) (char-array-region x 0 (ja-len x)))
+;; The region for a builder or a stream, which joins a half of a pair at either end to
+;; what it is given before or after: a string, or a torn-text (values.ss).
+(define (char-array-piece x off cnt)
+  (if (or (string? (jolt-array-vec x)) (fx=? cnt 0))
+      (char-array-region x off cnt)
+      (let* ((unit (lambda (i) (let ((u (char-elem->unit (ja-ref x i)))) (and (fixnum? u) u))))
+             (first (unit off)) (last (unit (fx+ off (fx- cnt 1))))
+             (lead (and first (fx>=? first #xDC00) first))
+             (trail (and last (fx<? last #xDC00) last)))
+        (if (or lead trail)
+            (let ((from (if lead (fx+ off 1) off)) (to (fx- (fx+ off cnt) (if trail 1 0))))
+              (make-torn-text lead (char-array-region x from (fx- to from)) trail))
+            (char-array-region x off cnt)))))
 (define (char-array-chunk x off cnt who)
   (jvm-range-check who (ja-len x) off (+ off cnt))
-  (char-array-region x off cnt))
+  (char-array-piece x off cnt))
 ;; A fresh byte backing of N bytes, all FILL. From 64KB up it is one the collector
 ;; never copies (sa-make-large-bytevector): copied, a live 8MB byte array cost a
 ;; full collection ~1ms instead of ~100us, depending only on where its segments

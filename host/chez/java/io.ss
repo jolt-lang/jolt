@@ -554,11 +554,14 @@
                                               (let ((m (jolt-ex-info-record-message v)))
                                                 (if (string? m) m "unreadable entry"))))))))
           (zipdir-entry-bytes d ent)))))
-;; A java.io.FileNotFoundException for a jar path with no such entry, the class
-;; a missing file raises.
+;; Why there is nothing at jar path P, thrown: what is wrong with its archive, or the entry
+;; it does not have, in a JarURLConnection's words.
 (define (jar-path-missing p)
-  (throw-jvm (quote java.io.FileNotFoundException)
-             (string-append p " (No such file or directory)")))
+  (let* ((parts (jar-path-split p)) (jar (jolt-path-normalize (file-url->path (car parts))))
+         (entry (uri-decode-lenient (cdr parts))))
+    (when (string=? entry "") (throw-jvm 'java.io.IOException "no entry name specified"))
+    (unless (string=? (car parts) embedded-archive-name) (zipdir-read jar #f))
+    (throw-jvm 'java.io.FileNotFoundException (string-append "JAR entry " entry " not found in " jar))))
 
 ;; Read a whole file as a bytevector ("" -> empty). Used to slurp boot/stub files.
 (define (read-file-bytes path)
@@ -2459,7 +2462,7 @@
       (else (throw-jvm (quote java.io.IOException)
                        (string-append "protocol doesn't support input: " spec))))))
 ;; An InputStream over the entry a jar path names, as ZipFile.getInputStream
-;; opens it; a path with no such entry is java.io.FileNotFoundException.
+;; opens it.
 (define (jar-path-stream p)
   (let-values (((d ent) (jar-path-entry p)))
     (cond (ent (zipdir-entry-stream-owned d ent))
@@ -3132,7 +3135,14 @@
 ;; drain-parse-refill fallback below re-materializes the whole remaining input per
 ;; form, which is quadratic over a file. The fallback still covers a char-reader
 ;; over a Chez port, a library's own reader shim, and a reader with pushback.
+;; The whole form is read under the reader's lock (stream-lock.ss): what a read leaves
+;; for the next one goes back in several steps.
 (define (host-reader-read r edn? cb eof-error? . capture)
+  (apply values
+    (call-with-stream r
+      (lambda ()
+        (call-with-values (lambda () (host-reader-read-1 r edn? cb eof-error? (pair? capture))) list)))))
+(define (host-reader-read-1 r edn? cb eof-error? capture?)
   (when (and (jhost? r) (pushback-reader-tag? (jhost-tag r))) (pbr-start-read! (jhost-state r) edn?))
   (let-values (((sr lnst) (host-reader-string-cursor r)))
     (if sr
@@ -3146,13 +3156,13 @@
                                   edn? cb eof-error? consume!)))
             (if (not pr)
                 (begin (consume! end #t)
-                       (values jolt-nil #f (if (pair? capture) (substring s i end) "")))
+                       (values jolt-nil #f (if capture? (substring s i end) "")))
                 (let ((j (cdr pr)))
                   (consume! j (and st (rdr-token-end? s i j)))
-                  (values (car pr) #t (if (pair? capture) (substring s i j) ""))))))
+                  (values (car pr) #t (if capture? (substring s i j) ""))))))
         (if (pushback-over-user-reader? r)
             (host-reader-read-incremental r edn? cb eof-error?)
-            (host-reader-read-drained r edn? cb eof-error? (pair? capture))))))
+            (host-reader-read-drained r edn? cb eof-error? capture?)))))
 
 ;; The fallback: drain, read from the front, and put back what the read did not
 ;; consume. Draining through .read counts everything it drains, so restore the
@@ -3219,7 +3229,7 @@
          ;; draining it to EOF to parse one form would deadlock an open pipe
          (cond ((not (jhost? w)) #t)
                ((string=? (jhost-tag w) "piped-reader") #t)
-               ((string=? (jhost-tag w) "reader-adapter") (loop (reader-adapter-inner w)))
+               ((reader-adapter? w) (loop (reader-adapter-inner w)))
                ((pushback-reader-tag? (jhost-tag w)) (loop (vector-ref (jhost-state w) 0)))
                (else #f)))))
 ;; Reader W with CODES to be read before the rest of it: what W has from an earlier put
@@ -3472,12 +3482,16 @@
           (else (loop (cddr o) hit)))))
 (define io-kw-append (keyword #f "append"))
 (define io-kw-encoding (keyword #f "encoding"))
+(define io-kw-buffer-size (keyword #f "buffer-size"))
 ;; io.clj's (boolean (:append opts)) and (or (:encoding opts) "UTF-8"): a nil or
 ;; false encoding is the default, not an error.
 (define (io-append? opts) (jolt-truthy? (io-opt opts io-kw-append)))
 (define (io-encoding opts)
   (let ((e (io-opt opts io-kw-encoding)))
     (if (jolt-truthy? e) (charset-arg-name e) "UTF-8")))
+(define (io-buffer-size opts)
+  (let ((n (io-opt opts io-kw-buffer-size)))
+    (if (and (number? n) (> n 0)) (jolt-box-int n) 1024)))
 (define (io-utf8? name) (string=? (charset-canonical-down name) "utf-8"))
 ;; The JVM opens a writer's charset by NAME, so one it does not know is
 ;; UnsupportedEncodingException -- the same check Charset/forName makes, minus
@@ -3501,14 +3515,6 @@
 ;; catchable as that class, so the caller's fallback never runs.
 (define (slurp-path path . given)
   (io-note-file-read! path)
-  ;; An entry inside a jar has no open to fail, so its absence is still checked
-  ;; here. A path ON DISK is not pre-checked: read-file-bytes-on-disk opens
-  ;; through open-path-guarded, which reports a missing file the same way and
-  ;; also reports the three this used to miss -- a directory, an unreadable
-  ;; file, and an open refused because the process is out of descriptors.
-  (when (and (jar-path? path) (not (jar-path-exists? path)))
-    (throw-jvm (quote java.io.FileNotFoundException)
-               (string-append path " (No such file or directory)")))
   (apply read-file-string path given))
 ;; The content a URL names, as text: a file: URL reads its target from disk (a
 ;; missing file is a FileNotFoundException, as on the JVM); any other protocol has
@@ -3535,7 +3541,7 @@
   (cond ((reader-jhost? s) (drain-reader s))
         ;; jolt's byte stream, or a reify/proxy InputStream (io-streams.ss),
         ;; whose readAllBytes is the class's
-        ((or (and (jhost? s) (string=? (jhost-tag s) "in-stream"))
+        ((or (in-stream? s)
              (user-in-stream? s))
          (utf8-bytes->string (na-bytearray->bv
                               (record-method-dispatch s "readAllBytes" jolt-nil))))

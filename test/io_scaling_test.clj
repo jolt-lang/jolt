@@ -150,6 +150,17 @@
 (defn- scan-line [s]
   (count (.nextLine (java.util.Scanner. (java.io.StringReader. s)))))
 
+;; readAllBytes of an InputStream the program wrote joined each block to everything
+;; read before it (host/chez/java/io-streams.ss user-read-bytes): 32 MB took 17 s.
+(defn- read-all [n]
+  (let [left (atom (* 1024 n))
+        in (proxy [java.io.InputStream] []
+             (read ([b] (.read ^java.io.InputStream this b 0 (alength ^bytes b)))
+                   ([b off len]
+                    (let [k (min len @left)]
+                      (if (zero? k) -1 (do (swap! left - k) k))))))]
+    (alength (.readAllBytes in))))
+
 (defn -main [& _]
   (let [ls1 (lines-src n1) ls4 (lines-src (* factor n1))
         fs1 (forms-src n1) fs4 (forms-src (* factor n1))]
@@ -170,6 +181,11 @@
         (System/exit 1))
       (judge "Scanner nextLine" #(scan-line l1) #(scan-line l4)
              "scanner.ss is refilling in fixed-size chunks, copying and rescanning the unread text per chunk."))
+    (when-not (= [(* 1024 n1) (* 1024 factor n1)] [(read-all n1) (read-all (* factor n1))])
+      (println "FAIL io-scaling: readAllBytes returned the wrong bytes")
+      (System/exit 1))
+    (judge "readAllBytes" #(read-all n1) #(read-all (* factor n1))
+           "io-streams.ss is joining each block to all it has read so far.")
     (let [z1 (zip-of n1) z4 (zip-of (* factor n1))]
       (when-not (and (= (open-zip z1) n1) (= (open-zip z4) (* factor n1)))
         (println "FAIL io-scaling: a zip filesystem listed the wrong entries")

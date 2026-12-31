@@ -2058,22 +2058,32 @@
 ;; A body that let go of the monitor itself (a bare monitor-exit) gets the exit's
 ;; IllegalMonitorStateException, as a synchronized block's own monitorexit does on
 ;; the JVM; monitor-exit* drops the mask before it throws.
+(define-syntax monitor-run-masked      ; after a masked enter of m
+  (syntax-rules ()
+    ((_ m thunk)
+     (let ((held #t))
+       (dynamic-wind
+         (lambda () #f)
+         (lambda ()
+           (jolt-locks-exit!)
+           (let ((r (thunk)))
+             (jolt-locks-enter!)
+             (set! held #f)
+             (monitor-exit* m #t)
+             r))
+         (lambda ()
+           (when (and held (not (jolt-park-unwinding?)))
+             (set! held #f)
+             (monitor-exit! m))))))))
 (define (jolt-call-with-monitor m thunk)
   (monitor-enter-masked! m)
-  (let ((held #t))
-    (dynamic-wind
-      (lambda () #f)
-      (lambda ()
-        (jolt-locks-exit!)
-        (let ((r (thunk)))
-          (jolt-locks-enter!)
-          (set! held #f)
-          (monitor-exit* m #t)
-          r))
-      (lambda ()
-        (when (and held (not (jolt-park-unwinding?)))
-          (set! held #f)
-          (monitor-exit! m))))))
+  (monitor-run-masked m thunk))
+;; THUNK holding m, or (late), without waiting, when something else holds it.
+(define (jolt-try-with-monitor m thunk late)
+  (jolt-locks-enter!)
+  (if (monitor-try-enter! m)
+      (monitor-run-masked m thunk)
+      (begin (jolt-locks-exit!) (late))))
 ;; A caller that holds an object's monitor already (a StringBuffer resolves its
 ;; own once, at construction) enters it through jolt-call-with-monitor directly;
 ;; the table lookup is the same monitor either way.

@@ -9,8 +9,13 @@
 (define-record-type zentry
   (fields (mutable name) (mutable xdostime) (mutable crc) (mutable size)
           (mutable csize) (mutable method) (mutable extra) (mutable comment)
-          (mutable mtime))   ; the last-modified FileTime, at its own precision, or #f
-  (nongenerative jolt-zentry-v1))
+          (mutable mtime)    ; the last-modified FileTime, at its own precision, or #f
+          (mutable mode)     ; the Unix mode its archive has for the file, or #f
+          (mutable origin))  ; the zdirent it was read from (zip-file.ss), or #f
+  (nongenerative jolt-zentry-v2)
+  (protocol (lambda (new)
+    (lambda (name xdostime crc size csize method extra comment mtime)
+      (new name xdostime crc size csize method extra comment mtime #f #f)))))
 
 ;; A ZipEntry, a JarEntry or a JarFileEntry: one zentry under each class.
 (define-jhost-tag-pred (zip-entry? t) (and (member t '("zip-entry" "jar-entry" "jar-file-entry")) #t))
@@ -139,6 +144,8 @@
   (let ((copy (make-zentry (zentry-name e) (zentry-xdostime e) (zentry-crc e)
                            (zentry-size e) (zentry-csize e) (zentry-method e)
                            (zentry-extra e) (zentry-comment e) (zentry-mtime e))))
+    (zentry-mode-set! copy (zentry-mode e))
+    (zentry-origin-set! copy (zentry-origin e))
     (zentry-copy-side-data! e copy)
     copy))
 (define (make-zip-entry . args)
@@ -674,7 +681,7 @@
 ;; is cast as the other zip streams cast it (zin-long-arg); another argument
 ;; count has no matching method. Other in-streams keep the skip this replaces.
 (define zipin-prior-skip
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) "skip" #f))
+  (host-method-behind "in-stream" "skip"))
 (define (zipin-skip self . args)
   (let ((z (zipin-of self)))
     (cond
@@ -731,17 +738,21 @@
 ;; 400-402), so JDK 21's NullPointerException carries the message of the failed
 ;; b.length read (probe 2026-09-15).
 (define zipin-prior-read
-  (hashtable-ref (hashtable-ref host-methods-tbl "in-stream" #f) "read" #f))
-(define (zipin-read self . rest)
-  (when (and (= (length rest) 3) (zipin-of self))
-    (let ((b (zin-bytes-arg (car rest))))
-      (zip-int-arg (cadr rest))
-      (zip-int-arg (caddr rest))
-      (when (jolt-nil? b)
-        (in-stream-live-port self)
-        (zip-throw "java.lang.NullPointerException"
-                   "Cannot read the array length because \"b\" is null"))))
-  (apply zipin-prior-read self rest))
+  (host-method-behind "in-stream" "read"))
+(define zipin-read
+  (case-lambda
+    ((self) (zipin-prior-read self))
+    ((self buf) (zipin-prior-read self buf))
+    ((self buf off len)
+     (when (zipin-of self)
+       (let ((b (zin-bytes-arg buf)))
+         (zip-int-arg off)
+         (zip-int-arg len)
+         (when (jolt-nil? b)
+           (in-stream-live-port self)
+           (zip-throw "java.lang.NullPointerException"
+                      "Cannot read the array length because \"b\" is null"))))
+     (zipin-prior-read self buf off len))))
 
 (register-host-methods! "in-stream"
   (list (cons "getNextEntry" (zipin-method "getNextEntry" '(0) zipin-next-entry))
