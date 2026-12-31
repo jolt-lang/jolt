@@ -5141,17 +5141,12 @@
 ;; before. So is anything while *out* is clojure.pprint's pretty writer
 ;; (jolt-write offers it each string, column-aware), or while a surrogate half
 ;; waits to be paired.
-(define pr-out-cell #f)
-(define (pr-out-writer)
-  (unless pr-out-cell (set! pr-out-cell (jolt-var "clojure.core" "*out*")))
-  (var-cell-deref pr-out-cell))
 (define (stream-out write! x)
   (and (not (pr-fast-type? x))
        ;; the hook routes text only while *out* is a pretty writer, and says
        ;; so: an empty string tells which, writing nothing
-       (or (jolt-nil? jolt-pprint-write-hook) (jolt-pprint-hook-suppressed)
-           (not (jolt-truthy? (jolt-invoke jolt-pprint-write-hook ""))))
-       (let ((w (pr-out-writer)))
+       (not (pprint-takes? ""))
+       (let ((w (out-writer)))
          (cond ((or (iface-method w "write" #f) (and (jhost? w) (not (out-port-writer? w))))
                 (print-to-writer write! w x)
                 #t)
