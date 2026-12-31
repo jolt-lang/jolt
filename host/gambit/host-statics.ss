@@ -327,4 +327,6 @@
           ((string=? k "java.io.tmpdir") (or (getenv "TMPDIR" #f) "/tmp"))
           ((pair? dflt) (car dflt))
           (else jolt-nil))))
-(register-class-statics! "System" (list (cons "getProperty" gambit-get-property)))
+(register-class-statics! "System"
+  (list (cons "getProperty" gambit-get-property)
+        (cons "identityHashCode" (lambda (x) (if (jolt-nil? x) 0 (jolt-identity-hasheq x))))))

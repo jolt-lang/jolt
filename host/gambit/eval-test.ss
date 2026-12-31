@@ -305,6 +305,9 @@
 (check "(let [sb (StringBuilder. \"abc\")] [(.length sb) (.charAt sb 1) (str (.reverse sb)) (count sb) (instance? CharSequence sb)])"
        "[3 \\b \"cba\" 3 true]")
 (check "(with-out-str (clojure.pprint/pprint {:a [1 2] :b \"x\"}))" "\"{:a [1 2], :b \\\"x\\\"}\\n\"")
+;; a reference prints its identity, System/identityHashCode's
+(check "(clojure.string/replace (with-out-str (clojure.pprint/pprint (atom {:a 1}))) #\"@[0-9a-f]+\" \"@\")" "\"#<Atom@: {:a 1}>\\n\"")
+(check "[(System/identityHashCode nil) (let [x (Object.)] (= (System/identityHashCode x) (System/identityHashCode x)))]" "[0 true]")
 (check "(clojure.pprint/cl-format nil \"~5d|~a|~{~a~^,~}\" 42 :x [1 2 3])" "\"   42|:x|1,2,3\"")
 ;; code-dispatch's table: pprint-if is a top-level formatter with a numeric
 ;; param (~1I), compiled while the seed prelude loads; an instance? miss there
