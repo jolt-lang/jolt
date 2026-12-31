@@ -539,6 +539,16 @@
          (mu (cb-ref st cb-i-mu))
          (cv (cb-ref st cb-i-cv))
          (who "CyclicBarrier.await")
+         (wait (lambda (g index)
+                 (sync-wait who mu cv ms #t
+                   (lambda (timed-out?)
+                     (cond ((cb-gen-broken? g) 'broken)
+                           ((cb-gen-tripped? g) index)
+                           (timed-out?
+                            (if (cb-gen-tripping? g)
+                                'defer
+                                (begin (cb-break! st g) 'timeout)))
+                           (else jolt-cv-again))))))
          (r (cb-with-lock st
               (lambda ()
                 (let ((g (cb-ref st cb-i-gen)))
@@ -594,15 +604,7 @@
                                 (if (eq? act 'defer)
                                     (cb-finish-waiter st g index #t)
                                     (raise e)))))
-                     (let ((r (sync-wait who mu cv ms #t
-                                (lambda (timed-out?)
-                                  (cond ((cb-gen-broken? g) 'broken)
-                                        ((cb-gen-tripped? g) index)
-                                        (timed-out?
-                                         (if (cb-gen-tripping? g)
-                                             'defer
-                                             (begin (cb-break! st g) 'timeout)))
-                                        (else jolt-cv-again))))))
+                     (let ((r (if ms (wait g index) (jolt-managed-wait (lambda () (wait g index))))))
                        (if (eq? r 'defer) (cb-finish-waiter st g index #f) r)))))
          (cond ((eq? res 'broken) (cb-bbe!))
                ((eq? res 'timeout) (cb-throw! "java.util.concurrent.TimeoutException"))

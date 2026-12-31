@@ -53,7 +53,9 @@
   (with-pbq q
     (let loop ((deadline #f))
       (cond ((fx>? (pq-n q) 0) (cons (pq-poll! q) #t))
-            ((not ms) (monitor-wait-until! (pbq-mon q) #f) (loop #f))
+            ((not ms)
+             (jolt-managed-wait (lambda () (monitor-wait-until! (pbq-mon q) #f)))
+             (loop #f))
             (else
              (let ((deadline (or deadline (mono-deadline ms))))
                (if (mono-due? deadline)
