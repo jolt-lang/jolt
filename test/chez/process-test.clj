@@ -723,6 +723,31 @@
     (check-eq "destroy-tree kills the direct child" (p/alive? p) false))
   (fs/delete-if-exists pidf))
 
+;; Process.children / Process.descendants and ProcessHandle.children (Java 9).
+;; The direct child of the sh is the background sleep; Process and ProcessHandle
+;; answer the same child handle.
+(let [pidf (str (fs/create-temp-file {:prefix "jp-kids-" :suffix ".pid"}))
+      p (process ["sh" "-c" (str "sleep 30 & echo $! > " pidf "; wait")])]
+  (try
+    (loop [n 0]
+      (when (and (< n 200) (str/blank? (slurp pidf)))
+        (Thread/sleep 50)
+        (recur (inc n))))
+    (let [gpid (str/trim (slurp pidf))
+          pids (fn [handles] (set (map #(str (.pid %)) handles)))
+          proc-children (iterator-seq (.iterator (.children (:proc p))))
+          proc-descendants (iterator-seq (.iterator (.descendants (:proc p))))
+          handle-children (iterator-seq (.iterator (.children (.toHandle (:proc p)))))]
+      (check-eq "Process.children sees the direct child"
+                (contains? (pids proc-children) gpid) true)
+      (check-eq "Process.descendants sees the child"
+                (contains? (pids proc-descendants) gpid) true)
+      (check-eq "ProcessHandle.children sees the direct child"
+                (contains? (pids handle-children) gpid) true))
+    (finally
+      (p/destroy-tree p)
+      (fs/delete-if-exists pidf))))
+
 ;; A jolt sitting at a stdin prompt must still take SIGTERM, hooks and all. It
 ;; used to wait INSIDE Chez's blocking read, which holds the whole Scheme world:
 ;; nothing else runs, so the watcher could not have woken there (jolt-p9ua).

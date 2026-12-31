@@ -2827,6 +2827,10 @@
                              (proc-record-exit! self c) (->num c)))
                           (else (throw-jvm (quote IllegalThreadStateException) "process has not exited")))))))))
         (cons "toHandle" (lambda (self) (make-proc-handle (proc-p-pid self))))
+        (cons "descendants" (lambda (self)
+          (apply jolt-vector (map make-proc-handle (proc-descendants (proc-p-pid self))))))
+        (cons "children" (lambda (self)
+          (apply jolt-vector (map make-proc-handle (proc-children (proc-p-pid self))))))
         (cons "info"     (lambda (self) (make-proc-info (proc-p-pid self))))
         (cons "supportsNormalTermination" (lambda (self) (and proc-kill #t)))
         (cons "onExit"   (lambda (self) (make-proc-completable self)))
@@ -2908,15 +2912,24 @@
       (guard (e (#t '())) (directory-list "/proc")))
     tbl))
 
+;; A direct-children lookup for this host: one snapshot of the OS tables per
+;; call. Nothing is shared across calls or threads.
+(define (proc-child-lister)
+  (cond (proc-listchildpids proc-children-darwin)
+        ((eq? (sa-os-family) 'linux)
+         (let ((tbl (proc-linux-ppid-map)))
+           (lambda (p) (hashtable-ref tbl p '()))))
+        (proc-win? (proc-win-children-map))
+        (else (lambda (p) '()))))
+
+;; Direct children of pid (Process.children / ProcessHandle.children).
+(define (proc-children pid)
+  ((proc-child-lister) pid))
+
 ;; All live descendants of pid, depth-first. State is per-call (nothing shared
 ;; across threads); the seen set stops a walk that pid reuse made cyclic.
 (define (proc-descendants pid)
-  (let ((kids (cond (proc-listchildpids proc-children-darwin)
-                    ((eq? (sa-os-family) 'linux)
-                     (let ((tbl (proc-linux-ppid-map)))
-                       (lambda (p) (hashtable-ref tbl p '()))))
-                    (proc-win? (proc-win-children-map))
-                    (else (lambda (p) '()))))
+  (let ((kids (proc-child-lister))
         (seen (make-eqv-hashtable)))
     (let walk ((frontier (kids pid)) (acc '()))
       (cond ((null? frontier) (reverse acc))
@@ -3377,6 +3390,8 @@
           (proc-handle-compare self o)))
         ;; ProcessHandleImpl.toString is the pid and nothing else
         (cons "toString" (lambda (self) (number->string (jhost-state self))))
+        (cons "children" (lambda (self)
+          (apply jolt-vector (map make-proc-handle (proc-children (jhost-state self))))))
         (cons "descendants" (lambda (self)
           (apply jolt-vector (map make-proc-handle (proc-descendants (jhost-state self))))))
         (cons "parent" (lambda (self) (proc-handle-parent (jhost-state self))))
