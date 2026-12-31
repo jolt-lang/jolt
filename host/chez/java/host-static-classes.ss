@@ -390,6 +390,7 @@
     (unless (string=? (jhost-tag (ali-l it)) "arrays-aslist") (throw-jvm 'UnsupportedOperationException "set")))
   (when (fx<? (ali-lr it) 0) (throw-jvm 'IllegalStateException jolt-nil))
   (ali-check! it)
+  (when (eq? (ali-kind it) 'fixed) (aslist-store-check! (ali-l it) x))
   (al-gap-set! (jhost-state (ali-l it)) (ali-lr it) x)
   jolt-nil)
 (define (ali-add it x)
@@ -4862,7 +4863,9 @@
 ;; in ArrayList's state layout — #(backing count head) — so the ArrayList
 ;; accessors read it unchanged. A reference array's backing is a plain vector
 ;; and is never replaced (only fxvector and string backings promote), so the
-;; view cannot detach from its array.
+;; view cannot detach from its array. The view of a String[], or of any array of one
+;; class, has two slots more, ArrayList's modCount and the array's kind: what is set
+;; through it is checked as the array's own store is.
 ;;
 ;; asList is varargs: an Object[] is the list's array, and loose elements get a
 ;; fresh one, the looseness String/format already has.
@@ -4875,14 +4878,27 @@
                       (na-ref-kind? (jolt-array-kind (car args))))
                  (car args)
                  (make-jolt-array (list->vector args) 'object))))
-    (make-jhost "arrays-aslist" (vector (jolt-array-vec arr) (ja-len arr) 0))))
+    (make-jhost "arrays-aslist"
+                (if (string? (jolt-array-kind arr))
+                    (vector (jolt-array-vec arr) (ja-len arr) 0 0 (jolt-array-kind arr))
+                    (vector (jolt-array-vec arr) (ja-len arr) 0)))))
+(define (aslist-store-check! self x)
+  (let ((st (jhost-state self)))
+    (when (fx>? (vector-length st) 4)
+      (unless (na-ref-storable? (vector-ref st 4) x)
+        (throw-jvm 'ArrayStoreException (jolt-class-label x))))))
 (define (aslist-unsupported . _) (throw-jvm 'UnsupportedOperationException jolt-nil))
+(define (aslist-set! self i x)
+  (let* ((i (jnum->exact i)) (old (begin (al-check-index! self i) (al-ref self i))))
+    (aslist-store-check! self x)
+    (al-set! self i x)
+    old))
 (define arrays-aslist-methods
   (let ((read-only (lambda (name) (cdr (assoc name arraylist-methods)))))
     (append
       (map (lambda (n) (cons n (read-only n)))
-           '("get" "set" "size" "isEmpty" "contains" "toArray" "iterator"))
-      (list (cons "getFirst" al-first) (cons "getLast" al-last))
+           '("get" "size" "isEmpty" "contains" "toArray" "iterator"))
+      (list (cons "set" aslist-set!) (cons "getFirst" al-first) (cons "getLast" al-last))
       (map (lambda (e) (cons (car e) (host-arity-of (cdr e) #t aslist-unsupported)))
            ;; addAll and the two removes are AbstractList's (coll-defaults.ss):
            ;; addAll and remove(Object) refuse only when there is an element to add
@@ -5101,16 +5117,27 @@
 ;; a primitive one as toString, and an array already being rendered (one that
 ;; contains itself) as "[...]".
 (define (arrays-deep-to-string a)
-  (let walk ((a a) (seen '()))
+  (let walk ((a a) (outer '()))
     (if (jolt-nil? a) "null"
-        (arrays-join-strings
-         (map-flat (lambda (x)
-                (cond ((jolt-nil? x) "null")
-                      ((not (jolt-array? x)) (jolt-str-piece x))
-                      ((not (na-ref-kind? (jolt-array-kind x))) (arrays-to-string x))
-                      ((memq x seen) "[...]")
-                      (else (walk x (cons a seen)))))
-              (ja->list a))))))
+        (let ((rendering (cons a outer)))
+          (arrays-join-strings
+           (map-flat (lambda (x)
+                       (cond ((jolt-nil? x) "null")
+                             ((not (jolt-array? x)) (jolt-str-piece x))
+                             ((not (na-ref-kind? (jolt-array-kind x))) (arrays-to-string x))
+                             ((memq x rendering) "[...]")
+                             (else (walk x rendering))))
+                     (ja->list a)))))))
+;; hashCode's sum, an array inside by its own
+(define (arrays-deep-hash-code a)
+  (if (jolt-nil? a)
+      0
+      (fold-left (lambda (h x)
+                   (i32 (+ (* 31 h)
+                           (cond ((not (jolt-array? x)) (jolt-java-hashcode x))
+                                 ((na-ref-kind? (jolt-array-kind x)) (arrays-deep-hash-code x))
+                                 (else (arrays-hash-code x))))))
+                 1 (ja->list a))))
 
 ;; --- Arrays.binarySearch ----------------------------------------------------
 ;; The JDK's binarySearch0 over [from, to): the index of KEY, else -(insertion
@@ -5157,16 +5184,92 @@
        (arrays-range-check! a f t "a")
        (arrays-binary-search a f t key cmp)))))
 
+;; Arrays.equals: of two arrays, or a range of each, by a comparator where one is given
+(define arrays-equals
+  (let ((same? (lambda (a af at b bf bt cmp)
+                 (let ((c (jolt-comparator->cmp cmp)))
+                   (and (= (- at af) (- bt bf))
+                        (let loop ((i 0))
+                          (or (= (+ af i) at)
+                              (and (eqv? 0 (jnum->exact (c (ja-ref a (+ af i)) (ja-ref b (+ bf i)))))
+                                   (loop (+ i 1))))))))))
+    (case-lambda
+      ((a b)
+       (cond ((and (jolt-nil? a) (jolt-nil? b)) #t)
+             ((or (jolt-nil? a) (jolt-nil? b)) #f)
+             (else (ja-equal? a b))))
+      ((a b cmp)
+       (jutil-need-arg cmp)
+       (cond ((eq? a b) #t)
+             ((or (jolt-nil? a) (jolt-nil? b)) #f)
+             (else (same? a 0 (ja-len a) b 0 (ja-len b) cmp))))
+      ((a af at b bf bt)
+       (let ((af (jnum->exact af)) (at (jnum->exact at)) (bf (jnum->exact bf)) (bt (jnum->exact bt)))
+         (arrays-range-check! a af at "a")
+         (arrays-range-check! b bf bt "b")
+         (eqv? -1 (arrays-mismatch-range a af at b bf bt))))
+      ((a af at b bf bt cmp)
+       (jutil-need-arg cmp)
+       (let ((af (jnum->exact af)) (at (jnum->exact at)) (bf (jnum->exact bf)) (bt (jnum->exact bt)))
+         (arrays-range-check! a af at "a")
+         (arrays-range-check! b bf bt "b")
+         (same? a af at b bf bt cmp))))))
+
+;; What stands where a static takes an array. The overloads by element type take nothing
+;; but one, and two arrays of one element type. A form with a comparator, and a deep one,
+;; is the only one of its count and takes an Object[], to which the argument is cast.
+(define arrays-object-forms
+  '(("sort" 2) ("sort" 4) ("parallelSort" 2) ("parallelSort" 4) ("binarySearch" 3) ("binarySearch" 5)
+    ("equals" 3) ("equals" 7) ("deepEquals" 2) ("deepToString" 1) ("deepHashCode" 1)))
+(define (arrays-no-overload name argc)
+  (throw-jvm 'IllegalArgumentException
+             (string-append "No matching method " name " found taking " (number->string argc) " args")))
+(define (arrays-one-check name argc)
+  (if (member (list name argc) arrays-object-forms)
+      (lambda (a)
+        (unless (or (jolt-nil? a) (and (jolt-array? a) (na-ref-kind? (jolt-array-kind a))))
+          (jolt-checkcast-fail a "[Ljava.lang.Object;")))
+      (lambda (a) (unless (or (jolt-array? a) (jolt-nil? a)) (arrays-no-overload name argc)))))
+(define (arrays-two-check name argc)
+  (let ((one! (arrays-one-check name argc)))
+    (if (member (list name argc) arrays-object-forms)
+        (lambda (a b) (one! a) (one! b))
+        (lambda (a b)
+          (one! a) (one! b)
+          (unless (or (jolt-nil? a) (jolt-nil? b))
+            (let ((ka (jolt-array-kind a)) (kb (jolt-array-kind b)))
+              (unless (or (eq? ka kb) (and (na-ref-kind? ka) (na-ref-kind? kb)))
+                (arrays-no-overload name argc))))))))
+;; F, the static NAME, of an array and what else it takes; TWO? it takes two arrays, the
+;; second after the first or after the first's range
+(define (arrays-static name two? f)
+  (let ((c1 (arrays-one-check name 1))
+        (c2 (if two? (arrays-two-check name 2) (let ((c (arrays-one-check name 2))) (lambda (a b) (c a)))))
+        (c3 (if two? (arrays-two-check name 3) (let ((c (arrays-one-check name 3))) (lambda (a b) (c a)))))
+        (c4 (arrays-one-check name 4))
+        (c5 (arrays-one-check name 5))
+        (c6 (arrays-two-check name 6))
+        (c7 (arrays-two-check name 7)))
+    (make-arity-wrapper-procedure
+      (case-lambda
+        ((a) (c1 a) (f a))
+        ((a b) (c2 a b) (f a b))
+        ((a b c) (c3 a b) (f a b c))
+        ((a b c d) (c4 a) (f a b c d))
+        ((a b c d e) (c5 a) (f a b c d e))
+        ((a b c d e g) (c6 a d) (f a b c d e g))
+        ((a b c d e g h) (c7 a d) (f a b c d e g h)))
+      (procedure-arity-mask f)
+      #f)))
 (let ((arrays-statics
        (list
-         (cons "equals" (lambda (a b)
-                          (cond ((and (jolt-nil? a) (jolt-nil? b)) #t)
-                                ((or (jolt-nil? a) (jolt-nil? b)) #f)
-                                (else (ja-equal? a b)))))
+         (cons "equals" arrays-equals)
          (cons "fill" (case-lambda
-                        ((a v) (arrays-elem-arg-check! a v "fill" 2)
+                        ((a v) (when (jolt-nil? a) (arrays-null-array "a"))
+                               (arrays-elem-arg-check! a v "fill" 2)
                                (arrays-fill! a 0 (ja-len a) v))
                         ((a from to v)
+                         (when (jolt-nil? a) (arrays-null-array "a"))
                          (arrays-elem-arg-check! a v "fill" 4)
                          (let ((f (jnum->exact from)) (t (jnum->exact to)))
                            (cond ((> f t)
@@ -5183,6 +5286,7 @@
          ;; block copy behind System/arraycopy: element by element through
          ;; ja-ref/ja-set! a 64 KB byte[] took ~1.2 ms, the block move ~10 us.
          (cons "copyOf" (lambda (a n)
+                          (when (jolt-nil? a) (arrays-null-array "original"))
                           (let* ((len (jnum->exact n)) (kind (jolt-array-kind a))
                                  (out (make-jolt-array (na-make-backing len kind (na-zero-of kind)) kind)))
                             (ja-copy-range! a 0 out 0 (min len (ja-len a)))
@@ -5192,6 +5296,7 @@
          ;; source has, so a from outside [0, length] raises what arraycopy raises,
          ;; and a `to` past the end leaves the kind's zero.
          (cons "copyOfRange" (lambda (a from to)
+                               (when (jolt-nil? a) (arrays-null-array "original"))
                                (let* ((f (jnum->exact from)) (tt (jnum->exact to))
                                       (alen (ja-len a)) (kind (jolt-array-kind a)))
                                  (when (> f tt)
@@ -5218,10 +5323,18 @@
          ;; renders "[a b]" (no commas) and pr-quotes a string element.
          (cons "toString" arrays-to-string)
          (cons "deepToString" arrays-deep-to-string)
-         (cons "binarySearch" arrays-binary-search-static)
-         (cons "asList" arrays-as-list))))
-  (register-class-statics! "Arrays" arrays-statics)
-  (register-class-statics! "java.util.Arrays" arrays-statics))
+         (cons "deepHashCode" (lambda (a) (->num (arrays-deep-hash-code a))))
+         (cons "binarySearch" arrays-binary-search-static))))
+  (let ((statics
+         (cons (cons "asList" arrays-as-list)
+               (map (lambda (r)
+                      (cons (car r)
+                            (arrays-static (car r)
+                                           (member (car r) '("equals" "deepEquals" "compare" "compareUnsigned" "mismatch"))
+                                           (cdr r))))
+                    arrays-statics))))
+    (register-class-statics! "Arrays" statics)
+    (register-class-statics! "java.util.Arrays" statics)))
 
 ;; --- java.util.Objects ------------------------------------------------------
 ;; The null-safe forms of equals/hashCode/toString, over the same seams a value's

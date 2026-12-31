@@ -84,6 +84,11 @@
   (cond ((fx>=? i (vec-size v)) (throw-exc "java.lang.ArrayIndexOutOfBoundsException" i))
         ((fx<? i 0) (throw-jvm 'ArrayIndexOutOfBoundsException
                                (string-append "Index " (number->string i) " out of bounds for length " (number->string (vec-cap v)))))))
+;; elementAt, setElementAt and removeElementAt word an index past the end their own way
+(define (vec-below-size! v i)
+  (unless (fx<? i (vec-size v))
+    (throw-jvm 'ArrayIndexOutOfBoundsException
+               (string-append (number->string i) " >= " (number->string (vec-size v))))))
 (define (vec-enumeration v) (make-jhost "jx-vector-enum" (vector v 0)))
 ;; remove(Object) is removeElement, which counts a change found or not
 (define (vec-remove-element self x)
@@ -144,9 +149,8 @@
       (cons "elementAt" (lambda (self i)
                           (with-vec self
                             (let ((i (jnum->exact i)))
-                              (unless (fx<? i (vec-size self))
-                                (throw-jvm 'ArrayIndexOutOfBoundsException
-                                           (string-append (number->string i) " >= " (number->string (vec-size self)))))
+                              (vec-below-size! self i)
+                              (vec-index! self i)
                               (al-ref (vec-al self) i)))))
       (cons "firstElement" (lambda (self) (with-vec self (if (fx=? 0 (vec-size self)) (throw-jvm 'NoSuchElementException jolt-nil)
                                                              (al-ref (vec-al self) 0)))))
@@ -155,17 +159,14 @@
       (cons "setElementAt" (lambda (self x i)
                              (with-vec self
                                (let ((i (jnum->exact i)))
-                                 (unless (fx<? i (vec-size self))
-                                   (throw-jvm 'ArrayIndexOutOfBoundsException
-                                              (string-append (number->string i) " >= " (number->string (vec-size self)))))
+                                 (vec-below-size! self i)
+                                 (vec-index! self i)
                                  (al-set! (vec-al self) i x) jolt-nil))))
       (cons "removeElementAt" (lambda (self i)
                                 (with-vec self
                                   (let ((i (jnum->exact i)))
-                                    (cond ((fx>=? i (vec-size self))
-                                           (throw-jvm 'ArrayIndexOutOfBoundsException
-                                                      (string-append (number->string i) " >= " (number->string (vec-size self)))))
-                                          ((fx<? i 0) (throw-jvm 'ArrayIndexOutOfBoundsException (number->string i))))
+                                    (vec-below-size! self i)
+                                    (when (fx<? i 0) (throw-exc "java.lang.ArrayIndexOutOfBoundsException" i))
                                     (vec-mod! self) (al-remove-at! (vec-al self) i) jolt-nil))))
       (cons "removeElement" vec-remove-element)
       (cons "removeAllElements" (lambda (self) (with-vec self (vec-call self "clear")) jolt-nil))
@@ -173,8 +174,7 @@
                         ((self x) (with-vec self (->num (vec-index-from (al->list (vec-al self)) x 0 1))))
                         ((self x i) (with-vec self
                                       (let ((i (jnum->exact i)))
-                                        (when (fx<? i 0) (throw-jvm 'IndexOutOfBoundsException
-                                                                    (string-append "Index " (number->string i) " out of bounds for length " (number->string (vec-size self)))))
+                                        (when (fx<? i 0) (vec-index! self i))
                                         (->num (vec-index-from (al->list (vec-al self)) x i 1)))))))
       (cons "lastIndexOf" (case-lambda
                             ((self x) (with-vec self (->num (vec-index-from (al->list (vec-al self)) x (fx- (vec-size self) 1) -1))))
@@ -187,7 +187,7 @@
       (cons "setSize" (lambda (self n)
                         (with-vec self
                           (let ((n (jnum->exact n)))
-                            (when (fx<? n 0) (throw-jvm 'ArrayIndexOutOfBoundsException (number->string n)))
+                            (when (fx<? n 0) (vec-index! self n))
                             (vec-grow! self n)
                             (vec-mod! self)
                             (let loop () (when (fx>? (vec-size self) n) (al-remove-at! (vec-al self) (fx- (vec-size self) 1)) (loop)))
@@ -202,21 +202,22 @@
                                jolt-nil))
       (cons "trimToSize" (lambda (self) (with-vec self (vec-mod! self) (vec-cap! self (vec-size self))) jolt-nil))
       (cons "copyInto" (lambda (self arr)
+                         (unless (or (jolt-nil? arr) (and (jolt-array? arr) (na-ref-kind? (jolt-array-kind arr))))
+                           (jolt-checkcast-fail arr "[Ljava.lang.Object;"))
                          (with-vec self
-                           (let loop ((xs (al->list (vec-al self))) (i 0))
-                             (unless (null? xs)
-                               (when (fx>=? i (ja-len arr)) (throw-jvm 'ArrayIndexOutOfBoundsException
-                                                                       (string-append "Index " (number->string i) " out of bounds for length " (number->string (ja-len arr)))))
-                               (ja-set! arr i (car xs)) (loop (cdr xs) (fx+ i 1))))
-                           jolt-nil)))
+                           (sys-arraycopy (make-jolt-array (list->vector (al->list (vec-al self))) 'object) 0
+                                          arr 0 (vec-size self)))
+                         jolt-nil))
       (cons "elements" (lambda (self) (vec-enumeration self)))
       (cons "iterator" (lambda (self) (with-vec self (make-jhost "jx-vector-itr" (vector self 0 -1 (vec-mod self))))))
       (cons "listIterator" (case-lambda
                              ((self) (make-cd-list-iterator self 0))
-                             ((self i) (let ((i (jnum->exact i)))
-                                         (unless (and (fx>=? i 0) (fx<=? i (vec-size self)))
-                                           (throw-jvm 'IndexOutOfBoundsException (string-append "Index: " (number->string i))))
-                                         (make-cd-list-iterator self i)))))
+                             ;; the bound and the count the iterator expects are of one moment
+                             ((self i) (with-vec self
+                                         (let ((i (jnum->exact i)))
+                                           (unless (and (fx>=? i 0) (fx<=? i (vec-size self)))
+                                             (throw-jvm 'IndexOutOfBoundsException (string-append "Index: " (number->string i))))
+                                           (make-cd-list-iterator self i))))))
       (cons "subList" (lambda (self from to)
                         (with-vec self (jx-wrap-sync 'ralist (make-cd-sublist self (jnum->exact from) (jnum->exact to)) (vec-mu self)))))
       (cons "clone" (lambda (self)
