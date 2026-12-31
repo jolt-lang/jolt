@@ -998,15 +998,30 @@
 ;; limited-string walkers never truncate.
 (define plevel-cell #f)
 (define plength-cell #f)
-;; Neither limits a print under *print-dup*, which has to read back whole.
+;; Each answers a count, a fixnum from 0, or #f for no limit. Neither limits a print
+;; under *print-dup*, which has to read back whole.
 (define (jolt-print-level)
   (unless plevel-cell (set! plevel-cell (jolt-var "clojure.core" "*print-level*")))
   (let ((v (jolt-var-get plevel-cell)))
-    (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
+    (and (not (jolt-nil? v)) (jolt-print-limit v (lambda (n) #t) 0))))
 (define (jolt-print-length)
   (unless plength-cell (set! plength-cell (jolt-var "clojure.core" "*print-length*")))
   (let ((v (jolt-var-get plength-cell)))
-    (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
+    (and (not (jolt-nil? v)) (jolt-print-limit v (lambda (n) (jolt-num-equiv2 n v)) #f))))
+;; The count that V, a number of any kind, comes to. core_print counts a length down and
+;; stops at zero itself, which a negative one, and one with a fraction, pass by; a level it
+;; counts down until it is below zero, so there the whole part counts. (COUNTS? n) says
+;; whether V's whole part N will do, and BELOW is what a negative number is.
+(define (jolt-print-limit v counts? below)
+  (cond
+    ((or (eq? v #f) (eq? (virtual-register jolt-vreg-print-dup) #t)) #f)
+    ((fixnum? v) (if (fx>=? v 0) v below))
+    ((and (flonum? v) (not (finite? v))) (and (fl<? v 0.0) below))
+    (else
+     (let ((n (jolt-bigint (jolt-inc v))))   ; inc refuses what is no number
+       (cond ((not (counts? (- n 1))) #f)
+             ((< n 1) below)
+             (else (and (fixnum? n) (fx- n 1))))))))
 (define jolt-print-depth (sa-make-fresh-parameter 0))
 ;; A collection at depth >= *print-level* renders as "#". The top-level collection
 ;; is depth 0, so *print-level* 0 collapses any collection, 1 keeps the outermost.
