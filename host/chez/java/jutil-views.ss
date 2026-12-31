@@ -568,6 +568,20 @@
 (jx-register! "jx-empty-map" 'map (lambda (m) '()) (lambda (m) 0) (lambda (m k) #f) (lambda (m k d) d))
 (define jx-the-empty-map (make-jhost "jx-empty-map" (vector)))
 
+;; A static whose first parameters are collections: CLASSES names their classes, and an
+;; argument of another is a ClassCastException before anything reads it. A null goes on
+;; to F, whose NullPointerException it is.
+(define (jx-static-of classes f)
+  (make-arity-wrapper-procedure
+    (lambda args
+      (let loop ((cs classes) (as args))
+        (unless (or (null? cs) (null? as))
+          (jolt-checkcast (car cs) (car as))
+          (loop (cdr cs) (cdr as))))
+      (apply f args))
+    (procedure-arity-mask f)
+    #f))
+(define jx-list-param '("java.util.List"))
 ;; Collections.sort and reverse change the list in place (sort through the
 ;; list's own sort, as the JDK's does); max and min walk the collection, by its
 ;; natural order or a Comparator (a Clojure fn is one, as on the JVM).
@@ -623,6 +637,7 @@
   (when (jolt-nil? m)
     (throw-jvm 'NullPointerException
                "Cannot invoke \"java.util.Map.isEmpty()\" because \"map\" is null"))
+  (jolt-checkcast "java.util.Map" m)
   (unless (jolt-truthy? (jx-call m "isEmpty" '()))
     (throw-jvm 'IllegalArgumentException "Map is non-empty"))
   (make-jhost "jx-set-from-map" (vector m)))
@@ -640,9 +655,10 @@
                           (let ((n (jnum->exact n)))
                             (when (fx<? n 0) (throw-jvm 'IllegalArgumentException (string-append "List length = " (number->string n))))
                             (make-jhost "jx-copies-list" (vector n x)))))
-        (cons "sort" (case-lambda ((l) (jx-call l "sort" (list jolt-nil)) jolt-nil)
-                                  ((l c) (jx-call l "sort" (list c)) jolt-nil)))
-        (cons "reverse" jx-collections-reverse!)
+        (cons "sort" (jx-static-of jx-list-param
+                       (case-lambda ((l) (jx-call l "sort" (list jolt-nil)) jolt-nil)
+                                    ((l c) (jx-call l "sort" (list c)) jolt-nil))))
+        (cons "reverse" (jx-static-of jx-list-param jx-collections-reverse!))
         ;; how many elements equal o (nil counts the nils), as o.equals(e) asks
         (cons "frequency" (lambda (c o)
                             (when (jolt-nil? c)
@@ -924,20 +940,17 @@
 (register-class-statics! "java.util.List"
   (list (cons "of" (lambda args (make-jx-imm-list (jx-no-nulls! (jx-varargs args)))))
         (cons "copyOf" (lambda (c)
-                         (cond ((jolt-nil? c) (jx-npe))
-                               ((jx-imm-list? c) c)
-                               (else (make-jx-imm-list (jx-no-nulls! (jx-seq-list c)))))))))
+                         (cond ((jx-imm-list? c) c)
+                               (else (make-jx-imm-list (jx-no-nulls! (jutil-arg-elems c)))))))))
 (register-class-statics! "java.util.Set"
   (list (cons "of" (lambda args (make-jx-imm-set (jx-varargs args) #t)))
         (cons "copyOf" (lambda (c)
-                         (cond ((jolt-nil? c) (jx-npe))
-                               ((jx-imm-set? c) c)
-                               (else (make-jx-imm-set (jx-seq-list c) #f)))))))
+                         (cond ((jx-imm-set? c) c)
+                               (else (make-jx-imm-set (jutil-arg-elems c) #f)))))))
 (register-class-statics! "java.util.Map"
   (list (cons "of" (lambda args (jx-map-of args)))
         (cons "entry" (lambda (k v) (make-jx-kv k v)))
         (cons "ofEntries" (lambda args (make-jx-imm-map (map jx-entry-kv (jx-varargs args)))))
         (cons "copyOf" (lambda (m)
-                         (cond ((jolt-nil? m) (jx-npe))
-                               ((jx-imm-map? m) m)
-                               (else (make-jx-imm-map (map jx-entry-kv (jx-seq-list m)))))))))
+                         (cond ((jx-imm-map? m) m)
+                               (else (make-jx-imm-map (map jx-entry-kv (jutil-map-arg-elems m)))))))))

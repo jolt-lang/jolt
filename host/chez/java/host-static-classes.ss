@@ -2541,10 +2541,10 @@
                   (vector-set! (jhost-state self) 0 (jolt-next s))
                   (jolt-first s))))))
 (register-class-statics! "java.util.Collections"
-  (list (cons "enumeration"
-              (lambda (c) (make-jhost "seq-enumeration" (vector (jolt-seq c)))))
+  (list (cons "enumeration" (lambda (c) (jutil-need-coll c) (seq-enumeration c)))
         (cons "list"
               (lambda (e)
+                (jutil-need-instance e "java.util.Enumeration")
                 (let loop ((acc '()))
                   (if (jolt-truthy? (record-method-dispatch e "hasMoreElements" jolt-nil))
                       (loop (cons (record-method-dispatch e "nextElement" jolt-nil) acc))
