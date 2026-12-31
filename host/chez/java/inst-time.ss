@@ -591,12 +591,12 @@
 ;; some java.time class happened to be touched, and in the machine's zone
 ;; after, in one process.
 ;;
-;; The machine lookup is remembered for the process, as the JVM's
-;; TimeZone.getDefault is: it costs a readlink, and this is asked on every
-;; deprecated Date getter. It is a plain top-level variable, so it starts empty
-;; in every process (the runtime's top level runs at each boot) and no binary
-;; or dumped image carries a build machine's zone. TZ and the provider are
-;; still asked every time, so setting either later takes effect.
+;; Both lookups are remembered for the process, as the JVM's TimeZone.getDefault is:
+;; a getenv and a readlink cost more than the reading of a clock, and every deprecated
+;; Date getter and java.time's local `now`s ask. What remembers them is a plain
+;; top-level variable, so it starts empty in every process (the runtime's top level
+;; runs at each boot) and no binary or dumped image carries a build machine's zone. The
+;; provider is still asked every time, so setting one later takes effect.
 (define default-zone-provider #f)
 (def-var! "jolt.host" "set-default-zone-provider!"
   (lambda (f) (set! default-zone-provider (if (jolt-nil? f) #f f)) jolt-nil))
@@ -612,14 +612,34 @@
                        (or (= i 0) (char=? (string-ref p (- i 1)) #\/)))
                   (and (< (+ i 9) n) (substring p (+ i 9) n)))
                  (else (loop (- i 1))))))))
-(define (tz-env-zone)
-  (let ((tz (getenv "TZ")))
+(define (tz-env-lookup)
+  ;; under the lock of the libc fallback, which sets TZ to the zone it asks about
+  (let ((tz (jolt-with-mutex tzp-mutex (getenv "TZ"))))
     (and tz
          (if (= (string-length tz) 0)
              "UTC"
              (let ((tz (if (char=? (string-ref tz 0) #\:) (substring tz 1 (string-length tz)) tz)))
                (and (> (string-length tz) 0)
-                    (if (char=? (string-ref tz 0) #\/) (tz-zoneinfo-name tz) tz)))))))
+                    (if (char=? (string-ref tz 0) #\/) (tz-zoneinfo-name tz) (tz-env-id tz))))))))
+;; The id of the zone TZ names. One the JDK knows is itself, and GMT+3 is GMT+03:00,
+;; three hours ahead of UTC. Any other spelling is POSIX's, a name and then the hours
+;; BEHIND UTC, and has the id of the offset it comes to: UTC+3 is GMT-03:00. A string
+;; with daylight saving rules is kept and followed, where the JDK takes the offset of
+;; the moment it starts for the whole year.
+(define (tz-env-id tz)
+  (let ((id (tz-java-id tz)))
+    (if (or (not (string=? id "GMT")) (string=? tz "GMT"))
+        id
+        (let ((rule (tzp-parse-posix-tz tz)))
+          (cond ((not (and (vector? rule) (eq? 'fixed (vector-ref rule 0)))) tz)
+                ((= 0 (vector-ref rule 1)) id)
+                (else (string-append id (offset-string (vector-ref rule 1) 'iso-hcm))))))))
+;; What TZ names, looked up once: the JDK too settles its default zone the first time it
+;; is asked for. 'unread until then, and #f where TZ names none.
+(define tz-env-memo 'unread)
+(define (tz-env-zone)
+  (when (eq? tz-env-memo 'unread) (set! tz-env-memo (jolt-published (tz-env-lookup))))
+  tz-env-memo)
 (define (tz-etc-timezone)
   (guard (e (#t #f))
     (and (file-regular? "/etc/timezone")
@@ -638,7 +658,7 @@
 ;; reads this: only a zone found here is known to be the one libc is in).
 (define (tz-machine-zone-found)
   (unless tz-machine-zone-memo
-    (set! tz-machine-zone-memo (or (tz-machine-lookup) 'none)))
+    (set! tz-machine-zone-memo (jolt-published (or (tz-machine-lookup) 'none))))
   (and (string? tz-machine-zone-memo) tz-machine-zone-memo))
 (tzp-set-machine-zone-source! tz-machine-zone-found)
 ;; TimeZone/setDefault: the process's default from here on, ahead of TZ, as on
