@@ -6,7 +6,9 @@
 
   who is the name of the namespace that raises."
   (:require [clojure.walk :as walk]
-            [jolt.gpu :as gpu]))
+            [jolt.gpu :as gpu]
+            [jolt.native.ast :as ast]
+            [jolt.scope :as scope]))
 
 (defn- illegal! [who & msg]
   (throw (IllegalArgumentException. (apply str who ": " msg))))
@@ -43,21 +45,26 @@
 
 (defn on-gpu? [& xs] (boolean (some gpu/buffer? xs)))
 
-(defn close! [b] (.close ^java.io.Closeable b))
+(defn fresh-all
+  "A new :float buffer for each of shapes, all of them given to f, which fills them."
+  [shapes f]
+  (scope/keeping
+   (fn [hold]
+     (let [bs (mapv (fn [extents] (hold #(apply gpu/buffer :float extents))) shapes)]
+       (apply f bs)
+       bs))))
 
 (defn fresh
   "A new :float buffer of these extents, given to f, which fills it."
   [extents f]
-  (let [b (apply gpu/buffer :float extents)]
-    (try (f b) b (catch Throwable t (close! b) (throw t)))))
+  (peek (fresh-all [extents] f)))
 
 (defn with-buffers
   "f of xs with the vectors among them made buffers, which are closed after it: a
   batch keeps their memory until its kernels are done."
   [xs f]
-  (let [made (volatile! [])]
-    (try (apply f (mapv #(if (gpu/buffer? %) % (let [b (gpu/buffer :float %)] (vswap! made conj b) b)) xs))
-         (finally (run! close! @made)))))
+  (scope/holding
+   (fn [hold] (apply f (mapv (fn [x] (if (gpu/buffer? x) x (hold #(gpu/buffer :float x)))) xs)))))
 
 ;; --- elementwise -----------------------------------------------------------------
 
@@ -78,13 +85,13 @@
   in which a buffer's name is its element: [out expr ...]. Runs over the elements
   in order, or, when one is a view with gaps, over three dimensions."
   [scalars bufs sets]
-  (let [element (into {} (map (juxt identity #(gensym (name %)))) bufs)
+  (let [element (into {} (map (juxt identity ast/hidden)) bufs)
         outs (partition 2 sets)
         read? (set (filter symbol? (tree-seq coll? seq (map second outs))))
         body (fn [idx]
                `(let [~@(mapcat (fn [b] [(element b) `(aget ~b ~@idx)]) (filter read? bufs))]
                   ~@(for [[out expr] outs] `(aset ~out ~@idx ~(walk/postwalk-replace element expr)))))
-        [i j k d h w] (map gensym '[i j k d h w])
+        [i j k d h w] (map ast/hidden '[i j k d h w])
         floats (fn [v] (with-meta v {:tag 'floats}))]
     `(if (and ~@(map (fn [b] `(dense? ~b)) bufs))
        (gpu/kernel [~@scalars ~@(map floats bufs)] [~i (alength ~(ffirst outs))] ~(body [i]))
