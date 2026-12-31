@@ -36,6 +36,17 @@
 (defn map-ctor-key [ctor-key]
   (let [i (.indexOf ^String ctor-key "/->")]
     (str (.substring ^String ctor-key 0 (inc i)) "map" (.substring ^String ctor-key (inc i)))))
+(defn- munged [s] (apply str (map (fn [c] (if (= c \-) \_ c)) s)))
+(defn class-ctor-key
+  "The ctor-key of the record or deftype in SHAPES whose class is named CLASS, or nil. A
+  class name may spell its namespace munged."
+  [shapes class]
+  (let [dot (if class (.lastIndexOf ^String class ".") -1)
+        ck (when (pos? dot) (str (subs class 0 dot) "/->" (subs class (inc dot))))]
+    (cond (contains? shapes ck) ck
+          (and ck (pos? (.indexOf ^String class "_")))
+          (some (fn [e] (when (= class (munged (get (val e) :type))) (key e))) shapes)
+          :else nil)))
 ;; defrecord emits a map->Name fn whose body is the (->Name (get m :f) ...) site —
 ;; the untyped-map ctor path. Its positional ->Name call is excluded from the direct
 ;; join (a map->Name call demotes the record instead, see jolt.passes.types.fields), so a

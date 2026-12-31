@@ -337,6 +337,39 @@
           :when (seq @diags)]
       [:uncallable (pr-str v) n (:ok r)])))
 
+;; --- instance? ------------------------------------------------------------------
+;; Records that say they are of an interface, as a record may.
+(defrecord FnRec [a]
+  clojure.lang.IFn (invoke [_] 1) (invoke [_ x] 1)
+  java.lang.Runnable (run [_] nil)
+  java.util.concurrent.Callable (call [_] 1))
+(defrecord NamedRec [a]
+  clojure.lang.Named (getName [_] "n") (getNamespace [_] nil)
+  clojure.lang.IDeref (deref [_] 1)
+  java.lang.CharSequence (length [_] 1) (charAt [_ i] \a) (subSequence [_ i j] "a"))
+(defrecord SeqRec [a]
+  clojure.lang.ISeq (first [_] 1) (next [_] nil) (more [_] ())
+  clojure.lang.IMapEntry (key [_] 1) (val [_] 1))
+(def instance-values
+  (into [(->FnRec 1) (->NamedRec 1) (->SeqRec 1) (ex-info "x" {}) (Exception. "x") (java.util.Date.) (java.util.UUID/randomUUID)
+         (java.io.File. "x") (lazy-seq nil) (cons 1 nil) 12345678901234567890N (java.math.BigInteger. "1") (proxy [clojure.lang.IFn] [] (invoke [] 1))
+         (reify clojure.lang.IDeref (deref [_] 1)) (reify clojure.lang.Sequential)]
+        (map (fn [[_ m]] (m))) makers))
+(defn class-problems
+  "The values instance? answers for the class named NM as [YES NO], the kinds it may
+  answer true and false for, says it does not."
+  [nm [yes no]]
+  (let [instance-of? (eval (list 'fn '[x] (list 'instance? (symbol nm) 'x)))]
+    (for [v instance-values
+          :let [answer (instance-of? v)]
+          :when (not (k/overlap? (k/mask (kind-of v)) (if answer yes no)))]
+      [:instance? nm [v] answer])))
+(defn all-class-problems []
+  (concat (mapcat (fn [[nm row]] (class-problems nm row)) (sort-by key k/classes))
+          ;; no class has nil for an instance
+          (mapcat (fn [nm] (class-problems nm [(k/without k/all k/nil-kind) k/all]))
+                  ["java.lang.Object" "java.lang.Comparable" "clojure.lang.IObj" "clojure.lang.Counted"])))
+
 ;; --- calls typed :double from what the JVM would call ------------------------
 ;; jolt.passes.numeric types a java.lang.Math call :double when the signature
 ;; table resolves it to a double-returning overload (the analyzer's
@@ -385,6 +418,7 @@
 (defn all-problems []
   (concat (all-signature-problems)
           (lookup-problems)
+          (all-class-problems)
           (dbl-ret-all-problems)
           (registry-problems reg/op-registry)
           (set-problems :vec-ret vector? "clojure.core" lat/vector-ret-fns)

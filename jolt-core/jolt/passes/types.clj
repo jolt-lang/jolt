@@ -13,6 +13,7 @@
             [jolt.op-registry :as op-registry]
             [jolt.passes.fold :refer [const-fold scalar-const? kw-callee? get-callee?]]
             [jolt.passes.loop-vars :refer [settle]]
+            [jolt.passes.outcomes :refer [bind unbind]]
             [jolt.passes.types.annotations :refer [annotate-numeric-read str-prim-op]]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.check :refer
@@ -32,8 +33,7 @@
             [jolt.passes.types.program :refer [var-key dl-call-mark]]
             [jolt.passes.types.params :refer [rebound-params param-types arity-ret nhint-seeded-doubles]]
             [jolt.passes.types.impls :refer [method-impls register-impl-invoke?]]
-            [jolt.passes.types.narrow :refer
-             [pure-node? if-narrow]]
+            [jolt.passes.types.narrow :refer [class-on pure-node? if-narrow]]
             [jolt.passes.types.constraint :as c]
             [jolt.passes.types.summary :as summary]))
 
@@ -374,12 +374,15 @@
   const-fold runs after inference) collapsing any `if` it gates."
   [c tenv env]
   (let [node (:node c) args (:args c)
-        ar (infer (nth args 0) tenv env)
-        v (pred-on (:cn c) (ty ar))]
+        class (when (= "instance-check" (:cn c)) (nth args 0))
+        cr (when class (infer class tenv env))
+        ar (infer (peek args) tenv env)
+        rs (if cr [cr ar] [ar])
+        v (if class (class-on class (ty ar) (get env :record-shapes)) (pred-on (:cn c) (ty ar)))]
     (if (and (some? v) (pure-node? (nd ar)))
       [(const-type v) {:op :const :val v}]
-      [(after [ar] (if (some? v) (const-type v) boolean-t))
-       (assoc-ir node :args (nds args [ar]))])))
+      [(after rs (if (some? v) (const-type v) boolean-t))
+       (assoc-ir node :args (nds args rs))])))
 
 ;; A declared-record guard whose every tested value inference already proves is
 ;; that record answers true at compile time; const-fold then keeps only the
@@ -411,12 +414,12 @@
         names (mapv (fn [b] (nth b 0)) binds)
         inits (loop [i 0 te tenv acc []]
                 (if (< i (count binds))
-                  (let [r (infer (nth (nth binds i) 1) te env)]
-                    (recur (inc i) (assoc te (nth names i) (ty r)) (conj acc r)))
+                  (let [[nm init] (nth binds i) r (infer init te env)]
+                    (recur (inc i) (bind (assoc te nm (ty r)) nm init) (conj acc r)))
                   acc))
         walk (fn [types env]
                (let [recurs (atom [])
-                     r (infer (get node :body) (into tenv (map vector names types))
+                     r (infer (get node :body) (unbind (into tenv (map vector names types)) names)
                               (assoc env :in-loop? true :loop-recurs recurs))]
                  [(ty r) (nd r) @recurs]))
         [_ t body] (settle types-lattice node (mapv ty inits)
@@ -428,8 +431,7 @@
 
 ;; The kinds of value that hold nothing under a keyword, so a lookup of one in them
 ;; answers what it does for a key that is not there.
-(def ^:private keyless
-  (k/mask :nil :false :true :double :number :char :string :keyword :symbol :vector :seq :fn))
+(def ^:private keyless (k/without k/all k/keyed))
 
 (defn- lookup-type
   "What reading KEY, a keyword, off an M of type T answers: (KEY m), or (KEY m d) for
@@ -756,7 +758,9 @@
       [(or dead rt*) (annotate-call-node c ares base* rt* maybe-dbl devirt)])))
 
 (defn- pred-fold-call? [c]
-  (and (= (:n c) 1) (contains? k/predicates (:cn c))))
+  (if (= "instance-check" (:cn c))
+    (= (:n c) 2)
+    (and (= (:n c) 1) (contains? k/predicates (:cn c)))))
 ;; the arity bounds below keep an over-arity call off the fixed-shape
 ;; helpers: each rebuilds :args from the operand positions it knows, so a
 ;; call carrying more would come back truncated. The generic call path
@@ -879,7 +883,7 @@
 (defn- infer-if [node tenv env]
   (let [test (get node :test)
         tr (infer test tenv env)
-        nr (if-narrow test tenv env)   ; narrow a local in the proven branch
+        nr (if-narrow test tenv (get env :record-shapes))   ; narrow a local in the proven branch
         ;; a test whose type says how it comes out picks its branch now: the
         ;; const-fold after inference drops the other one where the test has no
         ;; effect, so its type must not widen the if's. (if (seq? r) (… hash-map …) r)
@@ -952,13 +956,13 @@
   (let [rec? (letrec? node)
         inits (atom [])
         res (thread-bindings node tenv identity
-                             (fn [te nm _ t] (assoc te nm (if (nil? t) :any t)))
+                             (fn [te nm _ [t init]] (bind (assoc te nm (or t :any)) nm init))
                              (fn [te init]
                                (if-let [b (when-not rec? (summary/build infer-fn-seeded init te env))]
-                                 [(:node b) {:fn-scheme (:summary b)}]
+                                 [(:node b) [{:fn-scheme (:summary b)} init]]
                                  (let [ir (infer init te env)]
                                    (swap! inits conj ir)
-                                   [(nd ir) (ty ir)]))))
+                                   [(nd ir) [(ty ir) init]]))))
         br (infer (get node :body) (nth res 0) env)]
     [(after @inits (ty br))
      (assoc-ir node :bindings (keep-bindings (get node :bindings) (nth res 1)) :body (nd br))]))
@@ -981,8 +985,9 @@
   (let [ptypes (param-types a seeds rebound (get env :record-shapes))
         ;; a (fn f [] …) self-reference shadows a same-named outer local; a fn's
         ;; own type is opaque to the lattice
-        pe (into (if (get node :name) (assoc tenv (get node :name) :any) tenv) ptypes)
-        pe (if (get a :rest) (assoc pe (get a :rest) :any) pe)
+        opaque (filter some? [(get node :name) (get a :rest)])
+        pe (-> (into tenv (map (fn [nm] [nm :any])) opaque) (into ptypes)
+               (unbind (concat opaque (get a :params))))
         _ (when (get env :checking?) (report-dead-hints! a node env))
         br (infer (get a :body) pe env)
         ret (arity-ret a (ty br))]
@@ -1011,10 +1016,12 @@
         ;; so a body that threw and runs again sees them nil. Whatever their
         ;; type outside, inside they may be nil, or (nil? v) folds to false
         ;; and the rerun takes the wrong branch. Captures unknown (a node a
-        ;; pass built) widens every enclosing local.
+        ;; pass built) widens every enclosing local. Two that held one value need
+        ;; not both be nil, nor does a test's answer say what it did.
         tenv (if (get node :once)
-               (reduce (fn [e k] (if (contains? e k) (assoc e k (join-t :nil (get e k))) e))
-                       tenv (or (once-captures node) (keys tenv)))
+               (let [tenv (dissoc tenv :known)]
+                 (reduce (fn [e k] (if (contains? e k) (assoc e k (join-t :nil (get e k))) e))
+                         tenv (or (once-captures node) (keys tenv))))
                tenv)
         arities (get node :arities)
         res (vec (map-indexed (fn [i a] (infer-fn-arity a node seeds (get rebound i) tenv fenv)) arities))]
@@ -1160,7 +1167,7 @@
     :let (infer-let node tenv env)
     :let-values
     (let [ir (infer (:init node) tenv env)
-          [t body] (infer (:body node) (apply dissoc tenv (:names node)) env)]
+          [t body] (infer (:body node) (unbind (apply dissoc tenv (:names node)) (:names node)) env)]
       [(after [ir] t) (assoc-ir node :init (nd ir) :body body)])
     :loop (infer-loop node tenv env)
     :recur (infer-recur node tenv env)

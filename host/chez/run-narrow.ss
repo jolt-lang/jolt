@@ -78,4 +78,29 @@
 (gate-check "max preserves exact operand (no double contagion)"
        (jolt-invoke0 (var-deref "user" "mx")) 3)
 
+;; instance? of a record's class proves the record, so its fields read bare, however the
+;; test is put (jolt.passes.outcomes)
+(define (passed src) (run-passes (anode src) (make-analyze-ctx "user") U))
+(define (bare-read? src) (gate-sub? (emit (passed src)) "jrec1-f0"))
+(for-each
+  (lambda (body) (gate-check (string-append "reads bare: " body) (bare-read? (string-append "(fn [x y] " body ")")) #t))
+  '("(if (instance? R x) (:k x) 0)" "(if (instance? user.R x) (:k x) 0)" "(let [r? (instance? R x)] (if r? (:k x) 0))"
+    "(condp instance? x R (:k x) 0)" "(cond (instance? A x) 1 (instance? R x) (:k x) :else 0)"
+    "(let [z x] (if (instance? R z) (:k x) 0))" "(when (and (instance? R x) y) (:k x))"
+    "(if (not (instance? R x)) 0 (:k x))"))
+(for-each
+  (lambda (body) (gate-check (string-append "not proven: " body) (bare-read? (string-append "(fn [x y] " body ")")) #f))
+  '("(if (instance? R x) 0 (:k x))" "(let [r? (instance? R x) x y] (if r? (:k x) 0))" "(if (instance? y x) (:k x) 0)"
+    "(if (or (instance? R x) y) (:k x) 0)" "(if (or (instance? R x) (instance? A x)) (:k x) 0)"
+    "(let [r? (instance? R x)] (lazy-seq (if r? (list (:k x)) nil)))"))
+(built (emit (passed "(def by-class (fn [x] (if (instance? R x) (:k x) :no)))")))
+(define (by-class v) (jolt-invoke (var-deref "user" "by-class") (evals v)))
+(gate-check "the record reads its field" (by-class "(->R 1.5)") 1.5)
+(for-each (lambda (v) (gate-check (string-append v " is no R") (by-class v) (keyword #f "no")))
+  '("nil" "(->A 5)" "{:k 1}" "5"))
+;; ...and folds where the type settles it
+(define (folds-to src) (jolt-get (jolt-get (passed src) (keyword #f "body") jolt-nil) (keyword #f "val") 'no-const))
+(gate-check "a record is of its class" (folds-to "(let [r (->R 1.0)] (instance? R r))") #t)
+(gate-check "...and of no other record's" (folds-to "(let [r (->R 1.0)] (instance? A r))") #f)
+
 (gate-summary "narrow")

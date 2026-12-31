@@ -1,26 +1,48 @@
 (ns jolt.passes.types.narrow
-  "Predicate folding and flow narrowing for jolt.passes.types: which type
-  predicates a proven operand type settles at compile time, the nil narrowing an
-  `if` test buys its branches, and the declared-^Record guards the optimizing
-  passes wrap around a hinted arity. Pure over types and IR — the inference walk
-  (jolt.passes.types) consults these; they never recurse into it."
+  "Predicate folding and flow narrowing for jolt.passes.types: which type tests a
+  proven operand type settles at compile time, what an `if`'s test proves in its
+  branches, and the declared-^Record guards the optimizing passes wrap around a
+  hinted arity. Pure over types and IR — the inference walk (jolt.passes.types)
+  consults these; they never recurse into it."
   (:require [jolt.ir :refer [map-ir-children]]
             [jolt.passes.types.kinds :as k]
-            [jolt.passes.types.lattice :refer [kinds-of restrict type-depth]]
-            [jolt.passes.fold :refer [test-facts]]
+            [jolt.passes.types.lattice :refer [kinds-of nilable? restrict type-depth]]
+            [jolt.passes.outcomes :refer [branches class-test]]
             [jolt.passes.types.constraint :refer [var-type?]]
-            [jolt.passes.types.records :refer [record-type-from-entry]]))
+            [jolt.passes.types.records :refer [class-ctor-key record-type-from-entry]]))
 
+(defn- settled
+  "What a test that answers [YES NO] (jolt.passes.types.kinds predicates) says of a value
+  of type T: true or false when T's kinds settle it, else nil."
+  [[yes no] t]
+  (let [ks (kinds-of t)]
+    (cond (zero? ks) nil
+          (not (k/overlap? ks no)) true
+          (not (k/overlap? ks yes)) false
+          :else nil)))
 (defn pred-on
-  "What the core type predicate PNAME (jolt.passes.types.kinds predicates) answers of
-  a value of type T: true or false when T's kinds settle it, else nil."
+  "What the core type predicate PNAME answers of a value of type T, or nil when T does
+  not settle it."
   [pname t]
-  (when-let [[yes no] (get k/predicates pname)]
-    (let [ks (kinds-of t)]
-      (cond (zero? ks) nil
-            (not (k/overlap? ks no)) true
-            (not (k/overlap? ks yes)) false
-            :else nil))))
+  (when-let [row (get k/predicates pname)] (settled row t)))
+
+(defn- class-type
+  "The type of an instance of the record or deftype of SHAPES named CLASS, or nil."
+  [class shapes]
+  (when-let [ck (class-ctor-key shapes class)]
+    (record-type-from-entry (get shapes ck) ck type-depth shapes)))
+(defn class-on
+  "What (instance? C x) answers of an x of type T, C a class node, or nil when T does not
+  settle it. No class extends a record's or a deftype's."
+  [c t shapes]
+  (let [{:keys [row class]} (class-test c)
+        ct (class-type class shapes)
+        ks (kinds-of t)]
+    (cond (or (nil? ct) (zero? ks)) (settled row t)
+          (= (get t :type) (get ct :type)) (when-not (nilable? t) true)
+          (or (some? (get t :type)) (not (k/overlap? ks (kinds-of ct)))) false
+          :else nil)))
+
 ;; Side-effect-free node whose evaluation can be dropped when its predicate
 ;; folds away (a wider purity analysis can broaden this later).
 (defn pure-node? [n] (let [op (get n :op)] (or (= op :const) (= op :local))))
@@ -29,28 +51,39 @@
 ;; what kinds the locals it asked about can be there. A nilable record then
 ;; bare-indexes its field reads and a double unboxes.
 
-;; The kinds a user's type can be, which every test but one for a scalar allows.
-(def ^:private open-kinds (k/mask :record :object))
 (def ^:private fn-kind (k/mask :fn))
 ;; A value of type CUR where a test proved it of the kinds in MASK, or nil when no
 ;; value of CUR is. A local fn is known by its summary, which no test adds to. A type
 ;; variable stands for what each caller passes, which says more than what a test
 ;; rules out: it gives way only to a scalar.
-(defn- after-test [cur mask]
+(defn- of-kinds [cur mask]
   (cond (:fn-scheme cur) (when (k/overlap? mask fn-kind) cur)
-        (and (var-type? cur) (k/overlap? mask open-kinds)) cur
+        (and (var-type? cur) (k/overlap? mask k/user)) cur
         :else (restrict cur mask)))
+;; ...and where FACT (jolt.passes.outcomes) holds of it. An instance of a record's class
+;; is that record.
+(defn- narrowed [cur {:keys [kinds class]} shapes]
+  (let [t (of-kinds cur kinds) ct (when (and t class) (class-type class shapes))]
+    (cond (nil? ct) t
+          (= (get t :type) (get ct :type)) t
+          (or (:fn-scheme t) (some? (get t :type)) (not (k/overlap? (kinds-of t) (kinds-of ct)))) nil
+          :else ct)))
 
-;; TENV refined by knowing TEST came out TRUTHY? (true or false), or nil when it
-;; never does, so that branch never runs.
-(defn- refine-test [test tenv truthy?]
-  (reduce (fn [te [local mask]]
-            (when te
-              (let [cur (get te local :any) t (after-test cur mask)]
-                (cond (nil? t) nil
-                      (= t cur) te
-                      :else (assoc te local t)))))
-          tenv (test-facts test truthy?)))
+;; TENV where FACTS hold of its locals, or nil when they cannot, so that a branch under
+;; them never runs.
+(defn- refined [tenv facts shapes]
+  (when facts
+    (reduce-kv (fn [te nm fact]
+                 (let [cur (get te nm :any) t (narrowed cur fact shapes)]
+                   (cond (nil? t) (reduced nil)
+                         (= t cur) te
+                         :else (assoc te nm t))))
+               tenv facts)))
+(defn if-narrow
+  "[then-tenv else-tenv] for an `if` on TEST: TENV with what each outcome says of the
+  locals the test asks about, or nil for a branch that never runs."
+  [test tenv shapes]
+  (let [[t f] (branches tenv test)] [(refined tenv t shapes) (refined tenv f shapes)]))
 
 ;; --- declared ^Record params ------------------------------------------------
 ;; A ^Record hint the program wrote (:uphints) is a declaration, not a proof:
@@ -71,11 +104,6 @@
 ;; by position. Names are read from the args, not stored, because the inline
 ;; splicer substitutes them.
 (def ^:private rec-guard-var {:op :var :ns "jolt.host" :name "rec-type?"})
-(defn- rec-guard-pairs [test]
-  (when (and (= :invoke (get test :op)) (some? (get test :rec-guard)))
-    (let [args (get test :args) cks (get test :rec-guard)]
-      (mapv (fn [i] [(nth args (* 2 i)) (get (nth args (inc (* 2 i))) :val) (nth cks i)])
-            (range (count cks))))))
 (defn- strip-uphints
   "node with every arity's :uphints dropped: the body jolt run compiles, where a
   declared hint types nothing."
@@ -120,21 +148,3 @@
                                      :else (strip-uphints (get oa :body))}))))))
                    (get node :arities) (get orig :arities)))
       node)))
-
-;; TENV where the declared-record guard RG (rec-guard-pairs) held: each local it
-;; tests is that record.
-(defn- guarded-tenv [rg tenv shapes]
-  (reduce (fn [te g]
-            (let [x (nth g 0) ck (nth g 2) ent (get shapes ck)]
-              (if (and ent (= :local (get x :op)))
-                (assoc te (get x :name) (record-type-from-entry ent ck type-depth shapes))
-                te)))
-          tenv rg))
-
-(defn if-narrow
-  "[then-tenv else-tenv] for an `if` on TEST: TENV with what each outcome says of the
-  locals the test asks about, or nil for a branch that never runs."
-  [test tenv env]
-  (if-let [rg (rec-guard-pairs test)]
-    [(guarded-tenv rg tenv (get env :record-shapes)) tenv]
-    [(refine-test test tenv true) (refine-test test tenv false)]))

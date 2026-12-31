@@ -44,6 +44,12 @@
 (def truthy (without all falsy))
 (def bools (mask :false :true))
 (def numbers (mask :double :number))
+(def user
+  "The kinds a user's type can be of."
+  (mask :record :object))
+(def keyed
+  "The kinds a keyword can be looked up in and found; in any other it is not there."
+  (mask :map :set :record :object))
 
 (defn overlap?
   "Do masks A and B have a kind in common?"
@@ -69,40 +75,95 @@
   [m]
   (filterv pos? (map (fn [g] (bit-and m g)) groups)))
 
+(defn of
+  "The kind of a literal's value V, as a mask, or nil when V is of none a literal has."
+  [v]
+  (cond (nil? v) nil-kind
+        (boolean? v) (mask (if v :true :false))
+        (double? v) (mask :double)
+        (number? v) (mask :number)
+        (char? v) (mask :char)
+        (string? v) (mask :string)
+        (keyword? v) (mask :keyword)
+        (symbol? v) (mask :symbol)
+        (vector? v) (mask :vector)
+        (seq? v) (mask :seq)
+        :else nil))
+
 ;; --- predicates ------------------------------------------------------------------
-;; A core type predicate, as [the kinds it may answer true for, the kinds it may
-;; answer false for]. One that asks for an interface may answer either for an object,
-;; and for a record too unless it asks for a kind of collection a record never is.
-;; One that asks more than the kind (list?, integer?) may answer false for the kind
-;; it asks about. `make rettype` checks each against the runtime.
+;; What a test of a value's type answers, as [the kinds it may answer true for, the
+;; kinds it may answer false for]. One that asks for an interface may answer either for
+;; an object, and for a record too unless it asks for a kind of collection a record
+;; never is. One that asks more than the kind (list?, integer?) may answer false for
+;; the kind it asks about. `make rettype` checks each against the runtime.
+(defn- exactly [& ks] (let [m (apply mask ks)] [m (without all m)]))
+(defn- collection [& ks] (let [m (apply mask ks)] [(bit-or m (mask :object)) (without all m)]))
+(defn- interface [& ks] (let [m (apply mask ks)] [(bit-or m user) (without all m)]))
+(defn- among [& ks] [(apply mask ks) all])
+(defn- rows
+  "TABLE, [[row names] ..], as {name row}."
+  [table]
+  (into {} (for [[row nms] table nm nms] [nm row])))
+
 (def predicates
-  (let [exactly (fn [& ks] (let [m (apply mask ks)] [m (without all m)]))
-        object (mask :object)
-        open (mask :record :object)
-        collection (fn [& ks] (let [m (apply mask ks)] [(bit-or m object) (without all m)]))
-        interface (fn [& ks] (let [m (apply mask ks)] [(bit-or m open) (without all m)]))
-        among (fn [& ks] [(apply mask ks) all])]
-    (into
-      {"nil?" (exactly :nil) "some?" [(without all nil-kind) nil-kind]
-       "not" (exactly :nil :false) "boolean" [truthy falsy]
-       "true?" (exactly :true) "false?" (exactly :false) "boolean?" (exactly :false :true)
-       "number?" (exactly :double :number) "double?" (exactly :double)
-       "float?" [numbers (without all (mask :double))]
-       "char?" (exactly :char) "string?" (exactly :string)
-       "keyword?" (exactly :keyword) "symbol?" (exactly :symbol) "ident?" (exactly :keyword :symbol)
-       "record?" (exactly :record)
-       "vector?" (collection :vector) "seq?" (collection :seq) "set?" (collection :set)
-       "map?" (collection :map :record) "associative?" (collection :vector :map :record)
-       "coll?" (collection :vector :seq :map :set :record)
-       "list?" (among :seq :object) "sorted?" (among :map :set :object)
-       "sequential?" (interface :vector :seq)
-       "fn?" (interface :fn) "ifn?" (interface :keyword :symbol :vector :map :set :fn)
-       "map-entry?" (among :vector :record :object)
-       "simple-keyword?" (among :keyword) "qualified-keyword?" (among :keyword)
-       "simple-symbol?" (among :symbol) "qualified-symbol?" (among :symbol)
-       "simple-ident?" (among :keyword :symbol) "qualified-ident?" (among :keyword :symbol)}
-      (concat
-        (for [p ["integer?" "int?" "nat-int?" "pos-int?" "neg-int?" "ratio?" "decimal?" "rational?"]]
-          [p (among :number)])
-        (for [p ["delay?" "future?" "var?" "volatile?" "uuid?" "bytes?" "class?" "reduced?"]]
-          [p (among :object)])))))
+  "The core type predicates, by name."
+  (merge
+    {"nil?" (exactly :nil) "some?" [(without all nil-kind) nil-kind]
+     "not" (exactly :nil :false) "boolean" [truthy falsy]
+     "float?" [numbers (without all (mask :double))]}
+    (rows
+      [[(exactly :true) ["true?"]] [(exactly :false) ["false?"]] [(exactly :false :true) ["boolean?"]]
+       [(exactly :double :number) ["number?"]] [(exactly :double) ["double?"]]
+       [(exactly :char) ["char?"]] [(exactly :string) ["string?"]]
+       [(exactly :keyword) ["keyword?"]] [(exactly :symbol) ["symbol?"]]
+       [(exactly :keyword :symbol) ["ident?"]] [(exactly :record) ["record?"]]
+       [(collection :vector) ["vector?"]] [(collection :seq) ["seq?"]] [(collection :set) ["set?"]]
+       [(collection :map :record) ["map?"]] [(collection :vector :map :record) ["associative?"]]
+       [(collection :vector :seq :map :set :record) ["coll?"]]
+       [(interface :vector :seq) ["sequential?"]] [(interface :fn) ["fn?"]]
+       [(interface :keyword :symbol :vector :map :set :fn) ["ifn?"]]
+       [(among :seq :object) ["list?"]] [(among :map :set :object) ["sorted?"]]
+       [(among :vector :record :object) ["map-entry?"]]
+       [(among :keyword) ["simple-keyword?" "qualified-keyword?"]]
+       [(among :symbol) ["simple-symbol?" "qualified-symbol?"]]
+       [(among :keyword :symbol) ["simple-ident?" "qualified-ident?"]]
+       [(among :number) ["integer?" "int?" "nat-int?" "pos-int?" "neg-int?" "ratio?" "decimal?" "rational?"]]
+       [(among :object) ["delay?" "future?" "var?" "volatile?" "uuid?" "bytes?" "class?" "reduced?"]]])))
+
+(def classes
+  "What instance? answers of the classes a program asks about most, by full name. Of any
+  other class it says only that no instance is nil."
+  (rows
+    [[(exactly :string) ["java.lang.String"]]
+     [(exactly :double) ["java.lang.Double"]]
+     [(exactly :char) ["java.lang.Character"]]
+     [(exactly :false :true) ["java.lang.Boolean"]]
+     [(exactly :keyword) ["clojure.lang.Keyword"]]
+     [(exactly :symbol) ["clojure.lang.Symbol"]]
+     [(among :number) ["java.lang.Long" "java.lang.Integer" "java.lang.Short" "java.lang.Byte"
+                       "java.lang.Float" "clojure.lang.BigInt" "clojure.lang.Ratio"]]
+     ;; a proxy can be one of these
+     [(collection :double :number) ["java.lang.Number"]]
+     [(among :number :object) ["java.math.BigInteger" "java.math.BigDecimal"]]
+     [(interface :string) ["java.lang.CharSequence"]]
+     [(interface :keyword :symbol) ["clojure.lang.Named"]]
+     [(interface :fn) ["clojure.lang.Fn"]]
+     [(interface :keyword :symbol :vector :map :set :fn)
+      ["clojure.lang.IFn" "java.lang.Runnable" "java.util.concurrent.Callable"]]
+     [(interface :vector) ["clojure.lang.IPersistentVector"]]
+     [(interface :seq) ["clojure.lang.ISeq"]]
+     [(interface :set) ["clojure.lang.IPersistentSet" "java.util.Set"]]
+     [(interface :vector :seq) ["clojure.lang.Sequential" "java.util.List"]]
+     [(interface :vector :seq :set) ["java.util.Collection"]]
+     [(collection :map :record) ["clojure.lang.IPersistentMap" "java.util.Map"]]
+     [(collection :vector :map :record) ["clojure.lang.Associative" "clojure.lang.ILookup"]]
+     [(collection :vector :seq :map :set :record)
+      ["clojure.lang.IPersistentCollection" "clojure.lang.Seqable" "java.lang.Iterable"]]
+     [(collection :record) ["clojure.lang.IRecord"]]
+     [(among :vector :object) ["clojure.lang.PersistentVector" "clojure.lang.APersistentVector"]]
+     [(among :seq :object) ["clojure.lang.LazySeq" "clojure.lang.PersistentList" "clojure.lang.Cons"]]
+     [(among :vector :record :object) ["clojure.lang.MapEntry" "clojure.lang.IMapEntry" "java.util.Map$Entry"]]
+     [(among :record :object) ["clojure.lang.IDeref" "clojure.lang.IAtom" "clojure.lang.Atom" "clojure.lang.Var"
+                               "java.lang.Throwable" "java.lang.Exception" "clojure.lang.ExceptionInfo"
+                               "java.lang.Class" "java.util.UUID" "java.util.Date" "java.util.regex.Pattern"
+                               "java.io.File"]]]))

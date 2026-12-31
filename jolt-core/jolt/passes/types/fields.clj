@@ -29,7 +29,7 @@
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer [kinds-of strip-nilable struct-type?
                                                vec-type? set-type? velem selem]]
-            [jolt.passes.types.records :refer [record-t? join-ctor-args]]))
+            [jolt.passes.types.records :refer [record-t? join-ctor-args class-ctor-key]]))
 
 ;; In the demoted set beside the ctor-keys and field keywords: every record.
 (def every-record ::every-record)
@@ -130,17 +130,6 @@
     (if (empty? fields) #{} (reduce (fn [a n] (value-keys fields a n)) #{} nodes))))
 
 ;; --- writes at a call site ----------------------------------------------------
-(defn- munged [s] (apply str (map (fn [c] (if (= c \-) \_ c)) s)))
-
-(defn- class-ctor-key
-  "The ctor-key of the record whose type tag is TAG, which a class name may spell
-  with its namespace munged, or nil."
-  [shapes tag]
-  (when tag
-    (some (fn [e] (let [t (get (val e) :type)]
-                    (when (and t (or (= t tag) (= (munged t) tag))) (key e))))
-          shapes)))
-
 (defn- demote-records [shapes types]
   (keep (fn [t] (when (record-t? t)
                   (when-let [ck (class-ctor-key shapes (get t :type))] [:demote ck])))

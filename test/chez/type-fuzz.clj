@@ -33,6 +33,10 @@
 ;; names it, and a call of chk around it in the run.
 (def ^:private call-id (atom 0))
 (defn- call [f & args] (list* 'CALL (swap! call-id inc) f args))
+(defn- step
+  "A step of a -> macro that calls one of FS."
+  [fs]
+  (list (list 'fn ['v] (call (pick fs) 'v))))
 
 (def ^:private literals
   '{:num [0 1 2 -1 1.5 0.5 1/2 2.0 3] :int [0 1 2 3] :str ["" "a" "12"] :kw [:a :b :c] :bool [true false]
@@ -91,6 +95,12 @@
   (let [[f & specs] (pick (get calls (if (contains? calls kind) kind :any)))]
     (apply call f (map (fn [s] (gen-arg s depth env)) specs))))
 
+(def ^:private classes
+  '[String Number clojure.lang.Keyword Long Double clojure.lang.IPersistentMap clojure.lang.ISeq clojure.lang.IFn
+    Boolean CharSequence java.util.List java.util.Map clojure.lang.Sequential clojure.lang.IPersistentCollection
+    clojure.lang.Associative clojure.lang.Named clojure.lang.Symbol Character Object java.util.Date])
+(def ^:private constants '[1 "a" :a nil 1.5 true false \a 's [1 2] '(1 2) {:a 1} #{1 2} []])
+
 (defn- a-local [env] (when (seq env) (pick env)))
 (defn- gen-test
   "A test, of a local more often than not."
@@ -98,16 +108,20 @@
   (let [x (a-local env) again (fn [] (gen-test (dec depth) env))]
     (if (or (nil? x) (chance? 15))
       (gen (pick [:bool :any]) (dec depth) env)
-      (case (roll (if (pos? depth) 12 7))
+      (case (roll (if (pos? depth) 17 11))
         (0 1 2 3) (list (pick preds) x)
         4 x
-        5 (list '= x (pick '[1 "a" :a nil 1.5 true]))
-        6 (list 'instance? (pick '[String Number clojure.lang.Keyword Long Double clojure.lang.IPersistentMap]) x)
-        7 (list 'not (again))
-        8 (list 'and (again) (again))
-        9 (list 'or (again) (again))
-        10 (list 'identical? x (pick [:a nil]))
-        11 (list 'let ['t (again)] 't)))))
+        5 (list* '= (if (chance? 70) [x (pick constants)] [(pick constants) x]))
+        (6 7) (list 'instance? (pick classes) x)
+        8 (list (pick '[#{:a 1} #{nil "a"} #{[1 2] 1.5}]) x)
+        9 (list 'contains? (pick '[#{:a 1} #{nil "a"} #{[1 2] 1.5}]) x)
+        10 (pick [(list :a x) (list 'get x :a) (list 'identical? x (pick [:a nil]))])
+        11 (list 'not (again))
+        12 (list 'and (again) (again))
+        13 (list 'or (again) (again))
+        14 (list 'if (again) (again) (again))
+        15 (list 'do x (again))
+        16 (list 'let [(pick '[t x y]) (again)] (pick (conj env 't)))))))
 
 (defn- gen-fn [n kind depth env]
   (let [ps (vec (take n (if (chance? 50) '[x y z] '[z x y])))]
@@ -117,7 +131,7 @@
   "A special form answering KIND."
   [kind depth env]
   (let [d (dec depth) x (pick names) sub (fn [k e] (gen k d e))]
-    (case (roll 21)
+    (case (roll 27)
       (0 1 2 3) (list 'if (gen-test d env) (sub kind env) (sub kind env))
       (4 5) (list 'let [x (sub (pick (conj kinds :any :any)) env)] (sub kind (conj env x)))
       6 (list 'do (sub :any env) (sub kind env))
@@ -136,7 +150,17 @@
       17 (list 'let ['f (gen-fn 1 kind d env)] (call 'f (sub :any env)))
       18 (list (pick '[if-let if-some]) [x (sub :any env)] (sub kind (conj env x)) (sub kind env))
       19 (list 'if (gen-test d env) (sub kind env) '(throw (ex-info "x" {})))
-      20 (list 'let ['t (gen-test d env)] (list 'if 't (sub kind env) (sub kind env))))))
+      (20 21) (let [e (conj env 't)]
+                (list 'let ['t (gen-test d env)] (list 'if (pick ['t 't (list 'not 't)]) (sub kind e) (sub kind e))))
+      22 (list 'let [x (or (a-local env) (sub :any env))]
+               (list 'if (gen-test d (conj env x)) (sub kind (conj env x)) (sub kind (conj env x))))
+      23 (list 'cond-> (or (a-local env) (sub :any env)) (gen-test d env) (step '[identity str vector count inc])
+               (gen-test d env) (step '[identity str first]))
+      24 (let [[f as] (pick [['= constants] ['instance? classes] ['identical? [:a nil true]]])]
+           (concat (list 'condp f (or (a-local env) (sub :any env)) (pick as) (sub kind env))
+                   (when (chance? 70) [(sub kind env)])))
+      25 (list (pick '[some-> some->>]) (sub :any env) (step '[identity vector str first]) (step '[count inc str vector]))
+      26 (list (pick '[when-let when-some]) [x (sub :any env)] (sub kind (conj env x))))))
 
 (defn- gen-items [n depth env] (map (fn [_] (gen (pick kinds) (dec depth) env)) (range n)))
 (defn- gen

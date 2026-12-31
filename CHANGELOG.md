@@ -95,6 +95,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or in a fn literal handed to a call, is a warning of `jolt build`, and so is one in a
   fn literal inside a vector, map or set handed to a call, which was an error.
   `JOLT_CHECK=0` turns the check off.
+- **More tests type the code under them.** `(instance? String x)`, `(= x "a")`, `case`,
+  `condp`, `cond->` and a test a `let` names, `(let [s? (string? x)] (if s? ..))`, say as
+  much of `x` as `(if (string? x) ..)` does, and of another local bound to the same value.
+  An optimized build reads a record's fields under `(instance? Point p)` without a check,
+  and arithmetic under `(instance? Double x)` runs on floats.
 - **`gpu/read` and `gpu/read-into!` are up to 22x faster on Vulkan** where the
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into

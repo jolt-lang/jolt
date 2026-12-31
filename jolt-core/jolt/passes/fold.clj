@@ -5,56 +5,7 @@
   seed primitives only — it loads with the compiler namespaces, before the later
   core tiers."
   (:require [jolt.ir :refer [map-ir-children]]
-            [jolt.op-registry :as op-registry]
-            [jolt.passes.types.kinds :as k]))
-
-(defn boolean-let
-  "An `and`/`or` the macro expanded, as [kind temp a b], or nil: (let* [g a] (if g
-  b g)) is (and a b), and (let* [g a] (if g g b)) is (or a b)."
-  [node]
-  (let [bs (get node :bindings) body (get node :body)]
-    (when (and (= :let (get node :op)) (= 1 (count bs)) (= :if (get body :op)))
-      (let [g (nth (nth bs 0) 0) a (nth (nth bs 0) 1)
-            g? (fn [n] (and (= :local (get n :op)) (= g (get n :name))))]
-        (when (g? (get body :test))
-          (cond (g? (get body :else)) [:and g a (get body :then)]
-                (g? (get body :then)) [:or g a (get body :else)]
-                :else nil))))))
-
-(defn- core-pred
-  "The name of the one-argument clojure.core fn TEST calls, or nil."
-  [test]
-  (let [f (get test :fn)]
-    (when (and (= :invoke (get test :op)) (= :var (get f :op)) (= "clojure.core" (get f :ns))
-               (= 1 (count (get test :args))))
-      (get f :name))))
-
-;; Case-based narrowing (Baker, "The Nimble Type Inferencer", §4.1): a type test
-;; on a local proves the local's kinds in the branch the test guards, so a fn that
-;; dispatches by hand, (if (double? x) (* x x) ...), gets a specialized arm.
-(defn test-facts
-  "What TEST coming out TRUTHY? (true or false) says of the locals it asks about, as
-  [[local mask] ...] in the order the tests ran: that local is of one of the kinds in
-  MASK (jolt.passes.types.kinds). `not` flips, and a true `and` or a false `or` says
-  what each of its parts does. The second part is in the scope of the macro's temp,
-  so a test of that name there is of the temp, not of a local of the same name
-  outside."
-  [test truthy?]
-  (let [pred (core-pred test) arg (when pred (nth (get test :args) 0))
-        known (get k/predicates pred)]
-    (cond
-      (= :local (get test :op)) [[(get test :name) (if truthy? k/truthy k/falsy)]]
-      (and known (= :local (get arg :op))) [[(get arg :name) (nth known (if truthy? 0 1))]]
-      (= pred "not") (test-facts arg (not truthy?))
-      (= pred "boolean") (test-facts arg truthy?)
-
-      :else
-      (let [bl (when-not pred (boolean-let test))]
-        (if (and bl (= truthy? (= :and (nth bl 0))))
-          (reduce (fn [acc f] (if (= (nth bl 1) (nth f 0)) acc (conj acc f)))
-                  (test-facts (nth bl 2) truthy?)
-                  (test-facts (nth bl 3) truthy?))
-          [])))))
+            [jolt.op-registry :as op-registry]))
 
 ;; Folding computes with THE ACTUAL jolt fns, so a folded result matches what
 ;; the unfolded code would produce at runtime by construction. Conservative:

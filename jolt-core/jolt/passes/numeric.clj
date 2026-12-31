@@ -23,8 +23,9 @@
   the passes off), so it stays out of the self-host fixpoint and benefits open and
   closed builds alike."
   (:require [jolt.ir :refer [map-ir-children reduce-ir-children once-captures thread-bindings coerce-node assoc-ir]]
-            [jolt.passes.fold :refer [const-fold test-facts]]
+            [jolt.passes.fold :refer [const-fold]]
             [jolt.passes.types.kinds :as k]
+            [jolt.passes.outcomes :refer [bind unbind branches]]
             [jolt.passes.loop-vars :refer [settle]]))
 
 ;; java.lang.Math members that ALWAYS return a double on the JVM and have a native
@@ -203,7 +204,7 @@
 ;; A non-numeric result (a comparison) doesn't propagate a numeric kind.
 (defn- propagate [spec] (if (= spec :bool) nil spec))
 
-(declare an rebind-boxed boxed-operand? jvm-long-expr? rebind-jvm-long)
+(declare an mark-boxed rebind-boxed boxed-operand? jvm-long-expr? rebind-jvm-long)
 
 ;; --- joining kinds --------------------------------------------------------------
 ;; What an `if`, a loop or a try answers has the kind its ways out share. Some kinds
@@ -238,23 +239,25 @@
       (rebind-boxed nm boxed?)
       (rebind-jvm-long nm long?)))
 
-;; TENV where TEST came out TRUTHY?, with what that proves of a local (case-based
-;; narrowing; jolt.passes.fold/test-facts). (double? x) makes an untyped local a
-;; flonum, so its arithmetic takes the fl ops. A :double? local holds a flonum or nil
-;; (a read :num-nilable marks), so any outcome nil cannot give makes it one: (if x ..),
-;; some?, the else of nil?, or a type test. Until then it is no operand of a known
-;; kind. A narrowed local is boxed: the JVM holds an Object there, so a cast over it
-;; answers what a boxed Double's does, and division by zero raises.
+;; [then-tenv else-tenv] for an `if` on TEST: TENV with what each outcome proves of a
+;; local (case-based narrowing; jolt.passes.outcomes). (double? x) makes an untyped
+;; local a flonum, so its arithmetic takes the fl ops. A :double? local holds a flonum
+;; or nil (a read :num-nilable marks), so any outcome nil cannot give makes it one:
+;; (if x ..), some?, the else of nil?, or a type test. Until then it is no operand of a
+;; known kind. A narrowed local is boxed: the JVM holds an Object there, so a cast over
+;; it answers what a boxed Double's does, and division by zero raises.
 (def ^:private double-kind (k/mask :double))
-(defn- branch-env [test tenv truthy?]
-  (reduce (fn [te [nm mask]]
-            (if (case (get te nm)
-                  nil (= mask double-kind)
-                  :double? (not (k/overlap? mask k/nil-kind))
-                  false)
-              (rebind-boxed (assoc te nm :double) nm true)
-              te))
-          tenv (test-facts test truthy?)))
+(defn- branch-envs [test tenv]
+  (mapv (fn [facts]
+          (reduce-kv (fn [te nm {:keys [kinds]}]
+                       (if (case (get te nm)
+                             nil (= kinds double-kind)
+                             :double? (not (k/overlap? kinds k/nil-kind))
+                             false)
+                         (mark-boxed (assoc te nm :double) nm true)
+                         te))
+                     tenv facts))
+        (branches tenv test)))
 
 ;; A let's bindings analyzed in its scope order (jolt.ir/thread-bindings): each
 ;; name gets its init's fact, once HOLD has had a look at the analyzed init. A letfn
@@ -264,9 +267,11 @@
 (defn- let-scope
   ([node tenv] (let-scope node tenv identity))
   ([node tenv hold]
-   (thread-bindings node tenv identity
-                    (fn [te nm _ fact] (bind-fact te nm fact))
-                    (fn [te init] (let [r (hold (an init te))] [(nth r 1) (fact-of r te)])))))
+   (let [[scope binds facts]
+         (thread-bindings node tenv identity
+                          (fn [te nm _ [fact init]] (bind (bind-fact te nm fact) nm init))
+                          (fn [te init] (let [r (hold (an init te))] [(nth r 1) [(fact-of r te) init]])))]
+     [scope binds (mapv first facts)])))
 
 ;; Seed a fn arity's local env from its numeric param hints; an unhinted param
 ;; shadows any same-named outer local to nil.
@@ -298,13 +303,15 @@
         (:let :let-values) (boxed-operand? (get n :body))
         false)))
 
+(defn- mark-boxed [tenv nm boxed?]
+  (let [s (or (get tenv :boxed-locals) #{})]
+    (assoc tenv :boxed-locals (if boxed? (conj s nm) (disj s nm)))))
+;; Every binding site comes through here, so a new binding of the name forgets what
+;; was known of an outer one: that it was a JVM primitive long, and what a test of it
+;; says. let-scope then records what it learns of this one.
 (defn- rebind-boxed [tenv nm boxed?]
-  (let [s (or (get tenv :boxed-locals) #{})
-        j (get tenv :jvm-long-locals)]
-    ;; every binding site comes through here, so a new binding of the name
-    ;; forgets that an outer one was a JVM primitive long (let-scope then
-    ;; records it again when this one is)
-    (cond-> (assoc tenv :boxed-locals (if boxed? (conj s nm) (disj s nm)))
+  (let [j (get tenv :jvm-long-locals)]
+    (cond-> (mark-boxed (unbind tenv [nm]) nm boxed?)
       (and j (contains? j nm)) (assoc :jvm-long-locals (disj j nm)))))
 
 ;; --- what the JVM compiler types as a primitive long ---------------------------
@@ -928,8 +935,9 @@
 
 (defn- an-if [node tenv]
   (let [tr (an (get node :test) tenv)
-        [tk thn] (an (get node :then) (branch-env (get node :test) tenv true))
-        [ek els] (an (get node :else) (branch-env (get node :test) tenv false))]
+        [then-tenv else-tenv] (branch-envs (get node :test) tenv)
+        [tk thn] (an (get node :then) then-tenv)
+        [ek els] (an (get node :else) else-tenv)]
     [(join-kind tk ek) (assoc node :test (nth tr 1) :then thn :else els)
      (or (= tk :throw) (= ek :throw))]))
 
@@ -968,7 +976,8 @@
 ;; a body that threw and runs again reads nil there. The JVM nulls only the ones it
 ;; holds as objects: a primitive is kept (:prim-captures), and stays a flonum or a
 ;; fixnum on the rerun. Any other loses its kind, or an fl op would take the nil; a
-;; boxed flonum is a flonum or nil. Answers [node' tenv'].
+;; boxed flonum is a flonum or nil. What a test outside said of one no longer holds.
+;; Answers [node' tenv'].
 (defn- once-scope [node tenv]
   (if-not (get node :once)
     [node tenv]
@@ -982,7 +991,7 @@
                       (if (or (contains? kept nm) (nil? (get e nm)))
                         e
                         (assoc e nm (when (flonum-or-nil? (get e nm)) :double?))))
-                    tenv caps)])))
+                    (dissoc tenv :known) caps)])))
 
 (defn- an-fn [node tenv]
   (let [self (get node :name)
@@ -991,7 +1000,7 @@
     [nil (assoc node :arities
                 (mapv (fn [a]
                         (let [e (arity-env tenv a)
-                              e (if self (rebind-jvm-long (assoc e self nil) self false) e)]
+                              e (if self (rebind-boxed (assoc e self nil) self false) e)]
                           (assoc a :body (nth (an (get a :body) e) 1))))
                       (get node :arities)))]))
 

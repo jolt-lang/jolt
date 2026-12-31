@@ -693,6 +693,36 @@
 (ok "a rebound double? var does not reach the guarded fl ops"
     (jolt= (ev "(with-redefs [double? (fn [_] true)] ((fn [x] (if (double? x) (* x x) :no)) \"s\"))")
            (keyword #f "no")))
+;; ...whatever the test or the local is called there (jolt.passes.outcomes)
+(for-each (lambda (src) (ok (string-append "a flonum under its test: " src) (has? (emitf "u" src) "(#3%fl* ")))
+  '("(fn* ([x] (if (instance? Double x) (* x x) 0.0)))"
+    "(fn* ([x] (let [d? (double? x)] (if d? (* x x) 0.0))))"
+    "(fn* ([x y] (let [d? (and y (double? x))] (when d? (* x x)))))"
+    "(fn* ([x] (let [y x] (if (double? y) (* x x) 0.0))))"
+    "(fn* ([x] (let [y x] (if (double? x) (* y y) 0.0))))"
+    "(fn* ([x y] (if (or (not (double? x)) y) 0.0 (* x x))))"
+    "(fn* ([x] (condp instance? x Double (* x x) 0.0)))"
+    "(fn* ([x] (let [d? (double? x)] (fn* ([] (if d? (* x x) 0.0))))))"))
+(for-each (lambda (src) (ok (string-append "no flonum for certain: " src) (has? (emitf "u" src) "(jolt-n* ")))
+  '("(fn* ([x] (if (instance? Number x) (* x x) 0.0)))"
+    "(fn* ([x] (if (instance? Float x) (* x x) 0.0)))"
+    "(fn* ([x] (if (= x 1.5) (* x x) 0.0)))"
+    "(fn* ([x y] (let [d? (double? x) x y] (if d? (* x x) 0.0))))"
+    "(fn* ([x y] (let [d? (double? x) d? y] (if d? (* x x) 0.0))))"
+    "(fn* ([x y] (let [z x x y] (if (double? z) (* x x) 0.0))))"
+    "(fn* ([x] (let [d? (double? x)] (fn* ([x] (if d? (* x x) 0.0))))))"
+    "(fn* ([x] (let [d? (double? x)] (fn* ([d?] (if d? (* x x) 0.0))))))"
+    "(fn* ([x] (let [d? (double? x)] (fn* ([& x] (if d? (* x x) 0.0))))))"
+    "(fn* ([x] (let [d? (double? x)] (fn* x ([] (if d? (* x x) 0.0))))))"
+    "(fn* ([x y] (let [d? (double? x)] (loop [x (first y)] (if d? (* x x) (recur 1))))))"
+    "(fn* ([x f] (let [d? (double? x)] (try (f) (catch Exception x (if d? (* x x) 0.0))))))"
+    "(fn* ([x] (let [d? (double? x)] (letfn [(x [] 1)] (if d? (* x x) 0.0)))))"
+    ;; a rerun of the body reads x nil
+    "(fn* ([x] (let [d? (double? x)] (lazy-seq (if d? (cons (* x x) nil) nil)))))"))
+(ok "nor does a rebound identical? condp tests with"
+    (jolt= (ev "(with-redefs [identical? (fn [_ _] true)] ((fn [x] (condp identical? x 1.5 (* x x) :no)) \"s\"))")
+           (keyword #f "no")))
+
 
 ;; --- ^double let/loop hints (jolt-3h7.3). The JVM does not convert a hinted
 ;; local's value, but each primitive arithmetic use unboxes it (RT.doubleCast), so

@@ -573,4 +573,94 @@
 (gate-check "...and not at all when a later recur widens the var"
        (lv "(loop [a \"s\" i 0] (if (< i 3) (recur i (inc i)) (loop [b a] (inc b))))") "0/0/0")
 
+;; --- what a test says of a local (jolt.passes.outcomes) ----------------------------
+;; instance?, of a class whose instances are a kind jolt knows
+(lv-rows "1/0/0"
+  '("(fn [x] (if (instance? String x) (inc x) 0))" "(fn [x] (if (instance? java.lang.String x) (inc x) 0))"
+    "(fn [x] (if (instance? clojure.lang.IPersistentMap x) (inc x) 0))"
+    "(fn [x] (if (instance? Long x) (count x) 0))" "(fn [x] (if (instance? clojure.lang.Keyword x) (count x) 0))"
+    "(fn [x] (if (not (instance? String x)) 0 (inc x)))" "(fn [x] (when (instance? CharSequence x) (inc x)))"
+    "(fn [x] (if (instance? java.io.InputStream x) 0 (inc (if x nil nil))))"))
+(lv-rows "0/0/0"
+  '("(fn [x] (if (instance? java.io.InputStream x) (inc x) 0))" "(fn [x] (if (instance? Number x) (+ x 1) 0))"
+    "(fn [x] (if (instance? String x) 0 (inc x)))" "(fn [x] (if (instance? clojure.lang.IFn x) (x 1) 0))"
+    "(fn [x c] (if (instance? c x) (inc x) 0))" "(fn [x] (if (instance? Object x) (inc x) 0))"
+    "(fn [x] (if (instance? clojure.lang.ISeq x) (count x) 0))"))
+(gate-check "instance? String types a string" (ret-of "(if (instance? String x) x \"\")") (kw "str"))
+(gate-check "instance? Double types a double" (ret-of "(if (instance? Double x) (* x x) 0.0)") (kw "double"))
+(gate-check "any class proves its instance is not nil"
+       (same-type? "(if (instance? java.io.InputStream x) (some? x) true)" "true") #t)
+(gate-check "...and says nothing when it is not one"
+       (jolt-get (jolt-nth (infer-body U (anode "(if (instance? java.io.InputStream (first q)) 1 (nil? (first q)))") (jolt-hash-map)) 1) (kw "op"))
+       (kw "if"))
+(gate-check "instance? folds where the type settles it"
+       (same-type? "(let [s \"a\"] (instance? String s))" "true") #t)
+(gate-check "...either way" (same-type? "(let [s \"a\"] (instance? Long s))" "false") #t)
+(gate-check "...but not on a kind that may go either way"
+       (same-type? "(let [n 1] (instance? Long n))" "(string? x)") #t)
+
+;; a literal the local is = to
+(lv-rows "1/0/0"
+  '("(fn [x] (if (= x \"a\") (inc x) 0))" "(fn [x] (if (= :a x) (inc x) 0))" "(fn [x] (if (identical? x :a) (count x) 0))"
+    "(fn [x] (if (= x nil) 0 (inc (if (nil? x) 1 \"s\"))))" "(fn [x] (if (= x [1 2]) (inc x) 0))"
+    "(fn [x] (if (not= x \"a\") 0 (inc x)))" "(fn [x] (if (= x 'a) (inc x) 0))"
+    "(fn [x] (case x :a (inc x) 0))" "(fn [x] (case x \"a\" (inc x) 0))" "(fn [x] (case x (:a :b) (inc x) 0))"
+    "(fn [x] (case x nil (inc x) 0))" "(fn [x] (if (#{:a :b} x) (inc x) 0))" "(fn [x] (if (contains? #{\"a\"} x) (inc x) 0))"))
+(lv-rows "0/0/0"
+  '("(fn [x] (if (= x 1) (count x) 0))" "(fn [x] (case x :a 1 :b 2 (inc x)))" "(fn [x] (if (= x \"a\") 0 (inc x)))"
+    "(fn [x y] (if (= x y) (inc x) 0))" "(fn [x] (if (= x [1 2]) (nth x 0) 0))" "(fn [x] (case x 1 (inc x) 0))"
+    "(fn [x] (if (= x 1.5) (inc x) 0))" "(fn [x] (if (= x \"a\" \"a\") (inc x) 0))"
+    "(fn [x y] (if (#{:a y} x) (inc x) 0))" "(fn [x] (if (= x :a) (count x) 0))"))
+(gate-check "what is not = to nil is not nil" (same-type? "(if (= x nil) true (some? x))" "true") #t)
+(gate-check "what is not = to :a may be any keyword" (same-type? "(if (= x :a) true (keyword? x))" "(string? x)") #t)
+
+;; a test with a name, or bound by a macro
+(lv-rows "1/0/0"
+  '("(fn [x] (let [s? (string? x)] (if s? (inc x) 0)))" "(fn [x] (let [s? (string? x)] (when-not s? 0) (if (not s?) 0 (inc x))))"
+    "(fn [x y] (let [ok (and (string? x) y)] (if ok (inc x) 0)))" "(fn [x] (let [s? (string? x)] (fn [] (if s? (inc x) 0))))"
+    "(fn [x] (let [n? (nil? x) s? (not n?)] (if s? 0 (inc x))))" "(fn [x] (let [s? (string? x) t? s?] (if t? (inc x) 0)))"
+    "(fn [x] (let [s? (string? x)] (if (true? s?) (inc x) 0)))"))
+(lv-rows "0/0/0"
+  '("(fn [x] (let [s? (string? x)] (if s? 0 (inc x))))"
+    ;; rebound: another x, or another s?
+    "(fn [x y] (let [s? (string? x) x y] (if s? (inc x) 0)))" "(fn [x y] (let [s? (string? x) s? y] (if s? (inc x) 0)))"
+    "(fn [x] (let [s? (string? x)] (fn [x] (if s? (inc x) 0))))" "(fn [x] (let [s? (string? x)] (fn [s?] (if s? (inc x) 0))))"
+    "(fn [x] (let [s? (string? x)] (loop [x 1] (if s? (inc x) (recur 2)))))"
+    "(fn [x y] (let [s? (string? x)] (loop [s? y] (if s? (inc x) (recur 2)))))"
+    "(fn [x] (let [s? (string? x)] (fn [& x] (if s? (count x) 0))))"
+    "(fn [x] (let [s? (string? x)] (fn x [] (if s? (x) 0))))"
+    "(fn [x] (let [s? (string? x)] (letfn [(x [] 1)] (if s? (x) 0))))"
+    "(fn [x f] (let [s? (string? x)] (try (f) (catch Exception x (if s? (.getMessage x) 0)))))"
+    "(fn [x f] (let [s? (string? x)] (try (f) (catch Exception s? (if s? (inc x) 0)))))"))
+(gate-check "a lazy seq's body does not trust a test made outside it"
+       (lv "(fn [x] (let [s? (string? x)] (lazy-seq (if s? (if (nil? x) (inc x) (cons x nil)) nil))))") "0/1/0")
+(gate-check "...nor one local for another"
+       (gate-sub? (pr-str (run-inference U (anode "(fn [x] (let [y x] (lazy-seq (if (some? x) (if (nil? y) 1 2) 3))))"))) "nil?") #t)
+
+;; two locals that hold one value
+(lv-rows "1/0/0"
+  '("(fn [x] (let [y x] (if (string? y) (inc x) 0)))" "(fn [x] (let [y x] (if (string? x) (inc y) 0)))"
+    "(fn [x] (let [y x z y] (if (string? z) (+ (count x) (inc y)) 0)))" "(fn [x] (let [x x] (if (string? x) (inc x) 0)))"
+    "(fn [x] (cond-> x (string? x) inc))" "(fn [x] (condp = x \"a\" (inc x) 0))"
+    "(fn [x] (condp instance? x String (inc x) 0))" "(fn [x] (when-let [y x] (if (nil? x) (inc nil) (inc (if (nil? x) 1 \"a\")))))"
+    "(fn [x] (if-some [y x] (if (nil? x) 1 (inc :a)) 0))"))
+(lv-rows "0/0/0"
+  '("(fn [x z] (let [y x x z] (if (string? y) (inc x) 0)))" "(fn [x z] (let [y x y z] (if (string? y) (inc x) 0)))"
+    "(fn [x] (let [y x] (fn [x] (if (string? y) (inc x) 0))))" "(fn [x] (condp = x 1 (inc x) 0))"
+    "(fn [x] (condp instance? x Long (inc x) String (count x) 0))" "(fn [x p] (condp p x String (inc x) 0))"
+    "(fn [x] (cond-> x (string? x) count (number? x) inc))"))
+
+;; what several tests say together
+(lv-rows "1/0/0"
+  '("(fn [x] (if (or (string? x) (keyword? x)) (inc x) 0))" "(fn [x y] (if (and (string? x) y) (inc x) 0))"
+    "(fn [x] (if (if (string? x) true false) (inc x) 0))" "(fn [x y] (if (do (prn y) (string? x)) (inc x) 0))"
+    "(fn [x] (if (:a x) (inc x) 0))" "(fn [x] (if (get x :a) (inc x) 0))" "(fn [x] (when (or (nil? x) (= x \"\")) (inc x)))"
+    "(fn [x] (cond (string? x) 1 (keyword? x) (inc x) :else 0))" "(fn [x] (assert (string? x)) (if (string? x) (inc x) 0))"
+    "(fn [x] (if (or (not (string? x)) (= x \"a\")) 0 (inc x)))" "(fn [x y] (if (if y (string? x) (keyword? x)) (inc x) 0))"))
+(lv-rows "0/0/0"
+  '("(fn [x y] (if (or (string? x) y) (inc x) 0))" "(fn [x] (if (or (string? x) (number? x)) (inc x) 0))"
+    "(fn [x y] (if (and (string? x) y) 0 (inc x)))" "(fn [x] (if (and (string? x) (keyword? x)) (inc x) 0))"
+    "(fn [x] (if (:a x) 0 (inc x)))" "(fn [x y] (if (if y (string? x) (number? x)) (inc x) 0))"
+    "(fn [x] (if (let [x (first x)] (string? x)) (inc x) 0))" "(fn [x] (if (or (string? x) (throw (ex-info \"\" {}))) (count x) (inc x)))"))
+
 (gate-summary "infer")
