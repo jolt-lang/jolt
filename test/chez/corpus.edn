@@ -7465,6 +7465,22 @@
   {:suite "interop / java.io streams" :label "BufferedReader over StringReader readLine" :expected "[\"a\" \"b\" nil]" :actual "(let [r (java.io.BufferedReader. (java.io.StringReader. \"a\\nb\\n\"))] [(.readLine r) (.readLine r) (.readLine r)])" :portability :jvm}
   {:suite "interop / java.io streams" :label "instance? InputStream" :expected "true" :actual "(instance? java.io.InputStream (java.io.ByteArrayInputStream. (.getBytes \"x\")))" :portability :jvm}
   {:suite "interop / java.io streams" :label "FileOutputStream then FileInputStream round-trip" :expected "90" :actual "(let [f (java.io.File/createTempFile \"jcat\" \".t\") o (java.io.FileOutputStream. f)] (.write o (byte-array [90])) (.close o) (let [in (java.io.FileInputStream. f) b (.read in)] (.close in) (.delete f) b))" :portability :jvm}
+  {:suite "interop / java.io streams" :label "transferTo and a PrintStream write to a stream as any caller does, so its count and its refusals hold"
+   :expected "[[3 6 6] \"Stream Closed\" \"no current ZIP entry\" \"write beyond end of stream\" [:taken true]]"
+   :actual "(do (import (quote (java.io ByteArrayInputStream ByteArrayOutputStream DataOutputStream File FileOutputStream IOException PrintStream)) (quote (java.util.zip GZIPOutputStream ZipOutputStream)))
+    (let [three (fn [] (ByteArrayInputStream. (byte-array 3)))
+          said (fn [f] (try (f) :taken (catch IOException e (ex-message e))))]
+      [(let [b (ByteArrayOutputStream.) d (DataOutputStream. b)]
+         (.transferTo (three) d)
+         (let [n (.size d)] (.print (PrintStream. d true) \"abc\") [n (.size d) (.size b)]))
+       (let [f (File/createTempFile \"closed\" \".bin\")]
+         (try (let [d (DataOutputStream. (FileOutputStream. f))] (.close d) (said (fn [] (.transferTo (three) d))))
+           (finally (.delete f))))
+       (said (fn [] (.transferTo (three) (ZipOutputStream. (ByteArrayOutputStream.)))))
+       (said (fn [] (let [g (GZIPOutputStream. (ByteArrayOutputStream.))] (.finish g) (.transferTo (three) g))))
+       (let [p (PrintStream. (ZipOutputStream. (ByteArrayOutputStream.)))]
+         [(said (fn [] (.write p (byte-array 3)))) (do (.print p \"abc\") (.checkError p))])]))"
+   :portability :jvm}
   {:suite "clojure.edn / unknown tags" :label "unknown tag throws naming the tag" :expected "\"No reader function for tag foobar\"" :actual "(do (require (quote [clojure.edn :as e1])) (try (e1/read-string \"#foobar 1\") (catch Exception e (ex-message e))))" :portability :common}
   {:suite "clojure.edn / unknown tags" :label "object tag throws naming the tag" :expected "\"No reader function for tag object\"" :actual "(do (require (quote [clojure.edn :as e2])) (try (e2/read-string \"#object [1 2 3]\") (catch Exception e (ex-message e))))" :portability :common}
   {:suite "clojure.edn / unknown tags" :label ":default opt handles an unknown tag" :expected "[\"foobar\" 9]" :actual "(do (require (quote [clojure.edn :as e3])) (e3/read-string {:default (fn [t v] [(name t) v])} \"#foobar 9\"))" :portability :common}
@@ -8722,6 +8738,19 @@
   {:suite "io / PrintWriter" :label "autoFlush over a Writer flushes on println" :expected "[\"\" \"w\\n\"]" :actual "(let [o (java.io.ByteArrayOutputStream.) w (java.io.PrintWriter. (java.io.OutputStreamWriter. o) true)] [(do (.write w \"w\") (str o)) (do (.println w) (str o))])" :portability :jvm}
   {:suite "io / PrintWriter" :label "a PrintWriter over an OutputStream encodes with the charset it is given" :expected "[-61 -87 10]" :actual "(let [o (java.io.ByteArrayOutputStream.) w (java.io.PrintWriter. o true java.nio.charset.StandardCharsets/UTF_8)] (.println w \"\\u00e9\") (vec (.toByteArray o)))" :portability :jvm}
   {:suite "io / PrintWriter" :label "a PrintWriter on a file name or File truncates and writes it, takes a charset second, and has no autoFlush" :expected "[[\"\" \"a\\n\"] \"b\" [0 99] [-61 -87] :fnf]" :actual "(let [f (java.io.File/createTempFile \"pwfile\" \".txt\") p (.getPath f) rd (fn [] (vec (java.nio.file.Files/readAllBytes (.toPath f))))] (spit f \"old content\") [(let [w (java.io.PrintWriter. p)] (.println w \"a\") [(slurp p) (do (.close w) (slurp p))]) (let [w (java.io.PrintWriter. f)] (.print w \"b\") (.close w) (slurp p)) (let [w (java.io.PrintWriter. p \"UTF-16BE\")] (.print w \"c\") (.close w) (rd)) (let [w (java.io.PrintWriter. f java.nio.charset.StandardCharsets/UTF_8)] (.print w \"\u00e9\") (.close w) (rd)) (try (java.io.PrintWriter. (str p \"/no/x\")) (catch java.io.FileNotFoundException e :fnf))])" :portability :jvm}
+  {:suite "io / PrintWriter" :label "a PrintWriter over a program's OutputStream encodes its text, also as *out*"
+   :expected "[[104 195 169 49 10] [58 107 32 195 169 10] true]"
+   :actual "(do (import (quote (java.io ByteArrayOutputStream OutputStream PrintWriter)))
+    (let [bytes-of (fn [f] (let [b (ByteArrayOutputStream.)
+                                 fwd (proxy [OutputStream] [] (write ([x] (.write b (int x))) ([bs o l] (.write b bs o l))))]
+                             (f fwd)
+                             (mapv (fn [x] (bit-and x 255)) (.toByteArray b))))]
+      [(bytes-of (fn [out] (doto (PrintWriter. ^OutputStream out) (.print \"h\\u00e9\") (.println 1) (.flush))))
+       (bytes-of (fn [out] (binding [*out* (PrintWriter. ^OutputStream out)] (println :k \"\\u00e9\") (flush))))
+       (let [closed (atom 0) out (proxy [OutputStream] [] (write ([x]) ([bs o l])) (close [] (swap! closed inc)))]
+         (.close (PrintWriter. ^OutputStream out))
+         (= 1 @closed))]))"
+   :portability :jvm}
   {:suite "io / Reader charsets" :label "ready on a UTF-16 reader is false on an empty pipe and true with a character there" :expected "[false true 97 true 98 false]" :actual "(let [in (java.io.PipedInputStream.) out (java.io.PipedOutputStream. in) r (java.io.InputStreamReader. in \"UTF-16BE\")] [(.ready r) (do (.write out (byte-array [0 97 0 98])) (.flush out) (.ready r)) (.read r) (.ready r) (.read r) (.ready r)])" :portability :jvm}
   {:suite "io / Reader charsets" :label "UTF-16BE and UTF-16LE keep a leading byte-order mark as a character" :expected "[[65279 97] [65279 97] [65534 97] [97] [65279 97]]" :actual "[(mapv int (String. (byte-array [-2 -1 0 97]) \"UTF-16BE\")) (mapv int (String. (byte-array [-1 -2 97 0]) \"UTF-16LE\")) (mapv int (String. (byte-array [-1 -2 0 97]) \"UTF-16BE\")) (mapv int (String. (byte-array [-1 -2 97 0]) \"UTF-16\")) (mapv int (slurp (java.io.ByteArrayInputStream. (byte-array [-2 -1 0 97])) :encoding \"UTF-16BE\"))]" :portability :jvm}
   {:suite "io / Reader charsets" :label "malformed UTF-16 and UTF-32 decode to U+FFFD the JDK's way" :expected "[[97 65533] [65533] [65533 97] [65533 97] [97] [65533]]" :actual "[(mapv int (String. (byte-array [0 97 0]) \"UTF-16BE\")) (mapv int (String. (byte-array [-40 0 0 97]) \"UTF-16BE\")) (mapv int (String. (byte-array [-36 0 0 97]) \"UTF-16BE\")) (mapv int (String. (byte-array [0 17 0 0 0 0 0 97]) \"UTF-32BE\")) (mapv int (String. (byte-array [0 0 -2 -1 0 0 0 97]) \"UTF-32BE\")) (mapv int (String. (byte-array [0 0 97]) \"UTF-32\"))]" :portability :jvm}
@@ -10555,6 +10584,47 @@
   {:suite "interop / value equality" :label "Charset compares, hashes and orders by canonical name, compare answering compareToIgnoreCase's difference" :expected "[true 81070450 true 12 1]" :actual "(let [a (java.nio.charset.Charset/forName \"UTF-8\") b (java.nio.charset.Charset/forName \"utf8\")] [(= a b) (hash a) (= (hash a) (.hashCode a)) (compare a (java.nio.charset.Charset/forName \"ISO-8859-1\")) (count (hash-set a b))])" :portability :jvm}
   {:suite "io / BufferedWriter" :label "io/writer over a StringWriter is a BufferedWriter that reaches it on flush" :expected "[\"\" \"hi\" \"java.io.BufferedWriter\" true true false]" :actual "(let [sw (java.io.StringWriter.) w (clojure.java.io/writer sw)] (.write w \"hi\") [(str sw) (do (.flush w) (str sw)) (.getName (class w)) (identical? w (clojure.java.io/writer w)) (instance? java.io.BufferedWriter w) (instance? java.io.FileWriter w)])" :portability :jvm}
   {:suite "io / BufferedWriter" :label "io/writer of a file is a BufferedWriter; closing a BufferedWriter closes the FileWriter it wraps" :expected "[\"java.io.BufferedWriter\" \"java.io.FileWriter\" \"java.io.BufferedWriter\" \"ab\" \"Stream closed\"]" :actual "(let [f (java.io.File/createTempFile \"bufw\" \".txt\") c (fn [w] (.getName (class w)))] (with-open [w (clojure.java.io/writer f)] (.write w \"a\")) (let [fw (java.io.FileWriter. f true) bw (java.io.BufferedWriter. fw)] (.write bw \"b\") (.close bw) [(c (clojure.java.io/writer (java.io.File/createTempFile \"bufw\" \".txt\"))) (c fw) (c bw) (slurp f) (try (.write fw \"x\") :no-throw (catch java.io.IOException e (ex-message e)))]))" :portability :jvm}
+  {:suite "io / BufferedWriter" :label "a program's Writer that has only write(char[], int, int) gets its text through that, from BufferedWriter, PrintWriter, spit and io/copy"
+   :expected "[\"ab\" \"cd1\" \"ef\" \"gh\" \"ij\" \"kl\" \"\\u00e9\\n\"]"
+   :actual "(do (require (quote [clojure.java.io :as io]))
+    (let [text-of (fn [f] (let [sb (StringBuilder.)]
+                            (f (proxy [java.io.Writer] [] (write [b o l] (.append sb (String. ^chars b (int o) (int l)))) (flush []) (close [])))
+                            (str sb)))]
+      [(text-of (fn [w] (doto (java.io.BufferedWriter. w) (.write \"ab\") (.flush))))
+       (text-of (fn [w] (doto (java.io.PrintWriter. ^java.io.Writer (java.io.BufferedWriter. w)) (.print \"cd\") (.print 1) (.flush))))
+       (text-of (fn [w] (spit w \"ef\")))
+       (text-of (fn [w] (io/copy \"gh\" w)))
+       (text-of (fn [w] (io/copy (java.io.StringReader. \"ij\") w)))
+       (text-of (fn [w] (.transferTo (java.io.StringReader. \"kl\") w)))
+       (text-of (fn [w] (with-open [o (io/writer w)] (binding [*out* o] (println \"\\u00e9\")))))]))"
+   :portability :jvm}
+  {:suite "io / BufferedWriter" :label "a BufferedWriter gives its writer char arrays of its own size, whether text, a char or an array came in"
+   :expected "[[[:chars 0 4 \"abcd\"] [:chars 0 4 \"efgh\"]] [[:chars 0 4 \"abcd\"] [:chars 0 4 \"efgh\"] [:chars 0 1 \"i\"]] [[:chars 0 2 \"ab\"] [:chars 0 6 \"cdefgh\"]] [[:chars 0 3 \"abc\"] [:chars 0 4 \"defg\"]] [[:chars 0 4 \"abcd\"] [:chars 0 1 \"e\"]] [[:chars 0 4 \"abc\\n\"] [:chars 0 1 \"d\"]]]"
+   :actual "(do (import (quote (java.io BufferedWriter Writer)))
+    (let [calls (fn [f] (let [log (atom [])
+                              piece (fn [x o l] (if (string? x) (subs x o (+ o l)) (String. ^chars x (int o) (int l))))
+                              w (proxy [Writer] []
+                                  (write ([x] (swap! log conj [:one (if (number? x) x (str x))]))
+                                    ([x o l] (swap! log conj [(if (string? x) :string :chars) o l (piece x o l)])))
+                                  (flush []) (close []))]
+                          (f (BufferedWriter. w 4))
+                          @log))]
+      [(calls (fn [w] (.write w \"abcdefgh\")))
+       (calls (fn [w] (.write w \"abcdefghi\") (.flush w)))
+       (calls (fn [w] (.write w \"ab\") (.write w (.toCharArray \"cdefgh\"))))
+       (calls (fn [w] (.write w \"abc\") (.write w (.toCharArray \"defg\"))))
+       (calls (fn [w] (run! (fn [c] (.write w (int c))) \"abcde\") (.flush w)))
+       (calls (fn [w] (.write w \"abc\") (.newLine w) (.write w (int \\d)) (.flush w)))]))"
+   :portability :jvm}
+  {:suite "io / BufferedWriter" :label "a BufferedWriter hands on what does not fit its size and holds the rest until it is flushed"
+   :expected "[\"abcd\" \"abcdef\" \"abcdefg\" \"abcdefg\" \"abcdefgh\"]"
+   :actual "(let [out (java.io.StringWriter.) w (java.io.BufferedWriter. out 4)]
+  [(do (.write w \"abcdef\") (str out))
+   (do (.flush w) (str out))
+   (do (.write w \"g\") (.flush w) (str out))
+   (do (.write w \"h\") (str out))
+   (do (.close w) (str out))])"
+   :portability :jvm}
   {:suite "collections / literal keys" :label "a map or set literal whose computed keys collide throws, as createWithCheck does" :expected "[\"Duplicate key: 1\" \"Duplicate key: a\" \"Duplicate key: :k\" [#{1 2} {1 1, 2 2}]]" :actual "(let [m (fn [f] (try (f) (catch IllegalArgumentException e (ex-message e))))] [(let [x 1 y 1] (m #(do #{x y}))) (let [x \"a\" y \"a\"] (m #(do {x 1 y 2}))) (let [k :k] (m #(do {:a 1 k 2 :b 3 :k 4}))) (let [x 1 y 2] [#{x y} {x 1 y 2}])])" :portability :common}
   {:suite "numbers / predicates" :label "int? is an integer in long range and a distinct fn from integer?" :expected "[false true true false false true false 2]" :actual "[(identical? int? integer?) (int? 9223372036854775807) (int? -9223372036854775808) (int? 9223372036854775808) (pos-int? 100000000000000000000) (integer? 100000000000000000000) (int? 1.0) (count #{int? integer?})]" :portability :common}
   {:suite "numbers / predicates" :label "zero? through its var answers true for a double zero" :expected "[true true true]" :actual "(mapv (deref (var zero?)) [0.0 -0.0 0.0M])" :portability :common}
@@ -11885,6 +11955,43 @@
   {:suite "io / output streams and their buffers" :label "another process reads what a FileOutputStream was given before it is closed" :expected "\"A\"" :actual "(let [f (doto (java.io.File/createTempFile \"unbuf\" \".bin\") .deleteOnExit)] (with-open [s (java.io.FileOutputStream. f)] (.write s 65) (let [p (.start (ProcessBuilder. [\"cat\" (str f)])) r (slurp (.getInputStream p))] (.waitFor p) r)))" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "io/output-stream wraps any OutputStream but a BufferedOutputStream, whose bytes wait for a flush" :expected "[[false true] [true true] [false true] [false true] [false true] 0 1]" :actual "(let [w (fn [s] (let [o (clojure.java.io/output-stream s)] [(identical? o s) (instance? java.io.BufferedOutputStream o)])) b (java.io.ByteArrayOutputStream.) o (clojure.java.io/output-stream b)] (.write o 65) [(w b) (w (java.io.BufferedOutputStream. b)) (w (java.io.PrintStream. b)) (w (java.io.DataOutputStream. b)) (w (proxy [java.io.OutputStream] [] (write [_]))) (.size b) (do (.flush o) (.size b))])" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "io/copy flushes the OutputStream it gave text, and only writes to one it gave bytes" :expected "[3 3 3 0 0 3]" :actual "(let [n (fn [src mk] (let [b (java.io.ByteArrayOutputStream.)] (clojure.java.io/copy src (mk b)) (.size b))) bos (fn [b] (java.io.BufferedOutputStream. b)) dos (fn [b] (java.io.DataOutputStream. b))] [(n \"abc\" bos) (n (java.io.StringReader. \"abc\") bos) (n (char-array \"abc\") bos) (n (byte-array 3) bos) (n (java.io.ByteArrayInputStream. (byte-array 3)) bos) (n (byte-array 3) dos)])" :portability :jvm}
+  {:suite "io / output streams and their buffers" :label "io/copy and transferTo hand on what a stream has before they read again, so a live source is seen as it comes"
+   :expected "{:stream [0 3 5] :writer [0 3 5] :file [0 3 5] :transfer [0 3 5]}"
+   :actual "(do (require (quote [clojure.java.io :as io])) (import (quote (java.io ByteArrayOutputStream File InputStream StringWriter)))
+    (let [seen-by (fn [size copy]
+                    (let [seen (atom []) pieces (atom [\"abc\" \"de\"])
+                          read-into (fn [b o l]
+                                      (swap! seen conj (size))
+                                      (if-let [p (first @pieces)]
+                                        (do (swap! pieces rest) (System/arraycopy (.getBytes ^String p) 0 b o (count p)) (count p))
+                                        -1))]
+                      (copy (proxy [InputStream] []
+                              (read ([] (throw (IllegalStateException. \"one byte\")))
+                                ([b] (read-into b 0 (alength ^bytes b)))
+                                ([b o l] (read-into b o l)))
+                              (available [] 0) (close [])))
+                      (vec (dedupe @seen))))]
+      {:stream (let [o (ByteArrayOutputStream.)] (seen-by (fn [] (.size o)) (fn [in] (io/copy in o))))
+       :writer (let [w (StringWriter.)] (seen-by (fn [] (count (str w))) (fn [in] (io/copy in w))))
+       :file (let [f (File/createTempFile \"live\" \".txt\")]
+               (try (seen-by (fn [] (.length f)) (fn [in] (io/copy in f))) (finally (.delete f))))
+       :transfer (let [o (ByteArrayOutputStream.)] (seen-by (fn [] (.size o)) (fn [in] (.transferTo in o))))}))"
+   :portability :jvm}
+  {:suite "io / output streams and their buffers" :label "a File that io/copy cannot open is a FileNotFoundException that names it, on either side"
+   :expected "[[\"D/no/x (No such file or directory)\" \"D (Is a directory)\" \"D/no (No such file or directory)\" \"D (Is a directory)\"] [\"D/no/x (No such file or directory)\" \"D (Is a directory)\" \"D/no (No such file or directory)\" \"D (Is a directory)\"] false]"
+   :actual "(do (require (quote [clojure.java.io :as io])) (import (quote (java.io ByteArrayInputStream ByteArrayOutputStream FileNotFoundException StringReader)))
+    (let [d (.toFile (java.nio.file.Files/createTempDirectory \"copy\" (make-array java.nio.file.attribute.FileAttribute 0)))
+          said (fn [f] (try (f) :done (catch FileNotFoundException e (.replace (ex-message e) (str d) \"D\"))))
+          out (io/file d \"out\")]
+      (try
+        [(mapv said [(fn [] (io/copy (ByteArrayInputStream. (byte-array 3)) (io/file d \"no/x\"))) (fn [] (io/copy (byte-array 3) d))
+                     (fn [] (io/copy (io/file d \"no\") (ByteArrayOutputStream.))) (fn [] (io/copy d (ByteArrayOutputStream.)))])
+         (mapv said [(fn [] (io/copy (StringReader. \"abc\") (io/file d \"no/x\"))) (fn [] (io/copy \"abc\" d))
+                     (fn [] (io/copy (io/file d \"no\") out)) (fn [] (io/copy d out))])
+         (.exists out)]
+        (finally (run! (fn [f] (.delete f)) (reverse (file-seq d))))))
+)"
+   :portability :jvm}
   {:suite "io / output streams and their buffers" :label "a closed BufferedOutputStream takes a write in silence and hands it over at a flush, which is where a closed file refuses it" :expected "[[:ok :ok \"Stream Closed\" \"Stream Closed\"] [:ok :ok \"Stream Closed\" \"Stream Closed\"] [:ok :ok :ok :ok] 9001]" :actual "(let [m (fn [f] (try (f) :ok (catch java.io.IOException e (.getMessage e)))) f (doto (java.io.File/createTempFile \"unbuf\" \".bin\") .deleteOnExit) t (fn [s] (.close s) [(m (fn [] (.write s 65))) (m (fn [] (.close s))) (m (fn [] (.flush s))) (m (fn [] (.write s (byte-array 9000))))]) b (java.io.ByteArrayOutputStream.)] [(t (java.io.BufferedOutputStream. (java.io.FileOutputStream. f))) (t (clojure.java.io/output-stream f)) (t (java.io.BufferedOutputStream. b)) (.size b)])" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "a closed file stream refuses a write by the class it is, and takes one of no bytes" :expected "[[[java.io.IOException \"Stream Closed\"] :ok :ok :ok] [[java.nio.channels.ClosedChannelException nil] :ok :ok :ok] [java.io.IOException \"Stream Closed\"]]" :actual "(let [m (fn [f] (try (f) :ok (catch java.io.IOException e [(class e) (.getMessage e)]))) f (doto (java.io.File/createTempFile \"unbuf\" \".bin\") .deleteOnExit) t (fn [s] (.close s) [(m (fn [] (.write s 65))) (m (fn [] (.write s (byte-array 0)))) (m (fn [] (.flush s))) (m (fn [] (.close s)))])] [(t (java.io.FileOutputStream. f)) (t (java.nio.file.Files/newOutputStream (.toPath f) (into-array java.nio.file.OpenOption []))) (let [i (java.io.FileInputStream. f)] (.close i) (m (fn [] (.read i))))])" :portability :jvm}
   {:suite "io / output streams and their buffers" :label "when a filter stream's flush and close both fail, the close's error is thrown with the flush's suppressed" :expected "[[:ok :ok [:w :f :c]] [[\"W\"] :ok [:w :c]] [[\"C\"] :ok [:w :f :c]] [[\"C\" \"W\"] :ok [:w :c]] [:ok :ok [:w :f :f :c]] [[\"W\" \"W\"] :ok [:w :w :c]] [[\"C\"] :ok [:w :f :f :c]] [[\"C\" \"W\" \"W\"] :ok [:w :w :c]]]" :actual "(let [m (fn [f] (try (f) :ok (catch Throwable t (into [(.getMessage t)] (map ex-message (.getSuppressed t)))))) os (fn [log w c] (proxy [java.io.OutputStream] [] (write ([b] (swap! log conj :w) (when w (throw (java.io.IOException. ^String w)))) ([b o l] (swap! log conj :w) (when w (throw (java.io.IOException. ^String w))))) (flush [] (swap! log conj :f)) (close [] (swap! log conj :c) (when c (throw (java.io.IOException. ^String c)))))) bos (fn [s] (java.io.BufferedOutputStream. s)) dos (fn [s] (java.io.DataOutputStream. (java.io.BufferedOutputStream. s)))] (vec (for [mk [bos dos] [w c] [[nil nil] [\"W\" nil] [nil \"C\"] [\"W\" \"C\"]]] (let [log (atom []) s (mk (os log w c))] (.write s 65) [(m (fn [] (.close s))) (m (fn [] (.close s))) @log]))))" :portability :jvm}

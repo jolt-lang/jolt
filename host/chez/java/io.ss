@@ -3481,12 +3481,16 @@
           (else (loop (cddr o) hit)))))
 (define io-kw-append (keyword #f "append"))
 (define io-kw-encoding (keyword #f "encoding"))
+(define io-kw-buffer-size (keyword #f "buffer-size"))
 ;; io.clj's (boolean (:append opts)) and (or (:encoding opts) "UTF-8"): a nil or
 ;; false encoding is the default, not an error.
 (define (io-append? opts) (jolt-truthy? (io-opt opts io-kw-append)))
 (define (io-encoding opts)
   (let ((e (io-opt opts io-kw-encoding)))
     (if (jolt-truthy? e) (charset-arg-name e) "UTF-8")))
+(define (io-buffer-size opts)
+  (let ((n (io-opt opts io-kw-buffer-size)))
+    (if (and (number? n) (> n 0)) (jolt-box-int n) 1024)))
 (define (io-utf8? name) (string=? (charset-canonical-down name) "utf-8"))
 ;; The JVM opens a writer's charset by NAME, so one it does not know is
 ;; UnsupportedEncodingException -- the same check Charset/forName makes, minus

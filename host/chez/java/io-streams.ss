@@ -582,12 +582,7 @@
                        (when (jolt-nil? out)
                          (throw-jvm 'NullPointerException
                                     (jolt-null-invoke "java.io.OutputStream.write(byte[], int, int)" "out")))
-                       (if (out-stream? out)
-                           (stream-call out #f (out-stream-put! out buf 0 n))
-                           ;; any other shape of output stream (a library's shim):
-                           ;; go through its own write(byte[],int,int), the way the JVM does
-                           (record-method-dispatch out "write"
-                             (list->cseq (list arr (->num 0) (->num n)))))
+                       (record-method-dispatch out "write" (list->cseq (list arr (->num 0) (->num n))))
                        (loop (+ total n)))))))))
    ;; mark/reset only where the source declares support (make-in-stream). The
    ;; JVM throws from reset() on a stream that does not support it; answering a
@@ -783,12 +778,17 @@
             (throw-jvm 'NullPointerException jolt-nil)
             (throw-null-array (if (equal? cls "sun.nio.ch.ChannelOutputStream") "bs" "b"))))
       (check-from-index-size off len (ja-len x) file?))))
-;; for the callers (spit, io/copy) that hold raw bytes
+;; All of BV by SELF's write(byte[], int, int), for a caller that holds raw bytes (spit,
+;; io/copy, a PrintStream). A DataOutputStream counts what it hands on and a java.util.zip
+;; stream compresses it, in a write of their own; the others only put the bytes in.
 (define (out-stream-write-bytes! self bv)
-  (stream-call self #f
-    (if (data-out-stream? self)
-        (data-out-write! self (na-bv->bytearray bv) '())
-        (out-stream-put! self bv 0 (bytevector-length bv)))))
+  (if (out-stream-own-write? self)
+      (record-method-dispatch self "write"
+        (jolt-list (na-bv->bytearray bv) (->num 0) (->num (bytevector-length bv))))
+      (stream-call self #f (out-stream-put! self bv 0 (bytevector-length bv)))))
+(define (out-stream-own-write? self)
+  (or (out-stream-data-count self)
+      (let ((st (jhost-state self))) (and (fx>? (vector-length st) 4) (vector-ref st 4)))))
 ;; ByteArrayOutputStream's flush and close do nothing (toByteArray stays valid).
 (define (out-stream-flush! self)
   (unless (or (vector-ref (jhost-state self) 1) (port-closed? (out-stream-port self)))
@@ -1751,9 +1751,10 @@
   (and (jhost? x)
        (member (jhost-tag x) '("char-writer" "writer" "port-writer" "piped-writer"))
        #t))
-;; state #(port downstream sink class): downstream is the stream this writer
+;; state #(port downstream sink class [size]): downstream is the stream this writer
 ;; wraps, when it wraps one; class is the java.io class it reports, #f for a
-;; plain java.io.Writer. flush/close have to reach it — java.io.OutputStreamWriter.flush
+;; plain java.io.Writer; size is that of a BufferedWriter's own buffer. flush/close
+;; have to reach downstream — java.io.OutputStreamWriter.flush
 ;; flushes its own encoder AND the stream underneath, which is what makes a
 ;; PrintStream over a logging proxy emit on (println …), since println flushes.
 (define (make-char-writer port . down)
@@ -1770,6 +1771,8 @@
 ;; its buffer, rather than flushing it once per block.
 (define (char-writer-sink self) (vector-ref (jhost-state self) 2))
 (define (char-writer-class self) (vector-ref (jhost-state self) 3))
+(define (char-writer-size self)
+  (let ((st (jhost-state self))) (and (fx>? (vector-length st) 4) (vector-ref st 4))))
 (define (char-writer-classed! w cls) (vector-set! (jhost-state w) 3 cls) w)
 (define (buffered-char-writer? x)
   (and (char-writer? x) (equal? (char-writer-class x) "java.io.BufferedWriter")))
@@ -1786,14 +1789,39 @@
   (syntax-rules ()
     ((_ self) (unless (null? (jstream-prints self)) (char-writer-hand-over! self)))))
 ;; The piece S into the writer. S is made before the lock is taken (stream-lock.ss).
-(define (char-writer-put! self s)
+;; HOW is 'unit for write(int), 'array for write(char[], int, int), else 'text.
+(define (char-writer-put! self s how)
   (char-writer-own-prints! self)
   (stream-call self (char-writer-holds-room? self s)
-    (put-string (char-writer-live-port self) (sink-text self s))))
+    (let ((port (char-writer-live-port self)) (text (sink-text self s)))
+      (char-writer-fill! self port text 0 (string-length text) how))))
 (define (char-writer-holds-room? self s)
   (and (string? s)
        (let ((port (char-writer-port self)))
-         (fx<? (string-length s) (fx- (port-output-size port) (port-output-index port))))))
+         (fx<? (string-length s)
+               (fx- (or (char-writer-size self) (port-output-size port)) (port-output-index port))))))
+;; COUNT characters of S from START on into SELF's PORT. A BufferedWriter's own buffer
+;; goes on as the JDK's does: as often as text fills it; when it is full already, for a
+;; 'unit; and an 'array as long as the buffer or longer goes on whole after it. The port
+;; holds one character more than SIZE, so it never goes on by itself.
+(define (char-writer-fill! self port s start count how)
+  (let ((size (char-writer-size self)))
+    (cond
+      ((not size) (put-string port s start count))
+      ((eq? how 'unit)
+       (when (fx>=? (port-output-index port) size) (flush-output-port port))
+       (put-string port s start count))
+      ((and (eq? how 'array) (fx>=? count size))
+       (flush-output-port port)
+       (put-string port s start count)
+       (flush-output-port port))
+      (else
+       (let loop ((i start) (left count))
+         (when (fx>? left 0)
+           (let ((n (fxmin left (fx- size (port-output-index port)))))
+             (put-string port s i n)
+             (when (fx=? (port-output-index port) size) (flush-output-port port))
+             (loop (fx+ i n) (fx- left n)))))))))
 ;; write and append take what every other Writer here takes (writer-piece-range,
 ;; append-text): an int as its character, a char[] or String with an (off len)
 ;; region, and append's (csq start end) subsequence with nil as "null".
@@ -1801,22 +1829,26 @@
   (list
    (cons "write" (case-lambda
                    ((self x)
-                    (char-writer-put! self (if (string? x) x (writer-piece-range self x '())))
+                    (if (string? x)
+                        (char-writer-put! self x 'text)
+                        (char-writer-put! self (writer-piece-range self x '()) (if (number? x) 'unit 'array)))
                     jolt-nil)
                    ((self x off len)
-                    (char-writer-put! self (writer-piece-range self x (list off len)))
+                    ;; A closed writer says so before it looks at the range, but that an
+                    ;; encoder cuts a String first.
+                    (when (or (buffered-char-writer? self) (not (string? x))) (char-writer-live-port self))
+                    (char-writer-put! self (writer-piece-range self x (list off len)) (if (string? x) 'text 'array))
                     jolt-nil)))
    (cons "append" (case-lambda
                     ((self x)
-                     (char-writer-put! self (if (char? x) (string x) (writer-append-text self x '())))
+                     (if (char? x)
+                         (char-writer-put! self (string x) 'unit)
+                         (char-writer-put! self (writer-append-text self x '()) 'text))
                      self)
                     ((self x start end)
-                     (char-writer-put! self (writer-append-text self x (list start end)))
+                     (char-writer-put! self (writer-append-text self x (list start end)) 'text)
                      self)))
-   (cons "newLine" (lambda (self)
-                     (char-writer-own-prints! self)
-                     (put-char (char-writer-live-port self) #\newline)
-                     jolt-nil))
+   (cons "newLine" (lambda (self) (char-writer-put! self "\n" 'text) jolt-nil))
    (cons "flush" (lambda (self)
                    (char-writer-own-prints! self)
                    (flush-output-port (char-writer-live-port self))
@@ -2924,7 +2956,7 @@
 (define (ps-write-bytes self bv)
   (let ((t (ps-target self)))
     (cond
-      ((not (eq? (ps-kind self) 'object)) (out-stream-write! t bv))
+      ((not (eq? (ps-kind self) 'object)) (out-stream-write-bytes! t bv))
       ;; a proxy's own write, as the dispatcher would find it
       ((and (not (fx=? (caar method-dispatch-arms) arm-priority-user-override))
             (reify-method-ref t "write"))
@@ -3754,31 +3786,47 @@
                   (stream-lock-over inner))))
 (for-each (lambda (n) (register-class-ctor! n make-buffered-out-stream))
           '("BufferedOutputStream" "java.io.BufferedOutputStream"))
+;; COUNT characters of S from START on to the Writer W by the write a BufferedWriter
+;; calls, write(char[], int, int), which is the one a Writer has to have. jolt's Writers
+;; take the text as it is, and so does a program's that has no write of three arguments.
+(define (writer-give! w s start count)
+  (let ((text (substring s start (fx+ start count))))
+    (record-method-dispatch w "write"
+      (if (or (jhost? w) (not (obj-has-method? w "write" 3)))
+          (jolt-list text)
+          (jolt-list (na-char-array text) (->num 0) (->num count))))))
+;; All of S to a program's Writer, in blocks of SIZE.
+(define (writer-give-all! w s size)
+  (let ((len (string-length s)))
+    (let loop ((i 0))
+      (when (fx<? i len)
+        (let ((n (fxmin size (fx- len i))))
+          (writer-give! w s i n)
+          (loop (fx+ i n)))))))
 ;; A BufferedWriter is its own object, as on the JVM: it reports its class, and
 ;; what is written to it reaches the wrapped Writer when it flushes, closes or
 ;; fills its buffer. Over a jolt char-writer it writes into that writer's port,
 ;; which buffers already, and flush and close go on to the wrapped writer. Over
-;; any other Writer (a StringWriter, *out*, a proxy) it is a port of its own,
-;; buffering 8192 chars like the JVM's, that hands each block to the wrapped
-;; writer's write.
+;; any other Writer (a StringWriter, *out*, a proxy, a BufferedWriter with a buffer of
+;; its own) or with a size it has its own buffer, of 8192 characters like the JVM's,
+;; which goes to the wrapped writer's write (char-writer-fill!).
 (define (make-buffered-writer inner . size)
   (let ((sz (and (pair? size) (jolt-box-int (car size)))))
     (when (and sz (<= sz 0))
       (throw-jvm (quote IllegalArgumentException) "Buffer size <= 0"))
-    (char-writer-classed!
-     (if (and (not sz) (char-writer? inner))
-         (make-char-writer (char-writer-port inner) inner)
-         (make-char-writer
-          (parameterize ((custom-port-buffer-size (or sz 8192)))
-            (make-custom-textual-output-port "buffered-writer"
-              (lambda (str start count)
-                (when (fx>? count 0)
-                  (record-method-dispatch inner "write"
-                                          (jolt-list (substring str start (fx+ start count)))))
-                count)
-              #f #f #f))
-          inner))
-     "java.io.BufferedWriter")))
+    (if (and (not sz) (char-writer? inner) (not (char-writer-size inner)))
+        (char-writer-classed! (make-char-writer (char-writer-port inner) inner) "java.io.BufferedWriter")
+        (let ((sz (or sz buffered-writer-size)))
+          (make-jstream "char-writer"
+            (vector (parameterize ((custom-port-buffer-size (fx+ sz 1)))
+                      (make-custom-textual-output-port "buffered-writer"
+                        (lambda (str start count)
+                          (when (fx>? count 0) (writer-give! inner str start count))
+                          count)
+                        #f #f #f))
+                    inner #f "java.io.BufferedWriter" sz)
+            (stream-lock-over inner))))))
+(define buffered-writer-size 8192)
 (reg-ctor! '("BufferedWriter" "java.io.BufferedWriter")
   (case-lambda
     ((inner) (make-buffered-writer inner))
@@ -4254,15 +4302,17 @@
     ((out-stream? target)
      (lambda (text) (out-stream-write-bytes! target (spit-encode-bytes text opts))))
     ((char-writer? target)
-     (lambda (text) (char-writer-put! target text)))
+     (lambda (text) (char-writer-put! target text 'text)))
     ;; a reify/proxy OutputStream takes the encoded bytes through its
     ;; write(byte[],int,int), the way the JVM's OutputStreamWriter hands them over
     ((user-out-stream? target)
      (lambda (text)
        (user-out-stream-write! target (spit-encode-bytes text opts))
        (record-method-dispatch target "flush" jolt-nil)))
-    ;; the rest are Writers, and take the text
-    ((or (and (jhost? target) (text-sink-tag? (jhost-tag target))) (user-writer? target))
+    ;; the rest are Writers; a program's gets what the BufferedWriter around it would
+    ;; hand on
+    ((user-writer? target) (lambda (text) (writer-give-all! target text buffered-writer-size)))
+    ((and (jhost? target) (text-sink-tag? (jhost-tag target)))
      (lambda (text) (record-method-dispatch target "write" (jolt-list text))))
     (else #f)))
 (let ((prev jolt-spit))
@@ -4556,7 +4606,7 @@
         ;; a File source is a BYTE source for every byte destination, not just for
         ;; another file: (io/copy f baos) used to fall through to input-text, slurp
         ;; the file as UTF-8, and replace every non-UTF-8 byte with U+FFFD.
-        ((jfile? input) (read-file-bytes (path-of input)))
+        ((jfile? input) (read-file-bytes-on-disk (path-of input) (file-path-of input)))
         ;; a byte-input-stream shim (host tagged-table, :jolt/input-stream — e.g.
         ;; http-client's ByteArrayInputStream): drain it byte-exact, like slurp.
         ((and (htable? input) (jolt-truthy? (jolt-ref-get input (keyword "jolt" "input-stream"))))
@@ -4592,17 +4642,25 @@
 (define (stream-source-port input)
   (cond ((in-stream? input) (values (in-stream-live-port (in-stream-reading-on input)) (lambda () #f)))
         ((user-in-stream? input) (values (in-stream-source-port input) (lambda () #f)))
-        ((jfile? input) (let ((p (open-file-input-port (path-of input))))
+        ((jfile? input) (let ((p (open-file-guarded input (lambda (p) (open-file-input-port p)))))
                           (values p (lambda () (close-port p)))))
         (else (values #f #f))))
-;; Read PORT, which is INPUT's, to its end a chunk at a time, handing each bytevector
-;; to SINK!; the byte count.
+;; Read PORT, which is INPUT's, to its end, handing each bytevector to SINK!; the byte
+;; count. A read takes what is there, so what a live process or socket has sent goes on
+;; at once.
 (define (copy-port-chunks! input port sink!)
   (let loop ((total 0))
-    (let ((bv (call-with-stream input (lambda () (get-bytevector-n port copy-chunk-bytes)))))
-      (if (eof-object? bv)
+    (let* ((bv (make-bytevector copy-chunk-bytes))
+           (n (call-with-stream input
+                (lambda ()
+                  (if (in-stream? input)
+                      (in-stream-read-some! (in-stream-reading-on input) port bv 0 copy-chunk-bytes)
+                      (get-bytevector-some! port bv 0 copy-chunk-bytes))))))
+      (if (eof-object? n)
           total
-          (begin (sink! bv) (loop (+ total (bytevector-length bv))))))))
+          (begin
+            (sink! (if (fx=? n copy-chunk-bytes) bv (bytevector-truncate! bv n)))
+            (loop (+ total n)))))))
 ;; A Reader that produces its text as it goes (a StringReader has it all already).
 (define (streaming-reader? x)
   (or (piped-reader? x)
@@ -4625,11 +4683,12 @@
               ((fx=? (string-length s) 0) (loop total))
               (else (sink! s) (loop (+ total (string-length s)))))))))
 (define (copy-chars-into! input enc sink!)
-  (if (streaming-reader? input)
-      (copy-reader-chunks! input sink!)
-      (let ((s (input-text input enc)))
-        (sink! s)
-        (string-length s))))
+  (cond ((streaming-reader? input) (copy-reader-chunks! input sink!))
+        ((or (in-stream? input) (user-in-stream? input))
+         (copy-reader-chunks! (jolt-io-reader input io-kw-encoding enc) sink!))
+        (else (let ((s (input-text input enc)))
+                (sink! s)
+                (string-length s)))))
 ;; INPUT's bytes into SINK! a chunk at a time when it is a stream, else its
 ;; bytes (or its text encoded under ENC, UTF-8 by default) whole; the byte count.
 (define (copy-bytes-into! input sink! . enc)
@@ -4653,14 +4712,20 @@
                        (input-text-bytes input enc))))
            (sink! bv)
            (bytevector-length bv)))))))
+;; COPY! with a sink that writes to the file OUTPUT, as a FileOutputStream does: each
+;; piece is in the file at once.
+(define (copy-into-file! output copy!)
+  (with-port (open-file-guarded output
+               (lambda (p) (open-file-output-port p (file-options no-fail) (buffer-mode none))))
+    (lambda (port) (copy! (lambda (bv) (put-bytevector port bv))))))
 ;; Text goes to an OutputStream through an OutputStreamWriter that is flushed at the
 ;; end, and the stream with it; bytes are only written.
 (define (copy-to-byte-stream! input output sink! enc)
   (copy-bytes-into! input sink! enc)
   (when (or (string? input) (char-array-arg? input) (reader-jhost? input) (user-reader? input))
     (record-method-dispatch output "flush" jolt-nil)))
-;; OPTS is io.clj's :encoding (and :buffer-size, which has nothing to size
-;; here): the charset that decodes a byte source into a Writer and encodes a
+;; OPTS is io.clj's :buffer-size, how much a program's Writer is handed at a time, and
+;; :encoding: the charset that decodes a byte source into a Writer and encodes a
 ;; char source into a byte sink. It used to be ignored, so (sh ... :out-enc
 ;; "ISO-8859-1") still decoded as UTF-8 and miscounted bytes.
 (define (jio-copy input output . opts)
@@ -4670,7 +4735,7 @@
     ((out-stream? output)
      (copy-to-byte-stream! input output (lambda (bv) (out-stream-write-bytes! output bv)) enc))
     ((char-writer? output)
-     (copy-chars-into! input enc (lambda (s) (char-writer-put! output s))))
+     (copy-chars-into! input enc (lambda (s) (char-writer-put! output s 'text))))
     ;; A PrintStream is a java.io.OutputStream, so a byte source reaches it byte
     ;; for byte — (io/copy System/in System/out) is the cat. The other text sinks
     ;; are java.io.Writers and take characters, as they do on the JVM.
@@ -4686,8 +4751,7 @@
     ((user-out-stream? output)
      (copy-to-byte-stream! input output (lambda (bv) (user-out-stream-write! output bv)) enc))
     ((user-writer? output)
-     (copy-chars-into! input enc
-       (lambda (s) (record-method-dispatch output "write" (list->cseq (list s))))))
+     (copy-chars-into! input enc (lambda (s) (writer-give-all! output s (io-buffer-size opts)))))
     ((or (jfile? output) (string? output))
      ;; a string INPUT is its characters (io/copy's text source), never a filename
      (let-values (((src release!) (if (string? input) (values #f #f) (stream-source-port input))))
@@ -4695,16 +4759,12 @@
          (src
           (dynamic-wind jolt-finally-in
                         (lambda ()
-                          (with-port (open-file-output-port (path-of output) (file-options no-fail) (buffer-mode block))
-                            (lambda (port) (copy-port-chunks! input src (lambda (bv) (put-bytevector port bv))))))
+                          (copy-into-file! output (lambda (sink!) (copy-port-chunks! input src sink!))))
                         release!))
          ((streaming-reader? input)
-          (with-port (open-file-output-port (path-of output) (file-options no-fail) (buffer-mode block))
-            (lambda (port) (copy-bytes-into! input (lambda (bv) (put-bytevector port bv)) enc))))
+          (copy-into-file! output (lambda (sink!) (copy-bytes-into! input sink! enc))))
          ((and (not (string? input)) (input-bytes input))
-          => (lambda (bv)
-               (with-port (open-file-output-port (path-of output) (file-options no-fail) (buffer-mode block))
-                 (lambda (port) (put-bytevector port bv)))))
+          => (lambda (bv) (copy-into-file! output (lambda (sink!) (sink! bv)))))
          (else (jolt-spit output (input-text input enc) io-kw-encoding enc)))))
     ;; a byte-output-stream shim (a host tagged-table with :jolt/output-stream,
     ;; e.g. http-client's ByteArrayOutputStream): write through its .write method,
@@ -4879,7 +4939,7 @@
     (stream-call w #f
       (let ((port (char-writer-live-port w)))
         (put-string port (sink-text w ""))
-        (put-string port s start count)))))
+        (char-writer-fill! w port s start count 'text)))))
 (define (char-writer-take-print! w)
   (let ((me (monitor-self)))
     (let look ((prints (jstream-prints w)))

@@ -1196,9 +1196,7 @@
 ;; after println, printf and format, as the JDK's does.
 (define pw-output-stream (jolt-symbol #f "java.io.OutputStream"))
 (define (pw-wrap-output-stream t cs-args)
-  (if (and (jhost? t)
-           (not (print-stream? t))
-           (jolt-truthy? (instance-check pw-output-stream t)))
+  (if (and (not (print-stream? t)) (jolt-truthy? (instance-check pw-output-stream t)))
       (host-new "java.io.BufferedWriter" (apply host-new "java.io.OutputStreamWriter" t cs-args))
       t))
 ;; PrintWriter(fileName[, csn | charset]) and PrintWriter(File[, ...]) open the
