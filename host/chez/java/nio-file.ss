@@ -965,6 +965,15 @@
     (if (and follow? (not (jhost? a)))
         (let ((b (read #f))) (if (jhost? b) b a))
         a)))
+;; What tells a directory from any other while links are followed: its fileKey, or #f
+;; for one that has none.
+(define (nio-walk-key attrs)
+  (let ((k (record-method-dispatch attrs "fileKey" jolt-nil))) (and (jhost? k) (jhost-state k))))
+;; A link back to a directory the walk is in would make it endless; the JDK reports it
+;; instead. KEYS are those of the directories above.
+(define (nio-walk-loops? key keys) (and key (member key keys) #t))
+(define (nio-walk-loop-exception path)
+  (nio-fs-exception "java.nio.file.FileSystemLoopException" (nio-shown path)))
 ;; walkFileTree(start, visitor) | walkFileTree(start, options, maxDepth, visitor)
 (define (nio-walk-file-tree start . args)
   (let* ((visitor (list-ref args (- (length args) 1)))
@@ -990,12 +999,9 @@
               ;; a directory that will not open is never entered
               (failed path-obj (nio-fs-exception "java.nio.file.AccessDeniedException" (nio-shown path-obj))))
              (enter?
-               (let ((key (and follow? (let ((k (nio-snap-ref (jhost-state attrs) "fileKey")))
-                                         (and (jhost? k) (jhost-state k))))))
-                 ;; following a link back into an ancestor is a cycle -> visitFileFailed
-                 (if (and key (member key ancestors))
-                     (failed path-obj (nio-fs-exception "java.nio.file.FileSystemLoopException"
-                                                        (nio-shown path-obj)))
+               (let ((key (and follow? (nio-walk-key attrs))))
+                 (if (nio-walk-loops? key ancestors)
+                     (failed path-obj (nio-walk-loop-exception path-obj))
                      (let ((r (nio-call-visitor visitor "preVisitDirectory" path-obj attrs)))
                        (cond
                          ((eq? r 'terminate) (stop #t))
@@ -5734,14 +5740,21 @@
 ;; the call, and every directory below it is listed when the walk reaches it, an
 ;; IOException there arriving as UncheckedIOException (nio-unchecked-io).
 (define (nio-walk-seq start depth opts)
-  (let ((link-opts (if (nio-opts-follow? (list->cseq (npath-spread-args opts))) '() (list fvo-nofollow))))
-    ;; PATH at LEVEL as #(path level descend?): descend? when the walk goes below it
-    (define (item path level)
-      (vector path level (and (< level depth) (apply nio-files-call "isDirectory" path link-opts) #t)))
+  (let* ((follow? (nio-opts-follow? (list->cseq (npath-spread-args opts))))
+         (link-opts (if follow? '() (list fvo-nofollow))))
+    ;; PATH at LEVEL as #(path level how keys). HOW the walk treats it: #t, go below
+    ;; it; #f, don't; 'loop, a link to one of the directories above, whose KEYS these
+    ;; are, its own first.
+    (define (item path level keys)
+      (let* ((enter? (and (< level depth) (apply nio-files-call "isDirectory" path link-opts) #t))
+             (key (and enter? follow?
+                       (nio-walk-key (nio-files-call "readAttributes" path
+                                       (jolt-class-for "java.nio.file.attribute.BasicFileAttributes"))))))
+        (vector path level (if (nio-walk-loops? key keys) 'loop enter?) (if key (cons key keys) keys))))
     ;; the items below a descended directory, in its stream's order
     (define (children it)
       (let ((level (+ (vector-ref it 1) 1)))
-        (map (lambda (child) (item child level))
+        (map (lambda (child) (item child level (vector-ref it 3)))
              (seq->list (jolt-seq (nio-files-call "newDirectoryStream" (vector-ref it 0)))))))
     ;; STACK is a list of sibling lists still to visit, innermost first. A file's
     ;; cell is built at once; a directory's listing waits for its rest to be asked for.
@@ -5750,13 +5763,18 @@
             ((null? (car stack)) (walk (cdr stack)))
             (else
              (let ((it (caar stack)) (rest (cons (cdar stack) (cdr stack))))
-               (st-cell (vector-ref it 0)
-                        (if (vector-ref it 2)
-                            (st-lazy (lambda () (walk (cons (nio-unchecked-io (lambda () (children it))) rest))))
-                            (walk rest)))))))
+               (if (eq? (vector-ref it 2) 'loop)
+                   ;; what comes before it is delivered first
+                   (st-lazy (lambda ()
+                              (nio-unchecked-io
+                                (lambda () (jolt-throw (nio-walk-loop-exception (vector-ref it 0)))))))
+                   (st-cell (vector-ref it 0)
+                            (if (vector-ref it 2)
+                                (st-lazy (lambda () (walk (cons (nio-unchecked-io (lambda () (children it))) rest))))
+                                (walk rest))))))))
     (unless (apply nio-files-call "exists" start link-opts)
       (nio-no-such-file (nio-shown start)))
-    (let ((top (item start 0)))
+    (let ((top (item start 0 '())))
       (st-cell start (walk (list (if (vector-ref top 2) (children top) '())))))))
 (define (nio-files-list p)
   (make-stream 'ref (jolt-seq (nio-files-call "newDirectoryStream" p))))
