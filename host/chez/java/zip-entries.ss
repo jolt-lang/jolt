@@ -9,8 +9,13 @@
 (define-record-type zentry
   (fields (mutable name) (mutable xdostime) (mutable crc) (mutable size)
           (mutable csize) (mutable method) (mutable extra) (mutable comment)
-          (mutable mtime))   ; the last-modified FileTime, at its own precision, or #f
-  (nongenerative jolt-zentry-v1))
+          (mutable mtime)    ; the last-modified FileTime, at its own precision, or #f
+          (mutable mode)     ; the Unix mode its archive has for the file, or #f
+          (mutable origin))  ; the zdirent it was read from (zip-file.ss), or #f
+  (nongenerative jolt-zentry-v2)
+  (protocol (lambda (new)
+    (lambda (name xdostime crc size csize method extra comment mtime)
+      (new name xdostime crc size csize method extra comment mtime #f #f)))))
 
 ;; A ZipEntry, a JarEntry or a JarFileEntry: one zentry under each class.
 (define-jhost-tag-pred (zip-entry? t) (and (member t '("zip-entry" "jar-entry" "jar-file-entry")) #t))
@@ -139,6 +144,8 @@
   (let ((copy (make-zentry (zentry-name e) (zentry-xdostime e) (zentry-crc e)
                            (zentry-size e) (zentry-csize e) (zentry-method e)
                            (zentry-extra e) (zentry-comment e) (zentry-mtime e))))
+    (zentry-mode-set! copy (zentry-mode e))
+    (zentry-origin-set! copy (zentry-origin e))
     (zentry-copy-side-data! e copy)
     copy))
 (define (make-zip-entry . args)

@@ -1380,6 +1380,7 @@
 (jch-register-supers! "java.util.zip.ZipInputStream" '("java.util.zip.InflaterInputStream"))
 (jch-register-supers! "java.util.zip.ZipFile" '("java.io.Closeable"))
 ;; the two stream classes ZipFile.getInputStream answers with (ZipFile.java)
+(jch-register-supers! "java.util.zip.ZipFile$ZipEntryIterator" '("java.util.Enumeration" "java.util.Iterator"))
 (jch-register-supers! "java.util.zip.ZipFile$ZipFileInputStream" '("java.io.InputStream"))
 (jch-register-supers! "java.util.zip.ZipFile$ZipFileInflaterInputStream" '("java.util.zip.InflaterInputStream"))
 (jch-register-supers! "java.util.zip.DeflaterOutputStream" '("java.io.FilterOutputStream"))

@@ -554,11 +554,14 @@
                                               (let ((m (jolt-ex-info-record-message v)))
                                                 (if (string? m) m "unreadable entry"))))))))
           (zipdir-entry-bytes d ent)))))
-;; A java.io.FileNotFoundException for a jar path with no such entry, the class
-;; a missing file raises.
+;; Why there is nothing at jar path P, thrown: what is wrong with its archive, or the entry
+;; it does not have, in a JarURLConnection's words.
 (define (jar-path-missing p)
-  (throw-jvm (quote java.io.FileNotFoundException)
-             (string-append p " (No such file or directory)")))
+  (let* ((parts (jar-path-split p)) (jar (jolt-path-normalize (file-url->path (car parts))))
+         (entry (uri-decode-lenient (cdr parts))))
+    (when (string=? entry "") (throw-jvm 'java.io.IOException "no entry name specified"))
+    (unless (string=? (car parts) embedded-archive-name) (zipdir-read jar #f))
+    (throw-jvm 'java.io.FileNotFoundException (string-append "JAR entry " entry " not found in " jar))))
 
 ;; Read a whole file as a bytevector ("" -> empty). Used to slurp boot/stub files.
 (define (read-file-bytes path)
@@ -2458,7 +2461,7 @@
       (else (throw-jvm (quote java.io.IOException)
                        (string-append "protocol doesn't support input: " spec))))))
 ;; An InputStream over the entry a jar path names, as ZipFile.getInputStream
-;; opens it; a path with no such entry is java.io.FileNotFoundException.
+;; opens it.
 (define (jar-path-stream p)
   (let-values (((d ent) (jar-path-entry p)))
     (cond (ent (zipdir-entry-stream-owned d ent))
@@ -3508,14 +3511,6 @@
 ;; catchable as that class, so the caller's fallback never runs.
 (define (slurp-path path . given)
   (io-note-file-read! path)
-  ;; An entry inside a jar has no open to fail, so its absence is still checked
-  ;; here. A path ON DISK is not pre-checked: read-file-bytes-on-disk opens
-  ;; through open-path-guarded, which reports a missing file the same way and
-  ;; also reports the three this used to miss -- a directory, an unreadable
-  ;; file, and an open refused because the process is out of descriptors.
-  (when (and (jar-path? path) (not (jar-path-exists? path)))
-    (throw-jvm (quote java.io.FileNotFoundException)
-               (string-append path " (No such file or directory)")))
   (apply read-file-string path given))
 ;; The content a URL names, as text: a file: URL reads its target from disk (a
 ;; missing file is a FileNotFoundException, as on the JVM); any other protocol has

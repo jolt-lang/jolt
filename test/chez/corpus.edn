@@ -2597,6 +2597,243 @@
   {:suite "host-interop / java.nio.file.Files" :label "a new zip filesystem's archive exists from its opening, and needs its directory" :expected "[22 \"java.nio.file.NoSuchFileException\" \"java.nio.file.NoSuchFileException\"]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) zip (.resolve d \"a.zip\") open (fn [p] (java.nio.file.FileSystems/newFileSystem (java.net.URI/create (str \"jar:\" (.toUri p))) {\"create\" \"true\"})) fails (fn [f] (try (f) (catch Exception e (.getName (class e)))))] (try (with-open [z (open zip)] [(Files/size zip) (fails (fn [] (open (.resolve d \"no/a.zip\")))) (let [seen (atom nil)] (Files/walkFileTree (.getPath z \"/gone\" (make-array String 0)) (reify FileVisitor (visitFileFailed [_ p e] (reset! seen (.getName (class e))) FileVisitResult/CONTINUE))) @seen)]) (finally (Files/deleteIfExists zip) (Files/delete d)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "closing a zip filesystem whose archive was deleted is a NoSuchFileException, and writes nothing" :expected "[[\"java.nio.file.NoSuchFileException\" false nil 0] [\"java.nio.file.NoSuchFileException\" false nil 0] [\"java.nio.file.NoSuchFileException\" false nil 0] \"java.nio.file.FileSystemNotFoundException\"]" :actual "(do (import [java.nio.file Files FileSystems OpenOption] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) zip (.resolve d \"a.zip\") uri (java.net.URI/create (str \"jar:\" (.toUri zip))) open (fn [] (FileSystems/newFileSystem uri {\"create\" \"true\"})) put (fn [z n] (Files/write (.getPath z n (make-array String 0)) (.getBytes \"hi\") (make-array OpenOption 0))) fails (fn [f] (try (f) (catch Exception e (.getName (class e))))) close-deleted (fn [z] (Files/delete zip) [(fails (fn [] (.close z))) (.isOpen z) (.close z) (count (.list (.toFile d)))])] (try [(close-deleted (open)) (close-deleted (doto (open) (put \"/x\"))) (do (with-open [z (open)] (put z \"/x\")) (close-deleted (doto (open) (put \"/y\")))) (fails (fn [] (FileSystems/getFileSystem uri)))] (finally (Files/deleteIfExists zip) (Files/delete d)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "a zip filesystem keeps its entries when another file replaces the archive, and writes them back" :expected "[\"old\" \"old\" \"new\"]" :actual "(do (import [java.nio.file Files FileSystems OpenOption CopyOption StandardCopyOption] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) zip (.resolve d \"a.zip\") junk (.resolve d \"junk\") open (fn [] (FileSystems/newFileSystem (java.net.URI/create (str \"jar:\" (.toUri zip))) {\"create\" \"true\"})) put (fn [z n s] (Files/write (.getPath z n (make-array String 0)) (.getBytes s) (make-array OpenOption 0))) read-entry (fn [z n] (String. (Files/readAllBytes (.getPath z n (make-array String 0)))))] (try (with-open [z (open)] (put z \"/old\" \"old\")) (let [z (open)] (spit (str junk) \"junk\") (Files/move junk zip (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING])) (let [seen (read-entry z \"/old\")] (put z \"/new\" \"new\") (.close z) (with-open [z (open)] [seen (read-entry z \"/old\") (read-entry z \"/new\")]))) (finally (Files/deleteIfExists zip) (Files/deleteIfExists junk) (Files/delete d)))))" :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "changing one file through a zip filesystem leaves the others' permissions, comment, extra field and time alone"
+   :expected "[[\"OWNER_EXECUTE\" \"OWNER_READ\" \"OWNER_WRITE\"] nil \"a comment\" [7 0 2 0 1 2] \"2020-01-02T03:04:07Z\" \"2020-01-02T03:04:07Z\" \"one\" \"two\"]"
+   :actual "(do (import '(java.nio.file Files FileSystems OpenOption Path LinkOption) '(java.nio.file.attribute FileAttribute FileTime PosixFilePermissions)
+            '(java.util.zip ZipEntry ZipFile ZipOutputStream))
+    (let [none (make-array OpenOption 0)
+          at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+          t (FileTime/from (java.time.Instant/parse \"2020-01-02T03:04:07Z\"))
+          zip (Files/createTempFile \"zipfs\" \".zip\" (make-array FileAttribute 0))]
+      (try
+        (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+          (.putNextEntry out (doto (ZipEntry. \"run\") (.setComment \"a comment\") (.setExtra (byte-array [7 0 2 0 1 2])) (.setLastModifiedTime t)))
+          (.write out (.getBytes \"one\"))
+          (.putNextEntry out (ZipEntry. \"plain\"))
+          (.write out (.getBytes \"two\")))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (Files/setAttribute (at fs \"/run\") \"zip:permissions\" (PosixFilePermissions/fromString \"rwx------\") (make-array LinkOption 0)))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (Files/writeString (at fs \"/new\") \"x\" none))
+        (let [seen (with-open [fs (FileSystems/newFileSystem zip)]
+                     [(sort (map str (Files/getAttribute (at fs \"/run\") \"zip:permissions\" (make-array LinkOption 0))))
+                      (Files/getAttribute (at fs \"/plain\") \"zip:permissions\" (make-array LinkOption 0))
+                      (str (Files/getLastModifiedTime (at fs \"/run\") (make-array LinkOption 0)))])]
+          (with-open [z (ZipFile. (.toFile zip))]
+            (let [e (.getEntry z \"run\")
+                  extra (vec (.getExtra e))]
+              [(first seen) (second seen) (.getComment e)
+               (some #(when (= [7 0 2 0 1 2] %) %) (partition 6 1 extra))
+               (str (.getLastModifiedTime e)) (nth seen 2)
+               (slurp (.getInputStream z e)) (slurp (.getInputStream z (.getEntry z \"plain\")))])))
+        (finally (Files/deleteIfExists zip)))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "an entry written again, or copied, in a zip filesystem keeps its permissions and comment, and so does one copied from a ZipFile to a ZipOutputStream"
+   :expected "[[\"rwxr-x---\" \"c\" \"again\"] [\"rwxr-x---\" \"c\" \"again\"] [\"rwxr-x---\" \"c\" \"again\"] [\"rwxr-x---\" \"c\" \"again\"]]"
+   :actual "(do (import '(java.nio.file CopyOption Files FileSystems OpenOption LinkOption) '(java.nio.file.attribute FileAttribute PosixFilePermissions)
+            '(java.util.zip ZipEntry ZipFile ZipOutputStream))
+    (let [none (make-array OpenOption 0)
+          at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+          temp #(Files/createTempFile \"zipfs\" \".zip\" (make-array FileAttribute 0))
+          zip (temp) again (temp)
+          shown (fn [archive n]
+                  [(with-open [fs (FileSystems/newFileSystem archive)]
+                     (some-> (Files/getAttribute (at fs n) \"zip:permissions\" (make-array LinkOption 0)) PosixFilePermissions/toString))
+                   (with-open [z (ZipFile. (.toFile archive))] (.getComment (.getEntry z n)))
+                   (with-open [z (ZipFile. (.toFile archive))] (slurp (.getInputStream z (.getEntry z n))))])]
+      (try
+        (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+          (.putNextEntry out (doto (ZipEntry. \"run\") (.setComment \"c\")))
+          (.write out (.getBytes \"one\")))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (Files/setAttribute (at fs \"run\") \"zip:permissions\" (PosixFilePermissions/fromString \"rwxr-x---\") (make-array LinkOption 0)))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (Files/writeString (at fs \"run\") \"again\" none)
+          (Files/copy (at fs \"run\") (at fs \"copy\") (make-array CopyOption 0)))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (Files/move (at fs \"copy\") (at fs \"moved\") (make-array CopyOption 0))
+          (Files/copy (at fs \"run\") (at fs \"copy\") (make-array CopyOption 0)))
+        (with-open [in (ZipFile. (.toFile zip)) out (ZipOutputStream. (Files/newOutputStream again none))]
+          (doseq [e (enumeration-seq (.entries in))]
+            (.putNextEntry out (ZipEntry. ^ZipEntry e))
+            (.transferTo (.getInputStream in e) out)))
+        [(shown zip \"run\") (shown zip \"copy\") (shown zip \"moved\") (shown again \"run\")]
+        (finally (Files/deleteIfExists zip) (Files/deleteIfExists again)))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a zip filesystem gives the archive it writes the permissions it had, and changes none it may not write to"
+   :expected "[\"rw-r-----\" [true true false [:refused :refused :refused :refused :refused :refused] \"one\"]]"
+   :actual "(do (import '(java.nio.file CopyOption Files FileSystems OpenOption LinkOption ReadOnlyFileSystemException) '(java.nio.file.attribute FileAttribute FileTime PosixFilePermissions)
+            '(java.util.zip ZipEntry ZipOutputStream))
+    (if-not (.contains (.supportedFileAttributeViews (FileSystems/getDefault)) \"posix\")
+      [\"rw-r-----\" [true true false [:refused :refused :refused :refused :refused :refused] \"one\"]]
+      (let [none (make-array OpenOption 0)
+            links (make-array LinkOption 0)
+            at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+            zip (Files/createTempFile \"zipfs\" \".zip\" (make-array FileAttribute 0))
+            mode! #(Files/setPosixFilePermissions zip (PosixFilePermissions/fromString %))]
+        (try
+          (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+            (.putNextEntry out (ZipEntry. \"a\"))
+            (.write out (.getBytes \"one\")))
+          (mode! \"rw-r-----\")
+          (with-open [fs (FileSystems/newFileSystem zip)]
+            (Files/writeString (at fs \"b\") \"two\" none))
+          (let [kept (PosixFilePermissions/toString (Files/getPosixFilePermissions zip links))]
+            (mode! \"r--r-----\")
+            [kept
+             (if (Files/isWritable zip)   ; root may write to it anyway
+               [true true false [:refused :refused :refused :refused :refused :refused] \"one\"]
+               (let [answer (with-open [fs (FileSystems/newFileSystem zip)]
+                              (let [m #(try (%) :taken (catch ReadOnlyFileSystemException _ :refused))]
+                                [(.isReadOnly fs) (.isReadOnly (first (.getFileStores fs))) (Files/isWritable (at fs \"a\"))
+                                 [(m #(Files/writeString (at fs \"c\") \"x\" none))
+                                  (m #(Files/delete (at fs \"nope\")))
+                                  (m #(Files/createDirectory (at fs \"d\") (make-array FileAttribute 0)))
+                                  (m #(Files/copy (at fs \"a\") (at fs \"e\") (make-array CopyOption 0)))
+                                  (m #(Files/setLastModifiedTime (at fs \"a\") (FileTime/fromMillis 0)))
+                                  (m #(Files/newByteChannel (at fs \"a\") #{java.nio.file.StandardOpenOption/WRITE} (make-array FileAttribute 0)))]
+                                 (Files/readString (at fs \"a\"))]))]
+                 answer))])
+          (finally (mode! \"rw-------\") (Files/deleteIfExists zip))))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a zip filesystem refuses an archive with a . or .. step in a name, and knows other names by their path"
+   :expected "[{\"../evil\" \"ZIP file can't be opened as a file system because entry \\\"/../evil\\\" has a '.' or '..' element in its name\", \"a/./c\" \"ZIP file can't be opened as a file system because entry \\\"/a/./c\\\" has a '.' or '..' element in its name\", \"a//..\" \"ZIP file can't be opened as a file system because entry \\\"/a/..\\\" has a '.' or '..' element in its name\", \"./\" \"ZIP file can't be opened as a file system because entry \\\"/.\\\" has a '.' or '..' element in its name\"} [[\"/\" \"/...\" \"/a\" \"/a/..b\" \"/a/b\" \"/abs\" \"/d\" \"/d/e\"] [\"/abs\" \"a//b\" \"/abs2\"]] [\"/abs\" \"a//b\" \"a/..b\" \"x\" \"x\" \"x\"]]"
+   :actual "(do (import '(java.nio.file Files FileSystems FileVisitOption OpenOption) '(java.nio.file.attribute FileAttribute) '(java.util.zip ZipEntry ZipOutputStream ZipFile))
+    (let [none (make-array OpenOption 0)
+          zip (Files/createTempFile \"zipfs\" \".zip\" (make-array FileAttribute 0))
+          at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+          write! (fn [names]
+                   (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+                     (doseq [n names]
+                       (.putNextEntry out (ZipEntry. ^String n))
+                       (when-not (.endsWith ^String n \"/\") (.write out (.getBytes ^String n))))))]
+      (try
+        [(into {} (for [n [\"../evil\" \"a/./c\" \"a//..\" \"./\"]]
+                    (do (write! [\"ok\" n])
+                        [n (try (.close (FileSystems/newFileSystem zip)) :opened
+                                (catch java.util.zip.ZipException e (.getMessage e)))])))
+         (do (write! [\"/abs\" \"a//b\" \"...\" \"a/..b\" \"d//e/\"])
+             (with-open [fs (FileSystems/newFileSystem zip)]
+               [(sort (map str (take 50 (iterator-seq (.iterator (Files/walk (at fs \"/\") 9 (make-array FileVisitOption 0)))))))
+                [(Files/readString (at fs \"/abs\")) (Files/readString (at fs \"a/b\"))
+                 (do (Files/writeString (at fs \"abs2\") \"/abs2\" none) (Files/readString (at fs \"/abs2\")))]]))
+         (do (write! [\"/abs\" \"a//b\" \"a/..b\"])
+             (with-open [fs (FileSystems/newFileSystem zip)] (Files/writeString (at fs \"x\") \"x\" none))
+             (with-open [z (ZipFile. (.toFile zip))]
+               (let [read #(some->> (.getEntry z %) (.getInputStream z) slurp)]
+                 [(read \"abs\") (read \"a/b\") (read \"a/..b\") (read \"x\")
+                  (with-open [fs (FileSystems/newFileSystem zip)] (Files/readString (at fs \"/x\")))
+                  (with-open [fs (FileSystems/newFileSystem zip)] (Files/readString (at fs \"x\")))])))]
+        (finally (Files/deleteIfExists zip)))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a file that is no zip archive is told what is wrong with it when its name says it is one"
+   :expected "[[\"java.util.zip.ZipException\" \"zip END header not found\"] [\"java.util.zip.ZipException\" \"zip END header not found\"] [\"java.nio.file.ProviderNotFoundException\" \"Provider not found\"] [\"java.nio.file.ProviderNotFoundException\" \"Provider not found\"] [\"java.util.zip.ZipException\" \"zip END header not found\"]]"
+   :actual "(do (import '(java.nio.file Files FileSystems) '(java.nio.file.attribute FileAttribute))
+    (let [d (Files/createTempDirectory \"zipfs\" (make-array FileAttribute 0))
+          file (fn [n s] (let [p (.resolve d ^String n)] (spit (.toFile p) s) p))
+          opened (fn [f] (try (.close ^java.io.Closeable (f)) :opened (catch Exception e [(.getName (class e)) (.getMessage e)])))
+          junk (file \"junk.zip\" \"junk\") empty-jar (file \"empty.jar\" \"\") other (file \"junk.bin\" \"junk\")]
+      (try
+        [(opened #(FileSystems/newFileSystem junk)) (opened #(FileSystems/newFileSystem empty-jar {\"create\" \"true\"}))
+         (opened #(FileSystems/newFileSystem other)) (opened #(FileSystems/newFileSystem d))
+         (opened #(FileSystems/newFileSystem (java.net.URI. (str \"jar:\" (.toUri junk))) {}))]
+        (finally (run! #(Files/delete %) [junk empty-jar other d])))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "what a zip filesystem answers for a directory that is written to, for options that do not go together and once it is closed"
+   :expected "[[\"java.nio.file.FileAlreadyExistsException\" \"/d\"] [\"java.nio.file.NoSuchFileException\" \"/d\"] [\"java.lang.IllegalArgumentException\" \"APPEND + TRUNCATE_EXISTING not allowed\"] [\"java.lang.UnsupportedOperationException\" \"'WRITE' not allowed\"] false [\"META-INF/MANIFEST.MF\" \"a\" \"d/\" \"META-INF/\"] [\"/a\" false [\"java.nio.file.ClosedFileSystemException\" nil]]]"
+   :actual "(do (import '(java.nio.file Files FileSystems LinkOption OpenOption StandardOpenOption) '(java.nio.file.attribute FileAttribute) '(java.util.zip ZipFile))
+    (let [d (Files/createTempDirectory \"zipfs\" (make-array FileAttribute 0))
+          zip (.resolve d \"z.zip\")
+          none (make-array OpenOption 0) fas (make-array FileAttribute 0)
+          at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+          m (fn [f] (try (f) :ok (catch Exception e [(.getName (class e)) (.getMessage e)])))
+          fs (FileSystems/newFileSystem zip {\"create\" \"true\"})]
+      (try
+        (Files/writeString (at fs \"a\") \"one\" none)
+        (Files/createDirectory (at fs \"d\") fas)
+        (Files/createDirectory (at fs \"META-INF\") fas)
+        (Files/writeString (at fs \"META-INF/MANIFEST.MF\") \"Manifest-Version: 1.0\\n\" none)
+        (let [answers [(m #(Files/writeString (at fs \"/d\") \"x\" none))
+                       (m #(Files/newByteChannel (at fs \"/d\") #{StandardOpenOption/READ} fas))
+                       (m #(Files/writeString (at fs \"a\") \"x\" (into-array OpenOption [StandardOpenOption/APPEND StandardOpenOption/TRUNCATE_EXISTING])))
+                       (m #(Files/newInputStream (at fs \"a\") (into-array OpenOption [StandardOpenOption/WRITE])))
+                       (Files/isExecutable (at fs \"a\"))]]
+          (.close fs)
+          (conj answers
+                (with-open [z (ZipFile. (.toFile zip))] (mapv str (enumeration-seq (.entries z))))
+                [(str (at fs \"/a\")) (.isReadOnly fs) (m #(Files/exists (at fs \"a\") (make-array LinkOption 0)))]))
+        (finally (Files/deleteIfExists zip) (Files/delete d)))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a channel on an entry of a zip filesystem reads back what it wrote, and is the entry's content once it closes"
+   :expected "[[false 3 false \"abc\"] [\"one\" 6 [6 \"Illegal position -1\"] 2 4 [6 0 2 -1] :unsupported \"abZZef\"] [3 1 \"XbZZef\"] [:not-writable :not-writable :closed] [:null :illegal] [\"rwx------\" \"rwx------\" \"rwx------\" \"rwx------\"]]"
+   :actual "(do (import '(java.nio ByteBuffer) '(java.nio.channels ClosedChannelException NonWritableChannelException) '(java.nio.file Files FileSystems LinkOption OpenOption StandardOpenOption) '(java.nio.file.attribute FileAttribute PosixFilePermissions) '(java.util.zip ZipEntry ZipOutputStream))
+    (let [none (make-array OpenOption 0) fa (make-array FileAttribute 0) lo (make-array LinkOption 0)
+          w StandardOpenOption/WRITE c StandardOpenOption/CREATE
+          zip (Files/createTempFile \"zipfs\" \".zip\" fa)
+          at (fn [fs s] (.getPath ^java.nio.file.FileSystem fs s (make-array String 0)))
+          options (fn [& os] (into-array OpenOption os))
+          bytes-of (fn [s] (ByteBuffer/wrap (.getBytes ^String s)))
+          refused (fn [f] (try (f) :taken
+                            (catch IllegalArgumentException e (or (ex-message e) :illegal)) (catch NullPointerException _ :null)
+                            (catch UnsupportedOperationException _ :unsupported)
+                            (catch NonWritableChannelException _ :not-writable) (catch ClosedChannelException _ :closed)))
+          owner (into-array FileAttribute [(PosixFilePermissions/asFileAttribute (PosixFilePermissions/fromString \"rwx------\"))])]
+      (try
+        (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+          (.putNextEntry out (ZipEntry. \"run\")) (.write out (.getBytes \"one\")))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (let [run (at fs \"run\") mode (fn [s] (PosixFilePermissions/toString (Files/getAttribute (at fs s) \"zip:permissions\" lo)))]
+            [(with-open [ch (Files/newByteChannel (at fs \"new\") (options w c))]
+               (let [before (Files/exists (at fs \"new\") lo) n (.write ch (bytes-of \"abc\")) during (Files/exists (at fs \"new\") lo)]
+                 (.close ch)
+                 [before n during (Files/readString (at fs \"new\"))]))
+             (let [ch (Files/newByteChannel run (options w))
+                   n (.write ch (bytes-of \"abcdef\"))
+                   seen (Files/readString run)
+                   past [(.position (.position ch 99)) (refused #(.position ch -1))]
+                   n2 (do (.position ch 2) (.write ch (bytes-of \"ZZ\")))
+                   at4 (.position ch)
+                   reads [(.size ch) (.read ch (ByteBuffer/allocate 0)) (.read ch (ByteBuffer/allocate 9)) (.read ch (ByteBuffer/allocate 0))]
+                   cut (refused #(.truncate ch 1))]
+               (.close ch)
+               [seen n past n2 at4 reads cut (Files/readString run)])
+             (with-open [ch (Files/newByteChannel run (options StandardOpenOption/APPEND))]
+               (let [end (- (.position ch) 3) n (do (.position ch 0) (.write ch (bytes-of \"X\")))]
+                 (.close ch)
+                 [end n (Files/readString run)]))
+             (let [ch (Files/newByteChannel run none)]
+               [(refused #(.write ch (bytes-of \"x\"))) (do (.close ch) (refused #(.truncate ch 0))) (refused #(.size ch))])
+             [(refused #(Files/newByteChannel run #{nil} fa)) (refused #(Files/newByteChannel run #{LinkOption/NOFOLLOW_LINKS} fa))]
+             (do (Files/createDirectories (at fs \"x/y\") owner) (Files/createFile (at fs \"x/f\") owner)
+                 (.close (Files/newByteChannel (at fs \"x/c\") #{w c} owner))
+                 (mapv mode [\"x\" \"x/y\" \"x/f\" \"x/c\"]))]))
+        (finally (Files/deleteIfExists zip)))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "what a zip filesystem calls the file that an operation missed or found in the way"
+   :expected "[[\"/nope\" \"/nope\" \"/nope\" \"/d/x\" \"/q\" \"/nope\" \"/nope\" \"/nope\" \"nope\" \"nope\"] [\"/d\" \"/d\" \"/d\"] [\"nope\" \"run\"] [\"/d\" \"/d: is a directory\"] [:archive :archive]]"
+   :actual "(do (import '(java.nio.file CopyOption FileAlreadyExistsException Files FileSystemException FileSystems LinkOption NoSuchFileException NotDirectoryException OpenOption StandardOpenOption) '(java.nio.file.attribute FileAttribute) '(java.util.zip ZipEntry ZipOutputStream))
+    (let [none (make-array OpenOption 0) fa (make-array FileAttribute 0) lo (make-array LinkOption 0) cs (make-array CopyOption 0)
+          zip (Files/createTempFile \"zipfs\" \".zip\" fa)
+          write (into-array OpenOption [StandardOpenOption/WRITE])
+          named (fn [c f] (try (f) :done (catch FileSystemException e (if (instance? c e) (ex-message e) (class e)))))]
+      (try
+        (with-open [out (ZipOutputStream. (Files/newOutputStream zip none))]
+          (.putNextEntry out (ZipEntry. \"run\")) (.write out (.getBytes \"one\")) (.putNextEntry out (ZipEntry. \"d/\")))
+        (with-open [fs (FileSystems/newFileSystem zip)]
+          (let [at (fn [s] (.getPath fs s (make-array String 0))) nope (at \"nope\") run (at \"run\") d (at \"d\")]
+            [(mapv #(named NoSuchFileException %)
+                   [#(Files/readString nope) #(Files/delete nope) #(Files/newByteChannel nope write) #(Files/delete (at \"d/x\"))
+                    #(Files/createDirectory (at \"q/r\") fa) #(Files/copy nope d cs) #(Files/move nope d cs)
+                    #(Files/setAttribute nope \"lastModifiedTime\" (java.nio.file.attribute.FileTime/fromMillis 0) lo)
+                    #(Files/size nope) #(Files/getLastModifiedTime nope lo)])
+             (mapv #(named FileAlreadyExistsException %)
+                   [#(Files/createDirectory d fa) #(Files/newByteChannel d write) #(Files/copy run d cs)])
+             (mapv #(named NotDirectoryException %) [#(Files/newDirectoryStream nope) #(Files/newDirectoryStream run)])
+             [(named NoSuchFileException #(Files/readAllBytes d)) (named FileSystemException #(Files/newInputStream d none))]
+             (mapv #(let [m (named NoSuchFileException %)] (if (= m (str zip)) :archive m))
+                   [#(.toRealPath nope lo) #(Files/isSameFile nope run)])]))
+        (finally (Files/deleteIfExists zip)))))"
+   :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "walkFileTree visits files recursively" :expected "2" :actual "(do (import [java.nio.file Files Paths FileVisitResult] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) sub (Files/createDirectory (.resolve d (Paths/get \"s\" (into-array String []))) (into-array FileAttribute [])) cnt (atom 0)] (Files/createFile (.resolve d (Paths/get \"a\" (into-array String []))) (into-array FileAttribute [])) (Files/createFile (.resolve sub (Paths/get \"b\" (into-array String []))) (into-array FileAttribute [])) (Files/walkFileTree d #{} 2147483647 (reify java.nio.file.FileVisitor (preVisitDirectory [_ dir at] FileVisitResult/CONTINUE) (postVisitDirectory [_ dir e] FileVisitResult/CONTINUE) (visitFile [_ f at] (swap! cnt inc) FileVisitResult/CONTINUE) (visitFileFailed [_ f e] FileVisitResult/CONTINUE))) (let [n @cnt] (Files/delete (.resolve sub (Paths/get \"b\" (into-array String [])))) (Files/delete sub) (Files/delete (.resolve d (Paths/get \"a\" (into-array String [])))) (Files/deleteIfExists d) n)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "walk and find that follow links report one that leads back to a directory they are in"
    :expected "[[\"java.nio.file.FileSystemLoopException\" true] [\"java.nio.file.FileSystemLoopException\" true] 2 3 5]"
@@ -2885,6 +3122,22 @@
   {:suite "io / java.net.URL" :label "no protocol throws" :expected "\"no protocol: /some/path/\"" :actual "(try (java.net.URL. \"/some/path/\") (catch java.net.MalformedURLException e (.getMessage e)))" :portability :jvm}
   {:suite "io / java.net.URL" :label "unknown protocol throws" :expected "\"unknown protocol: bogus\"" :actual "(try (java.net.URL. \"bogus://x\") (catch java.net.MalformedURLException e (.getMessage e)))" :portability :jvm}
   {:suite "io / java.net.URL" :label "jar spec is left alone" :expected "\"jar:file:/x!/y\"" :actual "(str (java.net.URL. \"jar:file:/x!/y\"))" :portability :jvm}
+  {:suite "io / java.net.URL" :label "a jar URL that cannot be read says what is wrong with the archive, or which entry it lacks"
+   :expected "[[\"java.util.zip.ZipException\" \"zip END header not found\"] [\"java.util.zip.ZipException\" \"zip file is empty\"] [\"java.io.FileNotFoundException\" \"D/dir.zip (Is a directory)\"] [\"java.nio.file.NoSuchFileException\" \"D/none.zip\"] [\"java.io.FileNotFoundException\" \"JAR entry x y not found in D/ok.zip\"] [\"java.io.IOException\" \"no entry name specified\"] \"ok\"]"
+   :actual "(do (require '[clojure.java.io :as io])
+    (import '(java.net URL) '(java.util.zip ZipEntry ZipOutputStream))
+    (let [d (.toFile (java.nio.file.Files/createTempDirectory \"jar url\" (make-array java.nio.file.attribute.FileAttribute 0)))
+          file #(io/file d %)]
+      (try
+        (spit (file \"junk.zip\") \"junk\") (spit (file \"empty.zip\") \"\") (.mkdir (file \"dir.zip\"))
+        (with-open [out (ZipOutputStream. (io/output-stream (file \"ok.zip\")))]
+          (.putNextEntry out (ZipEntry. \"a b\")) (.write out (.getBytes \"ok\")))
+        (mapv (fn [[f entry]]
+                (try (slurp (URL. (str \"jar:\" (.toURI (file f)) \"!/\" entry)))
+                  (catch java.io.IOException e [(.getName (class e)) (.replace (ex-message e) (str d) \"D\")])))
+              [[\"junk.zip\" \"a\"] [\"empty.zip\" \"a\"] [\"dir.zip\" \"a\"] [\"none.zip\" \"a\"] [\"ok.zip\" \"x%20y\"] [\"ok.zip\" \"\"] [\"ok.zip\" \"a%20b\"]])
+        (finally (run! #(.delete %) (reverse (file-seq d)))))))"
+   :portability :jvm}
   ;; openStream hands back an InputStream — the BYTE half of the io hierarchy —
   ;; so (InputStreamReader. (.openStream u)) is the documented composition and
   ;; works. jolt used to answer a StringReader: content-correct on its own, but an
@@ -9810,6 +10063,48 @@
   {:suite "java.util.zip / ZipFile" :label "the central directory lists every entry with its sizes, CRC and method; getEntry finds a directory by its bare name and answers nil for an absent one" :expected "[6 [[\"hello.txt\" false 8 11 13 3413260315] [\"docs/\" true 8 0 2 0] [\"docs/notes.txt\" false 8 2640 56 1070004331] [\"data/random.bin\" false 8 6000 6005 347092634] [\"empty.txt\" false 8 0 2 0] [\"empty-dir/\" true 8 0 2 0]] \"docs/\" nil \"name\"]" :actual "(with-open [z (java.util.zip.ZipFile. \"test/chez/fixtures/zip/deflated.zip\")] [(.size z) (mapv (fn [e] [(.getName e) (.isDirectory e) (.getMethod e) (.getSize e) (.getCompressedSize e) (.getCrc e)]) (enumeration-seq (.entries z))) (.getName (.getEntry z \"docs\")) (.getEntry z \"nope\") (try (.getEntry z nil) (catch NullPointerException e (.getMessage e)))])" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "getInputStream reads a deflated entry and a stored one; available counts what is left; the entry's stream class is the JDK's" :expected "[[\"hello, zip\\n\" 2640 1070004331] [\"stored\\n\" 3000 367249989] [1020 115 1019 1019 0 -1] [\"java.util.zip.ZipFile$ZipFileInputStream\" 14 102 13 13 0 -1 true false] \"java.util.zip.ZipFile$ZipFileInflaterInputStream\"]" :actual "(let [crc (fn [b] (let [c (java.util.zip.CRC32.)] (.update c b) (.getValue c)))] (with-open [d (java.util.zip.ZipFile. \"test/chez/fixtures/zip/deflated.zip\") s (java.util.zip.ZipFile. (java.io.File. \"test/chez/fixtures/zip/stored.zip\")) m (java.util.zip.ZipFile. \"test/chez/fixtures/zip/mixed.zip\")] [(let [b (.readAllBytes (.getInputStream d (.getEntry d \"docs/notes.txt\")))] [(slurp (.getInputStream d (.getEntry d \"hello.txt\"))) (alength b) (crc b)]) (let [b (.readAllBytes (.getInputStream s (.getEntry s \"b/random.bin\")))] [(slurp (.getInputStream s (.getEntry s \"a.txt\"))) (alength b) (crc b)]) (let [in (.getInputStream m (.getEntry m \"two.txt\"))] [(.available in) (.read in) (.available in) (alength (.readAllBytes in)) (.available in) (.read in)]) (let [in (.getInputStream m (.getEntry m \"one.txt\"))] [(.getName (class in)) (.available in) (.read in) (.available in) (alength (.readAllBytes in)) (.available in) (.read in) (instance? java.io.InputStream in) (instance? java.util.zip.InflaterInputStream in)]) (.getName (class (.getInputStream m (.getEntry m \"two.txt\"))))]))" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "a missing file, a file that is not an archive, a directory, a bad mode and a closed ZipFile each refuse as JDK 21 does; close is idempotent" :expected "[[\"java.nio.file.NoSuchFileException\" \"nope.zip\"] [\"java.util.zip.ZipException\" \"zip END header not found\"] [\"java.io.FileNotFoundException\" \"test (Is a directory)\"] [\"java.lang.IllegalArgumentException\" \"Illegal mode: 0x3\"] [\"java.lang.IllegalStateException\" \"zip file closed\"] [\"java.lang.NullPointerException\" \"charset\"]]" :actual "(let [ex (fn [f] (try (f) (catch Exception e [(.getName (class e)) (.getMessage e)])))] [(ex #(java.util.zip.ZipFile. \"nope.zip\")) (ex #(java.util.zip.ZipFile. \"README.md\")) (ex #(java.util.zip.ZipFile. \"test\")) (ex #(java.util.zip.ZipFile. (java.io.File. \"test/chez/fixtures/zip/stored.zip\") 3)) (let [z (java.util.zip.ZipFile. \"test/chez/fixtures/zip/stored.zip\")] (.close z) (.close z) (ex #(.entries z))) (ex #(java.util.zip.ZipFile. \"test/chez/fixtures/zip/stored.zip\" nil))])" :portability :jvm}
+  {:suite "java.util.zip / ZipFile" :label "entries is an Enumeration and its own Iterator, which gives nothing once the archive is closed"
+   :expected "[[true true [\"a\" \"b\"] [\"a\" \"b\"] false \"java.util.NoSuchElementException\" [] [\"a\" true \"java.lang.IllegalStateException\" \"zip file closed\"]] [true true [\"a\" \"b\"] [\"a\" \"b\"] false \"java.util.NoSuchElementException\" [] [\"a\" true \"java.lang.IllegalStateException\" \"zip file closed\"]]]"
+   :actual "(do (import '(java.util.zip ZipEntry ZipFile ZipOutputStream) '(java.util.jar JarFile) '(java.util Collections Enumeration Iterator))
+    (let [f (java.io.File/createTempFile \"entries\" \".jar\")
+          threw (fn [g] (try (g) (catch Exception e e)))]
+      (try
+        (with-open [out (ZipOutputStream. (java.io.FileOutputStream. f))]
+          (doseq [n [\"a\" \"b\"]] (.putNextEntry out (ZipEntry. ^String n))))
+        (vec (for [open [#(ZipFile. f) #(JarFile. f)]]
+               (let [z ^ZipFile (open) es (.entries z) all (mapv str (enumeration-seq es))]
+                 [(instance? Enumeration es) (instance? Iterator es) all
+                  (mapv str (Collections/list (.entries z)))
+                  (.hasMoreElements es) (.getName (class (threw #(.nextElement es)))) (vec (enumeration-seq es))
+                  (let [es (.entries z) one (str (.next ^Iterator (.asIterator es)))]
+                    (.close z)
+                    (let [e (threw #(.nextElement es))]
+                      [one (.hasMoreElements es) (.getName (class e)) (.getMessage e)]))])))
+        (finally (.delete f)))))"
+   :portability :jvm}
+  {:suite "java.util.zip / ZipFile" :label "of several entries with one name a lookup finds the last, and an entry reads its own bytes"
+   :expected "[[6 \"second\"] [[5 \"first\"] [6 \"second\"]] [6 \"second\"] [[5 \"first\"] [6 \"second\"]] \"second\" \"second\"]"
+   :actual "(do (import '(java.util.zip ZipEntry ZipFile ZipOutputStream) '(java.util.jar JarFile) '(java.nio.file FileSystems Files))
+    (let [f (java.io.File/createTempFile \"dup\" \".jar\")
+          bos (java.io.ByteArrayOutputStream.)]
+      (try
+        (with-open [out (ZipOutputStream. bos)]
+          (doseq [[n s] [[\"dup/1\" \"first\"] [\"dup/2\" \"second\"]]]
+            (.putNextEntry out (ZipEntry. ^String n))
+            (.write out (.getBytes ^String s))))
+        ;; ZipOutputStream writes no name twice, so the second entry is given the first's here
+        (with-open [out (java.io.FileOutputStream. f)]
+          (.write out (.getBytes (.replace (.toString bos \"ISO-8859-1\") \"dup/2\" \"dup/1\") \"ISO-8859-1\")))
+        (letfn [(shown [z e] [(.getSize ^ZipEntry e) (slurp (.getInputStream ^ZipFile z e))])
+                (all [z] (loop [es (.entries ^ZipFile z) acc []]
+                           (if (.hasMoreElements es) (let [e (.nextElement es)] (recur es (conj acc (shown z e)))) acc)))]
+          (conj (into (with-open [z (ZipFile. f)] [(shown z (.getEntry z \"dup/1\")) (all z)])
+                      (with-open [z (JarFile. f)] [(shown z (.getEntry z \"dup/1\")) (all z)]))
+                (slurp (java.net.URL. (str \"jar:\" (.toURI f) \"!/dup/1\")))
+                (with-open [fs (FileSystems/newFileSystem (.toPath f))]
+                  (Files/readString (.getPath fs \"dup/1\" (make-array String 0))))))
+        (finally (.delete f)))))"
+   :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "names decode as UTF-8 through a charset argument; getName and the OPEN_ constants" :expected "[[\"名前/ファイル.txt\" \"plain.txt\"] \"test/chez/fixtures/zip/utf8-name.zip\" 1 4 true true]" :actual "(with-open [z (java.util.zip.ZipFile. \"test/chez/fixtures/zip/utf8-name.zip\" java.nio.charset.StandardCharsets/UTF_8)] [(mapv #(.getName %) (enumeration-seq (.entries z))) (.getName z) java.util.zip.ZipFile/OPEN_READ java.util.zip.ZipFile/OPEN_DELETE (instance? java.io.Closeable z) (instance? java.util.zip.ZipFile z)])" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "getInputStream of an entry from another archive is nil, of nil is NullPointerException, and a closed ZipFile's streams are closed" :expected "[nil \"entry\" \"Stream closed\"]" :actual "(with-open [a (java.util.zip.ZipFile. \"test/chez/fixtures/zip/stored.zip\") b (java.util.zip.ZipFile. \"test/chez/fixtures/zip/mixed.zip\")] [(.getInputStream a (.getEntry b \"two.txt\")) (try (.getInputStream a nil) (catch NullPointerException e (.getMessage e))) (let [z (java.util.zip.ZipFile. \"test/chez/fixtures/zip/mixed.zip\") in (.getInputStream z (.getEntry z \"two.txt\"))] (.close z) (try (.read in) (catch java.io.IOException e (.getMessage e))))])" :portability :jvm}
   {:suite "java.util.zip / ZipFile" :label "an archive with a launcher stub before it or padding after it opens as on the JDK: the central directory is found from the END record, not at the offset it states, and the stub's length is added to every local header" :expected "[[4 [\"a.txt\" \"b/\" \"b/random.bin\" \"empty.txt\"] \"stored\\n\" 3000] [4 \"first, stored\\n\" \"fourth, deflated\\n\" 700]]" :actual "(with-open [p (java.util.zip.ZipFile. \"test/chez/fixtures/zip/prefixed.zip\") q (java.util.zip.ZipFile. \"test/chez/fixtures/zip/padded.zip\")] [[(.size p) (mapv #(.getName %) (enumeration-seq (.entries p))) (slurp (.getInputStream p (.getEntry p \"a.txt\"))) (alength (.readAllBytes (.getInputStream p (.getEntry p \"b/random.bin\"))))] [(.size q) (slurp (.getInputStream q (.getEntry q \"one.txt\"))) (slurp (.getInputStream q (.getEntry q \"four.txt\"))) (.getCompressedSize (.getEntry q \"three.bin\"))]])" :portability :jvm}
@@ -9840,6 +10135,41 @@
       o #(java.io.ByteArrayOutputStream.)]
   [(f (java.util.zip.ZipOutputStream. (o)) 1 5) (f (java.util.zip.ZipOutputStream. (o)) -1 1) (f (java.util.zip.ZipOutputStream. (o)) 0 -1)
    (f (java.util.jar.JarOutputStream. (o)) 1 5) (f (java.util.zip.GZIPOutputStream. (o)) 1 5) (f (java.util.zip.DeflaterOutputStream. (o)) 1 5)])"}
+  {:suite "java.util.zip / ZipOutputStream" :label "ZipOutputStream has the two methods' numbers, as ZipEntry does"
+   :expected "[0 8 0 8 [[\"a\" 0 0]]]"
+   :actual "(do (import (quote (java.util.zip ZipEntry ZipInputStream ZipOutputStream)) (quote (java.util.jar JarEntry JarOutputStream)) (quote (java.io ByteArrayInputStream ByteArrayOutputStream)))
+    (let [b (ByteArrayOutputStream.)]
+      (with-open [out (ZipOutputStream. b)]
+        (.setMethod out ZipOutputStream/STORED)
+        (.putNextEntry out (doto (ZipEntry. \"a\") (.setSize 0) (.setCrc 0))))
+      [ZipOutputStream/STORED ZipOutputStream/DEFLATED JarOutputStream/STORED JarEntry/DEFLATED
+       (with-open [in (ZipInputStream. (ByteArrayInputStream. (.toByteArray b)))]
+         (vec (for [e (take-while some? (repeatedly #(.getNextEntry in)))] [(.getName e) (.getMethod e) (.getSize e)])))]))"
+   :portability :jvm}
+  {:suite "java.util.zip / ZipOutputStream" :label "a name or comment that the archive's charset does not have is refused, not written with a question mark"
+   :expected "[[:illegal true] [:illegal true] \"é\"]"
+   :actual "(do (import '(java.util.zip ZipEntry ZipInputStream ZipOutputStream) '(java.io ByteArrayInputStream ByteArrayOutputStream) '(java.nio.charset Charset UnmappableCharacterException))
+    (let [latin1 (Charset/forName \"ISO-8859-1\")
+          refused (fn [f] (try (f) :taken (catch IllegalArgumentException e [:illegal (instance? UnmappableCharacterException (ex-cause e))])))
+          b (ByteArrayOutputStream.)]
+      [(let [out (ZipOutputStream. (ByteArrayOutputStream.) latin1)] (refused #(.putNextEntry out (ZipEntry. \"日本\"))))
+       (let [out (ZipOutputStream. (ByteArrayOutputStream.) latin1)] (refused #(.setComment out \"日本\")))
+       (do (with-open [out (ZipOutputStream. b latin1)] (.putNextEntry out (ZipEntry. \"é\")))
+           (with-open [in (ZipInputStream. (ByteArrayInputStream. (.toByteArray b)) latin1)] (.getName (.getNextEntry in))))]))"
+   :portability :jvm}
+  {:suite "java.util.zip / ZipOutputStream" :label "an entry's extra bytes are written as they are, but for a Zip64 or a timestamp block"
+   :expected "[[1 2 3] [9 9 1 0 7 1 2] [9 9 1 0 7] [10 0 1 0 5]]"
+   :actual "(do (import '(java.util.zip ZipEntry ZipFile ZipOutputStream) '(java.io File FileOutputStream))
+    (let [f (File/createTempFile \"extra\" \".zip\")
+          given [[1 2 3] [9 9 1 0 7 1 2] [9 9 1 0 7 1 0 2 0 5 5 85 84 1 0 0] [10 0 1 0 5]]]
+      (try
+        (with-open [out (ZipOutputStream. (FileOutputStream. f))]
+          (doseq [[i x] (map-indexed vector given)]
+            (.putNextEntry out (doto (ZipEntry. (str i)) (.setTime 1700000000000) (.setExtra (byte-array x))))))
+        (with-open [z (ZipFile. f)]
+          (mapv (fn [i] (mapv #(bit-and % 255) (.getExtra (.getEntry z (str i))))) (range (count given))))
+        (finally (.delete f)))))"
+   :portability :jvm}
   {:suite "java.util.zip / ZipEntry" :label "setTime keeps the milliseconds, setLastModifiedTime answers the FileTime, an unset time is -1 and null, and the size, CRC-32 and method setters check their arguments" :expected "[1600000000123 1600000000123 [-1 nil] 1600000001234 1600000001234 [\"java.lang.IllegalArgumentException\" \"invalid entry size\"] [\"java.lang.IllegalArgumentException\" \"invalid entry crc-32\"] [\"java.lang.IllegalArgumentException\" \"invalid compression method\"] 1600000001000 0 8]" :actual "(let [ex (fn [f] (try (f) nil (catch Exception e [(.getName (class e)) (.getMessage e)]))) e (doto (java.util.zip.ZipEntry. \"t\") (.setTime 1600000000123)) u (java.util.zip.ZipEntry. \"u\") f (doto (java.util.zip.ZipEntry. \"f\") (.setLastModifiedTime (java.nio.file.attribute.FileTime/fromMillis 1600000001234))) x (doto (java.util.zip.ZipEntry. \"x\") (.setExtra (byte-array [85 84 5 0 1 1 16 94 95])))] [(.getTime e) (.toMillis (.getLastModifiedTime e)) [(.getTime u) (.getLastModifiedTime u)] (.getTime f) (.toMillis (.getLastModifiedTime f)) (ex #(.setSize u -1)) (ex #(.setCrc u -1)) (ex #(.setMethod u 3)) (.getTime x) java.util.zip.ZipEntry/STORED java.util.zip.ZipEntry/DEFLATED])" :portability :jvm}
   {:suite "java.util.zip / ZipEntry" :label "setLastModifiedTime answers the entry, so a call chains; setTime, setSize, setCrc, setMethod, setExtra and setComment answer nothing" :expected "[\"x\" 1600000001234 [nil nil nil nil nil nil]]" :actual "(let [e (java.util.zip.ZipEntry. \"x\") r (.setLastModifiedTime e (java.nio.file.attribute.FileTime/fromMillis 1600000001234))] [(.getName r) (.getTime r) [(.setTime e 1600000000000) (.setSize e 1) (.setCrc e 1) (.setMethod e 8) (.setExtra e (byte-array 0)) (.setComment e \"c\")]])" :portability :jvm}
   {:suite "java.util.zip / Deflater" :label "the ByteBuffer overloads: setInput takes the buffer's remaining bytes and advances its position as they are consumed, deflate and inflate fill the buffer's remaining room and advance its position by what came out" :expected "[true true 0 true 480 25 true true 8]" :actual "(let [data (.getBytes (apply str (repeat 40 \"byte buffer \")) \"UTF-8\") d (java.util.zip.Deflater.) in (java.nio.ByteBuffer/wrap data) out (java.nio.ByteBuffer/allocate 1024)] (.setInput d in) (.finish d) (let [n (.deflate d out) rem-in (.remaining in) fin (.finished d) _ (.end d) i (java.util.zip.Inflater.) back (java.nio.ByteBuffer/allocate 1024)] (.flip out) (.setInput i out) (let [m (.inflate i back) consumed (.position out) done (.finished i)] (.end i) [(pos? n) (= n (.position out)) rem-in fin m consumed done (= (seq data) (take m (seq (.array back)))) (.deflate (doto (java.util.zip.Deflater.) (.setInput (byte-array 0)) .finish) (java.nio.ByteBuffer/allocate 8) java.util.zip.Deflater/NO_FLUSH)])))" :portability :jvm}

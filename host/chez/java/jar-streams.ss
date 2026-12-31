@@ -199,5 +199,7 @@
 
 (reg-ctor! '("JarInputStream" "java.util.jar.JarInputStream") make-jar-input-stream)
 (reg-ctor! '("JarOutputStream" "java.util.jar.JarOutputStream") make-jar-output-stream)
+(register-class-statics! "java.util.jar.JarOutputStream"
+  (list (cons "STORED" (->num 0)) (cons "DEFLATED" (->num 8))))
 (jch-register-supers! "java.util.jar.JarInputStream" '("java.util.zip.ZipInputStream"))
 (jch-register-supers! "java.util.jar.JarOutputStream" '("java.util.zip.ZipOutputStream"))
