@@ -102,7 +102,7 @@
    "max" {:call "jolt-n-max" :value "jolt-max"
           :dbl "flmax" :lng "jolt-l-max" :bd "jbd-max"
           :arg1-identity? true :num-result? true :num-args? true :pure? true}
-   "abs" {:num-result? true :num-args? true :pure? true}  ; overlay fn, not a native op
+   "abs" {:num-result? true :num-args? true :pure? true}  ; a var the runtime defines, not a native op
    ;; no :bd — there is no jbd-mod. The bigdec kind is only assigned to quot/rem
    ;; (passes.numeric bd-result-kind), so a "jbd-mod" here never reached emission;
    ;; it did reach registry-emitted-names, reserving a name nothing defines and

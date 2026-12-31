@@ -1,5 +1,5 @@
 ;; clojure.core — collection tier, part 3 (canonical Clojure ports: find,
-;; merge-with, memoize, get-in/assoc-in/update-in, comp, transduce/into,
+;; merge-with, memoize, assoc-in/update-in, comp, transduce/into,
 ;; and the JVM-shape stubs). Continues 21-coll.clj; same constraints.
 ;; (key/val/group-by/frequencies live in 20-coll.clj.)
 
@@ -124,23 +124,11 @@
                    (reduce merge-entry (or m1 {}) (seq m2)))]
       (reduce merge2 maps))))
 
-;; The not-found value get-in and req! pass to get: an object no collection
-;; holds, so a present-but-nil (or present-but-empty) value is told from a
-;; missing key. An empty map will not do — {} is one shared value, so a key
-;; mapped to an empty map read as missing.
+;; The not-found value req! passes to get: an object no collection holds, so a
+;; present-but-nil (or present-but-empty) value is told from a missing key. An empty
+;; map will not do — {} is one shared value, so a key mapped to an empty map read as
+;; missing.
 (def ^:private absent-sentinel (atom nil))
-
-(defn get-in
-  ([m ks] (reduce get m (jolt.host/seq-walk-source ks)))
-  ([m ks not-found]
-   (let [sentinel absent-sentinel]
-     (loop [m m ks (seq ks)]
-       (if ks
-         (let [nxt (get m (first ks) sentinel)]
-           (if (identical? sentinel nxt)
-             not-found
-             (recur nxt (next ks))))
-         m)))))
 
 (defn req!
   "Returns the value mapped to key k in map m, like `get`, but throws

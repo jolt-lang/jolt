@@ -722,7 +722,6 @@
                 (fold-left (lambda (mm p) (%r-jolt-assoc1 mm (car p) (cdr p))) m (jrec-ext-pairs ext))))
           (let ((fk (vector-ref fkeys i)))
             (loop (+ i 1) (if (eq? fk drop-k) m (%r-jolt-assoc1 m fk (jrec-field-ref r i)))))))))
-(define %r-jolt-dissoc jolt-dissoc)
 (define %r-jolt-dissoc2 jolt-dissoc2)
 ;; One key's step, keeping the record's metadata on what it answers -- the
 ;; record, or the map a field's removal downgrades it to -- as defrecord's
@@ -755,13 +754,12 @@
         (if (eq? r coll) (jrec-copy coll) r))))
 (define (jrec-dissoc-many coll ks)
   (cond ((jrec-plain? coll) (jrec-dissoc-fold coll ks))
+        ;; the first key alone: what the type's without answers may be another map
         ((jrec-cl coll "without")
-         => (lambda (m) (fold-left (lambda (c k) (jolt-invoke m c k)) coll ks)))
+         => (lambda (m) (fold-left jolt-dissoc2 (jolt-invoke m coll (car ks)) (cdr ks))))
         ((jrec-record? coll) (jrec-dissoc-fold coll ks))
         (else (jolt-dissoc-throw coll))))
-;; dissoc-override keeps jolt-dissoc's fixed arities, so a non-record receiver
-;; reaches the array-map fast path without a rest list.
-(set! jolt-dissoc (dissoc-override jrec? jrec-dissoc-many %r-jolt-dissoc))
+(register-dissoc-arm! jrec? jrec-dissoc-many)
 (set! jolt-dissoc2
   (lambda (coll k)
     (if (jrec? coll)

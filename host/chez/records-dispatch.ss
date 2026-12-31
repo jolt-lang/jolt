@@ -2247,7 +2247,9 @@
 ;; seq of a type that reduces some other way (its own reduce, a CollReduce impl,
 ;; its iterator), and any other COLL as it is.
 (define (seq-walk-source coll)
-  (if (or (jrec? coll) (jreify? coll) (user-coll-reduce coll)) (jolt-seq coll) coll))
+  (cond ((and (pvec? coll) (not jolt-reduce-ext)) coll)     ; the usual one, told by one test
+        ((or (jrec? coll) (jreify? coll) (user-coll-reduce coll)) (jolt-seq coll))
+        (else coll)))
 (def-var! "jolt.host" "seq-walk-source" seq-walk-source)
 ;; set's: the reference's set runs an IReduceInit's own reduce, and else walks
 ;; the seq (reduce1).
