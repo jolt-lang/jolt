@@ -7,7 +7,7 @@
   these during its walk; the infer-coupled user call probes (re-inference) stay in
   the inferencer."
   (:require [clojure.string :as str]
-            [jolt.host :refer [var-redefined?]]
+            [jolt.passes.outcomes :refer [taken-by]]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer [kinds-of nilable? strip-nilable decl-of]]
             [jolt.passes.types.signatures :refer [domain-at callable]]))
@@ -57,8 +57,8 @@
 ;;           a protocol the op goes through can be extended to the argument, or
 ;;           the call sits inside a try that catches what it throws (a thrown?
 ;;           assertion, a probe for the exception).
-;;   :lint   not a mistake at all, only advice (a dead type hint), printed only
-;;           under JOLT_CHECK.
+;;   :lint   not a mistake at all, only advice (a dead type hint, or a call a macro
+;;           made, see level-at), printed only under JOLT_CHECK.
 ;;
 ;; Each domain is checked against the runtime by `make rettype`: every call it
 ;; calls an :error has to throw on representative values.
@@ -83,11 +83,25 @@
        (not (and (= :const (get node :op)) (number? (get node :val))
                  (== (get node :val) (get node :val))))))
 
-(defn- emit-diag! [env level m]
-  (swap! (get env :diags) conj (assoc m :level level)))
-
-;; A proven violation inside a catching try is someone testing for the throw.
-(defn proven-level [env] (if (get env :caught?) :warn :error))
+;; A proven violation inside a catching try is someone testing for the throw. A macro can
+;; ask at run time what it was handed, and call a fn of its choosing on the rest: one that
+;; logs an exception or a format string makes (if (instance? Throwable x) (format 42)
+;; (format x 42)) of a call that is right when x is a string. So a call a macro made
+;; (:by-macro, analyzer made-from), in an arm of an `if` it made of the same form and that
+;; nothing settles (:chosen-by, jolt.passes.types infer-if), is no mistake of the program.
+(defn- level-at [level env node]
+  (let [made (get node :by-macro)]
+    (cond (and made (= made (get env :chosen-by))) :lint
+          (and (= :error level) (get env :caught?)) :warn
+          :else level)))
+(defn emit-diag!
+  "Conj the diagnostic M, of LEVEL but for where its call NODE stands (level-at), into
+  env's diags cell."
+  [env level node m]
+  (let [made (get node :by-macro)]
+    (swap! (get env :diags) conj
+           (assoc m :level (level-at level env node)
+                    :pos (or (get node :pos) (when (map? made) made))))))
 
 (defn- nan-beside? [sig i args arg-types]
   (and (get sig :nan?)
@@ -99,54 +113,62 @@
 (defn outside? [t takes]
   (let [ks (kinds-of t)] (not (or (k/overlap? ks takes) (zero? ks)))))
 
+(defn- fn-name [fnode]
+  (let [n (get fnode :ns) nm (get fnode :name)]
+    (if (or (nil? n) (= "clojure.core" n)) nm (str n "/" nm))))
+
+;; What a local's type comes from, when that is an earlier call it was handed to, which
+;; can be some way from the one at fault.
+(defn- whence [node tenv]
+  (when-let [[fnode pos] (when (= :local (get node :op)) (taken-by tenv (get node :name)))]
+    (when-let [line (get pos :line)]
+      (str " (line " line (if fnode (str " passes it to `" (fn-name fnode) "`)") " calls it)")))))
+
 (defn- finding
-  "What is wrong with argument I of a call of the fn SIG describes, given the DOMAIN of
-  its position: [level, the type at fault, what to say of the argument], or nil."
-  [sig domain args arg-types i env]
+  "What is wrong with argument I of the call C, given the DOMAIN of its position: [level,
+  the type at fault, what to say of the argument], or nil."
+  [{:keys [sig args]} domain arg-types i tenv]
   (let [t (nth arg-types i) dt (decl-of t) takes (get domain :kinds)]
     (cond
       (outside? t takes)
-      (let [is (str " is " (type-name t) ", so this ")]
+      (let [is (str " is " (type-name t) (whence (nth args i) tenv) ", so this ")]
         (cond
           (nan-beside? sig i args arg-types)
           [:warn t (str is "throws unless another argument is NaN")]
           (get domain :unless)
           [:warn t (str is "call throws unless " (get domain :unless) " is extended to it")]
-          :else [(proven-level env) t (str is "call always throws")]))
+          :else [:error t (str is "call always throws")]))
       (and dt (outside? dt takes))
       [:warn dt (str " is hinted as " (type-name dt) "; if the hint is right this call always throws")]
       :else nil)))
 
-(defn- fn-name [fnode]
-  (let [n (get fnode :ns) nm (get fnode :name)] (if (= "clojure.core" n) nm (str n "/" nm))))
-
 (defn check-invoke
-  "Conj a leveled diagnostic (see levels above) into env's diags cell for each
-  argument of a call of the library fn FNODE names, whose signature is SIG, that is of
-  no kind its position takes. ARG-TYPES is the vector of inferred argument types; POS
-  is the call form's source offset, carried into each diagnostic. A program that
-  defines the fn anew takes what it likes."
-  [sig fnode args arg-types pos env]
+  "Conj a leveled diagnostic (see levels above) into env's diags cell for each argument
+  of the call C that is of no kind its position takes. C is {:sig :fnode :args :node}:
+  the signature of the library fn, the node naming it, its arguments and the call.
+  ARG-TYPES is the vector of inferred argument types, and TENV what is known of the
+  locals there."
+  [{:keys [sig fnode args node] :as c} arg-types tenv env]
   (let [n (count args)]
     (loop [i 0]
       (when (< i n)
         (let [domain (domain-at sig i n)
-              [level t is] (when domain (finding sig domain args arg-types i env))]
-          (when (and level (not (var-redefined? nil (get fnode :ns) (get fnode :name))))
-            (emit-diag! env level
-                        {:op (get fnode :name) :argpos i :type (type-name t) :pos pos
+              [level t is] (when domain (finding c domain arg-types i tenv))]
+          (when level
+            (emit-diag! env level node
+                        {:op (get fnode :name) :argpos i :type (type-name t)
                          :msg (str "`" (fn-name fnode) "` requires " (get domain :need) ", but "
                                    (arg-phrase i (nth args i)) is)})))
         (recur (inc i))))))
 
 (defn check-callee
-  "Calling a value proven not to be a function: :error (or :warn when caught)."
-  [callee-node callee-t pos env]
+  "The call C of a value proven not to be a function: :error (or :warn when caught)."
+  [{:keys [fnode node]} callee-t tenv env]
   (when (outside? callee-t (get callable :kinds))
-    (emit-diag! env (proven-level env)
-                {:op :call :type (type-name callee-t) :pos pos
+    (emit-diag! env :error node
+                {:op :call :type (type-name callee-t)
                  :msg (str "cannot call " (type-name callee-t)
-                           (let [d (arg-desc callee-node)] (if d (str " " d) ""))
+                           (let [d (arg-desc fnode)] (if d (str " " d) "")) (whence fnode tenv)
                            " as a function, so this call always throws")})))
 
 (defn register-user-fn!

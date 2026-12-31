@@ -722,6 +722,19 @@
 (ok "nor does a rebound identical? condp tests with"
     (jolt= (ev "(with-redefs [identical? (fn [_ _] true)] ((fn [x] (condp identical? x 1.5 (* x x) :no)) \"s\"))")
            (keyword #f "no")))
+;; Two tests can say it together. An fl op takes what it is handed without a look, so
+;; it goes by native ops only, which with-redefs does not reach; number? is no such op.
+(ok "two native tests make a flonum together"
+    (has? (emitf "u" "(fn* ([x] (if (and (or (double? x) (nil? x)) (pos? x)) (* x x) 0.0)))") "(#3%fl* x x)"))
+(for-each (lambda (src) (ok (string-append "a fn that can be rebound says nothing: " src) (has? (emitf "u" src) "(jolt-n* ")))
+  '("(fn* ([x] (if (and (or (double? x) (string? x)) (number? x)) (* x x) 0.0)))"
+    "(fn* ([x] (if (and (or (double? x) (nil? x)) (not (coll? x)) (number? x)) (* x x) 0.0)))"
+    "(fn* ([x] (let [n? (number? x)] (if (and (or (double? x) (nil? x)) n?) (* x x) 0.0))))"))
+(ok "a rebound number? does not hand a string to an fl op"
+    (jolt= (ev "(with-redefs [number? (fn [_] true)]
+                  (try ((fn [x] (if (and (or (double? x) (string? x)) (number? x)) (* x 2.0) :no)) \"abcdefgh\")
+                       (catch ClassCastException _ :cast)))")
+           (keyword #f "cast")))
 
 
 ;; --- ^double let/loop hints (jolt-3h7.3). The JVM does not convert a hinted

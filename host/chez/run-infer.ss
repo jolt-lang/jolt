@@ -384,6 +384,22 @@
        (diags "(let [f (fn [x] (reduce (fn [a _] (+ a x)) 0 []))] (f \"s\"))" #f) 0)
 (gate-check "a local fn that throws first is not reported"
        (diags "(let [f (fn [x] (do (throw (ex-info \"no\" {})) (inc x)))] (f \"s\"))" #f) 0)
+(gate-check "a local fn that goes on for ever first is not reported"
+       (diags "(let [f (fn [x c] (if c (loop [] (recur)) (inc x)))] (f \"s\" true))" #f) 0)
+(gate-check "...nor one that takes the argument in one branch only"
+       (diags "(let [f (fn [x c] (if c (inc x) (str x)))] (f \"s\" true))" #f) 0)
+(gate-check "one that takes it in every branch is"
+       (diags "(let [f (fn [x c] (if c (inc x) (dec x)))] (f \"s\" true))" #f) 1)
+(gate-check "...or in every branch that does not throw"
+       (diags "(let [f (fn [x c] (if c (inc x) (throw (ex-info \"no\" {}))))] (f \"s\" true))" #f) 1)
+(gate-check "...or on the first round of a recur"
+       (diags "(let [f (fn [n acc] (if (zero? n) acc (recur (dec n) (* acc n))))] (f \"s\" 1))" #f) 1)
+(gate-check "...or by way of another local fn"
+       (diags "(let [g (fn [y] (inc y)) f (fn [x] (g x))] (f \"s\"))" #f) 1)
+(gate-check "...or as what a caught error rethrown leaves"
+       (diags "(let [f (fn [x] (try (inc x) (catch Exception e (throw e))))] (f \"s\"))" #f) 1)
+(gate-check "of two params of one name the body sees the last"
+       (diags "(let [f (fn [x x] (inc x))] (f \"s\" 1))" #f) 0)
 (gate-check "a closure's own name is not the outer fn it shadows"
        (diags "(let [g (fn [x] (+ x 1))] (g 0) (mapv (fn g [x] (if (string? x) 1 (g \"a\"))) [1]))" #f) 0)
 
@@ -447,6 +463,29 @@
   '("(reduce + 0 5)" "(into [] 5)" "(mapv inc 5)" "(run! prn 5)" "(reduce (fn [a x] a) 0 5)"
     "(mapv (fn [x] x) 5)" "(try (subs 5 1) (catch Exception e nil))"
     "(mapv (fn [s] (inc s)) [\"a\" \"b\"])"))
+;; A macro can ask at run time what it was handed. The arm it writes for the other answer
+;; is no call of the program's, whose own is right when x is a format string.
+(for-each (lambda (src) (jolt-compile-eval src "user"))
+  '("(defmacro ck-log [x & more] `(let [x# ~x] (if (instance? Throwable x#) [x# (format ~@more)] (format x# ~@more))))"
+    "(defmacro ck-long [x y] `(if (string? ~x) 0 (long ~y)))"
+    "(defmacro ck-both [x y] `(do (format ~y) (if (string? ~x) 0 1)))"))
+(gate-check "a call a macro made, in an arm it chooses at run time, is only advice"
+            (lv "(fn [x] (ck-log x 42))") "0/0/1")
+(gate-check "...so is a cast" (lv "(fn [x] (ck-long x \"a\"))") "0/0/1")
+(gate-check "...and under a try" (lv "(fn [x] (try (ck-log x 42) (catch Exception e 1)))") "0/0/1")
+(gate-check "...and by what a call before it took" (lv "(fn [x y] (inc y) (ck-log x y))") "0/0/1")
+(gate-check "an arm that never runs says nothing" (lv "(fn [x] (ck-log (str x) 42))") "0/0/0")
+(gate-check "...and the other one always does"    (lv "(fn [x] (ck-log 5 42))") "1/0/0")
+(gate-check "...as does what a macro makes of no `if`" (lv "(fn [x] (ck-both x 42))") "1/0/0")
+(lv-rows "1/0/0"
+  '("(fn [x] (when x (inc \"a\")))" "(fn [x] (when x (-> \"a\" inc)))" "(fn [x] (when x (->> \"a\" inc)))"
+    ;; the program names the fn that these call
+    "(fn [x] (cond-> 5 x first))" "(fn [x] (cond-> 5 x (first)))" "(fn [x] (some-> x str inc))"
+    "(fn [x] (if x (ck-both x 42) 1))" "(fn [x] (when x (ck-both x 42)))"))
+(gate-check "what a macro is handed is the program's, however often it writes it"
+            (lv "(fn [x] (ck-log x (str (inc \"a\"))))") "2/0/0")
+(gate-check "...and so is a collection of a doseq"
+            (lv "(fn [xs] (doseq [x xs y 5] (println x y)))") "2/0/0")
 (define (msg-of src) (jolt-get (jolt-nth (check-form U (anode src) #f) 0) (kw "msg")))
 (gate-check "the message says what the fn requires and what it was handed"
   (msg-of "(subs 5 1)")
@@ -487,6 +526,91 @@
 (gate-check "merge into nil is the other map" (ret-of "(:a (merge nil {:a 1}))") (kw "num"))
 (gate-check "update of a key nil has hands the fn nil"
        (lv "(let [m (update nil :a identity)] (inc (:a m)))") "1/0/0")
+
+;; --- what a call says of its arguments by answering ------------------------------
+;; The code after (inc x) runs only if x is a number.
+(lv-rows "1/0/0"
+  '("(fn [x] (let [y (inc x)] (count x)))" "(fn [x] (do (inc x) (count x)))"
+    "(fn [x] (inc x) (count x))" "(fn [x] (count x) (inc x))" "(fn [x] (subs x 1) (inc x))"
+    ;; whichever of two arguments goes first
+    "(fn [x] (+ (inc x) (count x)))" "(fn [x] [(inc x) (count x)])" "(fn [x] {:a (inc x) :b (count x)})"
+    "(fn [x] #{(inc x) (count x)})" "(fn [x f] (f (inc x) (count x)))" "(fn [x o] (.foo o (inc x) (count x)))"
+    "(fn [x] (String. (inc x) (count x)))"
+    ;; what a test took
+    "(fn [x] (if (pos? x) (count x) 0))" "(fn [x] (if (pos? x) 0 (count x)))"
+    "(fn [x] (when (and (pos? x) (seq x)) 1))" "(fn [x y] (when (and (pos? x) y) (count x)))"
+    "(fn [x y] (when (and y (pos? x)) (count x)))" "(fn [x] (let [p (pos? x)] (if p (count x) 0)))"
+    "(fn [x] (< x 10) (count x))"
+    ;; an arm that throws does not come back
+    "(fn [x] (when-not (string? x) (throw (ex-info \"\" {}))) (inc x))"
+    "(fn [x] (assert (string? x)) (inc x))" "(fn [x] {:pre [(string? x)]} (inc x))"
+    "(fn [x c] (if c (inc x) (throw (ex-info \"\" {}))) (count x))"
+    ;; nor does an if whose arms both took it
+    "(fn [x c] (if c (inc x) (dec x)) (count x))" "(fn [x c] (when (if c (inc x) (dec x)) (count x)))"
+    "(fn [x c] (cond c (inc x) (nil? c) (dec x) :else (* x 2)) (count x))"
+    ;; tries
+    "(fn [x] (try (inc x) (finally (println 1))) (count x))" "(fn [x] (try 1 (finally (inc x))) (count x))"
+    "(fn [x] (try (inc x) (catch Exception e (throw e))) (count x))"
+    "(fn [x] (try (inc x) (catch Exception e (dec x))) (count x))"
+    ;; loops
+    "(fn [x] (loop [i 0] (when (< i x) (recur (inc i)))) (count x))" "(fn [x] (loop [i (inc x)] i) (count x))"
+    "(fn [x] (dotimes [i x] (println i)) (first x))"
+    ;; through another name for the value
+    "(fn [x] (let [y x] (inc y)) (count x))" "(fn [x] (let [y x] (inc x) (count y)))"
+    "(fn [x] (let [y x] (inc y) (count x)))" "(fn [x] (let [y x z y] (inc z)) (count x))"
+    ;; a cast, a call of it, one through it, a method of it, and a closure made after
+    "(fn [x] (long x) (count x))" "(fn [f] (f 1) (inc f))" "(fn [x] (deref x) (inc x))"
+    "(fn [x] (inc x) (fn [] (count x)))" "(fn [x] (def y (inc x)) (count x))"
+    "(fn [x] (.foo x) (if (nil? x) (inc \"dead\") (count 5)))"
+    ;; by way of a local fn
+    "(fn [x] (let [f (fn [y] (inc y))] (f x) (count x)))"))
+(lv-rows "0/0/0"
+  '("(fn [x c] (if c (inc x) 0) (count x))" "(fn [x c] (when c (inc x)) (count x))"
+    "(fn [x] (try (inc x) (catch Exception e 0)) (count x))"
+    "(fn [x] (try 1 (catch Exception e (inc x))) (count x))"
+    "(fn [x] (try (inc x) (catch Exception e (count x))))"
+    "(fn [x] (try (inc x) (finally (count x))))"
+    "(fn [x] (fn [] (inc x)) (count x))" "(fn [x] (mapv (fn [_] (inc x)) [1]) (count x))"
+    "(fn [x] (delay (inc x)) (count x))" "(fn [x] (min x 1) (count x))" "(fn [x] (+ x) (count x))"
+    "(fn [x] (nth x 0 nil) (inc x))" "(fn [x] (map inc x) (inc x))" "(fn [x] (reduce + 0 x) (inc x))"
+    ;; nil is as good a collection as any
+    "(fn [x] (when x (inc x)) (count x))" "(fn [x] (or (nil? x) (inc x)) (count x))"
+    "(fn [x] (when (and (some? x) (pos? x)) 1) (count x))"
+    ;; another local of the same name
+    "(fn [x] (let [x 5] (inc x)) (count x))" "(fn [x] (loop [x 5] (inc x)) (count x))"
+    "(fn [x] (let [y 1 x y] (inc x)) (count x))" "(fn [x] (inc x) (let [x \"a\"] (count x)))"
+    "(fn [x] (inc x) (fn [x] (count x)))" "(fn [x] (inc x) (loop [x \"a\"] (count x)))"
+    "(fn [x] (inc x) (letfn [(x [] 1)] (x)))" "(fn [x y] (let [y x] (inc y)) (count y))"
+    ;; a round that goes on need not be the last
+    "(fn [x] (loop [i 0] (if (zero? i) (recur (inc x)) i)) (count x))"
+    ;; a lazy seq's body may run again, its captures gone
+    "(fn [x] (inc x) (lazy-seq (count x)))"))
+(gate-check "the message says where the value was taken for one"
+  (msg-of "(fn [x]\n  (inc x)\n  (count x))")
+  "`count` requires a countable collection, but argument 1 (`x`) is a number (line 2 passes it to `inc`), so this call always throws")
+(gate-check "...by its full name when it is another namespace's"
+  (msg-of "(fn [x]\n  (clojure.string/trim x)\n  (inc x))")
+  "`inc` requires a number, but argument 1 (`x`) is nil, a string, a record or an object (line 2 passes it to `clojure.string/trim`), so this call always throws")
+(gate-check "...or called"
+  (msg-of "(fn [f]\n  (f 1)\n  (inc f))")
+  "`inc` requires a number, but argument 1 (`f`) is a keyword, a symbol, a vector, a map, a set, a function, a record or an object (line 2 calls it), so this call always throws")
+(gate-check "...and nothing of a call before a test that says more"
+  (msg-of "(fn [x]\n  (name x)\n  (if (string? x)\n    (inc x) 0))")
+  "`inc` requires a number, but argument 1 (`x`) is a string, so this call always throws")
+
+;; An op over a flonum and any other number answers a flonum.
+(gate-check "times a flonum is a flonum" (ret-of "(* x 1.5)") (kw "double"))
+(gate-check "...on either side" (ret-of "(/ 1.0 x)") (kw "double"))
+(gate-check "...or anywhere among them" (ret-of "(+ x y 1.0 z)") (kw "double"))
+(gate-check "...and what is made of it" (ret-of "(inc (* 2 (- x 1.5)))") (kw "double"))
+(gate-check "times an integer is a number" (ret-of "(* x 2)") (kw "num"))
+(gate-check "max answers one of its arguments" (ret-of "(max x 1.5)") (kw "num"))
+(gate-check "one flonum is not two operands" (ret-of "(+ x)") (kw "any"))
+(gate-check "a number after inc took it" (ret-of "(do (inc x) x)") (kw "num"))
+(gate-check "...and a flonum when it was a flonum or a string"
+  (ret-of "(let [y (if x 1.5 \"a\")] (inc y) y)") (kw "double"))
+(gate-check "a record after a method of a nilable one"
+  (same-type? "(let [y (if x \"a\" nil)] (.length y) y)" "\"a\"") #t)
 
 ;; What a test proves of a local the walk has no type for, and of a local fn.
 (gate-check "a caught exception a test proves a string is one"

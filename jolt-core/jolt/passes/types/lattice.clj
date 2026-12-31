@@ -281,6 +281,10 @@
     (and (vec-type? a) (vec-type? b))
     (mk-items (join-t (velem a) (velem b)) (bit-or (kinds-of a) (kinds-of b)))
     (and (set-type? a) (set-type? b)) (mk-set (join-t (selem a) (selem b)))
+    ;; one type variable, known in A and B to be of some kinds (constraint/bounded)
+    (and (some? (get a :var)) (= (get a :var) (get b :var)))
+    (let [ks (bit-or (kinds-of a) (kinds-of b))]
+      (if (= ks k/all) (dissoc a :kinds) (assoc a :kinds ks)))
     :else (from-kinds (bit-or (kinds-of a) (kinds-of b)))))
 (defn join [a b] (join-t a b))
 (def type-depth 4)

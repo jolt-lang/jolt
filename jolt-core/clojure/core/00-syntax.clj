@@ -1176,19 +1176,20 @@
        (let [~bind (first ~ps)]
          ~(comprehension-chain mods `(do ~k-form ~plain-next) plain-next nil)))))
 
-;; the walk for binding group idx, with the groups after it nested in its body
-(defn- doseq-group [groups idx body]
+;; the walk for binding group idx, with the groups after it nested in its body. AT, the
+;; metadata of the doseq form, says the seq of each collection is the program's call.
+(defn- doseq-group [groups idx body at]
   (let [g (nth groups idx)
         bind (nth g 0)
         mods (nth g 2)
         k-form (if (= idx (dec (count groups)))
                  `(do ~@body nil)
-                 (doseq-group groups (inc idx) body))
+                 (doseq-group groups (inc idx) body at))
         sv (fresh-sym) cv (fresh-sym) iv (fresh-sym) ev (fresh-sym) ps (fresh-sym)
         nx (fresh-sym)]
     ;; loop*, marked as standing for the doseq itself: the reference's doseq IS
     ;; this loop, where jolt's answers nil after it (jolt.analyzer *objx*)
-    `(~(with-meta 'loop* {:jolt/up-context true}) [~sv (seq ~(nth g 1))]
+    `(~(with-meta 'loop* {:jolt/up-context true}) [~sv ~(with-meta `(seq ~(nth g 1)) at)]
        (when ~sv
          (let [~cv (__chunk-vec ~sv)]
            (if ~cv
@@ -1201,7 +1202,7 @@
 (defmacro doseq [bindings & body]
   (comprehension-assert-args &form bindings)
   (if (seq bindings)
-    `(do ~(doseq-group (for-parse-groups bindings 0 []) 0 body) nil)
+    `(do ~(doseq-group (for-parse-groups bindings 0 []) 0 body (meta &form)) nil)
     `(do ~@body)))
 
 ;; when-let must live in this (early) tier, not 30-macros with its if-let/if-some/

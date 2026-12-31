@@ -103,4 +103,42 @@
 (gate-check "a record is of its class" (folds-to "(let [r (->R 1.0)] (instance? R r))") #t)
 (gate-check "...and of no other record's" (folds-to "(let [r (->R 1.0)] (instance? A r))") #f)
 
+;; What a test proves reaches the fl ops too, where the code is linked: number? of a
+;; flonum or nil leaves the flonum. A build that calls through vars (--no-direct-link)
+;; has only been told so, by a fn with-redefs can replace, so there an fl op takes the
+;; value through a cast, as it does any operand typed by what a call answered.
+(evals "(defrecord Other [v])") (evals "(declare mk)")
+(define claims
+  (map (lambda (s) (list (car s) (anode (cdr s))))
+       '(("mk" . "(def mk (fn [] (->R 1.5)))")
+         ("times" . "(def times (fn [] (* (:k (mk)) 2.0)))")
+         ("less" . "(def less (fn [] (< (:k (mk)) 2.0)))")
+         ("held" . "(def held (fn [] (let [k (:k (mk))] (* k k))))")
+         ("arm" . "(def arm (fn [c] (* (if c (:k (mk)) 1.0) 2.0)))")
+         ("some-k" . "(def some-k (fn [a] (let [y (:k (m a))] (if (number? y) (* y 2.0) :no))))"))))
+(define (emitted name) (emit (run-passes (cadr (assoc name claims)) (make-analyze-ctx "user") U)))
+(wp-infer! U (apply jolt-vector (anode "(defprotocol P (m [x]))") na nb (map cadr claims)))
+(set-direct-link-flag! #t)
+(for-each (lambda (name)
+            (let ((e (emitted name)))
+              (gate-check (string-append "linked, takes the flonum as it is: " name)
+                (and (or (gate-sub? e "fl*") (gate-sub? e "fl<")) (not (gate-sub? e "flonum?"))) #t)))
+          '("times" "less" "held" "arm" "some-k"))
+(set-direct-link-flag! #f)
+(for-each (lambda (c) (built (emitted (car c)))) claims)
+(gate-check "through vars"
+            (evals "(= [3.0 true 2.25 3.0 2.0 :no]
+                       [(times) (less) (held) (arm true) (some-k (->A 5)) (some-k (->B 5))])") #t)
+(for-each
+  (lambda (call)
+    (gate-check (string-append "a rebound fn answers no flonum: " call)
+      (evals (string-append "(with-redefs [mk (constantly (->Other \"abcdefgh\"))]
+                               (try " call " (catch ClassCastException _ :cast)))"))
+      (keyword #f "cast")))
+  '("(times)" "(less)" "(held)" "(arm true)"))
+(gate-check "nor does a rebound test make one of nil"
+  (evals "(with-redefs [number? (constantly true)] (try (some-k (->B 5)) (catch NullPointerException _ :npe)))")
+  (keyword #f "npe"))
+(gate-check "a rebound fn answers another number" (evals "(with-redefs [mk (constantly (->Other 3))] (times))") 6.0)
+
 (gate-summary "narrow")

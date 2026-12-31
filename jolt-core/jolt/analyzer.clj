@@ -852,8 +852,21 @@
 (defn- case-arm [form node]
   (if (and (= :throw (get node :op)) (not= "do" (head-name form))) (assoc node :case-arm true) node))
 
+;; What a macro made has no position of its own, but for the expansion itself, which has
+;; the call's (:made in env, analyze-macro-call). Its node says which written form it is
+;; made from. The checker holds a program to the calls it wrote, and which of a macro's
+;; own a run gets to is the macro's to say (jolt.passes.types.check level-at).
+(defn- made-from [env form node]
+  (if (and (form-line form) (not (identical? form (:made env))))
+    node
+    (assoc node :by-macro (or (get node :pos) (current-form-position) true))))
+;; A call of a fn the macro names, (clojure.core/format x). In the (inc x) that -> makes
+;; of inc the program names the fn, and the call is as good as written.
+(defn- made-call [env head form node]
+  (if (and (form-sym? head) (form-sym-ns head)) (made-from env form node) node))
+
 ;; 2 or 3 argument forms only (spec 03-special-forms X1)
-(defn- analyze-if [ctx items env]
+(defn- analyze-if [ctx form items env]
   (when (or (< (count items) 3) (> (count items) 4))
     (analysis-error :analyze/invalid-if
                     (if (< (count items) 3)
@@ -862,9 +875,9 @@
   (let [benv (assoc env :cx (or (:here env) :expression))
         case? (marked? items :jolt/case)
         arm (fn [form] (let [n (analyze ctx form benv)] (if case? (case-arm form n) n)))]
-    (if-node (analyze ctx (nth items 1) env)
-             (arm (nth items 2))
-             (if (> (count items) 3) (arm (nth items 3)) (const nil)))))
+    (made-from env form (if-node (analyze ctx (nth items 1) env)
+                                 (arm (nth items 2))
+                                 (if (> (count items) 3) (arm (nth items 3)) (const nil))))))
 
 (defn- analyze-throw [ctx form items env]
   (let [env (if (wraps? (:here env) :throw) (wrapper-env ctx form env) env)]
@@ -1046,7 +1059,7 @@
                (if-let [made (form-replayed-const form)]
                  (analyze ctx made env)
                  (analyze-quote ctx items env)))
-   "if"      (fn [ctx _ _ items env] (analyze-if ctx items env))
+   "if"      (fn [ctx _ form items env] (analyze-if ctx form items env))
    "do"      (fn [ctx _ _ items env] (analyze-do ctx items env))
    "throw"   (fn [ctx _ form items env] (analyze-throw ctx form items env))
    "def"     (fn [ctx _ _ items env] (analyze-def ctx items env))
@@ -1481,7 +1494,9 @@
                                clojure.core/loop clojure.core/letfn}
                             (macro-symbol ctx head))
          _ (when (and ebox (not own-sf?)) (reset! ebox [(form-sym-name head) form]))
-         node (analyze ctx expanded env)
+         ;; one with a position of its own is an argument the macro handed back
+         made? (= (form-position form) (form-position expanded))
+         node (analyze ctx expanded (if made? (assoc env :made expanded) env))
          _ (when ebox (reset! ebox prev))]
     (stamp-def ctx env form node)))
 
@@ -1580,7 +1595,7 @@
   (let [node (coerce-node (:kind cast) (analyze ctx (second items) env)
                           (:cast-fn cast))
         p (form-position form)]
-    (if p (assoc node :pos p) node)))
+    (made-call env (first items) form (if p (assoc node :pos p) node))))
 
 ;; :inline metadata on a var (alter-meta!/definline/defn attr-map): a direct
 ;; call through the var is replaced by the form its inline fn returns for the
@@ -1615,7 +1630,7 @@
           args (mapv #(analyze ctx % env) (rest items))
           n (static-invoke ctx f args env head)
           p (or (form-position form) (current-form-position))]
-      (if p (assoc n :pos p) n))))))
+      (made-call env head form (if p (assoc n :pos p) n)))))))
 
 ;; Interop by the head's shape, or nil when it is an ordinary call. Only for a
 ;; head no local shadows.

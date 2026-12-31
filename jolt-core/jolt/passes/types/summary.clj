@@ -1,50 +1,27 @@
 (ns jolt.passes.types.summary
   "Constrained function summaries for jolt.passes.types: what a fn literal
   returns in terms of its arguments' types, built once with a type variable per
-  param and instantiated at each direct call, plus the requirements its body
-  provably places on them. The inference walk calls in here; nothing here
+  param and instantiated at each direct call, plus the kinds of value its body
+  provably takes for each. The inference walk calls in here; nothing here
   recurses into it except through the infer fn it is handed."
-  (:require [jolt.passes.types.check :refer [type-name outside?]]
+  (:require [jolt.passes.types.check :refer [type-name outside? emit-diag!]]
             [jolt.passes.types.constraint :as c]
             [jolt.passes.loop-vars :refer [once-per-nest]]
-            [jolt.passes.types.signatures :refer [domain-at callable]]
             [jolt.passes.types.lattice :refer [join erase-decl]]))
-
-;; A requirement is an argument a library fn takes only some kinds of value for, or a
-;; callee, that the body hands over on every run that returns or throws past it: the
-;; call is not under a branch, a nested fn, a catching try or a node this pass does not
-;; know (:summary-conditional?), and what it hands over is the param itself. It is
-;; [type mask param-index]. A domain a program can widen, or one a NaN beside the
-;; argument suspends, requires nothing (jolt.passes.types.signatures).
-(defn collect-requirements! [call arg-types callee-t env]
-  (when (and (:summary? env) (not (:summary-conditional? env)))
-    (let [sig (:sig call) n (count arg-types)
-          require! (fn [t domain]
-                     (let [argpos (get (:summary-params env) (:var t))]
-                       (when (and (some? argpos) domain (not (:unless domain)))
-                         (swap! (:requirements env) conj [t (:kinds domain) argpos]))))]
-      (require! callee-t callable)
-      (when (and sig (not (:nan? sig)))
-        (reduce-kv (fn [_ i t] (require! t (domain-at sig i n))) nil arg-types)))))
 
 (defn- instantiate-summary [state summary]
   (c/instantiate state
                  {:forall (:forall summary)
-                  :type {:arrow (:params summary) :ret (:ret summary)
-                         :requires (:requires summary)}}))
+                  :type {:arrow (:params summary) :ret (:ret summary)}}))
 
-(defn- report-rejection! [env pos argpos t fnode]
+(defn- report-rejection! [env node argpos t]
   (when (get env :checking?)
-    (let [var? (= :var (get fnode :op))
-          fname (str (get fnode :ns) "/" (get fnode :name))]
-      (swap! (get env :diags) conj
-             {:op (if var? :user-call :local-call) :argpos argpos :type (type-name t)
-              :level (if (get env :caught?) :warn :error) :pos pos
-              :msg (if var?
-                     (str "argument " (inc argpos) " to `" fname "` is "
-                          (type-name t) ", which its body provably rejects")
-                     (str "argument " (inc argpos) " to a local function is "
-                          (type-name t) ", which its body provably rejects"))}))))
+    (let [fnode (get node :fn) var? (= :var (get fnode :op))]
+      (emit-diag! env :error node
+                  {:op (if var? :user-call :local-call) :argpos argpos :type (type-name t)
+                   :msg (str "argument " (inc argpos) " to "
+                             (if var? (str "`" (get fnode :ns) "/" (get fnode :name) "`") "a local function")
+                             " is " (type-name t) ", which its body provably rejects")}))))
 
 ;; Both types are sound for the call, so the one under the other is kept; of two
 ;; that do not compare, the summary's, which saw the arguments.
@@ -52,12 +29,15 @@
   (let [joined (join summary fallback)]
     (if (= joined summary) fallback summary)))
 
+;; does a param taking what DOMAIN says, or anything for nil, take no value of type T?
+(defn- refuses? [domain t] (and (some? domain) (outside? t (get domain :kinds))))
+
 (defn call-result
-  "The type of a direct call to a fn with SUMMARY given its ARG-TYPES, no less
-  precise than FALLBACK (what the call types as without the summary). An
+  "The type of the call NODE, a direct one to a fn with SUMMARY, given its ARG-TYPES,
+  no less precise than FALLBACK (what the call types as without the summary). An
   argument the body provably rejects is reported, and the call keeps FALLBACK:
   the diagnostic is the finding, not a type for code past it."
-  [summary arg-types env pos fnode fallback]
+  [summary arg-types env node fallback]
   ;; a caller's ^String is its own contract, and no proof for the callee
   (let [arg-types (mapv erase-decl arg-types)
         state (get env :cstate)
@@ -66,15 +46,12 @@
     (if (not= (count params) (count arg-types))
       fallback
       (let [unified (mapv (fn [p a] (c/unify state p a)) params arg-types)
-            conflict (first (keep-indexed (fn [i u] (when (= :none u) i)) unified))
-            rejected (if (some? conflict)
-                       [conflict (nth arg-types conflict)]
-                       (some (fn [[t takes argpos]]
-                               (let [actual (c/resolve-type state t)]
-                                 (when (outside? actual takes) [argpos actual])))
-                             (:requires instantiated)))]
-        (if rejected
-          (do (report-rejection! env pos (nth rejected 0) (nth rejected 1) fnode) fallback)
+            rejected (first (keep-indexed
+                              (fn [i t]
+                                (when (or (= :none (nth unified i)) (refuses? (nth (:takes summary) i) t)) i))
+                              arg-types))]
+        (if (some? rejected)
+          (do (report-rejection! env node rejected (nth arg-types rejected)) fallback)
           (precise-result (c/ground state (:ret instantiated)) fallback))))))
 
 ;; One fixed arity, no rest param and no hint of any kind: a hint is a contract
@@ -94,30 +71,33 @@
               (empty? (get a :phints))
               (empty? (get a :uphints))))))
 
+;; What the body says of its params by answering (jolt.passes.outcomes) is what it
+;; takes for them: a run handed anything else throws. Only a run that goes on for ever
+;; need not get that far, and the facts of one already allow for it (types infer-if).
+;; They hold of the first run through the body, so of the arguments, even for a param
+;; that a recur rebinds.
+
 (defn build
   "{:summary s :node node'} for an eligible fn literal NODE, or nil. The body is
   inferred with a fresh type variable per param; INFER-FN gives a param that a
-  recur or self-call rebinds none, so nothing is said of it."
+  recur or self-call rebinds none. INFER-FN answers [ret-type node' facts]. A summary's
+  :takes has a domain (jolt.passes.types.signatures) for each param, or nil."
   ([infer-fn node tenv env] (build infer-fn node tenv env false))
   ([infer-fn node tenv env allow-named?]
    (when (eligible-fn? node allow-named?)
      (let [params (get (first (get node :arities)) :params)
            state (get env :cstate)
            vars (once-per-nest env node #(mapv (fn [_] (c/fresh-var state)) params))
-           param-pos (into {} (map-indexed (fn [i t] [(:var t) i]) vars))
-           requirements (atom [])
-           sub (assoc env :summary? true :summary-conditional? false
-                      :summary-params param-pos :requirements requirements)
-           result (infer-fn node {:seeds vars :runs? true} tenv sub)
-           generalized (c/generalize state tenv
-                                     {:arrow vars :ret (nth result 0)
-                                      :requires @requirements})
+           [ret node' facts] (infer-fn node {:seeds vars} tenv (assoc env :summary? true))
+           generalized (c/generalize state tenv {:arrow vars :ret ret})
            t (:type generalized)]
        {:summary {:forall (:forall generalized)
                   :params (:arrow t)
                   :ret (:ret t)
-                  :requires (:requires t)}
-        :node (nth result 1)}))))
+                  ;; of two params of one name the body sees the last
+                  :takes (vec (map-indexed (fn [i p] (when-not (some #{p} (subvec params (inc i))) (get facts p)))
+                                           params))}
+        :node node'}))))
 
 (defn collect-defs!
   "Summarize each def in SPEC (jolt.passes.types.program/wp-specializable) whose

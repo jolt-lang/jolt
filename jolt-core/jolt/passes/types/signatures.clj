@@ -26,7 +26,8 @@
   A domain is {:kinds mask :need what the message says it requires}, and maybe
     :unless the protocol by which a program can make the call accept some other kind
     :upto   the most arguments it holds for"
-  (:require [jolt.op-registry :as op-registry]
+  (:require [jolt.host :refer [var-redefined?]]
+            [jolt.op-registry :as op-registry]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer
              [kinds-of from-kinds within-kinds? join or-nil strip-nilable
@@ -365,15 +366,23 @@
    "jolt-unchecked-float" "unchecked-float"})
 
 ;; --- reading them --------------------------------------------------------------
+;; A program can def a library fn anew, and what that one takes is its own business.
+(defn core-fn
+  "The name of the clojure.core fn that FNODE, a call's callee, is, or nil."
+  [fnode]
+  (when (and (= :var (get fnode :op)) (= "clojure.core" (get fnode :ns)))
+    (let [nm (get fnode :name)] (when-not (var-redefined? nil "clojure.core" nm) nm))))
 (defn signature
-  "The signature of the fn FNODE, a call's callee, names, or nil."
+  "The signature of the fn that FNODE, a call's callee, is, or nil."
   [fnode]
   (when (= :var (get fnode :op))
-    (case (get fnode :ns)
-      "clojure.core" (get core (get fnode :name))
-      "clojure.string" (get string-fns (get fnode :name))
-      "clojure.set" (get set-fns (get fnode :name))
-      nil)))
+    (let [ns (get fnode :ns) nm (get fnode :name)
+          row (case ns
+                "clojure.core" (get core nm)
+                "clojure.string" (get string-fns nm)
+                "clojure.set" (get set-fns nm)
+                nil)]
+      (when (and row (not (var-redefined? nil ns nm))) row))))
 
 (defn domain-at
   "The domain of argument I of a call of N arguments to the fn SIG describes, or nil
@@ -385,6 +394,14 @@
               (< i (count (get sig :takes))) (nth (get sig :takes) i)
               :else (get sig :rest))]
       (when (<= n (get d :upto n)) d))))
+
+(defn takes-at
+  "The kinds of value argument I of a call of N arguments to the fn SIG describes has to be
+  of for the call to answer, or nil when it may be anything: a domain a program can widen,
+  or one a NaN beside the argument suspends, settles nothing."
+  [sig i n]
+  (when-not (get sig :nan?)
+    (let [d (domain-at sig i n)] (when-not (get d :unless) (get d :kinds)))))
 
 (defn answer
   "The type of a call of the fn SIG describes, by its arguments' types ATS."

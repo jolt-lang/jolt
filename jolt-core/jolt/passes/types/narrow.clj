@@ -7,8 +7,8 @@
   (:require [jolt.ir :refer [map-ir-children]]
             [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer [kinds-of nilable? restrict type-depth]]
-            [jolt.passes.outcomes :refer [branches class-test]]
-            [jolt.passes.types.constraint :refer [var-type?]]
+            [jolt.passes.outcomes :refer [class-test spread typed-by]]
+            [jolt.passes.types.constraint :refer [bounded var-type?]]
             [jolt.passes.types.records :refer [class-ctor-key record-type-from-entry]]))
 
 (defn- settled
@@ -48,17 +48,17 @@
 (defn pure-node? [n] (let [op (get n :op)] (or (= op :const) (= op :local))))
 
 ;; Flow-sensitive narrowing: a branch of an `if` knows how its test came out, and so
-;; what kinds the locals it asked about can be there. A nilable record then
-;; bare-indexes its field reads and a double unboxes.
+;; what kinds the locals it asked about can be there, and code after a call knows what
+;; the call took. A nilable record then bare-indexes its field reads and a double unboxes.
 
 (def ^:private fn-kind (k/mask :fn))
-;; A value of type CUR where a test proved it of the kinds in MASK, or nil when no
-;; value of CUR is. A local fn is known by its summary, which no test adds to. A type
-;; variable stands for what each caller passes, which says more than what a test
-;; rules out: it gives way only to a scalar.
+;; A value of type CUR where it proved to be of the kinds in MASK, or nil when no value
+;; of CUR is. A local fn is known by its summary, which that adds nothing to. A type
+;; variable stands for what each caller passes, so it stays, one of those kinds, but
+;; where that is all there is to know.
 (defn- of-kinds [cur mask]
   (cond (:fn-scheme cur) (when (k/overlap? mask fn-kind) cur)
-        (and (var-type? cur) (k/overlap? mask k/user)) cur
+        (var-type? cur) (bounded cur mask)
         :else (restrict cur mask)))
 ;; ...and where FACT (jolt.passes.outcomes) holds of it. An instance of a record's class
 ;; is that record.
@@ -69,21 +69,17 @@
           (or (:fn-scheme t) (some? (get t :type)) (not (k/overlap? (kinds-of t) (kinds-of ct)))) nil
           :else ct)))
 
-;; TENV where FACTS hold of its locals, or nil when they cannot, so that a branch under
-;; them never runs.
-(defn- refined [tenv facts shapes]
+(defn refined
+  "TENV where FACTS (jolt.passes.outcomes) hold of its locals, or nil when they cannot, so
+  that a branch under them never runs."
+  [tenv facts shapes]
   (when facts
     (reduce-kv (fn [te nm fact]
                  (let [cur (get te nm :any) t (narrowed cur fact shapes)]
                    (cond (nil? t) (reduced nil)
                          (= t cur) te
-                         :else (assoc te nm t))))
-               tenv facts)))
-(defn if-narrow
-  "[then-tenv else-tenv] for an `if` on TEST: TENV with what each outcome says of the
-  locals the test asks about, or nil for a branch that never runs."
-  [test tenv shapes]
-  (let [[t f] (branches tenv test)] [(refined tenv t shapes) (refined tenv f shapes)]))
+                         :else (typed-by (assoc te nm t) nm (get fact :by)))))
+               tenv (spread tenv facts))))
 
 ;; --- declared ^Record params ------------------------------------------------
 ;; A ^Record hint the program wrote (:uphints) is a declaration, not a proof:
@@ -95,7 +91,7 @@
 ;;
 ;;   (if (jolt.host/rec-type? p "app.core.Point") body plain-body)
 ;;
-;; The then-branch PROVES p is that record (if-narrow), so it keeps the bare slot
+;; The then-branch PROVES p is that record (refined), so it keeps the bare slot
 ;; reads, devirtualized protocol calls and ^double field arithmetic the hint was
 ;; there for; the else-branch is the plain body (below). When inference
 ;; already proves the argument (a whole-program seed, a spliced call with a

@@ -1,35 +1,54 @@
 (ns jolt.passes.outcomes
-  "What an expression coming out true, or false, says of the locals it asks about:
-  where (string? x) is true x is a string, and where (nil? x) is false x is not nil.
-  An arm of an `if` is typed under what its test says (jolt.passes.types.narrow,
-  jolt.passes.numeric).
+  "What running an expression says of the locals it mentions.
+
+  Coming out true or false, it says what it asked: where (string? x) is true x is a
+  string, and where (nil? x) is false x is not nil. An arm of an `if` is typed under
+  what its test says (jolt.passes.types.narrow, jolt.passes.numeric). And by answering
+  at all, a call of a library fn says that its arguments were of the kinds the fn takes:
+  after (inc x) x is a number, and what runs next is typed knowing it (jolt.passes.types).
 
   FACTS are {local fact}, and nil for an outcome that never comes. A fact is the kinds
   of value (jolt.passes.types.kinds) the local can be of there, {:kinds mask}, with
   :class the full name of the class it is an instance of when k/classes has no row for
-  it, as when the program defines it."
+  it, as when the program defines it, and :by [fnode pos] when a call at POS says so by
+  taking it, FNODE naming the fn, or nil for a call of the local itself."
   (:require [jolt.ir :refer [letrec?]]
-            [jolt.passes.types.kinds :as k]))
+            [jolt.op-registry :as op-registry]
+            [jolt.passes.types.kinds :as k]
+            [jolt.passes.types.signatures :refer [core-fn signature takes-at]]))
 
-(defn- both
-  "What holds where A and B both came."
+(defn- meet
+  "What facts F and G say together, or nil when no value is of both: why it is so is
+  what the narrower says."
+  [f g]
+  (let [ks (bit-and (get f :kinds) (get g :kinds))
+        [near far] (if (= ks (get f :kinds)) [f g] [g f])
+        class (or (get near :class) (get far :class))]
+    (when-not (zero? ks)
+      (cond-> (assoc near :kinds ks) class (assoc :class class)))))
+(defn both
+  "What holds where A and B both do, or nil when they cannot."
   [a b]
-  (when (and a b)
-    (reduce-kv (fn [m nm f]
-                 (let [g (get m nm) ks (if g (bit-and (get f :kinds) (get g :kinds)) (get f :kinds))]
-                   (if (zero? ks) (reduced nil) (assoc m nm (assoc (merge g f) :kinds ks)))))
-               a b)))
-(defn- either
-  "What holds where one of A and B came."
+  (cond
+    (or (nil? a) (nil? b)) nil
+    (empty? a) b
+    :else (reduce-kv (fn [m nm f]
+                       (let [g (get m nm) fact (if g (meet f g) f)]
+                         (if fact (assoc m nm fact) (reduced nil))))
+                     a b)))
+(defn either
+  "What holds where one of A and B does."
   [a b]
   (cond
     (nil? a) b
     (nil? b) a
     :else (reduce-kv (fn [m nm f]
-                       (let [g (get b nm) ks (when g (bit-or (get f :kinds) (get g :kinds)))]
-                         (cond (or (nil? g) (= ks k/all)) m
-                               (= (get f :class) (get g :class)) (assoc m nm (assoc f :kinds ks))
-                               :else (assoc m nm {:kinds ks}))))
+                       (let [g (get b nm) ks (if g (bit-or (get f :kinds) (get g :kinds)) k/all)]
+                         (if (= ks k/all)
+                           m
+                           (assoc m nm (reduce (fn [fact k] (let [v (get f k)]
+                                                              (if (and v (= v (get g k))) (assoc fact k v) fact)))
+                                               {:kinds ks} [:class :by])))))
                      {} a)))
 
 ;; --- what one local says of another ---------------------------------------------------
@@ -41,20 +60,29 @@
 ;;   :tests  {local [facts facts]}  its value is a test's, and says this when it is true
 ;;                                  and this when it is false
 ;;   :fns    {local name}           it holds the core fn NAME, one condp tests with
+;;   :by     {local [fnode pos]}    its type comes from the call that took it (a fact's :by)
 ;;   :names  the names all of that mentions
+;;   :native?  only a native op says anything (native-only)
 ;;
-;; Facts name roots; `branches` spreads each over the locals that hold the same value.
+;; Facts name roots; `spread` gives each to the locals that hold the same value.
 ;; A name bound again is another local, so binding it drops what mentions it.
+(def native-only
+  "The :known a pass starts with when what it learns is compiled in without a check. A
+  native op alone is believed then, one called without a look at its var: with-redefs can
+  put any fn under the name of another."
+  {:native? true})
 (defn- root [known nm] (get (get known :same) nm nm))
 
 (defn- forget [known nm]
   (if-not (contains? (get known :names) nm)
     known
-    {:same (reduce-kv (fn [m a r] (if (or (= a nm) (= r nm)) m (assoc m a r))) {} (get known :same))
-     :tests (reduce-kv (fn [m a [t f]] (if (= a nm) m (assoc m a [(dissoc t nm) (dissoc f nm)])))
-                       {} (get known :tests))
-     :fns (dissoc (get known :fns) nm)
-     :names (disj (get known :names) nm)}))
+    (assoc known
+           :same (reduce-kv (fn [m a r] (if (or (= a nm) (= r nm)) m (assoc m a r))) {} (get known :same))
+           :tests (reduce-kv (fn [m a [t f]] (if (= a nm) m (assoc m a [(dissoc t nm) (dissoc f nm)])))
+                             {} (get known :tests))
+           :fns (dissoc (get known :fns) nm)
+           :by (dissoc (get known :by) nm)
+           :names (disj (get known :names) nm))))
 
 ;; KNOWN with V kept of the local NM under K, which mentions the locals NMS too.
 (defn- keep-of [known k nm v nms]
@@ -65,11 +93,16 @@
   "The name of the clojure.core fn the node F is, or nil. instance? as a value is a fn of
   the host's."
   [f]
-  (when (= :var (get f :op))
-    (case (get f :ns)
-      "clojure.core" (get f :name)
-      "jolt.host" (when (= "instance-of" (get f :name)) "instance-check")
-      nil)))
+  (or (core-fn f)
+      (when (and (= :var (get f :op)) (= "jolt.host" (get f :ns)) (= "instance-of" (get f :name)))
+        "instance-check")))
+;; Is a call of the fn the node F names, with N arguments, sure to call the library's own?
+(defn- believed? [known f n]
+  (or (not (get known :native?))
+      (not= :var (get f :op))
+      (let [nm (core-name f) arity? (get op-registry/op-arity nm)]
+        (or (= nm "instance-check")
+            (and (contains? op-registry/native-ops nm) (or (nil? arity?) (arity? n)))))))
 (def ^:private condp-tests #{"=" "identical?" "contains?" "instance-check"})
 
 (declare outcomes)
@@ -88,7 +121,8 @@
     (:invoke :if :let :do)
     (let [[t f] (outcomes init known) t (dissoc t nm) f (dissoc f nm)]
       (cond-> (forget known nm)
-        (or (seq t) (seq f)) (keep-of :tests nm [t f] (concat (keys t) (keys f)))))
+        ;; what holds however it comes out is known without asking it
+        (not= t f) (keep-of :tests nm [t f] (concat (keys t) (keys f)))))
     (forget known nm)))
 
 (defn bind
@@ -100,6 +134,49 @@
   "ENV where the names NMS are bound to values nothing is known of."
   [env nms]
   (reduce (fn [e nm] (bind e nm nil)) env nms))
+(defn taken-by
+  "The :by of the fact that the type of ENV's local NM comes from, or nil."
+  [env nm]
+  (get (get (get env :known) :by) nm))
+(defn typed-by
+  "ENV where the type of the local NM comes from a fact whose :by is BY, nil or not."
+  [env nm by]
+  (let [known (get env :known)]
+    (cond (= by (taken-by env nm)) env
+          by (assoc env :known (keep-of known :by nm by nil))
+          :else (assoc env :known (assoc known :by (dissoc (get known :by) nm))))))
+(defn spread
+  "FACTS, which name roots, for each local of ENV that holds one's value too."
+  [env facts]
+  (let [same (get (get env :known) :same)]
+    (if (or (empty? same) (empty? facts))
+      facts
+      (reduce-kv (fn [fs a r] (if-let [f (get facts r)] (assoc fs a f) fs)) facts same))))
+
+;; --- what a call says by answering --------------------------------------------------------
+(defn- must-be [known x ks by]
+  {(root known (get x :name)) (if by {:kinds ks :by by} {:kinds ks})})
+(defn- taken [known sig args by]
+  (let [n (count args)]
+    (loop [i 0 facts {}]
+      (if (or (= i n) (nil? facts))
+        facts
+        (let [x (nth args i) ks (when (= :local (get x :op)) (takes-at sig i n))]
+          (recur (inc i) (if ks (both facts (must-be known x ks by)) facts)))))))
+(defn answered
+  "What the call C, {:fnode :args :node}, of a fn that SIG says the :takes of
+  (jolt.passes.types.signatures), says of its arguments by answering, or nil when it
+  cannot answer."
+  [env c sig]
+  (let [{:keys [fnode args node]} c known (get env :known)]
+    (if (or (not (:sig c)) (believed? known fnode (count args)))
+      (taken known sig args [fnode (get node :pos)])
+      {})))
+(defn is-of
+  "What it says that the value of the node X is of a kind in KS, when X is a local. BY
+  is the fact's."
+  [env x ks by]
+  (if (= :local (get x :op)) (must-be (get env :known) x ks by) {}))
 
 ;; --- what a test says -------------------------------------------------------------------
 (def ^:private nothing [{} {}])
@@ -202,16 +279,21 @@
     "get" (lookup a b known)
     nothing))
 
+(defn- call-says [f args node known]
+  (let [nm (if (= :local (get f :op)) (get (get known :fns) (get f :name)) (core-name f))
+        says (cond
+               (some? (get node :rec-guard)) (record-guard args known)
+               (= 2 (count args)) (binary nm (nth args 0) (nth args 1) known)
+               (not= 1 (count args)) nothing
+               (= :set (get f :op)) (membership f (nth args 0) known)
+               (= :const (get f :op)) (lookup (nth args 0) f known)
+               :else (unary nm (nth args 0) known))
+        sig (signature f)
+        took (if sig (taken known sig args [f (get node :pos)]) {})]
+    (if (and took (empty? took)) says (mapv (fn [facts] (both facts took)) says))))
 (defn- call [node known]
-  (let [f (get node :fn) args (get node :args)
-        nm (if (= :local (get f :op)) (get (get known :fns) (get f :name)) (core-name f))]
-    (cond
-      (some? (get node :rec-guard)) (record-guard args known)
-      (= 2 (count args)) (binary nm (nth args 0) (nth args 1) known)
-      (not= 1 (count args)) nothing
-      (= :set (get f :op)) (membership f (nth args 0) known)
-      (= :const (get f :op)) (lookup (nth args 0) f known)
-      :else (unary nm (nth args 0) known))))
+  (let [f (get node :fn) args (get node :args)]
+    (if (believed? known f (count args)) (call-says f args node known) nothing)))
 
 (defn- outcomes
   "[facts facts]: what the node says when it comes out true, and when false, KNOWN being
@@ -237,9 +319,4 @@
   "[facts facts]: what the node TEST says of the locals of ENV when it comes out true, and
   when false."
   [env test]
-  (let [known (get env :known) same (get known :same)
-        spread (fn [facts]
-                 (if (or (empty? same) (empty? facts))
-                   facts
-                   (reduce-kv (fn [fs a r] (if-let [f (get facts r)] (assoc fs a f) fs)) facts same)))]
-    (mapv spread (outcomes test known))))
+  (outcomes test (get env :known)))

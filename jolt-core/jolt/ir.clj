@@ -298,7 +298,7 @@
 ;;                           not proven. guard-declared-records (jolt.passes.types)
 ;;                           replaces them with a type test around the body.
 ;;   :rec-guard              on that test's :invoke: [[local ctor-key] ...], what
-;;                           its then-branch proves (if-narrow).
+;;                           its then-branch proves (types/narrow refined).
 ;;   :dead-hints             per-arity params carrying a primitive tag jolt acts
 ;;                           on nowhere. Read ONLY by the JOLT_CHECK lint
 ;;                           (jolt.passes.types report-dead-hints!); nothing in
@@ -319,6 +319,9 @@
 ;;   :no-init                a :def with no initializer (declare).
 ;;   :meta-expr              a :def's evaluated metadata expression.
 ;;   :pos                    reader source position {:line :column :file}.
+;;   :by-macro               on an :if a macro made, and a call it made of a fn it
+;;                           names: the position of the written form they came from,
+;;                           or true (analyzer made-from). Read by the checker.
 ;;   :runtime-ref            internal :host value reference emitted as the named
 ;;                           runtime procedure (the string-loop canonical str).
 ;;   :letrec                 a :let that must lower to letrec* (mutual recursion).

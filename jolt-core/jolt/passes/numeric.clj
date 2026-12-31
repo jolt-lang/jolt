@@ -25,7 +25,7 @@
   (:require [jolt.ir :refer [map-ir-children reduce-ir-children once-captures thread-bindings coerce-node assoc-ir]]
             [jolt.passes.fold :refer [const-fold]]
             [jolt.passes.types.kinds :as k]
-            [jolt.passes.outcomes :refer [bind unbind branches]]
+            [jolt.passes.outcomes :refer [bind unbind branches spread native-only]]
             [jolt.passes.loop-vars :refer [settle]]))
 
 ;; java.lang.Math members that ALWAYS return a double on the JVM and have a native
@@ -243,9 +243,11 @@
 ;; local (case-based narrowing; jolt.passes.outcomes). (double? x) makes an untyped
 ;; local a flonum, so its arithmetic takes the fl ops. A :double? local holds a flonum
 ;; or nil (a read :num-nilable marks), so any outcome nil cannot give makes it one:
-;; (if x ..), some?, the else of nil?, or a type test. Until then it is no operand of a
-;; known kind. A narrowed local is boxed: the JVM holds an Object there, so a cast over
-;; it answers what a boxed Double's does, and division by zero raises.
+;; (if x ..), some?, the else of nil?. Until then it is no operand of a known kind. A
+;; narrowed local is boxed: the JVM holds an Object there, so a cast over it answers what
+;; a boxed Double's does, and division by zero raises. An fl op takes its operands
+;; unchecked, so native ops alone are believed (outcomes native-only): what another
+;; test proves in a linked build, inference marks where the local is read (an-local).
 (def ^:private double-kind (k/mask :double))
 (defn- branch-envs [test tenv]
   (mapv (fn [facts]
@@ -256,7 +258,7 @@
                              false)
                          (mark-boxed (assoc te nm :double) nm true)
                          te))
-                     tenv facts))
+                     tenv (spread tenv facts)))
         (branches tenv test)))
 
 ;; A let's bindings analyzed in its scope order (jolt.ir/thread-bindings): each
@@ -875,7 +877,10 @@
         prim? (and cast? (or (= :double k) (= :float k))
                    (not (boxed-operand? (nth ir 1))))
         node2 (if (and cast? (= :double k)) (assoc node1 :fl-arg true) node1)]
-    [(get node :kind) (if prim? (assoc node2 :fl-prim true) node2)]))
+    ;; one inference put on an operand it could not prove a flonum, and this pass can
+    (if (and (get node :dbl-widened) (= :double k))
+      ir
+      [(get node :kind) (if prim? (assoc node2 :fl-prim true) node2)])))
 
 (defn- an-let [node tenv]
   (let [res (let-scope node tenv)
@@ -991,7 +996,7 @@
                       (if (or (contains? kept nm) (nil? (get e nm)))
                         e
                         (assoc e nm (when (flonum-or-nil? (get e nm)) :double?))))
-                    (dissoc tenv :known) caps)])))
+                    (assoc tenv :known native-only) caps)])))
 
 (defn- an-fn [node tenv]
   (let [self (get node :name)
@@ -1017,6 +1022,15 @@
   (cond (float-lit? node) :double
         (and (int-lit? node) (fixnum-lit? (get node :val))) :lit))
 
+;; A local that inference proves a flonum, or a flonum or nil, is marked as a read of
+;; one is (types infer-local). The JVM knows it for no more than an Object.
+(defn- an-local [node tenv]
+  (let [k (get tenv (get node :name))
+        proven (when (= :double (get node :num-read)) (if (get node :num-nilable) :double? :double))]
+    (if (or (nil? proven) (= k proven) (and k (not= k :double?)))
+      [k node]
+      [proven node true])))
+
 (defn- an-node [node tenv]
   (let [op (get node :op)]
     (cond
@@ -1028,7 +1042,7 @@
       ;; a bigdec (M) literal seeds the :bigdec kind so call-position arithmetic
       ;; over it (and let-bound copies of it) dispatches to the bigdec engine.
       (= op :bigdec) [:bigdec node]
-      (= op :local) [(get tenv (get node :name)) node]
+      (= op :local) (an-local node tenv)
       (= op :coerce) (an-coerce node tenv)
       (= op :invoke) (an-invoke node tenv)
       (= op :let) (an-let node tenv)
@@ -1071,4 +1085,4 @@
   "Tag arithmetic nodes with :num-kind from local numeric type-flow. Returns the
   rewritten IR (no kind escapes to the caller)."
   [node]
-  (nth (an node {}) 1))
+  (nth (an node {:known native-only}) 1))
