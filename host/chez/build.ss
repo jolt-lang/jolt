@@ -3392,13 +3392,23 @@
 (define (bld-note-jit)
   (display "jolt build: note: --jit keeps jolt's compiler in the binary, so --closed-world (--tree-shake) and whole-program inference do not apply\n"
            (current-error-port)))
+;; Emit code as a run does (compile-eval.ss), with frames and source registrations, which
+;; emit-image.ss turns off as this subsystem loads, or as the mint does, without.
+(define (bld-emit-as-run! on?)
+  ((var-deref "jolt.backend-scheme" "set-source-reg!") on?)
+  ((var-deref "jolt.backend-scheme" "set-trace-frames!") (and on? jolt-trace-on?)))
 ;; Load one of the program's namespaces into the building process: from source, never a
 ;; compiled artifact, the AOT cache aside, which loads the same program and replays its
 ;; def-ordinal stamps (loader.ss). In an entry frame, as the binary runs it, and one that
-;; closes here: a *print-length* the program set!s is not the emitter's.
+;; closes here: a *print-length* the program set!s is not the emitter's. Compiled as a run
+;; compiles it, since `jolt run` loads what this leaves in the cache.
 (define (bld-load-app-namespace name)
-  (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
-    (jolt-with-entry-vars (lambda () (load-namespace name)))))
+  (dynamic-wind
+    (lambda () (bld-emit-as-run! #t))
+    (lambda ()
+      (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
+        (jolt-with-entry-vars (lambda () (load-namespace name)))))
+    (lambda () (bld-emit-as-run! #f))))
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (ei-profile-init!)
   (bld-check-includes! includes)
@@ -3702,11 +3712,10 @@
                 (set-guarded-inline-flag! bld-guarded-inline-was)
                 (set-direct-link-flag! #f)
                 ((var-deref "jolt.backend-scheme" "set-direct-link!") #f)
-                ((var-deref "jolt.backend-scheme" "set-source-reg!") #f)
                 ;; restore the DEV-mode emission state, not #f — an in-process
                 ;; build (nREPL, cmd-build without exec) must not turn off tracing
                 ;; for code the session compiles afterwards.
-                ((var-deref "jolt.backend-scheme" "set-trace-frames!") jolt-trace-on?)
+                (bld-emit-as-run! #t)
                 ;; drop the accumulated direct-link fqn set too — a later
                 ;; in-process build would otherwise bind calls against defs
                 ;; recorded for THIS one. (bld-wp-infer!'s record/protocol
