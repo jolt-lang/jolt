@@ -957,6 +957,15 @@
    :check :prose
    :why "jdk.net.ExtendedSocketOptions is not modelled, so there is nothing to name the options by"
    :note "SO_KEEPALIVE itself works."}
+  ;; JDK 21 closes only what is behind a Socket whose connect failed. The API of later
+  ;; releases has the Socket itself closed (Socket.connect, JDK 25).
+  {:category :host-model
+   :behavior "a java.net.Socket after a connect that was refused, timed out or had an unresolved address"
+   :jvm "on JDK 21 isClosed is false; the next call throws \"Socket closed\", getInputStream \"Socket is not connected\", and after an unresolved address the socket can still connect"
+   :jolt "closed, as in later JDKs: isClosed is true and the next call throws \"Socket is closed\""
+   :check :prose
+   :why "the gate would need a port that refuses a connection"
+   :note "Either way another attempt takes a new Socket."}
   ;; sun.misc.Signal (#1679). INT, TERM and HUP are the shutdown watcher's; any
   ;; other signal a handler is registered for goes through the kernel's signal
   ;; relay (chez-patches/0009). A jolt on a stock Chez has no relay and blocks
