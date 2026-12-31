@@ -271,27 +271,21 @@
 ;; inside the lock eight threads matching literals ran 24x slower per thread
 ;; than one. A string-keyed hashtable read racing a locked writer answers stale
 ;; or not-found, never a torn entry (the class-graph caches read the same way),
-;; and a not-found just takes the locked path. The writer holds the mutex under
-;; dynamic-wind, not a bare release: a pattern that fails used to leave it held,
-;; blocking every later compile.
+;; and a not-found just takes the locked path. A pattern that fails raises out of
+;; the region, which releases the mutex on the way.
 (define (regex-parsed-entry source)
   (or (hashtable-ref regex-cache source #f)
-      (begin
-        (jolt-lock! regex-cache-mutex)
-        (dynamic-wind
-          (lambda () #f)
-          (lambda ()
-            (or (hashtable-ref regex-cache source #f)
-                (let ((entry (guard (e (#t (regex-syntax-error source e)))
-                               (let-values (((sre opts) (java-pattern->sre source)))
-                                 (vector #f sre opts
-                                         (or (sre-has-backref? sre)
-                                             (> (sre-count-submatches sre) 0)
-                                             (sre-linear-backtrack? sre))
-                                         #f)))))
-                  (hashtable-set! regex-cache source entry)
-                  entry)))
-          (lambda () (jolt-unlock! regex-cache-mutex))))))
+      (jolt-with-mutex regex-cache-mutex
+        (or (hashtable-ref regex-cache source #f)
+            (let ((entry (guard (e (#t (regex-syntax-error source e)))
+                           (let-values (((sre opts) (java-pattern->sre source)))
+                             (vector #f sre opts
+                                     (or (sre-has-backref? sre)
+                                         (> (sre-count-submatches sre) 0)
+                                         (sre-linear-backtrack? sre))
+                                     #f)))))
+              (hashtable-set! regex-cache source entry)
+              entry)))))
 
 ;; Two adjustments to a freshly built irregex, made before it is cached.
 ;;
@@ -321,24 +315,19 @@
 (define (regex-compiled-irx source)
   (let ((entry (regex-parsed-entry source)))
     (or (vector-ref entry 0)
-        (begin
-          (jolt-lock! regex-cache-mutex)
-          (dynamic-wind
-            (lambda () #f)
-            (lambda ()
-              (let ((entry (or (hashtable-ref regex-cache source #f) entry)))
-                (or (vector-ref entry 0)
-                    (let* ((sre (vector-ref entry 1)) (opts (vector-ref entry 2))
-                           (irx (guard (e (#t (regex-syntax-error source e)))
-                                  (irx-finish!
-                                   sre
-                                   (if (vector-ref entry 3)
-                                       (apply irregex sre 'backtrack opts)
-                                       (apply irregex sre opts))
-                                   opts))))
-                      (vector-set! entry 0 irx)
-                      irx))))
-            (lambda () (jolt-unlock! regex-cache-mutex)))))))
+        (jolt-with-mutex regex-cache-mutex
+          (let ((entry (or (hashtable-ref regex-cache source #f) entry)))
+            (or (vector-ref entry 0)
+                (let* ((sre (vector-ref entry 1)) (opts (vector-ref entry 2))
+                       (irx (guard (e (#t (regex-syntax-error source e)))
+                              (irx-finish!
+                               sre
+                               (if (vector-ref entry 3)
+                                   (apply irregex sre 'backtrack opts)
+                                   (apply irregex sre opts))
+                               opts))))
+                  (vector-set! entry 0 irx)
+                  irx)))))))
 
 (define (jolt-regex source)
   (regex-parsed-entry source)        ; eager syntax validation, no engine build

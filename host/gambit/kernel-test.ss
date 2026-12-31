@@ -323,6 +323,26 @@
       ("a//" 1 "a" "/") ("a/b/c" 1 "a" "b/c") ("é/😀" 1 "é" "😀") ("n/ " 1 "n" " "))))
 (test-keyword-split)
 
+;; values.ss jolt-catch-when, as test/chez/values-test.ss has it
+(define (test-catch-when)
+  (printf "== jolt-catch-when ==\n")
+  (let ((log '()))
+    (define (note x) (set! log (cons x log)))
+    (define (run raised)
+      (set! log '())
+      (let ((v (guard (e (#t (note 'outer) (list 'outer e)))
+                 (jolt-catch-when (e ((eq? e 'a) (note 'clause) (list 'caught e))
+                                     ((memq e '(a b)) 'second))
+                   (dynamic-wind (lambda () (note 'in))
+                                 (lambda () (if raised (raise raised) 'fine))
+                                 (lambda () (note 'out)))))))
+        (cons v (reverse log))))
+    (check "the body's value" (run #f) '(fine in out))
+    (check "a clause runs after the body unwinds" (run 'a) '((caught a) in out clause))
+    (check "the first clause that holds" (run 'b) '(second in out))
+    (check "a declined exception goes past once" (run 'c) '((outer c) in out outer))))
+(test-catch-when)
+
 ;; Forcing a lazy cell once a thread exists takes seq.ss's claim path
 ;; (cell-force-claimed! for a cell, force-claimed! for a node), which the single-threaded rows above never reach: every
 ;; shim that path needs on this host has to be present, and two threads on the

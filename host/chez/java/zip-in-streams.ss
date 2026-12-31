@@ -76,9 +76,9 @@
 (define (zin-inflate-read z bv start count)
   (if (fx= count 0)
       0
-      (guard (e ((zip-thrown? e "DataFormatException")
-                 (zip-throw "java.util.zip.ZipException"
-                            (or (zip-thrown-message e) "Invalid ZLIB data format"))))
+      (jolt-catch-when (e ((zip-thrown? e "DataFormatException")
+                           (zip-throw "java.util.zip.ZipException"
+                                      (or (zip-thrown-message e) "Invalid ZLIB data format"))))
         (let ((inf (zin-codec z)))
           (let loop ()
             (if (or (inflater-finished? inf) (inflater-needs-dictionary? inf))

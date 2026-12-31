@@ -952,12 +952,14 @@
        (guard (e (#t #f))
          (exists (lambda (x) (and (jhost? x) (string=? (jhost-tag x) "fvo")))
                  (seq->list (jolt-seq opts))))))
+;; Is E a raised java.io.IOException, or a subclass of it?
+(define (nio-io-exception? e)
+  (and (jolt-throw-condition? e)
+       (let ((v (jolt-throw-condition-value e)))
+         (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException")))))
 ;; What THUNK answers, or the IOException it throws, as a value.
 (define (nio-or-io-exception thunk)
-  (guard (e ((and (jolt-throw-condition? e)
-                  (let ((v (jolt-throw-condition-value e)))
-                    (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException"))))
-             (jolt-throw-condition-value e)))
+  (jolt-catch-when (e ((nio-io-exception? e) (jolt-throw-condition-value e)))
     (thunk)))
 ;; The attributes the walk visits PATH-OBJ with, as FileTreeWalker.getAttributes
 ;; reads them: one snapshot, through links when following and of the link itself
@@ -5472,13 +5474,11 @@
 ;; IOException and its message the cause's toString, and any other throwable
 ;; passes as it is.
 (define (nio-unchecked-io thunk)
-  (guard (e ((and (jolt-throw-condition? e)
-                  (let ((v (jolt-throw-condition-value e)))
-                    (and (ex-info-map? v) (jch-isa? (ex-info-class v) "java.io.IOException"))))
-             (let ((cause (jolt-throw-condition-value e)))
-               (jolt-throw (jolt-host-throwable "java.io.UncheckedIOException"
-                                                (record-method-dispatch cause "toString" jolt-nil)
-                                                cause)))))
+  (jolt-catch-when (e ((nio-io-exception? e)
+                       (let ((cause (jolt-throw-condition-value e)))
+                         (jolt-throw (jolt-host-throwable "java.io.UncheckedIOException"
+                                                          (record-method-dispatch cause "toString" jolt-nil)
+                                                          cause)))))
     (thunk)))
 ;; Files.lines: the file opened now -- a missing one is NoSuchFileException at
 ;; the call -- and decoded through the charset's reporting decoder as the stream
@@ -5618,11 +5618,8 @@
                    (let ((attrs (nio-unchecked-io
                                  (lambda ()
                                    (if follow?
-                                       (guard (e ((and (jolt-throw-condition? e)
-                                                       (let ((v (jolt-throw-condition-value e)))
-                                                         (and (ex-info-map? v)
-                                                              (jch-isa? (ex-info-class v) "java.io.IOException"))))
-                                                  (nio-files-call "readAttributes" path attrs-class fvo-nofollow)))
+                                       (jolt-catch-when (e ((nio-io-exception? e)
+                                                            (nio-files-call "readAttributes" path attrs-class fvo-nofollow)))
                                          (nio-files-call "readAttributes" path attrs-class))
                                        (nio-files-call "readAttributes" path attrs-class fvo-nofollow))))))
                      (jolt-truthy? (jolt-fi-call predicate "test" path attrs))))
