@@ -989,7 +989,8 @@
           ((not (chez-ns-exists? sns))
            (throw-jvm (quote IllegalArgumentException) (string-append "No such namespace: " sns)))
           (else
-           (ns-answer-var (var-cell-lookup sns nm))))))
+           (let ((c (var-cell-lookup sns nm)))
+             (if (and c (ns-cell-class-mapping? c)) jolt-nil (ns-answer-var c)))))))
 
 ;; ns-unmap: clear the mapping — drop defined? and reset the root to unbound, so a
 ;; later resolve returns nil. Also records an 'unmapped tombstone in the refer table

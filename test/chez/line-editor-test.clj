@@ -147,6 +147,12 @@
 (chk= "token at end" (le/token-at "(map inc" 4) "map")
 (chk= "token inside" (le/token-at "(clojure.string/join x)" 5) "clojure.string/join")
 (chk= "no token" (le/token-at "( )" 1) nil)
+(let [names (fn [prefix] (filter #(str/starts-with? % prefix) (@#'le/default-candidates prefix)))]
+  (chk= "a class by its full name" (names "java.io.FileR") ["java.io.FileReader"])
+  (chk= "a var, an auto-import and a namespace"
+        [(some #{"mapv"} (names "mapv")) (some #{"StringBuilder"} (names "StringB"))
+         (some #{"clojure.string"} (names "clojure.str"))]
+        ["mapv" "StringBuilder" "clojure.string"]))
 
 (if (empty? @failures)
   (println "LINE-EDITOR OK")

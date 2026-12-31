@@ -618,8 +618,8 @@
 
 (defn completions
   "Return nREPL completion entries for `prefix` in request namespace `ns-str`.
-  This intentionally stays small: vars from ns-map/ns-publics plus alias and
-  namespace-name candidates."
+  This intentionally stays small: vars from ns-map/ns-publics, alias and
+  namespace names, and for a prefix with a dot in it the full names of classes."
   [prefix ns-str]
   (let [prefix (or prefix "")
         ns-str (if (str/blank? ns-str) (str (ns-name *ns*)) ns-str)
@@ -647,6 +647,9 @@
                    :let [candidate (str sym)]
                    :when (keep candidate prefix)]
                (var-entry candidate v))
+             (when (str/includes? prefix ".")
+               (for [n (jolt.host/class-names) :when (keep n prefix)]
+                 (entry n "class")))
              (for [[alias _] (ns-aliases ns)
                    :let [candidate (str alias "/")]
                    :when (keep candidate prefix)]

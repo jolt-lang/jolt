@@ -6288,9 +6288,13 @@
                   (rsv-class-for-name (symbol-t-name sym)))
              jolt-nil))
         ;; a class registration the ns does not map is NOT the var either — the
-        ;; JVM has no such var to hand back, so the answer is nil.
+        ;; JVM has no such var to hand back, so the answer is nil. Nor has it one
+        ;; under a qualified name, my.ns/Rec, which names a var and nothing else.
         ((rsv-registration-class v)
-         => (lambda (root) (if (rsv-mapping-visible? v ns) root jolt-nil)))
+         => (lambda (root)
+              (if (and (symbol-t? sym) (not (string? (symbol-t-ns sym))) (rsv-mapping-visible? v ns))
+                  root
+                  jolt-nil)))
         (else v)))
 ;; An array class symbol — Component/N, N one digit 1-9 (Clojure 1.12) — resolves
 ;; to that array's Class when the component does, and raises the reference's
@@ -6367,5 +6371,6 @@
 ;; report it as a var. Without this the class tokens above are public vars of
 ;; clojure.core, every namespace refers them, and the refer shadows the very
 ;; ns-imports entry this section just built ((ns-map 'user) answered the token var
-;; for String where the JVM answers the class).
-(set! ns-cell-class-mapping? (lambda (c) (and (hsc-ns-import-class c) #t)))
+;; for String where the JVM answers the class). A token is there under its class's
+;; full name as well, "java.lang.String", which is no mapping of any namespace.
+(set! ns-cell-class-mapping? (lambda (c) (and (var-cell-defined? c) (rsv-registration-class c) #t)))
