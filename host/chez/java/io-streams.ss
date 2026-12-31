@@ -1933,7 +1933,7 @@
    (cons "append" writer-append!)))
 
 ;; --- char output (Writer) ---------------------------------------------------
-(define (char-writer-port self) (vector-ref (jhost-state self) 0))
+(define-syntax char-writer-port (syntax-rules () ((_ self) (vector-ref (jhost-state self) 0))))
 ;; Every jhost on the CHARACTER side of the io split, the mirror of reader-jhost?:
 ;; char-writer here, and StringWriter / *out* / io/writer-of-a-file over in io.ss
 ;; and host-static-classes.ss. A print-stream is deliberately absent -- it is a
@@ -1962,8 +1962,8 @@
 ;; its buffer, rather than flushing it once per block.
 (define (char-writer-sink self) (vector-ref (jhost-state self) 2))
 (define (char-writer-class self) (vector-ref (jhost-state self) 3))
-(define (char-writer-size self)
-  (let ((st (jhost-state self))) (and (fx>? (vector-length st) 4) (vector-ref st 4))))
+(define-syntax char-writer-size
+  (syntax-rules () ((_ self) (let ((st (jhost-state self))) (and (fx>? (vector-length st) 4) (vector-ref st 4))))))
 (define (char-writer-classed! w cls) (vector-set! (jhost-state w) 3 cls) w)
 (define (buffered-char-writer? x)
   (and (char-writer? x) (equal? (char-writer-class x) "java.io.BufferedWriter")))
@@ -1979,18 +1979,24 @@
 (define-syntax char-writer-own-prints!
   (syntax-rules ()
     ((_ self) (unless (null? (jstream-prints self)) (char-writer-hand-over! self)))))
-;; The piece S into the writer. S is made before the lock is taken (stream-lock.ss).
+;; The piece S into the writer: a character, or what writer-piece-range and
+;; writer-append-text make. S is made before the lock is taken (stream-lock.ss).
 ;; HOW is 'unit for write(int), 'array for write(char[], int, int), else 'text.
 (define (char-writer-put! self s how)
   (char-writer-own-prints! self)
-  (stream-call self (char-writer-holds-room? self s)
-    (let ((port (char-writer-live-port self)) (text (sink-text self s)))
-      (char-writer-fill! self port text 0 (string-length text) how))))
-(define (char-writer-holds-room? self s)
-  (and (string? s)
-       (let ((port (char-writer-port self)))
-         (fx<? (string-length s)
-               (fx- (or (char-writer-size self) (port-output-size port)) (port-output-index port))))))
+  (let ((port (char-writer-port self))
+        (count (cond ((string? s) (string-length s)) ((char? s) 1) (else #f))))
+    (if (and count
+             (or (not jolt-mt?) (not (jstream-lock self)))
+             (not (jstream-half self))
+             (not (port-closed? port))
+             (fx<? (fx+ (port-output-index port) count) (or (char-writer-size self) (port-output-size port))))
+        ;; it stays within the buffer, so nothing of the program's runs, and no other
+        ;; thread does
+        (if (char? s) (put-char port s) (put-string port s))
+        (stream-call self #f
+          (let ((port (char-writer-live-port self)) (text (sink-text self (if (char? s) (string s) s))))
+            (char-writer-fill! self port text 0 (string-length text) how))))))
 ;; COUNT characters of S from START on into SELF's PORT. A BufferedWriter's own buffer
 ;; goes on as the JDK's does: as often as text fills it; when it is full already, for a
 ;; 'unit; and an 'array as long as the buffer or longer goes on whole after it. The port
@@ -2022,7 +2028,7 @@
                    ((self x)
                     (cond ((string? x) (char-writer-put! self x 'text))
                           ;; an int that is a character by itself
-                          ((and (fixnum? x) (fx<=? 0 x #xD7FF)) (char-writer-put! self (string (integer->char x)) 'unit))
+                          ((and (fixnum? x) (fx<=? 0 x #xD7FF)) (char-writer-put! self (integer->char x) 'unit))
                           (else (char-writer-put! self (writer-piece-range self x '()) (if (number? x) 'unit 'array))))
                     jolt-nil)
                    ((self x off len)
@@ -2033,9 +2039,9 @@
                     jolt-nil)))
    (cons "append" (case-lambda
                     ((self x)
-                     (if (char? x)
-                         (char-writer-put! self (string x) 'unit)
-                         (char-writer-put! self (writer-append-text self x '()) 'text))
+                     (cond ((char? x) (char-writer-put! self x 'unit))
+                           ((string? x) (char-writer-put! self x 'text))
+                           (else (char-writer-put! self (writer-append-text self x '()) 'text)))
                      self)
                     ((self x start end)
                      (char-writer-put! self (writer-append-text self x (list start end)) 'text)
