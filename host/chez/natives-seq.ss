@@ -589,10 +589,13 @@
 ;; AFunction.compare's reading of an answer that is not a boolean: it casts it
 ;; to Number, so nil is a NullPointerException and anything else a
 ;; ClassCastException. A number orders by its sign; the JVM takes its intValue,
-;; which reads 2^32 and 0.5 as equal (a documented divergence, #2045).
+;; which reads 2^32 and 0.5 as equal (a documented divergence, #2045). The answer is a
+;; number of Chez's: a Float, a BigDecimal, an atomic or a proxy is read as its sign.
 (define (cmp-number-order r)
-  (cond ((fixnum? r) r)
-        ((and (number? r) (real? r)) r)
+  (cond ((number? r) r)
+        ((jolt-num-slow? r)
+         (let ((n (jolt-num-unbox r)))
+           (cond ((jolt-neg? n) -1) ((jolt-pos? n) 1) (else 0))))
         ((jolt-nil? r)
          (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
                        "Cannot invoke \"java.lang.Number.intValue()\" because \"n\" is null")))
