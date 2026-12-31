@@ -2,7 +2,7 @@
   "Walks the analyzer makes over its own analyzed IR: the recur tail-position
   check, a fn literal's free names, and the multi-arity clause rules; and a
   defmacro's arity lowering (its clauses with &form/&env in front)."
-  (:require [jolt.ir :refer [map-ir-children reduce-ir-children site-names]]
+  (:require [jolt.ir :refer [reduce-ir-children site-names]]
             [jolt.host :refer [form-position form-list? form-map? form-elements
                                form-coll-meta form-vec-items form-sym? form-sym-name
                                form-sym-meta]]

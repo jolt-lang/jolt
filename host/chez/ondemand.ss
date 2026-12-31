@@ -1169,9 +1169,9 @@
   (unless od-objx-cell
     (set! od-objx-cell (var-cell-lookup "jolt.analyzer.objx" "*objx*")))
   (let* ((f (hc-sq-expand-all ctx form))
-         (expand (lambda () (hc-expand-1-raw ctx f (od-amp-env env)))))
+         (step (lambda () (hc-expand-1-raw ctx f (od-amp-env env)))))
     (hc-propagate-pos form
-      (if od-objx-cell (dyn-with-frame (list (cons od-objx-cell objx)) expand) (expand)))))
+      (if od-objx-cell (dyn-with-frame (list (cons od-objx-cell objx)) step) (step)))))
 
 ;; Unwrap (with-meta [params] meta) -> [params], the metadata on it.
 (define (od-strip-arglist-meta x)
