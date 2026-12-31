@@ -2514,6 +2514,24 @@
   {:suite "host-interop / java.nio.file.Files" :label "copy preserves content" :expected "\"hello\"" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) a (.resolve d (Paths/get \"a\" (into-array String []))) b (.resolve d (Paths/get \"b\" (into-array String [])))] (Files/write a (.getBytes \"hello\") (into-array java.nio.file.OpenOption [])) (Files/copy a b (into-array java.nio.file.CopyOption [])) (let [r (apply str (map char (Files/readAllBytes b)))] (Files/delete a) (Files/delete b) (Files/deleteIfExists d) r)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "isDirectory + isRegularFile" :expected "[true true]" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) f (.resolve d (Paths/get \"x\" (into-array String [])))] (Files/createFile f (into-array FileAttribute [])) (let [r [(Files/isDirectory d (into-array java.nio.file.LinkOption [])) (Files/isRegularFile f (into-array java.nio.file.LinkOption []))]] (Files/delete f) (Files/deleteIfExists d) r)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "newDirectoryStream lists children" :expected "2" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute []))] (Files/createFile (.resolve d (Paths/get \"a\" (into-array String []))) (into-array FileAttribute [])) (Files/createFile (.resolve d (Paths/get \"b\" (into-array String []))) (into-array FileAttribute [])) (let [n (count (with-open [s (Files/newDirectoryStream d)] (vec s)))] (Files/delete (.resolve d (Paths/get \"a\" (into-array String [])))) (Files/delete (.resolve d (Paths/get \"b\" (into-array String [])))) (Files/deleteIfExists d) n)))" :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a directory that may not be read is AccessDeniedException, listed or streamed"
+   :expected "[true true]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"shut\" fa)
+      dir (.resolve d \"in\")
+      run (fn [f]
+            ;; root reads it all the same
+            (contains? #{[\"AccessDeniedException\" \"D/in\"] :done}
+                       (try (f) :done
+                            (catch java.nio.file.FileSystemException e
+                              [(.getSimpleName (class e)) (clojure.string/replace (.getMessage e) (str d) \"D\")]))))]
+  (java.nio.file.Files/createDirectory dir fa)
+  (.setReadable (.toFile dir) false false)
+  (let [r [(run #(.close (java.nio.file.Files/newDirectoryStream dir))) (run #(.close (java.nio.file.Files/list dir)))]]
+    (.delete (.toFile dir))
+    (.delete (.toFile d))
+    r))"
+   :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "a DirectoryStream.Filter is a reify, a deftype, a record or a fn" :expected "[[\"a.clj\"] [\"a.clj\"] [\"a.clj\"] [\"a.clj\"]]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (deftype JtFilterT [] DirectoryStream$Filter (accept [_ p] (.endsWith (str p) \".clj\"))) (defrecord JtFilterR [] DirectoryStream$Filter (accept [_ p] (.endsWith (str p) \".clj\"))) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) ] (doseq [n [\"a.clj\" \"b.txt\"]] (Files/createFile (.resolve d n) (make-array FileAttribute 0))) (try (mapv (fn [f] (with-open [s (Files/newDirectoryStream d f)] (mapv (fn [p] (str (.getFileName p))) s))) [(reify DirectoryStream$Filter (accept [_ p] (.endsWith (str p) \".clj\"))) (->JtFilterT) (->JtFilterR) (fn [p] (.endsWith (str p) \".clj\"))]) (finally (doseq [n [\"a.clj\" \"b.txt\"]] (Files/deleteIfExists (.resolve d n))) (Files/delete d)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "newDirectoryStream reads its filter before the directory, and refuses nil and what is no filter" :expected "[\"java.util.regex.PatternSyntaxException\" \"java.nio.file.NoSuchFileException\" \"java.lang.NullPointerException\" \"java.lang.IllegalArgumentException\"]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) gone (.resolve d \"gone\")] (try (mapv (fn [[p f]] (try (Files/newDirectoryStream p f) (catch Exception e (.getName (class e))))) [[gone \"[a\"] [gone \"*.a\"] [d nil] [d 5]]) (finally (Files/delete d)))))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "a FileVisitor is a reify, a deftype or a proxy inheriting SimpleFileVisitor" :expected "[[[:file \"a.clj\"] [:file \"b.txt\"] [:post \"\"] [:pre \"\"]] [[:file \"a.clj\"] [:file \"b.txt\"]]]" :actual "(do (import [java.nio.file Files Path DirectoryStream$Filter FileVisitor SimpleFileVisitor FileVisitResult] [java.nio.file.attribute FileAttribute]) (deftype JtVisitor [note] FileVisitor (preVisitDirectory [_ p a] (note :pre p)) (visitFile [_ p a] (note :file p)) (visitFileFailed [_ p e] (note :failed p)) (postVisitDirectory [_ p e] (note :post p))) (let [d (Files/createTempDirectory \"jt\" (make-array FileAttribute 0)) log (atom []) note (fn [k p] (swap! log conj [k (str (.relativize d p))]) FileVisitResult/CONTINUE)] (doseq [n [\"a.clj\" \"b.txt\"]] (Files/createFile (.resolve d n) (make-array FileAttribute 0))) (try (mapv (fn [v] (reset! log []) (Files/walkFileTree d v) (vec (sort-by str @log))) [(new JtVisitor note) (proxy [SimpleFileVisitor] [] (visitFile [p a] (note :file p)))]) (finally (doseq [n [\"a.clj\" \"b.txt\"]] (Files/deleteIfExists (.resolve d n))) (Files/delete d)))))" :portability :jvm}
@@ -2528,6 +2546,190 @@
   {:suite "host-interop / java.nio.file.Files" :label "symlink create/read/isSymbolicLink" :expected "[true \"t\"]" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) tgt (.resolve d (Paths/get \"t\" (into-array String []))) lnk (.resolve d (Paths/get \"l\" (into-array String [])))] (Files/createFile tgt (into-array FileAttribute [])) (Files/createSymbolicLink lnk tgt (into-array FileAttribute [])) (let [r [(Files/isSymbolicLink lnk) (str (.getFileName (Files/readSymbolicLink lnk)))]] (Files/delete lnk) (Files/delete tgt) (Files/deleteIfExists d) r)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "copy REPLACE_EXISTING then write APPEND" :expected "\"xz\"" :actual "(do (import [java.nio.file Files Paths StandardCopyOption StandardOpenOption] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) a (.resolve d (Paths/get \"a\" (into-array String []))) b (.resolve d (Paths/get \"b\" (into-array String [])))] (Files/write a (.getBytes \"x\") (into-array java.nio.file.OpenOption [])) (Files/write b (.getBytes \"y\") (into-array java.nio.file.OpenOption [])) (Files/copy a b (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING])) (Files/write b (.getBytes \"z\") (into-array java.nio.file.OpenOption [StandardOpenOption/APPEND])) (let [r (apply str (map char (Files/readAllBytes b)))] (Files/delete a) (Files/delete b) (Files/deleteIfExists d) r)))" :portability :jvm}
   {:suite "host-interop / java.nio.file.Files" :label "copy without REPLACE_EXISTING throws" :expected "true" :actual "(do (import [java.nio.file Files Paths] [java.nio.file.attribute FileAttribute]) (let [d (Files/createTempDirectory \"jt\" (into-array FileAttribute [])) a (.resolve d (Paths/get \"a\" (into-array String []))) b (.resolve d (Paths/get \"b\" (into-array String [])))] (Files/write a (.getBytes \"x\") (into-array java.nio.file.OpenOption [])) (Files/write b (.getBytes \"y\") (into-array java.nio.file.OpenOption [])) (let [threw (try (Files/copy a b (into-array java.nio.file.CopyOption [])) false (catch Exception _ true))] (Files/delete a) (Files/delete b) (Files/deleteIfExists d) threw)))" :portability :jvm}
+  ;; Files.copy and Files.move first ask whether source and target are one file, by
+  ;; device and inode, and answer the target with nothing done when they are: under
+  ;; REPLACE_EXISTING the target is deleted before the source is moved over it.
+  {:suite "host-interop / java.nio.file.Files" :label "copy and move of a file onto itself under another path leave it alone"
+   :expected "#{[true \"precious\"]}"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      none (make-array java.nio.file.CopyOption 0)
+      rep (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING])
+      copy (fn [a b o] (java.nio.file.Files/copy ^java.nio.file.Path a ^java.nio.file.Path b ^\"[Ljava.nio.file.CopyOption;\" o))
+      move (fn [a b o] (java.nio.file.Files/move a b o))
+      run (fn [op a b o]
+            (let [d (java.nio.file.Files/createTempDirectory \"same\" fa)
+                  p (fn [s] (.resolve d ^String s))
+                  f (.toFile (p \"f\"))]
+              (spit f \"precious\")
+              (java.nio.file.Files/createDirectory (p \"sub\") fa)
+              (java.nio.file.Files/createLink (p \"hard\") (p \"f\"))
+              (java.nio.file.Files/createSymbolicLink (p \"here\") d fa)
+              (java.nio.file.Files/createSymbolicLink (p \"link\") (p \"f\") fa)
+              (try [(= (p b) (op (p a) (p b) o)) (if (.exists f) (slurp f) :gone)]
+                   (catch java.io.IOException e [(str a \" \" b) (.getName (class e)) (if (.exists f) (slurp f) :gone)])
+                   (finally (run! #(.delete (.toFile (p %))) [\"link\" \"here\" \"hard\" \"sub\" \"f\" \"\"])))))]
+  (set (for [[a b ops] [[\"./f\" \"f\" [copy move]] [\"f\" \"./f\" [copy move]] [\"sub/../f\" \"f\" [copy move]]
+                        [\"here/f\" \"f\" [copy move]] [\"f\" \"here/f\" [copy move]]
+                        [\"hard\" \"f\" [copy move]] [\"link\" \"f\" [copy]]]
+             op ops, o [none rep]]
+         (run op a b o))))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a copy or move that cannot read its source leaves the target as it was"
+   :expected "[[\"NoSuchFileException\" \"D/dead\" \"kept\"] [\"NoSuchFileException\" \"D/none\" \"kept\"] [\"NoSuchFileException\" \"D/none\" \"kept\"] true]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      rep (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING])
+      d (java.nio.file.Files/createTempDirectory \"src\" fa)
+      p (fn [s] (.resolve d ^String s))
+      t (.toFile (p \"t\"))
+      copy (fn [a] (java.nio.file.Files/copy ^java.nio.file.Path (p a) ^java.nio.file.Path (p \"t\") ^\"[Ljava.nio.file.CopyOption;\" rep))
+      move (fn [a] (java.nio.file.Files/move (p a) (p \"t\") rep))
+      run (fn [op a]
+            (spit t \"kept\")
+            (try (op a) [:done (slurp t)]
+                 (catch java.nio.file.FileSystemException e
+                   [(.getSimpleName (class e)) (clojure.string/replace (.getMessage e) (str d) \"D\")
+                    (if (.exists t) (slurp t) :gone)])))]
+  (java.nio.file.Files/createSymbolicLink (p \"dead\") (p \"none\") fa)
+  (spit (.toFile (p \"shut\")) \"x\")
+  (.setReadable (.toFile (p \"shut\")) false false)
+  (let [r [(run copy \"dead\") (run copy \"none\") (run move \"none\")
+           ;; root reads it all the same
+           (contains? #{[\"AccessDeniedException\" \"D/shut\" \"kept\"] [:done \"x\"]} (run copy \"shut\"))]]
+    (run! #(.delete (.toFile (p %))) [\"dead\" \"shut\" \"t\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a failed copy or move is the errno's exception, a move's naming both paths"
+   :expected "[[\"NoSuchFileException\" \"D/no/x\"] [\"NoSuchFileException\" \"D/no/x\"] [\"NoSuchFileException\" \"D/no/x\"] [\"NoSuchFileException\" \"D/f -> D/no/x\"] [\"FileSystemException\" \"D/sub -> D/sub/in: Invalid argument\"] [\"DirectoryNotEmptyException\" \"D/sub\"] [\"DirectoryNotEmptyException\" \"D/sub\"] [\"FileAlreadyExistsException\" \"D/sub\"] [\"FileAlreadyExistsException\" \"D/sub\"] true true true]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      none (make-array java.nio.file.CopyOption 0)
+      rep (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING])
+      d (java.nio.file.Files/createTempDirectory \"err\" fa)
+      p (fn [s] (.resolve d ^String s))
+      f (fn [s] (.toFile (p s)))
+      run (fn [g] (try (g) :done
+                       (catch java.nio.file.FileSystemException e
+                         [(.getSimpleName (class e)) (clojure.string/replace (.getMessage e) (str d) \"D\")])))
+      copy (fn [a b o] (run #(java.nio.file.Files/copy ^java.nio.file.Path (p a) ^java.nio.file.Path (p b) ^\"[Ljava.nio.file.CopyOption;\" o)))
+      in (fn [b o] (run #(java.nio.file.Files/copy ^java.io.InputStream (java.io.ByteArrayInputStream. (byte-array 3)) ^java.nio.file.Path (p b) ^\"[Ljava.nio.file.CopyOption;\" o)))
+      move (fn [a b o] (run #(java.nio.file.Files/move (p a) (p b) o)))]
+  (spit (f \"f\") \"f\")
+  (run! #(.mkdir (f %)) [\"sub\" \"ro\"])
+  (spit (f \"sub/x\") \"x\")
+  (.setWritable (f \"ro\") false false)
+  (let [r [(copy \"f\" \"no/x\" none) (copy \"sub\" \"no/x\" none) (in \"no/x\" none) (move \"f\" \"no/x\" none)
+           (move \"sub\" \"sub/in\" none) (copy \"f\" \"sub\" rep) (in \"sub\" rep) (copy \"f\" \"sub\" none) (in \"sub\" none)
+           ;; root writes there all the same
+           (contains? #{[\"AccessDeniedException\" \"D/ro/x\"] :done} (copy \"f\" \"ro/x\" none))
+           (contains? #{[\"AccessDeniedException\" \"D/ro/y\"] :done} (copy \"sub\" \"ro/y\" none))
+           (contains? #{[\"AccessDeniedException\" \"D/f -> D/ro/z\"] :done} (move \"f\" \"ro/z\" none))]]
+    (.setWritable (f \"ro\") true false)
+    (run! #(.delete (f %)) [\"f\" \"sub/x\" \"sub\" \"ro/x\" \"ro/y\" \"ro/z\" \"ro\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a copy is made with the source's permissions under the umask, and with exactly them under COPY_ATTRIBUTES"
+   :expected "[[true true] [true true] [true true] [true true]]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"mode\" fa)
+      p (fn [s] (.resolve d ^String s))
+      mode (fn [s] (java.nio.file.attribute.PosixFilePermissions/toString (java.nio.file.Files/getPosixFilePermissions (p s) (make-array java.nio.file.LinkOption 0))))
+      chmod (fn [s m] (java.nio.file.Files/setPosixFilePermissions (p s) (java.nio.file.attribute.PosixFilePermissions/fromString m)))
+      copy (fn [a b & o] (java.nio.file.Files/copy ^java.nio.file.Path (p a) ^java.nio.file.Path (p b) ^\"[Ljava.nio.file.CopyOption;\" (into-array java.nio.file.CopyOption o)))
+      attrs java.nio.file.StandardCopyOption/COPY_ATTRIBUTES]
+  (java.nio.file.Files/createFile (p \"newf\") fa)
+  (java.nio.file.Files/createDirectory (p \"newd\") fa)
+  (java.nio.file.Files/createFile (p \"f\") fa)
+  (java.nio.file.Files/createDirectory (p \"d\") fa)
+  (let [r (vec (for [[src fresh open shut] [[\"f\" \"newf\" \"rw-rw-rw-\" \"rw-------\"] [\"d\" \"newd\" \"rwxrwxrwx\" \"rwx------\"]]
+                     m [open shut]]
+                 (do (chmod src m) (copy src \"c\") (copy src \"a\" attrs)
+                     (let [r [(= (mode \"c\") (if (= m open) (mode fresh) shut)) (= m (mode \"a\"))]]
+                       (run! #(.delete (.toFile (p %))) [\"a\" \"c\"])
+                       r))))]
+    (run! #(.delete (.toFile (p %))) [\"newf\" \"newd\" \"f\" \"d\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "copy refuses ATOMIC_MOVE, move refuses COPY_ATTRIBUTES, and both a null option"
+   :expected "[[\"UnsupportedOperationException\" \"Unsupported copy option: ATOMIC_MOVE\"] [\"UnsupportedOperationException\" \"Unsupported option: COPY_ATTRIBUTES\"] [\"NullPointerException\" nil] [\"NullPointerException\" nil] [\"UnsupportedOperationException\" \"COPY_ATTRIBUTES not supported\"] [\"a\" \"b\"]]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"opt\" fa)
+      p (fn [s] (.resolve d ^String s))
+      f (fn [s] (.toFile (p s)))
+      os (fn [& o] (into-array java.nio.file.CopyOption o))
+      run (fn [g] (try (g) :done (catch Exception e [(.getSimpleName (class e)) (.getMessage e)])))
+      copy (fn [o] (run #(java.nio.file.Files/copy ^java.nio.file.Path (p \"a\") ^java.nio.file.Path (p \"b\") ^\"[Ljava.nio.file.CopyOption;\" o)))
+      move (fn [o] (run #(java.nio.file.Files/move (p \"a\") (p \"b\") o)))
+      rep java.nio.file.StandardCopyOption/REPLACE_EXISTING]
+  (spit (f \"a\") \"a\")
+  (spit (f \"b\") \"b\")
+  (let [r [(copy (os rep java.nio.file.StandardCopyOption/ATOMIC_MOVE))
+           (move (os rep java.nio.file.StandardCopyOption/COPY_ATTRIBUTES))
+           (copy (os rep nil)) (move (os rep nil))
+           (run #(java.nio.file.Files/copy ^java.io.InputStream (java.io.ByteArrayInputStream. (byte-array 3)) ^java.nio.file.Path (p \"b\") ^\"[Ljava.nio.file.CopyOption;\" (os rep java.nio.file.StandardCopyOption/COPY_ATTRIBUTES)))
+           (mapv #(slurp (f %)) [\"a\" \"b\"])]]
+    (run! #(.delete (f %)) [\"a\" \"b\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a copy with NOFOLLOW_LINKS copies the link, and moving one moves it"
+   :expected "[[true \"none\"] [true \"none\"] false \"NoSuchFileException\"]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"lnk\" fa)
+      p (fn [s] (.resolve d ^String s))
+      look (fn [s] [(java.nio.file.Files/isSymbolicLink (p s)) (str (java.nio.file.Files/readSymbolicLink (p s)))])
+      os (fn [& o] (into-array java.nio.file.CopyOption o))
+      copy (fn [a b o] (java.nio.file.Files/copy ^java.nio.file.Path (p a) ^java.nio.file.Path (p b) ^\"[Ljava.nio.file.CopyOption;\" o))]
+  (java.nio.file.Files/createSymbolicLink (p \"l\") (.getPath (java.nio.file.FileSystems/getDefault) \"none\" (make-array String 0)) fa)
+  (spit (.toFile (p \"t\")) \"t\")
+  (copy \"l\" \"t\" (os java.nio.file.LinkOption/NOFOLLOW_LINKS java.nio.file.StandardCopyOption/REPLACE_EXISTING))
+  (java.nio.file.Files/move (p \"l\") (p \"m\") (os))
+  (let [r [(look \"t\") (look \"m\") (java.nio.file.Files/isSymbolicLink (p \"l\"))
+           (try (copy \"m\" \"c\" (os)) (catch java.nio.file.FileSystemException e (.getSimpleName (class e))))]]
+    (run! #(.delete (.toFile (p %))) [\"l\" \"m\" \"t\" \"c\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "isSameFile of a missing file is NoSuchFileException naming it, unless the two paths are equal"
+   :expected "[true true true false [\"NoSuchFileException\" \"D/none\"] [\"NoSuchFileException\" \"D/none\"]]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      d (java.nio.file.Files/createTempDirectory \"sf\" fa)
+      p (fn [s] (.resolve d ^String s))
+      same (fn [a b] (try (java.nio.file.Files/isSameFile (p a) (p b))
+                          (catch java.nio.file.FileSystemException e
+                            [(.getSimpleName (class e)) (clojure.string/replace (.getMessage e) (str d) \"D\")])))]
+  (spit (.toFile (p \"f\")) \"f\")
+  (spit (.toFile (p \"g\")) \"f\")
+  (java.nio.file.Files/createSymbolicLink (p \"l\") (p \"f\") fa)
+  (let [r [(same \"none\" \"none\") (same \"l\" \"f\") (same \"./f\" \"f\") (same \"f\" \"g\") (same \"none\" \"f\") (same \"f\" \"none\")]]
+    (run! #(.delete (.toFile (p %))) [\"l\" \"f\" \"g\" \"\"])
+    r))"
+   :portability :jvm}
+  {:suite "host-interop / java.nio.file.Files" :label "a copy between two file systems reads its source before it deletes the target"
+   :expected "[[\"NoSuchFileException\" \"/none\" \"kept\"] [\"NoSuchFileException\" \"D/none\" \"in\"] [\"b\" 1000000000000] [false \"b\" 1000000000000]]"
+   :actual "(let [fa (make-array java.nio.file.attribute.FileAttribute 0)
+      no (make-array java.nio.file.LinkOption 0)
+      d (java.nio.file.Files/createTempDirectory \"two\" fa)
+      p (fn [s] (.resolve d ^String s))
+      os (fn [& o] (into-array java.nio.file.CopyOption o))
+      rep java.nio.file.StandardCopyOption/REPLACE_EXISTING
+      attrs java.nio.file.StandardCopyOption/COPY_ATTRIBUTES
+      copy (fn [a b o] (java.nio.file.Files/copy ^java.nio.file.Path a ^java.nio.file.Path b ^\"[Ljava.nio.file.CopyOption;\" o))
+      text (fn [x] (String. (java.nio.file.Files/readAllBytes x)))
+      left (fn [x] (if (java.nio.file.Files/exists x no) (text x) :gone))
+      mtime (fn [x] (.toMillis (java.nio.file.Files/getLastModifiedTime x no)))
+      fails (fn [a b] (try (copy a b (os rep)) :done
+                           (catch java.nio.file.FileSystemException e
+                             [(.getSimpleName (class e)) (clojure.string/replace (.getMessage e) (str d) \"D\") (left b)])))
+      r (with-open [fs (java.nio.file.FileSystems/newFileSystem (p \"z.zip\") {\"create\" \"true\"})]
+          (let [z (fn [s] (.getPath fs s (make-array String 0)))
+                put (fn [x s] (java.nio.file.Files/write x (.getBytes ^String s) (make-array java.nio.file.OpenOption 0)))
+                stamp (fn [x] (java.nio.file.Files/setLastModifiedTime x (java.nio.file.attribute.FileTime/fromMillis 1000000000000)))]
+            (put (p \"t\") \"kept\") (put (z \"/in\") \"in\") (put (z \"/b\") \"b\") (stamp (z \"/b\"))
+            [(fails (z \"/none\") (p \"t\"))
+             (fails (p \"none\") (z \"/in\"))
+             (do (copy (z \"/b\") (p \"t\") (os rep attrs)) [(text (p \"t\")) (mtime (p \"t\"))])
+             (do (java.nio.file.Files/move (z \"/b\") (p \"m\") (os))
+                 [(java.nio.file.Files/exists (z \"/b\") no) (text (p \"m\")) (mtime (p \"m\"))])]))]
+  (run! #(.delete (.toFile (p %))) [\"z.zip\" \"t\" \"m\" \"\"])
+  r)"
+   :portability :jvm}
   ;; A REPLACE_EXISTING move whose target cannot be removed is the JDK's AccessDeniedException
   ;; naming the TARGET (jolt-lang/jolt#1263). Where a read-only directory does not block the
   ;; delete (root, Windows) the move simply succeeds, which also answers true.
