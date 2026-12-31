@@ -575,25 +575,31 @@
 ;; answers on the JVM. The reify's own method table is consulted before these
 ;; (protocol-resolve), so an inline impl still wins.
 ;;
-;; A function of the protocol list and the class graph only, so it is memoized
-;; per list (interned by make-reified-delegating, so one per reify site) and
-;; stamped with jch-graph-epoch, which is what changes an interface's ancestry.
+;; The class a reify form or a proxy generates leads, so (extend (class r) P …)
+;; reaches its instances. IObj, which every reify implements, or a proxy's IProxy is
+;; among them, and what the instance a proxy extends is, which a library's class may say
+;; more of than the graph. One list per class for as long as the graph stands, kept by the
+;; class's name object, so the memos keyed on a tag list hold it. A reify made without a
+;; form has no class: its list goes by its protocols (interned, make-reified-delegating).
 (define jreify-tags-memo (make-weak-eq-hashtable))
-;; A reify form's or proxy's own generated class leads, so (extend (class r) P …)
-;; reaches its instances.
 (define (jreify-host-tags obj)
-  (let ((tags (jreify-protos-host-tags obj)) (c (reify-class-name obj)))
-    (if c (cons c tags) tags)))
-(define (jreify-protos-host-tags obj)
-  (let* ((ps (jreify-protos obj))
-         (e (hashtable-ref jreify-tags-memo ps #f)))
+  (let* ((c (reify-class-name obj))
+         (key (or c (jreify-protos obj)))
+         (e (hashtable-ref jreify-tags-memo key #f)))
     (if (and e (fx= (car e) jch-graph-epoch))
         (cdr e)
         (let* ((epoch jch-graph-epoch)
-               (tags (jch-spell-tags (jch-linearize (map proto-iface-name ps)))))
+               (own (if (and c (jreify-proxy? obj)) "clojure.lang.IProxy" "clojure.lang.IObj"))
+               (base (jreify-delegate obj))
+               (tags (jch-spell-tags
+                       (jch-linearize
+                         (append (map proto-iface-name (jreify-protos obj))
+                                 (if base (filter dotted-name? (value-host-tags base)) '())
+                                 (list own)))))
+               (tags (if c (cons c tags) tags)))
           (jolt-with-mutex jch-cache-mutex
             (when (fx= epoch jch-graph-epoch)
-              (hashtable-set! jreify-tags-memo ps (cons epoch tags))))
+              (hashtable-set! jreify-tags-memo key (cons epoch tags))))
           tags))))
 
 ;; A class's tags with jolt's EXTRA spellings for the same representation spliced
@@ -622,8 +628,8 @@
               (hashtable-set! jch-tags-plus-cache name (cons epoch result))))
           result))))
 ;; Is TAGS a list the class graph hands out and keeps — jch-tags', jch-tags-plus',
-;; a fn class's or a library class's cached list for its own head — as opposed to one
-;; built for a single call (a record's cons onto its ancestry, a reify's)?
+;; a fn class's, a library class's or a reify's cached list for its own head — as opposed
+;; to one built for a single call?
 ;; A per-call list is never the same object twice, so a cache keyed on the
 ;; object must not store it.
 (define (graph-owned-tags? tags)
@@ -635,7 +641,10 @@
              (let ((e (hashtable-ref fn-class-tags-tbl head #f)))
                (and e (eq? tags (cdr e))))
              (let ((e (hashtable-ref lib-class-tags-tbl head #f)))
-               (and e (eq? tags (vector-ref e 2))))))))
+               (and e (eq? tags (vector-ref e 2))))
+             (jolt-with-mutex jch-cache-mutex
+               (let ((e (hashtable-ref jreify-tags-memo head #f)))
+                 (and e (eq? tags (cdr e)))))))))
 ;; A fn class's dispatch tags: the class, then AFunction's ancestry. One list per
 ;; class (rebuilt when the class graph moves), so the memos keyed on the list
 ;; (resolve-memo, satisfies?'s) hit for every closure of a site. Read unlocked,
@@ -806,21 +815,12 @@
         ;; no modeled class (in-stream) returns #f and falls through.
         ((and (jhost? obj) (jhost-value-tags (jhost-tag obj))) => (lambda (tags) tags))
         ;; arrays dispatch by their JVM array-class name — extend-protocol to
-        ;; (Class/forName "[B") for byte[] (data.json, aws-api), "[C" for char[].
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'byte)) '("[B" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'char)) '("[C" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'int)) '("[I" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'long)) '("[J" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'double)) '("[D" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'short)) '("[S" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'float)) '("[F" "Object"))
-        ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'boolean)) '("[Z" "Object"))
-        ;; a typed reference array (String[], int[][]) is also an Object[]
+        ;; (Class/forName "[B") for byte[] (data.json, aws-api), "[C" for char[] — and
+        ;; what every array is; a typed reference array (String[], int[][]) is also an
+        ;; Object[]
         ((jolt-array? obj)
-         (let ((k (jolt-array-kind obj)))
-           (if (string? k)
-               (list (na-kind-class-name k) "[Ljava.lang.Object;" "Object")
-               '("[Ljava.lang.Object;" "Object"))))
+         (let* ((k (jolt-array-kind obj)) (name (na-kind-class-name k)))
+           (if (string? k) (jch-tags-plus name '("[Ljava.lang.Object;")) (jch-tags name))))
         ;; host value types with a distinct record repr (not jhost-backed): a regex,
         ;; a #uuid, a #inst Date, a BigDecimal — each derives its ancestry from the
         ;; class graph. A #inst is a java.util.Date and a (Timestamp. ms) the jinst

@@ -1188,17 +1188,23 @@
                         (find-method-any-protocol-arity (jrec-rtag obj) nm (fx+ nargs 1))
                         (reify-method-ref obj nm)))))
     (and f (proc-accepts? f (fx+ nargs 1)) f)))
-;; The methods of IMeta, IObj and IReference on a runtime value whose class has the
-;; interface: (name argument-count interface procedure). A collection's and a program's own
-;; type's are answered before.
-(define meta-methods
+;; What some interfaces and AFn give a runtime value whose class has them:
+;; (name argument-count class procedure). A collection's own table and a program's type's
+;; methods are asked before.
+(define value-class-methods
   (list (list "meta" 0 "clojure.lang.IMeta" (lambda (o) (jolt-meta o)))
         (list "withMeta" 1 "clojure.lang.IObj" (lambda (o m) (jolt-with-meta o m)))
         (list "alterMeta" 2 "clojure.lang.IReference"
               (lambda (o f args) (apply jolt-alter-meta! o f (rd-args->list args))))
-        (list "resetMeta" 1 "clojure.lang.IReference" (lambda (o m) (jolt-reset-meta! o m)))))
-(define (meta-method obj name argc)
-  (let ((row (assoc name meta-methods)))
+        (list "resetMeta" 1 "clojure.lang.IReference" (lambda (o m) (jolt-reset-meta! o m)))
+        (list "hasheq" 0 "clojure.lang.IHashEq" (lambda (o) (jolt-hasheq o)))
+        (list "drop" 1 "clojure.lang.IDrop" (lambda (o n) (jolt-nthnext o n)))
+        (list "keyIterator" 0 "clojure.lang.IMapIterable" (lambda (o) (rd-collection-iterator (jolt-keys o))))
+        (list "valIterator" 0 "clojure.lang.IMapIterable" (lambda (o) (rd-collection-iterator (jolt-vals o))))
+        (list "call" 0 "clojure.lang.AFn" (lambda (o) (jolt-invoke o)))
+        (list "run" 0 "clojure.lang.AFn" (lambda (o) (jolt-invoke o) jolt-nil))))
+(define (value-class-method obj name argc)
+  (let ((row (assoc name value-class-methods)))
     (and row (fx=? argc (cadr row)) (not (jrec? obj)) (not (jreify? obj))
          (jolt-truthy? (instance-check (caddr row) obj))
          (cadddr row))))
@@ -1220,7 +1226,7 @@
              => (lambda (key)
                   (parameterize ((lib-member-retrying key))
                     (record-method-dispatch obj method-name (apply jolt-vector args)))))
-            ((meta-method obj method-name (length args)) => (lambda (m) (apply m obj args)))
+            ((value-class-method obj method-name (length args)) => (lambda (m) (apply m obj args)))
             ((and (not (jolt-nil? obj)) (object-method-fallback method-name))
              => (lambda (m) (apply m obj args)))
             ((respelled-method obj method-name (length args)) => (lambda (m) (apply jolt-invoke m obj args)))
@@ -2660,32 +2666,21 @@
     (hashtable-set! chez-record-type-tbl tag #t)
     (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
       (when fks (chez-record-field-kws-add! fks))))
+  ;; the shapes map's :record flag reads this table, so the inference-registry
+  ;; cache has to rebuild after it changes
   (chez-infer-registry-bump!)
-  (let ((protos (filter (lambda (s) (not (string=? s "clojure.lang.IType")))
-                        (jch-direct-supers tag))))
-    (jch-set-supers! tag (append protos
-                                 '("clojure.lang.IRecord" "clojure.lang.IObj"
-                                   "clojure.lang.IPersistentMap" "java.util.Map"
-                                   "clojure.lang.IHashEq" "java.io.Serializable")))))
+  ;; a defrecord's class ancestry: the record interfaces (their closure supplies
+  ;; Associative/Seqable/ILookup/…) in place of the deftype's IType, beside any
+  ;; protocol interfaces the inline registrations grafted on since the deftype
+  (jch-set-supers! tag (append (filter (lambda (s) (not (string=? s "clojure.lang.IType")))
+                                       (jch-direct-supers tag))
+                               '("clojure.lang.IRecord" "clojure.lang.IObj"
+                                 "clojure.lang.IPersistentMap" "java.util.Map"
+                                 "clojure.lang.IHashEq" "clojure.lang.IKeywordLookup"
+                                 "java.io.Serializable"))))
 (define (register-record-type! name-sym)
   (let ((tag (string-append (chez-current-ns) "." (symbol-t-name name-sym))))
-    (jolt-with-mutex rec-tbl-mu
-      (hashtable-set! chez-record-type-tbl tag #t)
-      (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
-        (when fks (chez-record-field-kws-add! fks))))
-    ;; the shapes map's :record flag reads this table, so the
-    ;; inference-registry cache has to rebuild after it changes.
-    (chez-infer-registry-bump!)
-    ;; a defrecord's class ancestry: replace the deftype IType row with the
-    ;; record interfaces (their closure supplies Associative/Seqable/ILookup/…),
-    ;; keeping any protocol interfaces already grafted by the inline
-    ;; registrations that ran between the deftype ctor and this call.
-    (let ((protos (filter (lambda (s) (not (string=? s "clojure.lang.IType")))
-                          (jch-direct-supers tag))))
-      (jch-set-supers! tag (append protos
-                                   '("clojure.lang.IRecord" "clojure.lang.IObj"
-                                     "clojure.lang.IPersistentMap" "java.util.Map"
-                                     "clojure.lang.IHashEq" "java.io.Serializable"))))
+    (register-record-tag! tag)
     ;; every defrecord gets a static create(map) on the JVM — it is what the
     ;; #ns.Rec{…} literal is read through, positionally or by key.
     ;;

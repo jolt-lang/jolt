@@ -4452,12 +4452,6 @@
                                          (string=? (hsc-last-segment t) iface)))
                         tags)))))
 
-;; values that carry metadata (mirrors jolt-with-meta's set in natives-meta.ss).
-;; A deftype is one only by declaring the interface, which its tags answer for.
-(define (hsc-imeta? x)
-  (or (pvec? x) (pmap? x) (pset? x) (cseq? x) (empty-list-t? x)
-      (jolt-lazyseq? x) (jrec-record? x) (and (jreify? x) (not (jreify-proxy? x)))
-      (procedure? x) (symbol-t? x)))
 (register-instance-check-arm!
   (lambda (type-sym val)
     ;; the value's own class-graph tags (value-host-tags) are authoritative — the
@@ -4469,21 +4463,9 @@
       (let* ((iface (jch-simple-name-for tname))
              (hit (cond
                    ((hsc-simple-name-in-tags? tname iface tags) #t)
-                   ;; IObj/IMeta — metadata-bearing values not tagged via jch-tags
-                   ;; (cseq, empty-list, procedure, sorted-map/set)
-                   ((or (string=? iface "IObj") (string=? iface "IMeta")) (hsc-imeta? val))
                    ((or (string=? iface "IMapEntry") (string=? iface "MapEntry")) (jolt-map-entry? val))
                    ;; IRecord applies only to defrecord, not bare deftype (JVM contract).
                    ((string=? iface "IRecord") (jrec-record? val))
-                   ;; IFn — maps/sets/vectors are callable in jolt beyond the JVM
-                   ;; class hierarchy, so jch-tags doesn't cover them for these types.
-                   ;; A no on these falls THROUGH rather than deciding: a deftype or
-                   ;; reify that declares clojure.lang.IFn is callable and answers
-                   ;; instance? through its own declared interfaces.
-                   ((string=? iface "IFn")
-                    (or (procedure? val) (keyword? val) (symbol-t? val)
-                        (pmap? val) (pset? val) (pvec? val)
-                        'none))
                    ;; reader jhosts — data.json re-wraps a reader in a new
                    ;; PushbackReader unless (instance? PushbackReader r), so this
                    ;; must hold for repeated reads from one reader to work.
@@ -5850,45 +5832,11 @@
 (register-count-arm! hs-hashset? (lambda (c) (hashtable-size (hm-tbl c))))
 ;; contains? on a java.util.Set is Set.contains (RT.contains)
 (register-contains-arm! hs-hashset? (lambda (c k) (if (hashtable-contains? (hm-tbl c) k) #t #f)))
-;; IEditableCollection / ITransient* answer from the representation: the
-;; transient-able persistent collections are editable; a transient reports its
-;; kind's interfaces. Widening only — anything else passes to the other arms.
-(register-instance-check-arm!
-  (lambda (type-sym val)
-    (if (and (symbol-t? type-sym)
-             (or (pvec? val) (pset? val) (pmap? val) (jolt-transient? val)))
-        (let ((short (jch-simple-name-for (symbol-t-name type-sym))))
-          (cond
-             ((string=? short "IEditableCollection")
-              ;; a MapEntry is pvec-backed but not editable on the JVM
-              (if (or (and (pvec? val) (not (jolt-map-entry? val))) (pset? val)
-                      (pmap? val))
-                 #t 'pass))
-            ((string=? short "ITransientCollection")
-             (if (jolt-transient? val) #t 'pass))
-            ((string=? short "ITransientVector")
-             (if (and (jolt-transient? val) (eq? 'vec (jolt-transient-shape val))) #t 'pass))
-            ((or (string=? short "ITransientMap") (string=? short "ITransientAssociative"))
-             (if (and (jolt-transient? val) (eq? 'map (jolt-transient-shape val))) #t 'pass))
-            ((string=? short "ITransientSet")
-             (if (and (jolt-transient? val) (eq? 'set (jolt-transient-shape val))) #t 'pass))
-            (else 'pass)))
-        'pass)))
 ;; (seq a-HashMap) walks its entrySet, like RT.seqFrom over a java.util.Map: the
 ;; map's own entries in the map's own order (hm-seq-entries)
 (register-seq-arm! hm-hashmap? (lambda (x) (jutil-ff-seq x (hm-seq-entries x))))
 ;; Which shims are Iterable (seqable?) is the java.util registry's answer
 ;; (jutil-colls.ss jhost-seqable-shim?): every shim above registers there.
-;; a MapEntry does not carry meta on the JVM (AMapEntry); deny IObj/IMeta so the
-;; pvec backing doesn't claim it.
-(register-instance-check-arm!
-  (lambda (type-sym val)
-    (if (and (symbol-t? type-sym) (jolt-map-entry? val))
-        (let ((tn (symbol-t-name type-sym)))
-          (if (or (string=? tn "IObj") (string=? tn "clojure.lang.IObj")
-                  (string=? tn "IMeta") (string=? tn "clojure.lang.IMeta"))
-              #f 'pass))
-        'pass)))
 ;; a reader-conditional value reports its JVM class, not its tagged-map backing.
 (define (reader-conditional-value? x)
   (jolt-reader-conditional-record? x))

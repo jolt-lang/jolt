@@ -2838,22 +2838,29 @@
 (define jreify-tags-memo (make-weak-eq-hashtable))
 
 (define (jreify-host-tags obj)
-  (let ((tags (jreify-protos-host-tags obj))
-        (c (reify-class-name obj)))
-    (if c (cons c tags) tags)))
-
-(define (jreify-protos-host-tags obj)
-  (let* ((ps (jreify-protos obj))
-         (e (hashtable-ref jreify-tags-memo ps #f)))
+  (let* ((c (reify-class-name obj))
+         (key (or c (jreify-protos obj)))
+         (e (hashtable-ref jreify-tags-memo key #f)))
     (if (and e (fx= (car e) jch-graph-epoch))
         (cdr e)
         (let* ((epoch jch-graph-epoch)
+               (own (if (and c (jreify-proxy? obj))
+                        "clojure.lang.IProxy"
+                        "clojure.lang.IObj"))
+               (base (jreify-delegate obj))
                (tags (jch-spell-tags
-                       (jch-linearize (map proto-iface-name ps)))))
+                       (jch-linearize
+                         (append
+                           (map proto-iface-name (jreify-protos obj))
+                           (if base
+                               (filter dotted-name? (value-host-tags base))
+                               '())
+                           (list own)))))
+               (tags (if c (cons c tags) tags)))
           (jolt-with-mutex
             jch-cache-mutex
             (when (fx= epoch jch-graph-epoch)
-              (hashtable-set! jreify-tags-memo ps (cons epoch tags))))
+              (hashtable-set! jreify-tags-memo key (cons epoch tags))))
           tags))))
 
 (define jch-tags-plus-cache
@@ -2888,7 +2895,11 @@
              (let ((e (hashtable-ref fn-class-tags-tbl head #f)))
                (and e (eq? tags (cdr e))))
              (let ((e (hashtable-ref lib-class-tags-tbl head #f)))
-               (and e (eq? tags (vector-ref e 2))))))))
+               (and e (eq? tags (vector-ref e 2))))
+             (jolt-with-mutex
+               jch-cache-mutex
+               (let ((e (hashtable-ref jreify-tags-memo head #f)))
+                 (and e (eq? tags (cdr e)))))))))
 
 (define fn-class-tags-tbl
   (make-hashtable string-hash string=?))
@@ -3052,28 +3063,12 @@
        fn-class-tags)
       ((and (jhost? obj) (jhost-value-tags (jhost-tag obj))) =>
        (lambda (tags) tags))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'byte))
-       '("[B" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'char))
-       '("[C" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'int))
-       '("[I" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'long))
-       '("[J" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'double))
-       '("[D" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'short))
-       '("[S" "Object"))
-      ((and (jolt-array? obj) (eq? (jolt-array-kind obj) 'float))
-       '("[F" "Object"))
-      ((and (jolt-array? obj)
-            (eq? (jolt-array-kind obj) 'boolean))
-       '("[Z" "Object"))
       ((jolt-array? obj)
-       (let ((k (jolt-array-kind obj)))
+       (let* ((k (jolt-array-kind obj))
+              (name (na-kind-class-name k)))
          (if (string? k)
-             (list (na-kind-class-name k) "[Ljava.lang.Object;" "Object")
-             '("[Ljava.lang.Object;" "Object"))))
+             (jch-tags-plus name '("[Ljava.lang.Object;"))
+             (jch-tags name))))
       ((regex-t? obj) (jch-tags "java.util.regex.Pattern"))
       ((matcher-t? obj) (jch-tags "java.util.regex.Matcher"))
       ((juuid? obj) (jch-tags "java.util.UUID"))
@@ -5588,7 +5583,7 @@
                      (reify-method-ref obj nm)))))
     (and f (proc-accepts? f (fx+ nargs 1)) f)))
 
-(define meta-methods
+(define value-class-methods
   (list
     (list
       "meta"
@@ -5610,10 +5605,40 @@
       "resetMeta"
       1
       "clojure.lang.IReference"
-      (lambda (o m) (jolt-reset-meta! o m)))))
+      (lambda (o m) (jolt-reset-meta! o m)))
+    (list
+      "hasheq"
+      0
+      "clojure.lang.IHashEq"
+      (lambda (o) (jolt-hasheq o)))
+    (list
+      "drop"
+      1
+      "clojure.lang.IDrop"
+      (lambda (o n) (jolt-nthnext o n)))
+    (list
+      "keyIterator"
+      0
+      "clojure.lang.IMapIterable"
+      (lambda (o) (rd-collection-iterator (jolt-keys o))))
+    (list
+      "valIterator"
+      0
+      "clojure.lang.IMapIterable"
+      (lambda (o) (rd-collection-iterator (jolt-vals o))))
+    (list
+      "call"
+      0
+      "clojure.lang.AFn"
+      (lambda (o) (jolt-invoke o)))
+    (list
+      "run"
+      0
+      "clojure.lang.AFn"
+      (lambda (o) (jolt-invoke o) jolt-nil))))
 
-(define (meta-method obj name argc)
-  (let ((row (assoc name meta-methods)))
+(define (value-class-method obj name argc)
+  (let ((row (assoc name value-class-methods)))
     (and row
          (fx=? argc (cadr row))
          (not (jrec? obj))
@@ -5644,7 +5669,7 @@
                    obj
                    method-name
                    (apply jolt-vector args)))))
-            ((meta-method obj method-name (length args)) =>
+            ((value-class-method obj method-name (length args)) =>
              (lambda (m) (apply m obj args)))
             ((and (not (jolt-nil? obj))
                   (object-method-fallback method-name)) =>
@@ -7149,47 +7174,24 @@
     (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
       (when fks (chez-record-field-kws-add! fks))))
   (chez-infer-registry-bump!)
-  (let ((protos (filter
-                  (lambda (s) (not (string=? s "clojure.lang.IType")))
-                  (jch-direct-supers tag))))
-    (jch-set-supers!
-      tag
-      (append
-        protos
-        '("clojure.lang.IRecord" "clojure.lang.IObj" "clojure.lang.IPersistentMap"
-           "java.util.Map" "clojure.lang.IHashEq"
-           "java.io.Serializable")))))
+  (jch-set-supers!
+    tag
+    (append
+      (filter
+        (lambda (s) (not (string=? s "clojure.lang.IType")))
+        (jch-direct-supers tag))
+      '("clojure.lang.IRecord" "clojure.lang.IObj" "clojure.lang.IPersistentMap"
+         "java.util.Map" "clojure.lang.IHashEq"
+         "clojure.lang.IKeywordLookup" "java.io.Serializable"))))
 
 (define (register-record-type! name-sym)
   (let ((tag (string-append
                (chez-current-ns)
                "."
                (symbol-t-name name-sym))))
-    (jolt-with-mutex
-      rec-tbl-mu
-      (hashtable-set! chez-record-type-tbl tag #t)
-      (let ((fks (hashtable-ref chez-record-fields-tbl tag #f)))
-        (when fks (chez-record-field-kws-add! fks))))
-    (chez-infer-registry-bump!)
-    (let ((protos (filter
-                    (lambda (s) (not (string=? s "clojure.lang.IType")))
-                    (jch-direct-supers tag))))
-      (jch-set-supers!
-        tag
-        (append
-          protos
-          '("clojure.lang.IRecord" "clojure.lang.IObj" "clojure.lang.IPersistentMap"
-             "java.util.Map" "clojure.lang.IHashEq"
-             "java.io.Serializable"))))
-    (let ((ctor (hashtable-ref class-ctors-tbl tag #f))
-          (shape (hashtable-ref
-                   chez-record-shapes-tbl
-                   (string-append
-                     (chez-current-ns)
-                     "/->"
-                     (symbol-t-name name-sym))
-                   #f)))
-      (when (and ctor shape)
+    (register-record-tag! tag)
+    (when (hashtable-ref class-ctors-tbl tag #f)
+      (let ((make (record-map-maker tag)))
         (user-type-statics-merge!
           tag
           (list
