@@ -4501,18 +4501,18 @@
          (jio-buffered-in (make-in-stream-markable (open-bytevector-input-port (src-bytevector x)))))
         ((uri-jhost? x) (apply jio-input-stream (uri->url x) opts))
         ((and (jhost? x) (string=? (jhost-tag x) "url"))
-         (if (jar-path? (url-spec x))
-             (jar-path-stream (url-spec x))
-             (let ((up (file-url->path (url-spec x)))) (jio-open-in-file-buffered up up))))
+         (if (string=? (url-protocol (url-spec x)) "file")
+             (let ((up (file-url->path (url-spec x)))) (jio-open-in-file-buffered up up))
+             (make-buffered-in-stream (url-open-stream x))))
         ;; io/resource's answer for a resource baked into a built binary — a
         ;; java.net.URL with an openStream (io.ss embedded-res). Without this arm
         ;; (io/input-stream (io/resource "baked.txt")) threw in a built binary
         ;; while the same call on a file: URL worked. The content is the source
         ;; string or a bytevector, whichever the embed stored.
         ((embedded-res? x)
-         (jio-buffered-in (make-in-stream (open-bytevector-input-port (embedded-res-bytes x)))))
+         (jio-buffered-in (make-in-stream-markable (open-bytevector-input-port (embedded-res-bytes x)))))
         ;; an entry inside a jar on the roots streams out of the archive (io.ss)
-        ((jar-path? x) (jar-path-stream x))
+        ((jar-path? x) (make-buffered-in-stream (jar-path-stream x)))
         ((string? x) (jio-open-in-file-buffered (io-source-path x) (if (file-url-string? x) (file-url->path x) x)))
         ((socket-value? x) (socket-stream x "getInputStream"))
         (else (jio-extended x "make-input-stream" opts
