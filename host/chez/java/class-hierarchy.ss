@@ -355,9 +355,13 @@
         result)))
 
 ;; ns segment munging for a JVM-spelled class name: dashes become underscores
-;; (clojure.core-test.x -> clojure.core_test.x).
+;; (clojure.core-test.x -> clojure.core_test.x). S itself when it has none.
 (define (jch-munge-segments s)
-  (list->string (map (lambda (c) (if (char=? c #\-) #\_ c)) (string->list s))))
+  (let loop ((i (fx- (string-length s) 1)))
+    (cond ((fx<? i 0) s)
+          ((char=? (string-ref s i) #\-)
+           (list->string (map (lambda (c) (if (char=? c #\-) #\_ c)) (string->list s))))
+          (else (loop (fx- i 1))))))
 ;; The JVM name of a deftype/defrecord class: the namespace munged and the type's
 ;; own name as written. deftype names its class (str (namespace-munge *ns*) "."
 ;; name), so (defrecord exception-record ...) in clj-commons.slingshot-test is

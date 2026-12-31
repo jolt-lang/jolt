@@ -1395,9 +1395,10 @@
 (define (dot-coll-core name . args) (apply jolt-invoke (var-deref "clojure.core" name) args))
 
 ;; Is the call one of the method S at one of the argument counts C? At another count it
-;; is another method, which the collection has not.
+;; is another method, which the collection has not. The count is asked first: it rules out
+;; most of a table without a string comparison.
 (define-syntax dot-is?
-  (syntax-rules () ((_ name n s c ...) (and (string=? name s) (or (fx=? n c) ...)))))
+  (syntax-rules () ((_ name n s c ...) (and (or (fx=? n c) ...) (string=? name s)))))
 
 ;; Mirror coll-interop: return a one-element list boxing the result (so a jolt-nil
 ;; result is still distinguishable from "not a collection method"), or #f.
@@ -1835,13 +1836,13 @@
 ;; A compiled site pairs its string table with a weak memo for the name
 ;; objects seen at calls. Hashing the method spelling on every call dominated
 ;; dispatch during decoder construction. Cache the slot (including misses),
-;; then read the closure from this instance. Proxies build their own string
-;; table per object and use it directly.
+;; then read the closure from this instance.
 ;; The memo is keyed eq? on the name object, which is the same literal at a
 ;; compiled call. A caller that builds the name per call (a reflective invoke)
 ;; would add one entry per call, so past a few dozen names the memo stops
 ;; growing and those lookups hash the spelling instead.
-;; A site's slots are #(string table, memo, core memo); a proxy's the string table.
+;; A site's slots are #(string table, memo, core memo). A proxy has the string table
+;; there, which tells it from a reify, and the slots in its env.
 (define reify-method-slot-memo-cap 32)
 (define (reify-method-slot-miss slots name)
   (let ((i (hashtable-ref (vector-ref slots 0) name #f)) (memo (vector-ref slots 1)))
@@ -1852,12 +1853,10 @@
 (define (reify-method-ref obj name)
   (and (jreify? obj)
        (let* ((m (jreify-methods obj))
-              (slots (car m))
-              (site? (vector? slots))
-              (i (if site?
-                     (let ((i (hashtable-ref (vector-ref slots 1) name 'uncached)))
-                       (if (eq? i 'uncached) (reify-method-slot-miss slots name) i))
-                     (hashtable-ref slots name #f))))
+              (site? (vector? (car m)))
+              (slots (if site? (car m) (jreify-env obj)))
+              (i (hashtable-ref (vector-ref slots 1) name 'uncached))
+              (i (if (eq? i 'uncached) (reify-method-slot-miss slots name) i)))
          (cond (i (vector-ref (cdr m) i))
                ;; only a proxy extends a class
                (site? #f)
@@ -1869,23 +1868,24 @@
 ;; implements an interface core fns call the name through (records-coll.ss
 ;; core-method-ifaces). A protocol of the program's with a method called count makes X
 ;; no Counted. Kept per site in the core memo, (class graph epoch . table), which is
-;; replaced whole when the graph has changed; a proxy's answer is kept for its supers.
+;; replaced whole when the graph has changed; a proxy's answers are kept for its supers.
 (define (reify-core-method x name)
-  (let* ((m (jreify-methods x)) (slots (car m)))
-    (if (vector? slots)
-        (let* ((memo (vector-ref slots 2))
-               (i (if (eqv? (car memo) jch-graph-epoch) (hashtable-ref (cdr memo) name 'uncached) 'uncached))
-               (i (if (eq? i 'uncached) (reify-core-slot-miss x slots name) i)))
-          (if (fixnum? i) (vector-ref (cdr m) i) i))
-        (and (proxy-core-name? x name) (reify-method-ref x name)))))
+  (let* ((m (jreify-methods x))
+         (slots (if (vector? (car m)) (car m) (jreify-env x)))
+         (memo (vector-ref slots 2))
+         (i (if (eqv? (car memo) jch-graph-epoch) (hashtable-ref (cdr memo) name 'uncached) 'uncached))
+         (i (if (eq? i 'uncached) (reify-core-slot-miss x slots name) i)))
+    (cond ((fixnum? i) (vector-ref (cdr m) i))
+          ((eq? i 'inherited) (reify-inherited-hook x name))
+          (else i))))
 ;; The slot of the method, #f, or what raises for one the reify leaves out of an
-;; interface it implements.
+;; interface it implements; 'inherited for one a proxy leaves out.
 (define (reify-core-slot-miss x slots name)
   (let* ((epoch (jch-epoch))
          (i (hashtable-ref (vector-ref slots 0) name #f))
-         (i (if i
-                (and (reify-implements-core? x name) i)
-                (abstract-core-method name #f (lambda (i) (reify-isa? x i))))))
+         (i (cond ((or i (not (vector? (car (jreify-methods x)))))
+                   (and (reify-implements-core? x name) (or i 'inherited)))
+                  (else (abstract-core-method name #f (lambda (i) (reify-isa? x i)))))))
     (jolt-with-mutex reify-shape-mu
       (when (not (eqv? (car (vector-ref slots 2)) epoch))
         (let ((fresh (cons epoch (make-weak-eq-hashtable))))
@@ -1901,24 +1901,6 @@
     (or (not ifaces)
         (exists (lambda (i) (reify-isa? x i)) ifaces)
         (exists (lambda (p) (and (not (proto-key-qualified? p)) (not (jch-known? p)))) (jreify-protos x)))))
-(define proxy-core-memo (make-weak-eq-hashtable))     ; interned supers -> (epoch . table name -> boolean)
-(define (proxy-core-name? x name)
-  (let* ((ps (jreify-protos x))
-         (e (hashtable-ref proxy-core-memo ps #f))
-         (hit (if (and e (eqv? (car e) jch-graph-epoch)) (hashtable-ref (cdr e) name 'uncached) 'uncached)))
-    (if (eq? hit 'uncached)
-        (let* ((epoch (jch-epoch)) (v (and (reify-implements-core? x name) #t)))
-          (jolt-with-mutex reify-shape-mu
-            (let* ((e (hashtable-ref proxy-core-memo ps #f))
-                   (e (if (and e (eqv? (car e) epoch))
-                          e
-                          (let ((fresh (cons epoch (make-weak-eq-hashtable))))
-                            (hashtable-set! proxy-core-memo ps fresh)
-                            fresh))))
-              (when (fx<? (hashtable-size (cdr e)) reify-method-slot-memo-cap)
-                (hashtable-set! (cdr e) name v))))
-          v)
-        hit)))
 ;; What a proxy inherits under NAME from an abstract class of clojure.lang, or #f
 ;; (java/apersistent-coll.ss; a host that models none answers #f).
 (define reify-inherited-hook (lambda (obj name) #f))
@@ -2067,22 +2049,46 @@
         (if (and (pair? proto-names) (null? (cdr proto-names)) (jolt-coll-pred? (car proto-names)))
             (seq->list (car proto-names))
             proto-names))))
-;; The general entry (proxy, and any caller holding a {name fn} map): the layout
-;; is built for this call.
+;; The general entry: a proxy, and any caller holding a {name fn} map.
 (define (make-reified-delegating methods-map delegate proto-names)
   (make-reified-delegating/protos methods-map delegate (reify-proto-names proto-names)))
 ;; …with PROTOS already interned (a proxy site interns its supers once)
 (define (make-reified-delegating/protos methods-map delegate protos)
   (let* ((ks (seq->list (jolt-keys methods-map)))
-         (slots (make-hashtable string-hash string=?))
-         (fns (make-vector (length ks))))
-    (let loop ((ks ks) (i 0))
-      (unless (null? ks)
-        (let ((p (car ks)))
-          (hashtable-set! slots (if (keyword? p) (keyword-t-name p) p) i)
-          (vector-set! fns i (jolt-get methods-map p jolt-nil))
-          (loop (cdr ks) (fx+ i 1)))))
-    (make-jreify (cons slots fns) protos delegate #f jolt-nil #f #f)))
+         (slots (proxy-slots protos ks))
+         (named (vector-ref slots 0)))
+    ;; a delegate can affect str, whose arms are kept by the string table (host-static.ss
+    ;; set-print-arms-for!): one that has a delegate has a table of its own
+    (make-jreify (cons (if delegate (hashtable-copy named) named)
+                       (list->vector (map (lambda (k) (jolt-get methods-map k jolt-nil)) ks)))
+                 protos delegate #f jolt-nil #f slots)))
+;; The slots of a proxy of PROTOS whose methods are named by KS, one for all that have the
+;; same: interned supers -> ((keys . slots) ...), the first few kept.
+(define proxy-slots-memo (make-weak-eq-hashtable))
+(define proxy-slots-memo-cap 8)
+(define (proxy-slots protos ks)
+  (define (same? as bs)
+    (cond ((null? as) (null? bs))
+          ((null? bs) #f)
+          (else (and (or (eq? (car as) (car bs)) (equal? (car as) (car bs))) (same? (cdr as) (cdr bs))))))
+  (define (kept) (hashtable-ref proxy-slots-memo protos '()))
+  (let loop ((es (kept)))
+    (cond ((null? es)
+           (let ((slots (make-reify-slots (map (lambda (k) (if (keyword? k) (keyword-t-name k) k)) ks))))
+             (jolt-with-mutex reify-shape-mu
+               (when (fx<? (length (kept)) proxy-slots-memo-cap)
+                 (hashtable-set! proxy-slots-memo protos (cons (cons ks slots) (kept)))))
+             slots))
+          ((same? (caar es) ks) (cdar es))
+          (else (loop (cdr es))))))
+;; #(string table name -> index, memo, core memo) for methods named NAMES, in order
+(define (make-reify-slots names)
+  (let ((named (make-hashtable string-hash string=?)))
+    (let loop ((ns names) (i 0))
+      (unless (null? ns)
+        (hashtable-set! named (car ns) i)
+        (loop (cdr ns) (fx+ i 1))))
+    (vector named (make-weak-eq-hashtable) (cons #f #f))))
 ;; The reify macro's entry: SHAPE is the site's literal [[method-name …]
 ;; [protocol …]], a constant the site's pool binds once, so it is the same object
 ;; for every instance the site builds and its layout is computed once, keyed eq?
@@ -2092,15 +2098,10 @@
 (define (reify-shape-layout shape)
   (or (hashtable-ref reify-shape-memo shape #f)
       (let* ((names (seq->list (jolt-nth shape 0)))
-             (named-slots (make-hashtable string-hash string=?))
-             (slots (vector named-slots (make-weak-eq-hashtable) (cons #f #f)))
+             (slots (make-reify-slots names))
              (protos (reify-proto-names (seq->list (jolt-nth shape 1))))
              ;; #(slots protos class-name impls-noted? method-names)
              (layout (vector slots protos (and (fx>? (jolt-count shape) 2) (jolt-nth shape 2)) #f names)))
-        (let loop ((ns names) (i 0))
-          (unless (null? ns)
-            (hashtable-set! named-slots (car ns) i)
-            (loop (cdr ns) (fx+ i 1))))
         ;; a site compiled with its class name (the macro's third element) hands
         ;; it to every instance; code compiled before that reports the shared
         ;; placeholder

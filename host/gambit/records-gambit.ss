@@ -5763,7 +5763,7 @@
 (define-syntax dot-is?
   (syntax-rules ()
     ((_ name n s c ...)
-     (and (string=? name s) (or (fx=? n c) ...)))))
+     (and (or (fx=? n c) ...) (string=? name s)))))
 
 (define (dot-coll-method obj name args)
   (dot-coll-method/n obj name args (length args)))
@@ -6197,17 +6197,12 @@
 (define (reify-method-ref obj name)
   (and (jreify? obj)
        (let* ((m (jreify-methods obj))
-              (slots (car m))
-              (site? (vector? slots))
-              (i (if site?
-                     (let ((i (hashtable-ref
-                                (vector-ref slots 1)
-                                name
-                                'uncached)))
-                       (if (eq? i 'uncached)
-                           (reify-method-slot-miss slots name)
-                           i))
-                     (hashtable-ref slots name #f))))
+              (site? (vector? (car m)))
+              (slots (if site? (car m) (jreify-env obj)))
+              (i (hashtable-ref (vector-ref slots 1) name 'uncached))
+              (i (if (eq? i 'uncached)
+                     (reify-method-slot-miss slots name)
+                     i)))
          (cond
            (i (vector-ref (cdr m) i))
            (site? #f)
@@ -6220,27 +6215,31 @@
         (if (vector? slots) (vector-ref slots 0) slots)))))
 
 (define (reify-core-method x name)
-  (let* ((m (jreify-methods x)) (slots (car m)))
-    (if (vector? slots)
-        (let* ((memo (vector-ref slots 2))
-               (i (if (eqv? (car memo) jch-graph-epoch)
-                      (hashtable-ref (cdr memo) name 'uncached)
-                      'uncached))
-               (i (if (eq? i 'uncached)
-                      (reify-core-slot-miss x slots name)
-                      i)))
-          (if (fixnum? i) (vector-ref (cdr m) i) i))
-        (and (proxy-core-name? x name) (reify-method-ref x name)))))
+  (let* ((m (jreify-methods x))
+         (slots (if (vector? (car m)) (car m) (jreify-env x)))
+         (memo (vector-ref slots 2))
+         (i (if (eqv? (car memo) jch-graph-epoch)
+                (hashtable-ref (cdr memo) name 'uncached)
+                'uncached))
+         (i (if (eq? i 'uncached)
+                (reify-core-slot-miss x slots name)
+                i)))
+    (cond
+      ((fixnum? i) (vector-ref (cdr m) i))
+      ((eq? i 'inherited) (reify-inherited-hook x name))
+      (else i))))
 
 (define (reify-core-slot-miss x slots name)
   (let* ((epoch (jch-epoch))
          (i (hashtable-ref (vector-ref slots 0) name #f))
-         (i (if i
-                (and (reify-implements-core? x name) i)
-                (abstract-core-method
-                  name
-                  #f
-                  (lambda (i) (reify-isa? x i))))))
+         (i (cond
+              ((or i (not (vector? (car (jreify-methods x)))))
+               (and (reify-implements-core? x name) (or i 'inherited)))
+              (else
+               (abstract-core-method
+                 name
+                 #f
+                 (lambda (i) (reify-isa? x i)))))))
     (jolt-with-mutex
       reify-shape-mu
       (when (not (eqv? (car (vector-ref slots 2)) epoch))
@@ -6262,34 +6261,6 @@
           (lambda (p)
             (and (not (proto-key-qualified? p)) (not (jch-known? p))))
           (jreify-protos x)))))
-
-(define proxy-core-memo (make-weak-eq-hashtable))
-
-(define (proxy-core-name? x name)
-  (let* ((ps (jreify-protos x))
-         (e (hashtable-ref proxy-core-memo ps #f))
-         (hit (if (and e (eqv? (car e) jch-graph-epoch))
-                  (hashtable-ref (cdr e) name 'uncached)
-                  'uncached)))
-    (if (eq? hit 'uncached)
-        (let* ((epoch (jch-epoch))
-               (v (and (reify-implements-core? x name) #t)))
-          (jolt-with-mutex
-            reify-shape-mu
-            (let* ((e (hashtable-ref proxy-core-memo ps #f))
-                   (e (if (and e (eqv? (car e) epoch))
-                          e
-                          (let ((fresh (cons
-                                         epoch
-                                         (make-weak-eq-hashtable))))
-                            (hashtable-set! proxy-core-memo ps fresh)
-                            fresh))))
-              (when (fx<?
-                      (hashtable-size (cdr e))
-                      reify-method-slot-memo-cap)
-                (hashtable-set! (cdr e) name v))))
-          v)
-        hit)))
 
 (define reify-inherited-hook (lambda (obj name) #f))
 
@@ -6478,19 +6449,53 @@
 (define (make-reified-delegating/protos methods-map delegate
          protos)
   (let* ((ks (seq->list (jolt-keys methods-map)))
-         (slots (make-hashtable string-hash string=?))
-         (fns (make-vector (length ks))))
-    (let loop ((ks ks) (i 0))
-      (unless (null? ks)
-        (let ((p (car ks)))
-          (hashtable-set!
-            slots
-            (if (keyword? p) (keyword-t-name p) p)
-            i)
-          (vector-set! fns i (jolt-get methods-map p jolt-nil))
-          (loop (cdr ks) (fx+ i 1)))))
-    (make-jreify (cons slots fns) protos delegate #f jolt-nil #f
-      #f)))
+         (slots (proxy-slots protos ks))
+         (named (vector-ref slots 0)))
+    (make-jreify
+      (cons
+        (if delegate (hashtable-copy named) named)
+        (list->vector
+          (map (lambda (k) (jolt-get methods-map k jolt-nil)) ks)))
+      protos delegate #f jolt-nil #f slots)))
+
+(define proxy-slots-memo (make-weak-eq-hashtable))
+
+(define proxy-slots-memo-cap 8)
+
+(define (proxy-slots protos ks)
+  (define (same? as bs)
+    (cond
+      ((null? as) (null? bs))
+      ((null? bs) #f)
+      (else
+       (and (or (eq? (car as) (car bs)) (equal? (car as) (car bs)))
+            (same? (cdr as) (cdr bs))))))
+  (define (kept) (hashtable-ref proxy-slots-memo protos '()))
+  (let loop ((es (kept)))
+    (cond
+      ((null? es)
+       (let ((slots (make-reify-slots
+                      (map (lambda (k)
+                             (if (keyword? k) (keyword-t-name k) k))
+                           ks))))
+         (jolt-with-mutex
+           reify-shape-mu
+           (when (fx<? (length (kept)) proxy-slots-memo-cap)
+             (hashtable-set!
+               proxy-slots-memo
+               protos
+               (cons (cons ks slots) (kept)))))
+         slots))
+      ((same? (caar es) ks) (cdar es))
+      (else (loop (cdr es))))))
+
+(define (make-reify-slots names)
+  (let ((named (make-hashtable string-hash string=?)))
+    (let loop ((ns names) (i 0))
+      (unless (null? ns)
+        (hashtable-set! named (car ns) i)
+        (loop (cdr ns) (fx+ i 1))))
+    (vector named (make-weak-eq-hashtable) (cons #f #f))))
 
 (define reify-shape-memo (make-weak-eq-hashtable))
 
@@ -6499,19 +6504,11 @@
 (define (reify-shape-layout shape)
   (or (hashtable-ref reify-shape-memo shape #f)
       (let* ((names (seq->list (jolt-nth shape 0)))
-             (named-slots (make-hashtable string-hash string=?))
-             (slots (vector
-                      named-slots
-                      (make-weak-eq-hashtable)
-                      (cons #f #f)))
+             (slots (make-reify-slots names))
              (protos (reify-proto-names (seq->list (jolt-nth shape 1))))
              (layout (vector slots protos
                        (and (fx>? (jolt-count shape) 2) (jolt-nth shape 2))
                        #f names)))
-        (let loop ((ns names) (i 0))
-          (unless (null? ns)
-            (hashtable-set! named-slots (car ns) i)
-            (loop (cdr ns) (fx+ i 1))))
         (when (vector-ref layout 2)
           (reify-class-graph-hook (vector-ref layout 2) protos))
         (jolt-with-mutex

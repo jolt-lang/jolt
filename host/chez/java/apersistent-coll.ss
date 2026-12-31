@@ -174,17 +174,16 @@
     (if (jolt-nil? m) (throw-jvm 'NullPointerException jolt-nil) m)))
 (define (aps-keys self) (jolt-keys (reify-method-ref self aps-impl-key)))
 (set! proxy-ctor-methods-hook
-  (lambda (names args)
-    (let ((class (and (pair? names) (proxy-fqn (car names)))))
-      (cond ((equal? class "clojure.lang.APersistentVector")
-             (list (cons apc-hashes-key (vector 0 0))))
-            ((equal? class "clojure.lang.APersistentSet")
-             (unless (and (pair? args) (null? (cdr args))
-                          (or (jolt-nil? (car args)) (apm-instance? "clojure.lang.IPersistentMap" (car args))))
-               (throw-jvm 'IllegalArgumentException
-                          "No matching ctor found for class clojure.lang.APersistentSet"))
-             (list (cons aps-impl-key (car args)) (cons apc-hashes-key (vector 0 0))))
-            (else '())))))
+  (lambda (class args)
+    (cond ((equal? class "clojure.lang.APersistentVector")
+           (list (cons apc-hashes-key (vector 0 0))))
+          ((equal? class "clojure.lang.APersistentSet")
+           (unless (and (pair? args) (null? (cdr args))
+                        (or (jolt-nil? (car args)) (apm-instance? "clojure.lang.IPersistentMap" (car args))))
+             (throw-jvm 'IllegalArgumentException
+                        "No matching ctor found for class clojure.lang.APersistentSet"))
+           (list (cons aps-impl-key (car args)) (cons apc-hashes-key (vector 0 0))))
+          (else '()))))
 ;; setEquals asks for each of the other's elements, equiv too
 (define (aps-equal? self o)
   (or (eq? self o)

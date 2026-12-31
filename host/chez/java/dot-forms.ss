@@ -179,6 +179,9 @@
                (else 'pass)))
         ;; a reify's methods are its own too; a proxy that is a map has a map's
         ((and (jreify? obj) (not (jreify-proxy? obj))) 'pass)
+        ;; a collection's methods (count / seq / nth / get / containsKey ...)
+        ((and (dot-coll? obj) (dot-coll-method obj mname rest))
+         => (lambda (box) (car box)))
         ;; (.invoke f a ...) and (.applyTo f args): IFn's own methods, for the
         ;; IFn receivers this arm admits (fns, multimethods, maps, sets,
         ;; vectors). A deftype that forwards through a ^clojure.lang.IFn field
@@ -245,9 +248,6 @@
            ((dot-is? mname n "pop" 0) (jolt-pop! obj))
            ((dot-is? mname n "persistent" 0) (jolt-persistent! obj))
            (else 'pass))))
-        ;; collection interop first (entry count / seq / nth / get / containsKey).
-        ((and (dot-coll? obj) (dot-coll-method obj mname rest))
-         => (lambda (box) (car box)))
         ;; a sorted set is a java.util.Set: Set.hashCode, not its hasheq (a
         ;; sorted map is a dot-coll and gets Map.hashCode above)
         ((and (htable-sorted? obj) (string=? mname "hashCode") (null? rest))
