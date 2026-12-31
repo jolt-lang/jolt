@@ -234,31 +234,29 @@
 
 ;; instance? java.util.Date -> a jinst; java.time.Instant/LocalDateTime -> the
 ;; matching jhost tag. The instance? macro passes the class-name symbol.
-(define (class-short tn) (let loop ((i (- (string-length tn) 1)))
-                           (cond ((< i 0) tn) ((char=? (string-ref tn i) #\.) (substring tn (+ i 1) (string-length tn))) (else (loop (- i 1))))))
 (register-instance-check-arm!
   (lambda (type-sym val)
-    (let* ((full (symbol-t-name type-sym))
-           (tn (class-short full)))
-      (cond
-        ;; a #inst / (Date.) is a java.util.Date. It is NOT a java.sql.Date or a
-        ;; java.sql.Timestamp — both are SUBCLASSES on the JVM, so a plain Date is
-        ;; an instance of neither. Comparing only the SHORT name made (instance?
-        ;; java.sql.Date (java.util.Date. 0)) true, and Selmer's date filter tests
-        ;; java.sql.Date before java.util.Date, so every date went down the
-        ;; .toLocalDate branch and blew up.
-        ((jinst? val) (cond ((or (string=? full "java.util.Date") (string=? full "Date")) #t)
-                            ((string=? tn "Timestamp") (jts? val))
-                            ((string=? full "java.sql.Date") #f)
-                            (else 'pass)))
-        ;; java.time.Instant is the base library's own type (instance? handled there).
-        ;; A java.sql.Date IS a java.util.Date (its superclass), but not a Timestamp.
-        ((and (jhost? val) (string=? (jhost-tag val) "sql-date"))
-         (cond ((or (string=? full "java.sql.Date") (string=? full "java.util.Date")
-                    (string=? full "Date")) #t)
-               ((string=? tn "Timestamp") #f)
-               (else 'pass)))
-        (else 'pass)))))
+    (define full (symbol-t-name type-sym))
+    (define (timestamp-class?) (string=? (jch-simple-name-for full) "Timestamp"))
+    (cond
+      ;; a #inst / (Date.) is a java.util.Date. It is NOT a java.sql.Date or a
+      ;; java.sql.Timestamp — both are SUBCLASSES on the JVM, so a plain Date is
+      ;; an instance of neither. Comparing only the SHORT name made (instance?
+      ;; java.sql.Date (java.util.Date. 0)) true, and Selmer's date filter tests
+      ;; java.sql.Date before java.util.Date, so every date went down the
+      ;; .toLocalDate branch and blew up.
+      ((jinst? val) (cond ((or (string=? full "java.util.Date") (string=? full "Date")) #t)
+                          ((string=? full "java.sql.Date") #f)
+                          ((timestamp-class?) (jts? val))
+                          (else 'pass)))
+      ;; java.time.Instant is the base library's own type (instance? handled there).
+      ;; A java.sql.Date IS a java.util.Date (its superclass), but not a Timestamp.
+      ((and (jhost? val) (string=? (jhost-tag val) "sql-date"))
+       (cond ((or (string=? full "java.sql.Date") (string=? full "java.util.Date")
+                  (string=? full "Date")) #t)
+             ((timestamp-class?) #f)
+             (else 'pass)))
+      (else 'pass))))
 
 ;; --- java.time bridge from the #inst / java.util layer -----------------------
 ;; ms-of projects a core date value (a #inst, a Calendar, a java.sql.Date) to
@@ -1478,8 +1476,7 @@
       "null"
       (let-values (((ms zone) (fmt-dt-ms+zone a)))
         (if (not ms)
-            (jolt-throw (jolt-host-throwable "java.util.IllegalFormatConversionException"
-                                             (string-append (string sub) " != " (jolt-class-label a))))
+            (throw-exc "java.util.IllegalFormatConversionException" sub (jolt-class a))
             (let* ((off-ms (tz-offset-ms zone ms))
                    (f (inst-fields (+ ms off-ms)))
                    (hh (list-ref f 3)))

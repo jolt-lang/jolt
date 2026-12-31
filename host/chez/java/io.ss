@@ -545,16 +545,15 @@
   (let-values (((d ent) (jar-path-entry p)))
     (if (not ent)
         (let ((r (embedded-jar-path-res p))) (and r (embedded-res-bytes r)))
-         (guard (e ((jolt-throw-condition? e)
-                    (let ((v (jolt-throw-condition-value e)))
-                      (if (ex-info-map? v)
-                          (jolt-throw (jolt-host-throwable
-                                       (ex-info-class v)
-                                       (string-append p ": "
-                                                      (let ((m (jolt-ex-info-record-message v)))
-                                                        (if (string? m) m "unreadable entry")))))
-                          (raise e)))))
-           (zipdir-entry-bytes d ent)))))
+        (jolt-catch-when
+            (e ((and (jolt-throw-condition? e) (ex-info-map? (jolt-throw-condition-value e)))
+                (let ((v (jolt-throw-condition-value e)))
+                  (jolt-throw (jolt-host-throwable
+                               (ex-info-class v)
+                               (string-append p ": "
+                                              (let ((m (jolt-ex-info-record-message v)))
+                                                (if (string? m) m "unreadable entry"))))))))
+          (zipdir-entry-bytes d ent)))))
 ;; A java.io.FileNotFoundException for a jar path with no such entry, the class
 ;; a missing file raises.
 (define (jar-path-missing p)
@@ -1072,7 +1071,7 @@
   (if c-mkdir
       (let-values (((r err) (io-call+errno (c-mkdir p mode))))
         (if (= r 0) 0 err))
-      (guard (e ((file-exists? p) io-EEXIST))
+      (jolt-catch-when (e ((file-exists? p) io-EEXIST))
         (mkdir p mode)
         0)))
 ;; O_WRONLY|O_CREAT|O_EXCL. macOS from <sys/fcntl.h>; Linux from
@@ -1093,7 +1092,7 @@
         (if (< fd 0)
             err
             (begin (c-close-fd fd) 0)))
-      (guard (e ((i/o-file-already-exists-error? e) io-EEXIST))
+      (jolt-catch-when (e ((i/o-file-already-exists-error? e) io-EEXIST))
         (close-port (open-file-output-port p (file-options)))
         0)))
 
@@ -2018,9 +2017,9 @@
   (let loop ((delays fs-retry-delays-ms))
     (if (null? delays)
         (thunk)
-        (guard (e ((retry? e)
-                   (sleep (make-time 'time-duration (* (car delays) 1000000) 0))
-                   (loop (cdr delays))))
+        (jolt-catch-when (e ((retry? e)
+                             (sleep (make-time 'time-duration (* (car delays) 1000000) 0))
+                             (loop (cdr delays))))
           (thunk)))))
 (define (rename-replace! from to)
   (if (eq? (sa-os-family) 'windows)
@@ -2134,18 +2133,20 @@
 ;; strings (Selmer stores a resource path as one), so rendering the spec verbatim
 ;; diverges on the most common shape there is — a file: URL built from a path.
 (define url-known-protocols '("http" "https" "file" "jar" "ftp" "mailto" "netdoc"))
-(define (url-canonical spec)
+(define (url-malformed! . pieces)
+  (jolt-throw (jolt-host-throwable "java.net.MalformedURLException" (apply string-append pieces))))
+;; HANDLER is the caller's own, which reads whatever protocol it is given
+(define (url-check-protocol! proto handler)
+  (unless (or handler (member proto url-known-protocols))
+    (url-malformed! "unknown protocol: " proto)))
+(define (url-canonical spec handler)
   (let* ((i (let loop ((j 0)) (cond ((>= j (string-length spec)) #f)
                                     ((char=? (string-ref spec j) #\:) j)
                                     (else (loop (+ j 1))))))
          (proto (and i (string-downcase (substring spec 0 i))))
          (rest (and i (substring spec (+ i 1) (string-length spec)))))
-    (unless (and proto (> (string-length proto) 0))
-      (jolt-throw (jolt-host-throwable "java.net.MalformedURLException"
-                                       (string-append "no protocol: " spec))))
-    (unless (member proto url-known-protocols)
-      (jolt-throw (jolt-host-throwable "java.net.MalformedURLException"
-                                       (string-append "unknown protocol: " proto))))
+    (unless (and proto (> (string-length proto) 0)) (url-malformed! "no protocol: " spec))
+    (url-check-protocol! proto handler)
     ;; An empty authority drops its "//": "file:///a/b/" renders "file:/a/b/" and
     ;; "http:///a" renders "http:/a". A FOURTH slash does not — "file:////x" stays
     ;; as written, because the path itself then begins "//" and the JVM keeps it.
@@ -2157,11 +2158,14 @@
                             (not (char=? (string-ref rest 3) #\/)))
                        (substring rest 2 (string-length rest))
                        rest))))
-;; The constructors, told apart by argument TYPE the way the JVM's overloads are:
+;; The constructors, the two of three arguments told apart by type as the JVM's
+;; overloads are:
 ;;   (URL. spec)
 ;;   (URL. context spec)             context a URL or nil
 ;;   (URL. context spec handler)
 ;;   (URL. protocol host file)       three strings
+;;   (URL. protocol host port file)
+;;   (URL. protocol host port file handler)
 ;; A relative spec resolves against the context, as the protocol's handler
 ;; parses it (URLStreamHandler.parseURL, and the jar handler's own for a jar:
 ;; context); an absolute one ignores the context, as on the JVM. The context is
@@ -2318,30 +2322,89 @@
           ;; a colon after a slash is part of the path, not a scheme
           ((char=? (string-ref spec j) #\/) #f)
           (else (loop (+ j 1))))))
-(define (jolt-make-url . args)
-  (cond
-    ((null? args) (throw-jvm (quote IllegalArgumentException) "URL: no arguments"))
-    ;; (URL. protocol host file) — first arg a string means the protocol form
-    ((and (= (length args) 3) (string? (car args)) (not (url-jhost? (car args))))
-     (let ((proto (jolt-str-piece (car args)))
-           (host (jolt-str-piece (cadr args)))
-           (file (jolt-str-piece (caddr args))))
-       (make-url (url-canonical (string-append proto "://" host file)))))
-    ((= (length args) 1)
-     (let ((spec (jolt-str-piece (car args))))
-       ;; a URL into the image's own archive is the resource it names
-       (or (embedded-jar-path-res spec)
-           (make-url (url-canonical spec)))))
-    ;; (URL. context spec [handler])
-    (else
-     (let* ((context (car args))
-            (spec (jolt-str-piece (cadr args)))
-            (handler (and (>= (length args) 3) (caddr args)))
-            (resolved (url-resolve-spec context spec)))
-       ;; a URL into the image's own archive is the resource it names, as the
-       ;; one-argument form makes it
-       (or (and (not handler) (embedded-jar-path-res resolved))
-           (make-url (url-canonical resolved) handler))))))
+(define jolt-make-url
+  (case-lambda
+    ((spec) (url-of-spec jolt-nil spec jolt-nil))
+    ((context spec) (url-of-spec context spec jolt-nil))
+    ((a b c)
+     (cond ((if (string? a) (or (jolt-nil? c) (string? c)) (and (jolt-nil? a) (string? c)))
+            (url-of-parts a b -1 c jolt-nil))
+           ((and (not (string? a))
+                 (or (jolt-nil? c) (rd-instance-of? "java.net.URLStreamHandler" c)))
+            (url-of-spec a b c))
+           (else (throw-no-ctor "java.net.URL"))))
+    ((protocol host port file) (url-of-parts protocol host port file jolt-nil))
+    ((protocol host port file handler) (url-of-parts protocol host port file handler))))
+;; a URL into the image's own archive is the resource it names
+(define (url-or-resource spec handler)
+  (or (and (not handler) (embedded-jar-path-res spec))
+      (make-url spec handler)))
+(define (url-handler-of x)
+  (let ((h (jolt-checkcast "java.net.URLStreamHandler" x))) (and (not (jolt-nil? h)) h)))
+(define (url-of-spec context spec handler)
+  (let ((context (jolt-checkcast "java.net.URL" context))
+        (spec (jolt-checkcast "java.lang.String" spec))
+        (handler (url-handler-of handler)))
+    ;; the JDK's constructor makes any failure of its parser a MalformedURLException
+    (when (jolt-nil? spec)
+      (let ((why "Cannot invoke \"String.length()\" because \"spec\" is null"))
+        (jolt-throw (jolt-host-throwable "java.net.MalformedURLException" why
+                                         (jolt-host-throwable "java.lang.NullPointerException" why)))))
+    (url-or-resource
+      (url-canonical (if (jolt-nil? context) spec (url-resolve-spec context spec)) handler)
+      handler)))
+;; The pieces go in as they are, but for a host with a colon, which is bracketed as
+;; an IPv6 literal, and one no URL can have, which is refused unless the URL is for a
+;; handler of the caller's. A nil or empty host leaves no authority, and -1 no port.
+(define (url-of-parts protocol host port file handler)
+  (let* ((protocol (jolt-checkcast "java.lang.String" protocol))
+         (host (jolt-checkcast "java.lang.String" host))
+         (port (jolt-unbox-int port))
+         (file (jolt-checkcast "java.lang.String" file))
+         (handler (url-handler-of handler))
+         (absent (lambda (method name)
+                   (throw-jvm 'NullPointerException
+                              (string-append "Cannot invoke \"String." method "\" because \"" name "\" is null"))))
+         (proto (if (jolt-nil? protocol) (absent "equals(Object)" "protocol") (string-downcase protocol)))
+         (host (cond ((jolt-nil? host) #f)
+                     ((and (url-index-of host #\: 0) (not (char=? (string-ref host 0) #\[)))
+                      (string-append "[" host "]"))
+                     (else host))))
+    (when (and host (< port -1)) (url-malformed! "Invalid port number :" (number->string port)))
+    (when (jolt-nil? file) (absent "indexOf(int)" "file"))
+    (url-check-protocol! proto handler)
+    (when (and host (not handler)) (url-check-host! host))
+    (when (and (not handler) (string=? proto "jar") (>= (string-length file) 4)
+               (string-ci=? (substring file 0 4) "jar:"))
+      (url-malformed! "Nested JAR URLs are not supported"))
+    (let ((authority (cond ((not host) "")
+                           ((= port -1) host)
+                           (else (string-append host ":" (number->string port))))))
+      (url-or-resource (string-append proto ":" (if (string=? authority "") "" "//") authority file)
+                       handler))))
+;; The JDK's check of a host it is handed (IPAddressUtil.checkHost): a bracketed one
+;; is an IPv6 address, any other has no control character, no character that ends a
+;; host or has to be escaped, and none that normalizes to one of those.
+(define (url-check-host! host)
+  (let ((n (string-length host)))
+    (if (and (> n 0) (char=? (string-ref host 0) #\[) (char=? (string-ref host (- n 1)) #\]))
+        (unless (guard (e (#t #f)) (uri-parse (string-append "x://" host) #t) #t)
+          (url-malformed! "Unrecognized IPv6 address format"))
+        (string-for-each
+          (lambda (c)
+            (let ((i (char->integer c)))
+              (when (or (< i 32) (= i 127) (memv c url-host-refused))
+                (url-malformed! "Illegal character found in host: "
+                                (cond ((= i 10) "LF")
+                                      ((= i 13) "CR")
+                                      ((or (< i 32) (= i 127))
+                                       (string-append "control char (code=" (number->string i) ")"))
+                                      (else (string #\' c #\')))))))
+          host))))
+(define url-host-refused
+  (append (string->list " \"#/<>?@[\\]^`{|}")
+          (map integer->char '(8263 8264 8265 8448 8449 8453 8454 10868 65109 65110 65119
+                               65131 65283 65295 65306 65311 65312))))
 (register-class-ctor! "URL" jolt-make-url)
 (register-class-ctor! "java.net.URL" jolt-make-url)
 ;; (str url) is the spec, like the JVM — without this it renders the opaque
@@ -2611,7 +2674,7 @@
        ;; false: any other failure (a missing parent, no permission, a parent
        ;; that is a file) is the IOException UnixFileSystem.createFileExclusively
        ;; throws, with strerror's text as its message.
-       (list (let ((err (guard (e ((i/o-error? e) e)) (io-create-exclusive fp #o666))))
+       (list (let ((err (jolt-catch-when (e ((i/o-error? e) e)) (io-create-exclusive fp #o666))))
                (cond ((eqv? err 0) #t)
                      ((eqv? err io-EEXIST) #f)
                      (else
@@ -2665,10 +2728,11 @@
         (record-method-dispatch target method (apply jolt-vector args))
         (apply %io-host-call method target args))))
 
-;; --- the files a load READ ---------------------------------------------------
-;; Every file the io layer opens on behalf of USER code announces itself here.
+;; --- what a load read and required ---------------------------------------------
+;; The record of the load in progress, #f outside one: the AOT cache (loader.ss)
+;; binds it while it compiles a namespace, and keys the artifact on what it lists.
 ;;
-;; The AOT cache (loader.ss) binds the sink while it compiles a namespace: a
+;; Every file the io layer opens on behalf of USER code announces itself here: a
 ;; macro that slurps an external file bakes that file's CONTENTS into the
 ;; artifact exactly the way it bakes a macro expansion, so the file belongs in the
 ;; cache key. Keying on the .clj alone left an edited SQL migration serving the
@@ -2679,16 +2743,43 @@
 ;; answering nil is a compile-time answer like any other, and it stops being the
 ;; right one the moment someone adds the file.
 ;;
+;; The namespaces required (deps), and the rest the loader keeps beside them, are
+;; loader.ss's (aot-record-dep!).
+;;
 ;; It lives here rather than beside the cache because rt.ss is loaded in contexts
 ;; that never load loader.ss (bootstrap, devboot, the .ss unit tests), and the io
 ;; layer must not reference a name those don't have. Unbound (#f) in every
 ;; ordinary run — the cost off the compile path is one thread-parameter read.
-(define io-file-read-sink (make-thread-parameter #f))
+;;
+;; A load may hand part of its work to other threads, @(future (require 'dep)) at a
+;; top level. One it starts has its record; a task for a thread already running
+;; takes the record along (carry-load-record). What outlives the load does not go on
+;; writing to it: the record is closed as the load ends.
+(define-record-type load-record
+  (fields mu linkage (mutable open?) (mutable files) (mutable deps) (mutable mixed)
+          (mutable user-code?) (mutable live-edit?))
+  (nongenerative jolt-load-record-v1))
+(define (new-load-record linkage)
+  (make-load-record (make-mutex) linkage #t '() '() '() #f #f))
+(define current-load-record
+  (sa-make-inherited-parameter #f "a thread a load starts does part of the load"))
+;; Run THUNK as the load REC records. jolt-finally-in: a park inside it is not its end.
+(define (call-with-load-record rec thunk)
+  (jolt-wind* jolt-finally-in #f
+    (lambda () (parameterize ((current-load-record rec)) (thunk)))
+    (load-record-open?-set! rec #f)))
+;; F as another thread runs it: F itself outside a load, else F under the load's record.
+(define (carry-load-record f)
+  (let ((rec (current-load-record)))
+    (if (and rec (load-record-open? rec))
+        (lambda args (parameterize ((current-load-record rec)) (apply jolt-invoke f args)))
+        f)))
 (define (io-note-file-read! path)
-  (let ((sink (io-file-read-sink)))
-    (when (and (vector? sink) (string? path)
-               (not (member path (vector-ref sink 0))))
-      (vector-set! sink 0 (cons path (vector-ref sink 0))))))
+  (let ((rec (current-load-record)))
+    (when (and rec (load-record-open? rec) (string? path))
+      (jolt-with-mutex (load-record-mu rec)
+        (unless (member path (load-record-files rec))
+          (load-record-files-set! rec (cons path (load-record-files rec))))))))
 ;; An environment variable read is a compile-time answer the same way (#2178): a
 ;; macro that expands (System/getenv "MODE") bakes the value in, and the next run
 ;; with MODE set otherwise loaded the old expansion. It goes into the same list,
@@ -2697,7 +2788,7 @@
 ;; #f stands for the whole environment, (System/getenv) with no argument.
 (define io-env-read-prefix "\x0;env:")
 (define (io-note-env-read! name)
-  (when (vector? (io-file-read-sink))
+  (when (current-load-record)
     (io-note-file-read! (if name (string-append io-env-read-prefix name)
                             (string-append io-env-read-prefix "\x0;*")))))
 
@@ -2813,7 +2904,7 @@
   (when (jfile-nul? resolved)
     (throw-jvm (quote java.io.FileNotFoundException) "Invalid file path"))
   (when (file-directory? resolved) (file-open-error given resolved))
-  (guard (e ((i/o-error? e) (file-open-error given resolved e)))
+  (jolt-catch-when (e ((i/o-error? e) (file-open-error given resolved e)))
     (thunk resolved)))
 
 ;; The text of a file: read the bytes, then decode them with the one decoder
@@ -3232,10 +3323,13 @@
       (let* ((s (buffer-text))
              (stop (string-length s))
              (stop-peek? #f)
-             (pr (guard (e ((rdr-eof-error? e) #f)
-                           ;; no clause: any other error goes on, S put back
-                           ((begin (put-back! s stop stop-peek?) #f) #f))
-                   (read-buffer s #t (lambda (k peek?) (set! stop k) (set! stop-peek? peek?))))))
+             (pr (jolt-catch-when (e ((rdr-eof-error? e) #f))
+                   (with-exception-handler
+                     (lambda (e)
+                       (unless (rdr-eof-error? e) (put-back! s stop stop-peek?))
+                       (raise-continuable e))
+                     (lambda ()
+                       (read-buffer s #t (lambda (k peek?) (set! stop k) (set! stop-peek? peek?))))))))
         (and pr
              (begin (unread-tail! s (cdr pr))
                     (cons (car pr) (substring s 0 (cdr pr)))))))
@@ -3598,15 +3692,12 @@
 (register-type-arm! jfile? (lambda (x) io-kw-file))
 
 ;; (instance? java.io.File f): the instance? macro passes the class-name symbol;
-;; match "File" / "java.io.File" (and any *.File) against a jfile.
+;; match "File" / "java.io.File" against a jfile.
 (register-instance-check-arm!
   (lambda (type-sym val)
-    (let ((tname (symbol-t-name type-sym)))
-      (if (and (jfile? val)
-               (or (string=? tname "File") (string=? tname "java.io.File")
-                   (string=? (path-last-segment tname) "File")))
-          #t
-          'pass))))
+    (if (and (jfile? val) (member (symbol-t-name type-sym) '("File" "java.io.File")))
+        #t
+        'pass)))
 
 ;; --- def-var! the native names the overlay file-seq + str/slurp use ----
 (def-var! "clojure.core" "__make-file" jolt-make-file)
@@ -4156,10 +4247,8 @@
   (let ((cl (current-base-loader)))
     (if (and cl (or (jhost? cl) (htable? cl))) cl the-classloader)))
 ;; The object for each running thread, by id, so another thread finds the same
-;; one; and this thread's own, cached in a thread parameter. The cell carries the
-;; owning thread's id because a Chez thread parameter is inherited by a forked
-;; thread, and a child must not report the parent's object as its own.
-(define thread-handle-cell (make-thread-parameter #f))      ; (thread-id . object)
+;; one; and this thread's own, cached in a thread parameter.
+(define thread-handle-cell (sa-make-fresh-parameter #f))
 (define thread-handles-by-id (make-eqv-hashtable))
 (define thread-handles-mutex (make-mutex))
 ;; Thread.start: the started thread IS its object. Registered by the parent right
@@ -4187,13 +4276,10 @@
   (let ((f (jolt-current-fiber)))
     (if f
         (fiber-thread-object f)
-        (let ((c (thread-handle-cell))
-              (id (get-thread-id)))
-          (if (and (pair? c) (eqv? (car c) id))
-              (cdr c)
-              (let ((h (thread-object-for-id! id)))
-                (thread-handle-cell (cons id h))
-                h))))))
+        (or (thread-handle-cell)
+            (let ((h (thread-object-for-id! (get-thread-id))))
+              (thread-handle-cell h)
+              h)))))
 (define (thread-handle-for-id id)
   (if (and (eqv? id (get-thread-id)) (not (jolt-current-fiber)))
       (current-thread-handle)
@@ -4960,14 +5046,10 @@
   (call/cc (lambda (k)
              (apply uri-parse-1 s (lambda (reason idx) (k (list 'uri-error reason idx))) opt))))
 (define (uri-error? r) (and (pair? r) (eq? (car r) 'uri-error)))
-(define (uri-error-message s r)
-  (let ((idx (caddr r)))
-    (string-append (cadr r) (if (< idx 0) "" (string-append " at index " (number->string idx))) ": " s)))
 (define (uri-parse s . opt)
   (let ((r (apply uri-parse-either s opt)))
     (if (uri-error? r)
-        (jolt-throw (jolt-host-throwable/detail "java.net.URISyntaxException" (uri-error-message s r)
-                                                (vector s (cadr r) (caddr r))))
+        (throw-exc "java.net.URISyntaxException" s (cadr r) (caddr r))
         r)))
 ;; Percent-encode what is illegal in a URI path. File.toURI is new URI(scheme,
 ;; host, path, fragment) on the JVM, which QUOTES rather than rejects, so a file
@@ -5056,9 +5138,7 @@
 ;; the parser turns the missing "/" into a nonsense authority.
 (define (uri-check-path! composed scheme path)
   (when (and scheme path (> (string-length path) 0) (not (char=? (string-ref path 0) #\/)))
-    (jolt-throw (jolt-host-throwable/detail "java.net.URISyntaxException"
-                  (string-append "Relative path in absolute URI: " composed)
-                  (vector composed "Relative path in absolute URI" -1)))))
+    (throw-exc "java.net.URISyntaxException" composed "Relative path in absolute URI")))
 ;; a nil component is absent, not the string "nil"
 (define (uri-arg x) (if (or (jolt-nil? x) (not x)) #f (jolt-str-piece x)))
 (define (uri-port-arg x) (if (jolt-nil? x) -1 (jnum->exact x)))
@@ -5096,7 +5176,8 @@
 (define (uri-create s)
   (let ((r (uri-parse-either s)))
     (if (uri-error? r)
-        (throw-jvm (quote IllegalArgumentException) (uri-error-message s r))
+        (let ((x (exc-new "java.net.URISyntaxException" s (cadr r) (caddr r))))
+          (throw-exc "java.lang.IllegalArgumentException" (jolt-ex-info-record-message x) x))
         r)))
 (register-class-statics! "java.net.URI"
   (list (cons "create" (lambda (s)

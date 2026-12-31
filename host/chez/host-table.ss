@@ -1141,13 +1141,12 @@
 (define %h-assoc1 jolt-assoc1)
 (set! jolt-assoc1 (lambda (coll k v)
   (if (htable-sorted-map? coll) (meta-carry coll (sc-call coll kw-op-assoc1 k v)) (%h-assoc1 coll k v))))
-(define %h-dissoc jolt-dissoc)
 (define (h-sorted-dissoc coll ks)
   (meta-carry coll
     (if (null? (cdr ks))
         (sc-call coll kw-op-dissoc1 (car ks))
         (sc-call coll kw-op-dissoc (apply jolt-vector ks)))))
-(set! jolt-dissoc (dissoc-override htable-sorted-map? h-sorted-dissoc %h-dissoc))
+(register-dissoc-arm! htable-sorted-map? h-sorted-dissoc)
 (define %h-dissoc2 jolt-dissoc2)
 (set! jolt-dissoc2 (lambda (coll k)
   (if (htable-sorted-map? coll) (meta-carry coll (sc-call coll kw-op-dissoc1 k)) (%h-dissoc2 coll k))))
@@ -1279,15 +1278,19 @@
 ;; 'ne on a count mismatch without running BODY, else BODY's verdict
 (define-syntax and-count=
   (syntax-rules () ((_ n m body) (if (eqv? n m) (if body 'eq 'ne) 'ne))))
-;; the receiver's catch: a ClassCastException thrown by THUNK answers false
-(define (sc-cce-false thunk)
-  (guard (c ((and (jolt-throw-condition? c)
-                  (let ((v (jolt-throw-condition-value c)))
-                    (and (jolt-ex-info-record? v)
-                         (equal? (jolt-ex-info-record-class-name v) "java.lang.ClassCastException"))))
-             (jolt-catch-complete!)
-             #f))
+;; What THUNK answers, or #f when it throws a class of CAUGHT: the catch an equals has
+;; around its lookups, where a key that cannot be compared is one that is not there.
+(define (false-on-throw caught thunk)
+  (jolt-catch-when (c ((and (jolt-throw-condition? c)
+                            (let ((v (jolt-throw-condition-value c)))
+                              (and (jolt-ex-info-record? v)
+                                   (member (jolt-ex-info-record-class-name v) caught)
+                                   #t)))
+                       (jolt-catch-complete!)
+                       #f))
     (thunk)))
+;; the receiver's catch
+(define (sc-cce-false thunk) (false-on-throw '("java.lang.ClassCastException") thunk))
 ;; The equal answer comes first and builds nothing: counts, then one walk that
 ;; matches entries by jolt= -- a probe of the hash side, or the two trees in
 ;; lockstep when they share a comparator (O(n), no comparator calls). Entries
@@ -1363,10 +1366,13 @@
 ;; A sorted coll hashes as its plain equivalent — Murmur3.hashUnordered over its
 ;; entries (each the ordered hash of [k v]) or its elements, exactly the folds
 ;; jolt-coll-hash runs over a pmap / pset — computed by folding the tree and cached
-;; on the wrapper, as APersistentMap caches _hasheq.
+;; on the wrapper, as APersistentMap caches _hasheq. The comparator decides =, so only a
+;; collection whose keys are equivalent just when they are = surely hashes as what it
+;; equals (values.ss hasheq-agrees?).
 (define (sorted-hash x)
   (or (htable-hc x)
-      (let* ((t (scoll-tree x))
+      (let* ((_ (unless (or (eqv? 0 (sc-count x)) (sc-plain-keyed? x)) (hasheq-may-disagree!)))
+             (t (scoll-tree x))
              (sum (if (htable-sorted-map? x)
                       (sc-tree-fold-kv t (lambda (k v acc) (add32 acc (entry-hasheq k v))) 0)
                       (sc-tree-fold-kv t (lambda (k v acc) (+ acc (jolt-hasheq k))) 0)))

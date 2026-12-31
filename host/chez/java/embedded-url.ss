@@ -13,7 +13,7 @@
 (define (jar-connection-jar-path resource) (car (jar-path-split (url-spec resource))))
 (define (embedded-jar-file-url . resource)
   (if (and (pair? resource) (jar-connection-disk? (car resource)))
-      (make-url (url-canonical (string-append "file:" (jar-connection-jar-path (car resource)))))
+      (make-url (url-canonical (string-append "file:" (jar-connection-jar-path (car resource))) #f))
       (make-url "file:jolt-embedded-resources.jar")))
 
 (define (embedded-connection-state self) (jhost-state self))

@@ -126,7 +126,7 @@ JOLT-TARGETS-NEEDING-DEPS := \
   devbootsmoke devirt directlink linkedrace mintgate ffi fibers fiberspoll fieldjoin fieldnum fieldread flarr fnform emitstable ondemand expandpreempt poolshape coreproc grenadine sentinelthrow \
   gateboot gatebootsmoke gosm hasheq httpsfetch infer typeconstraint inferscaling inline inline-body guardedinline specialize specializeratio irvalidate statlayout \
   jolt jolt-debug jolt-release joltsmoke lazyunits libconformance libperf mandelbrot-num mathfl mvnhttp defmetacells staticsite gcpolicy cleaner stacklimit lazyretain \
-  deadhost recordshadow emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
+  deadhost recordshadow guardcheck emittedheads mirrordrift mirrordrift-regen regexdfacheck regexdfacheck-regen regexdfa regexanchor regexanchorprims regexanchorcheck regexsyntax regexbacktrack \
   apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel enumregistrymodel cowpublishmodel doseqperf failfastmodel imagecoverage lazyshims narrow narrowhash numeric numwp oparity arithsource loopsource faultcontext termopen dirtycard inspectorsexpr rettype s64wrap toplevelinline pic protoret printperf remint sbperf sci selfhost shakelocal \
   traceemit tracecompilecost vfaslceiling protohost sbiter \
   shakesmoke smoke sortedcoll staticnativesmoke stateimage test testbin transient unit unitcontext zlibregistersmoke zlibnativesmoke noexecsmoke \
@@ -190,7 +190,7 @@ CI-GATES := submodules values flonumprint recordinline corpus corpustraced nsaud
   hasheq narrowhash stringloops opfacts instancemiss constinline \
   protoret accfix pic narrow directlink linkedrace mintgate directcall defmetacells staticsite arraymap hamt recfast recfold arraybacking largebytesgc largefxgc unitcontext numeric oparity arithsource loopsource faultcontext termopen dirtycard inspectorsexpr rettype s64wrap toplevelinline mathfl flonumdisp flarr \
   fnform ondemand expandpreempt poolshape coreproc traceemit traceeval tracecompilecost degradedbacktrace \
-  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck tablelockcheck mmepochcheck parkcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
+  inline inline-body guardedinline specialize specializeratio dcerefs hostdce shakelocal manifestcheck readmecheck portcheck mirrordrift regexdfacheck regexdfa regexanchor regexanchorprims regexanchorcheck regexreplace regexsyntax regexbacktrack deadhost recordshadow emittedheads adaptercheck hostprops normalizecheck hostregistry loadtables apiinventory apiruntime apidocs apidocscheck hostarity hostnilprim enummodel comparablemodel imagecoverage lazyshims foreignhandles dispatchalloc protohost sbiter hostsite regexmatcher winpath winplatform winparity unboundnames statlayout lockcheck tablelockcheck mmepochcheck threadparamcheck parkcheck guardcheck shelloutcheck errnocheck strrender irvalidate seeddefs devbootsmoke \
   gatebootsmoke aotcachesmoke aotcachepathsmoke aotcachesourcepathsmoke aotcachestarfilesmoke aotcacheenvsmoke aotfingerprint vfaslceiling vfaslstrings vfaslbignums vfaslselfclosure collecthurry buildscaling buildnatives buildsegments compilepathsmoke makefilesmoke versionsmoke chezpatches attributioncheck noticecheck \
   systemstreams closedstdout stderrsplit filelock deleteonclose userdirpaths mimetypes utf8decode \
   certify gambitcheck gambitkernel gambitgencheck gambitseedcheck gambitboot gambiteval gambitunbound gambitvars gambitstatics gambittwins gambitprofile grenadinecheck fibers fiberspoll gosm asynctimer ticks interruptnest monitorescape windescape threadsafety maskedacquire ioerrno cas flow native nativesan nativebuild gpu gpubuild
@@ -207,7 +207,7 @@ TEST-GATES := submodules selfhost ci
 # `seed` would demand a provisioned Chez just to print its skip line.
 seed: | submodules $(JOLT-CHEZ)
 	@sh host/chez/remint.sh --if-stale
-SEED-FREE := submodules seed remint shelloutcheck strrender attributioncheck noticecheck readmecheck portcheck lockcheck \
+SEED-FREE := submodules seed remint shelloutcheck strrender attributioncheck noticecheck readmecheck portcheck lockcheck threadparamcheck guardcheck tablelockcheck \
   gambit-seed-fresh gambitcheck gambitkernel gambitgencheck gambitboot gambiteval gambitunbound gambitvars \
   gambitstatics gambittwins gambitprofile gambitweb gambitwebcheck gambithashjs
 SEED-USERS := $(filter-out $(SEED-FREE),$(sort $(JOLT-TARGETS-NEEDING-DEPS) $(CI-GATES) $(TEST-GATES) gambitseed \
@@ -784,13 +784,14 @@ httpsfetch:
 # OPT-IN: replay third-party libraries' own clojure.test suites and compare the
 # tallies against test/conformance/libs/manifest.edn. Not in `make test` — needs
 # the upstream library checkouts ($JOLT_CONFORMANCE_LIBS, default
-# ../conformance-libraries), which are not vendored. Skips cleanly without them.
-# `make libconformance LIBS="malli honeysql"` runs a subset.
-# See test/conformance/libs/README.md.
+# conformance-libraries beside the main checkout), which are not vendored, and
+# fails without them. `make libconformance LIBS="malli honeysql"` runs a subset,
+# without the Migratus check. See test/conformance/libs/README.md.
 libconformance: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" \
 	 JOLT_NO_USER_DEPS=1 target/release/jolt run test/conformance/libs/run.clj $(LIBS)
-	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/embedded-migratus-upstream-smoke.sh
+	@[ -n "$(LIBS)" ] || \
+	 JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/embedded-migratus-upstream-smoke.sh
 
 # OPT-IN: differential fuzzing against JVM Clojure. Generates forms from a
 # seed, runs each on jolt and on the oracle certify uses (the Clojure and JDK
@@ -1946,7 +1947,8 @@ inline:
 
 # Tree-shake soundness: build example apps (incl. deps.edn git-lib apps) default vs
 # --tree-shake and require identical output. Slow (two builds per app); not in the
-# default gate. Skips without the examples repo / Chez kernel dev files.
+# default gate. Needs the examples repo beside the main checkout, or $JOLT_EXAMPLES;
+# skips without the Chez kernel dev files.
 shakesmoke: testbin
 	@JOLT_BIN="$${JOLT_BIN:-target/release/jolt}" sh host/chez/tree-shake-smoke.sh
 
@@ -2085,7 +2087,9 @@ normalizecheck:
 # derivation must agree with the class graph (the child's class a strict
 # descendant of the parent's, both tags naming a class), the chain cannot cycle,
 # an alias of a derived tag inherits the link, and reflection lists a shadowed
-# member once. Also re-checks every derivation the runtime itself registers.
+# member once. Also re-checks every derivation the runtime itself registers, and
+# that every arm of the class and print walks answers from a value's type or is
+# marked live, since the walks keep one value's answer for its whole type.
 hostregistry:
 	@$(CHEZ) --script test/chez/host-registry-test.ss
 
@@ -2108,9 +2112,9 @@ apidocs:
 
 apidocscheck: apiinventory apiruntime
 	@if $(API-ORACLE); then \
-		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-1.edn && \
-		tools/gen-api-manifest.sh bin/jolt local target/api/jolt-api-check-2.edn && \
-		cmp target/api/jolt-api-check-1.edn target/api/jolt-api-check-2.edn && \
+		tools/gen-api-manifest.sh bin/jolt local target/api-check/1/jolt-api.edn && \
+		tools/gen-api-manifest.sh bin/jolt local target/api-check/2/jolt-api.edn && \
+		diff -r target/api-check/1 target/api-check/2 && \
 		tools/test-api-manifest.sh; \
 	else \
 		echo "apidocscheck: clojure or the pinned JDK not found — skipped"; \
@@ -2348,6 +2352,12 @@ tablelockcheck:
 mmepochcheck:
 	@sh host/chez/mm-epoch-check.sh
 
+# Every parameter of the runtime says which threads its value is for. Chez copies a
+# thread parameter into each thread forked while it is set, and a pool's worker that
+# a binding, a transaction or a reader's options reached keeps them for good.
+threadparamcheck:
+	@sh host/chez/thread-param-check.sh
+
 # The other half of the same rule: a fiber never leaves the CPU while its carrier
 # holds a counted lock. lockcheck above proves the runtime can TELL that a lock is
 # held; this one proves nothing parks while one is. It reads every host .ss as data,
@@ -2358,6 +2368,14 @@ mmepochcheck:
 # halves cannot be removed independently.
 parkcheck:
 	@sh host/chez/park-lock-check.sh
+
+# A guard of the runtime's that takes only some exceptions goes back into the
+# raise to hand on the rest, so what it passes on its way out runs twice: a
+# program's finally, a load's entry, a lock's release. jolt-catch-when (values.ss)
+# is the one to use there; this reads every host .ss as data and fails on a guard
+# with no catch-all clause.
+guardcheck:
+	@$(CHEZ) --script host/chez/guard-check.ss
 
 # jolt.host/sh is Chez's `system`, which is cmd.exe on Windows: `mkdir -p a/b`
 # there creates a directory named `-p`, and mv/rm/touch/test/find are not

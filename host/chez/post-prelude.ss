@@ -414,7 +414,8 @@
   (list (list "list?" "clojure.lang.IPersistentList" (lambda (x) (and (jh-list? x) #t)))
         (list "sorted?" "clojure.lang.Sorted" (lambda (x) (and (htable-sorted? x) #t)))
         (list "reversible?" "clojure.lang.Reversible" (lambda (x) (or (pvec? x) (and (htable-sorted? x) #t))))
-        (list "indexed?" "clojure.lang.Indexed" pvec?)))
+        (list "indexed?" "clojure.lang.Indexed"
+              (lambda (x) (or (pvec? x) (and (jolt-transient? x) (eq? (jolt-transient-shape x) 'vec)))))))
 ;; Register after the host collections. None owns a record with a declared
 ;; seq: even the iterator arms defer to that method (iface-prefers-seq?).
 ;; A later seq arm still has the usual precedence.
@@ -473,6 +474,7 @@
             ((cseq? x) (cseq-counted? x))
             ((empty-list-t? x) #t)
             ((jolt-queue? x) #t)
+            ((jolt-transient? x) #t)    ; ITransientMap, -Set and -Vector are Counted
             ;; a String is NOT Counted on the JVM (count goes through
             ;; CharSequence.length, not an O(1) collection count), and a lazy seq
             ;; cannot be — its length is unknown until it is realized.

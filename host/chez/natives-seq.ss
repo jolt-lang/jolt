@@ -144,8 +144,8 @@
 ;; Canonical Clojure fnil with fixed arities matching JVM clojure.core/fnil:
 ;; avoids rest-list / jolt-apply on 1..3 args and checks (procedure? f) once at
 ;; creation. Its variadic arity is registered for jolt-apply (seq.ss
-;; jolt-register-variadic-code!) once per lambda, below, so making an fnil
-;; inside a loop takes no mutex.
+;; jolt-register-variadic-literal!) once per lambda, below, so making an fnil
+;; inside a loop takes no lock.
 (define fnil-closure
   (case-lambda
     ((f x)
@@ -188,14 +188,13 @@
              ((a b c . ds) (jolt-apply f (if (jolt-nil? a) x a) (if (jolt-nil? b) y b) (if (jolt-nil? c) z c) (jolt-rest-seq ds)))))))))
 
 ;; One sample closure of each of fnil-closure's six lambdas registers that
-;; lambda. Where a fresh closure is not then found (Gambit names no inner
-;; lambda), every closure is registered as it is made, as an emitted variadic
-;; fn is.
+;; lambda. Where a fresh closure is not then found (Gambit answers no code), every
+;; closure is registered as it is made, as an emitted variadic fn is.
 (define fnil-samples
   (lambda () (list (fnil-closure values 0) (fnil-closure jolt-nil 0)
                    (fnil-closure values 0 0) (fnil-closure jolt-nil 0 0)
                    (fnil-closure values 0 0 0) (fnil-closure jolt-nil 0 0 0))))
-(for-each (lambda (p) (jolt-register-variadic-code! 3 p)) (fnil-samples))
+(for-each (lambda (p) (jolt-register-variadic-literal! 3 p)) (fnil-samples))
 (define jolt-fnil
   (let loop ((ps (fnil-samples)))
     (cond ((null? ps) fnil-closure)
@@ -605,10 +604,13 @@
 ;; AFunction.compare's reading of an answer that is not a boolean: it casts it
 ;; to Number, so nil is a NullPointerException and anything else a
 ;; ClassCastException. A number orders by its sign; the JVM takes its intValue,
-;; which reads 2^32 and 0.5 as equal (a documented divergence, #2045).
+;; which reads 2^32 and 0.5 as equal (a documented divergence, #2045). The answer is a
+;; number of Chez's: a Float, a BigDecimal, an atomic or a proxy is read as its sign.
 (define (cmp-number-order r)
-  (cond ((fixnum? r) r)
-        ((and (number? r) (real? r)) r)
+  (cond ((number? r) r)
+        ((jolt-num-slow? r)
+         (let ((n (jolt-num-unbox r)))
+           (cond ((jolt-neg? n) -1) ((jolt-pos? n) 1) (else 0))))
         ((jolt-nil? r)
          (jolt-throw (jolt-host-throwable "java.lang.NullPointerException"
                        "Cannot invoke \"java.lang.Number.intValue()\" because \"n\" is null")))
@@ -831,6 +833,7 @@
 (def-var! "clojure.core" "partition" jolt-partition)
 (def-var! "clojure.core" "sort" jolt-sort)
 (def-var! "clojure.core" "identical?" jolt-identical?-fn)
+(def-var! "clojure.core" "get-in" jolt-get-in)            ; seq.ss
 
 ;; rseq: vectors + sorted colls only (Clojure), the reverse of the ascending seq.
 ;; Clojure's contract is explicit that this is CONSTANT time ("Returns, in
@@ -869,13 +872,15 @@
     (else (jolt-cast-throw coll "clojure.lang.Reversible"))))
 (def-var! "clojure.core" "rseq" jolt-rseq)
 
-;; clojure.core/unchecked-* — host-defined wrapping (Java long) arithmetic from
-;; seq.ss. def-var!'d here because def-var! isn't bound when seq.ss loads.
+;; clojure.core/abs and unchecked-* — the first one more op over every kind of
+;; number, the rest host-defined wrapping (Java long) arithmetic — are seq.ss's,
+;; def-var!'d here because def-var! isn't bound when seq.ss loads.
 ;; The -int variants are INT-width: they wrap at 32 bits, not 64. Aliasing them to
 ;; the long ops let a value climb past 2^31 and then blow up at the next (int x) —
 ;; instaparse's hash mixing (unchecked-multiply-int in a loop) is exactly that
 ;; shape. Each is a fixed-arity helper from seq.ss, which op_registry.clj lowers to.
 (let ((d! (lambda (n v) (def-var! "clojure.core" n v))))
+  (d! "abs" jolt-abs)
   (d! "unchecked-add" jolt-uncadd2)             (d! "unchecked-add-int" jolt-uncaddi2)
   (d! "unchecked-subtract" jolt-uncsub2)        (d! "unchecked-subtract-int" jolt-uncsubi2)
   (d! "unchecked-multiply" jolt-uncmul2)        (d! "unchecked-multiply-int" jolt-uncmuli2)

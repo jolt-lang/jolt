@@ -20,11 +20,12 @@ if ! java=$(sh "$root/test/conformance/oracle-java.sh"); then
 fi
 v=$(sed -n 's/^ :clojure-version "\([^"]*\)".*/\1/p' "$root/test/conformance/profile.edn")
 mkdir -p "$root/target" "$(dirname "$output")"
-runtime=$(mktemp "$root/target/api-manifest-runtime.XXXXXX")
-trap 'rm -f "$runtime"' EXIT HUP INT TERM
+# Each run has a directory of its own: apidocs and apidocscheck run at once under
+# make -j, and clojure -Spath writes a .cpcache where it runs.
+work=$(mktemp -d "$root/target/api-manifest.XXXXXX")
+trap 'rm -rf "$work"' EXIT HUP INT TERM
+runtime="$work/runtime.edn"
 cd "$root"
 "$jolt" run tools/gen-runtime-api.clj "$target" "$runtime"
-out="$root/target/api-manifest-generate"
-mkdir -p "$out"
-cp=$(cd "$out" && JAVA_CMD="$java" clojure -Spath -Sdeps "{:paths [] :deps {org.clojure/clojure {:mvn/version \"$v\"}}}")
+cp=$(cd "$work" && JAVA_CMD="$java" clojure -Spath -Sdeps "{:paths [] :deps {org.clojure/clojure {:mvn/version \"$v\"}}}")
 "$java" -cp "$cp:$root/tools" clojure.main -m enrich-api-manifest "$output" "$runtime"

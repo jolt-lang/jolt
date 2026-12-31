@@ -306,14 +306,10 @@
       (async-go-spawn-thread (lambda () (jolt-invoke body-fn jolt-sm-thread-finish)))))
 
 ;; The thunk is RE-ENTRANT — jolt-fiber-resume* runs it again on every cheap park
-;; — so it must hold nothing that is meant to happen once per fiber.
-;; jolt-fiber-go-spawn's thunk opens with (*txn* #f), and copying that here would
-;; have re-cleared *txn* on every resume, after jolt-fiber-slice-restore! had just
-;; put the fiber's own value back. Nothing reaches it today (dosync expands
-;; through an fn*, which is opaque to the pass, so a park inside a transaction
-;; takes the capture), but the line is not needed either way: sa-fiber-spawn
-;; builds the child's slice with txn #f by construction, and jolt-fiber-run
-;; restores that slice before the first entry.
+;; — so it must hold nothing that is meant to happen once per fiber. The
+;; transaction needs nothing here: sa-fiber-spawn builds the child's slice with
+;; txn #f by construction, and jolt-fiber-run restores that slice before the
+;; first entry.
 ;; The monitor registration has to happen HERE TOO, not only in
 ;; jolt-fiber-go-spawn: a go body the CPS pass could transform is spawned by
 ;; this function instead, and which of the two runs is a property of the body

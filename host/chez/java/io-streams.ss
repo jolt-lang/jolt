@@ -855,11 +855,6 @@
         ((jolt-nil? (car cs)) (throw-jvm 'NullPointerException jolt-nil))
         ((number? (car cs)) (string-from-hibyte-bv bv 0 (bytevector-length bv) (car cs)))
         (else (decode-bytevector bv (list (jolt-str-piece (car cs)))))))
-;; (str baos) is its toString — the collected bytes as text — as str is on the
-;; JVM. It rendered as #object[java.io.OutputStream]; transit clients read the
-;; payload back with (str baos).
-(register-str-render! (lambda (x) (and (out-stream? x) (vector-ref (jhost-state x) 1) #t))
-  (lambda (x) (decode-bytevector (baos-bytes x) '())))
 
 ;; --- the decoder every Reader reads through -----------------------------------
 ;; R6RS transcoded-port is Chez's UTF-8 codec, and that codec is not java.nio's:
@@ -4224,11 +4219,12 @@
 ;; An IOFactory impl that extend registered for X's type or an inherited host
 ;; tag. The io fns dispatch on the source themselves, so each calls this only
 ;; where it would otherwise raise "Cannot open". The impl takes OPTS as a map.
+(define jio-factory-key "clojure.java.io/IOFactory")
 (define (jio-extension x method)
-  (or (and (jrec? x) (find-protocol-method (jrec-rtag x) "IOFactory" method))
+  (or (and (jrec? x) (find-protocol-method (jrec-rtag x) jio-factory-key method))
       (let loop ((tags (value-host-tags x)))
         (cond ((null? tags) #f)
-              ((find-protocol-method (car tags) "IOFactory" method))
+              ((find-protocol-method (car tags) jio-factory-key method))
               (else (loop (cdr tags)))))))
 (define (jio-extended x method opts otherwise)
   (let ((f (jio-extension x method)))
@@ -4628,19 +4624,19 @@
 (def-var! "clojure.java.io" "make-writer" (jio-make-via "writer"))
 (def-var! "clojure.java.io" "make-input-stream" (jio-make-via "input-stream"))
 (def-var! "clojure.java.io" "make-output-stream" (jio-make-via "output-stream"))
-(define (jio-protocol-value name methods)
-  (let ((kw (lambda (n) (keyword #f n))))
-    (jolt-hash-map
-      (keyword "jolt" "type") (keyword "jolt" "protocol")
-      (kw "name") (jolt-symbol "clojure.java.io" name)
-      (kw "methods") (jolt-hash-map-build
-                       (apply append (map (lambda (m) (list (kw m) (jolt-hash-map (kw "name") m))) methods)))
-      (kw "sigs") (jolt-hash-map-build
-                    (apply append (map (lambda (m) (list (kw m) (jolt-hash-map (kw "name") (jolt-symbol #f m)))) methods)))
-      (kw "method-map") (jolt-hash-map-build
-                          (apply append (map (lambda (m) (list (kw m) (kw m))) methods))))))
-(def-var! "clojure.java.io" "IOFactory"
-  (jio-protocol-value "IOFactory" '("make-reader" "make-writer" "make-input-stream" "make-output-stream")))
+(define (jio-def-protocol! key methods)
+  (let* ((kw (lambda (n) (keyword #f n)))
+         (by-method (lambda (f)
+                      (jolt-hash-map-build
+                        (apply append (map (lambda (m) (list (kw m) (f m))) methods))))))
+    (register-protocol-iface! key)
+    (def-var! "clojure.java.io" (substring key (string-length "clojure.java.io/") (string-length key))
+      (make-protocol key
+                     (by-method (lambda (m) (jolt-hash-map (kw "name") m)))
+                     (by-method (lambda (m) (jolt-hash-map (kw "name") (jolt-symbol #f m))))
+                     jolt-nil
+                     (by-method kw)))))
+(jio-def-protocol! jio-factory-key '("make-reader" "make-writer" "make-input-stream" "make-output-stream"))
 ;; default-streams-impl: the reference's Object impl of IOFactory. make-reader and
 ;; make-writer open through the source's own stream fn (an extension's if any),
 ;; so an impl that overrides only the stream side gets a reader and writer free.
@@ -4669,8 +4665,7 @@
     (lambda (x opts)
       (throw-jvm (quote IllegalArgumentException)
                  (string-append "Cannot open <" (jolt-pr-readable x) "> as an OutputStream.")))))
-(def-var! "clojure.java.io" "Coercions"
-  (jio-protocol-value "Coercions" '("as-file" "as-url")))
+(jio-def-protocol! "clojure.java.io/Coercions" '("as-file" "as-url"))
 
 
 ;; --- instance? for the java.io stream taxonomy ------------------------------
@@ -4689,8 +4684,11 @@
 (register-class-arm! char-writer? (lambda (x) (or (char-writer-class x) "java.io.Writer")))
 (register-instance-check-arm!
   (lambda (type-sym val)
-    (if (not (symbol-t? type-sym)) 'pass
-    (let ((short (last-dot (symbol-t-name type-sym))))
+    (if (not (and (symbol-t? type-sym)
+                  (or (in-stream? val) (out-stream? val) (char-reader? val)
+                      (reader-adapter? val) (char-writer? val))))
+        'pass
+    (let ((short (jch-simple-name-for (symbol-t-name type-sym))))
       (cond
         ;; a PushbackInputStream is the one in-stream that IS one; every other
         ;; in-stream answers false to it, as a ByteArrayInputStream does
@@ -4734,7 +4732,7 @@
 ;; While a print is under way, pr-sink holds (port . writer): a user print-method
 ;; reached mid-stream is handed that Writer, as on the JVM, with the port flushed
 ;; first when the port is the Writer's own buffer, so its writes land in order.
-(define pr-sink (make-thread-parameter #f))
+(define pr-sink (sa-make-fresh-parameter #f))
 (define (writer-direct-port w)
   (and (jhost? w) (fx=? sink-pending-live 0)
        (let ((tag (jhost-tag w)))

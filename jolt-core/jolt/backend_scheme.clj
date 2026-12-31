@@ -41,7 +41,7 @@
                      emit-devirt-call emit-fl-aget emit-fl-aset
                      emit-host-static-call emit-numeric emit-pic-call
                      emit-rec-type-check emit-record-ctor flonum-node? emit-seed-callable-invoke
-                     ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
+                     call-orderer ifn-kind lookup-restore native-op node-inline-chain ordered-call emit-open-call defn-self-call defn-linked-self-call host-call-order?
                      plain-call protocol-shim-call? record-ctor-shape site-literal site-restore
                      sited-tail-call stdlib-var? struct-field-index kw-site-head]]
             [jolt.backend-scheme.literals :as literals :refer [emit-const]]
@@ -153,7 +153,7 @@
                 (when (= 1 (count ars))
                   (let [res (types/contagion-specialize-arity unit (first ars) type-name)]
                     (when (nth res 1)
-                      (let [tag (str ns "." type-name)]
+                      (let [tag (impls/impl-tag ns type-name)]
                         (swap! (:clone-impl-keys unit) conj (clone-site-key tag proto method))
                         ;; the clone's return is :double -> the devirt sites that
                         ;; resolve it type their return :double per-site (infer-call),
@@ -181,15 +181,16 @@
    "jolt-int-cast" "int" "jolt-unchecked-int" "int"
    "jolt-short-cast" "short" "jolt-byte-cast" "byte" "jolt-char" "char"})
 
-;; What a double or float the JVM holds primitive (:fl-prim) calls, where RT's
-;; primitive overload differs from its Object one (converters.ss). The unchecked
-;; casts have no check to differ on.
+;; What a cast of a value the JVM holds primitive (:prim-arg) calls, where RT's
+;; primitive overload differs from its Object one (converters.ss): the double's and
+;; the float's for the checked integer casts and char, the long's for float. The
+;; unchecked casts have no check to differ on.
 (def ^:private cast-prim-entry
   {"jolt-byte-cast" "jolt-byte-cast-prim" "jolt-short-cast" "jolt-short-cast-prim"
    "jolt-int-cast" "jolt-int-cast-prim" "jolt-long-cast" "jolt-long-cast-prim"
-   "jolt-char" "jolt-char-prim"})
+   "jolt-char" "jolt-char-prim" "jolt-float" "jolt-float-prim"})
 (defn- cast-entry [node]
-  (if (:fl-prim node)
+  (if (:prim-arg node)
     (get cast-prim-entry (:cast-fn node) (:cast-fn node))
     (:cast-fn node)))
 
@@ -911,8 +912,9 @@
        (= :const (:op (second arg-nodes))) (keyword? (:val (second arg-nodes)))))
 
 ;; A deftype method's own field, by its place in the type: (__deftype-slot this
-;; :f I N) (__deftype-mutable-slot for a mutable field) and (__deftype-slot-set!
-;; this :f I N v), as the deftype macro writes them (30-macros.clj deftype-method-clause). The read is the per-arity slot
+;; :f I N) (__deftype-mutable-slot for a mutable field), as the deftype macro writes
+;; the reads (30-macros.clj deftype-field-bind), and (__deftype-slot-set! this :f I N
+;; v), a set! of one (jolt.analyzer write-place). The read is the per-arity slot
 ;; accessor itself, guarded by the descriptor the site cached once it checked the
 ;; layout (records-dispatch.ss jrec-own-slot-miss) -- a field reference in a
 ;; method body is a getfield on the JVM, and through jrec-own-field it was three
@@ -940,10 +942,8 @@
     (order-args
      (fn [as]
        (str "(let ((" v " " (first as) ") (" k " " (second as) "))"
-            (if (= :gambit (session/target))
-              (str " (if (and (pvec? " v ") (fixnum? " k ") (fx>=? " k " 0) (fx<? " k " (pvec-cnt " v ")))")
-              ;; the record test and the count open-coded (rt.ss)
-              (str " (if (pvec-in-range/i " v " " k ")"))
+            ;; the record test and the count open-coded (rt.ss)
+            " (if (pvec-in-range/i " v " " k ")"
             (if const-idx? " (pvec-nth-const/i " " (pvec-nth-in-range ")
             v " " k ") "
             (emit-call tail? callee [v k] tl ich) "))")))))
@@ -1113,6 +1113,7 @@
       (let [fnode (:fn node)
             arg-nodes (:args node)
             args (mapv emit arg-nodes)
+            nop (native-op fnode (count args))
             tl (or (node-line node) 0)]
       ;; R2: record this site's static callee for the callsite table. Runs after
       ;; the args are emitted, so when a line carries both a call and its
@@ -1128,9 +1129,9 @@
         ;; the site pair instead, because the call erases the frame the marker
         ;; would have been read against (source-registry jolt-site-frame*)
         :ich (node-inline-chain node)
-        :nop (native-op fnode (count args))
+        :nop nop
         :kind (ifn-kind fnode (count args))
-        :order-args (fn [build] (ordered-call arg-nodes args build))}))))))
+        :order-args (call-orderer nop fnode arg-nodes args)}))))))
 
 ;; try/catch/finally emission and lexical sentinel-throw lowering live in
 ;; jolt.backend-scheme.sentinel.
@@ -1183,8 +1184,8 @@
 ;; impl body has a :num field beside a proven :double operand. Re-specializes on the
 ;; emit (run-passes'd) IR — eligibility is deterministic, so it agrees with whatever
 ;; populated clone-sites. Returns "(define <sym> <fn>) (register-clone* ..)" or nil.
-;; register-clone* tags via the runtime current ns, exactly like register-inline-method,
-;; so the clone and impl land under the same tag the devirt site's :devirt-type names.
+;; register-clone* reads the type's name as the registration does, so the clone and
+;; impl land under the same tag the devirt site's :devirt-type names.
 (defn- emit-impl-clone [node]
   (when-some [u @jolt.op-registry/current-unit-box]
    (when-some [[type-name proto method fc] (register-impl-invoke node)]
@@ -1367,7 +1368,7 @@
       ;; a float cast whose value an fl op takes (:fl-unbox, numeric
       ;; pass) hands it the double it widens to, never building the jfloat
       (and (:fl-unbox node) (contains? #{"jolt-float" "jolt-unchecked-float"} (:cast-fn node)))
-      (str "(" (:cast-fn node) "->flonum " e ")")
+      (str "(" (cast-entry node) "->flonum " e ")")
       (:cast-fn node) (str "(" (cast-entry node) " " e ")")
           (= :double (:kind node)) (if (flonum-node? (:expr node)) e (emit-nhint-coerce :double e))
           (= :long (:kind node)) (emit-nhint-coerce :long e (boolean (:return? node)))

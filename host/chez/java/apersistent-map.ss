@@ -152,8 +152,7 @@
 ;; dissoc: the first key is the proxy's own without; what that returns takes the rest
 (define (apm-dissoc-many coll ks)
   (fold-left (lambda (m k) (if (apm-proxy? m) (apm-call m "without" k) (jolt-dissoc2 m k))) coll ks))
-(define %apm-dissoc jolt-dissoc)
-(set! jolt-dissoc (dissoc-override apm-proxy? apm-dissoc-many %apm-dissoc))
+(register-dissoc-arm! apm-proxy? apm-dissoc-many)
 (define %apm-dissoc2 jolt-dissoc2)
 (set! jolt-dissoc2 (lambda (coll k)
   (if (apm-proxy? coll) (apm-call coll "without" k) (%apm-dissoc2 coll k))))

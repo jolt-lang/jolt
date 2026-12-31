@@ -134,10 +134,7 @@
 (define (jhost-seqable-shim? x) (and (jutil-coll-kind x) #t))
 
 ;; ---- equality -----------------------------------------------------------------
-;; A shim compares as the persistent collection with the same contents, which is
-;; exactly the java.util contract the persistent side checks on the JVM (a Map's
-;; entries, a Set's members, a List's elements in order). The converted value is
-;; never a shim, so the re-dispatch cannot come back here.
+;; the persistent collection with a shim's contents
 (define (jutil-coll->persistent x)
   (case (jutil-coll-kind x)
     ((map) (fold-left (lambda (m e) (pmap-assoc m (jolt-nth e 0) (jolt-nth e 1)))
@@ -149,20 +146,35 @@
 ;; An IdentityHashMap compares by reference, which the plain copies below would
 ;; lose: its own rule answers (jutil-coll-views.ss sets this).
 (define jutil-identity-map? (lambda (x) #f))
+;; Util.equiv: a shim is no IPersistentCollection, so a persistent collection on either
+;; side is asked for its equiv, and only two shims compare by the left one's equals.
 (define (jutil-equals? a b)
   (cond ((or (jutil-identity-map? a) (jutil-identity-map? b)) (jolt=2 a b))
         ((or (eq? (jutil-any-kind a) 'entry) (eq? (jutil-any-kind b) 'entry))
          (jutil-entry-equals? a b))
-        ((jolt=2 (jutil-plain a) (jutil-plain b)) #t)
-        (else #f)))
+        ((not (jutil-equiv-coll? a)) (persistent-equiv-contents? a (lambda () (jutil-coll->persistent b))))
+        ((jutil-persistent? b) (persistent-equiv-contents? b (lambda () (jutil-coll->persistent a))))
+        (else (jutil-java-equals? a b))))
+(define (jutil-persistent? x)
+  (or (jolt-coll? x) (jolt-sequential? x) (jolt-lazyseq? x) (jolt-queue? x)))
+;; P.equiv of a java.util value, for any P that is none. A persistent one asks it for just
+;; what the persistent collection with its CONTENTS holds: a Map's entries, a Set's
+;; members, a List's elements in order. That collection is no java.util value, so the
+;; re-dispatch cannot come back here. PersistentQueue.equiv wants a Sequential, which no
+;; java.util.List is.
+(define (persistent-equiv-contents? p contents)
+  (and (jutil-persistent? p) (not (jolt-queue? p)) (jolt=2 p (contents))))
 ;; A shim's own .equals is Object.equals, not =: AbstractList/Set/Map.equals
 ;; compare elements and values with Objects.equals, under which a Double equals
-;; another by bits. jolt-dot-equals (records-dispatch.ss) is that rule for the
-;; persistent collection with the shim's contents.
+;; another by bits (abstract-list-equals? and its neighbours, records-dispatch.ss).
+;; ConcurrentHashMap.equals lets a refused lookup throw.
 (define (jutil-java-equals? a b)
   (cond ((jutil-identity-map? a) (jolt=2 a b))
         ((eq? (jutil-any-kind a) 'entry) (jutil-entry-java-equals? a b))
-        (else (and (jolt-dot-equals (jutil-plain a) b) #t))))
+        ((memq (jutil-coll-kind a) '(ralist list))
+         (abstract-list-equals? (jutil-coll->persistent a) (jutil-plain b)))
+        ((string=? (jhost-tag a) "chm") (jolt-dot-equals a b))
+        (else (abstract-coll-equals? a b))))
 ;; A shim is no IPersistentCollection, so Util.equiv asks a record, deftype or
 ;; reify opposite one for its answer when it is on the left (its equiv when it is
 ;; a collection, else its equals), and when it is a collection on the right

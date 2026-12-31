@@ -7,8 +7,9 @@
   (:require [jolt.ir :refer [map-ir-children]]
             [jolt.passes.types.lattice :refer
              [union-type? umembers nilable? strip-nilable decl-of type-depth
-              subtract-type]]
+              subtract-type truthy-type?]]
             [jolt.passes.fold :refer [type-test-preds test-facts]]
+            [jolt.passes.types.check :refer [not-number?]]
             [jolt.passes.types.constraint :refer [var-type?]]
             [jolt.passes.types.records :refer [record-type-from-entry record-t?]]))
 
@@ -27,8 +28,19 @@
 ;; DEFREC? (the shape registry's :record flag) says is a defrecord — which is
 ;; never a seq, so the (if (seq? m) … m) map destructuring opens with folds away
 ;; and the field reads after it stay slot reads.
+(def ^:private scalar-preds
+  "What asks for a kind of collection or fn, and which of a number, a string and a
+  keyword it is true of."
+  {"associative?" #{} "chunked-seq?" #{} "coll?" #{} "counted?" #{} "fn?" #{} "indexed?" #{}
+   "list?" #{} "map?" #{} "map-entry?" #{} "reversible?" #{} "sequential?" #{} "set?" #{}
+   "sorted?" #{} "symbol?" #{} "vector?" #{} "seqable?" #{:str} "ifn?" #{:kw}})
+(def ^:private number-kind-preds
+  "What asks for a kind of number: false of anything else, and open of a number."
+  #{"decimal?" "double?" "float?" "int?" "integer?" "nat-int?" "neg-int?" "pos-int?" "ratio?"
+    "rational?"})
 (def fold-preds
-  #{"number?" "string?" "keyword?" "record?" "nil?" "some?" "seq?"})
+  (into #{"number?" "string?" "keyword?" "record?" "nil?" "some?" "seq?"}
+        (concat (keys scalar-preds) number-kind-preds)))
 (declare pred-on)
 ;; a type no predicate can be proven on: no structural info (:any/:truthy), a
 ;; DECLARED ^String/^Keyword (the value may be anything), or a nilable struct (it
@@ -42,29 +54,32 @@
   (let [vs (map (fn [m] (pred-on pname m defrec?)) (umembers t))]
     (if (and (seq vs) (not (nil? (first vs))) (apply = vs)) (first vs) nil)))
 (defn- defrec-t? [t defrec?] (and (record-t? t) (defrec? (get t :type))))
+(defn- num-t? [t] (or (= t :num) (= t :double)))
+(defn- scalar-t? [t] (or (num-t? t) (= t :str) (= t :kw)))
 ;; the case table for a concrete, provably non-nil type
 (defn- pred-on-concrete [pname t defrec?]
   (case pname
-    "number?"  (or (= t :num) (= t :double))
+    "number?"  (num-t? t)
     "string?"  (= t :str)
     "keyword?" (= t :kw)
     "record?"  (defrec-t? t defrec?)
     ;; a defrecord or a scalar is never a seq; anything else may be one
-    "seq?"     (when (or (= t :num) (= t :double) (= t :str) (= t :kw)
-                         (defrec-t? t defrec?))
-                 false)
+    "seq?"     (when (or (scalar-t? t) (defrec-t? t defrec?)) false)
     "nil?"     false
     "some?"    true
-    nil))
+    (cond
+      (contains? number-kind-preds pname) (when (not-number? t) false)
+      (scalar-t? t) (when-let [true-of (get scalar-preds pname)] (contains? true-of t))
+      :else nil)))
 (defn pred-on [pname t defrec?]
   (cond
     (unprovable-type? t) nil
     ;; a provably-nil operand (a nil const initializer reaches the case table
-    ;; because :any/:truthy/nilable?/union? all miss it): nil? is true, some? and
-    ;; every type predicate are false. Without this arm the case table below folds
+    ;; because :any/:truthy/nilable?/union? all miss it): nil? is true, as seqable?
+    ;; is, some? and every other predicate false. Without this arm the case table below folds
     ;; nil?->false / some?->true — the wrong constants, since it assumes every
     ;; concrete type is non-nil.
-    (= t :nil) (= pname "nil?")
+    (= t :nil) (or (= pname "nil?") (= pname "seqable?"))
     (union-type? t) (pred-on-union pname t defrec?)
     :else (pred-on-concrete pname t defrec?)))
 ;; Is TAG (a struct's :type) a defrecord? Read off the shape registry, so a tag
@@ -201,7 +216,7 @@
 ;; [then-tenv else-tenv] for an `if` whose test narrows a nilable local, is a
 ;; declared-record guard (each tested local is that record in the then-branch),
 ;; or type-tests locals (refine-test, both branches). A branch the test proves
-;; never runs gets nil.
+;; never runs gets nil, as the else-branch of a local that cannot be nil or false does.
 (declare if-narrow-nil)
 (defn if-narrow [test tenv env]
   (let [r (if-narrow-nil test tenv env)]
@@ -212,7 +227,8 @@
         nilv (test-local test "nil?")
         rg (rec-guard-pairs test)]
     (cond
-      (= :local (get test :op)) [(narrow-nonnil tenv (get test :name)) tenv]
+      (= :local (get test :op)) [(narrow-nonnil tenv (get test :name))
+                                 (when-not (truthy-type? (get tenv (get test :name))) tenv)]
       somev [(narrow-nonnil tenv somev) tenv]
       nilv [tenv (narrow-nonnil tenv nilv)]
       rg (let [shapes (get env :record-shapes)]

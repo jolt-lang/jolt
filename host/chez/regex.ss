@@ -261,25 +261,19 @@
 ;; inside the lock eight threads matching literals ran 24x slower per thread
 ;; than one. A string-keyed hashtable read racing a locked writer answers stale
 ;; or not-found, never a torn entry (the class-graph caches read the same way),
-;; and a not-found just takes the locked path. The writer holds the mutex under
-;; dynamic-wind, not a bare release: a pattern that fails used to leave it held,
-;; blocking every later compile.
+;; and a not-found just takes the locked path. A pattern that fails raises out of
+;; the region, which releases the mutex on the way.
 (define (regex-parsed-entry source)
   (or (hashtable-ref regex-cache source #f)
-      (begin
-        (jolt-lock! regex-cache-mutex)
-        (dynamic-wind
-          (lambda () #f)
-          (lambda ()
-            (or (hashtable-ref regex-cache source #f)
-                (let ((entry (guard (e (#t (regex-syntax-error source e)))
-                               (let ((sre (java-pattern->sre source)))
-                                 (vector #f sre
-                                         (or (sre-has-group? sre) (sre-linear-backtrack? sre))
-                                         #f #f)))))
-                  (hashtable-set! regex-cache source (jolt-published entry))
-                  entry)))
-          (lambda () (jolt-unlock! regex-cache-mutex))))))
+      (jolt-with-mutex regex-cache-mutex
+        (or (hashtable-ref regex-cache source #f)
+            (let ((entry (guard (e (#t (regex-syntax-error source e)))
+                           (let ((sre (java-pattern->sre source)))
+                             (vector #f sre
+                                     (or (sre-has-group? sre) (sre-linear-backtrack? sre))
+                                     #f #f)))))
+              (hashtable-set! regex-cache source (jolt-published entry))
+              entry)))))
 
 ;; The irregex of an SRE, with two adjustments made before it is cached.
 ;;
@@ -311,18 +305,13 @@
 (define (regex-entry-irx source slot sre-of)
   (let ((entry (regex-parsed-entry source)))
     (or (vector-ref entry slot)
-        (begin
-          (jolt-lock! regex-cache-mutex)
-          (dynamic-wind
-            (lambda () #f)
-            (lambda ()
-              (let ((entry (or (hashtable-ref regex-cache source #f) entry)))
-                (or (vector-ref entry slot)
-                    (let ((irx (guard (e (#t (regex-syntax-error source e)))
-                                 (irx-build (sre-of (vector-ref entry 1)) (vector-ref entry 2)))))
-                      (vector-set! entry slot (jolt-published irx))
-                      irx))))
-            (lambda () (jolt-unlock! regex-cache-mutex)))))))
+        (jolt-with-mutex regex-cache-mutex
+          (let ((entry (or (hashtable-ref regex-cache source #f) entry)))
+            (or (vector-ref entry slot)
+                (let ((irx (guard (e (#t (regex-syntax-error source e)))
+                             (irx-build (sre-of (vector-ref entry 1)) (vector-ref entry 2)))))
+                  (vector-set! entry slot (jolt-published irx))
+                  irx)))))))
 (define (regex-compiled-irx source) (regex-entry-irx source 0 (lambda (sre) sre)))
 ;; The same engine for the pattern after a bos, which irregex tries where the search
 ;; starts and nowhere else.

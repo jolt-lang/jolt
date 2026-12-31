@@ -418,8 +418,8 @@
       (let loop ((i 0))
         (cond ((= i (bytevector-length bv)) (decode-bytevector bv (list name)))
               ((> (bytevector-u8-ref bv i) 127)
-               (zip-throw "java.lang.IllegalArgumentException"
-                          "java.nio.charset.MalformedInputException: Input length = 1"))
+               (throw-exc "java.lang.IllegalArgumentException"
+                          (exc-new "java.nio.charset.MalformedInputException" 1)))
               (else (loop (+ i 1)))))
       (decode-bytevector bv (list name))))
 
@@ -488,7 +488,7 @@
 ;; ZipException; JDK 21 reads it, and known-divergences.edn lists that.
 (define (zipin-read-loc z st)
   (let ((tmp (zipin-tmpbuf st)))
-    (and (guard (e ((zip-thrown? e "EOFException") #f))
+    (and (jolt-catch-when (e ((zip-thrown? e "EOFException") #f))
            (zipin-read-fully z tmp 0 zip-lochdr)
            #t)
          (= (zip-get32 tmp 0) zip-locsig)

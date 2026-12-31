@@ -141,7 +141,6 @@
      (vars)
      (supers
        ("java.util.BitSet" "java.lang.Cloneable" "java.io.Serializable")
-       ("java.util.EmptyStackException" "java.lang.RuntimeException")
        ("java.util.Enumeration$1" "java.util.Iterator")
        ("java.util.Hashtable" "java.util.Dictionary" "java.lang.Cloneable" "java.io.Serializable")
        ("java.util.Hashtable$Entry" "java.util.Map$Entry")

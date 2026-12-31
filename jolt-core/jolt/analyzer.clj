@@ -3,8 +3,8 @@
 
   Depends only on the host contract (jolt.host), IR
   constructors (jolt.ir) and its own leaf namespaces — jolt.analyzer.diagnostics
-  (positions and kinded errors), .hints (type hints, param parsing), .tree (walks
-  over analyzed IR), .ffi (literal jolt.ffi forms) and .interop (host member and
+  (positions and kinded errors), .hints (type hints, param parsing), .locals (what a
+  form's local names stand for), .tree (walks over analyzed IR), .ffi (literal jolt.ffi forms) and .interop (host member and
   class names), none of which call back into `analyze`. The contract fns are referred unqualified
   (host form predicates are `form-*` to avoid colliding with clojure.core), so the
   bootstrap can compile this namespace via its plain :var path. ctx is an opaque
@@ -42,25 +42,25 @@
                                form-sym-meta form-coll-meta form-replayed-const host-intern! form-syntax-quote-lower
                                form-syntax-quote-expand
                                deftype-ctor-class form-position form-line
-                               resolve-class-hint host-class-name?
+                               host-class-name?
                                embed-plan ctx-for-ns]]
             [jolt.analyzer.diagnostics :refer [*positioned-form-box* *expansion-box*
                                                *macro-run-box* analysis-error
                                                resolve-error as-analysis-diagnostic
                                                current-form-position deny-private
                                                deny-macro-value check-def-form]]
-            [jolt.analyzer.hints :refer [fn-name+defn-var jvm-boolean-prim? recur-prim-args hint-of
-                                         init-proves-hint add-hint tag->nkind ahint-of
-                                         sym-tag-class init-jclass add-jclass
-                                         binding-jlocal binding-pcast loop-boolean-prims set-field-node add-jlocal loop-body note-recur! *jmemo* jmemo
-                                         host-call-arg-casts host-call-entry field-read-member static-invoke host-call-target-class stamp-prim-ret
-                                         with-ret-nhint drop-shadowed
-                                         fi-tag-class fi-adapt-form
-                                         parse-params strip-arglist-meta arglist-ret-nkind arglist-type-method? arglist-meta
-                                         host-call-node
-                                         binding-unbox-kind prim-init-cast-kind prim-cast-node]]
+            [jolt.analyzer.hints :refer [fn-name+defn-var recur-prim-args add-hint tag->nkind
+                                         tag-class add-jclass loop-boolean-prims set-field-node
+                                         add-jlocal loop-body note-recur! *jmemo* jmemo
+                                         host-call-resolution field-read-member static-invoke
+                                         host-call-target-class stamp-prim-ret with-ret-nhint
+                                         fi-tag-class fi-adapt-form parse-params strip-arglist-meta
+                                         arglist-ret-nkind arglist-type-method? arglist-meta
+                                         host-call-node prim-cast-node]]
+            [jolt.analyzer.locals :refer [add-locals bind-local bind-self add-place place-of read-place
+                                          write-place captured-node capture-places lift-captured]]
             [jolt.analyzer.tree :refer [check-recur-tails! check-recur-tails-since! recur-mark count-recur! fn-free-names check-fn-arities uniquify-params
-                                        macro-trail-attr macro-fn-arities]]
+                                        loop-with-distinct-names macro-trail-attr macro-fn-arities]]
             [jolt.analyzer.ffi :refer [analyze-ffi-layout analyze-ffi-fn analyze-ffi-pointer-fn
                                        analyze-ffi-signature-type]]
             [jolt.analyzer.native :refer [native-form? analyze-native-region]]
@@ -239,11 +239,6 @@
 (defn- same-objx? [items]
   (let [hm (form-sym-meta (first items))] (and (map? hm) (get hm :jolt/same-objx) true)))
 (defn- local? [env nm] (contains? (:locals env) nm))
-;; A new binding of a name forgets what was known about the one it shadows: its
-;; type hint and its JVM primitive type. An outer ^String s used to lend its hint
-;; to an inner, unhinted s, since add-hint only ever adds.
-(defn- add-locals [env names]
-  (drop-shadowed (assoc env :locals (reduce conj (:locals env) names)) names))
 ;; &env value handed to a macro: a map of each in-scope local SYMBOL to nil
 ;; (Clojure's &env maps locals to compiler binding objects; consumers like
 ;; core.logic's matche only read its keys to tell locals from fresh pattern vars).
@@ -296,44 +291,17 @@
         (when-not (form-sym? bsym)
           (analysis-error :analyze/invalid-binding
                           "Bad binding form, expected symbol"))
-        (let [nm (form-sym-name bsym)
-              fi (fi-tag-class ctx bsym)
-              ;; a fn bound here is named by the local (LetExpr hands the name
-              ;; to the init's analysis, as a def does)
-              init0 (analyze ctx (if fi
-                                   (fi-adapt-form fi (nth bvec (inc i)))
-                                   (nth bvec (inc i)))
-                             (assoc env :def-name nm))
-              ;; a ^doubles/^longs/^objects/... let binding wraps its init in a
-              ;; :coerce of the array kind, so jolt.passes.numeric seeds the local
-              ;; for the direct aget/aset paths. A node, not a key on the init:
-              ;; the inline fixpoint rebuilds inits (flatten hoists a let-valued
-              ;; one, a splice replaces an invoke), and a key on the old node was
-              ;; lost with it. The back end emits an array-kind coerce as its expr.
-              ;; ^long/^double over a primitive init: cast once, here (hints.clj
-              ;; prim-init-cast-kind); a recur into a loop local cast this way
-              ;; is cast the same (analyze-recur)
-              pk (prim-init-cast-kind ctx bsym init0 env)
-              init0 (if pk (prim-cast-node pk init0) init0)
-              ak (ahint-of ctx bsym)
-              init (if ak (coerce-node ak init0) init0)
-              ;; a let nested in an argument types its locals from their inits,
-              ;; not seeing the tag that types this one (hints.clj jvm-type)
-              init (if (get (form-sym-meta bsym) :tag) (assoc init :jtag true) init)
-              uk (binding-unbox-kind ctx bsym init)
-              pc (binding-pcast bsym pk)]
-          ;; an explicit hint wins; init-proves-hint only fills in where the
-          ;; programmer wrote nothing.
-          (recur (+ i 2) (let [e (-> (add-locals env [nm])
-                                     (cond-> uk (assoc-in [:dcasts nm] uk))
-                                     (cond-> (some? pc) (assoc-in [:pcasts nm] pc))
-                                     (add-hint nm (or (hint-of ctx bsym) (init-proves-hint init)))
-                                     (add-jclass nm (or (sym-tag-class ctx bsym) (init-jclass ctx init env)))
-                                     (add-jlocal nm (binding-jlocal ctx bsym init env)))]
-                           (if (jvm-boolean-prim? init env)
-                             (assoc-in e [:jprims nm] :boolean)
-                             e))
-                 (conj pairs [nm init]))))
+        (if (get (form-sym-meta bsym) :jolt/mutable-field)
+          (recur (+ i 2) (add-place env bsym (nth bvec (inc i)) gen-name) pairs)
+          (let [fi (fi-tag-class ctx bsym)
+                ;; a fn bound here is named by the local (LetExpr hands the name
+                ;; to the init's analysis, as a def does)
+                [pair env*] (bind-local ctx env bsym
+                                        (analyze ctx (if fi
+                                                       (fi-adapt-form fi (nth bvec (inc i)))
+                                                       (nth bvec (inc i)))
+                                                 (assoc env :def-name (form-sym-name bsym))))]
+            (recur (+ i 2) env* (conj pairs pair)))))
       [pairs env])))
 
 ;; What macroexpand-1 answers for a defmacro form. defmacro is a special form
@@ -436,6 +404,23 @@
         k (arglist-ret-nkind params-form)]
     (if (and k (not (:ret-nhint a))) (assoc a :ret-nhint k) a)))
 
+;; What the first arglist of a fn* form is marked with.
+(defn- first-arglist-meta [rest-items]
+  (let [p1 (first rest-items)] (arglist-meta (if (form-list? p1) (first (form-elements p1)) p1))))
+;; Is a fn* form code the reference's expansion has inline?
+(defn- same-objx-fn? [items rest-items]
+  (or (same-objx? items)
+      (let [pm (first-arglist-meta rest-items)] (and (map? pm) (get pm :jolt/same-objx) true))))
+;; The class the reference has such a fn's code in, which a stack trace names its frame
+;; by: the one around it, or the fn that the try it is, in context CX, is wrapped in.
+(defn- same-objx-class [ctx env rest-items cx]
+  (let [body (last rest-items)
+        try? (and (form-list? body)
+                  (let [h (first (form-elements body))] (and (form-sym? h) (= "try" (form-sym-name h)))))
+        path (if (and try? (wraps? cx :try))
+               (objx-in ctx env [:fn nil (form-position body)])
+               (:objx env))]
+    (when path (objx-path-name path))))
 ;; The class this fn compiles into (see *objx*). A type's method (the deftype,
 ;; defrecord and reify macros mark its arglist with the class's name) is a method
 ;; OF that class, not a class of its own; a fn the jolt macros add where the
@@ -443,15 +428,14 @@
 ;; its enclosing class, its body in the context of the call it is passed to (the
 ;; reference's code sits there inline); defn's own name for its fn is the def's.
 (defn- fn-objx-env [ctx form items env named fn-name rest-items]
-  (let [p1 (first rest-items)
-        pm (arglist-meta (if (form-list? p1) (first (form-elements p1)) p1))
-        hm (form-sym-meta (first items))
+  (let [pm (first-arglist-meta rest-items)
         dn (:def-name env)
         env (dissoc env :def-name)]
     (cond
       (and (map? pm) (string? (get pm :jolt/objx))) (assoc env :objx [{:class (get pm :jolt/objx)}] :deferred? true)
-      (or (and (map? hm) (get hm :jolt/same-objx)) (and (map? pm) (get pm :jolt/same-objx)))
-      (assoc env :body-cx (or (:up-here env) :expression))
+      (same-objx-fn? items rest-items)
+      (let [cx (or (:up-here env) :expression)]
+        (assoc env :body-cx cx :fn-class (same-objx-class ctx env rest-items cx)))
       :else
       (let [nm (when named (form-sym-meta (nth items 1)))
             defn-self? (and (map? nm) (get nm :jolt/defn))
@@ -481,7 +465,7 @@
          (= "fn*" (form-sym-name h))
          (let [m (form-sym-meta h)] (or (nil? m) (zero? (count m)))))))
 
-(defn- analyze-fn [ctx form items env]
+(defn- analyze-fn-literal [ctx form items env]
   (let [env0 env
         named (form-sym? (nth items 1))
         ;; a defn's fn: its name labels the class and trace frames only, and a
@@ -529,9 +513,13 @@
         ;; a local the body names is free only if bound outside the literal:
         ;; with none in scope (a top-level defn) there is nothing to walk for
         free-names (if (empty? (:locals env0)) [] (fn-free-names (:arities node) fn-name))
-        node (assoc node
-                    :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
-                    :free-names free-names)
+        ;; code that reads a deftype's mutable fields (analyze-fn) has no text of its
+        ;; own to be rebuilt from: their names mean nothing outside the method
+        node (if (:places env0)
+               (assoc node :live-names free-names)
+               (assoc node
+                      :src-form (if (fn-head-canonical? items) form (cons 'fn* (rest items)))
+                      :free-names free-names))
         node (cond-> node fn-class (assoc :class fn-class) defn-var (assoc :defn-var defn-var))
         ;; ^{:once true} on the fn* symbol, as the reference's lazy-seq writes it:
         ;; the fn runs at most once, so its captures may be let go as it runs
@@ -539,6 +527,13 @@
         hm (form-sym-meta (first items))
         node (if (and (map? hm) (get hm :once)) (assoc node :once true) node)]
     node))
+
+;; A fn literal. In a deftype's method it takes the mutable fields it names by value
+;; (capture-places), unless the reference has its code inline.
+(defn- analyze-fn [ctx form items env]
+  (if (and (:places env) (not (same-objx-fn? items (drop (if (form-sym? (nth items 1)) 2 1) items))))
+    (capture-places ctx env (fn [e] (analyze-fn-literal ctx form items e)))
+    (analyze-fn-literal ctx form items env)))
 
 ;; NODE's value carrying the metadata form M, which is analyzed: its values may be
 ;; expressions, ^{:a (f)}. nil M passes the node through.
@@ -636,12 +631,10 @@
         n     (quot (count bvec) 2)
         names (mapv (fn [i] (form-sym-name (nth bvec (* 2 i)))) (range n))
         env*  (add-locals env names)
-        binds (mapv (fn [i]
-                      [(nth names i)
-                       (analyze ctx (nth bvec (inc (* 2 i))) env*)])
-                    (range n))]
-    {:op :let :letrec true :bindings binds
-     :body (analyze-body ctx (drop 2 items) env* (or (:here env) :expression))}))
+        [pairs inits] (lift-captured (mapv (fn [i] (analyze ctx (nth bvec (inc (* 2 i))) env*)) (range n)))]
+    (captured-node pairs
+                   {:op :let :letrec true :bindings (mapv vector names inits)
+                    :body (analyze-body ctx (drop 2 items) env* (or (:here env) :expression))})))
 
 ;; Clojure evaluates def metadata values as expressions: ^{:k (f)} stores the
 ;; result of (f), ^{:a some-fn} stores the fn value. Build an IR map that evaluates
@@ -724,18 +717,14 @@
             has-doc (and (> (count items) 3) (string? (nth items 2)))
             val-form (nth items (if has-doc 3 2))
             base0 (or (form-sym-meta name-sym) {})
-            ;; resolve a ^Type hint to its canonical class name at def time, as the
-            ;; JVM compiler does (^String -> java.lang.String); unknown hints pass.
+            ;; resolve a ^Type hint to the name of the class it means in this
+            ;; namespace at def time, as the JVM compiler does (^String ->
+            ;; java.lang.String, ^Rec -> the ns's own); unknown hints pass.
             ;; def-meta-expr turns the resolved name into the Class object at
             ;; runtime (the JVM stores the Class itself in var meta).
             tag (get base0 :tag)
-            tag-name (cond (form-sym? tag) (form-sym-name tag)
-                           (string? tag) tag
-                           :else nil)
-            base-meta (if tag-name
-                        (let [c (resolve-class-hint tag-name)]
-                          (if c (assoc base0 :tag c) base0))
-                        base0)
+            tag-cls (when tag (tag-class ctx tag))
+            base-meta (if tag-cls (assoc base0 :tag tag-cls) base0)
             node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
         (host-intern! ctx cur nm)
         (let [init (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic))))
@@ -744,21 +733,8 @@
               me (def-meta-expr ctx node-meta env)]
           (if me (assoc node :meta-expr me) node))))))
 
-;; (set! (__deftype-mutable-slot this :f i n) v): the deftype macro reads a
-;; mutable field as that form, so it is a place the way (.-f this) was. A
-;; macro in a method body that writes the field it was handed (tools.reader's
-;; (update! s-pos inc) -> (set! s-pos (inc s-pos))) receives the read already
-;; rewritten, and assigns to it.
-(defn- deftype-slot-place? [ctx ti thead]
-  (and (= thead "__deftype-mutable-slot") (= 5 (count ti))
-       (let [r (resolve-global ctx (first ti))]
-         (and (= :var (:kind r)) (= "clojure.core" (:ns r))))))
-
 (defn- analyze-set-member [ctx ti thead val-node env]
   (cond
-    (deftype-slot-place? ctx ti thead)
-    (invoke (var-ref "clojure.core" "__deftype-slot-set!")
-            (conj (mapv (fn [x] (analyze ctx x env)) (subvec ti 1)) val-node))
     ;; (set! (.-field obj) v) and (set! (.field obj) v) both set an instance
     ;; field in Clojure; accept either. The "." static-field head is handled
     ;; by the next arm (it isn't a .-/.name field head).
@@ -781,17 +757,18 @@
     :else (analysis-error :analyze/invalid-set "Invalid assignment target")))
 
 (defn- analyze-set-var [ctx target val-node env]
-  (when (local? env (form-sym-name target))
+  (when (and (nil? (form-sym-ns target)) (local? env (form-sym-name target)))
     (analysis-error :analyze/invalid-set
                     (str "Cannot assign to non-mutable: " (form-sym-name target))))
   (let [r (resolve-global ctx target)]
     (when-not (= :var (:kind r)) (analysis-error :analyze/invalid-set "Invalid assignment target"))
     {:op :set-var :the-var (the-var (:ns r) (:name r)) :val val-node}))
 
-;; (set! (.-field obj) v) mutates a deftype instance field in place; (set! *var* v)
+;; (set! (.-field obj) v) mutates a deftype instance field in place, and (set! f v) a
+;; mutable field of the type whose method it is in; (set! *var* v)
 ;; sets the var's innermost thread binding through jolt.host/set-var! — Var.set,
 ;; which throws when there is none rather than establishing a root. A local target
-;; (jolt binds fields immutably) or any other shape is uncompilable.
+;; or any other shape is uncompilable.
 (defn- analyze-set! [ctx items env]
   (when-not (= 3 (count items))
     (analysis-error :analyze/invalid-set "Malformed assignment, expecting (set! target val)"))
@@ -802,7 +779,9 @@
                 (form-sym-name (first ti)))]
     (cond
       thead (analyze-set-member ctx ti thead val-node env)
-      (form-sym? target) (analyze-set-var ctx target val-node env)
+      (form-sym? target) (if-let [place (place-of env target)]
+                           (write-place place val-node)
+                           (analyze-set-var ctx target val-node env))
       :else (analysis-error :analyze/invalid-set "Invalid assignment target"))))
 
 ;; (monitor-enter x) / (monitor-exit x) — the raw monitor ops, lowered to the same
@@ -871,8 +850,8 @@
         [pairs env*] (analyze-bindings ctx bvec env)
         hm (form-sym-meta (first items))
         env* (if (and (map? hm) (get hm :jolt/case)) (assoc env* :case-value? true) env*)
-        node (let-node pairs (analyze-body ctx (drop 2 items) env* (or (:here env) :expression)))]
-    node))
+        body (analyze-body ctx (drop 2 items) env* (or (:here env) :expression))]
+    (let-node (bind-self env env* pairs) body)))
 
 (defn- analyze-loop* [ctx form items env]
   (let [hm (form-sym-meta (first items))
@@ -1041,7 +1020,10 @@
    "throw"   (fn [ctx _ form items env] (analyze-throw ctx form items env))
    "def"     (fn [ctx _ _ items env] (analyze-def ctx items env))
    "let*"    (fn [ctx _ form items env] (analyze-let* ctx form items env))
-   "loop*"   (fn [ctx _ form items env] (analyze-loop* ctx form items env))
+   "loop*"   (fn [ctx _ form items env]
+               (if-let [f (loop-with-distinct-names items (binding-vector items) gen-name)]
+                 (analyze ctx f env)
+                 (analyze-loop* ctx form items env)))
    "recur"   (fn [ctx _ form items env] (analyze-recur ctx form items env))
    "try"     (fn [ctx _ form items env] (analyze-try-positioned ctx form items env))
    ;; (monitor-enter x) / (monitor-exit x) — the bare halves of `locking`, which
@@ -1076,36 +1058,37 @@
     (if p (assoc node :pos p) node)))
 
 ;; The class the JVM compiler would resolve (.m target …) against (hints.clj
-;; node-jclass): a tag written on the target form wins, ^Object included, which
-;; names a class with no such method and so leaves the call reflective.
-(defn- analyze-host-call [ctx hname items env]
+;; host-call-resolution): a tag written on the target form wins, ^Object included,
+;; which names a class with no such method and so leaves the call reflective. HEAD
+;; is the symbol of a qualified call, (List/.remove l 0), nil for the others: its
+;; class part wins over all of them, and its :param-tags type the arguments.
+(defn- analyze-host-call [ctx hname items env head]
   (when (< (count items) 2)
     (analysis-error :analyze/invalid-member-access
       (str "Malformed member expression, expecting (.method target ...): " hname)))
   (let [raw (nth items 1)
         target (analyze ctx raw env)
-        cls (host-call-target-class ctx raw target env)
         args (mapv #(analyze ctx % env) (drop 2 items))
-        casts (host-call-arg-casts ctx cls (subs hname 1) args env)
-        entry (when casts (host-call-entry ctx cls (subs hname 1) args env))]
-    (if entry
+        {:keys [cls host-fn] :as resolution}
+        (host-call-resolution ctx raw target (subs hname 1) args env head)]
+    (if host-fn
       ;; an overload that answers differently from the method of that name on
       ;; some receiver (Map.forEach on a jolt map, an Iterable too)
-      (invoke (var-ref "jolt.host" entry) (into [target] args))
+      (invoke (var-ref "jolt.host" host-fn) (into [target] args))
       ;; a receiver of a known class resolves the method, and its primitive
       ;; double or float result types the call: (.doubleValue ^Long x)
       (let [hname (str "." (field-read-member cls (subs hname 1) args))
-            node (host-call-node hname raw target cls args casts)]
+            node (host-call-node hname raw target args resolution)]
         (if cls (stamp-prim-ret ctx node env) node)))))
 
 ;; `(Class. args*)` and `(new Class args*)` -> a :host-new node carrying the class
 ;; token and the analyzed args. The Chez back end lowers it to a runtime
 ;; constructor dispatch.
 (defn- analyze-ctor [ctx class form args env]
-  ;; Qualify a bare (Name. …) to its deftype's FQN when THIS ns defined the deftype,
-  ;; so a deftype named like a built-in host class (tools.reader's PushbackReader)
-  ;; resolves to the deftype here while an unrelated ns's bare (PushbackReader. …)
-  ;; still reaches java.io.PushbackReader.
+  ;; Qualify a bare (Name. …) to the class this ns maps the name to, a type it
+  ;; defines or an import, so a deftype named like a built-in host class
+  ;; (tools.reader's PushbackReader) resolves to the deftype here while an unrelated
+  ;; ns's bare (PushbackReader. …) still reaches java.io.PushbackReader.
   ;; A throwable is captured where it is constructed, so the node takes the
   ;; form's position as a call's does.
   (assoc (host-new (or (deftype-ctor-class ctx class) class) (mapv #(analyze ctx % env) args))
@@ -1135,6 +1118,24 @@
    :rettype (analyze-ffi-signature-type (nth items 3) "callback return")
    :collect-safe (and (= 5 (count items)) (= "collect-safe" (name (nth items 4))))})
 
+;; The class (. TARGET ..) names, or nil: (. Class method args*) with a class target is a
+;; static call, equivalent to (Class/method args*). resolve-global tags a class symbol
+;; :kind :class; a local of the same name shadows it. A type of this ns and an import are
+;; vars holding the class, which deftype-ctor-class answers. The value classes
+;; (Long/Integer/String) self-evaluate through a clojure.core var, so they resolve :var,
+;; not :class — host-class-name? catches those, so (. Long parseLong x) dispatches
+;; statically like (Long/parseLong x). Any other var of the name is a value, and the form
+;; a call on it.
+(defn- dot-target-class [ctx target env]
+  (when (and (form-sym? target) (not (local? env (form-sym-name target))))
+    (let [nm (form-sym-name target)
+          own (when-not (form-sym-ns target) (deftype-ctor-class ctx nm))
+          r (when-not own (resolve-global ctx target))]
+      (cond
+        own own
+        (= :class (:kind r)) (:name r)
+        (host-class-name? ctx nm) nm))))
+
 ;; The `.` special form: `(. target member arg*)` — member access / method call.
 ;; A symbol member whose name starts with "-" is a field read; otherwise it is a
 ;; method (call with the trailing args). Both lower to a :host-call carrying the
@@ -1156,19 +1157,7 @@
                 items)
         target (nth items 1)
         member (nth items 2)
-        ;; (. Class method args*) with a class target is a static call —
-        ;; equivalent to (Class/method args*). resolve-global tags a class
-        ;; symbol :kind :class; a local of the same name shadows it. The value
-        ;; classes (Long/Integer/String) self-evaluate through a clojure.core var,
-        ;; so they resolve :var, not :class — host-class-name? catches those, so
-        ;; (. Long parseLong x) dispatches statically like (Long/parseLong x).
-        class-target (when (and (form-sym? target)
-                                (not (local? env (form-sym-name target))))
-                       (let [nm (form-sym-name target)
-                             r (resolve-global ctx target)]
-                         (cond
-                           (= :class (:kind r)) (:name r)
-                           (host-class-name? nm) nm)))]
+        class-target (dot-target-class ctx target env)]
     (cond
       ;; (. Class -MEMBER) is an EXPLICIT static field read — the leading dash is
       ;; the field spelling, so drop it and take the value without invoking.
@@ -1191,7 +1180,7 @@
       ;; whose class is known resolves the same overload either way
       (form-sym? member)
         (analyze-host-call ctx (str "." (form-sym-name member))
-                           (into [(nth items 0) target] (drop 3 items)) env)
+                           (into [(nth items 0) target] (drop 3 items)) env nil)
       ;; (. obj :kw) is a keyword lookup — invoke the keyword on the target.
       (form-keyword? member)
         (invoke (analyze ctx member env) [(analyze ctx (nth items 1) env)])
@@ -1345,6 +1334,7 @@
 (defn- analyze-symbol [ctx form env]
   (let [nm (form-sym-name form) ns (form-sym-ns form)]
     (cond
+      (place-of env form) (read-place ctx env (place-of env form))
       (and (nil? ns) (local? env nm))
         (let [h (get (:hints env) nm)
               n (if h (assoc (local nm) :hint h) (local nm))
@@ -1502,7 +1492,7 @@
 (defn- analyze-bare-interop [ctx hname form items env]
   (cond
     (method-head? hname)
-      (stamp-pos (analyze-host-call ctx hname items env) form)
+      (stamp-pos (analyze-host-call ctx hname items env nil) form)
     ;; (Class. args*) — trailing-dot constructor sugar.
     (ctor-head? hname)
       (analyze-ctor ctx (subs hname 0 (dec (count hname))) form (rest items) env)
@@ -1543,9 +1533,9 @@
               (static-class-ns ctx cns "new"))
             (analyze-ctor ctx cns form (rest items) env))
       ;; (Class/.method target arg*) — qualified instance method call (Clojure 1.12).
-      ;; The class part is a type hint; dispatch on the first arg's runtime type.
+      ;; The class part resolves the call; dispatch is on the target's runtime type.
       (and (> (count n) 1) (= "." (subs n 0 1)))
-        (stamp-pos (analyze-host-call ctx n items env) form)
+        (stamp-pos (analyze-host-call ctx n items env head) form)
       ;; (Class/MEMBER) with no arguments carries the same ambiguity that
       ;; (. Class MEMBER) does, and Clojure reads it as a static field when one
       ;; exists: (Math/PI), (Integer/MAX_VALUE) and (Locale/US) all evaluate to
@@ -1603,9 +1593,12 @@
               (deny-private head (resolve-global ctx head) true))
           f (analyze ctx head env)
           args (mapv #(analyze ctx % env) (rest items))
-          n (static-invoke ctx f args env head)
+          [pairs nodes] (when (:places env) (lift-captured (into [f] args)))
+          n (if (seq pairs)
+              (static-invoke ctx (first nodes) (subvec nodes 1) env head)
+              (static-invoke ctx f args env head))
           p (or (form-position form) (current-form-position))]
-      (if p (assoc n :pos p) n))))))
+      (captured-node pairs (if p (assoc n :pos p) n)))))))
 
 ;; Interop by the head's shape, or nil when it is an ordinary call. Only for a
 ;; head no local shadows.

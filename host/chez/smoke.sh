@@ -845,6 +845,17 @@ else
   fails=$((fails + 1))
 fi
 
+# A thread starts with nothing of what its creator was in the middle of (Chez copies
+# every thread parameter into it), and a pool's worker lives as long as the process.
+ts_out="$($jolt run test/chez/thread-start-test.clj 2>&1)"
+if printf '%s' "$ts_out" | grep -q 'THREAD START OK'; then
+  pass=$((pass + 1))
+else
+  echo "  FAIL: what a new thread starts with"
+  printf '%s\n' "$ts_out" | tail -20 | sed 's/^/    /'
+  fails=$((fails + 1))
+fi
+
 # System/exit ends the PROCESS from whichever thread calls it, with that thread's
 # status, the way System.exit does on the JVM (checked against Clojure 1.12.3).
 # Chez's exit unwinds only the calling thread, so this used to be a silent no-op
@@ -2158,11 +2169,11 @@ fi
 
 # A TZ the JDK has no zone for is POSIX's spelling, which counts the hours behind
 # UTC, and its id is the offset it comes to; GMT+3 is an id of the JDK's own, which
-# counts them ahead.
-tzspell_expr='[(.getID (java.util.TimeZone/getDefault)) (.format (java.text.SimpleDateFormat. "HH:mm Z") (java.util.Date. 0)) (str (java.time.LocalDateTime/ofInstant (java.time.Instant/ofEpochSecond 0) (java.time.ZoneId/systemDefault)))]'
+# counts them ahead. The last value is what java.time's local clocks add to UTC.
+tzspell_expr='[(.getID (java.util.TimeZone/getDefault)) (.format (java.text.SimpleDateFormat. "HH:mm Z") (java.util.Date. 0)) (jolt.host/default-zone-offset 0)]'
 tzposix_out="$(TZ=UTC+3 $jolt -e "$tzspell_expr" 2>&1 | tail -1)"
 tzgmt_out="$(TZ=GMT+3 $jolt -e "$tzspell_expr" 2>&1 | tail -1)"
-if [ "$tzposix_out" = '["GMT-03:00" "21:00 -0300" "1969-12-31T21:00"]' ] && [ "$tzgmt_out" = '["GMT+03:00" "03:00 +0300" "1970-01-01T03:00"]' ]; then
+if [ "$tzposix_out" = '["GMT-03:00" "21:00 -0300" -10800]' ] && [ "$tzgmt_out" = '["GMT+03:00" "03:00 +0300" 10800]' ]; then
   pass=$((pass + 1))
 else
   echo "  FAIL: TZ=UTC+3 is three hours behind UTC, TZ=GMT+3 three ahead: $tzposix_out / $tzgmt_out"

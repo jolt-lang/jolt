@@ -31,7 +31,7 @@
              [var-key wp-specializable wp-empty-ptypes wp-find-entry self-env dl-call-mark
               wp-contribute wp-memo-entry wp-pick-seeds]]
             [jolt.passes.types.params :refer [rebound-params param-types arity-ret nhint-seeded-doubles]]
-            [jolt.passes.types.impls :refer [method-impls register-impl-invoke?]]
+            [jolt.passes.types.impls :refer [method-impls register-impl-invoke? tag?]]
             [jolt.passes.types.narrow :refer
              [fold-preds defrec-tag-fn pure-node? if-narrow]]
             [jolt.passes.types.constraint :as c]
@@ -814,7 +814,7 @@
           ;; args. Not where a stamped return type links the call to a procedure
           ;; (dl-link), whose type is that procedure's.
           sm (when-not (or maybe-dbl dl-link) (callee-summary tenv env fnode))
-          rt (if sm (summary/call-result sm (mapv ty ares) env (get node :pos) fnode rt0) rt0)
+          rt (if sm (summary/call-result sm (mapv ty ares) env node rt0) rt0)
           base* (if maybe-dbl (assoc-ir base :args (dbl-operand-nodes base ares args)) base)
           base* (if dl-link (ann-ir base* :dl-link dl-link) base*)
           ;; a devirt site whose contagion clone returns :double types its
@@ -985,6 +985,8 @@
         ;; under a summary an arm is conditional (summary/collect-requirements!)
         ;; unless the test settled it live
         cenv (if (get env :summary?) (assoc env :summary-conditional? true) env)
+        ;; ...and may not run at all, which is why the test is asked (check asked-about?)
+        cenv (if (get env :checking?) (update cenv :tests conj [test tenv]) cenv)
         ;; an arm narrowing proves dead (if-narrow's nil) is typed as one a
         ;; settled test leaves: its diagnostics dropped, its type not joined
         then-dead? (or falsey? (nil? (nth nr 0)))
@@ -1034,7 +1036,8 @@
 ;; each direct call of the local instantiates it. A letfn's fns see each other
 ;; before they are typed, so they stay :any.
 (defn- infer-let [node tenv env]
-  (let [rec? (letrec? node)
+  (let [env (if (get env :checking?) (update env :tests conj node) env)
+        rec? (letrec? node)
         res (thread-bindings node tenv identity
                              (fn [te nm _ t] (assoc te nm (if (nil? t) :any t)))
                              (fn [te init]
@@ -1397,15 +1400,17 @@
 ;; fast-path body. See also collect-pm-rets! (return-type inference only).
 
 (defn- inline-impl-receiver-type
-  "Given the type-name string from args[0] of register-inline-method (e.g.
-  \"Circle\") and the fn's param names, return the record type for seeding
-  param 0, or nil if type-name is not a known record (e.g. a host type name
-  from extend-type)."
+  "Given the type-name string a registration passes and the fn's param names,
+  return the record type for seeding param 0, or nil if type-name is not a known
+  record (a host type). A type's own body gives its simple name (\"Circle\"),
+  extend-type its tag (\"user.Circle\")."
   [unit type-name params]
   (when (and type-name (seq params))
     (let [shapes (get @(:config unit) :record-shapes)
           target (str "->" type-name)
-          matches (filterv (fn [[k v]] (.endsWith k target)) shapes)]
+          matches (if (tag? type-name)
+                    (filterv (fn [[_ v]] (= type-name (get v :type))) shapes)
+                    (filterv (fn [[k _]] (.endsWith k target)) shapes))]
       ;; only use suffix match when exactly one shape matches; zero or >1
       ;; is ambiguous (two same-named records in different namespaces) and
       ;; no seeding is safer than wrong seeding

@@ -372,6 +372,13 @@
                    " (vector (keys m) (keys (assoc m :c 3))))")
     "[(:a :b) (:a :b :c)]")
 
+;; comparator's closure belongs to clojure.core, where its text is compiled again.
+(ev (string-append "(jolt.host/image-write! \"" tmp "\" (comparator >))"))
+(is "reading a closure of another namespace leaves *ns* alone"
+    (string-append "(let [f (jolt.host/image-read \"" tmp "\")]"
+                   " [(= 'user (ns-name *ns*)) (f 1 2) (f 2 1)])")
+    "[true 1 -1]")
+
 (ev (string-append "(jolt.host/image-write! \"" tmp "\" (atom [(sorted-map :b 2 :a 1)]))"))
 (is "sorted-map nested in a vector inside an atom round-trips"
     (string-append "(let [m (first @(jolt.host/image-read \"" tmp "\"))]"

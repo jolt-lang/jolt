@@ -5,7 +5,8 @@
   inference — so the inferencer (jolt.passes.types) and these rules can't perturb
   each other. The inferencer calls these during its walk; the infer-coupled user
   call probes (re-inference) stay in the inferencer."
-  (:require [jolt.op-registry :as op-registry]
+  (:require [jolt.ir :refer [reduce-ir-children]]
+            [jolt.op-registry :as op-registry]
             [jolt.passes.types.lattice :refer
              [union-type? umembers struct-type? vec-type? set-type? decl-of]]))
 
@@ -68,8 +69,10 @@
 ;;   :warn   a likely mistake that can still have a valid runtime reason: the
 ;;           wrong type is only DECLARED (a ^String hint the value may not
 ;;           honour), a NaN operand would let min/max answer without throwing,
-;;           or the call sits inside a try that catches what it throws (a
-;;           thrown? assertion, a probe for the exception).
+;;           the call sits inside a try that catches what it throws (a
+;;           thrown? assertion, a probe for the exception), or a test the
+;;           inference cannot settle asks about the argument first and may keep
+;;           the call from running (asked-about?).
 ;;   :lint   not a mistake at all, only advice (a dead type hint), printed only
 ;;           under JOLT_CHECK.
 ;;
@@ -99,8 +102,54 @@
 (defn- emit-diag! [env level m]
   (swap! (get env :diags) conj (assoc m :level level)))
 
-;; A proven violation inside a catching try is someone testing for the throw.
-(defn- proven-level [env] (if (get env :caught?) :warn :error))
+;; How an argument is known by: a local's name, or a literal in a vector.
+(defn- arg-key [node]
+  (case (get node :op)
+    :local (get node :name)
+    :const [(get node :val)]
+    nil))
+(defn- read-keys [acc node]
+  (reduce-ir-children read-keys (if-let [k (arg-key node)] (conj acc k) acc) node))
+
+;; ASKED and what TEST reads, for an arm of it around a call whose argument NODE, known as
+;; ARG, had the type T before the test, under the types TENV.
+(defn- asked-by-test [asked [test tenv] node t arg]
+  (if (and (or (= :const (get node :op)) (some (fn [k] (= t (get tenv k))) arg))
+           (not (contains? arg (arg-key test))))
+    (read-keys asked test)
+    asked))
+;; ARG and ASKED as the code around the let N knows them: a binding that only renames the
+;; argument adds its other name, and one a test reads is asked about with its init.
+(defn- outside-let [n arg asked]
+  (reduce (fn [[arg asked] [nm init]]
+            [(if (and (contains? arg nm) (arg-key init)) (conj arg (arg-key init)) arg)
+             (if (contains? asked nm) (read-keys asked init) asked)])
+          [arg asked] (rseq (get n :bindings))))
+
+(defn- asked-about?
+  "Does a test around the call ask about NODE, its argument, whose type T was known
+  before the test? (if (instance? C x) (count x) 0) is no mistake for an x known to be a
+  number: the program asks, and the call never runs. A type the test itself gave
+  the argument, as (string? x) gives x, is proven of the arm.
+  env's :tests has what encloses the call, innermost first: [test tenv] of an arm whose
+  test is not settled, and the node of a let, by whose bindings a test may read the
+  argument under another name (an `and` binds each part it tests)."
+  [env node t]
+  (when-let [k (arg-key node)]
+    (loop [around (get env :tests) arg #{k} asked #{}]
+      (cond
+        (some asked arg) true
+        (empty? around) false
+        (vector? (first around))
+        (recur (rest around) arg (asked-by-test asked (first around) node t arg))
+        :else (let [[arg asked] (outside-let (first around) arg asked)]
+                (recur (rest around) arg asked))))))
+
+(defn proven-level
+  "The level of a proven violation by argument NODE of type T: an error, unless a catching
+  try around it means someone is testing for the throw, or a test may keep it from running."
+  [env node t]
+  (if (or (get env :caught?) (asked-about? env node t)) :warn :error))
 
 (defn- num-arg-diag! [cn args arg-types i pos env]
   (let [t (nth arg-types i) node (nth args i)
@@ -110,7 +159,7 @@
       (let [nan-out? (and (contains? #{"min" "max"} cn)
                           (some (fn [j] (and (not= j i) (maybe-nan? (nth args j) (nth arg-types j))))
                                 (range (count args))))]
-        (emit-diag! env (if nan-out? :warn (proven-level env))
+        (emit-diag! env (if nan-out? :warn (proven-level env node t))
                     {:op cn :argpos i :type (type-name t) :pos pos
                      :msg (str "`" cn "` requires a number, but " (arg-phrase i node)
                                " is " (type-name t)
@@ -140,7 +189,7 @@
           need (if (= cn "count") "a countable collection" "a seqable")]
       (cond
         (not-seqable? t)
-        (emit-diag! env (proven-level env)
+        (emit-diag! env (proven-level env (nth args 0) t)
                     {:op cn :argpos 0 :type (type-name t) :pos pos
                      :msg (str "`" cn "` requires " need ", but " (arg-phrase 0 (nth args 0))
                                " is " (type-name t) ", so this call always throws")})
@@ -154,10 +203,10 @@
     :else nil))
 
 (defn check-callee
-  "Calling a value proven not to be a function: :error (or :warn when caught)."
+  "Calling a value proven not to be a function."
   [callee-node callee-t pos env]
   (when (not-callable? callee-t)
-    (emit-diag! env (proven-level env)
+    (emit-diag! env (proven-level env callee-node callee-t)
                 {:op :call :type (type-name callee-t) :pos pos
                  :msg (str "cannot call " (type-name callee-t)
                            (let [d (arg-desc callee-node)] (if d (str " " d) ""))

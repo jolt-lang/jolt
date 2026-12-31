@@ -81,10 +81,16 @@
             ((objects-equals? x (vector-ref v i)) i)
             (else (loop (fx+ i step)))))))
 (define (vec-index! v i)
-  (cond ((fx>=? i (vec-size v)) (throw-jvm 'ArrayIndexOutOfBoundsException (string-append "Array index out of range: " (number->string i))))
+  (cond ((fx>=? i (vec-size v)) (throw-exc "java.lang.ArrayIndexOutOfBoundsException" i))
         ((fx<? i 0) (throw-jvm 'ArrayIndexOutOfBoundsException
                                (string-append "Index " (number->string i) " out of bounds for length " (number->string (vec-cap v)))))))
 (define (vec-enumeration v) (make-jhost "jx-vector-enum" (vector v 0)))
+;; remove(Object) is removeElement, which counts a change found or not
+(define (vec-remove-element self x)
+  (with-vec self
+    (let ((i (vec-index-from (al->list (vec-al self)) x 0 1)))
+      (vec-mod! self)
+      (and (fx>=? i 0) (begin (al-remove-at! (vec-al self) i) #t)))))
 (define vector-methods
   (append
     (map (lambda (m)
@@ -126,15 +132,11 @@
       (cons "get" (lambda (self i) (with-vec self (let ((i (jnum->exact i))) (vec-index! self i) (al-ref (vec-al self) i)))))
       (cons "set" (lambda (self i x) (with-vec self (let ((i (jnum->exact i))) (vec-index! self i)
                                                       (let ((old (al-ref (vec-al self) i))) (al-set! (vec-al self) i x) old)))))
-      (cons "remove" (lambda (self x)
-                       (with-vec self
-                         (if (and (fixnum? x) (not (jfloat? x)))
-                             (begin (vec-index! self x) (vec-mod! self)
-                                    (let ((old (al-ref (vec-al self) x))) (al-remove-at! (vec-al self) x) old))
-                             ;; remove(Object) is removeElement, which counts a change found or not
-                             (let ((i (vec-index-from (al->list (vec-al self)) x 0 1)))
-                               (vec-mod! self)
-                               (if (fx<? i 0) #f (begin (al-remove-at! (vec-al self) i) #t)))))))
+      (cons "remove(int)" (lambda (self i)
+                            (with-vec self
+                              (vec-index! self i) (vec-mod! self)
+                              (let ((old (al-ref (vec-al self) i))) (al-remove-at! (vec-al self) i) old))))
+      (cons "remove" vec-remove-element)
       (cons "elementAt" (lambda (self i)
                           (with-vec self
                             (let ((i (jnum->exact i)))
@@ -161,11 +163,7 @@
                                                       (string-append (number->string i) " >= " (number->string (vec-size self)))))
                                           ((fx<? i 0) (throw-jvm 'ArrayIndexOutOfBoundsException (number->string i))))
                                     (vec-mod! self) (al-remove-at! (vec-al self) i) jolt-nil))))
-      (cons "removeElement" (lambda (self x)
-                              (with-vec self
-                                (let ((i (vec-index-from (al->list (vec-al self)) x 0 1)))
-                                  (vec-mod! self)
-                                  (if (fx<? i 0) #f (begin (al-remove-at! (vec-al self) i) #t))))))
+      (cons "removeElement" vec-remove-element)
       (cons "removeAllElements" (lambda (self) (with-vec self (vec-call self "clear")) jolt-nil))
       (cons "indexOf" (case-lambda
                         ((self x) (with-vec self (->num (vec-index-from (al->list (vec-al self)) x 0 1))))
@@ -247,7 +245,6 @@
 (register-range-remover! "jx-stack" vec-remove-range!)
 (for-each (lambda (t) (jx-register! t 'ralist vec-list (lambda (v) (with-vec v (vec-size v))) #f #f))
           '("jx-vector" "jx-stack"))
-(jch-register-supers! "java.util.EmptyStackException" '("java.lang.RuntimeException"))
 (define (vec-ctor tag)
   (case-lambda
     (() (make-jx-vector tag '() 10 0))
@@ -519,9 +516,9 @@
            (when (< c 0) (throw-jvm 'IllegalArgumentException (string-append "Illegal Capacity: " (number->string c))))
            (make-jx-hashtable c 0.75)))
         ((and (ctor-int-arg? (car args)) (pair? (cdr args)))
-         (let ((c (jnum->exact (car args))) (lf (inexact (cadr args))))
+         (let ((c (jnum->exact (car args))) (lf (jolt-unbox-double (cadr args))))
            (when (< c 0) (throw-jvm 'IllegalArgumentException (string-append "Illegal Capacity: " (number->string c))))
-           (when (or (<= lf 0) (nan? lf)) (throw-jvm 'IllegalArgumentException (string-append "Illegal Load: " (jolt-str-piece (inexact (cadr args))))))
+           (when (or (<= lf 0) (nan? lf)) (throw-jvm 'IllegalArgumentException (string-append "Illegal Load: " (jolt-str-piece lf))))
            (make-jx-hashtable c lf)))
         (else
          (let* ((es (jxc-elems (if (jolt-nil? (car args))
@@ -1359,6 +1356,9 @@
   (with-cow l (let ((v (cow-vec l)))
                 (if (fx>=? (cow-index-of v x 0 (vector-length v)) 0) #f
                     (begin (cow-publish! l (cow-insert v (vector-length v) (list x))) #t)))))
+(define (cow-remove-element l x)
+  (with-cow l (let* ((v (cow-vec l)) (i (cow-index-of v x 0 (vector-length v))))
+                (and (fx>=? i 0) (begin (cow-publish! l (cow-delete v i)) #t)))))
 (define cow-list-methods
   (list
     (cons "size" (lambda (self) (->num (cow-n self))))
@@ -1393,12 +1393,10 @@
                                       (new (fold-left (lambda (acc x) (if (or (fx>=? (cow-index-of v x 0 (vector-length v)) 0) (exists (lambda (y) (objects-equals? x y)) acc)) acc (append acc (list x)))) '() xs)))
                                  (unless (null? new) (cow-publish! self (cow-insert v (vector-length v) new)))
                                  (->num (length new)))))))
-    (cons "remove" (lambda (self x)
-                     (if (and (fixnum? x) (not (jfloat? x)))
-                         (with-cow self (let ((v (cow-vec self))) (cow-aindex! x (vector-length v))
-                                          (let ((old (vector-ref v x))) (cow-publish! self (cow-delete v x)) old)))
-                         (with-cow self (let* ((v (cow-vec self)) (i (cow-index-of v x 0 (vector-length v))))
-                                          (if (fx<? i 0) #f (begin (cow-publish! self (cow-delete v i)) #t)))))))
+    (cons "remove" cow-remove-element)
+    (cons "remove(int)" (lambda (self i)
+                          (with-cow self (let ((v (cow-vec self))) (cow-aindex! i (vector-length v))
+                                           (let ((old (vector-ref v i))) (cow-publish! self (cow-delete v i)) old)))))
     (cons "clear" (lambda (self) (with-cow self (cow-publish! self (vector))) jolt-nil))
     (cons "contains" (lambda (self x) (let ((v (cow-vec self))) (fx>=? (cow-index-of v x 0 (vector-length v)) 0))))
     (cons "indexOf" (case-lambda
@@ -1500,15 +1498,17 @@
                       ((self x) (cows-locked self (lambda () (jx-call (cows-l self) "add" (list (->num (fx+ (cows-off self) (cows-n self))) x)) (cows-resync! self 1) #t)))
                       ((self i x) (cows-locked self (lambda () (let ((i (jnum->exact i))) (cow-add-index! i (cows-n self))
                                                                  (jx-call (cows-l self) "add" (list (->num (fx+ (cows-off self) i)) x)) (cows-resync! self 1) jolt-nil))))))
+        (cons "remove(int)" (lambda (self i)
+                              (cows-locked self
+                                (lambda ()
+                                  (cow-index! i (cows-n self))
+                                  (let ((old (cd-remove-at (cows-l self) (fx+ (cows-off self) i)))) (cows-resync! self -1) old)))))
         (cons "remove" (lambda (self x)
                          (cows-locked self
                            (lambda ()
-                             (if (and (fixnum? x) (not (jfloat? x)))
-                                 (begin (cow-index! x (cows-n self))
-                                        (let ((old (jx-call (cows-l self) "remove" (list (->num (fx+ (cows-off self) x)))))) (cows-resync! self -1) old))
-                                 (let ((i (cow-index-of (cow-vec (cows-l self)) x (cows-off self) (fx+ (cows-off self) (cows-n self)))))
-                                   (if (fx<? i 0) #f (begin (jx-call (cows-l self) "remove" (list (->num i))) (cows-resync! self -1) #t))))))))
-        (cons "clear" (lambda (self) (cows-locked self (lambda () (let loop () (when (fx>? (cows-n self) 0) (jx-call (cows-l self) "remove" (list (->num (cows-off self)))) (cows-resync! self -1) (loop))))) jolt-nil))
+                             (let ((i (cow-index-of (cow-vec (cows-l self)) x (cows-off self) (fx+ (cows-off self) (cows-n self)))))
+                               (and (fx>=? i 0) (begin (cd-remove-at (cows-l self) i) (cows-resync! self -1) #t)))))))
+        (cons "clear" (lambda (self) (cows-locked self (lambda () (let loop () (when (fx>? (cows-n self) 0) (cd-remove-at (cows-l self) (cows-off self)) (cows-resync! self -1) (loop))))) jolt-nil))
         (cons "iterator" (lambda (self) (make-jhost "jx-cow-sublist-itr" (vector (list->vector (cows-elems self)) 0))))))
 (jx-register! "jx-cow-sublist" 'ralist cows-elems (lambda (s) (cows-check! s) (cows-n s)) #f #f)
 (jx-class! "jx-cow-sublist-itr" "java.util.concurrent.CopyOnWriteArrayList$COWSubListIterator" '("java.util.ListIterator"))
@@ -1528,8 +1528,7 @@
                                 (new (fold-left (lambda (acc x) (if (or (fx>=? (cow-index-of v x 0 (vector-length v)) 0) (exists (lambda (y) (objects-equals? x y)) acc)) acc (append acc (list x)))) '() xs)))
                            (unless (null? new) (cow-publish! self (cow-insert v (vector-length v) new)))
                            (pair? new))))))
-    (cons "remove" (lambda (self x) (with-cow self (let* ((v (cow-vec self)) (i (cow-index-of v x 0 (vector-length v))))
-                                                    (if (fx<? i 0) #f (begin (cow-publish! self (cow-delete v i)) #t))))))
+    (cons "remove" cow-remove-element)
     (cons "clear" (lambda (self) (with-cow self (cow-publish! self (vector))) jolt-nil))
     (cons "removeIf" (lambda (self f) (when (jolt-nil? f) (jx-npe)) (cow-remove-if! self (lambda (x) (jolt-fi-call f "test" x)))))
     (cons "removeAll" (lambda (self c) (jutil-need-coll c) (cow-remove-if! self (lambda (x) (cd-truthy? (cd-call c "contains" x))))))

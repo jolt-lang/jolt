@@ -1094,12 +1094,12 @@
 ;; over the limit, and a collection during the walk would raise a second
 ;; StackOverflowError inside it, which the walk's guard swallows, leaving the
 ;; first with no trace.
-(define jolt-stack-overflowing (make-thread-parameter #f))
+(define jolt-stack-overflowing (sa-make-fresh-parameter #f))
 ;; An overflow unwinds through every handler and finally on the way out, and that
 ;; allocates, so collections come while the stack is still over the limit. The
 ;; thread keeps the depth it threw at, and is left alone until it comes back under
 ;; the limit or grows past that depth again (a finally or a catch that recurses).
-(define jolt-stack-thrown-at (make-thread-parameter #f))
+(define jolt-stack-thrown-at (sa-make-fresh-parameter #f))
 (define (jolt-stack-check!)
   (let ((limit jolt-stack-limit-bytes))
     (when (and limit (fx=? 0 (jolt-locks-held)) (not (jolt-stack-overflowing)))
@@ -1781,8 +1781,6 @@
       "dev"))
 
 ;; --- rt arithmetic / logic shims (named in the emitter's native-ops) ----------
-(define (jolt-inc x) (+ (jolt-need-num x) 1))
-(define (jolt-dec x) (- (jolt-need-num x) 1))
 ;; longCast/doubleCast coerce a primitive-hinted parameter or return: ^long
 ;; truncates a flonum toward zero and passes an exact integer through, ^double
 ;; widens any number. The hint is a promise the body's fx*/fl* ops rely on, so a
@@ -1983,11 +1981,7 @@
 ;; slot 8: values.ss jolt-vreg-symcell-cache — this thread's bounded identity
 ;;   front cache over the symbol-string pool (intern-symbol-cell)
 ;; slot 9: java/host-static-methods.ss jolt-vreg-interrupt-box — this thread's
-;;   interrupt flag. A vreg and NOT a thread parameter on purpose: a thread
-;;   parameter is inherited by a forked thread, so the box had to carry the
-;;   owning thread's id and be re-checked on every read; a vreg starts at
-;;   fixnum 0 in a fresh thread, which is the property that workaround was
-;;   buying.
+;;   interrupt flag
 ;; slot 10: java/host-static-classes.ss jolt-vreg-threadlocals — this thread's
 ;;   java.lang.ThreadLocal -> value table. Same reason as slot 9, and one step
 ;;   stronger: a thread parameter here does not merely leak a flag, it hands a
@@ -2412,7 +2406,7 @@
 ;; load wraps, never a require (RT.load wraps too on the JVM; jolt's require
 ;; leaves the throw as it is). Here, not in compile-eval.ss: rt.ss reads it for
 ;; the uncaught report in a binary built without the compiler.
-(define jolt-load-wrap (make-thread-parameter #f))
+(define jolt-load-wrap (sa-make-fresh-parameter #f))
 ;; The text eval-string / load-string last evaluated under a source path, by
 ;; that path, so a diagnostic's snippet shows what was compiled (an editor's
 ;; unsaved buffer) and not the file on disk. A load of the file from disk
@@ -2459,7 +2453,7 @@
 ;; snapshots the site itself when it converts the condition (java/
 ;; host-faults.ss) — unless this handler already did, which is what the
 ;; identity says.
-(define jolt-fault-captured (make-thread-parameter #f))
+(define jolt-fault-captured (sa-make-fresh-parameter #f))
 (define (jolt-capture-fault! c)
   (unless (jolt-throw-condition? c)
     ;; NO call/cc here: Chez already attaches &continuation to a serious
@@ -2705,7 +2699,7 @@
   (set! var-table-unbound-miss-hook f))
 ;; Metadata-only declarations load a lazy namespace unit, whose definitions they
 ;; describe, but must not load a lazy host shim just to attach its var's metadata.
-(define var-table-lazy-shim-autoload? (make-thread-parameter #t))
+(define var-table-lazy-shim-autoload? (sa-make-fresh-parameter #t))
 ;; F: (ns "ns/name") -> true when it loaded something, so the miss looks again;
 ;; (ns #f) is a listing of NS (ns-cells-list), which wants every var there.
 ;; Hooks chain, newest first: a miss stops at the first that loads, a listing
@@ -3145,7 +3139,7 @@
 ;; (ns name ord) for stamps against FILE.
 ;; Per thread, like every parameter a load binds: namespaces load in parallel, and
 ;; a parameter they shared was left holding whichever load restored it last.
-(define jolt-def-ordinal-sink (make-thread-parameter #f))
+(define jolt-def-ordinal-sink (sa-make-fresh-parameter #f))
 (define (var-def-ordinal-stamp1! file ns name ord)
   (let ((sink (jolt-def-ordinal-sink)))
     (when (and sink (equal? file (vector-ref sink 0)))
@@ -3177,7 +3171,7 @@
 ;; whether that var was already defined before the load's first def of it. Only
 ;; NS is recorded — a require nested in the load defines another namespace's
 ;; vars for real, and the recompile will not load that namespace again.
-(define jolt-def-capture (make-thread-parameter #f))
+(define jolt-def-capture (sa-make-fresh-parameter #f))
 (define (jolt-def-capture-note! cap ns name)
   (when (string=? ns (vector-ref cap 0))
     (let ((k (string-append ns "/" name)) (t (vector-ref cap 1)))
@@ -3220,14 +3214,14 @@
 (define (load-frame-file f) (vector-ref f 0))
 (define (load-frame-ord f) (vector-ref f 1))
 (define (load-frame-ns f) (vector-ref f 2))
-(define jolt-load-frames (make-thread-parameter '()))
-(define jolt-form-ordinal (make-thread-parameter #f))
+(define jolt-load-frames (sa-make-fresh-parameter '()))
+(define jolt-form-ordinal (sa-make-fresh-parameter #f))
 ;; While a build walk visits a loaded file: #(file ordinal settled later) for each
 ;; enclosing file's form that loaded it. A var the enclosing file defines after that
 ;; form was not visible to the loaded file, whatever the loaded file's own counter
 ;; says. A var that form itself defined has one ordinal however many files it named,
 ;; so those are told apart by file: SETTLED ran by now, LATER had not.
-(define jolt-form-outer-frames (make-thread-parameter '()))
+(define jolt-form-outer-frames (sa-make-fresh-parameter '()))
 (define (var-def-visible-in-outer-frames? ns name)
   (let ((frames (jolt-form-outer-frames)))
     (or (null? frames)
@@ -3252,7 +3246,8 @@
 ;; form they are on (host-contract.ss hc-macro-root).
 ;; #f outside a build, else: var cell -> its defmacros, newest first, each
 ;; #(expander stamps).
-(define jolt-macro-log (make-parameter #f))
+(define jolt-macro-log
+  (sa-make-process-parameter #f "a defmacro the app runs on a thread of its own is part of the build"))
 (define (var-macro-note! c)
   (let* ((ns (var-cell-ns c)) (nm (var-cell-name c))
          (log (jolt-macro-log)) (sink (jolt-def-ordinal-sink))
@@ -3629,7 +3624,7 @@
   (unless plength-cell (set! plength-cell (jolt-var "clojure.core" "*print-length*")))
   (let ((v (jolt-var-get plength-cell)))
     (and (number? v) (not (eq? (virtual-register jolt-vreg-print-dup) #t)) v)))
-(define jolt-print-depth (make-thread-parameter 0))
+(define jolt-print-depth (sa-make-fresh-parameter 0))
 ;; A collection at depth >= *print-level* renders as "#". The top-level collection
 ;; is depth 0, so *print-level* 0 collapses any collection, 1 keeps the outermost.
 (define (jolt-print-hash?)
@@ -3862,13 +3857,10 @@
 ;; inside the same nanosecond still diverge, and a counter so that even a
 ;; coarse clock cannot hand out one seed twice.
 ;;
-;; The flag holds the id of the thread that seeded, not #t: a forked thread
-;; inherits a thread parameter's value AND Chez copies the parent's random state
-;; into it, so a #t flag made every thread forked after its parent drew replay
-;; the parent's stream from the same point, all of them alike. A thread id is
-;; unique among live threads, and the parent is alive while it forks, so an
-;; inherited id never names the child.
-(define random-seeded? (make-thread-parameter #f))
+;; A thread forked after its creator drew has a copy of the creator's random state,
+;; so the flag is one a new thread starts at #f: it seeds its own rather than
+;; replay the creator's stream from there.
+(define random-seeded? (sa-make-fresh-parameter #f))
 (define random-seed-counter 0)
 (define random-seed-mutex (make-mutex))
 
@@ -3884,11 +3876,11 @@
                            (* 2246822519 n))))
     ;; random-seed's domain is 1 .. 2^32-1
     (random-seed (+ 1 (modulo mix 4294967294)))
-    (random-seeded? (get-thread-id))))
+    (random-seeded? #t)))
 
 ;; Every jolt-level draw goes through this, never `random` directly.
 (define (jolt-random n)
-  (unless (eqv? (random-seeded?) (get-thread-id)) (seed-random!))
+  (unless (random-seeded?) (seed-random!))
   (random n))
 
 ;; --- OS entropy ---------------------------------------------------------------
@@ -3904,13 +3896,11 @@
 ;; so a descriptor or buffered bytes from build time would be stale or shared
 ;; across every process started from the image.
 ;;
-;; Each thread keeps a private 4 KiB CSPRNG refill buffer keyed by both
-;; get-thread-id (child threads inherit Chez thread-parameters) and
-;; get-process-id (guards heap images and POSIX fork). Fibers on one carrier
-;; share get-thread-id and entropy-buf-param, so fast-path draws run with
-;; interrupts disabled (preventing timer preemption mid-draw), while refills
-;; fill a fresh local bytevector outside disable-interrupts and publish it
-;; atomically. Consumed slices are zeroed immediately so issued tokens do not
+;; Each thread keeps a private 4 KiB CSPRNG refill buffer keyed by get-process-id
+;; (guards heap images and POSIX fork). Fibers on one carrier share
+;; entropy-buf-param, so fast-path draws run with interrupts disabled (preventing
+;; timer preemption mid-draw), while refills fill a fresh local bytevector outside
+;; disable-interrupts and publish it atomically. Consumed slices are zeroed immediately so issued tokens do not
 ;; linger in the buffer. On POSIX, arc4random_buf (macOS/BSD/glibc>=2.36)
 ;; refills without a file descriptor or mutex; hosts without it fall back to a
 ;; mutex-guarded /dev/urandom read.
@@ -3918,7 +3908,7 @@
 (define entropy-source-mutex (make-mutex))
 (define entropy-source 'unset)      ; 'unset | #f | (lambda (bv n) -> boolean)
 (define entropy-source-pid #f)
-(define entropy-buf-param (make-thread-parameter #f)) ; #f | #(tid pid bv pos end)
+(define entropy-buf-param (sa-make-fresh-parameter #f)) ; #f | #(pid bv pos end)
 
 (define (entropy-open-arc4random)
   (let ((f (jolt-foreign-proc-safe "arc4random_buf" '(u8* size_t) 'void)))
@@ -4022,28 +4012,24 @@
   (let ((discard-bv #f) (discard-off 0) (discard-len 0))
     (disable-interrupts)
     (let* ((st (entropy-buf-param))
-           (tid (get-thread-id))
            (pid (get-process-id))
            (avail (fx- entropy-buf-size used)))
       (if (and st
-               (eqv? (vector-ref st 0) tid)
-               (eqv? (vector-ref st 1) pid)
-               (fx>=? (fx- (vector-ref st 4) (vector-ref st 3)) avail))
+               (eqv? (vector-ref st 0) pid)
+               (fx>=? (fx- (vector-ref st 3) (vector-ref st 2)) avail))
           (begin
             (set! discard-bv new-bv)
             (set! discard-off used)
             (set! discard-len avail))
           (begin
-            (when (and st
-                       (eqv? (vector-ref st 0) tid)
-                       (eqv? (vector-ref st 1) pid))
-              (let ((old-pos (vector-ref st 3))
-                    (old-end (vector-ref st 4)))
+            (when (and st (eqv? (vector-ref st 0) pid))
+              (let ((old-pos (vector-ref st 2))
+                    (old-end (vector-ref st 3)))
                 (when (fx<? old-pos old-end)
-                  (set! discard-bv (vector-ref st 2))
+                  (set! discard-bv (vector-ref st 1))
                   (set! discard-off old-pos)
                   (set! discard-len (fx- old-end old-pos)))))
-            (entropy-buf-param (vector tid pid new-bv used entropy-buf-size)))))
+            (entropy-buf-param (vector pid new-bv used entropy-buf-size)))))
     (enable-interrupts)
     (when (and discard-bv (fx>? discard-len 0))
       (entropy-clear-slice! discard-bv discard-off discard-len))))
@@ -4069,17 +4055,15 @@
       ((fx<=? n 1024)
        (disable-interrupts)
        (let ((st (entropy-buf-param))
-             (tid (get-thread-id))
              (pid (get-process-id)))
          (if (and st
-                  (eqv? (vector-ref st 0) tid)
-                  (eqv? (vector-ref st 1) pid)
-                  (fx<=? (fx+ (vector-ref st 3) n) (vector-ref st 4)))
-             (let ((src-bv (vector-ref st 2))
-                   (pos (vector-ref st 3)))
+                  (eqv? (vector-ref st 0) pid)
+                  (fx<=? (fx+ (vector-ref st 2) n) (vector-ref st 3)))
+             (let ((src-bv (vector-ref st 1))
+                   (pos (vector-ref st 2)))
                (bytevector-copy! src-bv pos bv 0 n)
                (entropy-clear-slice! src-bv pos n)
-               (vector-set! st 3 (fx+ pos n))
+               (vector-set! st 2 (fx+ pos n))
                (enable-interrupts)
                bv)
              (begin
@@ -4761,6 +4745,15 @@
                                  (else #f))))
                    (if c (dispatch c) (str-index-of-any t0 a 0))))
              #'(str-index-of-any t0 a0 0)))))))
+;; FORM, the code that stands in for a call of the method M of class CLS on T, a
+;; receiver the compiler has only a hint for (interop.clj hinted-receiver-emit); OK? is
+;; the test of it. A wrong one is refused here and not by the first thing FORM does with
+;; it, so the message names the method and not the host procedure, and by a call that is
+;; not the last, so the caller keeps its frame. The 0 is never reached.
+(define-syntax jolt-hinted-call/i
+  (syntax-rules ()
+    ((_ ok? t cls m local (arg ...) form)
+     (if (ok? t) form (begin (jolt-receiver-fail t 'cls 'm local arg ...) 0)))))
 ;; A protocol fn's cache key for a host value whose TYPE alone decides the impl
 ;; protocol-resolve finds (calls.clj emit-pic-call): a string, a fixnum, a
 ;; flonum, a char, nil, a boolean, a keyword -- values that carry no metadata, so
@@ -5079,6 +5072,7 @@
 ;; restores exist now, so hand them over.
 (jolt-fibers-bind-runtime! jolt-finally-in dyn-binding-stack chez-current-ns-param *txn*)
 (set! jolt-park-unwinding?-hook jolt-fiber-park-unwinding?)
+(set! jolt-fiber-carry-hook carry-load-record)
 
 ;; Fiber-aware <! / >! (R3, jolt-nvpr.4): the one waiter protocol for threads
 ;; and fibers. After BOTH async.ss (the channel + handler machinery) and

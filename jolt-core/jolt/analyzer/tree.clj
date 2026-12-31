@@ -2,9 +2,10 @@
   "Walks the analyzer makes over its own analyzed IR: the recur tail-position
   check, a fn literal's free names, and the multi-arity clause rules; and a
   defmacro's arity lowering (its clauses with &form/&env in front)."
-  (:require [jolt.ir :refer [reduce-ir-children]]
+  (:require [jolt.ir :refer [map-ir-children reduce-ir-children site-names]]
             [jolt.host :refer [form-position form-list? form-map? form-elements
-                               form-coll-meta form-vec-items]]
+                               form-coll-meta form-vec-items form-sym? form-sym-name
+                               form-sym-meta]]
             [jolt.analyzer.diagnostics :refer [diagnostic-data current-form-position]]))
 
 ;; `recur` rebinds and jumps, so it may only appear where its value IS the value
@@ -164,6 +165,22 @@
     (doseq [a arities] (walk-free-names refs (:body a) (arity-own a)))
     (vec (sort @refs))))
 
+;; NODE with every fn literal's :free-names as the passes left them: what it reads
+;; now, a spliced body's names among them, and what its site reads though its body
+;; no longer does (ir/site-names). Bottom-up, so each literal reads its inner ones'.
+(defn- refresh-free-names [node]
+  (let [node (map-ir-children refresh-free-names node)]
+    (if (= :fn (:op node))
+      (assoc node :free-names (into (fn-free-names (:arities node) (:name node))
+                                    (site-names node)))
+      node)))
+
+(defn emitted-free-names
+  "fn-free-names of ARITIES the passes have been over: every name the code emitted
+  for them reads from the scope around it."
+  [arities fn-name]
+  (fn-free-names (mapv (fn [a] (update a :body refresh-free-names)) arities) fn-name))
+
 ;; A multi-arity fn's clauses must be distinguishable by argument count, as the
 ;; JVM's FnExpr.parse requires: one variadic clause at most, no two fixed clauses
 ;; of the same count, and no fixed clause taking more than the variadic one's
@@ -217,6 +234,23 @@
                            :else (recur (inc j))))]
           (recur (inc i) (conj out (if dup? (gen-name (str nm "_")) nm))))
         out))))
+
+;; (loop* [a 1 a (inc a)] ..): the body sees the last a, and recur feeds both. A Scheme
+;; loop has no two variables of one name, so each earlier one is carried under a name
+;; from GEN-NAME, and the inits are bound first, in order, where a later one can read an
+;; earlier one. The form to analyze in its place, or nil when no name repeats: BVEC is
+;; its binding vector and ITEMS the whole form's.
+(defn loop-with-distinct-names [items bvec gen-name]
+  (let [binders (mapv first (partition 2 bvec))]
+    (when (and (every? form-sym? binders)
+               (not= (count binders) (count (distinct (map form-sym-name binders)))))
+      (let [names (uniquify-params (mapv form-sym-name binders) gen-name)
+            vars (mapv (fn [b nm] (if (= nm (form-sym-name b)) b (with-meta (symbol nm) (form-sym-meta b))))
+                       binders names)]
+        (list 'let*
+              (vec (mapcat (fn [b v [_ init]] (if (identical? b v) [b init] [v init b v]))
+                           binders vars (partition 2 bvec)))
+              (list* (first items) (vec (mapcat (fn [v] [v v]) vars)) (drop 2 items)))))))
 
 ;; ---- defmacro arities (analyzer analyze-defmacro, defmacro-expansion) -------
 ;; The JVM's macro calling convention: an expander fn's parameters are

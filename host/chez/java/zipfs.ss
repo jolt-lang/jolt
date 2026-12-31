@@ -162,8 +162,8 @@
 (define (zipfs-new-from-path p . env)
   (unless (eq? (nio-path-filesystem p) default-nio-filesystem)
     (zip-throw "java.nio.file.ProviderNotFoundException" "Provider not found"))
-  (guard (e ((zip-thrown? e "ZipException")
-             (zip-throw "java.nio.file.ProviderNotFoundException" "Provider not found")))
+  (jolt-catch-when (e ((zip-thrown? e "ZipException")
+                       (zip-throw "java.nio.file.ProviderNotFoundException" "Provider not found")))
     (zipfs-make (zipfs-host-path p) #f (zipfs-env-create? env))))
 
 ;; "jar:<file uri>[!/entry]": the archive's host path, and the entry ("/" if none)

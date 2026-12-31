@@ -1,5 +1,6 @@
 (ns api-manifest-test
-  (:require [clojure.test :refer [deftest is run-tests testing]]))
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is run-tests testing]]))
 
 (defn class-entry [inventory fqn]
   (first (filter #(= fqn (:name %)) (:classes inventory))))
@@ -119,7 +120,17 @@
     (is (= [3] (:arities (method-entry (class-entry inv "java.time.LocalDate") "of" true))))
     (is (= [1] (:arities (method-entry (class-entry inv "java.time.LocalDate") "plusDays" false)))))
   (testing "generation is deterministic"
-    (is (= inv (jolt.host/java-api-inventory)))))
+    (is (= inv (jolt.host/java-api-inventory))))
+  (testing "a class keeps its kind once a type's body has named it, and a nested one is no fn"
+    (try (eval '(deftype KindT [] java.io.Reader)) (catch Throwable _ nil))
+    (let [inv (jolt.host/java-api-inventory)]
+      (is (= [:class :class :class :interface]
+             (map #(:kind (class-entry inv %))
+                  ["java.io.Writer" "java.io.Reader" "java.lang.Number" "java.lang.Runnable"])))
+      (is (= [] (for [class (:classes inv)
+                      :when (and (re-find #"^javax?\." (:name class))
+                                 (some #{"clojure.lang.AFunction"} (:supers class)))]
+                  (:name class)))))))
 
 ;; ---- the classes marked :complete ----
 ;; Their methods come from dispatch code that names none, so the inventory lists them
@@ -201,6 +212,20 @@
    "java.time.Year" #(java.time.Year/of 2020)
    "java.time.YearMonth" #(java.time.YearMonth/of 2020 1)})
 
+;; The abstract classes the table has rows for, which a value of a subclass answers.
+(def base-samples
+  {"java.io.InputStream" in
+   "java.io.OutputStream" out
+   "java.io.Reader" #(java.io.BufferedReader. (rdr))
+   "java.io.Writer" wtr
+   "java.lang.Number" (constantly 5)})
+
+(def listed-by-hand
+  "The classes api-dispatch-method-rows names."
+  (let [source (slurp "host/chez/java/api-manifest.ss")
+        [_ _ [_ rows]] (read-string (subs source (str/index-of source "(define api-dispatch-method-rows")))]
+    (into (sorted-set) (mapcat first) rows)))
+
 ;; JDK 21's instance methods these classes do not answer. One that jolt gains moves
 ;; from here to api-dispatch-method-rows, unless a registry table lists it already.
 (def unanswered
@@ -225,7 +250,7 @@
    "java.io.StringReader"
    [["markSupported" 0]]
    "java.lang.Boolean"
-   [["booleanValue" 0] ["compareTo" 1] ["describeConstable" 0]]
+   [["describeConstable" 0]]
    "java.lang.Byte"
    [["describeConstable" 0]]
    "java.lang.Character"
@@ -342,6 +367,8 @@
       (is (= (set (keys samples))
              (disj (set (map :name (filter #(= :complete (:instance-dispatch %)) (:classes inv))))
                    "java.lang.String" "java.math.BigDecimal"))))
+    (testing "every class with rows of its own has one"
+      (is (= [] (into [] (remove (merge samples partial-samples base-samples)) listed-by-hand))))
     (testing "the probe tells a method from a missing one"
       (is (answers? scratch-file "getName" 0))
       (is (not (answers? scratch-file "noSuchMethod" 0)))
@@ -354,10 +381,10 @@
       (doseq [[method-name & arities] (unanswered class-name), arity arities]
         (is (not (or (listed [method-name arity]) (answers? make method-name arity)))
             (str class-name " answers " method-name "/" arity ": list it"))))
-    (doseq [[class-name make] partial-samples
+    (doseq [[class-name make] (merge partial-samples base-samples)
             :let [listed (listed-methods class-name)]]
       (is (= :partial (:instance-dispatch (class-entry inv class-name))) class-name)
-      (is (< 10 (count listed)) class-name)
+      (is (<= (if (base-samples class-name) 3 11) (count listed)) class-name)
       (doseq [[method-name arity] listed]
         (is (answers? make method-name arity)
             (str class-name " lists " method-name "/" arity " and does not answer it"))))

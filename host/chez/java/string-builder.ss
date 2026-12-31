@@ -243,10 +243,16 @@
            (char-index-oob i n))))))
 
 ;; --- the unsynchronized primitives: StringBuilder and the emitter's fast path --
-(define (sb-str self) (%sb-str (jhost-state self)))
-(define (sb-append! self piece) (%sb-append! (jhost-state self) piece))
-(define (sb-length self) (vector-ref (jhost-state self) 1))
-(define (sb-char-at self i) (%sb-char-at (jhost-state self) i))
+;; The store of a receiver that a hint says is a CLS.
+(define-syntax sb-store
+  (syntax-rules () ((_ self cls) (if (jhost? self) (jhost-state self) (jolt-cast-throw self cls)))))
+(define (sb-str self) (%sb-str (sb-store self "java.lang.StringBuilder")))
+(define (sb-append! self piece) (%sb-append! (sb-store self "java.lang.StringBuilder") piece))
+;; open-coded at a compiled .length, whose test for nil would cost a tenth of the call
+(define-syntax sb-length/i
+  (syntax-rules () ((_ self) (vector-ref (sb-store self "java.lang.StringBuilder") 1))))
+(define (sb-length self) (sb-length/i self))
+(define (sb-char-at self i) (%sb-char-at (sb-store self "java.lang.StringBuilder") i))
 
 ;; --- any builder: the seams handed a StringBuilder, StringBuffer or StringWriter
 ;; (a PrintWriter's target, str, the CharSequence arms) take the lock when the
@@ -259,13 +265,13 @@
 (define-syntax sb-unguarded
   (syntax-rules () ((_ (st self) body ...) (let ((st (jhost-state self))) body ...))))
 (define (sb-str* self)
-  (if (vector-ref (jhost-state self) 4) (sb-guarded (st self) (%sb-str st)) (sb-str self)))
+  (if (vector-ref (sb-store self "java.lang.StringBuffer") 4) (sb-guarded (st self) (%sb-str st)) (sb-str self)))
 (define (sb-append*! self piece)
-  (if (vector-ref (jhost-state self) 4) (sb-guarded (st self) (%sb-append! st piece)) (sb-append! self piece)))
+  (if (vector-ref (sb-store self "java.lang.StringBuffer") 4) (sb-guarded (st self) (%sb-append! st piece)) (sb-append! self piece)))
 (define (sb-length* self)
-  (if (vector-ref (jhost-state self) 4) (sb-guarded (st self) (vector-ref st 1)) (sb-length self)))
+  (if (vector-ref (sb-store self "java.lang.StringBuffer") 4) (sb-guarded (st self) (vector-ref st 1)) (sb-length self)))
 (define (sb-char-at* self i)
-  (if (vector-ref (jhost-state self) 4) (sb-guarded (st self) (%sb-char-at st i)) (sb-char-at self i)))
+  (if (vector-ref (sb-store self "java.lang.StringBuffer") 4) (sb-guarded (st self) (%sb-char-at st i)) (sb-char-at self i)))
 
 (define (render-piece x)
   (cond ((string? x) x) ((char? x) (string x)) (else (java-string-of x))))
@@ -410,8 +416,7 @@
             (lambda (self n)
               (let ((n (jnum->exact n)))
                 (when (< n 0)
-                  (throw-jvm 'StringIndexOutOfBoundsException
-                             (string-append "String index out of range: " (number->string n))))
+                  (throw-exc "java.lang.StringIndexOutOfBoundsException" n))
                 (guard (st self)
                   (let ((cur (vector-ref st 1)))
                     (%sb-ensure! st n)

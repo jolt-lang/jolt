@@ -254,7 +254,7 @@
 ;; have nothing to do with what is under test. Resolving a key that a definer has
 ;; not written yet is exactly how that happened.
 (define mm-sentinel -1)
-(jolt-defmethod-setup mm-sym mm-sentinel (lambda (x) x))
+(jolt-defmethod-setup mm-mf mm-sentinel (lambda (x) x))
 (ok "6. definers and dispatchers all finished"
     (run-threads 8
                  (lambda (t)
@@ -263,7 +263,7 @@
                        ;; the other's methods
                        (let loop ((i 0))
                          (when (fx<? i mm-n)
-                           (jolt-defmethod-setup mm-sym (+ (* t mm-n) i) (lambda (x) x))
+                           (jolt-defmethod-setup mm-mf (+ (* t mm-n) i) (lambda (x) x))
                            (loop (fx+ i 1))))
                        (let loop ((r 0))
                          (when (fx<? r 60)
@@ -861,29 +861,32 @@
 (ok "14. a linked var's root and its binding are one value under concurrent writers"
     (fx=? ts14-mismatches 0))
 
-;; 15. A thread jolt forks starts from the DEFAULT reader modes, whatever read
-;; the forking thread is inside. Chez copies thread parameters at fork, so a
-;; future (or an agent worker, or a fiber carrier) that an edn :readers fn
-;; started inherited edn mode -- for the rest of its life, for a pooled thread.
+;; 15. A thread jolt forks starts with nothing of what its creator was in the
+;; middle of (scheme-adapter-runtime.ss sa-adopt-thread!): a future that an edn
+;; :readers fn started reads in the default modes.
 (define ts15-inherited
   (parameterize ((rdr-edn-mode #t) (rdr-scan-mode #t))
     (jolt-future-deref
       (jolt-future-call (lambda () (or (rdr-edn-mode) (rdr-scan-mode)))))))
 (ok "15. a thread jolt forks reads in the default modes" (not ts15-inherited))
-;; ...and the reset is the fork itself (lazy-bridge.ss's fork-thread shadow), not
-;; something each spawn site remembers to do: a bare fork-thread from inside a
-;; read starts clean too, which is what covers core.async's go/thread/put!/take!,
-;; the subprocess pump and every spawn site added later.
-(define ts15-bare
-  (parameterize ((rdr-edn-mode #t) (rdr-scan-mode #t) (*txn* 'ts15-txn))
-    (let ((mu (make-mutex)) (cv (make-condition)) (got 'unset))
+;; ...and so for every parameter of the runtime that is not declared inherited, by
+;; the fork itself (lazy-bridge.ss): each holds a mark while a bare fork-thread
+;; runs, and the child must hold none of them.
+(define ts15-marked
+  (let* ((params (map car (unbox sa-fresh-parameters)))
+         (olds (map (lambda (p) (p)) params))
+         (mark (list 'creator))
+         (mu (make-mutex)) (cv (make-condition)) (got 'unset))
+    (with-interrupts-disabled
+      (for-each (lambda (p) (p mark)) params)
       (fork-thread (lambda ()
-                     (let ((v (list (rdr-edn-mode) (rdr-scan-mode) (*txn*))))
+                     (let ((v (length (filter (lambda (p) (eq? (p) mark)) params))))
                        (with-mutex mu (set! got v) (condition-broadcast cv)))))
-      (with-mutex mu (let wait () (when (eq? got 'unset) (condition-wait cv mu) (wait))))
-      got)))
-(ok "15. a bare fork-thread starts from the default reader modes and no txn"
-    (equal? ts15-bare '(#f #f #f)))
+      (for-each (lambda (p old) (p old)) params olds))
+    (with-mutex mu (let wait () (when (eq? got 'unset) (condition-wait cv mu) (wait))))
+    (cons got (length params))))
+(ok "15. a bare fork-thread holds none of its creator's values"
+    (and (eqv? 0 (car ts15-marked)) (fx>? (cdr ts15-marked) 50)))
 
 ;; --- 16. collection metadata under concurrent with-meta / carry ---------------
 ;; A collection's meta lives in a slot of its own record (natives-meta.ss):
@@ -969,11 +972,9 @@
                       (and h (eqv? i (hashtable-ref h "v" #f))))))
              (loop t (fx+ i 1)))
             (else #f))))
-;; The provider mark answers only for the context that set it. A Chez thread
-;; parameter is copied into a forked thread, so a pool worker a future started
-;; inside an install namespace kept that provider's mark for life.
+;; A thread an install namespace starts is not that provider registering.
 (define ts17-child-mark
-  (parameterize ((lib-loading-mark (cons 'ts17-provider (lib-ctx))))
+  (parameterize ((lib-loading-provider 'ts17-provider))
     (let ((mu (make-mutex)) (cv (make-condition)) (got 'unset))
       (fork-thread (lambda ()
                      (let ((v (lib-loading-provider)))

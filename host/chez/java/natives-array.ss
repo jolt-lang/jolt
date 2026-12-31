@@ -100,29 +100,23 @@
     ((char) #\nul)
     (else jolt-nil)))
 
-;; An index that is not a fixnum, as RT.intCast's longCast reads it: a double
-;; truncates, NaN is 0 ((long) NaN), and one past the long range is the
-;; IllegalArgumentException "Value out of range for long: 1.0E19"; a ratio
-;; truncates. What is left past the int range is the caller's to refuse
-;; (index-int-check!, on its out-of-bounds branch). (aget a ##NaN) raised Chez's
-;; exact error and (aget a 1/2) the backing's own range condition.
+;; An index as RT.intCast(Object) reads it: ->idx (collections.ss), which takes any
+;; Number, and a Character's code. What is left past the int range is the caller's to
+;; refuse (index-int-check!, on its out-of-bounds branch).
 (define (na-idx i)
   (cond ((fixnum? i) i)
-        ((char? i) (char->integer i))      ; RT.intCast(Object) takes a Character
-        ((flonum? i)
-         (cond ((not (fl= i i)) 0)
-               ((or (fl> i 9.223372036854775807e18) (fl< i -9.223372036854775808e18))
-                (index-int-check! i))
-               (else (exact (fltruncate i)))))
-        ((and (number? i) (exact? i)) (truncate i))
-        ((and (number? i) (not (exact? i))) (exact (truncate i)))
-        ((jolt-num-slow? i) (jolt-cast-truncate-slow i))
-        ((jfloat? i) (na-idx (jfloat-fl i)))
+        ((char? i) (char->integer i))
+        ((na-number? i) (->idx i))
         (else (jolt-int-cast-throw i))))
-;; An index a primitive int parameter takes by reflection, which casts to Number
-;; and not through RT.intCast: a Character is refused too.
-(define (na-number-idx i)
-  (if (or (number? i) (jolt-num-slow? i) (jfloat? i)) (na-idx i) (jolt-nth-index-throw i)))
+;; An index of java.lang.reflect.Array's get and set and their typed siblings, which
+;; nth of an array, the vars aget and aset, and aset-int's family come to. J has been
+;; cast to an int before the call, with ->idx: reflection casts to Number, so it takes
+;; no Character. One out of range is refused with no message.
+(define (na-reflect-index a j)
+  (if (and (>= j 0) (< j (ja-len a)))
+      j
+      (begin (index-int-check! j)
+             (jolt-throw (jolt-host-throwable "java.lang.ArrayIndexOutOfBoundsException" jolt-nil)))))
 ;; A constructor's size, (double-array n) and its siblings: Numbers.T_array
 ;; reads it with Number.intValue, which keeps the low 32 bits of an integer and
 ;; saturates a double, so (double-array 4294967296) is empty and
@@ -798,7 +792,9 @@
     ((short) (if (and (fixnum? v) (fx<=? -32768 v 32767)) v (na-integral-of kind v 16)))
     ((byte) (if (and (fixnum? v) (fx<=? -128 v 127)) v (na-byte-of v)))
     ((double) (if (flonum? v) v (na-double-of kind v)))
-    ((float) (flsingle (if (flonum? v) v (na-double-of kind v))))
+    ((float) (cond ((flonum? v) (flsingle v))
+                   ((na-number? v) (jolt-unchecked-float->flonum v))
+                   (else (na-elem-refuse kind v))))
     ((boolean) (if (boolean? v) v (na-elem-refuse kind v)))
     ((char) (if (na-char-elem? v) v (na-elem-refuse kind v)))
     (else v)))
@@ -846,6 +842,57 @@
                (if (jolt-nil? v) jolt-nil "argument type mismatch"))))
 (define (na-no-aset)
   (throw-jvm 'IllegalArgumentException "No matching method aset found taking 3 args"))
+;; Can java.lang.reflect.Array store a value of primitive type FROM in an array of
+;; kind TO, or read an element of kind FROM as a TO? As its own type, and as one it
+;; widens to.
+(define (na-widens? from to)
+  (or (eq? from to)
+      (and (memq to (case from
+                      ((byte) '(short int long float double))
+                      ((short char) '(int long float double))
+                      ((int) '(long float double))
+                      ((long) '(float double))
+                      ((float) '(double))
+                      (else '())))
+           #t)))
+(define (na-check-widens! from to)
+  (unless (na-widens? from to)
+    (throw-jvm 'IllegalArgumentException "argument type mismatch")))
+;; V widened to TO.
+(define (na-widen v to)
+  (let ((v (if (and (na-char-elem? v) (not (eq? to 'char))) (char-or-unit->integer v) v)))
+    (case to
+      ((double) (jolt-double v))
+      ((float) (jolt-float v))
+      (else v))))
+;; What java.lang.reflect.Array.set stores in a primitive array of KIND for V, where a
+;; char widens to a wider number, or its refusal.
+(define (na-reflective-elem kind v)
+  (let ((v (if (and (na-char-elem? v) (na-widens? 'char kind)) (na-widen v kind) v)))
+    (na-check-reflective! kind v)
+    v))
+;; The kind of ARR, for a member that takes a primitive array only.
+(define (na-prim-kind arr)
+  (cond ((jolt-nil? arr) (throw-jvm 'NullPointerException jolt-nil))
+        ((not (jolt-array? arr)) (throw-jvm 'IllegalArgumentException "Argument is not an array"))
+        ((na-ref-kind? (jolt-array-kind arr))
+         (throw-jvm 'IllegalArgumentException "Argument is not an array of primitive type"))
+        (else (jolt-array-kind arr))))
+;; The checked cast to primitive type KIND of a boxed value: (int v), (byte v) and
+;; the others, which aset-int's family and into-array with a type put V through.
+;; (int v) of a boxed double goes through longCast first, so one past the int range is
+;; the ArithmeticException "integer overflow", not the IllegalArgumentException a
+;; primitive (int 1e10) raises.
+(define (na-checked-cast kind)
+  (case kind
+    ((int) (lambda (v) (jolt-int-cast (if (flonum? v) (jolt-long-cast v) v))))
+    ((long) jolt-long-cast)
+    ((short) jolt-short-cast)
+    ((byte) jolt-byte-cast)
+    ((double) jolt-double)
+    ((float) jolt-float)
+    ((char) jolt-char)
+    (else jolt-boolean)))
 ;; Two's-complement BITS-wide fold of an exact integer.
 (define (na-wrap n bits)
   (let ((m (bitwise-bit-field n 0 bits)))
@@ -944,16 +991,19 @@
 ;; (make-array len) | (make-array type len & more-dims). Each extra dimension is
 ;; an array of the inner arrays, as Array.newInstance(type, dims...) builds: the
 ;; outer kind is the inner array's class, so (make-array String 2 3) is a
-;; String[][] of two String[3]s.
+;; String[][] of two String[3]s. Every dimension is cast to an int before the first
+;; array is made.
+(define (na-dimension n)
+  (let ((n (na-idx n))) (index-int-check! n) n))
 (define (na-make-array a . rest)
   (when (and (na-number? a) (pair? rest)) (jolt-cast-throw a "java.lang.Class"))
   (let* ((typed? (not (na-number? a)))
          (kind (if typed? (na-type-kind a) 'object))
-         (dims (if typed? rest (list a))))
+         (dims (map na-dimension (if typed? rest (list a)))))
     (let build ((kind kind) (dims dims))
       (if (null? (cdr dims))
-          (make-jolt-array (na-make-backing (exact (na-idx (car dims))) kind (na-zero-of kind)) kind)
-          (let* ((n (exact (na-idx (car dims)))) (v (begin (na-check-length n) (make-vector n))))
+          (make-jolt-array (na-make-backing (car dims) kind (na-zero-of kind)) kind)
+          (let* ((n (car dims)) (v (begin (na-check-length n) (make-vector n))))
             (do ((i 0 (fx+ i 1))) ((fx=? i n))
               (vector-set! v i (build kind (cdr dims))))
             (make-jolt-array v (let wrap ((k kind) (n (length (cdr dims))))
@@ -967,7 +1017,9 @@
 ;; Each element is checked against the component class as Array.set checks it,
 ;; and one that cannot be stored is the JVM's IllegalArgumentException "array
 ;; element type mismatch". The check is na-ref-storable?'s, so it refuses only
-;; what the class model can definitely place outside the component class.
+;; what the class model can definitely place outside the component class. Into an
+;; array of int, short, byte, char or float RT.seqToTypedArray casts each element
+;; instead, so one out of range is refused by the cast.
 (define (na-check-elements! kind xs)
   (for-each (lambda (x)
               (unless (na-ref-storable? kind x)
@@ -998,9 +1050,13 @@
       (let ((kind (na-type-kind a)))
         (if (na-ref-kind? kind)
             (na-ref-array-of kind (car rest))
-            (let ((xs (seq->list (jolt-seq (car rest)))))
-              (for-each (lambda (x) (na-check-reflective! kind x)) xs)
-              (make-jolt-array (na-list->backing xs kind) kind))))
+            (let* ((xs (seq->list (jolt-seq (car rest))))
+                   (elem (if (memq kind '(int short byte char float))
+                             (na-checked-cast kind)
+                             (lambda (x) (na-reflective-elem kind x)))))
+              (make-jolt-array (na-fill kind #f (length xs) (na-kind-default kind)
+                                        (lambda (put) (for-each (lambda (x) (put (elem x))) xs)))
+                               kind))))
       (let* ((xs (seq->list (jolt-seq a)))
              (kind (if (null? xs) 'object (na-head-kind (car xs)))))
         ;; The rest of the seq is checked against the head's class only when that
@@ -1038,49 +1094,40 @@
     (make-jolt-array (ja-copy a) (jolt-array-kind a))))
 
 ;; --- typed aset (return the stored value) -----------------------------------
-;; Through na-array-set! (below), so a byte array narrows what it is handed rather
-;; than storing it raw. The JVM would reject (aset bytes 0 200) outright — Array.set
-;; can see that 200 is an Integer, not a Byte — but jolt models every integer as one
-;; type, so it cannot tell (byte -1) from 255. Narrowing keeps the array's -128..127
-;; invariant intact (aget / seq / (String. bytes) all agree) where a raw store
-;; would break it.
-(define (na-aset! arr i v) (na-array-set! arr i v))
 ;; aset-int and its siblings are clojure.core's def-aset: the value goes through
 ;; the checked cast of its type ((aset-int a 0 1e10) is out of range, as (int
 ;; 1e10) is) and the call returns the value it was handed, not the stored one.
 ;; The store is java.lang.reflect.Array.setInt and its siblings, which take only
-;; a primitive array: a reference array (Object[], String[]) or no array at all is
-;; their IllegalArgumentException, raised after the index and the value are cast,
-;; in that order.
+;; a primitive array, of their own type or one it widens to: a reference array
+;; (Object[], String[]) or no array at all is their IllegalArgumentException, raised
+;; after the index and the value are cast, in that order.
 ;; More indices walk down through aget first, def-aset's second arity.
-(define (na-typed-aset cast)
-  (letrec ((store
-            (case-lambda
-              ((arr i v)
-               (let* ((k (if (fixnum? i) i (na-number-idx i))) (x (cast v)))
-                 (cond ((not (jolt-array? arr))
-                        (if (jolt-nil? arr)
-                            (throw-jvm 'NullPointerException jolt-nil)
-                            (throw-jvm 'IllegalArgumentException "Argument is not an array")))
-                       ((na-ref-kind? (jolt-array-kind arr))
-                        (throw-jvm 'IllegalArgumentException "Argument is not an array of primitive type")))
-                 (na-aset! arr k x)
-                 v))
-              ((arr i i2 . more) (apply store (jolt-nth arr i) i2 more)))))
-    store))
-;; aset-int's value arrives boxed, so the JVM casts it with RT.intCast(Object):
-;; a double goes through longCast first, and one past the int range is the
-;; ArithmeticException "integer overflow", not the IllegalArgumentException a
-;; primitive (int 1e10) raises.
-(define na-aset-int
-  (na-typed-aset (lambda (v) (jolt-int-cast (if (flonum? v) (jolt-long-cast v) v)))))
-(define na-aset-long    (na-typed-aset jolt-long-cast))
-(define na-aset-short   (na-typed-aset jolt-short-cast))
-(define na-aset-byte    (na-typed-aset jolt-byte-cast))
-(define na-aset-double  (na-typed-aset jolt-double))
-(define na-aset-float   (na-typed-aset jolt-float))
-(define na-aset-char    (na-typed-aset jolt-char))
-(define na-aset-boolean (na-typed-aset jolt-boolean))
+(define (na-typed-aset from)
+  (let ((cast (na-checked-cast from)))
+    (letrec ((store
+              (case-lambda
+                ((arr i v)
+                 (let* ((k (->idx i)) (x (cast v)) (kind (na-prim-kind arr))
+                        (j (na-reflect-index arr k)))
+                   (na-check-widens! from kind)
+                   (na-array-set! arr j (na-widen x kind))
+                   v))
+                ((arr i i2 . more) (apply store (jolt-aget arr i) i2 more)))))
+      store)))
+(define na-aset-int     (na-typed-aset 'int))
+(define na-aset-long    (na-typed-aset 'long))
+(define na-aset-short   (na-typed-aset 'short))
+(define na-aset-byte    (na-typed-aset 'byte))
+(define na-aset-double  (na-typed-aset 'double))
+(define na-aset-float   (na-typed-aset 'float))
+(define na-aset-char    (na-typed-aset 'char))
+(define na-aset-boolean (na-typed-aset 'boolean))
+;; Array.getInt and its siblings: an element widened to the type they name.
+(define (na-typed-aget to)
+  (lambda (arr i)
+    (let* ((k (->idx i)) (kind (na-prim-kind arr)) (j (na-reflect-index arr k)))
+      (na-check-widens! kind to)
+      (na-widen (ja-ref arr j) to))))
 
 ;; --- coercions (identity on arrays; byte/short are masked scalar casts) ------
 ;; (bytes nil) is nil, as the other array casts and the JVM's cast are
@@ -1166,19 +1213,13 @@
        (cond ((bytevector? v) (if (fx<? -1 i (bytevector-length v)) (bytevector-s8-ref v i) miss))
              ((fxvector? v) (if (fx<? -1 i (fxvector-length v)) (fxvector-ref v i) miss))
              (else miss))))))
-;; nth of an array goes through java.lang.reflect.Array on the JVM: the index is a
-;; Number, never a Character, and one out of range is refused with no message.
-(define (ja-nth a i)
-  (let ((j (exact (na-number-idx i))))
-    (if (and (>= j 0) (< j (ja-len a)))
-        (ja-ref a j)
-        (begin (index-int-check! j)
-               (jolt-throw (jolt-host-throwable "java.lang.ArrayIndexOutOfBoundsException" jolt-nil))))))
+;; nth of an array goes through java.lang.reflect.Array on the JVM.
+(define (ja-nth a i) (ja-ref a (na-reflect-index a (->idx i))))
 ;; (aget a i), untyped: RT.aget, whose index is RT.intCast's. A vector or a string
 ;; is read as nth reads it (known-divergences.edn).
 (define (jolt-aget a i)
   (if (jolt-array? a)
-      (if (fixnum? i) (ja-ref-fx-or a i (ja-ref a i)) (ja-ref a (exact (na-idx i))))
+      (if (fixnum? i) (ja-ref-fx-or a i (ja-ref a i)) (ja-ref a (na-idx i)))
       (jolt-nth a i)))
 (set! jolt-nth
   (case-lambda
@@ -1190,7 +1231,7 @@
     ((c i d) (if (pvec? c)
                  (pvec-ref-or c i (pvec-nth-cast-d c i d))
                  (if (string? c) (string-ref-or c i (jolt-nth-base c i d)) (if (jolt-array? c)
-                     (let ((j (exact (na-number-idx i))))
+                     (let ((j (->idx i)))
                        (if (and (>= j 0) (< j (ja-len c))) (ja-ref c j) (begin (index-int-check! j) d)))
                      (%na-nth c i d)))))))
 (def-var! "jolt.host" "array-value?" (lambda (x) (if (jolt-array? x) #t jolt-nil)))
@@ -1272,7 +1313,7 @@
            (jolt-nil? x))))))
 (define (na-array-set! a k v)
   (let ((kind (jolt-array-kind a))
-        (j (if (fixnum? k) k (exact (na-idx k)))))
+        (j (if (fixnum? k) k (na-idx k))))
     (if (string? kind)
         ;; A typed reference array has its own arm: no narrowing to do (its
         ;; na-elem-of is the identity, reached after six kind compares) and a
@@ -1290,19 +1331,20 @@
 ;; The same store through reflection — the aset VAR (apply aset …, the
 ;; multi-index form) and java.lang.reflect.Array/set — which the JVM routes
 ;; through Array.set, whose refusal is the IllegalArgumentException "array
-;; element type mismatch" rather than aastore's ArrayStoreException.
+;; element type mismatch" rather than aastore's ArrayStoreException. The index is
+;; cast first; then a primitive array refuses nil, the index its bounds, and the
+;; element type what it cannot hold.
 (define (na-array-set-reflective! a k v)
-  (let ((kind (jolt-array-kind a)))
-    (if (string? kind)
-        (let ((j (if (fixnum? k) k (exact (na-idx k)))))
-          (unless (na-ref-storable? kind v)
-            (ja-check (jolt-array-vec a) j)
-            (throw-jvm 'IllegalArgumentException "array element type mismatch"))
-          (ja-set! a j v)
-          v)
-        (begin
-          (na-check-reflective! kind v)
-          (na-array-set! a k v)))))
+  (let ((kind (jolt-array-kind a)) (j (->idx k)))
+    (when (jolt-nil? v) (na-check-reflective! kind v))
+    (let ((j (na-reflect-index a j)))
+      (if (string? kind)
+          (begin
+            (unless (na-ref-storable? kind v)
+              (throw-jvm 'IllegalArgumentException "array element type mismatch"))
+            (ja-set! a j v)
+            v)
+          (na-array-set! a j (na-reflective-elem kind v))))))
 
 ;; --- the component-class check of a typed reference array --------------------
 ;; Can a typed reference array whose component class is KIND (a JVM class name)
@@ -1388,9 +1430,8 @@
   (if (string? kind) kind "java.lang.Object"))
 
 (define %na-ref-put! jolt-ref-put!)
-;; A write has nothing to pun: aset on nil is the JVM's NullPointerException
-;; (it was ref-put!'s "not a host table" RuntimeException). Every aset path —
-;; the 1-dim native op, the core var's multi-dim walk, RT/aset — writes here.
+;; A write has nothing to pun: aset on nil is the JVM's NullPointerException. The
+;; core var writes an array here.
 (set! jolt-ref-put!
   (lambda (t k v)
     (cond ((jolt-array? t) (na-array-set-reflective! t k v) t)
@@ -1409,7 +1450,7 @@
 ;; skipping jolt-nth's case-lambda + jolt-array?/flvector? dispatch. Emitted only
 ;; when jolt.passes.numeric proved the array is a ^doubles/^floats (flvector) param.
 ;; The index takes a fixnum?-first fast path: a proven-:long loop counter is always
-;; a fixnum, and the (exact (na-idx i)) coercion (two procedure calls) was the
+;; a fixnum, and the (na-idx i) coercion (two procedure calls) was the
 ;; dominant per-access cost in the hot loop. Non-fixnum indices (flonum/bignum/
 ;; ratio) keep the coercing path unchanged; out-of-range still raises via
 ;; flvector-ref's range check (the array bounds contract).
@@ -1430,7 +1471,7 @@
 ;; (the back end makes a ^floats read's Float when one is wanted).
 (define (jolt-flaget a i h)
   (with-array-cast (a h 'load)
-    (flvector-ref (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))))))
+    (flvector-ref (jolt-array-vec a) (if (fixnum? i) i (na-idx i)))))
 ;; (aset ^doubles a i v) / (aset ^floats a i v) where the inline store does not
 ;; apply: the value as a double, single precision for a float[], stored and
 ;; answered (the JVM's aset answers what it stored). Same fixnum-first index.
@@ -1438,7 +1479,7 @@
   (with-array-cast (a h 'store)
     (let* ((d (cond ((flonum? v) v) ((na-number? v) (jolt-double v)) (else (na-no-aset))))
            (fv (if (eq? h 'float) (flsingle d) d)))
-      (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (exact (na-idx i))) fv) fv)))
+      (flvector-set! (jolt-array-vec a) (if (fixnum? i) i (na-idx i)) fv) fv)))
 
 ;; The NON-flvector counterparts, for (aget ^longs a i) / (aset ^ints a i v) /
 ;; (aget ^bytes a i) / (aget ^objects a i). What they skip is the DISPATCH: an
@@ -1475,7 +1516,7 @@
     (let ((v (jolt-array-vec a)))
       (if (and (vector? v) (fixnum? i) (fx<? -1 i (vector-length v)))
           (sa-uvector-ref v i)
-          (let ((j (if (fixnum? i) i (exact (na-idx i)))))
+          (let ((j (if (fixnum? i) i (na-idx i))))
             (cond ((fxvector? v) (fxvector-ref v j))
                   ((vector? v) (if (and (fixnum? j) (fx<? -1 j (vector-length v)))
                                    (vector-ref v j)
@@ -1504,7 +1545,7 @@
          (fxvector-set! bk i v) v)
         (else (jolt-vaset-coerce a bk i v))))))
 (define (jolt-vaset-coerce a bk i v)
-  (let* ((j (if (fixnum? i) i (exact (na-idx i))))
+  (let* ((j (if (fixnum? i) i (na-idx i)))
          (kind (jolt-array-kind a))
          ;; ^objects over a typed reference array checks as the untyped aset
          ;; does, and skips na-elem-of, the identity on any reference kind
@@ -1675,20 +1716,29 @@
 ;; selects nothing here — jolt's arrays are object-kinded unless built by a typed
 ;; constructor — so a primitive component gives an object array of that length.
 (define (na-need-array x)
-  (if (jolt-array? x)
-      x
-      (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException"
-                                       "Argument is not an array"))))
+  (cond ((jolt-array? x) x)
+        ((jolt-nil? x) (throw-jvm 'NullPointerException jolt-nil))
+        (else (throw-jvm 'IllegalArgumentException "Argument is not an array"))))
+;; Array.setInt and its siblings answer nothing.
+(define (na-static-set store)
+  (lambda (arr i v) (store arr i v) jolt-nil))
 (let ((statics
        (list
-        (cons "newInstance" (lambda (component len . dims)
-                              (if (pair? dims)
-                                  (throw-jvm (quote IllegalArgumentException)
-                                    "Array/newInstance: multi-dimensional arrays are not supported")
-                                  (na-make-array component len))))
+        ;; newInstance(Class, int) and newInstance(Class, int...)
+        (cons "newInstance" (lambda (component len)
+                              (apply na-make-array component
+                                     (if (jolt-array? len) (seq->list (jolt-seq len)) (list len)))))
         (cons "getLength" (lambda (arr) (->num (ja-len (na-need-array arr)))))
-        (cons "get" (lambda (arr i) (ja-nth (na-need-array arr) (na-idx i))))
-        (cons "set" (lambda (arr i v) (na-array-set-reflective! (na-need-array arr) (na-idx i) v) jolt-nil)))))
+        (cons "get" (lambda (arr i) (ja-nth (na-need-array arr) i)))
+        (cons "set" (lambda (arr i v) (na-array-set-reflective! (na-need-array arr) i v) jolt-nil))
+        (cons "getBoolean" (na-typed-aget 'boolean)) (cons "setBoolean" (na-static-set na-aset-boolean))
+        (cons "getByte" (na-typed-aget 'byte))       (cons "setByte" (na-static-set na-aset-byte))
+        (cons "getChar" (na-typed-aget 'char))       (cons "setChar" (na-static-set na-aset-char))
+        (cons "getShort" (na-typed-aget 'short))     (cons "setShort" (na-static-set na-aset-short))
+        (cons "getInt" (na-typed-aget 'int))         (cons "setInt" (na-static-set na-aset-int))
+        (cons "getLong" (na-typed-aget 'long))       (cons "setLong" (na-static-set na-aset-long))
+        (cons "getFloat" (na-typed-aget 'float))     (cons "setFloat" (na-static-set na-aset-float))
+        (cons "getDouble" (na-typed-aget 'double))   (cons "setDouble" (na-static-set na-aset-double)))))
   (register-class-statics! "Array" statics)
   (register-class-statics! "java.lang.reflect.Array" statics))
 
@@ -2016,8 +2066,11 @@
          (ti (or (hashtable-ref type-registry nm #f)
                  (hashtable-ref type-registry fqn #f)))
          (acc '()))
+    ;; not a row of another overload, NAME(parameters) (host-static.ss
+    ;; host-overload-name): NAME has one of its own
     (define (add! owner name f static?)
-      (set! acc (cons (make-jhost "reflect-method" (vector owner name f static?)) acc)))
+      (unless (overload-row-name? name)
+        (set! acc (cons (make-jhost "reflect-method" (vector owner name f static?)) acc))))
     ;; The protocol registry's methods — but only the ones the type DECLARES.
     ;; An extend/extend-type/extend-protocol implementation is filed in the same
     ;; registry and is not a member of the class: the JVM's extend writes the

@@ -206,6 +206,52 @@
      ['stack_trace_test$thrower 'invoke "stack-trace-test.clj" 163]
      "StackTraceElement->vec names class and method as symbols")
 
+;; what the host's own primitives raise -- a wrong argument count, an index past the
+;; end of an array, a nil where a string is wanted -- is made a Throwable by the catch,
+;; and has the frames of the call that failed all the same
+(defn- one-arg [x] x)
+(defn- fail-arity [n] (inc (one-arg n 2)))
+(defn- fail-index [n] (inc (aget (long-array 2) n)))
+(defn- fail-string [n] (str (.toUpperCase ^String n)))
+(defn- fail-length [n] (.length ^String n))
+(defn- fail-append [n] (.append ^StringBuilder n "a"))
+(defn- via [f x] (let [r (f x)] r))
+(defn- own-names [e] (distinct (map first (own-frames (.getStackTrace ^Throwable e)))))
+(doseq [[f x nm] [[fail-arity 1 "fail_arity"] [fail-index 5 "fail_index"] [fail-string nil "fail_string"]
+                    [fail-length nil "fail_length"] [fail-append nil "fail_append"]]
+        :let [want [(str "stack_trace_test$" nm) "stack_trace_test$via"]
+              frames (fn [e] (vec (take 2 (drop-while (fn [c] (= c "stack_trace_test$one_arg")) (own-names e)))))]]
+  (ok= (frames (try (via f x) (catch Throwable e e))) want (str nm ", caught in place"))
+  (ok= (frames (try (try (via f x) (finally (count "x"))) (catch Throwable e e))) want
+       (str nm ", through a finally"))
+  (ok= (frames (try (try (via f x) (catch java.io.IOException e nil)) (catch Throwable e e))) want
+       (str nm ", past a catch of another class"))
+  (ok= (frames (try @(future (via f x)) (catch Throwable e (.getCause e)))) want
+       (str nm ", as the cause of a future's exception")))
+
+;; --- a body that locking or with-out-str hands over as a fn ------------------------
+;; The reference has that code inline, so its frame is one of the fn around it -- or,
+;; where the macro is not in return position, of the fn its try is compiled as.
+(defn- locked-tail [o] (locking o (let [st (here)] st)))
+(defn- locked-inside [o] (let [st (locking o (let [st (here)] st))] st))
+(defn- printed-tail [a] (with-out-str (let [st (here)] (reset! a st))))
+(defn- printed-inside [a] (let [s (with-out-str (let [st (here)] (reset! a st)))] [s @a]))
+
+(defn- classes [st] (vec (distinct (map (comp nN first) (own-frames st)))))
+
+(let [here "stack_trace_test$here" a (atom nil)]
+  (ok= (take 2 (classes (locked-tail a))) [here "stack_trace_test$locked_tail"]
+       "a locking body in return position is its fn's code")
+  (ok= (take 3 (classes (locked-inside a)))
+       [here "stack_trace_test$locked_inside$fn__N" "stack_trace_test$locked_inside"]
+       "a locking body elsewhere is in the fn its try is compiled as")
+  (printed-tail a)
+  (ok= (take 2 (classes @a)) [here "stack_trace_test$printed_tail"]
+       "a with-out-str body in return position is its fn's code")
+  (ok= (take 3 (classes (second (printed-inside a))))
+       [here "stack_trace_test$printed_inside$fn__N" "stack_trace_test$printed_inside"]
+       "a with-out-str body elsewhere is in the fn its try is compiled as"))
+
 ;; --- a tail call that RETURNED is not a frame of a later throw ------------------
 ;; A tail call stores its site pair and nothing cleared it when the call returned,
 ;; so the next throw from host code -- with nothing live to check the pair against

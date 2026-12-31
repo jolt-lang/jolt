@@ -602,6 +602,15 @@
 (define (serious-condition? x) (condition? x))
 (define (violation? x) #f)
 (define (warning? x) #f)
+;; Gambit leaves a handler installed while it runs, so one that raised would be
+;; called again for that. A handler runs with the one outside it installed, as
+;; R6RS has it: what it raises, or passes on, goes there.
+(define %gambit-with-exception-handler with-exception-handler)
+(define (with-exception-handler handler thunk)
+  (let ((outer (current-exception-handler)))
+    (%gambit-with-exception-handler
+      (lambda (e) (%gambit-with-exception-handler outer (lambda () (handler e))))
+      thunk)))
 ;; Every raise that reaches a handler here is non-continuable, so passing one on
 ;; is a plain raise to the enclosing handler.
 (define (raise-continuable x) (raise x))
@@ -640,7 +649,23 @@
   (syntax-rules ()
     ((_ m e1 e2 ...) (jwm-call m (lambda () e1 e2 ...)))))
 
+;; Gambit has no such name (probed 4.9.7), and make-parameter is per thread as a
+;; Chez thread parameter is, but for one thing: a new thread shares its creator's
+;; cells instead of starting with a copy, so an assignment in either is seen in the
+;; other until one of them binds the parameter (sa-call-with-adopted-thread,
+;; scheme-adapter-runtime.ss). The host makes its parameters through the adapter's
+;; three constructors, not through this.
 (define (make-thread-parameter init) (make-parameter init))
+
+;; Chez's console ports are the process streams, whatever current-output-port
+;; has been rebound to. A new thread's current ports are set to them
+;; (sa-call-with-adopted-thread), so one forked inside a with-out-str does not keep
+;; the capture's port. Gambit has no such builtins: the ports current when the boot
+;; loads are the process's stdout and stderr, and they stand in for them.
+(define jolt-boot-output-port (current-output-port))
+(define jolt-boot-error-port (current-error-port))
+(define (console-output-port) jolt-boot-output-port)
+(define (console-error-port) jolt-boot-error-port)
 
 ;; Chez's fences, which seq.ss and lazy-bridge.ss issue before publishing a
 ;; forced tail on the multi-threaded path. Gambit's Scheme-level threads are
@@ -672,6 +697,8 @@
     (mutex-lock! m)
     r))
 
+;; CONTRACT: fork-thread is make-thread + thread-start! here. lazy-bridge.ss shadows
+;; it to flip jolt-mt? and track live threads, so it exists before that file loads.
 (define (fork-thread thunk) (thread-start! (make-thread thunk)))
 
 ;; CONTRACT: get-thread-id is a NUMBER, distinct per live thread. Gambit has no
@@ -740,11 +767,6 @@
   (if (null? rest)
       (guard (e (#t #f)) (%gambit-getenv key))
       (apply %gambit-getenv key rest)))
-
-;; CONTRACT: fork-thread — Chez's spawn; Gambit composes make-thread +
-;; thread-start!. lazy-bridge.ss shadows it to flip jolt-mt? and track live
-;; threads, so it must exist before that file loads.
-(define (fork-thread thunk) (thread-start! (make-thread thunk)))
 
 (define (scheme-version)
   (guard (e (#t "Gambit Scheme"))
@@ -874,23 +896,14 @@
 (define (fprintf port fmt . args)
   (%format-to port fmt args))
 
-;; make-thread-parameter — Chez spelling; Gambit has no such name (probed
-;; 4.9.7). Plain make-parameter IS thread-aware here (G0 pin: parameters
-;; fork-inherit into SRFI-18 threads), which is the whole point of Chez's
-;; thread parameters, so the alias is faithful. rt-core's throw-site params
-;; (jolt-throw-cont/sitep) and print depth use it.
-(define (make-thread-parameter v) (make-parameter v))
-
 ;; virtual-register / set-virtual-register!: Chez's fixed per-thread slot
 ;; array (rt-core claims slots 2/3/4; seq.ss's claim path counts into 7).
 ;; Gambit has no equivalent, so each thread carries its own vector of slots in
 ;; its thread-specific field, made on first touch. That gives Chez's two
 ;; properties: a slot is this thread's alone, and a FRESH THREAD STARTS EVERY
-;; SLOT AT FIXNUM 0 -- nothing is inherited. A parameter per slot, which this
-;; used to be, has neither: a parameter fork-inherits into a SRFI-18 thread
-;; (the G0 pin, and the reason make-thread-parameter above is an alias), so a
-;; child started with its parent's value, which is the one thing a per-thread
-;; interrupt box or cache must never do. gambitcheck.ss pins the contract.
+;; SLOT AT FIXNUM 0 -- nothing is inherited. A parameter per slot has neither: a
+;; new thread shares its creator's cells (make-thread-parameter above), which a
+;; per-thread interrupt box or cache must never do. gambitcheck.ss pins the contract.
 (define (%vreg-slots)
   (let* ((t (current-thread)) (v (thread-specific t)))
     (if (vector? v)
@@ -961,31 +974,6 @@
     (if (and (pair? cap) (eq? (car cap) 'elements)) (cdr cap) (jolt-vector))))
 (define (jolt-throwable-backtrace-string v) #f)
 
-;; locks.ss's explicit acquire/release pair, for the paths that hold a mutex
-;; by hand across a dynamic-wind (regex.ss's pattern cache). Same shape as
-;; Chez's: (jolt-lock! mu) blocks, (jolt-lock! mu #f) tries and answers #f, and
-;; the lock count above moves with the mutex. Recursive like Chez's mutexes and
-;; jwm-call above: a re-lock by the holder counts up instead of deadlocking on
-;; SRFI-18's non-recursive mutex, and only the matching unlock releases it.
-(define %jolt-lock-depth (make-table test: eq? weak-keys: #t))
-(define jolt-lock!
-  (case-lambda
-    ((mu) (jolt-lock! mu #t))
-    ((mu block?)
-     (if (eq? (mutex-state mu) (current-thread))
-         (begin (table-set! %jolt-lock-depth mu (+ 1 (table-ref %jolt-lock-depth mu 1)))
-                (jolt-locks-enter!)
-                #t)
-         (let ((got (if block? (mutex-lock! mu) (mutex-lock! mu 0))))
-           (when got (table-set! %jolt-lock-depth mu 1) (jolt-locks-enter!))
-           got)))))
-(define (jolt-unlock! mu)
-  (let ((d (table-ref %jolt-lock-depth mu 1)))
-    (if (> d 1)
-        (table-set! %jolt-lock-depth mu (- d 1))
-        (begin (table-set! %jolt-lock-depth mu) (mutex-unlock! mu)))
-    (jolt-locks-exit!)))
-
 ;; str-trim — String.trim (java/natives-str.ss, which G2 excludes): chars at or
 ;; below space. rt-core.ss binds clojure.core/trim to it.
 (define (str-trim s)
@@ -1014,12 +1002,6 @@
                       (string-append "For input string: \"" str "\"")))
         v)))
 
-;; make-thread-parameter — a Chez PRIMITIVE (no .ss definition), absent on Gambit.
-;; compile-eval.ss's jolt-current-source / jolt-aot-capture* are thread parameters;
-;; a plain Gambit parameter covers the single-threaded boot (parameter/v protocol
-;; matches: (p) get, (p v) set).
-(define (make-thread-parameter v) (make-parameter v))
-
 ;; register-class-statics! — host-static.ss is in the G2-excluded java/ tree, but
 ;; compile-eval.ss registers the JVM-Compiler statics emulation (Compiler/LINE,
 ;; /COLUMN, /specials, /CHAR_MAP, /demunge) at its load time. Real minimal
@@ -1033,32 +1015,27 @@
           ((char=? (string-ref s i) #\.) (substring s (+ i 1) (string-length s)))
           (else (loop (- i 1))))))
 (define (register-class-statics! name members)
-  (let ((h (or (hashtable-ref class-statics-tbl name #f)
-               (hashtable-ref class-statics-tbl (short-class-name name) #f)
-               (make-hashtable string-hash string=?))))
+  (let* ((short (short-class-name name))
+         ;; the simple name's entry is the first class's of that name (short-class-owner!)
+         (shared? (or (string=? name short) (string=? (short-class-owner! name) name)))
+         (h (or (hashtable-ref class-statics-tbl name #f)
+                (and shared? (hashtable-ref class-statics-tbl short #f))
+                (make-hashtable string-hash string=?))))
     (hashtable-set! class-statics-tbl name h)
-    (unless (string=? name (short-class-name name))
-      (hashtable-set! class-statics-tbl (short-class-name name) h))
+    (when (and shared? (not (string=? name short)))
+      (hashtable-set! class-statics-tbl short h))
     (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members)))
 ;; The two are one procedure here. On Chez they differ only in whether the class
 ;; is also recorded as one the RUNTIME provides (host-static.ss), and the gambit
 ;; boot has no provider registry to ask — records-dispatch.ss's defrecord
 ;; `create` takes the merge, so the name has to exist.
 (define (class-statics-merge! name members) (register-class-statics! name members))
-;; A user type's own statics table, as host-static.ss keeps it on Chez: under
-;; its tag, never merged into what its simple name already holds.
-(define user-type-statics-tables (make-weak-eq-hashtable))
+;; A user type's own statics, as host-static.ss keeps them on Chez: under its tag
+;; alone.
 (define (user-type-statics-merge! tag members)
-  (let* ((short (short-class-name tag))
-         (h (or (hashtable-ref class-statics-tbl tag #f)
-                (let ((h (make-hashtable string-hash string=?)))
-                  (hashtable-set! user-type-statics-tables h #t)
-                  h)))
-         (sh (hashtable-ref class-statics-tbl short #f)))
+  (let ((h (or (hashtable-ref class-statics-tbl tag #f)
+               (make-hashtable string-hash string=?))))
     (hashtable-set! class-statics-tbl tag h)
-    (when (and (not (string=? short tag))
-               (or (not sh) (hashtable-ref user-type-statics-tables sh #f)))
-      (hashtable-set! class-statics-tbl short h))
     (for-each (lambda (p) (hashtable-set! h (car p) (cdr p))) members)))
 ;; Chez gives a checked member wrapper the arities of the procedure it wraps
 ;; (make-arity-wrapper-procedure), so a reflective arity probe sees the JVM's.
@@ -1078,14 +1055,13 @@
       (%gambit-gensym (string->symbol (car p)))
       (apply %gambit-gensym p)))
 
-(define-syntax fl=?
-  (syntax-rules () ((_ a ...) (fl= a ...))))
-;; The other R6RS flonum compares, for the cast fast path the back end emits
-;; on a proven double (fl>=? / fl<=? against the cast's window) and for the
-;; op registry's :dbl compares; Gambit spells them without the ?. These are
-;; PROCEDURES, not syntax like fl=? above: the emitted code reaches them
-;; through jolt-compile-eval's runtime eval, which cannot see a macro the
-;; compiled boot defined.
+;; The R6RS flonum compares, for the cast fast path the back end emits on a
+;; proven double (fl>=? / fl<=? against the cast's window) and for the op
+;; registry's :dbl compares; Gambit spells them without the ?. These are
+;; PROCEDURES, not syntax: the emitted code reaches them through
+;; jolt-compile-eval's runtime eval, which cannot see a macro the compiled boot
+;; defined (`make gambittwins` checks).
+(define (fl=? a b) (fl= a b))
 (define (fl<? a b) (fl< a b))
 (define (fl>? a b) (fl> a b))
 (define (fl<=? a b) (fl<= a b))

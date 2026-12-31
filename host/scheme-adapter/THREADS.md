@@ -68,18 +68,14 @@ concurrent progress raises `unsupported` rather than deadlocking or faking.
 
 ## Requirements pinned on THREADED targets (from the R4 site validation)
 
-1. **Thread-parameter inheritance**: a thread created by `fork-thread`
-   observes the CREATING thread's current values for every
-   `make-thread-parameter` parameter at fork time (Chez semantics). The
-   load-bearing dependent is `dyn-binding-stack` (dyn-binding.ss) — Clojure
-   binding conveyance into agent-worker forks, async callbacks, and the tap
-   delivery thread (concurrency.ss:530) relies on inheritance ALONE
-   (future/go/Thread.start forks re-install an explicit snapshot as well, so
-   they survive either model). The STM `*txn*` parameter, by contrast, is
-   explicitly cleared in 12 of the 13 fork bodies (the async timeout thread
-   deliberately doesn't — it runs no ref ops; verified inert), so it only
-   needs thread-local parameterize-able storage. An adapter over SRFI-18
-   must arrange inheritance explicitly if its native threads don't.
+1. **What a new thread starts with**: a parameter made by
+   `sa-make-fresh-parameter` is at its starting value in a new thread,
+   whatever the creating thread has set or bound, and one made by
+   `sa-make-inherited-parameter` is at the creating thread's current value.
+   `sa-call-with-adopted-thread`, which `fork-thread`'s wrapper
+   (lazy-bridge.ss) runs every thread's work in, is where an adapter arranges
+   it, in whichever way its threads need (CONTRACT.txt). What Clojure conveys
+   to a future, a send or a go block is an explicit snapshot.
 2. **Mutexes need not be recursive**: host code is written to never
    re-acquire a held mutex; a target may provide non-recursive mutexes.
    (Conversely: host code must KEEP that discipline — the portability gate's

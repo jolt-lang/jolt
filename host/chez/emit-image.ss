@@ -332,7 +332,8 @@
 ;; literal compiles in a `jolt build` the same as it does in an interpreted load.
 ;; #f (the default, and during the seed mint where loader.ss isn't loaded) is no
 ;; transform, so emit-image.ss carries no loader dependency.
-(define ei-emit-form-hook (make-parameter #f))
+(define ei-emit-form-hook
+  (sa-make-process-parameter #f "a build takes over the process, and its compile workers read it"))
 
 ;; Read every form of a namespace's source once — ns set for ::kw resolution, the
 ;; per-form hook (the data-reader rewrite under `jolt build`) applied, requires
@@ -374,8 +375,11 @@
 
 ;; (ns path) -> the file a load of path would read, or #f. The build installs this
 ;; (build.ss), so that the seed mint, which has no loader, never needs one.
-(define ei-load-file-resolver (make-parameter (lambda (ns path) #f)))
-(define ei-load-stack (make-parameter '()))   ; files being walked, for a cycle
+(define ei-load-file-resolver
+  (sa-make-process-parameter (lambda (ns path) #f) "a build takes over the process, and its compile workers read it"))
+;; the files being walked, for a cycle
+(define ei-load-stack
+  (sa-make-process-parameter '() "a build takes over the process, and its compile workers read it"))
 (define ei-load-noted (make-hashtable string-hash string=?))
 
 (define (ei-load-symbol? h)
@@ -654,7 +658,8 @@
 (define-record-type ei-form
   (fields node macro meta ctx source) (nongenerative jolt-ei-form-v1))
 ;; (ns-name forms emit) -> records, where EMIT is a thunk that makes them.
-(define ei-emit-cache (make-parameter (lambda (ns-name forms emit) (emit))))
+(define ei-emit-cache
+  (sa-make-process-parameter (lambda (ns-name forms emit) (emit)) "a build takes over the process, and its compile workers read it"))
 
 (define (ei-emit-ns-records ns-name src)
   (ei-publish-unit!)
@@ -735,6 +740,7 @@
         (cons "jolt.analyzer.diagnostics" "jolt-core/jolt/analyzer/diagnostics.clj")
         (cons "jolt.analyzer.hints" "jolt-core/jolt/analyzer/hints.clj")
         (cons "jolt.analyzer.tree" "jolt-core/jolt/analyzer/tree.clj")
+        (cons "jolt.analyzer.locals" "jolt-core/jolt/analyzer/locals.clj")
         (cons "jolt.analyzer.ffi" "jolt-core/jolt/analyzer/ffi.clj")
         (cons "jolt.analyzer.interop" "jolt-core/jolt/analyzer/interop.clj")
         (cons "jolt.analyzer.native" "jolt-core/jolt/analyzer/native.clj")

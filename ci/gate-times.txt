@@ -206,6 +206,7 @@ adaptercheck 1
 chunkscaling 1
 errorkinds 1
 gambitgencheck 1
+guardcheck 1
 ioerrno 1
 irvalidate 1
 lockcheck 1
@@ -234,6 +235,7 @@ hostprops 0
 manifestcheck 0
 mirrordrift 0
 mmepochcheck 0
+threadparamcheck 0
 noticecheck 0
 readmecheck 0
 regexdfacheck 0
