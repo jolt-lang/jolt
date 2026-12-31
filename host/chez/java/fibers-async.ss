@@ -157,6 +157,8 @@
 ;; primitive. Installed here, after both files are loaded; no channel op can
 ;; run before the boot finishes loading, so the hook is always live in use.
 (set! jolt-fiber-wake-fn sa-fiber-resume)
+;; and how a fiber that dies closes a go block's channel (fibers.ss jolt-fiber-dead!)
+(set! jolt-fiber-chan-finish (lambda (ch err) (go-chan-finish! ch err)))
 
 ;; --- R4: go on fibers, and alts! as a wait set (epic jolt-nvpr.5) -------------
 ;;
@@ -184,7 +186,7 @@
 (define (jolt-fiber-go-spawn thunk task?)
   (let ((w (ac-make 1 'fixed #f)))
     (go-chan-register! w)                     ; before the spawn — see async.ss
-    (sa-fiber-spawn
+    (jolt-fiber-spawn/chan
      (lambda ()
        (let ((r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))
          (if (car r)
@@ -202,7 +204,8 @@
                ;; jolt-fiber-dead! instead, which sets the same field.
                (jolt-fiber-error-set! (jolt-current-fiber) (cdr r))))
          ;; closes w, after publishing the outcome to the channel's monitors
-         (go-chan-finish! w (and (not (car r)) (cdr r))))))
+         (go-chan-finish! w (and (not (car r)) (cdr r)))))
+     w)
     (jolt-fiber-ensure-carrier!)
     w))
 

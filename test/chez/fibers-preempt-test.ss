@@ -845,6 +845,29 @@
   (ok "16. all fiber jolt-random-bytes results are distinct" (eqv? (hashtable-size dht) rng-total))
   (ok "16. no fiber jolt-random-bytes draw came back zeroed" (eqv? all-zero 0)))
 
+;; --- 17. a loop that holds a lock for most of each round still gives way -------
+;; A preemption that falls due under a lock is tried again some ticks later. At a fixed
+;; interval, a loop whose rounds take a divisor of it is found at the same place every
+;; time, and a fiber behind it never runs. Rounds of 5 to 59 ticks and a few more, only
+;; those few with nothing held; twenty million ticks are a couple of hundred thousand tries.
+(jolt-fiber-pool-reset!)
+(jolt-fiber-carrier-count-set! 1)
+(jolt-fiber-preempt-ticks-set! 1000)
+(define (rl-starves? held)
+  (let ((flag (box #f)) (gave-way? #f) (rounds (quotient 20000000 (fx+ held 3))))
+    (sa-fiber-spawn
+     (lambda ()
+       (let loop ((i 0))
+         (cond ((unbox flag) (set! gave-way? #t))
+               ((fx=? i rounds) (void))
+               (else (jolt-locks-enter!) (cw-spin held) (jolt-locks-exit!) (loop (fx+ i 1)))))))
+    (sa-fiber-spawn (lambda () (set-box! flag #t)))
+    (sa-fiber-run-all)
+    (not gave-way?)))
+(define rl-starved (filter rl-starves? (map (lambda (i) (+ i 5)) (iota 55))))
+(ok "17. a preemption refused under a lock lands in the end, whatever the loop's length"
+    (or (null? rl-starved) (begin (printf "  starved at ~s\n" rl-starved) #f)))
+
 (jolt-fiber-preempt-ticks-set! #f)
 (jolt-fiber-pool-reset!)
 
