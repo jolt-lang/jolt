@@ -6,7 +6,8 @@
             [jolt.analyzer.hints :refer [jvm-boolean-prim? hint-of init-proves-hint add-hint ahint-of
                                          sym-tag-class init-jclass add-jclass binding-jlocal
                                          binding-pcast add-jlocal static-invoke drop-shadowed
-                                         binding-unbox-kind prim-init-cast-kind prim-cast-node]]))
+                                         binding-unbox-kind prim-init-cast-kind prim-cast-node
+                                         jtag-node]]))
 
 ;; ---- the mutable fields of a deftype method ------------------------------------
 ;; The deftype macro binds a mutable field in the let around a method's body, as it
@@ -58,7 +59,7 @@
         init (if ak (coerce-node ak init0) init0)
         ;; a let nested in an argument types its locals from their inits,
         ;; not seeing the tag that types this one (hints.clj jvm-type)
-        init (if (get (form-sym-meta bsym) :tag) (assoc init :jtag true) init)
+        init (jtag-node ctx init (form-sym-meta bsym))
         uk (binding-unbox-kind ctx bsym init)
         pc (binding-pcast bsym pk)
         ;; an explicit hint wins; init-proves-hint only fills in where the
@@ -85,9 +86,13 @@
     (assoc-in env [:places nm] {:self self :at [(const field) (const index) (const n)] :binder bsym})))
 (defn place-of [env sym]
   (when (nil? (form-sym-ns sym)) (get (:places env) (form-sym-name sym))))
+;; A read has the type of the field's ^tag; the slot read of a primitive one has its
+;; type already (hints.clj core-helper-jtype).
 (defn read-place [ctx env place]
-  (static-invoke ctx (var-ref "clojure.core" "__deftype-mutable-slot")
-                 (into [(local (:self place))] (:at place)) env nil))
+  (let [m (form-sym-meta (:binder place))
+        node (static-invoke ctx (var-ref "clojure.core" "__deftype-mutable-slot")
+                            (into [(local (:self place))] (:at place)) env nil)]
+    (if (get m :jolt/prim-field) node (jtag-node ctx node m))))
 (defn write-place [place val-node]
   (invoke (var-ref "clojure.core" "__deftype-slot-set!")
           (conj (into [(local (:self place))] (:at place)) val-node)))

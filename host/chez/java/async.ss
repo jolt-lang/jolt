@@ -1,11 +1,10 @@
-;; async.ss — clojure.core.async channel primitives on real OS threads.
+;; async.ss — clojure.core.async channel primitives.
 ;;
-;; A `go` block is an OS thread and a channel is a Chez mutex+condition blocking
-;; queue: <! / >! are the blocking <!! / >!! (they "park" by blocking the thread),
-;; and work ANYWHERE — no CPS transform, no go-only restriction. Real parallelism,
-;; shared heap. This is a superset of the JVM model: it has no fixed go-block
-;; thread pool, no MAX-QUEUE-SIZE on pending ops, and parking ops are legal outside
-;; a go block. One OS thread per go block (fine for typical use).
+;; A channel is a queue under a Chez mutex, with a condition for the threads that wait
+;; on it and lists of handlers for everything else that does. The ops here block their
+;; thread; on a fiber, which is what a `go` block is unless *go-backend* says :thread,
+;; fibers-async.ss parks it instead. So <! and >! work ANYWHERE, in functions a go
+;; block calls and outside of one, which is a superset of the JVM model.
 ;;
 ;; Channel: an unbuffered channel is a rendezvous (the putter blocks until its
 ;; value is taken); a buffered (chan n) put blocks only when full; dropping/sliding
@@ -30,9 +29,17 @@
 (define (make-async-buffer n kind)
   (%make-async-buffer n kind (ac-qnew) (make-mutex)))
 (register-count-arm! async-buffer? (lambda (b) (vector-ref (async-buffer-items b) 2)))
-(define (jolt-async-buffer n)          (make-async-buffer n 'fixed))
-(define (jolt-async-dropping-buffer n) (make-async-buffer n 'dropping))
-(define (jolt-async-sliding-buffer n)  (make-async-buffer n 'sliding))
+(define (jolt-async-buffer n)
+  (unless (jolt-pos? n) (async-assert-failed "fixed buffers must have size > 0\n(pos? n)"))
+  (make-async-buffer (jolt-unbox-long n) 'fixed))
+(define (jolt-async-dropping-buffer n) (make-async-buffer (jolt-unbox-long n) 'dropping))
+(define (jolt-async-sliding-buffer n)  (make-async-buffer (jolt-unbox-long n) 'sliding))
+(define (async-assert-failed what)
+  (jolt-throw (jolt-host-throwable "java.lang.AssertionError" (string-append "Assert failed: " what))))
+;; A buffer of the program's own, anything chan is given that is neither a number nor
+;; one of these three, is used through impl.protocols/Buffer, under the channel's mutex.
+(define (own-buffer-call method . args)
+  (apply jolt-invoke (var-deref "clojure.core.async.impl.protocols" method) args))
 ;; the simple class name upstream's buffer of KIND has, #f for no buffer
 (define (ac-buffer-type kind)
   (case kind
@@ -40,7 +47,9 @@
     ((sliding) "SlidingBuffer") ((promise) "PromiseBuffer")
     (else #f)))
 (define (jolt-async-unblocking-buffer? b)
-  (if (and (async-buffer? b) (memq (async-buffer-kind b) '(dropping sliding promise))) #t #f))
+  (if (async-buffer? b)
+      (and (memq (async-buffer-kind b) '(dropping sliding promise)) #t)
+      (jolt-truthy? (jolt-satisfies? (var-deref "clojure.core.async.impl.protocols" "UnblockingBuffer") b))))
 
 ;; --- alt-handler: the ONE waiter notion (alts!, plus R3 fiber waiters) --------
 ;; A pending channel operation is a handler with active?/claim/commit semantics
@@ -67,7 +76,9 @@
 ;; the count (an append-to-a-list FIFO is O(n) per push and O(n) to measure).
 ;; Each entry is (value . box); box is #f for a buffered value or a 1-slot vector
 ;; for an unbuffered rendezvous put (set #t when taken, waking the putter).
-;; cap 0 + kind 'unbuffered = rendezvous; cap>0 with kind fixed/dropping/sliding.
+;; cap 0 + kind 'unbuffered or 'fixed = rendezvous; cap>0 with kind
+;; fixed/dropping/sliding. Under kind 'own items is not that vector but the program's
+;; own buffer, which the queue steps ask, and cap is 1.
 ;; takew counts threads parked in a blocking take (so a non-blocking offer! to an
 ;; unbuffered channel can tell a taker is waiting). alt-takers/alt-putters are
 ;; pending alt-handler registrations (alts! ops parked on this channel). xrf is the
@@ -222,23 +233,36 @@
       (begin (ac-cv-wait ch) #t)))
 
 (define (ac-qnew) (vector '() '() 0))
-(define (ac-qlen ch) (vector-ref (async-chan-items ch) 2))
-(define (ac-qempty? ch) (fx=? 0 (vector-ref (async-chan-items ch) 2)))
+(define-syntax ac-own-buffer?
+  (syntax-rules () ((_ ch) (not (vector? (async-chan-items ch))))))
+(define (ac-qlen ch)
+  (let ((q (async-chan-items ch))) (if (vector? q) (vector-ref q 2) (jolt-count q))))
+(define (ac-qempty? ch) (eqv? 0 (ac-qlen ch)))
+(define (ac-room? ch)                   ; for a value more, in a buffered channel
+  (let ((q (async-chan-items ch)))
+    (if (vector? q)
+        (< (vector-ref q 2) (async-chan-cap ch))
+        (not (jolt-truthy? (own-buffer-call "full?" q))))))
 (define (ac-qpush! ch entry)
   (let ((q (async-chan-items ch)))
-    (vector-set! q 1 (cons entry (vector-ref q 1)))
-    (vector-set! q 2 (fx+ 1 (vector-ref q 2)))))
+    (if (vector? q)
+        (begin (vector-set! q 1 (cons entry (vector-ref q 1)))
+               (vector-set! q 2 (fx+ 1 (vector-ref q 2))))
+        (own-buffer-call "add!*" q (car entry)))))
 (define (ac-qfront! q)                  ; ensure `out` is non-empty: out := reverse in
   (when (null? (vector-ref q 0))
     (vector-set! q 0 (reverse (vector-ref q 1)))
     (vector-set! q 1 '())))
 (define (ac-qpop! ch)
   (let ((q (async-chan-items ch)))
-    (ac-qfront! q)
-    (let ((out (vector-ref q 0)))
-      (vector-set! q 0 (cdr out))
-      (vector-set! q 2 (fx- (vector-ref q 2) 1))
-      (car out))))
+    (if (vector? q)
+        (begin
+          (ac-qfront! q)
+          (let ((out (vector-ref q 0)))
+            (vector-set! q 0 (cdr out))
+            (vector-set! q 2 (fx- (vector-ref q 2) 1))
+            (car out)))
+        (cons (own-buffer-call "remove!" q) #f))))
 (define (ac-qremove! ch entry)          ; retract a pending entry, by identity
   (let ((q (async-chan-items ch)))
     (cond ((memq entry (vector-ref q 0)) (vector-set! q 0 (remq entry (vector-ref q 0))))
@@ -253,9 +277,13 @@
 ;; enqueue honoring the buffer kind (used by the transducer step + buffered puts).
 (define (ac-buf-give! ch v)
   (case (async-chan-kind ch)
-    ((dropping) (when (< (ac-qlen ch) (async-chan-cap ch)) (ac-qpush! ch (cons v #f))))
-    ((sliding)  (when (>= (ac-qlen ch) (async-chan-cap ch)) (ac-qdrop-oldest! ch))
-                (ac-qpush! ch (cons v #f)))
+    ((dropping) (when (ac-room? ch) (ac-qpush! ch (cons v #f))))
+    ((sliding)  (if (eqv? (async-chan-cap ch) 0)
+                    ;; upstream looks for an oldest value to drop, and reports this
+                    (ac-callback! ac-slide-uncaught! (jolt-host-throwable "java.util.NoSuchElementException" jolt-nil) #t)
+                    (begin
+                      (when (= (ac-qlen ch) (async-chan-cap ch)) (ac-qdrop-oldest! ch))
+                      (ac-qpush! ch (cons v #f)))))
     ((promise)  (when (ac-qempty? ch) (ac-qpush! ch (cons v #f))))  ; first value stays
     (else       (ac-qpush! ch (cons v #f))))      ; fixed: caller ensured room
   (ac-notify! ch))
@@ -534,15 +562,14 @@
   (let loop ()
     (let ((progress #f))
       ;; Step 1: drain queue → alt-takers
-      (let ((q (async-chan-items ch)))
-        (let drain-takers ()
-          (when (and (fx>? (vector-ref q 2) 0) (pair? (async-chan-alt-takers ch)))
-            (let ((h (car (async-chan-alt-takers ch))))
-              (async-chan-alt-takers-set! ch (cdr (async-chan-alt-takers ch)))
-              (if (alt-claim! h)
-                  (begin (alt-deliver! h (ac-take-head! ch) ch) (set! progress #t))
-                  (set! progress #t)) ; dead registration — dropped
-              (drain-takers)))))
+      (let drain-takers ()
+        (when (and (pair? (async-chan-alt-takers ch)) (not (ac-qempty? ch)))
+          (let ((h (car (async-chan-alt-takers ch))))
+            (async-chan-alt-takers-set! ch (cdr (async-chan-alt-takers ch)))
+            (if (alt-claim! h)
+                (begin (alt-deliver! h (ac-take-head! ch) ch) (set! progress #t))
+                (set! progress #t)) ; dead registration — dropped
+            (drain-takers))))
       ;; Step 2: drain alt-putters → capacity
       (let drain-putters ()
         (when (pair? (async-chan-alt-putters ch))
@@ -552,11 +579,9 @@
               ;; can accept right now?
               ((case (async-chan-kind ch)
                  ((dropping sliding) #t)
-                 ((promise) (and (ac-qempty? ch) #t))
+                 ((promise) (ac-qempty? ch))
                  (else
-                  (if (> (async-chan-cap ch) 0)
-                      (< (ac-qlen ch) (async-chan-cap ch))
-                      (ac-thread-taker-free? ch))))
+                  (if (> (async-chan-cap ch) 0) (ac-room? ch) (ac-thread-taker-free? ch))))
                (async-chan-alt-putters-set! ch (cdr (async-chan-alt-putters ch)))
                (if (alt-claim! h)
                    (begin
@@ -622,15 +647,16 @@
 ;; A transducer is a jolt fn (xform); (xform add-rf) yields the channel's reducing
 ;; fn. add-rf: 0-arg init, 1-arg completion, 2-arg step (enqueue the output). A
 ;; `reduced` step result closes the channel.
-;; Whether a put waits for room when the buffer is full: only a fixed buffer's
-;; does. A dropping, sliding or promise buffer never fills from a put's point
-;; of view, with or without a transducer; treating one with a transducer as
+;; Whether a put waits for room when the buffer is full: a fixed buffer's does, and so
+;; does one of the program's own. A dropping, sliding or promise buffer never fills from
+;; a put's point of view, with or without a transducer; treating one with a transducer as
 ;; fixed made (chan (sliding-buffer 1) xf) keep its OLDEST value, with each
 ;; later put queued behind it, where the JVM slides. Named positively so a new
 ;; buffer kind is unbounded until it says otherwise.
 (define (ac-bounded? ch)
   (and (> (async-chan-cap ch) 0)
-       (eq? (async-chan-kind ch) 'fixed)))
+       (memq (async-chan-kind ch) '(fixed own))
+       #t))
 
 (define (ac-make-add-rf ch)
   (lambda args
@@ -671,26 +697,35 @@
 ;; channel's mutex is let go (async-dispatch.ss).
 (define (ac-owe-uncaught! e) (ac-callback! ac-xrf-uncaught! e #t))
 (define (ac-xrf-uncaught! e) (async-report-uncaught! "a channel's transducer" e))
+(define (ac-slide-uncaught! e) (async-report-uncaught! "a sliding buffer of size 0" e))
 
 (define (ac-make cap kind xrf) (make-async-chan (make-mutex) (jolt-make-cv) (ac-qnew) cap kind #f xrf 0 #f '() '() 0))
 (define (ac-make/exh cap kind exh buf)
   (make-async-chan (if (async-buffer? buf) (async-buffer-mu buf) (make-mutex))
-                   (jolt-make-cv) (if (async-buffer? buf) (async-buffer-items buf) (ac-qnew))
+                   (jolt-make-cv)
+                   (cond ((async-buffer? buf) (async-buffer-items buf)) ((eq? kind 'own) buf) (else (ac-qnew)))
                    cap kind #f #f 0 exh '() '() 0))
 
 ;; (chan) | (chan n) | (chan buf) | (chan n|buf xform) | (chan n|buf xform exh)
-(define (jolt-async-chan . args)
-  (let ((buf (if (pair? args) (car args) jolt-nil))
-        (xform (if (and (pair? args) (pair? (cdr args))) (cadr args) jolt-nil))
-        (exh (if (and (pair? args) (pair? (cdr args)) (pair? (cddr args))) (caddr args) jolt-nil)))
-    (let-values (((cap kind)
-                  (cond ((async-buffer? buf) (values (async-buffer-n buf) (async-buffer-kind buf)))
-                        ((and (number? buf) (> buf 0)) (values buf 'fixed))
-                        (else (values 0 'unbuffered)))))
-      (let ((ch (ac-make/exh cap kind (if (jolt-nil? exh) #f exh) buf)))
-        (unless (jolt-nil? xform)
-          (async-chan-xrf-set! ch (jolt-invoke xform (ac-make-add-rf ch))))
-        ch))))
+(define jolt-async-chan
+  (case-lambda
+    (() (ac-open jolt-nil jolt-nil jolt-nil))
+    ((buf) (ac-open buf jolt-nil jolt-nil))
+    ((buf xform) (ac-open buf xform jolt-nil))
+    ((buf xform exh) (ac-open buf xform exh))))
+(define (ac-open buf-or-n xform exh)
+  (when (and (jolt-truthy? xform) (not (jolt-truthy? buf-or-n)))
+    (async-assert-failed "buffer must be supplied when transducer is\nbuf-or-n"))
+  (let* ((exh (and (jolt-truthy? exh) exh))
+         (ch (if (and (fixnum? buf-or-n) (fx>? buf-or-n 0))
+                 (ac-make/exh buf-or-n 'fixed exh #f)
+                 (let ((buf (if (jolt-truthy? (jolt-number? buf-or-n)) (jolt-async-buffer buf-or-n) buf-or-n)))
+                   (cond ((async-buffer? buf) (ac-make/exh (async-buffer-n buf) (async-buffer-kind buf) exh buf))
+                         ((jolt-truthy? buf) (ac-make/exh 1 'own exh buf))
+                         (else (ac-make/exh 0 'unbuffered exh #f)))))))
+    (when (jolt-truthy? xform)
+      (async-chan-xrf-set! ch (jolt-invoke xform (ac-make-add-rf ch))))
+    ch))
 
 ;; close! (idempotent): mark closed, flush a stateful transducer's completion,
 ;; notify pending alt handlers, and wake everyone. ac-close! assumes the lock is
@@ -711,7 +746,8 @@
     (for-each (lambda (h) (when (alt-claim! h) (alt-deliver! h jolt-nil ch)))
               (async-chan-alt-takers ch))
     (async-chan-alt-takers-set! ch '())
-    (ac-broadcast! ch))
+    (ac-broadcast! ch)
+    (when (ac-own-buffer? ch) (own-buffer-call "close-buf!" (async-chan-items ch))))
   jolt-nil)
 
 ;; A closed transducer channel runs its completion once no put is pending: then
@@ -758,7 +794,7 @@
            ;; Fixed buffered with xform: room now applies the xform, else the put
            ;; parks and notify applies it once a take makes room. The xform step
            ;; may overfill transiently (e.g. mapcat); the NEXT put waits again.
-           (if (< (ac-qlen ch) (async-chan-cap ch))
+           (if (ac-room? ch)
                (let ((r (ac-xrf-step! ch v #f)))
                  (when (jolt-reduced? r) (ac-close! ch))
                  #t)
@@ -780,7 +816,7 @@
                      #t)
           (else
            (if (> (async-chan-cap ch) 0)
-               (if (< (ac-qlen ch) (async-chan-cap ch))        ; buffered fixed: room, or park
+               (if (ac-room? ch)        ; buffered fixed: room, or park
                    (begin (ac-qpush! ch (cons v #f)) (ac-notify! ch) #t)
                    (ac-park-putter! ch v))
                (let* ((box (vector #f)) (entry (cons v box))  ; unbuffered: rendezvous
@@ -890,8 +926,7 @@
   (async-check-put! v)
   (cond
     ((async-chan-closed? ch) 'closed)
-    ((async-chan-xrf ch) (if (and (ac-bounded? ch)
-                            (>= (ac-qlen ch) (async-chan-cap ch)))
+    ((async-chan-xrf ch) (if (and (ac-bounded? ch) (not (ac-room? ch)))
                        'full
                        (let ((r (ac-xrf-step! ch v #f)))
                          (when (jolt-reduced? r) (ac-close! ch)) 'ok)))
@@ -902,7 +937,7 @@
        (else
         (cond
           ((> (async-chan-cap ch) 0)
-           (if (< (ac-qlen ch) (async-chan-cap ch))
+           (if (ac-room? ch)
                (begin (ac-qpush! ch (cons v #f)) (ac-notify! ch) 'ok)
                'full))
           ;; a waiting taker makes the rendezvous possible: a fiber or alts!!
@@ -1218,9 +1253,9 @@
 ;; handing to an alt-taker, which a registration + notify pairs instead)
 (define (ac-put-room?/locked ch)
   (cond ((async-chan-xrf ch)
-         (not (and (ac-bounded? ch) (>= (ac-qlen ch) (async-chan-cap ch)))))
+         (or (not (ac-bounded? ch)) (ac-room? ch)))
         ((memq (async-chan-kind ch) '(dropping sliding promise)) #t)
-        ((> (async-chan-cap ch) 0) (< (ac-qlen ch) (async-chan-cap ch)))
+        ((> (async-chan-cap ch) 0) (ac-room? ch))
         (else (ac-thread-taker-free? ch))))
 (define (ac-port-put/handler! ch v fh)
   (async-check-put! v)
@@ -1538,16 +1573,19 @@
                  (and (not (eq? r ac-poll-empty)) (jolt-vector r ch))))))))
 ;; #f only when an op on PORT could not complete now. It reads one field at a
 ;; time, with or without the channel's mutex, so it may say #t for a port that
-;; is not ready (a taker already spoken for, a dead registration).
+;; is not ready (a taker already spoken for, a dead registration). The program's own
+;; buffer is asked under the mutex alone, so its channel may always be ready.
 (define (ac-alts-maybe-ready? port)
   (if (pvec? port)
       (let ((ch (pvec-nth-d port 0 jolt-nil)))
         (or (async-chan-closed? ch)
+            (ac-own-buffer? ch)
             (pair? (async-chan-alt-takers ch))
             (fx>? (async-chan-takew ch) 0)
             (and (or (async-chan-xrf ch) (not (eq? (async-chan-kind ch) 'unbuffered)))
                  (ac-put-room?/locked ch))))
       (or (pair? (async-chan-alt-putters port))
+          (ac-own-buffer? port)
           (not (ac-qempty? port))
           (async-chan-closed? port))))
 ;; A thread's handler for alts with :default, kept between calls: such an alts
@@ -1652,10 +1690,6 @@
                                        (jolt-vector (vector-ref mb 1) (vector-ref mb 2)))
                                 (begin (unregister!)
                                        (jolt-interrupted-throw! "alts!!")))))))
-                   ;; a port past MAX-QUEUE-SIZE: the JVM's assert throws out
-                   ;; of the alts. Its registrations so far are withdrawn first
-                   ;; (the JVM leaves them live); one that already completed
-                   ;; wins, and the alts answers it instead.
                    ;; a port past MAX-QUEUE-SIZE: upstream's assert throws out
                    ;; of the alts and leaves what it registered on earlier
                    ;; ports live, so a later op there still commits to it. A

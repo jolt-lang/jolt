@@ -631,7 +631,7 @@
 ;; load-bearing hint and decoration is visible in the source rather than only in
 ;; the emitted Scheme. Warning-level and opt-in: nothing about the compile changes.
 (def ^:private honoured-prim-tags
-  "^long ^double ^int ^doubles ^floats ^longs ^ints ^bytes ^objects")
+  "^long ^double ^int ^doubles ^floats ^longs ^ints ^shorts ^bytes ^chars ^booleans ^objects")
 (defn- report-dead-hints! [a node env]
   (run! (fn [pr]
           (swap! (get env :diags) conj

@@ -58,6 +58,11 @@
  "A token that starts like a number but is not one — `1a`, `08`, `0x2g`, `2r2`.
   A `NumberFormatException` on both runtimes."
 
+ :read/invalid-tagged-literal
+ "The text of an `#inst` that is no instant, or of a `#uuid` that is no UUID, in
+  source: `#inst \"2024-02-30\"`. A `RuntimeException` or an
+  `IllegalArgumentException` on both runtimes, with the JVM's message."
+
  :read/duplicate-key
  "The same key twice in a map literal, or the same element twice in a set
   literal. An IllegalArgumentException on both runtimes."

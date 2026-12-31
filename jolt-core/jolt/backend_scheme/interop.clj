@@ -138,21 +138,20 @@
 ;; generic path: they are not hot and the range checks are worth more than the
 ;; nanoseconds.
 ;;
-;; The 1-arg body is sb-piece, NOT render-piece, for exactly the reason the
-;; paragraph above gives: sb-piece is what the table's append arm calls, and it is
-;; where a char[] becomes its characters rather than "#object[[C]". Open-coding
-;; render-piece here meant a ^StringBuilder-tagged target got the rendering while an
-;; untyped one got the characters.
+;; The 1-arg body renders its argument with the converter the table's own append rows
+;; call: by name sb-piece, which takes a char[] for its characters, and for a call
+;; resolved to one overload (ENTRY) that one's.
 ;; LOCKED? is a StringBuffer (:sbuf): the same forms over the primitives that take
 ;; the buffer's monitor, since the JDK's StringBuffer methods are synchronized.
-(defn- sb-direct-emit [m argc t args locked?]
+(def ^:private sb-pieces {"append(Object)" "sb-object-piece" "append([C)" "sb-chars-piece"})
+(defn- sb-direct-emit [m entry argc t args locked?]
   (let [a0 (first args)
         [app st len ch] (if locked?
                           ["sb-append*!" "sb-str*" "sb-length*" "sb-char-at*"]
                           ["sb-append!" "sb-str" "sb-length/i" "sb-char-at"])]
     (cond
       (= m "append")    (when (= argc 1)
-                          (str "(begin (" app " " t " (sb-piece " a0 ")) " t ")"))
+                          (str "(begin (" app " " t " (" (get sb-pieces entry "sb-piece") " " a0 ")) " t ")"))
       (= m "toString")  (when (= argc 0) (str "(" st " " t ")"))
       (= m "length")    (when (= argc 0) (str "(->num (" len " " t "))"))
       (= m "isEmpty")   (when (= argc 0) (str "(fx=? (" len " " t ") 0)"))
@@ -179,14 +178,15 @@
   (str "(record-method-dispatch " t " " (chez-str-lit m)
        " (jolt-vector" (if (empty? args) "" (str " " (str/join " " args))) "))"))
 ;; What a :target-type stands for: the test of a value, the class, and the direct form
-;; of a method of it (m, receiver, args), or nil. The builders' primitives test the
-;; record themselves, so there the call only asks for nil.
+;; of a method of it (m, the overload the call resolved to or nil, receiver, args), or
+;; nil. The builders' primitives test the record themselves, so there the call only asks
+;; for nil.
 (def ^:private direct-receivers
   {:str ["string?" "java.lang.String"
-         (fn [m t args] (or (string-direct-emit m t args) (string-named-emit m t args)))]
-   :kw ["keyword-t?" "clojure.lang.Keyword" keyword-direct-emit]
-   :sb ["jolt-some?" "java.lang.StringBuilder" (fn [m t args] (sb-direct-emit m (count args) t args false))]
-   :sbuf ["jolt-some?" "java.lang.StringBuffer" (fn [m t args] (sb-direct-emit m (count args) t args true))]})
+         (fn [m _ t args] (or (string-direct-emit m t args) (string-named-emit m t args)))]
+   :kw ["keyword-t?" "clojure.lang.Keyword" (fn [m _ t args] (keyword-direct-emit m t args))]
+   :sb ["jolt-some?" "java.lang.StringBuilder" (fn [m entry t args] (sb-direct-emit m entry (count args) t args false))]
+   :sbuf ["jolt-some?" "java.lang.StringBuffer" (fn [m entry t args] (sb-direct-emit m entry (count args) t args true))]})
 ;; The methods in those forms that a class or interface above declares, with the test a
 ;; receiver of the direct form passes: the JVM casts to the declarer, so a value the hint
 ;; is wrong about has the method too, by name.
@@ -205,7 +205,7 @@
       (if (= "" binds) call (str "(let* (" binds ") " call ")")))))
 ;; The checked call of the direct FORM of M, on an operand receiver TT and operands AS.
 (defn- hinted-call-emit [node m [ok? cls form] tt as]
-  (when-let [f (form m tt as)]
+  (when-let [f (form m (:entry node) tt as)]
     (let [local (if (= :local (:op (:target node))) (:name (:target node)) "target")
           [ok? cls f] (if-let [[declarer direct?] (get inherited-direct [(:target-type node) m])]
                         ["jolt-some?" declarer
@@ -219,12 +219,12 @@
 (defn- hinted-receiver-emit [node m t args]
   (when-let [[_ _ form :as receiver] (get direct-receivers (:target-type node))]
     (if (= :const (:op (:target node)))
-      (form m t args)
+      (form m (:entry node) t args)
       (with-simple-operands (fn [i] (if (zero? i) "_ht$" "_ha$")) (into [t] args)
         (fn [[tt & as]] (hinted-call-emit node m receiver tt (vec as)))))))
 
 ;; A call resolved to the overload ENTRY of M, a row of the receiver's own
-;; (host-static.ss host-overload-name), of one to three arguments. Outside a
+;; (host-static.ss host-overload-name), of one to four arguments. Outside a
 ;; def's pool there is nowhere to keep a site, so the call makes its own.
 (defn- overload-site-emit [t m entry args]
   (let [site "(jolt-host-site-make)"]
@@ -335,7 +335,7 @@
   (let [direct (when chez? (hinted-receiver-emit node m t args))]
     (cond
       direct direct
-      ;; the Gambit host has no receiver with such a row
+      ;; the Gambit host has neither the lists nor the arrays these rows are about
       (and chez? (:entry node)) (overload-site-emit t m (:entry node) args)
       (and chez? (:int-entry node)) (int-overload-emit t m (:int-entry node) (first args))
       (supported-host-methods m)

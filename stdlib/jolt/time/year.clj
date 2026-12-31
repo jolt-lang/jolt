@@ -93,7 +93,7 @@
   {"of"    (fn [y] (year (u/->long y)))
    "now"   (fn [& args] (year (first (civil-now args))))
    "isLeap" (fn [y] (u/leap? (u/->long y)))
-   "parse" (fn [s & _] (year (parse-year (str s))))
+   "parse" (fn [s & _] (year (parse-year (u/text-arg s))))
    "MIN_VALUE" -999999999
    "MAX_VALUE" 999999999})
 
@@ -123,9 +123,10 @@
   (let [y (ym-year x)]
     (str (if (< (abs y) 1000) (u/pad4 y) (str y)) "-" (u/pad2 (ym-month x)))))
 
+(defn- ym-hash [x] (u/wrap-int (bit-xor (ym-year x) (* (ym-month x) (bit-shift-left 1 27)))))
 (impl/register-type! :jolt.time/year-month
   {:eq   (fn [a b] (= (ym-key a) (ym-key b)))
-   :hash (fn [x] (+ (* (ym-year x) 13) (ym-month x)))
+   :hash ym-hash
    :str  ym->string
    :cmp  ym-cmp
    :classes #{"java.time.YearMonth" "YearMonth"
@@ -154,13 +155,13 @@
    "isAfter"       (fn [x o] (pos? (ym-cmp x (impl/peer ym? x o))))
    "compareTo"     impl/compare-to
    "equals"        (fn [x o] (boolean (and (impl/jt? o) (ym? o) (= (ym-key x) (ym-key o)))))
-   "hashCode"      (fn [x] (+ (* (ym-year x) 13) (ym-month x)))
+   "hashCode"      ym-hash
    "toString"      ym->string})
 
 (statics! ["YearMonth" "java.time.YearMonth"]
   {"of"    (fn [y m] (ym-of (u/->long y) (e/month-num m)))
    "now"   (fn [& args] (let [[y m _] (civil-now args)] (year-month y m)))
-   "parse" (fn [s & _] (let [[y m] (parse-year-month (str s))] (year-month y m)))})
+   "parse" (fn [s & _] (let [[y m] (parse-year-month (u/text-arg s))] (year-month y m)))})
 
 ;; --- MonthDay ----------------------------------------------------------------
 
@@ -168,7 +169,7 @@
 (defn md-of
   "MonthDay.of: February has its 29th."
   [m d]
-  (u/check-field "MonthOfYear" 1 12 m)
+  (e/month m)
   (e/check-value "DAY_OF_MONTH" d)
   (when (> d (u/len-of-month 2000 m))
     (throw (jolt.host/throwable "java.time.DateTimeException"
@@ -180,9 +181,11 @@
 (defn md? [x] (= :jolt.time/month-day (impl/type-of x)))
 (defn- md->string [x] (str "--" (u/pad2 (md-month x)) "-" (u/pad2 (md-day x))))
 
+(defn- md-hash [x] (+ (* (md-month x) 64) (md-day x)))
+(defn- md-with [x month] (month-day (e/month-val month) (min (md-day x) (u/len-of-month 2000 (e/month-val month)))))
 (impl/register-type! :jolt.time/month-day
   {:eq (fn [a b] (= [(md-month a) (md-day a)] [(md-month b) (md-day b)]))
-   :hash (fn [x] (+ (* (md-month x) 100) (md-day x)))
+   :hash md-hash
    :str md->string :cmp (fn [a b] (impl/first-nonzero (- (md-month a) (md-month b)) (- (md-day a) (md-day b))))
    :classes #{"java.time.MonthDay" "MonthDay" "java.time.temporal.TemporalAccessor" "TemporalAccessor"
               "java.time.temporal.TemporalAdjuster" "TemporalAdjuster" "java.lang.Comparable" "Comparable"}})
@@ -192,19 +195,17 @@
    "atYear" (fn [x y] (let [y (u/->long y)]
                         (check-year y)
                         (LocalDate/of y (md-month x) (min (md-day x) (u/len-of-month y (md-month x))))))
-   "withMonth" (fn [x m] (let [m (u/->long m)]
-                           (u/check-field "MonthOfYear" 1 12 m)
-                           (month-day m (min (md-day x) (u/len-of-month 2000 m)))))
-   "with" (fn [x m] (month-day (e/month-val m) (min (md-day x) (u/len-of-month 2000 (e/month-val m)))))
+   "withMonth" (fn [x m] (md-with x (e/month (u/->long m))))
+   "with" (fn [x m] (md-with x (impl/arg e/month? m "java.time.Month" "month")))
    "withDayOfMonth" (fn [x d] (md-of (md-month x) (u/->long d)))
    "isBefore" (fn [x o] (neg? (impl/compare-to x o)))
    "isAfter" (fn [x o] (pos? (impl/compare-to x o)))
    "isValidYear" (fn [x y] (<= (md-day x) (u/len-of-month (u/->long y) (md-month x))))
    "compareTo" impl/compare-to
    "equals" (fn [x o] (boolean (and (impl/jt? o) (md? o) (= (md-month x) (md-month o)) (= (md-day x) (md-day o)))))
-   "hashCode" (fn [x] (+ (* (md-month x) 100) (md-day x))) "toString" md->string})
+   "hashCode" md-hash "toString" md->string})
 
 (statics! ["MonthDay" "java.time.MonthDay"]
   {"of" (fn [m d] (md-of (e/month-num m) (u/->long d)))
-   "parse" (fn [s & _] (let [[m d] (parse-month-day (str s))] (month-day m d)))
+   "parse" (fn [s & _] (let [[m d] (parse-month-day (u/text-arg s))] (month-day m d)))
    "now" (fn [& args] (let [[_ m dd] (civil-now args)] (month-day m dd)))})

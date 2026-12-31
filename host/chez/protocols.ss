@@ -621,9 +621,9 @@
             (when (fx= epoch jch-graph-epoch)
               (hashtable-set! jch-tags-plus-cache name (cons epoch result))))
           result))))
-;; Is TAGS a list the class graph hands out and keeps — jch-tags' or
-;; jch-tags-plus' cached list for its own head — as opposed to one built for a
-;; single call (a record's cons onto its ancestry, a reify's, a named fn's)?
+;; Is TAGS a list the class graph hands out and keeps — jch-tags', jch-tags-plus',
+;; a fn class's or a library class's cached list for its own head — as opposed to one
+;; built for a single call (a record's cons onto its ancestry, a reify's)?
 ;; A per-call list is never the same object twice, so a cache keyed on the
 ;; object must not store it.
 (define (graph-owned-tags? tags)
@@ -633,7 +633,9 @@
              (let ((e (hashtable-ref jch-tags-plus-cache head #f)))
                (and e (eq? tags (cdr e))))
              (let ((e (hashtable-ref fn-class-tags-tbl head #f)))
-               (and e (eq? tags (cdr e))))))))
+               (and e (eq? tags (cdr e))))
+             (let ((e (hashtable-ref lib-class-tags-tbl head #f)))
+               (and e (eq? tags (vector-ref e 2))))))))
 ;; A fn class's dispatch tags: the class, then AFunction's ancestry. One list per
 ;; class (rebuilt when the class graph moves), so the memos keyed on the list
 ;; (resolve-memo, satisfies?'s) hit for every closure of a site. Read unlocked,
@@ -648,6 +650,34 @@
           (jolt-with-mutex jch-cache-mutex
             (hashtable-set! fn-class-tags-tbl cls (cons ge tags)))
           tags))))
+;; The dispatch tags of a value a library declared (__register-class!), whose class is CLS
+;; and which NAMES also name. The class leads, then what it inherits from, in the class
+;; graph's order: a protocol extended both to the class and to an interface of it goes to
+;; the class's impl, as on the JVM, in whatever order the names come. One list for as long
+;; as the names are equal, so the memos keyed on the list hit. Read unlocked, written
+;; under jch-cache-mutex: the jch-tags pattern.
+(define lib-class-tags-tbl (make-hashtable string-hash string=?))   ; CLS -> #(epoch NAMES tags)
+(define (lib-class-tags cls names)
+  (let ((e (hashtable-ref lib-class-tags-tbl cls #f)))
+    (if (and e (fx= (vector-ref e 0) jch-graph-epoch)
+             (let ((had (vector-ref e 1))) (or (eq? had names) (jolt=2 had names))))
+        (vector-ref e 2)
+        (let* ((ge jch-graph-epoch)
+               (tags (lib-class-tags-of cls (seq->list (jolt-seq names)))))
+          (jolt-with-mutex jch-cache-mutex
+            (hashtable-set! lib-class-tags-tbl cls (vector ge names tags)))
+          tags))))
+(define (lib-class-tags-of cls names)
+  (define (lacking tags) (remp (lambda (n) (member n tags)) names))
+  (if (null? (lacking (jch-tags cls)))
+      (jch-tags cls)
+      ;; NAMES says more than the graph does: every class in it counts as a super
+      (let* ((supers (jch-linearize (append (jch-direct-supers cls) (filter dotted-name? names))))
+             (tags (jch-spell-tags
+                     (if (string=? cls "java.lang.Object") supers (cons cls (remove-name cls supers)))))
+             (bare (lacking tags)))
+        (if (null? bare) tags (append (remove-name "Object" tags) bare '("Object"))))))
+(define (remove-name name names) (remp (lambda (n) (string=? n name)) names))
 
 ;; Cached host tag lists for the fixed builtin types, published as a single
 ;; (epoch . vector) pair so unlocked readers never observe a torn epoch/vector

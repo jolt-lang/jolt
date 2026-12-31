@@ -480,8 +480,10 @@ exactly equivalent to (pprint *1)."
                                  (next buffer)))]
     section))
 
+;; :intra-block-nl says that a section inside the block took more than a line, which
+;; breaks at the next :fill newline. A newline of the block itself starts a new section.
 (defn- update-nl-state [lb]
-  (reset! (:intra-block-nl lb) true)
+  (reset! (:intra-block-nl lb) false)
   (reset! (:done-nl lb) true)
   (loop [lb (:parent lb)]
     (when lb

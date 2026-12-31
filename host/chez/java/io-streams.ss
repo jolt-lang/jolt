@@ -1973,8 +1973,8 @@
 (define (stream-byte-port s)
   (if (in-stream? s) (in-stream-port s) (in-stream-source-port s)))
 ;; A charset argument to one of the constructors below: a name or a Charset.
-(define (ctor-charset? x)
-  (or (string? x) (and (jhost? x) (string=? (jhost-tag x) "charset"))))
+(define (ctor-charset? x)          ; a nil one finds the constructor and is refused inside it
+  (or (string? x) (jolt-nil? x) (and (jhost? x) (string=? (jhost-tag x) "charset"))))
 (define (path-of x) (project-relative (file-path-of x)))
 (define (src-bytevector x)   ; a byte[] or Chez bytevector -> bytevector
   (cond ((bytevector? x) x)
@@ -2942,12 +2942,17 @@
         (or (ps-slot self 4)
             (and (eq? (ps-kind self) 'process)
                  (jolt-truthy? (record-method-dispatch t "checkError" jolt-nil)))))))
+(define (ps-print! self piece newline?)
+  (let ((s (sink-text self (or piece ""))))
+    (if newline? (ps-emit-line self (string-append s "\n")) (ps-emit self s))))
 (register-host-methods! "print-stream"
   (list
-   (cons "print" (lambda (self x) (ps-emit self (sink-text self (print-piece x)))))
-   (cons "println" (lambda (self . xs)
-                     (ps-emit-line self (string-append (sink-text self (if (null? xs) "" (print-piece (car xs))))
-                                                       "\n"))))
+   (cons "print" (print-row ps-print! print-piece))
+   (cons "print(Object)" (print-row ps-print! print-object-piece))
+   (cons "print([C)" (print-row ps-print! (print-chars-piece "cbuf")))
+   (cons "println" (println-by-name ps-print!))
+   (cons "println(Object)" (println-row ps-print! print-object-piece))
+   (cons "println([C)" (println-row ps-print! (print-chars-piece "cbuf")))
    ;; printf and format are the same call, and both answer the stream
    (cons "printf" (lambda (self a . rest) (ps-format self a rest)))
    (cons "format" (lambda (self a . rest) (ps-format self a rest)))

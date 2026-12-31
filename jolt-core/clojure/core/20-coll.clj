@@ -62,7 +62,7 @@
 ;; Each argument is its own write, and the space between two is an
 ;; (.append *out* \space) — the calls the reference's pr makes, which a Writer
 ;; bound to *out* sees one by one. The newline is an append too.
-(defn pr [& xs]
+(defn ^:dynamic pr [& xs]
   (loop [s (seq xs)]
     (when s
       (__pr-out (first s))

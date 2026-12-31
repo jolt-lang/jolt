@@ -4,6 +4,7 @@
   are added with the generic temporal machinery."
   (:require [jolt.time.impl :as impl :refer [civil-from-days]]
             [jolt.time.util :as u]
+            [jolt.time.enums :as e]
             [jolt.time.local :as l]))
 
 (defn- statics! [names members]
@@ -22,6 +23,8 @@
 (defn- normalize [secs nanos]
   (duration (u/exact (+ secs (u/floor-div nanos nps))) (u/floor-mod nanos nps)))
 (defn dur-total-nanos [d] (+ (* (dur-secs d) nps) (dur-nanos d)))
+(defn- dur-arg "The nanos of D, an argument that takes a Duration." [d]
+  (dur-total-nanos (impl/arg dur? d "java.time.Duration" "duration")))
 (defn of-total-nanos [tn] (duration (u/exact (u/floor-div tn nps)) (u/floor-mod tn nps)))
 ;; what the JDK works out as a BigDecimal has an overflow of its own
 (defn- of-scaled-nanos [tn]
@@ -37,8 +40,7 @@
 (defn register-nanos! [type-kw f] (swap! nanos-fns assoc type-kw f))
 (defn nanos-fn "What reads the nanos of a value of TYPE-KW, or nil." [type-kw] (get @nanos-fns type-kw))
 (defn temporal-nanos [t]
-  (if-let [f (nanos-fn (impl/type-of t))] (f t)
-    (throw (ex-info "Duration/between: unsupported temporal" {:t t}))))
+  (if-let [f (nanos-fn (impl/type-of t))] (f t) (l/from-dte! "Instant" t)))
 
 (defn- dur-frac-digits [nano]
   (let [s9 (u/pad-left (str nano) 9)]
@@ -106,9 +108,6 @@
       :else (recur i (inc n) k (conj acc nil)))))
 (defn- parse-amount-fail! [text msg]
   (throw (u/parse-exception (str "Text cannot be parsed to a " msg))))
-(defn- amount-text [s]
-  (when (nil? s) (throw (NullPointerException. "text")))
-  (str s))
 (defn- amount-start
   "[negative? index] past the sign and the P, or nil."
   [s len]
@@ -143,9 +142,23 @@
            (of-total-nanos (if neg (- total) total))
            (catch ArithmeticException _ (parse-amount-fail! s "Duration: overflow"))))))
 
+;; TemporalAmount: what a Duration or a Period is taken from. AMOUNTS holds the pairs of
+;; unit and count an amount is made of.
+(defn- amounts [amt]
+  (let [amt (impl/arg #(instance? java.time.temporal.TemporalAmount %) amt "java.time.temporal.TemporalAmount" "amount")]
+    (map (fn [unit] [unit (.get amt unit)]) (.getUnits amt))))
+(defn- dur-from [amt]
+  (if (dur? amt) amt (reduce (fn [d [unit n]] (dur-plus-units d (u/->long n) unit)) (duration 0 0) (amounts amt))))
+
+(def ^:private seconds-per-day 86400)
+(defn- dur-truncated [d unit]
+  (let [nanos (l/truncation-nanos unit)
+        nod (+ (* (rem (dur-secs d) seconds-per-day) nps) (dur-nanos d))]
+    (of-total-nanos (+ (dur-total-nanos d) (- (* (quot nod nanos) nanos) nod)))))
+(defn- dur-hash [d] (u/secs-nanos-hash (dur-secs d) (dur-nanos d)))
 (impl/register-type! :jolt.time/duration
   {:eq   (fn [a b] (= (dur-total-nanos a) (dur-total-nanos b)))
-   :hash (fn [d] (hash (dur-total-nanos d)))
+   :hash dur-hash
    :str  (fn [d] (dur->string (dur-secs d) (dur-nanos d)))
    :cmp  (fn [a b] (impl/secs-nanos-cmp (dur-total-nanos a) (dur-total-nanos b)))
    :classes #{"java.time.Duration" "Duration"
@@ -157,11 +170,19 @@
    "toDays" (fn [d] (quot (dur-secs d) 86400))
    "toHours" (fn [d] (quot (dur-secs d) 3600))
    "toMinutes" (fn [d] (quot (dur-secs d) 60))
+   "toSeconds" dur-secs
    "toMillis" (fn [d] (u/exact (quot (dur-total-nanos d) 1000000)))
    "toNanos" (fn [d] (u/exact (dur-total-nanos d)))
-   "plus" (fn ([d o] (of-total-nanos (+ (dur-total-nanos d) (dur-total-nanos o))))
+   "toDaysPart" (fn [d] (quot (dur-secs d) seconds-per-day))
+   "toHoursPart" (fn [d] (rem (quot (dur-secs d) 3600) 24))
+   "toMinutesPart" (fn [d] (rem (quot (dur-secs d) 60) 60))
+   "toSecondsPart" (fn [d] (rem (dur-secs d) 60))
+   "toMillisPart" (fn [d] (quot (dur-nanos d) 1000000))
+   "toNanosPart" dur-nanos
+   "truncatedTo" dur-truncated
+   "plus" (fn ([d o] (of-total-nanos (+ (dur-total-nanos d) (dur-arg o))))
               ([d n unit] (dur-plus-units d (u/->long n) unit)))
-   "minus" (fn ([d o] (of-total-nanos (- (dur-total-nanos d) (dur-total-nanos o))))
+   "minus" (fn ([d o] (of-total-nanos (- (dur-total-nanos d) (dur-arg o))))
                ([d n unit] (dur-plus-units d (- (u/->long n)) unit)))
    "plusDays" (fn [d n] (of-total-nanos (+ (dur-total-nanos d) (* (u/exact (* (u/->long n) 86400)) nps))))
    "plusHours" (fn [d n] (of-total-nanos (+ (dur-total-nanos d) (* (u/exact (* (u/->long n) 3600)) nps))))
@@ -180,12 +201,13 @@
    "negated" (fn [d] (of-scaled-nanos (- (dur-total-nanos d))))
    "abs" (fn [d] (of-scaled-nanos (abs (dur-total-nanos d))))
    "withSeconds" (fn [d s] (normalize (u/->long s) (dur-nanos d)))
-   "withNanos" (fn [d na] (normalize (dur-secs d) (u/->long na)))
+   "withNanos" (fn [d na] (duration (dur-secs d) (e/check-value "NANO_OF_SECOND" (u/->long na))))
    "isZero" (fn [d] (and (zero? (dur-secs d)) (zero? (dur-nanos d))))
-   "isNegative" (fn [d] (neg? (dur-total-nanos d)))
+   "isNegative" (fn [d] (neg? (dur-secs d)))
+   "isPositive" (fn [d] (pos? (dur-total-nanos d)))
    "compareTo" impl/compare-to
    "equals" (fn [d o] (boolean (and (impl/jt? o) (dur? o) (= (dur-total-nanos d) (dur-total-nanos o)))))
-   "hashCode" (fn [d] (hash (dur-total-nanos d)))
+   "hashCode" dur-hash
    "toString" (fn [d] (dur->string (dur-secs d) (dur-nanos d)))})
 
 (statics! ["Duration" "java.time.Duration"]
@@ -197,7 +219,8 @@
    "ofSeconds" (fn ([s] (normalize (u/->long s) 0)) ([s na] (normalize (u/->long s) (u/->long na))))
    "ofMillis" (fn [n] (of-total-nanos (* (u/->long n) 1000000)))
    "ofNanos" (fn [n] (of-total-nanos (u/->long n)))
-   "parse" (fn [s] (parse-iso-duration (amount-text s)))})
+   "from" dur-from
+   "parse" (fn [s] (parse-iso-duration (u/text-arg s)))})
 
 ;; --- Period ------------------------------------------------------------------
 
@@ -215,9 +238,22 @@
       (str "P" (when-not (zero? y) (str y "Y")) (when-not (zero? m) (str m "M"))
            (when-not (zero? d) (str d "D"))))))
 
+(defn- period-from [amt]
+  (if (per? amt)
+    amt
+    (loop [[[unit n] & more :as as] (amounts amt) y 0 m 0 d 0]
+      (if (empty? as)
+        (period y m d)
+        (case (l/unit-name unit)
+          "YEARS"  (recur more n m d)
+          "MONTHS" (recur more y n d)
+          "DAYS"   (recur more y m n)
+          (throw (jolt.host/throwable "java.time.DateTimeException"
+                                      (str "Unit must be Years, Months or Days, but was " unit))))))))
+
 (defn per-between [a b]
-  (let [[y1 m1 d1] (civil-from-days (l/ld-epoch-day a))
-        [y2 m2 d2] (civil-from-days (l/ld-epoch-day b))
+  (let [[y1 m1 d1] (civil-from-days (l/date-arg a))
+        [y2 m2 d2] (civil-from-days (l/date-arg b))
         months (- (+ (* y2 12) m2) (+ (* y1 12) m1))
         days (- d2 d1)
         ;; days on the other side of zero borrow a month: counted from A's day in the
@@ -264,9 +300,13 @@
                 3 (recur j 3 y m n2 d -1 0)
                 (recur j 4 y m w n2 -1 0)))))))))
 
+(defn- rotate-left "Integer.rotateLeft of N by K." [n k]
+  (let [n (bit-and n 0xFFFFFFFF)] (bit-or (* n (bit-shift-left 1 k)) (bit-shift-right n (- 32 k)))))
+(defn- per-hash [p]
+  (u/wrap-int (+ (per-years p) (rotate-left (per-months p) 8) (rotate-left (per-days p) 16))))
 (impl/register-type! :jolt.time/period
   {:eq   (fn [a b] (and (= (per-years a) (per-years b)) (= (per-months a) (per-months b)) (= (per-days a) (per-days b))))
-   :hash (fn [p] (+ (per-years p) (bit-shift-left (per-months p) 8) (bit-shift-left (per-days p) 16)))
+   :hash per-hash
    :str  per->string
    :cmp  nil
    :classes #{"java.time.Period" "Period"
@@ -285,8 +325,10 @@
    "withYears" (fn [p n] (period (u/->long n) (per-months p) (per-days p)))
    "withMonths" (fn [p n] (period (per-years p) (u/->long n) (per-days p)))
    "withDays" (fn [p n] (period (per-years p) (per-months p) (u/->long n)))
-   "plus" (fn [p o] (period (+ (per-years p) (per-years o)) (+ (per-months p) (per-months o)) (+ (per-days p) (per-days o))))
-   "minus" (fn [p o] (period (- (per-years p) (per-years o)) (- (per-months p) (per-months o)) (- (per-days p) (per-days o))))
+   "plus" (fn [p o] (let [o (period-from o)]
+                      (period (+ (per-years p) (per-years o)) (+ (per-months p) (per-months o)) (+ (per-days p) (per-days o)))))
+   "minus" (fn [p o] (let [o (period-from o)]
+                       (period (- (per-years p) (per-years o)) (- (per-months p) (per-months o)) (- (per-days p) (per-days o)))))
    "multipliedBy" (fn [p n] (period (* (per-years p) (u/->long n)) (* (per-months p) (u/->long n)) (* (per-days p) (u/->long n))))
    "negated" (fn [p] (period (- (per-years p)) (- (per-months p)) (- (per-days p))))
    "normalized" (fn [p] (let [tm (+ (* (per-years p) 12) (per-months p))]
@@ -295,7 +337,7 @@
    "isNegative" (fn [p] (or (neg? (per-years p)) (neg? (per-months p)) (neg? (per-days p))))
    "equals" (fn [p o] (boolean (and (impl/jt? o) (per? o) (= (per-years p) (per-years o))
                                      (= (per-months p) (per-months o)) (= (per-days p) (per-days o)))))
-   "hashCode" (fn [p] (+ (per-years p) (bit-shift-left (per-months p) 8) (bit-shift-left (per-days p) 16)))
+   "hashCode" per-hash
    "toString" per->string})
 
 (statics! ["Period" "java.time.Period"]
@@ -305,5 +347,6 @@
    "ofMonths" (fn [m] (period 0 (u/->long m) 0))
    "ofWeeks" (fn [w] (period 0 0 (* 7 (u/->long w))))
    "ofDays" (fn [d] (period 0 0 (u/->long d)))
-   "between" (fn [a b] (per-between a b))
-   "parse" (fn [s] (parse-iso-period (amount-text s)))})
+   "between" per-between
+   "from" period-from
+   "parse" (fn [s] (parse-iso-period (u/text-arg s)))})

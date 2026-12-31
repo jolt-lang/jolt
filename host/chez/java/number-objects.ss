@@ -77,7 +77,8 @@
 (register-num-arm! 'long-cast-slow
   (lambda (prev)
     (lambda (x)
-      (cond ((atomic-number? x) (atomic-number-value x))
+      (cond ((jbigdec? x) (prev x))     ; the usual one here: spare it the two questions
+            ((atomic-number? x) (atomic-number-value x))
             ((number-proxy-big-integer? x) (jolt-long-cast (reify-delegate x)))
             (else (prev x))))))
 (register-num-arm! 'cast-truncate-slow
@@ -108,7 +109,7 @@
             ((fx=? bits 64) (number-proxy-long x))
             (else (number-proxy-call x "intValue" jolt-unchecked-int))))))
 
-;; = and compare between two Numbers. = is by value and category, one of these being
+;; = between two Numbers. It is by value and category, one of these being
 ;; an integer whatever it meets, so its longValue or, beside a BigInt, a BigInteger's
 ;; own value; against anything else it is the object's own equals.
 (define (number-object-integer x other)
@@ -117,8 +118,6 @@
   (and (or (number-object? a) (number-object? b)) (jolt-number? a) (jolt-number? b)))
 (register-eq-arm! number-object-pair?
   (lambda (a b) (or (eq? a b) (jolt=2 (number-object-integer a b) (number-object-integer b a)))))
-(register-compare-arm! number-object-pair?
-  (lambda (a b) (jolt-compare (number-object-operand a b) (number-object-operand b a))))
 ;; hash is the object's hashCode: a proxy's own, that of the value a proxy of BigInteger
 ;; or BigDecimal was built with, else Object's, so a hash map finds an atomic it holds
 ;; after the value has changed. Registered because a type with an = arm no longer

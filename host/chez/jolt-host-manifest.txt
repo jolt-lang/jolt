@@ -124,6 +124,7 @@ files-digest
 final-class-name
 final-field?
 find-var
+intern-var
 fn-form-parse
 form-bigdec-source
 form-bigdec-value-source

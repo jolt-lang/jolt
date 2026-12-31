@@ -49,8 +49,9 @@
                                                resolve-error as-analysis-diagnostic
                                                current-form-position deny-private
                                                deny-macro-value check-def-form]]
-            [jolt.analyzer.hints :refer [fn-name+defn-var recur-prim-args add-hint tag->nkind
-                                         tag-class add-jclass loop-boolean-prims set-field-node
+            [jolt.analyzer.hints :refer [fn-name+defn-var baked-def-name def-tag-meta
+                                         recur-prim-args add-hint tag->nkind jtag-node
+                                         add-jclass loop-boolean-prims set-field-node
                                          add-jlocal loop-body note-recur! *jmemo* jmemo
                                          host-call-resolution field-read-member static-invoke
                                          host-call-target-class stamp-prim-ret with-ret-nhint
@@ -640,7 +641,8 @@
 ;; result of (f), ^{:a some-fn} stores the fn value. Build an IR map that evaluates
 ;; each value at def time. A resolved :tag class name becomes the Class object
 ;; (jolt.host/jolt-class-for), as the JVM stores the Class itself in var meta;
-;; primitive hints like `double` stay quoted symbols. nil when there's no
+;; primitive hints like `double` stay quoted symbols, and a :tag written as a call,
+;; ^{:tag 'String}, is evaluated like any other value. nil when there's no
 ;; metadata, so a plain def keeps the cheap static path.
 (defn- def-meta-expr [ctx base env]
   (when (pos? (count base))
@@ -657,7 +659,7 @@
                          (cond (= k :arglists) (quote-node (le/unquote-form v))
                                (and (= k :tag) (string? v))
                                (invoke (var-ref "jolt.host" "jolt-class-for") [(const v)])
-                               (= k :tag) (quote-node v)
+                               (and (= k :tag) (not (form-list? v))) (quote-node v)
                                :else (analyze ctx v env))]))
                     (seq base)))))
 
@@ -700,38 +702,30 @@
 
 (defn- analyze-def [ctx items env]
   (check-def-form items)
-  (let [name-sym (nth items 1)]
+  (let [name-sym (nth items 1)
+        nm (form-sym-name name-sym)
+        cur (compile-ns ctx)
+        ;; (def name docstring value): docstring is form 2, value form 3, else the
+        ;; docstring is taken as the value.
+        has-doc (and (> (count items) 3) (string? (nth items 2)))
+        base0 (or (form-sym-meta name-sym) {})
+        base-meta (def-tag-meta ctx base0)
+        node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
+    (host-intern! ctx cur nm (some-> (:arglists base0) le/unquote-form))
     (if (< (count items) 3)
-      ;; (def name) with no init (declare): intern + reserve the cell so a forward
-      ;; reference resolves; the back end keys on :no-init.
-      (let [nm (form-sym-name name-sym) cur (compile-ns ctx)]
-        (host-intern! ctx cur nm)
-        ;; keep the reader meta: (def ^:dynamic *x*) must be bindable before
-        ;; its root is set (the backend emits set-var-meta! beside declare-var!).
-        {:op :def :ns cur :name nm :no-init true
-         :meta (or (form-sym-meta name-sym) {})})
-      ;; (def name docstring value): docstring is form 2, value form 3, else the
-      ;; docstring is taken as the value.
-      (let [nm (form-sym-name name-sym)
-            cur (compile-ns ctx)
-            has-doc (and (> (count items) 3) (string? (nth items 2)))
-            val-form (nth items (if has-doc 3 2))
-            base0 (or (form-sym-meta name-sym) {})
-            ;; resolve a ^Type hint to the name of the class it means in this
-            ;; namespace at def time, as the JVM compiler does (^String ->
-            ;; java.lang.String, ^Rec -> the ns's own); unknown hints pass.
-            ;; def-meta-expr turns the resolved name into the Class object at
-            ;; runtime (the JVM stores the Class itself in var meta).
-            tag (get base0 :tag)
-            tag-cls (when tag (tag-class ctx tag))
-            base-meta (if tag-cls (assoc base0 :tag tag-cls) base0)
-            node-meta (if has-doc (assoc base-meta :doc (nth items 2)) base-meta)]
-        (host-intern! ctx cur nm)
-        (let [init (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic))))
-              [init node-meta] (apply-ret-hint init node-meta tag env)
-              node (def-node cur nm init node-meta)
-              me (def-meta-expr ctx node-meta env)]
-          (if me (assoc node :meta-expr me) node))))))
+      ;; (def name) with no init (declare): the cell is reserved, so a forward
+      ;; reference resolves; the back end keys on :no-init, and emits set-var-meta!
+      ;; beside declare-var!: (def ^:dynamic *x*) must be bindable before its root is
+      ;; set.
+      (let [me (def-meta-expr ctx node-meta env)]
+        (cond-> {:op :def :ns cur :name nm :no-init true :meta node-meta}
+          me (assoc :meta-expr me)))
+      (let [val-form (nth items (if has-doc 3 2))
+            init (analyze ctx val-form (assoc env :def-name nm :def-dynamic? (boolean (get base0 :dynamic))))
+            [init node-meta] (apply-ret-hint init node-meta (get base0 :tag) env)
+            node (def-node cur nm init node-meta)
+            me (def-meta-expr ctx node-meta env)]
+        (if me (assoc node :meta-expr me) node)))))
 
 (defn- analyze-set-member [ctx ti thead val-node env]
   (cond
@@ -840,7 +834,10 @@
   (case (count items)
     1 (analysis-error :analyze/invalid-throw
                       "Too few arguments to throw, throw expects a single Throwable instance")
-    2 (throw-node (analyze ctx (nth items 1) env))
+    2 (let [node (throw-node (analyze ctx (nth items 1) env))
+            m (form-coll-meta form)]
+        ;; a case's own throw, for no clause matching, leaves its type to the clauses
+        (if (and (map? m) (get m :jolt/case)) (assoc node :jtag :recur) node))
     (analysis-error :analyze/invalid-throw
                     "Too many arguments to throw, throw expects a single Throwable instance"))))
 
@@ -1631,6 +1628,15 @@
             (or (form-position form) (current-form-position)))]
     (cond-> node (and (:line p) (:column p)) (assoc :eval-site (select-keys p [:line :column])))))
 
+;; A special form the analyzer handles itself. The reference reads the ^tag of a call
+;; and of a fn* (Compiler.tagOf), and drops the one on any other special form or on a
+;; macro call.
+(defn- analyze-special-list [ctx sf-name form items env]
+  (let [cenv (child-env ctx form env sf-name)
+        node (stamp-eval-site (analyze-special ctx sf-name form items cenv) form cenv sf-name)
+        node (stamp-def ctx env form node)]
+    (if (= sf-name "fn*") (jtag-node ctx node (form-coll-meta form)) node)))
+
 (defn- analyze-list* [ctx form env]
   (let [env (le/aot-eval-env env form) items (vec (form-elements form))]
     (if (zero? (count items))
@@ -1649,10 +1655,11 @@
             ;; a two-argument core not= or distinct? is (not (= a b))
             inl (core-rewrite ctx head opn core-inline (count items))]
         (cond
-          inl (analyze ctx (list (symbol "clojure.core" "not") (cons (symbol "clojure.core" "=") (rest items))) env)
+          inl (jtag-node ctx (analyze ctx (list (symbol "clojure.core" "not") (cons (symbol "clojure.core" "=") (rest items))) env)
+                         (form-coll-meta form))
           ;; *unchecked-math* rewrite, before macro/special dispatch (these are
           ;; ordinary core fns). The unchecked-* form re-analyzes normally.
-          unm (analyze ctx (unchecked-form unm (rest items)) env)
+          unm (jtag-node ctx (analyze ctx (unchecked-form unm (rest items)) env) (form-coll-meta form))
           ;; Canonical order (Clojure/CLJS analyze-seq): macroexpand FIRST, then
           ;; dispatch special forms / interop / invoke. A local shadows the macro.
           ;; A true special form is NOT shadowable by a same-named macro, matching
@@ -1669,14 +1676,14 @@
           ;; `if` does not change the meaning of (if …) in operator position, per
           ;; spec §3 and the reference. No (not shadowed) guard here.
           (and sf-name (contains? handled sf-name))
-            (let [cenv (child-env ctx form env sf-name)]
-              (stamp-def ctx env form (stamp-eval-site (analyze-special ctx sf-name form items cenv) form cenv sf-name)))
+            (analyze-special-list ctx sf-name form items env)
           :else
-            (let [env (child-env ctx form env nil)]
-              (stamp-eval-site (or (when-not shadowed (analyze-interop ctx head hname form items env))
-                                   (if cast
-                                     (analyze-cast ctx cast form items env)
-                                     (analyze-invoke ctx head form items env shadowed))) form env nil)))))))
+            (let [env (child-env ctx form env nil)
+                  node (or (when-not shadowed (analyze-interop ctx head hname form items env))
+                           (if cast
+                             (analyze-cast ctx cast form items env)
+                             (analyze-invoke ctx head form items env shadowed)))]
+              (jtag-node ctx (stamp-eval-site node form env nil) (form-coll-meta form))))))))
 
 ;; Record `form` as the innermost positioned form while its children are analyzed,
 ;; then put back whatever was there, so a completed sibling subtree cannot leave a
@@ -1841,12 +1848,6 @@
                                          (form-map-pairs form)))
         :else (set-node (mapv #(analyze ctx % env) (form-set-items form)))))))
 
-;; A form written with a ^tag: the JVM compiler types it by the tag, which jolt
-;; does not model for an argument's type (hints.clj jvm-type takes it as
-;; :unknown).
-(defn- jtag-node [node m]
-  (if (and (map? m) (get m :tag)) (assoc node :jtag true) node))
-
 (defn analyze
   ([ctx form]
    ;; One position box per compilation, over the catch too — as-analysis-diagnostic
@@ -1871,13 +1872,17 @@
        ;; Stamp the compile namespace on the TOP-LEVEL node so the back end can
        ;; gate anon-fn naming/registration on it even for a non-def form (a def
        ;; carries its own :ns). Invisible to emission unless read.
-       (assoc (analyze ctx (form-syntax-quote-expand ctx form) (assoc (empty-env) :top? true :cx :return))
-              :fnsrc-ns (compile-ns ctx))
+       (let [dn (baked-def-name form)]
+         (assoc (analyze ctx (form-syntax-quote-expand ctx form)
+                         (if dn
+                           (assoc (empty-env) :cx :eval :def-name dn)
+                           (assoc (empty-env) :top? true :cx :return)))
+                :fnsrc-ns (compile-ns ctx)))
        (catch Throwable e (throw (as-analysis-diagnostic e))))))
   ([ctx form env]
    (cond
      (form-literal? form) (const form)
-     (form-sym? form) (jtag-node (analyze-symbol ctx form env) (form-sym-meta form))
+     (form-sym? form) (jtag-node ctx (analyze-symbol ctx form env) (form-sym-meta form))
      (and (coll-form? form)
           (or (:top? env) (:def-name env) (not (contains? #{:expression :eval} (:cx env)))))
      ;; a collection's elements are expressions (:eval under :eval); at top
@@ -1885,5 +1890,5 @@
      (analyze ctx form (assoc (dissoc (if (:top? env) (top-eval-env ctx form env) env) :def-name)
                               :cx (if (and (not (:top? env)) (= :eval (:cx env))) :eval :expression)))
      (coll-form? form) (analyze-coll ctx form env)
-     (form-list? form) (jtag-node (analyze-list ctx form env) (form-coll-meta form))
+     (form-list? form) (analyze-list ctx form env)
      :else (analyze-leaf ctx form env))))

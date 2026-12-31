@@ -82,8 +82,8 @@
 
 ;; The arguments of X(byte[]) | X(byte[], int off, int len, int ...) as
 ;; (values bv off len more), where MORE holds the int arguments after LEN.
-;; X(ByteBuffer) is out of scope, so one argument that is not a byte[] or nil
-;; has no matching method. With more than one, every argument is cast, then the
+;; A method that takes a ByteBuffer as well looks for one first, so one argument
+;; that is not a byte[] or nil has no matching method. With more than one, every argument is cast, then the
 ;; null check and the range check run. NAME, when given, is the JDK's name for
 ;; the array parameter, which its NullPointerException message names; CRC32 and
 ;; Adler32 throw theirs with no message.
@@ -125,7 +125,8 @@
 ;;
 ;; update resolves its overloads as the method arguments section above says.
 ;; With one argument the argument picks the method: an integer is update(int), a
-;; byte[] is update(byte[]), nil is the ByteBuffer overload, and anything else
+;; byte[] is update(byte[]), a ByteBuffer or nil is update(ByteBuffer), which moves
+;; the buffer to its limit, and anything else
 ;; has no matching method. With three there is one method, update(byte[], int,
 ;; int) (zip-array-args). The reflector wraps a long past the int range; a call
 ;; the compiler resolved (a long literal picks update(int)) has already been
@@ -151,6 +152,10 @@
                   ((zip-byte-array? b)
                    (let ((bv (zip-bytes "update" b)))
                      (vector-set! st 0 (update (vector-ref st 0) bv 0 (bytevector-length bv)))))
+                  ((bb? b)
+                   (let ((bv (bb-remaining-bytes b)))
+                     (vector-set! st 0 (update (vector-ref st 0) bv 0 (bytevector-length bv)))
+                     (bb-pos! b (bb-limit b))))
                   (else (no-method-throw "update" self 1))))
                ((and (pair? (cdr rest)) (null? (cddr rest)))
                 (let-values (((bv off len more) (zip-array-args "update" self args)))
@@ -191,6 +196,18 @@
   (bb-bulk-set! b (bb-pos b) arr 0 n)
   (bb-pos! b (+ (bb-pos b) n))
   n)
+
+;; The dictionary setDictionary(byte[]), (byte[], off, len) or (ByteBuffer) names,
+;; in a bytevector of its own, and a thunk to call once zlib has taken it: a buffer
+;; is at its limit then. NIL1 is the message for a lone nil.
+(define (zip-dictionary-args self args nil1)
+  (if (and (pair? args) (null? (cdr args)) (bb? (car args)))
+      (let ((b (car args)))
+        (values (bb-remaining-bytes b) (lambda () (bb-pos! b (bb-limit b)))))
+      (let-values (((bv off len more) (zip-array-args "setDictionary" self args "dictionary" nil1)))
+        (let ((dict (make-bytevector len)))
+          (bytevector-copy! bv off dict 0 len)
+          (values dict void)))))
 
 ;; The input buffer's position after the engine consumed down to REMAINING
 ;; bytes of the array copied from it.

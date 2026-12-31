@@ -180,6 +180,7 @@
    "java.lang.Integer" #(int 5)
    "java.lang.Long" (constantly 5)
    "java.lang.Short" #(short 5)
+   "java.lang.String" (constantly "abc")
    "java.math.BigInteger" #(biginteger 100000000000000000000)
    "java.net.URI" #(java.net.URI. "http://example.invalid/x")
    "java.net.URL" #(java.net.URL. "http://example.invalid/x")
@@ -192,6 +193,7 @@
    "java.time.temporal.ChronoUnit" (constantly java.time.temporal.ChronoUnit/DAYS)
    "java.time.temporal.ValueRange" #(java.time.temporal.ValueRange/of 1 5)
    "java.util.Date" #(java.util.Date. 0)
+   "java.util.GregorianCalendar" #(java.util.GregorianCalendar. 2020 0 2)
    "java.util.Random" #(java.util.Random. 1)
    "java.util.UUID" #(java.util.UUID/randomUUID)
    "java.util.concurrent.atomic.AtomicBoolean" #(java.util.concurrent.atomic.AtomicBoolean. true)
@@ -265,6 +267,8 @@
    [["describeConstable" 0] ["resolveConstantDesc" 1]]
    "java.lang.Short"
    [["describeConstable" 0]]
+   "java.lang.String"
+   [["describeConstable" 0] ["resolveConstantDesc" 1] ["splitWithDelimiters" 2]]
    "java.math.BigInteger"
    [["add" 1] ["and" 1] ["andNot" 1] ["bitCount" 0] ["byteValueExact" 0] ["clearBit" 1]
     ["divide" 1] ["divideAndRemainder" 1] ["flipBit" 1] ["gcd" 1] ["getLowestSetBit" 0]
@@ -280,13 +284,9 @@
    "java.sql.Timestamp"
    [["clone" 0] ["setDate" 1] ["setHours" 1] ["setMinutes" 1] ["setMonth" 1]
     ["setNanos" 1] ["setSeconds" 1] ["setTime" 1] ["setYear" 1] ["toGMTString" 0]
-    ["toLocalDateTime" 0] ["toLocaleString" 0]]
+    ["toLocaleString" 0]]
    "java.time.DayOfWeek"
    [["describeConstable" 0] ["query" 1]]
-   "java.time.Duration"
-   [["isPositive" 0] ["toDaysPart" 0] ["toHoursPart" 0] ["toMillisPart" 0]
-    ["toMinutesPart" 0] ["toNanosPart" 0] ["toSeconds" 0] ["toSecondsPart" 0]
-    ["truncatedTo" 1]]
    "java.time.Month"
    [["describeConstable" 0] ["query" 1]]
    "java.time.Period"
@@ -298,6 +298,12 @@
    "java.util.Date"
    [["clone" 0] ["setDate" 1] ["setHours" 1] ["setMinutes" 1] ["setMonth" 1]
     ["setSeconds" 1] ["setTime" 1] ["setYear" 1] ["toGMTString" 0] ["toLocaleString" 0]]
+   ;; the names are locale data, and the settings a calendar would have to keep
+   "java.util.GregorianCalendar"
+   [["getDisplayName" 3] ["getDisplayNames" 3] ["getGreatestMinimum" 1]
+    ["getGregorianChange" 0] ["getLeastMaximum" 1] ["isSet" 1] ["setFirstDayOfWeek" 1]
+    ["setGregorianChange" 1] ["setLenient" 1] ["setMinimalDaysInFirstWeek" 1]
+    ["toZonedDateTime" 0]]
    "java.util.Random"
    [["doubles" 0 1 2 3] ["ints" 0 1 2 3] ["isDeprecated" 0] ["longs" 0 1 2 3]
     ["nextDouble" 1 2] ["nextExponential" 0] ["nextFloat" 1 2] ["nextGaussian" 2]
@@ -366,7 +372,7 @@
     (testing "every class marked complete has a sample"
       (is (= (set (keys samples))
              (disj (set (map :name (filter #(= :complete (:instance-dispatch %)) (:classes inv))))
-                   "java.lang.String" "java.math.BigDecimal"))))
+                   "java.math.BigDecimal"))))
     (testing "every class with rows of its own has one"
       (is (= [] (into [] (remove (merge samples partial-samples base-samples)) listed-by-hand))))
     (testing "the probe tells a method from a missing one"

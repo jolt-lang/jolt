@@ -435,8 +435,8 @@
 ;; (register-method-arm!) that nothing here lists, so there a method with no row is
 ;; unlisted, which is weaker. The java.time classes that the jolt-lang/time library adds
 ;; methods to (format, atZone, atOffset) stay out for that reason.
-;; test/chez/api-manifest-test.clj checks both halves for each of these but String and
-;; BigDecimal, whose own dispatch tables are read above.
+;; test/chez/api-manifest-test.clj checks both halves for each of these but BigDecimal,
+;; whose own dispatch table is read above.
 (define api-complete-instance-dispatch
   '("java.io.BufferedInputStream" "java.io.BufferedOutputStream"
     "java.io.BufferedReader" "java.io.BufferedWriter" "java.io.ByteArrayInputStream"
@@ -452,7 +452,7 @@
     "java.time.DayOfWeek" "java.time.Duration" "java.time.Month" "java.time.Period"
     "java.time.temporal.ChronoField" "java.time.temporal.ChronoUnit"
     "java.time.temporal.ValueRange"
-    "java.util.Date" "java.util.Random" "java.util.UUID"
+    "java.util.Date" "java.util.GregorianCalendar" "java.util.Random" "java.util.UUID"
     "java.util.concurrent.atomic.AtomicBoolean"
     "java.util.concurrent.atomic.AtomicInteger" "java.util.concurrent.atomic.AtomicLong"
     "java.util.concurrent.atomic.AtomicReference" "java.util.regex.Matcher"

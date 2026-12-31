@@ -413,6 +413,9 @@
                           ((self k old v) (if (ihm-contains-mapping? self k old) (begin (hashtable-set! (hm-tbl self) k v) #t) #f))))
         (cons "equals" ihm-equals?)
         (cons "hashCode" (lambda (self) (->num (int32-low (ihm-hash self)))))))
+;; the arm of every other java.util collection right behind this one: the files loaded
+;; since jutil-colls.ss add a score of them
+(eq-arm-first! jutil-equals?)
 (register-eq-arm! (lambda (a b) (or (ihm? a) (ihm? b)))
   (lambda (a b)
     (cond ((ihm? a) (ihm-equals? a b))
@@ -787,7 +790,7 @@
                   (jolt-seq (record-method-dispatch x "entrySet" jolt-nil))
                   (jolt-seq (iterator-cursor->seq (record-method-dispatch x "iterator" jolt-nil))))))
 (register-get-arm-last! (lambda (x) (eq? (abs-proxy-kind x) 'map))
-  (lambda (x k d) (if (jolt-truthy? (record-method-dispatch x "containsKey" (list->cseq (list k))))
+  (lambda (x k d) (if (or (jolt-nil? d) (jolt-truthy? (record-method-dispatch x "containsKey" (list->cseq (list k)))))
                       (record-method-dispatch x "get" (list->cseq (list k))) d)))
 (register-contains-arm-last! (lambda (x) (memq (abs-proxy-kind x) '(map set)))
   (lambda (x k) (jolt-truthy? (record-method-dispatch x (if (eq? (abs-proxy-kind x) 'map) "containsKey" "contains")
