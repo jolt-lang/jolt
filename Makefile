@@ -1986,6 +1986,7 @@ readmecheck:
 	 for f in CONTRIBUTING.md llms.txt; do \
 	   [ -f "$$f" ] || { echo "readmecheck: $$f is missing (README links to it)" >&2; exit 1; }; \
 	 done; \
+	 sh tools/readmeclaims.sh || exit 1; \
 	 echo "readmecheck: divergences end at byte $$end (ceiling $(README-DIFF-CEILING))"
 
 # PSL R1 portability lint gate: fails when a blocklisted Chez-only identifier
