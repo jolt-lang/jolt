@@ -506,7 +506,10 @@
             (jx-class! (car p) (cdr p) '("java.util.AbstractList" "java.util.RandomAccess" "java.io.Serializable"))
             (register-host-methods! (car p) jx-copies-methods)
             (jx-register! (car p) 'ralist jx-copies-elems jx-copies-n
-                          #f #f))
+                          #f #f)
+            ;; nCopies(Integer.MAX_VALUE, x) is a list like any other: read as asked for
+            (register-jutil-walk! (car p)
+              (lambda (l) (let ((x (jx-copies-x l))) (walk-index (lambda (i) x) 0 (jx-copies-n l))))))
           '(("jx-empty-list" . "java.util.Collections$EmptyList")
             ("jx-singleton-list" . "java.util.Collections$SingletonList")
             ("jx-copies-list" . "java.util.Collections$CopiesList")))
