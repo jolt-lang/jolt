@@ -10,7 +10,6 @@
   (:require [jolt.ir :refer [once-captures reduce-ir-children map-ir-children coerce-node thread-bindings letrec?
                               assoc-ir ann-ir keep-mapped keep-bindings keep-pair]]
             [jolt.host :refer [protocol-method-var?]]
-            [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.fold :refer [const-fold scalar-const? kw-callee? get-callee?]]
             [jolt.passes.types.annotations :refer [annotate-numeric-read str-prim-op]]
@@ -1205,6 +1204,21 @@
            :else (nth r 0))
      (assoc-ir node :expr (nth r 1))]))
 
+;; A load-time value's expression runs once, as the unit loads, outside the fn,
+;; loop and try it is written in and with none of their locals: it is inferred as a
+;; form of its own, so what it calls and builds counts as any caller's does, and an
+;; error in it is not one the try around the site catches.
+(defn- load-time-env [env]
+  (assoc env :self-name nil :self-key nil :self-params nil :own-name nil :own-key nil
+             :in-loop? false :loop-recurs nil :caught? false :summary-conditional? true))
+
+;; A throw and a load-time value: their :expr walked, no type of their own.
+(defn- infer-expr [node tenv env]
+  (let [r (if (= :load-time-value (get node :op))
+            (infer (get node :expr) {} (load-time-env env))
+            (infer (get node :expr) tenv env))]
+    [:any (assoc-ir node :expr (nd r))]))
+
 ;; (T. args...) constructs a record as (->T args...) does.
 (defn- infer-host-new [node tenv env]
   (let [ares (mapv (fn [a] (infer a tenv env)) (get node :args))]
@@ -1229,7 +1243,7 @@
     (:vector :set) (infer-items node tenv env)
     :if (infer-if node tenv env)
     :do (infer-do node tenv env)
-    :throw [:any (assoc-ir node :expr (nth (infer (get node :expr) tenv env) 1))]
+    (:throw :load-time-value) (infer-expr node tenv env)
     (:var :the-var :quote) (infer-name node env)
     :invoke (infer-invoke node tenv env)
     :let (infer-let node tenv env)
@@ -1318,25 +1332,6 @@
      (let [env (mk-env unit true strict?)]
        (infer node {} env)
        (vec @(get env :diags))))))
-
-;; A check's :error diagnostics are a compile error. The first one is the
-;; message and names the position; the rest are listed under it, so one compile
-;; reports every call in the form that can never succeed.
-(defn- pos-str [pos]
-  (if (and pos (:line pos)) (str (:line pos) ":" (or (:column pos) "?") ": ") ""))
-
-(defn raise-check-errors!
-  "Throw the positioned :analyze/type-error for the :error-level entries of
-  `diags` (a check-form result), if there are any; else nil."
-  [diags]
-  (let [errs (filterv (fn [d] (= :error (:level d))) diags)]
-    (when (seq errs)
-      (let [d (first errs)
-            msg (apply str (:msg d)
-                       (map (fn [e] (str "\n  also at " (pos-str (:pos e)) (:msg e))) (rest errs)))]
-        (throw (ex-info msg (diagnostic-data :analyze/type-error (:pos d)
-                                             {:jolt.error/errors
-                                              (mapv (fn [e] (select-keys e [:op :argpos :type :msg :pos])) errs)})))))))
 
 (defn infer-body
   "Type `body` under tenv (local-name -> type). Returns [ret-type node' calls],

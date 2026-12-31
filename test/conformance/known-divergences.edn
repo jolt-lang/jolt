@@ -2136,16 +2136,30 @@
            :jvm "\"héllo\""
            :jolt "\"h\""}
    :note "Without the flag both answer \"h\": \\w is ASCII on the JVM by default too. The Unicode CATEGORY names (\\p{L}, \\p{Nd} …) are Unicode on both regardless of the flag."}
+  ;; java.util.regex folds the characters of a literal run, a range and a back
+  ;; reference by the lower case of their upper case, and one character on its own
+  ;; only when it has two cases. \xDF has one: its capital, \x1E9E, has \xDF for a
+  ;; lower case, but \xDF's upper case is \xDF itself. So (?iu)\xDF alone refuses
+  ;; the capital that (?iu)a\xDF takes. jolt folds every character by one rule.
+  {:category :upstream-quirk
+   :behavior "(re-find #\"(?iu)ß\" \"ẞ\")"
+   :jvm "nil, though (re-find #\"(?iu)aß\" \"aẞ\") matches"
+   :jolt "\"ẞ\" — the same rule wherever the character stands"
+   :check {:expr "(re-find #\"(?iu)ß\" \"ẞ\")"
+           :jvm "nil"
+           :jolt "\"ẞ\""}
+   :note "The same for [ß] and ß+. It is the only character this happens to."}
   ;; Three java.util.regex escapes the JVM compiles and jolt refuses at
   ;; re-pattern, as a PatternSyntaxException whose message says why. Each
   ;; needs a table the substrate does not carry: \N{NAME} the Unicode character
   ;; names, \X the grapheme-cluster rules, and \p{IsScript} / \p{InBlock} the
-  ;; script and block tables (every general category, category group, POSIX,
-  ;; java* and binary-property name IS supported). Refused rather than
-  ;; approximated: before the syntax validator, \N{NULL} and \X quietly matched
-  ;; the letters N and X. A lone surrogate was a fourth until #1611; it now
-  ;; compiles to match nothing, which is exact over jolt strings (the entry
-  ;; after these).
+  ;; script and block tables. The general categories, the POSIX names and the
+  ;; binary properties are supported, except the ideographic and emoji ones and
+  ;; the java* names of mirroring and of identifiers, refused in the same way.
+  ;; Refused rather than approximated: before the syntax validator, \N{NULL} and
+  ;; \X quietly matched the letters N and X. A lone surrogate was a fourth until
+  ;; #1611; it now compiles to match nothing, which is exact over jolt strings
+  ;; (the entry after these).
   {:category :restrictive
    :behavior "(re-find (re-pattern \"\\\\N{SPACE}\") \" \")"
    :jvm "\" \" — \\N{NAME} is the named code point"

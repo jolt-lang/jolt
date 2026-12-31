@@ -92,7 +92,7 @@
                             "java.lang.ClassCastException"))))
     (cond
       ((i/o-file-does-not-exist-error? c) "java.io.FileNotFoundException")
-      ((i/o-error? c) "java.io.IOException")
+      ((or (i/o-error? c) (closed-port-fault? c)) "java.io.IOException")
       ((has? "out of memory") "java.lang.OutOfMemoryError")
       ((or (has? "is not a valid index") (has? "are not valid start/end indices") (has? "is out of range"))
        (cond ((memq who string-index-whos) "java.lang.StringIndexOutOfBoundsException")
@@ -144,6 +144,11 @@
          (and (string? m) (fault-template-has? m "failed on ~s: ")
               (list? irr) (= (length irr) 2) (port? (car irr)) (string? (cadr irr))
               (cadr irr)))))
+;; A read or a write on a closed port. The stream over it is closed then, so no stream
+;; method has to ask first.
+(define (closed-port-fault? c)
+  (and (message-condition? c)
+       (equal? (condition-message c) "not permitted on closed port ~s")))
 ;; A wrong-arity application, which Chez refuses at the callee's entry: the
 ;; irritants, the argument count and the procedure, or #f for another fault. The
 ;; fixed-arity invoke helpers (seq.ss jolt-invoke-tN) leave the check to Chez, so
@@ -227,6 +232,7 @@
         (array-index-fault-message c)
         (array-cast-miss-fault-message c)
         (port-errno-fault-message c)
+        (and (closed-port-fault? c) "Stream closed")
         (unbound-variable-fault-message c)
         (wrong-type-fault-message c)
         (condition->message-string c))))

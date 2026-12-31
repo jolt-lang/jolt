@@ -3,8 +3,7 @@
 ;; regex-dfa.ss redefines vendored irregex procedures with copies carrying marked
 ;; `jolt:` changes: nfa->dfa (a hashed seen-set and a work budget, #945) and the
 ;; DFA search pair irregex-search/matches + dfa-match/shortest (a cheap viability
-;; probe before each anchored retry, and a closure-free transition lookup, #1327),
-;; and cset-case-insensitive (a range folded by its letters, not its two ends).
+;; probe before each anchored retry, and a closure-free transition lookup, #1327).
 ;; A copy of vendored code is only safe while the original it was copied from is
 ;; still the original: bump vendor/irregex and upstream's fix or rewrite would be
 ;; shadowed by jolt's older copy, silently, with no build error anywhere.
@@ -22,7 +21,7 @@
 (define upstream-path "vendor/irregex/irregex.scm")
 (define override-path "host/chez/regex-dfa.ss")
 (define pin-path "host/chez/regex-dfa-upstream.scm")
-(define pinned-names '("nfa->dfa" "irregex-search/matches" "dfa-match/shortest" "cset-case-insensitive"))
+(define pinned-names '("nfa->dfa" "irregex-search/matches" "dfa-match/shortest"))
 
 (define (proc-datum path name)
   (let ((d (hashtable-ref (gs-top-procs path) name #f)))
@@ -48,8 +47,8 @@
       (display ";; Code from irregex, Copyright (c) 2005-2024 Alex Shinn, BSD-style license\n" p)
       (display ";; (licenses/BSD-irregex.txt).\n" p)
       (display ";;\n" p)
-      (display ";; irregex's own nfa->dfa, irregex-search/matches, dfa-match/shortest\n" p)
-      (display ";; and cset-case-insensitive, as of the currently checked-out\n" p)
+      (display ";; irregex's own nfa->dfa, irregex-search/matches and\n" p)
+      (display ";; dfa-match/shortest, as of the currently checked-out\n" p)
       (display ";; vendor/irregex. host/chez/regex-dfa.ss holds jolt's replacements,\n" p)
       (display ";; and `make regexdfacheck` fails when the two stop agreeing — see\n" p)
       (display ";; host/chez/regex-dfa-check.ss. Nothing loads this file.\n" p)

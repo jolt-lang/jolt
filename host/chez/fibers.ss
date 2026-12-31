@@ -104,8 +104,11 @@
           ;; one (#f otherwise). A kill escapes rather than raises, so no guard
           ;; -- no try/catch -- between the safe point and here sees it.
           (mutable exit-k)
-          (mutable edge-k))
-  (nongenerative jolt-fiber-v8))
+          (mutable edge-k)
+          ;; the channel a go block's fiber answers through, or #f: closed by
+          ;; jolt-fiber-dead! when the fiber ends without its body having done it.
+          (mutable chan))
+  (nongenerative jolt-fiber-v9))
 
 ;; --- the per-fiber dynamic slice ---------------------------------------------
 ;; R2 (jolt-nvpr.3). jolt's `binding` macro pushes by calling the
@@ -727,6 +730,10 @@
 ;; spawned inside a dosync cannot join the parent's transaction (ref-sets into
 ;; the parent's log would be committed by the parent, not the child).
 (define (sa-fiber-spawn thunk) (jolt-fiber-spawn* thunk #f #f))
+;; The same for a go block, whose reader waits on channel CH. The body closes it when
+;; it returns or throws; jolt-fiber-dead! does for a fiber that ends any other way.
+(define (jolt-fiber-spawn/chan thunk ch)
+  (jolt-fiber-spawn* thunk #f (lambda (f) (jolt-fiber-chan-set! f ch))))
 
 ;; F's interrupt box, made the first time it is needed. Only F's own code or a
 ;; spawn that binds a Thread object before F runs reaches here, so no two threads
@@ -759,7 +766,7 @@
                               (jolt-slice-ns-param)
                               #f
                               0)
-            c #f '() 0 #f #f 0 #f ibox #f #f #f #f)))
+            c #f '() 0 #f #f 0 #f ibox #f #f #f #f #f)))
     (when ibox (jolt-fiber-own-ibox! f ibox))
     (when before-run (before-run f))
     ;; listed before it can run, so it can't finish (and be unlisted) first
@@ -903,10 +910,18 @@
 ;; counters — run-gosm.ss asserts exact deltas on those, and a preemption is
 ;; neither kind of park.
 ;; The retry interval used when a preemption falls due at a moment it cannot be
-;; taken. Short, because the regions it waits on are short — measured ~55ns mean
-;; — so this lands the preemption just after the region instead of a whole
-;; quantum later.
-(define (jolt-fiber-preempt-retry-ticks) jolt-fiber-preempt-ticks-min)
+;; taken, or an error past a limit where it may not be thrown. Short, because the
+;; regions it waits on are short — measured ~55ns mean — so this lands the
+;; preemption just after the region instead of a whole quantum later. And never the
+;; same twice running: a loop takes the same number of ticks each time round, and
+;; one whose ticks divide a fixed interval was found at the very same place of it
+;; for ever, inside its `finally` edge say. 50 to 149, from a generator of its own
+;; so that no program's `rand` moves; a lost update between threads does no harm.
+(define jolt-retry-seed 1)
+(define (jolt-fiber-preempt-retry-ticks)
+  (let ((x (fxlogand (fx+ (fx* jolt-retry-seed 1103515245) 12345) #xfffffff)))
+    (set! jolt-retry-seed x)
+    (fx+ 50 (fxmodulo (fxsrl x 8) 100))))
 ;; The C-call chain this thread's drain started under (sa-foreign-call-chain).
 ;; A fiber running with any other chain is inside a foreign callback: C frames
 ;; sit on the carrier's stack under it, and switching away lets another fiber
@@ -924,6 +939,30 @@
 ;; reads #f, the base included, so the arm below never defers.
 (define jolt-foreign-call-chain
   (guard (e (#t (lambda () #f))) sa-foreign-call-chain))
+
+;; May this thread raise an error past a limit (rt.ss jolt-check-limits!) right here?
+;; The error is found at an event check, which is any procedure call, and that can be:
+;;   - under a counted lock or at a masked edge: the raise would skip the step that
+;;     lets go of what was just taken, or that lowers the count again;
+;;   - in the scheduler between two fibers, where no program's handler is there to
+;;     catch it and every fiber of the carrier needs the thread;
+;;   - after a fiber committed to a park and before its switch.
+;; There whoever asks must wait and ask again, through its slot of the tick scheduler,
+;; as the preempt handler does. In a foreign callback the answer is yes: a program's
+;; own code runs there, for as long as a GUI's main loop does.
+(define (jolt-may-throw-here?)
+  (and (fx=? 0 (jolt-locks-here))
+       (not (jolt-park-committed?))
+       (not (jolt-between-fibers?))))
+(define (jolt-between-fibers?) (and (not (jolt-current-fiber)) (jolt-on-carrier?)))
+;; Is this a fiber that has committed to a park, or was woken since, and has not made
+;; the switch ('parked and 'ready below)? A raise or an escape there would leave it
+;; running with a wake on its way.
+(define (jolt-park-committed?)
+  (let ((f (jolt-current-fiber)))
+    (and f (memq (jolt-fiber-state f) '(parked ready)) #t)))
+;; #t on a thread whose loop runs fibers, while it does.
+(define jolt-on-carrier? (sa-make-fresh-parameter #f))
 
 (define (jolt-fiber-preempt-handler)
   (let ((f (jolt-current-fiber)))
@@ -1428,38 +1467,46 @@
 ;; writes the field before it returns, so a fiber can reach 'done with an error
 ;; and the monitor has to see it.
 ;;
-;; The list is taken and cleared under the mutex so a monitor cannot fire twice,
-;; and the monitors themselves run OUTSIDE it: they are user code, they run on
-;; the dying fiber's carrier, and holding a lock across them would let one
-;; monitor deadlock every other fiber's registration. A monitor that raises is
-;; contained so it cannot stop the remaining ones or corrupt the completion —
-;; the fiber is already finishing and there is nowhere left to report to.
+;; Each monitor is taken off the list before it runs, so it cannot fire twice, and
+;; the monitors run OUTSIDE the mutex: they are user code, they run on the dying
+;; fiber's carrier, and holding a lock across them would let one monitor deadlock
+;; every other fiber's registration. A monitor that raises is contained so it
+;; cannot stop the remaining ones or corrupt the completion — the fiber is already
+;; finishing and there is nowhere left to report to.
+;;
+;; The caller has raised the lock count (jolt-fiber-done!, jolt-fiber-dead!), so no
+;; error of the runtime's own lands between two monitors and leaves the rest of them
+;; untold. Each monitor runs with the count let down, as the code it is. A second call
+;; for a fiber already finished, from the carrier's handler for a raise that got out of
+;; the first, goes on with the monitors that are left.
 (define (jolt-fiber-finish! f state err)
-  (let ((ms (jolt-with-mutex jolt-fiber-monitor-mu
-              (when err (jolt-fiber-error-set! f err))
-              (jolt-fiber-state-set! f state)
-              (set-box! jolt-fiber-live-finishes
-                        (fx+ (unbox jolt-fiber-live-finishes) 1))
-              (let ((ms (jolt-fiber-monitors f)))
-                (jolt-fiber-monitors-set! f '())
-                ms))))
-    ;; Read AFTER the lock, which is safe for the same reason it was safe to
-    ;; write inside it: the fiber is terminal now, this is the only thread that
-    ;; ever writes the field, and a jolt-fiber-monitor! that got in first took
-    ;; the list with it. So this is the value that call saw, or the one it would
-    ;; have seen.
-    (let ((out (jolt-fiber-error f)))
-      (let loop ((ms ms))
+  (jolt-with-mutex jolt-fiber-monitor-mu
+    (unless (memq (jolt-fiber-state f) '(done dead))
+      (when err (jolt-fiber-error-set! f err))
+      (jolt-fiber-state-set! f state)
+      (set-box! jolt-fiber-live-finishes
+                (fx+ (unbox jolt-fiber-live-finishes) 1))))
+  ;; Read AFTER the lock, which is safe for the same reason it was safe to write
+  ;; inside it: the fiber is terminal now, so nothing is added to the list and this
+  ;; is the only thread that takes from it.
+  (let ((out (jolt-fiber-error f)) (lv (jolt-locks-held)))
+    (let loop ()
+      (let ((ms (jolt-fiber-monitors f)))
         (unless (null? ms)
-          (guard (e (#t #f)) ((car ms) out))
-          (loop (cdr ms)))))))
+          (jolt-fiber-monitors-set! f (cdr ms))
+          (guard (e (#t #f))
+            (jolt-locks-exit!)
+            ((car ms) out))
+          (set-virtual-register! 7 lv)
+          (loop))))))
 
 ;; --- the scheduler ----------------------------------------------------------
 ;; Resume (or first-run) fiber f on ITS carrier's thread, returning to the
 ;; loop when f parks, finishes, or dies.
 (define (jolt-fiber-run f)
   (let* ((c (jolt-fiber-carrier f))
-         (base (jolt-carrier-sic c)))
+         (base (jolt-carrier-sic c))
+         (locks (jolt-locks-held)))
     (call/1cc
       (lambda (k)
         (jolt-carrier-sched-k-set! c k)
@@ -1494,6 +1541,10 @@
         ;; quantum, because jolt-fiber-preempt-ticks-min is far above 1.
         (jolt-fiber-arm-preempt!)
         (jolt-fiber-resume* f)))
+    ;; A park leaves with no lock counted, but a fiber that finishes leaves with the
+    ;; count raised (jolt-fiber-done!), and one that dies may leave from anywhere. The
+    ;; count belongs to the thread, and the next fiber must find it as this one did.
+    (set-virtual-register! 7 locks)
     ;; Disarm FIRST: everything below runs on the scheduler, which must never be
     ;; preempted (a timer here would park the carrier's own loop).
     (jolt-fiber-disarm-preempt!)
@@ -1633,6 +1684,7 @@
 ;; The carrier field is deliberately NOT cleared: placement is fixed at spawn (R0(d))
 ;; and the gates assert on it after completion.
 (define (jolt-fiber-done! f r)
+  (jolt-locks-enter!)                 ; for good: jolt-fiber-run puts the count back
   (jolt-fiber-result-set! f r)
   ;; #f and not a condition: jolt-fiber-go-spawn catches a throwing body inside
   ;; the fiber thunk (it has to, so it can report and close the go channel), so
@@ -1646,13 +1698,29 @@
   (jolt-fiber-slice-set! f #f)
   ((jolt-carrier-sched-k (jolt-fiber-carrier f))))
 
+;; The channel first, and with the count still down: the close runs the callbacks of
+;; whoever waits on it, which are a program's code and may park. A go block's body has
+;; closed it already when it is the body that threw, and closing again does nothing.
 (define (jolt-fiber-dead! f e)
+  (jolt-fiber-close-chan! f e)
+  (jolt-locks-enter!)
   (jolt-fiber-finish! f 'dead e)
   (set-virtual-register! jolt-vreg-current-fiber 0)
   (jolt-fiber-k-set! f #f)
   (jolt-fiber-sm-set! f #f)
   (jolt-fiber-slice-set! f #f)
   ((jolt-carrier-sched-k (jolt-fiber-carrier f))))
+
+;; Close the channel F answers through, with E as the outcome. A limit's error can land
+;; in the middle of it; what the first try did stays done, so another finishes it.
+(define (jolt-fiber-close-chan! f e)
+  (let ((ch (jolt-fiber-chan f)))
+    (when ch
+      (let try ((n 3))
+        (unless (or (guard (_ (#t #f)) (jolt-fiber-chan-finish ch e) #t) (fx=? n 0))
+          (try (fx- n 1)))))))
+;; async.ss's go-chan-finish!, installed by fibers-async.ss.
+(define jolt-fiber-chan-finish (lambda (ch err) (void)))
 
 ;; (jolt-fiber-drain! c) -> void. Run carrier c's run queue until it drains —
 ;; the scheduler shape the plan names ("run ready fibers until the queue
@@ -1682,7 +1750,10 @@
 ;; 0's thread over its queue — the R4+ gates wait on fiber state instead).
 (define (sa-fiber-run-all)
   (jolt-fiber-ensure-carriers!)
-  (jolt-fiber-drain! (vector-ref jolt-fiber-carriers 0)))
+  (let ((on? (jolt-on-carrier?)))
+    (jolt-on-carrier? #t)
+    (jolt-fiber-drain! (vector-ref jolt-fiber-carriers 0))
+    (jolt-on-carrier? on?)))
 
 ;; --- the carrier loop and the pool lifecycle (R4 carrier, generalized R5) ----
 ;; R3 found that sa-fiber-run-all is a ONE-SHOT drain, not a scheduler: a
@@ -1704,13 +1775,13 @@
 (define (jolt-fiber-carrier-loop c)
   (let loop ()
     (jolt-fiber-drain! c)
-    (jolt-lock! (jolt-carrier-mu c))
-    (cond
-      ((jolt-carrier-stop? c) (jolt-unlock! (jolt-carrier-mu c)) (void))
-      ((jolt-carrier-head c) (jolt-unlock! (jolt-carrier-mu c)) (loop))
-      (else (jolt-condition-wait (jolt-carrier-cv c) (jolt-carrier-mu c))
-            (jolt-unlock! (jolt-carrier-mu c))
-            (loop)))))
+    (unless (jolt-with-mutex (jolt-carrier-mu c)
+              (or (jolt-carrier-stop? c)
+                  (begin
+                    (unless (jolt-carrier-head c)
+                      (jolt-condition-wait (jolt-carrier-cv c) (jolt-carrier-mu c)))
+                    #f)))
+      (loop))))
 
 ;; Start the pool exactly once, on the first :fiber go spawn. Double-start is
 ;; guarded by its own mutex (the started? flag).
@@ -1789,12 +1860,44 @@
 (define (jolt-fiber-pinned-report-set! p) (set! jolt-fiber-pinned-report p))
 ;; A carrier thread's body: record the handle the sampler probes, run the loop,
 ;; give the handle back.
+;;
+;; A raise nothing below caught must not end the thread: every fiber on the carrier is
+;; pinned to it, and the ones queued and parked would wait for ever. With a fiber on
+;; the carrier the raise is that fiber's, from outside its own handlers (between the
+;; body's end and jolt-fiber-done!), and the fiber dies of it. With none it is the
+;; scheduler's own: a bug, reported, and the loop goes on with the next fiber, unless
+;; it raises over and over without getting to one. The handler is installed once,
+;; below every fiber's own part of the winder chain, so a switch does not see it.
+(define jolt-carrier-raises-max 100)
 (define (jolt-carrier-run c loop)
-  (let ((h (jolt-os-thread-handle)))
+  (let ((h (jolt-os-thread-handle)) (again #f) (raises 0) (switches 0))
     (jolt-carrier-os-set! c h)
-    (loop c)
+    (jolt-on-carrier? #t)
+    (with-exception-handler
+      (lambda (e)
+        (let ((f (jolt-current-fiber)))
+          (if f
+              (jolt-fiber-dead! f e)
+              (begin
+                (jolt-locks-enter!)
+                (set! raises (if (eqv? switches (jolt-carrier-switches c)) (fx+ raises 1) 1))
+                (set! switches (jolt-carrier-switches c))
+                (jolt-carrier-report! e)
+                (again (fx<? raises jolt-carrier-raises-max))))))
+      (lambda ()
+        (let run ()
+          (when (call/cc (lambda (k) (set! again k) (loop c) #f))
+            (set-virtual-register! 7 0)
+            (jolt-adjust-interrupts! (jolt-current-disable-count) 0)
+            (run)))))
     (jolt-carrier-os-set! c #f)
     (jolt-os-thread-release! h)))
+(define (jolt-carrier-report! e)
+  (guard (_ (#t #f))
+    (display "Exception in a fiber carrier's scheduler:\n" (current-error-port))
+    (display-condition e (current-error-port))
+    (newline (current-error-port))
+    (flush-output-port (current-error-port))))
 ;; (jolt-fiber-pinned-verdict held-ms gc-ms os-state cpu-ms span-ms threshold):
 ;; is a carrier whose switch counter has not moved for held-ms pinned? gc-ms of
 ;; that was the collector, which stops every thread, so it does not count. What
@@ -1938,14 +2041,12 @@
 (define (jolt-fiber-pool-carrier-loop c)
   (let loop ()
     (jolt-fiber-drain! c)
-    (jolt-lock! (jolt-carrier-mu c))
-    (cond
-      ((jolt-carrier-head c) (jolt-unlock! (jolt-carrier-mu c)) (loop))
-      ((and (jolt-carrier-stop? c) (fx=? 0 (jolt-carrier-live c)))
-       (jolt-unlock! (jolt-carrier-mu c)) (void))
-      (else (jolt-condition-wait (jolt-carrier-cv c) (jolt-carrier-mu c))
-            (jolt-unlock! (jolt-carrier-mu c))
-            (loop)))))
+    (unless (jolt-with-mutex (jolt-carrier-mu c)
+              (cond
+                ((jolt-carrier-head c) #f)
+                ((and (jolt-carrier-stop? c) (fx=? 0 (jolt-carrier-live c))) #t)
+                (else (jolt-condition-wait (jolt-carrier-cv c) (jolt-carrier-mu c)) #f)))
+      (loop))))
 
 ;; (jolt-fiber-pool-make name n) -> pool. n carriers, their threads started now.
 ;; Reads *fiber-preempt-ticks* as the default pool's start does, since a pool

@@ -60,7 +60,7 @@
  :unused-public
  [{:path "jolt-core/jolt/op_registry.clj" :name "verify-op-facts"
    :why "host/chez/run-op-facts.ss calls it through jolt-compile-eval"}
-  {:path "jolt-core/jolt/passes/types.clj" :name "raise-check-errors!"
+  {:path "jolt-core/jolt/passes/types/check.clj" :name "raise-check-errors!"
    :why "var-deref'd from host/chez/compile-eval.ss as the check's raise hook"}
   {:path "jolt-core/jolt/passes/inline.clj" :name "specialize-sites"
    :why "var-deref'd from host/chez/specialize.ss by the runtime specializer's recompile"}
@@ -117,6 +117,8 @@
    :why "tests use itself"}
   {:path "test/chez/loop-shadow-app/src/app/core.clj" :rule :loop-without-recur :count 1
    :why "fixture: a loop binding that shadows a record local; a recur would feed the loop var's inferred type, which is what the test pins"}
+  {:path "test/chez/wp-load-time-app/src/app/core.clj" :rule :str-accumulation :count 1
+   :why "fixture: the string loop the compiler gives a builder, fed by a load-time value"}
   {:path "test/chez/scalar-capture-app/src/app/core.clj" :rule :redundant-let :count 1
    :why "fixture: a let that rebinds a local the scalar-replaced ctor args read"}
   {:path "test/chez/ondemand/mutable-fields.clj" :rule :redundant-let :count 2

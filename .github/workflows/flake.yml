@@ -138,6 +138,7 @@ jobs:
           mkdir -p "$app/src/app"
           cat > "$app/deps.edn" <<EOF
           {:paths ["src"]
+           :mvn/repos {"mirror" {:url "https://maven-central.storage-download.googleapis.com/maven2"}}
            :deps {org.clojure/math.combinatorics {:mvn/version "0.2.0"}
                   test/gitdep {:git/url "file://$gitdep"
                                :git/sha "$sha"}}}
@@ -155,8 +156,10 @@ jobs:
               JOLT_MAVEN_REPOSITORY="$tmp/m2" JOLT_GITLIBS_DIR="$tmp/gitlibs" \
               PATH=/usr/bin:/bin "$out/bin/jolt" run -m app.core
           }
-          # Maven Central answers a busy runner's address with HTTP 429. Only a
-          # failed fetch is tried again; any other failure is jolt's.
+          # Maven Central answers a busy runner's address with HTTP 429, for longer
+          # than the tries below; the project's own repository, a mirror of it, is
+          # asked next. Only a failed fetch is tried again; any other failure is
+          # jolt's.
           for i in 1 2 3 4 5; do
             if (run_app) >"$tmp/app.out" 2>"$tmp/app.err"; then break; fi
             cat "$tmp/app.out" "$tmp/app.err"

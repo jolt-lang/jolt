@@ -568,7 +568,9 @@
   (let [tuple-op (and *tuples* (tuple-ops f))
         expand (expander-of env f)]
     (when-not (or (builtins f) (math-fns f) tuple-op expand (helper-of env f) (extern-of env f))
-      (fail form (str "not allowed in a native region: " (pr-str f))))
+      (fail form (str "not allowed in a native region: " (pr-str f)
+                      (when (and (symbol? f) (not (contains? env f)) (nil? (resolve f)))
+                        (str ", which names nothing in " (ns-name *ns*))))))
     (let [args (mapv #(require-value! (analyze env % false)) raw)]
       (cond (stuck form args) (stuck form args)
             tuple-op (analyze-tuple-op f args form)

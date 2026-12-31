@@ -4,9 +4,10 @@
 ;; an irregex SRE (s-expression AST). This is the sole compile path: regex.ss
 ;; compiles every pattern through (java-pattern->sre ...).
 ;;
-;; Loaded before regex.ss; exports (java-pattern->sre pat-string) → values(sre opts).
-;; The SRE is passed directly to (irregex sre . opts), bypassing irregex's PCRE
-;; string reader entirely.
+;; Loaded before regex.ss; exports (java-pattern->sre pat-string) → sre. The SRE
+;; is passed directly to (irregex sre), bypassing irregex's PCRE string reader. It
+;; says all there is to say about the pattern: the flags are spent here, so
+;; irregex is given none.
 
 ;; ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -31,14 +32,6 @@
           (else (loop (+ i 1))))))
 
 (define (jr-flag? flags f) (memq f flags))
-
-;; Scan for the two-character sequence \E (used inside \Q...\E).
-(define (scan-qe src start end)
-  (let loop ((i start))
-    (cond ((>= (+ i 1) end) #f)
-          ((and (char=? (string-ref src i) #\\) (char=? (string-ref src (+ i 1)) #\E))
-           i)
-          (else (loop (+ i 1))))))
 
 ;; ── Pattern-syntax errors ─────────────────────────────────────────────────────
 ;;
@@ -242,43 +235,38 @@
                         (loop (+ i 1) (car stack) in-class (cdr stack))))
                    (else (emit! i) (loop (+ i 1) x? in-class stack))))))))))
 
-;; ── Leading flags ─────────────────────────────────────────────────────────────
+;; ── Flags in force ────────────────────────────────────────────────────────────
 
-(define (regex-flag->opt c)
-  (cond ((char=? c #\s) 'single-line)
-        ((char=? c #\i) 'case-insensitive)
-        ((char=? c #\m) 'multi-line)
-        ((char=? c #\x) 'ignore-space)
-        ;; d (UNIX_LINES) narrows the terminator set DOT / ^ / $ read — see
-        ;; java-nel below. It used to be accepted and dropped, which was harmless
-        ;; only because the narrow set was all jolt ever applied.
-        ((char=? c #\d) 'unix-lines)
-        ;; U (UNICODE_CHARACTER_CLASS) only reaches \b and \B so far; \w \d \s
-        ;; and the POSIX names stay ASCII under it (known-divergences.edn)
-        ((char=? c #\U) 'unicode-class)
-        (else #f)))
+;; The parser carries the flags in force as a list of these symbols.
+(define (flag-letter-symbols c)
+  (case c
+    ((#\i) '(case-insensitive))
+    ((#\u) '(unicode-case))
+    ((#\s) '(single-line))
+    ((#\m) '(multi-line))
+    ;; UNIX_LINES narrows the terminator set DOT / ^ / $ read — see java-nel below
+    ((#\d) '(unix-lines))
+    ;; UNICODE_CHARACTER_CLASS brings UNICODE_CASE with it. It only reaches \b and
+    ;; \B so far; \w \d \s and the POSIX names stay ASCII under it
+    ;; (known-divergences.edn)
+    ((#\U) '(unicode-class unicode-case))
+    ;; x is x-strip's, and has been applied; c (CANON_EQ) has no effect here
+    (else '())))
 
-;; A run of unscoped flag groups at the head of the pattern becomes irregex
-;; options rather than an SRE wrapper.  Same grammar as everywhere else, and the
-;; same precedence: the OFF set is applied over the ON set, not before it.
-(define (parse-leading-flags src i end)
-  (let loop ((i i) (opts '()))
-    (let ((g (parse-flag-group src i end)))
-      (if (or (not g) (flag-group-scoped? g))
-          (values (reverse opts) i)
-          (if (and (< (flag-group-end g) end)
-                   (memv (string-ref src (flag-group-end g)) '(#\* #\+ #\?)))
-              (error 'java-pattern->sre "dangling quantifier after flag group" src)
-              (loop (flag-group-end g)
-                    (let on ((cs (flag-group-on g)) (opts opts))
-                      (if (pair? cs)
-                          (let ((f (regex-flag->opt (car cs))))
-                            (on (cdr cs) (if f (cons f (remq f opts)) opts)))
-                          (let off ((cs (flag-group-off g)) (opts opts))
-                            (if (pair? cs)
-                                (let ((f (regex-flag->opt (car cs))))
-                                  (off (cdr cs) (if f (remq f opts) opts)))
-                                opts))))))))))
+;; The flags in force after a flag group: the letters before its "-" are added
+;; and then those after it taken out (Pattern.addFlag, then subFlag), so a letter
+;; on both sides is off.
+(define (apply-flag-group flags g)
+  (define (each-symbol letters flags f)
+    (let loop ((cs letters) (flags flags))
+      (if (null? cs)
+          flags
+          (let symbols ((ss (flag-letter-symbols (car cs))) (flags flags))
+            (if (null? ss) (loop (cdr cs) flags) (symbols (cdr ss) (f (car ss) flags)))))))
+  (each-symbol (flag-group-off g)
+               (each-symbol (flag-group-on g) flags
+                            (lambda (x flags) (if (memq x flags) flags (cons x flags))))
+               remq))
 
 ;; ── \p{...} property class → SRE char-set ─────────────────────────────────────
 ;; Covers the categories the current pipeline handles, extended to include
@@ -348,6 +336,16 @@
 (define (char-jdk-upper-case? c) (char-jdk-property c 4 char-upper-case?))
 (define (char-jdk-lower-case? c) (char-jdk-property c 2 char-lower-case?))
 (define (char-jdk-alphabetic? c) (char-jdk-property c 1 char-alphabetic?))
+;; Character.toUpperCase / toLowerCase of a char: Unicode's simple mapping, but
+;; for the pairs one half of which the JDK's version does not have yet.
+(define (char-jdk-case-map c map)
+  (define (unassigned? c)
+    (let ((b (char-jdk-override (char->integer c))))
+      (and b (eq? 'Cn (vector-ref char-category-overrides (+ b 2))))))
+  (let ((d (map c)))
+    (if (and (not (char=? c d)) (or (unassigned? c) (unassigned? d))) c d)))
+(define (char-jdk-upcase c) (char-jdk-case-map c char-upcase))
+(define (char-jdk-downcase c) (char-jdk-case-map c char-downcase))
 ;; \p{L}/\p{N} used to approximate with a hand-picked range ((/ #\x80
 ;; #\xD7FF) for L), which is nearly the whole BMP above ASCII and so
 ;; wrongly matched symbols/punctuation too, e.g. U+2192 → (#941). Build
@@ -387,7 +385,7 @@
 ;; block (\p{InGreek}) has no data behind it here: jolt has no script or block
 ;; tables, so those names are refused as unsupported (known-divergences.edn).
 (define unicode-category-groups
-  '(("L" Lu Ll Lt Lm Lo) ("LC" Lu Ll Lt) ("Lu" Lu) ("Ll" Ll) ("Lt" Lt) ("Lm" Lm) ("Lo" Lo)
+  '(("L" Lu Ll Lt Lm Lo) ("LC" Lu Ll Lt) ("LD" Lu Ll Lt Lm Lo Nd) ("Lu" Lu) ("Ll" Ll) ("Lt" Lt) ("Lm" Lm) ("Lo" Lo)
     ("M" Mn Mc Me) ("Mn" Mn) ("Mc" Mc) ("Me" Me)
     ("N" Nd Nl No) ("Nd" Nd) ("Nl" Nl) ("No" No)
     ("P" Pc Pd Ps Pe Pi Pf Po) ("Pc" Pc) ("Pd" Pd) ("Ps" Ps) ("Pe" Pe) ("Pi" Pi) ("Pf" Pf) ("Po" Po)
@@ -395,33 +393,42 @@
     ("C" Cc Cf Cs Co Cn) ("Cc" Cc) ("Cf" Cf) ("Cs" Cs) ("Co" Co) ("Cn" Cn)))
 
 (define unicode-binary-properties
-  `(("ALPHABETIC" . ,char-jdk-alphabetic?)
-    ("LOWERCASE" . ,char-jdk-lower-case?)
-    ("UPPERCASE" . ,char-jdk-upper-case?)
-    ("WHITE_SPACE" . ,char-whitespace?) ("WHITESPACE" . ,char-whitespace?)
-    ("TITLECASE" . ,(lambda (c) (eq? (char-jdk-category c) 'Lt)))
-    ("LETTER" . ,(lambda (c) (memq (char-jdk-category c) '(Lu Ll Lt Lm Lo))))
-    ("DIGIT" . ,(lambda (c) (eq? (char-jdk-category c) 'Nd)))
-    ("ALNUM" . ,(lambda (c) (or (char-jdk-alphabetic? c) (eq? (char-jdk-category c) 'Nd))))
-    ("BLANK" . ,(lambda (c) (or (eq? (char-jdk-category c) 'Zs) (char=? c #\tab))))
-    ("PUNCTUATION" . ,(lambda (c) (memq (char-jdk-category c) '(Pc Pd Ps Pe Pi Pf Po))))
-    ("CONTROL" . ,(lambda (c) (eq? (char-jdk-category c) 'Cc)))
-    ("ASSIGNED" . ,(lambda (c) (not (eq? (char-jdk-category c) 'Cn))))
-    ;; UnicodeProp.HEXDIGIT is DIGIT.is(ch) || the ASCII and fullwidth spellings,
-    ;; so EVERY Nd digit is a hex digit to java.util.regex — U+1C50, U+0660 and
-    ;; U+0966 all answer \p{IsHex_Digit} on the JDK. A wider set than Unicode's
-    ;; own Hex_Digit property, and the JVM's is what this has to answer.
-    ("HEX_DIGIT" . ,(lambda (c) (or (eq? (char-jdk-category c) 'Nd)
-                                    (and (char<=? #\0 c) (char<=? c #\9))
-                                    (and (char<=? #\a c) (char<=? c #\f))
-                                    (and (char<=? #\A c) (char<=? c #\F))
-                                    (and (char<=? #\xFF10 c) (char<=? c #\xFF19))
-                                    (and (char<=? #\xFF21 c) (char<=? c #\xFF26))
-                                    (and (char<=? #\xFF41 c) (char<=? c #\xFF46)))))
-    ("JOIN_CONTROL" . ,(lambda (c) (memv (char->integer c) '(#x200C #x200D))))
-    ("NONCHARACTER_CODE_POINT" . ,(lambda (c) (let ((n (char->integer c)))
-                                                (or (and (>= n #xFDD0) (<= n #xFDEF))
-                                                    (= (bitwise-and n #xFFFE) #xFFFE)))))))
+  (let ((of-category (lambda (cats) (lambda (c) (memq (char-jdk-category c) cats))))
+        (join-control? (lambda (c) (memv (char->integer c) '(#x200C #x200D)))))
+    `((("ALPHABETIC" "ALPHA") . ,char-jdk-alphabetic?)
+      (("LOWERCASE" "LOWER") . ,char-jdk-lower-case?)
+      (("UPPERCASE" "UPPER") . ,char-jdk-upper-case?)
+      (("WHITE_SPACE" "WHITESPACE" "SPACE") . ,char-whitespace?)
+      (("TITLECASE") . ,(of-category '(Lt)))
+      (("LETTER") . ,(of-category '(Lu Ll Lt Lm Lo)))
+      (("DIGIT") . ,(of-category '(Nd)))
+      (("ALNUM") . ,(lambda (c) (or (char-jdk-alphabetic? c) (eq? (char-jdk-category c) 'Nd))))
+      (("WORD") . ,(lambda (c) (or (char-jdk-alphabetic? c) (memq (char-jdk-category c) '(Mn Me Mc Nd Pc)) (join-control? c))))
+      (("BLANK") . ,(lambda (c) (or (eq? (char-jdk-category c) 'Zs) (char=? c #\tab))))
+      (("GRAPH") . ,(lambda (c) (not (memq (char-jdk-category c) '(Zs Zl Zp Cc Cs Cn)))))
+      (("PRINT") . ,(lambda (c) (not (memq (char-jdk-category c) '(Zl Zp Cc Cs Cn)))))
+      (("PUNCTUATION" "PUNCT") . ,(of-category '(Pc Pd Ps Pe Pi Pf Po)))
+      (("CONTROL" "CNTRL") . ,(of-category '(Cc)))
+      (("ASSIGNED") . ,(lambda (c) (not (eq? (char-jdk-category c) 'Cn))))
+      ;; UnicodeProp.HEXDIGIT is DIGIT.is(ch) || the ASCII and fullwidth spellings,
+      ;; so EVERY Nd digit is a hex digit to java.util.regex — U+1C50, U+0660 and
+      ;; U+0966 all answer \p{IsHex_Digit} on the JDK. A wider set than Unicode's
+      ;; own Hex_Digit property, and the JVM's is what this has to answer.
+      (("HEX_DIGIT" "HEXDIGIT" "XDIGIT") . ,(lambda (c) (or (eq? (char-jdk-category c) 'Nd)
+                                                            (and (char<=? #\0 c) (char<=? c #\9))
+                                                            (and (char<=? #\a c) (char<=? c #\f))
+                                                            (and (char<=? #\A c) (char<=? c #\F))
+                                                            (and (char<=? #\xFF10 c) (char<=? c #\xFF19))
+                                                            (and (char<=? #\xFF21 c) (char<=? c #\xFF26))
+                                                            (and (char<=? #\xFF41 c) (char<=? c #\xFF46)))))
+      (("JOIN_CONTROL" "JOINCONTROL") . ,join-control?)
+      (("NONCHARACTER_CODE_POINT" "NONCHARACTERCODEPOINT")
+       . ,(lambda (c) (let ((n (char->integer c)))
+                        (or (and (>= n #xFDD0) (<= n #xFDEF))
+                            (= (bitwise-and n #xFFFE) #xFFFE))))))))
+(define (unicode-binary-property key)           ; (names . predicate), or #f
+  (let loop ((es unicode-binary-properties))
+    (cond ((null? es) #f) ((member key (caar es)) (car es)) (else (loop (cdr es))))))
 
 ;; Character.isX for the javaX names, as the JDK defines them.
 (define java-character-predicates
@@ -444,28 +451,41 @@
     ("javaISOControl" . ,(lambda (c) (let ((n (char->integer c)))
                                        (or (<= n #x1F) (and (>= n #x7F) (<= n #x9F))))))))
 
-;; name -> built SRE, once per name (the walk over the codepoint space is the
-;; cost, so a class is built the first time a pattern names it and kept). The
-;; regex cache's lock already serializes the translator's callers; the table
-;; takes its own so a direct caller (a gate, a REPL) is safe too — a Chez
-;; hashtable written from two threads faults in the collector.
+;; What a walk over the codepoint space builds, once per name: a class's SRE the
+;; first time a pattern names it, and the case table below. The regex cache's lock
+;; already serializes the translator's callers; the table takes its own so a
+;; direct caller (a gate, a REPL) is safe too — a Chez hashtable written from two
+;; threads faults in the collector.
 (define unicode-property-cache (make-hashtable string-hash string=?))
 (define unicode-property-mutex (make-mutex 'unicode-properties))
-(define (unicode-property-sre name in?)
+(define (unicode-built name build)
   (or (hashtable-ref unicode-property-cache name #f)
       (jolt-with-mutex unicode-property-mutex
         (or (hashtable-ref unicode-property-cache name #f)
-            (let ((sre (unicode-property-ranges in?)))
-              (hashtable-set! unicode-property-cache name sre)
-              sre)))))
+            (let ((v (build)))
+              (hashtable-set! unicode-property-cache name (jolt-published v))
+              v)))))
+(define (unicode-property-sre name in?)
+  (unicode-built name (lambda () (unicode-property-ranges in?))))
 
 ;; The SRE for a \p{name}, or #f for a name jolt cannot build. The spellings
 ;; the JVM accepts for a category — L, IsL, gc=L, general_category=L — all
 ;; reach the same table; a binary property is Is<Property>.
-(define (prop-class-sre name)
+;;
+;; Under CASE_INSENSITIVE, with or without UNICODE_CASE, a name for one case is
+;; the name of them all: \p{Lower} and \p{Upper} are the ASCII letters, Lu, Ll and
+;; Lt each other, and so are the lower-, upper- and title-case properties.
+(define (prop-class-sre name flags)
+  (define ci? (jr-flag? flags 'case-insensitive))
+  (define (one-case? nm . names) (and ci? (member nm names)))
+  (define (any-case-sre)
+    (unicode-property-sre "a letter case"
+      (lambda (c) (or (char-jdk-lower-case? c) (char-jdk-upper-case? c) (eq? (char-jdk-category c) 'Lt)))))
   (define (category-sre nm)
-    (let ((e (assoc nm unicode-category-groups)))
-      (and e (unicode-property-sre nm (lambda (c) (memq (char-jdk-category c) (cdr e)))))))
+    (if (string=? nm "L1")                      ; Latin-1, which the JDK lists with them
+        '(/ #\x0 #\xFF)
+        (let ((e (assoc (if (one-case? nm "Lu" "Ll" "Lt") "LC" nm) unicode-category-groups)))
+          (and e (unicode-property-sre (car e) (lambda (c) (memq (char-jdk-category c) (cdr e))))))))
   (define (prefixed? pre) (and (> (string-length name) (string-length pre))
                                (string=? (substring name 0 (string-length pre)) pre)))
   (define (after pre) (substring name (string-length pre) (string-length name)))
@@ -485,37 +505,135 @@
    ((string=? name "Zp") #\x2029)
    ((string=? name "Z") sre-Z)
    ((category-sre name) => values)
-   ;; POSIX names: ASCII, as on the JVM
+   ;; POSIX names: ASCII, as on the JVM. irregex's own punct is Unicode's
+   ;; punctuation, which leaves out the nine ASCII symbols; its print takes in the
+   ;; white space controls, and its cntrl leaves out DEL.
+   ((one-case? name "Lower" "Upper") 'alpha)
    ((string=? name "Alpha") 'alpha)
    ((string=? name "Digit") 'numeric)
    ((string=? name "Lower") 'lower)
    ((string=? name "Upper") 'upper)
    ((string=? name "ASCII") 'ascii)
    ((string=? name "Alnum") 'alphanumeric)
-   ((string=? name "Punct") 'punct)
+   ((string=? name "Punct") '(/ #\! #\/ #\: #\@ #\[ #\` #\{ #\~))
    ((string=? name "Graph") 'graph)
-   ((string=? name "Print") 'print)
+   ((string=? name "Print") '(/ #\space #\~))
    ((string=? name "Blank") 'blank)
-   ((string=? name "Cntrl") 'cntrl)
+   ((string=? name "Cntrl") '(/ #\x0 #\x1F #\x7F #\x7F))
    ((string=? name "XDigit") 'xdigit)
    ((string=? name "Space") 'whitespace)
    ((string=? name "all") 'any)
+   ((one-case? name "javaLowerCase" "javaUpperCase" "javaTitleCase") (any-case-sre))
    ((assoc name java-character-predicates)
     => (lambda (e) (unicode-property-sre name (cdr e))))
    ((prefixed? "Is")
-    (let ((nm (after "Is")))
-      (cond ((assoc (string-upcase nm) unicode-binary-properties)
-             => (lambda (e) (unicode-property-sre name (cdr e))))
-            (else (prop-class-sre nm)))))
+    (let* ((nm (after "Is")) (key (string-upcase nm)))
+      (cond ((one-case? key "LOWERCASE" "LOWER" "UPPERCASE" "UPPER" "TITLECASE") (any-case-sre))
+            ((unicode-binary-property key)
+             => (lambda (e) (unicode-property-sre (caar e) (cdr e))))
+            (else (prop-class-sre nm flags)))))
    (else #f)))
 
-;; ── Literal string → SRE ──────────────────────────────────────────────────────
-
-(define (make-lit s)
-  (let ((len (string-length s)))
-    (cond ((= len 0) 'epsilon)
-          ((= len 1) (string-ref s 0))
-          (else `(seq ,@(map (lambda (i) (string-ref s i)) (iota len)))))))
+;; ── CASE_INSENSITIVE ──────────────────────────────────────────────────────────
+;;
+;; java.util.regex folds each character and range of a pattern where it stands: a
+;; class complements or intersects what its members fold to. So does this, and the
+;; SRE that comes out holds no case flag: a folded character is the set of the
+;; characters it matches.
+;;
+;; Without UNICODE_CASE only the ASCII letters have another case. With it two
+;; characters are the same when the lower case of their upper case is
+;; (Pattern.SingleU), so k matches K and the Kelvin sign, and a range takes in
+;; every character whose upper case, or that one's lower case, lies in it
+;; (CIRangeU). java.util.regex makes an exception of an \xDF that stands alone,
+;; which does not match its capital \x1E9E (known-divergences.edn).
+(define (jr-fold-key c)
+  (if (char<? c #\x80) (char-downcase c) (char-jdk-downcase (char-jdk-upcase c))))
+;; Four characters outside ASCII fold to ASCII letters: each with the letters that take
+;; it into a range.
+(define jr-cased-to-ascii '((#\x130 #\i) (#\x131 #\I #\i) (#\x17F #\S #\s) (#\x212A #\k)))
+;; C -> the characters whose upper case, or that one's lower case, is C. It is read off
+;; Unicode's data once, when a pattern first folds something outside ASCII. The blocks
+;; are the ones with cased letters in them.
+(define jr-cased-blocks
+  '((#x0 . #x587) (#x10A0 . #x13FF) (#x1C80 . #x1FFF) (#x2100 . #x24FF) (#x2C00 . #x2DFF) (#xA640 . #xABFF)
+    (#xFF00 . #xFF5F) (#x10400 . #x10FFF) (#x11800 . #x118FF) (#x16E00 . #x16EFF) (#x1E900 . #x1E9FF)))
+(define (jr-case-index)
+  (unicode-built "cased characters"
+    (lambda ()
+      (let ((index (make-eqv-hashtable)))
+        (define (add! c x)
+          (let ((xs (hashtable-ref index c '())))
+            (unless (memv x xs) (hashtable-set! index c (cons x xs)))))
+        (for-each
+          (lambda (block)
+            (do ((cp (car block) (+ cp 1))) ((> cp (cdr block)))
+              (let* ((x (integer->char cp)) (up (char-jdk-upcase x)) (key (char-jdk-downcase up)))
+                (unless (and (char=? x up) (char=? x key))
+                  (add! up x)
+                  (add! key x)
+                  (add! key key)))))
+          jr-cased-blocks)
+        index))))
+;; The characters of CS, in order, as the bounds of its runs of neighbours.
+(define (jr-char-runs cs)
+  (if (null? cs)
+      '()
+      (let run ((last (car cs)) (more (cdr cs)))
+        (if (and (pair? more) (<= (char->integer (car more)) (+ 1 (char->integer last))))
+            (run (car more) (cdr more))
+            (cons (car cs) (cons last (jr-char-runs more)))))))
+;; The range LO..HI of a class: its bounds, and those of what else it matches.
+(define (jr-range->sre lo hi flags)
+  (define (in? c) (and (char<=? lo c) (char<=? c hi)))
+  (define (other-case a z d)                    ; its letters from A to Z, D away
+    (let ((a (if (char<? lo a) a lo)) (z (if (char<? z hi) z hi)))
+      (if (char<=? a z)
+          (list (integer->char (+ (char->integer a) d)) (integer->char (+ (char->integer z) d)))
+          '())))
+  (define (ascii-others) (append (other-case #\A #\Z 32) (other-case #\a #\z -32)))
+  (define (members)
+    (let ((a (char->integer lo)) (z (char->integer hi)))
+      (if (< (- z a) 1000)                      ; too few to span the surrogates
+          (let loop ((n z) (cs '())) (if (< n a) cs (loop (- n 1) (cons (integer->char n) cs))))
+          (filter in? (vector->list (hashtable-keys (jr-case-index)))))))
+  (define (others)
+    (let ((index (jr-case-index)))
+      (let loop ((cs (members)) (out '()))
+        (if (null? cs)
+            (sort char<? out)
+            (let each ((xs (hashtable-ref index (car cs) '())) (out out))
+              (cond ((null? xs) (loop (cdr cs) out))
+                    ((in? (car xs)) (each (cdr xs) out))
+                    (else (each (cdr xs) (cons (car xs) out)))))))))
+  (cons* '/ lo hi
+         (cond ((not (jr-flag? flags 'case-insensitive)) '())
+               ((not (jr-flag? flags 'unicode-case)) (ascii-others))
+               ((char<? hi #\x80)
+                (append (ascii-others)
+                        (fold-right (lambda (e rest) (if (exists in? (cdr e)) (cons* (car e) (car e) rest) rest))
+                                    '() jr-cased-to-ascii)))
+               (else (jr-char-runs (others))))))
+;; A character of the pattern under CASE_INSENSITIVE: itself, or the set it folds to.
+(define (jr-folded c flags)
+  (let* ((c (if (jr-flag? flags 'unicode-case) (jr-fold-key c) c))
+         (set (jr-range->sre c c flags)))
+    (if (null? (cdddr set)) c set)))
+;; The same for the ASCII characters, 0 to 127 without UNICODE_CASE and then with it.
+(define jr-ascii-folded #f)
+(define (jr-fold-ascii!)
+  (let ((v (make-vector 256)))
+    (do ((n 0 (+ n 1))) ((= n 128))
+      (vector-set! v n (jr-folded (integer->char n) '(case-insensitive)))
+      (vector-set! v (+ n 128) (jr-folded (integer->char n) '(case-insensitive unicode-case))))
+    (set! jr-ascii-folded (jolt-published v))
+    v))
+(define (jr-char->sre c flags)
+  (cond ((not (jr-flag? flags 'case-insensitive)) c)
+        ((char<? c #\x80)
+         (vector-ref (or jr-ascii-folded (jr-fold-ascii!))
+                     (+ (char->integer c) (if (jr-flag? flags 'unicode-case) 128 0))))
+        (else (jr-folded c flags))))
 
 ;; ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -602,7 +720,7 @@
     "javaUnicodeIdentifierStart" "javaUnicodeIdentifierPart"
     "javaIdentifierIgnorable" "javaSpaceChar" "javaWhitespace" "javaISOControl"
     "javaMirrored"
-    "C" "Cc" "Cf" "Cn" "Co" "Cs" "L" "LC" "Ll" "Lm" "Lo" "Lt" "Lu" "M" "Mc" "Me"
+    "C" "Cc" "Cf" "Cn" "Co" "Cs" "L" "L1" "LC" "LD" "Ll" "Lm" "Lo" "Lt" "Lu" "M" "Mc" "Me"
     "Mn" "N" "Nd" "Nl" "No" "P" "Pc" "Pd" "Pe" "Pf" "Pi" "Po" "Ps" "S" "Sc" "Sk"
     "Sm" "So" "Z" "Zl" "Zp" "Zs"))
 
@@ -635,7 +753,7 @@
 ;; The general category names \p{gc=…} takes, spelled as the JVM spells them —
 ;; it matches the value case-sensitively even though the key is case-insensitive.
 (define unicode-gc-value-names
-  '("C" "Cc" "Cf" "Cn" "Co" "Cs" "L" "LC" "Ll" "Lm" "Lo" "Lt" "Lu" "M" "Mc" "Me"
+  '("C" "Cc" "Cf" "Cn" "Co" "Cs" "L" "L1" "LC" "LD" "Ll" "Lm" "Lo" "Lt" "Lu" "M" "Mc" "Me"
     "Mn" "N" "Nd" "Nl" "No" "P" "Pc" "Pd" "Pe" "Pf" "Pi" "Po" "Ps" "S" "Sc" "Sk"
     "Sm" "So" "Z" "Zl" "Zp" "Zs"))
 
@@ -1173,39 +1291,81 @@
   (let*-values (((qe) (jsc-qe-rewrite source))
                 ((source index-map) (x-strip qe)))
     (java-syntax-check-stripped qe source index-map)
-    (let* ((len (string-length source)))
-      (let-values (((opts start) (parse-leading-flags source 0 len)))
-        (let-values (((sre _end) (parse-expr source start len opts 0)))
-          (values sre
-                  (let lp ((opts opts) (out '()))
-                    (cond ((null? opts) (reverse out))
-                          ((memq (car opts) '(case-insensitive single-line multi-line))
-                           (lp (cdr opts) (cons (car opts) out)))
-                          (else (lp (cdr opts) out))))))))))
+    (let ((refs (make-group-refs)))
+      (let-values (((sre _end) (parse-expr source 0 (string-length source) '() refs)))
+        (drop-missing-refs sre refs)))))
+
+;; ── Capturing groups and the references to them ───────────────────────────────
+
+;; What the parser knows of them, one per pattern: how many capturing groups it
+;; has opened so far, and the highest number a back-reference names.
+(define (make-group-refs) (vector 0 0))
+(define (groups-opened refs) (vector-ref refs 0))
+(define (group-opened! refs) (vector-set! refs 0 (+ 1 (vector-ref refs 0))))
+
+;; \1 .. \9 at i, the first digit. The digits after it belong to the reference as
+;; long as they name a group already opened (Pattern.ref): \10 is group 10 in a
+;; pattern with ten groups before it, and group 1 and then a 0 in any other.
+(define (parse-backref src i end flags refs)
+  (define (digit i) (- (char->integer (string-ref src i)) 48))
+  (let loop ((n (digit i)) (i (+ i 1)))
+    (let ((longer (and (< i end) (jsc-digit? (string-ref src i)) (+ (* 10 n) (digit i)))))
+      (if (and longer (<= longer (groups-opened refs)))
+          (loop longer (+ i 1))
+          (begin
+            (vector-set! refs 1 (max n (vector-ref refs 1)))
+            (values (backref-sre n flags) i))))))
+;; ref: a group's number, or its name as a symbol.
+(define (backref-sre ref flags)
+  (cond ((not (jr-flag? flags 'case-insensitive)) `(backref ,ref))
+        ((jr-flag? flags 'unicode-case) `(backref-ci ,ref))
+        (else `(backref-ci ,ref ascii))))
+
+;; A reference to a group the pattern does not have never matches.
+(define (drop-missing-refs sre refs)
+  (let ((groups (groups-opened refs)))
+    (if (<= (vector-ref refs 1) groups)
+        sre
+        (let walk ((x sre))
+          (cond ((not (pair? x)) x)
+                ((memq (car x) '(backref backref-ci))
+                 (if (and (number? (cadr x)) (> (cadr x) groups)) jr-no-char-sre x))
+                (else (map walk x)))))))
+
 ;; ── parse-expr: alternation level (handles |) ─────────────────────────────────
 
-(define (parse-expr src i end flags depth)
-  (let loop ((i i) (alts '()))
-    (let-values (((sre i) (parse-seq src i end flags depth #f)))
+;; An unscoped flag group sets the flags for the rest of the group it stands in,
+;; the alternatives after its own included, so they are carried from one to the
+;; next; the caller's flags are what they were.
+(define (parse-expr src i end flags refs)
+  (let loop ((i i) (flags flags) (alts '()))
+    (let-values (((sre i flags) (parse-seq src i end flags refs)))
       (if (and (< i end) (char=? (string-ref src i) #\|))
-          (loop (+ i 1) (cons sre alts))
+          (loop (+ i 1) flags (cons sre alts))
           (values (if (null? alts) sre `(or ,@(reverse (cons sre alts)))) i)))))
 
 ;; ── parse-seq: concatenation ──────────────────────────────────────────────────
 
-(define (parse-seq src i end flags depth stop-at-depth)
-  (let loop ((i i) (parts '()))
+;; → (values sre next flags), up to a | or the ) of the group.
+(define (parse-seq src i end flags refs)
+  (let loop ((i i) (flags flags) (parts '()))
+    (define (atom)
+      (let-values (((atom i) (parse-atom src i end flags refs)))
+        (loop i flags (cons atom parts))))
     (if (>= i end)
-        (values (seq->sre parts) i)
-        (let ((c (string-ref src i)))
-          (cond
-           ((and (char=? c #\)) (or (not stop-at-depth) (= depth stop-at-depth)))
-            (values (seq->sre parts) i))
-           ((char=? c #\|)
-            (values (seq->sre parts) i))
-           (else
-            (let-values (((atom i) (parse-atom src i end flags depth)))
-              (loop i (cons atom parts)))))))))
+        (values (seq->sre parts) i flags)
+        (case (string-ref src i)
+          ((#\) #\|) (values (seq->sre parts) i flags))
+          ((#\()
+           (let ((g (parse-flag-group src i end)))
+             (if (and g (not (flag-group-scoped? g)))
+                 (loop (flag-group-end g) (apply-flag-group flags g) parts)
+                 (atom))))
+          ;; {n,m} with nothing before it to repeat, repeats nothing
+          ((#\{)
+           (let-values (((_ i) (parse-bounded 'epsilon src i end)))
+             (loop i flags parts)))
+          (else (atom))))))
 
 (define (seq->sre parts)
   (cond ((null? parts) 'epsilon)
@@ -1214,29 +1374,19 @@
 
 ;; ── parse-atom: single atom + optional quantifier ─────────────────────────────
 
-(define (parse-atom src i end flags depth)
-  (let ((c (string-ref src i)))
-    (cond
-     ((char=? c #\\)  (let-values (((esc i) (parse-escape src (+ i 1) end flags)))
-                         (maybe-quantifier esc src i end flags depth)))
-     ((char=? c #\[)  (let-values (((cc i) (parse-cc src i end flags)))
-                         (maybe-quantifier cc src i end flags depth)))
-     ((char=? c #\()  (let-values (((grp i) (parse-group src i end flags depth)))
-                         (maybe-quantifier grp src i end flags depth)))
-     ((char=? c #\.)  (maybe-quantifier (if (jr-flag? flags 'single-line) 'any (jr-dot-sre flags))
-                                        src (+ i 1) end flags depth))
-     ((char=? c #\^)  (maybe-quantifier (if (jr-flag? flags 'multi-line) (jr-bol-sre flags) 'bos)
-                                        src (+ i 1) end flags depth))
-     ((char=? c #\$)
-      (maybe-quantifier
-       (if (jr-flag? flags 'multi-line) (jr-eol-sre flags) (jr-final-eol-sre flags))
-       src (+ i 1) end flags depth))
-      ((char=? c #\{)
-       ;; A {n,m} with no preceding atom: Java still validates it and rejects
-       ;; a malformed one (min > max), but treats a well-formed brace as literal.
-       (let-values (((q i2) (parse-bounded c src i end flags depth)))
-         (maybe-quantifier c src (+ i 1) end flags depth)))
-      (else (maybe-quantifier c src (+ i 1) end flags depth)))))
+(define (parse-atom src i end flags refs)
+  (define c (string-ref src i))
+  (let-values (((atom i)
+                (case c
+                  ((#\\) (parse-escape src (+ i 1) end flags refs))
+                  ((#\[) (parse-cc src i end flags))
+                  ((#\() (parse-group src i end flags refs))
+                  ((#\.) (values (if (jr-flag? flags 'single-line) 'any (jr-dot-sre flags)) (+ i 1)))
+                  ((#\^) (values (if (jr-flag? flags 'multi-line) (jr-bol-sre flags) 'bos) (+ i 1)))
+                  ((#\$) (values (if (jr-flag? flags 'multi-line) (jr-eol-sre flags) (jr-final-eol-sre flags))
+                                 (+ i 1)))
+                  (else (values (if (null? flags) c (jr-char->sre c flags)) (+ i 1))))))
+    (maybe-quantifier atom src i end)))
 
 ;; ── Quantifiers ───────────────────────────────────────────────────────────────
 
@@ -1244,17 +1394,17 @@
 ;; matches "aa" in "aaaaaa", a*{2} is a*, and (ab){1}{2} matches one "ab". The
 ;; {3} quantifies nothing. Only a well-formed bound is skipped (parse-bounded
 ;; consumes it); anything else after the quantifier is left to the next atom.
-(define (maybe-quantifier atom src i end flags depth)
-  (let-values (((q j) (maybe-quantifier-1 atom src i end flags depth)))
+(define (maybe-quantifier atom src i end)
+  (let-values (((q j) (maybe-quantifier-1 atom src i end)))
     (if (= j i)
         (values q j)
         (let skip ((j j))
           (if (and (< j end) (char=? (string-ref src j) #\{))
-              (let-values (((_ k) (parse-bounded 'any src j end flags depth)))
+              (let-values (((_ k) (parse-bounded 'any src j end)))
                 (if (= k j) (values q j) (skip k)))
               (values q j))))))
 
-(define (maybe-quantifier-1 atom src i end flags depth)
+(define (maybe-quantifier-1 atom src i end)
   (if (>= i end)
       (values atom i)
       (let ((c (string-ref src i)))
@@ -1280,10 +1430,10 @@
                   ((and (< i1 end) (char=? (string-ref src i1) #\+))
                    (values `(atomic (? ,atom)) (+ i1 1)))
                   (else (values `(? ,atom) i1)))))
-         ((char=? c #\{) (parse-bounded atom src i end flags depth))
+         ((char=? c #\{) (parse-bounded atom src i end))
          (else (values atom i))))))
 
-(define (parse-bounded atom src i end flags depth)
+(define (parse-bounded atom src i end)
   (let ((cb (str-scan-char src #\} (+ i 1) end)))
     (if (not cb)
         (values atom i)
@@ -1367,7 +1517,7 @@
       ((#\H) (values `(~ ,horizontal-ws-sre) (+ i 1)))
       ((#\v) (values vertical-ws-sre (+ i 1)))
       ((#\V) (values `(~ ,vertical-ws-sre) (+ i 1)))
-      ((#\p #\P) (parse-prop c src i end))
+      ((#\p #\P) (parse-prop c src i end flags))
       ;; Two escapes the JVM compiles and jolt cannot build, refused as syntax
       ;; errors rather than matched as the literal letter (which is what an
       ;; unknown escape falls to below): \N{NAME} needs the Unicode name table,
@@ -1562,7 +1712,7 @@
         (jr-anchor-prims? (if non? '%java-non-word-boundary '%java-word-boundary))
         (else (if non? java-non-word-boundary-sre java-word-boundary-sre))))
 
-(define (parse-escape src i end flags)
+(define (parse-escape src i end flags refs)
   (if (>= i end)
       (values #\\ i)
       (let ((c (string-ref src i)))
@@ -1573,47 +1723,24 @@
           ((#\Z) (values (jr-final-eol-sre flags) (+ i 1)))
           ((#\z) (values 'eos (+ i 1)))
           ((#\R) (values linebreak-sre (+ i 1)))
-          ((#\Q)
-           (let* ((eos-q (scan-qe src (+ i 1) end))
-                  (end-q (or eos-q end))
-                  (lit (substring src (+ i 1) end-q))
-                  (len (string-length lit))
-                  (idx (+ end-q (if eos-q 2 0)))
-                  (quant? (and (< idx end)
-                               (> len 1)
-                               (memv (string-ref src idx)
-                                     '(#\* #\+ #\? #\{)))))
-             (if quant?
-                 ;; Quantifier scopes only last char in Java
-                 (let* ((prefix (substring lit 0 (- len 1)))
-                        (last (string-ref lit (- len 1)))
-                        (prefix-chars (map (lambda (i) (string-ref prefix i))
-                                           (iota (string-length prefix)))))
-                   (let-values (((qm-sre qm-idx) (maybe-quantifier last src idx end flags 0)))
-                     (values `(seq ,@prefix-chars ,qm-sre) qm-idx)))
-                 (values (make-lit lit) idx))))
-          ((#\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9)
-           (values `(backref ,(- (char->integer c) (char->integer #\0))) (+ i 1)))
+          ((#\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9) (parse-backref src i end flags refs))
+          ;; \k<name>, whose shape the validator has seen to
           ((#\k)
-           (if (and (< (+ i 1) end) (char=? (string-ref src (+ i 1)) #\<))
-               (let ((gt (str-scan-char src #\> (+ i 2) end)))
-                 (if (not gt)
-                     (values #\k (+ i 1))
-                     (let ((nm (string->symbol (substring src (+ i 2) gt))))
-                       (values `(backref ,nm) (+ gt 1)))))
-               (values #\k (+ i 1))))
+           (let ((gt (str-scan-char src #\> (+ i 2) end)))
+             (values (backref-sre (string->symbol (substring src (+ i 2) gt)) flags) (+ gt 1))))
           (else
            (let-values (((v j) (parse-escape-shared src i end flags)))
-             (if v (values (jr-unit->sre v) j) (values c (+ i 1)))))))))
+             (if v (values (jr-unit->sre v flags) j) (values (jr-char->sre c flags) (+ i 1)))))))))
 
 ;; The empty character set: matches nothing, and unlike (or) it is a set, so a
 ;; class can complement or intersect it.
 (define jr-no-char-sre '(""))
 ;; A lone surrogate escape answers its code point (parse-escape-shared); no jolt
 ;; string holds one, so as an atom or a class member it matches nothing.
-(define (jr-unit->sre v) (if (fixnum? v) jr-no-char-sre v))
+(define (jr-unit->sre v flags)
+  (cond ((char? v) (jr-char->sre v flags)) ((fixnum? v) jr-no-char-sre) (else v)))
 
-(define (parse-prop prefix src i end)
+(define (parse-prop prefix src i end flags)
   ;; i points at p/P; next char is either { (braced) or property name (brace-less)
   (if (>= (+ i 1) end)
       (error 'java-pattern->sre "incomplete \\p or \\P escape" src)
@@ -1623,14 +1750,14 @@
             (if (not close)
                 (error 'java-pattern->sre "unterminated \\p{...} property" src)
                 (let* ((name (substring src (+ i 2) close))
-                       (sre (prop-class-sre name)))
+                       (sre (prop-class-sre name flags)))
                   (if sre
                       (values (if (char=? prefix #\P) `(~ ,sre) sre) (+ close 1))
                       (java-re-error (prop-unsupported-message name) close)))))
           ;; Brace-less: \pL — single char at i+1 is the property name
           (let* ((ch (string-ref src (+ i 1)))
                  (name (string ch))
-                 (sre (prop-class-sre name)))
+                 (sre (prop-class-sre name flags)))
             (if sre
                 (values (if (char=? prefix #\P) `(~ ,sre) sre) (+ i 2))
                 (java-re-error (prop-unsupported-message name) (+ i 1)))))))
@@ -1719,7 +1846,7 @@
            ((and (char? atom) (char? end-atom) (char>? atom end-atom))
             (error 'java-pattern->sre "range out of order in character class" src))
            ((and (char? atom) (char? end-atom))
-            (cont i3 (cons `(/ ,atom ,end-atom) members)))
+            (cont i3 (cons (jr-range->sre atom end-atom flags) members)))
            ;; an endpoint is a lone surrogate's code point: the range is the
            ;; same code points with D800-DFFF taken out, which on jolt strings
            ;; is exactly what it matches. [\uD800-\uDBFF] is then empty.
@@ -1727,18 +1854,18 @@
             (let ((a (jr-unit-cp atom)) (b (jr-unit-cp end-atom)))
               (when (> a b)
                 (error 'java-pattern->sre "range out of order in character class" src))
-              (cont i3 (cons (jr-cp-range-sre a b) members))))
-           (else (cont (+ i 1) (cons #\- (cons (jr-unit->sre atom) members)))))))
-      (cont i (cons (jr-unit->sre atom) members))))
+              (cont i3 (cons (jr-cp-range-sre a b flags) members))))
+           (else (cont (+ i 1) (cons #\- (cons (jr-unit->sre atom flags) members)))))))
+      (cont i (cons (jr-unit->sre atom flags) members))))
 
 ;; A class member's code point when it is a single unit (a char, or a lone
 ;; surrogate's integer), else #f.
 (define (jr-unit-cp x)
   (cond ((char? x) (char->integer x)) ((fixnum? x) x) (else #f)))
 ;; The code points a..b without the surrogate block, as an SRE char set.
-(define (jr-cp-range-sre a b)
-  (let ((lo (and (< a #xD800) `(/ ,(integer->char a) ,(integer->char (min b #xD7FF)))))
-        (hi (and (> b #xDFFF) `(/ ,(integer->char (max a #xE000)) ,(integer->char b)))))
+(define (jr-cp-range-sre a b flags)
+  (let ((lo (and (< a #xD800) (jr-range->sre (integer->char a) (integer->char (min b #xD7FF)) flags)))
+        (hi (and (> b #xDFFF) (jr-range->sre (integer->char (max a #xE000)) (integer->char b) flags))))
     (cond ((and lo hi) `(or ,lo ,hi))
           (lo lo)
           (hi hi)
@@ -1761,178 +1888,38 @@
            (error 'java-pattern->sre "escape \\b not allowed in character class" src))
           ((#\R)
            (error 'java-pattern->sre "linebreak escape not allowed in character class" src))
-          ;; \Q…\E inside a class contributes its characters as members, so the
-          ;; bare-pattern copy's quantifier scoping does not apply here.
-          ((#\Q)
-           (let ((eos-q (scan-qe src (+ i 1) end)))
-             (let* ((end-q (or eos-q end))
-                    (lit (substring src (+ i 1) end-q)))
-               (if (and eos-q (zero? (string-length lit)))
-                   (error 'java-pattern->sre "empty quote escape in character class" src)
-                   (values (make-lit lit) (+ end-q (if eos-q 2 0)))))))
           (else
            (let-values (((v j) (parse-escape-shared src i end flags)))
              (if v (values v j) (values c (+ i 1)))))))))
 
 ;; ── Groups ────────────────────────────────────────────────────────────────────
 
-(define (parse-group src i end flags depth)
-  (let ((i1 (+ i 1)))
-    (if (>= i1 end)
-        (java-re-error "Unclosed group" end)
-        (let ((c1 (string-ref src i1)))
-          (if (not (char=? c1 #\?))
-              (parse-capturing-group src i1 end flags depth)
-              (parse-special-group src (+ i1 1) end flags depth))))))
-
-(define (parse-capturing-group src i end flags depth)
-  (let-values (((sre i2) (parse-expr src i end flags (+ depth 1))))
+;; The body from i to the group's ), as WRAP makes it → (values sre next).
+(define (parse-group-body src i end flags refs wrap)
+  (let-values (((sre i2) (parse-expr src i end flags refs)))
     (if (and (< i2 end) (char=? (string-ref src i2) #\)))
-        (values `(submatch ,sre) (+ i2 1))
+        (values (wrap sre) (+ i2 1))
         (java-re-error "Unclosed group" end))))
 
-(define (parse-special-group src i end flags depth)
-  (if (>= i end)
-      (java-re-error "Unclosed group" end)
-      (let ((c (string-ref src i)))
-        (case c
-          ((#\:)
-           (let-values (((sre i2) (parse-expr src (+ i 1) end flags (+ depth 1))))
-             (if (and (< i2 end) (char=? (string-ref src i2) #\)))
-                 (values sre (+ i2 1))
-                 (java-re-error "Unclosed group" end))))
-          ((#\=)
-           (let-values (((sre i2) (parse-expr src (+ i 1) end flags (+ depth 1))))
-             (if (and (< i2 end) (char=? (string-ref src i2) #\)))
-                 (values `(look-ahead ,sre) (+ i2 1))
-                 (java-re-error "Unclosed group" end))))
-          ((#\!)
-           (let-values (((sre i2) (parse-expr src (+ i 1) end flags (+ depth 1))))
-             (if (and (< i2 end) (char=? (string-ref src i2) #\)))
-                 (values `(neg-look-ahead ,sre) (+ i2 1))
-                 (java-re-error "Unclosed group" end))))
-          ((#\<)
-           (if (>= (+ i 1) end)
-               (java-re-error "Unclosed group" end)
-               (let ((c2 (string-ref src (+ i 1))))
-                 (case c2
-                   ((#\=)
-                    (let-values (((sre i2) (parse-expr src (+ i 2) end flags (+ depth 1))))
-                      (if (and (< i2 end) (char=? (string-ref src i2) #\)))
-                          (values `(look-behind ,sre) (+ i2 1))
-                          (java-re-error "Unclosed group" end))))
-                   ((#\!)
-                    (let-values (((sre i2) (parse-expr src (+ i 2) end flags (+ depth 1))))
-                      (if (and (< i2 end) (char=? (string-ref src i2) #\)))
-                          (values `(neg-look-behind ,sre) (+ i2 1))
-                          (java-re-error "Unclosed group" end))))
-                   (else
-                    (let ((gt (str-scan-char src #\> (+ i 1) end)))
-                      (if (not gt)
-                          (error 'java-pattern->sre "unterminated named group" src)
-                          (let ((name (string->symbol (substring src (+ i 1) gt))))
-                            (let-values (((sre i2) (parse-expr src (+ gt 1) end flags (+ depth 1))))
-                              (if (and (< i2 end) (char=? (string-ref src i2) #\)))
-                                  (values `(=> ,name ,sre) (+ i2 1))
-                                  (error 'java-pattern->sre "unterminated named group" src)))))))))))
-          ((#\>)
-           (let-values (((sre i2) (parse-expr src (+ i 1) end flags (+ depth 1))))
-             (if (and (< i2 end) (char=? (string-ref src i2) #\)))
-                 (values `(atomic ,sre) (+ i2 1))
-                 (java-re-error "Unclosed group" end))))
-           ((#\c #\i #\s #\m #\x #\u #\U #\d #\- #\))
-           (parse-inline-flags-group src i end flags depth))
-          ((#\#)
-           (let ((close (str-scan-char src #\) (+ i 1) end)))
-             (if close
-                 (values 'epsilon (+ close 1))
-                 (error 'java-pattern->sre "unterminated comment" src))))
-          (else
-           (error 'java-pattern->sre "unknown (?… group type" src))))))
-
-;; ── Inline flags: (?imsx-imsx:body) ─────────────────────────────────────────
-
-(define (parse-inline-flags-group src i end flags depth)
-  ;; i is just past the "(?"; parse-flag-group wants the "(" itself.
-  (let ((g (parse-flag-group src (- i 2) end)))
-    (if (not g)
-        (error 'java-pattern->sre "unrecognized inline flag" src)
-        (let ((fs (flag-group-opts g))
-              (j (- (flag-group-end g) 1)))  ; the terminator's own index
-          (if (flag-group-scoped? g)
-              (let ((new-flags (apply-inline-flags flags fs)))
-                (let-values (((sre i2) (parse-expr src (+ j 1) end new-flags (+ depth 1))))
-                  (if (and (< i2 end) (char=? (string-ref src i2) #\)))
-                      (values (wrap-case-flag sre fs) (+ i2 1))
-                      (java-re-error "Unclosed group" end))))
-              ;; Unscoped toggle (?i) — parse the remainder with the new flags
-              (let ((new-flags (apply-inline-flags flags fs))
-                    (k (+ j 1)))
-                (let ((qc (and (< k end) (string-ref src k))))
-                  (cond
-                   ((and qc (memv qc '(#\* #\+ #\?)))
-                    (error 'java-pattern->sre "dangling quantifier after flag group" src))
-                   ((and qc (char=? qc #\{))
-                    (let-values (((qi i2) (parse-bounded 'epsilon src k end flags depth)))
-                      (let-values (((sre i3) (parse-expr src i2 end new-flags (+ depth 1))))
-                        (values (wrap-flags-sre sre fs) i3))))
-                   (else
-                    (let-values (((sre i2) (parse-expr src k end new-flags (+ depth 1))))
-                      (values (wrap-flags-sre sre fs) i2)))))))))))
-
-;; A flag group as the symbols apply-inline-flags understands, with the OFF set
-;; resolved against the ON set rather than left to the order they are applied in.
-;; A letter named on both sides is off — the JVM runs addFlag and then subFlag —
-;; and resolving it here is also what keeps wrap-case-flag from being handed both
-;; case-insensitive and case-sensitive and taking whichever it tests for first.
-;; u and c (UNICODE_CASE, CANON_EQ) are accepted and dropped: they do not change
-;; what this engine matches.
-(define (flag-group-opts g)
-  (let loop ((cs '(#\i #\s #\m #\x #\d #\U)) (out '()))
-    (if (null? cs)
-        out
-        (let ((c (car cs)))
-          (loop (cdr cs)
-                (cond ((memv c (flag-group-off g)) (cons (regex-flag->off-opt c) out))
-                      ((memv c (flag-group-on g)) (cons (regex-flag->opt c) out))
-                      (else out)))))))
-
-(define (regex-flag->off-opt c)
-  (cond ((char=? c #\i) 'case-sensitive)
-        ((char=? c #\s) 'not-single-line)
-        ((char=? c #\m) 'not-multi-line)
-        ((char=? c #\x) 'not-ignore-space)
-        ((char=? c #\d) 'not-unix-lines)
-        ((char=? c #\U) 'not-unicode-class)
-        (else #f)))
-
-(define (apply-inline-flags flags fs)
-  (let loop ((fs fs) (flags flags))
-    (if (null? fs) flags
-        (let ((f (car fs)))
-          (cond
-           ((eq? f 'case-sensitive) (loop (cdr fs) (remq 'case-insensitive flags)))
-           ((eq? f 'not-single-line) (loop (cdr fs) (remq 'single-line flags)))
-           ((eq? f 'not-multi-line) (loop (cdr fs) (remq 'multi-line flags)))
-           ((eq? f 'not-ignore-space) (loop (cdr fs) (remq 'ignore-space flags)))
-           ((eq? f 'not-unix-lines) (loop (cdr fs) (remq 'unix-lines flags)))
-           ((eq? f 'not-unicode-class) (loop (cdr fs) (remq 'unicode-class flags)))
-           (else (loop (cdr fs) (cons f flags))))))))
-
-(define (wrap-case-flag sre fs)
+(define (parse-group src i end flags refs)
+  (define (at? k c) (and (< (+ i k) end) (char=? (string-ref src (+ i k)) c)))
+  (define (body from op) (parse-group-body src from end flags refs (lambda (sre) (list op sre))))
+  (define (capturing from wrap)
+    (group-opened! refs)
+    (parse-group-body src from end flags refs wrap))
   (cond
-   ((memq 'case-insensitive fs) `(w/nocase ,sre))
-   ((memq 'case-sensitive fs)   `(w/case ,sre))
-   (else sre)))
-
-(define (wrap-flags-sre sre fs)
-  (let loop ((fs fs) (sre sre))
-    (if (null? fs) sre
-        (let ((f (car fs)))
-          (cond
-           ((eq? f 'case-insensitive) (loop (cdr fs) `(w/nocase ,sre)))
-           ((eq? f 'case-sensitive)   (loop (cdr fs) `(w/case ,sre)))
-           ((memq f '(not-single-line not-multi-line not-ignore-space not-unix-lines
-                      not-unicode-class))
-            (loop (cdr fs) sre))
-           (else (loop (cdr fs) sre)))))))
+    ((not (at? 1 #\?)) (capturing (+ i 1) (lambda (sre) `(submatch ,sre))))
+    ((at? 2 #\=) (body (+ i 3) 'look-ahead))
+    ((at? 2 #\!) (body (+ i 3) 'neg-look-ahead))
+    ((at? 2 #\>) (body (+ i 3) 'atomic))
+    ((and (at? 2 #\<) (at? 3 #\=)) (body (+ i 4) 'look-behind))
+    ((and (at? 2 #\<) (at? 3 #\!)) (body (+ i 4) 'neg-look-behind))
+    ((at? 2 #\<)
+     (let* ((gt (str-scan-char src #\> (+ i 3) end))
+            (name (string->symbol (substring src (+ i 3) gt))))
+       (capturing (+ gt 1) (lambda (sre) `(=> ,name ,sre)))))
+    ;; (?: and (?flags: — an unscoped (?flags) is parse-seq's
+    (else
+     (let ((g (parse-flag-group src i end)))
+       (parse-group-body src (flag-group-end g) end (apply-flag-group flags g) refs
+                         (lambda (sre) sre))))))

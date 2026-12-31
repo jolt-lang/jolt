@@ -33,7 +33,7 @@
             [jolt.backend-scheme.hoist
              :refer [*const-pool* hoist-coll-literal
                      emit-top-cells emit-with-cells hoist-const hoist-const-for
-                     hoist-const-per-site hoist-inline-guard hoist-load-time hoist-seed-root hoist-var-cell
+                     hoist-const-per-site hoist-inline-guard hoist-load-time-site hoist-seed-root hoist-var-cell
                      site-const unique-keyword-key-literal? with-load-time-scope line-text
                      def-meta-line set-line-pairs trace-source-reg linked-def-source-reg]]
             [jolt.backend-scheme.calls
@@ -1566,34 +1566,37 @@
 ;; site's def pool, cache cells, quote pool, or enclosing fn's site-call helper
 ;; and frame names, all bound INSIDE the scope it is hoisted out of, and no tail
 ;; position or local tables, since the analyzer gave it no locals — and bound
-;; once in the top-level form's load-time scope.
+;; once in the top-level form's load-time scope, however many copies of the site
+;; the passes left.
 (defn- emit-load-time-value [node]
-  (hoist-load-time
-   (binding [*const-pool* nil
-             ;; it runs as the unit loads
-             session/*in-fn?* false
-             jolt.backend-scheme.hoist/*cache-cells* nil
-             jolt.backend-scheme.hoist/*const-ids* nil
-             literals/*quote-pool* nil
-             literals/*quote-shared* nil
-             *tail?* false
-             *recur-target* nil
-             *known-procs* {}
-             *array-vecs* {}
-             ;; a sentinel try's escape continuation does not exist where
-             ;; the hoisted expression runs
-             *sentinel-catches* {}
-             *letrec-binders* #{}
-             *dl-self* nil
-             ;; per-fn emission state: the site-call helper and the frame names
-             ;; are bound by the fn the site sits in, which the hoisted
-             ;; expression is not inside
-             session/*site-call* nil
-             session/*self-wrap* nil
-             *trace-site* nil
-             session/*trace-self* #{}
-             *trace-frame* nil]
-     (emit (:expr node)))))
+  (hoist-load-time-site
+   (:site node)
+   (fn []
+     (binding [*const-pool* nil
+               ;; it runs as the unit loads
+               session/*in-fn?* false
+               jolt.backend-scheme.hoist/*cache-cells* nil
+               jolt.backend-scheme.hoist/*const-ids* nil
+               literals/*quote-pool* nil
+               literals/*quote-shared* nil
+               *tail?* false
+               *recur-target* nil
+               *known-procs* {}
+               *array-vecs* {}
+               ;; a sentinel try's escape continuation does not exist where
+               ;; the hoisted expression runs
+               *sentinel-catches* {}
+               *letrec-binders* #{}
+               *dl-self* nil
+               ;; per-fn emission state: the site-call helper and the frame names
+               ;; are bound by the fn the site sits in, which the hoisted
+               ;; expression is not inside
+               session/*site-call* nil
+               session/*self-wrap* nil
+               *trace-site* nil
+               session/*trace-self* #{}
+               *trace-frame* nil]
+       (emit (:expr node))))))
 
 (defn- emit-binding-form [node]
   (case (:op node)

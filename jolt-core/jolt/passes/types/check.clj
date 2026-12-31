@@ -6,6 +6,7 @@
   each other. The inferencer calls these during its walk; the infer-coupled user
   call probes (re-inference) stay in the inferencer."
   (:require [jolt.ir :refer [reduce-ir-children]]
+            [jolt.analyzer.diagnostics :refer [diagnostic-data]]
             [jolt.op-registry :as op-registry]
             [jolt.passes.types.lattice :refer
              [union-type? umembers struct-type? vec-type? set-type? decl-of]]))
@@ -211,6 +212,25 @@
                  :msg (str "cannot call " (type-name callee-t)
                            (let [d (arg-desc callee-node)] (if d (str " " d) ""))
                            " as a function, so this call always throws")})))
+
+;; A check's :error diagnostics are a compile error. The first one is the
+;; message and names the position; the rest are listed under it, so one compile
+;; reports every call in the form that can never succeed.
+(defn- pos-str [pos]
+  (if (and pos (:line pos)) (str (:line pos) ":" (or (:column pos) "?") ": ") ""))
+
+(defn raise-check-errors!
+  "Throw the positioned :analyze/type-error for the :error-level entries of
+  `diags` (a check-form result), if there are any; else nil."
+  [diags]
+  (let [errs (filterv (fn [d] (= :error (:level d))) diags)]
+    (when (seq errs)
+      (let [d (first errs)
+            msg (apply str (:msg d)
+                       (map (fn [e] (str "\n  also at " (pos-str (:pos e)) (:msg e))) (rest errs)))]
+        (throw (ex-info msg (diagnostic-data :analyze/type-error (:pos d)
+                                             {:jolt.error/errors
+                                              (mapv (fn [e] (select-keys e [:op :argpos :type :msg :pos])) errs)})))))))
 
 (defn register-user-fn!
   "Record a (def name (fn [params] body)) — single fixed arity, not redefinable —

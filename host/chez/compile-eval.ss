@@ -493,11 +493,9 @@
 (define jolt-check-raise-fn #f)
 (define jolt-check-unit #f)
 (define (jolt-check-form node)
-  ;; jolt.passes.types is in the image's front half (build.ss
-  ;; bld-image-front-keep): every form evaluated is checked
   (unless jolt-check-form-fn
     (set! jolt-check-form-fn (var-deref "jolt.passes.types" "check-form"))
-    (set! jolt-check-raise-fn (var-deref "jolt.passes.types" "raise-check-errors!"))
+    (set! jolt-check-raise-fn (var-deref "jolt.passes.types.check" "raise-check-errors!"))
     (set! jolt-check-unit ((var-deref "jolt.passes.types" "new-unit"))))
   ;; non-strict, on a unit of its own: only the core error domains, over what
   ;; the form itself proves — no var value, return type or caller from anywhere

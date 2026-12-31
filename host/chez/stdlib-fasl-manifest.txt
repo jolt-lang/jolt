@@ -96,6 +96,7 @@ jolt.native
 jolt.native.ast
 jolt.native.emit
 jolt.native.layout
+jolt.native.make
 jolt.native.memory
 jolt.native.range
 jolt.native.rt

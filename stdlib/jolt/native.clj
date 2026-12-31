@@ -43,10 +43,12 @@
       (native ^:hold-gc [^double x] (* x x))
 
   A region always runs as native code, from the same C. jolt build compiles it
-  with the C compiler and links it into the binary, so a build needs a C compiler
-  for a program with regions. Anywhere else (the REPL, jolt run) jolt compiles
-  the region in process with MIR (github.com/vnmakarov/mir) when its call site
-  loads, so a hot loop runs at native speed while you tune it. Where there is
+  with the C compiler and links it into the binary. Anywhere else (the REPL,
+  jolt run) jolt compiles the region in process with MIR
+  (github.com/vnmakarov/mir) when its call site loads, so a hot loop runs at
+  native speed while you tune it. A build on a machine with no C compiler links
+  MIR into the binary to do the same there, and jolt build --jit links it in so
+  that the program can make regions of its own as it runs (native-fn). Where there is
   no native path (the gambit target, a platform MIR does not support) calling a
   region raises UnsupportedOperationException."
   (:require [clojure.string :as str]
@@ -113,8 +115,8 @@
   constants, so the range analysis works with real numbers (a fixed size, a
   constant stride) and more checks drop out. Each variant is compiled by the
   JIT the first time its values arrive, up to :max-variants of them (8 by
-  default); other values, and a binary jolt build made (which has no JIT), run
-  the region as written. The answers are the same either way."
+  default); other values, and a binary built without --jit, run the region as
+  written. The answers are the same either way."
   [params & body]
   (let [{:keys [sym src region]} (binding [ast/*line* (:line (meta &form))]
                                    (compile-region params body))
@@ -354,9 +356,10 @@
          ~c ~(mapv ffi-types ps) ~(ffi-types ret)))))
 
 (defn jit?
-  "Whether this process can compile a native region itself: true in jolt (the
-  REPL, jolt run) on a machine MIR supports; false in a binary jolt build made,
-  which runs only the regions linked into it."
+  "Whether this process can make native regions as it runs (native-fn, a
+  :specialize region's variants): true in jolt (the REPL, jolt run) on a machine
+  MIR supports, and in a binary built with jolt build --jit; false in any other
+  binary, which runs only the regions it was built with."
   []
   (boolean (jolt.scheme/call "jolt-native-jit?")))
 
@@ -388,31 +391,22 @@
       (def sq (native-fn '[^long n] '((* n n))))
       (sq 7) ;=> 49
 
-  Each distinct region is compiled once and kept, its C source and machine
-  code, for the life of the process: the same params and body answer the
-  compiled code again, but a program that generates regions without bound
-  (one per request, say) grows without bound. Generate per shape and pass the
-  values that vary as parameters, or specialize on them with :specialize and
-  its :max-variants budget.
+  Each distinct region is compiled once and its code kept for the life of the
+  process, as a defined function's is: the same region answers the same fn
+  again. What compiling it used is freed before native-fn returns, and the
+  arrays a call makes when the call ends. A program that generates regions
+  without bound (one per request, say) still adds the code of each, so generate
+  per shape and pass the values that vary as parameters, or specialize on them
+  with :specialize and its :max-variants budget.
 
-  Needs the JIT (jit?): a binary jolt build made has none, and raises
-  UnsupportedOperationException."
+  Needs the JIT (jit?), which a binary has when it was built with jolt build
+  --jit; without one it raises UnsupportedOperationException."
   ([params body] (native-fn params body *ns*))
   ([params body ns]
    (when-not (jit?)
      (throw (UnsupportedOperationException.
-             "jolt.native/native-fn: this process has no JIT (a jolt build binary runs only the regions linked into it)")))
-   (binding [*ns* (the-ns ns)]
-     ;; checked first, so a bad program throws the region's own error; in ns,
-     ;; where its helpers and macros resolve
-     (let [{:keys [sym]} (compile-region params body)
-           f (eval (list 'fn* (mapv #(with-meta % nil) params)
-                         (list* 'jolt.native/native params body)))]
-       ;; loading the fn compiled the region; one the JIT could not compile or
-       ;; link (a defextern nothing loaded defines) raises here, not at a call
-       (when-not (jolt.scheme/call "jolt-native-entry" sym)
-         (jolt.scheme/call "jolt-native-unavailable" sym))
-       f))))
+             "jolt.native/native-fn: this process has no JIT (build the binary with jolt build --jit)")))
+   ((jolt.scheme/call "jolt-native-get-maker") params body ns)))
 
 ;; --- specialization -----------------------------------------------------------
 ;; site symbol -> SiteState. A site's state is made once, when its call site
@@ -554,8 +548,8 @@
 
 (defn linked-regions
   "Each native region whose call site has loaded in this process, as a map of
-  its C symbol to how it runs here: :linked (compiled into a binary jolt build
-  made), :jit (compiled in this process, in the REPL or under jolt run), or
+  its C symbol to how it runs here: :linked (compiled into a binary by jolt
+  build's C compiler), :jit (compiled in this process by MIR), or
   nil (no native path here; calling it raises)."
   []
   (into {} (map (fn [[sym how]] [sym (some-> how keyword)]))

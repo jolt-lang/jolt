@@ -157,6 +157,8 @@
 ;; primitive. Installed here, after both files are loaded; no channel op can
 ;; run before the boot finishes loading, so the hook is always live in use.
 (set! jolt-fiber-wake-fn sa-fiber-resume)
+;; and how a fiber that dies closes a go block's channel (fibers.ss jolt-fiber-dead!)
+(set! jolt-fiber-chan-finish (lambda (ch err) (go-chan-finish! ch err)))
 
 ;; --- R4: go on fibers, and alts! as a wait set (epic jolt-nvpr.5) -------------
 ;;
@@ -178,15 +180,19 @@
 ;; (jolt-fiber-go-spawn thunk) -> buffered(1) channel. Conveys the parent's
 ;; dynamic slice (sa-fiber-spawn reads the spawner's bindings, and starts the
 ;; child with no *txn*: one spawned inside a dosync cannot join the parent's txn,
-;; as a thread cannot).
-(define (jolt-fiber-go-spawn thunk)
+;; as a thread cannot). TASK? for a go block, which on the JVM is a task on a pool's
+;; thread; an io-thread's body has its thread to itself there, and a body that throws
+;; takes the pool's thread down with it.
+(define (jolt-fiber-go-spawn thunk task?)
   (let ((w (ac-make 1 'fixed #f)))
     (go-chan-register! w)                     ; before the spawn — see async.ss
-    (sa-fiber-spawn
+    (jolt-fiber-spawn/chan
      (lambda ()
        (let ((r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))
          (if (car r)
-             (when (not (jolt-nil? (cdr r))) (jolt-async-give w (cdr r)))
+             (begin
+               (when task? (jthread-task-over!))
+               (when (not (jolt-nil? (cdr r))) (jolt-async-give w (cdr r))))
              (begin
                (async-report-uncaught! "go/fiber body (channel closed)" (cdr r))
                ;; Record it on the FIBER as well as on the channel. This guard is
@@ -198,7 +204,8 @@
                ;; jolt-fiber-dead! instead, which sets the same field.
                (jolt-fiber-error-set! (jolt-current-fiber) (cdr r))))
          ;; closes w, after publishing the outcome to the channel's monitors
-         (go-chan-finish! w (and (not (car r)) (cdr r))))))
+         (go-chan-finish! w (and (not (car r)) (cdr r)))))
+     w)
     (jolt-fiber-ensure-carrier!)
     w))
 
