@@ -280,6 +280,32 @@
         (let ((v (hashtable-ref h "TYPE" #f)))
           (when (string? v) (class-statics-replace! cls (list (cons "TYPE" (jolt-class-for v)))))))))
   '("Long" "Integer" "Short" "Byte" "Character" "Boolean" "Double" "Float" "Void"))
+;; jclass-name-assignable? of two class tokens, CC and PP their names, kept by the tokens:
+;; finding an answer by name hashes both names, which was most of what isa? cost, and a
+;; multimethod on class asks it of every method it has. A child's row is (epoch . table by
+;; parent), good while the graph's epoch is the one it was made in. Reads take no lock.
+(define class-isa-rows (make-ephemeron-eq-hashtable))
+(define class-isa-mu (make-mutex))
+(define (class-token-isa? child parent cc pp)
+  (let* ((e (hashtable-ref class-isa-rows child #f))
+         (known (if (and e (fx= (car e) jch-graph-epoch)) (hashtable-ref (cdr e) parent 'ask) 'ask)))
+    (if (boolean? known)
+        known
+        (let* ((epoch (jch-epoch))          ; read BEFORE the walk — see jch-graph-epoch
+               (answer (jclass-name-assignable? pp cc)))
+          (jolt-with-mutex class-isa-mu
+            (let ((e (hashtable-ref class-isa-rows child #f)))
+              (if (and e (fx= (car e) epoch))
+                  (hashtable-set! (cdr e) parent answer)
+                  (let ((row (make-ephemeron-eq-hashtable)))
+                    (hashtable-set! row parent answer)
+                    (hashtable-set! class-isa-rows child (cons epoch row))))))
+          answer))))
+;; NAME joined the graph without a new epoch (jch-register-leaf!): what its token's row
+;; says was found while the graph had no such class.
+(define (class-isa-forget! name)
+  (let ((tok (hashtable-ref jolt-class-for-tbl name #f)))
+    (when tok (jolt-with-mutex class-isa-mu (hashtable-delete! class-isa-rows tok)))))
 ;; A deftype registered AFTER its JVM spelling was interned — through resolve, an
 ;; :import, or a direct jolt-class-for call — left a token under that spelling
 ;; that is not the type's. Drop it, so the next lookup re-interns through the
@@ -288,6 +314,7 @@
 (set! jch-class-registered-hook
   ;; both spellings the JVM-name table maps back to NAME (jch-jvm-name-add!)
   (lambda (name)
+    (class-isa-forget! name)
     (for-each
      (lambda (m)
        (unless (string=? m name)
@@ -524,13 +551,13 @@
         (cons "getClass" (lambda (self) (jolt-class-for "java.lang.Class")))))
 
 
-;; JVM class assignability for isa? (20-coll): true when child and parent are both
-;; class values and parent is child, java.lang.Object (every class's root), or a
-;; modeled ancestor of child.
-;; nil for non-class args, so isa? falls through to its hierarchy/vector logic.
+;; What every array is besides an array, by either spelling (natives-array.ss instance?).
 (define array-super-names
   '("java.io.Serializable" "Serializable" "java.lang.Cloneable" "Cloneable"
     "java.lang.Object" "Object"))
+;; JVM class assignability for isa? (20-coll): true when child and parent are both
+;; class values and parent.isAssignableFrom(child).
+;; nil for non-class args, so isa? falls through to its hierarchy/vector logic.
 (def-var! "jolt.host" "class-isa?"
   (lambda (child parent)
     (let ((cc (class-key child)) (pp (class-key parent)))
@@ -541,10 +568,10 @@
         ((and cc pp (jclass? child) (jclass-retired? child)
               (or (string=? cc pp) (string=? (hsc-last-segment cc) (hsc-last-segment pp))))
          jolt-nil)
-        ;; an array class against the three supers every array has, with no
-        ;; walk (class-hierarchy.ss jch-array-supers)
-        ((and cc pp (jch-array-class-name? cc) (member pp array-super-names)) #t)
-        ((and cc pp (jch-isa? cc pp)) #t)
+        ((and cc pp (if (and (jclass? child) (jclass? parent))
+                        (class-token-isa? child parent cc pp)
+                        (jclass-name-assignable? pp cc)))
+         #t)
         (else jolt-nil)))))
 
 ;; is NAME a class the host models (registered in the class graph, or a fn class)?
