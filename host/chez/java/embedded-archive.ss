@@ -187,7 +187,7 @@
     (call/cc
      (lambda (stop)
        (define (walk path depth)
-         (let ((kind (nio-or-io-exception (lambda () (kind-of path)))))
+         (let ((kind (or-io-exception (lambda () (kind-of path)))))
            (cond
             ((not (symbol? kind))               ; the start names nothing
              (let ((result (nio-call-visitor visitor "visitFileFailed" path kind)))
