@@ -4422,10 +4422,7 @@
   (set! jolt-slurp
         (lambda (src . opts)
           (if (slurp-closes? src)
-              (let ((text (guard (e (#t (jolt-close src) (raise e)))
-                            (apply slurp-source src opts))))
-                (jolt-close src)
-                text)
+              (with-closeable src (lambda (src) (apply slurp-source src opts)))
               (apply slurp-source src opts))))
   (def-var! "clojure.core" "slurp" jolt-slurp))
 

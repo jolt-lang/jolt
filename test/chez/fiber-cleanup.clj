@@ -68,10 +68,38 @@
 (check "inflating a zip entry across time slices" [true true true true]
        (on-fibers 4 #(= text (slurp (str "jar:file:" zip-file "!/a.txt")))))
 
+(defn open-fds [] (count (.list (io/file "/dev/fd"))))
+(defn kill-soon!
+  "Kills the fiber f some microseconds from now, another number of them for each i."
+  [i f]
+  (Thread/sleep 0 (int (* 10000 (mod (* i 37) 100))))
+  (fibers/kill! f (Exception. "stop"))
+  (try (fibers/join f 10000 :stuck) (catch Throwable _)))
+(defn killed-in-read
+  "Whether a stream was closed whose reader, the function f of it, was killed as it
+  waited for the stream."
+  [f]
+  (let [reading (promise) closed (atom false)
+        in (proxy [java.io.InputStream] []
+             (read ([] -1) ([b] -1) ([b off len] (deliver reading true) (a/<!! (a/chan)) -1))
+             (close [] (reset! closed true)))
+        fiber (fibers/spawn #(f in))]
+    (deref reading 10000 nil)
+    (kill-soon! 0 fiber)
+    @closed))
+(check "a slurp that is killed closes its stream" [true true]
+       [(killed-in-read slurp) (killed-in-read #(slurp % :encoding "ISO-8859-1"))])
+(spit in-file (apply str (repeat 2000000 "x")))
+(doseq [encoding ["ISO-8859-1" "Shift_JIS"]]
+  ;; a kill between the open and the read is the collector's to clean up after
+  (check (str "a slurp from " encoding " that is killed closes its file") true
+         (let [before (open-fds)]
+           (dotimes [i 60] (kill-soon! i (fibers/spawn #(slurp in-file :encoding encoding))))
+           (< (- (open-fds) before) 10))))
+
 (doseq [f (.listFiles (io/file (str dir)))] (.delete f))
 (Files/delete dir)
 
-(defn open-fds [] (count (.list (io/file "/dev/fd"))))
 (defn child [& cmd] (.start (ProcessBuilder. (vec cmd))))
 (defn zombies
   "How many of this process's children have ended and wait for it to say so."

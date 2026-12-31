@@ -491,6 +491,14 @@
     (dynamic-wind jolt-finally-in
                   (lambda () (let ((result (proc port))) (close-port port) (set! done? #t) result))
                   (lambda () (unless done? (guard (_ (#t #f)) (close-port port)))))))
+;; PROC's answer for the stream or reader C, which is closed however PROC is left, a
+;; killed fiber's exit too: with-open, for the host.
+(define (with-closeable c proc)
+  (let ((closed? #f))
+    (define (close!) (set! closed? #t) (jolt-close c))
+    (dynamic-wind jolt-finally-in
+                  (lambda () (let ((result (proc c))) (close!) result))
+                  (lambda () (unless closed? (close!))))))
 
 ;; --- entries of an archive as paths ------------------------------------------
 ;; A namespace source or a resource inside a jar on the roots is spelled as the
@@ -3591,10 +3599,7 @@
     ;; The arms below read those as UTF-8 text and ignored :encoding.
     ((and (or (jfile? src) (string? src) (url-jhost? src) (embedded-res? src))
           (not (io-utf8? (io-encoding opts))))
-     (let* ((r (apply jolt-io-reader src opts))
-            (text (guard (e (#t (jolt-close r) (raise e))) (drain-reader r))))
-       (jolt-close r)
-       text))
+     (with-closeable (apply jolt-io-reader src opts) drain-reader))
     ((jfile? src) (slurp-path (jfile-fs src) (jfile-path src)))
     ((embedded-res? src) (utf8-bytes->string (embedded-res-bytes src)))
     ((reader-jhost? src) (drain-reader src))
