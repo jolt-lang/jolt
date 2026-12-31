@@ -68,9 +68,9 @@
    "jolt-bit-xor" ["fxxor" 2]
    "jolt-bit-not" ["fxnot" 1]})
 ;; An operand whose evaluation has no observable effect: constants, locals,
-;; var/the-var reads, quoted literals.
+;; var/the-var reads, quoted literals, and a fn literal, which makes a closure.
 (defn- side-effect-free? [n]
-  (or (contains? #{:const :local :var :the-var :quote} (:op n))
+  (or (contains? #{:const :local :var :the-var :quote :fn} (:op n))
       ;; ...and a CONSTANT collection literal, whose value is fully determined at
       ;; emit time and which is hoisted rather than built here. Without this every
       ;; nested constant map/vector/set read as effectful, so needs-order? wrapped

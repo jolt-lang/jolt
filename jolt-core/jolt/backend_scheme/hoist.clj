@@ -39,6 +39,9 @@
 ;; Whether the innermost constant pool is evaluated as the unit loads: opened
 ;; outside any fn body (a root def's pool, a top-level expression's).
 (def ^:dynamic *pool-at-load?* false)
+;; {:cells :pool :ids}, the collectors open for the fns of a form that runs once, while
+;; the code around them, which has none open, is emitted (emit-around-fns).
+(def ^:dynamic *fn-pool* nil)
 
 ;; Emit a def's init (via the supplied thunk) under a fresh cache-cell collector,
 ;; then wrap the result in a let binding any cells its body registered so they
@@ -236,16 +239,10 @@
             []
             consts)))
 
-(defn- emit-with-scope [cells? emit-thunk]
-  (let [cells (when cells? (atom []))
-        pool (atom {})
-        ids (atom {})
-        raw (binding [*cache-cells* cells
-                      *const-pool* pool
-                      *const-ids* ids
-                      *pool-at-load?* (not *in-fn?*)]
-              (emit-thunk))
-        ;; constants bind eagerly (value first); lazy cache cells start #f. Walked
+;; RAW, emitted with the collectors CELLS (or nil) and POOL open, in a let that binds
+;; what it left in them.
+(defn- bind-collected [cells pool raw]
+  (let [;; constants bind eagerly (value first); lazy cache cells start #f. Walked
         ;; in INSERTION order, which is topological: a constant that references an
         ;; earlier one (a hoisted collection literal over its hoisted keywords) was
         ;; interned after it; see hoist-const. Deterministic for a given emit,
@@ -262,7 +259,31 @@
     (if (and cells (seq @cells))
       (str "(let (" (str/join " " (map (fn [c] (str "(" c " #f)")) @cells)) ") " body ")")
       body)))
-(defn emit-with-cells [emit-thunk] (emit-with-scope true emit-thunk))
+(defn- emit-collecting [{:keys [cells pool ids]} emit-thunk]
+  (binding [*cache-cells* cells
+            *const-pool* pool
+            *const-ids* ids
+            *pool-at-load?* (not *in-fn?*)]
+    (emit-thunk)))
+(defn- collectors [cells?] {:cells (when cells? (atom [])) :pool (atom {}) :ids (atom {})})
+(defn emit-with-cells [emit-thunk]
+  (let [c (collectors true)]
+    (bind-collected (:cells c) (:pool c) (emit-collecting c emit-thunk))))
+;; The same for a form that runs once and has fns in it: they get the collectors
+;; (emit-in-fn-pool), and the code around them does without. A call there is then a
+;; plain one, with no let for its var cell and no second arm for a var that holds a
+;; procedure, which cost a third of what (extend-type T P (m [_] 1)) takes to compile.
+(defn- emit-around-fns [cells? emit-thunk]
+  (let [c (collectors cells?)]
+    (bind-collected (:cells c) (:pool c)
+                    (binding [*cache-cells* nil *const-pool* nil *const-ids* nil *fn-pool* c]
+                      (emit-thunk)))))
+;; EMIT, which emits a fn, is told whether the fn is one of those a form that runs once
+;; makes outside any other.
+(defn emit-in-fn-pool [emit]
+  (if (and *fn-pool* (nil? *const-pool*))
+    (emit-collecting *fn-pool* #(emit true))
+    (emit false)))
 ;; A cache-cell scope for a top-level EXPRESSION (jolt-g3u). Without it the
 ;; collector exists only inside a def, so every var / protocol / ctor site in a
 ;; bare top-level form resolves PER ACCESS. Measured: a var-ref call at such a
@@ -358,17 +379,18 @@
     ;; that repeats. A def's remaining pieces run once.
     (or (not (var-cache?)) (= :def (:op node))) (emit-thunk)
     (top-form-repeats? node) (emit-with-cells emit-thunk)
-    (top-form-has-fn? node) (emit-with-scope false emit-thunk)
+    (top-form-has-fn? node) (emit-around-fns false emit-thunk)
     :else (emit-thunk)))
 
-;; A def's INIT, by the same rule: one with no loop and no fn runs once, as its def
-;; does, so it takes no cells and no pool. What it takes them for is a `let` around
-;; the init, and Chez compiles a form that holds one where it interprets a plain call
-;; of variables and constants: (def x y) ran in 112 us with the pool and 10 without.
+;; A def's INIT, by the same rule: one with no loop runs once, as its def does, so the
+;; code outside its fns takes no cells and no pool. What it takes them for is a `let`
+;; around the init, and Chez compiles a form that holds one where it interprets a plain
+;; call of variables and constants: (def x y) ran in 112 us with the pool and 10 without.
 (defn emit-init-cells [init emit-thunk]
-  (if (and (var-cache?) (not (top-form-repeats? init)) (not (top-form-has-fn? init)))
-    (emit-thunk)
-    (emit-with-cells emit-thunk)))
+  (cond
+    (or (not (var-cache?)) (top-form-repeats? init)) (emit-with-cells emit-thunk)
+    (top-form-has-fn? init) (emit-around-fns true emit-thunk)
+    :else (emit-thunk)))
 
 ;; Hoist the VAR CELL a late-bound reference reads through, so the name lookup
 ;; (string-append + string-hash + a hashtable probe, measured at ~102ns) runs once
