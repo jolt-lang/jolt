@@ -3,11 +3,14 @@
 ;; Chez gives each thread one engine timer (set-timer, timer-interrupt-handler),
 ;; polled at procedure calls and loop back-edges. It is the only interrupt that
 ;; reaches every thread: a signal handler runs on the main thread whichever
-;; thread the signal landed on, and the keyboard interrupt carries SIGINT. Three
+;; thread the signal landed on, and the keyboard interrupt carries SIGINT. Four
 ;; things want it:
 ;;
 ;;   sample    the sampling profiler (sampler.ss): records the stack and
 ;;             always returns.
+;;   limit     the stack and heap limits (rt.ss jolt-check-limits!), when a
+;;             collection found one passed where no error may be raised: asks
+;;             again, and raises once it may.
 ;;   poll      jolt-run-interruptible (java/concurrency.ss): checks the
 ;;             innermost borrow's token and may escape out of the body.
 ;;   preempt   fiber preemption (fibers.ss): may switch the fiber out.
@@ -15,9 +18,9 @@
 ;; Each is a SLOT holding a demand: how many ticks until it is next due, or #f.
 ;; The timer is armed for the nearest demand, and when it fires every demand is
 ;; charged the ticks that passed and the due clients run in slot order. The
-;; sampler goes first because it returns, then the poll, which may escape, then
-;; the preemption, which may switch. A client that cannot act yet re-registers a
-;; short retry, as the preempt handler already did.
+;; sampler goes first because it returns, then the limit and the poll, which may
+;; escape, then the preemption, which may switch. A client that cannot act yet
+;; re-registers a short retry, as the preempt handler already did.
 ;;
 ;; WHY A SCHEDULER AND NOT HAND-OFFS. run-interruptible used to borrow the timer
 ;; from the fiber scheduler: save the handler, install its own, count the ticks
@@ -48,18 +51,20 @@
 ;; state vector layout
 (define jolt-tick-armed 0)      ; the ticks the timer was last armed with, 0 = disarmed
 (define jolt-tick-slot-sample 1)
-(define jolt-tick-slot-poll 2)
-(define jolt-tick-slot-preempt 3)
-(define jolt-tick-firing 4)     ; #t while the dispatcher runs the sampler: re-arm at the end
-(define jolt-tick-sampler 5)    ; sampler.ss's per-thread record, or #f
-(define jolt-tick-state-size 6)
+(define jolt-tick-slot-limit 2)
+(define jolt-tick-slot-poll 3)
+(define jolt-tick-slot-preempt 4)
+(define jolt-tick-firing 5)     ; #t while the dispatcher runs the sampler: re-arm at the end
+(define jolt-tick-sampler 6)    ; sampler.ss's per-thread record, or #f
+(define jolt-tick-state-size 7)
 
 ;; The clients, by slot. Assigned by the files that define them, which load after
-;; this one: sampler.ss sets the sample client, java/concurrency.ss the poll
-;; client. The preempt client is read at call time, so fibers.ss's handler is
-;; found however late it is defined.
+;; this one: sampler.ss sets the sample client, rt.ss the limit client,
+;; java/concurrency.ss the poll client. The preempt client is read at call time,
+;; so fibers.ss's handler is found however late it is defined.
 (define jolt-tick-clients
   (vector #f
+          (lambda () (void))
           (lambda () (void))
           (lambda () (void))
           (lambda () (jolt-fiber-preempt-handler))))
@@ -167,19 +172,20 @@
         (let ((d (vector-ref s i)))
           (when d (vector-set! s i (fx- d el))))))))
 
-;; Arm the timer for the nearest demand. With no sample or poll demand left the
-;; thread goes back to solo, and the preempt demand, if any, goes back into the
-;; timer.
+;; Arm the timer for the nearest demand. With no demand left but a preemption's
+;; the thread goes back to solo, and that one, if any, goes back into the timer.
 (define (jolt-tick-arm! s) (jolt-tick-arm*! s #t))
 (define (jolt-tick-arm*! s may-go-solo?)
   (let ((a (vector-ref s jolt-tick-slot-sample))
+        (l (vector-ref s jolt-tick-slot-limit))
         (b (vector-ref s jolt-tick-slot-poll))
         (c (vector-ref s jolt-tick-slot-preempt)))
-    (if (and may-go-solo? (not a) (not b) (not (vector-ref s jolt-tick-sampler)))
+    (if (and may-go-solo? (not a) (not l) (not b) (not (vector-ref s jolt-tick-sampler)))
         (begin
           (set-virtual-register! 13 0)
           (set-timer (if c (fxmax 1 c) jolt-tick-watch-ticks)))
         (let* ((m (if (and b (or (not a) (fx<? b a))) b a))
+               (m (if (and l (or (not m) (fx<? l m))) l m))
                (m (if (and c (or (not m) (fx<? c m))) c m)))
           (when m
             (let ((n (fxmax 1 m)))
@@ -190,6 +196,10 @@
   (let ((d (vector-ref s slot)))
     (and d (fx<=? d 0)
          (begin (vector-set! s slot #f) #t))))
+;; Take the demand in SLOT whether it is due yet or not: was there one?
+(define (jolt-tick-take! s slot)
+  (and (vector-ref s slot)
+       (begin (vector-set! s slot #f) #t)))
 
 ;; The handler, installed on a thread the first time anything other than the
 ;; fiber scheduler registers there, and by the scheduler for every drain.
@@ -219,12 +229,16 @@
          ;; a poll that waited for its own deadline would never get one. An
          ;; early check costs a token read.
          (dp (or (jolt-tick-due? s jolt-tick-slot-poll)
-                 (and dq (vector-ref s jolt-tick-slot-poll)
-                      (begin (vector-set! s jolt-tick-slot-poll #f) #t)))))
+                 (and dq (jolt-tick-take! s jolt-tick-slot-poll))))
+         ;; A pending limit runs with either of them, and first. Left to its own
+         ;; deadline it could fire at the entry of the other client, and its throw
+         ;; would take that client's demand with it.
+         (dl (or (jolt-tick-due? s jolt-tick-slot-limit)
+                 (and (or dp dq) (jolt-tick-take! s jolt-tick-slot-limit)))))
     ;; The sampler runs with interrupts on, and it can raise (it allocates, and
     ;; the collect-request handler raises past the heap cap). An escape must not
     ;; leave firing set, which turns every later demand into a write nobody arms
-    ;; for, nor take the poll and preemption this fire took off the books.
+    ;; for, nor take what else this fire took off the books.
     (when ds
       (vector-set! s jolt-tick-firing #t)
       (enable-interrupts)
@@ -237,6 +251,7 @@
               (disable-interrupts)
               (vector-set! s jolt-tick-firing #f)
               (jolt-tick-account! s)
+              (when dl (vector-set! s jolt-tick-slot-limit 1))
               (when dp (vector-set! s jolt-tick-slot-poll 1))
               (when dq (vector-set! s jolt-tick-slot-preempt 1))
               (jolt-tick-arm! s)
@@ -250,16 +265,23 @@
     ;; a preemption already due. Here it is not due, it is the one about to run,
     ;; and arming it again lands a second preemption inside the first: the fiber
     ;; is queued twice. The next change of demand settles the thread back to solo.
-    (jolt-tick-arm*! s (not (or dp dq)))
+    (jolt-tick-arm*! s (not (or dl dp dq)))
     (enable-interrupts)
-    ;; A poll that escapes (run-interruptible's token was set) skips the
-    ;; preemption after it, so with one due the escape puts it back, due at once.
-    (when dp
-      (if dq
-          (let ((done #f))
-            (dynamic-wind
-              void
-              (lambda () ((vector-ref jolt-tick-clients jolt-tick-slot-poll)) (set! done #t))
-              (lambda () (unless done (jolt-tick-preempt! 1)))))
-          ((vector-ref jolt-tick-clients jolt-tick-slot-poll))))
+    (when dl (jolt-tick-run! jolt-tick-slot-limit dp dq))
+    (when dp (jolt-tick-run! jolt-tick-slot-poll #f dq))
     (when dq ((vector-ref jolt-tick-clients jolt-tick-slot-preempt)))))
+;; Run the client in SLOT, which may escape (an error past a limit, a poll whose token
+;; was set) and so skip the clients after it: the poll, when DP, and the preemption,
+;; when DQ, are then put back, due at once.
+(define (jolt-tick-run! slot dp dq)
+  (let ((run (vector-ref jolt-tick-clients slot)))
+    (if (or dp dq)
+        (let ((done #f))
+          (dynamic-wind
+            void
+            (lambda () (run) (set! done #t))
+            (lambda ()
+              (unless done
+                (when dp (jolt-tick-set! jolt-tick-slot-poll 1))
+                (when dq (jolt-tick-preempt! 1))))))
+        (run))))

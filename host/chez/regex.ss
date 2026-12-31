@@ -81,7 +81,7 @@
 ;; it does not model keeps the DFA.
 ;;
 ;; Even there the DFA only answers WHERE the first match starts, which both
-;; semantics agree on; the backtracking matcher irx-finish! attaches runs from
+;; semantics agree on; the backtracking matcher irx-build attaches runs from
 ;; that start and decides where the match ends (jolt-6gkc). Keeping the DFA's own
 ;; end made #"[ab]|c*.+" answer "bb" on "bb" where the JVM answers "b".
 ;;
@@ -93,17 +93,19 @@
 ;; Java regex feature set: escapes, char classes, Unicode \p{...}, quantifiers,
 ;; groups, flags, anchors, etc. The pattern is parsed ONCE and emitted as SRE
 ;; directly, so features compose correctly.
-(define (sre-has-backref? sre)
+;; Is the list X a set of characters? There is no node to look for in one, and a
+;; case-insensitive pattern has one for each of its letters.
+(define (sre-char-set? x) (memq (car x) '(/ ~ & -)))
+;; Does SRE hold a node whose head is in HEADS?
+(define (sre-has-head? sre heads)
   (let walk ((x sre))
-    (cond ((pair? x)
-           (if (memq (car x) '(backref backref-ci))
-               #t
-               (let lp ((xs (cdr x)))
-                 (and (pair? xs) (or (walk (car xs)) (lp (cdr xs)))))))
-          ((vector? x) (let lp ((i 0))
-                         (and (< i (vector-length x))
-                              (or (walk (vector-ref x i)) (lp (+ i 1))))))
-          (else #f))))
+    (and (pair? x)
+         (not (sre-char-set? x))
+         (or (and (memq (car x) heads) #t)
+             (let lp ((xs (cdr x)))
+               (and (pair? xs) (or (walk (car xs)) (lp (cdr xs)))))))))
+(define (sre-has-backref? sre) (sre-has-head? sre '(backref backref-ci)))
+(define (sre-has-group? sre) (sre-has-head? sre '(submatch submatch-named => backref backref-ci)))
 
 ;; Can the backtracking matcher run this SRE in linear time per start position?
 ;;
@@ -136,7 +138,7 @@
         ((pair? x)
          (case (car x)
            ((look-ahead neg-look-ahead look-behind neg-look-behind) #t)
-           ((seq : submatch $ => submatch-named atomic w/case w/nocase)
+           ((seq : submatch $ => submatch-named atomic)
             (let lp ((xs (cdr x)))
               (or (null? xs) (and (sre-zero-width? (car xs)) (lp (cdr xs))))))
            ((or) (let lp ((xs (cdr x)))
@@ -150,8 +152,9 @@
            (and (memq (car x) '(** **?)) (not (number? (caddr x)))))))
 
 (define (sre-has-unbounded-rep? x)
-  (or (sre-unbounded-rep? x)
-      (and (pair? x)
+  (and (pair? x)
+       (not (sre-char-set? x))
+       (or (sre-unbounded-rep? x)
            (let lp ((xs (cdr x)))
              (and (pair? xs) (or (sre-has-unbounded-rep? (car xs)) (lp (cdr xs))))))))
 
@@ -165,8 +168,8 @@
       ((string? (car x)) #t)                 ; ("abc"), an enumerated char set
       (else
        (case (car x)
-         ((~ & - /) #t)                      ; a char set: one unit, no retry
-         ((seq : submatch $ => submatch-named atomic w/case w/nocase)
+         ((/ ~ & -) #t)                      ; a char set: one unit, no retry
+         ((seq : submatch $ => submatch-named atomic)
           ;; every element safe, and nothing that can consume after a repetition
           (let lp ((xs (if (memq (car x) '(=> submatch-named)) (cddr x) (cdr x))))
             (cond ((null? xs) #t)
@@ -248,23 +251,10 @@
 (define (condition-message-of e)
   (if (and (condition? e) (message-condition? e)) (condition-message e) "Unsupported pattern"))
 
-;; capturing groups in an SRE — the translator emits (submatch …) for plain
-;; groups and (=> name …) for named ones; counting the SRE directly picks the
-;; engine without a throwaway compile.
-(define (sre-count-submatches sre)
-  (let walk ((x sre) (n 0))
-    (cond ((pair? x)
-           (let ((n (if (memq (car x) '(submatch submatch-named =>)) (+ n 1) n)))
-             (let lp ((xs (cdr x)) (n n))
-               (if (pair? xs) (lp (cdr xs) (walk (car xs) n)) n))))
-          ((vector? x) (let lp ((i 0) (n n))
-                         (if (< i (vector-length x)) (lp (+ i 1) (walk (vector-ref x i) n)) n)))
-          (else n))))
-
-;; Each regex-cache entry is a 6-slot vector:
-;;   #(irx-or-#f sre opts backtrack? search-plan-or-#f anchored-irx-or-#f)
-;; Slots 0 and 5 are filled lazily once by regex-entry-irx under regex-cache-mutex;
-;; slot 4 is filled lazily once by regex-compiled-search-plan.
+;; Each regex-cache entry is a 5-slot vector:
+;;   #(irx-or-#f sre backtrack? search-plan-or-#f anchored-irx-or-#f)
+;; Slots 0 and 4 are filled lazily once by regex-entry-irx under regex-cache-mutex;
+;; slot 3 is filled lazily once by regex-compiled-search-plan.
 ;; The HIT is read without the mutex and only a miss takes it, then
 ;; re-reads under it: every (jolt-regex "src") — which is what a #"…" literal
 ;; evaluates each time it is reached — comes through here, and with the lookup
@@ -278,16 +268,14 @@
       (jolt-with-mutex regex-cache-mutex
         (or (hashtable-ref regex-cache source #f)
             (let ((entry (guard (e (#t (regex-syntax-error source e)))
-                           (let-values (((sre opts) (java-pattern->sre source)))
-                             (vector #f sre opts
-                                     (or (sre-has-backref? sre)
-                                         (> (sre-count-submatches sre) 0)
-                                         (sre-linear-backtrack? sre))
+                           (let ((sre (java-pattern->sre source)))
+                             (vector #f sre
+                                     (or (sre-has-group? sre) (sre-linear-backtrack? sre))
                                      #f #f)))))
               (hashtable-set! regex-cache source (jolt-published entry))
               entry)))))
 
-;; Two adjustments to a freshly built irregex, made before it is cached.
+;; The irregex of an SRE, with two adjustments made before it is cached.
 ;;
 ;; A DFA-compiled pattern also gets the BACKTRACKING matcher, in the irregex's
 ;; otherwise empty nfa slot. The DFA is POSIX leftmost-longest and only finds
@@ -301,12 +289,13 @@
 ;; runs to the end of the input so there is nothing left to find — but #"(?s).*"
 ;; finds "" at the end after "c", and (.find m 1) on #"(?s)b.*" over "ab" finds
 ;; "b". The scan loops below stop at a consumer, so both came back nil.
-(define (irx-finish! sre irx opts)
-  (when (irregex-dfa irx)
-    (vector-set! irx 3 (irregex-nfa (apply irregex sre 'backtrack opts))))
-  (when (and (flag-set? (irregex-flags irx) ~consumer?) (not (sre-bos? sre)))
-    (vector-set! irx 4 (flag-clear (irregex-flags irx) ~consumer?)))
-  irx)
+(define (irx-build sre backtrack?)
+  (let ((irx (if backtrack? (irregex sre 'backtrack) (irregex sre))))
+    (when (irregex-dfa irx)
+      (vector-set! irx 3 (irregex-nfa (irregex sre 'backtrack))))
+    (when (and (flag-set? (irregex-flags irx) ~consumer?) (not (sre-bos? sre)))
+      (vector-set! irx 4 (flag-clear (irregex-flags irx) ~consumer?)))
+    irx))
 
 ;; the built engine for source, compiling once on first demand into SLOT of its
 ;; entry, from what SRE-OF makes of the pattern's SRE. A capturing
@@ -319,20 +308,14 @@
         (jolt-with-mutex regex-cache-mutex
           (let ((entry (or (hashtable-ref regex-cache source #f) entry)))
             (or (vector-ref entry slot)
-                (let* ((sre (sre-of (vector-ref entry 1))) (opts (vector-ref entry 2))
-                       (irx (guard (e (#t (regex-syntax-error source e)))
-                              (irx-finish!
-                               sre
-                               (if (vector-ref entry 3)
-                                   (apply irregex sre 'backtrack opts)
-                                   (apply irregex sre opts))
-                               opts))))
+                (let ((irx (guard (e (#t (regex-syntax-error source e)))
+                             (irx-build (sre-of (vector-ref entry 1)) (vector-ref entry 2)))))
                   (vector-set! entry slot (jolt-published irx))
                   irx)))))))
 (define (regex-compiled-irx source) (regex-entry-irx source 0 (lambda (sre) sre)))
 ;; The same engine for the pattern after a bos, which irregex tries where the search
 ;; starts and nowhere else.
-(define (regex-anchored-irx source) (regex-entry-irx source 5 (lambda (sre) (list 'seq 'bos sre))))
+(define (regex-anchored-irx source) (regex-entry-irx source 4 (lambda (sre) (list 'seq 'bos sre))))
 
 (define (jolt-regex source)
   (regex-parsed-entry source)        ; eager syntax validation, no engine build
@@ -807,8 +790,8 @@
     (rx-seq-with-plan (regex-t-search-plan pat) str)))
 
 ;; ---- search acceleration & flat-segment scanner -----------------------------
-;; Lazily compiled once per regex-t from its already-parsed (sre opts) and cached
-;; on both regex-cache (slot 4) and regex-t's search-cell.
+;; Lazily compiled once per regex-t from its already-parsed SRE and cached
+;; on both regex-cache (slot 3) and regex-t's search-cell.
 ;;
 ;; Tiers (all provably 100% exact for Java/Clojure leftmost-first semantics):
 ;;   1. Pure literal ('lit-char, 'lit-str): direct fixnum scan, returns cached
@@ -1077,7 +1060,7 @@
 
 ;; Unwrap trivial 1-element seq/: wrappers when inspecting a repetition body.
 (define (rx-unwrap-single x)
-  (if (and (pair? x) (memq (car x) '(seq : atomic w/case))
+  (if (and (pair? x) (memq (car x) '(seq : atomic))
            (pair? (cdr x)) (null? (cddr x)))
       (rx-unwrap-single (cadr x))
       x))
@@ -1139,69 +1122,68 @@
               (vector (car op) (cdr op))))
         ops)))
 
-;; Attempt to compile (sre opts) into a Tier 1 (literal) or Tier 2 (flat-segment)
+;; Attempt to compile an SRE into a Tier 1 (literal) or Tier 2 (flat-segment)
 ;; search plan. Returns #f for any pattern outside the provably backtracking-free
 ;; flat subset.
-(define (rx-compile-flat sre opts)
-  (and (not (memq 'case-insensitive opts))
-       (let ((ngroups 0)
-             (rev-ops '())
-             (has-mandatory #f))
-         (define (push-lit! str)
-           (when (fx>? (string-length str) 0)
-             (set! has-mandatory #t)
-             (if (and (pair? rev-ops) (eq? (caar rev-ops) 'lit))
-                 (set-car! rev-ops (cons 'lit (string-append (cdar rev-ops) str)))
-                 (set! rev-ops (cons (cons 'lit str) rev-ops)))))
-         (define (make-cs-op tag body)
-           (let ((b (rx-unwrap-single body)))
-             (and (rx-sre-cset-able? b)
-                  (let ((raw (guard (e (#t #f)) (sre->cset b #f))))
-                    (and raw (not (cset-empty? raw))
-                         (begin
-                           (when (not (eq? tag 'cset*)) (set! has-mandatory #t))
-                           (set! rev-ops (cons (cons tag (make-rx-cset raw)) rev-ops))
-                           #t))))))
-         (define (walk x)
-           (cond
-             ((char? x) (push-lit! (string x)) #t)
-             ((string? x) (push-lit! x) #t)
-             ((pair? x)
-              (cond
-                ((and (string? (car x)) (null? (cdr x)))
-                 (make-cs-op 'cset1 x))
-                (else
-                 (case (car x)
-                   ((seq : atomic w/case)
-                    (let lp ((xs (cdr x)))
-                      (or (null? xs) (and (walk (car xs)) (lp (cdr xs))))))
-                   ((submatch $)
-                    (set! ngroups (fx+ ngroups 1))
-                    (let ((k ngroups))
-                      (set! rev-ops (cons (cons 'gstart k) rev-ops))
-                      (and (let lp ((xs (cdr x)))
-                             (or (null? xs) (and (walk (car xs)) (lp (cdr xs)))))
-                           (begin (set! rev-ops (cons (cons 'gend k) rev-ops)) #t))))
-                   ((=> submatch-named)
-                    (set! ngroups (fx+ ngroups 1))
-                    (let ((k ngroups))
-                      (set! rev-ops (cons (cons 'gstart k) rev-ops))
-                      (and (let lp ((xs (cddr x)))
-                             (or (null? xs) (and (walk (car xs)) (lp (cdr xs)))))
-                           (begin (set! rev-ops (cons (cons 'gend k) rev-ops)) #t))))
-                   ((+) (make-cs-op 'cset+ (sre-sequence (cdr x))))
-                   ((*) (make-cs-op 'cset* (sre-sequence (cdr x))))
-                   ((~ & - / or) (make-cs-op 'cset1 x))
-                   (else #f)))))
-             ((symbol? x)
-              (and (not (sre-zero-width? x))
-                   (make-cs-op 'cset1 x)))
-             (else #f)))
-         (and (walk sre)
-              has-mandatory
-              (let ((ops (reverse rev-ops)))
-                (and (rx-flat-disjoint? ops)
-                     (rx-select-flat-plan ops ngroups)))))))
+(define (rx-compile-flat sre)
+  (let ((ngroups 0)
+        (rev-ops '())
+        (has-mandatory #f))
+    (define (push-lit! str)
+      (when (fx>? (string-length str) 0)
+        (set! has-mandatory #t)
+        (if (and (pair? rev-ops) (eq? (caar rev-ops) 'lit))
+            (set-car! rev-ops (cons 'lit (string-append (cdar rev-ops) str)))
+            (set! rev-ops (cons (cons 'lit str) rev-ops)))))
+    (define (make-cs-op tag body)
+      (let ((b (rx-unwrap-single body)))
+        (and (rx-sre-cset-able? b)
+             (let ((raw (guard (e (#t #f)) (sre->cset b #f))))
+               (and raw (not (cset-empty? raw))
+                    (begin
+                      (when (not (eq? tag 'cset*)) (set! has-mandatory #t))
+                      (set! rev-ops (cons (cons tag (make-rx-cset raw)) rev-ops))
+                      #t))))))
+    (define (walk x)
+      (cond
+        ((char? x) (push-lit! (string x)) #t)
+        ((string? x) (push-lit! x) #t)
+        ((pair? x)
+         (cond
+           ((and (string? (car x)) (null? (cdr x)))
+            (make-cs-op 'cset1 x))
+           (else
+            (case (car x)
+              ((seq : atomic)
+               (let lp ((xs (cdr x)))
+                 (or (null? xs) (and (walk (car xs)) (lp (cdr xs))))))
+              ((submatch $)
+               (set! ngroups (fx+ ngroups 1))
+               (let ((k ngroups))
+                 (set! rev-ops (cons (cons 'gstart k) rev-ops))
+                 (and (let lp ((xs (cdr x)))
+                        (or (null? xs) (and (walk (car xs)) (lp (cdr xs)))))
+                      (begin (set! rev-ops (cons (cons 'gend k) rev-ops)) #t))))
+              ((=> submatch-named)
+               (set! ngroups (fx+ ngroups 1))
+               (let ((k ngroups))
+                 (set! rev-ops (cons (cons 'gstart k) rev-ops))
+                 (and (let lp ((xs (cddr x)))
+                        (or (null? xs) (and (walk (car xs)) (lp (cdr xs)))))
+                      (begin (set! rev-ops (cons (cons 'gend k) rev-ops)) #t))))
+              ((+) (make-cs-op 'cset+ (sre-sequence (cdr x))))
+              ((*) (make-cs-op 'cset* (sre-sequence (cdr x))))
+              ((~ & - / or) (make-cs-op 'cset1 x))
+              (else #f)))))
+        ((symbol? x)
+         (and (not (sre-zero-width? x))
+              (make-cs-op 'cset1 x)))
+        (else #f)))
+    (and (walk sre)
+         has-mandatory
+         (let ((ops (reverse rev-ops)))
+           (and (rx-flat-disjoint? ops)
+                (rx-select-flat-plan ops ngroups))))))
 
 ;; Linearity of the retrying flat scanners (flat-lit, flat-pivot, flat-cset).
 ;; Each of them tries a candidate start, runs the ops after the leading element
@@ -1334,149 +1316,121 @@
 
 ;; Tier 3A: extract mandatory leading literal prefix from an arbitrary SRE
 ;; (skipping leading zero-width assertions). Returns non-empty string or #f.
-(define (rx-sre-leading-lit sre opts)
-  (let ((ci0 (and (memq 'case-insensitive opts) #t)))
-    (define (walk x ci? acc)
-      (cond
-        (ci? (values acc #t))
-        ((char? x) (values (cons x acc) #f))
-        ((string? x)
-         (let ((n (string-length x)))
-           (let lp ((i 0) (acc acc))
-             (if (fx>=? i n)
-                 (values acc #f)
-                 (lp (fx+ i 1) (cons (string-ref x i) acc))))))
-        ((symbol? x)
-         (if (sre-zero-width? x) (values acc #f) (values acc #t)))
-        ((pair? x)
-         (case (car x)
-           ((seq : submatch $ atomic)
-            (let lp ((xs (cdr x)) (acc acc))
-              (if (null? xs)
-                  (values acc #f)
-                  (let-values (((acc2 done?) (walk (car xs) ci? acc)))
-                    (if done? (values acc2 #t) (lp (cdr xs) acc2))))))
-           ((=> submatch-named)
-            (let lp ((xs (cddr x)) (acc acc))
-              (if (null? xs)
-                  (values acc #f)
-                  (let-values (((acc2 done?) (walk (car xs) ci? acc)))
-                    (if done? (values acc2 #t) (lp (cdr xs) acc2))))))
-           ((w/case)
-            (let lp ((xs (cdr x)) (acc acc))
-              (if (null? xs)
-                  (values acc #f)
-                  (let-values (((acc2 done?) (walk (car xs) #f acc)))
-                    (if done? (values acc2 #t) (lp (cdr xs) acc2))))))
-           ((look-ahead neg-look-ahead look-behind neg-look-behind)
-            (values acc #f))
-           (else (values acc #t))))
-        (else (values acc #t))))
-    (let-values (((rev-chars _done) (walk sre ci0 '())))
-      (and (pair? rev-chars)
-           (list->string (reverse rev-chars))))))
+(define (rx-sre-leading-lit sre)
+  ;; → (values the literal so far, newest first; is it at its end?)
+  (define (walk x acc)
+    (cond
+      ((char? x) (values (cons x acc) #f))
+      ((string? x)
+       (let ((n (string-length x)))
+         (let lp ((i 0) (acc acc))
+           (if (fx>=? i n)
+               (values acc #f)
+               (lp (fx+ i 1) (cons (string-ref x i) acc))))))
+      ((symbol? x) (values acc (not (sre-zero-width? x))))
+      ((pair? x)
+       (case (car x)
+         ((seq : submatch $ atomic) (walk-all (cdr x) acc))
+         ((=> submatch-named) (walk-all (cddr x) acc))
+         ((look-ahead neg-look-ahead look-behind neg-look-behind) (values acc #f))
+         (else (values acc #t))))
+      (else (values acc #t))))
+  (define (walk-all xs acc)
+    (if (null? xs)
+        (values acc #f)
+        (let-values (((acc done?) (walk (car xs) acc)))
+          (if done? (values acc #t) (walk-all (cdr xs) acc)))))
+  (let-values (((rev-chars _done) (walk sre '())))
+    (and (pair? rev-chars)
+         (list->string (reverse rev-chars)))))
 
 ;; Tier 3B: compute a sound over-approximation of the first character of any
 ;; match of SRE (when SRE is provably non-nullable). Returns (cons tbl non-ascii?)
 ;; when selective, else #f.
-(define (rx-sre-first-chars sre opts)
-  (let ((ci0 (and (memq 'case-insensitive opts) #t))
-        (saw-ci #f))
-    (define (walk x ci?)
-      (when ci? (set! saw-ci #t))
-      (cond
-        ((char? x)
-         (values (if ci? (cset-case-insensitive (char->cset x)) (char->cset x)) #f))
-        ((string? x)
-         (if (fx=? (string-length x) 0)
-             (values (vector) #t)
-             (let ((c (string-ref x 0)))
-               (values (if ci? (cset-case-insensitive (char->cset c)) (char->cset c)) #f))))
-        ((symbol? x)
-         (cond
-           ((sre-zero-width? x) (values (vector) #t))
-           ((rx-sre-cset-able? x)
-            (let ((cs (guard (e (#t #f)) (sre->cset x ci?))))
-              (if cs (values cs #f) (values #f #f))))
-           (else (values #f #f))))
-        ((pair? x)
-         (cond
-           ((and (string? (car x)) (null? (cdr x)))
-            (let ((cs (guard (e (#t #f)) (sre->cset x ci?))))
-              (if cs (values cs #f) (values #f #f))))
-           (else
-            (case (car x)
-              ((~ & - /)
-               (let ((cs (guard (e (#t #f)) (sre->cset x ci?))))
-                 (if cs (values cs #f) (values #f #f))))
-              ((w/case) (walk (sre-sequence (cdr x)) #f))
-              ((w/nocase) (walk (sre-sequence (cdr x)) #t))
-              ((seq : submatch $ atomic)
-               (let lp ((xs (cdr x)) (acc (vector)) (nullable? #t))
-                 (cond
-                   ((or (not nullable?) (null? xs)) (values acc nullable?))
-                   (else
-                    (let-values (((ec en) (walk (car xs) ci?)))
-                      (if (not ec)
-                          (values #f #f)
-                          (lp (cdr xs) (cset-union acc ec) en)))))))
-              ((=> submatch-named)
-               (walk (sre-sequence (cddr x)) ci?))
-              ((or)
-               (let lp ((xs (cdr x)) (acc (vector)) (nullable? #f))
-                 (if (null? xs)
-                     (values acc nullable?)
-                     (let-values (((ec en) (walk (car xs) ci?)))
-                       (if (not ec)
-                           (values #f #f)
-                           (lp (cdr xs) (cset-union acc ec) (or nullable? en)))))))
-              ((+ +?) (walk (sre-sequence (cdr x)) ci?))
-              ((* *? ? ??)
-               (let-values (((ec _en) (walk (sre-sequence (cdr x)) ci?)))
-                 (if ec (values ec #t) (values #f #f))))
-              ((=)
+(define (rx-sre-first-chars sre)
+  (define (walk x)
+    (cond
+      ((char? x)
+       (values (char->cset x) #f))
+      ((string? x)
+       (if (fx=? (string-length x) 0)
+           (values (vector) #t)
+           (let ((c (string-ref x 0)))
+             (values (char->cset c) #f))))
+      ((symbol? x)
+       (cond
+         ((sre-zero-width? x) (values (vector) #t))
+         ((rx-sre-cset-able? x)
+          (let ((cs (guard (e (#t #f)) (sre->cset x))))
+            (if cs (values cs #f) (values #f #f))))
+         (else (values #f #f))))
+      ((pair? x)
+       (cond
+         ((and (string? (car x)) (null? (cdr x)))
+          (let ((cs (guard (e (#t #f)) (sre->cset x))))
+            (if cs (values cs #f) (values #f #f))))
+         (else
+          (case (car x)
+            ((~ & - /)
+             (let ((cs (guard (e (#t #f)) (sre->cset x))))
+               (if cs (values cs #f) (values #f #f))))
+            ((seq : submatch $ atomic)
+             (let lp ((xs (cdr x)) (acc (vector)) (nullable? #t))
                (cond
-                 ((not (number? (cadr x))) (values #f #f))
-                 ((fx=? (cadr x) 0) (values (vector) #t))
-                 (else (walk (sre-sequence (cddr x)) ci?))))
-              ((** **?)
-               (if (number? (cadr x))
-                   (let-values (((ec en) (walk (sre-sequence (cdddr x)) ci?)))
-                     (if ec (values ec (or (fx=? (cadr x) 0) en)) (values #f #f)))
-                   (values #f #f)))
-              ((>=)
-               (if (number? (cadr x))
-                   (let-values (((ec en) (walk (sre-sequence (cddr x)) ci?)))
-                     (if ec (values ec (or (fx=? (cadr x) 0) en)) (values #f #f)))
-                   (values #f #f)))
-              ((look-ahead neg-look-ahead look-behind neg-look-behind)
-               (values (vector) #t))
-              (else (values #f #f))))))
-        (else (values #f #f))))
-    (let-values (((cs nullable?) (walk sre ci0)))
-      (and cs (not nullable?) (not (cset-empty? cs))
-           (let* ((rc (make-rx-cset cs))
-                  (tbl (vector-ref rc 1))
-                  (non-ascii? (or saw-ci (not (or (eq? (vector-ref rc 0) 'digit)
-                                                  (eq? (vector-ref rc 0) 'ascii))))))
-             ;; Close ASCII letters under case folding whenever any ci? was seen
-             ;; (covers mixed ranges like [0-z] under (?i) conservatively).
-             (when saw-ci
-               (let lp ((k 65))
-                 (when (fx<=? k 90)
-                   (when (or (vector-ref tbl k) (vector-ref tbl (fx+ k 32)))
-                     (vector-set! tbl k #t)
-                     (vector-set! tbl (fx+ k 32) #t))
-                   (lp (fx+ k 1)))))
-             ;; Skip prefilter if it matches almost every char (not selective).
-             (let ((cnt (let lp ((k 0) (c 0))
-                          (if (fx>=? k 128) c
-                              (lp (fx+ k 1) (if (vector-ref tbl k) (fx+ c 1) c))))))
-               (and (or (not non-ascii?) (fx<? cnt 115))
-                    (cons tbl non-ascii?))))))))
+                 ((or (not nullable?) (null? xs)) (values acc nullable?))
+                 (else
+                  (let-values (((ec en) (walk (car xs))))
+                    (if (not ec)
+                        (values #f #f)
+                        (lp (cdr xs) (cset-union acc ec) en)))))))
+            ((=> submatch-named)
+             (walk (sre-sequence (cddr x))))
+            ((or)
+             (let lp ((xs (cdr x)) (acc (vector)) (nullable? #f))
+               (if (null? xs)
+                   (values acc nullable?)
+                   (let-values (((ec en) (walk (car xs))))
+                     (if (not ec)
+                         (values #f #f)
+                         (lp (cdr xs) (cset-union acc ec) (or nullable? en)))))))
+            ((+ +?) (walk (sre-sequence (cdr x))))
+            ((* *? ? ??)
+             (let-values (((ec _en) (walk (sre-sequence (cdr x)))))
+               (if ec (values ec #t) (values #f #f))))
+            ((=)
+             (cond
+               ((not (number? (cadr x))) (values #f #f))
+               ((fx=? (cadr x) 0) (values (vector) #t))
+               (else (walk (sre-sequence (cddr x))))))
+            ((** **?)
+             (if (number? (cadr x))
+                 (let-values (((ec en) (walk (sre-sequence (cdddr x)))))
+                   (if ec (values ec (or (fx=? (cadr x) 0) en)) (values #f #f)))
+                 (values #f #f)))
+            ((>=)
+             (if (number? (cadr x))
+                 (let-values (((ec en) (walk (sre-sequence (cddr x)))))
+                   (if ec (values ec (or (fx=? (cadr x) 0) en)) (values #f #f)))
+                 (values #f #f)))
+            ((look-ahead neg-look-ahead look-behind neg-look-behind)
+             (values (vector) #t))
+            (else (values #f #f))))))
+      (else (values #f #f))))
+  (let-values (((cs nullable?) (walk sre)))
+    (and cs (not nullable?) (not (cset-empty? cs))
+         (let* ((rc (make-rx-cset cs))
+                (tbl (vector-ref rc 1))
+                (non-ascii? (not (or (eq? (vector-ref rc 0) 'digit)
+                                 (eq? (vector-ref rc 0) 'ascii)))))
+           ;; Skip prefilter if it matches almost every char (not selective).
+           (let ((cnt (let lp ((k 0) (c 0))
+                        (if (fx>=? k 128) c
+                            (lp (fx+ k 1) (if (vector-ref tbl k) (fx+ c 1) c))))))
+             (and (or (not non-ascii?) (fx<? cnt 115))
+                  (cons tbl non-ascii?)))))))
 
-(define (rx-build-search-plan r sre opts)
-  (or (rx-compile-flat sre opts)
+(define (rx-build-search-plan r sre)
+  (or (rx-compile-flat sre)
       (let* ((irx (regex-t-irx r))
              (flags (irregex-flags irx))
              (consumer? (flag-set? flags ~consumer?)))
@@ -1484,11 +1438,11 @@
                  (not (flag-set? flags ~searcher?)))
             (let ((matcher (irregex-nfa irx)))
               (cond
-                ((rx-sre-leading-lit sre opts)
+                ((rx-sre-leading-lit sre)
                  => (lambda (lit)
                       (vector 'prefilter-lit irx matcher consumer?
                               lit (string-ref lit 0) (string-length lit))))
-                ((rx-sre-first-chars sre opts)
+                ((rx-sre-first-chars sre)
                  => (lambda (bm)
                       (vector 'prefilter-cset irx matcher consumer?
                               (car bm) (cdr bm))))
@@ -1497,9 +1451,9 @@
 
 (define (regex-compiled-search-plan r)
   (let ((entry (regex-parsed-entry (regex-t-source r))))
-    (or (vector-ref entry 4)
-        (let ((plan (rx-build-search-plan r (vector-ref entry 1) (vector-ref entry 2))))
-          (vector-set! entry 4 (jolt-published plan))
+    (or (vector-ref entry 3)
+        (let ((plan (rx-build-search-plan r (vector-ref entry 1))))
+          (vector-set! entry 3 (jolt-published plan))
           plan))))
 
 (define (regex-t-search-plan r)

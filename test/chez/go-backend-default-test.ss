@@ -76,11 +76,11 @@
 (define ncarriers (vector-length jolt-fiber-carriers))
 ;; The blocker sleeps the OS thread (Chez's own sleep, which no fiber can park
 ;; on); round-robin placement puts one of the next ncarriers spawns behind it.
-(define blocker (jolt-fiber-go-spawn (lambda () (pause 900) 1)))
+(define blocker (jolt-fiber-go-spawn (lambda () (pause 900) 1) #t))
 (define behind
   (let loop ((i 0) (acc '()))
     (if (= i ncarriers) acc
-        (loop (+ i 1) (cons (jolt-fiber-go-spawn (lambda () 2)) acc)))))
+        (loop (+ i 1) (cons (jolt-fiber-go-spawn (lambda () 2) #t) acc)))))
 (pause 1100)
 (ok "4a. the pinned carrier was reported" (pair? reports))
 (ok "4b. once per incident"
@@ -112,7 +112,7 @@
 (define preempts-before (jolt-fiber-preempts))
 (define busy (let loop ((i 0) (acc '()))
                (if (= i (* 2 ncarriers)) acc
-                   (loop (+ i 1) (cons (jolt-fiber-go-spawn (lambda () (spin 600) 3)) acc)))))
+                   (loop (+ i 1) (cons (jolt-fiber-go-spawn (lambda () (spin 600) 3) #t) acc)))))
 (for-each jolt-async-take busy)
 (pause 300)
 (ok "5a. preempted compute was never reported" (null? reports))

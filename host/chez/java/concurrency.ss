@@ -759,7 +759,8 @@
   (let ((next (jolt-agent-next! a #f)))
     (cond ((not next) (void))
           ((vector? next) (jolt-agent-execute! a (vector-ref next 0)))
-          (else (fork-agent-thread (lambda () (jolt-agent-worker a)))))))
+          (else (fork-agent-thread
+                 (lambda () (jolt-agent-worker a) (jthread-task-over!)))))))
 
 ;; An executor that refuses the action (or is nil) has the error handler told, and
 ;; the action is dropped; the send itself answers the agent. The JVM leaves the
@@ -2393,6 +2394,7 @@
          ;; popped: the escape then jumped back into an extent that had already
          ;; returned.
          (lv (jolt-locks-held))
+         (chain (jolt-foreign-call-chain))
          (r (call/cc
               (lambda (k)
                 (jolt-locks-enter!)
@@ -2403,18 +2405,27 @@
                              (cond
                                ((not (and (box? token) (unbox token)))
                                 (jolt-tick-set! jolt-tick-slot-poll interrupt-check-ticks))
-                               ;; Not while this thread holds a counted lock. The
-                               ;; escape skips any cleanup that has not started, and
-                               ;; jolt-with-mutex's edges are the place that costs: an
-                               ;; escape between the count and the wind left the count
-                               ;; up for good (no preemption on that carrier again,
-                               ;; every park refused), and one at the after-thunk's
-                               ;; entry — the winder already popped — left the mutex
-                               ;; held. The count goes up first and comes down last
-                               ;; (host/chez/locks.ss), so a zero count is outside
-                               ;; both edges. The preempt handler refuses on the same
-                               ;; test and retries the same way.
-                               ((fx=? 0 (jolt-locks-held)) (k interrupt-sentinel))
+                               ;; Not while this thread holds a counted lock taken in
+                               ;; here. The escape skips any cleanup that has not
+                               ;; started, and jolt-with-mutex's edges are the place
+                               ;; that costs: an escape between the count and the wind
+                               ;; left the count up for good (no preemption on that
+                               ;; carrier again, every park refused), and one at the
+                               ;; after-thunk's entry — the winder already popped —
+                               ;; left the mutex held. The count goes up first and
+                               ;; comes down last (host/chez/locks.ss), so the count
+                               ;; this borrow began at is outside both edges. Nor in a
+                               ;; foreign callback entered in here, since the escape would
+                               ;; jump over C's frames; one this borrow began inside is
+                               ;; no bar, or an eval run from a GUI's callback could never
+                               ;; be interrupted. The count covers a callback's body and
+                               ;; the chain its entry too (jolt-carrier-base-cchain). The
+                               ;; preempt handler refuses and retries in the same way, and
+                               ;; for a park committed to as well (jolt-park-committed?).
+                               ((and (fx=? lv (jolt-locks-held))
+                                     (eq? chain (jolt-foreign-call-chain))
+                                     (not (jolt-park-committed?)))
+                                (k interrupt-sentinel))
                                (else (jolt-tick-set! jolt-tick-slot-poll
                                                      (jolt-fiber-preempt-retry-ticks)))))))
                       ;; Push is the poll-ownership linearization point.
@@ -2498,16 +2509,26 @@
         (let ((v (table-ref id)))
           (if (vector-ref st 1) (slot-ref st) v))
         (slot-ref st))))
-;; alive = started and not yet completed. join waits on exactly this, so a thread
-;; that was never started is not waited for at all (JVM: isAlive is false before
-;; .start, so join returns at once).
-(define (jthread-alive? st) (and (vector-ref st 5) (not (vector-ref st 1))))
+;; Slot 1 is #f until jolt's own thread for the object is done, then #t, or 'pooled
+;; when that thread stood for a pool's (jthread-task-over!), which outlives its tasks.
+;; A go block's fiber answers as the virtual thread it says it is, which has ended.
+(define (jthread-terminated? st)
+  (let ((done (vector-ref st 1)))
+    (and done (or (eq? done #t) (and (jthread-fiber st) #t)))))
+;; No task will run on it again: what a pipe asks of its last reader and writer.
+(define (jthread-gone? st) (eq? (vector-ref st 1) #t))
+;; What isAlive answers: started and not terminated.
+(define (jthread-alive? st) (and (vector-ref st 5) (not (jthread-terminated? st))))
+;; join waits for jolt's thread, so one that was never started is not waited for at
+;; all (JVM: isAlive is false before .start, so join returns at once), and neither is
+;; a pool's, which nothing would end.
+(define (jthread-joinable? st) (and (vector-ref st 5) (not (vector-ref st 1))))
 (define (jthread-join-wait st ms)
   (jolt-cv-wait-interruptibly "Thread.join"
                 (vector-ref st 2) (vector-ref st 3)
                 (and ms (not (= ms 0)) (ms->timeout ms))
     (lambda (timed-out?)
-      (cond ((not (jthread-alive? st)) #t)
+      (cond ((not (jthread-joinable? st)) #t)
             (timed-out? #f)
             (else jolt-cv-again)))))
 ;; Under st's mutex: the thread is done. The object takes the name, priority and
@@ -2518,13 +2539,30 @@
 ;; joiner had set since. Thread.setDaemon is legal on a finished thread, so
 ;; (.join t) (.setDaemon t true) (.isDaemon t) answered false whenever the hook
 ;; landed between the two.
-(define (jthread-finish! st id)
+(define (jthread-finish! st id done)
   (unless (vector-ref st 1)
     (set-box! (vector-ref st 6) (jolt-thread-name id))
     (vector-set! st 9 (jolt-thread-priority id))
     (vector-set! st 8 (jolt-thread-daemon? id))
-    (vector-set! st 1 #t)
+    (vector-set! st 1 done)
     (jolt-cv-wake! (vector-ref st 3))))
+;; The last thing the calling thread or fiber does for a pool: an agent's worker whose
+;; queue is dry, a go block that has finished. jolt ends the thread there and the JVM
+;; hands its thread the pool's next task, so the Thread object somebody kept (a pipe
+;; keeps its last reader's and writer's) stays alive. Nobody asked for one: nothing to
+;; do.
+(define (jthread-task-over!)
+  (let* ((f (jolt-current-fiber))
+         (obj (if f
+                  (jolt-fiber-thread f)
+                  (jolt-with-mutex thread-handles-mutex
+                    (hashtable-ref thread-handles-by-id (get-thread-id) #f)))))
+    (when obj
+      (let ((st (jhost-state obj)))
+        (jolt-with-mutex (vector-ref st 2)
+          (if f
+              (vector-set! st 1 'pooled)
+              (jthread-finish! st (get-thread-id) 'pooled)))))))
 ;; JVM Thread() is legal: the target is null and run/start are no-ops.
 ;; The rest take [group] [target] [name] in that order, and a stack size and
 ;; inheritThreadLocals after all three. The count and the arguments' classes pick
@@ -2634,7 +2672,7 @@
               (guard (e (#t (jolt-thread-uncaught! self e "Exception in Thread body:\n")))
                 (let ((body (jthread-body st))) (when body (jolt-invoke body))))
               (jolt-with-mutex (vector-ref st 2)
-                 (jthread-finish! st (get-thread-id)))))))
+                 (jthread-finish! st (get-thread-id) #t))))))
               (let ((id (sa-thread-id-of t)))
                 (when id
                   ;; the id-keyed name and priority first: getName and
@@ -2676,7 +2714,7 @@
             ;; the thread it joins exits.
             ;; a thread that has finished is joined without being recorded as a
             ;; wait (the read is a hint; the wait's decide is the answer)
-            (if (jthread-alive? st)
+            (if (jthread-joinable? st)
                 (jolt-call-blocked-on self (lambda () (jthread-join-wait st ms)))
                 (jthread-join-wait st ms)))
           jolt-nil))
@@ -2747,7 +2785,8 @@
           (let ((st (jhost-state self)))
             (thread-state-constant
               (cond ((not (vector-ref st 5)) "NEW")
-                    ((vector-ref st 1) "TERMINATED")
+                    ((jthread-terminated? st) "TERMINATED")
+                    ((vector-ref st 1) "WAITING")      ; a pool's, for its next task
                     ((jolt-thread-state-hook self) => values)
                     (else (let ((w (and (jthread-id st) (thread-wait-state (jthread-id st)))))
                             (if w (symbol->string w) "RUNNABLE"))))))))
@@ -2758,7 +2797,7 @@
         ;; handler set on it, else its ThreadGroup (itself a handler on the JVM)
         (cons "getUncaughtExceptionHandler" (lambda (self)
           (let ((st (jhost-state self)))
-            (cond ((vector-ref st 1) jolt-nil)
+            (cond ((jthread-terminated? st) jolt-nil)
                   ((vector-ref st 11) => values)
                   (else (thread-group-of self))))))))
 
@@ -2832,7 +2871,7 @@
 ;; once it has terminated.
 (define (thread-group-of th)
   (let ((st (jhost-state th)))
-    (if (vector-ref st 1) jolt-nil (or (vector-ref st 12) main-thread-group))))
+    (if (jthread-terminated? st) jolt-nil (or (vector-ref st 12) main-thread-group))))
 (define (thread-group-within? g ancestor)
   (let loop ((g g)) (and g (or (eq? g ancestor) (loop (thread-group-parent g))))))
 (define (live-thread-objects)

@@ -1618,8 +1618,8 @@
   (let retry ()
     (let ((n (unbox jolt-ffi-callbacks-active)))
       (unless (box-cas! jolt-ffi-callbacks-active n (fx- n 1)) (retry)))))
-;; A callback's body runs as a counted-lock region (host/chez/locks.ss), so a
-;; fiber cannot leave the CPU while C frames sit under it. The C function that
+;; A callback's body counts as a lock held (host/chez/locks.ss jolt-callback-enter!), so
+;; a fiber cannot leave the CPU while C frames sit under it. The C function that
 ;; called back (qsort, OpenSSL's servername callback, a GTK signal) is on the
 ;; carrier thread's stack below the callback, and a fiber's continuation is
 ;; captured with that stack. Preempting it there let another fiber call into C
@@ -1646,9 +1646,9 @@
        (lambda (p ...)
          (sa-adopt-thread!)
          (dynamic-wind
-           (lambda () (jolt-locks-enter!))
+           (lambda () (jolt-callback-enter!))
            (lambda () (f p ...))
-           (lambda () (jolt-locks-exit!))))))
+           (lambda () (jolt-callback-exit!))))))
     ((_ proc (t0 t1 ...) (p ...)) (jolt-ffi-callable-body proc (t1 ...) (p ... x)))))
 (define (ffi-free-callable addr)
   (let* ((a (jnum->exact addr))

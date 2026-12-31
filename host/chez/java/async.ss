@@ -1360,7 +1360,7 @@
 ;; resolves at call time, before any :fiber spawn can happen.
 (define (async-go-spawn thunk)
   (if (eq? (go-backend-current) jolt-go-backend-fiber)
-      (jolt-fiber-go-spawn thunk)
+      (jolt-fiber-go-spawn thunk #t)
       (async-go-spawn-thread thunk)))
 
 ;; (fiber-spawn thunk) — ALWAYS a fiber, whatever *go-backend* says. This is the
@@ -1378,7 +1378,7 @@
 ;; Same forward reference as async-go-spawn: jolt-fiber-go-spawn is defined in
 ;; fibers-async.ss, which loads after this file, and resolves at call time.
 (define (async-fiber-spawn thunk)
-  (jolt-fiber-go-spawn thunk))
+  (jolt-fiber-go-spawn thunk #f))
 
 ;; A go block on the thread backend runs on :core-async-dispatch's executor and
 ;; a thread body on its workload's (:mixed unless thread-call says otherwise),
@@ -1395,6 +1395,8 @@
     (go-chan-register! w)
     (async-exec! kw
      (lambda ()
+       ;; an io-thread's body runs on a fiber: if that dies, this closes with it
+       (let ((f (jolt-current-fiber))) (when f (jolt-fiber-chan-set! f w)))
        (dyn-binding-stack snap)
        (chez-current-ns-param ns)
        (let ((r (guard (e (#t (cons #f e))) (cons #t (jolt-invoke thunk)))))

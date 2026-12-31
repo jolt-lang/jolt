@@ -891,7 +891,10 @@ static inline JN_UNUSED double jn_fmin(double a, double b) {
                  (filter #(= :extern (:op %)))
                  (map #(select-keys % [:c :header :params :type]))
                  distinct)]
-    (str (apply str (map #(str "#include " (if (str/starts-with? % "<") % (str "\"" % "\"")) "\n")
+    (str (apply str (map #(str "#include " (if (str/starts-with? % "<") % (str "\"" % "\""))
+                              ;; jolt build looks for this: a binary that compiles its
+                              ;; own regions may run where the header is not
+                              " /* defextern :header */\n")
                          (distinct (keep :header all))))
          (apply str (for [x all :when (nil? (:header x))]
                       (str (extern-ctype (:type x)) " " (:c x) "("

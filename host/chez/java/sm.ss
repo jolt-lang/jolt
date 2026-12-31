@@ -288,6 +288,7 @@
 ;; the completion both happen here. A nil result just closes the channel (nil is
 ;; not a channel value).
 (define (jolt-sm-finish! w f v)
+  (jthread-task-over!)
   (when (not (jolt-nil? v)) (jolt-async-give w v))
   (go-chan-finish! w #f)                    ; completed: no throwable, then closes w
   (jolt-fiber-done! f v))
@@ -320,9 +321,10 @@
 (define (jolt-sm-fiber-spawn body-fn)
   (let ((w (ac-make 1 'fixed #f)))
     (go-chan-register! w)
-    (sa-fiber-spawn
+    (jolt-fiber-spawn/chan
      (lambda ()
-       (jolt-sm-drive w body-fn)))
+       (jolt-sm-drive w body-fn))
+     w)
     (jolt-fiber-ensure-carrier!)
     w))
 

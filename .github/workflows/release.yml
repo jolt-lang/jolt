@@ -484,6 +484,9 @@ jobs:
           test "$out" = "45" || { echo "jolt -e gave '$out', want 45"; exit 1; }
           gz="$($JOLT_RUN_PREFIX ./target/release/jolt -e '(let [b (java.io.ByteArrayOutputStream.)] (with-open [o (java.util.zip.GZIPOutputStream. b)] (.write o (.getBytes (apply str (repeat 1000 "zip")) "UTF-8"))) [(count (slurp (java.util.zip.GZIPInputStream. (java.io.ByteArrayInputStream. (.toByteArray b))))) (< (.size b) 100)])')"
           test "$gz" = "[3000 true]" || { echo "jolt gzip round trip gave '$gz', want [3000 true]"; exit 1; }
+          # a native region, run by the JIT the binary carries
+          nr="$($JOLT_RUN_PREFIX ./target/release/jolt -e "(require '[jolt.native :refer [native]]) (vec ((fn [^long n] (native [^long n] (let [a (double-array n)] (dotimes [i n] (aset a i (* 0.5 (double i)))) a))) 3))")"
+          test "$nr" = "[0.0 0.5 1.0]" || { echo "jolt native region gave '$nr', want [0.0 0.5 1.0]"; exit 1; }
 
       # The binary is a self-contained COMPILER: it must `build` an app with no
       # jolt source on disk. Run from an isolated dir (nothing but the tiny app)
@@ -570,6 +573,27 @@ jobs:
           ( cd "$work/app" && $JOLT_RUN_PREFIX "$jolt" build -m app.core -o app )
           out="$(cd "$work/app" && $JOLT_RUN_PREFIX ./app)"
           test "$out" = "Hello, runtime!" || { echo "runtime require ran '$out', want 'Hello, runtime!'"; exit 1; }
+
+      # A --jit binary writes machine code as it runs, which each system allows in its
+      # own way (Apple silicon per thread, Windows by VirtualProtect). JOLT_CC names no
+      # compiler, so this is the prebuilt launcher with MIR in it, the one a machine
+      # without a C compiler links; nativejitbuild builds the other.
+      - name: Smoke a --jit build
+        if: ${{ !matrix.termux }}
+        run: |
+          jolt="$(pwd)/target/release/jolt"
+          work="$(mktemp -d)"
+          mkdir -p "$work/app/src/app"
+          printf '{:paths ["src"]}\n' > "$work/app/deps.edn"
+          cat > "$work/app/src/app/core.clj" <<'EOF'
+          (ns app.core (:require [jolt.native :refer [native-fn]]))
+          (defn times [k] (native-fn '[^long a] (list (list '* k 'a))))
+          (defn -main [& _]
+            (println "made:" (mapv (fn [k] ((times k) 6)) (range 2 8))))
+          EOF
+          ( cd "$work/app" && JOLT_CC=no-such-cc $JOLT_RUN_PREFIX "$jolt" build -m app.core --jit -o app )
+          out="$($JOLT_RUN_PREFIX "$work/app/app")"
+          test "$out" = "made: [12 18 24 30 36 42]" || { echo "--jit build ran '$out', want 'made: [12 18 24 30 36 42]'"; exit 1; }
 
       - name: Export the runtime API fragment
         if: ${{ !matrix.termux }}

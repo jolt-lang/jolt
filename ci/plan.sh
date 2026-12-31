@@ -127,9 +127,12 @@ else
   emit windows false
 fi
 
-# macOS with a provisioned Chez: the provisioning path and the build it feeds.
+# macOS with a provisioned Chez: the provisioning path and the build it feeds, and
+# the JIT, which writes code its own way there.
 if touches 'host/chez/provision-chez.sh' 'host/chez/chez-patches/*' 'ci/apply-chez-patches.sh' \
-           'host/chez/mir-*' 'vendor/mir' 'host/chez/build*.ss' 'Makefile' '*.c' '*.h'; then
+           'host/chez/mir-*' 'vendor/mir' 'host/chez/build*.ss' 'Makefile' '*.c' '*.h' \
+           'host/chez/java/natives-array.ss' 'stdlib/jolt/native/make.clj' \
+           'host/chez/native-jit-build-smoke.sh'; then
   emit macos true
 else
   emit macos false
