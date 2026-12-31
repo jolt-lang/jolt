@@ -2085,7 +2085,9 @@ normalizecheck:
 # derivation must agree with the class graph (the child's class a strict
 # descendant of the parent's, both tags naming a class), the chain cannot cycle,
 # an alias of a derived tag inherits the link, and reflection lists a shadowed
-# member once. Also re-checks every derivation the runtime itself registers.
+# member once. Also re-checks every derivation the runtime itself registers, and
+# that every arm of the class and print walks answers from a value's type or is
+# marked live, since the walks keep one value's answer for its whole type.
 hostregistry:
 	@$(CHEZ) --script test/chez/host-registry-test.ss
 

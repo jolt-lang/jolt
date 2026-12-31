@@ -33,15 +33,17 @@
     (and (vector? st) (fx>? (vector-length st) 4)
          (let ((v (vector-ref st 4))) (and (zout? v) v)))))
 
-;; An out-stream over Z. State #(port extract acc piped zout): not a
-;; ByteArrayOutputStream, not piped.
+;; An out-stream over Z, of Z's class. State #(port extract acc piped zout): not
+;; a ByteArrayOutputStream, not piped.
 (define (make-zout-stream z)
-  (make-jhost "out-stream"
-              (vector (make-custom-binary-output-port
-                       (zout-fqn z)
-                       (lambda (bv start count) ((zout-write-proc z) z bv start count) count)
-                       #f #f #f)
-                      #f #f #f z)))
+  (stream-classed!
+   (make-jhost "out-stream"
+               (vector (make-custom-binary-output-port
+                        (zout-fqn z)
+                        (lambda (bv start count) ((zout-write-proc z) z bv start count) count)
+                        #f #f #f)
+                       #f #f #f z))
+   (zout-fqn z)))
 
 ;; Call METHOD with no arguments on the wrapped stream X. A reify or proxy that
 ;; does not define it has the OutputStream default, which does nothing.
@@ -193,9 +195,10 @@
              (len (zip-int-arg (caddr args))))
         (finished-check)
         (when (jolt-nil? b) (zout-null-array))
-        (let ((whole (bytevector-length (zip-bytes "write" b))))
-          (when (or (< off 0) (< len 0) (> (+ off len) whole))
-            (zip-throw "java.lang.IndexOutOfBoundsException" #f)))
+        ;; ZipOutputStream checks with Objects.checkFromIndexSize, which names the
+        ;; range; DeflaterOutputStream's own test says nothing
+        (check-from-index-size off len (bytevector-length (zip-bytes "write" b))
+                               (not (zipout? (zout-extra z))))
         (if (= len 0) jolt-nil (put b (->num off) (->num len))))))
 
 ;; flush(): lines 304-321. With syncFlush, deflate with SYNC_FLUSH after the
@@ -249,11 +252,8 @@
         (cons "finish" zout-finish)
         (cons "close" (zout-method "close" '(0) zout-prior-close zout-close))))
 
-;; class and instance? answer from the record's class name and the hierarchy: a
-;; known class the stream's class does not extend is #f, not the out-stream's
-;; general answer.
-(register-class-arm! (lambda (x) (and (zout-of x) #t))
-                     (lambda (x) (zout-fqn (zout-of x))))
+;; instance? answers from the record's class name and the hierarchy: a known class
+;; the stream's class does not extend is #f, not the out-stream's general answer.
 (register-instance-check-arm!
   (lambda (type-sym val)
     (let ((z (and (symbol-t? type-sym) (zout-of val))))

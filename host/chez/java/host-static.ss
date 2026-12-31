@@ -1539,7 +1539,9 @@
 ;; per-instance state (an enum constant, a reify's toString, a proxy's delegate),
 ;; so they walk in full as before. A LIBRARY arm (__register-str!, __register-pr!)
 ;; is code this file cannot vouch for, so it is kept in every narrowed walk and
-;; asked live, in its place.
+;; asked live, in its place, as is any runtime arm that looks at more than the
+;; type (print-arm-live!). test/chez/host-registry-test.ss asks every arm about
+;; values that differ only in what they hold, and fails for one that should be.
 ;;
 ;; A narrowed walk is cached against the registry list it came from and the
 ;; invalidation epoch: registering an arm conses a new list, so a cached walk
