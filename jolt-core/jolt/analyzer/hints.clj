@@ -428,16 +428,25 @@
                             (tag-jtype ctx t)
                             (arg-jtype ctx a env))))
                       args))))
+;; A resolution goes to ENTRY, an overload that is not the method by name
+;; (records-interop.ss method-instance-overload-entry): the receiver's own row for it,
+;; "remove(int)", or the jolt.host procedure the call goes through.
+(defn- with-overload [resolution method entry]
+  (if (string? entry)
+    (let [row (str method "(") n (count row)
+          own? (and (> (count entry) n) (= row (subs entry 0 n)))]
+      (assoc resolution (if own? :entry :host-fn) entry))
+    resolution))
 ;; How a (.method target args*) call resolves, as the JVM compiler resolves it from
 ;; the classes it knows. :cls is the target's class; :casts the parameter classes
-;; the arguments are cast to. When the overload it resolves to is not the method by
-;; name (records-interop.ss method-instance-overload-entry), :entry is the
-;; receiver's own row for it, "remove(int)", or :host-fn the jolt.host procedure the
-;; call goes through; :int-entry is the row an integer takes when jolt cannot say
-;; which overload that is (method-undecided-entry). QCLS and PTAGS are the class and
-;; the parameter tags of the qualified form, (^[ptags] QCLS/.method target args*).
-(defn host-call-resolution [ctx raw target method args env qcls ptags]
-  (let [cls (or (when qcls (tag-class ctx (symbol qcls)))
+;; the arguments are cast to; :entry or :host-fn the overload, when the call has one to
+;; go to (with-overload). :int-entry is the row an integer takes when jolt cannot say
+;; which overload that is (method-undecided-entry). HEAD is the symbol of the qualified
+;; form, (^[param-tags] Class/.method target args*), else nil.
+(defn host-call-resolution [ctx raw target method args env head]
+  (let [qcls (when head (form-sym-ns head))
+        ptags (when head (get (form-sym-meta head) :param-tags))
+        cls (or (when qcls (tag-class ctx (symbol qcls)))
                 (host-call-target-class ctx raw target env))
         undecided? (method-undecided? method (count args))
         types (when (or cls undecided?) (host-call-arg-types ctx args ptags env))
@@ -451,15 +460,11 @@
     (let [t (cond cls cls
                   (or qcls (target-tag raw)) :unknown
                   undecided? (jvm-type ctx target env))
-          maybe (when undecided? (method-undecided-entry t method types))
-          entry (when casts (method-instance-overload-entry cls method classes))
-          row (str method "(")
-          n (count row)]
+          maybe (when undecided? (method-undecided-entry t method types))]
       (if (string? maybe)
         {:cls cls :int-entry maybe}
-        (cond-> {:cls cls :casts (when casts (vec casts))}
-          (string? entry)
-          (assoc (if (and (> (count entry) n) (= row (subs entry 0 n))) :entry :host-fn) entry))))))
+        (with-overload {:cls cls :casts (when casts (vec casts))} method
+          (when casts (method-instance-overload-entry cls method classes)))))))
 ;; (set! (.f obj) v), RAW the target's form and OBJ its node, MEMBER "f" or "-f". A
 ;; field the target's class declares without a mutability hint is final, and
 ;; assigning it fails whenever it runs, so it is refused here.
@@ -562,6 +567,19 @@
                         (method-sig-registered? cls method static? (count ts)) nil
                         :else :unknown)))))
 (defn- args-jtypes [ctx args env] (mapv #(jvm-type ctx % env) args))
+;; A helper jolt's own macros expand to has no JVM expansion to compare, but for two: a
+;; field read in its type's own method body is its primitive, or an Object, and doseq's
+;; element is IChunk.nth's result in the reference's expansion.
+(defn- core-helper-jtype [ctx nm args env]
+  (cond
+    (or (= nm "__deftype-slot") (= nm "__deftype-mutable-slot"))
+    (let [cls (node-jclass ctx (first args) env) k (:val (second args))]
+      (if (and cls (keyword? k)) (field-read-prim cls (str "-" (name k))) :unknown))
+    (= nm "__chunk-nth") nil
+    (or (= "__" (subs nm 0 (min 2 (count nm))))
+        (:private (meta (find-var (symbol "clojure.core" nm)))))
+    :unknown
+    :else nil))
 (defn- core-invoke-jtype [ctx node nm args env]
   (let [n (count args)
         ts #(args-jtypes ctx args env)]
@@ -578,17 +596,7 @@
       (and (= nm "aget") (= n 2))
       (let [a (jvm-type ctx (first args) env)]
         (if (keyword? a) :unknown (get array-components a)))
-      ;; a field in its type's own method body: its primitive, or an Object
-      (or (= nm "__deftype-slot") (= nm "__deftype-mutable-slot"))
-      (let [cls (node-jclass ctx (first args) env) k (:val (second args))]
-        (if (and cls (keyword? k)) (field-read-prim cls (str "-" (name k))) :unknown))
-      ;; doseq's element, IChunk.nth's result in the reference's expansion
-      (= nm "__chunk-nth") nil
-      ;; another helper jolt's own macros expand to has no JVM expansion to compare
-      (or (= "__" (subs nm 0 (min 2 (count nm))))
-          (:private (meta (find-var (symbol "clojure.core" nm)))))
-      :unknown
-      :else nil)))
+      :else (core-helper-jtype ctx nm args env))))
 ;; InvokeExpr of a var: the arglist's :tag at this arity (a ^double arglist is
 ;; a primitive invoke), else the var's :tag (node-jclass has the class ones).
 (defn- var-invoke-jtype [ctx f n]
