@@ -18,10 +18,10 @@ make libconformance LIBS="malli honeysql"    # just these
 ```
 
 The library checkouts are ordinary upstream clones (**not** vendored — see
-`test/conformance/README.md`), expected at `../conformance-libraries` or wherever
-`JOLT_CONFORMANCE_LIBS` points. First-party jolt libraries (`time`, `xml`, `db`, …)
-are expected beside this repo, or at `JOLT_SIBLING_LIBS`. The gate skips cleanly
-when the checkout is absent.
+`test/conformance/README.md`), expected in `conformance-libraries` beside the main
+checkout (also when this is a git worktree) or wherever `JOLT_CONFORMANCE_LIBS`
+points. First-party jolt libraries (`time`, `xml`, `db`, …) are expected beside the
+main checkout, or at `JOLT_SIBLING_LIBS`. The gate fails when the checkout is absent.
 
 Per-library output is written to `target/libconformance/<name>.log`.
 

@@ -176,6 +176,18 @@
            :jvm "[false :index]"
            :jolt "[false false]"}
    :note "Verified against Clojure 1.12.6 on JDK 27."}
+  ;; (.remove l x) is remove(int) or remove(Object) by what the JVM's compiler knows
+  ;; of l and x. jolt knows what the common JDK methods return (records-interop.ss
+  ;; register-call-classes!); where the target or the argument comes from any other
+  ;; one, an integer stays an index, as it is for a method that returns a primitive.
+  {:category :host-model
+   :behavior ".remove on a typed list of an integer that a method jolt does not know the result type of returned"
+   :jvm "remove(Object) when the method returns a reference, remove(int) when it returns a primitive"
+   :jolt "remove(int)"
+   :check {:expr "(load-string \"(def KdRm 0) (let [l (java.util.ArrayList. [5 1 0])] (.remove l (.getRawRoot #'KdRm)) (vec l))\")"
+           :jvm "[5 1]"
+           :jolt "[1 0]"}
+   :note "Pass the value through a Clojure fn, (identity x), or bind it to a ^Object local, and both take the element; cast it, (int x), and both take the index. A list that such a method returned is the same case from the other side: the JVM removes the element for any argument."}
   ;; A persistent map's entrySet is a set built from its entries (apersistent-map.ss),
   ;; so it is asked by hash; APersistentMap's own looks the key up in the map.
   {:category :host-model

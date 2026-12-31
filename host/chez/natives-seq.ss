@@ -336,19 +336,13 @@
     (else (group-by-pairs (jolt-reduce (lambda (acc x) (cons (cons (jolt-invoke1 f x) x) acc)) '() coll)))))
 (def-var! "jolt.host" "group-by" core-group-by)
 
-;; some: scan vectors and strings by index, other seqables by first/next.
-;; Return the first truthy (pred x) or nil.
-;; Avoids the inner closure, reduced box, and reduce dispatch on every call.
+;; some: the first logical true (pred x), or nil. Everything but a vector or a
+;; string is walked as its seq, as the reference walks it (never by a reduce of its
+;; own), the way reduce-seq walks one: a chunk and an array in place, by index, and
+;; any other cell a step at a time.
 (define (core-some pred coll)
   (cond
-    ((jolt-nil? coll) jolt-nil)
-    ((pvec? coll)
-     (let ((n (pvec-cnt coll)))
-       (let loop ((i 0))
-         (if (fx=? i n)
-             jolt-nil
-             (let ((v (jolt-invoke1 pred (pvec-nth-in-range coll i))))
-               (if (jolt-truthy? v) v (loop (fx+ i 1))))))))
+    ((pvec? coll) (some-in-vec pred coll 0))
     ;; Match str->seq's character order without allocating a cell per character.
     ((string? coll)
      (let ((n (string-length coll)))
@@ -359,10 +353,32 @@
                (if (jolt-truthy? v) v (loop (fx+ i 1))))))))
     (else
      (let loop ((s (jolt-seq coll)))
-       (if (jolt-nil? s)
-           jolt-nil
-           (let ((v (jolt-invoke1 pred (jolt-first s))))
-             (if (jolt-truthy? v) v (loop (jolt-next s)))))))))
+       (cond
+         ((jolt-nil? s) jolt-nil)
+         ((and (cseq? s) (cseq-cvec s))
+          (let ((v (some-in-vec pred (cseq-cvec s) (cseq-ci s))))
+            (cond ((jolt-truthy? v) v)
+                  ((cseq-crest s) => (lambda (more) (loop (jolt-seq more))))
+                  (else jolt-nil))))
+         ((and (cseq? s) (array-cells-kind? (cseq-kind s)))
+          (array-cells-reduce
+            (lambda (_ x) (let ((v (jolt-invoke1 pred x))) (if (jolt-truthy? v) (make-jolt-reduced v) jolt-nil)))
+            jolt-nil (cseq-head s) (cseqn-cnt s)))
+         (else
+          (let ((v (jolt-invoke1 pred (if (cseq? s) (cseq-head s) (seq-first s)))))
+            (if (jolt-truthy? v) v (loop (seq-step s))))))))))
+;; over the vector V from element START, a leaf at a time (seq.ss vec-reduce)
+(define (some-in-vec pred v start)
+  (let ((n (pvec-cnt v)))
+    (let leaves ((i start))
+      (if (fx>=? i n)
+          jolt-nil
+          (let*-values (((leaf off) (pv-leaf-for v i)) ((len) (vector-length leaf)))
+            (let elems ((j off))
+              (if (fx=? j len)
+                  (leaves (fx+ i (fx- len off)))
+                  (let ((r (jolt-invoke1 pred (vector-ref leaf j))))
+                    (if (jolt-truthy? r) r (elems (fx+ j 1)))))))))))
 (def-var! "jolt.host" "some" core-some)
 ;; update-vals: f's answers gather onto an immutable list, since f can capture a
 ;; continuation, and the result is built after. A map keeps its own shape with

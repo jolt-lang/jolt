@@ -114,10 +114,14 @@
 (define zentry-access-times (make-weak-eq-hashtable))
 (define zentry-creation-times (make-weak-eq-hashtable))
 (define zentry-real-names (make-weak-eq-hashtable))
+;; Any thread reads and writes these four, so both sides take the lock.
+(define zentry-side-mu (make-mutex))
+(define (zentry-side-ref table e) (jolt-with-mutex zentry-side-mu (hashtable-ref table e #f)))
+(define (zentry-side-set! table e v) (jolt-with-mutex zentry-side-mu (hashtable-set! table e v)))
 (define (zentry-copy-side-data! source target)
   (for-each (lambda (table)
-              (let ((value (hashtable-ref table source #f)))
-                (when value (hashtable-set! table target value))))
+              (let ((value (zentry-side-ref table source)))
+                (when value (zentry-side-set! table target value))))
             (list zentry-access-times zentry-creation-times zentry-real-names zentry-jars)))
 
 ;; ZipEntry(String name): lines 105-111.
@@ -148,7 +152,7 @@
          ;; a JarFileEntry's name field is the entry it was read from -- getName
          ;; answers the name asked for -- and the copy takes the field
          (when (string=? (jhost-tag x) "jar-file-entry")
-           (let ((real (hashtable-ref zentry-real-names (zentry-of x) #f)))
+           (let ((real (zentry-side-ref zentry-real-names (zentry-of x))))
              (when real (zentry-name-set! (zentry-of copy) real))))
          copy))
       ((or (string? x) (jolt-nil? x)) (make-zip-entry-named x))
@@ -241,18 +245,18 @@
                     (zentry-local-date-time (zentry-of self))))
    (zentry-setter "setTimeLocal" zentry-set-local-time!)
    (zentry-member "getLastAccessTime"
-                  (lambda (self) (or (hashtable-ref zentry-access-times (zentry-of self) #f) jolt-nil)))
+                  (lambda (self) (or (zentry-side-ref zentry-access-times (zentry-of self)) jolt-nil)))
    (zentry-setter "setLastAccessTime"
                   (lambda (e value)
                     (if (file-time? value)
-                        (hashtable-set! zentry-access-times e value)
+                        (zentry-side-set! zentry-access-times e value)
                         (zip-class-cast value "java.nio.file.attribute.FileTime"))))
    (zentry-member "getCreationTime"
-                  (lambda (self) (or (hashtable-ref zentry-creation-times (zentry-of self) #f) jolt-nil)))
+                  (lambda (self) (or (zentry-side-ref zentry-creation-times (zentry-of self)) jolt-nil)))
    (zentry-setter "setCreationTime"
                   (lambda (e value)
                     (if (file-time? value)
-                        (hashtable-set! zentry-creation-times e value)
+                        (zentry-side-set! zentry-creation-times e value)
                         (zip-class-cast value "java.nio.file.attribute.FileTime"))))
    ;; getLastModifiedTime / setLastModifiedTime (lines 211-240): a FileTime, or
    ;; null when no time is set
@@ -414,8 +418,8 @@
       (let loop ((i 0))
         (cond ((= i (bytevector-length bv)) (decode-bytevector bv (list name)))
               ((> (bytevector-u8-ref bv i) 127)
-               (zip-throw "java.lang.IllegalArgumentException"
-                          "java.nio.charset.MalformedInputException: Input length = 1"))
+               (throw-exc "java.lang.IllegalArgumentException"
+                          (exc-new "java.nio.charset.MalformedInputException" 1)))
               (else (loop (+ i 1)))))
       (decode-bytevector bv (list name))))
 
@@ -484,7 +488,7 @@
 ;; ZipException; JDK 21 reads it, and known-divergences.edn lists that.
 (define (zipin-read-loc z st)
   (let ((tmp (zipin-tmpbuf st)))
-    (and (guard (e ((zip-thrown? e "EOFException") #f))
+    (and (jolt-catch-when (e ((zip-thrown? e "EOFException") #f))
            (zipin-read-fully z tmp 0 zip-lochdr)
            #t)
          (= (zip-get32 tmp 0) zip-locsig)

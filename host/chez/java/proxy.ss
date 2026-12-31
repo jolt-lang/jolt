@@ -68,8 +68,10 @@
                    '()
                    (seq->list (jolt-seq ctor-args))))
          (base (and (pair? names)
-                    (proxy-class-constructible? (car names))
-                    (apply host-new (car names) args)))
+                    (cond ((exc-subclass-ctor (proxy-fqn (car names)) (length args))
+                           => (lambda (ctor) (apply ctor args)))
+                          ((proxy-class-constructible? (car names)) (apply host-new (car names) args))
+                          (else #f))))
          (methods-map (if base
                           methods-map
                           (fold-left (lambda (m e) (jolt-assoc1 m (car e) (cdr e)))

@@ -739,6 +739,9 @@
 (define (jolt-dl-mark-of c) #f)
 (define var-linked-tbl (make-eq-hashtable))
 (define var-linked-mu (make-mutex))      ; ns.ss's remove-ns sweep takes it
+(define (var-linked-row c)
+  (or (hashtable-ref var-linked-tbl c #f)
+      (and jolt-mt? (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f)))))
 ;; the root-write hook host-contract.ss installs (chez rt.ss var-root-write-hook)
 (define var-root-write-hook #f)
 (define (set-var-root-write-hook! f) (set! var-root-write-hook f))
@@ -777,11 +780,11 @@
 (define (var-root-set! c v)
   (if var-root-write-hook (var-root-write-hook c))
   (var-cell-root-set! c v)
-  (let ((l (hashtable-ref var-linked-tbl c #f)))
+  (let ((l (var-linked-row c)))
     ;; a #f setter is a Chez build's top-level binding (rt.ss); none arrives here
     (when (and l (cdr l)) ((cdr l) v))))
 (define (var-linked-symbol c)
-  (let ((l (hashtable-ref var-linked-tbl c #f)))
+  (let ((l (var-linked-row c)))
     (and l (car l))))
 (define (def-var-linked! ns name sym v setter m)
   (let ((c (if m (def-var-with-meta! ns name v m) (def-var-plain! ns name v))))
@@ -1223,9 +1226,10 @@
 ;; GAMBIT ADAPTATION (see port-log): no lazy clock-seed. Gambit's default
 ;; random source is already seeded from time+pid at process start, so the
 ;; Chez seeding machinery (random-seeded?/random-seed-counter/seed-random!)
-;; is deleted; every jolt-level draw is (random-integer n), same [0, n) contract
-;; as Chez's (random n).
-(define (jolt-random n) (random-integer n))
+;; is deleted. The contract is Chez's (random n): an integer in [0, n) for an exact
+;; n, a double in [0, n) for a double, which Gambit draws with another procedure.
+(define (jolt-random n)
+  (if (flonum? n) (fl* n (random-real)) (random-integer n)))
 
 ;; GAMBIT ADAPTATION (see port-log): no OS CSPRNG on this target — the whole
 ;; entropy-source region (/dev/urandom, BCryptGenRandom, the warn-once

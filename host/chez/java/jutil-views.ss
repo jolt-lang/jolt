@@ -73,7 +73,7 @@
     ("java.util.SortedSet" ("comparator" 0) ("first" 0) ("last" 0) ("headSet" 1) ("tailSet" 1) ("subSet" 2))
     ("java.util.NavigableSet" ("ceiling" 1) ("floor" 1) ("higher" 1) ("lower" 1) ("pollFirst" 0) ("pollLast" 0)
      ("descendingIterator" 0) ("descendingSet" 0) ("headSet" 2) ("tailSet" 2) ("subSet" 4))
-    ("java.util.List" ("add" 2) ("addAll" 2) ("get" 1) ("set" 2) ("remove" 1) ("indexOf" 1) ("lastIndexOf" 1)
+    ("java.util.List" ("add" 2) ("addAll" 2) ("get" 1) ("set" 2) ("remove(int)" 1) ("indexOf" 1) ("lastIndexOf" 1)
      ("listIterator" 0 1) ("subList" 2) ("replaceAll" 1) ("sort" 1))
     ("java.util.Map" ("clear" 0) ("compute" 2) ("computeIfAbsent" 2) ("computeIfPresent" 2) ("containsKey" 1)
      ("containsValue" 1) ("entrySet" 0) ("forEach" 1) ("get" 1) ("getOrDefault" 2) ("isEmpty" 0) ("keySet" 0)
@@ -111,8 +111,8 @@
 
 ;; The members that change a collection, refused by an unmodifiable view.
 (define jx-mutators
-  '("add" "addAll" "clear" "remove" "removeAll" "removeIf" "retainAll" "addFirst" "addLast" "removeFirst"
-    "removeLast" "set" "sort" "replaceAll" "put" "putAll" "putIfAbsent" "compute" "computeIfAbsent"
+  '("add" "addAll" "clear" "remove" "remove(int)" "removeAll" "removeIf" "retainAll" "addFirst" "addLast"
+    "removeFirst" "removeLast" "set" "sort" "replaceAll" "put" "putAll" "putIfAbsent" "compute" "computeIfAbsent"
     "computeIfPresent" "merge" "replace" "pollFirst" "pollLast" "pollFirstEntry" "pollLastEntry"
     "putFirst" "putLast"))
 
@@ -165,15 +165,6 @@
   (let ((c (guard (e (#t #f)) (jolt-class-name x))))
     (and (string? c) (jch-isa? c "java.util.RandomAccess"))))
 (define (jx-list-family x) (if (or (pvec? x) (jx-random-access? x)) 'ralist 'list))
-
-;; Collection.remove(Object) on X through a view that is a Collection and no List:
-;; the element goes, even where X is itself a List, whose own one-argument remove
-;; takes an integer for an index.
-(define (jx-remove-object x o)
-  (if (memq (jutil-coll-kind x) '(list ralist))
-      (let ((i (jnum->exact (jx-call x "indexOf" (list o)))))
-        (and (fx>=? i 0) (begin (jx-call x "remove" (list (->num i))) #t)))
-      (jx-call x "remove" (list o))))
 
 ;; What a view hands back from METHOD, for the family it is: views of views are
 ;; wrapped the same way, iterators unmodifiably (an unmodifiable view) or not
@@ -232,8 +223,8 @@
     (lambda (self . args)
       (let ((r (jolt-call-with-monitor (jxw-lock self) (lambda () (jx-call (jxw-inner self) name args)))))
         (jx-sync-result family name r (jxw-lock self))))))
-(define (jx-sync-remove-object self o)
-  (jolt-call-with-monitor (jxw-lock self) (lambda () (jx-remove-object (jxw-inner self) o))))
+(define (jx-sync-remove-at self i)
+  (jolt-call-with-monitor (jxw-lock self) (lambda () (cd-remove-at (jxw-inner self) i))))
 
 ;; SortedSet.reversed and SortedMap.reversed answer a ReverseOrderSortedSetView or
 ;; SortedMapView: here TAG, a wrapper of FROM's own behaviour under that class, over
@@ -305,7 +296,8 @@
         (jx-register! st kind jxw-sync-elems jxw-sync-count (and (or map? set?) jxw-sync-contains)
                       (and map? jxw-sync-get)))))
   jx-families)
-(register-host-methods! "jx-sync-coll" (list (cons "remove" jx-sync-remove-object)))
+(for-each (lambda (t) (register-host-methods! t (list (cons "remove(int)" jx-sync-remove-at))))
+          '("jx-sync-list" "jx-sync-ralist"))
 (jx-register-sequenced-entries! "jx-unmod-sortedmap" #f)
 (jx-register-sequenced-entries! "jx-sync-sortedmap" #t)
 ;; the unmodifiable entry set's toArray and forEach hand out wrapped entries too
@@ -664,8 +656,8 @@
 (define jx-imm-list-methods
   (append
     (map (lambda (m) (cons m (host-arity-of '(0 1 2) #t (jutil-refusal m))))
-         '("add" "addAll" "clear" "remove" "removeAll" "removeIf" "retainAll" "replaceAll" "set" "sort"
-           "addFirst" "addLast" "removeFirst" "removeLast"))
+         '("add" "addAll" "clear" "remove" "remove(int)" "removeAll" "removeIf" "retainAll" "replaceAll" "set"
+           "sort" "addFirst" "addLast" "removeFirst" "removeLast"))
     (list
       (cons "size" (lambda (self) (->num (vector-length (jxl-vec self)))))
       (cons "isEmpty" (lambda (self) (fx=? 0 (vector-length (jxl-vec self)))))

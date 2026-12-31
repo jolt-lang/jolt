@@ -160,6 +160,8 @@
                     (else 'pass)))
              ((and (jolt-map? obj) (jolt-truthy? (jolt-contains? obj kw)))
               (jolt-get obj kw jolt-nil))
+             ;; an exception class's public fields (records-interop.ss)
+             ((throwable-detail-method obj method-name) => car)
              (else 'pass))))
         ;; (. rec __extmap) with no args: no method by that name, then the field
         ((and (null? rest) (jrec? obj) (jrec-class-field obj mname)) => car)

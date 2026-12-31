@@ -199,6 +199,24 @@
   (str "(record-method-dispatch " t " " (chez-str-lit m)
        " (jolt-vector" (if (empty? args) "" (str " " (str/join " " args))) "))"))
 
+;; A call resolved to the overload ENTRY of M, a row of the receiver's own
+;; (host-static.ss host-overload-name), of one to three arguments. Outside a
+;; def's pool there is nowhere to keep a site, so the call makes its own.
+(defn- overload-site-emit [t m entry args]
+  (let [site "(jolt-host-site-make)"]
+    (str "(jolt-host-overload-site-call" (count args) " "
+         (if (and *const-pool* (var-cache?)) (hoist-const-per-site site) site)
+         " " t " " (chez-str-lit entry) " " (chez-str-lit m)
+         (apply str (map #(str " " %) args)) ")")))
+;; ...and one the analyzer cannot tell the overload of (:int-entry): that row for
+;; an integer, the method by name for anything else.
+(defn- int-overload-emit [t m entry a]
+  (let [tt (fresh-label "_ht$")
+        x (fresh-label "_ha$")]
+    (str "(let* ((" tt " " t ") (" x " " a ")) (if (fixnum? " x ") "
+         (overload-site-emit tt m entry [x]) " "
+         (or (host-site-emit tt m [x]) (method-dispatch-emit tt m [x])) "))")))
+
 ;; An UNPROVEN receiver whose method has a string or keyword
 ;; direct form: test the receiver's type at the site and take
 ;; that form, with the generic dispatch as the slow arm — the
@@ -293,6 +311,9 @@
   (let [direct (when chez? (proven-receiver-emit node m t args))]
     (cond
       direct direct
+      ;; the Gambit host has no receiver with such a row
+      (and chez? (:entry node)) (overload-site-emit t m (:entry node) args)
+      (and chez? (:int-entry node)) (int-overload-emit t m (:int-entry node) (first args))
       (supported-host-methods m)
       (str "(jolt-host-call " (chez-str-lit m) " " t
            (if (empty? args) "" (str " " (str/join " " args))) ")")

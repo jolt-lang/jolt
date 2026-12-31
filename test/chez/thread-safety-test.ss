@@ -983,6 +983,61 @@
 (ok "17. a forked thread does not inherit the provider mark"
     (equal? ts17-child-mark '(ts17-provider #f)))
 
+;; --- 18. a Scanner's anchored engine (regex.ss regex-anchored-irx) ------------
+;; skip tries its pattern at the position alone, with an engine built from the
+;; pattern on first use and kept with it. Several threads with Scanners of their
+;; own, and a new pattern object each round, fill what keeps the engines at once.
+;; In a weak table no lock guards, 3 of 3 runs fail: the collector faults, or
+;; threads walk a bucket chain that has become a cycle, no collection can finish
+;; while they do, and only the gate's cap (cap.sh) ends the run.
+(printf "\n== 18. Scanners skipping on several threads ==\n")
+(define ts18-n 20000)
+(define ts18-right 0)
+(define ts18-mu (make-mutex))
+;; one of 56 patterns, in an object of its own each time
+(define (ts18-scan t i)
+  (let* ((k (fx+ 1 (fxmod i 7)))
+         (at (string-append "x" (number->string t)))
+         (sc (host-new "Scanner" (string-append (substring "abcabca" 0 k) at " tail"))))
+    (record-method-dispatch sc "skip"
+      (jolt-list (jolt-regex (string-append "[a-c]{" (number->string k) "}" at))))
+    (record-method-dispatch sc "next" jolt-nil)))
+(ok "18. every thread finished its rounds"
+    (run-threads 8
+      (lambda (t)
+        (let loop ((i 0) (right 0))
+          (if (fx<? i ts18-n)
+              (loop (fx+ i 1) (if (equal? "tail" (ts18-scan t i)) (fx+ right 1) right))
+              (with-mutex ts18-mu (set! ts18-right (+ ts18-right right))))))
+      120 "18. 8 threads x 20000 skips"))
+(ok "18. each skip matched by its own pattern" (= ts18-right (* 8 ts18-n)))
+
+;; --- 19. the times of ZipEntry objects (java/zip-entries.ss) ------------------
+;; A ZipEntry's access and creation times are kept beside its record, in weak tables
+;; every entry shares. Threads that only touch entries of their own still write those
+;; tables together: without a lock the same collector fault and the same cycle follow.
+(printf "\n== 19. ZipEntry times set on several threads ==\n")
+(define ts19-n 40000)
+(define ts19-right 0)
+(define ts19-mu (make-mutex))
+(define (ts19-call x name . args) (record-method-dispatch x name (list->jolt-list args)))
+(define (ts19-times-kept? t i)
+  (let ((e (host-new "java.util.zip.ZipEntry" "a"))
+        (at (make-file-time (+ (* t 1000000) i))))
+    (ts19-call e "setLastAccessTime" at)
+    (ts19-call e "setCreationTime" at)
+    (and (jolt= at (ts19-call e "getLastAccessTime"))
+         (jolt= at (ts19-call e "getCreationTime")))))
+(ok "19. every thread finished its rounds"
+    (run-threads 8
+      (lambda (t)
+        (let loop ((i 0) (right 0))
+          (if (fx<? i ts19-n)
+              (loop (fx+ i 1) (if (ts19-times-kept? t i) (fx+ right 1) right))
+              (with-mutex ts19-mu (set! ts19-right (+ ts19-right right))))))
+      120 "19. 8 threads x 40000 entries"))
+(ok "19. each entry kept the times it was given" (= ts19-right (* 8 ts19-n)))
+
 (printf "\nthread-safety-test: ~a checks, ~a failure(s)\n" total fails)
 (if (= fails 0)
     (begin (printf "thread-safety-test: PASS — shared side-tables under concurrency\n") (exit 0))

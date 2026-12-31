@@ -316,6 +316,15 @@
 (define (rd-deref-as-int x) (jolt-int-cast (jolt-deref x)))
 (define (rd-deref-as-long x) (jolt-long-cast (jolt-deref x)))
 (define (rd-deref-as-double x) (jolt-double (jolt-deref x)))
+;; The deref a deftype, a record or a reify defines for itself, called with ARGC
+;; arguments counting the receiver: 1 is IDeref's, 3 IBlockingDeref's timed one. #f
+;; when it has none there, though it may have the other: the lookups answer a method
+;; of the name at any arity.
+(define (own-deref-method x argc)
+  (let ((m (if (jrec? x) (jrec-method-arity x "deref" argc) (reify-method-ref x "deref"))))
+    (and m
+         (or (not (procedure? m)) (bitwise-bit-set? (procedure-arity-mask m) argc))
+         m)))
 
 ;; clojure.lang.IAtom / IAtom2 — the five mutators, each the native the
 ;; clojure.core fn of the same meaning is bound to, so the CAS retry, the
@@ -1635,10 +1644,9 @@
                      (jrec-field-ref obj slot))
               (jrec-field obj k))))))
 ;; A deftype method's field read and write, with the field's place in the type
-;; known: the deftype macro writes (__deftype-slot this :f I N) (or
-;; __deftype-mutable-slot, for a mutable field) and (__deftype-slot-set! this :f
-;; I N v), I the field's index and N the type's
-;; field count, so the back end can open-code the read as the per-arity slot
+;; known: a read is (__deftype-slot this :f I N) (or __deftype-mutable-slot, for a
+;; mutable field) and a set! (__deftype-slot-set! this :f I N v), I the field's index
+;; and N the type's field count, so the back end can open-code the read as the per-arity slot
 ;; accessor (jrecN-fI) -- the getfield the reference compiles a field reference
 ;; to -- behind one test: that the receiver's descriptor is the one the site
 ;; cached. These are the misses. A site caches a descriptor only after checking

@@ -2917,9 +2917,9 @@
        (i1 k1 v1) (i2 k2 v2) (i3 k3 v3) (i4 k4 v4)))
     ((coll k v) (jolt-assoc3 coll k v))
     ((coll)
-     (throw-jvm (quote ArityException) "Wrong number of args (1) passed to: clojure.core/assoc"))
+     (jolt-arity-error-name "clojure.core/assoc" 1))
     ((coll k)
-     (throw-jvm (quote ArityException) "Wrong number of args (2) passed to: clojure.core/assoc"))
+     (jolt-arity-error-name "clojure.core/assoc" 2))
     ((coll . kvs)
      (meta-carry coll
        (let loop ((coll coll) (kvs kvs))

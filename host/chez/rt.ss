@@ -2906,10 +2906,15 @@
 ;; one hashtable probe per ROOT WRITE, never per call or per read.
 ;;
 ;; Writes take the mutex (namespaces load in parallel, and concurrent inserts
-;; into a strong hashtable lose each other — see var-table above); the
-;; single-key reads are unlocked for the reasons set out there.
+;; into a strong hashtable lose each other — see var-table above).
 (define var-linked-tbl (make-eq-hashtable))
 (define var-linked-mu (make-mutex))
+;; C's row, or #f. The table is keyed by address, so a reader can walk past a cell that
+;; an insert on another thread is moving to a larger one: a miss is settled under the
+;; lock. A row missed here would move the root and leave the binding behind.
+(define (var-linked-row c)
+  (or (hashtable-ref var-linked-tbl c #f)
+      (and jolt-mt? (jolt-with-mutex var-linked-mu (hashtable-ref var-linked-tbl c #f)))))
 ;; Called with the cell on every root write once something installs it: the
 ;; inline stash (host-contract.ss) drops a body stashed by a direct-linked REPL
 ;; form when its var is written again, since a caller compiled after that must
@@ -2971,7 +2976,7 @@
   (when var-root-write-hook (var-root-write-hook c))
   (when (and (var-cell-macro? c) (procedure? (var-cell-root c)))
     (set! jolt-macro-epoch (fx+ jolt-macro-epoch 1)))
-  (let ((l (hashtable-ref var-linked-tbl c #f)))
+  (let ((l (var-linked-row c)))
     (if l
         ;; The cell and the binding are ONE value, so the two writes are one
         ;; critical section: two writers of the same linked var (a def racing an
@@ -2989,7 +2994,7 @@
 ;; answers it so an app's direct call site applies the binding itself (the back end's
 ;; emit-invoke) rather than a root hoisted once at load.
 (define (var-linked-symbol c)
-  (let ((l (hashtable-ref var-linked-tbl c #f)))
+  (let ((l (var-linked-row c)))
     (and l (car l))))
 ;; The linked def: bind the var as def-var-with-meta! / def-var-plain! would (M
 ;; is the declared meta or #f), then record SYM and SETTER against the cell.

@@ -72,6 +72,11 @@
   [c]
   (.isInstance (Class/forName clock-class) c))
 
+(defn- wall-nanos
+  "The wall clock's epoch nanos."
+  []
+  (* 1000000 (System/currentTimeMillis)))
+
 (defn clock-nanos
   "The epoch nanos a Clock reads, or the wall clock's for anything else, so a bare
   ZoneId reads the wall clock. The library's clocks carry their amount as :nanos;
@@ -85,10 +90,10 @@
         :offset (+ (clock-nanos (field c :base)) (amount))
         :tick   (let [n (clock-nanos (field c :base)) step (amount)]
                   (if (pos? step) (- n (u/floor-mod n step)) n))
-        (* 1000000 (System/currentTimeMillis))))
+        (wall-nanos)))
     (own-clock? c)
     (let [i (.instant c)] (+ (* u/nanos-per-sec (.getEpochSecond i)) (.getNano i)))
-    :else (* 1000000 (System/currentTimeMillis))))
+    :else (wall-nanos)))
 
 (defn clock-millis
   "clock-nanos in millis. The library's releases before 0.0.22 read it."
@@ -97,7 +102,7 @@
 
 (defn now-nanos
   "The epoch nanos Instant/now answers, for no argument or a Clock."
-  ([] (clock-nanos nil))
+  ([] (wall-nanos))
   ([c]
    (cond (or (clock? c) (own-clock? c)) (clock-nanos c)
          (nil? c) (throw (NullPointerException. "clock"))
@@ -106,29 +111,29 @@
 (defn- offset-nanos
   "ZONE's offset at the epoch second SECS, or the default zone's for nil."
   [zone secs]
-  (if zone
-    (* u/nanos-per-sec (.getTotalSeconds (.getOffset (.getRules zone) (java.time.Instant/ofEpochSecond secs))))
-    (* 1000000 (.getOffset (java.util.TimeZone/getDefault) (* 1000 secs)))))
+  (* u/nanos-per-sec
+     (if zone
+       (.getTotalSeconds (.getOffset (.getRules zone) (java.time.Instant/ofEpochSecond secs)))
+       (host/default-zone-offset secs))))
 
-(defn local-nanos
-  "The nanos a local `now` splits into days and time of day: the instant moved by
-  the zone's offset at it. The zone is the default one, a Clock's own, or the ZoneId
-  passed in place of a Clock. The library makes those, and their rules with them."
-  ([] (let [nanos (clock-nanos nil)]
-        (+ nanos (offset-nanos nil (u/floor-div nanos u/nanos-per-sec)))))
+(defn local-now
+  "[epoch-day nano-of-day] of a local `now`: the instant moved by the zone's offset at
+  it. The zone is the default one, a Clock's own, or the ZoneId passed in place of a
+  Clock. The library makes those, and their rules with them."
+  ;; in millis, the clock's own unit: today's epoch nanos are past a fixnum
+  ([] (let [ms    (System/currentTimeMillis)
+            local (+ ms (* 1000 (host/default-zone-offset (u/floor-div ms 1000))))
+            day   (u/floor-div local 86400000)]
+        [day (* 1000000 (- local (* 86400000 day)))]))
   ([c]
    (let [zone  (cond (clock? c) (field c :zone)
                      (zone? c) c
                      (own-clock? c) (.getZone c)
                      (nil? c) (throw (NullPointerException. "zone"))
                      :else (throw (IllegalArgumentException. "No matching method now found taking 1 args")))
-         nanos (clock-nanos c)]
-     (+ nanos (offset-nanos zone (u/floor-div nanos u/nanos-per-sec))))))
-
-(defn local-day
-  "The epoch day a local `now` falls on, for the arguments local-nanos takes."
-  [& args]
-  (u/floor-div (apply local-nanos args) u/nanos-per-day))
+         nanos (if (zone? c) (wall-nanos) (clock-nanos c))
+         local (+ nanos (offset-nanos zone (u/floor-div nanos u/nanos-per-sec)))]
+     [(u/floor-div local u/nanos-per-day) (u/floor-mod local u/nanos-per-day)])))
 
 ;; java.time's compareTo answers the first field difference, a magnitude, not
 ;; its sign: LocalDate's is the year difference, then the month's, then the

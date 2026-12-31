@@ -602,6 +602,15 @@
 (define (serious-condition? x) (condition? x))
 (define (violation? x) #f)
 (define (warning? x) #f)
+;; Gambit leaves a handler installed while it runs, so one that raised would be
+;; called again for that. A handler runs with the one outside it installed, as
+;; R6RS has it: what it raises, or passes on, goes there.
+(define %gambit-with-exception-handler with-exception-handler)
+(define (with-exception-handler handler thunk)
+  (let ((outer (current-exception-handler)))
+    (%gambit-with-exception-handler
+      (lambda (e) (%gambit-with-exception-handler outer (lambda () (handler e))))
+      thunk)))
 ;; Every raise that reaches a handler here is non-continuable, so passing one on
 ;; is a plain raise to the enclosing handler.
 (define (raise-continuable x) (raise x))
@@ -961,31 +970,6 @@
     (if (and (pair? cap) (eq? (car cap) 'elements)) (cdr cap) (jolt-vector))))
 (define (jolt-throwable-backtrace-string v) #f)
 
-;; locks.ss's explicit acquire/release pair, for the paths that hold a mutex
-;; by hand across a dynamic-wind (regex.ss's pattern cache). Same shape as
-;; Chez's: (jolt-lock! mu) blocks, (jolt-lock! mu #f) tries and answers #f, and
-;; the lock count above moves with the mutex. Recursive like Chez's mutexes and
-;; jwm-call above: a re-lock by the holder counts up instead of deadlocking on
-;; SRFI-18's non-recursive mutex, and only the matching unlock releases it.
-(define %jolt-lock-depth (make-table test: eq? weak-keys: #t))
-(define jolt-lock!
-  (case-lambda
-    ((mu) (jolt-lock! mu #t))
-    ((mu block?)
-     (if (eq? (mutex-state mu) (current-thread))
-         (begin (table-set! %jolt-lock-depth mu (+ 1 (table-ref %jolt-lock-depth mu 1)))
-                (jolt-locks-enter!)
-                #t)
-         (let ((got (if block? (mutex-lock! mu) (mutex-lock! mu 0))))
-           (when got (table-set! %jolt-lock-depth mu 1) (jolt-locks-enter!))
-           got)))))
-(define (jolt-unlock! mu)
-  (let ((d (table-ref %jolt-lock-depth mu 1)))
-    (if (> d 1)
-        (table-set! %jolt-lock-depth mu (- d 1))
-        (begin (table-set! %jolt-lock-depth mu) (mutex-unlock! mu)))
-    (jolt-locks-exit!)))
-
 ;; str-trim — String.trim (java/natives-str.ss, which G2 excludes): chars at or
 ;; below space. rt-core.ss binds clojure.core/trim to it.
 (define (str-trim s)
@@ -1078,14 +1062,13 @@
       (%gambit-gensym (string->symbol (car p)))
       (apply %gambit-gensym p)))
 
-(define-syntax fl=?
-  (syntax-rules () ((_ a ...) (fl= a ...))))
-;; The other R6RS flonum compares, for the cast fast path the back end emits
-;; on a proven double (fl>=? / fl<=? against the cast's window) and for the
-;; op registry's :dbl compares; Gambit spells them without the ?. These are
-;; PROCEDURES, not syntax like fl=? above: the emitted code reaches them
-;; through jolt-compile-eval's runtime eval, which cannot see a macro the
-;; compiled boot defined.
+;; The R6RS flonum compares, for the cast fast path the back end emits on a
+;; proven double (fl>=? / fl<=? against the cast's window) and for the op
+;; registry's :dbl compares; Gambit spells them without the ?. These are
+;; PROCEDURES, not syntax: the emitted code reaches them through
+;; jolt-compile-eval's runtime eval, which cannot see a macro the compiled boot
+;; defined (`make gambittwins` checks).
+(define (fl=? a b) (fl= a b))
 (define (fl<? a b) (fl< a b))
 (define (fl>? a b) (fl> a b))
 (define (fl<=? a b) (fl<= a b))

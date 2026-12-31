@@ -1281,13 +1281,13 @@
 ;; What THUNK answers, or #f when it throws a class of CAUGHT: the catch an equals has
 ;; around its lookups, where a key that cannot be compared is one that is not there.
 (define (false-on-throw caught thunk)
-  (guard (c ((and (jolt-throw-condition? c)
-                  (let ((v (jolt-throw-condition-value c)))
-                    (and (jolt-ex-info-record? v)
-                         (member (jolt-ex-info-record-class-name v) caught)
-                         #t)))
-             (jolt-catch-complete!)
-             #f))
+  (jolt-catch-when (c ((and (jolt-throw-condition? c)
+                            (let ((v (jolt-throw-condition-value c)))
+                              (and (jolt-ex-info-record? v)
+                                   (member (jolt-ex-info-record-class-name v) caught)
+                                   #t)))
+                       (jolt-catch-complete!)
+                       #f))
     (thunk)))
 ;; the receiver's catch
 (define (sc-cce-false thunk) (false-on-throw '("java.lang.ClassCastException") thunk))

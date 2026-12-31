@@ -206,6 +206,29 @@
      ['stack_trace_test$thrower 'invoke "stack-trace-test.clj" 163]
      "StackTraceElement->vec names class and method as symbols")
 
+;; --- a body that locking or with-out-str hands over as a fn ------------------------
+;; The reference has that code inline, so its frame is one of the fn around it -- or,
+;; where the macro is not in return position, of the fn its try is compiled as.
+(defn- locked-tail [o] (locking o (let [st (here)] st)))
+(defn- locked-inside [o] (let [st (locking o (let [st (here)] st))] st))
+(defn- printed-tail [a] (with-out-str (let [st (here)] (reset! a st))))
+(defn- printed-inside [a] (let [s (with-out-str (let [st (here)] (reset! a st)))] [s @a]))
+
+(defn- classes [st] (vec (distinct (map (comp nN first) (own-frames st)))))
+
+(let [here "stack_trace_test$here" a (atom nil)]
+  (ok= (take 2 (classes (locked-tail a))) [here "stack_trace_test$locked_tail"]
+       "a locking body in return position is its fn's code")
+  (ok= (take 3 (classes (locked-inside a)))
+       [here "stack_trace_test$locked_inside$fn__N" "stack_trace_test$locked_inside"]
+       "a locking body elsewhere is in the fn its try is compiled as")
+  (printed-tail a)
+  (ok= (take 2 (classes @a)) [here "stack_trace_test$printed_tail"]
+       "a with-out-str body in return position is its fn's code")
+  (ok= (take 3 (classes (second (printed-inside a))))
+       [here "stack_trace_test$printed_inside$fn__N" "stack_trace_test$printed_inside"]
+       "a with-out-str body elsewhere is in the fn its try is compiled as"))
+
 ;; --- a tail call that RETURNED is not a frame of a later throw ------------------
 ;; A tail call stores its site pair and nothing cleared it when the call returned,
 ;; so the next throw from host code -- with nothing live to check the pair against

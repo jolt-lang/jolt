@@ -792,7 +792,9 @@
     ((short) (if (and (fixnum? v) (fx<=? -32768 v 32767)) v (na-integral-of kind v 16)))
     ((byte) (if (and (fixnum? v) (fx<=? -128 v 127)) v (na-byte-of v)))
     ((double) (if (flonum? v) v (na-double-of kind v)))
-    ((float) (flsingle (if (flonum? v) v (na-double-of kind v))))
+    ((float) (cond ((flonum? v) (flsingle v))
+                   ((na-number? v) (jolt-unchecked-float->flonum v))
+                   (else (na-elem-refuse kind v))))
     ((boolean) (if (boolean? v) v (na-elem-refuse kind v)))
     ((char) (if (na-char-elem? v) v (na-elem-refuse kind v)))
     (else v)))
@@ -2064,8 +2066,11 @@
          (ti (or (hashtable-ref type-registry nm #f)
                  (hashtable-ref type-registry fqn #f)))
          (acc '()))
+    ;; not a row of another overload, NAME(parameters) (host-static.ss
+    ;; host-overload-name): NAME has one of its own
     (define (add! owner name f static?)
-      (set! acc (cons (make-jhost "reflect-method" (vector owner name f static?)) acc)))
+      (unless (overload-row-name? name)
+        (set! acc (cons (make-jhost "reflect-method" (vector owner name f static?)) acc))))
     ;; The protocol registry's methods — but only the ones the type DECLARES.
     ;; An extend/extend-type/extend-protocol implementation is filed in the same
     ;; registry and is not a member of the class: the JVM's extend writes the

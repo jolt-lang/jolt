@@ -532,6 +532,13 @@
 (register-num-arm! 'double-slow
   (lambda (prev)
     (lambda (x) (if (jbigdec? x) (jbigdec->flonum x) (prev x)))))
+;; floatValue rounds the decimal itself, not its double
+(register-num-arm! 'float-slow
+  (lambda (prev)
+    (lambda (x)
+      (if (jbigdec? x)
+          (exact->single (/ (jbigdec-unscaled x) (expt 10 (jbigdec-scale x))))
+          (prev x)))))
 
 ;; narrow casts truncate a bigdec like Number.longValue.
 (register-num-arm! 'cast-truncate-slow
@@ -1056,7 +1063,7 @@
    (cons "intValueExact" jbd->integer-exact)
    (cons "longValueExact" jbd->integer-exact)
    (cons "doubleValue" jbigdec->flonum)
-   (cons "floatValue" jbigdec->flonum)
+   (cons "floatValue" jolt-unchecked-float)
    (cons "toString" jbigdec->string)
    (cons "toPlainString" jbd->plain-string)))
 

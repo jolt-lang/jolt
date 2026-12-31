@@ -739,13 +739,6 @@
 ;; before it was bound (#1808).
 ;; ---------------------------------------------------------------------------
 
-(defn- reads-local?
-  "Does this tree read a local whose name matches? Includes reads under
-  binders, so a scope change may conservatively refuse a shadowed read."
-  [node matches?]
-  (or (and (= :local (:op node)) (matches? (:name node)))
-      (reduce-ir-children (fn [hit child] (or hit (reads-local? child matches?))) false node)))
-
 (defn- first-nested-let-index [binds]
   (let [n (count binds)]
     (loop [i 0]
@@ -755,10 +748,12 @@
           (recur (inc i)))))))
 
 (defn- record-local-reads [reads node pos]
-  (if (= :local (:op node))
-    (let [nm (:name node)]
-      (if (contains? reads nm) reads (assoc reads nm pos)))
-    (reduce-ir-children (fn [m child] (record-local-reads m child pos)) reads node)))
+  (let [note (fn [m nm] (if (contains? m nm) m (assoc m nm pos)))]
+    (if (= :local (:op node))
+      (note reads (:name node))
+      (reduce-ir-children (fn [m child] (record-local-reads m child pos))
+                          (if (= :fn (:op node)) (reduce note reads (ir/site-names node)) reads)
+                          node))))
 
 (defn- last-local-reads [binds body first-nested]
   (let [n (count binds)]
@@ -1039,7 +1034,8 @@
       ;; common loop-body tail; treating it as a blanket escape would block
       ;; scalar replacement in every loop).
       :recur (any-escapes? (get node :args) nm)
-      :fn (some-arity-escapes? (get node :arities) nm)
+      :fn (or (any-name? (ir/site-names node) nm)
+              (some-arity-escapes? (get node :arities) nm))
       :try (try-escapes? node nm)
       :def (local-escapes? (get node :init) nm)
       true)))
@@ -1234,6 +1230,7 @@
   (let [acc (atom #{})]
     (letfn [(walk [n]
               (when (= :local (get n :op)) (swap! acc conj (get n :name)))
+              (when (= :fn (get n :op)) (swap! acc into (ir/site-names n)))
               (reduce-ir-children (fn [_ c] (walk c) nil) nil n))]
       (walk node))
     @acc))
@@ -1245,12 +1242,12 @@
   [node nm fv]
   (let [op (get node :op)]
     (cond
-      (= op :fn) (reads-local? node #(= nm %))
+      (= op :fn) (ir/reads-local? node #(= nm %))
       (and (or (= op :let) (= op :loop))
            (some (fn [b] (contains? fv (nth b 0))) (get node :bindings)))
-      (reads-local? node #(= nm %))
+      (ir/reads-local? node #(= nm %))
       (and (= op :try) (get node :catch-body) (contains? fv (get node :catch-sym))
-           (reads-local? (get node :catch-body) #(= nm %)))
+           (ir/reads-local? (get node :catch-body) #(= nm %)))
       true
       :else (reduce-ir-children (fn [acc c] (or acc (relocation-blocked? c nm fv))) false node))))
 

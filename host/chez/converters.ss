@@ -395,7 +395,7 @@
                     (else (jolt-cast-throw ns "java.lang.String")))
               (if (string? name) name
                   (jolt-cast-throw name "java.lang.String" (jolt-null-invoke "String.hashCode()" "this.name")))))
-    (args (throw-jvm (quote ArityException) "Wrong number of args passed to: keyword"))))
+    (args (jolt-arity-error-name "clojure.core/keyword" (length args)))))
 
 ;; A case-lambda, not (. args): symbol is called per token by tools.reader and
 ;; rewrite-clj, and the rest list plus two length calls were most of a call.
@@ -432,7 +432,7 @@
        (unless (or (jolt-nil? ns) (string? ns)) (jolt-cast-throw ns "java.lang.String"))
        (unless (string? nm) (jolt-cast-throw nm "java.lang.String"))
        (jolt-symbol/unpooled (if (jolt-nil? ns) #f ns) nm)))
-    (args (throw-jvm (quote ArityException) "Wrong number of args passed to: symbol"))))
+    (args (jolt-arity-error-name "clojure.core/symbol" (length args)))))
 
 ;; A 60-bit hash of every character of S, two 30-bit lanes in one pass: FNV-1a
 ;; and a multiply-add. The traced path asks twice for the same text (the marker
@@ -688,7 +688,7 @@
 ;; is jolt-byte-cast and its siblings. RT.byteCast(double) is what a primitive
 ;; operand reaches: it checks the raw value and refuses NaN ((byte 127.9) and
 ;; (byte ##NaN) throw). That is jolt-byte-cast-prim and its siblings, which the
-;; back end calls for a double the JVM would hold primitive (:fl-prim, set by
+;; back end calls for a double the JVM would hold primitive (:prim-arg, set by
 ;; jolt.passes.numeric). An out-of-range value is IllegalArgumentException
 ;; "Value out of range for <type>: x"; int and long take NaN as 0 on both.
 ;; A non-numeric operand is the usual ClassCastException. Numeric types outside
@@ -1002,14 +1002,25 @@
             (jolt-cast-range-throw "float" x)
             (flsingle d)))))
 (define (jolt-float x) (if (jfloat? x) x (make-jfloat (jolt-float->flonum x))))
+;; RT.floatCast(long), which the JVM calls for an operand it holds primitive: the
+;; long rounds once, where the Object overload rounds its double (java/math.ss).
+(define (jolt-float-prim->flonum x)
+  (if (and (number? x) (exact? x) (integer? x)) (exact->single x) (jolt-float->flonum x)))
+(define (jolt-float-prim x) (make-jfloat (jolt-float-prim->flonum x)))
 (def-var! "clojure.core" "float" jolt-float)
-;; unchecked-float: the same rounding without the range check, so a double past
-;; Float/MAX_VALUE is an infinity, like the JVM's (float) primitive conversion.
+;; unchecked-float is Number.floatValue: no range check, so a value past
+;; Float/MAX_VALUE is an infinity. An integer rounds once, from its own value, as
+;; the JVM's l2f does (java/math.ss); a Ratio rounds its double, as Ratio's own
+;; method does. jolt-float-slow answers for a number outside Chez's tower, whose
+;; double is what is rounded unless a shim says otherwise (java/bigdec.ss).
+(define (jolt-float-slow x) (flsingle (jolt-double x)))
 (define (jolt-unchecked-float->flonum x)
-  (cond ((jfloat? x) (jfloat-fl x))
+  (cond ((flonum? x) (flsingle x))
+        ((jfloat? x) (jfloat-fl x))
+        ((number? x) (if (and (exact? x) (integer? x)) (exact->single x) (flsingle (exact->inexact x))))
         ((jolt-nil? x)
          (jolt-cast-throw x "java.lang.Number" (jolt-null-invoke "java.lang.Number.floatValue()" "x")))
-        (else (flsingle (jolt-double x)))))
+        (else (jolt-float-slow x))))
 (define (jolt-unchecked-float x)
   (if (jfloat? x) x (make-jfloat (jolt-unchecked-float->flonum x))))
 (def-var! "clojure.core" "unchecked-float" jolt-unchecked-float)

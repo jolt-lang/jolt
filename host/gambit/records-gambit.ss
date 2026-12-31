@@ -1820,8 +1820,6 @@
                   m
                   (%r-jolt-assoc1 m fk (jrec-field-ref r i)))))))))
 
-(define %r-jolt-dissoc jolt-dissoc)
-
 (define %r-jolt-dissoc2 jolt-dissoc2)
 
 (define-syntax jrec-dissoc-rec
@@ -1860,12 +1858,14 @@
     ((jrec-plain? coll) (jrec-dissoc-fold coll ks))
     ((jrec-cl coll "without") =>
      (lambda (m)
-       (fold-left (lambda (c k) (jolt-invoke m c k)) coll ks)))
+       (fold-left
+         jolt-dissoc2
+         (jolt-invoke m coll (car ks))
+         (cdr ks))))
     ((jrec-record? coll) (jrec-dissoc-fold coll ks))
     (else (jolt-dissoc-throw coll))))
 
-(set! jolt-dissoc
-  (dissoc-override jrec? jrec-dissoc-many %r-jolt-dissoc))
+(register-dissoc-arm! jrec? jrec-dissoc-many)
 
 (set! jolt-dissoc2
   (lambda (coll k)
@@ -2305,7 +2305,9 @@
         (hashtable-delete! chez-record-type-tbl tag)))
     (hashtable-delete! type-registry tag)
     (hashtable-delete! type-method-index tag)
-    (hashtable-delete! type-class-memo tag)
+    (jolt-with-mutex
+      type-class-memo-mu
+      (hashtable-delete! type-class-memo tag))
     (hashtable-delete! clone-registry tag)
     (set! jolt-proto-epoch (fx+ jolt-proto-epoch 1)))
   (chez-infer-registry-bump!))
@@ -2734,7 +2736,8 @@
        (vht-slot bv 21 (jch-tags "java.lang.Class")))
       ((and (procedure? obj)
             (or (procedure-class-name-hook obj)
-                (let ((p (hashtable-ref proc-name-tbl obj #f)))
+                (let ((p (or (hashtable-ref proc-name-tbl obj #f)
+                             (and jolt-mt? (proc-name-of obj)))))
                   (and p (var-fn-class-name (car p) (cdr p)))))) =>
        fn-class-tags)
       ((and (jhost? obj) (jhost-value-tags (jhost-tag obj))) =>
@@ -2822,6 +2825,16 @@
         tag
         ")"))))
 
+(define jolt-fn?
+  (let ((token-code (sa-procedure-code (make-type-token ""))))
+    (lambda (x)
+      (if (procedure? x)
+          (not (and (eq? (sa-procedure-code x) token-code)
+                    (deftype-ctor-tag x)))
+          (own-type-declares? "clojure.lang.Fn" x)))))
+
+(def-var! "clojure.core" "fn?" jolt-fn?)
+
 (define (deftype-factory token)
   (hashtable-ref class-ctors-tbl (deftype-ctor-tag token) #f))
 
@@ -2879,14 +2892,7 @@
                                     r
                                     (jrec-assoc-entries r ext))))
                         (if (jolt-nil? m) r (jolt-with-meta r m))))
-                     (else
-                      (throw-jvm
-                        'ArityException
-                        (string-append
-                          "Wrong number of args ("
-                          (jvm-arity-count n)
-                          ") passed to: "
-                          ctor-name)))))))
+                     (else (jolt-arity-error-name ctor-name n))))))
          (co (and (exists (lambda (x) x) (vector->list prim-flags))
                   (let ((v (make-vector nf #f)))
                     (do ((i 0 (fx+ i 1)))
@@ -3083,7 +3089,9 @@
                                   (loop (cdr ks) (cons (car ks) acc)))))))
                 (hashtable-delete! ti proto)
                 (tmi-drop! tag proto methods)
-                (hashtable-delete! type-class-memo tag)
+                (jolt-with-mutex
+                  type-class-memo-mu
+                  (hashtable-delete! type-class-memo tag))
                 (set! dropped
                   (cons (cons tag (cons pi methods)) dropped))))))
         (hashtable-keys type-registry)))
@@ -3383,7 +3391,7 @@
                           "."
                           proto-name)
                         fqn))))))
-    (jch-mark-interface! iface)
+    (jch-declare-interface! iface)
     (jch-register-supers!
       (string-append (chez-current-ns) "." type-name)
       (list iface)))
@@ -4307,6 +4315,15 @@
   (jolt-long-cast (jolt-deref x)))
 
 (define (rd-deref-as-double x) (jolt-double (jolt-deref x)))
+
+(define (own-deref-method x argc)
+  (let ((m (if (jrec? x)
+               (jrec-method-arity x "deref" argc)
+               (reify-method-ref x "deref"))))
+    (and m
+         (or (not (procedure? m))
+             (bitwise-bit-set? (procedure-arity-mask m) argc))
+         m)))
 
 (define (rd-atom-method name argc)
   (cond
@@ -6235,9 +6252,11 @@
          (else (to-array-refuse x)))))
 
 (define (seq-walk-source coll)
-  (if (or (jrec? coll) (jreify? coll) (user-coll-reduce coll))
-      (jolt-seq coll)
-      coll))
+  (cond
+    ((and (pvec? coll) (not jolt-reduce-ext)) coll)
+    ((or (jrec? coll) (jreify? coll) (user-coll-reduce coll))
+     (jolt-seq coll))
+    (else coll)))
 
 (def-var! "jolt.host" "seq-walk-source" seq-walk-source)
 

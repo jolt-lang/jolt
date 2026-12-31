@@ -116,10 +116,12 @@
 ;; spare slot.
 (define (al-check-index! self i)
   (unless (and (fixnum? i) (fx>=? i 0) (fx<? i (al-cnt self)))
-    ;; Arrays.asList reads its array, whose refusal is the narrower class
-    (throw-jvm (if (string=? (jhost-tag self) "arrays-aslist") 'ArrayIndexOutOfBoundsException 'IndexOutOfBoundsException)
-               (string-append "Index " (number->string i) " out of bounds for length "
-                              (number->string (al-cnt self))))))
+    (let ((is (number->string i)) (n (number->string (al-cnt self))))
+      (if (al-linked? self)
+          (throw-jvm 'IndexOutOfBoundsException (string-append "Index: " is ", Size: " n))
+          ;; Arrays.asList reads its array, whose refusal is the narrower class
+          (throw-jvm (if (string=? (jhost-tag self) "arrays-aslist") 'ArrayIndexOutOfBoundsException 'IndexOutOfBoundsException)
+                     (string-append "Index " is " out of bounds for length " n))))))
 (define (al-set! self i x) (vector-set! (al-vec self) (fx+ (al-head self) i) x))
 (define (make-arraylist xs)               ; xs: a Scheme list of initial elements
   (let* ((n (length xs)) (cap (fxmax al-min-cap n)) (v (make-vector cap jolt-nil)))
@@ -523,6 +525,12 @@
              (loop (fx+ i 1) (if (eq? (and (cd-has? c (al-ref self i)) #t) drop-held?) (cons i dead) dead)))
             ((null? dead) #f)
             (else (al-remove-all-at! self (reverse dead)) #t)))))
+;; the first element equal to X, or the last one, and whether there was one
+(define (al-remove-occurrence self x last?)
+  (let loop ((k (if last? (fx- (al-cnt self) 1) 0)))
+    (cond ((or (fx<? k 0) (fx>=? k (al-cnt self))) #f)
+          ((objects-equals? x (al-ref self k)) (al-remove-at! self k) #t)
+          (else (loop (if last? (fx- k 1) (fx+ k 1)))))))
 (define (al-replace-all self f)
   (when (jolt-nil? f) (throw-jvm 'NullPointerException jolt-nil))
   (if (al-linked? self)
@@ -585,7 +593,6 @@
                           (throw-jvm 'IndexOutOfBoundsException
                                      (string-append "Index: " (number->string i) ", Size: " (number->string (al-cnt self)))))
                         (al-insert-at! self i (cadr a)) jolt-nil))))
-    (cons "add!" (lambda (self x) (al-push! self x) #t))
     (cons "addAll" al-add-all)
     (cons "get" (lambda (self i) (let ((idx (jnum->exact i))) (al-check-index! self idx) (al-ref self idx))))
     (cons "set" (lambda (self i x)
@@ -593,18 +600,13 @@
                     (al-set! self idx x) old)))
     (cons "size" (lambda (self) (->num (al-cnt self))))
     (cons "isEmpty" (lambda (self) (fx=? 0 (al-cnt self))))
-    ;; remove(int) for an integer, remove(Object) — the first equal element,
-    ;; answering whether there was one — for anything else, the overload
-    ;; Clojure's reflector picks for a long and for any other argument
-    (cons "remove" (lambda (self i)
-                     (if (or (fixnum? i) (and (number? i) (exact? i) (integer? i)))
-                         (let* ((idx (if (fixnum? i) i (jnum->exact i)))
-                                (old (begin (al-check-index! self idx) (al-ref self idx))))
-                           (al-remove-at! self idx) old)
-                         (let loop ((k 0))
-                           (cond ((fx=? k (al-cnt self)) #f)
-                                 ((objects-equals? i (al-ref self k)) (al-remove-at! self k) #t)
-                                 (else (loop (fx+ k 1))))))))
+    ;; remove(Object): the first equal element, answering whether there was one. An
+    ;; integer is an element too; a call resolved to remove(int) takes the row below
+    ;; (host-static.ss host-overload-name).
+    (cons "remove" (lambda (self x) (al-remove-occurrence self x #f)))
+    (cons "remove(int)" (lambda (self i)
+                          (al-check-index! self i)
+                          (let ((old (al-ref self i))) (al-remove-at! self i) old)))
     (cons "clear" (lambda (self) (al-clear! self) jolt-nil))
     (cons "contains" (lambda (self x) (and (memp (lambda (e) (objects-equals? x e)) (al->list self)) #t)))
     (cons "toArray" (lambda (self . args) (jcoll-to-array (al->list self) args)))
@@ -647,11 +649,6 @@
 ;; tools.reader holds pending splice forms in one and (seq)s / .remove(0)s it.
 (define (ll-poll-first self) (if (fx=? 0 (al-cnt self)) jolt-nil (let ((o (al-first self))) (al-remove-at! self 0) o)))
 (define (ll-poll-last self) (if (fx=? 0 (al-cnt self)) jolt-nil (let ((o (al-last self))) (al-remove-at! self (fx- (al-cnt self) 1)) o)))
-(define (ll-remove-occurrence self x last?)
-  (let loop ((k (if last? (fx- (al-cnt self) 1) 0)))
-    (cond ((or (fx<? k 0) (fx>=? k (al-cnt self))) #f)
-          ((objects-equals? x (al-ref self k)) (al-remove-at! self k) #t)
-          (else (loop (if last? (fx- k 1) (fx+ k 1)))))))
 ;; LinkedList$DescendingIterator: a ListItr walked backward from the end
 (define (make-ll-desc-iterator self)
   (make-jhost "linkedlist-desc-iterator" (al-list-iterator self (al-cnt self))))
@@ -676,13 +673,12 @@
       (cons "pollLast" ll-poll-last)
       (cons "push" (lambda (self x) (al-insert-at! self 0 x) jolt-nil))
       (cons "pop" (lambda (self) (let ((o (al-first self))) (al-remove-at! self 0) o)))
-      (cons "removeFirstOccurrence" (lambda (self x) (ll-remove-occurrence self x #f)))
-      (cons "removeLastOccurrence" (lambda (self x) (ll-remove-occurrence self x #t)))
+      (cons "removeFirstOccurrence" (lambda (self x) (al-remove-occurrence self x #f)))
+      (cons "removeLastOccurrence" (lambda (self x) (al-remove-occurrence self x #t)))
       (cons "descendingIterator" make-ll-desc-iterator)
-      ;; remove() is removeFirst; remove(int) / remove(Object) as the list's
-      (cons "remove" (let ((rm (cdr (assoc "remove" arraylist-methods))))
-                       (case-lambda ((self) (let ((o (al-first self))) (al-remove-at! self 0) o))
-                                    ((self x) (rm self x))))))))
+      ;; remove() is removeFirst; remove(Object) as the list's
+      (cons "remove" (case-lambda ((self) (let ((o (al-first self))) (al-remove-at! self 0) o))
+                                  ((self x) (al-remove-occurrence self x #f)))))))
 (define (make-linkedlist xs)
   (let ((al (make-arraylist xs))) (make-jhost "linkedlist" (jhost-state al))))
 (register-host-methods! "linkedlist" linkedlist-methods)
@@ -3547,125 +3543,88 @@
 ;; clojure.lang.MapEntry/create — the static factory clojure.walk and kin use
 ;; when rebuilding map entries.
 (register-class-statics! "MapEntry" (list (cons "create" (lambda (k v) (make-map-entry k v)))))
-;; JVM exception ctors: make-exc-ctor (records-interop.ss, shared with Gambit),
-;; derived from the ONE exception hierarchy in class-hierarchy.ss: every
-;; jch-isa? -> Throwable gets a ctor with no second list to maintain.
+;; FileSystemException(file) and (file, other, reason): the strings are kept as
+;; given (no native path rendering: the caller wrote them) and the message is built
+;; from them as getMessage builds it. A class under it has one or the other or both.
+(define (exc-of-file c file other reason)
+  (let* ((given (lambda (x) (if (jolt-nil? (exc-string x)) #f x)))
+         (file (given file)) (other (given other)) (reason (given reason)))
+    (jolt-host-throwable/detail c
+      (or (fs-exception-message-for #f file other reason) jolt-nil)
+      (vector file other reason))))
+(register-exc-ctor!
+  (lambda (c)
+    (case-lambda ((file) (exc-of-file c file jolt-nil jolt-nil))
+                 ((file other reason) (exc-of-file c file other reason))))
+  "java.nio.file.FileSystemException" "java.nio.file.AccessDeniedException"
+  "java.nio.file.FileAlreadyExistsException" "java.nio.file.NoSuchFileException"
+  "java.nio.file.NotLinkException")
+(register-exc-ctor!
+  (lambda (c) (lambda (file) (exc-of-file c file jolt-nil jolt-nil)))
+  "java.nio.file.DirectoryNotEmptyException" "java.nio.file.FileSystemLoopException"
+  "java.nio.file.NotDirectoryException")
+(register-exc-ctor!
+  (lambda (c) (lambda (file other reason) (exc-of-file c file other reason)))
+  "java.nio.file.AtomicMoveNotSupportedException")
+
+;; java.sql.SQLException(reason, SQLState, vendorCode), every prefix of it, and a
+;; cause after any of those or alone. BatchUpdateException puts its int[] update
+;; counts before the cause, and keeps a copy of them. The parameter lists are
+;; spelled s, n, a and c: a String, an int, the counts, a Throwable; the arguments
+;; pick the first they fit. The detail vector is what throwable-detail-accessors
+;; (records-interop.ss) reads: SQLState, vendor code, counts; then the next
+;; exception setNextException chains on.
+(define (sql-exc-ctor . shapes)
+  (define (fits? shape args)
+    (and (fx=? (string-length shape) (length args))
+         (for-all (lambda (k x)
+                    (case k
+                      ((#\n) (and (integer? x) (exact? x)))
+                      ((#\s) (or (jolt-nil? x) (string? x)))
+                      ((#\a) (or (jolt-nil? x) (jolt-array? x)))
+                      (else (or (jolt-nil? x) (exc-throwable? x)))))
+                  (string->list shape) args)))
+  (lambda (c)
+    (host-arity-of (map string-length shapes) #f
+      (lambda args
+        (let* ((shape (or (find (lambda (s) (fits? s args)) shapes) (throw-no-ctor c)))
+               (given (map cons (string->list shape) args))
+               (value (lambda (k default) (let ((p (assv k given))) (if p (cdr p) default))))
+               (strings (map cdr (filter (lambda (p) (char=? (car p) #\s)) given)))
+               (counts (value #\a jolt-nil))
+               (cause (value #\c jolt-nil))
+               (msg (cond ((pair? strings) (car strings))
+                          ((jolt-nil? cause) jolt-nil)
+                          (else (jolt-str-piece cause))))
+               (detail (vector (if (and (pair? strings) (pair? (cdr strings))) (cadr strings) jolt-nil)
+                               (value #\n 0)
+                               (if (jolt-nil? counts)
+                                   jolt-nil
+                                   (make-jolt-array (ja-copy counts) (jolt-array-kind counts)))
+                               jolt-nil)))
+          (if (assv #\c given)
+              (throwable-given/detail c msg cause detail)
+              (jolt-host-throwable/detail c msg detail)))))))
+(let-values (((keys vals) (hashtable-entries jvm-class-parents)))
+  (vector-for-each
+    (lambda (c supers)
+      (when (jch-isa? c "java.sql.SQLException")
+        (register-exc-ctor! (sql-exc-ctor "" "s" "c" "sc" "ss" "ssn" "ssc" "ssnc") c)))
+    keys vals))
+(register-exc-ctor! (sql-exc-ctor "" "c" "a" "sa" "ac" "ssa" "sac" "ssna" "ssac" "ssnac")
+  "java.sql.BatchUpdateException")
+;; JVM exception ctors, derived from the ONE exception hierarchy in
+;; class-hierarchy.ss: every class under Throwable gets what make-exc-ctor
+;; (records-interop.ss, shared with Gambit) answers for it.
 (let-values (((keys vals) (hashtable-entries jvm-class-parents)))
   (vector-for-each
     (lambda (canonical supers)
       (when (jch-isa? canonical "Throwable")
-        (let ((short (jch-last-segment canonical)))
-          (register-class-ctor! short (make-exc-ctor canonical))
-          (unless (string=? short canonical)
-            (register-class-ctor! canonical (make-exc-ctor canonical))))))
+        (let ((ctor (make-exc-ctor canonical)))
+          (when ctor
+            (register-class-ctor! (jch-last-segment canonical) ctor)
+            (register-class-ctor! canonical ctor)))))
     keys vals))
-
-;; clojure.lang.ArityException(int actual, String name) builds the JVM message.
-(register-class-ctor! "ArityException"
-  (lambda (actual name . _)
-    (jolt-host-throwable "clojure.lang.ArityException"
-      (string-append "Wrong number of args (" (jvm-arity-count actual)
-                     ") passed to: " (jolt-str-piece name)))))
-(register-class-ctor! "clojure.lang.ArityException"
-  (lambda (actual name . _)
-    (jolt-host-throwable "clojure.lang.ArityException"
-      (string-append "Wrong number of args (" (jvm-arity-count actual)
-                     ") passed to: " (jolt-str-piece name)))))
-
-;; java.text.ParseException(String s, int errorOffset): unlike the exceptions
-;; above, its second ctor arg is an int offset (getErrorOffset), not a cause.
-;; Store the offset in the record's error-offset field (invisible to ex-data).
-;; FileSystemException(file) and (file, other, reason), which every class under it
-;; takes as well. The strings are kept as given (no native path rendering: the
-;; caller wrote them) and the message is built from them as getMessage builds it.
-(define (make-fs-exc-ctor canonical)
-  (lambda args
-    (let* ((str-arg (lambda (x) (and (not (jolt-nil? x)) (jolt-str-piece x))))
-           (nth-arg (lambda (n) (and (> (length args) n) (str-arg (list-ref args n)))))
-           (file (nth-arg 0)) (other (nth-arg 1)) (reason (nth-arg 2)))
-      (jolt-host-throwable/detail canonical
-        (or (fs-exception-message-for #f file other reason) jolt-nil)
-        (vector file other reason)))))
-(let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-  (vector-for-each
-    (lambda (canonical supers)
-      (when (jch-isa? canonical "java.nio.file.FileSystemException")
-        (register-class-ctor! (jch-last-segment canonical) (make-fs-exc-ctor canonical))
-        (register-class-ctor! canonical (make-fs-exc-ctor canonical))))
-    keys vals))
-
-;; URISyntaxException(input, reason[, index]) and PatternSyntaxException(description,
-;; regex, index): the arguments are not a message and a cause.
-(let ((uri-exc-ctor
-       (lambda (input reason . more)
-         (when (or (jolt-nil? input) (jolt-nil? reason))
-           (jolt-throw (jolt-host-throwable "java.lang.NullPointerException" jolt-nil)))
-         (let ((idx (if (pair? more) (car more) -1)))
-           (when (< idx -1)
-             (jolt-throw (jolt-host-throwable "java.lang.IllegalArgumentException" jolt-nil)))
-           (jolt-host-throwable/detail "java.net.URISyntaxException"
-             (uri-error-message input (list 'uri-error reason idx))
-             (vector input reason idx)))))
-      (pattern-exc-ctor
-       (lambda (desc regex index)
-         (jolt-host-throwable/detail "java.util.regex.PatternSyntaxException"
-           (pattern-syntax-message desc index (if (jolt-nil? regex) "null" regex))
-           (vector desc index regex)))))
-  (register-class-ctor! "URISyntaxException" uri-exc-ctor)
-  (register-class-ctor! "java.net.URISyntaxException" uri-exc-ctor)
-  (register-class-ctor! "PatternSyntaxException" pattern-exc-ctor)
-  (register-class-ctor! "java.util.regex.PatternSyntaxException" pattern-exc-ctor))
-
-(let ((parse-exc-ctor
-       (lambda args
-         (let* ((a0 (if (pair? args) (car args) jolt-nil))
-                (off (if (and (pair? args) (pair? (cdr args))) (cadr args) 0))
-                (msg (jolt-str-piece a0))
-                (rec (jolt-host-throwable "java.text.ParseException" msg)))
-           (jolt-ex-info-record-error-offset-set! rec off)
-           rec))))
-  (register-class-ctor! "ParseException" parse-exc-ctor)
-  (register-class-ctor! "java.text.ParseException" parse-exc-ctor))
-
-;; java.sql.SQLException(reason, SQLState, vendorCode, cause), every prefix of
-;; it, and (cause) alone: the second string is the SQLState, not a cause, which
-;; the generic ctor above took it for. BatchUpdateException puts its int[]
-;; update counts after the vendor code ((counts) and (counts, cause) too) and
-;; keeps a copy of them, as the JDK does. A ctor given only a cause takes the
-;; cause's toString as its message. The detail vector is what
-;; throwable-detail-accessors (records-interop.ss) reads: SQLState, vendor
-;; code, counts; then the next exception setNextException chains on.
-(define (make-sql-exc-ctor canonical)
-  (let ((batch? (jch-isa? canonical "java.sql.BatchUpdateException")))
-    (lambda args
-      (let*-values (((head counts tail)
-                     (let split ((as args) (acc '()))
-                       (cond ((null? as) (values (reverse acc) #f '()))
-                             ((and batch? (jolt-array? (car as)))
-                              (values (reverse acc) (car as) (cdr as)))
-                             (else (split (cdr as) (cons (car as) acc))))))
-                    ((head cause)
-                     (let ((all (if counts (append head tail) head)))
-                       (if (and (pair? all) (ex-info-map? (list-ref all (fx- (length all) 1))))
-                           (values (list-head all (fx- (length all) 1)) (list-ref all (fx- (length all) 1)))
-                           (values all jolt-nil))))
-                    ((given? reason)
-                     (if (pair? head) (values #t (car head)) (values #f jolt-nil))))
-        (let* ((rest (if given? (cdr head) '()))
-               (state (if (pair? rest) (car rest) jolt-nil))
-               (code (if (and (pair? rest) (pair? (cdr rest))) (cadr rest) 0))
-               (msg (cond (given? (if (or (string? reason) (jolt-nil? reason))
-                                      reason
-                                      (jolt-str-piece reason)))
-                          ((jolt-nil? cause) jolt-nil)
-                          (else (jolt-str-piece cause))))
-               (t (jolt-host-throwable canonical msg cause)))
-          (jolt-ex-info-record-error-offset-set! t
-            (vector state code (if counts
-                                   (make-jolt-array (ja-copy counts) (jolt-array-kind counts))
-                                   jolt-nil)
-                    jolt-nil))
-          t)))))
 ;; getUpdateCounts hands out a copy of the stored counts each call, and
 ;; getLargeUpdateCounts the same counts widened to a long[].
 (set! throwable-detail-value
@@ -3691,15 +3650,10 @@
   '("getPath" "getName" "getParent" "getParentFile" "getAbsolutePath" "getAbsoluteFile"
     "getCanonicalPath" "getCanonicalFile"
     "isAbsolute" "isDirectory" "isFile" "isHidden"))
-(for-each (lambda (row) (register-bean-getters! (car row) (map car (cdr row))))
+(for-each (lambda (row)
+            (register-bean-getters! (car row)
+              (filter (lambda (n) (not (throwable-detail-field? n))) (map car (cdr row)))))
           throwable-detail-accessors)
-(let-values (((keys vals) (hashtable-entries jvm-class-parents)))
-  (vector-for-each
-    (lambda (canonical supers)
-      (when (jch-isa? canonical "java.sql.SQLException")
-        (register-class-ctor! (jch-last-segment canonical) (make-sql-exc-ctor canonical))
-        (register-class-ctor! canonical (make-sql-exc-ctor canonical))))
-    keys vals))
 
 ;; ---- URLEncoder / URLDecoder (www-form-urlencoded) --------------------------
 ;; Both honour the charset argument, which they used to ignore and always encode
@@ -3820,38 +3774,55 @@
 (define (b64-self-width self) (b64-state-ref self 2 0))
 (define (b64-self-sep self) (b64-state-ref self 3 ""))
 (define (b64-self-mime? self) (b64-state-ref self 2 #f))
-(define (->bytevector x)
-  (cond ((bytevector? x) x)
-        ((jolt-nil? x) (throw-null-array "src"))
-        ((and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)) (na-bytearray->bv x))
-        ((string? x) (string->utf8 x))
-        (else (string->utf8 (jolt-str-piece x)))))
-(define (b64-encode x alphabet pad?)
-  (let* ((bs (->bytevector x)) (n (bytevector-length bs)) (out '()))
-    (let loop ((i 0))
-      (if (>= i n) (list->string (filter char? (reverse out)))
-          (let* ((b0 (bytevector-u8-ref bs i))
-                 (b1 (if (< (+ i 1) n) (bytevector-u8-ref bs (+ i 1)) #f))
-                 (b2 (if (< (+ i 2) n) (bytevector-u8-ref bs (+ i 2)) #f)))
-            (set! out (cons (string-ref alphabet (bitwise-arithmetic-shift-right b0 2)) out))
-            (set! out (cons (string-ref alphabet (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and b0 3) 4)
-                                                                  (bitwise-arithmetic-shift-right (or b1 0) 4))) out))
-            (set! out (cons (if b1 (string-ref alphabet (bitwise-ior (bitwise-arithmetic-shift-left (bitwise-and b1 15) 2)
-                                                                         (bitwise-arithmetic-shift-right (or b2 0) 6))) (and pad? #\=)) out))
-            (set! out (cons (if b2 (string-ref alphabet (bitwise-and b2 63)) (and pad? #\=)) out))
-            (loop (+ i 3)))))))
-;; Break encoded output into lines of `width` characters joined by `sep`, with no
-;; separator after the last one — the JDK's MIME shape. A width of 0 (every
-;; non-MIME encoder, and getMimeEncoder with a non-positive length) wraps nothing.
-(define (b64-wrap-lines s width sep)
-  (let ((len (string-length s)))
-    (if (or (<= width 0) (= 0 (string-length sep)) (<= len width))
-        s
-        (let loop ((i 0) (out '()))
-          (if (>= i len)
-              (strings-append (reverse out))
-              (let ((j (min len (+ i width))))
-                (loop j (cons (substring s i j) (if (null? out) out (cons sep out))))))))))
+(define (b64-byte-array? x) (and (jolt-array? x) (eq? (jolt-array-kind x) 'byte)))
+;; The bytes of a byte[] argument: null is a NullPointerException naming the
+;; parameter, and anything but a byte[] a ClassCastException.
+(define (b64-bytes x name)
+  (cond ((b64-byte-array? x) (na-bytearray->bv x))
+        ((jolt-nil? x) (throw-null-array name))
+        (else (jolt-checkcast-fail x "[B"))))
+;; The bytes of SRC as base64 text, itself in bytes. Three bytes give four
+;; characters; a tail of one or two gives two or three, and = up to four when
+;; PAD?. SEP goes between lines of WIDTH characters and never after the last one,
+;; the JDK's MIME shape. WIDTH is a multiple of 4, so a line ends where a group
+;; does; 0 (every encoder but the MIME one) wraps nothing.
+(define (b64-encode src alphabet pad? width sep)
+  (let* ((n (bytevector-length src))
+         (tail (fxremainder n 3))
+         (text (fx+ (fx* 4 (fxquotient n 3))
+                    (cond ((fx=? tail 0) 0) (pad? 4) (else (fx+ tail 1)))))
+         (seplen (string-length sep))
+         (breaks (if (and (fx>? width 0) (fx>? text 0)) (fxquotient (fx- text 1) width) 0))
+         (out (make-bytevector (fx+ text (fx* breaks seplen)) 61)))
+    (define (byte i) (bytevector-u8-ref src i))
+    ;; the character of the low 6 bits of V
+    (define (put! at v)
+      (bytevector-u8-set! out at (char->integer (string-ref alphabet (fxlogand v 63)))))
+    (let loop ((i 0) (at 0) (col 0))
+      (cond
+        ((fx=? i n) out)
+        ((and (fx=? col width) (fx>? width 0))
+         (do ((k 0 (fx+ k 1))) ((fx=? k seplen))
+           (bytevector-u8-set! out (fx+ at k) (char->integer (string-ref sep k))))
+         (loop i (fx+ at seplen) 0))
+        ((fx>=? (fx- n i) 3)
+         (let ((v (fxlogor (fxsll (byte i) 16) (fxsll (byte (fx+ i 1)) 8) (byte (fx+ i 2)))))
+           (put! at (fxsra v 18))
+           (put! (fx+ at 1) (fxsra v 12))
+           (put! (fx+ at 2) (fxsra v 6))
+           (put! (fx+ at 3) v)
+           (loop (fx+ i 3) (fx+ at 4) (fx+ col 4))))
+        ;; the tail; what follows its characters in OUT is = already
+        ((fx=? tail 1)
+         (put! at (fxsra (byte i) 2))
+         (put! (fx+ at 1) (fxsll (byte i) 4))
+         out)
+        (else
+         (let ((v (fxlogor (fxsll (byte i) 8) (byte (fx+ i 1)))))
+           (put! at (fxsra v 10))
+           (put! (fx+ at 1) (fxsra v 4))
+           (put! (fx+ at 2) (fxsll v 2))
+           out))))))
 ;; a character's 6 bits, -2 for =, -1 for anything else
 (define (b64-decode-table alphabet)
   (let ((t (make-vector 256 -1)))
@@ -3864,9 +3835,8 @@
 ;; go unpadded. Padding that is there must complete its group and end the input. A
 ;; MIME decoder skips what is outside the alphabet, after the padding too.
 (define (b64-fail msg) (throw-jvm 'IllegalArgumentException msg))
-(define (b64-decode x alphabet mime?)
-  (let* ((src (if (string? x) (charset-encode-bv x "ISO-8859-1") (->bytevector x)))
-         (n (bytevector-length src))
+(define (b64-decode src alphabet mime?)
+  (let* ((n (bytevector-length src))
          (table (if (eq? alphabet b64url-alphabet) b64url-decode-tbl b64-decode-tbl)))
     (define (val i) (vector-ref table (bytevector-u8-ref src i)))
     (when (and (fx=? n 1) (not mime?))
@@ -3909,16 +3879,36 @@
                                                 (number->string (let ((b (bytevector-u8-ref src i)))
                                                                   (if (fx>? b 127) (fx- b 256) b))
                                                                 16))))))))))))
-;; .encode / .decode return byte[] on the JVM, so they return a jolt byte-array here
-;; (signed elements, seqable, bytes?) — they used to hand back a raw Chez bytevector,
-;; which no collection dispatcher knows, so (vec (.decode dec s)) threw "Don't know
-;; how to create ISeq from" and every caller had to route it through String. first.
-(define (b64-encoded self bs)
-  (b64-wrap-lines (b64-encode bs (b64-self-alphabet self) (b64-self-pad? self))
-                  (b64-self-width self) (b64-self-sep self)))
+(define (b64-self-encode self src)
+  (b64-encode src (b64-self-alphabet self) (b64-self-pad? self) (b64-self-width self) (b64-self-sep self)))
+(define (b64-self-decode self src)
+  (b64-decode src (b64-self-alphabet self) (b64-self-mime? self)))
+;; encode(src, dst) and decode(src, dst): the result goes to the start of DST, and
+;; the answer is its length.
+(define (b64-into! bv dst too-small)
+  (let ((n (bytevector-length bv)))
+    (when (jolt-nil? dst) (throw-null-array "dst"))
+    (unless (b64-byte-array? dst) (jolt-checkcast-fail dst "[B"))
+    (when (fx<? (ja-len dst) n) (b64-fail too-small))
+    (ja-bv->bytes! bv 0 dst 0 n)
+    (->num n)))
 (register-host-methods! "b64-encoder"
-  (list (cons "encode" (lambda (self bs) (na-bv->bytearray (string->utf8 (b64-encoded self bs)))))
-        (cons "encodeToString" b64-encoded)
+  (list (cons "encode"
+              (case-lambda
+                ((self x)
+                 (cond ((or (b64-byte-array? x) (jolt-nil? x))
+                        (na-bv->bytearray (b64-self-encode self (b64-bytes x "src"))))
+                       ((bb? x) (let ((out (b64-self-encode self (bb-remaining-bytes x))))
+                                  (bb-pos! x (bb-limit x))
+                                  (bytes->byte-buffer out)))
+                       (else (no-method-throw "encode" self 1))))
+                ((self src dst)
+                 (b64-into! (b64-self-encode self (b64-bytes src "src")) dst
+                            "Output byte array is too small for encoding all input bytes"))))
+        (cons "encodeToString"
+              (lambda (self src)
+                (let ((out (b64-self-encode self (b64-bytes src "src"))))
+                  (decode-latin1-bv-slice out 0 (bytevector-length out)))))
         (cons "withoutPadding"
               (lambda (self) (make-jhost "b64-encoder"
                                (vector (b64-self-alphabet self) #f
@@ -4019,8 +4009,20 @@
      check
      "java.io.InputStream")))
 (register-host-methods! "b64-decoder"
-  (list (cons "decode" (lambda (self s)
-                         (na-bv->bytearray (b64-decode s (b64-self-alphabet self) (b64-self-mime? self)))))
+  (list (cons "decode"
+              (case-lambda
+                ((self x)
+                 (cond ((string? x) (na-bv->bytearray (b64-self-decode self (charset-encode-bv x "ISO-8859-1"))))
+                       ((or (b64-byte-array? x) (jolt-nil? x))
+                        (na-bv->bytearray (b64-self-decode self (b64-bytes x "src"))))
+                       ;; a buffer that does not decode keeps its position
+                       ((bb? x) (let ((out (b64-self-decode self (bb-remaining-bytes x))))
+                                  (bb-pos! x (bb-limit x))
+                                  (bytes->byte-buffer out)))
+                       (else (no-method-throw "decode" self 1))))
+                ((self src dst)
+                 (b64-into! (b64-self-decode self (b64-bytes src "src")) dst
+                            "Output byte array is too small for decoding all input bytes"))))
         (cons "wrap" b64-wrap-in-stream)))
 ;; getMimeEncoder(lineLength, lineSeparator): the JDK rounds the length DOWN to a
 ;; multiple of 4 (so a line never splits a 4-character group), treats a
@@ -4030,8 +4032,11 @@
 (define b64-mime-width 76)
 (define b64-mime-sep "\r\n")
 (define (b64-mime-encoder width sep)
-  (let ((w (* 4 (quotient (max 0 width) 4)))
-        (sep (if (string? sep) sep (utf8->string (->bytevector sep)))))
+  (when (jolt-nil? sep) (throw-jvm 'NullPointerException jolt-nil))
+  (let* ((w (* 4 (quotient (max 0 width) 4)))
+         (bytes (b64-bytes sep "lineSeparator"))
+         ;; one character a byte
+         (sep (decode-latin1-bv-slice bytes 0 (bytevector-length bytes))))
     (let loop ((i 0))
       (cond ((= i (string-length sep))
              (make-jhost "b64-encoder" (vector b64-alphabet #t w sep)))
@@ -4793,8 +4798,9 @@
            '("get" "set" "size" "isEmpty" "contains" "toArray" "iterator"))
       (list (cons "getFirst" al-first) (cons "getLast" al-last))
       (map (lambda (e) (cons (car e) (host-arity-of (cdr e) #t aslist-unsupported)))
-           ;; addAll and remove are AbstractList's (coll-defaults.ss), which refuse
-           ;; only when there is an element to add or remove
+           ;; addAll and the two removes are AbstractList's (coll-defaults.ss):
+           ;; addAll and remove(Object) refuse only when there is an element to add
+           ;; or remove
            '(("add" 1 2) ("clear" 0)
              ("addFirst" 1) ("addLast" 1) ("removeFirst" 0) ("removeLast" 0))))))
 (register-host-methods! "arrays-aslist" arrays-aslist-methods)
@@ -4812,7 +4818,7 @@
          '("get" "size" "isEmpty" "contains" "toArray" "iterator" "forEach"))
     (list (cons "getFirst" al-first) (cons "getLast" al-last))
     (map (lambda (e) (cons (car e) (host-arity-of (cdr e) #t aslist-unsupported)))
-         '(("set" 2) ("add" 1 2) ("addAll" 1 2) ("remove" 1) ("clear" 0) ("removeIf" 1)
+         '(("set" 2) ("add" 1 2) ("addAll" 1 2) ("remove" 1) ("remove(int)" 1) ("clear" 0) ("removeIf" 1)
            ("replaceAll" 1) ("sort" 1) ("addFirst" 1) ("addLast" 1)
            ("removeFirst" 0) ("removeLast" 0)))))
 (register-jutil-coll! "immutable-list" 'ralist al->list)
@@ -4877,9 +4883,7 @@
     (when (and (string? kind) (< f t)) (na-ref-store-check! a f kind v))
     (do ((i f (fx+ i 1))) ((fx>=? i t) jolt-nil) (ja-set! a i v))))
 ;; Arrays.rangeCheck's out-of-range index.
-(define (arrays-range-throw i)
-  (throw-jvm 'ArrayIndexOutOfBoundsException
-             (string-append "Array index out of range: " (number->string i))))
+(define (arrays-range-throw i) (throw-exc "java.lang.ArrayIndexOutOfBoundsException" i))
 (define arrays-sort
   (case-lambda
     ((a) (arrays-sort! a 0 #f jolt-nil))
@@ -5393,9 +5397,10 @@
                                 (lo (random-next 27 st)))
                            (* (+ (* hi (expt 2 27)) lo)
                               (/ 1.0 (expt 2 53))))))
+    ;; 24 bits over 2^24, which a float holds exactly
     (cons "nextFloat" (lambda (self)
                         (let ((st (jhost-state self)))
-                          (/ (random-next 24 st) (exact->inexact (expt 2 24))))))
+                          (make-jfloat (/ (random-next 24 st) (exact->inexact (expt 2 24)))))))
     (cons "nextBoolean" (lambda (self) (fx=? 1 (random-next 1 (jhost-state self)))))))
 
 ;; --- java.util.SplittableRandom ------------------------------------------------
@@ -5543,7 +5548,7 @@
                            (cond
                              ((null? a) (sr-next-double st))
                              ((null? (cdr a))
-                              (let ((b (inexact (car a))))
+                              (let ((b (jolt-unbox-double (car a))))
                                 (unless (and (> b 0.0) (< b +inf.0))
                                   (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
                                 (let ((r (* (sr-next-double st) b)))
@@ -5552,7 +5557,7 @@
                               ;; RandomSupport.checkRange + boundedNextDouble: both
                               ;; ends finite, and a span that overflows to Infinity
                               ;; is drawn at half scale and doubled back
-                              (let ((o (inexact (car a))) (b (inexact (cadr a))))
+                              (let ((o (jolt-unbox-double (car a))) (b (jolt-unbox-double (cadr a))))
                                 (unless (and (finite? o) (finite? b) (< o b))
                                   (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
                                 (let* ((d (sr-next-double st))
@@ -5635,12 +5640,12 @@
     (cond
       ((null? a) (sr-next-double st))
       ((null? (cdr a))
-       (let ((b (inexact (car a))))
+       (let ((b (jolt-unbox-double (car a))))
          (unless (and (> b 0.0) (< b +inf.0))
            (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
          (let ((r (* (sr-next-double st) b))) (if (>= r b) (sr-next-down b) r))))
       (else
-       (let ((o (inexact (car a))) (b (inexact (cadr a))))
+       (let ((o (jolt-unbox-double (car a))) (b (jolt-unbox-double (cadr a))))
          (unless (and (finite? o) (finite? b) (< o b))
            (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
          (let* ((d (sr-next-double st))
@@ -5663,14 +5668,14 @@
                 (cond
                   ((null? a) (tlr-next-float st))
                   ((null? (cdr a))
-                   (let ((b (flsingle (inexact (jfloat-unbox (car a))))))
+                   (let ((b (flsingle (jolt-unbox-double (car a)))))
                      (unless (and (> b 0.0) (< b +inf.0))
                        (throw-jvm 'IllegalArgumentException "bound must be finite and positive"))
                      (let ((r (flsingle (* (tlr-next-float st) b))))
                        (if (>= r b) (tlr-float-next-down b) r))))
                   (else
-                   (let ((o (flsingle (inexact (jfloat-unbox (car a)))))
-                         (b (flsingle (inexact (jfloat-unbox (cadr a))))))
+                   (let ((o (flsingle (jolt-unbox-double (car a))))
+                         (b (flsingle (jolt-unbox-double (cadr a)))))
                      (unless (and (finite? o) (finite? b) (< o b))
                        (throw-jvm 'IllegalArgumentException "bound must be greater than origin"))
                      (let ((r (flsingle (+ (flsingle (* (tlr-next-float st) (flsingle (- b o)))) o))))
@@ -5680,7 +5685,7 @@
             (let ((g (tlr-next-gaussian (tlr-st))))
               (if (null? a)
                   g
-                  (let ((mean (inexact (jfloat-unbox (car a)))) (sd (inexact (jfloat-unbox (cadr a)))))
+                  (let ((mean (jolt-unbox-double (car a))) (sd (jolt-unbox-double (cadr a))))
                     (when (< sd 0.0)
                       (throw-jvm 'IllegalArgumentException "standard deviation must be non-negative"))
                     (+ mean (* sd g)))))))
@@ -5754,8 +5759,8 @@
     (cons "nextDouble" (lambda (self)
                          (* (bitwise-and (sr-uint 7) (- (expt 2 53) 1)) (/ 1.0 (expt 2 53)))))
     (cons "nextFloat" (lambda (self)
-                        (/ (bitwise-and (sr-uint 3) (- (expt 2 24) 1))
-                           (exact->inexact (expt 2 24)))))
+                        (make-jfloat (/ (bitwise-and (sr-uint 3) (- (expt 2 24) 1))
+                                        (exact->inexact (expt 2 24))))))
     (cons "nextBoolean" (lambda (self) (fx=? 1 (bitwise-and (sr-uint 1) 1))))
     (cons "generateSeed" (lambda (self n)
                            (na-bv->bytearray (jolt-random-bytes (exact (truncate n))))))
@@ -6057,7 +6062,7 @@
 (define (charset-for-name s)
   (let ((s (jolt-str-piece s)))
     (if (not (charset-legal-name? s))
-        (throw-jvm 'java.nio.charset.IllegalCharsetNameException s)
+        (throw-exc "java.nio.charset.IllegalCharsetNameException" s)
         (let ((hit (charset-lookup s)))
           (cond
             (hit (make-jhost "charset" (vector (car hit) (cdr hit))))
@@ -6065,7 +6070,7 @@
             ;; from the system iconv, so forName must accept whatever encoding
             ;; through it will accept or the two disagree about the same name.
             ((iconv-known? s) (make-jhost "charset" (vector s #x10FFFF)))
-            (else (throw-jvm 'java.nio.charset.UnsupportedCharsetException s)))))))
+            (else (throw-exc "java.nio.charset.UnsupportedCharsetException" s)))))))
 (define (charset-name c) (vector-ref (jhost-state c) 0))
 (define (charset-encode-max c) (vector-ref (jhost-state c) 1))
 ;; does jolt encode NAME itself, not through iconv?
