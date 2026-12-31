@@ -73,7 +73,7 @@
                                            method-value-form static-class-ns
                                            unchecked-arith unchecked-form num-cast invoke-rewrite inline-expansion]]))
 
-(declare analyze)
+(declare analyze dot-target-class)
 ;; the quote arm reaches it well before its definition (it needs analyze itself)
 (declare embedded-plan-node)
 
@@ -604,56 +604,61 @@
             me (def-meta-expr ctx node-meta env)]
         (if me (assoc node :meta-expr me) node)))))
 
-(defn- analyze-set-member [ctx ti thead val-node env]
+;; The write of a class's static field, which the runtime finds (host-static-set!).
+(defn- set-static-node [cls member val]
+  (invoke (var-ref "jolt.host" "set-static-field!") [(const cls) (const member) (val)]))
+
+;; A target that is no member form, by what it is as an expression: a var, or a static
+;; field spelled Class/member. A class is no place to assign to, though a value class is
+;; a var here. VAL analyzes the value: after the target, whose errors come first.
+(defn- analyze-set-value [ctx target val env]
+  (let [node (analyze ctx target env)]
+    (cond
+      (and (= :var (:op node)) (not (dot-target-class ctx target env)))
+      {:op :set-var :the-var (the-var (:ns node) (:name node)) :val (val)}
+      (= :host-static (:op node)) (set-static-node (:class node) (:member node) val)
+      (= :local (:op node))
+      (do (val)
+          (analysis-error :analyze/invalid-set
+                          (str "Cannot assign to non-mutable: " (form-sym-name target))))
+      :else (analysis-error :analyze/invalid-set "Invalid assignment target"))))
+
+;; TARGET is a list with the head THEAD and the elements TI.
+(defn- analyze-set-member [ctx target ti thead val env]
   (cond
     ;; (set! (.-field obj) v) and (set! (.field obj) v) both set an instance
     ;; field in Clojure; accept either. The "." static-field head is handled
     ;; by the next arm (it isn't a .-/.name field head).
     (and (> (count thead) 1) (= \. (first thead)))
-    (set-field-node ctx (nth ti 1) (analyze ctx (nth ti 1) env) (subs thead 1) val-node env)
+    (set-field-node ctx (nth ti 1) (analyze ctx (nth ti 1) env) (subs thead 1) (val) env)
     ;; (set! (. Class member) val) — a host static-field set. clojure.spec.alpha
-    ;; toggles clojure.lang.RT/checkSpecAsserts this way. Lowered to a runtime
-    ;; jolt.host/set-static-field! call (the read side is a :host-static ref).
-    (and (= thead ".") (>= (count ti) 3) (form-sym? (nth ti 1)) (form-sym? (nth ti 2))
-         (= :class (:kind (resolve-global ctx (nth ti 1)))))
-    (invoke (var-ref "jolt.host" "set-static-field!")
-            [(const (:name (resolve-global ctx (nth ti 1))))
-             (const (form-sym-name (nth ti 2))) val-node])
-    ;; (set! (. obj -field) val) and (set! (. obj field) val) — the two-part
-    ;; spelling of the instance-field set above; a deftype method writes its
-    ;; mutable fields as (set! (. this -field) v). After the static arm, so a
-    ;; class name in the object position still means a static field.
+    ;; toggles clojure.lang.RT/checkSpecAsserts this way. (set! (. obj -field) val) and
+    ;; (set! (. obj field) val) are the two-part spelling of the instance-field set
+    ;; above; a deftype method writes its mutable fields as (set! (. this -field) v).
     (and (= thead ".") (= 3 (count ti)) (form-sym? (nth ti 2)))
-    (set-field-node ctx (nth ti 1) (analyze ctx (nth ti 1) env) (form-sym-name (nth ti 2)) val-node env)
-    :else (analysis-error :analyze/invalid-set "Invalid assignment target")))
-
-(defn- analyze-set-var [ctx target val-node env]
-  (when (and (nil? (form-sym-ns target)) (local? env (form-sym-name target)))
-    (analysis-error :analyze/invalid-set
-                    (str "Cannot assign to non-mutable: " (form-sym-name target))))
-  (let [r (resolve-global ctx target)]
-    (when-not (= :var (:kind r)) (analysis-error :analyze/invalid-set "Invalid assignment target"))
-    {:op :set-var :the-var (the-var (:ns r) (:name r)) :val val-node}))
+    (let [member (form-sym-name (nth ti 2))]
+      (if-let [cls (dot-target-class ctx (nth ti 1) env)]
+        (set-static-node cls (if (and (= \- (first member)) (next member)) (subs member 1) member) val)
+        (set-field-node ctx (nth ti 1) (analyze ctx (nth ti 1) env) member (val) env)))
+    :else (analyze-set-value ctx target val env)))
 
 ;; (set! (.-field obj) v) mutates a deftype instance field in place, and (set! f v) a
 ;; mutable field of the type whose method it is in; (set! *var* v)
 ;; sets the var's innermost thread binding through jolt.host/set-var! — Var.set,
-;; which throws when there is none rather than establishing a root. A local target
-;; or any other shape is uncompilable.
+;; which throws when there is none rather than establishing a root.
 (defn- analyze-set! [ctx items env]
   (when-not (= 3 (count items))
     (analysis-error :analyze/invalid-set "Malformed assignment, expecting (set! target val)"))
   (let [target (nth items 1)
-        val-node (analyze ctx (nth items 2) env)
+        val (fn [] (analyze ctx (nth items 2) env))
         ti (when (form-list? target) (vec (form-elements target)))
         thead (when (and ti (pos? (count ti)) (form-sym? (first ti)))
-                (form-sym-name (first ti)))]
+                (form-sym-name (first ti)))
+        place (when (form-sym? target) (place-of env target))]
     (cond
-      thead (analyze-set-member ctx ti thead val-node env)
-      (form-sym? target) (if-let [place (place-of env target)]
-                           (write-place place val-node)
-                           (analyze-set-var ctx target val-node env))
-      :else (analysis-error :analyze/invalid-set "Invalid assignment target"))))
+      thead (analyze-set-member ctx target ti thead val env)
+      place (write-place place (val))
+      :else (analyze-set-value ctx target val env))))
 
 ;; (monitor-enter x) / (monitor-exit x) — the raw monitor ops, lowered to the same
 ;; identity-keyed per-object mutex `locking` takes, so the two compose. Both

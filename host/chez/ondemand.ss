@@ -1164,9 +1164,16 @@
 ;; Expand one macro step on `form` in `ctx`/`env`.
 ;; Runs hc-sq-expand-all first (zero-alloc when no syntax-quote is present)
 ;; so macros inspecting their args see lowered backticks.
-(define (od-expand-1 ctx form env)
-  (let ((f (hc-sq-expand-all ctx form)))
-    (hc-propagate-pos form (hc-expand-1-raw ctx f (od-amp-env env)))))
+;; OBJX is the class path the expander sees around FORM (jolt.analyzer.objx
+;; expand-1-in), which a reify names its class by: od-objx-path's, or :top.
+(define od-objx-cell #f)
+(define (od-expand-1 ctx form env objx)
+  (unless od-objx-cell
+    (set! od-objx-cell (var-cell-lookup "jolt.analyzer.objx" "*objx*")))
+  (let* ((f (hc-sq-expand-all ctx form))
+         (expand (lambda () (hc-expand-1-raw ctx f (od-amp-env env)))))
+    (hc-propagate-pos form
+      (if od-objx-cell (dyn-with-frame (list (cons od-objx-cell objx)) expand) (expand)))))
 
 ;; Unwrap (with-meta [params] meta) -> [params], the metadata on it.
 (define (od-strip-arglist-meta x)
@@ -1370,11 +1377,13 @@
 ;; the enclosing class (or the namespace), then $name for a fn a def names at
 ;; namespace level, $name__N for one a def names inside another class or for a
 ;; named fn, $fn__N for any other; a top-level form that is not a def is the
-;; class ns$evalN. N comes from objx-pos-id, from the form's position counted
+;; class ns$evalN; a type's method is OF the class its arglist names, and code the
+;; reference has inline is in the class around it. N comes from objx-pos-id, from
+;; the form's position counted
 ;; from the top-level form's first line, so a fn is named the same here as on
 ;; the compiled path. The analyzer's other classes (a try or loop wrapped in a
-;; fn of its own, a type's methods) are not tracked: a fn inside one names
-;; itself after the fn around it.
+;; fn of its own) are not tracked: a fn inside one names itself after the fn
+;; around it.
 (define od-kw-form-hash (keyword "jolt.analyzer.objx" "form-hash"))
 (define od-kw-jolt-defn (keyword "jolt" "defn"))
 (define od-pos-id-cell #f)
@@ -1395,19 +1404,23 @@
   (let ((m (hc-sym-meta sym)))
     (and (pmap? m) (jolt-truthy? (jolt-get m od-kw-jolt-defn jolt-nil)))))
 
+;; THUNK with a class's position counted as the unit CENV is of counts it.
+(define (od-with-unit cenv thunk)
+  (parameterize ((jolt-emit-line-base (od-compile-env-line-base cenv))
+                 (jolt-emit-form (od-compile-env-unit cenv)))
+    (thunk)))
+
 (define (od-pos-id cenv form hash?)
   (unless od-pos-id-cell
     (set! od-pos-id-cell (var-cell-lookup "jolt.analyzer.objx" "objx-pos-id")))
   (let* ((pos (hc-form-position form))
-         (pos (if (and hash? (pmap? pos) (od-compile-env-line-base cenv))
-                  (jolt-assoc1 pos od-kw-form-hash
-                               (parameterize ((jolt-emit-form (od-compile-env-unit cenv)))
-                                 (jolt-emit-form-hash)))
-                  pos))
-         (id (if od-pos-id-cell
-                 (parameterize ((jolt-emit-line-base (od-compile-env-line-base cenv)))
-                   (jolt-invoke (var-cell-deref od-pos-id-cell) pos))
-                 #f)))
+         (id (and od-pos-id-cell
+                  (od-with-unit cenv
+                    (lambda ()
+                      (jolt-invoke (var-cell-deref od-pos-id-cell)
+                                   (if (and hash? (pmap? pos) (jolt-emit-line-base))
+                                       (jolt-assoc1 pos od-kw-form-hash (jolt-emit-form-hash))
+                                       pos)))))))
     (cond ((string? id) id)
           ((number? id) (number->string id))
           (else (od-next-anon-id)))))
@@ -1428,6 +1441,13 @@
 (define (od-top-eval-class cenv form)
   (string-append (class-munge-name (od-compile-env-ns cenv))
                  (od-class-seg (string-append "eval" (od-pos-id cenv form #t)))))
+
+;; The path of the class code under CENV sits in, or nil at namespace level.
+(define od-kw-class (keyword #f "class"))
+(define od-kw-top (keyword #f "top"))
+(define (od-objx-path cenv)
+  (let ((c (od-compile-env-objx cenv)))
+    (if c (jolt-vector (jolt-assoc1 empty-pmap od-kw-class c)) jolt-nil)))
 
 ;; KIND is named (a named fn), def (a fn a def names NAME) or fn.
 (define (od-fn-class-name cenv form kind name)
@@ -1673,7 +1693,7 @@
 ;; Returns (values expanded-pvec expanded-body-list) or #f on unexpected shape.
 (define (od-expand-arity-via-fn actx pvec raw-body env)
   (let* ((form (apply jolt-list (cons od-sym-core-fn (cons pvec raw-body))))
-         (exp (od-expand-1 actx form env)))
+         (exp (od-expand-1 actx form env jolt-nil)))
     (if (and (cseq? exp) (not (empty-list-t? exp)))
         (let* ((items (seq->list exp))
                (rest1 (cdr items))
@@ -2484,7 +2504,12 @@
          (cenv (od-cctx-cenv cctx))
          (pd (od-cctx-pending-def cctx))
          (def-name (and pd (eq? (car pd) form) (cdr pd)))
+         (alm (od-first-arglist-meta rest-items))
+         (same-objx? (od-same-objx-fn? (car items) alm))
+         (own-cls (jolt-get alm od-kw-jolt-objx jolt-nil))
          (cls (cond
+                ((string? own-cls) own-cls)
+                (same-objx? (od-compile-env-objx cenv))
                 ((and named? (not (od-defn-self-name? (car rest0))))
                  (od-fn-class-name cenv form 'named fn-name))
                 (def-name (od-fn-class-name cenv form 'def def-name))
@@ -2503,8 +2528,7 @@
          ;; A deftype's mutable field is captured as the value it holds when the fn is
          ;; made, a plain local in the fn (jolt.analyzer capture-places), but stays a
          ;; place in code the reference has inline.
-         (by-value? (and (exists od-local-place named)
-                         (not (od-same-objx-fn? (car items) rest-items))))
+         (by-value? (and (exists od-local-place named) (not same-objx?)))
          (places (if by-value? (filter od-local-place named) '()))
          (captured (if by-value? named (od-with-instances named)))
          (cap-env (map (lambda (l)
@@ -2537,13 +2561,16 @@
          (lambda (frame)
            (for-each (lambda (slot read) (vector-set! frame slot (read frame))) pslots preads)
            (od-instantiate-lazy-fn spec (od-copy-caps frame cap-nc slots reads once))))))))
-;; Is a fn form with this HEAD code the reference has inline (jolt.analyzer
-;; same-objx-fn?)?
-(define (od-same-objx-fn? head rest-items)
-  (define (marked? m) (and (pmap? m) (jolt-truthy? (jolt-get m od-kw-same-objx jolt-nil))))
-  (or (marked? (hc-sym-meta head))
-      (let* ((p (car rest-items)) (p (if (and (cseq? p) (not (empty-list-t? p))) (seq-first p) p)))
-        (and (pvec? p) (marked? (jolt-meta p))))))
+;; The metadata of a fn form's first arglist, nil when it has none.
+(define (od-first-arglist-meta rest-items)
+  (let* ((p (if (pair? rest-items) (car rest-items) jolt-nil))
+         (p (if (and (cseq? p) (not (empty-list-t? p))) (seq-first p) p)))
+    (if (pvec? p) (jolt-meta p) jolt-nil)))
+;; Is a fn form with this HEAD, and ALM on its first arglist, code the reference has
+;; inline (jolt.analyzer same-objx-fn?)?
+(define (od-same-objx-fn? head alm)
+  (define (marked? m) (jolt-truthy? (jolt-get m od-kw-same-objx jolt-nil)))
+  (or (marked? (hc-sym-meta head)) (marked? alm)))
 
 ;; --- definition-time def pre-scan (interns unbound vars without analyzing) --
 (define (od-prescan-defs! actx ns form)
@@ -3894,7 +3921,12 @@
       (local (od-punt! cctx 'invalid-set!))
       ((symbol-t? target)
        (let ((cell (hc-resolve-cell actx target)))
-         (unless (and cell (var-cell-defined? cell)) (od-punt! cctx 'invalid-set!))
+         ;; what is no var to the analyzer (analyze-set-value) is refused there
+         (unless (and cell (var-cell-defined? cell) (not (macro-var? cell))
+                      (not (hc-cell-inline-const? cell))
+                      (not (hc-host-class-name? actx (symbol-t-name target)))
+                      (or (string=? (var-cell-ns cell) (od-cctx-ns cctx)) (not (var-private? cell))))
+           (od-punt! cctx 'invalid-set!))
          (let ((val-fn (compiled-value)))
            (lambda (frame) (jolt-set-var! cell (val-fn frame))))))
       ((and (cseq? target) (not (empty-list-t? target)))
@@ -3905,16 +3937,16 @@
            ((not thn) (od-punt! cctx 'invalid-set!))
            ((and (fx>? (string-length thn) 1) (char=? (string-ref thn 0) #\.))
             (field-write (cadr ti) (substring thn (if (od-field-head? thn) 2 1) (string-length thn))))
-           ((and (string=? thn ".") (fx>=? (length ti) 3) (symbol-t? (caddr ti)))
-            (let ((cls-tgt (od-resolve-class-target actx (cadr ti) env))
-                  (mn (symbol-t-name (caddr ti))))
+           ((and (string=? thn ".") (fx=? (length ti) 3) (symbol-t? (caddr ti)))
+            (let* ((cls-tgt (od-resolve-class-target actx (cadr ti) env))
+                   (mn (symbol-t-name (caddr ti)))
+                   (mn (if (and (fx>? (string-length mn) 1) (char=? (string-ref mn 0) #\-))
+                           (substring mn 1 (string-length mn))
+                           mn)))
               (if cls-tgt
                   (let ((sf (var-deref "jolt.host" "set-static-field!")) (val-fn (compiled-value)))
                     (lambda (frame) (sf cls-tgt mn (val-fn frame))))
-                  (field-write (cadr ti)
-                               (if (and (fx>? (string-length mn) 1) (char=? (string-ref mn 0) #\-))
-                                   (substring mn 1 (string-length mn))
-                                   mn)))))
+                  (field-write (cadr ti) mn))))
            (else (od-punt! cctx 'invalid-set!)))))
       (else (od-punt! cctx 'invalid-set!)))))
 
@@ -4561,7 +4593,9 @@
                (when (and cell (not (string=? (var-cell-ns cell) (od-cctx-ns cctx)))
                           (var-private? cell))
                  (od-punt! cctx 'private-macro)))
-             (let ((expanded (od-expand-1 actx form env)))
+             (let* ((cenv (od-cctx-cenv cctx))
+                    (expanded (od-with-unit cenv
+                                (lambda () (od-expand-1 actx form env (od-objx-path cenv))))))
                (od-record-expansion! (od-cctx-exp-box cctx) form expanded)
                (od-compile expanded cctx env next-slot max-box recur-target tail?)))
 
@@ -4784,7 +4818,7 @@
                 (od-record-punt! 'private-macro)
                 (let ((expanded (guard (e (#t od-punt))
                                   (ce-with-form-unit unit
-                                    (lambda () (od-expand-1 actx form '()))))))
+                                    (lambda () (od-expand-1 actx form '() od-kw-top))))))
                   (if (eq? expanded od-punt)
                       (od-record-punt! 'macro-expand-error)
                       (begin
