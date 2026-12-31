@@ -551,7 +551,9 @@
         (cons "entrySet" (lambda (self) jx-the-empty-set))
         (cons "put" (lambda (self k v) (jx-uoe)))
         (cons "putAll" (lambda (self m) (if (null? (jutil-map-arg-elems m)) jolt-nil (jx-uoe))))
-        (cons "remove" (lambda (self k) jolt-nil))
+        ;; what a Map's default would do for one key is refused, there or not
+        (cons "remove" (case-lambda ((self k) jolt-nil) ((self k v) (jx-uoe))))
+        (cons "replace" (case-lambda ((self k v) (jx-uoe)) ((self k old v) (jx-uoe))))
         (cons "clear" (lambda (self) jolt-nil))
         (cons "forEach" (lambda (self f) (jx-empty-npe-check f) jolt-nil))
         (cons "replaceAll" (lambda (self f) (jx-empty-npe-check f) jolt-nil))
@@ -875,15 +877,16 @@
 ;; the three views over an immutable map: AbstractMap's key set and values, and
 ;; MapN's entry set. Read-only, like the map; state #(map).
 (define (jxv-map v) (vector-ref (jhost-state v) 0))
+;; An AbstractCollection over an iterator that removes nothing: AbstractCollection's own
+;; methods (coll-defaults.ss) refuse once they reach an element to add or remove.
 (define (jx-view-methods elems iter-tag has?)
-  (append
-    (map (lambda (m) (cons m (host-arity-of '(0 1) #t (jutil-refusal m))))
-         '("add" "addAll" "clear" "remove" "removeAll" "removeIf" "retainAll"))
-    (list (cons "size" (lambda (self) (->num (length (elems self)))))
-          (cons "isEmpty" (lambda (self) (null? (elems self))))
-          (cons "contains" (lambda (self x) (has? self x)))
-          (cons "iterator" (lambda (self) (jx-iter-from-list iter-tag (elems self))))
-          (cons "toArray" (case-lambda ((self) (cd-to-array (elems self) '())) ((self a) (cd-to-array (elems self) (list a))))))))
+  (list (cons "size" (lambda (self) (->num (length (elems self)))))
+        (cons "isEmpty" (lambda (self) (null? (elems self))))
+        (cons "contains" (lambda (self x) (has? self x)))
+        (cons "iterator" (lambda (self) (jx-iter-from-list iter-tag (elems self))))
+        (cons "toArray" (case-lambda ((self) (cd-to-array (elems self) '())) ((self a) (cd-to-array (elems self) (list a)))))))
+;; keySet's and values' clear is the map's
+(define jx-view-clear (cons "clear" (host-arity-of '(0) #t (jutil-refusal "clear"))))
 (define (jxv-keys v) (jxm-keys (jxv-map v)))
 (define (jxv-vals v) (jxm-vals (jxv-map v)))
 (define (jxv-entries v) (jxm-entries (jxv-map v)))
@@ -894,10 +897,10 @@
     (and kv (not (jolt-nil? (car kv)))
          (let ((x (jxm-ref (jxv-map v) (car kv)))) (and (not (eq? x cd-absent)) (objects-equals? x (cdr kv)))))))
 (jx-class! "jx-absmap-keyset" "java.util.AbstractMap$1" '("java.util.AbstractSet"))
-(register-host-methods! "jx-absmap-keyset" (jx-view-methods jxv-keys "jx-absmap-keys-iter" jxv-has-key?))
+(register-host-methods! "jx-absmap-keyset" (cons jx-view-clear (jx-view-methods jxv-keys "jx-absmap-keys-iter" jxv-has-key?)))
 (jx-register! "jx-absmap-keyset" 'set jxv-keys (lambda (v) (length (jxv-keys v))) jxv-has-key? #f)
 (jx-class! "jx-absmap-values" "java.util.AbstractMap$2" '("java.util.AbstractCollection"))
-(register-host-methods! "jx-absmap-values" (jx-view-methods jxv-vals "jx-absmap-values-iter" jxv-has-val?))
+(register-host-methods! "jx-absmap-values" (cons jx-view-clear (jx-view-methods jxv-vals "jx-absmap-values-iter" jxv-has-val?)))
 (jx-register! "jx-absmap-values" 'coll jxv-vals (lambda (v) (length (jxv-vals v))) #f #f)
 (jx-class! "jx-imm-mapn-entryset" "java.util.ImmutableCollections$MapN$1" '("java.util.AbstractSet"))
 (register-host-methods! "jx-imm-mapn-entryset" (jx-view-methods jxv-entries "jx-imm-mapn-iter" jxv-has-entry?))
