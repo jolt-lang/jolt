@@ -69,11 +69,17 @@
 (register-num-kind! (record-type-descriptor jhost) atomic-number? (lambda (x other) (atomic-number-value x)))
 (register-num-kind! (record-type-descriptor jreify) number-proxy? number-proxy-operand)
 
-;; RT.longCast reads a Number it does not know through doubleValue, so past 2^53 the
-;; JVM's (long an-atomic) rounds; the exact value is answered here, as
-;; (unchecked-long an-atomic) answers there.
 (register-num-arm! 'num-unbox
   (lambda (prev) (lambda (x) (if (atomic-number? x) (atomic-number-value x) (prev x)))))
+;; RT.longCast takes a BigInteger's own value and any other Number's double, so past 2^53
+;; the JVM's (long an-atomic) rounds; the exact value is answered here, as
+;; (unchecked-long an-atomic) answers there.
+(register-num-arm! 'long-cast-slow
+  (lambda (prev)
+    (lambda (x)
+      (cond ((atomic-number? x) (atomic-number-value x))
+            ((number-proxy-big-integer? x) (jolt-long-cast (reify-delegate x)))
+            (else (prev x))))))
 (register-num-arm! 'cast-truncate-slow
   (lambda (prev)
     (lambda (x)
