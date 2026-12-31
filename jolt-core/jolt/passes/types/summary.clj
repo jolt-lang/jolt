@@ -4,25 +4,28 @@
   param and instantiated at each direct call, plus the requirements its body
   provably places on them. The inference walk calls in here; nothing here
   recurses into it except through the infer fn it is handed."
-  (:require [jolt.op-registry :as op-registry]
-            [jolt.passes.types.check :refer [type-name not-number?]]
+  (:require [jolt.passes.types.check :refer [type-name outside?]]
             [jolt.passes.types.constraint :as c]
             [jolt.passes.loop-vars :refer [once-per-nest]]
+            [jolt.passes.types.signatures :refer [domain-at callable]]
             [jolt.passes.types.lattice :refer [join erase-decl]]))
 
-;; A requirement is an argument a numeric op of the body is handed on every run
-;; of the body that returns or throws past it: the op is not under a branch, a
-;; nested fn, a catching try or a node this pass does not know
-;; (:summary-conditional?), and the argument is the param itself.
-(defn collect-requirements! [call arg-types env]
-  (when (and (:summary? env) (not (:summary-conditional? env)) (:cn call)
-             (contains? op-registry/num-arg-ops (:cn call))
-             (not (and (= 1 (count arg-types))
-                       (contains? op-registry/arg1-identity-ops (:cn call)))))
-    (doseq [t arg-types]
-      (let [argpos (get (:summary-params env) (:var t))]
-        (when (some? argpos)
-          (swap! (:requirements env) conj [t :num argpos]))))))
+;; A requirement is an argument a library fn takes only some kinds of value for, or a
+;; callee, that the body hands over on every run that returns or throws past it: the
+;; call is not under a branch, a nested fn, a catching try or a node this pass does not
+;; know (:summary-conditional?), and what it hands over is the param itself. It is
+;; [type mask param-index]. A domain a program can widen, or one a NaN beside the
+;; argument suspends, requires nothing (jolt.passes.types.signatures).
+(defn collect-requirements! [call arg-types callee-t env]
+  (when (and (:summary? env) (not (:summary-conditional? env)))
+    (let [sig (:sig call) n (count arg-types)
+          require! (fn [t domain]
+                     (let [argpos (get (:summary-params env) (:var t))]
+                       (when (and (some? argpos) domain (not (:unless domain)))
+                         (swap! (:requirements env) conj [t (:kinds domain) argpos]))))]
+      (require! callee-t callable)
+      (when (and sig (not (:nan? sig)))
+        (reduce-kv (fn [_ i t] (require! t (domain-at sig i n))) nil arg-types)))))
 
 (defn- instantiate-summary [state summary]
   (c/instantiate state
@@ -66,10 +69,9 @@
             conflict (first (keep-indexed (fn [i u] (when (= :none u) i)) unified))
             rejected (if (some? conflict)
                        [conflict (nth arg-types conflict)]
-                       (some (fn [[t domain argpos]]
+                       (some (fn [[t takes argpos]]
                                (let [actual (c/resolve-type state t)]
-                                 (when (and (= :num domain) (not-number? actual))
-                                   [argpos actual])))
+                                 (when (outside? actual takes) [argpos actual])))
                              (:requires instantiated)))]
         (if rejected
           (do (report-rejection! env pos (nth rejected 0) (nth rejected 1) fnode) fallback)

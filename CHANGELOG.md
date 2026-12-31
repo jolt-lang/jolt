@@ -85,6 +85,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **More calls that can only throw are compile errors.** The compiler rejected
+  `(inc "a")` and `(count 5)`; it now knows what about 200 fns of `clojure.core`,
+  `clojure.string` and `clojure.set` take, so it rejects `(assoc "s" :k 1)`,
+  `(swap! {} assoc :k 1)`, `(name 5)` and `(subs (map inc s) 1)` too. It also follows
+  nil, booleans, characters, sequences, sets and what a map holds under each key, and
+  what a type test leaves for either arm: `(if (number? x) 0 (inc x))` is an error. A
+  call is rejected only when no run of it can return. One inside a `try` that catches,
+  or in a fn literal handed to a call, is a warning of `jolt build`, and so is one in a
+  fn literal inside a vector, map or set handed to a call, which was an error.
+  `JOLT_CHECK=0` turns the check off.
 - **`gpu/read` and `gpu/read-into!` are up to 22x faster on Vulkan** where the
   driver maps the device's memory uncached, as RADV does on an integrated Radeon:
   128 MB takes 27 ms instead of 582 ms. The device copies what is read into

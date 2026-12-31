@@ -4,8 +4,9 @@
   solution jolt.passes.types.whole/wp-explain! hands it: the last field round and what
   it was derived from."
   (:require [clojure.string :as str]
+            [jolt.passes.types.kinds :as k]
             [jolt.passes.types.lattice :refer
-             [join nilable? strip-nilable union-type? umembers
+             [join nilable? strip-nilable kinds-of from-kinds kinds-only?
               vec-type? velem set-type? selem struct-type? sfields]]
             [jolt.passes.types.fields :refer [every-record]]
             [jolt.passes.types.program :refer [var-key fn-defs]]
@@ -15,11 +16,16 @@
 (defn- show-type [t]
   (cond
     (nilable? t) (str (show-type (strip-nilable t)) " or nil")
-    (union-type? t) (str/join " or " (sort (map show-type (umembers t))))
     (record-t? t) (get t :type)
+    (and (vec-type? t) (get t :kinds)) (str "(" (show-type (velem t)) ")")
     (vec-type? t) (str "[" (show-type (velem t)) "]")
     (set-type? t) (str "#{" (show-type (selem t)) "}")
     (struct-type? t) (str "{" (str/join ", " (sort (map (fn [[k v]] (str k " " (show-type v))) (sfields t)))) "}")
+    (some? (get t :kinds))
+    (let [parts (k/parts (kinds-of t))]
+      (cond (next parts) (str/join " or " (map (comp show-type from-kinds) parts))
+            (= k/bools (first parts)) ":boolean"
+            :else (str/join " or " (k/members (first parts)))))
     :else (str t)))
 
 (defn- show-pos [pos]
@@ -75,6 +81,13 @@
                                               (when (= :demote kind) [x (assoc site :owner o)]))))))))
 
 ;; --- reasons --------------------------------------------------------------------
+(defn- mixed?
+  "Is T a choice between kinds of value, nil aside, so that no code can be specialized
+  to it?"
+  [t]
+  (or (= :any t)
+      (and (kinds-only? t) (< 1 (count (k/parts (k/without (kinds-of t) k/nil-kind)))))))
+
 (defn- join-reason
   "Why SITES, which all reach one slot, join to no type kept for it."
   [sites]
@@ -82,7 +95,7 @@
         typed (remove untyped? sites)
         joined (reduce join nil (map :type typed))]
     (cond
-      (= :any joined) (cons "conflicting types reach it:" (passes-lines sites))
+      (mixed? joined) (cons "conflicting types reach it:" (passes-lines sites))
       (some untyped? sites) (cons "an untyped value reaches it:" (passes-lines (filter untyped? sites)))
       :else (cons (str "its joined type, " (show-type joined) ", is not one a field keeps:") (passes-lines sites)))))
 
@@ -113,9 +126,9 @@
 
 ;; --- the report -------------------------------------------------------------------
 (defn- slot-lines [label t reason]
-  (if (and t (not= :any t))
-    [(str "    " label ": " (show-type t))]
-    (cons (str "    " label ": untyped") (map (fn [l] (str "      " l)) (reason)))))
+  (let [untyped? (or (nil? t) (= :any t))]
+    (cons (str "    " label ": " (if untyped? "untyped" (show-type t)))
+          (when (or untyped? (mixed? t)) (map (fn [l] (str "      " l)) (reason))))))
 
 (defn- fn-lines [sol [node reason]]
   (let [k (var-key node) types (get (:ptypes sol) k)]

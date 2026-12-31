@@ -5,9 +5,10 @@
   whole-program fixpoint folds into per-record field types. Pure over the
   lattice — no inference walk — so jolt.passes.types and the narrowing rules
   (jolt.passes.types.narrow) both build on it."
-  (:require [jolt.passes.types.lattice :refer
+  (:require [jolt.passes.types.kinds :as k]
+            [jolt.passes.types.lattice :refer
              [struct-type? mk-struct vec-type? mk-vec velem set-type? mk-set selem
-              join nilable? strip-nilable decl]]))
+              join nilable? strip-nilable decl kinds-of]]))
 
 ;; inferred record field types: ctor-key "ns/->Name" -> {field-kw -> type}. Each
 ;; field's type is the CLOSED join of its ctor-argument types across every reachable
@@ -88,9 +89,10 @@
 ;; field. Its struct type therefore carries no field types and no :shape — the
 ;; back end bare-indexes a keyword lookup only through a :shape, and field-type
 ;; answers :any for a key the struct does not list.
+(def ^:private deftype-kinds (k/mask :object))
 (defn record-type-from-entry [rs ctor-key depth shapes]
   (if-not (get rs :record)
-    (assoc (mk-struct {}) :type (get rs :type))
+    (assoc (mk-struct {}) :type (get rs :type) :kinds deftype-kinds)
     (let [fields (get rs :fields)
           tags (get rs :tags)
           fmap (reduce (fn [m i]
@@ -106,13 +108,15 @@
 ;; fold a pass's positional ctor-arg joins into a {ctor-key {field-kw type}} map,
 ;; dropping demoted/escaped records and demoted fields (they read :any; see
 ;; jolt.passes.types.fields) and :any/conflicting fields (the sound default — a conflicting join unboxes nothing). Field types are
-;; projected to a SHALLOW form (type + shape + nilable, no nested :struct) — a deep
+;; projected to a SHALLOW form (type + shape + kinds + nilable, no nested :struct) — a deep
 ;; nilable-Node would embed Node (which re-embeds nilable-Node), deepening each
 ;; fixpoint round and never value-equaling, so the field-type loop wouldn't converge.
 ;; The shallow form is stable and all the read/mark machinery needs (it keys off
 ;; :type/:shape/:nilable, not nested fields — a nilable struct's subfields read :any).
 (defn- shallow-struct [t]
-  (let [base {:type (get t :type) :struct {} :shape (get t :shape)}]
+  (let [base {:type (get t :type) :struct {} :shape (get t :shape)}
+        ks (kinds-of (strip-nilable t))
+        base (if (= ks (kinds-of base)) base (assoc base :kinds ks))]
     (if (nilable? t) (assoc base :nilable true) base)))
 (defn- shallow-field-type* [t rich?]
   (cond

@@ -24,6 +24,7 @@
   closed builds alike."
   (:require [jolt.ir :refer [map-ir-children reduce-ir-children once-captures thread-bindings coerce-node assoc-ir]]
             [jolt.passes.fold :refer [const-fold test-facts]]
+            [jolt.passes.types.kinds :as k]
             [jolt.passes.loop-vars :refer [settle]]))
 
 ;; java.lang.Math members that ALWAYS return a double on the JVM and have a native
@@ -237,35 +238,23 @@
       (rebind-boxed nm boxed?)
       (rebind-jvm-long nm long?)))
 
-;; The envs of an `if`'s branches, with what the test proves of a local there
-;; (case-based narrowing; jolt.passes.fold/test-facts also reads `and` chains). (double? x) makes an untyped local a flonum, so its arithmetic takes
-;; the fl ops. A :double? local holds a flonum or nil (a read :num-nilable marks),
-;; so any test nil fails makes it one: (if x ..), some?, the else of nil?, or a
-;; type test. Until then it is no operand of a known kind.
-;; A narrowed local is boxed: the JVM holds an Object there, so a cast over it
+;; TENV where TEST came out TRUTHY?, with what that proves of a local (case-based
+;; narrowing; jolt.passes.fold/test-facts). (double? x) makes an untyped local a
+;; flonum, so its arithmetic takes the fl ops. A :double? local holds a flonum or nil
+;; (a read :num-nilable marks), so any outcome nil cannot give makes it one: (if x ..),
+;; some?, the else of nil?, or a type test. Until then it is no operand of a known
+;; kind. A narrowed local is boxed: the JVM holds an Object there, so a cast over it
 ;; answers what a boxed Double's does, and division by zero raises.
-(defn- narrow-to-double [tenv nm]
-  (rebind-boxed (assoc tenv nm :double) nm true))
-(defn- narrow-nonnil [tenv nm]
-  (if (= :double? (get tenv nm)) (narrow-to-double tenv nm) tenv))
-(defn- tested-local
-  "The local `test` is a clojure.core/PRED call on, or nil."
-  [test pred]
-  (let [f (get test :fn) a (first (get test :args))]
-    (when (and (= :invoke (get test :op))
-               (= :var (get f :op)) (= "clojure.core" (get f :ns)) (= pred (get f :name))
-               (= 1 (count (get test :args))) (= :local (get a :op)))
-      (get a :name))))
-(defn- then-env [test tenv]
-  (let [te (reduce (fn [te [nm pred held?]]
-                     (cond (not held?) te
-                           (and (= pred "double?") (nil? (get te nm))) (narrow-to-double te nm)
-                           :else (narrow-nonnil te nm)))
-                   tenv (test-facts test true))
-        nm (if (= :local (get test :op)) (get test :name) (tested-local test "some?"))]
-    (if nm (narrow-nonnil te nm) te)))
-(defn- else-env [test tenv]
-  (if-let [nm (tested-local test "nil?")] (narrow-nonnil tenv nm) tenv))
+(def ^:private double-kind (k/mask :double))
+(defn- branch-env [test tenv truthy?]
+  (reduce (fn [te [nm mask]]
+            (if (case (get te nm)
+                  nil (= mask double-kind)
+                  :double? (not (k/overlap? mask k/nil-kind))
+                  false)
+              (rebind-boxed (assoc te nm :double) nm true)
+              te))
+          tenv (test-facts test truthy?)))
 
 ;; A let's bindings analyzed in its scope order (jolt.ir/thread-bindings): each
 ;; name gets its init's fact, once HOLD has had a look at the analyzed init. A letfn
@@ -939,8 +928,8 @@
 
 (defn- an-if [node tenv]
   (let [tr (an (get node :test) tenv)
-        [tk thn] (an (get node :then) (then-env (get node :test) tenv))
-        [ek els] (an (get node :else) (else-env (get node :test) tenv))]
+        [tk thn] (an (get node :then) (branch-env (get node :test) tenv true))
+        [ek els] (an (get node :else) (branch-env (get node :test) tenv false))]
     [(join-kind tk ek) (assoc node :test (nth tr 1) :then thn :else els)
      (or (= tk :throw) (= ek :throw))]))
 

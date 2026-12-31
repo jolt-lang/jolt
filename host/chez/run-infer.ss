@@ -62,7 +62,7 @@
 (gate-check "two-arg keyword result flows through let"
        (diags "(let [x (keyword nil \"one\")] (+ 1 x))" #f) 1)
 (gate-check "one-arg keyword nil stays nil"
-       (diags "(let [x (keyword nil)] (+ 1 x))" #f) 0)
+       (diags "(let [x (keyword nil)] (+ 1 x))" #f) 1)
 (gate-check "keyword or number remains ambiguous"
        (diags "(fn [c] (let [x (if c (keyword \"one\") 1)] (+ 1 x)))" #f) 0)
 
@@ -152,6 +152,20 @@
                                 (keyword #f "type")   "user.P"
                                 (keyword #f "record") #t)))
 (gate-check "ctor result struct w/ shapes" (diags "(+ (->P 1) 1)" #f) 1)
+;; A local holding a record is marked :struct, by which a lookup and an edit chain
+;; (jolt.passes.edit-chains) skip the test that it is a map. One holding a deftype
+;; instance is not: its own methods answer assoc and get.
+(let ((marked? (lambda (ctor)
+                 (let ((n (run-inference U (anode (string-append "(let [p (" ctor " 1)] (assoc p :a 1))")))))
+                   (jolt=2 (kw "struct") (jolt-get (jolt-nth (jolt-get (jolt-get n (kw "body")) (kw "args")) 0) (kw "hint")))))))
+  (set-record-shapes! U
+    (jolt-assoc (chez-record-shapes-map)
+      "user/->P" (jolt-hash-map (kw "fields") (jolt-vector (kw "x")) (kw "tags") (jolt-vector jolt-nil)
+                                (kw "type") "user.P" (kw "record") #t)
+      "user/->T" (jolt-hash-map (kw "fields") (jolt-vector (kw "x")) (kw "tags") (jolt-vector jolt-nil)
+                                (kw "type") "user.T")))
+  (gate-check "a record local is a struct" (marked? "->P") #t)
+  (gate-check "...and a deftype local is none" (marked? "->T") #f))
 (set-record-shapes! U (jolt-hash-map))
 
 ;; --- reinfer-def honors check-mode -----------------------------------------
@@ -180,16 +194,10 @@
 (run-inference U (anode "(+ 1 :k)"))
 (gate-check "no diags when check-mode off"    (jolt-count (take-diags! U)) 0)
 
-;; --- pred-on folds nil?/some? on a provably-nil operand ----------------------
-;; A nil const initializer types as :nil, and :nil reaches pred-on's case table
-;; (it slips past :any/:truthy/nilable?/union?). nil? must fold true, some? and
-;; every type predicate false — the case table used to fold them the other way
-;; because it assumed every concrete type is non-nil. These rows fail pre-remint
-;; (the baked seed still has the old case table) and pass once the seed is reminted.
-;; The third argument answers whether a struct's type tag is a defrecord; no
-;; struct reaches it here.
-(let* ((pred-on0 (var-deref "jolt.passes.types" "pred-on"))
-       (pred-on (lambda (p t) (pred-on0 p t (lambda (tag) #f))))
+;; --- pred-on folds a predicate the operand's type settles --------------------
+;; A nil const initializer types as :nil: nil? must fold true, some? and every type
+;; predicate false.
+(let* ((pred-on (var-deref "jolt.passes.types" "pred-on"))
        (t-nil (keyword #f "nil")))
   (gate-check "nil? on :nil folds true"      (pred-on "nil?"    t-nil) #t)
   (gate-check "some? on :nil folds false"    (pred-on "some?"   t-nil) #f)
@@ -223,8 +231,10 @@
 ;; and one recur passing something else widens it (no diag).
 (gate-check "loop var that stays a record is typed (diag)"
        (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur (->P 2.0 3.0) (inc i)) (+ p 1)))" #f) 1)
-(gate-check "loop var a recur widens is not (no diag)"
-       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur [i] (inc i)) (+ p 1)))" #f) 0)
+(gate-check "loop var a recur widens to a number is not (no diag)"
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur i (inc i)) (+ p 1)))" #f) 0)
+(gate-check "...and one that is a record or a vector is no number either way (diag)"
+       (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (recur [i] (inc i)) (+ p 1)))" #f) 1)
 (gate-check "a recur in a nested loop does not feed the outer one"
        (diags "(loop [p (->P 1.0 2.0) i 0] (if (< i 3) (do (loop [p [1] j 0] (if (< j 1) (recur [2] (inc j)) p)) (recur (->P 2.0 3.0) (inc i))) (+ p 1)))" #f) 1)
 (gate-check "a recur in a nested fn does not feed the outer loop"
@@ -237,6 +247,7 @@
 ;; in the guarded branch, and every conjunct of an and-chain does.
 (define (ret-of s)
   (jolt-nth (infer-body U (anode (string-append "(let [x (first q) y (second q)] " s ")")) (jolt-hash-map)) 0))
+(define (same-type? a b) (jolt-truthy? (jolt= (ret-of a) (ret-of b))))
 (gate-check "local identity returns a number at a number call" (ret-of "(let [id (fn [x] x)] (id 1))") (kw "num"))
 (gate-check "local identity returns a string at a string call" (ret-of "(let [id (fn [x] x)] (id \"s\"))") (kw "str"))
 (gate-check "local identity is polymorphic across calls"
@@ -251,15 +262,15 @@
 (gate-check "local numeric fn accepts an unknown argument"
        (diags "(fn [x] (let [f (fn [y] (+ y 1))] (f x)))" #f) 0)
 (gate-check "unresolved number predicate does not fold"
-       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (number? x) x :bad))] (f 1))")) ":union") #t)
+       (same-type? "(let [f (fn [x] (if (number? x) x :bad))] (f 1))" "(if x 1 :bad)") #t)
 (gate-check "unresolved string predicate does not fold"
-       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (string? x) x :bad))] (f \"s\"))")) ":union") #t)
+       (same-type? "(let [f (fn [x] (if (string? x) x :bad))] (f \"s\"))" "(if x \"s\" :bad)") #t)
 (gate-check "unresolved keyword predicate does not fold"
-       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (keyword? x) x 0))] (f :k))")) ":union") #t)
+       (same-type? "(let [f (fn [x] (if (keyword? x) x 0))] (f :k))" "(if x :k 0)") #t)
 (gate-check "unresolved nil predicate does not fold"
-       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (nil? x) :nil-branch 0))] (f nil))")) ":union") #t)
+       (same-type? "(let [f (fn [x] (if (nil? x) :nil-branch 0))] (f nil))" "(if x :k 0)") #t)
 (gate-check "unresolved some predicate does not fold"
-       (gate-sub? (pr-str (ret-of "(let [f (fn [x] (if (some? x) 0 :nil-branch))] (f nil))")) ":union") #t)
+       (same-type? "(let [f (fn [x] (if (some? x) 0 :nil-branch))] (f nil))" "(if x :k 0)") #t)
 (gate-check "conditional numeric path accepts a valid constant branch"
        (diags "(let [f (fn [x c] (if c 0 (+ x 1)))] (f \"s\" true))" #f) 0)
 (gate-check "type guarded numeric path accepts a valid call"
@@ -284,7 +295,8 @@
 (gate-check "number? narrows the then-branch" (ret-of "(if (number? x) x 0)") (kw "num"))
 (gate-check "double? narrows to :double" (ret-of "(if (double? x) (* x x) 0.0)") (kw "double"))
 (gate-check "an and-chain narrows each conjunct" (ret-of "(if (and (double? x) (double? y)) (+ x y) 0.0)") (kw "double"))
-(gate-check "float? narrows nothing" (ret-of "(if (float? x) x 0.0)") (kw "any"))
+(gate-check "float? narrows to a number, which may be no flonum"
+       (ret-of "(if (float? x) x 0.0)") (kw "num"))
 (gate-check "the else branch is not narrowed" (ret-of "(if (string? x) \"\" x)") (kw "any"))
 ;; A 1-arg + * min max answers its argument, number or not ((+ nil) is nil, as on
 ;; the JVM): typing it :num folded (nil? y) over y = (+ x) to false in a build.
@@ -314,6 +326,19 @@
 (gate-check "inside a catching try it warns"      (lv "(try (count :a) (catch Exception e :x))") "0/1/0")
 (gate-check "a try without catch still errors"    (lv "(try (count :a) (finally 1))") "1/0/0")
 (gate-check "thrown? style assertion warns"       (lv "(try (+ \"s\" 1) (catch ClassCastException e true))") "0/1/0")
+(gate-check "a fn literal handed to a call warns"  (lv "(fn [t] (t (fn [] (inc \"s\"))))") "0/1/0")
+(gate-check "...in a literal vector, map or set too"
+            (lv "(fn [t] (t [(fn [] (inc \"s\")) {:a (fn [] (count :a))} #{(fn [] (count 5))}]))") "0/3/0")
+(gate-check "...or one a HOF walks"
+            (lv "(fn [t] (mapv (fn [f] (t f)) [(fn [] (inc \"s\"))]))") "0/1/0")
+(gate-check "...or one reduce walks"
+            (lv "(fn [t] (reduce (fn [a f] (t f)) [(fn [] (count :a))] [(fn [] (inc \"s\"))]))") "0/2/0")
+(gate-check "a call the literal itself makes is an error"
+            (lv "(fn [t] (t [(inc \"s\") {:a (count :a)}]))") "2/0/0")
+(gate-check "...and so is one of a fn nothing is handed"
+            (lv "(fn [t] [(fn [] (inc \"s\"))])") "1/0/0")
+(gate-check "...or of a fn called where it stands"
+            (lv "(fn [t] (t [((fn [] (inc \"s\")))]))") "1/0/0")
 (gate-check "a ^String hint only warns"           (lv "(fn [^String s] (+ s 1))") "0/1/0")
 (gate-check "min beside a maybe-NaN number warns" (lv "(fn [x] (min x \"s\"))") "0/1/0")
 (gate-check "min beside a literal number errors"  (lv "(min \"s\" 1)") "1/0/0")
@@ -376,8 +401,123 @@
 (gate-check "a test before the temp is bound still does"
        (lv "(fn [x y] (if (and (string? x) y) (+ x 1) 0))") "1/0/0")
 
+;; --- kinds of value (jolt.passes.types.kinds) ----------------------------------
+;; A value is of one kind, a type says which it can be, and a call throws when an
+;; argument can be none of the kinds its position takes.
+(define (lv-rows want srcs)
+  (for-each (lambda (src) (gate-check src (lv src) want)) srcs))
+;; an error wherever it is reached
+(lv-rows "1/0/0"
+  '("(inc nil)" "(inc true)" "(inc \\a)" "(fn [a b] (inc (= a b)))" "(fn [x] (inc (nil? x)))"
+    "(count true)" "(< 1 \"a\")" "(even? \"a\")" "(even? 1.5)" "(bit-and 1 1.5)" "(rem \"a\" 2)"
+    "(subs 5 1)" "(name 5)" "(assoc 5 :a 1)" "(conj 5 1)" "(nth {:a 1} 0)" "(nth [1 2] :a)"
+    "(deref 5)" "(swap! 5 inc)" "(swap! (atom 1) 5)" "(reset! {} 1)" "(first 5)" "(vec 5)"
+    "(set :a)" "(keys 5)" "(seq 1.5)" "(peek {:a 1})" "(pop \"ab\")" "(subvec '(1 2) 1)"
+    "(dissoc [1] 0)" "(update 5 :a inc)" "(update {:a 1} :a 5)" "(apply 5 [1])" "(symbol 5)"
+    "(parse-long 5)" "(format 5)" "(re-find \"a\" \"a\")" "(with-meta 5 {})" "(rseq '(1 2))"
+    "(zipmap 1 [2])" "(every? odd? 5)" "(clojure.string/join \",\" 5)" "(clojure.string/trim 5)"
+    "(clojure.set/subset? 1 #{1})" "(long \"a\")" "(double nil)" "(int :a)" "(char \"a\")"))
+;; ...through what the argument is made of
+(lv-rows "1/0/0"
+  '("(fn [x] (inc {:a x}))" "(inc {:a nil})" "(inc {})" "(inc 'a)" "(inc '(1))" "(inc (fn [x] x))"
+    "(fn [c] (inc (if c [1] \"a\")))" "(fn [c] (inc (if c nil \"a\")))" "(fn [c] (inc (if c :a true)))"
+    "(let [m {:a 1}] (inc (:b m)))" "(let [m {:a \"s\"}] (inc (:a m)))" "(let [m {:a nil}] (inc (:a m)))"
+    "(let [m (assoc {:a 1} :b \"s\")] (inc (:b m)))" "(let [m (dissoc {:a 1} :a)] (inc (:a m)))"
+    "(let [m (merge {:a 1} {:b :k})] (inc (:b m)))" "(let [m (assoc-in {} [:a :b] \"s\")] (inc (:b (:a m))))"
+    "(let [m (update {:a 1} :a str)] (inc (:a m)))" "(inc (:b {:a 1} \"d\"))"
+    "(inc (get {:a 1} :b \"d\"))" "(inc (:k 5))" "(inc (first [\"a\"]))" "(inc (second \"ab\"))"
+    "(inc (first (map (fn [x] (str x)) [1 2])))" "(inc (first (filter string? [\"a\"])))"))
+;; may answer, so nothing is said
+(lv-rows "0/0/0"
+  '("(map inc 5)" "(filter odd? 5)" "(mapv inc [])" "(clojure.string/upper-case nil)" "(count nil)"
+    "(assoc nil :a 1)" "(conj nil 1)" "(first nil)" "(+ nil)" "(* \"a\")" "(min nil)" "(< \"a\")" "(conj 5)"
+    "(get 5 :a)" "(:a 5)" "(nth nil 0)" "(nth {:a 1} -1 :d)" "(nth 5 -1 nil)" "(name 'a)" "(vec {:a 1})" "(seq \"ab\")" "(int \\a)" "(long 1.5)"
+    "(fn [x] (inc (:a {:a x})))" "(fn [x k] (inc (get {:a 1} k)))" "(fn [c] (inc (if c 1 \"a\")))"
+    "(fn [c] (inc (:a (if c {:a 1} {:b 2}))))" "(fn [x] (inc (get {:a \"s\"} :b x)))"
+    "(fn [m k v] (inc (:b (assoc m k v))))" "(fn [k v] (inc (:b (assoc {:a \"s\"} k v))))"
+    "(fn [x] (assoc x :a 1))" "(fn [x] (conj (seq x) 1))" "(fn [x] (inc (deref x)))" "(symbol :a)"))
+;; a program can teach reduce to walk a number, so that is only likely wrong
+(lv-rows "0/1/0"
+  '("(reduce + 0 5)" "(into [] 5)" "(mapv inc 5)" "(run! prn 5)" "(reduce (fn [a x] a) 0 5)"
+    "(mapv (fn [x] x) 5)" "(try (subs 5 1) (catch Exception e nil))"
+    "(mapv (fn [s] (inc s)) [\"a\" \"b\"])"))
+(define (msg-of src) (jolt-get (jolt-nth (check-form U (anode src) #f) 0) (kw "msg")))
+(gate-check "the message says what the fn requires and what it was handed"
+  (msg-of "(subs 5 1)")
+  "`subs` requires a string, but argument 1 (5) is a number, so this call always throws")
+(gate-check "...a local by its name, and each kind it may be"
+  (msg-of "(fn [c] (let [x (if c [1] \"a\")] (inc x)))")
+  "`inc` requires a number, but argument 1 (`x`) is a string or a vector, so this call always throws")
+(gate-check "...nil without repeating it"
+  (msg-of "(inc nil)") "`inc` requires a number, but argument 1 is nil, so this call always throws")
+(gate-check "...a fn of another namespace by its full name"
+  (msg-of "(clojure.string/trim 5)")
+  "`clojure.string/trim` requires a string, but argument 1 (5) is a number, so this call always throws")
+(gate-check "...and what a program could do about it"
+  (msg-of "(reduce + 0 5)")
+  "`reduce` requires a seqable, but argument 3 (5) is a number, so this call throws unless clojure.core.protocols/CollReduce is extended to it")
+
+;; A map literal whose keys the program spells has those keys and no others.
+(gate-check "a key of a map literal reads as its value" (ret-of "(:a {:a 1 :b x})") (kw "num"))
+(gate-check "...any other key as nil" (ret-of "(:c {:a 1 :b x})") (kw "nil"))
+(gate-check "...or as the default" (ret-of "(:c {:a 1 :b x} \"d\")") (kw "str"))
+(gate-check "a key that is there ignores the default" (ret-of "(get {:a 1} :a \"d\")") (kw "num"))
+(gate-check "...unless it may not be, as one whose value may be nil"
+       (same-type? "(:a (if x {:a 1} {}) \"d\")" "(if x 1 (if y nil \"d\"))") #t)
+(gate-check "a computed key may be any" (ret-of "(:a {x 1})") (kw "any"))
+(gate-check "assoc adds a key" (ret-of "(:b (assoc {:a 1} :b \"s\"))") (kw "str"))
+(gate-check "...and update rewrites one" (ret-of "(:a (update {:a 1} :a str))") (kw "str"))
+(gate-check "...and assoc of a computed key forgets them" (ret-of "(:a (assoc {:a 1} x \"s\"))") (kw "any"))
+(gate-check "either of two maps has the keys of both, or nil"
+       (same-type? "(:a (if x {:a 1} {:b 2}))" "(if x 1 nil)") #t)
+(gate-check "a map in a loop keeps its keys' types"
+       (ret-of "(loop [m {:n 0} i 0] (if (< i 3) (recur (assoc m :n (+ (:n m) i)) (inc i)) (:n m)))") (kw "num"))
+
+;; merge keeps what it had under a key the later map may lack.
+(gate-check "merge of a key that is there replaces it" (ret-of "(:a (merge {:a 1} {:a \"s\"}))") (kw "str"))
+(gate-check "...of one that may not be keeps either"
+       (same-type? "(:a (merge {:a 1} (if x {:a \"s\"} {})))" "(if x 1 (if y \"s\" nil))") #t)
+(gate-check "...of one neither has is nil" (ret-of "(:c (merge {:a 1} {:b 2}))") (kw "nil"))
+(gate-check "merge into nil is the other map" (ret-of "(:a (merge nil {:a 1}))") (kw "num"))
+(gate-check "update of a key nil has hands the fn nil"
+       (lv "(let [m (update nil :a identity)] (inc (:a m)))") "1/0/0")
+
+;; What a test proves of a local the walk has no type for, and of a local fn.
+(gate-check "a caught exception a test proves a string is one"
+       (lv "(try 1 (catch Exception e (if (string? e) (inc e) 0)))") "1/0/0")
+(gate-check "...and a test that settles nothing of it leaves both arms live"
+       (lv "(try 1 (catch Exception e (if (integer? e) 1 (inc \"a\"))))") "1/0/0")
+(gate-check "a local fn a test asks about keeps its summary"
+       (lv "(let [f (fn [x] (+ x 1))] (when f (f :k)))") "1/0/0")
+(gate-check "...in the branch where it is no string"
+       (lv "(let [f (fn [x] (+ x 1))] (if (string? f) (f :a) (f :k)))") "1/0/0")
+
+;; Predicates the kinds settle.
+(gate-check "vector? of a vector literal is true" (folded-consts "(let [v [1]] (vector? v))") '(#f #t))
+(gate-check "map? of a map literal is true" (folded-consts "(let [m {:a nil}] (map? m))") '(#f #t))
+(gate-check "seq? of a vector is false" (folded-consts "(let [v [1]] (seq? v))") '(#t #f))
+(gate-check "vector? of a seq is false" (folded-consts "(let [v (map inc [1])] (vector? v))") '(#t #f))
+(gate-check "fn? of a closure is true" (folded-consts "(let [f (fn [x & r] x)] (fn? f))") '(#f #t))
+(gate-check "list? of a seq is not settled" (folded-consts "(let [v (map inc [1])] (list? v))") '(#f #f))
+(gate-check "ifn? of an object is not settled" (folded-consts "(let [v (atom 1)] (ifn? v))") '(#f #f))
+(gate-check "not of nil is true" (folded-consts "(let [v nil] (not v))") '(#f #t))
+(gate-check "an if on a local that is never nil or false has one arm"
+       (ret-of "(let [v [1]] (if v 1 \"s\"))") (kw "num"))
+(gate-check "...on one that always is, the other" (ret-of "(let [v nil] (if v 1 \"s\"))") (kw "str"))
+
+;; A hint is a contract, and what a test proves of the value beside it is a fact.
+(gate-check "a hinted local a test proves non-nil is still hinted"
+       (lv "(fn [^String s] (when s (+ s 1)))") "0/1/0")
+(gate-check "...and one proven to be a string is one"
+       (lv "(fn [^String s] (when (string? s) (+ s 1)))") "1/0/0")
+
+;; A closure that answers a Reduced ends the reduce with what that holds.
+(gate-check "a reduce that may stop early answers anything"
+       (ret-of "(reduce (fn [a e] (if e (reduced :found) a)) 0 x)") (kw "any"))
+(gate-check "a type variable does not leave the walk that made it"
+       (gate-sub? (pr-str (infer-body U (anode "(let [f (fn [x] (foo (if x [x] nil)))] (f 1))") (jolt-hash-map))) ":var ") #f)
+
 ;; --- code that never answers ---------------------------------------------------
-(define (same-type? a b) (jolt-truthy? (jolt= (ret-of a) (ret-of b))))
 ;; A throw and a recur answer nothing, so they say nothing about the type of the
 ;; if, do or let around them: what is left is what the value can be.
 (gate-check "an arm that throws leaves the other arm's type"

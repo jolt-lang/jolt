@@ -26,8 +26,9 @@
   writes."
   (:require [jolt.ir :refer [reduce-ir-children]]
             [jolt.passes.fold :refer [kw-callee? get-callee?]]
-            [jolt.passes.types.lattice :refer [union-type? umembers strip-nilable struct-type?
-                                               vec-type? set-type? velem]]
+            [jolt.passes.types.kinds :as k]
+            [jolt.passes.types.lattice :refer [kinds-of strip-nilable struct-type?
+                                               vec-type? set-type? velem selem]]
             [jolt.passes.types.records :refer [record-t? join-ctor-args]]))
 
 ;; In the demoted set beside the ctor-keys and field keywords: every record.
@@ -146,12 +147,8 @@
         types))
 
 ;; Could a key of type T be a keyword?
-(defn- maybe-key? [t0]
-  (let [t (strip-nilable t0)]
-    (if (union-type? t)
-      (boolean (some maybe-key? (umembers t)))
-      (not (or (= t :num) (= t :double) (= t :str) (= t :phm) (= t :nil)
-               (vec-type? t) (set-type? t) (struct-type? t))))))
+(def ^:private keyword-kind (k/mask :keyword))
+(defn- maybe-key? [t] (k/overlap? (kinds-of t) keyword-kind))
 
 ;; Core fns that answer a map of their own making. {:keys [..]} destructuring merges
 ;; onto (apply hash-map ..).
@@ -166,29 +163,33 @@
 
 ;; Could a value of type T be a record of some unknown type? A struct type with no
 ;; record :type may be the join of two records, unless NODE makes a map.
-(defn- maybe-record? [node t0]
-  (let [t (strip-nilable t0)]
-    (cond
-      (fresh-map? node) false
-      (struct-type? t) (nil? (get t :type))
-      ;; :truthy says only that the value is neither nil nor false
-      (union-type? t) (contains? (umembers t) :truthy)
-      :else (not (or (= t :num) (= t :double) (= t :str) (= t :kw)
-                     (= t :phm) (= t :nil) (vec-type? t) (set-type? t))))))
+(def ^:private record-kind (k/mask :record))
+(defn- maybe-record? [node t]
+  (and (not (fresh-map? node)) (nil? (get t :type)) (k/overlap? (kinds-of t) record-kind)))
 
 (defn- computed-key? [k t] (and (not= :const (get k :op)) (maybe-key? t)))
 
+;; Could a value of type T be a map's entry under a keyword, or hold some? A vector
+;; is an entry, its first item the key, and any other collection is conj'd entry by
+;; entry.
+(def ^:private entry-kinds (k/mask :vector :object))
+(def ^:private holder-kinds (k/mask :vector :seq :map :set :record :object))
+(defn- maybe-entries? [t0]
+  (let [t (strip-nilable t0) holds-entry? (fn [el] (k/overlap? (kinds-of el) entry-kinds))]
+    (cond
+      (vec-type? t) (or (maybe-key? (velem t)) (holds-entry? (velem t)))
+      (set-type? t) (holds-entry? (selem t))
+      ;; every key of a map whose keys are all known is spelled in the program
+      (struct-type? t) (not (get t :closed))
+      :else (k/overlap? (kinds-of t) holder-kinds))))
 ;; Could conj of NODE store under a computed key? It stores an entry or a map's; a
 ;; literal one spells its keys.
-(defn- open-item? [node t0]
-  (let [t (strip-nilable t0)]
-    (case (get node :op)
-      :map (boolean (some (fn [p] (not= :const (get (nth p 0) :op))) (get node :pairs)))
-      :vector (and (= 2 (count (get node :items)))
-                   (not= :const (get (nth (get node :items) 0) :op)))
-      (if (union-type? t)
-        (boolean (some #{:phm :truthy} (umembers t)))
-        (not (or (= t :num) (= t :double) (= t :str) (= t :kw) (= t :nil) (set-type? t)))))))
+(defn- open-item? [node t]
+  (case (get node :op)
+    :map (boolean (some (fn [p] (not= :const (get (nth p 0) :op))) (get node :pairs)))
+    :vector (and (= 2 (count (get node :items)))
+                 (not= :const (get (nth (get node :items) 0) :op)))
+    (maybe-entries? t)))
 
 (defn- ctor-writes [ck entry types]
   (let [fields (get entry :fields)]

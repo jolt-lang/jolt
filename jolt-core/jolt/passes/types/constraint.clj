@@ -1,8 +1,9 @@
 (ns jolt.passes.types.constraint
   "Explicit-state type variables and unification for optimistic inference."
-  (:require [jolt.passes.types.lattice :refer
-             [vec-type? set-type? struct-type? union-type? bottom?
-              velem selem sfields umembers mk-vec mk-set union-of]]))
+  (:require [jolt.passes.types.kinds :refer [overlap?]]
+            [jolt.passes.types.lattice :refer
+             [vec-type? set-type? struct-type? bottom? map-parts kinds-of
+              velem selem sfields mk-items mk-set]]))
 
 (def ^:private default-resolution-budget 1024)
 (def ^:dynamic *resolution-remaining* nil)
@@ -24,20 +25,19 @@
   the state that made it, and each walk's state numbers from 1, so a type that
   leaves the walk (a call's collected arg types, a field join) must carry none."
   [t]
-  (cond
-    (var-type? t) :any
-    (not (map? t)) t
-    (vec-type? t) (mk-vec (erase-vars (velem t)))
-    (set-type? t) (mk-set (erase-vars (selem t)))
-    (struct-type? t)
-    (assoc t :struct (reduce-kv (fn [m k v] (assoc m k (erase-vars v))) {} (sfields t)))
-    :else t))
+  (if (var-type? t) :any (map-parts erase-vars t)))
 
 (defn- arrow-type? [t]
   (and (map? t) (vector? (:arrow t)) (contains? t :ret)))
 
-(defn- map-requirements [f requirements]
-  (mapv (fn [[t domain argpos]] [(f t) domain argpos]) requirements))
+(defn- map-type
+  "T with F applied to each type it is made of, an arrow's params, result and
+  requirements included."
+  [f t]
+  (if (arrow-type? t)
+    (assoc t :arrow (mapv f (:arrow t)) :ret (f (:ret t))
+             :requires (mapv (fn [[t domain argpos]] [(f t) domain argpos]) (:requires t)))
+    (map-parts f t)))
 
 (declare resolve-type*)
 
@@ -57,20 +57,9 @@
 (defn- resolve-type* [state t]
   (if (resolution-exhausted?)
     :any
-    (cond
-      (var-type? t) (resolve-var state (:var t))
-      (vec-type? t) (mk-vec (resolve-type* state (velem t)))
-      (set-type? t) (mk-set (resolve-type* state (selem t)))
-      (struct-type? t)
-      (assoc t :struct
-             (reduce-kv (fn [m k v] (assoc m k (resolve-type* state v)))
-                        {} (sfields t)))
-      (union-type? t) (union-of (map #(resolve-type* state %) (umembers t)))
-      (arrow-type? t)
-      (assoc t :arrow (mapv #(resolve-type* state %) (:arrow t))
-               :ret (resolve-type* state (:ret t))
-               :requires (map-requirements #(resolve-type* state %) (:requires t)))
-      :else t)))
+    (if (var-type? t)
+      (resolve-var state (:var t))
+      (map-type (fn [part] (resolve-type* state part)) t))))
 
 (defn resolve-type [state t]
   (binding [*resolution-remaining* (atom (:resolution-budget state))]
@@ -88,7 +77,7 @@
       (vec-type? t) (free-vars state (velem t))
       (set-type? t) (free-vars state (selem t))
       (struct-type? t) (free-vars-union state (vals (sfields t)))
-      (union-type? t) (free-vars-union state (umembers t))
+      (some? (:nilable-base t)) (free-vars state (:nilable-base t))
       (arrow-type? t)
       (into (free-vars-union state (concat (:arrow t) (map first (:requires t))))
             (free-vars state (:ret t)))
@@ -110,7 +99,10 @@
       (let [ret (unify state (:ret left) (:ret right))]
         (if (= :none ret) :none (assoc left :arrow params :ret ret))))))
 
-(defn unify [state left right]
+(defn unify
+  "The type of a value that is of both types LEFT and RIGHT, binding the type
+  variables in them, or :none when no value is."
+  [state left right]
   (let [left (resolve-type state left)
         right (resolve-type state right)]
     (cond
@@ -124,30 +116,19 @@
       (var-type? right) (bind-var state right left)
       (and (vec-type? left) (vec-type? right))
       (let [el (unify state (velem left) (velem right))]
-        (if (= :none el) :none (mk-vec el)))
+        (if (= :none el) :none (mk-items el (kinds-of left))))
       (and (set-type? left) (set-type? right))
       (let [el (unify state (selem left) (selem right))]
         (if (= :none el) :none (mk-set el)))
       (and (arrow-type? left) (arrow-type? right)
            (= (count (:arrow left)) (count (:arrow right))))
       (unify-arrows state left right)
+      (overlap? (kinds-of left) (kinds-of right)) left
       :else :none)))
 
 (defn ground [state t]
   (let [t (resolve-type state t)]
-    (cond
-      (var-type? t) :any
-      (vec-type? t) (mk-vec (ground state (velem t)))
-      (set-type? t) (mk-set (ground state (selem t)))
-      (struct-type? t)
-      (assoc t :struct
-             (reduce-kv (fn [m k v] (assoc m k (ground state v))) {} (sfields t)))
-      (union-type? t) (union-of (map #(ground state %) (umembers t)))
-      (arrow-type? t)
-      (assoc t :arrow (mapv #(ground state %) (:arrow t))
-               :ret (ground state (:ret t))
-               :requires (map-requirements #(ground state %) (:requires t)))
-      :else t)))
+    (if (var-type? t) :any (map-type (fn [part] (ground state part)) t))))
 
 (defn generalize [state env t]
   (let [env-vars (free-vars-union state (vals env))
@@ -159,16 +140,5 @@
   (let [replacements (reduce (fn [m id] (assoc m id (fresh-var state)))
                              {} (:forall scheme))]
     (letfn [(walk [t]
-              (cond
-                (var-type? t) (get replacements (:var t) t)
-                (vec-type? t) (mk-vec (walk (velem t)))
-                (set-type? t) (mk-set (walk (selem t)))
-                (struct-type? t)
-                (assoc t :struct
-                       (reduce-kv (fn [m k v] (assoc m k (walk v))) {} (sfields t)))
-                (union-type? t) (union-of (map walk (umembers t)))
-                (arrow-type? t)
-                (assoc t :arrow (mapv walk (:arrow t)) :ret (walk (:ret t))
-                         :requires (map-requirements walk (:requires t)))
-                :else t))]
+              (if (var-type? t) (get replacements (:var t) t) (map-type walk t)))]
       (walk (:type scheme)))))

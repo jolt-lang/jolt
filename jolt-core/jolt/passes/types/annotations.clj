@@ -20,8 +20,7 @@
 
 ;; The Chez primitive a clojure.core call over PROVEN-string operands lowers to,
 ;; or nil for "keep the generic call". This is the collection lattice reaching an
-;; emit site: until now :str/:vec/:phm were computed and then read by nothing but
-;; the checker, and only :struct ever changed what was emitted.
+;; emit site.
 ;;
 ;; count on a string: jolt-count runs four failed type tests (pvec/pmap/pset)
 ;; before it reaches its string? arm. str on strings: a var-deref, a jolt-invoke

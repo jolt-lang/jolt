@@ -5,130 +5,53 @@
   passes wrap around a hinted arity. Pure over types and IR — the inference walk
   (jolt.passes.types) consults these; they never recurse into it."
   (:require [jolt.ir :refer [map-ir-children]]
-            [jolt.passes.types.lattice :refer
-             [union-type? umembers nilable? strip-nilable decl-of type-depth
-              subtract-type bottom?]]
-            [jolt.passes.fold :refer [type-test-preds test-facts]]
+            [jolt.passes.types.kinds :as k]
+            [jolt.passes.types.lattice :refer [kinds-of restrict type-depth]]
+            [jolt.passes.fold :refer [test-facts]]
             [jolt.passes.types.constraint :refer [var-type?]]
-            [jolt.passes.types.records :refer [record-type-from-entry record-t?]]))
+            [jolt.passes.types.records :refer [record-type-from-entry]]))
 
-;; Predicate folding: a type predicate whose argument's type is
-;; PROVEN folds to a compile-time boolean. Only the precise tags are folded —
-;; :num/:str/:kw mean exactly that scalar, and a record carries its defrecord
-;; :type tag. NOT folded: vector?/set?/map?, because the :vec tag conflates a
-;; real vector with a range/seq (so vector? could be wrong) — left for when the
-;; lattice distinguishes them. :any and :truthy carry no structural info (a
-;; value known only non-nil could be any concrete type), so every predicate is
-;; unknown on them. nil?/some? fold because every concrete type here is
-;; provably non-nil.
-;;
-;; record? and seq? on a struct ask WHICH kind of struct: a deftype has a shape
-;; too, and is no record; it may also implement ISeq. Both fold only for a type
-;; DEFREC? (the shape registry's :record flag) says is a defrecord — which is
-;; never a seq, so the (if (seq? m) … m) map destructuring opens with folds away
-;; and the field reads after it stay slot reads.
-(def fold-preds
-  #{"number?" "string?" "keyword?" "record?" "nil?" "some?" "seq?"})
-(declare pred-on)
-;; a type no predicate can be proven on: no structural info (:any/:truthy), a
-;; DECLARED ^String/^Keyword (the value may be anything), a nilable struct (it
-;; might be nil — nil?/some?/record? can't be proven, so the runtime guard must
-;; stay; this is what makes the narrowing sound), or no value at all.
-(defn- unprovable-type? [t]
-  (or (= t :any) (= t :truthy) (some? (decl-of t)) (nilable? t)
-      (var-type? t) (bottom? t)))
-;; a bounded scalar union folds only when every member agrees
-(defn- pred-on-union [pname t defrec?]
-  (let [vs (map (fn [m] (pred-on pname m defrec?)) (umembers t))]
-    (if (and (seq vs) (not (nil? (first vs))) (apply = vs)) (first vs) nil)))
-(defn- defrec-t? [t defrec?] (and (record-t? t) (defrec? (get t :type))))
-;; the case table for a concrete, provably non-nil type
-(defn- pred-on-concrete [pname t defrec?]
-  (case pname
-    "number?"  (or (= t :num) (= t :double))
-    "string?"  (= t :str)
-    "keyword?" (= t :kw)
-    "record?"  (defrec-t? t defrec?)
-    ;; a defrecord or a scalar is never a seq; anything else may be one
-    "seq?"     (when (or (= t :num) (= t :double) (= t :str) (= t :kw)
-                         (defrec-t? t defrec?))
-                 false)
-    "nil?"     false
-    "some?"    true
-    nil))
-(defn pred-on [pname t defrec?]
-  (cond
-    (unprovable-type? t) nil
-    ;; a provably-nil operand (a nil const initializer reaches the case table
-    ;; because :any/:truthy/nilable?/union? all miss it): nil? is true, some? and
-    ;; every type predicate are false. Without this arm the case table below folds
-    ;; nil?->false / some?->true — the wrong constants, since it assumes every
-    ;; concrete type is non-nil.
-    (= t :nil) (= pname "nil?")
-    (union-type? t) (pred-on-union pname t defrec?)
-    :else (pred-on-concrete pname t defrec?)))
-;; Is TAG (a struct's :type) a defrecord? Read off the shape registry, so a tag
-;; with no shape — or one whose shape predates the flag — answers false, which
-;; only declines to fold.
-(defn defrec-tag-fn [env]
-  (let [shapes (get env :record-shapes)]
-    (fn [tag] (boolean (some (fn [e] (let [s (val e)] (and (= tag (get s :type)) (get s :record))))
-                             shapes)))))
+(defn pred-on
+  "What the core type predicate PNAME (jolt.passes.types.kinds predicates) answers of
+  a value of type T: true or false when T's kinds settle it, else nil."
+  [pname t]
+  (when-let [[yes no] (get k/predicates pname)]
+    (let [ks (kinds-of t)]
+      (cond (zero? ks) nil
+            (not (k/overlap? ks no)) true
+            (not (k/overlap? ks yes)) false
+            :else nil))))
 ;; Side-effect-free node whose evaluation can be dropped when its predicate
 ;; folds away (a wider purity analysis can broaden this later).
 (defn pure-node? [n] (let [op (get n :op)] (or (= op :const) (= op :local))))
 
-;; Flow-sensitive nil narrowing: in (if (some? x) ..) / (if x ..) / (if (nil? x) ..)
-;; a nilable local x is proven non-nil in one branch. Struct field reads then
-;; bare-index and unbox; scalar/container uses can specialize on the restored base.
-;; Only a nilable local narrows — nothing else changes.
-(defn- test-local [test pred-name]
-  (when (= :invoke (get test :op))
-    (let [f (get test :fn) args (get test :args)]
-      (when (and (= :var (get f :op)) (= "clojure.core" (get f :ns))
-                 (= pred-name (get f :name))
-                 (= 1 (count args)) (= :local (get (nth args 0) :op)))
-        (get (nth args 0) :name)))))
-;; a type test narrows a local whose type says nothing it would contradict: no
-;; structural info, a declared hint, a scalar union, or :num tested by double?
-(defn- narrowable? [cur t]
-  (or (nil? cur) (= cur :any) (= cur :truthy) (some? (decl-of cur)) (union-type? cur)
-      (and (= cur :num) (= t :double))
-      ;; a type test on a nilable scalar/container proves the tested type (and
-      ;; non-nil) in the then branch, e.g. (if (string? s) ...) on str-or-nil.
-      (nilable? cur)
-      (var-type? cur)))
-;; What a local is where (PRED x) held. The value passed the test, so it IS of
-;; the tested type: a narrowable type becomes it outright. A nilable type whose
-;; base already settles the test only loses its nil arm, as (number? x) on a
-;; double-or-nil leaves a double. A union member is not filtered: :num may be a
-;; double and :truthy may be anything non-nil, so (double? x) on a num-or-string
-;; is :double, never "nothing".
-(defn- positive-type [cur pname target]
-  (cond
-    (and (nilable? cur) (pred-on pname (strip-nilable cur) (constantly false))) (strip-nilable cur)
-    (narrowable? cur target) target
-    :else cur))
+;; Flow-sensitive narrowing: a branch of an `if` knows how its test came out, and so
+;; what kinds the locals it asked about can be there. A nilable record then
+;; bare-indexes its field reads and a double unboxes.
 
-;; TENV refined by knowing TEST came out TRUTHY? (true or false): each type test
-;; that says of a local (fold/test-facts) narrows it, positively (positive-type) or
-;; by removing the tested type from it (subtract-type). nil when that outcome is
-;; impossible: the test is one the predicate fold settles (pred-on) the other way,
-;; so the branch never runs.
+;; The kinds a user's type can be, which every test but one for a scalar allows.
+(def ^:private open-kinds (k/mask :record :object))
+(def ^:private fn-kind (k/mask :fn))
+;; A value of type CUR where a test proved it of the kinds in MASK, or nil when no
+;; value of CUR is. A local fn is known by its summary, which no test adds to. A type
+;; variable stands for what each caller passes, which says more than what a test
+;; rules out: it gives way only to a scalar.
+(defn- after-test [cur mask]
+  (cond (:fn-scheme cur) (when (k/overlap? mask fn-kind) cur)
+        (and (var-type? cur) (k/overlap? mask open-kinds)) cur
+        :else (restrict cur mask)))
+
+;; TENV refined by knowing TEST came out TRUTHY? (true or false), or nil when it
+;; never does, so that branch never runs.
 (defn- refine-test [test tenv truthy?]
-  (reduce (fn [te [local pname held?]]
+  (reduce (fn [te [local mask]]
             (when te
-              (let [cur (get te local)
-                    target (get type-test-preds pname)
-                    settled (pred-on pname cur (constantly false))
-                    t (if held? (positive-type cur pname target) (subtract-type cur target))]
-                (cond (and (some? settled) (not= settled held?)) nil
+              (let [cur (get te local :any) t (after-test cur mask)]
+                (cond (nil? t) nil
                       (= t cur) te
                       :else (assoc te local t)))))
           tenv (test-facts test truthy?)))
 
-(defn- narrow-nonnil [tenv nm]
-  (let [t (get tenv nm)] (if (nilable? t) (assoc tenv nm (strip-nilable t)) tenv)))
 ;; --- declared ^Record params ------------------------------------------------
 ;; A ^Record hint the program wrote (:uphints) is a declaration, not a proof:
 ;; Clojure's (:x p), record? and nil? look at the value whatever p is hinted, and
@@ -198,29 +121,20 @@
                    (get node :arities) (get orig :arities)))
       node)))
 
-;; [then-tenv else-tenv] for an `if` whose test narrows a nilable local, is a
-;; declared-record guard (each tested local is that record in the then-branch),
-;; or type-tests locals (refine-test, both branches). A branch the test proves
-;; never runs gets nil.
-(declare if-narrow-nil)
-(defn if-narrow [test tenv env]
-  (let [r (if-narrow-nil test tenv env)]
-    [(refine-test test (nth r 0) true)
-     (refine-test test (nth r 1) false)]))
-(defn- if-narrow-nil [test tenv env]
-  (let [somev (test-local test "some?")
-        nilv (test-local test "nil?")
-        rg (rec-guard-pairs test)]
-    (cond
-      (= :local (get test :op)) [(narrow-nonnil tenv (get test :name)) tenv]
-      somev [(narrow-nonnil tenv somev) tenv]
-      nilv [tenv (narrow-nonnil tenv nilv)]
-      rg (let [shapes (get env :record-shapes)]
-           [(reduce (fn [te g]
-                      (let [x (nth g 0) ck (nth g 2) ent (get shapes ck)]
-                        (if (and ent (= :local (get x :op)))
-                          (assoc te (get x :name) (record-type-from-entry ent ck type-depth shapes))
-                          te)))
-                    tenv rg)
-            tenv])
-      :else [tenv tenv])))
+;; TENV where the declared-record guard RG (rec-guard-pairs) held: each local it
+;; tests is that record.
+(defn- guarded-tenv [rg tenv shapes]
+  (reduce (fn [te g]
+            (let [x (nth g 0) ck (nth g 2) ent (get shapes ck)]
+              (if (and ent (= :local (get x :op)))
+                (assoc te (get x :name) (record-type-from-entry ent ck type-depth shapes))
+                te)))
+          tenv rg))
+
+(defn if-narrow
+  "[then-tenv else-tenv] for an `if` on TEST: TENV with what each outcome says of the
+  locals the test asks about, or nil for a branch that never runs."
+  [test tenv env]
+  (if-let [rg (rec-guard-pairs test)]
+    [(guarded-tenv rg tenv (get env :record-shapes)) tenv]
+    [(refine-test test tenv true) (refine-test test tenv false)]))

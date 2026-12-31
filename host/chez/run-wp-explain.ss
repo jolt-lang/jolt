@@ -55,7 +55,7 @@
           "(def again (fn [b] b))"))
 (has e1 "  fn user/typed" "    param a: :double" "    param b: :str" "  fn user/use-typed")
 (gate-check "each fn is listed once" (count-sub e1 "  fn user/typed\n") 1)
-(has e1 "  fn user/mixed" "    param x: untyped" "      conflicting types reach it:")
+(has e1 "  fn user/mixed" "    param x: :double or :map" "      conflicting types reach it:")
 (gate-check "a conflict lists each call, its place and the type it passes"
             (and (gate-sub? e1 "user/use-map at <source>:1:") (gate-sub? e1 "passes {:a :num}")
                  (gate-sub? e1 "user/use-num at <source>:1:") (gate-sub? e1 "passes :double"))

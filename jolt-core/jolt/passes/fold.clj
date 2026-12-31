@@ -5,16 +5,8 @@
   seed primitives only — it loads with the compiler namespaces, before the later
   core tiers."
   (:require [jolt.ir :refer [map-ir-children]]
-            [jolt.op-registry :as op-registry]))
-
-;; Case-based narrowing (Baker, "The Nimble Type Inferencer", §4.1): a type test
-;; on a local proves that local's type in the branch the test guards, so a fn
-;; that dispatches by hand, (if (double? x) (* x x) ...), gets a specialized arm.
-;; Each predicate here answers true for exactly one lattice type: double? is
-;; flonum? on the host, string?/keyword?/number? are the scalar tags' own tests.
-;; float? is absent (it also accepts a jfloat, which is not a flonum), and so are
-;; int?/integer?, which accept bignums a :long op would overflow on.
-(def type-test-preds {"double?" :double "string?" :str "keyword?" :kw "number?" :num})
+            [jolt.op-registry :as op-registry]
+            [jolt.passes.types.kinds :as k]))
 
 (defn boolean-let
   "An `and`/`or` the macro expanded, as [kind temp a b], or nil: (let* [g a] (if g
@@ -37,19 +29,24 @@
                (= 1 (count (get test :args))))
       (get f :name))))
 
+;; Case-based narrowing (Baker, "The Nimble Type Inferencer", §4.1): a type test
+;; on a local proves the local's kinds in the branch the test guards, so a fn that
+;; dispatches by hand, (if (double? x) (* x x) ...), gets a specialized arm.
 (defn test-facts
-  "What TEST coming out TRUTHY? (true or false) says of the locals it type-tests,
-  as [[local pred-name held?] ...] in the order the tests ran. `not` flips, and a
-  true `and` or a false `or` says what each of its parts does. The second part is
-  in the scope of the macro's temp, so a test of that name there is of the temp,
-  not of a local of the same name outside."
+  "What TEST coming out TRUTHY? (true or false) says of the locals it asks about, as
+  [[local mask] ...] in the order the tests ran: that local is of one of the kinds in
+  MASK (jolt.passes.types.kinds). `not` flips, and a true `and` or a false `or` says
+  what each of its parts does. The second part is in the scope of the macro's temp,
+  so a test of that name there is of the temp, not of a local of the same name
+  outside."
   [test truthy?]
-  (let [pred (core-pred test) arg (when pred (nth (get test :args) 0))]
+  (let [pred (core-pred test) arg (when pred (nth (get test :args) 0))
+        known (get k/predicates pred)]
     (cond
-      (and (contains? type-test-preds pred) (= :local (get arg :op)))
-      [[(get arg :name) pred truthy?]]
-
+      (= :local (get test :op)) [[(get test :name) (if truthy? k/truthy k/falsy)]]
+      (and known (= :local (get arg :op))) [[(get arg :name) (nth known (if truthy? 0 1))]]
       (= pred "not") (test-facts arg (not truthy?))
+      (= pred "boolean") (test-facts arg truthy?)
 
       :else
       (let [bl (when-not pred (boolean-let test))]
