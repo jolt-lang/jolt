@@ -51,10 +51,10 @@
 (define (jolt-validate-with vf v)
   (unless (jolt-nil? vf)
     (when (jolt-not
-           (guard (e ((jolt-checked-exception? (jolt-unwrap-throw e))
-                      (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
-                                                       "Invalid reference state"
-                                                       (jolt-unwrap-throw e)))))
+           (jolt-catch-when (e ((jolt-checked-exception? (jolt-unwrap-throw e))
+                                (jolt-throw (jolt-host-throwable "java.lang.IllegalStateException"
+                                                                 "Invalid reference state"
+                                                                 (jolt-unwrap-throw e)))))
              (jolt-invoke1 vf v)))
       (jolt-iref-state-throw))))
 

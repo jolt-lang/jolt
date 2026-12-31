@@ -3927,15 +3927,16 @@
       (let ((pv (lambda (k) (cadr (assq k params))))
             (use (bld-profile-use)))
         (when use (bld-profile-check! use src))
-        (guard (e ((and use (not (bld-profile-error? e)))
-                   ;; Chez raises when the blocks do not line up, which the
-                   ;; checksum test cannot see: the same text compiled under
-                   ;; other parameters (a --profile-gen release build used by an
-                   ;; --opt one)
-                   (bld-profile-fail! use src
-                     (string-append "its blocks do not line up with the profile's ("
-                                    (if (message-condition? e) (condition-message e) "compile failed")
-                                    "); build with --profile-gen in the same mode as this build"))))
+        (jolt-catch-when
+            (e ((and use (not (bld-profile-error? e)))
+                ;; Chez raises when the blocks do not line up, which the
+                ;; checksum test cannot see: the same text compiled under
+                ;; other parameters (a --profile-gen release build used by an
+                ;; --opt one)
+                (bld-profile-fail! use src
+                  (string-append "its blocks do not line up with the profile's ("
+                                 (if (message-condition? e) (condition-message e) "compile failed")
+                                 "); build with --profile-gen in the same mode as this build"))))
           (sa-compile-file src so
             `((optimize . ,(pv 'optimize-level))
               (inspector-info . ,(pv 'generate-inspector-information))

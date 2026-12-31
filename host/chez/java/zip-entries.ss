@@ -484,7 +484,7 @@
 ;; ZipException; JDK 21 reads it, and known-divergences.edn lists that.
 (define (zipin-read-loc z st)
   (let ((tmp (zipin-tmpbuf st)))
-    (and (guard (e ((zip-thrown? e "EOFException") #f))
+    (and (jolt-catch-when (e ((zip-thrown? e "EOFException") #f))
            (zipin-read-fully z tmp 0 zip-lochdr)
            #t)
          (= (zip-get32 tmp 0) zip-locsig)

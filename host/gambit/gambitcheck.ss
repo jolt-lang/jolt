@@ -346,7 +346,21 @@
   (check "condition? on non-error" (condition? 42) #f)
   (check "message-condition? on non-error" (message-condition? 42) #f)
   (check "condition-message on non-error -> #f" (condition-message 42) #f)
-  (check "condition-irritants on non-error -> '()" (condition-irritants 42) '()))
+  (check "condition-irritants on non-error -> '()" (condition-irritants 42) '())
+  ;; a handler that raises, or passes its exception on, reaches the one outside it
+  (let ((calls 0))
+    (define (seen raise-on)
+      (set! calls 0)
+      (call/cc
+        (lambda (k)
+          (guard (e (#t (list e calls)))
+            (with-exception-handler
+              (lambda (e)
+                (set! calls (+ calls 1))
+                (if (> calls 3) (k 'called-itself) (raise-on e)))
+              (lambda () (raise 'x)))))))
+    (check "a handler's own raise goes to the handler outside" (seen (lambda (e) (raise (list 'from e)))) '((from x) 1))
+    (check "raise-continuable in a handler goes to the handler outside" (seen raise-continuable) '(x 1))))
 
 (define (test-threads)
   (printf "== thread mappings ==\n")
