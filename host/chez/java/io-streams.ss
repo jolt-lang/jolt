@@ -5289,7 +5289,7 @@
 ;; whether the caller has already found nothing to do and waited.
 (define (pipe-check-connected! p)
   (unless (jpipe-connected? p) (io-throw "Pipe not connected")))
-(define (pipe-thread-ended? t) (and t (not (jthread-alive? (jhost-state t)))))
+(define (pipe-thread-ended? t) (and t (jthread-gone? (jhost-state t))))
 (define (pipe-check-readable! p waited?)
   (pipe-check-connected! p)
   (when (jpipe-rclosed? p) (io-throw "Pipe closed"))
