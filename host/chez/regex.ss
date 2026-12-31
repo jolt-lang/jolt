@@ -251,8 +251,8 @@
 (define (condition-message-of e)
   (if (and (condition? e) (message-condition? e)) (condition-message e) "Unsupported pattern"))
 
-;; Each regex-cache entry is a 5-slot vector:
-;;   #(irx-or-#f sre backtrack? search-plan-or-#f anchored-irx-or-#f)
+;; Each regex-cache entry is a 6-slot vector:
+;;   #(irx-or-#f sre backtrack? search-plan-or-#f anchored-irx-or-#f flags)
 ;; Slots 0 and 4 are filled lazily once by regex-entry-irx under regex-cache-mutex;
 ;; slot 3 is filled lazily once by regex-compiled-search-plan.
 ;; The HIT is read without the mutex and only a miss takes it, then
@@ -268,10 +268,10 @@
       (jolt-with-mutex regex-cache-mutex
         (or (hashtable-ref regex-cache source #f)
             (let ((entry (guard (e (#t (regex-syntax-error source e)))
-                           (let ((sre (java-pattern->sre source)))
+                           (let-values (((sre flags) (java-pattern-parse source)))
                              (vector #f sre
                                      (or (sre-has-group? sre) (sre-linear-backtrack? sre))
-                                     #f #f)))))
+                                     #f #f (flags->bits flags))))))
               (hashtable-set! regex-cache source (jolt-published entry))
               entry)))))
 
@@ -517,31 +517,11 @@
     (make-matcher-t (regex-t-irx (jolt-re-pattern re)) s 0 #f 0 (string-length s) #f #f)))
 (define (jolt-matcher? x) (matcher-t? x))
 
-;; java.util.regex.Pattern.flags(). jolt compiles a pattern from its source alone,
-;; so the flags it carries are the ones written inline at the front — (?i), (?is)
-;; and friends. Values are the Pattern constants, so a caller comparing against
-;; Pattern/CASE_INSENSITIVE sees what it expects. A flag set later in the pattern
-;; is scoped to that group on the JVM too, so it correctly doesn't count here.
-(define (rx-inline-flags src)
-  (let ((n (string-length src)))
-    (if (or (fx<? n 3)
-            (not (char=? (string-ref src 0) #\())
-            (not (char=? (string-ref src 1) #\?)))
-        0
-        (let loop ((i 2) (acc 0))
-          (if (fx>=? i n)
-              0                                  ; unterminated: not a flag group
-              (let ((c (string-ref src i)))
-                (case c
-                  ((#\)) acc)
-                  ((#\i) (loop (fx+ i 1) (fxlogor acc 2)))    ; CASE_INSENSITIVE
-                  ((#\x) (loop (fx+ i 1) (fxlogor acc 4)))    ; COMMENTS
-                  ((#\m) (loop (fx+ i 1) (fxlogor acc 8)))    ; MULTILINE
-                  ((#\s) (loop (fx+ i 1) (fxlogor acc 32)))   ; DOTALL
-                  ((#\u) (loop (fx+ i 1) (fxlogor acc 64)))   ; UNICODE_CASE
-                  ((#\d) (loop (fx+ i 1) (fxlogor acc 1)))    ; UNIX_LINES
-                  ((#\U) (loop (fx+ i 1) (fxlogor acc 256)))  ; UNICODE_CHARACTER_CLASS
-                  (else 0))))))))                ; (?:, (?=, a flag we don't model
+;; java.util.regex.Pattern.flags(): what the pattern's own (?…) groups have set where
+;; it ends. A pattern is compiled from its source alone, so the flags Pattern/compile
+;; was given are among them (pattern-flags-source writes them as a group), LITERAL
+;; excepted, which has no letter.
+(define (rx-flags re) (vector-ref (regex-parsed-entry (regex-t-source re)) 5))
 
 ;; re-find: stateless over (re s), or stateful over a matcher (advance + remember).
 (define jolt-re-find
@@ -555,18 +535,8 @@
            (rx-find-with-plan (regex-t-search-plan pat) str))))
     ((m)
      (rx-check-matcher m "find()")
-     (let* ((end (matcher-t-rend m))
-            (start (matcher-t-pos m))
-            (mm (and (<= start end) (matcher-search! m start))))
-       (if mm
-           (let ((ms (irregex-match-start-index mm 0))
-                 (e (irregex-match-end-index mm 0)))
-             (matcher-t-last-set! m mm)
-             ;; advance past this match: to its end, or one past a zero-width match
-             ;; (which may sit past the search origin, e.g. a lookahead/boundary).
-             (matcher-t-pos-set! m (if (> e ms) e (+ e 1)))
-             (irx-result mm))
-           (begin (matcher-t-last-set! m #f) jolt-nil))))))
+     (let ((mm (matcher-find! m)))
+       (if mm (irx-result mm) jolt-nil)))))
 
 ;; re-groups: the groups of the matcher's last successful find. Throws when no
 ;; match has succeeded, Clojure's IllegalStateException "No match found" from
@@ -676,11 +646,21 @@
 ;; at 0 the search finds that one. On success the find cursor moves to the match
 ;; end, so a following .find continues after it the way the JVM's does.
 ;; (instaparse's regexp terminal is .lookingAt + .group.)
+;; The next search starts at this match's end, or one past a zero-width match (which
+;; may sit past the search origin, e.g. a lookahead or a boundary).
 (define (matcher-note-match! m mm)
   (matcher-t-last-set! m mm)
   (let ((ms (irregex-match-start-index mm 0)) (e (irregex-match-end-index mm 0)))
     (matcher-t-pos-set! m (if (> e ms) e (+ e 1))))
   #t)
+;; The next match, remembered: the match vector, or #f. .find answers whether there is
+;; one, re-find over a matcher what it matched.
+(define (matcher-find! m)
+  (let* ((start (matcher-t-pos m))
+         (mm (and (<= start (matcher-t-rend m)) (matcher-search! m start))))
+    (if mm (matcher-note-match! m mm) (matcher-t-last-set! m #f))
+    mm))
+(define (jolt-matcher-find m) (and (matcher-find! m) #t))
 (define (jolt-matcher-looking-at m)
   (let* ((origin (matcher-t-rstart m))
          (mm (matcher-search! m origin)))
@@ -708,7 +688,7 @@
       (jolt-throw (jolt-host-throwable "java.lang.IndexOutOfBoundsException" "Illegal start index")))
     (matcher-reset! m)
     (matcher-t-pos-set! m i)
-    (not (jolt-nil? (jolt-re-find m)))))
+    (jolt-matcher-find m)))
 ;; .region(start, end): confine every subsequent match to [start, end). Resets
 ;; first, as the JVM does, so a region also clears the last match and puts the
 ;; scan cursor at the region start.
@@ -2056,7 +2036,8 @@
        (let ((out (open-output-string)))
          (let loop ((i start))
            (if (fx>=? i end)
-               (get-output-string out)
+               (let ((text (get-output-string out)))       ; "" from \Q\E
+                 (and (fx>? (string-length text) 0) text))
                (let ((c (string-ref src i)))
                  (cond
                    ((memv c '(#\. #\* #\+ #\? #\[ #\] #\( #\) #\{ #\} #\| #\^ #\$)) #f)
@@ -2068,9 +2049,17 @@
                              ((char=? e #\r) (write-char #\return out) (loop (fx+ i 2)))
                              ((char=? e #\t) (write-char #\tab out) (loop (fx+ i 2)))
                              ((char=? e #\f) (write-char #\page out) (loop (fx+ i 2)))
+                             ;; \Q quotes up to \E or the end (Pattern/quote)
+                             ((char=? e #\Q)
+                              (let quoted ((i (fx+ i 2)))
+                                (cond ((fx>=? i end) (loop i))
+                                      ((and (char=? (string-ref src i) #\\) (fx<? (fx+ i 1) end)
+                                            (char=? (string-ref src (fx+ i 1)) #\E))
+                                       (loop (fx+ i 2)))
+                                      (else (write-char (string-ref src i) out) (quoted (fx+ i 1))))))
                              ;; a quoted punctuation character stands for itself;
                              ;; a quoted LETTER or DIGIT is a class or a back
-                             ;; reference (\d \w \s \b \Q \p \1), never a literal
+                             ;; reference (\d \w \s \b \p \1), never a literal
                              ((and (char>? e #\space) (char<=? e #\~)
                                    (not (char-alphabetic? e)) (not (char-numeric? e)))
                               (write-char e out) (loop (fx+ i 2)))
@@ -2327,6 +2316,7 @@
   (cond
     ((string? replacement) (expand-dollar replacement m))
     ((procedure? replacement) (fn-replacement (jolt-invoke replacement (irx-result m))))
+    ((jolt-nil? replacement) (replacement-string replacement))
     (else (jolt-str-render-one replacement))))
 
 ;; clojure.string/replace quotes what a fn answers, which takes a String alone.
@@ -2387,32 +2377,44 @@
                     (loop (if (fx=? me ms) (fx+ me 1) me) me acc2 me)
                     (strings-append (reverse (cons (substring s me len) acc2)))))))))))
 
-;; Matcher.replaceAll / .replaceFirst: substitute every match in the region (or
-;; just the first), expanding $N in the replacement, then leave the matcher
-;; reset with no match — the JVM's post-state. The region confines where matches
-;; are sought; the whole input is returned with the region's replacements.
+;; Matcher.replaceAll / .replaceFirst as the JDK writes them: a reset, which drops a
+;; region too, then find after find. The matcher stays where the last find left it, so
+;; a .find after .replaceFirst goes on behind the match. After .replaceAll of a string,
+;; which reads nothing off the matcher, it stands behind the text.
 (define (jolt-matcher-replace m replacement all?)
-  (let* ((s (matcher-t-str m))
-         (irx (matcher-t-irx m))
-         (len (string-length s))
-         (a (matcher-t-rstart m))
-         (b (matcher-t-rend m)))
-    (let loop ((pos a) (last a) (acc '()) (prev #f))
-      (let ((mm (and (fx<=? pos b) (irx-search-from irx s pos a b prev))))
-        (if (not mm)
-            (begin
-              (matcher-reset! m)
-              (strings-append (reverse (cons (substring s last len) acc))))
-            (let ((ms (irregex-match-start-index mm 0))
-                  (me (irregex-match-end-index mm 0)))
-              (let ((acc2 (cons (expand-dollar replacement mm)
-                                (cons (substring s last ms) acc))))
-                ;; same zero-width advance rule as re-replace/re-seq/.find
-                (if all?
-                    (loop (if (fx=? me ms) (fx+ me 1) me) me acc2 me)
-                    (begin
-                      (matcher-reset! m)
-                      (strings-append (reverse (cons (substring s me len) acc2))))))))))))
+  (unless all? (replacement-given replacement))
+  (matcher-reset! m)
+  (let ((s (matcher-t-str m)))
+    (if (and all? (string? replacement))
+        (let ((r (re-replace (matcher-t-irx m) s replacement #t)))
+          (matcher-t-pos-set! m (fx+ (string-length s) 1))
+          r)
+        (let loop ((last 0) (acc '()))
+          (let ((mm (and (or all? (null? acc)) (matcher-find! m))))
+            (cond
+              (mm (let* ((ms (irregex-match-start-index mm 0)) (me (irregex-match-end-index mm 0))
+                         (text (expand-dollar (matcher-replacement m replacement mm) mm)))
+                    (loop me (cons text (cons (substring s last ms) acc)))))
+              ((null? acc) s)
+              (else (strings-append (reverse (cons (substring s last (string-length s)) acc))))))))))
+;; REPLACEMENT for the match MM of matcher M: itself, or what a Function answers for
+;; the match, which it reads off the matcher and may not move on.
+(define (matcher-replacement m replacement mm)
+  (if (or (string? replacement) (jolt-nil? replacement))
+      (replacement-string replacement)
+      (let* ((pos (matcher-t-pos m)) (r (jolt-fi-call replacement "apply" m)))
+        (unless (and (eq? (matcher-t-last m) mm) (eqv? (matcher-t-pos m) pos))
+          (throw-jvm 'ConcurrentModificationException jolt-nil))
+        (replacement-string r))))
+(define (replacement-string r)
+  (if (string? r)
+      r
+      (jolt-cast-throw r "java.lang.String" (jolt-null-invoke "String.length()" "replacement"))))
+;; replaceFirst refuses a null before it looks for a match, replaceAll at the first one
+(define (replacement-given replacement)
+  (if (jolt-nil? replacement)
+      (throw-jvm 'NullPointerException "replacement")
+      replacement))
 
 ;; A regex that is really a literal, replaced by a string that is really a
 ;; literal, is a plain search-and-replace — the same recognition split uses.

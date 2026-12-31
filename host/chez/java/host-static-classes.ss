@@ -4060,14 +4060,16 @@
 ;; ---- java.util.regex.Pattern ------------------------------------------------
 ;; Pattern/compile returns a jolt-regex value (regex-t), so str/replace, re-find,
 ;; .split etc. accept it transparently.
+;; Pattern.quote: \Q…\E around s. A \E inside s would end the quote early, so it is
+;; spelled \E (end) \\E (a literal backslash-E) \Q (resume).
 (define (pattern-quote s)
-  (let ((meta "\\.[]{}()*+-?^$|&") (s (jolt-str-piece s)) (out '()))
-    (let loop ((i 0))
-      (if (= i (string-length s)) (list->string (reverse out))
-          (let ((c (string-ref s i)))
-            (when (memv c (string->list meta)) (set! out (cons #\\ out)))
-            (set! out (cons c out))
-            (loop (+ i 1)))))))
+  (let loop ((i 0) (start 0) (parts (list "\\Q")))
+    (cond ((>= (+ i 1) (string-length s))
+           (apply string-append
+                  (reverse (cons "\\E" (cons (substring s start (string-length s)) parts)))))
+          ((and (char=? (string-ref s i) #\\) (char=? (string-ref s (+ i 1)) #\E))
+           (loop (+ i 2) (+ i 2) (cons "\\E\\\\E\\Q" (cons (substring s start i) parts))))
+          (else (loop (+ i 1) start parts)))))
 ;; The flag constants, as the JVM ints (java.util.regex.Pattern). They are exact
 ;; integers: a library builds a flags word with bit-or, which a flonum refused.
 (define pattern-flag-bits
@@ -4077,44 +4079,54 @@
 ;; A regex-t carries its source and nothing else (the layout travels raw in
 ;; images, so it is frozen), so a flags word compiles as the equivalent inline
 ;; (?…) group, which the translator reads and .flags reads back. LITERAL has no
-;; inline spelling: the source is \Q-quoted instead, the way Pattern.quote
-;; spells a literal (a \E inside it is closed and reopened around). CANON_EQ
+;; inline spelling: the source is quoted instead, as Pattern.quote does. CANON_EQ
 ;; has no effect here.
 (define pattern-flag-letters
   '((1 . #\d) (2 . #\i) (4 . #\x) (8 . #\m) (32 . #\s) (64 . #\u) (256 . #\U)))
+(define (pattern-check-flags flags)
+  (unless (<= 0 flags 511)
+    (throw-jvm 'IllegalArgumentException
+               (string-append "Unknown flag 0x"
+                              (string-downcase (number->string (bitwise-and flags #xffffffff) 16)))))
+  flags)
 (define (pattern-flags-source s flags)
-  (let* ((flags (jnum->exact flags))
+  (let* ((flags (pattern-check-flags (jnum->exact flags)))
          (on? (lambda (bit) (= (bitwise-and flags bit) bit)))
          (letters (apply string-append
                          (map (lambda (e) (if (on? (car e)) (string (cdr e)) ""))
                               pattern-flag-letters)))
-         (body (if (on? 16) (pattern-literal-quote s) s)))
+         (body (if (on? 16) (pattern-quote s) s)))
     (if (string=? letters "")
         body
         (string-append "(?" letters ")" body))))
-(define (pattern-literal-quote s)
-  ;; \Q…\E around s. A \E inside s would end the quote early, so it is spelled
-  ;; \E (end) \\E (a literal backslash-E) \Q (resume), as Pattern.quote does.
-  (let loop ((i 0) (start 0) (parts (list "\\Q")))
-    (cond ((>= (+ i 1) (string-length s))
-           (apply string-append
-                  (reverse (cons "\\E" (cons (substring s start (string-length s)) parts)))))
-          ((and (char=? (string-ref s i) #\\) (char=? (string-ref s (+ i 1)) #\E))
-           (loop (+ i 2) (+ i 2) (cons "\\E\\\\E\\Q" (cons (substring s start i) parts))))
-          (else (loop (+ i 1) start parts)))))
-;; the one Pattern statics block (compile / quote / the flag constants). nio-file
-;; and host-static-methods used to register competing compile/quote members that
-;; last-wins clobbered; this is now the single source.
-(let ((pattern-statics
-       (append
-        (list (cons "compile" (lambda (s . flags)
-                                (if (pair? flags)
-                                    (jolt-regex (pattern-flags-source s (car flags)))
-                                    (jolt-regex s))))
-              (cons "quote" (lambda (s) (pattern-quote s))))
-        pattern-flag-bits)))
-  (register-class-statics! "Pattern" pattern-statics)
-  (register-class-statics! "java.util.regex.Pattern" pattern-statics))
+;; A String parameter of the Pattern and Matcher statics; METHOD on VAR is what a
+;; null fails at.
+(define (regex-string-arg s method var)
+  (if (string? s) s (jolt-cast-throw s "java.lang.String" (jolt-null-invoke method var))))
+(define pattern-compile
+  (case-lambda
+    ((s) (jolt-regex (regex-string-arg s "String.isEmpty()" "this.pattern")))
+    ((s flags) (jolt-regex (pattern-flags-source (regex-string-arg s "String.isEmpty()" "this.pattern")
+                                                 flags)))))
+;; Matcher.quoteReplacement: s with a backslash before each \ and $
+(define (matcher-quote-replacement s)
+  (if (or (string-has-char? s #\\) (string-has-char? s #\$))
+      (let ((out (open-output-string)))
+        (string-for-each (lambda (c)
+                           (when (memv c '(#\\ #\$)) (write-char #\\ out))
+                           (write-char c out))
+                         s)
+        (get-output-string out))
+      s))
+(register-class-statics! "java.util.regex.Pattern"
+  (append
+    (list (cons "compile" pattern-compile)
+          (cons "quote" (lambda (s) (pattern-quote (regex-string-arg s "String.indexOf(String)" "s"))))
+          (cons "matches" (lambda (re s) (jolt-matcher-matches (jolt-re-matcher (pattern-compile re) s)))))
+    pattern-flag-bits))
+(register-class-statics! "java.util.regex.Matcher"
+  (list (cons "quoteReplacement"
+              (lambda (s) (matcher-quote-replacement (regex-string-arg s "String.indexOf(int)" "s"))))))
 ;; record-method-dispatch already routes string? -> jolt-string-method. Add a
 ;; regex-t arm (Pattern .split / .matcher-less surface used by corpus) by wrapping
 ;; once more — a regex-t isn't a jhost.
@@ -4131,16 +4143,14 @@
                 ;; String.split answers with. The optional second argument is the
                 ;; JVM's limit; it used to be dropped, so
                 ;; (.split COLON "user:pass:word" 2) split three ways.
-                (jvm-split-array (regex-t-irx obj) (car rest) (split-limit-arg rest 1)))
+                (jvm-split-array (regex-t-irx obj) (rx-charseq->string (car rest)) (split-limit-arg rest 1)))
                ((string=? method-name "pattern") (regex-t-source obj))
                ((or (string=? method-name "toString")) (regex-t-source obj))
                ;; (.matcher pattern s) -> a Matcher (matcher-t) for stepping matches.
                ((string=? method-name "matcher") (jolt-re-matcher obj (car rest)))
-               ;; .flags — the int Pattern was compiled with. jolt has no compile-time
-               ;; flag argument, so the only flags a pattern can carry are the inline
-               ;; ones it opens with; read those. Callers use it to decide whether a
-               ;; pattern is one they can handle (test.chuck's string-from-regex).
-               ((string=? method-name "flags") (rx-inline-flags (regex-t-source obj)))
+               ;; callers use it to decide whether a pattern is one they can handle
+               ;; (test.chuck's string-from-regex)
+               ((string=? method-name "flags") (rx-flags obj))
                (else (dispatch-miss obj method-name rest))))
         ;; java.util.regex.Matcher: .matches (anchored whole-region), .find
         ;; (next match, or the next at-or-after an index), .group [n],
@@ -4159,16 +4169,13 @@
                ((string=? method-name "find")
                 (if (pair? rest)
                     (jolt-matcher-find-from obj (jnum->exact (car rest)))
-                    (not (jolt-nil? (jolt-re-find obj)))))
+                    (jolt-matcher-find obj)))
                ((string=? method-name "group") (apply jolt-matcher-group obj rest))
                ((string=? method-name "groupCount") (jolt-matcher-group-count obj))
-               ;; .replaceAll/.replaceFirst reset the matcher, substitute every
-               ;; match in the region (or the first), expand $N in the replacement,
-               ;; and leave the matcher with no match.
-               ((string=? method-name "replaceAll")
-                (jolt-matcher-replace obj (car rest) #t))
-               ((string=? method-name "replaceFirst")
-                (jolt-matcher-replace obj (car rest) #f))
+               ;; a String, or a Function of the match
+               ((and (member method-name '("replaceAll" "replaceFirst"))
+                     (matcher-replacement-arg? (car rest)))
+                (jolt-matcher-replace obj (car rest) (string=? method-name "replaceAll")))
                ((string=? method-name "region")
                 (jolt-matcher-region obj (jnum->exact (car rest)) (jnum->exact (cadr rest))))
                ((string=? method-name "regionStart") (matcher-t-rstart obj))
@@ -4185,6 +4192,8 @@
                (else (dispatch-miss obj method-name rest))))
         (else 'pass))))))
 
+(define (matcher-replacement-arg? r)
+  (or (string? r) (jolt-nil? r) (rd-ifn? r) (rd-instance-of? "java.util.function.Function" r)))
 ;; Matcher's overloads by argument count; a name not here is unchecked.
 (define matcher-method-arities
   '(("matches" 0) ("lookingAt" 0) ("find" 0 1) ("group" 0 1) ("groupCount" 0)
