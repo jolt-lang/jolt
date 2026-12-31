@@ -705,39 +705,20 @@
                 (loop (cons r acc) (cdr forms))))))))))
 
 ;; A reader fn reached ONLY via runtime (read-string "#my/tag ..") resolves through
-;; *data-readers* var-deref — invisible to the IR graph. The baked *data-readers* map
-;; is the source of truth: it carries every reader-fn symbol whether registered via a
-;; data_readers.{clj,cljc} file OR programmatically (alter-var-root), so every symbol
-;; in the live map is a root. The source scan below additionally roots a reader whose
-;; ns failed to load (its symbol still in data_readers.clj, unresolved at bake time).
-(define (dce-reader-sym-roots tbl roots)
-  (if (not (pmap? tbl)) roots
-      (pmap-fold tbl
-        (lambda (k v a)
-          (if (symbol-t? v)
-              (let ((ns-part (symbol-t-ns v)) (nm-part (symbol-t-name v)))
-                (if (and ns-part (not (jolt-nil? ns-part)) nm-part)
-                    (cons (string-append ns-part "/" nm-part) a)
-                    a))
-              a))
-        roots)))
-
+;; *data-readers* — invisible to the IR graph. The table the binary bakes
+;; (build.ss bld-emit-data-readers) is the source of truth: it has the var of every
+;; reader, whether registered via a data_readers.{clj,cljc} file OR programmatically
+;; (alter-var-root), so every var in it is a root.
 (define (dce-data-reader-roots)
-  (let ((roots (dce-reader-sym-roots (var-deref "clojure.core" "*data-readers*") '())))
-    (for-each
-      (lambda (root)
-        (let ((paths (map (lambda (e) (string-append root "/data_readers" e))
-                          ldr-source-exts)))
-          (for-each (lambda (path)
-            (when (file-exists? path)
-              (let ((src (read-file-string path)))
-                (guard (e (#t #f))
-                  (let-values (((m j) (rdr-read-form src 0 (string-length src))))
-                    (when (pmap? m)
-                      (set! roots (dce-reader-sym-roots m roots))))))))
-            paths)))
-      (get-source-roots))
-    roots))
+  (let ((table (data-readers-root)))
+    (if (pmap? table)
+        (pmap-fold table
+          (lambda (tag reader roots)
+            (if (var-cell? reader)
+                (cons (string-append (var-cell-ns reader) "/" (var-cell-name reader)) roots)
+                roots))
+          '())
+        '())))
 
 ;; --- the shake: graph -> reachable -> bail check -> partition ----------------
 ;; edges: fqn -> refs (prunable defs only). roots: -main + the runtime-core roots +

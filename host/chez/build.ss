@@ -2683,23 +2683,6 @@
 (define (bld-library-suffix)
   (cond ((bld-tgt-nt?) ".dll") ((bld-tgt-osx?) ".dylib") (else ".so")))
 ;; --- derive namespace roots from the require graph ---------------------------
-;; Data-reader namespaces load during project setup, before build-binary arms its
-;; ns-loaded hook, so the entry walk records nothing for them. Collect their ns
-;; names (symbol ns parts) from *data-readers*; build-binary runs the require
-;; closure over them to pull in their transitive deps too.
-(define (bld-data-reader-ns-names)
-  (let ((tbl (var-deref "clojure.core" "*data-readers*")) (acc '()))
-    (when (pmap? tbl)
-      (pmap-fold tbl
-        (lambda (k v a)
-          (when (and (symbol-t? v) (symbol-t-ns v) (not (jolt-nil? (symbol-t-ns v))))
-            (let ((nm (symbol-t-ns v)))
-              (unless (member nm acc)
-                (set! acc (cons nm acc)))))
-          a)
-        #f))
-    (reverse acc)))
-
 ;; Walk top-level forms in a source file and return the list of namespace name
 ;; STRINGS that this file requires (via ns :require/:use clauses and top-level
 ;; require/use forms). Only top-level forms are inspected — no recursion into
@@ -3050,14 +3033,11 @@
     (reverse order)))
 
 ;; Bake the *data-readers* table into the binary so a runtime (read-string
-;; "#my/tag …") resolves its reader fn like it does under jolt run. A reader is
-;; written as the SYMBOL naming its var (a var value is written as its own name);
-;; the reader path var-derefs the fn at use time.
+;; "#my/tag …") resolves its reader fn like it does under jolt run.
 (define (bld-sym-lit s)
   (let ((ns (symbol-t-ns s)))
-    (if (and ns (not (jolt-nil? ns)))
-        (string-append "(jolt-symbol " (ei-str-lit ns) " " (ei-str-lit (symbol-t-name s)) ")")
-        (string-append "(jolt-symbol #f " (ei-str-lit (symbol-t-name s)) ")"))))
+    (string-append "(jolt-symbol " (if (string? ns) (ei-str-lit ns) "#f") " "
+                   (ei-str-lit (symbol-t-name s)) ")")))
 ;; A table entry's source text, or #f for one that cannot be written as a literal.
 ;; A FUNCTION value — the shape (alter-var-root #'*data-readers* assoc 'my/tag
 ;; (fn …)) leaves — is skipped rather than emitted: a closure has no literal form,
@@ -3067,10 +3047,11 @@
 ;; died in symbol-t-ns.
 (define (bld-data-reader-lit v)
   (cond ((symbol-t? v) (bld-sym-lit v))
-        ((var-cell? v) (bld-sym-lit (jolt-symbol (var-cell-ns v) (var-cell-name v))))
+        ((var-cell? v)
+         (string-append "(jolt-var " (ei-str-lit (var-cell-ns v)) " " (ei-str-lit (var-cell-name v)) ")"))
         (else #f)))
 (define (bld-emit-data-readers out)
-  (let ((tbl (var-deref "clojure.core" "*data-readers*")))
+  (let ((tbl (data-readers-root)))
     (when (pmap? tbl)
       (let ((pairs (pmap-fold tbl
                      (lambda (k v a)
@@ -3288,7 +3269,12 @@
   ;; is the order they ran in when they lived in the boot file. Being
   ;; inside the guard is a bonus — a throw from an app top-level form used
   ;; to escape as Chez's opaque dump, and now reports like any other.
-  (put-string out "      (jolt-app-init!)\n")
+  ;; They run in the frame clojure.main's -m gives a program (dyn-binding.ss), and
+  ;; -main in the same one. A library has no -main; what it exports runs on its
+  ;; caller's threads, after the frame.
+  (put-string out (if library?
+                      "      (jolt-with-entry-vars jolt-app-init!)\n"
+                      "      (jolt-with-app-entry-vars jolt-app-init! (lambda ()\n"))
   (bld-emit-natives out natives 'optional)
    (put-string out (string-append
                       "      (let ((base (or (getenv \"JOLT_PWD\") \".\")))\n"
@@ -3319,19 +3305,13 @@
                     ;; traced binary maps the fault to fn + line. jolt
                     ;; throws skip it (jolt-capture-fault! tests) and
                     ;; raise-continuable preserves warning semantics.
-                    ;; -main is user code running after the load, so it
-                    ;; gets the frame clojure.main's -m gives it
-                    ;; (dyn-binding.ss jolt-with-entry-vars; run-ns does the
-                    ;; same for the interpreted CLI).
                     "        (when (and maincell (var-cell-defined? maincell))\n"
                     "          (with-exception-handler\n"
                     "            (lambda (c) (when (serious-condition? c) (jolt-capture-fault! c)) (raise-continuable c))\n"
                     "            (lambda ()\n"
-                    "              (jolt-with-entry-vars\n"
-                    "                (lambda ()\n"
-                    "                  (let ((jolt-main-result (apply jolt-invoke (var-cell-root maincell) args)))\n"
-                    "                    " (bld-startup-profile-form "entry -main") "\n"
-                    "                    jolt-main-result))))))))\n"
+                    "              (let ((jolt-main-result (apply jolt-invoke (var-cell-root maincell) args)))\n"
+                    "                " (bld-startup-profile-form "entry -main") "\n"
+                    "                jolt-main-result))))))))\n"
                     ;; as the CLI: a non-daemon Thread the program started
                     ;; keeps the process alive until it finishes
                     "    (jolt-await-user-threads!)\n"
@@ -3412,6 +3392,13 @@
 (define (bld-note-jit)
   (display "jolt build: note: --jit keeps jolt's compiler in the binary, so --closed-world (--tree-shake) and whole-program inference do not apply\n"
            (current-error-port)))
+;; Load one of the program's namespaces into the building process: from source, never a
+;; compiled artifact, the AOT cache aside, which loads the same program and replays its
+;; def-ordinal stamps (loader.ss). In an entry frame, as the binary runs it, and one that
+;; closes here: a *print-length* the program set!s is not the emitter's.
+(define (bld-load-app-namespace name)
+  (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
+    (jolt-with-entry-vars (lambda () (load-namespace name)))))
 (define (build-binary* entry-ns out-path mode natives embed-dirs ext-roots direct-link? tree-shake? allow-dynamic library? includes)
   (ei-profile-init!)
   (bld-check-includes! includes)
@@ -3429,10 +3416,7 @@
         (unless (and (string=? name bld-jit-namespace) (not (eq? (bld-jit) 'on)))
           (set! app-order (cons (cons name file) app-order)))))
     (ei-mark! "startup")
-    ;; emit from source, never a compiled artifact — the AOT cache aside, which
-    ;; loads the same program and replays its def-ordinal stamps (loader.ss)
-    (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
-      (load-namespace entry-ns))
+    (bld-load-app-namespace entry-ns)
     (ei-mark! "load app from source")
     ;; Start every build with the parsed-form table empty; the graph scan below
     ;; fills it (bld-scan-forms) and the wp/emit walks consume it. An in-process
@@ -3456,8 +3440,10 @@
                                      (list entry-ns))))))
            (graph0 (graph-from app-order))
            (_prof-graph (ei-mark! "require-graph DFS"))
-           ;; reader namespaces with transitive closure
-           (reader-ns-names (bld-data-reader-ns-names))
+           ;; reader namespaces with transitive closure: they load during project
+           ;; setup, before the ns-loaded hook is armed, so the entry walk records
+           ;; nothing for them
+           (reader-ns-names (ldr-reader-namespaces (data-readers-root)))
            (reader-pairs (bld-require-closure reader-ns-names))
            ;; Namespaces the CLASS scan pulled in (lib providers like jolt.time)
            ;; and the data-reader namespaces are in the closure without ever
@@ -3485,8 +3471,7 @@
                     (for-each
                       (lambda (p)
                         (unless (hashtable-ref loaded-ns (car p) #f)
-                          (parameterize ((ldr-source-only? #t) (ldr-build-aot-cache? #t))
-                            (load-namespace (car p)))))
+                          (bld-load-app-namespace (car p))))
                       (append graph reader-pairs))
                     (if (for-all (lambda (p) (or (assoc (car p) graph) (assoc (car p) reader-pairs)))
                                  app-order)

@@ -595,14 +595,12 @@
                         (display n (current-error-port))
                         (newline (current-error-port)))
                       (frames))))))
-    (let ((saved (chez-current-ns)))
-      (dynamic-wind
-        (lambda () (set-chez-ns! (vector-ref u 3)))
+    (jolt-with-ns-bound
+      (lambda ()
+        (set-chez-ns! (vector-ref u 3))
         ;; compiled code: its literals register strongly (fn-form-registry.ss)
-        (lambda ()
-          (jolt-with-fn-forms-transient #f
-            (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv)))))
-        (lambda () (set-chez-ns! saved))))))
+        (jolt-with-fn-forms-transient #f
+          (lambda () ((sa-baked-global 'load-compiled-from-port) (open-bytevector-input-port bv))))))))
 ;; Load U's code if it is not in. Another thread's load holds the mutex until it
 ;; is done, so taking it waits for that load; this thread's own (a trigger from
 ;; inside the unit's top level) re-enters the recursive mutex, finds it loading

@@ -519,6 +519,22 @@
                   :ex-class ex
                   :root-ex-class root}))))
 
+(defn- with-kept-vars
+  "Run F in an entry frame of its own, which binds the vars a program may set!
+  (jolt.host/with-entry-vars). The ones in KEPT, an atom of var to value, start with
+  the value it has, and what F set!s goes into it."
+  [kept f]
+  (jolt.host/with-entry-vars
+    (fn []
+      (doseq [[v x] @kept] (var-set v x))
+      (let [before (into {} (map (juxt identity var-get)) (jolt.host/entry-vars))]
+        (try (f)
+             (finally
+               ;; asked again: F may have loaded spec, whose *explain-out* is one
+               (doseq [v (jolt.host/entry-vars)]
+                 (when (and (thread-bound? v) (not (identical? (var-get v) (get before v v))))
+                   (swap! kept assoc v (var-get v))))))))))
+
 (defn evaluate
   "Evaluate `code` (optionally in loaded ns `ns-str`). Returns
   {:value .. :out .. :ns .. :err ..}. As JVM nREPL's eval does, it binds *ns*
@@ -545,6 +561,11 @@
   result prints as it is realized is the eval's output, and an error while
   printing is the eval's error, as on JVM nREPL.
 
+  The code may set! the vars clojure.main binds (*print-length*,
+  *warn-on-reflection* ...). With :vars in the map, an atom of var to value, those
+  start with the values in it and it takes the ones the code set!s: how a session
+  has a (set! *print-length* 20) hold for the evals after it.
+
   On an error :value is nil and :err is the message (err-msg), then a newline and
   the trace block when the error has frames of its own (see
   last-error-backtrace). Alongside it, for a middleware that sends what JVM
@@ -557,6 +578,7 @@
   ([code ns-str {on-out :out on-err :err load? :load file :file :as opts}]
    (let [eval-ns (start-ns ns-str)
          state (atom {:ns-after (str (ns-name eval-ns))})
+         kept (or (:vars opts) (atom {}))
          ;; the code's source path as eval-string / load-string take it
          src (when file
                (if (contains? opts :file-name) [file (:file-name opts)] [file]))
@@ -589,6 +611,7 @@
                             (reset! last-backtrace (:backtrace f))
                             (swap! state merge (dissoc f :backtrace))))
                         (finally (swap! state assoc :ns-after (str (ns-name *ns*))))))))
+         run (fn [] (with-kept-vars kept run))
          out (if on-out
                (let [ow (chunk-writer on-out)
                      ew (when on-err (chunk-writer on-err))]
@@ -662,8 +685,9 @@
 ;; --- built-in handler ------------------------------------------------------
 ;; The built-in handler's sessions are light: a cloned session keeps only its
 ;; current namespace, so an (ns foo) in one eval is where the session's next
-;; eval starts, as on JVM nREPL. Session middleware replaces all of this.
-(def ^:private session-nses (atom {}))   ;; session id -> ns name
+;; eval starts, and the vars its evals set! (evaluate's :vars), as on JVM nREPL.
+;; Session middleware replaces all of this.
+(def ^:private sessions (atom {}))   ;; session id -> {:ns name, :vars atom}
 
 (defn- user-ns-name
   "\"user\", created with clojure.core referred when the process has none. A
@@ -696,17 +720,19 @@
   user for a session-less eval. A session whose ns has since been removed starts
   in user too, not in whatever *ns* the server thread has."
   [sid]
-  (let [n (get @session-nses sid)]
+  (let [n (get-in @sessions [sid :ns])]
     (if (and n (find-ns (symbol n))) n (user-ns-name))))
 
 (defn- built-in-handler [request]
   (let [op (get request "op")
         sid (get request "session")]
     (cond
-      (= op "clone")    (let [id (new-session)]
-                          (swap! session-nses assoc id (session-ns-name sid))
+      (= op "clone")    (let [id (new-session)
+                              vars (get-in @sessions [sid :vars])]
+                          (swap! sessions assoc id {:ns (session-ns-name sid)
+                                                    :vars (atom (if vars @vars {}))})
                           (respond request {"new-session" id "status" ["done"]}))
-      (= op "close")    (do (swap! session-nses dissoc sid)
+      (= op "close")    (do (swap! sessions dissoc sid)
                             (respond request {"status" ["session-closed" "done"]}))
       (= op "describe") (respond request {"status" ["done"]
                                           "versions" (merge {"jolt-nrepl" {"major" 0 "minor" 1}
@@ -737,6 +763,7 @@
             (evaluate code (or req-ns (session-ns-name sid))
                       {:out #(respond request {"out" %})
                        :err #(respond request {"err" %})
+                       :vars (get-in @sessions [sid :vars])
                        :load (= op "load-file")
                        ;; the file's path, which load-file sends, as JVM nREPL
                        ;; compiles it under
@@ -747,8 +774,8 @@
         ;; does not move it: evaluate reports the starting ns for a load). An
         ;; eval that named its ns leaves the session where it was, as JVM
         ;; nREPL restores the session's *ns* after one.
-        (when (and (nil? req-ns) (contains? @session-nses sid))
-          (swap! session-nses assoc sid ns))
+        (when (nil? req-ns)
+          (swap! sessions (fn [m] (if (contains? m sid) (assoc-in m [sid :ns] ns) m))))
         ;; an error goes out as JVM nREPL sends it: the err->msg text, then the
         ;; classes with eval-error, then done on its own
         (if err
