@@ -231,6 +231,78 @@
 (ok "and so is one that stays in Object.wait's monitor afterwards"
     (quick-with-waiter (lambda (m) (jolt-call-with-monitor m (lambda () (monitor-object-wait! m 1))))))
 
+;; 4d. A close runs beside a call that keeps the stream, and not beside a quick section,
+;; which could not bear that its port goes away: it waits for one that is under way, and
+;; none does any work once it has gone past a call. HOLD takes the monitor for a tenth of a
+;; second in a thread, and the answer is how the close ran and what was left.
+(define (close-beside hold)
+  (let ((m (make-stream-monitor)) (mu (make-mutex)) (cv (make-condition)) (stage 0))
+    (define (await n) (with-mutex mu (let wait () (unless (>= stage n) (condition-wait cv mu) (wait)))))
+    (define (advance! n) (with-mutex mu (set! stage n) (condition-broadcast cv)))
+    (fork-thread
+      (lambda ()
+        (hold m (lambda () (advance! 1) (sleep (make-time 'time-duration 100000000 0)) #t))
+        (advance! 2)))
+    (await 1)
+    (let ((r (stream-soon (box m) (lambda () (if (stream-lock-mine? m) 'alone 'beside)) #f)))
+      (await 2)
+      (list r (free? m) (vector-ref m (monitor-passed-slot))))))
+(ok "a close waits for a quick section to end"
+    (equal? '(alone #t #f) (close-beside (lambda (m thunk) (monitor-quick m (thunk))))))
+(ok "and not for another call"
+    (equal? '(beside #t #t) (close-beside jolt-call-with-monitor)))
+(ok "a monitor is passed only while a context has it"
+    (let* ((m (make-stream-monitor))
+           (free (monitor-pass! m))
+           (quick (monitor-quick m (if (monitor-kept? m) 'kept 'not-kept)))
+           (held (jolt-call-with-monitor m (lambda () (list (monitor-pass! m) (monitor-pass! m))))))
+      (equal? '(#f not-kept (#t #t) #t) (list free quick held (free? m)))))
+;; The close lets the call it has passed go, and ends only when that thread has used the
+;; stream once more.
+(ok "no quick section works beside a close"
+    (let ((x (make-jstream "in-stream" (vector #f #f 0) (new-program-lock)))
+          (mu (make-mutex)) (cv (make-condition)) (stage 0) (how '()))
+      (define (await n) (with-mutex mu (let wait () (unless (>= stage n) (condition-wait cv mu) (wait)))))
+      (define (advance! n) (with-mutex mu (set! stage n) (condition-broadcast cv)))
+      (define (call!) (set! how (cons (stream-call x 'quick 'locked) how)))
+      (call!)
+      (fork-thread
+        (lambda ()
+          (call-with-stream x (lambda () (advance! 1) (await 2)))
+          (call!)
+          (advance! 3)))
+      (await 1)
+      (call-with-stream-soon x (lambda () (advance! 2) (await 3)) #f)
+      (call!)
+      (equal? '(locked locked quick) how)))
+
+;; A file stream and its channel work one port, so the channel's calls take the stream's
+;; lock too. Another thread keeps the stream here until the call has gone past it.
+(define (channel-heeds-stream? call)
+  (let* ((x (host-new "java.io.FileInputStream" "host/chez/rt.ss"))
+         (ch (record-method-dispatch x "getChannel" jolt-nil))
+         (mu (make-mutex)) (cv (make-condition)) (stage 0)
+         (limit (ms->deadline-millis 10000)))
+    (define (await n) (with-mutex mu (let wait () (unless (>= stage n) (condition-wait cv mu) (wait)))))
+    (define (advance! n) (with-mutex mu (set! stage n) (condition-broadcast cv)))
+    (define (passed?) (vector-ref (unbox (jstream-lock x)) (monitor-passed-slot)))
+    (fork-thread
+      (lambda ()
+        (call-with-stream x
+          (lambda ()
+            (advance! 1)
+            (let wait ()
+              (unless (or (passed?) (mono-due? limit))
+                (sleep (make-time 'time-duration 1000000 0))
+                (wait)))))
+        (advance! 2)))
+    (await 1)
+    (record-method-dispatch ch call jolt-nil)
+    (await 2)
+    (passed?)))
+(ok "a file stream's channel takes the stream's lock"
+    (equal? '(#t #t #t) (map channel-heeds-stream? '("position" "size" "close"))))
+
 ;; 5. The lock under everything: an interrupt is held off while this thread holds
 ;; a counted lock, so jolt-with-mutex neither keeps the count up nor the mutex held.
 (ok "jolt-with-mutex is never left half-entered or half-exited"

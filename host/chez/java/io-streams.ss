@@ -2362,7 +2362,7 @@
                        (append? (and info (vector-ref info 1)))
                        (ch (if (port-closed? port)
                                (nio-file-channel-closed path)
-                               (nio-file-channel-on-port port path readable? writable? append?))))
+                               (nio-file-channel-on-port port path readable? writable? append? (jstream-lock stream)))))
                   (when info (vector-set! info 2 ch))
                   ch)))))))
 

@@ -1678,6 +1678,8 @@
   (vector (make-mutex) #f 0 (jolt-make-cv) '() #f (jolt-make-cv) '()))
 ;; One whose bk, cv and wcv are made when a slow path first asks (monitor-bk).
 (define (make-lazy-monitor) (vector #f #f 0 #f '() #f #f '()))
+;; A stream's, with a slot more (monitor-pass!).
+(define (make-stream-monitor) (vector #f #f 0 #f '() #f #f '() #f))
 
 ;; --- the owner word -------------------------------------------------------------
 ;; A thin lock. An uncontended enter is CAS #f -> me and an uncontended exit is
@@ -2046,6 +2048,25 @@
   (vector-set! m monitor-i-count 1)
   (monitor-exit-slow! m #t #f)
   (jolt-locks-exit!))
+
+;; Whether a context has m. A monitor-quick is none, and is over in a moment.
+(define (monitor-kept? m) (monitor-word-kept? (vector-ref m monitor-i-owner)))
+(define (monitor-word-kept? w)
+  (let ((id (monitor-word-id w))) (and id (not (eq? id #t)))))
+;; The same of a stream's monitor, for a close that will not wait for that context
+;; (stream-lock.ss stream-soon). After a #t no monitor-quick does any work under m: what
+;; runs in one cannot bear that the port goes away meanwhile. The owner's word is marked
+;; first, as a waiter marks it, so that the owner cannot leave, and a quick section come
+;; in, before the slot says so.
+(define (monitor-pass! m)
+  (jolt-with-mutex (monitor-bk m)
+    (let loop ()
+      (let ((w (vector-ref m monitor-i-owner)))
+        (and (monitor-word-kept? w)
+             (if (or (monitor-contended? w)
+                     (vector-cas! m monitor-i-owner w (make-monitor-contended w)))
+                 (begin (vector-set! m (monitor-passed-slot) #t) #t)
+                 (loop)))))))
 
 ;; THUNK under the monitor. A raise and run-interruptible's escape release it through a
 ;; winder, which is pushed and popped by hand, as a jolt `finally`'s is (rt.ss

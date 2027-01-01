@@ -301,6 +301,9 @@
 ;; open-codes the access.
 (define-syntax monitor-word-slot (syntax-rules () ((_) 1)))
 (define-syntax monitor-count-slot (syntax-rules () ((_) 2)))
+;; And where a stream's has whether a close went past its owner (concurrency.ss
+;; monitor-pass!).
+(define-syntax monitor-passed-slot (syntax-rules () ((_) 8)))
 
 ;; --- the invariant, checked where it can be broken ---------------------------
 ;; (jolt-locks-assert-none! who) — raise unless this carrier holds no counted

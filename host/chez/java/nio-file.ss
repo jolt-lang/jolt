@@ -2217,7 +2217,7 @@
 ;; file (CREATE + WRITE) inside with-open; others read and write through it.
 ;; The channel holds the file open for its lifetime, on a descriptor (POSIX) or a
 ;; HANDLE (Windows), which is what its locks are taken on.
-;; State: #(path native open? readable? writable? file-id mutex waits port append?)
+;; State: #(path native open? readable? writable? file-id mutex waits port append? fifo? lock)
 ;; PORT is #f until the first read, write or position, then the platform's port
 ;; on NATIVE as the ops' port entry answers it, #(port size truncate! owns?):
 ;; OWNS? when closing the port closes NATIVE, which from then on is the only
@@ -2225,6 +2225,7 @@
 ;; second close of the bare descriptor could close a reused one).
 ;; WAITS are the lock() kernel waits in flight on helper threads, which a close
 ;; ends before it closes the descriptor they are waiting on.
+;; LOCK is the lock of the file stream whose port this is, or #f (fc-in-stream).
 ;; NATIVE is the descriptor or HANDLE, an integer the platform's ops below know
 ;; how to lock and close. The mutex orders close against the lock calls: each
 ;; lock call runs with it held and the channel seen open, so a close on another
@@ -2239,6 +2240,12 @@
 (define (fc-waits self) (vector-ref (jhost-state self) 7))
 (define (fc-waits-set! self w) (vector-set! (jhost-state self) 7 w))
 (define (fc-append? self) (vector-ref (jhost-state self) 9))
+;; THUNK with nobody else in the stream whose port the channel works. A call that keeps the
+;; stream, as a read of a terminal can, is not waited for: on the JDK the channel's call and
+;; the stream's go on side by side. The stream's lock comes before the channel's mutex,
+;; since the stream's close closes the channel.
+(define (fc-in-stream self thunk)
+  (call-with-lock-soon (vector-ref (jhost-state self) 11) thunk #f))
 (let ((fc-statics
        (list (cons "open" (lambda (path . opts)
                             (if (nio-path? path)
@@ -2835,7 +2842,7 @@
         (let* ((id ((vector-ref ops 4) native fp))
                (st (vector fp native #t (and (memq 'read syms) #t) (and (memq 'write syms) #t)
                            id (make-mutex) '() #f (and (memq 'append syms) #t)
-                           (and (not (nio-windows?)) (fc-posix-stream? native))))
+                           (and (not (nio-windows?)) (fc-posix-stream? native)) #f))
                (ch (make-jhost "file-channel" st)))
           (fc-guardian ch st)
           ch)))))
@@ -2850,8 +2857,8 @@
   (let* ((np (make-nio-path (or path "")))
          (fp (nfp np)))
     (make-jhost "file-channel"
-                (vector fp -1 #f #f #f #f (make-mutex) '() #f #f #f))))
-(define (nio-file-channel-on-port port path readable? writable? append?)
+                (vector fp -1 #f #f #f #f (make-mutex) '() #f #f #f #f))))
+(define (nio-file-channel-on-port port path readable? writable? append? lock)
   (let ((fd (and (not (nio-windows?))
                  (guard (_ (#t #f)) (port-file-descriptor port)))))
     (if (and (integer? fd) (>= fd 0))
@@ -2861,7 +2868,7 @@
                (id ((vector-ref ops 4) fd fp))
                (st (vector fp fd #t readable? writable? id (make-mutex) '() #f
                            (and append? #t)
-                           (and (not (nio-windows?)) (fc-posix-stream? fd))))
+                           (and (not (nio-windows?)) (fc-posix-stream? fd)) lock))
                (ch (make-jhost "file-channel" st)))
           (vector-set! st 8 (vector port file-length set-port-length! #t))
           ch)
@@ -3046,7 +3053,8 @@
 ;; mutex (each one waits for its helper to come back), and none can start once
 ;; the channel reads closed; the descriptor is closed only after they are all
 ;; back, so none is left waiting on a closed or reused descriptor.
-(define (fc-close! self)
+(define (fc-close! self) (fc-in-stream self (lambda () (fc-close-now! self))))
+(define (fc-close-now! self)
   (define (release-and-close!)
     (for-each (lambda (l)
                 (when (fl-valid? l)
@@ -3265,15 +3273,17 @@
 ;; ESPIPE, as the JDK reports it.
 (define fc-ESPIPE 29)                     ; Linux and macOS
 (define (fc-with-port self proc)
-  (jolt-with-mutex (fc-mutex self)
-    (unless (fc-open? self)
-      (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
-    (when (fc-stream? self) (throw-jvm 'IOException (fc-posix-error-message fc-ESPIPE)))
-    (let* ((pv (fc-port-of self)) (port (vector-ref pv 0)))
-      ;; a shared FileOutputStream port buffers: make its bytes visible to the
-      ;; descriptor lseek/fstat and port-position the channel uses
-      (when (output-port? port) (flush-output-port port))
-      (proc port (vector-ref pv 1) (vector-ref pv 2)))))
+  (fc-in-stream self
+    (lambda ()
+      (jolt-with-mutex (fc-mutex self)
+        (unless (fc-open? self)
+          (throw-jvm 'java.nio.channels.AsynchronousCloseException jolt-nil))
+        (when (fc-stream? self) (throw-jvm 'IOException (fc-posix-error-message fc-ESPIPE)))
+        (let* ((pv (fc-port-of self)) (port (vector-ref pv 0)))
+          ;; a shared FileOutputStream port buffers: make its bytes visible to the
+          ;; descriptor lseek/fstat and port-position the channel uses
+          (when (output-port? port) (flush-output-port port))
+          (proc port (vector-ref pv 1) (vector-ref pv 2)))))))
 (define (fc-check-readable! self)
   (fc-ensure-open! self)
   (unless (fc-readable? self)
@@ -3561,11 +3571,13 @@
 (define (fc-size self)
   (fc-ensure-open! self)
   (fc-begin! self)
-  (let ((pv (vector-ref (jhost-state self) 8)))
-    (when pv
-      (let ((port (vector-ref pv 0)))
-        (when (output-port? port) (flush-output-port port)))))
-  ((vector-ref (fc-ops) 6) (fc-native-of self) (fc-path self)))
+  (fc-in-stream self
+    (lambda ()
+      (let ((pv (vector-ref (jhost-state self) 8)))
+        (when pv
+          (let ((port (vector-ref pv 0)))
+            (when (output-port? port) (flush-output-port port)))))
+      ((vector-ref (fc-ops) 6) (fc-native-of self) (fc-path self)))))
 (register-host-methods! "file-channel"
   (list (cons "close" fc-close!)
         (cons "isOpen" fc-open?)

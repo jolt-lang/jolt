@@ -60,7 +60,7 @@
 
 (define (new-stream-lock) (box #f))
 ;; A lock that is taken from the first call on.
-(define (new-program-lock) (box (make-lazy-monitor)))
+(define (new-program-lock) (box (make-stream-monitor)))
 ;; The lock of a stream made over INNER: INNER's own, or a new one.
 (define (stream-lock-over inner)
   (cond ((and (jstream? inner) (jstream-lock inner)))
@@ -68,7 +68,7 @@
         (else (new-program-lock))))
 (define (stream-monitor lock)
   (or (unbox lock)
-      (begin (sa-box-cas! lock #f (make-lazy-monitor)) (stream-monitor lock))))
+      (begin (sa-box-cas! lock #f (make-stream-monitor)) (stream-monitor lock))))
 (define (stream-lock-mine? m) (eq? (monitor-owner-id m) (monitor-self)))
 (define (stream-locked m thunk)
   (if (and (vector-ref m (monitor-word-slot)) (stream-lock-mine? m))
@@ -86,7 +86,8 @@
 ;; more, and monitor-quick (locks.ss) gives them the lock for a moment, at a fraction of
 ;; what stream-locked costs. Its rules are HELD's: it is short, and it does not raise,
 ;; wait, take the lock of this or another stream, or reach the program's code. It answers
-;; #f before it has changed anything, and then CALL runs.
+;; #f before it has changed anything, and then CALL runs, as it does from the time a close
+;; has run beside another call (stream-soon).
 (define-syntax stream-call
   (syntax-rules ()
     ((_ self #f call)
@@ -95,7 +96,7 @@
     ((_ self held call)
      (let ((m (stream-monitor-now self)))
        (if m
-           (or (monitor-quick m held) (stream-locked m (lambda () call)))
+           (or (stream-quick m held) (stream-locked m (lambda () call)))
            (or held call))))))
 ;; HELD's value under SELF's lock, and #f when it cannot answer or another call has the
 ;; stream.
@@ -103,7 +104,10 @@
   (syntax-rules ()
     ((_ self held)
      (let ((m (stream-monitor-now self)))
-       (if m (monitor-quick m held) held)))))
+       (if m (stream-quick m held) held)))))
+(define-syntax stream-quick
+  (syntax-rules ()
+    ((_ m held) (monitor-quick m (and (not (sa-uvector-ref m (monitor-passed-slot))) held)))))
 ;; HELD for the method NAME of TAG's streams, a procedure of the stream and the arguments.
 ;; It is registered before the method is.
 (define stream-held-methods '())   ; ((tag . name) . held)
@@ -123,7 +127,9 @@
   (if (jstream? x) (stream-call x #f (thunk)) (thunk)))
 
 ;; A call that must not wait for a read another thread has blocked in: it takes the
-;; lock if that comes free within a moment, and else answers (LATE).
+;; lock if that comes free within a moment, and else answers (LATE). Without LATE it is a
+;; close, and runs beside the other call. A monitor-quick blocks in nothing, so that one is
+;; waited for.
 (define stream-patience-ms 20)
 (define (stream-late) stream-late)
 (define (stream-soon lock thunk late)
@@ -135,10 +141,11 @@
               r
               (let ((deadline (ms->deadline-millis stream-patience-ms)))
                 (let loop ()
-                  (monitor-poll-round! deadline)
+                  (monitor-poll-round!)
                   (let ((r (jolt-try-with-monitor m thunk stream-late)))
                     (cond ((not (eq? r stream-late)) r)
-                          ((mono-due? deadline) (late))
+                          ((and (mono-due? deadline) (if late (monitor-kept? m) (monitor-pass! m)))
+                           ((or late thunk)))
                           (else (loop)))))))))))
 
 ;; The method F of a tag that is guarded. MASK is the numbers of arguments it is declared
@@ -166,19 +173,21 @@
                 (lambda (self . args) (stream-call self #f (apply f self args)))
                 mask #f)))))
 (define (call-with-stream-soon x thunk late)
-  (let ((lock (and (jstream? x) (jstream-lock x))))
-    (if (or (not lock) (and (not jolt-mt?) (not (unbox lock))))
-        (thunk)
-        (stream-soon lock thunk late))))
+  (call-with-lock-soon (and (jstream? x) (jstream-lock x)) thunk late))
+;; LOCK is a stream's, or #f.
+(define (call-with-lock-soon lock thunk late)
+  (if (or (not lock) (and (not jolt-mt?) (not (unbox lock))))
+      (thunk)
+      (stream-soon lock thunk late)))
 ;; …and of a close, an available or a ready, which take the stream alone.
 (define (stream-soon-method f late)
-  (lambda (self) (call-with-stream-soon self (lambda () (f self)) (lambda () (late self)))))
+  (lambda (self) (call-with-stream-soon self (lambda () (f self)) (and late (lambda () (late self))))))
 
 ;; Guard TAG. FREE names the methods that run without the lock: they touch neither port
 ;; nor buffer, or take it themselves. FREE-ON is an alist from a name of one argument to a
 ;; question: the method is free on the streams the question is true of. SOON is an alist
-;; from a name to what the method answers when another call holds the stream, #t for the
-;; method itself (a close, which is how a program ends that call).
+;; from a name to what the method answers when another call holds the stream, #t for a
+;; close, which runs all the same: it is how a program ends that call.
 (define (guard-stream-methods! tag free free-on soon)
   (guard-host-methods! tag
     (lambda (row f mask)
@@ -191,7 +200,7 @@
                   (let ((free? (cdr e)) (locked (under-lock)))
                     (lambda (self) (if (free? self) (f self) (locked self))))))
             ((assoc name soon)
-             => (lambda (e) (stream-soon-method f (if (eq? (cdr e) #t) f (cdr e)))))
+             => (lambda (e) (stream-soon-method f (and (not (eq? (cdr e) #t)) (cdr e)))))
             (else (under-lock))))))
 ;; print for the row of one overload, print(Object): it takes the lock as its method does.
 (define (overload-method-name row)
